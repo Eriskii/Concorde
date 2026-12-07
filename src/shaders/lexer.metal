@@ -308,15 +308,11 @@ inline uint match_op_packed(device const uchar* src, uint p, uint src_len) {
     }
 }
 
-// Returns length of char literal (4 for '\x', 3 for 'x') or 1 for lifetime apostrophe.
-inline uint match_char_len(device const uchar* src, uint p, uint src_len) {
-    if (p + 3u < src_len && src[p + 1u] == '\\' && src[p + 3u] == '\'') {
-        return 4u;
-    }
-    if (p + 2u < src_len && src[p + 1u] != '\'' && src[p + 1u] != '\\' && src[p + 2u] == '\'') {
-        return 3u;
-    }
-    return 1u;
+inline int lex_hex_nibble(uchar c) {
+    if (c >= '0' && c <= '9') return int(c - '0');
+    if (c >= 'a' && c <= 'f') return int(c - 'a') + 10;
+    if (c >= 'A' && c <= 'F') return int(c - 'A') + 10;
+    return -1;
 }
 
 inline uint decode_escape_char(uchar e) {
@@ -331,6 +327,80 @@ inline uint decode_escape_char(uchar e) {
         case uint('"'):  return 34u;
         default:         return u;
     }
+}
+
+// Returns byte length of char literal ('x', '\n', '\xHH', '\u{H..H}', or UTF-8 2..4B) or 1 for lifetime apostrophe.
+inline uint match_char_len(device const uchar* src, uint p, uint src_len) {
+    if (p + 2u >= src_len) return 1u;
+    uchar c1 = src[p + 1u];
+    if (c1 == '\\') {
+        if (p + 3u < src_len && src[p + 3u] == '\'') {
+            return 4u;
+        }
+        if (p + 5u < src_len && src[p + 2u] == 'x' &&
+            lex_hex_nibble(src[p + 3u]) >= 0 && lex_hex_nibble(src[p + 4u]) >= 0 &&
+            src[p + 5u] == '\'') {
+            return 6u;
+        }
+        if (p + 6u < src_len && src[p + 2u] == 'u' && src[p + 3u] == '{') {
+            uint q = p + 4u;
+            uint digits = 0u;
+            while (q < src_len && digits < 6u && lex_hex_nibble(src[q]) >= 0) {
+                q++;
+                digits++;
+            }
+            if (digits >= 1u && q + 1u < src_len && src[q] == '}' && src[q + 1u] == '\'') {
+                return (q + 2u) - p;
+            }
+        }
+        return 1u;
+    }
+    if (c1 < 0x80u) {
+        if (c1 != '\'' && src[p + 2u] == '\'') {
+            return 3u;
+        }
+        return 1u;
+    }
+    if ((c1 & 0xE0u) == 0xC0u && p + 3u < src_len && (src[p + 2u] & 0xC0u) == 0x80u && src[p + 3u] == '\'') {
+        return 4u;
+    }
+    if ((c1 & 0xF0u) == 0xE0u && p + 4u < src_len && (src[p + 2u] & 0xC0u) == 0x80u &&
+        (src[p + 3u] & 0xC0u) == 0x80u && src[p + 4u] == '\'') {
+        return 5u;
+    }
+    if ((c1 & 0xF8u) == 0xF0u && p + 5u < src_len && (src[p + 2u] & 0xC0u) == 0x80u &&
+        (src[p + 3u] & 0xC0u) == 0x80u && (src[p + 4u] & 0xC0u) == 0x80u && src[p + 5u] == '\'') {
+        return 6u;
+    }
+    return 1u;
+}
+
+inline uint decode_char_lit(device const uchar* src, uint p, uint clen) {
+    uchar c1 = src[p + 1u];
+    if (c1 == '\\') {
+        if (clen == 4u) {
+            return decode_escape_char(src[p + 2u]);
+        }
+        if (clen == 6u && src[p + 2u] == 'x') {
+            return (uint(lex_hex_nibble(src[p + 3u])) << 4) | uint(lex_hex_nibble(src[p + 4u]));
+        }
+        uint cp = 0u;
+        for (uint q = p + 4u; q + 2u < p + clen; q++) {
+            cp = (cp << 4) | uint(lex_hex_nibble(src[q]));
+        }
+        return cp;
+    }
+    if (clen == 3u) {
+        return uint(c1);
+    }
+    if (clen == 4u) {
+        return ((uint(c1) & 0x1Fu) << 6) | (uint(src[p + 2u]) & 0x3Fu);
+    }
+    if (clen == 5u) {
+        return ((uint(c1) & 0x0Fu) << 12) | ((uint(src[p + 2u]) & 0x3Fu) << 6) | (uint(src[p + 3u]) & 0x3Fu);
+    }
+    return ((uint(c1) & 0x07u) << 18) | ((uint(src[p + 2u]) & 0x3Fu) << 12) |
+           ((uint(src[p + 3u]) & 0x3Fu) << 6) | (uint(src[p + 4u]) & 0x3Fu);
 }
 
 inline uint scan_ident_end(device const uchar* src, uint start, uint src_len) {
@@ -745,31 +815,34 @@ inline uint2 lex_sync_start(device const uchar* src, uint src_len, uint cid, uin
     uint p = start;
     if (cid > 0u && p < end) {
         if (st == ST_NORM || st == ST_NORM_SLASH) {
-            // 1. Check if a char literal ('x' or '\x') could straddle `start`.
-            // Necessary condition: '\'' in [start-3, start-1] AND '\'' in [start, start+2].
-            // Runs in ~0 cycles on >99.99% of chunks where no apostrophe sits near `start`.
-            uchar b_m1 = src[start - 1u];
-            uchar b_m2 = src[start - 2u];
-            uchar b_m3 = src[start - 3u];
-            uchar b_p0 = src[start];
-            uchar b_p1 = (start + 1u < src_len) ? src[start + 1u] : 0;
-            uchar b_p2 = (start + 2u < src_len) ? src[start + 2u] : 0;
-            if ((b_m1 == '\'' || b_m2 == '\'' || b_m3 == '\'') &&
-                (b_p0 == '\'' || b_p1 == '\'' || b_p2 == '\'')) {
+            // 1. Check if a char literal ('x', '\xHH', '\u{...}', UTF-8) could straddle `start`.
+            // Necessary condition: '\'' in [start-11, start-1] AND '\'' in [start, start+10].
+            // Runs in ~0 cycles on >99.9% of chunks where no apostrophe sits near `start`.
+            bool tick_before = false;
+            uint back_base = start - 11u;
+            for (uint d = 0u; d < 11u; d++) {
+                if (src[back_base + d] == '\'') tick_before = true;
+            }
+            bool tick_after = false;
+            for (uint d = 0u; d < 11u && start + d < src_len; d++) {
+                if (src[start + d] == '\'') tick_after = true;
+            }
+            if (tick_before && tick_after) {
                 // Strictly forward scan over [start - 64, start) to locate the last guaranteed
                 // outside-char-literal sync point, then replay char-literal matching forward.
                 uint win = start - 64u;
                 uint safe = win;
                 uchar prev_c = src[win];
-                if (prev_c == '"' || prev_c == '\n') {
+                if (prev_c == '\n') {
                     safe = win + 1u;
                 }
                 for (uint i = 1u; i < 64u; i++) {
                     uchar ci = src[win + i];
-                    if (ci == '"' || ci == '\n') {
+                    uchar next_c = (win + i + 1u < src_len) ? src[win + i + 1u] : 0;
+                    if (ci == '\n' ||
+                        ((ci == '"' || ci == ';' || ci == ',' || ci == ' ') &&
+                         prev_c != '\'' && prev_c != '\\' && next_c != '\'')) {
                         safe = win + i + 1u;
-                    } else if (prev_c != '\'' && prev_c != '\\' && ci != '\'') {
-                        safe = win + i;
                     }
                     prev_c = ci;
                 }
@@ -1151,10 +1224,10 @@ kernel void lex_fast_emit(
             if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
                 uint clen = match_char_len(src, p + 1u, src_len);
                 if (clen >= 3u) {
-                    uint tdata = (clen == 4u) ? decode_escape_char(src[p + 3u]) : uint(src[p + 2u]);
+                    uint tdata = decode_char_lit(src, p + 1u, clen);
                     uint idx = base + count;
                     out_tokens[idx] = Token{TOK_CHAR, p, 1u + clen, tdata};
-                    out_hi32[idx] = 0u;
+                    out_hi32[idx] = 1u;
                     count++;
                     p += 1u + clen;
                     continue;
@@ -1220,12 +1293,9 @@ kernel void lex_fast_emit(
             uint clen = match_char_len(src, p, src_len);
             uint tkind = TOK_APOSTROPHE;
             uint tdata = 0u;
-            if (clen == 4u) {
+            if (clen >= 3u) {
                 tkind = TOK_CHAR;
-                tdata = decode_escape_char(src[p + 2u]);
-            } else if (clen == 3u) {
-                tkind = TOK_CHAR;
-                tdata = uint(src[p + 1u]);
+                tdata = decode_char_lit(src, p, clen);
             }
             uint idx = base + count;
             out_tokens[idx] = Token{tkind, p, clen, tdata};
@@ -1378,10 +1448,10 @@ kernel void lex_chunk_emit(
                 if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
                     uint clen = match_char_len(src, p + 1u, src_len);
                     if (clen >= 3u) {
-                        uint tdata = (clen == 4u) ? decode_escape_char(src[p + 3u]) : uint(src[p + 2u]);
+                        uint tdata = decode_char_lit(src, p + 1u, clen);
                         uint idx = base + count;
                         out_tokens[idx] = Token{TOK_CHAR, p, 1u + clen, tdata};
-                        out_hi32[idx] = 0u;
+                        out_hi32[idx] = 1u;
                         count++;
                         p += 1u + clen;
                         continue;
@@ -1447,12 +1517,9 @@ kernel void lex_chunk_emit(
                 uint clen = match_char_len(src, p, src_len);
                 uint tkind = TOK_APOSTROPHE;
                 uint tdata = 0u;
-                if (clen == 4u) {
+                if (clen >= 3u) {
                     tkind = TOK_CHAR;
-                    tdata = decode_escape_char(src[p + 2u]);
-                } else if (clen == 3u) {
-                    tkind = TOK_CHAR;
-                    tdata = uint(src[p + 1u]);
+                    tdata = decode_char_lit(src, p, clen);
                 }
                 uint idx = base + count;
                 out_tokens[idx] = Token{tkind, p, clen, tdata};

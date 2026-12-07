@@ -131,6 +131,8 @@ const BCK_HASH_REMOVE: u32 = 0xdb92_15fd;
 const BCK_HASH_SORT: u32 = 0x042b_c8d1;
 const BCK_HASH_EXTEND: u32 = 0xaa7d_7949;
 const BCK_HASH_SWAP: u32 = 0x64ed_874e;
+const BCK_HASH_REVERSE: u32 = 0x2150_6c05;
+const BCK_HASH_FILL: u32 = 0xb1ea_6248;
 
 const BCK_HASH_PRINTLN: u32 = 0x18bf_f8a6;
 const BCK_HASH_EPRINTLN: u32 = 0xf275_020d;
@@ -872,6 +874,8 @@ fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_SORT
             | BCK_HASH_EXTEND
             | BCK_HASH_SWAP
+            | BCK_HASH_REVERSE
+            | BCK_HASH_FILL
     )
 }
 
@@ -3635,6 +3639,89 @@ fn cpu_extract_single_fn(
                         cpu_add_edge(facts, cond_pt, join_pt);
                         ctx.cur_pt = join_pt;
                     }
+                    continue;
+                }
+                if op == TOK_EQ && rhs_start < rhs_end && tokens[rhs_start].kind == TOK_KW_MATCH {
+                    pos = rhs_start + 1;
+                    let sc_start = pos;
+                    let sc_end = cpu_find_cond_end(tokens, sc_start, limit, nc_hashes, nc_mask);
+                    let scrut_pt = cpu_chain_pt(facts, &mut ctx, rhs_start as u32);
+                    let join_pt = cpu_alloc_pt(facts, sc_end as u32);
+                    cpu_scan_expr(
+                        tokens,
+                        sc_start,
+                        sc_end,
+                        nc_hashes,
+                        nc_mask,
+                        cp_hashes,
+                        cp_mask,
+                        method_hashes,
+                        method_kinds,
+                        method_mask,
+                        fn_ret_hashes,
+                        fn_ret_kinds,
+                        fn_ret_mask,
+                        facts,
+                        &ctx,
+                        scrut_pt,
+                        BCK_NO_VAR,
+                        false,
+                        false,
+                    );
+                    if (lv as usize) < BCK_MAX_VARS && scrut_pt != BCK_NO_PT {
+                        let lbit = 1u64 << lv;
+                        facts.pt_mutated[scrut_pt as usize] |= lbit;
+                        facts.pt_def[scrut_pt as usize] |= lbit;
+                        facts.pt_reinit[scrut_pt as usize] |= lbit;
+                    }
+                    pos = sc_end;
+                    if pos < limit && tokens[pos].kind == TOK_LBRACE {
+                        pos += 1;
+                        ctx.scope_depth += 1;
+                        cpu_push_ctrl(&mut ctx, BCK_CTRL_MATCH, scrut_pt, join_pt, lv, 2, 0);
+                    } else {
+                        cpu_add_edge(facts, scrut_pt, join_pt);
+                        ctx.cur_pt = join_pt;
+                    }
+                    continue;
+                }
+                let assign_lbl_loop = op == TOK_EQ
+                    && rhs_start + 3 < rhs_end
+                    && tokens[rhs_start].kind == TOK_APOSTROPHE
+                    && tokens[rhs_start + 1].kind == TOK_IDENT
+                    && tokens[rhs_start + 2].kind == TOK_COLON
+                    && tokens[rhs_start + 3].kind == TOK_KW_LOOP;
+                if op == TOK_EQ && rhs_start < rhs_end && (tokens[rhs_start].kind == TOK_KW_LOOP || assign_lbl_loop) {
+                    let lp_pos = if assign_lbl_loop { rhs_start + 3 } else { rhs_start };
+                    pos = lp_pos + 1;
+                    let hdr_pt = cpu_chain_pt(facts, &mut ctx, lp_pos as u32);
+                    let exit_pt = cpu_alloc_pt(facts, lp_pos as u32);
+                    if (lv as usize) < BCK_MAX_VARS && hdr_pt != BCK_NO_PT {
+                        let lbit = 1u64 << lv;
+                        facts.pt_mutated[hdr_pt as usize] |= lbit;
+                        facts.pt_def[hdr_pt as usize] |= lbit;
+                        facts.pt_reinit[hdr_pt as usize] |= lbit;
+                    }
+                    if pos < limit && tokens[pos].kind == TOK_LBRACE {
+                        pos += 1;
+                        ctx.scope_depth += 1;
+                        cpu_push_ctrl(&mut ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, lv, 0, 0);
+                    } else {
+                        ctx.cur_pt = exit_pt;
+                    }
+                    continue;
+                }
+                if op == TOK_EQ && rhs_start < rhs_end && tokens[rhs_start].kind == TOK_LBRACE {
+                    let bpt = cpu_chain_pt(facts, &mut ctx, rhs_start as u32);
+                    if (lv as usize) < BCK_MAX_VARS && bpt != BCK_NO_PT {
+                        let lbit = 1u64 << lv;
+                        facts.pt_mutated[bpt as usize] |= lbit;
+                        facts.pt_def[bpt as usize] |= lbit;
+                        facts.pt_reinit[bpt as usize] |= lbit;
+                    }
+                    pos = rhs_start + 1;
+                    ctx.scope_depth += 1;
+                    cpu_push_ctrl(&mut ctx, BCK_CTRL_BLOCK, bpt, BCK_NO_PT, lv, 0, 0);
                     continue;
                 }
 

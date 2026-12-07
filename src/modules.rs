@@ -934,20 +934,60 @@ pub fn lex_pre_tokens(src: &str) -> Result<Vec<PreTok>, String> {
             }
         }
 
-        // Char literal (`'a'`, `'\n'`) vs lifetime (`'a`, `'static`, `'_`)
+        // Char literal (`'a'`, `'\n'`, `'\xHH'`, `'\u{...}'`, UTF-8) vs lifetime (`'a`, `'static`, `'_`)
         if c == b'\'' {
             let start = p;
-            if p + 3 < n && bytes[p + 1] == b'\\' && bytes[p + 3] == b'\'' {
-                p += 4;
-                out.push(PreTok {
-                    kind: PreTokKind::Char,
-                    text: src[start..p].to_string(),
-                    span_start: start,
-                    span_end: p,
-                });
-                continue;
+            if p + 3 < n && bytes[p + 1] == b'\\' {
+                if bytes[p + 3] == b'\'' {
+                    p += 4;
+                    out.push(PreTok {
+                        kind: PreTokKind::Char,
+                        text: src[start..p].to_string(),
+                        span_start: start,
+                        span_end: p,
+                    });
+                    continue;
+                }
+                if p + 5 < n
+                    && bytes[p + 2] == b'x'
+                    && bytes[p + 3].is_ascii_hexdigit()
+                    && bytes[p + 4].is_ascii_hexdigit()
+                    && bytes[p + 5] == b'\''
+                {
+                    p += 6;
+                    out.push(PreTok {
+                        kind: PreTokKind::Char,
+                        text: src[start..p].to_string(),
+                        span_start: start,
+                        span_end: p,
+                    });
+                    continue;
+                }
+                if p + 6 < n && bytes[p + 2] == b'u' && bytes[p + 3] == b'{' {
+                    let mut q = p + 4;
+                    let mut digits = 0usize;
+                    while q < n && digits < 6 && bytes[q].is_ascii_hexdigit() {
+                        q += 1;
+                        digits += 1;
+                    }
+                    if digits >= 1 && q + 1 < n && bytes[q] == b'}' && bytes[q + 1] == b'\'' {
+                        p = q + 2;
+                        out.push(PreTok {
+                            kind: PreTokKind::Char,
+                            text: src[start..p].to_string(),
+                            span_start: start,
+                            span_end: p,
+                        });
+                        continue;
+                    }
+                }
             }
-            if p + 2 < n && bytes[p + 1] != b'\'' && bytes[p + 1] != b'\\' && bytes[p + 2] == b'\'' {
+            if p + 2 < n
+                && bytes[p + 1] < 0x80
+                && bytes[p + 1] != b'\''
+                && bytes[p + 1] != b'\\'
+                && bytes[p + 2] == b'\''
+            {
                 p += 3;
                 out.push(PreTok {
                     kind: PreTokKind::Char,
@@ -956,6 +996,28 @@ pub fn lex_pre_tokens(src: &str) -> Result<Vec<PreTok>, String> {
                     span_end: p,
                 });
                 continue;
+            }
+            if p + 2 < n && bytes[p + 1] >= 0x80 {
+                let c1 = bytes[p + 1];
+                let utf8_len = if (c1 & 0xE0) == 0xC0 {
+                    2
+                } else if (c1 & 0xF0) == 0xE0 {
+                    3
+                } else if (c1 & 0xF8) == 0xF0 {
+                    4
+                } else {
+                    0
+                };
+                if utf8_len >= 2 && p + 1 + utf8_len < n && bytes[p + 1 + utf8_len] == b'\'' {
+                    p += 2 + utf8_len;
+                    out.push(PreTok {
+                        kind: PreTokKind::Char,
+                        text: src[start..p].to_string(),
+                        span_start: start,
+                        span_end: p,
+                    });
+                    continue;
+                }
             }
             if p + 1 < n && is_ident_start_byte(bytes[p + 1]) {
                 p += 2;
@@ -3705,6 +3767,14 @@ impl<T> Option<T> {
             Option::<T>::None => default,
         }
     }
+    pub fn expect(self, _msg: &str) -> T {
+        match self {
+            Option::<T>::Some(v) => v,
+            Option::<T>::None => {
+                __eris_trap(2);
+            }
+        }
+    }
 }
 "#;
 
@@ -3747,6 +3817,14 @@ impl<T, E> Result<T, E> {
                 __eris_trap(2);
             }
             Result::<T, E>::Err(e) => e,
+        }
+    }
+    pub fn expect(self, _msg: &str) -> T {
+        match self {
+            Result::<T, E>::Ok(v) => v,
+            Result::<T, E>::Err(_) => {
+                __eris_trap(2);
+            }
         }
     }
 }
@@ -3814,6 +3892,42 @@ impl<T> Vec<T> {
     }
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+    pub fn truncate(&mut self, len: usize) {
+        let l = len as i64;
+        if l < self.len {
+            self.len = l;
+        }
+    }
+    pub fn reserve(&mut self, additional: usize) {
+        let need = self.len + (additional as i64);
+        if need > self.cap {
+            let mut new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+            while new_cap < need {
+                new_cap *= 2;
+            }
+            let old_bytes = self.cap * 8;
+            let new_bytes = new_cap * 8;
+            let new_ptr = if self.ptr == 0 {
+                __eris_alloc(new_bytes)
+            } else {
+                __eris_realloc(self.ptr, old_bytes, new_bytes)
+            };
+            self.ptr = new_ptr;
+            self.cap = new_cap;
+        }
+    }
+    pub fn resize(&mut self, new_len: usize, val: T) {
+        let nl = new_len as i64;
+        if nl <= self.len {
+            self.len = nl;
+        } else {
+            self.reserve((nl - self.len) as usize);
+            while self.len < nl {
+                __eris_store64(self.ptr, self.len * 8, val as i64);
+                self.len += 1;
+            }
+        }
     }
     pub fn swap(&mut self, a: usize, b: usize) {
         let ia = a as i64;
@@ -3961,6 +4075,42 @@ impl VecI64 {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    pub fn truncate(&mut self, len: usize) {
+        let l = len as i64;
+        if l < self.len {
+            self.len = l;
+        }
+    }
+    pub fn reserve(&mut self, additional: usize) {
+        let need = self.len + (additional as i64);
+        if need > self.cap {
+            let mut new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+            while new_cap < need {
+                new_cap *= 2;
+            }
+            let old_bytes = self.cap * 8;
+            let new_bytes = new_cap * 8;
+            let new_ptr = if self.ptr == 0 {
+                __eris_alloc(new_bytes)
+            } else {
+                __eris_realloc(self.ptr, old_bytes, new_bytes)
+            };
+            self.ptr = new_ptr;
+            self.cap = new_cap;
+        }
+    }
+    pub fn resize(&mut self, new_len: usize, val: i64) {
+        let nl = new_len as i64;
+        if nl <= self.len {
+            self.len = nl;
+        } else {
+            self.reserve((nl - self.len) as usize);
+            while self.len < nl {
+                __eris_store64(self.ptr, self.len * 8, val);
+                self.len += 1;
+            }
+        }
+    }
     pub fn swap(&mut self, a: usize, b: usize) {
         let ia = a as i64;
         let ib = b as i64;
@@ -4019,6 +4169,12 @@ impl String {
     }
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+    pub fn truncate(&mut self, new_len: usize) {
+        let nl = new_len as i64;
+        if nl < self.len {
+            self.len = nl;
+        }
     }
     pub fn push_byte(&mut self, b: u8) {
         if self.len >= self.cap {

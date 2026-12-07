@@ -922,6 +922,30 @@ pub fn extract_string_rodata(src: &[u8], tokens: &[Token]) -> (Vec<u8>, Option<(
                             k += 2;
                         }
                     }
+                    b'u' if k + 3 < inner.len() && inner[k + 2] == b'{' => {
+                        let mut q = k + 3;
+                        let mut cp = 0u32;
+                        let mut digits = 0u32;
+                        while q < inner.len() && digits < 6 {
+                            if let Some(d) = hex_nibble(inner[q]) {
+                                cp = (cp << 4) | (d as u32);
+                                q += 1;
+                                digits += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if digits >= 1 && q < inner.len() && inner[q] == b'}' {
+                            if let Some(ch) = char::from_u32(cp) {
+                                let mut buf = [0u8; 4];
+                                rodata.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                            k = q + 1;
+                        } else {
+                            rodata.push(inner[k + 1]);
+                            k += 2;
+                        }
+                    }
                     other => {
                         rodata.push(other);
                         k += 2;
@@ -2353,6 +2377,11 @@ mod tests {
             "fe_emit_pat_binds",
             "fe_emit_seq_eq",
             "fe_emit_seq_pred",
+            "fe_emit_seq_swap",
+            "fe_emit_seq_reverse",
+            "fe_emit_seq_fill",
+            "fe_emit_bit_intrinsic",
+            "fe_emit_sat_arith",
         ] {
             let needle = format!("__attribute__((noinline))\nstatic ");
             let idx = src.find(&format!("{}(", helper)).expect("helper must exist");

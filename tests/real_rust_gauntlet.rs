@@ -1115,6 +1115,31 @@ fn gauntlet_15_mini_lisp_eval() {
 }
 
 #[test]
+fn gauntlet_16_dijkstra_and_lz77() {
+    verify_example_against_rustc("examples/dijkstra_and_lz77.rs", "dijkstra_and_lz77");
+}
+
+#[test]
+fn immutable_slice_swap_reverse_fill_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (idx, body) in [
+        "fn f(s: &[i64]) { s.swap(0, 1); } fn main() { let a = [1, 2]; f(&a[0..2]); }",
+        "fn f(s: &[i64]) { s.reverse(); } fn main() { let a = [1, 2]; f(&a[0..2]); }",
+        "fn f() { let a = [1, 2, 3]; a.fill(9); } fn main() { f(); }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad = dir.join(format!("bad_imm_seq_{}.rs", idx));
+        fs::write(&bad, body).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, false);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "immutable sequence mutation case {} must fail compilation", idx);
+    }
+}
+
+#[test]
 fn struct_match_requires_exhaustive_fallback() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

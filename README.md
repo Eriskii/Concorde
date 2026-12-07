@@ -47,10 +47,10 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
    - 3-level hardware-SIMD (`simd_prefix_exclusive_sum`) `u32` exclusive scan (1,024 elements/TG, up to 1B elements).
    - 3-level associative 16-state DFA transition prefix scan packed in a single `u64`.
 3. **SWAR/LUT Parallel GPU Lexer ([src/shaders/lexer.metal](src/shaders/lexer.metal), [src/lexer_fast.rs](src/lexer_fast.rs))**:
-   - 16-state DFA handling `//`, nested `/* /* /* */ */ */`, escaped strings, 64-bit hex/bin/oct/dec + typed
+   - 16-state DFA handling `//`, nested `/* /* /* */ */ */`, escaped strings (`\xHH`, `\u{...}`), 64-bit hex/bin/oct/dec + typed
      integer suffixes (`u8`/`u32`/`u64`/`usize`/`i32`), pure-integer 128-bit exact IEEE-754 `f64` literal parsing
-     (zero `double` in MSL!), all 29 Rust keywords via packed register comparisons, char (`'a'`, `'\n'`) & byte
-     char (`b'x'`, `b'\xHH'`) literals vs lifetimes (`'a`), `..`, `..=`, `::`, `=>`, `_`, and strictly
+     (zero `double` in MSL!), all 29 Rust keywords via packed register comparisons, full UTF-8 & escaped char (`'é'`, `'€'`, `'🦀'`, `'\x7f'`, `'\u{...}'`)
+     & `u8`-typed byte char (`b'x'`, `b'\xHH'`) literals vs lifetimes (`'a`), `..`, `..=`, `::`, `=>`, `_`, and strictly
      forward-striding chunk-boundary synchronization.
 4. **GPU Generics & Prefix-Sum/Gather Monomorphizer ([src/shaders/generics.metal](src/shaders/generics.metal), [src/generics.rs](src/generics.rs))**:
    - Detects generic `fn`, `struct`, `enum`, and `impl<T>` + `where` clauses; discovers turbofish and type-context
@@ -64,12 +64,14 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      `enum` with payloads & explicit/negative discriminants (`Enum as i64`/`u8`), `trait` & `impl Trait for Type` (including default methods),
      top-level `const` & `static` scalars, fixed-size arrays (`[T; N]` list/repeat in `.rodata`) & `&str`/`&'static str`, `type Alias = ...`,
      exhaustive `match` (enum/tuple/named-struct/tuple-struct destructuring, `@` subpattern bindings, `..`, OR-patterns `|`, inclusive/exclusive/const ranges `..=`/`..`,
-     and `if` guards with exhaustiveness safety), `let` struct/tuple-struct/tuple destructuring, `if let`/`while let`, inline `if`/`else` expressions,
-     labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.min()`, `.max()`, `.to_bits()`, `f64::from_bits`, `as` casts),
-     true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`, `.min()`/`.max()`),
+     and `if` guards with exhaustiveness safety), `let` struct/tuple-struct/tuple destructuring, `if let`/`while let`,
+     control-flow reassignment (`x = if/match/loop/{...}`), inline `{ let ...; expr }` blocks & multi-statement inline `if`/`else` expressions,
+     labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.min()`, `.max()`, `.clamp()`, `.to_bits()`, `f64::from_bits`, `as` casts),
+     true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.saturating_add/sub`, `.rotate_left/right`, `.min()`/`.max()`/`.clamp()`, signed `.abs()`, `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.swap_bytes()`, width-exact compound shifts/ops),
      `u8`/`char` ASCII methods (`is_ascii_digit/alphabetic/alphanumeric/whitespace/hexdigit/lowercase/uppercase`, `to_ascii_lowercase/uppercase`),
-     tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]`, strings `&str` & `String` + `.rodata` (`==`/`!=`, `.starts_with()`, `.ends_with()`, `.contains()`),
-     `Vec<T>` indexing (`v[i]`, `v[i] = x`, `v[i] += y`, `.swap()`, `.reverse()`), closures, `&`/`&mut` references with auto-deref,
+     tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]` (in-place `.swap()`, `.reverse()`, `.fill()` for `u8`, scalars & structs), strings `&str` & `String` + `.rodata` (`==`/`!=`, `.starts_with()`, `.ends_with()`, `.contains()`, `.truncate()`),
+     `Vec<T>` indexing (`v[i]`, `v[i] = x`, `v[i] += y`, `.swap()`, `.reverse()`, `.reserve()`, `.resize()`, `.truncate()`), `Option`/`Result` `.expect()`,
+     closures, `&`/`&mut` references with auto-deref (including `core::ops` `&Primitive` binary auto-deref),
      `for` over ranges (`a..b`/`a..=b`), collections, and iterator adapters (`.iter()`, `.iter_mut()`, `.bytes()`, `.enumerate()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
      and Union-Find typing.
 7. **GPU-Parallel MIR Optimizer v3 ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
@@ -98,9 +100,9 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-15 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+16 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 
@@ -109,7 +111,7 @@ plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and 
 ```sh
 cargo build --release
 
-# Run full test suite + 15-program real-Rust differential gauntlet (100% offline)
+# Run full test suite + 16-program real-Rust differential gauntlet (100% offline)
 cargo test --offline
 
 # Run native ARM64 compute benchmark vs rustc -O0 and rustc -O2

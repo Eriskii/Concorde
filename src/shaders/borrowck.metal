@@ -124,6 +124,8 @@ constant uint BCK_HASH_REMOVE    = 0xdb9215fdu;
 constant uint BCK_HASH_SORT      = 0x042bc8d1u;
 constant uint BCK_HASH_EXTEND    = 0xaa7d7949u;
 constant uint BCK_HASH_SWAP      = 0x64ed874eu;
+constant uint BCK_HASH_REVERSE   = 0x21506c05u;
+constant uint BCK_HASH_FILL      = 0xb1ea6248u;
 
 // Known borrow-only macro hashes (println!, assert_eq!, etc.)
 constant uint BCK_HASH_PRINTLN   = 0x18bff8a6u;
@@ -275,7 +277,7 @@ inline bool bck_is_builtin_noncopy_hash(uint h) {
 inline bool bck_is_mutating_std_method(uint h) {
     return h == BCK_HASH_PUSH || h == BCK_HASH_POP || h == BCK_HASH_CLEAR
         || h == BCK_HASH_INSERT || h == BCK_HASH_REMOVE || h == BCK_HASH_SORT
-        || h == BCK_HASH_EXTEND || h == BCK_HASH_SWAP;
+        || h == BCK_HASH_EXTEND || h == BCK_HASH_SWAP || h == BCK_HASH_REVERSE || h == BCK_HASH_FILL;
 }
 
 inline bool bck_is_borrow_macro_hash(uint h) {
@@ -2899,6 +2901,73 @@ static void bck_extract_single_fn(
                         bck_add_edge(facts, cond_pt, join_pt);
                         ctx.cur_pt = join_pt;
                     }
+                    continue;
+                }
+                if (op == TOK_EQ && rhs_start < rhs_end && tokens[rhs_start].kind == TOK_KW_MATCH) {
+                    pos = rhs_start + 1u;
+                    uint sc_start = pos;
+                    uint sc_end = bck_find_cond_end(tokens, sc_start, limit, noncopy_hashes, noncopy_mask);
+                    uint scrut_pt = bck_chain_pt(facts, ctx, rhs_start);
+                    uint join_pt = bck_alloc_pt(facts, sc_end);
+                    bck_scan_expr(tokens, sc_start, sc_end,
+                        noncopy_hashes, noncopy_mask, copy_hashes, copy_mask,
+                        method_hashes, method_kinds, method_mask,
+                        fn_ret_hashes, fn_ret_kinds, fn_ret_mask,
+                        facts, ctx, scrut_pt, BCK_NO_VAR, false, false);
+                    if (lv < BCK_MAX_VARS && scrut_pt != BCK_NO_PT) {
+                        ulong lbit = 1UL << lv;
+                        facts.pt_mutated[scrut_pt] |= lbit;
+                        facts.pt_def[scrut_pt]     |= lbit;
+                        facts.pt_reinit[scrut_pt]  |= lbit;
+                    }
+                    pos = sc_end;
+                    if (pos < limit && tokens[pos].kind == TOK_LBRACE) {
+                        pos++;
+                        ctx.scope_depth++;
+                        bck_push_ctrl(ctx, BCK_CTRL_MATCH, scrut_pt, join_pt, lv, 2u, 0u);
+                    } else {
+                        bck_add_edge(facts, scrut_pt, join_pt);
+                        ctx.cur_pt = join_pt;
+                    }
+                    continue;
+                }
+                bool assign_lbl_loop = (op == TOK_EQ && rhs_start + 3u < rhs_end
+                    && tokens[rhs_start].kind == TOK_APOSTROPHE
+                    && tokens[rhs_start + 1u].kind == TOK_IDENT
+                    && tokens[rhs_start + 2u].kind == TOK_COLON
+                    && tokens[rhs_start + 3u].kind == TOK_KW_LOOP);
+                if (op == TOK_EQ && rhs_start < rhs_end &&
+                    (tokens[rhs_start].kind == TOK_KW_LOOP || assign_lbl_loop)) {
+                    uint lp_pos = assign_lbl_loop ? (rhs_start + 3u) : rhs_start;
+                    pos = lp_pos + 1u;
+                    uint hdr_pt = bck_chain_pt(facts, ctx, lp_pos);
+                    uint exit_pt = bck_alloc_pt(facts, lp_pos);
+                    if (lv < BCK_MAX_VARS && hdr_pt != BCK_NO_PT) {
+                        ulong lbit = 1UL << lv;
+                        facts.pt_mutated[hdr_pt] |= lbit;
+                        facts.pt_def[hdr_pt]     |= lbit;
+                        facts.pt_reinit[hdr_pt]  |= lbit;
+                    }
+                    if (pos < limit && tokens[pos].kind == TOK_LBRACE) {
+                        pos++;
+                        ctx.scope_depth++;
+                        bck_push_ctrl(ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, lv, 0u, 0u);
+                    } else {
+                        ctx.cur_pt = exit_pt;
+                    }
+                    continue;
+                }
+                if (op == TOK_EQ && rhs_start < rhs_end && tokens[rhs_start].kind == TOK_LBRACE) {
+                    uint bpt = bck_chain_pt(facts, ctx, rhs_start);
+                    if (lv < BCK_MAX_VARS && bpt != BCK_NO_PT) {
+                        ulong lbit = 1UL << lv;
+                        facts.pt_mutated[bpt] |= lbit;
+                        facts.pt_def[bpt]     |= lbit;
+                        facts.pt_reinit[bpt]  |= lbit;
+                    }
+                    pos = rhs_start + 1u;
+                    ctx.scope_depth++;
+                    bck_push_ctrl(ctx, BCK_CTRL_BLOCK, bpt, BCK_NO_PT, lv, 0u, 0u);
                     continue;
                 }
 

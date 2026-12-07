@@ -640,6 +640,16 @@ fn scan_and_parse_num_cpu(src: &[u8], p: usize) -> (usize, u32, u64) {
 }
 
 #[inline]
+fn lex_hex_nibble_cpu(c: u8) -> i32 {
+    match c {
+        b'0'..=b'9' => (c - b'0') as i32,
+        b'a'..=b'f' => (c - b'a') as i32 + 10,
+        b'A'..=b'F' => (c - b'A') as i32 + 10,
+        _ => -1,
+    }
+}
+
+#[inline]
 fn decode_escape_cpu(e: u8) -> u32 {
     match e {
         b'n' => 10,
@@ -651,6 +661,98 @@ fn decode_escape_cpu(e: u8) -> u32 {
         b'"' => 34,
         other => other as u32,
     }
+}
+
+#[inline]
+fn match_char_len_cpu(src: &[u8], p: usize) -> usize {
+    let n = src.len();
+    if p + 2 >= n {
+        return 1;
+    }
+    let c1 = src[p + 1];
+    if c1 == b'\\' {
+        if p + 3 < n && src[p + 3] == b'\'' {
+            return 4;
+        }
+        if p + 5 < n
+            && src[p + 2] == b'x'
+            && lex_hex_nibble_cpu(src[p + 3]) >= 0
+            && lex_hex_nibble_cpu(src[p + 4]) >= 0
+            && src[p + 5] == b'\''
+        {
+            return 6;
+        }
+        if p + 6 < n && src[p + 2] == b'u' && src[p + 3] == b'{' {
+            let mut q = p + 4;
+            let mut digits = 0usize;
+            while q < n && digits < 6 && lex_hex_nibble_cpu(src[q]) >= 0 {
+                q += 1;
+                digits += 1;
+            }
+            if digits >= 1 && q + 1 < n && src[q] == b'}' && src[q + 1] == b'\'' {
+                return (q + 2) - p;
+            }
+        }
+        return 1;
+    }
+    if c1 < 0x80 {
+        if c1 != b'\'' && src[p + 2] == b'\'' {
+            return 3;
+        }
+        return 1;
+    }
+    if (c1 & 0xE0) == 0xC0 && p + 3 < n && (src[p + 2] & 0xC0) == 0x80 && src[p + 3] == b'\'' {
+        return 4;
+    }
+    if (c1 & 0xF0) == 0xE0
+        && p + 4 < n
+        && (src[p + 2] & 0xC0) == 0x80
+        && (src[p + 3] & 0xC0) == 0x80
+        && src[p + 4] == b'\''
+    {
+        return 5;
+    }
+    if (c1 & 0xF8) == 0xF0
+        && p + 5 < n
+        && (src[p + 2] & 0xC0) == 0x80
+        && (src[p + 3] & 0xC0) == 0x80
+        && (src[p + 4] & 0xC0) == 0x80
+        && src[p + 5] == b'\''
+    {
+        return 6;
+    }
+    1
+}
+
+#[inline]
+fn decode_char_lit_cpu(src: &[u8], p: usize, clen: usize) -> u32 {
+    let c1 = src[p + 1];
+    if c1 == b'\\' {
+        if clen == 4 {
+            return decode_escape_cpu(src[p + 2]);
+        }
+        if clen == 6 && src[p + 2] == b'x' {
+            return ((lex_hex_nibble_cpu(src[p + 3]) as u32) << 4) | (lex_hex_nibble_cpu(src[p + 4]) as u32);
+        }
+        let mut cp = 0u32;
+        for q in (p + 4)..(p + clen - 2) {
+            cp = (cp << 4) | (lex_hex_nibble_cpu(src[q]) as u32);
+        }
+        return cp;
+    }
+    if clen == 3 {
+        return c1 as u32;
+    }
+    if clen == 4 {
+        return (((c1 as u32) & 0x1F) << 6) | ((src[p + 2] as u32) & 0x3F);
+    }
+    if clen == 5 {
+        return (((c1 as u32) & 0x0F) << 12) | (((src[p + 2] as u32) & 0x3F) << 6) | ((src[p + 3] as u32) & 0x3F);
+    }
+    (((c1 as u32) & 0x07) << 18)
+        | (((src[p + 2] as u32) & 0x3F) << 12)
+        | (((src[p + 3] as u32) & 0x3F) << 6)
+        | ((src[p + 4] as u32) & 0x3F)
 }
 
 /// Pure-CPU reference lexer returning `(kind, offset, len, data, hi32)` for every token.
@@ -726,33 +828,27 @@ pub fn cpu_reference_lex(src: &[u8]) -> Vec<(u32, u32, u32, u32, u32)> {
             continue;
         }
 
-        // Byte char literal (`b'x'`, `b'\n'`)
+        // Byte char literal (`b'x'`, `b'\n'`, `b'\xHH'`)
         if c == b'b' && p + 1 < n && src[p + 1] == b'\'' {
-            if p + 4 < n && src[p + 2] == b'\\' && src[p + 4] == b'\'' {
-                let val = decode_escape_cpu(src[p + 3]);
-                out.push((TOK_CHAR, p as u32, 5, val, 0));
-                p += 5;
-                continue;
-            } else if p + 3 < n && src[p + 2] != b'\'' && src[p + 2] != b'\\' && src[p + 3] == b'\'' {
-                out.push((TOK_CHAR, p as u32, 4, src[p + 2] as u32, 0));
-                p += 4;
+            let clen = match_char_len_cpu(src, p + 1);
+            if clen >= 3 {
+                let val = decode_char_lit_cpu(src, p + 1, clen);
+                out.push((TOK_CHAR, p as u32, (1 + clen) as u32, val, 1));
+                p += 1 + clen;
                 continue;
             }
         }
 
-        // Char literal (`'x'`, `'\n'`) vs lifetime apostrophe (`'a`, `'static`)
+        // Char literal (`'x'`, `'\n'`, `'\xHH'`, `'\u{...}'`, UTF-8) vs lifetime apostrophe (`'a`, `'static`)
         if c == b'\'' {
-            if p + 3 < n && src[p + 1] == b'\\' && src[p + 3] == b'\'' {
-                let val = decode_escape_cpu(src[p + 2]);
-                out.push((TOK_CHAR, p as u32, 4, val, 0));
-                p += 4;
-            } else if p + 2 < n && src[p + 1] != b'\'' && src[p + 1] != b'\\' && src[p + 2] == b'\'' {
-                out.push((TOK_CHAR, p as u32, 3, src[p + 1] as u32, 0));
-                p += 3;
+            let clen = match_char_len_cpu(src, p);
+            if clen >= 3 {
+                let val = decode_char_lit_cpu(src, p, clen);
+                out.push((TOK_CHAR, p as u32, clen as u32, val, 0));
             } else {
                 out.push((TOK_APOSTROPHE, p as u32, 1, 0, 0));
-                p += 1;
             }
+            p += clen;
             continue;
         }
 
@@ -1453,40 +1549,43 @@ mod tests {
     }
 
     fn match_char_len_sim(src: &[u8], p: usize) -> usize {
-        if p + 3 < src.len() && src[p + 1] == b'\\' && src[p + 3] == b'\'' {
-            4
-        } else if p + 2 < src.len() && src[p + 1] != b'\'' && src[p + 1] != b'\\' && src[p + 2] == b'\'' {
-            3
-        } else {
-            1
-        }
+        match_char_len_cpu(src, p)
     }
 
     fn sim_lex_sync_start(src: &[u8], cid: usize, start: usize, end: usize, mut st: u32) -> (usize, u32) {
         let mut p = start;
         if cid > 0 && p < end {
             if st == ST_NORM || st == ST_NORM_SLASH {
-                let b_m1 = src[start - 1];
-                let b_m2 = src[start - 2];
-                let b_m3 = src[start - 3];
-                let b_p0 = src[start];
-                let b_p1 = if start + 1 < src.len() { src[start + 1] } else { 0 };
-                let b_p2 = if start + 2 < src.len() { src[start + 2] } else { 0 };
-                if (b_m1 == b'\'' || b_m2 == b'\'' || b_m3 == b'\'')
-                    && (b_p0 == b'\'' || b_p1 == b'\'' || b_p2 == b'\'')
-                {
+                let mut tick_before = false;
+                let back_base = start - 11;
+                for d in 0..11usize {
+                    if src[back_base + d] == b'\'' {
+                        tick_before = true;
+                    }
+                }
+                let mut tick_after = false;
+                for d in 0..11usize {
+                    if start + d < src.len() && src[start + d] == b'\'' {
+                        tick_after = true;
+                    }
+                }
+                if tick_before && tick_after {
                     let win = start - 64;
                     let mut safe = win;
                     let mut prev_c = src[win];
-                    if prev_c == b'"' || prev_c == b'\n' {
+                    if prev_c == b'\n' {
                         safe = win + 1;
                     }
                     for i in 1..64usize {
                         let ci = src[win + i];
-                        if ci == b'"' || ci == b'\n' {
+                        let next_c = if win + i + 1 < src.len() { src[win + i + 1] } else { 0 };
+                        if ci == b'\n'
+                            || ((ci == b'"' || ci == b';' || ci == b',' || ci == b' ')
+                                && prev_c != b'\''
+                                && prev_c != b'\\'
+                                && next_c != b'\'')
+                        {
                             safe = win + i + 1;
-                        } else if prev_c != b'\'' && prev_c != b'\\' && ci != b'\'' {
-                            safe = win + i;
                         }
                         prev_c = ci;
                     }
@@ -1773,8 +1872,8 @@ mod tests {
                     if c == b'b' && p + 1 < n && src[p + 1] == b'\'' {
                         let clen = match_char_len_sim(src, p + 1);
                         if clen >= 3 {
-                            let td = if clen == 4 { decode_escape_cpu(src[p + 3]) } else { src[p + 2] as u32 };
-                            chunk_toks.push((TOK_CHAR, p as u32, (1 + clen) as u32, td, 0));
+                            let td = decode_char_lit_cpu(src, p + 1, clen);
+                            chunk_toks.push((TOK_CHAR, p as u32, (1 + clen) as u32, td, 1));
                             p += 1 + clen;
                             continue;
                         }
@@ -1828,13 +1927,8 @@ mod tests {
                     chunk_toks.push((TOK_STRING, s as u32, (p - s) as u32, 0, 0));
                 } else if c == b'\'' {
                     let clen = match_char_len_sim(src, p);
-                    let (tk, td) = if clen == 4 {
-                        (TOK_CHAR, decode_escape_cpu(src[p + 2]))
-                    } else if clen == 3 {
-                        (TOK_CHAR, src[p + 1] as u32)
-                    } else {
-                        (TOK_APOSTROPHE, 0)
-                    };
+                    let (tk, td) =
+                        if clen >= 3 { (TOK_CHAR, decode_char_lit_cpu(src, p, clen)) } else { (TOK_APOSTROPHE, 0) };
                     chunk_toks.push((tk, p as u32, clen as u32, td, 0));
                     p += clen;
                 } else if is_op_char_sim(c) {
@@ -1989,5 +2083,35 @@ mod tests {
         assert_eq!(nested[5].0, TOK_DOT_DOT);
         assert_eq!(nested[6].0, TOK_FLOAT);
         assert_eq!((nested[6].3 as u64) | ((nested[6].4 as u64) << 32), 1.0f64.to_bits());
+    }
+
+    #[test]
+    fn test_utf8_and_escape_char_literals_and_chunk_boundaries() {
+        let src = "'é' '€' '🦀' '\\x7f' b'\\x0c' '\\u{1F980}' '\\u{03BB}' 'outer: loop { break 'outer; }";
+        let toks = cpu_reference_lex(src.as_bytes());
+        assert_eq!(toks[0].0, TOK_CHAR);
+        assert_eq!(toks[0].3, 'é' as u32);
+        assert_eq!(toks[1].0, TOK_CHAR);
+        assert_eq!(toks[1].3, '€' as u32);
+        assert_eq!(toks[2].0, TOK_CHAR);
+        assert_eq!(toks[2].3, '🦀' as u32);
+        assert_eq!(toks[3].0, TOK_CHAR);
+        assert_eq!(toks[3].3, 0x7f);
+        assert_eq!(toks[4].0, TOK_CHAR);
+        assert_eq!(toks[4].3, 0x0c);
+        assert_eq!(toks[5].0, TOK_CHAR);
+        assert_eq!(toks[5].3, 0x1F980);
+        assert_eq!(toks[6].0, TOK_CHAR);
+        assert_eq!(toks[6].3, 0x03BB);
+        assert_eq!(toks[7].0, TOK_APOSTROPHE);
+
+        // Verify exact chunk-boundary sync at every offset across 64B and 256B boundaries
+        for pad in 50..80usize {
+            let mut s = " ".repeat(pad);
+            s.push_str(src);
+            let exp = cpu_reference_lex(s.as_bytes());
+            assert_eq!(sim_parallel_gpu_lex(s.as_bytes(), FAST_LEX_CHUNK_SIZE), exp, "64B mismatch at pad={}", pad);
+            assert_eq!(sim_parallel_gpu_lex(s.as_bytes(), LEX_CHUNK_SIZE), exp, "256B mismatch at pad={}", pad);
+        }
     }
 }

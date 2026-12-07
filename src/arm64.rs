@@ -83,7 +83,8 @@ pub mod enc {
     pub const COND_HS: u32 = 0x2; // unsigned >=
     pub const COND_LO: u32 = 0x3; // unsigned < (CC)
     pub const COND_MI: u32 = 0x4; // negative / IEEE-754 f64 <
-    pub const COND_HI: u32 = 0x8; // unsigned >
+    pub const COND_PL: u32 = 0x5; // positive or zero / IEEE-754 !(f64 <)
+    pub const COND_HI: u32 = 0x8; // unsigned > / IEEE-754 !(f64 <=)
     pub const COND_LS: u32 = 0x9; // unsigned <= / IEEE-754 f64 <=
     pub const COND_GE: u32 = 0xA; // signed >= / IEEE-754 f64 >=
     pub const COND_LT: u32 = 0xB; // signed <
@@ -260,6 +261,18 @@ pub mod enc {
     #[inline]
     pub const fn eor_reg(rd: u32, rn: u32, rm: u32) -> u32 {
         0xCA00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `EOR Xd, Xn, #0x8000_0000_0000_0000` (1-cycle IEEE-754 f64 sign-bit negate in GPR).
+    #[inline]
+    pub const fn eor_imm_signbit(rd: u32, rn: u32) -> u32 {
+        0xD241_0000 | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `AND Xd, Xn, #0x7FFF_FFFF_FFFF_FFFF` (1-cycle IEEE-754 f64 abs in GPR).
+    #[inline]
+    pub const fn and_imm_clear_signbit(rd: u32, rn: u32) -> u32 {
+        0x9240_F800 | ((rn & 31) << 5) | (rd & 31)
     }
 
     #[inline]
@@ -964,7 +977,11 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
             let (op0, a0, b0, c0, imm0) = decode_insn(prog.code[start]);
             let (op1, a1, _, _, _) = decode_insn(prog.code[start + 1]);
             let p_lim = f.param_count as u8;
-            let guard_ok = op0 == OP_CMP_JZ && imm0 == 2 && a0 < p_lim && ((c0 & CMP_FLAG_IMM8) != 0 || b0 < p_lim);
+            let guard_ok = op0 == OP_CMP_JZ
+                && (c0 & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) == 0
+                && imm0 == 2
+                && a0 < p_lim
+                && ((c0 & CMP_FLAG_IMM8) != 0 || b0 < p_lim);
             let ret_ok = (op1 == OP_RET && a1 < p_lim) || op1 == OP_RET_VOID;
             if guard_ok && ret_ok {
                 let mut inner_jump_hits_head = false;
@@ -1773,6 +1790,42 @@ mod cpu_ref {
         }
     }
 
+    /// Exact AArch64 `B.cond` condition code for IEEE-754 `f64` `OP_CMP_JZ` (preserves NaN semantics!).
+    #[inline]
+    fn cmp_float_jump_cond(c_flags: u32) -> u32 {
+        let cc = (c_flags & 7) as u8;
+        let is_jnz = (c_flags & (CMP_FLAG_JNZ as u32)) != 0;
+        if is_jnz {
+            match cc {
+                CMP_COND_EQ => COND_EQ,
+                CMP_COND_NE => COND_NE,
+                CMP_COND_LT => COND_MI,
+                CMP_COND_GE => COND_GE,
+                CMP_COND_LE => COND_LS,
+                _ => COND_GT,
+            }
+        } else {
+            match cc {
+                CMP_COND_EQ => COND_NE,
+                CMP_COND_NE => COND_EQ,
+                CMP_COND_LT => COND_PL,
+                CMP_COND_GE => COND_LT,
+                CMP_COND_LE => COND_HI,
+                _ => COND_LE,
+            }
+        }
+    }
+
+    /// Returns true if an integer `OP_CMP_JZ` compares against `#0` with `EQ`/`NE` and can use 1-insn `CBZ`/`CBNZ`.
+    #[inline]
+    fn is_cmp_jz_cbz(c_u8: u8, b: u32, short_br: bool) -> bool {
+        short_br
+            && (c_u8 & CMP_FLAG_FLOAT) == 0
+            && (c_u8 & CMP_FLAG_IMM8) != 0
+            && b == 0
+            && ((c_u8 & 7) == CMP_COND_EQ || (c_u8 & 7) == CMP_COND_NE)
+    }
+
     #[inline]
     fn fn_fixed_sp(f: Arm64FnMeta) -> bool {
         !fn_needs_x19(f) && ((f.max_regs & A64_FN_NO_ALLOCA) != 0)
@@ -1970,13 +2023,12 @@ mod cpu_ref {
             OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
             | OP_LSHR => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
             OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
-            OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
-                count_load_vr(f, b) + 1 + count_store_vr(f, a)
-            }
+            OP_NEG | OP_BIT_NOT | OP_FNEG | OP_FABS | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
+            | OP_ROR_IMM => count_load_vr(f, b) + 1 + count_store_vr(f, a),
             OP_NOT | OP_BOOL_NORM | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                 count_load_vr(f, b) + 2 + count_store_vr(f, a)
             }
-            OP_FNEG | OP_FSQRT | OP_FABS => count_load_vr(f, b) + 3 + count_store_vr(f, a),
+            OP_FSQRT => count_load_vr(f, b) + 3 + count_store_vr(f, a),
             OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV | OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
                 count_load_vr(f, b) + count_load_vr(f, c) + 4 + count_store_vr(f, a)
             }
@@ -1986,8 +2038,14 @@ mod cpu_ref {
             OP_JMP => 1,
             OP_JZ | OP_JNZ => count_load_vr(f, a) + if short_br { 1 } else { 2 },
             OP_CMP_JZ => {
-                let cmp_w = if (c_u8 & CMP_FLAG_IMM8) != 0 { 1 } else { count_load_vr(f, b) + 1 };
-                count_load_vr(f, a) + cmp_w + if short_br { 1 } else { 2 }
+                if (c_u8 & CMP_FLAG_FLOAT) != 0 {
+                    count_load_vr(f, a) + count_load_vr(f, b) + 3 + if short_br { 1 } else { 2 }
+                } else if is_cmp_jz_cbz(c_u8, b, short_br) {
+                    count_load_vr(f, a) + 1
+                } else {
+                    let cmp_w = if (c_u8 & CMP_FLAG_IMM8) != 0 { 1 } else { count_load_vr(f, b) + 1 };
+                    count_load_vr(f, a) + cmp_w + if short_br { 1 } else { 2 }
+                }
             }
             OP_BOUNDS_CHK => {
                 let cmp_w = if c != 0 {
@@ -2009,7 +2067,16 @@ mod cpu_ref {
                 sp_adj * 2 + stack_w + reg_args + 2
             }
             OP_RET | OP_RET_VOID => count_epilogue(f, op, a),
-            OP_ALLOCA => 6 + count_adjust_sp(alloca_aligned(imm)),
+            OP_ALLOCA => {
+                let aligned = alloca_aligned(imm);
+                if aligned == 16 {
+                    3 + count_store_vr(f, a)
+                } else if aligned == 32 {
+                    4 + count_store_vr(f, a)
+                } else {
+                    6 + count_adjust_sp(aligned)
+                }
+            }
             OP_LOAD64 => {
                 if is_scaled_uoff64(imm) {
                     count_load_vr(f, b) + 1 + count_store_vr(f, a)
@@ -2199,17 +2266,19 @@ mod cpu_ref {
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
-            OP_FNEG | OP_FSQRT | OP_FABS => {
+            OP_FNEG | OP_FABS => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = if op == OP_FNEG { eor_imm_signbit(ra, rb) } else { and_imm_clear_signbit(ra, rb) };
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_FSQRT => {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
                 let ra = dst_vr(f, a, 9);
                 out[pos] = fmov_d_x(0, rb);
                 pos += 1;
-                out[pos] = match op {
-                    OP_FNEG => fneg(0, 0),
-                    OP_FSQRT => fsqrt(0, 0),
-                    OP_FABS => fabs(0, 0),
-                    _ => unreachable!(),
-                };
+                out[pos] = fsqrt(0, 0);
                 pos += 1;
                 out[pos] = fmov_x_d(ra, 0);
                 pos += 1;
@@ -2340,17 +2409,6 @@ mod cpu_ref {
                 }
             }
             OP_CMP_JZ => {
-                let ra = emit_load_vr(out, &mut pos, f, a, 9);
-                if (c_u8 & CMP_FLAG_IMM8) != 0 {
-                    out[pos] = cmp_imm(ra, b);
-                    pos += 1;
-                } else {
-                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
-                    out[pos] = cmp_reg(ra, rb);
-                    pos += 1;
-                }
-                let true_cond = cmp_cond_to_a64(c);
-                let false_cond = true_cond ^ 1;
                 let target_mir_s = (gid_u32 as i32).wrapping_add(imm);
                 let mut target_word = pos as u32;
                 if target_mir_s >= 0 && (target_mir_s as u32) < total_insns {
@@ -2360,16 +2418,54 @@ mod cpu_ref {
                         target_word += fn_prolog_len;
                     }
                 }
-                if short_br {
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                if (c_u8 & CMP_FLAG_FLOAT) != 0 {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                    out[pos] = fmov_d_x(0, ra);
+                    pos += 1;
+                    out[pos] = fmov_d_x(1, rb);
+                    pos += 1;
+                    out[pos] = fcmp(0, 1);
+                    pos += 1;
+                    let jcond = cmp_float_jump_cond(c);
+                    if short_br {
+                        let rel = (target_word as i32) - (pos as i32);
+                        out[pos] = b_cond(jcond, rel);
+                        pos += 1;
+                    } else {
+                        out[pos] = b_cond(jcond ^ 1, 2);
+                        pos += 1;
+                        let rel = (target_word as i32) - (pos as i32);
+                        out[pos] = self::b(rel);
+                        pos += 1;
+                    }
+                } else if is_cmp_jz_cbz(c_u8, b, short_br) {
                     let rel = (target_word as i32) - (pos as i32);
-                    out[pos] = b_cond(false_cond, rel);
+                    let jump_if_zero = ((c_u8 & 7) == CMP_COND_NE) ^ ((c_u8 & CMP_FLAG_JNZ) != 0);
+                    out[pos] = if jump_if_zero { cbz(ra, rel) } else { cbnz(ra, rel) };
                     pos += 1;
                 } else {
-                    out[pos] = b_cond(true_cond, 2);
-                    pos += 1;
-                    let rel = (target_word as i32) - (pos as i32);
-                    out[pos] = self::b(rel);
-                    pos += 1;
+                    if (c_u8 & CMP_FLAG_IMM8) != 0 {
+                        out[pos] = cmp_imm(ra, b);
+                        pos += 1;
+                    } else {
+                        let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                        out[pos] = cmp_reg(ra, rb);
+                        pos += 1;
+                    }
+                    let true_cond = cmp_cond_to_a64(c);
+                    let jcond = if (c_u8 & CMP_FLAG_JNZ) != 0 { true_cond } else { true_cond ^ 1 };
+                    if short_br {
+                        let rel = (target_word as i32) - (pos as i32);
+                        out[pos] = b_cond(jcond, rel);
+                        pos += 1;
+                    } else {
+                        out[pos] = b_cond(jcond ^ 1, 2);
+                        pos += 1;
+                        let rel = (target_word as i32) - (pos as i32);
+                        out[pos] = self::b(rel);
+                        pos += 1;
+                    }
                 }
             }
             OP_BOUNDS_CHK => {
@@ -2434,27 +2530,42 @@ mod cpu_ref {
             }
             OP_ALLOCA => {
                 let aligned = alloca_aligned(imm);
-                out[pos] = mov_sp(11, 31);
-                pos += 1;
-                pos = emit_sub_sp(out, pos, aligned, 10);
-                if is_hw(f, a) {
-                    let ra = hw_reg(f, a);
+                if aligned == 16 || aligned == 32 {
+                    out[pos] = sub_imm(31, 31, aligned, 0);
+                    pos += 1;
+                    out[pos] = stp_off(31, 31, 31, 0);
+                    pos += 1;
+                    if aligned == 32 {
+                        out[pos] = stp_off(31, 31, 31, 2);
+                        pos += 1;
+                    }
+                    let ra = dst_vr(f, a, 9);
                     out[pos] = mov_sp(ra, 31);
                     pos += 1;
-                    out[pos] = mov_reg(9, ra);
-                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
                 } else {
-                    out[pos] = mov_sp(9, 31);
+                    out[pos] = mov_sp(11, 31);
                     pos += 1;
-                    out[pos] = str_uoff(9, 19, a - fn_spill_base(f));
+                    pos = emit_sub_sp(out, pos, aligned, 10);
+                    if is_hw(f, a) {
+                        let ra = hw_reg(f, a);
+                        out[pos] = mov_sp(ra, 31);
+                        pos += 1;
+                        out[pos] = mov_reg(9, ra);
+                        pos += 1;
+                    } else {
+                        out[pos] = mov_sp(9, 31);
+                        pos += 1;
+                        out[pos] = str_uoff(9, 19, a - fn_spill_base(f));
+                        pos += 1;
+                    }
+                    out[pos] = stp_post(31, 31, 9, 2);
+                    pos += 1;
+                    out[pos] = cmp_reg(9, 11);
+                    pos += 1;
+                    out[pos] = b_cond(COND_LO, -2);
                     pos += 1;
                 }
-                out[pos] = stp_post(31, 31, 9, 2);
-                pos += 1;
-                out[pos] = cmp_reg(9, 11);
-                pos += 1;
-                out[pos] = b_cond(COND_LO, -2);
-                pos += 1;
             }
             OP_LOAD64 => {
                 if is_scaled_uoff64(imm) {
@@ -3582,5 +3693,99 @@ mod tests {
                 n
             );
         }
+    }
+
+    #[test]
+    fn test_jit_m10_fneg_fabs_fcmp_jz_nan_cbz_and_small_alloca() {
+        let fneg_fn = vec![encode_insn(OP_FNEG, 1, 0, 0, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let fabs_fn = vec![encode_insn(OP_FABS, 1, 0, 0, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+
+        let mut fcmp_fns: Vec<(&str, u32, u32, Vec<u64>)> =
+            vec![("fneg_fn", 1, 2, fneg_fn), ("fabs_fn", 1, 2, fabs_fn)];
+        let cases: [(&str, u8); 12] = [
+            ("feq_jz", CMP_COND_EQ | CMP_FLAG_FLOAT),
+            ("fne_jz", CMP_COND_NE | CMP_FLAG_FLOAT),
+            ("flt_jz", CMP_COND_LT | CMP_FLAG_FLOAT),
+            ("fle_jz", CMP_COND_LE | CMP_FLAG_FLOAT),
+            ("fgt_jz", CMP_COND_GT | CMP_FLAG_FLOAT),
+            ("fge_jz", CMP_COND_GE | CMP_FLAG_FLOAT),
+            ("feq_jnz", CMP_COND_EQ | CMP_FLAG_FLOAT | CMP_FLAG_JNZ),
+            ("fne_jnz", CMP_COND_NE | CMP_FLAG_FLOAT | CMP_FLAG_JNZ),
+            ("flt_jnz", CMP_COND_LT | CMP_FLAG_FLOAT | CMP_FLAG_JNZ),
+            ("fle_jnz", CMP_COND_LE | CMP_FLAG_FLOAT | CMP_FLAG_JNZ),
+            ("fgt_jnz", CMP_COND_GT | CMP_FLAG_FLOAT | CMP_FLAG_JNZ),
+            ("fge_jnz", CMP_COND_GE | CMP_FLAG_FLOAT | CMP_FLAG_JNZ),
+        ];
+        for (name, flags) in cases {
+            fcmp_fns.push((
+                name,
+                2,
+                3,
+                vec![
+                    encode_insn(OP_CMP_JZ, 0, 1, flags, 3),
+                    encode_insn(OP_LOAD_IMM, 2, 0, 0, 1),
+                    encode_insn(OP_RET, 2, 0, 0, 0),
+                    encode_insn(OP_LOAD_IMM, 2, 0, 0, 100),
+                    encode_insn(OP_RET, 2, 0, 0, 0),
+                ],
+            ));
+        }
+
+        fcmp_fns.push((
+            "cbz_and_small_alloca",
+            1,
+            6,
+            vec![
+                encode_insn(OP_ALLOCA, 1, 0, 0, 16),
+                encode_insn(OP_ALLOCA, 2, 0, 0, 32),
+                encode_insn(OP_LOAD64, 3, 1, 0, 8),
+                encode_insn(OP_LOAD64, 4, 2, 0, 24),
+                encode_insn(OP_ADD, 5, 3, 4, 0),
+                encode_insn(OP_CMP_JZ, 0, 0, CMP_COND_EQ | CMP_FLAG_IMM8, 3),
+                encode_insn(OP_ADD_IMM, 5, 5, 0, 77),
+                encode_insn(OP_RET, 5, 0, 0, 0),
+                encode_insn(OP_CMP_JZ, 0, 0, CMP_COND_NE | CMP_FLAG_IMM8, 3),
+                encode_insn(OP_ADD_IMM, 5, 5, 0, 99),
+                encode_insn(OP_RET, 5, 0, 0, 0),
+                encode_insn(OP_RET, 5, 0, 0, 0),
+            ],
+        ));
+
+        let prog = make_program(fcmp_fns);
+        let jit = Arm64Backend::compile_cpu_reference(&prog).unwrap().into_jit().unwrap();
+
+        for x in [0.0f64, -0.0, 3.25, -7.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN] {
+            let bits = x.to_bits() as i64;
+            assert_eq!(jit.call("fneg_fn", &[bits]).unwrap(), (-x).to_bits() as i64);
+            assert_eq!(jit.call("fabs_fn", &[bits]).unwrap(), x.abs().to_bits() as i64);
+        }
+
+        let pairs = [
+            (1.0f64, 2.0f64),
+            (2.0, 2.0),
+            (3.0, 2.0),
+            (-0.0, 0.0),
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+        ];
+        for (name, _) in cases {
+            for (l, r) in pairs {
+                let lb = l.to_bits() as i64;
+                let rb = r.to_bits() as i64;
+                assert_eq!(
+                    jit.call(name, &[lb, rb]).unwrap(),
+                    vm::execute(&prog, name, &[lb, rb]).unwrap(),
+                    "float CMP_JZ mismatch on {}({}, {})",
+                    name,
+                    l,
+                    r
+                );
+            }
+        }
+
+        assert_eq!(jit.call("cbz_and_small_alloca", &[0]).unwrap(), 77);
+        assert_eq!(jit.call("cbz_and_small_alloca", &[5]).unwrap(), 99);
+        assert_eq!(jit.call("cbz_and_small_alloca", &[-1]).unwrap(), 99);
     }
 }

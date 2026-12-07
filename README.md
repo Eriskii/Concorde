@@ -27,9 +27,10 @@ Workload: recursive `fib(35)` + `500× Sieve(4096)` + `200× Quicksort(256)` + `
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | M4 Baseline (stack vregs) | 789 | 2,542 words (9.9 KB) | 98.13 ms | 0.69× | 4.64× slower | 59.78 ms | 17.42 ms | 5.38 ms | 16.65 ms |
 | M5 (MIR Opt v1 + HW RegAlloc + Leaf12 + Shrink-Wrap) | 508 | 1,229 words (4.8 KB) | 29.61 ms | 1.84× faster | 1.86× of -O2 | 18.74 ms | 2.71 ms | 1.39 ms | 3.15 ms |
-| **M8 (GPU Inline + TRE + ROR/IDX8 + Leaf20 + Scratch4)** | **478** | **916 words (3.6 KB)** | **20.06 ms** | **2.74× faster** | **1.18× of -O2** | **13.19 ms** | **2.06 ms** | **1.26 ms** | **1.54 ms** |
-| `rustc -O0` (LLVM) | — | — | 55.05 ms | 1.00× | — | — | — | — | — |
-| `rustc -O2` (LLVM) | — | — | 16.96 ms | — | 1.00× | — | — | — | — |
+| M8 (GPU Inline + TRE + ROR/IDX8 + Leaf20 + Scratch4) | 478 | 916 words (3.6 KB) | 20.06 ms | 2.74× faster | 1.18× of -O2 | 13.19 ms | 2.06 ms | 1.26 ms | 1.54 ms |
+| **M10 (Load/Store Fwd + Dyn BCE + FCMP_JZ + GPR FNEG/FABS + CBZ)** | **468** | **881 words (3.4 KB)** | **18.47 ms** | **2.83× faster** | **1.14× of -O2** | **12.34 ms** | **1.97 ms** | **1.16 ms** | **1.42 ms** |
+| `rustc -O0` (LLVM) | — | — | 52.25 ms | 1.00× | — | — | — | — | — |
+| `rustc -O2` (LLVM) | — | — | 16.25 ms | — | 1.00× | — | — | — | — |
 
 ## Modular Multi-Stage GPU Architecture
 
@@ -69,19 +70,23 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      slices `&[T]`/`&mut [T]`, strings `&str` & `String` + `.rodata`, `Vec<T>` indexing (`v[i]`, `v[i] = x`, `v[i] += y`) & `for` loops (`&v`/`&mut v`/`v`),
      closures, `&`/`&mut` references with auto-deref, `for` over ranges (`a..b`/`a..=b`) and collections (`[T; N]`, `&[T; N]`, `&mut [T; N]`, `&[T]`, `&mut [T]`, `s.as_bytes()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
      and Union-Find typing.
-7. **GPU-Parallel MIR Optimizer v2 ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
+7. **GPU-Parallel MIR Optimizer v3 ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
    - 5-pass parallel optimizer (`opt_measure_inline` → `encode_scan_u32` → `opt_expand_inline` → `opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
      small single-exit leaf function inlining (`<= 32` insns), intra-block copy & constant propagation/folding,
+     redundant `OP_LOAD64`/`OP_LOAD8` & store-to-load forwarding, chained `OP_ADD_IMM` offset folding into loads/stores,
      power-of-2 strength reduction (`SHL_IMM`/`LSHR_IMM`/`AND_MASK`), `zero_hi` bit-width tracking (redundant mask elimination),
      32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass), `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion,
-     dominating unsigned loop-guard `OP_BOUNDS_CHK` elimination, `OP_CMP_JZ` fusion, direct & associative-accumulator
-     tail-recursion elimination (preserving early-exit shrink-wrapping), backwards-JMP-aware DCE, and pinned-aware dense register compaction.
+     dominating constant & dynamic-register (`idx <u len`) plus duplicate `OP_BOUNDS_CHK` elimination, integer & IEEE-754 float
+     `OP_CMP_JZ` fusion (NaN-exact), direct & associative-accumulator tail-recursion elimination (preserving early-exit shrink-wrapping),
+     backwards-JMP-aware DCE, and pinned-aware dense register compaction.
 8. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
    - 3-pass 100% GPU-parallel AArch64 emitter (`arm64_measure_insns` → `encode_scan_u32` → `arm64_emit_code`)
-     covering all 74 MIR opcodes (hardware scalar FP, unsigned `UDIV`/`LSRV`, 1-insn immediate shifts/masks/`EXTR` 32&64-bit `ROR`,
-     register-indexed `LDRB`/`STRB` with `WZR` zero-stores), 12-reg zero-prologue `LEAF_FAST`, 20-reg `LEAF_20` (`x0..x7`, `x12..x15`, `x20..x27`)
-     for call-free functions with allocas or >12 regs, exact liveness-driven caller-saved `x12..x15` (`SCRATCH4`) for non-leaf functions,
-     fixed-SP frame elision, early-exit shrink-wrapping, and `MAP_JIT` execution.
+     covering all 74 MIR opcodes (hardware scalar FP + 1-cycle GPR `EOR`/`AND` `FNEG`/`FABS` + NaN-exact `FCMP`+`B.cond`,
+     unsigned `UDIV`/`LSRV`, 1-insn `CBZ`/`CBNZ` zero-compare branches, unrolled branchless 16B/32B `OP_ALLOCA`,
+     1-insn immediate shifts/masks/`EXTR` 32&64-bit `ROR`, register-indexed `LDRB`/`STRB` with `WZR` zero-stores),
+     12-reg zero-prologue `LEAF_FAST`, 20-reg `LEAF_20` (`x0..x7`, `x12..x15`, `x20..x27`) for call-free functions with allocas or >12 regs,
+     exact liveness-driven caller-saved `x12..x15` (`SCRATCH4`) for non-leaf functions, fixed-SP frame elision, early-exit shrink-wrapping,
+     and `MAP_JIT` execution.
 9. **Zero-Linker Standalone Mach-O Emitter ([src/macho.rs](src/macho.rs))**:
    - Emits standalone, ad-hoc FIPS 180-4 SHA-256 signed (`LC_CODE_SIGNATURE`, verified by `/usr/bin/codesign`)
      macOS ARM64 Mach-O executables with a pure-AArch64 `SVC #0x80` Darwin runtime (9 builtins incl. signed &

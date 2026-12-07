@@ -578,7 +578,19 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 let c_u8 = c as u8;
                 let lhs = regs[fp + a];
                 let rhs = if (c_u8 & CMP_FLAG_IMM8) != 0 { b as i64 } else { regs[fp + b] };
-                let cond_true = if (c_u8 & CMP_FLAG_UNSIGNED) != 0 {
+                let cond_true = if (c_u8 & CMP_FLAG_FLOAT) != 0 {
+                    let fl = f64::from_bits(lhs as u64);
+                    let fr = f64::from_bits(rhs as u64);
+                    match c_u8 & 7 {
+                        CMP_COND_EQ => fl == fr,
+                        CMP_COND_NE => fl != fr,
+                        CMP_COND_LT => fl < fr,
+                        CMP_COND_GE => fl >= fr,
+                        CMP_COND_LE => fl <= fr,
+                        CMP_COND_GT => fl > fr,
+                        _ => false,
+                    }
+                } else if (c_u8 & CMP_FLAG_UNSIGNED) != 0 {
                     let ul = lhs as u64;
                     let ur = rhs as u64;
                     match c_u8 & 7 {
@@ -601,7 +613,8 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                         _ => false,
                     }
                 };
-                if !cond_true {
+                let take_jump = if (c_u8 & CMP_FLAG_JNZ) != 0 { cond_true } else { !cond_true };
+                if take_jump {
                     pc = (pc as isize + imm as isize) as usize;
                 } else {
                     pc += 1;

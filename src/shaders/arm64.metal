@@ -42,7 +42,8 @@ constant uint A64_COND_NE = 0x1u; // !=
 constant uint A64_COND_HS = 0x2u; // unsigned >=
 constant uint A64_COND_LO = 0x3u; // unsigned <
 constant uint A64_COND_MI = 0x4u; // negative / IEEE-754 f64 <
-constant uint A64_COND_HI = 0x8u; // unsigned >
+constant uint A64_COND_PL = 0x5u; // positive or zero / IEEE-754 !(f64 <)
+constant uint A64_COND_HI = 0x8u; // unsigned > / IEEE-754 !(f64 <=)
 constant uint A64_COND_LS = 0x9u; // unsigned <= / IEEE-754 f64 <=
 constant uint A64_COND_GE = 0xAu; // signed >= / IEEE-754 f64 >=
 constant uint A64_COND_LT = 0xBu; // signed <
@@ -216,6 +217,16 @@ inline uint a64_mov_w(uint rd, uint rm) {
 // EOR Xd, Xn, Xm
 inline uint a64_eor_reg(uint rd, uint rn, uint rm) {
     return 0xCA000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// EOR Xd, Xn, #0x8000_0000_0000_0000 (1-cycle IEEE-754 f64 sign-bit negate in GPR)
+inline uint a64_eor_imm_signbit(uint rd, uint rn) {
+    return 0xD2410000u | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// AND Xd, Xn, #0x7FFF_FFFF_FFFF_FFFF (1-cycle IEEE-754 f64 abs in GPR)
+inline uint a64_and_imm_clear_signbit(uint rd, uint rn) {
+    return 0x9240F800u | ((rn & 31u) << 5) | (rd & 31u);
 }
 
 // MVN Xd, Xm  (alias of ORN Xd, xzr, Xm)
@@ -694,6 +705,33 @@ inline uint a64_cmp_cond_to_a64(uint c_flags) {
     return A64_COND_GT;
 }
 
+inline uint a64_cmp_float_jump_cond(uint c_flags) {
+    uint cc = c_flags & 7u;
+    bool is_jnz = (c_flags & CMP_FLAG_JNZ) != 0u;
+    if (is_jnz) {
+        if (cc == CMP_COND_EQ) return A64_COND_EQ;
+        if (cc == CMP_COND_NE) return A64_COND_NE;
+        if (cc == CMP_COND_LT) return A64_COND_MI;
+        if (cc == CMP_COND_GE) return A64_COND_GE;
+        if (cc == CMP_COND_LE) return A64_COND_LS;
+        return A64_COND_GT;
+    }
+    if (cc == CMP_COND_EQ) return A64_COND_NE;
+    if (cc == CMP_COND_NE) return A64_COND_EQ;
+    if (cc == CMP_COND_LT) return A64_COND_PL;
+    if (cc == CMP_COND_GE) return A64_COND_LT;
+    if (cc == CMP_COND_LE) return A64_COND_HI;
+    return A64_COND_LE;
+}
+
+inline bool a64_is_cmp_jz_cbz(uint c, uint b, bool short_br) {
+    return short_br
+        && ((c & CMP_FLAG_FLOAT) == 0u)
+        && ((c & CMP_FLAG_IMM8) != 0u)
+        && (b == 0u)
+        && (((c & 7u) == CMP_COND_EQ) || ((c & 7u) == CMP_COND_NE));
+}
+
 inline bool a64_fn_fixed_sp(Arm64FnMeta fn) {
     return !a64_fn_needs_x19(fn) && ((fn.max_regs & A64_FN_NO_ALLOCA) != 0u);
 }
@@ -896,6 +934,8 @@ kernel void arm64_measure_insns(
             break;
         case OP_NEG:
         case OP_BIT_NOT:
+        case OP_FNEG:
+        case OP_FABS:
         case OP_SHL_IMM:
         case OP_SHR_IMM:
         case OP_LSHR_IMM:
@@ -911,9 +951,7 @@ kernel void arm64_measure_insns(
         case OP_F64_TO_U64:
             count += a64_count_load_vr(fn, b) + 2u + a64_count_store_vr(fn, a);
             break;
-        case OP_FNEG:
         case OP_FSQRT:
-        case OP_FABS:
             count += a64_count_load_vr(fn, b) + 3u + a64_count_store_vr(fn, a);
             break;
         case OP_FADD:
@@ -948,8 +986,14 @@ kernel void arm64_measure_insns(
             count += a64_count_load_vr(fn, a) + (short_br ? 1u : 2u);
             break;
         case OP_CMP_JZ: {
-            uint cmp_w = ((c & CMP_FLAG_IMM8) != 0u) ? 1u : (a64_count_load_vr(fn, b) + 1u);
-            count += a64_count_load_vr(fn, a) + cmp_w + (short_br ? 1u : 2u);
+            if ((c & CMP_FLAG_FLOAT) != 0u) {
+                count += a64_count_load_vr(fn, a) + a64_count_load_vr(fn, b) + 3u + (short_br ? 1u : 2u);
+            } else if (a64_is_cmp_jz_cbz(c, b, short_br)) {
+                count += a64_count_load_vr(fn, a) + 1u;
+            } else {
+                uint cmp_w = ((c & CMP_FLAG_IMM8) != 0u) ? 1u : (a64_count_load_vr(fn, b) + 1u);
+                count += a64_count_load_vr(fn, a) + cmp_w + (short_br ? 1u : 2u);
+            }
             break;
         }
         case OP_BOUNDS_CHK: {
@@ -980,7 +1024,13 @@ kernel void arm64_measure_insns(
             break;
         case OP_ALLOCA: {
             uint aligned = a64_alloca_aligned(imm);
-            count += 6u + a64_count_adjust_sp(aligned);
+            if (aligned == 16u) {
+                count += 3u + a64_count_store_vr(fn, a);
+            } else if (aligned == 32u) {
+                count += 4u + a64_count_store_vr(fn, a);
+            } else {
+                count += 6u + a64_count_adjust_sp(aligned);
+            }
             break;
         }
         case OP_LOAD64:
@@ -1200,14 +1250,19 @@ kernel void arm64_emit_code(
         }
 
         case OP_FNEG:
-        case OP_FSQRT:
         case OP_FABS: {
             uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
             uint ra = a64_dst_vr(fn, a, 9u);
+            arm64_words[pos++] = (op == OP_FNEG) ? a64_eor_imm_signbit(ra, rb) : a64_and_imm_clear_signbit(ra, rb);
+            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            break;
+        }
+
+        case OP_FSQRT: {
+            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+            uint ra = a64_dst_vr(fn, a, 9u);
             arm64_words[pos++] = a64_fmov_d_x(0u, rb);
-            if (op == OP_FNEG)       arm64_words[pos++] = a64_fneg(0u, 0u);
-            else if (op == OP_FSQRT) arm64_words[pos++] = a64_fsqrt(0u, 0u);
-            else                     arm64_words[pos++] = a64_fabs(0u, 0u);
+            arm64_words[pos++] = a64_fsqrt(0u, 0u);
             arm64_words[pos++] = a64_fmov_x_d(ra, 0u);
             a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             break;
@@ -1350,15 +1405,6 @@ kernel void arm64_emit_code(
         }
 
         case OP_CMP_JZ: {
-            uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
-            if ((c & CMP_FLAG_IMM8) != 0u) {
-                arm64_words[pos++] = a64_cmp_imm(ra, b);
-            } else {
-                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
-                arm64_words[pos++] = a64_cmp_reg(ra, rb);
-            }
-            uint true_cond = a64_cmp_cond_to_a64(c);
-            uint false_cond = true_cond ^ 1u;
             int target_mir_s = int(gid) + imm;
             uint target_word = pos;
             if (target_mir_s >= 0 && uint(target_mir_s) < total_insns) {
@@ -1368,13 +1414,42 @@ kernel void arm64_emit_code(
                     target_word += fn_prolog_len;
                 }
             }
-            if (short_br) {
+            uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+            if ((c & CMP_FLAG_FLOAT) != 0u) {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                arm64_words[pos++] = a64_fmov_d_x(0u, ra);
+                arm64_words[pos++] = a64_fmov_d_x(1u, rb);
+                arm64_words[pos++] = a64_fcmp(0u, 1u);
+                uint jcond = a64_cmp_float_jump_cond(c);
+                if (short_br) {
+                    int rel = int(target_word) - int(pos);
+                    arm64_words[pos++] = a64_b_cond(jcond, rel);
+                } else {
+                    arm64_words[pos++] = a64_b_cond(jcond ^ 1u, 2);
+                    int rel = int(target_word) - int(pos);
+                    arm64_words[pos++] = a64_b(rel);
+                }
+            } else if (a64_is_cmp_jz_cbz(c, b, short_br)) {
                 int rel = int(target_word) - int(pos);
-                arm64_words[pos++] = a64_b_cond(false_cond, rel);
+                bool jump_if_zero = (((c & 7u) == CMP_COND_NE) != ((c & CMP_FLAG_JNZ) != 0u));
+                arm64_words[pos++] = jump_if_zero ? a64_cbz(ra, rel) : a64_cbnz(ra, rel);
             } else {
-                arm64_words[pos++] = a64_b_cond(true_cond, 2);
-                int rel = int(target_word) - int(pos);
-                arm64_words[pos++] = a64_b(rel);
+                if ((c & CMP_FLAG_IMM8) != 0u) {
+                    arm64_words[pos++] = a64_cmp_imm(ra, b);
+                } else {
+                    uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                    arm64_words[pos++] = a64_cmp_reg(ra, rb);
+                }
+                uint true_cond = a64_cmp_cond_to_a64(c);
+                uint jcond = ((c & CMP_FLAG_JNZ) != 0u) ? true_cond : (true_cond ^ 1u);
+                if (short_br) {
+                    int rel = int(target_word) - int(pos);
+                    arm64_words[pos++] = a64_b_cond(jcond, rel);
+                } else {
+                    arm64_words[pos++] = a64_b_cond(jcond ^ 1u, 2);
+                    int rel = int(target_word) - int(pos);
+                    arm64_words[pos++] = a64_b(rel);
+                }
             }
             break;
         }
@@ -1444,19 +1519,30 @@ kernel void arm64_emit_code(
 
         case OP_ALLOCA: {
             uint aligned = a64_alloca_aligned(imm);
-            arm64_words[pos++] = a64_mov_sp(11u, 31u);           // x11 = old sp (end of zero loop)
-            pos = a64_emit_sub_sp(arm64_words, pos, aligned, 10u);
-            if (a64_is_hw(fn, a)) {
-                uint ra = a64_hw_reg(fn, a);
-                arm64_words[pos++] = a64_mov_sp(ra, 31u);        // hw(a) = new sp (base ptr)
-                arm64_words[pos++] = a64_mov_reg(9u, ra);        // x9 = zeroing cursor
+            if (aligned == 16u || aligned == 32u) {
+                arm64_words[pos++] = a64_sub_imm(31u, 31u, aligned, 0u);
+                arm64_words[pos++] = a64_stp_off(31u, 31u, 31u, 0);
+                if (aligned == 32u) {
+                    arm64_words[pos++] = a64_stp_off(31u, 31u, 31u, 2);
+                }
+                uint ra = a64_dst_vr(fn, a, 9u);
+                arm64_words[pos++] = a64_mov_sp(ra, 31u);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             } else {
-                arm64_words[pos++] = a64_mov_sp(9u, 31u);        // x9 = new sp (base ptr)
-                arm64_words[pos++] = a64_str_uoff(9u, 19u, a - a64_fn_spill_base(fn));
+                arm64_words[pos++] = a64_mov_sp(11u, 31u);           // x11 = old sp (end of zero loop)
+                pos = a64_emit_sub_sp(arm64_words, pos, aligned, 10u);
+                if (a64_is_hw(fn, a)) {
+                    uint ra = a64_hw_reg(fn, a);
+                    arm64_words[pos++] = a64_mov_sp(ra, 31u);        // hw(a) = new sp (base ptr)
+                    arm64_words[pos++] = a64_mov_reg(9u, ra);        // x9 = zeroing cursor
+                } else {
+                    arm64_words[pos++] = a64_mov_sp(9u, 31u);        // x9 = new sp (base ptr)
+                    arm64_words[pos++] = a64_str_uoff(9u, 19u, a - a64_fn_spill_base(fn));
+                }
+                arm64_words[pos++] = a64_stp_post(31u, 31u, 9u, 2);  // STP xzr, xzr, [x9], #16
+                arm64_words[pos++] = a64_cmp_reg(9u, 11u);           // CMP x9, x11
+                arm64_words[pos++] = a64_b_cond(A64_COND_LO, -2);    // B.LO -2
             }
-            arm64_words[pos++] = a64_stp_post(31u, 31u, 9u, 2);  // STP xzr, xzr, [x9], #16
-            arm64_words[pos++] = a64_cmp_reg(9u, 11u);           // CMP x9, x11
-            arm64_words[pos++] = a64_b_cond(A64_COND_LO, -2);    // B.LO -2
             break;
         }
 

@@ -604,18 +604,27 @@ fn build_darwin_runtime(runtime_base_w: usize, entry_word_offset: usize) -> Resu
     let lbl_realloc = asm.label();
     let lbl_dealloc = asm.label();
     let lbl_exit = asm.label();
+    let lbl_write_u64 = asm.label();
 
     // Builtin 0: BUILTIN_PRINT_I64(x0 = val) -> 0 (decimal + '\n')
     asm.bind(lbl_print_i64);
     asm.emit(enc::movz(1, 1, 0));
+    asm.emit(enc::movz(2, 0, 0));
     asm.b(lbl_fmt_i64);
 
     // Builtin 1: BUILTIN_WRITE_I64(x0 = val) -> 0 (decimal, no newline)
     asm.bind(lbl_write_i64);
     asm.emit(enc::movz(1, 0, 0));
+    asm.emit(enc::movz(2, 0, 0));
+    asm.b(lbl_fmt_i64);
 
-    // Shared signed 64-bit decimal formatter: __rt_fmt_i64(x0 = val, x1 = append_nl) -> 0
-    // Handles 0, negative integers, and i64::MIN (-9223372036854775808) cleanly via unsigned UDIV.
+    // Builtin 8: BUILTIN_WRITE_U64(x0 = val) -> 0 (unsigned decimal, no newline)
+    asm.bind(lbl_write_u64);
+    asm.emit(enc::movz(1, 0, 0));
+    asm.emit(enc::movz(2, 1, 0));
+
+    // Shared 64-bit decimal formatter: __rt_fmt_i64(x0 = val, x1 = append_nl, x2 = is_unsigned) -> 0
+    // Handles 0, negative integers, i64::MIN, and full 0..=u64::MAX cleanly via unsigned UDIV.
     asm.bind(lbl_fmt_i64);
     {
         let lbl_no_nl = asm.label();
@@ -633,6 +642,7 @@ fn build_darwin_runtime(runtime_base_w: usize, entry_word_offset: usize) -> Resu
         asm.bind(lbl_no_nl);
 
         asm.emit(enc::movz(11, 0, 0)); // x11 = is_neg = 0
+        asm.cbnz(2, lbl_non_neg); // unsigned -> skip sign check
         asm.emit(enc::cmp_imm(0, 0));
         asm.b_cond(enc::COND_GE, lbl_non_neg);
         asm.emit(enc::movz(11, 1, 0)); // is_neg = 1
@@ -787,6 +797,7 @@ fn build_darwin_runtime(runtime_base_w: usize, entry_word_offset: usize) -> Resu
         resolved[lbl_realloc],
         resolved[lbl_dealloc],
         resolved[lbl_exit],
+        resolved[lbl_write_u64],
     ];
 
     Ok(DarwinRuntime { words, start_word, builtin_words })

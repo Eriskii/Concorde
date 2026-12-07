@@ -1068,6 +1068,16 @@ fn gauntlet_10_crc32_base64() {
 }
 
 #[test]
+fn gauntlet_11_raytracer_mandelbrot() {
+    verify_example_against_rustc("examples/raytracer_mandelbrot.rs", "raytracer_mandelbrot");
+}
+
+#[test]
+fn gauntlet_12_prng_siphash() {
+    verify_example_against_rustc("examples/prng_siphash.rs", "prng_siphash");
+}
+
+#[test]
 #[ignore]
 fn bench_native_runtime_vs_rustc() {
     use std::time::Instant;

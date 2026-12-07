@@ -279,6 +279,129 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 regs[fp + a] = if regs[fp + b] >= regs[fp + c] { 1 } else { 0 };
                 pc += 1;
             }
+            OP_UDIV => {
+                let rhs = regs[fp + c] as u64;
+                if rhs == 0 {
+                    return Err(format!("Runtime error: unsigned division by zero at pc {}", pc));
+                }
+                regs[fp + a] = ((regs[fp + b] as u64) / rhs) as i64;
+                pc += 1;
+            }
+            OP_UMOD => {
+                let rhs = regs[fp + c] as u64;
+                if rhs == 0 {
+                    return Err(format!("Runtime error: unsigned remainder by zero at pc {}", pc));
+                }
+                regs[fp + a] = ((regs[fp + b] as u64) % rhs) as i64;
+                pc += 1;
+            }
+            OP_LSHR => {
+                regs[fp + a] = ((regs[fp + b] as u64).wrapping_shr(regs[fp + c] as u32)) as i64;
+                pc += 1;
+            }
+            OP_ULT => {
+                regs[fp + a] = if (regs[fp + b] as u64) < (regs[fp + c] as u64) { 1 } else { 0 };
+                pc += 1;
+            }
+            OP_ULE => {
+                regs[fp + a] = if (regs[fp + b] as u64) <= (regs[fp + c] as u64) { 1 } else { 0 };
+                pc += 1;
+            }
+            OP_UGT => {
+                regs[fp + a] = if (regs[fp + b] as u64) > (regs[fp + c] as u64) { 1 } else { 0 };
+                pc += 1;
+            }
+            OP_UGE => {
+                regs[fp + a] = if (regs[fp + b] as u64) >= (regs[fp + c] as u64) { 1 } else { 0 };
+                pc += 1;
+            }
+            OP_FADD => {
+                let r = f64::from_bits(regs[fp + b] as u64) + f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FSUB => {
+                let r = f64::from_bits(regs[fp + b] as u64) - f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FMUL => {
+                let r = f64::from_bits(regs[fp + b] as u64) * f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FDIV => {
+                let r = f64::from_bits(regs[fp + b] as u64) / f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FNEG => {
+                let r = -f64::from_bits(regs[fp + b] as u64);
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FSQRT => {
+                let r = f64::from_bits(regs[fp + b] as u64).sqrt();
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FABS => {
+                let r = f64::from_bits(regs[fp + b] as u64).abs();
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FEQ => {
+                let l = f64::from_bits(regs[fp + b] as u64);
+                let r = f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = i64::from(l == r);
+                pc += 1;
+            }
+            OP_FNE => {
+                let l = f64::from_bits(regs[fp + b] as u64);
+                let r = f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = i64::from(l != r);
+                pc += 1;
+            }
+            OP_FLT => {
+                let l = f64::from_bits(regs[fp + b] as u64);
+                let r = f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = i64::from(l < r);
+                pc += 1;
+            }
+            OP_FLE => {
+                let l = f64::from_bits(regs[fp + b] as u64);
+                let r = f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = i64::from(l <= r);
+                pc += 1;
+            }
+            OP_FGT => {
+                let l = f64::from_bits(regs[fp + b] as u64);
+                let r = f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = i64::from(l > r);
+                pc += 1;
+            }
+            OP_FGE => {
+                let l = f64::from_bits(regs[fp + b] as u64);
+                let r = f64::from_bits(regs[fp + c] as u64);
+                regs[fp + a] = i64::from(l >= r);
+                pc += 1;
+            }
+            OP_I64_TO_F64 => {
+                regs[fp + a] = (regs[fp + b] as f64).to_bits() as i64;
+                pc += 1;
+            }
+            OP_U64_TO_F64 => {
+                regs[fp + a] = ((regs[fp + b] as u64) as f64).to_bits() as i64;
+                pc += 1;
+            }
+            OP_F64_TO_I64 => {
+                regs[fp + a] = f64::from_bits(regs[fp + b] as u64) as i64;
+                pc += 1;
+            }
+            OP_F64_TO_U64 => {
+                regs[fp + a] = (f64::from_bits(regs[fp + b] as u64) as u64) as i64;
+                pc += 1;
+            }
             OP_ALLOCA => {
                 let raw_size = (imm.max(0) as usize).max(8);
                 let aligned = (raw_size + 15) & !15;
@@ -339,6 +462,11 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                     }
                     BUILTIN_WRITE_I64 => {
                         let v = regs[fp + b];
+                        let _ = write!(stdout, "{}", v);
+                        0
+                    }
+                    BUILTIN_WRITE_U64 => {
+                        let v = regs[fp + b] as u64;
                         let _ = write!(stdout, "{}", v);
                         0
                     }
@@ -411,14 +539,28 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 let c_u8 = c as u8;
                 let lhs = regs[fp + a];
                 let rhs = if (c_u8 & CMP_FLAG_IMM8) != 0 { b as i64 } else { regs[fp + b] };
-                let cond_true = match c_u8 & 7 {
-                    CMP_COND_EQ => lhs == rhs,
-                    CMP_COND_NE => lhs != rhs,
-                    CMP_COND_LT => lhs < rhs,
-                    CMP_COND_GE => lhs >= rhs,
-                    CMP_COND_LE => lhs <= rhs,
-                    CMP_COND_GT => lhs > rhs,
-                    _ => false,
+                let cond_true = if (c_u8 & CMP_FLAG_UNSIGNED) != 0 {
+                    let ul = lhs as u64;
+                    let ur = rhs as u64;
+                    match c_u8 & 7 {
+                        CMP_COND_EQ => ul == ur,
+                        CMP_COND_NE => ul != ur,
+                        CMP_COND_LT => ul < ur,
+                        CMP_COND_GE => ul >= ur,
+                        CMP_COND_LE => ul <= ur,
+                        CMP_COND_GT => ul > ur,
+                        _ => false,
+                    }
+                } else {
+                    match c_u8 & 7 {
+                        CMP_COND_EQ => lhs == rhs,
+                        CMP_COND_NE => lhs != rhs,
+                        CMP_COND_LT => lhs < rhs,
+                        CMP_COND_GE => lhs >= rhs,
+                        CMP_COND_LE => lhs <= rhs,
+                        CMP_COND_GT => lhs > rhs,
+                        _ => false,
+                    }
                 };
                 if !cond_true {
                     pc = (pc as isize + imm as isize) as usize;
@@ -501,7 +643,8 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 OP_LOAD_IMM | OP_LOAD_HI32 | OP_ALLOCA | OP_RODATA_ADDR => {
                     out.push_str(&format!("  {:05}: {:12} r{}, {}\n", pc, name, a, imm));
                 }
-                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM => {
+                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64
+                | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}\n", pc, name, a, b));
                 }
                 OP_ADD_IMM => {

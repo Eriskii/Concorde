@@ -239,7 +239,8 @@ mod cpu_ref {
         match op {
             OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => false,
             OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => a == r,
-            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM => b == r,
+            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
+            | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => b == r,
             OP_STORE64 | OP_STORE8 => a == r || b == r,
             OP_BOUNDS_CHK => a == r || (c == 0 && b == r),
             OP_CMP_JZ => a == r || ((c & CMP_FLAG_IMM8) == 0 && b == r),
@@ -256,7 +257,9 @@ mod cpu_ref {
             OP_LOAD_IMM | OP_MOV | OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_MOD | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR
             | OP_SHL | OP_SHR | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT
             | OP_GE | OP_CALL | OP_ALLOCA | OP_LOAD64 | OP_LOAD_IDX64 | OP_ADD_IMM | OP_EXTERN_CALL | OP_LOAD8
-            | OP_RODATA_ADDR => Some(a),
+            | OP_RODATA_ADDR | OP_UDIV | OP_UMOD | OP_LSHR | OP_ULT | OP_ULE | OP_UGT | OP_UGE | OP_FADD | OP_FSUB
+            | OP_FMUL | OP_FDIV | OP_FNEG | OP_FSQRT | OP_FABS | OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT
+            | OP_FGE | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => Some(a),
             _ => None,
         }
     }
@@ -288,6 +291,28 @@ mod cpu_ref {
                 | OP_GE
                 | OP_ADD_IMM
                 | OP_RODATA_ADDR
+                | OP_LSHR
+                | OP_ULT
+                | OP_ULE
+                | OP_UGT
+                | OP_UGE
+                | OP_FADD
+                | OP_FSUB
+                | OP_FMUL
+                | OP_FDIV
+                | OP_FNEG
+                | OP_FSQRT
+                | OP_FABS
+                | OP_FEQ
+                | OP_FNE
+                | OP_FLT
+                | OP_FLE
+                | OP_FGT
+                | OP_FGE
+                | OP_I64_TO_F64
+                | OP_U64_TO_F64
+                | OP_F64_TO_I64
+                | OP_F64_TO_U64
         )
     }
 
@@ -374,18 +399,23 @@ mod cpu_ref {
             OP_LT => CMP_COND_LT,
             OP_GE => CMP_COND_GE,
             OP_LE => CMP_COND_LE,
-            _ => CMP_COND_GT,
+            OP_GT => CMP_COND_GT,
+            OP_ULT => CMP_COND_LT | CMP_FLAG_UNSIGNED,
+            OP_UGE => CMP_COND_GE | CMP_FLAG_UNSIGNED,
+            OP_ULE => CMP_COND_LE | CMP_FLAG_UNSIGNED,
+            _ => CMP_COND_GT | CMP_FLAG_UNSIGNED,
         }
     }
 
     #[inline]
-    fn swap_cmp_cond(cc: u8) -> u8 {
-        match cc {
-            CMP_COND_LT => CMP_COND_GT,
-            CMP_COND_GT => CMP_COND_LT,
-            CMP_COND_LE => CMP_COND_GE,
-            CMP_COND_GE => CMP_COND_LE,
-            _ => cc,
+    fn swap_cmp_cond(cond: u8) -> u8 {
+        let uns = cond & CMP_FLAG_UNSIGNED;
+        match cond & 7 {
+            CMP_COND_LT => CMP_COND_GT | uns,
+            CMP_COND_GT => CMP_COND_LT | uns,
+            CMP_COND_LE => CMP_COND_GE | uns,
+            CMP_COND_GE => CMP_COND_LE | uns,
+            _ => cond,
         }
     }
 
@@ -422,7 +452,8 @@ mod cpu_ref {
             match op {
                 OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => {}
                 OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => inc(a),
-                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM => inc(b),
+                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
+                | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => inc(b),
                 OP_STORE64 | OP_STORE8 => {
                     inc(a);
                     inc(b);
@@ -509,7 +540,8 @@ mod cpu_ref {
                 // 2a. Copy propagation into non-CALL scalar operands.
                 let mut changed_ops = false;
                 match op {
-                    OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM => {
+                    OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
+                    | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                         let nb = resolve_copy(&copy_bits, &copy_src, b);
                         if nb != b {
                             b = nb;
@@ -561,7 +593,12 @@ mod cpu_ref {
                             changed_ops = true;
                         }
                     }
-                    _ if (op >= OP_ADD && op <= OP_SHR) || (op >= OP_EQ && op <= OP_GE) || op == OP_LOAD_IDX64 => {
+                    _ if (op >= OP_ADD && op <= OP_SHR)
+                        || (op >= OP_EQ && op <= OP_GE)
+                        || op == OP_LOAD_IDX64
+                        || (op >= OP_UDIV && op <= OP_FDIV)
+                        || (op >= OP_FEQ && op <= OP_FGE) =>
+                    {
                         let nb = resolve_copy(&copy_bits, &copy_src, b);
                         let nc = resolve_copy(&copy_bits, &copy_src, c);
                         if nb != b || nc != c {
@@ -685,7 +722,7 @@ mod cpu_ref {
                     continue;
                 }
 
-                if op >= OP_ADD && op <= OP_SHR {
+                if (op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR) {
                     let bc = (b as usize) < OPT_TRACK_REGS && is_bit(&const_bits, b as usize);
                     let cc = (c as usize) < OPT_TRACK_REGS && is_bit(&const_bits, c as usize);
                     let bv = if bc { const_val[b as usize] } else { 0 };
@@ -694,6 +731,8 @@ mod cpu_ref {
 
                     if bc && cc {
                         let mut ok = true;
+                        let bu = bv as u64;
+                        let cu = cv as u64;
                         let rv = match op {
                             OP_ADD => bv.wrapping_add(cv),
                             OP_SUB => bv.wrapping_sub(cv),
@@ -714,11 +753,28 @@ mod cpu_ref {
                                     bv % cv
                                 }
                             }
+                            OP_UDIV => {
+                                if cu == 0 {
+                                    ok = false;
+                                    0
+                                } else {
+                                    (bu / cu) as i64
+                                }
+                            }
+                            OP_UMOD => {
+                                if cu == 0 {
+                                    ok = false;
+                                    0
+                                } else {
+                                    (bu % cu) as i64
+                                }
+                            }
                             OP_BIT_AND => bv & cv,
                             OP_BIT_OR => bv | cv,
                             OP_BIT_XOR => bv ^ cv,
-                            OP_SHL => ((bv as u64) << ((cv as u32) & 63)) as i64,
-                            _ => bv >> ((cv as u32) & 63),
+                            OP_SHL => (bu << ((cu as u32) & 63)) as i64,
+                            OP_LSHR => (bu >> ((cu as u32) & 63)) as i64,
+                            _ => bv >> ((cu as u32) & 63),
                         };
                         if ok && fits_i32(rv) {
                             scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0, 0, rv as i32);
@@ -783,7 +839,7 @@ mod cpu_ref {
                                 };
                             }
                         }
-                        OP_DIV => {
+                        OP_DIV | OP_UDIV => {
                             if cc && cv == 1 {
                                 scratch_code[base + pc] = if a == b {
                                     encode_insn(OP_NOP, 0, 0, 0, 0)
@@ -816,7 +872,7 @@ mod cpu_ref {
                                 };
                             }
                         }
-                        OP_SHL | OP_SHR => {
+                        OP_SHL | OP_SHR | OP_LSHR => {
                             if cc && cv == 0 {
                                 scratch_code[base + pc] = if a == b {
                                     encode_insn(OP_NOP, 0, 0, 0, 0)
@@ -831,7 +887,7 @@ mod cpu_ref {
                     continue;
                 }
 
-                if op >= OP_EQ && op <= OP_GE {
+                if (op >= OP_EQ && op <= OP_GE) || (op >= OP_ULT && op <= OP_UGE) {
                     let bc = (b as usize) < OPT_TRACK_REGS && is_bit(&const_bits, b as usize);
                     let cc = (c as usize) < OPT_TRACK_REGS && is_bit(&const_bits, c as usize);
                     let bv = if bc { const_val[b as usize] } else { 0 };
@@ -877,13 +933,19 @@ mod cpu_ref {
 
                     invalidate_reg(&mut const_bits, &mut copy_bits, &copy_src, a);
                     if bc && cc {
+                        let bu = bv as u64;
+                        let cu = cv as u64;
                         let rv = match op {
                             OP_EQ => i64::from(bv == cv),
                             OP_NE => i64::from(bv != cv),
                             OP_LT => i64::from(bv < cv),
                             OP_LE => i64::from(bv <= cv),
                             OP_GT => i64::from(bv > cv),
-                            _ => i64::from(bv >= cv),
+                            OP_GE => i64::from(bv >= cv),
+                            OP_ULT => i64::from(bu < cu),
+                            OP_ULE => i64::from(bu <= cu),
+                            OP_UGT => i64::from(bu > cu),
+                            _ => i64::from(bu >= cu),
                         };
                         scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0, 0, rv as i32);
                         if (a as usize) < OPT_TRACK_REGS {
@@ -1023,7 +1085,8 @@ mod cpu_ref {
                     max_reg_plus1 = max_reg_plus1.max(a_u + 1);
                 }
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
-                | OP_STORE8 | OP_ADD_IMM => {
+                | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64
+                | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                     max_reg_plus1 = max_reg_plus1.max(a_u + 1).max(b_u + 1);
                 }
                 OP_BOUNDS_CHK => {
@@ -1076,7 +1139,8 @@ mod cpu_ref {
                     set_bit(&mut used_bits, a as usize);
                 }
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
-                | OP_STORE8 | OP_ADD_IMM => {
+                | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64
+                | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                     set_bit(&mut used_bits, a as usize);
                     set_bit(&mut used_bits, b as usize);
                 }
@@ -1135,7 +1199,8 @@ mod cpu_ref {
                         a = remap[a as usize];
                     }
                     OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
-                    | OP_STORE8 | OP_ADD_IMM => {
+                    | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64
+                    | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                         a = remap[a as usize];
                         b = remap[b as usize];
                     }

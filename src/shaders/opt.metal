@@ -75,6 +75,13 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_LOAD64:
         case OP_LOAD8:
         case OP_ADD_IMM:
+        case OP_FNEG:
+        case OP_FSQRT:
+        case OP_FABS:
+        case OP_I64_TO_F64:
+        case OP_U64_TO_F64:
+        case OP_F64_TO_I64:
+        case OP_F64_TO_U64:
             return b == r;
         case OP_STORE64:
         case OP_STORE8:
@@ -129,6 +136,30 @@ inline uint opt_insn_def(ulong word) {
         case OP_EXTERN_CALL:
         case OP_LOAD8:
         case OP_RODATA_ADDR:
+        case OP_UDIV:
+        case OP_UMOD:
+        case OP_LSHR:
+        case OP_ULT:
+        case OP_ULE:
+        case OP_UGT:
+        case OP_UGE:
+        case OP_FADD:
+        case OP_FSUB:
+        case OP_FMUL:
+        case OP_FDIV:
+        case OP_FNEG:
+        case OP_FSQRT:
+        case OP_FABS:
+        case OP_FEQ:
+        case OP_FNE:
+        case OP_FLT:
+        case OP_FLE:
+        case OP_FGT:
+        case OP_FGE:
+        case OP_I64_TO_F64:
+        case OP_U64_TO_F64:
+        case OP_F64_TO_I64:
+        case OP_F64_TO_U64:
             return opt_a(word);
         default:
             return 0xFFFFFFFFu;
@@ -161,6 +192,28 @@ inline bool opt_is_pure_def(uint op) {
         case OP_GE:
         case OP_ADD_IMM:
         case OP_RODATA_ADDR:
+        case OP_LSHR:
+        case OP_ULT:
+        case OP_ULE:
+        case OP_UGT:
+        case OP_UGE:
+        case OP_FADD:
+        case OP_FSUB:
+        case OP_FMUL:
+        case OP_FDIV:
+        case OP_FNEG:
+        case OP_FSQRT:
+        case OP_FABS:
+        case OP_FEQ:
+        case OP_FNE:
+        case OP_FLT:
+        case OP_FLE:
+        case OP_FGT:
+        case OP_FGE:
+        case OP_I64_TO_F64:
+        case OP_U64_TO_F64:
+        case OP_F64_TO_I64:
+        case OP_F64_TO_U64:
             return true;
         default:
             return false;
@@ -235,20 +288,26 @@ static bool opt_is_dead_from(
 }
 
 inline uint opt_cmp_op_to_cond(uint op) {
-    if (op == OP_EQ) return CMP_COND_EQ;
-    if (op == OP_NE) return CMP_COND_NE;
-    if (op == OP_LT) return CMP_COND_LT;
-    if (op == OP_GE) return CMP_COND_GE;
-    if (op == OP_LE) return CMP_COND_LE;
-    return CMP_COND_GT;
+    if (op == OP_EQ)  return CMP_COND_EQ;
+    if (op == OP_NE)  return CMP_COND_NE;
+    if (op == OP_LT)  return CMP_COND_LT;
+    if (op == OP_GE)  return CMP_COND_GE;
+    if (op == OP_LE)  return CMP_COND_LE;
+    if (op == OP_GT)  return CMP_COND_GT;
+    if (op == OP_ULT) return CMP_COND_LT | CMP_FLAG_UNSIGNED;
+    if (op == OP_UGE) return CMP_COND_GE | CMP_FLAG_UNSIGNED;
+    if (op == OP_ULE) return CMP_COND_LE | CMP_FLAG_UNSIGNED;
+    return CMP_COND_GT | CMP_FLAG_UNSIGNED;
 }
 
-inline uint opt_swap_cmp_cond(uint cc) {
-    if (cc == CMP_COND_LT) return CMP_COND_GT;
-    if (cc == CMP_COND_GT) return CMP_COND_LT;
-    if (cc == CMP_COND_LE) return CMP_COND_GE;
-    if (cc == CMP_COND_GE) return CMP_COND_LE;
-    return cc; // EQ, NE are symmetric
+inline uint opt_swap_cmp_cond(uint cond) {
+    uint uns = cond & CMP_FLAG_UNSIGNED;
+    uint cc = cond & 7u;
+    if (cc == CMP_COND_LT) return CMP_COND_GT | uns;
+    if (cc == CMP_COND_GT) return CMP_COND_LT | uns;
+    if (cc == CMP_COND_LE) return CMP_COND_GE | uns;
+    if (cc == CMP_COND_GE) return CMP_COND_LE | uns;
+    return cond; // EQ, NE are symmetric
 }
 
 // Invalidate all copy aliases involving `reg` (either `copy[reg]` or any `copy[k] == reg`).
@@ -307,6 +366,13 @@ inline void opt_count_uses(device const ulong* code, uint base, uint n, thread u
             case OP_LOAD64:
             case OP_LOAD8:
             case OP_ADD_IMM:
+            case OP_FNEG:
+            case OP_FSQRT:
+            case OP_FABS:
+            case OP_I64_TO_F64:
+            case OP_U64_TO_F64:
+            case OP_F64_TO_I64:
+            case OP_F64_TO_U64:
                 if (use_cnt[b] < 65000) use_cnt[b]++;
                 break;
             case OP_STORE64:
@@ -417,7 +483,9 @@ kernel void opt_optimize_functions(
             // Step 2a: Copy propagation into non-CALL scalar operands.
             bool changed_ops = false;
             if (op == OP_MOV || op == OP_NEG || op == OP_NOT || op == OP_BIT_NOT || op == OP_BOOL_NORM ||
-                op == OP_LOAD64 || op == OP_LOAD8 || op == OP_ADD_IMM) {
+                op == OP_LOAD64 || op == OP_LOAD8 || op == OP_ADD_IMM ||
+                op == OP_FNEG || op == OP_FSQRT || op == OP_FABS ||
+                (op >= OP_I64_TO_F64 && op <= OP_F64_TO_U64)) {
                 uint nb = opt_resolve_copy(copy_bits, copy_src, b);
                 if (nb != b) { b = nb; changed_ops = true; }
             } else if (op == OP_STORE64 || op == OP_STORE8) {
@@ -440,7 +508,8 @@ kernel void opt_optimize_functions(
             } else if (op == OP_JZ || op == OP_JNZ || op == OP_RET) {
                 uint na = opt_resolve_copy(copy_bits, copy_src, a);
                 if (na != a) { a = na; changed_ops = true; }
-            } else if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_EQ && op <= OP_GE) || op == OP_LOAD_IDX64) {
+            } else if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_EQ && op <= OP_GE) || op == OP_LOAD_IDX64 ||
+                       (op >= OP_UDIV && op <= OP_FDIV) || (op >= OP_FEQ && op <= OP_FGE)) {
                 uint nb = opt_resolve_copy(copy_bits, copy_src, b);
                 uint nc = opt_resolve_copy(copy_bits, copy_src, c);
                 if (nb != b || nc != c) { b = nb; c = nc; changed_ops = true; }
@@ -551,7 +620,7 @@ kernel void opt_optimize_functions(
                 continue;
             }
 
-            if (op >= OP_ADD && op <= OP_SHR) {
+            if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR)) {
                 bool bc = (b < OPT_TRACK_REGS) && opt_is_bit(const_bits, b);
                 bool cc = (c < OPT_TRACK_REGS) && opt_is_bit(const_bits, c);
                 long bv = bc ? const_val[b] : 0L;
@@ -572,10 +641,17 @@ kernel void opt_optimize_functions(
                     } else if (op == OP_MOD) {
                         if (cv == 0L || (bv == (-9223372036854775807L - 1L) && cv == -1L)) ok = false;
                         else rv = bv % cv;
+                    } else if (op == OP_UDIV) {
+                        if (cu == 0UL) ok = false;
+                        else rv = as_type<long>(bu / cu);
+                    } else if (op == OP_UMOD) {
+                        if (cu == 0UL) ok = false;
+                        else rv = as_type<long>(bu % cu);
                     } else if (op == OP_BIT_AND) rv = bv & cv;
                     else if (op == OP_BIT_OR)  rv = bv | cv;
                     else if (op == OP_BIT_XOR) rv = bv ^ cv;
                     else if (op == OP_SHL)     rv = as_type<long>(bu << (uint(cu) & 63u));
+                    else if (op == OP_LSHR)    rv = as_type<long>(bu >> (uint(cu) & 63u));
                     else                       rv = bv >> (uint(cu) & 63u);
 
                     if (ok && opt_fits_i32(rv)) {
@@ -614,7 +690,7 @@ kernel void opt_optimize_functions(
                     } else if (bc && bv == 1L) {
                         scratch_code[base + pc] = (a == c) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, c, 0u, 0);
                     }
-                } else if (op == OP_DIV) {
+                } else if (op == OP_DIV || op == OP_UDIV) {
                     if (cc && cv == 1L) {
                         scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
                     }
@@ -629,7 +705,7 @@ kernel void opt_optimize_functions(
                     } else if (bc && bv == 0L) {
                         scratch_code[base + pc] = (a == c) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, c, 0u, 0);
                     }
-                } else if (op == OP_SHL || op == OP_SHR) {
+                } else if (op == OP_SHL || op == OP_SHR || op == OP_LSHR) {
                     if (cc && cv == 0L) {
                         scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
                     }
@@ -637,7 +713,7 @@ kernel void opt_optimize_functions(
                 continue;
             }
 
-            if (op >= OP_EQ && op <= OP_GE) {
+            if ((op >= OP_EQ && op <= OP_GE) || (op >= OP_ULT && op <= OP_UGE)) {
                 bool bc = (b < OPT_TRACK_REGS) && opt_is_bit(const_bits, b);
                 bool cc = (c < OPT_TRACK_REGS) && opt_is_bit(const_bits, c);
                 long bv = bc ? const_val[b] : 0L;
@@ -680,12 +756,18 @@ kernel void opt_optimize_functions(
                 opt_invalidate_reg(const_bits, copy_bits, copy_src, a);
                 if (bc && cc) {
                     long rv = 0L;
+                    ulong bu = as_type<ulong>(bv);
+                    ulong cu = as_type<ulong>(cv);
                     if (op == OP_EQ) rv = (bv == cv) ? 1L : 0L;
                     else if (op == OP_NE) rv = (bv != cv) ? 1L : 0L;
                     else if (op == OP_LT) rv = (bv < cv) ? 1L : 0L;
                     else if (op == OP_LE) rv = (bv <= cv) ? 1L : 0L;
                     else if (op == OP_GT) rv = (bv > cv) ? 1L : 0L;
-                    else rv = (bv >= cv) ? 1L : 0L;
+                    else if (op == OP_GE) rv = (bv >= cv) ? 1L : 0L;
+                    else if (op == OP_ULT) rv = (bu < cu) ? 1L : 0L;
+                    else if (op == OP_ULE) rv = (bu <= cu) ? 1L : 0L;
+                    else if (op == OP_UGT) rv = (bu > cu) ? 1L : 0L;
+                    else rv = (bu >= cu) ? 1L : 0L;
                     scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, int(rv));
                     if (a < OPT_TRACK_REGS) {
                         opt_set_bit(const_bits, a);
@@ -840,6 +922,13 @@ kernel void opt_optimize_functions(
             case OP_LOAD8:
             case OP_STORE8:
             case OP_ADD_IMM:
+            case OP_FNEG:
+            case OP_FSQRT:
+            case OP_FABS:
+            case OP_I64_TO_F64:
+            case OP_U64_TO_F64:
+            case OP_F64_TO_I64:
+            case OP_F64_TO_U64:
                 if (a + 1u > max_reg_plus1) max_reg_plus1 = a + 1u;
                 if (b + 1u > max_reg_plus1) max_reg_plus1 = b + 1u;
                 break;
@@ -898,6 +987,8 @@ kernel void opt_optimize_functions(
                 opt_set_bit(used_bits, a); break;
             case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
             case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
+            case OP_FNEG: case OP_FSQRT: case OP_FABS:
+            case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b); break;
             case OP_BOUNDS_CHK:
                 opt_set_bit(used_bits, a);
@@ -954,6 +1045,8 @@ kernel void opt_optimize_functions(
                     a = uint(remap[a]); break;
                 case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
                 case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
+                case OP_FNEG: case OP_FSQRT: case OP_FABS:
+                case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                     a = uint(remap[a]); b = uint(remap[b]); break;
                 case OP_BOUNDS_CHK:
                     a = uint(remap[a]);

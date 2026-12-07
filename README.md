@@ -44,9 +44,11 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
    - 3-level hardware-SIMD (`simd_prefix_exclusive_sum`) `u32` exclusive scan (1,024 elements/TG, up to 1B elements).
    - 3-level associative 16-state DFA transition prefix scan packed in a single `u64`.
 3. **SWAR/LUT Parallel GPU Lexer ([src/shaders/lexer.metal](src/shaders/lexer.metal), [src/lexer_fast.rs](src/lexer_fast.rs))**:
-   - 16-state DFA handling `//`, nested `/* /* /* */ */ */`, escaped strings, 64-bit hex/bin/oct/dec literals,
-     all 29 Rust keywords via packed register comparisons, char literals (`'a'`, `'\n'`), byte char literals (`b'x'`, `b'\xHH'`)
-     vs lifetimes (`'a`), `..`, `..=`, `::`, `=>`, `_`, and strictly forward-striding chunk-boundary synchronization.
+   - 16-state DFA handling `//`, nested `/* /* /* */ */ */`, escaped strings, 64-bit hex/bin/oct/dec + typed
+     integer suffixes (`u8`/`u32`/`u64`/`usize`/`i32`), pure-integer 128-bit exact IEEE-754 `f64` literal parsing
+     (zero `double` in MSL!), all 29 Rust keywords via packed register comparisons, char (`'a'`, `'\n'`) & byte
+     char (`b'x'`, `b'\xHH'`) literals vs lifetimes (`'a`), `..`, `..=`, `::`, `=>`, `_`, and strictly
+     forward-striding chunk-boundary synchronization.
 4. **GPU Generics & Prefix-Sum/Gather Monomorphizer ([src/shaders/generics.metal](src/shaders/generics.metal), [src/generics.rs](src/generics.rs))**:
    - Detects generic `fn`, `struct`, `enum`, and `impl<T>` + `where` clauses; discovers turbofish and type-context
      instantiations (including nested `Boxed<Boxed<i64>>` with `>>` splitting); deduplicates in a lock-free GPU
@@ -58,29 +60,34 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
    - Parallel discovery & layout of `struct` (forward-declared & nested inline layouts + `sret`), `enum` with payloads,
      `trait` & `impl Trait for Type` (including default methods), top-level `const` & `type Alias = ...`,
      exhaustive `match` destructuring, `if let`/`while let`, inline `if`/`else` expressions, `?` try operator,
-     tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]`, strings `&str` + `.rodata`, closures, `&`/`&mut`
-     references with auto-deref, `for a..b`/`a..=b`, `as` casts, 1-insn fused `OP_BOUNDS_CHK`, and Union-Find typing.
+     native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.to_bits()`, `f64::from_bits`, `as` casts), true unsigned 64-bit
+     arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`), tuples, fixed
+     arrays `[T; N]`, slices `&[T]`/`&mut [T]`, strings `&str` + `.rodata`, closures, `&`/`&mut` references with
+     auto-deref, `for a..b`/`a..=b`, `as` casts, 1-insn fused `OP_BOUNDS_CHK`, and Union-Find typing.
 7. **GPU-Parallel MIR Optimizer ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
    - 3-pass parallel optimizer (`opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
      intra-block copy & constant propagation/folding, algebraic identities, `ADD`/`SUB` → `OP_ADD_IMM`, compile-time
-     constant-index `OP_BOUNDS_CHK` elimination, `CMP + JZ/JNZ` → `OP_CMP_JZ` fusion (with `imm8` + swap),
+     constant-index `OP_BOUNDS_CHK` elimination, signed & unsigned `CMP + JZ/JNZ` → `OP_CMP_JZ` fusion (with `imm8` + swap),
      single-use `MOV` destination folding, dead pure-op elimination with 1-level branch liveness, `OP_NOP` compaction,
      pinned-aware dense register compaction, and cross-function `OP_CALL` relocation.
 8. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
    - 3-pass 100% GPU-parallel AArch64 emitter (`arm64_measure_insns` → `encode_scan_u32` → `arm64_emit_code`)
-     covering all 43 MIR opcodes with hardware register promotion (`r0..r7` → `x20..x27`), 12-register zero-prologue
+     covering all 67 MIR opcodes (including hardware scalar FP `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`/`FABS`/`FSQRT`/`FCMP`/`SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU`
+     and unsigned `UDIV`/`LSRV`) with hardware register promotion (`r0..r7` → `x20..x27`), 12-register zero-prologue
      leaf fast path (`x0..x7, x12..x15`), fixed-SP frame elision, early-exit shrink-wrapping, 1-insn `CBZ`/`CBNZ`,
      2-insn `OP_CMP_JZ`, 3-insn `OP_BOUNDS_CHK`, 1-insn `MOV Wd, Wd` zero-extension, and `MAP_JIT` execution.
 9. **Zero-Linker Standalone Mach-O Emitter ([src/macho.rs](src/macho.rs))**:
    - Emits standalone, ad-hoc FIPS 180-4 SHA-256 signed (`LC_CODE_SIGNATURE`, verified by `/usr/bin/codesign`)
-     macOS ARM64 Mach-O executables with a pure-AArch64 `SVC #0x80` Darwin runtime (zero `ld`, zero `clang`, zero `libc` link).
+     macOS ARM64 Mach-O executables with a pure-AArch64 `SVC #0x80` Darwin runtime (9 builtins incl. signed &
+     unsigned 64-bit decimal formatting, zero `ld`, zero `clang`, zero `libc` link).
 10. **Register VM & Disassembler ([src/vm.rs](src/vm.rs))**:
     - 64-bit sliding-window register VM with linear stack & heap memory for differential verification against native ARM64.
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-10 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
-`multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`) verified **bit-for-bit**:
+12 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+`multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
+`prng_siphash`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 

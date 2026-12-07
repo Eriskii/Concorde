@@ -880,6 +880,7 @@ static void bck_scan_expr(
                     break;
                 }
                 if (k == TOK_IDENT || k == TOK_INT || k == TOK_STRING || k == TOK_CHAR
+                    || (k >= TOK_FLOAT && k <= TOK_INT_I32)
                     || k == TOK_KW_TRUE || k == TOK_KW_FALSE || k == TOK_KW_SELF_VAL) {
                     exp_val = false;
                 } else if (k == TOK_DOT || k == TOK_COLON_COLON) {
@@ -1545,7 +1546,7 @@ static void bck_scan_expr(
         }
 
         // Literals
-        if (k == TOK_INT || k == TOK_STRING || k == TOK_CHAR
+        if (k == TOK_INT || k == TOK_STRING || k == TOK_CHAR || (k >= TOK_FLOAT && k <= TOK_INT_I32)
             || k == TOK_KW_TRUE || k == TOK_KW_FALSE) {
             expect_value = false;
             next_is_deref = false;

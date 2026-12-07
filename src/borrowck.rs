@@ -25,12 +25,13 @@
 use crate::bytecode::{
     ERR_BORROW_CONFLICT, ERR_DANGLING_REF, ERR_NONE, ERR_USE_AFTER_MOVE, SCAN_TG_SIZE, TOK_AMP, TOK_AMP_AMP,
     TOK_APOSTROPHE, TOK_ARROW, TOK_BANG, TOK_CHAR, TOK_COLON, TOK_COLON_COLON, TOK_COMMA, TOK_DOT, TOK_DOT_DOT,
-    TOK_DOT_DOT_EQ, TOK_EQ, TOK_FAT_ARROW, TOK_GT, TOK_HASH, TOK_IDENT, TOK_INT, TOK_KW_AS, TOK_KW_BREAK, TOK_KW_CONST,
-    TOK_KW_CONTINUE, TOK_KW_ELSE, TOK_KW_ENUM, TOK_KW_FALSE, TOK_KW_FN, TOK_KW_FOR, TOK_KW_IF, TOK_KW_IMPL, TOK_KW_IN,
-    TOK_KW_LET, TOK_KW_LOOP, TOK_KW_MATCH, TOK_KW_MOD, TOK_KW_MUT, TOK_KW_PUB, TOK_KW_RETURN, TOK_KW_SELF_TY,
-    TOK_KW_SELF_VAL, TOK_KW_STRUCT, TOK_KW_TRAIT, TOK_KW_TRUE, TOK_KW_TYPE, TOK_KW_USE, TOK_KW_WHILE, TOK_LBRACE,
-    TOK_LBRACKET, TOK_LPAREN, TOK_LT, TOK_PIPE_PIPE, TOK_PLUS, TOK_RBRACE, TOK_RBRACKET, TOK_RPAREN, TOK_SEMI, TOK_SHR,
-    TOK_SHR_EQ, TOK_STAR, TOK_STRING, TOK_UNDERSCORE, Token, error_name,
+    TOK_DOT_DOT_EQ, TOK_EQ, TOK_FAT_ARROW, TOK_FLOAT, TOK_GT, TOK_HASH, TOK_IDENT, TOK_INT, TOK_INT_I32, TOK_INT_U8,
+    TOK_INT_U32, TOK_INT_U64, TOK_KW_AS, TOK_KW_BREAK, TOK_KW_CONST, TOK_KW_CONTINUE, TOK_KW_ELSE, TOK_KW_ENUM,
+    TOK_KW_FALSE, TOK_KW_FN, TOK_KW_FOR, TOK_KW_IF, TOK_KW_IMPL, TOK_KW_IN, TOK_KW_LET, TOK_KW_LOOP, TOK_KW_MATCH,
+    TOK_KW_MOD, TOK_KW_MUT, TOK_KW_PUB, TOK_KW_RETURN, TOK_KW_SELF_TY, TOK_KW_SELF_VAL, TOK_KW_STRUCT, TOK_KW_TRAIT,
+    TOK_KW_TRUE, TOK_KW_TYPE, TOK_KW_USE, TOK_KW_WHILE, TOK_LBRACE, TOK_LBRACKET, TOK_LPAREN, TOK_LT, TOK_PIPE_PIPE,
+    TOK_PLUS, TOK_RBRACE, TOK_RBRACKET, TOK_RPAREN, TOK_SEMI, TOK_SHR, TOK_SHR_EQ, TOK_STAR, TOK_STRING,
+    TOK_UNDERSCORE, Token, error_name,
 };
 use crate::compiler::CompileError;
 use crate::lexer_fast::{self, LEGACY_LEX_KERNELS};
@@ -1538,7 +1539,18 @@ fn cpu_scan_expr(
                 }
                 if matches!(
                     k,
-                    TOK_IDENT | TOK_INT | TOK_STRING | TOK_CHAR | TOK_KW_TRUE | TOK_KW_FALSE | TOK_KW_SELF_VAL
+                    TOK_IDENT
+                        | TOK_INT
+                        | TOK_STRING
+                        | TOK_CHAR
+                        | TOK_FLOAT
+                        | TOK_INT_U64
+                        | TOK_INT_U32
+                        | TOK_INT_U8
+                        | TOK_INT_I32
+                        | TOK_KW_TRUE
+                        | TOK_KW_FALSE
+                        | TOK_KW_SELF_VAL
                 ) {
                     exp_val = false;
                 } else {
@@ -2142,7 +2154,19 @@ fn cpu_scan_expr(
             continue;
         }
 
-        if matches!(k, TOK_INT | TOK_STRING | TOK_CHAR | TOK_KW_TRUE | TOK_KW_FALSE) {
+        if matches!(
+            k,
+            TOK_INT
+                | TOK_STRING
+                | TOK_CHAR
+                | TOK_FLOAT
+                | TOK_INT_U64
+                | TOK_INT_U32
+                | TOK_INT_U8
+                | TOK_INT_I32
+                | TOK_KW_TRUE
+                | TOK_KW_FALSE
+        ) {
             expect_value = false;
             next_is_deref = false;
             p += 1;

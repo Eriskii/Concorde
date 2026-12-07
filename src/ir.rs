@@ -33,6 +33,7 @@ pub const TY_STR: u32 = 11;
 pub const TY_SLICE: u32 = 12;
 pub const TY_TUPLE: u32 = 13;
 pub const TY_U8: u32 = 14;
+pub const TY_F64: u32 = 15;
 
 /// Set on `TypeDesc::flags` when an integer literal hasn't yet unified to a specific int width.
 pub const TY_FLAG_UNTYPED_INT: u32 = 1 << 24;
@@ -91,6 +92,17 @@ pub const FE_HASH_OK: u32 = 0x65e4_85cf;
 pub const FE_HASH_ERR: u32 = 0xd19c_73cc;
 pub const FE_HASH_SOME: u32 = 0x738d_6891;
 pub const FE_HASH_NONE: u32 = 0x304f_f7fb;
+pub const FE_HASH_F64: u32 = 0x0043_5aeb;
+pub const FE_HASH_F32: u32 = 0x8437_5ec4;
+pub const FE_HASH_SQRT: u32 = 0x7dee_3bcf;
+pub const FE_HASH_ABS: u32 = 0x2a48_023b;
+pub const FE_HASH_TO_BITS: u32 = 0xe090_6e6d;
+pub const FE_HASH_FROM_BITS: u32 = 0xecdb_7e6e;
+pub const FE_HASH_WRAPPING_ADD: u32 = 0x7acd_c259;
+pub const FE_HASH_WRAPPING_SUB: u32 = 0x66f1_c0c0;
+pub const FE_HASH_WRAPPING_MUL: u32 = 0xb7fe_065c;
+pub const FE_HASH_ROTATE_LEFT: u32 = 0x2839_d9c6;
+pub const FE_HASH_ROTATE_RIGHT: u32 = 0xd4e9_0c7b;
 
 // --- Runtime Builtin Intrinsic Hashes (exact parity with frontend.metal & Track 3A/3C) ---
 
@@ -117,6 +129,7 @@ pub enum TypeKind {
     I32,
     U32,
     U8,
+    F64,
     Bool,
     Unit,
     Str,
@@ -173,6 +186,7 @@ impl TypeDesc {
     pub const I32: Self = Self { kind: TY_I32, id: 0, len: 0, flags: 0 };
     pub const U32: Self = Self { kind: TY_U32, id: 0, len: 0, flags: 0 };
     pub const U8: Self = Self { kind: TY_U8, id: 0, len: 0, flags: 0 };
+    pub const F64: Self = Self { kind: TY_F64, id: 0, len: 0, flags: 0 };
     pub const BOOL: Self = Self { kind: TY_BOOL, id: 0, len: 0, flags: 0 };
     pub const UNIT: Self = Self { kind: TY_UNIT, id: 0, len: 0, flags: 0 };
     pub const STR: Self = Self { kind: TY_STR, id: 0, len: 0, flags: 0 };
@@ -273,6 +287,7 @@ impl TypeDesc {
             TY_I32 => TypeKind::I32,
             TY_U32 => TypeKind::U32,
             TY_U8 => TypeKind::U8,
+            TY_F64 => TypeKind::F64,
             TY_BOOL => TypeKind::Bool,
             TY_UNIT => TypeKind::Unit,
             TY_STR => TypeKind::Str,
@@ -583,6 +598,17 @@ const _: () = {
     assert!(fnv1a_32_const(b"Err") == FE_HASH_ERR);
     assert!(fnv1a_32_const(b"Some") == FE_HASH_SOME);
     assert!(fnv1a_32_const(b"None") == FE_HASH_NONE);
+    assert!(fnv1a_32_const(b"f64") == FE_HASH_F64);
+    assert!(fnv1a_32_const(b"f32") == FE_HASH_F32);
+    assert!(fnv1a_32_const(b"sqrt") == FE_HASH_SQRT);
+    assert!(fnv1a_32_const(b"abs") == FE_HASH_ABS);
+    assert!(fnv1a_32_const(b"to_bits") == FE_HASH_TO_BITS);
+    assert!(fnv1a_32_const(b"from_bits") == FE_HASH_FROM_BITS);
+    assert!(fnv1a_32_const(b"wrapping_add") == FE_HASH_WRAPPING_ADD);
+    assert!(fnv1a_32_const(b"wrapping_sub") == FE_HASH_WRAPPING_SUB);
+    assert!(fnv1a_32_const(b"wrapping_mul") == FE_HASH_WRAPPING_MUL);
+    assert!(fnv1a_32_const(b"rotate_left") == FE_HASH_ROTATE_LEFT);
+    assert!(fnv1a_32_const(b"rotate_right") == FE_HASH_ROTATE_RIGHT);
 
     assert!(fnv1a_32_const(b"__eris_print_i64") == FE_HASH_BI_PRINT_I64);
     assert!(fnv1a_32_const(b"__eris_write_i64") == FE_HASH_BI_WRITE_I64);

@@ -20,6 +20,11 @@ pub const TOK_IDENT: u32 = 1;
 pub const TOK_INT: u32 = 2;
 pub const TOK_STRING: u32 = 3;
 pub const TOK_CHAR: u32 = 4;
+pub const TOK_FLOAT: u32 = 5;
+pub const TOK_INT_U64: u32 = 6;
+pub const TOK_INT_U32: u32 = 7;
+pub const TOK_INT_U8: u32 = 8;
+pub const TOK_INT_I32: u32 = 9;
 
 // Core keywords (Milestone 1)
 pub const TOK_KW_FN: u32 = 10;
@@ -175,7 +180,35 @@ pub const OP_RODATA_ADDR: u8 = 40; // r[a] = rodata_base + imm32
 
 // Fast-path fused MIR opcodes (Milestone 5)
 pub const OP_BOUNDS_CHK: u8 = 41; // if (u64)r[a] >= (u64)(c!=0 ? imm32 : r[b]) { trap(TRAP_BOUNDS) }
-pub const OP_CMP_JZ: u8 = 42; // rhs = (c&8)!=0 ? (b as i64) : r[b]; if !cmp(r[a], rhs, c&7) { pc += imm32 }
+pub const OP_CMP_JZ: u8 = 42; // rhs = (c&8)!=0 ? (b as i64) : r[b]; if !cmp(r[a], rhs, c&7, (c&16)!=0) { pc += imm32 }
+
+// Unsigned 64-bit integer opcodes (Milestone 6)
+pub const OP_UDIV: u8 = 43; // r[a] = (r[b] as u64 / r[c] as u64) as i64
+pub const OP_UMOD: u8 = 44; // r[a] = (r[b] as u64 % r[c] as u64) as i64
+pub const OP_LSHR: u8 = 45; // r[a] = ((r[b] as u64) >> ((r[c] as u32) & 63)) as i64
+pub const OP_ULT: u8 = 46; // r[a] = if (r[b] as u64) <  (r[c] as u64) { 1 } else { 0 }
+pub const OP_ULE: u8 = 47; // r[a] = if (r[b] as u64) <= (r[c] as u64) { 1 } else { 0 }
+pub const OP_UGT: u8 = 48; // r[a] = if (r[b] as u64) >  (r[c] as u64) { 1 } else { 0 }
+pub const OP_UGE: u8 = 49; // r[a] = if (r[b] as u64) >= (r[c] as u64) { 1 } else { 0 }
+
+// Native IEEE-754 f64 floating-point opcodes (bits stored in the same 64-bit virtual registers, Milestone 6)
+pub const OP_FADD: u8 = 50; // r[a] = f64(r[b]) + f64(r[c])
+pub const OP_FSUB: u8 = 51; // r[a] = f64(r[b]) - f64(r[c])
+pub const OP_FMUL: u8 = 52; // r[a] = f64(r[b]) * f64(r[c])
+pub const OP_FDIV: u8 = 53; // r[a] = f64(r[b]) / f64(r[c])
+pub const OP_FNEG: u8 = 54; // r[a] = -f64(r[b])
+pub const OP_FSQRT: u8 = 55; // r[a] = sqrt(f64(r[b]))
+pub const OP_FABS: u8 = 56; // r[a] = abs(f64(r[b]))
+pub const OP_FEQ: u8 = 57; // r[a] = if f64(r[b]) == f64(r[c]) { 1 } else { 0 }
+pub const OP_FNE: u8 = 58; // r[a] = if f64(r[b]) != f64(r[c]) { 1 } else { 0 }
+pub const OP_FLT: u8 = 59; // r[a] = if f64(r[b]) <  f64(r[c]) { 1 } else { 0 }
+pub const OP_FLE: u8 = 60; // r[a] = if f64(r[b]) <= f64(r[c]) { 1 } else { 0 }
+pub const OP_FGT: u8 = 61; // r[a] = if f64(r[b]) >  f64(r[c]) { 1 } else { 0 }
+pub const OP_FGE: u8 = 62; // r[a] = if f64(r[b]) >= f64(r[c]) { 1 } else { 0 }
+pub const OP_I64_TO_F64: u8 = 63; // r[a] = (r[b] as f64).to_bits()
+pub const OP_U64_TO_F64: u8 = 64; // r[a] = ((r[b] as u64) as f64).to_bits()
+pub const OP_F64_TO_I64: u8 = 65; // r[a] = f64(r[b]) as i64 (truncating toward 0)
+pub const OP_F64_TO_U64: u8 = 66; // r[a] = (f64(r[b]) as u64) as i64
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -185,6 +218,7 @@ pub const CMP_COND_GE: u8 = 3; // >=  (^1 -> LT)
 pub const CMP_COND_LE: u8 = 4; // <=  (^1 -> GT)
 pub const CMP_COND_GT: u8 = 5; // >   (^1 -> LE)
 pub const CMP_FLAG_IMM8: u8 = 8; // bit 3: RHS is unsigned 8-bit immediate `b` instead of `r[b]`
+pub const CMP_FLAG_UNSIGNED: u8 = 16; // bit 4: unsigned comparison (LO/HS/LS/HI instead of LT/GE/LE/GT)
 
 // --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
 pub const BUILTIN_PRINT_I64: i32 = 0; // (val: i64) -> 0 (prints val + '\n')
@@ -195,6 +229,7 @@ pub const BUILTIN_ALLOC: i32 = 4; // (bytes: i64) -> zeroed heap ptr
 pub const BUILTIN_REALLOC: i32 = 5; // (ptr: i64, old_bytes: i64, new_bytes: i64) -> new ptr
 pub const BUILTIN_DEALLOC: i32 = 6; // (ptr: i64) -> 0
 pub const BUILTIN_EXIT: i32 = 7; // (code: i64) -> !
+pub const BUILTIN_WRITE_U64: i32 = 8; // (val: u64) -> 0 (prints unsigned decimal, no newline)
 
 // --- Runtime Trap Codes ---
 pub const TRAP_BOUNDS: i32 = 1;
@@ -360,6 +395,30 @@ pub fn op_name(op: u8) -> &'static str {
         OP_RODATA_ADDR => "RODATA_ADDR",
         OP_BOUNDS_CHK => "BOUNDS_CHK",
         OP_CMP_JZ => "CMP_JZ",
+        OP_UDIV => "UDIV",
+        OP_UMOD => "UMOD",
+        OP_LSHR => "LSHR",
+        OP_ULT => "ULT",
+        OP_ULE => "ULE",
+        OP_UGT => "UGT",
+        OP_UGE => "UGE",
+        OP_FADD => "FADD",
+        OP_FSUB => "FSUB",
+        OP_FMUL => "FMUL",
+        OP_FDIV => "FDIV",
+        OP_FNEG => "FNEG",
+        OP_FSQRT => "FSQRT",
+        OP_FABS => "FABS",
+        OP_FEQ => "FEQ",
+        OP_FNE => "FNE",
+        OP_FLT => "FLT",
+        OP_FLE => "FLE",
+        OP_FGT => "FGT",
+        OP_FGE => "FGE",
+        OP_I64_TO_F64 => "I64_TO_F64",
+        OP_U64_TO_F64 => "U64_TO_F64",
+        OP_F64_TO_I64 => "F64_TO_I64",
+        OP_F64_TO_U64 => "F64_TO_U64",
         _ => "UNKNOWN_OP",
     }
 }

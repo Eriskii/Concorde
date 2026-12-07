@@ -31,13 +31,13 @@ pub const ARM64_KERNELS: &[&str] = &["arm64_measure_insns", "arm64_emit_code"];
 /// Maximum signed 26-bit branch reach in 32-bit instruction words (±128 MB), with headroom for runtime stubs.
 const MAX_ARM64_WORDS: usize = 0x01FF_FF00;
 
-/// Number of runtime builtins in the unified dispatch stub table (`BUILTIN_*` `0..=7`).
-pub const RT_NUM_BUILTINS: u32 = 8;
+/// Number of runtime builtins in the unified dispatch stub table (`BUILTIN_*` `0..=8`).
+pub const RT_NUM_BUILTINS: u32 = 9;
 
 /// Size of each builtin jump stub in 32-bit instruction words (4 words = 16 bytes).
 pub const RT_STUB_WORDS: u32 = 4;
 
-/// Total size of the builtin stub table in 32-bit instruction words (32 words = 128 bytes).
+/// Total size of the builtin stub table in 32-bit instruction words (36 words = 144 bytes).
 pub const RT_TABLE_WORDS: u32 = RT_NUM_BUILTINS * RT_STUB_WORDS;
 
 /// Word offset of the 16-byte-aligned builtin stub table immediately following user code.
@@ -77,10 +77,14 @@ pub mod enc {
     pub const COND_EQ: u32 = 0x0;
     pub const COND_NE: u32 = 0x1;
     pub const COND_CS: u32 = 0x2; // carry set / unsigned >= (HS)
+    pub const COND_HS: u32 = 0x2; // unsigned >=
     pub const COND_LO: u32 = 0x3; // unsigned < (CC)
-    pub const COND_GE: u32 = 0xA; // signed >=
+    pub const COND_MI: u32 = 0x4; // negative / IEEE-754 f64 <
+    pub const COND_HI: u32 = 0x8; // unsigned >
+    pub const COND_LS: u32 = 0x9; // unsigned <= / IEEE-754 f64 <=
+    pub const COND_GE: u32 = 0xA; // signed >= / IEEE-754 f64 >=
     pub const COND_LT: u32 = 0xB; // signed <
-    pub const COND_GT: u32 = 0xC; // signed >
+    pub const COND_GT: u32 = 0xC; // signed > / IEEE-754 f64 >
     pub const COND_LE: u32 = 0xD; // signed <=
 
     #[inline]
@@ -268,6 +272,81 @@ pub mod enc {
     #[inline]
     pub const fn asrv(rd: u32, rn: u32, rm: u32) -> u32 {
         0x9AC0_2800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
+        0x9AC0_2400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn fmov_d_x(dd: u32, xn: u32) -> u32 {
+        0x9E67_0000 | ((xn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fmov_x_d(xd: u32, dn: u32) -> u32 {
+        0x9E66_0000 | ((dn & 31) << 5) | (xd & 31)
+    }
+
+    #[inline]
+    pub const fn fadd(dd: u32, dn: u32, dm: u32) -> u32 {
+        0x1E60_2800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fsub(dd: u32, dn: u32, dm: u32) -> u32 {
+        0x1E60_3800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fmul(dd: u32, dn: u32, dm: u32) -> u32 {
+        0x1E60_0800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fdiv(dd: u32, dn: u32, dm: u32) -> u32 {
+        0x1E60_1800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fneg(dd: u32, dn: u32) -> u32 {
+        0x1E61_4000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fabs(dd: u32, dn: u32) -> u32 {
+        0x1E60_C000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fsqrt(dd: u32, dn: u32) -> u32 {
+        0x1E61_C000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fcmp(dn: u32, dm: u32) -> u32 {
+        0x1E60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5)
+    }
+
+    #[inline]
+    pub const fn scvtf(dd: u32, xn: u32) -> u32 {
+        0x9E62_0000 | ((xn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn ucvtf(dd: u32, xn: u32) -> u32 {
+        0x9E63_0000 | ((xn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fcvtzs(xd: u32, dn: u32) -> u32 {
+        0x9E78_0000 | ((dn & 31) << 5) | (xd & 31)
+    }
+
+    #[inline]
+    pub const fn fcvtzu(xd: u32, dn: u32) -> u32 {
+        0x9E79_0000 | ((dn & 31) << 5) | (xd & 31)
     }
 
     #[inline]
@@ -627,7 +706,8 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
                 }
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
-                | OP_STORE8 | OP_ADD_IMM => {
+                | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64
+                | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
                 }
                 OP_BOUNDS_CHK => {
@@ -764,6 +844,12 @@ extern "C" fn jit_write_i64(val: i64) -> i64 {
     0
 }
 
+extern "C" fn jit_write_u64(val: i64) -> i64 {
+    let s = format!("{}", val as u64);
+    jit_emit_output(s.as_bytes());
+    0
+}
+
 extern "C" fn jit_write_str(ptr: i64, len: i64) -> i64 {
     if ptr == 0 || len <= 0 {
         return 0;
@@ -848,6 +934,7 @@ fn jit_builtin_ptrs() -> [u64; RT_NUM_BUILTINS as usize] {
         jit_realloc as *const () as usize as u64,
         jit_dealloc as *const () as usize as u64,
         jit_exit as *const () as usize as u64,
+        jit_write_u64 as *const () as usize as u64,
     ]
 }
 
@@ -1393,14 +1480,27 @@ mod cpu_ref {
     }
 
     #[inline]
-    fn cmp_cond_to_a64(cc: u32) -> u32 {
-        match cc as u8 {
-            CMP_COND_EQ => COND_EQ,
-            CMP_COND_NE => COND_NE,
-            CMP_COND_LT => COND_LT,
-            CMP_COND_GE => COND_GE,
-            CMP_COND_LE => COND_LE,
-            _ => COND_GT,
+    fn cmp_cond_to_a64(c_flags: u32) -> u32 {
+        let cc = (c_flags & 7) as u8;
+        let uns = (c_flags & (CMP_FLAG_UNSIGNED as u32)) != 0;
+        if uns {
+            match cc {
+                CMP_COND_EQ => COND_EQ,
+                CMP_COND_NE => COND_NE,
+                CMP_COND_LT => COND_LO,
+                CMP_COND_GE => COND_HS,
+                CMP_COND_LE => COND_LS,
+                _ => COND_HI,
+            }
+        } else {
+            match cc {
+                CMP_COND_EQ => COND_EQ,
+                CMP_COND_NE => COND_NE,
+                CMP_COND_LT => COND_LT,
+                CMP_COND_GE => COND_GE,
+                CMP_COND_LE => COND_LE,
+                _ => COND_GT,
+            }
         }
     }
 
@@ -1581,13 +1681,18 @@ mod cpu_ref {
                     2
                 }
             }
-            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR => {
-                count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a)
-            }
-            OP_MOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
+            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
+            | OP_LSHR => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
+            OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
             OP_NEG | OP_BIT_NOT => count_load_vr(f, b) + 1 + count_store_vr(f, a),
-            OP_NOT | OP_BOOL_NORM => count_load_vr(f, b) + 2 + count_store_vr(f, a),
-            OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE => {
+            OP_NOT | OP_BOOL_NORM | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
+                count_load_vr(f, b) + 2 + count_store_vr(f, a)
+            }
+            OP_FNEG | OP_FSQRT | OP_FABS => count_load_vr(f, b) + 3 + count_store_vr(f, a),
+            OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV | OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
+                count_load_vr(f, b) + count_load_vr(f, c) + 4 + count_store_vr(f, a)
+            }
+            OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE | OP_ULT | OP_ULE | OP_UGT | OP_UGE => {
                 count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a)
             }
             OP_JMP => 1,
@@ -1746,7 +1851,8 @@ mod cpu_ref {
                     pos += 1;
                 }
             }
-            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR => {
+            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
+            | OP_LSHR => {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
                 let rc = emit_load_vr(out, &mut pos, f, c, 10);
                 let ra = dst_vr(f, a, 9);
@@ -1755,23 +1861,102 @@ mod cpu_ref {
                     OP_SUB => sub_reg(ra, rb, rc),
                     OP_MUL => mul(ra, rb, rc),
                     OP_DIV => sdiv(ra, rb, rc),
+                    OP_UDIV => udiv(ra, rb, rc),
                     OP_BIT_AND => and_reg(ra, rb, rc),
                     OP_BIT_OR => orr_reg(ra, rb, rc),
                     OP_BIT_XOR => eor_reg(ra, rb, rc),
                     OP_SHL => lslv(ra, rb, rc),
                     OP_SHR => asrv(ra, rb, rc),
+                    OP_LSHR => lsrv(ra, rb, rc),
                     _ => unreachable!(),
                 };
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
-            OP_MOD => {
+            OP_MOD | OP_UMOD => {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
                 let rc = emit_load_vr(out, &mut pos, f, c, 10);
                 let ra = dst_vr(f, a, 9);
-                out[pos] = sdiv(11, rb, rc);
+                out[pos] = if op == OP_MOD { sdiv(11, rb, rc) } else { udiv(11, rb, rc) };
                 pos += 1;
                 out[pos] = msub(ra, 11, rc, rb);
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = fmov_d_x(0, rb);
+                pos += 1;
+                out[pos] = fmov_d_x(1, rc);
+                pos += 1;
+                out[pos] = match op {
+                    OP_FADD => fadd(0, 0, 1),
+                    OP_FSUB => fsub(0, 0, 1),
+                    OP_FMUL => fmul(0, 0, 1),
+                    OP_FDIV => fdiv(0, 0, 1),
+                    _ => unreachable!(),
+                };
+                pos += 1;
+                out[pos] = fmov_x_d(ra, 0);
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_FNEG | OP_FSQRT | OP_FABS => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = fmov_d_x(0, rb);
+                pos += 1;
+                out[pos] = match op {
+                    OP_FNEG => fneg(0, 0),
+                    OP_FSQRT => fsqrt(0, 0),
+                    OP_FABS => fabs(0, 0),
+                    _ => unreachable!(),
+                };
+                pos += 1;
+                out[pos] = fmov_x_d(ra, 0);
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_I64_TO_F64 | OP_U64_TO_F64 => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = if op == OP_I64_TO_F64 { scvtf(0, rb) } else { ucvtf(0, rb) };
+                pos += 1;
+                out[pos] = fmov_x_d(ra, 0);
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_F64_TO_I64 | OP_F64_TO_U64 => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = fmov_d_x(0, rb);
+                pos += 1;
+                out[pos] = if op == OP_F64_TO_I64 { fcvtzs(ra, 0) } else { fcvtzu(ra, 0) };
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
+                let cond = match op {
+                    OP_FEQ => COND_EQ,
+                    OP_FNE => COND_NE,
+                    OP_FLT => COND_MI,
+                    OP_FLE => COND_LS,
+                    OP_FGT => COND_GT,
+                    OP_FGE => COND_GE,
+                    _ => unreachable!(),
+                };
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = fmov_d_x(0, rb);
+                pos += 1;
+                out[pos] = fmov_d_x(1, rc);
+                pos += 1;
+                out[pos] = fcmp(0, 1);
+                pos += 1;
+                out[pos] = cset(ra, cond);
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
@@ -1798,7 +1983,7 @@ mod cpu_ref {
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
-            OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE => {
+            OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE | OP_ULT | OP_ULE | OP_UGT | OP_UGE => {
                 let cond = match op {
                     OP_EQ => COND_EQ,
                     OP_NE => COND_NE,
@@ -1806,6 +1991,10 @@ mod cpu_ref {
                     OP_LE => COND_LE,
                     OP_GT => COND_GT,
                     OP_GE => COND_GE,
+                    OP_ULT => COND_LO,
+                    OP_ULE => COND_LS,
+                    OP_UGT => COND_HI,
+                    OP_UGE => COND_HS,
                     _ => unreachable!(),
                 };
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
@@ -1864,7 +2053,7 @@ mod cpu_ref {
                     out[pos] = cmp_reg(ra, rb);
                     pos += 1;
                 }
-                let true_cond = cmp_cond_to_a64(c & 7);
+                let true_cond = cmp_cond_to_a64(c);
                 let false_cond = true_cond ^ 1;
                 let target_mir_s = (gid_u32 as i32).wrapping_add(imm);
                 let mut target_word = pos as u32;
@@ -2785,5 +2974,137 @@ mod tests {
             assert_eq!(jit.call("shrink_fib", &[n]).unwrap(), vm::execute(&prog, "shrink_fib", &[n]).unwrap());
             assert_eq!(jit.call("spilled_caller", &[n]).unwrap(), vm::execute(&prog, "spilled_caller", &[n]).unwrap());
         }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn test_jit_m6_unsigned_and_f64_opcodes_and_nan_semantics() {
+        let u64_ops = vec![
+            encode_insn(OP_UDIV, 2, 0, 1, 0),
+            encode_insn(OP_UMOD, 3, 0, 1, 0),
+            encode_insn(OP_LOAD_IMM, 4, 0, 0, 1),
+            encode_insn(OP_LSHR, 5, 0, 4, 0),
+            encode_insn(OP_ULT, 6, 0, 1, 0),
+            encode_insn(OP_ULE, 7, 0, 1, 0),
+            encode_insn(OP_UGT, 8, 0, 1, 0),
+            encode_insn(OP_UGE, 9, 0, 1, 0),
+            encode_insn(OP_LOAD_IMM, 10, 0, 0, 0),
+            encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_GT | CMP_FLAG_UNSIGNED, 2),
+            encode_insn(OP_ADD_IMM, 10, 10, 0, 100),
+            encode_insn(OP_ADD, 2, 2, 3, 0),
+            encode_insn(OP_BIT_XOR, 2, 2, 5, 0),
+            encode_insn(OP_ADD, 2, 2, 6, 0),
+            encode_insn(OP_ADD, 2, 2, 7, 0),
+            encode_insn(OP_ADD, 2, 2, 8, 0),
+            encode_insn(OP_ADD, 2, 2, 9, 0),
+            encode_insn(OP_ADD, 2, 2, 10, 0),
+            encode_insn(OP_RET, 2, 0, 0, 0),
+        ];
+
+        let f64_ops = vec![
+            encode_insn(OP_FADD, 2, 0, 1, 0),
+            encode_insn(OP_FSUB, 3, 0, 1, 0),
+            encode_insn(OP_FMUL, 4, 2, 3, 0),
+            encode_insn(OP_FABS, 4, 4, 0, 0),
+            encode_insn(OP_FSQRT, 5, 4, 0, 0),
+            encode_insn(OP_FNEG, 6, 5, 0, 0),
+            encode_insn(OP_FDIV, 7, 6, 1, 0),
+            encode_insn(OP_F64_TO_I64, 8, 7, 0, 0),
+            encode_insn(OP_I64_TO_F64, 9, 8, 0, 0),
+            encode_insn(OP_F64_TO_U64, 10, 5, 0, 0),
+            encode_insn(OP_U64_TO_F64, 11, 10, 0, 0),
+            encode_insn(OP_FADD, 2, 9, 11, 0),
+            encode_insn(OP_RET, 2, 0, 0, 0),
+        ];
+
+        let f64_cmp_mask = vec![
+            encode_insn(OP_FEQ, 2, 0, 1, 0),
+            encode_insn(OP_FNE, 3, 0, 1, 0),
+            encode_insn(OP_FLT, 4, 0, 1, 0),
+            encode_insn(OP_FLE, 5, 0, 1, 0),
+            encode_insn(OP_FGT, 6, 0, 1, 0),
+            encode_insn(OP_FGE, 7, 0, 1, 0),
+            encode_insn(OP_LOAD_IMM, 8, 0, 0, 1),
+            encode_insn(OP_SHL, 3, 3, 8, 0),
+            encode_insn(OP_LOAD_IMM, 8, 0, 0, 2),
+            encode_insn(OP_SHL, 4, 4, 8, 0),
+            encode_insn(OP_LOAD_IMM, 8, 0, 0, 3),
+            encode_insn(OP_SHL, 5, 5, 8, 0),
+            encode_insn(OP_LOAD_IMM, 8, 0, 0, 4),
+            encode_insn(OP_SHL, 6, 6, 8, 0),
+            encode_insn(OP_LOAD_IMM, 8, 0, 0, 5),
+            encode_insn(OP_SHL, 7, 7, 8, 0),
+            encode_insn(OP_BIT_OR, 2, 2, 3, 0),
+            encode_insn(OP_BIT_OR, 2, 2, 4, 0),
+            encode_insn(OP_BIT_OR, 2, 2, 5, 0),
+            encode_insn(OP_BIT_OR, 2, 2, 6, 0),
+            encode_insn(OP_BIT_OR, 2, 2, 7, 0),
+            encode_insn(OP_RET, 2, 0, 0, 0),
+        ];
+
+        let print_u64 = vec![
+            encode_insn(OP_EXTERN_CALL, 1, 0, 1, BUILTIN_WRITE_U64),
+            encode_insn(OP_EXTERN_CALL, 1, 0, 0, BUILTIN_WRITE_NL),
+            encode_insn(OP_RET_VOID, 0, 0, 0, 0),
+        ];
+
+        let prog = make_program(vec![
+            ("u64_ops", 2, 11, u64_ops),
+            ("f64_ops", 2, 12, f64_ops),
+            ("f64_cmp_mask", 2, 9, f64_cmp_mask),
+            ("print_u64", 1, 2, print_u64),
+        ]);
+        let opt_prog = crate::opt::optimize_cpu_reference(&prog);
+        let bin = Arm64Backend::compile_cpu_reference(&opt_prog).unwrap();
+        let jit = bin.into_jit().unwrap();
+
+        for &(a, b) in &[
+            (u64::MAX as i64, 10i64),
+            (0x8000_0000_0000_0000u64 as i64, 3i64),
+            (5i64, u64::MAX as i64),
+            (42i64, 42i64),
+        ] {
+            assert_eq!(
+                jit.call("u64_ops", &[a, b]).unwrap(),
+                vm::execute(&prog, "u64_ops", &[a, b]).unwrap(),
+                "u64_ops mismatch at ({:#x}, {:#x})",
+                a,
+                b
+            );
+        }
+
+        for &(a, b) in &[(5.0f64, 3.0f64), (-7.25, 2.5), (100.0, 0.5)] {
+            let ab = a.to_bits() as i64;
+            let bb = b.to_bits() as i64;
+            assert_eq!(
+                jit.call("f64_ops", &[ab, bb]).unwrap(),
+                vm::execute(&prog, "f64_ops", &[ab, bb]).unwrap(),
+                "f64_ops mismatch at ({}, {})",
+                a,
+                b
+            );
+        }
+
+        let cases: &[(f64, f64, i64)] = &[
+            (1.0, 2.0, 0b001110),
+            (2.0, 2.0, 0b101001),
+            (3.0, 2.0, 0b110010),
+            (-0.0, 0.0, 0b101001),
+            (f64::NAN, 1.0, 0b000010),
+            (f64::NAN, f64::NAN, 0b000010),
+            (1.0, f64::NAN, 0b000010),
+            (f64::INFINITY, 1.0, 0b110010),
+        ];
+        for &(a, b, expected) in cases {
+            let ab = a.to_bits() as i64;
+            let bb = b.to_bits() as i64;
+            assert_eq!(vm::execute(&prog, "f64_cmp_mask", &[ab, bb]).unwrap(), expected);
+            assert_eq!(jit.call("f64_cmp_mask", &[ab, bb]).unwrap(), expected, "f64_cmp_mask({a}, {b})");
+        }
+
+        let (_, vm_io) = vm::execute_with_io(&prog, "print_u64", &[u64::MAX as i64]).unwrap();
+        let (_, jit_io) = jit.call_with_io("print_u64", &[u64::MAX as i64]).unwrap();
+        assert_eq!(vm_io, "18446744073709551615\n");
+        assert_eq!(jit_io, "18446744073709551615\n");
     }
 }

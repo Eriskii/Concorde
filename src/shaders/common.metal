@@ -11,6 +11,11 @@ constant uint TOK_IDENT      = 1;
 constant uint TOK_INT        = 2;
 constant uint TOK_STRING     = 3;
 constant uint TOK_CHAR       = 4;
+constant uint TOK_FLOAT      = 5;
+constant uint TOK_INT_U64    = 6;
+constant uint TOK_INT_U32    = 7;
+constant uint TOK_INT_U8     = 8;
+constant uint TOK_INT_I32    = 9;
 
 constant uint TOK_KW_FN       = 10;
 constant uint TOK_KW_LET      = 11;
@@ -147,14 +152,43 @@ constant uint OP_RODATA_ADDR = 40;
 constant uint OP_BOUNDS_CHK  = 41;
 constant uint OP_CMP_JZ      = 42;
 
+// Unsigned 64-bit integer opcodes (Milestone 6)
+constant uint OP_UDIV        = 43;
+constant uint OP_UMOD        = 44;
+constant uint OP_LSHR        = 45;
+constant uint OP_ULT         = 46;
+constant uint OP_ULE         = 47;
+constant uint OP_UGT         = 48;
+constant uint OP_UGE         = 49;
+
+// Native IEEE-754 f64 floating-point opcodes (Milestone 6)
+constant uint OP_FADD        = 50;
+constant uint OP_FSUB        = 51;
+constant uint OP_FMUL        = 52;
+constant uint OP_FDIV        = 53;
+constant uint OP_FNEG        = 54;
+constant uint OP_FSQRT       = 55;
+constant uint OP_FABS        = 56;
+constant uint OP_FEQ         = 57;
+constant uint OP_FNE         = 58;
+constant uint OP_FLT         = 59;
+constant uint OP_FLE         = 60;
+constant uint OP_FGT         = 61;
+constant uint OP_FGE         = 62;
+constant uint OP_I64_TO_F64  = 63;
+constant uint OP_U64_TO_F64  = 64;
+constant uint OP_F64_TO_I64  = 65;
+constant uint OP_F64_TO_U64  = 66;
+
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
-constant uint CMP_COND_EQ    = 0;
-constant uint CMP_COND_NE    = 1;
-constant uint CMP_COND_LT    = 2;
-constant uint CMP_COND_GE    = 3;
-constant uint CMP_COND_LE    = 4;
-constant uint CMP_COND_GT    = 5;
-constant uint CMP_FLAG_IMM8  = 8;
+constant uint CMP_COND_EQ       = 0;
+constant uint CMP_COND_NE       = 1;
+constant uint CMP_COND_LT       = 2;
+constant uint CMP_COND_GE       = 3;
+constant uint CMP_COND_LE       = 4;
+constant uint CMP_COND_GT       = 5;
+constant uint CMP_FLAG_IMM8     = 8;
+constant uint CMP_FLAG_UNSIGNED = 16;
 
 // --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
 constant int BUILTIN_PRINT_I64 = 0;
@@ -165,6 +199,7 @@ constant int BUILTIN_ALLOC     = 4;
 constant int BUILTIN_REALLOC   = 5;
 constant int BUILTIN_DEALLOC   = 6;
 constant int BUILTIN_EXIT      = 7;
+constant int BUILTIN_WRITE_U64 = 8;
 
 // --- Runtime Trap Codes ---
 constant int TRAP_BOUNDS      = 1;

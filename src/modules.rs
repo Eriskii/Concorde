@@ -989,12 +989,41 @@ pub fn lex_pre_tokens(src: &str) -> Result<Vec<PreTok>, String> {
             continue;
         }
 
-        // Integer literal
+        // Integer or floating-point numeric literal
         if c.is_ascii_digit() {
             let start = p;
-            p += 1;
-            while p < n && is_ident_cont_byte(bytes[p]) {
+            let is_radix = c == b'0' && p + 1 < n && matches!(bytes[p + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O');
+            if is_radix {
+                p += 2;
+                while p < n && is_ident_cont_byte(bytes[p]) {
+                    p += 1;
+                }
+            } else {
                 p += 1;
+                while p < n && (bytes[p].is_ascii_digit() || bytes[p] == b'_') {
+                    p += 1;
+                }
+                if p + 1 < n && bytes[p] == b'.' && bytes[p + 1].is_ascii_digit() {
+                    p += 2;
+                    while p < n && (bytes[p].is_ascii_digit() || bytes[p] == b'_') {
+                        p += 1;
+                    }
+                }
+                if p < n && (bytes[p] == b'e' || bytes[p] == b'E') {
+                    let mut epos = p + 1;
+                    if epos < n && (bytes[epos] == b'+' || bytes[epos] == b'-') {
+                        epos += 1;
+                    }
+                    if epos < n && bytes[epos].is_ascii_digit() {
+                        p = epos + 1;
+                        while p < n && (bytes[p].is_ascii_digit() || bytes[p] == b'_') {
+                            p += 1;
+                        }
+                    }
+                }
+                while p < n && is_ident_cont_byte(bytes[p]) {
+                    p += 1;
+                }
             }
             out.push(PreTok { kind: PreTokKind::Int, text: src[start..p].to_string(), span_start: start, span_end: p });
             continue;

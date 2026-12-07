@@ -102,6 +102,8 @@ const BCK_CTRL_MATCH_ARM: u32 = 6;
 const BCK_HASH_VEC: u32 = 0xd5ba_e885;
 const BCK_HASH_BOX: u32 = 0xd5cb_7ed2;
 const BCK_HASH_STRING: u32 = 0x604f_4858;
+const BCK_HASH_HASHMAP: u32 = 0x10ed_206d;
+const BCK_HASH_HASHSET: u32 = 0xfb4f_da57;
 const BCK_HASH_COPY: u32 = 0x658f_3664;
 const BCK_HASH_DERIVE: u32 = 0x66b5_c436;
 const BCK_HASH_SELF: u32 = 0x645b_a277;
@@ -135,6 +137,7 @@ const BCK_HASH_REVERSE: u32 = 0x2150_6c05;
 const BCK_HASH_FILL: u32 = 0xb1ea_6248;
 const BCK_HASH_AS_MUT_SLICE: u32 = 0x68c0_f791;
 const BCK_HASH_SPLIT_AT_MUT: u32 = 0xa95e_3cbc;
+const BCK_HASH_GET_MUT: u32 = 0x4f8c_06ae;
 
 const BCK_HASH_PRINTLN: u32 = 0x18bf_f8a6;
 const BCK_HASH_EPRINTLN: u32 = 0xf275_020d;
@@ -861,7 +864,7 @@ fn cpu_is_primitive_copy_hash(h: u32) -> bool {
 
 #[inline]
 fn cpu_is_builtin_noncopy_hash(h: u32) -> bool {
-    matches!(h, BCK_HASH_VEC | BCK_HASH_BOX | BCK_HASH_STRING)
+    matches!(h, BCK_HASH_VEC | BCK_HASH_BOX | BCK_HASH_STRING | BCK_HASH_HASHMAP | BCK_HASH_HASHSET)
 }
 
 #[inline]
@@ -880,6 +883,7 @@ fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_FILL
             | BCK_HASH_AS_MUT_SLICE
             | BCK_HASH_SPLIT_AT_MUT
+            | BCK_HASH_GET_MUT
     )
 }
 
@@ -4506,6 +4510,13 @@ mod tests {
             (b"sort", BCK_HASH_SORT),
             (b"extend", BCK_HASH_EXTEND),
             (b"swap", BCK_HASH_SWAP),
+            (b"reverse", BCK_HASH_REVERSE),
+            (b"fill", BCK_HASH_FILL),
+            (b"as_mut_slice", BCK_HASH_AS_MUT_SLICE),
+            (b"split_at_mut", BCK_HASH_SPLIT_AT_MUT),
+            (b"get_mut", BCK_HASH_GET_MUT),
+            (b"HashMap", BCK_HASH_HASHMAP),
+            (b"HashSet", BCK_HASH_HASHSET),
             (b"println", BCK_HASH_PRINTLN),
             (b"eprintln", BCK_HASH_EPRINTLN),
             (b"print", BCK_HASH_PRINT),

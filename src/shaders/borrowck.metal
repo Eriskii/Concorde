@@ -93,6 +93,8 @@ constant uint BCK_CTRL_MATCH_ARM = 6u;
 constant uint BCK_HASH_VEC       = 0xd5bae885u;
 constant uint BCK_HASH_BOX       = 0xd5cb7ed2u;
 constant uint BCK_HASH_STRING    = 0x604f4858u;
+constant uint BCK_HASH_HASHMAP   = 0x10ed206du;
+constant uint BCK_HASH_HASHSET   = 0xfb4fda57u;
 constant uint BCK_HASH_COPY      = 0x658f3664u;
 constant uint BCK_HASH_DERIVE    = 0x66b5c436u;
 constant uint BCK_HASH_SELF      = 0x645ba277u;
@@ -128,6 +130,7 @@ constant uint BCK_HASH_REVERSE   = 0x21506c05u;
 constant uint BCK_HASH_FILL      = 0xb1ea6248u;
 constant uint BCK_HASH_AS_MUT_SLICE = 0x68c0f791u;
 constant uint BCK_HASH_SPLIT_AT_MUT = 0xa95e3cbcu;
+constant uint BCK_HASH_GET_MUT      = 0x4f8c06aeu;
 
 // Known borrow-only macro hashes (println!, assert_eq!, etc.)
 constant uint BCK_HASH_PRINTLN   = 0x18bff8a6u;
@@ -273,14 +276,15 @@ inline bool bck_is_primitive_copy_hash(uint h) {
 }
 
 inline bool bck_is_builtin_noncopy_hash(uint h) {
-    return h == BCK_HASH_VEC || h == BCK_HASH_BOX || h == BCK_HASH_STRING;
+    return h == BCK_HASH_VEC || h == BCK_HASH_BOX || h == BCK_HASH_STRING
+        || h == BCK_HASH_HASHMAP || h == BCK_HASH_HASHSET;
 }
 
 inline bool bck_is_mutating_std_method(uint h) {
     return h == BCK_HASH_PUSH || h == BCK_HASH_POP || h == BCK_HASH_CLEAR
         || h == BCK_HASH_INSERT || h == BCK_HASH_REMOVE || h == BCK_HASH_SORT
         || h == BCK_HASH_EXTEND || h == BCK_HASH_SWAP || h == BCK_HASH_REVERSE || h == BCK_HASH_FILL
-        || h == BCK_HASH_AS_MUT_SLICE || h == BCK_HASH_SPLIT_AT_MUT;
+        || h == BCK_HASH_AS_MUT_SLICE || h == BCK_HASH_SPLIT_AT_MUT || h == BCK_HASH_GET_MUT;
 }
 
 inline bool bck_is_borrow_macro_hash(uint h) {

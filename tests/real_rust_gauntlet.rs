@@ -1145,6 +1145,36 @@ fn gauntlet_17_http_regex_parser() {
 }
 
 #[test]
+fn gauntlet_18_hashmap_wordcount() {
+    verify_example_against_rustc("examples/hashmap_wordcount.rs", "hashmap_wordcount");
+}
+
+#[test]
+fn m15_hashmap_and_mem_swap_safety_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (idx, body) in [
+        // Immutable reference passed to `std::mem::swap` must fail with ERR_IMMUTABLE_ASSIGN
+        "fn main() { let a = 1i64; let mut b = 2i64; std::mem::swap(&a, &mut b); }\n",
+        // Immutable reference passed to `std::mem::replace` must fail with ERR_IMMUTABLE_ASSIGN
+        "fn main() { let a = 1i64; let _ = std::mem::replace(&a, 2); }\n",
+        // Use-after-move on non-Copy `HashMap` must be rejected by GPU Polonius borrowck
+        "use std::collections::HashMap; fn take(m: HashMap<i64, i64>) -> usize { m.len() } fn main() { let mut m: HashMap<i64, i64> = HashMap::new(); m.insert(1, 2); let _ = take(m); println!(\"{}\", m.len()); }\n",
+        // Calling `get_mut` while immutably borrowed must be rejected by GPU Polonius borrowck
+        "use std::collections::HashMap; fn main() { let mut m: HashMap<i64, i64> = HashMap::new(); m.insert(1, 2); let r = &m; let _ = m.get_mut(&1); println!(\"{}\", r.len()); }\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad = dir.join(format!("bad_m15_{}.rs", idx));
+        fs::write(&bad, body).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "M15 safety error case {} must fail compilation", idx);
+    }
+}
+
+#[test]
 fn immutable_as_mut_slice_and_split_at_mut_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

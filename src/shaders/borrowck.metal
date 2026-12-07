@@ -1439,8 +1439,10 @@ static void bck_scan_expr(
                         next_is_deref = false;
                         continue;
                     }
-                } else if (followed_by_dot || followed_by_idx || next_is_deref) {
-                    // Field read `p.x`, array index `a[i]`, or deref `*r`: reads `v`, does NOT move `v`!
+                } else if (followed_by_dot || followed_by_idx || next_is_deref ||
+                           (p < e && (tokens[p].kind == TOK_EQ_EQ || tokens[p].kind == TOK_BANG_EQ)) ||
+                           (p >= 2u && (tokens[p - 2u].kind == TOK_EQ_EQ || tokens[p - 2u].kind == TOK_BANG_EQ))) {
+                    // Field read `p.x`, array index `a[i]`, deref `*r`, or `==`/`!=` (`PartialEq` borrows): does NOT move `v`!
                     if (call_sp > 0u) {
                         uint ci = call_sp - 1u;
                         if ((call_stack[ci].arg_mut_mask & vbit) != 0UL) {
@@ -2357,22 +2359,34 @@ static void bck_extract_single_fn(
             continue;
         }
 
-        // --- `for [&[mut]] ident in iter { ... }` ---
+        // --- `for (i, x) / [&[mut]] ident in iter { ... }` ---
         if (k == TOK_KW_FOR) {
             uint for_tok = pos;
             pos++;
-            if (pos < limit && tokens[pos].kind == TOK_AMP) {
-                pos++;
-                if (pos < limit && tokens[pos].kind == TOK_KW_MUT) pos++;
-            } else if (pos < limit && tokens[pos].kind == TOK_KW_MUT) {
-                pos++;
-            }
             uint var_hash = 0u;
-            if (pos < limit && tokens[pos].kind == TOK_IDENT) {
-                var_hash = tokens[pos].data;
-                pos++;
-            } else if (pos < limit && tokens[pos].kind == TOK_UNDERSCORE) {
-                pos++;
+            uint var_hash2 = 0u;
+            if (pos < limit && tokens[pos].kind == TOK_LPAREN) {
+                uint rp = bck_skip_balanced(tokens, pos, limit, TOK_LPAREN, TOK_RPAREN);
+                for (uint q = pos + 1u; q < rp; q++) {
+                    if (tokens[q].kind == TOK_IDENT) {
+                        if (var_hash == 0u) var_hash = tokens[q].data;
+                        else if (var_hash2 == 0u) var_hash2 = tokens[q].data;
+                    }
+                }
+                pos = rp;
+            } else {
+                if (pos < limit && tokens[pos].kind == TOK_AMP) {
+                    pos++;
+                    if (pos < limit && tokens[pos].kind == TOK_KW_MUT) pos++;
+                } else if (pos < limit && tokens[pos].kind == TOK_KW_MUT) {
+                    pos++;
+                }
+                if (pos < limit && tokens[pos].kind == TOK_IDENT) {
+                    var_hash = tokens[pos].data;
+                    pos++;
+                } else if (pos < limit && tokens[pos].kind == TOK_UNDERSCORE) {
+                    pos++;
+                }
             }
             if (pos < limit && tokens[pos].kind == TOK_KW_IN) {
                 pos++;
@@ -2412,6 +2426,13 @@ static void bck_extract_single_fn(
                     if (lv < BCK_MAX_VARS && hdr_pt != BCK_NO_PT) {
                         facts.pt_def[hdr_pt]    |= (1UL << lv);
                         facts.pt_reinit[hdr_pt] |= (1UL << lv);
+                    }
+                }
+                if (var_hash2 != 0u) {
+                    uint lv2 = bck_declare_var(facts, ctx, var_hash2);
+                    if (lv2 < BCK_MAX_VARS && hdr_pt != BCK_NO_PT) {
+                        facts.pt_def[hdr_pt]    |= (1UL << lv2);
+                        facts.pt_reinit[hdr_pt] |= (1UL << lv2);
                     }
                 }
                 bck_push_ctrl(ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, BCK_NO_VAR, 0u, 0u);

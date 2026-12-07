@@ -2351,6 +2351,8 @@ mod tests {
             "fe_try_enter_block_closure",
             "fe_match_subpat",
             "fe_emit_pat_binds",
+            "fe_emit_seq_eq",
+            "fe_emit_seq_pred",
         ] {
             let needle = format!("__attribute__((noinline))\nstatic ");
             let idx = src.find(&format!("{}(", helper)).expect("helper must exist");

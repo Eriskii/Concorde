@@ -3815,6 +3815,29 @@ impl<T> Vec<T> {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    pub fn swap(&mut self, a: usize, b: usize) {
+        let ia = a as i64;
+        let ib = b as i64;
+        if ia < 0 || ia >= self.len || ib < 0 || ib >= self.len {
+            __eris_trap(1);
+        }
+        let va = __eris_load64(self.ptr, ia * 8);
+        let vb = __eris_load64(self.ptr, ib * 8);
+        __eris_store64(self.ptr, ia * 8, vb);
+        __eris_store64(self.ptr, ib * 8, va);
+    }
+    pub fn reverse(&mut self) {
+        let mut lo: i64 = 0;
+        let mut hi: i64 = self.len - 1;
+        while lo < hi {
+            let va = __eris_load64(self.ptr, lo * 8);
+            let vb = __eris_load64(self.ptr, hi * 8);
+            __eris_store64(self.ptr, lo * 8, vb);
+            __eris_store64(self.ptr, hi * 8, va);
+            lo += 1;
+            hi -= 1;
+        }
+    }
 }
 "#;
 
@@ -3937,6 +3960,29 @@ impl VecI64 {
     }
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+    pub fn swap(&mut self, a: usize, b: usize) {
+        let ia = a as i64;
+        let ib = b as i64;
+        if ia < 0 || ia >= self.len || ib < 0 || ib >= self.len {
+            __eris_trap(1);
+        }
+        let va = __eris_load64(self.ptr, ia * 8);
+        let vb = __eris_load64(self.ptr, ib * 8);
+        __eris_store64(self.ptr, ia * 8, vb);
+        __eris_store64(self.ptr, ib * 8, va);
+    }
+    pub fn reverse(&mut self) {
+        let mut lo: i64 = 0;
+        let mut hi: i64 = self.len - 1;
+        while lo < hi {
+            let va = __eris_load64(self.ptr, lo * 8);
+            let vb = __eris_load64(self.ptr, hi * 8);
+            __eris_store64(self.ptr, lo * 8, vb);
+            __eris_store64(self.ptr, hi * 8, va);
+            lo += 1;
+            hi -= 1;
+        }
     }
 }
 "#;

@@ -24,14 +24,14 @@
 
 use crate::bytecode::{
     ERR_BORROW_CONFLICT, ERR_DANGLING_REF, ERR_NONE, ERR_USE_AFTER_MOVE, SCAN_TG_SIZE, TOK_AMP, TOK_AMP_AMP,
-    TOK_APOSTROPHE, TOK_ARROW, TOK_BANG, TOK_CHAR, TOK_COLON, TOK_COLON_COLON, TOK_COMMA, TOK_DOT, TOK_DOT_DOT,
-    TOK_DOT_DOT_EQ, TOK_EQ, TOK_FAT_ARROW, TOK_FLOAT, TOK_GT, TOK_HASH, TOK_IDENT, TOK_INT, TOK_INT_I32, TOK_INT_U8,
-    TOK_INT_U32, TOK_INT_U64, TOK_KW_AS, TOK_KW_BREAK, TOK_KW_CONST, TOK_KW_CONTINUE, TOK_KW_ELSE, TOK_KW_ENUM,
-    TOK_KW_FALSE, TOK_KW_FN, TOK_KW_FOR, TOK_KW_IF, TOK_KW_IMPL, TOK_KW_IN, TOK_KW_LET, TOK_KW_LOOP, TOK_KW_MATCH,
-    TOK_KW_MOD, TOK_KW_MUT, TOK_KW_PUB, TOK_KW_RETURN, TOK_KW_SELF_TY, TOK_KW_SELF_VAL, TOK_KW_STRUCT, TOK_KW_TRAIT,
-    TOK_KW_TRUE, TOK_KW_TYPE, TOK_KW_USE, TOK_KW_WHILE, TOK_LBRACE, TOK_LBRACKET, TOK_LPAREN, TOK_LT, TOK_PIPE_PIPE,
-    TOK_PLUS, TOK_RBRACE, TOK_RBRACKET, TOK_RPAREN, TOK_SEMI, TOK_SHR, TOK_SHR_EQ, TOK_STAR, TOK_STRING,
-    TOK_UNDERSCORE, Token, error_name,
+    TOK_APOSTROPHE, TOK_ARROW, TOK_BANG, TOK_BANG_EQ, TOK_CHAR, TOK_COLON, TOK_COLON_COLON, TOK_COMMA, TOK_DOT,
+    TOK_DOT_DOT, TOK_DOT_DOT_EQ, TOK_EQ, TOK_EQ_EQ, TOK_FAT_ARROW, TOK_FLOAT, TOK_GT, TOK_HASH, TOK_IDENT, TOK_INT,
+    TOK_INT_I32, TOK_INT_U8, TOK_INT_U32, TOK_INT_U64, TOK_KW_AS, TOK_KW_BREAK, TOK_KW_CONST, TOK_KW_CONTINUE,
+    TOK_KW_ELSE, TOK_KW_ENUM, TOK_KW_FALSE, TOK_KW_FN, TOK_KW_FOR, TOK_KW_IF, TOK_KW_IMPL, TOK_KW_IN, TOK_KW_LET,
+    TOK_KW_LOOP, TOK_KW_MATCH, TOK_KW_MOD, TOK_KW_MUT, TOK_KW_PUB, TOK_KW_RETURN, TOK_KW_SELF_TY, TOK_KW_SELF_VAL,
+    TOK_KW_STRUCT, TOK_KW_TRAIT, TOK_KW_TRUE, TOK_KW_TYPE, TOK_KW_USE, TOK_KW_WHILE, TOK_LBRACE, TOK_LBRACKET,
+    TOK_LPAREN, TOK_LT, TOK_PIPE_PIPE, TOK_PLUS, TOK_RBRACE, TOK_RBRACKET, TOK_RPAREN, TOK_SEMI, TOK_SHR, TOK_SHR_EQ,
+    TOK_STAR, TOK_STRING, TOK_UNDERSCORE, Token, error_name,
 };
 use crate::compiler::CompileError;
 use crate::lexer_fast::{self, LEGACY_LEX_KERNELS};
@@ -2111,7 +2111,12 @@ fn cpu_scan_expr(
                         next_is_deref = false;
                         continue;
                     }
-                } else if followed_by_dot || followed_by_idx || next_is_deref {
+                } else if followed_by_dot
+                    || followed_by_idx
+                    || next_is_deref
+                    || (p < e && (tokens[p].kind == TOK_EQ_EQ || tokens[p].kind == TOK_BANG_EQ))
+                    || (p >= 2 && (tokens[p - 2].kind == TOK_EQ_EQ || tokens[p - 2].kind == TOK_BANG_EQ))
+                {
                     if call_sp > 0 {
                         let ci = call_sp - 1;
                         if (call_stack[ci].arg_mut_mask & vbit) != 0 {
@@ -2918,20 +2923,35 @@ fn cpu_extract_single_fn(
         if k == TOK_KW_FOR {
             let for_tok = pos as u32;
             pos += 1;
-            if pos < limit && tokens[pos].kind == TOK_AMP {
-                pos += 1;
-                if pos < limit && tokens[pos].kind == TOK_KW_MUT {
+            let mut var_hash = 0u32;
+            let mut var_hash2 = 0u32;
+            if pos < limit && tokens[pos].kind == TOK_LPAREN {
+                let rp = cpu_skip_balanced(tokens, pos, limit, TOK_LPAREN, TOK_RPAREN);
+                for tok in &tokens[(pos + 1)..rp] {
+                    if tok.kind == TOK_IDENT {
+                        if var_hash == 0 {
+                            var_hash = tok.data;
+                        } else if var_hash2 == 0 {
+                            var_hash2 = tok.data;
+                        }
+                    }
+                }
+                pos = rp;
+            } else {
+                if pos < limit && tokens[pos].kind == TOK_AMP {
+                    pos += 1;
+                    if pos < limit && tokens[pos].kind == TOK_KW_MUT {
+                        pos += 1;
+                    }
+                } else if pos < limit && tokens[pos].kind == TOK_KW_MUT {
                     pos += 1;
                 }
-            } else if pos < limit && tokens[pos].kind == TOK_KW_MUT {
-                pos += 1;
-            }
-            let mut var_hash = 0u32;
-            if pos < limit && tokens[pos].kind == TOK_IDENT {
-                var_hash = tokens[pos].data;
-                pos += 1;
-            } else if pos < limit && tokens[pos].kind == TOK_UNDERSCORE {
-                pos += 1;
+                if pos < limit && tokens[pos].kind == TOK_IDENT {
+                    var_hash = tokens[pos].data;
+                    pos += 1;
+                } else if pos < limit && tokens[pos].kind == TOK_UNDERSCORE {
+                    pos += 1;
+                }
             }
             if pos < limit && tokens[pos].kind == TOK_KW_IN {
                 pos += 1;
@@ -2983,6 +3003,13 @@ fn cpu_extract_single_fn(
                     if (lv as usize) < BCK_MAX_VARS && hdr_pt != BCK_NO_PT {
                         facts.pt_def[hdr_pt as usize] |= 1u64 << lv;
                         facts.pt_reinit[hdr_pt as usize] |= 1u64 << lv;
+                    }
+                }
+                if var_hash2 != 0 {
+                    let lv2 = cpu_declare_var(facts, &mut ctx, var_hash2);
+                    if (lv2 as usize) < BCK_MAX_VARS && hdr_pt != BCK_NO_PT {
+                        facts.pt_def[hdr_pt as usize] |= 1u64 << lv2;
+                        facts.pt_reinit[hdr_pt as usize] |= 1u64 << lv2;
                     }
                 }
                 cpu_push_ctrl(&mut ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, BCK_NO_VAR, 0, 0);

@@ -1110,6 +1110,11 @@ fn gauntlet_14_patterns_tables_strings() {
 }
 
 #[test]
+fn gauntlet_15_mini_lisp_eval() {
+    verify_example_against_rustc("examples/mini_lisp_eval.rs", "mini_lisp_eval");
+}
+
+#[test]
 fn struct_match_requires_exhaustive_fallback() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

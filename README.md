@@ -60,15 +60,17 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
    - 1 GPU thread per function extracting CFG facts and running a bitset-vectorized Polonius fixed-point NLL analysis
      (use-after-move, mutable/shared borrow conflicts, dangling borrows, assign-while-borrowed).
 6. **Extensible Flat-IR GPU Frontend ([src/shaders/frontend.metal](src/shaders/frontend.metal), [src/ir.rs](src/ir.rs), [src/frontend.rs](src/frontend.rs))**:
-   - Parallel discovery & layout of named/tuple/unit `struct`s (forward-declared, nested inline layouts, `.0`/`.1`, `Self(...)`, `sret`),
+   - Parallel discovery & layout of named/tuple/unit `struct`s (forward-declared, nested inline layouts, `.0`/`.1`, `Self(...)`, struct update syntax `S { x: 1, ..base }`, `sret`),
      `enum` with payloads & explicit/negative discriminants (`Enum as i64`/`u8`), `trait` & `impl Trait for Type` (including default methods),
      top-level `const` & `static` scalars, fixed-size arrays (`[T; N]` list/repeat in `.rodata`) & `&str`/`&'static str`, `type Alias = ...`,
-     exhaustive `match` (enum/tuple/named-struct/tuple-struct destructuring, `..`, OR-patterns `|`, inclusive/exclusive/const ranges `..=`/`..`,
+     exhaustive `match` (enum/tuple/named-struct/tuple-struct destructuring, `@` subpattern bindings, `..`, OR-patterns `|`, inclusive/exclusive/const ranges `..=`/`..`,
      and `if` guards with exhaustiveness safety), `let` struct/tuple-struct/tuple destructuring, `if let`/`while let`, inline `if`/`else` expressions,
-     labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.to_bits()`, `f64::from_bits`, `as` casts),
-     true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`), tuples, fixed arrays `[T; N]`,
-     slices `&[T]`/`&mut [T]`, strings `&str` & `String` + `.rodata`, `Vec<T>` indexing (`v[i]`, `v[i] = x`, `v[i] += y`) & `for` loops (`&v`/`&mut v`/`v`),
-     closures, `&`/`&mut` references with auto-deref, `for` over ranges (`a..b`/`a..=b`) and collections (`[T; N]`, `&[T; N]`, `&mut [T; N]`, `&[T]`, `&mut [T]`, `s.as_bytes()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
+     labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.min()`, `.max()`, `.to_bits()`, `f64::from_bits`, `as` casts),
+     true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`, `.min()`/`.max()`),
+     `u8`/`char` ASCII methods (`is_ascii_digit/alphabetic/alphanumeric/whitespace/hexdigit/lowercase/uppercase`, `to_ascii_lowercase/uppercase`),
+     tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]`, strings `&str` & `String` + `.rodata` (`==`/`!=`, `.starts_with()`, `.ends_with()`, `.contains()`),
+     `Vec<T>` indexing (`v[i]`, `v[i] = x`, `v[i] += y`, `.swap()`, `.reverse()`), closures, `&`/`&mut` references with auto-deref,
+     `for` over ranges (`a..b`/`a..=b`), collections, and iterator adapters (`.iter()`, `.iter_mut()`, `.bytes()`, `.enumerate()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
      and Union-Find typing.
 7. **GPU-Parallel MIR Optimizer v3 ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
    - 5-pass parallel optimizer (`opt_measure_inline` → `encode_scan_u32` → `opt_expand_inline` → `opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
@@ -96,9 +98,9 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-14 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+15 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 
@@ -107,7 +109,7 @@ plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and 
 ```sh
 cargo build --release
 
-# Run full test suite + 14-program real-Rust differential gauntlet (100% offline)
+# Run full test suite + 15-program real-Rust differential gauntlet (100% offline)
 cargo test --offline
 
 # Run native ARM64 compute benchmark vs rustc -O0 and rustc -O2

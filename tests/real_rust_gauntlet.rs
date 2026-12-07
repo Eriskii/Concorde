@@ -550,7 +550,8 @@ fn compile_full_verbatim_pipeline(entry_rs: &Path, run_borrowck: bool) -> Result
         }
     }
     if run_borrowck {
-        let bck_errs = borrowck::check_tokens_cpu_reference(src, &tokens, &mono_bd);
+        let bck_errs =
+            borrowck::check_tokens_with_copy_types_cpu_reference(src, &tokens, &mono_bd, &pre.copy_type_hashes);
         if !bck_errs.is_empty() {
             return Err(format!(
                 "Borrow checker rejected valid Rust:\n{}\n--- Preprocessed source ---\n{}",
@@ -1101,6 +1102,55 @@ fn gauntlet_12_prng_siphash() {
 #[test]
 fn gauntlet_13_state_machine_and_iters() {
     verify_example_against_rustc("examples/state_machine_and_iters.rs", "state_machine_and_iters");
+}
+
+#[test]
+fn gauntlet_14_patterns_tables_strings() {
+    verify_example_against_rustc("examples/patterns_tables_strings.rs", "patterns_tables_strings");
+}
+
+#[test]
+fn struct_match_requires_exhaustive_fallback() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_struct_match.rs");
+    fs::write(
+        &bad,
+        r#"
+struct Pt { x: i64, y: i64 }
+fn f(p: Pt) -> i64 {
+    match p {
+        Pt { x: 0, y } => y,
+    }
+}
+fn main() { println!("{}", f(Pt { x: 0, y: 1 })); }
+"#,
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, false);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "refutable-only struct match must return ERR_NON_EXHAUSTIVE");
+}
+
+#[test]
+fn labeled_break_unknown_label_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_label_break.rs");
+    fs::write(
+        &bad,
+        r#"
+fn main() {
+    'a: loop {
+        break 'missing;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, false);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "break to unknown label must fail compilation");
 }
 
 #[test]

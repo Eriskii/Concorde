@@ -13,8 +13,11 @@ use std::time::Instant;
 
 use crate::bytecode::{
     ERR_IMMUTABLE_ASSIGN, ERR_NON_EXHAUSTIVE, ERR_NONE, ERR_TYPE_MISMATCH, ERR_UNKNOWN_FIELD, ERR_UNKNOWN_TRAIT,
-    ERR_UNKNOWN_TYPE, ERR_UNKNOWN_VARIANT, FnCompileResult, SCAN_TG_SIZE, TOK_IDENT, TOK_KW_FN, TOK_LBRACE, TOK_SEMI,
-    TOK_STRING, Token, error_name,
+    ERR_UNKNOWN_TYPE, ERR_UNKNOWN_VARIANT, FnCompileResult, SCAN_TG_SIZE, TOK_AMP, TOK_APOSTROPHE, TOK_BANG, TOK_CARET,
+    TOK_CHAR, TOK_COLON, TOK_COMMA, TOK_EQ, TOK_FLOAT, TOK_IDENT, TOK_INT, TOK_INT_I32, TOK_INT_U8, TOK_INT_U32,
+    TOK_INT_U64, TOK_KW_CONST, TOK_KW_FALSE, TOK_KW_FN, TOK_KW_TRUE, TOK_LBRACE, TOK_LBRACKET, TOK_LPAREN, TOK_MINUS,
+    TOK_PERCENT, TOK_PIPE, TOK_PLUS, TOK_RBRACE, TOK_RBRACKET, TOK_RPAREN, TOK_SEMI, TOK_SHL, TOK_SHR, TOK_SLASH,
+    TOK_STAR, TOK_STRING, TOK_TILDE, Token, error_name,
 };
 use crate::compiler::{CompileError, CompiledFn, CompiledProgram};
 use crate::ir::{
@@ -850,20 +853,26 @@ impl GpuFrontend {
     }
 }
 
-/// Extract & unescape all `TOK_STRING` literals into a flat `.rodata` byte vector plus per-token
-/// `(tok_rodata_off, tok_rodata_len)` maps. Returns `(Vec::new(), None)` with zero allocations when
-/// no string tokens exist in `tokens`.
+/// Extract & unescape all `TOK_STRING` literals and top-level `const`/`static` fixed-size arrays
+/// into a flat `.rodata` byte vector plus per-token `(tok_rodata_off, tok_rodata_len)` maps.
+/// Returns `(Vec::new(), None)` with zero allocations when neither strings nor array consts exist.
 pub fn extract_string_rodata(src: &[u8], tokens: &[Token]) -> (Vec<u8>, Option<(Vec<u32>, Vec<u32>)>) {
-    if !tokens.iter().any(|t| t.kind == TOK_STRING) {
+    const HASH_STATIC: u32 = 0xd290_c23b;
+    let has_str = tokens.iter().any(|t| t.kind == TOK_STRING);
+    let has_const_kw = tokens.iter().any(|t| t.kind == TOK_KW_CONST || (t.kind == TOK_IDENT && t.data == HASH_STATIC));
+    if !has_str && !has_const_kw {
         return (Vec::new(), None);
     }
     let mut rodata = Vec::new();
     let mut offs = vec![0u32; tokens.len()];
     let mut lens = vec![0u32; tokens.len()];
+    let mut any_emitted = false;
+
     for (i, t) in tokens.iter().enumerate() {
         if t.kind != TOK_STRING {
             continue;
         }
+        any_emitted = true;
         let start = (t.offset as usize).min(src.len());
         let end = (start + t.len as usize).min(src.len());
         let raw = &src[start..end];
@@ -927,7 +936,367 @@ pub fn extract_string_rodata(src: &[u8], tokens: &[Token]) -> (Vec<u8>, Option<(
         offs[i] = str_off;
         lens[i] = str_len;
     }
+
+    if has_const_kw && extract_const_arrays_into_rodata(src, tokens, &mut rodata, &mut offs, &mut lens) {
+        any_emitted = true;
+    }
+
+    if !any_emitted {
+        return (Vec::new(), None);
+    }
     (rodata, Some((offs, lens)))
+}
+
+fn parse_const_atom_from_src(
+    src: &[u8],
+    tok: &Token,
+    scalar_consts: &HashMap<u32, u64>,
+    is_float: bool,
+) -> Option<u64> {
+    let s = (tok.offset as usize).min(src.len());
+    let e = (s + tok.len as usize).min(src.len());
+    let raw = std::str::from_utf8(&src[s..e]).ok()?;
+    match tok.kind {
+        TOK_INT | TOK_INT_U64 | TOK_INT_U32 | TOK_INT_U8 | TOK_INT_I32 => {
+            let trimmed = raw
+                .trim_end_matches("u64")
+                .trim_end_matches("i64")
+                .trim_end_matches("u32")
+                .trim_end_matches("i32")
+                .trim_end_matches("u8")
+                .trim_end_matches("usize")
+                .trim_end_matches("isize");
+            let clean: String = trimmed.chars().filter(|&c| c != '_').collect();
+            let v = if let Some(h) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+                u64::from_str_radix(h, 16).ok()?
+            } else if let Some(b) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+                u64::from_str_radix(b, 2).ok()?
+            } else if let Some(o) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+                u64::from_str_radix(o, 8).ok()?
+            } else {
+                clean.parse::<u64>().ok()?
+            };
+            Some(if is_float { (v as f64).to_bits() } else { v })
+        }
+        TOK_FLOAT => {
+            let clean: String =
+                raw.trim_end_matches("f64").trim_end_matches("f32").chars().filter(|&c| c != '_').collect();
+            Some(clean.parse::<f64>().ok()?.to_bits())
+        }
+        TOK_CHAR => Some(tok.data as u64),
+        TOK_KW_TRUE => Some(1),
+        TOK_KW_FALSE => Some(0),
+        TOK_IDENT => scalar_consts.get(&tok.data).copied(),
+        _ => None,
+    }
+}
+
+fn eval_const_slice_expr(src: &[u8], toks: &[Token], scalar_consts: &HashMap<u32, u64>, is_float: bool) -> Option<u64> {
+    if toks.is_empty() {
+        return None;
+    }
+    if is_float {
+        if toks.len() == 2 && toks[0].kind == TOK_MINUS {
+            let v = parse_const_atom_from_src(src, &toks[1], scalar_consts, true)?;
+            return Some(v ^ (1u64 << 63));
+        }
+        if toks.len() == 1 {
+            return parse_const_atom_from_src(src, &toks[0], scalar_consts, true);
+        }
+        return None;
+    }
+    // Simple shunting-yard integer constant evaluator (matches `fe_eval_const_expr` precedence).
+    let mut vals: Vec<i64> = Vec::new();
+    let mut ops: Vec<(u32, u8)> = Vec::new();
+    let mut expect_val = true;
+
+    let apply = |op: u32, vals: &mut Vec<i64>| -> Option<()> {
+        match op {
+            1001 => {
+                let v = vals.pop()?;
+                vals.push(v.wrapping_neg());
+            }
+            1002 => {
+                let v = vals.pop()?;
+                vals.push(!v);
+            }
+            _ => {
+                let r = vals.pop()?;
+                let l = vals.pop()?;
+                let res = match op {
+                    TOK_PLUS => l.wrapping_add(r),
+                    TOK_MINUS => l.wrapping_sub(r),
+                    TOK_STAR => l.wrapping_mul(r),
+                    TOK_SLASH => {
+                        if r != 0 {
+                            l.wrapping_div(r)
+                        } else {
+                            0
+                        }
+                    }
+                    TOK_PERCENT => {
+                        if r != 0 {
+                            l.wrapping_rem(r)
+                        } else {
+                            0
+                        }
+                    }
+                    TOK_SHL => ((l as u64) << ((r as u32) & 63)) as i64,
+                    TOK_SHR => l >> ((r as u32) & 63),
+                    TOK_AMP => l & r,
+                    TOK_CARET => l ^ r,
+                    TOK_PIPE => l | r,
+                    _ => return None,
+                };
+                vals.push(res);
+            }
+        }
+        Some(())
+    };
+
+    for t in toks {
+        if expect_val {
+            match t.kind {
+                TOK_LPAREN => ops.push((TOK_LPAREN, 0)),
+                TOK_MINUS => ops.push((1001, 13)),
+                TOK_BANG | TOK_TILDE => ops.push((1002, 13)),
+                TOK_PLUS => {}
+                _ => {
+                    let v = parse_const_atom_from_src(src, t, scalar_consts, false)?;
+                    vals.push(v as i64);
+                    expect_val = false;
+                }
+            }
+        } else if t.kind == TOK_RPAREN {
+            while let Some((op, _)) = ops.pop() {
+                if op == TOK_LPAREN {
+                    break;
+                }
+                apply(op, &mut vals)?;
+            }
+        } else {
+            let prec = match t.kind {
+                TOK_STAR | TOK_SLASH | TOK_PERCENT => 11,
+                TOK_PLUS | TOK_MINUS => 10,
+                TOK_SHL | TOK_SHR => 9,
+                TOK_AMP => 8,
+                TOK_CARET => 7,
+                TOK_PIPE => 6,
+                _ => return None,
+            };
+            while let Some(&(_, p)) = ops.last() {
+                if p < prec {
+                    break;
+                }
+                let (op, _) = ops.pop().unwrap();
+                apply(op, &mut vals)?;
+            }
+            ops.push((t.kind, prec));
+            expect_val = true;
+        }
+    }
+    while let Some((op, _)) = ops.pop() {
+        if op == TOK_LPAREN {
+            return None;
+        }
+        apply(op, &mut vals)?;
+    }
+    if vals.len() == 1 { Some(vals[0] as u64) } else { None }
+}
+
+fn extract_const_arrays_into_rodata(
+    src: &[u8],
+    tokens: &[Token],
+    rodata: &mut Vec<u8>,
+    offs: &mut [u32],
+    lens: &mut [u32],
+) -> bool {
+    const HASH_STATIC: u32 = 0xd290_c23b;
+    const HASH_U8: u32 = 0x0b42_b2f8;
+    const HASH_F64: u32 = 0x0043_5aeb;
+    const HASH_F32: u32 = 0x8437_5ec4;
+
+    let mut scalar_consts: HashMap<u32, u64> = HashMap::new();
+    let mut emitted_any = false;
+    let mut brace_depth = 0u32;
+    let n = tokens.len();
+    let mut i = 0usize;
+
+    while i < n {
+        let k = tokens[i].kind;
+        if k == TOK_LBRACE {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if k == TOK_RBRACE {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let is_const_or_static = brace_depth == 0
+            && (k == TOK_KW_CONST
+                || (k == TOK_IDENT
+                    && tokens[i].data == HASH_STATIC
+                    && (i == 0 || tokens[i - 1].kind != TOK_APOSTROPHE)));
+        if !is_const_or_static || i + 3 >= n || tokens[i + 1].kind != TOK_IDENT || tokens[i + 2].kind != TOK_COLON {
+            i += 1;
+            continue;
+        }
+
+        let name_tok = i + 1;
+        let name_hash = tokens[name_tok].data;
+
+        if tokens[i + 3].kind != TOK_LBRACKET {
+            // Track scalar top-level consts so array initializers can reference them!
+            let mut p = i + 3;
+            let mut is_f = false;
+            if tokens[p].kind == TOK_IDENT && (tokens[p].data == HASH_F64 || tokens[p].data == HASH_F32) {
+                is_f = true;
+            }
+            while p < n && tokens[p].kind != TOK_EQ && tokens[p].kind != TOK_SEMI {
+                p += 1;
+            }
+            if p < n && tokens[p].kind == TOK_EQ {
+                let eq_start = p + 1;
+                let mut q = eq_start;
+                let mut bd = 0u32;
+                while q < n {
+                    if matches!(tokens[q].kind, TOK_LBRACKET | TOK_LPAREN) {
+                        bd += 1;
+                    } else if matches!(tokens[q].kind, TOK_RBRACKET | TOK_RPAREN) {
+                        bd = bd.saturating_sub(1);
+                    } else if tokens[q].kind == TOK_SEMI && bd == 0 {
+                        break;
+                    }
+                    q += 1;
+                }
+                if let Some(v) = eval_const_slice_expr(src, &tokens[eq_start..q], &scalar_consts, is_f) {
+                    scalar_consts.insert(name_hash, v);
+                }
+                i = (q + 1).min(n);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // `const|static NAME: [ElemTy; N] = [ ... ];`
+        let mut p = i + 4;
+        if p + 4 >= n || tokens[p].kind != TOK_IDENT {
+            i += 1;
+            continue;
+        }
+        let elem_hash = tokens[p].data;
+        let is_u8 = elem_hash == HASH_U8;
+        let is_float = elem_hash == HASH_F64 || elem_hash == HASH_F32;
+        p += 1;
+        if p >= n || tokens[p].kind != TOK_SEMI {
+            i += 1;
+            continue;
+        }
+        p += 1;
+        let Some(arr_len_u64) = parse_const_atom_from_src(src, &tokens[p], &scalar_consts, false) else {
+            i += 1;
+            continue;
+        };
+        let arr_len = arr_len_u64 as usize;
+        p += 1;
+        if p + 2 >= n
+            || tokens[p].kind != TOK_RBRACKET
+            || tokens[p + 1].kind != TOK_EQ
+            || tokens[p + 2].kind != TOK_LBRACKET
+        {
+            i += 1;
+            continue;
+        }
+        let body_start = p + 3;
+        let mut q = body_start;
+        let mut bd = 1u32;
+        while q < n && bd > 0 {
+            if tokens[q].kind == TOK_LBRACKET {
+                bd += 1;
+            } else if tokens[q].kind == TOK_RBRACKET {
+                bd -= 1;
+                if bd == 0 {
+                    break;
+                }
+            }
+            q += 1;
+        }
+        if bd != 0 {
+            i += 1;
+            continue;
+        }
+        let body = &tokens[body_start..q];
+
+        // Check for repeat syntax `[val; N]` at depth 0 inside body.
+        let mut semi_pos = None;
+        let mut pd = 0u32;
+        for (bi, bt) in body.iter().enumerate() {
+            if matches!(bt.kind, TOK_LPAREN | TOK_LBRACKET) {
+                pd += 1;
+            } else if matches!(bt.kind, TOK_RPAREN | TOK_RBRACKET) {
+                pd = pd.saturating_sub(1);
+            } else if bt.kind == TOK_SEMI && pd == 0 {
+                semi_pos = Some(bi);
+                break;
+            }
+        }
+
+        let mut values: Vec<u64> = Vec::with_capacity(arr_len);
+        if let Some(sp) = semi_pos {
+            if let Some(val) = eval_const_slice_expr(src, &body[..sp], &scalar_consts, is_float) {
+                values.resize(arr_len, val);
+            }
+        } else {
+            let mut cur_start = 0usize;
+            let mut pd2 = 0u32;
+            for bi in 0..=body.len() {
+                let at_sep = bi == body.len() || (body[bi].kind == TOK_COMMA && pd2 == 0);
+                if !at_sep {
+                    if matches!(body[bi].kind, TOK_LPAREN | TOK_LBRACKET) {
+                        pd2 += 1;
+                    } else if matches!(body[bi].kind, TOK_RPAREN | TOK_RBRACKET) {
+                        pd2 = pd2.saturating_sub(1);
+                    }
+                    continue;
+                }
+                let slice = &body[cur_start..bi];
+                if !slice.is_empty() {
+                    if let Some(v) = eval_const_slice_expr(src, slice, &scalar_consts, is_float) {
+                        values.push(v);
+                    }
+                }
+                cur_start = bi + 1;
+            }
+        }
+
+        if values.len() == arr_len {
+            // 8-byte align every const array in `.rodata`!
+            while (rodata.len() & 7) != 0 {
+                rodata.push(0);
+            }
+            let arr_off = rodata.len() as u32;
+            if is_u8 {
+                for &v in &values {
+                    rodata.push(v as u8);
+                }
+                while (rodata.len() & 7) != 0 {
+                    rodata.push(0);
+                }
+            } else {
+                for &v in &values {
+                    rodata.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            offs[name_tok] = arr_off;
+            lens[name_tok] = (rodata.len() as u32) - arr_off;
+            emitted_any = true;
+        }
+        i = (q + 1).min(n);
+    }
+    emitted_any
 }
 
 #[inline]
@@ -1980,6 +2349,8 @@ mod tests {
             "fe_parse_expr",
             "fe_parse_cond_or_let",
             "fe_try_enter_block_closure",
+            "fe_match_subpat",
+            "fe_emit_pat_binds",
         ] {
             let needle = format!("__attribute__((noinline))\nstatic ");
             let idx = src.find(&format!("{}(", helper)).expect("helper must exist");
@@ -1990,6 +2361,71 @@ mod tests {
                 helper
             );
         }
+    }
+
+    #[test]
+    fn test_extract_const_arrays_into_rodata() {
+        let src = br#"
+            const BASE: i64 = 5;
+            const LUT: [u32; 4] = [0x10, 0x20, 0x30, 0x40];
+            static BYTES: [u8; 4] = [b'a', b'b', 67, 0xff];
+            const REP: [i64; 3] = [-BASE; 3];
+            const FLOATS: [f64; 2] = [1.5, -2.25];
+            const EXPR: [i64; 2] = [BASE * 2 + 1, (BASE - 1) << 2];
+        "#;
+        let raw = lexer_fast::cpu_reference_lex(src);
+        let tokens: Vec<Token> =
+            raw.into_iter().map(|(kind, offset, len, data, _)| Token { kind, offset, len, data }).collect();
+        let (rodata, maps) = extract_string_rodata(src, &tokens);
+        let (offs, lens) = maps.expect("const arrays must populate rodata");
+        assert!(!rodata.is_empty());
+
+        let find_name = |name: &[u8]| -> usize {
+            let h = crate::bytecode::fnv1a_32(name);
+            tokens.iter().position(|t| t.kind == TOK_IDENT && t.data == h).expect("ident token")
+        };
+
+        // LUT: 4 x 8-byte u64 LE
+        let i_lut = find_name(b"LUT");
+        assert_eq!(lens[i_lut], 32);
+        let o_lut = offs[i_lut] as usize;
+        for (idx, expected) in [0x10u64, 0x20, 0x30, 0x40].iter().enumerate() {
+            let got = u64::from_le_bytes(rodata[o_lut + idx * 8..o_lut + (idx + 1) * 8].try_into().unwrap());
+            assert_eq!(got, *expected);
+        }
+
+        // BYTES: 4 x 1-byte u8 (padded to 8-byte alignment in .rodata for safe qword memcpy)
+        let i_bytes = find_name(b"BYTES");
+        assert_eq!(lens[i_bytes], 8);
+        let o_bytes = offs[i_bytes] as usize;
+        assert_eq!(&rodata[o_bytes..o_bytes + 4], &[b'a', b'b', 67, 0xff]);
+
+        // REP: [-5; 3]
+        let i_rep = find_name(b"REP");
+        assert_eq!(lens[i_rep], 24);
+        let o_rep = offs[i_rep] as usize;
+        for idx in 0..3 {
+            let got = i64::from_le_bytes(rodata[o_rep + idx * 8..o_rep + (idx + 1) * 8].try_into().unwrap());
+            assert_eq!(got, -5);
+        }
+
+        // FLOATS: [1.5, -2.25]
+        let i_flt = find_name(b"FLOATS");
+        assert_eq!(lens[i_flt], 16);
+        let o_flt = offs[i_flt] as usize;
+        let f0 = f64::from_bits(u64::from_le_bytes(rodata[o_flt..o_flt + 8].try_into().unwrap()));
+        let f1 = f64::from_bits(u64::from_le_bytes(rodata[o_flt + 8..o_flt + 16].try_into().unwrap()));
+        assert_eq!(f0, 1.5);
+        assert_eq!(f1, -2.25);
+
+        // EXPR: [11, 16]
+        let i_expr = find_name(b"EXPR");
+        assert_eq!(lens[i_expr], 16);
+        let o_expr = offs[i_expr] as usize;
+        let e0 = i64::from_le_bytes(rodata[o_expr..o_expr + 8].try_into().unwrap());
+        let e1 = i64::from_le_bytes(rodata[o_expr + 8..o_expr + 16].try_into().unwrap());
+        assert_eq!(e0, 11);
+        assert_eq!(e1, 16);
     }
 
     #[test]

@@ -141,6 +141,7 @@ const BCK_HASH_ASSERT: u32 = 0xa565_5c7b;
 const BCK_HASH_ASSERT_EQ: u32 = 0xd1be_88ee;
 const BCK_HASH_ASSERT_NE: u32 = 0xb5ad_13b9;
 const BCK_HASH_DBG: u32 = 0xc64c_b42c;
+const BCK_HASH_ERIS_WRITE_I64: u32 = 0xe5db_0862;
 
 // --- Flat `#[repr(C)]` GPU Structs (1:1 parity with `src/shaders/borrowck.metal`) ---
 
@@ -362,6 +363,18 @@ impl GpuBorrowChecker {
         tokens: &GpuBuffer<Token>,
         brace_depth: &GpuBuffer<u32>,
     ) -> Result<BorrowCheckResult, String> {
+        Self::check_tokens_with_copy_types_on_ctx(ctx, src, tokens, brace_depth, &[])
+    }
+
+    /// Run the full GPU Polonius Datalog borrow checker with additional `#[derive(Copy)]` type
+    /// FNV-1a hashes preserved across preprocessing/attribute stripping.
+    pub fn check_tokens_with_copy_types_on_ctx(
+        ctx: &MetalContext,
+        src: &[u8],
+        tokens: &GpuBuffer<Token>,
+        brace_depth: &GpuBuffer<u32>,
+        extra_copy_hashes: &[u32],
+    ) -> Result<BorrowCheckResult, String> {
         let num_tokens = tokens.len();
         if num_tokens == 0 {
             return Ok(BorrowCheckResult { errors: Vec::new(), functions_checked: 0, gpu_ms: 0.0 });
@@ -403,7 +416,7 @@ impl GpuBorrowChecker {
         // --- Batch 2: Scatter + Type/Method/Span Tables + Pass B1 (Extract) + Pass B2 (Polonius Solve) ---
         // Every buffer allocated with len >= 1 (zero nullptr bindings for strict Apple M5 AGX safety).
         let nc_cap = (num_noncopy * 4).next_power_of_two().max(64);
-        let cp_cap = (num_copy * 4).next_power_of_two().max(64);
+        let cp_cap = ((num_copy + extra_copy_hashes.len()) * 4).next_power_of_two().max(64);
         let method_cap = (num_fns * 4).next_power_of_two().max(64);
         let fn_ret_cap = (num_fns * 4).next_power_of_two().max(64);
 
@@ -412,7 +425,14 @@ impl GpuBorrowChecker {
         let fn_toks = ctx.alloc_zeroed::<u32>(num_fns)?;
 
         let nc_hashes = ctx.alloc_zeroed::<u32>(nc_cap)?;
-        let cp_hashes = ctx.alloc_zeroed::<u32>(cp_cap)?;
+        let mut cp_hashes = ctx.alloc_zeroed::<u32>(cp_cap)?;
+        let cp_mask_u32 = (cp_cap - 1) as u32;
+        if !extra_copy_hashes.is_empty() {
+            let slice = cp_hashes.as_mut_slice();
+            for &h in extra_copy_hashes {
+                cpu_hashset_insert(slice, cp_mask_u32, h);
+            }
+        }
         let method_hashes = ctx.alloc_zeroed::<u32>(method_cap)?;
         let method_kinds = ctx.alloc_zeroed::<u32>(method_cap)?;
         let fn_ret_hashes = ctx.alloc_zeroed::<u32>(fn_ret_cap)?;
@@ -426,15 +446,37 @@ impl GpuBorrowChecker {
             num_tokens: num_tokens_u32,
             num_fns: num_fns as u32,
             noncopy_mask: (nc_cap - 1) as u32,
-            copy_mask: (cp_cap - 1) as u32,
+            copy_mask: cp_mask_u32,
             method_mask: (method_cap - 1) as u32,
             ref_fn_mask: (fn_ret_cap - 1) as u32,
             pad0: 0,
             pad1: 0,
         };
         let num_fns_u32 = num_fns as u32;
+        let zero_u32 = 0u32;
 
         let batch2 = ctx.begin_batch()?;
+
+        if num_copy > 0 {
+            batch2.bind_pipeline(ctx.pipeline("bck_scatter_u32"));
+            batch2.set_buffer(0, &copy_flags);
+            batch2.set_buffer(1, &copy_indices);
+            batch2.set_buffer(2, &cp_toks);
+            batch2.set_bytes(3, &num_tokens_u32);
+            batch2.dispatch_threads(num_tokens, SCAN_TG_SIZE);
+
+            let num_cp_u32 = num_copy as u32;
+            batch2.bind_pipeline(ctx.pipeline("bck_register_noncopy_types"));
+            batch2.set_buffer(0, tokens);
+            batch2.set_buffer(1, &cp_toks);
+            batch2.set_buffer(2, &cp_hashes);
+            batch2.set_bytes(3, &num_cp_u32);
+            batch2.set_bytes(4, &cp_mask_u32);
+            batch2.set_bytes(5, &num_tokens_u32);
+            batch2.set_buffer(6, &nc_hashes);
+            batch2.set_bytes(7, &zero_u32);
+            batch2.dispatch_threads(num_copy, SCAN_TG_SIZE);
+        }
 
         if num_noncopy > 0 {
             batch2.bind_pipeline(ctx.pipeline("bck_scatter_u32"));
@@ -446,6 +488,7 @@ impl GpuBorrowChecker {
 
             let num_nc_u32 = num_noncopy as u32;
             let nc_mask_u32 = (nc_cap - 1) as u32;
+            let exclude_mask = if extra_copy_hashes.is_empty() && num_copy == 0 { 0u32 } else { cp_mask_u32 };
             batch2.bind_pipeline(ctx.pipeline("bck_register_noncopy_types"));
             batch2.set_buffer(0, tokens);
             batch2.set_buffer(1, &nc_toks);
@@ -453,27 +496,9 @@ impl GpuBorrowChecker {
             batch2.set_bytes(3, &num_nc_u32);
             batch2.set_bytes(4, &nc_mask_u32);
             batch2.set_bytes(5, &num_tokens_u32);
+            batch2.set_buffer(6, &cp_hashes);
+            batch2.set_bytes(7, &exclude_mask);
             batch2.dispatch_threads(num_noncopy, SCAN_TG_SIZE);
-        }
-
-        if num_copy > 0 {
-            batch2.bind_pipeline(ctx.pipeline("bck_scatter_u32"));
-            batch2.set_buffer(0, &copy_flags);
-            batch2.set_buffer(1, &copy_indices);
-            batch2.set_buffer(2, &cp_toks);
-            batch2.set_bytes(3, &num_tokens_u32);
-            batch2.dispatch_threads(num_tokens, SCAN_TG_SIZE);
-
-            let num_cp_u32 = num_copy as u32;
-            let cp_mask_u32 = (cp_cap - 1) as u32;
-            batch2.bind_pipeline(ctx.pipeline("bck_register_noncopy_types"));
-            batch2.set_buffer(0, tokens);
-            batch2.set_buffer(1, &cp_toks);
-            batch2.set_buffer(2, &cp_hashes);
-            batch2.set_bytes(3, &num_cp_u32);
-            batch2.set_bytes(4, &cp_mask_u32);
-            batch2.set_bytes(5, &num_tokens_u32);
-            batch2.dispatch_threads(num_copy, SCAN_TG_SIZE);
         }
 
         batch2.bind_pipeline(ctx.pipeline("bck_scatter_u32"));
@@ -601,6 +626,17 @@ pub fn check_source_cpu_reference(src: &[u8]) -> Vec<CompileError> {
 
 /// Pure-CPU reference Polonius Datalog borrow checker over pre-lexed `(tokens, brace_depth)`.
 pub fn check_tokens_cpu_reference(src: &[u8], tokens: &[Token], brace_depth: &[u32]) -> Vec<CompileError> {
+    check_tokens_with_copy_types_cpu_reference(src, tokens, brace_depth, &[])
+}
+
+/// Pure-CPU reference Polonius Datalog borrow checker with additional `#[derive(Copy)]` type
+/// FNV-1a hashes preserved across preprocessing/attribute stripping.
+pub fn check_tokens_with_copy_types_cpu_reference(
+    src: &[u8],
+    tokens: &[Token],
+    brace_depth: &[u32],
+    extra_copy_hashes: &[u32],
+) -> Vec<CompileError> {
     let n = tokens.len();
     if n == 0 {
         return Vec::new();
@@ -652,7 +688,7 @@ pub fn check_tokens_cpu_reference(src: &[u8], tokens: &[Token], brace_depth: &[u
     }
 
     let nc_cap = (noncopy_toks.len() * 4).next_power_of_two().max(64);
-    let cp_cap = (copy_toks.len() * 4).next_power_of_two().max(64);
+    let cp_cap = ((copy_toks.len() + extra_copy_hashes.len()) * 4).next_power_of_two().max(64);
     let method_cap = (fn_toks.len() * 4).next_power_of_two().max(64);
     let fn_ret_cap = (fn_toks.len() * 4).next_power_of_two().max(64);
 
@@ -668,16 +704,22 @@ pub fn check_tokens_cpu_reference(src: &[u8], tokens: &[Token], brace_depth: &[u
     let method_mask = (method_cap - 1) as u32;
     let fn_ret_mask = (fn_ret_cap - 1) as u32;
 
-    for &kw_tok in &noncopy_toks {
-        let idx = kw_tok as usize + 1;
-        if idx < n && tokens[idx].kind == TOK_IDENT {
-            cpu_hashset_insert(&mut nc_hashes, nc_mask, tokens[idx].data);
-        }
+    for &h in extra_copy_hashes {
+        cpu_hashset_insert(&mut cp_hashes, cp_mask, h);
     }
     for &kw_tok in &copy_toks {
         let idx = kw_tok as usize + 1;
         if idx < n && tokens[idx].kind == TOK_IDENT {
             cpu_hashset_insert(&mut cp_hashes, cp_mask, tokens[idx].data);
+        }
+    }
+    for &kw_tok in &noncopy_toks {
+        let idx = kw_tok as usize + 1;
+        if idx < n && tokens[idx].kind == TOK_IDENT {
+            let h = tokens[idx].data;
+            if !cpu_hashset_contains(&cp_hashes, cp_mask, h) {
+                cpu_hashset_insert(&mut nc_hashes, nc_mask, h);
+            }
         }
     }
 
@@ -1997,8 +2039,12 @@ fn cpu_scan_expr(
                         prop_tgt = target_var;
                     }
                 }
-                call_stack[call_sp] =
-                    CpuCallFrame { paren_depth, propagate_ref_target: prop_tgt, ..Default::default() };
+                call_stack[call_sp] = CpuCallFrame {
+                    paren_depth,
+                    is_borrow_macro: u32::from(fn_hash == BCK_HASH_ERIS_WRITE_I64),
+                    propagate_ref_target: prop_tgt,
+                    ..Default::default()
+                };
                 call_sp += 1;
             }
             expect_value = true;
@@ -2671,6 +2717,15 @@ fn cpu_extract_single_fn(
             continue;
         }
 
+        if k == TOK_APOSTROPHE
+            && pos + 2 < limit
+            && tokens[pos + 1].kind == TOK_IDENT
+            && tokens[pos + 2].kind == TOK_COLON
+        {
+            pos += 3;
+            continue;
+        }
+
         if k == TOK_LBRACE {
             let blk_end = cpu_skip_balanced(tokens, pos, limit, TOK_LBRACE, TOK_RBRACE);
             let is_end_tail = blk_end < limit && tokens[blk_end].kind == TOK_RBRACE;
@@ -2863,6 +2918,14 @@ fn cpu_extract_single_fn(
         if k == TOK_KW_FOR {
             let for_tok = pos as u32;
             pos += 1;
+            if pos < limit && tokens[pos].kind == TOK_AMP {
+                pos += 1;
+                if pos < limit && tokens[pos].kind == TOK_KW_MUT {
+                    pos += 1;
+                }
+            } else if pos < limit && tokens[pos].kind == TOK_KW_MUT {
+                pos += 1;
+            }
             let mut var_hash = 0u32;
             if pos < limit && tokens[pos].kind == TOK_IDENT {
                 var_hash = tokens[pos].data;
@@ -2977,6 +3040,9 @@ fn cpu_extract_single_fn(
         if k == TOK_KW_BREAK {
             let brk_tok = pos as u32;
             pos += 1;
+            if pos + 1 < limit && tokens[pos].kind == TOK_APOSTROPHE && tokens[pos + 1].kind == TOK_IDENT {
+                pos += 2;
+            }
             let end_s = cpu_find_stmt_end(tokens, pos, limit);
             if pos < end_s {
                 let bpt = cpu_chain_pt(facts, &mut ctx, brk_tok);
@@ -3017,6 +3083,9 @@ fn cpu_extract_single_fn(
 
         if k == TOK_KW_CONTINUE {
             pos += 1;
+            if pos + 1 < limit && tokens[pos].kind == TOK_APOSTROPHE && tokens[pos + 1].kind == TOK_IDENT {
+                pos += 2;
+            }
             if let Some(lidx) = cpu_find_innermost_loop(&ctx)
                 && ctx.cur_pt != BCK_NO_PT
             {
@@ -3032,6 +3101,27 @@ fn cpu_extract_single_fn(
         if k == TOK_KW_RETURN {
             let ret_tok = pos as u32;
             pos += 1;
+            if pos + 2 < limit
+                && tokens[pos].kind == TOK_APOSTROPHE
+                && tokens[pos + 1].kind == TOK_IDENT
+                && tokens[pos + 2].kind == TOK_COLON
+            {
+                pos += 3;
+            }
+            if pos < limit && tokens[pos].kind == TOK_KW_LOOP {
+                let lp_tok = pos as u32;
+                pos += 1;
+                let hdr_pt = cpu_chain_pt(facts, &mut ctx, lp_tok);
+                let exit_pt = cpu_alloc_pt(facts, lp_tok);
+                if pos < limit && tokens[pos].kind == TOK_LBRACE {
+                    pos += 1;
+                    ctx.scope_depth += 1;
+                    cpu_push_ctrl(&mut ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, BCK_NO_VAR, 0, 0);
+                } else {
+                    ctx.cur_pt = exit_pt;
+                }
+                continue;
+            }
             if pos < limit && tokens[pos].kind == TOK_KW_IF {
                 let if_tok = pos as u32;
                 pos += 1;
@@ -3110,7 +3200,35 @@ fn cpu_extract_single_fn(
             let mut var_id = BCK_NO_VAR;
             let mut var_hash = 0u32;
             let mut is_wildcard = false;
-            if pos < limit && tokens[pos].kind == TOK_IDENT {
+            if pos < limit
+                && (tokens[pos].kind == TOK_IDENT || cpu_is_self_ty(tokens[pos]))
+                && pos + 1 < limit
+                && (tokens[pos + 1].kind == TOK_LBRACE || tokens[pos + 1].kind == TOK_LPAREN)
+            {
+                let is_braced = tokens[pos + 1].kind == TOK_LBRACE;
+                let close_tok = cpu_skip_balanced(
+                    tokens,
+                    pos + 1,
+                    limit,
+                    if is_braced { TOK_LBRACE } else { TOK_LPAREN },
+                    if is_braced { TOK_RBRACE } else { TOK_RPAREN },
+                );
+                let tp = cpu_chain_pt(facts, &mut ctx, let_tok);
+                for q in (pos + 2)..close_tok {
+                    if tokens[q].kind == TOK_IDENT {
+                        if is_braced && q + 1 < close_tok && tokens[q + 1].kind == TOK_COLON {
+                            continue;
+                        }
+                        let tv = cpu_declare_var(facts, &mut ctx, tokens[q].data);
+                        if (tv as usize) < BCK_MAX_VARS && tp != BCK_NO_PT {
+                            facts.pt_def[tp as usize] |= 1u64 << tv;
+                            facts.pt_reinit[tp as usize] |= 1u64 << tv;
+                        }
+                    }
+                }
+                pos = close_tok;
+                is_wildcard = true;
+            } else if pos < limit && tokens[pos].kind == TOK_IDENT {
                 var_hash = tokens[pos].data;
                 pos += 1;
             } else if pos < limit && tokens[pos].kind == TOK_UNDERSCORE {
@@ -3140,6 +3258,45 @@ fn cpu_extract_single_fn(
 
             if pos < limit && tokens[pos].kind == TOK_EQ {
                 pos += 1;
+                if pos + 2 < limit
+                    && tokens[pos].kind == TOK_APOSTROPHE
+                    && tokens[pos + 1].kind == TOK_IDENT
+                    && tokens[pos + 2].kind == TOK_COLON
+                {
+                    pos += 3;
+                }
+                if pos < limit && tokens[pos].kind == TOK_KW_LOOP {
+                    if !is_wildcard && var_hash != 0 {
+                        var_id = cpu_declare_var(facts, &mut ctx, var_hash);
+                        if (var_id as usize) < BCK_MAX_VARS {
+                            let vbit = 1u64 << var_id;
+                            if (ty_flags & BCK_TY_IS_REF) != 0 {
+                                facts.var_is_ref_mask |= vbit;
+                                if (ty_flags & BCK_TY_IS_MUT_REF) != 0 {
+                                    facts.var_is_mut_ref_mask |= vbit;
+                                }
+                            } else if (ty_flags & BCK_TY_IS_MOVE) != 0 {
+                                facts.var_is_move_mask |= vbit;
+                            }
+                        }
+                    }
+                    let lp_tok = pos as u32;
+                    pos += 1;
+                    let hdr_pt = cpu_chain_pt(facts, &mut ctx, lp_tok);
+                    let exit_pt = cpu_alloc_pt(facts, lp_tok);
+                    if (var_id as usize) < BCK_MAX_VARS && hdr_pt != BCK_NO_PT {
+                        facts.pt_def[hdr_pt as usize] |= 1u64 << var_id;
+                        facts.pt_reinit[hdr_pt as usize] |= 1u64 << var_id;
+                    }
+                    if pos < limit && tokens[pos].kind == TOK_LBRACE {
+                        pos += 1;
+                        ctx.scope_depth += 1;
+                        cpu_push_ctrl(&mut ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, var_id, 0, 0);
+                    } else {
+                        ctx.cur_pt = exit_pt;
+                    }
+                    continue;
+                }
                 if pos < limit && tokens[pos].kind == TOK_KW_IF {
                     if !is_wildcard && var_hash != 0 {
                         var_id = cpu_declare_var(facts, &mut ctx, var_hash);
@@ -4240,6 +4397,7 @@ mod tests {
             (b"assert_eq", BCK_HASH_ASSERT_EQ),
             (b"assert_ne", BCK_HASH_ASSERT_NE),
             (b"dbg", BCK_HASH_DBG),
+            (b"__eris_write_i64", BCK_HASH_ERIS_WRITE_I64),
         ];
         for &(name, expected) in pairs {
             assert_eq!(fnv1a_32(name), expected, "FNV-1a mismatch for {:?}", std::str::from_utf8(name));
@@ -4351,5 +4509,63 @@ mod tests {
             assert_eq!(err.fn_name, format!("bad_fn_{}", i));
             assert_eq!(err.code, ERR_USE_AFTER_MOVE);
         }
+    }
+
+    #[test]
+    fn test_m9_borrowck_copy_meta_write_borrow_and_labeled_destructure() {
+        // 1. Extra Copy type hashes allow reusing stripped-attribute Copy structs after destructure/call
+        let src_copy = r#"
+            struct Pt { x: i64, y: i64 }
+            fn take_pt(p: Pt) -> i64 { p.x + p.y }
+            fn main() -> i64 {
+                let p = Pt { x: 3, y: 4 };
+                let Pt { x, y: mut py } = p;
+                py += x;
+                let a = take_pt(p);
+                a + py + p.x
+            }
+        "#;
+        let raw = lexer_fast::cpu_reference_lex(src_copy.as_bytes());
+        let toks: Vec<Token> =
+            raw.into_iter().map(|(kind, offset, len, data, _)| Token { kind, offset, len, data }).collect();
+        let bd = cpu_compute_brace_depth(&toks);
+        // Without extra Copy hash, Pt is non-Copy -> use after move
+        let errs_nc = check_tokens_with_copy_types_cpu_reference(src_copy.as_bytes(), &toks, &bd, &[]);
+        assert!(errs_nc.iter().any(|e| e.code == ERR_USE_AFTER_MOVE));
+        // With extra Copy hash, Pt is Copy -> zero errors!
+        let errs_cp = check_tokens_with_copy_types_cpu_reference(src_copy.as_bytes(), &toks, &bd, &[fnv1a_32(b"Pt")]);
+        assert!(errs_cp.is_empty(), "expected 0 errors for Copy struct, got {:?}", errs_cp);
+
+        // 2. `__eris_write_i64` (println! expansion) borrows non-Copy String rather than moving it,
+        //    while real by-value call still moves and triggers ERR_USE_AFTER_MOVE!
+        let src_ok = r#"
+            struct String { ptr: i64, len: i64, cap: i64 }
+            fn main() -> i64 {
+                let s = String { ptr: 0, len: 0, cap: 0 };
+                __eris_write_i64(s);
+                let mut total = s.len;
+                let found = 'outer: loop {
+                    for &x in &[1, 2, 3] {
+                        total += x;
+                        if total > 2 { break 'outer total; }
+                    }
+                };
+                found
+            }
+        "#;
+        let errs_ok = check_source_cpu_reference(src_ok.as_bytes());
+        assert!(errs_ok.is_empty(), "expected 0 errors, got {:?}", errs_ok);
+
+        let src_bad = r#"
+            struct String { ptr: i64, len: i64, cap: i64 }
+            fn consume(s: String) -> i64 { s.len }
+            fn main() -> i64 {
+                let s = String { ptr: 0, len: 0, cap: 0 };
+                let a = consume(s);
+                a + s.len
+            }
+        "#;
+        let errs_bad = check_source_cpu_reference(src_bad.as_bytes());
+        assert!(errs_bad.iter().any(|e| e.code == ERR_USE_AFTER_MOVE));
     }
 }

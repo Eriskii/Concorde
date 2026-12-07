@@ -40,7 +40,8 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 1. **Crate Loader, Modules, Macros & Lazy Prelude ([src/modules.rs](src/modules.rs), [src/shaders/modules.metal](src/shaders/modules.metal))**:
    - Multi-file Rust 2018+ module resolution (`mod foo;`, `foo.rs`, `foo/mod.rs`), `use` path/group/glob imports,
      `macro_rules!` expansion with repetitions, built-in stdlib macros (`println!`, `print!`, `assert_eq!`, `vec!`, `dbg!`, `panic!`),
-     lazy prelude (`Option<T>`, `Result<T, E>`, `Vec<T>`, `Box<T>`), and complex generic type-arg hoisting.
+     lazy prelude (`Option<T>`, `Result<T, E>`, `Vec<T>`, `Box<T>`, `String`), `let`-annotation generic turbofish inference
+     (`let mut v: Vec<i64> = Vec::with_capacity(8)`), `#[derive(Copy)]` metadata preservation for borrowck, and complex generic type-arg hoisting.
 2. **Prefix Scan Primitives ([src/shaders/scan.metal](src/shaders/scan.metal), [src/scan.rs](src/scan.rs))**:
    - 3-level hardware-SIMD (`simd_prefix_exclusive_sum`) `u32` exclusive scan (1,024 elements/TG, up to 1B elements).
    - 3-level associative 16-state DFA transition prefix scan packed in a single `u64`.
@@ -60,12 +61,13 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 6. **Extensible Flat-IR GPU Frontend ([src/shaders/frontend.metal](src/shaders/frontend.metal), [src/ir.rs](src/ir.rs), [src/frontend.rs](src/frontend.rs))**:
    - Parallel discovery & layout of named/tuple/unit `struct`s (forward-declared, nested inline layouts, `.0`/`.1`, `Self(...)`, `sret`),
      `enum` with payloads & explicit/negative discriminants (`Enum as i64`/`u8`), `trait` & `impl Trait for Type` (including default methods),
-     top-level `const` & `type Alias = ...`, exhaustive `match` (destructuring, OR-patterns `|`, inclusive/exclusive/const ranges `..=`/`..`,
-     and `if` guards with exhaustiveness safety), `if let`/`while let`, inline `if`/`else` expressions, `loop` returning values (`break val`),
-     `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.to_bits()`, `f64::from_bits`, `as` casts), true unsigned 64-bit
-     arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`), tuples, fixed arrays `[T; N]`,
-     slices `&[T]`/`&mut [T]`, strings `&str` + `.rodata`, closures, `&`/`&mut` references with auto-deref, `for` over ranges (`a..b`/`a..=b`)
-     and collections (`[T; N]`, `&[T; N]`, `&mut [T; N]`, `&[T]`, `&mut [T]`, `s.as_bytes()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
+     top-level `const` & `static` scalars, fixed-size arrays (`[T; N]` list/repeat in `.rodata`) & `&str`/`&'static str`, `type Alias = ...`,
+     exhaustive `match` (enum/tuple/named-struct/tuple-struct destructuring, `..`, OR-patterns `|`, inclusive/exclusive/const ranges `..=`/`..`,
+     and `if` guards with exhaustiveness safety), `let` struct/tuple-struct/tuple destructuring, `if let`/`while let`, inline `if`/`else` expressions,
+     labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.to_bits()`, `f64::from_bits`, `as` casts),
+     true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`), tuples, fixed arrays `[T; N]`,
+     slices `&[T]`/`&mut [T]`, strings `&str` & `String` + `.rodata`, `Vec<T>` indexing (`v[i]`, `v[i] = x`, `v[i] += y`) & `for` loops (`&v`/`&mut v`/`v`),
+     closures, `&`/`&mut` references with auto-deref, `for` over ranges (`a..b`/`a..=b`) and collections (`[T; N]`, `&[T; N]`, `&mut [T; N]`, `&[T]`, `&mut [T]`, `s.as_bytes()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
      and Union-Find typing.
 7. **GPU-Parallel MIR Optimizer v2 ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
    - 5-pass parallel optimizer (`opt_measure_inline` → `encode_scan_u32` → `opt_expand_inline` → `opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
@@ -89,9 +91,9 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-13 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+14 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`, `state_machine_and_iters`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 
@@ -100,7 +102,7 @@ plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and 
 ```sh
 cargo build --release
 
-# Run full test suite + 13-program real-Rust differential gauntlet (100% offline)
+# Run full test suite + 14-program real-Rust differential gauntlet (100% offline)
 cargo test --offline
 
 # Run native ARM64 compute benchmark vs rustc -O0 and rustc -O2

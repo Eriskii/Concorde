@@ -193,6 +193,7 @@ impl GpuCompiler {
             |msg: String| vec![CompileError { fn_name: "<gpu>".to_string(), code: 99, message: msg, line: 1, col: 1 }];
 
         let owned_prepared: String;
+        let copy_type_hashes: Vec<u32>;
         let effective_src: &[u8] = if opts.run_preprocess {
             let src_str = std::str::from_utf8(src).map_err(|e| {
                 vec![CompileError {
@@ -203,7 +204,7 @@ impl GpuCompiler {
                     col: 1,
                 }]
             })?;
-            owned_prepared = modules::preprocess_source(src_str).map_err(|msg| {
+            let (prep, cp_hashes) = modules::preprocess_source_with_meta(src_str).map_err(|msg| {
                 vec![CompileError {
                     fn_name: "<preprocess>".to_string(),
                     code: ERR_MACRO_ERROR,
@@ -212,8 +213,11 @@ impl GpuCompiler {
                     col: 1,
                 }]
             })?;
+            owned_prepared = prep;
+            copy_type_hashes = cp_hashes;
             owned_prepared.as_bytes()
         } else {
+            copy_type_hashes = Vec::new();
             src
         };
 
@@ -241,14 +245,26 @@ impl GpuCompiler {
         let mut bck_gpu_ms = 0.0;
         if opts.run_borrowck {
             let bck = if mono.num_generic_defs == 0 {
-                GpuBorrowChecker::check_tokens_on_ctx(&self.ctx, effective_src, &mono.tokens, &brace_depth)
-                    .map_err(err_wrap)?
+                GpuBorrowChecker::check_tokens_with_copy_types_on_ctx(
+                    &self.ctx,
+                    effective_src,
+                    &mono.tokens,
+                    &brace_depth,
+                    &copy_type_hashes,
+                )
+                .map_err(err_wrap)?
             } else {
                 let (mono_bd, mono_bd_ms) =
                     GpuBorrowChecker::compute_brace_depth(&self.ctx, &mono.tokens).map_err(err_wrap)?;
                 bck_gpu_ms += mono_bd_ms;
-                GpuBorrowChecker::check_tokens_on_ctx(&self.ctx, effective_src, &mono.tokens, &mono_bd)
-                    .map_err(err_wrap)?
+                GpuBorrowChecker::check_tokens_with_copy_types_on_ctx(
+                    &self.ctx,
+                    effective_src,
+                    &mono.tokens,
+                    &mono_bd,
+                    &copy_type_hashes,
+                )
+                .map_err(err_wrap)?
             };
             bck_gpu_ms += bck.gpu_ms;
             if !bck.errors.is_empty() {

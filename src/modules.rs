@@ -474,11 +474,13 @@ impl LoadedCrate {
     }
 }
 
-/// Combined result of `preprocess_crate`: final flattened Rust source plus original crate spans.
+/// Combined result of `preprocess_crate`: final flattened Rust source plus original crate spans
+/// and FNV-1a hashes of `#[derive(...Copy...)]` types discovered prior to attribute stripping.
 #[derive(Clone, Debug)]
 pub struct PreprocessedCrate {
     pub source: String,
     pub loaded: LoadedCrate,
+    pub copy_type_hashes: Vec<u32>,
 }
 
 impl PreprocessedCrate {
@@ -2643,7 +2645,7 @@ fn parse_module_body(tokens: &[PreTok], mod_id: usize, arena: &mut Vec<ModuleNod
             DefItemKind::Struct
         } else if tokens[kw_pos].is_ident("enum") {
             DefItemKind::Enum
-        } else if tokens[kw_pos].is_ident("const") {
+        } else if tokens[kw_pos].is_ident("const") || tokens[kw_pos].is_ident("static") {
             DefItemKind::Const
         } else if tokens[kw_pos].is_ident("type") {
             DefItemKind::Type
@@ -2943,6 +2945,7 @@ fn is_rust_keyword_or_prim(name: &str) -> bool {
             | "impl"
             | "trait"
             | "const"
+            | "static"
             | "for"
             | "in"
             | "as"
@@ -3020,7 +3023,7 @@ fn try_resolve_qualified_path(
         && !arena[mod_id].submodules.contains_key(seg_names[0])
     {
         for (k, &seg) in seg_names.iter().enumerate() {
-            if matches!(seg, "Option" | "Result" | "Vec" | "Box") {
+            if matches!(seg, "Option" | "Result" | "Vec" | "Box" | "String") {
                 return Ok(Some((vec![PreTok::ident(seg)], seg_end_indices[k])));
             }
         }
@@ -3760,15 +3763,16 @@ impl<T> Vec<T> {
     pub fn new() -> Self {
         Self { ptr: 0, len: 0, cap: 0 }
     }
-    pub fn with_capacity(cap: i64) -> Self {
-        let ptr = if cap > 0 { __eris_alloc(cap * 8) } else { 0 };
-        Self { ptr: ptr, len: 0, cap: cap }
+    pub fn with_capacity(cap: usize) -> Self {
+        let c = cap as i64;
+        let ptr = if c > 0 { __eris_alloc(c * 8) } else { 0 };
+        Self { ptr: ptr, len: 0, cap: c }
     }
-    pub fn len(&self) -> i64 {
-        self.len
+    pub fn len(&self) -> usize {
+        self.len as usize
     }
-    pub fn capacity(&self) -> i64 {
-        self.cap
+    pub fn capacity(&self) -> usize {
+        self.cap as usize
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -3937,7 +3941,86 @@ impl VecI64 {
 }
 "#;
 
-/// Detect referenced stdlib prelude types (`Option`, `Result`, `Vec`, `Box`, `OptionI64`, `VecI64`)
+const PRELUDE_STRING: &str = r#"
+pub struct String {
+    pub ptr: i64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+impl String {
+    pub fn new() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn with_capacity(cap: usize) -> Self {
+        let c = cap as i64;
+        let ptr = if c > 0 { __eris_alloc(c) } else { 0 };
+        Self { ptr: ptr, len: 0, cap: c }
+    }
+    pub fn from(s: &str) -> Self {
+        let mut out = String::new();
+        out.push_str(s);
+        out
+    }
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    pub fn capacity(&self) -> usize {
+        self.cap as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    pub fn push_byte(&mut self, b: u8) {
+        if self.len >= self.cap {
+            let new_cap = if self.cap == 0 { 16 } else { self.cap * 2 };
+            let new_ptr = if self.ptr == 0 {
+                __eris_alloc(new_cap)
+            } else {
+                __eris_realloc(self.ptr, self.cap, new_cap)
+            };
+            self.ptr = new_ptr;
+            self.cap = new_cap;
+        }
+        __eris_store8(self.ptr, self.len, b as i64);
+        self.len += 1;
+    }
+    pub fn push(&mut self, ch: char) {
+        let cp = ch as u32;
+        if cp < 128 {
+            self.push_byte(cp as u8);
+        } else if cp < 2048 {
+            self.push_byte((0xC0 | (cp >> 6)) as u8);
+            self.push_byte((0x80 | (cp & 0x3F)) as u8);
+        } else if cp < 65536 {
+            self.push_byte((0xE0 | (cp >> 12)) as u8);
+            self.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+            self.push_byte((0x80 | (cp & 0x3F)) as u8);
+        } else {
+            self.push_byte((0xF0 | (cp >> 18)) as u8);
+            self.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+            self.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+            self.push_byte((0x80 | (cp & 0x3F)) as u8);
+        }
+    }
+    pub fn push_str(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            self.push_byte(b);
+        }
+    }
+    pub fn as_str(&self) -> &str {
+        __eris_make_str(self.ptr, self.len)
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        __eris_make_bytes(self.ptr, self.len)
+    }
+}
+"#;
+
+/// Detect referenced stdlib prelude types (`Option`, `Result`, `Vec`, `Box`, `String`, `OptionI64`, `VecI64`)
 /// that are not already defined by user code, qualify bare `Some`/`None`/`Ok`/`Err` constructors when
 /// safe, and prepend only the referenced prelude definitions.
 pub fn inject_prelude(src: &str) -> String {
@@ -3971,7 +4054,7 @@ fn collect_user_defined_names(tokens: &[PreTok]) -> HashSet<String> {
         }
         if brace_depth == 0
             && tokens[i].kind == PreTokKind::Ident
-            && matches!(tokens[i].text.as_str(), "struct" | "enum" | "type" | "fn" | "const")
+            && matches!(tokens[i].text.as_str(), "struct" | "enum" | "type" | "fn" | "const" | "static")
             && i + 1 < n
             && tokens[i + 1].kind == PreTokKind::Ident
         {
@@ -4178,7 +4261,7 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         if idx > 0 && (out[idx - 1].is_punct(".") || out[idx - 1].is_punct("::")) {
             continue;
         }
-        if matches!(t.text.as_str(), "Option" | "Result" | "Vec" | "Box" | "OptionI64" | "VecI64") {
+        if matches!(t.text.as_str(), "Option" | "Result" | "Vec" | "Box" | "String" | "OptionI64" | "VecI64") {
             referenced.insert(t.text.as_str());
         }
     }
@@ -4189,6 +4272,7 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         ("Result", PRELUDE_RESULT),
         ("Vec", PRELUDE_VEC),
         ("Box", PRELUDE_BOX),
+        ("String", PRELUDE_STRING),
         ("OptionI64", PRELUDE_OPTION_I64),
         ("VecI64", PRELUDE_VEC_I64),
     ];
@@ -4357,15 +4441,232 @@ fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
     (out, decls)
 }
 
+/// Collect FNV-1a 32-bit hashes of every `struct`/`enum` annotated with `#[derive(...Copy...)]`
+/// before attribute stripping removes `#[derive(...)]`, recording both bare names and
+/// module-flattened `mod__Name` names so the borrow checker preserves `Copy` semantics.
+pub fn collect_derived_copy_type_hashes(tokens: &[PreTok]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut mod_stack: Vec<(String, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut pending_copy = false;
+    let mut i = 0usize;
+    let n = tokens.len();
+
+    while i < n {
+        // Outer attribute `#[ ... ]`
+        if tokens[i].is_punct("#") && i + 1 < n && tokens[i + 1].kind == PreTokKind::LBracket {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            let mut in_derive = false;
+            while j < n && depth > 0 {
+                match tokens[j].kind {
+                    PreTokKind::LBracket => depth += 1,
+                    PreTokKind::RBracket => depth -= 1,
+                    PreTokKind::Ident if depth == 1 && tokens[j].text == "derive" => in_derive = true,
+                    PreTokKind::Ident if in_derive && tokens[j].text == "Copy" => pending_copy = true,
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // Inner attribute `#![ ... ]`
+        if tokens[i].is_punct("#")
+            && i + 2 < n
+            && tokens[i + 1].is_punct("!")
+            && tokens[i + 2].kind == PreTokKind::LBracket
+        {
+            let mut j = i + 3;
+            let mut depth = 1usize;
+            while j < n && depth > 0 {
+                match tokens[j].kind {
+                    PreTokKind::LBracket => depth += 1,
+                    PreTokKind::RBracket => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if tokens[i].kind == PreTokKind::LBrace {
+            brace_depth += 1;
+            pending_copy = false;
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == PreTokKind::RBrace {
+            brace_depth = brace_depth.saturating_sub(1);
+            while let Some(&(_, md)) = mod_stack.last() {
+                if brace_depth <= md {
+                    mod_stack.pop();
+                } else {
+                    break;
+                }
+            }
+            pending_copy = false;
+            i += 1;
+            continue;
+        }
+        if tokens[i].is_ident("pub") {
+            i += 1;
+            if i < n && tokens[i].kind == PreTokKind::LParen {
+                let mut d = 1usize;
+                i += 1;
+                while i < n && d > 0 {
+                    if tokens[i].kind == PreTokKind::LParen {
+                        d += 1;
+                    } else if tokens[i].kind == PreTokKind::RParen {
+                        d -= 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if tokens[i].is_ident("mod")
+            && i + 2 < n
+            && tokens[i + 1].kind == PreTokKind::Ident
+            && tokens[i + 2].kind == PreTokKind::LBrace
+        {
+            let mname = tokens[i + 1].text.clone();
+            mod_stack.push((mname, brace_depth));
+            brace_depth += 1;
+            pending_copy = false;
+            i += 3;
+            continue;
+        }
+        if (tokens[i].is_ident("struct") || tokens[i].is_ident("enum"))
+            && i + 1 < n
+            && tokens[i + 1].kind == PreTokKind::Ident
+        {
+            if pending_copy {
+                let name = &tokens[i + 1].text;
+                let h = fnv1a_32(name.as_bytes());
+                if seen.insert(h) {
+                    out.push(h);
+                }
+                if !mod_stack.is_empty() {
+                    let mut full = String::new();
+                    for (seg, _) in &mod_stack {
+                        full.push_str(seg);
+                        full.push_str("__");
+                    }
+                    full.push_str(name);
+                    let fh = fnv1a_32(full.as_bytes());
+                    if seen.insert(fh) {
+                        out.push(fh);
+                    }
+                }
+            }
+            pending_copy = false;
+            i += 2;
+            continue;
+        }
+        if tokens[i].is_punct(";")
+            || tokens[i].is_ident("fn")
+            || tokens[i].is_ident("impl")
+            || tokens[i].is_ident("trait")
+            || tokens[i].is_ident("const")
+            || tokens[i].is_ident("static")
+            || tokens[i].is_ident("use")
+            || tokens[i].is_ident("type")
+        {
+            pending_copy = false;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Run the full Track 3A preprocessing pipeline on a single Rust source string:
 /// attribute stripping -> macro expansion -> module flattening & `use` resolution -> lazy prelude injection.
 pub fn preprocess_source(src: &str) -> Result<String, String> {
-    let tokens = lex_pre_tokens(src)?;
-    let tokens = strip_attributes(&tokens);
+    let (source, _copy_types) = preprocess_source_with_meta(src)?;
+    Ok(source)
+}
+
+/// Rewrite `let [mut] v: Type<Args...> = Type::method(...)` into
+/// `let [mut] v: Type<Args...> = Type::<Args...>::method(...)` so generic constructors like
+/// `let mut v: Vec<i64> = Vec::with_capacity(8);` work idiomatically without turbofish.
+fn infer_let_turbofish(tokens: &[PreTok]) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let n = tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        if tokens[i].is_ident("let") {
+            let mut p = i + 1;
+            if p < n && tokens[p].is_ident("mut") {
+                p += 1;
+            }
+            if p < n
+                && tokens[p].kind == PreTokKind::Ident
+                && p + 3 < n
+                && tokens[p + 1].is_punct(":")
+                && tokens[p + 2].kind == PreTokKind::Ident
+                && tokens[p + 3].is_punct("<")
+            {
+                let ty_name = &tokens[p + 2].text;
+                let lt_pos = p + 3;
+                let mut depth = 1usize;
+                let mut q = lt_pos + 1;
+                while q < n && depth > 0 {
+                    if tokens[q].is_punct("<") {
+                        depth += 1;
+                    } else if tokens[q].is_punct(">") {
+                        depth -= 1;
+                    } else if tokens[q].is_punct(">>") {
+                        depth = depth.saturating_sub(2);
+                    }
+                    if depth > 0 {
+                        q += 1;
+                    }
+                }
+                if depth == 0 && q + 4 < n && tokens[q].is_punct(">") && tokens[q + 1].is_punct("=") {
+                    let rhs_start = q + 2;
+                    if tokens[rhs_start].kind == PreTokKind::Ident
+                        && tokens[rhs_start].text == *ty_name
+                        && tokens[rhs_start + 1].is_punct("::")
+                        && tokens[rhs_start + 2].kind == PreTokKind::Ident
+                    {
+                        for t in &tokens[i..=rhs_start] {
+                            out.push(t.clone());
+                        }
+                        out.push(PreTok::punct("::"));
+                        out.push(PreTok::punct("<"));
+                        for t in &tokens[(lt_pos + 1)..q] {
+                            out.push(t.clone());
+                        }
+                        out.push(PreTok::punct(">"));
+                        i = rhs_start + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), String> {
+    let raw_tokens = lex_pre_tokens(src)?;
+    let mut copy_type_hashes = collect_derived_copy_type_hashes(&raw_tokens);
+    let tokens = strip_attributes(&raw_tokens);
     let tokens = expand_macro_tokens(tokens)?;
+    let expanded_copy = collect_derived_copy_type_hashes(&tokens);
+    for h in expanded_copy {
+        if !copy_type_hashes.contains(&h) {
+            copy_type_hashes.push(h);
+        }
+    }
     let tokens = strip_attributes(&tokens);
     let tokens = flatten_module_tokens(&tokens)?;
     let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);
+    let tokens = infer_let_turbofish(&tokens);
     let (tokens, alias_decls) = hoist_complex_generic_args(&tokens);
     let body = render_tokens(&tokens);
     let mut combined = String::new();
@@ -4378,15 +4679,15 @@ pub fn preprocess_source(src: &str) -> Result<String, String> {
         combined.push('\n');
     }
     combined.push_str(&body);
-    Ok(combined)
+    Ok((combined, copy_type_hashes))
 }
 
 /// Load a multi-file Rust crate from disk (`entry`) and run the full Track 3A preprocessing pipeline,
 /// returning both the final flattened source string and the original `LoadedCrate` file spans.
 pub fn preprocess_crate(entry: &Path) -> Result<PreprocessedCrate, String> {
     let loaded = load_crate_from_file(entry)?;
-    let source = preprocess_source(&loaded.source)?;
-    Ok(PreprocessedCrate { source, loaded })
+    let (source, copy_type_hashes) = preprocess_source_with_meta(&loaded.source)?;
+    Ok(PreprocessedCrate { source, loaded, copy_type_hashes })
 }
 
 // =============================================================================
@@ -5066,5 +5367,43 @@ mod tests {
             !code_only.contains("k--") && !code_only.contains("i--") && !code_only.contains("p--"),
             "AGX violation: backwards-decrementing loop variable found in modules.metal"
         );
+    }
+
+    #[test]
+    fn test_m9_string_prelude_static_copy_hashes_and_let_turbofish() {
+        // 1. Lazy String prelude + `use std::string::String;` + `static` + `let mut v: Vec<i64> = Vec::with_capacity(8);`
+        let src = r#"
+            use std::string::String;
+            mod geo {
+                #[derive(Copy, Clone)]
+                pub struct Pt { pub x: i64, pub y: i64 }
+            }
+            static TAG: &'static str = "hi";
+            fn main() {
+                let s = String::from(TAG);
+                let mut v: Vec<i64> = Vec::with_capacity(8);
+                v.push(s.len() as i64);
+            }
+        "#;
+        let (out, copy_hashes) = preprocess_source_with_meta(src).expect("preprocess M9");
+        assert!(out.contains("pub struct String"), "String prelude should be injected:\n{}", out);
+        assert!(out.contains("pub struct Vec<T>"), "Vec prelude should be injected:\n{}", out);
+        assert!(
+            out.contains("Vec::<i64>::with_capacity"),
+            "let-annotated Vec::with_capacity should infer turbofish:\n{}",
+            out
+        );
+        assert!(out.contains("static TAG"), "static item should be preserved:\n{}", out);
+        assert!(copy_hashes.contains(&fnv1a_32(b"Pt")));
+        assert!(copy_hashes.contains(&fnv1a_32(b"geo__Pt")));
+        assert_lexes_cleanly(&out);
+
+        // 2. No-clobber when user defines own `struct String`
+        let custom = r#"
+            struct String { len: i64 }
+            fn main() -> i64 { let s = String { len: 3 }; s.len }
+        "#;
+        let out_custom = preprocess_source(custom).expect("preprocess custom String");
+        assert!(!out_custom.contains("pub fn push_str"), "user-defined String must not be clobbered:\n{}", out_custom);
     }
 }

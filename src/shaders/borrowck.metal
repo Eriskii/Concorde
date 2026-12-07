@@ -135,6 +135,7 @@ constant uint BCK_HASH_ASSERT    = 0xa5655c7bu;
 constant uint BCK_HASH_ASSERT_EQ = 0xd1be88eeu;
 constant uint BCK_HASH_ASSERT_NE = 0xb5ad13b9u;
 constant uint BCK_HASH_DBG       = 0xc64cb42cu;
+constant uint BCK_HASH_ERIS_WRITE_I64 = 0xe5db0862u;
 
 // --- Shared Flat GPU Structs (exact 1:1 layout with src/borrowck.rs) ---
 
@@ -1361,7 +1362,7 @@ static void bck_scan_expr(
                 call_stack[call_sp].arg_use_mask = 0UL;
                 call_stack[call_sp].arg_move_mask = 0UL;
                 call_stack[call_sp].paren_depth = paren_depth;
-                call_stack[call_sp].is_borrow_macro = 0u;
+                call_stack[call_sp].is_borrow_macro = (fn_hash == BCK_HASH_ERIS_WRITE_I64) ? 1u : 0u;
                 call_stack[call_sp].propagate_ref_target = prop_tgt;
                 call_stack[call_sp].pad0 = 0u;
                 call_sp++;
@@ -1662,12 +1663,18 @@ kernel void bck_register_noncopy_types(
     constant uint&      num_types      BCK_BUF(3),
     constant uint&      table_mask     BCK_BUF(4),
     constant uint&      num_tokens     BCK_BUF(5),
+    device const uint*  exclude_hashes BCK_BUF(6),
+    constant uint&      exclude_mask   BCK_BUF(7),
     uint gid BCK_GID
 ) {
     if (gid >= num_types) return;
     uint kw_tok = type_toks[gid];
     if (kw_tok + 1u < num_tokens && tokens[kw_tok + 1u].kind == TOK_IDENT) {
-        bck_hashset_insert(type_hashes, table_mask, tokens[kw_tok + 1u].data);
+        uint h = tokens[kw_tok + 1u].data;
+        if (exclude_mask != 0u && bck_hashset_contains(exclude_hashes, exclude_mask, h)) {
+            return;
+        }
+        bck_hashset_insert(type_hashes, table_mask, h);
     }
 }
 
@@ -2211,6 +2218,14 @@ static void bck_extract_single_fn(
             continue;
         }
 
+        // --- Labeled loop prefix `'label: loop/while/for` ---
+        if (k == TOK_APOSTROPHE && pos + 2u < limit
+            && tokens[pos + 1u].kind == TOK_IDENT
+            && tokens[pos + 2u].kind == TOK_COLON) {
+            pos += 3u;
+            continue;
+        }
+
         // --- Plain block `{ ... }` ---
         if (k == TOK_LBRACE) {
             uint blk_end = bck_skip_balanced(tokens, pos, limit, TOK_LBRACE, TOK_RBRACE);
@@ -2342,10 +2357,16 @@ static void bck_extract_single_fn(
             continue;
         }
 
-        // --- `for ident in iter { ... }` ---
+        // --- `for [&[mut]] ident in iter { ... }` ---
         if (k == TOK_KW_FOR) {
             uint for_tok = pos;
             pos++;
+            if (pos < limit && tokens[pos].kind == TOK_AMP) {
+                pos++;
+                if (pos < limit && tokens[pos].kind == TOK_KW_MUT) pos++;
+            } else if (pos < limit && tokens[pos].kind == TOK_KW_MUT) {
+                pos++;
+            }
             uint var_hash = 0u;
             if (pos < limit && tokens[pos].kind == TOK_IDENT) {
                 var_hash = tokens[pos].data;
@@ -2429,10 +2450,13 @@ static void bck_extract_single_fn(
             continue;
         }
 
-        // --- `break [expr];` ---
+        // --- `break ['label] [expr];` ---
         if (k == TOK_KW_BREAK) {
             uint brk_tok = pos;
             pos++;
+            if (pos + 1u < limit && tokens[pos].kind == TOK_APOSTROPHE && tokens[pos + 1u].kind == TOK_IDENT) {
+                pos += 2u;
+            }
             uint end_s = bck_find_stmt_end(tokens, pos, limit);
             if (pos < end_s) {
                 uint bpt = bck_chain_pt(facts, ctx, brk_tok);
@@ -2452,9 +2476,12 @@ static void bck_extract_single_fn(
             continue;
         }
 
-        // --- `continue;` ---
+        // --- `continue ['label];` ---
         if (k == TOK_KW_CONTINUE) {
             pos++;
+            if (pos + 1u < limit && tokens[pos].kind == TOK_APOSTROPHE && tokens[pos + 1u].kind == TOK_IDENT) {
+                pos += 2u;
+            }
             uint lidx = bck_find_innermost_loop(ctx);
             if (lidx != BCK_INVALID_U32 && ctx.cur_pt != BCK_NO_PT) {
                 bck_add_edge(facts, ctx.cur_pt, ctx.ctrl[lidx].pt_a);
@@ -2468,6 +2495,25 @@ static void bck_extract_single_fn(
         if (k == TOK_KW_RETURN) {
             uint ret_tok = pos;
             pos++;
+            if (pos + 2u < limit && tokens[pos].kind == TOK_APOSTROPHE
+                && tokens[pos + 1u].kind == TOK_IDENT
+                && tokens[pos + 2u].kind == TOK_COLON) {
+                pos += 3u;
+            }
+            if (pos < limit && tokens[pos].kind == TOK_KW_LOOP) {
+                uint lp_tok = pos;
+                pos++;
+                uint hdr_pt  = bck_chain_pt(facts, ctx, lp_tok);
+                uint exit_pt = bck_alloc_pt(facts, lp_tok);
+                if (pos < limit && tokens[pos].kind == TOK_LBRACE) {
+                    pos++;
+                    ctx.scope_depth++;
+                    bck_push_ctrl(ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, BCK_NO_VAR, 0u, 0u);
+                } else {
+                    ctx.cur_pt = exit_pt;
+                }
+                continue;
+            }
             if (pos < limit && tokens[pos].kind == TOK_KW_IF) {
                 // `return if c { ... } else { ... };`
                 uint if_tok = pos;
@@ -2514,7 +2560,35 @@ static void bck_extract_single_fn(
             uint var_id = BCK_NO_VAR;
             uint var_hash = 0u;
             bool is_wildcard = false;
-            if (pos < limit && tokens[pos].kind == TOK_IDENT) {
+            if (pos < limit && (tokens[pos].kind == TOK_IDENT || bck_is_self_ty(tokens[pos]))
+                && pos + 1u < limit
+                && (tokens[pos + 1u].kind == TOK_LBRACE || tokens[pos + 1u].kind == TOK_LPAREN)) {
+                // Struct / tuple-struct destructuring `let Point { x, y: mut py, .. } = ...` or `let Color(r, g, _) = ...`
+                bool is_braced = (tokens[pos + 1u].kind == TOK_LBRACE);
+                uint close_tok = bck_skip_balanced(
+                    tokens,
+                    pos + 1u,
+                    limit,
+                    is_braced ? TOK_LBRACE : TOK_LPAREN,
+                    is_braced ? TOK_RBRACE : TOK_RPAREN
+                );
+                uint tp = bck_chain_pt(facts, ctx, let_tok);
+                for (uint q = pos + 2u; q < close_tok; q++) {
+                    if (tokens[q].kind == TOK_IDENT) {
+                        // In `{ field: pat }`, skip the field name immediately before `:`
+                        if (is_braced && q + 1u < close_tok && tokens[q + 1u].kind == TOK_COLON) {
+                            continue;
+                        }
+                        uint tv = bck_declare_var(facts, ctx, tokens[q].data);
+                        if (tv < BCK_MAX_VARS && tp != BCK_NO_PT) {
+                            facts.pt_def[tp]    |= (1UL << tv);
+                            facts.pt_reinit[tp] |= (1UL << tv);
+                        }
+                    }
+                }
+                pos = close_tok;
+                is_wildcard = true;
+            } else if (pos < limit && tokens[pos].kind == TOK_IDENT) {
                 var_hash = tokens[pos].data;
                 pos++;
             } else if (pos < limit && tokens[pos].kind == TOK_UNDERSCORE) {
@@ -2545,6 +2619,41 @@ static void bck_extract_single_fn(
 
             if (pos < limit && tokens[pos].kind == TOK_EQ) {
                 pos++;
+                if (pos + 2u < limit && tokens[pos].kind == TOK_APOSTROPHE
+                    && tokens[pos + 1u].kind == TOK_IDENT
+                    && tokens[pos + 2u].kind == TOK_COLON) {
+                    pos += 3u;
+                }
+                if (pos < limit && tokens[pos].kind == TOK_KW_LOOP) {
+                    if (!is_wildcard && var_hash != 0u) {
+                        var_id = bck_declare_var(facts, ctx, var_hash);
+                        if (var_id < BCK_MAX_VARS) {
+                            ulong vbit = 1UL << var_id;
+                            if ((ty_flags & BCK_TY_IS_REF) != 0u) {
+                                facts.var_is_ref_mask |= vbit;
+                                if ((ty_flags & BCK_TY_IS_MUT_REF) != 0u) facts.var_is_mut_ref_mask |= vbit;
+                            } else if ((ty_flags & BCK_TY_IS_MOVE) != 0u) {
+                                facts.var_is_move_mask |= vbit;
+                            }
+                        }
+                    }
+                    uint lp_tok = pos;
+                    pos++;
+                    uint hdr_pt  = bck_chain_pt(facts, ctx, lp_tok);
+                    uint exit_pt = bck_alloc_pt(facts, lp_tok);
+                    if (var_id < BCK_MAX_VARS && hdr_pt != BCK_NO_PT) {
+                        facts.pt_def[hdr_pt]    |= (1UL << var_id);
+                        facts.pt_reinit[hdr_pt] |= (1UL << var_id);
+                    }
+                    if (pos < limit && tokens[pos].kind == TOK_LBRACE) {
+                        pos++;
+                        ctx.scope_depth++;
+                        bck_push_ctrl(ctx, BCK_CTRL_LOOP, hdr_pt, exit_pt, var_id, 0u, 0u);
+                    } else {
+                        ctx.cur_pt = exit_pt;
+                    }
+                    continue;
+                }
                 if (pos < limit && tokens[pos].kind == TOK_KW_IF) {
                     // `let r = if c { &x } else { &y };`
                     if (!is_wildcard && var_hash != 0u) {

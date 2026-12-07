@@ -1668,6 +1668,8 @@ fn cpu_scan_expr(
     }
 
     // Shape C: general expression scan
+    // Only apply Move/Ref type inference when the constructor/call spans the entire RHS expression
+    // (so trailing `.unwrap()`, `.len()`, `.field`, `?`, etc. do not inherit the receiver's type).
     if is_let_init && (target_var as usize) < BCK_MAX_VARS && !has_top_binop {
         let t0 = tokens[s];
         if t0.kind == TOK_IDENT || cpu_is_self_ty(t0) {
@@ -1676,22 +1678,46 @@ fn cpu_scan_expr(
                 after_t0 = cpu_skip_angles(tokens, after_t0 + 1, e);
             }
             if after_t0 < e && tokens[after_t0].kind == TOK_LBRACE {
-                if cpu_is_self_ty(t0) || !cpu_hashset_contains(cp_hashes, cp_mask, t0.data) {
+                let end_lit = cpu_skip_balanced(tokens, after_t0, e, TOK_LBRACE, TOK_RBRACE);
+                if end_lit == e && (cpu_is_self_ty(t0) || !cpu_hashset_contains(cp_hashes, cp_mask, t0.data)) {
                     facts.var_is_move_mask |= 1u64 << target_var;
                 }
             } else if s + 1 < e && tokens[s + 1].kind == TOK_COLON_COLON {
-                if cpu_is_self_ty(t0) || cpu_is_noncopy_type_hash(t0.data, nc_hashes, nc_mask) {
+                let mut q = s + 1;
+                for _ in 0..8 {
+                    if q < e && tokens[q].kind == TOK_COLON_COLON {
+                        q += 1;
+                        if q < e && tokens[q].kind == TOK_LT {
+                            q = cpu_skip_angles(tokens, q, e);
+                        } else if q < e && tokens[q].kind == TOK_IDENT {
+                            q += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if q < e && tokens[q].kind == TOK_LPAREN {
+                    q = cpu_skip_balanced(tokens, q, e, TOK_LPAREN, TOK_RPAREN);
+                } else if q < e && tokens[q].kind == TOK_LBRACE {
+                    q = cpu_skip_balanced(tokens, q, e, TOK_LBRACE, TOK_RBRACE);
+                }
+                if q == e && (cpu_is_self_ty(t0) || cpu_is_noncopy_type_hash(t0.data, nc_hashes, nc_mask)) {
                     facts.var_is_move_mask |= 1u64 << target_var;
                 }
             } else if t0.kind == TOK_IDENT && t0.data == BCK_HASH_VEC_MAC && s + 1 < e && tokens[s + 1].kind == TOK_BANG
             {
                 facts.var_is_move_mask |= 1u64 << target_var;
             } else if t0.kind == TOK_IDENT && s + 1 < e && tokens[s + 1].kind == TOK_LPAREN {
-                let rk = cpu_hashmap_lookup(fn_ret_hashes, fn_ret_kinds, fn_ret_mask, t0.data);
-                if rk == BCK_FNRET_MOVE {
-                    facts.var_is_move_mask |= 1u64 << target_var;
-                } else if rk == BCK_FNRET_REF {
-                    facts.var_is_ref_mask |= 1u64 << target_var;
+                let end_call = cpu_skip_balanced(tokens, s + 1, e, TOK_LPAREN, TOK_RPAREN);
+                if end_call == e {
+                    let rk = cpu_hashmap_lookup(fn_ret_hashes, fn_ret_kinds, fn_ret_mask, t0.data);
+                    if rk == BCK_FNRET_MOVE {
+                        facts.var_is_move_mask |= 1u64 << target_var;
+                    } else if rk == BCK_FNRET_REF {
+                        facts.var_is_ref_mask |= 1u64 << target_var;
+                    }
                 }
             }
         }

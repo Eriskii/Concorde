@@ -1,0 +1,920 @@
+//! End-to-end Real-Rust Hillclimb Gauntlet (100% sandboxed!).
+//!
+//! Compiles our VERBATIM `src/shaders/common.metal` + `src/shaders/frontend.metal` into a native
+//! C++17 host shim (`libfe_shader_emu.dylib`) and runs real-world Rust programs through the FULL
+//! 7-stage ErisRustCompiler pipeline:
+//!   1. `modules::preprocess_crate` (multi-file crates, `mod`/`use`, macros, prelude)
+//!   2. `lexer_fast::cpu_reference_lex` (bit-for-bit mirror of `lexer.metal`)
+//!   3. `generics::cpu_reference_monomorphize` (bit-for-bit mirror of `generics.metal`)
+//!   4. `borrowck::check_tokens_cpu_reference` (bit-for-bit mirror of `borrowck.metal`)
+//!   5. **VERBATIM `src/shaders/frontend.metal`** (all 15 kernels + `extract_string_rodata` + `synthesize_trait_fns`)
+//!   6. `Arm64Backend::compile_cpu_reference` (bit-for-bit mirror of `arm64.metal`)
+//!   7. `macho::emit_macho_executable` (zero-linker ad-hoc SHA-256 signed macOS ARM64 Mach-O binary!)
+//!
+//! Then executes the program FOUR WAYS and asserts 100% bit-for-bit identical stdout & exit code:
+//!   - Official `rustc`
+//!   - `ErisRustCompiler` VM (`vm::execute_with_io`)
+//!   - `ErisRustCompiler` Native ARM64 `MAP_JIT` (`Arm64Jit::call_with_io`)
+//!   - `ErisRustCompiler` Standalone Zero-Linker Mach-O Executable (spawned OS process!)
+
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_void};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use erisrustcompiler::arm64::Arm64Backend;
+use erisrustcompiler::borrowck;
+use erisrustcompiler::bytecode::{ERR_NONE, FnCompileResult, TOK_LBRACE, TOK_RBRACE, Token, error_name};
+use erisrustcompiler::compiler::{CompileTimings, CompiledFn, CompiledProgram};
+use erisrustcompiler::frontend::{extract_string_rodata, synthesize_trait_fns};
+use erisrustcompiler::generics;
+use erisrustcompiler::ir::{
+    ConstDef, EnumDef, FE_MAX_ENUM_VARIANTS, FE_MAX_FN_PARAMS, FE_MAX_STRUCT_FIELDS, FN_FLAG_HAS_SRET, FeFnHeader,
+    FeParams, FieldDef, ImplHeader, MethodInfo, StructDef, TraitDef, TypeDesc, VariantDef,
+};
+use erisrustcompiler::{lexer_fast, macho, modules, vm};
+
+// =============================================================================
+// Verbatim C++17 Host Shim for `src/shaders/common.metal` + `frontend.metal`
+// =============================================================================
+
+const SHIM_CPP_PREFIX: &str = r#"
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <algorithm>
+#include <vector>
+
+using uint = uint32_t;
+using uchar = uint8_t;
+using ulong = uint64_t;
+using atomic_uint = std::atomic<uint32_t>;
+
+#define memory_order_relaxed std::memory_order_relaxed
+#define device
+#define thread
+#define constant const
+#define kernel
+#define __METAL_EMU__ 1
+
+template<typename T, typename U>
+inline T as_type(U x) {
+    static_assert(sizeof(T) == sizeof(U), "as_type size mismatch");
+    T r;
+    std::memcpy(&r, &x, sizeof(T));
+    return r;
+}
+
+inline bool atomic_compare_exchange_weak_explicit(
+    atomic_uint* obj, uint* expected, uint desired,
+    std::memory_order succ, std::memory_order fail
+) {
+    return obj->compare_exchange_weak(*expected, desired, succ, fail);
+}
+
+using std::min;
+using std::max;
+"#;
+
+const SHIM_CPP_EXPORTS: &str = r#"
+extern "C" {
+
+void shim_fe_stage_a0(
+    const Token* tokens, uint num_tokens,
+    uint* brace_depth,
+    uint* struct_flags, uint* enum_flags, uint* const_flags,
+    uint* impl_flags, uint* fn_flags, uint* trait_flags
+) {
+    std::vector<uint> deltas(num_tokens, 0u);
+    for (uint i = 0; i < num_tokens; i++) fe_brace_depth_deltas(tokens, deltas.data(), num_tokens, i);
+    uint acc = 0;
+    for (uint i = 0; i < num_tokens; i++) { brace_depth[i] = acc; acc += deltas[i]; }
+    for (uint i = 0; i < num_tokens; i++) {
+        fe_mark_items(tokens, brace_depth, struct_flags, enum_flags, const_flags, impl_flags, fn_flags, trait_flags, num_tokens, i);
+    }
+}
+
+void shim_fe_stage_a123(
+    const Token* tokens, const uint* tok_hi32, const uint* brace_depth,
+    const uint* struct_starts, const uint* enum_starts, const uint* const_starts,
+    const uint* impl_starts, const uint* trait_starts,
+    StructDef* structs, FieldDef* fields,
+    uint* struct_sym_h, uint* struct_sym_id,
+    EnumDef* enums, VariantDef* variants,
+    uint* enum_sym_h, uint* enum_sym_id,
+    uint* var_sym_h, uint* var_sym_id,
+    ConstDef* consts, uint* const_sym_h, uint* const_sym_id,
+    TraitDef* traits, uint* trait_sym_h, uint* trait_sym_id,
+    ImplHeader* impls,
+    const FeParams* params
+) {
+    const FeParams& P = *params;
+    for (uint i = 0; i < P.num_structs; i++)
+        fe_register_structs(tokens, brace_depth, struct_starts, structs, (atomic_uint*)struct_sym_h, struct_sym_id, P, i);
+    for (uint i = 0; i < P.num_enums; i++)
+        fe_register_enums(tokens, brace_depth, enum_starts, enums, (atomic_uint*)enum_sym_h, enum_sym_id, P, i);
+    for (uint i = 0; i < P.num_traits; i++)
+        fe_register_traits(tokens, brace_depth, trait_starts, traits, (atomic_uint*)trait_sym_h, trait_sym_id, P, i);
+    for (uint i = 0; i < P.num_consts; i++)
+        fe_extract_consts(tokens, tok_hi32, const_starts, consts, (atomic_uint*)const_sym_h, const_sym_id, P, i);
+    for (uint i = 0; i < P.num_structs; i++)
+        fe_extract_structs(tokens, structs, fields, struct_sym_h, struct_sym_id, enum_sym_h, enum_sym_id, consts, const_sym_h, const_sym_id, P, i);
+    for (uint i = 0; i < P.num_enums; i++)
+        fe_extract_enums(tokens, enums, variants, struct_sym_h, struct_sym_id, enum_sym_h, enum_sym_id, (atomic_uint*)var_sym_h, var_sym_id, consts, const_sym_h, const_sym_id, P, i);
+    for (uint i = 0; i < P.num_impls; i++)
+        fe_extract_impls(tokens, brace_depth, impl_starts, impls, struct_sym_h, struct_sym_id, enum_sym_h, enum_sym_id, trait_sym_h, trait_sym_id, P, i);
+    uint lt = max(P.num_structs, P.num_enums);
+    for (uint pass = 0; pass < 4; pass++)
+        for (uint i = 0; i < lt; i++)
+            fe_finalize_layouts(structs, fields, enums, variants, P, i);
+}
+
+void shim_fe_stage_a4_fns(
+    const Token* tokens, const uint* brace_depth,
+    const uint* fn_starts, const ImplHeader* impls,
+    const StructDef* structs, const EnumDef* enums,
+    const uint* struct_sym_h, const uint* struct_sym_id,
+    const uint* enum_sym_h, const uint* enum_sym_id,
+    const ConstDef* consts, const uint* const_sym_h, const uint* const_sym_id,
+    FeFnHeader* fn_headers, TypeDesc* fn_param_tys, MethodInfo* methods,
+    uint* scratch_caps, uint* fn_sym_h, uint* fn_sym_id,
+    const uint* forced_impls, const FeParams* params
+) {
+    const FeParams& P = *params;
+    for (uint i = 0; i < P.num_fns; i++) {
+        fe_extract_fns(
+            tokens, brace_depth, fn_starts, impls, structs, enums,
+            struct_sym_h, struct_sym_id, enum_sym_h, enum_sym_id,
+            consts, const_sym_h, const_sym_id,
+            fn_headers, fn_param_tys, methods, scratch_caps,
+            (atomic_uint*)fn_sym_h, fn_sym_id, forced_impls, P, i
+        );
+    }
+}
+
+void shim_fe_stage_bc(
+    const Token* tokens, const uint* tok_hi32,
+    const FeFnHeader* fn_headers, const TypeDesc* fn_param_tys,
+    const uint* scratch_offsets,
+    const uint* fn_sym_h, const uint* fn_sym_id,
+    const StructDef* structs, const FieldDef* fields,
+    const uint* struct_sym_h, const uint* struct_sym_id,
+    const EnumDef* enums, const VariantDef* variants,
+    const uint* enum_sym_h, const uint* enum_sym_id,
+    const uint* var_sym_h, const uint* var_sym_id,
+    const ConstDef* consts, const uint* const_sym_h, const uint* const_sym_id,
+    const ImplHeader* impls,
+    ulong* scratch_code, FnCompileResult* results,
+    const uint* tok_rodata_off, const uint* tok_rodata_len,
+    const FeParams* params
+) {
+    const FeParams& P = *params;
+    for (uint i = 0; i < P.num_fns; i++) {
+        fe_compile_functions(
+            tokens, tok_hi32, fn_headers, fn_param_tys, scratch_offsets,
+            fn_sym_h, fn_sym_id, structs, fields, struct_sym_h, struct_sym_id,
+            enums, variants, enum_sym_h, enum_sym_id, var_sym_h, var_sym_id,
+            consts, const_sym_h, const_sym_id, impls,
+            scratch_code, results, tok_rodata_off, tok_rodata_len, P, i
+        );
+    }
+}
+
+void shim_fe_pack(
+    const uint* fn_code_offsets, const uint* scratch_offsets,
+    const ulong* scratch_code, ulong* final_code,
+    uint num_fns, uint total_insns
+) {
+    for (uint i = 0; i < total_insns; i++) {
+        fe_pack_and_relocate(fn_code_offsets, scratch_offsets, scratch_code, final_code, num_fns, total_insns, i);
+    }
+}
+
+} // extern "C"
+"#;
+
+type FnStageA0 =
+    unsafe extern "C" fn(*const Token, u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32);
+type FnStageA123 = unsafe extern "C" fn(
+    *const Token,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    *mut StructDef,
+    *mut FieldDef,
+    *mut u32,
+    *mut u32,
+    *mut EnumDef,
+    *mut VariantDef,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+    *mut ConstDef,
+    *mut u32,
+    *mut u32,
+    *mut TraitDef,
+    *mut u32,
+    *mut u32,
+    *mut ImplHeader,
+    *const FeParams,
+);
+type FnStageA4 = unsafe extern "C" fn(
+    *const Token,
+    *const u32,
+    *const u32,
+    *const ImplHeader,
+    *const StructDef,
+    *const EnumDef,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const ConstDef,
+    *const u32,
+    *const u32,
+    *mut FeFnHeader,
+    *mut TypeDesc,
+    *mut MethodInfo,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+    *const u32,
+    *const FeParams,
+);
+type FnStageBC = unsafe extern "C" fn(
+    *const Token,
+    *const u32,
+    *const FeFnHeader,
+    *const TypeDesc,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const StructDef,
+    *const FieldDef,
+    *const u32,
+    *const u32,
+    *const EnumDef,
+    *const VariantDef,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const ConstDef,
+    *const u32,
+    *const u32,
+    *const ImplHeader,
+    *mut u64,
+    *mut FnCompileResult,
+    *const u32,
+    *const u32,
+    *const FeParams,
+);
+type FnPack = unsafe extern "C" fn(*const u32, *const u32, *const u64, *mut u64, u32, u32);
+
+struct FeShaderLib {
+    _handle: *mut c_void,
+    a0: FnStageA0,
+    a123: FnStageA123,
+    a4: FnStageA4,
+    bc: FnStageBC,
+    pack: FnPack,
+}
+
+unsafe impl Send for FeShaderLib {}
+unsafe impl Sync for FeShaderLib {}
+
+fn strip_metal_attrs(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 22 <= bytes.len() && &bytes[i..i + 22] == b"#include <metal_stdlib" {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 21 <= bytes.len() && &bytes[i..i + 21] == b"using namespace metal" {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 2 <= bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b']' && bytes[j + 1] == b']') {
+                j += 1;
+            }
+            if j + 1 < bytes.len() {
+                i = j + 2;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn load_fe_shader_lib() -> &'static FeShaderLib {
+    static LIB: OnceLock<FeShaderLib> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let common_path = root.join("src/shaders/common.metal");
+        let fe_path = root.join("src/shaders/frontend.metal");
+        let out_dir = root.join("target/debug/gauntlet_cache");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let cpp_path = out_dir.join("fe_shader_emu.cpp");
+        let dylib_path = out_dir.join("libfe_shader_emu.dylib");
+
+        let common_src = strip_metal_attrs(&fs::read_to_string(&common_path).unwrap());
+        let fe_src = strip_metal_attrs(&fs::read_to_string(&fe_path).unwrap());
+
+        let mut full_cpp = String::with_capacity(common_src.len() + fe_src.len() + 8192);
+        full_cpp.push_str(SHIM_CPP_PREFIX);
+        full_cpp.push_str(&common_src);
+        full_cpp.push('\n');
+        full_cpp.push_str(&fe_src);
+        full_cpp.push('\n');
+        full_cpp.push_str(SHIM_CPP_EXPORTS);
+
+        let need_rebuild = match fs::read_to_string(&cpp_path) {
+            Ok(prev) => prev != full_cpp || !dylib_path.exists(),
+            Err(_) => true,
+        };
+        if need_rebuild {
+            fs::write(&cpp_path, &full_cpp).unwrap();
+            let _ = fs::remove_file(&dylib_path);
+            let res = Command::new("clang++")
+                .args([
+                    "-std=c++17",
+                    "-O2",
+                    "-shared",
+                    "-fPIC",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-function",
+                    "-Wno-unused-parameter",
+                ])
+                .arg(&cpp_path)
+                .arg("-o")
+                .arg(&dylib_path)
+                .output()
+                .expect("failed to invoke clang++");
+            assert!(
+                res.status.success(),
+                "clang++ failed compiling verbatim frontend.metal:\n{}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+
+        let c_path = CString::new(dylib_path.to_str().unwrap()).unwrap();
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW) };
+        assert!(!handle.is_null(), "dlopen failed: {:?}", unsafe { CStr::from_ptr(libc::dlerror()) });
+
+        unsafe fn sym<T>(h: *mut c_void, name: &str) -> T {
+            let cs = CString::new(name).unwrap();
+            let p = unsafe { libc::dlsym(h, cs.as_ptr()) };
+            assert!(!p.is_null(), "missing symbol {}", name);
+            unsafe { std::mem::transmute_copy(&p) }
+        }
+
+        unsafe {
+            FeShaderLib {
+                _handle: handle,
+                a0: sym(handle, "shim_fe_stage_a0"),
+                a123: sym(handle, "shim_fe_stage_a123"),
+                a4: sym(handle, "shim_fe_stage_a4_fns"),
+                bc: sym(handle, "shim_fe_stage_bc"),
+                pack: sym(handle, "shim_fe_pack"),
+            }
+        }
+    })
+}
+
+fn scatter_flags(flags: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (i, &f) in flags.iter().enumerate() {
+        if f != 0 {
+            out.push(i as u32);
+        }
+    }
+    out
+}
+
+fn exclusive_scan(vals: &[u32]) -> (Vec<u32>, u32) {
+    let mut out = Vec::with_capacity(vals.len());
+    let mut acc = 0u32;
+    for &v in vals {
+        out.push(acc);
+        acc = acc.wrapping_add(v);
+    }
+    (out, acc)
+}
+
+fn slice_str(src: &[u8], off: u32, len: u32) -> String {
+    let s = (off as usize).min(src.len());
+    let e = (s + len as usize).min(src.len());
+    String::from_utf8_lossy(&src[s..e]).into_owned()
+}
+
+/// Compile a Rust file/crate through ALL 7 ErisRustCompiler stages using our verbatim `frontend.metal`!
+fn compile_full_verbatim_pipeline(entry_rs: &Path, run_borrowck: bool) -> Result<CompiledProgram, String> {
+    // 1. Multi-file crate loader + macros + module flattening + prelude
+    let pre = modules::preprocess_crate(entry_rs)?;
+    let src = pre.source.as_bytes();
+
+    // 2. Lex (1:1 reference of lexer.metal)
+    let raw_toks = lexer_fast::cpu_reference_lex(src);
+    let mut tokens: Vec<Token> = Vec::with_capacity(raw_toks.len());
+    let mut tok_hi32: Vec<u32> = Vec::with_capacity(raw_toks.len());
+    for (kind, offset, len, data, hi) in raw_toks {
+        tokens.push(Token { kind, offset, len, data });
+        tok_hi32.push(hi);
+    }
+
+    // 3. Brace depth + Monomorphization (1:1 reference of generics.metal)
+    let mut bd = vec![0u32; tokens.len()];
+    let mut acc = 0u32;
+    for (i, t) in tokens.iter().enumerate() {
+        bd[i] = acc;
+        if t.kind == TOK_LBRACE {
+            acc = acc.wrapping_add(1);
+        } else if t.kind == TOK_RBRACE {
+            acc = acc.wrapping_sub(1);
+        }
+    }
+
+    let mono = generics::cpu_reference_monomorphize(src, &tokens, &tok_hi32, &bd)?;
+    let tokens = mono.tokens;
+    let tok_hi32 = mono.tok_hi32;
+    let mangled_names = mono.mangled_names;
+
+    // 4. Polonius Borrow Checker (1:1 reference of borrowck.metal)
+    let mut mono_bd = vec![0u32; tokens.len()];
+    let mut macc = 0u32;
+    for (i, t) in tokens.iter().enumerate() {
+        mono_bd[i] = macc;
+        if t.kind == TOK_LBRACE {
+            macc = macc.wrapping_add(1);
+        } else if t.kind == TOK_RBRACE {
+            macc = macc.wrapping_sub(1);
+        }
+    }
+    if run_borrowck {
+        let bck_errs = borrowck::check_tokens_cpu_reference(src, &tokens, &mono_bd);
+        if !bck_errs.is_empty() {
+            return Err(format!(
+                "Borrow checker rejected valid Rust:\n{}\n--- Preprocessed source ---\n{}",
+                bck_errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"),
+                pre.source
+            ));
+        }
+    }
+
+    // 5. VERBATIM `src/shaders/frontend.metal`
+    let lib = load_fe_shader_lib();
+    let num_tokens = tokens.len();
+    let mut brace_depth = vec![0u32; num_tokens.max(1)];
+    let mut struct_flags = vec![0u32; num_tokens.max(1)];
+    let mut enum_flags = vec![0u32; num_tokens.max(1)];
+    let mut const_flags = vec![0u32; num_tokens.max(1)];
+    let mut impl_flags = vec![0u32; num_tokens.max(1)];
+    let mut fn_flags = vec![0u32; num_tokens.max(1)];
+    let mut trait_flags = vec![0u32; num_tokens.max(1)];
+
+    unsafe {
+        (lib.a0)(
+            tokens.as_ptr(),
+            num_tokens as u32,
+            brace_depth.as_mut_ptr(),
+            struct_flags.as_mut_ptr(),
+            enum_flags.as_mut_ptr(),
+            const_flags.as_mut_ptr(),
+            impl_flags.as_mut_ptr(),
+            fn_flags.as_mut_ptr(),
+            trait_flags.as_mut_ptr(),
+        );
+    }
+
+    let struct_starts = scatter_flags(&struct_flags[..num_tokens]);
+    let enum_starts = scatter_flags(&enum_flags[..num_tokens]);
+    let const_starts = scatter_flags(&const_flags[..num_tokens]);
+    let impl_starts = scatter_flags(&impl_flags[..num_tokens]);
+    let trait_starts = scatter_flags(&trait_flags[..num_tokens]);
+    let raw_fn_starts = scatter_flags(&fn_flags[..num_tokens]);
+
+    let num_structs = struct_starts.len();
+    let num_enums = enum_starts.len();
+    let num_consts = const_starts.len();
+    let num_impls = impl_starts.len();
+    let num_traits = trait_starts.len();
+
+    let (rodata, rodata_maps) = extract_string_rodata(src, &tokens);
+    let has_rodata = u32::from(rodata_maps.is_some());
+    let (tok_rodata_off, tok_rodata_len) = rodata_maps.unwrap_or_else(|| (vec![0u32], vec![0u32]));
+
+    let struct_sym_cap = (num_structs * 4).next_power_of_two().max(64);
+    let enum_sym_cap = (num_enums * 4).next_power_of_two().max(64);
+    let var_sym_cap = (num_enums * FE_MAX_ENUM_VARIANTS * 4).next_power_of_two().max(64);
+    let const_sym_cap = (num_consts * 4).next_power_of_two().max(64);
+    let trait_sym_cap = (num_traits * 4).next_power_of_two().max(64);
+
+    let mut params = FeParams {
+        num_tokens: num_tokens as u32,
+        num_structs: num_structs as u32,
+        num_enums: num_enums as u32,
+        num_consts: num_consts as u32,
+        num_impls: num_impls as u32,
+        num_fns: raw_fn_starts.len() as u32,
+        fn_sym_mask: 63,
+        struct_sym_mask: (struct_sym_cap - 1) as u32,
+        enum_sym_mask: (enum_sym_cap - 1) as u32,
+        variant_sym_mask: (var_sym_cap - 1) as u32,
+        const_sym_mask: (const_sym_cap - 1) as u32,
+        num_traits: num_traits as u32,
+        trait_sym_mask: (trait_sym_cap - 1) as u32,
+        has_rodata,
+        pad0: 0,
+        pad1: 0,
+    };
+
+    let mut structs = vec![StructDef::default(); num_structs.max(1)];
+    let mut fields = vec![FieldDef::default(); (num_structs * FE_MAX_STRUCT_FIELDS).max(1)];
+    let mut struct_sym_h = vec![0u32; struct_sym_cap];
+    let mut struct_sym_id = vec![0u32; struct_sym_cap];
+    let mut enums = vec![EnumDef::default(); num_enums.max(1)];
+    let mut variants = vec![VariantDef::default(); (num_enums * FE_MAX_ENUM_VARIANTS).max(1)];
+    let mut enum_sym_h = vec![0u32; enum_sym_cap];
+    let mut enum_sym_id = vec![0u32; enum_sym_cap];
+    let mut var_sym_h = vec![0u32; var_sym_cap];
+    let mut var_sym_id = vec![0u32; var_sym_cap];
+    let mut consts = vec![ConstDef::default(); num_consts.max(1)];
+    let mut const_sym_h = vec![0u32; const_sym_cap];
+    let mut const_sym_id = vec![0u32; const_sym_cap];
+    let mut traits = vec![TraitDef::default(); num_traits.max(1)];
+    let mut trait_sym_h = vec![0u32; trait_sym_cap];
+    let mut trait_sym_id = vec![0u32; trait_sym_cap];
+    let mut impls = vec![ImplHeader::default(); num_impls.max(1)];
+
+    let s_pad = if struct_starts.is_empty() { vec![0u32] } else { struct_starts };
+    let e_pad = if enum_starts.is_empty() { vec![0u32] } else { enum_starts };
+    let c_pad = if const_starts.is_empty() { vec![0u32] } else { const_starts };
+    let i_pad = if impl_starts.is_empty() { vec![0u32] } else { impl_starts };
+    let t_pad = if trait_starts.is_empty() { vec![0u32] } else { trait_starts };
+
+    unsafe {
+        (lib.a123)(
+            tokens.as_ptr(),
+            tok_hi32.as_ptr(),
+            brace_depth.as_ptr(),
+            s_pad.as_ptr(),
+            e_pad.as_ptr(),
+            c_pad.as_ptr(),
+            i_pad.as_ptr(),
+            t_pad.as_ptr(),
+            structs.as_mut_ptr(),
+            fields.as_mut_ptr(),
+            struct_sym_h.as_mut_ptr(),
+            struct_sym_id.as_mut_ptr(),
+            enums.as_mut_ptr(),
+            variants.as_mut_ptr(),
+            enum_sym_h.as_mut_ptr(),
+            enum_sym_id.as_mut_ptr(),
+            var_sym_h.as_mut_ptr(),
+            var_sym_id.as_mut_ptr(),
+            consts.as_mut_ptr(),
+            const_sym_h.as_mut_ptr(),
+            const_sym_id.as_mut_ptr(),
+            traits.as_mut_ptr(),
+            trait_sym_h.as_mut_ptr(),
+            trait_sym_id.as_mut_ptr(),
+            impls.as_mut_ptr(),
+            &params,
+        );
+    }
+
+    let (final_fn_starts, final_forced_impls) = if num_traits > 0 {
+        synthesize_trait_fns(
+            &tokens,
+            &brace_depth[..num_tokens],
+            &raw_fn_starts,
+            &traits[..num_traits],
+            &impls[..num_impls],
+        )
+    } else {
+        (raw_fn_starts, vec![u32::MAX; 1])
+    };
+
+    let num_fns = final_fn_starts.len();
+    let fn_sym_cap = (num_fns * 4).next_power_of_two().max(64);
+    params.num_fns = num_fns as u32;
+    params.fn_sym_mask = (fn_sym_cap - 1) as u32;
+
+    let mut fn_headers = vec![FeFnHeader::default(); num_fns.max(1)];
+    let mut fn_param_tys = vec![TypeDesc::default(); (num_fns * FE_MAX_FN_PARAMS).max(1)];
+    let mut methods = vec![MethodInfo::default(); num_fns.max(1)];
+    let mut scratch_caps = vec![0u32; num_fns.max(1)];
+    let mut fn_sym_h = vec![0u32; fn_sym_cap];
+    let mut fn_sym_id = vec![0u32; fn_sym_cap];
+
+    let f_pad = if final_fn_starts.is_empty() { vec![0u32] } else { final_fn_starts };
+    let fi_pad = if final_forced_impls.is_empty() { vec![u32::MAX] } else { final_forced_impls };
+
+    unsafe {
+        (lib.a4)(
+            tokens.as_ptr(),
+            brace_depth.as_ptr(),
+            f_pad.as_ptr(),
+            impls.as_ptr(),
+            structs.as_ptr(),
+            enums.as_ptr(),
+            struct_sym_h.as_ptr(),
+            struct_sym_id.as_ptr(),
+            enum_sym_h.as_ptr(),
+            enum_sym_id.as_ptr(),
+            consts.as_ptr(),
+            const_sym_h.as_ptr(),
+            const_sym_id.as_ptr(),
+            fn_headers.as_mut_ptr(),
+            fn_param_tys.as_mut_ptr(),
+            methods.as_mut_ptr(),
+            scratch_caps.as_mut_ptr(),
+            fn_sym_h.as_mut_ptr(),
+            fn_sym_id.as_mut_ptr(),
+            fi_pad.as_ptr(),
+            &params,
+        );
+    }
+
+    // Check Stage A errors
+    for s in &structs[..num_structs] {
+        if s.error_code != ERR_NONE {
+            return Err(format!("struct error {} ({})", s.error_code, error_name(s.error_code)));
+        }
+    }
+    for e in &enums[..num_enums] {
+        if e.error_code != ERR_NONE {
+            return Err(format!("enum error {} ({})", e.error_code, error_name(e.error_code)));
+        }
+    }
+    for c in &consts[..num_consts] {
+        if c.error_code != ERR_NONE {
+            return Err(format!("const error {} ({})", c.error_code, error_name(c.error_code)));
+        }
+    }
+    for ih in &impls[..num_impls] {
+        if ih.error_code != ERR_NONE {
+            return Err(format!("impl error {} ({})", ih.error_code, error_name(ih.error_code)));
+        }
+    }
+
+    let (scratch_offsets, total_scratch) = exclusive_scan(&scratch_caps[..num_fns]);
+    let mut scratch_code = vec![0u64; (total_scratch as usize).max(1)];
+    let mut results = vec![FnCompileResult::default(); num_fns.max(1)];
+
+    unsafe {
+        (lib.bc)(
+            tokens.as_ptr(),
+            tok_hi32.as_ptr(),
+            fn_headers.as_ptr(),
+            fn_param_tys.as_ptr(),
+            scratch_offsets.as_ptr(),
+            fn_sym_h.as_ptr(),
+            fn_sym_id.as_ptr(),
+            structs.as_ptr(),
+            fields.as_ptr(),
+            struct_sym_h.as_ptr(),
+            struct_sym_id.as_ptr(),
+            enums.as_ptr(),
+            variants.as_ptr(),
+            enum_sym_h.as_ptr(),
+            enum_sym_id.as_ptr(),
+            var_sym_h.as_ptr(),
+            var_sym_id.as_ptr(),
+            consts.as_ptr(),
+            const_sym_h.as_ptr(),
+            const_sym_id.as_ptr(),
+            impls.as_ptr(),
+            scratch_code.as_mut_ptr(),
+            results.as_mut_ptr(),
+            tok_rodata_off.as_ptr(),
+            tok_rodata_len.as_ptr(),
+            &params,
+        );
+    }
+
+    for (fid, r) in results[..num_fns].iter().enumerate() {
+        if r.error_code != ERR_NONE {
+            let hdr = fn_headers[fid];
+            let nt = tokens[hdr.name_tok as usize];
+            let fn_name = mangled_names.get(&nt.data).cloned().unwrap_or_else(|| slice_str(src, nt.offset, nt.len));
+            let err_tok_str = if (r.error_tok as usize) < tokens.len() {
+                let et = tokens[r.error_tok as usize];
+                format!("tok#{} {:?} (kind={})", r.error_tok, slice_str(src, et.offset, et.len), et.kind)
+            } else {
+                format!("tok#{}", r.error_tok)
+            };
+            return Err(format!(
+                "frontend.metal compile error in `fn {}`: {} (code {}) at {}\n--- Preprocessed source ---\n{}",
+                fn_name,
+                error_name(r.error_code),
+                r.error_code,
+                err_tok_str,
+                pre.source
+            ));
+        }
+    }
+
+    let code_lens: Vec<u32> = results[..num_fns].iter().map(|r| r.code_len).collect();
+    let (fn_code_offsets, total_insns) = exclusive_scan(&code_lens);
+    let mut final_code = vec![0u64; total_insns as usize];
+
+    if total_insns > 0 {
+        unsafe {
+            (lib.pack)(
+                fn_code_offsets.as_ptr(),
+                scratch_offsets.as_ptr(),
+                scratch_code.as_ptr(),
+                final_code.as_mut_ptr(),
+                num_fns as u32,
+                total_insns,
+            );
+        }
+    }
+
+    let mut functions = Vec::with_capacity(num_fns);
+    let mut fn_by_name = HashMap::with_capacity(num_fns);
+    for fid in 0..num_fns {
+        let hdr = fn_headers[fid];
+        let nt = tokens[hdr.name_tok as usize];
+        let raw_name = mangled_names.get(&nt.data).cloned().unwrap_or_else(|| slice_str(src, nt.offset, nt.len));
+        let full_name = if hdr.impl_id != u32::MAX && (hdr.impl_id as usize) < num_impls {
+            let ih = impls[hdr.impl_id as usize];
+            let tt = tokens[ih.target_name_tok as usize];
+            let tname = mangled_names.get(&tt.data).cloned().unwrap_or_else(|| slice_str(src, tt.offset, tt.len));
+            format!("{}::{}", tname, raw_name)
+        } else {
+            raw_name
+        };
+        let abi_params = hdr.param_count + u32::from((hdr.flags & FN_FLAG_HAS_SRET) != 0);
+        fn_by_name.insert(full_name.clone(), functions.len());
+        functions.push(CompiledFn {
+            name: full_name,
+            fn_id: fid as u32,
+            pc: fn_code_offsets[fid],
+            code_len: results[fid].code_len,
+            param_count: abi_params,
+            max_regs: results[fid].max_regs.max(abi_params),
+        });
+    }
+
+    Ok(CompiledProgram {
+        code: final_code,
+        rodata,
+        functions,
+        fn_by_name,
+        timings: CompileTimings {
+            upload_ms: 0.0,
+            lex_gpu_ms: 0.0,
+            lex_wall_ms: 0.0,
+            index_gpu_ms: 0.0,
+            index_wall_ms: 0.0,
+            codegen_gpu_ms: 0.0,
+            codegen_wall_ms: 0.0,
+            pack_gpu_ms: 0.0,
+            pack_wall_ms: 0.0,
+            total_gpu_ms: 0.0,
+            total_wall_ms: 0.0,
+            src_bytes: src.len(),
+            num_tokens,
+            num_fns,
+            total_insns: total_insns as usize,
+        },
+    })
+}
+
+/// Compile with official `rustc`, execute, and compare bit-for-bit against ErisRustCompiler's
+/// VM, Native ARM64 `MAP_JIT`, AND Standalone Zero-Linker Mach-O Executable!
+fn verify_example_against_rustc(rel_path: &str, bin_name: &str) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src_path = root.join(rel_path);
+    let out_dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Official `rustc` reference build & run
+    let rustc_bin = out_dir.join(format!("{}_rustc", bin_name));
+    let _ = fs::remove_file(&rustc_bin);
+    let rustc_compile = Command::new("/opt/homebrew/opt/rustup/bin/rustc")
+        .args(["-A", "warnings", "--edition", "2024"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&rustc_bin)
+        .output()
+        .expect("failed to invoke rustc");
+    assert!(
+        rustc_compile.status.success(),
+        "Official rustc rejected example '{}':\n{}",
+        rel_path,
+        String::from_utf8_lossy(&rustc_compile.stderr)
+    );
+    let rustc_run = Command::new(&rustc_bin).output().expect("failed to run rustc binary");
+    assert!(rustc_run.status.success(), "rustc binary failed on '{}'", rel_path);
+    let expected_stdout = String::from_utf8_lossy(&rustc_run.stdout).into_owned();
+    let _ = fs::remove_file(&rustc_bin);
+
+    // 2. Full ErisRustCompiler pipeline (verbatim frontend.metal + ARM64 + Mach-O)
+    let prog = compile_full_verbatim_pipeline(&src_path, true)
+        .unwrap_or_else(|e| panic!("ErisRustCompiler failed on '{}':\n{}", rel_path, e));
+
+    // 3. Verify VM output == rustc output
+    let (vm_ret, vm_out) = vm::execute_with_io(&prog, "main", &[])
+        .unwrap_or_else(|e| panic!("VM failed on '{}': {}\n{}", rel_path, e, vm::disassemble(&prog)));
+    assert_eq!(vm_ret, 0, "VM exit code mismatch on '{}'", rel_path);
+    assert_eq!(vm_out, expected_stdout, "VM stdout != rustc stdout on '{}'", rel_path);
+
+    // 4. Lower MIR -> Native Apple Silicon ARM64 machine code
+    let arm_bin = Arm64Backend::compile_cpu_reference(&prog)
+        .unwrap_or_else(|e| panic!("ARM64 backend failed on '{}': {}", rel_path, e));
+
+    // 5. Emit & execute Standalone Zero-Linker Mach-O Executable
+    let eris_bin = out_dir.join(format!("{}_eris", bin_name));
+    macho::emit_macho_executable(&arm_bin, "main", &eris_bin)
+        .unwrap_or_else(|e| panic!("Mach-O emission failed on '{}': {}", rel_path, e));
+    let eris_run = Command::new(&eris_bin).output().expect("failed to run Eris Mach-O binary");
+    let _ = fs::remove_file(&eris_bin);
+    assert_eq!(
+        eris_run.status.code(),
+        Some(0),
+        "Eris Mach-O binary failed on '{}': status={:?}, stderr={}",
+        rel_path,
+        eris_run.status,
+        String::from_utf8_lossy(&eris_run.stderr)
+    );
+    let macho_stdout = String::from_utf8_lossy(&eris_run.stdout);
+    assert_eq!(macho_stdout, expected_stdout, "Mach-O stdout != rustc stdout on '{}'", rel_path);
+
+    // 6. Verify Native ARM64 `MAP_JIT` output == rustc output
+    let jit = arm_bin.into_jit().unwrap();
+    let (jit_ret, jit_out) = jit.call_with_io("main", &[]).unwrap();
+    assert_eq!(jit_ret, 0, "MAP_JIT exit code mismatch on '{}'", rel_path);
+    assert_eq!(jit_out, expected_stdout, "MAP_JIT stdout != rustc stdout on '{}'", rel_path);
+}
+
+#[test]
+fn gauntlet_01_hello_m3() {
+    verify_example_against_rustc("examples/hello_m3.rs", "hello_m3");
+}
+
+#[test]
+fn gauntlet_02_quicksort() {
+    verify_example_against_rustc("examples/quicksort.rs", "quicksort");
+}
+
+#[test]
+fn gauntlet_03_sieve() {
+    verify_example_against_rustc("examples/sieve.rs", "sieve");
+}
+
+#[test]
+fn gauntlet_04_sha256() {
+    verify_example_against_rustc("examples/sha256.rs", "sha256");
+}
+
+#[test]
+fn gauntlet_05_brainfuck() {
+    verify_example_against_rustc("examples/brainfuck.rs", "brainfuck");
+}
+
+#[test]
+fn gauntlet_06_multi_crate() {
+    verify_example_against_rustc("examples/multi_crate/main.rs", "multi_crate");
+}
+
+#[test]
+fn gauntlet_07_expr_eval() {
+    verify_example_against_rustc("examples/expr_eval.rs", "expr_eval");
+}
+
+#[test]
+fn gauntlet_08_generics_collections() {
+    verify_example_against_rustc("examples/generics_collections.rs", "generics_collections");
+}
+
+#[test]
+fn gauntlet_09_json_scanner() {
+    verify_example_against_rustc("examples/json_scanner.rs", "json_scanner");
+}
+
+#[test]
+fn gauntlet_10_crc32_base64() {
+    verify_example_against_rustc("examples/crc32_base64.rs", "crc32_base64");
+}

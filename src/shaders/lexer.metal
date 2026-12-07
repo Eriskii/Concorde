@@ -548,6 +548,11 @@ inline uint2 lex_sync_start(device const uchar* src, uint src_len, uint cid, uin
                     q++;
                 }
                 p = q;
+            } else if (prev == 'b' && cur == '\'' && !is_ident_cont(src[start - 2u])) {
+                uint clen = match_char_len(src, p, src_len);
+                if (clen >= 3u) {
+                    p += clen;
+                }
             } else if (is_op_char(prev) && is_op_char(cur)) {
                 // `cid > 0` implies `start >= 64 >= 32`. Scan forward over the 32 bytes before
                 // `start` to locate the beginning of the contiguous operator run, then replay.
@@ -766,8 +771,13 @@ kernel void lex_fast_count(
         if (cls == CC_WS) {
             p = skip_ws_fast(src, src_words, p, end);
         } else if ((cls & 0xFEu) == 2u) {
-            // CC_ALPHA or CC_DIGIT
-            p = scan_ident_end(src, p, src_len);
+            // CC_ALPHA or CC_DIGIT (including byte char literal `b'x'` / `b'\n'`)
+            if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
+                uint clen = match_char_len(src, p + 1u, src_len);
+                p += (clen >= 3u) ? (1u + clen) : 1u;
+            } else {
+                p = scan_ident_end(src, p, src_len);
+            }
             count++;
         } else if (cls == CC_PUNCT) {
             p++;
@@ -839,6 +849,18 @@ kernel void lex_fast_emit(
         if (cls == CC_WS) {
             p = skip_ws_fast(src, src_words, p, end);
         } else if (cls == CC_ALPHA) {
+            if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
+                uint clen = match_char_len(src, p + 1u, src_len);
+                if (clen >= 3u) {
+                    uint tdata = (clen == 4u) ? decode_escape_char(src[p + 3u]) : uint(src[p + 2u]);
+                    uint idx = base + count;
+                    out_tokens[idx] = Token{TOK_CHAR, p, 1u + clen, tdata};
+                    out_hi32[idx] = 0u;
+                    count++;
+                    p += 1u + clen;
+                    continue;
+                }
+            }
             uint kind = TOK_IDENT;
             uint data = 0u;
             uint next_p = scan_and_classify_ident(src, p, src_len, c, kind, data);
@@ -976,7 +998,12 @@ kernel void lex_chunk_count(
             if (cls == CC_WS) {
                 p++;
             } else if ((cls & 0xFEu) == 2u) {
-                p = scan_ident_end(src, p, src_len);
+                if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
+                    uint clen = match_char_len(src, p + 1u, src_len);
+                    p += (clen >= 3u) ? (1u + clen) : 1u;
+                } else {
+                    p = scan_ident_end(src, p, src_len);
+                }
                 count++;
             } else if (cls == CC_PUNCT) {
                 p++;
@@ -1045,6 +1072,18 @@ kernel void lex_chunk_emit(
             if (cls == CC_WS) {
                 p++;
             } else if (cls == CC_ALPHA) {
+                if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
+                    uint clen = match_char_len(src, p + 1u, src_len);
+                    if (clen >= 3u) {
+                        uint tdata = (clen == 4u) ? decode_escape_char(src[p + 3u]) : uint(src[p + 2u]);
+                        uint idx = base + count;
+                        out_tokens[idx] = Token{TOK_CHAR, p, 1u + clen, tdata};
+                        out_hi32[idx] = 0u;
+                        count++;
+                        p += 1u + clen;
+                        continue;
+                    }
+                }
                 uint kind = TOK_IDENT;
                 uint data = 0u;
                 uint next_p = scan_and_classify_ident(src, p, src_len, c, kind, data);

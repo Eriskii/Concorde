@@ -402,6 +402,20 @@ pub fn cpu_reference_lex(src: &[u8]) -> Vec<(u32, u32, u32, u32, u32)> {
             continue;
         }
 
+        // Byte char literal (`b'x'`, `b'\n'`)
+        if c == b'b' && p + 1 < n && src[p + 1] == b'\'' {
+            if p + 4 < n && src[p + 2] == b'\\' && src[p + 4] == b'\'' {
+                let val = decode_escape_cpu(src[p + 3]);
+                out.push((TOK_CHAR, p as u32, 5, val, 0));
+                p += 5;
+                continue;
+            } else if p + 3 < n && src[p + 2] != b'\'' && src[p + 2] != b'\\' && src[p + 3] == b'\'' {
+                out.push((TOK_CHAR, p as u32, 4, src[p + 2] as u32, 0));
+                p += 4;
+                continue;
+            }
+        }
+
         // Char literal (`'x'`, `'\n'`) vs lifetime apostrophe (`'a`, `'static`)
         if c == b'\'' {
             if p + 3 < n && src[p + 1] == b'\\' && src[p + 3] == b'\'' {
@@ -1197,6 +1211,11 @@ mod tests {
                     while p < end && is_ident_cont(src[p]) {
                         p += 1;
                     }
+                } else if prev == b'b' && cur == b'\'' && !is_ident_cont(src[start - 2]) {
+                    let clen = match_char_len_sim(src, p);
+                    if clen >= 3 {
+                        p += clen;
+                    }
                 } else if is_op_char_sim(prev) && is_op_char_sim(cur) {
                     let win = start - 32;
                     let mut run_start = start;
@@ -1395,6 +1414,15 @@ mod tests {
                         }
                     }
                 } else if is_alpha(c) {
+                    if c == b'b' && p + 1 < n && src[p + 1] == b'\'' {
+                        let clen = match_char_len_sim(src, p + 1);
+                        if clen >= 3 {
+                            let td = if clen == 4 { decode_escape_cpu(src[p + 3]) } else { src[p + 2] as u32 };
+                            chunk_toks.push((TOK_CHAR, p as u32, (1 + clen) as u32, td, 0));
+                            p += 1 + clen;
+                            continue;
+                        }
+                    }
                     let s = p;
                     p += 1;
                     while p < n && is_ident_cont(src[p]) {
@@ -1504,6 +1532,7 @@ mod tests {
             "a..=b..c.d::e:f=>g==h=i->j<<=k>>=l/==m/* c */==n\"escaped \\\" /* // string\"o",
             "/* outer /* mid /* deep */ mid */ outer */ // line comment\n\
              let very_long_identifier_spanning_over_seventy_bytes_across_chunk_boundary_0123456789 = 0x1_0000_0005;",
+            "let bs = [b'a', b'>', b'\\n', b'\\'', b'\\\\', b'\\0']; let b = 'b'; let c = 'b'; if x == b'+' { y = b'-'; }",
         ];
 
         for (pi, payload) in payloads.iter().enumerate() {

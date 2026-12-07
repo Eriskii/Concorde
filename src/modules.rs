@@ -893,6 +893,45 @@ pub fn lex_pre_tokens(src: &str) -> Result<Vec<PreTok>, String> {
             continue;
         }
 
+        // Byte char literal (`b'a'`, `b'\n'`, `b'\x41'`)
+        if c == b'b' && p + 1 < n && bytes[p + 1] == b'\'' {
+            let start = p;
+            if p + 6 < n
+                && bytes[p + 2] == b'\\'
+                && bytes[p + 3] == b'x'
+                && bytes[p + 4].is_ascii_hexdigit()
+                && bytes[p + 5].is_ascii_hexdigit()
+                && bytes[p + 6] == b'\''
+            {
+                let hi = (bytes[p + 4] as char).to_digit(16).unwrap_or(0);
+                let lo = (bytes[p + 5] as char).to_digit(16).unwrap_or(0);
+                let val = (hi << 4) | lo;
+                p += 7;
+                out.push(PreTok { kind: PreTokKind::Int, text: val.to_string(), span_start: start, span_end: p });
+                continue;
+            }
+            if p + 4 < n && bytes[p + 2] == b'\\' && bytes[p + 4] == b'\'' {
+                p += 5;
+                out.push(PreTok {
+                    kind: PreTokKind::Char,
+                    text: src[start..p].to_string(),
+                    span_start: start,
+                    span_end: p,
+                });
+                continue;
+            }
+            if p + 3 < n && bytes[p + 2] != b'\'' && bytes[p + 2] != b'\\' && bytes[p + 3] == b'\'' {
+                p += 4;
+                out.push(PreTok {
+                    kind: PreTokKind::Char,
+                    text: src[start..p].to_string(),
+                    span_start: start,
+                    span_end: p,
+                });
+                continue;
+            }
+        }
+
         // Char literal (`'a'`, `'\n'`) vs lifetime (`'a`, `'static`, `'_`)
         if c == b'\'' {
             let start = p;
@@ -4138,6 +4177,157 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
 // 7. TOP-LEVEL PREPROCESSOR ENTRY POINTS
 // =============================================================================
 
+/// Hoist complex non-ident generic type arguments (e.g. `Result<(i64, i64), i64>`, `Option<&str>`,
+/// `Option<&[u8]>`, `Pair<[u8; 4], i64>`) into deterministic top-level `type __eris_ta_XXXXXXXX = ...;`
+/// aliases so the 1-to-1 GPU token monomorphizer can specialize them at full speed without
+/// inflating template token layouts.
+fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
+    // 1. Collect all declared generic item names plus prelude generic names.
+    let mut generic_names: HashSet<&str> = HashSet::new();
+    generic_names.insert("Option");
+    generic_names.insert("Result");
+    generic_names.insert("Vec");
+    generic_names.insert("Box");
+
+    let n = tokens.len();
+    for i in 0..n {
+        if tokens[i].kind == PreTokKind::Ident
+            && matches!(tokens[i].text.as_str(), "struct" | "enum" | "fn")
+            && i + 2 < n
+            && tokens[i + 1].kind == PreTokKind::Ident
+            && tokens[i + 2].is_punct("<")
+        {
+            generic_names.insert(tokens[i + 1].text.as_str());
+        }
+    }
+
+    let mut out: Vec<PreTok> = Vec::with_capacity(n);
+    let mut hoisted_order: Vec<(String, String)> = Vec::new();
+    let mut hoisted_seen: HashSet<String> = HashSet::new();
+    let mut i = 0usize;
+
+    while i < n {
+        let t = &tokens[i];
+        let is_decl_kw = i > 0
+            && tokens[i - 1].kind == PreTokKind::Ident
+            && matches!(tokens[i - 1].text.as_str(), "struct" | "enum" | "fn" | "impl");
+
+        if t.kind == PreTokKind::Ident && !is_decl_kw && generic_names.contains(t.text.as_str()) {
+            let open_lt = if i + 2 < n && tokens[i + 1].is_punct("::") && tokens[i + 2].is_punct("<") {
+                Some(i + 2)
+            } else if i + 1 < n && tokens[i + 1].is_punct("<") {
+                Some(i + 1)
+            } else {
+                None
+            };
+
+            if let Some(lt) = open_lt {
+                // Scan balanced `< ... >` collecting top-level argument ranges.
+                let mut p = lt + 1;
+                let mut angle = 1usize;
+                let mut paren = 0usize;
+                let mut bracket = 0usize;
+                let mut arg_start = p;
+                let mut args: Vec<(usize, usize)> = Vec::new();
+                let mut close_pos = None;
+                let mut close_is_shr = false;
+
+                while p < n {
+                    let pt = &tokens[p];
+                    if pt.kind == PreTokKind::LParen {
+                        paren += 1;
+                    } else if pt.kind == PreTokKind::RParen {
+                        paren = paren.saturating_sub(1);
+                    } else if pt.kind == PreTokKind::LBracket {
+                        bracket += 1;
+                    } else if pt.kind == PreTokKind::RBracket {
+                        bracket = bracket.saturating_sub(1);
+                    } else if paren == 0 && bracket == 0 {
+                        if pt.is_punct("<") {
+                            angle += 1;
+                        } else if pt.is_punct(">") {
+                            angle -= 1;
+                            if angle == 0 {
+                                if p > arg_start {
+                                    args.push((arg_start, p));
+                                }
+                                close_pos = Some(p);
+                                break;
+                            }
+                        } else if pt.is_punct(">>") {
+                            if angle <= 2 {
+                                if p > arg_start {
+                                    args.push((arg_start, p));
+                                }
+                                close_pos = Some(p);
+                                close_is_shr = angle == 1;
+                                break;
+                            }
+                            angle -= 2;
+                        } else if pt.is_punct(",") && angle == 1 {
+                            args.push((arg_start, p));
+                            arg_start = p + 1;
+                        } else if pt.is_punct(";") || pt.kind == PreTokKind::LBrace || pt.kind == PreTokKind::RBrace {
+                            break;
+                        }
+                    }
+                    p += 1;
+                }
+
+                if let Some(cp) = close_pos {
+                    let is_complex_arg = |s: usize, e: usize| -> bool {
+                        e > s + 1
+                            && (tokens[s].kind == PreTokKind::LParen
+                                || tokens[s].is_punct("&")
+                                || tokens[s].kind == PreTokKind::LBracket)
+                    };
+                    let has_complex = args.iter().any(|&(s, e)| is_complex_arg(s, e));
+                    if has_complex {
+                        // Emit `Name` + optional `::` + `<`
+                        for tok in &tokens[i..=lt] {
+                            out.push(tok.clone());
+                        }
+                        for (idx, &(s, e)) in args.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(PreTok::punct(","));
+                            }
+                            if is_complex_arg(s, e) {
+                                let rendered = render_tokens(&tokens[s..e]);
+                                let h = crate::bytecode::fnv1a_32(rendered.as_bytes());
+                                let alias = format!("__eris_ta_{:08x}", h);
+                                if hoisted_seen.insert(alias.clone()) {
+                                    hoisted_order.push((alias.clone(), rendered));
+                                }
+                                out.push(PreTok::ident(&alias));
+                            } else {
+                                for tok in &tokens[s..e] {
+                                    out.push(tok.clone());
+                                }
+                            }
+                        }
+                        if close_is_shr {
+                            out.push(PreTok::punct(">>"));
+                        } else {
+                            out.push(PreTok::punct(">"));
+                        }
+                        i = cp + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(t.clone());
+        i += 1;
+    }
+
+    let mut decls = String::new();
+    for (alias, ty_text) in hoisted_order {
+        decls.push_str(&format!("type {} = {};\n", alias, ty_text));
+    }
+    (out, decls)
+}
+
 /// Run the full Track 3A preprocessing pipeline on a single Rust source string:
 /// attribute stripping -> macro expansion -> module flattening & `use` resolution -> lazy prelude injection.
 pub fn preprocess_source(src: &str) -> Result<String, String> {
@@ -4147,8 +4337,19 @@ pub fn preprocess_source(src: &str) -> Result<String, String> {
     let tokens = strip_attributes(&tokens);
     let tokens = flatten_module_tokens(&tokens)?;
     let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);
+    let (tokens, alias_decls) = hoist_complex_generic_args(&tokens);
     let body = render_tokens(&tokens);
-    if prelude.is_empty() { Ok(body) } else { Ok(format!("{}\n{}", prelude.trim(), body)) }
+    let mut combined = String::new();
+    if !prelude.is_empty() {
+        combined.push_str(prelude.trim());
+        combined.push('\n');
+    }
+    if !alias_decls.is_empty() {
+        combined.push_str(alias_decls.trim());
+        combined.push('\n');
+    }
+    combined.push_str(&body);
+    Ok(combined)
 }
 
 /// Load a multi-file Rust crate from disk (`entry`) and run the full Track 3A preprocessing pipeline,

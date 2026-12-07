@@ -1051,17 +1051,17 @@ fn cpu_def_skip_layout(d: &GenericDef) -> (u32, u32, u32, u32, u32, u32, u32) {
 }
 
 #[derive(Debug, Clone)]
-struct CpuMonoResult {
-    tokens: Vec<Token>,
-    tok_hi32: Vec<u32>,
-    num_generic_defs: usize,
-    num_instantiations: usize,
-    iterations: usize,
-    mangled_names: HashMap<u32, String>,
+pub struct CpuMonoResult {
+    pub tokens: Vec<Token>,
+    pub tok_hi32: Vec<u32>,
+    pub num_generic_defs: usize,
+    pub num_instantiations: usize,
+    pub iterations: usize,
+    pub mangled_names: HashMap<u32, String>,
 }
 
 /// Exact CPU reference simulator of every GPU pass in `src/shaders/generics.metal`.
-fn cpu_reference_monomorphize(
+pub fn cpu_reference_monomorphize(
     src: &[u8],
     orig_tokens: &[Token],
     orig_tok_hi32: &[u32],

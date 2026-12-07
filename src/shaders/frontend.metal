@@ -35,6 +35,7 @@ constant uint FE_TY_STR     = 11;
 constant uint FE_TY_SLICE   = 12;
 constant uint FE_TY_TUPLE   = 13;
 constant uint FE_TY_U8      = 14;
+constant uint FE_TY_TYPE_ALIAS = 255;
 
 constant uint FE_TY_FLAG_UNTYPED_INT = (1u << 24);
 constant uint FE_TY_FLAG_REF_MUT     = (1u << 16);
@@ -536,10 +537,10 @@ static TypeDesc fe_parse_base_type(
     return fe_ty_unknown();
 }
 
-// Non-recursive full type parser: handles `&str`, `&[T]`, `&mut [T]`, `(A, B, ...)`,
+// Non-recursive core type parser: handles `&str`, `&[T]`, `&mut [T]`, `(A, B, ...)`,
 // `&T`, `&mut T`, `[T; N]`, `[T; CONST]`, `&[mut] [T; N]`, `Self`, `()`, primitives, structs, enums.
 __attribute__((noinline))
-static TypeDesc fe_parse_type(
+static TypeDesc fe_parse_type_core(
     device const Token*    tokens,
     thread uint&           pos,
     uint                   limit,
@@ -623,7 +624,7 @@ static TypeDesc fe_parse_type(
             pos++;
         } else if (pos < limit && tokens[pos].kind == TOK_IDENT) {
             uint cid = fe_sym_lookup(const_sym_hashes, const_sym_ids, const_sym_mask, tokens[pos].data);
-            if (cid == 0xFFFFFFFFu) {
+            if (cid == 0xFFFFFFFFu || consts[cid].ty_kind == FE_TY_TYPE_ALIAS) {
                 err_code = ERR_UNKNOWN_VAR;
                 return fe_ty_unknown();
             }
@@ -728,6 +729,67 @@ static TypeDesc fe_parse_type(
     return inner;
 }
 
+// Top-level non-recursive type parser with 1-level `type Alias = TargetType;` resolution.
+__attribute__((noinline))
+static TypeDesc fe_parse_type(
+    device const Token*    tokens,
+    thread uint&           pos,
+    uint                   limit,
+    device const uint*     struct_sym_hashes,
+    device const uint*     struct_sym_ids,
+    uint                   struct_sym_mask,
+    device const uint*     enum_sym_hashes,
+    device const uint*     enum_sym_ids,
+    uint                   enum_sym_mask,
+    device const ConstDef* consts,
+    device const uint*     const_sym_hashes,
+    device const uint*     const_sym_ids,
+    uint                   const_sym_mask,
+    TypeDesc               self_ty,
+    thread uint&           err_code
+) {
+    uint saved_pos = pos;
+    bool is_ref = false;
+    bool is_mut = false;
+    if (pos < limit && tokens[pos].kind == TOK_AMP) {
+        is_ref = true;
+        pos++;
+        if (pos < limit && tokens[pos].kind == TOK_APOSTROPHE) {
+            pos++;
+            if (pos < limit && tokens[pos].kind == TOK_IDENT) pos++;
+        }
+        if (pos < limit && tokens[pos].kind == TOK_KW_MUT) {
+            is_mut = true;
+            pos++;
+        }
+    }
+    if (pos < limit && tokens[pos].kind == TOK_IDENT) {
+        uint cid = fe_sym_lookup(const_sym_hashes, const_sym_ids, const_sym_mask, tokens[pos].data);
+        if (cid != 0xFFFFFFFFu && consts[cid].ty_kind == FE_TY_TYPE_ALIAS) {
+            pos++;
+            uint ap = consts[cid].start_tok;
+            uint alim = consts[cid].end_tok;
+            TypeDesc resolved = fe_parse_type_core(
+                tokens, ap, alim,
+                struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                consts, const_sym_hashes, const_sym_ids, const_sym_mask,
+                self_ty, err_code
+            );
+            if (err_code != ERR_NONE) return fe_ty_unknown();
+            return is_ref ? fe_ty_make_ref(resolved, is_mut) : resolved;
+        }
+    }
+    pos = saved_pos;
+    return fe_parse_type_core(
+        tokens, pos, limit,
+        struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+        enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+        consts, const_sym_hashes, const_sym_ids, const_sym_mask,
+        self_ty, err_code
+    );
+}
+
 // ============================================================================
 // Stage A: Parallel Item Discovery, Registration, Const Eval & Layout
 // ============================================================================
@@ -761,7 +823,7 @@ kernel void fe_mark_items(
     uint d = brace_depth[gid];
     struct_flags[gid] = (k == TOK_KW_STRUCT && d == 0u) ? 1u : 0u;
     enum_flags[gid]   = (k == TOK_KW_ENUM   && d == 0u) ? 1u : 0u;
-    const_flags[gid]  = (k == TOK_KW_CONST  && d == 0u) ? 1u : 0u;
+    const_flags[gid]  = ((k == TOK_KW_CONST || k == TOK_KW_TYPE) && d == 0u) ? 1u : 0u;
     impl_flags[gid]   = (k == TOK_KW_IMPL   && d == 0u) ? 1u : 0u;
     fn_flags[gid]     = (k == TOK_KW_FN     && (d == 0u || d == 1u)) ? 1u : 0u;
     trait_flags[gid]  = (k == TOK_KW_TRAIT  && d == 0u) ? 1u : 0u;
@@ -1109,6 +1171,43 @@ kernel void fe_extract_consts(
     uint limit = params.num_tokens;
     uint name_tok = (start + 1u < limit) ? (start + 1u) : start;
     uint name_hash = (tokens[name_tok].kind == TOK_IDENT) ? tokens[name_tok].data : 0u;
+
+    // Top-level `type Alias = TargetType;` stored in `consts[]` with `ty_kind == FE_TY_TYPE_ALIAS`!
+    if (tokens[start].kind == TOK_KW_TYPE) {
+        uint p = name_tok + 1u;
+        uint err = (name_hash == 0u) ? ERR_SYNTAX : ERR_NONE;
+        uint ty_start = p;
+        if (p < limit && tokens[p].kind == TOK_EQ) {
+            p++;
+            ty_start = p;
+        } else if (err == ERR_NONE) {
+            err = ERR_SYNTAX;
+        }
+        uint ty_end = limit;
+        uint bdepth = 0u;
+        while (p < limit) {
+            uint tk = tokens[p].kind;
+            if (tk == TOK_LPAREN || tk == TOK_LBRACKET) bdepth++;
+            else if (tk == TOK_RPAREN || tk == TOK_RBRACKET) { if (bdepth > 0u) bdepth--; }
+            else if (tk == TOK_SEMI && bdepth == 0u) {
+                ty_end = p;
+                break;
+            }
+            p++;
+        }
+        ConstDef c;
+        c.name_tok = name_tok;
+        c.name_hash = name_hash;
+        c.start_tok = ty_start;
+        c.end_tok = ty_end;
+        c.val_lo = 0u;
+        c.val_hi = 0u;
+        c.ty_kind = FE_TY_TYPE_ALIAS;
+        c.error_code = err;
+        consts[cid] = c;
+        fe_sym_insert(const_sym_hashes, const_sym_ids, params.const_sym_mask, name_hash, cid);
+        return;
+    }
 
     uint p = name_tok + 1u;
     uint ty_kind = FE_TY_UNKNOWN;
@@ -1764,6 +1863,9 @@ constant uint FE_OPK_TUPLE        = 14;
 constant uint FE_OPK_SLICE_RANGE  = 15;
 constant uint FE_OPK_CLOSURE_CALL = 16;
 constant uint FE_OPK_CLOSURE_BODY = 17;
+constant uint FE_OPK_IF_COND      = 18;
+constant uint FE_OPK_IF_THEN      = 19;
+constant uint FE_OPK_IF_ELSE      = 20;
 
 // Control-flow frame kinds
 constant uint FE_CTRL_FN             = 0;
@@ -1888,6 +1990,7 @@ struct FeState {
 
     uint  local_count;
     uint  temp_top;
+    uint  pinned_temp_floor;
     uint  max_regs;
     uint  local_hash[FE_MAX_LOCALS];
     uchar local_reg[FE_MAX_LOCALS];
@@ -2569,6 +2672,18 @@ inline bool fe_is_cmp_op(uint op) {
     return op == OP_EQ || op == OP_NE || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE;
 }
 
+// Returns true if the nearest enclosing prec==0 delimiter on `op_stack` is `FE_OPK_IF_COND`.
+// Prevents `if cond { ... }` from mistaking `cond {` for a struct literal!
+inline bool fe_in_if_cond(thread const FeOpItem* op_stack, uint op_top) {
+    bool res = false;
+    for (uint i = 0u; i < op_top; i++) {
+        if (op_stack[i].prec == 0u) {
+            res = (op_stack[i].kind == FE_OPK_IF_COND);
+        }
+    }
+    return res;
+}
+
 // Compute the minimum safe `temp_top` floor so active op_stack & val_stack registers are never clobbered.
 inline uint fe_safe_temp_floor(
     thread const FeState&   st,
@@ -2577,7 +2692,7 @@ inline uint fe_safe_temp_floor(
     thread const FeVal*     val_stack,
     uint                    val_top
 ) {
-    uint floor_reg = st.local_count;
+    uint floor_reg = max(st.local_count, st.pinned_temp_floor);
     for (uint i = 0u; i < op_top; i++) {
         uint f = uint(op_stack[i].d);
         if (f > floor_reg) floor_reg = f;
@@ -2589,7 +2704,8 @@ inline uint fe_safe_temp_floor(
                    k == FE_OPK_INDEX || k == FE_OPK_SLICE_RANGE || k == FE_OPK_TUPLE) {
             uint need = uint(op_stack[i].a) + 1u;
             if (need > floor_reg) floor_reg = need;
-        } else if (k == FE_OPK_AND || k == FE_OPK_OR) {
+        } else if (k == FE_OPK_AND || k == FE_OPK_OR ||
+                   k == FE_OPK_IF_COND || k == FE_OPK_IF_THEN || k == FE_OPK_IF_ELSE) {
             uint need = uint(op_stack[i].a) + 1u;
             if (need > floor_reg) floor_reg = need;
         }
@@ -2964,7 +3080,7 @@ inline void fe_scan_array_lit(
                 out_len = st.tokens[q].data;
             } else if (q < st.end_tok && st.tokens[q].kind == TOK_IDENT) {
                 uint cid = fe_sym_lookup(st.const_sym_hashes, st.const_sym_ids, st.params.const_sym_mask, st.tokens[q].data);
-                if (cid == 0xFFFFFFFFu) { out_err = ERR_UNKNOWN_VAR; return; }
+                if (cid == 0xFFFFFFFFu || st.consts[cid].ty_kind == FE_TY_TYPE_ALIAS) { out_err = ERR_UNKNOWN_VAR; return; }
                 out_len = st.consts[cid].val_lo;
             } else {
                 out_err = ERR_SYNTAX;
@@ -2984,6 +3100,8 @@ inline void fe_scan_array_lit(
 // Unified 100%-iterative Shunting-Yard expression parser & bytecode emitter.
 __attribute__((noinline))
 static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
+    uint saved_pin = st.pinned_temp_floor;
+    if (st.temp_top > st.pinned_temp_floor) st.pinned_temp_floor = st.temp_top;
     FeOpItem     op_stack[FE_MAX_OP_STACK];
     FeVal        val_stack[FE_MAX_VAL_STACK];
     FeClRetFrame cl_stack[FE_MAX_CL_CALL_DEPTH];
@@ -3386,6 +3504,7 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                 }
             } else if ((k == TOK_IDENT || fe_is_self_ty(tok)) &&
                        (!stop_at_lbrace || nested_depth > 0u) &&
+                       !fe_in_if_cond(op_stack, op_top) &&
                        (st.pos + 1u < st.end_tok) &&
                        (st.tokens[st.pos + 1u].kind == TOK_LBRACE)) {
                 // Struct literal `Point { x: 1, y: 2 }` or `Self { x, y }`
@@ -3609,7 +3728,7 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                     } else {
                         // Look up top-level `const`
                         uint cid = fe_sym_lookup(st.const_sym_hashes, st.const_sym_ids, st.params.const_sym_mask, tok.data);
-                        if (cid == 0xFFFFFFFFu) {
+                        if (cid == 0xFFFFFFFFu || st.consts[cid].ty_kind == FE_TY_TYPE_ALIAS) {
                             fe_set_err(st, ERR_UNKNOWN_VAR, st.pos);
                             break;
                         }
@@ -3673,6 +3792,24 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                 expect_operand = true;
             } else if (k == TOK_PLUS) {
                 st.pos++;
+                expect_operand = true;
+            } else if (k == TOK_KW_IF) {
+                // Inline expression `if cond { a } else [if c2 { b } else] { c }`
+                if (op_top >= FE_MAX_OP_STACK) { fe_set_err(st, ERR_STACK_OVERFLOW, st.pos); break; }
+                uchar r_dst = fe_alloc_temp(st);
+                FeOpItem item;
+                item.kind = FE_OPK_IF_COND;
+                item.prec = 0u;
+                item.a = r_dst;
+                item.b = 0; // has_ty
+                item.c = 0;
+                item.d = uchar(uint(r_dst) + 1u);
+                item.aux = 0u;  // linked-list head of end-jump PCs (+1; 0 = empty)
+                item.aux2 = 0u; // jz_pc for current branch
+                item.ty = fe_ty_unknown();
+                op_stack[op_top++] = item;
+                nested_depth++;
+                st.pos++; // consume `if`
                 expect_operand = true;
             } else {
                 fe_set_err(st, ERR_SYNTAX, st.pos);
@@ -4722,6 +4859,26 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                 }
                 st.pos++; // consume `]`
                 expect_operand = false;
+            } else if (k == TOK_LBRACE) {
+                if (nested_depth == 0u) break;
+                for (uint g = 0u; g < FE_MAX_OP_STACK && op_top > 0u; g++) {
+                    if (op_stack[op_top - 1u].prec == 0u) break;
+                    FeOpItem item = op_stack[--op_top];
+                    fe_apply_op(st, item, op_stack, op_top, val_stack, val_top);
+                }
+                if (st.error_code != ERR_NONE || op_top == 0u || op_stack[op_top - 1u].kind != FE_OPK_IF_COND) {
+                    fe_set_err(st, ERR_SYNTAX, st.pos);
+                    break;
+                }
+                if (val_top < 1u) { fe_set_err(st, ERR_SYNTAX, st.pos); break; }
+                FeVal cond = val_stack[--val_top];
+                uint jz_pc = st.pc;
+                fe_emit(st, encode_insn(OP_JZ, uint(cond.reg), 0u, 0u, 0));
+                op_stack[op_top - 1u].kind = FE_OPK_IF_THEN;
+                op_stack[op_top - 1u].aux2 = jz_pc;
+                st.temp_top = fe_safe_temp_floor(st, op_stack, op_top, val_stack, val_top);
+                st.pos++; // consume `{`
+                expect_operand = true;
             } else if (k == TOK_RBRACE) {
                 if (nested_depth == 0u) break;
                 for (uint g = 0u; g < FE_MAX_OP_STACK && op_top > 0u; g++) {
@@ -4729,21 +4886,96 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                     FeOpItem item = op_stack[--op_top];
                     fe_apply_op(st, item, op_stack, op_top, val_stack, val_top);
                 }
-                if (st.error_code != ERR_NONE || op_top == 0u || op_stack[op_top - 1u].kind != FE_OPK_STRUCT_LIT) {
+                if (st.error_code != ERR_NONE || op_top == 0u) {
                     fe_set_err(st, ERR_SYNTAX, st.pos);
                     break;
                 }
-                FeOpItem sop = op_stack[--op_top];
-                nested_depth--;
-                if (val_top < 1u) { fe_set_err(st, ERR_SYNTAX, st.pos); break; }
-                FeVal fv = val_stack[--val_top];
-                FieldDef fd = st.fields[st.structs[sop.aux].field_start + uint(sop.b)];
-                fe_store_typed(st, sop.a, fd.byte_offset, fd.ty, fv, st.pos);
-                if (st.error_code != ERR_NONE) break;
-                st.temp_top = max(fe_safe_temp_floor(st, op_stack, op_top, val_stack, val_top), uint(sop.a) + 1u);
-                val_stack[val_top++] = fe_val_make(sop.a, sop.ty, 0xFF, 1, 0, 0);
-                st.pos++; // consume `}`
-                expect_operand = false;
+                uint top_k = op_stack[op_top - 1u].kind;
+                if (top_k == FE_OPK_IF_THEN) {
+                    if (val_top < 1u) { fe_set_err(st, ERR_SYNTAX, st.pos); break; }
+                    FeVal tv = val_stack[--val_top];
+                    FeOpItem iop = op_stack[op_top - 1u];
+                    if (iop.b == 0) {
+                        iop.ty = tv.ty;
+                        iop.b = 1;
+                    } else {
+                        TypeDesc merged = iop.ty;
+                        if (!fe_check_assignable(iop.ty, tv.ty, merged)) {
+                            fe_set_err(st, ERR_TYPE_MISMATCH, st.pos);
+                            break;
+                        }
+                        iop.ty = merged;
+                    }
+                    if (tv.reg != iop.a) {
+                        fe_emit(st, encode_insn(OP_MOV, uint(iop.a), uint(tv.reg), 0u, 0));
+                    }
+                    uint end_jmp_pc = st.pc;
+                    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, as_type<int>(iop.aux)));
+                    fe_patch_jmp(st, iop.aux2, st.pc);
+                    iop.aux = end_jmp_pc + 1u;
+                    st.pos++; // consume `}`
+                    if (st.pos < st.end_tok && st.tokens[st.pos].kind == TOK_KW_ELSE) {
+                        st.pos++; // consume `else`
+                        if (st.pos < st.end_tok && st.tokens[st.pos].kind == TOK_KW_IF) {
+                            iop.kind = FE_OPK_IF_COND;
+                            op_stack[op_top - 1u] = iop;
+                            st.pos++; // consume `if`
+                            st.temp_top = fe_safe_temp_floor(st, op_stack, op_top, val_stack, val_top);
+                            expect_operand = true;
+                        } else if (st.pos < st.end_tok && st.tokens[st.pos].kind == TOK_LBRACE) {
+                            iop.kind = FE_OPK_IF_ELSE;
+                            op_stack[op_top - 1u] = iop;
+                            st.pos++; // consume `{`
+                            st.temp_top = fe_safe_temp_floor(st, op_stack, op_top, val_stack, val_top);
+                            expect_operand = true;
+                        } else {
+                            fe_set_err(st, ERR_SYNTAX, st.pos);
+                            break;
+                        }
+                    } else {
+                        fe_set_err(st, ERR_SYNTAX, st.pos);
+                        break;
+                    }
+                } else if (top_k == FE_OPK_IF_ELSE) {
+                    if (val_top < 1u) { fe_set_err(st, ERR_SYNTAX, st.pos); break; }
+                    FeVal ev = val_stack[--val_top];
+                    FeOpItem iop = op_stack[--op_top];
+                    nested_depth--;
+                    TypeDesc merged = iop.ty;
+                    if (!fe_check_assignable(iop.ty, ev.ty, merged)) {
+                        fe_set_err(st, ERR_TYPE_MISMATCH, st.pos);
+                        break;
+                    }
+                    if (ev.reg != iop.a) {
+                        fe_emit(st, encode_insn(OP_MOV, uint(iop.a), uint(ev.reg), 0u, 0));
+                    }
+                    uint cur = iop.aux;
+                    for (uint jl = 0u; jl < 64u && cur != 0u; jl++) {
+                        uint jpc = cur - 1u;
+                        uint next_cur = uint(st.out_code[st.code_base + jpc] >> 32);
+                        fe_patch_jmp(st, jpc, st.pc);
+                        cur = next_cur;
+                    }
+                    st.temp_top = max(fe_safe_temp_floor(st, op_stack, op_top, val_stack, val_top), uint(iop.a) + 1u);
+                    val_stack[val_top++] = fe_val_make(iop.a, merged, 0xFF, fe_ty_is_aggregate(merged) ? 1 : 0, 0, 0);
+                    st.pos++; // consume `}`
+                    expect_operand = false;
+                } else if (top_k == FE_OPK_STRUCT_LIT) {
+                    FeOpItem sop = op_stack[--op_top];
+                    nested_depth--;
+                    if (val_top < 1u) { fe_set_err(st, ERR_SYNTAX, st.pos); break; }
+                    FeVal fv = val_stack[--val_top];
+                    FieldDef fd = st.fields[st.structs[sop.aux].field_start + uint(sop.b)];
+                    fe_store_typed(st, sop.a, fd.byte_offset, fd.ty, fv, st.pos);
+                    if (st.error_code != ERR_NONE) break;
+                    st.temp_top = max(fe_safe_temp_floor(st, op_stack, op_top, val_stack, val_top), uint(sop.a) + 1u);
+                    val_stack[val_top++] = fe_val_make(sop.a, sop.ty, 0xFF, 1, 0, 0);
+                    st.pos++; // consume `}`
+                    expect_operand = false;
+                } else {
+                    fe_set_err(st, ERR_SYNTAX, st.pos);
+                    break;
+                }
             } else if (k == TOK_AMP_AMP || k == TOK_PIPE_PIPE) {
                 uint prec = (k == TOK_AMP_AMP) ? 4u : 3u;
                 for (uint g = 0u; g < FE_MAX_OP_STACK && op_top > 0u; g++) {
@@ -4801,9 +5033,10 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
         }
     }
 
-    if (st.error_code != ERR_NONE) return fe_val_make(0, fe_ty_unknown(), 0xFF, 0, 0, 0);
+    if (st.error_code != ERR_NONE) { st.pinned_temp_floor = saved_pin; return fe_val_make(0, fe_ty_unknown(), 0xFF, 0, 0, 0); }
     if (nested_depth != 0u || expect_operand) {
         fe_set_err(st, ERR_SYNTAX, st.pos);
+        st.pinned_temp_floor = saved_pin;
         return fe_val_make(0, fe_ty_unknown(), 0xFF, 0, 0, 0);
     }
 
@@ -4812,6 +5045,7 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
         fe_apply_op(st, item, op_stack, op_top, val_stack, val_top);
     }
 
+    st.pinned_temp_floor = saved_pin;
     if (st.error_code != ERR_NONE) return fe_val_make(0, fe_ty_unknown(), 0xFF, 0, 0, 0);
     if (val_top != 1u) {
         fe_set_err(st, ERR_SYNTAX, st.pos);
@@ -5253,6 +5487,7 @@ kernel void fe_compile_functions(
     st.error_tok = 0u;
     st.local_count = 0u;
     st.temp_top = 0u;
+    st.pinned_temp_floor = 0u;
     st.max_regs = 0u;
     st.uf_count = 0u;
     st.addr_taken_count = 0u;
@@ -5698,7 +5933,7 @@ kernel void fe_compile_functions(
                 } else {
                     // 2. Check `const` pattern; otherwise catch-all variable binding!
                     uint cid = fe_sym_lookup(const_sym_hashes, const_sym_ids, params.const_sym_mask, mtok.data);
-                    if (cid != 0xFFFFFFFFu) {
+                    if (cid != 0xFFFFFFFFu && consts[cid].ty_kind != FE_TY_TYPE_ALIAS) {
                         ConstDef cdef = consts[cid];
                         uchar r_lit = fe_alloc_temp(st);
                         fe_emit_const_i64(st, r_lit, cdef.val_lo, cdef.val_hi);

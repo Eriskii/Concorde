@@ -1016,6 +1016,8 @@ static void bck_scan_expr(
 
     // --- Shape C: General expression scan ---
     // Detect Move-type production for `let target = <non-Copy constructor>`
+    // Only apply when the constructor/call spans the ENTIRE RHS expression (so trailing
+    // `.unwrap()`, `.len()`, `.field`, `?`, etc. do NOT inherit the receiver's Move type!).
     if (is_let_init && target_var < BCK_MAX_VARS && !has_top_binop) {
         Token t0 = tokens[s];
         if (t0.kind == TOK_IDENT || bck_is_self_ty(t0)) {
@@ -1025,23 +1027,47 @@ static void bck_scan_expr(
                 after_t0 = bck_skip_angles(tokens, after_t0 + 1u, e);
             }
             if (after_t0 < e && tokens[after_t0].kind == TOK_LBRACE) {
+                uint end_lit = bck_skip_balanced(tokens, after_t0, e, TOK_LBRACE, TOK_RBRACE);
                 // Struct literal `Point { x: 1, y: 2 }` -> Move unless explicitly `#[derive(Copy)]`
-                if (bck_is_self_ty(t0) || !bck_hashset_contains(copy_hashes, copy_mask, t0.data)) {
+                if (end_lit == e && (bck_is_self_ty(t0) || !bck_hashset_contains(copy_hashes, copy_mask, t0.data))) {
                     facts.var_is_move_mask |= (1UL << target_var);
                 }
             } else if (s + 1u < e && tokens[s + 1u].kind == TOK_COLON_COLON) {
-                if (bck_is_self_ty(t0) || bck_is_noncopy_type_hash(t0.data, noncopy_hashes, noncopy_mask)) {
+                uint q = s + 1u;
+                for (uint ps = 0u; ps < 8u && q < e; ps++) {
+                    if (tokens[q].kind == TOK_COLON_COLON) {
+                        q++;
+                        if (q < e && tokens[q].kind == TOK_LT) {
+                            q = bck_skip_angles(tokens, q, e);
+                        } else if (q < e && tokens[q].kind == TOK_IDENT) {
+                            q++;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if (q < e && tokens[q].kind == TOK_LPAREN) {
+                    q = bck_skip_balanced(tokens, q, e, TOK_LPAREN, TOK_RPAREN);
+                } else if (q < e && tokens[q].kind == TOK_LBRACE) {
+                    q = bck_skip_balanced(tokens, q, e, TOK_LBRACE, TOK_RBRACE);
+                }
+                if (q == e && (bck_is_self_ty(t0) || bck_is_noncopy_type_hash(t0.data, noncopy_hashes, noncopy_mask))) {
                     facts.var_is_move_mask |= (1UL << target_var);
                 }
             } else if (t0.kind == TOK_IDENT && t0.data == BCK_HASH_VEC_MAC
                        && s + 1u < e && tokens[s + 1u].kind == TOK_BANG) {
                 facts.var_is_move_mask |= (1UL << target_var);
             } else if (t0.kind == TOK_IDENT && s + 1u < e && tokens[s + 1u].kind == TOK_LPAREN) {
-                uint rk = bck_hashmap_lookup(fn_ret_hashes, fn_ret_kinds, fn_ret_mask, t0.data);
-                if (rk == BCK_FNRET_MOVE) {
-                    facts.var_is_move_mask |= (1UL << target_var);
-                } else if (rk == BCK_FNRET_REF) {
-                    facts.var_is_ref_mask |= (1UL << target_var);
+                uint end_call = bck_skip_balanced(tokens, s + 1u, e, TOK_LPAREN, TOK_RPAREN);
+                if (end_call == e) {
+                    uint rk = bck_hashmap_lookup(fn_ret_hashes, fn_ret_kinds, fn_ret_mask, t0.data);
+                    if (rk == BCK_FNRET_MOVE) {
+                        facts.var_is_move_mask |= (1UL << target_var);
+                    } else if (rk == BCK_FNRET_REF) {
+                        facts.var_is_ref_mask |= (1UL << target_var);
+                    }
                 }
             }
         }

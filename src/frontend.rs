@@ -8,17 +8,19 @@
 //!              `for a..b` / `a..=b`, references & auto-deref.
 //!   - Stage C: 1-thread-per-instruction dense bytecode packing and `OP_CALL` relocation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::bytecode::{
-    ERR_IMMUTABLE_ASSIGN, ERR_NON_EXHAUSTIVE, ERR_NONE, ERR_TYPE_MISMATCH, ERR_UNKNOWN_FIELD, ERR_UNKNOWN_TYPE,
-    ERR_UNKNOWN_VARIANT, FnCompileResult, SCAN_TG_SIZE, Token, error_name,
+    ERR_IMMUTABLE_ASSIGN, ERR_NON_EXHAUSTIVE, ERR_NONE, ERR_TYPE_MISMATCH, ERR_UNKNOWN_FIELD, ERR_UNKNOWN_TRAIT,
+    ERR_UNKNOWN_TYPE, ERR_UNKNOWN_VARIANT, FnCompileResult, SCAN_TG_SIZE, TOK_IDENT, TOK_KW_FN, TOK_LBRACE, TOK_SEMI,
+    TOK_STRING, Token, error_name,
 };
 use crate::compiler::{CompileError, CompiledFn, CompiledProgram};
 use crate::ir::{
     ConstDef, EnumDef, FE_MAX_ENUM_VARIANTS, FE_MAX_FN_PARAMS, FE_MAX_STRUCT_FIELDS, FN_FLAG_HAS_SRET, FeFnHeader,
-    FeParams, FieldDef, FrontendOutput, FrontendTimings, ImplHeader, MethodInfo, StructDef, TypeDesc, VariantDef,
+    FeParams, FieldDef, FrontendOutput, FrontendTimings, ImplHeader, MethodInfo, StructDef, TraitDef, TypeDesc,
+    VariantDef,
 };
 use crate::lexer_fast::{self, LEGACY_LEX_KERNELS};
 use crate::metal::{GpuBuffer, MetalContext};
@@ -33,6 +35,7 @@ pub const FRONTEND_KERNELS: &[&str] = &[
     "fe_scatter_u32",
     "fe_register_structs",
     "fe_register_enums",
+    "fe_register_traits",
     "fe_extract_consts",
     "fe_extract_structs",
     "fe_extract_enums",
@@ -173,7 +176,7 @@ impl GpuFrontend {
 
         let num_tokens_u32 = num_tokens as u32;
 
-        // --- Stage A0: Brace depth prefix sum + Parallel item discovery (all 5 item kinds in ONE batch!) ---
+        // --- Stage A0: Brace depth prefix sum + Parallel item discovery (all 6 item kinds in ONE batch!) ---
         let idx_t0 = Instant::now();
         let brace_deltas = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
         let brace_depth = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
@@ -183,12 +186,14 @@ impl GpuFrontend {
         let const_flags = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
         let impl_flags = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
         let fn_flags = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
+        let trait_flags = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
 
         let struct_indices = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
         let enum_indices = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
         let const_indices = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
         let impl_indices = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
         let fn_indices = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
+        let trait_indices = ctx.alloc_buffer::<u32>(num_tokens).map_err(err_wrap)?;
 
         let batch_idx = ctx.begin_batch().map_err(err_wrap)?;
 
@@ -209,7 +214,8 @@ impl GpuFrontend {
         batch_idx.set_buffer(4, &const_flags);
         batch_idx.set_buffer(5, &impl_flags);
         batch_idx.set_buffer(6, &fn_flags);
-        batch_idx.set_bytes(7, &num_tokens_u32);
+        batch_idx.set_buffer(7, &trait_flags);
+        batch_idx.set_bytes(8, &num_tokens_u32);
         batch_idx.dispatch_threads(num_tokens, SCAN_TG_SIZE);
 
         let struct_scan =
@@ -219,6 +225,8 @@ impl GpuFrontend {
             encode_scan_u32(ctx, &batch_idx, &const_flags, &const_indices, num_tokens).map_err(err_wrap)?;
         let impl_scan = encode_scan_u32(ctx, &batch_idx, &impl_flags, &impl_indices, num_tokens).map_err(err_wrap)?;
         let fn_scan = encode_scan_u32(ctx, &batch_idx, &fn_flags, &fn_indices, num_tokens).map_err(err_wrap)?;
+        let trait_scan =
+            encode_scan_u32(ctx, &batch_idx, &trait_flags, &trait_indices, num_tokens).map_err(err_wrap)?;
 
         let index_gpu_ms = batch_idx.commit_and_wait().map_err(err_wrap)?;
 
@@ -226,50 +234,69 @@ impl GpuFrontend {
         let num_enums = scan_u32_total(&enum_scan) as usize;
         let num_consts = scan_u32_total(&const_scan) as usize;
         let num_impls = scan_u32_total(&impl_scan) as usize;
-        let num_fns = scan_u32_total(&fn_scan) as usize;
+        let num_raw_fns = scan_u32_total(&fn_scan) as usize;
+        let num_traits = scan_u32_total(&trait_scan) as usize;
 
-        if num_fns == 0 {
+        if num_raw_fns == 0
+            && num_impls == 0
+            && num_structs == 0
+            && num_enums == 0
+            && num_consts == 0
+            && num_traits == 0
+        {
             let mut out = empty_output(src.len());
             out.timings.index_gpu_ms = index_gpu_ms;
             out.timings.index_wall_ms = idx_t0.elapsed().as_secs_f64() * 1000.0;
             out.timings.total_gpu_ms = index_gpu_ms;
             out.timings.total_wall_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
             out.timings.num_tokens = num_tokens;
-            out.timings.num_structs = num_structs;
-            out.timings.num_enums = num_enums;
-            out.timings.num_consts = num_consts;
-            out.timings.num_impls = num_impls;
             return Ok(out);
         }
 
-        // --- Stage A1..A4: Scatter, Register, Extract Consts/Structs/Enums/Impls, Finalize Layouts & Extract Fns ---
+        // Extract/unescape string literals into `.rodata` ONLY when `TOK_STRING` tokens exist (zero overhead otherwise!).
+        let tokens_slice = tokens.as_slice();
+        let (rodata, rodata_maps) = extract_string_rodata(src, tokens_slice);
+        let has_rodata: u32 = if rodata_maps.is_some() { 1 } else { 0 };
+        let (tok_rodata_off, tok_rodata_len) = if let Some((offs, lens)) = rodata_maps {
+            (ctx.upload_slice(&offs).map_err(err_wrap)?, ctx.upload_slice(&lens).map_err(err_wrap)?)
+        } else {
+            (ctx.alloc_zeroed::<u32>(1).map_err(err_wrap)?, ctx.alloc_zeroed::<u32>(1).map_err(err_wrap)?)
+        };
+
+        // --- Stage A1..A4: Scatter, Register, Extract Consts/Structs/Enums/Traits/Impls, Finalize Layouts & Extract Fns ---
         // Every buffer is allocated with len >= 1 (never null) for strict AGX safety.
         let struct_sym_cap = (num_structs * 4).next_power_of_two().max(64);
         let enum_sym_cap = (num_enums * 4).next_power_of_two().max(64);
         let variant_sym_cap = (num_enums * FE_MAX_ENUM_VARIANTS * 4).next_power_of_two().max(64);
         let const_sym_cap = (num_consts * 4).next_power_of_two().max(64);
-        let fn_sym_cap = (num_fns * 4).next_power_of_two().max(64);
+        let trait_sym_cap = (num_traits * 4).next_power_of_two().max(64);
+        let raw_fn_sym_cap = (num_raw_fns * 4).next_power_of_two().max(64);
 
-        let params = FeParams {
+        let mut params = FeParams {
             num_tokens: num_tokens_u32,
             num_structs: num_structs as u32,
             num_enums: num_enums as u32,
             num_consts: num_consts as u32,
             num_impls: num_impls as u32,
-            num_fns: num_fns as u32,
-            fn_sym_mask: (fn_sym_cap - 1) as u32,
+            num_fns: num_raw_fns as u32,
+            fn_sym_mask: (raw_fn_sym_cap - 1) as u32,
             struct_sym_mask: (struct_sym_cap - 1) as u32,
             enum_sym_mask: (enum_sym_cap - 1) as u32,
             variant_sym_mask: (variant_sym_cap - 1) as u32,
             const_sym_mask: (const_sym_cap - 1) as u32,
-            pad: 0,
+            num_traits: num_traits as u32,
+            trait_sym_mask: (trait_sym_cap - 1) as u32,
+            has_rodata,
+            pad0: 0,
+            pad1: 0,
         };
 
         let struct_start_toks = ctx.alloc_buffer::<u32>(num_structs.max(1)).map_err(err_wrap)?;
         let enum_start_toks = ctx.alloc_buffer::<u32>(num_enums.max(1)).map_err(err_wrap)?;
         let const_start_toks = ctx.alloc_buffer::<u32>(num_consts.max(1)).map_err(err_wrap)?;
         let impl_start_toks = ctx.alloc_buffer::<u32>(num_impls.max(1)).map_err(err_wrap)?;
-        let fn_start_toks = ctx.alloc_buffer::<u32>(num_fns).map_err(err_wrap)?;
+        let trait_start_toks = ctx.alloc_buffer::<u32>(num_traits.max(1)).map_err(err_wrap)?;
+        let raw_fn_start_toks = ctx.alloc_buffer::<u32>(num_raw_fns.max(1)).map_err(err_wrap)?;
 
         let structs_buf = ctx.alloc_zeroed::<StructDef>(num_structs.max(1)).map_err(err_wrap)?;
         let fields_buf = ctx.alloc_zeroed::<FieldDef>((num_structs * FE_MAX_STRUCT_FIELDS).max(1)).map_err(err_wrap)?;
@@ -288,17 +315,13 @@ impl GpuFrontend {
         let const_sym_hashes = ctx.alloc_zeroed::<u32>(const_sym_cap).map_err(err_wrap)?;
         let const_sym_ids = ctx.alloc_zeroed::<u32>(const_sym_cap).map_err(err_wrap)?;
 
+        let traits_buf = ctx.alloc_zeroed::<TraitDef>(num_traits.max(1)).map_err(err_wrap)?;
+        let trait_sym_hashes = ctx.alloc_zeroed::<u32>(trait_sym_cap).map_err(err_wrap)?;
+        let trait_sym_ids = ctx.alloc_zeroed::<u32>(trait_sym_cap).map_err(err_wrap)?;
+
         let impls_buf = ctx.alloc_zeroed::<ImplHeader>(num_impls.max(1)).map_err(err_wrap)?;
 
-        let fn_headers_buf = ctx.alloc_zeroed::<FeFnHeader>(num_fns).map_err(err_wrap)?;
-        let fn_param_tys_buf = ctx.alloc_zeroed::<TypeDesc>((num_fns * FE_MAX_FN_PARAMS).max(1)).map_err(err_wrap)?;
-        let methods_buf = ctx.alloc_zeroed::<MethodInfo>(num_fns).map_err(err_wrap)?;
-        let scratch_caps = ctx.alloc_buffer::<u32>(num_fns).map_err(err_wrap)?;
-        let scratch_offsets = ctx.alloc_buffer::<u32>(num_fns).map_err(err_wrap)?;
-        let fn_sym_hashes = ctx.alloc_zeroed::<u32>(fn_sym_cap).map_err(err_wrap)?;
-        let fn_sym_ids = ctx.alloc_zeroed::<u32>(fn_sym_cap).map_err(err_wrap)?;
-
-        // Encode ALL of Stage A1..A4 in a single serial Metal compute batch!
+        // Encode Stage A1..A3 (and A4 in the same batch when `num_traits == 0`!)
         let batch_layout = ctx.begin_batch().map_err(err_wrap)?;
         let pso_scatter = ctx.pipeline("fe_scatter_u32");
 
@@ -334,14 +357,24 @@ impl GpuFrontend {
             batch_layout.set_bytes(3, &num_tokens_u32);
             batch_layout.dispatch_threads(num_tokens, SCAN_TG_SIZE);
         }
-        batch_layout.bind_pipeline(pso_scatter);
-        batch_layout.set_buffer(0, &fn_flags);
-        batch_layout.set_buffer(1, &fn_indices);
-        batch_layout.set_buffer(2, &fn_start_toks);
-        batch_layout.set_bytes(3, &num_tokens_u32);
-        batch_layout.dispatch_threads(num_tokens, SCAN_TG_SIZE);
+        if num_traits > 0 {
+            batch_layout.bind_pipeline(pso_scatter);
+            batch_layout.set_buffer(0, &trait_flags);
+            batch_layout.set_buffer(1, &trait_indices);
+            batch_layout.set_buffer(2, &trait_start_toks);
+            batch_layout.set_bytes(3, &num_tokens_u32);
+            batch_layout.dispatch_threads(num_tokens, SCAN_TG_SIZE);
+        }
+        if num_raw_fns > 0 {
+            batch_layout.bind_pipeline(pso_scatter);
+            batch_layout.set_buffer(0, &fn_flags);
+            batch_layout.set_buffer(1, &fn_indices);
+            batch_layout.set_buffer(2, &raw_fn_start_toks);
+            batch_layout.set_bytes(3, &num_tokens_u32);
+            batch_layout.dispatch_threads(num_tokens, SCAN_TG_SIZE);
+        }
 
-        // Pass A1: Register struct & enum names into symbol tables
+        // Pass A1: Register struct, enum & trait names into symbol tables
         if num_structs > 0 {
             batch_layout.bind_pipeline(ctx.pipeline("fe_register_structs"));
             batch_layout.set_buffer(0, tokens);
@@ -363,6 +396,17 @@ impl GpuFrontend {
             batch_layout.set_buffer(5, &enum_sym_ids);
             batch_layout.set_bytes(6, &params);
             batch_layout.dispatch_threads(num_enums, SCAN_TG_SIZE);
+        }
+        if num_traits > 0 {
+            batch_layout.bind_pipeline(ctx.pipeline("fe_register_traits"));
+            batch_layout.set_buffer(0, tokens);
+            batch_layout.set_buffer(1, &brace_depth);
+            batch_layout.set_buffer(2, &trait_start_toks);
+            batch_layout.set_buffer(3, &traits_buf);
+            batch_layout.set_buffer(4, &trait_sym_hashes);
+            batch_layout.set_buffer(5, &trait_sym_ids);
+            batch_layout.set_bytes(6, &params);
+            batch_layout.dispatch_threads(num_traits, SCAN_TG_SIZE);
         }
 
         // Pass A2: Extract consts first (so `[T; CONST]` works inside structs/enums/fns!), then structs, enums, impls
@@ -419,7 +463,9 @@ impl GpuFrontend {
             batch_layout.set_buffer(5, &struct_sym_ids);
             batch_layout.set_buffer(6, &enum_sym_hashes);
             batch_layout.set_buffer(7, &enum_sym_ids);
-            batch_layout.set_bytes(8, &params);
+            batch_layout.set_buffer(8, &trait_sym_hashes);
+            batch_layout.set_buffer(9, &trait_sym_ids);
+            batch_layout.set_bytes(10, &params);
             batch_layout.dispatch_threads(num_impls, SCAN_TG_SIZE);
         }
 
@@ -438,42 +484,156 @@ impl GpuFrontend {
             }
         }
 
-        // Pass A4: Extract all free functions + `impl` methods & compute scratch capacities
-        batch_layout.bind_pipeline(ctx.pipeline("fe_extract_fns"));
-        batch_layout.set_buffer(0, tokens);
-        batch_layout.set_buffer(1, &brace_depth);
-        batch_layout.set_buffer(2, &fn_start_toks);
-        batch_layout.set_buffer(3, &impls_buf);
-        batch_layout.set_buffer(4, &structs_buf);
-        batch_layout.set_buffer(5, &enums_buf);
-        batch_layout.set_buffer(6, &struct_sym_hashes);
-        batch_layout.set_buffer(7, &struct_sym_ids);
-        batch_layout.set_buffer(8, &enum_sym_hashes);
-        batch_layout.set_buffer(9, &enum_sym_ids);
-        batch_layout.set_buffer(10, &consts_buf);
-        batch_layout.set_buffer(11, &const_sym_hashes);
-        batch_layout.set_buffer(12, &const_sym_ids);
-        batch_layout.set_buffer(13, &fn_headers_buf);
-        batch_layout.set_buffer(14, &fn_param_tys_buf);
-        batch_layout.set_buffer(15, &methods_buf);
-        batch_layout.set_buffer(16, &scratch_caps);
-        batch_layout.set_buffer(17, &fn_sym_hashes);
-        batch_layout.set_buffer(18, &fn_sym_ids);
-        batch_layout.set_bytes(19, &params);
-        batch_layout.dispatch_threads(num_fns, SCAN_TG_SIZE);
+        // Pass A4: Extract functions & methods!
+        // Fast path (`num_traits == 0`): runs in the SAME batch_layout command buffer (zero extra roundtrip).
+        // Trait path (`num_traits > 0`): filters out trait declarations & synthesizes un-overridden default trait methods.
+        let (
+            num_fns,
+            layout_gpu_ms,
+            total_scratch_words,
+            fn_headers_buf,
+            fn_param_tys_buf,
+            _methods_buf,
+            scratch_offsets,
+            fn_sym_hashes,
+            fn_sym_ids,
+        ) = if num_traits == 0 {
+            let num_fns = num_raw_fns;
+            let fn_headers_buf = ctx.alloc_zeroed::<FeFnHeader>(num_fns.max(1)).map_err(err_wrap)?;
+            let fn_param_tys_buf =
+                ctx.alloc_zeroed::<TypeDesc>((num_fns * FE_MAX_FN_PARAMS).max(1)).map_err(err_wrap)?;
+            let methods_buf = ctx.alloc_zeroed::<MethodInfo>(num_fns.max(1)).map_err(err_wrap)?;
+            let scratch_caps = ctx.alloc_buffer::<u32>(num_fns.max(1)).map_err(err_wrap)?;
+            let scratch_offsets = ctx.alloc_buffer::<u32>(num_fns.max(1)).map_err(err_wrap)?;
+            let fn_sym_hashes = ctx.alloc_zeroed::<u32>(raw_fn_sym_cap).map_err(err_wrap)?;
+            let fn_sym_ids = ctx.alloc_zeroed::<u32>(raw_fn_sym_cap).map_err(err_wrap)?;
+            let dummy_forced = ctx.alloc_zeroed::<u32>(1).map_err(err_wrap)?;
 
-        let scratch_cap_scan =
-            encode_scan_u32(ctx, &batch_layout, &scratch_caps, &scratch_offsets, num_fns).map_err(err_wrap)?;
+            let scratch_cap_scan = if num_fns > 0 {
+                batch_layout.bind_pipeline(ctx.pipeline("fe_extract_fns"));
+                batch_layout.set_buffer(0, tokens);
+                batch_layout.set_buffer(1, &brace_depth);
+                batch_layout.set_buffer(2, &raw_fn_start_toks);
+                batch_layout.set_buffer(3, &impls_buf);
+                batch_layout.set_buffer(4, &structs_buf);
+                batch_layout.set_buffer(5, &enums_buf);
+                batch_layout.set_buffer(6, &struct_sym_hashes);
+                batch_layout.set_buffer(7, &struct_sym_ids);
+                batch_layout.set_buffer(8, &enum_sym_hashes);
+                batch_layout.set_buffer(9, &enum_sym_ids);
+                batch_layout.set_buffer(10, &consts_buf);
+                batch_layout.set_buffer(11, &const_sym_hashes);
+                batch_layout.set_buffer(12, &const_sym_ids);
+                batch_layout.set_buffer(13, &fn_headers_buf);
+                batch_layout.set_buffer(14, &fn_param_tys_buf);
+                batch_layout.set_buffer(15, &methods_buf);
+                batch_layout.set_buffer(16, &scratch_caps);
+                batch_layout.set_buffer(17, &fn_sym_hashes);
+                batch_layout.set_buffer(18, &fn_sym_ids);
+                batch_layout.set_buffer(19, &dummy_forced);
+                batch_layout.set_bytes(20, &params);
+                batch_layout.dispatch_threads(num_fns, SCAN_TG_SIZE);
 
-        let layout_gpu_ms = batch_layout.commit_and_wait().map_err(err_wrap)?;
-        let total_scratch_words = scan_u32_total(&scratch_cap_scan) as usize;
+                Some(encode_scan_u32(ctx, &batch_layout, &scratch_caps, &scratch_offsets, num_fns).map_err(err_wrap)?)
+            } else {
+                None
+            };
+
+            let layout_gpu_ms = batch_layout.commit_and_wait().map_err(err_wrap)?;
+            let total_scratch_words = scratch_cap_scan.as_ref().map(|s| scan_u32_total(s) as usize).unwrap_or(0);
+            (
+                num_fns,
+                layout_gpu_ms,
+                total_scratch_words,
+                fn_headers_buf,
+                fn_param_tys_buf,
+                methods_buf,
+                scratch_offsets,
+                fn_sym_hashes,
+                fn_sym_ids,
+            )
+        } else {
+            let layout1_gpu_ms = batch_layout.commit_and_wait().map_err(err_wrap)?;
+
+            let traits_slice = &traits_buf.as_slice()[..num_traits];
+            let impls_slice = &impls_buf.as_slice()[..num_impls];
+            let raw_fns_slice = &raw_fn_start_toks.as_slice()[..num_raw_fns];
+            let bd_slice = brace_depth.as_slice();
+
+            let (final_fn_starts, final_forced_impls) =
+                synthesize_trait_fns(tokens_slice, bd_slice, raw_fns_slice, traits_slice, impls_slice);
+
+            let num_fns = final_fn_starts.len();
+            let fn_sym_cap = (num_fns * 4).next_power_of_two().max(64);
+            params.num_fns = num_fns as u32;
+            params.fn_sym_mask = (fn_sym_cap - 1) as u32;
+
+            let fn_headers_buf = ctx.alloc_zeroed::<FeFnHeader>(num_fns.max(1)).map_err(err_wrap)?;
+            let fn_param_tys_buf =
+                ctx.alloc_zeroed::<TypeDesc>((num_fns * FE_MAX_FN_PARAMS).max(1)).map_err(err_wrap)?;
+            let methods_buf = ctx.alloc_zeroed::<MethodInfo>(num_fns.max(1)).map_err(err_wrap)?;
+            let scratch_caps = ctx.alloc_buffer::<u32>(num_fns.max(1)).map_err(err_wrap)?;
+            let scratch_offsets = ctx.alloc_buffer::<u32>(num_fns.max(1)).map_err(err_wrap)?;
+            let fn_sym_hashes = ctx.alloc_zeroed::<u32>(fn_sym_cap).map_err(err_wrap)?;
+            let fn_sym_ids = ctx.alloc_zeroed::<u32>(fn_sym_cap).map_err(err_wrap)?;
+
+            let (layout2_gpu_ms, total_scratch_words) = if num_fns > 0 {
+                let fn_starts_gpu = ctx.upload_slice(&final_fn_starts).map_err(err_wrap)?;
+                let forced_impls_gpu = ctx.upload_slice(&final_forced_impls).map_err(err_wrap)?;
+
+                let batch_fns = ctx.begin_batch().map_err(err_wrap)?;
+                batch_fns.bind_pipeline(ctx.pipeline("fe_extract_fns"));
+                batch_fns.set_buffer(0, tokens);
+                batch_fns.set_buffer(1, &brace_depth);
+                batch_fns.set_buffer(2, &fn_starts_gpu);
+                batch_fns.set_buffer(3, &impls_buf);
+                batch_fns.set_buffer(4, &structs_buf);
+                batch_fns.set_buffer(5, &enums_buf);
+                batch_fns.set_buffer(6, &struct_sym_hashes);
+                batch_fns.set_buffer(7, &struct_sym_ids);
+                batch_fns.set_buffer(8, &enum_sym_hashes);
+                batch_fns.set_buffer(9, &enum_sym_ids);
+                batch_fns.set_buffer(10, &consts_buf);
+                batch_fns.set_buffer(11, &const_sym_hashes);
+                batch_fns.set_buffer(12, &const_sym_ids);
+                batch_fns.set_buffer(13, &fn_headers_buf);
+                batch_fns.set_buffer(14, &fn_param_tys_buf);
+                batch_fns.set_buffer(15, &methods_buf);
+                batch_fns.set_buffer(16, &scratch_caps);
+                batch_fns.set_buffer(17, &fn_sym_hashes);
+                batch_fns.set_buffer(18, &fn_sym_ids);
+                batch_fns.set_buffer(19, &forced_impls_gpu);
+                batch_fns.set_bytes(20, &params);
+                batch_fns.dispatch_threads(num_fns, SCAN_TG_SIZE);
+
+                let sc_scan =
+                    encode_scan_u32(ctx, &batch_fns, &scratch_caps, &scratch_offsets, num_fns).map_err(err_wrap)?;
+                let ms2 = batch_fns.commit_and_wait().map_err(err_wrap)?;
+                (ms2, scan_u32_total(&sc_scan) as usize)
+            } else {
+                (0.0, 0)
+            };
+
+            (
+                num_fns,
+                layout1_gpu_ms + layout2_gpu_ms,
+                total_scratch_words,
+                fn_headers_buf,
+                fn_param_tys_buf,
+                methods_buf,
+                scratch_offsets,
+                fn_sym_hashes,
+                fn_sym_ids,
+            )
+        };
+
         let index_wall_ms = idx_t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Check Stage A errors on structs, enums, consts, and impls before codegen.
-        let tokens_slice = tokens.as_slice();
+        // Check Stage A errors on structs, enums, consts, traits, and impls before codegen.
         let structs_slice = structs_buf.as_slice();
         let enums_slice = enums_buf.as_slice();
         let consts_slice = consts_buf.as_slice();
+        let traits_slice = traits_buf.as_slice();
         let impls_slice = impls_buf.as_slice();
 
         let mut errors = Vec::new();
@@ -492,20 +652,40 @@ impl GpuFrontend {
                 errors.push(make_error(src, tokens_slice, "const", c.name_tok, c.name_tok, c.error_code));
             }
         }
+        for td in &traits_slice[..num_traits] {
+            if td.error_code != ERR_NONE {
+                errors.push(make_error(src, tokens_slice, "trait", td.name_tok, td.name_tok, td.error_code));
+            }
+        }
         for ih in &impls_slice[..num_impls] {
             if ih.error_code != ERR_NONE {
-                errors.push(make_error(
-                    src,
-                    tokens_slice,
-                    "impl",
-                    ih.target_name_tok,
-                    ih.target_name_tok,
-                    ih.error_code,
-                ));
+                let err_tok = if ih.error_code == ERR_UNKNOWN_TRAIT { ih.trait_name_tok } else { ih.target_name_tok };
+                errors.push(make_error(src, tokens_slice, "impl", err_tok, err_tok, ih.error_code));
             }
         }
         if !errors.is_empty() {
             return Err(errors);
+        }
+
+        if num_fns == 0 {
+            let mut out = empty_output(src.len());
+            out.rodata = rodata;
+            out.structs = structs_slice[..num_structs].to_vec();
+            out.enums = enums_slice[..num_enums].to_vec();
+            out.consts = consts_slice[..num_consts].to_vec();
+            out.traits = traits_slice[..num_traits].to_vec();
+            out.timings.index_gpu_ms = index_gpu_ms;
+            out.timings.index_wall_ms = index_wall_ms;
+            out.timings.layout_gpu_ms = layout_gpu_ms;
+            out.timings.total_gpu_ms = index_gpu_ms + layout_gpu_ms;
+            out.timings.total_wall_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+            out.timings.num_tokens = num_tokens;
+            out.timings.num_structs = num_structs;
+            out.timings.num_enums = num_enums;
+            out.timings.num_consts = num_consts;
+            out.timings.num_traits = num_traits;
+            out.timings.num_impls = num_impls;
+            return Ok(out);
         }
 
         // --- Stage B: Parallel Function Compilation + Union-Find Type Inference & Lowering ---
@@ -542,7 +722,9 @@ impl GpuFrontend {
         batch_cg.set_buffer(20, &impls_buf);
         batch_cg.set_buffer(21, &scratch_code);
         batch_cg.set_buffer(22, &results_buf);
-        batch_cg.set_bytes(23, &params);
+        batch_cg.set_buffer(23, &tok_rodata_off);
+        batch_cg.set_buffer(24, &tok_rodata_len);
+        batch_cg.set_bytes(25, &params);
         batch_cg.dispatch_threads(num_fns, 64);
 
         batch_cg.bind_pipeline(ctx.pipeline("fe_extract_code_lens"));
@@ -634,11 +816,13 @@ impl GpuFrontend {
 
         Ok(FrontendOutput {
             code,
+            rodata,
             functions,
             fn_by_name,
             structs: structs_slice[..num_structs].to_vec(),
             enums: enums_slice[..num_enums].to_vec(),
             consts: consts_slice[..num_consts].to_vec(),
+            traits: traits_slice[..num_traits].to_vec(),
             timings: FrontendTimings {
                 upload_ms: 0.0,
                 lex_gpu_ms: 0.0,
@@ -657,6 +841,7 @@ impl GpuFrontend {
                 num_structs,
                 num_enums,
                 num_consts,
+                num_traits,
                 num_impls,
                 num_fns,
                 total_insns,
@@ -665,14 +850,189 @@ impl GpuFrontend {
     }
 }
 
+/// Extract & unescape all `TOK_STRING` literals into a flat `.rodata` byte vector plus per-token
+/// `(tok_rodata_off, tok_rodata_len)` maps. Returns `(Vec::new(), None)` with zero allocations when
+/// no string tokens exist in `tokens`.
+pub fn extract_string_rodata(src: &[u8], tokens: &[Token]) -> (Vec<u8>, Option<(Vec<u32>, Vec<u32>)>) {
+    if !tokens.iter().any(|t| t.kind == TOK_STRING) {
+        return (Vec::new(), None);
+    }
+    let mut rodata = Vec::new();
+    let mut offs = vec![0u32; tokens.len()];
+    let mut lens = vec![0u32; tokens.len()];
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind != TOK_STRING {
+            continue;
+        }
+        let start = (t.offset as usize).min(src.len());
+        let end = (start + t.len as usize).min(src.len());
+        let raw = &src[start..end];
+        let inner =
+            if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' { &raw[1..raw.len() - 1] } else { raw };
+        let str_off = rodata.len() as u32;
+        let mut k = 0usize;
+        while k < inner.len() {
+            if inner[k] == b'\\' && k + 1 < inner.len() {
+                match inner[k + 1] {
+                    b'n' => {
+                        rodata.push(b'\n');
+                        k += 2;
+                    }
+                    b'r' => {
+                        rodata.push(b'\r');
+                        k += 2;
+                    }
+                    b't' => {
+                        rodata.push(b'\t');
+                        k += 2;
+                    }
+                    b'\\' => {
+                        rodata.push(b'\\');
+                        k += 2;
+                    }
+                    b'"' => {
+                        rodata.push(b'"');
+                        k += 2;
+                    }
+                    b'\'' => {
+                        rodata.push(b'\'');
+                        k += 2;
+                    }
+                    b'0' => {
+                        rodata.push(0);
+                        k += 2;
+                    }
+                    b'x' if k + 3 < inner.len() => {
+                        let hi = hex_nibble(inner[k + 2]);
+                        let lo = hex_nibble(inner[k + 3]);
+                        if let (Some(h), Some(l)) = (hi, lo) {
+                            rodata.push((h << 4) | l);
+                            k += 4;
+                        } else {
+                            rodata.push(inner[k + 1]);
+                            k += 2;
+                        }
+                    }
+                    other => {
+                        rodata.push(other);
+                        k += 2;
+                    }
+                }
+            } else {
+                rodata.push(inner[k]);
+                k += 1;
+            }
+        }
+        let str_len = (rodata.len() as u32) - str_off;
+        offs[i] = str_off;
+        lens[i] = str_len;
+    }
+    (rodata, Some((offs, lens)))
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Filter out `fn` declarations nested inside `trait { ... }` blocks and synthesize entries for
+/// un-overridden default trait methods onto each `impl Trait for Type`.
+pub fn synthesize_trait_fns(
+    tokens: &[Token],
+    brace_depth: &[u32],
+    raw_fn_starts: &[u32],
+    traits: &[TraitDef],
+    impls: &[ImplHeader],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut final_starts = Vec::with_capacity(raw_fn_starts.len());
+    let mut forced_impls = Vec::with_capacity(raw_fn_starts.len());
+
+    // Keep all non-trait-nested functions (free functions + impl methods) with `forced_impl = u32::MAX`.
+    for &fn_tok in raw_fn_starts {
+        let in_trait = traits.iter().any(|td| td.error_code == ERR_NONE && fn_tok > td.body_tok && fn_tok < td.end_tok);
+        if !in_trait {
+            final_starts.push(fn_tok);
+            forced_impls.push(u32::MAX);
+        }
+    }
+
+    // Discover default trait methods (depth-1 `fn` inside trait block whose signature ends with `{` before `;`).
+    let mut trait_defaults: Vec<Vec<(u32, u32)>> = vec![Vec::new(); traits.len()];
+    for (tid, td) in traits.iter().enumerate() {
+        if td.error_code != ERR_NONE || td.body_tok >= td.end_tok {
+            continue;
+        }
+        let mut p = td.body_tok as usize + 1;
+        let end = (td.end_tok as usize).min(tokens.len());
+        while p < end {
+            if tokens[p].kind == TOK_KW_FN && brace_depth[p] == 1 {
+                let fn_tok = p as u32;
+                let name_hash = if p + 1 < end && tokens[p + 1].kind == TOK_IDENT { tokens[p + 1].data } else { 0 };
+                // Scan forward at depth 1 to check whether this trait method has a `{` default body or `;`.
+                let mut q = p + 1;
+                let mut has_body = false;
+                while q < end {
+                    if brace_depth[q] == 1 && tokens[q].kind == TOK_LBRACE {
+                        has_body = true;
+                        break;
+                    }
+                    if brace_depth[q] == 1 && tokens[q].kind == TOK_SEMI {
+                        break;
+                    }
+                    q += 1;
+                }
+                if has_body && name_hash != 0 {
+                    trait_defaults[tid].push((fn_tok, name_hash));
+                }
+            }
+            p += 1;
+        }
+    }
+
+    // For each valid `impl Trait for Target`, synthesize any un-overridden default trait methods!
+    for (iid, ih) in impls.iter().enumerate() {
+        if ih.error_code != ERR_NONE || ih.trait_id == u32::MAX {
+            continue;
+        }
+        let tid = ih.trait_id as usize;
+        if tid >= trait_defaults.len() || trait_defaults[tid].is_empty() {
+            continue;
+        }
+        let mut defined = HashSet::new();
+        let mut p = ih.body_tok as usize + 1;
+        let end = (ih.end_tok as usize).min(tokens.len());
+        while p < end {
+            if tokens[p].kind == TOK_KW_FN && brace_depth[p] == 1 && p + 1 < end && tokens[p + 1].kind == TOK_IDENT {
+                defined.insert(tokens[p + 1].data);
+            }
+            p += 1;
+        }
+        for &(m_fn_tok, m_hash) in &trait_defaults[tid] {
+            if !defined.contains(&m_hash) {
+                final_starts.push(m_fn_tok);
+                forced_impls.push(iid as u32);
+            }
+        }
+    }
+
+    (final_starts, forced_impls)
+}
+
 fn empty_output(src_bytes: usize) -> FrontendOutput {
     FrontendOutput {
         code: Vec::new(),
+        rodata: Vec::new(),
         functions: Vec::new(),
         fn_by_name: HashMap::new(),
         structs: Vec::new(),
         enums: Vec::new(),
         consts: Vec::new(),
+        traits: Vec::new(),
         timings: FrontendTimings { src_bytes, ..Default::default() },
     }
 }
@@ -1030,6 +1390,618 @@ pub fn run_frontend_tests(fe: &GpuFrontend) -> Result<(), String> {
     }
     println!("  [PASS] All {} GPU semantic & type-checker diagnostics verified", diag_cases.len());
 
-    println!("\nAll Track 1 GpuFrontend tests PASSED!");
+    run_track3b_tests(fe)?;
+
+    println!("\nAll GpuFrontend tests (Track 1 + Track 3B) PASSED!");
     Ok(())
+}
+
+fn assert_eq_vm_io(
+    prog: &CompiledProgram,
+    fn_name: &str,
+    args: &[i64],
+    expected_val: i64,
+    expected_stdout: &str,
+) -> Result<(), String> {
+    let (got_val, got_stdout) = vm::execute_with_io(prog, fn_name, args)?;
+    if got_val != expected_val || got_stdout != expected_stdout {
+        return Err(format!(
+            "VM IO mismatch for `{}`({:?}): expected ({}, {:?}), got ({}, {:?})\nDisassembly:\n{}",
+            fn_name,
+            args,
+            expected_val,
+            expected_stdout,
+            got_val,
+            got_stdout,
+            vm::disassemble(prog)
+        ));
+    }
+    Ok(())
+}
+
+/// Comprehensive Track 3B GPU frontend test suite covering:
+/// - String literals + `.rodata` + `&str` fat pointers + `TOK_CHAR`
+/// - All 13 runtime builtin intrinsics (`__eris_print_i64`, `__eris_write_str`, `__eris_alloc`, etc.)
+/// - Traits (`trait` decls, `impl Trait for Type`, default trait method bodies, `ERR_UNKNOWN_TRAIT`)
+/// - Tuples `(A, B, ...)` (up to 4 elems, `.0..3`, destructuring `let (x, y) = ...`, `sret`)
+/// - Slices (`&[T]` / `&mut [T]`, `&arr` coercion, `&arr[a..b]` sub-slicing, bounds & mutability checks)
+/// - `if let` / `while let` & `?` try operator on `Option` / `Result`
+/// - Closures (expression & block bodies, capturing outer locals, mutable captures, nested calls)
+pub fn run_track3b_tests(fe: &GpuFrontend) -> Result<(), String> {
+    println!("Running Track 3B GpuFrontend test suite on {}...", fe.device_name());
+
+    let src = r#"
+        // --- 1. Strings, &str, rodata, char literals, and Runtime Builtin Intrinsics ---
+        fn greet_str() -> &str {
+            "Hello,\tEris!\n"
+        }
+
+        fn str_byte_sum(s: &str) -> i64 {
+            let mut sum: i64 = 0;
+            let bytes = s.as_bytes();
+            for i in 0..bytes.len() {
+                sum += bytes[i] as i64;
+            }
+            sum
+        }
+
+        fn test_strings_and_io() -> i64 {
+            let s: &str = greet_str();
+            let sub: &str = &s[0..5];
+            __eris_write_str(sub.as_ptr(), sub.len());
+            __eris_write_nl();
+            __eris_write_i64(s.len());
+            __eris_write_nl();
+            __eris_print_i64(str_byte_sum("ABC"));
+            let ch_a: i64 = 'A';
+            let ch_nl: i64 = '\n';
+            let b0: i64 = s[0] as i64;
+            let empty = "";
+            let emp_flag: i64 = if empty.is_empty() { 1 } else { 0 };
+            let esc = "a\"b\\c\0";
+            // 'A'=65, '\n'=10, 'H'=72, emp_flag=1, esc.len()=6, sub.len()=5 -> 159
+            ch_a + ch_nl + b0 + emp_flag + esc.len() + sub.len()
+        }
+
+        fn test_str_oob(i: i64) -> i64 {
+            let s = "abc";
+            s[i] as i64
+        }
+
+        fn test_heap_intrinsics() -> i64 {
+            let p = __eris_alloc(32);
+            __eris_store64(p, 0, 111);
+            __eris_store64(p, 8, 222);
+            __eris_store8(p, 16, 77);
+            let p2 = __eris_realloc(p, 32, 64);
+            __eris_store64(p2, 24, 333);
+            let sum = __eris_load64(p2, 0)
+                    + __eris_load64(p2, 8)
+                    + (__eris_load8(p2, 16) as i64)
+                    + __eris_load64(p2, 24);
+            __eris_dealloc(p2);
+            sum // 111 + 222 + 77 + 333 = 743
+        }
+
+        fn test_builtin_trap() -> i64 {
+            __eris_trap(42);
+            0
+        }
+
+        fn test_builtin_exit(c: i64) -> i64 {
+            __eris_write_i64(99);
+            __eris_exit(c);
+            999
+        }
+
+        // --- 2. Traits (declarations, impl Trait for Type, default method bodies) ---
+        trait Measurable {
+            fn weight(&self) -> i64;
+            fn doubled(&self) -> i64 {
+                self.weight() * 2
+            }
+            fn label_bonus(&self, extra: i64) -> i64 {
+                self.weight() + extra
+            }
+        }
+
+        struct BoxItem {
+            w: i64,
+            h: i64,
+        }
+
+        struct Coin {
+            val: i64,
+        }
+
+        impl Measurable for BoxItem {
+            fn weight(&self) -> i64 {
+                self.w * self.h
+            }
+            // Inherits default `doubled(&self)` and `label_bonus(&self, extra)`!
+        }
+
+        impl Measurable for Coin {
+            fn weight(&self) -> i64 {
+                self.val
+            }
+            // Overrides default `doubled(&self)`!
+            fn doubled(&self) -> i64 {
+                self.val * 3
+            }
+        }
+
+        impl Measurable for i64 {
+            fn weight(&self) -> i64 {
+                *self + 1
+            }
+        }
+
+        fn test_traits() -> i64 {
+            let b = BoxItem { w: 4, h: 5 };
+            let c = Coin { val: 10 };
+            let n: i64 = 7;
+            // b.weight()=20, b.doubled()=40, b.label_bonus(3)=23, BoxItem::weight(&b)=20
+            // c.weight()=10, c.doubled()=30 (overridden), c.label_bonus(5)=15
+            // n.weight()=8, n.doubled()=16
+            b.weight() + b.doubled() + b.label_bonus(3) + BoxItem::weight(&b)
+                + c.weight() + c.doubled() + c.label_bonus(5)
+                + n.weight() + n.doubled() // 20+40+23+20+10+30+15+8+16 = 182
+        }
+
+        // --- 3. Tuples (up to 4 elements, .0..3, destructuring, params, sret return) ---
+        fn swap_pair(p: (i64, i64)) -> (i64, i64) {
+            (p.1, p.0)
+        }
+
+        fn make_quad(a: i64, b: i64) -> (i64, i64, i64, i64) {
+            (a, b, a + b, a * b)
+        }
+
+        fn test_tuples() -> i64 {
+            let mut t = (10, 20);
+            t.0 += 5; // (15, 20)
+            let sw = swap_pair(t); // (20, 15)
+            let (mut x, y) = sw;
+            x += 100; // x=120, y=15
+            let q = make_quad(3, 4); // (3, 4, 7, 12)
+            let (q0, _, q2, q3) = q;
+            let mixed = (BoxItem { w: 2, h: 3 }, "hi");
+            let b_part = mixed.0;
+            let s_part = mixed.1;
+            // 120 + 15 + 3 + 7 + 12 + 6 + 2 = 165
+            x + y + q0 + q2 + q3 + b_part.weight() + s_part.len()
+        }
+
+        // --- 4. Slices (&[T], &mut [T], &arr coercion, &arr[a..b] sub-slicing) ---
+        fn sum_slice(s: &[i64]) -> i64 {
+            let mut total = 0;
+            for i in 0..s.len() {
+                total += s[i];
+            }
+            total
+        }
+
+        fn bump_slice(s: &mut [i64], delta: i64) {
+            for i in 0..s.len() {
+                s[i] += delta;
+            }
+        }
+
+        fn test_slices_ordered() -> i64 {
+            let mut arr = [10, 20, 30, 40, 50];
+            let s0 = sum_slice(&arr);         // 150
+            let mid = &arr[1..4];             // [20, 30, 40]
+            let smid = sum_slice(mid);        // 90
+            let shead = sum_slice(&arr[..2]); // 30
+            let stail = sum_slice(&arr[3..]); // 90
+            let sincl = sum_slice(&arr[1..=2]); // 50
+            let ssub = sum_slice(&mid[1..3]); // 70
+            bump_slice(&mut arr[1..4], 5);    // [10, 25, 35, 45, 50]
+            let ms: &mut [i64] = &mut arr;
+            ms[0] = 100;                      // [100, 25, 35, 45, 50] -> 255
+            s0 + smid + shead + stail + sincl + ssub + sum_slice(&arr)
+            // 150 + 90 + 30 + 90 + 50 + 70 + 255 = 735
+        }
+
+        fn test_slice_oob(i: i64) -> i64 {
+            let arr = [1, 2, 3, 4];
+            let s = &arr[1..3];
+            s[i]
+        }
+
+        fn test_subslice_oob(lo: i64, hi: i64) -> i64 {
+            let arr = [1, 2, 3];
+            let s = &arr[lo..hi];
+            s.len()
+        }
+
+        // --- 5. if let, while let, and ? Try Operator ---
+        enum Opt {
+            None,
+            Some(i64),
+        }
+
+        enum Res {
+            Ok(i64),
+            Err(i64),
+        }
+
+        struct Counter {
+            cur: i64,
+            limit: i64,
+        }
+
+        impl Counter {
+            fn next(&mut self) -> Opt {
+                if self.cur < self.limit {
+                    let v = self.cur;
+                    self.cur += 1;
+                    Opt::Some(v)
+                } else {
+                    Opt::None
+                }
+            }
+        }
+
+        fn test_if_let_while_let() -> i64 {
+            let a = Opt::Some(42);
+            let b = Opt::None;
+            let mut acc = 0;
+            if let Opt::Some(v) = a {
+                acc += v; // +42
+            } else {
+                acc += 1000;
+            }
+            let r = if let Opt::Some(v) = b {
+                v
+            } else if let Opt::Some(v) = a {
+                v + 8 // 50
+            } else {
+                0
+            };
+            acc += r; // 92
+
+            let mut c = Counter { cur: 1, limit: 6 };
+            while let Opt::Some(x) = c.next() {
+                acc += x; // +1+2+3+4+5 = +15
+            }
+            acc // 107
+        }
+
+        fn checked_div_res(a: i64, b: i64) -> Res {
+            if b == 0 { Res::Err(-100) } else { Res::Ok(a / b) }
+        }
+
+        fn compute_res(a: i64, b: i64, c: i64) -> Res {
+            let x = checked_div_res(a, b)?;
+            let y = checked_div_res(x + 10, c)?;
+            Res::Ok(y * 2)
+        }
+
+        fn checked_half_opt(a: i64) -> Opt {
+            if a % 2 == 0 { Opt::Some(a / 2) } else { Opt::None }
+        }
+
+        fn compute_opt(a: i64) -> Opt {
+            let h1 = checked_half_opt(a)?;
+            let h2 = checked_half_opt(h1)?;
+            Opt::Some(h2 + 1)
+        }
+
+        fn test_try_operator(mode: i64) -> i64 {
+            if mode == 0 {
+                match compute_res(20, 2, 5) { // 20/2=10, (10+10)/5=4, 4*2=8
+                    Res::Ok(v) => v,
+                    Res::Err(e) => e,
+                }
+            } else if mode == 1 {
+                match compute_res(20, 0, 5) { // early Err(-100)
+                    Res::Ok(v) => v,
+                    Res::Err(e) => e,
+                }
+            } else if mode == 2 {
+                match compute_opt(20) { // 20->10->5->6
+                    Opt::Some(v) => v,
+                    Opt::None => -1,
+                }
+            } else {
+                match compute_opt(14) { // 14->7->None
+                    Opt::Some(v) => v,
+                    Opt::None => -1,
+                }
+            }
+        }
+
+        // --- 6. Closures (inline expr & block bodies, captures, mutable captures, nested calls) ---
+        fn test_closures() -> i64 {
+            let double = |x: i64| x * 2;
+            let k = 10;
+            let add_k = |x: i64| x + k;
+            let zero_arg = || k * 3;
+            let untyped = |a, b| a * 10 + b;
+            let blk = |a: i64, b: i64| {
+                let t = a + b;
+                if t > 5 {
+                    return t * k;
+                }
+                t + 1
+            };
+            let mut sum = 0;
+            let accum = |v: i64| {
+                sum += v;
+                sum
+            };
+            let r1 = double(21);        // 42
+            let r2 = add_k(double(5));  // 20 (nested closure call!)
+            let r3 = zero_arg();        // 30
+            let r4 = untyped(3, 4);     // 34
+            let r5 = blk(4, 3);         // 70 (early return inside block closure)
+            let r6 = blk(1, 2);         // 4
+            accum(11);
+            let r7 = accum(22);         // 33 (mutable capture!)
+            // 42 + 20 + 30 + 34 + 70 + 4 + 33 + 33 = 266
+            r1 + r2 + r3 + r4 + r5 + r6 + r7 + sum
+        }
+    "#;
+
+    let prog =
+        fe.compile(src.as_bytes()).map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+
+    // 1. Strings, &str, rodata, char literals, IO builtins
+    assert_eq_vm_io(&prog, "test_strings_and_io", &[], 159, "Hello\n13\n198\n")?;
+    assert_eq_vm(&prog, "test_str_oob", &[1], b'b' as i64)?;
+    match vm::execute(&prog, "test_str_oob", &[3]) {
+        Err(msg) if msg.contains("index out of bounds") => {}
+        other => return Err(format!("Expected bounds trap for s[3], got {:?}", other)),
+    }
+    assert_eq_vm(&prog, "test_heap_intrinsics", &[], 743)?;
+    match vm::execute(&prog, "test_builtin_trap", &[]) {
+        Err(msg) if msg.contains("code 42") => {}
+        other => return Err(format!("Expected trap code 42, got {:?}", other)),
+    }
+    assert_eq_vm_io(&prog, "test_builtin_exit", &[7], 7, "99")?;
+    println!("  [PASS] Strings, &str, .rodata escapes, char literals, and all 13 builtin intrinsics");
+
+    // 2. Traits
+    assert_eq_vm(&prog, "test_traits", &[], 182)?;
+    println!("  [PASS] Traits (declarations, impl Trait for Struct/i64, default & overridden methods)");
+
+    // 3. Tuples
+    assert_eq_vm(&prog, "test_tuples", &[], 165)?;
+    println!("  [PASS] Tuples ((A,B), 4-tuples, .0..3, destructuring, params, sret return)");
+
+    // 4. Slices
+    assert_eq_vm(&prog, "test_slices_ordered", &[], 735)?;
+    assert_eq_vm(&prog, "test_slice_oob", &[1], 3)?;
+    match vm::execute(&prog, "test_slice_oob", &[2]) {
+        Err(msg) if msg.contains("index out of bounds") => {}
+        other => return Err(format!("Expected slice bounds trap for s[2], got {:?}", other)),
+    }
+    match vm::execute(&prog, "test_subslice_oob", &[2, 1]) {
+        Err(msg) if msg.contains("index out of bounds") => {}
+        other => return Err(format!("Expected subslice range trap for [2..1], got {:?}", other)),
+    }
+    match vm::execute(&prog, "test_subslice_oob", &[0, 5]) {
+        Err(msg) if msg.contains("index out of bounds") => {}
+        other => return Err(format!("Expected subslice range trap for [0..5], got {:?}", other)),
+    }
+    println!("  [PASS] Slices (&[T], &mut [T], &arr coercion, &arr[a..b] sub-slicing, bounds traps)");
+
+    // 5. if let, while let, ? try operator
+    assert_eq_vm(&prog, "test_if_let_while_let", &[], 107)?;
+    assert_eq_vm(&prog, "test_try_operator", &[0], 8)?;
+    assert_eq_vm(&prog, "test_try_operator", &[1], -100)?;
+    assert_eq_vm(&prog, "test_try_operator", &[2], 6)?;
+    assert_eq_vm(&prog, "test_try_operator", &[3], -1)?;
+    println!("  [PASS] if let, else if let, while let, and ? try operator on Option & Result");
+
+    // 6. Closures
+    assert_eq_vm(&prog, "test_closures", &[], 266)?;
+    println!("  [PASS] Closures (expr & block bodies, captures, mutable captures, early return, nested calls)");
+
+    // 7. Track 3B semantic diagnostics
+    let diag_cases: &[(&str, u32, &str)] = &[
+        ("struct P { x: i64 } impl NoSuchTrait for P { fn f(&self) -> i64 { 0 } }", ERR_UNKNOWN_TRAIT, "unknown trait"),
+        ("fn f(s: &[i64]) { s[0] = 5; }", ERR_IMMUTABLE_ASSIGN, "assign through immutable slice"),
+        ("fn g(s: &mut [i64]) {} fn f() { let a = [1, 2]; g(&a); }", ERR_IMMUTABLE_ASSIGN, "&arr to &mut [i64]"),
+    ];
+    for &(case_src, expected_code, label) in diag_cases {
+        match fe.compile(case_src.as_bytes()) {
+            Err(errs) if errs.iter().any(|e| e.code == expected_code) => {}
+            other => {
+                return Err(format!(
+                    "Track 3B diagnostic '{}' failed: expected error code {}, got {:?}",
+                    label,
+                    expected_code,
+                    other.err()
+                ));
+            }
+        }
+    }
+    println!("  [PASS] Track 3B semantic diagnostics (ERR_UNKNOWN_TRAIT, slice mutability)");
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::{TOK_KW_IMPL, TOK_KW_TRAIT, TOK_RBRACE};
+    use crate::ir::TY_STRUCT;
+    use crate::lexer_fast;
+
+    #[test]
+    fn test_extract_string_rodata_escapes_and_fast_path() {
+        // Fast path: zero strings -> empty rodata and no allocations.
+        let src_no_str = b"fn main() -> i64 { 42 }";
+        let toks_no_str = [Token { kind: TOK_KW_FN, offset: 0, len: 2, data: 0 }];
+        let (ro, tbl_no_str) = extract_string_rodata(src_no_str, &toks_no_str);
+        assert!(ro.is_empty());
+        assert!(tbl_no_str.is_none());
+
+        // Escapes: \n \r \t \\ \" \' \0 \x41
+        let src = br#"let s = "hi\n\r\t\\\"\'\0\x41!";"#;
+        let start = src.iter().position(|&b| b == b'"').unwrap();
+        let end = src.iter().rposition(|&b| b == b'"').unwrap() + 1;
+        let toks = [Token { kind: TOK_STRING, offset: start as u32, len: (end - start) as u32, data: 0 }];
+        let (ro, tbl) = extract_string_rodata(src, &toks);
+        let (off, len) = tbl.expect("string table should be populated");
+        assert_eq!(&ro, b"hi\n\r\t\\\"'\0A!");
+        assert_eq!(off, vec![0]);
+        assert_eq!(len, vec![11]);
+    }
+
+    #[test]
+    fn test_synthesize_trait_fns_defaults_and_overrides() {
+        let src = r#"
+            trait T {
+                fn req(&self) -> i64;
+                fn def(&self) -> i64 { self.req() * 2 }
+            }
+            struct A { x: i64 }
+            struct B { x: i64 }
+            impl T for A {
+                fn req(&self) -> i64 { self.x }
+            }
+            impl T for B {
+                fn req(&self) -> i64 { self.x }
+                fn def(&self) -> i64 { self.x * 3 }
+            }
+            fn top() -> i64 { 0 }
+        "#;
+        let raw = lexer_fast::cpu_reference_lex(src.as_bytes());
+        let tokens: Vec<Token> =
+            raw.iter().map(|&(kind, offset, len, data, _)| Token { kind, offset, len, data }).collect();
+        let mut brace_depth = Vec::with_capacity(tokens.len());
+        let mut d = 0u32;
+        for t in &tokens {
+            brace_depth.push(d);
+            if t.kind == TOK_LBRACE {
+                d += 1;
+            } else if t.kind == TOK_RBRACE {
+                d = d.saturating_sub(1);
+            }
+        }
+        let raw_fn_starts: Vec<u32> = tokens
+            .iter()
+            .enumerate()
+            .filter(|&(i, t)| t.kind == TOK_KW_FN && brace_depth[i] <= 1)
+            .map(|(i, _)| i as u32)
+            .collect();
+        // Locate trait T and impl A / impl B ranges.
+        let trait_tok = tokens.iter().position(|t| t.kind == TOK_KW_TRAIT).unwrap() as u32;
+        let trait_body = (trait_tok as usize..tokens.len()).find(|&i| tokens[i].kind == TOK_LBRACE).unwrap() as u32;
+        let trait_end = ((trait_body as usize + 1)..tokens.len())
+            .find(|&i| tokens[i].kind == TOK_RBRACE && brace_depth[i] == 1)
+            .unwrap() as u32
+            + 1;
+        let traits = [TraitDef {
+            name_tok: trait_tok + 1,
+            name_hash: tokens[trait_tok as usize + 1].data,
+            start_tok: trait_tok,
+            body_tok: trait_body,
+            end_tok: trait_end,
+            error_code: ERR_NONE,
+            pad0: 0,
+            pad1: 0,
+        }];
+        let mut impls = Vec::new();
+        for (i, t) in tokens.iter().enumerate() {
+            if t.kind == TOK_KW_IMPL && brace_depth[i] == 0 {
+                let body = (i..tokens.len()).find(|&j| tokens[j].kind == TOK_LBRACE).unwrap() as u32;
+                let end = ((body as usize + 1)..tokens.len())
+                    .find(|&j| tokens[j].kind == TOK_RBRACE && brace_depth[j] == 1)
+                    .unwrap() as u32
+                    + 1;
+                impls.push(ImplHeader {
+                    target_name_tok: i as u32 + 3,
+                    target_hash: tokens[i + 3].data,
+                    target_kind: TY_STRUCT,
+                    target_id: impls.len() as u32,
+                    start_tok: i as u32,
+                    body_tok: body,
+                    end_tok: end,
+                    error_code: ERR_NONE,
+                    trait_id: 0,
+                    trait_name_tok: i as u32 + 1,
+                    pad0: 0,
+                    pad1: 0,
+                });
+            }
+        }
+        let (final_starts, forced) = synthesize_trait_fns(&tokens, &brace_depth, &raw_fn_starts, &traits, &impls);
+        // Raw fns had 6 (`T::req`, `T::def`, `A::req`, `B::req`, `B::def`, `top`).
+        // Filtered out 2 trait decls -> 4; synthesized 1 default `T::def` for impl 0 (`A`), NOT for `B` (overridden) -> 5 total.
+        assert_eq!(final_starts.len(), 5);
+        assert_eq!(forced, vec![u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0]);
+    }
+
+    #[test]
+    fn test_frontend_shader_agx_safety_and_buffer_limit() {
+        let src = include_str!("shaders/frontend.metal");
+        // Verify every kernel declared in FRONTEND_KERNELS exists in frontend.metal.
+        for &k in FRONTEND_KERNELS {
+            assert!(
+                src.contains(&format!("kernel void {}(", k)),
+                "Missing expected Metal kernel `{}` in frontend.metal",
+                k
+            );
+        }
+        // Verify max [[buffer(N)]] across all kernels is strictly <= 29 (<= 30 buffers; Metal hardware limit is 31).
+        let mut max_buf: u32 = 0;
+        for part in src.split("[[buffer(").skip(1) {
+            if let Some(end) = part.find(")]]") {
+                let n: u32 = part[..end].trim().parse().expect("valid buffer index");
+                if n > max_buf {
+                    max_buf = n;
+                }
+            }
+        }
+        assert!(max_buf <= 29, "Metal buffer binding index {} exceeds safe limit (<= 29 -> 30 buffers)", max_buf);
+
+        // Strip single-line comments before checking AGX safety patterns in code.
+        let code_only: String = src.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+        assert!(!code_only.contains("nullptr"), "frontend.metal code must never use nullptr");
+        assert!(!code_only.contains("switch ("), "frontend.metal code should avoid switch statements for AGX safety");
+
+        // Verify all large multi-call-site helpers carry `__attribute__((noinline))`.
+        for helper in [
+            "fe_parse_base_type",
+            "fe_parse_type",
+            "fe_emit_memcpy_qwords",
+            "fe_unify_types",
+            "fe_finish_builtin",
+            "fe_coerce_to_slice",
+            "fe_emit_try_op",
+            "fe_finish_call",
+            "fe_place_call_arg",
+            "fe_apply_op",
+            "fe_parse_expr",
+            "fe_parse_cond_or_let",
+            "fe_try_enter_block_closure",
+        ] {
+            let needle = format!("__attribute__((noinline))\nstatic ");
+            let idx = src.find(&format!("{}(", helper)).expect("helper must exist");
+            let prefix = &src[idx.saturating_sub(80)..idx];
+            assert!(
+                prefix.contains(&needle),
+                "Large helper `{}` must be marked `__attribute__((noinline)) static` for Apple M5 AGX safety",
+                helper
+            );
+        }
+    }
+
+    #[test]
+    fn test_gpu_frontend_full_m2_and_track3b_suite() {
+        let fe = match GpuFrontend::new() {
+            Ok(fe) => fe,
+            Err(e) if e.contains("No Apple Metal GPU device available") => {
+                // Skip cleanly only when running inside a sandbox/headless environment without a Metal device.
+                return;
+            }
+            Err(e) => panic!("GpuFrontend::new() Metal initialization/shader compilation failed: {}", e),
+        };
+        run_frontend_tests(&fe).expect("run_frontend_tests (M2 + Track 3B) should pass");
+    }
 }

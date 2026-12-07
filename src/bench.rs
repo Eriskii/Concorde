@@ -287,11 +287,15 @@ pub fn run_selftest(compiler: &GpuCompiler) -> Result<(), String> {
 
     // -------------------------------------------------------------------------
     // Grand Finale: Full End-to-End Integration
-    // 64B SWAR Lexer -> GPU Monomorphizer -> GPU Frontend -> GPU ARM64 -> MAP_JIT!
+    // Modules/Macros/Prelude -> 256B SWAR Lexer -> GPU Monomorphizer ->
+    // GPU Polonius Borrowck -> GPU Frontend -> GPU ARM64 -> MAP_JIT + Mach-O!
     // -------------------------------------------------------------------------
-    println!("--- [Integration] Full Pipeline: Generics + Structs/Enums/Match/Arrays/Refs -> Native ARM64 ---");
+    println!(
+        "--- [Integration] Full Milestone 3 Pipeline: Modules + Macros + Generics + Traits + Borrowck -> Native ARM64 & Mach-O ---"
+    );
     test_full_pipeline_end_to_end(compiler)?;
-    println!("  [PASS] Full End-to-End Pipeline (VM == Native ARM64 bit-for-bit)\n");
+    test_milestone3_gpu_end_to_end(compiler)?;
+    println!("  [PASS] Full Milestone 3 End-to-End Pipeline (VM == Native ARM64 == Standalone Mach-O bit-for-bit)\n");
 
     // -------------------------------------------------------------------------
     // 100K LOC Stress Test (VM == Native ARM64)
@@ -607,6 +611,150 @@ fn test_full_pipeline_end_to_end(compiler: &GpuCompiler) -> Result<(), String> {
         prog.timings.total_gpu_ms,
         jit.code_bytes() / 4,
         arm_gpu_ms
+    );
+    Ok(())
+}
+
+/// Exercises Milestone 3 end-to-end on GPU: `mod`/`use`, `macro_rules!`, `println!`, `assert_eq!`,
+/// `trait` + default methods, tuples, slices, `&str` + `.rodata`, `if let`, `?`, closures,
+/// `VecI64` heap allocation, GPU Polonius borrow checker rejection, AND standalone Mach-O execution!
+fn test_milestone3_gpu_end_to_end(compiler: &GpuCompiler) -> Result<(), String> {
+    let src = r#"
+        #![allow(unused)]
+
+        macro_rules! double_add {
+            ($a:expr, $b:expr) => { (($a) + ($b)) * 2 };
+        }
+
+        mod geom {
+            pub trait Measurable {
+                fn area(&self) -> i64;
+                fn twice_area(&self) -> i64 {
+                    self.area() * 2
+                }
+            }
+
+            #[derive(Copy, Clone)]
+            pub struct Box2D {
+                pub w: i64,
+                pub h: i64,
+            }
+
+            impl Measurable for Box2D {
+                fn area(&self) -> i64 {
+                    self.w * self.h
+                }
+            }
+        }
+
+        use geom::Box2D;
+
+        enum MyRes {
+            Ok(i64),
+            Err(i64),
+        }
+
+        fn checked_div(a: i64, b: i64) -> MyRes {
+            if b == 0 {
+                MyRes::Err(-1)
+            } else {
+                MyRes::Ok(a / b)
+            }
+        }
+
+        fn try_chain(x: i64) -> MyRes {
+            let a = checked_div(x, 2)?;
+            let b = checked_div(a + 6, 3)?;
+            MyRes::Ok(b)
+        }
+
+        fn sum_slice(s: &[i64]) -> i64 {
+            let mut acc = 0;
+            for i in 0..s.len() {
+                acc += s[i];
+            }
+            acc
+        }
+
+        fn make_pair(a: i64, b: i64) -> (i64, i64) {
+            (a + 1, b * 2)
+        }
+
+        fn main() -> i64 {
+            let b = Box2D { w: 4, h: 5 };
+            let twice = b.twice_area(); // 40
+
+            let (p0, p1) = make_pair(10, 7); // (11, 14)
+            let m = double_add!(p0, p1); // 50
+
+            let arr: [i64; 4] = [3, 6, 9, 12];
+            let sl = sum_slice(&arr[1..4]); // 6 + 9 + 12 = 27
+
+            let scale = 3;
+            let f = |v: i64| v * scale;
+            let cl = f(4); // 12
+
+            let mut tr = 0;
+            if let MyRes::Ok(v) = try_chain(18) {
+                tr = v; // (18/2 + 6)/3 = 5
+            }
+
+            let mut v = VecI64::new();
+            v.push(100);
+            v.push(200);
+            let hv = v.get(0) + v.get(1); // 300
+
+            let total = twice + m + sl + cl + tr + hv; // 40+50+27+12+5+300 = 434
+            assert_eq!(total, 434);
+            println!("ErisM3 total = {}", total);
+            0
+        }
+    "#;
+
+    let (prog, arm_bin) = compiler
+        .compile_native_arm64(src.as_bytes())
+        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+
+    let (vm_ret, vm_out) = vm::execute_with_io(&prog, "main", &[])?;
+    let expected_out = "ErisM3 total = 434\n";
+    if vm_ret != 0 || vm_out != expected_out {
+        return Err(format!("M3 VM mismatch: ret={}, out={:?}", vm_ret, vm_out));
+    }
+
+    // Emit and execute standalone zero-linker Mach-O binary!
+    let macho_path = std::env::temp_dir().join("eris_m3_selftest_bin");
+    let stats = crate::macho::emit_macho_executable(&arm_bin, "main", &macho_path)?;
+    let cmd_out = std::process::Command::new(&macho_path)
+        .output()
+        .map_err(|e| format!("failed to run emitted Mach-O binary: {}", e))?;
+    let _ = std::fs::remove_file(&macho_path);
+    let macho_stdout = String::from_utf8_lossy(&cmd_out.stdout);
+    if !cmd_out.status.success() || macho_stdout != expected_out {
+        return Err(format!("M3 Mach-O mismatch: status={:?}, stdout={:?}", cmd_out.status, macho_stdout));
+    }
+
+    let jit = arm_bin.into_jit()?;
+    let (jit_ret, jit_out) = jit.call_with_io("main", &[])?;
+    if jit_ret != 0 || jit_out != expected_out {
+        return Err(format!("M3 MAP_JIT mismatch: ret={}, out={:?}", jit_ret, jit_out));
+    }
+
+    // Verify GPU Polonius Borrow Checker catches conflicts & use-after-move cleanly!
+    let bad_borrow = "fn bad() -> i64 { let mut x = 1; let r = &x; x = 2; *r }";
+    match compiler.compile_rust(bad_borrow.as_bytes()) {
+        Err(errs) if errs.iter().any(|e| e.code == ERR_BORROW_CONFLICT) => {}
+        other => return Err(format!("Expected GPU ERR_BORROW_CONFLICT, got {:?}", other.err())),
+    }
+    let bad_move =
+        "struct S { a: i64 } fn take(s: S) -> i64 { s.a } fn bad() -> i64 { let s = S { a: 1 }; take(s); s.a }";
+    match compiler.compile_rust(bad_move.as_bytes()) {
+        Err(errs) if errs.iter().any(|e| e.code == ERR_USE_AFTER_MOVE) => {}
+        other => return Err(format!("Expected GPU ERR_USE_AFTER_MOVE, got {:?}", other.err())),
+    }
+
+    println!(
+        "  [PASS] M3 full stack (mod/macro/trait/tuple/slice/closure/?/VecI64/println!/Mach-O {}B + GPU borrowck)",
+        stats.total_bytes
     );
     Ok(())
 }

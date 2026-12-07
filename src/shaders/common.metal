@@ -140,6 +140,20 @@ constant uint OP_STORE_IDX64 = 33;
 constant uint OP_ADD_IMM     = 34;
 constant uint OP_TRAP        = 35;
 constant uint OP_BIT_NOT     = 36;
+constant uint OP_EXTERN_CALL = 37;
+constant uint OP_LOAD8       = 38;
+constant uint OP_STORE8      = 39;
+constant uint OP_RODATA_ADDR = 40;
+
+// --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
+constant int BUILTIN_PRINT_I64 = 0;
+constant int BUILTIN_WRITE_I64 = 1;
+constant int BUILTIN_WRITE_STR = 2;
+constant int BUILTIN_WRITE_NL  = 3;
+constant int BUILTIN_ALLOC     = 4;
+constant int BUILTIN_REALLOC   = 5;
+constant int BUILTIN_DEALLOC   = 6;
+constant int BUILTIN_EXIT      = 7;
 
 // --- Runtime Trap Codes ---
 constant int TRAP_BOUNDS      = 1;
@@ -163,6 +177,11 @@ constant uint ERR_UNKNOWN_FIELD      = 12;
 constant uint ERR_UNKNOWN_VARIANT    = 13;
 constant uint ERR_NON_EXHAUSTIVE     = 14;
 constant uint ERR_GENERIC_ERROR      = 15;
+constant uint ERR_USE_AFTER_MOVE     = 16;
+constant uint ERR_BORROW_CONFLICT    = 17;
+constant uint ERR_DANGLING_REF       = 18;
+constant uint ERR_UNKNOWN_TRAIT      = 19;
+constant uint ERR_MACRO_ERROR        = 20;
 
 // --- 16-State Lexer DFA (packed as 16 x 4-bit nibbles in one ulong) ---
 constant uint ST_NORM       = 0;

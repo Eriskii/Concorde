@@ -1,12 +1,15 @@
 pub mod arm64;
 pub mod bench;
+pub mod borrowck;
 pub mod bytecode;
 pub mod compiler;
 pub mod frontend;
 pub mod generics;
 pub mod ir;
 pub mod lexer_fast;
+pub mod macho;
 pub mod metal;
+pub mod modules;
 pub mod scan;
 pub mod vm;
 

@@ -2,14 +2,21 @@
 //!
 //! Calls require zero argument copying: the caller places arguments at `fp + arg_base`
 //! and the callee's register frame starts directly at `new_fp = fp + arg_base`.
-//! Linear stack memory (`mem`) supports `OP_ALLOCA`, `OP_LOAD64`, `OP_STORE64`,
-//! `OP_LOAD_IDX64`, and `OP_STORE_IDX64` for structs, enums, arrays, slices, and references.
+//!
+//! 3-region linear memory map (uniform across `OP_LOAD64`, `OP_STORE64`, `OP_LOAD8`, `OP_STORE8`,
+//! `OP_LOAD_IDX64`, and `OP_STORE_IDX64`):
+//!   - `0x0000_1000..` : Frame stack (`OP_ALLOCA`, reclaimed on `OP_RET`)
+//!   - `0x1000_0000..` : Read-only static data (`OP_RODATA_ADDR`, string & byte literals)
+//!   - `0x2000_0000..` : Dynamic heap (`BUILTIN_ALLOC`, `BUILTIN_REALLOC`, `BUILTIN_DEALLOC`)
+
+use std::fmt::Write as _;
 
 use crate::bytecode::*;
 use crate::compiler::CompiledProgram;
 
-/// Base address offset for VM stack memory so valid pointers are always non-zero.
-const STACK_MEM_BASE: usize = 0x1000;
+const STACK_MEM_BASE: usize = 0x0000_1000;
+const RODATA_MEM_BASE: usize = 0x1000_0000;
+const HEAP_MEM_BASE: usize = 0x2000_0000;
 
 struct CallFrame {
     ret_pc: usize,
@@ -19,61 +26,133 @@ struct CallFrame {
 }
 
 pub fn execute(prog: &CompiledProgram, fn_name: &str, args: &[i64]) -> Result<i64, String> {
+    let (val, _stdout) = execute_with_io(prog, fn_name, args)?;
+    Ok(val)
+}
+
+pub fn execute_with_io(prog: &CompiledProgram, fn_name: &str, args: &[i64]) -> Result<(i64, String), String> {
     let &idx =
         prog.fn_by_name.get(fn_name).ok_or_else(|| format!("Function '{}' not found in compiled program", fn_name))?;
     let entry = &prog.functions[idx];
     if args.len() != entry.param_count as usize {
         return Err(format!("Function '{}' expects {} args, got {}", fn_name, entry.param_count, args.len()));
     }
-    execute_at_pc(&prog.code, entry.pc as usize, args)
-}
-
-#[inline]
-fn read_i64_mem(mem: &[u8], addr: i64, pc: usize) -> Result<i64, String> {
-    if addr < STACK_MEM_BASE as i64 {
-        return Err(format!("Runtime error: null/invalid memory load at addr {} (pc {})", addr, pc));
-    }
-    let off = (addr as usize) - STACK_MEM_BASE;
-    if off + 8 > mem.len() {
-        return Err(format!(
-            "Runtime error: out-of-bounds memory load at addr {} (off {}, len {}, pc {})",
-            addr,
-            off,
-            mem.len(),
-            pc
-        ));
-    }
-    let bytes: [u8; 8] = mem[off..off + 8].try_into().unwrap();
-    Ok(i64::from_le_bytes(bytes))
-}
-
-#[inline]
-fn write_i64_mem(mem: &mut [u8], addr: i64, val: i64, pc: usize) -> Result<(), String> {
-    if addr < STACK_MEM_BASE as i64 {
-        return Err(format!("Runtime error: null/invalid memory store at addr {} (pc {})", addr, pc));
-    }
-    let off = (addr as usize) - STACK_MEM_BASE;
-    if off + 8 > mem.len() {
-        return Err(format!(
-            "Runtime error: out-of-bounds memory store at addr {} (off {}, len {}, pc {})",
-            addr,
-            off,
-            mem.len(),
-            pc
-        ));
-    }
-    mem[off..off + 8].copy_from_slice(&val.to_le_bytes());
-    Ok(())
+    execute_at_pc_full(&prog.code, &prog.rodata, entry.pc as usize, args)
 }
 
 pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64, String> {
+    let (val, _stdout) = execute_at_pc_full(code, &[], entry_pc, args)?;
+    Ok(val)
+}
+
+#[inline]
+fn resolve_read_slice<'a>(
+    stack: &'a [u8],
+    rodata: &'a [u8],
+    heap: &'a [u8],
+    addr: i64,
+    len: usize,
+    pc: usize,
+) -> Result<&'a [u8], String> {
+    if addr < STACK_MEM_BASE as i64 {
+        return Err(format!("Runtime error: null/invalid memory load at addr {} (pc {})", addr, pc));
+    }
+    let a = addr as usize;
+    if a >= HEAP_MEM_BASE {
+        let off = a - HEAP_MEM_BASE;
+        if off + len > heap.len() {
+            return Err(format!(
+                "Runtime error: out-of-bounds heap load at addr {:#x} (off {}, len {}, heap {}, pc {})",
+                a,
+                off,
+                len,
+                heap.len(),
+                pc
+            ));
+        }
+        Ok(&heap[off..off + len])
+    } else if a >= RODATA_MEM_BASE {
+        let off = a - RODATA_MEM_BASE;
+        if off + len > rodata.len() {
+            return Err(format!(
+                "Runtime error: out-of-bounds rodata load at addr {:#x} (off {}, len {}, rodata {}, pc {})",
+                a,
+                off,
+                len,
+                rodata.len(),
+                pc
+            ));
+        }
+        Ok(&rodata[off..off + len])
+    } else {
+        let off = a - STACK_MEM_BASE;
+        if off + len > stack.len() {
+            return Err(format!(
+                "Runtime error: out-of-bounds stack load at addr {:#x} (off {}, len {}, stack {}, pc {})",
+                a,
+                off,
+                len,
+                stack.len(),
+                pc
+            ));
+        }
+        Ok(&stack[off..off + len])
+    }
+}
+
+#[inline]
+fn resolve_write_slice<'a>(
+    stack: &'a mut [u8],
+    heap: &'a mut [u8],
+    addr: i64,
+    len: usize,
+    pc: usize,
+) -> Result<&'a mut [u8], String> {
+    if addr < STACK_MEM_BASE as i64 {
+        return Err(format!("Runtime error: null/invalid memory store at addr {} (pc {})", addr, pc));
+    }
+    let a = addr as usize;
+    if a >= HEAP_MEM_BASE {
+        let off = a - HEAP_MEM_BASE;
+        if off + len > heap.len() {
+            return Err(format!(
+                "Runtime error: out-of-bounds heap store at addr {:#x} (off {}, len {}, heap {}, pc {})",
+                a,
+                off,
+                len,
+                heap.len(),
+                pc
+            ));
+        }
+        Ok(&mut heap[off..off + len])
+    } else if a >= RODATA_MEM_BASE {
+        Err(format!("Runtime error: write to read-only rodata at addr {:#x} (pc {})", a, pc))
+    } else {
+        let off = a - STACK_MEM_BASE;
+        if off + len > stack.len() {
+            return Err(format!(
+                "Runtime error: out-of-bounds stack store at addr {:#x} (off {}, len {}, stack {}, pc {})",
+                a,
+                off,
+                len,
+                stack.len(),
+                pc
+            ));
+        }
+        Ok(&mut stack[off..off + len])
+    }
+}
+
+pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[i64]) -> Result<(i64, String), String> {
     let mut regs = vec![0i64; 4096];
     for (i, &arg) in args.iter().enumerate() {
         regs[i] = arg;
     }
 
-    let mut mem = vec![0u8; 64 * 1024];
+    let mut stack = vec![0u8; 64 * 1024];
     let mut sp: usize = 0;
+    let mut heap: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut stdout = String::new();
 
     let mut frames: Vec<CallFrame> = Vec::with_capacity(256);
     let mut fp: usize = 0;
@@ -98,6 +177,10 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                 let lo = (regs[fp + a] as u64) & 0xFFFF_FFFF;
                 let hi = (imm as u32 as u64) << 32;
                 regs[fp + a] = (lo | hi) as i64;
+                pc += 1;
+            }
+            OP_RODATA_ADDR => {
+                regs[fp + a] = (RODATA_MEM_BASE as i64).wrapping_add(imm as i64);
                 pc += 1;
             }
             OP_MOV => {
@@ -199,36 +282,112 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
             OP_ALLOCA => {
                 let raw_size = (imm.max(0) as usize).max(8);
                 let aligned = (raw_size + 15) & !15;
-                if sp + aligned > mem.len() {
-                    mem.resize((sp + aligned).next_power_of_two().max(mem.len() * 2), 0);
+                if sp + aligned > stack.len() {
+                    stack.resize((sp + aligned).next_power_of_two().max(stack.len() * 2), 0);
                 }
                 let addr = (STACK_MEM_BASE + sp) as i64;
-                // Zero-initialize allocated stack memory for deterministic behavior.
-                mem[sp..sp + aligned].fill(0);
+                stack[sp..sp + aligned].fill(0);
                 sp += aligned;
                 regs[fp + a] = addr;
                 pc += 1;
             }
             OP_LOAD64 => {
                 let addr = regs[fp + b].wrapping_add(imm as i64);
-                regs[fp + a] = read_i64_mem(&mem, addr, pc)?;
+                let bytes = resolve_read_slice(&stack, rodata, &heap, addr, 8, pc)?;
+                regs[fp + a] = i64::from_le_bytes(bytes.try_into().unwrap());
                 pc += 1;
             }
             OP_STORE64 => {
                 let addr = regs[fp + a].wrapping_add(imm as i64);
                 let val = regs[fp + b];
-                write_i64_mem(&mut mem, addr, val, pc)?;
+                let bytes = resolve_write_slice(&mut stack, &mut heap, addr, 8, pc)?;
+                bytes.copy_from_slice(&val.to_le_bytes());
+                pc += 1;
+            }
+            OP_LOAD8 => {
+                let addr = regs[fp + b].wrapping_add(imm as i64);
+                let bytes = resolve_read_slice(&stack, rodata, &heap, addr, 1, pc)?;
+                regs[fp + a] = bytes[0] as i64;
+                pc += 1;
+            }
+            OP_STORE8 => {
+                let addr = regs[fp + a].wrapping_add(imm as i64);
+                let val = regs[fp + b] as u8;
+                let bytes = resolve_write_slice(&mut stack, &mut heap, addr, 1, pc)?;
+                bytes[0] = val;
                 pc += 1;
             }
             OP_LOAD_IDX64 => {
                 let addr = regs[fp + b].wrapping_add(regs[fp + c].wrapping_mul(8));
-                regs[fp + a] = read_i64_mem(&mem, addr, pc)?;
+                let bytes = resolve_read_slice(&stack, rodata, &heap, addr, 8, pc)?;
+                regs[fp + a] = i64::from_le_bytes(bytes.try_into().unwrap());
                 pc += 1;
             }
             OP_STORE_IDX64 => {
                 let addr = regs[fp + a].wrapping_add(regs[fp + b].wrapping_mul(8));
                 let val = regs[fp + c];
-                write_i64_mem(&mut mem, addr, val, pc)?;
+                let bytes = resolve_write_slice(&mut stack, &mut heap, addr, 8, pc)?;
+                bytes.copy_from_slice(&val.to_le_bytes());
+                pc += 1;
+            }
+            OP_EXTERN_CALL => {
+                let ret = match imm {
+                    BUILTIN_PRINT_I64 => {
+                        let v = regs[fp + b];
+                        let _ = writeln!(stdout, "{}", v);
+                        0
+                    }
+                    BUILTIN_WRITE_I64 => {
+                        let v = regs[fp + b];
+                        let _ = write!(stdout, "{}", v);
+                        0
+                    }
+                    BUILTIN_WRITE_STR => {
+                        let ptr = regs[fp + b];
+                        let len = regs[fp + b + 1].max(0) as usize;
+                        if len > 0 {
+                            let bytes = resolve_read_slice(&stack, rodata, &heap, ptr, len, pc)?;
+                            stdout.push_str(&String::from_utf8_lossy(bytes));
+                        }
+                        len as i64
+                    }
+                    BUILTIN_WRITE_NL => {
+                        stdout.push('\n');
+                        0
+                    }
+                    BUILTIN_ALLOC => {
+                        let size = (regs[fp + b].max(0) as usize).max(16);
+                        let aligned = (size + 15) & !15;
+                        let off = heap.len();
+                        heap.resize(off + aligned, 0);
+                        (HEAP_MEM_BASE + off) as i64
+                    }
+                    BUILTIN_REALLOC => {
+                        let old_ptr = regs[fp + b];
+                        let old_size = regs[fp + b + 1].max(0) as usize;
+                        let new_size = (regs[fp + b + 2].max(0) as usize).max(16);
+                        let aligned = (new_size + 15) & !15;
+                        let new_off = heap.len();
+                        heap.resize(new_off + aligned, 0);
+                        if old_ptr >= HEAP_MEM_BASE as i64 && old_size > 0 {
+                            let copy_len = old_size.min(new_size);
+                            let old_off = (old_ptr as usize) - HEAP_MEM_BASE;
+                            if old_off + copy_len <= new_off {
+                                heap.copy_within(old_off..old_off + copy_len, new_off);
+                            }
+                        }
+                        (HEAP_MEM_BASE + new_off) as i64
+                    }
+                    BUILTIN_DEALLOC => 0,
+                    BUILTIN_EXIT => {
+                        let code = regs[fp + b];
+                        return Ok((code, stdout));
+                    }
+                    other => {
+                        return Err(format!("Unknown extern builtin id {} at pc {}", other, pc));
+                    }
+                };
+                regs[fp + a] = ret;
                 pc += 1;
             }
             OP_TRAP => {
@@ -276,7 +435,7 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                     sp = frame.old_sp;
                     pc = frame.ret_pc;
                 } else {
-                    return Ok(val);
+                    return Ok((val, stdout));
                 }
             }
             OP_RET_VOID => {
@@ -286,7 +445,7 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                     sp = frame.old_sp;
                     pc = frame.ret_pc;
                 } else {
-                    return Ok(0);
+                    return Ok((0, stdout));
                 }
             }
             _ => {
@@ -312,7 +471,7 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
             let (op, a, b, c, imm) = decode_insn(word);
             let name = op_name(op);
             match op {
-                OP_LOAD_IMM | OP_LOAD_HI32 | OP_ALLOCA => {
+                OP_LOAD_IMM | OP_LOAD_HI32 | OP_ALLOCA | OP_RODATA_ADDR => {
                     out.push_str(&format!("  {:05}: {:12} r{}, {}\n", pc, name, a, imm));
                 }
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM => {
@@ -321,10 +480,10 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 OP_ADD_IMM => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, {:+}\n", pc, name, a, b, imm));
                 }
-                OP_LOAD64 => {
+                OP_LOAD64 | OP_LOAD8 => {
                     out.push_str(&format!("  {:05}: {:12} r{}, [r{} {:+}]\n", pc, name, a, b, imm));
                 }
-                OP_STORE64 => {
+                OP_STORE64 | OP_STORE8 => {
                     out.push_str(&format!("  {:05}: {:12} [r{} {:+}], r{}\n", pc, name, a, imm, b));
                 }
                 OP_LOAD_IDX64 => {
@@ -332,6 +491,12 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 }
                 OP_STORE_IDX64 => {
                     out.push_str(&format!("  {:05}: {:12} [r{} + r{}*8], r{}\n", pc, name, a, b, c));
+                }
+                OP_EXTERN_CALL => {
+                    out.push_str(&format!(
+                        "  {:05}: {:12} r{} = builtin:{}(base=r{}, argc={})\n",
+                        pc, name, a, imm, b, c
+                    ));
                 }
                 OP_TRAP => {
                     out.push_str(&format!("  {:05}: {:12} code={}\n", pc, name, imm));

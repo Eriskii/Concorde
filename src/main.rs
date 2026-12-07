@@ -1,19 +1,22 @@
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process;
 
-use erisrustcompiler::compiler::GpuCompiler;
+use erisrustcompiler::compiler::{CompileOptions, GpuCompiler};
 use erisrustcompiler::{bench, vm};
 
 fn print_usage() {
     eprintln!(
         "ErisRustCompiler — Cold-start Metal GPU-parallel Rust compiler\n\n\
          Usage:\n  \
+           erisrustcompiler build <entry.rs> -o <out_bin> [--entry main] [--no-borrowck]\n  \
+           erisrustcompiler run <entry.rs> [fn_name] [i64_args...] [--native] [--no-borrowck]\n  \
+           erisrustcompiler check <entry.rs> [--no-borrowck]\n  \
+           erisrustcompiler disasm <entry.rs> [--arm64] [--no-borrowck]\n  \
            erisrustcompiler selftest\n  \
            erisrustcompiler bench [--loc <N>] [--iters <K>] [--arm64] [--frontend]\n  \
-           erisrustcompiler gen <loc> <out.rs>\n  \
-           erisrustcompiler run <file.rs> [fn_name] [i64_args...] [--native]\n  \
-           erisrustcompiler disasm <file.rs> [--arm64]"
+           erisrustcompiler gen <loc> <out.rs>"
     );
 }
 
@@ -54,6 +57,84 @@ fn main() {
                 process::exit(1);
             }
         }
+        "build" => {
+            if args.len() < 3 {
+                print_usage();
+                process::exit(1);
+            }
+            let entry_path = Path::new(&args[2]);
+            let mut out_path = entry_path.with_extension("");
+            if out_path == entry_path {
+                out_path = Path::new("a.out").to_path_buf();
+            }
+            let mut entry_fn = "main".to_string();
+            let mut opts = CompileOptions::default();
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--out" if i + 1 < args.len() => {
+                        out_path = Path::new(&args[i + 1]).to_path_buf();
+                        i += 2;
+                    }
+                    "--entry" if i + 1 < args.len() => {
+                        entry_fn = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--no-borrowck" => {
+                        opts.run_borrowck = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            match compiler.build_macho_from_file(entry_path, &out_path, &entry_fn, opts) {
+                Ok((prog, stats)) => {
+                    let t = &prog.timings;
+                    eprintln!(
+                        "[gpu->macho] built '{}' ({} bytes, {} AArch64 words, {}B rodata, ad-hoc signed) \
+                         from {} fns in {:.2} ms GPU / {:.2} ms wall (Mach-O emit {:.2} ms)",
+                        out_path.display(),
+                        stats.total_bytes,
+                        stats.code_words,
+                        stats.rodata_bytes,
+                        t.num_fns,
+                        t.total_gpu_ms,
+                        t.total_wall_ms,
+                        stats.emit_ms,
+                    );
+                }
+                Err(errs) => {
+                    for e in errs {
+                        eprintln!("{}", e);
+                    }
+                    process::exit(1);
+                }
+            }
+        }
+        "check" => {
+            if args.len() < 3 {
+                print_usage();
+                process::exit(1);
+            }
+            let entry_path = Path::new(&args[2]);
+            let opts =
+                CompileOptions { run_preprocess: true, run_borrowck: !args[3..].iter().any(|a| a == "--no-borrowck") };
+            match compiler.compile_crate(entry_path, opts) {
+                Ok(prog) => {
+                    let t = &prog.timings;
+                    eprintln!(
+                        "[gpu-check] OK: {} bytes ({} tokens, {} fns, {} insns) in {:.2} ms GPU / {:.2} ms wall",
+                        t.src_bytes, t.num_tokens, t.num_fns, t.total_insns, t.total_gpu_ms, t.total_wall_ms
+                    );
+                }
+                Err(errs) => {
+                    for e in errs {
+                        eprintln!("{}", e);
+                    }
+                    process::exit(1);
+                }
+            }
+        }
         "bench" => {
             let mut loc = 1_000_000usize;
             let mut iters = 5usize;
@@ -91,15 +172,15 @@ fn main() {
                 print_usage();
                 process::exit(1);
             }
-            let src = fs::read(&args[2]).unwrap_or_else(|e| {
-                eprintln!("Failed to read '{}': {}", args[2], e);
-                process::exit(1);
-            });
+            let entry_path = Path::new(&args[2]);
             let mut native = false;
+            let mut opts = CompileOptions::default();
             let mut positional: Vec<&str> = Vec::new();
             for a in &args[3..] {
                 if a == "--native" || a == "--arm64" {
                     native = true;
+                } else if a == "--no-borrowck" {
+                    opts.run_borrowck = false;
                 } else {
                     positional.push(a.as_str());
                 }
@@ -117,7 +198,7 @@ fn main() {
                 .collect();
 
             if native {
-                let (prog, arm) = match compiler.compile_native_arm64(&src) {
+                let (prog, arm) = match compiler.compile_crate_arm64(entry_path, opts) {
                     Ok(v) => v,
                     Err(errs) => {
                         for e in errs {
@@ -142,15 +223,22 @@ fn main() {
                     eprintln!("ARM64 JIT error: {}", e);
                     process::exit(1);
                 });
-                match jit.call(fn_name, &fn_args) {
-                    Ok(val) => println!("{}", val),
+                match jit.call_with_io(fn_name, &fn_args) {
+                    Ok((val, stdout)) => {
+                        if !stdout.is_empty() {
+                            print!("{}", stdout);
+                        }
+                        if fn_name != "main" || stdout.is_empty() {
+                            println!("{}", val);
+                        }
+                    }
                     Err(e) => {
                         eprintln!("Native ARM64 error: {}", e);
                         process::exit(1);
                     }
                 }
             } else {
-                let prog = match compiler.compile_rust(&src) {
+                let prog = match compiler.compile_crate(entry_path, opts) {
                     Ok(p) => p,
                     Err(errs) => {
                         for e in errs {
@@ -164,8 +252,15 @@ fn main() {
                     "[gpu] compiled {} bytes ({} tokens, {} fns, {} insns) in {:.2} ms GPU / {:.2} ms wall",
                     t.src_bytes, t.num_tokens, t.num_fns, t.total_insns, t.total_gpu_ms, t.total_wall_ms
                 );
-                match vm::execute(&prog, fn_name, &fn_args) {
-                    Ok(val) => println!("{}", val),
+                match vm::execute_with_io(&prog, fn_name, &fn_args) {
+                    Ok((val, stdout)) => {
+                        if !stdout.is_empty() {
+                            print!("{}", stdout);
+                        }
+                        if fn_name != "main" || stdout.is_empty() {
+                            println!("{}", val);
+                        }
+                    }
                     Err(e) => {
                         eprintln!("VM error: {}", e);
                         process::exit(1);
@@ -178,13 +273,12 @@ fn main() {
                 print_usage();
                 process::exit(1);
             }
-            let src = fs::read(&args[2]).unwrap_or_else(|e| {
-                eprintln!("Failed to read '{}': {}", args[2], e);
-                process::exit(1);
-            });
+            let entry_path = Path::new(&args[2]);
             let show_arm64 = args[3..].iter().any(|a| a == "--arm64" || a == "--native");
+            let opts =
+                CompileOptions { run_preprocess: true, run_borrowck: !args[3..].iter().any(|a| a == "--no-borrowck") };
             if show_arm64 {
-                match compiler.compile_native_arm64(&src) {
+                match compiler.compile_crate_arm64(entry_path, opts) {
                     Ok((_, arm)) => print!("{}", arm.disassemble_hex()),
                     Err(errs) => {
                         for e in errs {
@@ -194,7 +288,7 @@ fn main() {
                     }
                 }
             } else {
-                match compiler.compile_rust(&src) {
+                match compiler.compile_crate(entry_path, opts) {
                     Ok(prog) => print!("{}", vm::disassemble(&prog)),
                     Err(errs) => {
                         for e in errs {

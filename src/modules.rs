@@ -1,0 +1,4840 @@
+//! Multi-file crate loader, module/use resolution, stdlib prelude (`Option`/`Result`/`Vec`/`Box`),
+//! declarative macro expansion (`println!`, `print!`, `assert!`, `assert_eq!`, `vec!`, `dbg!`, `macro_rules!`),
+//! and GPU token-level module-path remapping (Track 3A).
+//!
+//! Pipeline order for `preprocess_source` / `preprocess_crate`:
+//! 1. **Multi-File Crate Loader (`load_crate_from_file`)**: Recursively resolves `mod foo;` /
+//!    `pub mod foo;` declarations on disk (`foo.rs` or `foo/mod.rs`, including nested `mod a { mod b; }`)
+//!    into inline `mod foo { ... }` blocks while recording exact `FileSpan`s for `file:line:col` diagnostics.
+//! 2. **Attribute Stripping**: Cleanly strips outer `#[...]` and inner `#![...]` attributes.
+//! 3. **Declarative Macro Expansion**: Parses `macro_rules!` definitions (supporting `$id:ident`,
+//!    `$e:expr`, `$t:ty`, `$l:literal`, `$p:pat`, `$s:stmt`, `$b:block`, `$x:tt`, `$p:path`, `$i:item`,
+//!    and `$(...)*` / `$(...)+` / `$(...)?` repetitions) and expands user & built-in standard macros
+//!    (`println!`, `print!`, `eprintln!`, `eprint!`, `assert!`, `assert_eq!`, `assert_ne!`, `dbg!`,
+//!    `vec!`, `todo!`, `unreachable!`, `panic!`, `matches!`) to fixpoint.
+//! 4. **Module Flattening & `use` Resolution**: Flattens nested `mod` trees by mangling module-scoped
+//!    definitions (`foo::bar` -> `foo__bar`, `a::b::c` -> `a__b__c`), resolves `use` trees (`as`, `{...}`,
+//!    `crate::`, `self::`, `super::`, `*`, re-exports), preserves `impl` method names, enum variants,
+//!    associated functions, and lexical shadowing.
+//! 5. **Lazy Stdlib Prelude Injection (`inject_prelude`)**: Injects only referenced, non-user-defined
+//!    prelude items (`Option<T>`, `Result<T, E>`, `Vec<T>`, `Box<T>`, `OptionI64`, `VecI64`) using
+//!    syntax 100% compatible with Track 1 (`frontend.metal`) and Track 2 (`generics.metal`).
+
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::bytecode::{
+    SCAN_TG_SIZE, TOK_COLON, TOK_COLON_COLON, TOK_DOT, TOK_IDENT, TOK_KW_SELF_VAL, Token, fnv1a_32, fnv1a_combine,
+};
+use crate::metal::{GpuBuffer, MetalContext};
+use crate::scan::{SCAN_KERNELS, SHADER_SCAN, encode_scan_u32, scan_u32_total};
+
+// =============================================================================
+// 1. METAL GPU MODULE-PATH REMAPPER EXPORTS & STRUCTS
+// =============================================================================
+
+/// Metal shader source for GPU-parallel token-level module-path hashing & remapping.
+pub const SHADER_MODULES: &str = include_str!("shaders/modules.metal");
+
+/// All compute kernel entry points defined in `src/shaders/modules.metal`.
+pub const MODULES_KERNELS: &[&str] = &["mod_remap_tokens", "mod_remap_keep_flags", "mod_remap_compact"];
+
+// Constants mirrored 1:1 with `src/shaders/modules.metal`.
+pub const MOD_ACT_KEEP: u32 = 0;
+pub const MOD_ACT_DROP: u32 = 1;
+pub const MOD_ACT_RENAME: u32 = 2;
+
+pub const MOD_MAX_SEGS: usize = 4;
+pub const MOD_PATH_SEED: u32 = 0x7E57_C0DE;
+pub const MOD_HASH_SELF: u32 = 0x645b_a277; // fnv1a_32(b"self")
+pub const MOD_INVALID_ID: u32 = 0xFFFF_FFFF;
+
+pub const MOD_FLAG_ALLOW_BEFORE_COLON: u32 = 1;
+
+/// 32-byte flat GPU module/import remapping rule (mirrors `ModRemapRule` in `modules.metal` 1:1).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModRemapRule {
+    pub key_hash: u32,
+    pub target_hash: u32,
+    pub seg_count: u32,
+    pub scope_start: u32,
+    pub scope_end: u32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+/// 16-byte uniform parameter block (mirrors `ModRemapParams` in `modules.metal` 1:1).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModRemapParams {
+    pub num_tokens: u32,
+    pub num_rules: u32,
+    pub rule_ht_mask: u32,
+    pub _pad0: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ModRemapRule>() == 32);
+    assert!(std::mem::align_of::<ModRemapRule>() == 4);
+    assert!(std::mem::size_of::<ModRemapParams>() == 16);
+    assert!(std::mem::align_of::<ModRemapParams>() == 4);
+};
+
+/// Compute the deterministic path key hash matching `mod_remap_tokens` in `modules.metal`.
+pub fn mod_path_key_hash(segments: &[&str]) -> u32 {
+    let mut h = MOD_PATH_SEED;
+    for &seg in segments {
+        let sh = if seg == "self" { MOD_HASH_SELF } else { fnv1a_32(seg.as_bytes()) };
+        h = fnv1a_combine(h, sh);
+    }
+    h
+}
+
+/// Compute the deterministic path key hash directly from pre-hashed segment FNV-1a values.
+pub fn mod_path_key_hash_from_hashes(hashes: &[u32]) -> u32 {
+    let mut h = MOD_PATH_SEED;
+    for &sh in hashes {
+        h = fnv1a_combine(h, sh);
+    }
+    h
+}
+
+/// Construct a `ModRemapRule` mapping `segments` inside token range `[scope_start, scope_end)`
+/// to `target_name`.
+pub fn make_remap_rule(segments: &[&str], target_name: &str, scope_start: u32, scope_end: u32) -> ModRemapRule {
+    assert!(!segments.is_empty() && segments.len() <= MOD_MAX_SEGS);
+    ModRemapRule {
+        key_hash: mod_path_key_hash(segments),
+        target_hash: fnv1a_32(target_name.as_bytes()),
+        seg_count: segments.len() as u32,
+        scope_start,
+        scope_end,
+        flags: 0,
+        _pad0: 0,
+        _pad1: 0,
+    }
+}
+
+/// Build an open-addressing hash table `(keys, ids, mask)` for `rules` (preserving duplicate
+/// `key_hash`es with distinct scopes).
+pub fn build_rule_hash_table(rules: &[ModRemapRule]) -> (Vec<u32>, Vec<u32>, u32) {
+    let cap = (rules.len() * 4).next_power_of_two().max(16);
+    let mask = (cap - 1) as u32;
+    let mut keys = vec![0u32; cap];
+    let mut ids = vec![0u32; cap];
+    for (rid, rule) in rules.iter().enumerate() {
+        if rule.key_hash == 0 {
+            continue;
+        }
+        let mut slot = (rule.key_hash & mask) as usize;
+        for _ in 0..cap {
+            if keys[slot] == 0 {
+                keys[slot] = rule.key_hash;
+                ids[slot] = rid as u32;
+                break;
+            }
+            slot = (slot + 1) & (mask as usize);
+        }
+    }
+    (keys, ids, mask)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mod_rule_lookup_cpu(
+    ht_keys: &[u32],
+    ht_ids: &[u32],
+    rules: &[ModRemapRule],
+    ht_mask: u32,
+    key_hash: u32,
+    seg_count: u32,
+    gid: u32,
+    before_single_colon: bool,
+) -> u32 {
+    if key_hash == 0 || rules.is_empty() {
+        return MOD_INVALID_ID;
+    }
+    let mut slot = (key_hash & ht_mask) as usize;
+    let mut best_id = MOD_INVALID_ID;
+    let mut best_span = u32::MAX;
+
+    for _ in 0..=(ht_mask as usize) {
+        let h = ht_keys[slot];
+        if h == 0 {
+            break;
+        }
+        if h == key_hash {
+            let rid = ht_ids[slot] as usize;
+            if rid < rules.len() {
+                let r = rules[rid];
+                if r.seg_count == seg_count && gid >= r.scope_start && gid < r.scope_end {
+                    let colon_ok =
+                        !before_single_colon || seg_count > 1 || (r.flags & MOD_FLAG_ALLOW_BEFORE_COLON) != 0;
+                    if colon_ok {
+                        let span = r.scope_end - r.scope_start;
+                        if best_id == MOD_INVALID_ID || span < best_span {
+                            best_id = rid as u32;
+                            best_span = span;
+                        }
+                    }
+                }
+            }
+        }
+        slot = (slot + 1) & (ht_mask as usize);
+    }
+    best_id
+}
+
+/// Pure-CPU reference implementation of `mod_remap_tokens` + `mod_remap_compact` (bit-for-bit parity
+/// with `src/shaders/modules.metal`).
+pub fn remap_tokens_cpu(tokens: &[Token], tok_hi32: &[u32], rules: &[ModRemapRule]) -> (Vec<Token>, Vec<u32>, usize) {
+    let n = tokens.len();
+    if n == 0 || rules.is_empty() {
+        return (tokens.to_vec(), tok_hi32.to_vec(), 0);
+    }
+    let (ht_keys, ht_ids, ht_mask) = build_rule_hash_table(rules);
+    let mut actions = vec![MOD_ACT_KEEP; n];
+    let mut new_hashes = vec![0u32; n];
+    let mut remapped = 0usize;
+
+    for gid in 0..n {
+        let first = tokens[gid];
+        let is_self_path = first.kind == TOK_KW_SELF_VAL
+            && gid + 2 < n
+            && tokens[gid + 1].kind == TOK_COLON_COLON
+            && tokens[gid + 2].kind == TOK_IDENT;
+        if first.kind != TOK_IDENT && !is_self_path {
+            continue;
+        }
+        if gid > 0 {
+            let pk = tokens[gid - 1].kind;
+            if pk == TOK_DOT || pk == TOK_COLON_COLON {
+                continue;
+            }
+        }
+
+        let before_single_colon = gid + 1 < n && tokens[gid + 1].kind == TOK_COLON;
+        let first_hash = if is_self_path { MOD_HASH_SELF } else { first.data };
+        let mut path_hash = fnv1a_combine(MOD_PATH_SEED, first_hash);
+
+        let mut best_segs = 0usize;
+        let mut best_target = 0u32;
+
+        if !is_self_path {
+            let rid1 =
+                mod_rule_lookup_cpu(&ht_keys, &ht_ids, rules, ht_mask, path_hash, 1, gid as u32, before_single_colon);
+            if rid1 != MOD_INVALID_ID {
+                best_segs = 1;
+                best_target = rules[rid1 as usize].target_hash;
+            }
+        }
+
+        let mut cur_pos = gid;
+        for seg in 2..=MOD_MAX_SEGS {
+            let cc_pos = cur_pos + 1;
+            let id_pos = cur_pos + 2;
+            if id_pos >= n || tokens[cc_pos].kind != TOK_COLON_COLON || tokens[id_pos].kind != TOK_IDENT {
+                break;
+            }
+            path_hash = fnv1a_combine(path_hash, tokens[id_pos].data);
+            cur_pos = id_pos;
+
+            let rid = mod_rule_lookup_cpu(&ht_keys, &ht_ids, rules, ht_mask, path_hash, seg as u32, gid as u32, false);
+            if rid != MOD_INVALID_ID {
+                best_segs = seg;
+                best_target = rules[rid as usize].target_hash;
+            }
+        }
+
+        if best_segs == 0 {
+            continue;
+        }
+
+        actions[gid] = MOD_ACT_RENAME;
+        new_hashes[gid] = best_target;
+        let span_len = best_segs * 2 - 1;
+        for k in 1..span_len {
+            actions[gid + k] = MOD_ACT_DROP;
+        }
+        remapped += 1;
+    }
+
+    let mut out_toks = Vec::with_capacity(n);
+    let mut out_hi32 = Vec::with_capacity(n);
+    for i in 0..n {
+        let act = actions[i];
+        if act == MOD_ACT_DROP {
+            continue;
+        }
+        let mut tok = tokens[i];
+        let mut hi = tok_hi32[i];
+        if act == MOD_ACT_RENAME {
+            tok.kind = TOK_IDENT;
+            tok.data = new_hashes[i];
+            hi = 0;
+        }
+        out_toks.push(tok);
+        out_hi32.push(hi);
+    }
+
+    (out_toks, out_hi32, remapped)
+}
+
+/// Output of GPU token-level module-path remapping.
+pub struct GpuRemapOutput {
+    pub tokens: GpuBuffer<Token>,
+    pub tok_hi32: GpuBuffer<u32>,
+    pub num_tokens: usize,
+    pub remapped_sites: usize,
+    pub gpu_ms: f64,
+}
+
+/// Standalone Apple Metal GPU token-level module-path remapper.
+pub struct GpuModuleRemapper {
+    ctx: MetalContext,
+}
+
+impl GpuModuleRemapper {
+    pub fn new() -> Result<Self, String> {
+        let mut kernels = Vec::with_capacity(SCAN_KERNELS.len() + MODULES_KERNELS.len());
+        kernels.extend_from_slice(SCAN_KERNELS);
+        kernels.extend_from_slice(MODULES_KERNELS);
+        let ctx = MetalContext::new(
+            &[("common.metal", crate::SHADER_COMMON), ("scan.metal", SHADER_SCAN), ("modules.metal", SHADER_MODULES)],
+            &kernels,
+        )?;
+        Ok(Self { ctx })
+    }
+
+    pub fn ctx(&self) -> &MetalContext {
+        &self.ctx
+    }
+
+    pub fn remap_tokens(
+        &self,
+        tokens: &GpuBuffer<Token>,
+        tok_hi32: &GpuBuffer<u32>,
+        rules: &[ModRemapRule],
+    ) -> Result<GpuRemapOutput, String> {
+        Self::remap_tokens_with_ctx(&self.ctx, tokens, tok_hi32, rules)
+    }
+
+    pub fn remap_tokens_with_ctx(
+        ctx: &MetalContext,
+        tokens: &GpuBuffer<Token>,
+        tok_hi32: &GpuBuffer<u32>,
+        rules: &[ModRemapRule],
+    ) -> Result<GpuRemapOutput, String> {
+        let n = tokens.len();
+        if n != tok_hi32.len() {
+            return Err(format!("module remapper buffer length mismatch: tokens={}, hi32={}", n, tok_hi32.len()));
+        }
+        if n == 0 || rules.is_empty() {
+            return Ok(GpuRemapOutput {
+                tokens: ctx.upload_slice(tokens.as_slice())?,
+                tok_hi32: ctx.upload_slice(tok_hi32.as_slice())?,
+                num_tokens: n,
+                remapped_sites: 0,
+                gpu_ms: 0.0,
+            });
+        }
+
+        let (ht_keys, ht_ids, ht_mask) = build_rule_hash_table(rules);
+        let rules_buf = ctx.upload_slice(rules)?;
+        let ht_keys_buf = ctx.upload_slice(&ht_keys)?;
+        let ht_ids_buf = ctx.upload_slice(&ht_ids)?;
+        let tok_actions = ctx.alloc_zeroed::<u32>(n)?;
+        let tok_new_hashes = ctx.alloc_zeroed::<u32>(n)?;
+        let remapped_count = ctx.alloc_zeroed::<u32>(1)?;
+        let keep_flags = ctx.alloc_buffer::<u32>(n)?;
+        let keep_offsets = ctx.alloc_buffer::<u32>(n)?;
+
+        let n_u32 = n as u32;
+        let params =
+            ModRemapParams { num_tokens: n_u32, num_rules: rules.len() as u32, rule_ht_mask: ht_mask, _pad0: 0 };
+
+        let batch1 = ctx.begin_batch()?;
+        batch1.bind_pipeline(ctx.pipeline("mod_remap_tokens"));
+        batch1.set_buffer(0, tokens);
+        batch1.set_buffer(1, &rules_buf);
+        batch1.set_buffer(2, &ht_keys_buf);
+        batch1.set_buffer(3, &ht_ids_buf);
+        batch1.set_buffer(4, &tok_actions);
+        batch1.set_buffer(5, &tok_new_hashes);
+        batch1.set_buffer(6, &remapped_count);
+        batch1.set_bytes(7, &params);
+        batch1.dispatch_threads(n, SCAN_TG_SIZE);
+
+        batch1.bind_pipeline(ctx.pipeline("mod_remap_keep_flags"));
+        batch1.set_buffer(0, &tok_actions);
+        batch1.set_buffer(1, &keep_flags);
+        batch1.set_bytes(2, &n_u32);
+        batch1.dispatch_threads(n, SCAN_TG_SIZE);
+
+        let keep_scan = encode_scan_u32(ctx, &batch1, &keep_flags, &keep_offsets, n)?;
+        let ms1 = batch1.commit_and_wait()?;
+
+        let out_len = scan_u32_total(&keep_scan) as usize;
+        let remapped_sites = remapped_count.as_slice()[0] as usize;
+        let out_tokens = ctx.alloc_buffer::<Token>(out_len)?;
+        let out_hi32 = ctx.alloc_buffer::<u32>(out_len)?;
+
+        let batch2 = ctx.begin_batch()?;
+        batch2.bind_pipeline(ctx.pipeline("mod_remap_compact"));
+        batch2.set_buffer(0, tokens);
+        batch2.set_buffer(1, tok_hi32);
+        batch2.set_buffer(2, &tok_actions);
+        batch2.set_buffer(3, &tok_new_hashes);
+        batch2.set_buffer(4, &keep_offsets);
+        batch2.set_buffer(5, &out_tokens);
+        batch2.set_buffer(6, &out_hi32);
+        batch2.set_bytes(7, &n_u32);
+        batch2.dispatch_threads(n, SCAN_TG_SIZE);
+        let ms2 = batch2.commit_and_wait()?;
+
+        Ok(GpuRemapOutput {
+            tokens: out_tokens,
+            tok_hi32: out_hi32,
+            num_tokens: out_len,
+            remapped_sites,
+            gpu_ms: ms1 + ms2,
+        })
+    }
+}
+
+// =============================================================================
+// 2. MULTI-FILE CRATE LOADER (`LoadedCrate`, `FileSpan`, `load_crate_from_file`)
+// =============================================================================
+
+/// Byte range in a loaded crate's concatenated source mapped back to its originating file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSpan {
+    pub file_path: PathBuf,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+/// Human-readable diagnostic location (`file:line:col`, 1-based line and column).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLocation {
+    pub file_path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+}
+
+impl std::fmt::Display for SourceLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.file_path.display(), self.line, self.col)
+    }
+}
+
+/// Result of recursively loading a multi-file Rust crate from an entry `.rs` file.
+#[derive(Clone, Debug)]
+pub struct LoadedCrate {
+    pub entry_file: PathBuf,
+    pub source: String,
+    pub spans: Vec<FileSpan>,
+    pub files_loaded: Vec<PathBuf>,
+    span_orig_offsets: Vec<usize>,
+    file_sources: HashMap<PathBuf, String>,
+}
+
+impl LoadedCrate {
+    /// Map a byte offset in `self.source` back to its exact original `(file_path, line, col)`.
+    pub fn resolve_offset(&self, byte_offset: usize) -> Option<SourceLocation> {
+        let clamped = byte_offset.min(self.source.len());
+        let mut chosen_idx: Option<usize> = None;
+        for (i, sp) in self.spans.iter().enumerate() {
+            if clamped >= sp.byte_start && clamped < sp.byte_end {
+                chosen_idx = Some(i);
+                break;
+            }
+            if clamped == sp.byte_end && sp.byte_start < sp.byte_end {
+                chosen_idx = Some(i);
+            }
+        }
+        let idx = chosen_idx?;
+        let sp = &self.spans[idx];
+        let orig_off = self.span_orig_offsets[idx] + clamped.saturating_sub(sp.byte_start);
+        let content = self.file_sources.get(&sp.file_path)?;
+        let (line, col) = offset_to_line_col(content.as_bytes(), orig_off);
+        Some(SourceLocation { file_path: sp.file_path.clone(), line, col })
+    }
+
+    /// Format a byte offset as `"path:line:col"` (falling back to `"<unknown>:1:1"`).
+    pub fn format_location(&self, byte_offset: usize) -> String {
+        match self.resolve_offset(byte_offset) {
+            Some(loc) => loc.to_string(),
+            None => format!("{}:1:1", self.entry_file.display()),
+        }
+    }
+}
+
+/// Combined result of `preprocess_crate`: final flattened Rust source plus original crate spans.
+#[derive(Clone, Debug)]
+pub struct PreprocessedCrate {
+    pub source: String,
+    pub loaded: LoadedCrate,
+}
+
+impl PreprocessedCrate {
+    pub fn spans(&self) -> &[FileSpan] {
+        &self.loaded.spans
+    }
+
+    pub fn resolve_offset(&self, byte_offset: usize) -> Option<SourceLocation> {
+        self.loaded.resolve_offset(byte_offset)
+    }
+}
+
+fn offset_to_line_col(bytes: &[u8], offset: usize) -> (usize, usize) {
+    let end = offset.min(bytes.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for &b in &bytes[..end] {
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Recursively load a Rust crate starting from `entry` (e.g., `src/main.rs` or `src/lib.rs`),
+/// expanding all external `mod foo;` / `pub mod foo;` declarations into inline `mod foo { ... }`
+/// blocks while recording exact `FileSpan`s for diagnostics.
+pub fn load_crate_from_file(entry: &Path) -> Result<LoadedCrate, String> {
+    let mut state = LoaderState {
+        out: String::new(),
+        spans: Vec::new(),
+        span_orig_offsets: Vec::new(),
+        files_loaded: Vec::new(),
+        file_sources: HashMap::new(),
+        visiting: HashSet::new(),
+    };
+    load_file_recursive(entry, true, &mut state)?;
+    Ok(LoadedCrate {
+        entry_file: entry.to_path_buf(),
+        source: state.out,
+        spans: state.spans,
+        files_loaded: state.files_loaded,
+        span_orig_offsets: state.span_orig_offsets,
+        file_sources: state.file_sources,
+    })
+}
+
+struct LoaderState {
+    out: String,
+    spans: Vec<FileSpan>,
+    span_orig_offsets: Vec<usize>,
+    files_loaded: Vec<PathBuf>,
+    file_sources: HashMap<PathBuf, String>,
+    visiting: HashSet<PathBuf>,
+}
+
+impl LoaderState {
+    fn push_slice(&mut self, file: &Path, text: &str, orig_offset: usize) {
+        if text.is_empty() {
+            return;
+        }
+        let byte_start = self.out.len();
+        self.out.push_str(text);
+        let byte_end = self.out.len();
+        self.spans.push(FileSpan { file_path: file.to_path_buf(), byte_start, byte_end });
+        self.span_orig_offsets.push(orig_offset);
+    }
+}
+
+/// Determine the directory where child `mod foo;` files live for `cur_file` and any enclosing
+/// inline `mod a { mod b { ... } }` stack.
+fn module_search_dir(cur_file: &Path, is_root: bool, inline_mod_stack: &[String]) -> PathBuf {
+    let parent = cur_file.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = cur_file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let mut dir = if is_root || file_name == "mod.rs" || file_name == "main.rs" || file_name == "lib.rs" {
+        parent.to_path_buf()
+    } else if let Some(stem) = cur_file.file_stem() {
+        parent.join(stem)
+    } else {
+        parent.to_path_buf()
+    };
+    for m in inline_mod_stack {
+        dir.push(m);
+    }
+    dir
+}
+
+fn resolve_mod_file(search_dir: &Path, mod_name: &str) -> Result<PathBuf, String> {
+    let cand_file = search_dir.join(format!("{}.rs", mod_name));
+    if cand_file.is_file() {
+        return Ok(cand_file);
+    }
+    let cand_mod = search_dir.join(mod_name).join("mod.rs");
+    if cand_mod.is_file() {
+        return Ok(cand_mod);
+    }
+    Err(format!("cannot find module `{}`: checked `{}` and `{}`", mod_name, cand_file.display(), cand_mod.display()))
+}
+
+/// Information about a `mod foo;` or `mod foo {` encountered while scanning a source file.
+struct ExtModDecl {
+    /// Byte index in `src` of the `;` that terminates `mod foo;`.
+    semi_pos: usize,
+    mod_name: String,
+    inline_stack: Vec<String>,
+}
+
+fn scan_external_mod_decls(src: &str) -> Result<Vec<ExtModDecl>, String> {
+    let toks = lex_pre_tokens(src)?;
+    let n = toks.len();
+    let mut decls = Vec::new();
+    let mut inline_stack: Vec<String> = Vec::new();
+    // Stack of brace depths that correspond to inline `mod name {` frames.
+    let mut mod_brace_depths: Vec<usize> = Vec::new();
+    let mut brace_depth = 0usize;
+
+    let mut i = 0usize;
+    while i < n {
+        let t = &toks[i];
+
+        // Skip `macro_rules! name { ... }` bodies completely.
+        if t.kind == PreTokKind::Ident
+            && t.text == "macro_rules"
+            && i + 3 < n
+            && toks[i + 1].kind == PreTokKind::Punct
+            && toks[i + 1].text == "!"
+            && toks[i + 2].kind == PreTokKind::Ident
+            && matches!(toks[i + 3].kind, PreTokKind::LBrace | PreTokKind::LParen | PreTokKind::LBracket)
+        {
+            i = skip_balanced_group(&toks, i + 3);
+            if i < n && toks[i].kind == PreTokKind::Punct && toks[i].text == ";" {
+                i += 1;
+            }
+            continue;
+        }
+
+        if t.kind == PreTokKind::LBrace {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if t.kind == PreTokKind::RBrace {
+            if let Some(&md) = mod_brace_depths.last() {
+                if md == brace_depth {
+                    mod_brace_depths.pop();
+                    inline_stack.pop();
+                }
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        // Only recognize `mod name;` / `mod name {` at module item depth (equals `inline_stack.len()`).
+        if brace_depth == inline_stack.len() && t.kind == PreTokKind::Ident && t.text == "mod" {
+            if i + 2 < n && toks[i + 1].kind == PreTokKind::Ident {
+                let mod_name = toks[i + 1].text.clone();
+                if toks[i + 2].kind == PreTokKind::Punct && toks[i + 2].text == ";" {
+                    decls.push(ExtModDecl {
+                        semi_pos: toks[i + 2].span_start,
+                        mod_name,
+                        inline_stack: inline_stack.clone(),
+                    });
+                    i += 3;
+                    continue;
+                } else if toks[i + 2].kind == PreTokKind::LBrace {
+                    brace_depth += 1;
+                    inline_stack.push(mod_name);
+                    mod_brace_depths.push(brace_depth);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    Ok(decls)
+}
+
+fn load_file_recursive(file: &Path, is_root: bool, state: &mut LoaderState) -> Result<(), String> {
+    let canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !state.visiting.insert(canon.clone()) {
+        return Err(format!("cyclic module dependency involving `{}`", file.display()));
+    }
+
+    let content = fs::read_to_string(file).map_err(|e| format!("failed to read `{}`: {}", file.display(), e))?;
+    state.files_loaded.push(file.to_path_buf());
+    state.file_sources.insert(file.to_path_buf(), content.clone());
+
+    let decls = scan_external_mod_decls(&content)?;
+    if decls.is_empty() {
+        state.push_slice(file, &content, 0);
+        state.visiting.remove(&canon);
+        return Ok(());
+    }
+
+    let mut cursor = 0usize;
+    for decl in decls {
+        // Emit everything in `content` up to (but excluding) the `;` of `mod foo;`.
+        if decl.semi_pos > cursor {
+            state.push_slice(file, &content[cursor..decl.semi_pos], cursor);
+        }
+
+        let search_dir = module_search_dir(file, is_root, &decl.inline_stack);
+        let child_path = resolve_mod_file(&search_dir, &decl.mod_name)?;
+
+        state.out.push_str(" {\n");
+        load_file_recursive(&child_path, false, state)?;
+        if !state.out.ends_with('\n') {
+            state.out.push('\n');
+        }
+        state.out.push_str("}\n");
+
+        cursor = decl.semi_pos + 1; // skip `;`
+    }
+
+    if cursor < content.len() {
+        state.push_slice(file, &content[cursor..], cursor);
+    }
+
+    state.visiting.remove(&canon);
+    Ok(())
+}
+
+// =============================================================================
+// 3. LOSSLESS RUST PREPROCESSING LEXER, ATTRIBUTE STRIPPER & RENDERER
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreTokKind {
+    Ident,
+    Int,
+    String,
+    Char,
+    Lifetime,
+    Punct,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreTok {
+    pub kind: PreTokKind,
+    pub text: String,
+    pub span_start: usize,
+    pub span_end: usize,
+}
+
+impl PreTok {
+    fn synth(kind: PreTokKind, text: impl Into<String>) -> Self {
+        Self { kind, text: text.into(), span_start: 0, span_end: 0 }
+    }
+
+    fn ident(name: impl Into<String>) -> Self {
+        Self::synth(PreTokKind::Ident, name)
+    }
+
+    fn punct(p: &str) -> Self {
+        Self::synth(PreTokKind::Punct, p)
+    }
+
+    fn is_ident(&self, s: &str) -> bool {
+        self.kind == PreTokKind::Ident && self.text == s
+    }
+
+    fn is_punct(&self, s: &str) -> bool {
+        self.kind == PreTokKind::Punct && self.text == s
+    }
+}
+
+fn is_ident_start_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn escape_as_rust_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Tokenize UTF-8 Rust source into preprocessing tokens, stripping line & nested block comments
+/// and normalizing raw strings (`r"..."`, `r#"..."#`) into standard escaped string literals.
+pub fn lex_pre_tokens(src: &str) -> Result<Vec<PreTok>, String> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n / 4);
+    let mut p = 0usize;
+
+    while p < n {
+        let c = bytes[p];
+        if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+            p += 1;
+            continue;
+        }
+
+        // Line & nested block comments
+        if c == b'/' && p + 1 < n {
+            if bytes[p + 1] == b'/' {
+                p += 2;
+                while p < n && bytes[p] != b'\n' {
+                    p += 1;
+                }
+                continue;
+            }
+            if bytes[p + 1] == b'*' {
+                p += 2;
+                let mut depth = 1usize;
+                while p < n && depth > 0 {
+                    if bytes[p] == b'/' && p + 1 < n && bytes[p + 1] == b'*' {
+                        depth += 1;
+                        p += 2;
+                    } else if bytes[p] == b'*' && p + 1 < n && bytes[p + 1] == b'/' {
+                        depth -= 1;
+                        p += 2;
+                    } else {
+                        p += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err("unterminated block comment".to_string());
+                }
+                continue;
+            }
+        }
+
+        // Raw string literal `r"..."` or `r#"..."#`
+        if c == b'r' && p + 1 < n && (bytes[p + 1] == b'"' || bytes[p + 1] == b'#') {
+            let start = p;
+            let mut q = p + 1;
+            let mut hashes = 0usize;
+            while q < n && bytes[q] == b'#' {
+                hashes += 1;
+                q += 1;
+            }
+            if q < n && bytes[q] == b'"' {
+                q += 1;
+                let content_start = q;
+                let mut closed = None;
+                while q < n {
+                    if bytes[q] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes && q + 1 + matched < n && bytes[q + 1 + matched] == b'#' {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            closed = Some((q, q + 1 + hashes));
+                            break;
+                        }
+                    }
+                    q += 1;
+                }
+                let Some((content_end, next_p)) = closed else {
+                    return Err("unterminated raw string literal".to_string());
+                };
+                let normalized = escape_as_rust_string(&src[content_start..content_end]);
+                out.push(PreTok { kind: PreTokKind::String, text: normalized, span_start: start, span_end: next_p });
+                p = next_p;
+                continue;
+            }
+        }
+
+        // Standard string literal `"..."`
+        if c == b'"' {
+            let start = p;
+            p += 1;
+            let mut closed = false;
+            while p < n {
+                if bytes[p] == b'\\' && p + 1 < n {
+                    p += 2;
+                } else if bytes[p] == b'"' {
+                    p += 1;
+                    closed = true;
+                    break;
+                } else {
+                    p += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated string literal".to_string());
+            }
+            out.push(PreTok {
+                kind: PreTokKind::String,
+                text: src[start..p].to_string(),
+                span_start: start,
+                span_end: p,
+            });
+            continue;
+        }
+
+        // Char literal (`'a'`, `'\n'`) vs lifetime (`'a`, `'static`, `'_`)
+        if c == b'\'' {
+            let start = p;
+            if p + 3 < n && bytes[p + 1] == b'\\' && bytes[p + 3] == b'\'' {
+                p += 4;
+                out.push(PreTok {
+                    kind: PreTokKind::Char,
+                    text: src[start..p].to_string(),
+                    span_start: start,
+                    span_end: p,
+                });
+                continue;
+            }
+            if p + 2 < n && bytes[p + 1] != b'\'' && bytes[p + 1] != b'\\' && bytes[p + 2] == b'\'' {
+                p += 3;
+                out.push(PreTok {
+                    kind: PreTokKind::Char,
+                    text: src[start..p].to_string(),
+                    span_start: start,
+                    span_end: p,
+                });
+                continue;
+            }
+            if p + 1 < n && is_ident_start_byte(bytes[p + 1]) {
+                p += 2;
+                while p < n && is_ident_cont_byte(bytes[p]) {
+                    p += 1;
+                }
+                out.push(PreTok {
+                    kind: PreTokKind::Lifetime,
+                    text: src[start..p].to_string(),
+                    span_start: start,
+                    span_end: p,
+                });
+                continue;
+            }
+            out.push(PreTok { kind: PreTokKind::Punct, text: "'".to_string(), span_start: start, span_end: start + 1 });
+            p += 1;
+            continue;
+        }
+
+        // Identifier or keyword
+        if is_ident_start_byte(c) {
+            let start = p;
+            p += 1;
+            while p < n && is_ident_cont_byte(bytes[p]) {
+                p += 1;
+            }
+            out.push(PreTok {
+                kind: PreTokKind::Ident,
+                text: src[start..p].to_string(),
+                span_start: start,
+                span_end: p,
+            });
+            continue;
+        }
+
+        // Integer literal
+        if c.is_ascii_digit() {
+            let start = p;
+            p += 1;
+            while p < n && is_ident_cont_byte(bytes[p]) {
+                p += 1;
+            }
+            out.push(PreTok { kind: PreTokKind::Int, text: src[start..p].to_string(), span_start: start, span_end: p });
+            continue;
+        }
+
+        // Delimiters
+        let delim = match c {
+            b'(' => Some(PreTokKind::LParen),
+            b')' => Some(PreTokKind::RParen),
+            b'{' => Some(PreTokKind::LBrace),
+            b'}' => Some(PreTokKind::RBrace),
+            b'[' => Some(PreTokKind::LBracket),
+            b']' => Some(PreTokKind::RBracket),
+            _ => None,
+        };
+        if let Some(kind) = delim {
+            out.push(PreTok { kind, text: src[p..p + 1].to_string(), span_start: p, span_end: p + 1 });
+            p += 1;
+            continue;
+        }
+
+        // Multi-char and single-char punctuation
+        let c1 = if p + 1 < n { bytes[p + 1] } else { 0 };
+        let c2 = if p + 2 < n { bytes[p + 2] } else { 0 };
+        let len = match c {
+            b'.' if c1 == b'.' && c2 == b'=' => 3,
+            b'<' if c1 == b'<' && c2 == b'=' => 3,
+            b'>' if c1 == b'>' && c2 == b'=' => 3,
+            b':' if c1 == b':' => 2,
+            b'-' if c1 == b'>' || c1 == b'=' => 2,
+            b'=' if c1 == b'=' || c1 == b'>' => 2,
+            b'!' if c1 == b'=' => 2,
+            b'<' if c1 == b'<' || c1 == b'=' => 2,
+            b'>' if c1 == b'>' || c1 == b'=' => 2,
+            b'&' if c1 == b'&' || c1 == b'=' => 2,
+            b'|' if c1 == b'|' || c1 == b'=' => 2,
+            b'.' if c1 == b'.' => 2,
+            b'+' | b'*' | b'/' | b'%' | b'^' if c1 == b'=' => 2,
+            _ => 1,
+        };
+        out.push(PreTok {
+            kind: PreTokKind::Punct,
+            text: src[p..p + len].to_string(),
+            span_start: p,
+            span_end: p + len,
+        });
+        p += len;
+    }
+
+    Ok(out)
+}
+
+/// Skip a balanced `(...)`, `[...]`, or `{...}` group starting at `start`, returning the index
+/// immediately after the matching closing delimiter.
+fn skip_balanced_group(tokens: &[PreTok], start: usize) -> usize {
+    if start >= tokens.len() {
+        return tokens.len();
+    }
+    let (open, close) = match tokens[start].kind {
+        PreTokKind::LParen => (PreTokKind::LParen, PreTokKind::RParen),
+        PreTokKind::LBracket => (PreTokKind::LBracket, PreTokKind::RBracket),
+        PreTokKind::LBrace => (PreTokKind::LBrace, PreTokKind::RBrace),
+        _ => return start + 1,
+    };
+    let mut depth = 1usize;
+    let mut i = start + 1;
+    while i < tokens.len() && depth > 0 {
+        if tokens[i].kind == open {
+            depth += 1;
+        } else if tokens[i].kind == close {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Strip outer `#[...]` and inner `#![...]` attributes cleanly from a token stream.
+pub fn strip_attributes(tokens: &[PreTok]) -> Vec<PreTok> {
+    let n = tokens.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if tokens[i].is_punct("#") {
+            if i + 1 < n && tokens[i + 1].kind == PreTokKind::LBracket {
+                i = skip_balanced_group(tokens, i + 1);
+                continue;
+            }
+            if i + 2 < n && tokens[i + 1].is_punct("!") && tokens[i + 2].kind == PreTokKind::LBracket {
+                i = skip_balanced_group(tokens, i + 2);
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Render preprocessing tokens back to clean, valid Rust source with guaranteed non-merging spacing.
+pub fn render_tokens(tokens: &[PreTok]) -> String {
+    let mut out = String::with_capacity(tokens.len() * 6);
+    let mut angle_depth = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let prev = if idx > 0 { Some(&tokens[idx - 1]) } else { None };
+        let prev2 = if idx > 1 { Some(&tokens[idx - 2]) } else { None };
+        let opens_generic = tok.is_punct("<")
+            && prev.is_some_and(|p| {
+                p.is_punct("::")
+                    || (p.kind == PreTokKind::Ident
+                        && (p.text.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                            || p.text == "impl"
+                            || prev2.is_some_and(|p2| {
+                                p2.kind == PreTokKind::Ident
+                                    && matches!(p2.text.as_str(), "fn" | "struct" | "enum" | "type")
+                            })))
+            });
+        let closes_generic = angle_depth > 0 && (tok.is_punct(">") || tok.is_punct(">>"));
+
+        if let Some(p) = prev {
+            let need_nl = p.is_punct(";") || p.kind == PreTokKind::RBrace;
+            if need_nl && !tok.is_punct(";") && !tok.is_punct(",") && tok.kind != PreTokKind::RParen {
+                out.push('\n');
+            } else if opens_generic || closes_generic {
+                if p.kind == PreTokKind::Punct
+                    && tok.kind == PreTokKind::Punct
+                    && puncts_could_merge(&p.text, &tok.text)
+                {
+                    out.push(' ');
+                }
+            } else if angle_depth > 0 && p.is_punct("<") {
+                // Keep `<T` tight inside generic parameter/argument lists.
+            } else if needs_space(p, tok) {
+                out.push(' ');
+            }
+        }
+
+        out.push_str(&tok.text);
+
+        if opens_generic {
+            angle_depth += 1;
+        } else if angle_depth > 0 && tok.is_punct(">") {
+            angle_depth -= 1;
+        } else if angle_depth > 0 && tok.is_punct(">>") {
+            angle_depth = angle_depth.saturating_sub(2);
+        } else if angle_depth > 0
+            && (tok.is_punct(";") || tok.kind == PreTokKind::LBrace || tok.kind == PreTokKind::RBrace)
+        {
+            angle_depth = 0;
+        }
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn puncts_could_merge(prev: &str, cur: &str) -> bool {
+    let Some(a) = prev.as_bytes().last().copied() else { return false };
+    let Some(b) = cur.as_bytes().first().copied() else { return false };
+    matches!(
+        (a, b),
+        (b':', b':')
+            | (b'-', b'>')
+            | (b'=', b'>')
+            | (b'.', b'.')
+            | (b'<', b'<')
+            | (b'>', b'>')
+            | (b'&', b'&')
+            | (b'|', b'|')
+            | (b'/', b'/')
+            | (b'/', b'*')
+            | (b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'=' | b'<' | b'>', b'=')
+    )
+}
+
+fn needs_space(prev: &PreTok, cur: &PreTok) -> bool {
+    // Always separate two word-like tokens.
+    let prev_word = matches!(prev.kind, PreTokKind::Ident | PreTokKind::Int | PreTokKind::Lifetime);
+    let cur_word = matches!(cur.kind, PreTokKind::Ident | PreTokKind::Int | PreTokKind::Lifetime);
+    if prev_word && cur_word {
+        return true;
+    }
+
+    // Never merge two adjacent punctuators into a different operator/comment; otherwise keep tight around `::`.
+    if prev.kind == PreTokKind::Punct && cur.kind == PreTokKind::Punct {
+        if puncts_could_merge(&prev.text, &cur.text) {
+            return true;
+        }
+        if prev.text == "::" || cur.text == "::" {
+            return false;
+        }
+        return true;
+    }
+
+    // No space immediately inside parens/brackets or around `.` / `::`.
+    if matches!(prev.kind, PreTokKind::LParen | PreTokKind::LBracket) {
+        return false;
+    }
+    if matches!(cur.kind, PreTokKind::RParen | PreTokKind::RBracket) {
+        return false;
+    }
+    if prev.is_punct(".") || cur.is_punct(".") || prev.is_punct("::") || cur.is_punct("::") {
+        return false;
+    }
+    if cur.is_punct(",") || cur.is_punct(";") {
+        return false;
+    }
+    // Keep `foo(` and `arr[` tight, but separate keywords like `if (x)` / `return [1]`.
+    if prev.kind == PreTokKind::Ident
+        && matches!(cur.kind, PreTokKind::LParen | PreTokKind::LBracket)
+        && !matches!(prev.text.as_str(), "if" | "while" | "match" | "return" | "in" | "let" | "for")
+    {
+        return false;
+    }
+    if prev.is_punct("!") && matches!(cur.kind, PreTokKind::Ident | PreTokKind::LParen) {
+        return false;
+    }
+    if prev.is_punct("&") && (cur_word || cur.kind == PreTokKind::LBracket) {
+        return false;
+    }
+    if cur.is_punct(":") {
+        return false;
+    }
+    // Default readable spacing everywhere else (`a + b`, `x: i64`, `fn f() { ... }`).
+    true
+}
+
+// =============================================================================
+// 4. DECLARATIVE MACRO EXPANDER (`macro_rules!` + BUILT-IN STANDARD MACROS)
+// =============================================================================
+
+const MAX_MACRO_EXPANSION_ROUNDS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delim {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+impl Delim {
+    fn from_open(k: PreTokKind) -> Option<Self> {
+        match k {
+            PreTokKind::LParen => Some(Self::Paren),
+            PreTokKind::LBracket => Some(Self::Bracket),
+            PreTokKind::LBrace => Some(Self::Brace),
+            _ => None,
+        }
+    }
+
+    fn open_tok(self) -> PreTok {
+        match self {
+            Self::Paren => PreTok::synth(PreTokKind::LParen, "("),
+            Self::Bracket => PreTok::synth(PreTokKind::LBracket, "["),
+            Self::Brace => PreTok::synth(PreTokKind::LBrace, "{"),
+        }
+    }
+
+    fn close_tok(self) -> PreTok {
+        match self {
+            Self::Paren => PreTok::synth(PreTokKind::RParen, ")"),
+            Self::Bracket => PreTok::synth(PreTokKind::RBracket, "]"),
+            Self::Brace => PreTok::synth(PreTokKind::RBrace, "}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FragSpec {
+    Ident,
+    Expr,
+    Ty,
+    Literal,
+    Pat,
+    Stmt,
+    Block,
+    Tt,
+    Path,
+    Item,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepKind {
+    ZeroOrMore,
+    OneOrMore,
+    ZeroOrOne,
+}
+
+#[derive(Clone, Debug)]
+enum PatElem {
+    Token(PreTok),
+    Group(Delim, Vec<PatElem>),
+    Capture { name: String, frag: FragSpec },
+    Repeat { elems: Vec<PatElem>, sep: Option<PreTok>, kind: RepKind },
+}
+
+#[derive(Clone, Debug)]
+enum TmplElem {
+    Token(PreTok),
+    Group(Delim, Vec<TmplElem>),
+    Var(String),
+    Repeat { elems: Vec<TmplElem>, sep: Option<PreTok>, kind: RepKind },
+}
+
+#[derive(Clone, Debug)]
+struct MacroArm {
+    pattern: Vec<PatElem>,
+    template: Vec<TmplElem>,
+}
+
+#[derive(Clone, Debug)]
+struct MacroDef {
+    name: String,
+    arms: Vec<MacroArm>,
+}
+
+#[derive(Clone, Debug)]
+enum MacroBinding {
+    Tokens { tokens: Vec<PreTok>, is_expr: bool },
+    Seq(Vec<MacroBinding>),
+}
+
+/// Expand all `macro_rules!` and built-in standard macros in `src`.
+pub fn expand_macros(src: &str) -> Result<String, String> {
+    let toks = lex_pre_tokens(src)?;
+    let toks = strip_attributes(&toks);
+    let expanded = expand_macro_tokens(toks)?;
+    Ok(render_tokens(&expanded))
+}
+
+fn expand_macro_tokens(mut tokens: Vec<PreTok>) -> Result<Vec<PreTok>, String> {
+    let mut macros: HashMap<String, MacroDef> = HashMap::new();
+
+    for round in 0..MAX_MACRO_EXPANSION_ROUNDS {
+        let (next_toks, changed) = expand_macro_pass(&tokens, &mut macros)?;
+        tokens = next_toks;
+        if !changed {
+            return Ok(tokens);
+        }
+        if round + 1 == MAX_MACRO_EXPANSION_ROUNDS {
+            return Err(format!("macro expansion recursion limit exceeded ({} rounds)", MAX_MACRO_EXPANSION_ROUNDS));
+        }
+    }
+    Ok(tokens)
+}
+
+fn expand_macro_pass(tokens: &[PreTok], macros: &mut HashMap<String, MacroDef>) -> Result<(Vec<PreTok>, bool), String> {
+    let n = tokens.len();
+    let mut out = Vec::with_capacity(n);
+    let mut changed = false;
+    let mut i = 0usize;
+
+    while i < n {
+        // 1. Parse and strip `macro_rules! name { ... }`
+        if tokens[i].is_ident("macro_rules")
+            && i + 3 < n
+            && tokens[i + 1].is_punct("!")
+            && tokens[i + 2].kind == PreTokKind::Ident
+            && Delim::from_open(tokens[i + 3].kind).is_some()
+        {
+            let name = tokens[i + 2].text.clone();
+            let group_end = skip_balanced_group(tokens, i + 3);
+            let inner = &tokens[i + 4..group_end.saturating_sub(1)];
+            let def = parse_macro_rules_def(&name, inner)?;
+            macros.insert(name, def);
+            i = group_end;
+            if i < n && tokens[i].is_punct(";") {
+                i += 1;
+            }
+            changed = true;
+            continue;
+        }
+
+        // 2. Macro invocation: `name ! ( ... )` / `name ! [ ... ]` / `name ! { ... }`
+        // Guard: Rust keywords (`if !(cond)`, `while !(cond)`, `return !(x)`) are NEVER macro names!
+        if tokens[i].kind == PreTokKind::Ident
+            && !is_rust_keyword_or_prim(&tokens[i].text)
+            && i + 2 < n
+            && tokens[i + 1].is_punct("!")
+            && Delim::from_open(tokens[i + 2].kind).is_some()
+        {
+            let name = tokens[i].text.as_str();
+            let group_end = skip_balanced_group(tokens, i + 2);
+            let args = &tokens[i + 3..group_end.saturating_sub(1)];
+
+            if let Some(def) = macros.get(name) {
+                let expanded = invoke_user_macro(def, args)?;
+                out.extend(expanded);
+                i = group_end;
+                changed = true;
+                continue;
+            }
+
+            if is_builtin_macro(name) {
+                let expanded = expand_builtin_macro(name, args)?;
+                out.extend(expanded);
+                i = group_end;
+                changed = true;
+                continue;
+            }
+
+            return Err(format!("unknown macro `{}!`", name));
+        }
+
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+
+    Ok((out, changed))
+}
+
+fn parse_macro_rules_def(name: &str, body: &[PreTok]) -> Result<MacroDef, String> {
+    let mut arms = Vec::new();
+    let mut i = 0usize;
+    let n = body.len();
+
+    while i < n {
+        if Delim::from_open(body[i].kind).is_none() {
+            return Err(format!("macro_rules! `{}`: expected pattern group, got `{}`", name, body[i].text));
+        }
+        let pat_end = skip_balanced_group(body, i);
+        let pat_inner = &body[i + 1..pat_end.saturating_sub(1)];
+        let pattern = parse_pat_elems(pat_inner)?;
+        i = pat_end;
+
+        if i >= n || !body[i].is_punct("=>") {
+            return Err(format!("macro_rules! `{}`: expected `=>` after pattern", name));
+        }
+        i += 1;
+
+        if i >= n || Delim::from_open(body[i].kind).is_none() {
+            return Err(format!("macro_rules! `{}`: expected template group after `=>`", name));
+        }
+        let tmpl_end = skip_balanced_group(body, i);
+        let tmpl_inner = &body[i + 1..tmpl_end.saturating_sub(1)];
+        let template = parse_tmpl_elems(tmpl_inner)?;
+        i = tmpl_end;
+
+        arms.push(MacroArm { pattern, template });
+
+        if i < n && body[i].is_punct(";") {
+            i += 1;
+        }
+    }
+
+    if arms.is_empty() {
+        return Err(format!("macro_rules! `{}` has no arms", name));
+    }
+
+    Ok(MacroDef { name: name.to_string(), arms })
+}
+
+fn parse_pat_elems(toks: &[PreTok]) -> Result<Vec<PatElem>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = toks.len();
+
+    while i < n {
+        if toks[i].is_punct("$") {
+            if i + 1 >= n {
+                return Err("unexpected trailing `$` in macro pattern".to_string());
+            }
+            // Repetition: `$( ... ) [sep] (* | + | ?)`
+            if toks[i + 1].kind == PreTokKind::LParen {
+                let grp_end = skip_balanced_group(toks, i + 1);
+                let inner = parse_pat_elems(&toks[i + 2..grp_end.saturating_sub(1)])?;
+                let mut q = grp_end;
+                if q >= n {
+                    return Err("expected repetition operator `*`, `+`, or `?` after `$(...)`".to_string());
+                }
+                let (sep, kind) = if let Some(rk) = parse_rep_op(&toks[q]) {
+                    q += 1;
+                    (None, rk)
+                } else {
+                    let s = toks[q].clone();
+                    q += 1;
+                    if q >= n {
+                        return Err(format!("expected `*`, `+`, or `?` after separator `{}`", s.text));
+                    }
+                    let rk = parse_rep_op(&toks[q])
+                        .ok_or_else(|| format!("expected `*`, `+`, or `?` in repetition, got `{}`", toks[q].text))?;
+                    q += 1;
+                    (Some(s), rk)
+                };
+                out.push(PatElem::Repeat { elems: inner, sep, kind });
+                i = q;
+                continue;
+            }
+            // Capture: `$name:frag`
+            if toks[i + 1].kind == PreTokKind::Ident
+                && i + 3 < n
+                && toks[i + 2].is_punct(":")
+                && toks[i + 3].kind == PreTokKind::Ident
+            {
+                let name = toks[i + 1].text.clone();
+                let frag = match toks[i + 3].text.as_str() {
+                    "ident" => FragSpec::Ident,
+                    "expr" => FragSpec::Expr,
+                    "ty" => FragSpec::Ty,
+                    "literal" => FragSpec::Literal,
+                    "pat" => FragSpec::Pat,
+                    "stmt" => FragSpec::Stmt,
+                    "block" => FragSpec::Block,
+                    "tt" => FragSpec::Tt,
+                    "path" => FragSpec::Path,
+                    "item" => FragSpec::Item,
+                    other => return Err(format!("unsupported macro fragment specifier `:{}`", other)),
+                };
+                out.push(PatElem::Capture { name, frag });
+                i += 4;
+                continue;
+            }
+            return Err(format!("invalid macro metavariable near `${}`", toks[i + 1].text));
+        }
+
+        if let Some(delim) = Delim::from_open(toks[i].kind) {
+            let grp_end = skip_balanced_group(toks, i);
+            let inner = parse_pat_elems(&toks[i + 1..grp_end.saturating_sub(1)])?;
+            out.push(PatElem::Group(delim, inner));
+            i = grp_end;
+            continue;
+        }
+
+        out.push(PatElem::Token(toks[i].clone()));
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+fn parse_tmpl_elems(toks: &[PreTok]) -> Result<Vec<TmplElem>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = toks.len();
+
+    while i < n {
+        if toks[i].is_punct("$") {
+            if i + 1 >= n {
+                return Err("unexpected trailing `$` in macro template".to_string());
+            }
+            if toks[i + 1].kind == PreTokKind::LParen {
+                let grp_end = skip_balanced_group(toks, i + 1);
+                let inner = parse_tmpl_elems(&toks[i + 2..grp_end.saturating_sub(1)])?;
+                let mut q = grp_end;
+                if q >= n {
+                    return Err("expected `*`, `+`, or `?` after `$(...)` in macro template".to_string());
+                }
+                let (sep, kind) = if let Some(rk) = parse_rep_op(&toks[q]) {
+                    q += 1;
+                    (None, rk)
+                } else {
+                    let s = toks[q].clone();
+                    q += 1;
+                    if q >= n {
+                        return Err(format!("expected `*`, `+`, or `?` after separator `{}`", s.text));
+                    }
+                    let rk = parse_rep_op(&toks[q])
+                        .ok_or_else(|| format!("expected `*`, `+`, or `?` in template, got `{}`", toks[q].text))?;
+                    q += 1;
+                    (Some(s), rk)
+                };
+                out.push(TmplElem::Repeat { elems: inner, sep, kind });
+                i = q;
+                continue;
+            }
+            if toks[i + 1].kind == PreTokKind::Ident {
+                out.push(TmplElem::Var(toks[i + 1].text.clone()));
+                i += 2;
+                continue;
+            }
+        }
+
+        if let Some(delim) = Delim::from_open(toks[i].kind) {
+            let grp_end = skip_balanced_group(toks, i);
+            let inner = parse_tmpl_elems(&toks[i + 1..grp_end.saturating_sub(1)])?;
+            out.push(TmplElem::Group(delim, inner));
+            i = grp_end;
+            continue;
+        }
+
+        out.push(TmplElem::Token(toks[i].clone()));
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+fn parse_rep_op(tok: &PreTok) -> Option<RepKind> {
+    if tok.is_punct("*") {
+        Some(RepKind::ZeroOrMore)
+    } else if tok.is_punct("+") {
+        Some(RepKind::OneOrMore)
+    } else if tok.is_punct("?") {
+        Some(RepKind::ZeroOrOne)
+    } else {
+        None
+    }
+}
+
+fn collect_pat_vars(elems: &[PatElem], out: &mut Vec<String>) {
+    for e in elems {
+        match e {
+            PatElem::Capture { name, .. } => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            PatElem::Group(_, inner) | PatElem::Repeat { elems: inner, .. } => collect_pat_vars(inner, out),
+            PatElem::Token(_) => {}
+        }
+    }
+}
+
+fn collect_tmpl_vars(elems: &[TmplElem], out: &mut Vec<String>) {
+    for e in elems {
+        match e {
+            TmplElem::Var(name) => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            TmplElem::Group(_, inner) | TmplElem::Repeat { elems: inner, .. } => collect_tmpl_vars(inner, out),
+            TmplElem::Token(_) => {}
+        }
+    }
+}
+
+fn invoke_user_macro(def: &MacroDef, args: &[PreTok]) -> Result<Vec<PreTok>, String> {
+    for arm in &def.arms {
+        let mut bindings = HashMap::new();
+        let mut pos = 0usize;
+        if match_pat_seq(&arm.pattern, args, &mut pos, &mut bindings, None) && pos == args.len() {
+            let mut out = Vec::new();
+            expand_tmpl_seq(&arm.template, &bindings, &mut out)?;
+            return Ok(out);
+        }
+    }
+    Err(format!("no arm of macro `{}!` matched arguments `{}`", def.name, render_tokens(args).trim()))
+}
+
+fn next_literal_follow<'a>(elems: &'a [PatElem], idx: usize, outer_follow: Option<&'a PreTok>) -> Option<&'a PreTok> {
+    if idx + 1 < elems.len() {
+        match &elems[idx + 1] {
+            PatElem::Token(t) => Some(t),
+            PatElem::Repeat { elems: inner, .. } => inner.first().and_then(|e| match e {
+                PatElem::Token(t) => Some(t),
+                _ => None,
+            }),
+            _ => None,
+        }
+    } else {
+        outer_follow
+    }
+}
+
+fn match_pat_seq(
+    elems: &[PatElem],
+    input: &[PreTok],
+    pos: &mut usize,
+    bindings: &mut HashMap<String, MacroBinding>,
+    outer_follow: Option<&PreTok>,
+) -> bool {
+    for (idx, elem) in elems.iter().enumerate() {
+        let follow = next_literal_follow(elems, idx, outer_follow);
+        match elem {
+            PatElem::Token(expected) => {
+                if *pos >= input.len() || input[*pos].kind != expected.kind || input[*pos].text != expected.text {
+                    return false;
+                }
+                *pos += 1;
+            }
+            PatElem::Group(delim, inner) => {
+                if *pos >= input.len() || Delim::from_open(input[*pos].kind) != Some(*delim) {
+                    return false;
+                }
+                let grp_end = skip_balanced_group(input, *pos);
+                let slice = &input[*pos + 1..grp_end.saturating_sub(1)];
+                let mut inner_pos = 0usize;
+                if !match_pat_seq(inner, slice, &mut inner_pos, bindings, None) || inner_pos != slice.len() {
+                    return false;
+                }
+                *pos = grp_end;
+            }
+            PatElem::Capture { name, frag } => {
+                let start = *pos;
+                if !match_fragment(*frag, input, pos, follow) {
+                    return false;
+                }
+                let captured = input[start..*pos].to_vec();
+                bindings
+                    .insert(name.clone(), MacroBinding::Tokens { tokens: captured, is_expr: *frag == FragSpec::Expr });
+            }
+            PatElem::Repeat { elems: rep_elems, sep, kind } => {
+                let mut rep_vars = Vec::new();
+                collect_pat_vars(rep_elems, &mut rep_vars);
+                let mut iter_maps: Vec<HashMap<String, MacroBinding>> = Vec::new();
+
+                let inner_follow = sep.as_ref().or(follow);
+                let max_iters = if *kind == RepKind::ZeroOrOne { 1 } else { usize::MAX };
+
+                loop {
+                    if iter_maps.len() >= max_iters {
+                        break;
+                    }
+                    let iter_checkpoint = *pos;
+                    if !iter_maps.is_empty() {
+                        if let Some(sep_tok) = sep {
+                            if *pos >= input.len()
+                                || input[*pos].kind != sep_tok.kind
+                                || input[*pos].text != sep_tok.text
+                            {
+                                break;
+                            }
+                            *pos += 1;
+                        }
+                    }
+                    let mut sub_bind = HashMap::new();
+                    if match_pat_seq(rep_elems, input, pos, &mut sub_bind, inner_follow) && *pos > iter_checkpoint {
+                        iter_maps.push(sub_bind);
+                    } else {
+                        // Backtrack past separator if the next repetition didn't match (allows trailing `$(,)?`).
+                        *pos = iter_checkpoint;
+                        break;
+                    }
+                }
+
+                if *kind == RepKind::OneOrMore && iter_maps.is_empty() {
+                    return false;
+                }
+
+                for var in rep_vars {
+                    let seq: Vec<MacroBinding> = iter_maps
+                        .iter()
+                        .map(|m| {
+                            m.get(&var).cloned().unwrap_or(MacroBinding::Tokens { tokens: Vec::new(), is_expr: false })
+                        })
+                        .collect();
+                    bindings.insert(var, MacroBinding::Seq(seq));
+                }
+            }
+        }
+    }
+    true
+}
+
+fn match_fragment(frag: FragSpec, input: &[PreTok], pos: &mut usize, follow: Option<&PreTok>) -> bool {
+    let n = input.len();
+    if *pos >= n {
+        return false;
+    }
+    match frag {
+        FragSpec::Ident => {
+            if input[*pos].kind == PreTokKind::Ident {
+                *pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+        FragSpec::Literal => {
+            if matches!(input[*pos].kind, PreTokKind::Int | PreTokKind::String | PreTokKind::Char)
+                || input[*pos].is_ident("true")
+                || input[*pos].is_ident("false")
+            {
+                *pos += 1;
+                true
+            } else if input[*pos].is_punct("-") && *pos + 1 < n && input[*pos + 1].kind == PreTokKind::Int {
+                *pos += 2;
+                true
+            } else {
+                false
+            }
+        }
+        FragSpec::Block => {
+            if input[*pos].kind == PreTokKind::LBrace {
+                *pos = skip_balanced_group(input, *pos);
+                true
+            } else {
+                false
+            }
+        }
+        FragSpec::Tt => {
+            if Delim::from_open(input[*pos].kind).is_some() {
+                *pos = skip_balanced_group(input, *pos);
+            } else {
+                *pos += 1;
+            }
+            true
+        }
+        FragSpec::Path => {
+            let start = *pos;
+            if *pos < n && input[*pos].is_punct("::") {
+                *pos += 1;
+            }
+            if *pos >= n || input[*pos].kind != PreTokKind::Ident {
+                *pos = start;
+                return false;
+            }
+            *pos += 1;
+            while *pos + 1 < n && input[*pos].is_punct("::") && input[*pos + 1].kind == PreTokKind::Ident {
+                *pos += 2;
+            }
+            true
+        }
+        FragSpec::Ty => {
+            let start = *pos;
+            // Optional `& ['a] [mut]`
+            while *pos < n && input[*pos].is_punct("&") {
+                *pos += 1;
+                if *pos < n && input[*pos].kind == PreTokKind::Lifetime {
+                    *pos += 1;
+                }
+                if *pos < n && input[*pos].is_ident("mut") {
+                    *pos += 1;
+                }
+            }
+            if *pos >= n {
+                *pos = start;
+                return false;
+            }
+            if matches!(input[*pos].kind, PreTokKind::LParen | PreTokKind::LBracket) {
+                *pos = skip_balanced_group(input, *pos);
+                return true;
+            }
+            if input[*pos].is_punct("::") {
+                *pos += 1;
+            }
+            if *pos >= n || input[*pos].kind != PreTokKind::Ident {
+                *pos = start;
+                return false;
+            }
+            *pos += 1;
+            while *pos + 1 < n && input[*pos].is_punct("::") && input[*pos + 1].kind == PreTokKind::Ident {
+                *pos += 2;
+            }
+            // Optional generic arguments `<...>`
+            if *pos < n && input[*pos].is_punct("<") {
+                let mut angle = 1usize;
+                *pos += 1;
+                while *pos < n && angle > 0 {
+                    if input[*pos].is_punct("<") {
+                        angle += 1;
+                    } else if input[*pos].is_punct(">") {
+                        angle -= 1;
+                    } else if input[*pos].is_punct(">>") {
+                        angle = angle.saturating_sub(2);
+                    }
+                    *pos += 1;
+                }
+            }
+            *pos > start
+        }
+        FragSpec::Expr | FragSpec::Pat | FragSpec::Stmt => {
+            let start = *pos;
+            while *pos < n {
+                if let Some(f) = follow {
+                    if input[*pos].kind == f.kind && input[*pos].text == f.text {
+                        break;
+                    }
+                }
+                // Stop at standard macro expression/pattern delimiters at nesting depth 0.
+                if input[*pos].is_punct(",") || input[*pos].is_punct(";") || input[*pos].is_punct("=>") {
+                    if frag == FragSpec::Stmt && input[*pos].is_punct(";") {
+                        *pos += 1;
+                    }
+                    break;
+                }
+                if matches!(input[*pos].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    break;
+                }
+                if Delim::from_open(input[*pos].kind).is_some() {
+                    *pos = skip_balanced_group(input, *pos);
+                } else {
+                    *pos += 1;
+                }
+            }
+            *pos > start
+        }
+        FragSpec::Item => {
+            let start = *pos;
+            while *pos < n {
+                if input[*pos].kind == PreTokKind::LBrace {
+                    *pos = skip_balanced_group(input, *pos);
+                    return true;
+                }
+                if input[*pos].is_punct(";") {
+                    *pos += 1;
+                    return true;
+                }
+                if Delim::from_open(input[*pos].kind).is_some() {
+                    *pos = skip_balanced_group(input, *pos);
+                } else {
+                    *pos += 1;
+                }
+            }
+            *pos > start
+        }
+    }
+}
+
+fn has_top_level_binop(toks: &[PreTok]) -> bool {
+    if toks.len() <= 1 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < toks.len() {
+        if Delim::from_open(toks[i].kind).is_some() {
+            i = skip_balanced_group(toks, i);
+            continue;
+        }
+        if toks[i].kind == PreTokKind::Punct
+            && matches!(
+                toks[i].text.as_str(),
+                "+" | "-"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "&&"
+                    | "||"
+                    | "&"
+                    | "|"
+                    | "^"
+                    | "<<"
+                    | ">>"
+                    | "=="
+                    | "!="
+                    | "<"
+                    | "<="
+                    | ">"
+                    | ">="
+            )
+            && i > 0
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn expand_tmpl_seq(
+    elems: &[TmplElem],
+    bindings: &HashMap<String, MacroBinding>,
+    out: &mut Vec<PreTok>,
+) -> Result<(), String> {
+    for elem in elems {
+        match elem {
+            TmplElem::Token(t) => out.push(t.clone()),
+            TmplElem::Group(delim, inner) => {
+                out.push(delim.open_tok());
+                expand_tmpl_seq(inner, bindings, out)?;
+                out.push(delim.close_tok());
+            }
+            TmplElem::Var(name) => {
+                let Some(b) = bindings.get(name) else {
+                    return Err(format!("undefined macro metavariable `${}`", name));
+                };
+                match b {
+                    MacroBinding::Tokens { tokens, is_expr } => {
+                        if *is_expr && has_top_level_binop(tokens) {
+                            out.push(PreTok::synth(PreTokKind::LParen, "("));
+                            out.extend(tokens.iter().cloned());
+                            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                        } else {
+                            out.extend(tokens.iter().cloned());
+                        }
+                    }
+                    MacroBinding::Seq(_) => {
+                        return Err(format!("macro metavariable `${}` is still repeated outside `$(...)*`", name));
+                    }
+                }
+            }
+            TmplElem::Repeat { elems: inner, sep, .. } => {
+                let mut vars = Vec::new();
+                collect_tmpl_vars(inner, &mut vars);
+
+                let mut seq_len: Option<usize> = None;
+                let mut repeated_names = Vec::new();
+                for v in &vars {
+                    if let Some(MacroBinding::Seq(items)) = bindings.get(v) {
+                        if let Some(expected) = seq_len {
+                            if items.len() != expected {
+                                return Err(format!(
+                                    "macro repetition length mismatch for `${}` ({} vs {})",
+                                    v,
+                                    items.len(),
+                                    expected
+                                ));
+                            }
+                        } else {
+                            seq_len = Some(items.len());
+                        }
+                        repeated_names.push(v.clone());
+                    }
+                }
+
+                let len = seq_len.unwrap_or(0);
+                for idx in 0..len {
+                    if idx > 0 {
+                        if let Some(s) = sep {
+                            out.push(s.clone());
+                        }
+                    }
+                    let mut sub = bindings.clone();
+                    for rv in &repeated_names {
+                        if let Some(MacroBinding::Seq(items)) = bindings.get(rv) {
+                            sub.insert(rv.clone(), items[idx].clone());
+                        }
+                    }
+                    expand_tmpl_seq(inner, &sub, out)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- Built-in Rust Standard Macros ---
+
+fn is_builtin_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "println"
+            | "print"
+            | "eprintln"
+            | "eprint"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "dbg"
+            | "vec"
+            | "todo"
+            | "unreachable"
+            | "panic"
+            | "matches"
+    )
+}
+
+/// Split a token slice on depth-0 `,` (ignoring a single trailing comma).
+fn split_top_level_commas(args: &[PreTok]) -> Vec<Vec<PreTok>> {
+    let mut parts = Vec::new();
+    let mut cur = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i].is_punct(",") {
+            parts.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        if Delim::from_open(args[i].kind).is_some() {
+            let end = skip_balanced_group(args, i);
+            cur.extend_from_slice(&args[i..end]);
+            i = end;
+        } else {
+            cur.push(args[i].clone());
+            i += 1;
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// Find a depth-0 `;` in `args` (used to distinguish `vec![val; n]` from `vec![a, b, c]`).
+fn find_top_level_semi(args: &[PreTok]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i].is_punct(";") {
+            return Some(i);
+        }
+        if Delim::from_open(args[i].kind).is_some() {
+            i = skip_balanced_group(args, i);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+enum FmtPiece {
+    Literal(String),
+    Positional(usize),
+    Named(String),
+}
+
+fn parse_format_string(raw_str_tok: &str) -> Result<(Vec<FmtPiece>, usize), String> {
+    if raw_str_tok.len() < 2 || !raw_str_tok.starts_with('"') || !raw_str_tok.ends_with('"') {
+        return Err(format!("expected format string literal, got `{}`", raw_str_tok));
+    }
+    let inner = &raw_str_tok[1..raw_str_tok.len() - 1];
+    let bytes = inner.as_bytes();
+    let n = bytes.len();
+    let mut pieces = Vec::new();
+    let mut cur_lit = String::new();
+    let mut next_pos = 0usize;
+    let mut max_pos_used = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < n {
+            // Preserve Rust escape sequences verbatim inside literal segments.
+            cur_lit.push('\\');
+            cur_lit.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'{' {
+            if i + 1 < n && bytes[i + 1] == b'{' {
+                cur_lit.push('{');
+                i += 2;
+                continue;
+            }
+            if !cur_lit.is_empty() {
+                pieces.push(FmtPiece::Literal(std::mem::take(&mut cur_lit)));
+            }
+            let close = inner[i + 1..].find('}').map(|rel| i + 1 + rel);
+            let Some(close_idx) = close else {
+                return Err(format!("unclosed `{{` in format string {}", raw_str_tok));
+            };
+            let spec = &inner[i + 1..close_idx];
+            let target = spec.split(':').next().unwrap_or("");
+            if target.is_empty() {
+                pieces.push(FmtPiece::Positional(next_pos));
+                next_pos += 1;
+                max_pos_used = max_pos_used.max(next_pos);
+            } else if target.bytes().all(|ch| ch.is_ascii_digit()) {
+                let idx =
+                    target.parse::<usize>().map_err(|_| format!("invalid positional format index `{}`", target))?;
+                pieces.push(FmtPiece::Positional(idx));
+                max_pos_used = max_pos_used.max(idx + 1);
+            } else if is_valid_ident_str(target) {
+                pieces.push(FmtPiece::Named(target.to_string()));
+            } else {
+                return Err(format!("invalid format specifier `{{{}}}`", spec));
+            }
+            i = close_idx + 1;
+            continue;
+        }
+        if b == b'}' {
+            if i + 1 < n && bytes[i + 1] == b'}' {
+                cur_lit.push('}');
+                i += 2;
+                continue;
+            }
+            return Err(format!("unmatched `}}` in format string {}", raw_str_tok));
+        }
+        // Copy UTF-8 character cleanly.
+        let ch = inner[i..].chars().next().unwrap();
+        cur_lit.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !cur_lit.is_empty() {
+        pieces.push(FmtPiece::Literal(cur_lit));
+    }
+
+    Ok((pieces, max_pos_used))
+}
+
+fn is_valid_ident_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty() && is_ident_start_byte(bytes[0]) && bytes[1..].iter().all(|&b| is_ident_cont_byte(b))
+}
+
+fn emit_write_str_stmts(raw_escaped_inner: &str, wrapped_block: bool, out: &mut Vec<PreTok>) {
+    let lit = format!("\"{}\"", raw_escaped_inner);
+    if wrapped_block {
+        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+    }
+    out.push(PreTok::ident("let"));
+    out.push(PreTok::ident("__s"));
+    out.push(PreTok::punct("="));
+    out.push(PreTok::synth(PreTokKind::String, lit));
+    out.push(PreTok::punct(";"));
+    out.push(PreTok::ident("__eris_write_str"));
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.push(PreTok::ident("__s"));
+    out.push(PreTok::punct("."));
+    out.push(PreTok::ident("as_ptr"));
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    out.push(PreTok::punct(","));
+    out.push(PreTok::ident("__s"));
+    out.push(PreTok::punct("."));
+    out.push(PreTok::ident("len"));
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    out.push(PreTok::punct(";"));
+    if wrapped_block {
+        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    }
+}
+
+fn emit_write_nl_stmt(out: &mut Vec<PreTok>) {
+    out.push(PreTok::ident("__eris_write_nl"));
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    out.push(PreTok::punct(";"));
+}
+
+fn emit_write_i64_stmt(expr: &[PreTok], out: &mut Vec<PreTok>) {
+    out.push(PreTok::ident("__eris_write_i64"));
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.extend(expr.iter().cloned());
+    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    out.push(PreTok::punct(";"));
+}
+
+fn expand_print_macro(args: &[PreTok], newline: bool) -> Result<Vec<PreTok>, String> {
+    let mut out = Vec::new();
+    if args.is_empty() {
+        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+        if newline {
+            emit_write_nl_stmt(&mut out);
+        }
+        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        return Ok(out);
+    }
+
+    let parts = split_top_level_commas(args);
+    if parts.is_empty() || parts[0].len() != 1 || parts[0][0].kind != PreTokKind::String {
+        return Err("format macro first argument must be a string literal".to_string());
+    }
+    let fmt_raw = &parts[0][0].text;
+    let fmt_args = &parts[1..];
+    let (pieces, needed_args) = parse_format_string(fmt_raw)?;
+
+    if fmt_args.len() < needed_args {
+        return Err(format!("format string {} requires {} argument(s), got {}", fmt_raw, needed_args, fmt_args.len()));
+    }
+
+    let str_piece_count = pieces
+        .iter()
+        .filter(|p| match p {
+            FmtPiece::Literal(_) => true,
+            FmtPiece::Positional(idx) => {
+                let a = &fmt_args[*idx];
+                a.len() == 1 && a[0].kind == PreTokKind::String
+            }
+            FmtPiece::Named(_) => false,
+        })
+        .count();
+    let wrap_each_str = str_piece_count > 1;
+
+    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+    for piece in &pieces {
+        match piece {
+            FmtPiece::Literal(seg) => {
+                emit_write_str_stmts(seg, wrap_each_str, &mut out);
+            }
+            FmtPiece::Positional(idx) => {
+                let arg = &fmt_args[*idx];
+                if arg.len() == 1 && arg[0].kind == PreTokKind::String {
+                    let s = &arg[0].text;
+                    emit_write_str_stmts(&s[1..s.len() - 1], wrap_each_str, &mut out);
+                } else {
+                    emit_write_i64_stmt(arg, &mut out);
+                }
+            }
+            FmtPiece::Named(ident) => {
+                emit_write_i64_stmt(&[PreTok::ident(ident)], &mut out);
+            }
+        }
+    }
+    if newline {
+        emit_write_nl_stmt(&mut out);
+    }
+    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    Ok(out)
+}
+
+fn expand_builtin_macro(name: &str, args: &[PreTok]) -> Result<Vec<PreTok>, String> {
+    match name {
+        "println" | "eprintln" => expand_print_macro(args, true),
+        "print" | "eprint" => expand_print_macro(args, false),
+        "assert" => {
+            let parts = split_top_level_commas(args);
+            if parts.is_empty() {
+                return Err("`assert!` requires a condition expression".to_string());
+            }
+            let mut out = Vec::new();
+            out.push(PreTok::ident("if"));
+            out.push(PreTok::punct("!"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend(parts[0].iter().cloned());
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            if parts.len() > 1 {
+                let mut msg_toks = Vec::new();
+                for (idx, p) in parts[1..].iter().enumerate() {
+                    if idx > 0 {
+                        msg_toks.push(PreTok::punct(","));
+                    }
+                    msg_toks.extend(p.iter().cloned());
+                }
+                out.extend(expand_print_macro(&msg_toks, true)?);
+            }
+            out.push(PreTok::ident("__eris_trap"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.push(PreTok::synth(PreTokKind::Int, "2"));
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::punct(";"));
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+            Ok(out)
+        }
+        "assert_eq" | "assert_ne" => {
+            let parts = split_top_level_commas(args);
+            if parts.len() < 2 {
+                return Err(format!("`{}!` requires at least 2 arguments", name));
+            }
+            let cmp_op = if name == "assert_eq" { "!=" } else { "==" };
+            let mut out = Vec::new();
+            out.push(PreTok::ident("if"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend(parts[0].iter().cloned());
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::punct(cmp_op));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend(parts[1].iter().cloned());
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            if parts.len() > 2 {
+                let mut msg_toks = Vec::new();
+                for (idx, p) in parts[2..].iter().enumerate() {
+                    if idx > 0 {
+                        msg_toks.push(PreTok::punct(","));
+                    }
+                    msg_toks.extend(p.iter().cloned());
+                }
+                out.extend(expand_print_macro(&msg_toks, true)?);
+            }
+            out.push(PreTok::ident("__eris_trap"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.push(PreTok::synth(PreTokKind::Int, "2"));
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::punct(";"));
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+            Ok(out)
+        }
+        "dbg" => {
+            if args.is_empty() {
+                return Err("`dbg!` requires an expression argument".to_string());
+            }
+            // Strip optional trailing comma
+            let trimmed = if args.last().is_some_and(|t| t.is_punct(",")) { &args[..args.len() - 1] } else { args };
+            let mut out = Vec::new();
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            out.push(PreTok::ident("let"));
+            out.push(PreTok::ident("__dbg"));
+            out.push(PreTok::punct("="));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend(trimmed.iter().cloned());
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::punct(";"));
+            out.push(PreTok::ident("__eris_print_i64"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.push(PreTok::ident("__dbg"));
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::punct(";"));
+            out.push(PreTok::ident("__dbg"));
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+            Ok(out)
+        }
+        "todo" | "unreachable" | "panic" => Ok(vec![
+            PreTok::ident("__eris_trap"),
+            PreTok::synth(PreTokKind::LParen, "("),
+            PreTok::synth(PreTokKind::Int, "2"),
+            PreTok::synth(PreTokKind::RParen, ")"),
+        ]),
+        "vec" => {
+            if args.is_empty() {
+                return lex_pre_tokens("Vec::<i64>::new()");
+            }
+            if let Some(semi) = find_top_level_semi(args) {
+                let val_expr = &args[..semi];
+                let count_expr = &args[semi + 1..];
+                if val_expr.is_empty() || count_expr.is_empty() {
+                    return Err("invalid `vec![val; n]` syntax".to_string());
+                }
+                let mut out = lex_pre_tokens("{ let mut __v = Vec::<i64>::new(); let __val = (")?;
+                out.extend(val_expr.iter().cloned());
+                out.extend(lex_pre_tokens("); let __n = (")?);
+                out.extend(count_expr.iter().cloned());
+                out.extend(lex_pre_tokens("); let mut __i = 0; while __i < __n { __v.push(__val); __i += 1; } __v }")?);
+                return Ok(out);
+            }
+            let elems = split_top_level_commas(args);
+            let mut out = lex_pre_tokens("{ let mut __v = Vec::<i64>::new();")?;
+            for elem in elems {
+                out.push(PreTok::ident("__v"));
+                out.push(PreTok::punct("."));
+                out.push(PreTok::ident("push"));
+                out.push(PreTok::synth(PreTokKind::LParen, "("));
+                out.extend(elem);
+                out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                out.push(PreTok::punct(";"));
+            }
+            out.push(PreTok::ident("__v"));
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+            Ok(out)
+        }
+        "matches" => {
+            let parts = split_top_level_commas(args);
+            if parts.len() != 2 {
+                return Err("`matches!` requires 2 arguments: `matches!(expr, pat)`".to_string());
+            }
+            let mut out = Vec::new();
+            out.push(PreTok::ident("match"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend(parts[0].iter().cloned());
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            out.extend(parts[1].iter().cloned());
+            out.extend(lex_pre_tokens("=> true, _ => false }")?);
+            Ok(out)
+        }
+        _ => Err(format!("unknown builtin macro `{}!`", name)),
+    }
+}
+
+// =============================================================================
+// 5. MODULE FLATTENING & `use` RESOLUTION
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefItemKind {
+    Fn,
+    Struct,
+    Enum,
+    Const,
+    Type,
+    Impl,
+}
+
+#[derive(Clone, Debug)]
+struct UseDecl {
+    leading_colon_colon: bool,
+    segments: Vec<String>,
+    alias: Option<String>,
+    is_glob: bool,
+    is_pub: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedTarget {
+    Module(usize),
+    Item { mangled: String, kind: Option<DefItemKind> },
+    TypeMember { mangled_type: String, member: String },
+}
+
+#[derive(Clone, Debug)]
+struct RawModuleItem {
+    kind: DefItemKind,
+    name: Option<String>,
+    tokens: Vec<PreTok>,
+}
+
+struct ModuleNode {
+    path: Vec<String>,
+    parent: Option<usize>,
+    submodules: HashMap<String, usize>,
+    child_order: Vec<usize>,
+    items: HashMap<String, DefItemKind>,
+    use_decls: Vec<UseDecl>,
+    imports: HashMap<String, ResolvedTarget>,
+    raw_items: Vec<RawModuleItem>,
+}
+
+impl ModuleNode {
+    fn new(path: Vec<String>, parent: Option<usize>) -> Self {
+        Self {
+            path,
+            parent,
+            submodules: HashMap::new(),
+            child_order: Vec::new(),
+            items: HashMap::new(),
+            use_decls: Vec::new(),
+            imports: HashMap::new(),
+            raw_items: Vec::new(),
+        }
+    }
+
+    fn mangle_name(&self, name: &str) -> String {
+        if self.path.is_empty() { name.to_string() } else { format!("{}__{}", self.path.join("__"), name) }
+    }
+}
+
+/// Flatten all `mod { ... }` blocks and resolve all `use` statements and qualified paths in `src`.
+pub fn flatten_modules(src: &str) -> Result<String, String> {
+    let toks = lex_pre_tokens(src)?;
+    let toks = strip_attributes(&toks);
+    let flattened = flatten_module_tokens(&toks)?;
+    Ok(render_tokens(&flattened))
+}
+
+fn flatten_module_tokens(tokens: &[PreTok]) -> Result<Vec<PreTok>, String> {
+    // Fast path: if no `mod` or `use` keyword and no `crate`/`super`/`self::` paths exist, normalize `pub(...)` only.
+    let has_mod_or_use = tokens
+        .iter()
+        .any(|t| t.kind == PreTokKind::Ident && matches!(t.text.as_str(), "mod" | "use" | "crate" | "super"));
+    if !has_mod_or_use {
+        return Ok(normalize_pub_vis(tokens));
+    }
+
+    let mut arena = vec![ModuleNode::new(Vec::new(), None)];
+    parse_module_body(tokens, 0, &mut arena)?;
+
+    // Resolve `use` bindings to fixpoint (handles re-exports `pub use ...` across arbitrary order).
+    resolve_all_uses(&mut arena)?;
+
+    // Emit flattened & rewritten items from root and all submodules in deterministic declaration order.
+    let mut out = Vec::with_capacity(tokens.len());
+    emit_module_recursive(0, &arena, &mut out)?;
+    Ok(out)
+}
+
+/// Normalize `pub(crate)` / `pub(super)` / `pub(in ...)` to plain `pub` so `frontend.metal` parses cleanly.
+fn normalize_pub_vis(tokens: &[PreTok]) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].is_ident("pub") && i + 1 < tokens.len() && tokens[i + 1].kind == PreTokKind::LParen {
+            out.push(tokens[i].clone());
+            i = skip_balanced_group(tokens, i + 1);
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn skip_pub_prefix(tokens: &[PreTok], i: usize) -> (usize, bool) {
+    if i < tokens.len() && tokens[i].is_ident("pub") {
+        let mut next = i + 1;
+        if next < tokens.len() && tokens[next].kind == PreTokKind::LParen {
+            next = skip_balanced_group(tokens, next);
+        }
+        (next, true)
+    } else {
+        (i, false)
+    }
+}
+
+fn parse_module_body(tokens: &[PreTok], mod_id: usize, arena: &mut Vec<ModuleNode>) -> Result<(), String> {
+    let n = tokens.len();
+    let mut i = 0usize;
+
+    while i < n {
+        if tokens[i].is_punct(";") {
+            i += 1;
+            continue;
+        }
+
+        let item_start = i;
+        let (kw_pos, is_pub) = skip_pub_prefix(tokens, i);
+        if kw_pos >= n {
+            break;
+        }
+
+        // 1. Nested inline module: `[pub] mod name { ... }`
+        if tokens[kw_pos].is_ident("mod") && kw_pos + 2 < n && tokens[kw_pos + 1].kind == PreTokKind::Ident {
+            let child_name = tokens[kw_pos + 1].text.clone();
+            if tokens[kw_pos + 2].kind == PreTokKind::LBrace {
+                let grp_end = skip_balanced_group(tokens, kw_pos + 2);
+                let child_id = if let Some(&existing) = arena[mod_id].submodules.get(&child_name) {
+                    existing
+                } else {
+                    let mut child_path = arena[mod_id].path.clone();
+                    child_path.push(child_name.clone());
+                    let id = arena.len();
+                    arena.push(ModuleNode::new(child_path, Some(mod_id)));
+                    arena[mod_id].submodules.insert(child_name, id);
+                    arena[mod_id].child_order.push(id);
+                    id
+                };
+                let body = &tokens[kw_pos + 3..grp_end.saturating_sub(1)];
+                parse_module_body(body, child_id, arena)?;
+                i = grp_end;
+                continue;
+            }
+            if tokens[kw_pos + 2].is_punct(";") {
+                return Err(format!(
+                    "unresolved external `mod {};` declaration (use `preprocess_crate` / `load_crate_from_file` for multi-file crates)",
+                    child_name
+                ));
+            }
+        }
+
+        // 2. Import statement: `[pub] use <tree>;`
+        if tokens[kw_pos].is_ident("use") {
+            let mut end = kw_pos + 1;
+            while end < n && !tokens[end].is_punct(";") {
+                if Delim::from_open(tokens[end].kind).is_some() {
+                    end = skip_balanced_group(tokens, end);
+                } else {
+                    end += 1;
+                }
+            }
+            let tree_toks = &tokens[kw_pos + 1..end];
+            let mut parsed = Vec::new();
+            parse_use_tree(tree_toks, false, &[], is_pub, &mut parsed)?;
+            arena[mod_id].use_decls.extend(parsed);
+            i = if end < n { end + 1 } else { n };
+            continue;
+        }
+
+        // 3. Regular top-level item: `fn`, `struct`, `enum`, `const`, `type`, `impl`
+        let kind = if tokens[kw_pos].is_ident("fn") {
+            DefItemKind::Fn
+        } else if tokens[kw_pos].is_ident("struct") {
+            DefItemKind::Struct
+        } else if tokens[kw_pos].is_ident("enum") {
+            DefItemKind::Enum
+        } else if tokens[kw_pos].is_ident("const") {
+            DefItemKind::Const
+        } else if tokens[kw_pos].is_ident("type") {
+            DefItemKind::Type
+        } else if tokens[kw_pos].is_ident("impl") {
+            DefItemKind::Impl
+        } else {
+            // Unknown top-level token (e.g., `trait` or stray item): consume cleanly to `{...}` or `;`.
+            let end = scan_item_end(tokens, kw_pos);
+            arena[mod_id].raw_items.push(RawModuleItem {
+                kind: DefItemKind::Impl,
+                name: None,
+                tokens: normalize_pub_vis(&tokens[item_start..end]),
+            });
+            i = end;
+            continue;
+        };
+
+        let end = scan_item_end(tokens, kw_pos);
+        let name = if kind != DefItemKind::Impl && kw_pos + 1 < end && tokens[kw_pos + 1].kind == PreTokKind::Ident {
+            let nm = tokens[kw_pos + 1].text.clone();
+            arena[mod_id].items.insert(nm.clone(), kind);
+            Some(nm)
+        } else {
+            None
+        };
+
+        arena[mod_id].raw_items.push(RawModuleItem { kind, name, tokens: normalize_pub_vis(&tokens[item_start..end]) });
+        i = end;
+    }
+
+    Ok(())
+}
+
+fn scan_item_end(tokens: &[PreTok], start: usize) -> usize {
+    let n = tokens.len();
+    let mut p = start;
+    while p < n {
+        if tokens[p].kind == PreTokKind::LBrace {
+            return skip_balanced_group(tokens, p);
+        }
+        if tokens[p].is_punct(";") {
+            return p + 1;
+        }
+        if matches!(tokens[p].kind, PreTokKind::LParen | PreTokKind::LBracket) {
+            p = skip_balanced_group(tokens, p);
+        } else {
+            p += 1;
+        }
+    }
+    n
+}
+
+fn parse_use_tree(
+    toks: &[PreTok],
+    mut leading_cc: bool,
+    prefix: &[String],
+    is_pub: bool,
+    out: &mut Vec<UseDecl>,
+) -> Result<(), String> {
+    if toks.is_empty() {
+        return Ok(());
+    }
+    let mut i = 0usize;
+    if prefix.is_empty() && toks[i].is_punct("::") {
+        leading_cc = true;
+        i += 1;
+    }
+
+    let mut segs = prefix.to_vec();
+    while i < toks.len() {
+        if toks[i].kind == PreTokKind::LBrace {
+            let grp_end = skip_balanced_group(toks, i);
+            let inner = &toks[i + 1..grp_end.saturating_sub(1)];
+            for sub in split_top_level_commas(inner) {
+                parse_use_tree(&sub, leading_cc, &segs, is_pub, out)?;
+            }
+            return Ok(());
+        }
+        if toks[i].is_punct("*") {
+            out.push(UseDecl { leading_colon_colon: leading_cc, segments: segs, alias: None, is_glob: true, is_pub });
+            return Ok(());
+        }
+        if toks[i].kind == PreTokKind::Ident {
+            segs.push(toks[i].text.clone());
+            i += 1;
+            if i < toks.len() && toks[i].is_punct("::") {
+                i += 1;
+                continue;
+            }
+            if i + 1 < toks.len() && toks[i].is_ident("as") && toks[i + 1].kind == PreTokKind::Ident {
+                let alias = toks[i + 1].text.clone();
+                out.push(UseDecl {
+                    leading_colon_colon: leading_cc,
+                    segments: segs,
+                    alias: Some(alias),
+                    is_glob: false,
+                    is_pub,
+                });
+                return Ok(());
+            }
+            out.push(UseDecl { leading_colon_colon: leading_cc, segments: segs, alias: None, is_glob: false, is_pub });
+            return Ok(());
+        }
+        return Err(format!("unexpected token `{}` in `use` declaration", toks[i].text));
+    }
+
+    Ok(())
+}
+
+fn is_std_root_name(name: &str) -> bool {
+    matches!(name, "std" | "core" | "alloc")
+}
+
+fn resolve_use_decl(
+    mod_id: usize,
+    decl: &UseDecl,
+    arena: &[ModuleNode],
+) -> Result<Vec<(String, ResolvedTarget)>, String> {
+    let segs = &decl.segments;
+    if segs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Standard library / core / alloc imports (when no user module shadows them).
+    if !decl.leading_colon_colon
+        && is_std_root_name(&segs[0])
+        && !arena[0].submodules.contains_key(&segs[0])
+        && !arena[mod_id].submodules.contains_key(&segs[0])
+    {
+        if decl.is_glob {
+            return Ok(Vec::new());
+        }
+        let last = segs.last().unwrap().clone();
+        let bind_name = decl.alias.clone().unwrap_or_else(|| last.clone());
+        return Ok(vec![(bind_name, ResolvedTarget::Item { mangled: last, kind: None })]);
+    }
+
+    // Determine starting module & segment cursor.
+    let mut cur_mod = mod_id;
+    let mut idx = 0usize;
+    if decl.leading_colon_colon {
+        cur_mod = 0;
+    } else if segs[0] == "crate" {
+        cur_mod = 0;
+        idx = 1;
+    } else if segs[0] == "self" {
+        cur_mod = mod_id;
+        idx = 1;
+    } else if segs[0] == "super" {
+        while idx < segs.len() && segs[idx] == "super" {
+            let Some(parent) = arena[cur_mod].parent else {
+                return Err("`super::` goes past crate root in `use` statement".to_string());
+            };
+            cur_mod = parent;
+            idx += 1;
+        }
+    } else {
+        // Rust 2018+: check current module first, then fall back to crate root.
+        let first = &segs[0];
+        let in_cur = arena[mod_id].submodules.contains_key(first)
+            || arena[mod_id].items.contains_key(first)
+            || arena[mod_id].imports.contains_key(first);
+        if !in_cur {
+            cur_mod = 0;
+        }
+    }
+
+    // Handle `use foo::*;`
+    if decl.is_glob {
+        for seg in &segs[idx..] {
+            if let Some(&child) = arena[cur_mod].submodules.get(seg) {
+                cur_mod = child;
+            } else if let Some(ResolvedTarget::Module(target)) = arena[cur_mod].imports.get(seg) {
+                cur_mod = *target;
+            } else {
+                return Ok(Vec::new());
+            }
+        }
+        let mut results = Vec::new();
+        for (name, &kind) in &arena[cur_mod].items {
+            results.push((
+                name.clone(),
+                ResolvedTarget::Item { mangled: arena[cur_mod].mangle_name(name), kind: Some(kind) },
+            ));
+        }
+        for (name, &child) in &arena[cur_mod].submodules {
+            results.push((name.clone(), ResolvedTarget::Module(child)));
+        }
+        for (name, target) in &arena[cur_mod].imports {
+            results.push((name.clone(), target.clone()));
+        }
+        return Ok(results);
+    }
+
+    // Walk intermediate segments.
+    let last_idx = segs.len().saturating_sub(1);
+    while idx < last_idx {
+        let seg = &segs[idx];
+        if let Some(&child) = arena[cur_mod].submodules.get(seg) {
+            cur_mod = child;
+            idx += 1;
+            continue;
+        }
+        if let Some(ResolvedTarget::Module(target)) = arena[cur_mod].imports.get(seg) {
+            cur_mod = *target;
+            idx += 1;
+            continue;
+        }
+        // Enum variant / associated item import: `use foo::Color::Red;`
+        if idx + 1 == last_idx {
+            let member = segs[last_idx].clone();
+            let bind_name = decl.alias.clone().unwrap_or_else(|| member.clone());
+            if arena[cur_mod].items.contains_key(seg) {
+                return Ok(vec![(
+                    bind_name,
+                    ResolvedTarget::TypeMember { mangled_type: arena[cur_mod].mangle_name(seg), member },
+                )]);
+            }
+            if let Some(ResolvedTarget::Item { mangled, .. }) = arena[cur_mod].imports.get(seg) {
+                return Ok(vec![(bind_name, ResolvedTarget::TypeMember { mangled_type: mangled.clone(), member })]);
+            }
+        }
+        return Ok(Vec::new());
+    }
+
+    if idx >= segs.len() {
+        // e.g., `use super;` or `use crate;`
+        let bind_name =
+            decl.alias.clone().or_else(|| arena[cur_mod].path.last().cloned()).unwrap_or_else(|| "crate".to_string());
+        return Ok(vec![(bind_name, ResolvedTarget::Module(cur_mod))]);
+    }
+
+    let leaf = &segs[last_idx];
+    if leaf == "self" {
+        let mod_name = arena[cur_mod].path.last().cloned().unwrap_or_else(|| "self".to_string());
+        let bind_name = decl.alias.clone().unwrap_or(mod_name);
+        return Ok(vec![(bind_name, ResolvedTarget::Module(cur_mod))]);
+    }
+
+    let bind_name = decl.alias.clone().unwrap_or_else(|| leaf.clone());
+    if let Some(&kind) = arena[cur_mod].items.get(leaf) {
+        return Ok(vec![(
+            bind_name,
+            ResolvedTarget::Item { mangled: arena[cur_mod].mangle_name(leaf), kind: Some(kind) },
+        )]);
+    }
+    if let Some(&child) = arena[cur_mod].submodules.get(leaf) {
+        return Ok(vec![(bind_name, ResolvedTarget::Module(child))]);
+    }
+    if let Some(target) = arena[cur_mod].imports.get(leaf) {
+        return Ok(vec![(bind_name, target.clone())]);
+    }
+
+    Ok(Vec::new())
+}
+
+fn resolve_all_uses(arena: &mut [ModuleNode]) -> Result<(), String> {
+    for _pass in 0..8 {
+        let mut progress = false;
+        for mod_id in 0..arena.len() {
+            let decls = arena[mod_id].use_decls.clone();
+            for decl in &decls {
+                let resolved = resolve_use_decl(mod_id, decl, arena)?;
+                for (name, target) in resolved {
+                    if !arena[mod_id].imports.contains_key(&name) {
+                        arena[mod_id].imports.insert(name, target);
+                        progress = true;
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn is_rust_keyword_or_prim(name: &str) -> bool {
+    matches!(
+        name,
+        "fn" | "let"
+            | "mut"
+            | "if"
+            | "else"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "true"
+            | "false"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "match"
+            | "impl"
+            | "trait"
+            | "const"
+            | "for"
+            | "in"
+            | "as"
+            | "self"
+            | "Self"
+            | "type"
+            | "mod"
+            | "use"
+            | "where"
+            | "ref"
+            | "_"
+            | "i64"
+            | "u64"
+            | "i32"
+            | "u32"
+            | "isize"
+            | "usize"
+            | "bool"
+            | "str"
+            | "crate"
+            | "super"
+    )
+}
+
+fn emit_module_recursive(mod_id: usize, arena: &[ModuleNode], out: &mut Vec<PreTok>) -> Result<(), String> {
+    let node = &arena[mod_id];
+    for item in &node.raw_items {
+        let rewritten = rewrite_module_item(mod_id, item, arena)?;
+        out.extend(rewritten);
+    }
+    for &child_id in &node.child_order {
+        emit_module_recursive(child_id, arena, out)?;
+    }
+    Ok(())
+}
+
+/// Resolve a `::`-separated path starting at `tokens[i]` inside `mod_id`.
+/// Returns `Some((replacement_tokens, next_index))` if the path prefix resolved to a module/item.
+fn try_resolve_qualified_path(
+    tokens: &[PreTok],
+    start: usize,
+    mod_id: usize,
+    arena: &[ModuleNode],
+) -> Result<Option<(Vec<PreTok>, usize)>, String> {
+    let n = tokens.len();
+    let mut p = start;
+    let mut leading_cc = false;
+    if p < n && tokens[p].is_punct("::") {
+        leading_cc = true;
+        p += 1;
+    }
+
+    // Collect `seg0 :: seg1 :: ...` (stopping before `::<` or non-ident)
+    if p >= n || tokens[p].kind != PreTokKind::Ident {
+        return Ok(None);
+    }
+    let mut seg_names: Vec<&str> = vec![tokens[p].text.as_str()];
+    let mut seg_end_indices: Vec<usize> = vec![p + 1];
+    p += 1;
+
+    while p + 1 < n && tokens[p].is_punct("::") && tokens[p + 1].kind == PreTokKind::Ident {
+        seg_names.push(tokens[p + 1].text.as_str());
+        seg_end_indices.push(p + 2);
+        p += 2;
+    }
+
+    if seg_names.len() < 2 && !leading_cc {
+        return Ok(None);
+    }
+
+    // Handle `std::...::Option` / `core::...::Result` / `alloc::...::Vec`
+    if !leading_cc
+        && is_std_root_name(seg_names[0])
+        && !arena[0].submodules.contains_key(seg_names[0])
+        && !arena[mod_id].submodules.contains_key(seg_names[0])
+    {
+        for (k, &seg) in seg_names.iter().enumerate() {
+            if matches!(seg, "Option" | "Result" | "Vec" | "Box") {
+                return Ok(Some((vec![PreTok::ident(seg)], seg_end_indices[k])));
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut cur_mod: Option<usize> = None;
+    let mut idx = 0usize;
+
+    if leading_cc {
+        cur_mod = Some(0);
+    } else if seg_names[0] == "crate" {
+        cur_mod = Some(0);
+        idx = 1;
+    } else if seg_names[0] == "self" {
+        cur_mod = Some(mod_id);
+        idx = 1;
+    } else if seg_names[0] == "super" {
+        let mut cm = mod_id;
+        while idx < seg_names.len() && seg_names[idx] == "super" {
+            let Some(parent) = arena[cm].parent else {
+                return Err("`super::` goes past crate root in path expression".to_string());
+            };
+            cm = parent;
+            idx += 1;
+        }
+        cur_mod = Some(cm);
+    } else if let Some(&child) = arena[mod_id].submodules.get(seg_names[0]) {
+        cur_mod = Some(child);
+        idx = 1;
+    } else if let Some(ResolvedTarget::Module(target)) = arena[mod_id].imports.get(seg_names[0]) {
+        cur_mod = Some(*target);
+        idx = 1;
+    } else if arena[mod_id].items.contains_key(seg_names[0]) {
+        // Local type/enum in this module followed by `::Variant` or `::assoc_fn`!
+        let mangled = arena[mod_id].mangle_name(seg_names[0]);
+        return Ok(Some((vec![PreTok::ident(mangled)], seg_end_indices[0])));
+    } else if let Some(ResolvedTarget::Item { mangled, .. }) = arena[mod_id].imports.get(seg_names[0]) {
+        // Imported type/enum followed by `::Variant` or `::assoc_fn`!
+        return Ok(Some((vec![PreTok::ident(mangled)], seg_end_indices[0])));
+    } else if let Some(&root_child) = arena[0].submodules.get(seg_names[0]) {
+        // Fallback to top-level crate module (e.g. `math::add` called from another module).
+        cur_mod = Some(root_child);
+        idx = 1;
+    }
+
+    let Some(mut cm) = cur_mod else {
+        return Ok(None);
+    };
+
+    // Walk segments inside module `cm`; stop as soon as we hit an ITEM (preserving trailing `::Variant` / `::new`).
+    while idx < seg_names.len() {
+        let seg = seg_names[idx];
+        if let Some(&child) = arena[cm].submodules.get(seg) {
+            cm = child;
+            idx += 1;
+            continue;
+        }
+        if let Some(ResolvedTarget::Module(target)) = arena[cm].imports.get(seg) {
+            cm = *target;
+            idx += 1;
+            continue;
+        }
+        if arena[cm].items.contains_key(seg) {
+            let mangled = arena[cm].mangle_name(seg);
+            return Ok(Some((vec![PreTok::ident(mangled)], seg_end_indices[idx])));
+        }
+        if let Some(target) = arena[cm].imports.get(seg) {
+            return match target {
+                ResolvedTarget::Item { mangled, .. } => Ok(Some((vec![PreTok::ident(mangled)], seg_end_indices[idx]))),
+                ResolvedTarget::TypeMember { mangled_type, member } => Ok(Some((
+                    vec![PreTok::ident(mangled_type), PreTok::punct("::"), PreTok::ident(member)],
+                    seg_end_indices[idx],
+                ))),
+                ResolvedTarget::Module(_) => Ok(None),
+            };
+        }
+        break;
+    }
+
+    Ok(None)
+}
+
+fn resolve_unqualified_ident(name: &str, mod_id: usize, arena: &[ModuleNode]) -> Option<Vec<PreTok>> {
+    if is_rust_keyword_or_prim(name) {
+        return None;
+    }
+    if arena[mod_id].items.contains_key(name) {
+        let mangled = arena[mod_id].mangle_name(name);
+        if mangled != name {
+            return Some(vec![PreTok::ident(mangled)]);
+        }
+        return None;
+    }
+    match arena[mod_id].imports.get(name) {
+        Some(ResolvedTarget::Item { mangled, .. }) if mangled != name => Some(vec![PreTok::ident(mangled)]),
+        Some(ResolvedTarget::TypeMember { mangled_type, member }) => {
+            Some(vec![PreTok::ident(mangled_type), PreTok::punct("::"), PreTok::ident(member)])
+        }
+        _ => None,
+    }
+}
+
+struct ScopeStack {
+    frames: Vec<HashSet<String>>,
+}
+
+impl ScopeStack {
+    fn new() -> Self {
+        Self { frames: vec![HashSet::new()] }
+    }
+
+    fn push_frame(&mut self) {
+        self.frames.push(HashSet::new());
+    }
+
+    fn pop_frame(&mut self) {
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+
+    fn bind(&mut self, name: &str) {
+        if name != "_" && !is_rust_keyword_or_prim(name) {
+            if let Some(top) = self.frames.last_mut() {
+                top.insert(name.to_string());
+            }
+        }
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.frames.iter().any(|f| f.contains(name))
+    }
+}
+
+/// Extract generic type parameter names from `<T, U: Trait, 'a>` starting at `<`, returning index after `>`.
+fn extract_generic_params(tokens: &[PreTok], lt_pos: usize, scopes: &mut ScopeStack) -> usize {
+    let n = tokens.len();
+    if lt_pos >= n || !tokens[lt_pos].is_punct("<") {
+        return lt_pos;
+    }
+    let mut depth = 1usize;
+    let mut expect_param = true;
+    let mut p = lt_pos + 1;
+    while p < n && depth > 0 {
+        if tokens[p].is_punct("<") {
+            depth += 1;
+            expect_param = false;
+        } else if tokens[p].is_punct(">") {
+            depth -= 1;
+        } else if tokens[p].is_punct(">>") {
+            depth = depth.saturating_sub(2);
+        } else if depth == 1 {
+            if tokens[p].is_punct(",") {
+                expect_param = true;
+            } else if tokens[p].kind == PreTokKind::Ident && expect_param {
+                scopes.bind(&tokens[p].text);
+                expect_param = false;
+            } else {
+                expect_param = false;
+            }
+        }
+        p += 1;
+    }
+    p
+}
+
+/// Extract function parameter names from `(...)` starting at `(` and bind them in `scopes`.
+fn extract_fn_param_names(tokens: &[PreTok], lparen_pos: usize, scopes: &mut ScopeStack) {
+    let end = skip_balanced_group(tokens, lparen_pos);
+    let mut p = lparen_pos + 1;
+    let limit = end.saturating_sub(1);
+    while p < limit {
+        // Skip `& ['a] [mut]`
+        while p < limit
+            && (tokens[p].is_punct("&") || tokens[p].kind == PreTokKind::Lifetime || tokens[p].is_ident("mut"))
+        {
+            p += 1;
+        }
+        if p < limit && tokens[p].kind == PreTokKind::Ident {
+            if !tokens[p].is_ident("self") {
+                scopes.bind(&tokens[p].text);
+            }
+            p += 1;
+        }
+        // Skip `: Type` until depth-0 `,`
+        while p < limit && !tokens[p].is_punct(",") {
+            if Delim::from_open(tokens[p].kind).is_some() {
+                p = skip_balanced_group(tokens, p);
+            } else if tokens[p].is_punct("<") {
+                let mut ang = 1usize;
+                p += 1;
+                while p < limit && ang > 0 {
+                    if tokens[p].is_punct("<") {
+                        ang += 1;
+                    } else if tokens[p].is_punct(">") {
+                        ang -= 1;
+                    } else if tokens[p].is_punct(">>") {
+                        ang = ang.saturating_sub(2);
+                    }
+                    p += 1;
+                }
+            } else {
+                p += 1;
+            }
+        }
+        if p < limit && tokens[p].is_punct(",") {
+            p += 1;
+        }
+    }
+}
+
+fn rewrite_module_item(mod_id: usize, item: &RawModuleItem, arena: &[ModuleNode]) -> Result<Vec<PreTok>, String> {
+    let toks = &item.tokens;
+    let n = toks.len();
+    let mut out = Vec::with_capacity(n);
+    let mut scopes = ScopeStack::new();
+    let mut i = 0usize;
+
+    // Preserve optional `pub`
+    if i < n && toks[i].is_ident("pub") {
+        out.push(toks[i].clone());
+        i += 1;
+    }
+
+    match item.kind {
+        DefItemKind::Fn => {
+            // `fn <mangled_name> [<T>] (params) [-> Ret] [where ...] { body }`
+            if i < n && toks[i].is_ident("fn") {
+                out.push(toks[i].clone());
+                i += 1;
+            }
+            if i < n && toks[i].kind == PreTokKind::Ident {
+                out.push(PreTok::ident(arena[mod_id].mangle_name(&toks[i].text)));
+                i += 1;
+            }
+            if i < n && toks[i].is_punct("<") {
+                let after = extract_generic_params(toks, i, &mut scopes);
+                out.extend_from_slice(&toks[i..after]);
+                i = after;
+            }
+            if i < n && toks[i].kind == PreTokKind::LParen {
+                extract_fn_param_names(toks, i, &mut scopes);
+            }
+            rewrite_code_slice(&toks[i..], mod_id, arena, &mut scopes, &mut out)?;
+        }
+        DefItemKind::Struct => {
+            // `struct <mangled_name> [<T>] { [pub] field: Ty, ... }` or `(...);` or `;`
+            if i < n && toks[i].is_ident("struct") {
+                out.push(toks[i].clone());
+                i += 1;
+            }
+            if i < n && toks[i].kind == PreTokKind::Ident {
+                out.push(PreTok::ident(arena[mod_id].mangle_name(&toks[i].text)));
+                i += 1;
+            }
+            if i < n && toks[i].is_punct("<") {
+                let after = extract_generic_params(toks, i, &mut scopes);
+                out.extend_from_slice(&toks[i..after]);
+                i = after;
+            }
+            rewrite_code_slice(&toks[i..], mod_id, arena, &mut scopes, &mut out)?;
+        }
+        DefItemKind::Enum => {
+            // `enum <mangled_name> [<T>] { Variant1, Variant2(Ty1, Ty2), ... }`
+            if i < n && toks[i].is_ident("enum") {
+                out.push(toks[i].clone());
+                i += 1;
+            }
+            if i < n && toks[i].kind == PreTokKind::Ident {
+                out.push(PreTok::ident(arena[mod_id].mangle_name(&toks[i].text)));
+                i += 1;
+            }
+            if i < n && toks[i].is_punct("<") {
+                let after = extract_generic_params(toks, i, &mut scopes);
+                out.extend_from_slice(&toks[i..after]);
+                i = after;
+            }
+            // Emit up to `{`
+            while i < n && toks[i].kind != PreTokKind::LBrace {
+                out.push(toks[i].clone());
+                i += 1;
+            }
+            if i < n && toks[i].kind == PreTokKind::LBrace {
+                out.push(toks[i].clone());
+                i += 1;
+                // Inside enum body: variant names MUST stay unmangled, payload types inside `(...)` ARE rewritten!
+                while i < n && toks[i].kind != PreTokKind::RBrace {
+                    if toks[i].kind == PreTokKind::Ident {
+                        // Variant name verbatim
+                        out.push(toks[i].clone());
+                        i += 1;
+                    }
+                    if i < n && toks[i].kind == PreTokKind::LParen {
+                        let end = skip_balanced_group(toks, i);
+                        out.push(toks[i].clone());
+                        rewrite_code_slice(&toks[i + 1..end.saturating_sub(1)], mod_id, arena, &mut scopes, &mut out)?;
+                        out.push(toks[end - 1].clone());
+                        i = end;
+                    } else if i < n && toks[i].kind == PreTokKind::LBrace {
+                        let end = skip_balanced_group(toks, i);
+                        rewrite_code_slice(&toks[i..end], mod_id, arena, &mut scopes, &mut out)?;
+                        i = end;
+                    }
+                    if i < n && toks[i].is_punct(",") {
+                        out.push(toks[i].clone());
+                        i += 1;
+                    } else if i < n && toks[i].kind != PreTokKind::RBrace {
+                        out.push(toks[i].clone());
+                        i += 1;
+                    }
+                }
+                if i < n && toks[i].kind == PreTokKind::RBrace {
+                    out.push(toks[i].clone());
+                }
+            }
+        }
+        DefItemKind::Const | DefItemKind::Type => {
+            if i < n {
+                out.push(toks[i].clone()); // `const` or `type`
+                i += 1;
+            }
+            if i < n && toks[i].kind == PreTokKind::Ident {
+                out.push(PreTok::ident(arena[mod_id].mangle_name(&toks[i].text)));
+                i += 1;
+            }
+            if i < n && toks[i].is_punct("<") {
+                let after = extract_generic_params(toks, i, &mut scopes);
+                out.extend_from_slice(&toks[i..after]);
+                i = after;
+            }
+            rewrite_code_slice(&toks[i..], mod_id, arena, &mut scopes, &mut out)?;
+        }
+        DefItemKind::Impl => {
+            if i < n && toks[i].is_ident("impl") {
+                out.push(toks[i].clone());
+                i += 1;
+                if i < n && toks[i].is_punct("<") {
+                    let after = extract_generic_params(toks, i, &mut scopes);
+                    out.extend_from_slice(&toks[i..after]);
+                    i = after;
+                }
+                // Rewrite impl target header up to opening `{`
+                let body_pos = (i..n).find(|&k| toks[k].kind == PreTokKind::LBrace).unwrap_or(n);
+                rewrite_code_slice(&toks[i..body_pos], mod_id, arena, &mut scopes, &mut out)?;
+                if body_pos < n {
+                    out.push(toks[body_pos].clone()); // `{`
+                    let body_end = skip_balanced_group(toks, body_pos);
+                    let mut p = body_pos + 1;
+                    let limit = body_end.saturating_sub(1);
+                    while p < limit {
+                        if toks[p].is_ident("pub") {
+                            out.push(toks[p].clone());
+                            p += 1;
+                        }
+                        if p < limit && toks[p].is_ident("fn") {
+                            let fn_end = scan_item_end(&toks[..limit], p);
+                            scopes.push_frame();
+                            // Keep method name UNMANGLED!
+                            out.push(toks[p].clone()); // `fn`
+                            let mut q = p + 1;
+                            if q < fn_end && toks[q].kind == PreTokKind::Ident {
+                                out.push(toks[q].clone()); // raw method name
+                                q += 1;
+                            }
+                            if q < fn_end && toks[q].is_punct("<") {
+                                let after = extract_generic_params(&toks[..fn_end], q, &mut scopes);
+                                out.extend_from_slice(&toks[q..after]);
+                                q = after;
+                            }
+                            if q < fn_end && toks[q].kind == PreTokKind::LParen {
+                                extract_fn_param_names(&toks[..fn_end], q, &mut scopes);
+                            }
+                            rewrite_code_slice(&toks[q..fn_end], mod_id, arena, &mut scopes, &mut out)?;
+                            scopes.pop_frame();
+                            p = fn_end;
+                        } else {
+                            // Other impl item (e.g. associated const)
+                            let end = scan_item_end(&toks[..limit], p);
+                            rewrite_code_slice(&toks[p..end], mod_id, arena, &mut scopes, &mut out)?;
+                            p = end;
+                        }
+                    }
+                    if body_end > 0 && body_end <= n {
+                        out.push(toks[body_end - 1].clone()); // `}`
+                    }
+                }
+            } else {
+                rewrite_code_slice(&toks[i..], mod_id, arena, &mut scopes, &mut out)?;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Rewrite expressions, statements, and type signatures inside `tokens` under `mod_id` with lexical
+/// shadowing tracking (`scopes`).
+fn rewrite_code_slice(
+    tokens: &[PreTok],
+    mod_id: usize,
+    arena: &[ModuleNode],
+    scopes: &mut ScopeStack,
+    out: &mut Vec<PreTok>,
+) -> Result<(), String> {
+    let n = tokens.len();
+    let mut i = 0usize;
+    let mut pending_for_var: Option<String> = None;
+
+    while i < n {
+        let tok = &tokens[i];
+
+        if tok.kind == PreTokKind::LBrace {
+            scopes.push_frame();
+            if let Some(fv) = pending_for_var.take() {
+                scopes.bind(&fv);
+            }
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if tok.kind == PreTokKind::RBrace {
+            scopes.pop_frame();
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+
+        // Track `let [mut] ident` local binding so subsequent uses in this block shadow module items.
+        if tok.is_ident("let") {
+            out.push(tok.clone());
+            i += 1;
+            if i < n && tokens[i].is_ident("mut") {
+                out.push(tokens[i].clone());
+                i += 1;
+            }
+            if i < n && tokens[i].kind == PreTokKind::Ident {
+                scopes.bind(&tokens[i].text);
+                out.push(tokens[i].clone());
+                i += 1;
+            }
+            continue;
+        }
+
+        // Track `for ident in ... { ... }` loop variable binding.
+        if tok.is_ident("for") && i + 2 < n && tokens[i + 1].kind == PreTokKind::Ident && tokens[i + 2].is_ident("in") {
+            pending_for_var = Some(tokens[i + 1].text.clone());
+            out.push(tok.clone());
+            out.push(tokens[i + 1].clone());
+            out.push(tokens[i + 2].clone());
+            i += 3;
+            continue;
+        }
+
+        // Track `match scrut { pat => arm, ... }` arm bindings cleanly.
+        if tok.is_ident("match") {
+            out.push(tok.clone());
+            i += 1;
+            let brace_pos = (i..n).find(|&k| tokens[k].kind == PreTokKind::LBrace).unwrap_or(n);
+            rewrite_code_slice(&tokens[i..brace_pos], mod_id, arena, scopes, out)?;
+            if brace_pos < n {
+                let match_end = skip_balanced_group(tokens, brace_pos);
+                out.push(tokens[brace_pos].clone()); // `{`
+                rewrite_match_arms(&tokens[brace_pos + 1..match_end.saturating_sub(1)], mod_id, arena, scopes, out)?;
+                out.push(tokens[match_end - 1].clone()); // `}`
+                i = match_end;
+            } else {
+                i = n;
+            }
+            continue;
+        }
+
+        let prev_is_dot = i > 0 && tokens[i - 1].is_punct(".");
+        let prev_is_cc = i > 0 && tokens[i - 1].is_punct("::");
+
+        // Qualified path: `a::b::c`, `crate::foo::bar`, `super::f`, `self::f`, `::a::b`, `foo::Enum::Var`
+        if !prev_is_dot
+            && !prev_is_cc
+            && (tok.is_punct("::") || (tok.kind == PreTokKind::Ident && i + 1 < n && tokens[i + 1].is_punct("::")))
+        {
+            if let Some((repl, next_i)) = try_resolve_qualified_path(tokens, i, mod_id, arena)? {
+                out.extend(repl);
+                i = next_i;
+                continue;
+            }
+        }
+
+        // Unqualified identifier reference
+        if tok.kind == PreTokKind::Ident && !prev_is_dot && !prev_is_cc {
+            // Never rewrite field/param/binding names before single `:` (e.g. `S { x: 1 }`, `fn f(x: i64)`).
+            let before_single_colon = i + 1 < n && tokens[i + 1].is_punct(":");
+            if !before_single_colon && !scopes.is_shadowed(&tok.text) {
+                if let Some(repl) = resolve_unqualified_ident(&tok.text, mod_id, arena) {
+                    out.extend(repl);
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(tok.clone());
+        i += 1;
+    }
+
+    Ok(())
+}
+
+fn rewrite_match_arms(
+    arms_toks: &[PreTok],
+    mod_id: usize,
+    arena: &[ModuleNode],
+    scopes: &mut ScopeStack,
+    out: &mut Vec<PreTok>,
+) -> Result<(), String> {
+    let n = arms_toks.len();
+    let mut i = 0usize;
+
+    while i < n {
+        // Find `=>` for this arm at nesting depth 0.
+        let mut arrow_pos = i;
+        while arrow_pos < n && !arms_toks[arrow_pos].is_punct("=>") {
+            if Delim::from_open(arms_toks[arrow_pos].kind).is_some() {
+                arrow_pos = skip_balanced_group(arms_toks, arrow_pos);
+            } else {
+                arrow_pos += 1;
+            }
+        }
+        if arrow_pos >= n {
+            rewrite_code_slice(&arms_toks[i..], mod_id, arena, scopes, out)?;
+            break;
+        }
+
+        let pat = &arms_toks[i..arrow_pos];
+        scopes.push_frame();
+
+        // Rewrite pattern (e.g. `foo::Shape::Circle(r)` -> `foo__Shape::Circle(r)`) and bind pattern vars!
+        rewrite_match_pattern(pat, mod_id, arena, scopes, out)?;
+        out.push(arms_toks[arrow_pos].clone()); // `=>`
+
+        let body_start = arrow_pos + 1;
+        if body_start < n && arms_toks[body_start].kind == PreTokKind::LBrace {
+            let body_end = skip_balanced_group(arms_toks, body_start);
+            rewrite_code_slice(&arms_toks[body_start..body_end], mod_id, arena, scopes, out)?;
+            scopes.pop_frame();
+            i = body_end;
+            if i < n && arms_toks[i].is_punct(",") {
+                out.push(arms_toks[i].clone());
+                i += 1;
+            }
+        } else {
+            let mut arm_end = body_start;
+            while arm_end < n && !arms_toks[arm_end].is_punct(",") {
+                if Delim::from_open(arms_toks[arm_end].kind).is_some() {
+                    arm_end = skip_balanced_group(arms_toks, arm_end);
+                } else {
+                    arm_end += 1;
+                }
+            }
+            rewrite_code_slice(&arms_toks[body_start..arm_end], mod_id, arena, scopes, out)?;
+            scopes.pop_frame();
+            if arm_end < n && arms_toks[arm_end].is_punct(",") {
+                out.push(arms_toks[arm_end].clone());
+                i = arm_end + 1;
+            } else {
+                i = arm_end;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrite_match_pattern(
+    pat: &[PreTok],
+    mod_id: usize,
+    arena: &[ModuleNode],
+    scopes: &mut ScopeStack,
+    out: &mut Vec<PreTok>,
+) -> Result<(), String> {
+    let n = pat.len();
+    let mut i = 0usize;
+    while i < n {
+        // Bindings inside enum payload tuple `Enum::Variant(mut a, b, _)`
+        if pat[i].kind == PreTokKind::LParen {
+            let end = skip_balanced_group(pat, i);
+            out.push(pat[i].clone());
+            let mut q = i + 1;
+            let lim = end.saturating_sub(1);
+            while q < lim {
+                if pat[q].is_ident("mut") {
+                    out.push(pat[q].clone());
+                    q += 1;
+                }
+                if q < lim && pat[q].kind == PreTokKind::Ident {
+                    scopes.bind(&pat[q].text);
+                    out.push(pat[q].clone());
+                    q += 1;
+                } else if q < lim {
+                    out.push(pat[q].clone());
+                    q += 1;
+                }
+            }
+            out.push(pat[end - 1].clone());
+            i = end;
+            continue;
+        }
+
+        // Qualified enum variant pattern `foo::Shape::Circle` or `Option::<i64>::Some`
+        if pat[i].is_punct("::") || (pat[i].kind == PreTokKind::Ident && i + 1 < n && pat[i + 1].is_punct("::")) {
+            if let Some((repl, next_i)) = try_resolve_qualified_path(pat, i, mod_id, arena)? {
+                out.extend(repl);
+                i = next_i;
+                continue;
+            }
+        }
+
+        // Single bare identifier pattern: const / imported variant / catch-all binding
+        if pat[i].kind == PreTokKind::Ident && (i == 0 || !pat[i - 1].is_punct("::")) {
+            let name = &pat[i].text;
+            let is_const_or_variant = matches!(arena[mod_id].items.get(name), Some(DefItemKind::Const))
+                || matches!(
+                    arena[mod_id].imports.get(name),
+                    Some(
+                        ResolvedTarget::Item { kind: Some(DefItemKind::Const), .. } | ResolvedTarget::TypeMember { .. }
+                    )
+                );
+            if is_const_or_variant {
+                if let Some(repl) = resolve_unqualified_ident(name, mod_id, arena) {
+                    out.extend(repl);
+                    i += 1;
+                    continue;
+                }
+            } else if !is_rust_keyword_or_prim(name) {
+                // Catch-all variable binding `other => ...`
+                scopes.bind(name);
+            }
+        }
+
+        out.push(pat[i].clone());
+        i += 1;
+    }
+    Ok(())
+}
+
+// =============================================================================
+// 6. AUTOMATIC STDLIB PRELUDE INJECTION (`Option`, `Result`, `Vec`, `Box`)
+// =============================================================================
+
+const PRELUDE_OPTION: &str = r#"
+pub enum Option<T> {
+    None,
+    Some(T),
+}
+
+impl<T> Option<T> {
+    pub fn is_some(&self) -> bool {
+        match self {
+            Option::<T>::Some(_) => true,
+            Option::<T>::None => false,
+        }
+    }
+    pub fn is_none(&self) -> bool {
+        match self {
+            Option::<T>::Some(_) => false,
+            Option::<T>::None => true,
+        }
+    }
+    pub fn unwrap(self) -> T {
+        match self {
+            Option::<T>::Some(v) => v,
+            Option::<T>::None => {
+                __eris_trap(2);
+            }
+        }
+    }
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Option::<T>::Some(v) => v,
+            Option::<T>::None => default,
+        }
+    }
+}
+"#;
+
+const PRELUDE_RESULT: &str = r#"
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(&self) -> bool {
+        match self {
+            Result::<T, E>::Ok(_) => true,
+            Result::<T, E>::Err(_) => false,
+        }
+    }
+    pub fn is_err(&self) -> bool {
+        match self {
+            Result::<T, E>::Ok(_) => false,
+            Result::<T, E>::Err(_) => true,
+        }
+    }
+    pub fn unwrap(self) -> T {
+        match self {
+            Result::<T, E>::Ok(v) => v,
+            Result::<T, E>::Err(_) => {
+                __eris_trap(2);
+            }
+        }
+    }
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Result::<T, E>::Ok(v) => v,
+            Result::<T, E>::Err(_) => default,
+        }
+    }
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Result::<T, E>::Ok(_) => {
+                __eris_trap(2);
+            }
+            Result::<T, E>::Err(e) => e,
+        }
+    }
+}
+"#;
+
+const PRELUDE_VEC: &str = r#"
+pub struct Vec<T> {
+    pub ptr: i64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+impl<T> Vec<T> {
+    pub fn new() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn with_capacity(cap: i64) -> Self {
+        let ptr = if cap > 0 { __eris_alloc(cap * 8) } else { 0 };
+        Self { ptr: ptr, len: 0, cap: cap }
+    }
+    pub fn len(&self) -> i64 {
+        self.len
+    }
+    pub fn capacity(&self) -> i64 {
+        self.cap
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn push(&mut self, val: T) {
+        if self.len >= self.cap {
+            let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+            let old_bytes = self.cap * 8;
+            let new_bytes = new_cap * 8;
+            let new_ptr = if self.ptr == 0 {
+                __eris_alloc(new_bytes)
+            } else {
+                __eris_realloc(self.ptr, old_bytes, new_bytes)
+            };
+            self.ptr = new_ptr;
+            self.cap = new_cap;
+        }
+        __eris_store64(self.ptr, self.len * 8, val as i64);
+        self.len += 1;
+    }
+    pub fn pop(&mut self) -> T {
+        if self.len <= 0 {
+            __eris_trap(1);
+        }
+        self.len -= 1;
+        __eris_load64(self.ptr, self.len * 8) as T
+    }
+    pub fn get(&self, idx: i64) -> T {
+        if idx < 0 || idx >= self.len {
+            __eris_trap(1);
+        }
+        __eris_load64(self.ptr, idx * 8) as T
+    }
+    pub fn set(&mut self, idx: i64, val: T) {
+        if idx < 0 || idx >= self.len {
+            __eris_trap(1);
+        }
+        __eris_store64(self.ptr, idx * 8, val as i64);
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+"#;
+
+const PRELUDE_BOX: &str = r#"
+pub struct Box<T> {
+    pub ptr: i64,
+}
+
+impl<T> Box<T> {
+    pub fn new(val: T) -> Self {
+        let p = __eris_alloc(8);
+        __eris_store64(p, 0, val as i64);
+        Self { ptr: p }
+    }
+    pub fn get(&self) -> T {
+        __eris_load64(self.ptr, 0) as T
+    }
+    pub fn set(&mut self, val: T) {
+        __eris_store64(self.ptr, 0, val as i64);
+    }
+    pub fn into_inner(self) -> T {
+        let v = __eris_load64(self.ptr, 0) as T;
+        __eris_dealloc(self.ptr);
+        v
+    }
+}
+"#;
+
+const PRELUDE_OPTION_I64: &str = r#"
+pub enum OptionI64 {
+    None,
+    Some(i64),
+}
+
+impl OptionI64 {
+    pub fn is_some(&self) -> bool {
+        match self {
+            OptionI64::Some(_) => true,
+            OptionI64::None => false,
+        }
+    }
+    pub fn is_none(&self) -> bool {
+        match self {
+            OptionI64::Some(_) => false,
+            OptionI64::None => true,
+        }
+    }
+    pub fn unwrap(self) -> i64 {
+        match self {
+            OptionI64::Some(v) => v,
+            OptionI64::None => {
+                __eris_trap(2);
+            }
+        }
+    }
+    pub fn unwrap_or(self, default: i64) -> i64 {
+        match self {
+            OptionI64::Some(v) => v,
+            OptionI64::None => default,
+        }
+    }
+}
+"#;
+
+const PRELUDE_VEC_I64: &str = r#"
+pub struct VecI64 {
+    pub ptr: i64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+impl VecI64 {
+    pub fn new() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn with_capacity(cap: i64) -> Self {
+        let ptr = if cap > 0 { __eris_alloc(cap * 8) } else { 0 };
+        Self { ptr: ptr, len: 0, cap: cap }
+    }
+    pub fn len(&self) -> i64 {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn push(&mut self, val: i64) {
+        if self.len >= self.cap {
+            let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+            let old_bytes = self.cap * 8;
+            let new_bytes = new_cap * 8;
+            let new_ptr = if self.ptr == 0 {
+                __eris_alloc(new_bytes)
+            } else {
+                __eris_realloc(self.ptr, old_bytes, new_bytes)
+            };
+            self.ptr = new_ptr;
+            self.cap = new_cap;
+        }
+        __eris_store64(self.ptr, self.len * 8, val);
+        self.len += 1;
+    }
+    pub fn pop(&mut self) -> i64 {
+        if self.len <= 0 {
+            __eris_trap(1);
+        }
+        self.len -= 1;
+        __eris_load64(self.ptr, self.len * 8)
+    }
+    pub fn get(&self, idx: i64) -> i64 {
+        if idx < 0 || idx >= self.len {
+            __eris_trap(1);
+        }
+        __eris_load64(self.ptr, idx * 8)
+    }
+    pub fn set(&mut self, idx: i64, val: i64) {
+        if idx < 0 || idx >= self.len {
+            __eris_trap(1);
+        }
+        __eris_store64(self.ptr, idx * 8, val);
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+"#;
+
+/// Detect referenced stdlib prelude types (`Option`, `Result`, `Vec`, `Box`, `OptionI64`, `VecI64`)
+/// that are not already defined by user code, qualify bare `Some`/`None`/`Ok`/`Err` constructors when
+/// safe, and prepend only the referenced prelude definitions.
+pub fn inject_prelude(src: &str) -> String {
+    let Ok(tokens) = lex_pre_tokens(src) else {
+        return src.to_string();
+    };
+    let (rewritten_toks, did_rewrite_bare, prelude_block) = inject_prelude_tokens(&tokens);
+    if prelude_block.is_empty() && !did_rewrite_bare {
+        return src.to_string();
+    }
+    let body = if did_rewrite_bare { render_tokens(&rewritten_toks) } else { src.to_string() };
+    if prelude_block.is_empty() { body } else { format!("{}\n{}", prelude_block.trim(), body) }
+}
+
+fn collect_user_defined_names(tokens: &[PreTok]) -> HashSet<String> {
+    let mut defined = HashSet::new();
+    let mut brace_depth = 0usize;
+    let n = tokens.len();
+
+    for i in 0..n {
+        match tokens[i].kind {
+            PreTokKind::LBrace => {
+                brace_depth += 1;
+                continue;
+            }
+            PreTokKind::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if brace_depth == 0
+            && tokens[i].kind == PreTokKind::Ident
+            && matches!(tokens[i].text.as_str(), "struct" | "enum" | "type" | "fn" | "const")
+            && i + 1 < n
+            && tokens[i + 1].kind == PreTokKind::Ident
+        {
+            defined.insert(tokens[i + 1].text.clone());
+        }
+    }
+    defined
+}
+
+/// Parse single-ident type arg from `Option<T>` starting at `Option`, returning `Some("T")`.
+fn parse_option_ty_arg(tokens: &[PreTok], idx: usize) -> Option<String> {
+    if idx + 3 < tokens.len()
+        && tokens[idx].is_ident("Option")
+        && tokens[idx + 1].is_punct("<")
+        && tokens[idx + 2].kind == PreTokKind::Ident
+        && (tokens[idx + 3].is_punct(">") || tokens[idx + 3].is_punct(">>"))
+    {
+        Some(tokens[idx + 2].text.clone())
+    } else {
+        None
+    }
+}
+
+/// Parse two single-ident type args from `Result<T, E>` starting at `Result`, returning `Some(("T", "E"))`.
+fn parse_result_ty_args(tokens: &[PreTok], idx: usize) -> Option<(String, String)> {
+    if idx + 5 < tokens.len()
+        && tokens[idx].is_ident("Result")
+        && tokens[idx + 1].is_punct("<")
+        && tokens[idx + 2].kind == PreTokKind::Ident
+        && tokens[idx + 3].is_punct(",")
+        && tokens[idx + 4].kind == PreTokKind::Ident
+        && (tokens[idx + 5].is_punct(">") || tokens[idx + 5].is_punct(">>"))
+    {
+        Some((tokens[idx + 2].text.clone(), tokens[idx + 4].text.clone()))
+    } else {
+        None
+    }
+}
+
+fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
+    let user_defined = collect_user_defined_names(tokens);
+    let allow_bare_opt =
+        !user_defined.contains("Option") && !user_defined.contains("Some") && !user_defined.contains("None");
+    let allow_bare_res =
+        !user_defined.contains("Result") && !user_defined.contains("Ok") && !user_defined.contains("Err");
+
+    // Pass 1: Optionally qualify bare `Some(...)`, `None`, `Ok(...)`, `Err(...)` while skipping
+    // enum/struct bodies, `.field`, `::Variant`, and `name:` positions.
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut did_rewrite = false;
+    let mut i = 0usize;
+    let n = tokens.len();
+
+    let mut cur_fn_opt_ty: Option<String> = None;
+    let mut cur_fn_res_ty: Option<(String, String)> = None;
+    let mut cur_let_opt_ty: Option<String> = None;
+    let mut cur_let_res_ty: Option<(String, String)> = None;
+    let mut fn_body_depth = 0usize;
+    let mut in_fn = false;
+
+    while i < n {
+        // Never touch inside `struct ... { ... }` or `enum ... { ... }` definitions.
+        if !in_fn && (tokens[i].is_ident("struct") || tokens[i].is_ident("enum")) {
+            let end = scan_item_end(tokens, i);
+            out.extend_from_slice(&tokens[i..end]);
+            i = end;
+            continue;
+        }
+
+        if tokens[i].is_ident("fn") && !in_fn {
+            cur_fn_opt_ty = None;
+            cur_fn_res_ty = None;
+            // Scan signature up to `{` for `-> Option<T>` or `-> Result<T, E>`
+            let mut p = i + 1;
+            while p < n && tokens[p].kind != PreTokKind::LBrace {
+                if tokens[p].is_punct("->") && p + 1 < n {
+                    cur_fn_opt_ty = parse_option_ty_arg(tokens, p + 1);
+                    cur_fn_res_ty = parse_result_ty_args(tokens, p + 1);
+                }
+                p += 1;
+            }
+            out.extend_from_slice(&tokens[i..p]);
+            if p < n && tokens[p].kind == PreTokKind::LBrace {
+                out.push(tokens[p].clone());
+                in_fn = true;
+                fn_body_depth = 1;
+                i = p + 1;
+            } else {
+                i = p;
+            }
+            continue;
+        }
+
+        if in_fn {
+            if tokens[i].kind == PreTokKind::LBrace {
+                fn_body_depth += 1;
+                out.push(tokens[i].clone());
+                i += 1;
+                continue;
+            }
+            if tokens[i].kind == PreTokKind::RBrace {
+                fn_body_depth = fn_body_depth.saturating_sub(1);
+                if fn_body_depth == 0 {
+                    in_fn = false;
+                    cur_fn_opt_ty = None;
+                    cur_fn_res_ty = None;
+                    cur_let_opt_ty = None;
+                    cur_let_res_ty = None;
+                }
+                out.push(tokens[i].clone());
+                i += 1;
+                continue;
+            }
+            if tokens[i].is_punct(";") {
+                cur_let_opt_ty = None;
+                cur_let_res_ty = None;
+            }
+            if tokens[i].is_ident("let") {
+                cur_let_opt_ty = None;
+                cur_let_res_ty = None;
+                // Check `let [mut] x: Option<T> =` or `let [mut] x: Result<T, E> =`
+                let mut p = i + 1;
+                if p < n && tokens[p].is_ident("mut") {
+                    p += 1;
+                }
+                if p + 2 < n && tokens[p].kind == PreTokKind::Ident && tokens[p + 1].is_punct(":") {
+                    cur_let_opt_ty = parse_option_ty_arg(tokens, p + 2);
+                    cur_let_res_ty = parse_result_ty_args(tokens, p + 2);
+                }
+            }
+
+            // Check bare `Some(...)`, `None`, `Ok(...)`, `Err(...)` inside function bodies.
+            if tokens[i].kind == PreTokKind::Ident {
+                let prev_blocks = i > 0
+                    && (tokens[i - 1].is_punct(".")
+                        || tokens[i - 1].is_punct("::")
+                        || tokens[i - 1].is_ident("let")
+                        || tokens[i - 1].is_ident("mut")
+                        || tokens[i - 1].is_ident("fn"));
+                let next_colon = i + 1 < n && tokens[i + 1].is_punct(":");
+                let next_lparen = i + 1 < n && tokens[i + 1].kind == PreTokKind::LParen;
+
+                if !prev_blocks && !next_colon {
+                    let name = tokens[i].text.as_str();
+                    if allow_bare_opt && ((name == "Some" && next_lparen) || name == "None") {
+                        let ty = cur_let_opt_ty
+                            .clone()
+                            .or_else(|| cur_fn_opt_ty.clone())
+                            .or_else(|| {
+                                if name == "Some"
+                                    && i + 2 < n
+                                    && (tokens[i + 2].is_ident("true") || tokens[i + 2].is_ident("false"))
+                                {
+                                    Some("bool".to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| "i64".to_string());
+                        out.push(PreTok::ident("Option"));
+                        out.push(PreTok::punct("::"));
+                        out.push(PreTok::punct("<"));
+                        out.push(PreTok::ident(ty));
+                        out.push(PreTok::punct(">"));
+                        out.push(PreTok::punct("::"));
+                        out.push(tokens[i].clone());
+                        did_rewrite = true;
+                        i += 1;
+                        continue;
+                    }
+                    if allow_bare_res && ((name == "Ok" || name == "Err") && next_lparen) {
+                        let (t_ty, e_ty) = cur_let_res_ty
+                            .clone()
+                            .or_else(|| cur_fn_res_ty.clone())
+                            .unwrap_or_else(|| ("i64".to_string(), "i64".to_string()));
+                        out.push(PreTok::ident("Result"));
+                        out.push(PreTok::punct("::"));
+                        out.push(PreTok::punct("<"));
+                        out.push(PreTok::ident(t_ty));
+                        out.push(PreTok::punct(","));
+                        out.push(PreTok::ident(e_ty));
+                        out.push(PreTok::punct(">"));
+                        out.push(PreTok::punct("::"));
+                        out.push(tokens[i].clone());
+                        did_rewrite = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+
+    // Pass 2: Detect which prelude items are referenced and NOT user-defined.
+    let mut referenced = HashSet::new();
+    for (idx, t) in out.iter().enumerate() {
+        if t.kind != PreTokKind::Ident {
+            continue;
+        }
+        // Ignore `.Option` / `.Box` field names or `Enum::Box` variant names!
+        if idx > 0 && (out[idx - 1].is_punct(".") || out[idx - 1].is_punct("::")) {
+            continue;
+        }
+        if matches!(t.text.as_str(), "Option" | "Result" | "Vec" | "Box" | "OptionI64" | "VecI64") {
+            referenced.insert(t.text.as_str());
+        }
+    }
+
+    let mut prelude = String::new();
+    let entries: &[(&str, &str)] = &[
+        ("Option", PRELUDE_OPTION),
+        ("Result", PRELUDE_RESULT),
+        ("Vec", PRELUDE_VEC),
+        ("Box", PRELUDE_BOX),
+        ("OptionI64", PRELUDE_OPTION_I64),
+        ("VecI64", PRELUDE_VEC_I64),
+    ];
+    for &(name, code) in entries {
+        if referenced.contains(name) && !user_defined.contains(name) {
+            prelude.push_str(code.trim());
+            prelude.push_str("\n\n");
+        }
+    }
+
+    (out, did_rewrite, prelude)
+}
+
+// =============================================================================
+// 7. TOP-LEVEL PREPROCESSOR ENTRY POINTS
+// =============================================================================
+
+/// Run the full Track 3A preprocessing pipeline on a single Rust source string:
+/// attribute stripping -> macro expansion -> module flattening & `use` resolution -> lazy prelude injection.
+pub fn preprocess_source(src: &str) -> Result<String, String> {
+    let tokens = lex_pre_tokens(src)?;
+    let tokens = strip_attributes(&tokens);
+    let tokens = expand_macro_tokens(tokens)?;
+    let tokens = strip_attributes(&tokens);
+    let tokens = flatten_module_tokens(&tokens)?;
+    let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);
+    let body = render_tokens(&tokens);
+    if prelude.is_empty() { Ok(body) } else { Ok(format!("{}\n{}", prelude.trim(), body)) }
+}
+
+/// Load a multi-file Rust crate from disk (`entry`) and run the full Track 3A preprocessing pipeline,
+/// returning both the final flattened source string and the original `LoadedCrate` file spans.
+pub fn preprocess_crate(entry: &Path) -> Result<PreprocessedCrate, String> {
+    let loaded = load_crate_from_file(entry)?;
+    let source = preprocess_source(&loaded.source)?;
+    Ok(PreprocessedCrate { source, loaded })
+}
+
+// =============================================================================
+// 8. COMPREHENSIVE OFFLINE UNIT TESTS (`cargo test --offline --lib modules`)
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::{
+        TOK_GT, TOK_KW_ENUM, TOK_KW_IMPL, TOK_KW_STRUCT, TOK_LBRACE, TOK_LT, TOK_RBRACE, TOK_UNKNOWN,
+    };
+    use crate::generics::{lex_rust_reference, mangle_name};
+    use crate::lexer_fast::cpu_reference_lex;
+
+    fn test_crate_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("agent_modules")
+            .join("test_crates")
+            .join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test crate dir");
+        dir
+    }
+
+    fn write_src(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(path, content).expect("write test source file");
+    }
+
+    fn assert_lexes_cleanly(code: &str) {
+        let toks = cpu_reference_lex(code.as_bytes());
+        for (idx, t) in toks.iter().enumerate() {
+            assert_ne!(t.0, TOK_UNKNOWN, "TOK_UNKNOWN at token {} (off={}) in rendered output:\n{}", idx, t.1, code);
+        }
+    }
+
+    #[test]
+    fn test_multifile_crate_loader_nested_and_spans() {
+        let dir = test_crate_dir("nested_crate");
+        let main_rs = dir.join("main.rs");
+        let math_rs = dir.join("math.rs");
+        let a_b_rs = dir.join("a").join("b.rs");
+        let c_mod_rs = dir.join("c").join("mod.rs");
+        let c_leaf_rs = dir.join("c").join("leaf.rs");
+
+        write_src(&math_rs, "pub fn add(x: i64, y: i64) -> i64 {\n    x + y\n}\n");
+        write_src(&a_b_rs, "pub const MAGIC: i64 = 77;\npub fn get() -> i64 { MAGIC }\n");
+        write_src(&c_leaf_rs, "pub fn leaf_val() -> i64 { 9 }\n");
+        write_src(&c_mod_rs, "pub mod leaf;\npub fn from_c() -> i64 { leaf::leaf_val() + 1 }\n");
+        write_src(
+            &main_rs,
+            "mod math;\nmod a {\n    pub mod b;\n}\npub mod c;\n\nfn main() -> i64 {\n    math::add(a::b::get(), c::from_c())\n}\n",
+        );
+
+        let loaded = load_crate_from_file(&main_rs).expect("load_crate_from_file");
+        assert_eq!(loaded.files_loaded.len(), 5);
+        assert!(loaded.source.contains("x + y"));
+        assert!(loaded.source.contains("MAGIC: i64 = 77"));
+        assert!(loaded.source.contains("leaf_val"));
+
+        // Verify FileSpan mapping back to exact file:line:col!
+        let add_off = loaded.source.find("x + y").expect("find math body");
+        let add_loc = loaded.resolve_offset(add_off).expect("resolve math.rs loc");
+        assert_eq!(add_loc.file_path, math_rs);
+        assert_eq!(add_loc.line, 2);
+
+        let magic_off = loaded.source.find("77").expect("find a/b.rs MAGIC");
+        let magic_loc = loaded.resolve_offset(magic_off).expect("resolve a/b.rs loc");
+        assert_eq!(magic_loc.file_path, a_b_rs);
+        assert_eq!(magic_loc.line, 1);
+
+        let main_call_off = loaded.source.find("math::add(").expect("find main.rs call");
+        let main_loc = loaded.resolve_offset(main_call_off).expect("resolve main.rs loc");
+        assert_eq!(main_loc.file_path, main_rs);
+        assert_eq!(main_loc.line, 8);
+
+        // Now run full preprocess_crate on the multi-file crate!
+        let pre = preprocess_crate(&main_rs).expect("preprocess_crate");
+        assert_lexes_cleanly(&pre.source);
+        assert!(pre.source.contains("pub fn math__add("), "got:\n{}", pre.source);
+        assert!(pre.source.contains("pub const a__b__MAGIC"), "got:\n{}", pre.source);
+        assert!(pre.source.contains("pub fn a__b__get()"), "got:\n{}", pre.source);
+        assert!(pre.source.contains("pub fn c__leaf__leaf_val()"), "got:\n{}", pre.source);
+        assert!(pre.source.contains("c__leaf__leaf_val()"), "got:\n{}", pre.source);
+        assert!(pre.source.contains("math__add(a__b__get(), c__from_c())"), "got:\n{}", pre.source);
+        assert!(!pre.source.contains("mod math"), "mod wrapper should be stripped:\n{}", pre.source);
+    }
+
+    #[test]
+    fn test_crate_loader_rust2018_sibling_subdir_and_errors() {
+        let dir = test_crate_dir("rust2018_sub");
+        let main_rs = dir.join("main.rs");
+        let foo_rs = dir.join("foo.rs");
+        let foo_bar_rs = dir.join("foo").join("bar.rs");
+
+        write_src(&foo_bar_rs, "pub fn deep() -> i64 { 123 }\n");
+        write_src(&foo_rs, "pub mod bar;\npub fn call_deep() -> i64 { bar::deep() }\n");
+        write_src(&main_rs, "mod foo;\nfn main() -> i64 { foo::call_deep() }\n");
+
+        let pre = preprocess_crate(&main_rs).expect("preprocess rust2018 sub");
+        assert!(pre.source.contains("pub fn foo__bar__deep()"), "got:\n{}", pre.source);
+        assert!(pre.source.contains("foo__bar__deep()"), "got:\n{}", pre.source);
+        assert!(pre.source.contains("foo__call_deep()"), "got:\n{}", pre.source);
+
+        // Missing module error check
+        let missing_rs = dir.join("bad.rs");
+        write_src(&missing_rs, "mod does_not_exist;\n");
+        let err = load_crate_from_file(&missing_rs).expect_err("expected missing mod error");
+        assert!(err.contains("does_not_exist"), "unexpected err: {}", err);
+    }
+
+    #[test]
+    fn test_use_imports_all_forms_and_module_flattening() {
+        let src = r#"
+            fn root_bias() -> i64 { 5 }
+
+            pub mod math {
+                pub const SCALE: i64 = 10;
+                pub struct Point {
+                    pub(crate) x: i64,
+                    pub y: i64,
+                }
+                impl Point {
+                    pub fn new(x: i64, y: i64) -> Self {
+                        Self { x, y }
+                    }
+                    pub fn sum(&self) -> i64 {
+                        self.x + self.y + helper(SCALE)
+                    }
+                }
+                fn helper(x: i64) -> i64 {
+                    // Parameter `x` shadows nothing, and local `helper` test below ensures shadowing works!
+                    let helper = x + 1;
+                    helper
+                }
+                pub enum Op {
+                    Add(i64),
+                    Zero,
+                }
+                pub fn add(a: i64, b: i64) -> i64 { a + b }
+                pub fn sub(a: i64, b: i64) -> i64 { a - b }
+
+                pub mod inner {
+                    use super::add;
+                    use super::super::root_bias;
+                    pub fn calc(v: i64) -> i64 {
+                        add(v, root_bias()) + super::SCALE
+                    }
+                }
+            }
+
+            pub mod reexport {
+                pub use crate::math::add as plus;
+            }
+
+            use math::{sub as minus, Point, Op};
+            use crate::math::inner as m_in;
+            use reexport::plus;
+            use std::vec::Vec;
+
+            fn main() -> i64 {
+                let p = Point::new(3, 4);
+                let q = math::Point { x: 1, y: 2 };
+                let o = Op::Add(10);
+                let v = match o {
+                    Op::Add(n) => n,
+                    Op::Zero => 0,
+                };
+                let _vec: Vec<i64> = Vec::<i64>::new();
+                plus(p.sum(), minus(q.y, q.x)) + m_in::calc(v) + crate::math::add(1, 2)
+            }
+        "#;
+
+        let out = preprocess_source(src).expect("preprocess_source");
+        assert_lexes_cleanly(&out);
+
+        // Module-scoped items mangled
+        assert!(out.contains("pub const math__SCALE"), "got:\n{}", out);
+        assert!(out.contains("pub struct math__Point"), "got:\n{}", out);
+        assert!(out.contains("impl math__Point"), "got:\n{}", out);
+        // Method names inside `impl` stay unmangled
+        assert!(out.contains("pub fn new(x: i64, y: i64) -> Self"), "got:\n{}", out);
+        assert!(out.contains("pub fn sum(&self) -> i64"), "got:\n{}", out);
+        // `pub(crate)` normalized to `pub`
+        assert!(!out.contains("pub(crate)"), "got:\n{}", out);
+        // Local variable `let helper = ...` NOT mangled to `math__helper`!
+        assert!(out.contains("let helper = x + 1;"), "got:\n{}", out);
+        // Qualified & imported calls rewritten cleanly
+        assert!(out.contains("math__Point::new(3, 4)"), "got:\n{}", out);
+        assert!(out.contains("math__Point {"), "got:\n{}", out);
+        assert!(out.contains("math__Op::Add(10)"), "got:\n{}", out);
+        assert!(out.contains("math__Op::Add(n) => n"), "got:\n{}", out);
+        assert!(out.contains("math__Op::Zero => 0"), "got:\n{}", out);
+        assert!(out.contains("math__add(p.sum(), math__sub(q.y, q.x))"), "got:\n{}", out);
+        assert!(out.contains("math__inner__calc(v)"), "got:\n{}", out);
+        assert!(out.contains("math__add(v, root_bias()) + math__SCALE"), "got:\n{}", out);
+        // `use std::vec::Vec;` preserved prelude `Vec` and injected `struct Vec<T>`!
+        assert!(out.contains("pub struct Vec<T>"), "got:\n{}", out);
+        // No leftover `mod` or `use` statements
+        assert!(!out.contains("use math"), "got:\n{}", out);
+    }
+
+    #[test]
+    fn test_builtin_macros_println_print_assert_dbg_vec_panic() {
+        let src = r#"
+            fn main() -> i64 {
+                println!();
+                println!("hello world");
+                println!("x = {}, y = {:?}, braces = {{ok}}, s = {}", 42, 99, "yo");
+                let k = 7;
+                print!("k = {k}");
+                assert!(k == 7);
+                assert_eq!(k + 1, 8);
+                assert_ne!(k, 0);
+                let d = dbg!(k * 2);
+                let empty = vec![];
+                let nums = vec![10, 20, 30];
+                let zeros = vec![0; 5];
+                if k < 0 {
+                    unreachable!();
+                }
+                if k < -1 {
+                    todo!();
+                }
+                if k < -2 {
+                    panic!("boom");
+                }
+                d + nums.len() + zeros.len() + empty.len()
+            }
+        "#;
+
+        let out = preprocess_source(src).expect("preprocess builtin macros");
+        assert_lexes_cleanly(&out);
+
+        assert!(out.contains("__eris_write_nl();"), "got:\n{}", out);
+        assert!(out.contains("let __s = \"hello world\";"), "got:\n{}", out);
+        assert!(out.contains("__eris_write_str(__s.as_ptr(), __s.len());"), "got:\n{}", out);
+        assert!(out.contains("let __s = \"x = \";"), "got:\n{}", out);
+        assert!(out.contains("__eris_write_i64(42);"), "got:\n{}", out);
+        assert!(out.contains("let __s = \", braces = {ok}, s = \";"), "got:\n{}", out);
+        assert!(out.contains("let __s = \"yo\";"), "got:\n{}", out);
+        assert!(out.contains("__eris_write_i64(k);"), "got:\n{}", out);
+        assert!(out.contains("if !(k == 7)"), "got:\n{}", out);
+        assert!(out.contains("if (k + 1) != (8)"), "got:\n{}", out);
+        assert!(out.contains("if (k) == (0)"), "got:\n{}", out);
+        assert!(out.contains("let __dbg = (k * 2);"), "got:\n{}", out);
+        assert!(out.contains("__eris_print_i64(__dbg);"), "got:\n{}", out);
+        assert!(out.contains("Vec::<i64>::new()"), "got:\n{}", out);
+        assert!(out.contains("__v.push(10);"), "got:\n{}", out);
+        assert!(out.contains("__v.push(30);"), "got:\n{}", out);
+        assert!(out.contains("while __i < __n"), "got:\n{}", out);
+        assert!(out.contains("__eris_trap(2)"), "got:\n{}", out);
+        // `vec!` caused `Vec<T>` prelude to be lazily injected, while unused `Option`/`Result`/`Box` were NOT!
+        assert!(out.contains("pub struct Vec<T>"), "expected Vec<T> prelude");
+        assert!(!out.contains("pub enum Option<T>"), "unused Option should not be injected");
+        assert!(!out.contains("pub enum Result<T, E>"), "unused Result should not be injected");
+        assert!(!out.contains("pub struct Box<T>"), "unused Box should not be injected");
+    }
+
+    #[test]
+    fn test_macro_rules_patterns_repetitions_and_recursion() {
+        let src = r#"
+            macro_rules! double {
+                ($x:expr) => { $x * 2 };
+            }
+
+            macro_rules! sum_all {
+                () => { 0 };
+                ($($e:expr),+ $(,)?) => { 0 $( + $e )+ };
+            }
+
+            macro_rules! sum_rec {
+                ($x:expr) => { $x };
+                ($x:expr, $($rest:expr),+) => { $x + sum_rec!($($rest),+) };
+            }
+
+            macro_rules! make_getter {
+                ($fn_name:ident, $ret:ty, $val:literal) => {
+                    fn $fn_name() -> $ret { $val }
+                };
+            }
+
+            make_getter!(get_forty_two, i64, 42);
+
+            fn main() -> i64 {
+                let a = double!(1 + 2);
+                let b = sum_all!();
+                let c = sum_all!(10, 20, 30,);
+                let d = sum_rec!(1, 2, 3, 4);
+                a + b + c + d + get_forty_two()
+            }
+        "#;
+
+        let out = preprocess_source(src).expect("preprocess macro_rules");
+        assert_lexes_cleanly(&out);
+
+        assert!(!out.contains("macro_rules"), "macro_rules def must be stripped:\n{}", out);
+        assert!(out.contains("fn get_forty_two() -> i64"), "got:\n{}", out);
+        // Precedence hygiene: `double!(1 + 2)` -> `(1 + 2) * 2`!
+        assert!(out.contains("let a = (1 + 2) * 2;"), "got:\n{}", out);
+        assert!(out.contains("let b = 0;"), "got:\n{}", out);
+        assert!(out.contains("let c = 0 + 10 + 20 + 30;"), "got:\n{}", out);
+        assert!(out.contains("let d = 1 + 2 + 3 + 4;"), "got:\n{}", out);
+    }
+
+    #[test]
+    fn test_attribute_stripping_and_raw_strings() {
+        let src = r##"
+            #![allow(unused_variables, dead_code)]
+            #![cfg(all(unix, not(windows)))]
+
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            #[allow(non_camel_case_types)]
+            pub struct Pair {
+                pub a: i64,
+                pub b: i64,
+            }
+
+            #[inline(always)]
+            fn main() -> i64 {
+                println!(r#"#[not_an_attr] "quoted""#);
+                let p = Pair { a: 3, b: 4 };
+                p.a + p.b
+            }
+        "##;
+
+        let out = preprocess_source(src).expect("preprocess attributes");
+        assert_lexes_cleanly(&out);
+        assert!(!out.contains("#![allow"), "got:\n{}", out);
+        assert!(!out.contains("#[derive"), "got:\n{}", out);
+        assert!(!out.contains("#[inline"), "got:\n{}", out);
+        assert!(out.contains("pub struct Pair"), "got:\n{}", out);
+        // Raw string content preserved safely as escaped Rust string!
+        assert!(out.contains("#[not_an_attr] \\\"quoted\\\""), "got:\n{}", out);
+    }
+
+    #[test]
+    fn test_prelude_lazy_injection_and_no_clobber_user_defs() {
+        // 1. Plain code with zero prelude references -> zero prelude injected!
+        let plain = "fn main() -> i64 { 42 }";
+        let plain_out = preprocess_source(plain).expect("plain");
+        assert!(!plain_out.contains("enum Option"));
+        assert!(!plain_out.contains("struct Vec"));
+        assert!(!plain_out.contains("struct Box"));
+        assert!(!plain_out.contains("enum Result"));
+
+        // 2. User defines their own `struct Vec` and `enum Option` -> MUST NOT clobber!
+        let custom = r#"
+            struct Vec { custom_x: i64 }
+            enum Option { Nothing, Just(i64) }
+            fn main() -> i64 {
+                let v = Vec { custom_x: 5 };
+                let o = Option::Just(v.custom_x);
+                match o {
+                    Option::Just(n) => n,
+                    Option::Nothing => 0,
+                }
+            }
+        "#;
+        let custom_out = preprocess_source(custom).expect("custom");
+        assert!(!custom_out.contains("pub struct Vec<T>"), "clobbered user Vec:\n{}", custom_out);
+        assert!(!custom_out.contains("pub enum Option<T>"), "clobbered user Option:\n{}", custom_out);
+        assert!(custom_out.contains("custom_x"), "got:\n{}", custom_out);
+
+        // 3. Bare `Some`/`None`/`Ok`/`Err` qualification + lazy injection!
+        let bare = r#"
+            fn maybe(flag: bool) -> Option<i64> {
+                if flag { Some(42) } else { None }
+            }
+            fn check(ok: bool) -> Result<i64, i64> {
+                if ok { Ok(7) } else { Err(1) }
+            }
+            fn main() -> i64 {
+                let b = Box::<i64>::new(10);
+                let v = vec![1, 2, 3];
+                maybe(true).unwrap() + check(true).unwrap() + b.get() + v.len()
+            }
+        "#;
+        let bare_out = preprocess_source(bare).expect("bare prelude");
+        assert_lexes_cleanly(&bare_out);
+        assert!(bare_out.contains("pub enum Option<T>"), "got:\n{}", bare_out);
+        assert!(bare_out.contains("pub enum Result<T, E>"), "got:\n{}", bare_out);
+        assert!(bare_out.contains("pub struct Vec<T>"), "got:\n{}", bare_out);
+        assert!(bare_out.contains("pub struct Box<T>"), "got:\n{}", bare_out);
+        assert!(bare_out.contains("Option::<i64>::Some(42)"), "got:\n{}", bare_out);
+        assert!(bare_out.contains("Option::<i64>::None"), "got:\n{}", bare_out);
+        assert!(bare_out.contains("Result::<i64, i64>::Ok(7)"), "got:\n{}", bare_out);
+        assert!(bare_out.contains("Result::<i64, i64>::Err(1)"), "got:\n{}", bare_out);
+    }
+
+    #[test]
+    fn test_end_to_end_prelude_and_modules_track2_generic_compatibility() {
+        let src = r#"
+            mod geom {
+                pub struct Wrap<T> { pub v: T }
+                impl<T> Wrap<T> {
+                    pub fn get(&self) -> T { self.v }
+                }
+            }
+
+            use geom::Wrap;
+
+            fn main() -> i64 {
+                let w: Wrap<i64> = Wrap::<i64> { v: 11 };
+                let opt: Option<i64> = Option::<i64>::Some(w.get());
+                let res: Result<i64, i64> = Result::<i64, i64>::Ok(opt.unwrap());
+                let b: Box<i64> = Box::<i64>::new(res.unwrap());
+                let mut v: Vec<i64> = vec![1, 2, 3];
+                v.push(b.get());
+                v.get(3)
+            }
+        "#;
+
+        let preprocessed = preprocess_source(src).expect("preprocess e2e");
+        assert_lexes_cleanly(&preprocessed);
+
+        // Verify exact token-stream compatibility with Track 2 (`generics.metal` Pass M1 & M2 rules):
+        // - Balanced braces everywhere
+        // - Top-level generic `struct`/`enum`/`impl` headers match `mono_mark_generics` pattern exactly
+        // - All turbofish sites `Name::<Arg>` use concrete single-ident type args accepted by `mono_discover_and_mark_sites`
+        let bytes = preprocessed.as_bytes();
+        let (toks, _hi32, depth) = lex_rust_reference(bytes);
+        assert!(!toks.is_empty());
+
+        let mut brace_balance = 0i32;
+        for t in &toks {
+            if t.kind == TOK_LBRACE {
+                brace_balance += 1;
+            } else if t.kind == TOK_RBRACE {
+                brace_balance -= 1;
+            }
+            assert!(brace_balance >= 0, "negative brace depth in preprocessed output");
+        }
+        assert_eq!(brace_balance, 0, "unbalanced braces in preprocessed output");
+
+        // Count top-level generic definitions discovered by `generics.metal`'s exact `mono_mark_generics` predicate!
+        let mut generic_defs: Vec<(u32, u32)> = Vec::new();
+        for i in 0..toks.len() {
+            if depth[i] != 0 {
+                continue;
+            }
+            let k = toks[i].kind;
+            if (k == TOK_KW_STRUCT || k == TOK_KW_ENUM)
+                && i + 2 < toks.len()
+                && toks[i + 1].kind == TOK_IDENT
+                && toks[i + 2].kind == TOK_LT
+            {
+                generic_defs.push((k, toks[i + 1].data));
+            } else if k == TOK_KW_IMPL && i + 1 < toks.len() && toks[i + 1].kind == TOK_LT {
+                // Find target name after matching `>`
+                let mut p = i + 2;
+                while p < toks.len() && toks[p].kind != TOK_GT {
+                    p += 1;
+                }
+                if p + 1 < toks.len() && toks[p + 1].kind == TOK_IDENT {
+                    generic_defs.push((k, toks[p + 1].data));
+                }
+            }
+        }
+
+        // Expect 10 generic defs: (struct/enum + impl) x 5 (Option, Result, Vec, Box, geom__Wrap)!
+        assert_eq!(generic_defs.len(), 10, "expected 10 generic defs (5 types + 5 impls), got {}", generic_defs.len());
+        for (expected_kind, expected_name) in [
+            (TOK_KW_ENUM, "Option"),
+            (TOK_KW_IMPL, "Option"),
+            (TOK_KW_ENUM, "Result"),
+            (TOK_KW_IMPL, "Result"),
+            (TOK_KW_STRUCT, "Vec"),
+            (TOK_KW_IMPL, "Vec"),
+            (TOK_KW_STRUCT, "Box"),
+            (TOK_KW_IMPL, "Box"),
+            (TOK_KW_STRUCT, "geom__Wrap"),
+            (TOK_KW_IMPL, "geom__Wrap"),
+        ] {
+            let h = fnv1a_32(expected_name.as_bytes());
+            assert!(
+                generic_defs.contains(&(expected_kind, h)),
+                "missing generic def ({}, '{}') in {:?}",
+                expected_kind,
+                expected_name,
+                generic_defs
+            );
+        }
+
+        // Verify deterministic mangling hashes match Track 2 conventions
+        assert_eq!(mangle_name("geom__Wrap", &["i64"]).1, "geom__Wrap__i64");
+        assert_eq!(mangle_name("Vec", &["i64"]).1, "Vec__i64");
+        assert_eq!(mangle_name("Option", &["i64"]).1, "Option__i64");
+        assert_eq!(mangle_name("Result", &["i64", "i64"]).1, "Result__i64__i64");
+        assert_eq!(mangle_name("Box", &["i64"]).1, "Box__i64");
+    }
+
+    #[test]
+    fn test_glob_imports_enum_variant_imports_concrete_prelude_and_edge_cases() {
+        // 1. Glob import `use ops::*;`, enum variant import `use ops::Kind::High;`, and `OptionI64`/`VecI64`
+        let src = r#"
+            mod ops {
+                pub const K: i64 = 3;
+                pub enum Kind { Low, High }
+                pub fn triple(x: i64) -> i64 { x * K }
+            }
+
+            use ops::*;
+            use ops::Kind::High;
+
+            macro_rules! set_field {
+                ($lhs:expr, $rhs:expr) => { $lhs = $rhs; };
+            }
+
+            macro_rules! run_block {
+                ($b:block) => { $b };
+            }
+
+            fn main() -> i64 {
+                let mut v = VecI64::new();
+                v.push(triple(K));
+                let mut x = 0;
+                set_field!(x, v.get(0));
+                let k = High;
+                let bonus = match k {
+                    High => 10,
+                    Kind::Low => 0,
+                };
+                let o = OptionI64::Some(bonus);
+                run_block!({ x + o.unwrap() })
+            }
+        "#;
+
+        let out = preprocess_source(src).expect("preprocess edge cases");
+        assert_lexes_cleanly(&out);
+        assert!(out.contains("pub enum OptionI64"), "got:\n{}", out);
+        assert!(out.contains("pub struct VecI64"), "got:\n{}", out);
+        assert!(out.contains("ops__triple(ops__K)"), "got:\n{}", out);
+        assert!(out.contains("x = v.get(0);"), "LHS expr must not be parenthesized:\n{}", out);
+        assert!(out.contains("let k = ops__Kind::High;"), "got:\n{}", out);
+        assert!(out.contains("ops__Kind::High => 10"), "got:\n{}", out);
+        assert!(out.contains("ops__Kind::Low => 0"), "got:\n{}", out);
+
+        // 2. Format-string & unknown-macro error handling
+        assert!(preprocess_source("fn f() { println!(\"bad } brace\"); }").is_err());
+        assert!(preprocess_source("fn f() { println!(\"{} {}\", 1); }").is_err());
+        assert!(preprocess_source("fn f() { no_such_macro!(1); }").is_err());
+
+        // 3. Cyclic multi-file `mod` detection + self-recursive macro recursion limit
+        let dir = test_crate_dir("cycle_detect");
+        let a_rs = dir.join("a.rs");
+        write_src(&a_rs, "mod loop_self;\n");
+        let loop_link = dir.join("loop_self.rs");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&a_rs, &loop_link).expect("create cycle symlink");
+            let cyc_err = load_crate_from_file(&a_rs).expect_err("expected cyclic mod error");
+            assert!(cyc_err.contains("cyclic module"), "unexpected cyc_err: {}", cyc_err);
+        }
+
+        let inf_mac = r#"
+            macro_rules! inf {
+                ($x:expr) => { inf!($x) };
+            }
+            fn main() -> i64 { inf!(1) }
+        "#;
+        let err = preprocess_source(inf_mac).expect_err("expected recursion limit error");
+        assert!(err.contains("recursion limit"), "unexpected err: {}", err);
+    }
+
+    #[test]
+    fn test_macros_inside_modules_nested_use_trees_and_shadowing() {
+        let src = r#"
+            mod alpha {
+                macro_rules! def_binop {
+                    ($name:ident, $op:tt) => {
+                        pub fn $name(a: i64, b: i64) -> i64 { a $op b }
+                    };
+                }
+                def_binop!(plus, +);
+                def_binop!(times, *);
+
+                pub fn val() -> i64 { 10 }
+
+                pub mod beta {
+                    pub fn val() -> i64 { super::val() + 5 }
+                    pub fn quad(x: i64) -> i64 { self::val() + super::times(x, 4) }
+                }
+            }
+
+            macro_rules! my_log {
+                ($($t:tt)*) => { println!($($t)*) };
+            }
+
+            use alpha::{self as a_mod, plus, beta::{val as beta_val, quad}};
+
+            fn main() -> i64 {
+                let alpha = 2;
+                my_log!("alpha = {}", alpha);
+                assert_eq!(plus(alpha, a_mod::val()), 12);
+                let _nested: Box<Option<i64>> = Box::<Option<i64>>::new(Option::<i64>::Some(beta_val()));
+                quad(alpha)
+            }
+        "#;
+
+        let out = preprocess_source(src).expect("preprocess complex integration");
+        assert_lexes_cleanly(&out);
+
+        assert!(out.contains("pub fn alpha__plus(a: i64, b: i64) -> i64"), "got:\n{}", out);
+        assert!(out.contains("pub fn alpha__times(a: i64, b: i64) -> i64"), "got:\n{}", out);
+        assert!(out.contains("pub fn alpha__beta__val() -> i64"), "got:\n{}", out);
+        assert!(
+            out.contains("alpha__val() + 5"),
+            "super::val() inside alpha::beta must resolve to alpha__val:\n{}",
+            out
+        );
+        assert!(out.contains("alpha__beta__val() + alpha__times(x, 4)"), "got:\n{}", out);
+        // Local `let alpha = 2;` preserved while `a_mod::val()` resolves to `alpha__val()`!
+        assert!(out.contains("let alpha = 2;"), "got:\n{}", out);
+        assert!(out.contains("if (alpha__plus(alpha, alpha__val())) != (12)"), "got:\n{}", out);
+        assert!(out.contains("Box<Option<i64>>"), "got:\n{}", out);
+        assert!(out.contains("alpha__beta__quad(alpha)"), "got:\n{}", out);
+    }
+
+    #[test]
+    fn test_gpu_module_remapper_cpu_reference_and_agx_safety() {
+        // 1. Verify `#[repr(C)]` struct layouts
+        assert_eq!(std::mem::size_of::<ModRemapRule>(), 32);
+        assert_eq!(std::mem::align_of::<ModRemapRule>(), 4);
+        assert_eq!(std::mem::size_of::<ModRemapParams>(), 16);
+        assert_eq!(std::mem::align_of::<ModRemapParams>(), 4);
+
+        // 2. Verify CPU reference parity for multi-segment paths, `self::`, scoped shadowing, and `.` / `:` guards!
+        let src = "fn f(p: Point) -> i64 { let y = alias(1); let x = a::b::calc(p.calc) + self::helper(1) + alias(2); S { alias: x }.alias }";
+        let (toks, hi32, _) = lex_rust_reference(src.as_bytes());
+        let alias_hash = fnv1a_32(b"alias");
+        let alias_positions: Vec<u32> = toks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.kind == TOK_IDENT && t.data == alias_hash).then_some(i as u32))
+            .collect();
+        assert_eq!(alias_positions.len(), 4); // alias(1), alias(2), alias:, .alias
+        let second_alias = alias_positions[1];
+
+        let rules = vec![
+            make_remap_rule(&["a", "b", "calc"], "a__b__calc", 0, toks.len() as u32),
+            make_remap_rule(&["self", "helper"], "cur__helper", 0, toks.len() as u32),
+            make_remap_rule(&["alias"], "outer__alias", 0, toks.len() as u32),
+            // Narrower scope covers ONLY the second `alias(2)` call!
+            make_remap_rule(&["alias"], "inner__alias", second_alias, second_alias + 1),
+        ];
+
+        let (out_toks, _out_hi, remapped) = remap_tokens_cpu(&toks, &hi32, &rules);
+        assert_eq!(
+            remapped, 4,
+            "expected a::b::calc, self::helper, alias(1), and alias(2) to remap (NOT alias: or .alias)"
+        );
+        assert!(out_toks.iter().any(|t| t.kind == TOK_IDENT && t.data == fnv1a_32(b"a__b__calc")));
+        assert!(out_toks.iter().any(|t| t.kind == TOK_IDENT && t.data == fnv1a_32(b"cur__helper")));
+        assert!(out_toks.iter().any(|t| t.kind == TOK_IDENT && t.data == fnv1a_32(b"outer__alias")));
+        assert!(out_toks.iter().any(|t| t.kind == TOK_IDENT && t.data == fnv1a_32(b"inner__alias")));
+        // Guarded `.alias` and `alias:` must preserve original `alias` hash!
+        let preserved_alias = out_toks.iter().filter(|t| t.kind == TOK_IDENT && t.data == alias_hash).count();
+        assert_eq!(preserved_alias, 2);
+
+        // 3. Verify `SHADER_MODULES` kernel exports & Apple M5 AGX safety invariants!
+        let code_only: String =
+            SHADER_MODULES.lines().map(|line| line.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+        for &k in MODULES_KERNELS {
+            let needle = format!("kernel void {}(", k);
+            assert!(code_only.contains(&needle), "MODULES_KERNELS entry '{}' missing from modules.metal", k);
+        }
+        assert!(!code_only.contains("nullptr"), "AGX violation: nullptr found in modules.metal");
+        assert!(!code_only.contains("switch"), "Avoid switch statements in modules.metal");
+        assert!(!code_only.contains("uchar"), "No uchar in modules.metal");
+        assert!(!code_only.contains("for (int "), "All loops must be forward uint loops");
+        assert!(
+            !code_only.contains("k--") && !code_only.contains("i--") && !code_only.contains("p--"),
+            "AGX violation: backwards-decrementing loop variable found in modules.metal"
+        );
+    }
+}

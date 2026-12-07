@@ -167,6 +167,22 @@ pub const OP_ADD_IMM: u8 = 34; // r[a] = r[b].wrapping_add(imm32 as i64)
 pub const OP_TRAP: u8 = 35; // runtime panic/trap (imm32 = trap code)
 pub const OP_BIT_NOT: u8 = 36; // r[a] = !r[b] (bitwise NOT)
 
+// Runtime builtins, byte-level memory, and read-only string data (Milestone 3)
+pub const OP_EXTERN_CALL: u8 = 37; // r[a] = builtin(id = imm32, args = r[b..b+c])
+pub const OP_LOAD8: u8 = 38; // r[a] = zero_extend(*(u8*)(r[b] + imm32))
+pub const OP_STORE8: u8 = 39; // *(u8*)(r[a] + imm32) = (r[b] as u8)
+pub const OP_RODATA_ADDR: u8 = 40; // r[a] = rodata_base + imm32
+
+// --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
+pub const BUILTIN_PRINT_I64: i32 = 0; // (val: i64) -> 0 (prints val + '\n')
+pub const BUILTIN_WRITE_I64: i32 = 1; // (val: i64) -> 0 (prints val, no newline)
+pub const BUILTIN_WRITE_STR: i32 = 2; // (ptr: i64, len: i64) -> bytes_written
+pub const BUILTIN_WRITE_NL: i32 = 3; // () -> 0 (writes '\n')
+pub const BUILTIN_ALLOC: i32 = 4; // (bytes: i64) -> zeroed heap ptr
+pub const BUILTIN_REALLOC: i32 = 5; // (ptr: i64, old_bytes: i64, new_bytes: i64) -> new ptr
+pub const BUILTIN_DEALLOC: i32 = 6; // (ptr: i64) -> 0
+pub const BUILTIN_EXIT: i32 = 7; // (code: i64) -> !
+
 // --- Runtime Trap Codes ---
 pub const TRAP_BOUNDS: i32 = 1;
 pub const TRAP_UNREACHABLE: i32 = 2;
@@ -189,6 +205,11 @@ pub const ERR_UNKNOWN_FIELD: u32 = 12;
 pub const ERR_UNKNOWN_VARIANT: u32 = 13;
 pub const ERR_NON_EXHAUSTIVE: u32 = 14;
 pub const ERR_GENERIC_ERROR: u32 = 15;
+pub const ERR_USE_AFTER_MOVE: u32 = 16;
+pub const ERR_BORROW_CONFLICT: u32 = 17;
+pub const ERR_DANGLING_REF: u32 = 18;
+pub const ERR_UNKNOWN_TRAIT: u32 = 19;
+pub const ERR_MACRO_ERROR: u32 = 20;
 
 /// Flat 16-byte GPU token structure.
 #[repr(C)]
@@ -320,6 +341,10 @@ pub fn op_name(op: u8) -> &'static str {
         OP_ADD_IMM => "ADD_IMM",
         OP_TRAP => "TRAP",
         OP_BIT_NOT => "BIT_NOT",
+        OP_EXTERN_CALL => "EXTERN_CALL",
+        OP_LOAD8 => "LOAD8",
+        OP_STORE8 => "STORE8",
+        OP_RODATA_ADDR => "RODATA_ADDR",
         _ => "UNKNOWN_OP",
     }
 }
@@ -342,6 +367,11 @@ pub fn error_name(code: u32) -> &'static str {
         ERR_UNKNOWN_VARIANT => "unknown enum variant",
         ERR_NON_EXHAUSTIVE => "non-exhaustive match",
         ERR_GENERIC_ERROR => "generic instantiation error",
+        ERR_USE_AFTER_MOVE => "use of moved value",
+        ERR_BORROW_CONFLICT => "cannot borrow due to conflicting active borrow",
+        ERR_DANGLING_REF => "cannot return reference to local variable",
+        ERR_UNKNOWN_TRAIT => "unknown trait",
+        ERR_MACRO_ERROR => "macro expansion error",
         _ => "unknown compile error",
     }
 }

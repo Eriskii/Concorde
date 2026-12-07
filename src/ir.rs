@@ -14,6 +14,7 @@ pub const FE_MAX_STRUCT_FIELDS: usize = 16;
 pub const FE_MAX_ENUM_VARIANTS: usize = 16;
 pub const FE_MAX_VARIANT_FIELDS: usize = 4;
 pub const FE_MAX_FN_PARAMS: usize = 16;
+pub const FE_MAX_TUPLE_ELEMS: usize = 4;
 
 // --- Type Kind Constants (mirrors frontend.metal) ---
 
@@ -28,10 +29,14 @@ pub const TY_STRUCT: u32 = 7;
 pub const TY_ENUM: u32 = 8;
 pub const TY_ARRAY: u32 = 9;
 pub const TY_REF: u32 = 10;
+pub const TY_STR: u32 = 11;
+pub const TY_SLICE: u32 = 12;
+pub const TY_TUPLE: u32 = 13;
+pub const TY_U8: u32 = 14;
 
 /// Set on `TypeDesc::flags` when an integer literal hasn't yet unified to a specific int width.
 pub const TY_FLAG_UNTYPED_INT: u32 = 1 << 24;
-/// Set on `TypeDesc::flags` for mutable references (`&mut T`).
+/// Set on `TypeDesc::flags` for mutable references (`&mut T`) and mutable slices (`&mut [T]`).
 pub const TY_FLAG_REF_MUT: u32 = 1 << 16;
 
 // --- Function Header Flags ---
@@ -39,6 +44,7 @@ pub const TY_FLAG_REF_MUT: u32 = 1 << 16;
 pub const FN_FLAG_IS_METHOD: u32 = 1 << 0;
 pub const FN_FLAG_HAS_SELF: u32 = 1 << 1;
 pub const FN_FLAG_HAS_SRET: u32 = 1 << 2;
+pub const FN_FLAG_IS_TRAIT_DECL: u32 = 1 << 3;
 
 // --- Top-Level / Impl Item Kind Constants ---
 
@@ -49,6 +55,7 @@ pub const ITEM_ENUM: u32 = 3;
 pub const ITEM_IMPL: u32 = 4;
 pub const ITEM_CONST: u32 = 5;
 pub const ITEM_METHOD: u32 = 6;
+pub const ITEM_TRAIT: u32 = 7;
 
 // --- Compile-Time FNV-1a Hashes for Primitive Types & Special Identifiers ---
 
@@ -70,10 +77,36 @@ pub const FE_HASH_U32: u32 = 0x05f3_74b1;
 pub const FE_HASH_ISIZE: u32 = 0x298e_017d;
 pub const FE_HASH_USIZE: u32 = 0x6b9c_7a61;
 pub const FE_HASH_BOOL: u32 = 0xc894_953d;
+pub const FE_HASH_U8: u32 = 0x0b42_b2f8;
+pub const FE_HASH_CHAR: u32 = 0xa84c_031d;
+pub const FE_HASH_STR: u32 = 0xc24b_d190;
 pub const FE_HASH_UNDERSCORE: u32 = 0xda0c_196e;
 pub const FE_HASH_SELF: u32 = 0x645b_a277;
 pub const FE_HASH_SELF_TY: u32 = 0xe489_8197;
 pub const FE_HASH_LEN: u32 = 0x366a_db0c;
+pub const FE_HASH_AS_PTR: u32 = 0x168b_88a0;
+pub const FE_HASH_AS_BYTES: u32 = 0xd4ba_7cfd;
+pub const FE_HASH_IS_EMPTY: u32 = 0x194e_36d3;
+pub const FE_HASH_OK: u32 = 0x65e4_85cf;
+pub const FE_HASH_ERR: u32 = 0xd19c_73cc;
+pub const FE_HASH_SOME: u32 = 0x738d_6891;
+pub const FE_HASH_NONE: u32 = 0x304f_f7fb;
+
+// --- Runtime Builtin Intrinsic Hashes (exact parity with frontend.metal & Track 3A/3C) ---
+
+pub const FE_HASH_BI_PRINT_I64: u32 = 0x7cc6_1826;
+pub const FE_HASH_BI_WRITE_I64: u32 = 0xe5db_0862;
+pub const FE_HASH_BI_WRITE_STR: u32 = 0xc730_6c74;
+pub const FE_HASH_BI_WRITE_NL: u32 = 0x77a0_f32b;
+pub const FE_HASH_BI_ALLOC: u32 = 0xace0_7e46;
+pub const FE_HASH_BI_REALLOC: u32 = 0xc818_9f55;
+pub const FE_HASH_BI_DEALLOC: u32 = 0x130c_3023;
+pub const FE_HASH_BI_EXIT: u32 = 0xffe2_0095;
+pub const FE_HASH_BI_LOAD64: u32 = 0x6804_47cb;
+pub const FE_HASH_BI_STORE64: u32 = 0x1a6f_c9c4;
+pub const FE_HASH_BI_LOAD8: u32 = 0xd65d_4dd3;
+pub const FE_HASH_BI_STORE8: u32 = 0x38b7_3672;
+pub const FE_HASH_BI_TRAP: u32 = 0x12a1_c532;
 
 /// High-level Rust enum view of `TypeDesc` for host-side inspection and testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,11 +116,15 @@ pub enum TypeKind {
     U64,
     I32,
     U32,
+    U8,
     Bool,
     Unit,
+    Str,
     Struct(u32),
     Enum(u32),
     Array { elem_kind: u32, elem_id: u32, len: u32 },
+    Slice { elem_kind: u32, elem_id: u32, is_mut: bool },
+    Tuple { len: u32, elem_kinds: u32, elem_ids: u32 },
     Ref { inner_kind: u32, inner_id: u32, array_len: u32, elem_kind: u32, is_mut: bool },
 }
 
@@ -102,17 +139,24 @@ pub enum ItemKind {
     Impl = ITEM_IMPL,
     Const = ITEM_CONST,
     Method = ITEM_METHOD,
+    Trait = ITEM_TRAIT,
 }
 
 /// Flat 16-byte GPU type descriptor supporting primitives, structs, enums, fixed arrays `[T; N]`,
-/// and references `&T` / `&mut T` (including `&[T; N]`, `&mut [Struct; N]`, `&mut Struct`).
+/// slices `&[T]`/`&mut [T]`, string slices `&str`, tuples `(T0, .., T3)`, and references `&T`/`&mut T`.
 ///
 /// Encoding:
 /// - Primitives / Unknown: `kind = TY_*`, `id = 0`, `len = 0`, `flags = 0` (or `TY_FLAG_UNTYPED_INT`).
+/// - `&str`:               `kind = TY_STR`, `id = 0`, `len = 0`, `flags = 0` (16B fat pointer `[ptr, len]`).
 /// - Struct / Enum:        `kind = TY_STRUCT | TY_ENUM`, `id = struct_id | enum_id`, `len = 0`, `flags = 0`.
 /// - Array `[T; N]`:       `kind = TY_ARRAY`, `id = elem_id`, `len = N`, `flags = elem_kind & 0xFF`.
-/// - Ref `&[mut] T`:       `kind = TY_REF`, `id = inner_id (or array elem_id)`, `len = array_len`,
-///                         `flags = (is_mut ? TY_FLAG_REF_MUT : 0) | (inner_kind & 0xFF) | ((elem_kind & 0xFF) << 8)`.
+/// - Slice `&[mut] [T]`:   `kind = TY_SLICE`, `id = elem_id`, `len = 0`,
+///                         `flags = (is_mut ? TY_FLAG_REF_MUT : 0) | (elem_kind & 0xFF)`.
+/// - Tuple `(T0..T3)`:     `kind = TY_TUPLE`, `len = count (1..=4)`,
+///                         `flags = 4 x 8-bit elem kinds (bit 7 = untyped int)`,
+///                         `id    = 4 x 8-bit elem ids`.
+/// - Ref `&[mut] T`:       `kind = TY_REF`, `id = inner_id`, `len = array_or_tuple_len`,
+///                         `flags = (is_mut ? TY_FLAG_REF_MUT : 0) | (inner_kind & 0xFF) | ...`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeDesc {
@@ -128,8 +172,10 @@ impl TypeDesc {
     pub const U64: Self = Self { kind: TY_U64, id: 0, len: 0, flags: 0 };
     pub const I32: Self = Self { kind: TY_I32, id: 0, len: 0, flags: 0 };
     pub const U32: Self = Self { kind: TY_U32, id: 0, len: 0, flags: 0 };
+    pub const U8: Self = Self { kind: TY_U8, id: 0, len: 0, flags: 0 };
     pub const BOOL: Self = Self { kind: TY_BOOL, id: 0, len: 0, flags: 0 };
     pub const UNIT: Self = Self { kind: TY_UNIT, id: 0, len: 0, flags: 0 };
+    pub const STR: Self = Self { kind: TY_STR, id: 0, len: 0, flags: 0 };
 
     pub const fn struct_ty(struct_id: u32) -> Self {
         Self { kind: TY_STRUCT, id: struct_id, len: 0, flags: 0 }
@@ -143,10 +189,29 @@ impl TypeDesc {
         Self { kind: TY_ARRAY, id: elem.id, len, flags: elem.kind & 0xFF }
     }
 
+    pub const fn slice_ty(elem: TypeDesc, is_mut: bool) -> Self {
+        let mut_bit = if is_mut { TY_FLAG_REF_MUT } else { 0 };
+        Self { kind: TY_SLICE, id: elem.id, len: 0, flags: mut_bit | (elem.kind & 0xFF) }
+    }
+
     pub const fn ref_ty(inner: TypeDesc, is_mut: bool) -> Self {
         let mut_bit = if is_mut { TY_FLAG_REF_MUT } else { 0 };
         if inner.kind == TY_ARRAY {
             Self { kind: TY_REF, id: inner.id, len: inner.len, flags: mut_bit | TY_ARRAY | ((inner.flags & 0xFF) << 8) }
+        } else if inner.kind == TY_TUPLE {
+            let k0 = inner.flags & 0xF;
+            let k1 = (inner.flags >> 8) & 0xF;
+            let k2 = (inner.flags >> 16) & 0xF;
+            let k3 = (inner.flags >> 24) & 0xF;
+            Self {
+                kind: TY_REF,
+                id: inner.id,
+                len: inner.len,
+                flags: mut_bit | TY_TUPLE | (k0 << 8) | (k1 << 12) | (k2 << 24) | (k3 << 28),
+            }
+        } else if inner.kind == TY_SLICE {
+            let sm = if (inner.flags & TY_FLAG_REF_MUT) != 0 { 1 << 17 } else { 0 };
+            Self { kind: TY_REF, id: inner.id, len: 0, flags: mut_bit | sm | TY_SLICE | ((inner.flags & 0xFF) << 8) }
         } else {
             Self { kind: TY_REF, id: inner.id, len: 0, flags: mut_bit | (inner.kind & 0xFF) }
         }
@@ -156,12 +221,21 @@ impl TypeDesc {
         self.kind == TY_REF && (self.flags & TY_FLAG_REF_MUT) != 0
     }
 
+    pub const fn is_mut_slice(&self) -> bool {
+        self.kind == TY_SLICE && (self.flags & TY_FLAG_REF_MUT) != 0
+    }
+
     pub const fn is_aggregate(&self) -> bool {
-        self.kind == TY_STRUCT || self.kind == TY_ENUM || self.kind == TY_ARRAY
+        self.kind == TY_STRUCT
+            || self.kind == TY_ENUM
+            || self.kind == TY_ARRAY
+            || self.kind == TY_STR
+            || self.kind == TY_SLICE
+            || self.kind == TY_TUPLE
     }
 
     pub const fn is_int(&self) -> bool {
-        self.kind == TY_I64 || self.kind == TY_U64 || self.kind == TY_I32 || self.kind == TY_U32
+        self.kind == TY_I64 || self.kind == TY_U64 || self.kind == TY_I32 || self.kind == TY_U32 || self.kind == TY_U8
     }
 
     pub const fn deref_ty(&self) -> Self {
@@ -171,13 +245,22 @@ impl TypeDesc {
         let inner_kind = self.flags & 0xFF;
         if inner_kind == TY_ARRAY {
             Self { kind: TY_ARRAY, id: self.id, len: self.len, flags: (self.flags >> 8) & 0xFF }
+        } else if inner_kind == TY_TUPLE {
+            let k0 = (self.flags >> 8) & 0xF;
+            let k1 = (self.flags >> 12) & 0xF;
+            let k2 = (self.flags >> 24) & 0xF;
+            let k3 = (self.flags >> 28) & 0xF;
+            Self { kind: TY_TUPLE, id: self.id, len: self.len, flags: k0 | (k1 << 8) | (k2 << 16) | (k3 << 24) }
+        } else if inner_kind == TY_SLICE {
+            let sm = if (self.flags & (1 << 17)) != 0 { TY_FLAG_REF_MUT } else { 0 };
+            Self { kind: TY_SLICE, id: self.id, len: 0, flags: sm | ((self.flags >> 8) & 0xFF) }
         } else {
             Self { kind: inner_kind, id: self.id, len: 0, flags: 0 }
         }
     }
 
     pub const fn elem_ty(&self) -> Self {
-        if self.kind != TY_ARRAY {
+        if self.kind != TY_ARRAY && self.kind != TY_SLICE {
             return Self::UNKNOWN;
         }
         Self { kind: self.flags & 0xFF, id: self.id, len: 0, flags: 0 }
@@ -189,11 +272,19 @@ impl TypeDesc {
             TY_U64 => TypeKind::U64,
             TY_I32 => TypeKind::I32,
             TY_U32 => TypeKind::U32,
+            TY_U8 => TypeKind::U8,
             TY_BOOL => TypeKind::Bool,
             TY_UNIT => TypeKind::Unit,
+            TY_STR => TypeKind::Str,
             TY_STRUCT => TypeKind::Struct(self.id),
             TY_ENUM => TypeKind::Enum(self.id),
             TY_ARRAY => TypeKind::Array { elem_kind: self.flags & 0xFF, elem_id: self.id, len: self.len },
+            TY_SLICE => TypeKind::Slice {
+                elem_kind: self.flags & 0xFF,
+                elem_id: self.id,
+                is_mut: (self.flags & TY_FLAG_REF_MUT) != 0,
+            },
+            TY_TUPLE => TypeKind::Tuple { len: self.len, elem_kinds: self.flags, elem_ids: self.id },
             TY_REF => TypeKind::Ref {
                 inner_kind: self.flags & 0xFF,
                 inner_id: self.id,
@@ -283,7 +374,21 @@ pub struct ConstDef {
     pub error_code: u32,
 }
 
-/// `impl Type { ... }` block header (32 bytes).
+/// Top-level `trait Name { ... }` definition header (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraitDef {
+    pub name_tok: u32,
+    pub name_hash: u32,
+    pub start_tok: u32,
+    pub end_tok: u32,
+    pub body_tok: u32,
+    pub error_code: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+/// `impl [Trait for] Type { ... }` block header (48 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImplHeader {
@@ -295,6 +400,10 @@ pub struct ImplHeader {
     pub target_kind: u32,
     pub target_id: u32,
     pub error_code: u32,
+    pub trait_id: u32,
+    pub trait_name_tok: u32,
+    pub pad0: u32,
+    pub pad1: u32,
 }
 
 /// Method resolution metadata for `impl` methods & associated functions (32 bytes).
@@ -339,7 +448,7 @@ pub struct TypeVarNode {
     pub ty: TypeDesc,
 }
 
-/// Uniform launch parameters passed to frontend Metal compute kernels (48 bytes).
+/// Uniform launch parameters passed to frontend Metal compute kernels (64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FeParams {
@@ -354,7 +463,11 @@ pub struct FeParams {
     pub enum_sym_mask: u32,
     pub variant_sym_mask: u32,
     pub const_sym_mask: u32,
-    pub pad: u32,
+    pub num_traits: u32,
+    pub trait_sym_mask: u32,
+    pub has_rodata: u32,
+    pub pad0: u32,
+    pub pad1: u32,
 }
 
 /// Detailed GPU & wall-clock timing breakdown for the extensible multi-stage frontend.
@@ -377,6 +490,7 @@ pub struct FrontendTimings {
     pub num_structs: usize,
     pub num_enums: usize,
     pub num_consts: usize,
+    pub num_traits: usize,
     pub num_impls: usize,
     pub num_fns: usize,
     pub total_insns: usize,
@@ -409,18 +523,26 @@ impl FrontendTimings {
 #[derive(Debug, Clone)]
 pub struct FrontendOutput {
     pub code: Vec<u64>,
+    pub rodata: Vec<u8>,
     pub functions: Vec<CompiledFn>,
     pub fn_by_name: HashMap<String, usize>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub consts: Vec<ConstDef>,
+    pub traits: Vec<TraitDef>,
     pub timings: FrontendTimings,
 }
 
 impl FrontendOutput {
     pub fn into_compiled_program(self) -> CompiledProgram {
         let timings = self.timings.to_compile_timings();
-        CompiledProgram { code: self.code, functions: self.functions, fn_by_name: self.fn_by_name, timings }
+        CompiledProgram {
+            code: self.code,
+            rodata: self.rodata,
+            functions: self.functions,
+            fn_by_name: self.fn_by_name,
+            timings,
+        }
     }
 }
 
@@ -433,11 +555,12 @@ const _: () = {
     assert!(std::mem::size_of::<EnumDef>() == 32);
     assert!(std::mem::size_of::<VariantDef>() == 96);
     assert!(std::mem::size_of::<ConstDef>() == 32);
-    assert!(std::mem::size_of::<ImplHeader>() == 32);
+    assert!(std::mem::size_of::<TraitDef>() == 32);
+    assert!(std::mem::size_of::<ImplHeader>() == 48);
     assert!(std::mem::size_of::<MethodInfo>() == 32);
     assert!(std::mem::size_of::<FeFnHeader>() == 64);
     assert!(std::mem::size_of::<TypeVarNode>() == 24);
-    assert!(std::mem::size_of::<FeParams>() == 48);
+    assert!(std::mem::size_of::<FeParams>() == 64);
 
     assert!(fnv1a_32_const(b"i64") == FE_HASH_I64);
     assert!(fnv1a_32_const(b"u64") == FE_HASH_U64);
@@ -446,8 +569,32 @@ const _: () = {
     assert!(fnv1a_32_const(b"isize") == FE_HASH_ISIZE);
     assert!(fnv1a_32_const(b"usize") == FE_HASH_USIZE);
     assert!(fnv1a_32_const(b"bool") == FE_HASH_BOOL);
+    assert!(fnv1a_32_const(b"u8") == FE_HASH_U8);
+    assert!(fnv1a_32_const(b"char") == FE_HASH_CHAR);
+    assert!(fnv1a_32_const(b"str") == FE_HASH_STR);
     assert!(fnv1a_32_const(b"_") == FE_HASH_UNDERSCORE);
     assert!(fnv1a_32_const(b"self") == FE_HASH_SELF);
     assert!(fnv1a_32_const(b"Self") == FE_HASH_SELF_TY);
     assert!(fnv1a_32_const(b"len") == FE_HASH_LEN);
+    assert!(fnv1a_32_const(b"as_ptr") == FE_HASH_AS_PTR);
+    assert!(fnv1a_32_const(b"as_bytes") == FE_HASH_AS_BYTES);
+    assert!(fnv1a_32_const(b"is_empty") == FE_HASH_IS_EMPTY);
+    assert!(fnv1a_32_const(b"Ok") == FE_HASH_OK);
+    assert!(fnv1a_32_const(b"Err") == FE_HASH_ERR);
+    assert!(fnv1a_32_const(b"Some") == FE_HASH_SOME);
+    assert!(fnv1a_32_const(b"None") == FE_HASH_NONE);
+
+    assert!(fnv1a_32_const(b"__eris_print_i64") == FE_HASH_BI_PRINT_I64);
+    assert!(fnv1a_32_const(b"__eris_write_i64") == FE_HASH_BI_WRITE_I64);
+    assert!(fnv1a_32_const(b"__eris_write_str") == FE_HASH_BI_WRITE_STR);
+    assert!(fnv1a_32_const(b"__eris_write_nl") == FE_HASH_BI_WRITE_NL);
+    assert!(fnv1a_32_const(b"__eris_alloc") == FE_HASH_BI_ALLOC);
+    assert!(fnv1a_32_const(b"__eris_realloc") == FE_HASH_BI_REALLOC);
+    assert!(fnv1a_32_const(b"__eris_dealloc") == FE_HASH_BI_DEALLOC);
+    assert!(fnv1a_32_const(b"__eris_exit") == FE_HASH_BI_EXIT);
+    assert!(fnv1a_32_const(b"__eris_load64") == FE_HASH_BI_LOAD64);
+    assert!(fnv1a_32_const(b"__eris_store64") == FE_HASH_BI_STORE64);
+    assert!(fnv1a_32_const(b"__eris_load8") == FE_HASH_BI_LOAD8);
+    assert!(fnv1a_32_const(b"__eris_store8") == FE_HASH_BI_STORE8);
+    assert!(fnv1a_32_const(b"__eris_trap") == FE_HASH_BI_TRAP);
 };

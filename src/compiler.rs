@@ -1,25 +1,31 @@
 //! Unified cold-start Metal GPU Rust compiler pipeline.
 //!
-//! Combines all 4 Milestone 2 GPU tracks inside a single shared `MetalContext` over Apple Silicon
+//! Combines all Milestone 1–3 GPU tracks inside a single shared `MetalContext` over Apple Silicon
 //! unified memory (`StorageModeShared`):
-//!   1. Track 4 — 64B SWAR-vectorized 16-state DFA GPU Lexer (`lex_fast_*`)
-//!   2. Track 2 — GPU Generics & Prefix-Sum/Gather Monomorphizer (`mono_*`)
-//!   3. Track 1 — Extensible GPU Frontend (`fe_*`: structs, enums, match, arrays, refs, impl, Union-Find typing)
-//!   4. Track 3 — 3-Pass GPU Native Apple Silicon ARM64 Backend (`arm64_*`) + `MAP_JIT` Runner
-//!
-//! Also retains the ultra-fast scalar single-pass backend (`compiler.metal`) for apples-to-apples
-//! throughput benchmarking at 1M+ LOC.
+//!   - Track 3A — Multi-file crate loader (`mod`/`use`), `macro_rules!`/`println!`/`vec!`, stdlib prelude
+//!   - Track 4  — 263M LOC/s SWAR/LUT 16-state DFA GPU Lexer (`lex_chunk_*` & `lex_fast_*`)
+//!   - Track 2  — GPU Generics & Prefix-Sum/Gather Monomorphizer (`mono_*`)
+//!   - Track 3D — GPU Datalog Polonius-Style NLL Borrow Checker (`bck_*`)
+//!   - Track 1/3B — Extensible GPU Frontend (`fe_*`: structs, traits, enums, match, tuples, slices,
+//!                  `&str` + `.rodata`, arrays, refs, `impl`, `if let`/`while let`, `?`, closures, Union-Find)
+//!   - Track 3C — 3-Pass GPU Native Apple Silicon ARM64 Backend (`arm64_*`) + `MAP_JIT` + Zero-Linker Mach-O Emitter
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::arm64::{ARM64_KERNELS, Arm64Backend, Arm64Binary, SHADER_ARM64};
-use crate::bytecode::{ERR_NONE, FnCompileResult, FnHeader, LEX_CHUNK_SIZE, SCAN_TG_SIZE, Token, error_name, fnv1a_32};
+use crate::borrowck::{BORROWCK_KERNELS, GpuBorrowChecker, SHADER_BORROWCK};
+use crate::bytecode::{
+    ERR_MACRO_ERROR, ERR_NONE, FnCompileResult, FnHeader, LEX_CHUNK_SIZE, SCAN_TG_SIZE, Token, error_name, fnv1a_32,
+};
 use crate::frontend::{FRONTEND_KERNELS, GpuFrontend, SHADER_FRONTEND};
 use crate::generics::{GENERICS_KERNELS, GpuMonomorphizer, SHADER_GENERICS};
 use crate::ir::FrontendOutput;
 use crate::lexer_fast::{self, FAST_LEX_KERNELS, LEGACY_LEX_KERNELS};
+use crate::macho::{self, MachoStats};
 use crate::metal::MetalContext;
+use crate::modules::{self, MODULES_KERNELS, SHADER_MODULES};
 use crate::scan::{SCAN_KERNELS, encode_scan_dfa, encode_scan_u32, scan_u32_total};
 use crate::{SHADER_COMMON, SHADER_COMPILER, SHADER_LEXER, SHADER_SCAN};
 
@@ -32,6 +38,18 @@ const SCALAR_KERNELS: &[&str] = &[
     "extract_code_lens",
     "pack_and_relocate",
 ];
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompileOptions {
+    pub run_preprocess: bool,
+    pub run_borrowck: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self { run_preprocess: true, run_borrowck: true }
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -66,6 +84,7 @@ pub struct CompiledFn {
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
     pub code: Vec<u64>,
+    pub rodata: Vec<u8>,
     pub functions: Vec<CompiledFn>,
     pub fn_by_name: HashMap<String, usize>,
     pub timings: CompileTimings,
@@ -104,9 +123,21 @@ impl GpuCompiler {
         ctx.add_library("lexer", &[("common.metal", SHADER_COMMON), ("lexer.metal", SHADER_LEXER)], &lex_kernels)?;
 
         ctx.add_library(
+            "modules",
+            &[("common.metal", SHADER_COMMON), ("modules.metal", SHADER_MODULES)],
+            MODULES_KERNELS,
+        )?;
+
+        ctx.add_library(
             "generics",
             &[("common.metal", SHADER_COMMON), ("generics.metal", SHADER_GENERICS)],
             GENERICS_KERNELS,
+        )?;
+
+        ctx.add_library(
+            "borrowck",
+            &[("common.metal", SHADER_COMMON), ("borrowck.metal", SHADER_BORROWCK)],
+            BORROWCK_KERNELS,
         )?;
 
         ctx.add_library(
@@ -142,59 +173,172 @@ impl GpuCompiler {
         self.ctx.max_buffer_mb()
     }
 
-    /// Full Milestone 2 GPU Pipeline:
-    ///   64B SWAR GPU Lexer -> GPU Generics Monomorphizer -> Extensible GPU Frontend -> Relocated 64-bit MIR.
-    ///
-    /// Supports generics (`fn`/`struct`/`enum`/`impl<T>`), structs, enums, exhaustive `match`,
-    /// arrays `[T; N]` with bounds checking, `&`/`&mut` references, `impl` methods, `for a..b`/`a..=b`,
-    /// top-level `const`, `as` casts, and parallel Union-Find local type inference.
+    /// Full Milestone 3 GPU Pipeline (preprocess + lex + monomorphize + borrowck + frontend -> MIR).
     pub fn compile_rust(&self, src: &[u8]) -> Result<CompiledProgram, Vec<CompileError>> {
+        self.compile_rust_with_opts(src, CompileOptions::default())
+    }
+
+    /// Full Milestone 3 GPU Pipeline with configurable preprocessing and GPU Polonius borrowck.
+    pub fn compile_rust_with_opts(
+        &self,
+        src: &[u8],
+        opts: CompileOptions,
+    ) -> Result<CompiledProgram, Vec<CompileError>> {
         let wall_t0 = Instant::now();
         let err_wrap =
             |msg: String| vec![CompileError { fn_name: "<gpu>".to_string(), code: 99, message: msg, line: 1, col: 1 }];
 
+        let owned_prepared: String;
+        let effective_src: &[u8] = if opts.run_preprocess {
+            let src_str = std::str::from_utf8(src).map_err(|e| {
+                vec![CompileError {
+                    fn_name: "<utf8>".to_string(),
+                    code: ERR_MACRO_ERROR,
+                    message: format!("invalid UTF-8 source: {}", e),
+                    line: 1,
+                    col: 1,
+                }]
+            })?;
+            owned_prepared = modules::preprocess_source(src_str).map_err(|msg| {
+                vec![CompileError {
+                    fn_name: "<preprocess>".to_string(),
+                    code: ERR_MACRO_ERROR,
+                    message: msg,
+                    line: 1,
+                    col: 1,
+                }]
+            })?;
+            owned_prepared.as_bytes()
+        } else {
+            src
+        };
+
         let lex_t0 = Instant::now();
-        let lex_out = lexer_fast::lex_legacy(&self.ctx, src).map_err(err_wrap)?;
+        let lex_out = lexer_fast::lex_legacy(&self.ctx, effective_src).map_err(err_wrap)?;
         let lex_wall_ms = lex_t0.elapsed().as_secs_f64() * 1000.0;
 
         if lex_out.num_tokens == 0 {
-            return Ok(empty_program(src.len(), lex_out.gpu_ms, lex_wall_ms, wall_t0));
+            return Ok(empty_program(effective_src.len(), lex_out.gpu_ms, lex_wall_ms, wall_t0));
         }
 
         // Compute brace depth once and run GPU Generics Monomorphizer (fast-path when 0 generic defs).
         let (brace_depth, bd_ms) =
             GpuMonomorphizer::compute_brace_depth(&self.ctx, &lex_out.tokens).map_err(err_wrap)?;
-        let mono =
-            GpuMonomorphizer::monomorphize_with_ctx(&self.ctx, src, &lex_out.tokens, &lex_out.tok_hi32, &brace_depth)
-                .map_err(err_wrap)?;
+        let mono = GpuMonomorphizer::monomorphize_with_ctx(
+            &self.ctx,
+            effective_src,
+            &lex_out.tokens,
+            &lex_out.tok_hi32,
+            &brace_depth,
+        )
+        .map_err(err_wrap)?;
+
+        // Run GPU Datalog Polonius Borrow Checker on the monomorphized token stream.
+        let mut bck_gpu_ms = 0.0;
+        if opts.run_borrowck {
+            let bck = if mono.num_generic_defs == 0 {
+                GpuBorrowChecker::check_tokens_on_ctx(&self.ctx, effective_src, &mono.tokens, &brace_depth)
+                    .map_err(err_wrap)?
+            } else {
+                let (mono_bd, mono_bd_ms) =
+                    GpuBorrowChecker::compute_brace_depth(&self.ctx, &mono.tokens).map_err(err_wrap)?;
+                bck_gpu_ms += mono_bd_ms;
+                GpuBorrowChecker::check_tokens_on_ctx(&self.ctx, effective_src, &mono.tokens, &mono_bd)
+                    .map_err(err_wrap)?
+            };
+            bck_gpu_ms += bck.gpu_ms;
+            if !bck.errors.is_empty() {
+                return Err(bck.errors);
+            }
+        }
 
         let mangled_opt = if mono.mangled_names.is_empty() { None } else { Some(&mono.mangled_names) };
-        let mut fe_out =
-            GpuFrontend::compile_tokens_full_on_ctx(&self.ctx, src, &mono.tokens, &mono.tok_hi32, mangled_opt)?;
+        let mut fe_out = GpuFrontend::compile_tokens_full_on_ctx(
+            &self.ctx,
+            effective_src,
+            &mono.tokens,
+            &mono.tok_hi32,
+            mangled_opt,
+        )?;
 
         fe_out.timings.lex_gpu_ms = lex_out.gpu_ms;
         fe_out.timings.lex_wall_ms = lex_wall_ms;
-        fe_out.timings.index_gpu_ms += bd_ms + mono.gpu_ms;
-        fe_out.timings.total_gpu_ms += lex_out.gpu_ms + bd_ms + mono.gpu_ms;
+        fe_out.timings.index_gpu_ms += bd_ms + mono.gpu_ms + bck_gpu_ms;
+        fe_out.timings.total_gpu_ms += lex_out.gpu_ms + bd_ms + mono.gpu_ms + bck_gpu_ms;
         fe_out.timings.total_wall_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
         Ok(fe_out.into_compiled_program())
     }
 
-    /// Full Milestone 2 Pipeline all the way to runnable Native Apple Silicon ARM64 machine code on GPU.
+    /// Compile a multi-file Rust crate starting at `entry_path` (recursively loading `mod foo;` files).
+    pub fn compile_crate(&self, entry_path: &Path, opts: CompileOptions) -> Result<CompiledProgram, Vec<CompileError>> {
+        let pre = modules::preprocess_crate(entry_path).map_err(|msg| {
+            vec![CompileError {
+                fn_name: entry_path.display().to_string(),
+                code: ERR_MACRO_ERROR,
+                message: msg,
+                line: 1,
+                col: 1,
+            }]
+        })?;
+        // Already preprocessed by `preprocess_crate`.
+        self.compile_rust_with_opts(
+            pre.source.as_bytes(),
+            CompileOptions { run_preprocess: false, run_borrowck: opts.run_borrowck },
+        )
+    }
+
+    /// Full Milestone 3 Pipeline all the way to runnable Native Apple Silicon ARM64 machine code on GPU.
     pub fn compile_native_arm64(&self, src: &[u8]) -> Result<(CompiledProgram, Arm64Binary), Vec<CompileError>> {
-        let prog = self.compile_rust(src)?;
+        self.compile_native_arm64_with_opts(src, CompileOptions::default())
+    }
+
+    pub fn compile_native_arm64_with_opts(
+        &self,
+        src: &[u8],
+        opts: CompileOptions,
+    ) -> Result<(CompiledProgram, Arm64Binary), Vec<CompileError>> {
+        let prog = self.compile_rust_with_opts(src, opts)?;
         let arm64 = Arm64Backend::compile_on_ctx(&self.ctx, &prog).map_err(|msg| {
             vec![CompileError { fn_name: "<arm64>".to_string(), code: 98, message: msg, line: 1, col: 1 }]
         })?;
         Ok((prog, arm64))
     }
 
-    /// Benchmark Track 1 Extensible Frontend directly (64B SWAR Lexer -> GPU Frontend).
+    /// Compile a multi-file Rust crate all the way to Native Apple Silicon ARM64 machine code on GPU.
+    pub fn compile_crate_arm64(
+        &self,
+        entry_path: &Path,
+        opts: CompileOptions,
+    ) -> Result<(CompiledProgram, Arm64Binary), Vec<CompileError>> {
+        let prog = self.compile_crate(entry_path, opts)?;
+        let arm64 = Arm64Backend::compile_on_ctx(&self.ctx, &prog).map_err(|msg| {
+            vec![CompileError { fn_name: "<arm64>".to_string(), code: 98, message: msg, line: 1, col: 1 }]
+        })?;
+        Ok((prog, arm64))
+    }
+
+    /// Compile a single-file or multi-file Rust crate straight into a standalone, zero-linker,
+    /// ad-hoc SHA-256 signed macOS ARM64 Mach-O executable on disk (`-o out_path`).
+    pub fn build_macho_from_file(
+        &self,
+        entry_path: &Path,
+        out_path: &Path,
+        entry_fn: &str,
+        opts: CompileOptions,
+    ) -> Result<(CompiledProgram, MachoStats), Vec<CompileError>> {
+        let (prog, arm64) = self.compile_crate_arm64(entry_path, opts)?;
+        let stats = macho::emit_macho_executable(&arm64, entry_fn, out_path).map_err(|msg| {
+            vec![CompileError { fn_name: "<macho>".to_string(), code: 97, message: msg, line: 1, col: 1 }]
+        })?;
+        Ok((prog, stats))
+    }
+
+    /// Benchmark Track 1/3B Extensible Frontend directly (256B SWAR/LUT Lexer -> GPU Frontend).
     pub fn compile_frontend_only(&self, src: &[u8]) -> Result<FrontendOutput, Vec<CompileError>> {
         GpuFrontend::compile_full_on_ctx(&self.ctx, src)
     }
 
-    /// Ultra-fast scalar path (64B SWAR Lexer -> `compiler.metal`) + Native ARM64 GPU emission.
+    /// Ultra-fast scalar path (256B SWAR/LUT Lexer -> `compiler.metal`) + Native ARM64 GPU emission.
     pub fn compile_scalar_arm64(&self, src: &[u8]) -> Result<(CompiledProgram, Arm64Binary), Vec<CompileError>> {
         let prog = self.compile(src)?;
         let arm64 = Arm64Backend::compile_on_ctx(&self.ctx, &prog).map_err(|msg| {
@@ -203,7 +347,7 @@ impl GpuCompiler {
         Ok((prog, arm64))
     }
 
-    /// Cold-start compile raw Rust source bytes via the fast scalar GPU pipeline (with 64B SWAR lexer).
+    /// Cold-start compile raw Rust source bytes via the fast scalar GPU pipeline (256B SWAR/LUT lexer).
     pub fn compile(&self, src: &[u8]) -> Result<CompiledProgram, Vec<CompileError>> {
         self.compile_with_options(src, true)
     }
@@ -247,7 +391,6 @@ impl GpuCompiler {
 
         let batch1 = self.ctx.begin_batch().map_err(err_wrap)?;
 
-        // Pass 1A: Compute per-256B-chunk SWAR DFA summary
         batch1.bind_pipeline(self.ctx.pipeline("lex_chunk_dfa"));
         batch1.set_buffer(0, &src_buf);
         batch1.set_buffer(1, &chunk_dfas);
@@ -255,11 +398,9 @@ impl GpuCompiler {
         batch1.set_bytes(3, &num_chunks_u32);
         batch1.dispatch_threads(num_chunks, SCAN_TG_SIZE);
 
-        // Pass 1B: Associative prefix scan of chunk DFAs
         let _dfa_scratch =
             encode_scan_dfa(&self.ctx, &batch1, &chunk_dfas, &scanned_dfas, num_chunks).map_err(err_wrap)?;
 
-        // Pass 1C: Count tokens per 256B chunk
         batch1.bind_pipeline(self.ctx.pipeline("lex_chunk_count"));
         batch1.set_buffer(0, &src_buf);
         batch1.set_buffer(1, &scanned_dfas);
@@ -268,7 +409,6 @@ impl GpuCompiler {
         batch1.set_bytes(4, &num_chunks_u32);
         batch1.dispatch_threads(num_chunks, SCAN_TG_SIZE);
 
-        // Pass 1D: Prefix sum chunk counts -> exact token offsets + total_tokens
         let tok_count_scratch =
             encode_scan_u32(&self.ctx, &batch1, &chunk_counts, &chunk_offsets, num_chunks).map_err(err_wrap)?;
 
@@ -294,7 +434,6 @@ impl GpuCompiler {
         let idx_t0 = Instant::now();
         let batch2 = self.ctx.begin_batch().map_err(err_wrap)?;
 
-        // Pass 1E: Emit dense tokens (256B SWAR/LUT)
         batch2.bind_pipeline(self.ctx.pipeline("lex_chunk_emit"));
         batch2.set_buffer(0, &src_buf);
         batch2.set_buffer(1, &scanned_dfas);
@@ -305,7 +444,6 @@ impl GpuCompiler {
         batch2.set_bytes(6, &num_chunks_u32);
         batch2.dispatch_threads(num_chunks, SCAN_TG_SIZE);
 
-        // Stage 2A: Brace nesting depth prefix sum
         batch2.bind_pipeline(self.ctx.pipeline("brace_depth_deltas"));
         batch2.set_buffer(0, &tokens_buf);
         batch2.set_buffer(1, &brace_deltas);
@@ -315,7 +453,6 @@ impl GpuCompiler {
         let _brace_scratch =
             encode_scan_u32(&self.ctx, &batch2, &brace_deltas, &brace_depth, num_tokens).map_err(err_wrap)?;
 
-        // Stage 2B: Mark top-level `fn` keywords & count total functions
         batch2.bind_pipeline(self.ctx.pipeline("mark_top_level_fns"));
         batch2.set_buffer(0, &tokens_buf);
         batch2.set_buffer(1, &brace_depth);
@@ -337,7 +474,7 @@ impl GpuCompiler {
             return Ok(p);
         }
 
-        // --- Stage 2C + 2D: Scatter fn starts, extract headers, build GPU symbol hash table & scan scratch caps ---
+        // --- Stage 2C + 2D: Scatter fn starts, extract headers, GPU symbol table & scan scratch caps ---
         let num_fns_u32 = num_fns as u32;
         let sym_cap = (num_fns * 4).next_power_of_two().max(64);
         let sym_mask = (sym_cap - 1) as u32;
@@ -492,6 +629,7 @@ impl GpuCompiler {
 
         Ok(CompiledProgram {
             code,
+            rodata: Vec::new(),
             functions,
             fn_by_name,
             timings: CompileTimings {
@@ -524,6 +662,7 @@ impl GpuCompiler {
 fn empty_program(src_bytes: usize, lex_gpu_ms: f64, lex_wall_ms: f64, total_t0: Instant) -> CompiledProgram {
     CompiledProgram {
         code: Vec::new(),
+        rodata: Vec::new(),
         functions: Vec::new(),
         fn_by_name: HashMap::new(),
         timings: CompileTimings {

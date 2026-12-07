@@ -9,8 +9,10 @@
 //! Executable code is loaded directly into macOS `MAP_JIT` memory with `pthread_jit_write_protect_np`
 //! and `sys_icache_invalidate`, callable directly from Rust via Darwin AAPCS64 (`extern "C" fn`).
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::io::Write as _;
 use std::time::Instant;
 
 use crate::bytecode::*;
@@ -26,8 +28,29 @@ pub const SHADER_ARM64: &str = include_str!("shaders/arm64.metal");
 /// Metal compute kernel names exported by `SHADER_ARM64`.
 pub const ARM64_KERNELS: &[&str] = &["arm64_measure_insns", "arm64_emit_code"];
 
-/// Maximum signed 26-bit branch reach in 32-bit instruction words (±128 MB).
-const MAX_ARM64_WORDS: usize = 0x01FF_FFFF;
+/// Maximum signed 26-bit branch reach in 32-bit instruction words (±128 MB), with headroom for runtime stubs.
+const MAX_ARM64_WORDS: usize = 0x01FF_FF00;
+
+/// Number of runtime builtins in the unified dispatch stub table (`BUILTIN_*` `0..=7`).
+pub const RT_NUM_BUILTINS: u32 = 8;
+
+/// Size of each builtin jump stub in 32-bit instruction words (4 words = 16 bytes).
+pub const RT_STUB_WORDS: u32 = 4;
+
+/// Total size of the builtin stub table in 32-bit instruction words (32 words = 128 bytes).
+pub const RT_TABLE_WORDS: u32 = RT_NUM_BUILTINS * RT_STUB_WORDS;
+
+/// Word offset of the 16-byte-aligned builtin stub table immediately following user code.
+#[inline]
+pub const fn rt_table_word(total_arm64_words: u32) -> u32 {
+    (total_arm64_words + 3) & !3
+}
+
+/// Word offset of the 16-byte-aligned read-only data section immediately following the stub table.
+#[inline]
+pub const fn rodata_word(total_arm64_words: u32) -> u32 {
+    rt_table_word(total_arm64_words) + RT_TABLE_WORDS
+}
 
 /// Per-function GPU metadata uploaded to `arm64_measure_insns` and `arm64_emit_code` (16 bytes).
 #[repr(C)]
@@ -48,11 +71,36 @@ const _: () = {
 pub mod enc {
     pub const COND_EQ: u32 = 0x0;
     pub const COND_NE: u32 = 0x1;
+    pub const COND_CS: u32 = 0x2; // carry set / unsigned >= (HS)
     pub const COND_LO: u32 = 0x3; // unsigned < (CC)
     pub const COND_GE: u32 = 0xA; // signed >=
     pub const COND_LT: u32 = 0xB; // signed <
     pub const COND_GT: u32 = 0xC; // signed >
     pub const COND_LE: u32 = 0xD; // signed <=
+
+    #[inline]
+    pub const fn stp_off(rt1: u32, rt2: u32, rn: u32, slot_off: i32) -> u32 {
+        let imm7 = (slot_off as u32) & 0x7F;
+        0xA900_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+    }
+
+    #[inline]
+    pub const fn ldp_off(rt1: u32, rt2: u32, rn: u32, slot_off: i32) -> u32 {
+        let imm7 = (slot_off as u32) & 0x7F;
+        0xA940_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+    }
+
+    #[inline]
+    pub const fn stp_d_off(dt1: u32, dt2: u32, rn: u32, slot_off: i32) -> u32 {
+        let imm7 = (slot_off as u32) & 0x7F;
+        0x6D00_0000 | (imm7 << 15) | ((dt2 & 31) << 10) | ((rn & 31) << 5) | (dt1 & 31)
+    }
+
+    #[inline]
+    pub const fn ldp_d_off(dt1: u32, dt2: u32, rn: u32, slot_off: i32) -> u32 {
+        let imm7 = (slot_off as u32) & 0x7F;
+        0x6D40_0000 | (imm7 << 15) | ((dt2 & 31) << 10) | ((rn & 31) << 5) | (dt1 & 31)
+    }
 
     #[inline]
     pub const fn stp_pre(rt1: u32, rt2: u32, rn: u32, slot_off: i32) -> u32 {
@@ -80,6 +128,21 @@ pub mod enc {
     #[inline]
     pub const fn ldr_uoff(rt: u32, rn: u32, slot: u32) -> u32 {
         0xF940_0000 | ((slot & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+    }
+
+    #[inline]
+    pub const fn strb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
+        0x3900_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+    }
+
+    #[inline]
+    pub const fn ldrb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
+        0x3940_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+    }
+
+    #[inline]
+    pub const fn ldr_lit(rt: u32, rel_words: i32) -> u32 {
+        0x5800_0000 | (((rel_words as u32) & 0x7_FFFF) << 5) | (rt & 31)
     }
 
     #[inline]
@@ -123,6 +186,11 @@ pub mod enc {
     }
 
     #[inline]
+    pub const fn add_sxtw(rd: u32, rn: u32, rm: u32) -> u32 {
+        0x8B20_C000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
     pub const fn sub_ext_sp(rd: u32, rn: u32, rm: u32) -> u32 {
         0xCB20_6000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
     }
@@ -143,6 +211,11 @@ pub mod enc {
     }
 
     #[inline]
+    pub const fn udiv(rd: u32, rn: u32, rm: u32) -> u32 {
+        0x9AC0_0800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
     pub const fn msub(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
         0x9B00_8000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
     }
@@ -153,8 +226,18 @@ pub mod enc {
     }
 
     #[inline]
+    pub const fn bic_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+        0x8A20_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
     pub const fn orr_reg(rd: u32, rn: u32, rm: u32) -> u32 {
         0xAA00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn mov_reg(rd: u32, rm: u32) -> u32 {
+        orr_reg(rd, 31, rm)
     }
 
     #[inline]
@@ -208,6 +291,12 @@ pub mod enc {
     }
 
     #[inline]
+    pub const fn adr(rd: u32, imm21: i32) -> u32 {
+        let u = (imm21 as u32) & 0x1F_FFFF;
+        0x1000_0000 | ((u & 3) << 29) | (((u >> 2) & 0x7_FFFF) << 5) | (rd & 31)
+    }
+
+    #[inline]
     pub const fn b(rel_words: i32) -> u32 {
         0x1400_0000 | ((rel_words as u32) & 0x03FF_FFFF)
     }
@@ -215,6 +304,16 @@ pub mod enc {
     #[inline]
     pub const fn bl(rel_words: i32) -> u32 {
         0x9400_0000 | ((rel_words as u32) & 0x03FF_FFFF)
+    }
+
+    #[inline]
+    pub const fn br(rn: u32) -> u32 {
+        0xD61F_0000 | ((rn & 31) << 5)
+    }
+
+    #[inline]
+    pub const fn blr(rn: u32) -> u32 {
+        0xD63F_0000 | ((rn & 31) << 5)
     }
 
     #[inline]
@@ -243,6 +342,11 @@ pub mod enc {
     }
 
     #[inline]
+    pub const fn svc(imm16: u32) -> u32 {
+        0xD400_0001 | ((imm16 & 0xFFFF) << 5)
+    }
+
+    #[inline]
     pub const fn brk(imm16: u32) -> u32 {
         0xD420_0000 | ((imm16 & 0xFFFF) << 5)
     }
@@ -258,10 +362,11 @@ pub struct Arm64FnEntry {
     pub max_regs: u32,
 }
 
-/// Compiled native AArch64 machine code buffer & symbol table produced by `Arm64Backend`.
+/// Compiled native AArch64 machine code buffer, read-only data & symbol table produced by `Arm64Backend`.
 #[derive(Debug, Clone)]
 pub struct Arm64Binary {
     pub words: Vec<u32>,
+    pub rodata: Vec<u8>,
     pub functions: HashMap<String, Arm64FnEntry>,
     pub gpu_ms: f64,
     pub wall_ms: f64,
@@ -276,9 +381,10 @@ impl Arm64Binary {
         self.words.len() * std::mem::size_of::<u32>()
     }
 
-    /// Map this binary into Apple Silicon executable `MAP_JIT` memory and invalidate icache.
+    /// Map this binary (with runtime builtin stubs and rodata) into Apple Silicon executable
+    /// `MAP_JIT` memory and invalidate icache.
     pub fn into_jit(self) -> Result<Arm64Jit, String> {
-        Arm64Jit::from_words(&self.words, self.functions)
+        Arm64Jit::from_words_and_rodata(&self.words, &self.rodata, self.functions)
     }
 
     /// Format a compact hex + symbol dump of the emitted AArch64 words.
@@ -337,6 +443,7 @@ impl Arm64Backend {
         if total_insns == 0 {
             return Ok(Arm64Binary {
                 words: Vec::new(),
+                rodata: prog.rodata.clone(),
                 functions: HashMap::new(),
                 gpu_ms: 0.0,
                 wall_ms: wall_t0.elapsed().as_secs_f64() * 1000.0,
@@ -398,6 +505,7 @@ impl Arm64Backend {
 
         Ok(Arm64Binary {
             words,
+            rodata: prog.rodata.clone(),
             functions,
             gpu_ms: gpu_ms_1 + gpu_ms_2,
             wall_ms: wall_t0.elapsed().as_secs_f64() * 1000.0,
@@ -412,6 +520,7 @@ impl Arm64Backend {
         if total_insns == 0 {
             return Ok(Arm64Binary {
                 words: Vec::new(),
+                rodata: prog.rodata.clone(),
                 functions: HashMap::new(),
                 gpu_ms: 0.0,
                 wall_ms: wall_t0.elapsed().as_secs_f64() * 1000.0,
@@ -456,7 +565,13 @@ impl Arm64Backend {
         }
 
         let functions = build_fn_table(prog, &offsets);
-        Ok(Arm64Binary { words, functions, gpu_ms: 0.0, wall_ms: wall_t0.elapsed().as_secs_f64() * 1000.0 })
+        Ok(Arm64Binary {
+            words,
+            rodata: prog.rodata.clone(),
+            functions,
+            gpu_ms: 0.0,
+            wall_ms: wall_t0.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 }
 
@@ -519,11 +634,239 @@ unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut c_void, len: usize);
 }
 
-/// Native Apple Silicon `MAP_JIT` executable code region with direct Rust-to-ARM64 FFI dispatch.
+#[repr(C, align(16))]
+struct JitJumpBuf {
+    regs: [u64; 22],
+}
+
+thread_local! {
+    static JIT_STDOUT_CAPTURE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static JIT_HEAP_ALLOCS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static JIT_EXIT_CTX: Cell<(*const JitJumpBuf, *const c_void)> = const { Cell::new((std::ptr::null(), std::ptr::null())) };
+}
+
+fn jit_emit_output(bytes: &[u8]) {
+    let captured = JIT_STDOUT_CAPTURE.with(|cell| {
+        if let Some(ref mut buf) = *cell.borrow_mut() {
+            buf.push_str(&String::from_utf8_lossy(bytes));
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    }
+}
+
+extern "C" fn jit_print_i64(val: i64) -> i64 {
+    let s = format!("{}\n", val);
+    jit_emit_output(s.as_bytes());
+    0
+}
+
+extern "C" fn jit_write_i64(val: i64) -> i64 {
+    let s = format!("{}", val);
+    jit_emit_output(s.as_bytes());
+    0
+}
+
+extern "C" fn jit_write_str(ptr: i64, len: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    let n = len as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    jit_emit_output(bytes);
+    n as i64
+}
+
+extern "C" fn jit_write_nl() -> i64 {
+    jit_emit_output(b"\n");
+    0
+}
+
+extern "C" fn jit_alloc(bytes: i64) -> i64 {
+    let size = (bytes.max(0) as usize).max(16);
+    let p = unsafe { libc::calloc(1, size) };
+    if p.is_null() {
+        return 0;
+    }
+    let addr = p as usize;
+    JIT_HEAP_ALLOCS.with(|set| {
+        set.borrow_mut().insert(addr);
+    });
+    addr as i64
+}
+
+extern "C" fn jit_realloc(old_ptr: i64, old_bytes: i64, new_bytes: i64) -> i64 {
+    let new_size = (new_bytes.max(0) as usize).max(16);
+    let new_p = unsafe { libc::calloc(1, new_size) };
+    if new_p.is_null() {
+        return 0;
+    }
+    let copy_len = (old_bytes.max(0) as usize).min(new_size);
+    if old_ptr != 0 && copy_len > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(old_ptr as *const u8, new_p as *mut u8, copy_len);
+        }
+    }
+    if old_ptr != 0 {
+        let old_addr = old_ptr as usize;
+        let owned = JIT_HEAP_ALLOCS.with(|set| set.borrow_mut().remove(&old_addr));
+        if owned {
+            unsafe { libc::free(old_ptr as *mut c_void) };
+        }
+    }
+    let new_addr = new_p as usize;
+    JIT_HEAP_ALLOCS.with(|set| {
+        set.borrow_mut().insert(new_addr);
+    });
+    new_addr as i64
+}
+
+extern "C" fn jit_dealloc(ptr: i64) -> i64 {
+    if ptr != 0 {
+        let addr = ptr as usize;
+        let owned = JIT_HEAP_ALLOCS.with(|set| set.borrow_mut().remove(&addr));
+        if owned {
+            unsafe { libc::free(ptr as *mut c_void) };
+        }
+    }
+    0
+}
+
+extern "C" fn jit_exit(code: i64) -> i64 {
+    let (jbuf, longjmp_addr) = JIT_EXIT_CTX.with(|c| c.get());
+    if !jbuf.is_null() && !longjmp_addr.is_null() {
+        let f: extern "C" fn(*const JitJumpBuf, i64) -> ! = unsafe { std::mem::transmute(longjmp_addr) };
+        f(jbuf, code);
+    }
+    unsafe { libc::_exit(code as i32) };
+}
+
+fn jit_builtin_ptrs() -> [u64; RT_NUM_BUILTINS as usize] {
+    [
+        jit_print_i64 as *const () as usize as u64,
+        jit_write_i64 as *const () as usize as u64,
+        jit_write_str as *const () as usize as u64,
+        jit_write_nl as *const () as usize as u64,
+        jit_alloc as *const () as usize as u64,
+        jit_realloc as *const () as usize as u64,
+        jit_dealloc as *const () as usize as u64,
+        jit_exit as *const () as usize as u64,
+    ]
+}
+
+/// Emit AArch64 `jit_trampoline(x0=fn_ptr, x1=args8_ptr, x2=jbuf_ptr) -> i64`
+/// followed immediately by `jit_longjmp(x0=jbuf_ptr, x1=code) -> !`.
+/// Returns `(words, longjmp_word_offset)`.
+fn build_jit_trampoline_words() -> (Vec<u32>, usize) {
+    let mut w = Vec::with_capacity(40);
+    // jit_trampoline: save x19..x30, sp, d8..d15 into [x2]
+    w.push(enc::stp_off(19, 20, 2, 0));
+    w.push(enc::stp_off(21, 22, 2, 2));
+    w.push(enc::stp_off(23, 24, 2, 4));
+    w.push(enc::stp_off(25, 26, 2, 6));
+    w.push(enc::stp_off(27, 28, 2, 8));
+    w.push(enc::stp_off(29, 30, 2, 10));
+    w.push(enc::mov_sp(9, 31));
+    w.push(enc::str_uoff(9, 2, 12));
+    w.push(enc::stp_d_off(8, 9, 2, 14));
+    w.push(enc::stp_d_off(10, 11, 2, 16));
+    w.push(enc::stp_d_off(12, 13, 2, 18));
+    w.push(enc::stp_d_off(14, 15, 2, 20));
+    w.push(enc::mov_reg(19, 2)); // x19 = jbuf_ptr (callee-saved)
+    w.push(enc::mov_reg(16, 0)); // x16 = target fn_ptr
+    w.push(enc::mov_reg(9, 1)); // x9  = args8_ptr
+    w.push(enc::ldp_off(0, 1, 9, 0));
+    w.push(enc::ldp_off(2, 3, 9, 2));
+    w.push(enc::ldp_off(4, 5, 9, 4));
+    w.push(enc::ldp_off(6, 7, 9, 6));
+    w.push(enc::blr(16));
+    w.push(enc::ldr_uoff(30, 19, 11));
+    w.push(enc::ldr_uoff(19, 19, 0));
+    w.push(enc::ret());
+
+    let longjmp_word_off = w.len();
+    // jit_longjmp(x0=jbuf_ptr, x1=code) -> !
+    w.push(enc::mov_reg(16, 0));
+    w.push(enc::mov_reg(0, 1));
+    w.push(enc::ldp_off(19, 20, 16, 0));
+    w.push(enc::ldp_off(21, 22, 16, 2));
+    w.push(enc::ldp_off(23, 24, 16, 4));
+    w.push(enc::ldp_off(25, 26, 16, 6));
+    w.push(enc::ldp_off(27, 28, 16, 8));
+    w.push(enc::ldp_off(29, 30, 16, 10));
+    w.push(enc::ldr_uoff(9, 16, 12));
+    w.push(enc::mov_sp(31, 9));
+    w.push(enc::ldp_d_off(8, 9, 16, 14));
+    w.push(enc::ldp_d_off(10, 11, 16, 16));
+    w.push(enc::ldp_d_off(12, 13, 16, 18));
+    w.push(enc::ldp_d_off(14, 15, 16, 20));
+    w.push(enc::ret());
+    (w, longjmp_word_off)
+}
+
+struct JitExitGuard {
+    prev: (*const JitJumpBuf, *const c_void),
+}
+
+impl JitExitGuard {
+    fn push(jbuf: *const JitJumpBuf, longjmp: *const c_void) -> Self {
+        let prev = JIT_EXIT_CTX.with(|c| c.replace((jbuf, longjmp)));
+        Self { prev }
+    }
+}
+
+impl Drop for JitExitGuard {
+    fn drop(&mut self) {
+        JIT_EXIT_CTX.with(|c| c.set(self.prev));
+    }
+}
+
+struct JitCaptureGuard {
+    prev: Option<String>,
+}
+
+impl JitCaptureGuard {
+    fn begin() -> Self {
+        let prev = JIT_STDOUT_CAPTURE.with(|cell| cell.borrow_mut().replace(String::new()));
+        Self { prev }
+    }
+
+    fn finish(mut self) -> String {
+        let prev = self.prev.take();
+        let captured = JIT_STDOUT_CAPTURE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let out = slot.take().unwrap_or_default();
+            *slot = prev;
+            out
+        });
+        std::mem::forget(self);
+        captured
+    }
+}
+
+impl Drop for JitCaptureGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        JIT_STDOUT_CAPTURE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Native Apple Silicon `MAP_JIT` executable code region with direct Rust-to-ARM64 FFI dispatch,
+/// 8-entry runtime builtin stub table, read-only data section, and clean `BUILTIN_EXIT` capture.
 pub struct Arm64Jit {
     ptr: *mut c_void,
     map_len: usize,
     code_bytes: usize,
+    trampoline_off: usize,
+    longjmp_off: usize,
     functions: HashMap<String, Arm64FnEntry>,
 }
 
@@ -532,24 +875,83 @@ unsafe impl Send for Arm64Jit {}
 unsafe impl Sync for Arm64Jit {}
 
 impl Arm64Jit {
-    /// Allocate `MAP_JIT` executable memory on Apple Silicon, copy `words`, and flush icache.
+    /// Map a compiled `Arm64Binary` (code + runtime builtin stubs + rodata) into `MAP_JIT` memory.
+    pub fn from_binary(bin: &Arm64Binary) -> Result<Self, String> {
+        Self::from_words_and_rodata(&bin.words, &bin.rodata, bin.functions.clone())
+    }
+
+    /// Allocate `MAP_JIT` executable memory on Apple Silicon for raw AArch64 words (empty rodata).
     pub fn from_words(words: &[u32], functions: HashMap<String, Arm64FnEntry>) -> Result<Self, String> {
+        Self::from_words_and_rodata(words, &[], functions)
+    }
+
+    /// Allocate `MAP_JIT` executable memory containing `[user code][pad][8 builtin stubs][rodata][trampoline]`.
+    pub fn from_words_and_rodata(
+        words: &[u32],
+        rodata: &[u8],
+        functions: HashMap<String, Arm64FnEntry>,
+    ) -> Result<Self, String> {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            let _ = (words, functions);
+            let _ = (words, rodata, functions);
             return Err("Arm64Jit requires macOS on Apple Silicon (aarch64)".to_string());
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             if words.is_empty() {
-                return Ok(Self { ptr: std::ptr::null_mut(), map_len: 0, code_bytes: 0, functions });
+                return Ok(Self {
+                    ptr: std::ptr::null_mut(),
+                    map_len: 0,
+                    code_bytes: 0,
+                    trampoline_off: 0,
+                    longjmp_off: 0,
+                    functions,
+                });
             }
 
-            let code_bytes = words.len() * std::mem::size_of::<u32>();
+            let user_words = words.len();
+            let code_bytes = user_words * std::mem::size_of::<u32>();
+            let stub_start_word = rt_table_word(user_words as u32) as usize;
+            let rodata_start_byte = (rodata_word(user_words as u32) as usize) * 4;
+            let rodata_end_byte = rodata_start_byte + rodata.len();
+            let trampoline_off = (rodata_end_byte + 15) & !15;
+            let (tramp_words, longjmp_word_off) = build_jit_trampoline_words();
+            let longjmp_off = trampoline_off + longjmp_word_off * 4;
+            let total_bytes = trampoline_off + tramp_words.len() * 4;
+
+            // Assemble contiguous image buffer: [user words][NOP pad][8 stubs][rodata][pad][trampoline].
+            let mut image = vec![0u8; total_bytes];
+            for (i, &w) in words.iter().enumerate() {
+                image[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            for i in user_words..stub_start_word {
+                image[i * 4..i * 4 + 4].copy_from_slice(&enc::nop().to_le_bytes());
+            }
+            let builtin_ptrs = jit_builtin_ptrs();
+            for (id, &fn_addr) in builtin_ptrs.iter().enumerate() {
+                let base = (stub_start_word + id * (RT_STUB_WORDS as usize)) * 4;
+                let stub = [
+                    enc::ldr_lit(16, 2), // LDR x16, #8
+                    enc::br(16),         // BR x16
+                    (fn_addr & 0xFFFF_FFFF) as u32,
+                    (fn_addr >> 32) as u32,
+                ];
+                for (k, &sw) in stub.iter().enumerate() {
+                    image[base + k * 4..base + k * 4 + 4].copy_from_slice(&sw.to_le_bytes());
+                }
+            }
+            if !rodata.is_empty() {
+                image[rodata_start_byte..rodata_end_byte].copy_from_slice(rodata);
+            }
+            for (i, &tw) in tramp_words.iter().enumerate() {
+                let off = trampoline_off + i * 4;
+                image[off..off + 4].copy_from_slice(&tw.to_le_bytes());
+            }
+
             let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             let page_size = if raw_ps > 0 { raw_ps as usize } else { 16384 };
-            let map_len = code_bytes.div_ceil(page_size) * page_size;
+            let map_len = total_bytes.div_ceil(page_size) * page_size;
 
             let ptr = unsafe {
                 libc::mmap(
@@ -565,15 +967,15 @@ impl Arm64Jit {
                 return Err(format!("mmap(MAP_JIT, {} bytes) failed: {}", map_len, std::io::Error::last_os_error()));
             }
 
-            // Switch thread JIT protection to RW-, copy code, restore R-X, and invalidate L1 icache.
+            // Switch thread JIT protection to RW-, copy image, restore R-X, and invalidate L1 icache.
             unsafe {
                 pthread_jit_write_protect_np(0);
-                std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, ptr as *mut u8, code_bytes);
+                std::ptr::copy_nonoverlapping(image.as_ptr(), ptr as *mut u8, total_bytes);
                 pthread_jit_write_protect_np(1);
-                sys_icache_invalidate(ptr, code_bytes);
+                sys_icache_invalidate(ptr, total_bytes);
             }
 
-            Ok(Self { ptr, map_len, code_bytes, functions })
+            Ok(Self { ptr, map_len, code_bytes, trampoline_off, longjmp_off, functions })
         }
     }
 
@@ -585,14 +987,16 @@ impl Arm64Jit {
         self.code_bytes
     }
 
-    /// Invoke a compiled native ARM64 function directly via Darwin AAPCS64 (`0..=8` `i64` args).
-    pub fn call(&self, fn_name: &str, args: &[i64]) -> Result<i64, String> {
+    fn invoke_raw(&self, fn_name: &str, args: &[i64]) -> Result<i64, String> {
         let entry = self
             .functions
             .get(fn_name)
             .ok_or_else(|| format!("Function '{}' not found in ARM64 JIT binary", fn_name))?;
         if args.len() != entry.param_count as usize {
             return Err(format!("Function '{}' expects {} args, got {}", fn_name, entry.param_count, args.len()));
+        }
+        if args.len() > 8 {
+            return Err(format!("Arm64Jit::call supports 0..=8 i64 arguments (got {} for '{}')", args.len(), fn_name));
         }
         if self.ptr.is_null() || entry.byte_offset >= self.code_bytes || (entry.byte_offset & 3) != 0 {
             return Err(format!(
@@ -601,51 +1005,32 @@ impl Arm64Jit {
             ));
         }
 
-        let fn_ptr = unsafe { (self.ptr as *const u8).add(entry.byte_offset) };
-        let ret = unsafe {
-            match args.len() {
-                0 => {
-                    let f: extern "C" fn() -> i64 = std::mem::transmute(fn_ptr);
-                    f()
-                }
-                1 => {
-                    let f: extern "C" fn(i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0])
-                }
-                2 => {
-                    let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0], args[1])
-                }
-                3 => {
-                    let f: extern "C" fn(i64, i64, i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0], args[1], args[2])
-                }
-                4 => {
-                    let f: extern "C" fn(i64, i64, i64, i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0], args[1], args[2], args[3])
-                }
-                5 => {
-                    let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0], args[1], args[2], args[3], args[4])
-                }
-                6 => {
-                    let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0], args[1], args[2], args[3], args[4], args[5])
-                }
-                7 => {
-                    let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0], args[1], args[2], args[3], args[4], args[5], args[6])
-                }
-                8 => {
-                    let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fn_ptr);
-                    f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
-                }
-                n => {
-                    return Err(format!("Arm64Jit::call supports 0..=8 i64 arguments (got {} for '{}')", n, fn_name));
-                }
-            }
-        };
-        Ok(ret)
+        let mut args8 = [0i64; 8];
+        args8[..args.len()].copy_from_slice(args);
+        let mut jbuf = JitJumpBuf { regs: [0u64; 22] };
+
+        let fn_ptr = unsafe { (self.ptr as *const u8).add(entry.byte_offset) as *const c_void };
+        let tramp_ptr = unsafe { (self.ptr as *const u8).add(self.trampoline_off) as *const c_void };
+        let longjmp_ptr = unsafe { (self.ptr as *const u8).add(self.longjmp_off) as *const c_void };
+
+        let _exit_guard = JitExitGuard::push(&jbuf as *const JitJumpBuf, longjmp_ptr);
+        let tramp: extern "C" fn(*const c_void, *const i64, *mut JitJumpBuf) -> i64 =
+            unsafe { std::mem::transmute(tramp_ptr) };
+        Ok(tramp(fn_ptr, args8.as_ptr(), &mut jbuf as *mut JitJumpBuf))
+    }
+
+    /// Invoke a compiled native ARM64 function directly via Darwin AAPCS64 (`0..=8` `i64` args).
+    pub fn call(&self, fn_name: &str, args: &[i64]) -> Result<i64, String> {
+        self.invoke_raw(fn_name, args)
+    }
+
+    /// Invoke a compiled native ARM64 function while capturing all stdout produced by
+    /// `BUILTIN_PRINT_I64`, `BUILTIN_WRITE_I64`, `BUILTIN_WRITE_STR`, and `BUILTIN_WRITE_NL`.
+    pub fn call_with_io(&self, fn_name: &str, args: &[i64]) -> Result<(i64, String), String> {
+        let capture = JitCaptureGuard::begin();
+        let ret = self.invoke_raw(fn_name, args)?;
+        let stdout = capture.finish();
+        Ok((ret, stdout))
     }
 }
 
@@ -665,6 +1050,7 @@ impl Drop for Arm64Jit {
 mod cpu_ref {
     use super::Arm64FnMeta;
     use super::enc::*;
+    use super::{RT_NUM_BUILTINS, RT_STUB_WORDS, rodata_word, rt_table_word};
     use crate::bytecode::*;
 
     #[inline]
@@ -821,6 +1207,11 @@ mod cpu_ref {
     }
 
     #[inline]
+    fn is_uoff8(imm: i32) -> bool {
+        imm >= 0 && (imm as u32) < 4096
+    }
+
+    #[inline]
     fn alloca_aligned(imm: i32) -> u32 {
         let raw = if imm > 8 { imm as u32 } else { 8 };
         (raw + 15) & !15
@@ -925,6 +1316,21 @@ mod cpu_ref {
             }
             OP_LOAD_IDX64 | OP_STORE_IDX64 => 4,
             OP_ADD_IMM => 2 + count_add_imm32_inplace(imm),
+            OP_EXTERN_CALL => {
+                if imm < 0 || (imm as u32) >= RT_NUM_BUILTINS {
+                    1
+                } else {
+                    c_u32.min(8) + 2
+                }
+            }
+            OP_LOAD8 | OP_STORE8 => {
+                if is_uoff8(imm) {
+                    3
+                } else {
+                    3 + count_add_imm32_inplace(imm)
+                }
+            }
+            OP_RODATA_ADDR => 5,
             OP_TRAP | _ => 1,
         };
         count
@@ -1215,6 +1621,75 @@ mod cpu_ref {
                 out[pos] = str_uoff(9, 19, a);
                 pos += 1;
             }
+            OP_EXTERN_CALL => {
+                let total_arm64_words = out.len() as u32;
+                if imm < 0 || (imm as u32) >= RT_NUM_BUILTINS {
+                    out[pos] = brk(0xFFFE);
+                    pos += 1;
+                } else {
+                    let reg_args = c.min(8);
+                    for i in 0..reg_args {
+                        out[pos] = ldr_uoff(i, 19, b + i);
+                        pos += 1;
+                    }
+                    let stub_word = rt_table_word(total_arm64_words) + (imm as u32) * RT_STUB_WORDS;
+                    let rel = (stub_word as i32) - (pos as i32);
+                    out[pos] = bl(rel);
+                    pos += 1;
+                    out[pos] = str_uoff(0, 19, a);
+                    pos += 1;
+                }
+            }
+            OP_LOAD8 => {
+                if is_uoff8(imm) {
+                    out[pos] = ldr_uoff(9, 19, b);
+                    pos += 1;
+                    out[pos] = ldrb_uoff(9, 9, imm as u32);
+                    pos += 1;
+                    out[pos] = str_uoff(9, 19, a);
+                    pos += 1;
+                } else {
+                    out[pos] = ldr_uoff(9, 19, b);
+                    pos += 1;
+                    pos = emit_add_imm32_inplace(out, pos, 9, 10, imm);
+                    out[pos] = ldrb_uoff(9, 9, 0);
+                    pos += 1;
+                    out[pos] = str_uoff(9, 19, a);
+                    pos += 1;
+                }
+            }
+            OP_STORE8 => {
+                if is_uoff8(imm) {
+                    out[pos] = ldr_uoff(9, 19, a);
+                    pos += 1;
+                    out[pos] = ldr_uoff(10, 19, b);
+                    pos += 1;
+                    out[pos] = strb_uoff(10, 9, imm as u32);
+                    pos += 1;
+                } else {
+                    out[pos] = ldr_uoff(9, 19, a);
+                    pos += 1;
+                    pos = emit_add_imm32_inplace(out, pos, 9, 10, imm);
+                    out[pos] = ldr_uoff(10, 19, b);
+                    pos += 1;
+                    out[pos] = strb_uoff(10, 9, 0);
+                    pos += 1;
+                }
+            }
+            OP_RODATA_ADDR => {
+                let rodata_w = rodata_word(out.len() as u32);
+                let delta_u = ((rodata_w - pos as u32).wrapping_mul(4)).wrapping_add(imm as u32);
+                out[pos] = adr(9, 0);
+                pos += 1;
+                out[pos] = movz(10, delta_u & 0xFFFF, 0);
+                pos += 1;
+                out[pos] = movk(10, delta_u >> 16, 1);
+                pos += 1;
+                out[pos] = add_sxtw(9, 9, 10);
+                pos += 1;
+                out[pos] = str_uoff(9, 19, a);
+                pos += 1;
+            }
             OP_TRAP => {
                 out[pos] = brk((imm as u32) & 0xFFFF);
                 pos += 1;
@@ -1253,6 +1728,7 @@ mod tests {
             });
         }
         CompiledProgram {
+            rodata: Vec::new(),
             timings: CompileTimings {
                 upload_ms: 0.0,
                 lex_gpu_ms: 0.0,
@@ -1330,10 +1806,28 @@ mod tests {
         assert_eq!(enc::b(-1), 0x17FF_FFFF); // b -4
         assert_eq!(enc::bl(1), 0x9400_0001); // bl +4
         assert_eq!(enc::bl(-1), 0x97FF_FFFF); // bl -4
+        assert_eq!(enc::br(16), 0xD61F_0200); // br x16
+        assert_eq!(enc::blr(16), 0xD63F_0200); // blr x16
         assert_eq!(enc::b_cond(enc::COND_LO, -2), 0x54FF_FFC3); // b.lo -8
         assert_eq!(enc::cbz(9, 2), 0xB400_0049); // cbz x9, +8
         assert_eq!(enc::cbnz(9, 2), 0xB500_0049); // cbnz x9, +8
         assert_eq!(enc::brk(1), 0xD420_0020); // brk #1
+        assert_eq!(enc::svc(0x80), 0xD400_1001); // svc #0x80
+
+        // Milestone 3 byte loads/stores, PC-relative rodata, unsigned div, bit clear, literal load
+        assert_eq!(enc::ldrb_uoff(9, 9, 0), 0x3940_0129); // ldrb w9, [x9]
+        assert_eq!(enc::ldrb_uoff(9, 9, 17), 0x3940_4529); // ldrb w9, [x9, #17]
+        assert_eq!(enc::strb_uoff(10, 9, 0), 0x3900_012A); // strb w10, [x9]
+        assert_eq!(enc::strb_uoff(10, 9, 255), 0x3903_FD2A); // strb w10, [x9, #255]
+        assert_eq!(enc::adr(9, 0), 0x1000_0009); // adr x9, #0
+        assert_eq!(enc::add_sxtw(9, 9, 10), 0x8B2A_C129); // add x9, x9, w10, sxtw
+        assert_eq!(enc::ldr_lit(16, 2), 0x5800_0050); // ldr x16, #8
+        assert_eq!(enc::udiv(13, 0, 12), 0x9ACC_080D); // udiv x13, x0, x12
+        assert_eq!(enc::bic_reg(1, 1, 9), 0x8A29_0021); // bic x1, x1, x9
+        assert_eq!(enc::stp_off(19, 20, 2, 0), 0xA900_5053); // stp x19, x20, [x2]
+        assert_eq!(enc::ldp_off(19, 20, 16, 0), 0xA940_5213); // ldp x19, x20, [x16]
+        assert_eq!(enc::stp_d_off(8, 9, 2, 14), 0x6D07_2448); // stp d8, d9, [x2, #112]
+        assert_eq!(enc::ldp_d_off(8, 9, 16, 14), 0x6D47_2608); // ldp d8, d9, [x16, #112]
     }
 
     #[test]
@@ -1400,6 +1894,23 @@ mod tests {
             encode_insn(OP_CALL, 13, 0, 0, 0),
             encode_insn(OP_CALL, 13, 0, 8, 0),
             encode_insn(OP_CALL, 13, 0, 11, 0),
+            encode_insn(OP_EXTERN_CALL, 14, 0, 0, BUILTIN_WRITE_NL),
+            encode_insn(OP_EXTERN_CALL, 14, 0, 1, BUILTIN_PRINT_I64),
+            encode_insn(OP_EXTERN_CALL, 14, 0, 2, BUILTIN_WRITE_STR),
+            encode_insn(OP_EXTERN_CALL, 14, 0, 3, BUILTIN_REALLOC),
+            encode_insn(OP_EXTERN_CALL, 14, 0, 1, 99), // invalid builtin id -> BRK
+            encode_insn(OP_LOAD8, 15, 11, 0, 0),
+            encode_insn(OP_LOAD8, 15, 11, 0, 4095),
+            encode_insn(OP_LOAD8, 15, 11, 0, 4096),
+            encode_insn(OP_LOAD8, 15, 11, 0, -1),
+            encode_insn(OP_LOAD8, 15, 11, 0, -5000),
+            encode_insn(OP_STORE8, 11, 15, 0, 0),
+            encode_insn(OP_STORE8, 11, 15, 0, 4095),
+            encode_insn(OP_STORE8, 11, 15, 0, 4096),
+            encode_insn(OP_STORE8, 11, 15, 0, -1),
+            encode_insn(OP_STORE8, 11, 15, 0, -5000),
+            encode_insn(OP_RODATA_ADDR, 16, 0, 0, 0),
+            encode_insn(OP_RODATA_ADDR, 16, 0, 0, 12345),
             encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
             encode_insn(OP_RET_VOID, 0, 0, 0, 0),
             encode_insn(OP_RET, 0, 0, 0, 0),
@@ -1407,7 +1918,7 @@ mod tests {
 
         let prog = make_program(vec![("all_ops", 11, 20, insns)]);
         let bin = Arm64Backend::compile_cpu_reference(&prog).expect("measure/emit parity must succeed");
-        assert!(bin.word_count() > 150);
+        assert!(bin.word_count() > 200);
         assert!(bin.functions.contains_key("all_ops"));
     }
 
@@ -1734,5 +2245,62 @@ mod tests {
         // Arity & unknown function error paths
         assert!(jit.call("void_fn", &[1]).is_err());
         assert!(jit.call("nonexistent", &[]).is_err());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn test_jit_m3_opcodes_extern_load8_store8_rodata_and_io_capture() {
+        let mut prog = make_program(vec![(
+            "m3_all",
+            1,
+            16,
+            vec![
+                // Print rodata greeting via OP_RODATA_ADDR + BUILTIN_WRITE_STR
+                encode_insn(OP_RODATA_ADDR, 1, 0, 0, 0),
+                encode_insn(OP_LOAD_IMM, 2, 0, 0, 6),
+                encode_insn(OP_EXTERN_CALL, 3, 1, 2, BUILTIN_WRITE_STR), // "hello:"
+                encode_insn(OP_EXTERN_CALL, 3, 0, 1, BUILTIN_WRITE_I64), // arg0
+                encode_insn(OP_EXTERN_CALL, 3, 0, 0, BUILTIN_WRITE_NL),
+                // Stack buffer byte load/store (fast + slow + zero-extend 0xFE)
+                encode_insn(OP_ALLOCA, 4, 0, 0, 5000),
+                encode_insn(OP_LOAD_IMM, 5, 0, 0, 0x1FE), // truncated to 0xFE = 254 on STORE8
+                encode_insn(OP_STORE8, 4, 5, 0, 7),       // fast path
+                encode_insn(OP_LOAD8, 6, 4, 0, 7),        // must zero-extend to 254 (not -2!)
+                encode_insn(OP_STORE8, 4, 5, 0, 4500),    // slow path >= 4096
+                encode_insn(OP_ADD_IMM, 7, 4, 0, 4510),
+                encode_insn(OP_LOAD8, 8, 7, 0, -10), // slow path negative -> 254
+                // Heap alloc + realloc + dealloc
+                encode_insn(OP_LOAD_IMM, 9, 0, 0, 32),
+                encode_insn(OP_EXTERN_CALL, 10, 9, 1, BUILTIN_ALLOC),
+                encode_insn(OP_STORE8, 10, 6, 0, 3),
+                encode_insn(OP_MOV, 11, 10, 0, 0),
+                encode_insn(OP_LOAD_IMM, 12, 0, 0, 32),
+                encode_insn(OP_LOAD_IMM, 13, 0, 0, 96),
+                encode_insn(OP_EXTERN_CALL, 10, 11, 3, BUILTIN_REALLOC),
+                encode_insn(OP_LOAD8, 14, 10, 0, 3),  // preserved 254
+                encode_insn(OP_LOAD8, 15, 10, 0, 80), // zero-initialized 0
+                encode_insn(OP_EXTERN_CALL, 3, 10, 1, BUILTIN_DEALLOC),
+                // Read rodata byte at offset 5 (':' = 58)
+                encode_insn(OP_LOAD8, 11, 1, 0, 5),
+                // Sum = 254 + 254 + 254 + 0 + 58 = 820
+                encode_insn(OP_ADD, 6, 6, 8, 0),
+                encode_insn(OP_ADD, 6, 6, 14, 0),
+                encode_insn(OP_ADD, 6, 6, 15, 0),
+                encode_insn(OP_ADD, 6, 6, 11, 0),
+                encode_insn(OP_EXTERN_CALL, 3, 6, 1, BUILTIN_PRINT_I64),
+                encode_insn(OP_RET, 6, 0, 0, 0),
+            ],
+        )]);
+        prog.rodata = b"hello:".to_vec();
+
+        let (vm_ret, vm_io) = vm::execute_with_io(&prog, "m3_all", &[-99]).unwrap();
+        let bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+        let jit = Arm64Jit::from_binary(&bin).unwrap();
+        let (jit_ret, jit_io) = jit.call_with_io("m3_all", &[-99]).unwrap();
+
+        assert_eq!(vm_ret, 820);
+        assert_eq!(jit_ret, vm_ret);
+        assert_eq!(vm_io, "hello:-99\n820\n");
+        assert_eq!(jit_io, vm_io);
     }
 }

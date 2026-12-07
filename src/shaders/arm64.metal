@@ -33,6 +33,23 @@ constant uint A64_COND_LT = 0xBu; // signed <
 constant uint A64_COND_GT = 0xCu; // signed >
 constant uint A64_COND_LE = 0xDu; // signed <=
 
+// --- Unified Runtime Stub Table & Rodata Layout (shared by MAP_JIT & Mach-O) ---
+// Layout immediately after user ARM64 words [0 .. total_arm64_words]:
+//   [total_arm64_words .. rt_table_word]        : 0..3 NOP words (16-byte alignment)
+//   [rt_table_word     .. rt_table_word + 32]   : 8 builtin stubs * 4 words (16B each)
+//   [rodata_word       .. ]                     : read-only static data (`rodata`)
+constant uint A64_RT_NUM_BUILTINS = 8u;
+constant uint A64_RT_STUB_WORDS   = 4u;
+constant uint A64_RT_TABLE_WORDS  = A64_RT_NUM_BUILTINS * A64_RT_STUB_WORDS;
+
+inline uint a64_rt_table_word(uint total_arm64_words) {
+    return (total_arm64_words + 3u) & ~3u;
+}
+
+inline uint a64_rodata_word(uint total_arm64_words) {
+    return a64_rt_table_word(total_arm64_words) + A64_RT_TABLE_WORDS;
+}
+
 // --- AArch64 Machine Word Encoders ---
 
 // STP Xt1, Xt2, [Xn|SP, #(slot_off * 8)]!  (pre-indexed 64-bit pair store)
@@ -61,6 +78,16 @@ inline uint a64_str_uoff(uint rt, uint rn, uint slot) {
 // LDR Xt, [Xn|SP, #(slot * 8)]             (unsigned scaled 12-bit offset, 0..32760 bytes)
 inline uint a64_ldr_uoff(uint rt, uint rn, uint slot) {
     return 0xF9400000u | ((slot & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+}
+
+// STRB Wt, [Xn|SP, #imm12]                 (unsigned byte offset, 0..4095 bytes)
+inline uint a64_strb_uoff(uint rt, uint rn, uint imm12) {
+    return 0x39000000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
+}
+
+// LDRB Wt, [Xn|SP, #imm12]                 (zero-extending unsigned byte load, 0..4095 bytes)
+inline uint a64_ldrb_uoff(uint rt, uint rn, uint imm12) {
+    return 0x39400000u | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u);
 }
 
 // STR Xt, [Xn|SP, Xm, LSL #3]
@@ -101,6 +128,11 @@ inline uint a64_sub_reg(uint rd, uint rn, uint rm) {
 // ADD Xd|SP, Xn|SP, Xm, UXTX #0  (extended register form required when Rd/Rn is SP)
 inline uint a64_add_ext_sp(uint rd, uint rn, uint rm) {
     return 0x8B206000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// ADD Xd, Xn, Wm, SXTW #0  (adds sign-extended 32-bit Wm to 64-bit Xn)
+inline uint a64_add_sxtw(uint rd, uint rn, uint rm) {
+    return 0x8B20C000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
 // SUB Xd|SP, Xn|SP, Xm, UXTX #0  (extended register form required when Rd/Rn is SP)
@@ -186,6 +218,12 @@ inline uint a64_movn(uint rd, uint imm16, uint hw) {
 // MOVK Xd, #imm16, LSL #(hw * 16)
 inline uint a64_movk(uint rd, uint imm16, uint hw) {
     return 0xF2800000u | ((hw & 3u) << 21) | ((imm16 & 0xFFFFu) << 5) | (rd & 31u);
+}
+
+// ADR Xd, #imm21 (PC-relative byte address, ±1 MB; imm21 = 0 reads exact current PC)
+inline uint a64_adr(uint rd, int imm21) {
+    uint u = as_type<uint>(imm21) & 0x1FFFFFu;
+    return 0x10000000u | ((u & 3u) << 29) | (((u >> 2) & 0x7FFFFu) << 5) | (rd & 31u);
 }
 
 // B rel26 (PC-relative word offset)
@@ -343,6 +381,10 @@ inline bool a64_is_scaled_uoff64(int imm) {
     if (imm < 0) return false;
     uint u = uint(imm);
     return ((u & 7u) == 0u) && ((u >> 3) < 4096u);
+}
+
+inline bool a64_is_uoff8(int imm) {
+    return (imm >= 0) && (uint(imm) < 4096u);
 }
 
 inline uint a64_alloca_aligned(int imm) {
@@ -503,6 +545,25 @@ kernel void arm64_measure_insns(
             break;
         case OP_ADD_IMM:
             count += 2u + a64_count_add_imm32_inplace(imm);
+            break;
+        case OP_EXTERN_CALL:
+            if (imm < 0 || uint(imm) >= A64_RT_NUM_BUILTINS) {
+                count += 1u;
+            } else {
+                uint reg_args = (c < 8u) ? c : 8u;
+                count += reg_args + 2u;
+            }
+            break;
+        case OP_LOAD8:
+        case OP_STORE8:
+            if (a64_is_uoff8(imm)) {
+                count += 3u;
+            } else {
+                count += 3u + a64_count_add_imm32_inplace(imm);
+            }
+            break;
+        case OP_RODATA_ADDR:
+            count += 5u;
             break;
         case OP_TRAP:
         default:
@@ -826,6 +887,58 @@ kernel void arm64_emit_code(
             arm64_words[pos++] = a64_str_uoff(9u, 19u, a);
             break;
 
+        case OP_EXTERN_CALL:
+            if (imm < 0 || uint(imm) >= A64_RT_NUM_BUILTINS) {
+                arm64_words[pos++] = a64_brk(0xFFFEu);
+            } else {
+                uint reg_args = (c < 8u) ? c : 8u;
+                for (uint i = 0u; i < reg_args; i++) {
+                    arm64_words[pos++] = a64_ldr_uoff(i, 19u, b + i);
+                }
+                uint stub_word = a64_rt_table_word(total_arm64_words) + uint(imm) * A64_RT_STUB_WORDS;
+                int rel = int(stub_word) - int(pos);
+                arm64_words[pos++] = a64_bl(rel);
+                arm64_words[pos++] = a64_str_uoff(0u, 19u, a);
+            }
+            break;
+
+        case OP_LOAD8:
+            if (a64_is_uoff8(imm)) {
+                arm64_words[pos++] = a64_ldr_uoff(9u, 19u, b);
+                arm64_words[pos++] = a64_ldrb_uoff(9u, 9u, uint(imm));
+                arm64_words[pos++] = a64_str_uoff(9u, 19u, a);
+            } else {
+                arm64_words[pos++] = a64_ldr_uoff(9u, 19u, b);
+                pos = a64_emit_add_imm32_inplace(arm64_words, pos, 9u, 10u, imm);
+                arm64_words[pos++] = a64_ldrb_uoff(9u, 9u, 0u);
+                arm64_words[pos++] = a64_str_uoff(9u, 19u, a);
+            }
+            break;
+
+        case OP_STORE8:
+            if (a64_is_uoff8(imm)) {
+                arm64_words[pos++] = a64_ldr_uoff(9u, 19u, a);
+                arm64_words[pos++] = a64_ldr_uoff(10u, 19u, b);
+                arm64_words[pos++] = a64_strb_uoff(10u, 9u, uint(imm));
+            } else {
+                arm64_words[pos++] = a64_ldr_uoff(9u, 19u, a);
+                pos = a64_emit_add_imm32_inplace(arm64_words, pos, 9u, 10u, imm);
+                arm64_words[pos++] = a64_ldr_uoff(10u, 19u, b);
+                arm64_words[pos++] = a64_strb_uoff(10u, 9u, 0u);
+            }
+            break;
+
+        case OP_RODATA_ADDR: {
+            uint rodata_w = a64_rodata_word(total_arm64_words);
+            uint delta_u = ((rodata_w - pos) * 4u) + as_type<uint>(imm);
+            arm64_words[pos++] = a64_adr(9u, 0);
+            arm64_words[pos++] = a64_movz(10u, delta_u & 0xFFFFu, 0u);
+            arm64_words[pos++] = a64_movk(10u, delta_u >> 16, 1u);
+            arm64_words[pos++] = a64_add_sxtw(9u, 9u, 10u);
+            arm64_words[pos++] = a64_str_uoff(9u, 19u, a);
+            break;
+        }
+
         case OP_TRAP:
             arm64_words[pos++] = a64_brk(as_type<uint>(imm) & 0xFFFFu);
             break;
@@ -834,7 +947,4 @@ kernel void arm64_emit_code(
             arm64_words[pos++] = a64_brk(0xFFFFu);
             break;
     }
-
-    // Keep parameter referenced so MSL compiler emits zero unused-parameter warnings.
-    (void)total_arm64_words;
 }

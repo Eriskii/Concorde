@@ -57,13 +57,15 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
    - 1 GPU thread per function extracting CFG facts and running a bitset-vectorized Polonius fixed-point NLL analysis
      (use-after-move, mutable/shared borrow conflicts, dangling borrows, assign-while-borrowed).
 6. **Extensible Flat-IR GPU Frontend ([src/shaders/frontend.metal](src/shaders/frontend.metal), [src/ir.rs](src/ir.rs), [src/frontend.rs](src/frontend.rs))**:
-   - Parallel discovery & layout of `struct` (forward-declared & nested inline layouts + `sret`), `enum` with payloads,
-     `trait` & `impl Trait for Type` (including default methods), top-level `const` & `type Alias = ...`,
-     exhaustive `match` destructuring, `if let`/`while let`, inline `if`/`else` expressions, `?` try operator,
-     native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.to_bits()`, `f64::from_bits`, `as` casts), true unsigned 64-bit
-     arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`), tuples, fixed
-     arrays `[T; N]`, slices `&[T]`/`&mut [T]`, strings `&str` + `.rodata`, closures, `&`/`&mut` references with
-     auto-deref, `for a..b`/`a..=b`, `as` casts, 1-insn fused `OP_BOUNDS_CHK`, and Union-Find typing.
+   - Parallel discovery & layout of named/tuple/unit `struct`s (forward-declared, nested inline layouts, `.0`/`.1`, `Self(...)`, `sret`),
+     `enum` with payloads & explicit/negative discriminants (`Enum as i64`/`u8`), `trait` & `impl Trait for Type` (including default methods),
+     top-level `const` & `type Alias = ...`, exhaustive `match` (destructuring, OR-patterns `|`, inclusive/exclusive/const ranges `..=`/`..`,
+     and `if` guards with exhaustiveness safety), `if let`/`while let`, inline `if`/`else` expressions, `loop` returning values (`break val`),
+     `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.to_bits()`, `f64::from_bits`, `as` casts), true unsigned 64-bit
+     arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.rotate_left/right`), tuples, fixed arrays `[T; N]`,
+     slices `&[T]`/`&mut [T]`, strings `&str` + `.rodata`, closures, `&`/`&mut` references with auto-deref, `for` over ranges (`a..b`/`a..=b`)
+     and collections (`[T; N]`, `&[T; N]`, `&mut [T; N]`, `&[T]`, `&mut [T]`, `s.as_bytes()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
+     and Union-Find typing.
 7. **GPU-Parallel MIR Optimizer ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
    - 3-pass parallel optimizer (`opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
      intra-block copy & constant propagation/folding, algebraic identities, `ADD`/`SUB` → `OP_ADD_IMM`, compile-time
@@ -85,9 +87,9 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-12 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+13 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 
@@ -96,7 +98,7 @@ plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and 
 ```sh
 cargo build --release
 
-# Run full test suite + 10-program real-Rust differential gauntlet (100% offline)
+# Run full test suite + 13-program real-Rust differential gauntlet (100% offline)
 cargo test --offline
 
 # Run native ARM64 compute benchmark vs rustc -O0 and rustc -O2

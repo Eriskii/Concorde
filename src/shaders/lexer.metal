@@ -516,7 +516,8 @@ inline uint scan_num_end(device const uchar* src, uint p, uint src_len) {
         }
     }
     while (q < src_len && ((src[q] >= '0' && src[q] <= '9') || src[q] == '_')) q++;
-    if (q + 1u < src_len && src[q] == '.' && src[q + 1u] >= '0' && src[q + 1u] <= '9') {
+    bool after_single_dot = (p > 0u && src[p - 1u] == '.') && !(p >= 2u && src[p - 2u] == '.');
+    if (!after_single_dot && q + 1u < src_len && src[q] == '.' && src[q + 1u] >= '0' && src[q + 1u] <= '9') {
         q += 2u;
         while (q < src_len && ((src[q] >= '0' && src[q] <= '9') || src[q] == '_')) q++;
     }
@@ -618,8 +619,9 @@ inline uint scan_and_parse_num(
     }
 
     bool is_float = false;
-    // Fractional part: `.` followed by ASCII digit (never consumes `0..10` or `5.abs()`)
-    if (q + 1u < src_len && src[q] == '.' && src[q + 1u] >= '0' && src[q + 1u] <= '9') {
+    // Fractional part: `.` followed by ASCII digit (never consumes `0..10`, `5.abs()`, or nested tuple index `a.1.0`)
+    bool after_single_dot = (p > 0u && src[p - 1u] == '.') && !(p >= 2u && src[p - 2u] == '.');
+    if (!after_single_dot && q + 1u < src_len && src[q] == '.' && src[q + 1u] >= '0' && src[q + 1u] <= '9') {
         is_float = true;
         q++;
         while (q < src_len) {

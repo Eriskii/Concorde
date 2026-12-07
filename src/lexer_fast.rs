@@ -461,7 +461,8 @@ fn scan_num_end_cpu(src: &[u8], p: usize) -> usize {
     while q < n && (is_digit(src[q]) || src[q] == b'_') {
         q += 1;
     }
-    if q + 1 < n && src[q] == b'.' && is_digit(src[q + 1]) {
+    let after_single_dot = p > 0 && src[p - 1] == b'.' && !(p >= 2 && src[p - 2] == b'.');
+    if !after_single_dot && q + 1 < n && src[q] == b'.' && is_digit(src[q + 1]) {
         q += 2;
         while q < n && (is_digit(src[q]) || src[q] == b'_') {
             q += 1;
@@ -566,7 +567,8 @@ fn scan_and_parse_num_cpu(src: &[u8], p: usize) -> (usize, u32, u64) {
     }
 
     let mut is_float = false;
-    if q + 1 < n && src[q] == b'.' && is_digit(src[q + 1]) {
+    let after_single_dot = p > 0 && src[p - 1] == b'.' && !(p >= 2 && src[p - 2] == b'.');
+    if !after_single_dot && q + 1 < n && src[q] == b'.' && is_digit(src[q + 1]) {
         is_float = true;
         q += 1;
         while q < n {
@@ -1973,5 +1975,19 @@ mod tests {
         assert_eq!((non_floats[10].3 as u64) | ((non_floats[10].4 as u64) << 32), 1.0f64.to_bits());
         assert_eq!(non_floats[11].0, TOK_FLOAT);
         assert_eq!((non_floats[11].3 as u64) | ((non_floats[11].4 as u64) << 32), 0.0f64.to_bits());
+
+        // Verify nested tuple indexing `seg.1.0` does NOT get swallowed as float `1.0`, while `..1.0` stays float!
+        let nested = cpu_reference_lex(b"seg.1.0 ..1.0");
+        assert_eq!(nested.len(), 7, "unexpected tokens for 'seg.1.0 ..1.0': {:?}", nested);
+        assert_eq!(nested[0].0, TOK_IDENT);
+        assert_eq!(nested[1].0, TOK_DOT);
+        assert_eq!(nested[2].0, TOK_INT);
+        assert_eq!(nested[2].3, 1);
+        assert_eq!(nested[3].0, TOK_DOT);
+        assert_eq!(nested[4].0, TOK_INT);
+        assert_eq!(nested[4].3, 0);
+        assert_eq!(nested[5].0, TOK_DOT_DOT);
+        assert_eq!(nested[6].0, TOK_FLOAT);
+        assert_eq!((nested[6].3 as u64) | ((nested[6].4 as u64) << 32), 1.0f64.to_bits());
     }
 }

@@ -1078,6 +1078,35 @@ fn gauntlet_12_prng_siphash() {
 }
 
 #[test]
+fn gauntlet_13_state_machine_and_iters() {
+    verify_example_against_rustc("examples/state_machine_and_iters.rs", "state_machine_and_iters");
+}
+
+#[test]
+fn guarded_match_requires_fallback_exhaustiveness() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_guarded_match.rs");
+    fs::write(
+        &bad,
+        r#"
+enum Flag { A = 100, B = 200 }
+fn f(x: Flag) -> i64 {
+    match x {
+        Flag::A if true => 1,
+        Flag::B => 2,
+    }
+}
+fn main() { println!("{}", f(Flag::A)); }
+"#,
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, false);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "guarded match arm must NOT satisfy exhaustiveness");
+}
+
+#[test]
 #[ignore]
 fn bench_native_runtime_vs_rustc() {
     use std::time::Instant;

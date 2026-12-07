@@ -1,0 +1,183 @@
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint LEX_CHUNK_SIZE = 256;
+constant uint SCAN_TG_SIZE = 256;
+constant uint SCAN_U32_BLOCK_ITEMS = 1024;
+
+// --- Token Kinds ---
+constant uint TOK_EOF        = 0;
+constant uint TOK_IDENT      = 1;
+constant uint TOK_INT        = 2;
+constant uint TOK_STRING     = 3;
+
+constant uint TOK_KW_FN       = 10;
+constant uint TOK_KW_LET      = 11;
+constant uint TOK_KW_MUT      = 12;
+constant uint TOK_KW_IF       = 13;
+constant uint TOK_KW_ELSE     = 14;
+constant uint TOK_KW_WHILE    = 15;
+constant uint TOK_KW_LOOP     = 16;
+constant uint TOK_KW_BREAK    = 17;
+constant uint TOK_KW_CONTINUE = 18;
+constant uint TOK_KW_RETURN   = 19;
+constant uint TOK_KW_TRUE     = 20;
+constant uint TOK_KW_FALSE    = 21;
+constant uint TOK_KW_PUB      = 22;
+
+constant uint TOK_LPAREN   = 30;
+constant uint TOK_RPAREN   = 31;
+constant uint TOK_LBRACE   = 32;
+constant uint TOK_RBRACE   = 33;
+constant uint TOK_LBRACKET = 34;
+constant uint TOK_RBRACKET = 35;
+constant uint TOK_COMMA    = 36;
+constant uint TOK_SEMI     = 37;
+constant uint TOK_COLON    = 38;
+constant uint TOK_ARROW    = 39;
+
+constant uint TOK_PLUS    = 40;
+constant uint TOK_MINUS   = 41;
+constant uint TOK_STAR    = 42;
+constant uint TOK_SLASH   = 43;
+constant uint TOK_PERCENT = 44;
+constant uint TOK_AMP     = 45;
+constant uint TOK_PIPE    = 46;
+constant uint TOK_CARET   = 47;
+constant uint TOK_BANG    = 48;
+constant uint TOK_SHL     = 49;
+constant uint TOK_SHR     = 50;
+
+constant uint TOK_EQ_EQ     = 51;
+constant uint TOK_BANG_EQ   = 52;
+constant uint TOK_LT        = 53;
+constant uint TOK_LE        = 54;
+constant uint TOK_GT        = 55;
+constant uint TOK_GE        = 56;
+constant uint TOK_AMP_AMP   = 57;
+constant uint TOK_PIPE_PIPE = 58;
+
+constant uint TOK_EQ         = 60;
+constant uint TOK_PLUS_EQ    = 61;
+constant uint TOK_MINUS_EQ   = 62;
+constant uint TOK_STAR_EQ    = 63;
+constant uint TOK_SLASH_EQ   = 64;
+constant uint TOK_PERCENT_EQ = 65;
+constant uint TOK_AMP_EQ     = 66;
+constant uint TOK_PIPE_EQ    = 67;
+constant uint TOK_CARET_EQ   = 68;
+constant uint TOK_SHL_EQ     = 69;
+constant uint TOK_SHR_EQ     = 70;
+
+constant uint TOK_UNKNOWN = 255;
+
+// --- Bytecode Opcodes ---
+constant uint OP_NOP       = 0;
+constant uint OP_LOAD_IMM  = 1;
+constant uint OP_LOAD_HI32 = 2;
+constant uint OP_MOV       = 3;
+constant uint OP_ADD       = 4;
+constant uint OP_SUB       = 5;
+constant uint OP_MUL       = 6;
+constant uint OP_DIV       = 7;
+constant uint OP_MOD       = 8;
+constant uint OP_BIT_AND   = 9;
+constant uint OP_BIT_OR    = 10;
+constant uint OP_BIT_XOR   = 11;
+constant uint OP_SHL       = 12;
+constant uint OP_SHR       = 13;
+constant uint OP_NEG       = 14;
+constant uint OP_NOT       = 15;
+constant uint OP_EQ        = 16;
+constant uint OP_NE        = 17;
+constant uint OP_LT        = 18;
+constant uint OP_LE        = 19;
+constant uint OP_GT        = 20;
+constant uint OP_GE        = 21;
+constant uint OP_JMP       = 22;
+constant uint OP_JZ        = 23;
+constant uint OP_JNZ       = 24;
+constant uint OP_CALL      = 25;
+constant uint OP_RET       = 26;
+constant uint OP_RET_VOID  = 27;
+constant uint OP_BOOL_NORM = 28;
+
+// --- Error Codes ---
+constant uint ERR_NONE               = 0;
+constant uint ERR_SYNTAX             = 1;
+constant uint ERR_UNKNOWN_VAR        = 2;
+constant uint ERR_UNKNOWN_FN         = 3;
+constant uint ERR_ARITY_MISMATCH     = 4;
+constant uint ERR_STACK_OVERFLOW     = 5;
+constant uint ERR_REG_OVERFLOW       = 6;
+constant uint ERR_CODE_OVERFLOW      = 7;
+constant uint ERR_BREAK_OUTSIDE_LOOP = 8;
+constant uint ERR_IMMUTABLE_ASSIGN   = 9;
+
+// --- 16-State Lexer DFA (packed as 16 x 4-bit nibbles in one ulong) ---
+constant uint ST_NORM       = 0;
+constant uint ST_NORM_SLASH = 1;
+constant uint ST_LINE_CMT   = 2;
+constant uint ST_STR        = 3;
+constant uint ST_STR_ESC    = 4;
+constant uint ST_B1         = 5;
+constant uint ST_B1_SLASH   = 6;
+constant uint ST_B1_STAR    = 7;
+constant uint ST_B2         = 8;
+constant uint ST_B2_SLASH   = 9;
+constant uint ST_B2_STAR    = 10;
+constant uint ST_B3         = 11;
+constant uint ST_B3_SLASH   = 12;
+constant uint ST_B3_STAR    = 13;
+
+// Identity map: state s -> state s (nibble s holds value s)
+constant ulong DFA_IDENTITY = 0xFEDCBA9876543210UL;
+
+inline ulong compose_dfa16(ulong first, ulong second) {
+    ulong out = 0UL;
+    for (uint s = 0; s < 16; s++) {
+        uint mid = uint((first >> (s * 4)) & 0xFUL);
+        uint fin = uint((second >> (mid * 4)) & 0xFUL);
+        out |= (ulong(fin) << (s * 4));
+    }
+    return out;
+}
+
+struct Token {
+    uint kind;
+    uint offset;
+    uint len;
+    uint data;
+};
+
+struct FnHeader {
+    uint start_tok;
+    uint end_tok;
+    uint body_tok;
+    uint name_tok;
+    uint name_hash;
+    uint param_count;
+    uint scratch_offset;
+    uint scratch_cap;
+};
+
+struct SymEntry {
+    uint hash;
+    uint fn_id;
+};
+
+struct FnCompileResult {
+    uint code_len;
+    uint max_regs;
+    uint error_code;
+    uint error_tok;
+};
+
+inline ulong encode_insn(uint op, uint a, uint b, uint c, int imm32) {
+    ulong lo = ulong(op & 0xFFu)
+             | (ulong(a & 0xFFu) << 8)
+             | (ulong(b & 0xFFu) << 16)
+             | (ulong(c & 0xFFu) << 24);
+    ulong hi = ulong(as_type<uint>(imm32)) << 32;
+    return lo | hi;
+}

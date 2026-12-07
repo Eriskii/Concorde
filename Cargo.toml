@@ -7,6 +7,25 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/Eriskii/ErisRustCompiler"
 publish = false
 
+[dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSObject", "NSString", "NSError", "NSRange"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
+
 [profile.release]
 lto = true
 codegen-units = 1

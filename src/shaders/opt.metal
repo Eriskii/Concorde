@@ -113,28 +113,43 @@ inline uint opt_find_fn_by_pc(device const OptFnMeta* fn_metas, uint num_fns, ui
     return 0xFFFFFFFFu;
 }
 
-// Returns true iff callee `cid` is a small, single-exit, call-free, alloca-free leaf eligible for inlining.
-inline bool opt_is_inline_leaf(
+// Returns expanded body length (`clen + early_OP_RET_count`, > 0) if call to `cid` at `call_pc`
+// inside `fid` is eligible for inlining (multi-return leaf OR 1-level binary-recursion self-peel).
+inline uint opt_inline_callee_body_len(
     device const ulong*     in_code,
     device const OptFnMeta* fn_metas,
-    uint                    cid
+    uint                    fid,
+    uint                    cid,
+    uint                    call_pc,
+    uint                    caller_len,
+    bool                    peeled_self
 ) {
     OptFnMeta cm = fn_metas[cid];
-    if (cm.old_len == 0u || cm.old_len > OPT_MAX_INLINE_CALLEE) return false;
-    if (cm.param_count > 8u || cm.old_max_regs > 48u) return false;
+    uint clen = cm.old_len;
+    if (cid == fid || clen == 0u || clen > OPT_MAX_INLINE_CALLEE || cm.param_count > 8u || cm.old_max_regs > 48u) {
+        return 0u;
+    }
     uint cbase = cm.old_pc;
-    for (uint i = 0u; i < cm.old_len; i++) {
-        uint op = opt_op(in_code[cbase + i]);
+    uint early_rets = 0u;
+    for (uint i = 0u; i < clen; i++) {
+        ulong cw = in_code[cbase + i];
+        uint op = opt_op(cw);
         if (op == OP_CALL || op == OP_EXTERN_CALL || op == OP_ALLOCA || op == OP_RODATA_ADDR) {
-            return false;
+            return 0u;
         }
-        if (i + 1u < cm.old_len) {
-            if (op == OP_RET || op == OP_RET_VOID) return false;
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+            int t = int(i) + opt_imm(cw);
+            if (t < 0 || uint(t) > clen) {
+                return 0u;
+            }
+        }
+        if (i + 1u < clen) {
+            if (op == OP_RET) early_rets++;
         } else {
-            if (op != OP_RET && op != OP_RET_VOID) return false;
+            if (op != OP_RET && op != OP_RET_VOID) return 0u;
         }
     }
-    return true;
+    return clen + early_rets;
 }
 
 // Compute strict upper bound of all virtual registers referenced in `in_code[base .. base + len]`.
@@ -189,33 +204,83 @@ inline uint opt_scan_max_reg_plus1(device const ulong* code, uint base, uint len
     return m;
 }
 
-// Offset every virtual register operand in `w` by `+reg_off` (used when splicing a callee inline).
-inline ulong opt_offset_insn_regs(ulong w, uint reg_off) {
+inline uint opt_insn_def(ulong word);
+
+// Bitmask of callee parameters `k < min(argc, 32)` that are never written in `in_code[cbase .. cbase+clen]`
+// and not part of any contiguous multi-arg call window (`cc >= 2`).
+inline uint opt_callee_ro_param_mask(device const ulong* in_code, uint cbase, uint clen, uint argc) {
+    if (argc == 0u) return 0u;
+    uint mask = (argc >= 32u) ? 0xFFFFFFFFu : ((1u << argc) - 1u);
+    for (uint ci = 0u; ci < clen; ci++) {
+        ulong cw = in_code[cbase + ci];
+        uint cop = opt_op(cw);
+        uint def_r = opt_insn_def(cw);
+        if (def_r != 0xFFFFFFFFu) {
+            if (def_r < argc && def_r < 32u) {
+                mask &= ~(1u << def_r);
+            }
+        } else if (cop == OP_LOAD_HI32) {
+            uint ca = opt_a(cw);
+            if (ca < argc && ca < 32u) {
+                mask &= ~(1u << ca);
+            }
+        }
+        if ((cop == OP_CALL || cop == OP_EXTERN_CALL) && opt_c(cw) >= 2u && opt_b(cw) < argc) {
+            return 0u;
+        }
+    }
+    return mask;
+}
+
+inline uint opt_inline_copy_count(uint argc, uint ro_mask) {
+    uint cnt = 0u;
+    for (uint k = 0u; k < argc; k++) {
+        if (k >= 32u || (ro_mask & (1u << k)) == 0u) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+inline uint opt_inline_map_reg(uint r, uint reg_off, uint arg_base, uint argc, uint ro_mask) {
+    if (r < argc && r < 32u && (ro_mask & (1u << r)) != 0u) {
+        return (arg_base + r) & 0xFFu;
+    }
+    return (r + reg_off) & 0xFFu;
+}
+
+// Offset/remap virtual register operands in `w` when splicing a callee inline (substituting RO params directly).
+inline ulong opt_offset_insn_regs(ulong w, uint reg_off, uint arg_base, uint argc, uint ro_mask) {
     uint op = opt_op(w);
     uint a  = opt_a(w);
     uint b  = opt_b(w);
     uint c  = opt_c(w);
     int imm = opt_imm(w);
+    uint ma = opt_inline_map_reg(a, reg_off, arg_base, argc, ro_mask);
+    uint mb = opt_inline_map_reg(b, reg_off, arg_base, argc, ro_mask);
+    uint mc = opt_inline_map_reg(c, reg_off, arg_base, argc, ro_mask);
     switch (op) {
         case OP_NOP: case OP_JMP: case OP_RET_VOID: case OP_TRAP:
             return w;
         case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ:
         case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR:
-            return encode_insn(op, a + reg_off, b, c, imm);
+            return encode_insn(op, ma, b, c, imm);
         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
         case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
         case OP_FNEG: case OP_FSQRT: case OP_FABS:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-            return encode_insn(op, a + reg_off, b + reg_off, c, imm);
+            return encode_insn(op, ma, mb, c, imm);
         case OP_BOUNDS_CHK:
-            return encode_insn(op, a + reg_off, (c == 0u) ? (b + reg_off) : b, c, imm);
+            return encode_insn(op, ma, (c == 0u) ? mb : b, c, imm);
         case OP_CMP_JZ:
-            return encode_insn(op, a + reg_off, ((c & CMP_FLAG_IMM8) == 0u) ? (b + reg_off) : b, c, imm);
+            return encode_insn(op, ma, ((c & CMP_FLAG_IMM8) == 0u) ? mb : b, c, imm);
         case OP_STORE_IDX8:
-            return encode_insn(op, a + reg_off, b + reg_off, (imm == 0) ? (c + reg_off) : c, imm);
+            return encode_insn(op, ma, mb, (imm == 0) ? mc : c, imm);
+        case OP_CALL: case OP_EXTERN_CALL:
+            return encode_insn(op, ma, (c > 0u) ? mb : b, c, imm);
         default:
-            return encode_insn(op, a + reg_off, b + reg_off, c + reg_off, imm);
+            return encode_insn(op, ma, mb, mc, imm);
     }
 }
 
@@ -274,6 +339,7 @@ kernel void opt_measure_inline(
 
     uint caller_base_reg = opt_scan_max_reg_plus1(in_code, fn.old_pc, n, max(fn.param_count, fn.old_max_regs));
     uint out_len = 0u;
+    bool peeled_self = false;
     for (uint pc = 0u; pc < n; pc++) {
         ulong w = in_code[fn.old_pc + pc];
         uint op = opt_op(w);
@@ -281,17 +347,22 @@ kernel void opt_measure_inline(
         if (op == OP_CALL) {
             uint target_pc = as_type<uint>(opt_imm(w));
             uint cid = opt_find_fn_by_pc(fn_metas, num_fns, target_pc);
-            if (cid != 0xFFFFFFFFu && cid != fid && opt_is_inline_leaf(in_code, fn_metas, cid)) {
-                OptFnMeta cm = fn_metas[cid];
-                uint argc = opt_c(w);
-                uint callee_regs = opt_scan_max_reg_plus1(in_code, cm.old_pc, cm.old_len, max(cm.param_count, cm.old_max_regs));
-                uint site_len = argc + cm.old_len; // argc MOVs + (old_len - 1) body + 1 (MOV or NOP)
-                uint rem_orig = n - pc - 1u;
-                if (argc == cm.param_count &&
-                    caller_base_reg + callee_regs <= 240u &&
-                    out_len + site_len + rem_orig <= OPT_MAX_INLINE_FN_INSNS) {
-                    out_len += site_len;
-                    did_inline = true;
+            if (cid != 0xFFFFFFFFu) {
+                uint body_len = opt_inline_callee_body_len(in_code, fn_metas, fid, cid, pc, n, peeled_self);
+                if (body_len > 0u) {
+                    OptFnMeta cm = fn_metas[cid];
+                    uint argc = opt_c(w);
+                    uint callee_regs = opt_scan_max_reg_plus1(in_code, cm.old_pc, cm.old_len, max(cm.param_count, cm.old_max_regs));
+                    uint ro_mask = opt_callee_ro_param_mask(in_code, cm.old_pc, cm.old_len, argc);
+                    uint site_len = opt_inline_copy_count(argc, ro_mask) + body_len;
+                    uint rem_orig = n - pc - 1u;
+                    if (argc == cm.param_count &&
+                        caller_base_reg + callee_regs <= 240u &&
+                        out_len + site_len + rem_orig <= OPT_MAX_INLINE_FN_INSNS) {
+                        out_len += site_len;
+                        did_inline = true;
+                        if (cid == fid) peeled_self = true;
+                    }
                 }
             }
         }
@@ -346,26 +417,32 @@ kernel void opt_expand_inline(
     ushort old_to_exp[OPT_MAX_FN_INSNS];
     uint cur = 0u;
     uint out_max_regs = caller_base_reg;
+    bool peeled_self = false;
     for (uint pc = 0u; pc < n; pc++) {
         old_to_exp[pc] = ushort(cur);
         ulong w = in_code[fn.old_pc + pc];
         bool did_inline = false;
         if (opt_op(w) == OP_CALL) {
             uint cid = opt_find_fn_by_pc(fn_metas, num_fns, as_type<uint>(opt_imm(w)));
-            if (cid != 0xFFFFFFFFu && cid != fid && opt_is_inline_leaf(in_code, fn_metas, cid)) {
-                OptFnMeta cm = fn_metas[cid];
-                uint argc = opt_c(w);
-                uint callee_regs = opt_scan_max_reg_plus1(in_code, cm.old_pc, cm.old_len, max(cm.param_count, cm.old_max_regs));
-                uint site_len = argc + cm.old_len;
-                uint rem_orig = n - pc - 1u;
-                if (argc == cm.param_count &&
-                    caller_base_reg + callee_regs <= 240u &&
-                    cur + site_len + rem_orig <= OPT_MAX_INLINE_FN_INSNS) {
-                    cur += site_len;
-                    if (caller_base_reg + callee_regs > out_max_regs) {
-                        out_max_regs = caller_base_reg + callee_regs;
+            if (cid != 0xFFFFFFFFu) {
+                uint body_len = opt_inline_callee_body_len(in_code, fn_metas, fid, cid, pc, n, peeled_self);
+                if (body_len > 0u) {
+                    OptFnMeta cm = fn_metas[cid];
+                    uint argc = opt_c(w);
+                    uint callee_regs = opt_scan_max_reg_plus1(in_code, cm.old_pc, cm.old_len, max(cm.param_count, cm.old_max_regs));
+                    uint ro_mask = opt_callee_ro_param_mask(in_code, cm.old_pc, cm.old_len, argc);
+                    uint site_len = opt_inline_copy_count(argc, ro_mask) + body_len;
+                    uint rem_orig = n - pc - 1u;
+                    if (argc == cm.param_count &&
+                        caller_base_reg + callee_regs <= 240u &&
+                        cur + site_len + rem_orig <= OPT_MAX_INLINE_FN_INSNS) {
+                        cur += site_len;
+                        if (caller_base_reg + callee_regs > out_max_regs) {
+                            out_max_regs = caller_base_reg + callee_regs;
+                        }
+                        did_inline = true;
+                        if (cid == fid) peeled_self = true;
                     }
-                    did_inline = true;
                 }
             }
         }
@@ -374,37 +451,80 @@ kernel void opt_expand_inline(
 
     // Pass 2: Emit expanded instructions with remapped branch offsets & CALL targets.
     cur = 0u;
+    peeled_self = false;
+    ushort callee_map[OPT_MAX_INLINE_CALLEE];
     for (uint pc = 0u; pc < n; pc++) {
         ulong w = in_code[fn.old_pc + pc];
         uint op = opt_op(w);
         bool did_inline = false;
         if (op == OP_CALL) {
             uint cid = opt_find_fn_by_pc(fn_metas, num_fns, as_type<uint>(opt_imm(w)));
-            if (cid != 0xFFFFFFFFu && cid != fid && opt_is_inline_leaf(in_code, fn_metas, cid)) {
-                OptFnMeta cm = fn_metas[cid];
-                uint argc = opt_c(w);
-                uint callee_regs = opt_scan_max_reg_plus1(in_code, cm.old_pc, cm.old_len, max(cm.param_count, cm.old_max_regs));
-                uint site_len = argc + cm.old_len;
-                uint rem_orig = n - pc - 1u;
-                if (argc == cm.param_count &&
-                    caller_base_reg + callee_regs <= 240u &&
-                    cur + site_len + rem_orig <= OPT_MAX_INLINE_FN_INSNS) {
-                    uint call_dst = opt_a(w);
-                    uint arg_base = opt_b(w);
-                    uint reg_off  = caller_base_reg;
-                    for (uint k = 0u; k < argc; k++) {
-                        exp_code[out_base + cur++] = encode_insn(OP_MOV, reg_off + k, arg_base + k, 0u, 0);
+            if (cid != 0xFFFFFFFFu) {
+                uint body_len = opt_inline_callee_body_len(in_code, fn_metas, fid, cid, pc, n, peeled_self);
+                if (body_len > 0u) {
+                    OptFnMeta cm = fn_metas[cid];
+                    uint argc = opt_c(w);
+                    uint callee_regs = opt_scan_max_reg_plus1(in_code, cm.old_pc, cm.old_len, max(cm.param_count, cm.old_max_regs));
+                    uint ro_mask = opt_callee_ro_param_mask(in_code, cm.old_pc, cm.old_len, argc);
+                    uint site_len = opt_inline_copy_count(argc, ro_mask) + body_len;
+                    uint rem_orig = n - pc - 1u;
+                    if (argc == cm.param_count &&
+                        caller_base_reg + callee_regs <= 240u &&
+                        cur + site_len + rem_orig <= OPT_MAX_INLINE_FN_INSNS) {
+                        uint call_dst = opt_a(w);
+                        uint arg_base = opt_b(w);
+                        uint reg_off  = caller_base_reg;
+                        uint clen     = cm.old_len;
+                        uint cbase    = cm.old_pc;
+                        uint cm_pos   = 0u;
+                        for (uint ci = 0u; ci < clen; ci++) {
+                            callee_map[ci] = ushort(cm_pos);
+                            uint cop = opt_op(in_code[cbase + ci]);
+                            cm_pos += (ci + 1u < clen && cop == OP_RET) ? 2u : 1u;
+                        }
+                        uint inline_end = cur + site_len;
+                        for (uint k = 0u; k < argc; k++) {
+                            if (k >= 32u || (ro_mask & (1u << k)) == 0u) {
+                                exp_code[out_base + cur++] = encode_insn(OP_MOV, reg_off + k, arg_base + k, 0u, 0);
+                            }
+                        }
+                        uint body_start = cur;
+                        for (uint ci = 0u; ci + 1u < clen; ci++) {
+                            ulong cw = in_code[cbase + ci];
+                            uint cop = opt_op(cw);
+                            if (cop == OP_RET) {
+                                uint ma = opt_inline_map_reg(opt_a(cw), reg_off, arg_base, argc, ro_mask);
+                                exp_code[out_base + cur++] = encode_insn(OP_MOV, call_dst, ma, 0u, 0);
+                                exp_code[out_base + cur] = encode_insn(OP_JMP, 0u, 0u, 0u, int(inline_end) - int(cur));
+                                cur++;
+                            } else if (cop == OP_RET_VOID) {
+                                exp_code[out_base + cur] = encode_insn(OP_JMP, 0u, 0u, 0u, int(inline_end) - int(cur));
+                                cur++;
+                            } else {
+                                ulong ow = opt_offset_insn_regs(cw, reg_off, arg_base, argc, ro_mask);
+                                if (cop == OP_JMP || cop == OP_JZ || cop == OP_JNZ || cop == OP_CMP_JZ) {
+                                    int ot = int(ci) + opt_imm(cw);
+                                    uint nt = inline_end;
+                                    if (ot >= 0 && uint(ot) < clen) {
+                                        nt = body_start + uint(callee_map[uint(ot)]);
+                                    }
+                                    ow = encode_insn(opt_op(ow), opt_a(ow), opt_b(ow), opt_c(ow), int(nt) - int(cur));
+                                } else if (cop == OP_CALL) {
+                                    ow = (ow & 0xFFFFFFFFUL) | (ulong(exp_pcs[cid]) << 32);
+                                }
+                                exp_code[out_base + cur++] = ow;
+                            }
+                        }
+                        ulong last_w = in_code[cbase + clen - 1u];
+                        if (opt_op(last_w) == OP_RET) {
+                            uint ma = opt_inline_map_reg(opt_a(last_w), reg_off, arg_base, argc, ro_mask);
+                            exp_code[out_base + cur++] = encode_insn(OP_MOV, call_dst, ma, 0u, 0);
+                        } else {
+                            exp_code[out_base + cur++] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        }
+                        did_inline = true;
+                        if (cid == fid) peeled_self = true;
                     }
-                    for (uint ci = 0u; ci + 1u < cm.old_len; ci++) {
-                        exp_code[out_base + cur++] = opt_offset_insn_regs(in_code[cm.old_pc + ci], reg_off);
-                    }
-                    ulong last_w = in_code[cm.old_pc + cm.old_len - 1u];
-                    if (opt_op(last_w) == OP_RET) {
-                        exp_code[out_base + cur++] = encode_insn(OP_MOV, call_dst, opt_a(last_w) + reg_off, 0u, 0);
-                    } else {
-                        exp_code[out_base + cur++] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
-                    }
-                    did_inline = true;
                 }
             }
         }
@@ -625,69 +745,83 @@ inline bool opt_is_pure_def(uint op) {
     }
 }
 
-// Straight-line bounded forward liveness helper (zero branches followed, zero recursion).
-inline bool opt_is_dead_straight(
-    device const ulong* code,
-    uint                base,
-    uint                n,
-    thread const uint*  leader_bits,
-    uint                start_pc,
-    uint                reg
-) {
-    uint limit = min(n, start_pc + 32u);
-    for (uint q = start_pc; q < limit; q++) {
-        if (q > start_pc && opt_is_bit(leader_bits, q)) {
-            return false;
-        }
-        ulong w = code[base + q];
-        uint op = opt_op(w);
-        if (op == OP_NOP) continue;
-        if (opt_insn_reads(w, reg)) return false;
-        if (op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) return true;
-        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) return false;
-        if (opt_insn_def(w) == reg) return true;
-    }
-    return (limit >= n);
-}
-
-// Bounded liveness check (follows 1-level unconditional forward/backward JMP and forward branches).
+// Bounded CFG worklist liveness check (follows arbitrary forward/cyclic paths, zero recursion, AGX-safe).
 __attribute__((noinline))
 static bool opt_is_dead_from(
     device const ulong* code,
     uint                base,
     uint                n,
-    thread const uint*  leader_bits,
+    thread const uint*,
     uint                start_pc,
     uint                reg
 ) {
-    uint limit = min(n, start_pc + 128u);
-    for (uint q = start_pc; q < limit; q++) {
-        if (q > start_pc && opt_is_bit(leader_bits, q)) {
-            return false;
-        }
-        ulong w = code[base + q];
-        uint op = opt_op(w);
-        if (op == OP_NOP) continue;
-        if (opt_insn_reads(w, reg)) return false;
-        if (op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) return true;
-        if (op == OP_JMP) {
-            int t = int(q) + opt_imm(w);
-            if (t >= 0 && uint(t) < n) {
-                return opt_is_dead_straight(code, base, n, leader_bits, uint(t), reg);
+    if (start_pc >= n) return true;
+    ushort stack[24];
+    ushort seen[24];
+    uint sp = 1u;
+    uint seen_cnt = 1u;
+    stack[0] = ushort(start_pc);
+    seen[0]  = ushort(start_pc);
+    uint steps = 0u;
+    while (sp > 0u) {
+        sp -= 1u;
+        uint q = uint(stack[sp]);
+        while (q < n) {
+            steps += 1u;
+            if (steps > 384u) return false;
+            ulong w = code[base + q];
+            uint op = opt_op(w);
+            if (op == OP_NOP) {
+                q += 1u;
+                continue;
             }
-            return false;
-        }
-        if (op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
-            int t = int(q) + opt_imm(w);
-            if (t > int(q) && uint(t) < n && q + 1u < n) {
-                return opt_is_dead_straight(code, base, n, leader_bits, q + 1u, reg)
-                    && opt_is_dead_straight(code, base, n, leader_bits, uint(t), reg);
+            if (opt_insn_reads(w, reg)) return false;
+            if (op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) break;
+            if (op == OP_JMP) {
+                int t = int(q) + opt_imm(w);
+                if (t >= 0 && uint(t) < n) {
+                    ushort tu = ushort(t);
+                    bool dup = false;
+                    for (uint i = 0u; i < seen_cnt; i++) {
+                        if (seen[i] == tu) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) break;
+                    if (seen_cnt >= 24u) return false;
+                    seen[seen_cnt++] = tu;
+                    q = uint(tu);
+                    continue;
+                }
+                return false;
             }
-            return false;
+            if (op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                int t = int(q) + opt_imm(w);
+                if (t >= 0 && uint(t) < n && q + 1u < n) {
+                    ushort tu = ushort(t);
+                    bool dup = false;
+                    for (uint i = 0u; i < seen_cnt; i++) {
+                        if (seen[i] == tu) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        if (seen_cnt >= 24u || sp >= 24u) return false;
+                        seen[seen_cnt++] = tu;
+                        stack[sp++] = tu;
+                    }
+                    q += 1u;
+                    continue;
+                }
+                return false;
+            }
+            if (opt_insn_def(w) == reg) break;
+            q += 1u;
         }
-        if (opt_insn_def(w) == reg) return true;
     }
-    return (limit >= n);
+    return true;
 }
 
 inline uint opt_cmp_op_to_cond(uint op) {
@@ -713,6 +847,34 @@ inline uint opt_swap_cmp_cond(uint cond) {
     return cond;
 }
 
+inline bool opt_try_cmp_jz_imm(uint cond, long cv, thread uint& out_b, thread uint& out_c) {
+    if (cv >= 0L && cv <= 255L) {
+        out_b = uint(cv);
+        out_c = cond | CMP_FLAG_IMM8;
+        return true;
+    }
+    if (cv == 256L) {
+        uint cc = cond & 7u;
+        uint flags = cond & ~7u;
+        if (cc == CMP_COND_LT) {
+            out_b = 255u;
+            out_c = flags | CMP_COND_LE | CMP_FLAG_IMM8;
+            return true;
+        }
+        if (cc == CMP_COND_GE) {
+            out_b = 255u;
+            out_c = flags | CMP_COND_GT | CMP_FLAG_IMM8;
+            return true;
+        }
+    }
+    if ((cv & 0xFFFL) == 0L && cv >= 4096L && (cv >> 12) <= 255L) {
+        out_b = uint(cv >> 12);
+        out_c = cond | CMP_FLAG_IMM8 | CMP_FLAG_IMM_SH12;
+        return true;
+    }
+    return false;
+}
+
 inline uint opt_fcmp_op_to_cond(uint op) {
     if (op == OP_FEQ) return CMP_COND_EQ;
     if (op == OP_FNE) return CMP_COND_NE;
@@ -733,12 +895,14 @@ struct OptMemState {
     uint   ld_valid;
     uint   ld_next;
     uchar  ld_base[OPT_LD_SLOTS];
+    uchar  ld_idx[OPT_LD_SLOTS];
     int    ld_off[OPT_LD_SLOTS];
     uchar  ld_reg[OPT_LD_SLOTS];
     uchar  ld_is8[OPT_LD_SLOTS];
     uint   chk_valid;
     uint   chk_next;
     uchar  chk_idx[OPT_CHK_SLOTS];
+    int    chk_idx_off[OPT_CHK_SLOTS];
     uchar  chk_len_reg[OPT_CHK_SLOTS];
     int    chk_len_imm[OPT_CHK_SLOTS];
     uchar  chk_is_const[OPT_CHK_SLOTS];
@@ -763,12 +927,32 @@ inline void opt_mem_clear_all(thread OptMemState& m) {
     m.chk_next  = 0u;
 }
 
+inline void opt_mem_resolve_sym_idx(
+    thread const OptMemState& m,
+    thread const ushort*      last_mod_pc,
+    uint                      r,
+    thread uint&              out_idx,
+    thread int&               out_off
+) {
+    if (r < OPT_TRACK_REGS && opt_is_bit(m.add_imm_bits, r) &&
+        uint(m.add_imm_src[r]) < OPT_TRACK_REGS &&
+        last_mod_pc[uint(m.add_imm_src[r])] == m.add_imm_src_mod[r]) {
+        out_idx = uint(m.add_imm_src[r]);
+        out_off = m.add_imm_off[r];
+    } else {
+        out_idx = r;
+        out_off = 0;
+    }
+}
+
 inline void opt_mem_invalidate_reg(thread OptMemState& m, uint reg) {
     if (reg < OPT_TRACK_REGS) {
         opt_clr_bit(m.add_imm_bits, reg);
     }
     for (uint s = 0u; s < OPT_LD_SLOTS; s++) {
-        if ((m.ld_valid & (1u << s)) != 0u && (uint(m.ld_base[s]) == reg || uint(m.ld_reg[s]) == reg)) {
+        if ((m.ld_valid & (1u << s)) != 0u &&
+            (uint(m.ld_base[s]) == reg || uint(m.ld_reg[s]) == reg ||
+             (m.ld_is8[s] >= 2 && uint(m.ld_idx[s]) == reg))) {
             m.ld_valid &= ~(1u << s);
         }
     }
@@ -780,17 +964,18 @@ inline void opt_mem_invalidate_reg(thread OptMemState& m, uint reg) {
     }
 }
 
-inline uint opt_mem_lookup_load(thread const OptMemState& m, uint base, int off, uchar is8) {
+inline uint opt_mem_lookup_load(thread const OptMemState& m, uint base, uint idx, int off, uchar is8) {
     for (uint s = 0u; s < OPT_LD_SLOTS; s++) {
         if ((m.ld_valid & (1u << s)) != 0u &&
-            uint(m.ld_base[s]) == base && m.ld_off[s] == off && m.ld_is8[s] == is8) {
+            uint(m.ld_base[s]) == base && uint(m.ld_idx[s]) == idx &&
+            m.ld_off[s] == off && m.ld_is8[s] == is8) {
             return uint(m.ld_reg[s]);
         }
     }
     return 0xFFFFFFFFu;
 }
 
-inline void opt_mem_record_load(thread OptMemState& m, uint base, int off, uint reg, uchar is8) {
+inline void opt_mem_record_load(thread OptMemState& m, uint base, uint idx, int off, uint reg, uchar is8) {
     uint slot = m.ld_next & 7u;
     for (uint s = 0u; s < OPT_LD_SLOTS; s++) {
         if ((m.ld_valid & (1u << s)) == 0u) {
@@ -799,6 +984,7 @@ inline void opt_mem_record_load(thread OptMemState& m, uint base, int off, uint 
         }
     }
     m.ld_base[slot] = uchar(base);
+    m.ld_idx[slot]  = uchar(idx);
     m.ld_off[slot]  = off;
     m.ld_reg[slot]  = uchar(reg);
     m.ld_is8[slot]  = is8;
@@ -806,9 +992,9 @@ inline void opt_mem_record_load(thread OptMemState& m, uint base, int off, uint 
     m.ld_next = (slot + 1u) & 7u;
 }
 
-inline bool opt_mem_has_chk(thread const OptMemState& m, uint idx, uint len_reg, int len_imm, uchar is_const) {
+inline bool opt_mem_has_chk(thread const OptMemState& m, uint idx, int idx_off, uint len_reg, int len_imm, uchar is_const) {
     for (uint s = 0u; s < OPT_CHK_SLOTS; s++) {
-        if ((m.chk_valid & (1u << s)) != 0u && uint(m.chk_idx[s]) == idx) {
+        if ((m.chk_valid & (1u << s)) != 0u && uint(m.chk_idx[s]) == idx && m.chk_idx_off[s] == idx_off) {
             if (is_const != 0) {
                 if (m.chk_is_const[s] != 0 && m.chk_len_imm[s] >= 0 && m.chk_len_imm[s] <= len_imm) {
                     return true;
@@ -821,8 +1007,8 @@ inline bool opt_mem_has_chk(thread const OptMemState& m, uint idx, uint len_reg,
     return false;
 }
 
-inline void opt_mem_record_chk(thread OptMemState& m, uint idx, uint len_reg, int len_imm, uchar is_const) {
-    if (opt_mem_has_chk(m, idx, len_reg, len_imm, is_const)) return;
+inline void opt_mem_record_chk(thread OptMemState& m, uint idx, int idx_off, uint len_reg, int len_imm, uchar is_const) {
+    if (opt_mem_has_chk(m, idx, idx_off, len_reg, len_imm, is_const)) return;
     uint slot = m.chk_next & 7u;
     for (uint s = 0u; s < OPT_CHK_SLOTS; s++) {
         if ((m.chk_valid & (1u << s)) == 0u) {
@@ -831,6 +1017,7 @@ inline void opt_mem_record_chk(thread OptMemState& m, uint idx, uint len_reg, in
         }
     }
     m.chk_idx[slot]      = uchar(idx);
+    m.chk_idx_off[slot]  = idx_off;
     m.chk_len_reg[slot]  = uchar(len_reg);
     m.chk_len_imm[slot]  = len_imm;
     m.chk_is_const[slot] = is_const;
@@ -1272,11 +1459,29 @@ kernel void opt_optimize_functions(
                             copy_src[a] = uchar(b);
                         }
                     }
-                } else if (a < OPT_TRACK_REGS && ai_src < OPT_TRACK_REGS && a != ai_src && opt_fits_i32(ai_off)) {
-                    opt_set_bit(mem.add_imm_bits, a);
-                    mem.add_imm_src[a] = uchar(ai_src);
-                    mem.add_imm_off[a] = int(ai_off);
-                    mem.add_imm_src_mod[a] = ai_mod;
+                } else {
+                    if (b_has_ai && ai_off >= -4095L && ai_off <= 4095L) {
+                        if (ai_off == 0L) {
+                            if (a == ai_src) {
+                                scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                            } else {
+                                scratch_code[base + pc] = encode_insn(OP_MOV, a, ai_src, 0u, 0);
+                                if (a < OPT_TRACK_REGS && ai_src < OPT_TRACK_REGS) {
+                                    opt_set_bit(copy_bits, a);
+                                    copy_src[a] = uchar(ai_src);
+                                }
+                            }
+                            continue;
+                        } else {
+                            scratch_code[base + pc] = encode_insn(OP_ADD_IMM, a, ai_src, 0u, int(ai_off));
+                        }
+                    }
+                    if (a < OPT_TRACK_REGS && ai_src < OPT_TRACK_REGS && a != ai_src && opt_fits_i32(ai_off)) {
+                        opt_set_bit(mem.add_imm_bits, a);
+                        mem.add_imm_src[a] = uchar(ai_src);
+                        mem.add_imm_off[a] = int(ai_off);
+                        mem.add_imm_src_mod[a] = ai_mod;
+                    }
                 }
                 continue;
             }
@@ -1683,7 +1888,7 @@ kernel void opt_optimize_functions(
                         scratch_code[base + pc] = encode_insn(OP_LOAD64, a, b, 0u, imm);
                     }
                 }
-                uint prev_r = opt_mem_lookup_load(mem, b, imm, 0);
+                uint prev_r = opt_mem_lookup_load(mem, b, 255u, imm, 0);
                 if (prev_r != 0xFFFFFFFFu) {
                     if (prev_r == a) {
                         scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
@@ -1709,7 +1914,7 @@ kernel void opt_optimize_functions(
                 }
                 opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
                 if (a != b) {
-                    opt_mem_record_load(mem, b, imm, a, 0);
+                    opt_mem_record_load(mem, b, 255u, imm, a, 0);
                 }
                 continue;
             }
@@ -1726,7 +1931,7 @@ kernel void opt_optimize_functions(
                     }
                 }
                 mem.ld_valid = 0u;
-                opt_mem_record_load(mem, a, imm, b, 0);
+                opt_mem_record_load(mem, a, 255u, imm, b, 0);
                 continue;
             }
 
@@ -1752,7 +1957,7 @@ kernel void opt_optimize_functions(
                             scratch_code[base + pc] = encode_insn(OP_LOAD8, a, b, 0u, imm);
                         }
                     }
-                    uint prev_r = opt_mem_lookup_load(mem, b, imm, 1);
+                    uint prev_r = opt_mem_lookup_load(mem, b, 255u, imm, 1);
                     if (prev_r != 0xFFFFFFFFu) {
                         if (prev_r == a) {
                             scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
@@ -1781,7 +1986,7 @@ kernel void opt_optimize_functions(
                 opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
                 if (a < OPT_TRACK_REGS) zero_hi[a] = 8;
                 if (!fused_idx8 && a != b) {
-                    opt_mem_record_load(mem, b, imm, a, 1);
+                    opt_mem_record_load(mem, b, 255u, imm, a, 1);
                 }
                 continue;
             }
@@ -1810,7 +2015,7 @@ kernel void opt_optimize_functions(
                 }
                 mem.ld_valid = 0u;
                 if (!fused_idx8 && b < OPT_TRACK_REGS && zero_hi[b] > 0 && zero_hi[b] <= 8) {
-                    opt_mem_record_load(mem, a, imm, b, 1);
+                    opt_mem_record_load(mem, a, 255u, imm, b, 1);
                 }
                 continue;
             }
@@ -1820,25 +2025,104 @@ kernel void opt_optimize_functions(
                 continue;
             }
 
-            if (op == OP_LOAD_IDX8) {
+            if (op == OP_LOAD_IDX64 || op == OP_LOAD_IDX8) {
+                uchar kind = (op == OP_LOAD_IDX64) ? 2 : 3;
+                uint sym_i = c;
+                int sym_off = 0;
+                opt_mem_resolve_sym_idx(mem, last_mod_pc, c, sym_i, sym_off);
+                uint prev_r = opt_mem_lookup_load(mem, b, sym_i, sym_off, kind);
+                if (prev_r != 0xFFFFFFFFu) {
+                    if (prev_r == a) {
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                    } else {
+                        bool p_const = (prev_r < OPT_TRACK_REGS) && opt_is_bit(const_bits, prev_r);
+                        long pv = p_const ? ((kind == 3) ? (const_val[prev_r] & 255L) : const_val[prev_r]) : 0L;
+                        uchar p_zh = (prev_r < OPT_TRACK_REGS) ? zero_hi[prev_r] : 0;
+                        scratch_code[base + pc] = encode_insn(OP_MOV, a, prev_r, 0u, 0);
+                        opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                        if (a < OPT_TRACK_REGS) {
+                            if (p_const) {
+                                opt_set_bit(const_bits, a);
+                                const_val[a] = pv;
+                                zero_hi[a] = opt_val_bit_width(pv);
+                            } else {
+                                if (prev_r < OPT_TRACK_REGS) {
+                                    opt_set_bit(copy_bits, a);
+                                    copy_src[a] = uchar(prev_r);
+                                }
+                                zero_hi[a] = (kind == 3) ? 8 : p_zh;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
-                if (a < OPT_TRACK_REGS) zero_hi[a] = 8;
+                if (kind == 3 && a < OPT_TRACK_REGS) zero_hi[a] = 8;
+                if (a != b && a != sym_i) {
+                    opt_mem_record_load(mem, b, sym_i, sym_off, a, kind);
+                }
                 continue;
             }
 
             if (op == OP_CMP_JZ) {
+                // Branchless if-conversion: `CMP_JZ !(a != #0 | a == #0) -> tgt` wrapping a single
+                // `ADD_IMM rd, rd, ±1` (ignoring intervening OP_NOPs) becomes `BOOL_NORM/NOT; ADD/SUB`!
+                if (imm >= 2 && int(pc) + imm <= int(n) &&
+                    (c & CMP_FLAG_FLOAT) == 0u && (c & CMP_FLAG_IMM8) != 0u &&
+                    (c & CMP_FLAG_IMM_SH12) == 0u && b == 0u &&
+                    ((c & 7u) == CMP_COND_NE || (c & 7u) == CMP_COND_EQ)) {
+                    uint tgt = uint(int(pc) + imm);
+                    uint body_pc = pc + 1u;
+                    while (body_pc < tgt && opt_op(scratch_code[base + body_pc]) == OP_NOP && !opt_is_bit(target_bits, body_pc)) {
+                        body_pc++;
+                    }
+                    bool tail_all_nop = (body_pc < tgt) && !opt_is_bit(target_bits, body_pc);
+                    if (tail_all_nop) {
+                        for (uint q = body_pc + 1u; q < tgt; q++) {
+                            if (opt_op(scratch_code[base + q]) != OP_NOP || opt_is_bit(target_bits, q)) {
+                                tail_all_nop = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (tail_all_nop) {
+                        ulong nw = scratch_code[base + body_pc];
+                        uint nop = opt_op(nw);
+                        uint na  = opt_a(nw);
+                        uint nb  = opt_b(nw);
+                        int nimm = opt_imm(nw);
+                        if (nop == OP_ADD_IMM && na == nb && na != a && (nimm == 1 || nimm == -1) &&
+                            (use_cnt[a] == 1u || opt_is_dead_from(scratch_code, base, n, leader_bits, tgt, a))) {
+                            bool inc_nz = (((c & 7u) == CMP_COND_NE) != ((c & CMP_FLAG_JNZ) != 0u));
+                            bool a_is_bool = (a < OPT_TRACK_REGS) && (zero_hi[a] == 1);
+                            if (inc_nz) {
+                                scratch_code[base + pc] = a_is_bool
+                                    ? encode_insn(OP_NOP, 0u, 0u, 0u, 0)
+                                    : encode_insn(OP_BOOL_NORM, a, a, 0u, 0);
+                            } else {
+                                scratch_code[base + pc] = encode_insn(OP_NOT, a, a, 0u, 0);
+                            }
+                            scratch_code[base + body_pc] = encode_insn((nimm == 1) ? OP_ADD : OP_SUB, na, na, a, 0);
+                            opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                            if (a < OPT_TRACK_REGS) zero_hi[a] = 1;
+                            opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, na, body_pc + 1u);
+                            pc = tgt - 1u;
+                            continue;
+                        }
+                    }
+                }
                 // Record dominating unsigned upper bound on fallthrough path (`pc + 1` if not a jump target).
                 if ((c & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) == 0u && (c & CMP_FLAG_UNSIGNED) != 0u) {
                     uint cc_k = c & 7u;
                     if (cc_k == CMP_COND_LT && (c & CMP_FLAG_IMM8) == 0u) {
-                        opt_mem_record_chk(mem, a, b, 0, 0);
+                        opt_mem_record_chk(mem, a, 0, b, 0, 0);
                     }
                     if (a < OPT_TRACK_REGS && (cc_k == CMP_COND_LT || cc_k == CMP_COND_LE)) {
                         bool has_k = false;
                         ulong kval = 0UL;
                         if ((c & CMP_FLAG_IMM8) != 0u) {
                             has_k = true;
-                            kval = ulong(b);
+                            kval = ((c & CMP_FLAG_IMM_SH12) != 0u) ? (ulong(b) << 12) : ulong(b);
                         } else if (b < OPT_TRACK_REGS && opt_is_bit(const_bits, b) && const_val[b] >= 0L) {
                             has_k = true;
                             kval = as_type<ulong>(const_val[b]);
@@ -1885,10 +2169,12 @@ kernel void opt_optimize_functions(
                             uint f_a = b;
                             uint f_b = c;
                             uint f_c = cond;
-                            if (cc && cv >= 0L && cv <= 255L) {
-                                f_a = b; f_b = uint(cv); f_c = cond | CMP_FLAG_IMM8;
-                            } else if (bc && bv >= 0L && bv <= 255L) {
-                                f_a = c; f_b = uint(bv); f_c = opt_swap_cmp_cond(cond) | CMP_FLAG_IMM8;
+                            uint ib = 0u;
+                            uint ic = 0u;
+                            if (cc && opt_try_cmp_jz_imm(cond, cv, ib, ic)) {
+                                f_a = b; f_b = ib; f_c = ic;
+                            } else if (bc && opt_try_cmp_jz_imm(opt_swap_cmp_cond(cond), bv, ib, ic)) {
+                                f_a = c; f_b = ib; f_c = ic;
                             }
                             scratch_code[base + next_pc] = encode_insn(OP_CMP_JZ, f_a, f_b, f_c, jrel);
                             scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
@@ -1897,13 +2183,14 @@ kernel void opt_optimize_functions(
                             if ((f_c & CMP_FLAG_UNSIGNED) != 0u) {
                                 uint cc_k = f_c & 7u;
                                 if (cc_k == CMP_COND_LT && (f_c & CMP_FLAG_IMM8) == 0u) {
-                                    opt_mem_record_chk(mem, f_a, f_b, 0, 0);
+                                    opt_mem_record_chk(mem, f_a, 0, f_b, 0, 0);
                                 }
                                 if (f_a < OPT_TRACK_REGS && (cc_k == CMP_COND_LT || cc_k == CMP_COND_LE)) {
                                     bool has_k = false;
                                     ulong kval = 0UL;
                                     if ((f_c & CMP_FLAG_IMM8) != 0u) {
-                                        has_k = true; kval = ulong(f_b);
+                                        has_k = true;
+                                        kval = ((f_c & CMP_FLAG_IMM_SH12) != 0u) ? (ulong(f_b) << 12) : ulong(f_b);
                                     } else if (f_b < OPT_TRACK_REGS && opt_is_bit(const_bits, f_b) && const_val[f_b] >= 0L) {
                                         has_k = true; kval = as_type<ulong>(const_val[f_b]);
                                     } else if (f_b < OPT_TRACK_REGS && opt_is_bit(single_const_bits, f_b)) {
@@ -1989,19 +2276,26 @@ kernel void opt_optimize_functions(
                 long lv = (c != 0u) ? long(imm) : (lc ? const_val[b] : 0L);
                 bool eff_const = (c != 0u) || (lc && lv >= 0L && lv <= 2147483647L);
                 int eff_imm = (c != 0u) ? imm : int(lv);
+                uint sym_a = a;
+                int sym_off = 0;
+                opt_mem_resolve_sym_idx(mem, last_mod_pc, a, sym_a, sym_off);
                 if (ac && lc && av >= 0L && lv > av) {
                     scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
                 } else if (lc && lv > 0L && a < OPT_TRACK_REGS && opt_is_bit(ub_bits, a) && ub_excl[a] <= as_type<ulong>(lv)) {
                     // Dominating unsigned loop guard proves `(u64)r[a] < (u64)len`!
                     scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
-                } else if (opt_mem_has_chk(mem, a, b, eff_imm, eff_const ? 1 : 0)) {
+                } else if (opt_mem_has_chk(mem, a, 0, b, eff_imm, eff_const ? 1 : 0) ||
+                           (sym_a != a && opt_mem_has_chk(mem, sym_a, sym_off, b, eff_imm, eff_const ? 1 : 0))) {
                     scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
                 } else {
                     if (c == 0u && lc && lv >= 0L && lv <= 2147483647L) {
                         scratch_code[base + pc] = encode_insn(OP_BOUNDS_CHK, a, 0u, 1u, int(lv));
                     }
                     if (!eff_const || eff_imm >= 0) {
-                        opt_mem_record_chk(mem, a, b, eff_imm, eff_const ? 1 : 0);
+                        opt_mem_record_chk(mem, a, 0, b, eff_imm, eff_const ? 1 : 0);
+                        if (sym_a != a) {
+                            opt_mem_record_chk(mem, sym_a, sym_off, b, eff_imm, eff_const ? 1 : 0);
+                        }
                     }
                 }
                 continue;
@@ -2127,6 +2421,141 @@ kernel void opt_optimize_functions(
         out_pc++;
     }
     max_reg_plus1 = opt_scan_max_reg_plus1(scratch_code, base, live, fn.param_count);
+
+    // 3a. Loop-invariant OP_ALLOCA hoisting when immediately overwritten by a full `[val; N]` STORE_IDX64 loop.
+    if (has_alloca && live >= 6u && live <= OPT_MAX_FN_INSNS) {
+        uint hoisted = 0u;
+        for (uint apc = 1u; apc < live; apc++) {
+            if (hoisted >= 4u) break;
+            ulong aw = scratch_code[base + apc];
+            uint aop = opt_op(aw);
+            uint aa  = opt_a(aw);
+            int  asz = opt_imm(aw);
+            if (aop != OP_ALLOCA || asz <= 0 || aa < fn.param_count) continue;
+            bool in_loop = false;
+            for (uint j = apc + 1u; j < live; j++) {
+                ulong jw = scratch_code[base + j];
+                uint jop = opt_op(jw);
+                if (jop == OP_JMP || jop == OP_JZ || jop == OP_JNZ || jop == OP_CMP_JZ) {
+                    int t = int(j) + opt_imm(jw);
+                    if (t >= 0 && uint(t) <= apc) {
+                        in_loop = true;
+                        break;
+                    }
+                }
+            }
+            if (!in_loop) continue;
+            bool reg_ok = true;
+            for (uint pc = 0u; pc < live; pc++) {
+                if (pc == apc) continue;
+                ulong w = scratch_code[base + pc];
+                uint wop = opt_op(w);
+                if (opt_insn_def(w) == aa || (wop == OP_LOAD_HI32 && opt_a(w) == aa)) {
+                    reg_ok = false;
+                    break;
+                }
+                if (pc < apc && opt_insn_reads(w, aa)) {
+                    reg_ok = false;
+                    break;
+                }
+            }
+            if (!reg_ok) continue;
+            uchar c_reg[16];
+            long  c_val[16];
+            uint  c_valid = 0u;
+            uint  c_cnt = 0u;
+            bool  full_overwrite = false;
+            uint  scan_end = min(live, apc + 12u);
+            for (uint q = apc + 1u; q < scan_end; q++) {
+                ulong qw = scratch_code[base + q];
+                uint qop = opt_op(qw);
+                uint qa  = opt_a(qw);
+                uint qb  = opt_b(qw);
+                uint qc  = opt_c(qw);
+                int qimm = opt_imm(qw);
+                if (qop == OP_CMP_JZ) {
+                    if (q + 3u < live &&
+                        (qc & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) == 0u &&
+                        qimm == 4 &&
+                        ((qc & 7u) == CMP_COND_LT || (qc & 7u) == CMP_COND_LE)) {
+                        ulong sw = scratch_code[base + q + 1u];
+                        ulong iw = scratch_code[base + q + 2u];
+                        ulong jw = scratch_code[base + q + 3u];
+                        if (opt_op(sw) == OP_STORE_IDX64 && opt_a(sw) == aa && opt_b(sw) == qa &&
+                            opt_op(iw) == OP_ADD_IMM && opt_a(iw) == qa && opt_b(iw) == qa && opt_imm(iw) == 1 &&
+                            opt_op(jw) == OP_JMP && opt_imm(jw) == -3) {
+                            bool idx_is_zero = false;
+                            for (uint ci = 0u; ci < c_cnt; ci++) {
+                                if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qa && c_val[ci] == 0L) {
+                                    idx_is_zero = true;
+                                    break;
+                                }
+                            }
+                            bool bound_ok = false;
+                            long k_val = 0L;
+                            if ((qc & CMP_FLAG_IMM8) != 0u) {
+                                k_val = ((qc & CMP_FLAG_IMM_SH12) != 0u) ? (long(qb) << 12) : long(qb);
+                                bound_ok = true;
+                            } else {
+                                for (uint ci = 0u; ci < c_cnt; ci++) {
+                                    if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qb) {
+                                        k_val = c_val[ci];
+                                        bound_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (idx_is_zero && bound_ok) {
+                                long excl = ((qc & 7u) == CMP_COND_LT) ? k_val : (k_val + 1L);
+                                if (excl > 0L && excl * 8L >= long(asz)) {
+                                    full_overwrite = true;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                if (opt_is_pure_def(qop) && !opt_insn_reads(qw, aa)) {
+                    for (uint ci = 0u; ci < c_cnt; ci++) {
+                        if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qa) {
+                            c_valid &= ~(1u << ci);
+                        }
+                    }
+                    bool next_hi32 = (q + 1u < live) &&
+                        (opt_op(scratch_code[base + q + 1u]) == OP_LOAD_HI32) &&
+                        (opt_a(scratch_code[base + q + 1u]) == qa);
+                    if (qop == OP_LOAD_IMM && !next_hi32 && c_cnt < 16u) {
+                        c_reg[c_cnt] = uchar(qa);
+                        c_val[c_cnt] = long(qimm);
+                        c_valid |= (1u << c_cnt);
+                        c_cnt++;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if (full_overwrite) {
+                ulong carry = scratch_code[base + apc];
+                for (uint i = 0u; i <= apc; i++) {
+                    ulong tmp = scratch_code[base + i];
+                    scratch_code[base + i] = carry;
+                    carry = tmp;
+                }
+                for (uint new_pc = 1u; new_pc < live; new_pc++) {
+                    ulong w = scratch_code[base + new_pc];
+                    uint op = opt_op(w);
+                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                        uint old_pc = (new_pc <= apc) ? (new_pc - 1u) : new_pc;
+                        int old_t = int(old_pc) + opt_imm(w);
+                        int new_t = (old_t < int(apc)) ? (old_t + 1)
+                            : ((old_t == int(apc)) ? (int(apc) + 1) : old_t);
+                        scratch_code[base + new_pc] = encode_insn(op, opt_a(w), opt_b(w), opt_c(w), new_t - int(new_pc));
+                    }
+                }
+                hoisted++;
+            }
+        }
+    }
 
     // 3b. Tail-Recursion Elimination (only when no OP_ALLOCA so looping cannot grow the stack!).
     uint scratch_cap = n + OPT_TRE_SLACK;
@@ -2406,18 +2835,152 @@ kernel void opt_optimize_functions(
         max_reg_plus1 = opt_scan_max_reg_plus1(scratch_code, base, live, fn.param_count);
     }
 
-    // 4. Pinned-aware dense register compaction.
+    // 3d. Single-arg OP_CALL dst/arg coalescing (`CALL a = f(b)` -> `CALL b = f(b)` when `b > a`
+    // and `a`'s entire live range is a straight-line post-call segment) so `A64_FN_SCRATCH_X0`
+    // keeps both arg0 and return value directly in `x0` with ZERO MOVs around `BL`!
+    if (live >= 2u && live <= OPT_MAX_FN_INSNS) {
+        uint tgt_bits[64];
+        for (uint i = 0u; i < 64u; i++) tgt_bits[i] = 0u;
+        for (uint pc = 0u; pc < live; pc++) {
+            ulong w = scratch_code[base + pc];
+            uint op = opt_op(w);
+            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                int t = int(pc) + opt_imm(w);
+                if (t >= 0 && uint(t) < live) opt_set_bit(tgt_bits, uint(t));
+            }
+        }
+        for (uint pc = 0u; pc < live; pc++) {
+            ulong w = scratch_code[base + pc];
+            uint op = opt_op(w);
+            uint a = opt_a(w);
+            uint b = opt_b(w);
+            uint c = opt_c(w);
+            int imm = opt_imm(w);
+            if (op != OP_CALL || c != 1u || a == b || b <= a || a < fn.param_count || b < fn.param_count) {
+                continue;
+            }
+            uint seg_lim = min(live, pc + 9u);
+            uint last_use_a = 0u;
+            for (uint q = pc + 1u; q < seg_lim; q++) {
+                if (opt_is_bit(tgt_bits, q)) break;
+                ulong qw = scratch_code[base + q];
+                uint qop = opt_op(qw);
+                uint qa = opt_a(qw);
+                if (qop == OP_CALL || qop == OP_EXTERN_CALL || qop == OP_JMP || qop == OP_JZ ||
+                    qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_RET_VOID || qop == OP_TRAP) {
+                    break;
+                }
+                if (opt_insn_reads(qw, a)) last_use_a = q;
+                if (opt_insn_def(qw) == b || (qop == OP_LOAD_HI32 && qa == b)) break;
+                if (qop == OP_RET) break;
+            }
+            if (last_use_a == 0u) continue;
+            bool ok = true;
+            for (uint q = 0u; q < live; q++) {
+                if (q == pc) continue;
+                ulong qw = scratch_code[base + q];
+                uint qop = opt_op(qw);
+                uint qa = opt_a(qw);
+                if (opt_insn_def(qw) == a || (qop == OP_LOAD_HI32 && qa == a)) { ok = false; break; }
+                if (opt_insn_reads(qw, b)) { ok = false; break; }
+                if ((q <= pc || q > last_use_a) && opt_insn_reads(qw, a)) { ok = false; break; }
+                if (q > pc && q <= last_use_a && (opt_insn_def(qw) == b || (qop == OP_LOAD_HI32 && qa == b))) {
+                    ok = false; break;
+                }
+            }
+            if (ok) {
+                scratch_code[base + pc] = encode_insn(OP_CALL, b, b, 1u, imm);
+                for (uint q = pc + 1u; q <= last_use_a; q++) {
+                    ulong qw = scratch_code[base + q];
+                    uint qop = opt_op(qw);
+                    uint qa = opt_a(qw);
+                    uint qb = opt_b(qw);
+                    uint qc = opt_c(qw);
+                    int qimm = opt_imm(qw);
+                    switch (qop) {
+                        case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_RET:
+                            if (qa == a) qa = b;
+                            break;
+                        case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
+                        case OP_LOAD64: case OP_LOAD8: case OP_ADD_IMM:
+                        case OP_FNEG: case OP_FSQRT: case OP_FABS:
+                        case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
+                        case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+                            if (qb == a) qb = b;
+                            break;
+                        case OP_STORE64: case OP_STORE8:
+                            if (qa == a) qa = b;
+                            if (qb == a) qb = b;
+                            break;
+                        case OP_BOUNDS_CHK:
+                            if (qa == a) qa = b;
+                            if (qc == 0u && qb == a) qb = b;
+                            break;
+                        case OP_STORE_IDX64:
+                            if (qa == a) qa = b;
+                            if (qb == a) qb = b;
+                            if (qc == a) qc = b;
+                            break;
+                        case OP_STORE_IDX8:
+                            if (qa == a) qa = b;
+                            if (qb == a) qb = b;
+                            if (qimm == 0 && qc == a) qc = b;
+                            break;
+                        default:
+                            if (qb == a) qb = b;
+                            if (qc == a) qc = b;
+                            break;
+                    }
+                    scratch_code[base + q] = encode_insn(qop, qa, qb, qc, qimm);
+                }
+            }
+        }
+    }
+
+    // 4. Pinned-aware frequency + cross-call liveness guided register compaction.
+    ushort loop_lo[16];
+    ushort loop_hi[16];
+    uint loop_cnt = 0u;
+    bool has_user_call = false;
+    bool has_call = false;
+    for (uint pc = 0u; pc < live; pc++) {
+        ulong w = scratch_code[base + pc];
+        uint op = opt_op(w);
+        if (op == OP_CALL) { has_user_call = true; has_call = true; }
+        else if (op == OP_EXTERN_CALL) { has_call = true; }
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+            int t = int(pc) + opt_imm(w);
+            if (t >= 0 && uint(t) <= pc && loop_cnt < 16u) {
+                loop_lo[loop_cnt] = ushort(t);
+                loop_hi[loop_cnt] = ushort(pc);
+                loop_cnt++;
+            }
+        }
+    }
+
     uint pinned_bits[8];
     uint used_bits[8];
+    ushort reg_weight[256];
     for (uint i = 0u; i < 8u; i++) {
         pinned_bits[i] = 0u;
         used_bits[i] = 0u;
+    }
+    for (uint r = 0u; r < 256u; r++) {
+        reg_weight[r] = 0;
     }
     for (uint r = 0u; r < fn.param_count && r < 256u; r++) {
         opt_set_bit(pinned_bits, r);
         opt_set_bit(used_bits, r);
     }
     for (uint pc = 0u; pc < live; pc++) {
+        uint depth = 0u;
+        for (uint lk = 0u; lk < loop_cnt; lk++) {
+            if (uint(loop_lo[lk]) <= pc && pc <= uint(loop_hi[lk])) {
+                depth++;
+            }
+        }
+        uint d = (depth < 3u) ? depth : 3u;
+        uint w_pc = 1u << (d * 3u);
         ulong w = scratch_code[base + pc];
         uint op = opt_op(w);
         uint a = opt_a(w);
@@ -2425,67 +2988,301 @@ kernel void opt_optimize_functions(
         uint c = opt_c(w);
         int imm = opt_imm(w);
         if (op == OP_CALL || op == OP_EXTERN_CALL) {
-            for (uint k = 0u; k < c && (b + k) < 256u; k++) {
-                opt_set_bit(pinned_bits, b + k);
-                opt_set_bit(used_bits, b + k);
+            if (c >= 2u) {
+                for (uint k = 0u; k < c && (b + k) < 256u; k++) {
+                    opt_set_bit(pinned_bits, b + k);
+                    opt_set_bit(used_bits, b + k);
+                    uint s = uint(reg_weight[b + k]) + w_pc;
+                    reg_weight[b + k] = ushort(s > 65000u ? 65000u : s);
+                }
+            } else if (c == 1u) {
+                opt_set_bit(used_bits, b);
+                uint s = uint(reg_weight[b]) + w_pc;
+                reg_weight[b] = ushort(s > 65000u ? 65000u : s);
             }
         }
         switch (op) {
             case OP_JMP: case OP_RET_VOID: case OP_TRAP: break;
             case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ:
-            case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR:
-                opt_set_bit(used_bits, a); break;
+            case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR: {
+                opt_set_bit(used_bits, a);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                break;
+            }
             case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
             case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
             case OP_FNEG: case OP_FSQRT: case OP_FABS:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
-            case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-                opt_set_bit(used_bits, a); opt_set_bit(used_bits, b); break;
-            case OP_BOUNDS_CHK:
-                opt_set_bit(used_bits, a);
-                if (c == 0u) opt_set_bit(used_bits, b);
-                break;
-            case OP_CMP_JZ:
-                opt_set_bit(used_bits, a);
-                if ((c & CMP_FLAG_IMM8) == 0u) opt_set_bit(used_bits, b);
-                break;
-            case OP_STORE_IDX8:
+            case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM: {
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b);
-                if (imm == 0) opt_set_bit(used_bits, c);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                uint sb = uint(reg_weight[b]) + w_pc;
+                reg_weight[b] = ushort(sb > 65000u ? 65000u : sb);
                 break;
-            case OP_CALL: case OP_EXTERN_CALL:
+            }
+            case OP_BOUNDS_CHK: {
                 opt_set_bit(used_bits, a);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                if (c == 0u) {
+                    opt_set_bit(used_bits, b);
+                    uint sb = uint(reg_weight[b]) + w_pc;
+                    reg_weight[b] = ushort(sb > 65000u ? 65000u : sb);
+                }
                 break;
-            default:
+            }
+            case OP_CMP_JZ: {
+                opt_set_bit(used_bits, a);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                if ((c & CMP_FLAG_IMM8) == 0u) {
+                    opt_set_bit(used_bits, b);
+                    uint sb = uint(reg_weight[b]) + w_pc;
+                    reg_weight[b] = ushort(sb > 65000u ? 65000u : sb);
+                }
+                break;
+            }
+            case OP_STORE_IDX8: {
+                opt_set_bit(used_bits, a); opt_set_bit(used_bits, b);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                uint sb = uint(reg_weight[b]) + w_pc;
+                reg_weight[b] = ushort(sb > 65000u ? 65000u : sb);
+                if (imm == 0) {
+                    opt_set_bit(used_bits, c);
+                    uint sc = uint(reg_weight[c]) + w_pc;
+                    reg_weight[c] = ushort(sc > 65000u ? 65000u : sc);
+                }
+                break;
+            }
+            case OP_CALL: case OP_EXTERN_CALL: {
+                opt_set_bit(used_bits, a);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                break;
+            }
+            default: {
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b); opt_set_bit(used_bits, c);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                uint sb = uint(reg_weight[b]) + w_pc;
+                reg_weight[b] = ushort(sb > 65000u ? 65000u : sb);
+                uint sc = uint(reg_weight[c]) + w_pc;
+                reg_weight[c] = ushort(sc > 65000u ? 65000u : sc);
                 break;
+            }
+        }
+    }
+
+    uint cross_mask = 0u;
+    uint live_in[64];
+    bool liveness_ok = false;
+    if (has_call && live <= 64u && max_reg_plus1 <= 32u) {
+        for (uint i = 0u; i < live; i++) live_in[i] = 0u;
+        bool converged = false;
+        for (uint iter = 0u; iter < 16u; iter++) {
+            bool changed = false;
+            for (uint k = 0u; k < live; k++) {
+                uint i = (live - 1u) - k;
+                ulong w = scratch_code[base + i];
+                uint op = opt_op(w);
+                uint a = opt_a(w);
+                uint b = opt_b(w);
+                uint c = opt_c(w);
+                int imm = opt_imm(w);
+                uint out = 0u;
+                if (op == OP_JMP) {
+                    int t = int(i) + imm;
+                    if (t >= 0 && uint(t) < live) out |= live_in[uint(t)];
+                } else if (op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                    if (i + 1u < live) out |= live_in[i + 1u];
+                    int t = int(i) + imm;
+                    if (t >= 0 && uint(t) < live) out |= live_in[uint(t)];
+                } else if (op != OP_RET && op != OP_RET_VOID && op != OP_TRAP && i + 1u < live) {
+                    out |= live_in[i + 1u];
+                }
+                uint in_s = out;
+                uint d = opt_insn_def(w);
+                if (d < 32u) in_s &= ~(1u << d);
+                switch (op) {
+                    case OP_NOP: case OP_LOAD_IMM: case OP_JMP: case OP_RET_VOID:
+                    case OP_ALLOCA: case OP_RODATA_ADDR: case OP_TRAP:
+                        break;
+                    case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_RET:
+                        if (a < 32u) in_s |= (1u << a);
+                        break;
+                    case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
+                    case OP_LOAD64: case OP_LOAD8: case OP_ADD_IMM:
+                    case OP_FNEG: case OP_FSQRT: case OP_FABS:
+                    case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
+                    case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+                        if (b < 32u) in_s |= (1u << b);
+                        break;
+                    case OP_STORE64: case OP_STORE8:
+                        if (a < 32u) in_s |= (1u << a);
+                        if (b < 32u) in_s |= (1u << b);
+                        break;
+                    case OP_BOUNDS_CHK:
+                        if (a < 32u) in_s |= (1u << a);
+                        if (c == 0u && b < 32u) in_s |= (1u << b);
+                        break;
+                    case OP_CMP_JZ:
+                        if (a < 32u) in_s |= (1u << a);
+                        if ((c & CMP_FLAG_IMM8) == 0u && b < 32u) in_s |= (1u << b);
+                        break;
+                    case OP_STORE_IDX64:
+                        if (a < 32u) in_s |= (1u << a);
+                        if (b < 32u) in_s |= (1u << b);
+                        if (c < 32u) in_s |= (1u << c);
+                        break;
+                    case OP_STORE_IDX8:
+                        if (a < 32u) in_s |= (1u << a);
+                        if (b < 32u) in_s |= (1u << b);
+                        if (imm == 0 && c < 32u) in_s |= (1u << c);
+                        break;
+                    case OP_CALL: case OP_EXTERN_CALL:
+                        for (uint ak = 0u; ak < c; ak++) {
+                            if (b + ak < 32u) in_s |= (1u << (b + ak));
+                        }
+                        break;
+                    default:
+                        if (b < 32u) in_s |= (1u << b);
+                        if (c < 32u) in_s |= (1u << c);
+                        break;
+                }
+                if (in_s != live_in[i]) {
+                    live_in[i] = in_s;
+                    changed = true;
+                }
+            }
+            if (!changed) {
+                converged = true;
+                break;
+            }
+        }
+        if (converged) {
+            liveness_ok = true;
+            for (uint i = 0u; i < live; i++) {
+                ulong w = scratch_code[base + i];
+                uint op = opt_op(w);
+                if (op == OP_CALL || op == OP_EXTERN_CALL) {
+                    uint a = opt_a(w);
+                    uint out = (i + 1u < live) ? live_in[i + 1u] : 0u;
+                    uint after = (a < 32u) ? (out & ~(1u << a)) : out;
+                    cross_mask |= after;
+                }
+            }
         }
     }
 
     uchar remap[256];
-    uint next_free = 0u;
     uint compact_max_plus1 = max(fn.param_count, 1u);
-    for (uint r = 0u; r < 256u; r++) {
-        if (!opt_is_bit(used_bits, r)) {
+    bool any_remapped = false;
+    bool use_freq_order = (!has_user_call || liveness_ok);
+
+    if (use_freq_order) {
+        uint done_bits[8];
+        uint taken_slots[8];
+        for (uint i = 0u; i < 8u; i++) {
+            done_bits[i] = pinned_bits[i];
+            taken_slots[i] = pinned_bits[i];
+        }
+        uint unpinned_cnt = 0u;
+        for (uint r = 0u; r < 256u; r++) {
             remap[r] = uchar(r);
-        } else if (opt_is_bit(pinned_bits, r)) {
-            remap[r] = uchar(r);
-            if (r + 1u > compact_max_plus1) compact_max_plus1 = r + 1u;
-        } else {
-            while (next_free < 256u && opt_is_bit(pinned_bits, next_free)) {
+            if (opt_is_bit(used_bits, r)) {
+                if (opt_is_bit(pinned_bits, r)) {
+                    if (r + 1u > compact_max_plus1) compact_max_plus1 = r + 1u;
+                } else {
+                    unpinned_cnt++;
+                }
+            }
+        }
+        uint next_free = 0u;
+        for (uint step = 0u; step < unpinned_cnt; step++) {
+            uint best_r = 256u;
+            bool best_cross = false;
+            uint best_w = 0u;
+            for (uint r = 0u; r < 256u; r++) {
+                if (!opt_is_bit(used_bits, r) || opt_is_bit(done_bits, r)) continue;
+                bool rc = (r < 32u) && (((cross_mask >> r) & 1u) != 0u);
+                uint rw = uint(reg_weight[r]);
+                if (best_r == 256u || (rc && !best_cross) || (rc == best_cross && rw > best_w)) {
+                    best_r = r;
+                    best_cross = rc;
+                    best_w = rw;
+                }
+            }
+            if (best_r >= 256u) break;
+            while (next_free < 256u && opt_is_bit(taken_slots, next_free)) {
                 next_free++;
             }
-            uint nr = (next_free < r) ? next_free : r;
-            opt_set_bit(pinned_bits, nr);
-            if (nr == next_free) {
-                next_free++;
-            }
-            remap[r] = uchar(nr);
+            if (next_free >= 256u) break;
+            uint nr = next_free;
+            opt_set_bit(done_bits, best_r);
+            opt_set_bit(taken_slots, nr);
+            next_free++;
+            remap[best_r] = uchar(nr);
+            if (nr != best_r) any_remapped = true;
             if (nr + 1u > compact_max_plus1) compact_max_plus1 = nr + 1u;
+        }
+        if (has_user_call) {
+            for (uint i = 0u; i < live; i++) {
+                ulong w = scratch_code[base + i];
+                if (opt_op(w) == OP_CALL) {
+                    uint a = opt_a(w);
+                    uint b = opt_b(w);
+                    uint c = opt_c(w);
+                    uint out = (i + 1u < live) ? live_in[i + 1u] : 0u;
+                    uint after = (a < 32u) ? (out & ~(1u << a)) : out;
+                    uint new_b = (c == 1u) ? uint(remap[b]) : b;
+                    for (uint r = 0u; r < 32u; r++) {
+                        if (((after >> r) & 1u) != 0u && uint(remap[r]) >= new_b) {
+                            use_freq_order = false;
+                            break;
+                        }
+                    }
+                    if (!use_freq_order) break;
+                }
+            }
         }
     }
 
-    if (compact_max_plus1 < max_reg_plus1) {
+    if (!use_freq_order) {
+        uint mono_pinned[8];
+        for (uint i = 0u; i < 8u; i++) mono_pinned[i] = pinned_bits[i];
+        for (uint pc = 0u; pc < live; pc++) {
+            ulong w = scratch_code[base + pc];
+            if (opt_op(w) == OP_CALL && opt_c(w) == 1u) {
+                opt_set_bit(mono_pinned, opt_b(w));
+            }
+        }
+        uint next_free = 0u;
+        compact_max_plus1 = max(fn.param_count, 1u);
+        any_remapped = false;
+        for (uint r = 0u; r < 256u; r++) {
+            if (!opt_is_bit(used_bits, r)) {
+                remap[r] = uchar(r);
+            } else if (opt_is_bit(mono_pinned, r)) {
+                remap[r] = uchar(r);
+                if (r + 1u > compact_max_plus1) compact_max_plus1 = r + 1u;
+            } else {
+                while (next_free < 256u && opt_is_bit(mono_pinned, next_free)) {
+                    next_free++;
+                }
+                uint nr = (next_free < r) ? next_free : r;
+                opt_set_bit(mono_pinned, nr);
+                if (nr == next_free) next_free++;
+                remap[r] = uchar(nr);
+                if (nr != r) any_remapped = true;
+                if (nr + 1u > compact_max_plus1) compact_max_plus1 = nr + 1u;
+            }
+        }
+    }
+
+    if (any_remapped || compact_max_plus1 < max_reg_plus1) {
         for (uint pc = 0u; pc < live; pc++) {
             ulong w = scratch_code[base + pc];
             uint op = opt_op(w);
@@ -2518,6 +3315,7 @@ kernel void opt_optimize_functions(
                     break;
                 case OP_CALL: case OP_EXTERN_CALL:
                     a = uint(remap[a]);
+                    if (c == 1u) b = uint(remap[b]);
                     break;
                 default:
                     a = uint(remap[a]); b = uint(remap[b]); c = uint(remap[c]);

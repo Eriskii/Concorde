@@ -34,6 +34,7 @@ constant uint A64_FN_SHRINK_WRAP     = 0x20000000u;
 constant uint A64_FN_LEAF_20         = 0x10000000u; // !has_call && param_count <= 8: r0..7->x0..7, r8..11->x12..15, r12..19->x20..27
 constant uint A64_FN_SCRATCH4        = 0x08000000u; // has_call && param_count <= 8: r0..C-1->x20.., rC..C+3->x12..15
 constant uint A64_FN_CALLEE_HW_SHIFT = 23u;         // 4-bit C (0..8) for A64_FN_SCRATCH4
+constant uint A64_FN_SCRATCH_X0      = 0x00400000u; // SCRATCH4 with max_call_argc <= 1: rC->x0, r(C+1..C+3)->x12..14
 constant uint A64_SHORT_FN_MAX       = 16384u;      // max MIR insns where +/-1MB B.cond/CBZ is guaranteed in range
 
 // --- ARM64 Condition Codes ---
@@ -339,6 +340,21 @@ inline uint a64_fabs(uint dd, uint dn) {
     return 0x1E60C000u | ((dn & 31u) << 5) | (dd & 31u);
 }
 
+// FMOV Dd, Dn
+inline uint a64_fmov_d_d(uint dd, uint dn) {
+    return 0x1E604000u | ((dn & 31u) << 5) | (dd & 31u);
+}
+
+// LDR Dt, [Xn, #(uimm12 * 8)]
+inline uint a64_ldr_d_uoff(uint dt, uint rn, uint uimm12) {
+    return 0xFD400000u | ((uimm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (dt & 31u);
+}
+
+// STR Dt, [Xn, #(uimm12 * 8)]
+inline uint a64_str_d_uoff(uint dt, uint rn, uint uimm12) {
+    return 0xFD000000u | ((uimm12 & 0xFFFu) << 10) | ((rn & 31u) << 5) | (dt & 31u);
+}
+
 // FSQRT Dd, Dn
 inline uint a64_fsqrt(uint dd, uint dn) {
     return 0x1E61C000u | ((dn & 31u) << 5) | (dd & 31u);
@@ -377,6 +393,11 @@ inline uint a64_cmp_reg(uint rn, uint rm) {
 // CMP Xn, #imm12  (alias of SUBS xzr, Xn, #imm12)
 inline uint a64_cmp_imm(uint rn, uint imm12) {
     return 0xF100001Fu | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5);
+}
+
+// CMP Xn, #imm12, LSL #12  (alias of SUBS xzr, Xn, #imm12, LSL #12)
+inline uint a64_cmp_imm_sh12(uint rn, uint imm12) {
+    return 0xF140001Fu | ((imm12 & 0xFFFu) << 10) | ((rn & 31u) << 5);
 }
 
 // CSET Xd, cond  (alias of CSINC Xd, xzr, xzr, invert(cond))
@@ -588,9 +609,22 @@ inline bool a64_is_scratch4(Arm64FnMeta fn) {
     return !a64_is_leaf_fast(fn) && !a64_is_leaf_20(fn) && ((fn.max_regs & A64_FN_SCRATCH4) != 0u);
 }
 
+inline uint a64_fn_param_count(Arm64FnMeta fn) {
+    return fn.param_count & 0x1FFu;
+}
+
+inline bool a64_is_fp_reg(Arm64FnMeta fn, uint r) {
+    return r < 20u && (((fn.param_count >> 9) >> r) & 1u) != 0u;
+}
+
+inline uint a64_fp_hw_reg(uint r) {
+    return (r < 6u) ? (2u + r) : (16u + (r - 6u));
+}
+
 inline uint a64_fn_eff_regs(Arm64FnMeta fn) {
     uint mr = fn.max_regs & 0xFFFFu;
-    uint regs = (mr > fn.param_count) ? mr : fn.param_count;
+    uint pc = a64_fn_param_count(fn);
+    uint regs = (mr > pc) ? mr : pc;
     if (regs < 1u) regs = 1u;
     if (regs > 256u) regs = 256u;
     return regs;
@@ -659,6 +693,9 @@ inline uint a64_hw_reg(Arm64FnMeta fn, uint r) {
     if (a64_is_scratch4(fn)) {
         uint c = a64_fn_callee_hw(fn);
         if (r < c) return 20u + r;      // r0..C-1  -> x20..x(20+C-1)
+        if ((fn.max_regs & A64_FN_SCRATCH_X0) != 0u) {
+            return (r == c) ? 0u : (12u + (r - c - 1u));
+        }
         return 12u + (r - c);           // rC..C+3  -> x12..x15
     }
     return 20u + r;
@@ -685,6 +722,33 @@ inline uint a64_emit_load_vr(device uint* out, thread uint& pos, Arm64FnMeta fn,
 inline void a64_emit_store_vr(device uint* out, thread uint& pos, Arm64FnMeta fn, uint r, uint val_reg) {
     if (!a64_is_hw(fn, r)) {
         out[pos++] = a64_str_uoff(val_reg, 19u, r - a64_fn_spill_base(fn));
+    }
+}
+
+inline uint a64_count_load_fp(Arm64FnMeta fn, uint r) {
+    return a64_is_fp_reg(fn, r) ? 0u : (a64_count_load_vr(fn, r) + 1u);
+}
+
+inline uint a64_count_store_fp(Arm64FnMeta fn, uint r) {
+    return a64_is_fp_reg(fn, r) ? 0u : (1u + a64_count_store_vr(fn, r));
+}
+
+inline uint a64_dst_fp(Arm64FnMeta fn, uint r, uint d_tmp) {
+    return a64_is_fp_reg(fn, r) ? a64_fp_hw_reg(r) : d_tmp;
+}
+
+inline uint a64_emit_load_fp(device uint* out, thread uint& pos, Arm64FnMeta fn, uint r, uint d_tmp, uint gpr_tmp) {
+    if (a64_is_fp_reg(fn, r)) return a64_fp_hw_reg(r);
+    uint rb = a64_emit_load_vr(out, pos, fn, r, gpr_tmp);
+    out[pos++] = a64_fmov_d_x(d_tmp, rb);
+    return d_tmp;
+}
+
+inline void a64_emit_store_fp(device uint* out, thread uint& pos, Arm64FnMeta fn, uint r, uint d_val) {
+    if (!a64_is_fp_reg(fn, r)) {
+        uint ra = a64_dst_vr(fn, r, 9u);
+        out[pos++] = a64_fmov_x_d(ra, d_val);
+        a64_emit_store_vr(out, pos, fn, r, ra);
     }
 }
 
@@ -726,7 +790,7 @@ inline uint a64_cmp_float_jump_cond(uint c_flags) {
 
 inline bool a64_is_cmp_jz_cbz(uint c, uint b, bool short_br) {
     return short_br
-        && ((c & CMP_FLAG_FLOAT) == 0u)
+        && ((c & (CMP_FLAG_FLOAT | CMP_FLAG_IMM_SH12)) == 0u)
         && ((c & CMP_FLAG_IMM8) != 0u)
         && (b == 0u)
         && (((c & 7u) == CMP_COND_EQ) || ((c & 7u) == CMP_COND_NE));
@@ -743,9 +807,14 @@ inline uint a64_count_prologue(Arm64FnMeta fn) {
     bool fixed_sp = a64_fn_fixed_sp(fn);
     uint hw_pairs = a64_fn_hw_pairs(fn);
     uint spill_bytes = a64_fn_spill_bytes(fn);
-    uint reg_args = leaf20 ? 0u : ((fn.param_count < 8u) ? fn.param_count : 8u);
-    uint stack_args = leaf20 ? 0u : ((fn.param_count > 8u) ? (fn.param_count - 8u) : 0u);
-    uint words = (fixed_sp ? 1u : 2u) + hw_pairs + reg_args + stack_args * 2u;
+    uint pcnt = a64_fn_param_count(fn);
+    uint reg_args = leaf20 ? 0u : ((pcnt < 8u) ? pcnt : 8u);
+    uint stack_args = leaf20 ? 0u : ((pcnt > 8u) ? (pcnt - 8u) : 0u);
+    uint param_movs = 0u;
+    for (uint i = 0u; i < reg_args; i++) {
+        if (a64_hw_reg(fn, i) != i) param_movs++;
+    }
+    uint words = (fixed_sp ? 1u : 2u) + hw_pairs + param_movs + stack_args * 2u;
     if (needs_x19) {
         words += 2u + a64_count_adjust_sp(spill_bytes);
     }
@@ -778,12 +847,16 @@ inline uint a64_emit_prologue(device uint* out, uint pos, Arm64FnMeta fn) {
         out[pos++] = a64_mov_sp(19u, 31u);                     // MOV x19, sp
     }
     if (!leaf20) {
-        uint reg_args = (fn.param_count < 8u) ? fn.param_count : 8u;
+        uint pcnt = a64_fn_param_count(fn);
+        uint reg_args = (pcnt < 8u) ? pcnt : 8u;
         for (uint i = 0u; i < reg_args; i++) {
-            out[pos++] = a64_mov_reg(a64_hw_reg(fn, i), i);    // MOV hw(i), x_i
+            uint dst = a64_hw_reg(fn, i);
+            if (dst != i) {
+                out[pos++] = a64_mov_reg(dst, i);              // MOV hw(i), x_i
+            }
         }
-        if (fn.param_count > 8u) {
-            uint stack_args = fn.param_count - 8u;
+        if (pcnt > 8u) {
+            uint stack_args = pcnt - 8u;
             for (uint j = 0u; j < stack_args; j++) {
                 out[pos++] = a64_ldr_uoff(9u, 29u, save_slots + j); // LDR x9, [x29, #(save_bytes + j*8)]
                 out[pos++] = a64_str_uoff(9u, 19u, j);              // STR x9, [x19, #j*8]
@@ -795,21 +868,25 @@ inline uint a64_emit_prologue(device uint* out, uint pos, Arm64FnMeta fn) {
 
 inline uint a64_count_epilogue(Arm64FnMeta fn, uint op, uint a) {
     if (a64_is_leaf_fast(fn)) {
-        if (op == OP_RET && a == 0u) return 1u; // RET (result already in x0!)
-        return 2u;                              // MOV x0, x_a (or MOVZ x0,#0) + RET
+        if (op == OP_RET && !a64_is_fp_reg(fn, a) && a == 0u) return 1u; // RET (result already in x0!)
+        return 2u;                                                       // MOV/FMOV x0 + RET
     }
     uint hw_pairs = a64_fn_hw_pairs(fn);
     uint x19_w = a64_fn_needs_x19(fn) ? 1u : 0u;
     uint sp_w = a64_fn_fixed_sp(fn) ? 0u : 1u;
-    uint ret_w = (op == OP_RET && a64_is_hw(fn, a) && a64_hw_reg(fn, a) == 0u) ? 0u : 1u;
+    uint ret_w = (op == OP_RET && !a64_is_fp_reg(fn, a) && a64_is_hw(fn, a) && a64_hw_reg(fn, a) == 0u) ? 0u : 1u;
     return 2u + ret_w + sp_w + hw_pairs + x19_w;
 }
 
 inline uint a64_emit_epilogue(device uint* out, uint pos, Arm64FnMeta fn, uint op, uint a) {
     if (a64_is_leaf_fast(fn)) {
         if (op == OP_RET) {
-            uint ra = a64_hw_reg(fn, a);
-            if (ra != 0u) out[pos++] = a64_mov_reg(0u, ra);
+            if (a64_is_fp_reg(fn, a)) {
+                out[pos++] = a64_fmov_x_d(0u, a64_fp_hw_reg(a));
+            } else {
+                uint ra = a64_hw_reg(fn, a);
+                if (ra != 0u) out[pos++] = a64_mov_reg(0u, ra);
+            }
         } else {
             out[pos++] = a64_movz(0u, 0u, 0u);
         }
@@ -824,7 +901,9 @@ inline uint a64_emit_epilogue(device uint* out, uint pos, Arm64FnMeta fn, uint o
     uint frame_base = fixed_sp ? 31u : 29u;
 
     if (op == OP_RET) {
-        if (a64_is_hw(fn, a)) {
+        if (a64_is_fp_reg(fn, a)) {
+            out[pos++] = a64_fmov_x_d(0u, a64_fp_hw_reg(a));
+        } else if (a64_is_hw(fn, a)) {
             uint ra = a64_hw_reg(fn, a);
             if (ra != 0u) out[pos++] = a64_mov_reg(0u, ra);
         } else {
@@ -901,7 +980,11 @@ kernel void arm64_measure_insns(
             count += 1u;
             break;
         case OP_LOAD_IMM:
-            count += a64_count_load_imm32(imm) + a64_count_store_vr(fn, a);
+            if (a64_is_fp_reg(fn, a)) {
+                count += (imm == 0) ? 1u : (a64_count_load_imm32(imm) + 1u);
+            } else {
+                count += a64_count_load_imm32(imm) + a64_count_store_vr(fn, a);
+            }
             break;
         case OP_LOAD_HI32:
             count += a64_count_load_vr(fn, a) + ((imm == 0) ? 1u : 2u) + a64_count_store_vr(fn, a);
@@ -909,6 +992,12 @@ kernel void arm64_measure_insns(
         case OP_MOV:
             if (a == b) {
                 count += 0u;
+            } else if (a64_is_fp_reg(fn, a) && a64_is_fp_reg(fn, b)) {
+                count += 1u;
+            } else if (a64_is_fp_reg(fn, a)) {
+                count += a64_count_load_vr(fn, b) + 1u;
+            } else if (a64_is_fp_reg(fn, b)) {
+                count += 1u + a64_count_store_vr(fn, a);
             } else if (a64_is_hw(fn, a) || a64_is_hw(fn, b)) {
                 count += 1u;
             } else {
@@ -934,8 +1023,6 @@ kernel void arm64_measure_insns(
             break;
         case OP_NEG:
         case OP_BIT_NOT:
-        case OP_FNEG:
-        case OP_FABS:
         case OP_SHL_IMM:
         case OP_SHR_IMM:
         case OP_LSHR_IMM:
@@ -943,28 +1030,42 @@ kernel void arm64_measure_insns(
         case OP_ROR_IMM:
             count += a64_count_load_vr(fn, b) + 1u + a64_count_store_vr(fn, a);
             break;
+        case OP_FNEG:
+        case OP_FABS:
+            if (a64_is_fp_reg(fn, a) || a64_is_fp_reg(fn, b)) {
+                count += a64_count_load_fp(fn, b) + 1u + a64_count_store_fp(fn, a);
+            } else {
+                count += a64_count_load_vr(fn, b) + 1u + a64_count_store_vr(fn, a);
+            }
+            break;
         case OP_NOT:
         case OP_BOOL_NORM:
-        case OP_I64_TO_F64:
-        case OP_U64_TO_F64:
-        case OP_F64_TO_I64:
-        case OP_F64_TO_U64:
             count += a64_count_load_vr(fn, b) + 2u + a64_count_store_vr(fn, a);
             break;
+        case OP_I64_TO_F64:
+        case OP_U64_TO_F64:
+            count += a64_count_load_vr(fn, b) + 1u + a64_count_store_fp(fn, a);
+            break;
+        case OP_F64_TO_I64:
+        case OP_F64_TO_U64:
+            count += a64_count_load_fp(fn, b) + 1u + a64_count_store_vr(fn, a);
+            break;
         case OP_FSQRT:
-            count += a64_count_load_vr(fn, b) + 3u + a64_count_store_vr(fn, a);
+            count += a64_count_load_fp(fn, b) + 1u + a64_count_store_fp(fn, a);
             break;
         case OP_FADD:
         case OP_FSUB:
         case OP_FMUL:
         case OP_FDIV:
+            count += a64_count_load_fp(fn, b) + a64_count_load_fp(fn, c) + 1u + a64_count_store_fp(fn, a);
+            break;
         case OP_FEQ:
         case OP_FNE:
         case OP_FLT:
         case OP_FLE:
         case OP_FGT:
         case OP_FGE:
-            count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 4u + a64_count_store_vr(fn, a);
+            count += a64_count_load_fp(fn, b) + a64_count_load_fp(fn, c) + 2u + a64_count_store_vr(fn, a);
             break;
         case OP_EQ:
         case OP_NE:
@@ -987,7 +1088,7 @@ kernel void arm64_measure_insns(
             break;
         case OP_CMP_JZ: {
             if ((c & CMP_FLAG_FLOAT) != 0u) {
-                count += a64_count_load_vr(fn, a) + a64_count_load_vr(fn, b) + 3u + (short_br ? 1u : 2u);
+                count += a64_count_load_fp(fn, a) + a64_count_load_fp(fn, b) + 1u + (short_br ? 1u : 2u);
             } else if (a64_is_cmp_jz_cbz(c, b, short_br)) {
                 count += a64_count_load_vr(fn, a) + 1u;
             } else {
@@ -1015,7 +1116,15 @@ kernel void arm64_measure_insns(
             for (uint j = 0u; j < stack_args; j++) {
                 stack_w += a64_is_hw(fn, b + 8u + j) ? 1u : 2u;
             }
-            count += sp_adj * 2u + stack_w + reg_args + 2u;
+            uint arg_w = 0u;
+            for (uint i = 0u; i < reg_args; i++) {
+                uint vr = b + i;
+                if (!(a64_is_hw(fn, vr) && a64_hw_reg(fn, vr) == i)) {
+                    arg_w++;
+                }
+            }
+            uint ret_w = (a64_is_hw(fn, a) && a64_hw_reg(fn, a) == 0u) ? 0u : 1u;
+            count += sp_adj * 2u + stack_w + arg_w + 1u + ret_w;
             break;
         }
         case OP_RET:
@@ -1074,7 +1183,15 @@ kernel void arm64_measure_insns(
                 count += 1u;
             } else {
                 uint reg_args = (c < 8u) ? c : 8u;
-                count += reg_args + 2u;
+                uint arg_w = 0u;
+                for (uint i = 0u; i < reg_args; i++) {
+                    uint vr = b + i;
+                    if (!(a64_is_hw(fn, vr) && a64_hw_reg(fn, vr) == i)) {
+                        arg_w++;
+                    }
+                }
+                uint ret_w = (a64_is_hw(fn, a) && a64_hw_reg(fn, a) == 0u) ? 0u : 1u;
+                count += arg_w + 1u + ret_w;
             }
             break;
         case OP_LOAD8:
@@ -1152,9 +1269,19 @@ kernel void arm64_emit_code(
             break;
 
         case OP_LOAD_IMM: {
-            uint ra = a64_dst_vr(fn, a, 9u);
-            pos = a64_emit_load_imm32(arm64_words, pos, ra, imm);
-            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            if (a64_is_fp_reg(fn, a)) {
+                uint da = a64_fp_hw_reg(a);
+                if (imm == 0) {
+                    arm64_words[pos++] = a64_fmov_d_x(da, 31u);
+                } else {
+                    pos = a64_emit_load_imm32(arm64_words, pos, 9u, imm);
+                    arm64_words[pos++] = a64_fmov_d_x(da, 9u);
+                }
+            } else {
+                uint ra = a64_dst_vr(fn, a, 9u);
+                pos = a64_emit_load_imm32(arm64_words, pos, ra, imm);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            }
             break;
         }
 
@@ -1174,6 +1301,15 @@ kernel void arm64_emit_code(
         case OP_MOV:
             if (a == b) {
                 // no-op
+            } else if (a64_is_fp_reg(fn, a) && a64_is_fp_reg(fn, b)) {
+                arm64_words[pos++] = a64_fmov_d_d(a64_fp_hw_reg(a), a64_fp_hw_reg(b));
+            } else if (a64_is_fp_reg(fn, a)) {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                arm64_words[pos++] = a64_fmov_d_x(a64_fp_hw_reg(a), rb);
+            } else if (a64_is_fp_reg(fn, b)) {
+                uint ra = a64_dst_vr(fn, a, 9u);
+                arm64_words[pos++] = a64_fmov_x_d(ra, a64_fp_hw_reg(b));
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             } else if (a64_is_hw(fn, a) && a64_is_hw(fn, b)) {
                 arm64_words[pos++] = a64_mov_reg(a64_hw_reg(fn, a), a64_hw_reg(fn, b));
             } else if (a64_is_hw(fn, a)) {
@@ -1233,57 +1369,57 @@ kernel void arm64_emit_code(
         case OP_FSUB:
         case OP_FMUL:
         case OP_FDIV: {
-            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
-            uint rc = a64_emit_load_vr(arm64_words, pos, fn, c, 10u);
-            uint ra = a64_dst_vr(fn, a, 9u);
-            arm64_words[pos++] = a64_fmov_d_x(0u, rb);
-            arm64_words[pos++] = a64_fmov_d_x(1u, rc);
+            uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 0u, 9u);
+            uint dc = a64_emit_load_fp(arm64_words, pos, fn, c, 1u, 10u);
+            uint da = a64_dst_fp(fn, a, 0u);
             uint finsn = 0u;
-            if (op == OP_FADD)      finsn = a64_fadd(0u, 0u, 1u);
-            else if (op == OP_FSUB) finsn = a64_fsub(0u, 0u, 1u);
-            else if (op == OP_FMUL) finsn = a64_fmul(0u, 0u, 1u);
-            else                    finsn = a64_fdiv(0u, 0u, 1u);
+            if (op == OP_FADD)      finsn = a64_fadd(da, db, dc);
+            else if (op == OP_FSUB) finsn = a64_fsub(da, db, dc);
+            else if (op == OP_FMUL) finsn = a64_fmul(da, db, dc);
+            else                    finsn = a64_fdiv(da, db, dc);
             arm64_words[pos++] = finsn;
-            arm64_words[pos++] = a64_fmov_x_d(ra, 0u);
-            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            a64_emit_store_fp(arm64_words, pos, fn, a, da);
             break;
         }
 
         case OP_FNEG:
         case OP_FABS: {
-            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
-            uint ra = a64_dst_vr(fn, a, 9u);
-            arm64_words[pos++] = (op == OP_FNEG) ? a64_eor_imm_signbit(ra, rb) : a64_and_imm_clear_signbit(ra, rb);
-            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            if (a64_is_fp_reg(fn, a) || a64_is_fp_reg(fn, b)) {
+                uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 0u, 9u);
+                uint da = a64_dst_fp(fn, a, 0u);
+                arm64_words[pos++] = (op == OP_FNEG) ? a64_fneg(da, db) : a64_fabs(da, db);
+                a64_emit_store_fp(arm64_words, pos, fn, a, da);
+            } else {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                uint ra = a64_dst_vr(fn, a, 9u);
+                arm64_words[pos++] = (op == OP_FNEG) ? a64_eor_imm_signbit(ra, rb) : a64_and_imm_clear_signbit(ra, rb);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            }
             break;
         }
 
         case OP_FSQRT: {
-            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
-            uint ra = a64_dst_vr(fn, a, 9u);
-            arm64_words[pos++] = a64_fmov_d_x(0u, rb);
-            arm64_words[pos++] = a64_fsqrt(0u, 0u);
-            arm64_words[pos++] = a64_fmov_x_d(ra, 0u);
-            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 0u, 9u);
+            uint da = a64_dst_fp(fn, a, 0u);
+            arm64_words[pos++] = a64_fsqrt(da, db);
+            a64_emit_store_fp(arm64_words, pos, fn, a, da);
             break;
         }
 
         case OP_I64_TO_F64:
         case OP_U64_TO_F64: {
             uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
-            uint ra = a64_dst_vr(fn, a, 9u);
-            arm64_words[pos++] = (op == OP_I64_TO_F64) ? a64_scvtf(0u, rb) : a64_ucvtf(0u, rb);
-            arm64_words[pos++] = a64_fmov_x_d(ra, 0u);
-            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            uint da = a64_dst_fp(fn, a, 0u);
+            arm64_words[pos++] = (op == OP_I64_TO_F64) ? a64_scvtf(da, rb) : a64_ucvtf(da, rb);
+            a64_emit_store_fp(arm64_words, pos, fn, a, da);
             break;
         }
 
         case OP_F64_TO_I64:
         case OP_F64_TO_U64: {
-            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+            uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 0u, 9u);
             uint ra = a64_dst_vr(fn, a, 9u);
-            arm64_words[pos++] = a64_fmov_d_x(0u, rb);
-            arm64_words[pos++] = (op == OP_F64_TO_I64) ? a64_fcvtzs(ra, 0u) : a64_fcvtzu(ra, 0u);
+            arm64_words[pos++] = (op == OP_F64_TO_I64) ? a64_fcvtzs(ra, db) : a64_fcvtzu(ra, db);
             a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             break;
         }
@@ -1300,12 +1436,10 @@ kernel void arm64_emit_code(
             else if (op == OP_FLE) cond = A64_COND_LS; // C==0||Z==1 (false for NaN!)
             else if (op == OP_FGT) cond = A64_COND_GT; // Z==0&&N==V (false for NaN!)
             else if (op == OP_FGE) cond = A64_COND_GE; // N==V (false for NaN!)
-            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
-            uint rc = a64_emit_load_vr(arm64_words, pos, fn, c, 10u);
+            uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 0u, 9u);
+            uint dc = a64_emit_load_fp(arm64_words, pos, fn, c, 1u, 10u);
             uint ra = a64_dst_vr(fn, a, 9u);
-            arm64_words[pos++] = a64_fmov_d_x(0u, rb);
-            arm64_words[pos++] = a64_fmov_d_x(1u, rc);
-            arm64_words[pos++] = a64_fcmp(0u, 1u);
+            arm64_words[pos++] = a64_fcmp(db, dc);
             arm64_words[pos++] = a64_cset(ra, cond);
             a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             break;
@@ -1414,12 +1548,10 @@ kernel void arm64_emit_code(
                     target_word += fn_prolog_len;
                 }
             }
-            uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
             if ((c & CMP_FLAG_FLOAT) != 0u) {
-                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
-                arm64_words[pos++] = a64_fmov_d_x(0u, ra);
-                arm64_words[pos++] = a64_fmov_d_x(1u, rb);
-                arm64_words[pos++] = a64_fcmp(0u, 1u);
+                uint da = a64_emit_load_fp(arm64_words, pos, fn, a, 0u, 9u);
+                uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 1u, 10u);
+                arm64_words[pos++] = a64_fcmp(da, db);
                 uint jcond = a64_cmp_float_jump_cond(c);
                 if (short_br) {
                     int rel = int(target_word) - int(pos);
@@ -1429,26 +1561,31 @@ kernel void arm64_emit_code(
                     int rel = int(target_word) - int(pos);
                     arm64_words[pos++] = a64_b(rel);
                 }
-            } else if (a64_is_cmp_jz_cbz(c, b, short_br)) {
-                int rel = int(target_word) - int(pos);
-                bool jump_if_zero = (((c & 7u) == CMP_COND_NE) != ((c & CMP_FLAG_JNZ) != 0u));
-                arm64_words[pos++] = jump_if_zero ? a64_cbz(ra, rel) : a64_cbnz(ra, rel);
             } else {
-                if ((c & CMP_FLAG_IMM8) != 0u) {
-                    arm64_words[pos++] = a64_cmp_imm(ra, b);
-                } else {
-                    uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
-                    arm64_words[pos++] = a64_cmp_reg(ra, rb);
-                }
-                uint true_cond = a64_cmp_cond_to_a64(c);
-                uint jcond = ((c & CMP_FLAG_JNZ) != 0u) ? true_cond : (true_cond ^ 1u);
-                if (short_br) {
+                uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+                if (a64_is_cmp_jz_cbz(c, b, short_br)) {
                     int rel = int(target_word) - int(pos);
-                    arm64_words[pos++] = a64_b_cond(jcond, rel);
+                    bool jump_if_zero = (((c & 7u) == CMP_COND_NE) != ((c & CMP_FLAG_JNZ) != 0u));
+                    arm64_words[pos++] = jump_if_zero ? a64_cbz(ra, rel) : a64_cbnz(ra, rel);
                 } else {
-                    arm64_words[pos++] = a64_b_cond(jcond ^ 1u, 2);
-                    int rel = int(target_word) - int(pos);
-                    arm64_words[pos++] = a64_b(rel);
+                    if ((c & CMP_FLAG_IMM8) != 0u) {
+                        arm64_words[pos++] = ((c & CMP_FLAG_IMM_SH12) != 0u)
+                            ? a64_cmp_imm_sh12(ra, b)
+                            : a64_cmp_imm(ra, b);
+                    } else {
+                        uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                        arm64_words[pos++] = a64_cmp_reg(ra, rb);
+                    }
+                    uint true_cond = a64_cmp_cond_to_a64(c);
+                    uint jcond = ((c & CMP_FLAG_JNZ) != 0u) ? true_cond : (true_cond ^ 1u);
+                    if (short_br) {
+                        int rel = int(target_word) - int(pos);
+                        arm64_words[pos++] = a64_b_cond(jcond, rel);
+                    } else {
+                        arm64_words[pos++] = a64_b_cond(jcond ^ 1u, 2);
+                        int rel = int(target_word) - int(pos);
+                        arm64_words[pos++] = a64_b(rel);
+                    }
                 }
             }
             break;
@@ -1492,7 +1629,10 @@ kernel void arm64_emit_code(
             for (uint i = 0u; i < reg_args; i++) {
                 uint vr = b + i;
                 if (a64_is_hw(fn, vr)) {
-                    arm64_words[pos++] = a64_mov_reg(i, a64_hw_reg(fn, vr));
+                    uint src = a64_hw_reg(fn, vr);
+                    if (src != i) {
+                        arm64_words[pos++] = a64_mov_reg(i, src);
+                    }
                 } else {
                     arm64_words[pos++] = a64_ldr_uoff(i, 19u, vr - sb);
                 }
@@ -1505,7 +1645,10 @@ kernel void arm64_emit_code(
                 pos = a64_emit_add_sp(arm64_words, pos, stack_bytes, 9u);
             }
             if (a64_is_hw(fn, a)) {
-                arm64_words[pos++] = a64_mov_reg(a64_hw_reg(fn, a), 0u);
+                uint dst = a64_hw_reg(fn, a);
+                if (dst != 0u) {
+                    arm64_words[pos++] = a64_mov_reg(dst, 0u);
+                }
             } else {
                 arm64_words[pos++] = a64_str_uoff(0u, 19u, a - sb);
             }
@@ -1547,7 +1690,17 @@ kernel void arm64_emit_code(
         }
 
         case OP_LOAD64:
-            if (a64_is_scaled_uoff64(imm)) {
+            if (a64_is_fp_reg(fn, a)) {
+                uint da = a64_fp_hw_reg(a);
+                if (a64_is_scaled_uoff64(imm)) {
+                    uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                    arm64_words[pos++] = a64_ldr_d_uoff(da, rb, uint(imm) >> 3);
+                } else {
+                    uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                    pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, rb, 10u, imm);
+                    arm64_words[pos++] = a64_ldr_d_uoff(da, 9u, 0u);
+                }
+            } else if (a64_is_scaled_uoff64(imm)) {
                 uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
                 uint ra = a64_dst_vr(fn, a, 9u);
                 arm64_words[pos++] = a64_ldr_uoff(ra, rb, uint(imm) >> 3);
@@ -1562,7 +1715,17 @@ kernel void arm64_emit_code(
             break;
 
         case OP_STORE64:
-            if (a64_is_scaled_uoff64(imm)) {
+            if (a64_is_fp_reg(fn, b)) {
+                uint db = a64_fp_hw_reg(b);
+                if (a64_is_scaled_uoff64(imm)) {
+                    uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+                    arm64_words[pos++] = a64_str_d_uoff(db, ra, uint(imm) >> 3);
+                } else {
+                    uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+                    pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, ra, 10u, imm);
+                    arm64_words[pos++] = a64_str_d_uoff(db, 9u, 0u);
+                }
+            } else if (a64_is_scaled_uoff64(imm)) {
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                 uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
                 arm64_words[pos++] = a64_str_uoff(rb, ra, uint(imm) >> 3);
@@ -1649,7 +1812,10 @@ kernel void arm64_emit_code(
                 for (uint i = 0u; i < reg_args; i++) {
                     uint vr = b + i;
                     if (a64_is_hw(fn, vr)) {
-                        arm64_words[pos++] = a64_mov_reg(i, a64_hw_reg(fn, vr));
+                        uint src = a64_hw_reg(fn, vr);
+                        if (src != i) {
+                            arm64_words[pos++] = a64_mov_reg(i, src);
+                        }
                     } else {
                         arm64_words[pos++] = a64_ldr_uoff(i, 19u, vr - sb);
                     }
@@ -1658,7 +1824,10 @@ kernel void arm64_emit_code(
                 int rel = int(stub_word) - int(pos);
                 arm64_words[pos++] = a64_bl(rel);
                 if (a64_is_hw(fn, a)) {
-                    arm64_words[pos++] = a64_mov_reg(a64_hw_reg(fn, a), 0u);
+                    uint dst = a64_hw_reg(fn, a);
+                    if (dst != 0u) {
+                        arm64_words[pos++] = a64_mov_reg(dst, 0u);
+                    }
                 } else {
                     arm64_words[pos++] = a64_str_uoff(0u, 19u, a - sb);
                 }

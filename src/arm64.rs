@@ -58,6 +58,7 @@ pub const A64_FN_SHRINK_WRAP: u32 = 0x2000_0000;
 pub const A64_FN_LEAF_20: u32 = 0x1000_0000;
 pub const A64_FN_SCRATCH4: u32 = 0x0800_0000;
 pub const A64_FN_CALLEE_HW_SHIFT: u32 = 23;
+pub const A64_FN_SCRATCH_X0: u32 = 0x0040_0000;
 pub const A64_SHORT_FN_MAX: u32 = 16_384;
 
 /// Per-function GPU metadata uploaded to `arm64_measure_insns` and `arm64_emit_code` (16 bytes).
@@ -385,6 +386,21 @@ pub mod enc {
     }
 
     #[inline]
+    pub const fn fmov_d_d(dd: u32, dn: u32) -> u32 {
+        0x1E60_4000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn ldr_d_uoff(dt: u32, rn: u32, uimm12: u32) -> u32 {
+        0xFD40_0000 | ((uimm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (dt & 31)
+    }
+
+    #[inline]
+    pub const fn str_d_uoff(dt: u32, rn: u32, uimm12: u32) -> u32 {
+        0xFD00_0000 | ((uimm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (dt & 31)
+    }
+
+    #[inline]
     pub const fn fsqrt(dd: u32, dn: u32) -> u32 {
         0x1E61_C000 | ((dn & 31) << 5) | (dd & 31)
     }
@@ -422,6 +438,11 @@ pub mod enc {
     #[inline]
     pub const fn cmp_imm(rn: u32, imm12: u32) -> u32 {
         0xF100_001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5)
+    }
+
+    #[inline]
+    pub const fn cmp_imm_sh12(rn: u32, imm12: u32) -> u32 {
+        0xF140_001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5)
     }
 
     #[inline]
@@ -903,7 +924,11 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
         let end = start + f.code_len as usize;
         let mut max_used_plus1: u32 = f.param_count;
         let mut has_call = false;
+        let mut max_call_argc: u32 = 0;
         let mut has_alloca = false;
+        let mut fp_used_mask: u32 = 0;
+        let mut int_used_mask: u32 = 0;
+        let bit20 = |r: u32| -> u32 { if r < 20 { 1u32 << r } else { 0 } };
         for &word in &prog.code[start..end] {
             let (op, a, b, c, _imm) = decode_insn(word);
             let a_u = a as u32;
@@ -911,45 +936,101 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
             let c_u = c as u32;
             match op {
                 OP_NOP | OP_JMP | OP_RET_VOID | OP_TRAP => {}
-                OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET | OP_RODATA_ADDR => {
+                OP_LOAD_IMM | OP_RET => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
+                }
+                OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RODATA_ADDR => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    int_used_mask |= bit20(a_u);
                 }
                 OP_ALLOCA => {
                     has_alloca = true;
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    int_used_mask |= bit20(a_u);
                 }
-                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
-                | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64
-                | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                OP_MOV => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                }
+                OP_LOAD64 => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    int_used_mask |= bit20(b_u);
+                }
+                OP_STORE64 => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    int_used_mask |= bit20(a_u);
+                }
+                OP_FNEG | OP_FSQRT | OP_FABS => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    fp_used_mask |= bit20(a_u) | bit20(b_u);
+                }
+                OP_I64_TO_F64 | OP_U64_TO_F64 => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    fp_used_mask |= bit20(a_u);
+                    int_used_mask |= bit20(b_u);
+                }
+                OP_F64_TO_I64 | OP_F64_TO_U64 => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    int_used_mask |= bit20(a_u);
+                    fp_used_mask |= bit20(b_u);
+                }
+                OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1);
+                    fp_used_mask |= bit20(a_u) | bit20(b_u) | bit20(c_u);
+                }
+                OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1);
+                    int_used_mask |= bit20(a_u);
+                    fp_used_mask |= bit20(b_u) | bit20(c_u);
+                }
+                OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_STORE8 | OP_ADD_IMM | OP_SHL_IMM
+                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    int_used_mask |= bit20(a_u) | bit20(b_u);
                 }
                 OP_STORE_IDX8 => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    int_used_mask |= bit20(a_u) | bit20(b_u);
                     if _imm == 0 {
                         max_used_plus1 = max_used_plus1.max(c_u + 1);
+                        int_used_mask |= bit20(c_u);
                     }
                 }
                 OP_BOUNDS_CHK => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    int_used_mask |= bit20(a_u);
                     if c == 0 {
                         max_used_plus1 = max_used_plus1.max(b_u + 1);
+                        int_used_mask |= bit20(b_u);
                     }
                 }
                 OP_CMP_JZ => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
-                    if (c & CMP_FLAG_IMM8) == 0 {
+                    if (c & CMP_FLAG_FLOAT) != 0 {
                         max_used_plus1 = max_used_plus1.max(b_u + 1);
+                        fp_used_mask |= bit20(a_u) | bit20(b_u);
+                    } else {
+                        int_used_mask |= bit20(a_u);
+                        if (c & CMP_FLAG_IMM8) == 0 {
+                            max_used_plus1 = max_used_plus1.max(b_u + 1);
+                            int_used_mask |= bit20(b_u);
+                        }
                     }
                 }
                 OP_CALL | OP_EXTERN_CALL => {
                     has_call = true;
+                    max_call_argc = max_call_argc.max(c_u);
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    int_used_mask |= bit20(a_u);
                     if c_u > 0 {
                         max_used_plus1 = max_used_plus1.max(b_u + c_u);
+                        for k in 0..c_u {
+                            int_used_mask |= bit20(b_u + k);
+                        }
                     }
                 }
                 _ => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1);
+                    int_used_mask |= bit20(a_u) | bit20(b_u) | bit20(c_u);
                 }
             }
         }
@@ -964,11 +1045,26 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                 if highest_cross <= 8 {
                     let callee_hw = highest_cross.max(f.param_count.saturating_sub(4)).min(eff_regs);
                     flags |= A64_FN_SCRATCH4 | (callee_hw << A64_FN_CALLEE_HW_SHIFT);
+                    if max_call_argc <= 1 {
+                        flags |= A64_FN_SCRATCH_X0;
+                    }
                 }
             }
         }
         if !has_alloca {
             flags |= A64_FN_NO_ALLOCA;
+        }
+        // Promote pure-FP non-param virtual registers directly into zero-prologue hardware `d`-registers
+        // (`d2..d7, d16..d29`) in leaf functions (`LEAF_FAST` / `LEAF_20`), packed into `param_count >> 9`.
+        let mut fp_mask = 0u32;
+        if (flags & (A64_FN_LEAF_FAST | A64_FN_LEAF_20)) != 0 {
+            let lim = if (flags & A64_FN_LEAF_FAST) != 0 { eff_regs.min(12) } else { eff_regs.min(20) };
+            let pure_fp = fp_used_mask & !int_used_mask;
+            for r in f.param_count..lim {
+                if ((pure_fp >> r) & 1) != 0 {
+                    fp_mask |= 1u32 << r;
+                }
+            }
         }
         // Early-exit shrink-wrapping: if insn 0 is `CMP_JZ(param, param/#imm) -> +2` and insn 1 is
         // `RET param` / `RET_VOID`, and no other branch targets insns 0..=2, run insns 0..1 on
@@ -1003,7 +1099,7 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
         metas.push(Arm64FnMeta {
             pc: f.pc,
             code_len: f.code_len,
-            param_count: f.param_count,
+            param_count: (f.param_count & 0x1FF) | (fp_mask << 9),
             max_regs: eff_regs | flags,
         });
     }
@@ -1460,7 +1556,7 @@ impl Drop for Arm64Jit {
 mod cpu_ref {
     use super::enc::*;
     use super::{
-        A64_FN_CALLEE_HW_SHIFT, A64_FN_LEAF_20, A64_FN_LEAF_FAST, A64_FN_NO_ALLOCA, A64_FN_SCRATCH4,
+        A64_FN_CALLEE_HW_SHIFT, A64_FN_LEAF_20, A64_FN_LEAF_FAST, A64_FN_NO_ALLOCA, A64_FN_SCRATCH_X0, A64_FN_SCRATCH4,
         A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta,
     };
     use super::{RT_NUM_BUILTINS, RT_STUB_WORDS, rodata_word, rt_table_word};
@@ -1647,8 +1743,23 @@ mod cpu_ref {
     }
 
     #[inline]
+    fn fn_param_count(f: Arm64FnMeta) -> u32 {
+        f.param_count & 0x1FF
+    }
+
+    #[inline]
+    fn is_fp_reg(f: Arm64FnMeta, r: u32) -> bool {
+        r < 20 && (((f.param_count >> 9) >> r) & 1) != 0
+    }
+
+    #[inline]
+    fn fp_hw_reg(r: u32) -> u32 {
+        if r < 6 { 2 + r } else { 16 + (r - 6) }
+    }
+
+    #[inline]
     fn fn_eff_regs(f: Arm64FnMeta) -> u32 {
-        (f.max_regs & 0xFFFF).max(f.param_count).clamp(1, 256)
+        (f.max_regs & 0xFFFF).max(fn_param_count(f)).clamp(1, 256)
     }
 
     #[inline]
@@ -1726,7 +1837,13 @@ mod cpu_ref {
             }
         } else if is_scratch4(f) {
             let c = fn_callee_hw(f);
-            if r < c { 20 + r } else { 12 + (r - c) }
+            if r < c {
+                20 + r
+            } else if (f.max_regs & A64_FN_SCRATCH_X0) != 0 {
+                if r == c { 0 } else { 12 + (r - c - 1) }
+            } else {
+                12 + (r - c)
+            }
         } else {
             20 + r
         }
@@ -1762,6 +1879,42 @@ mod cpu_ref {
         if !is_hw(f, r) {
             out[*pos] = str_uoff(val_reg, 19, r - fn_spill_base(f));
             *pos += 1;
+        }
+    }
+
+    #[inline]
+    fn count_load_fp(f: Arm64FnMeta, r: u32) -> u32 {
+        if is_fp_reg(f, r) { 0 } else { count_load_vr(f, r) + 1 }
+    }
+
+    #[inline]
+    fn count_store_fp(f: Arm64FnMeta, r: u32) -> u32 {
+        if is_fp_reg(f, r) { 0 } else { 1 + count_store_vr(f, r) }
+    }
+
+    #[inline]
+    fn dst_fp(f: Arm64FnMeta, r: u32, d_tmp: u32) -> u32 {
+        if is_fp_reg(f, r) { fp_hw_reg(r) } else { d_tmp }
+    }
+
+    #[inline]
+    fn emit_load_fp(out: &mut [u32], pos: &mut usize, f: Arm64FnMeta, r: u32, d_tmp: u32, gpr_tmp: u32) -> u32 {
+        if is_fp_reg(f, r) {
+            return fp_hw_reg(r);
+        }
+        let rb = emit_load_vr(out, pos, f, r, gpr_tmp);
+        out[*pos] = fmov_d_x(d_tmp, rb);
+        *pos += 1;
+        d_tmp
+    }
+
+    #[inline]
+    fn emit_store_fp(out: &mut [u32], pos: &mut usize, f: Arm64FnMeta, r: u32, d_val: u32) {
+        if !is_fp_reg(f, r) {
+            let ra = dst_vr(f, r, 9);
+            out[*pos] = fmov_x_d(ra, d_val);
+            *pos += 1;
+            emit_store_vr(out, pos, f, r, ra);
         }
     }
 
@@ -1820,7 +1973,7 @@ mod cpu_ref {
     #[inline]
     fn is_cmp_jz_cbz(c_u8: u8, b: u32, short_br: bool) -> bool {
         short_br
-            && (c_u8 & CMP_FLAG_FLOAT) == 0
+            && (c_u8 & (CMP_FLAG_FLOAT | CMP_FLAG_IMM_SH12)) == 0
             && (c_u8 & CMP_FLAG_IMM8) != 0
             && b == 0
             && ((c_u8 & 7) == CMP_COND_EQ || (c_u8 & 7) == CMP_COND_NE)
@@ -1841,9 +1994,16 @@ mod cpu_ref {
         let fixed_sp = fn_fixed_sp(f);
         let hw_pairs = fn_hw_pairs(f);
         let spill_bytes = fn_spill_bytes(f);
-        let reg_args = if leaf20 { 0 } else { f.param_count.min(8) };
-        let stack_args = if leaf20 { 0 } else { f.param_count.saturating_sub(8) };
-        let mut words = (if fixed_sp { 1 } else { 2 }) + hw_pairs + reg_args + stack_args * 2;
+        let pcnt = fn_param_count(f);
+        let reg_args = if leaf20 { 0 } else { pcnt.min(8) };
+        let stack_args = if leaf20 { 0 } else { pcnt.saturating_sub(8) };
+        let mut param_movs = 0u32;
+        for i in 0..reg_args {
+            if hw_reg(f, i) != i {
+                param_movs += 1;
+            }
+        }
+        let mut words = (if fixed_sp { 1 } else { 2 }) + hw_pairs + param_movs + stack_args * 2;
         if needs_x19 {
             words += 2 + count_adjust_sp(spill_bytes);
         }
@@ -1884,13 +2044,17 @@ mod cpu_ref {
             pos += 1;
         }
         if !leaf20 {
-            let reg_args = f.param_count.min(8);
+            let pcnt = fn_param_count(f);
+            let reg_args = pcnt.min(8);
             for i in 0..reg_args {
-                out[pos] = mov_reg(hw_reg(f, i), i);
-                pos += 1;
+                let dst = hw_reg(f, i);
+                if dst != i {
+                    out[pos] = mov_reg(dst, i);
+                    pos += 1;
+                }
             }
-            if f.param_count > 8 {
-                let stack_args = f.param_count - 8;
+            if pcnt > 8 {
+                let stack_args = pcnt - 8;
                 for j in 0..stack_args {
                     out[pos] = ldr_uoff(9, 29, save_slots + j);
                     pos += 1;
@@ -1905,12 +2069,12 @@ mod cpu_ref {
     #[inline]
     fn count_epilogue(f: Arm64FnMeta, op: u8, a: u32) -> u32 {
         if is_leaf_fast(f) {
-            return if op == OP_RET && a == 0 { 1 } else { 2 };
+            return if op == OP_RET && !is_fp_reg(f, a) && a == 0 { 1 } else { 2 };
         }
         let hw_pairs = fn_hw_pairs(f);
         let x19_w = u32::from(fn_needs_x19(f));
         let sp_w = u32::from(!fn_fixed_sp(f));
-        let ret_w = if op == OP_RET && is_hw(f, a) && hw_reg(f, a) == 0 { 0 } else { 1 };
+        let ret_w = if op == OP_RET && !is_fp_reg(f, a) && is_hw(f, a) && hw_reg(f, a) == 0 { 0 } else { 1 };
         2 + ret_w + sp_w + hw_pairs + x19_w
     }
 
@@ -1918,10 +2082,15 @@ mod cpu_ref {
     fn emit_epilogue(out: &mut [u32], mut pos: usize, f: Arm64FnMeta, op: u8, a: u32) -> usize {
         if is_leaf_fast(f) {
             if op == OP_RET {
-                let ra = hw_reg(f, a);
-                if ra != 0 {
-                    out[pos] = mov_reg(0, ra);
+                if is_fp_reg(f, a) {
+                    out[pos] = fmov_x_d(0, fp_hw_reg(a));
                     pos += 1;
+                } else {
+                    let ra = hw_reg(f, a);
+                    if ra != 0 {
+                        out[pos] = mov_reg(0, ra);
+                        pos += 1;
+                    }
                 }
             } else {
                 out[pos] = movz(0, 0, 0);
@@ -1938,7 +2107,10 @@ mod cpu_ref {
         let frame_base = if fixed_sp { 31 } else { 29 };
 
         if op == OP_RET {
-            if is_hw(f, a) {
+            if is_fp_reg(f, a) {
+                out[pos] = fmov_x_d(0, fp_hw_reg(a));
+                pos += 1;
+            } else if is_hw(f, a) {
                 let ra = hw_reg(f, a);
                 if ra != 0 {
                     out[pos] = mov_reg(0, ra);
@@ -2009,11 +2181,23 @@ mod cpu_ref {
 
         count += match op {
             OP_NOP => 1,
-            OP_LOAD_IMM => count_load_imm32(imm) + count_store_vr(f, a),
+            OP_LOAD_IMM => {
+                if is_fp_reg(f, a) {
+                    if imm == 0 { 1 } else { count_load_imm32(imm) + 1 }
+                } else {
+                    count_load_imm32(imm) + count_store_vr(f, a)
+                }
+            }
             OP_LOAD_HI32 => count_load_vr(f, a) + if imm == 0 { 1 } else { 2 } + count_store_vr(f, a),
             OP_MOV => {
                 if a == b {
                     0
+                } else if is_fp_reg(f, a) && is_fp_reg(f, b) {
+                    1
+                } else if is_fp_reg(f, a) {
+                    count_load_vr(f, b) + 1
+                } else if is_fp_reg(f, b) {
+                    1 + count_store_vr(f, a)
                 } else if is_hw(f, a) || is_hw(f, b) {
                     1
                 } else {
@@ -2023,14 +2207,25 @@ mod cpu_ref {
             OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
             | OP_LSHR => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
             OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
-            OP_NEG | OP_BIT_NOT | OP_FNEG | OP_FABS | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
-            | OP_ROR_IMM => count_load_vr(f, b) + 1 + count_store_vr(f, a),
-            OP_NOT | OP_BOOL_NORM | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
-                count_load_vr(f, b) + 2 + count_store_vr(f, a)
+            OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                count_load_vr(f, b) + 1 + count_store_vr(f, a)
             }
-            OP_FSQRT => count_load_vr(f, b) + 3 + count_store_vr(f, a),
-            OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV | OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
-                count_load_vr(f, b) + count_load_vr(f, c) + 4 + count_store_vr(f, a)
+            OP_FNEG | OP_FABS => {
+                if is_fp_reg(f, a) || is_fp_reg(f, b) {
+                    count_load_fp(f, b) + 1 + count_store_fp(f, a)
+                } else {
+                    count_load_vr(f, b) + 1 + count_store_vr(f, a)
+                }
+            }
+            OP_NOT | OP_BOOL_NORM => count_load_vr(f, b) + 2 + count_store_vr(f, a),
+            OP_I64_TO_F64 | OP_U64_TO_F64 => count_load_vr(f, b) + 1 + count_store_fp(f, a),
+            OP_F64_TO_I64 | OP_F64_TO_U64 => count_load_fp(f, b) + 1 + count_store_vr(f, a),
+            OP_FSQRT => count_load_fp(f, b) + 1 + count_store_fp(f, a),
+            OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
+                count_load_fp(f, b) + count_load_fp(f, c) + 1 + count_store_fp(f, a)
+            }
+            OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
+                count_load_fp(f, b) + count_load_fp(f, c) + 2 + count_store_vr(f, a)
             }
             OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE | OP_ULT | OP_ULE | OP_UGT | OP_UGE => {
                 count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a)
@@ -2039,7 +2234,7 @@ mod cpu_ref {
             OP_JZ | OP_JNZ => count_load_vr(f, a) + if short_br { 1 } else { 2 },
             OP_CMP_JZ => {
                 if (c_u8 & CMP_FLAG_FLOAT) != 0 {
-                    count_load_vr(f, a) + count_load_vr(f, b) + 3 + if short_br { 1 } else { 2 }
+                    count_load_fp(f, a) + count_load_fp(f, b) + 1 + if short_br { 1 } else { 2 }
                 } else if is_cmp_jz_cbz(c_u8, b, short_br) {
                     count_load_vr(f, a) + 1
                 } else {
@@ -2064,7 +2259,15 @@ mod cpu_ref {
                 for j in 0..stack_args {
                     stack_w += if is_hw(f, b + 8 + j) { 1 } else { 2 };
                 }
-                sp_adj * 2 + stack_w + reg_args + 2
+                let mut arg_w = 0u32;
+                for i in 0..reg_args {
+                    let vr = b + i;
+                    if !(is_hw(f, vr) && hw_reg(f, vr) == i) {
+                        arg_w += 1;
+                    }
+                }
+                let ret_w = if is_hw(f, a) && hw_reg(f, a) == 0 { 0 } else { 1 };
+                sp_adj * 2 + stack_w + arg_w + 1 + ret_w
             }
             OP_RET | OP_RET_VOID => count_epilogue(f, op, a),
             OP_ALLOCA => {
@@ -2111,7 +2314,16 @@ mod cpu_ref {
                 if imm < 0 || (imm as u32) >= RT_NUM_BUILTINS {
                     1
                 } else {
-                    c.min(8) + 2
+                    let reg_args = c.min(8);
+                    let mut arg_w = 0u32;
+                    for i in 0..reg_args {
+                        let vr = b + i;
+                        if !(is_hw(f, vr) && hw_reg(f, vr) == i) {
+                            arg_w += 1;
+                        }
+                    }
+                    let ret_w = if is_hw(f, a) && hw_reg(f, a) == 0 { 0 } else { 1 };
+                    arg_w + 1 + ret_w
                 }
             }
             OP_LOAD8 => {
@@ -2176,9 +2388,21 @@ mod cpu_ref {
                 pos += 1;
             }
             OP_LOAD_IMM => {
-                let ra = dst_vr(f, a, 9);
-                pos = emit_load_imm32(out, pos, ra, imm);
-                emit_store_vr(out, &mut pos, f, a, ra);
+                if is_fp_reg(f, a) {
+                    let da = fp_hw_reg(a);
+                    if imm == 0 {
+                        out[pos] = fmov_d_x(da, 31);
+                        pos += 1;
+                    } else {
+                        pos = emit_load_imm32(out, pos, 9, imm);
+                        out[pos] = fmov_d_x(da, 9);
+                        pos += 1;
+                    }
+                } else {
+                    let ra = dst_vr(f, a, 9);
+                    pos = emit_load_imm32(out, pos, ra, imm);
+                    emit_store_vr(out, &mut pos, f, a, ra);
+                }
             }
             OP_LOAD_HI32 => {
                 let hi = imm as u32;
@@ -2197,6 +2421,18 @@ mod cpu_ref {
             OP_MOV => {
                 if a == b {
                     // no-op
+                } else if is_fp_reg(f, a) && is_fp_reg(f, b) {
+                    out[pos] = fmov_d_d(fp_hw_reg(a), fp_hw_reg(b));
+                    pos += 1;
+                } else if is_fp_reg(f, a) {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    out[pos] = fmov_d_x(fp_hw_reg(a), rb);
+                    pos += 1;
+                } else if is_fp_reg(f, b) {
+                    let ra = dst_vr(f, a, 9);
+                    out[pos] = fmov_x_d(ra, fp_hw_reg(b));
+                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
                 } else if is_hw(f, a) && is_hw(f, b) {
                     out[pos] = mov_reg(hw_reg(f, a), hw_reg(f, b));
                     pos += 1;
@@ -2247,58 +2483,52 @@ mod cpu_ref {
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
-                let rb = emit_load_vr(out, &mut pos, f, b, 9);
-                let rc = emit_load_vr(out, &mut pos, f, c, 10);
-                let ra = dst_vr(f, a, 9);
-                out[pos] = fmov_d_x(0, rb);
-                pos += 1;
-                out[pos] = fmov_d_x(1, rc);
-                pos += 1;
+                let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
+                let dc = emit_load_fp(out, &mut pos, f, c, 1, 10);
+                let da = dst_fp(f, a, 0);
                 out[pos] = match op {
-                    OP_FADD => fadd(0, 0, 1),
-                    OP_FSUB => fsub(0, 0, 1),
-                    OP_FMUL => fmul(0, 0, 1),
-                    OP_FDIV => fdiv(0, 0, 1),
+                    OP_FADD => fadd(da, db, dc),
+                    OP_FSUB => fsub(da, db, dc),
+                    OP_FMUL => fmul(da, db, dc),
+                    OP_FDIV => fdiv(da, db, dc),
                     _ => unreachable!(),
                 };
                 pos += 1;
-                out[pos] = fmov_x_d(ra, 0);
-                pos += 1;
-                emit_store_vr(out, &mut pos, f, a, ra);
+                emit_store_fp(out, &mut pos, f, a, da);
             }
             OP_FNEG | OP_FABS => {
-                let rb = emit_load_vr(out, &mut pos, f, b, 9);
-                let ra = dst_vr(f, a, 9);
-                out[pos] = if op == OP_FNEG { eor_imm_signbit(ra, rb) } else { and_imm_clear_signbit(ra, rb) };
-                pos += 1;
-                emit_store_vr(out, &mut pos, f, a, ra);
+                if is_fp_reg(f, a) || is_fp_reg(f, b) {
+                    let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
+                    let da = dst_fp(f, a, 0);
+                    out[pos] = if op == OP_FNEG { fneg(da, db) } else { fabs(da, db) };
+                    pos += 1;
+                    emit_store_fp(out, &mut pos, f, a, da);
+                } else {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    let ra = dst_vr(f, a, 9);
+                    out[pos] = if op == OP_FNEG { eor_imm_signbit(ra, rb) } else { and_imm_clear_signbit(ra, rb) };
+                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
+                }
             }
             OP_FSQRT => {
-                let rb = emit_load_vr(out, &mut pos, f, b, 9);
-                let ra = dst_vr(f, a, 9);
-                out[pos] = fmov_d_x(0, rb);
+                let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
+                let da = dst_fp(f, a, 0);
+                out[pos] = fsqrt(da, db);
                 pos += 1;
-                out[pos] = fsqrt(0, 0);
-                pos += 1;
-                out[pos] = fmov_x_d(ra, 0);
-                pos += 1;
-                emit_store_vr(out, &mut pos, f, a, ra);
+                emit_store_fp(out, &mut pos, f, a, da);
             }
             OP_I64_TO_F64 | OP_U64_TO_F64 => {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
-                let ra = dst_vr(f, a, 9);
-                out[pos] = if op == OP_I64_TO_F64 { scvtf(0, rb) } else { ucvtf(0, rb) };
+                let da = dst_fp(f, a, 0);
+                out[pos] = if op == OP_I64_TO_F64 { scvtf(da, rb) } else { ucvtf(da, rb) };
                 pos += 1;
-                out[pos] = fmov_x_d(ra, 0);
-                pos += 1;
-                emit_store_vr(out, &mut pos, f, a, ra);
+                emit_store_fp(out, &mut pos, f, a, da);
             }
             OP_F64_TO_I64 | OP_F64_TO_U64 => {
-                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
                 let ra = dst_vr(f, a, 9);
-                out[pos] = fmov_d_x(0, rb);
-                pos += 1;
-                out[pos] = if op == OP_F64_TO_I64 { fcvtzs(ra, 0) } else { fcvtzu(ra, 0) };
+                out[pos] = if op == OP_F64_TO_I64 { fcvtzs(ra, db) } else { fcvtzu(ra, db) };
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
@@ -2312,14 +2542,10 @@ mod cpu_ref {
                     OP_FGE => COND_GE,
                     _ => unreachable!(),
                 };
-                let rb = emit_load_vr(out, &mut pos, f, b, 9);
-                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
+                let dc = emit_load_fp(out, &mut pos, f, c, 1, 10);
                 let ra = dst_vr(f, a, 9);
-                out[pos] = fmov_d_x(0, rb);
-                pos += 1;
-                out[pos] = fmov_d_x(1, rc);
-                pos += 1;
-                out[pos] = fcmp(0, 1);
+                out[pos] = fcmp(db, dc);
                 pos += 1;
                 out[pos] = cset(ra, cond);
                 pos += 1;
@@ -2418,14 +2644,10 @@ mod cpu_ref {
                         target_word += fn_prolog_len;
                     }
                 }
-                let ra = emit_load_vr(out, &mut pos, f, a, 9);
                 if (c_u8 & CMP_FLAG_FLOAT) != 0 {
-                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
-                    out[pos] = fmov_d_x(0, ra);
-                    pos += 1;
-                    out[pos] = fmov_d_x(1, rb);
-                    pos += 1;
-                    out[pos] = fcmp(0, 1);
+                    let da = emit_load_fp(out, &mut pos, f, a, 0, 9);
+                    let db = emit_load_fp(out, &mut pos, f, b, 1, 10);
+                    out[pos] = fcmp(da, db);
                     pos += 1;
                     let jcond = cmp_float_jump_cond(c);
                     if short_br {
@@ -2439,32 +2661,36 @@ mod cpu_ref {
                         out[pos] = self::b(rel);
                         pos += 1;
                     }
-                } else if is_cmp_jz_cbz(c_u8, b, short_br) {
-                    let rel = (target_word as i32) - (pos as i32);
-                    let jump_if_zero = ((c_u8 & 7) == CMP_COND_NE) ^ ((c_u8 & CMP_FLAG_JNZ) != 0);
-                    out[pos] = if jump_if_zero { cbz(ra, rel) } else { cbnz(ra, rel) };
-                    pos += 1;
                 } else {
-                    if (c_u8 & CMP_FLAG_IMM8) != 0 {
-                        out[pos] = cmp_imm(ra, b);
+                    let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                    if is_cmp_jz_cbz(c_u8, b, short_br) {
+                        let rel = (target_word as i32) - (pos as i32);
+                        let jump_if_zero = ((c_u8 & 7) == CMP_COND_NE) ^ ((c_u8 & CMP_FLAG_JNZ) != 0);
+                        out[pos] = if jump_if_zero { cbz(ra, rel) } else { cbnz(ra, rel) };
                         pos += 1;
                     } else {
-                        let rb = emit_load_vr(out, &mut pos, f, b, 10);
-                        out[pos] = cmp_reg(ra, rb);
-                        pos += 1;
-                    }
-                    let true_cond = cmp_cond_to_a64(c);
-                    let jcond = if (c_u8 & CMP_FLAG_JNZ) != 0 { true_cond } else { true_cond ^ 1 };
-                    if short_br {
-                        let rel = (target_word as i32) - (pos as i32);
-                        out[pos] = b_cond(jcond, rel);
-                        pos += 1;
-                    } else {
-                        out[pos] = b_cond(jcond ^ 1, 2);
-                        pos += 1;
-                        let rel = (target_word as i32) - (pos as i32);
-                        out[pos] = self::b(rel);
-                        pos += 1;
+                        if (c_u8 & CMP_FLAG_IMM8) != 0 {
+                            out[pos] =
+                                if (c_u8 & CMP_FLAG_IMM_SH12) != 0 { cmp_imm_sh12(ra, b) } else { cmp_imm(ra, b) };
+                            pos += 1;
+                        } else {
+                            let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                            out[pos] = cmp_reg(ra, rb);
+                            pos += 1;
+                        }
+                        let true_cond = cmp_cond_to_a64(c);
+                        let jcond = if (c_u8 & CMP_FLAG_JNZ) != 0 { true_cond } else { true_cond ^ 1 };
+                        if short_br {
+                            let rel = (target_word as i32) - (pos as i32);
+                            out[pos] = b_cond(jcond, rel);
+                            pos += 1;
+                        } else {
+                            out[pos] = b_cond(jcond ^ 1, 2);
+                            pos += 1;
+                            let rel = (target_word as i32) - (pos as i32);
+                            out[pos] = self::b(rel);
+                            pos += 1;
+                        }
                     }
                 }
             }
@@ -2511,8 +2737,16 @@ mod cpu_ref {
                 }
                 for i in 0..reg_args {
                     let vr = b + i;
-                    out[pos] = if is_hw(f, vr) { mov_reg(i, hw_reg(f, vr)) } else { ldr_uoff(i, 19, vr - sb) };
-                    pos += 1;
+                    if is_hw(f, vr) {
+                        let src = hw_reg(f, vr);
+                        if src != i {
+                            out[pos] = mov_reg(i, src);
+                            pos += 1;
+                        }
+                    } else {
+                        out[pos] = ldr_uoff(i, 19, vr - sb);
+                        pos += 1;
+                    }
                 }
                 let target_mir = imm as u32;
                 let target_word = if target_mir < total_insns { offsets[target_mir as usize] } else { pos as u32 };
@@ -2522,8 +2756,16 @@ mod cpu_ref {
                 if stack_args > 0 {
                     pos = emit_add_sp(out, pos, stack_bytes, 9);
                 }
-                out[pos] = if is_hw(f, a) { mov_reg(hw_reg(f, a), 0) } else { str_uoff(0, 19, a - sb) };
-                pos += 1;
+                if is_hw(f, a) {
+                    let dst = hw_reg(f, a);
+                    if dst != 0 {
+                        out[pos] = mov_reg(dst, 0);
+                        pos += 1;
+                    }
+                } else {
+                    out[pos] = str_uoff(0, 19, a - sb);
+                    pos += 1;
+                }
             }
             OP_RET | OP_RET_VOID => {
                 pos = emit_epilogue(out, pos, f, op, a);
@@ -2568,7 +2810,19 @@ mod cpu_ref {
                 }
             }
             OP_LOAD64 => {
-                if is_scaled_uoff64(imm) {
+                if is_fp_reg(f, a) {
+                    let da = fp_hw_reg(a);
+                    if is_scaled_uoff64(imm) {
+                        let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                        out[pos] = ldr_d_uoff(da, rb, (imm as u32) >> 3);
+                        pos += 1;
+                    } else {
+                        let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                        pos = emit_add_imm32_reg(out, pos, 9, rb, 10, imm);
+                        out[pos] = ldr_d_uoff(da, 9, 0);
+                        pos += 1;
+                    }
+                } else if is_scaled_uoff64(imm) {
                     let rb = emit_load_vr(out, &mut pos, f, b, 9);
                     let ra = dst_vr(f, a, 9);
                     out[pos] = ldr_uoff(ra, rb, (imm as u32) >> 3);
@@ -2584,7 +2838,19 @@ mod cpu_ref {
                 }
             }
             OP_STORE64 => {
-                if is_scaled_uoff64(imm) {
+                if is_fp_reg(f, b) {
+                    let db = fp_hw_reg(b);
+                    if is_scaled_uoff64(imm) {
+                        let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                        out[pos] = str_d_uoff(db, ra, (imm as u32) >> 3);
+                        pos += 1;
+                    } else {
+                        let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                        pos = emit_add_imm32_reg(out, pos, 9, ra, 10, imm);
+                        out[pos] = str_d_uoff(db, 9, 0);
+                        pos += 1;
+                    }
+                } else if is_scaled_uoff64(imm) {
                     let ra = emit_load_vr(out, &mut pos, f, a, 9);
                     let rb = emit_load_vr(out, &mut pos, f, b, 10);
                     out[pos] = str_uoff(rb, ra, (imm as u32) >> 3);
@@ -2668,15 +2934,31 @@ mod cpu_ref {
                     let sb = fn_spill_base(f);
                     for i in 0..reg_args {
                         let vr = b + i;
-                        out[pos] = if is_hw(f, vr) { mov_reg(i, hw_reg(f, vr)) } else { ldr_uoff(i, 19, vr - sb) };
-                        pos += 1;
+                        if is_hw(f, vr) {
+                            let src = hw_reg(f, vr);
+                            if src != i {
+                                out[pos] = mov_reg(i, src);
+                                pos += 1;
+                            }
+                        } else {
+                            out[pos] = ldr_uoff(i, 19, vr - sb);
+                            pos += 1;
+                        }
                     }
                     let stub_word = rt_table_word(total_arm64_words) + (imm as u32) * RT_STUB_WORDS;
                     let rel = (stub_word as i32) - (pos as i32);
                     out[pos] = bl(rel);
                     pos += 1;
-                    out[pos] = if is_hw(f, a) { mov_reg(hw_reg(f, a), 0) } else { str_uoff(0, 19, a - sb) };
-                    pos += 1;
+                    if is_hw(f, a) {
+                        let dst = hw_reg(f, a);
+                        if dst != 0 {
+                            out[pos] = mov_reg(dst, 0);
+                            pos += 1;
+                        }
+                    } else {
+                        out[pos] = str_uoff(0, 19, a - sb);
+                        pos += 1;
+                    }
                 }
             }
             OP_LOAD8 => {
@@ -3787,5 +4069,77 @@ mod tests {
         assert_eq!(jit.call("cbz_and_small_alloca", &[0]).unwrap(), 77);
         assert_eq!(jit.call("cbz_and_small_alloca", &[5]).unwrap(), 99);
         assert_eq!(jit.call("cbz_and_small_alloca", &[-1]).unwrap(), 99);
+    }
+
+    #[test]
+    fn test_jit_m13_fp_dreg_promotion_and_scratch_x0() {
+        // 1. Leaf FP loop with pure-FP virtual regs (r2, r3, r4, r5, r6) promoted directly to hardware `d`-regs!
+        // Computes sum_{k=1..=n} sqrt((k as f64) * 2.5 + 0.5) stored/loaded through stack slot.
+        let fp_loop = vec![
+            encode_insn(OP_ALLOCA, 1, 0, 0, 16),           // r1 = stack slot (int)
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),          // r2 = 0.0 (pure FP -> d-reg!)
+            encode_insn(OP_STORE64, 1, 2, 0, 0),           // [r1 + 0] = 0.0 (STR d, [x])
+            encode_insn(OP_LOAD_IMM, 7, 0, 0, 1),          // r7 = k = 1 (int)
+            encode_insn(OP_CMP_JZ, 7, 0, CMP_COND_LE, 14), // if !(k <= n) -> 18
+            encode_insn(OP_I64_TO_F64, 3, 7, 0, 0),        // r3 = k as f64 (pure FP -> d-reg!)
+            encode_insn(OP_LOAD_IMM, 8, 0, 0, 5),          // r8 = 5 (int)
+            encode_insn(OP_I64_TO_F64, 4, 8, 0, 0),        // r4 = 5.0 (pure FP -> d-reg!)
+            encode_insn(OP_LOAD_IMM, 9, 0, 0, 2),          // r9 = 2 (int)
+            encode_insn(OP_I64_TO_F64, 5, 9, 0, 0),        // r5 = 2.0 (pure FP -> d-reg!)
+            encode_insn(OP_FDIV, 4, 4, 5, 0),              // r4 = 2.5
+            encode_insn(OP_FMUL, 3, 3, 4, 0),              // r3 = k * 2.5
+            encode_insn(OP_FNEG, 6, 3, 0, 0),              // r6 = -(k * 2.5)
+            encode_insn(OP_FABS, 6, 6, 0, 0),              // r6 = |-(k * 2.5)|
+            encode_insn(OP_FSQRT, 3, 6, 0, 0),             // r3 = sqrt(...)
+            encode_insn(OP_LOAD64, 2, 1, 0, 0),            // r2 = [r1 + 0] (LDR d, [x])
+            encode_insn(OP_FADD, 2, 2, 3, 0),              // r2 += r3
+            encode_insn(OP_STORE64, 1, 2, 0, 0),           // [r1 + 0] = r2
+            encode_insn(OP_ADD_IMM, 7, 7, 0, 1),           // k += 1
+            encode_insn(OP_JMP, 0, 0, 0, -15),             // -> 4
+            encode_insn(OP_LOAD64, 2, 1, 0, 0),            // 20: load final sum
+            encode_insn(OP_RET, 2, 0, 0, 0),               // 21: return f64 bits
+        ];
+        // Fix branch target of CMP_JZ at pc=4 -> pc=20 (+16):
+        let mut fp_loop = fp_loop;
+        fp_loop[4] = encode_insn(OP_CMP_JZ, 7, 0, CMP_COND_LE, 16);
+
+        // 2. Single-arg recursive function exercising A64_FN_SCRATCH_X0 + zero-MOV CALL!
+        let sum_down = vec![
+            encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_LT | CMP_FLAG_IMM8, 2),
+            encode_insn(OP_RET, 0, 0, 0, 0),
+            encode_insn(OP_ADD_IMM, 1, 0, 0, -1),
+            encode_insn(OP_CALL, 1, 1, 1, 22), // self-call at pc=22 (`base=r1, dst=r1` -> x0!)
+            encode_insn(OP_ADD, 1, 0, 1, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+
+        let prog = make_program(vec![("fp_loop", 1, 10, fp_loop), ("sum_down", 1, 2, sum_down)]);
+        let metas = build_fn_metas(&prog).unwrap();
+        let fp_mask = metas[0].param_count >> 9;
+        assert_ne!(fp_mask & (1 << 2), 0, "r2 must be promoted to hardware FP d-reg");
+        assert_ne!(fp_mask & (1 << 3), 0, "r3 must be promoted to hardware FP d-reg");
+        assert_ne!(fp_mask & (1 << 4), 0, "r4 must be promoted to hardware FP d-reg");
+        assert_ne!(fp_mask & (1 << 5), 0, "r5 must be promoted to hardware FP d-reg");
+        assert_ne!(fp_mask & (1 << 6), 0, "r6 must be promoted to hardware FP d-reg");
+        assert_eq!(fp_mask & (1 << 7), 0, "integer loop counter r7 must NOT be in fp_mask");
+        assert_ne!(metas[1].max_regs & A64_FN_SCRATCH_X0, 0, "sum_down must enable A64_FN_SCRATCH_X0");
+
+        let jit = Arm64Backend::compile_cpu_reference(&prog).unwrap().into_jit().unwrap();
+        for n in [0, 1, 5, 25] {
+            assert_eq!(
+                jit.call("fp_loop", &[n]).unwrap(),
+                vm::execute(&prog, "fp_loop", &[n]).unwrap(),
+                "fp_loop({}) mismatch",
+                n
+            );
+        }
+        for n in [0, 1, 10, 50] {
+            assert_eq!(
+                jit.call("sum_down", &[n]).unwrap(),
+                vm::execute(&prog, "sum_down", &[n]).unwrap(),
+                "sum_down({}) mismatch",
+                n
+            );
+        }
     }
 }

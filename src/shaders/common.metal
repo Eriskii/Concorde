@@ -200,6 +200,7 @@ constant uint CMP_FLAG_IMM8     = 8;
 constant uint CMP_FLAG_UNSIGNED = 16;
 constant uint CMP_FLAG_FLOAT    = 32;
 constant uint CMP_FLAG_JNZ      = 64;
+constant uint CMP_FLAG_IMM_SH12 = 128;
 
 // --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
 constant int BUILTIN_PRINT_I64 = 0;

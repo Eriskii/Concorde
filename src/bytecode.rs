@@ -230,6 +230,7 @@ pub const CMP_FLAG_IMM8: u8 = 8; // bit 3: RHS is unsigned 8-bit immediate `b` i
 pub const CMP_FLAG_UNSIGNED: u8 = 16; // bit 4: unsigned comparison (LO/HS/LS/HI instead of LT/GE/LE/GT)
 pub const CMP_FLAG_FLOAT: u8 = 32; // bit 5: IEEE-754 f64 comparison (r[a] vs r[b])
 pub const CMP_FLAG_JNZ: u8 = 64; // bit 6: jump when condition is TRUE (preserves IEEE-754 NaN exactness)
+pub const CMP_FLAG_IMM_SH12: u8 = 128; // bit 7: with CMP_FLAG_IMM8, RHS immediate is `(b as i64) << 12` (e.g. 4096)
 
 // --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
 pub const BUILTIN_PRINT_I64: i32 = 0; // (val: i64) -> 0 (prints val + '\n')

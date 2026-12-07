@@ -577,7 +577,11 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
             OP_CMP_JZ => {
                 let c_u8 = c as u8;
                 let lhs = regs[fp + a];
-                let rhs = if (c_u8 & CMP_FLAG_IMM8) != 0 { b as i64 } else { regs[fp + b] };
+                let rhs = if (c_u8 & CMP_FLAG_IMM8) != 0 {
+                    if (c_u8 & CMP_FLAG_IMM_SH12) != 0 { (b as i64) << 12 } else { b as i64 }
+                } else {
+                    regs[fp + b]
+                };
                 let cond_true = if (c_u8 & CMP_FLAG_FLOAT) != 0 {
                     let fl = f64::from_bits(lhs as u64);
                     let fr = f64::from_bits(rhs as u64);
@@ -742,9 +746,10 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                         _ => "?",
                     };
                     if (c & CMP_FLAG_IMM8) != 0 {
+                        let iv = if (c & CMP_FLAG_IMM_SH12) != 0 { (b as i64) << 12 } else { b as i64 };
                         out.push_str(&format!(
                             "  {:05}: {:12} !(r{} {} #{}) -> {:05} ({:+})\n",
-                            pc, name, a, cc, b, target, imm
+                            pc, name, a, cc, iv, target, imm
                         ));
                     } else {
                         out.push_str(&format!(

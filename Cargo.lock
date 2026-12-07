@@ -93,3 +93,35 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation",
 ]
+
+[[patch.unused]]
+name = "erisforge"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erisgis"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erisagentauth"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "erisharness"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erissandbox"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erisdecisionengine"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "eris-inject"
+version = "0.1.2"
+
+[[patch.unused]]
+name = "eris-inject-payload"
+version = "0.1.2"

@@ -399,6 +399,33 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 };
                 return Err(format!("Runtime panic ({}, code {}) at pc {}", reason, imm, pc));
             }
+            OP_BOUNDS_CHK => {
+                let idx = regs[fp + a] as u64;
+                let len = if c != 0 { imm as i64 as u64 } else { regs[fp + b] as u64 };
+                if idx >= len {
+                    return Err(format!("Runtime panic (index out of bounds, code {}) at pc {}", TRAP_BOUNDS, pc));
+                }
+                pc += 1;
+            }
+            OP_CMP_JZ => {
+                let c_u8 = c as u8;
+                let lhs = regs[fp + a];
+                let rhs = if (c_u8 & CMP_FLAG_IMM8) != 0 { b as i64 } else { regs[fp + b] };
+                let cond_true = match c_u8 & 7 {
+                    CMP_COND_EQ => lhs == rhs,
+                    CMP_COND_NE => lhs != rhs,
+                    CMP_COND_LT => lhs < rhs,
+                    CMP_COND_GE => lhs >= rhs,
+                    CMP_COND_LE => lhs <= rhs,
+                    CMP_COND_GT => lhs > rhs,
+                    _ => false,
+                };
+                if !cond_true {
+                    pc = (pc as isize + imm as isize) as usize;
+                } else {
+                    pc += 1;
+                }
+            }
             OP_JMP => {
                 pc = (pc as isize + imm as isize) as usize;
             }
@@ -500,6 +527,36 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 }
                 OP_TRAP => {
                     out.push_str(&format!("  {:05}: {:12} code={}\n", pc, name, imm));
+                }
+                OP_BOUNDS_CHK => {
+                    if c != 0 {
+                        out.push_str(&format!("  {:05}: {:12} r{} <u #{}\n", pc, name, a, imm));
+                    } else {
+                        out.push_str(&format!("  {:05}: {:12} r{} <u r{}\n", pc, name, a, b));
+                    }
+                }
+                OP_CMP_JZ => {
+                    let target = (pc as isize + imm as isize) as usize;
+                    let cc = match c & 7 {
+                        CMP_COND_EQ => "==",
+                        CMP_COND_NE => "!=",
+                        CMP_COND_LT => "<",
+                        CMP_COND_GE => ">=",
+                        CMP_COND_LE => "<=",
+                        CMP_COND_GT => ">",
+                        _ => "?",
+                    };
+                    if (c & CMP_FLAG_IMM8) != 0 {
+                        out.push_str(&format!(
+                            "  {:05}: {:12} !(r{} {} #{}) -> {:05} ({:+})\n",
+                            pc, name, a, cc, b, target, imm
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "  {:05}: {:12} !(r{} {} r{}) -> {:05} ({:+})\n",
+                            pc, name, a, cc, b, target, imm
+                        ));
+                    }
                 }
                 OP_RET => {
                     out.push_str(&format!("  {:05}: {:12} r{}\n", pc, name, a));

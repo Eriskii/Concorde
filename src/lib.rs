@@ -10,6 +10,7 @@ pub mod lexer_fast;
 pub mod macho;
 pub mod metal;
 pub mod modules;
+pub mod opt;
 pub mod scan;
 pub mod vm;
 

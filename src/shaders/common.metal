@@ -144,6 +144,17 @@ constant uint OP_EXTERN_CALL = 37;
 constant uint OP_LOAD8       = 38;
 constant uint OP_STORE8      = 39;
 constant uint OP_RODATA_ADDR = 40;
+constant uint OP_BOUNDS_CHK  = 41;
+constant uint OP_CMP_JZ      = 42;
+
+// Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
+constant uint CMP_COND_EQ    = 0;
+constant uint CMP_COND_NE    = 1;
+constant uint CMP_COND_LT    = 2;
+constant uint CMP_COND_GE    = 3;
+constant uint CMP_COND_LE    = 4;
+constant uint CMP_COND_GT    = 5;
+constant uint CMP_FLAG_IMM8  = 8;
 
 // --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
 constant int BUILTIN_PRINT_I64 = 0;

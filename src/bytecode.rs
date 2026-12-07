@@ -173,6 +173,19 @@ pub const OP_LOAD8: u8 = 38; // r[a] = zero_extend(*(u8*)(r[b] + imm32))
 pub const OP_STORE8: u8 = 39; // *(u8*)(r[a] + imm32) = (r[b] as u8)
 pub const OP_RODATA_ADDR: u8 = 40; // r[a] = rodata_base + imm32
 
+// Fast-path fused MIR opcodes (Milestone 5)
+pub const OP_BOUNDS_CHK: u8 = 41; // if (u64)r[a] >= (u64)(c!=0 ? imm32 : r[b]) { trap(TRAP_BOUNDS) }
+pub const OP_CMP_JZ: u8 = 42; // rhs = (c&8)!=0 ? (b as i64) : r[b]; if !cmp(r[a], rhs, c&7) { pc += imm32 }
+
+// Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
+pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
+pub const CMP_COND_NE: u8 = 1; // !=  (^1 -> EQ)
+pub const CMP_COND_LT: u8 = 2; // <   (^1 -> GE)
+pub const CMP_COND_GE: u8 = 3; // >=  (^1 -> LT)
+pub const CMP_COND_LE: u8 = 4; // <=  (^1 -> GT)
+pub const CMP_COND_GT: u8 = 5; // >   (^1 -> LE)
+pub const CMP_FLAG_IMM8: u8 = 8; // bit 3: RHS is unsigned 8-bit immediate `b` instead of `r[b]`
+
 // --- Runtime Builtin IDs (imm32 for OP_EXTERN_CALL) ---
 pub const BUILTIN_PRINT_I64: i32 = 0; // (val: i64) -> 0 (prints val + '\n')
 pub const BUILTIN_WRITE_I64: i32 = 1; // (val: i64) -> 0 (prints val, no newline)
@@ -345,6 +358,8 @@ pub fn op_name(op: u8) -> &'static str {
         OP_LOAD8 => "LOAD8",
         OP_STORE8 => "STORE8",
         OP_RODATA_ADDR => "RODATA_ADDR",
+        OP_BOUNDS_CHK => "BOUNDS_CHK",
+        OP_CMP_JZ => "CMP_JZ",
         _ => "UNKNOWN_OP",
     }
 }

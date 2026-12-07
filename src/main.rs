@@ -117,8 +117,11 @@ fn main() {
                 process::exit(1);
             }
             let entry_path = Path::new(&args[2]);
-            let opts =
-                CompileOptions { run_preprocess: true, run_borrowck: !args[3..].iter().any(|a| a == "--no-borrowck") };
+            let opts = CompileOptions {
+                run_preprocess: true,
+                run_borrowck: !args[3..].iter().any(|a| a == "--no-borrowck"),
+                run_opt: !args[3..].iter().any(|a| a == "--no-opt"),
+            };
             match compiler.compile_crate(entry_path, opts) {
                 Ok(prog) => {
                     let t = &prog.timings;
@@ -275,8 +278,11 @@ fn main() {
             }
             let entry_path = Path::new(&args[2]);
             let show_arm64 = args[3..].iter().any(|a| a == "--arm64" || a == "--native");
-            let opts =
-                CompileOptions { run_preprocess: true, run_borrowck: !args[3..].iter().any(|a| a == "--no-borrowck") };
+            let opts = CompileOptions {
+                run_preprocess: true,
+                run_borrowck: !args[3..].iter().any(|a| a == "--no-borrowck"),
+                run_opt: !args[3..].iter().any(|a| a == "--no-opt"),
+            };
             if show_arm64 {
                 match compiler.compile_crate_arm64(entry_path, opts) {
                     Ok((_, arm)) => print!("{}", arm.disassemble_hex()),

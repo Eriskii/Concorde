@@ -26,6 +26,7 @@ use crate::lexer_fast::{self, FAST_LEX_KERNELS, LEGACY_LEX_KERNELS};
 use crate::macho::{self, MachoStats};
 use crate::metal::MetalContext;
 use crate::modules::{self, MODULES_KERNELS, SHADER_MODULES};
+use crate::opt::{self, OPT_KERNELS, OPT_SHADER_SRC};
 use crate::scan::{SCAN_KERNELS, encode_scan_dfa, encode_scan_u32, scan_u32_total};
 use crate::{SHADER_COMMON, SHADER_COMPILER, SHADER_LEXER, SHADER_SCAN};
 
@@ -43,11 +44,12 @@ const SCALAR_KERNELS: &[&str] = &[
 pub struct CompileOptions {
     pub run_preprocess: bool,
     pub run_borrowck: bool,
+    pub run_opt: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { run_preprocess: true, run_borrowck: true }
+        Self { run_preprocess: true, run_borrowck: true, run_opt: true }
     }
 }
 
@@ -147,6 +149,8 @@ impl GpuCompiler {
         )?;
 
         ctx.add_library("arm64", &[("common.metal", SHADER_COMMON), ("arm64.metal", SHADER_ARM64)], ARM64_KERNELS)?;
+
+        ctx.add_library("opt", &[("common.metal", SHADER_COMMON), ("opt.metal", OPT_SHADER_SRC)], OPT_KERNELS)?;
 
         ctx.add_library(
             "frontend",
@@ -265,8 +269,17 @@ impl GpuCompiler {
         fe_out.timings.lex_wall_ms = lex_wall_ms;
         fe_out.timings.index_gpu_ms += bd_ms + mono.gpu_ms + bck_gpu_ms;
         fe_out.timings.total_gpu_ms += lex_out.gpu_ms + bd_ms + mono.gpu_ms + bck_gpu_ms;
-        fe_out.timings.total_wall_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(fe_out.into_compiled_program())
+        let mut prog = fe_out.into_compiled_program();
+        if opts.run_opt {
+            let (opt_prog, opt_ms) = opt::optimize_on_ctx(&self.ctx, &prog).map_err(|msg| {
+                vec![CompileError { fn_name: "<opt>".to_string(), code: 96, message: msg, line: 1, col: 1 }]
+            })?;
+            prog = opt_prog;
+            prog.timings.pack_gpu_ms += opt_ms;
+            prog.timings.total_gpu_ms += opt_ms;
+        }
+        prog.timings.total_wall_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(prog)
     }
 
     /// Compile a multi-file Rust crate starting at `entry_path` (recursively loading `mod foo;` files).
@@ -283,7 +296,7 @@ impl GpuCompiler {
         // Already preprocessed by `preprocess_crate`.
         self.compile_rust_with_opts(
             pre.source.as_bytes(),
-            CompileOptions { run_preprocess: false, run_borrowck: opts.run_borrowck },
+            CompileOptions { run_preprocess: false, run_borrowck: opts.run_borrowck, run_opt: opts.run_opt },
         )
     }
 

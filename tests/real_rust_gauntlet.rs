@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use erisrustcompiler::arm64::Arm64Backend;
+use erisrustcompiler::arm64::{Arm64Backend, Arm64FnMeta, build_fn_metas};
 use erisrustcompiler::borrowck;
 use erisrustcompiler::bytecode::{ERR_NONE, FnCompileResult, TOK_LBRACE, TOK_RBRACE, Token, error_name};
 use erisrustcompiler::compiler::{CompileTimings, CompiledFn, CompiledProgram};
@@ -34,6 +34,7 @@ use erisrustcompiler::ir::{
     ConstDef, EnumDef, FE_MAX_ENUM_VARIANTS, FE_MAX_FN_PARAMS, FE_MAX_STRUCT_FIELDS, FN_FLAG_HAS_SRET, FeFnHeader,
     FeParams, FieldDef, ImplHeader, MethodInfo, StructDef, TraitDef, TypeDesc, VariantDef,
 };
+use erisrustcompiler::opt::OptFnMeta;
 use erisrustcompiler::{lexer_fast, macho, modules, vm};
 
 // =============================================================================
@@ -48,6 +49,7 @@ const SHIM_CPP_PREFIX: &str = r#"
 #include <vector>
 
 using uint = uint32_t;
+using ushort = uint16_t;
 using uchar = uint8_t;
 using ulong = uint64_t;
 using atomic_uint = std::atomic<uint32_t>;
@@ -192,6 +194,46 @@ void shim_fe_pack(
     }
 }
 
+void shim_opt_run(
+    const ulong* in_code, uint total_in,
+    const OptFnMeta* fn_metas, uint num_fns,
+    ulong* out_code, uint* out_lens, uint* out_max_regs, uint* out_pcs,
+    uint* out_total_len
+) {
+    std::vector<ulong> scratch(total_in > 0 ? total_in : 1, 0UL);
+    for (uint fid = 0; fid < num_fns; fid++) {
+        opt_optimize_functions(in_code, fn_metas, scratch.data(), out_lens, out_max_regs, num_fns, fid);
+    }
+    uint acc = 0u;
+    for (uint fid = 0; fid < num_fns; fid++) {
+        out_pcs[fid] = acc;
+        acc += out_lens[fid];
+    }
+    *out_total_len = acc;
+    for (uint fid = 0; fid < num_fns; fid++) {
+        opt_pack_and_patch_calls(scratch.data(), fn_metas, out_lens, out_pcs, out_code, num_fns, fid);
+    }
+}
+
+void shim_arm64_measure(
+    const ulong* mir_code, const Arm64FnMeta* fn_metas,
+    uint* arm64_counts, uint num_fns, uint total_insns
+) {
+    for (uint gid = 0; gid < total_insns; gid++) {
+        arm64_measure_insns(mir_code, fn_metas, arm64_counts, num_fns, total_insns, gid);
+    }
+}
+
+void shim_arm64_emit(
+    const ulong* mir_code, const Arm64FnMeta* fn_metas,
+    const uint* arm64_offsets, uint* arm64_words,
+    uint num_fns, uint total_insns, uint total_arm64_words
+) {
+    for (uint gid = 0; gid < total_insns; gid++) {
+        arm64_emit_code(mir_code, fn_metas, arm64_offsets, arm64_words, num_fns, total_insns, total_arm64_words, gid);
+    }
+}
+
 } // extern "C"
 "#;
 
@@ -277,6 +319,10 @@ type FnStageBC = unsafe extern "C" fn(
     *const FeParams,
 );
 type FnPack = unsafe extern "C" fn(*const u32, *const u32, *const u64, *mut u64, u32, u32);
+type FnOptRun =
+    unsafe extern "C" fn(*const u64, u32, *const OptFnMeta, u32, *mut u64, *mut u32, *mut u32, *mut u32, *mut u32);
+type FnArm64Measure = unsafe extern "C" fn(*const u64, *const Arm64FnMeta, *mut u32, u32, u32);
+type FnArm64Emit = unsafe extern "C" fn(*const u64, *const Arm64FnMeta, *const u32, *mut u32, u32, u32, u32);
 
 struct FeShaderLib {
     _handle: *mut c_void,
@@ -285,6 +331,9 @@ struct FeShaderLib {
     a4: FnStageA4,
     bc: FnStageBC,
     pack: FnPack,
+    opt_run: FnOptRun,
+    arm64_measure: FnArm64Measure,
+    arm64_emit: FnArm64Emit,
 }
 
 unsafe impl Send for FeShaderLib {}
@@ -329,6 +378,8 @@ fn load_fe_shader_lib() -> &'static FeShaderLib {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let common_path = root.join("src/shaders/common.metal");
         let fe_path = root.join("src/shaders/frontend.metal");
+        let opt_path = root.join("src/shaders/opt.metal");
+        let arm64_path = root.join("src/shaders/arm64.metal");
         let out_dir = root.join("target/debug/gauntlet_cache");
         fs::create_dir_all(&out_dir).unwrap();
 
@@ -337,12 +388,19 @@ fn load_fe_shader_lib() -> &'static FeShaderLib {
 
         let common_src = strip_metal_attrs(&fs::read_to_string(&common_path).unwrap());
         let fe_src = strip_metal_attrs(&fs::read_to_string(&fe_path).unwrap());
+        let opt_src = strip_metal_attrs(&fs::read_to_string(&opt_path).unwrap());
+        let arm64_src = strip_metal_attrs(&fs::read_to_string(&arm64_path).unwrap());
 
-        let mut full_cpp = String::with_capacity(common_src.len() + fe_src.len() + 8192);
+        let mut full_cpp =
+            String::with_capacity(common_src.len() + fe_src.len() + opt_src.len() + arm64_src.len() + 16384);
         full_cpp.push_str(SHIM_CPP_PREFIX);
         full_cpp.push_str(&common_src);
         full_cpp.push('\n');
         full_cpp.push_str(&fe_src);
+        full_cpp.push('\n');
+        full_cpp.push_str(&opt_src);
+        full_cpp.push('\n');
+        full_cpp.push_str(&arm64_src);
         full_cpp.push('\n');
         full_cpp.push_str(SHIM_CPP_EXPORTS);
 
@@ -395,6 +453,9 @@ fn load_fe_shader_lib() -> &'static FeShaderLib {
                 a4: sym(handle, "shim_fe_stage_a4_fns"),
                 bc: sym(handle, "shim_fe_stage_bc"),
                 pack: sym(handle, "shim_fe_pack"),
+                opt_run: sym(handle, "shim_opt_run"),
+                arm64_measure: sym(handle, "shim_arm64_measure"),
+                arm64_emit: sym(handle, "shim_arm64_emit"),
             }
         }
     })
@@ -831,19 +892,106 @@ fn verify_example_against_rustc(rel_path: &str, bin_name: &str) {
     let expected_stdout = String::from_utf8_lossy(&rustc_run.stdout).into_owned();
     let _ = fs::remove_file(&rustc_bin);
 
-    // 2. Full ErisRustCompiler pipeline (verbatim frontend.metal + ARM64 + Mach-O)
-    let prog = compile_full_verbatim_pipeline(&src_path, true)
+    // 2. Full ErisRustCompiler pipeline (verbatim frontend.metal + MIR Optimizer + ARM64 + Mach-O)
+    let raw_prog = compile_full_verbatim_pipeline(&src_path, true)
         .unwrap_or_else(|e| panic!("ErisRustCompiler failed on '{}':\n{}", rel_path, e));
+    let prog = erisrustcompiler::opt::optimize_cpu_reference(&raw_prog);
 
-    // 3. Verify VM output == rustc output
+    // 2b. Assert 100% bit-for-bit parity between VERBATIM `opt.metal` shader and `opt::optimize_cpu_reference`
+    {
+        let lib = load_fe_shader_lib();
+        let num_fns = raw_prog.functions.len();
+        let mut order: Vec<usize> = (0..num_fns).collect();
+        order.sort_by_key(|&i| raw_prog.functions[i].pc);
+        let metas: Vec<OptFnMeta> = order
+            .iter()
+            .map(|&idx| {
+                let f = &raw_prog.functions[idx];
+                OptFnMeta { old_pc: f.pc, old_len: f.code_len, param_count: f.param_count, old_max_regs: f.max_regs }
+            })
+            .collect();
+        let mut sh_code = vec![0u64; raw_prog.code.len().max(1)];
+        let mut sh_lens = vec![0u32; num_fns.max(1)];
+        let mut sh_max_regs = vec![0u32; num_fns.max(1)];
+        let mut sh_pcs = vec![0u32; num_fns.max(1)];
+        let mut sh_total = 0u32;
+        unsafe {
+            (lib.opt_run)(
+                raw_prog.code.as_ptr(),
+                raw_prog.code.len() as u32,
+                metas.as_ptr(),
+                num_fns as u32,
+                sh_code.as_mut_ptr(),
+                sh_lens.as_mut_ptr(),
+                sh_max_regs.as_mut_ptr(),
+                sh_pcs.as_mut_ptr(),
+                &mut sh_total,
+            );
+        }
+        sh_code.truncate(sh_total as usize);
+        assert_eq!(
+            sh_code, prog.code,
+            "VERBATIM opt.metal bytecode diverged from opt::optimize_cpu_reference on '{}'",
+            rel_path
+        );
+        for (rank, &orig_idx) in order.iter().enumerate() {
+            let f = &prog.functions[orig_idx];
+            assert_eq!(sh_pcs[rank], f.pc, "opt.metal pc mismatch on '{}' fn '{}'", rel_path, f.name);
+            assert_eq!(sh_lens[rank], f.code_len, "opt.metal len mismatch on '{}' fn '{}'", rel_path, f.name);
+            assert_eq!(sh_max_regs[rank], f.max_regs, "opt.metal max_regs mismatch on '{}' fn '{}'", rel_path, f.name);
+        }
+    }
+
+    // 3. Verify BOTH unoptimized & optimized VM output == rustc output
+    let (raw_vm_ret, raw_vm_out) = vm::execute_with_io(&raw_prog, "main", &[])
+        .unwrap_or_else(|e| panic!("Unopt VM failed on '{}': {}\n{}", rel_path, e, vm::disassemble(&raw_prog)));
+    assert_eq!(raw_vm_ret, 0, "Unopt VM exit code mismatch on '{}'", rel_path);
+    assert_eq!(raw_vm_out, expected_stdout, "Unopt VM stdout != rustc stdout on '{}'", rel_path);
+
     let (vm_ret, vm_out) = vm::execute_with_io(&prog, "main", &[])
-        .unwrap_or_else(|e| panic!("VM failed on '{}': {}\n{}", rel_path, e, vm::disassemble(&prog)));
-    assert_eq!(vm_ret, 0, "VM exit code mismatch on '{}'", rel_path);
-    assert_eq!(vm_out, expected_stdout, "VM stdout != rustc stdout on '{}'", rel_path);
+        .unwrap_or_else(|e| panic!("Opt VM failed on '{}': {}\n{}", rel_path, e, vm::disassemble(&prog)));
+    assert_eq!(vm_ret, 0, "Opt VM exit code mismatch on '{}'", rel_path);
+    assert_eq!(vm_out, expected_stdout, "Opt VM stdout != rustc stdout on '{}'", rel_path);
 
     // 4. Lower MIR -> Native Apple Silicon ARM64 machine code
     let arm_bin = Arm64Backend::compile_cpu_reference(&prog)
         .unwrap_or_else(|e| panic!("ARM64 backend failed on '{}': {}", rel_path, e));
+
+    // 4b. Assert 100% bit-for-bit parity between VERBATIM `arm64.metal` shader and `Arm64Backend::compile_cpu_reference`
+    {
+        let lib = load_fe_shader_lib();
+        let fn_metas = build_fn_metas(&prog).unwrap();
+        let total_insns = prog.code.len();
+        let mut counts = vec![0u32; total_insns.max(1)];
+        unsafe {
+            (lib.arm64_measure)(
+                prog.code.as_ptr(),
+                fn_metas.as_ptr(),
+                counts.as_mut_ptr(),
+                fn_metas.len() as u32,
+                total_insns as u32,
+            );
+        }
+        let (offsets, total_words) = exclusive_scan(&counts[..total_insns]);
+        let mut sh_words = vec![0u32; (total_words as usize).max(1)];
+        unsafe {
+            (lib.arm64_emit)(
+                prog.code.as_ptr(),
+                fn_metas.as_ptr(),
+                offsets.as_ptr(),
+                sh_words.as_mut_ptr(),
+                fn_metas.len() as u32,
+                total_insns as u32,
+                total_words,
+            );
+        }
+        sh_words.truncate(total_words as usize);
+        assert_eq!(
+            sh_words, arm_bin.words,
+            "VERBATIM arm64.metal machine words diverged from Arm64Backend::compile_cpu_reference on '{}'",
+            rel_path
+        );
+    }
 
     // 5. Emit & execute Standalone Zero-Linker Mach-O Executable
     let eris_bin = out_dir.join(format!("{}_eris", bin_name));
@@ -917,4 +1065,105 @@ fn gauntlet_09_json_scanner() {
 #[test]
 fn gauntlet_10_crc32_base64() {
     verify_example_against_rustc("examples/crc32_base64.rs", "crc32_base64");
+}
+
+#[test]
+#[ignore]
+fn bench_native_runtime_vs_rustc() {
+    use std::time::Instant;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let full = root.join("examples/bench_compute.rs");
+    let out_dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Compile with rustc -O0 and rustc -O2
+    let rustc_o0 = out_dir.join("bench_compute_rustc_o0");
+    let rustc_o2 = out_dir.join("bench_compute_rustc_o2");
+    for (opt, bin) in [("-Copt-level=0", &rustc_o0), ("-Copt-level=2", &rustc_o2)] {
+        let _ = fs::remove_file(bin);
+        let st = Command::new("/opt/homebrew/opt/rustup/bin/rustc")
+            .args(["-A", "warnings", "--edition", "2024", opt])
+            .arg(&full)
+            .arg("-o")
+            .arg(bin)
+            .output()
+            .expect("rustc failed");
+        assert!(st.status.success(), "rustc {} failed: {}", opt, String::from_utf8_lossy(&st.stderr));
+    }
+
+    // 2. Compile with ErisRustCompiler (+ MIR Optimizer) -> standalone Mach-O + MAP_JIT
+    let raw_prog = compile_full_verbatim_pipeline(&full, true).expect("ErisRustCompiler failed");
+    let prog = erisrustcompiler::opt::optimize_cpu_reference(&raw_prog);
+    let arm_bin = Arm64Backend::compile_cpu_reference(&prog).expect("ARM64 backend failed");
+    let eris_words = arm_bin.words.len();
+    let eris_bin = out_dir.join("bench_compute_eris");
+    macho::emit_macho_executable(&arm_bin, "main", &eris_bin).expect("Mach-O emit failed");
+
+    // 3. Time standalone executables (best of 3 runs)
+    let time_bin = |bin: &Path| -> (f64, String) {
+        let mut best = f64::MAX;
+        let mut out_s = String::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let res = Command::new(bin).output().expect("exec failed");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(res.status.success(), "binary {:?} failed", bin);
+            if ms < best {
+                best = ms;
+            }
+            out_s = String::from_utf8_lossy(&res.stdout).into_owned();
+        }
+        (best, out_s)
+    };
+
+    let (o0_ms, o0_out) = time_bin(&rustc_o0);
+    let (o2_ms, o2_out) = time_bin(&rustc_o2);
+    let (eris_ms, eris_out) = time_bin(&eris_bin);
+    let _ = fs::remove_file(&rustc_o0);
+    let _ = fs::remove_file(&rustc_o2);
+    let _ = fs::remove_file(&eris_bin);
+    assert_eq!(o0_out, o2_out);
+    assert_eq!(eris_out, o2_out, "Eris output != rustc output!");
+
+    // 4. Per-kernel MAP_JIT breakdown
+    let jit = arm_bin.into_jit().unwrap();
+    let time_fn = |name: &str, args: &[i64]| -> (f64, i64) {
+        let mut best = f64::MAX;
+        let mut ret = 0;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            ret = jit.call(name, args).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ms < best {
+                best = ms;
+            }
+        }
+        (best, ret)
+    };
+    let (fib_ms, fib_r) = time_fn("fib", &[35]);
+    let (sieve_ms, sieve_r) = time_fn("run_sieve", &[500]);
+    let (qsort_ms, qsort_r) = time_fn("run_qsort", &[200]);
+    let (sha_ms, sha_r) = time_fn("run_sha256_bench", &[2000]);
+
+    println!("\n=== NATIVE ARM64 RUNTIME BENCHMARK ===");
+    println!(
+        "MIR insns: {} | ARM64 words: {} ({:.1} KB)",
+        prog.code.len(),
+        eris_words,
+        (eris_words * 4) as f64 / 1024.0
+    );
+    println!("Output: {}", eris_out.trim());
+    println!("  Standalone Mach-O (Eris): {:7.2} ms", eris_ms);
+    println!("  Standalone rustc -O0:     {:7.2} ms  (Eris vs -O0: {:.2}x)", o0_ms, o0_ms / eris_ms);
+    println!("  Standalone rustc -O2:     {:7.2} ms  (Eris vs -O2: {:.2}x)", o2_ms, eris_ms / o2_ms);
+    println!(
+        "  Per-kernel MAP_JIT: fib(35)={:.2}ms ({}) | sieve={:.2}ms ({}) | qsort={:.2}ms ({}) | sha256={:.2}ms ({})",
+        fib_ms, fib_r, sieve_ms, sieve_r, qsort_ms, qsort_r, sha_ms, sha_r
+    );
+    println!(
+        "  Unopt MIR: {} -> Opt MIR: {} ({:.1}% reduction)",
+        raw_prog.code.len(),
+        prog.code.len(),
+        (1.0 - prog.code.len() as f64 / raw_prog.code.len() as f64) * 100.0
+    );
 }

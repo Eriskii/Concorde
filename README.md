@@ -2,13 +2,15 @@
 
 A cold-start, data-parallel Rust compiler written in Rust and running on Apple Metal compute shaders.
 
-No incremental caching crutches, no LLVM, no linker—blasts raw UTF-8 Rust source bytes straight through
-whole-program flat-array GPU passes into dense 64-bit MIR and runnable **Native Apple Silicon ARM64
-machine code** (`MAP_JIT`).
+No incremental caching crutches, no LLVM, no external linker—blasts multi-file UTF-8 Rust crates straight through
+whole-program flat-array GPU passes into dense 64-bit MIR, GPU-optimized register bytecode, and runnable
+**Native Apple Silicon ARM64 machine code** (`MAP_JIT` and standalone ad-hoc SHA-256 signed macOS Mach-O binaries).
 
-## Milestone 2 Performance (Apple M5 Pro, Cold Start)
+## Performance (Apple M5 Pro, Cold Start)
 
-Measured on valid synthetic Rust codebases (verified bit-for-bit against `rustc` output and VM):
+### Compile Throughput (GPU Cold Start)
+
+Measured on valid Rust codebases (verified bit-for-bit against `rustc`, VM, and Native ARM64):
 
 | Pipeline / Corpus | `rustc -O0` (CPU) | GPU Time | Wall Time | GPU Throughput | Native Code Output |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -17,62 +19,91 @@ Measured on valid synthetic Rust codebases (verified bit-for-bit against `rustc`
 | **950K LOC** (50,002 fns, 17.9 MB) → Native ARM64 (full extensible frontend) | — | **16.69 ms** | **61.37 ms** | **56.9M LOC/s** (`1.07 GB/s`) | **8.41M AArch64 insns (32.07 MB)** |
 | **950K LOC** GPU Lexer alone (256B SWAR/LUT) | — | **3.61 ms** | — | **263.0M LOC/s** (`5.19 GB/s`) | 6,578,649 tokens (all 29 Rust keywords, 54 kinds) |
 
-Runtime execution: GPU-emitted Native ARM64 (`MAP_JIT`) executes recursive `fib(28) = 317811` in `1.66 ms`
-vs `8.57 ms` on the register VM (**5.1× faster native**, zero optimization passes yet).
+### Compiled Native ARM64 Runtime Speed (`examples/bench_compute.rs`)
+
+Workload: recursive `fib(35)` + `500× Sieve(4096)` + `200× Quicksort(256)` + `2000× SHA-256` (output bit-for-bit identical to `rustc`):
+
+| Build | MIR Insns | ARM64 Size | Standalone Mach-O | vs `rustc -O0` | vs `rustc -O2` | `fib(35)` | `sieve(500)` | `qsort(200)` | `sha256(2000)` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M4 Baseline (stack vregs) | 789 | 2,542 words (9.9 KB) | 98.13 ms | 0.69× | 4.64× slower | 59.78 ms | 17.42 ms | 5.38 ms | 16.65 ms |
+| **M5 (GPU MIR Opt + HW RegAlloc + Leaf12 + Shrink-Wrap)** | **508** | **1,229 words (4.8 KB)** | **29.61 ms** | **1.84× faster** | **1.86× of -O2** | **18.74 ms** | **2.71 ms** | **1.39 ms** | **3.15 ms** |
+| `rustc -O0` (LLVM) | — | — | 54.61 ms | 1.00× | — | — | — | — | — |
+| `rustc -O2` (LLVM) | — | — | 15.90 ms | — | 1.00× | — | — | — | — |
 
 ## Modular Multi-Stage GPU Architecture
 
 Every stage operates over flat Struct-of-Arrays (SoA) unified-memory GPU buffers (`StorageModeShared`)
-compiled as independent Metal shader libraries inside one shared `MetalContext`:
+compiled as independent Metal shader libraries inside one shared `MetalContext`, each backed by a
+bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
-1. **Prefix Scan Primitives ([src/shaders/scan.metal](src/shaders/scan.metal), [src/scan.rs](src/scan.rs))**:
+1. **Crate Loader, Modules, Macros & Lazy Prelude ([src/modules.rs](src/modules.rs), [src/shaders/modules.metal](src/shaders/modules.metal))**:
+   - Multi-file Rust 2018+ module resolution (`mod foo;`, `foo.rs`, `foo/mod.rs`), `use` path/group/glob imports,
+     `macro_rules!` expansion with repetitions, built-in stdlib macros (`println!`, `print!`, `assert_eq!`, `vec!`, `dbg!`, `panic!`),
+     lazy prelude (`Option<T>`, `Result<T, E>`, `Vec<T>`, `Box<T>`), and complex generic type-arg hoisting.
+2. **Prefix Scan Primitives ([src/shaders/scan.metal](src/shaders/scan.metal), [src/scan.rs](src/scan.rs))**:
    - 3-level hardware-SIMD (`simd_prefix_exclusive_sum`) `u32` exclusive scan (1,024 elements/TG, up to 1B elements).
    - 3-level associative 16-state DFA transition prefix scan packed in a single `u64`.
-2. **SWAR/LUT Parallel GPU Lexer ([src/shaders/lexer.metal](src/shaders/lexer.metal), [src/lexer_fast.rs](src/lexer_fast.rs))**:
+3. **SWAR/LUT Parallel GPU Lexer ([src/shaders/lexer.metal](src/shaders/lexer.metal), [src/lexer_fast.rs](src/lexer_fast.rs))**:
    - 16-state DFA handling `//`, nested `/* /* /* */ */ */`, escaped strings, 64-bit hex/bin/oct/dec literals,
-     all 29 Rust keywords via packed register comparisons, char literals (`'a'`, `'\n'`) vs lifetimes (`'a`),
-     `..`, `..=`, `::`, `=>`, `_`, and strictly forward-striding chunk-boundary synchronization.
-3. **GPU Generics & Prefix-Sum/Gather Monomorphizer ([src/shaders/generics.metal](src/shaders/generics.metal), [src/generics.rs](src/generics.rs))**:
+     all 29 Rust keywords via packed register comparisons, char literals (`'a'`, `'\n'`), byte char literals (`b'x'`, `b'\xHH'`)
+     vs lifetimes (`'a`), `..`, `..=`, `::`, `=>`, `_`, and strictly forward-striding chunk-boundary synchronization.
+4. **GPU Generics & Prefix-Sum/Gather Monomorphizer ([src/shaders/generics.metal](src/shaders/generics.metal), [src/generics.rs](src/generics.rs))**:
    - Detects generic `fn`, `struct`, `enum`, and `impl<T>` + `where` clauses; discovers turbofish and type-context
      instantiations (including nested `Boxed<Boxed<i64>>` with `>>` splitting); deduplicates in a lock-free GPU
      hash table; runs iterative GPU fixpoint prefix-sum + gather expansion with zero-overhead non-generic fast path.
-4. **Extensible Flat-IR GPU Frontend ([src/shaders/frontend.metal](src/shaders/frontend.metal), [src/ir.rs](src/ir.rs), [src/frontend.rs](src/frontend.rs))**:
-   - Parallel discovery & layout of `struct` (including forward-declared & nested inline layouts + `sret` returns),
-     `enum` with payloads, `impl` blocks on structs & enums (`&self`/`&mut self`/`Self::new`), top-level `const` eval,
-     exhaustive `match` destructuring, fixed arrays `[T; N]` with bounds traps & `.len()`, `&`/`&mut` references with
-     address-taken scalar spilling & auto-deref, `for a..b`/`a..=b`, `as` casts, and parallel Union-Find local typing.
-5. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
+5. **GPU-Parallel Polonius Datalog Borrow Checker ([src/shaders/borrowck.metal](src/shaders/borrowck.metal), [src/borrowck.rs](src/borrowck.rs))**:
+   - 1 GPU thread per function extracting CFG facts and running a bitset-vectorized Polonius fixed-point NLL analysis
+     (use-after-move, mutable/shared borrow conflicts, dangling borrows, assign-while-borrowed).
+6. **Extensible Flat-IR GPU Frontend ([src/shaders/frontend.metal](src/shaders/frontend.metal), [src/ir.rs](src/ir.rs), [src/frontend.rs](src/frontend.rs))**:
+   - Parallel discovery & layout of `struct` (forward-declared & nested inline layouts + `sret`), `enum` with payloads,
+     `trait` & `impl Trait for Type` (including default methods), top-level `const` & `type Alias = ...`,
+     exhaustive `match` destructuring, `if let`/`while let`, inline `if`/`else` expressions, `?` try operator,
+     tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]`, strings `&str` + `.rodata`, closures, `&`/`&mut`
+     references with auto-deref, `for a..b`/`a..=b`, `as` casts, 1-insn fused `OP_BOUNDS_CHK`, and Union-Find typing.
+7. **GPU-Parallel MIR Optimizer ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
+   - 3-pass parallel optimizer (`opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
+     intra-block copy & constant propagation/folding, algebraic identities, `ADD`/`SUB` → `OP_ADD_IMM`, compile-time
+     constant-index `OP_BOUNDS_CHK` elimination, `CMP + JZ/JNZ` → `OP_CMP_JZ` fusion (with `imm8` + swap),
+     single-use `MOV` destination folding, dead pure-op elimination with 1-level branch liveness, `OP_NOP` compaction,
+     pinned-aware dense register compaction, and cross-function `OP_CALL` relocation.
+8. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
    - 3-pass 100% GPU-parallel AArch64 emitter (`arm64_measure_insns` → `encode_scan_u32` → `arm64_emit_code`)
-     covering all 37 MIR opcodes with Darwin AAPCS64 calling convention, `x19` virtual register frame, `OP_ALLOCA`
-     zero-init, ±128 MB branches, and direct `BL` relocations—executed natively via `MAP_JIT` + `sys_icache_invalidate`.
-6. **Register VM & Disassembler ([src/vm.rs](src/vm.rs))**:
-   - 64-bit sliding-window register VM with linear stack memory for differential verification against native ARM64.
+     covering all 43 MIR opcodes with hardware register promotion (`r0..r7` → `x20..x27`), 12-register zero-prologue
+     leaf fast path (`x0..x7, x12..x15`), fixed-SP frame elision, early-exit shrink-wrapping, 1-insn `CBZ`/`CBNZ`,
+     2-insn `OP_CMP_JZ`, 3-insn `OP_BOUNDS_CHK`, 1-insn `MOV Wd, Wd` zero-extension, and `MAP_JIT` execution.
+9. **Zero-Linker Standalone Mach-O Emitter ([src/macho.rs](src/macho.rs))**:
+   - Emits standalone, ad-hoc FIPS 180-4 SHA-256 signed (`LC_CODE_SIGNATURE`, verified by `/usr/bin/codesign`)
+     macOS ARM64 Mach-O executables with a pure-AArch64 `SVC #0x80` Darwin runtime (zero `ld`, zero `clang`, zero `libc` link).
+10. **Register VM & Disassembler ([src/vm.rs](src/vm.rs))**:
+    - 64-bit sliding-window register VM with linear stack & heap memory for differential verification against native ARM64.
+
+## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
+
+10 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+`multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`) verified **bit-for-bit**:
+`official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
+plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 
 ## Usage
 
 ```sh
 cargo build --release
 
-# Run full Milestone 2 GPU selftest (all 4 tracks + end-to-end generic Rust -> native ARM64 + 100K LOC)
+# Run full test suite + 10-program real-Rust differential gauntlet (100% offline)
+cargo test --offline
+
+# Run native ARM64 compute benchmark vs rustc -O0 and rustc -O2
+cargo test --offline --test real_rust_gauntlet bench_native_runtime_vs_rustc -- --ignored --nocapture
+
+# Run full GPU selftest on Apple Silicon Metal
 target/release/erisrustcompiler selftest
 
-# Benchmark 1M LOC cold-start UTF-8 -> Native Apple Silicon ARM64 machine code on GPU
-target/release/erisrustcompiler bench --loc 1000000 --iters 5 --arm64
+# Emit a standalone zero-linker macOS ARM64 executable
+target/release/erisrustcompiler build examples/sha256.rs -o /tmp/sha256 && /tmp/sha256
 
-# Benchmark 1M LOC through the full extensible frontend -> Native ARM64
-target/release/erisrustcompiler bench --loc 1000000 --iters 3 --frontend --arm64
-
-# Compile & run any Rust file natively on Apple Silicon ARM64 (or omit --native for VM)
-target/release/erisrustcompiler run path/to/file.rs main 42 --native
+# Compile & run any Rust file natively on Apple Silicon ARM64 (or omit --native for VM; add --no-opt to skip MIR opt)
+target/release/erisrustcompiler run examples/quicksort.rs main --native
 
 # Disassemble MIR bytecode or native AArch64 hex
-target/release/erisrustcompiler disasm path/to/file.rs --arm64
+target/release/erisrustcompiler disasm examples/sieve.rs --arm64
 ```
-
-## Hillclimbing Real Rust (Next Milestones)
-
-- **Modules, `use`, & Multi-File Crate Graphs** — parallel multi-file concatenation + module path resolution (`mod foo { ... }`, `foo::bar`).
-- **Traits & Trait Bounds** — `trait` definitions, `impl Trait for Type`, static dispatch via monomorphizer, and `dyn Trait` vtables.
-- **Slices (`&[T]`, `&mut [T]`), Strings (`&str`), Tuples, Closures & Iterators** — fat pointers `(ptr, len)` and closure capture structs.
-- **GPU Datalog Borrow Checker (Polonius)** — parallel relational joins over CFG facts running alongside codegen.
-- **Code Quality & Native Speed** — SSA register promotion (keeping hot locals in `x20..x28` instead of `[x19, #slot]`), peephole folding, and native Mach-O binary emission.

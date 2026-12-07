@@ -52,6 +52,11 @@ pub const fn rodata_word(total_arm64_words: u32) -> u32 {
     rt_table_word(total_arm64_words) + RT_TABLE_WORDS
 }
 
+pub const A64_FN_LEAF_FAST: u32 = 0x8000_0000;
+pub const A64_FN_NO_ALLOCA: u32 = 0x4000_0000;
+pub const A64_FN_SHRINK_WRAP: u32 = 0x2000_0000;
+pub const A64_SHORT_FN_MAX: u32 = 16_384;
+
 /// Per-function GPU metadata uploaded to `arm64_measure_insns` and `arm64_emit_code` (16 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,7 +64,7 @@ pub struct Arm64FnMeta {
     pub pc: u32,
     pub code_len: u32,
     pub param_count: u32,
-    pub max_regs: u32,
+    pub max_regs: u32, // bits 0..15 = effective regs (1..256); bit 31 = A64_FN_LEAF_FAST
 }
 
 const _: () = {
@@ -238,6 +243,11 @@ pub mod enc {
     #[inline]
     pub const fn mov_reg(rd: u32, rm: u32) -> u32 {
         orr_reg(rd, 31, rm)
+    }
+
+    #[inline]
+    pub const fn mov_w(rd: u32, rm: u32) -> u32 {
+        0x2A00_03E0 | ((rm & 31) << 16) | (rd & 31)
     }
 
     #[inline]
@@ -575,7 +585,7 @@ impl Arm64Backend {
     }
 }
 
-fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String> {
+pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String> {
     if prog.functions.is_empty() {
         return Err("CompiledProgram has no function metadata (use compile(), not compile_fast_bench())".to_string());
     }
@@ -597,11 +607,92 @@ fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String> {
                 total_insns
             ));
         }
+        let start = f.pc as usize;
+        let end = start + f.code_len as usize;
+        let mut max_used_plus1: u32 = f.param_count;
+        let mut has_call = false;
+        let mut has_alloca = false;
+        for &word in &prog.code[start..end] {
+            let (op, a, b, c, _imm) = decode_insn(word);
+            let a_u = a as u32;
+            let b_u = b as u32;
+            let c_u = c as u32;
+            match op {
+                OP_NOP | OP_JMP | OP_RET_VOID | OP_TRAP => {}
+                OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET | OP_RODATA_ADDR => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1);
+                }
+                OP_ALLOCA => {
+                    has_alloca = true;
+                    max_used_plus1 = max_used_plus1.max(a_u + 1);
+                }
+                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
+                | OP_STORE8 | OP_ADD_IMM => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                }
+                OP_BOUNDS_CHK => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    if c == 0 {
+                        max_used_plus1 = max_used_plus1.max(b_u + 1);
+                    }
+                }
+                OP_CMP_JZ => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    if (c & CMP_FLAG_IMM8) == 0 {
+                        max_used_plus1 = max_used_plus1.max(b_u + 1);
+                    }
+                }
+                OP_CALL | OP_EXTERN_CALL => {
+                    has_call = true;
+                    max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    if c_u > 0 {
+                        max_used_plus1 = max_used_plus1.max(b_u + c_u);
+                    }
+                }
+                _ => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1);
+                }
+            }
+        }
+        let eff_regs = f.max_regs.max(f.param_count).max(max_used_plus1).clamp(1, 256);
+        let mut flags = 0u32;
+        if !has_call && !has_alloca && eff_regs <= 12 && f.param_count <= 8 {
+            flags |= A64_FN_LEAF_FAST;
+        }
+        if !has_alloca {
+            flags |= A64_FN_NO_ALLOCA;
+        }
+        // Early-exit shrink-wrapping: if insn 0 is `CMP_JZ(param, param/#imm) -> +2` and insn 1 is
+        // `RET param` / `RET_VOID`, and no other branch targets insns 0..=2, run insns 0..1 on
+        // incoming `x0..x7` BEFORE saving any registers or touching `sp`!
+        if (flags & A64_FN_LEAF_FAST) == 0 && f.code_len >= 3 && f.param_count <= 8 {
+            let (op0, a0, b0, c0, imm0) = decode_insn(prog.code[start]);
+            let (op1, a1, _, _, _) = decode_insn(prog.code[start + 1]);
+            let p_lim = f.param_count as u8;
+            let guard_ok = op0 == OP_CMP_JZ && imm0 == 2 && a0 < p_lim && ((c0 & CMP_FLAG_IMM8) != 0 || b0 < p_lim);
+            let ret_ok = (op1 == OP_RET && a1 < p_lim) || op1 == OP_RET_VOID;
+            if guard_ok && ret_ok {
+                let mut inner_jump_hits_head = false;
+                for i in 1..(f.code_len as usize) {
+                    let (jop, _, _, _, jimm) = decode_insn(prog.code[start + i]);
+                    if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                        let t = (i as i32) + jimm;
+                        if (0..=2).contains(&t) {
+                            inner_jump_hits_head = true;
+                            break;
+                        }
+                    }
+                }
+                if !inner_jump_hits_head {
+                    flags |= A64_FN_SHRINK_WRAP;
+                }
+            }
+        }
         metas.push(Arm64FnMeta {
             pc: f.pc,
             code_len: f.code_len,
             param_count: f.param_count,
-            max_regs: f.max_regs.max(f.param_count).max(1).min(256),
+            max_regs: eff_regs | flags,
         });
     }
     metas.sort_by_key(|m| m.pc);
@@ -1048,8 +1139,8 @@ impl Drop for Arm64Jit {
 
 // --- 1:1 CPU Reference Mirror of `src/shaders/arm64.metal` ---
 mod cpu_ref {
-    use super::Arm64FnMeta;
     use super::enc::*;
+    use super::{A64_FN_LEAF_FAST, A64_FN_NO_ALLOCA, A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta};
     use super::{RT_NUM_BUILTINS, RT_STUB_WORDS, rodata_word, rt_table_word};
     use crate::bytecode::*;
 
@@ -1166,34 +1257,35 @@ mod cpu_ref {
     }
 
     #[inline]
-    fn count_add_imm32_inplace(imm: i32) -> u32 {
+    fn count_add_imm32_reg(dst: u32, src: u32, imm: i32) -> u32 {
         if imm == 0 {
-            return 0;
+            return if dst == src { 0 } else { 1 };
         }
-        if imm > 0 && imm < 4096 {
-            return 1;
-        }
-        if imm < 0 && imm > -4096 {
+        if (imm > 0 && imm < 4096) || (imm < 0 && imm > -4096) {
             return 1;
         }
         count_load_imm32(imm) + 1
     }
 
     #[inline]
-    fn emit_add_imm32_inplace(out: &mut [u32], mut pos: usize, reg: u32, tmp: u32, imm: i32) -> usize {
+    fn emit_add_imm32_reg(out: &mut [u32], mut pos: usize, dst: u32, src: u32, tmp: u32, imm: i32) -> usize {
         if imm == 0 {
+            if dst != src {
+                out[pos] = mov_reg(dst, src);
+                pos += 1;
+            }
             return pos;
         }
         if imm > 0 && imm < 4096 {
-            out[pos] = add_imm(reg, reg, imm as u32, 0);
+            out[pos] = add_imm(dst, src, imm as u32, 0);
             return pos + 1;
         }
         if imm < 0 && imm > -4096 {
-            out[pos] = sub_imm(reg, reg, (-imm) as u32, 0);
+            out[pos] = sub_imm(dst, src, (-imm) as u32, 0);
             return pos + 1;
         }
         pos = emit_load_imm32(out, pos, tmp, imm);
-        out[pos] = add_reg(reg, reg, tmp);
+        out[pos] = add_reg(dst, src, tmp);
         pos + 1
     }
 
@@ -1218,46 +1310,225 @@ mod cpu_ref {
     }
 
     #[inline]
-    fn fn_frame_bytes(f: Arm64FnMeta) -> u32 {
-        let regs = f.max_regs.max(f.param_count).clamp(1, 256);
-        (regs * 8 + 15) & !15
+    fn is_leaf_fast(f: Arm64FnMeta) -> bool {
+        (f.max_regs & A64_FN_LEAF_FAST) != 0
+    }
+
+    #[inline]
+    fn fn_eff_regs(f: Arm64FnMeta) -> u32 {
+        (f.max_regs & 0xFFFF).max(f.param_count).clamp(1, 256)
+    }
+
+    #[inline]
+    fn fn_hw_pairs(f: Arm64FnMeta) -> u32 {
+        (fn_eff_regs(f).min(8) + 1) >> 1
+    }
+
+    #[inline]
+    fn fn_needs_x19(f: Arm64FnMeta) -> bool {
+        fn_eff_regs(f) > 8
+    }
+
+    #[inline]
+    fn fn_spill_bytes(f: Arm64FnMeta) -> u32 {
+        let regs = fn_eff_regs(f);
+        if regs <= 8 { 0 } else { ((regs - 8) * 8 + 15) & !15 }
+    }
+
+    #[inline]
+    fn fn_hw_base_slots(f: Arm64FnMeta) -> u32 {
+        if fn_needs_x19(f) { 4 } else { 2 }
+    }
+
+    #[inline]
+    fn fn_save_slots(f: Arm64FnMeta) -> u32 {
+        fn_hw_base_slots(f) + fn_hw_pairs(f) * 2
+    }
+
+    #[inline]
+    fn is_hw(f: Arm64FnMeta, r: u32) -> bool {
+        if is_leaf_fast(f) { r < 12 } else { r < 8 }
+    }
+
+    #[inline]
+    fn hw_reg(f: Arm64FnMeta, r: u32) -> u32 {
+        if is_leaf_fast(f) {
+            if r < 8 { r } else { r + 4 } // r0..r7 -> x0..x7, r8..r11 -> x12..x15
+        } else {
+            20 + r
+        }
+    }
+
+    #[inline]
+    fn count_load_vr(f: Arm64FnMeta, r: u32) -> u32 {
+        if is_hw(f, r) { 0 } else { 1 }
+    }
+
+    #[inline]
+    fn count_store_vr(f: Arm64FnMeta, r: u32) -> u32 {
+        if is_hw(f, r) { 0 } else { 1 }
+    }
+
+    #[inline]
+    fn dst_vr(f: Arm64FnMeta, r: u32, tmp: u32) -> u32 {
+        if is_hw(f, r) { hw_reg(f, r) } else { tmp }
+    }
+
+    #[inline]
+    fn emit_load_vr(out: &mut [u32], pos: &mut usize, f: Arm64FnMeta, r: u32, tmp: u32) -> u32 {
+        if is_hw(f, r) {
+            return hw_reg(f, r);
+        }
+        out[*pos] = ldr_uoff(tmp, 19, r - 8);
+        *pos += 1;
+        tmp
+    }
+
+    #[inline]
+    fn emit_store_vr(out: &mut [u32], pos: &mut usize, f: Arm64FnMeta, r: u32, val_reg: u32) {
+        if !is_hw(f, r) {
+            out[*pos] = str_uoff(val_reg, 19, r - 8);
+            *pos += 1;
+        }
+    }
+
+    #[inline]
+    fn cmp_cond_to_a64(cc: u32) -> u32 {
+        match cc as u8 {
+            CMP_COND_EQ => COND_EQ,
+            CMP_COND_NE => COND_NE,
+            CMP_COND_LT => COND_LT,
+            CMP_COND_GE => COND_GE,
+            CMP_COND_LE => COND_LE,
+            _ => COND_GT,
+        }
+    }
+
+    #[inline]
+    fn fn_fixed_sp(f: Arm64FnMeta) -> bool {
+        !fn_needs_x19(f) && ((f.max_regs & A64_FN_NO_ALLOCA) != 0)
     }
 
     #[inline]
     fn count_prologue(f: Arm64FnMeta) -> u32 {
-        let frame_bytes = fn_frame_bytes(f);
+        if is_leaf_fast(f) {
+            return 0;
+        }
+        let needs_x19 = fn_needs_x19(f);
+        let fixed_sp = fn_fixed_sp(f);
+        let hw_pairs = fn_hw_pairs(f);
+        let spill_bytes = fn_spill_bytes(f);
         let reg_args = f.param_count.min(8);
         let stack_args = f.param_count.saturating_sub(8);
-        4 + count_adjust_sp(frame_bytes) + reg_args + stack_args * 2
+        let mut words = (if fixed_sp { 1 } else { 2 }) + hw_pairs + reg_args + stack_args * 2;
+        if needs_x19 {
+            words += 2 + count_adjust_sp(spill_bytes);
+        }
+        words
     }
 
     #[inline]
     fn emit_prologue(out: &mut [u32], mut pos: usize, f: Arm64FnMeta) -> usize {
-        let frame_bytes = fn_frame_bytes(f);
-        out[pos] = stp_pre(29, 30, 31, -4);
+        if is_leaf_fast(f) {
+            return pos;
+        }
+        let needs_x19 = fn_needs_x19(f);
+        let fixed_sp = fn_fixed_sp(f);
+        let hw_pairs = fn_hw_pairs(f);
+        let hw_base = fn_hw_base_slots(f);
+        let save_slots = fn_save_slots(f);
+        let spill_bytes = fn_spill_bytes(f);
+        let frame_base = if fixed_sp { 31 } else { 29 };
+
+        out[pos] = stp_pre(29, 30, 31, -(save_slots as i32));
         pos += 1;
-        out[pos] = str_uoff(19, 31, 2);
-        pos += 1;
-        out[pos] = mov_sp(29, 31);
-        pos += 1;
-        pos = emit_sub_sp(out, pos, frame_bytes, 9);
-        out[pos] = mov_sp(19, 31);
-        pos += 1;
+        if !fixed_sp {
+            out[pos] = mov_sp(29, 31);
+            pos += 1;
+        }
+        if needs_x19 {
+            out[pos] = str_uoff(19, 29, 2);
+            pos += 1;
+        }
+        for p in 0..hw_pairs {
+            out[pos] = stp_off(20 + p * 2, 21 + p * 2, frame_base, (hw_base + p * 2) as i32);
+            pos += 1;
+        }
+        if needs_x19 {
+            pos = emit_sub_sp(out, pos, spill_bytes, 9);
+            out[pos] = mov_sp(19, 31);
+            pos += 1;
+        }
         let reg_args = f.param_count.min(8);
         for i in 0..reg_args {
-            out[pos] = str_uoff(i, 19, i);
+            out[pos] = mov_reg(20 + i, i);
             pos += 1;
         }
         if f.param_count > 8 {
             let stack_args = f.param_count - 8;
             for j in 0..stack_args {
-                out[pos] = ldr_uoff(9, 29, 4 + j);
+                out[pos] = ldr_uoff(9, 29, save_slots + j);
                 pos += 1;
-                out[pos] = str_uoff(9, 19, 8 + j);
+                out[pos] = str_uoff(9, 19, j);
                 pos += 1;
             }
         }
         pos
+    }
+
+    #[inline]
+    fn count_epilogue(f: Arm64FnMeta, op: u8, a: u32) -> u32 {
+        if is_leaf_fast(f) {
+            return if op == OP_RET && a == 0 { 1 } else { 2 };
+        }
+        let hw_pairs = fn_hw_pairs(f);
+        let x19_w = u32::from(fn_needs_x19(f));
+        let sp_w = u32::from(!fn_fixed_sp(f));
+        3 + sp_w + hw_pairs + x19_w
+    }
+
+    #[inline]
+    fn emit_epilogue(out: &mut [u32], mut pos: usize, f: Arm64FnMeta, op: u8, a: u32) -> usize {
+        if is_leaf_fast(f) {
+            if op == OP_RET {
+                let ra = hw_reg(f, a);
+                if ra != 0 {
+                    out[pos] = mov_reg(0, ra);
+                    pos += 1;
+                }
+            } else {
+                out[pos] = movz(0, 0, 0);
+                pos += 1;
+            }
+            out[pos] = ret();
+            return pos + 1;
+        }
+        let needs_x19 = fn_needs_x19(f);
+        let fixed_sp = fn_fixed_sp(f);
+        let hw_pairs = fn_hw_pairs(f);
+        let hw_base = fn_hw_base_slots(f);
+        let save_slots = fn_save_slots(f);
+        let frame_base = if fixed_sp { 31 } else { 29 };
+
+        out[pos] =
+            if op == OP_RET { if a < 8 { mov_reg(0, 20 + a) } else { ldr_uoff(0, 19, a - 8) } } else { movz(0, 0, 0) };
+        pos += 1;
+        if !fixed_sp {
+            out[pos] = mov_sp(31, 29);
+            pos += 1;
+        }
+        for p in 0..hw_pairs {
+            out[pos] = ldp_off(20 + p * 2, 21 + p * 2, frame_base, (hw_base + p * 2) as i32);
+            pos += 1;
+        }
+        if needs_x19 {
+            out[pos] = ldr_uoff(19, 29, 2);
+            pos += 1;
+        }
+        out[pos] = ldp_post(29, 30, 31, save_slots as i32);
+        pos += 1;
+        out[pos] = ret();
+        pos + 1
     }
 
     #[inline]
@@ -1278,59 +1549,121 @@ mod cpu_ref {
     pub fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usize) -> u32 {
         let gid_u32 = gid as u32;
         let mut count = 0u32;
+        let mut f = Arm64FnMeta { pc: 0, code_len: u32::MAX, param_count: 0, max_regs: 256 };
         if let Some(fid) = find_fn(fn_metas, gid_u32) {
-            if fn_metas[fid].pc == gid_u32 {
-                count += count_prologue(fn_metas[fid]);
+            f = fn_metas[fid];
+            let shrink = (f.max_regs & A64_FN_SHRINK_WRAP) != 0;
+            let prolog_gid = if shrink { f.pc + 2 } else { f.pc };
+            if gid_u32 == prolog_gid {
+                count += count_prologue(f);
+            }
+            if shrink && gid_u32 < f.pc + 2 {
+                f.max_regs |= A64_FN_LEAF_FAST;
             }
         }
 
-        let (op, _a, _b, c, imm) = decode_insn(mir_code[gid]);
-        let c_u32 = c as u32;
+        let (op, a_u8, b_u8, c_u8, imm) = decode_insn(mir_code[gid]);
+        let a = a_u8 as u32;
+        let b = b_u8 as u32;
+        let c = c_u8 as u32;
+        let short_br = f.code_len <= A64_SHORT_FN_MAX;
+
         count += match op {
             OP_NOP => 1,
-            OP_LOAD_IMM => count_load_imm32(imm) + 1,
-            OP_LOAD_HI32 => 4,
-            OP_MOV => 2,
-            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR => 4,
-            OP_MOD => 5,
-            OP_NEG | OP_BIT_NOT => 3,
-            OP_NOT | OP_BOOL_NORM => 4,
-            OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE => 5,
+            OP_LOAD_IMM => count_load_imm32(imm) + count_store_vr(f, a),
+            OP_LOAD_HI32 => count_load_vr(f, a) + if imm == 0 { 1 } else { 2 } + count_store_vr(f, a),
+            OP_MOV => {
+                if a == b {
+                    0
+                } else if is_hw(f, a) || is_hw(f, b) {
+                    1
+                } else {
+                    2
+                }
+            }
+            OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR => {
+                count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a)
+            }
+            OP_MOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
+            OP_NEG | OP_BIT_NOT => count_load_vr(f, b) + 1 + count_store_vr(f, a),
+            OP_NOT | OP_BOOL_NORM => count_load_vr(f, b) + 2 + count_store_vr(f, a),
+            OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE => {
+                count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a)
+            }
             OP_JMP => 1,
-            OP_JZ | OP_JNZ => 3,
+            OP_JZ | OP_JNZ => count_load_vr(f, a) + if short_br { 1 } else { 2 },
+            OP_CMP_JZ => {
+                let cmp_w = if (c_u8 & CMP_FLAG_IMM8) != 0 { 1 } else { count_load_vr(f, b) + 1 };
+                count_load_vr(f, a) + cmp_w + if short_br { 1 } else { 2 }
+            }
+            OP_BOUNDS_CHK => {
+                let cmp_w = if c != 0 {
+                    if imm >= 0 && imm < 4096 { 1 } else { count_load_imm32(imm) + 1 }
+                } else {
+                    count_load_vr(f, b) + 1
+                };
+                count_load_vr(f, a) + cmp_w + 2
+            }
             OP_CALL => {
-                let reg_args = c_u32.min(8);
-                let stack_args = c_u32.saturating_sub(8);
+                let reg_args = c.min(8);
+                let stack_args = c.saturating_sub(8);
                 let stack_bytes = if stack_args > 0 { (stack_args * 8 + 15) & !15 } else { 0 };
                 let sp_adj = if stack_args > 0 { count_adjust_sp(stack_bytes) } else { 0 };
                 sp_adj * 2 + stack_args * 2 + reg_args + 2
             }
-            OP_RET | OP_RET_VOID => 5,
+            OP_RET | OP_RET_VOID => count_epilogue(f, op, a),
             OP_ALLOCA => 6 + count_adjust_sp(alloca_aligned(imm)),
-            OP_LOAD64 | OP_STORE64 => {
+            OP_LOAD64 => {
                 if is_scaled_uoff64(imm) {
-                    3
+                    count_load_vr(f, b) + 1 + count_store_vr(f, a)
                 } else {
-                    3 + count_add_imm32_inplace(imm)
+                    let rb = if is_hw(f, b) { hw_reg(f, b) } else { 9 };
+                    count_load_vr(f, b) + count_add_imm32_reg(9, rb, imm) + 1 + count_store_vr(f, a)
                 }
             }
-            OP_LOAD_IDX64 | OP_STORE_IDX64 => 4,
-            OP_ADD_IMM => 2 + count_add_imm32_inplace(imm),
+            OP_STORE64 => {
+                if is_scaled_uoff64(imm) {
+                    count_load_vr(f, a) + count_load_vr(f, b) + 1
+                } else {
+                    let ra = if is_hw(f, a) { hw_reg(f, a) } else { 9 };
+                    count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + count_load_vr(f, b) + 1
+                }
+            }
+            OP_LOAD_IDX64 => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
+            OP_STORE_IDX64 => count_load_vr(f, a) + count_load_vr(f, b) + count_load_vr(f, c) + 1,
+            OP_ADD_IMM => {
+                if a == b && imm == 0 {
+                    0
+                } else {
+                    let rb = if is_hw(f, b) { hw_reg(f, b) } else { 9 };
+                    let ra = dst_vr(f, a, 9);
+                    count_load_vr(f, b) + count_add_imm32_reg(ra, rb, imm) + count_store_vr(f, a)
+                }
+            }
             OP_EXTERN_CALL => {
                 if imm < 0 || (imm as u32) >= RT_NUM_BUILTINS {
                     1
                 } else {
-                    c_u32.min(8) + 2
+                    c.min(8) + 2
                 }
             }
-            OP_LOAD8 | OP_STORE8 => {
+            OP_LOAD8 => {
                 if is_uoff8(imm) {
-                    3
+                    count_load_vr(f, b) + 1 + count_store_vr(f, a)
                 } else {
-                    3 + count_add_imm32_inplace(imm)
+                    let rb = if is_hw(f, b) { hw_reg(f, b) } else { 9 };
+                    count_load_vr(f, b) + count_add_imm32_reg(9, rb, imm) + 1 + count_store_vr(f, a)
                 }
             }
-            OP_RODATA_ADDR => 5,
+            OP_STORE8 => {
+                if is_uoff8(imm) {
+                    count_load_vr(f, a) + count_load_vr(f, b) + 1
+                } else {
+                    let ra = if is_hw(f, a) { hw_reg(f, a) } else { 9 };
+                    count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + count_load_vr(f, b) + 1
+                }
+            }
+            OP_RODATA_ADDR => 4 + count_store_vr(f, a),
             OP_TRAP | _ => 1,
         };
         count
@@ -1346,15 +1679,21 @@ mod cpu_ref {
         let gid_u32 = gid as u32;
         let total_insns = mir_code.len() as u32;
         let mut pos = offsets[gid] as usize;
+        let mut f = Arm64FnMeta { pc: 0, code_len: u32::MAX, param_count: 0, max_regs: 256 };
         let mut fn_pc = u32::MAX;
         let mut fn_prolog_len = 0u32;
 
         if let Some(fid) = find_fn(fn_metas, gid_u32) {
-            let f = fn_metas[fid];
-            fn_pc = f.pc;
+            f = fn_metas[fid];
+            let shrink = (f.max_regs & A64_FN_SHRINK_WRAP) != 0;
+            fn_pc = if shrink { u32::MAX } else { f.pc };
             fn_prolog_len = count_prologue(f);
-            if f.pc == gid_u32 {
+            let prolog_gid = if shrink { f.pc + 2 } else { f.pc };
+            if gid_u32 == prolog_gid {
                 pos = emit_prologue(out, pos, f);
+            }
+            if shrink && gid_u32 < f.pc + 2 {
+                f.max_regs |= A64_FN_LEAF_FAST;
             }
         }
 
@@ -1362,6 +1701,7 @@ mod cpu_ref {
         let a = a_u8 as u32;
         let b = b_u8 as u32;
         let c = c_u8 as u32;
+        let short_br = f.code_len <= A64_SHORT_FN_MAX;
 
         match op {
             OP_NOP => {
@@ -1369,85 +1709,94 @@ mod cpu_ref {
                 pos += 1;
             }
             OP_LOAD_IMM => {
-                pos = emit_load_imm32(out, pos, 9, imm);
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                let ra = dst_vr(f, a, 9);
+                pos = emit_load_imm32(out, pos, ra, imm);
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_LOAD_HI32 => {
                 let hi = imm as u32;
-                out[pos] = ldr_uoff(9, 19, a);
-                pos += 1;
-                out[pos] = movk(9, hi & 0xFFFF, 2);
-                pos += 1;
-                out[pos] = movk(9, hi >> 16, 3);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                if hi == 0 {
+                    out[pos] = mov_w(ra, ra);
+                    pos += 1;
+                } else {
+                    out[pos] = movk(ra, hi & 0xFFFF, 2);
+                    pos += 1;
+                    out[pos] = movk(ra, hi >> 16, 3);
+                    pos += 1;
+                }
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_MOV => {
-                out[pos] = ldr_uoff(9, 19, b);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                if a == b {
+                    // no-op
+                } else if is_hw(f, a) && is_hw(f, b) {
+                    out[pos] = mov_reg(hw_reg(f, a), hw_reg(f, b));
+                    pos += 1;
+                } else if is_hw(f, a) {
+                    out[pos] = ldr_uoff(hw_reg(f, a), 19, b - 8);
+                    pos += 1;
+                } else if is_hw(f, b) {
+                    out[pos] = str_uoff(hw_reg(f, b), 19, a - 8);
+                    pos += 1;
+                } else {
+                    out[pos] = ldr_uoff(9, 19, b - 8);
+                    pos += 1;
+                    out[pos] = str_uoff(9, 19, a - 8);
+                    pos += 1;
+                }
             }
             OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR => {
-                out[pos] = ldr_uoff(9, 19, b);
-                pos += 1;
-                out[pos] = ldr_uoff(10, 19, c);
-                pos += 1;
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let ra = dst_vr(f, a, 9);
                 out[pos] = match op {
-                    OP_ADD => add_reg(9, 9, 10),
-                    OP_SUB => sub_reg(9, 9, 10),
-                    OP_MUL => mul(9, 9, 10),
-                    OP_DIV => sdiv(9, 9, 10),
-                    OP_BIT_AND => and_reg(9, 9, 10),
-                    OP_BIT_OR => orr_reg(9, 9, 10),
-                    OP_BIT_XOR => eor_reg(9, 9, 10),
-                    OP_SHL => lslv(9, 9, 10),
-                    OP_SHR => asrv(9, 9, 10),
+                    OP_ADD => add_reg(ra, rb, rc),
+                    OP_SUB => sub_reg(ra, rb, rc),
+                    OP_MUL => mul(ra, rb, rc),
+                    OP_DIV => sdiv(ra, rb, rc),
+                    OP_BIT_AND => and_reg(ra, rb, rc),
+                    OP_BIT_OR => orr_reg(ra, rb, rc),
+                    OP_BIT_XOR => eor_reg(ra, rb, rc),
+                    OP_SHL => lslv(ra, rb, rc),
+                    OP_SHR => asrv(ra, rb, rc),
                     _ => unreachable!(),
                 };
                 pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_MOD => {
-                out[pos] = ldr_uoff(9, 19, b);
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = sdiv(11, rb, rc);
                 pos += 1;
-                out[pos] = ldr_uoff(10, 19, c);
+                out[pos] = msub(ra, 11, rc, rb);
                 pos += 1;
-                out[pos] = sdiv(11, 9, 10);
-                pos += 1;
-                out[pos] = msub(9, 11, 10, 9);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_NEG => {
-                out[pos] = ldr_uoff(9, 19, b);
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = neg_reg(ra, rb);
                 pos += 1;
-                out[pos] = neg_reg(9, 9);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_BIT_NOT => {
-                out[pos] = ldr_uoff(9, 19, b);
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = mvn_reg(ra, rb);
                 pos += 1;
-                out[pos] = mvn_reg(9, 9);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_NOT | OP_BOOL_NORM => {
-                out[pos] = ldr_uoff(9, 19, b);
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = cmp_imm(rb, 0);
                 pos += 1;
-                out[pos] = cmp_imm(9, 0);
+                out[pos] = cset(ra, if op == OP_NOT { COND_EQ } else { COND_NE });
                 pos += 1;
-                out[pos] = cset(9, if op == OP_NOT { COND_EQ } else { COND_NE });
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE => {
                 let cond = match op {
@@ -1459,16 +1808,14 @@ mod cpu_ref {
                     OP_GE => COND_GE,
                     _ => unreachable!(),
                 };
-                out[pos] = ldr_uoff(9, 19, b);
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = cmp_reg(rb, rc);
                 pos += 1;
-                out[pos] = ldr_uoff(10, 19, c);
+                out[pos] = cset(ra, cond);
                 pos += 1;
-                out[pos] = cmp_reg(9, 10);
-                pos += 1;
-                out[pos] = cset(9, cond);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_JMP => {
                 let target_mir_s = (gid_u32 as i32).wrapping_add(imm);
@@ -1485,10 +1832,7 @@ mod cpu_ref {
                 pos += 1;
             }
             OP_JZ | OP_JNZ => {
-                out[pos] = ldr_uoff(9, 19, a);
-                pos += 1;
-                out[pos] = if op == OP_JZ { cbnz(9, 2) } else { cbz(9, 2) };
-                pos += 1;
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
                 let target_mir_s = (gid_u32 as i32).wrapping_add(imm);
                 let mut target_word = pos as u32;
                 if target_mir_s >= 0 && (target_mir_s as u32) < total_insns {
@@ -1498,8 +1842,70 @@ mod cpu_ref {
                         target_word += fn_prolog_len;
                     }
                 }
-                let rel = (target_word as i32) - (pos as i32);
-                out[pos] = self::b(rel);
+                if short_br {
+                    let rel = (target_word as i32) - (pos as i32);
+                    out[pos] = if op == OP_JZ { cbz(ra, rel) } else { cbnz(ra, rel) };
+                    pos += 1;
+                } else {
+                    out[pos] = if op == OP_JZ { cbnz(ra, 2) } else { cbz(ra, 2) };
+                    pos += 1;
+                    let rel = (target_word as i32) - (pos as i32);
+                    out[pos] = self::b(rel);
+                    pos += 1;
+                }
+            }
+            OP_CMP_JZ => {
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                if (c_u8 & CMP_FLAG_IMM8) != 0 {
+                    out[pos] = cmp_imm(ra, b);
+                    pos += 1;
+                } else {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                    out[pos] = cmp_reg(ra, rb);
+                    pos += 1;
+                }
+                let true_cond = cmp_cond_to_a64(c & 7);
+                let false_cond = true_cond ^ 1;
+                let target_mir_s = (gid_u32 as i32).wrapping_add(imm);
+                let mut target_word = pos as u32;
+                if target_mir_s >= 0 && (target_mir_s as u32) < total_insns {
+                    let target_mir = target_mir_s as u32;
+                    target_word = offsets[target_mir as usize];
+                    if target_mir == fn_pc {
+                        target_word += fn_prolog_len;
+                    }
+                }
+                if short_br {
+                    let rel = (target_word as i32) - (pos as i32);
+                    out[pos] = b_cond(false_cond, rel);
+                    pos += 1;
+                } else {
+                    out[pos] = b_cond(true_cond, 2);
+                    pos += 1;
+                    let rel = (target_word as i32) - (pos as i32);
+                    out[pos] = self::b(rel);
+                    pos += 1;
+                }
+            }
+            OP_BOUNDS_CHK => {
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                if c != 0 {
+                    if imm >= 0 && imm < 4096 {
+                        out[pos] = cmp_imm(ra, imm as u32);
+                        pos += 1;
+                    } else {
+                        pos = emit_load_imm32(out, pos, 10, imm);
+                        out[pos] = cmp_reg(ra, 10);
+                        pos += 1;
+                    }
+                } else {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                    out[pos] = cmp_reg(ra, rb);
+                    pos += 1;
+                }
+                out[pos] = b_cond(COND_LO, 2);
+                pos += 1;
+                out[pos] = brk(TRAP_BOUNDS as u32);
                 pos += 1;
             }
             OP_CALL => {
@@ -1509,14 +1915,15 @@ mod cpu_ref {
                 if stack_args > 0 {
                     pos = emit_sub_sp(out, pos, stack_bytes, 9);
                     for j in 0..stack_args {
-                        out[pos] = ldr_uoff(9, 19, b + 8 + j);
+                        out[pos] = ldr_uoff(9, 19, b + j);
                         pos += 1;
                         out[pos] = str_uoff(9, 31, j);
                         pos += 1;
                     }
                 }
                 for i in 0..reg_args {
-                    out[pos] = ldr_uoff(i, 19, b + i);
+                    let vr = b + i;
+                    out[pos] = if vr < 8 { mov_reg(i, 20 + vr) } else { ldr_uoff(i, 19, vr - 8) };
                     pos += 1;
                 }
                 let target_mir = imm as u32;
@@ -1527,30 +1934,29 @@ mod cpu_ref {
                 if stack_args > 0 {
                     pos = emit_add_sp(out, pos, stack_bytes, 9);
                 }
-                out[pos] = str_uoff(0, 19, a);
+                out[pos] = if a < 8 { mov_reg(20 + a, 0) } else { str_uoff(0, 19, a - 8) };
                 pos += 1;
             }
             OP_RET | OP_RET_VOID => {
-                out[pos] = if op == OP_RET { ldr_uoff(0, 19, a) } else { movz(0, 0, 0) };
-                pos += 1;
-                out[pos] = mov_sp(31, 29);
-                pos += 1;
-                out[pos] = ldr_uoff(19, 31, 2);
-                pos += 1;
-                out[pos] = ldp_post(29, 30, 31, 4);
-                pos += 1;
-                out[pos] = ret();
-                pos += 1;
+                pos = emit_epilogue(out, pos, f, op, a);
             }
             OP_ALLOCA => {
                 let aligned = alloca_aligned(imm);
                 out[pos] = mov_sp(11, 31);
                 pos += 1;
                 pos = emit_sub_sp(out, pos, aligned, 10);
-                out[pos] = mov_sp(9, 31);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                if a < 8 {
+                    let ra = 20 + a;
+                    out[pos] = mov_sp(ra, 31);
+                    pos += 1;
+                    out[pos] = mov_reg(9, ra);
+                    pos += 1;
+                } else {
+                    out[pos] = mov_sp(9, 31);
+                    pos += 1;
+                    out[pos] = str_uoff(9, 19, a - 8);
+                    pos += 1;
+                }
                 out[pos] = stp_post(31, 31, 9, 2);
                 pos += 1;
                 out[pos] = cmp_reg(9, 11);
@@ -1560,66 +1966,56 @@ mod cpu_ref {
             }
             OP_LOAD64 => {
                 if is_scaled_uoff64(imm) {
-                    out[pos] = ldr_uoff(9, 19, b);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    let ra = dst_vr(f, a, 9);
+                    out[pos] = ldr_uoff(ra, rb, (imm as u32) >> 3);
                     pos += 1;
-                    out[pos] = ldr_uoff(9, 9, (imm as u32) >> 3);
-                    pos += 1;
-                    out[pos] = str_uoff(9, 19, a);
-                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
                 } else {
-                    out[pos] = ldr_uoff(9, 19, b);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    pos = emit_add_imm32_reg(out, pos, 9, rb, 10, imm);
+                    let ra = dst_vr(f, a, 9);
+                    out[pos] = ldr_uoff(ra, 9, 0);
                     pos += 1;
-                    pos = emit_add_imm32_inplace(out, pos, 9, 10, imm);
-                    out[pos] = ldr_uoff(9, 9, 0);
-                    pos += 1;
-                    out[pos] = str_uoff(9, 19, a);
-                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
                 }
             }
             OP_STORE64 => {
                 if is_scaled_uoff64(imm) {
-                    out[pos] = ldr_uoff(9, 19, a);
-                    pos += 1;
-                    out[pos] = ldr_uoff(10, 19, b);
-                    pos += 1;
-                    out[pos] = str_uoff(10, 9, (imm as u32) >> 3);
+                    let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                    out[pos] = str_uoff(rb, ra, (imm as u32) >> 3);
                     pos += 1;
                 } else {
-                    out[pos] = ldr_uoff(9, 19, a);
-                    pos += 1;
-                    pos = emit_add_imm32_inplace(out, pos, 9, 10, imm);
-                    out[pos] = ldr_uoff(10, 19, b);
-                    pos += 1;
-                    out[pos] = str_uoff(10, 9, 0);
+                    let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                    pos = emit_add_imm32_reg(out, pos, 9, ra, 10, imm);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                    out[pos] = str_uoff(rb, 9, 0);
                     pos += 1;
                 }
             }
             OP_LOAD_IDX64 => {
-                out[pos] = ldr_uoff(9, 19, b);
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = ldr_reg_lsl3(ra, rb, rc);
                 pos += 1;
-                out[pos] = ldr_uoff(10, 19, c);
-                pos += 1;
-                out[pos] = ldr_reg_lsl3(9, 9, 10);
-                pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_STORE_IDX64 => {
-                out[pos] = ldr_uoff(9, 19, a);
-                pos += 1;
-                out[pos] = ldr_uoff(10, 19, b);
-                pos += 1;
-                out[pos] = ldr_uoff(11, 19, c);
-                pos += 1;
-                out[pos] = str_reg_lsl3(11, 9, 10);
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                let rc = emit_load_vr(out, &mut pos, f, c, 11);
+                out[pos] = str_reg_lsl3(rc, ra, rb);
                 pos += 1;
             }
             OP_ADD_IMM => {
-                out[pos] = ldr_uoff(9, 19, b);
-                pos += 1;
-                pos = emit_add_imm32_inplace(out, pos, 9, 10, imm);
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                if !(a == b && imm == 0) {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    let ra = dst_vr(f, a, 9);
+                    pos = emit_add_imm32_reg(out, pos, ra, rb, 10, imm);
+                    emit_store_vr(out, &mut pos, f, a, ra);
+                }
             }
             OP_EXTERN_CALL => {
                 let total_arm64_words = out.len() as u32;
@@ -1629,66 +2025,61 @@ mod cpu_ref {
                 } else {
                     let reg_args = c.min(8);
                     for i in 0..reg_args {
-                        out[pos] = ldr_uoff(i, 19, b + i);
+                        let vr = b + i;
+                        out[pos] = if vr < 8 { mov_reg(i, 20 + vr) } else { ldr_uoff(i, 19, vr - 8) };
                         pos += 1;
                     }
                     let stub_word = rt_table_word(total_arm64_words) + (imm as u32) * RT_STUB_WORDS;
                     let rel = (stub_word as i32) - (pos as i32);
                     out[pos] = bl(rel);
                     pos += 1;
-                    out[pos] = str_uoff(0, 19, a);
+                    out[pos] = if a < 8 { mov_reg(20 + a, 0) } else { str_uoff(0, 19, a - 8) };
                     pos += 1;
                 }
             }
             OP_LOAD8 => {
                 if is_uoff8(imm) {
-                    out[pos] = ldr_uoff(9, 19, b);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    let ra = dst_vr(f, a, 9);
+                    out[pos] = ldrb_uoff(ra, rb, imm as u32);
                     pos += 1;
-                    out[pos] = ldrb_uoff(9, 9, imm as u32);
-                    pos += 1;
-                    out[pos] = str_uoff(9, 19, a);
-                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
                 } else {
-                    out[pos] = ldr_uoff(9, 19, b);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    pos = emit_add_imm32_reg(out, pos, 9, rb, 10, imm);
+                    let ra = dst_vr(f, a, 9);
+                    out[pos] = ldrb_uoff(ra, 9, 0);
                     pos += 1;
-                    pos = emit_add_imm32_inplace(out, pos, 9, 10, imm);
-                    out[pos] = ldrb_uoff(9, 9, 0);
-                    pos += 1;
-                    out[pos] = str_uoff(9, 19, a);
-                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
                 }
             }
             OP_STORE8 => {
                 if is_uoff8(imm) {
-                    out[pos] = ldr_uoff(9, 19, a);
-                    pos += 1;
-                    out[pos] = ldr_uoff(10, 19, b);
-                    pos += 1;
-                    out[pos] = strb_uoff(10, 9, imm as u32);
+                    let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                    out[pos] = strb_uoff(rb, ra, imm as u32);
                     pos += 1;
                 } else {
-                    out[pos] = ldr_uoff(9, 19, a);
-                    pos += 1;
-                    pos = emit_add_imm32_inplace(out, pos, 9, 10, imm);
-                    out[pos] = ldr_uoff(10, 19, b);
-                    pos += 1;
-                    out[pos] = strb_uoff(10, 9, 0);
+                    let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                    pos = emit_add_imm32_reg(out, pos, 9, ra, 10, imm);
+                    let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                    out[pos] = strb_uoff(rb, 9, 0);
                     pos += 1;
                 }
             }
             OP_RODATA_ADDR => {
                 let rodata_w = rodata_word(out.len() as u32);
                 let delta_u = ((rodata_w - pos as u32).wrapping_mul(4)).wrapping_add(imm as u32);
+                let ra = dst_vr(f, a, 9);
                 out[pos] = adr(9, 0);
                 pos += 1;
                 out[pos] = movz(10, delta_u & 0xFFFF, 0);
                 pos += 1;
                 out[pos] = movk(10, delta_u >> 16, 1);
                 pos += 1;
-                out[pos] = add_sxtw(9, 9, 10);
+                out[pos] = add_sxtw(ra, 9, 10);
                 pos += 1;
-                out[pos] = str_uoff(9, 19, a);
-                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
             OP_TRAP => {
                 out[pos] = brk((imm as u32) & 0xFFFF);
@@ -2302,5 +2693,97 @@ mod tests {
         assert_eq!(jit_ret, vm_ret);
         assert_eq!(vm_io, "hello:-99\n820\n");
         assert_eq!(jit_io, vm_io);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn test_jit_m5_leaf12_shrink_wrap_cmp_jz_bounds_and_hi32_zero() {
+        // 1. 12-reg LEAF_FAST function using r0..r11 (x0..x7, x12..x15), OP_LOAD_HI32(0),
+        //    OP_LOAD_HI32(nonzero), OP_BOUNDS_CHK (imm<4096, imm>=4096, reg), and all 6 OP_CMP_JZ conds.
+        let leaf12_insns = vec![
+            encode_insn(OP_LOAD_IMM, 8, 0, 0, -1), // r8 = 0xFFFF_FFFF_FFFF_FFFF
+            encode_insn(OP_LOAD_HI32, 8, 0, 0, 0), // r8 = 0x0000_0000_FFFF_FFFF (1-insn MOV Wd,Wd)
+            encode_insn(OP_LOAD_IMM, 9, 0, 0, 0x1234_5678u32 as i32),
+            encode_insn(OP_LOAD_HI32, 9, 0, 0, 0x0000_0001), // r9 = 0x0000_0001_1234_5678
+            encode_insn(OP_ADD_IMM, 10, 0, 0, 100),          // r10 = a + 100
+            encode_insn(OP_ADD_IMM, 11, 1, 0, 200),          // r11 = b + 200
+            encode_insn(OP_BOUNDS_CHK, 0, 0, 1, 64),         // a <u 64 (imm < 4096)
+            encode_insn(OP_BOUNDS_CHK, 0, 0, 1, 10000),      // a <u 10000 (imm >= 4096)
+            encode_insn(OP_BOUNDS_CHK, 0, 10, 0, 0),         // a <u r10 (reg len)
+            // Exercise CMP_JZ imm8 & reg across conditions: accumulate bitmask in r2
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+            encode_insn(OP_CMP_JZ, 0, 5, CMP_COND_EQ | CMP_FLAG_IMM8, 2),
+            encode_insn(OP_ADD_IMM, 2, 2, 0, 1),
+            encode_insn(OP_CMP_JZ, 0, 5, CMP_COND_NE | CMP_FLAG_IMM8, 2),
+            encode_insn(OP_ADD_IMM, 2, 2, 0, 2),
+            encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_LT, 2),
+            encode_insn(OP_ADD_IMM, 2, 2, 0, 4),
+            encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_LE, 2),
+            encode_insn(OP_ADD_IMM, 2, 2, 0, 8),
+            encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_GT, 2),
+            encode_insn(OP_ADD_IMM, 2, 2, 0, 16),
+            encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_GE, 2),
+            encode_insn(OP_ADD_IMM, 2, 2, 0, 32),
+            // Combine r8, r9, r10, r11, r2 so all 12 regs are live & checked
+            encode_insn(OP_ADD, 3, 10, 11, 0),
+            encode_insn(OP_ADD, 3, 3, 2, 0),
+            encode_insn(OP_BIT_XOR, 3, 3, 8, 0),
+            encode_insn(OP_BIT_XOR, 3, 3, 9, 0),
+            encode_insn(OP_RET, 3, 0, 0, 0),
+        ];
+
+        // 2. Shrink-wrapped recursive function (fib): must set A64_FN_SHRINK_WRAP + A64_FN_NO_ALLOCA
+        let shrink_pc = leaf12_insns.len() as i32;
+        let shrink_fib = vec![
+            encode_insn(OP_CMP_JZ, 0, 2, CMP_COND_LT | CMP_FLAG_IMM8, 2),
+            encode_insn(OP_RET, 0, 0, 0, 0),
+            encode_insn(OP_ADD_IMM, 2, 0, 0, -1),
+            encode_insn(OP_CALL, 1, 2, 1, shrink_pc),
+            encode_insn(OP_ADD_IMM, 3, 0, 0, -2),
+            encode_insn(OP_CALL, 2, 3, 1, shrink_pc),
+            encode_insn(OP_ADD, 1, 1, 2, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+
+        // 3. Spilled non-leaf function (>8 regs) exercising OP_LOAD_HI32(0), OP_BOUNDS_CHK, OP_CMP_JZ on spilled regs
+        let spilled_caller = vec![
+            encode_insn(OP_LOAD_IMM, 10, 0, 0, -1),
+            encode_insn(OP_LOAD_HI32, 10, 0, 0, 0), // spilled r10 = 0xFFFF_FFFF
+            encode_insn(OP_MOV, 11, 0, 0, 0),
+            encode_insn(OP_BOUNDS_CHK, 11, 0, 1, 100), // spilled idx <u 100
+            encode_insn(OP_CMP_JZ, 11, 10, CMP_COND_LT, 2), // spilled vs spilled
+            encode_insn(OP_ADD_IMM, 12, 11, 0, 1),
+            encode_insn(OP_CALL, 13, 12, 1, shrink_pc), // fib(x + 1)
+            encode_insn(OP_BIT_XOR, 13, 13, 10, 0),
+            encode_insn(OP_RET, 13, 0, 0, 0),
+        ];
+
+        let prog = make_program(vec![
+            ("leaf12", 2, 12, leaf12_insns),
+            ("shrink_fib", 1, 4, shrink_fib),
+            ("spilled_caller", 1, 14, spilled_caller),
+        ]);
+        let metas = build_fn_metas(&prog).unwrap();
+        assert_ne!(metas[0].max_regs & A64_FN_LEAF_FAST, 0, "leaf12 must use LEAF_FAST");
+        assert_ne!(metas[1].max_regs & A64_FN_SHRINK_WRAP, 0, "shrink_fib must use SHRINK_WRAP");
+        assert_ne!(metas[1].max_regs & A64_FN_NO_ALLOCA, 0, "shrink_fib must use NO_ALLOCA");
+        assert_eq!(metas[2].max_regs & A64_FN_LEAF_FAST, 0, "spilled_caller must NOT use LEAF_FAST");
+
+        let bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+        let jit = bin.into_jit().unwrap();
+
+        for &(a, b) in &[(0, 5), (5, 5), (5, 3), (12, 20), (63, 0)] {
+            assert_eq!(
+                jit.call("leaf12", &[a, b]).unwrap(),
+                vm::execute(&prog, "leaf12", &[a, b]).unwrap(),
+                "leaf12 mismatch at ({}, {})",
+                a,
+                b
+            );
+        }
+        for n in [0, 1, 2, 6, 12] {
+            assert_eq!(jit.call("shrink_fib", &[n]).unwrap(), vm::execute(&prog, "shrink_fib", &[n]).unwrap());
+            assert_eq!(jit.call("spilled_caller", &[n]).unwrap(), vm::execute(&prog, "spilled_caller", &[n]).unwrap());
+        }
     }
 }

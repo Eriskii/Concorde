@@ -2105,36 +2105,14 @@ static void fe_emit_memcpy_qwords(
     st.temp_top = uint(saved_top);
 }
 
-// Emit array bounds check: `if idx < 0 || idx >= arr_len { OP_TRAP(TRAP_BOUNDS) }`.
+// Emit array bounds check: `if (ulong)idx >= (ulong)arr_len { OP_TRAP(TRAP_BOUNDS) }`.
 inline void fe_emit_bounds_check(thread FeState& st, uchar idx_reg, uint arr_len) {
-    uchar saved_top = uchar(st.temp_top);
-    uchar r_zero = fe_alloc_temp(st);
-    uchar r_neg  = fe_alloc_temp(st);
-    uchar r_len  = fe_alloc_temp(st);
-    uchar r_oob  = fe_alloc_temp(st);
-    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_zero), 0u, 0u, 0));
-    fe_emit(st, encode_insn(OP_LT, uint(r_neg), uint(idx_reg), uint(r_zero), 0));
-    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_len), 0u, 0u, int(arr_len)));
-    fe_emit(st, encode_insn(OP_GE, uint(r_oob), uint(idx_reg), uint(r_len), 0));
-    fe_emit(st, encode_insn(OP_BIT_OR, uint(r_neg), uint(r_neg), uint(r_oob), 0));
-    fe_emit(st, encode_insn(OP_JZ, uint(r_neg), 0u, 0u, 2));
-    fe_emit(st, encode_insn(OP_TRAP, 0u, 0u, 0u, TRAP_BOUNDS));
-    st.temp_top = uint(saved_top);
+    fe_emit(st, encode_insn(OP_BOUNDS_CHK, uint(idx_reg), 0u, 1u, int(arr_len)));
 }
 
-// Emit runtime slice/str bounds check: `if idx < 0 || idx >= len_reg { OP_TRAP(TRAP_BOUNDS) }`.
+// Emit runtime slice/str bounds check: `if (ulong)idx >= (ulong)len_reg { OP_TRAP(TRAP_BOUNDS) }`.
 inline void fe_emit_bounds_check_reg(thread FeState& st, uchar idx_reg, uchar len_reg) {
-    uchar saved_top = uchar(st.temp_top);
-    uchar r_zero = fe_alloc_temp(st);
-    uchar r_neg  = fe_alloc_temp(st);
-    uchar r_oob  = fe_alloc_temp(st);
-    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_zero), 0u, 0u, 0));
-    fe_emit(st, encode_insn(OP_LT, uint(r_neg), uint(idx_reg), uint(r_zero), 0));
-    fe_emit(st, encode_insn(OP_GE, uint(r_oob), uint(idx_reg), uint(len_reg), 0));
-    fe_emit(st, encode_insn(OP_BIT_OR, uint(r_neg), uint(r_neg), uint(r_oob), 0));
-    fe_emit(st, encode_insn(OP_JZ, uint(r_neg), 0u, 0u, 2));
-    fe_emit(st, encode_insn(OP_TRAP, 0u, 0u, 0u, TRAP_BOUNDS));
-    st.temp_top = uint(saved_top);
+    fe_emit(st, encode_insn(OP_BOUNDS_CHK, uint(idx_reg), uint(len_reg), 0u, 0));
 }
 
 // Emit sub-slice range check: `if start < 0 || end < start || end > base_len { OP_TRAP(TRAP_BOUNDS) }`.

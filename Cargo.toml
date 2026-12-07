@@ -8,6 +8,7 @@ repository = "https://github.com/Eriskii/ErisRustCompiler"
 publish = false
 
 [dependencies]
+libc = "0.2"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSObject", "NSString", "NSError", "NSRange"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [

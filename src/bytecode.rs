@@ -1,10 +1,10 @@
-//! Shared GPU/CPU data layouts for tokens, function headers, bytecode instructions, and errors.
+//! Shared GPU/CPU data layouts for tokens, function headers, bytecode/MIR instructions, and errors.
 //!
-//! Every `#[repr(C)]` struct and constant here mirrors the Metal shaders 1:1.
+//! Every `#[repr(C)]` struct and constant here mirrors `src/shaders/common.metal` 1:1.
 
 #![allow(dead_code)]
 
-/// Chunk size in bytes for the parallel DFA lexer.
+/// Default chunk size in bytes for the parallel DFA lexer.
 pub const LEX_CHUNK_SIZE: usize = 256;
 
 /// Threadgroup size used across prefix scans and compute passes.
@@ -13,14 +13,15 @@ pub const SCAN_TG_SIZE: usize = 256;
 /// Elements processed per threadgroup in the vectorized `u32` exclusive scan (4 items/thread * 256).
 pub const SCAN_U32_BLOCK_ITEMS: usize = 1024;
 
-// --- Token kinds (must match shaders/lexer.metal and shaders/compiler.metal) ---
+// --- Token kinds (must match shaders/common.metal) ---
 
 pub const TOK_EOF: u32 = 0;
 pub const TOK_IDENT: u32 = 1;
 pub const TOK_INT: u32 = 2;
 pub const TOK_STRING: u32 = 3;
+pub const TOK_CHAR: u32 = 4;
 
-// Keywords
+// Core keywords (Milestone 1)
 pub const TOK_KW_FN: u32 = 10;
 pub const TOK_KW_LET: u32 = 11;
 pub const TOK_KW_MUT: u32 = 12;
@@ -34,6 +35,15 @@ pub const TOK_KW_RETURN: u32 = 19;
 pub const TOK_KW_TRUE: u32 = 20;
 pub const TOK_KW_FALSE: u32 = 21;
 pub const TOK_KW_PUB: u32 = 22;
+
+// Extended Rust keywords (Milestone 2+)
+pub const TOK_KW_STRUCT: u32 = 23;
+pub const TOK_KW_ENUM: u32 = 24;
+pub const TOK_KW_MATCH: u32 = 25;
+pub const TOK_KW_IMPL: u32 = 26;
+pub const TOK_KW_TRAIT: u32 = 27;
+pub const TOK_KW_CONST: u32 = 28;
+pub const TOK_KW_FOR: u32 = 29;
 
 // Delimiters & punctuation
 pub const TOK_LPAREN: u32 = 30;
@@ -83,15 +93,39 @@ pub const TOK_CARET_EQ: u32 = 68; // ^=
 pub const TOK_SHL_EQ: u32 = 69; // <<=
 pub const TOK_SHR_EQ: u32 = 70; // >>=
 
+// More Rust keywords
+pub const TOK_KW_IN: u32 = 71;
+pub const TOK_KW_AS: u32 = 72;
+pub const TOK_KW_SELF_VAL: u32 = 73; // self
+pub const TOK_KW_SELF_TY: u32 = 74; // Self
+pub const TOK_KW_TYPE: u32 = 75;
+pub const TOK_KW_MOD: u32 = 76;
+pub const TOK_KW_USE: u32 = 77;
+pub const TOK_KW_WHERE: u32 = 78;
+pub const TOK_KW_REF: u32 = 79;
+
+// More Rust punctuation & operators
+pub const TOK_DOT: u32 = 80; // .
+pub const TOK_DOT_DOT: u32 = 81; // ..
+pub const TOK_DOT_DOT_EQ: u32 = 82; // ..=
+pub const TOK_COLON_COLON: u32 = 83; // ::
+pub const TOK_FAT_ARROW: u32 = 84; // =>
+pub const TOK_QUESTION: u32 = 85; // ?
+pub const TOK_AT: u32 = 86; // @
+pub const TOK_HASH: u32 = 87; // #
+pub const TOK_TILDE: u32 = 88; // ~
+pub const TOK_UNDERSCORE: u32 = 89; // _
+pub const TOK_APOSTROPHE: u32 = 90; // ' (lifetime tick)
+
 pub const TOK_UNKNOWN: u32 = 255;
 
-// --- Bytecode Opcodes (64-bit fixed-width instruction word) ---
+// --- Bytecode / Flat MIR Opcodes (64-bit fixed-width instruction word) ---
 // Layout of u64 instruction:
 //   bits  0.. 8: op    (u8)
-//   bits  8..16: a     (u8)  - dst reg / cond reg / ret reg
-//   bits 16..24: b     (u8)  - lhs reg / call arg_base
-//   bits 24..32: c     (u8)  - rhs reg / call argc
-//   bits 32..64: imm32 (i32) - immediate, relative jump offset, or call target (fn_id -> relocated PC)
+//   bits  8..16: a     (u8)  - dst reg / cond reg / ret reg / store base reg
+//   bits 16..24: b     (u8)  - lhs reg / call arg_base / load base reg / store val reg
+//   bits 24..32: c     (u8)  - rhs reg / call argc / idx reg
+//   bits 32..64: imm32 (i32) - immediate, relative jump offset, byte offset, or call target PC
 
 pub const OP_NOP: u8 = 0;
 pub const OP_LOAD_IMM: u8 = 1; // r[a] = sign_extend(imm32)
@@ -115,13 +149,28 @@ pub const OP_LT: u8 = 18;
 pub const OP_LE: u8 = 19;
 pub const OP_GT: u8 = 20;
 pub const OP_GE: u8 = 21;
-pub const OP_JMP: u8 = 22; // pc = pc + imm32 (relative to next instruction or current pc? current pc!)
+pub const OP_JMP: u8 = 22; // pc = pc + imm32 (relative to current pc)
 pub const OP_JZ: u8 = 23; // if r[a] == 0 { pc = pc + imm32 }
 pub const OP_JNZ: u8 = 24; // if r[a] != 0 { pc = pc + imm32 }
 pub const OP_CALL: u8 = 25; // r[a] = call(pc = imm32, args = r[b..b+c])
 pub const OP_RET: u8 = 26; // return r[a]
 pub const OP_RET_VOID: u8 = 27; // return 0
 pub const OP_BOOL_NORM: u8 = 28; // r[a] = if r[b] != 0 { 1 } else { 0 }
+
+// Memory, aggregates (structs/enums/arrays/slices), and references (Milestone 2+)
+pub const OP_ALLOCA: u8 = 29; // r[a] = frame_alloc(imm32 bytes) -> base pointer
+pub const OP_LOAD64: u8 = 30; // r[a] = *(i64*)(r[b] + imm32)
+pub const OP_STORE64: u8 = 31; // *(i64*)(r[a] + imm32) = r[b]
+pub const OP_LOAD_IDX64: u8 = 32; // r[a] = *(i64*)(r[b] + r[c] * 8)
+pub const OP_STORE_IDX64: u8 = 33; // *(i64*)(r[a] + r[b] * 8) = r[c]
+pub const OP_ADD_IMM: u8 = 34; // r[a] = r[b].wrapping_add(imm32 as i64)
+pub const OP_TRAP: u8 = 35; // runtime panic/trap (imm32 = trap code)
+pub const OP_BIT_NOT: u8 = 36; // r[a] = !r[b] (bitwise NOT)
+
+// --- Runtime Trap Codes ---
+pub const TRAP_BOUNDS: i32 = 1;
+pub const TRAP_UNREACHABLE: i32 = 2;
+pub const TRAP_DIV_ZERO: i32 = 3;
 
 // --- GPU Compile Error Codes ---
 pub const ERR_NONE: u32 = 0;
@@ -134,6 +183,12 @@ pub const ERR_REG_OVERFLOW: u32 = 6;
 pub const ERR_CODE_OVERFLOW: u32 = 7;
 pub const ERR_BREAK_OUTSIDE_LOOP: u32 = 8;
 pub const ERR_IMMUTABLE_ASSIGN: u32 = 9;
+pub const ERR_TYPE_MISMATCH: u32 = 10;
+pub const ERR_UNKNOWN_TYPE: u32 = 11;
+pub const ERR_UNKNOWN_FIELD: u32 = 12;
+pub const ERR_UNKNOWN_VARIANT: u32 = 13;
+pub const ERR_NON_EXHAUSTIVE: u32 = 14;
+pub const ERR_GENERIC_ERROR: u32 = 15;
 
 /// Flat 16-byte GPU token structure.
 #[repr(C)]
@@ -143,7 +198,8 @@ pub struct Token {
     pub offset: u32,
     pub len: u32,
     /// For `TOK_IDENT`: FNV-1a 32-bit hash of the identifier bytes.
-    /// For `TOK_INT`: low 32 bits of integer value (high 32 bits in `tok_extra`).
+    /// For `TOK_INT`: low 32 bits of integer value (high 32 bits in `tok_hi32`).
+    /// For `TOK_CHAR`: Unicode scalar value.
     pub data: u32,
 }
 
@@ -170,7 +226,7 @@ pub struct SymEntry {
     pub fn_id: u32,
 }
 
-/// Per-function compilation result written by the GPU `compile_functions` kernel (16 bytes).
+/// Per-function compilation result written by the GPU compile kernel (16 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FnCompileResult {
@@ -197,6 +253,22 @@ pub fn fnv1a_32(bytes: &[u8]) -> u32 {
         h = h.wrapping_mul(16777619);
     }
     if h == 0 { 1 } else { h }
+}
+
+/// Combine two FNV-1a hashes deterministically (e.g. `Type::method` or `Enum::Variant` or generic mangling).
+#[inline]
+pub fn fnv1a_combine(h1: u32, h2: u32) -> u32 {
+    let mut h = h1 ^ 0x9e37_79b9;
+    h = h.wrapping_mul(16777619) ^ h2;
+    h = h.wrapping_mul(16777619);
+    if h == 0 { 1 } else { h }
+}
+
+#[inline]
+pub fn encode_insn(op: u8, a: u8, b: u8, c: u8, imm32: i32) -> u64 {
+    let lo = (op as u64) | ((a as u64) << 8) | ((b as u64) << 16) | ((c as u64) << 24);
+    let hi = (imm32 as u32 as u64) << 32;
+    lo | hi
 }
 
 #[inline]
@@ -240,6 +312,14 @@ pub fn op_name(op: u8) -> &'static str {
         OP_RET => "RET",
         OP_RET_VOID => "RET_VOID",
         OP_BOOL_NORM => "BOOL_NORM",
+        OP_ALLOCA => "ALLOCA",
+        OP_LOAD64 => "LOAD64",
+        OP_STORE64 => "STORE64",
+        OP_LOAD_IDX64 => "LOAD_IDX64",
+        OP_STORE_IDX64 => "STORE_IDX64",
+        OP_ADD_IMM => "ADD_IMM",
+        OP_TRAP => "TRAP",
+        OP_BIT_NOT => "BIT_NOT",
         _ => "UNKNOWN_OP",
     }
 }
@@ -256,6 +336,12 @@ pub fn error_name(code: u32) -> &'static str {
         ERR_CODE_OVERFLOW => "function scratch bytecode buffer overflow",
         ERR_BREAK_OUTSIDE_LOOP => "break/continue outside loop",
         ERR_IMMUTABLE_ASSIGN => "cannot assign to immutable variable",
+        ERR_TYPE_MISMATCH => "type mismatch",
+        ERR_UNKNOWN_TYPE => "unknown type",
+        ERR_UNKNOWN_FIELD => "unknown struct field",
+        ERR_UNKNOWN_VARIANT => "unknown enum variant",
+        ERR_NON_EXHAUSTIVE => "non-exhaustive match",
+        ERR_GENERIC_ERROR => "generic instantiation error",
         _ => "unknown compile error",
     }
 }

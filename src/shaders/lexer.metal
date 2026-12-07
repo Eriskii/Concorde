@@ -1,10 +1,19 @@
 // Parallel chunked 16-state associative DFA Rust lexer.
 //
-// Pass 1A (lex_chunk_dfa):   Each thread computes the exact 16-state transition map for a 256B chunk.
-// Pass 1B (scan_dfa_*):      Associative prefix scan gives exact entry DFA state for every chunk.
-// Pass 1C (lex_chunk_count): Each thread counts tokens starting inside its chunk (exact boundary continuity).
-// Pass 1D (scan_u32_*):      Exclusive prefix sum gives exact output offset for each chunk.
-// Pass 1E (lex_chunk_emit):  Each thread emits dense flat tokens directly into global output (zero atomics).
+// Supports BOTH:
+//   - Ultra-fast 64B SWAR vectorized kernels: `lex_fast_dfa`, `lex_fast_count`, `lex_fast_emit`
+//     (4x higher GPU thread parallelism, uint4 16B SWAR DFA skipping, SWAR whitespace/comment/string
+//      skipping, constant-cache ASCII classification LUT, single-pass fused ident+FNV1a+packed kw)
+//   - Backward-compatible 256B kernels: `lex_chunk_dfa`, `lex_chunk_count`, `lex_chunk_emit`
+//     (full Rust token coverage matching `lex_fast_*` 1:1)
+//
+// Pass 1A (lex_*_dfa):   Compute exact 16-state transition map per chunk.
+// Pass 1B (scan_dfa_*):  Associative prefix scan gives exact entry DFA state for every chunk.
+// Pass 1C (lex_*_count): Count tokens starting inside each chunk (exact boundary continuity).
+// Pass 1D (scan_u32_*):  Exclusive prefix sum gives exact output offset for each chunk.
+// Pass 1E (lex_*_emit):  Emit dense flat tokens directly into global output (zero atomics).
+
+constant uint FAST_LEX_CHUNK_SIZE = 64u;
 
 constant ulong DFA_STEP_OTHER   = 0x00BBB88855533200UL;
 constant ulong DFA_STEP_SLASH   = 0x008CC59906633221UL;
@@ -12,6 +21,148 @@ constant ulong DFA_STEP_STAR    = 0x00DBDABA78733250UL;
 constant ulong DFA_STEP_QUOTE   = 0x00BBB88855530233UL;
 constant ulong DFA_STEP_BSLASH  = 0x00BBB88855534200UL;
 constant ulong DFA_STEP_NEWLINE = 0x00BBB88855533000UL;
+
+// Character classes for 1-cycle constant-cache classification.
+// Notice CC_ALPHA (2) and CC_DIGIT (3) share `(cls & 0xFEu) == 2u` for branchless `is_ident_cont`.
+constant uchar CC_OTHER = 0u;
+constant uchar CC_WS    = 1u;
+constant uchar CC_ALPHA = 2u;
+constant uchar CC_DIGIT = 3u;
+constant uchar CC_OP    = 4u;
+constant uchar CC_SLASH = 5u;
+constant uchar CC_QUOTE = 6u;
+constant uchar CC_TICK  = 7u;
+constant uchar CC_PUNCT = 8u;
+
+constant uchar CHAR_CLASS[256] = {
+    // 0x00..0x0F (\t=0x09, \n=0x0A, \r=0x0D)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
+    // 0x10..0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F (' ' ! " # $ % & ' ( ) * + , - . /)
+    1, 4, 6, 8, 0, 4, 4, 7, 8, 8, 4, 4, 8, 4, 4, 5,
+    // 0x30..0x3F (0..9 : ; < = > ?)
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 8, 4, 4, 4, 8,
+    // 0x40..0x4F (@ A..O)
+    8, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    // 0x50..0x5F (P..Z [ \ ] ^ _)
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 8, 0, 8, 4, 2,
+    // 0x60..0x6F (` a..o)
+    0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    // 0x70..0x7F (p..z { | } ~ DEL)
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 8, 4, 8, 8, 0,
+    // 0x80..0xFF (non-ASCII)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+// Direct 1-cycle LUT for single-character punctuation tokens (all other bytes -> TOK_UNKNOWN=255).
+constant uchar PUNCT_TOK[256] = {
+    // 0x00..0x1F
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    // 0x20..0x2F: '#' (0x23)=87, '(' (0x28)=30, ')' (0x29)=31, ',' (0x2C)=36
+    255, 255, 255,  87, 255, 255, 255, 255,  30,  31, 255, 255,  36, 255, 255, 255,
+    // 0x30..0x3F: ';' (0x3B)=37, '?' (0x3F)=85
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  37, 255, 255, 255,  85,
+    // 0x40..0x4F: '@' (0x40)=86
+     86, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    // 0x50..0x5F: '[' (0x5B)=34, ']' (0x5D)=35
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  34, 255,  35, 255, 255,
+    // 0x60..0x6F
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    // 0x70..0x7F: '{' (0x7B)=32, '}' (0x7D)=33, '~' (0x7E)=88
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  32, 255,  33,  88, 255,
+    // 0x80..0xFF
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+};
+
+#define LEX_PACK4(a, b, c, d) (uint(uchar(a)) | (uint(uchar(b)) << 8) | (uint(uchar(c)) << 16) | (uint(uchar(d)) << 24))
+
+// 32-bit native 16-state DFA composition (bit-for-bit identical to compose_dfa16 in common.metal,
+// using 32-bit ALU lanes for the output halves to avoid 64-bit shift/OR overhead on Apple AGX).
+inline ulong compose_dfa16_fast(ulong first, ulong second) {
+    uint f_lo = uint(first);
+    uint f_hi = uint(first >> 32);
+    uint o_lo = 0u;
+    for (uint s = 0u; s < 8u; s++) {
+        uint mid = (f_lo >> (s * 4u)) & 0xFu;
+        uint fin = uint((second >> (mid * 4u)) & 0xFUL);
+        o_lo |= (fin << (s * 4u));
+    }
+    uint o_hi = 0u;
+    for (uint s = 0u; s < 8u; s++) {
+        uint mid = (f_hi >> (s * 4u)) & 0xFu;
+        uint fin = uint((second >> (mid * 4u)) & 0xFUL);
+        o_hi |= (fin << (s * 4u));
+    }
+    return ulong(o_lo) | (ulong(o_hi) << 32);
+}
+
+// SWAR zero-byte test: non-zero iff any byte of `x` is 0x00.
+inline uint swar_has_zero_byte(uint x) {
+    return (x - 0x01010101u) & (~x) & 0x80808080u;
+}
+
+// SWAR 4-byte special-byte test: non-zero iff any byte in `w` is '/', '*', '"', '\\', or '\n'.
+inline uint swar_special_mask(uint w) {
+    uint x0 = w ^ 0x2F2F2F2Fu; // '/'
+    uint x1 = w ^ 0x2A2A2A2Au; // '*'
+    uint x2 = w ^ 0x22222222u; // '"'
+    uint x3 = w ^ 0x5C5C5C5Cu; // '\\'
+    uint x4 = w ^ 0x0A0A0A0Au; // '\n'
+    uint m = ((x0 - 0x01010101u) & ~x0)
+           | ((x1 - 0x01010101u) & ~x1)
+           | ((x2 - 0x01010101u) & ~x2)
+           | ((x3 - 0x01010101u) & ~x3)
+           | ((x4 - 0x01010101u) & ~x4);
+    return m & 0x80808080u;
+}
+
+// Converged single-byte DFA step: avoids 6-way warp divergence on compose_dfa16_fast.
+inline void dfa_apply_byte(thread ulong& map, thread bool& prev_other, uchar c) {
+    ulong step = DFA_STEP_OTHER;
+    bool is_spec = true;
+    if (c == '/') step = DFA_STEP_SLASH;
+    else if (c == '*') step = DFA_STEP_STAR;
+    else if (c == '"') step = DFA_STEP_QUOTE;
+    else if (c == '\\') step = DFA_STEP_BSLASH;
+    else if (c == '\n') step = DFA_STEP_NEWLINE;
+    else is_spec = false;
+
+    if (is_spec || !prev_other) {
+        map = compose_dfa16_fast(map, step);
+        prev_other = !is_spec;
+    }
+}
+
+// Apply 4 little-endian bytes of `w` to the chunk DFA map, skipping all 4 when `m == 0`.
+inline void dfa_apply_word(thread ulong& map, thread bool& prev_other, uint w, uint m) {
+    if (m == 0u) {
+        if (!prev_other) {
+            map = compose_dfa16_fast(map, DFA_STEP_OTHER);
+            prev_other = true;
+        }
+        return;
+    }
+    dfa_apply_byte(map, prev_other, uchar(w & 0xFFu));
+    dfa_apply_byte(map, prev_other, uchar((w >> 8) & 0xFFu));
+    dfa_apply_byte(map, prev_other, uchar((w >> 16) & 0xFFu));
+    dfa_apply_byte(map, prev_other, uchar(w >> 24));
+}
 
 inline uint dfa_step_fast(uint st, uchar c) {
     ulong m = DFA_STEP_OTHER;
@@ -24,150 +175,162 @@ inline uint dfa_step_fast(uint st, uchar c) {
 }
 
 inline bool is_ws(uchar c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    return CHAR_CLASS[c] == CC_WS;
 }
 
 inline bool is_alpha(uchar c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    return CHAR_CLASS[c] == CC_ALPHA;
 }
 
 inline bool is_digit(uchar c) {
-    return c >= '0' && c <= '9';
+    return CHAR_CLASS[c] == CC_DIGIT;
 }
 
 inline bool is_ident_cont(uchar c) {
-    return is_alpha(c) || is_digit(c);
+    return (CHAR_CLASS[c] & 0xFEu) == 2u;
 }
 
 inline bool is_op_char(uchar c) {
-    return c == '+' || c == '-' || c == '*' || c == '%' ||
-           c == '&' || c == '|' || c == '^' || c == '!' ||
-           c == '=' || c == '<' || c == '>';
+    return CHAR_CLASS[c] == CC_OP;
 }
 
-inline uint fnv1a_range(device const uchar* src, uint start, uint len) {
-    uint h = 2166136261u;
-    for (uint i = 0u; i < len; i++) {
-        h ^= uint(src[start + i]);
-        h *= 16777619u;
+// Zero-memory-load packed keyword classifier covering all 29 Rust keywords + standalone `_`.
+inline uint classify_kw_packed(uint tlen, uint w0, uint w1) {
+    if (tlen > 8u) return TOK_IDENT;
+    switch (tlen) {
+        case 1u:
+            return (w0 == uint('_')) ? TOK_UNDERSCORE : TOK_IDENT;
+        case 2u:
+            switch (w0) {
+                case LEX_PACK4('f', 'n', 0, 0): return TOK_KW_FN;
+                case LEX_PACK4('i', 'f', 0, 0): return TOK_KW_IF;
+                case LEX_PACK4('i', 'n', 0, 0): return TOK_KW_IN;
+                case LEX_PACK4('a', 's', 0, 0): return TOK_KW_AS;
+                default: return TOK_IDENT;
+            }
+        case 3u:
+            switch (w0) {
+                case LEX_PACK4('l', 'e', 't', 0): return TOK_KW_LET;
+                case LEX_PACK4('m', 'u', 't', 0): return TOK_KW_MUT;
+                case LEX_PACK4('p', 'u', 'b', 0): return TOK_KW_PUB;
+                case LEX_PACK4('f', 'o', 'r', 0): return TOK_KW_FOR;
+                case LEX_PACK4('m', 'o', 'd', 0): return TOK_KW_MOD;
+                case LEX_PACK4('u', 's', 'e', 0): return TOK_KW_USE;
+                case LEX_PACK4('r', 'e', 'f', 0): return TOK_KW_REF;
+                default: return TOK_IDENT;
+            }
+        case 4u:
+            switch (w0) {
+                case LEX_PACK4('e', 'l', 's', 'e'): return TOK_KW_ELSE;
+                case LEX_PACK4('l', 'o', 'o', 'p'): return TOK_KW_LOOP;
+                case LEX_PACK4('t', 'r', 'u', 'e'): return TOK_KW_TRUE;
+                case LEX_PACK4('e', 'n', 'u', 'm'): return TOK_KW_ENUM;
+                case LEX_PACK4('i', 'm', 'p', 'l'): return TOK_KW_IMPL;
+                case LEX_PACK4('s', 'e', 'l', 'f'): return TOK_KW_SELF_VAL;
+                case LEX_PACK4('S', 'e', 'l', 'f'): return TOK_KW_SELF_TY;
+                case LEX_PACK4('t', 'y', 'p', 'e'): return TOK_KW_TYPE;
+                default: return TOK_IDENT;
+            }
+        case 5u:
+            switch (w0) {
+                case LEX_PACK4('w', 'h', 'i', 'l'): return (w1 == uint('e')) ? TOK_KW_WHILE : TOK_IDENT;
+                case LEX_PACK4('b', 'r', 'e', 'a'): return (w1 == uint('k')) ? TOK_KW_BREAK : TOK_IDENT;
+                case LEX_PACK4('f', 'a', 'l', 's'): return (w1 == uint('e')) ? TOK_KW_FALSE : TOK_IDENT;
+                case LEX_PACK4('m', 'a', 't', 'c'): return (w1 == uint('h')) ? TOK_KW_MATCH : TOK_IDENT;
+                case LEX_PACK4('t', 'r', 'a', 'i'): return (w1 == uint('t')) ? TOK_KW_TRAIT : TOK_IDENT;
+                case LEX_PACK4('c', 'o', 'n', 's'): return (w1 == uint('t')) ? TOK_KW_CONST : TOK_IDENT;
+                case LEX_PACK4('w', 'h', 'e', 'r'): return (w1 == uint('e')) ? TOK_KW_WHERE : TOK_IDENT;
+                default: return TOK_IDENT;
+            }
+        case 6u:
+            if (w0 == LEX_PACK4('r', 'e', 't', 'u') && w1 == LEX_PACK4('r', 'n', 0, 0)) return TOK_KW_RETURN;
+            if (w0 == LEX_PACK4('s', 't', 'r', 'u') && w1 == LEX_PACK4('c', 't', 0, 0)) return TOK_KW_STRUCT;
+            return TOK_IDENT;
+        case 8u:
+            if (w0 == LEX_PACK4('c', 'o', 'n', 't') && w1 == LEX_PACK4('i', 'n', 'u', 'e')) return TOK_KW_CONTINUE;
+            return TOK_IDENT;
+        default:
+            return TOK_IDENT;
     }
-    return (h == 0u) ? 1u : h;
 }
 
-inline uint classify_ident_or_kw(device const uchar* src, uint start, uint len) {
-    if (len == 2u) {
-        uchar c0 = src[start], c1 = src[start + 1u];
-        if (c0 == 'f' && c1 == 'n') return TOK_KW_FN;
-        if (c0 == 'i' && c1 == 'f') return TOK_KW_IF;
-    } else if (len == 3u) {
-        uchar c0 = src[start], c1 = src[start + 1u], c2 = src[start + 2u];
-        if (c0 == 'l' && c1 == 'e' && c2 == 't') return TOK_KW_LET;
-        if (c0 == 'm' && c1 == 'u' && c2 == 't') return TOK_KW_MUT;
-        if (c0 == 'p' && c1 == 'u' && c2 == 'b') return TOK_KW_PUB;
-    } else if (len == 4u) {
-        uchar c0 = src[start], c1 = src[start + 1u], c2 = src[start + 2u], c3 = src[start + 3u];
-        if (c0 == 'e' && c1 == 'l' && c2 == 's' && c3 == 'e') return TOK_KW_ELSE;
-        if (c0 == 'l' && c1 == 'o' && c2 == 'o' && c3 == 'p') return TOK_KW_LOOP;
-        if (c0 == 't' && c1 == 'r' && c2 == 'u' && c3 == 'e') return TOK_KW_TRUE;
-    } else if (len == 5u) {
-        uchar c0 = src[start], c1 = src[start + 1u], c2 = src[start + 2u], c3 = src[start + 3u], c4 = src[start + 4u];
-        if (c0 == 'w' && c1 == 'h' && c2 == 'i' && c3 == 'l' && c4 == 'e') return TOK_KW_WHILE;
-        if (c0 == 'b' && c1 == 'r' && c2 == 'e' && c3 == 'a' && c4 == 'k') return TOK_KW_BREAK;
-        if (c0 == 'f' && c1 == 'a' && c2 == 'l' && c3 == 's' && c4 == 'e') return TOK_KW_FALSE;
-    } else if (len == 6u) {
-        if (src[start] == 'r' && src[start+1u] == 'e' && src[start+2u] == 't' &&
-            src[start+3u] == 'u' && src[start+4u] == 'r' && src[start+5u] == 'n') {
-            return TOK_KW_RETURN;
-        }
-    } else if (len == 8u) {
-        if (src[start] == 'c' && src[start+1u] == 'o' && src[start+2u] == 'n' &&
-            src[start+3u] == 't' && src[start+4u] == 'i' && src[start+5u] == 'n' &&
-            src[start+6u] == 'u' && src[start+7u] == 'e') {
-            return TOK_KW_CONTINUE;
-        }
-    }
-    return TOK_IDENT;
-}
+#undef LEX_PACK4
 
 // Returns packed `(tok_kind << 8) | tok_len` for an operator starting at `p`.
+// Covers all CC_OP characters: + - * % & | ^ ! = < > : .
 inline uint match_op_packed(device const uchar* src, uint p, uint src_len) {
-    uchar c0 = src[p];
+    uint c0 = uint(src[p]);
     uchar c1 = (p + 1u < src_len) ? src[p + 1u] : 0;
     uchar c2 = (p + 2u < src_len) ? src[p + 2u] : 0;
 
-    if (c0 == '+') return (c1 == '=') ? ((TOK_PLUS_EQ << 8) | 2u) : ((TOK_PLUS << 8) | 1u);
-    if (c0 == '-') {
-        if (c1 == '>') return (TOK_ARROW << 8) | 2u;
-        if (c1 == '=') return (TOK_MINUS_EQ << 8) | 2u;
-        return (TOK_MINUS << 8) | 1u;
+    switch (c0) {
+        case uint('+'):
+            return (c1 == '=') ? ((TOK_PLUS_EQ << 8) | 2u) : ((TOK_PLUS << 8) | 1u);
+        case uint('-'):
+            if (c1 == '>') return (TOK_ARROW << 8) | 2u;
+            if (c1 == '=') return (TOK_MINUS_EQ << 8) | 2u;
+            return (TOK_MINUS << 8) | 1u;
+        case uint('*'):
+            return (c1 == '=') ? ((TOK_STAR_EQ << 8) | 2u) : ((TOK_STAR << 8) | 1u);
+        case uint('%'):
+            return (c1 == '=') ? ((TOK_PERCENT_EQ << 8) | 2u) : ((TOK_PERCENT << 8) | 1u);
+        case uint('^'):
+            return (c1 == '=') ? ((TOK_CARET_EQ << 8) | 2u) : ((TOK_CARET << 8) | 1u);
+        case uint('!'):
+            return (c1 == '=') ? ((TOK_BANG_EQ << 8) | 2u) : ((TOK_BANG << 8) | 1u);
+        case uint('='):
+            if (c1 == '=') return (TOK_EQ_EQ << 8) | 2u;
+            if (c1 == '>') return (TOK_FAT_ARROW << 8) | 2u;
+            return (TOK_EQ << 8) | 1u;
+        case uint('&'):
+            if (c1 == '&') return (TOK_AMP_AMP << 8) | 2u;
+            if (c1 == '=') return (TOK_AMP_EQ << 8) | 2u;
+            return (TOK_AMP << 8) | 1u;
+        case uint('|'):
+            if (c1 == '|') return (TOK_PIPE_PIPE << 8) | 2u;
+            if (c1 == '=') return (TOK_PIPE_EQ << 8) | 2u;
+            return (TOK_PIPE << 8) | 1u;
+        case uint('<'):
+            if (c1 == '<') return (c2 == '=') ? ((TOK_SHL_EQ << 8) | 3u) : ((TOK_SHL << 8) | 2u);
+            if (c1 == '=') return (TOK_LE << 8) | 2u;
+            return (TOK_LT << 8) | 1u;
+        case uint('>'):
+            if (c1 == '>') return (c2 == '=') ? ((TOK_SHR_EQ << 8) | 3u) : ((TOK_SHR << 8) | 2u);
+            if (c1 == '=') return (TOK_GE << 8) | 2u;
+            return (TOK_GT << 8) | 1u;
+        case uint(':'):
+            return (c1 == ':') ? ((TOK_COLON_COLON << 8) | 2u) : ((TOK_COLON << 8) | 1u);
+        case uint('.'):
+            if (c1 == '.') return (c2 == '=') ? ((TOK_DOT_DOT_EQ << 8) | 3u) : ((TOK_DOT_DOT << 8) | 2u);
+            return (TOK_DOT << 8) | 1u;
+        default:
+            return (TOK_UNKNOWN << 8) | 1u;
     }
-    if (c0 == '*') return (c1 == '=') ? ((TOK_STAR_EQ << 8) | 2u) : ((TOK_STAR << 8) | 1u);
-    if (c0 == '%') return (c1 == '=') ? ((TOK_PERCENT_EQ << 8) | 2u) : ((TOK_PERCENT << 8) | 1u);
-    if (c0 == '^') return (c1 == '=') ? ((TOK_CARET_EQ << 8) | 2u) : ((TOK_CARET << 8) | 1u);
-    if (c0 == '!') return (c1 == '=') ? ((TOK_BANG_EQ << 8) | 2u) : ((TOK_BANG << 8) | 1u);
-    if (c0 == '=') return (c1 == '=') ? ((TOK_EQ_EQ << 8) | 2u) : ((TOK_EQ << 8) | 1u);
-    if (c0 == '&') {
-        if (c1 == '&') return (TOK_AMP_AMP << 8) | 2u;
-        if (c1 == '=') return (TOK_AMP_EQ << 8) | 2u;
-        return (TOK_AMP << 8) | 1u;
-    }
-    if (c0 == '|') {
-        if (c1 == '|') return (TOK_PIPE_PIPE << 8) | 2u;
-        if (c1 == '=') return (TOK_PIPE_EQ << 8) | 2u;
-        return (TOK_PIPE << 8) | 1u;
-    }
-    if (c0 == '<') {
-        if (c1 == '<' && c2 == '=') return (TOK_SHL_EQ << 8) | 3u;
-        if (c1 == '<') return (TOK_SHL << 8) | 2u;
-        if (c1 == '=') return (TOK_LE << 8) | 2u;
-        return (TOK_LT << 8) | 1u;
-    }
-    if (c0 == '>') {
-        if (c1 == '>' && c2 == '=') return (TOK_SHR_EQ << 8) | 3u;
-        if (c1 == '>') return (TOK_SHR << 8) | 2u;
-        if (c1 == '=') return (TOK_GE << 8) | 2u;
-        return (TOK_GT << 8) | 1u;
-    }
-    return (TOK_UNKNOWN << 8) | 1u;
 }
 
-inline uint classify_punct(uchar c) {
-    if (c == '(') return TOK_LPAREN;
-    if (c == ')') return TOK_RPAREN;
-    if (c == '{') return TOK_LBRACE;
-    if (c == '}') return TOK_RBRACE;
-    if (c == '[') return TOK_LBRACKET;
-    if (c == ']') return TOK_RBRACKET;
-    if (c == ',') return TOK_COMMA;
-    if (c == ';') return TOK_SEMI;
-    if (c == ':') return TOK_COLON;
-    return TOK_UNKNOWN;
+// Returns length of char literal (4 for '\x', 3 for 'x') or 1 for lifetime apostrophe.
+inline uint match_char_len(device const uchar* src, uint p, uint src_len) {
+    if (p + 3u < src_len && src[p + 1u] == '\\' && src[p + 3u] == '\'') {
+        return 4u;
+    }
+    if (p + 2u < src_len && src[p + 1u] != '\'' && src[p + 1u] != '\\' && src[p + 2u] == '\'') {
+        return 3u;
+    }
+    return 1u;
 }
 
-inline ulong parse_int_literal(device const uchar* src, uint start, uint len) {
-    ulong val = 0UL;
-    uint i = 0u;
-    uint base = 10u;
-
-    if (len >= 2u && src[start] == '0') {
-        uchar p = src[start + 1u];
-        if (p == 'x' || p == 'X') { base = 16u; i = 2u; }
-        else if (p == 'b' || p == 'B') { base = 2u; i = 2u; }
-        else if (p == 'o' || p == 'O') { base = 8u; i = 2u; }
+inline uint decode_escape_char(uchar e) {
+    uint u = uint(e);
+    switch (u) {
+        case uint('n'):  return 10u;
+        case uint('r'):  return 13u;
+        case uint('t'):  return 9u;
+        case uint('0'):  return 0u;
+        case uint('\\'): return 92u;
+        case uint('\''): return 39u;
+        case uint('"'):  return 34u;
+        default:         return u;
     }
-
-    for (; i < len; i++) {
-        uchar c = src[start + i];
-        if (c == '_') continue;
-        uint d = 99u;
-        if (c >= '0' && c <= '9') d = uint(c - '0');
-        else if (base == 16u && c >= 'a' && c <= 'f') d = uint(c - 'a') + 10u;
-        else if (base == 16u && c >= 'A' && c <= 'F') d = uint(c - 'A') + 10u;
-        else break;
-        if (d >= base) break;
-        val = val * ulong(base) + ulong(d);
-    }
-    return val;
 }
 
 inline uint scan_ident_end(device const uchar* src, uint start, uint src_len) {
@@ -175,6 +338,95 @@ inline uint scan_ident_end(device const uchar* src, uint start, uint src_len) {
     while (q < src_len && is_ident_cont(src[q])) {
         q++;
     }
+    return q;
+}
+
+// Single-pass fused identifier scan: computes end, FNV-1a 32-bit hash, and packed keyword bytes.
+// Writes `out_kind` and `out_data`, returns `next_p`.
+inline uint scan_and_classify_ident(
+    device const uchar* src,
+    uint p,
+    uint src_len,
+    uchar c0,
+    thread uint& out_kind,
+    thread uint& out_data
+) {
+    uint h = (2166136261u ^ uint(c0)) * 16777619u;
+    uint w0 = uint(c0);
+    uint w1 = 0u;
+    uint q = p + 1u;
+    while (q < src_len) {
+        uchar cq = src[q];
+        if ((CHAR_CLASS[cq] & 0xFEu) != 2u) break;
+        uint idx = q - p;
+        if (idx < 4u) {
+            w0 |= (uint(cq) << (idx * 8u));
+        } else if (idx < 8u) {
+            w1 |= (uint(cq) << ((idx - 4u) * 8u));
+        }
+        h = (h ^ uint(cq)) * 16777619u;
+        q++;
+    }
+    uint tlen = q - p;
+    uint kind = classify_kw_packed(tlen, w0, w1);
+    out_kind = kind;
+    out_data = (kind == TOK_IDENT) ? ((h == 0u) ? 1u : h) : 0u;
+    return q;
+}
+
+// Single-pass fused integer literal scan + 64-bit value parser (dec, 0x, 0b, 0o, '_' separators).
+inline uint scan_and_parse_int(
+    device const uchar* src,
+    uint p,
+    uint src_len,
+    uchar c0,
+    thread ulong& out_val
+) {
+    ulong val = 0UL;
+    uint q = p + 1u;
+    bool parsing = true;
+
+    if (c0 != '0') {
+        val = ulong(c0 - '0');
+        while (q < src_len) {
+            uchar cq = src[q];
+            if ((CHAR_CLASS[cq] & 0xFEu) != 2u) break;
+            if (parsing) {
+                if (cq >= '0' && cq <= '9') {
+                    val = val * 10UL + ulong(cq - '0');
+                } else if (cq != '_') {
+                    parsing = false;
+                }
+            }
+            q++;
+        }
+    } else {
+        uint base = 10u;
+        if (q < src_len) {
+            uchar c1 = src[q];
+            if (c1 == 'x' || c1 == 'X') { base = 16u; q++; }
+            else if (c1 == 'b' || c1 == 'B') { base = 2u; q++; }
+            else if (c1 == 'o' || c1 == 'O') { base = 8u; q++; }
+        }
+        while (q < src_len) {
+            uchar cq = src[q];
+            if ((CHAR_CLASS[cq] & 0xFEu) != 2u) break;
+            if (parsing && cq != '_') {
+                uint d = 99u;
+                if (cq >= '0' && cq <= '9') d = uint(cq - '0');
+                else if (base == 16u && cq >= 'a' && cq <= 'f') d = uint(cq - 'a') + 10u;
+                else if (base == 16u && cq >= 'A' && cq <= 'F') d = uint(cq - 'A') + 10u;
+                if (d < base) {
+                    val = val * ulong(base) + ulong(d);
+                } else {
+                    parsing = false;
+                }
+            }
+            q++;
+        }
+    }
+
+    out_val = val;
     return q;
 }
 
@@ -194,12 +446,85 @@ inline uint scan_string_end(device const uchar* src, uint start, uint src_len) {
     return q;
 }
 
-// Synchronizes chunk start cursor and DFA state across 256-byte chunk boundaries.
-// Uses strictly forward-striding loops so Apple AGX LLVM compiles cleanly.
+inline uint scan_string_end_fast(
+    device const uchar* src,
+    device const uint*  src_words,
+    uint start,
+    uint src_len
+) {
+    uint q = start + 1u;
+    while (q < src_len) {
+        if ((q & 3u) == 0u && q + 4u <= src_len) {
+            uint w = src_words[q >> 2];
+            if ((swar_has_zero_byte(w ^ 0x22222222u) | swar_has_zero_byte(w ^ 0x5C5C5C5Cu)) == 0u) {
+                q += 4u;
+                continue;
+            }
+        }
+        uchar sc = src[q];
+        if (sc == '\\' && q + 1u < src_len) {
+            q += 2u;
+        } else if (sc == '"') {
+            q++;
+            break;
+        } else {
+            q++;
+        }
+    }
+    return q;
+}
+
+// Synchronizes chunk start cursor and DFA state across chunk boundaries (64B or 256B chunks;
+// requires `start >= 64` whenever `cid > 0`).
+// Strictly forward-striding loops only (Apple M5 AGX LLVM safe).
 // Returns uint2(synced_p, synced_st).
 inline uint2 lex_sync_start(device const uchar* src, uint src_len, uint cid, uint start, uint end, uint st) {
     uint p = start;
     if (cid > 0u && p < end) {
+        if (st == ST_NORM || st == ST_NORM_SLASH) {
+            // 1. Check if a char literal ('x' or '\x') could straddle `start`.
+            // Necessary condition: '\'' in [start-3, start-1] AND '\'' in [start, start+2].
+            // Runs in ~0 cycles on >99.99% of chunks where no apostrophe sits near `start`.
+            uchar b_m1 = src[start - 1u];
+            uchar b_m2 = src[start - 2u];
+            uchar b_m3 = src[start - 3u];
+            uchar b_p0 = src[start];
+            uchar b_p1 = (start + 1u < src_len) ? src[start + 1u] : 0;
+            uchar b_p2 = (start + 2u < src_len) ? src[start + 2u] : 0;
+            if ((b_m1 == '\'' || b_m2 == '\'' || b_m3 == '\'') &&
+                (b_p0 == '\'' || b_p1 == '\'' || b_p2 == '\'')) {
+                // Strictly forward scan over [start - 64, start) to locate the last guaranteed
+                // outside-char-literal sync point, then replay char-literal matching forward.
+                uint win = start - 64u;
+                uint safe = win;
+                uchar prev_c = src[win];
+                if (prev_c == '"' || prev_c == '\n') {
+                    safe = win + 1u;
+                }
+                for (uint i = 1u; i < 64u; i++) {
+                    uchar ci = src[win + i];
+                    if (ci == '"' || ci == '\n') {
+                        safe = win + i + 1u;
+                    } else if (prev_c != '\'' && prev_c != '\\' && ci != '\'') {
+                        safe = win + i;
+                    }
+                    prev_c = ci;
+                }
+                uint k = safe;
+                for (uint step = 0u; step < 64u; step++) {
+                    if (k >= start) break;
+                    if (src[k] == '\'') {
+                        k += match_char_len(src, k, src_len);
+                    } else {
+                        k++;
+                    }
+                }
+                if (k > p) {
+                    return uint2(k, ST_NORM);
+                }
+            }
+        }
+
         if (st == ST_NORM_SLASH) {
             uchar c = src[p];
             if (c == '/') {
@@ -215,8 +540,7 @@ inline uint2 lex_sync_start(device const uchar* src, uint src_len, uint cid, uin
                 st = ST_NORM;
             }
         } else if (st == ST_NORM) {
-            uint prev_idx = start - 1u;
-            uchar prev = src[prev_idx];
+            uchar prev = src[start - 1u];
             uchar cur = src[p];
             if (is_ident_cont(prev) && is_ident_cont(cur)) {
                 uint q = p;
@@ -225,19 +549,25 @@ inline uint2 lex_sync_start(device const uchar* src, uint src_len, uint cid, uin
                 }
                 p = q;
             } else if (is_op_char(prev) && is_op_char(cur)) {
-                // `cid > 0` implies `start >= 256 >= 16`. Scan forward over the 16 bytes before
+                // `cid > 0` implies `start >= 64 >= 32`. Scan forward over the 32 bytes before
                 // `start` to locate the beginning of the contiguous operator run, then replay.
-                uint win = start - 16u;
+                uint win = start - 32u;
                 uint run_start = start;
-                for (uint i = 0u; i < 16u; i++) {
+                for (uint i = 0u; i < 32u; i++) {
                     if (is_op_char(src[win + i])) {
                         if (run_start == start) run_start = win + i;
                     } else {
                         run_start = start;
                     }
                 }
+                // Handle `/=` immediately preceding an operator (e.g. `a/==b`):
+                // if `src[run_start - 1] == '/'` and not `*/`, then `/=` already consumed `=`.
+                if (run_start < start && src[run_start] == '=' &&
+                    src[run_start - 1u] == '/' && src[run_start - 2u] != '*') {
+                    run_start++;
+                }
                 uint k = run_start;
-                for (uint step = 0u; step < 16u; step++) {
+                for (uint step = 0u; step < 32u; step++) {
                     if (k >= start) break;
                     uint packed = match_op_packed(src, k, src_len);
                     k += (packed & 0xFFu);
@@ -250,6 +580,349 @@ inline uint2 lex_sync_start(device const uchar* src, uint src_len, uint cid, uin
     }
     return uint2(p, st);
 }
+
+// =============================================================================
+// ULTRA-FAST 64-BYTE SWAR VECTORIZED LEXER KERNELS
+// =============================================================================
+
+// Pass 1A (Fast): Compute exact 16-state transition summary for each 64-byte chunk.
+// Host pads `src_words` up to a multiple of 16 bytes with trailing zeros.
+kernel void lex_fast_dfa(
+    device const uint* src_words  [[buffer(0)]],
+    device ulong*      chunk_dfas [[buffer(1)]],
+    constant uint&     src_len    [[buffer(2)]],
+    constant uint&     num_chunks [[buffer(3)]],
+    uint cid [[thread_position_in_grid]]
+) {
+    if (cid >= num_chunks) return;
+
+    uint start = cid * FAST_LEX_CHUNK_SIZE;
+    uint end = min(start + FAST_LEX_CHUNK_SIZE, src_len);
+
+    ulong map = DFA_IDENTITY;
+    bool prev_other = false;
+
+    if (start + FAST_LEX_CHUNK_SIZE <= src_len) {
+        // Fast path (>99.99% of chunks): 4 x uint4 (16-byte aligned 128-bit loads) + SWAR skip.
+        device const uint4* src_v4 = (device const uint4*)src_words;
+        uint vbase = cid * 4u;
+        for (uint vi = 0u; vi < 4u; vi++) {
+            uint4 v = src_v4[vbase + vi];
+            uint m0 = swar_special_mask(v.x);
+            uint m1 = swar_special_mask(v.y);
+            uint m2 = swar_special_mask(v.z);
+            uint m3 = swar_special_mask(v.w);
+            if ((m0 | m1 | m2 | m3) == 0u) {
+                if (!prev_other) {
+                    map = compose_dfa16_fast(map, DFA_STEP_OTHER);
+                    prev_other = true;
+                }
+            } else {
+                dfa_apply_word(map, prev_other, v.x, m0);
+                dfa_apply_word(map, prev_other, v.y, m1);
+                dfa_apply_word(map, prev_other, v.z, m2);
+                dfa_apply_word(map, prev_other, v.w, m3);
+            }
+        }
+    } else {
+        // Partial final chunk: 4-byte SWAR words while fully in-bounds, then remaining 1..3 bytes.
+        uint p = start;
+        while (p + 4u <= end) {
+            uint w = src_words[p >> 2];
+            uint m = swar_special_mask(w);
+            dfa_apply_word(map, prev_other, w, m);
+            p += 4u;
+        }
+        if (p < end) {
+            uint w = src_words[p >> 2];
+            uint rem = end - p;
+            for (uint b = 0u; b < rem; b++) {
+                dfa_apply_byte(map, prev_other, uchar((w >> (b * 8u)) & 0xFFu));
+            }
+        }
+    }
+
+    chunk_dfas[cid] = map;
+}
+
+// SWAR fast-skip helper when `st != ST_NORM` inside a 64B chunk.
+// Strictly advances `p` by at least 1 byte (or reaches `end`), returning uint2(new_p, new_st).
+inline uint2 skip_non_norm_fast(
+    device const uchar* src,
+    device const uint*  src_words,
+    uint p,
+    uint end,
+    uint st
+) {
+    if (st == ST_LINE_CMT) {
+        while (p < end && (p & 3u) != 0u && src[p] != '\n') p++;
+        if ((p & 3u) == 0u) {
+            while (p + 4u <= end && swar_has_zero_byte(src_words[p >> 2] ^ 0x0A0A0A0Au) == 0u) p += 4u;
+            while (p < end && src[p] != '\n') p++;
+        }
+        if (p < end) {
+            st = ST_NORM;
+            p++;
+        }
+    } else if (st == ST_STR) {
+        while (p < end && (p & 3u) != 0u) {
+            uchar sc = src[p];
+            if (sc == '"' || sc == '\\') break;
+            p++;
+        }
+        if ((p & 3u) == 0u) {
+            while (p + 4u <= end) {
+                uint w = src_words[p >> 2];
+                if ((swar_has_zero_byte(w ^ 0x22222222u) | swar_has_zero_byte(w ^ 0x5C5C5C5Cu)) != 0u) break;
+                p += 4u;
+            }
+            while (p < end) {
+                uchar sc = src[p];
+                if (sc == '"' || sc == '\\') break;
+                p++;
+            }
+        }
+        if (p < end) {
+            st = dfa_step_fast(st, src[p]);
+            p++;
+        }
+    } else if (st == ST_B1 || st == ST_B2 || st == ST_B3) {
+        while (p < end && (p & 3u) != 0u) {
+            uchar bc = src[p];
+            if (bc == '/' || bc == '*') break;
+            p++;
+        }
+        if ((p & 3u) == 0u) {
+            while (p + 4u <= end) {
+                uint w = src_words[p >> 2];
+                if ((swar_has_zero_byte(w ^ 0x2F2F2F2Fu) | swar_has_zero_byte(w ^ 0x2A2A2A2Au)) != 0u) break;
+                p += 4u;
+            }
+            while (p < end) {
+                uchar bc = src[p];
+                if (bc == '/' || bc == '*') break;
+                p++;
+            }
+        }
+        if (p < end) {
+            st = dfa_step_fast(st, src[p]);
+            p++;
+        }
+    } else {
+        st = dfa_step_fast(st, src[p]);
+        p++;
+    }
+    return uint2(p, st);
+}
+
+// SWAR fast-skip helper for whitespace runs (skips 4 spaces `0x20202020` per cycle on indentation).
+inline uint skip_ws_fast(
+    device const uchar* src,
+    device const uint*  src_words,
+    uint p,
+    uint end
+) {
+    p++;
+    if (p < end && CHAR_CLASS[src[p]] == CC_WS) {
+        while (p < end && (p & 3u) != 0u && CHAR_CLASS[src[p]] == CC_WS) p++;
+        if ((p & 3u) == 0u) {
+            while (p + 4u <= end && src_words[p >> 2] == 0x20202020u) p += 4u;
+            while (p < end && CHAR_CLASS[src[p]] == CC_WS) p++;
+        }
+    }
+    return p;
+}
+
+// Pass 1C (Fast): Count tokens starting in each 64-byte chunk.
+kernel void lex_fast_count(
+    device const uchar* src          [[buffer(0)]],
+    device const ulong* scanned_dfas [[buffer(1)]],
+    device uint*        chunk_counts [[buffer(2)]],
+    constant uint&      src_len      [[buffer(3)]],
+    constant uint&      num_chunks   [[buffer(4)]],
+    uint cid [[thread_position_in_grid]]
+) {
+    if (cid >= num_chunks) return;
+
+    device const uint* src_words = (device const uint*)src;
+    uint start = cid * FAST_LEX_CHUNK_SIZE;
+    uint end = min(start + FAST_LEX_CHUNK_SIZE, src_len);
+    uint entry_st = uint(scanned_dfas[cid] & 0xFUL);
+    uint2 synced = lex_sync_start(src, src_len, cid, start, end, entry_st);
+    uint p = synced.x;
+    uint st = synced.y;
+    uint count = 0u;
+
+    for (uint guard = 0u; guard <= FAST_LEX_CHUNK_SIZE && p < end; guard++) {
+        if (st != ST_NORM) {
+            uint2 next = skip_non_norm_fast(src, src_words, p, end, st);
+            p = next.x;
+            st = next.y;
+            continue;
+        }
+
+        uchar c = src[p];
+        uchar cls = CHAR_CLASS[c];
+        if (cls == CC_WS) {
+            p = skip_ws_fast(src, src_words, p, end);
+        } else if ((cls & 0xFEu) == 2u) {
+            // CC_ALPHA or CC_DIGIT
+            p = scan_ident_end(src, p, src_len);
+            count++;
+        } else if (cls == CC_PUNCT) {
+            p++;
+            count++;
+        } else if (cls == CC_OP) {
+            uint packed = match_op_packed(src, p, src_len);
+            p += (packed & 0xFFu);
+            count++;
+        } else if (cls == CC_SLASH) {
+            uchar c1 = (p + 1u < src_len) ? src[p + 1u] : 0;
+            if (c1 == '/') {
+                p += 2u;
+                st = ST_LINE_CMT;
+            } else if (c1 == '*') {
+                p += 2u;
+                st = ST_B1;
+            } else {
+                count++;
+                p += (c1 == '=') ? 2u : 1u;
+            }
+        } else if (cls == CC_QUOTE) {
+            p = scan_string_end_fast(src, src_words, p, src_len);
+            count++;
+        } else if (cls == CC_TICK) {
+            p += match_char_len(src, p, src_len);
+            count++;
+        } else {
+            p++;
+            count++;
+        }
+    }
+
+    chunk_counts[cid] = count;
+}
+
+// Pass 1E (Fast): Emit compacted tokens directly into global flat buffer (zero atomics).
+kernel void lex_fast_emit(
+    device const uchar* src           [[buffer(0)]],
+    device const ulong* scanned_dfas  [[buffer(1)]],
+    device const uint*  chunk_offsets [[buffer(2)]],
+    device Token*       out_tokens    [[buffer(3)]],
+    device uint*        out_hi32      [[buffer(4)]],
+    constant uint&      src_len       [[buffer(5)]],
+    constant uint&      num_chunks    [[buffer(6)]],
+    uint cid [[thread_position_in_grid]]
+) {
+    if (cid >= num_chunks) return;
+
+    device const uint* src_words = (device const uint*)src;
+    uint start = cid * FAST_LEX_CHUNK_SIZE;
+    uint end = min(start + FAST_LEX_CHUNK_SIZE, src_len);
+    uint entry_st = uint(scanned_dfas[cid] & 0xFUL);
+    uint2 synced = lex_sync_start(src, src_len, cid, start, end, entry_st);
+    uint p = synced.x;
+    uint st = synced.y;
+    uint base = chunk_offsets[cid];
+    uint count = 0u;
+
+    for (uint guard = 0u; guard <= FAST_LEX_CHUNK_SIZE && p < end; guard++) {
+        if (st != ST_NORM) {
+            uint2 next = skip_non_norm_fast(src, src_words, p, end, st);
+            p = next.x;
+            st = next.y;
+            continue;
+        }
+
+        uchar c = src[p];
+        uchar cls = CHAR_CLASS[c];
+        if (cls == CC_WS) {
+            p = skip_ws_fast(src, src_words, p, end);
+        } else if (cls == CC_ALPHA) {
+            uint kind = TOK_IDENT;
+            uint data = 0u;
+            uint next_p = scan_and_classify_ident(src, p, src_len, c, kind, data);
+            uint idx = base + count;
+            out_tokens[idx] = Token{kind, p, next_p - p, data};
+            out_hi32[idx] = 0u;
+            count++;
+            p = next_p;
+        } else if (cls == CC_PUNCT) {
+            uint idx = base + count;
+            out_tokens[idx] = Token{uint(PUNCT_TOK[c]), p, 1u, 0u};
+            out_hi32[idx] = 0u;
+            count++;
+            p++;
+        } else if (cls == CC_OP) {
+            uint packed = match_op_packed(src, p, src_len);
+            uint tlen = packed & 0xFFu;
+            uint kind = packed >> 8;
+            uint idx = base + count;
+            out_tokens[idx] = Token{kind, p, tlen, 0u};
+            out_hi32[idx] = 0u;
+            count++;
+            p += tlen;
+        } else if (cls == CC_DIGIT) {
+            ulong val = 0UL;
+            uint next_p = scan_and_parse_int(src, p, src_len, c, val);
+            uint idx = base + count;
+            out_tokens[idx] = Token{TOK_INT, p, next_p - p, uint(val & 0xFFFFFFFFUL)};
+            out_hi32[idx] = uint(val >> 32);
+            count++;
+            p = next_p;
+        } else if (cls == CC_SLASH) {
+            uchar c1 = (p + 1u < src_len) ? src[p + 1u] : 0;
+            if (c1 == '/') {
+                p += 2u;
+                st = ST_LINE_CMT;
+            } else if (c1 == '*') {
+                p += 2u;
+                st = ST_B1;
+            } else {
+                uint tlen = (c1 == '=') ? 2u : 1u;
+                uint tkind = (c1 == '=') ? TOK_SLASH_EQ : TOK_SLASH;
+                uint idx = base + count;
+                out_tokens[idx] = Token{tkind, p, tlen, 0u};
+                out_hi32[idx] = 0u;
+                count++;
+                p += tlen;
+            }
+        } else if (cls == CC_QUOTE) {
+            uint next_p = scan_string_end_fast(src, src_words, p, src_len);
+            uint idx = base + count;
+            out_tokens[idx] = Token{TOK_STRING, p, next_p - p, 0u};
+            out_hi32[idx] = 0u;
+            count++;
+            p = next_p;
+        } else if (cls == CC_TICK) {
+            uint clen = match_char_len(src, p, src_len);
+            uint tkind = TOK_APOSTROPHE;
+            uint tdata = 0u;
+            if (clen == 4u) {
+                tkind = TOK_CHAR;
+                tdata = decode_escape_char(src[p + 2u]);
+            } else if (clen == 3u) {
+                tkind = TOK_CHAR;
+                tdata = uint(src[p + 1u]);
+            }
+            uint idx = base + count;
+            out_tokens[idx] = Token{tkind, p, clen, tdata};
+            out_hi32[idx] = 0u;
+            count++;
+            p += clen;
+        } else {
+            uint idx = base + count;
+            out_tokens[idx] = Token{TOK_UNKNOWN, p, 1u, 0u};
+            out_hi32[idx] = 0u;
+            count++;
+            p++;
+        }
+    }
+}
+
+// =============================================================================
+// BACKWARD-COMPATIBLE 256-BYTE LEXER KERNELS (FULL RUST TOKEN COVERAGE)
+// =============================================================================
 
 // Pass 1A: Compute exact 16-state transition summary for each 256-byte chunk.
 kernel void lex_chunk_dfa(
@@ -268,26 +941,7 @@ kernel void lex_chunk_dfa(
     bool prev_other = false;
 
     for (uint p = start; p < end; p++) {
-        uchar c = src[p];
-        if (c == '/') {
-            map = compose_dfa16(map, DFA_STEP_SLASH);
-            prev_other = false;
-        } else if (c == '*') {
-            map = compose_dfa16(map, DFA_STEP_STAR);
-            prev_other = false;
-        } else if (c == '"') {
-            map = compose_dfa16(map, DFA_STEP_QUOTE);
-            prev_other = false;
-        } else if (c == '\\') {
-            map = compose_dfa16(map, DFA_STEP_BSLASH);
-            prev_other = false;
-        } else if (c == '\n') {
-            map = compose_dfa16(map, DFA_STEP_NEWLINE);
-            prev_other = false;
-        } else if (!prev_other) {
-            map = compose_dfa16(map, DFA_STEP_OTHER);
-            prev_other = true;
-        }
+        dfa_apply_byte(map, prev_other, src[p]);
     }
 
     chunk_dfas[cid] = map;
@@ -295,11 +949,11 @@ kernel void lex_chunk_dfa(
 
 // Pass 1C: Count tokens starting in each 256-byte chunk.
 kernel void lex_chunk_count(
-    device const uchar* src            [[buffer(0)]],
-    device const ulong* scanned_dfas   [[buffer(1)]],
-    device uint*        chunk_counts   [[buffer(2)]],
-    constant uint&      src_len        [[buffer(3)]],
-    constant uint&      num_chunks     [[buffer(4)]],
+    device const uchar* src          [[buffer(0)]],
+    device const ulong* scanned_dfas [[buffer(1)]],
+    device uint*        chunk_counts [[buffer(2)]],
+    constant uint&      src_len      [[buffer(3)]],
+    constant uint&      num_chunks   [[buffer(4)]],
     uint cid [[thread_position_in_grid]]
 ) {
     if (cid >= num_chunks) return;
@@ -317,33 +971,42 @@ kernel void lex_chunk_count(
         if (st != ST_NORM) {
             st = dfa_step_fast(st, c);
             p++;
-        } else if (is_ws(c)) {
-            p++;
-        } else if (c == '/') {
-            uchar c1 = (p + 1u < src_len) ? src[p + 1u] : 0;
-            if (c1 == '/') {
-                p += 2u;
-                st = ST_LINE_CMT;
-            } else if (c1 == '*') {
-                p += 2u;
-                st = ST_B1;
-            } else {
-                count++;
-                p += (c1 == '=') ? 2u : 1u;
-            }
-        } else if (c == '"') {
-            p = scan_string_end(src, p, src_len);
-            count++;
-        } else if (is_alpha(c) || is_digit(c)) {
-            p = scan_ident_end(src, p, src_len);
-            count++;
-        } else if (is_op_char(c)) {
-            uint packed = match_op_packed(src, p, src_len);
-            p += (packed & 0xFFu);
-            count++;
         } else {
-            p++;
-            count++;
+            uchar cls = CHAR_CLASS[c];
+            if (cls == CC_WS) {
+                p++;
+            } else if ((cls & 0xFEu) == 2u) {
+                p = scan_ident_end(src, p, src_len);
+                count++;
+            } else if (cls == CC_PUNCT) {
+                p++;
+                count++;
+            } else if (cls == CC_OP) {
+                uint packed = match_op_packed(src, p, src_len);
+                p += (packed & 0xFFu);
+                count++;
+            } else if (cls == CC_SLASH) {
+                uchar c1 = (p + 1u < src_len) ? src[p + 1u] : 0;
+                if (c1 == '/') {
+                    p += 2u;
+                    st = ST_LINE_CMT;
+                } else if (c1 == '*') {
+                    p += 2u;
+                    st = ST_B1;
+                } else {
+                    count++;
+                    p += (c1 == '=') ? 2u : 1u;
+                }
+            } else if (cls == CC_QUOTE) {
+                p = scan_string_end(src, p, src_len);
+                count++;
+            } else if (cls == CC_TICK) {
+                p += match_char_len(src, p, src_len);
+                count++;
+            } else {
+                p++;
+                count++;
+            }
         }
     }
 
@@ -352,13 +1015,13 @@ kernel void lex_chunk_count(
 
 // Pass 1E: Emit compacted tokens directly into global flat buffer.
 kernel void lex_chunk_emit(
-    device const uchar* src            [[buffer(0)]],
-    device const ulong* scanned_dfas   [[buffer(1)]],
-    device const uint*  chunk_offsets  [[buffer(2)]],
-    device Token*       out_tokens     [[buffer(3)]],
-    device uint*        out_hi32       [[buffer(4)]],
-    constant uint&      src_len        [[buffer(5)]],
-    constant uint&      num_chunks     [[buffer(6)]],
+    device const uchar* src           [[buffer(0)]],
+    device const ulong* scanned_dfas  [[buffer(1)]],
+    device const uint*  chunk_offsets [[buffer(2)]],
+    device Token*       out_tokens    [[buffer(3)]],
+    device uint*        out_hi32      [[buffer(4)]],
+    constant uint&      src_len       [[buffer(5)]],
+    constant uint&      num_chunks    [[buffer(6)]],
     uint cid [[thread_position_in_grid]]
 ) {
     if (cid >= num_chunks) return;
@@ -377,61 +1040,89 @@ kernel void lex_chunk_emit(
         if (st != ST_NORM) {
             st = dfa_step_fast(st, c);
             p++;
-        } else if (is_ws(c)) {
-            p++;
-        } else if (c == '/') {
-            uchar c1 = (p + 1u < src_len) ? src[p + 1u] : 0;
-            if (c1 == '/') {
-                p += 2u;
-                st = ST_LINE_CMT;
-            } else if (c1 == '*') {
-                p += 2u;
-                st = ST_B1;
-            } else {
-                uint tlen = (c1 == '=') ? 2u : 1u;
-                uint tkind = (c1 == '=') ? TOK_SLASH_EQ : TOK_SLASH;
-                out_tokens[base + count] = Token{tkind, p, tlen, 0u};
-                out_hi32[base + count] = 0u;
+        } else {
+            uchar cls = CHAR_CLASS[c];
+            if (cls == CC_WS) {
+                p++;
+            } else if (cls == CC_ALPHA) {
+                uint kind = TOK_IDENT;
+                uint data = 0u;
+                uint next_p = scan_and_classify_ident(src, p, src_len, c, kind, data);
+                uint idx = base + count;
+                out_tokens[idx] = Token{kind, p, next_p - p, data};
+                out_hi32[idx] = 0u;
+                count++;
+                p = next_p;
+            } else if (cls == CC_PUNCT) {
+                uint idx = base + count;
+                out_tokens[idx] = Token{uint(PUNCT_TOK[c]), p, 1u, 0u};
+                out_hi32[idx] = 0u;
+                count++;
+                p++;
+            } else if (cls == CC_OP) {
+                uint packed = match_op_packed(src, p, src_len);
+                uint tlen = packed & 0xFFu;
+                uint kind = packed >> 8;
+                uint idx = base + count;
+                out_tokens[idx] = Token{kind, p, tlen, 0u};
+                out_hi32[idx] = 0u;
                 count++;
                 p += tlen;
+            } else if (cls == CC_DIGIT) {
+                ulong val = 0UL;
+                uint next_p = scan_and_parse_int(src, p, src_len, c, val);
+                uint idx = base + count;
+                out_tokens[idx] = Token{TOK_INT, p, next_p - p, uint(val & 0xFFFFFFFFUL)};
+                out_hi32[idx] = uint(val >> 32);
+                count++;
+                p = next_p;
+            } else if (cls == CC_SLASH) {
+                uchar c1 = (p + 1u < src_len) ? src[p + 1u] : 0;
+                if (c1 == '/') {
+                    p += 2u;
+                    st = ST_LINE_CMT;
+                } else if (c1 == '*') {
+                    p += 2u;
+                    st = ST_B1;
+                } else {
+                    uint tlen = (c1 == '=') ? 2u : 1u;
+                    uint tkind = (c1 == '=') ? TOK_SLASH_EQ : TOK_SLASH;
+                    uint idx = base + count;
+                    out_tokens[idx] = Token{tkind, p, tlen, 0u};
+                    out_hi32[idx] = 0u;
+                    count++;
+                    p += tlen;
+                }
+            } else if (cls == CC_QUOTE) {
+                uint next_p = scan_string_end(src, p, src_len);
+                uint idx = base + count;
+                out_tokens[idx] = Token{TOK_STRING, p, next_p - p, 0u};
+                out_hi32[idx] = 0u;
+                count++;
+                p = next_p;
+            } else if (cls == CC_TICK) {
+                uint clen = match_char_len(src, p, src_len);
+                uint tkind = TOK_APOSTROPHE;
+                uint tdata = 0u;
+                if (clen == 4u) {
+                    tkind = TOK_CHAR;
+                    tdata = decode_escape_char(src[p + 2u]);
+                } else if (clen == 3u) {
+                    tkind = TOK_CHAR;
+                    tdata = uint(src[p + 1u]);
+                }
+                uint idx = base + count;
+                out_tokens[idx] = Token{tkind, p, clen, tdata};
+                out_hi32[idx] = 0u;
+                count++;
+                p += clen;
+            } else {
+                uint idx = base + count;
+                out_tokens[idx] = Token{TOK_UNKNOWN, p, 1u, 0u};
+                out_hi32[idx] = 0u;
+                count++;
+                p++;
             }
-        } else if (c == '"') {
-            uint next_p = scan_string_end(src, p, src_len);
-            out_tokens[base + count] = Token{TOK_STRING, p, next_p - p, 0u};
-            out_hi32[base + count] = 0u;
-            count++;
-            p = next_p;
-        } else if (is_alpha(c)) {
-            uint next_p = scan_ident_end(src, p, src_len);
-            uint tlen = next_p - p;
-            uint kind = classify_ident_or_kw(src, p, tlen);
-            uint data = (kind == TOK_IDENT) ? fnv1a_range(src, p, tlen) : 0u;
-            out_tokens[base + count] = Token{kind, p, tlen, data};
-            out_hi32[base + count] = 0u;
-            count++;
-            p = next_p;
-        } else if (is_digit(c)) {
-            uint next_p = scan_ident_end(src, p, src_len);
-            uint tlen = next_p - p;
-            ulong val = parse_int_literal(src, p, tlen);
-            out_tokens[base + count] = Token{TOK_INT, p, tlen, uint(val & 0xFFFFFFFFUL)};
-            out_hi32[base + count] = uint(val >> 32);
-            count++;
-            p = next_p;
-        } else if (is_op_char(c)) {
-            uint packed = match_op_packed(src, p, src_len);
-            uint tlen = packed & 0xFFu;
-            uint kind = packed >> 8;
-            out_tokens[base + count] = Token{kind, p, tlen, 0u};
-            out_hi32[base + count] = 0u;
-            count++;
-            p += tlen;
-        } else {
-            uint kind = classify_punct(c);
-            out_tokens[base + count] = Token{kind, p, 1u, 0u};
-            out_hi32[base + count] = 0u;
-            count++;
-            p++;
         }
     }
 }

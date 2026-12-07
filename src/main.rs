@@ -1,24 +1,19 @@
-mod bench;
-mod bytecode;
-mod compiler;
-mod metal;
-mod vm;
-
 use std::env;
 use std::fs;
 use std::process;
 
-use compiler::GpuCompiler;
+use erisrustcompiler::compiler::GpuCompiler;
+use erisrustcompiler::{bench, vm};
 
 fn print_usage() {
     eprintln!(
         "ErisRustCompiler — Cold-start Metal GPU-parallel Rust compiler\n\n\
          Usage:\n  \
            erisrustcompiler selftest\n  \
-           erisrustcompiler bench [--loc <N>] [--iters <K>]\n  \
+           erisrustcompiler bench [--loc <N>] [--iters <K>] [--arm64] [--frontend]\n  \
            erisrustcompiler gen <loc> <out.rs>\n  \
-           erisrustcompiler run <file.rs> [fn_name] [i64_args...]\n  \
-           erisrustcompiler disasm <file.rs>"
+           erisrustcompiler run <file.rs> [fn_name] [i64_args...] [--native]\n  \
+           erisrustcompiler disasm <file.rs> [--arm64]"
     );
 }
 
@@ -62,6 +57,8 @@ fn main() {
         "bench" => {
             let mut loc = 1_000_000usize;
             let mut iters = 5usize;
+            let mut emit_arm64 = false;
+            let mut use_frontend = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -73,10 +70,18 @@ fn main() {
                         iters = args[i + 1].parse().unwrap_or(5);
                         i += 2;
                     }
+                    "--arm64" => {
+                        emit_arm64 = true;
+                        i += 1;
+                    }
+                    "--frontend" => {
+                        use_frontend = true;
+                        i += 1;
+                    }
                     _ => i += 1,
                 }
             }
-            if let Err(e) = bench::run_benchmark(&compiler, loc, iters) {
+            if let Err(e) = bench::run_benchmark(&compiler, loc, iters, emit_arm64, use_frontend) {
                 eprintln!("BENCH FAILED: {}", e);
                 process::exit(1);
             }
@@ -90,18 +95,19 @@ fn main() {
                 eprintln!("Failed to read '{}': {}", args[2], e);
                 process::exit(1);
             });
-            let prog = match compiler.compile(&src) {
-                Ok(p) => p,
-                Err(errs) => {
-                    for e in errs {
-                        eprintln!("{}", e);
-                    }
-                    process::exit(1);
+            let mut native = false;
+            let mut positional: Vec<&str> = Vec::new();
+            for a in &args[3..] {
+                if a == "--native" || a == "--arm64" {
+                    native = true;
+                } else {
+                    positional.push(a.as_str());
                 }
-            };
-            let fn_name = if args.len() >= 4 { args[3].as_str() } else { "main" };
-            let fn_args: Vec<i64> = args[4..]
+            }
+            let fn_name = positional.first().copied().unwrap_or("main");
+            let fn_args: Vec<i64> = positional
                 .iter()
+                .skip(1)
                 .map(|s| {
                     s.parse::<i64>().unwrap_or_else(|_| {
                         eprintln!("Invalid i64 argument: '{}'", s);
@@ -109,16 +115,61 @@ fn main() {
                     })
                 })
                 .collect();
-            let t = &prog.timings;
-            eprintln!(
-                "[gpu] compiled {} bytes ({} tokens, {} fns, {} insns) in {:.2} ms GPU / {:.2} ms wall",
-                t.src_bytes, t.num_tokens, t.num_fns, t.total_insns, t.total_gpu_ms, t.total_wall_ms
-            );
-            match vm::execute(&prog, fn_name, &fn_args) {
-                Ok(val) => println!("{}", val),
-                Err(e) => {
-                    eprintln!("VM error: {}", e);
+
+            if native {
+                let (prog, arm) = match compiler.compile_native_arm64(&src) {
+                    Ok(v) => v,
+                    Err(errs) => {
+                        for e in errs {
+                            eprintln!("{}", e);
+                        }
+                        process::exit(1);
+                    }
+                };
+                let t = &prog.timings;
+                eprintln!(
+                    "[gpu->arm64] compiled {} bytes ({} tokens, {} fns, {} MIR -> {} AArch64 words) in {:.2} ms GPU ({:.2} ms MIR + {:.2} ms ARM64)",
+                    t.src_bytes,
+                    t.num_tokens,
+                    t.num_fns,
+                    t.total_insns,
+                    arm.words.len(),
+                    t.total_gpu_ms + arm.gpu_ms,
+                    t.total_gpu_ms,
+                    arm.gpu_ms
+                );
+                let jit = arm.into_jit().unwrap_or_else(|e| {
+                    eprintln!("ARM64 JIT error: {}", e);
                     process::exit(1);
+                });
+                match jit.call(fn_name, &fn_args) {
+                    Ok(val) => println!("{}", val),
+                    Err(e) => {
+                        eprintln!("Native ARM64 error: {}", e);
+                        process::exit(1);
+                    }
+                }
+            } else {
+                let prog = match compiler.compile_rust(&src) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        for e in errs {
+                            eprintln!("{}", e);
+                        }
+                        process::exit(1);
+                    }
+                };
+                let t = &prog.timings;
+                eprintln!(
+                    "[gpu] compiled {} bytes ({} tokens, {} fns, {} insns) in {:.2} ms GPU / {:.2} ms wall",
+                    t.src_bytes, t.num_tokens, t.num_fns, t.total_insns, t.total_gpu_ms, t.total_wall_ms
+                );
+                match vm::execute(&prog, fn_name, &fn_args) {
+                    Ok(val) => println!("{}", val),
+                    Err(e) => {
+                        eprintln!("VM error: {}", e);
+                        process::exit(1);
+                    }
                 }
             }
         }
@@ -131,13 +182,26 @@ fn main() {
                 eprintln!("Failed to read '{}': {}", args[2], e);
                 process::exit(1);
             });
-            match compiler.compile(&src) {
-                Ok(prog) => print!("{}", vm::disassemble(&prog)),
-                Err(errs) => {
-                    for e in errs {
-                        eprintln!("{}", e);
+            let show_arm64 = args[3..].iter().any(|a| a == "--arm64" || a == "--native");
+            if show_arm64 {
+                match compiler.compile_native_arm64(&src) {
+                    Ok((_, arm)) => print!("{}", arm.disassemble_hex()),
+                    Err(errs) => {
+                        for e in errs {
+                            eprintln!("{}", e);
+                        }
+                        process::exit(1);
                     }
-                    process::exit(1);
+                }
+            } else {
+                match compiler.compile_rust(&src) {
+                    Ok(prog) => print!("{}", vm::disassemble(&prog)),
+                    Err(errs) => {
+                        for e in errs {
+                            eprintln!("{}", e);
+                        }
+                        process::exit(1);
+                    }
                 }
             }
         }

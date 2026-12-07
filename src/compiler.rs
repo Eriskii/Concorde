@@ -1,30 +1,29 @@
-//! Cold-start Metal GPU Rust compiler pipeline.
+//! Unified cold-start Metal GPU Rust compiler pipeline.
 //!
-//! Takes raw UTF-8 Rust source bytes and compiles them completely on the Apple Silicon GPU
-//! through flat-array parallel passes into dense, relocated 64-bit register bytecode.
+//! Combines all 4 Milestone 2 GPU tracks inside a single shared `MetalContext` over Apple Silicon
+//! unified memory (`StorageModeShared`):
+//!   1. Track 4 — 64B SWAR-vectorized 16-state DFA GPU Lexer (`lex_fast_*`)
+//!   2. Track 2 — GPU Generics & Prefix-Sum/Gather Monomorphizer (`mono_*`)
+//!   3. Track 1 — Extensible GPU Frontend (`fe_*`: structs, enums, match, arrays, refs, impl, Union-Find typing)
+//!   4. Track 3 — 3-Pass GPU Native Apple Silicon ARM64 Backend (`arm64_*`) + `MAP_JIT` Runner
+//!
+//! Also retains the ultra-fast scalar single-pass backend (`compiler.metal`) for apples-to-apples
+//! throughput benchmarking at 1M+ LOC.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::bytecode::{
-    ERR_NONE, FnCompileResult, FnHeader, LEX_CHUNK_SIZE, SCAN_TG_SIZE, SCAN_U32_BLOCK_ITEMS, Token, error_name,
-    fnv1a_32,
-};
-use crate::metal::{CommandBatch, GpuBuffer, MetalContext};
+use crate::arm64::{ARM64_KERNELS, Arm64Backend, Arm64Binary, SHADER_ARM64};
+use crate::bytecode::{ERR_NONE, FnCompileResult, FnHeader, LEX_CHUNK_SIZE, SCAN_TG_SIZE, Token, error_name, fnv1a_32};
+use crate::frontend::{FRONTEND_KERNELS, GpuFrontend, SHADER_FRONTEND};
+use crate::generics::{GENERICS_KERNELS, GpuMonomorphizer, SHADER_GENERICS};
+use crate::ir::FrontendOutput;
+use crate::lexer_fast::{self, FAST_LEX_KERNELS, LEGACY_LEX_KERNELS};
+use crate::metal::MetalContext;
+use crate::scan::{SCAN_KERNELS, encode_scan_dfa, encode_scan_u32, scan_u32_total};
+use crate::{SHADER_COMMON, SHADER_COMPILER, SHADER_LEXER, SHADER_SCAN};
 
-const SHADER_COMMON: &str = include_str!("shaders/common.metal");
-const SHADER_SCAN: &str = include_str!("shaders/scan.metal");
-const SHADER_LEXER: &str = include_str!("shaders/lexer.metal");
-const SHADER_COMPILER: &str = include_str!("shaders/compiler.metal");
-
-const KERNELS: &[&str] = &[
-    "scan_u32_blocks",
-    "scan_u32_add_offsets",
-    "scan_dfa_blocks",
-    "scan_dfa_apply_offsets",
-    "lex_chunk_dfa",
-    "lex_chunk_count",
-    "lex_chunk_emit",
+const SCALAR_KERNELS: &[&str] = &[
     "brace_depth_deltas",
     "mark_top_level_fns",
     "scatter_fn_starts",
@@ -91,37 +90,44 @@ pub struct GpuCompiler {
     ctx: MetalContext,
 }
 
-/// Scratch buffers for a 3-level exclusive scan (up to 1B u32 elements or 16M DFA chunks).
-#[allow(dead_code)]
-struct ScanU32Scratch {
-    b1: Option<GpuBuffer<u32>>,
-    s1: Option<GpuBuffer<u32>>,
-    b2: Option<GpuBuffer<u32>>,
-    s2: Option<GpuBuffer<u32>>,
-    b3: Option<GpuBuffer<u32>>,
-}
-
-#[allow(dead_code)]
-struct ScanDfaScratch {
-    b1: Option<GpuBuffer<u64>>,
-    s1: Option<GpuBuffer<u64>>,
-    b2: Option<GpuBuffer<u64>>,
-    s2: Option<GpuBuffer<u64>>,
-    b3: Option<GpuBuffer<u64>>,
-}
-
 impl GpuCompiler {
+    /// Initialize one unified Metal GPU context containing ALL compiler tracks, compiled as
+    /// modular per-stage MSL libraries (fast compilation, zero cross-stage AIR bloat).
     pub fn new() -> Result<Self, String> {
-        let ctx = MetalContext::new(
-            &[
-                ("common.metal", SHADER_COMMON),
-                ("scan.metal", SHADER_SCAN),
-                ("lexer.metal", SHADER_LEXER),
-                ("compiler.metal", SHADER_COMPILER),
-            ],
-            KERNELS,
+        let mut ctx = MetalContext::empty()?;
+
+        ctx.add_library("scan", &[("common.metal", SHADER_COMMON), ("scan.metal", SHADER_SCAN)], SCAN_KERNELS)?;
+
+        let mut lex_kernels = Vec::with_capacity(FAST_LEX_KERNELS.len() + LEGACY_LEX_KERNELS.len());
+        lex_kernels.extend_from_slice(FAST_LEX_KERNELS);
+        lex_kernels.extend_from_slice(LEGACY_LEX_KERNELS);
+        ctx.add_library("lexer", &[("common.metal", SHADER_COMMON), ("lexer.metal", SHADER_LEXER)], &lex_kernels)?;
+
+        ctx.add_library(
+            "generics",
+            &[("common.metal", SHADER_COMMON), ("generics.metal", SHADER_GENERICS)],
+            GENERICS_KERNELS,
         )?;
+
+        ctx.add_library(
+            "scalar",
+            &[("common.metal", SHADER_COMMON), ("compiler.metal", SHADER_COMPILER)],
+            SCALAR_KERNELS,
+        )?;
+
+        ctx.add_library("arm64", &[("common.metal", SHADER_COMMON), ("arm64.metal", SHADER_ARM64)], ARM64_KERNELS)?;
+
+        ctx.add_library(
+            "frontend",
+            &[("common.metal", SHADER_COMMON), ("frontend.metal", SHADER_FRONTEND)],
+            FRONTEND_KERNELS,
+        )?;
+
         Ok(Self { ctx })
+    }
+
+    pub fn ctx(&self) -> &MetalContext {
+        &self.ctx
     }
 
     pub fn device_name(&self) -> String {
@@ -136,185 +142,73 @@ impl GpuCompiler {
         self.ctx.max_buffer_mb()
     }
 
-    /// Encode a multi-level hardware-SIMD exclusive prefix sum for `n` u32 elements.
-    /// Returns the scratch buffers (kept alive until command buffer finishes) and the buffer holding
-    /// the total sum at index 0 (when `n > 0`).
-    fn encode_scan_u32(
-        &self,
-        batch: &CommandBatch,
-        in_buf: &GpuBuffer<u32>,
-        out_buf: &GpuBuffer<u32>,
-        n: usize,
-    ) -> Result<ScanU32Scratch, String> {
-        if n == 0 {
-            return Ok(ScanU32Scratch { b1: None, s1: None, b2: None, s2: None, b3: None });
-        }
-        let n_u32 = n as u32;
-        let g1 = n.div_ceil(SCAN_U32_BLOCK_ITEMS);
-        let b1 = self.ctx.alloc_buffer::<u32>(g1)?;
-
-        let pso_blocks = self.ctx.pipeline("scan_u32_blocks");
-        let pso_add = self.ctx.pipeline("scan_u32_add_offsets");
-
-        // Level 1: scan input in 1024-element blocks.
-        batch.bind_pipeline(pso_blocks);
-        batch.set_buffer(0, in_buf);
-        batch.set_buffer(1, out_buf);
-        batch.set_buffer(2, &b1);
-        batch.set_bytes(3, &n_u32);
-        batch.dispatch_threadgroups(g1, SCAN_TG_SIZE);
-
-        if g1 == 1 {
-            return Ok(ScanU32Scratch { b1: Some(b1), s1: None, b2: None, s2: None, b3: None });
-        }
-
-        // Level 2: scan `b1` (g1 elements).
-        let g1_u32 = g1 as u32;
-        let g2 = g1.div_ceil(SCAN_U32_BLOCK_ITEMS);
-        let s1 = self.ctx.alloc_buffer::<u32>(g1)?;
-        let b2 = self.ctx.alloc_buffer::<u32>(g2)?;
-
-        batch.bind_pipeline(pso_blocks);
-        batch.set_buffer(0, &b1);
-        batch.set_buffer(1, &s1);
-        batch.set_buffer(2, &b2);
-        batch.set_bytes(3, &g1_u32);
-        batch.dispatch_threadgroups(g2, SCAN_TG_SIZE);
-
-        let mut s2_opt = None;
-        let mut b3_opt = None;
-
-        if g2 > 1 {
-            // Level 3: scan `b2` (g2 elements; supports up to 1B input items).
-            assert!(g2 <= SCAN_U32_BLOCK_ITEMS, "Input exceeds 3-level GPU scan capacity (>1B elements)");
-            let g2_u32 = g2 as u32;
-            let s2 = self.ctx.alloc_buffer::<u32>(g2)?;
-            let b3 = self.ctx.alloc_buffer::<u32>(1)?;
-
-            batch.bind_pipeline(pso_blocks);
-            batch.set_buffer(0, &b2);
-            batch.set_buffer(1, &s2);
-            batch.set_buffer(2, &b3);
-            batch.set_bytes(3, &g2_u32);
-            batch.dispatch_threadgroups(1, SCAN_TG_SIZE);
-
-            // Propagate Level 3 offsets into Level 2 (`s1`).
-            batch.bind_pipeline(pso_add);
-            batch.set_buffer(0, &s1);
-            batch.set_buffer(1, &s2);
-            batch.set_bytes(2, &g1_u32);
-            batch.dispatch_threadgroups(g2, SCAN_TG_SIZE);
-
-            s2_opt = Some(s2);
-            b3_opt = Some(b3);
-        }
-
-        // Propagate Level 2 offsets into Level 1 (`out_buf`).
-        batch.bind_pipeline(pso_add);
-        batch.set_buffer(0, out_buf);
-        batch.set_buffer(1, &s1);
-        batch.set_bytes(2, &n_u32);
-        batch.dispatch_threadgroups(g1, SCAN_TG_SIZE);
-
-        Ok(ScanU32Scratch { b1: Some(b1), s1: Some(s1), b2: Some(b2), s2: s2_opt, b3: b3_opt })
-    }
-
-    fn scan_u32_total(scratch: &ScanU32Scratch) -> u32 {
-        if let Some(ref b3) = scratch.b3 {
-            b3.as_slice()[0]
-        } else if let Some(ref b2) = scratch.b2 {
-            b2.as_slice()[0]
-        } else if let Some(ref b1) = scratch.b1 {
-            b1.as_slice()[0]
-        } else {
-            0
-        }
-    }
-
-    /// Encode a multi-level associative exclusive scan of 16-state DFA transition maps.
-    fn encode_scan_dfa(
-        &self,
-        batch: &CommandBatch,
-        in_buf: &GpuBuffer<u64>,
-        out_buf: &GpuBuffer<u64>,
-        n: usize,
-    ) -> Result<ScanDfaScratch, String> {
-        if n == 0 {
-            return Ok(ScanDfaScratch { b1: None, s1: None, b2: None, s2: None, b3: None });
-        }
-        let n_u32 = n as u32;
-        let g1 = n.div_ceil(SCAN_TG_SIZE);
-        let b1 = self.ctx.alloc_buffer::<u64>(g1)?;
-
-        let pso_blocks = self.ctx.pipeline("scan_dfa_blocks");
-        let pso_apply = self.ctx.pipeline("scan_dfa_apply_offsets");
-
-        batch.bind_pipeline(pso_blocks);
-        batch.set_buffer(0, in_buf);
-        batch.set_buffer(1, out_buf);
-        batch.set_buffer(2, &b1);
-        batch.set_bytes(3, &n_u32);
-        batch.dispatch_threadgroups(g1, SCAN_TG_SIZE);
-
-        if g1 == 1 {
-            return Ok(ScanDfaScratch { b1: Some(b1), s1: None, b2: None, s2: None, b3: None });
-        }
-
-        let g1_u32 = g1 as u32;
-        let g2 = g1.div_ceil(SCAN_TG_SIZE);
-        let s1 = self.ctx.alloc_buffer::<u64>(g1)?;
-        let b2 = self.ctx.alloc_buffer::<u64>(g2)?;
-
-        batch.bind_pipeline(pso_blocks);
-        batch.set_buffer(0, &b1);
-        batch.set_buffer(1, &s1);
-        batch.set_buffer(2, &b2);
-        batch.set_bytes(3, &g1_u32);
-        batch.dispatch_threadgroups(g2, SCAN_TG_SIZE);
-
-        let mut s2_opt = None;
-        let mut b3_opt = None;
-
-        if g2 > 1 {
-            assert!(g2 <= SCAN_TG_SIZE, "Source exceeds 3-level DFA scan capacity (>4GB)");
-            let g2_u32 = g2 as u32;
-            let s2 = self.ctx.alloc_buffer::<u64>(g2)?;
-            let b3 = self.ctx.alloc_buffer::<u64>(1)?;
-
-            batch.bind_pipeline(pso_blocks);
-            batch.set_buffer(0, &b2);
-            batch.set_buffer(1, &s2);
-            batch.set_buffer(2, &b3);
-            batch.set_bytes(3, &g2_u32);
-            batch.dispatch_threadgroups(1, SCAN_TG_SIZE);
-
-            batch.bind_pipeline(pso_apply);
-            batch.set_buffer(0, &s1);
-            batch.set_buffer(1, &s2);
-            batch.set_bytes(2, &g1_u32);
-            batch.dispatch_threadgroups(g2, SCAN_TG_SIZE);
-
-            s2_opt = Some(s2);
-            b3_opt = Some(b3);
-        }
-
-        batch.bind_pipeline(pso_apply);
-        batch.set_buffer(0, out_buf);
-        batch.set_buffer(1, &s1);
-        batch.set_bytes(2, &n_u32);
-        batch.dispatch_threadgroups(g1, SCAN_TG_SIZE);
-
-        Ok(ScanDfaScratch { b1: Some(b1), s1: Some(s1), b2: Some(b2), s2: s2_opt, b3: b3_opt })
-    }
-
-    /// Cold-start compile raw Rust source bytes completely on the Metal GPU.
+    /// Full Milestone 2 GPU Pipeline:
+    ///   64B SWAR GPU Lexer -> GPU Generics Monomorphizer -> Extensible GPU Frontend -> Relocated 64-bit MIR.
     ///
-    /// If `extract_names` is false (benchmark mode), skips constructing per-function CPU `String`
-    /// names and HashMap entries so pure cold-compile throughput can be measured cleanly.
+    /// Supports generics (`fn`/`struct`/`enum`/`impl<T>`), structs, enums, exhaustive `match`,
+    /// arrays `[T; N]` with bounds checking, `&`/`&mut` references, `impl` methods, `for a..b`/`a..=b`,
+    /// top-level `const`, `as` casts, and parallel Union-Find local type inference.
+    pub fn compile_rust(&self, src: &[u8]) -> Result<CompiledProgram, Vec<CompileError>> {
+        let wall_t0 = Instant::now();
+        let err_wrap =
+            |msg: String| vec![CompileError { fn_name: "<gpu>".to_string(), code: 99, message: msg, line: 1, col: 1 }];
+
+        let lex_t0 = Instant::now();
+        let lex_out = lexer_fast::lex_legacy(&self.ctx, src).map_err(err_wrap)?;
+        let lex_wall_ms = lex_t0.elapsed().as_secs_f64() * 1000.0;
+
+        if lex_out.num_tokens == 0 {
+            return Ok(empty_program(src.len(), lex_out.gpu_ms, lex_wall_ms, wall_t0));
+        }
+
+        // Compute brace depth once and run GPU Generics Monomorphizer (fast-path when 0 generic defs).
+        let (brace_depth, bd_ms) =
+            GpuMonomorphizer::compute_brace_depth(&self.ctx, &lex_out.tokens).map_err(err_wrap)?;
+        let mono =
+            GpuMonomorphizer::monomorphize_with_ctx(&self.ctx, src, &lex_out.tokens, &lex_out.tok_hi32, &brace_depth)
+                .map_err(err_wrap)?;
+
+        let mangled_opt = if mono.mangled_names.is_empty() { None } else { Some(&mono.mangled_names) };
+        let mut fe_out =
+            GpuFrontend::compile_tokens_full_on_ctx(&self.ctx, src, &mono.tokens, &mono.tok_hi32, mangled_opt)?;
+
+        fe_out.timings.lex_gpu_ms = lex_out.gpu_ms;
+        fe_out.timings.lex_wall_ms = lex_wall_ms;
+        fe_out.timings.index_gpu_ms += bd_ms + mono.gpu_ms;
+        fe_out.timings.total_gpu_ms += lex_out.gpu_ms + bd_ms + mono.gpu_ms;
+        fe_out.timings.total_wall_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(fe_out.into_compiled_program())
+    }
+
+    /// Full Milestone 2 Pipeline all the way to runnable Native Apple Silicon ARM64 machine code on GPU.
+    pub fn compile_native_arm64(&self, src: &[u8]) -> Result<(CompiledProgram, Arm64Binary), Vec<CompileError>> {
+        let prog = self.compile_rust(src)?;
+        let arm64 = Arm64Backend::compile_on_ctx(&self.ctx, &prog).map_err(|msg| {
+            vec![CompileError { fn_name: "<arm64>".to_string(), code: 98, message: msg, line: 1, col: 1 }]
+        })?;
+        Ok((prog, arm64))
+    }
+
+    /// Benchmark Track 1 Extensible Frontend directly (64B SWAR Lexer -> GPU Frontend).
+    pub fn compile_frontend_only(&self, src: &[u8]) -> Result<FrontendOutput, Vec<CompileError>> {
+        GpuFrontend::compile_full_on_ctx(&self.ctx, src)
+    }
+
+    /// Ultra-fast scalar path (64B SWAR Lexer -> `compiler.metal`) + Native ARM64 GPU emission.
+    pub fn compile_scalar_arm64(&self, src: &[u8]) -> Result<(CompiledProgram, Arm64Binary), Vec<CompileError>> {
+        let prog = self.compile(src)?;
+        let arm64 = Arm64Backend::compile_on_ctx(&self.ctx, &prog).map_err(|msg| {
+            vec![CompileError { fn_name: "<arm64>".to_string(), code: 98, message: msg, line: 1, col: 1 }]
+        })?;
+        Ok((prog, arm64))
+    }
+
+    /// Cold-start compile raw Rust source bytes via the fast scalar GPU pipeline (with 64B SWAR lexer).
     pub fn compile(&self, src: &[u8]) -> Result<CompiledProgram, Vec<CompileError>> {
         self.compile_with_options(src, true)
     }
 
+    /// Benchmark-mode cold-start compile (skips CPU String function-name extraction).
     pub fn compile_fast_bench(&self, src: &[u8]) -> Result<CompiledProgram, Vec<CompileError>> {
         self.compile_with_options(src, false)
     }
@@ -323,43 +217,28 @@ impl GpuCompiler {
         let total_t0 = Instant::now();
         let src_len = src.len();
         if src_len == 0 {
-            return Ok(CompiledProgram {
-                code: Vec::new(),
-                functions: Vec::new(),
-                fn_by_name: HashMap::new(),
-                timings: CompileTimings {
-                    upload_ms: 0.0,
-                    lex_gpu_ms: 0.0,
-                    lex_wall_ms: 0.0,
-                    index_gpu_ms: 0.0,
-                    index_wall_ms: 0.0,
-                    codegen_gpu_ms: 0.0,
-                    codegen_wall_ms: 0.0,
-                    pack_gpu_ms: 0.0,
-                    pack_wall_ms: 0.0,
-                    total_gpu_ms: 0.0,
-                    total_wall_ms: 0.0,
-                    src_bytes: 0,
-                    num_tokens: 0,
-                    num_fns: 0,
-                    total_insns: 0,
-                },
-            });
+            return Ok(empty_program(0, 0.0, 0.0, total_t0));
         }
 
         let err_wrap =
             |msg: String| vec![CompileError { fn_name: "<gpu>".to_string(), code: 99, message: msg, line: 1, col: 1 }];
 
-        // --- Stage 0: Upload source bytes to unified-memory GPU buffer ---
+        // --- Stage 0: Upload source bytes to 16B-aligned zero-padded unified-memory GPU buffer ---
         let up_t0 = Instant::now();
-        let src_buf = self.ctx.upload_slice(src).map_err(err_wrap)?;
+        let padded_len = src_len.next_multiple_of(16);
+        let mut src_buf = self.ctx.alloc_buffer::<u8>(padded_len).map_err(err_wrap)?;
+        {
+            let dst = src_buf.as_mut_slice();
+            dst[..src_len].copy_from_slice(src);
+            dst[src_len..padded_len].fill(0);
+        }
         let upload_ms = up_t0.elapsed().as_secs_f64() * 1000.0;
 
         let src_len_u32 = src_len as u32;
         let num_chunks = src_len.div_ceil(LEX_CHUNK_SIZE);
         let num_chunks_u32 = num_chunks as u32;
 
-        // --- Stage 1: GPU Parallel 16-State DFA Lexer (Passes 1A..1D in one batch!) ---
+        // --- Stage 1: Upgraded 256B SWAR/LUT Parallel 16-State DFA Lexer (Passes 1A..1D in one batch!) ---
         let lex_t0 = Instant::now();
         let chunk_dfas = self.ctx.alloc_buffer::<u64>(num_chunks).map_err(err_wrap)?;
         let scanned_dfas = self.ctx.alloc_buffer::<u64>(num_chunks).map_err(err_wrap)?;
@@ -368,7 +247,7 @@ impl GpuCompiler {
 
         let batch1 = self.ctx.begin_batch().map_err(err_wrap)?;
 
-        // Pass 1A: Compute per-chunk DFA summary
+        // Pass 1A: Compute per-256B-chunk SWAR DFA summary
         batch1.bind_pipeline(self.ctx.pipeline("lex_chunk_dfa"));
         batch1.set_buffer(0, &src_buf);
         batch1.set_buffer(1, &chunk_dfas);
@@ -377,9 +256,10 @@ impl GpuCompiler {
         batch1.dispatch_threads(num_chunks, SCAN_TG_SIZE);
 
         // Pass 1B: Associative prefix scan of chunk DFAs
-        let _dfa_scratch = self.encode_scan_dfa(&batch1, &chunk_dfas, &scanned_dfas, num_chunks).map_err(err_wrap)?;
+        let _dfa_scratch =
+            encode_scan_dfa(&self.ctx, &batch1, &chunk_dfas, &scanned_dfas, num_chunks).map_err(err_wrap)?;
 
-        // Pass 1C: Count tokens per chunk
+        // Pass 1C: Count tokens per 256B chunk
         batch1.bind_pipeline(self.ctx.pipeline("lex_chunk_count"));
         batch1.set_buffer(0, &src_buf);
         batch1.set_buffer(1, &scanned_dfas);
@@ -390,35 +270,16 @@ impl GpuCompiler {
 
         // Pass 1D: Prefix sum chunk counts -> exact token offsets + total_tokens
         let tok_count_scratch =
-            self.encode_scan_u32(&batch1, &chunk_counts, &chunk_offsets, num_chunks).map_err(err_wrap)?;
+            encode_scan_u32(&self.ctx, &batch1, &chunk_counts, &chunk_offsets, num_chunks).map_err(err_wrap)?;
 
         let lex_gpu_1 = batch1.commit_and_wait().map_err(err_wrap)?;
-        let num_tokens = Self::scan_u32_total(&tok_count_scratch) as usize;
+        let num_tokens = scan_u32_total(&tok_count_scratch) as usize;
 
         if num_tokens == 0 {
             let lex_wall_ms = lex_t0.elapsed().as_secs_f64() * 1000.0;
-            return Ok(CompiledProgram {
-                code: Vec::new(),
-                functions: Vec::new(),
-                fn_by_name: HashMap::new(),
-                timings: CompileTimings {
-                    upload_ms,
-                    lex_gpu_ms: lex_gpu_1,
-                    lex_wall_ms,
-                    index_gpu_ms: 0.0,
-                    index_wall_ms: 0.0,
-                    codegen_gpu_ms: 0.0,
-                    codegen_wall_ms: 0.0,
-                    pack_gpu_ms: 0.0,
-                    pack_wall_ms: 0.0,
-                    total_gpu_ms: lex_gpu_1,
-                    total_wall_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
-                    src_bytes: src_len,
-                    num_tokens: 0,
-                    num_fns: 0,
-                    total_insns: 0,
-                },
-            });
+            let mut p = empty_program(src_len, lex_gpu_1, lex_wall_ms, total_t0);
+            p.timings.upload_ms = upload_ms;
+            return Ok(p);
         }
 
         // --- Pass 1E (Token Emit) + Stage 2A/2B (Brace Depth & Function Discovery) fused in ONE batch! ---
@@ -433,7 +294,7 @@ impl GpuCompiler {
         let idx_t0 = Instant::now();
         let batch2 = self.ctx.begin_batch().map_err(err_wrap)?;
 
-        // Pass 1E: Emit dense tokens
+        // Pass 1E: Emit dense tokens (256B SWAR/LUT)
         batch2.bind_pipeline(self.ctx.pipeline("lex_chunk_emit"));
         batch2.set_buffer(0, &src_buf);
         batch2.set_buffer(1, &scanned_dfas);
@@ -452,7 +313,7 @@ impl GpuCompiler {
         batch2.dispatch_threads(num_tokens, SCAN_TG_SIZE);
 
         let _brace_scratch =
-            self.encode_scan_u32(&batch2, &brace_deltas, &brace_depth, num_tokens).map_err(err_wrap)?;
+            encode_scan_u32(&self.ctx, &batch2, &brace_deltas, &brace_depth, num_tokens).map_err(err_wrap)?;
 
         // Stage 2B: Mark top-level `fn` keywords & count total functions
         batch2.bind_pipeline(self.ctx.pipeline("mark_top_level_fns"));
@@ -462,35 +323,18 @@ impl GpuCompiler {
         batch2.set_bytes(3, &num_tokens_u32);
         batch2.dispatch_threads(num_tokens, SCAN_TG_SIZE);
 
-        let fn_count_scratch = self.encode_scan_u32(&batch2, &fn_flags, &fn_indices, num_tokens).map_err(err_wrap)?;
+        let fn_count_scratch =
+            encode_scan_u32(&self.ctx, &batch2, &fn_flags, &fn_indices, num_tokens).map_err(err_wrap)?;
 
         let batch2_gpu_ms = batch2.commit_and_wait().map_err(err_wrap)?;
-        let num_fns = Self::scan_u32_total(&fn_count_scratch) as usize;
+        let num_fns = scan_u32_total(&fn_count_scratch) as usize;
         let lex_wall_ms = lex_t0.elapsed().as_secs_f64() * 1000.0;
 
         if num_fns == 0 {
-            return Ok(CompiledProgram {
-                code: Vec::new(),
-                functions: Vec::new(),
-                fn_by_name: HashMap::new(),
-                timings: CompileTimings {
-                    upload_ms,
-                    lex_gpu_ms: lex_gpu_1 + batch2_gpu_ms,
-                    lex_wall_ms,
-                    index_gpu_ms: 0.0,
-                    index_wall_ms: 0.0,
-                    codegen_gpu_ms: 0.0,
-                    codegen_wall_ms: 0.0,
-                    pack_gpu_ms: 0.0,
-                    pack_wall_ms: 0.0,
-                    total_gpu_ms: lex_gpu_1 + batch2_gpu_ms,
-                    total_wall_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
-                    src_bytes: src_len,
-                    num_tokens,
-                    num_fns: 0,
-                    total_insns: 0,
-                },
-            });
+            let mut p = empty_program(src_len, lex_gpu_1 + batch2_gpu_ms, lex_wall_ms, total_t0);
+            p.timings.upload_ms = upload_ms;
+            p.timings.num_tokens = num_tokens;
+            return Ok(p);
         }
 
         // --- Stage 2C + 2D: Scatter fn starts, extract headers, build GPU symbol hash table & scan scratch caps ---
@@ -528,10 +372,10 @@ impl GpuCompiler {
         batch3.dispatch_threads(num_fns, SCAN_TG_SIZE);
 
         let scratch_cap_scan =
-            self.encode_scan_u32(&batch3, &scratch_caps, &scratch_offsets, num_fns).map_err(err_wrap)?;
+            encode_scan_u32(&self.ctx, &batch3, &scratch_caps, &scratch_offsets, num_fns).map_err(err_wrap)?;
 
         let index_gpu_ms = batch3.commit_and_wait().map_err(err_wrap)?;
-        let total_scratch_words = Self::scan_u32_total(&scratch_cap_scan) as usize;
+        let total_scratch_words = scan_u32_total(&scratch_cap_scan) as usize;
         let index_wall_ms = idx_t0.elapsed().as_secs_f64() * 1000.0;
 
         // --- Stage 3: Compile ALL functions in parallel on the GPU + scan exact code lengths ---
@@ -562,13 +406,13 @@ impl GpuCompiler {
         batch4.set_bytes(2, &num_fns_u32);
         batch4.dispatch_threads(num_fns, SCAN_TG_SIZE);
 
-        let code_len_scan = self.encode_scan_u32(&batch4, &code_lens, &fn_code_offsets, num_fns).map_err(err_wrap)?;
+        let code_len_scan =
+            encode_scan_u32(&self.ctx, &batch4, &code_lens, &fn_code_offsets, num_fns).map_err(err_wrap)?;
 
         let codegen_gpu_ms = batch4.commit_and_wait().map_err(err_wrap)?;
-        let total_insns = Self::scan_u32_total(&code_len_scan) as usize;
+        let total_insns = scan_u32_total(&code_len_scan) as usize;
         let codegen_wall_ms = cg_t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Check for any compile errors across all functions (zero-copy read from unified memory).
         let results_slice = results_buf.as_slice();
         let headers_slice = headers_buf.as_slice();
         let tokens_slice = tokens_buf.as_slice();
@@ -621,7 +465,6 @@ impl GpuCompiler {
         let total_wall_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
         let total_gpu_ms = lex_gpu_1 + batch2_gpu_ms + index_gpu_ms + codegen_gpu_ms + pack_gpu_ms;
 
-        // Read final bytecode out of unified memory.
         let code = final_code_buf.as_slice().to_vec();
         let offsets_slice = fn_code_offsets.as_slice();
 
@@ -671,64 +514,35 @@ impl GpuCompiler {
         })
     }
 
-    /// Expose GPU lexing alone for differential testing against a CPU reference lexer.
+    /// Expose GPU lexing (64B SWAR) alone for differential testing.
     pub fn lex_only(&self, src: &[u8]) -> Result<(Vec<Token>, Vec<u32>), String> {
-        let src_len = src.len();
-        if src_len == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let src_buf = self.ctx.upload_slice(src)?;
-        let src_len_u32 = src_len as u32;
-        let num_chunks = src_len.div_ceil(LEX_CHUNK_SIZE);
-        let num_chunks_u32 = num_chunks as u32;
+        let out = lexer_fast::lex_fast(&self.ctx, src)?;
+        Ok((out.tokens.as_slice().to_vec(), out.tok_hi32.as_slice().to_vec()))
+    }
+}
 
-        let chunk_dfas = self.ctx.alloc_buffer::<u64>(num_chunks)?;
-        let scanned_dfas = self.ctx.alloc_buffer::<u64>(num_chunks)?;
-        let chunk_counts = self.ctx.alloc_buffer::<u32>(num_chunks)?;
-        let chunk_offsets = self.ctx.alloc_buffer::<u32>(num_chunks)?;
-
-        let b1 = self.ctx.begin_batch()?;
-        b1.bind_pipeline(self.ctx.pipeline("lex_chunk_dfa"));
-        b1.set_buffer(0, &src_buf);
-        b1.set_buffer(1, &chunk_dfas);
-        b1.set_bytes(2, &src_len_u32);
-        b1.set_bytes(3, &num_chunks_u32);
-        b1.dispatch_threads(num_chunks, SCAN_TG_SIZE);
-
-        let _dfa_s = self.encode_scan_dfa(&b1, &chunk_dfas, &scanned_dfas, num_chunks)?;
-
-        b1.bind_pipeline(self.ctx.pipeline("lex_chunk_count"));
-        b1.set_buffer(0, &src_buf);
-        b1.set_buffer(1, &scanned_dfas);
-        b1.set_buffer(2, &chunk_counts);
-        b1.set_bytes(3, &src_len_u32);
-        b1.set_bytes(4, &num_chunks_u32);
-        b1.dispatch_threads(num_chunks, SCAN_TG_SIZE);
-
-        let tok_s = self.encode_scan_u32(&b1, &chunk_counts, &chunk_offsets, num_chunks)?;
-        b1.commit_and_wait()?;
-
-        let num_tokens = Self::scan_u32_total(&tok_s) as usize;
-        if num_tokens == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-
-        let tokens_buf = self.ctx.alloc_buffer::<Token>(num_tokens)?;
-        let tok_hi32_buf = self.ctx.alloc_buffer::<u32>(num_tokens)?;
-
-        let b2 = self.ctx.begin_batch()?;
-        b2.bind_pipeline(self.ctx.pipeline("lex_chunk_emit"));
-        b2.set_buffer(0, &src_buf);
-        b2.set_buffer(1, &scanned_dfas);
-        b2.set_buffer(2, &chunk_offsets);
-        b2.set_buffer(3, &tokens_buf);
-        b2.set_buffer(4, &tok_hi32_buf);
-        b2.set_bytes(5, &src_len_u32);
-        b2.set_bytes(6, &num_chunks_u32);
-        b2.dispatch_threads(num_chunks, SCAN_TG_SIZE);
-        b2.commit_and_wait()?;
-
-        Ok((tokens_buf.as_slice().to_vec(), tok_hi32_buf.as_slice().to_vec()))
+fn empty_program(src_bytes: usize, lex_gpu_ms: f64, lex_wall_ms: f64, total_t0: Instant) -> CompiledProgram {
+    CompiledProgram {
+        code: Vec::new(),
+        functions: Vec::new(),
+        fn_by_name: HashMap::new(),
+        timings: CompileTimings {
+            upload_ms: 0.0,
+            lex_gpu_ms,
+            lex_wall_ms,
+            index_gpu_ms: 0.0,
+            index_wall_ms: 0.0,
+            codegen_gpu_ms: 0.0,
+            codegen_wall_ms: 0.0,
+            pack_gpu_ms: 0.0,
+            pack_wall_ms: 0.0,
+            total_gpu_ms: lex_gpu_ms,
+            total_wall_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+            src_bytes,
+            num_tokens: 0,
+            num_fns: 0,
+            total_insns: 0,
+        },
     }
 }
 

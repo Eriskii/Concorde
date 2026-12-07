@@ -2,13 +2,19 @@
 //!
 //! Calls require zero argument copying: the caller places arguments at `fp + arg_base`
 //! and the callee's register frame starts directly at `new_fp = fp + arg_base`.
+//! Linear stack memory (`mem`) supports `OP_ALLOCA`, `OP_LOAD64`, `OP_STORE64`,
+//! `OP_LOAD_IDX64`, and `OP_STORE_IDX64` for structs, enums, arrays, slices, and references.
 
 use crate::bytecode::*;
 use crate::compiler::CompiledProgram;
 
+/// Base address offset for VM stack memory so valid pointers are always non-zero.
+const STACK_MEM_BASE: usize = 0x1000;
+
 struct CallFrame {
     ret_pc: usize,
     old_fp: usize,
+    old_sp: usize,
     dst_abs: usize,
 }
 
@@ -22,11 +28,52 @@ pub fn execute(prog: &CompiledProgram, fn_name: &str, args: &[i64]) -> Result<i6
     execute_at_pc(&prog.code, entry.pc as usize, args)
 }
 
+#[inline]
+fn read_i64_mem(mem: &[u8], addr: i64, pc: usize) -> Result<i64, String> {
+    if addr < STACK_MEM_BASE as i64 {
+        return Err(format!("Runtime error: null/invalid memory load at addr {} (pc {})", addr, pc));
+    }
+    let off = (addr as usize) - STACK_MEM_BASE;
+    if off + 8 > mem.len() {
+        return Err(format!(
+            "Runtime error: out-of-bounds memory load at addr {} (off {}, len {}, pc {})",
+            addr,
+            off,
+            mem.len(),
+            pc
+        ));
+    }
+    let bytes: [u8; 8] = mem[off..off + 8].try_into().unwrap();
+    Ok(i64::from_le_bytes(bytes))
+}
+
+#[inline]
+fn write_i64_mem(mem: &mut [u8], addr: i64, val: i64, pc: usize) -> Result<(), String> {
+    if addr < STACK_MEM_BASE as i64 {
+        return Err(format!("Runtime error: null/invalid memory store at addr {} (pc {})", addr, pc));
+    }
+    let off = (addr as usize) - STACK_MEM_BASE;
+    if off + 8 > mem.len() {
+        return Err(format!(
+            "Runtime error: out-of-bounds memory store at addr {} (off {}, len {}, pc {})",
+            addr,
+            off,
+            mem.len(),
+            pc
+        ));
+    }
+    mem[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
 pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64, String> {
     let mut regs = vec![0i64; 4096];
     for (i, &arg) in args.iter().enumerate() {
         regs[i] = arg;
     }
+
+    let mut mem = vec![0u8; 64 * 1024];
+    let mut sp: usize = 0;
 
     let mut frames: Vec<CallFrame> = Vec::with_capacity(256);
     let mut fp: usize = 0;
@@ -59,6 +106,10 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
             }
             OP_ADD => {
                 regs[fp + a] = regs[fp + b].wrapping_add(regs[fp + c]);
+                pc += 1;
+            }
+            OP_ADD_IMM => {
+                regs[fp + a] = regs[fp + b].wrapping_add(imm as i64);
                 pc += 1;
             }
             OP_SUB => {
@@ -113,6 +164,10 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                 regs[fp + a] = if regs[fp + b] == 0 { 1 } else { 0 };
                 pc += 1;
             }
+            OP_BIT_NOT => {
+                regs[fp + a] = !regs[fp + b];
+                pc += 1;
+            }
             OP_BOOL_NORM => {
                 regs[fp + a] = if regs[fp + b] != 0 { 1 } else { 0 };
                 pc += 1;
@@ -141,6 +196,50 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                 regs[fp + a] = if regs[fp + b] >= regs[fp + c] { 1 } else { 0 };
                 pc += 1;
             }
+            OP_ALLOCA => {
+                let raw_size = (imm.max(0) as usize).max(8);
+                let aligned = (raw_size + 15) & !15;
+                if sp + aligned > mem.len() {
+                    mem.resize((sp + aligned).next_power_of_two().max(mem.len() * 2), 0);
+                }
+                let addr = (STACK_MEM_BASE + sp) as i64;
+                // Zero-initialize allocated stack memory for deterministic behavior.
+                mem[sp..sp + aligned].fill(0);
+                sp += aligned;
+                regs[fp + a] = addr;
+                pc += 1;
+            }
+            OP_LOAD64 => {
+                let addr = regs[fp + b].wrapping_add(imm as i64);
+                regs[fp + a] = read_i64_mem(&mem, addr, pc)?;
+                pc += 1;
+            }
+            OP_STORE64 => {
+                let addr = regs[fp + a].wrapping_add(imm as i64);
+                let val = regs[fp + b];
+                write_i64_mem(&mut mem, addr, val, pc)?;
+                pc += 1;
+            }
+            OP_LOAD_IDX64 => {
+                let addr = regs[fp + b].wrapping_add(regs[fp + c].wrapping_mul(8));
+                regs[fp + a] = read_i64_mem(&mem, addr, pc)?;
+                pc += 1;
+            }
+            OP_STORE_IDX64 => {
+                let addr = regs[fp + a].wrapping_add(regs[fp + b].wrapping_mul(8));
+                let val = regs[fp + c];
+                write_i64_mem(&mut mem, addr, val, pc)?;
+                pc += 1;
+            }
+            OP_TRAP => {
+                let reason = match imm {
+                    TRAP_BOUNDS => "index out of bounds",
+                    TRAP_UNREACHABLE => "entered unreachable code / non-exhaustive match",
+                    TRAP_DIV_ZERO => "division by zero",
+                    _ => "runtime trap",
+                };
+                return Err(format!("Runtime panic ({}, code {}) at pc {}", reason, imm, pc));
+            }
             OP_JMP => {
                 pc = (pc as isize + imm as isize) as usize;
             }
@@ -165,7 +264,7 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                 if new_fp + 256 > regs.len() {
                     regs.resize(new_fp + 4096, 0);
                 }
-                frames.push(CallFrame { ret_pc: pc + 1, old_fp: fp, dst_abs });
+                frames.push(CallFrame { ret_pc: pc + 1, old_fp: fp, old_sp: sp, dst_abs });
                 fp = new_fp;
                 pc = target_pc;
             }
@@ -174,6 +273,7 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                 if let Some(frame) = frames.pop() {
                     regs[frame.dst_abs] = val;
                     fp = frame.old_fp;
+                    sp = frame.old_sp;
                     pc = frame.ret_pc;
                 } else {
                     return Ok(val);
@@ -183,6 +283,7 @@ pub fn execute_at_pc(code: &[u64], entry_pc: usize, args: &[i64]) -> Result<i64,
                 if let Some(frame) = frames.pop() {
                     regs[frame.dst_abs] = 0;
                     fp = frame.old_fp;
+                    sp = frame.old_sp;
                     pc = frame.ret_pc;
                 } else {
                     return Ok(0);
@@ -211,34 +312,52 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
             let (op, a, b, c, imm) = decode_insn(word);
             let name = op_name(op);
             match op {
-                OP_LOAD_IMM | OP_LOAD_HI32 => {
-                    out.push_str(&format!("  {:05}: {:10} r{}, {}\n", pc, name, a, imm));
+                OP_LOAD_IMM | OP_LOAD_HI32 | OP_ALLOCA => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, {}\n", pc, name, a, imm));
                 }
-                OP_MOV | OP_NEG | OP_NOT | OP_BOOL_NORM => {
-                    out.push_str(&format!("  {:05}: {:10} r{}, r{}\n", pc, name, a, b));
+                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{}\n", pc, name, a, b));
+                }
+                OP_ADD_IMM => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{}, {:+}\n", pc, name, a, b, imm));
+                }
+                OP_LOAD64 => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, [r{} {:+}]\n", pc, name, a, b, imm));
+                }
+                OP_STORE64 => {
+                    out.push_str(&format!("  {:05}: {:12} [r{} {:+}], r{}\n", pc, name, a, imm, b));
+                }
+                OP_LOAD_IDX64 => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, [r{} + r{}*8]\n", pc, name, a, b, c));
+                }
+                OP_STORE_IDX64 => {
+                    out.push_str(&format!("  {:05}: {:12} [r{} + r{}*8], r{}\n", pc, name, a, b, c));
+                }
+                OP_TRAP => {
+                    out.push_str(&format!("  {:05}: {:12} code={}\n", pc, name, imm));
                 }
                 OP_RET => {
-                    out.push_str(&format!("  {:05}: {:10} r{}\n", pc, name, a));
+                    out.push_str(&format!("  {:05}: {:12} r{}\n", pc, name, a));
                 }
                 OP_RET_VOID | OP_NOP => {
-                    out.push_str(&format!("  {:05}: {:10}\n", pc, name));
+                    out.push_str(&format!("  {:05}: {:12}\n", pc, name));
                 }
                 OP_JMP => {
                     let target = (pc as isize + imm as isize) as usize;
-                    out.push_str(&format!("  {:05}: {:10} -> {:05} ({:+})\n", pc, name, target, imm));
+                    out.push_str(&format!("  {:05}: {:12} -> {:05} ({:+})\n", pc, name, target, imm));
                 }
                 OP_JZ | OP_JNZ => {
                     let target = (pc as isize + imm as isize) as usize;
-                    out.push_str(&format!("  {:05}: {:10} r{}, -> {:05} ({:+})\n", pc, name, a, target, imm));
+                    out.push_str(&format!("  {:05}: {:12} r{}, -> {:05} ({:+})\n", pc, name, a, target, imm));
                 }
                 OP_CALL => {
                     out.push_str(&format!(
-                        "  {:05}: {:10} r{} = pc:{:05}(base=r{}, argc={})\n",
+                        "  {:05}: {:12} r{} = pc:{:05}(base=r{}, argc={})\n",
                         pc, name, a, imm as u32, b, c
                     ));
                 }
                 _ => {
-                    out.push_str(&format!("  {:05}: {:10} r{}, r{}, r{}\n", pc, name, a, b, c));
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}\n", pc, name, a, b, c));
                 }
             }
         }

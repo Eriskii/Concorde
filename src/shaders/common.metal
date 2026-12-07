@@ -5,11 +5,12 @@ constant uint LEX_CHUNK_SIZE = 256;
 constant uint SCAN_TG_SIZE = 256;
 constant uint SCAN_U32_BLOCK_ITEMS = 1024;
 
-// --- Token Kinds ---
+// --- Token Kinds (mirrors src/bytecode.rs 1:1) ---
 constant uint TOK_EOF        = 0;
 constant uint TOK_IDENT      = 1;
 constant uint TOK_INT        = 2;
 constant uint TOK_STRING     = 3;
+constant uint TOK_CHAR       = 4;
 
 constant uint TOK_KW_FN       = 10;
 constant uint TOK_KW_LET      = 11;
@@ -24,6 +25,14 @@ constant uint TOK_KW_RETURN   = 19;
 constant uint TOK_KW_TRUE     = 20;
 constant uint TOK_KW_FALSE    = 21;
 constant uint TOK_KW_PUB      = 22;
+
+constant uint TOK_KW_STRUCT   = 23;
+constant uint TOK_KW_ENUM     = 24;
+constant uint TOK_KW_MATCH    = 25;
+constant uint TOK_KW_IMPL     = 26;
+constant uint TOK_KW_TRAIT    = 27;
+constant uint TOK_KW_CONST    = 28;
+constant uint TOK_KW_FOR      = 29;
 
 constant uint TOK_LPAREN   = 30;
 constant uint TOK_RPAREN   = 31;
@@ -69,38 +78,73 @@ constant uint TOK_CARET_EQ   = 68;
 constant uint TOK_SHL_EQ     = 69;
 constant uint TOK_SHR_EQ     = 70;
 
+constant uint TOK_KW_IN       = 71;
+constant uint TOK_KW_AS       = 72;
+constant uint TOK_KW_SELF_VAL = 73;
+constant uint TOK_KW_SELF_TY  = 74;
+constant uint TOK_KW_TYPE     = 75;
+constant uint TOK_KW_MOD      = 76;
+constant uint TOK_KW_USE      = 77;
+constant uint TOK_KW_WHERE    = 78;
+constant uint TOK_KW_REF      = 79;
+
+constant uint TOK_DOT         = 80;
+constant uint TOK_DOT_DOT     = 81;
+constant uint TOK_DOT_DOT_EQ  = 82;
+constant uint TOK_COLON_COLON = 83;
+constant uint TOK_FAT_ARROW   = 84;
+constant uint TOK_QUESTION    = 85;
+constant uint TOK_AT          = 86;
+constant uint TOK_HASH        = 87;
+constant uint TOK_TILDE       = 88;
+constant uint TOK_UNDERSCORE  = 89;
+constant uint TOK_APOSTROPHE  = 90;
+
 constant uint TOK_UNKNOWN = 255;
 
-// --- Bytecode Opcodes ---
-constant uint OP_NOP       = 0;
-constant uint OP_LOAD_IMM  = 1;
-constant uint OP_LOAD_HI32 = 2;
-constant uint OP_MOV       = 3;
-constant uint OP_ADD       = 4;
-constant uint OP_SUB       = 5;
-constant uint OP_MUL       = 6;
-constant uint OP_DIV       = 7;
-constant uint OP_MOD       = 8;
-constant uint OP_BIT_AND   = 9;
-constant uint OP_BIT_OR    = 10;
-constant uint OP_BIT_XOR   = 11;
-constant uint OP_SHL       = 12;
-constant uint OP_SHR       = 13;
-constant uint OP_NEG       = 14;
-constant uint OP_NOT       = 15;
-constant uint OP_EQ        = 16;
-constant uint OP_NE        = 17;
-constant uint OP_LT        = 18;
-constant uint OP_LE        = 19;
-constant uint OP_GT        = 20;
-constant uint OP_GE        = 21;
-constant uint OP_JMP       = 22;
-constant uint OP_JZ        = 23;
-constant uint OP_JNZ       = 24;
-constant uint OP_CALL      = 25;
-constant uint OP_RET       = 26;
-constant uint OP_RET_VOID  = 27;
-constant uint OP_BOOL_NORM = 28;
+// --- Bytecode / Flat MIR Opcodes ---
+constant uint OP_NOP         = 0;
+constant uint OP_LOAD_IMM    = 1;
+constant uint OP_LOAD_HI32   = 2;
+constant uint OP_MOV         = 3;
+constant uint OP_ADD         = 4;
+constant uint OP_SUB         = 5;
+constant uint OP_MUL         = 6;
+constant uint OP_DIV         = 7;
+constant uint OP_MOD         = 8;
+constant uint OP_BIT_AND     = 9;
+constant uint OP_BIT_OR      = 10;
+constant uint OP_BIT_XOR     = 11;
+constant uint OP_SHL         = 12;
+constant uint OP_SHR         = 13;
+constant uint OP_NEG         = 14;
+constant uint OP_NOT         = 15;
+constant uint OP_EQ          = 16;
+constant uint OP_NE          = 17;
+constant uint OP_LT          = 18;
+constant uint OP_LE          = 19;
+constant uint OP_GT          = 20;
+constant uint OP_GE          = 21;
+constant uint OP_JMP         = 22;
+constant uint OP_JZ          = 23;
+constant uint OP_JNZ         = 24;
+constant uint OP_CALL        = 25;
+constant uint OP_RET         = 26;
+constant uint OP_RET_VOID    = 27;
+constant uint OP_BOOL_NORM   = 28;
+constant uint OP_ALLOCA      = 29;
+constant uint OP_LOAD64      = 30;
+constant uint OP_STORE64     = 31;
+constant uint OP_LOAD_IDX64  = 32;
+constant uint OP_STORE_IDX64 = 33;
+constant uint OP_ADD_IMM     = 34;
+constant uint OP_TRAP        = 35;
+constant uint OP_BIT_NOT     = 36;
+
+// --- Runtime Trap Codes ---
+constant int TRAP_BOUNDS      = 1;
+constant int TRAP_UNREACHABLE = 2;
+constant int TRAP_DIV_ZERO    = 3;
 
 // --- Error Codes ---
 constant uint ERR_NONE               = 0;
@@ -113,6 +157,12 @@ constant uint ERR_REG_OVERFLOW       = 6;
 constant uint ERR_CODE_OVERFLOW      = 7;
 constant uint ERR_BREAK_OUTSIDE_LOOP = 8;
 constant uint ERR_IMMUTABLE_ASSIGN   = 9;
+constant uint ERR_TYPE_MISMATCH      = 10;
+constant uint ERR_UNKNOWN_TYPE       = 11;
+constant uint ERR_UNKNOWN_FIELD      = 12;
+constant uint ERR_UNKNOWN_VARIANT    = 13;
+constant uint ERR_NON_EXHAUSTIVE     = 14;
+constant uint ERR_GENERIC_ERROR      = 15;
 
 // --- 16-State Lexer DFA (packed as 16 x 4-bit nibbles in one ulong) ---
 constant uint ST_NORM       = 0;
@@ -141,6 +191,12 @@ inline ulong compose_dfa16(ulong first, ulong second) {
         out |= (ulong(fin) << (s * 4));
     }
     return out;
+}
+
+inline uint fnv1a_combine(uint h1, uint h2) {
+    uint h = (h1 ^ 0x9e3779b9u) * 16777619u;
+    h = (h ^ h2) * 16777619u;
+    return (h == 0u) ? 1u : h;
 }
 
 struct Token {

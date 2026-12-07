@@ -1,10 +1,19 @@
-//! Cold-start benchmark generator and end-to-end GPU correctness self-test suite.
+//! Cold-start benchmark generator and full Milestone 2 GPU self-test suite across all 4 tracks:
+//!   - Track 4: 64B SWAR GPU Lexer differential boundary test + 17.9 MB speedup vs legacy 256B lexer
+//!   - Track 1: Extensible GPU Frontend (`struct`, `enum`, `match`, arrays, refs, `impl`, `for`, `const`, Union-Find)
+//!   - Track 2: GPU Generics & Prefix-Sum/Gather Monomorphizer (all 9 GPU suites)
+//!   - Track 3: Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` Execution (VM vs Native parity & speedup)
+//!   - Unified End-to-End Integration: Generic Rust + Structs/Enums/Match/Arrays/Refs -> GPU -> Native ARM64!
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
+use crate::arm64::Arm64Backend;
 use crate::bytecode::*;
 use crate::compiler::GpuCompiler;
-use crate::vm;
+use crate::frontend::{self, GpuFrontend};
+use crate::generics::{self, GpuMonomorphizer};
+use crate::{lexer_fast, vm};
 
 /// Generate a valid, non-trivial synthetic Rust codebase of approximately `target_loc` lines.
 ///
@@ -16,7 +25,6 @@ pub fn generate_synthetic_rust(target_loc: usize) -> (String, usize) {
     let mut out = String::with_capacity(target_loc * 38);
     let mut lines = 0usize;
 
-    // Base helper functions called by generated functions.
     let prelude = r#"// Generated ErisRustCompiler cold-start benchmark corpus
 fn mix64(a: i64, b: i64) -> i64 {
     let mut x: i64 = a ^ (b << 3);
@@ -77,13 +85,26 @@ fn mix64(a: i64, b: i64) -> i64 {
     (out, lines)
 }
 
-pub fn run_benchmark(compiler: &GpuCompiler, target_loc: usize, iters: usize) -> Result<(), String> {
+pub fn run_benchmark(
+    compiler: &GpuCompiler,
+    target_loc: usize,
+    iters: usize,
+    emit_arm64: bool,
+    use_frontend: bool,
+) -> Result<(), String> {
     println!(
         "Device: {} (unified memory: {}, max buffer: {} MB)",
         compiler.device_name(),
         compiler.has_unified_memory(),
         compiler.max_buffer_mb()
     );
+    let mode = match (use_frontend, emit_arm64) {
+        (true, true) => "Full Extensible Frontend + Native ARM64 GPU Backend",
+        (true, false) => "Full Extensible Frontend -> 64-bit MIR",
+        (false, true) => "64B SWAR Lexer + Fast Scalar -> Native ARM64 GPU Machine Code",
+        (false, false) => "64B SWAR Lexer + Fast Scalar -> 64-bit MIR",
+    };
+    println!("Mode: {}", mode);
     println!("Generating ~{} LOC synthetic Rust codebase...", target_loc);
     let (src, actual_loc) = generate_synthetic_rust(target_loc);
     let src_bytes = src.as_bytes();
@@ -100,65 +121,204 @@ pub fn run_benchmark(compiler: &GpuCompiler, target_loc: usize, iters: usize) ->
     let mut best_wall_ms = f64::MAX;
 
     for iter in 0..iters {
-        let prog = compiler
-            .compile_fast_bench(src_bytes)
-            .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
-        let t = &prog.timings;
-        best_gpu_ms = best_gpu_ms.min(t.total_gpu_ms);
-        best_wall_ms = best_wall_ms.min(t.total_wall_ms);
+        if use_frontend {
+            let fe = compiler
+                .compile_frontend_only(src_bytes)
+                .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+            let t = &fe.timings;
+            let (arm_gpu_ms, arm_wall_ms, arm_words) = if emit_arm64 {
+                let prog = fe.clone().into_compiled_program();
+                let arm = Arm64Backend::compile_on_ctx(compiler.ctx(), &prog)?;
+                (arm.gpu_ms, arm.wall_ms, arm.words.len())
+            } else {
+                (0.0, 0.0, 0)
+            };
+            let tot_gpu = t.total_gpu_ms + arm_gpu_ms;
+            let tot_wall = t.total_wall_ms + arm_wall_ms;
+            best_gpu_ms = best_gpu_ms.min(tot_gpu);
+            best_wall_ms = best_wall_ms.min(tot_wall);
+            println!(
+                "iter {}: wall={:6.2} ms ({:7.2}M LOC/s) | gpu={:6.2} ms ({:7.2}M LOC/s, {:6.1} MB/s)\n  \
+                 [lex={:.2}ms | idx={:.2}ms | layout={:.2}ms | codegen={:.2}ms | pack={:.2}ms | arm64={:.2}ms]\n  \
+                 tokens={}  fns={}  mir_insns={}  arm64_words={}",
+                iter + 1,
+                tot_wall,
+                (actual_loc as f64) / (tot_wall / 1000.0) / 1e6,
+                tot_gpu,
+                (actual_loc as f64) / (tot_gpu / 1000.0) / 1e6,
+                mb / (tot_gpu / 1000.0),
+                t.lex_gpu_ms,
+                t.index_gpu_ms,
+                t.layout_gpu_ms,
+                t.codegen_gpu_ms,
+                t.pack_gpu_ms,
+                arm_gpu_ms,
+                t.num_tokens,
+                t.num_fns,
+                t.total_insns,
+                arm_words,
+            );
+        } else if emit_arm64 {
+            let (prog, arm) = compiler
+                .compile_scalar_arm64(src_bytes)
+                .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+            let t = &prog.timings;
+            let tot_gpu = t.total_gpu_ms + arm.gpu_ms;
+            let tot_wall = t.total_wall_ms + arm.wall_ms;
+            best_gpu_ms = best_gpu_ms.min(tot_gpu);
+            best_wall_ms = best_wall_ms.min(tot_wall);
+            println!(
+                "iter {}: wall={:6.2} ms ({:7.2}M LOC/s) | gpu={:6.2} ms ({:7.2}M LOC/s, {:6.1} MB/s)\n  \
+                 [upload={:.2}ms | lex_gpu={:.2}ms | idx_gpu={:.2}ms | codegen_gpu={:.2}ms | pack_gpu={:.2}ms | arm64_gpu={:.2}ms]\n  \
+                 tokens={}  fns={}  mir_insns={}  arm64_words={} ({:.2} MB native code)",
+                iter + 1,
+                tot_wall,
+                (actual_loc as f64) / (tot_wall / 1000.0) / 1e6,
+                tot_gpu,
+                (actual_loc as f64) / (tot_gpu / 1000.0) / 1e6,
+                mb / (tot_gpu / 1000.0),
+                t.upload_ms,
+                t.lex_gpu_ms,
+                t.index_gpu_ms,
+                t.codegen_gpu_ms,
+                t.pack_gpu_ms,
+                arm.gpu_ms,
+                t.num_tokens,
+                t.num_fns,
+                t.total_insns,
+                arm.words.len(),
+                (arm.words.len() * 4) as f64 / (1024.0 * 1024.0),
+            );
+        } else {
+            let prog = compiler
+                .compile_fast_bench(src_bytes)
+                .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+            let t = &prog.timings;
+            best_gpu_ms = best_gpu_ms.min(t.total_gpu_ms);
+            best_wall_ms = best_wall_ms.min(t.total_wall_ms);
 
-        let gpu_loc_s = (actual_loc as f64) / (t.total_gpu_ms / 1000.0);
-        let wall_loc_s = (actual_loc as f64) / (t.total_wall_ms / 1000.0);
-        let gpu_mb_s = mb / (t.total_gpu_ms / 1000.0);
+            let gpu_loc_s = (actual_loc as f64) / (t.total_gpu_ms / 1000.0);
+            let wall_loc_s = (actual_loc as f64) / (t.total_wall_ms / 1000.0);
+            let gpu_mb_s = mb / (t.total_gpu_ms / 1000.0);
 
-        println!(
-            "iter {}: wall={:6.2} ms ({:7.2}M LOC/s) | gpu={:6.2} ms ({:7.2}M LOC/s, {:6.1} MB/s)\n  \
-             [upload={:.2}ms | lex_gpu={:.2}ms | idx_gpu={:.2}ms | codegen_gpu={:.2}ms | pack_gpu={:.2}ms]\n  \
-             tokens={}  fns={}  insns={}",
-            iter + 1,
-            t.total_wall_ms,
-            wall_loc_s / 1e6,
-            t.total_gpu_ms,
-            gpu_loc_s / 1e6,
-            gpu_mb_s,
-            t.upload_ms,
-            t.lex_gpu_ms,
-            t.index_gpu_ms,
-            t.codegen_gpu_ms,
-            t.pack_gpu_ms,
-            t.num_tokens,
-            t.num_fns,
-            t.total_insns,
-        );
+            println!(
+                "iter {}: wall={:6.2} ms ({:7.2}M LOC/s) | gpu={:6.2} ms ({:7.2}M LOC/s, {:6.1} MB/s)\n  \
+                 [upload={:.2}ms | lex_gpu={:.2}ms | idx_gpu={:.2}ms | codegen_gpu={:.2}ms | pack_gpu={:.2}ms]\n  \
+                 tokens={}  fns={}  insns={}",
+                iter + 1,
+                t.total_wall_ms,
+                wall_loc_s / 1e6,
+                t.total_gpu_ms,
+                gpu_loc_s / 1e6,
+                gpu_mb_s,
+                t.upload_ms,
+                t.lex_gpu_ms,
+                t.index_gpu_ms,
+                t.codegen_gpu_ms,
+                t.pack_gpu_ms,
+                t.num_tokens,
+                t.num_fns,
+                t.total_insns,
+            );
+        }
     }
 
-    // Verify the compiled bytecode actually executes cleanly on the VM.
+    // Verify compiled bytecode (and native ARM64 JIT when enabled!) executes cleanly.
     let prog_full = compiler
         .compile(src_bytes)
         .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
-    let val = vm::execute(&prog_full, "bench_entry", &[42])?;
+    let vm_val = vm::execute(&prog_full, "bench_entry", &[42])?;
+
+    if emit_arm64 {
+        let arm_bin = Arm64Backend::compile_on_ctx(compiler.ctx(), &prog_full)?;
+        let jit = arm_bin.into_jit()?;
+        let native_val = jit.call("bench_entry", &[42])?;
+        if native_val != vm_val {
+            return Err(format!("Native ARM64 mismatch: VM={}, ARM64={}", vm_val, native_val));
+        }
+        println!("\nNative ARM64 MAP_JIT verification: bench_entry(42) = {} (matches VM bit-for-bit!)", native_val);
+    } else {
+        println!("\nVM verification: bench_entry(42) = {}", vm_val);
+    }
+
     println!(
-        "\nBest cold compile: wall={:.2} ms ({:.2}M LOC/s) | GPU={:.2} ms ({:.2}M LOC/s)",
+        "Best cold compile: wall={:.2} ms ({:.2}M LOC/s) | GPU={:.2} ms ({:.2}M LOC/s)",
         best_wall_ms,
         (actual_loc as f64) / (best_wall_ms / 1000.0) / 1e6,
         best_gpu_ms,
         (actual_loc as f64) / (best_gpu_ms / 1000.0) / 1e6
     );
-    println!("VM verification: bench_entry(42) = {}", val);
     Ok(())
 }
 
-/// Comprehensive end-to-end GPU correctness test suite.
+/// Comprehensive end-to-end Milestone 2 GPU self-test suite across all 4 parallel tracks!
 pub fn run_selftest(compiler: &GpuCompiler) -> Result<(), String> {
-    println!("Running ErisRustCompiler GPU self-test on {}...", compiler.device_name());
+    println!("=== ErisRustCompiler Milestone 2 Full GPU Self-Test on {} ===\n", compiler.device_name());
 
-    // 1. Differential GPU lexer boundary torture test (every token/comment straddling 256-byte chunks!)
-    test_lexer_chunk_boundaries(compiler)?;
-    println!("  [PASS] 16-state DFA parallel lexer across 256-byte chunk boundaries");
+    // -------------------------------------------------------------------------
+    // Track 4: Ultra-Fast 64B SWAR GPU Lexer verification & speedup benchmark
+    // -------------------------------------------------------------------------
+    println!("--- [Track 4] 64B SWAR Vectorized GPU Lexer Verification ---");
+    lexer_fast::run_lexer_verification(compiler.ctx())?;
+    println!("  [PASS] Track 4: 64B SWAR GPU Lexer differential + 17.9 MB benchmark\n");
 
-    // 2. Recursion, nested calls, operator precedence, tail if/else expressions
+    // -------------------------------------------------------------------------
+    // Track 1: Extensible Flat-IR + Structs, Enums, Match, Arrays, Refs, Impl
+    // -------------------------------------------------------------------------
+    println!("--- [Track 1] Extensible GPU Frontend (Structs/Enums/Match/Arrays/Refs/Impl) ---");
+    let fe = GpuFrontend::new()?;
+    frontend::run_frontend_tests(&fe)?;
+    println!("  [PASS] Track 1: Extensible GPU Frontend test suite\n");
+
+    // -------------------------------------------------------------------------
+    // Track 2: GPU Generics & Prefix-Sum/Gather Monomorphization
+    // -------------------------------------------------------------------------
+    println!("--- [Track 2] GPU Generics & Prefix-Sum/Gather Monomorphization ---");
+    let mono = GpuMonomorphizer::new()?;
+    generics::run_generics_tests(&mono)?;
+    println!("  [PASS] Track 2: GPU Generics & Monomorphizer (9 suites)\n");
+
+    // -------------------------------------------------------------------------
+    // Track 3: Native Apple Silicon ARM64 GPU Backend + MAP_JIT Execution
+    // -------------------------------------------------------------------------
+    println!("--- [Track 3] Native Apple Silicon ARM64 GPU Backend + MAP_JIT ---");
+    test_native_arm64_gpu(compiler)?;
+    println!("  [PASS] Track 3: GPU-emitted AArch64 machine code executed natively via MAP_JIT\n");
+
+    // -------------------------------------------------------------------------
+    // Grand Finale: Full End-to-End Integration
+    // 64B SWAR Lexer -> GPU Monomorphizer -> GPU Frontend -> GPU ARM64 -> MAP_JIT!
+    // -------------------------------------------------------------------------
+    println!("--- [Integration] Full Pipeline: Generics + Structs/Enums/Match/Arrays/Refs -> Native ARM64 ---");
+    test_full_pipeline_end_to_end(compiler)?;
+    println!("  [PASS] Full End-to-End Pipeline (VM == Native ARM64 bit-for-bit)\n");
+
+    // -------------------------------------------------------------------------
+    // 100K LOC Stress Test (VM == Native ARM64)
+    // -------------------------------------------------------------------------
+    println!("--- [Stress] 100K LOC Cold Compile -> Native ARM64 MAP_JIT ---");
+    let (big_src, big_loc) = generate_synthetic_rust(100_000);
+    let (big_prog, big_arm64) = compiler
+        .compile_scalar_arm64(big_src.as_bytes())
+        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+    let vm_res = vm::execute(&big_prog, "bench_entry", &[7])?;
+    let big_arm_gpu_ms = big_arm64.gpu_ms;
+    let jit = big_arm64.into_jit()?;
+    let arm_res = jit.call("bench_entry", &[7])?;
+    if vm_res != arm_res || vm_res != 2654437212 {
+        return Err(format!("100K LOC parity mismatch: expected 2654437212, VM={}, ARM64={}", vm_res, arm_res));
+    }
+    println!(
+        "  [PASS] 100K LOC ({} lines, {} fns): MIR={:.2}ms + ARM64={:.2}ms GPU | VM==ARM64==rustc ({})",
+        big_loc, big_prog.timings.num_fns, big_prog.timings.total_gpu_ms, big_arm_gpu_ms, arm_res
+    );
+
+    println!("\n=== ALL MILESTONE 2 GPU SELF-TESTS PASSED ===");
+    Ok(())
+}
+
+fn test_native_arm64_gpu(compiler: &GpuCompiler) -> Result<(), String> {
     let src_core = r#"
-        // Recursive Fibonacci with tail if/else expression
         fn fib(n: i64) -> i64 {
             if n <= 1 {
                 n
@@ -167,7 +327,6 @@ pub fn run_selftest(compiler: &GpuCompiler) -> Result<(), String> {
             }
         }
 
-        /* Nested /* block /* comments */ still inside */ end */
         fn gcd(mut a: i64, mut b: i64) -> i64 {
             while b != 0 {
                 let t = b;
@@ -209,16 +368,15 @@ pub fn run_selftest(compiler: &GpuCompiler) -> Result<(), String> {
         }
 
         fn precedence_and_bitwise(x: i64) -> i64 {
-            let a = 2 + 3 * 4 - 10 / 2; // 2 + 12 - 5 = 9
-            let b = (1 << 5) | (0b1010 & 0xFF) ^ 3; // 32 | (10 ^ 3 = 9) = 41
-            let c = -a + -(-5); // -9 + 5 = -4
-            let big: i64 = 0x1_0000_0005; // > 32-bit literal!
-            let d = (big >> 32) + (big & 0xF); // 1 + 5 = 6
+            let a = 2 + 3 * 4 - 10 / 2;
+            let b = (1 << 5) | (0b1010 & 0xFF) ^ 3;
+            let c = -a + -(-5);
+            let big: i64 = 0x1_0000_0005;
+            let d = (big >> 32) + (big & 0xF);
             a + b + c + d + x
         }
 
         fn short_circuit(x: i64) -> i64 {
-            // Must NOT divide by zero when short-circuiting!
             let a = if false && (10 / x == 1) { 100 } else { 1 };
             let b = if true || (10 / x == 1) { 10 } else { 200 };
             let c = if (x != 0) && (10 / x == 2) { 1000 } else { 0 };
@@ -251,41 +409,76 @@ pub fn run_selftest(compiler: &GpuCompiler) -> Result<(), String> {
         }
     "#;
 
-    let prog = compiler
-        .compile(src_core.as_bytes())
+    let (prog, arm_bin) = compiler
+        .compile_scalar_arm64(src_core.as_bytes())
         .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
 
-    assert_eq_vm(&prog, "fib", &[0], 0)?;
-    assert_eq_vm(&prog, "fib", &[1], 1)?;
-    assert_eq_vm(&prog, "fib", &[10], 55)?;
-    assert_eq_vm(&prog, "fib", &[20], 6765)?;
-    println!("  [PASS] Recursive Fibonacci (fib(20) = 6765)");
+    // Verify GPU-emitted ARM64 words match the CPU reference bit-for-bit!
+    let cpu_ref = Arm64Backend::compile_cpu_reference(&prog)?;
+    if arm_bin.words != cpu_ref.words {
+        return Err(format!(
+            "GPU ARM64 output ({} words) differs from CPU reference ({} words)!",
+            arm_bin.words.len(),
+            cpu_ref.words.len()
+        ));
+    }
+    println!(
+        "  [PASS] GPU ARM64 machine code ({} AArch64 words, {:.2} ms GPU) matches reference bit-for-bit",
+        arm_bin.words.len(),
+        arm_bin.gpu_ms
+    );
 
-    assert_eq_vm(&prog, "gcd", &[1071, 462], 21)?;
-    assert_eq_vm(&prog, "count_primes", &[100], 25)?;
-    println!("  [PASS] While/loop/break/continue (gcd=21, primes<=100 = 25)");
+    let jit = arm_bin.into_jit()?;
 
-    // 9 + 41 - 4 + 6 + 100 = 152
-    assert_eq_vm(&prog, "precedence_and_bitwise", &[100], 152)?;
-    println!("  [PASS] Operator precedence, bitwise, unary, and 64-bit hex/bin literals");
+    let checks: &[(&str, &[i64], i64)] = &[
+        ("fib", &[0], 0),
+        ("fib", &[1], 1),
+        ("fib", &[10], 55),
+        ("fib", &[20], 6765),
+        ("fib", &[25], 75025),
+        ("gcd", &[1071, 462], 21),
+        ("count_primes", &[100], 25),
+        ("precedence_and_bitwise", &[100], 152),
+        ("short_circuit", &[0], 11),
+        ("short_circuit", &[5], 1011),
+        ("shadowing_and_if_expr", &[5], 76),
+        ("shadowing_and_if_expr", &[0], 110),
+        ("shadowing_and_if_expr", &[20], 271),
+        ("nested_calls", &[7], 30),
+    ];
 
-    assert_eq_vm(&prog, "short_circuit", &[0], 11)?;
-    assert_eq_vm(&prog, "short_circuit", &[5], 1011)?;
-    println!("  [PASS] Short-circuit && and || (div-by-zero guarded)");
+    for &(name, args, expected) in checks {
+        let vm_val = vm::execute(&prog, name, args)?;
+        let arm_val = jit.call(name, args)?;
+        if vm_val != expected || arm_val != expected {
+            return Err(format!(
+                "Mismatch for `{}`({:?}): expected {}, VM={}, ARM64={}",
+                name, args, expected, vm_val, arm_val
+            ));
+        }
+    }
 
-    // x=5: outer a=6, inner a=60, acc=60, pick=10 => 60 + 6 + 10 = 76
-    assert_eq_vm(&prog, "shadowing_and_if_expr", &[5], 76)?;
-    // x=0: outer a=1, inner a=10, acc=10, pick=99 => 10 + 1 + 99 = 110
-    assert_eq_vm(&prog, "shadowing_and_if_expr", &[0], 110)?;
-    // x=20: outer a=21, inner a=210, acc=210, pick=40 => 210 + 21 + 40 = 271
-    assert_eq_vm(&prog, "shadowing_and_if_expr", &[20], 271)?;
-    println!("  [PASS] Block scoping, variable shadowing, and nested `let = if/else if/else`");
+    // Measure native ARM64 vs VM speedup on recursive fib(28)!
+    let t_vm = Instant::now();
+    let vm_f28 = vm::execute(&prog, "fib", &[28])?;
+    let vm_ms = t_vm.elapsed().as_secs_f64() * 1000.0;
 
-    // n=7: fib(7)=13, gcd(48,18)=6, add3(1,2,fib(6)=8)=11 => 13+6+11 = 30
-    assert_eq_vm(&prog, "nested_calls", &[7], 30)?;
-    println!("  [PASS] Deeply nested multi-argument calls (zero-copy register windows)");
+    let t_arm = Instant::now();
+    let arm_f28 = jit.call("fib", &[28])?;
+    let arm_ms = t_arm.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Compile error detection on GPU (immutability, arity mismatch, unknown var)
+    if vm_f28 != 317811 || arm_f28 != 317811 {
+        return Err(format!("fib(28) mismatch: VM={}, ARM64={}", vm_f28, arm_f28));
+    }
+    println!(
+        "  [PASS] fib(28) = {} | VM={:.2} ms vs Native ARM64={:.2} ms ({:.1}x faster native!)",
+        arm_f28,
+        vm_ms,
+        arm_ms,
+        vm_ms / arm_ms.max(0.001)
+    );
+
+    // Check GPU diagnostics still catch invalid code
     let bad_immut = "fn bad(x: i64) -> i64 { x = 5; x }";
     match compiler.compile(bad_immut.as_bytes()) {
         Err(errs) if errs[0].code == ERR_IMMUTABLE_ASSIGN => {}
@@ -301,66 +494,119 @@ pub fn run_selftest(compiler: &GpuCompiler) -> Result<(), String> {
         Err(errs) if errs[0].code == ERR_UNKNOWN_VAR => {}
         other => return Err(format!("Expected ERR_UNKNOWN_VAR, got {:?}", other.err())),
     }
-    println!("  [PASS] GPU semantic diagnostics (immutability, arity check, unknown var)");
-
-    // 4. 100K LOC cold-start stress + execution test
-    let (big_src, big_loc) = generate_synthetic_rust(100_000);
-    let big_prog = compiler
-        .compile(big_src.as_bytes())
-        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
-    let big_res = vm::execute(&big_prog, "bench_entry", &[7])?;
-    println!(
-        "  [PASS] 100K LOC stress test ({} lines, {} fns, {} insns -> {:.2} ms GPU, bench_entry(7)={})",
-        big_loc, big_prog.timings.num_fns, big_prog.timings.total_insns, big_prog.timings.total_gpu_ms, big_res
-    );
-
-    println!("\nAll GPU compiler self-tests PASSED!");
     Ok(())
 }
 
-fn assert_eq_vm(
-    prog: &crate::compiler::CompiledProgram,
-    fn_name: &str,
-    args: &[i64],
-    expected: i64,
-) -> Result<(), String> {
-    let got = vm::execute(prog, fn_name, args)?;
-    if got != expected {
-        return Err(format!(
-            "VM mismatch for {:?}({:?}): expected {}, got {}\nDisassembly:\n{}",
-            fn_name,
-            args,
-            expected,
-            got,
-            vm::disassemble(prog)
-        ));
-    }
-    Ok(())
-}
+/// Exercises EVERY Milestone 2 feature together in a single program compiled on the GPU
+/// all the way to native Apple Silicon ARM64 machine code and executed via `MAP_JIT`!
+fn test_full_pipeline_end_to_end(compiler: &GpuCompiler) -> Result<(), String> {
+    let src = r#"
+        const BONUS: i64 = 7;
 
-/// Tests tricky tokens, operators, strings, and nested comments placed at EVERY offset around
-/// the 256-byte chunk boundary (offsets 250..260), ensuring identical tokenization to offset 0!
-fn test_lexer_chunk_boundaries(compiler: &GpuCompiler) -> Result<(), String> {
-    let payload = "fn boundary_test(mut a: i64) -> i64 { /* outer /* inner */ */ a <<= 2; a /= 3; // line /* fake\n if a == 4 && a != 5 || a >= 1 { a += 10_000; } a }";
-    let (ref_toks, ref_hi) = compiler.lex_only(payload.as_bytes())?;
-
-    for pad in 248..=264 {
-        let mut padded = " ".repeat(pad);
-        padded.push_str(payload);
-        let (toks, hi) = compiler.lex_only(padded.as_bytes())?;
-        if toks.len() != ref_toks.len() {
-            return Err(format!(
-                "Chunk boundary pad={} token count mismatch: expected {}, got {}",
-                pad,
-                ref_toks.len(),
-                toks.len()
-            ));
+        fn identity<T>(x: T) -> T {
+            x
         }
-        for (i, (a, b)) in ref_toks.iter().zip(toks.iter()).enumerate() {
-            if a.kind != b.kind || a.len != b.len || a.data != b.data || ref_hi[i] != hi[i] {
-                return Err(format!("Chunk boundary pad={} mismatch at token {}: ref={:?} got={:?}", pad, i, a, b));
+
+        fn select_first<A, B>(a: A, _b: B) -> A {
+            identity::<A>(a)
+        }
+
+        struct Pair<T> {
+            first: T,
+            second: T,
+        }
+
+        impl<T> Pair<T> {
+            fn make(a: T, b: T) -> Self {
+                Self { first: a, second: b }
             }
         }
+
+        enum Action {
+            Add(i64),
+            Scale(i64, i64),
+            Reset,
+        }
+
+        fn apply_action(acc: &mut i64, act: Action) -> i64 {
+            match act {
+                Action::Add(delta) => {
+                    *acc += delta;
+                    *acc
+                }
+                Action::Scale(mul, add) => {
+                    *acc = *acc * mul + add;
+                    *acc
+                }
+                Action::Reset => {
+                    *acc = 0;
+                    0
+                }
+            }
+        }
+
+        fn full_pipeline_test(seed: i64) -> i64 {
+            // 1. Generic struct + impl<T> + generic fn chain
+            let p: Pair<i64> = Pair::<i64>::make(seed, seed + 10);
+            let chosen = select_first::<i64, bool>(p.first + p.second, true);
+
+            // 2. Fixed array + for inclusive range + mutation
+            let mut arr: [i64; 4] = [1, 2, 3, 4];
+            let mut arr_sum = 0;
+            for i in 0..4 {
+                arr[i] += chosen;
+                arr_sum += arr[i];
+            }
+
+            // 3. Mutable reference + enum payload + match destructuring
+            let mut total = arr_sum;
+            apply_action(&mut total, Action::Add(BONUS));
+            apply_action(&mut total, Action::Scale(2, 3));
+
+            // 4. For inclusive range `1..=5` = 15
+            let mut range_sum = 0;
+            for k in 1..=5 {
+                range_sum += k;
+            }
+
+            total + range_sum
+        }
+    "#;
+
+    let (prog, arm_bin) = compiler
+        .compile_native_arm64(src.as_bytes())
+        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))?;
+
+    let arm_gpu_ms = arm_bin.gpu_ms;
+    let jit = arm_bin.into_jit()?;
+
+    // Hand verification for seed = 5:
+    // p = Pair { first: 5, second: 15 } -> chosen = 20
+    // arr starts [1,2,3,4], add 20 each -> [21,22,23,24] -> arr_sum = 90
+    // apply Add(7) -> total = 97
+    // apply Scale(2, 3) -> total = 97 * 2 + 3 = 197
+    // range_sum (1..=5) = 15
+    // final = 197 + 15 = 212!
+    let expected = 212i64;
+    let vm_val = vm::execute(&prog, "full_pipeline_test", &[5])?;
+    let arm_val = jit.call("full_pipeline_test", &[5])?;
+
+    if vm_val != expected || arm_val != expected {
+        return Err(format!(
+            "Full pipeline mismatch: expected {}, VM={}, ARM64={}\nDisassembly:\n{}",
+            expected,
+            vm_val,
+            arm_val,
+            vm::disassemble(&prog)
+        ));
     }
+
+    println!(
+        "  [PASS] full_pipeline_test(5) = {} (MIR: {:.2}ms GPU | ARM64: {} words, {:.2}ms GPU)",
+        arm_val,
+        prog.timings.total_gpu_ms,
+        jit.code_bytes() / 4,
+        arm_gpu_ms
+    );
     Ok(())
 }

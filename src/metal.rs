@@ -129,11 +129,21 @@ impl CommandBatch {
 }
 
 impl MetalContext {
-    pub fn new(shader_sources: &[(&str, &str)], kernel_names: &[&str]) -> Result<Self, String> {
+    pub fn empty() -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| "No Apple Metal GPU device available".to_string())?;
         let queue = device.newCommandQueue().ok_or_else(|| "Failed to create Metal command queue".to_string())?;
+        Ok(Self { device, queue, pipelines: HashMap::new() })
+    }
 
-        // Concatenate shaders into one unified library so helpers and structs stay consistent.
+    /// Compile a self-contained MSL library and add its compute pipelines to this context.
+    pub fn add_library(
+        &mut self,
+        lib_label: &str,
+        shader_sources: &[(&str, &str)],
+        kernel_names: &[&str],
+    ) -> Result<(), String> {
+        let verbose = std::env::var_os("ERIS_VERBOSE_METAL").is_some();
+        let t_lib = std::time::Instant::now();
         let mut combined = String::new();
         for (name, src) in shader_sources {
             combined.push_str(&format!("\n// ===== {} =====\n", name));
@@ -142,37 +152,66 @@ impl MetalContext {
         }
 
         let ns_src = NSString::from_str(&combined);
-        let lib = device
+        let lib = self
+            .device
             .newLibraryWithSource_options_error(&ns_src, None)
-            .map_err(|e| format!("Metal shader compilation failed:\n{}", e.localizedDescription()))?;
+            .map_err(|e| format!("Metal shader compilation failed ({}):\n{}", lib_label, e.localizedDescription()))?;
+        if verbose {
+            eprintln!("[metal] library '{}' compiled in {:.1} ms", lib_label, t_lib.elapsed().as_secs_f64() * 1000.0);
+        }
 
-        let mut pipelines = HashMap::with_capacity(kernel_names.len());
         let mut errors = Vec::new();
+        let mut ok_count = 0usize;
         for &kname in kernel_names {
+            let t_k = std::time::Instant::now();
+            if verbose {
+                eprint!("[metal]   pipeline '{}' ... ", kname);
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            }
             let ns_name = NSString::from_str(kname);
             let Some(func) = lib.newFunctionWithName(&ns_name) else {
-                errors.push(format!("  {}: not found in library", kname));
+                if verbose {
+                    eprintln!("NOT FOUND");
+                }
+                errors.push(format!("  {}: not found in library '{}'", kname, lib_label));
                 continue;
             };
-            match device.newComputePipelineStateWithFunction_error(&func) {
+            match self.device.newComputePipelineStateWithFunction_error(&func) {
                 Ok(pso) => {
-                    pipelines.insert(kname.to_string(), pso);
+                    if verbose {
+                        eprintln!("ok ({:.1} ms)", t_k.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    self.pipelines.insert(kname.to_string(), pso);
+                    ok_count += 1;
                 }
                 Err(e) => {
+                    if verbose {
+                        eprintln!(
+                            "FAIL ({:.1} ms): {}",
+                            t_k.elapsed().as_secs_f64() * 1000.0,
+                            e.localizedDescription()
+                        );
+                    }
                     errors.push(format!("  {}: {}", kname, e.localizedDescription()));
                 }
             }
         }
         if !errors.is_empty() {
             return Err(format!(
-                "Failed to build {} Metal pipeline(s) (succeeded: {}):\n{}",
+                "Failed to build {} Metal pipeline(s) in '{}' (succeeded: {}):\n{}",
                 errors.len(),
-                pipelines.len(),
+                lib_label,
+                ok_count,
                 errors.join("\n")
             ));
         }
+        Ok(())
+    }
 
-        Ok(Self { device, queue, pipelines })
+    pub fn new(shader_sources: &[(&str, &str)], kernel_names: &[&str]) -> Result<Self, String> {
+        let mut ctx = Self::empty()?;
+        ctx.add_library("default", shader_sources, kernel_names)?;
+        Ok(ctx)
     }
 
     pub fn device_name(&self) -> String {

@@ -4606,21 +4606,32 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                 fe_patch_imm(st, arr.aux2, int(total_bytes));
 
                 if (elem_ty.kind == FE_TY_U8) {
-                    uchar r_i = fe_alloc_temp(st);
-                    uchar r_n = fe_alloc_temp(st);
-                    uchar r_c = fe_alloc_temp(st);
-                    uchar r_a = fe_alloc_temp(st);
-                    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_i), 0u, 0u, 0));
-                    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_n), 0u, 0u, int(arr_len)));
-                    uint lpc = st.pc;
-                    fe_emit(st, encode_insn(OP_LT, uint(r_c), uint(r_i), uint(r_n), 0));
-                    uint exit_pc = st.pc;
-                    fe_emit(st, encode_insn(OP_JZ, uint(r_c), 0u, 0u, 0));
-                    fe_emit(st, encode_insn(OP_ADD, uint(r_a), uint(arr.a), uint(r_i), 0));
-                    fe_emit(st, encode_insn(OP_STORE8, uint(r_a), uint(init_v.reg), 0u, 0));
-                    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_i), uint(r_i), 0u, 1));
-                    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(lpc) - int(st.pc)));
-                    fe_patch_jmp(st, exit_pc, st.pc);
+                    // Broadcast byte `b` to 8 bytes `b * 0x0101_0101_0101_0101` and fill 8 bytes/iter!
+                    uint qwords = (arr_len + 7u) >> 3;
+                    uchar r_w = fe_alloc_temp(st);
+                    uchar r_mul = fe_alloc_temp(st);
+                    fe_emit(st, encode_insn(OP_AND_MASK, uint(r_w), uint(init_v.reg), 0u, 8));
+                    fe_emit_const_i64(st, r_mul, 0x01010101u, 0x01010101u);
+                    fe_emit(st, encode_insn(OP_MUL, uint(r_w), uint(r_w), uint(r_mul), 0));
+                    if (qwords <= 8u) {
+                        for (uint qi = 0u; qi < qwords; qi++) {
+                            fe_emit(st, encode_insn(OP_STORE64, uint(arr.a), uint(r_w), 0u, int(qi * 8u)));
+                        }
+                    } else {
+                        uchar r_i = fe_alloc_temp(st);
+                        uchar r_n = fe_alloc_temp(st);
+                        uchar r_c = fe_alloc_temp(st);
+                        fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_i), 0u, 0u, 0));
+                        fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_n), 0u, 0u, int(qwords)));
+                        uint lpc = st.pc;
+                        fe_emit(st, encode_insn(OP_LT, uint(r_c), uint(r_i), uint(r_n), 0));
+                        uint exit_pc = st.pc;
+                        fe_emit(st, encode_insn(OP_JZ, uint(r_c), 0u, 0u, 0));
+                        fe_emit(st, encode_insn(OP_STORE_IDX64, uint(arr.a), uint(r_i), uint(r_w), 0));
+                        fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_i), uint(r_i), 0u, 1));
+                        fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(lpc) - int(st.pc)));
+                        fe_patch_jmp(st, exit_pc, st.pc);
+                    }
                 } else if (!fe_ty_is_aggregate(elem_ty) && arr_len <= 8u) {
                     for (uint i = 0u; i < arr_len; i++) {
                         fe_emit(st, encode_insn(OP_STORE64, uint(arr.a), uint(init_v.reg), 0u, int(i * 8u)));
@@ -5966,10 +5977,18 @@ kernel void fe_compile_functions(
         fe_set_err(st, ERR_SYNTAX, hdr.start_tok);
     }
 
-    // Mini forward pre-scan of function body to discover address-taken scalar locals (`&x` / `&mut x`).
+    // Mini forward pre-scan of function body to discover address-taken scalar locals (`&x` / `&mut x`),
+    // skipping binary bitwise-AND (`expr & y`) where the previous token ends an expression.
     if (st.error_code == ERR_NONE) {
         for (uint q = hdr.body_tok + 1u; q + 1u < hdr.end_tok; q++) {
             if (tokens[q].kind == TOK_AMP) {
+                uint pk = tokens[q - 1u].kind;
+                bool after_expr = (pk == TOK_IDENT || pk == TOK_INT || pk == TOK_INT_U64 ||
+                                   pk == TOK_INT_U32 || pk == TOK_INT_U8 || pk == TOK_INT_I32 ||
+                                   pk == TOK_FLOAT || pk == TOK_CHAR || pk == TOK_STRING ||
+                                   pk == TOK_KW_TRUE || pk == TOK_KW_FALSE || pk == TOK_KW_SELF_VAL ||
+                                   pk == TOK_RPAREN || pk == TOK_RBRACKET);
+                if (after_expr) continue;
                 uint r = q + 1u;
                 if (r < hdr.end_tok && tokens[r].kind == TOK_KW_MUT) r++;
                 if (r < hdr.end_tok && (tokens[r].kind == TOK_IDENT || fe_is_self_val(tokens[r]))) {

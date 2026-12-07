@@ -180,6 +180,15 @@ constant uint OP_U64_TO_F64  = 64;
 constant uint OP_F64_TO_I64  = 65;
 constant uint OP_F64_TO_U64  = 66;
 
+// Fast-path immediate shift/mask/rotate & byte-indexed load/store opcodes (Milestone 8)
+constant uint OP_SHL_IMM     = 67;
+constant uint OP_SHR_IMM     = 68;
+constant uint OP_LSHR_IMM    = 69;
+constant uint OP_AND_MASK    = 70;
+constant uint OP_ROR_IMM     = 71;
+constant uint OP_LOAD_IDX8   = 72;
+constant uint OP_STORE_IDX8  = 73;
+
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;
 constant uint CMP_COND_NE       = 1;

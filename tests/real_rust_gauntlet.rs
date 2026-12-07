@@ -197,12 +197,29 @@ void shim_fe_pack(
 void shim_opt_run(
     const ulong* in_code, uint total_in,
     const OptFnMeta* fn_metas, uint num_fns,
-    ulong* out_code, uint* out_lens, uint* out_max_regs, uint* out_pcs,
+    ulong* out_code, uint out_cap, uint* out_lens, uint* out_max_regs, uint* out_pcs,
     uint* out_total_len
 ) {
-    std::vector<ulong> scratch(total_in > 0 ? total_in : 1, 0UL);
+    (void)total_in;
+    std::vector<uint> exp_lens(num_fns > 0 ? num_fns : 1, 0u);
+    std::vector<uint> exp_caps(num_fns > 0 ? num_fns : 1, 0u);
     for (uint fid = 0; fid < num_fns; fid++) {
-        opt_optimize_functions(in_code, fn_metas, scratch.data(), out_lens, out_max_regs, num_fns, fid);
+        opt_measure_inline(in_code, fn_metas, exp_lens.data(), exp_caps.data(), num_fns, fid);
+    }
+    std::vector<uint> exp_pcs(num_fns > 0 ? num_fns : 1, 0u);
+    uint exp_acc = 0u;
+    for (uint fid = 0; fid < num_fns; fid++) {
+        exp_pcs[fid] = exp_acc;
+        exp_acc += exp_caps[fid];
+    }
+    std::vector<ulong> exp_code(exp_acc > 0 ? exp_acc : 1, 0UL);
+    std::vector<OptFnMeta> exp_metas(num_fns > 0 ? num_fns : 1);
+    for (uint fid = 0; fid < num_fns; fid++) {
+        opt_expand_inline(in_code, fn_metas, exp_lens.data(), exp_pcs.data(), exp_code.data(), exp_metas.data(), num_fns, fid);
+    }
+    std::vector<ulong> scratch(exp_acc > 0 ? exp_acc : 1, 0UL);
+    for (uint fid = 0; fid < num_fns; fid++) {
+        opt_optimize_functions(exp_code.data(), exp_metas.data(), scratch.data(), out_lens, out_max_regs, num_fns, fid);
     }
     uint acc = 0u;
     for (uint fid = 0; fid < num_fns; fid++) {
@@ -210,8 +227,10 @@ void shim_opt_run(
         acc += out_lens[fid];
     }
     *out_total_len = acc;
-    for (uint fid = 0; fid < num_fns; fid++) {
-        opt_pack_and_patch_calls(scratch.data(), fn_metas, out_lens, out_pcs, out_code, num_fns, fid);
+    if (acc <= out_cap) {
+        for (uint fid = 0; fid < num_fns; fid++) {
+            opt_pack_and_patch_calls(scratch.data(), exp_metas.data(), out_lens, out_pcs, out_code, num_fns, fid);
+        }
     }
 }
 
@@ -320,7 +339,7 @@ type FnStageBC = unsafe extern "C" fn(
 );
 type FnPack = unsafe extern "C" fn(*const u32, *const u32, *const u64, *mut u64, u32, u32);
 type FnOptRun =
-    unsafe extern "C" fn(*const u64, u32, *const OptFnMeta, u32, *mut u64, *mut u32, *mut u32, *mut u32, *mut u32);
+    unsafe extern "C" fn(*const u64, u32, *const OptFnMeta, u32, *mut u64, u32, *mut u32, *mut u32, *mut u32, *mut u32);
 type FnArm64Measure = unsafe extern "C" fn(*const u64, *const Arm64FnMeta, *mut u32, u32, u32);
 type FnArm64Emit = unsafe extern "C" fn(*const u64, *const Arm64FnMeta, *const u32, *mut u32, u32, u32, u32);
 
@@ -910,7 +929,8 @@ fn verify_example_against_rustc(rel_path: &str, bin_name: &str) {
                 OptFnMeta { old_pc: f.pc, old_len: f.code_len, param_count: f.param_count, old_max_regs: f.max_regs }
             })
             .collect();
-        let mut sh_code = vec![0u64; raw_prog.code.len().max(1)];
+        let sh_cap = (prog.code.len().max(raw_prog.code.len()) + 256).max(1);
+        let mut sh_code = vec![0u64; sh_cap];
         let mut sh_lens = vec![0u32; num_fns.max(1)];
         let mut sh_max_regs = vec![0u32; num_fns.max(1)];
         let mut sh_pcs = vec![0u32; num_fns.max(1)];
@@ -922,6 +942,7 @@ fn verify_example_against_rustc(rel_path: &str, bin_name: &str) {
                 metas.as_ptr(),
                 num_fns as u32,
                 sh_code.as_mut_ptr(),
+                sh_cap as u32,
                 sh_lens.as_mut_ptr(),
                 sh_max_regs.as_mut_ptr(),
                 sh_pcs.as_mut_ptr(),

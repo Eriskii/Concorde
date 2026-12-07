@@ -453,6 +453,45 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 bytes.copy_from_slice(&val.to_le_bytes());
                 pc += 1;
             }
+            OP_SHL_IMM => {
+                regs[fp + a] = regs[fp + b].wrapping_shl((imm as u32) & 63);
+                pc += 1;
+            }
+            OP_SHR_IMM => {
+                regs[fp + a] = regs[fp + b].wrapping_shr((imm as u32) & 63);
+                pc += 1;
+            }
+            OP_LSHR_IMM => {
+                regs[fp + a] = ((regs[fp + b] as u64).wrapping_shr((imm as u32) & 63)) as i64;
+                pc += 1;
+            }
+            OP_AND_MASK => {
+                let k = (imm as u32).clamp(1, 63);
+                let mask = (1u64 << k) - 1;
+                regs[fp + a] = ((regs[fp + b] as u64) & mask) as i64;
+                pc += 1;
+            }
+            OP_ROR_IMM => {
+                if c != 0 {
+                    regs[fp + a] = ((regs[fp + b] as u32).rotate_right((imm as u32) & 31)) as u64 as i64;
+                } else {
+                    regs[fp + a] = ((regs[fp + b] as u64).rotate_right((imm as u32) & 63)) as i64;
+                }
+                pc += 1;
+            }
+            OP_LOAD_IDX8 => {
+                let addr = regs[fp + b].wrapping_add(regs[fp + c]);
+                let bytes = resolve_read_slice(&stack, rodata, &heap, addr, 1, pc)?;
+                regs[fp + a] = bytes[0] as i64;
+                pc += 1;
+            }
+            OP_STORE_IDX8 => {
+                let addr = regs[fp + a].wrapping_add(regs[fp + b]);
+                let val = if imm != 0 { 0u8 } else { regs[fp + c] as u8 };
+                let bytes = resolve_write_slice(&mut stack, &mut heap, addr, 1, pc)?;
+                bytes[0] = val;
+                pc += 1;
+            }
             OP_EXTERN_CALL => {
                 let ret = match imm {
                     BUILTIN_PRINT_I64 => {

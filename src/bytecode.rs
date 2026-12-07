@@ -210,6 +210,15 @@ pub const OP_U64_TO_F64: u8 = 64; // r[a] = ((r[b] as u64) as f64).to_bits()
 pub const OP_F64_TO_I64: u8 = 65; // r[a] = f64(r[b]) as i64 (truncating toward 0)
 pub const OP_F64_TO_U64: u8 = 66; // r[a] = (f64(r[b]) as u64) as i64
 
+// Fast-path immediate shift/mask/rotate & byte-indexed load/store opcodes (Milestone 8)
+pub const OP_SHL_IMM: u8 = 67; // r[a] = r[b] << (imm32 & 63)
+pub const OP_SHR_IMM: u8 = 68; // r[a] = (r[b] as i64) >> (imm32 & 63)
+pub const OP_LSHR_IMM: u8 = 69; // r[a] = ((r[b] as u64) >> (imm32 & 63)) as i64
+pub const OP_AND_MASK: u8 = 70; // r[a] = r[b] & ((1u64 << imm32) - 1) for imm32 in 1..=63
+pub const OP_ROR_IMM: u8 = 71; // c==0: 64-bit ror(r[b], imm&63); c==1: 32-bit ror(r[b] as u32, imm&31) as u64
+pub const OP_LOAD_IDX8: u8 = 72; // r[a] = zero_extend(*(u8*)(r[b] + r[c]))
+pub const OP_STORE_IDX8: u8 = 73; // *(u8*)(r[a] + r[b]) = if imm32 != 0 { 0 } else { r[c] as u8 }
+
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
 pub const CMP_COND_NE: u8 = 1; // !=  (^1 -> EQ)
@@ -419,6 +428,13 @@ pub fn op_name(op: u8) -> &'static str {
         OP_U64_TO_F64 => "U64_TO_F64",
         OP_F64_TO_I64 => "F64_TO_I64",
         OP_F64_TO_U64 => "F64_TO_U64",
+        OP_SHL_IMM => "SHL_IMM",
+        OP_SHR_IMM => "SHR_IMM",
+        OP_LSHR_IMM => "LSHR_IMM",
+        OP_AND_MASK => "AND_MASK",
+        OP_ROR_IMM => "ROR_IMM",
+        OP_LOAD_IDX8 => "LOAD_IDX8",
+        OP_STORE_IDX8 => "STORE_IDX8",
         _ => "UNKNOWN_OP",
     }
 }

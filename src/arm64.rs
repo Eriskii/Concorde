@@ -55,6 +55,9 @@ pub const fn rodata_word(total_arm64_words: u32) -> u32 {
 pub const A64_FN_LEAF_FAST: u32 = 0x8000_0000;
 pub const A64_FN_NO_ALLOCA: u32 = 0x4000_0000;
 pub const A64_FN_SHRINK_WRAP: u32 = 0x2000_0000;
+pub const A64_FN_LEAF_20: u32 = 0x1000_0000;
+pub const A64_FN_SCRATCH4: u32 = 0x0800_0000;
+pub const A64_FN_CALLEE_HW_SHIFT: u32 = 23;
 pub const A64_SHORT_FN_MAX: u32 = 16_384;
 
 /// Per-function GPU metadata uploaded to `arm64_measure_insns` and `arm64_emit_code` (16 bytes).
@@ -277,6 +280,55 @@ pub mod enc {
     #[inline]
     pub const fn lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
         0x9AC0_2400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn lsl_imm(rd: u32, rn: u32, k: u32) -> u32 {
+        let s = k & 63;
+        let immr = (64 - s) & 63;
+        let imms = 63 - s;
+        0xD340_0000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn asr_imm(rd: u32, rn: u32, k: u32) -> u32 {
+        let s = k & 63;
+        0x9340_0000 | (s << 16) | (63 << 10) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn lsr_imm(rd: u32, rn: u32, k: u32) -> u32 {
+        let s = k & 63;
+        0xD340_0000 | (s << 16) | (63 << 10) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn and_mask_imm(rd: u32, rn: u32, k: u32) -> u32 {
+        // N=1, immr=0, imms=k-1 encodes low k-bit mask `(1u64 << k) - 1` for k in 1..=63.
+        let imms = (k.saturating_sub(1)) & 63;
+        0x9240_0000 | (imms << 10) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn ror64_imm(rd: u32, rn: u32, k: u32) -> u32 {
+        let s = k & 63;
+        0x93C0_0000 | ((rn & 31) << 16) | (s << 10) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn ror32_imm(rd: u32, rn: u32, k: u32) -> u32 {
+        let s = k & 31;
+        0x1380_0000 | ((rn & 31) << 16) | (s << 10) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
+    pub const fn ldrb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+        0x3860_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+    }
+
+    #[inline]
+    pub const fn strb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+        0x3820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
     }
 
     #[inline]
@@ -664,6 +716,154 @@ impl Arm64Backend {
     }
 }
 
+/// Exact iterative backward dataflow liveness over a function's MIR to find `max(r + 1)` over all
+/// virtual registers live across any `OP_CALL` or `OP_EXTERN_CALL`. Returns `None` if convergence
+/// cap is exceeded (caller falls back to conservative callee-saved allocation).
+fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
+    #[inline]
+    fn set_r(bs: &mut [u64; 4], r: u8) {
+        bs[(r >> 6) as usize] |= 1u64 << (r & 63);
+    }
+    #[inline]
+    fn clr_r(bs: &mut [u64; 4], r: u8) {
+        bs[(r >> 6) as usize] &= !(1u64 << (r & 63));
+    }
+
+    let len = insns.len();
+    if len == 0 {
+        return Some(0);
+    }
+    let mut live_in = vec![[0u64; 4]; len];
+    let mut live_out = vec![[0u64; 4]; len];
+    let max_iters = len.saturating_add(16).min(128);
+    let mut converged = false;
+
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for i in (0..len).rev() {
+            let w = insns[i];
+            let (op, a, b, c, imm) = decode_insn(w);
+            let mut out = [0u64; 4];
+            if i + 1 < len && !matches!(op, OP_JMP | OP_RET | OP_RET_VOID | OP_TRAP) {
+                for k in 0..4 {
+                    out[k] |= live_in[i + 1][k];
+                }
+            }
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                let t = (i as i32) + imm;
+                if t >= 0 && (t as usize) < len {
+                    for k in 0..4 {
+                        out[k] |= live_in[t as usize][k];
+                    }
+                }
+            }
+
+            let mut in_s = out;
+            // Clear unconditionally defined register (OP_LOAD_HI32 is a read-modify-write, NOT a full def).
+            if !matches!(
+                op,
+                OP_NOP
+                    | OP_LOAD_HI32
+                    | OP_JMP
+                    | OP_JZ
+                    | OP_JNZ
+                    | OP_RET
+                    | OP_RET_VOID
+                    | OP_STORE64
+                    | OP_STORE_IDX64
+                    | OP_STORE8
+                    | OP_BOUNDS_CHK
+                    | OP_CMP_JZ
+                    | OP_TRAP
+                    | OP_STORE_IDX8
+            ) {
+                clr_r(&mut in_s, a);
+            }
+            // Add used registers.
+            match op {
+                OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => {}
+                OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => set_r(&mut in_s, a),
+                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
+                | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM
+                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => set_r(&mut in_s, b),
+                OP_STORE64 | OP_STORE8 => {
+                    set_r(&mut in_s, a);
+                    set_r(&mut in_s, b);
+                }
+                OP_BOUNDS_CHK => {
+                    set_r(&mut in_s, a);
+                    if c == 0 {
+                        set_r(&mut in_s, b);
+                    }
+                }
+                OP_CMP_JZ => {
+                    set_r(&mut in_s, a);
+                    if (c & CMP_FLAG_IMM8) == 0 {
+                        set_r(&mut in_s, b);
+                    }
+                }
+                OP_STORE_IDX64 => {
+                    set_r(&mut in_s, a);
+                    set_r(&mut in_s, b);
+                    set_r(&mut in_s, c);
+                }
+                OP_STORE_IDX8 => {
+                    set_r(&mut in_s, a);
+                    set_r(&mut in_s, b);
+                    if imm == 0 {
+                        set_r(&mut in_s, c);
+                    }
+                }
+                OP_CALL | OP_EXTERN_CALL => {
+                    for k in 0..(c as usize) {
+                        if (b as usize) + k < 256 {
+                            set_r(&mut in_s, ((b as usize) + k) as u8);
+                        }
+                    }
+                }
+                _ => {
+                    set_r(&mut in_s, b);
+                    set_r(&mut in_s, c);
+                }
+            }
+
+            if out != live_out[i] || in_s != live_in[i] {
+                live_out[i] = out;
+                live_in[i] = in_s;
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return None;
+    }
+
+    let mut cross = [0u64; 4];
+    for i in 0..len {
+        let (op, a, _, _, _) = decode_insn(insns[i]);
+        if op == OP_CALL || op == OP_EXTERN_CALL {
+            let mut after = live_out[i];
+            clr_r(&mut after, a); // `a` is written AFTER the call returns
+            for k in 0..4 {
+                cross[k] |= after[k];
+            }
+        }
+    }
+    let mut highest_plus1 = 0u32;
+    for word_i in (0..4).rev() {
+        let bits = cross[word_i];
+        if bits != 0 {
+            highest_plus1 = (word_i as u32) * 64 + (64 - bits.leading_zeros());
+            break;
+        }
+    }
+    Some(highest_plus1)
+}
+
 pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String> {
     if prog.functions.is_empty() {
         return Err("CompiledProgram has no function metadata (use compile(), not compile_fast_bench())".to_string());
@@ -707,8 +907,14 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                 }
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
                 | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64
-                | OP_F64_TO_I64 | OP_F64_TO_U64 => {
+                | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                }
+                OP_STORE_IDX8 => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
+                    if _imm == 0 {
+                        max_used_plus1 = max_used_plus1.max(c_u + 1);
+                    }
                 }
                 OP_BOUNDS_CHK => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
@@ -738,6 +944,15 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
         let mut flags = 0u32;
         if !has_call && !has_alloca && eff_regs <= 12 && f.param_count <= 8 {
             flags |= A64_FN_LEAF_FAST;
+        } else if !has_call && f.param_count <= 8 {
+            flags |= A64_FN_LEAF_20;
+        } else if has_call && f.param_count <= 8 && (end - start) <= 4096 {
+            if let Some(highest_cross) = compute_max_live_across_call(&prog.code[start..end]) {
+                if highest_cross <= 8 {
+                    let callee_hw = highest_cross.max(f.param_count.saturating_sub(4)).min(eff_regs);
+                    flags |= A64_FN_SCRATCH4 | (callee_hw << A64_FN_CALLEE_HW_SHIFT);
+                }
+            }
         }
         if !has_alloca {
             flags |= A64_FN_NO_ALLOCA;
@@ -1227,7 +1442,10 @@ impl Drop for Arm64Jit {
 // --- 1:1 CPU Reference Mirror of `src/shaders/arm64.metal` ---
 mod cpu_ref {
     use super::enc::*;
-    use super::{A64_FN_LEAF_FAST, A64_FN_NO_ALLOCA, A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta};
+    use super::{
+        A64_FN_CALLEE_HW_SHIFT, A64_FN_LEAF_20, A64_FN_LEAF_FAST, A64_FN_NO_ALLOCA, A64_FN_SCRATCH4,
+        A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta,
+    };
     use super::{RT_NUM_BUILTINS, RT_STUB_WORDS, rodata_word, rt_table_word};
     use crate::bytecode::*;
 
@@ -1402,24 +1620,64 @@ mod cpu_ref {
     }
 
     #[inline]
+    fn is_leaf_20(f: Arm64FnMeta) -> bool {
+        !is_leaf_fast(f) && ((f.max_regs & A64_FN_LEAF_20) != 0)
+    }
+
+    #[inline]
+    fn is_scratch4(f: Arm64FnMeta) -> bool {
+        !is_leaf_fast(f) && !is_leaf_20(f) && ((f.max_regs & A64_FN_SCRATCH4) != 0)
+    }
+
+    #[inline]
     fn fn_eff_regs(f: Arm64FnMeta) -> u32 {
         (f.max_regs & 0xFFFF).max(f.param_count).clamp(1, 256)
     }
 
     #[inline]
+    fn fn_callee_hw(f: Arm64FnMeta) -> u32 {
+        if is_leaf_fast(f) {
+            return 0;
+        }
+        let regs = fn_eff_regs(f);
+        if is_leaf_20(f) {
+            return regs.saturating_sub(12).min(8);
+        }
+        if is_scratch4(f) {
+            let c = ((f.max_regs >> A64_FN_CALLEE_HW_SHIFT) & 0xF).min(8);
+            return c.min(regs);
+        }
+        regs.min(8)
+    }
+
+    #[inline]
+    fn fn_spill_base(f: Arm64FnMeta) -> u32 {
+        if is_leaf_fast(f) {
+            12
+        } else if is_leaf_20(f) {
+            20
+        } else if is_scratch4(f) {
+            fn_callee_hw(f) + 4
+        } else {
+            8
+        }
+    }
+
+    #[inline]
     fn fn_hw_pairs(f: Arm64FnMeta) -> u32 {
-        (fn_eff_regs(f).min(8) + 1) >> 1
+        (fn_callee_hw(f) + 1) >> 1
     }
 
     #[inline]
     fn fn_needs_x19(f: Arm64FnMeta) -> bool {
-        fn_eff_regs(f) > 8
+        fn_eff_regs(f) > fn_spill_base(f)
     }
 
     #[inline]
     fn fn_spill_bytes(f: Arm64FnMeta) -> u32 {
         let regs = fn_eff_regs(f);
-        if regs <= 8 { 0 } else { ((regs - 8) * 8 + 15) & !15 }
+        let sb = fn_spill_base(f);
+        if regs <= sb { 0 } else { ((regs - sb) * 8 + 15) & !15 }
     }
 
     #[inline]
@@ -1434,13 +1692,24 @@ mod cpu_ref {
 
     #[inline]
     fn is_hw(f: Arm64FnMeta, r: u32) -> bool {
-        if is_leaf_fast(f) { r < 12 } else { r < 8 }
+        r < fn_spill_base(f)
     }
 
     #[inline]
     fn hw_reg(f: Arm64FnMeta, r: u32) -> u32 {
         if is_leaf_fast(f) {
-            if r < 8 { r } else { r + 4 } // r0..r7 -> x0..x7, r8..r11 -> x12..x15
+            if r < 8 { r } else { r + 4 }
+        } else if is_leaf_20(f) {
+            if r < 8 {
+                r
+            } else if r < 12 {
+                r + 4
+            } else {
+                20 + (r - 12)
+            }
+        } else if is_scratch4(f) {
+            let c = fn_callee_hw(f);
+            if r < c { 20 + r } else { 12 + (r - c) }
         } else {
             20 + r
         }
@@ -1466,7 +1735,7 @@ mod cpu_ref {
         if is_hw(f, r) {
             return hw_reg(f, r);
         }
-        out[*pos] = ldr_uoff(tmp, 19, r - 8);
+        out[*pos] = ldr_uoff(tmp, 19, r - fn_spill_base(f));
         *pos += 1;
         tmp
     }
@@ -1474,7 +1743,7 @@ mod cpu_ref {
     #[inline]
     fn emit_store_vr(out: &mut [u32], pos: &mut usize, f: Arm64FnMeta, r: u32, val_reg: u32) {
         if !is_hw(f, r) {
-            out[*pos] = str_uoff(val_reg, 19, r - 8);
+            out[*pos] = str_uoff(val_reg, 19, r - fn_spill_base(f));
             *pos += 1;
         }
     }
@@ -1514,12 +1783,13 @@ mod cpu_ref {
         if is_leaf_fast(f) {
             return 0;
         }
+        let leaf20 = is_leaf_20(f);
         let needs_x19 = fn_needs_x19(f);
         let fixed_sp = fn_fixed_sp(f);
         let hw_pairs = fn_hw_pairs(f);
         let spill_bytes = fn_spill_bytes(f);
-        let reg_args = f.param_count.min(8);
-        let stack_args = f.param_count.saturating_sub(8);
+        let reg_args = if leaf20 { 0 } else { f.param_count.min(8) };
+        let stack_args = if leaf20 { 0 } else { f.param_count.saturating_sub(8) };
         let mut words = (if fixed_sp { 1 } else { 2 }) + hw_pairs + reg_args + stack_args * 2;
         if needs_x19 {
             words += 2 + count_adjust_sp(spill_bytes);
@@ -1532,6 +1802,7 @@ mod cpu_ref {
         if is_leaf_fast(f) {
             return pos;
         }
+        let leaf20 = is_leaf_20(f);
         let needs_x19 = fn_needs_x19(f);
         let fixed_sp = fn_fixed_sp(f);
         let hw_pairs = fn_hw_pairs(f);
@@ -1559,18 +1830,20 @@ mod cpu_ref {
             out[pos] = mov_sp(19, 31);
             pos += 1;
         }
-        let reg_args = f.param_count.min(8);
-        for i in 0..reg_args {
-            out[pos] = mov_reg(20 + i, i);
-            pos += 1;
-        }
-        if f.param_count > 8 {
-            let stack_args = f.param_count - 8;
-            for j in 0..stack_args {
-                out[pos] = ldr_uoff(9, 29, save_slots + j);
+        if !leaf20 {
+            let reg_args = f.param_count.min(8);
+            for i in 0..reg_args {
+                out[pos] = mov_reg(hw_reg(f, i), i);
                 pos += 1;
-                out[pos] = str_uoff(9, 19, j);
-                pos += 1;
+            }
+            if f.param_count > 8 {
+                let stack_args = f.param_count - 8;
+                for j in 0..stack_args {
+                    out[pos] = ldr_uoff(9, 29, save_slots + j);
+                    pos += 1;
+                    out[pos] = str_uoff(9, 19, j);
+                    pos += 1;
+                }
             }
         }
         pos
@@ -1584,7 +1857,8 @@ mod cpu_ref {
         let hw_pairs = fn_hw_pairs(f);
         let x19_w = u32::from(fn_needs_x19(f));
         let sp_w = u32::from(!fn_fixed_sp(f));
-        3 + sp_w + hw_pairs + x19_w
+        let ret_w = if op == OP_RET && is_hw(f, a) && hw_reg(f, a) == 0 { 0 } else { 1 };
+        2 + ret_w + sp_w + hw_pairs + x19_w
     }
 
     #[inline]
@@ -1610,9 +1884,21 @@ mod cpu_ref {
         let save_slots = fn_save_slots(f);
         let frame_base = if fixed_sp { 31 } else { 29 };
 
-        out[pos] =
-            if op == OP_RET { if a < 8 { mov_reg(0, 20 + a) } else { ldr_uoff(0, 19, a - 8) } } else { movz(0, 0, 0) };
-        pos += 1;
+        if op == OP_RET {
+            if is_hw(f, a) {
+                let ra = hw_reg(f, a);
+                if ra != 0 {
+                    out[pos] = mov_reg(0, ra);
+                    pos += 1;
+                }
+            } else {
+                out[pos] = ldr_uoff(0, 19, a - fn_spill_base(f));
+                pos += 1;
+            }
+        } else {
+            out[pos] = movz(0, 0, 0);
+            pos += 1;
+        }
         if !fixed_sp {
             out[pos] = mov_sp(31, 29);
             pos += 1;
@@ -1684,7 +1970,9 @@ mod cpu_ref {
             OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
             | OP_LSHR => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
             OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
-            OP_NEG | OP_BIT_NOT => count_load_vr(f, b) + 1 + count_store_vr(f, a),
+            OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                count_load_vr(f, b) + 1 + count_store_vr(f, a)
+            }
             OP_NOT | OP_BOOL_NORM | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                 count_load_vr(f, b) + 2 + count_store_vr(f, a)
             }
@@ -1714,7 +2002,11 @@ mod cpu_ref {
                 let stack_args = c.saturating_sub(8);
                 let stack_bytes = if stack_args > 0 { (stack_args * 8 + 15) & !15 } else { 0 };
                 let sp_adj = if stack_args > 0 { count_adjust_sp(stack_bytes) } else { 0 };
-                sp_adj * 2 + stack_args * 2 + reg_args + 2
+                let mut stack_w = 0u32;
+                for j in 0..stack_args {
+                    stack_w += if is_hw(f, b + 8 + j) { 1 } else { 2 };
+                }
+                sp_adj * 2 + stack_w + reg_args + 2
             }
             OP_RET | OP_RET_VOID => count_epilogue(f, op, a),
             OP_ALLOCA => 6 + count_adjust_sp(alloca_aligned(imm)),
@@ -1734,8 +2026,11 @@ mod cpu_ref {
                     count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + count_load_vr(f, b) + 1
                 }
             }
-            OP_LOAD_IDX64 => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
+            OP_LOAD_IDX64 | OP_LOAD_IDX8 => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
             OP_STORE_IDX64 => count_load_vr(f, a) + count_load_vr(f, b) + count_load_vr(f, c) + 1,
+            OP_STORE_IDX8 => {
+                count_load_vr(f, a) + count_load_vr(f, b) + if imm != 0 { 0 } else { count_load_vr(f, c) } + 1
+            }
             OP_ADD_IMM => {
                 if a == b && imm == 0 {
                     0
@@ -1839,15 +2134,16 @@ mod cpu_ref {
                     out[pos] = mov_reg(hw_reg(f, a), hw_reg(f, b));
                     pos += 1;
                 } else if is_hw(f, a) {
-                    out[pos] = ldr_uoff(hw_reg(f, a), 19, b - 8);
+                    out[pos] = ldr_uoff(hw_reg(f, a), 19, b - fn_spill_base(f));
                     pos += 1;
                 } else if is_hw(f, b) {
-                    out[pos] = str_uoff(hw_reg(f, b), 19, a - 8);
+                    out[pos] = str_uoff(hw_reg(f, b), 19, a - fn_spill_base(f));
                     pos += 1;
                 } else {
-                    out[pos] = ldr_uoff(9, 19, b - 8);
+                    let sb = fn_spill_base(f);
+                    out[pos] = ldr_uoff(9, 19, b - sb);
                     pos += 1;
-                    out[pos] = str_uoff(9, 19, a - 8);
+                    out[pos] = str_uoff(9, 19, a - sb);
                     pos += 1;
                 }
             }
@@ -2101,18 +2397,25 @@ mod cpu_ref {
                 let reg_args = c.min(8);
                 let stack_args = c.saturating_sub(8);
                 let stack_bytes = if stack_args > 0 { (stack_args * 8 + 15) & !15 } else { 0 };
+                let sb = fn_spill_base(f);
                 if stack_args > 0 {
                     pos = emit_sub_sp(out, pos, stack_bytes, 9);
                     for j in 0..stack_args {
-                        out[pos] = ldr_uoff(9, 19, b + j);
-                        pos += 1;
-                        out[pos] = str_uoff(9, 31, j);
-                        pos += 1;
+                        let vr = b + 8 + j;
+                        if is_hw(f, vr) {
+                            out[pos] = str_uoff(hw_reg(f, vr), 31, j);
+                            pos += 1;
+                        } else {
+                            out[pos] = ldr_uoff(9, 19, vr - sb);
+                            pos += 1;
+                            out[pos] = str_uoff(9, 31, j);
+                            pos += 1;
+                        }
                     }
                 }
                 for i in 0..reg_args {
                     let vr = b + i;
-                    out[pos] = if vr < 8 { mov_reg(i, 20 + vr) } else { ldr_uoff(i, 19, vr - 8) };
+                    out[pos] = if is_hw(f, vr) { mov_reg(i, hw_reg(f, vr)) } else { ldr_uoff(i, 19, vr - sb) };
                     pos += 1;
                 }
                 let target_mir = imm as u32;
@@ -2123,7 +2426,7 @@ mod cpu_ref {
                 if stack_args > 0 {
                     pos = emit_add_sp(out, pos, stack_bytes, 9);
                 }
-                out[pos] = if a < 8 { mov_reg(20 + a, 0) } else { str_uoff(0, 19, a - 8) };
+                out[pos] = if is_hw(f, a) { mov_reg(hw_reg(f, a), 0) } else { str_uoff(0, 19, a - sb) };
                 pos += 1;
             }
             OP_RET | OP_RET_VOID => {
@@ -2134,8 +2437,8 @@ mod cpu_ref {
                 out[pos] = mov_sp(11, 31);
                 pos += 1;
                 pos = emit_sub_sp(out, pos, aligned, 10);
-                if a < 8 {
-                    let ra = 20 + a;
+                if is_hw(f, a) {
+                    let ra = hw_reg(f, a);
                     out[pos] = mov_sp(ra, 31);
                     pos += 1;
                     out[pos] = mov_reg(9, ra);
@@ -2143,7 +2446,7 @@ mod cpu_ref {
                 } else {
                     out[pos] = mov_sp(9, 31);
                     pos += 1;
-                    out[pos] = str_uoff(9, 19, a - 8);
+                    out[pos] = str_uoff(9, 19, a - fn_spill_base(f));
                     pos += 1;
                 }
                 out[pos] = stp_post(31, 31, 9, 2);
@@ -2198,6 +2501,44 @@ mod cpu_ref {
                 out[pos] = str_reg_lsl3(rc, ra, rb);
                 pos += 1;
             }
+            OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = match op {
+                    OP_SHL_IMM => lsl_imm(ra, rb, (imm as u32) & 63),
+                    OP_SHR_IMM => asr_imm(ra, rb, (imm as u32) & 63),
+                    OP_LSHR_IMM => lsr_imm(ra, rb, (imm as u32) & 63),
+                    OP_AND_MASK => {
+                        let k = (imm as u32).clamp(1, 63);
+                        if k == 32 { mov_w(ra, rb) } else { and_mask_imm(ra, rb, k) }
+                    }
+                    OP_ROR_IMM => {
+                        if c != 0 {
+                            ror32_imm(ra, rb, (imm as u32) & 31)
+                        } else {
+                            ror64_imm(ra, rb, (imm as u32) & 63)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_LOAD_IDX8 => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = ldrb_reg(ra, rb, rc);
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_STORE_IDX8 => {
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                let rc = if imm != 0 { 31 } else { emit_load_vr(out, &mut pos, f, c, 11) };
+                out[pos] = strb_reg(rc, ra, rb);
+                pos += 1;
+            }
             OP_ADD_IMM => {
                 if !(a == b && imm == 0) {
                     let rb = emit_load_vr(out, &mut pos, f, b, 9);
@@ -2213,16 +2554,17 @@ mod cpu_ref {
                     pos += 1;
                 } else {
                     let reg_args = c.min(8);
+                    let sb = fn_spill_base(f);
                     for i in 0..reg_args {
                         let vr = b + i;
-                        out[pos] = if vr < 8 { mov_reg(i, 20 + vr) } else { ldr_uoff(i, 19, vr - 8) };
+                        out[pos] = if is_hw(f, vr) { mov_reg(i, hw_reg(f, vr)) } else { ldr_uoff(i, 19, vr - sb) };
                         pos += 1;
                     }
                     let stub_word = rt_table_word(total_arm64_words) + (imm as u32) * RT_STUB_WORDS;
                     let rel = (stub_word as i32) - (pos as i32);
                     out[pos] = bl(rel);
                     pos += 1;
-                    out[pos] = if a < 8 { mov_reg(20 + a, 0) } else { str_uoff(0, 19, a - 8) };
+                    out[pos] = if is_hw(f, a) { mov_reg(hw_reg(f, a), 0) } else { str_uoff(0, 19, a - sb) };
                     pos += 1;
                 }
             }
@@ -3106,5 +3448,139 @@ mod tests {
         let (_, jit_io) = jit.call_with_io("print_u64", &[u64::MAX as i64]).unwrap();
         assert_eq!(vm_io, "18446744073709551615\n");
         assert_eq!(jit_io, "18446744073709551615\n");
+    }
+
+    #[test]
+    fn test_jit_m8_imm_shift_mask_ror_and_idx8() {
+        let prog = make_program(vec![
+            (
+                "imm_bitops",
+                1,
+                8,
+                vec![
+                    encode_insn(OP_SHL_IMM, 1, 0, 0, 7),
+                    encode_insn(OP_SHR_IMM, 2, 0, 0, 5),
+                    encode_insn(OP_LSHR_IMM, 3, 0, 0, 5),
+                    encode_insn(OP_AND_MASK, 4, 0, 0, 8),
+                    encode_insn(OP_AND_MASK, 5, 0, 0, 31),
+                    encode_insn(OP_AND_MASK, 6, 0, 0, 32),
+                    encode_insn(OP_ROR_IMM, 7, 0, 0, 13), // 64-bit ror
+                    encode_insn(OP_ROR_IMM, 0, 0, 1, 11), // 32-bit ror (zero-extended)
+                    encode_insn(OP_BIT_XOR, 0, 0, 1, 0),
+                    encode_insn(OP_BIT_XOR, 0, 0, 2, 0),
+                    encode_insn(OP_BIT_XOR, 0, 0, 3, 0),
+                    encode_insn(OP_BIT_XOR, 0, 0, 4, 0),
+                    encode_insn(OP_BIT_XOR, 0, 0, 5, 0),
+                    encode_insn(OP_BIT_XOR, 0, 0, 6, 0),
+                    encode_insn(OP_BIT_XOR, 0, 0, 7, 0),
+                    encode_insn(OP_RET, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "idx8_mem",
+                2,
+                8,
+                vec![
+                    encode_insn(OP_ALLOCA, 2, 0, 0, 16),
+                    encode_insn(OP_LOAD_IMM, 3, 0, 0, 3),
+                    encode_insn(OP_STORE_IDX8, 2, 3, 0, 0), // buf[3] = arg0 as u8
+                    encode_insn(OP_LOAD_IMM, 4, 0, 0, 5),
+                    encode_insn(OP_STORE_IDX8, 2, 4, 1, 0), // buf[5] = arg1 as u8
+                    encode_insn(OP_LOAD_IDX8, 5, 2, 3, 0),  // r5 = buf[3]
+                    encode_insn(OP_STORE_IDX8, 2, 3, 0, 1), // buf[3] = 0 (WZR fast path!)
+                    encode_insn(OP_LOAD_IDX8, 6, 2, 3, 0),  // r6 = 0
+                    encode_insn(OP_LOAD_IDX8, 7, 2, 4, 0),  // r7 = buf[5]
+                    encode_insn(OP_SHL_IMM, 5, 5, 0, 16),
+                    encode_insn(OP_SHL_IMM, 6, 6, 0, 8),
+                    encode_insn(OP_BIT_OR, 0, 5, 6, 0),
+                    encode_insn(OP_BIT_OR, 0, 0, 7, 0),
+                    encode_insn(OP_RET, 0, 0, 0, 0),
+                ],
+            ),
+        ]);
+        let bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+        let jit = bin.into_jit().unwrap();
+        for &x in &[0i64, 1, -1, 0x1234_5678_9ABC_DEF0u64 as i64, 0xFEDC_BA98_7654_3210u64 as i64, i64::MIN, i64::MAX] {
+            assert_eq!(
+                jit.call("imm_bitops", &[x]).unwrap(),
+                vm::execute(&prog, "imm_bitops", &[x]).unwrap(),
+                "imm_bitops({:#x})",
+                x
+            );
+        }
+        assert_eq!(
+            jit.call("idx8_mem", &[0xAB, 0xCD]).unwrap(),
+            vm::execute(&prog, "idx8_mem", &[0xAB, 0xCD]).unwrap()
+        );
+        assert_eq!(jit.call("idx8_mem", &[0xAB, 0xCD]).unwrap(), 0xAB00CD);
+    }
+
+    #[test]
+    fn test_jit_m8_leaf20_and_scratch4_liveness_allocation() {
+        // 1. leaf20_no_spill: 16 virtual regs, no calls, no alloca -> A64_FN_LEAF_20 (0 spills!)
+        let mut leaf20_insns = Vec::new();
+        for r in 2u8..16u8 {
+            leaf20_insns.push(encode_insn(OP_ADD_IMM, r, r - 1, 0, r as i32));
+        }
+        for r in 2u8..16u8 {
+            leaf20_insns.push(encode_insn(OP_ADD, 0, 0, r, 0));
+        }
+        leaf20_insns.push(encode_insn(OP_RET, 0, 0, 0, 0));
+
+        // 2. leaf20_spilled_alloca: 24 virtual regs + OP_ALLOCA -> A64_FN_LEAF_20 with r20..r23 spilled
+        let mut leaf20_sp = vec![encode_insn(OP_ALLOCA, 2, 0, 0, 32)];
+        for r in 3u8..24u8 {
+            leaf20_sp.push(encode_insn(OP_ADD_IMM, r, r - 1, 0, 1));
+        }
+        leaf20_sp.push(encode_insn(OP_STORE64, 2, 23, 0, 0));
+        leaf20_sp.push(encode_insn(OP_LOAD64, 22, 2, 0, 0));
+        leaf20_sp.push(encode_insn(OP_SUB, 0, 22, 2, 0));
+        leaf20_sp.push(encode_insn(OP_RET, 0, 0, 0, 0));
+
+        // 3. scratch4_rec: r0, r1 live across call; r2, r3 NOT live across call -> A64_FN_SCRATCH4 with C=2!
+        let rec_pc = (leaf20_insns.len() + leaf20_sp.len()) as i32;
+        let scratch4_rec = vec![
+            encode_insn(OP_CMP_JZ, 0, 2, CMP_COND_LT | CMP_FLAG_IMM8, 2),
+            encode_insn(OP_RET, 0, 0, 0, 0),
+            encode_insn(OP_LOAD_IMM, 1, 0, 0, 0),
+            encode_insn(OP_ADD_IMM, 3, 0, 0, -1),
+            encode_insn(OP_CALL, 2, 3, 1, rec_pc),
+            encode_insn(OP_ADD_IMM, 0, 0, 0, -2),
+            encode_insn(OP_ADD, 1, 1, 2, 0),
+            encode_insn(OP_CMP_JZ, 0, 2, CMP_COND_LT | CMP_FLAG_IMM8, -4),
+            encode_insn(OP_ADD, 1, 0, 1, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+
+        let prog = make_program(vec![
+            ("leaf20_no_spill", 2, 16, leaf20_insns),
+            ("leaf20_spilled_alloca", 1, 24, leaf20_sp),
+            ("scratch4_rec", 1, 4, scratch4_rec),
+        ]);
+        let metas = build_fn_metas(&prog).unwrap();
+        assert_ne!(metas[0].max_regs & A64_FN_LEAF_20, 0, "16-reg leaf must use LEAF_20");
+        assert_ne!(metas[1].max_regs & A64_FN_LEAF_20, 0, "24-reg alloca leaf must use LEAF_20");
+        assert_ne!(metas[2].max_regs & A64_FN_SCRATCH4, 0, "fib-style recursive fn must use SCRATCH4");
+        assert_ne!(metas[2].max_regs & A64_FN_SHRINK_WRAP, 0, "fib-style recursive fn must keep SHRINK_WRAP");
+        assert_eq!(
+            (metas[2].max_regs >> A64_FN_CALLEE_HW_SHIFT) & 0xF,
+            2,
+            "exact liveness must place only r0,r1 in callee-saved x20..x21 (C=2)"
+        );
+
+        let jit = Arm64Backend::compile_cpu_reference(&prog).unwrap().into_jit().unwrap();
+        assert_eq!(
+            jit.call("leaf20_no_spill", &[10, 5]).unwrap(),
+            vm::execute(&prog, "leaf20_no_spill", &[10, 5]).unwrap()
+        );
+        assert_eq!(jit.call("leaf20_spilled_alloca", &[7]).unwrap(), 21);
+        for n in [0, 1, 2, 5, 12, 18] {
+            assert_eq!(
+                jit.call("scratch4_rec", &[n]).unwrap(),
+                vm::execute(&prog, "scratch4_rec", &[n]).unwrap(),
+                "scratch4_rec({})",
+                n
+            );
+        }
     }
 }

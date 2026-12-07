@@ -121,6 +121,7 @@ constant uint FE_HASH_SPLIT_AT              = 0x7aed1721u;
 constant uint FE_HASH_SPLIT_AT_MUT          = 0xa95e3cbcu;
 constant uint FE_HASH_COPIED                = 0x45342fe5u;
 constant uint FE_HASH_CLONED                = 0x6da8ab12u;
+constant uint FE_HASH_MUL_ADD               = 0xb9e01881u;
 
 // Runtime builtin intrinsic FNV-1a hashes (matching Track 3A & Track 3C)
 constant uint FE_HASH_BI_PRINT_I64  = 0x7cc61826u;
@@ -185,6 +186,7 @@ constant uint FE_BI_RAW_REF             = 35u;
 constant uint FE_BI_OPT_SOME_FROM_SLOT  = 36u;
 constant uint FE_BI_MEM_SWAP            = 37u;
 constant uint FE_BI_MEM_REPLACE         = 38u;
+constant uint FE_BI_FMADD               = 39u;
 
 // --- Shared Flat GPU IR Structs (byte-for-byte parity with src/ir.rs) ---
 
@@ -2780,7 +2782,7 @@ inline uint fe_builtin_arity(uint bi) {
         bi == FE_BI_OPT_SOME_FROM_SLOT || bi == FE_BI_MEM_SWAP || bi == FE_BI_MEM_REPLACE) return 2u;
     if (bi == FE_BI_REALLOC || bi == FE_BI_STORE64 || bi == FE_BI_STORE8 ||
         bi == FE_BI_CLAMP || bi == FE_BI_SEQ_SWAP ||
-        bi == FE_BI_SLOT_STORE || bi == FE_BI_SLOT_EQ) return 3u;
+        bi == FE_BI_SLOT_STORE || bi == FE_BI_SLOT_EQ || bi == FE_BI_FMADD) return 3u;
     return 0u;
 }
 
@@ -4368,6 +4370,10 @@ static FeVal fe_finish_builtin(
     if (bi == FE_BI_MEM_SWAP || bi == FE_BI_MEM_REPLACE) {
         if (st.temp_top < uint(arg_base) + 2u) st.temp_top = uint(arg_base) + 2u;
         return fe_emit_mem_swap_or_replace(st, call_dst, arg_base, arg0_ty, (bi == FE_BI_MEM_REPLACE), tok);
+    }
+    if (bi == FE_BI_FMADD) {
+        fe_emit(st, encode_insn(OP_FMADD, uint(call_dst), uint(arg_base), uint(arg_base) + 1u, int(uint(arg_base) + 2u)));
+        return fe_val_make(call_dst, fe_ty_f64(), 0xFF, 0, 0, 0);
     }
     TypeDesc a0_deref = (arg0_ty.kind == FE_TY_REF) ? fe_ty_deref(arg0_ty) : arg0_ty;
     bool is_string_struct = (a0_deref.kind == FE_TY_STRUCT && a0_deref.id < st.params.num_structs &&
@@ -6750,11 +6756,12 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                         continue;
                     }
 
-                    // Built-in integer/float `min`/`max`/`clamp`, wrapping/saturating arithmetic & bit-rotation methods
+                    // Built-in integer/float `min`/`max`/`clamp`/`mul_add`, wrapping/saturating arithmetic & bit-rotation methods
                     if ((deref_obj.kind == FE_TY_U64 || deref_obj.kind == FE_TY_I64 ||
                          deref_obj.kind == FE_TY_U32 || deref_obj.kind == FE_TY_I32 ||
                          deref_obj.kind == FE_TY_U8 || deref_obj.kind == FE_TY_F64) &&
                         (member_hash == FE_HASH_MIN || member_hash == FE_HASH_MAX || member_hash == FE_HASH_CLAMP ||
+                         (deref_obj.kind == FE_TY_F64 && member_hash == FE_HASH_MUL_ADD) ||
                          (deref_obj.kind != FE_TY_F64 &&
                           (member_hash == FE_HASH_WRAPPING_ADD || member_hash == FE_HASH_WRAPPING_SUB ||
                            member_hash == FE_HASH_WRAPPING_MUL || member_hash == FE_HASH_SATURATING_ADD ||
@@ -6765,6 +6772,7 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                         if (member_hash == FE_HASH_MIN) bi = FE_BI_MIN;
                         else if (member_hash == FE_HASH_MAX) bi = FE_BI_MAX;
                         else if (member_hash == FE_HASH_CLAMP) bi = FE_BI_CLAMP;
+                        else if (member_hash == FE_HASH_MUL_ADD) bi = FE_BI_FMADD;
                         else if (member_hash == FE_HASH_WRAPPING_SUB) bi = FE_BI_WRAPPING_SUB;
                         else if (member_hash == FE_HASH_WRAPPING_MUL) bi = FE_BI_WRAPPING_MUL;
                         else if (member_hash == FE_HASH_SATURATING_ADD) bi = FE_BI_SAT_ADD;

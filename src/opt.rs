@@ -435,6 +435,10 @@ mod cpu_ref {
                         m = m.max(b_u + c_u);
                     }
                 }
+                OP_MADD | OP_MSUB | OP_FMADD => {
+                    let d_u = (imm as u32) & 0xFF;
+                    m = m.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(d_u + 1);
+                }
                 _ => {
                     m = m.max(a_u + 1).max(b_u + 1).max(c_u + 1);
                 }
@@ -506,6 +510,10 @@ mod cpu_ref {
             OP_CMP_JZ => encode_insn(op, ma, if (c & CMP_FLAG_IMM8) == 0 { mb } else { b }, c, imm),
             OP_STORE_IDX8 => encode_insn(op, ma, mb, if imm == 0 { mc } else { c }, imm),
             OP_CALL | OP_EXTERN_CALL => encode_insn(op, ma, if c > 0 { mb } else { b }, c, imm),
+            OP_MADD | OP_MSUB | OP_FMADD => {
+                let md = inline_map_reg((imm as u32 & 0xFF) as u8, reg_off, arg_base, argc, ro_mask);
+                encode_insn(op, ma, mb, mc, md as i32)
+            }
             _ => encode_insn(op, ma, mb, mc, imm),
         }
     }
@@ -530,6 +538,11 @@ mod cpu_ref {
             OP_CMP_JZ => encode_insn(op, sa, if (c & CMP_FLAG_IMM8) == 0 { sb } else { b }, c, imm),
             OP_STORE_IDX8 => encode_insn(op, sa, sb, if imm == 0 { sc } else { c }, imm),
             OP_CALL | OP_EXTERN_CALL => encode_insn(op, sa, if c > 0 { sb } else { b }, c, imm),
+            OP_MADD | OP_MSUB | OP_FMADD => {
+                let d = (imm as u32 & 0xFF) as u8;
+                let sd = if d >= thresh { d.wrapping_add(1) } else { d };
+                encode_insn(op, sa, sb, sc, sd as i32)
+            }
             _ => encode_insn(op, sa, sb, sc, imm),
         }
     }
@@ -795,6 +808,7 @@ mod cpu_ref {
             OP_STORE_IDX64 => a == r || b == r || c == r,
             OP_STORE_IDX8 => a == r || b == r || (imm == 0 && c == r),
             OP_CALL | OP_EXTERN_CALL => c > 0 && (r as u32) >= (b as u32) && (r as u32) < (b as u32) + (c as u32),
+            OP_MADD | OP_MSUB | OP_FMADD => b == r || c == r || ((imm as u32 & 0xFF) as u8) == r,
             _ => b == r || c == r,
         }
     }
@@ -809,7 +823,7 @@ mod cpu_ref {
             | OP_RODATA_ADDR | OP_UDIV | OP_UMOD | OP_LSHR | OP_ULT | OP_ULE | OP_UGT | OP_UGE | OP_FADD | OP_FSUB
             | OP_FMUL | OP_FDIV | OP_FNEG | OP_FSQRT | OP_FABS | OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT
             | OP_FGE | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM
-            | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_LOAD_IDX8 => Some(a),
+            | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_LOAD_IDX8 | OP_MADD | OP_MSUB | OP_FMADD => Some(a),
             _ => None,
         }
     }
@@ -868,6 +882,9 @@ mod cpu_ref {
                 | OP_LSHR_IMM
                 | OP_AND_MASK
                 | OP_ROR_IMM
+                | OP_MADD
+                | OP_MSUB
+                | OP_FMADD
         )
     }
 
@@ -1305,6 +1322,11 @@ mod cpu_ref {
                         }
                     }
                 }
+                OP_MADD | OP_MSUB | OP_FMADD => {
+                    inc(b);
+                    inc(c);
+                    inc((imm as u32 & 0xFF) as u8);
+                }
                 _ => {
                     inc(b);
                     inc(c);
@@ -1398,6 +1420,10 @@ mod cpu_ref {
             shift_kind.fill(0);
             last_mod_pc.fill(0);
             mem.clear_all();
+            let mut last_mul_pc = u32::MAX;
+            let mut last_mul_dst = 0u8;
+            let mut last_mul_b = 0u8;
+            let mut last_mul_c = 0u8;
 
             let mut pc = 0usize;
             while pc < n {
@@ -1413,6 +1439,7 @@ mod cpu_ref {
                     shift_kind.fill(0);
                     last_mod_pc.fill(0);
                     mem.clear_on_leader();
+                    last_mul_pc = u32::MAX;
                 }
 
                 let mut w = scratch_code[base + pc];
@@ -1421,6 +1448,11 @@ mod cpu_ref {
                     pc += 1;
                     continue;
                 }
+                let prev_mul_pc = last_mul_pc;
+                let prev_mul_dst = last_mul_dst;
+                let prev_mul_b = last_mul_b;
+                let prev_mul_c = last_mul_c;
+                last_mul_pc = u32::MAX;
                 let mod_stamp = (pc + 1) as u16;
 
                 // 2a. Copy propagation into non-CALL scalar operands.
@@ -1488,6 +1520,18 @@ mod cpu_ref {
                         let na = resolve_copy(&copy_bits, &copy_src, a);
                         if na != a {
                             a = na;
+                            changed_ops = true;
+                        }
+                    }
+                    OP_MADD | OP_MSUB | OP_FMADD => {
+                        let d = (imm as u32 & 0xFF) as u8;
+                        let nb = resolve_copy(&copy_bits, &copy_src, b);
+                        let nc = resolve_copy(&copy_bits, &copy_src, c);
+                        let nd = resolve_copy(&copy_bits, &copy_src, d);
+                        if nb != b || nc != c || nd != d {
+                            b = nb;
+                            c = nc;
+                            imm = nd as i32;
                             changed_ops = true;
                         }
                     }
@@ -2061,6 +2105,15 @@ mod cpu_ref {
                                 scratch_code[base + pc] = encode_insn(OP_ADD_IMM, a, b, 0, cv as i32);
                             } else if bc && fits_i32(bv) {
                                 scratch_code[base + pc] = encode_insn(OP_ADD_IMM, a, c, 0, bv as i32);
+                            } else if prev_mul_pc != u32::MAX
+                                && ((b == prev_mul_dst && c != prev_mul_dst)
+                                    || (c == prev_mul_dst && b != prev_mul_dst))
+                                && (a == prev_mul_dst
+                                    || is_dead_from(scratch_code, base, n, &leader_bits, pc + 1, prev_mul_dst))
+                            {
+                                let acc = if b == prev_mul_dst { c } else { b };
+                                scratch_code[base + prev_mul_pc as usize] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                                scratch_code[base + pc] = encode_insn(OP_MADD, a, prev_mul_b, prev_mul_c, acc as i32);
                             } else if au < OPT_TRACK_REGS
                                 && bu < OPT_TRACK_REGS
                                 && cu < OPT_TRACK_REGS
@@ -2083,6 +2136,14 @@ mod cpu_ref {
                                 };
                             } else if cc && cv > i32::MIN as i64 && cv <= i32::MAX as i64 {
                                 scratch_code[base + pc] = encode_insn(OP_ADD_IMM, a, b, 0, (-cv) as i32);
+                            } else if prev_mul_pc != u32::MAX
+                                && c == prev_mul_dst
+                                && b != prev_mul_dst
+                                && (a == prev_mul_dst
+                                    || is_dead_from(scratch_code, base, n, &leader_bits, pc + 1, prev_mul_dst))
+                            {
+                                scratch_code[base + prev_mul_pc as usize] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                                scratch_code[base + pc] = encode_insn(OP_MSUB, a, prev_mul_b, prev_mul_c, b as i32);
                             }
                         }
                         OP_MUL => {
@@ -2111,6 +2172,11 @@ mod cpu_ref {
                             } else if bc && pow2_shift(bv as u64) != 0 {
                                 let k = pow2_shift(bv as u64);
                                 scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0, k as i32);
+                            } else {
+                                last_mul_pc = pc as u32;
+                                last_mul_dst = a;
+                                last_mul_b = b;
+                                last_mul_c = c;
                             }
                         }
                         OP_DIV | OP_UDIV => {
@@ -3671,7 +3737,7 @@ mod cpu_ref {
                     scratch_code[base + pc] = encode_insn(OP_CALL, b, b, 1, imm);
                     for q in (pc + 1)..=last_use_a {
                         let qw = scratch_code[base + q];
-                        let (qop, mut qa, mut qb, mut qc, qimm) = decode_insn(qw);
+                        let (qop, mut qa, mut qb, mut qc, mut qimm) = decode_insn(qw);
                         match qop {
                             OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => {
                                 if qa == a {
@@ -3722,6 +3788,17 @@ mod cpu_ref {
                                 }
                                 if qimm == 0 && qc == a {
                                     qc = b;
+                                }
+                            }
+                            OP_MADD | OP_MSUB | OP_FMADD => {
+                                if qb == a {
+                                    qb = b;
+                                }
+                                if qc == a {
+                                    qc = b;
+                                }
+                                if ((qimm as u32 & 0xFF) as u8) == a {
+                                    qimm = b as i32;
                                 }
                             }
                             _ => {
@@ -3842,6 +3919,17 @@ mod cpu_ref {
                     set_bit(&mut used_bits, a as usize);
                     add_w(&mut reg_weight, a as usize, w_pc);
                 }
+                OP_MADD | OP_MSUB | OP_FMADD => {
+                    let d = (imm as u32 & 0xFF) as usize;
+                    set_bit(&mut used_bits, a as usize);
+                    set_bit(&mut used_bits, b as usize);
+                    set_bit(&mut used_bits, c as usize);
+                    set_bit(&mut used_bits, d);
+                    add_w(&mut reg_weight, a as usize, w_pc);
+                    add_w(&mut reg_weight, b as usize, w_pc);
+                    add_w(&mut reg_weight, c as usize, w_pc);
+                    add_w(&mut reg_weight, d, w_pc);
+                }
                 _ => {
                     set_bit(&mut used_bits, a as usize);
                     set_bit(&mut used_bits, b as usize);
@@ -3956,6 +4044,18 @@ mod cpu_ref {
                                 if r < 32 {
                                     in_s |= 1u32 << r;
                                 }
+                            }
+                        }
+                        OP_MADD | OP_MSUB | OP_FMADD => {
+                            let d = (imm as u32 & 0xFF) as u8;
+                            if b < 32 {
+                                in_s |= 1u32 << b;
+                            }
+                            if c < 32 {
+                                in_s |= 1u32 << c;
+                            }
+                            if d < 32 {
+                                in_s |= 1u32 << d;
                             }
                         }
                         _ => {
@@ -4106,7 +4206,7 @@ mod cpu_ref {
 
         if any_remapped || compact_max_plus1 < max_reg_plus1 {
             for pc in 0..live {
-                let (op, mut a, mut b, mut c, imm) = decode_insn(scratch_code[base + pc]);
+                let (op, mut a, mut b, mut c, mut imm) = decode_insn(scratch_code[base + pc]);
                 match op {
                     OP_JMP | OP_RET_VOID | OP_TRAP => {}
                     OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
@@ -4143,6 +4243,12 @@ mod cpu_ref {
                         if c == 1 {
                             b = remap[b as usize];
                         }
+                    }
+                    OP_MADD | OP_MSUB | OP_FMADD => {
+                        a = remap[a as usize];
+                        b = remap[b as usize];
+                        c = remap[c as usize];
+                        imm = remap[(imm as u32 & 0xFF) as usize] as i32;
                     }
                     _ => {
                         a = remap[a as usize];
@@ -4674,5 +4780,91 @@ mod tests {
         }
         assert_eq!(vm::execute(&opt, "sym_cse", &[5]).unwrap(), 84);
         assert_eq!(jit.call("sym_cse", &[5]).unwrap(), 84);
+    }
+
+    #[test]
+    fn test_opt_m16_madd_msub_fusion_and_inline() {
+        // 1. Leaf helper with `OP_MUL + OP_ADD` (MADD) and `OP_MUL + OP_SUB` (MSUB), plus live-temp negative case!
+        let fma_helper = vec![
+            encode_insn(OP_MUL, 3, 0, 1, 0), // r3 = a * b (dead after next ADD -> fuse to MADD!)
+            encode_insn(OP_ADD, 4, 3, 2, 0), // r4 = a * b + c
+            encode_insn(OP_MUL, 5, 0, 2, 0), // r5 = a * c (dead after next SUB -> fuse to MSUB!)
+            encode_insn(OP_SUB, 6, 4, 5, 0), // r6 = r4 - a * c
+            encode_insn(OP_RET, 6, 0, 0, 0),
+        ];
+        // 2. Caller that inlines `fma_helper` + preserves a live mul temp (must NOT fuse when prod is still used!)
+        let caller = vec![
+            encode_insn(OP_MOV, 3, 0, 0, 0),
+            encode_insn(OP_MOV, 4, 1, 0, 0),
+            encode_insn(OP_MOV, 5, 2, 0, 0),
+            encode_insn(OP_CALL, 6, 3, 3, 0), // inline fma_helper(a, b, c)
+            encode_insn(OP_MUL, 7, 0, 1, 0),  // r7 = a * b (LIVE after ADD!)
+            encode_insn(OP_ADD, 8, 6, 7, 0),  // r8 = r6 + r7 (must NOT fuse because r7 is read below!)
+            encode_insn(OP_ADD, 9, 8, 7, 0),  // r9 = r8 + r7
+            encode_insn(OP_RET, 9, 0, 0, 0),
+        ];
+        // 3. FMADD helper inlined + copy-propagated on 4th operand (`imm`) + register-compacted!
+        let fmadd_helper = vec![
+            encode_insn(OP_MOV, 5, 2, 0, 0),   // copy of 3rd arg
+            encode_insn(OP_FMADD, 6, 0, 1, 5), // r6 = fma(r0, r1, r5) -> copy-prop r5 -> r2!
+            encode_insn(OP_RET, 6, 0, 0, 0),
+        ];
+        let fmadd_pc = (fma_helper.len() + caller.len()) as u32;
+        let fmadd_caller = vec![
+            encode_insn(OP_MOV, 10, 0, 0, 0),
+            encode_insn(OP_MOV, 11, 1, 0, 0),
+            encode_insn(OP_MOV, 12, 2, 0, 0),
+            encode_insn(OP_CALL, 13, 10, 3, fmadd_pc as i32),
+            encode_insn(OP_RET, 13, 0, 0, 0),
+        ];
+
+        let prog = make_prog(vec![
+            ("fma_helper", 3, 8, fma_helper),
+            ("caller", 3, 10, caller),
+            ("fmadd_helper", 3, 8, fmadd_helper),
+            ("fmadd_caller", 3, 16, fmadd_caller),
+        ]);
+        let opt = optimize_cpu_reference(&prog);
+
+        let f0 = &opt.functions[0];
+        let s0 = &opt.code[f0.pc as usize..(f0.pc + f0.code_len) as usize];
+        assert!(
+            s0.iter().any(|&w| (w & 0xFF) as u8 == OP_MADD),
+            "expected OP_MADD fusion in fma_helper:\n{}",
+            vm::disassemble(&opt)
+        );
+        assert!(
+            s0.iter().any(|&w| (w & 0xFF) as u8 == OP_MSUB),
+            "expected OP_MSUB fusion in fma_helper:\n{}",
+            vm::disassemble(&opt)
+        );
+
+        let f3 = &opt.functions[3];
+        let s3 = &opt.code[f3.pc as usize..(f3.pc + f3.code_len) as usize];
+        assert!(
+            !s3.iter().any(|&w| (w & 0xFF) as u8 == OP_CALL),
+            "expected fmadd_helper to inline:\n{}",
+            vm::disassemble(&opt)
+        );
+        assert!(
+            s3.iter().any(|&w| (w & 0xFF) as u8 == OP_FMADD),
+            "expected OP_FMADD preserved after inline + compaction:\n{}",
+            vm::disassemble(&opt)
+        );
+
+        let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+        for (a, b, c) in [(5, 7, 11), (-3, 13, 29), (100, -50, 7)] {
+            for fname in ["fma_helper", "caller"] {
+                let exp = vm::execute(&prog, fname, &[a, b, c]).unwrap();
+                assert_eq!(vm::execute(&opt, fname, &[a, b, c]).unwrap(), exp, "opt VM mismatch on {fname}");
+                assert_eq!(jit.call(fname, &[a, b, c]).unwrap(), exp, "JIT mismatch on {fname}");
+            }
+        }
+        let eps = f64::EPSILON;
+        let x = (1.0 + eps).to_bits() as i64;
+        let z = (-(1.0 + 2.0 * eps)).to_bits() as i64;
+        let exp_fma = vm::execute(&prog, "fmadd_caller", &[x, x, z]).unwrap();
+        assert_eq!(vm::execute(&opt, "fmadd_caller", &[x, x, z]).unwrap(), exp_fma);
+        assert_eq!(jit.call("fmadd_caller", &[x, x, z]).unwrap(), exp_fma);
     }
 }

@@ -1150,6 +1150,21 @@ fn gauntlet_18_hashmap_wordcount() {
 }
 
 #[test]
+fn gauntlet_19_matrix_fma_linalg() {
+    verify_example_against_rustc("examples/matrix_fma_linalg.rs", "matrix_fma_linalg");
+    // Also verify `OP_FMADD`, `OP_MADD`, and `OP_MSUB` were actually emitted in optimized MIR!
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = compile_full_verbatim_pipeline(&root.join("examples/matrix_fma_linalg.rs"), true).unwrap();
+    let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
+    let has_fmadd = opt.code.iter().any(|&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_FMADD);
+    let has_madd = opt.code.iter().any(|&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_MADD);
+    let has_msub = opt.code.iter().any(|&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_MSUB);
+    assert!(has_fmadd, "expected OP_FMADD in optimized MIR for matrix_fma_linalg.rs");
+    assert!(has_madd, "expected auto-fused OP_MADD in optimized MIR for matrix_fma_linalg.rs");
+    assert!(has_msub, "expected auto-fused OP_MSUB in optimized MIR for matrix_fma_linalg.rs");
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

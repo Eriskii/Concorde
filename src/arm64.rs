@@ -220,6 +220,11 @@ pub mod enc {
     }
 
     #[inline]
+    pub const fn madd(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+        0x9B00_0000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    #[inline]
     pub const fn sdiv(rd: u32, rn: u32, rm: u32) -> u32 {
         0x9AC0_0C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
     }
@@ -368,6 +373,11 @@ pub mod enc {
     #[inline]
     pub const fn fmul(dd: u32, dn: u32, dm: u32) -> u32 {
         0x1E60_0800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    #[inline]
+    pub const fn fmadd(dd: u32, dn: u32, dm: u32, da: u32) -> u32 {
+        0x1F40_0000 | ((dm & 31) << 16) | ((da & 31) << 10) | ((dn & 31) << 5) | (dd & 31)
     }
 
     #[inline]
@@ -855,6 +865,11 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                         }
                     }
                 }
+                OP_MADD | OP_MSUB | OP_FMADD => {
+                    set_r(&mut in_s, b);
+                    set_r(&mut in_s, c);
+                    set_r(&mut in_s, (imm as u32 & 0xFF) as u8);
+                }
                 _ => {
                     set_r(&mut in_s, b);
                     set_r(&mut in_s, c);
@@ -977,6 +992,16 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1);
                     fp_used_mask |= bit20(a_u) | bit20(b_u) | bit20(c_u);
                 }
+                OP_FMADD => {
+                    let d_u = (_imm as u32) & 0xFF;
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(d_u + 1);
+                    fp_used_mask |= bit20(a_u) | bit20(b_u) | bit20(c_u) | bit20(d_u);
+                }
+                OP_MADD | OP_MSUB => {
+                    let d_u = (_imm as u32) & 0xFF;
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(d_u + 1);
+                    int_used_mask |= bit20(a_u) | bit20(b_u) | bit20(c_u) | bit20(d_u);
+                }
                 OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1);
                     int_used_mask |= bit20(a_u);
@@ -1036,14 +1061,14 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
         }
         let eff_regs = f.max_regs.max(f.param_count).max(max_used_plus1).clamp(1, 256);
         let mut flags = 0u32;
-        if !has_call && !has_alloca && eff_regs <= 12 && f.param_count <= 8 {
+        if !has_call && !has_alloca && eff_regs <= 15 && f.param_count <= 8 {
             flags |= A64_FN_LEAF_FAST;
         } else if !has_call && f.param_count <= 8 {
             flags |= A64_FN_LEAF_20;
         } else if has_call && f.param_count <= 8 && (end - start) <= 4096 {
             if let Some(highest_cross) = compute_max_live_across_call(&prog.code[start..end]) {
                 if highest_cross <= 8 {
-                    let callee_hw = highest_cross.max(f.param_count.saturating_sub(4)).min(eff_regs);
+                    let callee_hw = highest_cross.max(f.param_count.saturating_sub(7)).min(eff_regs);
                     flags |= A64_FN_SCRATCH4 | (callee_hw << A64_FN_CALLEE_HW_SHIFT);
                     if max_call_argc <= 1 {
                         flags |= A64_FN_SCRATCH_X0;
@@ -1054,13 +1079,25 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
         if !has_alloca {
             flags |= A64_FN_NO_ALLOCA;
         }
-        // Promote pure-FP non-param virtual registers directly into zero-prologue hardware `d`-registers
-        // (`d2..d7, d16..d29`) in leaf functions (`LEAF_FAST` / `LEAF_20`), packed into `param_count >> 9`.
+        // Promote pure-FP non-param virtual registers directly into zero-prologue caller-saved hardware
+        // `d`-registers (`d2..d7, d16..d29`), packed into `param_count >> 9`.
+        // Safe for leaf functions (`LEAF_FAST` / `LEAF_23`) AND non-leaf `SCRATCH7` registers strictly
+        // above `callee_hw` (proven dead across every `OP_CALL` / `OP_EXTERN_CALL`!).
         let mut fp_mask = 0u32;
         if (flags & (A64_FN_LEAF_FAST | A64_FN_LEAF_20)) != 0 {
-            let lim = if (flags & A64_FN_LEAF_FAST) != 0 { eff_regs.min(12) } else { eff_regs.min(20) };
+            let lim = if (flags & A64_FN_LEAF_FAST) != 0 { eff_regs.min(15) } else { eff_regs.min(20) };
             let pure_fp = fp_used_mask & !int_used_mask;
             for r in f.param_count..lim {
+                if ((pure_fp >> r) & 1) != 0 {
+                    fp_mask |= 1u32 << r;
+                }
+            }
+        } else if (flags & A64_FN_SCRATCH4) != 0 {
+            let callee_hw = ((flags >> A64_FN_CALLEE_HW_SHIFT) & 0xF).min(8);
+            let lo = f.param_count.max(callee_hw);
+            let lim = eff_regs.min(20);
+            let pure_fp = fp_used_mask & !int_used_mask;
+            for r in lo..lim {
                 if ((pure_fp >> r) & 1) != 0 {
                     fp_mask |= 1u32 << r;
                 }
@@ -1769,7 +1806,7 @@ mod cpu_ref {
         }
         let regs = fn_eff_regs(f);
         if is_leaf_20(f) {
-            return regs.saturating_sub(12).min(8);
+            return regs.saturating_sub(15).min(8);
         }
         if is_scratch4(f) {
             let c = ((f.max_regs >> A64_FN_CALLEE_HW_SHIFT) & 0xF).min(8);
@@ -1781,11 +1818,11 @@ mod cpu_ref {
     #[inline]
     fn fn_spill_base(f: Arm64FnMeta) -> u32 {
         if is_leaf_fast(f) {
-            12
+            15
         } else if is_leaf_20(f) {
-            20
+            23
         } else if is_scratch4(f) {
-            fn_callee_hw(f) + 4
+            fn_callee_hw(f) + 7
         } else {
             8
         }
@@ -1826,14 +1863,14 @@ mod cpu_ref {
     #[inline]
     fn hw_reg(f: Arm64FnMeta, r: u32) -> u32 {
         if is_leaf_fast(f) {
-            if r < 8 { r } else { r + 4 }
+            if r < 9 { r } else { r + 3 }
         } else if is_leaf_20(f) {
-            if r < 8 {
+            if r < 9 {
                 r
-            } else if r < 12 {
-                r + 4
+            } else if r < 15 {
+                r + 3
             } else {
-                20 + (r - 12)
+                20 + (r - 15)
             }
         } else if is_scratch4(f) {
             let c = fn_callee_hw(f);
@@ -1842,7 +1879,8 @@ mod cpu_ref {
             } else if (f.max_regs & A64_FN_SCRATCH_X0) != 0 {
                 if r == c { 0 } else { 12 + (r - c - 1) }
             } else {
-                12 + (r - c)
+                let k = r - c;
+                if k < 6 { 12 + k } else { 8 }
             }
         } else {
             20 + r
@@ -2206,6 +2244,10 @@ mod cpu_ref {
             }
             OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
             | OP_LSHR => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
+            OP_MADD | OP_MSUB => {
+                let d = (imm as u32) & 0xFF;
+                count_load_vr(f, b) + count_load_vr(f, c) + count_load_vr(f, d) + 1 + count_store_vr(f, a)
+            }
             OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
             OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
                 count_load_vr(f, b) + 1 + count_store_vr(f, a)
@@ -2223,6 +2265,10 @@ mod cpu_ref {
             OP_FSQRT => count_load_fp(f, b) + 1 + count_store_fp(f, a),
             OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
                 count_load_fp(f, b) + count_load_fp(f, c) + 1 + count_store_fp(f, a)
+            }
+            OP_FMADD => {
+                let d = (imm as u32) & 0xFF;
+                count_load_fp(f, b) + count_load_fp(f, c) + count_load_fp(f, d) + 1 + count_store_fp(f, a)
             }
             OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
                 count_load_fp(f, b) + count_load_fp(f, c) + 2 + count_store_vr(f, a)
@@ -2281,19 +2327,21 @@ mod cpu_ref {
                 }
             }
             OP_LOAD64 => {
+                let dst_w = if is_fp_reg(f, a) { 0 } else { count_store_vr(f, a) };
                 if is_scaled_uoff64(imm) {
-                    count_load_vr(f, b) + 1 + count_store_vr(f, a)
+                    count_load_vr(f, b) + 1 + dst_w
                 } else {
                     let rb = if is_hw(f, b) { hw_reg(f, b) } else { 9 };
-                    count_load_vr(f, b) + count_add_imm32_reg(9, rb, imm) + 1 + count_store_vr(f, a)
+                    count_load_vr(f, b) + count_add_imm32_reg(9, rb, imm) + 1 + dst_w
                 }
             }
             OP_STORE64 => {
+                let val_w = if is_fp_reg(f, b) { 0 } else { count_load_vr(f, b) };
                 if is_scaled_uoff64(imm) {
-                    count_load_vr(f, a) + count_load_vr(f, b) + 1
+                    count_load_vr(f, a) + val_w + 1
                 } else {
                     let ra = if is_hw(f, a) { hw_reg(f, a) } else { 9 };
-                    count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + count_load_vr(f, b) + 1
+                    count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + val_w + 1
                 }
             }
             OP_LOAD_IDX64 | OP_LOAD_IDX8 => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
@@ -2472,6 +2520,16 @@ mod cpu_ref {
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
+            OP_MADD | OP_MSUB => {
+                let d = (imm as u32) & 0xFF;
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                let rd = emit_load_vr(out, &mut pos, f, d, 11);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = if op == OP_MADD { madd(ra, rb, rc, rd) } else { msub(ra, rb, rc, rd) };
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
             OP_MOD | OP_UMOD => {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
                 let rc = emit_load_vr(out, &mut pos, f, c, 10);
@@ -2493,6 +2551,16 @@ mod cpu_ref {
                     OP_FDIV => fdiv(da, db, dc),
                     _ => unreachable!(),
                 };
+                pos += 1;
+                emit_store_fp(out, &mut pos, f, a, da);
+            }
+            OP_FMADD => {
+                let d = (imm as u32) & 0xFF;
+                let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
+                let dc = emit_load_fp(out, &mut pos, f, c, 1, 10);
+                let dd = emit_load_fp(out, &mut pos, f, d, 30, 11);
+                let da = dst_fp(f, a, 0);
+                out[pos] = fmadd(da, db, dc, dd);
                 pos += 1;
                 emit_store_fp(out, &mut pos, f, a, da);
             }
@@ -3088,8 +3156,11 @@ mod tests {
         assert_eq!(enc::add_ext_sp(31, 31, 9), 0x8B29_63FF); // add sp, sp, x9, uxtx #0
         assert_eq!(enc::neg_reg(9, 9), 0xCB09_03E9); // neg x9, x9
         assert_eq!(enc::mul(0, 0, 1), 0x9B01_7C00); // mul x0, x0, x1
+        assert_eq!(enc::madd(0, 1, 2, 3), 0x9B02_0C20); // madd x0, x1, x2, x3
         assert_eq!(enc::sdiv(0, 0, 1), 0x9AC1_0C00); // sdiv x0, x0, x1
         assert_eq!(enc::msub(9, 11, 10, 9), 0x9B0A_A569); // msub x9, x11, x10, x9
+        assert_eq!(enc::fmadd(0, 1, 2, 3), 0x1F42_0C20); // fmadd d0, d1, d2, d3
+        assert_eq!(enc::fmadd(16, 17, 18, 19), 0x1F52_4E30); // fmadd d16, d17, d18, d19
         assert_eq!(enc::and_reg(0, 0, 1), 0x8A01_0000); // and x0, x0, x1
         assert_eq!(enc::orr_reg(0, 0, 1), 0xAA01_0000); // orr x0, x0, x1
         assert_eq!(enc::eor_reg(0, 0, 1), 0xCA01_0000); // eor x0, x0, x1
@@ -3226,6 +3297,10 @@ mod tests {
             encode_insn(OP_STORE8, 11, 15, 0, -5000),
             encode_insn(OP_RODATA_ADDR, 16, 0, 0, 0),
             encode_insn(OP_RODATA_ADDR, 16, 0, 0, 12345),
+            encode_insn(OP_MADD, 10, 1, 2, 3),
+            encode_insn(OP_MSUB, 16, 17, 18, 19),
+            encode_insn(OP_FMADD, 10, 1, 2, 3),
+            encode_insn(OP_FMADD, 16, 17, 18, 19),
             encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
             encode_insn(OP_RET_VOID, 0, 0, 0, 0),
             encode_insn(OP_RET, 0, 0, 0, 0),
@@ -4140,6 +4215,108 @@ mod tests {
                 "sum_down({}) mismatch",
                 n
             );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn test_jit_m16_madd_msub_fmadd_leaf15_leaf23_and_nonleaf_fp() {
+        // 1. 15-register zero-prologue LEAF_FAST using r0..r14 (x0..x8, x12..x17) + OP_MADD / OP_MSUB!
+        let leaf15 = vec![
+            encode_insn(OP_ADD_IMM, 8, 0, 0, 1),  // r8  -> x8
+            encode_insn(OP_ADD_IMM, 9, 1, 0, 2),  // r9  -> x12
+            encode_insn(OP_ADD_IMM, 10, 2, 0, 3), // r10 -> x13
+            encode_insn(OP_MADD, 11, 8, 9, 10),   // r11 -> x14 = r8 * r9 + r10
+            encode_insn(OP_MSUB, 12, 0, 1, 11),   // r12 -> x15 = r11 - r0 * r1
+            encode_insn(OP_ADD, 13, 11, 12, 0),   // r13 -> x16
+            encode_insn(OP_MADD, 14, 13, 2, 8),   // r14 -> x17 = r13 * r2 + r8
+            encode_insn(OP_RET, 14, 0, 0, 0),
+        ];
+
+        // 2. 23-register zero-spill LEAF_23 (r0..r22 -> x0..x8, x12..x17, x20..x27)!
+        let mut leaf23 = Vec::new();
+        for r in 2..22u8 {
+            leaf23.push(encode_insn(OP_ADD_IMM, r, r - 1, 0, r as i32));
+        }
+        leaf23.push(encode_insn(OP_MADD, 22, 15, 20, 21));
+        leaf23.push(encode_insn(OP_ADD, 22, 22, 8, 0));
+        leaf23.push(encode_insn(OP_ADD, 22, 22, 14, 0));
+        leaf23.push(encode_insn(OP_RET, 22, 0, 0, 0));
+
+        // 3. Exact IEEE-754 single-rounding FMADD test (leaf + spilled non-leaf):
+        //    For x = 1.0 + 2^-52, y = 1.0 + 2^-52, z = -(1.0 + 2^-51):
+        //    separate x*y + z == 0.0, whereas IEEE-754 x.mul_add(y, z) == 2^-104 != 0.0!
+        let fmadd_leaf = vec![
+            encode_insn(OP_FMADD, 3, 0, 1, 2), // r3 -> d-reg!
+            encode_insn(OP_RET, 3, 0, 0, 0),
+        ];
+
+        // 4. Non-leaf SCRATCH7 (callee_hw=1, scratch r1..r7 -> x12..x17, x8) + non-leaf FP d-reg promotion!
+        let id2 = vec![encode_insn(OP_ADD, 2, 0, 1, 0), encode_insn(OP_RET, 2, 0, 0, 0)];
+        let id2_pc = (leaf15.len() + leaf23.len() + fmadd_leaf.len()) as u32;
+        let nonleaf_scratch7_fp = vec![
+            // r0 is live across call (callee_hw = 1 -> x20); r1..r7 are scratch (x12..x17, x8)!
+            // r9, r10, r11, r12 are pure FP above callee_hw -> promoted to hardware d-regs!
+            encode_insn(OP_ALLOCA, 1, 0, 0, 16), // r1 = stack slot (used before call? no, after!)
+            encode_insn(OP_MOV, 2, 0, 0, 0),     // arg0
+            encode_insn(OP_ADD_IMM, 3, 0, 0, 5), // arg1
+            encode_insn(OP_CALL, 4, 2, 2, id2_pc as i32), // r4 = id2(r0, r0+5) = 2*r0+5 (max_call_argc=2 -> NO SCRATCH_X0 -> exercises x8!)
+            encode_insn(OP_ADD_IMM, 5, 4, 0, 1),          // r5 -> x16
+            encode_insn(OP_ADD_IMM, 6, 5, 0, 2),          // r6 -> x17
+            encode_insn(OP_ADD_IMM, 7, 6, 0, 3),          // r7 -> x8!
+            encode_insn(OP_I64_TO_F64, 9, 0, 0, 0),       // r9  -> promoted d-reg! (r0 as f64)
+            encode_insn(OP_I64_TO_F64, 10, 4, 0, 0),      // r10 -> promoted d-reg!
+            encode_insn(OP_I64_TO_F64, 11, 7, 0, 0),      // r11 -> promoted d-reg!
+            encode_insn(OP_FMADD, 12, 9, 10, 11),         // r12 -> promoted d-reg! (r9 * r10 + r11)
+            encode_insn(OP_ALLOCA, 8, 0, 0, 16),          // stack slot (spilled int reg!)
+            encode_insn(OP_STORE64, 8, 12, 0, 0),         // STR d-reg -> [spilled x]
+            encode_insn(OP_LOAD64, 12, 8, 0, 0),          // LDR d-reg <- [spilled x]
+            encode_insn(OP_F64_TO_I64, 6, 12, 0, 0),
+            encode_insn(OP_RET, 6, 0, 0, 0),
+        ];
+
+        let prog = make_program(vec![
+            ("leaf15", 3, 15, leaf15),
+            ("leaf23", 2, 23, leaf23),
+            ("fmadd_leaf", 3, 4, fmadd_leaf),
+            ("id2", 2, 3, id2),
+            ("nonleaf_scratch7_fp", 1, 13, nonleaf_scratch7_fp),
+        ]);
+        let metas = build_fn_metas(&prog).unwrap();
+        assert_ne!(metas[0].max_regs & A64_FN_LEAF_FAST, 0, "15-reg leaf must use LEAF_FAST");
+        assert_ne!(metas[1].max_regs & A64_FN_LEAF_20, 0, "23-reg leaf must use LEAF_23");
+        assert_ne!(metas[4].max_regs & A64_FN_SCRATCH4, 0, "nonleaf must use SCRATCH7");
+        assert_eq!(metas[4].max_regs & A64_FN_SCRATCH_X0, 0, "2-arg call must not set SCRATCH_X0");
+        let nl_fp_mask = metas[4].param_count >> 9;
+        assert_ne!(nl_fp_mask & (1 << 9), 0, "nonleaf r9 must be promoted to hardware d-reg");
+        assert_ne!(nl_fp_mask & (1 << 12), 0, "nonleaf r12 (above spill_base!) must be promoted to hardware d-reg");
+
+        let jit = Arm64Backend::compile_cpu_reference(&prog).unwrap().into_jit().unwrap();
+        for (a, b, c) in [(3, 7, 11), (-5, 19, -2), (1000, -333, 42)] {
+            assert_eq!(jit.call("leaf15", &[a, b, c]).unwrap(), vm::execute(&prog, "leaf15", &[a, b, c]).unwrap());
+            assert_eq!(jit.call("leaf23", &[a, b]).unwrap(), vm::execute(&prog, "leaf23", &[a, b]).unwrap());
+        }
+        // Single-rounding FMA proof!
+        let eps = f64::EPSILON; // 2^-52
+        let x = 1.0 + eps;
+        let z = -(1.0 + 2.0 * eps);
+        let expected_fma = x.mul_add(x, z);
+        assert_ne!(expected_fma, 0.0, "IEEE-754 FMA must preserve 2^-104 residual");
+        assert_eq!(x * x + z, 0.0, "non-fused mul+add rounds residual away to 0.0");
+        let got_bits = jit.call("fmadd_leaf", &[x.to_bits() as i64, x.to_bits() as i64, z.to_bits() as i64]).unwrap();
+        assert_eq!(
+            got_bits,
+            expected_fma.to_bits() as i64,
+            "ARM64 FMADD must produce exact single-rounding IEEE-754 bits"
+        );
+        assert_eq!(
+            got_bits,
+            vm::execute(&prog, "fmadd_leaf", &[x.to_bits() as i64, x.to_bits() as i64, z.to_bits() as i64]).unwrap()
+        );
+
+        for n in [-7, 0, 4, 21] {
+            let exp = vm::execute(&prog, "nonleaf_scratch7_fp", &[n]).unwrap();
+            assert_eq!(jit.call("nonleaf_scratch7_fp", &[n]).unwrap(), exp, "nonleaf_scratch7_fp({n})");
         }
     }
 }

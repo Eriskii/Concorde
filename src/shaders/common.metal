@@ -188,6 +188,10 @@ constant uint OP_AND_MASK    = 70;
 constant uint OP_ROR_IMM     = 71;
 constant uint OP_LOAD_IDX8   = 72;
 constant uint OP_STORE_IDX8  = 73;
+// Fused multiply-add / multiply-sub opcodes (Milestone 16)
+constant uint OP_MADD        = 74;
+constant uint OP_MSUB        = 75;
+constant uint OP_FMADD       = 76;
 
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;

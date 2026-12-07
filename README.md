@@ -29,12 +29,13 @@ Workload: recursive `fib(35)` + `500× Sieve(4096)` + `200× Quicksort(256)` + `
 | M5 (MIR Opt v1 + HW RegAlloc + Leaf12 + Shrink-Wrap) | 508 | 1,229 words (4.8 KB) | 29.61 ms | 1.84× faster | 1.86× of -O2 | 18.74 ms | 2.71 ms | 1.39 ms | 3.15 ms |
 | M8 (GPU Inline + TRE + ROR/IDX8 + Leaf20 + Scratch4) | 478 | 916 words (3.6 KB) | 20.06 ms | 2.74× faster | 1.18× of -O2 | 13.19 ms | 2.06 ms | 1.26 ms | 1.54 ms |
 | M10 (Load/Store Fwd + Dyn BCE + FCMP_JZ + GPR FNEG/FABS + CBZ) | 468 | 881 words (3.4 KB) | 18.47 ms | 2.83× faster | 1.14× of -O2 | 12.34 ms | 1.97 ms | 1.16 ms | 1.42 ms |
-| **M13 (Multi-Ret Inline + Hoist Alloca + If-Conv + Sym CSE + Freq RegAlloc + Scratch-X0 + FP `d`-Regs)** | **409** | **755 words (2.9 KB)** | **17.52 ms** | **3.09× faster** | **1.04× of -O2** | **13.15 ms** | **1.44 ms** | **1.17 ms** | **0.48 ms** |
-| `rustc -O0` (LLVM) | — | — | 54.06 ms | 1.00× | — | — | — | — | — |
-| `rustc -O2` (LLVM) | — | — | 16.87 ms | — | 1.00× | — | — | — | — |
+| M13 (Multi-Ret Inline + Hoist Alloca + If-Conv + Sym CSE + Freq RegAlloc + Scratch-X0 + FP `d`-Regs) | 409 | 755 words (2.9 KB) | 17.52 ms | 3.09× faster | 1.04× of -O2 | 13.15 ms | 1.44 ms | 1.17 ms | 0.48 ms |
+| **M16 (IEEE-754 `FMADD` + Auto `MADD`/`MSUB` + 15-GPR `LEAF_FAST` + 23-GPR `LEAF_23` + 7-Scratch `SCRATCH7` + Non-Leaf FP `d`-Regs)** | **409** | **699 words (2.7 KB)** | **16.30 ms** | **3.26× faster** | **1.01× of -O2** | **12.43 ms** | **1.33 ms** | **0.99 ms** | **0.45 ms** |
+| `rustc -O0` (LLVM) | — | — | 53.11 ms | 1.00× | — | — | — | — | — |
+| `rustc -O2` (LLVM) | — | — | 16.08 ms | — | 1.00× | — | — | — | — |
 
-Floating-point showcase (`examples/raytracer_mandelbrot.rs` — 3D sphere raytracer + Mandelbrot + Newton-Raphson, 10 promoted hardware `d`-registers, 2,525 ARM64 words / 9.9 KB):
-- **Eris Standalone Mach-O:** **1.14 ms** (**1.14× faster** than `rustc -O0` 1.30 ms, **0.95× / faster than `rustc -O2`** 1.20 ms!).
+Floating-point showcase (`examples/raytracer_mandelbrot.rs` — 3D sphere raytracer + Mandelbrot + Newton-Raphson, **15 promoted hardware `d`-registers**, 2,349 ARM64 words / 9.2 KB):
+- **Eris Standalone Mach-O:** **1.11 ms** (**1.33× faster** than `rustc -O0` 1.47 ms, **0.80× / 24% faster than `rustc -O2`** 1.38 ms!).
 
 ## Modular Multi-Stage GPU Architecture
 
@@ -70,7 +71,7 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      exhaustive `match` (enum/tuple/named-struct/tuple-struct destructuring, `&str`/`&[u8]` string & byte-string patterns, `@` subpattern bindings, `..`, OR-patterns `|`, inclusive/exclusive/const ranges `..=`/`..`,
      and `if` guards with exhaustiveness safety), `let` struct/tuple-struct/tuple destructuring, `if let`/`while let`,
      control-flow reassignment (`x = if/match/loop/{...}`), inline `{ let ...; expr }` blocks & multi-statement inline `if`/`else` expressions,
-     labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.min()`, `.max()`, `.clamp()`, `.to_bits()`, `f64::from_bits`, `as` casts),
+     labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.mul_add()`, `.min()`, `.max()`, `.clamp()`, `.to_bits()`, `f64::from_bits`, `as` casts),
      true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.saturating_add/sub`, `.rotate_left/right`, `.min()`/`.max()`/`.clamp()`, signed `.abs()`, `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.swap_bytes()`, width-exact compound shifts/ops),
      `u8`/`char` ASCII methods (`is_ascii_digit/alphabetic/alphanumeric/whitespace/hexdigit/lowercase/uppercase`, `to_ascii_lowercase/uppercase`),
      deep iterative structural `==`/`!=` on tuples, structs, payload enums (`Option`, `Result`, user enums), and `Vec<T>`,
@@ -86,18 +87,18 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      redundant `OP_LOAD64`/`OP_LOAD8` & store-to-load forwarding, symbolic `OP_LOAD_IDX64`/`OP_LOAD_IDX8`/`OP_BOUNDS_CHK` CSE across `ADD_IMM` offsets,
      chained `OP_ADD_IMM` collapsing & offset folding into loads/stores, power-of-2 strength reduction (`SHL_IMM`/`LSHR_IMM`/`AND_MASK`),
      `zero_hi` bit-width tracking (redundant mask elimination), 32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass),
-     `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion, dominating constant (`#0..255`, `<256 -> <=255`, `CMP_FLAG_IMM_SH12` `b<<12`) & dynamic-register (`idx <u len`) BCE,
+     `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion, automatic integer `OP_MUL` + `OP_ADD`/`OP_SUB` → `OP_MADD`/`OP_MSUB` fusion, dominating constant (`#0..255`, `<256 -> <=255`, `CMP_FLAG_IMM_SH12` `b<<12`) & dynamic-register (`idx <u len`) BCE,
      integer & IEEE-754 float `OP_CMP_JZ` fusion (NaN-exact), branchless if-conversion (`CMP_JZ; ADD_IMM ±1` → `BOOL_NORM`/`NOT` + `ADD`/`SUB`),
      loop-invariant `OP_ALLOCA` hoisting to function entry when overwritten by `[val; N]`, direct & associative-accumulator tail-recursion elimination,
      single-arg `OP_CALL` dst/arg coalescing, CFG-worklist DCE, and cross-call liveness + loop-frequency guided register compaction.
 8. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
    - 3-pass 100% GPU-parallel AArch64 emitter (`arm64_measure_insns` → `encode_scan_u32` → `arm64_emit_code`)
-     covering all 74 MIR opcodes (hardware FP `d2..d7, d16..d29` register promotion for pure-FP leaf values with direct `LDR/STR d` and `FMOV d, d`,
-     1-cycle GPR `EOR`/`AND` `FNEG`/`FABS` + NaN-exact `FCMP`+`B.cond`, `CMP #b, LSL #12`, unsigned `UDIV`/`LSRV`,
+     covering all 77 MIR opcodes (hardware FP `d2..d7, d16..d29` register promotion for pure-FP leaf AND non-leaf `SCRATCH7` values with direct `LDR/STR d`, `FMOV d, d`, and single-rounding `FMADD`,
+     1-insn integer `MADD`/`MSUB`, 1-cycle GPR `EOR`/`AND` `FNEG`/`FABS` + NaN-exact `FCMP`+`B.cond`, `CMP #b, LSL #12`, unsigned `UDIV`/`LSRV`,
      1-insn `CBZ`/`CBNZ` zero-compare branches, unrolled branchless 16B/32B `OP_ALLOCA`,
      1-insn immediate shifts/masks/`EXTR` 32&64-bit `ROR`, register-indexed `LDRB`/`STRB` with `WZR` zero-stores),
-     12-reg zero-prologue `LEAF_FAST`, 20-reg `LEAF_20` (`x0..x7`, `x12..x15`, `x20..x27`) for call-free functions with allocas or >12 regs,
-     exact liveness-driven caller-saved `SCRATCH4` + `A64_FN_SCRATCH_X0` (zero-`MOV` single-arg `BL` directly in `x0`),
+     15-reg zero-prologue `LEAF_FAST` (`x0..x8`, `x12..x17`), 23-reg `LEAF_23` (`x0..x8`, `x12..x17`, `x20..x27`) for call-free functions with allocas or >15 regs,
+     exact liveness-driven 7-scratch caller-saved `SCRATCH7` (`x12..x17, x8` or `x0, x12..x17`) + `A64_FN_SCRATCH_X0` (zero-`MOV` single-arg `BL` directly in `x0`),
      fixed-SP frame elision, early-exit shrink-wrapping, and `MAP_JIT` execution.
 9. **Zero-Linker Standalone Mach-O Emitter ([src/macho.rs](src/macho.rs))**:
    - Emits standalone, ad-hoc FIPS 180-4 SHA-256 signed (`LC_CODE_SIGNATURE`, verified by `/usr/bin/codesign`)
@@ -108,9 +109,9 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-18 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+19 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`, `matrix_fma_linalg`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 
@@ -119,7 +120,7 @@ plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and 
 ```sh
 cargo build --release
 
-# Run full test suite + 18-program real-Rust differential gauntlet (100% offline)
+# Run full test suite + 19-program real-Rust differential gauntlet (100% offline)
 cargo test --offline
 
 # Run native ARM64 compute benchmark vs rustc -O0 and rustc -O2

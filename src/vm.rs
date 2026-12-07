@@ -492,6 +492,24 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 bytes[0] = val;
                 pc += 1;
             }
+            OP_MADD => {
+                let d = (imm as u32 & 0xFF) as usize;
+                regs[fp + a] = regs[fp + b].wrapping_mul(regs[fp + c]).wrapping_add(regs[fp + d]);
+                pc += 1;
+            }
+            OP_MSUB => {
+                let d = (imm as u32 & 0xFF) as usize;
+                regs[fp + a] = regs[fp + d].wrapping_sub(regs[fp + b].wrapping_mul(regs[fp + c]));
+                pc += 1;
+            }
+            OP_FMADD => {
+                let d = (imm as u32 & 0xFF) as usize;
+                let fb = f64::from_bits(regs[fp + b] as u64);
+                let fc = f64::from_bits(regs[fp + c] as u64);
+                let fd = f64::from_bits(regs[fp + d] as u64);
+                regs[fp + a] = fb.mul_add(fc, fd).to_bits() as i64;
+                pc += 1;
+            }
             OP_EXTERN_CALL => {
                 let ret = match imm {
                     BUILTIN_PRINT_I64 => {
@@ -777,6 +795,9 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                         "  {:05}: {:12} r{} = pc:{:05}(base=r{}, argc={})\n",
                         pc, name, a, imm as u32, b, c
                     ));
+                }
+                OP_MADD | OP_MSUB | OP_FMADD => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}, r{}\n", pc, name, a, b, c, imm as u32 & 0xFF));
                 }
                 _ => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}\n", pc, name, a, b, c));

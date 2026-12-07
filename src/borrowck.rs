@@ -133,6 +133,8 @@ const BCK_HASH_EXTEND: u32 = 0xaa7d_7949;
 const BCK_HASH_SWAP: u32 = 0x64ed_874e;
 const BCK_HASH_REVERSE: u32 = 0x2150_6c05;
 const BCK_HASH_FILL: u32 = 0xb1ea_6248;
+const BCK_HASH_AS_MUT_SLICE: u32 = 0x68c0_f791;
+const BCK_HASH_SPLIT_AT_MUT: u32 = 0xa95e_3cbc;
 
 const BCK_HASH_PRINTLN: u32 = 0x18bf_f8a6;
 const BCK_HASH_EPRINTLN: u32 = 0xf275_020d;
@@ -876,6 +878,8 @@ fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_SWAP
             | BCK_HASH_REVERSE
             | BCK_HASH_FILL
+            | BCK_HASH_AS_MUT_SLICE
+            | BCK_HASH_SPLIT_AT_MUT
     )
 }
 

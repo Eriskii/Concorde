@@ -923,6 +923,8 @@ inline uint2 lex_sync_start(device const uchar* src, uint src_len, uint cid, uin
                 if (clen >= 3u) {
                     p += clen;
                 }
+            } else if (prev == 'b' && cur == '"' && !is_ident_cont(src[start - 2u])) {
+                p = scan_string_end(src, p, src_len);
             } else if (is_op_char(prev) && is_op_char(cur)) {
                 // `cid > 0` implies `start >= 64 >= 32`. Scan forward over the 32 bytes before
                 // `start` to locate the beginning of the contiguous operator run, then replay.
@@ -1144,6 +1146,8 @@ kernel void lex_fast_count(
             if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
                 uint clen = match_char_len(src, p + 1u, src_len);
                 p += (clen >= 3u) ? (1u + clen) : 1u;
+            } else if (c == 'b' && p + 1u < src_len && src[p + 1u] == '"') {
+                p = scan_string_end_fast(src, src_words, p + 1u, src_len);
             } else {
                 p = scan_ident_end(src, p, src_len);
             }
@@ -1232,6 +1236,14 @@ kernel void lex_fast_emit(
                     p += 1u + clen;
                     continue;
                 }
+            } else if (c == 'b' && p + 1u < src_len && src[p + 1u] == '"') {
+                uint next_p = scan_string_end_fast(src, src_words, p + 1u, src_len);
+                uint idx = base + count;
+                out_tokens[idx] = Token{TOK_STRING, p, next_p - p, 0u};
+                out_hi32[idx] = 1u;
+                count++;
+                p = next_p;
+                continue;
             }
             uint kind = TOK_IDENT;
             uint data = 0u;
@@ -1371,6 +1383,8 @@ kernel void lex_chunk_count(
                 if (c == 'b' && p + 1u < src_len && src[p + 1u] == '\'') {
                     uint clen = match_char_len(src, p + 1u, src_len);
                     p += (clen >= 3u) ? (1u + clen) : 1u;
+                } else if (c == 'b' && p + 1u < src_len && src[p + 1u] == '"') {
+                    p = scan_string_end(src, p + 1u, src_len);
                 } else {
                     p = scan_ident_end(src, p, src_len);
                 }
@@ -1456,6 +1470,14 @@ kernel void lex_chunk_emit(
                         p += 1u + clen;
                         continue;
                     }
+                } else if (c == 'b' && p + 1u < src_len && src[p + 1u] == '"') {
+                    uint next_p = scan_string_end(src, p + 1u, src_len);
+                    uint idx = base + count;
+                    out_tokens[idx] = Token{TOK_STRING, p, next_p - p, 0u};
+                    out_hi32[idx] = 1u;
+                    count++;
+                    p = next_p;
+                    continue;
                 }
                 uint kind = TOK_IDENT;
                 uint data = 0u;

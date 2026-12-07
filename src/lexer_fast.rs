@@ -828,6 +828,24 @@ pub fn cpu_reference_lex(src: &[u8]) -> Vec<(u32, u32, u32, u32, u32)> {
             continue;
         }
 
+        // Byte string literal (`b"..."`)
+        if c == b'b' && p + 1 < n && src[p + 1] == b'"' {
+            let start = p;
+            p += 2;
+            while p < n {
+                if src[p] == b'\\' && p + 1 < n {
+                    p += 2;
+                } else if src[p] == b'"' {
+                    p += 1;
+                    break;
+                } else {
+                    p += 1;
+                }
+            }
+            out.push((TOK_STRING, start as u32, (p - start) as u32, 0, 1));
+            continue;
+        }
+
         // Byte char literal (`b'x'`, `b'\n'`, `b'\xHH'`)
         if c == b'b' && p + 1 < n && src[p + 1] == b'\'' {
             let clen = match_char_len_cpu(src, p + 1);
@@ -1671,6 +1689,18 @@ mod tests {
                     if clen >= 3 {
                         p += clen;
                     }
+                } else if prev == b'b' && cur == b'"' && !is_ident_cont(src[start - 2]) {
+                    p += 1;
+                    while p < src.len() {
+                        if src[p] == b'\\' && p + 1 < src.len() {
+                            p += 2;
+                        } else if src[p] == b'"' {
+                            p += 1;
+                            break;
+                        } else {
+                            p += 1;
+                        }
+                    }
                 } else if is_op_char_sim(prev) && is_op_char_sim(cur) {
                     let win = start - 32;
                     let mut run_start = start;
@@ -1877,6 +1907,28 @@ mod tests {
                             p += 1 + clen;
                             continue;
                         }
+                    } else if c == b'b' && p + 1 < n && src[p + 1] == b'"' {
+                        let s = p;
+                        p += 2;
+                        while p < n {
+                            if (p & 3) == 0 && p + 4 <= n {
+                                let w = words[p >> 2];
+                                if (swar_has_zero_byte(w ^ 0x2222_2222) | swar_has_zero_byte(w ^ 0x5C5C_5C5C)) == 0 {
+                                    p += 4;
+                                    continue;
+                                }
+                            }
+                            if src[p] == b'\\' && p + 1 < n {
+                                p += 2;
+                            } else if src[p] == b'"' {
+                                p += 1;
+                                break;
+                            } else {
+                                p += 1;
+                            }
+                        }
+                        chunk_toks.push((TOK_STRING, s as u32, (p - s) as u32, 0, 1));
+                        continue;
                     }
                     let s = p;
                     p += 1;
@@ -2111,6 +2163,56 @@ mod tests {
             s.push_str(src);
             let exp = cpu_reference_lex(s.as_bytes());
             assert_eq!(sim_parallel_gpu_lex(s.as_bytes(), FAST_LEX_CHUNK_SIZE), exp, "64B mismatch at pad={}", pad);
+            assert_eq!(sim_parallel_gpu_lex(s.as_bytes(), LEX_CHUNK_SIZE), exp, "256B mismatch at pad={}", pad);
+        }
+    }
+
+    #[test]
+    fn test_byte_string_literals_and_chunk_boundaries() {
+        let src = r#"let a = b"GET"; let b = b"hello\"world\\end\x00"; let long = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_extra"; let c = ab"not_byte";"#;
+        let toks = cpu_reference_lex(src.as_bytes());
+        // Check `b"GET"` -> TOK_STRING with hi32 = 1
+        assert_eq!(toks[3].0, TOK_STRING);
+        assert_eq!(toks[3].4, 1);
+        assert_eq!(&src[toks[3].1 as usize..(toks[3].1 + toks[3].2) as usize], r#"b"GET""#);
+        // Check escaped `b"..."` -> TOK_STRING with hi32 = 1
+        assert_eq!(toks[8].0, TOK_STRING);
+        assert_eq!(toks[8].4, 1);
+        // Check `ab"not_byte"` -> TOK_IDENT("ab") followed by regular TOK_STRING(hi32 = 0)
+        let n = toks.len();
+        assert_eq!(toks[n - 3].0, TOK_IDENT);
+        assert_eq!(toks[n - 2].0, TOK_STRING);
+        assert_eq!(toks[n - 2].4, 0);
+
+        // Verify exact chunk-boundary sync when `b` and `"` straddle 64B and 256B boundaries
+        // (including both short and >64B multi-chunk byte strings!).
+        for pad in 50..72usize {
+            let mut s = " ".repeat(pad);
+            s.push_str(src);
+            let exp = cpu_reference_lex(s.as_bytes());
+            assert_eq!(
+                sim_parallel_gpu_lex(s.as_bytes(), FAST_LEX_CHUNK_SIZE),
+                exp,
+                "64B b\"...\" mismatch at pad={}",
+                pad
+            );
+            assert_eq!(
+                sim_parallel_gpu_lex(s.as_bytes(), LEX_CHUNK_SIZE),
+                exp,
+                "256B b\"...\" mismatch at pad={}",
+                pad
+            );
+        }
+        for pad in 244..264usize {
+            let mut s = " ".repeat(pad);
+            s.push_str(src);
+            let exp = cpu_reference_lex(s.as_bytes());
+            assert_eq!(
+                sim_parallel_gpu_lex(s.as_bytes(), FAST_LEX_CHUNK_SIZE),
+                exp,
+                "64B(256) mismatch at pad={}",
+                pad
+            );
             assert_eq!(sim_parallel_gpu_lex(s.as_bytes(), LEX_CHUNK_SIZE), exp, "256B mismatch at pad={}", pad);
         }
     }

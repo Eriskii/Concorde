@@ -831,6 +831,72 @@ pub fn lex_pre_tokens(src: &str) -> Result<Vec<PreTok>, String> {
             }
         }
 
+        // Raw byte string literal `br"..."` or `br#"..."#` -> normalized to `b"..."`
+        if c == b'b' && p + 2 < n && bytes[p + 1] == b'r' && (bytes[p + 2] == b'"' || bytes[p + 2] == b'#') {
+            let start = p;
+            let mut q = p + 2;
+            let mut hashes = 0usize;
+            while q < n && bytes[q] == b'#' {
+                hashes += 1;
+                q += 1;
+            }
+            if q < n && bytes[q] == b'"' {
+                q += 1;
+                let content_start = q;
+                let mut closed = None;
+                while q < n {
+                    if bytes[q] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes && q + 1 + matched < n && bytes[q + 1 + matched] == b'#' {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            closed = Some((q, q + 1 + hashes));
+                            break;
+                        }
+                    }
+                    q += 1;
+                }
+                let Some((content_end, next_p)) = closed else {
+                    return Err("unterminated raw byte string literal".to_string());
+                };
+                let mut normalized = String::with_capacity(content_end - content_start + 3);
+                normalized.push('b');
+                normalized.push_str(&escape_as_rust_string(&src[content_start..content_end]));
+                out.push(PreTok { kind: PreTokKind::String, text: normalized, span_start: start, span_end: next_p });
+                p = next_p;
+                continue;
+            }
+        }
+
+        // Byte string literal `b"..."`
+        if c == b'b' && p + 1 < n && bytes[p + 1] == b'"' {
+            let start = p;
+            p += 2;
+            let mut closed = false;
+            while p < n {
+                if bytes[p] == b'\\' && p + 1 < n {
+                    p += 2;
+                } else if bytes[p] == b'"' {
+                    p += 1;
+                    closed = true;
+                    break;
+                } else {
+                    p += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated byte string literal".to_string());
+            }
+            out.push(PreTok {
+                kind: PreTokKind::String,
+                text: src[start..p].to_string(),
+                span_start: start,
+                span_end: p,
+            });
+            continue;
+        }
+
         // Raw string literal `r"..."` or `r#"..."#`
         if c == b'r' && p + 1 < n && (bytes[p + 1] == b'"' || bytes[p + 1] == b'#') {
             let start = p;
@@ -1266,9 +1332,10 @@ fn puncts_could_merge(prev: &str, cur: &str) -> bool {
 }
 
 fn needs_space(prev: &PreTok, cur: &PreTok) -> bool {
-    // Always separate two word-like tokens.
+    // Always separate two word-like tokens (including `b"..."` / `b'x'` prefixes after keywords).
     let prev_word = matches!(prev.kind, PreTokKind::Ident | PreTokKind::Int | PreTokKind::Lifetime);
-    let cur_word = matches!(cur.kind, PreTokKind::Ident | PreTokKind::Int | PreTokKind::Lifetime);
+    let cur_word = matches!(cur.kind, PreTokKind::Ident | PreTokKind::Int | PreTokKind::Lifetime)
+        || (matches!(cur.kind, PreTokKind::String | PreTokKind::Char) && cur.text.starts_with('b'));
     if prev_word && cur_word {
         return true;
     }
@@ -3741,6 +3808,9 @@ pub enum Option<T> {
 }
 
 impl<T> Option<T> {
+    pub fn default() -> Self {
+        Option::<T>::None
+    }
     pub fn is_some(&self) -> bool {
         match self {
             Option::<T>::Some(_) => true,
@@ -3839,6 +3909,9 @@ pub struct Vec<T> {
 
 impl<T> Vec<T> {
     pub fn new() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn default() -> Self {
         Self { ptr: 0, len: 0, cap: 0 }
     }
     pub fn with_capacity(cap: usize) -> Self {
@@ -3987,6 +4060,9 @@ pub enum OptionI64 {
 }
 
 impl OptionI64 {
+    pub fn default() -> Self {
+        OptionI64::None
+    }
     pub fn is_some(&self) -> bool {
         match self {
             OptionI64::Some(_) => true,
@@ -4025,6 +4101,9 @@ pub struct VecI64 {
 
 impl VecI64 {
     pub fn new() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn default() -> Self {
         Self { ptr: 0, len: 0, cap: 0 }
     }
     pub fn with_capacity(cap: i64) -> Self {
@@ -4146,6 +4225,9 @@ pub struct String {
 
 impl String {
     pub fn new() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn default() -> Self {
         Self { ptr: 0, len: 0, cap: 0 }
     }
     pub fn with_capacity(cap: usize) -> Self {
@@ -4854,9 +4936,408 @@ fn infer_let_turbofish(tokens: &[PreTok]) -> Vec<PreTok> {
     out
 }
 
+/// Build the default-value expression tokens for a field type `ty_toks` inside `#[derive(Default)]`.
+fn build_default_expr_tokens(ty_toks: &[PreTok]) -> Option<Vec<PreTok>> {
+    if ty_toks.is_empty() {
+        return None;
+    }
+    // Single identifier primitive or user type
+    if ty_toks.len() == 1 && ty_toks[0].kind == PreTokKind::Ident {
+        let t = ty_toks[0].text.as_str();
+        let expr = match t {
+            "i64" | "isize" => "0i64",
+            "u64" | "usize" => "0u64",
+            "i32" => "0i32",
+            "u32" => "0u32",
+            "u8" => "0u8",
+            "f64" | "f32" => "0.0",
+            "bool" => "false",
+            "char" => "'\\0'",
+            _ => return lex_pre_tokens(&format!("{}::default()", t)).ok(),
+        };
+        return lex_pre_tokens(expr).ok();
+    }
+    // `&str`, `&'static str`, `&[u8]`, `&'static [u8]`
+    if ty_toks[0].is_punct("&") {
+        let mut k = 1usize;
+        if k < ty_toks.len() && ty_toks[k].kind == PreTokKind::Lifetime {
+            k += 1;
+        }
+        if k + 1 == ty_toks.len() && ty_toks[k].is_ident("str") {
+            return lex_pre_tokens("\"\"").ok();
+        }
+        if k + 2 < ty_toks.len()
+            && ty_toks[k].kind == PreTokKind::LBracket
+            && ty_toks[k + 1].is_ident("u8")
+            && ty_toks[k + 2].kind == PreTokKind::RBracket
+        {
+            return lex_pre_tokens("b\"\"").ok();
+        }
+        return None;
+    }
+    // Fixed array `[ElemTy; N]` -> `[<default(ElemTy)>; N]`
+    if ty_toks[0].kind == PreTokKind::LBracket && ty_toks.last().map(|t| t.kind) == Some(PreTokKind::RBracket) {
+        let inner = &ty_toks[1..ty_toks.len() - 1];
+        let mut depth = 0usize;
+        let mut semi_pos = None;
+        for (idx, tok) in inner.iter().enumerate() {
+            match tok.kind {
+                PreTokKind::LBracket | PreTokKind::LParen => depth += 1,
+                PreTokKind::RBracket | PreTokKind::RParen => depth = depth.saturating_sub(1),
+                _ if depth == 0 && tok.is_punct(";") => {
+                    semi_pos = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let sp = semi_pos?;
+        let elem_def = build_default_expr_tokens(&inner[..sp])?;
+        let mut out = Vec::new();
+        out.push(PreTok::synth(PreTokKind::LBracket, "[".to_string()));
+        out.extend(elem_def);
+        out.push(PreTok::punct(";"));
+        out.extend_from_slice(&inner[sp + 1..]);
+        out.push(PreTok::synth(PreTokKind::RBracket, "]".to_string()));
+        return Some(out);
+    }
+    // Unit `()` or tuple `(T0, T1, ...)`
+    if ty_toks[0].kind == PreTokKind::LParen && ty_toks.last().map(|t| t.kind) == Some(PreTokKind::RParen) {
+        let inner = &ty_toks[1..ty_toks.len() - 1];
+        if inner.is_empty() {
+            return lex_pre_tokens("()").ok();
+        }
+        let mut out = Vec::new();
+        out.push(PreTok::synth(PreTokKind::LParen, "(".to_string()));
+        let mut depth = 0usize;
+        let mut angle = 0usize;
+        let mut seg_start = 0usize;
+        let mut elem_count = 0usize;
+        for (idx, tok) in inner.iter().enumerate() {
+            match tok.kind {
+                PreTokKind::LParen | PreTokKind::LBracket => depth += 1,
+                PreTokKind::RParen | PreTokKind::RBracket => depth = depth.saturating_sub(1),
+                _ if depth == 0 && tok.is_punct("<") => angle += 1,
+                _ if depth == 0 && tok.is_punct(">") => angle = angle.saturating_sub(1),
+                _ if depth == 0 && tok.is_punct(">>") => angle = angle.saturating_sub(2),
+                _ if depth == 0 && angle == 0 && tok.is_punct(",") => {
+                    if idx > seg_start {
+                        if elem_count > 0 {
+                            out.push(PreTok::punct(","));
+                        }
+                        out.extend(build_default_expr_tokens(&inner[seg_start..idx])?);
+                        elem_count += 1;
+                    }
+                    seg_start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if seg_start < inner.len() {
+            if elem_count > 0 {
+                out.push(PreTok::punct(","));
+            }
+            out.extend(build_default_expr_tokens(&inner[seg_start..])?);
+        }
+        out.push(PreTok::synth(PreTokKind::RParen, ")".to_string()));
+        return Some(out);
+    }
+    // Path or generic type `Type<Args...>` / `mod::Type` -> `Type::<Args...>::default()`
+    if ty_toks[0].kind == PreTokKind::Ident {
+        let mut out = Vec::new();
+        let mut inserted_turbo = false;
+        for tok in ty_toks {
+            if !inserted_turbo && tok.is_punct("<") {
+                out.push(PreTok::punct("::"));
+                inserted_turbo = true;
+            }
+            out.push(tok.clone());
+        }
+        out.push(PreTok::punct("::"));
+        out.push(PreTok::ident("default"));
+        out.push(PreTok::synth(PreTokKind::LParen, "(".to_string()));
+        out.push(PreTok::synth(PreTokKind::RParen, ")".to_string()));
+        return Some(out);
+    }
+    None
+}
+
+/// Synthesize `impl Name { pub fn default() -> Self { ... } }` immediately after any non-generic
+/// `struct` annotated with `#[derive(... Default ...)]`, prior to attribute stripping.
+pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
+    let n = tokens.len();
+    let mut out = Vec::with_capacity(n + 64);
+    let mut pending_default = false;
+    let mut i = 0usize;
+
+    while i < n {
+        // Outer attribute `#[ ... ]`
+        if tokens[i].is_punct("#") && i + 1 < n && tokens[i + 1].kind == PreTokKind::LBracket {
+            let start = i;
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            let mut in_derive = false;
+            while j < n && depth > 0 {
+                match tokens[j].kind {
+                    PreTokKind::LBracket => depth += 1,
+                    PreTokKind::RBracket => depth -= 1,
+                    PreTokKind::Ident if depth == 1 && tokens[j].text == "derive" => in_derive = true,
+                    PreTokKind::Ident if in_derive && tokens[j].text == "Default" => pending_default = true,
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.extend_from_slice(&tokens[start..j]);
+            i = j;
+            continue;
+        }
+        // Pass through `pub` / `pub(...)` while preserving `pending_default`
+        if tokens[i].is_ident("pub") {
+            out.push(tokens[i].clone());
+            i += 1;
+            if i < n && tokens[i].kind == PreTokKind::LParen {
+                let mut d = 1usize;
+                out.push(tokens[i].clone());
+                i += 1;
+                while i < n && d > 0 {
+                    if tokens[i].kind == PreTokKind::LParen {
+                        d += 1;
+                    } else if tokens[i].kind == PreTokKind::RParen {
+                        d -= 1;
+                    }
+                    out.push(tokens[i].clone());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if pending_default && tokens[i].is_ident("struct") && i + 2 < n && tokens[i + 1].kind == PreTokKind::Ident {
+            pending_default = false;
+            let sname = tokens[i + 1].text.clone();
+            // Skip generic structs `struct Foo<T>`
+            if tokens[i + 2].is_punct("<") {
+                out.push(tokens[i].clone());
+                i += 1;
+                continue;
+            }
+            if tokens[i + 2].kind == PreTokKind::LBrace {
+                // Named struct: `struct Name { f1: T1, ... }`
+                let mut j = i + 3;
+                let mut bdepth = 1usize;
+                while j < n && bdepth > 0 {
+                    if tokens[j].kind == PreTokKind::LBrace {
+                        bdepth += 1;
+                    } else if tokens[j].kind == PreTokKind::RBrace {
+                        bdepth -= 1;
+                    }
+                    j += 1;
+                }
+                let body = &tokens[i + 3..j.saturating_sub(1)];
+                out.extend_from_slice(&tokens[i..j]);
+                // Parse comma-separated fields inside `{ ... }`
+                let mut fields: Vec<(String, Vec<PreTok>)> = Vec::new();
+                let mut p = 0usize;
+                let mut all_ok = true;
+                while p < body.len() {
+                    // Skip field attributes `#[...]`
+                    while p + 1 < body.len() && body[p].is_punct("#") && body[p + 1].kind == PreTokKind::LBracket {
+                        p += 2;
+                        let mut d = 1usize;
+                        while p < body.len() && d > 0 {
+                            if body[p].kind == PreTokKind::LBracket {
+                                d += 1;
+                            } else if body[p].kind == PreTokKind::RBracket {
+                                d -= 1;
+                            }
+                            p += 1;
+                        }
+                    }
+                    // Skip `pub` / `pub(...)`
+                    if p < body.len() && body[p].is_ident("pub") {
+                        p += 1;
+                        if p < body.len() && body[p].kind == PreTokKind::LParen {
+                            p += 1;
+                            let mut d = 1usize;
+                            while p < body.len() && d > 0 {
+                                if body[p].kind == PreTokKind::LParen {
+                                    d += 1;
+                                } else if body[p].kind == PreTokKind::RParen {
+                                    d -= 1;
+                                }
+                                p += 1;
+                            }
+                        }
+                    }
+                    if p >= body.len() {
+                        break;
+                    }
+                    if body[p].kind != PreTokKind::Ident || p + 1 >= body.len() || !body[p + 1].is_punct(":") {
+                        all_ok = false;
+                        break;
+                    }
+                    let fname = body[p].text.clone();
+                    p += 2; // consume `fname :`
+                    let ty_start = p;
+                    let mut d = 0usize;
+                    let mut a = 0usize;
+                    while p < body.len() {
+                        match body[p].kind {
+                            PreTokKind::LParen | PreTokKind::LBracket | PreTokKind::LBrace => d += 1,
+                            PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace => d = d.saturating_sub(1),
+                            _ if d == 0 && body[p].is_punct("<") => a += 1,
+                            _ if d == 0 && body[p].is_punct(">") => a = a.saturating_sub(1),
+                            _ if d == 0 && body[p].is_punct(">>") => a = a.saturating_sub(2),
+                            _ if d == 0 && a == 0 && body[p].is_punct(",") => break,
+                            _ => {}
+                        }
+                        p += 1;
+                    }
+                    if let Some(def_expr) = build_default_expr_tokens(&body[ty_start..p]) {
+                        fields.push((fname, def_expr));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                    if p < body.len() && body[p].is_punct(",") {
+                        p += 1;
+                    }
+                }
+                if all_ok {
+                    if let Ok(hdr) = lex_pre_tokens(&format!("impl {} {{ pub fn default() -> Self {{ Self {{", sname)) {
+                        out.extend(hdr);
+                        for (idx, (fname, expr)) in fields.into_iter().enumerate() {
+                            if idx > 0 {
+                                out.push(PreTok::punct(","));
+                            }
+                            out.push(PreTok::ident(fname));
+                            out.push(PreTok::punct(":"));
+                            out.extend(expr);
+                        }
+                        if let Ok(tl) = lex_pre_tokens("} } }") {
+                            out.extend(tl);
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            } else if tokens[i + 2].kind == PreTokKind::LParen {
+                // Tuple struct: `struct Name(T0, T1);`
+                let mut j = i + 3;
+                let mut pdepth = 1usize;
+                while j < n && pdepth > 0 {
+                    if tokens[j].kind == PreTokKind::LParen {
+                        pdepth += 1;
+                    } else if tokens[j].kind == PreTokKind::RParen {
+                        pdepth -= 1;
+                    }
+                    j += 1;
+                }
+                let close_paren = j.saturating_sub(1);
+                if j < n && tokens[j].is_punct(";") {
+                    j += 1;
+                }
+                let body = &tokens[i + 3..close_paren];
+                out.extend_from_slice(&tokens[i..j]);
+                let mut elems: Vec<Vec<PreTok>> = Vec::new();
+                let mut p = 0usize;
+                let mut all_ok = true;
+                while p < body.len() {
+                    if body[p].is_ident("pub") {
+                        p += 1;
+                        if p < body.len() && body[p].kind == PreTokKind::LParen {
+                            p += 1;
+                            let mut d = 1usize;
+                            while p < body.len() && d > 0 {
+                                if body[p].kind == PreTokKind::LParen {
+                                    d += 1;
+                                } else if body[p].kind == PreTokKind::RParen {
+                                    d -= 1;
+                                }
+                                p += 1;
+                            }
+                        }
+                    }
+                    if p >= body.len() {
+                        break;
+                    }
+                    let ty_start = p;
+                    let mut d = 0usize;
+                    let mut a = 0usize;
+                    while p < body.len() {
+                        match body[p].kind {
+                            PreTokKind::LParen | PreTokKind::LBracket | PreTokKind::LBrace => d += 1,
+                            PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace => d = d.saturating_sub(1),
+                            _ if d == 0 && body[p].is_punct("<") => a += 1,
+                            _ if d == 0 && body[p].is_punct(">") => a = a.saturating_sub(1),
+                            _ if d == 0 && body[p].is_punct(">>") => a = a.saturating_sub(2),
+                            _ if d == 0 && a == 0 && body[p].is_punct(",") => break,
+                            _ => {}
+                        }
+                        p += 1;
+                    }
+                    if let Some(def_expr) = build_default_expr_tokens(&body[ty_start..p]) {
+                        elems.push(def_expr);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                    if p < body.len() && body[p].is_punct(",") {
+                        p += 1;
+                    }
+                }
+                if all_ok {
+                    if let Ok(hdr) = lex_pre_tokens(&format!("impl {} {{ pub fn default() -> Self {{ Self(", sname)) {
+                        out.extend(hdr);
+                        for (idx, expr) in elems.into_iter().enumerate() {
+                            if idx > 0 {
+                                out.push(PreTok::punct(","));
+                            }
+                            out.extend(expr);
+                        }
+                        if let Ok(tl) = lex_pre_tokens(") } }") {
+                            out.extend(tl);
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            } else if tokens[i + 2].is_punct(";") {
+                // Unit struct: `struct Name;`
+                out.extend_from_slice(&tokens[i..i + 3]);
+                if let Ok(impl_toks) =
+                    lex_pre_tokens(&format!("impl {} {{ pub fn default() -> Self {{ Self }} }}", sname))
+                {
+                    out.extend(impl_toks);
+                }
+                i += 3;
+                continue;
+            }
+        }
+        if tokens[i].is_punct(";")
+            || tokens[i].kind == PreTokKind::LBrace
+            || tokens[i].kind == PreTokKind::RBrace
+            || tokens[i].is_ident("fn")
+            || tokens[i].is_ident("enum")
+            || tokens[i].is_ident("impl")
+            || tokens[i].is_ident("trait")
+            || tokens[i].is_ident("const")
+            || tokens[i].is_ident("static")
+            || tokens[i].is_ident("use")
+            || tokens[i].is_ident("type")
+            || tokens[i].is_ident("mod")
+        {
+            pending_default = false;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), String> {
     let raw_tokens = lex_pre_tokens(src)?;
     let mut copy_type_hashes = collect_derived_copy_type_hashes(&raw_tokens);
+    let raw_tokens = synthesize_derived_defaults(&raw_tokens);
     let tokens = strip_attributes(&raw_tokens);
     let tokens = expand_macro_tokens(tokens)?;
     let expanded_copy = collect_derived_copy_type_hashes(&tokens);
@@ -4865,6 +5346,7 @@ pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), Stri
             copy_type_hashes.push(h);
         }
     }
+    let tokens = synthesize_derived_defaults(&tokens);
     let tokens = strip_attributes(&tokens);
     let tokens = flatten_module_tokens(&tokens)?;
     let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);
@@ -5607,5 +6089,41 @@ mod tests {
         "#;
         let out_custom = preprocess_source(custom).expect("preprocess custom String");
         assert!(!out_custom.contains("pub fn push_str"), "user-defined String must not be clobbered:\n{}", out_custom);
+    }
+
+    #[test]
+    fn test_m14_derive_default_and_byte_raw_strings() {
+        let src = r##"
+            #[derive(Default, Copy, Clone)]
+            struct Unit;
+            #[derive(Default, Copy, Clone)]
+            struct Pair(i64, bool);
+            #[derive(Default)]
+            struct Config {
+                pub count: usize,
+                pub ratio: f64,
+                pub label: &'static str,
+                pub tag: [u8; 4],
+                pub pair: Pair,
+                pub items: Vec<i64>,
+                pub opt: Option<i64>,
+            }
+            #[derive(Default)]
+            struct Generic<T> { val: T }
+            fn main() {
+                let b1 = b"hello\x00";
+                let b2 = br#"raw "quoted" \n bytes"#;
+                let _ = (Unit::default(), Pair::default(), Config::default(), b1, b2);
+            }
+        "##;
+        let out = preprocess_source(src).expect("preprocess M14");
+        assert!(out.contains("impl Unit"), "expected Unit Default impl:\n{}", out);
+        assert!(out.contains("impl Pair"), "expected Pair Default impl:\n{}", out);
+        assert!(out.contains("impl Config"), "expected Config Default impl:\n{}", out);
+        assert!(out.contains("Vec::<i64>::default()"), "expected generic Vec field default:\n{}", out);
+        assert!(out.contains("Option::<i64>::default()"), "expected generic Option field default:\n{}", out);
+        assert!(!out.contains("impl Generic"), "generic struct must be skipped cleanly:\n{}", out);
+        assert!(out.contains("b\"raw \\\"quoted\\\" \\\\n bytes\""), "raw byte string must normalize:\n{}", out);
+        assert_lexes_cleanly(&out);
     }
 }

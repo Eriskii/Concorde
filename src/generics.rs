@@ -828,6 +828,40 @@ pub fn lex_rust_reference(src: &[u8]) -> (Vec<Token>, Vec<u32>, Vec<u32>) {
             }
             continue;
         }
+        // Byte string literal (`b"..."`)
+        if c == b'b' && p + 1 < n && src[p + 1] == b'"' {
+            let start = p;
+            p += 2;
+            while p < n {
+                if src[p] == b'\\' && p + 1 < n {
+                    p += 2;
+                } else if src[p] == b'"' {
+                    p += 1;
+                    break;
+                } else {
+                    p += 1;
+                }
+            }
+            tokens.push(Token { kind: TOK_STRING, offset: start as u32, len: (p - start) as u32, data: 0 });
+            hi32s.push(1);
+            continue;
+        }
+        // Byte char literal (`b'x'`, `b'\n'`)
+        if c == b'b' && p + 1 < n && src[p + 1] == b'\'' {
+            if p + 3 < n && src[p + 2] != b'\\' && src[p + 3] == b'\'' {
+                let ch = src[p + 2] as u32;
+                tokens.push(Token { kind: TOK_CHAR, offset: p as u32, len: 4, data: ch });
+                hi32s.push(1);
+                p += 4;
+                continue;
+            } else if p + 4 < n && src[p + 2] == b'\\' && src[p + 4] == b'\'' {
+                let ch = src[p + 3] as u32;
+                tokens.push(Token { kind: TOK_CHAR, offset: p as u32, len: 5, data: ch });
+                hi32s.push(1);
+                p += 5;
+                continue;
+            }
+        }
         // String literal
         if c == b'"' {
             let start = p;

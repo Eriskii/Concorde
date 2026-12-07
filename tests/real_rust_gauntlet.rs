@@ -1140,6 +1140,32 @@ fn immutable_slice_swap_reverse_fill_errors() {
 }
 
 #[test]
+fn gauntlet_17_http_regex_parser() {
+    verify_example_against_rustc("examples/http_regex_parser.rs", "http_regex_parser");
+}
+
+#[test]
+fn immutable_as_mut_slice_and_split_at_mut_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (idx, body) in [
+        "fn main() { let v: Vec<i64> = vec![1, 2, 3]; let s = v.as_mut_slice(); s[0] = 9; }\n",
+        "fn main() { let a = [1i64, 2, 3, 4]; let (l, _) = a.split_at_mut(2); l[0] = 9; }\n",
+        "fn main() { let v: Vec<i64> = vec![1, 2, 3]; let s = &mut v[0..2]; s[0] = 9; }\n",
+        "fn main() { let mut v: Vec<i64> = vec![1, 2, 3]; let r = &v; let s = v.as_mut_slice(); println!(\"{} {}\", r.len(), s.len()); }\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad = dir.join(format!("bad_m14_mut_{}.rs", idx));
+        fs::write(&bad, body).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "immutable/aliasing M14 mutation case {} must fail compilation", idx);
+    }
+}
+
+#[test]
 fn struct_match_requires_exhaustive_fallback() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

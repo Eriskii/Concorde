@@ -876,8 +876,13 @@ pub fn extract_string_rodata(src: &[u8], tokens: &[Token]) -> (Vec<u8>, Option<(
         let start = (t.offset as usize).min(src.len());
         let end = (start + t.len as usize).min(src.len());
         let raw = &src[start..end];
-        let inner =
-            if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' { &raw[1..raw.len() - 1] } else { raw };
+        let inner = if raw.len() >= 3 && raw[0] == b'b' && raw[1] == b'"' && raw[raw.len() - 1] == b'"' {
+            &raw[2..raw.len() - 1]
+        } else if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
         let str_off = rodata.len() as u32;
         let mut k = 0usize;
         while k < inner.len() {
@@ -2376,6 +2381,10 @@ mod tests {
             "fe_match_subpat",
             "fe_emit_pat_binds",
             "fe_emit_seq_eq",
+            "fe_emit_aggregate_eq",
+            "fe_emit_str_trim",
+            "fe_emit_is_ascii",
+            "fe_emit_split_at",
             "fe_emit_seq_pred",
             "fe_emit_seq_swap",
             "fe_emit_seq_reverse",

@@ -1,0 +1,104 @@
+mod support;
+
+use eris_gpu::MetalContext;
+use eris_syntax::parse::{ParseLimits, Parser};
+use eris_syntax::tree;
+use support::dump::{Flat, dump_all};
+use support::{Corpus, Uploaded};
+
+pub fn parse_src(ctx: &MetalContext, parser: &Parser, src: &str) -> (Corpus, eris_syntax::parse::ParseResult) {
+    let corpus = Corpus::from_str(src);
+    let up = Uploaded::new(ctx, &corpus);
+    let batch = ctx.begin_batch().unwrap();
+    let trees = tree::encode_token_trees(ctx, &batch, &up.input()).unwrap();
+    batch.commit_and_wait().unwrap();
+    let lim = ParseLimits::for_tokens(corpus.n_tokens(), corpus.n_files());
+    let res = parser.parse(ctx, &trees, &up.input(), lim).unwrap();
+    (corpus, res)
+}
+
+fn setup() -> (MetalContext, Parser) {
+    let mut ctx = MetalContext::empty().unwrap();
+    eris_syntax::register(&mut ctx).unwrap();
+    let parser = Parser::new(&ctx).unwrap();
+    (ctx, parser)
+}
+
+#[test]
+fn parses_a_function() {
+    let (ctx, parser) = setup();
+    println!("{}", ctx.report());
+    let (corpus, res) =
+        parse_src(&ctx, &parser, "pub fn add<T: Copy>(a: T, b: &mut [u8; 3]) -> Vec<T> where T: Sized { 1 + 2 }");
+    for e in &res.errors {
+        println!("error: file {} token {} {}", e.file, e.token, e.message);
+    }
+    let f = Flat::new(&res.ast);
+    println!("nodes {} stats {:?}", res.ast.n_nodes, res.stats);
+    for i in 0..f.head.len() {
+        println!(
+            "{i}: kind {} lo {} hi {} size {} parent {}",
+            eris_syntax::ast::kind_name(f.kind(i)),
+            f.lo[i],
+            f.hi[i],
+            f.size[i],
+            f.parent[i] as i32
+        );
+    }
+    println!("{}", dump_all(&f, &corpus));
+    assert!(res.errors.is_empty());
+    f.check();
+}
+
+fn expect_ok(src: &str) {
+    let (ctx, parser) = setup();
+    let (corpus, res) = parse_src(&ctx, &parser, src);
+    for e in &res.errors {
+        let ctxs: Vec<&str> = (e.token.saturating_sub(5) as usize..(e.token as usize + 3).min(corpus.n_tokens()))
+            .map(|t| corpus.text(t))
+            .collect();
+        println!("error: token {} {} | {}", e.token, e.message, ctxs.join(" "));
+    }
+    let f = Flat::new(&res.ast);
+    if !res.errors.is_empty() {
+        println!("{}", dump_all(&f, &corpus));
+    }
+    assert!(res.errors.is_empty(), "errors parsing `{src}`");
+    f.check();
+}
+
+#[test]
+fn small_items() {
+    for src in [
+        "use super::*;",
+        "use crate::alloc::Layout;\nuse a::{b, c::d as e, f::*};",
+        "macro_rules! m { ($x:tt) => { ( $x ) } }\nmacro_rules! n ( () => () );",
+        "struct S; struct T(u8, pub i32); struct U { a: u8, pub b: Vec<u8> }",
+        "enum E { A, B(u8), C { x: i32 }, D = 5 }",
+        "impl<T: Clone> Foo for Bar<T> where T: Copy { fn f(&self) {} const X: u8 = 1; type Y = u8; }",
+        "extern crate foo as bar; extern \"C\" { fn f(x: i32, ...) -> i32; static X: u8; }",
+        "pub(crate) const fn f() {} pub unsafe extern \"C\" fn g() {} #[inline] pub(in a::b) async fn h() {}",
+        "trait T: A + B { type X: Copy; fn f(&self, x: u8) -> u8; const C: u8 = 1; }",
+        "mod a { mod b { fn f() {} } } mod c;",
+        "fn f(a: &'a mut dyn Fn(u8) -> u8 + Send, b: *const [u8], c: fn(i32) -> !, d: impl Iterator<Item = u8>) {}",
+        "type T = <U as Trait>::X; type V = Foo<'a, 3, {N + 1}, A = u8>; static mut S: u8 = 0;",
+        "foo!(a, b); bar! { x } baz![1]; a::b::c!();",
+        "fn f((a, b): (u8, u8), [x, .., y]: [u8; 4], Foo { a, b: c, .. }: Foo, &(ref x, mut y): &(u8, u8), 1..=2: u8) {}",
+    ] {
+        expect_ok(src);
+    }
+}
+
+#[test]
+fn program_size() {
+    let p = eris_syntax::grammar::build().unwrap();
+    println!(
+        "instructions {} ({} KB), sets {} ({} B), jump tables {} ({} KB)",
+        p.len(),
+        p.code.len() * 4 / 1024,
+        p.sets.len() / 4,
+        p.sets.len() * 4,
+        p.jump_tables.len() / 128,
+        p.jump_tables.len() * 4 / 1024
+    );
+}

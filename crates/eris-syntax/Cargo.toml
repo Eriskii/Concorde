@@ -1,0 +1,17 @@
+[package]
+name = "eris-syntax"
+version = "0.1.0"
+description = "GPU syntax stage: token trees, AST arena and header parser for ErisRustCompiler"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+eris-gpu.workspace = true
+eris-lex = { path = "../eris-lex" }
+
+[dev-dependencies]
+# Test-only oracles and scaffolding (see tests/support/mod.rs): proc-macro2 stands in for the GPU lexer until it lands.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "extra-traits"] }
+quote = "1"

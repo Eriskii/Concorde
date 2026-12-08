@@ -138,19 +138,16 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 
 1. **Token trees:** delimiter depth by scan, matching open/close pairs in parallel. Output `tree_match: [u32]`.
    Unbalanced delimiters are errors.
-2. **AST:** one flat arena, pre-order. Per node: `kind: u16`, `parent: u32`, `size: u32` (subtree size, so
-   children are contiguous and skippable), `tok_lo`/`tok_hi`, and a `u32` payload whose meaning depends on kind.
-   The node-kind list and payload meanings are documented in `crates/eris-syntax/AST.md`. It covers all stable
-   Rust 1.99 syntax plus the nightly syntax used by `rust-src/library`.
-3. **Parsing on the GPU, two levels:**
-   - Units are items. A first dispatch parses item headers in parallel. Fn bodies, and other large brace groups
-     found by headers, become new units for a second dispatch, so parallelism tracks the number of bodies, not
-     files.
-   - Each unit is parsed by one thread running a table-driven pushdown parser with an explicit stack in device
-     memory.
-   - Output sizes are measured, scanned, then emitted.
-   - A later upgrade can replace per-unit threads with LLP-style fully parallel parsing (Pareas, Voetter et al.
-     2022) once the AST format is stable.
+2. **AST:** one flat arena, pre-order. Per node: `head` (kind u16 + 16 flag bits), `parent: u32`, `size: u32`
+   (subtree size, so children are contiguous and skippable), `tok_lo`/`tok_hi`, and a `u32` payload whose meaning
+   depends on kind. A node's arena index is `scan(per-token node counts)[tok_lo] + j`, so units can be cut
+   anywhere and bodies parsed later merge into the same arena. The node-kind list and payload meanings are in
+   `crates/eris-syntax/AST.md`; it covers all stable Rust 1.99 syntax plus the nightly syntax in `rust-src/library`.
+3. **Parsing on the GPU:** the grammar is bytecode (assembled by a Rust DSL) run by a pushdown interpreter, one
+   thread per unit, explicit stack in device memory (grows, then reports). Units are files, large `{}` item lists
+   and item-aligned ~32-token chunks, processed in levels inside one command buffer. Bodies (fn bodies, const
+   initializers, array lengths, discriminants) are opaque leaves listed in a body table, parsed later on demand.
+   The interpreter is latency-bound (~220 ns per grammar instruction per thread), so long units dominate.
 4. Oracle: `syn` (full) parses the same file; both ASTs print to a canonical s-expression form and must match.
    Files `syn` rejects (some nightly syntax) are reported separately, not skipped silently.
 

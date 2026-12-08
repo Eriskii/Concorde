@@ -222,6 +222,11 @@ pub const OP_STORE_IDX8: u8 = 73; // *(u8*)(r[a] + r[b]) = if imm32 != 0 { 0 } e
 pub const OP_MADD: u8 = 74; // r[a] = r[b].wrapping_mul(r[c]).wrapping_add(r[imm as u8])
 pub const OP_MSUB: u8 = 75; // r[a] = r[imm as u8].wrapping_sub(r[b].wrapping_mul(r[c]))
 pub const OP_FMADD: u8 = 76; // r[a] = f64(r[b]).mul_add(f64(r[c]), f64(r[imm as u8])) (1-cycle IEEE-754 FMA)
+// Native 1-insn IEEE-754 f64 rounding opcodes (Milestone 17 -> ARM64 FRINTM/FRINTP/FRINTA/FRINTZ)
+pub const OP_FFLOOR: u8 = 77; // r[a] = f64(r[b]).floor()
+pub const OP_FCEIL: u8 = 78; // r[a] = f64(r[b]).ceil()
+pub const OP_FROUND: u8 = 79; // r[a] = f64(r[b]).round() (ties away from zero, ARM64 FRINTA)
+pub const OP_FTRUNC: u8 = 80; // r[a] = f64(r[b]).trunc()
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -445,6 +450,10 @@ pub fn op_name(op: u8) -> &'static str {
         OP_MADD => "MADD",
         OP_MSUB => "MSUB",
         OP_FMADD => "FMADD",
+        OP_FFLOOR => "FFLOOR",
+        OP_FCEIL => "FCEIL",
+        OP_FROUND => "FROUND",
+        OP_FTRUNC => "FTRUNC",
         _ => "UNKNOWN_OP",
     }
 }

@@ -370,6 +370,26 @@ inline uint a64_fsqrt(uint dd, uint dn) {
     return 0x1E61C000u | ((dn & 31u) << 5) | (dd & 31u);
 }
 
+// FRINTM Dd, Dn (floor)
+inline uint a64_frintm(uint dd, uint dn) {
+    return 0x1E654000u | ((dn & 31u) << 5) | (dd & 31u);
+}
+
+// FRINTP Dd, Dn (ceil)
+inline uint a64_frintp(uint dd, uint dn) {
+    return 0x1E64C000u | ((dn & 31u) << 5) | (dd & 31u);
+}
+
+// FRINTA Dd, Dn (round, ties away from zero)
+inline uint a64_frinta(uint dd, uint dn) {
+    return 0x1E664000u | ((dn & 31u) << 5) | (dd & 31u);
+}
+
+// FRINTZ Dd, Dn (trunc)
+inline uint a64_frintz(uint dd, uint dn) {
+    return 0x1E65C000u | ((dn & 31u) << 5) | (dd & 31u);
+}
+
 // FCMP Dn, Dm
 inline uint a64_fcmp(uint dn, uint dm) {
     return 0x1E602000u | ((dm & 31u) << 16) | ((dn & 31u) << 5);
@@ -1068,6 +1088,10 @@ kernel void arm64_measure_insns(
             count += a64_count_load_fp(fn, b) + 1u + a64_count_store_vr(fn, a);
             break;
         case OP_FSQRT:
+        case OP_FFLOOR:
+        case OP_FCEIL:
+        case OP_FROUND:
+        case OP_FTRUNC:
             count += a64_count_load_fp(fn, b) + 1u + a64_count_store_fp(fn, a);
             break;
         case OP_FADD:
@@ -1447,10 +1471,19 @@ kernel void arm64_emit_code(
             break;
         }
 
-        case OP_FSQRT: {
+        case OP_FSQRT:
+        case OP_FFLOOR:
+        case OP_FCEIL:
+        case OP_FROUND:
+        case OP_FTRUNC: {
             uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 0u, 9u);
             uint da = a64_dst_fp(fn, a, 0u);
-            arm64_words[pos++] = a64_fsqrt(da, db);
+            uint finsn = a64_fsqrt(da, db);
+            if (op == OP_FFLOOR)      finsn = a64_frintm(da, db);
+            else if (op == OP_FCEIL)  finsn = a64_frintp(da, db);
+            else if (op == OP_FROUND) finsn = a64_frinta(da, db);
+            else if (op == OP_FTRUNC) finsn = a64_frintz(da, db);
+            arm64_words[pos++] = finsn;
             a64_emit_store_fp(arm64_words, pos, fn, a, da);
             break;
         }

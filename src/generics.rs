@@ -1215,30 +1215,59 @@ pub fn cpu_reference_monomorphize(
         let mut owner_gt_tok = MONO_INVALID_U32;
         let mut scan_start = gt_tok as usize + 1;
 
-        if def_kind == GEN_KIND_IMPL && scan_start < n && orig_tokens[scan_start].kind == TOK_IDENT {
-            name_tok = scan_start as u32;
-            scan_start += 1;
-            if scan_start < n && orig_tokens[scan_start].kind == TOK_LT {
-                owner_lt_tok = scan_start as u32;
-                let mut od = 1u32;
-                for p in (owner_lt_tok as usize + 1)..n {
-                    let tk = orig_tokens[p].kind;
-                    if tk == TOK_LT {
-                        od += 1;
-                    } else if tk == TOK_GT {
-                        od -= 1;
-                        if od == 0 {
-                            owner_gt_tok = p as u32;
-                            scan_start = p + 1;
-                            break;
+        if def_kind == GEN_KIND_IMPL {
+            if scan_start < n && orig_tokens[scan_start].kind == TOK_IDENT {
+                let mut p = scan_start + 1;
+                if p < n && orig_tokens[p].kind == TOK_LT {
+                    let mut td = 1u32;
+                    for q in (p + 1)..n {
+                        let tk = orig_tokens[q].kind;
+                        if tk == TOK_LT {
+                            td += 1;
+                        } else if tk == TOK_GT {
+                            td -= 1;
+                            if td == 0 {
+                                p = q + 1;
+                                break;
+                            }
+                        } else if tk == TOK_SHR {
+                            if td <= 2 {
+                                p = q + 1;
+                                break;
+                            }
+                            td -= 2;
                         }
-                    } else if tk == TOK_SHR {
-                        if od <= 2 {
-                            owner_gt_tok = p as u32;
-                            scan_start = p + 1;
-                            break;
+                    }
+                }
+                if p < n && orig_tokens[p].kind == TOK_KW_FOR {
+                    scan_start = p + 1;
+                }
+            }
+            if scan_start < n && orig_tokens[scan_start].kind == TOK_IDENT {
+                name_tok = scan_start as u32;
+                scan_start += 1;
+                if scan_start < n && orig_tokens[scan_start].kind == TOK_LT {
+                    owner_lt_tok = scan_start as u32;
+                    let mut od = 1u32;
+                    for p in (owner_lt_tok as usize + 1)..n {
+                        let tk = orig_tokens[p].kind;
+                        if tk == TOK_LT {
+                            od += 1;
+                        } else if tk == TOK_GT {
+                            od -= 1;
+                            if od == 0 {
+                                owner_gt_tok = p as u32;
+                                scan_start = p + 1;
+                                break;
+                            }
+                        } else if tk == TOK_SHR {
+                            if od <= 2 {
+                                owner_gt_tok = p as u32;
+                                scan_start = p + 1;
+                                break;
+                            }
+                            od -= 2;
                         }
-                        od -= 2;
                     }
                 }
             }
@@ -2303,5 +2332,41 @@ mod tests {
             !code_only.contains("k--") && !code_only.contains("i--") && !code_only.contains("p--"),
             "AGX violation: backwards-decrementing loop variable found in generics.metal"
         );
+    }
+
+    #[test]
+    fn test_generic_trait_impls_and_bounds() {
+        let src = r#"
+            trait Metric {
+                fn score(&self) -> i64;
+                fn doubled(&self) -> i64 { self.score() * 2 }
+            }
+            struct Pair<T> { a: T, b: T }
+            impl<T> Pair<T> {
+                fn new(a: T, b: T) -> Self { Self { a: a, b: b } }
+            }
+            impl<T: Copy> Metric for Pair<T> where T: Copy {
+                fn score(&self) -> i64 { (self.a as i64) + (self.b as i64) }
+            }
+            fn eval<M: Metric>(m: &M) -> i64 { m.doubled() }
+            fn main() -> i64 {
+                let p: Pair<i64> = Pair::<i64>::new(10, 11);
+                eval::<Pair<i64>>(&p)
+            }
+        "#;
+        let res = run_cpu(src);
+        assert_eq!(res.num_generic_defs, 4); // Pair, inherent impl, trait impl, eval
+        let pair_i64_hash = mangle_name("Pair", &["i64"]).0;
+        let metric_hash = fnv1a_32(b"Metric");
+        // Verify concrete `impl Metric for Pair__i64` was emitted!
+        let has_trait_impl = res.tokens.windows(4).any(|w| {
+            w[0].kind == TOK_KW_IMPL
+                && w[1].kind == TOK_IDENT
+                && w[1].data == metric_hash
+                && w[2].kind == TOK_KW_FOR
+                && w[3].kind == TOK_IDENT
+                && w[3].data == pair_i64_hash
+        });
+        assert!(has_trait_impl, "expected specialized `impl Metric for Pair__i64` in output tokens");
     }
 }

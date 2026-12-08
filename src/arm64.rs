@@ -415,6 +415,30 @@ pub mod enc {
         0x1E61_C000 | ((dn & 31) << 5) | (dd & 31)
     }
 
+    /// `FRINTM Dd, Dn` (IEEE-754 floor: round toward -inf)
+    #[inline]
+    pub const fn frintm(dd: u32, dn: u32) -> u32 {
+        0x1E65_4000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    /// `FRINTP Dd, Dn` (IEEE-754 ceil: round toward +inf)
+    #[inline]
+    pub const fn frintp(dd: u32, dn: u32) -> u32 {
+        0x1E64_C000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    /// `FRINTA Dd, Dn` (IEEE-754 round: nearest, ties away from zero — matches Rust `f64::round`)
+    #[inline]
+    pub const fn frinta(dd: u32, dn: u32) -> u32 {
+        0x1E66_4000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
+    /// `FRINTZ Dd, Dn` (IEEE-754 trunc: round toward zero)
+    #[inline]
+    pub const fn frintz(dd: u32, dn: u32) -> u32 {
+        0x1E65_C000 | ((dn & 31) << 5) | (dd & 31)
+    }
+
     #[inline]
     pub const fn fcmp(dn: u32, dm: u32) -> u32 {
         0x1E60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5)
@@ -828,8 +852,10 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                 OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => {}
                 OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => set_r(&mut in_s, a),
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
-                | OP_FSQRT | OP_FABS | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => set_r(&mut in_s, b),
+                | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
+                | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                    set_r(&mut in_s, b)
+                }
                 OP_STORE64 | OP_STORE8 => {
                     set_r(&mut in_s, a);
                     set_r(&mut in_s, b);
@@ -974,7 +1000,7 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
                     int_used_mask |= bit20(a_u);
                 }
-                OP_FNEG | OP_FSQRT | OP_FABS => {
+                OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
                     fp_used_mask |= bit20(a_u) | bit20(b_u);
                 }
@@ -2262,7 +2288,7 @@ mod cpu_ref {
             OP_NOT | OP_BOOL_NORM => count_load_vr(f, b) + 2 + count_store_vr(f, a),
             OP_I64_TO_F64 | OP_U64_TO_F64 => count_load_vr(f, b) + 1 + count_store_fp(f, a),
             OP_F64_TO_I64 | OP_F64_TO_U64 => count_load_fp(f, b) + 1 + count_store_vr(f, a),
-            OP_FSQRT => count_load_fp(f, b) + 1 + count_store_fp(f, a),
+            OP_FSQRT | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC => count_load_fp(f, b) + 1 + count_store_fp(f, a),
             OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
                 count_load_fp(f, b) + count_load_fp(f, c) + 1 + count_store_fp(f, a)
             }
@@ -2579,10 +2605,17 @@ mod cpu_ref {
                     emit_store_vr(out, &mut pos, f, a, ra);
                 }
             }
-            OP_FSQRT => {
+            OP_FSQRT | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC => {
                 let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
                 let da = dst_fp(f, a, 0);
-                out[pos] = fsqrt(da, db);
+                out[pos] = match op {
+                    OP_FSQRT => fsqrt(da, db),
+                    OP_FFLOOR => frintm(da, db),
+                    OP_FCEIL => frintp(da, db),
+                    OP_FROUND => frinta(da, db),
+                    OP_FTRUNC => frintz(da, db),
+                    _ => unreachable!(),
+                };
                 pos += 1;
                 emit_store_fp(out, &mut pos, f, a, da);
             }
@@ -3161,6 +3194,12 @@ mod tests {
         assert_eq!(enc::msub(9, 11, 10, 9), 0x9B0A_A569); // msub x9, x11, x10, x9
         assert_eq!(enc::fmadd(0, 1, 2, 3), 0x1F42_0C20); // fmadd d0, d1, d2, d3
         assert_eq!(enc::fmadd(16, 17, 18, 19), 0x1F52_4E30); // fmadd d16, d17, d18, d19
+        assert_eq!(enc::frintm(0, 1), 0x1E65_4020); // frintm d0, d1
+        assert_eq!(enc::frintp(0, 1), 0x1E64_C020); // frintp d0, d1
+        assert_eq!(enc::frinta(0, 1), 0x1E66_4020); // frinta d0, d1
+        assert_eq!(enc::frintz(0, 1), 0x1E65_C020); // frintz d0, d1
+        assert_eq!(enc::frintm(16, 17), 0x1E65_4230); // frintm d16, d17
+        assert_eq!(enc::frinta(16, 17), 0x1E66_4230); // frinta d16, d17
         assert_eq!(enc::and_reg(0, 0, 1), 0x8A01_0000); // and x0, x0, x1
         assert_eq!(enc::orr_reg(0, 0, 1), 0xAA01_0000); // orr x0, x0, x1
         assert_eq!(enc::eor_reg(0, 0, 1), 0xCA01_0000); // eor x0, x0, x1
@@ -3301,6 +3340,10 @@ mod tests {
             encode_insn(OP_MSUB, 16, 17, 18, 19),
             encode_insn(OP_FMADD, 10, 1, 2, 3),
             encode_insn(OP_FMADD, 16, 17, 18, 19),
+            encode_insn(OP_FFLOOR, 10, 1, 0, 0),
+            encode_insn(OP_FCEIL, 16, 17, 0, 0),
+            encode_insn(OP_FROUND, 10, 1, 0, 0),
+            encode_insn(OP_FTRUNC, 16, 17, 0, 0),
             encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
             encode_insn(OP_RET_VOID, 0, 0, 0, 0),
             encode_insn(OP_RET, 0, 0, 0, 0),

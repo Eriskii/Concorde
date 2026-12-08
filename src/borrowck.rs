@@ -138,6 +138,7 @@ const BCK_HASH_FILL: u32 = 0xb1ea_6248;
 const BCK_HASH_AS_MUT_SLICE: u32 = 0x68c0_f791;
 const BCK_HASH_SPLIT_AT_MUT: u32 = 0xa95e_3cbc;
 const BCK_HASH_GET_MUT: u32 = 0x4f8c_06ae;
+const BCK_HASH_EXTEND_FROM_SLICE: u32 = 0xfd0c_af53;
 
 const BCK_HASH_PRINTLN: u32 = 0x18bf_f8a6;
 const BCK_HASH_EPRINTLN: u32 = 0xf275_020d;
@@ -884,6 +885,7 @@ fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_AS_MUT_SLICE
             | BCK_HASH_SPLIT_AT_MUT
             | BCK_HASH_GET_MUT
+            | BCK_HASH_EXTEND_FROM_SLICE
     )
 }
 
@@ -4515,6 +4517,7 @@ mod tests {
             (b"as_mut_slice", BCK_HASH_AS_MUT_SLICE),
             (b"split_at_mut", BCK_HASH_SPLIT_AT_MUT),
             (b"get_mut", BCK_HASH_GET_MUT),
+            (b"extend_from_slice", BCK_HASH_EXTEND_FROM_SLICE),
             (b"HashMap", BCK_HASH_HASHMAP),
             (b"HashSet", BCK_HASH_HASHSET),
             (b"println", BCK_HASH_PRINTLN),

@@ -171,7 +171,7 @@ inline uint opt_scan_max_reg_plus1(device const ulong* code, uint base, uint len
                 break;
             case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
             case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
-            case OP_FNEG: case OP_FSQRT: case OP_FABS:
+            case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
             case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
                 if (a + 1u > m) m = a + 1u;
@@ -275,7 +275,7 @@ inline ulong opt_offset_insn_regs(ulong w, uint reg_off, uint arg_base, uint arg
             return encode_insn(op, ma, b, c, imm);
         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
         case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
-        case OP_FNEG: case OP_FSQRT: case OP_FABS:
+        case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
             return encode_insn(op, ma, mb, c, imm);
@@ -314,7 +314,7 @@ inline ulong opt_shift_regs_ge(ulong w, uint thresh) {
             return encode_insn(op, sa, b, c, imm);
         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
         case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
-        case OP_FNEG: case OP_FSQRT: case OP_FABS:
+        case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
             return encode_insn(op, sa, sb, c, imm);
@@ -604,6 +604,10 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_FNEG:
         case OP_FSQRT:
         case OP_FABS:
+        case OP_FFLOOR:
+        case OP_FCEIL:
+        case OP_FROUND:
+        case OP_FTRUNC:
         case OP_I64_TO_F64:
         case OP_U64_TO_F64:
         case OP_F64_TO_I64:
@@ -685,6 +689,10 @@ inline uint opt_insn_def(ulong word) {
         case OP_FNEG:
         case OP_FSQRT:
         case OP_FABS:
+        case OP_FFLOOR:
+        case OP_FCEIL:
+        case OP_FROUND:
+        case OP_FTRUNC:
         case OP_FEQ:
         case OP_FNE:
         case OP_FLT:
@@ -748,6 +756,10 @@ inline bool opt_is_pure_def(uint op) {
         case OP_FNEG:
         case OP_FSQRT:
         case OP_FABS:
+        case OP_FFLOOR:
+        case OP_FCEIL:
+        case OP_FROUND:
+        case OP_FTRUNC:
         case OP_FEQ:
         case OP_FNE:
         case OP_FLT:
@@ -1137,6 +1149,10 @@ static void opt_count_uses(
             case OP_FNEG:
             case OP_FSQRT:
             case OP_FABS:
+            case OP_FFLOOR:
+            case OP_FCEIL:
+            case OP_FROUND:
+            case OP_FTRUNC:
             case OP_I64_TO_F64:
             case OP_U64_TO_F64:
             case OP_F64_TO_I64:
@@ -1356,6 +1372,7 @@ kernel void opt_optimize_functions(
             if (op == OP_MOV || op == OP_NEG || op == OP_NOT || op == OP_BIT_NOT || op == OP_BOOL_NORM ||
                 op == OP_LOAD64 || op == OP_LOAD8 || op == OP_ADD_IMM ||
                 op == OP_FNEG || op == OP_FSQRT || op == OP_FABS ||
+                (op >= OP_FFLOOR && op <= OP_FTRUNC) ||
                 (op >= OP_I64_TO_F64 && op <= OP_F64_TO_U64) ||
                 (op >= OP_SHL_IMM && op <= OP_ROR_IMM)) {
                 uint nb = opt_resolve_copy(copy_bits, copy_src, b);
@@ -2974,7 +2991,7 @@ kernel void opt_optimize_functions(
                             break;
                         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
                         case OP_LOAD64: case OP_LOAD8: case OP_ADD_IMM:
-                        case OP_FNEG: case OP_FSQRT: case OP_FABS:
+                        case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
                             if (qb == a) qb = b;
@@ -3088,7 +3105,7 @@ kernel void opt_optimize_functions(
             }
             case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
             case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
-            case OP_FNEG: case OP_FSQRT: case OP_FABS:
+            case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
             case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM: {
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b);
@@ -3204,7 +3221,7 @@ kernel void opt_optimize_functions(
                         break;
                     case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
                     case OP_LOAD64: case OP_LOAD8: case OP_ADD_IMM:
-                    case OP_FNEG: case OP_FSQRT: case OP_FABS:
+                    case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                     case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                     case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
                         if (b < 32u) in_s |= (1u << b);
@@ -3393,7 +3410,7 @@ kernel void opt_optimize_functions(
                     a = uint(remap[a]); break;
                 case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
                 case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
-                case OP_FNEG: case OP_FSQRT: case OP_FABS:
+                case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                 case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                 case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
                     a = uint(remap[a]); b = uint(remap[b]); break;

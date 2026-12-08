@@ -192,6 +192,11 @@ constant uint OP_STORE_IDX8  = 73;
 constant uint OP_MADD        = 74;
 constant uint OP_MSUB        = 75;
 constant uint OP_FMADD       = 76;
+// Native 1-insn IEEE-754 f64 rounding opcodes (Milestone 17)
+constant uint OP_FFLOOR      = 77;
+constant uint OP_FCEIL       = 78;
+constant uint OP_FROUND      = 79;
+constant uint OP_FTRUNC      = 80;
 
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;

@@ -350,6 +350,26 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 regs[fp + a] = r.to_bits() as i64;
                 pc += 1;
             }
+            OP_FFLOOR => {
+                let r = f64::from_bits(regs[fp + b] as u64).floor();
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FCEIL => {
+                let r = f64::from_bits(regs[fp + b] as u64).ceil();
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FROUND => {
+                let r = f64::from_bits(regs[fp + b] as u64).round();
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
+            OP_FTRUNC => {
+                let r = f64::from_bits(regs[fp + b] as u64).trunc();
+                regs[fp + a] = r.to_bits() as i64;
+                pc += 1;
+            }
             OP_FEQ => {
                 let l = f64::from_bits(regs[fp + b] as u64);
                 let r = f64::from_bits(regs[fp + c] as u64);
@@ -717,8 +737,8 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 OP_LOAD_IMM | OP_LOAD_HI32 | OP_ALLOCA | OP_RODATA_ADDR => {
                     out.push_str(&format!("  {:05}: {:12} r{}, {}\n", pc, name, a, imm));
                 }
-                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_FNEG | OP_FSQRT | OP_FABS | OP_I64_TO_F64
-                | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
+                OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR
+                | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}\n", pc, name, a, b));
                 }
                 OP_ADD_IMM => {

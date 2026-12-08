@@ -1165,6 +1165,38 @@ fn gauntlet_19_matrix_fma_linalg() {
 }
 
 #[test]
+fn gauntlet_20_config_geometry_engine() {
+    verify_example_against_rustc("examples/config_geometry_engine.rs", "config_geometry_engine");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = compile_full_verbatim_pipeline(&root.join("examples/config_geometry_engine.rs"), true).unwrap();
+    let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
+    for (op, name) in [
+        (erisrustcompiler::bytecode::OP_FFLOOR, "OP_FFLOOR"),
+        (erisrustcompiler::bytecode::OP_FCEIL, "OP_FCEIL"),
+        (erisrustcompiler::bytecode::OP_FROUND, "OP_FROUND"),
+        (erisrustcompiler::bytecode::OP_FTRUNC, "OP_FTRUNC"),
+    ] {
+        assert!(
+            opt.code.iter().any(|&w| (w & 0xFF) as u8 == op),
+            "expected native 1-insn ARM64 {} in config_geometry_engine.rs",
+            name
+        );
+    }
+    // Verify immutable/aliased `extend_from_slice` is rejected by GPU Polonius borrowck
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_m17_ext.rs");
+    fs::write(
+        &bad,
+        "fn main() { let mut v: Vec<i64> = vec![1, 2]; let r = &v; v.extend_from_slice(&[3, 4]); println!(\"{}\", r.len()); }\n",
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, true);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "extend_from_slice while borrowed must fail borrowck");
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

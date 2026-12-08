@@ -2914,6 +2914,10 @@ fn resolve_use_decl(
             "__eris_mem_swap".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "replace" {
             "__eris_mem_replace".to_string()
+        } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "min" {
+            "__eris_cmp_min".to_string()
+        } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "max" {
+            "__eris_cmp_max".to_string()
         } else {
             last
         };
@@ -3166,6 +3170,15 @@ fn try_resolve_qualified_path(
             }
             if last == "replace" {
                 return Ok(Some((vec![PreTok::ident("__eris_mem_replace")], *seg_end_indices.last().unwrap())));
+            }
+        }
+        if seg_names.len() >= 3 && seg_names[seg_names.len() - 2] == "cmp" {
+            let last = *seg_names.last().unwrap();
+            if last == "min" {
+                return Ok(Some((vec![PreTok::ident("__eris_cmp_min")], *seg_end_indices.last().unwrap())));
+            }
+            if last == "max" {
+                return Ok(Some((vec![PreTok::ident("__eris_cmp_max")], *seg_end_indices.last().unwrap())));
             }
         }
         for (k, &seg) in seg_names.iter().enumerate() {
@@ -4042,6 +4055,15 @@ impl<T> Vec<T> {
             hi -= 1;
         }
     }
+    pub fn extend_from_slice(&mut self, other: &[T]) {
+        let n = other.len();
+        self.reserve(n);
+        let mut i: usize = 0;
+        while i < n {
+            self.push(other[i]);
+            i += 1;
+        }
+    }
 }
 "#;
 
@@ -4228,6 +4250,15 @@ impl VecI64 {
             __eris_store64(self.ptr, hi * 8, va);
             lo += 1;
             hi -= 1;
+        }
+    }
+    pub fn extend_from_slice(&mut self, other: &[i64]) {
+        let n = other.len();
+        self.reserve(n);
+        let mut i: usize = 0;
+        while i < n {
+            self.push(other[i]);
+            i += 1;
         }
     }
 }
@@ -5005,9 +5036,25 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
 
     // Pass 2: Detect which prelude items are referenced and NOT user-defined.
     let mut referenced = HashSet::new();
+    let mut need_opt_usize = false;
+    let mut need_opt_str = false;
+    let mut has_opt_usize_alias = false;
+    let mut has_opt_str_alias = false;
     for (idx, t) in out.iter().enumerate() {
         if t.kind != PreTokKind::Ident {
             continue;
+        }
+        if t.text == "__eris_opt_usize" {
+            has_opt_usize_alias = true;
+        } else if t.text == "__eris_opt_str" {
+            has_opt_str_alias = true;
+        }
+        if idx > 0 && out[idx - 1].is_punct(".") && idx + 1 < out.len() && out[idx + 1].kind == PreTokKind::LParen {
+            if matches!(t.text.as_str(), "find" | "rfind") {
+                need_opt_usize = true;
+            } else if matches!(t.text.as_str(), "strip_prefix" | "strip_suffix") {
+                need_opt_str = true;
+            }
         }
         // Ignore `.Option` / `.Box` field names or `Enum::Box` variant names!
         if idx > 0 && (out[idx - 1].is_punct(".") || out[idx - 1].is_punct("::")) {
@@ -5020,7 +5067,7 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
             referenced.insert(t.text.as_str());
         }
     }
-    if referenced.contains("HashMap") {
+    if referenced.contains("HashMap") || need_opt_usize || need_opt_str {
         referenced.insert("Option");
     }
 
@@ -5040,6 +5087,18 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         if referenced.contains(name) && !user_defined.contains(name) {
             prelude.push_str(code.trim());
             prelude.push_str("\n\n");
+        }
+    }
+    if need_opt_usize && !has_opt_usize_alias && !user_defined.contains("Option") {
+        if let Ok(extra) = lex_pre_tokens("type __eris_opt_usize = Option<usize>;") {
+            out.extend(extra);
+            did_rewrite = true;
+        }
+    }
+    if need_opt_str && !has_opt_str_alias && !user_defined.contains("Option") {
+        if let Ok(extra) = lex_pre_tokens("type __eris_opt_str = Option<&str>;") {
+            out.extend(extra);
+            did_rewrite = true;
         }
     }
 

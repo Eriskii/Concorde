@@ -445,7 +445,34 @@ kernel void mono_extract_generic_defs(
     uint scan_start = gt_tok + 1u;
 
     if (def_kind == GEN_KIND_IMPL) {
-        // Expect `impl<T> TypeName<T> { ... }`
+        // Support BOTH `impl<T> TypeName<T> { ... }` AND `impl<T> TraitName[<...>] for TypeName<T> { ... }`
+        if (scan_start < num_tokens && tokens[scan_start].kind == TOK_IDENT) {
+            uint p = scan_start + 1u;
+            if (p < num_tokens && tokens[p].kind == TOK_LT) {
+                uint td = 1u;
+                for (uint q = p + 1u; q < num_tokens; q++) {
+                    uint tk = tokens[q].kind;
+                    if (tk == TOK_LT) {
+                        td++;
+                    } else if (tk == TOK_GT) {
+                        td--;
+                        if (td == 0u) {
+                            p = q + 1u;
+                            break;
+                        }
+                    } else if (tk == TOK_SHR) {
+                        if (td <= 2u) {
+                            p = q + 1u;
+                            break;
+                        }
+                        td -= 2u;
+                    }
+                }
+            }
+            if (p < num_tokens && tokens[p].kind == TOK_KW_FOR) {
+                scan_start = p + 1u;
+            }
+        }
         if (scan_start < num_tokens && tokens[scan_start].kind == TOK_IDENT) {
             name_tok = scan_start;
             scan_start++;

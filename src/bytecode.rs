@@ -234,6 +234,9 @@ pub const OP_CLZ: u8 = 82; // c==0: (r[b] as u64).leading_zeros(); c==1: (r[b] a
 pub const OP_CTZ: u8 = 83; // c==0: (r[b] as u64).trailing_zeros(); c==1: (r[b] as u32).trailing_zeros()
 pub const OP_BSWAP: u8 = 84; // c==0: (r[b] as u64).swap_bytes(); c==1: (r[b] as u32).swap_bytes() as u64
 pub const OP_POPCNT: u8 = 85; // c==0: (r[b] as u64).count_ones(); c==1: (r[b] as u32).count_ones()
+// Fused compare + branchless select (Milestone 21 -> ARM64 CMP/FCMP + CSEL/FCSEL in 2 insns!)
+// imm packs: lhs = imm & 0xFF, rhs = (imm >> 8) & 0xFF, flags = (imm >> 16) & 0xFF (CMP_COND_* | CMP_FLAG_*)
+pub const OP_CMP_SELECT: u8 = 86; // r[a] = if cmp(lhs, rhs, flags) { r[b] } else { r[c] }
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -466,6 +469,7 @@ pub fn op_name(op: u8) -> &'static str {
         OP_CTZ => "CTZ",
         OP_BSWAP => "BSWAP",
         OP_POPCNT => "POPCNT",
+        OP_CMP_SELECT => "CMP_SELECT",
         _ => "UNKNOWN_OP",
     }
 }

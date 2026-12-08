@@ -1202,8 +1202,17 @@ fn gauntlet_21_text_analytics_csel() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let raw = compile_full_verbatim_pipeline(&root.join("examples/text_analytics_csel.rs"), true).unwrap();
     let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
-    let sel_cnt = opt.code.iter().filter(|&&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_SELECT).count();
-    assert!(sel_cnt >= 4, "expected branchless OP_SELECT (CSEL/FCSEL) in text_analytics_csel.rs, got {}", sel_cnt);
+    let sel_cnt = opt
+        .code
+        .iter()
+        .filter(|&&w| {
+            matches!(
+                (w & 0xFF) as u8,
+                erisrustcompiler::bytecode::OP_SELECT | erisrustcompiler::bytecode::OP_CMP_SELECT
+            )
+        })
+        .count();
+    assert!(sel_cnt >= 4, "expected branchless OP_SELECT/OP_CMP_SELECT in text_analytics_csel.rs, got {}", sel_cnt);
     // Verify immutable `.chunks_mut(k)` is rejected!
     let dir = root.join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();
@@ -1266,6 +1275,29 @@ fn gauntlet_23_sort_search_utf8_split_bits() {
         let _ = fs::remove_file(&bad);
         assert!(res.is_err(), "M20 sort safety case {} must fail compilation", idx);
     }
+}
+
+#[test]
+fn gauntlet_24_rev_iter_strings_cmp_select() {
+    verify_example_against_rustc("examples/rev_iter_strings_cmp_select.rs", "rev_iter_strings_cmp_select");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = compile_full_verbatim_pipeline(&root.join("examples/rev_iter_strings_cmp_select.rs"), true).unwrap();
+    let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
+    let cmp_sel_cnt =
+        opt.code.iter().filter(|&&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_CMP_SELECT).count();
+    assert!(cmp_sel_cnt >= 4, "expected fused OP_CMP_SELECT in rev_iter_strings_cmp_select.rs, got {}", cmp_sel_cnt);
+    // Verify borrowck catches `String::pop()` while immutably borrowed!
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_m21_str_pop.rs");
+    fs::write(
+        &bad,
+        "fn main() { let mut s = String::from(\"hi\"); let r = &s; let _ = s.pop(); println!(\"{}\", r.len()); }\n",
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, true);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "String::pop while borrowed must fail borrowck");
 }
 
 #[test]

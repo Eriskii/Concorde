@@ -439,6 +439,16 @@ mod cpu_ref {
                     let d_u = (imm as u32) & 0xFF;
                     m = m.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(d_u + 1);
                 }
+                OP_CMP_SELECT => {
+                    let u = imm as u32;
+                    let lhs_u = u & 0xFF;
+                    let rhs_u = (u >> 8) & 0xFF;
+                    let fl = ((u >> 16) & 0xFF) as u8;
+                    m = m.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(lhs_u + 1);
+                    if (fl & CMP_FLAG_IMM8) == 0 {
+                        m = m.max(rhs_u + 1);
+                    }
+                }
                 _ => {
                     m = m.max(a_u + 1).max(b_u + 1).max(c_u + 1);
                 }
@@ -513,6 +523,16 @@ mod cpu_ref {
                 let md = inline_map_reg((imm as u32 & 0xFF) as u8, reg_off, arg_base, argc, ro_mask);
                 encode_insn(op, ma, mb, mc, md as i32)
             }
+            OP_CMP_SELECT => {
+                let u = imm as u32;
+                let fl = ((u >> 16) & 0xFF) as u8;
+                let ml = inline_map_reg((u & 0xFF) as u8, reg_off, arg_base, argc, ro_mask);
+                let rhs = ((u >> 8) & 0xFF) as u8;
+                let mr =
+                    if (fl & CMP_FLAG_IMM8) == 0 { inline_map_reg(rhs, reg_off, arg_base, argc, ro_mask) } else { rhs };
+                let packed = (ml as i32) | ((mr as i32) << 8) | ((fl as i32) << 16);
+                encode_insn(op, ma, mb, mc, packed)
+            }
             _ => encode_insn(op, ma, mb, mc, imm),
         }
     }
@@ -540,6 +560,16 @@ mod cpu_ref {
                 let d = (imm as u32 & 0xFF) as u8;
                 let sd = if d >= thresh { d.wrapping_add(1) } else { d };
                 encode_insn(op, sa, sb, sc, sd as i32)
+            }
+            OP_CMP_SELECT => {
+                let u = imm as u32;
+                let fl = ((u >> 16) & 0xFF) as u8;
+                let l = (u & 0xFF) as u8;
+                let sl = if l >= thresh { l.wrapping_add(1) } else { l };
+                let r = ((u >> 8) & 0xFF) as u8;
+                let sr = if (fl & CMP_FLAG_IMM8) == 0 && r >= thresh { r.wrapping_add(1) } else { r };
+                let packed = (sl as i32) | ((sr as i32) << 8) | ((fl as i32) << 16);
+                encode_insn(op, sa, sb, sc, packed)
             }
             _ => encode_insn(op, sa, sb, sc, imm),
         }
@@ -808,6 +838,14 @@ mod cpu_ref {
             OP_STORE_IDX8 => a == r || b == r || (imm == 0 && c == r),
             OP_CALL | OP_EXTERN_CALL => c > 0 && (r as u32) >= (b as u32) && (r as u32) < (b as u32) + (c as u32),
             OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => b == r || c == r || ((imm as u32 & 0xFF) as u8) == r,
+            OP_CMP_SELECT => {
+                let u = imm as u32;
+                let fl = ((u >> 16) & 0xFF) as u8;
+                b == r
+                    || c == r
+                    || ((u & 0xFF) as u8) == r
+                    || ((fl & CMP_FLAG_IMM8) == 0 && (((u >> 8) & 0xFF) as u8) == r)
+            }
             _ => b == r || c == r,
         }
     }
@@ -823,7 +861,7 @@ mod cpu_ref {
             | OP_FMUL | OP_FDIV | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
             | OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64
             | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ
-            | OP_BSWAP | OP_POPCNT | OP_LOAD_IDX8 | OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => Some(a),
+            | OP_BSWAP | OP_POPCNT | OP_LOAD_IDX8 | OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT | OP_CMP_SELECT => Some(a),
             _ => None,
         }
     }
@@ -894,6 +932,7 @@ mod cpu_ref {
                 | OP_MSUB
                 | OP_FMADD
                 | OP_SELECT
+                | OP_CMP_SELECT
         )
     }
 
@@ -1337,6 +1376,16 @@ mod cpu_ref {
                     inc(c);
                     inc((imm as u32 & 0xFF) as u8);
                 }
+                OP_CMP_SELECT => {
+                    let u = imm as u32;
+                    let fl = ((u >> 16) & 0xFF) as u8;
+                    inc(b);
+                    inc(c);
+                    inc((u & 0xFF) as u8);
+                    if (fl & CMP_FLAG_IMM8) == 0 {
+                        inc(((u >> 8) & 0xFF) as u8);
+                    }
+                }
                 _ => {
                     inc(b);
                     inc(c);
@@ -1649,6 +1698,22 @@ mod cpu_ref {
                             b = nb;
                             c = nc;
                             imm = nd as i32;
+                            changed_ops = true;
+                        }
+                    }
+                    OP_CMP_SELECT => {
+                        let u = imm as u32;
+                        let lhs = (u & 0xFF) as u8;
+                        let rhs = ((u >> 8) & 0xFF) as u8;
+                        let fl = ((u >> 16) & 0xFF) as u8;
+                        let nb = resolve_copy(&copy_bits, &copy_src, b);
+                        let nc = resolve_copy(&copy_bits, &copy_src, c);
+                        let nl = resolve_copy(&copy_bits, &copy_src, lhs);
+                        let nr = if (fl & CMP_FLAG_IMM8) == 0 { resolve_copy(&copy_bits, &copy_src, rhs) } else { rhs };
+                        if nb != b || nc != c || nl != lhs || nr != rhs {
+                            b = nb;
+                            c = nc;
+                            imm = (nl as i32) | ((nr as i32) << 8) | ((fl as i32) << 16);
                             changed_ops = true;
                         }
                     }
@@ -3076,6 +3141,45 @@ mod cpu_ref {
                                 pc = next_pc + 1;
                                 continue;
                             }
+                        } else if nop == OP_SELECT && !(bc && cc) {
+                            let (_, sa, sb, sc, simm) = decode_insn(scratch_code[base + next_pc]);
+                            let scond = (simm as u32 & 0xFF) as u8;
+                            if scond == a && sb != a && sc != a {
+                                let dead_after = use_cnt[a as usize] == 1
+                                    || (next_pc + 1 < n
+                                        && is_dead_from(scratch_code, base, n, &leader_bits, next_pc + 1, a));
+                                if dead_after {
+                                    let cond = cmp_op_to_cond(op);
+                                    let (f_lhs, f_rhs, f_fl) =
+                                        if let Some((ib, fc)) = if cc { try_cmp_jz_imm(cond, cv) } else { None } {
+                                            (b, ib, fc)
+                                        } else if let Some((ib, fc)) =
+                                            if bc { try_cmp_jz_imm(swap_cmp_cond(cond), bv) } else { None }
+                                        {
+                                            (c, ib, fc)
+                                        } else {
+                                            (b, c, cond)
+                                        };
+                                    let packed = (f_lhs as i32) | ((f_rhs as i32) << 8) | ((f_fl as i32) << 16);
+                                    scratch_code[base + next_pc] = encode_insn(OP_CMP_SELECT, sa, sb, sc, packed);
+                                    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                                    invalidate_reg(
+                                        &mut const_bits,
+                                        &mut copy_bits,
+                                        &copy_src,
+                                        &mut ub_bits,
+                                        &mut zero_hi,
+                                        &mut shift_kind,
+                                        &mut add_bits,
+                                        &mut last_mod_pc,
+                                        &mut mem,
+                                        a,
+                                        mod_stamp,
+                                    );
+                                    pc = next_pc;
+                                    continue;
+                                }
+                            }
                         }
                     }
 
@@ -3161,6 +3265,35 @@ mod cpu_ref {
                                 pc = next_pc + 1;
                                 continue;
                             }
+                        } else if nop == OP_SELECT {
+                            let (_, sa, sb, sc, simm) = decode_insn(scratch_code[base + next_pc]);
+                            let scond = (simm as u32 & 0xFF) as u8;
+                            if scond == a && sb != a && sc != a {
+                                let dead_after = use_cnt[a as usize] == 1
+                                    || (next_pc + 1 < n
+                                        && is_dead_from(scratch_code, base, n, &leader_bits, next_pc + 1, a));
+                                if dead_after {
+                                    let ffl = fcmp_op_to_cond(op) | CMP_FLAG_FLOAT;
+                                    let packed = (b as i32) | ((c as i32) << 8) | ((ffl as i32) << 16);
+                                    scratch_code[base + next_pc] = encode_insn(OP_CMP_SELECT, sa, sb, sc, packed);
+                                    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                                    invalidate_reg(
+                                        &mut const_bits,
+                                        &mut copy_bits,
+                                        &copy_src,
+                                        &mut ub_bits,
+                                        &mut zero_hi,
+                                        &mut shift_kind,
+                                        &mut add_bits,
+                                        &mut last_mod_pc,
+                                        &mut mem,
+                                        a,
+                                        mod_stamp,
+                                    );
+                                    pc = next_pc;
+                                    continue;
+                                }
+                            }
                         }
                     }
                     invalidate_reg(
@@ -3240,6 +3373,108 @@ mod cpu_ref {
                     } else {
                         None
                     };
+                    if let Some(ch) = chosen {
+                        if ch == a {
+                            scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                            pc += 1;
+                            continue;
+                        }
+                        scratch_code[base + pc] = encode_insn(OP_MOV, a, ch, 0, 0);
+                        let cu = ch as usize;
+                        let ch_const = cu < OPT_TRACK_REGS && is_bit(&const_bits, cu);
+                        let ch_cv = if ch_const { const_val[cu] } else { 0 };
+                        let ch_zh = if cu < OPT_TRACK_REGS { zero_hi[cu] } else { 0 };
+                        invalidate_reg(
+                            &mut const_bits,
+                            &mut copy_bits,
+                            &copy_src,
+                            &mut ub_bits,
+                            &mut zero_hi,
+                            &mut shift_kind,
+                            &mut add_bits,
+                            &mut last_mod_pc,
+                            &mut mem,
+                            a,
+                            mod_stamp,
+                        );
+                        let au = a as usize;
+                        if au < OPT_TRACK_REGS {
+                            if ch_const {
+                                set_bit(&mut const_bits, au);
+                                const_val[au] = ch_cv;
+                                zero_hi[au] = val_bit_width(ch_cv);
+                            } else {
+                                if cu < OPT_TRACK_REGS {
+                                    set_bit(&mut copy_bits, au);
+                                    copy_src[au] = ch;
+                                }
+                                zero_hi[au] = ch_zh;
+                            }
+                        }
+                        pc += 1;
+                        continue;
+                    }
+                    invalidate_reg(
+                        &mut const_bits,
+                        &mut copy_bits,
+                        &copy_src,
+                        &mut ub_bits,
+                        &mut zero_hi,
+                        &mut shift_kind,
+                        &mut add_bits,
+                        &mut last_mod_pc,
+                        &mut mem,
+                        a,
+                        mod_stamp,
+                    );
+                    pc += 1;
+                    continue;
+                }
+
+                if op == OP_CMP_SELECT {
+                    let u = imm as u32;
+                    let lhs = (u & 0xFF) as u8;
+                    let rhs = ((u >> 8) & 0xFF) as u8;
+                    let fl = ((u >> 16) & 0xFF) as u8;
+                    let mut chosen: Option<u8> = None;
+                    if b == c {
+                        chosen = Some(b);
+                    } else if (fl & CMP_FLAG_FLOAT) == 0 {
+                        let lc = (lhs as usize) < OPT_TRACK_REGS && is_bit(&const_bits, lhs as usize);
+                        let rc = (fl & CMP_FLAG_IMM8) != 0
+                            || ((rhs as usize) < OPT_TRACK_REGS && is_bit(&const_bits, rhs as usize));
+                        if lc && rc {
+                            let lv = const_val[lhs as usize];
+                            let rv = if (fl & CMP_FLAG_IMM8) != 0 {
+                                if (fl & CMP_FLAG_IMM_SH12) != 0 { (rhs as i64) << 12 } else { rhs as i64 }
+                            } else {
+                                const_val[rhs as usize]
+                            };
+                            let cc_k = fl & 7;
+                            let cond_t = if (fl & CMP_FLAG_UNSIGNED) != 0 {
+                                let lu = lv as u64;
+                                let ru = rv as u64;
+                                match cc_k {
+                                    CMP_COND_EQ => lu == ru,
+                                    CMP_COND_NE => lu != ru,
+                                    CMP_COND_LT => lu < ru,
+                                    CMP_COND_GE => lu >= ru,
+                                    CMP_COND_LE => lu <= ru,
+                                    _ => lu > ru,
+                                }
+                            } else {
+                                match cc_k {
+                                    CMP_COND_EQ => lv == rv,
+                                    CMP_COND_NE => lv != rv,
+                                    CMP_COND_LT => lv < rv,
+                                    CMP_COND_GE => lv >= rv,
+                                    CMP_COND_LE => lv <= rv,
+                                    _ => lv > rv,
+                                }
+                            };
+                            chosen = Some(if cond_t { b } else { c });
+                        }
+                    }
                     if let Some(ch) = chosen {
                         if ch == a {
                             scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
@@ -4115,6 +4350,25 @@ mod cpu_ref {
                                     qimm = b as i32;
                                 }
                             }
+                            OP_CMP_SELECT => {
+                                let u = qimm as u32;
+                                let mut ql = (u & 0xFF) as u8;
+                                let mut qr = ((u >> 8) & 0xFF) as u8;
+                                let qfl = ((u >> 16) & 0xFF) as u8;
+                                if qb == a {
+                                    qb = b;
+                                }
+                                if qc == a {
+                                    qc = b;
+                                }
+                                if ql == a {
+                                    ql = b;
+                                }
+                                if (qfl & CMP_FLAG_IMM8) == 0 && qr == a {
+                                    qr = b;
+                                }
+                                qimm = (ql as i32) | ((qr as i32) << 8) | ((qfl as i32) << 16);
+                            }
                             _ => {
                                 if qb == a {
                                     qb = b;
@@ -4245,6 +4499,24 @@ mod cpu_ref {
                     add_w(&mut reg_weight, c as usize, w_pc);
                     add_w(&mut reg_weight, d, w_pc);
                 }
+                OP_CMP_SELECT => {
+                    let u = imm as u32;
+                    let lhs = (u & 0xFF) as usize;
+                    let rhs = ((u >> 8) & 0xFF) as usize;
+                    let fl = ((u >> 16) & 0xFF) as u8;
+                    set_bit(&mut used_bits, a as usize);
+                    set_bit(&mut used_bits, b as usize);
+                    set_bit(&mut used_bits, c as usize);
+                    set_bit(&mut used_bits, lhs);
+                    add_w(&mut reg_weight, a as usize, w_pc);
+                    add_w(&mut reg_weight, b as usize, w_pc);
+                    add_w(&mut reg_weight, c as usize, w_pc);
+                    add_w(&mut reg_weight, lhs, w_pc);
+                    if (fl & CMP_FLAG_IMM8) == 0 {
+                        set_bit(&mut used_bits, rhs);
+                        add_w(&mut reg_weight, rhs, w_pc);
+                    }
+                }
                 _ => {
                     set_bit(&mut used_bits, a as usize);
                     set_bit(&mut used_bits, b as usize);
@@ -4372,6 +4644,24 @@ mod cpu_ref {
                             }
                             if d < 32 {
                                 in_s |= 1u32 << d;
+                            }
+                        }
+                        OP_CMP_SELECT => {
+                            let u = imm as u32;
+                            let lhs = (u & 0xFF) as u8;
+                            let rhs = ((u >> 8) & 0xFF) as u8;
+                            let fl = ((u >> 16) & 0xFF) as u8;
+                            if b < 32 {
+                                in_s |= 1u32 << b;
+                            }
+                            if c < 32 {
+                                in_s |= 1u32 << c;
+                            }
+                            if lhs < 32 {
+                                in_s |= 1u32 << lhs;
+                            }
+                            if (fl & CMP_FLAG_IMM8) == 0 && rhs < 32 {
+                                in_s |= 1u32 << rhs;
                             }
                         }
                         _ => {
@@ -4565,6 +4855,17 @@ mod cpu_ref {
                         b = remap[b as usize];
                         c = remap[c as usize];
                         imm = remap[(imm as u32 & 0xFF) as usize] as i32;
+                    }
+                    OP_CMP_SELECT => {
+                        let u = imm as u32;
+                        let lhs = remap[(u & 0xFF) as usize];
+                        let rhs_raw = ((u >> 8) & 0xFF) as u8;
+                        let fl = ((u >> 16) & 0xFF) as u8;
+                        let rhs = if (fl & CMP_FLAG_IMM8) == 0 { remap[rhs_raw as usize] } else { rhs_raw };
+                        a = remap[a as usize];
+                        b = remap[b as usize];
+                        c = remap[c as usize];
+                        imm = (lhs as i32) | ((rhs as i32) << 8) | ((fl as i32) << 16);
                     }
                     _ => {
                         a = remap[a as usize];
@@ -5227,8 +5528,13 @@ mod tests {
 
         let f0 = &opt.functions[0];
         let s0 = &opt.code[f0.pc as usize..(f0.pc + f0.code_len) as usize];
-        let sel_cnt = s0.iter().filter(|&&w| (w & 0xFF) as u8 == OP_SELECT).count();
-        assert_eq!(sel_cnt, 2, "expected 2 OP_SELECT (2-arm diamond + 1-arm MOV):\n{}", vm::disassemble(&opt));
+        let sel_cnt = s0.iter().filter(|&&w| matches!((w & 0xFF) as u8, OP_SELECT | OP_CMP_SELECT)).count();
+        assert_eq!(sel_cnt, 2, "expected 2 selects (1 CMP_SELECT + 1 SELECT):\n{}", vm::disassemble(&opt));
+        assert!(
+            s0.iter().any(|&w| (w & 0xFF) as u8 == OP_CMP_SELECT),
+            "expected OP_LT + OP_SELECT fused into OP_CMP_SELECT:\n{}",
+            vm::disassemble(&opt)
+        );
         assert!(
             !s0.iter().any(|&w| matches!((w & 0xFF) as u8, OP_JZ | OP_JNZ | OP_JMP | OP_CMP_JZ)),
             "expected zero branches left in select_fn:\n{}",
@@ -5304,6 +5610,64 @@ mod tests {
             let exp1 = vm::execute(&prog, "zh_bits", &[v]).unwrap();
             assert_eq!(vm::execute(&opt, "zh_bits", &[v]).unwrap(), exp1);
             assert_eq!(jit.call("zh_bits", &[v]).unwrap(), exp1);
+        }
+    }
+
+    #[test]
+    fn test_opt_m21_cmp_select_fusion_and_const_fold() {
+        // 1. Int CMP + SELECT -> OP_CMP_SELECT with immediate 42; 2. Float FCMP + SELECT -> float OP_CMP_SELECT; 3. Constant fold
+        let int_fuse = vec![
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 42),
+            encode_insn(OP_LT, 3, 0, 2, 0),
+            encode_insn(OP_SELECT, 4, 0, 1, 3),
+            encode_insn(OP_RET, 4, 0, 0, 0),
+        ];
+        let fp_fuse =
+            vec![encode_insn(OP_FLT, 2, 0, 1, 0), encode_insn(OP_SELECT, 3, 0, 1, 2), encode_insn(OP_RET, 3, 0, 0, 0)];
+        let cf_cs = vec![
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 10),
+            encode_insn(OP_LOAD_IMM, 3, 0, 0, 20),
+            encode_insn(OP_CMP_SELECT, 4, 0, 1, 2 | (3 << 8) | ((CMP_COND_LT as i32) << 16)),
+            encode_insn(OP_RET, 4, 0, 0, 0),
+        ];
+        let prog = make_prog(vec![("int_fuse", 2, 5, int_fuse), ("fp_fuse", 2, 4, fp_fuse), ("cf_cs", 2, 5, cf_cs)]);
+        let opt = optimize_cpu_reference(&prog);
+
+        for (fid, name) in [(0, "int_fuse"), (1, "fp_fuse")] {
+            let f = &opt.functions[fid];
+            let sl = &opt.code[f.pc as usize..(f.pc + f.code_len) as usize];
+            assert!(
+                sl.iter().any(|&w| (w & 0xFF) as u8 == OP_CMP_SELECT),
+                "expected OP_CMP_SELECT in {}:\n{}",
+                name,
+                vm::disassemble(&opt)
+            );
+            assert!(
+                !sl.iter().any(|&w| (w & 0xFF) as u8 == OP_SELECT),
+                "expected OP_SELECT eliminated in {}:\n{}",
+                name,
+                vm::disassemble(&opt)
+            );
+        }
+        let f2 = &opt.functions[2];
+        let s2 = &opt.code[f2.pc as usize..(f2.pc + f2.code_len) as usize];
+        assert!(
+            !s2.iter().any(|&w| (w & 0xFF) as u8 == OP_CMP_SELECT),
+            "expected constant OP_CMP_SELECT folded in cf_cs:\n{}",
+            vm::disassemble(&opt)
+        );
+
+        let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+        for &(a, b) in &[(10i64, 99), (42, 99), (100, 99), (-5, 7)] {
+            assert_eq!(jit.call("int_fuse", &[a, b]).unwrap(), vm::execute(&prog, "int_fuse", &[a, b]).unwrap());
+            assert_eq!(jit.call("cf_cs", &[a, b]).unwrap(), a);
+        }
+        for &(x, y) in &[(1.5f64, 2.5f64), (3.5, 2.5), (f64::NAN, 1.0)] {
+            let args = [x.to_bits() as i64, y.to_bits() as i64];
+            assert_eq!(
+                jit.call("fp_fuse", &args).unwrap() as u64,
+                vm::execute(&prog, "fp_fuse", &args).unwrap() as u64
+            );
         }
     }
 }

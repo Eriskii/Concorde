@@ -75,11 +75,11 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.saturating_add/sub`, `.rotate_left/right`, `.pow()`, `.min()`/`.max()`/`.clamp()`, `std::cmp::{min, max}`, signed `.abs()`, hardware-backed `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.swap_bytes()`, primitive `::MIN`/`::MAX`/`::BITS`/`f64::{INFINITY, NEG_INFINITY, NAN}`, width-exact compound shifts/ops),
      `u8`/`char` ASCII methods (`is_ascii_digit/alphabetic/alphanumeric/whitespace/hexdigit/lowercase/uppercase`, `to_ascii_lowercase/uppercase`),
      deep iterative structural `==`/`!=` on tuples, structs, payload enums (`Option`, `Result`, user enums), and `Vec<T>`,
-     tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]` (in-place `.swap()`, `.reverse()`, `.fill()`, O(n log n) heapsort `.sort()`, branchless `.binary_search(&x) -> Result<usize, usize>`, `.split_at()`, `.split_at_mut()`, `.as_slice()`, `.as_mut_slice()`), strings `&str` & `String` + `.rodata` (`==`/`!=`, `.trim()`, `.trim_start()`, `.trim_end()`, `.is_ascii()`, `.as_str()`, `.split_at()`, `&string[a..b]`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.rfind()`, `.strip_prefix()`, `.strip_suffix()` with `&str` & UTF-8 `char` patterns, `.parse::<i64|i32|isize|u64|u32|usize|u8>()` with exact overflow detection, `.to_string()`, `.push_str()`, `.truncate()`),
-     `Vec<T>` indexing & sub-slicing (`v[i]`, `v[i] = x`, `v[i] += y`, `&v[a..b]`, `&mut v[a..b]`, `.as_slice()`, `.as_mut_slice()`, `.split_at()`, `.split_at_mut()`, `.swap()`, `.reverse()`, `.sort()`, `.binary_search(&x)`, `.extend_from_slice()`, `.reserve()`, `.resize()`, `.truncate()`),
+     tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]` (in-place `.swap()`, `.reverse()`, `.fill()`, O(n log n) heapsort `.sort()`, `.is_sorted()`, `.contains(&elem)`, branchless `.binary_search(&x) -> Result<usize, usize>`, `.split_at()`, `.split_at_mut()`, `.as_slice()`, `.as_mut_slice()`), strings `&str` & `String` + `.rodata` (`==`/`!=`, `.trim()`, `.trim_start()`, `.trim_end()`, `.is_ascii()`, `.as_str()`, `.split_at()`, `&string[a..b]`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.rfind()`, `.strip_prefix()`, `.strip_suffix()` with `&str` & UTF-8 `char` patterns, `.repeat(n)`, `.replace(from, to)`, `String::pop() -> Option<char>`, `.parse::<i64|i32|isize|u64|u32|usize|u8>()` with exact overflow detection, `.to_string()`, `.push_str()`, `.truncate()`),
+     `Vec<T>` indexing & sub-slicing (`let v: Vec<T> = vec![...]` typed macro inference, `v[i]`, `v[i] = x`, `v[i] += y`, `&v[a..b]`, `&mut v[a..b]`, `.as_slice()`, `.as_mut_slice()`, `.split_at()`, `.split_at_mut()`, `.swap()`, `.reverse()`, `.sort()`, `.is_sorted()`, `.contains(&elem)`, `.binary_search(&x)`, `.extend_from_slice()`, `.reserve()`, `.resize()`, `.truncate()`),
      `Option<&T>`/`Option<&mut T>` (`Some(&v)` destructuring in `if let`/`while let`/`match`, `.copied()`/`.cloned()`, polymorphic `== None`), `Option`/`Result` `.expect()` & `Result::{ok, err}`, `HashMap<K, V>`, `HashSet<K>`, `VecDeque<T>`, & `BinaryHeap<T>` (open-addressing hash tables, ring buffer deque, max-heap priority queue), `std::mem::swap`/`replace`,
      closures, `&`/`&mut` references with auto-deref (including `core::ops` `&Primitive` binary auto-deref),
-     `for` over ranges (`a..b`/`a..=b`), collections, and iterator adapters (`.iter()`, `.iter_mut()`, `.bytes()`, `.chars()`, `.lines()`, `.split_whitespace()`, `.split(pat)`, `.windows(k)`, `.chunks(k)`, `.chunks_mut(k)`, `.enumerate()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
+     `for` over ranges (`a..b`/`a..=b`), collections, and iterator adapters (`.iter()`, `.iter_mut()`, `.bytes()`, `.chars()`, `.rev()`, `.lines()`, `.split_whitespace()`, `.split(pat)`, `.windows(k)`, `.chunks(k)`, `.chunks_mut(k)`, `.enumerate()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
      and Union-Find typing.
 7. **GPU-Parallel MIR Optimizer v4 ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
    - 5-pass parallel optimizer (`opt_measure_inline` → `encode_scan_u32` → `opt_expand_inline` → `opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
@@ -88,13 +88,13 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      chained `OP_ADD_IMM` collapsing & offset folding into loads/stores, power-of-2 strength reduction (`SHL_IMM`/`LSHR_IMM`/`AND_MASK`),
      `zero_hi` bit-width tracking (redundant mask elimination), 32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass),
      `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion, automatic integer `OP_MUL` + `OP_ADD`/`OP_SUB` → `OP_MADD`/`OP_MSUB` fusion, dominating constant (`#0..255`, `<256 -> <=255`, `CMP_FLAG_IMM_SH12` `b<<12`) & dynamic-register (`idx <u len`) BCE,
-     integer & IEEE-754 float `OP_CMP_JZ` fusion (NaN-exact), branchless if-conversion (`JZ`/`JNZ` 2-arm diamond & 1-arm guarded-MOV → `OP_SELECT`, plus `CMP_JZ; ADD_IMM ±1` → `BOOL_NORM`/`NOT` + `ADD`/`SUB`),
+     integer & IEEE-754 float `OP_CMP_JZ` fusion (NaN-exact), branchless if-conversion (`JZ`/`JNZ` 2-arm diamond & 1-arm guarded-MOV → `OP_SELECT`, auto-fused with integer/float comparisons into 2-insn `OP_CMP_SELECT`, plus `CMP_JZ; ADD_IMM ±1` → `BOOL_NORM`/`NOT` + `ADD`/`SUB`),
      loop-invariant `OP_ALLOCA` hoisting to function entry when overwritten by `[val; N]` (`STORE_IDX64`/`STORE_IDX8`), direct & associative-accumulator tail-recursion elimination,
      single-arg `OP_CALL` dst/arg coalescing, CFG-worklist DCE, and cross-call liveness + loop-frequency guided register compaction.
 8. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
    - 3-pass 100% GPU-parallel AArch64 emitter (`arm64_measure_insns` → `encode_scan_u32` → `arm64_emit_code`)
-     covering all 86 MIR opcodes (hardware FP `d2..d7, d16..d29` register promotion for pure-FP leaf AND non-leaf `SCRATCH7` values with direct `LDR/STR d`, `FMOV d, d`, single-rounding `FMADD`, 1-insn `FRINTM`/`FRINTP`/`FRINTA`/`FRINTZ` rounding, and branchless `FCSEL`,
-     branchless integer `CSEL`, 1-insn integer `MADD`/`MSUB`, 1-insn hardware bit intrinsics `CLZ`/`RBIT+CLZ`/`REV` + SIMD `CNT+ADDV+UMOV` popcount, 1-cycle GPR `EOR`/`AND` `FNEG`/`FABS` + NaN-exact `FCMP`+`B.cond`, `CMP #b, LSL #12`, unsigned `UDIV`/`LSRV`,
+     covering all 87 MIR opcodes (hardware FP `d2..d7, d16..d29` register promotion for pure-FP leaf AND non-leaf `SCRATCH7` values with direct `LDR/STR d`, `FMOV d, d`, single-rounding `FMADD`, 1-insn `FRINTM`/`FRINTP`/`FRINTA`/`FRINTZ` rounding, and 2-insn fused `FCMP+FCSEL`,
+     2-insn fused `CMP+CSEL`, 1-insn integer `MADD`/`MSUB`, 1-insn hardware bit intrinsics `CLZ`/`RBIT+CLZ`/`REV` + SIMD `CNT+ADDV+UMOV` popcount, 1-cycle GPR `EOR`/`AND` `FNEG`/`FABS` + NaN-exact `FCMP`+`B.cond`, `CMP #b, LSL #12`, unsigned `UDIV`/`LSRV`,
      1-insn `CBZ`/`CBNZ` zero-compare branches, unrolled branchless 16B/32B `OP_ALLOCA`,
      1-insn immediate shifts/masks/`EXTR` 32&64-bit `ROR`, register-indexed `LDRB`/`STRB` with `WZR` zero-stores),
      15-reg zero-prologue `LEAF_FAST` (`x0..x8`, `x12..x17`), 23-reg `LEAF_23` (`x0..x8`, `x12..x17`, `x20..x27`) for call-free functions with allocas or >15 regs,
@@ -109,9 +109,9 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-23 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+24 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`, `matrix_fma_linalg`, `config_geometry_engine`, `text_analytics_csel`, `bfs_priority_format_parse`, `sort_search_utf8_split_bits`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`, `matrix_fma_linalg`, `config_geometry_engine`, `text_analytics_csel`, `bfs_priority_format_parse`, `sort_search_utf8_split_bits`, `rev_iter_strings_cmp_select`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 

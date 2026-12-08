@@ -206,6 +206,18 @@ inline uint opt_scan_max_reg_plus1(device const ulong* code, uint base, uint len
                 if (d + 1u > m) m = d + 1u;
                 break;
             }
+            case OP_CMP_SELECT: {
+                uint u = as_type<uint>(imm);
+                uint lhs = u & 0xFFu;
+                uint rhs = (u >> 8) & 0xFFu;
+                uint fl = (u >> 16) & 0xFFu;
+                if (a + 1u > m) m = a + 1u;
+                if (b + 1u > m) m = b + 1u;
+                if (c + 1u > m) m = c + 1u;
+                if (lhs + 1u > m) m = lhs + 1u;
+                if ((fl & CMP_FLAG_IMM8) == 0u && rhs + 1u > m) m = rhs + 1u;
+                break;
+            }
             default:
                 if (a + 1u > m) m = a + 1u;
                 if (b + 1u > m) m = b + 1u;
@@ -296,6 +308,14 @@ inline ulong opt_offset_insn_regs(ulong w, uint reg_off, uint arg_base, uint arg
             uint md = opt_inline_map_reg(as_type<uint>(imm) & 0xFFu, reg_off, arg_base, argc, ro_mask);
             return encode_insn(op, ma, mb, mc, int(md));
         }
+        case OP_CMP_SELECT: {
+            uint u = as_type<uint>(imm);
+            uint fl = (u >> 16) & 0xFFu;
+            uint ml = opt_inline_map_reg(u & 0xFFu, reg_off, arg_base, argc, ro_mask);
+            uint rhs = (u >> 8) & 0xFFu;
+            uint mr = ((fl & CMP_FLAG_IMM8) == 0u) ? opt_inline_map_reg(rhs, reg_off, arg_base, argc, ro_mask) : rhs;
+            return encode_insn(op, ma, mb, mc, int(ml | (mr << 8) | (fl << 16)));
+        }
         default:
             return encode_insn(op, ma, mb, mc, imm);
     }
@@ -336,6 +356,15 @@ inline ulong opt_shift_regs_ge(ulong w, uint thresh) {
             uint d = as_type<uint>(imm) & 0xFFu;
             uint sd = (d >= thresh) ? (d + 1u) : d;
             return encode_insn(op, sa, sb, sc, int(sd));
+        }
+        case OP_CMP_SELECT: {
+            uint u = as_type<uint>(imm);
+            uint fl = (u >> 16) & 0xFFu;
+            uint l = u & 0xFFu;
+            uint sl = (l >= thresh) ? (l + 1u) : l;
+            uint r = (u >> 8) & 0xFFu;
+            uint sr = ((fl & CMP_FLAG_IMM8) == 0u && r >= thresh) ? (r + 1u) : r;
+            return encode_insn(op, sa, sb, sc, int(sl | (sr << 8) | (fl << 16)));
         }
         default:
             return encode_insn(op, sa, sb, sc, imm);
@@ -647,6 +676,12 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_FMADD:
         case OP_SELECT:
             return (b == r) || (c == r) || ((as_type<uint>(imm) & 0xFFu) == r);
+        case OP_CMP_SELECT: {
+            uint u = as_type<uint>(imm);
+            uint fl = (u >> 16) & 0xFFu;
+            return (b == r) || (c == r) || ((u & 0xFFu) == r) ||
+                   ((fl & CMP_FLAG_IMM8) == 0u && (((u >> 8) & 0xFFu) == r));
+        }
         default:
             return (b == r) || (c == r);
     }
@@ -728,6 +763,7 @@ inline uint opt_insn_def(ulong word) {
         case OP_MSUB:
         case OP_FMADD:
         case OP_SELECT:
+        case OP_CMP_SELECT:
             return opt_a(word);
         default:
             return 0xFFFFFFFFu;
@@ -799,6 +835,7 @@ inline bool opt_is_pure_def(uint op) {
         case OP_MSUB:
         case OP_FMADD:
         case OP_SELECT:
+        case OP_CMP_SELECT:
             return true;
         default:
             return false;
@@ -1228,6 +1265,17 @@ static void opt_count_uses(
                 if (use_cnt[d] < 65000u) use_cnt[d]++;
                 break;
             }
+            case OP_CMP_SELECT: {
+                uint u = as_type<uint>(imm);
+                uint lhs = u & 0xFFu;
+                uint rhs = (u >> 8) & 0xFFu;
+                uint fl = (u >> 16) & 0xFFu;
+                if (use_cnt[b] < 65000u) use_cnt[b]++;
+                if (use_cnt[c] < 65000u) use_cnt[c]++;
+                if (use_cnt[lhs] < 65000u) use_cnt[lhs]++;
+                if ((fl & CMP_FLAG_IMM8) == 0u && use_cnt[rhs] < 65000u) use_cnt[rhs]++;
+                break;
+            }
             default:
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
                 if (use_cnt[c] < 65000u) use_cnt[c]++;
@@ -1523,6 +1571,18 @@ kernel void opt_optimize_functions(
                 uint nd = opt_resolve_copy(copy_bits, copy_src, d);
                 if (nb != b || nc != c || nd != d) {
                     b = nb; c = nc; imm = int(nd); changed_ops = true;
+                }
+            } else if (op == OP_CMP_SELECT) {
+                uint u = as_type<uint>(imm);
+                uint lhs = u & 0xFFu;
+                uint rhs = (u >> 8) & 0xFFu;
+                uint fl = (u >> 16) & 0xFFu;
+                uint nb = opt_resolve_copy(copy_bits, copy_src, b);
+                uint nc = opt_resolve_copy(copy_bits, copy_src, c);
+                uint nl = opt_resolve_copy(copy_bits, copy_src, lhs);
+                uint nr = ((fl & CMP_FLAG_IMM8) == 0u) ? opt_resolve_copy(copy_bits, copy_src, rhs) : rhs;
+                if (nb != b || nc != c || nl != lhs || nr != rhs) {
+                    b = nb; c = nc; imm = int(nl | (nr << 8) | (fl << 16)); changed_ops = true;
                 }
             } else if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_EQ && op <= OP_GE) ||
                        op == OP_LOAD_IDX64 || op == OP_LOAD_IDX8 ||
@@ -2513,6 +2573,36 @@ kernel void opt_optimize_functions(
                             pc = next_pc;
                             continue;
                         }
+                    } else if (nop == OP_SELECT && !(bc && cc)) {
+                        uint sa = opt_a(nw);
+                        uint sb = opt_b(nw);
+                        uint sc = opt_c(nw);
+                        uint scond = as_type<uint>(opt_imm(nw)) & 0xFFu;
+                        if (scond == a && sb != a && sc != a) {
+                            bool dead_after = (use_cnt[a] == 1u) || (
+                                (next_pc + 1u) < n &&
+                                opt_is_dead_from(scratch_code, base, n, leader_bits, next_pc + 1u, a)
+                            );
+                            if (dead_after) {
+                                uint cond = opt_cmp_op_to_cond(op);
+                                uint f_lhs = b;
+                                uint f_rhs = c;
+                                uint f_fl = cond;
+                                uint ib = 0u;
+                                uint ic = 0u;
+                                if (cc && opt_try_cmp_jz_imm(cond, cv, ib, ic)) {
+                                    f_lhs = b; f_rhs = ib; f_fl = ic;
+                                } else if (bc && opt_try_cmp_jz_imm(opt_swap_cmp_cond(cond), bv, ib, ic)) {
+                                    f_lhs = c; f_rhs = ib; f_fl = ic;
+                                }
+                                int packed = int(f_lhs | (f_rhs << 8) | (f_fl << 16));
+                                scratch_code[base + next_pc] = encode_insn(OP_CMP_SELECT, sa, sb, sc, packed);
+                                scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                                opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                                pc = next_pc - 1u;
+                                continue;
+                            }
+                        }
                     }
                 }
 
@@ -2569,6 +2659,26 @@ kernel void opt_optimize_functions(
                             pc = next_pc;
                             continue;
                         }
+                    } else if (nop == OP_SELECT) {
+                        uint sa = opt_a(nw);
+                        uint sb = opt_b(nw);
+                        uint sc = opt_c(nw);
+                        uint scond = as_type<uint>(opt_imm(nw)) & 0xFFu;
+                        if (scond == a && sb != a && sc != a) {
+                            bool dead_after = (use_cnt[a] == 1u) || (
+                                (next_pc + 1u) < n &&
+                                opt_is_dead_from(scratch_code, base, n, leader_bits, next_pc + 1u, a)
+                            );
+                            if (dead_after) {
+                                uint ffl = opt_fcmp_op_to_cond(op) | CMP_FLAG_FLOAT;
+                                int packed = int(b | (c << 8) | (ffl << 16));
+                                scratch_code[base + next_pc] = encode_insn(OP_CMP_SELECT, sa, sb, sc, packed);
+                                scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                                opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                                pc = next_pc - 1u;
+                                continue;
+                            }
+                        }
                     }
                 }
                 opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
@@ -2615,6 +2725,76 @@ kernel void opt_optimize_functions(
                 } else if (dc) {
                     has_ch = true;
                     ch = (const_val[d] != 0L) ? b : c;
+                }
+                if (has_ch) {
+                    if (ch == a) {
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        continue;
+                    }
+                    scratch_code[base + pc] = encode_insn(OP_MOV, a, ch, 0u, 0);
+                    bool ch_const = (ch < OPT_TRACK_REGS) && opt_is_bit(const_bits, ch);
+                    long ch_cv = ch_const ? const_val[ch] : 0L;
+                    uchar ch_zh = (ch < OPT_TRACK_REGS) ? zero_hi[ch] : 0;
+                    opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                    if (a < OPT_TRACK_REGS) {
+                        if (ch_const) {
+                            opt_set_bit(const_bits, a);
+                            const_val[a] = ch_cv;
+                            zero_hi[a] = opt_val_bit_width(ch_cv);
+                        } else {
+                            if (ch < OPT_TRACK_REGS) {
+                                opt_set_bit(copy_bits, a);
+                                copy_src[a] = uchar(ch);
+                            }
+                            zero_hi[a] = ch_zh;
+                        }
+                    }
+                    continue;
+                }
+                opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                continue;
+            }
+
+            if (op == OP_CMP_SELECT) {
+                uint u = as_type<uint>(imm);
+                uint lhs = u & 0xFFu;
+                uint rhs = (u >> 8) & 0xFFu;
+                uint fl = (u >> 16) & 0xFFu;
+                bool has_ch = false;
+                uint ch = 0u;
+                if (b == c) {
+                    has_ch = true;
+                    ch = b;
+                } else if ((fl & CMP_FLAG_FLOAT) == 0u) {
+                    bool lc = (lhs < OPT_TRACK_REGS) && opt_is_bit(const_bits, lhs);
+                    bool rc = ((fl & CMP_FLAG_IMM8) != 0u) || ((rhs < OPT_TRACK_REGS) && opt_is_bit(const_bits, rhs));
+                    if (lc && rc) {
+                        long lv = const_val[lhs];
+                        long rv = ((fl & CMP_FLAG_IMM8) != 0u)
+                            ? (((fl & CMP_FLAG_IMM_SH12) != 0u) ? (long(rhs) << 12) : long(rhs))
+                            : const_val[rhs];
+                        uint cc_k = fl & 7u;
+                        bool cond_t = false;
+                        if ((fl & CMP_FLAG_UNSIGNED) != 0u) {
+                            ulong lu = as_type<ulong>(lv);
+                            ulong ru = as_type<ulong>(rv);
+                            if (cc_k == CMP_COND_EQ) cond_t = (lu == ru);
+                            else if (cc_k == CMP_COND_NE) cond_t = (lu != ru);
+                            else if (cc_k == CMP_COND_LT) cond_t = (lu < ru);
+                            else if (cc_k == CMP_COND_GE) cond_t = (lu >= ru);
+                            else if (cc_k == CMP_COND_LE) cond_t = (lu <= ru);
+                            else cond_t = (lu > ru);
+                        } else {
+                            if (cc_k == CMP_COND_EQ) cond_t = (lv == rv);
+                            else if (cc_k == CMP_COND_NE) cond_t = (lv != rv);
+                            else if (cc_k == CMP_COND_LT) cond_t = (lv < rv);
+                            else if (cc_k == CMP_COND_GE) cond_t = (lv >= rv);
+                            else if (cc_k == CMP_COND_LE) cond_t = (lv <= rv);
+                            else cond_t = (lv > rv);
+                        }
+                        has_ch = true;
+                        ch = cond_t ? b : c;
+                    }
                 }
                 if (has_ch) {
                     if (ch == a) {
@@ -3310,6 +3490,18 @@ kernel void opt_optimize_functions(
                             if (qc == a) qc = b;
                             if ((as_type<uint>(qimm) & 0xFFu) == a) qimm = int(b);
                             break;
+                        case OP_CMP_SELECT: {
+                            uint u = as_type<uint>(qimm);
+                            uint ql = u & 0xFFu;
+                            uint qr = (u >> 8) & 0xFFu;
+                            uint qfl = (u >> 16) & 0xFFu;
+                            if (qb == a) qb = b;
+                            if (qc == a) qc = b;
+                            if (ql == a) ql = b;
+                            if ((qfl & CMP_FLAG_IMM8) == 0u && qr == a) qr = b;
+                            qimm = int(ql | (qr << 8) | (qfl << 16));
+                            break;
+                        }
                         default:
                             if (qb == a) qb = b;
                             if (qc == a) qc = b;
@@ -3461,6 +3653,27 @@ kernel void opt_optimize_functions(
                 reg_weight[d] = ushort(sd > 65000u ? 65000u : sd);
                 break;
             }
+            case OP_CMP_SELECT: {
+                uint u = as_type<uint>(imm);
+                uint lhs = u & 0xFFu;
+                uint rhs = (u >> 8) & 0xFFu;
+                uint fl = (u >> 16) & 0xFFu;
+                opt_set_bit(used_bits, a); opt_set_bit(used_bits, b); opt_set_bit(used_bits, c); opt_set_bit(used_bits, lhs);
+                uint sa = uint(reg_weight[a]) + w_pc;
+                reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
+                uint sb = uint(reg_weight[b]) + w_pc;
+                reg_weight[b] = ushort(sb > 65000u ? 65000u : sb);
+                uint sc = uint(reg_weight[c]) + w_pc;
+                reg_weight[c] = ushort(sc > 65000u ? 65000u : sc);
+                uint sl = uint(reg_weight[lhs]) + w_pc;
+                reg_weight[lhs] = ushort(sl > 65000u ? 65000u : sl);
+                if ((fl & CMP_FLAG_IMM8) == 0u) {
+                    opt_set_bit(used_bits, rhs);
+                    uint sr = uint(reg_weight[rhs]) + w_pc;
+                    reg_weight[rhs] = ushort(sr > 65000u ? 65000u : sr);
+                }
+                break;
+            }
             default: {
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b); opt_set_bit(used_bits, c);
                 uint sa = uint(reg_weight[a]) + w_pc;
@@ -3551,6 +3764,17 @@ kernel void opt_optimize_functions(
                         if (b < 32u) in_s |= (1u << b);
                         if (c < 32u) in_s |= (1u << c);
                         if (dm < 32u) in_s |= (1u << dm);
+                        break;
+                    }
+                    case OP_CMP_SELECT: {
+                        uint u = as_type<uint>(imm);
+                        uint lhs = u & 0xFFu;
+                        uint rhs = (u >> 8) & 0xFFu;
+                        uint fl = (u >> 16) & 0xFFu;
+                        if (b < 32u) in_s |= (1u << b);
+                        if (c < 32u) in_s |= (1u << c);
+                        if (lhs < 32u) in_s |= (1u << lhs);
+                        if ((fl & CMP_FLAG_IMM8) == 0u && rhs < 32u) in_s |= (1u << rhs);
                         break;
                     }
                     default:
@@ -3728,6 +3952,16 @@ kernel void opt_optimize_functions(
                     a = uint(remap[a]); b = uint(remap[b]); c = uint(remap[c]);
                     imm = int(uint(remap[as_type<uint>(imm) & 0xFFu]));
                     break;
+                case OP_CMP_SELECT: {
+                    uint u = as_type<uint>(imm);
+                    uint lhs = uint(remap[u & 0xFFu]);
+                    uint rhs_raw = (u >> 8) & 0xFFu;
+                    uint fl = (u >> 16) & 0xFFu;
+                    uint rhs = ((fl & CMP_FLAG_IMM8) == 0u) ? uint(remap[rhs_raw]) : rhs_raw;
+                    a = uint(remap[a]); b = uint(remap[b]); c = uint(remap[c]);
+                    imm = int(lhs | (rhs << 8) | (fl << 16));
+                    break;
+                }
                 default:
                     a = uint(remap[a]); b = uint(remap[b]); c = uint(remap[c]);
                     break;

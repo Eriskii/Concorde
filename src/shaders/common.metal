@@ -204,6 +204,8 @@ constant uint OP_CLZ         = 82;
 constant uint OP_CTZ         = 83;
 constant uint OP_BSWAP       = 84;
 constant uint OP_POPCNT      = 85;
+// Fused compare + branchless select (Milestone 21 -> ARM64 CMP/FCMP + CSEL/FCSEL)
+constant uint OP_CMP_SELECT  = 86;
 
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;

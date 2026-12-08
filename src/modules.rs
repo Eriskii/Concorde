@@ -4433,6 +4433,33 @@ impl String {
             self.push_byte(b);
         }
     }
+    pub fn pop(&mut self) -> Option<char> {
+        if self.len == 0 {
+            return Option::<char>::None;
+        }
+        let mut pos = self.len - 1;
+        while pos > 0 && ((__eris_load8(self.ptr, pos) as u32) & 0xC0) == 0x80 {
+            pos -= 1;
+        }
+        let b0 = __eris_load8(self.ptr, pos) as u32;
+        let cp: u32 = if b0 < 0x80 {
+            b0
+        } else if b0 < 0xE0 {
+            let b1 = __eris_load8(self.ptr, pos + 1) as u32;
+            ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        } else if b0 < 0xF0 {
+            let b1 = __eris_load8(self.ptr, pos + 1) as u32;
+            let b2 = __eris_load8(self.ptr, pos + 2) as u32;
+            ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        } else {
+            let b1 = __eris_load8(self.ptr, pos + 1) as u32;
+            let b2 = __eris_load8(self.ptr, pos + 2) as u32;
+            let b3 = __eris_load8(self.ptr, pos + 3) as u32;
+            ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        };
+        self.len = pos;
+        Option::<char>::Some(cp as char)
+    }
     pub fn as_str(&self) -> &str {
         __eris_make_str(self.ptr, self.len)
     }
@@ -5449,7 +5476,7 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
                 need_opt_str = true;
             } else if t.text == "binary_search" {
                 need_res_usize_usize = true;
-            } else if t.text == "to_string" {
+            } else if matches!(t.text.as_str(), "to_string" | "repeat" | "replace") {
                 referenced.insert("String");
             } else if let Some(suf) = t.text.strip_prefix("__eris_parse_") {
                 if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
@@ -5482,6 +5509,7 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         referenced.insert("Result");
     }
     if referenced.contains("Result")
+        || referenced.contains("String")
         || referenced.contains("HashMap")
         || referenced.contains("VecDeque")
         || referenced.contains("BinaryHeap")
@@ -5935,6 +5963,43 @@ fn infer_let_turbofish(tokens: &[PreTok]) -> Vec<PreTok> {
                         out.push(PreTok::punct(">"));
                         i = rhs_start + 1;
                         continue;
+                    }
+                    // Also specialize `let [mut] v: Vec<T> = vec![...];` (expanded to `{ let mut __v = Vec::<i64>::new(); ... }` or `Vec::<i64>::new()`)!
+                    if ty_name == "Vec" {
+                        let vec_i64_pos = if rhs_start + 5 < n
+                            && tokens[rhs_start].is_ident("Vec")
+                            && tokens[rhs_start + 1].is_punct("::")
+                            && tokens[rhs_start + 2].is_punct("<")
+                            && tokens[rhs_start + 3].is_ident("i64")
+                            && tokens[rhs_start + 4].is_punct(">")
+                        {
+                            Some(rhs_start)
+                        } else if rhs_start + 10 < n
+                            && tokens[rhs_start].kind == PreTokKind::LBrace
+                            && tokens[rhs_start + 1].is_ident("let")
+                            && tokens[rhs_start + 2].is_ident("mut")
+                            && tokens[rhs_start + 3].is_ident("__v")
+                            && tokens[rhs_start + 4].is_punct("=")
+                            && tokens[rhs_start + 5].is_ident("Vec")
+                            && tokens[rhs_start + 6].is_punct("::")
+                            && tokens[rhs_start + 7].is_punct("<")
+                            && tokens[rhs_start + 8].is_ident("i64")
+                            && tokens[rhs_start + 9].is_punct(">")
+                        {
+                            Some(rhs_start + 5)
+                        } else {
+                            None
+                        };
+                        if let Some(vp) = vec_i64_pos {
+                            for t in &tokens[i..=(vp + 2)] {
+                                out.push(t.clone());
+                            }
+                            for t in &tokens[(lt_pos + 1)..q] {
+                                out.push(t.clone());
+                            }
+                            i = vp + 4; // resume at `>`
+                            continue;
+                        }
                     }
                 }
             }

@@ -567,6 +567,55 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 };
                 pc += 1;
             }
+            OP_CMP_SELECT => {
+                let u = imm as u32;
+                let lhs_r = (u & 0xFF) as usize;
+                let rhs_b = ((u >> 8) & 0xFF) as usize;
+                let flags = ((u >> 16) & 0xFF) as u8;
+                let cc = flags & 7;
+                let cond_true = if (flags & CMP_FLAG_FLOAT) != 0 {
+                    let fa = f64::from_bits(regs[fp + lhs_r] as u64);
+                    let fb = f64::from_bits(regs[fp + rhs_b] as u64);
+                    match cc {
+                        CMP_COND_EQ => fa == fb,
+                        CMP_COND_NE => fa != fb,
+                        CMP_COND_LT => fa < fb,
+                        CMP_COND_GE => fa >= fb,
+                        CMP_COND_LE => fa <= fb,
+                        _ => fa > fb,
+                    }
+                } else {
+                    let lhs = regs[fp + lhs_r];
+                    let rhs = if (flags & CMP_FLAG_IMM8) != 0 {
+                        if (flags & CMP_FLAG_IMM_SH12) != 0 { (rhs_b as i64) << 12 } else { rhs_b as i64 }
+                    } else {
+                        regs[fp + rhs_b]
+                    };
+                    if (flags & CMP_FLAG_UNSIGNED) != 0 {
+                        let lu = lhs as u64;
+                        let ru = rhs as u64;
+                        match cc {
+                            CMP_COND_EQ => lu == ru,
+                            CMP_COND_NE => lu != ru,
+                            CMP_COND_LT => lu < ru,
+                            CMP_COND_GE => lu >= ru,
+                            CMP_COND_LE => lu <= ru,
+                            _ => lu > ru,
+                        }
+                    } else {
+                        match cc {
+                            CMP_COND_EQ => lhs == rhs,
+                            CMP_COND_NE => lhs != rhs,
+                            CMP_COND_LT => lhs < rhs,
+                            CMP_COND_GE => lhs >= rhs,
+                            CMP_COND_LE => lhs <= rhs,
+                            _ => lhs > rhs,
+                        }
+                    }
+                };
+                regs[fp + a] = if cond_true { regs[fp + b] } else { regs[fp + c] };
+                pc += 1;
+            }
             OP_EXTERN_CALL => {
                 let ret = match imm {
                     BUILTIN_PRINT_I64 => {
@@ -855,6 +904,24 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 }
                 OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}, r{}\n", pc, name, a, b, c, imm as u32 & 0xFF));
+                }
+                OP_CMP_SELECT => {
+                    let u = imm as u32;
+                    let lhs = u & 0xFF;
+                    let rhs = (u >> 8) & 0xFF;
+                    let fl = ((u >> 16) & 0xFF) as u8;
+                    if (fl & CMP_FLAG_IMM8) != 0 {
+                        let iv = if (fl & CMP_FLAG_IMM_SH12) != 0 { rhs << 12 } else { rhs };
+                        out.push_str(&format!(
+                            "  {:05}: {:12} r{}, r{}, r{}, (r{} fl={:#x} #{})\n",
+                            pc, name, a, b, c, lhs, fl, iv
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "  {:05}: {:12} r{}, r{}, r{}, (r{} fl={:#x} r{})\n",
+                            pc, name, a, b, c, lhs, fl, rhs
+                        ));
+                    }
                 }
                 OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
                     let wbits = if c != 0 { 32 } else { 64 };

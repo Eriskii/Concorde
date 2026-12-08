@@ -16,5 +16,15 @@ pub mod vm;
 
 pub const SHADER_COMMON: &str = include_str!("shaders/common.metal");
 pub const SHADER_SCAN: &str = include_str!("shaders/scan.metal");
-pub const SHADER_LEXER: &str = include_str!("shaders/lexer.metal");
-pub const SHADER_COMPILER: &str = include_str!("shaders/compiler.metal");
+pub const SHADER_LEXER: &str = concat!(
+    include_str!("shaders/lexer/dfa_and_scanners.metal"),
+    "\n",
+    include_str!("shaders/lexer/nums_and_sync.metal"),
+    "\n",
+    include_str!("shaders/lexer/kernels.metal"),
+);
+pub const SHADER_COMPILER: &str = concat!(
+    include_str!("shaders/compiler/extract_and_expr.metal"),
+    "\n",
+    include_str!("shaders/compiler/compile_and_pack.metal"),
+);

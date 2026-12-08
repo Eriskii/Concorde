@@ -13,7 +13,7 @@ use crate::bytecode::*;
 #[inline]
 pub(super) fn modifies_reg(w: u64, r: u8) -> bool {
     let (op, a, _, c, _) = decode_insn(w);
-    insn_def(w) == Some(r) || (op == OP_LOAD_HI32 && a == r) || (op == OP_LDP64 && c == r)
+    insn_def(w) == Some(r) || (op == OP_LOAD_HI32 && a == r) || (op == OP_LDP64 && (a == r || c == r))
 }
 
 #[inline]

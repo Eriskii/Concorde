@@ -4,7 +4,7 @@
 
 inline bool opt_sr_modifies_reg(ulong w, uint r) {
     uint op = opt_op(w);
-    return opt_insn_def(w) == r || (op == OP_LOAD_HI32 && opt_a(w) == r) || (op == OP_LDP64 && opt_c(w) == r);
+    return opt_insn_def(w) == r || (op == OP_LOAD_HI32 && opt_a(w) == r) || (op == OP_LDP64 && (opt_a(w) == r || opt_c(w) == r));
 }
 
 inline bool opt_sr_is_branch(uint op) {

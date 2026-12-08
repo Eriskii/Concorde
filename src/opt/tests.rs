@@ -879,14 +879,27 @@ fn test_opt_m24_slice_header_promo_and_loop_backedge_inversion() {
     ]);
     let opt = optimize_cpu_reference(&prog);
 
-    // Verify slice_sum promoted both [r0+0] and [r0+8] (only 2 header LOAD64s left!) AND inverted its backedge (0 JMPs!).
+    // Verify slice_sum promoted both [r0+0] and [r0+8] (2 header loads, possibly fused into 1 OP_LDP64!) AND inverted its backedge (0 JMPs!).
     let f_ss = opt.functions.iter().find(|f| f.name == "slice_sum").unwrap();
     let ss_code = &opt.code[f_ss.pc as usize..(f_ss.pc + f_ss.code_len) as usize];
-    let hdr_ld64_cnt = ss_code.iter().filter(|&&w| (w & 0xFF) as u8 == OP_LOAD64 && ((w >> 16) & 0xFF) == 0).count();
+    let hdr_ld64_cnt: usize = ss_code
+        .iter()
+        .map(|&w| {
+            let op = (w & 0xFF) as u8;
+            let b = ((w >> 16) & 0xFF) as u8;
+            if b == 0 && op == OP_LOAD64 {
+                1
+            } else if b == 0 && op == OP_LDP64 {
+                2
+            } else {
+                0
+            }
+        })
+        .sum();
     assert_eq!(
         hdr_ld64_cnt,
         2,
-        "expected slice_sum to promote [r0+0/8] leaving exactly 2 header LOAD64s:\n{}",
+        "expected slice_sum to promote [r0+0/8] leaving 2 header loads (LOAD64 or fused LDP64):\n{}",
         vm::disassemble(&opt)
     );
     let idx_ld64_cnt = ss_code.iter().filter(|&&w| (w & 0xFF) as u8 == OP_LOAD_IDX64).count();

@@ -651,3 +651,177 @@ fn test_opt_m43_v14_passes_and_safety() {
         assert_eq!(jit.call("driver_m43", &[a, b]).unwrap(), e);
     }
 }
+
+/// Milestone 45 (Opt v15-A..F): multi-round acyclic leaf inlining (<= 44), post-SROA copy-prop,
+/// IEEE-754 `FMUL x, 2.0 -> FADD x, x`, zero-growth loop-inv hoisting (64-bit FP consts, reused
+/// `LOAD_IMM`, invariant `MADD`, store-free `LOAD64` + store-bearing negative safety), gap `LDP64`
+/// fusion (+ negative safety), and `STP64`/`LDP64` scalar-slot SROA (with register-swap safety).
+#[test]
+fn test_opt_m45_v15_passes_and_safety() {
+    // 1. 15-C: IEEE-754 bit-exact `FMUL x, 2.0` -> `FADD x, x` + dead `+2.0` pair elimination.
+    let fmul_two = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 0),
+        encode_insn(OP_LOAD_HI32, 1, 0, 0, 0x4000_0000), // +2.0
+        encode_insn(OP_FMUL, 2, 0, 1, 0),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+    // 2. 15-F + 15-B: Non-escaping 24-byte `ALLOCA` with `STP64` + clobbered slot regs + `LDP64` swap!
+    //    Stores (r0, r1) at [r3+0/8], r2 at [r3+16], clobbers r0/r1, then `LDP64 r1, r0, [r3+0]` (swap!)
+    //    and returns `r0 - r1 + r2` (= original `r1 - r0 + r2`).
+    let sroa_ldp_swap = vec![
+        encode_insn(OP_ALLOCA, 3, 0, 0, 24),
+        encode_insn(OP_STP64, 3, 0, 1, 0),
+        encode_insn(OP_STORE64, 3, 2, 0, 16),
+        encode_insn(OP_ADD_IMM, 0, 0, 0, 99),
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 77),
+        encode_insn(OP_LDP64, 1, 3, 0, 0), // r1 = old r0, r0 = old r1
+        encode_insn(OP_LOAD64, 4, 3, 0, 16),
+        encode_insn(OP_SUB, 5, 0, 1, 0),
+        encode_insn(OP_ADD, 5, 5, 4, 0),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    // 3. 15-D + 15-E: Store-free loop hoisting 64-bit FP const (`1.5`), invariant `LOAD64 [r0+0]`,
+    //    and gap-aware `LDP64` across pure ALU.
+    let licm_and_gap_ldp = vec![
+        encode_insn(OP_LOAD64, 2, 0, 0, 0),
+        encode_insn(OP_ADD_IMM, 4, 1, 0, 3), // pure ALU gap (does not touch r3 or r0)
+        encode_insn(OP_LOAD64, 3, 0, 0, 8),  // gap-fuses with PC 0 -> `LDP64 r2, r3, [r0+0]`
+        encode_insn(OP_ADD, 4, 4, 2, 0),
+        encode_insn(OP_ADD, 4, 4, 3, 0),
+        encode_insn(OP_LOAD_IMM, 5, 0, 0, 0), // acc = 0
+        encode_insn(OP_LOAD_IMM, 6, 0, 0, 0), // i = 0
+        encode_insn(OP_CMP_JZ, 6, 1, CMP_COND_LT, 8),
+        // loop body (pc 8):
+        encode_insn(OP_LOAD_IMM, 7, 0, 0, 0),
+        encode_insn(OP_LOAD_HI32, 7, 0, 0, 0x3FF8_0000), // 1.5 (64-bit FP const)
+        encode_insn(OP_LOAD64, 8, 0, 0, 0),              // invariant load in store-free loop!
+        encode_insn(OP_FADD, 5, 5, 7, 0),
+        encode_insn(OP_FADD, 5, 5, 8, 0),
+        encode_insn(OP_ADD_IMM, 6, 6, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -7),
+        encode_insn(OP_F64_TO_I64, 5, 5, 0, 0),
+        encode_insn(OP_ADD, 5, 5, 4, 0),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    // 4. 15-D negative safety: store-bearing loop MUST NOT hoist `LOAD64 [r0+0]` (mutated every iter!).
+    let licm_store_safety = vec![
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0), // sum = 0
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 0), // i = 0
+        encode_insn(OP_CMP_JZ, 3, 1, CMP_COND_LT, 7),
+        encode_insn(OP_LOAD64, 4, 0, 0, 0), // reads mutated slot [r0+0]
+        encode_insn(OP_ADD, 2, 2, 4, 0),
+        encode_insn(OP_ADD_IMM, 4, 4, 0, 1),
+        encode_insn(OP_STORE64, 0, 4, 0, 0), // mutates [r0+0]!
+        encode_insn(OP_ADD_IMM, 3, 3, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -6),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+    // 5. 15-A: 3-level call chain (`leaf_a -> mid_b (34 insns acyclic) -> top_c`) verified to inline completely!
+    let leaf_a = vec![encode_insn(OP_ADD_IMM, 1, 0, 0, 7), encode_insn(OP_RET, 1, 0, 0, 0)];
+    let pc_leaf_a = (fmul_two.len() + sroa_ldp_swap.len() + licm_and_gap_ldp.len() + licm_store_safety.len()) as i32;
+    let mut mid_b = vec![encode_insn(OP_CALL, 1, 0, 1, pc_leaf_a)];
+    for _ in 0..33 {
+        mid_b.push(encode_insn(OP_ADD_IMM, 1, 1, 0, 1));
+    }
+    mid_b.push(encode_insn(OP_RET, 1, 0, 0, 0));
+    let pc_mid_b = pc_leaf_a + (leaf_a.len() as i32);
+    let top_c = vec![encode_insn(OP_CALL, 1, 0, 1, pc_mid_b), encode_insn(OP_RET, 1, 0, 0, 0)];
+    // Driver for pointer-taking functions (`licm_and_gap_ldp`, `licm_store_safety`).
+    let pc_licm = (fmul_two.len() + sroa_ldp_swap.len()) as i32;
+    let pc_safety = pc_licm + (licm_and_gap_ldp.len() as i32);
+    let driver = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 16),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 0),
+        encode_insn(OP_LOAD_HI32, 3, 0, 0, 0x3FF0_0000), // 1.0f64
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 11),
+        encode_insn(OP_STP64, 2, 3, 4, 0),
+        encode_insn(OP_MOV, 5, 2, 0, 0),
+        encode_insn(OP_MOV, 6, 0, 0, 0),
+        encode_insn(OP_CALL, 7, 5, 2, pc_licm),
+        encode_insn(OP_STORE64, 2, 1, 0, 0),
+        encode_insn(OP_MOV, 5, 2, 0, 0),
+        encode_insn(OP_MOV, 6, 0, 0, 0),
+        encode_insn(OP_CALL, 8, 5, 2, pc_safety),
+        encode_insn(OP_ADD, 7, 7, 8, 0),
+        encode_insn(OP_RET, 7, 0, 0, 0),
+    ];
+
+    let prog = make_prog(vec![
+        ("fmul_two", 1, 3, fmul_two),
+        ("sroa_ldp_swap", 3, 6, sroa_ldp_swap),
+        ("licm_and_gap_ldp", 2, 9, licm_and_gap_ldp),
+        ("licm_store_safety", 2, 5, licm_store_safety),
+        ("leaf_a", 1, 2, leaf_a),
+        ("mid_b", 1, 2, mid_b),
+        ("top_c", 1, 2, top_c),
+        ("driver_m45", 2, 9, driver),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Ok(mut ctx) = MetalContext::new(&[("scan.metal", scan::SHADER_SCAN)], scan::SCAN_KERNELS) {
+        ctx.add_library("opt", &[("opt.metal", OPT_SHADER_SRC)], OPT_KERNELS).expect("Metal opt library");
+        let gpu_opt = optimize_on_ctx(&ctx, &prog).expect("GPU opt failed").0;
+        assert_eq!(opt.code, gpu_opt.code, "M45 GPU optimizer != CPU reference!");
+    }
+
+    let c_fmul = fn_code(&opt, "fmul_two");
+    assert_eq!(count_op(c_fmul, OP_FMUL), 0, "15-C: FMUL 2.0 -> FADD:\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(c_fmul, OP_FADD), 1, "15-C: expected FADD x, x:\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(c_fmul, OP_LOAD_HI32), 0, "15-C: dead 2.0 const cleanup:\n{}", vm::disassemble(&opt));
+
+    let c_sroa = fn_code(&opt, "sroa_ldp_swap");
+    assert_eq!(count_op(c_sroa, OP_ALLOCA), 0, "15-F: ALLOCA with STP64+LDP64 SROA:\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(c_sroa, OP_LDP64), 0, "15-F: LDP64 eliminated by SROA:\n{}", vm::disassemble(&opt));
+
+    let c_licm = fn_code(&opt, "licm_and_gap_ldp");
+    assert_eq!(count_op(c_licm, OP_LDP64), 1, "15-E: gap-aware LDP64 fusion:\n{}", vm::disassemble(&opt));
+    // Verify 64-bit FP const (`LOAD_HI32`) AND store-free invariant `LOAD64` are hoisted before loop backedge target!
+    let back_idx = c_licm
+        .iter()
+        .position(|&w| (w & 0xFF) as u8 == OP_CMP_JZ && ((w >> 32) as i32) < 0)
+        .expect("expected inverted loop backedge in licm_and_gap_ldp");
+    let hdr_idx = (back_idx as i32 + ((c_licm[back_idx] >> 32) as i32)) as usize;
+    assert_eq!(
+        count_op(&c_licm[hdr_idx..=back_idx], OP_LOAD_HI32),
+        0,
+        "15-D: expected 64-bit FP const hoisted out of loop:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(&c_licm[hdr_idx..=back_idx], OP_LOAD64),
+        0,
+        "15-D: expected store-free invariant LOAD64 hoisted out of loop:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    assert_eq!(
+        count_op(fn_code(&opt, "top_c"), OP_CALL),
+        0,
+        "15-A: expected multi-round acyclic leaf inlining:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &x in &[0.0f64, -0.0, 1.0, -3.5, f64::MIN_POSITIVE, f64::from_bits(1), f64::INFINITY, f64::NEG_INFINITY] {
+        let bits = x.to_bits() as i64;
+        let e = vm::execute(&prog, "fmul_two", &[bits]).unwrap();
+        assert_eq!(vm::execute(&opt, "fmul_two", &[bits]).unwrap(), e, "vm fmul_two({x})");
+        assert_eq!(jit.call("fmul_two", &[bits]).unwrap(), e, "jit fmul_two({x})");
+    }
+    let nan_res = jit.call("fmul_two", &[f64::NAN.to_bits() as i64]).unwrap();
+    assert!(f64::from_bits(nan_res as u64).is_nan());
+    for &(a, b, c) in &[(10i64, 30, 5), (-7, 42, 100), (0, 0, -1)] {
+        let e = vm::execute(&prog, "sroa_ldp_swap", &[a, b, c]).unwrap();
+        assert_eq!(vm::execute(&opt, "sroa_ldp_swap", &[a, b, c]).unwrap(), e);
+        assert_eq!(jit.call("sroa_ldp_swap", &[a, b, c]).unwrap(), e);
+    }
+    for &(n, init) in &[(0i64, 5i64), (1, 10), (6, 3)] {
+        let e = vm::execute(&prog, "driver_m45", &[n, init]).unwrap();
+        assert_eq!(vm::execute(&opt, "driver_m45", &[n, init]).unwrap(), e, "vm driver({n},{init})");
+        assert_eq!(jit.call("driver_m45", &[n, init]).unwrap(), e, "jit driver({n},{init})");
+    }
+    for &x in &[-5i64, 0, 100] {
+        let e = vm::execute(&prog, "top_c", &[x]).unwrap();
+        assert_eq!(vm::execute(&opt, "top_c", &[x]).unwrap(), e);
+        assert_eq!(jit.call("top_c", &[x]).unwrap(), e);
+    }
+}

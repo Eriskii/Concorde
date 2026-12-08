@@ -505,16 +505,19 @@ pub(crate) fn verify_example_against_rustc(rel_path: &str, bin_name: &str) {
             (out_code, out_lens, out_max_regs, out_pcs)
         };
         let (mut sh_code, mut sh_lens, mut sh_max_regs, mut sh_pcs) = run_opt_round(&raw_prog.code, &metas);
-        let metas1: Vec<OptFnMeta> = (0..num_fns)
-            .map(|rank| OptFnMeta {
-                old_pc: sh_pcs[rank],
-                old_len: sh_lens[rank],
-                param_count: metas[rank].param_count,
-                old_max_regs: sh_max_regs[rank],
-            })
-            .collect();
-        if erisrustcompiler::opt::has_inlineable_leaf_call(&sh_code, &metas1) {
-            (sh_code, sh_lens, sh_max_regs, sh_pcs) = run_opt_round(&sh_code, &metas1);
+        for _round in 1..4 {
+            let cur_metas: Vec<OptFnMeta> = (0..num_fns)
+                .map(|rank| OptFnMeta {
+                    old_pc: sh_pcs[rank],
+                    old_len: sh_lens[rank],
+                    param_count: metas[rank].param_count,
+                    old_max_regs: sh_max_regs[rank],
+                })
+                .collect();
+            if !erisrustcompiler::opt::has_inlineable_leaf_call(&sh_code, &cur_metas) {
+                break;
+            }
+            (sh_code, sh_lens, sh_max_regs, sh_pcs) = run_opt_round(&sh_code, &cur_metas);
         }
         assert_eq!(
             sh_code, prog.code,

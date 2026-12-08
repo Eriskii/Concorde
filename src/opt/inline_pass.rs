@@ -1,7 +1,10 @@
 //! Bitset/bit-width utilities and Pass O0A/O0C parallel small-leaf inliner (1:1 mirror of `defs.metal` + `inline_pass.metal`).
 
 use super::analysis::insn_def;
-use super::{OPT_MAX_FN_INSNS, OPT_MAX_INLINE_CALLEE, OPT_MAX_INLINE_FN_INSNS, OPT_TRE_SLACK, OptFnMeta};
+use super::{
+    OPT_MAX_FN_INSNS, OPT_MAX_INLINE_ACYCLIC_CALLEE, OPT_MAX_INLINE_CALLEE, OPT_MAX_INLINE_FN_INSNS, OPT_TRE_SLACK,
+    OptFnMeta,
+};
 use crate::bytecode::*;
 
 #[inline]
@@ -104,11 +107,12 @@ fn inline_callee_body_len(
     let _ = (call_pc, caller_len, peeled_self);
     let cm = fn_metas[cid];
     let clen = cm.old_len as usize;
-    if cid == fid || clen == 0 || clen > OPT_MAX_INLINE_CALLEE || cm.param_count > 8 || cm.old_max_regs > 48 {
+    if cid == fid || clen == 0 || clen > OPT_MAX_INLINE_ACYCLIC_CALLEE || cm.param_count > 8 || cm.old_max_regs > 48 {
         return 0;
     }
     let cbase = cm.old_pc as usize;
     let mut early_rets = 0usize;
+    let mut has_backedge = false;
     for i in 0..clen {
         let (op, _a, _b, _c, imm) = decode_insn(in_code[cbase + i]);
         if matches!(op, OP_CALL | OP_EXTERN_CALL | OP_ALLOCA | OP_RODATA_ADDR) {
@@ -119,6 +123,9 @@ fn inline_callee_body_len(
             if t < 0 || (t as usize) > clen {
                 return 0;
             }
+            if imm <= 0 {
+                has_backedge = true;
+            }
         }
         if i + 1 < clen {
             if op == OP_RET {
@@ -127,6 +134,9 @@ fn inline_callee_body_len(
         } else if !matches!(op, OP_RET | OP_RET_VOID) {
             return 0;
         }
+    }
+    if has_backedge && clen > OPT_MAX_INLINE_CALLEE {
+        return 0;
     }
     clen + early_rets
 }
@@ -492,7 +502,7 @@ pub fn expand_inline_one_fn(
 
     cur = 0;
     peeled_self = false;
-    let mut callee_map = [0u16; OPT_MAX_INLINE_CALLEE];
+    let mut callee_map = [0u16; OPT_MAX_INLINE_ACYCLIC_CALLEE];
     for pc in 0..n {
         let mut w = in_code[fn_m.old_pc as usize + pc];
         let (op, a, b, c, imm) = decode_insn(w);

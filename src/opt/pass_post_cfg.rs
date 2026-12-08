@@ -904,11 +904,22 @@ pub(super) fn pass_post_cfg(
         &mut old_to_new,
     );
 
-    // 3e6. Opt v13-C: Non-escaping small-`ALLOCA` SROA (`&str` literals, `Option`/`Result`, `Vec3`).
-    live = super::pass_loop_ext::opt_sroa_local_alloca(scratch_code, base, live, fn_meta.param_count, &mut old_to_new);
+    // 3e6. Opt v13-C / v15-F: Non-escaping small-`ALLOCA` SROA w/ `LDP64`/`STP64` & scalar-slot promotion.
+    live = super::pass_sroa::opt_sroa_local_alloca(
+        scratch_code,
+        base,
+        live,
+        fn_meta.param_count,
+        scratch_cap,
+        &mut max_reg_plus1,
+        &mut old_to_new,
+    );
 
     // 3e7. Opt v14-E: Basic-block CSE for repeated `LOAD_IMM + MADD` base pointers (unlocks `LDP64`/`STP64`).
     live = super::pass_post_v14::opt_cse_madd_base_ptrs(scratch_code, base, live, &mut max_reg_plus1, &mut old_to_new);
+
+    // 3e8. Opt v15: Post-SROA copy-prop, `FMUL 2.0 -> FADD`, zero-growth loop-inv hoisting, & gap `LDP64` fusion.
+    live = super::pass_post_v15::opt_post_v15_passes(scratch_code, base, live, &mut max_reg_plus1, &mut old_to_new);
 
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `opt_fuse_ldp_stp`).
     live = fuse_ldp_stp(scratch_code, base, live, &mut old_to_new);

@@ -28,8 +28,9 @@ struct OptFnMeta {
     uint old_max_regs;
 };
 
-constant uint OPT_MAX_FN_INSNS        = 2048u;
-constant uint OPT_MAX_INLINE_CALLEE   = 32u;
+constant uint OPT_MAX_FN_INSNS             = 2048u;
+constant uint OPT_MAX_INLINE_CALLEE        = 32u;
+constant uint OPT_MAX_INLINE_ACYCLIC_CALLEE = 44u;
 constant uint OPT_MAX_INLINE_FN_INSNS = 1900u;
 constant uint OPT_TRE_SLACK           = 12u;
 constant uint OPT_TRACK_REGS          = 64u;
@@ -129,11 +130,12 @@ inline uint opt_inline_callee_body_len(
     (void)peeled_self;
     OptFnMeta cm = fn_metas[cid];
     uint clen = cm.old_len;
-    if (cid == fid || clen == 0u || clen > OPT_MAX_INLINE_CALLEE || cm.param_count > 8u || cm.old_max_regs > 48u) {
+    if (cid == fid || clen == 0u || clen > OPT_MAX_INLINE_ACYCLIC_CALLEE || cm.param_count > 8u || cm.old_max_regs > 48u) {
         return 0u;
     }
     uint cbase = cm.old_pc;
     uint early_rets = 0u;
+    bool has_backedge = false;
     for (uint i = 0u; i < clen; i++) {
         ulong cw = in_code[cbase + i];
         uint op = opt_op(cw);
@@ -141,16 +143,21 @@ inline uint opt_inline_callee_body_len(
             return 0u;
         }
         if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
-            int t = int(i) + opt_imm(cw);
+            int imm = opt_imm(cw);
+            int t = int(i) + imm;
             if (t < 0 || uint(t) > clen) {
                 return 0u;
             }
+            if (imm <= 0) has_backedge = true;
         }
         if (i + 1u < clen) {
             if (op == OP_RET) early_rets++;
         } else {
             if (op != OP_RET && op != OP_RET_VOID) return 0u;
         }
+    }
+    if (has_backedge && clen > OPT_MAX_INLINE_CALLEE) {
+        return 0u;
     }
     return clen + early_rets;
 }

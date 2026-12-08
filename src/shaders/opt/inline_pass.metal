@@ -131,7 +131,7 @@ kernel void opt_expand_inline(
     // Pass 2: Emit expanded instructions with remapped branch offsets & CALL targets.
     cur = 0u;
     peeled_self = false;
-    ushort callee_map[OPT_MAX_INLINE_CALLEE];
+    ushort callee_map[OPT_MAX_INLINE_ACYCLIC_CALLEE];
     for (uint pc = 0u; pc < n; pc++) {
         ulong w = in_code[fn.old_pc + pc];
         uint op = opt_op(w);

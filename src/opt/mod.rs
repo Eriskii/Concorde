@@ -34,8 +34,10 @@ mod pass_mem;
 mod pass_post_cfg;
 mod pass_post_v14;
 mod pass_post_v14_cfg;
+mod pass_post_v15;
 mod pass_regalloc;
 mod pass_slice_promo;
+mod pass_sroa;
 mod post_helpers;
 mod state;
 #[cfg(test)]
@@ -61,9 +63,13 @@ pub const OPT_SHADER_SRC: &str = concat!(
     "\n",
     include_str!("../shaders/opt/pass_loop_ext.metal"),
     "\n",
+    include_str!("../shaders/opt/pass_sroa.metal"),
+    "\n",
     include_str!("../shaders/opt/pass_post_v14.metal"),
     "\n",
     include_str!("../shaders/opt/pass_post_v14_cfg.metal"),
+    "\n",
+    include_str!("../shaders/opt/pass_post_v15.metal"),
     "\n",
     include_str!("../shaders/opt/pass_slice_promo.metal"),
     "\n",
@@ -84,6 +90,7 @@ pub const OPT_KERNELS: &[&str] =
 
 const OPT_MAX_FN_INSNS: usize = 2048;
 const OPT_MAX_INLINE_CALLEE: usize = 32;
+const OPT_MAX_INLINE_ACYCLIC_CALLEE: usize = 44;
 const OPT_MAX_INLINE_FN_INSNS: usize = 1900;
 const OPT_TRE_SLACK: usize = 12;
 const OPT_TRACK_REGS: usize = 64;
@@ -108,17 +115,26 @@ pub use inline_pass::has_inlineable_leaf_call;
 /// Runs a 2nd GPU inline+optimize round automatically when Round 1 turns a callee into an inlineable leaf
 /// (e.g. `partition` after inlining `swap`, or `Vec3::add/sub/len` after inlining `Vec3::new/dot`).
 pub fn optimize_on_ctx(ctx: &MetalContext, prog: &CompiledProgram) -> Result<(CompiledProgram, f64), String> {
-    let (p1, ms1) = optimize_on_ctx_round(ctx, prog)?;
-    let metas1: Vec<OptFnMeta> = p1
-        .functions
-        .iter()
-        .map(|f| OptFnMeta { old_pc: f.pc, old_len: f.code_len, param_count: f.param_count, old_max_regs: f.max_regs })
-        .collect();
-    if inline_pass::has_inlineable_leaf_call(&p1.code, &metas1) {
-        let (p2, ms2) = optimize_on_ctx_round(ctx, &p1)?;
-        return Ok((p2, ms1 + ms2));
+    let (mut cur, mut total_ms) = optimize_on_ctx_round(ctx, prog)?;
+    for _round in 1..4 {
+        let metas: Vec<OptFnMeta> = cur
+            .functions
+            .iter()
+            .map(|f| OptFnMeta {
+                old_pc: f.pc,
+                old_len: f.code_len,
+                param_count: f.param_count,
+                old_max_regs: f.max_regs,
+            })
+            .collect();
+        if !inline_pass::has_inlineable_leaf_call(&cur.code, &metas) {
+            break;
+        }
+        let (next, ms) = optimize_on_ctx_round(ctx, &cur)?;
+        cur = next;
+        total_ms += ms;
     }
-    Ok((p1, ms1))
+    Ok((cur, total_ms))
 }
 
 fn optimize_on_ctx_round(ctx: &MetalContext, prog: &CompiledProgram) -> Result<(CompiledProgram, f64), String> {
@@ -236,16 +252,24 @@ fn optimize_on_ctx_round(ctx: &MetalContext, prog: &CompiledProgram) -> Result<(
 
 /// Exact 1:1 CPU reference mirror of `src/shaders/opt.metal` for offline execution & differential verification.
 pub fn optimize_cpu_reference(prog: &CompiledProgram) -> CompiledProgram {
-    let p1 = optimize_cpu_round(prog);
-    let metas1: Vec<OptFnMeta> = p1
-        .functions
-        .iter()
-        .map(|f| OptFnMeta { old_pc: f.pc, old_len: f.code_len, param_count: f.param_count, old_max_regs: f.max_regs })
-        .collect();
-    if inline_pass::has_inlineable_leaf_call(&p1.code, &metas1) {
-        return optimize_cpu_round(&p1);
+    let mut cur = optimize_cpu_round(prog);
+    for _round in 1..4 {
+        let metas: Vec<OptFnMeta> = cur
+            .functions
+            .iter()
+            .map(|f| OptFnMeta {
+                old_pc: f.pc,
+                old_len: f.code_len,
+                param_count: f.param_count,
+                old_max_regs: f.max_regs,
+            })
+            .collect();
+        if !inline_pass::has_inlineable_leaf_call(&cur.code, &metas) {
+            break;
+        }
+        cur = optimize_cpu_round(&cur);
     }
-    p1
+    cur
 }
 
 fn optimize_cpu_round(prog: &CompiledProgram) -> CompiledProgram {

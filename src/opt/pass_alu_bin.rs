@@ -19,6 +19,84 @@ fn mul_add_shl_k(v: i64) -> u32 {
     }
 }
 
+/// Opt v12-B: Bitwise distributive factoring:
+/// `(a & b) ^ (a & c) -> a & (b ^ c)` and `(a & b) | (a & c) -> a & (b | c)` (64-bit & ALU32).
+#[allow(clippy::too_many_arguments)]
+fn try_factor_bitwise_dist(
+    scratch_code: &mut [u64],
+    base: usize,
+    n: usize,
+    pc: usize,
+    d0: u8,
+    x0: u8,
+    y0: u8,
+    imm0: i32,
+    st: &OptIterState,
+) -> bool {
+    if (imm0 != 0 && imm0 != 1) || pc + 2 >= n {
+        return false;
+    }
+    let mut p1 = usize::MAX;
+    for q in (pc + 1)..n {
+        if is_bit(&st.leader_bits, q) {
+            break;
+        }
+        if (scratch_code[base + q] & 0xFF) as u8 != OP_NOP {
+            p1 = q;
+            break;
+        }
+    }
+    if p1 == usize::MAX {
+        return false;
+    }
+    let (op1, d1, x1, y1, imm1) = decode_insn(scratch_code[base + p1]);
+    if op1 != OP_BIT_AND || imm1 != imm0 || d1 == d0 || x1 == d0 || y1 == d0 {
+        return false;
+    }
+    let mut p2 = usize::MAX;
+    for q in (p1 + 1)..n {
+        if is_bit(&st.leader_bits, q) {
+            break;
+        }
+        if (scratch_code[base + q] & 0xFF) as u8 != OP_NOP {
+            p2 = q;
+            break;
+        }
+    }
+    if p2 == usize::MAX {
+        return false;
+    }
+    let (op2, d2, s0, s1, imm2) = decode_insn(scratch_code[base + p2]);
+    if (op2 != OP_BIT_XOR && op2 != OP_BIT_OR)
+        || (imm2 != 0 && imm2 != 1)
+        || !((s0 == d0 && s1 == d1) || (s0 == d1 && s1 == d0))
+    {
+        return false;
+    }
+    let (common, o0, o1) = if x0 == x1 {
+        (x0, y0, y1)
+    } else if x0 == y1 {
+        (x0, y0, x1)
+    } else if y0 == x1 {
+        (y0, x0, y1)
+    } else if y0 == y1 {
+        (y0, x0, x1)
+    } else {
+        return false;
+    };
+    if (d2 != d0 && !is_dead_from(scratch_code, base, n, &st.leader_bits, p2 + 1, d0))
+        || (d2 != d1 && !is_dead_from(scratch_code, base, n, &st.leader_bits, p2 + 1, d1))
+    {
+        return false;
+    }
+    let tmp = if d1 != common { d1 } else { d0 };
+    let imm_out = imm0 | imm2;
+    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+    scratch_code[base + p1] = encode_insn(op2, tmp, o0, o1, 0);
+    scratch_code[base + p2] = encode_insn(OP_BIT_AND, d2, common, tmp, imm_out);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_alu_binop(
     scratch_code: &mut [u64],
@@ -604,6 +682,9 @@ pub(super) fn step_alu_binop(
         _ => {}
     }
     if (scratch_code[base + pc] & 0xFF) as u8 == op {
+        if op == OP_BIT_AND && try_factor_bitwise_dist(scratch_code, base, n, pc, a, b, c, imm, st) {
+            return None;
+        }
         if let Some(npc) = try_fuse_alu32(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st) {
             return Some(npc);
         }

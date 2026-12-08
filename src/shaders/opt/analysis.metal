@@ -52,15 +52,16 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_UMOD_IMM:
             return b == r;
         case OP_STORE64:
-        case OP_STORE8:
             return (a == r) || (b == r);
+        case OP_STORE8:
+            return (a == r) || (c == 0u && b == r);
         case OP_BOUNDS_CHK:
             return (a == r) || (c == 0u && b == r);
         case OP_CMP_JZ:
             return (a == r) || ((c & CMP_FLAG_IMM8) == 0u && b == r);
-        case OP_STORE_IDX64:
         case OP_STP64:
             return (a == r) || (b == r) || (c == r);
+        case OP_STORE_IDX64:
         case OP_STORE_IDX8:
             return (a == r) || (b == r) || (imm == 0 && c == r);
         case OP_CALL:
@@ -104,9 +105,13 @@ inline ulong opt_replace_reg_reads(ulong word, uint old_r, uint new_r) {
         case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
             if (b == old_r) b = new_r;
             break;
-        case OP_STORE64: case OP_STORE8:
+        case OP_STORE64:
             if (a == old_r) a = new_r;
             if (b == old_r) b = new_r;
+            break;
+        case OP_STORE8:
+            if (a == old_r) a = new_r;
+            if (c == 0u && b == old_r) b = new_r;
             break;
         case OP_BOUNDS_CHK:
             if (a == old_r) a = new_r;
@@ -116,12 +121,12 @@ inline ulong opt_replace_reg_reads(ulong word, uint old_r, uint new_r) {
             if (a == old_r) a = new_r;
             if ((c & CMP_FLAG_IMM8) == 0u && b == old_r) b = new_r;
             break;
-        case OP_STORE_IDX64:
         case OP_STP64:
             if (a == old_r) a = new_r;
             if (b == old_r) b = new_r;
             if (c == old_r) c = new_r;
             break;
+        case OP_STORE_IDX64:
         case OP_STORE_IDX8:
             if (a == old_r) a = new_r;
             if (b == old_r) b = new_r;
@@ -698,9 +703,12 @@ static void opt_count_uses(
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
                 break;
             case OP_STORE64:
-            case OP_STORE8:
                 if (use_cnt[a] < 65000u) use_cnt[a]++;
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
+                break;
+            case OP_STORE8:
+                if (use_cnt[a] < 65000u) use_cnt[a]++;
+                if (c == 0u && use_cnt[b] < 65000u) use_cnt[b]++;
                 break;
             case OP_BOUNDS_CHK:
                 if (use_cnt[a] < 65000u) use_cnt[a]++;
@@ -710,12 +718,12 @@ static void opt_count_uses(
                 if (use_cnt[a] < 65000u) use_cnt[a]++;
                 if ((c & CMP_FLAG_IMM8) == 0u && use_cnt[b] < 65000u) use_cnt[b]++;
                 break;
-            case OP_STORE_IDX64:
             case OP_STP64:
                 if (use_cnt[a] < 65000u) use_cnt[a]++;
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
                 if (use_cnt[c] < 65000u) use_cnt[c]++;
                 break;
+            case OP_STORE_IDX64:
             case OP_STORE_IDX8:
                 if (use_cnt[a] < 65000u) use_cnt[a]++;
                 if (use_cnt[b] < 65000u) use_cnt[b]++;

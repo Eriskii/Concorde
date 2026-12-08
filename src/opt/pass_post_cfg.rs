@@ -7,6 +7,7 @@ use super::inline_pass::{clr_bit, is_bit, scan_max_reg_plus1, set_bit, shift_reg
 use super::pass_loop_sr::opt_loop_bce_and_sr;
 use super::post_helpers::{
     coalesce_call_arg_runs, fold_loop_header_cmp_imm, fuse_ldp_stp, hoist_loop_consts, is_ret_x0_coalesce_op,
+    normalize_void_shrink_wrap,
 };
 use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS, OPT_TRE_SLACK, OptFnMeta};
 use crate::bytecode::*;
@@ -15,9 +16,9 @@ use crate::bytecode::*;
 fn is_reg_escaped_by(w: u64, reg: u8) -> bool {
     let (wop, wa, wb, wc, wimm) = decode_insn(w);
     (wop == OP_RET && wa == reg)
-        || ((wop == OP_STORE64 || wop == OP_STORE8) && wb == reg)
-        || (wop == OP_STORE_IDX64 && wc == reg)
-        || (wop == OP_STORE_IDX8 && wimm == 0 && wc == reg)
+        || (wop == OP_STORE64 && wb == reg)
+        || (wop == OP_STORE8 && wc == 0 && wb == reg)
+        || ((wop == OP_STORE_IDX64 || wop == OP_STORE_IDX8) && wimm == 0 && wc == reg)
 }
 
 #[inline]
@@ -26,9 +27,9 @@ fn is_safe_ptr_read(w: u64, reg: u8) -> bool {
     match wop {
         OP_LOAD64 | OP_LOAD8 => wb == reg,
         OP_LOAD_IDX64 | OP_LOAD_IDX8 => wb == reg && wc != reg,
-        OP_STORE64 | OP_STORE8 => wa == reg && wb != reg,
-        OP_STORE_IDX64 => wa == reg && wb != reg && wc != reg,
-        OP_STORE_IDX8 => wa == reg && wb != reg && (wimm != 0 || wc != reg),
+        OP_STORE64 => wa == reg && wb != reg,
+        OP_STORE8 => wa == reg && (wc != 0 || wb != reg),
+        OP_STORE_IDX64 | OP_STORE_IDX8 => wa == reg && wb != reg && (wimm != 0 || wc != reg),
         OP_CALL | OP_EXTERN_CALL => true,
         _ => false,
     }
@@ -868,8 +869,11 @@ pub(super) fn pass_post_cfg(
     // 3e2. Opt v10-D: Preheader LOAD_IMM fold into header & inverted backedge OP_CMP_JZ.
     live = fold_loop_header_cmp_imm(scratch_code, base, live, &mut old_to_new);
 
-    // 3e3. Opt v11-B: IV range-offset BCE, monotonic sub-IV BCE, and indexed-offset base-pointer SR.
-    live = opt_loop_bce_and_sr(scratch_code, base, live, &mut max_reg_plus1, &mut old_to_new);
+    // 3e3. Opt v11-B + v12-C/D: IV/MUL-loop BCE, base-ptr SR, 2-insn backedge inversion, and const-branch folding.
+    live = opt_loop_bce_and_sr(scratch_code, base, live, scratch_cap, &mut max_reg_plus1, &mut old_to_new);
+
+    // 3e4. Opt v12-A: Normalize void early-exit entry guard to `0: CMP_JZ -> +2; 1: RET_VOID` for shrink-wrapping.
+    live = normalize_void_shrink_wrap(scratch_code, base, live, fn_meta.param_count, scratch_cap);
 
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `opt_fuse_ldp_stp`).
     live = fuse_ldp_stp(scratch_code, base, live, &mut old_to_new);

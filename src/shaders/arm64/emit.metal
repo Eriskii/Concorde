@@ -21,7 +21,7 @@ kernel void arm64_emit_code(
     if (fid != 0xFFFFFFFFu) {
         fn = fn_metas[fid];
         shrink = (fn.max_regs & A64_FN_SHRINK_WRAP) != 0u;
-        fn_pc = shrink ? 0xFFFFFFFFu : fn.pc;
+        fn_pc = shrink ? ((gid == fn.pc) ? 0xFFFFFFFFu : (fn.pc + 2u)) : fn.pc;
         fn_prolog_len = a64_count_prologue(fn);
         uint prolog_gid = shrink ? (fn.pc + 2u) : fn.pc;
         if (gid == prolog_gid) {

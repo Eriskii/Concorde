@@ -303,7 +303,7 @@ static bool opt_is_and_mask_redundant(
             mk = (mk < 1u) ? 1u : ((mk > 63u) ? 63u : mk);
             if (mk <= k) return true;
         }
-        if (k >= 8u && ((uop == OP_STORE8 && ub == cur_r && ua != cur_r) ||
+        if (k >= 8u && ((uop == OP_STORE8 && uc == 0u && ub == cur_r && ua != cur_r) ||
                         (uop == OP_STORE_IDX8 && uimm == 0 && uc == cur_r && ua != cur_r && ub != cur_r))) {
             return true;
         }

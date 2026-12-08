@@ -13,11 +13,12 @@ pub(super) fn insn_reads(word: u64, r: u8) -> bool {
         | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
         | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
         | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => b == r,
-        OP_STORE64 | OP_STORE8 => a == r || b == r,
+        OP_STORE64 => a == r || b == r,
+        OP_STORE8 => a == r || (c == 0 && b == r),
         OP_BOUNDS_CHK => a == r || (c == 0 && b == r),
         OP_CMP_JZ => a == r || ((c & CMP_FLAG_IMM8) == 0 && b == r),
-        OP_STORE_IDX64 | OP_STP64 => a == r || b == r || c == r,
-        OP_STORE_IDX8 => a == r || b == r || (imm == 0 && c == r),
+        OP_STP64 => a == r || b == r || c == r,
+        OP_STORE_IDX64 | OP_STORE_IDX8 => a == r || b == r || (imm == 0 && c == r),
         OP_CALL | OP_EXTERN_CALL => c > 0 && (r as u32) >= (b as u32) && (r as u32) < (b as u32) + (c as u32),
         OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => b == r || c == r || ((imm as u32 & 0xFF) as u8) == r,
         OP_CMP_SELECT => {
@@ -48,11 +49,19 @@ pub(super) fn replace_reg_reads(word: u64, old_r: u8, new_r: u8) -> u64 {
                 b = new_r;
             }
         }
-        OP_STORE64 | OP_STORE8 => {
+        OP_STORE64 => {
             if a == old_r {
                 a = new_r;
             }
             if b == old_r {
+                b = new_r;
+            }
+        }
+        OP_STORE8 => {
+            if a == old_r {
+                a = new_r;
+            }
+            if c == 0 && b == old_r {
                 b = new_r;
             }
         }
@@ -72,7 +81,7 @@ pub(super) fn replace_reg_reads(word: u64, old_r: u8, new_r: u8) -> u64 {
                 b = new_r;
             }
         }
-        OP_STORE_IDX64 | OP_STP64 => {
+        OP_STP64 => {
             if a == old_r {
                 a = new_r;
             }
@@ -83,7 +92,7 @@ pub(super) fn replace_reg_reads(word: u64, old_r: u8, new_r: u8) -> u64 {
                 c = new_r;
             }
         }
-        OP_STORE_IDX8 => {
+        OP_STORE_IDX64 | OP_STORE_IDX8 => {
             if a == old_r {
                 a = new_r;
             }
@@ -625,9 +634,15 @@ pub(super) fn count_uses(code: &[u64], base: usize, n: usize, leader_bits: &[u32
             | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
             | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
             | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => inc(b),
-            OP_STORE64 | OP_STORE8 => {
+            OP_STORE64 => {
                 inc(a);
                 inc(b);
+            }
+            OP_STORE8 => {
+                inc(a);
+                if c == 0 {
+                    inc(b);
+                }
             }
             OP_BOUNDS_CHK => {
                 inc(a);
@@ -641,12 +656,12 @@ pub(super) fn count_uses(code: &[u64], base: usize, n: usize, leader_bits: &[u32
                     inc(b);
                 }
             }
-            OP_STORE_IDX64 | OP_STP64 => {
+            OP_STP64 => {
                 inc(a);
                 inc(b);
                 inc(c);
             }
-            OP_STORE_IDX8 => {
+            OP_STORE_IDX64 | OP_STORE_IDX8 => {
                 inc(a);
                 inc(b);
                 if imm == 0 {

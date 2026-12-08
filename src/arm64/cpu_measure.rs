@@ -245,8 +245,9 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
             }
         }
         OP_LOAD_IDX64 | OP_LOAD_IDX8 => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
-        OP_STORE_IDX64 => count_load_vr(f, a) + count_load_vr(f, b) + count_load_vr(f, c) + 1,
-        OP_STORE_IDX8 => count_load_vr(f, a) + count_load_vr(f, b) + if imm != 0 { 0 } else { count_load_vr(f, c) } + 1,
+        OP_STORE_IDX64 | OP_STORE_IDX8 => {
+            count_load_vr(f, a) + count_load_vr(f, b) + if imm != 0 { 0 } else { count_load_vr(f, c) } + 1
+        }
         OP_ADD_IMM => {
             if a == b && imm == 0 {
                 0
@@ -281,11 +282,12 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
             }
         }
         OP_STORE8 => {
+            let val_w = if c != 0 { 0 } else { count_load_vr(f, b) };
             if is_uoff8(imm) || is_simm9(imm) {
-                count_load_vr(f, a) + count_load_vr(f, b) + 1
+                count_load_vr(f, a) + val_w + 1
             } else {
                 let ra = if is_hw(f, a) { hw_reg(f, a) } else { 9 };
-                count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + count_load_vr(f, b) + 1
+                count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + val_w + 1
             }
         }
         OP_RODATA_ADDR => 4 + count_store_vr(f, a),

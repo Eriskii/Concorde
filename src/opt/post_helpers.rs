@@ -613,3 +613,56 @@ pub(super) fn fold_loop_header_cmp_imm(
     }
     compact_nops(code, base, live, old_to_new)
 }
+
+/// Opt v12-A: Normalize non-leaf void functions whose entry `0: CMP_JZ(param, param/#imm) -> tgt`
+/// jumps directly to `tgt: RET_VOID` into `0: CMP_JZ(inv) -> +2; 1: RET_VOID; 2..: body` so the
+/// ARM64 backend shrink-wraps the early return with zero stack/prologue traffic (`quicksort`!).
+pub(super) fn normalize_void_shrink_wrap(
+    code: &mut [u64],
+    base: usize,
+    live: usize,
+    param_count: u32,
+    scratch_cap: usize,
+) -> usize {
+    if live < 4 || live + 1 > scratch_cap || live + 1 > OPT_MAX_FN_INSNS || param_count == 0 || param_count > 8 {
+        return live;
+    }
+    let (op0, a0, b0, c0, imm0) = decode_insn(code[base]);
+    let (op1, _, _, _, _) = decode_insn(code[base + 1]);
+    let p_lim = param_count as u8;
+    if op0 != OP_CMP_JZ
+        || (c0 & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) != 0
+        || a0 >= p_lim
+        || ((c0 & CMP_FLAG_IMM8) == 0 && b0 >= p_lim)
+        || (imm0 == 2 && op1 == OP_RET_VOID)
+        || imm0 < 2
+        || (imm0 as usize) >= live
+    {
+        return live;
+    }
+    let (top, _, _, _, _) = decode_insn(code[base + (imm0 as usize)]);
+    if top != OP_RET_VOID {
+        return live;
+    }
+    let mut has_call = false;
+    for pc in 1..live {
+        let (op, _, _, _, imm) = decode_insn(code[base + pc]);
+        if op == OP_CALL || op == OP_EXTERN_CALL {
+            has_call = true;
+        }
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) && (pc as i32) + imm == 0 {
+            return live;
+        }
+    }
+    if !has_call {
+        return live;
+    }
+    // Shift 1..live right by 1 (forward loop, AGX-safe); relative offsets inside 1..live stay unchanged!
+    for k in 0..(live - 1) {
+        let dst = live - k;
+        code[base + dst] = code[base + dst - 1];
+    }
+    code[base + 1] = encode_insn(OP_RET_VOID, 0, 0, 0, 0);
+    code[base] = encode_insn(OP_CMP_JZ, a0, b0, c0 ^ 1, 2);
+    live + 1
+}

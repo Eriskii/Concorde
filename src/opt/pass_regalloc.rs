@@ -31,11 +31,12 @@ fn insn_use_mask64(w: u64) -> u64 {
         | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
         | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
         | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => bit64(b),
-        OP_STORE64 | OP_STORE8 => bit64(a) | bit64(b),
-        OP_STP64 | OP_STORE_IDX64 => bit64(a) | bit64(b) | bit64(c),
+        OP_STORE64 => bit64(a) | bit64(b),
+        OP_STORE8 => bit64(a) | if c == 0 { bit64(b) } else { 0 },
+        OP_STP64 => bit64(a) | bit64(b) | bit64(c),
         OP_BOUNDS_CHK => bit64(a) | if c == 0 { bit64(b) } else { 0 },
         OP_CMP_JZ => bit64(a) | if (c & CMP_FLAG_IMM8) == 0 { bit64(b) } else { 0 },
-        OP_STORE_IDX8 => bit64(a) | bit64(b) | if imm == 0 { bit64(c) } else { 0 },
+        OP_STORE_IDX64 | OP_STORE_IDX8 => bit64(a) | bit64(b) | if imm == 0 { bit64(c) } else { 0 },
         OP_CALL | OP_EXTERN_CALL => {
             let mut m = 0u64;
             for ak in 0..(c as usize) {
@@ -99,11 +100,12 @@ fn accum_fp_int_masks64(w: u64, fp_used: &mut u64, int_used: &mut u64) {
             *int_used |= bit64(a);
             *fp_used |= bit64(b) | bit64(c);
         }
-        OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_STORE8 | OP_ADD_IMM | OP_SHL_IMM | OP_SHR_IMM
-        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM
-        | OP_UMOD_IMM => *int_used |= bit64(a) | bit64(b),
-        OP_STORE_IDX8 => *int_used |= bit64(a) | bit64(b) | if imm == 0 { bit64(c) } else { 0 },
-        OP_BOUNDS_CHK => *int_used |= bit64(a) | if c == 0 { bit64(b) } else { 0 },
+        OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_ADD_IMM | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
+        | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
+            *int_used |= bit64(a) | bit64(b)
+        }
+        OP_STORE8 | OP_BOUNDS_CHK => *int_used |= bit64(a) | if c == 0 { bit64(b) } else { 0 },
+        OP_STORE_IDX64 | OP_STORE_IDX8 => *int_used |= bit64(a) | bit64(b) | if imm == 0 { bit64(c) } else { 0 },
         OP_CMP_JZ => {
             if (c & CMP_FLAG_FLOAT) != 0 {
                 *fp_used |= bit64(a) | bit64(b);
@@ -215,16 +217,16 @@ pub(super) fn pass_regalloc(
                 set_bit(&mut used_bits, a as usize);
                 add_w(&mut reg_weight, a as usize, w_pc);
             }
-            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_STORE8
-            | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
-            | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-            | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
+            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_ADD_IMM
+            | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
+            | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
+            | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
                 set_bit(&mut used_bits, a as usize);
                 set_bit(&mut used_bits, b as usize);
                 add_w(&mut reg_weight, a as usize, w_pc);
                 add_w(&mut reg_weight, b as usize, w_pc);
             }
-            OP_BOUNDS_CHK => {
+            OP_STORE8 | OP_BOUNDS_CHK => {
                 set_bit(&mut used_bits, a as usize);
                 add_w(&mut reg_weight, a as usize, w_pc);
                 if c == 0 {
@@ -240,7 +242,7 @@ pub(super) fn pass_regalloc(
                     add_w(&mut reg_weight, b as usize, w_pc);
                 }
             }
-            OP_STORE_IDX8 => {
+            OP_STORE_IDX64 | OP_STORE_IDX8 => {
                 set_bit(&mut used_bits, a as usize);
                 set_bit(&mut used_bits, b as usize);
                 add_w(&mut reg_weight, a as usize, w_pc);
@@ -534,14 +536,14 @@ pub(super) fn pass_regalloc(
                     a = remap[a as usize];
                 }
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
-                | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND
-                | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT
-                | OP_UDIV_IMM | OP_UMOD_IMM => {
+                | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
+                | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM
+                | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM
+                | OP_UMOD_IMM => {
                     a = remap[a as usize];
                     b = remap[b as usize];
                 }
-                OP_BOUNDS_CHK => {
+                OP_STORE8 | OP_BOUNDS_CHK => {
                     a = remap[a as usize];
                     if c == 0 {
                         b = remap[b as usize];
@@ -553,7 +555,7 @@ pub(super) fn pass_regalloc(
                         b = remap[b as usize];
                     }
                 }
-                OP_STORE_IDX8 => {
+                OP_STORE_IDX64 | OP_STORE_IDX8 => {
                     a = remap[a as usize];
                     b = remap[b as usize];
                     if imm == 0 {

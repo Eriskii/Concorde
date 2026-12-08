@@ -28,6 +28,7 @@ mod inline_pass;
 mod pass_alu;
 mod pass_alu_bin;
 mod pass_cfg;
+mod pass_loop_ext;
 mod pass_loop_sr;
 mod pass_mem;
 mod pass_post_cfg;

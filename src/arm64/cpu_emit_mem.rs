@@ -196,7 +196,7 @@ pub(super) fn emit_mem_and_misc_insn(
         OP_STORE_IDX64 => {
             let ra = emit_load_vr(out, &mut pos, f, a, 9);
             let rb = emit_load_vr(out, &mut pos, f, b, 10);
-            let rc = emit_load_vr(out, &mut pos, f, c, 11);
+            let rc = if imm != 0 { 31 } else { emit_load_vr(out, &mut pos, f, c, 11) };
             out[pos] = str_reg_lsl3(rc, ra, rb);
             pos += 1;
         }
@@ -350,18 +350,18 @@ pub(super) fn emit_mem_and_misc_insn(
         OP_STORE8 => {
             if is_uoff8(imm) {
                 let ra = emit_load_vr(out, &mut pos, f, a, 9);
-                let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                let rb = if c != 0 { 31 } else { emit_load_vr(out, &mut pos, f, b, 10) };
                 out[pos] = strb_uoff(rb, ra, imm as u32);
                 pos += 1;
             } else if is_simm9(imm) {
                 let ra = emit_load_vr(out, &mut pos, f, a, 9);
-                let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                let rb = if c != 0 { 31 } else { emit_load_vr(out, &mut pos, f, b, 10) };
                 out[pos] = sturb(rb, ra, imm);
                 pos += 1;
             } else {
                 let ra = emit_load_vr(out, &mut pos, f, a, 9);
                 pos = emit_add_imm32_reg(out, pos, 9, ra, 10, imm);
-                let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                let rb = if c != 0 { 31 } else { emit_load_vr(out, &mut pos, f, b, 10) };
                 out[pos] = strb_uoff(rb, 9, 0);
                 pos += 1;
             }

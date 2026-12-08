@@ -396,9 +396,15 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                 | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
                     set_r(&mut in_s, b)
                 }
-                OP_STORE64 | OP_STORE8 => {
+                OP_STORE64 => {
                     set_r(&mut in_s, a);
                     set_r(&mut in_s, b);
+                }
+                OP_STORE8 => {
+                    set_r(&mut in_s, a);
+                    if c == 0 {
+                        set_r(&mut in_s, b);
+                    }
                 }
                 OP_BOUNDS_CHK => {
                     set_r(&mut in_s, a);
@@ -412,12 +418,12 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                         set_r(&mut in_s, b);
                     }
                 }
-                OP_STORE_IDX64 | OP_STP64 => {
+                OP_STP64 => {
                     set_r(&mut in_s, a);
                     set_r(&mut in_s, b);
                     set_r(&mut in_s, c);
                 }
-                OP_STORE_IDX8 => {
+                OP_STORE_IDX64 | OP_STORE_IDX8 => {
                     set_r(&mut in_s, a);
                     set_r(&mut in_s, b);
                     if imm == 0 {
@@ -615,13 +621,21 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     int_used_mask |= bit20(a_u);
                     fp_used_mask |= bit20(b_u) | bit20(c_u);
                 }
-                OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_STORE8 | OP_ADD_IMM | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT
-                | OP_UDIV_IMM | OP_UMOD_IMM => {
+                OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_ADD_IMM | OP_SHL_IMM | OP_SHR_IMM
+                | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM
+                | OP_UMOD_IMM => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
                     int_used_mask |= bit20(a_u) | bit20(b_u);
                 }
-                OP_STORE_IDX8 => {
+                OP_STORE8 => {
+                    max_used_plus1 = max_used_plus1.max(a_u + 1);
+                    int_used_mask |= bit20(a_u);
+                    if c == 0 {
+                        max_used_plus1 = max_used_plus1.max(b_u + 1);
+                        int_used_mask |= bit20(b_u);
+                    }
+                }
+                OP_STORE_IDX64 | OP_STORE_IDX8 => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
                     int_used_mask |= bit20(a_u) | bit20(b_u);
                     if _imm == 0 {
@@ -718,8 +732,9 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
             }
         }
         // Early-exit shrink-wrapping: if insn 0 is `CMP_JZ(param, param/#imm) -> +2` and insn 1 is
-        // `RET param` / `RET_VOID`, and no other branch targets insns 0..=2, run insns 0..1 on
-        // incoming `x0..x7` BEFORE saving any registers or touching `sp`!
+        // `RET param` / `RET_VOID`, and no other branch targets insns 0..=1, run insns 0..1 on
+        // incoming `x0..x7` BEFORE saving any registers or touching `sp`! Internal branches targeting
+        // insn 2 skip the prologue (just like internal branches targeting insn 0 normally do).
         if (flags & A64_FN_LEAF_FAST) == 0 && f.code_len >= 3 && f.param_count <= 8 {
             let (op0, a0, b0, c0, imm0) = decode_insn(prog.code[start]);
             let (op1, a1, _, _, _) = decode_insn(prog.code[start + 1]);
@@ -736,7 +751,7 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     let (jop, _, _, _, jimm) = decode_insn(prog.code[start + i]);
                     if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                         let t = (i as i32) + jimm;
-                        if (0..=2).contains(&t) {
+                        if (0..=1).contains(&t) {
                             inner_jump_hits_head = true;
                             break;
                         }

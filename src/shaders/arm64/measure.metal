@@ -343,8 +343,6 @@ kernel void arm64_measure_insns(
             count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 1u + a64_count_store_vr(fn, a);
             break;
         case OP_STORE_IDX64:
-            count += a64_count_load_vr(fn, a) + a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 1u;
-            break;
         case OP_STORE_IDX8:
             count += a64_count_load_vr(fn, a) + a64_count_load_vr(fn, b)
                    + ((imm != 0) ? 0u : a64_count_load_vr(fn, c)) + 1u;
@@ -382,14 +380,16 @@ kernel void arm64_measure_insns(
                 count += a64_count_load_vr(fn, b) + a64_count_add_imm32_reg(9u, rb, imm) + 1u + a64_count_store_vr(fn, a);
             }
             break;
-        case OP_STORE8:
+        case OP_STORE8: {
+            uint val_w = (c != 0u) ? 0u : a64_count_load_vr(fn, b);
             if (a64_is_uoff8(imm) || a64_is_simm9(imm)) {
-                count += a64_count_load_vr(fn, a) + a64_count_load_vr(fn, b) + 1u;
+                count += a64_count_load_vr(fn, a) + val_w + 1u;
             } else {
                 uint ra = a64_is_hw(fn, a) ? a64_hw_reg(fn, a) : 9u;
-                count += a64_count_load_vr(fn, a) + a64_count_add_imm32_reg(9u, ra, imm) + a64_count_load_vr(fn, b) + 1u;
+                count += a64_count_load_vr(fn, a) + a64_count_add_imm32_reg(9u, ra, imm) + val_w + 1u;
             }
             break;
+        }
         case OP_RODATA_ADDR:
             count += 4u + a64_count_store_vr(fn, a);
             break;

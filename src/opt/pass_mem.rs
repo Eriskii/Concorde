@@ -13,7 +13,7 @@ pub(super) fn step_mem(
     mut op: u8,
     mut a: u8,
     mut b: u8,
-    c: u8,
+    mut c: u8,
     mut imm: i32,
     mod_stamp: u16,
     st: &mut OptIterState,
@@ -27,7 +27,7 @@ pub(super) fn step_mem(
             imm = (cv * 8) as i32;
             scratch_code[base + pc] = encode_insn(OP_LOAD64, a, b, 0, imm);
         }
-    } else if op == OP_STORE_IDX64 && (b as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, b as usize) {
+    } else if op == OP_STORE_IDX64 && imm == 0 && (b as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, b as usize) {
         let bv = st.const_val[b as usize];
         if (0..4096).contains(&bv) {
             op = OP_STORE64;
@@ -42,13 +42,19 @@ pub(super) fn step_mem(
             imm = cv as i32;
             scratch_code[base + pc] = encode_insn(OP_LOAD8, a, b, 0, imm);
         }
-    } else if op == OP_STORE_IDX8 && imm == 0 && (b as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, b as usize) {
+    } else if op == OP_STORE_IDX8 && (b as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, b as usize) {
         let bv = st.const_val[b as usize];
         if (0..4096).contains(&bv) {
             op = OP_STORE8;
-            b = c;
+            if imm != 0 {
+                b = 0;
+                c = 1;
+            } else {
+                b = c;
+                c = 0;
+            }
             imm = bv as i32;
-            scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, 0, imm);
+            scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, c, imm);
         }
     }
 
@@ -233,6 +239,10 @@ pub(super) fn step_mem(
     if op == OP_STORE8 {
         let mut fused_idx8 = false;
         let au = a as usize;
+        let b_zero = c != 0
+            || ((b as usize) < OPT_TRACK_REGS
+                && ((is_bit(&st.const_bits, b as usize) && st.const_val[b as usize] == 0)
+                    || (is_bit(&st.single_const_bits, b as usize) && st.single_const_val[b as usize] == 0)));
         if imm == 0 && au < OPT_TRACK_REGS && is_bit(&st.add_bits, au) {
             let lhs = st.add_lhs[au] as usize;
             let rhs = st.add_rhs[au] as usize;
@@ -241,35 +251,54 @@ pub(super) fn step_mem(
                 && st.last_mod_pc[lhs] == st.add_lhs_mod[au]
                 && st.last_mod_pc[rhs] == st.add_rhs_mod[au]
             {
-                let b_zero = (b as usize) < OPT_TRACK_REGS
-                    && is_bit(&st.const_bits, b as usize)
-                    && st.const_val[b as usize] == 0;
                 scratch_code[base + pc] =
                     encode_insn(OP_STORE_IDX8, lhs as u8, rhs as u8, if b_zero { 0 } else { b }, i32::from(b_zero));
                 fused_idx8 = true;
             }
         }
-        if !fused_idx8
-            && au < OPT_TRACK_REGS
-            && is_bit(&st.mem.add_imm_bits, au)
-            && (st.mem.add_imm_src[au] as usize) < OPT_TRACK_REGS
-            && st.last_mod_pc[st.mem.add_imm_src[au] as usize] == st.mem.add_imm_src_mod[au]
-        {
-            let new_off = (imm as i64) + (st.mem.add_imm_off[au] as i64);
-            if (0..4096).contains(&new_off) {
-                a = st.mem.add_imm_src[au];
-                imm = new_off as i32;
-                scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, 0, imm);
+        if !fused_idx8 {
+            let mut rewrite_s8 = false;
+            if c == 0 && b_zero {
+                b = 0;
+                c = 1;
+                rewrite_s8 = true;
+            }
+            if au < OPT_TRACK_REGS
+                && is_bit(&st.mem.add_imm_bits, au)
+                && (st.mem.add_imm_src[au] as usize) < OPT_TRACK_REGS
+                && st.last_mod_pc[st.mem.add_imm_src[au] as usize] == st.mem.add_imm_src_mod[au]
+            {
+                let new_off = (imm as i64) + (st.mem.add_imm_off[au] as i64);
+                if (0..4096).contains(&new_off) {
+                    a = st.mem.add_imm_src[au];
+                    imm = new_off as i32;
+                    rewrite_s8 = true;
+                }
+            }
+            if rewrite_s8 {
+                scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, c, imm);
             }
         }
         st.mem.clear_loads();
-        if !fused_idx8 && (b as usize) < OPT_TRACK_REGS && st.zero_hi[b as usize] > 0 && st.zero_hi[b as usize] <= 8 {
+        if !fused_idx8
+            && c == 0
+            && (b as usize) < OPT_TRACK_REGS
+            && st.zero_hi[b as usize] > 0
+            && st.zero_hi[b as usize] <= 8
+        {
             st.mem.record_load(a, 0xFF, imm, b, 1);
         }
         return true;
     }
 
     if op == OP_STORE_IDX64 || op == OP_STORE_IDX8 {
+        if imm == 0
+            && (c as usize) < OPT_TRACK_REGS
+            && ((is_bit(&st.const_bits, c as usize) && st.const_val[c as usize] == 0)
+                || (is_bit(&st.single_const_bits, c as usize) && st.single_const_val[c as usize] == 0))
+        {
+            scratch_code[base + pc] = encode_insn(op, a, b, 0, 1);
+        }
         st.mem.clear_loads();
         return true;
     }

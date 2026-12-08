@@ -385,7 +385,7 @@ pub(super) fn is_and_mask_redundant(
             return true;
         }
         if k >= 8
-            && ((uop == OP_STORE8 && ub == cur_r && ua != cur_r)
+            && ((uop == OP_STORE8 && uc == 0 && ub == cur_r && ua != cur_r)
                 || (uop == OP_STORE_IDX8 && uimm == 0 && uc == cur_r && ua != cur_r && ub != cur_r))
         {
             return true;

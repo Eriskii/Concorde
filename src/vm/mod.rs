@@ -513,7 +513,7 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
             }
             OP_STORE8 => {
                 let addr = regs[fp + a].wrapping_add(imm as i64);
-                let val = regs[fp + b] as u8;
+                let val = if c != 0 { 0u8 } else { regs[fp + b] as u8 };
                 let bytes = resolve_write_slice(&mut stack, &mut heap, addr, 1, pc)?;
                 bytes[0] = val;
                 pc += 1;
@@ -526,7 +526,7 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
             }
             OP_STORE_IDX64 => {
                 let addr = regs[fp + a].wrapping_add(regs[fp + b].wrapping_mul(8));
-                let val = regs[fp + c];
+                let val = if imm != 0 { 0i64 } else { regs[fp + c] };
                 let bytes = resolve_write_slice(&mut stack, &mut heap, addr, 8, pc)?;
                 bytes.copy_from_slice(&val.to_le_bytes());
                 pc += 1;

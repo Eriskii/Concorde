@@ -166,7 +166,7 @@ static uint a64_emit_mem_and_misc(
         case OP_STORE_IDX64: {
             uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
             uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
-            uint rc = a64_emit_load_vr(arm64_words, pos, fn, c, 11u);
+            uint rc = (imm != 0) ? 31u : a64_emit_load_vr(arm64_words, pos, fn, c, 11u);
             arm64_words[pos++] = a64_str_reg_lsl3(rc, ra, rb);
             break;
         }
@@ -305,16 +305,16 @@ static uint a64_emit_mem_and_misc(
         case OP_STORE8:
             if (a64_is_uoff8(imm)) {
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
-                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                uint rb = (c != 0u) ? 31u : a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
                 arm64_words[pos++] = a64_strb_uoff(rb, ra, uint(imm));
             } else if (a64_is_simm9(imm)) {
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
-                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                uint rb = (c != 0u) ? 31u : a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
                 arm64_words[pos++] = a64_sturb(rb, ra, imm);
             } else {
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                 pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, ra, 10u, imm);
-                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                uint rb = (c != 0u) ? 31u : a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
                 arm64_words[pos++] = a64_strb_uoff(rb, 9u, 0u);
             }
             break;

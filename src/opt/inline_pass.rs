@@ -142,11 +142,17 @@ pub(super) fn scan_max_reg_plus1(code: &[u64], base: usize, len: usize, param_co
             OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
                 m = m.max(a_u + 1);
             }
-            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_STORE8
-            | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
-            | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-            | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
+            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_ADD_IMM
+            | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
+            | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
+            | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
                 m = m.max(a_u + 1).max(b_u + 1);
+            }
+            OP_STORE8 => {
+                m = m.max(a_u + 1);
+                if c == 0 {
+                    m = m.max(b_u + 1);
+                }
             }
             OP_BOUNDS_CHK => {
                 m = m.max(a_u + 1);
@@ -160,7 +166,7 @@ pub(super) fn scan_max_reg_plus1(code: &[u64], base: usize, len: usize, param_co
                     m = m.max(b_u + 1);
                 }
             }
-            OP_STORE_IDX8 => {
+            OP_STORE_IDX64 | OP_STORE_IDX8 => {
                 m = m.max(a_u + 1).max(b_u + 1);
                 if imm == 0 {
                     m = m.max(c_u + 1);
@@ -246,15 +252,15 @@ fn offset_insn_regs(w: u64, reg_off: u8, arg_base: u8, argc: u32, ro_mask: u32) 
         OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
             encode_insn(op, ma, b, c, imm)
         }
-        OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_STORE8
-        | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
+        OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_ADD_IMM
+        | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
         | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
         | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
             encode_insn(op, ma, mb, c, imm)
         }
-        OP_BOUNDS_CHK => encode_insn(op, ma, if c == 0 { mb } else { b }, c, imm),
+        OP_STORE8 | OP_BOUNDS_CHK => encode_insn(op, ma, if c == 0 { mb } else { b }, c, imm),
         OP_CMP_JZ => encode_insn(op, ma, if (c & CMP_FLAG_IMM8) == 0 { mb } else { b }, c, imm),
-        OP_STORE_IDX8 => encode_insn(op, ma, mb, if imm == 0 { mc } else { c }, imm),
+        OP_STORE_IDX64 | OP_STORE_IDX8 => encode_insn(op, ma, mb, if imm == 0 { mc } else { c }, imm),
         OP_CALL | OP_EXTERN_CALL => encode_insn(op, ma, if c > 0 { mb } else { b }, c, imm),
         OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
             let md = inline_map_reg((imm as u32 & 0xFF) as u8, reg_off, arg_base, argc, ro_mask);
@@ -283,15 +289,15 @@ pub(super) fn shift_regs_ge(w: u64, thresh: u8) -> u64 {
         OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
             encode_insn(op, sa, b, c, imm)
         }
-        OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_STORE8
-        | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
+        OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_ADD_IMM
+        | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
         | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
         | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
             encode_insn(op, sa, sb, c, imm)
         }
-        OP_BOUNDS_CHK => encode_insn(op, sa, if c == 0 { sb } else { b }, c, imm),
+        OP_STORE8 | OP_BOUNDS_CHK => encode_insn(op, sa, if c == 0 { sb } else { b }, c, imm),
         OP_CMP_JZ => encode_insn(op, sa, if (c & CMP_FLAG_IMM8) == 0 { sb } else { b }, c, imm),
-        OP_STORE_IDX8 => encode_insn(op, sa, sb, if imm == 0 { sc } else { c }, imm),
+        OP_STORE_IDX64 | OP_STORE_IDX8 => encode_insn(op, sa, sb, if imm == 0 { sc } else { c }, imm),
         OP_CALL | OP_EXTERN_CALL => encode_insn(op, sa, if c > 0 { sb } else { b }, c, imm),
         OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
             let d = (imm as u32 & 0xFF) as u8;

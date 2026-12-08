@@ -42,14 +42,25 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 OP_LOAD64 | OP_LOAD8 => {
                     out.push_str(&format!("  {:05}: {:12} r{}, [r{} {:+}]\n", pc, name, a, b, imm));
                 }
-                OP_STORE64 | OP_STORE8 => {
+                OP_STORE64 => {
                     out.push_str(&format!("  {:05}: {:12} [r{} {:+}], r{}\n", pc, name, a, imm, b));
+                }
+                OP_STORE8 => {
+                    if c != 0 {
+                        out.push_str(&format!("  {:05}: {:12} [r{} {:+}], #0\n", pc, name, a, imm));
+                    } else {
+                        out.push_str(&format!("  {:05}: {:12} [r{} {:+}], r{}\n", pc, name, a, imm, b));
+                    }
                 }
                 OP_LOAD_IDX64 => {
                     out.push_str(&format!("  {:05}: {:12} r{}, [r{} + r{}*8]\n", pc, name, a, b, c));
                 }
                 OP_STORE_IDX64 => {
-                    out.push_str(&format!("  {:05}: {:12} [r{} + r{}*8], r{}\n", pc, name, a, b, c));
+                    if imm != 0 {
+                        out.push_str(&format!("  {:05}: {:12} [r{} + r{}*8], #0\n", pc, name, a, b));
+                    } else {
+                        out.push_str(&format!("  {:05}: {:12} [r{} + r{}*8], r{}\n", pc, name, a, b, c));
+                    }
                 }
                 OP_LOAD_IDX8 => {
                     out.push_str(&format!("  {:05}: {:12} r{}, [r{} + r{}]\n", pc, name, a, b, c));

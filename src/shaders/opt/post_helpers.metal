@@ -468,3 +468,47 @@ static uint opt_fold_loop_header_cmp_imm(
     if (!did_nop) return live;
     return opt_compact_nops(code, base, live, old_to_new);
 }
+
+// Opt v12-A: Normalize non-leaf void entry `0: CMP_JZ -> tgt(RET_VOID)` into `0: CMP_JZ(inv) -> +2; 1: RET_VOID`.
+__attribute__((noinline))
+static uint opt_normalize_void_shrink_wrap(
+    device ulong* code,
+    uint          base,
+    uint          live,
+    uint          param_count,
+    uint          scratch_cap
+) {
+    if (live < 4u || live + 1u > scratch_cap || live + 1u > OPT_MAX_FN_INSNS || param_count == 0u || param_count > 8u) {
+        return live;
+    }
+    ulong w0 = code[base];
+    uint op0 = opt_op(w0), a0 = opt_a(w0), b0 = opt_b(w0), c0 = opt_c(w0);
+    int imm0 = opt_imm(w0);
+    uint op1 = opt_op(code[base + 1u]);
+    if (op0 != OP_CMP_JZ || (c0 & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) != 0u || a0 >= param_count ||
+        ((c0 & CMP_FLAG_IMM8) == 0u && b0 >= param_count) || (imm0 == 2 && op1 == OP_RET_VOID) ||
+        imm0 < 2 || uint(imm0) >= live) {
+        return live;
+    }
+    if (opt_op(code[base + uint(imm0)]) != OP_RET_VOID) {
+        return live;
+    }
+    bool has_call = false;
+    for (uint pc = 1u; pc < live; pc++) {
+        ulong w = code[base + pc];
+        uint op = opt_op(w);
+        if (op == OP_CALL || op == OP_EXTERN_CALL) has_call = true;
+        if ((op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) &&
+            int(pc) + opt_imm(w) == 0) {
+            return live;
+        }
+    }
+    if (!has_call) return live;
+    for (uint k = 0u; k < live - 1u; k++) {
+        uint dst = live - k;
+        code[base + dst] = code[base + dst - 1u];
+    }
+    code[base + 1u] = encode_insn(OP_RET_VOID, 0u, 0u, 0u, 0);
+    code[base] = encode_insn(OP_CMP_JZ, a0, b0, c0 ^ 1u, 2);
+    return live + 1u;
+}

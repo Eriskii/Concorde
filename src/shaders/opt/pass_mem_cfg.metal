@@ -22,7 +22,7 @@ static void opt_step_mem_cfg(
             imm = int(cv * 8L);
             scratch_code[base + pc] = encode_insn(OP_LOAD64, a, b, 0u, imm);
         }
-    } else if (op == OP_STORE_IDX64 && b < OPT_TRACK_REGS && opt_is_bit(st.const_bits, b)) {
+    } else if (op == OP_STORE_IDX64 && imm == 0 && b < OPT_TRACK_REGS && opt_is_bit(st.const_bits, b)) {
         long bv = st.const_val[b];
         if (bv >= 0L && bv < 4096L) {
             op = OP_STORE64;
@@ -37,13 +37,19 @@ static void opt_step_mem_cfg(
             imm = int(cv);
             scratch_code[base + pc] = encode_insn(OP_LOAD8, a, b, 0u, imm);
         }
-    } else if (op == OP_STORE_IDX8 && imm == 0 && b < OPT_TRACK_REGS && opt_is_bit(st.const_bits, b)) {
+    } else if (op == OP_STORE_IDX8 && b < OPT_TRACK_REGS && opt_is_bit(st.const_bits, b)) {
         long bv = st.const_val[b];
         if (bv >= 0L && bv < 4096L) {
             op = OP_STORE8;
-            b = c;
+            if (imm != 0) {
+                b = 0u;
+                c = 1u;
+            } else {
+                b = c;
+                c = 0u;
+            }
             imm = int(bv);
-            scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, 0u, imm);
+            scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, c, imm);
         }
     }
 
@@ -163,34 +169,52 @@ static void opt_step_mem_cfg(
 
     if (op == OP_STORE8) {
         bool fused_idx8 = false;
+        bool b_zero = (c != 0u) || ((b < OPT_TRACK_REGS) &&
+            ((opt_is_bit(st.const_bits, b) && st.const_val[b] == 0L) ||
+             (opt_is_bit(st.single_const_bits, b) && st.single_const_val[b] == 0UL)));
         if (imm == 0 && a < OPT_TRACK_REGS && opt_is_bit(st.add_bits, a)) {
             uint lhs = uint(st.add_lhs[a]);
             uint rhs = uint(st.add_rhs[a]);
             if (lhs < OPT_TRACK_REGS && rhs < OPT_TRACK_REGS &&
                 st.last_mod_pc[lhs] == st.add_lhs_mod[a] && st.last_mod_pc[rhs] == st.add_rhs_mod[a]) {
-                bool b_zero = (b < OPT_TRACK_REGS) && opt_is_bit(st.const_bits, b) && st.const_val[b] == 0L;
                 scratch_code[base + pc] = encode_insn(OP_STORE_IDX8, lhs, rhs, b_zero ? 0u : b, b_zero ? 1 : 0);
                 fused_idx8 = true;
             }
         }
-        if (!fused_idx8 && a < OPT_TRACK_REGS && opt_is_bit(st.mem.add_imm_bits, a) &&
-            uint(st.mem.add_imm_src[a]) < OPT_TRACK_REGS &&
-            st.last_mod_pc[uint(st.mem.add_imm_src[a])] == st.mem.add_imm_src_mod[a]) {
-            long new_off = long(imm) + long(st.mem.add_imm_off[a]);
-            if (new_off >= 0L && new_off < 4096L) {
-                a = uint(st.mem.add_imm_src[a]);
-                imm = int(new_off);
-                scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, 0u, imm);
+        if (!fused_idx8) {
+            bool rewrite_s8 = false;
+            if (c == 0u && b_zero) {
+                b = 0u;
+                c = 1u;
+                rewrite_s8 = true;
+            }
+            if (a < OPT_TRACK_REGS && opt_is_bit(st.mem.add_imm_bits, a) &&
+                uint(st.mem.add_imm_src[a]) < OPT_TRACK_REGS &&
+                st.last_mod_pc[uint(st.mem.add_imm_src[a])] == st.mem.add_imm_src_mod[a]) {
+                long new_off = long(imm) + long(st.mem.add_imm_off[a]);
+                if (new_off >= 0L && new_off < 4096L) {
+                    a = uint(st.mem.add_imm_src[a]);
+                    imm = int(new_off);
+                    rewrite_s8 = true;
+                }
+            }
+            if (rewrite_s8) {
+                scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, c, imm);
             }
         }
         st.mem.ld_valid = 0u;
-        if (!fused_idx8 && b < OPT_TRACK_REGS && st.zero_hi[b] > 0 && st.zero_hi[b] <= 8) {
+        if (!fused_idx8 && c == 0u && b < OPT_TRACK_REGS && st.zero_hi[b] > 0 && st.zero_hi[b] <= 8) {
             opt_mem_record_load(st.mem, a, 255u, imm, b, 1);
         }
         return;
     }
 
     if (op == OP_STORE_IDX64 || op == OP_STORE_IDX8) {
+        if (imm == 0 && c < OPT_TRACK_REGS &&
+            ((opt_is_bit(st.const_bits, c) && st.const_val[c] == 0L) ||
+             (opt_is_bit(st.single_const_bits, c) && st.single_const_val[c] == 0UL))) {
+            scratch_code[base + pc] = encode_insn(op, a, b, 0u, 1);
+        }
         st.mem.ld_valid = 0u;
         return;
     }

@@ -95,3 +95,86 @@ fn test_jit_m37_ldur_stur_and_leaf25_callee10() {
         }
     }
 }
+
+#[test]
+fn test_jit_m39_zero_store_and_void_shrink_wrap_loop() {
+    // 1. Zero-store `OP_STORE8(c=1)` (uoff/simm9/large) -> `STRB WZR`/`STURB WZR` and
+    //    `OP_STORE_IDX64(imm=1)` -> `STR XZR, [base, idx, lsl #3]`.
+    let zstore_fn = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 64),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, -1),
+        encode_insn(OP_STORE64, 1, 3, 0, 0),
+        encode_insn(OP_STORE64, 1, 3, 0, 8),
+        encode_insn(OP_STORE64, 1, 3, 0, 16),
+        // Zero qword at idx 1 using XZR (`imm=1`, `c` ignored)
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 1),
+        encode_insn(OP_STORE_IDX64, 1, 4, 99, 1),
+        // Zero individual bytes via uoff and negative simm9 using WZR (`c=1`, `b` ignored)
+        encode_insn(OP_STORE8, 1, 99, 1, 0),
+        encode_insn(OP_ADD_IMM, 5, 1, 0, 20),
+        encode_insn(OP_STORE8, 5, 99, 1, -4), // byte 16 -> 0
+        encode_insn(OP_LOAD8, 6, 1, 0, 0),
+        encode_insn(OP_LOAD8, 7, 1, 0, 1),  // still 0xFF
+        encode_insn(OP_LOAD64, 8, 1, 0, 8), // 0
+        encode_insn(OP_LOAD8, 9, 1, 0, 16), // 0
+        encode_insn(OP_ADD, 6, 6, 7, 0),
+        encode_insn(OP_ADD, 6, 6, 8, 0),
+        encode_insn(OP_ADD, 6, 6, 9, 0),
+        encode_insn(OP_ADD, 6, 6, 0, 0),
+        encode_insn(OP_RET, 6, 0, 0, 0),
+    ];
+
+    // 2. Shrink-wrapped void function with an internal backedge targeting `f.pc + 2` (skips prologue!).
+    //    `helper_step(ptr, i)` writes `i + 1` to `ptr[i]` and returns `i + 1`.
+    let helper_step = vec![
+        encode_insn(OP_ADD_IMM, 2, 1, 0, 1),
+        encode_insn(OP_STORE_IDX64, 0, 1, 2, 0),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+    let helper_pc = zstore_fn.len() as i32;
+    // `fill_void(ptr=r0, lo=r1, hi=r2)`: if lo >= hi return immediately (shrink-wrapped!), else loop via pc+2!
+    let fill_void = vec![
+        encode_insn(OP_CMP_JZ, 1, 2, CMP_COND_GE, 2), // 0: if !(lo >= hi) -> 2 (prologue)
+        encode_insn(OP_RET_VOID, 0, 0, 0, 0),         // 1: fast early-exit RET
+        encode_insn(OP_CALL, 1, 0, 2, helper_pc),     // 2: lo = helper_step(ptr, lo)
+        encode_insn(OP_CMP_JZ, 1, 2, CMP_COND_LT | CMP_FLAG_JNZ, -1), // 3: while lo < hi -> 2 (skips prologue!)
+        encode_insn(OP_RET_VOID, 0, 0, 0, 0),         // 4: epilogue
+    ];
+    let fill_pc = helper_pc + helper_step.len() as i32;
+    let driver = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 64),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 0),
+        encode_insn(OP_MOV, 4, 0, 0, 0),
+        encode_insn(OP_CALL, 5, 2, 3, fill_pc), // fill_void(arr, 0, n)
+        encode_insn(OP_LOAD_IMM, 6, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 7, 0, 0, 0),
+        encode_insn(OP_CMP_JZ, 7, 0, CMP_COND_LT, 5),
+        encode_insn(OP_LOAD_IDX64, 8, 2, 7, 0),
+        encode_insn(OP_ADD, 6, 6, 8, 0),
+        encode_insn(OP_ADD_IMM, 7, 7, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -4),
+        encode_insn(OP_RET, 6, 0, 0, 0),
+    ];
+
+    let prog = make_program(vec![
+        ("zstore_fn", 1, 10, zstore_fn),
+        ("helper_step", 2, 3, helper_step),
+        ("fill_void", 3, 4, fill_void),
+        ("driver", 1, 9, driver),
+    ]);
+    let metas = build_fn_metas(&prog).unwrap();
+    assert_ne!(metas[2].max_regs & A64_FN_SHRINK_WRAP, 0, "fill_void with backedge to pc+2 must shrink-wrap!");
+
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).expect("ARM64 M39 CPU compile failed");
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).expect("ARM64 M39 GPU compile failed");
+        assert_eq!(cpu_bin.words, gpu_bin.words, "M39 ARM64 GPU != CPU words!");
+    }
+
+    let jit = cpu_bin.into_jit().unwrap();
+    for &n in &[0i64, 1, 4, 8] {
+        assert_eq!(jit.call("zstore_fn", &[n]).unwrap(), vm::execute(&prog, "zstore_fn", &[n]).unwrap());
+        assert_eq!(jit.call("driver", &[n]).unwrap(), vm::execute(&prog, "driver", &[n]).unwrap());
+    }
+}

@@ -191,3 +191,145 @@ fn test_opt_m37_graph_color_iv_bce_sub_iv_bce_and_base_ptr_sr() {
         assert_eq!(jit.call("sub_iv_ok", &[lo, hi, 8]).unwrap(), e);
     }
 }
+
+#[test]
+fn test_opt_m39_zero_store_distributive_sieve_shrinkwrap_and_const_branch() {
+    // 1. Bitwise distributive factoring: `(a & b) ^ (a & c)` and `(a & b) | (a & c)` -> 2 ops each!
+    let dist_fn = vec![
+        encode_insn(OP_BIT_AND, 3, 0, 1, 0),
+        encode_insn(OP_BIT_AND, 4, 0, 2, 0),
+        encode_insn(OP_BIT_XOR, 5, 3, 4, 0), // -> XOR(b, c); AND(a, tmp)
+        encode_insn(OP_BIT_AND, 6, 1, 0, 0),
+        encode_insn(OP_BIT_AND, 7, 2, 1, 0),
+        encode_insn(OP_BIT_OR, 8, 6, 7, 0), // -> OR(a, c); AND(b, tmp)
+        encode_insn(OP_ADD, 0, 5, 8, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+
+    // 2. `[0; 16]` zero-fill loop -> `OP_STORE_IDX64(imm=1)` + sequential counted loop IV exit prop!
+    let zfill_seq = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 128),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0), // val = 0 (reused later as sum!)
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 0), // i = 0
+        encode_insn(OP_CMP_JZ, 3, 8, CMP_COND_LT | CMP_FLAG_IMM8, 4), // 0 < 8 -> dead entry branch!
+        encode_insn(OP_STORE_IDX64, 1, 3, 2, 0),
+        encode_insn(OP_ADD_IMM, 3, 3, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -3),
+        // Second loop continues from i == 8 to 16 (entry branch 8 < 16 must ALSO fold away!)
+        encode_insn(OP_CMP_JZ, 3, 16, CMP_COND_LT | CMP_FLAG_IMM8, 4),
+        encode_insn(OP_STORE_IDX64, 1, 3, 3, 0),
+        encode_insn(OP_ADD_IMM, 3, 3, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -3),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0), // redefines r2 -> not single_const!
+        encode_insn(OP_LOAD64, 4, 1, 0, 8),
+        encode_insn(OP_LOAD64, 5, 1, 0, 64),
+        encode_insn(OP_ADD, 2, 4, 5, 0),
+        encode_insn(OP_ADD, 2, 2, 0, 0),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+
+    // 3. `MUL`-guarded sieve loop: square-bound BCE + duplicate MUL CSE + dominating guard elim + 2-insn inversion!
+    let mul_sieve = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 128),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_STORE8, 1, 2, 0, 0),   // must fuse to STORE8(c=1 -> WZR)
+        encode_insn(OP_STORE8, 1, 2, 0, 1),   // must fuse to STORE8(c=1 -> WZR)
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 2), // i = 2
+        encode_insn(OP_MUL, 4, 3, 3, 0),      // hdr: r4 = i * i
+        encode_insn(OP_CMP_JZ, 4, 100, CMP_COND_LE | CMP_FLAG_IMM8, 10), // -> pc 16
+        encode_insn(OP_BOUNDS_CHK, 3, 0, 1, 101), // i*i <= 100 < 101*101 -> BCE!
+        encode_insn(OP_LOAD_IDX8, 4, 1, 3, 0), // clobbers r4!
+        encode_insn(OP_MUL, 4, 3, 3, 0),      // duplicate i*i -> CSE via r_keep!
+        encode_insn(OP_CMP_JZ, 4, 100, CMP_COND_LE | CMP_FLAG_IMM8, 4), // dominated -> ELIM!
+        encode_insn(OP_STORE_IDX8, 1, 4, 2, 0),
+        encode_insn(OP_ADD, 4, 4, 3, 0),
+        encode_insn(OP_CMP_JZ, 4, 100, CMP_COND_LE | CMP_FLAG_IMM8 | CMP_FLAG_JNZ, -2),
+        encode_insn(OP_ADD_IMM, 3, 3, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -10), // -> hdr (2-insn inverted!)
+        encode_insn(OP_ADD, 0, 0, 3, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+
+    // 4. Void early-exit shrink-wrap normalization (`0: CMP_JZ !(r0 < r1) -> end(RET_VOID)` with non-inlinable CALL).
+    let leaf_pc = (dist_fn.len() + zfill_seq.len() + mul_sieve.len()) as i32;
+    let leaf_step = vec![
+        encode_insn(OP_CMP_JZ, 0, 0, CMP_COND_GE | CMP_FLAG_IMM8, 3),
+        encode_insn(OP_ADD_IMM, 0, 0, 0, 1),
+        encode_insn(OP_CALL, 0, 0, 1, leaf_pc),
+        encode_insn(OP_ADD_IMM, 0, 0, 0, 1),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    let void_sw = vec![
+        encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_LT, 4), // -> pc 4 (RET_VOID)
+        encode_insn(OP_CALL, 0, 0, 1, leaf_pc),
+        encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_LT | CMP_FLAG_JNZ, -1),
+        encode_insn(OP_JMP, 0, 0, 0, 1),
+        encode_insn(OP_RET_VOID, 0, 0, 0, 0),
+    ];
+
+    let prog = make_prog(vec![
+        ("dist_fn", 3, 9, dist_fn),
+        ("zfill_seq", 1, 6, zfill_seq),
+        ("mul_sieve", 1, 5, mul_sieve),
+        ("leaf_step", 1, 1, leaf_step),
+        ("void_sw", 2, 2, void_sw),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Ok(mut ctx) = MetalContext::new(&[("scan.metal", scan::SHADER_SCAN)], scan::SCAN_KERNELS) {
+        ctx.add_library("opt", &[("opt.metal", OPT_SHADER_SRC)], OPT_KERNELS).expect("Metal opt library");
+        let gpu_opt = optimize_on_ctx(&ctx, &prog).expect("GPU opt failed").0;
+        assert_eq!(opt.code, gpu_opt.code, "M39 GPU optimizer != CPU reference!");
+    }
+
+    // 1. Distributive factoring: 4 BIT_AND -> 2 BIT_AND!
+    assert_eq!(
+        count_op(fn_code(&opt, "dist_fn"), OP_BIT_AND),
+        2,
+        "expected 2 BIT_AND after distributive factoring:\n{}",
+        vm::disassemble(&opt)
+    );
+    // 2. Zero-fill `[0; 8]` uses `OP_STORE_IDX64(imm=1)` AND both entry CMP_JZ folded away (only 2 backedge CMP_JZ)!
+    let zc = fn_code(&opt, "zfill_seq");
+    assert!(
+        zc.iter().any(|&w| (w & 0xFF) as u8 == OP_STORE_IDX64 && decode_insn(w).4 == 1),
+        "expected OP_STORE_IDX64(imm=1 -> XZR) in zfill_seq:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(zc, OP_CMP_JZ),
+        2,
+        "expected both counted-loop entry CMP_JZ eliminated (only 2 backedges):\n{}",
+        vm::disassemble(&opt)
+    );
+    // 3. `mul_sieve`: 0 BOUNDS_CHK, 1 MUL (only in inverted backedge!), 0 JMP, and STORE8(c=1 -> WZR)!
+    let ms = fn_code(&opt, "mul_sieve");
+    assert_eq!(count_op(ms, OP_BOUNDS_CHK), 0, "expected square-bound BCE in mul_sieve:\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(ms, OP_MUL), 1, "expected 1 MUL (entry folded + dup CSE'd):\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(ms, OP_JMP), 0, "expected 2-insn MUL+CMP_JZ backedge inversion:\n{}", vm::disassemble(&opt));
+    assert!(
+        ms.iter().any(|&w| (w & 0xFF) as u8 == OP_STORE8 && decode_insn(w).3 == 1),
+        "expected STORE8(c=1 -> WZR) in mul_sieve:\n{}",
+        vm::disassemble(&opt)
+    );
+    // 4. `void_sw`: normalized to `0: CMP_JZ -> +2; 1: RET_VOID` and receives `A64_FN_SHRINK_WRAP`!
+    let vs = fn_code(&opt, "void_sw");
+    assert_eq!(decode_insn(vs[0]).0, OP_CMP_JZ);
+    assert_eq!(decode_insn(vs[0]).4, 2);
+    assert_eq!(decode_insn(vs[1]).0, OP_RET_VOID);
+    let metas = crate::arm64::build_fn_metas(&opt).unwrap();
+    assert_ne!(metas[opt.fn_by_name["void_sw"]].max_regs & crate::arm64::A64_FN_SHRINK_WRAP, 0);
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &(a, b, c) in &[(0x1234_5678i64, 0x9ABC_DEF0u32 as i64, 0x55AA_33CCi64), (-1, 0, 7), (42, 99, -13)] {
+        let e = vm::execute(&prog, "dist_fn", &[a, b, c]).unwrap();
+        assert_eq!(vm::execute(&opt, "dist_fn", &[a, b, c]).unwrap(), e);
+        assert_eq!(jit.call("dist_fn", &[a, b, c]).unwrap(), e);
+    }
+    for &x in &[0i64, 5, -11] {
+        for name in ["zfill_seq", "mul_sieve"] {
+            let e = vm::execute(&prog, name, &[x]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[x]).unwrap(), e);
+            assert_eq!(jit.call(name, &[x]).unwrap(), e);
+        }
+    }
+}

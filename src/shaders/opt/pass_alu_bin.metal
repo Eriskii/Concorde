@@ -414,9 +414,52 @@ static bool opt_step_alu_bin(
         }
     }
     uint fused_npc = 0u;
-    if (opt_op(scratch_code[base + pc]) == op &&
-        opt_try_fuse_alu32(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st, fused_npc)) {
-        pc = fused_npc;
+    if (opt_op(scratch_code[base + pc]) == op) {
+        if (op == OP_BIT_AND && (imm == 0 || imm == 1) && pc + 2u < n) {
+            uint p1 = 0xFFFFFFFFu;
+            for (uint q = pc + 1u; q < n; q++) {
+                if (opt_is_bit(st.leader_bits, q)) break;
+                if (opt_op(scratch_code[base + q]) != OP_NOP) { p1 = q; break; }
+            }
+            if (p1 != 0xFFFFFFFFu) {
+                ulong w1 = scratch_code[base + p1];
+                uint op1 = opt_op(w1), d1 = opt_a(w1), x1 = opt_b(w1), y1 = opt_c(w1);
+                int imm1 = opt_imm(w1);
+                if (op1 == OP_BIT_AND && imm1 == imm && d1 != a && x1 != a && y1 != a) {
+                    uint p2 = 0xFFFFFFFFu;
+                    for (uint q = p1 + 1u; q < n; q++) {
+                        if (opt_is_bit(st.leader_bits, q)) break;
+                        if (opt_op(scratch_code[base + q]) != OP_NOP) { p2 = q; break; }
+                    }
+                    if (p2 != 0xFFFFFFFFu) {
+                        ulong w2 = scratch_code[base + p2];
+                        uint op2 = opt_op(w2), d2 = opt_a(w2), s0 = opt_b(w2), s1 = opt_c(w2);
+                        int imm2 = opt_imm(w2);
+                        if ((op2 == OP_BIT_XOR || op2 == OP_BIT_OR) && (imm2 == 0 || imm2 == 1) &&
+                            ((s0 == a && s1 == d1) || (s0 == d1 && s1 == a))) {
+                            uint common = 0xFFFFFFFFu, o0 = 0u, o1 = 0u;
+                            if (b == x1)      { common = b; o0 = c; o1 = y1; }
+                            else if (b == y1) { common = b; o0 = c; o1 = x1; }
+                            else if (c == x1) { common = c; o0 = b; o1 = y1; }
+                            else if (c == y1) { common = c; o0 = b; o1 = x1; }
+                            if (common != 0xFFFFFFFFu &&
+                                (d2 == a || opt_is_dead_from(scratch_code, base, n, st.leader_bits, p2 + 1u, a)) &&
+                                (d2 == d1 || opt_is_dead_from(scratch_code, base, n, st.leader_bits, p2 + 1u, d1))) {
+                                uint tmp = (d1 != common) ? d1 : a;
+                                int imm_out = imm | imm2;
+                                scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                                scratch_code[base + p1] = encode_insn(op2, tmp, o0, o1, 0);
+                                scratch_code[base + p2] = encode_insn(OP_BIT_AND, d2, common, tmp, imm_out);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (opt_try_fuse_alu32(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st, fused_npc)) {
+            pc = fused_npc;
+        }
     }
     return true;
 }

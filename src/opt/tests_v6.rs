@@ -795,7 +795,19 @@ fn test_opt_m35_xor_shift_cinc_call_args_and_loop_cmp_imm() {
     let lci = fn_code(&opt, "loop_cmp_imm");
     let imm_cmps =
         lci.iter().filter(|&&w| (w & 0xFF) as u8 == OP_CMP_JZ && (((w >> 24) as u8) & CMP_FLAG_IMM8) != 0).count();
-    assert_eq!(imm_cmps, 4, "expected all 4 header/backedge CMP_JZ folded to IMM8:\n{}", vm::disassemble(&opt));
+    let total_cmps = count_op(lci, OP_CMP_JZ);
+    assert_eq!(
+        imm_cmps,
+        total_cmps,
+        "expected every remaining CMP_JZ folded to IMM8 (dead 0 <= 255 entry branch folded away):\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        total_cmps,
+        3,
+        "expected 3 IMM8 CMP_JZ after folding constant 0 <= 255 entry:\n{}",
+        vm::disassemble(&opt)
+    );
 
     let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
     for &x in &[0i64, 1, 42, 0x1234_5678_9ABC_DEF0u64 as i64, -7] {

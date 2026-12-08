@@ -27,16 +27,15 @@ static bool opt_step_alu(
         op == OP_UDIV_IMM || op == OP_UMOD_IMM) {
         uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
         if (nb != b) { b = nb; changed_ops = true; }
-    } else if (op == OP_STORE64 || op == OP_STORE8) {
+    } else if (op == OP_STORE64) {
         uint na = opt_resolve_copy(st.copy_bits, st.copy_src, a);
         uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
         if (na != a || nb != b) { a = na; b = nb; changed_ops = true; }
-    } else if (op == OP_STORE_IDX64) {
+    } else if (op == OP_STORE8) {
         uint na = opt_resolve_copy(st.copy_bits, st.copy_src, a);
-        uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
-        uint nc = opt_resolve_copy(st.copy_bits, st.copy_src, c);
-        if (na != a || nb != b || nc != c) { a = na; b = nb; c = nc; changed_ops = true; }
-    } else if (op == OP_STORE_IDX8) {
+        uint nb = (c == 0u) ? opt_resolve_copy(st.copy_bits, st.copy_src, b) : b;
+        if (na != a || nb != b) { a = na; b = nb; changed_ops = true; }
+    } else if (op == OP_STORE_IDX64 || op == OP_STORE_IDX8) {
         uint na = opt_resolve_copy(st.copy_bits, st.copy_src, a);
         uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
         uint nc = (imm == 0) ? opt_resolve_copy(st.copy_bits, st.copy_src, c) : c;

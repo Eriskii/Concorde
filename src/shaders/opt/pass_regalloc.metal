@@ -31,14 +31,17 @@ inline ulong opt_insn_use_mask64(ulong w) {
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
         case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
             return opt_bit64(b);
-        case OP_STORE64: case OP_STORE8:
+        case OP_STORE64:
             return opt_bit64(a) | opt_bit64(b);
-        case OP_STP64: case OP_STORE_IDX64:
+        case OP_STORE8:
+            return opt_bit64(a) | ((c == 0u) ? opt_bit64(b) : 0ul);
+        case OP_STP64:
             return opt_bit64(a) | opt_bit64(b) | opt_bit64(c);
         case OP_BOUNDS_CHK:
             return opt_bit64(a) | ((c == 0u) ? opt_bit64(b) : 0ul);
         case OP_CMP_JZ:
             return opt_bit64(a) | (((c & CMP_FLAG_IMM8) == 0u) ? opt_bit64(b) : 0ul);
+        case OP_STORE_IDX64:
         case OP_STORE_IDX8:
             return opt_bit64(a) | opt_bit64(b) | ((imm == 0) ? opt_bit64(c) : 0ul);
         case OP_CALL: case OP_EXTERN_CALL: {
@@ -107,12 +110,14 @@ inline void opt_accum_fp_int_masks64(ulong w, thread ulong& fp_used, thread ulon
         }
         case OP_FEQ: case OP_FNE: case OP_FLT: case OP_FLE: case OP_FGT: case OP_FGE:
             int_used |= opt_bit64(a); fp_used |= opt_bit64(b) | opt_bit64(c); break;
-        case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM: case OP_LOAD8: case OP_STORE8:
+        case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM: case OP_LOAD8:
         case OP_ADD_IMM: case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
         case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
             int_used |= opt_bit64(a) | opt_bit64(b); break;
+        case OP_STORE_IDX64:
         case OP_STORE_IDX8:
             int_used |= opt_bit64(a) | opt_bit64(b) | ((imm == 0) ? opt_bit64(c) : 0ul); break;
+        case OP_STORE8:
         case OP_BOUNDS_CHK:
             int_used |= opt_bit64(a) | ((c == 0u) ? opt_bit64(b) : 0ul); break;
         case OP_CMP_JZ:
@@ -235,7 +240,7 @@ static uint opt_pass_regalloc(
                 break;
             }
             case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
-            case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
+            case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_ADD_IMM:
             case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
             case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
@@ -247,6 +252,7 @@ static uint opt_pass_regalloc(
                 reg_weight[b] = ushort(sb > 65000u ? 65000u : sb);
                 break;
             }
+            case OP_STORE8:
             case OP_BOUNDS_CHK: {
                 opt_set_bit(used_bits, a);
                 uint sa = uint(reg_weight[a]) + w_pc;
@@ -269,6 +275,7 @@ static uint opt_pass_regalloc(
                 }
                 break;
             }
+            case OP_STORE_IDX64:
             case OP_STORE_IDX8: {
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b);
                 uint sa = uint(reg_weight[a]) + w_pc;
@@ -519,12 +526,13 @@ static uint opt_pass_regalloc(
                 case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR:
                     a = uint(remap[a]); break;
                 case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
-                case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
+                case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_ADD_IMM:
                 case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                 case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                 case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
                 case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
                     a = uint(remap[a]); b = uint(remap[b]); break;
+                case OP_STORE8:
                 case OP_BOUNDS_CHK:
                     a = uint(remap[a]);
                     if (c == 0u) b = uint(remap[b]);
@@ -533,6 +541,7 @@ static uint opt_pass_regalloc(
                     a = uint(remap[a]);
                     if ((c & CMP_FLAG_IMM8) == 0u) b = uint(remap[b]);
                     break;
+                case OP_STORE_IDX64:
                 case OP_STORE_IDX8:
                     a = uint(remap[a]); b = uint(remap[b]);
                     if (imm == 0) c = uint(remap[c]);

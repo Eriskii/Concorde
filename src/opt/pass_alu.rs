@@ -79,7 +79,7 @@ fn step_alu_inner(
                     changed_ops = true;
                 }
             }
-            OP_STORE64 | OP_STORE8 => {
+            OP_STORE64 => {
                 let na = resolve_copy(&st.copy_bits, &st.copy_src, a);
                 let nb = resolve_copy(&st.copy_bits, &st.copy_src, b);
                 if na != a || nb != b {
@@ -88,18 +88,16 @@ fn step_alu_inner(
                     changed_ops = true;
                 }
             }
-            OP_STORE_IDX64 => {
+            OP_STORE8 => {
                 let na = resolve_copy(&st.copy_bits, &st.copy_src, a);
-                let nb = resolve_copy(&st.copy_bits, &st.copy_src, b);
-                let nc = resolve_copy(&st.copy_bits, &st.copy_src, c);
-                if na != a || nb != b || nc != c {
+                let nb = if c == 0 { resolve_copy(&st.copy_bits, &st.copy_src, b) } else { b };
+                if na != a || nb != b {
                     a = na;
                     b = nb;
-                    c = nc;
                     changed_ops = true;
                 }
             }
-            OP_STORE_IDX8 => {
+            OP_STORE_IDX64 | OP_STORE_IDX8 => {
                 let na = resolve_copy(&st.copy_bits, &st.copy_src, a);
                 let nb = resolve_copy(&st.copy_bits, &st.copy_src, b);
                 let nc = if imm == 0 { resolve_copy(&st.copy_bits, &st.copy_src, c) } else { c };

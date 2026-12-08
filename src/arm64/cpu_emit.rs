@@ -23,7 +23,7 @@ pub(super) fn emit_insn(
     if let Some(fid) = find_fn(fn_metas, gid_u32) {
         f = fn_metas[fid];
         shrink = (f.max_regs & A64_FN_SHRINK_WRAP) != 0;
-        fn_pc = if shrink { u32::MAX } else { f.pc };
+        fn_pc = if shrink { if gid_u32 == f.pc { u32::MAX } else { f.pc + 2 } } else { f.pc };
         fn_prolog_len = count_prologue(f);
         let prolog_gid = if shrink { f.pc + 2 } else { f.pc };
         if gid_u32 == prolog_gid {

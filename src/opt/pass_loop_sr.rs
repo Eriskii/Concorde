@@ -6,21 +6,22 @@
 use super::OPT_MAX_FN_INSNS;
 use super::analysis::{insn_def, is_dead_from};
 use super::inline_pass::{is_bit, set_bit};
+use super::pass_loop_ext::{opt_fold_const_branches, opt_mul_loop_bce_and_invert};
 use super::post_helpers::compact_nops;
 use crate::bytecode::*;
 
 #[inline]
-fn modifies_reg(w: u64, r: u8) -> bool {
+pub(super) fn modifies_reg(w: u64, r: u8) -> bool {
     let (op, a, _, c, _) = decode_insn(w);
     insn_def(w) == Some(r) || (op == OP_LOAD_HI32 && a == r) || (op == OP_LDP64 && c == r)
 }
 
 #[inline]
-fn is_branch_op(op: u8) -> bool {
+pub(super) fn is_branch_op(op: u8) -> bool {
     matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ)
 }
 
-fn build_tgt_and_leader_bits(
+pub(super) fn build_tgt_and_leader_bits(
     code: &[u64],
     base: usize,
     live: usize,
@@ -46,9 +47,17 @@ fn build_tgt_and_leader_bits(
 }
 
 /// Find a straight-line dominating `OP_LOAD_IMM iv, C >= 0` immediately preceding `pos` (without
-/// crossing branches or merge points above a non-defining instruction).
-fn find_straight_load_imm_nonneg(code: &[u64], base: usize, tgt_bits: &[u32; 64], pos: usize, iv: u8) -> i64 {
-    if pos == 0 || is_bit(tgt_bits, pos) {
+/// crossing branches or merge points above a non-defining instruction). When `allow_pos_tgt` is
+/// true, `pos` itself may be targeted (e.g. a single-backedge loop header).
+pub(super) fn find_straight_load_imm_nonneg(
+    code: &[u64],
+    base: usize,
+    tgt_bits: &[u32; 64],
+    pos: usize,
+    iv: u8,
+    allow_pos_tgt: bool,
+) -> i64 {
+    if pos == 0 || (!allow_pos_tgt && is_bit(tgt_bits, pos)) {
         return -1;
     }
     for k in 0..pos {
@@ -115,7 +124,9 @@ fn find_iv_lower_bound(code: &[u64], base: usize, live: usize, tgt_bits: &[u32; 
                             break;
                         }
                     }
-                    if only_phdr_targets_hdr && find_straight_load_imm_nonneg(code, base, tgt_bits, phdr, iv) >= 0 {
+                    if only_phdr_targets_hdr
+                        && find_straight_load_imm_nonneg(code, base, tgt_bits, phdr, iv, false) >= 0
+                    {
                         let p_hi = if (pc & CMP_FLAG_IMM_SH12) != 0 { (pb as i64) << 12 } else { pb as i64 };
                         return if pcc == CMP_COND_LT { p_hi } else { p_hi + 1 };
                     }
@@ -123,7 +134,7 @@ fn find_iv_lower_bound(code: &[u64], base: usize, live: usize, tgt_bits: &[u32; 
             }
         }
     }
-    find_straight_load_imm_nonneg(code, base, tgt_bits, hdr, iv)
+    find_straight_load_imm_nonneg(code, base, tgt_bits, hdr, iv, false)
 }
 
 /// Returns `Some((hdr, body, iv, bb, bc, has_inner_backedge))` if `back` is the inverted backedge of
@@ -187,11 +198,12 @@ fn match_canonical_loop(
     Some((hdr, body, ba, bb, bc, has_inner_back))
 }
 
-/// Run Opt v11-B: IV range-offset BCE, monotonic sub-IV BCE, and indexed-offset base-pointer SR.
+/// Run Opt v11-B + v12-C/D: IV/MUL-loop BCE, base-pointer SR, 2-insn backedge inversion, and const-branch fold.
 pub(super) fn opt_loop_bce_and_sr(
     code: &mut [u64],
     base: usize,
     mut live: usize,
+    scratch_cap: usize,
     max_reg_plus1: &mut u32,
     old_to_new: &mut [u16; OPT_MAX_FN_INSNS],
 ) -> usize {
@@ -488,8 +500,8 @@ pub(super) fn opt_loop_bce_and_sr(
                         continue;
                     }
                 }
-                let (qop, qa, qb, qc, _) = decode_insn(code[base + q]);
-                if qop == OP_STORE_IDX64 && qa == cand_base && qb == iv {
+                let (qop, qa, qb, qc, qimm) = decode_insn(code[base + q]);
+                if qop == OP_STORE_IDX64 && qimm == 0 && qa == cand_base && qb == iv {
                     code[base + q] = encode_insn(OP_STORE64, ptr, qc, 0, 0);
                 } else if qop == OP_LOAD_IDX64 && qb == cand_base && qc == iv {
                     code[base + q] = encode_insn(OP_LOAD64, qa, ptr, 0, 0);
@@ -504,5 +516,11 @@ pub(super) fn opt_loop_bce_and_sr(
             break;
         }
     }
-    live
+
+    // Phase 1b (Opt v12-C): `MUL`-guarded loop BCE (`i * i <= K`), duplicate `MUL` CSE + dominating
+    // guard elimination, and 2-insn `MUL + CMP_JZ` backedge inversion (`run_sieve`!).
+    live = opt_mul_loop_bce_and_invert(code, base, live, scratch_cap, max_reg_plus1, old_to_new);
+
+    // Phase 3 (Opt v12-D): Post-inversion constant entry-branch & post-loop counted IV folding.
+    opt_fold_const_branches(code, base, live, old_to_new)
 }

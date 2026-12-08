@@ -1315,7 +1315,45 @@ static bool opt_match_select_diamond(
     }
     if (t_pc >= tgt_u || opt_is_bit(target_bits, t_pc)) return false;
     ulong tw = code[base + t_pc];
-    if (opt_op(tw) != OP_MOV) return false;
+    uint top = opt_op(tw);
+    if (top == OP_RET) {
+        // Tail-return select diamond: `JZ/JNZ cond -> tgt_u; RET ta; [dead JMP]; tgt_u: RET fa`
+        for (uint q = t_pc + 1u; q < tgt_u; q++) {
+            uint qop = opt_op(code[base + q]);
+            if ((qop != OP_NOP && qop != OP_JMP) || opt_is_bit(target_bits, q)) return false;
+        }
+        if (tgt_u >= n) return false;
+        uint fv_pc = tgt_u;
+        while (fv_pc < n && opt_op(code[base + fv_pc]) == OP_NOP && (fv_pc == tgt_u || !opt_is_bit(target_bits, fv_pc))) {
+            fv_pc++;
+        }
+        if (fv_pc >= n || (fv_pc != tgt_u && opt_is_bit(target_bits, fv_pc))) return false;
+        ulong fw = code[base + fv_pc];
+        if (opt_op(fw) != OP_RET) return false;
+        bool sole_pred = true;
+        for (uint q = 0u; q < n; q++) {
+            if (q == jpc) continue;
+            ulong qw = code[base + q];
+            uint qop = opt_op(qw);
+            if ((qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ) && int(q) + opt_imm(qw) == tgt) {
+                sole_pred = false;
+                break;
+            }
+        }
+        uint ta_r = opt_a(tw);
+        uint fa_r = opt_a(fw);
+        uint tv = (jop == OP_JZ) ? ta_r : fa_r;
+        uint fv = (jop == OP_JZ) ? fa_r : ta_r;
+        out.dst = tv;
+        out.true_v = tv;
+        out.false_v = fv;
+        out.t_pc = t_pc;
+        out.jmp_pc = 0xFFFFFFFEu; // sentinel: tail-return select
+        out.fv_pc = sole_pred ? fv_pc : 0xFFFFFFFFu;
+        out.m_pc = sole_pred ? (fv_pc + 1u) : tgt_u;
+        return true;
+    }
+    if (top != OP_MOV) return false;
     uint ta = opt_a(tw);
     uint tb = opt_b(tw);
 
@@ -2692,6 +2730,30 @@ kernel void opt_optimize_functions(
                     uint tv = opt_resolve_copy(copy_bits, copy_src, sm.true_v);
                     uint fv = opt_resolve_copy(copy_bits, copy_src, sm.false_v);
                     bool cond_const = (a < OPT_TRACK_REGS) && opt_is_bit(const_bits, a);
+                    if (sm.jmp_pc == 0xFFFFFFFEu) {
+                        ulong sel_w;
+                        uint ret_r;
+                        if (tv == fv) {
+                            sel_w = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                            ret_r = tv;
+                        } else if (cond_const) {
+                            uint chosen = (const_val[a] != 0L) ? tv : fv;
+                            sel_w = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                            ret_r = chosen;
+                        } else {
+                            sel_w = encode_insn(OP_SELECT, tv, tv, fv, int(a));
+                            ret_r = tv;
+                        }
+                        scratch_code[base + pc] = sel_w;
+                        scratch_code[base + sm.t_pc] = encode_insn(OP_RET, ret_r, 0u, 0u, 0);
+                        uint clear_end = (sm.fv_pc != 0xFFFFFFFFu) ? (sm.fv_pc + 1u) : sm.m_pc;
+                        for (uint q = sm.t_pc + 1u; q < clear_end; q++) {
+                            scratch_code[base + q] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        }
+                        opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, ret_r, mod_stamp);
+                        pc = sm.m_pc - 1u;
+                        continue;
+                    }
                     ulong sel_w;
                     if (tv == fv) {
                         sel_w = (sm.dst == tv) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, sm.dst, tv, 0u, 0);

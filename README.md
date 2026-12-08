@@ -47,7 +47,7 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
    - Multi-file Rust 2018+ module resolution (`mod foo;`, `foo.rs`, `foo/mod.rs`), `use` path/group/glob imports,
      `macro_rules!` expansion with repetitions, built-in stdlib macros (`println!`, `print!`, `format!`, `assert_eq!`, `vec!`, `dbg!`, `panic!`),
      lazy prelude (`Option<T>`, `Result<T, E>`, `Vec<T>`, `Box<T>`, `String`, `std::collections::{HashMap<K, V>, HashSet<K>, VecDeque<T>, BinaryHeap<T>}`, incl. `Default`), `std::mem::swap`/`replace`, `std::num::ParseIntError`, `let`-annotation generic turbofish inference
-     (`let mut v: Vec<i64> = Vec::with_capacity(8)`, `let mut m: HashMap<&str, i64> = HashMap::new()`, `let mut q: VecDeque<i64> = VecDeque::new()`), `#[derive(Copy)]` metadata preservation for borrowck, `#[derive(Default)]` impl synthesis (named, tuple & unit structs), raw byte strings (`br"..."`, `br#"..."#`), and complex generic type-arg hoisting (incl. `Option<&T>` / `Option<&mut T>`).
+     (`let mut v: Vec<i64> = Vec::with_capacity(8)`, `let mut m: HashMap<&str, i64> = HashMap::new()`, `let mut q: VecDeque<i64> = VecDeque::new()`), `#[derive(Copy)]` metadata preservation for borrowck, `#[derive(Default)]` impl synthesis (named, tuple & unit structs), raw byte strings (`br"..."`, `br#"..."#`), zero-overhead functional iterator pipeline desugaring (`.copied()`/`.cloned()`/`.enumerate()`/`.skip()`/`.take()`/`.step_by()`/`.filter()`/`.map()`/`.filter_map()` + `.sum()`/`.product()`/`.count()`/`.any()`/`.all()`/`.position()`/`.find()`/`.fold()`/`.for_each()`/`.collect::<Vec<T>|String>()`/`.min()`/`.max()`/`.nth()`/`.last()`), and complex generic type-arg hoisting (incl. `Option<&T>` / `Option<&mut T>`).
 2. **Prefix Scan Primitives ([src/shaders/scan.metal](src/shaders/scan.metal), [src/scan.rs](src/scan.rs))**:
    - 3-level hardware-SIMD (`simd_prefix_exclusive_sum`) `u32` exclusive scan (1,024 elements/TG, up to 1B elements).
    - 3-level associative 16-state DFA transition prefix scan packed in a single `u64`.
@@ -73,7 +73,7 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      control-flow reassignment (`x = if/match/loop/{...}`), inline `{ let ...; expr }` blocks & multi-statement inline `if`/`else` expressions,
      labeled loops (`'lbl: loop`/`while`/`for`, `break 'lbl [val]`, `continue 'lbl`), `?` try operator, native IEEE-754 `f64` (`.sqrt()`, `.abs()`, `.floor()`, `.ceil()`, `.round()`, `.trunc()`, `.mul_add()`, `.min()`, `.max()`, `.clamp()`, `.to_bits()`, `f64::from_bits`, `as` casts),
      true unsigned 64/32-bit arithmetic (`UDIV`/`UMOD`/`LSHR`/`ULT..UGE`, `.wrapping_add/sub/mul`, `.saturating_add/sub`, `.rotate_left/right`, `.pow()`, `.min()`/`.max()`/`.clamp()`, `std::cmp::{min, max}`, signed `.abs()`, hardware-backed `.count_ones()`, `.leading_zeros()`, `.trailing_zeros()`, `.swap_bytes()`, primitive `::MIN`/`::MAX`/`::BITS`/`f64::{INFINITY, NEG_INFINITY, NAN}`, width-exact compound shifts/ops),
-     `u8`/`char` ASCII methods (`is_ascii_digit/alphabetic/alphanumeric/whitespace/hexdigit/lowercase/uppercase`, `to_ascii_lowercase/uppercase`),
+     `u8`/`char` ASCII methods (`is_ascii`, `is_ascii_digit/alphabetic/alphanumeric/whitespace/hexdigit/lowercase/uppercase`, `to_ascii_lowercase/uppercase`) + full UTF-8 `char` formatting in `println!`/`format!`/`.to_string()`,
      deep iterative structural `==`/`!=` on tuples, structs, payload enums (`Option`, `Result`, user enums), and `Vec<T>`,
      tuples, fixed arrays `[T; N]`, slices `&[T]`/`&mut [T]` (in-place `.swap()`, `.reverse()`, `.fill()`, O(n log n) heapsort `.sort()`, `.is_sorted()`, `.contains(&elem)`, branchless `.binary_search(&x) -> Result<usize, usize>`, `.split_at()`, `.split_at_mut()`, `.as_slice()`, `.as_mut_slice()`), strings `&str` & `String` + `.rodata` (`==`/`!=`, `.trim()`, `.trim_start()`, `.trim_end()`, `.is_ascii()`, `.as_str()`, `.split_at()`, `&string[a..b]`, `.starts_with()`, `.ends_with()`, `.contains()`, `.find()`, `.rfind()`, `.strip_prefix()`, `.strip_suffix()` with `&str` & UTF-8 `char` patterns, `.repeat(n)`, `.replace(from, to)`, `String::pop() -> Option<char>`, `.parse::<i64|i32|isize|u64|u32|usize|u8>()` with exact overflow detection, `.to_string()`, `.push_str()`, `.truncate()`),
      `Vec<T>` indexing & sub-slicing (`let v: Vec<T> = vec![...]` typed macro inference, `v[i]`, `v[i] = x`, `v[i] += y`, `&v[a..b]`, `&mut v[a..b]`, `.as_slice()`, `.as_mut_slice()`, `.split_at()`, `.split_at_mut()`, `.swap()`, `.reverse()`, `.sort()`, `.is_sorted()`, `.contains(&elem)`, `.binary_search(&x)`, `.extend_from_slice()`, `.reserve()`, `.resize()`, `.truncate()`),
@@ -88,7 +88,7 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      chained `OP_ADD_IMM` collapsing & offset folding into loads/stores, power-of-2 strength reduction (`SHL_IMM`/`LSHR_IMM`/`AND_MASK`),
      `zero_hi` bit-width tracking (redundant mask elimination), 32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass),
      `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion, automatic integer `OP_MUL` + `OP_ADD`/`OP_SUB` → `OP_MADD`/`OP_MSUB` fusion, dominating constant (`#0..255`, `<256 -> <=255`, `CMP_FLAG_IMM_SH12` `b<<12`) & dynamic-register (`idx <u len`) BCE,
-     integer & IEEE-754 float `OP_CMP_JZ` fusion (NaN-exact), branchless if-conversion (`JZ`/`JNZ` 2-arm diamond & 1-arm guarded-MOV → `OP_SELECT`, auto-fused with integer/float comparisons into 2-insn `OP_CMP_SELECT`, plus `CMP_JZ; ADD_IMM ±1` → `BOOL_NORM`/`NOT` + `ADD`/`SUB`),
+     integer & IEEE-754 float `OP_CMP_JZ` fusion (NaN-exact), branchless if-conversion (`JZ`/`JNZ` 2-arm diamond, 1-arm guarded-MOV, & tail-return `if/else` → `OP_SELECT`, auto-fused with integer/float comparisons into 2-insn `OP_CMP_SELECT`, plus `CMP_JZ; ADD_IMM ±1` → `BOOL_NORM`/`NOT` + `ADD`/`SUB`),
      loop-invariant `OP_ALLOCA` hoisting to function entry when overwritten by `[val; N]` (`STORE_IDX64`/`STORE_IDX8`), direct & associative-accumulator tail-recursion elimination,
      single-arg `OP_CALL` dst/arg coalescing, CFG-worklist DCE, and cross-call liveness + loop-frequency guided register compaction.
 8. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
@@ -109,9 +109,9 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
 
 ## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
 
-24 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+25 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`, `matrix_fma_linalg`, `config_geometry_engine`, `text_analytics_csel`, `bfs_priority_format_parse`, `sort_search_utf8_split_bits`, `rev_iter_strings_cmp_select`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`, `matrix_fma_linalg`, `config_geometry_engine`, `text_analytics_csel`, `bfs_priority_format_parse`, `sort_search_utf8_split_bits`, `rev_iter_strings_cmp_select`, `functional_iter_pipelines`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
 plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
 

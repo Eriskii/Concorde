@@ -6408,6 +6408,1458 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
     out
 }
 
+// =============================================================================
+// 6B. ZERO-OVERHEAD FUNCTIONAL ITERATOR CHAIN DESUGARING
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IterBaseKind {
+    Range,
+    Iter,
+    IterMut,
+    Bytes,
+    Chars,
+    Lines,
+    SplitWhitespace,
+    Split,
+    Windows,
+    Chunks,
+    ChunksMut,
+}
+
+impl IterBaseKind {
+    fn is_ref_item(self) -> bool {
+        matches!(self, IterBaseKind::Iter | IterBaseKind::IterMut)
+    }
+    fn supports_native_rev(self) -> bool {
+        matches!(
+            self,
+            IterBaseKind::Range
+                | IterBaseKind::Iter
+                | IterBaseKind::IterMut
+                | IterBaseKind::Bytes
+                | IterBaseKind::Chars
+        )
+    }
+    fn default_elem_ty(self) -> &'static str {
+        match self {
+            IterBaseKind::Bytes => "u8",
+            IterBaseKind::Chars => "char",
+            IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split => "&str",
+            _ => "i64",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IterClosure {
+    params: Vec<Vec<PreTok>>,
+    body: Vec<PreTok>,
+}
+
+#[derive(Clone, Debug)]
+enum IterAdapter {
+    Copied,
+    Enumerate,
+    Skip(Vec<PreTok>),
+    Take(Vec<PreTok>),
+    StepBy(Vec<PreTok>),
+    Filter(IterClosure),
+    Map(IterClosure),
+    FilterMap(IterClosure),
+}
+
+#[derive(Clone, Debug)]
+enum IterConsumer {
+    Sum(Option<Vec<PreTok>>),
+    Product(Option<Vec<PreTok>>),
+    Count,
+    Any(IterClosure),
+    All(IterClosure),
+    Position(IterClosure),
+    Find(IterClosure),
+    Fold(Vec<PreTok>, IterClosure),
+    ForEach(IterClosure),
+    Collect(Option<Vec<PreTok>>),
+    Min,
+    Max,
+    Nth(Vec<PreTok>),
+    Last,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedIterChain {
+    end: usize,
+    base_source: Vec<PreTok>,
+    base_kind: IterBaseKind,
+    adapters: Vec<IterAdapter>,
+    consumer: Option<IterConsumer>,
+}
+
+fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usize)> {
+    match name {
+        "iter" => Some((IterBaseKind::Iter, 0)),
+        "iter_mut" => Some((IterBaseKind::IterMut, 0)),
+        "bytes" => Some((IterBaseKind::Bytes, 0)),
+        "chars" => Some((IterBaseKind::Chars, 0)),
+        "lines" => Some((IterBaseKind::Lines, 0)),
+        "split_whitespace" => Some((IterBaseKind::SplitWhitespace, 0)),
+        "split" => Some((IterBaseKind::Split, 1)),
+        "windows" => Some((IterBaseKind::Windows, 1)),
+        "chunks" => Some((IterBaseKind::Chunks, 1)),
+        "chunks_mut" => Some((IterBaseKind::ChunksMut, 1)),
+        _ => None,
+    }
+}
+
+/// Split a call argument list on top-level commas, respecting both nested delimiters (`()`, `[]`, `{}`)
+/// AND closure parameter lists (`|a, b| ...` / `move |a, b| ...`).
+fn split_iter_call_args(toks: &[PreTok]) -> Vec<Vec<PreTok>> {
+    let mut parts = Vec::new();
+    let mut cur = Vec::new();
+    let mut d = 0usize;
+    let mut in_pipes = false;
+    for tok in toks {
+        if Delim::from_open(tok.kind).is_some() {
+            d += 1;
+            cur.push(tok.clone());
+        } else if matches!(tok.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+            cur.push(tok.clone());
+        } else if d == 0 && tok.is_punct("|") {
+            if in_pipes {
+                in_pipes = false;
+            } else if cur.is_empty() || (cur.len() == 1 && cur[0].is_ident("move")) {
+                in_pipes = true;
+            }
+            cur.push(tok.clone());
+        } else if d == 0 && !in_pipes && tok.is_punct(",") {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(tok.clone());
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// Parse a closure `|p0, p1| body` (or `move |...| body`) from a token slice.
+fn parse_iter_closure(toks: &[PreTok]) -> Option<IterClosure> {
+    let mut i = 0usize;
+    let n = toks.len();
+    if i < n && toks[i].is_ident("move") {
+        i += 1;
+    }
+    if i >= n {
+        return None;
+    }
+    if toks[i].is_punct("||") {
+        let body = toks[i + 1..].to_vec();
+        if body.is_empty() {
+            return None;
+        }
+        return Some(IterClosure { params: Vec::new(), body });
+    }
+    if !toks[i].is_punct("|") {
+        return None;
+    }
+    let p_start = i + 1;
+    let mut p = p_start;
+    let mut d = 0usize;
+    while p < n {
+        if Delim::from_open(toks[p].kind).is_some() {
+            d += 1;
+        } else if matches!(toks[p].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 && toks[p].is_punct("|") {
+            break;
+        }
+        p += 1;
+    }
+    if p >= n || !toks[p].is_punct("|") {
+        return None;
+    }
+    let param_toks = &toks[p_start..p];
+    let body = toks[p + 1..].to_vec();
+    if body.is_empty() {
+        return None;
+    }
+    let raw_params = if param_toks.is_empty() { Vec::new() } else { split_top_level_commas(param_toks) };
+    // Strip optional `: Type` annotation on each parameter so `let <pat> = ...;` is valid.
+    let mut params = Vec::with_capacity(raw_params.len());
+    for rp in raw_params {
+        let mut cut = rp.len();
+        let mut pd = 0usize;
+        for (idx, t) in rp.iter().enumerate() {
+            if Delim::from_open(t.kind).is_some() {
+                pd += 1;
+            } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                pd = pd.saturating_sub(1);
+            } else if pd == 0 && t.is_punct(":") {
+                cut = idx;
+                break;
+            }
+        }
+        params.push(rp[..cut].to_vec());
+    }
+    Some(IterClosure { params, body })
+}
+
+/// Skip optional `::<TypeArgs>` turbofish starting at `p`, returning `(Some(type_args), next_p)` or `(None, p)`.
+fn parse_opt_turbofish(tokens: &[PreTok], p: usize) -> (Option<Vec<PreTok>>, usize) {
+    if p + 2 < tokens.len() && tokens[p].is_punct("::") && tokens[p + 1].is_punct("<") {
+        let mut q = p + 2;
+        let mut angle = 1usize;
+        let mut d = 0usize;
+        while q < tokens.len() && angle > 0 {
+            if Delim::from_open(tokens[q].kind).is_some() {
+                d += 1;
+            } else if matches!(tokens[q].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                d = d.saturating_sub(1);
+            } else if d == 0 {
+                if tokens[q].is_punct("<") {
+                    angle += 1;
+                } else if tokens[q].is_punct(">") {
+                    angle -= 1;
+                    if angle == 0 {
+                        return (Some(tokens[p + 2..q].to_vec()), q + 1);
+                    }
+                } else if tokens[q].is_punct(">>") {
+                    if angle <= 2 {
+                        return (Some(tokens[p + 2..q].to_vec()), q + 1);
+                    }
+                    angle -= 2;
+                }
+            }
+            q += 1;
+        }
+    }
+    (None, p)
+}
+
+/// Check if parenthesized group `tokens[lp..rp_end]` is a range `(a..b)` or `(a..=b)`.
+fn is_paren_range(tokens: &[PreTok], lp: usize, rp_end: usize) -> bool {
+    if rp_end <= lp + 2 || tokens[lp].kind != PreTokKind::LParen {
+        return false;
+    }
+    let mut d = 0usize;
+    for t in &tokens[lp + 1..rp_end - 1] {
+        if Delim::from_open(t.kind).is_some() {
+            d += 1;
+        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 && (t.is_punct("..") || t.is_punct("..=")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Try to parse an iterator chain starting at `tokens[start]`.
+/// When `want_consumer` is true, requires a terminal consumer (`.sum()`, `.count()`, `.any()`, etc.).
+/// When `want_consumer` is false (used for `for x in <chain>`), requires at least one non-native adapter.
+fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) -> Option<ParsedIterChain> {
+    let n = tokens.len();
+    if start >= n {
+        return None;
+    }
+    // Never start mid-postfix (after `.` or `::`) or on a keyword/operator.
+    if start > 0 && (tokens[start - 1].is_punct(".") || tokens[start - 1].is_punct("::")) {
+        return None;
+    }
+
+    let mut base_kind: Option<IterBaseKind> = None;
+    let mut base_end = start;
+
+    if tokens[start].kind == PreTokKind::LParen {
+        let rp_end = skip_balanced_group(tokens, start);
+        if is_paren_range(tokens, start, rp_end) && rp_end < n && tokens[rp_end].is_punct(".") {
+            base_kind = Some(IterBaseKind::Range);
+            base_end = rp_end;
+        }
+    }
+
+    if base_kind.is_none() {
+        // Parse primary expression followed by postfix accesses until a base iterator method is found.
+        let mut p = start;
+        match tokens[p].kind {
+            PreTokKind::LParen | PreTokKind::LBracket => {
+                p = skip_balanced_group(tokens, p);
+            }
+            PreTokKind::String => {
+                p += 1;
+            }
+            PreTokKind::Ident if !is_rust_keyword_or_prim(&tokens[p].text) || tokens[p].is_ident("self") => {
+                p += 1;
+                while p + 1 < n && tokens[p].is_punct("::") {
+                    if tokens[p + 1].is_punct("<") {
+                        let (_, np) = parse_opt_turbofish(tokens, p);
+                        if np == p {
+                            break;
+                        }
+                        p = np;
+                    } else if tokens[p + 1].kind == PreTokKind::Ident {
+                        p += 2;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        while p < n {
+            if tokens[p].kind == PreTokKind::LParen || tokens[p].kind == PreTokKind::LBracket {
+                p = skip_balanced_group(tokens, p);
+            } else if tokens[p].is_punct(".") && p + 1 < n {
+                if tokens[p + 1].kind == PreTokKind::Int {
+                    p += 2;
+                    continue;
+                }
+                if tokens[p + 1].kind != PreTokKind::Ident {
+                    break;
+                }
+                let mname = tokens[p + 1].text.as_str();
+                let (tf, after_tf) = parse_opt_turbofish(tokens, p + 2);
+                if after_tf < n && tokens[after_tf].kind == PreTokKind::LParen {
+                    let after_call = skip_balanced_group(tokens, after_tf);
+                    if tf.is_none() {
+                        if let Some((bk, arity)) = classify_iter_base_method(mname) {
+                            let inner = &tokens[after_tf + 1..after_call - 1];
+                            let argc = if inner.is_empty() { 0 } else { split_top_level_commas(inner).len() };
+                            if argc == arity {
+                                base_kind = Some(bk);
+                                base_end = after_call;
+                                break;
+                            }
+                        }
+                    }
+                    p = after_call;
+                } else {
+                    p += 2;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    let bk = base_kind?;
+    let mut base_source = tokens[start..base_end].to_vec();
+    let mut cur = base_end;
+    let mut adapters: Vec<IterAdapter> = Vec::new();
+    let mut consumer: Option<IterConsumer> = None;
+
+    while cur + 2 < n && tokens[cur].is_punct(".") && tokens[cur + 1].kind == PreTokKind::Ident {
+        let mname = tokens[cur + 1].text.as_str();
+        let (tf, after_tf) = parse_opt_turbofish(tokens, cur + 2);
+        if after_tf >= n || tokens[after_tf].kind != PreTokKind::LParen {
+            break;
+        }
+        let after_call = skip_balanced_group(tokens, after_tf);
+        let arg_slice = &tokens[after_tf + 1..after_call - 1];
+        let parts = if arg_slice.is_empty() { Vec::new() } else { split_iter_call_args(arg_slice) };
+
+        match mname {
+            "rev" if tf.is_none() && parts.is_empty() && adapters.is_empty() && bk.supports_native_rev() => {
+                base_source.extend_from_slice(&tokens[cur..after_call]);
+                cur = after_call;
+            }
+            "copied" | "cloned" if tf.is_none() && parts.is_empty() => {
+                adapters.push(IterAdapter::Copied);
+                cur = after_call;
+            }
+            "enumerate" if tf.is_none() && parts.is_empty() => {
+                adapters.push(IterAdapter::Enumerate);
+                cur = after_call;
+            }
+            "skip" if tf.is_none() && parts.len() == 1 => {
+                adapters.push(IterAdapter::Skip(parts[0].clone()));
+                cur = after_call;
+            }
+            "take" if tf.is_none() && parts.len() == 1 => {
+                adapters.push(IterAdapter::Take(parts[0].clone()));
+                cur = after_call;
+            }
+            "step_by" if tf.is_none() && parts.len() == 1 => {
+                adapters.push(IterAdapter::StepBy(parts[0].clone()));
+                cur = after_call;
+            }
+            "filter" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::Filter(cl));
+                cur = after_call;
+            }
+            "map" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::Map(cl));
+                cur = after_call;
+            }
+            "filter_map" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::FilterMap(cl));
+                cur = after_call;
+            }
+            "sum" if want_consumer && parts.is_empty() => {
+                consumer = Some(IterConsumer::Sum(tf));
+                cur = after_call;
+                break;
+            }
+            "product" if want_consumer && parts.is_empty() => {
+                consumer = Some(IterConsumer::Product(tf));
+                cur = after_call;
+                break;
+            }
+            "count" if want_consumer && tf.is_none() && parts.is_empty() => {
+                consumer = Some(IterConsumer::Count);
+                cur = after_call;
+                break;
+            }
+            "any" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::Any(cl));
+                cur = after_call;
+                break;
+            }
+            "all" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::All(cl));
+                cur = after_call;
+                break;
+            }
+            "position" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::Position(cl));
+                cur = after_call;
+                break;
+            }
+            "find" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::Find(cl));
+                cur = after_call;
+                break;
+            }
+            "fold" if want_consumer && tf.is_none() && parts.len() == 2 => {
+                let cl = parse_iter_closure(&parts[1])?;
+                if cl.params.len() != 2 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::Fold(parts[0].clone(), cl));
+                cur = after_call;
+                break;
+            }
+            "for_each" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::ForEach(cl));
+                cur = after_call;
+                break;
+            }
+            "collect" if want_consumer && parts.is_empty() => {
+                consumer = Some(IterConsumer::Collect(tf));
+                cur = after_call;
+                break;
+            }
+            "min" if want_consumer && tf.is_none() && parts.is_empty() => {
+                consumer = Some(IterConsumer::Min);
+                cur = after_call;
+                break;
+            }
+            "max" if want_consumer && tf.is_none() && parts.is_empty() => {
+                consumer = Some(IterConsumer::Max);
+                cur = after_call;
+                break;
+            }
+            "nth" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                consumer = Some(IterConsumer::Nth(parts[0].clone()));
+                cur = after_call;
+                break;
+            }
+            "last" if want_consumer && tf.is_none() && parts.is_empty() => {
+                consumer = Some(IterConsumer::Last);
+                cur = after_call;
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if want_consumer {
+        consumer.as_ref()?;
+    } else if adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Enumerate)) {
+        // Pure `base.enumerate()` (or plain `base`) is handled natively by `frontend.metal`!
+        return None;
+    }
+
+    Some(ParsedIterChain { end: cur, base_source, base_kind: bk, adapters, consumer })
+}
+
+/// Emit `let <pat> = <val>;` bindings for a closure parameter (handling `&x`, `&&x`, `(i, &x)`, `&(i, &x)`, `_`).
+fn emit_iter_pat_bind(pat: &[PreTok], item_var: &str, enum_var: Option<&str>, extra_ref: bool, out: &mut Vec<PreTok>) {
+    if pat.is_empty() {
+        return;
+    }
+    // Count leading `&` / `&&` on pattern
+    let mut amps = 0usize;
+    let mut p = 0usize;
+    while p < pat.len() {
+        if pat[p].is_punct("&&") {
+            amps += 2;
+            p += 1;
+        } else if pat[p].is_punct("&") {
+            amps += 1;
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = &pat[p..];
+    if rest.is_empty() || (rest.len() == 1 && rest[0].is_ident("_")) {
+        return;
+    }
+    // Tuple pattern `(p0, p1)` matching `.enumerate()` without allocating a tuple!
+    if let Some(ev) = enum_var {
+        if rest.len() >= 2 && rest[0].kind == PreTokKind::LParen && rest[rest.len() - 1].kind == PreTokKind::RParen {
+            let elems = split_top_level_commas(&rest[1..rest.len() - 1]);
+            if elems.len() == 2 {
+                // Outer `&` (if present) absorbed `extra_ref`; otherwise pass `extra_ref` down to elements.
+                let elem_extra = extra_ref && amps == 0;
+                emit_iter_pat_bind(&elems[0], ev, None, elem_extra, out);
+                emit_iter_pat_bind(&elems[1], item_var, None, elem_extra, out);
+                return;
+            }
+        }
+    }
+    let eff_ref = if extra_ref { 1isize } else { 0isize };
+    let net_deref = (amps as isize) - eff_ref;
+    out.push(PreTok::ident("let"));
+    out.extend_from_slice(rest);
+    out.push(PreTok::punct("="));
+    if net_deref < 0 {
+        out.push(PreTok::punct("&"));
+    } else {
+        for _ in 0..net_deref {
+            out.push(PreTok::punct("*"));
+        }
+    }
+    out.push(PreTok::ident(item_var));
+    out.push(PreTok::punct(";"));
+}
+
+fn emit_closure_eval_block(body: &[PreTok], out: &mut Vec<PreTok>) {
+    if body.len() >= 2 && body[0].kind == PreTokKind::LBrace && skip_balanced_group(body, 0) == body.len() {
+        out.extend_from_slice(&body[1..body.len() - 1]);
+    } else {
+        out.push(PreTok::synth(PreTokKind::LParen, "("));
+        out.extend_from_slice(body);
+        out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    }
+}
+
+fn extract_option_inner_ty(hint: Option<&[PreTok]>) -> Option<Vec<PreTok>> {
+    let h = hint?;
+    if h.len() >= 4 && h[0].is_ident("Option") && h[1].is_punct("<") && h[h.len() - 1].is_punct(">") {
+        Some(h[2..h.len() - 1].to_vec())
+    } else {
+        None
+    }
+}
+
+fn extract_vec_inner_ty(ty: &[PreTok]) -> Option<Vec<PreTok>> {
+    if ty.len() >= 4 && ty[0].is_ident("Vec") && ty[1].is_punct("<") && ty[ty.len() - 1].is_punct(">") {
+        Some(ty[2..ty.len() - 1].to_vec())
+    } else {
+        None
+    }
+}
+
+fn ty_default_zero_str(ty: &[PreTok]) -> &'static str {
+    if ty.len() == 1 && ty[0].kind == PreTokKind::Ident {
+        match ty[0].text.as_str() {
+            "f64" | "f32" => "0.0",
+            "bool" => "false",
+            "char" => "'\\0'",
+            _ => "0",
+        }
+    } else {
+        "0"
+    }
+}
+
+fn emit_iter_adapters(
+    chain: &ParsedIterChain,
+    uid: &mut usize,
+    pre: &mut Vec<PreTok>,
+    body: &mut Vec<PreTok>,
+) -> (String, Option<String>, bool, bool) {
+    let mut cur_var = format!("__it_{}", *uid);
+    *uid += 1;
+    let mut cur_enum: Option<String> = None;
+    let mut cur_is_ref = chain.base_kind.is_ref_item();
+    let mut was_mapped = false;
+
+    for ad in &chain.adapters {
+        match ad {
+            IterAdapter::Copied => {
+                if cur_is_ref {
+                    let nv = format!("__it_{}", *uid);
+                    *uid += 1;
+                    body.extend(lex_pre_tokens(&format!("let {} = *{};", nv, cur_var)).unwrap());
+                    cur_var = nv;
+                    cur_is_ref = false;
+                }
+            }
+            IterAdapter::Enumerate => {
+                let cnt = format!("__it_ec_{}", *uid);
+                let idx = format!("__it_ei_{}", *uid);
+                *uid += 1;
+                pre.extend(lex_pre_tokens(&format!("let mut {}: usize = 0;", cnt)).unwrap());
+                body.extend(lex_pre_tokens(&format!("let {} = {}; {} += 1;", idx, cnt, cnt)).unwrap());
+                cur_enum = Some(idx);
+            }
+            IterAdapter::Skip(expr) => {
+                let sv = format!("__it_sk_{}", *uid);
+                *uid += 1;
+                pre.extend(lex_pre_tokens(&format!("let mut {}: usize = (", sv)).unwrap());
+                pre.extend(expr.iter().cloned());
+                pre.extend(lex_pre_tokens(") as usize;").unwrap());
+                body.extend(lex_pre_tokens(&format!("if {} > 0 {{ {} -= 1; continue; }}", sv, sv)).unwrap());
+            }
+            IterAdapter::Take(expr) => {
+                let tv = format!("__it_tk_{}", *uid);
+                *uid += 1;
+                pre.extend(lex_pre_tokens(&format!("let mut {}: usize = (", tv)).unwrap());
+                pre.extend(expr.iter().cloned());
+                pre.extend(lex_pre_tokens(") as usize;").unwrap());
+                body.extend(lex_pre_tokens(&format!("if {} == 0 {{ break; }} {} -= 1;", tv, tv)).unwrap());
+            }
+            IterAdapter::StepBy(expr) => {
+                let sv = format!("__it_sb_{}", *uid);
+                let iv = format!("__it_si_{}", *uid);
+                let cv = format!("__it_sc_{}", *uid);
+                *uid += 1;
+                pre.extend(lex_pre_tokens(&format!("let {}: usize = (", sv)).unwrap());
+                pre.extend(expr.iter().cloned());
+                pre.extend(
+                    lex_pre_tokens(&format!(
+                        ") as usize; if {} == 0 {{ __eris_trap(1); }} let mut {}: usize = 0;",
+                        sv, iv
+                    ))
+                    .unwrap(),
+                );
+                body.extend(
+                    lex_pre_tokens(&format!(
+                        "let {} = {}; {} += 1; if {} % {} != 0 {{ continue; }}",
+                        cv, iv, iv, cv, sv
+                    ))
+                    .unwrap(),
+                );
+            }
+            IterAdapter::Filter(cl) => {
+                let pv = format!("__it_fp_{}", *uid);
+                *uid += 1;
+                body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
+                emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), true, body);
+                emit_closure_eval_block(&cl.body, body);
+                body.extend(lex_pre_tokens(&format!("}}; if !{} {{ continue; }}", pv)).unwrap());
+            }
+            IterAdapter::Map(cl) => {
+                let nv = format!("__it_{}", *uid);
+                *uid += 1;
+                body.extend(lex_pre_tokens(&format!("let {} = {{", nv)).unwrap());
+                emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, body);
+                emit_closure_eval_block(&cl.body, body);
+                body.extend(lex_pre_tokens("};").unwrap());
+                cur_var = nv;
+                cur_enum = None;
+                cur_is_ref = false;
+                was_mapped = true;
+            }
+            IterAdapter::FilterMap(cl) => {
+                let ov = format!("__it_fmo_{}", *uid);
+                let nv = format!("__it_{}", *uid);
+                *uid += 1;
+                body.extend(lex_pre_tokens(&format!("let {} = {{", ov)).unwrap());
+                emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, body);
+                emit_closure_eval_block(&cl.body, body);
+                body.extend(
+                    lex_pre_tokens(&format!(
+                        "}}; let {} = match {} {{ Some(__fmv) => __fmv, None => {{ continue; }} }};",
+                        nv, ov
+                    ))
+                    .unwrap(),
+                );
+                cur_var = nv;
+                cur_enum = None;
+                cur_is_ref = false;
+                was_mapped = true;
+            }
+        }
+    }
+
+    (cur_var, cur_enum, cur_is_ref, was_mapped)
+}
+
+/// Lower a parsed consumer iterator chain into a self-contained `{ ... }` block expression.
+fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>, uid: &mut usize) -> Vec<PreTok> {
+    let base_var_id = *uid;
+    let mut pre: Vec<PreTok> = Vec::new();
+    let mut loop_body: Vec<PreTok> = Vec::new();
+    let (cur_var, cur_enum, cur_is_ref, was_mapped) = emit_iter_adapters(chain, uid, &mut pre, &mut loop_body);
+    let init_var = format!("__it_{}", base_var_id);
+
+    let mut post: Vec<PreTok> = Vec::new();
+    let consumer = chain.consumer.as_ref().expect("consumer required");
+
+    match consumer {
+        IterConsumer::Sum(tf) | IterConsumer::Product(tf) => {
+            let is_prod = matches!(consumer, IterConsumer::Product(_));
+            let acc = format!("__it_acc_{}", *uid);
+            *uid += 1;
+            let ty_toks: Vec<PreTok> = tf.clone().or_else(|| hint_ty.map(|h| h.to_vec())).unwrap_or_else(|| {
+                lex_pre_tokens(if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() }).unwrap()
+            });
+            let is_f = ty_toks.len() == 1 && (ty_toks[0].is_ident("f64") || ty_toks[0].is_ident("f32"));
+            let init_lit = match (is_prod, is_f) {
+                (false, false) => "0",
+                (false, true) => "0.0",
+                (true, false) => "1",
+                (true, true) => "1.0",
+            };
+            pre.extend(lex_pre_tokens(&format!("let mut {}: ", acc)).unwrap());
+            pre.extend(ty_toks);
+            pre.extend(lex_pre_tokens(&format!(" = {};", init_lit)).unwrap());
+            let op = if is_prod { "*=" } else { "+=" };
+            let deref = if cur_is_ref { "*" } else { "" };
+            loop_body.extend(lex_pre_tokens(&format!("{} {} {}{};", acc, op, deref, cur_var)).unwrap());
+            post.push(PreTok::ident(&acc));
+        }
+        IterConsumer::Count => {
+            let cnt = format!("__it_cnt_{}", *uid);
+            *uid += 1;
+            pre.extend(lex_pre_tokens(&format!("let mut {}: usize = 0;", cnt)).unwrap());
+            loop_body.extend(lex_pre_tokens(&format!("{} += 1;", cnt)).unwrap());
+            post.push(PreTok::ident(&cnt));
+        }
+        IterConsumer::Any(cl) | IterConsumer::All(cl) => {
+            let is_all = matches!(consumer, IterConsumer::All(_));
+            let res = format!("__it_res_{}", *uid);
+            let pv = format!("__it_p_{}", *uid);
+            *uid += 1;
+            pre.extend(
+                lex_pre_tokens(&format!("let mut {}: bool = {};", res, if is_all { "true" } else { "false" })).unwrap(),
+            );
+            loop_body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
+            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_closure_eval_block(&cl.body, &mut loop_body);
+            if is_all {
+                loop_body.extend(lex_pre_tokens(&format!("}}; if !{} {{ {} = false; break; }}", pv, res)).unwrap());
+            } else {
+                loop_body.extend(lex_pre_tokens(&format!("}}; if {} {{ {} = true; break; }}", pv, res)).unwrap());
+            }
+            post.push(PreTok::ident(&res));
+        }
+        IterConsumer::Position(cl) => {
+            let res = format!("__it_res_{}", *uid);
+            let pos = format!("__it_pos_{}", *uid);
+            let pv = format!("__it_p_{}", *uid);
+            *uid += 1;
+            pre.extend(
+                lex_pre_tokens(&format!(
+                    "let mut {}: Option<usize> = Option::<usize>::None; let mut {}: usize = 0;",
+                    res, pos
+                ))
+                .unwrap(),
+            );
+            loop_body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
+            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_closure_eval_block(&cl.body, &mut loop_body);
+            loop_body.extend(
+                lex_pre_tokens(&format!(
+                    "}}; if {} {{ {} = Option::<usize>::Some({}); break; }} {} += 1;",
+                    pv, res, pos, pos
+                ))
+                .unwrap(),
+            );
+            post.push(PreTok::ident(&res));
+        }
+        IterConsumer::Find(cl) => {
+            let res = format!("__it_res_{}", *uid);
+            let pv = format!("__it_p_{}", *uid);
+            *uid += 1;
+            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
+                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
+                if cur_is_ref {
+                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
+                } else {
+                    lex_pre_tokens(base_ty).unwrap()
+                }
+            });
+            pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(">::None;").unwrap());
+            loop_body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
+            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), true, &mut loop_body);
+            emit_closure_eval_block(&cl.body, &mut loop_body);
+            loop_body.extend(lex_pre_tokens(&format!("}}; if {} {{ {} = Option::<", pv, res)).unwrap());
+            loop_body.extend(ty_toks.iter().cloned());
+            loop_body.extend(lex_pre_tokens(&format!(">::Some({}); break; }}", cur_var)).unwrap());
+            post.push(PreTok::ident(&res));
+        }
+        IterConsumer::Fold(init_expr, cl) => {
+            let acc = format!("__it_acc_{}", *uid);
+            *uid += 1;
+            pre.extend(lex_pre_tokens(&format!("let mut {} = (", acc)).unwrap());
+            pre.extend(init_expr.iter().cloned());
+            pre.extend(lex_pre_tokens(");").unwrap());
+            loop_body.extend(lex_pre_tokens(&format!("{} = {{", acc)).unwrap());
+            emit_iter_pat_bind(&cl.params[0], &acc, None, false, &mut loop_body);
+            emit_iter_pat_bind(&cl.params[1], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_closure_eval_block(&cl.body, &mut loop_body);
+            loop_body.extend(lex_pre_tokens("};").unwrap());
+            post.push(PreTok::ident(&acc));
+        }
+        IterConsumer::ForEach(cl) => {
+            loop_body.extend(lex_pre_tokens("{").unwrap());
+            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_closure_eval_block(&cl.body, &mut loop_body);
+            loop_body.extend(lex_pre_tokens("; }").unwrap());
+        }
+        IterConsumer::Collect(tf) => {
+            let out_v = format!("__it_col_{}", *uid);
+            *uid += 1;
+            let target = tf.as_deref().or(hint_ty);
+            let is_string = target.is_some_and(|t| t.len() == 1 && t[0].is_ident("String"));
+            if is_string {
+                pre.extend(lex_pre_tokens(&format!("let mut {} = String::new();", out_v)).unwrap());
+                let is_str_elem = !was_mapped
+                    && matches!(
+                        chain.base_kind,
+                        IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split
+                    );
+                if is_str_elem {
+                    loop_body.extend(lex_pre_tokens(&format!("{}.push_str({});", out_v, cur_var)).unwrap());
+                } else {
+                    loop_body.extend(lex_pre_tokens(&format!("{}.push({});", out_v, cur_var)).unwrap());
+                }
+            } else {
+                let elem_ty = target.and_then(extract_vec_inner_ty).unwrap_or_else(|| {
+                    lex_pre_tokens(if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() }).unwrap()
+                });
+                let elem_is_ref = elem_ty.first().is_some_and(|t| t.is_punct("&"));
+                pre.extend(lex_pre_tokens(&format!("let mut {} = Vec::<", out_v)).unwrap());
+                pre.extend(elem_ty);
+                pre.extend(lex_pre_tokens(">::new();").unwrap());
+                let deref = if cur_is_ref && !elem_is_ref { "*" } else { "" };
+                loop_body.extend(lex_pre_tokens(&format!("{}.push({}{});", out_v, deref, cur_var)).unwrap());
+            }
+            post.push(PreTok::ident(&out_v));
+        }
+        IterConsumer::Min | IterConsumer::Max => {
+            let is_max = matches!(consumer, IterConsumer::Max);
+            let res = format!("__it_res_{}", *uid);
+            let has = format!("__it_has_{}", *uid);
+            let best = format!("__it_best_{}", *uid);
+            let vv = format!("__it_v_{}", *uid);
+            *uid += 1;
+            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
+                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
+                if cur_is_ref {
+                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
+                } else {
+                    lex_pre_tokens(base_ty).unwrap()
+                }
+            });
+            let out_is_ref = ty_toks.first().is_some_and(|t| t.is_punct("&"));
+            let val_ty: Vec<PreTok> = if out_is_ref {
+                let skip = if ty_toks.len() > 1 && ty_toks[1].is_ident("mut") { 2 } else { 1 };
+                ty_toks[skip..].to_vec()
+            } else {
+                ty_toks.clone()
+            };
+            let zero = ty_default_zero_str(&val_ty);
+            pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(&format!(">::None; let mut {} = false; let mut {}: ", has, best)).unwrap());
+            pre.extend(val_ty);
+            pre.extend(lex_pre_tokens(&format!(" = {};", zero)).unwrap());
+            let deref = if cur_is_ref { "*" } else { "" };
+            let cmp = if is_max { ">" } else { "<" };
+            if out_is_ref {
+                loop_body.extend(
+                    lex_pre_tokens(&format!(
+                        "let {} = {}{}; if !{} || {} {} {} {{ {} = {}; {} = Option::<",
+                        vv, deref, cur_var, has, vv, cmp, best, best, vv, res
+                    ))
+                    .unwrap(),
+                );
+                loop_body.extend(ty_toks);
+                loop_body.extend(lex_pre_tokens(&format!(">::Some({}); {} = true; }}", cur_var, has)).unwrap());
+                post.push(PreTok::ident(&res));
+            } else {
+                loop_body.extend(
+                    lex_pre_tokens(&format!(
+                        "let {} = {}{}; if !{} || {} {} {} {{ {} = {}; {} = true; }}",
+                        vv, deref, cur_var, has, vv, cmp, best, best, vv, has
+                    ))
+                    .unwrap(),
+                );
+                post.extend(lex_pre_tokens(&format!("if {} {{ {} = Option::<", has, res)).unwrap());
+                post.extend(ty_toks);
+                post.extend(lex_pre_tokens(&format!(">::Some({}); }} {}", best, res)).unwrap());
+            }
+        }
+        IterConsumer::Nth(n_expr) => {
+            let res = format!("__it_res_{}", *uid);
+            let rem = format!("__it_rem_{}", *uid);
+            *uid += 1;
+            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
+                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
+                if cur_is_ref {
+                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
+                } else {
+                    lex_pre_tokens(base_ty).unwrap()
+                }
+            });
+            pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(&format!(">::None; let mut {}: usize = (", rem)).unwrap());
+            pre.extend(n_expr.iter().cloned());
+            pre.extend(lex_pre_tokens(") as usize;").unwrap());
+            loop_body.extend(lex_pre_tokens(&format!("if {} == 0 {{ {} = Option::<", rem, res)).unwrap());
+            loop_body.extend(ty_toks);
+            loop_body.extend(lex_pre_tokens(&format!(">::Some({}); break; }} {} -= 1;", cur_var, rem)).unwrap());
+            post.push(PreTok::ident(&res));
+        }
+        IterConsumer::Last => {
+            let res = format!("__it_res_{}", *uid);
+            *uid += 1;
+            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
+                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
+                if cur_is_ref {
+                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
+                } else {
+                    lex_pre_tokens(base_ty).unwrap()
+                }
+            });
+            pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(">::None;").unwrap());
+            loop_body.extend(lex_pre_tokens(&format!("{} = Option::<", res)).unwrap());
+            loop_body.extend(ty_toks);
+            loop_body.extend(lex_pre_tokens(&format!(">::Some({});", cur_var)).unwrap());
+            post.push(PreTok::ident(&res));
+        }
+    }
+
+    let mut out = Vec::new();
+    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+    out.extend(pre);
+    out.push(PreTok::ident("for"));
+    out.push(PreTok::ident(&init_var));
+    out.push(PreTok::ident("in"));
+    out.extend(chain.base_source.iter().cloned());
+    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+    out.extend(desugar_iter_block(&loop_body, uid));
+    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    out.extend(post);
+    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    out
+}
+
+/// Rewrite any consumer iterator chains inside `expr`, hoisting them into `hoisted` temp `let` bindings
+/// (and recursively transforming any nested `{ ... }` blocks inside `expr`).
+fn desugar_iter_expr(expr: &[PreTok], hoisted: &mut Vec<PreTok>, uid: &mut usize) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(expr.len());
+    let n = expr.len();
+    let mut i = 0usize;
+    while i < n {
+        if expr[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(expr, i);
+            out.push(expr[i].clone());
+            out.extend(desugar_iter_block(&expr[i + 1..end - 1], uid));
+            out.push(expr[end - 1].clone());
+            i = end;
+            continue;
+        }
+        if let Some(chain) = try_parse_iter_chain(expr, i, true) {
+            let tmp = format!("__it_t_{}", *uid);
+            *uid += 1;
+            let lowered = lower_iter_consumer_chain(&chain, None, uid);
+            hoisted.push(PreTok::ident("let"));
+            hoisted.push(PreTok::ident(&tmp));
+            hoisted.push(PreTok::punct("="));
+            hoisted.extend(lowered);
+            hoisted.push(PreTok::punct(";"));
+            out.push(PreTok::ident(&tmp));
+            i = chain.end;
+            continue;
+        }
+        out.push(expr[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Desugar iterator chains inside a statement block `{ ... }`.
+fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(body.len());
+    let n = body.len();
+    let mut i = 0usize;
+
+    while i < n {
+        // 1. Optional loop label `'lbl:` before `for` / `while` / `loop`
+        let lbl_start = i;
+        if i + 2 < n && body[i].kind == PreTokKind::Lifetime && body[i + 1].is_punct(":") {
+            i += 2;
+        }
+        let label_toks = &body[lbl_start..i];
+
+        if i >= n {
+            out.extend_from_slice(label_toks);
+            break;
+        }
+
+        // 2. `for <pat> in <iter_expr> { <loop_body> }`
+        if body[i].is_ident("for") {
+            let mut in_pos = i + 1;
+            let mut d = 0usize;
+            while in_pos < n {
+                if Delim::from_open(body[in_pos].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[in_pos].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                } else if d == 0 && body[in_pos].is_ident("in") {
+                    break;
+                }
+                in_pos += 1;
+            }
+            let mut lb = in_pos + 1;
+            let mut ld = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && ld == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    ld += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    ld = ld.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if in_pos < n && lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                let pat = &body[i + 1..in_pos];
+                let iter_expr = &body[in_pos + 1..lb];
+                let inner_body = desugar_iter_block(&body[lb + 1..rb_end - 1], uid);
+                if let Some(chain) = try_parse_iter_chain(iter_expr, 0, false) {
+                    if chain.end == iter_expr.len() {
+                        let base_var_id = *uid;
+                        let mut pre = Vec::new();
+                        let mut ad_body = Vec::new();
+                        let (cur_var, cur_enum, _, _) = emit_iter_adapters(&chain, uid, &mut pre, &mut ad_body);
+                        let init_var = format!("__it_{}", base_var_id);
+                        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                        out.extend(pre);
+                        out.extend_from_slice(label_toks);
+                        out.push(PreTok::ident("for"));
+                        out.push(PreTok::ident(&init_var));
+                        out.push(PreTok::ident("in"));
+                        out.extend(chain.base_source);
+                        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                        out.extend(desugar_iter_block(&ad_body, uid));
+                        emit_iter_pat_bind(pat, &cur_var, cur_enum.as_deref(), false, &mut out);
+                        out.extend(inner_body);
+                        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                        i = rb_end;
+                        continue;
+                    }
+                }
+                out.extend_from_slice(label_toks);
+                out.extend_from_slice(&body[i..=lb]);
+                out.extend(inner_body);
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
+
+        // 3. `while` / `loop`: preserve condition un-hoisted, recursively desugar loop body
+        if body[i].is_ident("while") || body[i].is_ident("loop") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                out.extend_from_slice(label_toks);
+                out.extend_from_slice(&body[i..=lb]);
+                out.extend(desugar_iter_block(&body[lb + 1..rb_end - 1], uid));
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
+
+        if !label_toks.is_empty() {
+            out.extend_from_slice(label_toks);
+        }
+
+        // 4. Bare nested block `{ ... }`
+        if body[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(body, i);
+            out.push(body[i].clone());
+            out.extend(desugar_iter_block(&body[i + 1..end - 1], uid));
+            out.push(body[end - 1].clone());
+            i = end;
+            continue;
+        }
+
+        // 5. `if` / `else if` / `else`
+        if body[i].is_ident("if") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                let mut hoisted = Vec::new();
+                let cond = desugar_iter_expr(&body[i + 1..lb], &mut hoisted, uid);
+                out.extend(hoisted);
+                out.push(body[i].clone());
+                out.extend(cond);
+                out.push(body[lb].clone());
+                out.extend(desugar_iter_block(&body[lb + 1..rb_end - 1], uid));
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                while i < n && body[i].is_ident("else") {
+                    if i + 1 < n && body[i + 1].kind == PreTokKind::LBrace {
+                        let eb_end = skip_balanced_group(body, i + 1);
+                        out.push(body[i].clone());
+                        out.push(body[i + 1].clone());
+                        out.extend(desugar_iter_block(&body[i + 2..eb_end - 1], uid));
+                        out.push(body[eb_end - 1].clone());
+                        i = eb_end;
+                        break;
+                    } else if i + 1 < n && body[i + 1].is_ident("if") {
+                        // Rewrite `else if ...` as `else { if ... }` via recursive `desugar_iter_block`!
+                        let mut end_chain = i + 1;
+                        while end_chain < n {
+                            if body[end_chain].is_ident("if") {
+                                let mut clb = end_chain + 1;
+                                let mut cd = 0usize;
+                                while clb < n {
+                                    if body[clb].kind == PreTokKind::LBrace && cd == 0 {
+                                        break;
+                                    }
+                                    if Delim::from_open(body[clb].kind).is_some() {
+                                        cd += 1;
+                                    } else if matches!(
+                                        body[clb].kind,
+                                        PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace
+                                    ) {
+                                        cd = cd.saturating_sub(1);
+                                    }
+                                    clb += 1;
+                                }
+                                if clb < n && body[clb].kind == PreTokKind::LBrace {
+                                    end_chain = skip_balanced_group(body, clb);
+                                    if end_chain < n && body[end_chain].is_ident("else") {
+                                        if end_chain + 1 < n && body[end_chain + 1].kind == PreTokKind::LBrace {
+                                            end_chain = skip_balanced_group(body, end_chain + 1);
+                                            break;
+                                        } else if end_chain + 1 < n && body[end_chain + 1].is_ident("if") {
+                                            end_chain += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        out.push(body[i].clone());
+                        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                        out.extend(desugar_iter_block(&body[i + 1..end_chain], uid));
+                        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                        i = end_chain;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 6. `match <scrut> { ... }`
+        if body[i].is_ident("match") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                let mut hoisted = Vec::new();
+                let scrut = desugar_iter_expr(&body[i + 1..lb], &mut hoisted, uid);
+                out.extend(hoisted);
+                out.push(body[i].clone());
+                out.extend(scrut);
+                out.push(body[lb].clone());
+                // Recursively desugar `{ ... }` blocks inside match arms
+                let mut m = lb + 1;
+                while m < rb_end - 1 {
+                    if body[m].kind == PreTokKind::LBrace {
+                        let aend = skip_balanced_group(body, m);
+                        out.push(body[m].clone());
+                        out.extend(desugar_iter_block(&body[m + 1..aend - 1], uid));
+                        out.push(body[aend - 1].clone());
+                        m = aend;
+                    } else {
+                        out.push(body[m].clone());
+                        m += 1;
+                    }
+                }
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
+
+        // 7. Nested `fn` / `struct` / `enum` / `impl` inside a block: skip item header and desugar fn body if any
+        if body[i].is_ident("struct")
+            || body[i].is_ident("enum")
+            || body[i].is_ident("const")
+            || body[i].is_ident("static")
+            || body[i].is_ident("type")
+        {
+            let end = scan_item_end(body, i);
+            out.extend_from_slice(&body[i..end]);
+            i = end;
+            continue;
+        }
+
+        // 8. Regular statement terminated by depth-0 `;` (or final tail expression of block!)
+        let mut st_end = i;
+        let mut d = 0usize;
+        while st_end < n {
+            if Delim::from_open(body[st_end].kind).is_some() {
+                d += 1;
+            } else if matches!(body[st_end].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                d = d.saturating_sub(1);
+            } else if d == 0 && body[st_end].is_punct(";") {
+                break;
+            }
+            st_end += 1;
+        }
+        let has_semi = st_end < n && body[st_end].is_punct(";");
+        let stmt = &body[i..st_end];
+
+        // Special case: `let [mut] pat [: Ty] = <entire_consumer_chain>;` (passes `hint_ty` directly!)
+        if stmt.len() >= 4 && stmt[0].is_ident("let") {
+            let mut eq_pos = None;
+            let mut colon_pos = None;
+            let mut sd = 0usize;
+            for (idx, t) in stmt.iter().enumerate().skip(1) {
+                if Delim::from_open(t.kind).is_some() {
+                    sd += 1;
+                } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    sd = sd.saturating_sub(1);
+                } else if sd == 0 {
+                    if t.is_punct(":") && colon_pos.is_none() {
+                        colon_pos = Some(idx);
+                    } else if t.is_punct("=") {
+                        eq_pos = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(ep) = eq_pos {
+                let rhs = &stmt[ep + 1..];
+                let hint_ty = colon_pos.and_then(|cp| (cp + 1 < ep).then_some(&stmt[cp + 1..ep]));
+                if let Some(chain) = try_parse_iter_chain(rhs, 0, true) {
+                    if chain.end == rhs.len() {
+                        out.extend_from_slice(&stmt[..=ep]);
+                        out.extend(lower_iter_consumer_chain(&chain, hint_ty, uid));
+                        if has_semi {
+                            out.push(body[st_end].clone());
+                        }
+                        i = if has_semi { st_end + 1 } else { st_end };
+                        continue;
+                    }
+                }
+                let mut hoisted = Vec::new();
+                let new_rhs = desugar_iter_expr(rhs, &mut hoisted, uid);
+                if !hoisted.is_empty() {
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                    out.extend(hoisted);
+                    out.extend(new_rhs);
+                    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                } else {
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.extend(new_rhs);
+                }
+                if has_semi {
+                    out.push(body[st_end].clone());
+                }
+                i = if has_semi { st_end + 1 } else { st_end };
+                continue;
+            }
+        }
+
+        // Special case: standalone consumer expression statement (`arr.iter().for_each(...);` or tail expression)
+        if let Some(chain) = try_parse_iter_chain(stmt, 0, true) {
+            if chain.end == stmt.len() {
+                out.extend(lower_iter_consumer_chain(&chain, None, uid));
+                if has_semi {
+                    out.push(body[st_end].clone());
+                }
+                i = if has_semi { st_end + 1 } else { st_end };
+                continue;
+            }
+        }
+
+        let mut hoisted = Vec::new();
+        let new_stmt = desugar_iter_expr(stmt, &mut hoisted, uid);
+        out.extend(hoisted);
+        out.extend(new_stmt);
+        if has_semi {
+            out.push(body[st_end].clone());
+        }
+        i = if has_semi { st_end + 1 } else { st_end };
+    }
+    out
+}
+
+/// Desugar functional Rust iterator pipelines (`.iter().filter(...).map(...).sum()`, `.count()`,
+/// `.any()`, `.all()`, `.position()`, `.find()`, `.fold()`, `.for_each()`, `.collect()`, `.min()`,
+/// `.max()`, `.nth()`, `.last()`, `.skip()`, `.take()`, `.step_by()`, `.copied()`, `.filter_map()`)
+/// into zero-overhead native `for` loops compiled through GPU borrowck, GPU frontend, MIR opt, and ARM64.
+fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
+    let has_any = tokens.iter().any(|t| {
+        t.kind == PreTokKind::Ident
+            && matches!(
+                t.text.as_str(),
+                "sum"
+                    | "product"
+                    | "count"
+                    | "any"
+                    | "all"
+                    | "position"
+                    | "fold"
+                    | "for_each"
+                    | "collect"
+                    | "filter"
+                    | "filter_map"
+                    | "map"
+                    | "skip"
+                    | "take"
+                    | "step_by"
+                    | "nth"
+                    | "last"
+                    | "find"
+                    | "min"
+                    | "max"
+            )
+    });
+    if !has_any {
+        return tokens.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut uid = 0usize;
+    let n = tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        if tokens[i].is_ident("fn") {
+            let mut p = i + 1;
+            let mut d = 0usize;
+            while p < n {
+                if d == 0 && (tokens[p].kind == PreTokKind::LBrace || tokens[p].is_punct(";")) {
+                    break;
+                }
+                if Delim::from_open(tokens[p].kind).is_some() {
+                    d += 1;
+                } else if matches!(tokens[p].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                p += 1;
+            }
+            if p < n && tokens[p].kind == PreTokKind::LBrace {
+                let end = skip_balanced_group(tokens, p);
+                out.extend_from_slice(&tokens[i..=p]);
+                out.extend(desugar_iter_block(&tokens[p + 1..end - 1], &mut uid));
+                out.push(tokens[end - 1].clone());
+                i = end;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), String> {
     let raw_tokens = lex_pre_tokens(src)?;
     let mut copy_type_hashes = collect_derived_copy_type_hashes(&raw_tokens);
@@ -6423,6 +7875,7 @@ pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), Stri
     let tokens = synthesize_derived_defaults(&tokens);
     let tokens = strip_attributes(&tokens);
     let tokens = flatten_module_tokens(&tokens)?;
+    let tokens = desugar_iterator_chains(&tokens);
     let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);
     let tokens = infer_let_turbofish(&tokens);
     let (tokens, alias_decls) = hoist_complex_generic_args(&tokens);
@@ -7198,6 +8651,32 @@ mod tests {
         assert!(out.contains("Option::<i64>::default()"), "expected generic Option field default:\n{}", out);
         assert!(!out.contains("impl Generic"), "generic struct must be skipped cleanly:\n{}", out);
         assert!(out.contains("b\"raw \\\"quoted\\\" \\\\n bytes\""), "raw byte string must normalize:\n{}", out);
+        assert_lexes_cleanly(&out);
+    }
+
+    #[test]
+    fn test_m22_functional_iterator_chains_desugar() {
+        let src = r#"
+            fn demo(nums: &[i64], text: &str, a: i64, b: i64) -> i64 {
+                let s1 = nums.iter().filter(|&&x| x > 0).map(|&x| x * 2).sum::<i64>();
+                let c1 = text.split_whitespace().count();
+                let m1 = a.min(b);
+                let f1 = text.find("hi");
+                let has_big = nums.iter().any(|&x| x > 10);
+                let v: Vec<i64> = nums.iter().copied().skip(1).take(3).collect();
+                let mut acc = 0i64;
+                for x in (0i64..20).step_by(3).skip(1).take(4) {
+                    acc += x;
+                }
+                if has_big { s1 + c1 as i64 + m1 + v.len() as i64 + acc } else { f1.unwrap_or(0) as i64 }
+            }
+        "#;
+        let out = preprocess_source(src).expect("preprocess M22 iter chains");
+        assert!(out.contains("for __it_"), "expected desugared native for loops:\n{}", out);
+        assert!(out.contains("a.min(b)"), "non-iterator a.min(b) must remain untouched:\n{}", out);
+        assert!(out.contains("text.find(\"hi\")"), "non-iterator str::find must remain untouched:\n{}", out);
+        assert!(out.contains("pub struct Vec<T>"), "collect() should trigger Vec prelude injection:\n{}", out);
+        assert!(out.contains("pub enum Option<T>"), "Option prelude should be injected:\n{}", out);
         assert_lexes_cleanly(&out);
     }
 }

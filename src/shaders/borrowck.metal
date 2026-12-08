@@ -139,6 +139,15 @@ constant uint BCK_HASH_POP_FRONT         = 0xcd40a8e0u;
 constant uint BCK_HASH_POP_BACK          = 0xff8bd52au;
 constant uint BCK_HASH_FRONT_MUT         = 0x5ebd4079u;
 constant uint BCK_HASH_BACK_MUT          = 0x356b5cdfu;
+constant uint BCK_HASH_ITER              = 0xba385e67u;
+constant uint BCK_HASH_ITER_MUT          = 0xfd69e41eu;
+constant uint BCK_HASH_BYTES             = 0x65b1d004u;
+constant uint BCK_HASH_CHARS             = 0x5da9662au;
+constant uint BCK_HASH_LINES             = 0xe1e4263cu;
+constant uint BCK_HASH_SPLIT_WHITESPACE  = 0xb87f8961u;
+constant uint BCK_HASH_SPLIT             = 0x87b82de3u;
+constant uint BCK_HASH_WINDOWS           = 0xd59726eau;
+constant uint BCK_HASH_CHUNKS            = 0x5e0e1da3u;
 
 // Known borrow-only macro hashes (println!, assert_eq!, etc.)
 constant uint BCK_HASH_PRINTLN   = 0x18bff8a6u;
@@ -2425,6 +2434,41 @@ static void bck_extract_single_fn(
                 if (iter_ref_var < BCK_MAX_VARS && iter_pt != BCK_NO_PT) {
                     facts.pt_def[iter_pt]    |= (1UL << iter_ref_var);
                     facts.pt_reinit[iter_pt] |= (1UL << iter_ref_var);
+                }
+            } else if (iter_start + 2u < iter_end &&
+                       tokens[iter_start].kind == TOK_IDENT &&
+                       tokens[iter_start + 1u].kind == TOK_DOT &&
+                       tokens[iter_start + 2u].kind == TOK_IDENT) {
+                uint mh = tokens[iter_start + 2u].data;
+                bool is_mut_iter = (mh == BCK_HASH_ITER_MUT || mh == BCK_HASH_CHUNKS_MUT);
+                bool is_imm_iter = (mh == BCK_HASH_ITER || mh == BCK_HASH_BYTES || mh == BCK_HASH_CHARS ||
+                                    mh == BCK_HASH_LINES || mh == BCK_HASH_SPLIT_WHITESPACE ||
+                                    mh == BCK_HASH_SPLIT || mh == BCK_HASH_WINDOWS || mh == BCK_HASH_CHUNKS);
+                if ((is_mut_iter || is_imm_iter) && iter_pt != BCK_NO_PT) {
+                    uint col_var = bck_lookup_var(ctx, facts.num_vars, tokens[iter_start].data);
+                    if (col_var < BCK_MAX_VARS) {
+                        iter_ref_var = bck_declare_var(facts, ctx, 0x10000000u ^ for_tok);
+                        if (iter_ref_var < BCK_MAX_VARS) {
+                            facts.pt_def[iter_pt]    |= (1UL << iter_ref_var);
+                            facts.pt_reinit[iter_pt] |= (1UL << iter_ref_var);
+                            ulong vbit = (1UL << col_var);
+                            if (is_mut_iter) {
+                                facts.pt_borrow_mut[iter_pt] |= vbit;
+                            } else {
+                                facts.pt_borrow_imm[iter_pt] |= vbit;
+                            }
+                            bool is_local = ((facts.var_is_param_ref_mask & vbit) == 0UL);
+                            uint lid = bck_alloc_loan(facts, col_var, is_mut_iter, is_local, iter_start);
+                            if (lid != BCK_INVALID_U32) {
+                                facts.pt_loan_issued[iter_pt] |= (1u << lid);
+                                facts.var_init_loans[iter_ref_var] |= (1u << lid);
+                                facts.var_is_ref_mask |= (1UL << iter_ref_var);
+                                if (is_mut_iter) {
+                                    facts.var_is_mut_ref_mask |= (1UL << iter_ref_var);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             bck_scan_expr(tokens, iter_start, iter_end,

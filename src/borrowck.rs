@@ -146,6 +146,15 @@ const BCK_HASH_POP_FRONT: u32 = 0xcd40_a8e0;
 const BCK_HASH_POP_BACK: u32 = 0xff8b_d52a;
 const BCK_HASH_FRONT_MUT: u32 = 0x5ebd_4079;
 const BCK_HASH_BACK_MUT: u32 = 0x356b_5cdf;
+const BCK_HASH_ITER: u32 = 0xba38_5e67;
+const BCK_HASH_ITER_MUT: u32 = 0xfd69_e41e;
+const BCK_HASH_BYTES: u32 = 0x65b1_d004;
+const BCK_HASH_CHARS: u32 = 0x5da9_662a;
+const BCK_HASH_LINES: u32 = 0xe1e4_263c;
+const BCK_HASH_SPLIT_WHITESPACE: u32 = 0xb87f_8961;
+const BCK_HASH_SPLIT: u32 = 0x87b8_2de3;
+const BCK_HASH_WINDOWS: u32 = 0xd597_26ea;
+const BCK_HASH_CHUNKS: u32 = 0x5e0e_1da3;
 
 const BCK_HASH_PRINTLN: u32 = 0x18bf_f8a6;
 const BCK_HASH_EPRINTLN: u32 = 0xf275_020d;
@@ -2995,6 +3004,47 @@ fn cpu_extract_single_fn(
                     facts.pt_def[iter_pt as usize] |= 1u64 << iter_ref_var;
                     facts.pt_reinit[iter_pt as usize] |= 1u64 << iter_ref_var;
                 }
+            } else if iter_start + 2 < iter_end
+                && tokens[iter_start].kind == TOK_IDENT
+                && tokens[iter_start + 1].kind == TOK_DOT
+                && tokens[iter_start + 2].kind == TOK_IDENT
+            {
+                let mh = tokens[iter_start + 2].data;
+                let is_mut_iter = mh == BCK_HASH_ITER_MUT || mh == BCK_HASH_CHUNKS_MUT;
+                let is_imm_iter = mh == BCK_HASH_ITER
+                    || mh == BCK_HASH_BYTES
+                    || mh == BCK_HASH_CHARS
+                    || mh == BCK_HASH_LINES
+                    || mh == BCK_HASH_SPLIT_WHITESPACE
+                    || mh == BCK_HASH_SPLIT
+                    || mh == BCK_HASH_WINDOWS
+                    || mh == BCK_HASH_CHUNKS;
+                if (is_mut_iter || is_imm_iter) && iter_pt != BCK_NO_PT {
+                    let col_var = cpu_lookup_var(&ctx, facts.num_vars, tokens[iter_start].data);
+                    if (col_var as usize) < BCK_MAX_VARS {
+                        iter_ref_var = cpu_declare_var(facts, &mut ctx, 0x1000_0000 ^ for_tok);
+                        if (iter_ref_var as usize) < BCK_MAX_VARS {
+                            facts.pt_def[iter_pt as usize] |= 1u64 << iter_ref_var;
+                            facts.pt_reinit[iter_pt as usize] |= 1u64 << iter_ref_var;
+                            let vbit = 1u64 << col_var;
+                            if is_mut_iter {
+                                facts.pt_borrow_mut[iter_pt as usize] |= vbit;
+                            } else {
+                                facts.pt_borrow_imm[iter_pt as usize] |= vbit;
+                            }
+                            let is_local = (facts.var_is_param_ref_mask & vbit) == 0;
+                            let lid = cpu_alloc_loan(facts, col_var, is_mut_iter, is_local, iter_start as u32);
+                            if lid != BCK_INVALID_U32 {
+                                facts.pt_loan_issued[iter_pt as usize] |= 1u32 << lid;
+                                facts.var_init_loans[iter_ref_var as usize] |= 1u32 << lid;
+                                facts.var_is_ref_mask |= 1u64 << iter_ref_var;
+                                if is_mut_iter {
+                                    facts.var_is_mut_ref_mask |= 1u64 << iter_ref_var;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             cpu_scan_expr(
                 tokens,
@@ -4540,6 +4590,15 @@ mod tests {
             (b"pop_back", BCK_HASH_POP_BACK),
             (b"front_mut", BCK_HASH_FRONT_MUT),
             (b"back_mut", BCK_HASH_BACK_MUT),
+            (b"iter", BCK_HASH_ITER),
+            (b"iter_mut", BCK_HASH_ITER_MUT),
+            (b"bytes", BCK_HASH_BYTES),
+            (b"chars", BCK_HASH_CHARS),
+            (b"lines", BCK_HASH_LINES),
+            (b"split_whitespace", BCK_HASH_SPLIT_WHITESPACE),
+            (b"split", BCK_HASH_SPLIT),
+            (b"windows", BCK_HASH_WINDOWS),
+            (b"chunks", BCK_HASH_CHUNKS),
             (b"__eris_fmt_push", BCK_HASH_ERIS_FMT_PUSH),
             (b"HashMap", BCK_HASH_HASHMAP),
             (b"HashSet", BCK_HASH_HASHSET),

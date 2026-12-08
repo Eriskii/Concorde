@@ -1430,6 +1430,53 @@ mod cpu_ref {
             return None;
         }
         let (top, ta, tb, _, _) = decode_insn(code[base + t_pc]);
+        if top == OP_RET {
+            // Tail-return select diamond: `JZ/JNZ cond -> tgt_u; RET ta; [dead JMP]; tgt_u: RET fa`
+            for q in (t_pc + 1)..tgt_u {
+                let qop = (code[base + q] & 0xFF) as u8;
+                if (qop != OP_NOP && qop != OP_JMP) || is_bit(target_bits, q) {
+                    return None;
+                }
+            }
+            if tgt_u >= n {
+                return None;
+            }
+            let mut fv_pc = tgt_u;
+            while fv_pc < n
+                && ((code[base + fv_pc] & 0xFF) as u8) == OP_NOP
+                && (fv_pc == tgt_u || !is_bit(target_bits, fv_pc))
+            {
+                fv_pc += 1;
+            }
+            if fv_pc >= n || (fv_pc != tgt_u && is_bit(target_bits, fv_pc)) {
+                return None;
+            }
+            let (fop, fa, _, _, _) = decode_insn(code[base + fv_pc]);
+            if fop != OP_RET {
+                return None;
+            }
+            let mut sole_pred = true;
+            for q in 0..n {
+                if q == jpc {
+                    continue;
+                }
+                let (qop, _, _, _, qimm) = decode_insn(code[base + q]);
+                if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) && (q as i32) + qimm == tgt {
+                    sole_pred = false;
+                    break;
+                }
+            }
+            let (true_v, false_v) = if jop == OP_JZ { (ta, fa) } else { (fa, ta) };
+            return Some(SelectMatch {
+                dst: true_v,
+                true_v,
+                false_v,
+                t_pc,
+                jmp_pc: usize::MAX - 1, // sentinel: tail-return select
+                fv_pc: if sole_pred { fv_pc } else { usize::MAX },
+                m_pc: if sole_pred { fv_pc + 1 } else { tgt_u },
+            });
+        }
         if top != OP_MOV {
             return None;
         }
@@ -3321,6 +3368,38 @@ mod cpu_ref {
                         let tv = resolve_copy(&copy_bits, &copy_src, sm.true_v);
                         let fv = resolve_copy(&copy_bits, &copy_src, sm.false_v);
                         let cond_const = (a as usize) < OPT_TRACK_REGS && is_bit(&const_bits, a as usize);
+                        if sm.jmp_pc == usize::MAX - 1 {
+                            // Tail-return select: `OP_SELECT dst, tv, fv, a; OP_RET dst`
+                            let (sel_w, ret_r) = if tv == fv {
+                                (encode_insn(OP_NOP, 0, 0, 0, 0), tv)
+                            } else if cond_const {
+                                let chosen = if const_val[a as usize] != 0 { tv } else { fv };
+                                (encode_insn(OP_NOP, 0, 0, 0, 0), chosen)
+                            } else {
+                                (encode_insn(OP_SELECT, tv, tv, fv, a as i32), tv)
+                            };
+                            scratch_code[base + pc] = sel_w;
+                            scratch_code[base + sm.t_pc] = encode_insn(OP_RET, ret_r, 0, 0, 0);
+                            let clear_end = if sm.fv_pc != usize::MAX { sm.fv_pc + 1 } else { sm.m_pc };
+                            for q in (sm.t_pc + 1)..clear_end {
+                                scratch_code[base + q] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                            }
+                            invalidate_reg(
+                                &mut const_bits,
+                                &mut copy_bits,
+                                &copy_src,
+                                &mut ub_bits,
+                                &mut zero_hi,
+                                &mut shift_kind,
+                                &mut add_bits,
+                                &mut last_mod_pc,
+                                &mut mem,
+                                ret_r,
+                                mod_stamp,
+                            );
+                            pc = sm.m_pc;
+                            continue;
+                        }
                         let sel_w = if tv == fv {
                             if sm.dst == tv {
                                 encode_insn(OP_NOP, 0, 0, 0, 0)
@@ -5668,6 +5747,54 @@ mod tests {
                 jit.call("fp_fuse", &args).unwrap() as u64,
                 vm::execute(&prog, "fp_fuse", &args).unwrap() as u64
             );
+        }
+    }
+
+    #[test]
+    fn test_opt_m22_tail_return_cmp_select_ifconv() {
+        // Tail-return if/else diamond:
+        //   r2 = GT(r0, r1); JZ r2 -> 3; RET r0; RET r1
+        // Must collapse to 2 MIR insns: OP_CMP_SELECT + OP_RET (zero branches!) for both int and f64.
+        let max_i = vec![
+            encode_insn(OP_GT, 2, 0, 1, 0),
+            encode_insn(OP_JZ, 2, 0, 0, 2),
+            encode_insn(OP_RET, 0, 0, 0, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+        let min_f = vec![
+            encode_insn(OP_FLT, 2, 0, 1, 0),
+            encode_insn(OP_JZ, 2, 0, 0, 2),
+            encode_insn(OP_RET, 0, 0, 0, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+        let prog = make_prog(vec![("max_i", 2, 3, max_i), ("min_f", 2, 3, min_f)]);
+        let opt = optimize_cpu_reference(&prog);
+
+        for (fid, name) in [(0, "max_i"), (1, "min_f")] {
+            let f = &opt.functions[fid];
+            let sl = &opt.code[f.pc as usize..(f.pc + f.code_len) as usize];
+            assert_eq!(
+                sl.len(),
+                2,
+                "expected 2-insn branchless OP_CMP_SELECT; OP_RET in {}:\n{}",
+                name,
+                vm::disassemble(&opt)
+            );
+            assert_eq!((sl[0] & 0xFF) as u8, OP_CMP_SELECT);
+            assert_eq!((sl[1] & 0xFF) as u8, OP_RET);
+        }
+
+        let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+        for &(a, b) in &[(10i64, 20), (20, 10), (-5, -5), (i64::MIN, i64::MAX)] {
+            let exp = vm::execute(&prog, "max_i", &[a, b]).unwrap();
+            assert_eq!(vm::execute(&opt, "max_i", &[a, b]).unwrap(), exp);
+            assert_eq!(jit.call("max_i", &[a, b]).unwrap(), exp);
+        }
+        for &(x, y) in &[(1.5f64, 2.5f64), (3.5, 2.5), (-0.0, 0.0), (f64::NAN, 1.0), (1.0, f64::NAN)] {
+            let args = [x.to_bits() as i64, y.to_bits() as i64];
+            let exp = vm::execute(&prog, "min_f", &args).unwrap() as u64;
+            assert_eq!(vm::execute(&opt, "min_f", &args).unwrap() as u64, exp);
+            assert_eq!(jit.call("min_f", &args).unwrap() as u64, exp);
         }
     }
 }

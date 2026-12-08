@@ -1301,6 +1301,40 @@ fn gauntlet_24_rev_iter_strings_cmp_select() {
 }
 
 #[test]
+fn gauntlet_25_functional_iter_pipelines() {
+    verify_example_against_rustc("examples/functional_iter_pipelines.rs", "functional_iter_pipelines");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = compile_full_verbatim_pipeline(&root.join("examples/functional_iter_pipelines.rs"), true).unwrap();
+    let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
+    // Verify tail-return if-conversion collapsed BOTH `max_i64` and `min_f64` to 2 MIR insns (`OP_CMP_SELECT; OP_RET`, 0 branches!)
+    for fname in ["max_i64", "min_f64"] {
+        let f = opt.functions.iter().find(|f| f.name == fname).unwrap_or_else(|| panic!("missing fn {}", fname));
+        let sl = &opt.code[f.pc as usize..(f.pc + f.code_len) as usize];
+        assert_eq!(
+            sl.len(),
+            2,
+            "expected tail-return branchless 2-insn OP_CMP_SELECT; OP_RET in '{}':\n{}",
+            fname,
+            vm::disassemble(&opt)
+        );
+        assert_eq!((sl[0] & 0xFF) as u8, erisrustcompiler::bytecode::OP_CMP_SELECT);
+        assert_eq!((sl[1] & 0xFF) as u8, erisrustcompiler::bytecode::OP_RET);
+    }
+    // Verify GPU Polonius borrowck rejects mutating a slice inside its own `.iter().for_each(...)`!
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_m22_iter_mut_alias.rs");
+    fs::write(
+        &bad,
+        "fn main() { let mut a = [1i64, 2, 3]; a.iter().for_each(|&x| { a[0] = x; }); println!(\"{}\", a[0]); }\n",
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, true);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "mutating array inside its own .iter().for_each() must fail borrowck");
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

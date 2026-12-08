@@ -1335,6 +1335,11 @@ fn gauntlet_25_functional_iter_pipelines() {
 }
 
 #[test]
+fn gauntlet_26_float_fmt_combinators_generics() {
+    verify_example_against_rustc("examples/float_fmt_combinators_generics.rs", "float_fmt_combinators_generics");
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

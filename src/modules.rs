@@ -2985,7 +2985,10 @@ fn resolve_use_decl(
             "__eris_cmp_min".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "max" {
             "__eris_cmp_max".to_string()
-        } else if segs.len() >= 3 && segs[segs.len() - 2] == "num" && last == "ParseIntError" {
+        } else if segs.len() >= 3
+            && segs[segs.len() - 2] == "num"
+            && (last == "ParseIntError" || last == "ParseFloatError")
+        {
             "i64".to_string()
         } else {
             last
@@ -3252,7 +3255,7 @@ fn try_resolve_qualified_path(
         }
         if seg_names.len() >= 3
             && seg_names[seg_names.len() - 2] == "num"
-            && *seg_names.last().unwrap() == "ParseIntError"
+            && matches!(*seg_names.last().unwrap(), "ParseIntError" | "ParseFloatError")
         {
             return Ok(Some((vec![PreTok::ident("i64")], *seg_end_indices.last().unwrap())));
         }
@@ -3953,6 +3956,18 @@ impl<T> Option<T> {
             }
         }
     }
+    pub fn or(self, optb: Self) -> Self {
+        match self {
+            Option::<T>::Some(v) => Option::<T>::Some(v),
+            Option::<T>::None => optb,
+        }
+    }
+    pub fn and(self, optb: Self) -> Self {
+        match self {
+            Option::<T>::Some(_) => optb,
+            Option::<T>::None => Option::<T>::None,
+        }
+    }
 }
 "#;
 
@@ -4015,6 +4030,18 @@ impl<T, E> Result<T, E> {
         match self {
             Result::<T, E>::Ok(_) => Option::<E>::None,
             Result::<T, E>::Err(e) => Option::<E>::Some(e),
+        }
+    }
+    pub fn or(self, res: Self) -> Self {
+        match self {
+            Result::<T, E>::Ok(v) => Result::<T, E>::Ok(v),
+            Result::<T, E>::Err(_) => res,
+        }
+    }
+    pub fn and(self, res: Self) -> Self {
+        match self {
+            Result::<T, E>::Ok(_) => res,
+            Result::<T, E>::Err(e) => Result::<T, E>::Err(e),
         }
     }
 }
@@ -5090,6 +5117,579 @@ impl<T, RefT> BinaryHeap<T, RefT> {
 }
 "#;
 
+const PRELUDE_FLOAT_BI: &str = r#"
+pub fn __eris_bi_set(a: &mut [u64], v: u64) -> usize {
+    if v == 0u64 {
+        return 0;
+    }
+    a[0] = v & 0xFFFF_FFFFu64;
+    let hi = v >> 32u64;
+    if hi != 0u64 {
+        a[1] = hi;
+        2
+    } else {
+        1
+    }
+}
+
+pub fn __eris_bi_mul_u32(a: &mut [u64], n: usize, m: u64) -> usize {
+    let mut carry: u64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let p = a[i] * m + carry;
+        a[i] = p & 0xFFFF_FFFFu64;
+        carry = p >> 32u64;
+        i += 1;
+    }
+    let mut nn = n;
+    while carry > 0u64 {
+        a[nn] = carry & 0xFFFF_FFFFu64;
+        carry >>= 32u64;
+        nn += 1;
+    }
+    nn
+}
+
+pub fn __eris_bi_mul_pow5(a: &mut [u64], n_in: usize, k_in: usize) -> usize {
+    let mut n = n_in;
+    let mut k = k_in;
+    while k >= 13 {
+        n = __eris_bi_mul_u32(a, n, 1220703125u64);
+        k -= 13;
+    }
+    if k > 0 {
+        let mut p: u64 = 1;
+        let mut j: usize = 0;
+        while j < k {
+            p *= 5u64;
+            j += 1;
+        }
+        n = __eris_bi_mul_u32(a, n, p);
+    }
+    n
+}
+
+pub fn __eris_bi_shl(a: &mut [u64], n: usize, bits: usize) -> usize {
+    if n == 0 || bits == 0 {
+        return n;
+    }
+    let w = bits >> 5;
+    let b = (bits & 31) as u64;
+    if b == 0u64 {
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            a[i + w] = a[i];
+        }
+        let mut z: usize = 0;
+        while z < w {
+            a[z] = 0u64;
+            z += 1;
+        }
+        return n + w;
+    }
+    let rb = 32u64 - b;
+    let top = a[n - 1] >> rb;
+    let extra: usize = if top != 0u64 {
+        a[n + w] = top;
+        1
+    } else {
+        0
+    };
+    let mut i = n - 1;
+    while i > 0 {
+        a[i + w] = ((a[i] << b) | (a[i - 1] >> rb)) & 0xFFFF_FFFFu64;
+        i -= 1;
+    }
+    a[w] = (a[0] << b) & 0xFFFF_FFFFu64;
+    let mut z: usize = 0;
+    while z < w {
+        a[z] = 0u64;
+        z += 1;
+    }
+    n + w + extra
+}
+
+pub fn __eris_bi_shr1(a: &mut [u64], n_in: usize) -> usize {
+    let mut n = n_in;
+    let mut carry: u64 = 0;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let v = a[i];
+        a[i] = (v >> 1u64) | (carry << 31u64);
+        carry = v & 1u64;
+    }
+    while n > 0 && a[n - 1] == 0u64 {
+        n -= 1;
+    }
+    n
+}
+
+pub fn __eris_bi_cmp(a: &[u64], na: usize, b: &[u64], nb: usize) -> i64 {
+    if na != nb {
+        return if na > nb { 1 } else { -1 };
+    }
+    let mut i = na;
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return if a[i] > b[i] { 1 } else { -1 };
+        }
+    }
+    0
+}
+
+pub fn __eris_bi_add_into(dst: &mut [u64], a: &[u64], na: usize, b: &[u64], nb: usize) -> usize {
+    let m = if na > nb { na } else { nb };
+    let mut carry: u64 = 0;
+    let mut i: usize = 0;
+    while i < m {
+        let av = if i < na { a[i] } else { 0u64 };
+        let bv = if i < nb { b[i] } else { 0u64 };
+        let s = av + bv + carry;
+        dst[i] = s & 0xFFFF_FFFFu64;
+        carry = s >> 32u64;
+        i += 1;
+    }
+    if carry != 0u64 {
+        dst[m] = carry;
+        m + 1
+    } else {
+        m
+    }
+}
+
+pub fn __eris_bi_sub(a: &mut [u64], n_in: usize, b: &[u64], nb: usize) -> usize {
+    let mut na = n_in;
+    let mut borrow: u64 = 0;
+    let mut i: usize = 0;
+    while i < na {
+        let bv = (if i < nb { b[i] } else { 0u64 }) + borrow;
+        if a[i] >= bv {
+            a[i] -= bv;
+            borrow = 0u64;
+        } else {
+            a[i] = (a[i] + 0x1_0000_0000u64) - bv;
+            borrow = 1u64;
+        }
+        i += 1;
+    }
+    while na > 0 && a[na - 1] == 0u64 {
+        na -= 1;
+    }
+    na
+}
+
+pub fn __eris_bi_bitlen(a: &[u64], n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let top = a[n - 1];
+    let lz = top.leading_zeros() as usize;
+    (n - 1) * 32 + (64 - lz)
+}
+
+pub fn __eris_bi_copy(dst: &mut [u64], src: &[u64], n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+"#;
+
+const PRELUDE_FLOAT_FMT: &str = r#"
+pub fn __eris_dragon4_digits(f: u64, e: i64, unequal: bool, digits: &mut [u8]) -> (usize, i64) {
+    let even = (f & 1u64) == 0u64;
+    let mut r: [u64; 44] = [0u64; 44];
+    let mut s: [u64; 44] = [0u64; 44];
+    let mut mp: [u64; 44] = [0u64; 44];
+    let mut mm: [u64; 44] = [0u64; 44];
+    let mut tmp: [u64; 44] = [0u64; 44];
+    let mut nr: usize = 0;
+    let mut ns: usize = 0;
+    let mut nmp: usize = 0;
+    let mut nmm: usize = 0;
+    let sh_u: usize = if unequal { 1 } else { 0 };
+    if e >= 0 {
+        let eu = e as usize;
+        nr = __eris_bi_shl(&mut r, __eris_bi_set(&mut r, f), eu + 1 + sh_u);
+        ns = __eris_bi_set(&mut s, if unequal { 4u64 } else { 2u64 });
+        nmp = __eris_bi_shl(&mut mp, __eris_bi_set(&mut mp, 1u64), eu + sh_u);
+        nmm = __eris_bi_shl(&mut mm, __eris_bi_set(&mut mm, 1u64), eu);
+    } else {
+        let eu = (-e) as usize;
+        nr = __eris_bi_set(&mut r, f << ((1 + sh_u) as u64));
+        ns = __eris_bi_shl(&mut s, __eris_bi_set(&mut s, 1u64), eu + 1 + sh_u);
+        nmp = __eris_bi_set(&mut mp, if unequal { 2u64 } else { 1u64 });
+        nmm = __eris_bi_set(&mut mm, 1u64);
+    }
+    let bl = (63u32 - f.leading_zeros()) as i64;
+    let mut k = ((e + bl) * 78913i64) >> 18i64;
+    if k < 0 {
+        let ku = (-k) as usize;
+        nr = __eris_bi_shl(&mut r, __eris_bi_mul_pow5(&mut r, nr, ku), ku);
+        nmp = __eris_bi_shl(&mut mp, __eris_bi_mul_pow5(&mut mp, nmp, ku), ku);
+        nmm = __eris_bi_shl(&mut mm, __eris_bi_mul_pow5(&mut mm, nmm, ku), ku);
+    } else if k > 0 {
+        let ku = k as usize;
+        ns = __eris_bi_shl(&mut s, __eris_bi_mul_pow5(&mut s, ns, ku), ku);
+    }
+    loop {
+        let nt = __eris_bi_add_into(&mut tmp, &r, nr, &mp, nmp);
+        let c = __eris_bi_cmp(&tmp, nt, &s, ns);
+        if c > 0 || (even && c == 0) {
+            ns = __eris_bi_mul_u32(&mut s, ns, 10u64);
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    loop {
+        let nt0 = __eris_bi_add_into(&mut tmp, &r, nr, &mp, nmp);
+        let nt = __eris_bi_mul_u32(&mut tmp, nt0, 10u64);
+        let c = __eris_bi_cmp(&tmp, nt, &s, ns);
+        if c < 0 || (!even && c == 0) {
+            nr = __eris_bi_mul_u32(&mut r, nr, 10u64);
+            nmp = __eris_bi_mul_u32(&mut mp, nmp, 10u64);
+            nmm = __eris_bi_mul_u32(&mut mm, nmm, 10u64);
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut nd: usize = 0;
+    loop {
+        nr = __eris_bi_mul_u32(&mut r, nr, 10u64);
+        let mut d: u8 = 0;
+        while __eris_bi_cmp(&r, nr, &s, ns) >= 0 {
+            nr = __eris_bi_sub(&mut r, nr, &s, ns);
+            d += 1;
+        }
+        nmp = __eris_bi_mul_u32(&mut mp, nmp, 10u64);
+        nmm = __eris_bi_mul_u32(&mut mm, nmm, 10u64);
+        let c_lo = __eris_bi_cmp(&r, nr, &mm, nmm);
+        let low = if even { c_lo <= 0 } else { c_lo < 0 };
+        let nt = __eris_bi_add_into(&mut tmp, &r, nr, &mp, nmp);
+        let c_hi = __eris_bi_cmp(&tmp, nt, &s, ns);
+        let high = if even { c_hi >= 0 } else { c_hi > 0 };
+        if low && !high {
+            digits[nd] = d + 48u8;
+            nd += 1;
+            break;
+        } else if high && !low {
+            digits[nd] = d + 49u8;
+            nd += 1;
+            break;
+        } else if low && high {
+            __eris_bi_copy(&mut tmp, &r, nr);
+            let nt2 = __eris_bi_shl(&mut tmp, nr, 1);
+            let cm = __eris_bi_cmp(&tmp, nt2, &s, ns);
+            let fin = if cm < 0 { d } else if cm > 0 { d + 1 } else if (d & 1u8) == 0u8 { d } else { d + 1 };
+            digits[nd] = fin + 48u8;
+            nd += 1;
+            break;
+        }
+        digits[nd] = d + 48u8;
+        nd += 1;
+    }
+    (nd, k)
+}
+
+pub fn __eris_fmt_f64(x: f64) -> String {
+    let bits = x.to_bits();
+    let neg = (bits >> 63u64) != 0u64;
+    let exp_bits = (bits >> 52u64) & 0x7FFu64;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    if exp_bits == 0x7FFu64 {
+        if mant != 0u64 {
+            return String::from("NaN");
+        }
+        return if neg { String::from("-inf") } else { String::from("inf") };
+    }
+    let mut out = String::with_capacity(32);
+    if neg {
+        out.push_byte(45u8);
+    }
+    if exp_bits == 0u64 && mant == 0u64 {
+        out.push_byte(48u8);
+        return out;
+    }
+    let e = if exp_bits == 0u64 { -1074i64 } else { (exp_bits as i64) - 1075i64 };
+    let f = if exp_bits == 0u64 { mant } else { (1u64 << 52u64) | mant };
+    let unequal = exp_bits > 1u64 && mant == 0u64;
+    let mut digits: [u8; 24] = [0u8; 24];
+    let (nd, k) = __eris_dragon4_digits(f, e, unequal, &mut digits);
+    if k <= 0 {
+        out.push_byte(48u8);
+        out.push_byte(46u8);
+        let mut z: i64 = 0;
+        let nz = -k;
+        while z < nz {
+            out.push_byte(48u8);
+            z += 1;
+        }
+        let mut i: usize = 0;
+        while i < nd {
+            out.push_byte(digits[i]);
+            i += 1;
+        }
+    } else if (k as usize) >= nd {
+        let mut i: usize = 0;
+        while i < nd {
+            out.push_byte(digits[i]);
+            i += 1;
+        }
+        let mut z = nd;
+        let ku = k as usize;
+        while z < ku {
+            out.push_byte(48u8);
+            z += 1;
+        }
+    } else {
+        let ku = k as usize;
+        let mut i: usize = 0;
+        while i < ku {
+            out.push_byte(digits[i]);
+            i += 1;
+        }
+        out.push_byte(46u8);
+        while i < nd {
+            out.push_byte(digits[i]);
+            i += 1;
+        }
+    }
+    out
+}
+"#;
+
+const PRELUDE_FLOAT_PARSE: &str = r#"
+pub fn __eris_bi_divmod_u64(rem: &mut [u64], n_rem_in: usize, den: &[u64], n_den: usize) -> (u64, usize) {
+    let mut n_rem = n_rem_in;
+    if __eris_bi_cmp(rem, n_rem, den, n_den) < 0 {
+        return (0u64, n_rem);
+    }
+    let k = __eris_bi_bitlen(rem, n_rem) - __eris_bi_bitlen(den, n_den);
+    let mut d_sh: [u64; 44] = [0u64; 44];
+    __eris_bi_copy(&mut d_sh, den, n_den);
+    let mut nd = __eris_bi_shl(&mut d_sh, n_den, k);
+    let mut q: u64 = 0;
+    let mut step: usize = 0;
+    while step <= k {
+        q <<= 1u64;
+        if __eris_bi_cmp(rem, n_rem, &d_sh, nd) >= 0 {
+            n_rem = __eris_bi_sub(rem, n_rem, &d_sh, nd);
+            q |= 1u64;
+        }
+        if step < k {
+            nd = __eris_bi_shr1(&mut d_sh, nd);
+        }
+        step += 1;
+    }
+    (q, n_rem)
+}
+
+pub fn __eris_parse_f64_bigint(sig: u64, exp10: i64, sticky: bool, neg: bool) -> f64 {
+    let sign_bit: u64 = if neg { 1u64 << 63u64 } else { 0u64 };
+    let mut num: [u64; 44] = [0u64; 44];
+    let mut den: [u64; 44] = [0u64; 44];
+    let mut tmp: [u64; 44] = [0u64; 44];
+    let mut nn = __eris_bi_set(&mut num, sig);
+    let mut e = exp10;
+    if sticky {
+        nn = __eris_bi_mul_u32(&mut num, nn, 10u64);
+        let one: [u64; 1] = [1u64];
+        nn = __eris_bi_add_into(&mut tmp, &num, nn, &one, 1);
+        __eris_bi_copy(&mut num, &tmp, nn);
+        e -= 1;
+    }
+    let mut nd = __eris_bi_set(&mut den, 1u64);
+    if e >= 0 {
+        let eu = e as usize;
+        nn = __eris_bi_shl(&mut num, __eris_bi_mul_pow5(&mut num, nn, eu), eu);
+    } else {
+        let eu = (-e) as usize;
+        nd = __eris_bi_shl(&mut den, __eris_bi_mul_pow5(&mut den, nd, eu), eu);
+    }
+    let mut exp2 = (__eris_bi_bitlen(&num, nn) as i64) - (__eris_bi_bitlen(&den, nd) as i64);
+    if exp2 >= 0 {
+        __eris_bi_copy(&mut tmp, &den, nd);
+        let nt = __eris_bi_shl(&mut tmp, nd, exp2 as usize);
+        if __eris_bi_cmp(&num, nn, &tmp, nt) < 0 {
+            exp2 -= 1;
+        }
+    } else {
+        __eris_bi_copy(&mut tmp, &num, nn);
+        let nt = __eris_bi_shl(&mut tmp, nn, (-exp2) as usize);
+        if __eris_bi_cmp(&tmp, nt, &den, nd) < 0 {
+            exp2 -= 1;
+        }
+    }
+    let shift = if exp2 < -1022 { -1074i64 } else { exp2 - 52i64 };
+    if shift >= 0 {
+        nd = __eris_bi_shl(&mut den, nd, shift as usize);
+    } else {
+        nn = __eris_bi_shl(&mut num, nn, (-shift) as usize);
+    }
+    let (mut q, nr) = __eris_bi_divmod_u64(&mut num, nn, &den, nd);
+    let nr2 = __eris_bi_shl(&mut num, nr, 1);
+    let cm = __eris_bi_cmp(&num, nr2, &den, nd);
+    if cm > 0 || (cm == 0 && (q & 1u64) == 1u64) {
+        q += 1u64;
+        if shift != -1074 && q == (1u64 << 53u64) {
+            q >>= 1u64;
+            exp2 += 1;
+        }
+    }
+    let bits = if exp2 < -1022 {
+        if q >= (1u64 << 52u64) {
+            sign_bit | (1u64 << 52u64) | (q & 0x000F_FFFF_FFFF_FFFFu64)
+        } else {
+            sign_bit | q
+        }
+    } else {
+        let bexp = (exp2 + 1023i64) as u64;
+        if bexp >= 0x7FFu64 {
+            sign_bit | (0x7FFu64 << 52u64)
+        } else {
+            sign_bit | (bexp << 52u64) | (q & 0x000F_FFFF_FFFF_FFFFu64)
+        }
+    };
+    f64::from_bits(bits)
+}
+
+pub fn __eris_parse_f64_str(s: &str) -> Result<f64, i64> {
+    let bs = s.as_bytes();
+    let n = bs.len();
+    if n == 0 {
+        return Result::<f64, i64>::Err(1);
+    }
+    let mut i: usize = 0;
+    let mut neg = false;
+    if bs[i] == 45u8 {
+        neg = true;
+        i += 1;
+    } else if bs[i] == 43u8 {
+        i += 1;
+    }
+    if i >= n {
+        return Result::<f64, i64>::Err(1);
+    }
+    let rem = n - i;
+    let sign_bit: u64 = if neg { 1u64 << 63u64 } else { 0u64 };
+    if rem == 3 {
+        let c0 = bs[i] | 32u8;
+        let c1 = bs[i + 1] | 32u8;
+        let c2 = bs[i + 2] | 32u8;
+        if c0 == 105u8 && c1 == 110u8 && c2 == 102u8 {
+            return Result::<f64, i64>::Ok(f64::from_bits(sign_bit | (0x7FFu64 << 52u64)));
+        }
+        if c0 == 110u8 && c1 == 97u8 && c2 == 110u8 {
+            return Result::<f64, i64>::Ok(f64::from_bits(sign_bit | (0x7FFu64 << 52u64) | (1u64 << 51u64)));
+        }
+    }
+    if rem == 8
+        && (bs[i] | 32u8) == 105u8
+        && (bs[i + 1] | 32u8) == 110u8
+        && (bs[i + 2] | 32u8) == 102u8
+        && (bs[i + 3] | 32u8) == 105u8
+        && (bs[i + 4] | 32u8) == 110u8
+        && (bs[i + 5] | 32u8) == 105u8
+        && (bs[i + 6] | 32u8) == 116u8
+        && (bs[i + 7] | 32u8) == 121u8
+    {
+        return Result::<f64, i64>::Ok(f64::from_bits(sign_bit | (0x7FFu64 << 52u64)));
+    }
+    let mut sig: u64 = 0;
+    let mut ndig: i64 = 0;
+    let mut has_digit = false;
+    let mut has_dot = false;
+    let mut exp10: i64 = 0;
+    let mut sticky = false;
+    while i < n {
+        let c = bs[i];
+        if c >= 48u8 && c <= 57u8 {
+            has_digit = true;
+            let d = (c - 48u8) as u64;
+            if ndig == 0 && d == 0u64 {
+                if has_dot {
+                    exp10 -= 1;
+                }
+            } else if ndig < 19 {
+                sig = sig * 10u64 + d;
+                ndig += 1;
+                if has_dot {
+                    exp10 -= 1;
+                }
+            } else {
+                if d != 0u64 {
+                    sticky = true;
+                }
+                if !has_dot {
+                    exp10 += 1;
+                }
+            }
+            i += 1;
+        } else if c == 46u8 && !has_dot {
+            has_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !has_digit {
+        return Result::<f64, i64>::Err(1);
+    }
+    if i < n && (bs[i] == 101u8 || bs[i] == 69u8) {
+        i += 1;
+        let mut eneg = false;
+        if i < n && bs[i] == 45u8 {
+            eneg = true;
+            i += 1;
+        } else if i < n && bs[i] == 43u8 {
+            i += 1;
+        }
+        let mut ehas = false;
+        let mut ev: i64 = 0;
+        while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+            ehas = true;
+            if ev < 100000 {
+                ev = ev * 10 + ((bs[i] - 48u8) as i64);
+            }
+            i += 1;
+        }
+        if !ehas {
+            return Result::<f64, i64>::Err(1);
+        }
+        exp10 += if eneg { -ev } else { ev };
+    }
+    if i != n {
+        return Result::<f64, i64>::Err(1);
+    }
+    if sig == 0u64 {
+        return Result::<f64, i64>::Ok(f64::from_bits(sign_bit));
+    }
+    if sig < (1u64 << 53u64) && !sticky && exp10 >= -22 && exp10 <= 22 {
+        let mut p: f64 = 1.0;
+        let mut ae = if exp10 < 0 { -exp10 } else { exp10 };
+        while ae > 0 {
+            p = p * 10.0;
+            ae -= 1;
+        }
+        let v = if exp10 >= 0 { (sig as f64) * p } else { (sig as f64) / p };
+        return Result::<f64, i64>::Ok(if neg { -v } else { v });
+    }
+    if exp10 + ndig > 312 {
+        return Result::<f64, i64>::Ok(f64::from_bits(sign_bit | (0x7FFu64 << 52u64)));
+    }
+    if exp10 + ndig < -330 {
+        return Result::<f64, i64>::Ok(f64::from_bits(sign_bit));
+    }
+    Result::<f64, i64>::Ok(__eris_parse_f64_bigint(sig, exp10, sticky, neg))
+}
+"#;
+
 /// Detect referenced stdlib prelude types (`Option`, `Result`, `Vec`, `Box`, `String`, `OptionI64`, `VecI64`)
 /// that are not already defined by user code, qualify bare `Some`/`None`/`Ok`/`Err` constructors when
 /// safe, and prepend only the referenced prelude definitions.
@@ -5342,7 +5942,10 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
                     && tokens[i + 1].is_punct("::")
                     && tokens[i + 2].is_punct("<")
                     && tokens[i + 3].kind == PreTokKind::Ident
-                    && matches!(tokens[i + 3].text.as_str(), "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8")
+                    && matches!(
+                        tokens[i + 3].text.as_str(),
+                        "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64"
+                    )
                     && tokens[i + 4].is_punct(">")
                     && tokens[i + 5].kind == PreTokKind::LParen
                 {
@@ -5353,7 +5956,7 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
                 }
                 if i + 2 < n && tokens[i + 1].kind == PreTokKind::LParen && tokens[i + 2].kind == PreTokKind::RParen {
                     if let Some((ref t_ty, _)) = cur_let_res_ty {
-                        if matches!(t_ty.as_str(), "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
+                        if matches!(t_ty.as_str(), "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64") {
                             out.push(PreTok::ident(&format!("__eris_parse_{}", t_ty)));
                             did_rewrite = true;
                             i += 1;
@@ -5454,9 +6057,27 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
     let mut has_res_usize_usize_alias = false;
     let mut need_res_parse: HashSet<&str> = HashSet::new();
     let mut has_res_parse_alias: HashSet<&str> = HashSet::new();
+    let mut has_f64_code = false;
+    let mut has_fmt_print = false;
     for (idx, t) in out.iter().enumerate() {
+        if t.kind == PreTokKind::Int {
+            let s = t.text.as_str();
+            if s.contains('.')
+                || s.ends_with("f64")
+                || s.ends_with("f32")
+                || (!s.starts_with("0x") && !s.starts_with("0X") && (s.contains('e') || s.contains('E')))
+            {
+                has_f64_code = true;
+            }
+            continue;
+        }
         if t.kind != PreTokKind::Ident {
             continue;
+        }
+        if t.text == "f64" || t.text == "f32" {
+            has_f64_code = true;
+        } else if t.text == "__eris_write_i64" || t.text == "__eris_fmt_push" {
+            has_fmt_print = true;
         }
         if t.text == "__eris_opt_usize" {
             has_opt_usize_alias = true;
@@ -5465,7 +6086,7 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         } else if t.text == "__eris_res_usize_usize" {
             has_res_usize_usize_alias = true;
         } else if let Some(suf) = t.text.strip_prefix("__eris_res_") {
-            if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
+            if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64") {
                 has_res_parse_alias.insert(suf);
             }
         }
@@ -5478,9 +6099,15 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
                 need_res_usize_usize = true;
             } else if matches!(t.text.as_str(), "to_string" | "repeat" | "replace") {
                 referenced.insert("String");
+                if t.text == "to_string" {
+                    has_fmt_print = true;
+                }
             } else if let Some(suf) = t.text.strip_prefix("__eris_parse_") {
-                if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
+                if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64") {
                     need_res_parse.insert(suf);
+                    if suf == "f64" {
+                        has_f64_code = true;
+                    }
                 }
             }
         }
@@ -5504,6 +6131,11 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         ) {
             referenced.insert(t.text.as_str());
         }
+    }
+    let need_float_parse = need_res_parse.contains("f64") && !user_defined.contains("Result");
+    let need_float_fmt = has_f64_code && has_fmt_print && !user_defined.contains("String");
+    if need_float_fmt {
+        referenced.insert("String");
     }
     if !need_res_parse.is_empty() || need_res_usize_usize {
         referenced.insert("Result");
@@ -5539,7 +6171,19 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
             prelude.push_str("\n\n");
         }
     }
-    let need_res_order: Vec<&'static str> = ["i64", "i32", "isize", "u64", "u32", "usize", "u8"]
+    if need_float_fmt || need_float_parse {
+        prelude.push_str(PRELUDE_FLOAT_BI.trim());
+        prelude.push_str("\n\n");
+    }
+    if need_float_fmt {
+        prelude.push_str(PRELUDE_FLOAT_FMT.trim());
+        prelude.push_str("\n\n");
+    }
+    if need_float_parse {
+        prelude.push_str(PRELUDE_FLOAT_PARSE.trim());
+        prelude.push_str("\n\n");
+    }
+    let need_res_order: Vec<&'static str> = ["i64", "i32", "isize", "u64", "u32", "usize", "u8", "f64"]
         .into_iter()
         .filter(|&ty| need_res_parse.contains(ty) && !has_res_parse_alias.contains(ty))
         .collect();
@@ -6512,12 +7156,13 @@ fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usize)> {
     }
 }
 
-/// Split a call argument list on top-level commas, respecting both nested delimiters (`()`, `[]`, `{}`)
-/// AND closure parameter lists (`|a, b| ...` / `move |a, b| ...`).
+/// Split a call argument list on top-level commas, respecting nested delimiters (`()`, `[]`, `{}`),
+/// turbofish angle brackets (`::<A, B>`), AND closure parameter lists (`|a, b| ...` / `move |a, b| ...`).
 fn split_iter_call_args(toks: &[PreTok]) -> Vec<Vec<PreTok>> {
     let mut parts = Vec::new();
-    let mut cur = Vec::new();
+    let mut cur: Vec<PreTok> = Vec::new();
     let mut d = 0usize;
+    let mut angle = 0usize;
     let mut in_pipes = false;
     for tok in toks {
         if Delim::from_open(tok.kind).is_some() {
@@ -6526,14 +7171,23 @@ fn split_iter_call_args(toks: &[PreTok]) -> Vec<Vec<PreTok>> {
         } else if matches!(tok.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
             d = d.saturating_sub(1);
             cur.push(tok.clone());
-        } else if d == 0 && tok.is_punct("|") {
+        } else if d == 0 && tok.is_punct("<") && (angle > 0 || cur.last().is_some_and(|p| p.is_punct("::"))) {
+            angle += 1;
+            cur.push(tok.clone());
+        } else if d == 0 && angle > 0 && tok.is_punct(">") {
+            angle -= 1;
+            cur.push(tok.clone());
+        } else if d == 0 && angle > 0 && tok.is_punct(">>") {
+            angle = angle.saturating_sub(2);
+            cur.push(tok.clone());
+        } else if d == 0 && angle == 0 && tok.is_punct("|") {
             if in_pipes {
                 in_pipes = false;
             } else if cur.is_empty() || (cur.len() == 1 && cur[0].is_ident("move")) {
                 in_pipes = true;
             }
             cur.push(tok.clone());
-        } else if d == 0 && !in_pipes && tok.is_punct(",") {
+        } else if d == 0 && angle == 0 && !in_pipes && tok.is_punct(",") {
             parts.push(std::mem::take(&mut cur));
         } else {
             cur.push(tok.clone());
@@ -7860,6 +8514,2311 @@ fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
     out
 }
 
+// =============================================================================
+// 6C. GENERIC FREE-FUNCTION TYPE INFERENCE & OPTION/RESULT COMBINATORS
+// =============================================================================
+
+#[derive(Clone, Debug)]
+struct FnSigInfo {
+    type_params: Vec<String>,
+    param_tys: Vec<Vec<PreTok>>,
+    ret_ty: Option<Vec<PreTok>>,
+}
+
+/// Extract the comma-separated generic type arguments from `Outer<A, B, ...>`, handling nested `<>` & `>>`.
+fn extract_generic_args(ty: &[PreTok], outer: &str) -> Option<Vec<Vec<PreTok>>> {
+    let n = ty.len();
+    if n < 4 || !ty[0].is_ident(outer) || !ty[1].is_punct("<") {
+        return None;
+    }
+    // Find matching `>` for `ty[1]`
+    let mut angle = 1usize;
+    let mut d = 0usize;
+    let mut parts: Vec<Vec<PreTok>> = Vec::new();
+    let mut cur: Vec<PreTok> = Vec::new();
+    let mut i = 2usize;
+    while i < n && angle > 0 {
+        if Delim::from_open(ty[i].kind).is_some() {
+            d += 1;
+            cur.push(ty[i].clone());
+        } else if matches!(ty[i].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+            cur.push(ty[i].clone());
+        } else if d == 0 && ty[i].is_punct("<") {
+            angle += 1;
+            cur.push(ty[i].clone());
+        } else if d == 0 && ty[i].is_punct(">") {
+            angle -= 1;
+            if angle == 0 {
+                if !cur.is_empty() {
+                    parts.push(cur);
+                }
+                return if i + 1 == n { Some(parts) } else { None };
+            }
+            cur.push(ty[i].clone());
+        } else if d == 0 && ty[i].is_punct(">>") {
+            if angle == 1 {
+                return None;
+            } else if angle == 2 {
+                cur.push(PreTok::punct(">"));
+                parts.push(cur);
+                return if i + 1 == n { Some(parts) } else { None };
+            } else {
+                angle -= 2;
+                cur.push(ty[i].clone());
+            }
+        } else if d == 0 && angle == 1 && ty[i].is_punct(",") {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ty[i].clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strip leading `& ['a] [mut]` from a type token slice, returning `(is_ref, is_mut, inner)`.
+fn strip_ref_ty(ty: &[PreTok]) -> (bool, bool, &[PreTok]) {
+    if ty.is_empty() || !ty[0].is_punct("&") {
+        return (false, false, ty);
+    }
+    let mut p = 1usize;
+    if p < ty.len() && ty[p].kind == PreTokKind::Lifetime {
+        p += 1;
+    }
+    let mut is_mut = false;
+    if p < ty.len() && ty[p].is_ident("mut") {
+        is_mut = true;
+        p += 1;
+    }
+    (true, is_mut, &ty[p..])
+}
+
+/// Extract element type from `[T]` or `[T; N]`.
+fn extract_bracket_elem_ty(ty: &[PreTok]) -> Option<&[PreTok]> {
+    if ty.len() < 3 || ty[0].kind != PreTokKind::LBracket || ty[ty.len() - 1].kind != PreTokKind::RBracket {
+        return None;
+    }
+    let inner = &ty[1..ty.len() - 1];
+    let mut d = 0usize;
+    let mut angle = 0usize;
+    for (idx, t) in inner.iter().enumerate() {
+        if Delim::from_open(t.kind).is_some() {
+            d += 1;
+        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 {
+            if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct(">") {
+                angle = angle.saturating_sub(1);
+            } else if t.is_punct(">>") {
+                angle = angle.saturating_sub(2);
+            } else if angle == 0 && t.is_punct(";") {
+                return (idx > 0).then_some(&inner[..idx]);
+            }
+        }
+    }
+    Some(inner)
+}
+
+/// Split top-level elements of a tuple type `(T0, T1, ...)`.
+fn extract_tuple_tys(ty: &[PreTok]) -> Option<Vec<Vec<PreTok>>> {
+    if ty.len() < 4 || ty[0].kind != PreTokKind::LParen || ty[ty.len() - 1].kind != PreTokKind::RParen {
+        return None;
+    }
+    let inner = &ty[1..ty.len() - 1];
+    let mut parts = Vec::new();
+    let mut cur = Vec::new();
+    let mut d = 0usize;
+    let mut angle = 0usize;
+    for t in inner {
+        if Delim::from_open(t.kind).is_some() {
+            d += 1;
+            cur.push(t.clone());
+        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+            cur.push(t.clone());
+        } else if d == 0 && t.is_punct("<") {
+            angle += 1;
+            cur.push(t.clone());
+        } else if d == 0 && t.is_punct(">") {
+            angle = angle.saturating_sub(1);
+            cur.push(t.clone());
+        } else if d == 0 && t.is_punct(">>") {
+            angle = angle.saturating_sub(2);
+            cur.push(t.clone());
+        } else if d == 0 && angle == 0 && t.is_punct(",") {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(t.clone());
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    (parts.len() >= 2).then_some(parts)
+}
+
+fn subst_type_params(ty: &[PreTok], map: &HashMap<String, Vec<PreTok>>) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(ty.len());
+    for (idx, t) in ty.iter().enumerate() {
+        if t.kind == PreTokKind::Ident
+            && !(idx > 0 && ty[idx - 1].is_punct("::"))
+            && let Some(rep) = map.get(&t.text)
+        {
+            out.extend(rep.iter().cloned());
+            continue;
+        }
+        out.push(t.clone());
+    }
+    out
+}
+
+fn unify_type_pattern(
+    pat: &[PreTok],
+    arg: &[PreTok],
+    tp_set: &HashSet<&str>,
+    bindings: &mut HashMap<String, Vec<PreTok>>,
+) {
+    if pat.is_empty() || arg.is_empty() {
+        return;
+    }
+    // Single type parameter `T`
+    if pat.len() == 1 && pat[0].kind == PreTokKind::Ident && tp_set.contains(pat[0].text.as_str()) {
+        let key = pat[0].text.clone();
+        match bindings.get(&key) {
+            None => {
+                bindings.insert(key, arg.to_vec());
+            }
+            Some(prev) => {
+                // Allow a more specific numeric type (e.g. `u64`/`usize`/`f64`) to override default unsuffixed `i64`
+                if prev.len() == 1 && prev[0].is_ident("i64") && !(arg.len() == 1 && arg[0].is_ident("i64")) {
+                    bindings.insert(key, arg.to_vec());
+                }
+            }
+        }
+        return;
+    }
+    // Reference pattern `&P` / `&mut P` / `&[P]` / `&mut [P]`
+    let (p_ref, _, p_in) = strip_ref_ty(pat);
+    let (a_ref, _, a_in) = strip_ref_ty(arg);
+    if p_ref && a_ref {
+        // `&[P]` matching `&[A]`, `&[A; N]`, or `&Vec<A>`
+        if let Some(p_elem) = extract_bracket_elem_ty(p_in) {
+            if let Some(a_elem) = extract_bracket_elem_ty(a_in) {
+                unify_type_pattern(p_elem, a_elem, tp_set, bindings);
+                return;
+            }
+            if let Some(vargs) = extract_generic_args(a_in, "Vec")
+                && vargs.len() == 1
+            {
+                unify_type_pattern(p_elem, &vargs[0], tp_set, bindings);
+                return;
+            }
+        }
+        unify_type_pattern(p_in, a_in, tp_set, bindings);
+        return;
+    }
+    // Array pattern `[P; N]`
+    if let (Some(pe), Some(ae)) = (extract_bracket_elem_ty(pat), extract_bracket_elem_ty(arg)) {
+        unify_type_pattern(pe, ae, tp_set, bindings);
+        return;
+    }
+    // Tuple pattern `(P0, P1, ...)`
+    if let (Some(pt), Some(at)) = (extract_tuple_tys(pat), extract_tuple_tys(arg))
+        && pt.len() == at.len()
+    {
+        for (p, a) in pt.iter().zip(at.iter()) {
+            unify_type_pattern(p, a, tp_set, bindings);
+        }
+        return;
+    }
+    // Generic nominal type `Name<P0, P1, ...>`
+    if pat[0].kind == PreTokKind::Ident
+        && arg[0].kind == PreTokKind::Ident
+        && pat[0].text == arg[0].text
+        && let (Some(pa), Some(aa)) = (extract_generic_args(pat, &pat[0].text), extract_generic_args(arg, &arg[0].text))
+        && pa.len() == aa.len()
+    {
+        for (p, a) in pa.iter().zip(aa.iter()) {
+            unify_type_pattern(p, a, tp_set, bindings);
+        }
+    }
+}
+
+/// Collect top-level (non-method) function signatures for type inference and generic call resolution.
+fn collect_top_level_fn_sigs(tokens: &[PreTok]) -> HashMap<String, FnSigInfo> {
+    let mut map = HashMap::new();
+    let n = tokens.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < n {
+        if tokens[i].kind == PreTokKind::LBrace {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == PreTokKind::RBrace {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 && tokens[i].is_ident("fn") && i + 1 < n && tokens[i + 1].kind == PreTokKind::Ident {
+            let fname = tokens[i + 1].text.clone();
+            let mut p = i + 2;
+            let mut type_params = Vec::new();
+            if p < n && tokens[p].is_punct("<") {
+                p += 1;
+                let mut angle = 1usize;
+                let mut cur = Vec::new();
+                while p < n && angle > 0 {
+                    if tokens[p].is_punct("<") {
+                        angle += 1;
+                        cur.push(tokens[p].clone());
+                    } else if tokens[p].is_punct(">") {
+                        angle -= 1;
+                        if angle == 0 {
+                            if let Some(first) = cur.first()
+                                && first.kind == PreTokKind::Ident
+                            {
+                                type_params.push(first.text.clone());
+                            }
+                            p += 1;
+                            break;
+                        }
+                        cur.push(tokens[p].clone());
+                    } else if tokens[p].is_punct(">>") {
+                        angle = angle.saturating_sub(2);
+                        if angle == 0 {
+                            if let Some(first) = cur.first()
+                                && first.kind == PreTokKind::Ident
+                            {
+                                type_params.push(first.text.clone());
+                            }
+                            p += 1;
+                            break;
+                        }
+                        cur.push(tokens[p].clone());
+                    } else if angle == 1 && tokens[p].is_punct(",") {
+                        if let Some(first) = cur.first()
+                            && first.kind == PreTokKind::Ident
+                        {
+                            type_params.push(first.text.clone());
+                        }
+                        cur.clear();
+                    } else {
+                        cur.push(tokens[p].clone());
+                    }
+                    p += 1;
+                }
+            }
+            if p < n && tokens[p].kind == PreTokKind::LParen {
+                let rp_end = skip_balanced_group(tokens, p);
+                let param_slice = &tokens[p + 1..rp_end - 1];
+                let raw_params = if param_slice.is_empty() { Vec::new() } else { split_top_level_commas(param_slice) };
+                let mut param_tys = Vec::new();
+                for rp in raw_params {
+                    let mut colon = None;
+                    let mut pd = 0usize;
+                    for (idx, t) in rp.iter().enumerate() {
+                        if Delim::from_open(t.kind).is_some() {
+                            pd += 1;
+                        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                            pd = pd.saturating_sub(1);
+                        } else if pd == 0 && t.is_punct(":") {
+                            colon = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(cp) = colon {
+                        param_tys.push(rp[cp + 1..].to_vec());
+                    }
+                }
+                let mut q = rp_end;
+                let mut ret_ty = None;
+                if q < n && tokens[q].is_punct("->") {
+                    q += 1;
+                    let rt_start = q;
+                    let mut rd = 0usize;
+                    while q < n {
+                        if rd == 0
+                            && (tokens[q].kind == PreTokKind::LBrace
+                                || tokens[q].is_ident("where")
+                                || tokens[q].is_punct(";"))
+                        {
+                            break;
+                        }
+                        if Delim::from_open(tokens[q].kind).is_some() {
+                            rd += 1;
+                        } else if matches!(
+                            tokens[q].kind,
+                            PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace
+                        ) {
+                            rd = rd.saturating_sub(1);
+                        }
+                        q += 1;
+                    }
+                    if q > rt_start {
+                        ret_ty = Some(tokens[rt_start..q].to_vec());
+                    }
+                }
+                map.insert(fname, FnSigInfo { type_params, param_tys, ret_ty });
+            }
+        }
+        i += 1;
+    }
+    map
+}
+
+/// Extract `(param_name, param_ty)` pairs from a function parameter list `(p0: Ty0, mut p1: Ty1, ...)`.
+fn parse_fn_param_bindings(param_slice: &[PreTok]) -> Vec<(String, Vec<PreTok>)> {
+    if param_slice.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for rp in split_top_level_commas(param_slice) {
+        let mut colon = None;
+        let mut pd = 0usize;
+        for (idx, t) in rp.iter().enumerate() {
+            if Delim::from_open(t.kind).is_some() {
+                pd += 1;
+            } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                pd = pd.saturating_sub(1);
+            } else if pd == 0 && t.is_punct(":") {
+                colon = Some(idx);
+                break;
+            }
+        }
+        if let Some(cp) = colon {
+            let lhs = &rp[..cp];
+            let pname = if lhs.len() == 1 && lhs[0].kind == PreTokKind::Ident {
+                Some(lhs[0].text.clone())
+            } else if lhs.len() == 2 && lhs[0].is_ident("mut") && lhs[1].kind == PreTokKind::Ident {
+                Some(lhs[1].text.clone())
+            } else {
+                None
+            };
+            if let Some(name) = pname
+                && cp + 1 < rp.len()
+            {
+                out.push((name, rp[cp + 1..].to_vec()));
+            }
+        }
+    }
+    out
+}
+
+/// Infer a best-effort Rust type token slice for `expr` using local variable & function signature environments.
+fn infer_expr_ty(
+    expr: &[PreTok],
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) -> Option<Vec<PreTok>> {
+    let n = expr.len();
+    if n == 0 {
+        return None;
+    }
+    // Strip outer parens `(e)` (but not tuples `(a, b)`)
+    if expr[0].kind == PreTokKind::LParen && skip_balanced_group(expr, 0) == n {
+        let inner = &expr[1..n - 1];
+        let elems = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+        if elems.len() == 1 {
+            return infer_expr_ty(&elems[0], vars, fn_sigs);
+        }
+        if elems.len() >= 2 {
+            let mut out = vec![PreTok::synth(PreTokKind::LParen, "(")];
+            for (idx, el) in elems.iter().enumerate() {
+                if idx > 0 {
+                    out.push(PreTok::punct(","));
+                }
+                out.extend(infer_expr_ty(el, vars, fn_sigs)?);
+            }
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            return Some(out);
+        }
+        return None;
+    }
+
+    // Check top-level `as Ty` cast or binary operators (lowest precedence first)
+    let mut d = 0usize;
+    let mut angle = 0usize;
+    let mut last_as: Option<usize> = None;
+    let mut has_cmp = false;
+    let mut first_arith: Option<usize> = None;
+    for idx in 0..n {
+        if Delim::from_open(expr[idx].kind).is_some() {
+            d += 1;
+        } else if matches!(expr[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 {
+            if expr[idx].is_punct("::") && idx + 1 < n && expr[idx + 1].is_punct("<") {
+                angle += 1;
+            } else if angle > 0 && expr[idx].is_punct("<") {
+                angle += 1;
+            } else if angle > 0 && expr[idx].is_punct(">") {
+                angle = angle.saturating_sub(1);
+            } else if angle > 0 && expr[idx].is_punct(">>") {
+                angle = angle.saturating_sub(2);
+            } else if angle == 0 {
+                if expr[idx].is_ident("as") {
+                    last_as = Some(idx);
+                } else if matches!(expr[idx].text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+                    && expr[idx].kind == PreTokKind::Punct
+                {
+                    has_cmp = true;
+                } else if idx > 0
+                    && expr[idx].kind == PreTokKind::Punct
+                    && matches!(expr[idx].text.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>")
+                    && first_arith.is_none()
+                {
+                    first_arith = Some(idx);
+                }
+            }
+        }
+    }
+    if has_cmp {
+        return Some(vec![PreTok::ident("bool")]);
+    }
+    if let Some(ap) = first_arith {
+        let lt = infer_expr_ty(&expr[..ap], vars, fn_sigs);
+        let rt = infer_expr_ty(&expr[ap + 1..], vars, fn_sigs);
+        if rt.as_ref().is_some_and(|t| t.len() == 1 && t[0].is_ident("f64")) {
+            return rt;
+        }
+        return lt.or(rt);
+    }
+    if let Some(ap) = last_as
+        && ap + 1 < n
+    {
+        return Some(expr[ap + 1..].to_vec());
+    }
+
+    // Unary prefix: `-`, `!`, `&`, `&mut`, `*`
+    if expr[0].is_punct("!") {
+        return Some(vec![PreTok::ident("bool")]);
+    }
+    if expr[0].is_punct("-") {
+        return infer_expr_ty(&expr[1..], vars, fn_sigs);
+    }
+    if expr[0].is_punct("&") {
+        let is_mut = n > 1 && expr[1].is_ident("mut");
+        let inner = infer_expr_ty(&expr[if is_mut { 2 } else { 1 }..], vars, fn_sigs)?;
+        let mut out = vec![PreTok::punct("&")];
+        if is_mut {
+            out.push(PreTok::ident("mut"));
+        }
+        out.extend(inner);
+        return Some(out);
+    }
+    if expr[0].is_punct("*") {
+        let inner = infer_expr_ty(&expr[1..], vars, fn_sigs)?;
+        let (is_r, _, rest) = strip_ref_ty(&inner);
+        return if is_r { Some(rest.to_vec()) } else { Some(inner) };
+    }
+
+    // Array literal `[e0, ...]` or `[val; N]`
+    if expr[0].kind == PreTokKind::LBracket && skip_balanced_group(expr, 0) == n {
+        let inner = &expr[1..n - 1];
+        if inner.is_empty() {
+            return None;
+        }
+        // Check `[val; N]`
+        let mut bd = 0usize;
+        for (idx, t) in inner.iter().enumerate() {
+            if Delim::from_open(t.kind).is_some() {
+                bd += 1;
+            } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                bd = bd.saturating_sub(1);
+            } else if bd == 0 && t.is_punct(";") {
+                let ety = infer_expr_ty(&inner[..idx], vars, fn_sigs)?;
+                let mut out = vec![PreTok::synth(PreTokKind::LBracket, "[")];
+                out.extend(ety);
+                out.push(PreTok::punct(";"));
+                out.extend_from_slice(&inner[idx + 1..]);
+                out.push(PreTok::synth(PreTokKind::RBracket, "]"));
+                return Some(out);
+            }
+        }
+        let elems = split_iter_call_args(inner);
+        let ety = infer_expr_ty(&elems[0], vars, fn_sigs)?;
+        let mut out = vec![PreTok::synth(PreTokKind::LBracket, "[")];
+        out.extend(ety);
+        out.push(PreTok::punct(";"));
+        out.push(PreTok::synth(PreTokKind::Int, elems.len().to_string()));
+        out.push(PreTok::synth(PreTokKind::RBracket, "]"));
+        return Some(out);
+    }
+
+    // Parse primary head + trailing postfix methods/fields
+    let (mut cur_ty, mut p): (Option<Vec<PreTok>>, usize) = match expr[0].kind {
+        PreTokKind::String => {
+            if expr[0].text.starts_with("b\"") || expr[0].text.starts_with("br") {
+                (lex_pre_tokens("&[u8]").ok(), 1)
+            } else {
+                (lex_pre_tokens("&str").ok(), 1)
+            }
+        }
+        PreTokKind::Char => {
+            if expr[0].text.starts_with("b'") {
+                (Some(vec![PreTok::ident("u8")]), 1)
+            } else {
+                (Some(vec![PreTok::ident("char")]), 1)
+            }
+        }
+        PreTokKind::Int => {
+            let s = expr[0].text.as_str();
+            let ty_name = if s.ends_with("f64") || s.ends_with("f32") {
+                "f64"
+            } else if s.ends_with("u64") {
+                "u64"
+            } else if s.ends_with("usize") {
+                "usize"
+            } else if s.ends_with("i64") {
+                "i64"
+            } else if s.ends_with("isize") {
+                "isize"
+            } else if s.ends_with("u32") {
+                "u32"
+            } else if s.ends_with("i32") {
+                "i32"
+            } else if s.ends_with("u8") {
+                "u8"
+            } else if s.contains('.')
+                || (!s.starts_with("0x") && !s.starts_with("0X") && (s.contains('e') || s.contains('E')))
+            {
+                "f64"
+            } else {
+                "i64"
+            };
+            (Some(vec![PreTok::ident(ty_name)]), 1)
+        }
+        PreTokKind::LParen => {
+            let end = skip_balanced_group(expr, 0);
+            (infer_expr_ty(&expr[..end], vars, fn_sigs), end)
+        }
+        PreTokKind::LBrace => {
+            let end = skip_balanced_group(expr, 0);
+            // Infer from final expression of block if simple
+            let inner = &expr[1..end - 1];
+            let mut last_semi = None;
+            let mut bd = 0usize;
+            for (idx, t) in inner.iter().enumerate() {
+                if Delim::from_open(t.kind).is_some() {
+                    bd += 1;
+                } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    bd = bd.saturating_sub(1);
+                } else if bd == 0 && t.is_punct(";") {
+                    last_semi = Some(idx);
+                }
+            }
+            let tail = match last_semi {
+                Some(sp) => &inner[sp + 1..],
+                None => inner,
+            };
+            (infer_expr_ty(tail, vars, fn_sigs), end)
+        }
+        PreTokKind::Ident => {
+            let id = expr[0].text.as_str();
+            if id == "true" || id == "false" {
+                (Some(vec![PreTok::ident("bool")]), 1)
+            } else if id == "if" {
+                // `if cond { t } else { f }`: infer from `t` branch
+                let mut lb = 1usize;
+                let mut bd = 0usize;
+                while lb < n {
+                    if bd == 0 && expr[lb].kind == PreTokKind::LBrace {
+                        break;
+                    }
+                    if Delim::from_open(expr[lb].kind).is_some() {
+                        bd += 1;
+                    } else if matches!(expr[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                        bd = bd.saturating_sub(1);
+                    }
+                    lb += 1;
+                }
+                if lb < n && expr[lb].kind == PreTokKind::LBrace {
+                    let rb = skip_balanced_group(expr, lb);
+                    return infer_expr_ty(&expr[lb..rb], vars, fn_sigs);
+                }
+                return None;
+            } else if id == "Some" && n >= 3 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let inner_ty =
+                    infer_expr_ty(&expr[2..end - 1], vars, fn_sigs).unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                out.extend(inner_ty);
+                out.push(PreTok::punct(">"));
+                (Some(out), end)
+            } else if id == "Ok" && n >= 3 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let inner_ty =
+                    infer_expr_ty(&expr[2..end - 1], vars, fn_sigs).unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let mut out = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                out.extend(inner_ty);
+                out.push(PreTok::punct(","));
+                out.push(PreTok::ident("i64"));
+                out.push(PreTok::punct(">"));
+                (Some(out), end)
+            } else if id == "Err" && n >= 3 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let err_ty =
+                    infer_expr_ty(&expr[2..end - 1], vars, fn_sigs).unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let mut out =
+                    vec![PreTok::ident("Result"), PreTok::punct("<"), PreTok::ident("i64"), PreTok::punct(",")];
+                out.extend(err_ty);
+                out.push(PreTok::punct(">"));
+                (Some(out), end)
+            } else if n > 1 && expr[1].is_punct("::") {
+                let (tf, after_tf) = parse_opt_turbofish(expr, 1);
+                if after_tf + 1 < n && expr[after_tf].is_punct("::") && expr[after_tf + 1].kind == PreTokKind::Ident {
+                    let assoc = expr[after_tf + 1].text.as_str();
+                    let mut end = after_tf + 2;
+                    if end < n && expr[end].kind == PreTokKind::LParen {
+                        end = skip_balanced_group(expr, end);
+                    }
+                    let ty = match id {
+                        "String" => Some(vec![PreTok::ident("String")]),
+                        "Option" | "Result" | "Vec" | "Box" | "HashMap" | "HashSet" | "VecDeque" | "BinaryHeap" => {
+                            let mut t = vec![PreTok::ident(id)];
+                            if let Some(targs) = tf {
+                                t.push(PreTok::punct("<"));
+                                t.extend(targs);
+                                t.push(PreTok::punct(">"));
+                            }
+                            Some(t)
+                        }
+                        "f64" | "f32" => Some(vec![PreTok::ident("f64")]),
+                        "i64" | "u64" | "i32" | "u32" | "u8" | "isize" | "usize" => {
+                            if assoc == "BITS" {
+                                Some(vec![PreTok::ident("u32")])
+                            } else {
+                                Some(vec![PreTok::ident(id)])
+                            }
+                        }
+                        _ => {
+                            let mut t = vec![PreTok::ident(id)];
+                            if let Some(targs) = tf {
+                                t.push(PreTok::punct("<"));
+                                t.extend(targs);
+                                t.push(PreTok::punct(">"));
+                            }
+                            Some(t)
+                        }
+                    };
+                    (ty, end)
+                } else if after_tf < n && expr[after_tf].kind == PreTokKind::LParen {
+                    // Generic free function call `foo::<T>(args)`
+                    let end = skip_balanced_group(expr, after_tf);
+                    let rty = fn_sigs.get(id).and_then(|sig| {
+                        let rt = sig.ret_ty.as_ref()?;
+                        if let Some(targs) = tf {
+                            let parts = split_top_level_commas(&targs);
+                            let mut map = HashMap::new();
+                            for (tp, ta) in sig.type_params.iter().zip(parts.into_iter()) {
+                                map.insert(tp.clone(), ta);
+                            }
+                            Some(subst_type_params(rt, &map))
+                        } else {
+                            Some(rt.clone())
+                        }
+                    });
+                    (rty, end)
+                } else {
+                    (None, 1)
+                }
+            } else if n > 1 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let rty = fn_sigs.get(id).and_then(|sig| {
+                    let rt = sig.ret_ty.as_ref()?;
+                    if sig.type_params.is_empty() {
+                        Some(rt.clone())
+                    } else {
+                        let inner = &expr[2..end - 1];
+                        let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+                        let tp_set: HashSet<&str> = sig.type_params.iter().map(|s| s.as_str()).collect();
+                        let mut bindings = HashMap::new();
+                        for (pt, a) in sig.param_tys.iter().zip(args.iter()) {
+                            if let Some(at) = infer_expr_ty(a, vars, fn_sigs) {
+                                unify_type_pattern(pt, &at, &tp_set, &mut bindings);
+                            }
+                        }
+                        if sig.type_params.iter().all(|tp| bindings.contains_key(tp)) {
+                            Some(subst_type_params(rt, &bindings))
+                        } else {
+                            None
+                        }
+                    }
+                });
+                (rty, end)
+            } else if n > 1
+                && expr[1].kind == PreTokKind::LBrace
+                && id.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            {
+                let end = skip_balanced_group(expr, 1);
+                (Some(vec![PreTok::ident(id)]), end)
+            } else {
+                (vars.get(id).cloned(), 1)
+            }
+        }
+        _ => (None, 1),
+    };
+
+    // Walk postfix `.method(...)` / `[idx]`
+    while p < n {
+        if expr[p].kind == PreTokKind::LBracket {
+            let end = skip_balanced_group(expr, p);
+            cur_ty = cur_ty.and_then(|t| {
+                let (_, _, inner) = strip_ref_ty(&t);
+                if let Some(el) = extract_bracket_elem_ty(inner) {
+                    Some(el.to_vec())
+                } else if let Some(va) = extract_generic_args(inner, "Vec")
+                    && va.len() == 1
+                {
+                    Some(va[0].clone())
+                } else {
+                    None
+                }
+            });
+            p = end;
+        } else if expr[p].is_punct(".") && p + 1 < n {
+            if expr[p + 1].kind == PreTokKind::Int {
+                let idx_n: usize = expr[p + 1].text.parse().unwrap_or(99);
+                cur_ty = cur_ty.and_then(|t| {
+                    let (_, _, inner) = strip_ref_ty(&t);
+                    extract_tuple_tys(inner).and_then(|mut ts| (idx_n < ts.len()).then(|| ts.remove(idx_n)))
+                });
+                p += 2;
+                continue;
+            }
+            if expr[p + 1].kind != PreTokKind::Ident {
+                break;
+            }
+            let mname = expr[p + 1].text.as_str();
+            let (tf, after_tf) = parse_opt_turbofish(expr, p + 2);
+            if after_tf < n && expr[after_tf].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, after_tf);
+                cur_ty = match mname {
+                    "len" | "capacity" => Some(vec![PreTok::ident("usize")]),
+                    "is_empty"
+                    | "is_some"
+                    | "is_none"
+                    | "is_ok"
+                    | "is_err"
+                    | "contains"
+                    | "starts_with"
+                    | "ends_with"
+                    | "is_sorted"
+                    | "is_ascii"
+                    | "is_ascii_digit"
+                    | "is_ascii_alphabetic"
+                    | "is_ascii_alphanumeric"
+                    | "is_ascii_whitespace"
+                    | "is_ascii_hexdigit"
+                    | "is_ascii_lowercase"
+                    | "is_ascii_uppercase" => Some(vec![PreTok::ident("bool")]),
+                    "to_string" | "repeat" | "replace" => Some(vec![PreTok::ident("String")]),
+                    "as_str" | "trim" | "trim_start" | "trim_end" => lex_pre_tokens("&str").ok(),
+                    "as_bytes" => lex_pre_tokens("&[u8]").ok(),
+                    "find" | "rfind" => lex_pre_tokens("Option<usize>").ok(),
+                    "strip_prefix" | "strip_suffix" => lex_pre_tokens("Option<&str>").ok(),
+                    "binary_search" => lex_pre_tokens("Result<usize, usize>").ok(),
+                    "parse" => {
+                        let t = tf.unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                        let mut out = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                        out.extend(t);
+                        out.push(PreTok::punct(","));
+                        out.push(PreTok::ident("i64"));
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }
+                    "ok" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Result")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "err" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Result")?;
+                        if args.len() < 2 {
+                            return None;
+                        }
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[1].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "unwrap" | "unwrap_or" | "expect" => cur_ty.and_then(|t| {
+                        if let Some(args) = extract_generic_args(&t, "Option") {
+                            Some(args[0].clone())
+                        } else if let Some(args) = extract_generic_args(&t, "Result") {
+                            Some(args[0].clone())
+                        } else {
+                            None
+                        }
+                    }),
+                    "unwrap_err" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Result")?;
+                        (args.len() >= 2).then(|| args[1].clone())
+                    }),
+                    "copied" | "cloned" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Option")?;
+                        let (_, _, inner) = strip_ref_ty(&args[0]);
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend_from_slice(inner);
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "or" | "and" => cur_ty,
+                    "pop" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        if inner.len() == 1 && inner[0].is_ident("String") {
+                            lex_pre_tokens("Option<char>").ok()
+                        } else if let Some(args) =
+                            extract_generic_args(inner, "Vec").or_else(|| extract_generic_args(inner, "BinaryHeap"))
+                        {
+                            let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                            out.extend(args[0].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    }),
+                    "pop_front" | "pop_back" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "VecDeque")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "get" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        if let Some(args) = extract_generic_args(inner, "HashMap")
+                            && args.len() == 2
+                        {
+                            let mut out = vec![PreTok::ident("Option"), PreTok::punct("<"), PreTok::punct("&")];
+                            out.extend(args[1].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    }),
+                    "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "mul_add" | "min" | "max" | "clamp" => {
+                        cur_ty
+                    }
+                    "to_bits" => Some(vec![PreTok::ident("u64")]),
+                    "leading_zeros" | "trailing_zeros" | "count_ones" => Some(vec![PreTok::ident("u32")]),
+                    "swap_bytes" | "rotate_left" | "rotate_right" | "wrapping_add" | "wrapping_sub"
+                    | "wrapping_mul" | "saturating_add" | "saturating_sub" | "pow" => cur_ty,
+                    _ => None,
+                };
+                p = end;
+            } else {
+                cur_ty = None;
+                p += 2;
+            }
+        } else {
+            break;
+        }
+    }
+    cur_ty
+}
+
+/// Rewrite un-turbofished generic free-function calls `foo(args...)` -> `foo::<T0, ...>(args...)` inside an expression.
+fn infer_generic_calls_expr(
+    expr: &[PreTok],
+    hint_ty: Option<&[PreTok]>,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(expr.len());
+    let n = expr.len();
+    let mut i = 0usize;
+    while i < n {
+        if expr[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(expr, i);
+            out.push(expr[i].clone());
+            let mut inner_vars = vars.clone();
+            out.extend(infer_generic_calls_block(&expr[i + 1..end - 1], &mut inner_vars, fn_sigs));
+            out.push(expr[end - 1].clone());
+            i = end;
+            continue;
+        }
+        if expr[i].kind == PreTokKind::Ident
+            && i + 1 < n
+            && expr[i + 1].kind == PreTokKind::LParen
+            && !(i > 0 && (expr[i - 1].is_punct(".") || expr[i - 1].is_punct("::")))
+            && let Some(sig) = fn_sigs.get(&expr[i].text)
+            && !sig.type_params.is_empty()
+        {
+            let rp_end = skip_balanced_group(expr, i + 1);
+            let inner = &expr[i + 2..rp_end - 1];
+            let raw_args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+            let new_args: Vec<Vec<PreTok>> =
+                raw_args.iter().map(|a| infer_generic_calls_expr(a, None, vars, fn_sigs)).collect();
+            let tp_set: HashSet<&str> = sig.type_params.iter().map(|s| s.as_str()).collect();
+            let mut bindings: HashMap<String, Vec<PreTok>> = HashMap::new();
+            for (pt, a) in sig.param_tys.iter().zip(new_args.iter()) {
+                if let Some(at) = infer_expr_ty(a, vars, fn_sigs) {
+                    unify_type_pattern(pt, &at, &tp_set, &mut bindings);
+                }
+            }
+            // Also unify return type against `hint_ty` when this call IS the entire expression!
+            if i == 0
+                && rp_end == n
+                && let (Some(rt), Some(ht)) = (sig.ret_ty.as_deref(), hint_ty)
+            {
+                unify_type_pattern(rt, ht, &tp_set, &mut bindings);
+            }
+            out.push(expr[i].clone());
+            if sig.type_params.iter().all(|tp| bindings.contains_key(tp)) {
+                out.push(PreTok::punct("::"));
+                out.push(PreTok::punct("<"));
+                for (ti, tp) in sig.type_params.iter().enumerate() {
+                    if ti > 0 {
+                        out.push(PreTok::punct(","));
+                    }
+                    out.extend(bindings[tp].iter().cloned());
+                }
+                out.push(PreTok::punct(">"));
+            }
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            for (ai, a) in new_args.into_iter().enumerate() {
+                if ai > 0 {
+                    out.push(PreTok::punct(","));
+                }
+                out.extend(a);
+            }
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            i = rp_end;
+            continue;
+        }
+        out.push(expr[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn infer_generic_calls_block(
+    body: &[PreTok],
+    vars: &mut HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(body.len());
+    let n = body.len();
+    let mut i = 0usize;
+    while i < n {
+        if body[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(body, i);
+            out.push(body[i].clone());
+            let mut inner_vars = vars.clone();
+            out.extend(infer_generic_calls_block(&body[i + 1..end - 1], &mut inner_vars, fn_sigs));
+            out.push(body[end - 1].clone());
+            i = end;
+            continue;
+        }
+        if body[i].is_ident("let") {
+            let mut st_end = i;
+            let mut d = 0usize;
+            while st_end < n {
+                if Delim::from_open(body[st_end].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[st_end].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                } else if d == 0 && body[st_end].is_punct(";") {
+                    break;
+                }
+                st_end += 1;
+            }
+            let has_semi = st_end < n && body[st_end].is_punct(";");
+            let stmt = &body[i..st_end];
+            let mut eq_pos = None;
+            let mut colon_pos = None;
+            let mut sd = 0usize;
+            for (idx, t) in stmt.iter().enumerate().skip(1) {
+                if Delim::from_open(t.kind).is_some() {
+                    sd += 1;
+                } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    sd = sd.saturating_sub(1);
+                } else if sd == 0 {
+                    if t.is_punct(":") && colon_pos.is_none() {
+                        colon_pos = Some(idx);
+                    } else if t.is_punct("=") {
+                        eq_pos = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(ep) = eq_pos {
+                let hint_ty = colon_pos.and_then(|cp| (cp + 1 < ep).then_some(&stmt[cp + 1..ep]));
+                let new_rhs = infer_generic_calls_expr(&stmt[ep + 1..], hint_ty, vars, fn_sigs);
+                // Record variable binding type in `vars`
+                let pat_end = colon_pos.unwrap_or(ep);
+                let pat = &stmt[1..pat_end];
+                let vname = if pat.len() == 1 && pat[0].kind == PreTokKind::Ident {
+                    Some(pat[0].text.clone())
+                } else if pat.len() == 2 && pat[0].is_ident("mut") && pat[1].kind == PreTokKind::Ident {
+                    Some(pat[1].text.clone())
+                } else {
+                    None
+                };
+                if let Some(vn) = vname {
+                    if let Some(ht) = hint_ty {
+                        vars.insert(vn, ht.to_vec());
+                    } else if let Some(inf) = infer_expr_ty(&new_rhs, vars, fn_sigs) {
+                        vars.insert(vn, inf);
+                    }
+                }
+                out.extend_from_slice(&stmt[..=ep]);
+                out.extend(new_rhs);
+                if has_semi {
+                    out.push(body[st_end].clone());
+                }
+                i = if has_semi { st_end + 1 } else { st_end };
+                continue;
+            }
+        }
+        // Check for a generic free-function call at current token
+        if body[i].kind == PreTokKind::Ident
+            && i + 1 < n
+            && body[i + 1].kind == PreTokKind::LParen
+            && !(i > 0 && (body[i - 1].is_punct(".") || body[i - 1].is_punct("::")))
+            && let Some(sig) = fn_sigs.get(&body[i].text)
+            && !sig.type_params.is_empty()
+        {
+            let rp_end = skip_balanced_group(body, i + 1);
+            out.extend(infer_generic_calls_expr(&body[i..rp_end], None, vars, fn_sigs));
+            i = rp_end;
+            continue;
+        }
+        out.push(body[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn infer_generic_fn_calls(tokens: &[PreTok], fn_sigs: &HashMap<String, FnSigInfo>) -> Vec<PreTok> {
+    if !fn_sigs.values().any(|s| !s.type_params.is_empty()) {
+        return tokens.to_vec();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let n = tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        if tokens[i].is_ident("fn") {
+            let mut p = i + 1;
+            let mut d = 0usize;
+            let mut param_bounds: Option<(usize, usize)> = None;
+            while p < n {
+                if d == 0 && tokens[p].kind == PreTokKind::LParen && param_bounds.is_none() {
+                    let rp_end = skip_balanced_group(tokens, p);
+                    param_bounds = Some((p + 1, rp_end - 1));
+                    p = rp_end;
+                    continue;
+                }
+                if d == 0 && (tokens[p].kind == PreTokKind::LBrace || tokens[p].is_punct(";")) {
+                    break;
+                }
+                if Delim::from_open(tokens[p].kind).is_some() {
+                    d += 1;
+                } else if matches!(tokens[p].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                p += 1;
+            }
+            if p < n && tokens[p].kind == PreTokKind::LBrace {
+                let end = skip_balanced_group(tokens, p);
+                let mut vars = HashMap::new();
+                if let Some((ps, pe)) = param_bounds {
+                    for (pn, pt) in parse_fn_param_bindings(&tokens[ps..pe]) {
+                        vars.insert(pn, pt);
+                    }
+                }
+                out.extend_from_slice(&tokens[i..=p]);
+                out.extend(infer_generic_calls_block(&tokens[p + 1..end - 1], &mut vars, fn_sigs));
+                out.push(tokens[end - 1].clone());
+                i = end;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+enum CombEnumKind {
+    Opt(Vec<PreTok>),
+    Res(Vec<PreTok>, Vec<PreTok>),
+}
+
+#[derive(Clone, Debug)]
+enum CombStep {
+    Map(IterClosure),
+    MapErr(IterClosure),
+    AndThen(IterClosure),
+    Filter(IterClosure),
+    UnwrapOrElse(IterClosure),
+    MapOr(Vec<PreTok>, IterClosure),
+    MapOrElse(IterClosure, IterClosure),
+    OrElse(IterClosure),
+    OkOr(Vec<PreTok>),
+    OkOrElse(IterClosure),
+}
+
+struct ParsedCombChain {
+    end: usize,
+    base: Vec<PreTok>,
+    base_kind: CombEnumKind,
+    steps: Vec<CombStep>,
+}
+
+fn classify_comb_enum_from_ty(ty: &[PreTok]) -> Option<CombEnumKind> {
+    if let Some(args) = extract_generic_args(ty, "Option")
+        && args.len() == 1
+    {
+        return Some(CombEnumKind::Opt(args[0].clone()));
+    }
+    if let Some(args) = extract_generic_args(ty, "Result")
+        && args.len() == 2
+    {
+        return Some(CombEnumKind::Res(args[0].clone(), args[1].clone()));
+    }
+    None
+}
+
+fn is_comb_method_name(m: &str) -> bool {
+    matches!(
+        m,
+        "map"
+            | "map_err"
+            | "and_then"
+            | "filter"
+            | "unwrap_or_else"
+            | "map_or"
+            | "map_or_else"
+            | "or_else"
+            | "ok_or"
+            | "ok_or_else"
+    )
+}
+
+fn try_parse_comb_chain(
+    tokens: &[PreTok],
+    start: usize,
+    hint_ty: Option<&[PreTok]>,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) -> Option<ParsedCombChain> {
+    let n = tokens.len();
+    if start >= n {
+        return None;
+    }
+    if start > 0 && (tokens[start - 1].is_punct(".") || tokens[start - 1].is_punct("::")) {
+        return None;
+    }
+    let mut p = start;
+    match tokens[p].kind {
+        PreTokKind::LParen | PreTokKind::LBracket => {
+            p = skip_balanced_group(tokens, p);
+        }
+        PreTokKind::String => {
+            p += 1;
+        }
+        PreTokKind::Ident if !is_rust_keyword_or_prim(&tokens[p].text) || tokens[p].is_ident("self") => {
+            p += 1;
+            while p + 1 < n && tokens[p].is_punct("::") {
+                if tokens[p + 1].is_punct("<") {
+                    let (_, np) = parse_opt_turbofish(tokens, p);
+                    if np == p {
+                        break;
+                    }
+                    p = np;
+                } else if tokens[p + 1].kind == PreTokKind::Ident {
+                    p += 2;
+                } else {
+                    break;
+                }
+            }
+        }
+        _ => return None,
+    }
+    // Advance postfix calls/fields until hitting the first combinator method call!
+    let mut first_comb: Option<usize> = None;
+    while p < n {
+        if tokens[p].kind == PreTokKind::LParen || tokens[p].kind == PreTokKind::LBracket {
+            p = skip_balanced_group(tokens, p);
+        } else if tokens[p].is_punct(".") && p + 1 < n {
+            if tokens[p + 1].kind == PreTokKind::Int {
+                p += 2;
+                continue;
+            }
+            if tokens[p + 1].kind != PreTokKind::Ident {
+                break;
+            }
+            let mname = tokens[p + 1].text.as_str();
+            let (tf, after_tf) = parse_opt_turbofish(tokens, p + 2);
+            if after_tf < n && tokens[after_tf].kind == PreTokKind::LParen {
+                if tf.is_none() && is_comb_method_name(mname) {
+                    first_comb = Some(p);
+                    break;
+                }
+                p = skip_balanced_group(tokens, after_tf);
+            } else {
+                p += 2;
+            }
+        } else {
+            break;
+        }
+    }
+    let base_end = first_comb?;
+    let base = tokens[start..base_end].to_vec();
+
+    // Parse 1+ combinator steps
+    let mut cur = base_end;
+    let mut steps = Vec::new();
+    let mut has_unambiguous = false;
+    let mut forced_res = false;
+    let mut forced_opt = false;
+    while cur + 2 < n && tokens[cur].is_punct(".") && tokens[cur + 1].kind == PreTokKind::Ident {
+        let mname = tokens[cur + 1].text.as_str();
+        let (tf, after_tf) = parse_opt_turbofish(tokens, cur + 2);
+        if tf.is_some() || after_tf >= n || tokens[after_tf].kind != PreTokKind::LParen {
+            break;
+        }
+        let after_call = skip_balanced_group(tokens, after_tf);
+        let arg_slice = &tokens[after_tf + 1..after_call - 1];
+        let parts = if arg_slice.is_empty() { Vec::new() } else { split_iter_call_args(arg_slice) };
+        let step = match mname {
+            "map" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                CombStep::Map(cl)
+            }
+            "map_err" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    forced_res = true;
+                }
+                CombStep::MapErr(cl)
+            }
+            "and_then" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                CombStep::AndThen(cl)
+            }
+            "filter" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                if steps.is_empty() {
+                    forced_opt = true;
+                }
+                CombStep::Filter(cl)
+            }
+            "unwrap_or_else" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() > 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    if cl.params.is_empty() {
+                        forced_opt = true;
+                    } else {
+                        forced_res = true;
+                    }
+                }
+                steps.push(CombStep::UnwrapOrElse(cl));
+                cur = after_call;
+                break;
+            }
+            "map_or" if parts.len() == 2 => {
+                let cl = parse_iter_closure(&parts[1])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                steps.push(CombStep::MapOr(parts[0].clone(), cl));
+                cur = after_call;
+                break;
+            }
+            "map_or_else" if parts.len() == 2 => {
+                let cl_def = parse_iter_closure(&parts[0])?;
+                let cl_f = parse_iter_closure(&parts[1])?;
+                if cl_def.params.len() > 1 || cl_f.params.len() != 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    if cl_def.params.is_empty() {
+                        forced_opt = true;
+                    } else {
+                        forced_res = true;
+                    }
+                }
+                steps.push(CombStep::MapOrElse(cl_def, cl_f));
+                cur = after_call;
+                break;
+            }
+            "or_else" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() > 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    if cl.params.is_empty() {
+                        forced_opt = true;
+                    } else {
+                        forced_res = true;
+                    }
+                }
+                CombStep::OrElse(cl)
+            }
+            "ok_or" if parts.len() == 1 => {
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    forced_opt = true;
+                }
+                CombStep::OkOr(parts[0].clone())
+            }
+            "ok_or_else" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if !cl.params.is_empty() {
+                    break;
+                }
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    forced_opt = true;
+                }
+                CombStep::OkOrElse(cl)
+            }
+            _ => break,
+        };
+        steps.push(step);
+        cur = after_call;
+    }
+
+    if steps.is_empty() {
+        return None;
+    }
+    let inferred_base = infer_expr_ty(&base, vars, fn_sigs).and_then(|t| classify_comb_enum_from_ty(&t));
+    let hint_base = hint_ty.and_then(classify_comb_enum_from_ty);
+    if inferred_base.is_none() && !has_unambiguous && hint_base.is_none() {
+        return None;
+    }
+    let base_kind = if let Some(ib) = inferred_base {
+        ib
+    } else if forced_res {
+        if let Some(CombEnumKind::Res(t, e)) = hint_base {
+            CombEnumKind::Res(t, e)
+        } else {
+            CombEnumKind::Res(vec![PreTok::ident("i64")], vec![PreTok::ident("i64")])
+        }
+    } else if forced_opt {
+        if let Some(CombEnumKind::Opt(t)) = hint_base {
+            CombEnumKind::Opt(t)
+        } else {
+            CombEnumKind::Opt(vec![PreTok::ident("i64")])
+        }
+    } else if let Some(hb) = hint_base {
+        hb
+    } else {
+        CombEnumKind::Opt(vec![PreTok::ident("i64")])
+    };
+
+    Some(ParsedCombChain { end: cur, base, base_kind, steps })
+}
+
+fn closure_param_ident(pat: &[PreTok]) -> Option<String> {
+    let mut p = 0usize;
+    while p < pat.len() && (pat[p].is_punct("&") || pat[p].is_punct("&&") || pat[p].is_ident("mut")) {
+        p += 1;
+    }
+    if p + 1 == pat.len() && pat[p].kind == PreTokKind::Ident && !pat[p].is_ident("_") {
+        Some(pat[p].text.clone())
+    } else {
+        None
+    }
+}
+
+fn lower_comb_chain(
+    chain: &ParsedCombChain,
+    hint_ty: Option<&[PreTok]>,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> (Vec<PreTok>, Option<Vec<PreTok>>) {
+    let mut out = Vec::new();
+    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+
+    let mut cur_var = format!("__cb_{}", *uid);
+    *uid += 1;
+    out.extend(lex_pre_tokens(&format!("let {} = ", cur_var)).unwrap());
+    out.extend(chain.base.iter().cloned());
+    out.push(PreTok::punct(";"));
+
+    let mut cur_kind = chain.base_kind.clone();
+    let total = chain.steps.len();
+    let mut final_ty: Option<Vec<PreTok>> = None;
+
+    for (sidx, step) in chain.steps.iter().enumerate() {
+        let is_last = sidx + 1 == total;
+        let step_hint = if is_last { hint_ty } else { None };
+        let next_var = format!("__cb_{}", *uid);
+        *uid += 1;
+        let assign_prefix = if is_last { String::new() } else { format!("let {} = ", next_var) };
+        let assign_suffix = if is_last { "" } else { ";" };
+
+        match step {
+            CombStep::Map(cl) => match cur_kind.clone() {
+                CombEnumKind::Opt(in_t) => {
+                    let mut cl_vars = vars.clone();
+                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
+                        cl_vars.insert(pn, in_t.clone());
+                    }
+                    let u_ty = step_hint
+                        .and_then(|h| extract_generic_args(h, "Option").map(|mut a| a.remove(0)))
+                        .or_else(|| infer_expr_ty(&cl.body, &cl_vars, fn_sigs))
+                        .unwrap_or(in_t);
+                    let cv = format!("__cbv_{}", *uid);
+                    *uid += 1;
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Some({}) => Option::<", assign_prefix, cur_var, cv))
+                            .unwrap(),
+                    );
+                    out.extend(u_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(">::Some({").unwrap());
+                    emit_iter_pat_bind(&cl.params[0], &cv, None, false, &mut out);
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens("}), None => Option::<").unwrap());
+                    out.extend(u_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::None }}{}", assign_suffix)).unwrap());
+                    cur_kind = CombEnumKind::Opt(u_ty.clone());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        ft.extend(u_ty);
+                        ft.push(PreTok::punct(">"));
+                        final_ty = Some(ft);
+                    }
+                }
+                CombEnumKind::Res(in_t, in_e) => {
+                    let mut cl_vars = vars.clone();
+                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
+                        cl_vars.insert(pn, in_t.clone());
+                    }
+                    let u_ty = step_hint
+                        .and_then(|h| extract_generic_args(h, "Result").map(|mut a| a.remove(0)))
+                        .or_else(|| infer_expr_ty(&cl.body, &cl_vars, fn_sigs))
+                        .unwrap_or(in_t);
+                    let cv = format!("__cbv_{}", *uid);
+                    let ce = format!("__cbe_{}", *uid);
+                    *uid += 1;
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Ok({}) => Result::<", assign_prefix, cur_var, cv))
+                            .unwrap(),
+                    );
+                    out.extend(u_ty.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(in_e.iter().cloned());
+                    out.extend(lex_pre_tokens(">::Ok({").unwrap());
+                    emit_iter_pat_bind(&cl.params[0], &cv, None, false, &mut out);
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}}), Err({}) => Result::<", ce)).unwrap());
+                    out.extend(u_ty.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(in_e.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Err({}) }}{}", ce, assign_suffix)).unwrap());
+                    cur_kind = CombEnumKind::Res(u_ty.clone(), in_e.clone());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                        ft.extend(u_ty);
+                        ft.push(PreTok::punct(","));
+                        ft.extend(in_e);
+                        ft.push(PreTok::punct(">"));
+                        final_ty = Some(ft);
+                    }
+                }
+            },
+            CombStep::MapErr(cl) => {
+                let (in_t, in_e) = match cur_kind.clone() {
+                    CombEnumKind::Res(t, e) => (t, e),
+                    CombEnumKind::Opt(t) => (t, vec![PreTok::ident("i64")]),
+                };
+                let mut cl_vars = vars.clone();
+                if let Some(pn) = closure_param_ident(&cl.params[0]) {
+                    cl_vars.insert(pn, in_e.clone());
+                }
+                let f_ty = step_hint
+                    .and_then(|h| {
+                        extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1)))
+                    })
+                    .or_else(|| infer_expr_ty(&cl.body, &cl_vars, fn_sigs))
+                    .unwrap_or(in_e);
+                let cv = format!("__cbv_{}", *uid);
+                let ce = format!("__cbe_{}", *uid);
+                *uid += 1;
+                out.extend(
+                    lex_pre_tokens(&format!("{}match {} {{ Ok({}) => Result::<", assign_prefix, cur_var, cv)).unwrap(),
+                );
+                out.extend(in_t.iter().cloned());
+                out.push(PreTok::punct(","));
+                out.extend(f_ty.iter().cloned());
+                out.extend(lex_pre_tokens(&format!(">::Ok({}), Err({}) => Result::<", cv, ce)).unwrap());
+                out.extend(in_t.iter().cloned());
+                out.push(PreTok::punct(","));
+                out.extend(f_ty.iter().cloned());
+                out.extend(lex_pre_tokens(">::Err({").unwrap());
+                emit_iter_pat_bind(&cl.params[0], &ce, None, false, &mut out);
+                emit_closure_eval_block(&cl.body, &mut out);
+                out.extend(lex_pre_tokens(&format!("}}) }}{}", assign_suffix)).unwrap());
+                cur_kind = CombEnumKind::Res(in_t.clone(), f_ty.clone());
+                if is_last {
+                    let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                    ft.extend(in_t);
+                    ft.push(PreTok::punct(","));
+                    ft.extend(f_ty);
+                    ft.push(PreTok::punct(">"));
+                    final_ty = Some(ft);
+                }
+            }
+            CombStep::AndThen(cl) => match cur_kind.clone() {
+                CombEnumKind::Opt(in_t) => {
+                    let mut cl_vars = vars.clone();
+                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
+                        cl_vars.insert(pn, in_t.clone());
+                    }
+                    let u_ty = step_hint
+                        .and_then(|h| extract_generic_args(h, "Option").map(|mut a| a.remove(0)))
+                        .or_else(|| {
+                            infer_expr_ty(&cl.body, &cl_vars, fn_sigs)
+                                .and_then(|t| extract_generic_args(&t, "Option").map(|mut a| a.remove(0)))
+                        })
+                        .unwrap_or(in_t);
+                    let cv = format!("__cbv_{}", *uid);
+                    *uid += 1;
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Some({}) => {{", assign_prefix, cur_var, cv)).unwrap(),
+                    );
+                    emit_iter_pat_bind(&cl.params[0], &cv, None, false, &mut out);
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens("}, None => Option::<").unwrap());
+                    out.extend(u_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::None }}{}", assign_suffix)).unwrap());
+                    cur_kind = CombEnumKind::Opt(u_ty.clone());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        ft.extend(u_ty);
+                        ft.push(PreTok::punct(">"));
+                        final_ty = Some(ft);
+                    }
+                }
+                CombEnumKind::Res(in_t, in_e) => {
+                    let mut cl_vars = vars.clone();
+                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
+                        cl_vars.insert(pn, in_t.clone());
+                    }
+                    let u_ty = step_hint
+                        .and_then(|h| extract_generic_args(h, "Result").map(|mut a| a.remove(0)))
+                        .or_else(|| {
+                            infer_expr_ty(&cl.body, &cl_vars, fn_sigs)
+                                .and_then(|t| extract_generic_args(&t, "Result").map(|mut a| a.remove(0)))
+                        })
+                        .unwrap_or(in_t);
+                    let cv = format!("__cbv_{}", *uid);
+                    let ce = format!("__cbe_{}", *uid);
+                    *uid += 1;
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Ok({}) => {{", assign_prefix, cur_var, cv)).unwrap(),
+                    );
+                    emit_iter_pat_bind(&cl.params[0], &cv, None, false, &mut out);
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}}, Err({}) => Result::<", ce)).unwrap());
+                    out.extend(u_ty.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(in_e.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Err({}) }}{}", ce, assign_suffix)).unwrap());
+                    cur_kind = CombEnumKind::Res(u_ty.clone(), in_e.clone());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                        ft.extend(u_ty);
+                        ft.push(PreTok::punct(","));
+                        ft.extend(in_e);
+                        ft.push(PreTok::punct(">"));
+                        final_ty = Some(ft);
+                    }
+                }
+            },
+            CombStep::Filter(cl) => {
+                let in_t = match cur_kind.clone() {
+                    CombEnumKind::Opt(t) => t,
+                    CombEnumKind::Res(t, _) => t,
+                };
+                let cv = format!("__cbv_{}", *uid);
+                let cp = format!("__cbp_{}", *uid);
+                *uid += 1;
+                out.extend(
+                    lex_pre_tokens(&format!(
+                        "{}match {} {{ Some({}) => {{ let {} = {{",
+                        assign_prefix, cur_var, cv, cp
+                    ))
+                    .unwrap(),
+                );
+                emit_iter_pat_bind(&cl.params[0], &cv, None, true, &mut out);
+                emit_closure_eval_block(&cl.body, &mut out);
+                out.extend(lex_pre_tokens(&format!("}}; if {} {{ Option::<", cp)).unwrap());
+                out.extend(in_t.iter().cloned());
+                out.extend(lex_pre_tokens(&format!(">::Some({}) }} else {{ Option::<", cv)).unwrap());
+                out.extend(in_t.iter().cloned());
+                out.extend(lex_pre_tokens(">::None } }, None => Option::<").unwrap());
+                out.extend(in_t.iter().cloned());
+                out.extend(lex_pre_tokens(&format!(">::None }}{}", assign_suffix)).unwrap());
+                cur_kind = CombEnumKind::Opt(in_t.clone());
+                if is_last {
+                    let mut ft = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                    ft.extend(in_t);
+                    ft.push(PreTok::punct(">"));
+                    final_ty = Some(ft);
+                }
+            }
+            CombStep::UnwrapOrElse(cl) => {
+                let cv = format!("__cbv_{}", *uid);
+                let ce = format!("__cbe_{}", *uid);
+                *uid += 1;
+                if cl.params.is_empty() {
+                    out.extend(
+                        lex_pre_tokens(&format!(
+                            "{}match {} {{ Some({}) => {}, None => {{",
+                            assign_prefix, cur_var, cv, cv
+                        ))
+                        .unwrap(),
+                    );
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}} }}{}", assign_suffix)).unwrap());
+                } else {
+                    out.extend(
+                        lex_pre_tokens(&format!(
+                            "{}match {} {{ Ok({}) => {}, Err({}) => {{",
+                            assign_prefix, cur_var, cv, cv, ce
+                        ))
+                        .unwrap(),
+                    );
+                    emit_iter_pat_bind(&cl.params[0], &ce, None, false, &mut out);
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}} }}{}", assign_suffix)).unwrap());
+                }
+                final_ty = match &cur_kind {
+                    CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => Some(t.clone()),
+                };
+            }
+            CombStep::MapOr(def_expr, cl) => {
+                let cv = format!("__cbv_{}", *uid);
+                *uid += 1;
+                match &cur_kind {
+                    CombEnumKind::Opt(_) => {
+                        out.extend(
+                            lex_pre_tokens(&format!("{}match {} {{ Some({}) => {{", assign_prefix, cur_var, cv))
+                                .unwrap(),
+                        );
+                        emit_iter_pat_bind(&cl.params[0], &cv, None, false, &mut out);
+                        emit_closure_eval_block(&cl.body, &mut out);
+                        out.extend(lex_pre_tokens("}, None => (").unwrap());
+                        out.extend(def_expr.iter().cloned());
+                        out.extend(lex_pre_tokens(&format!(") }}{}", assign_suffix)).unwrap());
+                    }
+                    CombEnumKind::Res(_, _) => {
+                        out.extend(
+                            lex_pre_tokens(&format!("{}match {} {{ Ok({}) => {{", assign_prefix, cur_var, cv)).unwrap(),
+                        );
+                        emit_iter_pat_bind(&cl.params[0], &cv, None, false, &mut out);
+                        emit_closure_eval_block(&cl.body, &mut out);
+                        out.extend(lex_pre_tokens("}, Err(_) => (").unwrap());
+                        out.extend(def_expr.iter().cloned());
+                        out.extend(lex_pre_tokens(&format!(") }}{}", assign_suffix)).unwrap());
+                    }
+                }
+                final_ty = infer_expr_ty(def_expr, vars, fn_sigs);
+            }
+            CombStep::MapOrElse(cl_def, cl_f) => {
+                let cv = format!("__cbv_{}", *uid);
+                let ce = format!("__cbe_{}", *uid);
+                *uid += 1;
+                if cl_def.params.is_empty() {
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Some({}) => {{", assign_prefix, cur_var, cv)).unwrap(),
+                    );
+                    emit_iter_pat_bind(&cl_f.params[0], &cv, None, false, &mut out);
+                    emit_closure_eval_block(&cl_f.body, &mut out);
+                    out.extend(lex_pre_tokens("}, None => {").unwrap());
+                    emit_closure_eval_block(&cl_def.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}} }}{}", assign_suffix)).unwrap());
+                } else {
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Ok({}) => {{", assign_prefix, cur_var, cv)).unwrap(),
+                    );
+                    emit_iter_pat_bind(&cl_f.params[0], &cv, None, false, &mut out);
+                    emit_closure_eval_block(&cl_f.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}}, Err({}) => {{", ce)).unwrap());
+                    emit_iter_pat_bind(&cl_def.params[0], &ce, None, false, &mut out);
+                    emit_closure_eval_block(&cl_def.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}} }}{}", assign_suffix)).unwrap());
+                }
+                final_ty = step_hint.map(|h| h.to_vec()).or_else(|| infer_expr_ty(&cl_def.body, vars, fn_sigs));
+            }
+            CombStep::OrElse(cl) => {
+                let ce = format!("__cbe_{}", *uid);
+                *uid += 1;
+                if cl.params.is_empty() {
+                    out.extend(
+                        lex_pre_tokens(&format!("{}if {}.is_some() {{ {} }} else {{", assign_prefix, cur_var, cur_var))
+                            .unwrap(),
+                    );
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}}{}", assign_suffix)).unwrap());
+                } else {
+                    out.extend(
+                        lex_pre_tokens(&format!(
+                            "{}if {}.is_ok() {{ {} }} else {{ let {} = {}.unwrap_err();",
+                            assign_prefix, cur_var, cur_var, ce, cur_var
+                        ))
+                        .unwrap(),
+                    );
+                    emit_iter_pat_bind(&cl.params[0], &ce, None, false, &mut out);
+                    emit_closure_eval_block(&cl.body, &mut out);
+                    out.extend(lex_pre_tokens(&format!("}}{}", assign_suffix)).unwrap());
+                }
+                if is_last {
+                    final_ty = match &cur_kind {
+                        CombEnumKind::Opt(t) => {
+                            let mut ft = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                            ft.extend(t.iter().cloned());
+                            ft.push(PreTok::punct(">"));
+                            Some(ft)
+                        }
+                        CombEnumKind::Res(t, e) => {
+                            let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                            ft.extend(t.iter().cloned());
+                            ft.push(PreTok::punct(","));
+                            ft.extend(e.iter().cloned());
+                            ft.push(PreTok::punct(">"));
+                            Some(ft)
+                        }
+                    };
+                }
+            }
+            CombStep::OkOr(err_expr) => {
+                let in_t = match cur_kind.clone() {
+                    CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => t,
+                };
+                let e_ty = step_hint
+                    .and_then(|h| {
+                        extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1)))
+                    })
+                    .or_else(|| infer_expr_ty(err_expr, vars, fn_sigs))
+                    .unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let cv = format!("__cbv_{}", *uid);
+                *uid += 1;
+                out.extend(
+                    lex_pre_tokens(&format!("{}match {} {{ Some({}) => Result::<", assign_prefix, cur_var, cv))
+                        .unwrap(),
+                );
+                out.extend(in_t.iter().cloned());
+                out.push(PreTok::punct(","));
+                out.extend(e_ty.iter().cloned());
+                out.extend(lex_pre_tokens(&format!(">::Ok({}), None => Result::<", cv)).unwrap());
+                out.extend(in_t.iter().cloned());
+                out.push(PreTok::punct(","));
+                out.extend(e_ty.iter().cloned());
+                out.extend(lex_pre_tokens(">::Err(").unwrap());
+                out.extend(err_expr.iter().cloned());
+                out.extend(lex_pre_tokens(&format!(") }}{}", assign_suffix)).unwrap());
+                cur_kind = CombEnumKind::Res(in_t.clone(), e_ty.clone());
+                if is_last {
+                    let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                    ft.extend(in_t);
+                    ft.push(PreTok::punct(","));
+                    ft.extend(e_ty);
+                    ft.push(PreTok::punct(">"));
+                    final_ty = Some(ft);
+                }
+            }
+            CombStep::OkOrElse(cl) => {
+                let in_t = match cur_kind.clone() {
+                    CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => t,
+                };
+                let e_ty = step_hint
+                    .and_then(|h| {
+                        extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1)))
+                    })
+                    .or_else(|| infer_expr_ty(&cl.body, vars, fn_sigs))
+                    .unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let cv = format!("__cbv_{}", *uid);
+                *uid += 1;
+                out.extend(
+                    lex_pre_tokens(&format!("{}match {} {{ Some({}) => Result::<", assign_prefix, cur_var, cv))
+                        .unwrap(),
+                );
+                out.extend(in_t.iter().cloned());
+                out.push(PreTok::punct(","));
+                out.extend(e_ty.iter().cloned());
+                out.extend(lex_pre_tokens(&format!(">::Ok({}), None => Result::<", cv)).unwrap());
+                out.extend(in_t.iter().cloned());
+                out.push(PreTok::punct(","));
+                out.extend(e_ty.iter().cloned());
+                out.extend(lex_pre_tokens(">::Err({").unwrap());
+                emit_closure_eval_block(&cl.body, &mut out);
+                out.extend(lex_pre_tokens(&format!("}}) }}{}", assign_suffix)).unwrap());
+                cur_kind = CombEnumKind::Res(in_t.clone(), e_ty.clone());
+                if is_last {
+                    let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                    ft.extend(in_t);
+                    ft.push(PreTok::punct(","));
+                    ft.extend(e_ty);
+                    ft.push(PreTok::punct(">"));
+                    final_ty = Some(ft);
+                }
+            }
+        }
+        cur_var = next_var;
+    }
+
+    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    // Recursively desugar any nested combinators inside closure bodies
+    let mut inner_vars = vars.clone();
+    let rec = desugar_comb_block(&out[1..out.len() - 1], &mut inner_vars, fn_sigs, uid);
+    let mut final_out = Vec::with_capacity(rec.len() + 2);
+    final_out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+    final_out.extend(rec);
+    final_out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    (final_out, final_ty)
+}
+
+fn desugar_comb_expr(
+    expr: &[PreTok],
+    hoisted: &mut Vec<PreTok>,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(expr.len());
+    let n = expr.len();
+    let mut i = 0usize;
+    while i < n {
+        if expr[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(expr, i);
+            out.push(expr[i].clone());
+            let mut iv = vars.clone();
+            out.extend(desugar_comb_block(&expr[i + 1..end - 1], &mut iv, fn_sigs, uid));
+            out.push(expr[end - 1].clone());
+            i = end;
+            continue;
+        }
+        if let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
+            let tmp = format!("__cb_t_{}", *uid);
+            *uid += 1;
+            let (lowered, _) = lower_comb_chain(&chain, None, vars, fn_sigs, uid);
+            hoisted.push(PreTok::ident("let"));
+            hoisted.push(PreTok::ident(&tmp));
+            hoisted.push(PreTok::punct("="));
+            hoisted.extend(lowered);
+            hoisted.push(PreTok::punct(";"));
+            out.push(PreTok::ident(&tmp));
+            i = chain.end;
+            continue;
+        }
+        out.push(expr[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn desugar_comb_block(
+    body: &[PreTok],
+    vars: &mut HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(body.len());
+    let n = body.len();
+    let mut i = 0usize;
+    while i < n {
+        let lbl_start = i;
+        if i + 2 < n && body[i].kind == PreTokKind::Lifetime && body[i + 1].is_punct(":") {
+            i += 2;
+        }
+        let label_toks = &body[lbl_start..i];
+        if i >= n {
+            out.extend_from_slice(label_toks);
+            break;
+        }
+        if body[i].is_ident("for") || body[i].is_ident("while") || body[i].is_ident("loop") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                out.extend_from_slice(label_toks);
+                out.extend_from_slice(&body[i..=lb]);
+                let mut iv = vars.clone();
+                out.extend(desugar_comb_block(&body[lb + 1..rb_end - 1], &mut iv, fn_sigs, uid));
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
+        if !label_toks.is_empty() {
+            out.extend_from_slice(label_toks);
+        }
+        if body[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(body, i);
+            out.push(body[i].clone());
+            let mut iv = vars.clone();
+            out.extend(desugar_comb_block(&body[i + 1..end - 1], &mut iv, fn_sigs, uid));
+            out.push(body[end - 1].clone());
+            i = end;
+            continue;
+        }
+        if body[i].is_ident("if") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                let mut hoisted = Vec::new();
+                let cond = desugar_comb_expr(&body[i + 1..lb], &mut hoisted, vars, fn_sigs, uid);
+                out.extend(hoisted);
+                out.push(body[i].clone());
+                out.extend(cond);
+                out.push(body[lb].clone());
+                let mut iv = vars.clone();
+                out.extend(desugar_comb_block(&body[lb + 1..rb_end - 1], &mut iv, fn_sigs, uid));
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                while i < n && body[i].is_ident("else") {
+                    if i + 1 < n && body[i + 1].kind == PreTokKind::LBrace {
+                        let eb_end = skip_balanced_group(body, i + 1);
+                        out.push(body[i].clone());
+                        out.push(body[i + 1].clone());
+                        let mut ev = vars.clone();
+                        out.extend(desugar_comb_block(&body[i + 2..eb_end - 1], &mut ev, fn_sigs, uid));
+                        out.push(body[eb_end - 1].clone());
+                        i = eb_end;
+                        break;
+                    } else if i + 1 < n && body[i + 1].is_ident("if") {
+                        let mut end_chain = i + 1;
+                        while end_chain < n {
+                            if body[end_chain].is_ident("if") {
+                                let mut clb = end_chain + 1;
+                                let mut cd = 0usize;
+                                while clb < n {
+                                    if body[clb].kind == PreTokKind::LBrace && cd == 0 {
+                                        break;
+                                    }
+                                    if Delim::from_open(body[clb].kind).is_some() {
+                                        cd += 1;
+                                    } else if matches!(
+                                        body[clb].kind,
+                                        PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace
+                                    ) {
+                                        cd = cd.saturating_sub(1);
+                                    }
+                                    clb += 1;
+                                }
+                                if clb < n && body[clb].kind == PreTokKind::LBrace {
+                                    end_chain = skip_balanced_group(body, clb);
+                                    if end_chain < n && body[end_chain].is_ident("else") {
+                                        if end_chain + 1 < n && body[end_chain + 1].kind == PreTokKind::LBrace {
+                                            end_chain = skip_balanced_group(body, end_chain + 1);
+                                            break;
+                                        } else if end_chain + 1 < n && body[end_chain + 1].is_ident("if") {
+                                            end_chain += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        out.push(body[i].clone());
+                        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                        let mut ev = vars.clone();
+                        out.extend(desugar_comb_block(&body[i + 1..end_chain], &mut ev, fn_sigs, uid));
+                        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                        i = end_chain;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if body[i].is_ident("match") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                let mut hoisted = Vec::new();
+                let scrut = desugar_comb_expr(&body[i + 1..lb], &mut hoisted, vars, fn_sigs, uid);
+                out.extend(hoisted);
+                out.push(body[i].clone());
+                out.extend(scrut);
+                out.push(body[lb].clone());
+                let mut m = lb + 1;
+                while m < rb_end - 1 {
+                    if body[m].kind == PreTokKind::LBrace {
+                        let aend = skip_balanced_group(body, m);
+                        out.push(body[m].clone());
+                        let mut av = vars.clone();
+                        out.extend(desugar_comb_block(&body[m + 1..aend - 1], &mut av, fn_sigs, uid));
+                        out.push(body[aend - 1].clone());
+                        m = aend;
+                    } else {
+                        out.push(body[m].clone());
+                        m += 1;
+                    }
+                }
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
+        if body[i].is_ident("struct")
+            || body[i].is_ident("enum")
+            || body[i].is_ident("const")
+            || body[i].is_ident("static")
+            || body[i].is_ident("type")
+        {
+            let end = scan_item_end(body, i);
+            out.extend_from_slice(&body[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Regular statement up to depth-0 `;` or end of block
+        let mut st_end = i;
+        let mut d = 0usize;
+        while st_end < n {
+            if Delim::from_open(body[st_end].kind).is_some() {
+                d += 1;
+            } else if matches!(body[st_end].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                d = d.saturating_sub(1);
+            } else if d == 0 && body[st_end].is_punct(";") {
+                break;
+            }
+            st_end += 1;
+        }
+        let has_semi = st_end < n && body[st_end].is_punct(";");
+        let stmt = &body[i..st_end];
+
+        if stmt.len() >= 4 && stmt[0].is_ident("let") {
+            let mut eq_pos = None;
+            let mut colon_pos = None;
+            let mut sd = 0usize;
+            for (idx, t) in stmt.iter().enumerate().skip(1) {
+                if Delim::from_open(t.kind).is_some() {
+                    sd += 1;
+                } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    sd = sd.saturating_sub(1);
+                } else if sd == 0 {
+                    if t.is_punct(":") && colon_pos.is_none() {
+                        colon_pos = Some(idx);
+                    } else if t.is_punct("=") {
+                        eq_pos = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(ep) = eq_pos {
+                let rhs = &stmt[ep + 1..];
+                let hint_ty = colon_pos.and_then(|cp| (cp + 1 < ep).then_some(&stmt[cp + 1..ep]));
+                let pat_end = colon_pos.unwrap_or(ep);
+                let pat = &stmt[1..pat_end];
+                let vname = if pat.len() == 1 && pat[0].kind == PreTokKind::Ident {
+                    Some(pat[0].text.clone())
+                } else if pat.len() == 2 && pat[0].is_ident("mut") && pat[1].kind == PreTokKind::Ident {
+                    Some(pat[1].text.clone())
+                } else {
+                    None
+                };
+
+                if let Some(chain) = try_parse_comb_chain(rhs, 0, hint_ty, vars, fn_sigs)
+                    && chain.end == rhs.len()
+                {
+                    let (lowered, out_ty) = lower_comb_chain(&chain, hint_ty, vars, fn_sigs, uid);
+                    if let Some(vn) = vname {
+                        if let Some(ht) = hint_ty {
+                            vars.insert(vn, ht.to_vec());
+                        } else if let Some(ot) = out_ty {
+                            vars.insert(vn, ot);
+                        }
+                    }
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.extend(lowered);
+                    if has_semi {
+                        out.push(body[st_end].clone());
+                    }
+                    i = if has_semi { st_end + 1 } else { st_end };
+                    continue;
+                }
+                let mut hoisted = Vec::new();
+                let new_rhs = desugar_comb_expr(rhs, &mut hoisted, vars, fn_sigs, uid);
+                if let Some(vn) = vname {
+                    if let Some(ht) = hint_ty {
+                        vars.insert(vn, ht.to_vec());
+                    } else if let Some(inf) = infer_expr_ty(rhs, vars, fn_sigs) {
+                        vars.insert(vn, inf);
+                    }
+                }
+                if !hoisted.is_empty() {
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                    out.extend(hoisted);
+                    out.extend(new_rhs);
+                    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                } else {
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.extend(new_rhs);
+                }
+                if has_semi {
+                    out.push(body[st_end].clone());
+                }
+                i = if has_semi { st_end + 1 } else { st_end };
+                continue;
+            }
+        }
+
+        if let Some(chain) = try_parse_comb_chain(stmt, 0, None, vars, fn_sigs)
+            && chain.end == stmt.len()
+        {
+            let (lowered, _) = lower_comb_chain(&chain, None, vars, fn_sigs, uid);
+            out.extend(lowered);
+            if has_semi {
+                out.push(body[st_end].clone());
+            }
+            i = if has_semi { st_end + 1 } else { st_end };
+            continue;
+        }
+
+        let mut hoisted = Vec::new();
+        let new_stmt = desugar_comb_expr(stmt, &mut hoisted, vars, fn_sigs, uid);
+        out.extend(hoisted);
+        out.extend(new_stmt);
+        if has_semi {
+            out.push(body[st_end].clone());
+        }
+        i = if has_semi { st_end + 1 } else { st_end };
+    }
+    out
+}
+
+fn desugar_option_result_combinators(tokens: &[PreTok], fn_sigs: &HashMap<String, FnSigInfo>) -> Vec<PreTok> {
+    let has_any = tokens.iter().any(|t| t.kind == PreTokKind::Ident && is_comb_method_name(&t.text));
+    if !has_any {
+        return tokens.to_vec();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut uid = 0usize;
+    let n = tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        if tokens[i].is_ident("fn") {
+            let mut p = i + 1;
+            let mut d = 0usize;
+            let mut param_bounds: Option<(usize, usize)> = None;
+            while p < n {
+                if d == 0 && tokens[p].kind == PreTokKind::LParen && param_bounds.is_none() {
+                    let rp_end = skip_balanced_group(tokens, p);
+                    param_bounds = Some((p + 1, rp_end - 1));
+                    p = rp_end;
+                    continue;
+                }
+                if d == 0 && (tokens[p].kind == PreTokKind::LBrace || tokens[p].is_punct(";")) {
+                    break;
+                }
+                if Delim::from_open(tokens[p].kind).is_some() {
+                    d += 1;
+                } else if matches!(tokens[p].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                p += 1;
+            }
+            if p < n && tokens[p].kind == PreTokKind::LBrace {
+                let end = skip_balanced_group(tokens, p);
+                let mut vars = HashMap::new();
+                if let Some((ps, pe)) = param_bounds {
+                    for (pn, pt) in parse_fn_param_bindings(&tokens[ps..pe]) {
+                        vars.insert(pn, pt);
+                    }
+                }
+                out.extend_from_slice(&tokens[i..=p]);
+                out.extend(desugar_comb_block(&tokens[p + 1..end - 1], &mut vars, fn_sigs, &mut uid));
+                out.push(tokens[end - 1].clone());
+                i = end;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn desugar_combinators_and_infer_generics(tokens: &[PreTok]) -> Vec<PreTok> {
+    let fn_sigs = collect_top_level_fn_sigs(tokens);
+    let tokens = infer_generic_fn_calls(tokens, &fn_sigs);
+    let tokens = desugar_option_result_combinators(&tokens, &fn_sigs);
+    // Second quick pass catches generic calls placed inside desugared combinator closure bodies!
+    infer_generic_fn_calls(&tokens, &fn_sigs)
+}
+
 pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), String> {
     let raw_tokens = lex_pre_tokens(src)?;
     let mut copy_type_hashes = collect_derived_copy_type_hashes(&raw_tokens);
@@ -7876,6 +10835,7 @@ pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), Stri
     let tokens = strip_attributes(&tokens);
     let tokens = flatten_module_tokens(&tokens)?;
     let tokens = desugar_iterator_chains(&tokens);
+    let tokens = desugar_combinators_and_infer_generics(&tokens);
     let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);
     let tokens = infer_let_turbofish(&tokens);
     let (tokens, alias_decls) = hoist_complex_generic_args(&tokens);
@@ -8677,6 +11637,28 @@ mod tests {
         assert!(out.contains("text.find(\"hi\")"), "non-iterator str::find must remain untouched:\n{}", out);
         assert!(out.contains("pub struct Vec<T>"), "collect() should trigger Vec prelude injection:\n{}", out);
         assert!(out.contains("pub enum Option<T>"), "Option prelude should be injected:\n{}", out);
+        assert_lexes_cleanly(&out);
+    }
+
+    #[test]
+    fn test_m23_combinators_and_generic_fn_inference() {
+        let src = r#"
+            fn id<T>(x: T) -> T { x }
+            fn first_of<T: Copy>(xs: &[T]) -> T { xs[0] }
+            fn demo(o: Option<i64>, s: &str) -> i64 {
+                let a = id(42i64);
+                let arr: [f64; 2] = [1.5, 2.5];
+                let f = first_of(&arr);
+                let b = o.map(|x| x * 2).filter(|&x| x > 10).unwrap_or_else(|| 7);
+                let c = s.parse::<f64>().map(|v| v + f).unwrap_or(0.0);
+                a + b + (c as i64)
+            }
+        "#;
+        let out = preprocess_source(src).expect("preprocess M23");
+        assert!(out.contains("id::<i64>"), "expected inferred generic call id::<i64>:\n{}", out);
+        assert!(out.contains("first_of::<f64>"), "expected inferred slice generic first_of::<f64>:\n{}", out);
+        assert!(out.contains("__eris_parse_f64"), "expected f64 parse rewrite:\n{}", out);
+        assert!(out.contains("__eris_parse_f64_str"), "expected PRELUDE_FLOAT_PARSE injected:\n{}", out);
         assert_lexes_cleanly(&out);
     }
 }

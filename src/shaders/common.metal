@@ -199,6 +199,11 @@ constant uint OP_FROUND      = 79;
 constant uint OP_FTRUNC      = 80;
 // Branchless conditional select (Milestone 18 -> ARM64 CSEL / FCSEL)
 constant uint OP_SELECT      = 81;
+// Native hardware bit-intrinsics (Milestone 20 -> ARM64 CLZ / RBIT+CLZ / REV / CNT+ADDV)
+constant uint OP_CLZ         = 82;
+constant uint OP_CTZ         = 83;
+constant uint OP_BSWAP       = 84;
+constant uint OP_POPCNT      = 85;
 
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;

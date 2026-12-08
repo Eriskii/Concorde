@@ -535,6 +535,38 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 regs[fp + a] = if regs[fp + d] != 0 { regs[fp + b] } else { regs[fp + c] };
                 pc += 1;
             }
+            OP_CLZ => {
+                regs[fp + a] = if c != 0 {
+                    (regs[fp + b] as u32).leading_zeros() as i64
+                } else {
+                    (regs[fp + b] as u64).leading_zeros() as i64
+                };
+                pc += 1;
+            }
+            OP_CTZ => {
+                regs[fp + a] = if c != 0 {
+                    (regs[fp + b] as u32).trailing_zeros() as i64
+                } else {
+                    (regs[fp + b] as u64).trailing_zeros() as i64
+                };
+                pc += 1;
+            }
+            OP_BSWAP => {
+                regs[fp + a] = if c != 0 {
+                    (regs[fp + b] as u32).swap_bytes() as u64 as i64
+                } else {
+                    (regs[fp + b] as u64).swap_bytes() as i64
+                };
+                pc += 1;
+            }
+            OP_POPCNT => {
+                regs[fp + a] = if c != 0 {
+                    (regs[fp + b] as u32).count_ones() as i64
+                } else {
+                    (regs[fp + b] as u64).count_ones() as i64
+                };
+                pc += 1;
+            }
             OP_EXTERN_CALL => {
                 let ret = match imm {
                     BUILTIN_PRINT_I64 => {
@@ -823,6 +855,10 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 }
                 OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}, r{}\n", pc, name, a, b, c, imm as u32 & 0xFF));
+                }
+                OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+                    let wbits = if c != 0 { 32 } else { 64 };
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{} ({}b)\n", pc, name, a, b, wbits));
                 }
                 _ => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}\n", pc, name, a, b, c));

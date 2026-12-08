@@ -4005,6 +4005,18 @@ impl<T, E> Result<T, E> {
             }
         }
     }
+    pub fn ok(self) -> Option<T> {
+        match self {
+            Result::<T, E>::Ok(v) => Option::<T>::Some(v),
+            Result::<T, E>::Err(_) => Option::<T>::None,
+        }
+    }
+    pub fn err(self) -> Option<E> {
+        match self {
+            Result::<T, E>::Ok(_) => Option::<E>::None,
+            Result::<T, E>::Err(e) => Option::<E>::Some(e),
+        }
+    }
 }
 "#;
 
@@ -5411,6 +5423,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
     let mut need_opt_str = false;
     let mut has_opt_usize_alias = false;
     let mut has_opt_str_alias = false;
+    let mut need_res_usize_usize = false;
+    let mut has_res_usize_usize_alias = false;
     let mut need_res_parse: HashSet<&str> = HashSet::new();
     let mut has_res_parse_alias: HashSet<&str> = HashSet::new();
     for (idx, t) in out.iter().enumerate() {
@@ -5421,6 +5435,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
             has_opt_usize_alias = true;
         } else if t.text == "__eris_opt_str" {
             has_opt_str_alias = true;
+        } else if t.text == "__eris_res_usize_usize" {
+            has_res_usize_usize_alias = true;
         } else if let Some(suf) = t.text.strip_prefix("__eris_res_") {
             if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
                 has_res_parse_alias.insert(suf);
@@ -5431,6 +5447,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
                 need_opt_usize = true;
             } else if matches!(t.text.as_str(), "strip_prefix" | "strip_suffix") {
                 need_opt_str = true;
+            } else if t.text == "binary_search" {
+                need_res_usize_usize = true;
             } else if t.text == "to_string" {
                 referenced.insert("String");
             } else if let Some(suf) = t.text.strip_prefix("__eris_parse_") {
@@ -5460,16 +5478,17 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
             referenced.insert(t.text.as_str());
         }
     }
-    if referenced.contains("HashMap")
+    if !need_res_parse.is_empty() || need_res_usize_usize {
+        referenced.insert("Result");
+    }
+    if referenced.contains("Result")
+        || referenced.contains("HashMap")
         || referenced.contains("VecDeque")
         || referenced.contains("BinaryHeap")
         || need_opt_usize
         || need_opt_str
     {
         referenced.insert("Option");
-    }
-    if !need_res_parse.is_empty() {
-        referenced.insert("Result");
     }
 
     let mut prelude = String::new();
@@ -5509,6 +5528,12 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         }
     }
     if !user_defined.contains("Result") {
+        if need_res_usize_usize && !has_res_usize_usize_alias {
+            if let Ok(extra) = lex_pre_tokens("type __eris_res_usize_usize = Result<usize, usize>;") {
+                out.extend(extra);
+                did_rewrite = true;
+            }
+        }
         for ty in need_res_order {
             if let Ok(extra) = lex_pre_tokens(&format!("type __eris_res_{} = Result<{}, i64>;", ty, ty)) {
                 out.extend(extra);

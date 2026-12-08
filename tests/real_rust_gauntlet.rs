@@ -1233,6 +1233,42 @@ fn gauntlet_22_bfs_priority_format_parse() {
 }
 
 #[test]
+fn gauntlet_23_sort_search_utf8_split_bits() {
+    verify_example_against_rustc("examples/sort_search_utf8_split_bits.rs", "sort_search_utf8_split_bits");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = compile_full_verbatim_pipeline(&root.join("examples/sort_search_utf8_split_bits.rs"), true).unwrap();
+    let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
+    for (op, name) in [
+        (erisrustcompiler::bytecode::OP_CLZ, "OP_CLZ"),
+        (erisrustcompiler::bytecode::OP_CTZ, "OP_CTZ"),
+        (erisrustcompiler::bytecode::OP_BSWAP, "OP_BSWAP"),
+        (erisrustcompiler::bytecode::OP_POPCNT, "OP_POPCNT"),
+    ] {
+        assert!(
+            opt.code.iter().any(|&w| (w & 0xFF) as u8 == op),
+            "expected hardware ARM64 bit intrinsic {} in sort_search_utf8_split_bits.rs",
+            name
+        );
+    }
+    // Verify immutable `.sort()` and aliased `.sort()` are both rejected!
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (idx, src) in [
+        "fn main() { let a = [3i64, 1, 2]; a.sort(); }\n",
+        "fn main() { let mut a = [3i64, 1, 2]; let r = &a[0]; a.sort(); println!(\"{}\", *r); }\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad = dir.join(format!("bad_m20_sort_{}.rs", idx));
+        fs::write(&bad, src).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "M20 sort safety case {} must fail compilation", idx);
+    }
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

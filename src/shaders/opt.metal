@@ -177,6 +177,7 @@ inline uint opt_scan_max_reg_plus1(device const ulong* code, uint base, uint len
             case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
             case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+            case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
                 if (a + 1u > m) m = a + 1u;
                 if (b + 1u > m) m = b + 1u;
                 break;
@@ -281,6 +282,7 @@ inline ulong opt_offset_insn_regs(ulong w, uint reg_off, uint arg_base, uint arg
         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
             return encode_insn(op, ma, mb, c, imm);
         case OP_BOUNDS_CHK:
             return encode_insn(op, ma, (c == 0u) ? mb : b, c, imm);
@@ -320,6 +322,7 @@ inline ulong opt_shift_regs_ge(ulong w, uint thresh) {
         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
             return encode_insn(op, sa, sb, c, imm);
         case OP_BOUNDS_CHK:
             return encode_insn(op, sa, (c == 0u) ? sb : b, c, imm);
@@ -620,6 +623,10 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_LSHR_IMM:
         case OP_AND_MASK:
         case OP_ROR_IMM:
+        case OP_CLZ:
+        case OP_CTZ:
+        case OP_BSWAP:
+        case OP_POPCNT:
             return b == r;
         case OP_STORE64:
         case OP_STORE8:
@@ -712,6 +719,10 @@ inline uint opt_insn_def(ulong word) {
         case OP_LSHR_IMM:
         case OP_AND_MASK:
         case OP_ROR_IMM:
+        case OP_CLZ:
+        case OP_CTZ:
+        case OP_BSWAP:
+        case OP_POPCNT:
         case OP_LOAD_IDX8:
         case OP_MADD:
         case OP_MSUB:
@@ -780,6 +791,10 @@ inline bool opt_is_pure_def(uint op) {
         case OP_LSHR_IMM:
         case OP_AND_MASK:
         case OP_ROR_IMM:
+        case OP_CLZ:
+        case OP_CTZ:
+        case OP_BSWAP:
+        case OP_POPCNT:
         case OP_MADD:
         case OP_MSUB:
         case OP_FMADD:
@@ -1168,6 +1183,10 @@ static void opt_count_uses(
             case OP_LSHR_IMM:
             case OP_AND_MASK:
             case OP_ROR_IMM:
+        case OP_CLZ:
+        case OP_CTZ:
+        case OP_BSWAP:
+        case OP_POPCNT:
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
                 break;
             case OP_STORE64:
@@ -1468,7 +1487,8 @@ kernel void opt_optimize_functions(
                 op == OP_FNEG || op == OP_FSQRT || op == OP_FABS ||
                 (op >= OP_FFLOOR && op <= OP_FTRUNC) ||
                 (op >= OP_I64_TO_F64 && op <= OP_F64_TO_U64) ||
-                (op >= OP_SHL_IMM && op <= OP_ROR_IMM)) {
+                (op >= OP_SHL_IMM && op <= OP_ROR_IMM) ||
+                (op >= OP_CLZ && op <= OP_POPCNT)) {
                 uint nb = opt_resolve_copy(copy_bits, copy_src, b);
                 if (nb != b) { b = nb; changed_ops = true; }
             } else if (op == OP_STORE64 || op == OP_STORE8) {
@@ -1773,6 +1793,107 @@ kernel void opt_optimize_functions(
                         if (a < OPT_TRACK_REGS) {
                             zero_hi[a] = 32;
                         }
+                    }
+                }
+                continue;
+            }
+
+            if (op == OP_CLZ || op == OP_CTZ || op == OP_BSWAP || op == OP_POPCNT) {
+                bool b_const = (b < OPT_TRACK_REGS) && opt_is_bit(const_bits, b);
+                long bv = b_const ? const_val[b] : 0L;
+                opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                if (b_const) {
+                    ulong bu = as_type<ulong>(bv);
+                    long rv = 0L;
+                    if (op == OP_CLZ) {
+                        if (c != 0u) {
+                            uint v = uint(bu);
+                            uint cnt = 0u;
+                            if (v == 0u) cnt = 32u;
+                            else {
+                                if ((v & 0xFFFF0000u) == 0u) { cnt += 16u; v <<= 16u; }
+                                if ((v & 0xFF000000u) == 0u) { cnt += 8u;  v <<= 8u; }
+                                if ((v & 0xF0000000u) == 0u) { cnt += 4u;  v <<= 4u; }
+                                if ((v & 0xC0000000u) == 0u) { cnt += 2u;  v <<= 2u; }
+                                if ((v & 0x80000000u) == 0u) { cnt += 1u; }
+                            }
+                            rv = long(cnt);
+                        } else {
+                            ulong v = bu;
+                            uint cnt = 0u;
+                            if (v == 0UL) cnt = 64u;
+                            else {
+                                if ((v & 0xFFFFFFFF00000000UL) == 0UL) { cnt += 32u; v <<= 32u; }
+                                if ((v & 0xFFFF000000000000UL) == 0UL) { cnt += 16u; v <<= 16u; }
+                                if ((v & 0xFF00000000000000UL) == 0UL) { cnt += 8u;  v <<= 8u; }
+                                if ((v & 0xF000000000000000UL) == 0UL) { cnt += 4u;  v <<= 4u; }
+                                if ((v & 0xC000000000000000UL) == 0UL) { cnt += 2u;  v <<= 2u; }
+                                if ((v & 0x8000000000000000UL) == 0UL) { cnt += 1u; }
+                            }
+                            rv = long(cnt);
+                        }
+                    } else if (op == OP_CTZ) {
+                        if (c != 0u) {
+                            uint v = uint(bu);
+                            uint cnt = 0u;
+                            if (v == 0u) cnt = 32u;
+                            else {
+                                if ((v & 0x0000FFFFu) == 0u) { cnt += 16u; v >>= 16u; }
+                                if ((v & 0x000000FFu) == 0u) { cnt += 8u;  v >>= 8u; }
+                                if ((v & 0x0000000Fu) == 0u) { cnt += 4u;  v >>= 4u; }
+                                if ((v & 0x00000003u) == 0u) { cnt += 2u;  v >>= 2u; }
+                                if ((v & 0x00000001u) == 0u) { cnt += 1u; }
+                            }
+                            rv = long(cnt);
+                        } else {
+                            ulong v = bu;
+                            uint cnt = 0u;
+                            if (v == 0UL) cnt = 64u;
+                            else {
+                                if ((v & 0x00000000FFFFFFFFUL) == 0UL) { cnt += 32u; v >>= 32u; }
+                                if ((v & 0x000000000000FFFFUL) == 0UL) { cnt += 16u; v >>= 16u; }
+                                if ((v & 0x00000000000000FFUL) == 0UL) { cnt += 8u;  v >>= 8u; }
+                                if ((v & 0x000000000000000FUL) == 0UL) { cnt += 4u;  v >>= 4u; }
+                                if ((v & 0x0000000000000003UL) == 0UL) { cnt += 2u;  v >>= 2u; }
+                                if ((v & 0x0000000000000001UL) == 0UL) { cnt += 1u; }
+                            }
+                            rv = long(cnt);
+                        }
+                    } else if (op == OP_BSWAP) {
+                        if (c != 0u) {
+                            uint v = uint(bu);
+                            uint s = ((v & 0xFFu) << 24u) | ((v & 0xFF00u) << 8u) |
+                                     ((v >> 8u) & 0xFF00u) | ((v >> 24u) & 0xFFu);
+                            rv = as_type<long>(ulong(s));
+                        } else {
+                            ulong v = bu;
+                            v = ((v & 0x00FF00FF00FF00FFUL) << 8u) | ((v >> 8u) & 0x00FF00FF00FF00FFUL);
+                            v = ((v & 0x0000FFFF0000FFFFUL) << 16u) | ((v >> 16u) & 0x0000FFFF0000FFFFUL);
+                            v = (v << 32u) | (v >> 32u);
+                            rv = as_type<long>(v);
+                        }
+                    } else {
+                        ulong v = (c != 0u) ? ulong(uint(bu)) : bu;
+                        v = v - ((v >> 1u) & 0x5555555555555555UL);
+                        v = (v & 0x3333333333333333UL) + ((v >> 2u) & 0x3333333333333333UL);
+                        v = (v + (v >> 4u)) & 0x0F0F0F0F0F0F0F0FUL;
+                        rv = long((v * 0x0101010101010101UL) >> 56u);
+                    }
+                    if (opt_fits_i32(rv)) {
+                        scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, int(rv));
+                        if (a < OPT_TRACK_REGS) {
+                            opt_set_bit(const_bits, a);
+                            const_val[a] = rv;
+                            zero_hi[a] = opt_val_bit_width(rv);
+                        }
+                        continue;
+                    }
+                }
+                if (a < OPT_TRACK_REGS) {
+                    if (op == OP_BSWAP) {
+                        if (c != 0u) zero_hi[a] = 32;
+                    } else {
+                        zero_hi[a] = 7;
                     }
                 }
                 continue;
@@ -3163,6 +3284,7 @@ kernel void opt_optimize_functions(
                         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+                        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
                             if (qb == a) qb = b;
                             break;
                         case OP_STORE64: case OP_STORE8:
@@ -3276,7 +3398,8 @@ kernel void opt_optimize_functions(
             case OP_LOAD64: case OP_STORE64: case OP_LOAD8: case OP_STORE8: case OP_ADD_IMM:
             case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
-            case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM: {
+            case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+            case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: {
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b);
                 uint sa = uint(reg_weight[a]) + w_pc;
                 reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
@@ -3393,6 +3516,7 @@ kernel void opt_optimize_functions(
                     case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                     case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                     case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+                    case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
                         if (b < 32u) in_s |= (1u << b);
                         break;
                     case OP_STORE64: case OP_STORE8:
@@ -3582,6 +3706,7 @@ kernel void opt_optimize_functions(
                 case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                 case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                 case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
+                case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
                     a = uint(remap[a]); b = uint(remap[b]); break;
                 case OP_BOUNDS_CHK:
                     a = uint(remap[a]);

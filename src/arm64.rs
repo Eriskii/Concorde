@@ -451,6 +451,60 @@ pub mod enc {
         0x1E60_0C00 | ((dm & 31) << 16) | ((cond & 15) << 12) | ((dn & 31) << 5) | (dd & 31)
     }
 
+    /// `CLZ Xd, Xn`
+    #[inline]
+    pub const fn clz_x(rd: u32, rn: u32) -> u32 {
+        0xDAC0_1000 | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `CLZ Wd, Wn`
+    #[inline]
+    pub const fn clz_w(rd: u32, rn: u32) -> u32 {
+        0x5AC0_1000 | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `RBIT Xd, Xn`
+    #[inline]
+    pub const fn rbit_x(rd: u32, rn: u32) -> u32 {
+        0xDAC0_0000 | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `RBIT Wd, Wn`
+    #[inline]
+    pub const fn rbit_w(rd: u32, rn: u32) -> u32 {
+        0x5AC0_0000 | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `REV Xd, Xn` (64-bit byte swap)
+    #[inline]
+    pub const fn rev_x(rd: u32, rn: u32) -> u32 {
+        0xDAC0_0C00 | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `REV Wd, Wn` (32-bit byte swap, zero-extended to 64 bits)
+    #[inline]
+    pub const fn rev_w(rd: u32, rn: u32) -> u32 {
+        0x5AC0_0800 | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `CNT Vd.8B, Vn.8B` (SIMD per-byte population count)
+    #[inline]
+    pub const fn cnt_8b(vd: u32, vn: u32) -> u32 {
+        0x0E20_5800 | ((vn & 31) << 5) | (vd & 31)
+    }
+
+    /// `ADDV Bd, Vn.8B` (SIMD horizontal sum of 8 bytes into byte 0)
+    #[inline]
+    pub const fn addv_8b(vd: u32, vn: u32) -> u32 {
+        0x0E31_B800 | ((vn & 31) << 5) | (vd & 31)
+    }
+
+    /// `UMOV Wd, Vn.B[0]` (zero-extend SIMD lane 0 byte into 64-bit GPR Xd)
+    #[inline]
+    pub const fn umov_b0(rd: u32, vn: u32) -> u32 {
+        0x0E01_3C00 | ((vn & 31) << 5) | (rd & 31)
+    }
+
     #[inline]
     pub const fn fcmp(dn: u32, dm: u32) -> u32 {
         0x1E60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5)
@@ -865,9 +919,8 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                 OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => set_r(&mut in_s, a),
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
                 | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
-                | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
-                    set_r(&mut in_s, b)
-                }
+                | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
+                | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => set_r(&mut in_s, b),
                 OP_STORE64 | OP_STORE8 => {
                     set_r(&mut in_s, a);
                     set_r(&mut in_s, b);
@@ -1053,7 +1106,7 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     fp_used_mask |= bit20(b_u) | bit20(c_u);
                 }
                 OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_STORE8 | OP_ADD_IMM | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
                     int_used_mask |= bit20(a_u) | bit20(b_u);
                 }
@@ -2302,9 +2355,10 @@ mod cpu_ref {
                 }
             }
             OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
-            OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
-                count_load_vr(f, b) + 1 + count_store_vr(f, a)
-            }
+            OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ
+            | OP_BSWAP => count_load_vr(f, b) + 1 + count_store_vr(f, a),
+            OP_CTZ => count_load_vr(f, b) + 2 + count_store_vr(f, a),
+            OP_POPCNT => count_load_vr(f, b) + (if c != 0 { 5 } else { 4 }) + count_store_vr(f, a),
             OP_FNEG | OP_FABS => {
                 if is_fp_reg(f, a) || is_fp_reg(f, b) {
                     count_load_fp(f, b) + 1 + count_store_fp(f, a)
@@ -3030,7 +3084,7 @@ mod cpu_ref {
                 out[pos] = str_reg_lsl3(rc, ra, rb);
                 pos += 1;
             }
-            OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+            OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_BSWAP => {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
                 let ra = dst_vr(f, a, 9);
                 out[pos] = match op {
@@ -3048,8 +3102,50 @@ mod cpu_ref {
                             ror64_imm(ra, rb, (imm as u32) & 63)
                         }
                     }
+                    OP_CLZ => {
+                        if c != 0 {
+                            clz_w(ra, rb)
+                        } else {
+                            clz_x(ra, rb)
+                        }
+                    }
+                    OP_BSWAP => {
+                        if c != 0 {
+                            rev_w(ra, rb)
+                        } else {
+                            rev_x(ra, rb)
+                        }
+                    }
                     _ => unreachable!(),
                 };
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_CTZ => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = if c != 0 { rbit_w(ra, rb) } else { rbit_x(ra, rb) };
+                pos += 1;
+                out[pos] = if c != 0 { clz_w(ra, ra) } else { clz_x(ra, ra) };
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_POPCNT => {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                if c != 0 {
+                    out[pos] = mov_w(9, rb);
+                    pos += 1;
+                    out[pos] = fmov_d_x(0, 9);
+                } else {
+                    out[pos] = fmov_d_x(0, rb);
+                }
+                pos += 1;
+                out[pos] = cnt_8b(0, 0);
+                pos += 1;
+                out[pos] = addv_8b(0, 0);
+                pos += 1;
+                out[pos] = umov_b0(ra, 0);
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             }
@@ -3271,6 +3367,18 @@ mod tests {
         assert_eq!(enc::csel(0, 1, 2, enc::COND_LT), 0x9A82_B020); // csel x0, x1, x2, lt
         assert_eq!(enc::csel(12, 13, 14, enc::COND_NE), 0x9A8E_11AC); // csel x12, x13, x14, ne
         assert_eq!(enc::fcsel(0, 1, 2, enc::COND_MI), 0x1E62_4C20); // fcsel d0, d1, d2, mi
+        assert_eq!(enc::clz_x(0, 1), 0xDAC0_1020); // clz x0, x1
+        assert_eq!(enc::clz_w(0, 1), 0x5AC0_1020); // clz w0, w1
+        assert_eq!(enc::clz_x(12, 13), 0xDAC0_11AC); // clz x12, x13
+        assert_eq!(enc::rbit_x(0, 1), 0xDAC0_0020); // rbit x0, x1
+        assert_eq!(enc::rbit_w(0, 1), 0x5AC0_0020); // rbit w0, w1
+        assert_eq!(enc::rev_x(0, 1), 0xDAC0_0C20); // rev x0, x1
+        assert_eq!(enc::rev_w(0, 1), 0x5AC0_0820); // rev w0, w1
+        assert_eq!(enc::rev_x(12, 13), 0xDAC0_0DAC); // rev x12, x13
+        assert_eq!(enc::cnt_8b(0, 0), 0x0E20_5800); // cnt v0.8b, v0.8b
+        assert_eq!(enc::addv_8b(0, 0), 0x0E31_B800); // addv b0, v0.8b
+        assert_eq!(enc::umov_b0(0, 0), 0x0E01_3C00); // umov w0, v0.b[0]
+        assert_eq!(enc::umov_b0(12, 0), 0x0E01_3C0C); // umov w12, v0.b[0]
 
         // Move wide
         assert_eq!(enc::movz(0, 0, 0), 0xD280_0000); // movz x0, #0
@@ -3401,6 +3509,14 @@ mod tests {
             encode_insn(OP_FTRUNC, 16, 17, 0, 0),
             encode_insn(OP_SELECT, 10, 1, 2, 3),
             encode_insn(OP_SELECT, 16, 17, 18, 19),
+            encode_insn(OP_CLZ, 10, 1, 0, 0),
+            encode_insn(OP_CLZ, 16, 17, 1, 0),
+            encode_insn(OP_CTZ, 10, 1, 0, 0),
+            encode_insn(OP_CTZ, 16, 17, 1, 0),
+            encode_insn(OP_BSWAP, 10, 1, 0, 0),
+            encode_insn(OP_BSWAP, 16, 17, 1, 0),
+            encode_insn(OP_POPCNT, 10, 1, 0, 0),
+            encode_insn(OP_POPCNT, 16, 17, 1, 0),
             encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
             encode_insn(OP_RET_VOID, 0, 0, 0, 0),
             encode_insn(OP_RET, 0, 0, 0, 0),
@@ -4451,6 +4567,62 @@ mod tests {
         for (a, b, c) in [(0, 10, 99), (5, 10, 99), (20, 10, 99), (-7, -20, 42)] {
             assert_eq!(jit.call("int_sel", &[a, b, c]).unwrap(), vm::execute(&prog, "int_sel", &[a, b, c]).unwrap());
             assert_eq!(jit.call("fp_sel", &[a, b]).unwrap(), vm::execute(&prog, "fp_sel", &[a, b]).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_jit_m20_hw_bit_intrinsics_clz_ctz_bswap_popcnt() {
+        // Test 64-bit & 32-bit CLZ, CTZ, BSWAP, POPCNT + verify SIMD POPCNT preserves promoted FP d-regs!
+        let f_clz64 = vec![encode_insn(OP_CLZ, 1, 0, 0, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let f_clz32 = vec![encode_insn(OP_CLZ, 1, 0, 1, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let f_ctz64 = vec![encode_insn(OP_CTZ, 1, 0, 0, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let f_ctz32 = vec![encode_insn(OP_CTZ, 1, 0, 1, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let f_rev64 = vec![encode_insn(OP_BSWAP, 1, 0, 0, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let f_rev32 = vec![encode_insn(OP_BSWAP, 1, 0, 1, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let f_pop64 = vec![encode_insn(OP_POPCNT, 1, 0, 0, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        let f_pop32 = vec![encode_insn(OP_POPCNT, 1, 0, 1, 0), encode_insn(OP_RET, 1, 0, 0, 0)];
+        // Promoted FP d-reg alive across OP_POPCNT (d0 scratch must NEVER clobber d2..d7!)
+        let f_pop_fp = vec![
+            encode_insn(OP_I64_TO_F64, 2, 1, 0, 0), // r2 -> promoted FP d2!
+            encode_insn(OP_POPCNT, 3, 0, 0, 0),
+            encode_insn(OP_POPCNT, 4, 0, 1, 0),
+            encode_insn(OP_ADD, 3, 3, 4, 0),
+            encode_insn(OP_FADD, 2, 2, 2, 0),
+            encode_insn(OP_F64_TO_I64, 5, 2, 0, 0),
+            encode_insn(OP_ADD, 5, 5, 3, 0),
+            encode_insn(OP_RET, 5, 0, 0, 0),
+        ];
+        let prog = make_program(vec![
+            ("clz64", 1, 2, f_clz64),
+            ("clz32", 1, 2, f_clz32),
+            ("ctz64", 1, 2, f_ctz64),
+            ("ctz32", 1, 2, f_ctz32),
+            ("rev64", 1, 2, f_rev64),
+            ("rev32", 1, 2, f_rev32),
+            ("pop64", 1, 2, f_pop64),
+            ("pop32", 1, 2, f_pop32),
+            ("pop_fp", 2, 6, f_pop_fp),
+        ]);
+        let metas = build_fn_metas(&prog).unwrap();
+        assert_ne!((metas[8].param_count >> 9) & (1 << 2), 0, "r2 must stay promoted FP d-reg across OP_POPCNT");
+        let jit = Arm64Backend::compile_cpu_reference(&prog).unwrap().into_jit().unwrap();
+        for &v in &[
+            0i64,
+            1,
+            -1,
+            i64::MIN,
+            i64::MAX,
+            0x0000_0000_8000_0000u64 as i64,
+            0x0000_0000_FFFF_FFFFu64 as i64,
+            0x0123_4567_89AB_CDEFu64 as i64,
+            0xDEAD_BEEF_0000_0000u64 as i64,
+        ] {
+            for name in ["clz64", "clz32", "ctz64", "ctz32", "rev64", "rev32", "pop64", "pop32"] {
+                let exp = vm::execute(&prog, name, &[v]).unwrap();
+                assert_eq!(jit.call(name, &[v]).unwrap(), exp, "{}({:#x})", name, v as u64);
+            }
+            let exp_fp = vm::execute(&prog, "pop_fp", &[v, 42]).unwrap();
+            assert_eq!(jit.call("pop_fp", &[v, 42]).unwrap(), exp_fp, "pop_fp({:#x})", v as u64);
         }
     }
 }

@@ -400,6 +400,23 @@ inline uint a64_fcsel(uint dd, uint dn, uint dm, uint cond) {
     return 0x1E600C00u | ((dm & 31u) << 16) | ((cond & 15u) << 12) | ((dn & 31u) << 5) | (dd & 31u);
 }
 
+// CLZ Xd, Xn / Wd, Wn
+inline uint a64_clz_x(uint rd, uint rn) { return 0xDAC01000u | ((rn & 31u) << 5) | (rd & 31u); }
+inline uint a64_clz_w(uint rd, uint rn) { return 0x5AC01000u | ((rn & 31u) << 5) | (rd & 31u); }
+
+// RBIT Xd, Xn / Wd, Wn
+inline uint a64_rbit_x(uint rd, uint rn) { return 0xDAC00000u | ((rn & 31u) << 5) | (rd & 31u); }
+inline uint a64_rbit_w(uint rd, uint rn) { return 0x5AC00000u | ((rn & 31u) << 5) | (rd & 31u); }
+
+// REV Xd, Xn / Wd, Wn
+inline uint a64_rev_x(uint rd, uint rn) { return 0xDAC00C00u | ((rn & 31u) << 5) | (rd & 31u); }
+inline uint a64_rev_w(uint rd, uint rn) { return 0x5AC00800u | ((rn & 31u) << 5) | (rd & 31u); }
+
+// SIMD popcnt: CNT Vd.8B, Vn.8B; ADDV Bd, Vn.8B; UMOV Wd, Vn.B[0]
+inline uint a64_cnt_8b(uint vd, uint vn)  { return 0x0E205800u | ((vn & 31u) << 5) | (vd & 31u); }
+inline uint a64_addv_8b(uint vd, uint vn) { return 0x0E31B800u | ((vn & 31u) << 5) | (vd & 31u); }
+inline uint a64_umov_b0(uint rd, uint vn) { return 0x0E013C00u | ((vn & 31u) << 5) | (rd & 31u); }
+
 // FCMP Dn, Dm
 inline uint a64_fcmp(uint dn, uint dm) {
     return 0x1E602000u | ((dm & 31u) << 16) | ((dn & 31u) << 5);
@@ -1084,7 +1101,15 @@ kernel void arm64_measure_insns(
         case OP_LSHR_IMM:
         case OP_AND_MASK:
         case OP_ROR_IMM:
+        case OP_CLZ:
+        case OP_BSWAP:
             count += a64_count_load_vr(fn, b) + 1u + a64_count_store_vr(fn, a);
+            break;
+        case OP_CTZ:
+            count += a64_count_load_vr(fn, b) + 2u + a64_count_store_vr(fn, a);
+            break;
+        case OP_POPCNT:
+            count += a64_count_load_vr(fn, b) + ((c != 0u) ? 5u : 4u) + a64_count_store_vr(fn, a);
             break;
         case OP_FNEG:
         case OP_FABS:
@@ -1881,7 +1906,9 @@ kernel void arm64_emit_code(
         case OP_SHR_IMM:
         case OP_LSHR_IMM:
         case OP_AND_MASK:
-        case OP_ROR_IMM: {
+        case OP_ROR_IMM:
+        case OP_CLZ:
+        case OP_BSWAP: {
             uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
             uint ra = a64_dst_vr(fn, a, 9u);
             uint uimm = as_type<uint>(imm);
@@ -1892,10 +1919,39 @@ kernel void arm64_emit_code(
             else if (op == OP_AND_MASK) {
                 uint k = (uimm < 1u) ? 1u : ((uimm > 63u) ? 63u : uimm);
                 insn = (k == 32u) ? a64_mov_w(ra, rb) : a64_and_mask_imm(ra, rb, k);
+            } else if (op == OP_CLZ) {
+                insn = (c != 0u) ? a64_clz_w(ra, rb) : a64_clz_x(ra, rb);
+            } else if (op == OP_BSWAP) {
+                insn = (c != 0u) ? a64_rev_w(ra, rb) : a64_rev_x(ra, rb);
             } else {
                 insn = (c != 0u) ? a64_ror32_imm(ra, rb, uimm & 31u) : a64_ror64_imm(ra, rb, uimm & 63u);
             }
             arm64_words[pos++] = insn;
+            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            break;
+        }
+
+        case OP_CTZ: {
+            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+            uint ra = a64_dst_vr(fn, a, 9u);
+            arm64_words[pos++] = (c != 0u) ? a64_rbit_w(ra, rb) : a64_rbit_x(ra, rb);
+            arm64_words[pos++] = (c != 0u) ? a64_clz_w(ra, ra) : a64_clz_x(ra, ra);
+            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            break;
+        }
+
+        case OP_POPCNT: {
+            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+            uint ra = a64_dst_vr(fn, a, 9u);
+            if (c != 0u) {
+                arm64_words[pos++] = a64_mov_w(9u, rb);
+                arm64_words[pos++] = a64_fmov_d_x(0u, 9u);
+            } else {
+                arm64_words[pos++] = a64_fmov_d_x(0u, rb);
+            }
+            arm64_words[pos++] = a64_cnt_8b(0u, 0u);
+            arm64_words[pos++] = a64_addv_8b(0u, 0u);
+            arm64_words[pos++] = a64_umov_b0(ra, 0u);
             a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             break;
         }

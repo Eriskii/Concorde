@@ -229,6 +229,11 @@ pub const OP_FROUND: u8 = 79; // r[a] = f64(r[b]).round() (ties away from zero, 
 pub const OP_FTRUNC: u8 = 80; // r[a] = f64(r[b]).trunc()
 // Branchless conditional select (Milestone 18 -> ARM64 CSEL / FCSEL)
 pub const OP_SELECT: u8 = 81; // r[a] = if r[imm as u8] != 0 { r[b] } else { r[c] }
+// Native hardware bit-intrinsics (Milestone 20 -> ARM64 CLZ / RBIT+CLZ / REV / CNT+ADDV)
+pub const OP_CLZ: u8 = 82; // c==0: (r[b] as u64).leading_zeros(); c==1: (r[b] as u32).leading_zeros()
+pub const OP_CTZ: u8 = 83; // c==0: (r[b] as u64).trailing_zeros(); c==1: (r[b] as u32).trailing_zeros()
+pub const OP_BSWAP: u8 = 84; // c==0: (r[b] as u64).swap_bytes(); c==1: (r[b] as u32).swap_bytes() as u64
+pub const OP_POPCNT: u8 = 85; // c==0: (r[b] as u64).count_ones(); c==1: (r[b] as u32).count_ones()
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -457,6 +462,10 @@ pub fn op_name(op: u8) -> &'static str {
         OP_FROUND => "FROUND",
         OP_FTRUNC => "FTRUNC",
         OP_SELECT => "SELECT",
+        OP_CLZ => "CLZ",
+        OP_CTZ => "CTZ",
+        OP_BSWAP => "BSWAP",
+        OP_POPCNT => "POPCNT",
         _ => "UNKNOWN_OP",
     }
 }

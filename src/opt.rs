@@ -408,7 +408,7 @@ mod cpu_ref {
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
                 | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND
                 | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
                     m = m.max(a_u + 1).max(b_u + 1);
                 }
                 OP_BOUNDS_CHK => {
@@ -504,7 +504,7 @@ mod cpu_ref {
             OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_STORE8
             | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
             | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-            | OP_AND_MASK | OP_ROR_IMM => encode_insn(op, ma, mb, c, imm),
+            | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => encode_insn(op, ma, mb, c, imm),
             OP_BOUNDS_CHK => encode_insn(op, ma, if c == 0 { mb } else { b }, c, imm),
             OP_CMP_JZ => encode_insn(op, ma, if (c & CMP_FLAG_IMM8) == 0 { mb } else { b }, c, imm),
             OP_STORE_IDX8 => encode_insn(op, ma, mb, if imm == 0 { mc } else { c }, imm),
@@ -531,7 +531,7 @@ mod cpu_ref {
             OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_STORE8
             | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
             | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-            | OP_AND_MASK | OP_ROR_IMM => encode_insn(op, sa, sb, c, imm),
+            | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => encode_insn(op, sa, sb, c, imm),
             OP_BOUNDS_CHK => encode_insn(op, sa, if c == 0 { sb } else { b }, c, imm),
             OP_CMP_JZ => encode_insn(op, sa, if (c & CMP_FLAG_IMM8) == 0 { sb } else { b }, c, imm),
             OP_STORE_IDX8 => encode_insn(op, sa, sb, if imm == 0 { sc } else { c }, imm),
@@ -799,9 +799,8 @@ mod cpu_ref {
             OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => a == r,
             OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
             | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
-            | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
-                b == r
-            }
+            | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
+            | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => b == r,
             OP_STORE64 | OP_STORE8 => a == r || b == r,
             OP_BOUNDS_CHK => a == r || (c == 0 && b == r),
             OP_CMP_JZ => a == r || ((c & CMP_FLAG_IMM8) == 0 && b == r),
@@ -823,8 +822,8 @@ mod cpu_ref {
             | OP_RODATA_ADDR | OP_UDIV | OP_UMOD | OP_LSHR | OP_ULT | OP_ULE | OP_UGT | OP_UGE | OP_FADD | OP_FSUB
             | OP_FMUL | OP_FDIV | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
             | OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64
-            | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_LOAD_IDX8
-            | OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => Some(a),
+            | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ
+            | OP_BSWAP | OP_POPCNT | OP_LOAD_IDX8 | OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => Some(a),
             _ => None,
         }
     }
@@ -887,6 +886,10 @@ mod cpu_ref {
                 | OP_LSHR_IMM
                 | OP_AND_MASK
                 | OP_ROR_IMM
+                | OP_CLZ
+                | OP_CTZ
+                | OP_BSWAP
+                | OP_POPCNT
                 | OP_MADD
                 | OP_MSUB
                 | OP_FMADD
@@ -1292,9 +1295,8 @@ mod cpu_ref {
                 OP_JZ | OP_JNZ | OP_RET => inc(a),
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
                 | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
-                | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
-                    inc(b)
-                }
+                | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
+                | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => inc(b),
                 OP_STORE64 | OP_STORE8 => {
                     inc(a);
                     inc(b);
@@ -1575,7 +1577,7 @@ mod cpu_ref {
                     OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
                     | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
                     | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-                    | OP_AND_MASK | OP_ROR_IMM => {
+                    | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
                         let nb = resolve_copy(&copy_bits, &copy_src, b);
                         if nb != b {
                             b = nb;
@@ -2014,6 +2016,80 @@ mod cpu_ref {
                             }
                         }
                         _ => {}
+                    }
+                    pc += 1;
+                    continue;
+                }
+
+                if matches!(op, OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT) {
+                    let bu = b as usize;
+                    let au = a as usize;
+                    let b_const = bu < OPT_TRACK_REGS && is_bit(&const_bits, bu);
+                    let bv = if b_const { const_val[bu] } else { 0 };
+                    invalidate_reg(
+                        &mut const_bits,
+                        &mut copy_bits,
+                        &copy_src,
+                        &mut ub_bits,
+                        &mut zero_hi,
+                        &mut shift_kind,
+                        &mut add_bits,
+                        &mut last_mod_pc,
+                        &mut mem,
+                        a,
+                        mod_stamp,
+                    );
+                    if b_const {
+                        let bu64 = bv as u64;
+                        let rv = match op {
+                            OP_CLZ => {
+                                if c != 0 {
+                                    (bu64 as u32).leading_zeros() as i64
+                                } else {
+                                    bu64.leading_zeros() as i64
+                                }
+                            }
+                            OP_CTZ => {
+                                if c != 0 {
+                                    (bu64 as u32).trailing_zeros() as i64
+                                } else {
+                                    bu64.trailing_zeros() as i64
+                                }
+                            }
+                            OP_BSWAP => {
+                                if c != 0 {
+                                    (bu64 as u32).swap_bytes() as u64 as i64
+                                } else {
+                                    bu64.swap_bytes() as i64
+                                }
+                            }
+                            _ => {
+                                if c != 0 {
+                                    (bu64 as u32).count_ones() as i64
+                                } else {
+                                    bu64.count_ones() as i64
+                                }
+                            }
+                        };
+                        if fits_i32(rv) {
+                            scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0, 0, rv as i32);
+                            if au < OPT_TRACK_REGS {
+                                set_bit(&mut const_bits, au);
+                                const_val[au] = rv;
+                                zero_hi[au] = val_bit_width(rv);
+                            }
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    if au < OPT_TRACK_REGS {
+                        if op == OP_BSWAP {
+                            if c != 0 {
+                                zero_hi[au] = 32;
+                            }
+                        } else {
+                            zero_hi[au] = 7; // 0..=64 fits in 7 bits
+                        }
                     }
                     pc += 1;
                     continue;
@@ -3984,7 +4060,8 @@ mod cpu_ref {
                             OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8
                             | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND
                             | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64
-                            | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                            | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ
+                            | OP_BSWAP | OP_POPCNT => {
                                 if qb == a {
                                     qb = b;
                                 }
@@ -4121,7 +4198,7 @@ mod cpu_ref {
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
                 | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND
                 | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
                     set_bit(&mut used_bits, a as usize);
                     set_bit(&mut used_bits, b as usize);
                     add_w(&mut reg_weight, a as usize, w_pc);
@@ -4226,7 +4303,7 @@ mod cpu_ref {
                         OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
                         | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
                         | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM
-                        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
                             if b < 32 {
                                 in_s |= 1u32 << b;
                             }
@@ -4454,7 +4531,7 @@ mod cpu_ref {
                     OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
                     | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND
                     | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM
-                    | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
+                    | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
                         a = remap[a as usize];
                         b = remap[b as usize];
                     }
@@ -5175,5 +5252,58 @@ mod tests {
         }
         assert_eq!(vm::execute(&opt, "byte_hoist", &[5]).unwrap(), 15);
         assert_eq!(jit.call("byte_hoist", &[5]).unwrap(), 15);
+    }
+
+    #[test]
+    fn test_opt_m20_bit_intrinsics_const_fold_and_zero_hi() {
+        // 1. Constant folding of CLZ/CTZ/BSWAP/POPCNT (64b & 32b)
+        let cf = vec![
+            encode_insn(OP_LOAD_IMM, 1, 0, 0, 0x0102_0304),
+            encode_insn(OP_CLZ, 2, 1, 1, 0),    // clz32(0x01020304) = 7
+            encode_insn(OP_CTZ, 3, 1, 1, 0),    // ctz32(0x01020304) = 2
+            encode_insn(OP_POPCNT, 4, 1, 0, 0), // popcnt64(0x01020304) = 5
+            encode_insn(OP_BSWAP, 5, 1, 1, 0),  // bswap32(0x01020304) = 0x04030201
+            encode_insn(OP_ADD, 2, 2, 3, 0),
+            encode_insn(OP_ADD, 2, 2, 4, 0),
+            encode_insn(OP_ADD, 2, 2, 5, 0),
+            encode_insn(OP_RET, 2, 0, 0, 0),
+        ];
+        // 2. Redundant OP_AND_MASK(..., 32) after OP_POPCNT/OP_BSWAP(32b) elided via zero_hi!
+        let zh = vec![
+            encode_insn(OP_POPCNT, 1, 0, 0, 0),
+            encode_insn(OP_AND_MASK, 2, 1, 0, 32), // redundant!
+            encode_insn(OP_BSWAP, 3, 0, 1, 0),
+            encode_insn(OP_AND_MASK, 4, 3, 0, 32), // redundant!
+            encode_insn(OP_ADD, 5, 2, 4, 0),
+            encode_insn(OP_RET, 5, 0, 0, 0),
+        ];
+        let prog = make_prog(vec![("cf_bits", 0, 6, cf), ("zh_bits", 1, 6, zh)]);
+        let opt = optimize_cpu_reference(&prog);
+
+        let f0 = &opt.functions[0];
+        let s0 = &opt.code[f0.pc as usize..(f0.pc + f0.code_len) as usize];
+        assert!(
+            !s0.iter().any(|&w| matches!((w & 0xFF) as u8, OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT)),
+            "expected all constant bit intrinsics folded:\n{}",
+            vm::disassemble(&opt)
+        );
+        let f1 = &opt.functions[1];
+        let s1 = &opt.code[f1.pc as usize..(f1.pc + f1.code_len) as usize];
+        assert!(
+            !s1.iter().any(|&w| (w & 0xFF) as u8 == OP_AND_MASK),
+            "expected zero_hi to eliminate redundant AND_MASK 32:\n{}",
+            vm::disassemble(&opt)
+        );
+
+        let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+        let exp0 = vm::execute(&prog, "cf_bits", &[]).unwrap();
+        assert_eq!(exp0, 7 + 2 + 5 + 0x0403_0201);
+        assert_eq!(vm::execute(&opt, "cf_bits", &[]).unwrap(), exp0);
+        assert_eq!(jit.call("cf_bits", &[]).unwrap(), exp0);
+        for &v in &[0i64, -1, 0x1234_5678_9ABC_DEF0u64 as i64] {
+            let exp1 = vm::execute(&prog, "zh_bits", &[v]).unwrap();
+            assert_eq!(vm::execute(&opt, "zh_bits", &[v]).unwrap(), exp1);
+            assert_eq!(jit.call("zh_bits", &[v]).unwrap(), exp1);
+        }
     }
 }

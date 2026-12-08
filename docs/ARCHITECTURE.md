@@ -3,9 +3,22 @@
 Status: rebuild started 2026-12-08. The v1 code in `src/` (Gemini's) is frozen and will be deleted once v2
 passes the 39 programs in `examples/`. Nothing new goes into `src/`.
 
-## Goal and finish line
+## The metric
 
-A complete Rust compiler whose passes run on the Apple GPU (Metal), measured against `rustc 1.99.1`:
+**Rust in, program out, as fast as possible.** The one number that matters is wall-clock time for a fresh
+`eris build main.rs` process, from start to a runnable signed executable on disk, with `core`/`alloc`/`std`
+compiled from source on every run (a prebuilt std image may be added later as an option, but is never used for
+benchmarks). Nothing in between has to resemble rustc or a textbook pipeline: fuse stages, skip representations,
+get weird. Correctness is judged end to end against `rustc 1.99.1`.
+
+Decisions (2026-12-08):
+- Generated code only needs to be correct and roughly `rustc -O0`/`-O1` quality. Every millisecond goes to compile
+  time. v1's optimizer is frozen and will not be ported.
+- Checks that don't change the output program (borrowck, lints, most diagnostics) run off the critical path,
+  concurrently with codegen. They still fail the build, and the binary is deleted on error.
+- Startup tricks (cached shader binaries, a resident daemon) are not yet approved: benchmarks are fully cold.
+
+Finish line, measured against `rustc 1.99.1`:
 
 1. Compile the real `core`, `alloc` and `std` from the toolchain's `rust-src` (1.99.1).
 2. Compile real crates.io crates.
@@ -14,6 +27,21 @@ A complete Rust compiler whose passes run on the Apple GPU (Metal), measured aga
 
 Targets: macOS ARM64 (Mach-O) first. Keep the design open to Linux and x86-64 later: nothing target-specific
 above codegen.
+
+## Speed strategy
+
+- **Demand-driven.** Everything is lexed, matched and header-parsed, because that's cheap and needed for name
+  lookup. Bodies are parsed, typed and compiled only if reachable from `main`. Hello-world must not pay for all
+  of std.
+- **Zero-copy I/O.** Source files are mmapped and wrapped as Metal buffers without copying. The output executable
+  is an mmapped file the GPU writes directly, including the code-signature page hashes (SHA-256 per page is
+  embarrassingly parallel).
+- **Copy-and-patch codegen.** Machine-code stencils per IR operation are produced once at build time (clang and
+  our own assembler are fine at build time). At compile time the GPU does measure → scan → copy → patch. There is
+  no instruction selection or register allocation search on the critical path.
+- **Few round trips.** Stages are encoded into as few command buffers as possible. Sizes are read back only when
+  unavoidable; prefer worst-case-bounded allocation plus an overflow flag over a CPU sync.
+- **Measure every stage** in a per-run timing breakdown, so the critical path is always visible.
 
 ## Principles
 
@@ -39,6 +67,8 @@ above codegen.
    memory, not `thread` arrays. Each library must compile in under 1 s; every crate has a test that asserts it.
 9. **Small files.** Target ≤ 400 lines per file, hard limit 600. One concern per file. No `pass_v15`-style files.
 10. **Honest numbers.** Benchmarks time the whole pipeline the user would run, cold, and say what was measured.
+11. **Intermediate oracles are dev tools.** Matching `syn`/`proc-macro2` helps debugging. Internal formats are
+    designed for the fastest downstream consumption, not for resemblance to anything.
 
 ## Workspace layout
 
@@ -55,7 +85,7 @@ crates/
   eris-mir       typed MIR (CFG, places, drops, unwind) and MIR building
   eris-borrowck  NLL / Polonius over MIR
   eris-mono      monomorphization collection
-  eris-codegen   ARM64 from MIR (reuses v1's instruction encoders)
+  eris-codegen   ARM64 by copy-and-patch stencils (reuses v1's instruction encoders to build stencils)
   eris-link      Mach-O writer, codesign, libSystem dynamic linking (reuses v1's Mach-O + codesign)
   eris-driver    CLI
 ```

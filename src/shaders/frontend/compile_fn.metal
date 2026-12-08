@@ -62,7 +62,8 @@ kernel void fe_compile_functions(
         ImplHeader ih = impls[hdr.impl_id];
         if (ih.target_kind != FE_TY_UNKNOWN) {
             uint tid_id = (ih.target_kind == FE_TY_STRUCT || ih.target_kind == FE_TY_ENUM) ? ih.target_id : 0u;
-            st.self_ty = fe_ty_make(ih.target_kind, tid_id, 0u, 0u);
+            uint sfl = (ih.target_hash == FE_HASH_CHAR) ? FE_TY_FLAG_CHAR : 0u;
+            st.self_ty = fe_ty_make(ih.target_kind, tid_id, 0u, sfl);
         }
     }
     st.ret_ty = hdr.ret_ty;

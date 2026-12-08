@@ -598,6 +598,29 @@ pub(crate) fn try_parse_iter_chain(
                 cur = after_call;
                 break;
             }
+            "reduce" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 2 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::Reduce(cl));
+                cur = after_call;
+                break;
+            }
+            "partition" if want_consumer && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::Partition(tf, cl));
+                cur = after_call;
+                break;
+            }
+            "unzip" if want_consumer && parts.is_empty() => {
+                consumer = Some(IterConsumer::Unzip(tf));
+                cur = after_call;
+                break;
+            }
             "for_each" if want_consumer && tf.is_none() && parts.len() == 1 => {
                 let cl = parse_iter_closure(&parts[0])?;
                 if cl.params.len() != 1 {

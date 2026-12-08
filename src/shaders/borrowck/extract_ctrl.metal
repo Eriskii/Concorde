@@ -113,7 +113,7 @@ static void bck_extract_single_fn(
             }
             if (q < param_end && bck_is_self_val(tokens[q])) {
                 uint sv = bck_declare_var(facts, ctx, BCK_HASH_SELF);
-                if (sv < BCK_MAX_VARS) {
+                if (sv < BCK_MAX_VARS && (span.flags & BCK_FN_SELF_COPY) == 0u) {
                     facts.var_is_move_mask |= (1UL << sv);
                 }
                 q++;

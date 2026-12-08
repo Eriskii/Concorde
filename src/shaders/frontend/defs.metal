@@ -151,6 +151,8 @@ constant uint FE_HASH_TO_LOWERCASE          = 0x6ccf45e2u;
 constant uint FE_HASH_TO_UPPERCASE          = 0x8cdebfa7u;
 constant uint FE_HASH_SPLIT_ONCE            = 0x66ae4fcdu;
 constant uint FE_HASH_RSPLIT_ONCE           = 0x9654865du;
+constant uint FE_HASH_EQ_IGNORE_ASCII_CASE  = 0xb49dbadbu;
+constant uint FE_HASH_REPLACEMENT_CHARACTER = 0x226439e7u;
 
 // Runtime builtin intrinsic FNV-1a hashes (matching Track 3A & Track 3C)
 constant uint FE_HASH_BI_PRINT_I64  = 0x7cc61826u;
@@ -207,6 +209,7 @@ constant uint FE_HASH_ERIS_STR_TO_LOWER    = 0x99e97faau;
 constant uint FE_HASH_ERIS_STR_TO_UPPER    = 0xd43a6cefu;
 constant uint FE_HASH_ERIS_STR_SPLIT_ONCE  = 0xf47e6465u;
 constant uint FE_HASH_ERIS_STR_RSPLIT_ONCE = 0x242a7185u;
+constant uint FE_HASH_ERIS_STR_EQ_ICASE    = 0x07d1da63u;
 constant uint FE_HASH_UPPER_MIN     = 0x0e45f4b7u;
 constant uint FE_HASH_UPPER_MAX     = 0x1c599279u;
 constant uint FE_HASH_UPPER_BITS    = 0x4e9646b9u;

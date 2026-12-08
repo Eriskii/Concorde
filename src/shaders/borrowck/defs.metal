@@ -56,6 +56,7 @@ constant uint BCK_NO_PT          = 0xFFu;
 constant uint BCK_FN_RETURNS_REF = (1u << 0);
 constant uint BCK_FN_IS_METHOD   = (1u << 1);
 constant uint BCK_FN_SKIPPED     = (1u << 2);
+constant uint BCK_FN_SELF_COPY   = (1u << 3);
 
 // pt_ret_info flags (bits 0..7 hold returned ref var_id or BCK_NO_VAR)
 constant uint BCK_RET_VAR_MASK           = 0xFFu;
@@ -144,6 +145,13 @@ constant uint BCK_HASH_DEDUP             = 0xe91cf76fu;
 constant uint BCK_HASH_POP_FIRST         = 0xec1fe6d9u;
 constant uint BCK_HASH_POP_LAST          = 0xe97a8ee1u;
 constant uint BCK_HASH_RETAIN            = 0x88bcc57cu;
+constant uint BCK_HASH_INSERT_STR        = 0x38900360u;
+constant uint BCK_HASH_SPLIT_OFF         = 0x5794ed79u;
+constant uint BCK_HASH_APPEND            = 0x069982e1u;
+constant uint BCK_HASH_PUSH_STR          = 0x5ed1d569u;
+constant uint BCK_HASH_TRUNCATE          = 0x423c87b7u;
+constant uint BCK_HASH_RESERVE           = 0x27291b4bu;
+constant uint BCK_HASH_RESIZE            = 0xd17cb9a1u;
 constant uint BCK_HASH_PUSH_BACK         = 0xd87b08d5u;
 constant uint BCK_HASH_PUSH_FRONT        = 0x869b9bc1u;
 constant uint BCK_HASH_POP_FRONT         = 0xcd40a8e0u;
@@ -324,7 +332,10 @@ inline bool bck_is_mutating_std_method(uint h) {
         || h == BCK_HASH_PUSH_BACK || h == BCK_HASH_PUSH_FRONT
         || h == BCK_HASH_POP_FRONT || h == BCK_HASH_POP_BACK
         || h == BCK_HASH_FRONT_MUT || h == BCK_HASH_BACK_MUT
-        || h == BCK_HASH_POP_FIRST || h == BCK_HASH_POP_LAST || h == BCK_HASH_RETAIN;
+        || h == BCK_HASH_POP_FIRST || h == BCK_HASH_POP_LAST || h == BCK_HASH_RETAIN
+        || h == BCK_HASH_INSERT_STR || h == BCK_HASH_SPLIT_OFF || h == BCK_HASH_APPEND
+        || h == BCK_HASH_PUSH_STR || h == BCK_HASH_TRUNCATE
+        || h == BCK_HASH_RESERVE || h == BCK_HASH_RESIZE;
 }
 
 inline bool bck_is_borrow_macro_hash(uint h) {

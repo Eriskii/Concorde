@@ -113,6 +113,35 @@ pub(crate) fn extract_vec_inner_ty(ty: &[PreTok]) -> Option<Vec<PreTok>> {
     }
 }
 
+/// Split a parenthesized tuple `(e0, e1, ...)` (with `>= 2` elements) into its element token slices.
+pub(crate) fn split_paren_tuple(toks: &[PreTok]) -> Option<Vec<Vec<PreTok>>> {
+    if toks.len() < 5 || toks[0].kind != PreTokKind::LParen || skip_balanced_group(toks, 0) != toks.len() {
+        return None;
+    }
+    let elems: Vec<Vec<PreTok>> =
+        split_top_level_commas(&toks[1..toks.len() - 1]).into_iter().filter(|e| !e.is_empty()).collect();
+    (elems.len() >= 2).then_some(elems)
+}
+
+/// Extract `(A, B)` from a `(Vec<A>, Vec<B>)` type hint (or partial `Option`s if only one matches).
+pub(crate) fn extract_pair_vec_tys(hint: Option<&[PreTok]>) -> (Option<Vec<PreTok>>, Option<Vec<PreTok>>) {
+    if let Some(elems) = hint.and_then(split_paren_tuple) {
+        if elems.len() == 2 {
+            return (extract_vec_inner_ty(&elems[0]), extract_vec_inner_ty(&elems[1]));
+        }
+    }
+    (None, None)
+}
+
+pub(crate) fn is_known_scalar_ty(ty: &[PreTok]) -> bool {
+    ty.len() == 1
+        && ty[0].kind == PreTokKind::Ident
+        && matches!(
+            ty[0].text.as_str(),
+            "i64" | "u64" | "i32" | "u32" | "isize" | "usize" | "u8" | "f64" | "f32" | "bool" | "char"
+        )
+}
+
 pub(crate) fn ty_default_zero_str(ty: &[PreTok]) -> &'static str {
     if ty.len() == 1 && ty[0].kind == PreTokKind::Ident {
         match ty[0].text.as_str() {

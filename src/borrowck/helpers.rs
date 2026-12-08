@@ -140,6 +140,13 @@ pub(super) fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_POP_FIRST
             | BCK_HASH_POP_LAST
             | BCK_HASH_RETAIN
+            | BCK_HASH_INSERT_STR
+            | BCK_HASH_SPLIT_OFF
+            | BCK_HASH_APPEND
+            | BCK_HASH_PUSH_STR
+            | BCK_HASH_TRUNCATE
+            | BCK_HASH_RESERVE
+            | BCK_HASH_RESIZE
     )
 }
 
@@ -680,6 +687,48 @@ pub(super) fn cpu_extract_fn_span(
         pad0: 0,
         pad1: 0,
     };
+
+    if base_depth == 1 {
+        let s_u = start as usize;
+        let max_step = s_u.min(8192);
+        let mut impl_tok = None;
+        for step in 1..=max_step {
+            let idx = s_u - step;
+            if brace_depth[idx] == 0 {
+                if tokens[idx].kind == TOK_KW_IMPL {
+                    impl_tok = Some(idx);
+                    break;
+                }
+                if tokens[idx].kind == TOK_RBRACE {
+                    break;
+                }
+            }
+        }
+        if let Some(it) = impl_tok {
+            let mut ip = it + 1;
+            if ip < s_u && tokens[ip].kind == TOK_LT {
+                ip = cpu_skip_angles(tokens, ip, s_u);
+            }
+            let mut target_tok = ip;
+            for scan in ip..s_u {
+                if tokens[scan].kind == TOK_LBRACE {
+                    break;
+                }
+                if tokens[scan].kind == TOK_KW_FOR {
+                    target_tok = scan + 1;
+                    break;
+                }
+            }
+            if target_tok < s_u && tokens[target_tok].kind == TOK_IDENT {
+                let th = tokens[target_tok].data;
+                if cpu_is_primitive_copy_hash(th)
+                    || (!cpu_is_builtin_noncopy_hash(th) && !cpu_hashset_contains(nc_hashes, nc_mask, th))
+                {
+                    sp.flags |= BCK_FN_SELF_COPY;
+                }
+            }
+        }
+    }
 
     let mut p = start as usize + 1;
     if p < n && tokens[p].kind == TOK_IDENT {

@@ -517,6 +517,38 @@ fn gauntlet_29_aggregate_vec_and_slices() {
 }
 
 #[test]
+fn gauntlet_30_char_strings_and_combinators() {
+    verify_example_against_rustc("examples/char_strings_and_combinators.rs", "char_strings_and_combinators");
+}
+
+#[test]
+fn immutable_m28_string_vec_mut_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        ("str_insert_str", "fn main() { let s = String::from(\"ab\"); s.insert_str(1, \"x\"); }"),
+        ("str_split_off", "fn main() { let s = String::from(\"ab\"); let _ = s.split_off(1); }"),
+        ("str_retain", "fn main() { let s = String::from(\"ab\"); s.retain(|c| c != 'a'); }"),
+        ("vec_append_dst", "fn main() { let a = vec![1i64]; let mut b = vec![2i64]; a.append(&mut b); }"),
+        ("vec_split_off", "fn main() { let a = vec![1i64, 2]; let _ = a.split_off(1); }"),
+        (
+            "str_aliased_insert",
+            "fn main() { let mut s = String::from(\"ab\"); let r = &s; s.insert_str(1, \"x\"); println!(\"{}\", r.len()); }",
+        ),
+        (
+            "vec_aliased_append",
+            "fn main() { let mut a = vec![1i64]; let mut b = vec![2i64]; let r = &a; a.append(&mut b); println!(\"{}\", r.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m28_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/mutability error for {}", tag);
+    }
+}
+
+#[test]
 fn immutable_rotate_and_chunks_exact_mut_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

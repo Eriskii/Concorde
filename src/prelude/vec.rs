@@ -202,4 +202,47 @@ impl<T> Vec<T> {
             i += 1;
         }
     }
+    pub fn append(&mut self, other: &mut Self) {
+        let n = other.len;
+        if n <= 0 {
+            return;
+        }
+        self.reserve(n as usize);
+        let mut i: i64 = 0;
+        while i < n {
+            let v = __eris_vec_load(other, i);
+            __eris_vec_store(self, self.len, v);
+            self.len += 1;
+            i += 1;
+        }
+        other.len = 0;
+    }
+    pub fn split_off(&mut self, at: usize) -> Self {
+        let pos = at as i64;
+        if pos < 0 || pos > self.len {
+            __eris_trap(1);
+        }
+        let rem = self.len - pos;
+        let mut out = Self::with_capacity(rem as usize);
+        let mut i: i64 = 0;
+        while i < rem {
+            let v = __eris_vec_load(self, pos + i);
+            __eris_vec_store(&mut out, i, v);
+            i += 1;
+        }
+        out.len = rem;
+        self.len = pos;
+        out
+    }
+    pub fn clone(&self) -> Self {
+        let mut out = Self::with_capacity(self.len as usize);
+        let mut i: i64 = 0;
+        while i < self.len {
+            let v = __eris_vec_load(self, i);
+            __eris_vec_store(&mut out, i, v);
+            i += 1;
+        }
+        out.len = self.len;
+        out
+    }
 }

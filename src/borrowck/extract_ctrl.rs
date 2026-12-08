@@ -85,7 +85,7 @@ pub(super) fn cpu_extract_single_fn(
             }
             if q < param_end && cpu_is_self_val(tokens[q]) {
                 let sv = cpu_declare_var(facts, &mut ctx, BCK_HASH_SELF);
-                if (sv as usize) < BCK_MAX_VARS {
+                if (sv as usize) < BCK_MAX_VARS && (span.flags & BCK_FN_SELF_COPY) == 0 {
                     facts.var_is_move_mask |= 1u64 << sv;
                 }
                 q += 1;

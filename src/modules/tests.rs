@@ -860,3 +860,26 @@ fn test_m26_as_ref_vec_macro_and_tuple_for_desugar() {
     assert!(out.contains("for &__ft_"), "expected tuple-for desugaring:\n{}", out);
     assert_lexes_cleanly(&out);
 }
+
+#[test]
+fn test_m28_char_strings_and_combinators_desugar() {
+    let src = r#"
+            fn demo(xs: &[i64], ys: &[i64]) -> i64 {
+                let mut s = String::from("a1-b2");
+                s.retain(|c| c.is_alphanumeric());
+                let (sum, cnt): (i64, usize) = xs.iter().fold((0, 0), |(a, b), &x| (a + x, b + 1));
+                let r = xs.iter().copied().reduce(|a, b| a + b).unwrap_or(0);
+                let (ev, od): (Vec<i64>, Vec<i64>) = xs.iter().copied().partition(|&x| x % 2 == 0);
+                let (za, zb): (Vec<i64>, Vec<i64>) = xs.iter().copied().zip(ys.iter().copied()).unzip();
+                sum + (cnt as i64) + r + (ev.len() as i64) + (od.len() as i64) + (za.len() as i64) + (zb.len() as i64) + (s.len() as i64)
+            }
+        "#;
+    let out = preprocess_source(src).expect("preprocess M28");
+    assert!(out.contains("impl char"), "expected lazy char_ext prelude:\n{}", out);
+    assert!(out.contains("__ret_s_"), "expected String::retain char filter:\n{}", out);
+    assert!(out.contains("__it_nx_"), "expected tuple-SROA fold registers:\n{}", out);
+    assert!(out.contains("__it_has_"), "expected scalar reduce lowering:\n{}", out);
+    assert!(out.contains("__it_pt_"), "expected partition lowering:\n{}", out);
+    assert!(out.contains("__it_ua_"), "expected unzip lowering:\n{}", out);
+    assert_lexes_cleanly(&out);
+}

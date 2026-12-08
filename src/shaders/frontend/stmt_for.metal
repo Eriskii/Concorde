@@ -466,7 +466,7 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
         TypeDesc var_ty = (iter_mode == 4u || iter_mode == 5u || iter_mode == 10u)
             ? fe_ty_str()
             : ((iter_mode == 9u)
-                ? fe_ty_make(FE_TY_U32, 0u, 0u, 0u)
+                ? fe_ty_char()
                 : ((iter_mode >= 6u && iter_mode <= 8u)
                     ? fe_ty_make_slice(elem_ty, iter_mode == 8u)
                     : (by_ref ? fe_ty_make_ref(elem_ty, ref_mut) : elem_ty)));

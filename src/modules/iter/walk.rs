@@ -51,7 +51,83 @@ fn desugar_iter_expr(
     out
 }
 
-fn detect_btree_col_kind(ty_or_expr: &[PreTok]) -> Option<&'static str> {
+fn detect_col_kind(ty_or_expr: &[PreTok], is_ty: bool) -> Option<&'static str> {
+    if is_ty {
+        let mut p = 0usize;
+        while p < ty_or_expr.len()
+            && (ty_or_expr[p].is_punct("&") || ty_or_expr[p].is_ident("mut") || ty_or_expr[p].is_punct("'"))
+        {
+            if ty_or_expr[p].is_punct("'") && p + 1 < ty_or_expr.len() {
+                p += 2;
+            } else {
+                p += 1;
+            }
+        }
+        if p < ty_or_expr.len() {
+            if ty_or_expr[p].is_ident("String") {
+                return Some("String");
+            }
+            if ty_or_expr[p].is_ident("BTreeMap") {
+                return Some("BTreeMap");
+            }
+            if ty_or_expr[p].is_ident("BTreeSet") {
+                return Some("BTreeSet");
+            }
+        }
+        return None;
+    }
+    if ty_or_expr.len() >= 2 && ty_or_expr[0].is_ident("String") && ty_or_expr[1].is_punct("::") {
+        return Some("String");
+    }
+    if ty_or_expr.len() >= 4
+        && ty_or_expr[0].kind == PreTokKind::LBrace
+        && ty_or_expr.iter().take(8).any(|t| t.text.starts_with("__eris_fmt_"))
+    {
+        return Some("String");
+    }
+    // Check trailing `.to_string()`, `.to_lowercase()`, `.to_uppercase()`, `.repeat(...)`, `.replace(...)`, `.collect::<String>()`
+    let n = ty_or_expr.len();
+    if n >= 4 && ty_or_expr[n - 1].kind == PreTokKind::RParen {
+        let mut d = 0usize;
+        let mut lp = None;
+        for idx in (0..n).rev() {
+            if matches!(ty_or_expr[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                d += 1;
+            } else if Delim::from_open(ty_or_expr[idx].kind).is_some() {
+                d = d.saturating_sub(1);
+                if d == 0 {
+                    lp = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some(lp_i) = lp {
+            if lp_i >= 2 && ty_or_expr[lp_i - 2].is_punct(".") {
+                let m = ty_or_expr[lp_i - 1].text.as_str();
+                if matches!(
+                    m,
+                    "to_string"
+                        | "to_lowercase"
+                        | "to_uppercase"
+                        | "to_ascii_lowercase"
+                        | "to_ascii_uppercase"
+                        | "repeat"
+                        | "replace"
+                ) {
+                    return Some("String");
+                }
+            }
+            if lp_i >= 5
+                && ty_or_expr[lp_i - 1].is_punct(">")
+                && ty_or_expr[lp_i - 2].is_ident("String")
+                && ty_or_expr[lp_i - 3].is_punct("<")
+                && ty_or_expr[lp_i - 4].is_punct("::")
+                && ty_or_expr[lp_i - 5].is_ident("collect")
+            {
+                return Some("String");
+            }
+        }
+    }
     for t in ty_or_expr {
         if t.is_ident("BTreeMap") {
             return Some("BTreeMap");
@@ -63,8 +139,12 @@ fn detect_btree_col_kind(ty_or_expr: &[PreTok]) -> Option<&'static str> {
     None
 }
 
-/// Try to lower a statement `<recv>.retain(|pat| pred)` into zero-allocation in-place compaction.
-fn try_desugar_vec_retain(stmt: &[PreTok], uid: &mut usize) -> Option<Vec<PreTok>> {
+/// Try to lower a statement `<recv>.retain(|pat| pred)` into in-place `Vec` compaction or `String` UTF-8 char filter.
+fn try_desugar_vec_retain(
+    stmt: &[PreTok],
+    uid: &mut usize,
+    col_kinds: &HashMap<String, &'static str>,
+) -> Option<Vec<PreTok>> {
     let n = stmt.len();
     if n < 6 || stmt[n - 1].kind != PreTokKind::RParen {
         return None;
@@ -102,6 +182,27 @@ fn try_desugar_vec_retain(stmt: &[PreTok], uid: &mut usize) -> Option<Vec<PreTok
     }
     let id = *uid;
     *uid += 1;
+    let is_str_recv =
+        recv.len() == 1 && recv[0].kind == PreTokKind::Ident && col_kinds.get(&recv[0].text) == Some(&"String");
+    if is_str_recv {
+        let sv = format!("__ret_s_{}", id);
+        let cv = format!("__ret_c_{}", id);
+        let kv = format!("__ret_keep_{}", id);
+        let mut out = Vec::new();
+        out.extend(lex_pre_tokens(&format!("{{ let mut {} = String::with_capacity(", sv)).unwrap());
+        out.extend_from_slice(recv);
+        out.extend(lex_pre_tokens(&format!(".len()); for {} in ", cv)).unwrap());
+        out.extend_from_slice(recv);
+        out.extend(lex_pre_tokens(&format!(".chars() {{ let {}: bool = {{", kv)).unwrap());
+        emit_iter_val_bind(&cl.params[0], &IterVal::Var(cv.clone(), false), false, &mut out);
+        emit_closure_eval_block(&cl.body, &mut out);
+        out.extend(lex_pre_tokens(&format!("}}; if {} {{ {}.push({}); }} }} ", kv, sv, cv)).unwrap());
+        out.extend_from_slice(recv);
+        out.extend(lex_pre_tokens(".clear(); ").unwrap());
+        out.extend_from_slice(recv);
+        out.extend(lex_pre_tokens(&format!(".push_str({}.as_str()); }}", sv)).unwrap());
+        return Some(out);
+    }
     let wv = format!("__ret_w_{}", id);
     let lv = format!("__ret_len_{}", id);
     let rv = format!("__ret_r_{}", id);
@@ -472,10 +573,10 @@ pub(super) fn desugar_iter_block(
             if let Some(ep) = eq_pos {
                 let rhs = &stmt[ep + 1..];
                 let hint_ty = colon_pos.and_then(|cp| (cp + 1 < ep).then_some(&stmt[cp + 1..ep]));
-                // Track `let [mut] name [: BTreeMap/BTreeSet] = ...` for sorted `.iter()` dispatch!
+                // Track `let [mut] name [: BTreeMap/BTreeSet/String] = ...` for sorted `.iter()` / `String::retain` dispatch!
                 let name_idx = if stmt.len() > 2 && stmt[1].is_ident("mut") { 2 } else { 1 };
                 if name_idx < ep && stmt[name_idx].kind == PreTokKind::Ident {
-                    let bkind = hint_ty.and_then(detect_btree_col_kind).or_else(|| detect_btree_col_kind(rhs));
+                    let bkind = hint_ty.and_then(|t| detect_col_kind(t, true)).or_else(|| detect_col_kind(rhs, false));
                     if let Some(ck) = bkind {
                         col_kinds.insert(stmt[name_idx].text.clone(), ck);
                     } else {
@@ -513,8 +614,8 @@ pub(super) fn desugar_iter_block(
             }
         }
 
-        // Special case: `v.retain(|&x| pred);` zero-allocation in-place compaction
-        if let Some(ret_blk) = try_desugar_vec_retain(stmt, uid) {
+        // Special case: `v.retain(|&x| pred);` / `s.retain(|c| pred);`
+        if let Some(ret_blk) = try_desugar_vec_retain(stmt, uid, &col_kinds) {
             out.extend(ret_blk);
             if has_semi {
                 out.push(body[st_end].clone());
@@ -560,7 +661,7 @@ fn collect_fn_param_btree_kinds(sig: &[PreTok]) -> HashMap<String, &'static str>
         if let Some(col) = param.iter().position(|t| t.is_punct(":")) {
             let name_idx = if !param.is_empty() && param[0].is_ident("mut") { 1 } else { 0 };
             if name_idx < col && param[name_idx].kind == PreTokKind::Ident {
-                if let Some(ck) = detect_btree_col_kind(&param[col + 1..]) {
+                if let Some(ck) = detect_col_kind(&param[col + 1..], true) {
                     map.insert(param[name_idx].text.clone(), ck);
                 }
             }
@@ -586,8 +687,11 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "all"
                     | "position"
                     | "fold"
+                    | "reduce"
                     | "for_each"
                     | "collect"
+                    | "partition"
+                    | "unzip"
                     | "filter"
                     | "filter_map"
                     | "flat_map"

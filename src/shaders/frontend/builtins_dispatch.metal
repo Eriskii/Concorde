@@ -388,22 +388,24 @@ static FeVal fe_finish_builtin(
     }
     if (bi == FE_BI_STR_SPLIT_ONCE) {
         if (st.temp_top < uint(arg_base) + 2u) st.temp_top = uint(arg_base) + 2u;
-        uint hfn = ((trap_code & 1u) != 0u) ? FE_HASH_ERIS_STR_RSPLIT_ONCE : FE_HASH_ERIS_STR_SPLIT_ONCE;
+        uint hfn = (trap_code == 2u) ? FE_HASH_ERIS_STR_EQ_ICASE
+            : (((trap_code & 1u) != 0u) ? FE_HASH_ERIS_STR_RSPLIT_ONCE : FE_HASH_ERIS_STR_SPLIT_ONCE);
         uint pfid = fe_sym_lookup(st.fn_sym_hashes, st.fn_sym_ids, st.params.fn_sym_mask, hfn);
         if (pfid == 0xFFFFFFFFu) {
             fe_set_err(st, ERR_UNKNOWN_FN, tok);
             return fe_val_make(0, fe_ty_unknown(), 0xFF, 0, 0, 0);
         }
         TypeDesc rty = st.fn_headers[pfid].ret_ty;
-        uint rsz = fe_type_byte_size(rty, st.structs, st.enums);
+        bool has_sret = ((st.fn_headers[pfid].flags & FE_FN_FLAG_HAS_SRET) != 0u);
+        uint rsz = has_sret ? fe_type_byte_size(rty, st.structs, st.enums) : 0u;
         uchar r_s0 = fe_alloc_temp(st);
         uchar r_s1 = fe_alloc_temp(st);
         uchar r_p = fe_alloc_temp(st);
         uchar r_l = fe_alloc_temp(st);
         uchar r_a0 = fe_alloc_temp(st);
         uchar r_a1 = fe_alloc_temp(st);
-        uchar r_a2 = fe_alloc_temp(st);
-        fe_emit(st, encode_insn(OP_ALLOCA, uint(call_dst), 0u, 0u, int(rsz)));
+        uchar r_a2 = has_sret ? fe_alloc_temp(st) : 0;
+        if (has_sret) fe_emit(st, encode_insn(OP_ALLOCA, uint(call_dst), 0u, 0u, int(rsz)));
         fe_emit(st, encode_insn(OP_ALLOCA, uint(r_s0), 0u, 0u, 16));
         fe_emit(st, encode_insn(OP_LOAD64, uint(r_p), uint(arg_base), 0u, 0));
         fe_emit(st, encode_insn(OP_LOAD64, uint(r_l), uint(arg_base), 0u, 8));
@@ -416,9 +418,13 @@ static FeVal fe_finish_builtin(
         fe_emit(st, encode_insn(OP_STORE64, uint(r_s1), uint(r_l), 0u, 8));
         fe_emit(st, encode_insn(OP_MOV, uint(r_a0), uint(r_s0), 0u, 0));
         fe_emit(st, encode_insn(OP_MOV, uint(r_a1), uint(r_s1), 0u, 0));
-        fe_emit(st, encode_insn(OP_MOV, uint(r_a2), uint(call_dst), 0u, 0));
-        fe_emit(st, encode_insn(OP_CALL, uint(call_dst), uint(r_a0), 3u, int(pfid)));
-        return fe_val_make(call_dst, rty, 0xFF, 1, 0, 0);
+        if (has_sret) {
+            fe_emit(st, encode_insn(OP_MOV, uint(r_a2), uint(call_dst), 0u, 0));
+            fe_emit(st, encode_insn(OP_CALL, uint(call_dst), uint(r_a0), 3u, int(pfid)));
+            return fe_val_make(call_dst, rty, 0xFF, 1, 0, 0);
+        }
+        fe_emit(st, encode_insn(OP_CALL, uint(call_dst), uint(r_a0), 2u, int(pfid)));
+        return fe_val_make(call_dst, rty, 0xFF, 0, 0, 0);
     }
     if (bi == FE_BI_VEC_STRIDE) {
         TypeDesc vd = (arg0_ty.kind == FE_TY_REF) ? fe_ty_deref(arg0_ty) : arg0_ty;

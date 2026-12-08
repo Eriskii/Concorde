@@ -288,7 +288,7 @@ kernel void fe_extract_impls(
                 target_kind = FE_TY_U64; target_id = 0u;
             } else if (target_hash == FE_HASH_I32) {
                 target_kind = FE_TY_I32; target_id = 0u;
-            } else if (target_hash == FE_HASH_U32) {
+            } else if (target_hash == FE_HASH_U32 || target_hash == FE_HASH_CHAR) {
                 target_kind = FE_TY_U32; target_id = 0u;
             } else if (target_hash == FE_HASH_U8) {
                 target_kind = FE_TY_U8; target_id = 0u;
@@ -426,7 +426,8 @@ kernel void fe_extract_fns(
         flags |= FE_FN_FLAG_IS_METHOD;
         target_hash = ih.target_hash;
         if (ih.target_kind != FE_TY_UNKNOWN) {
-            self_ty = fe_ty_make(ih.target_kind, (ih.target_kind == FE_TY_STRUCT || ih.target_kind == FE_TY_ENUM) ? ih.target_id : 0u, 0u, 0u);
+            uint sfl = (ih.target_hash == FE_HASH_CHAR) ? FE_TY_FLAG_CHAR : 0u;
+            self_ty = fe_ty_make(ih.target_kind, (ih.target_kind == FE_TY_STRUCT || ih.target_kind == FE_TY_ENUM) ? ih.target_id : 0u, 0u, sfl);
         }
     } else if (fn_depth == 1u && params.num_impls > 0u) {
         // Upper-bound binary search for last impl with `start_tok < start`.
@@ -445,7 +446,8 @@ kernel void fe_extract_fns(
                 flags |= FE_FN_FLAG_IS_METHOD;
                 target_hash = ih.target_hash;
                 if (ih.target_kind != FE_TY_UNKNOWN) {
-                    self_ty = fe_ty_make(ih.target_kind, (ih.target_kind == FE_TY_STRUCT || ih.target_kind == FE_TY_ENUM) ? ih.target_id : 0u, 0u, 0u);
+                    uint sfl = (ih.target_hash == FE_HASH_CHAR) ? FE_TY_FLAG_CHAR : 0u;
+                    self_ty = fe_ty_make(ih.target_kind, (ih.target_kind == FE_TY_STRUCT || ih.target_kind == FE_TY_ENUM) ? ih.target_id : 0u, 0u, sfl);
                 }
             }
         }

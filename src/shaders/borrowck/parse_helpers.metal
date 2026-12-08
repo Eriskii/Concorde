@@ -425,6 +425,43 @@ kernel void bck_extract_fn_spans(
     sp.pad0      = 0u;
     sp.pad1      = 0u;
 
+    if (base_depth == 1u) {
+        uint max_step = (start < 8192u) ? start : 8192u;
+        uint impl_tok = BCK_INVALID_U32;
+        for (uint step = 1u; step <= max_step; step++) {
+            uint idx = start - step;
+            if (brace_depth[idx] == 0u) {
+                if (tokens[idx].kind == TOK_KW_IMPL) {
+                    impl_tok = idx;
+                    break;
+                }
+                if (tokens[idx].kind == TOK_RBRACE) {
+                    break;
+                }
+            }
+        }
+        if (impl_tok != BCK_INVALID_U32) {
+            uint ip = impl_tok + 1u;
+            if (ip < start && tokens[ip].kind == TOK_LT) {
+                ip = bck_skip_angles(tokens, ip, start);
+            }
+            uint target_tok = ip;
+            for (uint scan = ip; scan < start && tokens[scan].kind != TOK_LBRACE; scan++) {
+                if (tokens[scan].kind == TOK_KW_FOR) {
+                    target_tok = scan + 1u;
+                    break;
+                }
+            }
+            if (target_tok < start && tokens[target_tok].kind == TOK_IDENT) {
+                uint th = tokens[target_tok].data;
+                if (bck_is_primitive_copy_hash(th) ||
+                    (!bck_is_builtin_noncopy_hash(th) && !bck_hashset_contains(noncopy_hashes, params.noncopy_mask, th))) {
+                    sp.flags |= BCK_FN_SELF_COPY;
+                }
+            }
+        }
+    }
+
     uint p = start + 1u;
     if (p < num_tokens && tokens[p].kind == TOK_IDENT) {
         sp.name_tok = p;

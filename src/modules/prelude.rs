@@ -20,6 +20,7 @@ const PRELUDE_BTREEMAP: &str = include_str!("../prelude/btreemap.rs");
 const PRELUDE_BTREESET: &str = include_str!("../prelude/btreeset.rs");
 const PRELUDE_STR_CASE: &str = include_str!("../prelude/str_case.rs");
 const PRELUDE_STR_SPLIT_ONCE: &str = include_str!("../prelude/str_split_once.rs");
+const PRELUDE_CHAR_EXT: &str = include_str!("../prelude/char_ext.rs");
 const PRELUDE_FLOAT_BI: &str = include_str!("../prelude/float_bi.rs");
 const PRELUDE_FLOAT_FMT: &str = include_str!("../prelude/float_fmt.rs");
 const PRELUDE_FLOAT_PARSE: &str = include_str!("../prelude/float_parse.rs");
@@ -399,6 +400,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     let mut need_opt_str = false;
     let mut need_str_case = false;
     let mut need_str_split_once = false;
+    let mut need_char_ext = false;
     let mut has_opt_usize_alias = false;
     let mut has_opt_str_alias = false;
     let mut need_res_usize_usize = false;
@@ -438,6 +440,14 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                 has_res_parse_alias.insert(suf);
             }
         }
+        if idx > 0
+            && out[idx - 1].is_punct("::")
+            && idx >= 2
+            && out[idx - 2].is_ident("char")
+            && matches!(t.text.as_str(), "from_u32" | "from_digit")
+        {
+            need_char_ext = true;
+        }
         if idx > 0 && out[idx - 1].is_punct(".") && idx + 1 < out.len() && out[idx + 1].kind == PreTokKind::LParen {
             if matches!(t.text.as_str(), "find" | "rfind") {
                 need_opt_usize = true;
@@ -448,6 +458,26 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                 need_opt_str = true;
             } else if t.text == "binary_search" {
                 need_res_usize_usize = true;
+            } else if matches!(
+                t.text.as_str(),
+                "is_alphabetic"
+                    | "is_numeric"
+                    | "is_alphanumeric"
+                    | "is_lowercase"
+                    | "is_uppercase"
+                    | "is_whitespace"
+                    | "is_ascii_control"
+                    | "is_ascii_graphic"
+                    | "is_ascii_punctuation"
+                    | "len_utf8"
+                    | "to_digit"
+                    | "is_digit"
+            ) {
+                need_char_ext = true;
+            } else if t.text == "eq_ignore_ascii_case" {
+                need_char_ext = true;
+                need_str_case = true;
+                referenced.insert("String");
             } else if matches!(
                 t.text.as_str(),
                 "to_string"
@@ -518,6 +548,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
         || need_opt_usize
         || need_opt_str
         || need_str_split_once
+        || need_char_ext
     {
         referenced.insert("Option");
     }
@@ -550,6 +581,10 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     }
     if need_str_split_once && !user_defined.contains("Option") {
         prelude.push_str(PRELUDE_STR_SPLIT_ONCE.trim());
+        prelude.push_str("\n\n");
+    }
+    if need_char_ext && !user_defined.contains("Option") {
+        prelude.push_str(PRELUDE_CHAR_EXT.trim());
         prelude.push_str("\n\n");
     }
     if need_float_fmt || need_float_parse {

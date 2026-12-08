@@ -193,7 +193,8 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
              (member_hash == FE_HASH_FIND || member_hash == FE_HASH_RFIND ||
               member_hash == FE_HASH_STRIP_PREFIX || member_hash == FE_HASH_STRIP_SUFFIX ||
               member_hash == FE_HASH_REPEAT || member_hash == FE_HASH_REPLACE ||
-              member_hash == FE_HASH_SPLIT_ONCE || member_hash == FE_HASH_RSPLIT_ONCE))) {
+              member_hash == FE_HASH_SPLIT_ONCE || member_hash == FE_HASH_RSPLIT_ONCE ||
+              member_hash == FE_HASH_EQ_IGNORE_ASCII_CASE))) {
             bool is_u8 = (deref_obj.kind == FE_TY_STR || fe_is_string_struct(st, obj.ty) ||
                           ((deref_obj.kind == FE_TY_SLICE || deref_obj.kind == FE_TY_ARRAY) &&
                            fe_ty_elem(deref_obj).kind == FE_TY_U8) ||
@@ -207,7 +208,8 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
             else if (member_hash == FE_HASH_STRIP_SUFFIX) bi = FE_BI_STR_STRIP_SUF;
             else if (member_hash == FE_HASH_REPEAT)       bi = FE_BI_STR_REPEAT;
             else if (member_hash == FE_HASH_REPLACE)      bi = FE_BI_STR_REPLACE;
-            else if (member_hash == FE_HASH_SPLIT_ONCE || member_hash == FE_HASH_RSPLIT_ONCE) bi = FE_BI_STR_SPLIT_ONCE;
+            else if (member_hash == FE_HASH_SPLIT_ONCE || member_hash == FE_HASH_RSPLIT_ONCE ||
+                     member_hash == FE_HASH_EQ_IGNORE_ASCII_CASE) bi = FE_BI_STR_SPLIT_ONCE;
             ex.val_top--;
             uchar call_dst = fe_alloc_temp(st);
             uchar arg_base = uchar(st.temp_top);
@@ -235,7 +237,7 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
             item.d = uchar(uint(arg_base) + 1u);
             item.aux = bi;
             item.aux2 = (bi == FE_BI_STR_SPLIT_ONCE)
-                ? ((member_hash == FE_HASH_RSPLIT_ONCE) ? 1u : 0u)
+                ? ((member_hash == FE_HASH_EQ_IGNORE_ASCII_CASE) ? 2u : ((member_hash == FE_HASH_RSPLIT_ONCE) ? 1u : 0u))
                 : (is_u8 ? 1u : 0u);
             item.ty = deref_obj;
             ex.op_stack[ex.op_top++] = item;
@@ -543,6 +545,7 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
         uint type_hash = 0u;
         if (deref_obj.kind == FE_TY_STRUCT) type_hash = st.structs[deref_obj.id].name_hash;
         else if (deref_obj.kind == FE_TY_ENUM) type_hash = st.enums[deref_obj.id].name_hash;
+        else if (fe_ty_is_char(deref_obj)) type_hash = FE_HASH_CHAR;
         else if (deref_obj.kind == FE_TY_I64) type_hash = FE_HASH_I64;
         else if (deref_obj.kind == FE_TY_U64) type_hash = FE_HASH_U64;
         else if (deref_obj.kind == FE_TY_I32) type_hash = FE_HASH_I32;
@@ -588,6 +591,9 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
             // Primitive receiver passed to `&self`: spill to 8B stack slot!
             fe_emit(st, encode_insn(OP_ALLOCA, uint(arg_base), 0u, 0u, 8));
             fe_emit(st, encode_insn(OP_STORE64, uint(arg_base), uint(obj.reg), 0u, 0));
+        } else if (self_param_ty.kind != FE_TY_REF && obj.ty.kind == FE_TY_REF && !fe_ty_is_aggregate(deref_obj)) {
+            // Primitive `&T` receiver passed to `self` by value: auto-deref load!
+            fe_emit(st, encode_insn((deref_obj.kind == FE_TY_U8) ? OP_LOAD8 : OP_LOAD64, uint(arg_base), uint(obj.reg), 0u, 0));
         } else if (obj.reg != arg_base) {
             fe_emit(st, encode_insn(OP_MOV, uint(arg_base), uint(obj.reg), 0u, 0));
         }

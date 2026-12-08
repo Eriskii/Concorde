@@ -290,6 +290,13 @@ pub(crate) fn infer_expr_ty(
                             Some(t)
                         }
                         "f64" | "f32" => Some(vec![PreTok::ident("f64")]),
+                        "char" => {
+                            if matches!(assoc, "from_u32" | "from_digit") {
+                                lex_pre_tokens("Option<char>").ok()
+                            } else {
+                                Some(vec![PreTok::ident("char")])
+                            }
+                        }
                         "i64" | "u64" | "i32" | "u32" | "u8" | "isize" | "usize" => {
                             if assoc == "BITS" {
                                 Some(vec![PreTok::ident("u32")])
@@ -400,7 +407,7 @@ pub(crate) fn infer_expr_ty(
             if after_tf < n && expr[after_tf].kind == PreTokKind::LParen {
                 let end = skip_balanced_group(expr, after_tf);
                 cur_ty = match mname {
-                    "len" | "capacity" => Some(vec![PreTok::ident("usize")]),
+                    "len" | "capacity" | "len_utf8" => Some(vec![PreTok::ident("usize")]),
                     "is_empty"
                     | "is_some"
                     | "is_none"
@@ -417,7 +424,19 @@ pub(crate) fn infer_expr_ty(
                     | "is_ascii_whitespace"
                     | "is_ascii_hexdigit"
                     | "is_ascii_lowercase"
-                    | "is_ascii_uppercase" => Some(vec![PreTok::ident("bool")]),
+                    | "is_ascii_uppercase"
+                    | "is_ascii_control"
+                    | "is_ascii_graphic"
+                    | "is_ascii_punctuation"
+                    | "is_alphabetic"
+                    | "is_alphanumeric"
+                    | "is_numeric"
+                    | "is_whitespace"
+                    | "is_lowercase"
+                    | "is_uppercase"
+                    | "is_digit"
+                    | "eq_ignore_ascii_case" => Some(vec![PreTok::ident("bool")]),
+                    "to_digit" => lex_pre_tokens("Option<u32>").ok(),
                     "to_string" | "repeat" | "replace" => Some(vec![PreTok::ident("String")]),
                     "as_str" | "trim" | "trim_start" | "trim_end" => lex_pre_tokens("&str").ok(),
                     "as_bytes" => lex_pre_tokens("&[u8]").ok(),
@@ -527,7 +546,11 @@ pub(crate) fn infer_expr_ty(
                     }),
                     "remove" => cur_ty.and_then(|t| {
                         let (_, _, inner) = strip_ref_ty(&t);
-                        if let Some(args) =
+                        if inner.len() == 1 && inner[0].is_ident("String") {
+                            Some(vec![PreTok::ident("char")])
+                        } else if let Some(args) = extract_generic_args(inner, "Vec") {
+                            Some(args[0].clone())
+                        } else if let Some(args) =
                             extract_generic_args(inner, "HashMap").or_else(|| extract_generic_args(inner, "BTreeMap"))
                             && args.len() == 2
                         {
@@ -539,9 +562,16 @@ pub(crate) fn infer_expr_ty(
                             Some(vec![PreTok::ident("bool")])
                         }
                     }),
-                    "to_lowercase" | "to_uppercase" | "to_ascii_lowercase" | "to_ascii_uppercase" => {
-                        Some(vec![PreTok::ident("String")])
-                    }
+                    "split_off" | "clone" => cur_ty.map(|t| strip_ref_ty(&t).2.to_vec()),
+                    "to_lowercase" | "to_uppercase" => Some(vec![PreTok::ident("String")]),
+                    "to_ascii_lowercase" | "to_ascii_uppercase" => match cur_ty.as_deref().map(strip_ref_ty) {
+                        Some((_, _, inner))
+                            if inner.len() == 1 && (inner[0].is_ident("char") || inner[0].is_ident("u8")) =>
+                        {
+                            Some(inner.to_vec())
+                        }
+                        _ => Some(vec![PreTok::ident("String")]),
+                    },
                     "split_once" | "rsplit_once" => lex_pre_tokens("Option<(&str, &str)>").ok(),
                     "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "mul_add" | "min" | "max" | "clamp" => {
                         cur_ty

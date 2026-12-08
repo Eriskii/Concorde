@@ -107,10 +107,14 @@ pub(crate) fn try_parse_comb_chain(
         PreTokKind::LParen | PreTokKind::LBracket => {
             p = skip_balanced_group(tokens, p);
         }
-        PreTokKind::String => {
+        PreTokKind::String | PreTokKind::Char => {
             p += 1;
         }
-        PreTokKind::Ident if !is_rust_keyword_or_prim(&tokens[p].text) || tokens[p].is_ident("self") => {
+        PreTokKind::Ident
+            if !is_rust_keyword_or_prim(&tokens[p].text)
+                || tokens[p].is_ident("self")
+                || (tokens[p].is_ident("char") && p + 1 < n && tokens[p + 1].is_punct("::")) =>
+        {
             p += 1;
             while p + 1 < n && tokens[p].is_punct("::") {
                 if tokens[p + 1].is_punct("<") {

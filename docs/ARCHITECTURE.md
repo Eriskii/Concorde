@@ -168,7 +168,11 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 
 ## CPU exceptions
 
-None yet. Add an entry here (stage, reason, plan to remove) before landing any CPU pass over program data.
+1. **The device-boot window** (approved 2026-12-08). Metal device creation takes ~25-30 ms per process, and the GPU
+   can do nothing before it. During that window all CPU cores work on the early stages (read, lex, header-parse,
+   and whatever else fits), writing into page-aligned memory that is wrapped as Metal buffers without a copy once
+   the device exists. Everything after the GPU is ready runs on the GPU. CPU versions of a stage must produce
+   output byte-identical to the GPU version, enforced by tests. Whatever finishes fastest wins.
 
 ## Working rules for agents
 

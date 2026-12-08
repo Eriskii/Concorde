@@ -481,11 +481,13 @@ fn emit_enum_clone_impl(ename: &str, body: &[PreTok], uid: &mut usize, out: &mut
 /// `struct` or `enum`, prior to attribute stripping.
 pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
     let n = tokens.len();
+    let any_debug_fmt = tokens.iter().any(|t| t.kind == PreTokKind::String && t.text.contains('?'));
     let mut out = Vec::with_capacity(n + 128);
     let mut pending_default = false;
     let mut pending_clone = false;
     let mut pending_partial_ord = false;
     let mut pending_ord = false;
+    let mut pending_debug = false;
     let mut uid = 0usize;
     let mut i = 0usize;
 
@@ -504,6 +506,9 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                     PreTokKind::Ident if in_derive && tokens[j].text == "Clone" => pending_clone = true,
                     PreTokKind::Ident if in_derive && tokens[j].text == "PartialOrd" => pending_partial_ord = true,
                     PreTokKind::Ident if in_derive && tokens[j].text == "Ord" => pending_ord = true,
+                    PreTokKind::Ident if in_derive && tokens[j].text == "Debug" && any_debug_fmt => {
+                        pending_debug = true;
+                    }
                     _ => {}
                 }
                 j += 1;
@@ -531,7 +536,7 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
             }
             continue;
         }
-        if (pending_default || pending_clone || pending_partial_ord || pending_ord)
+        if (pending_default || pending_clone || pending_partial_ord || pending_ord || pending_debug)
             && tokens[i].is_ident("struct")
             && i + 2 < n
             && tokens[i + 1].kind == PreTokKind::Ident
@@ -540,10 +545,12 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
             let do_cl = pending_clone;
             let do_pord = pending_partial_ord;
             let do_ord = pending_ord;
+            let do_dbg = pending_debug;
             pending_default = false;
             pending_clone = false;
             pending_partial_ord = false;
             pending_ord = false;
+            pending_debug = false;
             let sname = tokens[i + 1].text.clone();
             if tokens[i + 2].is_punct("<") {
                 out.push(tokens[i].clone());
@@ -620,6 +627,9 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                     if do_pord || do_ord {
                         super::derive_ord::emit_struct_ord_impl(&sname, &fields, do_pord, do_ord, &mut out);
                     }
+                    if do_dbg {
+                        super::derive_debug::emit_named_struct_debug_impl(&sname, &fields, &mut out);
+                    }
                 }
                 i = j;
                 continue;
@@ -689,6 +699,9 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                 if do_pord || do_ord {
                     super::derive_ord::emit_tuple_struct_ord_impl(&sname, &elems_ty, do_pord, do_ord, &mut out);
                 }
+                if do_dbg {
+                    super::derive_debug::emit_tuple_struct_debug_impl(&sname, &elems_ty, &mut out);
+                }
                 i = j;
                 continue;
             } else if tokens[i + 2].is_punct(";") {
@@ -707,11 +720,14 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                 if do_pord || do_ord {
                     super::derive_ord::emit_unit_struct_ord_impl(&sname, do_pord, do_ord, &mut out);
                 }
+                if do_dbg {
+                    super::derive_debug::emit_unit_struct_debug_impl(&sname, &mut out);
+                }
                 i += 3;
                 continue;
             }
         }
-        if (pending_clone || pending_partial_ord || pending_ord)
+        if (pending_clone || pending_partial_ord || pending_ord || pending_debug)
             && tokens[i].is_ident("enum")
             && i + 2 < n
             && tokens[i + 1].kind == PreTokKind::Ident
@@ -719,10 +735,12 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
             let do_cl = pending_clone;
             let do_pord = pending_partial_ord;
             let do_ord = pending_ord;
+            let do_dbg = pending_debug;
             pending_default = false;
             pending_clone = false;
             pending_partial_ord = false;
             pending_ord = false;
+            pending_debug = false;
             let ename = tokens[i + 1].text.clone();
             if tokens[i + 2].kind == PreTokKind::LBrace {
                 let mut j = i + 3;
@@ -742,6 +760,9 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                 }
                 if do_pord || do_ord {
                     super::derive_ord::emit_enum_ord_impl(&ename, body, do_pord, do_ord, &mut out);
+                }
+                if do_dbg {
+                    super::derive_debug::emit_enum_debug_impl(&ename, body, &mut out);
                 }
                 i = j;
                 continue;
@@ -764,6 +785,7 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
             pending_clone = false;
             pending_partial_ord = false;
             pending_ord = false;
+            pending_debug = false;
         }
         out.push(tokens[i].clone());
         i += 1;

@@ -193,7 +193,7 @@ pub(crate) fn infer_expr_ty(
             };
             (Some(vec![PreTok::ident(ty_name)]), 1)
         }
-        PreTokKind::LParen => {
+        PreTokKind::LParen | PreTokKind::LBracket => {
             let end = skip_balanced_group(expr, 0);
             (infer_expr_ty(&expr[..end], vars, fn_sigs), end)
         }
@@ -413,19 +413,26 @@ pub(crate) fn infer_expr_ty(
                 } else if after_tf < n && expr[after_tf].kind == PreTokKind::LParen {
                     // Generic free function call `foo::<T>(args)`
                     let end = skip_balanced_group(expr, after_tf);
-                    let rty = fn_sigs.get(id).and_then(|sig| {
-                        let rt = sig.ret_ty.as_ref()?;
-                        if let Some(targs) = tf {
-                            let parts = split_top_level_commas(&targs);
-                            let mut map = HashMap::new();
-                            for (tp, ta) in sig.type_params.iter().zip(parts.into_iter()) {
-                                map.insert(tp.clone(), ta);
+                    let rty = fn_sigs
+                        .get(id)
+                        .and_then(|sig| {
+                            let rt = sig.ret_ty.as_ref()?;
+                            if let Some(targs) = tf {
+                                let parts = split_top_level_commas(&targs);
+                                let mut map = HashMap::new();
+                                for (tp, ta) in sig.type_params.iter().zip(parts.into_iter()) {
+                                    map.insert(tp.clone(), ta);
+                                }
+                                Some(subst_type_params(rt, &map))
+                            } else {
+                                Some(rt.clone())
                             }
-                            Some(subst_type_params(rt, &map))
-                        } else {
-                            Some(rt.clone())
-                        }
-                    });
+                        })
+                        .or_else(|| {
+                            (!matches!(id, "Some" | "Ok" | "Err")
+                                && id.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                            .then(|| vec![PreTok::ident(id)])
+                        });
                     (rty, end)
                 } else {
                     (None, 1)
@@ -438,27 +445,34 @@ pub(crate) fn infer_expr_ty(
                         args.first().and_then(|a| infer_expr_ty(a, vars, fn_sigs)).map(|t| peel_ref_layers_ty(&t, 1));
                     (rty, end)
                 } else {
-                    let rty = fn_sigs.get(id).and_then(|sig| {
-                        let rt = sig.ret_ty.as_ref()?;
-                        if sig.type_params.is_empty() {
-                            Some(rt.clone())
-                        } else {
-                            let inner = &expr[2..end - 1];
-                            let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
-                            let tp_set: HashSet<&str> = sig.type_params.iter().map(|s| s.as_str()).collect();
-                            let mut bindings = HashMap::new();
-                            for (pt, a) in sig.param_tys.iter().zip(args.iter()) {
-                                if let Some(at) = infer_expr_ty(a, vars, fn_sigs) {
-                                    unify_type_pattern(pt, &at, &tp_set, &mut bindings);
+                    let rty = fn_sigs
+                        .get(id)
+                        .and_then(|sig| {
+                            let rt = sig.ret_ty.as_ref()?;
+                            if sig.type_params.is_empty() {
+                                Some(rt.clone())
+                            } else {
+                                let inner = &expr[2..end - 1];
+                                let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+                                let tp_set: HashSet<&str> = sig.type_params.iter().map(|s| s.as_str()).collect();
+                                let mut bindings = HashMap::new();
+                                for (pt, a) in sig.param_tys.iter().zip(args.iter()) {
+                                    if let Some(at) = infer_expr_ty(a, vars, fn_sigs) {
+                                        unify_type_pattern(pt, &at, &tp_set, &mut bindings);
+                                    }
+                                }
+                                if sig.type_params.iter().all(|tp| bindings.contains_key(tp)) {
+                                    Some(subst_type_params(rt, &bindings))
+                                } else {
+                                    None
                                 }
                             }
-                            if sig.type_params.iter().all(|tp| bindings.contains_key(tp)) {
-                                Some(subst_type_params(rt, &bindings))
-                            } else {
-                                None
-                            }
-                        }
-                    });
+                        })
+                        .or_else(|| {
+                            (!matches!(id, "Some" | "Ok" | "Err")
+                                && id.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                            .then(|| vec![PreTok::ident(id)])
+                        });
                     (rty, end)
                 }
             } else if n > 1
@@ -857,6 +871,17 @@ pub(crate) fn infer_expr_ty(
                     },
                     "split_once" | "rsplit_once" => lex_pre_tokens("Option<(&str, &str)>").ok(),
                     "trim_matches" | "trim_start_matches" | "trim_end_matches" => lex_pre_tokens("&str").ok(),
+                    "map" => cur_ty.and_then(|t| {
+                        super::array_ext::infer_array_map_ty(&t, &expr[after_tf + 1..end - 1], vars, fn_sigs)
+                    }),
+                    "chunks_exact" | "rchunks_exact" => cur_ty,
+                    "remainder" => cur_ty.and_then(|t| {
+                        let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;
+                        let mut out = lex_pre_tokens("&[").ok()?;
+                        out.extend(el);
+                        out.push(PreTok::synth(PreTokKind::RBracket, "]"));
+                        Some(out)
+                    }),
                     "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "mul_add" | "min" | "max" | "clamp" => {
                         cur_ty
                     }

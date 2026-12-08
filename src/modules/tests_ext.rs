@@ -229,3 +229,48 @@ fn test_m42_derive_ord_transcendental_math_inspect_slice_and_iter_desugar() {
     assert!(!out.contains(".into_values("), "into_values must be desugared:\n{}", out);
     assert!(!out.contains("__eris_iter_repeat_n"), "repeat_n must be desugared:\n{}", out);
 }
+
+#[test]
+fn test_m44_fmt_specs_derive_debug_extend_and_slice_methods_desugar() {
+    let src = r#"
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+        #[derive(Debug)]
+        struct Pt { x: i64, y: i64 }
+        #[derive(Debug)]
+        enum Ev { Ping, Data(i64) }
+        fn demo(mut v: Vec<i64>, mut s: String, mut dq: VecDeque<i64>, mut hs: HashSet<i64>, mut bs: BTreeSet<i64>, mut hm: HashMap<i64, i64>, mut bm: BTreeMap<i64, i64>) -> i64 {
+            let p = Pt { x: 1, y: 2 };
+            let e = Ev::Data(9);
+            let _f = format!("{:.2} {:#06x} {:>8} {:?}", 3.14159f64, 255u64, "hi", p);
+            println!("{:?}", e);
+            v.extend(0i64..4);
+            s.extend(['a', 'b']);
+            s.extend("c,d".split(","));
+            dq.extend([1i64, 2]);
+            hs.extend([3i64, 4]);
+            bs.extend([5i64, 6]);
+            hm.extend([(1i64, 10i64)]);
+            bm.extend([(2i64, 20i64)]);
+            let mut a = [1i64, 2, 3, 4];
+            let b = a.map(|x| x * 2);
+            let mut c = [0i64; 4];
+            c.fill_with(|| 7i64);
+            a.swap_with_slice(&mut c);
+            v.extend_from_within(0..2);
+            let rem1 = b.chunks_exact(3).remainder();
+            let rem2 = b.rchunks_exact(3).remainder();
+            (rem1.len() + rem2.len() + v.len() + s.len()) as i64
+        }
+    "#;
+    let out = preprocess_source(src).expect("M44 desugar must succeed");
+    assert!(out.contains("fn __eris_fmt_debug"), "expected synthesized Debug impl:\n{}", out);
+    assert!(out.contains("__eris_fmt_spec_f64_fixed("), "expected f64 fixed-prec helper:\n{}", out);
+    assert!(out.contains("__eris_fmt_spec_radix("), "expected radix helper:\n{}", out);
+    assert!(!out.contains("__eris_fmt_spec("), "fmt_spec placeholder must be lowered:\n{}", out);
+    assert!(!out.contains("__eris_print_spec("), "print_spec placeholder must be lowered:\n{}", out);
+    assert!(!out.contains(".extend("), "extend must be desugared:\n{}", out);
+    assert!(!out.contains(".fill_with("), "fill_with must be desugared:\n{}", out);
+    assert!(!out.contains(".swap_with_slice("), "swap_with_slice must be desugared:\n{}", out);
+    assert!(!out.contains(".extend_from_within("), "extend_from_within must be desugared:\n{}", out);
+    assert!(!out.contains(".remainder("), "remainder must be desugared:\n{}", out);
+}

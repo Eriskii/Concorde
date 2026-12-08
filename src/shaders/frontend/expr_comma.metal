@@ -102,6 +102,8 @@ static bool fe_parse_expr_semi_comma(thread FeState& st, thread FeExprCtx& ex, u
             return false;
         }
         elem_ty = arr.ty;
+    } else if (fe_ty_is_char(elem_ty)) {
+        elem_ty = fe_ty_char();
     } else if (fe_ty_is_untyped_int(elem_ty) && elem_ty.kind != FE_TY_U8) {
         elem_ty = fe_ty_i64();
     } else if (elem_ty.kind == FE_TY_U8) {
@@ -416,7 +418,7 @@ static bool fe_parse_expr_semi_comma(thread FeState& st, thread FeExprCtx& ex, u
         FeVal ev = ex.val_stack[--ex.val_top];
         uint idx = uint(ex.op_stack[top_idx].c);
         if (idx == 0u && ex.op_stack[top_idx].ty.kind == FE_TY_UNKNOWN) {
-            TypeDesc ety = (ev.ty.kind == FE_TY_U8) ? fe_ty_u8() : (fe_ty_is_untyped_int(ev.ty) ? fe_ty_i64() : ev.ty);
+            TypeDesc ety = fe_ty_is_char(ev.ty) ? fe_ty_char() : ((ev.ty.kind == FE_TY_U8) ? fe_ty_u8() : (fe_ty_is_untyped_int(ev.ty) ? fe_ty_i64() : ev.ty));
             ex.op_stack[top_idx].ty = ety;
             uint tot = fe_type_byte_size(fe_ty_make_array(ety, ex.op_stack[top_idx].aux), st.structs, st.enums);
             fe_patch_imm(st, ex.op_stack[top_idx].aux2, int(tot));

@@ -26,6 +26,7 @@ const PRELUDE_FLOAT_BI: &str = include_str!("../prelude/float_bi.rs");
 const PRELUDE_FLOAT_FMT: &str = include_str!("../prelude/float_fmt.rs");
 const PRELUDE_FLOAT_PARSE: &str = include_str!("../prelude/float_parse.rs");
 const PRELUDE_FLOAT_MATH: &str = include_str!("../prelude/float_math.rs");
+const PRELUDE_FMT_EXT: &str = include_str!("../prelude/fmt_ext.rs");
 
 pub fn inject_prelude(src: &str) -> String {
     let Ok(tokens) = lex_pre_tokens(src) else {
@@ -493,6 +494,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     let mut need_str_split_once = false;
     let mut need_char_ext = false;
     let mut need_float_math = false;
+    let mut need_fmt_ext = false;
     let mut has_opt_usize_alias = false;
     let mut has_opt_str_alias = false;
     let mut need_res_usize_usize = false;
@@ -521,6 +523,10 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
         } else if t.text.starts_with("__eris_f64_") {
             need_float_math = true;
             has_f64_code = true;
+        } else if t.text.starts_with("__eris_fmt_spec_") {
+            need_fmt_ext = true;
+            has_f64_code = true;
+            has_fmt_print = true;
         } else if t.text == "__eris_write_i64" || t.text == "__eris_fmt_push" {
             has_fmt_print = true;
         }
@@ -715,6 +721,10 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     }
     if need_float_math {
         prelude.push_str(PRELUDE_FLOAT_MATH.trim());
+        prelude.push_str("\n\n");
+    }
+    if need_fmt_ext && !user_defined.contains("String") {
+        prelude.push_str(PRELUDE_FMT_EXT.trim());
         prelude.push_str("\n\n");
     }
     let need_res_order: Vec<&'static str> = ["i64", "i32", "isize", "u64", "u32", "usize", "u8", "f64"]

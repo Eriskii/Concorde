@@ -811,3 +811,38 @@ fn immutable_m42_mut_and_move_errors() {
         assert!(res.is_err(), "expected borrowck/immutability/move error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_38_fmt_debug_extend_slices() {
+    verify_example_against_rustc("examples/fmt_debug_extend_slices.rs", "fmt_debug_extend_slices");
+}
+
+#[test]
+fn immutable_m44_mut_and_move_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        ("vec_extend_immut", "fn main() { let v: Vec<i64> = vec![1, 2]; v.extend(3..5); }"),
+        ("str_extend_immut", "fn main() { let s = String::from(\"a\"); s.extend(['b']); }"),
+        ("fill_with_immut", "fn main() { let a = [1i64, 2, 3]; a.fill_with(|| 0); }"),
+        (
+            "swap_with_slice_recv_immut",
+            "fn main() { let a = [1i64, 2]; let mut b = [3i64, 4]; a.swap_with_slice(&mut b); }",
+        ),
+        (
+            "swap_with_slice_arg_immut",
+            "fn main() { let mut a = [1i64, 2]; let b = [3i64, 4]; a.swap_with_slice(&mut b); }",
+        ),
+        ("extend_from_within_immut", "fn main() { let v: Vec<i64> = vec![1, 2, 3]; v.extend_from_within(0..2); }"),
+        (
+            "extend_from_within_aliased",
+            "fn main() { let mut v: Vec<i64> = vec![1, 2, 3]; let r = &v; v.extend_from_within(0..2); println!(\"{}\", r.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m44_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
+    }
+}

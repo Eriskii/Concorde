@@ -3,9 +3,12 @@
 
 use std::collections::HashMap;
 
-use super::lower::{PreparedDriver, PreparedLoopKind, pat_as_str_toks};
-use super::lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, emit_iter_val_bind};
-use super::parse::{parse_iter_closure, parse_opt_turbofish};
+use super::lower::{PreparedDriver, PreparedLoopKind, emit_prepared_driver_loops, pat_as_str_toks, prepare_driver};
+use super::lower_helpers::{
+    chain_needs_nested_break_label, emit_closure_eval_block, emit_iter_adapters, emit_iter_pat_bind,
+    emit_iter_val_bind, is_simple_lvalue_toks,
+};
+use super::parse::{parse_iter_closure, parse_opt_turbofish, try_parse_iter_chain};
 use super::walk::{desugar_iter_block, desugar_iter_expr};
 use super::{IterBaseKind, IterClosure, IterVal, SimpleIterSrc};
 use crate::modules::pretok::{Delim, PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
@@ -574,6 +577,179 @@ pub(super) fn desugar_vecdeque_retain(recv: &[PreTok], cl: &IterClosure, id: usi
     out.extend_from_slice(recv);
     out.extend(lex_pre_tokens(&format!(".__eris_set_len({}); }}", w_v)).unwrap());
     out
+}
+
+/// Lower `<recv>.extend(<iter_arg>)` for `Vec`, `String`, `VecDeque`, `HashSet`, `BTreeSet`,
+/// `HashMap`, and `BTreeMap` into zero-overhead native loops + type-aware push/insert helpers.
+pub(super) fn try_desugar_col_extend(
+    stmt: &[PreTok],
+    uid: &mut usize,
+    col_kinds: &HashMap<String, &'static str>,
+) -> Option<Vec<PreTok>> {
+    let n = stmt.len();
+    if n < 6 || stmt[n - 1].kind != PreTokKind::RParen {
+        return None;
+    }
+    let mut d = 0usize;
+    let mut lp = None;
+    for idx in (0..n).rev() {
+        if matches!(stmt[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d += 1;
+        } else if Delim::from_open(stmt[idx].kind).is_some() {
+            d = d.saturating_sub(1);
+            if d == 0 {
+                lp = Some(idx);
+                break;
+            }
+        }
+    }
+    let lp = lp?;
+    if lp < 2 || !stmt[lp - 2].is_punct(".") || !stmt[lp - 1].is_ident("extend") {
+        return None;
+    }
+    let recv = &stmt[..lp - 2];
+    if !is_simple_lvalue_toks(recv) {
+        return None;
+    }
+    let parts = split_iter_call_args(&stmt[lp + 1..n - 1]);
+    if parts.len() != 1 || parts[0].is_empty() {
+        return None;
+    }
+    let raw_arg = &parts[0];
+    let iter_arg: Vec<PreTok> = if raw_arg.len() == 1
+        && raw_arg[0].kind == PreTokKind::Ident
+        && matches!(
+            col_kinds.get(&raw_arg[0].text).copied(),
+            Some("HashMap" | "BTreeMap" | "HashSet" | "BTreeSet" | "VecDeque")
+        ) {
+        let mut t = vec![raw_arg[0].clone()];
+        t.extend(lex_pre_tokens(".iter()").unwrap());
+        t
+    } else if raw_arg.len() == 2
+        && raw_arg[0].is_punct("&")
+        && raw_arg[1].kind == PreTokKind::Ident
+        && matches!(
+            col_kinds.get(&raw_arg[1].text).copied(),
+            Some("HashMap" | "BTreeMap" | "HashSet" | "BTreeSet" | "VecDeque")
+        )
+    {
+        let mut t = vec![raw_arg[1].clone()];
+        t.extend(lex_pre_tokens(".iter()").unwrap());
+        t
+    } else {
+        raw_arg.clone()
+    };
+
+    let ck =
+        if recv.len() == 1 && recv[0].kind == PreTokKind::Ident { col_kinds.get(&recv[0].text).copied() } else { None };
+    let is_map = matches!(ck, Some("HashMap" | "BTreeMap"));
+    let is_str = ck == Some("String");
+
+    if let Some(chain) = try_parse_iter_chain(&iter_arg, 0, false, col_kinds)
+        && chain.end == iter_arg.len()
+    {
+        let mut pre = Vec::new();
+        let mut ad_body = Vec::new();
+        let needs_lbl = chain_needs_nested_break_label(&chain);
+        let prep = prepare_driver(&chain.driver, None, needs_lbl, uid, &mut pre);
+        let break_lbl = prep.break_lbl.as_deref();
+        let (cur_val, was_mapped, open_nested) =
+            emit_iter_adapters(&chain, prep.init_val, break_lbl, uid, &mut pre, &mut ad_body);
+        let mut full_body = ad_body;
+        if is_map {
+            if let IterVal::Pair(lhs, rhs) = &cur_val {
+                full_body.extend(lex_pre_tokens("__eris_map_ext_insert(").unwrap());
+                full_body.extend_from_slice(recv);
+                full_body.push(PreTok::punct(","));
+                full_body.extend(lhs.materialize_expr());
+                full_body.push(PreTok::punct(","));
+                full_body.extend(rhs.materialize_expr());
+                full_body.extend(
+                    lex_pre_tokens(&format!(", {}, {});", usize::from(lhs.is_ref()), usize::from(rhs.is_ref())))
+                        .unwrap(),
+                );
+            } else {
+                let id = *uid;
+                *uid += 1;
+                let (kv, vv) = (format!("__ex_k_{}", id), format!("__ex_v_{}", id));
+                full_body.extend(lex_pre_tokens(&format!("let ({}, {}) = ", kv, vv)).unwrap());
+                if cur_val.is_ref() {
+                    full_body.push(PreTok::punct("*"));
+                }
+                full_body.extend(cur_val.materialize_expr());
+                full_body.extend(lex_pre_tokens("; __eris_map_ext_insert(").unwrap());
+                full_body.extend_from_slice(recv);
+                full_body.extend(lex_pre_tokens(&format!(", {}, {}, 0, 0);", kv, vv)).unwrap());
+            }
+        } else if is_str
+            && !was_mapped
+            && matches!(
+                chain.driver.base_kind(),
+                IterBaseKind::Lines
+                    | IterBaseKind::SplitWhitespace
+                    | IterBaseKind::Split
+                    | IterBaseKind::RSplit
+                    | IterBaseKind::SplitN
+                    | IterBaseKind::RSplitN
+                    | IterBaseKind::SplitTerminator
+                    | IterBaseKind::RSplitTerminator
+                    | IterBaseKind::StrSplitInclusive
+                    | IterBaseKind::SplitAsciiWhitespace
+            )
+        {
+            full_body.extend_from_slice(recv);
+            full_body.extend(lex_pre_tokens(".push_str(").unwrap());
+            full_body.extend(cur_val.materialize_expr());
+            full_body.extend(lex_pre_tokens(");").unwrap());
+        } else {
+            full_body.extend(lex_pre_tokens("__eris_col_ext_push(").unwrap());
+            full_body.extend_from_slice(recv);
+            full_body.push(PreTok::punct(","));
+            full_body.extend(cur_val.materialize_expr());
+            full_body.extend(lex_pre_tokens(&format!(", {});", usize::from(cur_val.is_ref()))).unwrap());
+        }
+        for _ in 0..open_nested {
+            full_body.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        }
+        let full_body = desugar_iter_block(&full_body, uid, col_kinds);
+        let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+        out.extend(pre);
+        emit_prepared_driver_loops(prep.loop_kind, &[], full_body, &mut out);
+        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        return Some(out);
+    }
+
+    let id = *uid;
+    *uid += 1;
+    let m = iter_arg.len();
+    let ends_with_iter = m >= 4
+        && iter_arg[m - 4].is_punct(".")
+        && iter_arg[m - 3].is_ident("iter")
+        && iter_arg[m - 2].kind == PreTokKind::LParen
+        && iter_arg[m - 1].kind == PreTokKind::RParen;
+    let is_ref_native =
+        ends_with_iter || (m == 2 && iter_arg[0].is_punct("&") && iter_arg[1].kind == PreTokKind::Ident);
+    let mut synth = Vec::new();
+    if is_map {
+        let (kv, vv) = (format!("__ex_k_{}", id), format!("__ex_v_{}", id));
+        let pat_prefix = if is_ref_native { "for &(" } else { "for (" };
+        synth.extend(lex_pre_tokens(&format!("{}{}, {}) in ", pat_prefix, kv, vv)).unwrap());
+        synth.extend(iter_arg);
+        synth.extend(lex_pre_tokens(" { __eris_map_ext_insert(").unwrap());
+        synth.extend_from_slice(recv);
+        synth.extend(lex_pre_tokens(&format!(", {}, {}, 0, 0); }}", kv, vv)).unwrap());
+    } else {
+        let vv = format!("__ex_v_{}", id);
+        synth.extend(lex_pre_tokens(&format!("for {} in ", vv)).unwrap());
+        synth.extend(iter_arg);
+        synth.extend(lex_pre_tokens(" { __eris_col_ext_push(").unwrap());
+        synth.extend_from_slice(recv);
+        synth.extend(lex_pre_tokens(&format!(", {}, {}); }}", vv, usize::from(is_ref_native))).unwrap());
+    }
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    out.extend(desugar_iter_block(&synth, uid, col_kinds));
+    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    Some(out)
 }
 
 /// Desugar the arms inside a `match scrut { arm1, arm2, ... }` body without hoisting

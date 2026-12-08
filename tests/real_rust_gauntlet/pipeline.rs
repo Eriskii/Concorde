@@ -339,8 +339,18 @@ pub(crate) fn compile_full_verbatim_pipeline(entry_rs: &Path, run_borrowck: bool
             let nt = tokens[hdr.name_tok as usize];
             let fn_name = mangled_names.get(&nt.data).cloned().unwrap_or_else(|| slice_str(src, nt.offset, nt.len));
             let err_tok_str = if (r.error_tok as usize) < tokens.len() {
-                let et = tokens[r.error_tok as usize];
-                format!("tok#{} {:?} (kind={})", r.error_tok, slice_str(src, et.offset, et.len), et.kind)
+                let ei = r.error_tok as usize;
+                let et = tokens[ei];
+                let lo = ei.saturating_sub(10);
+                let hi = (ei + 8).min(tokens.len());
+                let ctx: String = (lo..hi)
+                    .map(|k| {
+                        let s = slice_str(src, tokens[k].offset, tokens[k].len);
+                        if k == ei { format!(">>>{}<<<", s) } else { s }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("tok#{} {:?} (kind={}) ctx: [{}]", r.error_tok, slice_str(src, et.offset, et.len), et.kind, ctx)
             } else {
                 format!("tok#{}", r.error_tok)
             };

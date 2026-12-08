@@ -379,6 +379,8 @@ static TypeDesc fe_unify_types(TypeDesc a, TypeDesc b, thread bool& ok) {
             ok = false;
         } else if (ek_a == FE_TY_SLICE && ((a.flags & 0xFFFFu) != (b.flags & 0xFFFFu))) {
             ok = false;
+        } else if (ek_a == FE_TY_U32 && ((a.flags & FE_TY_FLAG_CHAR) != (b.flags & FE_TY_FLAG_CHAR))) {
+            ok = false;
         }
         return a;
     }
@@ -392,6 +394,8 @@ static TypeDesc fe_unify_types(TypeDesc a, TypeDesc b, thread bool& ok) {
         } else if (ek_a == FE_TY_TUPLE && (a.len != b.len || (a.flags & ~FE_TY_FLAG_REF_MUT) != (b.flags & ~FE_TY_FLAG_REF_MUT))) {
             ok = false;
         } else if (ek_a == FE_TY_SLICE && ((a.flags & 0xFFFFu) != (b.flags & 0xFFFFu))) {
+            ok = false;
+        } else if (ek_a == FE_TY_U32 && ((a.flags & FE_TY_FLAG_CHAR) != (b.flags & FE_TY_FLAG_CHAR))) {
             ok = false;
         }
         return a;

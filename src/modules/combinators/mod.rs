@@ -1,9 +1,11 @@
 //! Section 6C: Option/Result combinator desugaring and turbofish-free generic free-function inference.
 
+mod array_ext;
 mod cmp_opt;
 mod collections_ext;
 mod expr_ty;
 mod float_ext;
+mod fmt_ext;
 mod generic_infer;
 mod lower;
 mod slice_ext;
@@ -89,6 +91,22 @@ pub(super) fn desugar_comb_expr(
             i = end;
             continue;
         }
+        // `__eris_fmt_spec(buf, expr, "spec")` / `__eris_print_spec(expr, "spec")` (Milestone 44)
+        if (expr[i].is_ident("__eris_fmt_spec") || expr[i].is_ident("__eris_print_spec"))
+            && let Some((lowered, end)) = fmt_ext::try_lower_fmt_spec_call(expr, i, hoisted, vars, fn_sigs, uid)
+        {
+            out.extend(lowered);
+            i = end;
+            continue;
+        }
+        // `__eris_col_ext_push` / `__eris_map_ext_insert` from collection `.extend(iter)` (Milestone 44)
+        if (expr[i].is_ident("__eris_col_ext_push") || expr[i].is_ident("__eris_map_ext_insert"))
+            && let Some((lowered, end)) = array_ext::try_lower_col_extend_helpers(expr, i, vars, fn_sigs, uid)
+        {
+            out.extend(lowered);
+            i = end;
+            continue;
+        }
         let after_member_op = i > 0 && (expr[i - 1].is_punct(".") || expr[i - 1].is_punct("::"));
         if !after_member_op && let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
             let tmp = format!("__cb_t_{}", *uid);
@@ -112,7 +130,10 @@ pub(super) fn desugar_comb_expr(
             }
             hoisted.push(PreTok::ident(&tmp));
             if let Some(ref ot) = sg.out_ty
-                && (sg.needs_mut_bind || ot.first().is_some_and(|t| t.is_ident("Option") || t.is_ident("Result")))
+                && (sg.needs_mut_bind
+                    || ot.first().is_some_and(|t| {
+                        t.is_ident("Option") || t.is_ident("Result") || t.kind == PreTokKind::LBracket
+                    }))
             {
                 hoisted.push(PreTok::punct(":"));
                 hoisted.extend(ot.iter().cloned());
@@ -130,7 +151,7 @@ pub(super) fn desugar_comb_expr(
     out
 }
 
-fn bind_simple_pat_ty(pat: &[PreTok], ty: &[PreTok], vars: &mut HashMap<String, Vec<PreTok>>) {
+pub(super) fn bind_simple_pat_ty(pat: &[PreTok], ty: &[PreTok], vars: &mut HashMap<String, Vec<PreTok>>) {
     if pat.len() == 1 && pat[0].kind == PreTokKind::Ident && pat[0].text != "_" {
         vars.insert(pat[0].text.clone(), ty.to_vec());
     } else if pat.len() == 2 && pat[0].is_ident("mut") && pat[1].kind == PreTokKind::Ident {
@@ -207,7 +228,32 @@ fn infer_for_iter_elem_ty(
                         b
                     });
                 }
+                "lines" | "split_whitespace" | "split_ascii_whitespace" => {
+                    return crate::modules::pretok::lex_pre_tokens(if is_enum { "(usize, &str)" } else { "&str" }).ok();
+                }
                 _ => break,
+            }
+        }
+        if n >= 5 && core[n - 1].kind == PreTokKind::RParen {
+            let mut d = 0usize;
+            let mut lp = None;
+            for idx in (0..n).rev() {
+                if matches!(core[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d += 1;
+                } else if Delim::from_open(core[idx].kind).is_some() {
+                    d = d.saturating_sub(1);
+                    if d == 0 {
+                        lp = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(lp_i) = lp
+                && lp_i >= 2
+                && core[lp_i - 2].is_punct(".")
+                && matches!(core[lp_i - 1].text.as_str(), "split" | "rsplit" | "split_terminator")
+            {
+                return crate::modules::pretok::lex_pre_tokens(if is_enum { "(usize, &str)" } else { "&str" }).ok();
             }
         }
         break;
@@ -659,7 +705,17 @@ fn desugar_option_result_combinators(tokens: &[PreTok], fn_sigs: &HashMap<String
         t.kind == PreTokKind::Ident
             && (is_comb_method_name(&t.text)
                 || is_sugar_method_name(&t.text)
-                || matches!(t.text.as_str(), "__eris_mem_take" | "__eris_mem_drop" | "drop"))
+                || t.text.starts_with("__eris_cmp_")
+                || matches!(
+                    t.text.as_str(),
+                    "__eris_mem_take"
+                        | "__eris_mem_drop"
+                        | "drop"
+                        | "__eris_fmt_spec"
+                        | "__eris_print_spec"
+                        | "__eris_col_ext_push"
+                        | "__eris_map_ext_insert"
+                ))
     });
     if !has_any {
         return tokens.to_vec();

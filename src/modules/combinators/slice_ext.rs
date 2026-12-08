@@ -14,7 +14,7 @@ use super::types::{FnSigInfo, extract_generic_args, strip_ref_ty};
 use crate::modules::iter::{emit_closure_eval_block, emit_iter_pat_bind, parse_iter_closure};
 use crate::modules::pretok::{PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
 
-fn is_copy_prim_ty(ty: &[PreTok]) -> bool {
+pub(super) fn is_copy_prim_ty(ty: &[PreTok]) -> bool {
     (ty.len() == 1
         && matches!(
             ty[0].text.as_str(),
@@ -300,7 +300,7 @@ pub(super) fn lower_m42_comb_step(
     }
 }
 
-fn find_top_level_range_op(toks: &[PreTok]) -> Option<(usize, bool)> {
+pub(super) fn find_top_level_range_op(toks: &[PreTok]) -> Option<(usize, bool)> {
     let mut depth = 0usize;
     for (i, t) in toks.iter().enumerate() {
         match t.kind {

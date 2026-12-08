@@ -675,6 +675,15 @@ pub(super) fn desugar_iter_block(
             i = if has_semi { st_end + 1 } else { st_end };
             continue;
         }
+        // Special case: `col.extend(iter);` for `Vec`, `String`, `VecDeque`, `HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`
+        if let Some(ext_blk) = super::gen_iter::try_desugar_col_extend(stmt, uid, &col_kinds) {
+            out.extend(ext_blk);
+            if has_semi {
+                out.push(body[st_end].clone());
+            }
+            i = if has_semi { st_end + 1 } else { st_end };
+            continue;
+        }
 
         // Special case: standalone consumer expression statement (`arr.iter().for_each(...);` or tail expression)
         if let Some(chain) = try_parse_iter_chain(stmt, 0, true, &col_kinds) {
@@ -790,6 +799,7 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "difference"
                     | "symmetric_difference"
                     | "retain"
+                    | "extend"
                     | "BTreeMap"
                     | "BTreeSet"
                     | "HashMap"

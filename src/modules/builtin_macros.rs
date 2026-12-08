@@ -1,5 +1,7 @@
 //! Built-in Rust standard macros (`println!`, `print!`, `format!`, `vec!`, `assert*!`, `dbg!`, `matches!`, `panic!`).
 
+use std::collections::HashMap;
+
 use super::pretok::{
     PreTok, PreTokKind, find_top_level_semi, is_ident_cont_byte, is_ident_start_byte, lex_pre_tokens,
     split_top_level_commas,
@@ -27,8 +29,38 @@ pub(crate) fn is_builtin_macro(name: &str) -> bool {
 
 enum FmtPiece {
     Literal(String),
-    Positional(usize),
-    Named(String),
+    Positional(usize, String),
+    Named(String, String),
+}
+
+fn escape_rust_str_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn split_fmt_pos_and_named<'a>(raw_args: &'a [Vec<PreTok>]) -> (Vec<&'a [PreTok]>, HashMap<String, &'a [PreTok]>) {
+    let mut pos = Vec::new();
+    let mut named = HashMap::new();
+    for arg in raw_args {
+        if arg.len() >= 3 && arg[0].kind == PreTokKind::Ident && arg[1].is_punct("=") {
+            named.insert(arg[0].text.clone(), &arg[2..]);
+        } else {
+            pos.push(arg.as_slice());
+        }
+    }
+    (pos, named)
 }
 
 fn parse_format_string(raw_str_tok: &str) -> Result<(Vec<FmtPiece>, usize), String> {
@@ -66,21 +98,24 @@ fn parse_format_string(raw_str_tok: &str) -> Result<(Vec<FmtPiece>, usize), Stri
             let Some(close_idx) = close else {
                 return Err(format!("unclosed `{{` in format string {}", raw_str_tok));
             };
-            let spec = &inner[i + 1..close_idx];
-            let target = spec.split(':').next().unwrap_or("");
+            let full_spec = &inner[i + 1..close_idx];
+            let (target, fmt_spec) = match full_spec.find(':') {
+                Some(col) => (&full_spec[..col], full_spec[col + 1..].to_string()),
+                None => (full_spec, String::new()),
+            };
             if target.is_empty() {
-                pieces.push(FmtPiece::Positional(next_pos));
+                pieces.push(FmtPiece::Positional(next_pos, fmt_spec));
                 next_pos += 1;
                 max_pos_used = max_pos_used.max(next_pos);
             } else if target.bytes().all(|ch| ch.is_ascii_digit()) {
                 let idx =
                     target.parse::<usize>().map_err(|_| format!("invalid positional format index `{}`", target))?;
-                pieces.push(FmtPiece::Positional(idx));
+                pieces.push(FmtPiece::Positional(idx, fmt_spec));
                 max_pos_used = max_pos_used.max(idx + 1);
             } else if is_valid_ident_str(target) {
-                pieces.push(FmtPiece::Named(target.to_string()));
+                pieces.push(FmtPiece::Named(target.to_string(), fmt_spec));
             } else {
-                return Err(format!("invalid format specifier `{{{}}}`", spec));
+                return Err(format!("invalid format specifier `{{{}}}`", full_spec));
             }
             i = close_idx + 1;
             continue;
@@ -156,6 +191,16 @@ fn emit_write_i64_stmt(expr: &[PreTok], out: &mut Vec<PreTok>) {
     out.push(PreTok::punct(";"));
 }
 
+fn emit_write_spec_stmt(expr: &[PreTok], spec: &str, out: &mut Vec<PreTok>) {
+    out.push(PreTok::ident("__eris_print_spec"));
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.extend(expr.iter().cloned());
+    out.push(PreTok::punct(","));
+    out.push(PreTok::synth(PreTokKind::String, escape_rust_str_lit(spec)));
+    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    out.push(PreTok::punct(";"));
+}
+
 fn expand_print_macro(args: &[PreTok], newline: bool) -> Result<Vec<PreTok>, String> {
     let mut out = Vec::new();
     if args.is_empty() {
@@ -172,22 +217,24 @@ fn expand_print_macro(args: &[PreTok], newline: bool) -> Result<Vec<PreTok>, Str
         return Err("format macro first argument must be a string literal".to_string());
     }
     let fmt_raw = &parts[0][0].text;
-    let fmt_args = &parts[1..];
+    let (pos_args, named_args) = split_fmt_pos_and_named(&parts[1..]);
     let (pieces, needed_args) = parse_format_string(fmt_raw)?;
 
-    if fmt_args.len() < needed_args {
-        return Err(format!("format string {} requires {} argument(s), got {}", fmt_raw, needed_args, fmt_args.len()));
+    if pos_args.len() < needed_args {
+        return Err(format!("format string {} requires {} argument(s), got {}", fmt_raw, needed_args, pos_args.len()));
     }
 
     let str_piece_count = pieces
         .iter()
         .filter(|p| match p {
             FmtPiece::Literal(_) => true,
-            FmtPiece::Positional(idx) => {
-                let a = &fmt_args[*idx];
-                a.len() == 1 && a[0].kind == PreTokKind::String
+            FmtPiece::Positional(idx, spec) => {
+                spec.is_empty() && pos_args[*idx].len() == 1 && pos_args[*idx][0].kind == PreTokKind::String
             }
-            FmtPiece::Named(_) => false,
+            FmtPiece::Named(ident, spec) => {
+                spec.is_empty()
+                    && named_args.get(ident).is_some_and(|a| a.len() == 1 && a[0].kind == PreTokKind::String)
+            }
         })
         .count();
     let wrap_each_str = str_piece_count > 1;
@@ -198,17 +245,28 @@ fn expand_print_macro(args: &[PreTok], newline: bool) -> Result<Vec<PreTok>, Str
             FmtPiece::Literal(seg) => {
                 emit_write_str_stmts(seg, wrap_each_str, &mut out);
             }
-            FmtPiece::Positional(idx) => {
-                let arg = &fmt_args[*idx];
-                if arg.len() == 1 && arg[0].kind == PreTokKind::String {
+            FmtPiece::Positional(idx, spec) => {
+                let arg = pos_args[*idx];
+                if !spec.is_empty() {
+                    emit_write_spec_stmt(arg, spec, &mut out);
+                } else if arg.len() == 1 && arg[0].kind == PreTokKind::String {
                     let s = &arg[0].text;
                     emit_write_str_stmts(&s[1..s.len() - 1], wrap_each_str, &mut out);
                 } else {
                     emit_write_i64_stmt(arg, &mut out);
                 }
             }
-            FmtPiece::Named(ident) => {
-                emit_write_i64_stmt(&[PreTok::ident(ident)], &mut out);
+            FmtPiece::Named(ident, spec) => {
+                let fallback = [PreTok::ident(ident)];
+                let arg = named_args.get(ident).copied().unwrap_or(&fallback);
+                if !spec.is_empty() {
+                    emit_write_spec_stmt(arg, spec, &mut out);
+                } else if arg.len() == 1 && arg[0].kind == PreTokKind::String {
+                    let s = &arg[0].text;
+                    emit_write_str_stmts(&s[1..s.len() - 1], wrap_each_str, &mut out);
+                } else {
+                    emit_write_i64_stmt(arg, &mut out);
+                }
             }
         }
     }
@@ -225,10 +283,10 @@ fn expand_format_macro(args: &[PreTok]) -> Result<Vec<PreTok>, String> {
         return Err("`format!` first argument must be a string literal".to_string());
     }
     let fmt_raw = &parts[0][0].text;
-    let fmt_args = &parts[1..];
+    let (pos_args, named_args) = split_fmt_pos_and_named(&parts[1..]);
     let (pieces, needed_args) = parse_format_string(fmt_raw)?;
-    if fmt_args.len() < needed_args {
-        return Err(format!("format string {} requires {} argument(s), got {}", fmt_raw, needed_args, fmt_args.len()));
+    if pos_args.len() < needed_args {
+        return Err(format!("format string {} requires {} argument(s), got {}", fmt_raw, needed_args, pos_args.len()));
     }
     let mut out = Vec::new();
     out.push(PreTok::synth(PreTokKind::LBrace, "{"));
@@ -252,31 +310,54 @@ fn expand_format_macro(args: &[PreTok]) -> Result<Vec<PreTok>, String> {
         out.push(PreTok::synth(PreTokKind::RParen, ")"));
         out.push(PreTok::punct(";"));
     };
-    let emit_push_expr = |expr: &[PreTok], out: &mut Vec<PreTok>| {
-        out.push(PreTok::ident("__eris_fmt_push"));
-        out.push(PreTok::synth(PreTokKind::LParen, "("));
-        out.push(PreTok::punct("&"));
-        out.push(PreTok::ident("mut"));
-        out.push(PreTok::ident("__eris_fmt_buf"));
-        out.push(PreTok::punct(","));
-        out.extend(expr.iter().cloned());
-        out.push(PreTok::synth(PreTokKind::RParen, ")"));
-        out.push(PreTok::punct(";"));
+    let emit_push_expr = |expr: &[PreTok], spec: &str, out: &mut Vec<PreTok>| {
+        if !spec.is_empty() {
+            out.push(PreTok::ident("__eris_fmt_spec"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.push(PreTok::punct("&"));
+            out.push(PreTok::ident("mut"));
+            out.push(PreTok::ident("__eris_fmt_buf"));
+            out.push(PreTok::punct(","));
+            out.extend(expr.iter().cloned());
+            out.push(PreTok::punct(","));
+            out.push(PreTok::synth(PreTokKind::String, escape_rust_str_lit(spec)));
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::punct(";"));
+        } else {
+            out.push(PreTok::ident("__eris_fmt_push"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.push(PreTok::punct("&"));
+            out.push(PreTok::ident("mut"));
+            out.push(PreTok::ident("__eris_fmt_buf"));
+            out.push(PreTok::punct(","));
+            out.extend(expr.iter().cloned());
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            out.push(PreTok::punct(";"));
+        }
     };
 
     for piece in &pieces {
         match piece {
             FmtPiece::Literal(seg) => emit_push_lit(seg, &mut out),
-            FmtPiece::Positional(idx) => {
-                let arg = &fmt_args[*idx];
-                if arg.len() == 1 && arg[0].kind == PreTokKind::String {
+            FmtPiece::Positional(idx, spec) => {
+                let arg = pos_args[*idx];
+                if spec.is_empty() && arg.len() == 1 && arg[0].kind == PreTokKind::String {
                     let s = &arg[0].text;
                     emit_push_lit(&s[1..s.len() - 1], &mut out);
                 } else {
-                    emit_push_expr(arg, &mut out);
+                    emit_push_expr(arg, spec, &mut out);
                 }
             }
-            FmtPiece::Named(ident) => emit_push_expr(&[PreTok::ident(ident)], &mut out),
+            FmtPiece::Named(ident, spec) => {
+                let fallback = [PreTok::ident(ident)];
+                let arg = named_args.get(ident).copied().unwrap_or(&fallback);
+                if spec.is_empty() && arg.len() == 1 && arg[0].kind == PreTokKind::String {
+                    let s = &arg[0].text;
+                    emit_push_lit(&s[1..s.len() - 1], &mut out);
+                } else {
+                    emit_push_expr(arg, spec, &mut out);
+                }
+            }
         }
     }
     out.push(PreTok::ident("__eris_fmt_buf"));
@@ -475,6 +556,12 @@ fn infer_vec_macro_elem_ty(elem: &[PreTok]) -> String {
         }
         if elem[0].text == "String" && elem[1].is_punct("::") {
             return "String".to_string();
+        }
+        if elem[0].text.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && !matches!(elem[0].text.as_str(), "Option" | "Result" | "Vec" | "Some" | "Ok" | "Err")
+            && (elem[1].is_punct("::") || elem[1].kind == PreTokKind::LParen)
+        {
+            return elem[0].text.clone();
         }
         if elem[0].text == "Some"
             && elem[1].kind == PreTokKind::LParen

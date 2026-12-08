@@ -103,7 +103,7 @@ inline TypeDesc fe_ty_make_slice(TypeDesc elem, bool is_mut) {
         return fe_ty_make(FE_TY_SLICE, elem.id, elem.len,
                           mbit | FE_TY_TUPLE | (k0 << 8) | (k1 << 12) | (k2 << 24) | (k3 << 28));
     }
-    return fe_ty_make(FE_TY_SLICE, elem.id, 0u, mbit | (elem.kind & 0xFFu));
+    return fe_ty_make(FE_TY_SLICE, elem.id, 0u, mbit | (fe_ty_is_char(elem) ? FE_TY_FLAG_CHAR : 0u) | (elem.kind & 0xFFu));
 }
 
 inline TypeDesc fe_ty_make_ref(TypeDesc inner, bool is_mut) {
@@ -119,7 +119,7 @@ inline TypeDesc fe_ty_make_ref(TypeDesc inner, bool is_mut) {
                               mbit | FE_TY_ARRAY | (FE_TY_TUPLE << 8) | (k0 << 12) |
                               (tlen << 17) | (k1 << 20) | (k2 << 24) | (k3 << 28));
         }
-        return fe_ty_make(FE_TY_REF, inner.id, inner.len, mbit | FE_TY_ARRAY | ((inner.flags & 0xFFu) << 8));
+        return fe_ty_make(FE_TY_REF, inner.id, inner.len, mbit | (inner.flags & FE_TY_FLAG_CHAR) | FE_TY_ARRAY | ((inner.flags & 0xFFu) << 8));
     }
     if (inner.kind == FE_TY_TUPLE) {
         uint k0 = inner.flags & 0xFu;
@@ -131,7 +131,7 @@ inline TypeDesc fe_ty_make_ref(TypeDesc inner, bool is_mut) {
     }
     if (inner.kind == FE_TY_SLICE) {
         uint sm = ((inner.flags & FE_TY_FLAG_REF_MUT) != 0u) ? (1u << 17) : 0u;
-        return fe_ty_make(FE_TY_REF, inner.id, 0u, mbit | sm | FE_TY_SLICE | ((inner.flags & 0xFFu) << 8));
+        return fe_ty_make(FE_TY_REF, inner.id, 0u, mbit | sm | (inner.flags & FE_TY_FLAG_CHAR) | FE_TY_SLICE | ((inner.flags & 0xFFu) << 8));
     }
     uint ubit = (fe_ty_is_untyped_int(inner) ? FE_TY_FLAG_UNTYPED_INT : 0u) | (fe_ty_is_char(inner) ? FE_TY_FLAG_CHAR : 0u);
     return fe_ty_make(FE_TY_REF, inner.id, 0u, mbit | ubit | (inner.kind & 0xFFu));
@@ -150,7 +150,7 @@ inline TypeDesc fe_ty_deref(TypeDesc t) {
             return fe_ty_make(FE_TY_ARRAY, t.id, t.len,
                               FE_TY_TUPLE | (k0 << 8) | (k1 << 12) | (tlen << 18) | (k2 << 24) | (k3 << 28));
         }
-        return fe_ty_make(FE_TY_ARRAY, t.id, t.len, (t.flags >> 8) & 0xFFu);
+        return fe_ty_make(FE_TY_ARRAY, t.id, t.len, (t.flags & FE_TY_FLAG_CHAR) | ((t.flags >> 8) & 0xFFu));
     }
     if (inner_kind == FE_TY_TUPLE) {
         uint k0 = (t.flags >> 8) & 0xFu;
@@ -161,7 +161,7 @@ inline TypeDesc fe_ty_deref(TypeDesc t) {
     }
     if (inner_kind == FE_TY_SLICE) {
         uint sm = ((t.flags & (1u << 17)) != 0u) ? FE_TY_FLAG_REF_MUT : 0u;
-        return fe_ty_make(FE_TY_SLICE, t.id, 0u, sm | ((t.flags >> 8) & 0xFFu));
+        return fe_ty_make(FE_TY_SLICE, t.id, 0u, sm | (t.flags & FE_TY_FLAG_CHAR) | ((t.flags >> 8) & 0xFFu));
     }
     uint ubit = t.flags & (FE_TY_FLAG_UNTYPED_INT | FE_TY_FLAG_CHAR);
     return fe_ty_make(inner_kind, t.id, 0u, ubit);
@@ -185,7 +185,7 @@ inline TypeDesc fe_ty_elem(TypeDesc arr_or_slice_ty) {
         uint tlen = (arr_or_slice_ty.kind == FE_TY_SLICE) ? arr_or_slice_ty.len : ((arr_or_slice_ty.flags >> 18) & 0x7u);
         return fe_ty_make(FE_TY_TUPLE, arr_or_slice_ty.id, tlen, k0 | (k1 << 8) | (k2 << 16) | (k3 << 24));
     }
-    return fe_ty_make(ek, arr_or_slice_ty.id, 0u, 0u);
+    return fe_ty_make(ek, arr_or_slice_ty.id, 0u, (ek == FE_TY_U32) ? (arr_or_slice_ty.flags & FE_TY_FLAG_CHAR) : 0u);
 }
 
 inline TypeDesc fe_ty_make_array(TypeDesc elem, uint arr_len) {
@@ -205,7 +205,7 @@ inline TypeDesc fe_ty_make_array(TypeDesc elem, uint arr_len) {
         return fe_ty_make(FE_TY_ARRAY, elem.id, arr_len,
                           FE_TY_TUPLE | (k0 << 8) | (k1 << 12) | ((elem.len & 0x7u) << 18) | (k2 << 24) | (k3 << 28));
     }
-    return fe_ty_make(FE_TY_ARRAY, elem.id, arr_len, elem.kind & 0xFFu);
+    return fe_ty_make(FE_TY_ARRAY, elem.id, arr_len, (fe_ty_is_char(elem) ? FE_TY_FLAG_CHAR : 0u) | (elem.kind & 0xFFu));
 }
 
 inline TypeDesc fe_tuple_elem_ty(TypeDesc tup, uint idx) {

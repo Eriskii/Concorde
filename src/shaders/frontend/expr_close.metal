@@ -174,7 +174,7 @@ static bool fe_parse_expr_close_delim(thread FeState& st, thread FeExprCtx& ex, 
         FeVal ev = ex.val_stack[--ex.val_top];
         uint idx = uint(top.c);
         if (idx == 0u && top.ty.kind == FE_TY_UNKNOWN) {
-            TypeDesc ety = (ev.ty.kind == FE_TY_U8) ? fe_ty_u8() : (fe_ty_is_untyped_int(ev.ty) ? fe_ty_i64() : ev.ty);
+            TypeDesc ety = fe_ty_is_char(ev.ty) ? fe_ty_char() : ((ev.ty.kind == FE_TY_U8) ? fe_ty_u8() : (fe_ty_is_untyped_int(ev.ty) ? fe_ty_i64() : ev.ty));
             top.ty = ety;
             uint tot = fe_type_byte_size(fe_ty_make_array(ety, top.aux), st.structs, st.enums);
             fe_patch_imm(st, top.aux2, int(tot));

@@ -133,6 +133,12 @@ constant uint BCK_HASH_SPLIT_AT_MUT      = 0xa95e3cbcu;
 constant uint BCK_HASH_GET_MUT           = 0x4f8c06aeu;
 constant uint BCK_HASH_EXTEND_FROM_SLICE = 0xfd0caf53u;
 constant uint BCK_HASH_CHUNKS_MUT        = 0x3dc6ed7au;
+constant uint BCK_HASH_PUSH_BACK         = 0xd87b08d5u;
+constant uint BCK_HASH_PUSH_FRONT        = 0x869b9bc1u;
+constant uint BCK_HASH_POP_FRONT         = 0xcd40a8e0u;
+constant uint BCK_HASH_POP_BACK          = 0xff8bd52au;
+constant uint BCK_HASH_FRONT_MUT         = 0x5ebd4079u;
+constant uint BCK_HASH_BACK_MUT          = 0x356b5cdfu;
 
 // Known borrow-only macro hashes (println!, assert_eq!, etc.)
 constant uint BCK_HASH_PRINTLN   = 0x18bff8a6u;
@@ -145,6 +151,7 @@ constant uint BCK_HASH_ASSERT_EQ = 0xd1be88eeu;
 constant uint BCK_HASH_ASSERT_NE = 0xb5ad13b9u;
 constant uint BCK_HASH_DBG       = 0xc64cb42cu;
 constant uint BCK_HASH_ERIS_WRITE_I64 = 0xe5db0862u;
+constant uint BCK_HASH_ERIS_FMT_PUSH  = 0xbbaa532du;
 
 // --- Shared Flat GPU Structs (exact 1:1 layout with src/borrowck.rs) ---
 
@@ -287,7 +294,10 @@ inline bool bck_is_mutating_std_method(uint h) {
         || h == BCK_HASH_INSERT || h == BCK_HASH_REMOVE || h == BCK_HASH_SORT
         || h == BCK_HASH_EXTEND || h == BCK_HASH_SWAP || h == BCK_HASH_REVERSE || h == BCK_HASH_FILL
         || h == BCK_HASH_AS_MUT_SLICE || h == BCK_HASH_SPLIT_AT_MUT || h == BCK_HASH_GET_MUT
-        || h == BCK_HASH_EXTEND_FROM_SLICE || h == BCK_HASH_CHUNKS_MUT;
+        || h == BCK_HASH_EXTEND_FROM_SLICE || h == BCK_HASH_CHUNKS_MUT
+        || h == BCK_HASH_PUSH_BACK || h == BCK_HASH_PUSH_FRONT
+        || h == BCK_HASH_POP_FRONT || h == BCK_HASH_POP_BACK
+        || h == BCK_HASH_FRONT_MUT || h == BCK_HASH_BACK_MUT;
 }
 
 inline bool bck_is_borrow_macro_hash(uint h) {
@@ -1374,7 +1384,7 @@ static void bck_scan_expr(
                 call_stack[call_sp].arg_use_mask = 0UL;
                 call_stack[call_sp].arg_move_mask = 0UL;
                 call_stack[call_sp].paren_depth = paren_depth;
-                call_stack[call_sp].is_borrow_macro = (fn_hash == BCK_HASH_ERIS_WRITE_I64) ? 1u : 0u;
+                call_stack[call_sp].is_borrow_macro = (fn_hash == BCK_HASH_ERIS_WRITE_I64 || fn_hash == BCK_HASH_ERIS_FMT_PUSH) ? 1u : 0u;
                 call_stack[call_sp].propagate_ref_target = prop_tgt;
                 call_stack[call_sp].pad0 = 0u;
                 call_sp++;

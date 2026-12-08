@@ -2183,6 +2183,7 @@ fn is_builtin_macro(name: &str) -> bool {
             | "print"
             | "eprintln"
             | "eprint"
+            | "format"
             | "assert"
             | "assert_eq"
             | "assert_ne"
@@ -2431,10 +2432,76 @@ fn expand_print_macro(args: &[PreTok], newline: bool) -> Result<Vec<PreTok>, Str
     Ok(out)
 }
 
+fn expand_format_macro(args: &[PreTok]) -> Result<Vec<PreTok>, String> {
+    let parts = split_top_level_commas(args);
+    if parts.is_empty() || parts[0].len() != 1 || parts[0][0].kind != PreTokKind::String {
+        return Err("`format!` first argument must be a string literal".to_string());
+    }
+    let fmt_raw = &parts[0][0].text;
+    let fmt_args = &parts[1..];
+    let (pieces, needed_args) = parse_format_string(fmt_raw)?;
+    if fmt_args.len() < needed_args {
+        return Err(format!("format string {} requires {} argument(s), got {}", fmt_raw, needed_args, fmt_args.len()));
+    }
+    let mut out = Vec::new();
+    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+    out.push(PreTok::ident("let"));
+    out.push(PreTok::ident("mut"));
+    out.push(PreTok::ident("__eris_fmt_buf"));
+    out.push(PreTok::punct("="));
+    out.push(PreTok::ident("String"));
+    out.push(PreTok::punct("::"));
+    out.push(PreTok::ident("new"));
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    out.push(PreTok::punct(";"));
+
+    let emit_push_lit = |seg: &str, out: &mut Vec<PreTok>| {
+        out.push(PreTok::ident("__eris_fmt_buf"));
+        out.push(PreTok::punct("."));
+        out.push(PreTok::ident("push_str"));
+        out.push(PreTok::synth(PreTokKind::LParen, "("));
+        out.push(PreTok::synth(PreTokKind::String, format!("\"{}\"", seg)));
+        out.push(PreTok::synth(PreTokKind::RParen, ")"));
+        out.push(PreTok::punct(";"));
+    };
+    let emit_push_expr = |expr: &[PreTok], out: &mut Vec<PreTok>| {
+        out.push(PreTok::ident("__eris_fmt_push"));
+        out.push(PreTok::synth(PreTokKind::LParen, "("));
+        out.push(PreTok::punct("&"));
+        out.push(PreTok::ident("mut"));
+        out.push(PreTok::ident("__eris_fmt_buf"));
+        out.push(PreTok::punct(","));
+        out.extend(expr.iter().cloned());
+        out.push(PreTok::synth(PreTokKind::RParen, ")"));
+        out.push(PreTok::punct(";"));
+    };
+
+    for piece in &pieces {
+        match piece {
+            FmtPiece::Literal(seg) => emit_push_lit(seg, &mut out),
+            FmtPiece::Positional(idx) => {
+                let arg = &fmt_args[*idx];
+                if arg.len() == 1 && arg[0].kind == PreTokKind::String {
+                    let s = &arg[0].text;
+                    emit_push_lit(&s[1..s.len() - 1], &mut out);
+                } else {
+                    emit_push_expr(arg, &mut out);
+                }
+            }
+            FmtPiece::Named(ident) => emit_push_expr(&[PreTok::ident(ident)], &mut out),
+        }
+    }
+    out.push(PreTok::ident("__eris_fmt_buf"));
+    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    Ok(out)
+}
+
 fn expand_builtin_macro(name: &str, args: &[PreTok]) -> Result<Vec<PreTok>, String> {
     match name {
         "println" | "eprintln" => expand_print_macro(args, true),
         "print" | "eprint" => expand_print_macro(args, false),
+        "format" => expand_format_macro(args),
         "assert" => {
             let parts = split_top_level_commas(args);
             if parts.is_empty() {
@@ -2918,6 +2985,8 @@ fn resolve_use_decl(
             "__eris_cmp_min".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "max" {
             "__eris_cmp_max".to_string()
+        } else if segs.len() >= 3 && segs[segs.len() - 2] == "num" && last == "ParseIntError" {
+            "i64".to_string()
         } else {
             last
         };
@@ -3181,8 +3250,17 @@ fn try_resolve_qualified_path(
                 return Ok(Some((vec![PreTok::ident("__eris_cmp_max")], *seg_end_indices.last().unwrap())));
             }
         }
+        if seg_names.len() >= 3
+            && seg_names[seg_names.len() - 2] == "num"
+            && *seg_names.last().unwrap() == "ParseIntError"
+        {
+            return Ok(Some((vec![PreTok::ident("i64")], *seg_end_indices.last().unwrap())));
+        }
         for (k, &seg) in seg_names.iter().enumerate() {
-            if matches!(seg, "Option" | "Result" | "Vec" | "Box" | "String" | "HashMap" | "HashSet") {
+            if matches!(
+                seg,
+                "Option" | "Result" | "Vec" | "Box" | "String" | "HashMap" | "HashSet" | "VecDeque" | "BinaryHeap"
+            ) {
                 return Ok(Some((vec![PreTok::ident(seg)], seg_end_indices[k])));
             }
         }
@@ -4707,6 +4785,272 @@ impl<K> HashSet<K> {
 }
 "#;
 
+const PRELUDE_VECDEQUE: &str = r#"
+pub struct VecDeque<T, RefT, RefMutT> {
+    pub ptr: i64,
+    pub head: i64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+impl<T, RefT, RefMutT> VecDeque<T, RefT, RefMutT> {
+    pub fn new() -> Self {
+        Self { ptr: 0, head: 0, len: 0, cap: 0 }
+    }
+    pub fn default() -> Self {
+        Self { ptr: 0, head: 0, len: 0, cap: 0 }
+    }
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut d = Self { ptr: 0, head: 0, len: 0, cap: 0 };
+        let req = cap as i64;
+        if req > 0 {
+            let mut c: i64 = 8;
+            while c < req {
+                c *= 2;
+            }
+            d.grow(c);
+        }
+        d
+    }
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+    pub fn grow(&mut self, new_cap: i64) {
+        let np = __eris_alloc(new_cap * 64);
+        let old_mask = self.cap - 1;
+        let mut i: i64 = 0;
+        while i < self.len {
+            let src_idx = (self.head + i) & old_mask;
+            let mut q: i64 = 0;
+            while q < 8 {
+                __eris_store64(np, i * 64 + q * 8, __eris_load64(self.ptr, src_idx * 64 + q * 8));
+                q += 1;
+            }
+            i += 1;
+        }
+        if self.cap > 0 {
+            __eris_dealloc(self.ptr);
+        }
+        self.ptr = np;
+        self.head = 0;
+        self.cap = new_cap;
+    }
+    pub fn push_back(&mut self, val: T) {
+        if self.len >= self.cap {
+            let nc = if self.cap == 0 { 8 } else { self.cap * 2 };
+            self.grow(nc);
+        }
+        let dst = (self.head + self.len) & (self.cap - 1);
+        __eris_slot_store(self.ptr, dst, val);
+        self.len += 1;
+    }
+    pub fn push_front(&mut self, val: T) {
+        if self.len >= self.cap {
+            let nc = if self.cap == 0 { 8 } else { self.cap * 2 };
+            self.grow(nc);
+        }
+        self.head = (self.head - 1) & (self.cap - 1);
+        __eris_slot_store(self.ptr, self.head, val);
+        self.len += 1;
+    }
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return Option::<T>::None;
+        }
+        let val = __eris_opt_some_from_slot(self.ptr, self.head);
+        self.head = (self.head + 1) & (self.cap - 1);
+        self.len -= 1;
+        val
+    }
+    pub fn pop_back(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return Option::<T>::None;
+        }
+        self.len -= 1;
+        let idx = (self.head + self.len) & (self.cap - 1);
+        __eris_opt_some_from_slot(self.ptr, idx)
+    }
+    pub fn front(&self) -> Option<RefT> {
+        if self.len == 0 {
+            return Option::<RefT>::None;
+        }
+        Option::<RefT>::Some(__eris_raw_ref(self.ptr + self.head * 64))
+    }
+    pub fn back(&self) -> Option<RefT> {
+        if self.len == 0 {
+            return Option::<RefT>::None;
+        }
+        let idx = (self.head + self.len - 1) & (self.cap - 1);
+        Option::<RefT>::Some(__eris_raw_ref(self.ptr + idx * 64))
+    }
+    pub fn front_mut(&mut self) -> Option<RefMutT> {
+        if self.len == 0 {
+            return Option::<RefMutT>::None;
+        }
+        Option::<RefMutT>::Some(__eris_raw_ref(self.ptr + self.head * 64))
+    }
+    pub fn back_mut(&mut self) -> Option<RefMutT> {
+        if self.len == 0 {
+            return Option::<RefMutT>::None;
+        }
+        let idx = (self.head + self.len - 1) & (self.cap - 1);
+        Option::<RefMutT>::Some(__eris_raw_ref(self.ptr + idx * 64))
+    }
+    pub fn get(&self, index: usize) -> Option<RefT> {
+        let i = index as i64;
+        if i < 0 || i >= self.len {
+            return Option::<RefT>::None;
+        }
+        let idx = (self.head + i) & (self.cap - 1);
+        Option::<RefT>::Some(__eris_raw_ref(self.ptr + idx * 64))
+    }
+    pub fn get_mut(&mut self, index: usize) -> Option<RefMutT> {
+        let i = index as i64;
+        if i < 0 || i >= self.len {
+            return Option::<RefMutT>::None;
+        }
+        let idx = (self.head + i) & (self.cap - 1);
+        Option::<RefMutT>::Some(__eris_raw_ref(self.ptr + idx * 64))
+    }
+}
+"#;
+
+const PRELUDE_BINARYHEAP: &str = r#"
+pub struct BinaryHeap<T, RefT> {
+    pub ptr: i64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+impl<T, RefT> BinaryHeap<T, RefT> {
+    pub fn new() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn default() -> Self {
+        Self { ptr: 0, len: 0, cap: 0 }
+    }
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut h = Self { ptr: 0, len: 0, cap: 0 };
+        let req = cap as i64;
+        if req > 0 {
+            let mut c: i64 = 8;
+            while c < req {
+                c *= 2;
+            }
+            h.grow(c);
+        }
+        h
+    }
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    pub fn grow(&mut self, new_cap: i64) {
+        let np = __eris_alloc(new_cap * 64);
+        let mut i: i64 = 0;
+        while i < self.len {
+            let mut q: i64 = 0;
+            while q < 8 {
+                let off = i * 64 + q * 8;
+                __eris_store64(np, off, __eris_load64(self.ptr, off));
+                q += 1;
+            }
+            i += 1;
+        }
+        if self.cap > 0 {
+            __eris_dealloc(self.ptr);
+        }
+        self.ptr = np;
+        self.cap = new_cap;
+    }
+    pub fn load_at(&self, idx: i64) -> Option<T> {
+        __eris_opt_some_from_slot(self.ptr, idx)
+    }
+    pub fn swap_slots(&mut self, a: i64, b: i64) {
+        let mut q: i64 = 0;
+        while q < 8 {
+            let oa = a * 64 + q * 8;
+            let ob = b * 64 + q * 8;
+            let va = __eris_load64(self.ptr, oa);
+            let vb = __eris_load64(self.ptr, ob);
+            __eris_store64(self.ptr, oa, vb);
+            __eris_store64(self.ptr, ob, va);
+            q += 1;
+        }
+    }
+    pub fn push(&mut self, item: T) {
+        if self.len >= self.cap {
+            let nc = if self.cap == 0 { 8 } else { self.cap * 2 };
+            self.grow(nc);
+        }
+        let mut idx = self.len;
+        __eris_slot_store(self.ptr, idx, item);
+        self.len += 1;
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if self.load_at(idx).unwrap() > self.load_at(parent).unwrap() {
+                self.swap_slots(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+    pub fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return Option::<T>::None;
+        }
+        let top = __eris_opt_some_from_slot(self.ptr, 0);
+        self.len -= 1;
+        if self.len > 0 {
+            let last = self.len;
+            let mut q: i64 = 0;
+            while q < 8 {
+                __eris_store64(self.ptr, q * 8, __eris_load64(self.ptr, last * 64 + q * 8));
+                q += 1;
+            }
+            let mut idx: i64 = 0;
+            loop {
+                let left = idx * 2 + 1;
+                if left >= self.len {
+                    break;
+                }
+                let right = left + 1;
+                let mut best = left;
+                if right < self.len && self.load_at(right).unwrap() > self.load_at(left).unwrap() {
+                    best = right;
+                }
+                if self.load_at(best).unwrap() > self.load_at(idx).unwrap() {
+                    self.swap_slots(idx, best);
+                    idx = best;
+                } else {
+                    break;
+                }
+            }
+        }
+        top
+    }
+    pub fn peek(&self) -> Option<RefT> {
+        if self.len == 0 {
+            return Option::<RefT>::None;
+        }
+        Option::<RefT>::Some(__eris_raw_ref(self.ptr))
+    }
+}
+"#;
+
 /// Detect referenced stdlib prelude types (`Option`, `Result`, `Vec`, `Box`, `String`, `OptionI64`, `VecI64`)
 /// that are not already defined by user code, qualify bare `Some`/`None`/`Ok`/`Err` constructors when
 /// safe, and prepend only the referenced prelude definitions.
@@ -4953,6 +5297,33 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
                 }
             }
 
+            // Rewrite `.parse::<T>()` (and `.parse()` with typed `let` binding) -> `.__eris_parse_<T>()`
+            if i > 0 && tokens[i - 1].is_punct(".") && tokens[i].is_ident("parse") {
+                if i + 5 < n
+                    && tokens[i + 1].is_punct("::")
+                    && tokens[i + 2].is_punct("<")
+                    && tokens[i + 3].kind == PreTokKind::Ident
+                    && matches!(tokens[i + 3].text.as_str(), "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8")
+                    && tokens[i + 4].is_punct(">")
+                    && tokens[i + 5].kind == PreTokKind::LParen
+                {
+                    out.push(PreTok::ident(&format!("__eris_parse_{}", tokens[i + 3].text)));
+                    did_rewrite = true;
+                    i += 5;
+                    continue;
+                }
+                if i + 2 < n && tokens[i + 1].kind == PreTokKind::LParen && tokens[i + 2].kind == PreTokKind::RParen {
+                    if let Some((ref t_ty, _)) = cur_let_res_ty {
+                        if matches!(t_ty.as_str(), "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
+                            out.push(PreTok::ident(&format!("__eris_parse_{}", t_ty)));
+                            did_rewrite = true;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // Check bare `Some(...)`, `None`, `Ok(...)`, `Err(...)` inside function bodies.
             if tokens[i].kind == PreTokKind::Ident {
                 let prev_blocks = i > 0
@@ -5040,6 +5411,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
     let mut need_opt_str = false;
     let mut has_opt_usize_alias = false;
     let mut has_opt_str_alias = false;
+    let mut need_res_parse: HashSet<&str> = HashSet::new();
+    let mut has_res_parse_alias: HashSet<&str> = HashSet::new();
     for (idx, t) in out.iter().enumerate() {
         if t.kind != PreTokKind::Ident {
             continue;
@@ -5048,12 +5421,22 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
             has_opt_usize_alias = true;
         } else if t.text == "__eris_opt_str" {
             has_opt_str_alias = true;
+        } else if let Some(suf) = t.text.strip_prefix("__eris_res_") {
+            if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
+                has_res_parse_alias.insert(suf);
+            }
         }
         if idx > 0 && out[idx - 1].is_punct(".") && idx + 1 < out.len() && out[idx + 1].kind == PreTokKind::LParen {
             if matches!(t.text.as_str(), "find" | "rfind") {
                 need_opt_usize = true;
             } else if matches!(t.text.as_str(), "strip_prefix" | "strip_suffix") {
                 need_opt_str = true;
+            } else if t.text == "to_string" {
+                referenced.insert("String");
+            } else if let Some(suf) = t.text.strip_prefix("__eris_parse_") {
+                if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8") {
+                    need_res_parse.insert(suf);
+                }
             }
         }
         // Ignore `.Option` / `.Box` field names or `Enum::Box` variant names!
@@ -5062,13 +5445,31 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         }
         if matches!(
             t.text.as_str(),
-            "Option" | "Result" | "Vec" | "Box" | "String" | "HashMap" | "HashSet" | "OptionI64" | "VecI64"
+            "Option"
+                | "Result"
+                | "Vec"
+                | "Box"
+                | "String"
+                | "HashMap"
+                | "HashSet"
+                | "VecDeque"
+                | "BinaryHeap"
+                | "OptionI64"
+                | "VecI64"
         ) {
             referenced.insert(t.text.as_str());
         }
     }
-    if referenced.contains("HashMap") || need_opt_usize || need_opt_str {
+    if referenced.contains("HashMap")
+        || referenced.contains("VecDeque")
+        || referenced.contains("BinaryHeap")
+        || need_opt_usize
+        || need_opt_str
+    {
         referenced.insert("Option");
+    }
+    if !need_res_parse.is_empty() {
+        referenced.insert("Result");
     }
 
     let mut prelude = String::new();
@@ -5080,6 +5481,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         ("String", PRELUDE_STRING),
         ("HashMap", PRELUDE_HASHMAP),
         ("HashSet", PRELUDE_HASHSET),
+        ("VecDeque", PRELUDE_VECDEQUE),
+        ("BinaryHeap", PRELUDE_BINARYHEAP),
         ("OptionI64", PRELUDE_OPTION_I64),
         ("VecI64", PRELUDE_VEC_I64),
     ];
@@ -5089,6 +5492,10 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
             prelude.push_str("\n\n");
         }
     }
+    let need_res_order: Vec<&'static str> = ["i64", "i32", "isize", "u64", "u32", "usize", "u8"]
+        .into_iter()
+        .filter(|&ty| need_res_parse.contains(ty) && !has_res_parse_alias.contains(ty))
+        .collect();
     if need_opt_usize && !has_opt_usize_alias && !user_defined.contains("Option") {
         if let Ok(extra) = lex_pre_tokens("type __eris_opt_usize = Option<usize>;") {
             out.extend(extra);
@@ -5099,6 +5506,14 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         if let Ok(extra) = lex_pre_tokens("type __eris_opt_str = Option<&str>;") {
             out.extend(extra);
             did_rewrite = true;
+        }
+    }
+    if !user_defined.contains("Result") {
+        for ty in need_res_order {
+            if let Ok(extra) = lex_pre_tokens(&format!("type __eris_res_{} = Result<{}, i64>;", ty, ty)) {
+                out.extend(extra);
+                did_rewrite = true;
+            }
         }
     }
 
@@ -5122,6 +5537,8 @@ fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
     generic_names.insert("Box");
     generic_names.insert("HashMap");
     generic_names.insert("HashSet");
+    generic_names.insert("VecDeque");
+    generic_names.insert("BinaryHeap");
 
     let n = tokens.len();
     for i in 0..n {
@@ -5216,8 +5633,10 @@ fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
                                 || tokens[s].kind == PreTokKind::LBracket)
                     };
                     let is_hashmap_2arg = t.text == "HashMap" && args.len() == 2;
+                    let is_vecdeque_1arg = t.text == "VecDeque" && args.len() == 1;
+                    let is_bheap_1arg = t.text == "BinaryHeap" && args.len() == 1;
                     let has_complex = args.iter().any(|&(s, e)| is_complex_arg(s, e));
-                    if has_complex || is_hashmap_2arg {
+                    if has_complex || is_hashmap_2arg || is_vecdeque_1arg || is_bheap_1arg {
                         // Emit `Name` + optional `::` + `<`
                         for tok in &tokens[i..=lt] {
                             out.push(tok.clone());
@@ -5240,9 +5659,10 @@ fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
                                 }
                             }
                         }
-                        if is_hashmap_2arg {
-                            // Append hoisted `RefV = &V` and `RefMutV = &mut V` type args matching `Option<&V>`'s alias hash!
-                            let (vs, ve) = args[1];
+                        if is_hashmap_2arg || is_vecdeque_1arg || is_bheap_1arg {
+                            // Append hoisted `RefT = &T` (and `RefMutT = &mut T` for HashMap/VecDeque)
+                            // matching `Option<&T>` / `Option<&mut T>` alias hashes!
+                            let (vs, ve) = if is_hashmap_2arg { args[1] } else { args[0] };
                             let mut ref_toks = vec![PreTok::punct("&")];
                             ref_toks.extend_from_slice(&tokens[vs..ve]);
                             let ref_rendered = render_tokens(&ref_toks);
@@ -5251,18 +5671,20 @@ fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
                             if hoisted_seen.insert(ref_alias.clone()) {
                                 hoisted_order.push((ref_alias.clone(), ref_rendered));
                             }
-                            let mut mut_toks = vec![PreTok::punct("&"), PreTok::ident("mut")];
-                            mut_toks.extend_from_slice(&tokens[vs..ve]);
-                            let mut_rendered = render_tokens(&mut_toks);
-                            let mut_h = crate::bytecode::fnv1a_32(mut_rendered.as_bytes());
-                            let mut_alias = format!("__eris_ta_{:08x}", mut_h);
-                            if hoisted_seen.insert(mut_alias.clone()) {
-                                hoisted_order.push((mut_alias.clone(), mut_rendered));
-                            }
                             out.push(PreTok::punct(","));
                             out.push(PreTok::ident(&ref_alias));
-                            out.push(PreTok::punct(","));
-                            out.push(PreTok::ident(&mut_alias));
+                            if is_hashmap_2arg || is_vecdeque_1arg {
+                                let mut mut_toks = vec![PreTok::punct("&"), PreTok::ident("mut")];
+                                mut_toks.extend_from_slice(&tokens[vs..ve]);
+                                let mut_rendered = render_tokens(&mut_toks);
+                                let mut_h = crate::bytecode::fnv1a_32(mut_rendered.as_bytes());
+                                let mut_alias = format!("__eris_ta_{:08x}", mut_h);
+                                if hoisted_seen.insert(mut_alias.clone()) {
+                                    hoisted_order.push((mut_alias.clone(), mut_rendered));
+                                }
+                                out.push(PreTok::punct(","));
+                                out.push(PreTok::ident(&mut_alias));
+                            }
                         }
                         if close_is_shr {
                             out.push(PreTok::punct(">>"));

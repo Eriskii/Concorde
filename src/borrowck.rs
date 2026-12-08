@@ -140,6 +140,12 @@ const BCK_HASH_SPLIT_AT_MUT: u32 = 0xa95e_3cbc;
 const BCK_HASH_GET_MUT: u32 = 0x4f8c_06ae;
 const BCK_HASH_EXTEND_FROM_SLICE: u32 = 0xfd0c_af53;
 const BCK_HASH_CHUNKS_MUT: u32 = 0x3dc6_ed7a;
+const BCK_HASH_PUSH_BACK: u32 = 0xd87b_08d5;
+const BCK_HASH_PUSH_FRONT: u32 = 0x869b_9bc1;
+const BCK_HASH_POP_FRONT: u32 = 0xcd40_a8e0;
+const BCK_HASH_POP_BACK: u32 = 0xff8b_d52a;
+const BCK_HASH_FRONT_MUT: u32 = 0x5ebd_4079;
+const BCK_HASH_BACK_MUT: u32 = 0x356b_5cdf;
 
 const BCK_HASH_PRINTLN: u32 = 0x18bf_f8a6;
 const BCK_HASH_EPRINTLN: u32 = 0xf275_020d;
@@ -151,6 +157,7 @@ const BCK_HASH_ASSERT_EQ: u32 = 0xd1be_88ee;
 const BCK_HASH_ASSERT_NE: u32 = 0xb5ad_13b9;
 const BCK_HASH_DBG: u32 = 0xc64c_b42c;
 const BCK_HASH_ERIS_WRITE_I64: u32 = 0xe5db_0862;
+const BCK_HASH_ERIS_FMT_PUSH: u32 = 0xbbaa_532d;
 
 // --- Flat `#[repr(C)]` GPU Structs (1:1 parity with `src/shaders/borrowck.metal`) ---
 
@@ -888,6 +895,12 @@ fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_GET_MUT
             | BCK_HASH_EXTEND_FROM_SLICE
             | BCK_HASH_CHUNKS_MUT
+            | BCK_HASH_PUSH_BACK
+            | BCK_HASH_PUSH_FRONT
+            | BCK_HASH_POP_FRONT
+            | BCK_HASH_POP_BACK
+            | BCK_HASH_FRONT_MUT
+            | BCK_HASH_BACK_MUT
     )
 }
 
@@ -2057,7 +2070,7 @@ fn cpu_scan_expr(
                 }
                 call_stack[call_sp] = CpuCallFrame {
                     paren_depth,
-                    is_borrow_macro: u32::from(fn_hash == BCK_HASH_ERIS_WRITE_I64),
+                    is_borrow_macro: u32::from(fn_hash == BCK_HASH_ERIS_WRITE_I64 || fn_hash == BCK_HASH_ERIS_FMT_PUSH),
                     propagate_ref_target: prop_tgt,
                     ..Default::default()
                 };
@@ -4521,6 +4534,13 @@ mod tests {
             (b"get_mut", BCK_HASH_GET_MUT),
             (b"extend_from_slice", BCK_HASH_EXTEND_FROM_SLICE),
             (b"chunks_mut", BCK_HASH_CHUNKS_MUT),
+            (b"push_back", BCK_HASH_PUSH_BACK),
+            (b"push_front", BCK_HASH_PUSH_FRONT),
+            (b"pop_front", BCK_HASH_POP_FRONT),
+            (b"pop_back", BCK_HASH_POP_BACK),
+            (b"front_mut", BCK_HASH_FRONT_MUT),
+            (b"back_mut", BCK_HASH_BACK_MUT),
+            (b"__eris_fmt_push", BCK_HASH_ERIS_FMT_PUSH),
             (b"HashMap", BCK_HASH_HASHMAP),
             (b"HashSet", BCK_HASH_HASHSET),
             (b"println", BCK_HASH_PRINTLN),

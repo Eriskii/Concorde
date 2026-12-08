@@ -1215,6 +1215,24 @@ fn gauntlet_21_text_analytics_csel() {
 }
 
 #[test]
+fn gauntlet_22_bfs_priority_format_parse() {
+    verify_example_against_rustc("examples/bfs_priority_format_parse.rs", "bfs_priority_format_parse");
+    // Verify borrowck catches mutating a VecDeque while borrowed!
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_m19_vecdeque.rs");
+    fs::write(
+        &bad,
+        "use std::collections::VecDeque;\nfn main() { let mut q: VecDeque<i64> = VecDeque::new(); q.push_back(1); let r = &q; q.push_front(2); println!(\"{}\", r.len()); }\n",
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, true);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "push_front while VecDeque is borrowed must fail borrowck");
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

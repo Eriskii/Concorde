@@ -2394,6 +2394,8 @@ mod tests {
             "fe_emit_str_strip",
             "fe_emit_str_lines_step",
             "fe_emit_str_ws_step",
+            "fe_emit_fmt_push",
+            "fe_emit_str_parse_int",
             "fe_emit_seq_pred",
             "fe_emit_seq_swap",
             "fe_emit_seq_reverse",

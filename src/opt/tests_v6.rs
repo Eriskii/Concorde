@@ -323,3 +323,147 @@ fn test_opt_m27_const_index_mem_folding() {
         }
     }
 }
+
+fn optimize_gpu_if_avail(prog: &CompiledProgram) -> Option<CompiledProgram> {
+    let mut ctx = MetalContext::new(&[("scan.metal", scan::SHADER_SCAN)], scan::SCAN_KERNELS).ok()?;
+    ctx.add_library("opt", &[("opt.metal", OPT_SHADER_SRC)], OPT_KERNELS).ok()?;
+    Some(optimize_on_ctx(&ctx, prog).unwrap().0)
+}
+
+#[test]
+fn test_opt_m29_redundant_and_mask_and_clobbered_cse() {
+    // 1. Multi-hop redundant AND_MASK #32 (`BIT_NOT -> AND_MASK #32 -> BIT_AND -> BIT_XOR -> ADD -> AND_MASK #32`)
+    //    collapses to a single final AND_MASK #32!
+    let mask_chain = vec![
+        encode_insn(OP_BIT_NOT, 3, 0, 0, 0),
+        encode_insn(OP_AND_MASK, 3, 3, 0, 32),
+        encode_insn(OP_BIT_AND, 3, 3, 1, 0),
+        encode_insn(OP_BIT_XOR, 4, 2, 3, 0),
+        encode_insn(OP_ADD, 5, 0, 4, 0),
+        encode_insn(OP_AND_MASK, 5, 5, 0, 32),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    // 2. Negative test: AND_MASK #32 followed by LSHR_IMM #1 MUST be preserved (upper bits shift into low bits!).
+    let mask_keep = vec![
+        encode_insn(OP_BIT_NOT, 2, 0, 0, 0),
+        encode_insn(OP_AND_MASK, 2, 2, 0, 32),
+        encode_insn(OP_LSHR_IMM, 3, 2, 0, 1),
+        encode_insn(OP_AND_MASK, 3, 3, 0, 32),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    // 3. Clobbered-temp `ADD_IMM r2, r0, -1; LOAD_IDX64 r3, [r1 + r2*8]` repeated CSE eliminates duplicate load!
+    let clob_cse = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 64),
+        encode_insn(OP_STORE64, 1, 0, 0, 16),
+        encode_insn(OP_ADD_IMM, 2, 0, 0, -1),
+        encode_insn(OP_LOAD_IDX64, 3, 1, 2, 0),
+        encode_insn(OP_ADD_IMM, 2, 0, 0, -1),
+        encode_insn(OP_LOAD_IDX64, 4, 1, 2, 0),
+        encode_insn(OP_ADD, 5, 3, 4, 0),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    let prog =
+        make_prog(vec![("mask_chain", 3, 6, mask_chain), ("mask_keep", 1, 4, mask_keep), ("clob_cse", 1, 6, clob_cse)]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Some(gpu_opt) = optimize_gpu_if_avail(&prog) {
+        assert_eq!(opt.code, gpu_opt.code, "GPU vs CPU parity failed on M29 mask/CSE test");
+    }
+    assert_eq!(
+        count_op(fn_code(&opt, "mask_chain"), OP_AND_MASK),
+        1,
+        "expected intermediate AND_MASK #32 eliminated:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(fn_code(&opt, "mask_keep"), OP_AND_MASK),
+        1, // Wait: second AND_MASK #32 after LSHR_IMM #1 of 32-bit value is redundant (zero_hi=31<=32), first MUST stay!
+        "expected first AND_MASK #32 preserved before LSHR_IMM #1:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(fn_code(&opt, "clob_cse"), OP_LOAD_IDX64),
+        1,
+        "expected duplicate clobbered-temp LOAD_IDX64 CSE'd:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &(a, b, c) in &[(0x1_0000_0005i64, 0x2_0000_00FF, 0x3_0000_0F0F), (-1, 0x12345678, -99)] {
+        let e1 = vm::execute(&prog, "mask_chain", &[a, b, c]).unwrap();
+        assert_eq!(vm::execute(&opt, "mask_chain", &[a, b, c]).unwrap(), e1);
+        assert_eq!(jit.call("mask_chain", &[a, b, c]).unwrap(), e1);
+        let e2 = vm::execute(&prog, "mask_keep", &[a]).unwrap();
+        assert_eq!(vm::execute(&opt, "mask_keep", &[a]).unwrap(), e2);
+        assert_eq!(jit.call("mask_keep", &[a]).unwrap(), e2);
+    }
+    for &i in &[3i64, 4] {
+        let e3 = vm::execute(&prog, "clob_cse", &[i]).unwrap();
+        assert_eq!(vm::execute(&opt, "clob_cse", &[i]).unwrap(), e3);
+        assert_eq!(jit.call("clob_cse", &[i]).unwrap(), e3);
+    }
+}
+
+#[test]
+fn test_opt_m29_straight_line_alloca_hoist_and_escape_safety() {
+    // 1. Loop-inside 16-byte ALLOCA overwritten by 2 straight-line STORE64s + copied to r5 + r4 redefined -> HOISTED!
+    let hoist_ok = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 16),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0), // i = 0
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 0), // acc = 0
+        encode_insn(OP_CMP_JZ, 2, 0, CMP_COND_LT, 12),
+        encode_insn(OP_ALLOCA, 4, 0, 0, 16), // loop-inside temp ALLOCA (redefined below!)
+        encode_insn(OP_STORE64, 4, 2, 0, 0),
+        encode_insn(OP_STORE64, 4, 0, 0, 8),
+        encode_insn(OP_MOV, 5, 4, 0, 0),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 1),
+        encode_insn(OP_LOAD64, 6, 5, 0, 0),
+        encode_insn(OP_LOAD64, 5, 5, 0, 8), // redefines r5!
+        encode_insn(OP_ADD, 3, 3, 6, 0),
+        encode_insn(OP_ADD, 3, 3, 5, 0),
+        encode_insn(OP_ADD_IMM, 2, 2, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -11),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    // 2. Negative test: escaping ALLOCA stored to outer buffer MUST NOT be hoisted!
+    let hoist_escape = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 64), // stores pointers per iteration
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_CMP_JZ, 2, 0, CMP_COND_LT, 7),
+        encode_insn(OP_ALLOCA, 3, 0, 0, 16),
+        encode_insn(OP_STORE64, 3, 2, 0, 0),
+        encode_insn(OP_STORE64, 3, 0, 0, 8),
+        encode_insn(OP_STORE_IDX64, 1, 2, 3, 0), // escapes `r3` to memory!
+        encode_insn(OP_ADD_IMM, 2, 2, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -6),
+        encode_insn(OP_LOAD64, 4, 1, 0, 0),
+        encode_insn(OP_LOAD64, 5, 1, 0, 8),
+        encode_insn(OP_LOAD64, 4, 4, 0, 0),
+        encode_insn(OP_LOAD64, 5, 5, 0, 0),
+        encode_insn(OP_ADD, 4, 4, 5, 0),
+        encode_insn(OP_RET, 4, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![("hoist_ok", 1, 7, hoist_ok), ("hoist_escape", 1, 6, hoist_escape)]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Some(gpu_opt) = optimize_gpu_if_avail(&prog) {
+        assert_eq!(opt.code, gpu_opt.code, "GPU vs CPU parity failed on M29 alloca hoist test");
+    }
+    let f_ok = fn_code(&opt, "hoist_ok");
+    assert_eq!((f_ok[0] & 0xFF) as u8, OP_ALLOCA, "expected hoisted ALLOCA at pc=0:\n{}", vm::disassemble(&opt));
+    assert_eq!((f_ok[1] & 0xFF) as u8, OP_ALLOCA, "expected both ALLOCAs at entry:\n{}", vm::disassemble(&opt));
+    let f_esc = fn_code(&opt, "hoist_escape");
+    assert_ne!(
+        (f_esc[1] & 0xFF) as u8,
+        OP_ALLOCA,
+        "escaping ALLOCA must NOT be hoisted to entry:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &n in &[2i64, 4] {
+        for name in &["hoist_ok", "hoist_escape"] {
+            let exp = vm::execute(&prog, name, &[n]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[n]).unwrap(), exp, "{name}({n}) vm");
+            assert_eq!(jit.call(name, &[n]).unwrap(), exp, "{name}({n}) jit");
+        }
+    }
+}

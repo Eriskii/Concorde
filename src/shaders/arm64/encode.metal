@@ -532,6 +532,22 @@ inline uint a64_ret() {
     return 0xD65F03C0u;
 }
 
+// FMOV Dd, #imm8 (8-bit AArch64 modified IEEE-754 double immediate)
+inline uint a64_fmov_d_imm(uint dd, uint imm8) {
+    return 0x1E601000u | ((imm8 & 0xFFu) << 13) | (dd & 31u);
+}
+
+// Returns 0..=255 if `bits` fits AArch64 `FMOV Dd, #imm8`, else 0xFFFFFFFFu.
+inline uint a64_encode_f64_imm8(ulong bits) {
+    if ((bits & 0x0000FFFFFFFFFFFFUL) != 0UL) return 0xFFFFFFFFu;
+    uint exp = uint((bits >> 52) & 0x7FFUL);
+    if (exp < 1020u || exp > 1027u) return 0xFFFFFFFFu;
+    uint sign = uint((bits >> 63) & 1UL);
+    uint bcd = (exp - 1020u) ^ 4u;
+    uint mant4 = uint((bits >> 48) & 0xFUL);
+    return (sign << 7) | (bcd << 4) | mant4;
+}
+
 inline uint a64_nop() {
     return 0xD503201Fu;
 }

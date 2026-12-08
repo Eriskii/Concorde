@@ -247,15 +247,15 @@ pub(super) fn is_dead_from(
         sp -= 1;
         let mut q = stack[sp] as usize;
         while q < n {
-            steps += 1;
-            if steps > 384 {
-                return false;
-            }
             let w = code[base + q];
             let op = (w & 0xFF) as u8;
             if op == OP_NOP {
                 q += 1;
                 continue;
+            }
+            steps += 1;
+            if steps > 512 {
+                return false;
             }
             if insn_reads(w, reg) {
                 return false;

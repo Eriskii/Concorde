@@ -330,14 +330,14 @@ static bool opt_is_dead_from(
         sp -= 1u;
         uint q = uint(stack[sp]);
         while (q < n) {
-            steps += 1u;
-            if (steps > 384u) return false;
             ulong w = code[base + q];
             uint op = opt_op(w);
             if (op == OP_NOP) {
                 q += 1u;
                 continue;
             }
+            steps += 1u;
+            if (steps > 512u) return false;
             if (opt_insn_reads(w, reg)) return false;
             if (op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) break;
             if (op == OP_JMP) {

@@ -11,10 +11,11 @@ kernel void arm64_measure_insns(
 
     uint count = 0u;
     Arm64FnMeta fn = Arm64FnMeta{0u, 0xFFFFFFFFu, 0u, 256u};
+    bool shrink = false;
     uint fid = a64_find_fn(fn_metas, num_fns, gid);
     if (fid != 0xFFFFFFFFu) {
         fn = fn_metas[fid];
-        bool shrink = (fn.max_regs & A64_FN_SHRINK_WRAP) != 0u;
+        shrink = (fn.max_regs & A64_FN_SHRINK_WRAP) != 0u;
         uint prolog_gid = shrink ? (fn.pc + 2u) : fn.pc;
         if (gid == prolog_gid) {
             count += a64_count_prologue(fn);
@@ -31,21 +32,41 @@ kernel void arm64_measure_insns(
     uint c  = uint((word >> 24) & 0xFFUL);
     int imm = as_type<int>(uint(word >> 32));
     bool short_br = (fn.code_len <= A64_SHORT_FN_MAX);
+    uint fn_end = (fn.code_len == 0xFFFFFFFFu) ? total_insns : (fn.pc + fn.code_len);
 
     switch (op) {
         case OP_NOP:
             count += 1u;
             break;
-        case OP_LOAD_IMM:
-            if (a64_is_fp_reg(fn, a)) {
+        case OP_LOAD_IMM: {
+            bool next_hi = (gid + 1u < fn_end) && (!shrink || gid + 1u != fn.pc + 2u) &&
+                (uint(mir_code[gid + 1u] & 0xFFUL) == OP_LOAD_HI32) &&
+                (uint((mir_code[gid + 1u] >> 8) & 0xFFUL) == a);
+            if (next_hi) {
+                uint hi = uint(mir_code[gid + 1u] >> 32);
+                ulong bits = ulong(as_type<uint>(imm)) | (ulong(hi) << 32);
+                if (a64_is_fp_reg(fn, a)) {
+                    count += (bits == 0UL || a64_encode_f64_imm8(bits) != 0xFFFFFFFFu)
+                        ? 1u : (a64_count_load_u64(bits) + 1u);
+                } else {
+                    count += a64_count_load_u64(bits) + a64_count_store_vr(fn, a);
+                }
+            } else if (a64_is_fp_reg(fn, a)) {
                 count += (imm == 0) ? 1u : (a64_count_load_imm32(imm) + 1u);
             } else {
                 count += a64_count_load_imm32(imm) + a64_count_store_vr(fn, a);
             }
             break;
-        case OP_LOAD_HI32:
-            count += a64_count_load_vr(fn, a) + ((imm == 0) ? 1u : 2u) + a64_count_store_vr(fn, a);
+        }
+        case OP_LOAD_HI32: {
+            bool prev_imm = (gid > fn.pc) && (!shrink || gid != fn.pc + 2u) &&
+                (uint(mir_code[gid - 1u] & 0xFFUL) == OP_LOAD_IMM) &&
+                (uint((mir_code[gid - 1u] >> 8) & 0xFFUL) == a);
+            if (!prev_imm) {
+                count += a64_count_load_vr(fn, a) + ((imm == 0) ? 1u : 2u) + a64_count_store_vr(fn, a);
+            }
             break;
+        }
         case OP_MOV:
             if (a == b) {
                 count += 0u;

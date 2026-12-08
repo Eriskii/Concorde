@@ -204,3 +204,122 @@ inline void opt_record_entry_chk(thread OptIterState& st, uint a, uint b) {
         st.entry_chk_cnt = uchar(idx + 1u);
     }
 }
+
+inline bool opt_try_fuse_tbz(
+    device ulong*        scratch_code,
+    uint                 base,
+    uint                 n,
+    uint                 pc,
+    uint                 a,
+    uint                 src,
+    uint                 bit,
+    thread const OptIterState& st,
+    thread uint&         out_next_pc
+) {
+    if (st.iter_idx < 2u) return false;
+    uint next_pc = pc + 1u;
+    while (next_pc < n && opt_op(scratch_code[base + next_pc]) == OP_NOP && !opt_is_bit(st.leader_bits, next_pc)) {
+        next_pc++;
+    }
+    if (next_pc >= n || opt_is_bit(st.leader_bits, next_pc)) return false;
+    ulong nw = scratch_code[base + next_pc];
+    uint nop = opt_op(nw);
+    uint na = opt_a(nw);
+    uint nb = opt_b(nw);
+    uint nc = opt_c(nw);
+    int jrel = opt_imm(nw);
+    bool is_nz = false;
+    OptSelectMatch sm_chk;
+    if ((nop == OP_JZ || nop == OP_JNZ) && na == a &&
+        !opt_match_select_diamond(scratch_code, base, n, st.target_bits, next_pc, sm_chk)) {
+        is_nz = (nop == OP_JNZ);
+    } else if (nop == OP_CMP_JZ && na == a &&
+               (nc & (CMP_FLAG_FLOAT | CMP_FLAG_IMM_SH12)) == 0u &&
+               (nc & CMP_FLAG_IMM8) != 0u && nb == 0u &&
+               ((nc & 7u) == CMP_COND_EQ || (nc & 7u) == CMP_COND_NE)) {
+        bool jump_if_zero = (((nc & 7u) == CMP_COND_NE) != ((nc & CMP_FLAG_JNZ) != 0u));
+        is_nz = !jump_if_zero;
+    } else {
+        return false;
+    }
+    int jtgt = int(next_pc) + jrel;
+    bool dead_after = (st.use_cnt[a] == 1u) || (
+        jtgt >= 0 && uint(jtgt) < n &&
+        opt_is_dead_from(scratch_code, base, n, st.leader_bits, next_pc + 1u, a) &&
+        opt_is_dead_from(scratch_code, base, n, st.leader_bits, uint(jtgt), a)
+    );
+    if (!dead_after) return false;
+    scratch_code[base + next_pc] = encode_insn(OP_TBZ, src, bit & 63u, is_nz ? 1u : 0u, jrel);
+    scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+    out_next_pc = next_pc;
+    return true;
+}
+
+__attribute__((noinline))
+static bool opt_is_and_mask_redundant(
+    device const ulong*        scratch_code,
+    uint                       base,
+    uint                       n,
+    uint                       pc,
+    uint                       a,
+    uint                       k,
+    thread const OptIterState& st
+) {
+    uint cur_pc = pc;
+    uint cur_r = a;
+    for (uint hop = 0u; hop < 4u; hop++) {
+        uint u_pc = cur_pc + 1u;
+        uint steps = 0u;
+        uint first_non_nop = 0xFFFFFFFFu;
+        uint found_u = 0xFFFFFFFFu;
+        while (u_pc < n && steps < 20u && !opt_is_bit(st.leader_bits, u_pc)) {
+            ulong uw = scratch_code[base + u_pc];
+            uint uop = opt_op(uw);
+            if (uop == OP_NOP) { u_pc++; continue; }
+            steps++;
+            if (first_non_nop == 0xFFFFFFFFu) first_non_nop = u_pc;
+            if (opt_insn_reads(uw, cur_r)) { found_u = u_pc; break; }
+            if (opt_insn_def(uw) == cur_r || uop == OP_JMP || uop == OP_JZ || uop == OP_JNZ ||
+                uop == OP_CMP_JZ || uop == OP_TBZ || uop == OP_RET || uop == OP_RET_VOID || uop == OP_TRAP) {
+                break;
+            }
+            u_pc++;
+        }
+        if (found_u == 0xFFFFFFFFu) return false;
+        ulong uw = scratch_code[base + found_u];
+        uint uop = opt_op(uw), ua = opt_a(uw), ub = opt_b(uw), uc = opt_c(uw);
+        int uimm = opt_imm(uw);
+        if (opt_insn_def(uw) != cur_r &&
+            !opt_is_dead_from(scratch_code, base, n, st.leader_bits, found_u + 1u, cur_r)) {
+            return false;
+        }
+        if (uop == OP_AND_MASK && ub == cur_r) {
+            uint mk = as_type<uint>(uimm);
+            mk = (mk < 1u) ? 1u : ((mk > 63u) ? 63u : mk);
+            if (mk <= k) return true;
+        }
+        if (k >= 8u && ((uop == OP_STORE8 && ub == cur_r && ua != cur_r) ||
+                        (uop == OP_STORE_IDX8 && uimm == 0 && uc == cur_r && ua != cur_r && ub != cur_r))) {
+            return true;
+        }
+        if (k >= 32u && uop == OP_ROR_IMM && uc != 0u && ub == cur_r) {
+            return true;
+        }
+        if (hop == 0u && uop == OP_BIT_AND && found_u == first_non_nop) {
+            uint other = (ub == cur_r && uc != cur_r) ? uc : ((uc == cur_r && ub != cur_r) ? ub : 0xFFFFFFFFu);
+            if (other < OPT_TRACK_REGS && st.zero_hi[other] != 0 && uint(st.zero_hi[other]) <= k) {
+                return true;
+            }
+        }
+        if (uop == OP_ADD || uop == OP_SUB || uop == OP_MUL ||
+            uop == OP_BIT_AND || uop == OP_BIT_OR || uop == OP_BIT_XOR ||
+            uop == OP_MOV || uop == OP_NEG || uop == OP_BIT_NOT ||
+            uop == OP_ADD_IMM || uop == OP_SHL_IMM) {
+            cur_r = ua;
+            cur_pc = found_u;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}

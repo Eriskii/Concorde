@@ -3,7 +3,7 @@
 use crate::bytecode::*;
 
 use super::OPT_TRACK_REGS;
-use super::analysis::OptMemState;
+use super::analysis::{OptMemState, insn_def, insn_reads, is_dead_from};
 use super::inline_pass::is_bit;
 
 #[derive(Clone, Copy)]
@@ -277,4 +277,157 @@ impl OptIterState {
             self.entry_chk_cnt += 1;
         }
     }
+}
+
+/// Fuse `(src & (1 << bit)) ==/!= 0` + branch (`OP_JZ`/`OP_JNZ`/`OP_CMP_JZ(a, #0, EQ|NE)`)
+/// into a single `OP_TBZ` on `iter_idx >= 2` (after iter 0..1 if-conversion / select-diamond fusion).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fuse_tbz(
+    scratch_code: &mut [u64],
+    base: usize,
+    n: usize,
+    pc: usize,
+    a: u8,
+    src: u8,
+    bit: u8,
+    st: &OptIterState,
+) -> Option<usize> {
+    if st.iter_idx < 2 {
+        return None;
+    }
+    let mut next_pc = pc + 1;
+    while next_pc < n && (scratch_code[base + next_pc] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, next_pc) {
+        next_pc += 1;
+    }
+    if next_pc >= n || is_bit(&st.leader_bits, next_pc) {
+        return None;
+    }
+    let (nop, na, nb, nc, jrel) = decode_insn(scratch_code[base + next_pc]);
+    let is_nz = if (nop == OP_JZ || nop == OP_JNZ)
+        && na == a
+        && match_select_diamond(scratch_code, base, n, &st.target_bits, next_pc).is_none()
+    {
+        nop == OP_JNZ
+    } else if nop == OP_CMP_JZ
+        && na == a
+        && (nc & (CMP_FLAG_FLOAT | CMP_FLAG_IMM_SH12)) == 0
+        && (nc & CMP_FLAG_IMM8) != 0
+        && nb == 0
+        && ((nc & 7) == CMP_COND_EQ || (nc & 7) == CMP_COND_NE)
+    {
+        !(((nc & 7) == CMP_COND_NE) ^ ((nc & CMP_FLAG_JNZ) != 0))
+    } else {
+        return None;
+    };
+    let jtgt = (next_pc as i32) + jrel;
+    let dead_after = st.use_cnt[a as usize] == 1
+        || (jtgt >= 0
+            && (jtgt as usize) < n
+            && is_dead_from(scratch_code, base, n, &st.leader_bits, next_pc + 1, a)
+            && is_dead_from(scratch_code, base, n, &st.leader_bits, jtgt as usize, a));
+    if !dead_after {
+        return None;
+    }
+    scratch_code[base + next_pc] = encode_insn(OP_TBZ, src, bit & 63, u8::from(is_nz), jrel);
+    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+    Some(next_pc)
+}
+
+/// Opt v7-B: Returns `true` when `OP_AND_MASK a, b, #k` at `pc` is redundant because `a`'s sole
+/// consumer chain (up to 4 low-bits-preserving hops in the same basic block) only observes low `k` bits.
+pub(super) fn is_and_mask_redundant(
+    scratch_code: &[u64],
+    base: usize,
+    n: usize,
+    pc: usize,
+    a: u8,
+    k: u32,
+    st: &OptIterState,
+) -> bool {
+    let mut cur_pc = pc;
+    let mut cur_r = a;
+    for hop in 0..4usize {
+        let mut u_pc = cur_pc + 1;
+        let mut steps = 0usize;
+        let mut first_non_nop = usize::MAX;
+        let mut found_u = usize::MAX;
+        while u_pc < n && steps < 20 && !is_bit(&st.leader_bits, u_pc) {
+            let uw = scratch_code[base + u_pc];
+            let uop = (uw & 0xFF) as u8;
+            if uop == OP_NOP {
+                u_pc += 1;
+                continue;
+            }
+            steps += 1;
+            if first_non_nop == usize::MAX {
+                first_non_nop = u_pc;
+            }
+            if insn_reads(uw, cur_r) {
+                found_u = u_pc;
+                break;
+            }
+            if insn_def(uw) == Some(cur_r)
+                || matches!(uop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ | OP_RET | OP_RET_VOID | OP_TRAP)
+            {
+                break;
+            }
+            u_pc += 1;
+        }
+        if found_u == usize::MAX {
+            return false;
+        }
+        let uw = scratch_code[base + found_u];
+        let (uop, ua, ub, uc, uimm) = decode_insn(uw);
+        if insn_def(uw) != Some(cur_r) && !is_dead_from(scratch_code, base, n, &st.leader_bits, found_u + 1, cur_r) {
+            return false;
+        }
+        if uop == OP_AND_MASK && ub == cur_r && (uimm as u32).clamp(1, 63) <= k {
+            return true;
+        }
+        if k >= 8
+            && ((uop == OP_STORE8 && ub == cur_r && ua != cur_r)
+                || (uop == OP_STORE_IDX8 && uimm == 0 && uc == cur_r && ua != cur_r && ub != cur_r))
+        {
+            return true;
+        }
+        if k >= 32 && uop == OP_ROR_IMM && uc != 0 && ub == cur_r {
+            return true;
+        }
+        if hop == 0 && uop == OP_BIT_AND && found_u == first_non_nop {
+            let other = if ub == cur_r && uc != cur_r {
+                Some(uc)
+            } else if uc == cur_r && ub != cur_r {
+                Some(ub)
+            } else {
+                None
+            };
+            if let Some(o) = other
+                && (o as usize) < OPT_TRACK_REGS
+                && st.zero_hi[o as usize] != 0
+                && (st.zero_hi[o as usize] as u32) <= k
+            {
+                return true;
+            }
+        }
+        if matches!(
+            uop,
+            OP_ADD
+                | OP_SUB
+                | OP_MUL
+                | OP_BIT_AND
+                | OP_BIT_OR
+                | OP_BIT_XOR
+                | OP_MOV
+                | OP_NEG
+                | OP_BIT_NOT
+                | OP_ADD_IMM
+                | OP_SHL_IMM
+        ) {
+            cur_r = ua;
+            cur_pc = found_u;
+            continue;
+        }
+        return false;
+    }
+    false
 }

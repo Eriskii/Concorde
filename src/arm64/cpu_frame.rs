@@ -652,11 +652,13 @@ pub(super) fn find_fn(fn_metas: &[Arm64FnMeta], gid: u32) -> Option<usize> {
 
 pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usize) -> u32 {
     let gid_u32 = gid as u32;
+    let total_insns = mir_code.len() as u32;
     let mut count = 0u32;
     let mut f = Arm64FnMeta { pc: 0, code_len: u32::MAX, param_count: 0, max_regs: 256 };
+    let mut shrink = false;
     if let Some(fid) = find_fn(fn_metas, gid_u32) {
         f = fn_metas[fid];
-        let shrink = (f.max_regs & A64_FN_SHRINK_WRAP) != 0;
+        shrink = (f.max_regs & A64_FN_SHRINK_WRAP) != 0;
         let prolog_gid = if shrink { f.pc + 2 } else { f.pc };
         if gid_u32 == prolog_gid {
             count += count_prologue(f);
@@ -671,17 +673,36 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
     let b = b_u8 as u32;
     let c = c_u8 as u32;
     let short_br = f.code_len <= A64_SHORT_FN_MAX;
+    let fn_end = if f.code_len == u32::MAX { total_insns } else { f.pc + f.code_len };
 
     count += match op {
         OP_NOP => 1,
         OP_LOAD_IMM => {
-            if is_fp_reg(f, a) {
+            let next_hi = gid_u32 + 1 < fn_end
+                && (!shrink || gid_u32 + 1 != f.pc + 2)
+                && ((mir_code[gid + 1] & 0xFF) as u8) == OP_LOAD_HI32
+                && (((mir_code[gid + 1] >> 8) & 0xFF) as u32) == a;
+            if next_hi {
+                let hi = (mir_code[gid + 1] >> 32) as u32;
+                let bits = (imm as u32 as u64) | ((hi as u64) << 32);
+                if is_fp_reg(f, a) {
+                    if bits == 0 || encode_f64_imm8(bits).is_some() { 1 } else { count_load_u64(bits) + 1 }
+                } else {
+                    count_load_u64(bits) + count_store_vr(f, a)
+                }
+            } else if is_fp_reg(f, a) {
                 if imm == 0 { 1 } else { count_load_imm32(imm) + 1 }
             } else {
                 count_load_imm32(imm) + count_store_vr(f, a)
             }
         }
-        OP_LOAD_HI32 => count_load_vr(f, a) + if imm == 0 { 1 } else { 2 } + count_store_vr(f, a),
+        OP_LOAD_HI32 => {
+            let prev_imm = gid_u32 > f.pc
+                && (!shrink || gid_u32 != f.pc + 2)
+                && ((mir_code[gid - 1] & 0xFF) as u8) == OP_LOAD_IMM
+                && (((mir_code[gid - 1] >> 8) & 0xFF) as u32) == a;
+            if prev_imm { 0 } else { count_load_vr(f, a) + if imm == 0 { 1 } else { 2 } + count_store_vr(f, a) }
+        }
         OP_MOV => {
             if a == b {
                 0

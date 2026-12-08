@@ -21,10 +21,11 @@ pub(super) fn emit_insn(
     let mut f = Arm64FnMeta { pc: 0, code_len: u32::MAX, param_count: 0, max_regs: 256 };
     let mut fn_pc = u32::MAX;
     let mut fn_prolog_len = 0u32;
+    let mut shrink = false;
 
     if let Some(fid) = find_fn(fn_metas, gid_u32) {
         f = fn_metas[fid];
-        let shrink = (f.max_regs & A64_FN_SHRINK_WRAP) != 0;
+        shrink = (f.max_regs & A64_FN_SHRINK_WRAP) != 0;
         fn_pc = if shrink { u32::MAX } else { f.pc };
         fn_prolog_len = count_prologue(f);
         let prolog_gid = if shrink { f.pc + 2 } else { f.pc };
@@ -41,6 +42,7 @@ pub(super) fn emit_insn(
     let b = b_u8 as u32;
     let c = c_u8 as u32;
     let short_br = f.code_len <= A64_SHORT_FN_MAX;
+    let fn_end = if f.code_len == u32::MAX { total_insns } else { f.pc + f.code_len };
 
     match op {
         OP_NOP => {
@@ -48,7 +50,32 @@ pub(super) fn emit_insn(
             pos += 1;
         }
         OP_LOAD_IMM => {
-            if is_fp_reg(f, a) {
+            let next_hi = gid_u32 + 1 < fn_end
+                && (!shrink || gid_u32 + 1 != f.pc + 2)
+                && ((mir_code[gid + 1] & 0xFF) as u8) == OP_LOAD_HI32
+                && (((mir_code[gid + 1] >> 8) & 0xFF) as u32) == a;
+            if next_hi {
+                let hi = (mir_code[gid + 1] >> 32) as u32;
+                let bits = (imm as u32 as u64) | ((hi as u64) << 32);
+                if is_fp_reg(f, a) {
+                    let da = fp_hw_reg(a);
+                    if bits == 0 {
+                        out[pos] = fmov_d_x(da, 31);
+                        pos += 1;
+                    } else if let Some(imm8) = encode_f64_imm8(bits) {
+                        out[pos] = fmov_d_imm(da, imm8 as u32);
+                        pos += 1;
+                    } else {
+                        pos = emit_load_u64(out, pos, 9, bits);
+                        out[pos] = fmov_d_x(da, 9);
+                        pos += 1;
+                    }
+                } else {
+                    let ra = dst_vr(f, a, 9);
+                    pos = emit_load_u64(out, pos, ra, bits);
+                    emit_store_vr(out, &mut pos, f, a, ra);
+                }
+            } else if is_fp_reg(f, a) {
                 let da = fp_hw_reg(a);
                 if imm == 0 {
                     out[pos] = fmov_d_x(da, 31);
@@ -65,18 +92,24 @@ pub(super) fn emit_insn(
             }
         }
         OP_LOAD_HI32 => {
-            let hi = imm as u32;
-            let ra = emit_load_vr(out, &mut pos, f, a, 9);
-            if hi == 0 {
-                out[pos] = mov_w(ra, ra);
-                pos += 1;
-            } else {
-                out[pos] = movk(ra, hi & 0xFFFF, 2);
-                pos += 1;
-                out[pos] = movk(ra, hi >> 16, 3);
-                pos += 1;
+            let prev_imm = gid_u32 > f.pc
+                && (!shrink || gid_u32 != f.pc + 2)
+                && ((mir_code[gid - 1] & 0xFF) as u8) == OP_LOAD_IMM
+                && (((mir_code[gid - 1] >> 8) & 0xFF) as u32) == a;
+            if !prev_imm {
+                let hi = imm as u32;
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                if hi == 0 {
+                    out[pos] = mov_w(ra, ra);
+                    pos += 1;
+                } else {
+                    out[pos] = movk(ra, hi & 0xFFFF, 2);
+                    pos += 1;
+                    out[pos] = movk(ra, hi >> 16, 3);
+                    pos += 1;
+                }
+                emit_store_vr(out, &mut pos, f, a, ra);
             }
-            emit_store_vr(out, &mut pos, f, a, ra);
         }
         OP_MOV => {
             if a == b {

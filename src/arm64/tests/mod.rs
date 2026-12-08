@@ -105,6 +105,15 @@ fn test_aarch64_bit_encodings() {
     assert_eq!(enc::csel(0, 1, 2, enc::COND_LT), 0x9A82_B020); // csel x0, x1, x2, lt
     assert_eq!(enc::csel(12, 13, 14, enc::COND_NE), 0x9A8E_11AC); // csel x12, x13, x14, ne
     assert_eq!(enc::fcsel(0, 1, 2, enc::COND_MI), 0x1E62_4C20); // fcsel d0, d1, d2, mi
+    assert_eq!(enc::encode_f64_imm8(1.0_f64.to_bits()), Some(0x70));
+    assert_eq!(enc::encode_f64_imm8((-1.0_f64).to_bits()), Some(0xF0));
+    assert_eq!(enc::encode_f64_imm8(2.0_f64.to_bits()), Some(0x00));
+    assert_eq!(enc::encode_f64_imm8(0.5_f64.to_bits()), Some(0x60));
+    assert_eq!(enc::encode_f64_imm8(0.0_f64.to_bits()), None);
+    assert_eq!(enc::encode_f64_imm8((-0.0_f64).to_bits()), None);
+    assert_eq!(enc::encode_f64_imm8(core::f64::consts::PI.to_bits()), None);
+    assert_eq!(enc::fmov_d_imm(0, 0x70), 0x1E6E_1000); // fmov d0, #1.0
+    assert_eq!(enc::fmov_d_imm(16, 0xF0), 0x1E7E_1010); // fmov d16, #-1.0
     assert_eq!(enc::clz_x(0, 1), 0xDAC0_1020); // clz x0, x1
     assert_eq!(enc::clz_w(0, 1), 0x5AC0_1020); // clz w0, w1
     assert_eq!(enc::clz_x(12, 13), 0xDAC0_11AC); // clz x12, x13

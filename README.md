@@ -31,12 +31,13 @@ Workload: recursive `fib(35)` + `500× Sieve(4096)` + `200× Quicksort(256)` + `
 | M10 (Load/Store Fwd + Dyn BCE + FCMP_JZ + GPR FNEG/FABS + CBZ) | 468 | 881 words (3.4 KB) | 18.47 ms | 2.83× faster | 1.14× of -O2 | 12.34 ms | 1.97 ms | 1.16 ms | 1.42 ms |
 | M13 (Multi-Ret Inline + Hoist Alloca + If-Conv + Sym CSE + Freq RegAlloc + Scratch-X0 + FP `d`-Regs) | 409 | 755 words (2.9 KB) | 17.52 ms | 3.09× faster | 1.04× of -O2 | 13.15 ms | 1.44 ms | 1.17 ms | 0.48 ms |
 | M16 (IEEE-754 `FMADD` + Auto `MADD`/`MSUB` + 15-GPR `LEAF_FAST` + 23-GPR `LEAF_23` + 7-Scratch `SCRATCH7` + Non-Leaf FP `d`-Regs) | 409 | 699 words (2.7 KB) | 16.30 ms | 3.26× faster | 1.01× of -O2 | 12.43 ms | 1.33 ms | 0.99 ms | 0.45 ms |
-| **M27 (Opt v6: Magic `UMULH` Div/Mod, `TBZ`/`TBNZ`, Dominator CSE, Entry/Transitive/Loop BCE, Const-Idx Folding, Slice-Header Promo & Backedge Inversion)** | **379** | **681 words (2.7 KB)** | **16.21 ms** | **3.28× faster** | **0.97× of -O2** | **12.34 ms** | **1.32 ms** | **0.97 ms** | **0.45 ms** |
-| `rustc -O0` (LLVM) | — | — | 53.18 ms | 1.00× | — | — | — | — | — |
-| `rustc -O2` (LLVM) | — | — | 16.66 ms | — | 1.00× | — | — | — | — |
+| M27 (Opt v6: Magic `UMULH` Div/Mod, `TBZ`/`TBNZ`, Dominator CSE, Entry/Transitive/Loop BCE, Const-Idx Folding, Slice-Header Promo & Backedge Inversion) | 379 | 681 words (2.7 KB) | 16.21 ms | 3.28× faster | 0.97× of -O2 | 12.34 ms | 1.32 ms | 0.97 ms | 0.45 ms |
+| **M29 (Opt v7 + Codegen v7: 1-insn `FMOV Dd, #imm8`/`XZR` & 64-bit `LOAD_IMM+HI32` Fusion, 4-Hop Redundant `AND_MASK` Elim, Clobbered-Temp `ADD_IMM+LOAD_IDX` CSE, Straight-Line `ALLOCA` Hoisting)** | **361** | **654 words (2.6 KB)** | **16.63 ms** | **3.26× faster** | **1.02× of -O2** | **12.58 ms** | **1.32 ms** | **0.95 ms** | **0.39 ms** |
+| `rustc -O0` (LLVM) | — | — | 54.19 ms | 1.00× | — | — | — | — | — |
+| `rustc -O2` (LLVM) | — | — | 16.30 ms | — | 1.00× | — | — | — | — |
 
-Floating-point showcase (`examples/raytracer_mandelbrot.rs` — 3D sphere raytracer + Mandelbrot + Newton-Raphson, **15 promoted hardware `d`-registers**, 2,685 MIR insns / 5,988 ARM64 words):
-- **Eris Standalone Mach-O:** **1.29 ms** (**1.03× faster** than `rustc -O0` 1.33 ms, **0.96× / faster than `rustc -O2`** 1.34 ms!).
+Floating-point showcase (`examples/raytracer_mandelbrot.rs` — 3D sphere raytracer + Mandelbrot + Newton-Raphson, **15 promoted hardware `d`-registers**, 3,065 MIR insns / 6,503 ARM64 words):
+- **Eris Standalone Mach-O:** **1.09 ms** (**1.15× faster** than `rustc -O0` 1.26 ms, **0.95× / faster than `rustc -O2`** 1.15 ms!).
 
 ## Modular Multi-Stage GPU Architecture
 
@@ -81,22 +82,22 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      closures, `&`/`&mut` references with auto-deref (including `core::ops` `&Primitive` binary auto-deref),
      `for` over ranges (`a..b`/`a..=b`), collections, and iterator adapters (`.iter()`, `.iter_mut()`, `.bytes()`, `.chars()`, `.rev()`, `.lines()`, `.split_whitespace()`, `.split(pat)`, `.windows(k)`, `.chunks(k)`, `.chunks_mut(k)`, `.enumerate()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
      and Union-Find typing.
-7. **GPU-Parallel MIR Optimizer v6 ([src/shaders/opt/](src/shaders/opt/), [src/opt/](src/opt/))**:
+7. **GPU-Parallel MIR Optimizer v7 ([src/shaders/opt/](src/shaders/opt/), [src/opt/](src/opt/))**:
    - 5-pass parallel optimizer (`opt_measure_inline` → `encode_scan_u32` → `opt_expand_inline` → `opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
      multi-return leaf function inlining (`<= 32` insns) with read-only parameter substitution, dominator-safe forward copy/constant propagation & redundant `OP_LOAD_IMM` elimination across `CMP_JZ` fallthroughs,
      fat-pointer slice-header promotion (`&[T]`/`&mut [T]` `[ptr+0]/[ptr+8]` hoisted once per function), constant-index `LOAD_IDX64`/`STORE_IDX64`/`LOAD_IDX8`/`STORE_IDX8` → `LOAD64`/`STORE64`/`LOAD8`/`STORE8` folding,
-     redundant `OP_LOAD64`/`OP_LOAD8` & store-to-load forwarding, symbolic `OP_LOAD_IDX64`/`OP_LOAD_IDX8`/`OP_BOUNDS_CHK` CSE across `ADD_IMM` offsets,
+     redundant `OP_LOAD64`/`OP_LOAD8` & store-to-load forwarding, symbolic + clobbered-temp `OP_ADD_IMM`+`OP_LOAD_IDX64`/`OP_LOAD_IDX8`/`OP_BOUNDS_CHK` CSE,
      chained `OP_ADD_IMM` collapsing & offset folding into loads/stores, power-of-2 & non-negative signed strength reduction (`SHL_IMM`/`LSHR_IMM`/`AND_MASK`) + 63-bit magic-multiplier unsigned/non-neg constant division & modulo (`OP_UDIV_IMM`/`OP_UMOD_IMM`),
-     `zero_hi` bit-width tracking (redundant mask elimination), 32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass), bit-test branch fusion (`AND_MASK`/`BIT_AND` + branch → `OP_TBZ`/`TBNZ`),
+     `zero_hi` bit-width tracking + 4-hop consumer-side redundant `OP_AND_MASK` elimination (collapsing chained 32-bit `ADD`/`MUL`/`BIT_NOT`/`BIT_AND` masks & unlocking `MADD` fusion), 32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass), bit-test branch fusion (`AND_MASK`/`BIT_AND` + branch → `OP_TBZ`/`TBNZ`),
      `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion, automatic integer `OP_MUL` + `OP_ADD`/`OP_SUB` → `OP_MADD`/`OP_MSUB` fusion,
      dominating constant (`#0..255`, `<256 -> <=255`, `CMP_FLAG_IMM_SH12` `b<<12`), dynamic-register (`idx <u len`), entry-block global + transitive (`j <u hi <u len`), and guarded do-while loop-header BCE,
      loop-backedge inversion (eliminating unconditional backedge `OP_JMP` on integer & NaN-exact float loops),
      integer & IEEE-754 float `OP_CMP_JZ` fusion (NaN-exact), branchless if-conversion (`JZ`/`JNZ` 2-arm diamond, 1-arm guarded-MOV, & tail-return `if/else` → `OP_SELECT`, auto-fused with integer/float comparisons into 2-insn `OP_CMP_SELECT`, plus `CMP_JZ; ADD_IMM ±1` → `BOOL_NORM`/`NOT` + `ADD`/`SUB`),
-     loop-invariant `OP_ALLOCA` hoisting to function entry when overwritten by `[val; N]` (`STORE_IDX64`/`STORE_IDX8`), direct & associative-accumulator tail-recursion elimination,
-     single-arg `OP_CALL` dst/arg coalescing, CFG-worklist DCE, and cross-call liveness + loop-frequency guided register compaction.
-8. **Native Apple Silicon ARM64 GPU Backend v6 + `MAP_JIT` ([src/shaders/arm64/](src/shaders/arm64/), [src/arm64/](src/arm64/))**:
+     loop-invariant `OP_ALLOCA` hoisting to function entry when overwritten by `[val; N]` (`STORE_IDX64`/`STORE_IDX8`) OR straight-line full-qword `STORE64`s (including temp-register reallocation for loop-inside fat-pointer headers), direct & associative-accumulator tail-recursion elimination,
+     single-arg `OP_CALL` dst/arg coalescing, NOP-skipping CFG-worklist DCE, and cross-call liveness + loop-frequency guided register compaction.
+8. **Native Apple Silicon ARM64 GPU Backend v7 + `MAP_JIT` ([src/shaders/arm64/](src/shaders/arm64/), [src/arm64/](src/arm64/))**:
    - 3-pass 100% GPU-parallel AArch64 emitter (`arm64_measure_insns` → `encode_scan_u32` → `arm64_emit_code`)
-     covering all 90 MIR opcodes (magic `UMULH`+`LSR`+`MSUB` constant div/mod eliminating hardware `UDIV`/`SDIV`, 1-insn `TBZ`/`TBNZ` bit-test branches with automatic ±32 KB short-function guard & 2-insn fallback,
+     covering all 90 MIR opcodes (adjacent `OP_LOAD_IMM`+`OP_LOAD_HI32` fusion into 1-word `FMOV Dd, #imm8` / `FMOV Dd, XZR` for all 256 IEEE-754 AArch64 FP immediates & `+0.0`, and minimal `MOVZ`+`MOVK` on GPRs, magic `UMULH`+`LSR`+`MSUB` constant div/mod eliminating hardware `UDIV`/`SDIV`, 1-insn `TBZ`/`TBNZ` bit-test branches with automatic ±32 KB short-function guard & 2-insn fallback,
      hardware FP `d2..d7, d16..d29` register promotion for pure-FP leaf AND non-leaf `SCRATCH7` values with direct `LDR/STR d`, `FMOV d, d`, single-rounding `FMADD`, 1-insn `FRINTM`/`FRINTP`/`FRINTA`/`FRINTZ` rounding, and 2-insn fused `FCMP+FCSEL`,
      2-insn fused `CMP+CSEL`, 1-insn integer `MADD`/`MSUB`, 1-insn hardware bit intrinsics `CLZ`/`RBIT+CLZ`/`REV` + SIMD `CNT+ADDV+UMOV` popcount, 1-cycle GPR `EOR`/`AND` `FNEG`/`FABS` + NaN-exact `FCMP`+`B.cond`, `CMP #b, LSL #12`, unsigned `UDIV`/`LSRV`,
      1-insn `CBZ`/`CBNZ` zero-compare branches, unrolled branchless 16B/32B `OP_ALLOCA`,

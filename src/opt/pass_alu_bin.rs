@@ -3,7 +3,7 @@
 use super::OPT_TRACK_REGS;
 use super::analysis::{OptIterState, invalidate_reg, is_dead_from};
 use super::inline_pass::{fits_i32, is_bit, low_mask_bits, pow2_shift, set_bit, val_bit_width};
-use super::pass_alu::try_fuse_tbz;
+use super::state::try_fuse_tbz;
 use crate::bytecode::*;
 
 #[allow(clippy::too_many_arguments)]

@@ -648,3 +648,84 @@ fn test_jit_m27_magic_div_mod_and_tbz() {
         assert_eq!(jit.call("tbz_long", &[mask]).unwrap(), vm::execute(&prog, "tbz_long", &[mask]).unwrap());
     }
 }
+
+#[test]
+fn test_jit_m29_fmov_imm8_and_load64_fusion() {
+    // Exhaustively test all 256 AArch64 8-bit FP immediates + +0.0, -0.0, PI, and GPR 64-bit fused loads!
+    let mut fns: Vec<(String, u32, u32, Vec<u64>)> = Vec::new();
+    let mut expected_bits: Vec<(String, u64)> = Vec::new();
+    for imm8 in 0u32..=255 {
+        let sign = ((imm8 >> 7) & 1) as u64;
+        let exp = ((((imm8 >> 4) & 7) ^ 4) + 1020) as u64;
+        let mant = (imm8 & 0xF) as u64;
+        let bits = (sign << 63) | (exp << 52) | (mant << 48);
+        assert_eq!(enc::encode_f64_imm8(bits), Some(imm8 as u8), "roundtrip imm8={imm8:#x}");
+        let lo = bits as u32 as i32;
+        let hi = (bits >> 32) as u32 as i32;
+        let name = format!("fimm_{imm8}");
+        // r1 is promoted to FP d-reg via FADD r1, r1, r0 (caller passes +0.0 -> r1 + 0.0 == r1 except -0.0, so pass -0.0? No: FNEG twice!)
+        let code = vec![
+            encode_insn(OP_LOAD_IMM, 1, 0, 0, lo),
+            encode_insn(OP_LOAD_HI32, 1, 0, 0, hi),
+            encode_insn(OP_FNEG, 1, 1, 0, 0),
+            encode_insn(OP_FNEG, 1, 1, 0, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+        fns.push((name.clone(), 0, 2, code));
+        expected_bits.push((name, bits));
+    }
+    // Special FP constants: +0.0 (FMOV Dd, XZR), -0.0 (must preserve sign bit!), PI (non-imm8), and GPR 64-bit loads.
+    for (name, bits) in
+        [("fp_pos0", 0.0_f64.to_bits()), ("fp_neg0", (-0.0_f64).to_bits()), ("fp_pi", core::f64::consts::PI.to_bits())]
+    {
+        let code = vec![
+            encode_insn(OP_LOAD_IMM, 1, 0, 0, bits as u32 as i32),
+            encode_insn(OP_LOAD_HI32, 1, 0, 0, (bits >> 32) as u32 as i32),
+            encode_insn(OP_FNEG, 1, 1, 0, 0),
+            encode_insn(OP_FNEG, 1, 1, 0, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+        fns.push((name.to_string(), 0, 2, code));
+        expected_bits.push((name.to_string(), bits));
+    }
+    for (name, bits) in [
+        ("gpr_u32_hi0", 0x0000_0000_B5C0_FBCFu64),
+        ("gpr_full64", 0xDEAD_BEEF_CAFE_BABEu64),
+        ("gpr_hi_neg1", 0xFFFF_FFFF_1234_5678u64),
+    ] {
+        let code = vec![
+            encode_insn(OP_LOAD_IMM, 1, 0, 0, bits as u32 as i32),
+            encode_insn(OP_LOAD_HI32, 1, 0, 0, (bits >> 32) as u32 as i32),
+            encode_insn(OP_ADD, 1, 1, 0, 0),
+            encode_insn(OP_RET, 1, 0, 0, 0),
+        ];
+        fns.push((name.to_string(), 1, 2, code));
+        expected_bits.push((name.to_string(), bits));
+    }
+    let fn_refs: Vec<(&str, u32, u32, Vec<u64>)> =
+        fns.iter().map(|(n, p, r, c)| (n.as_str(), *p, *r, c.clone())).collect();
+    let prog = make_program(fn_refs);
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).unwrap();
+        assert_eq!(
+            cpu_bin.words, gpu_bin.words,
+            "GPU and CPU ARM64 emission must be 100% bit-identical for M29 FMOV/LOAD64 fusion!"
+        );
+    }
+    // Verify `fimm_112` (1.0) is tiny (<= 6 words total: FMOV #1.0 + FNEG + FNEG + FMOV x0,d + RET)!
+    let f1_off = cpu_bin.functions["fimm_112"].word_offset as usize;
+    let f2_off = cpu_bin.functions["fimm_113"].word_offset as usize;
+    assert!(f2_off - f1_off <= 6, "expected fused 1-word FMOV Dd, #imm8, got {} words", f2_off - f1_off);
+
+    let jit = cpu_bin.into_jit().unwrap();
+    for (name, exp) in &expected_bits {
+        if name.starts_with("gpr_") {
+            let got = jit.call(name, &[7]).unwrap() as u64;
+            assert_eq!(got, exp.wrapping_add(7), "{name}");
+        } else {
+            let got = jit.call(name, &[]).unwrap() as u64;
+            assert_eq!(got, *exp, "{name}: got {got:#018x}, exp {exp:#018x}");
+        }
+    }
+}

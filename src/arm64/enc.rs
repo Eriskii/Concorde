@@ -340,6 +340,29 @@ pub const fn str_d_uoff(dt: u32, rn: u32, uimm12: u32) -> u32 {
     0xFD00_0000 | ((uimm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (dt & 31)
 }
 
+/// `FMOV Dd, #imm8` (8-bit AArch64 modified IEEE-754 double immediate)
+#[inline]
+pub const fn fmov_d_imm(dd: u32, imm8: u32) -> u32 {
+    0x1E60_1000 | ((imm8 & 0xFF) << 13) | (dd & 31)
+}
+
+/// Encode an IEEE-754 `f64` bit pattern as an AArch64 8-bit FP immediate (`FMOV Dd, #imm8`).
+/// Matches all 256 values `(-1)^s * (16 + m)/16 * 2^e` for `e in -3..=4, m in 0..16`.
+#[inline]
+pub const fn encode_f64_imm8(bits: u64) -> Option<u8> {
+    if (bits & 0x0000_FFFF_FFFF_FFFF) != 0 {
+        return None;
+    }
+    let exp = ((bits >> 52) & 0x7FF) as u32;
+    if exp < 1020 || exp > 1027 {
+        return None;
+    }
+    let sign = ((bits >> 63) & 1) as u8;
+    let bcd = ((exp - 1020) as u8) ^ 4;
+    let mant4 = ((bits >> 48) & 0xF) as u8;
+    Some((sign << 7) | (bcd << 4) | mant4)
+}
+
 #[inline]
 pub const fn fsqrt(dd: u32, dn: u32) -> u32 {
     0x1E61_C000 | ((dn & 31) << 5) | (dd & 31)

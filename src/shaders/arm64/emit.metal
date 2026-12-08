@@ -16,10 +16,11 @@ kernel void arm64_emit_code(
     uint fid = a64_find_fn(fn_metas, num_fns, gid);
     uint fn_pc = 0xFFFFFFFFu;
     uint fn_prolog_len = 0u;
+    bool shrink = false;
 
     if (fid != 0xFFFFFFFFu) {
         fn = fn_metas[fid];
-        bool shrink = (fn.max_regs & A64_FN_SHRINK_WRAP) != 0u;
+        shrink = (fn.max_regs & A64_FN_SHRINK_WRAP) != 0u;
         fn_pc = shrink ? 0xFFFFFFFFu : fn.pc;
         fn_prolog_len = a64_count_prologue(fn);
         uint prolog_gid = shrink ? (fn.pc + 2u) : fn.pc;
@@ -38,6 +39,7 @@ kernel void arm64_emit_code(
     uint c  = uint((word >> 24) & 0xFFUL);
     int imm = as_type<int>(uint(word >> 32));
     bool short_br = (fn.code_len <= A64_SHORT_FN_MAX);
+    uint fn_end = (fn.code_len == 0xFFFFFFFFu) ? total_insns : (fn.pc + fn.code_len);
 
     switch (op) {
         case OP_NOP:
@@ -45,7 +47,29 @@ kernel void arm64_emit_code(
             break;
 
         case OP_LOAD_IMM: {
-            if (a64_is_fp_reg(fn, a)) {
+            bool next_hi = (gid + 1u < fn_end) && (!shrink || gid + 1u != fn.pc + 2u) &&
+                (uint(mir_code[gid + 1u] & 0xFFUL) == OP_LOAD_HI32) &&
+                (uint((mir_code[gid + 1u] >> 8) & 0xFFUL) == a);
+            if (next_hi) {
+                uint hi = uint(mir_code[gid + 1u] >> 32);
+                ulong bits = ulong(as_type<uint>(imm)) | (ulong(hi) << 32);
+                if (a64_is_fp_reg(fn, a)) {
+                    uint da = a64_fp_hw_reg(a);
+                    uint imm8 = a64_encode_f64_imm8(bits);
+                    if (bits == 0UL) {
+                        arm64_words[pos++] = a64_fmov_d_x(da, 31u);
+                    } else if (imm8 != 0xFFFFFFFFu) {
+                        arm64_words[pos++] = a64_fmov_d_imm(da, imm8);
+                    } else {
+                        pos = a64_emit_load_u64(arm64_words, pos, 9u, bits);
+                        arm64_words[pos++] = a64_fmov_d_x(da, 9u);
+                    }
+                } else {
+                    uint ra = a64_dst_vr(fn, a, 9u);
+                    pos = a64_emit_load_u64(arm64_words, pos, ra, bits);
+                    a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+                }
+            } else if (a64_is_fp_reg(fn, a)) {
                 uint da = a64_fp_hw_reg(a);
                 if (imm == 0) {
                     arm64_words[pos++] = a64_fmov_d_x(da, 31u);
@@ -62,15 +86,20 @@ kernel void arm64_emit_code(
         }
 
         case OP_LOAD_HI32: {
-            uint hi = as_type<uint>(imm);
-            uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
-            if (hi == 0u) {
-                arm64_words[pos++] = a64_mov_w(ra, ra);
-            } else {
-                arm64_words[pos++] = a64_movk(ra, hi & 0xFFFFu, 2u);
-                arm64_words[pos++] = a64_movk(ra, hi >> 16, 3u);
+            bool prev_imm = (gid > fn.pc) && (!shrink || gid != fn.pc + 2u) &&
+                (uint(mir_code[gid - 1u] & 0xFFUL) == OP_LOAD_IMM) &&
+                (uint((mir_code[gid - 1u] >> 8) & 0xFFUL) == a);
+            if (!prev_imm) {
+                uint hi = as_type<uint>(imm);
+                uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+                if (hi == 0u) {
+                    arm64_words[pos++] = a64_mov_w(ra, ra);
+                } else {
+                    arm64_words[pos++] = a64_movk(ra, hi & 0xFFFFu, 2u);
+                    arm64_words[pos++] = a64_movk(ra, hi >> 16, 3u);
+                }
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             }
-            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             break;
         }
 

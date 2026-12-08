@@ -1,55 +1,5 @@
 // Pass 2a + 2b (Part 1): Copy propagation, constant folding, strength reduction, bit intrinsics, MADD/ROR/TBZ fusion.
 
-inline bool opt_try_fuse_tbz(
-    device ulong*        scratch_code,
-    uint                 base,
-    uint                 n,
-    uint                 pc,
-    uint                 a,
-    uint                 src,
-    uint                 bit,
-    thread const OptIterState& st,
-    thread uint&         out_next_pc
-) {
-    if (st.iter_idx < 2u) return false;
-    uint next_pc = pc + 1u;
-    while (next_pc < n && opt_op(scratch_code[base + next_pc]) == OP_NOP && !opt_is_bit(st.leader_bits, next_pc)) {
-        next_pc++;
-    }
-    if (next_pc >= n || opt_is_bit(st.leader_bits, next_pc)) return false;
-    ulong nw = scratch_code[base + next_pc];
-    uint nop = opt_op(nw);
-    uint na = opt_a(nw);
-    uint nb = opt_b(nw);
-    uint nc = opt_c(nw);
-    int jrel = opt_imm(nw);
-    bool is_nz = false;
-    OptSelectMatch sm_chk;
-    if ((nop == OP_JZ || nop == OP_JNZ) && na == a &&
-        !opt_match_select_diamond(scratch_code, base, n, st.target_bits, next_pc, sm_chk)) {
-        is_nz = (nop == OP_JNZ);
-    } else if (nop == OP_CMP_JZ && na == a &&
-               (nc & (CMP_FLAG_FLOAT | CMP_FLAG_IMM_SH12)) == 0u &&
-               (nc & CMP_FLAG_IMM8) != 0u && nb == 0u &&
-               ((nc & 7u) == CMP_COND_EQ || (nc & 7u) == CMP_COND_NE)) {
-        bool jump_if_zero = (((nc & 7u) == CMP_COND_NE) != ((nc & CMP_FLAG_JNZ) != 0u));
-        is_nz = !jump_if_zero;
-    } else {
-        return false;
-    }
-    int jtgt = int(next_pc) + jrel;
-    bool dead_after = (st.use_cnt[a] == 1u) || (
-        jtgt >= 0 && uint(jtgt) < n &&
-        opt_is_dead_from(scratch_code, base, n, st.leader_bits, next_pc + 1u, a) &&
-        opt_is_dead_from(scratch_code, base, n, st.leader_bits, uint(jtgt), a)
-    );
-    if (!dead_after) return false;
-    scratch_code[base + next_pc] = encode_insn(OP_TBZ, src, bit & 63u, is_nz ? 1u : 0u, jrel);
-    scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
-    out_next_pc = next_pc;
-    return true;
-}
-
 __attribute__((noinline))
 static bool opt_step_alu(
     device ulong*        scratch_code,
@@ -229,6 +179,32 @@ static bool opt_step_alu(
         uint ai_src = b_has_ai ? uint(st.mem.add_imm_src[b]) : b;
         long ai_off = b_has_ai ? (long(st.mem.add_imm_off[b]) + long(imm)) : long(imm);
         ushort ai_mod = b_has_ai ? st.mem.add_imm_src_mod[b] : b_mod;
+        // Opt v7-C: Clobbered-temp symbolic `ADD_IMM a, b, imm; LOAD_IDX64/8 na, [nb + a]` CSE!
+        if (!b_const && ai_src < OPT_TRACK_REGS && opt_fits_i32(ai_off)) {
+            uint np = pc + 1u;
+            while (np < n && opt_op(scratch_code[base + np]) == OP_NOP && !opt_is_bit(st.leader_bits, np)) {
+                np++;
+            }
+            if (np < n && !opt_is_bit(st.leader_bits, np)) {
+                ulong nw = scratch_code[base + np];
+                uint nop = opt_op(nw);
+                uint na = opt_a(nw);
+                uint nb = opt_b(nw);
+                uint nc = opt_c(nw);
+                if ((nop == OP_LOAD_IDX64 || nop == OP_LOAD_IDX8) && nc == a && nb != a) {
+                    uchar is8 = (nop == OP_LOAD_IDX8) ? 3 : 2;
+                    uint prev_r = opt_mem_lookup_load(st.mem, nb, ai_src, int(ai_off), is8);
+                    if (prev_r != 0xFFFFFFFFu &&
+                        (na == a || opt_is_dead_from(scratch_code, base, n, st.leader_bits, np + 1u, a))) {
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        scratch_code[base + np] = (na == prev_r)
+                            ? encode_insn(OP_NOP, 0u, 0u, 0u, 0)
+                            : encode_insn(OP_MOV, na, prev_r, 0u, 0);
+                        return true;
+                    }
+                }
+            }
+        }
         opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
         if (b_const) {
             long rv = as_type<long>(as_type<ulong>(bv) + as_type<ulong>(long(imm)));
@@ -323,7 +299,9 @@ static bool opt_step_alu(
 
         if (op == OP_AND_MASK) {
             uint k = (uimm < 1u) ? 1u : ((uimm > 63u) ? 63u : uimm);
-            if (b_zh != 0 && uint(b_zh) <= k) {
+            bool mask_redundant = (b_zh != 0 && uint(b_zh) <= k) ||
+                opt_is_and_mask_redundant(scratch_code, base, n, pc, a, k, st);
+            if (mask_redundant) {
                 if (a == b) {
                     scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
                 } else {

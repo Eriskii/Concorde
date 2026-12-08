@@ -1,5 +1,43 @@
 // Pass 3: NOP compaction, loop-invariant alloca hoisting, TRE, post-TRE cleanup, call coalescing, backedge inversion.
 
+inline bool opt_is_reg_escaped_by(ulong w, uint reg) {
+    uint wop = opt_op(w), wa = opt_a(w), wb = opt_b(w), wc = opt_c(w);
+    return (wop == OP_RET && wa == reg)
+        || ((wop == OP_STORE64 || wop == OP_STORE8) && wb == reg)
+        || (wop == OP_STORE_IDX64 && wc == reg)
+        || (wop == OP_STORE_IDX8 && opt_imm(w) == 0 && wc == reg);
+}
+
+inline bool opt_is_safe_ptr_read(ulong w, uint reg) {
+    uint wop = opt_op(w), wa = opt_a(w), wb = opt_b(w), wc = opt_c(w);
+    if (wop == OP_LOAD64 || wop == OP_LOAD8) return wb == reg;
+    if (wop == OP_LOAD_IDX64 || wop == OP_LOAD_IDX8) return wb == reg && wc != reg;
+    if (wop == OP_STORE64 || wop == OP_STORE8) return wa == reg && wb != reg;
+    if (wop == OP_STORE_IDX64) return wa == reg && wb != reg && wc != reg;
+    if (wop == OP_STORE_IDX8) return wa == reg && wb != reg && (opt_imm(w) != 0 || wc != reg);
+    return wop == OP_CALL || wop == OP_EXTERN_CALL;
+}
+
+inline void opt_hoist_insn_to_entry(device ulong* scratch_code, uint base, uint live, uint apc, ulong word) {
+    ulong carry = word;
+    for (uint i = 0u; i <= apc; i++) {
+        ulong tmp = scratch_code[base + i];
+        scratch_code[base + i] = carry;
+        carry = tmp;
+    }
+    for (uint new_pc = 1u; new_pc < live; new_pc++) {
+        ulong w = scratch_code[base + new_pc];
+        uint op = opt_op(w);
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
+            uint old_pc = (new_pc <= apc) ? (new_pc - 1u) : new_pc;
+            int old_t = int(old_pc) + opt_imm(w);
+            int new_t = (old_t < int(apc)) ? (old_t + 1)
+                : ((old_t == int(apc)) ? (int(apc) + 1) : old_t);
+            scratch_code[base + new_pc] = encode_insn(op, opt_a(w), opt_b(w), opt_c(w), new_t - int(new_pc));
+        }
+    }
+}
+
 __attribute__((noinline))
 static bool opt_pass_post_cfg(
     device ulong*        scratch_code,
@@ -59,7 +97,8 @@ static bool opt_pass_post_cfg(
     }
     max_reg_plus1 = opt_scan_max_reg_plus1(scratch_code, base, live, fn.param_count);
 
-    // 3a. Loop-invariant OP_ALLOCA hoisting when immediately overwritten by a full `[val; N]` STORE_IDX64 loop.
+    // 3a. Loop-invariant OP_ALLOCA hoisting when immediately overwritten by a full `[val; N]` loop
+    //     OR straight-line `OP_STORE64` writes covering all qwords (enables `A64_FN_FIXED_SP`!).
     if (has_alloca && live >= 6u && live <= OPT_MAX_FN_INSNS) {
         uint hoisted = 0u;
         for (uint apc = 1u; apc < live; apc++) {
@@ -70,128 +109,175 @@ static bool opt_pass_post_cfg(
             int  asz = opt_imm(aw);
             if (aop != OP_ALLOCA || asz <= 0 || aa < fn.param_count) continue;
             bool in_loop = false;
-            for (uint j = apc + 1u; j < live; j++) {
+            for (uint w = 0u; w < 64u; w++) leader_bits[w] = 0u;
+            for (uint j = 0u; j < live; j++) {
                 ulong jw = scratch_code[base + j];
                 uint jop = opt_op(jw);
                 if (jop == OP_JMP || jop == OP_JZ || jop == OP_JNZ || jop == OP_CMP_JZ || jop == OP_TBZ) {
                     int t = int(j) + opt_imm(jw);
-                    if (t >= 0 && uint(t) <= apc) {
-                        in_loop = true;
-                        break;
+                    if (t >= 0 && uint(t) < live) {
+                        opt_set_bit(leader_bits, uint(t));
+                        if (j > apc && uint(t) <= apc) in_loop = true;
                     }
                 }
             }
             if (!in_loop) continue;
             bool reg_ok = true;
+            bool escapes = false;
             for (uint pc = 0u; pc < live; pc++) {
                 if (pc == apc) continue;
                 ulong w = scratch_code[base + pc];
                 uint wop = opt_op(w);
-                if (opt_insn_def(w) == aa || (wop == OP_LOAD_HI32 && opt_a(w) == aa)) {
-                    reg_ok = false;
-                    break;
-                }
-                if (pc < apc && opt_insn_reads(w, aa)) {
-                    reg_ok = false;
-                    break;
-                }
+                if (opt_is_reg_escaped_by(w, aa)) escapes = true;
+                if (opt_insn_def(w) == aa || (wop == OP_LOAD_HI32 && opt_a(w) == aa)) reg_ok = false;
+                if (pc < apc && opt_insn_reads(w, aa)) reg_ok = false;
             }
-            if (!reg_ok) continue;
-            uchar c_reg[16];
-            long  c_val[16];
-            uint  c_valid = 0u;
-            uint  c_cnt = 0u;
-            bool  full_overwrite = false;
-            uint  scan_end = min(live, apc + 12u);
-            for (uint q = apc + 1u; q < scan_end; q++) {
-                ulong qw = scratch_code[base + q];
-                uint qop = opt_op(qw);
-                uint qa  = opt_a(qw);
-                uint qb  = opt_b(qw);
-                uint qc  = opt_c(qw);
-                int qimm = opt_imm(qw);
-                if (qop == OP_CMP_JZ) {
-                    if (q + 3u < live &&
-                        (qc & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) == 0u &&
-                        qimm == 4 &&
-                        ((qc & 7u) == CMP_COND_LT || (qc & 7u) == CMP_COND_LE)) {
-                        ulong sw = scratch_code[base + q + 1u];
-                        ulong iw = scratch_code[base + q + 2u];
-                        ulong jw = scratch_code[base + q + 3u];
-                        uint sop = opt_op(sw);
-                        if ((sop == OP_STORE_IDX64 || sop == OP_STORE_IDX8) && opt_a(sw) == aa && opt_b(sw) == qa &&
-                            opt_op(iw) == OP_ADD_IMM && opt_a(iw) == qa && opt_b(iw) == qa && opt_imm(iw) == 1 &&
-                            opt_op(jw) == OP_JMP && opt_imm(jw) == -3) {
-                            long elem_bytes = (sop == OP_STORE_IDX64) ? 8L : 1L;
-                            bool idx_is_zero = false;
-                            for (uint ci = 0u; ci < c_cnt; ci++) {
-                                if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qa && c_val[ci] == 0L) {
-                                    idx_is_zero = true;
-                                    break;
-                                }
-                            }
-                            bool bound_ok = false;
-                            long k_val = 0L;
-                            if ((qc & CMP_FLAG_IMM8) != 0u) {
-                                k_val = ((qc & CMP_FLAG_IMM_SH12) != 0u) ? (long(qb) << 12) : long(qb);
-                                bound_ok = true;
-                            } else {
+            if (reg_ok && !escapes) {
+                uchar c_reg[16];
+                long  c_val[16];
+                uint  c_valid = 0u;
+                uint  c_cnt = 0u;
+                bool  full_overwrite = false;
+                uint  nq = (asz <= 64 && (asz & 7) == 0) ? uint(asz / 8) : 0u;
+                uint  need_mask = (nq > 0u) ? ((1u << nq) - 1u) : 0u;
+                uint  st_mask = 0u;
+                uint  scan_end = min(live, apc + 12u);
+                for (uint q = apc + 1u; q < scan_end; q++) {
+                    ulong qw = scratch_code[base + q];
+                    uint qop = opt_op(qw), qa = opt_a(qw), qb = opt_b(qw), qc = opt_c(qw);
+                    int qimm = opt_imm(qw);
+                    if (qop != OP_CMP_JZ && opt_is_bit(leader_bits, q)) break;
+                    if (qop == OP_STORE64 && qa == aa && qb != aa && nq > 0u && qimm >= 0 && (qimm & 7) == 0) {
+                        uint slot = uint(qimm / 8);
+                        if (slot < nq) {
+                            st_mask |= (1u << slot);
+                            if (st_mask == need_mask) { full_overwrite = true; break; }
+                            continue;
+                        }
+                    }
+                    if (qop == OP_CMP_JZ) {
+                        if (q + 3u < live &&
+                            (qc & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) == 0u &&
+                            qimm == 4 &&
+                            ((qc & 7u) == CMP_COND_LT || (qc & 7u) == CMP_COND_LE)) {
+                            ulong sw = scratch_code[base + q + 1u];
+                            ulong iw = scratch_code[base + q + 2u];
+                            ulong jw = scratch_code[base + q + 3u];
+                            uint sop = opt_op(sw);
+                            if ((sop == OP_STORE_IDX64 || sop == OP_STORE_IDX8) && opt_a(sw) == aa && opt_b(sw) == qa &&
+                                opt_op(iw) == OP_ADD_IMM && opt_a(iw) == qa && opt_b(iw) == qa && opt_imm(iw) == 1 &&
+                                opt_op(jw) == OP_JMP && opt_imm(jw) == -3) {
+                                long elem_bytes = (sop == OP_STORE_IDX64) ? 8L : 1L;
+                                bool idx_is_zero = false;
                                 for (uint ci = 0u; ci < c_cnt; ci++) {
-                                    if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qb) {
-                                        k_val = c_val[ci];
-                                        bound_ok = true;
+                                    if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qa && c_val[ci] == 0L) {
+                                        idx_is_zero = true;
                                         break;
                                     }
                                 }
-                            }
-                            if (idx_is_zero && bound_ok) {
-                                long excl = ((qc & 7u) == CMP_COND_LT) ? k_val : (k_val + 1L);
-                                if (excl > 0L && excl * elem_bytes >= long(asz)) {
-                                    full_overwrite = true;
+                                bool bound_ok = false;
+                                long k_val = 0L;
+                                if ((qc & CMP_FLAG_IMM8) != 0u) {
+                                    k_val = ((qc & CMP_FLAG_IMM_SH12) != 0u) ? (long(qb) << 12) : long(qb);
+                                    bound_ok = true;
+                                } else {
+                                    for (uint ci = 0u; ci < c_cnt; ci++) {
+                                        if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qb) {
+                                            k_val = c_val[ci];
+                                            bound_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (idx_is_zero && bound_ok) {
+                                    long excl = ((qc & 7u) == CMP_COND_LT) ? k_val : (k_val + 1L);
+                                    if (excl > 0L && excl * elem_bytes >= long(asz)) full_overwrite = true;
                                 }
                             }
                         }
+                        break;
                     }
-                    break;
-                }
-                if (opt_is_pure_def(qop) && !opt_insn_reads(qw, aa)) {
-                    for (uint ci = 0u; ci < c_cnt; ci++) {
-                        if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qa) {
-                            c_valid &= ~(1u << ci);
+                    if (opt_is_pure_def(qop) && !opt_insn_reads(qw, aa)) {
+                        for (uint ci = 0u; ci < c_cnt; ci++) {
+                            if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qa) c_valid &= ~(1u << ci);
                         }
-                    }
-                    bool next_hi32 = (q + 1u < live) &&
-                        (opt_op(scratch_code[base + q + 1u]) == OP_LOAD_HI32) &&
-                        (opt_a(scratch_code[base + q + 1u]) == qa);
-                    if (qop == OP_LOAD_IMM && !next_hi32 && c_cnt < 16u) {
-                        c_reg[c_cnt] = uchar(qa);
-                        c_val[c_cnt] = long(qimm);
-                        c_valid |= (1u << c_cnt);
-                        c_cnt++;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if (full_overwrite) {
-                ulong carry = scratch_code[base + apc];
-                for (uint i = 0u; i <= apc; i++) {
-                    ulong tmp = scratch_code[base + i];
-                    scratch_code[base + i] = carry;
-                    carry = tmp;
-                }
-                for (uint new_pc = 1u; new_pc < live; new_pc++) {
-                    ulong w = scratch_code[base + new_pc];
-                    uint op = opt_op(w);
-                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
-                        uint old_pc = (new_pc <= apc) ? (new_pc - 1u) : new_pc;
-                        int old_t = int(old_pc) + opt_imm(w);
-                        int new_t = (old_t < int(apc)) ? (old_t + 1)
-                            : ((old_t == int(apc)) ? (int(apc) + 1) : old_t);
-                        scratch_code[base + new_pc] = encode_insn(op, opt_a(w), opt_b(w), opt_c(w), new_t - int(new_pc));
+                        bool next_hi32 = (q + 1u < live) &&
+                            (opt_op(scratch_code[base + q + 1u]) == OP_LOAD_HI32) &&
+                            (opt_a(scratch_code[base + q + 1u]) == qa);
+                        if (qop == OP_LOAD_IMM && !next_hi32 && c_cnt < 16u) {
+                            c_reg[c_cnt] = uchar(qa);
+                            c_val[c_cnt] = long(qimm);
+                            c_valid |= (1u << c_cnt);
+                            c_cnt++;
+                        }
+                    } else {
+                        break;
                     }
                 }
-                hoisted++;
+                if (full_overwrite) {
+                    opt_hoist_insn_to_entry(scratch_code, base, live, apc, scratch_code[base + apc]);
+                    hoisted++;
+                }
+            } else if (!reg_ok && max_reg_plus1 < 60u && asz <= 64 && (asz & 7) == 0) {
+                uint nq = uint(asz / 8);
+                uint need_mask = (1u << nq) - 1u;
+                uint st_mask = 0u;
+                uint redef_pc = 0xFFFFFFFFu;
+                bool ok = true;
+                uchar copied_regs[4];
+                uint copied_pcs[4];
+                uint copied_cnt = 0u;
+                uint lim = min(live, apc + 16u);
+                for (uint q = apc + 1u; q < lim; q++) {
+                    if (opt_is_bit(leader_bits, q)) { ok = false; break; }
+                    ulong qw = scratch_code[base + q];
+                    uint qop = opt_op(qw), qa = opt_a(qw), qb = opt_b(qw);
+                    int qimm = opt_imm(qw);
+                    if (opt_insn_def(qw) == aa && !opt_insn_reads(qw, aa)) { redef_pc = q; break; }
+                    if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ ||
+                        qop == OP_RET || qop == OP_RET_VOID || qop == OP_TRAP || qop == OP_CALL || qop == OP_EXTERN_CALL ||
+                        opt_is_reg_escaped_by(qw, aa)) {
+                        ok = false; break;
+                    }
+                    if (st_mask != need_mask) {
+                        if (qop == OP_STORE64 && qa == aa && qb != aa && qimm >= 0 && (qimm & 7) == 0) {
+                            uint slot = uint(qimm / 8);
+                            if (slot < nq) { st_mask |= (1u << slot); continue; }
+                        }
+                        if (opt_insn_reads(qw, aa)) { ok = false; break; }
+                    } else if (qop == OP_MOV && qb == aa) {
+                        if (copied_cnt >= 4u) { ok = false; break; }
+                        copied_regs[copied_cnt] = uchar(qa);
+                        copied_pcs[copied_cnt] = q;
+                        copied_cnt++;
+                    } else if (opt_insn_reads(qw, aa) && !opt_is_safe_ptr_read(qw, aa)) {
+                        ok = false; break;
+                    }
+                }
+                if (ok && st_mask == need_mask && redef_pc != 0xFFFFFFFFu) {
+                    for (uint ci = 0u; ci < copied_cnt && ok; ci++) {
+                        uint cr = uint(copied_regs[ci]);
+                        bool redef_cr = false;
+                        for (uint q = copied_pcs[ci] + 1u; q < live; q++) {
+                            if (opt_is_bit(leader_bits, q)) break;
+                            ulong qw = scratch_code[base + q];
+                            uint qop = opt_op(qw);
+                            if (opt_insn_reads(qw, cr) && !opt_is_safe_ptr_read(qw, cr)) { ok = false; break; }
+                            if (opt_insn_def(qw) == cr || qop == OP_RET_VOID || qop == OP_TRAP) { redef_cr = true; break; }
+                            if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ || qop == OP_RET) break;
+                        }
+                        if (!ok || !redef_cr) { ok = false; break; }
+                    }
+                }
+                if (ok && st_mask == need_mask && redef_pc != 0xFFFFFFFFu) {
+                    uint hreg = max_reg_plus1;
+                    max_reg_plus1++;
+                    for (uint q = apc + 1u; q < redef_pc; q++) {
+                        scratch_code[base + q] = opt_replace_reg_reads(scratch_code[base + q], aa, hreg);
+                    }
+                    opt_hoist_insn_to_entry(scratch_code, base, live, apc, encode_insn(OP_ALLOCA, hreg, 0u, 0u, asz));
+                    hoisted++;
+                }
             }
         }
     }

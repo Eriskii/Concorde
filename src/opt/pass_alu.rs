@@ -1,63 +1,10 @@
 //! Pass 2a + 2b (ALU): Copy prop, constant folding, strength reduction, bit intrinsics, MADD/ROR fusion (1:1 mirror of `pass_alu.metal`).
 
 use super::OPT_TRACK_REGS;
-use super::analysis::{OptIterState, invalidate_reg, is_dead_from, match_select_diamond, resolve_copy};
+use super::analysis::{OptIterState, invalidate_reg, is_dead_from, resolve_copy};
 use super::inline_pass::{fits_i32, is_bit, set_bit, val_bit_width};
+use super::state::{is_and_mask_redundant, try_fuse_tbz};
 use crate::bytecode::*;
-
-/// Fuse `(src & (1 << bit)) ==/!= 0` + branch (`OP_JZ`/`OP_JNZ`/`OP_CMP_JZ(a, #0, EQ|NE)`)
-/// into a single `OP_TBZ` on `iter_idx >= 1` (after iter 0 if-conversion / select-diamond fusion).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn try_fuse_tbz(
-    scratch_code: &mut [u64],
-    base: usize,
-    n: usize,
-    pc: usize,
-    a: u8,
-    src: u8,
-    bit: u8,
-    st: &OptIterState,
-) -> Option<usize> {
-    if st.iter_idx < 2 {
-        return None;
-    }
-    let mut next_pc = pc + 1;
-    while next_pc < n && (scratch_code[base + next_pc] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, next_pc) {
-        next_pc += 1;
-    }
-    if next_pc >= n || is_bit(&st.leader_bits, next_pc) {
-        return None;
-    }
-    let (nop, na, nb, nc, jrel) = decode_insn(scratch_code[base + next_pc]);
-    let is_nz = if (nop == OP_JZ || nop == OP_JNZ)
-        && na == a
-        && match_select_diamond(scratch_code, base, n, &st.target_bits, next_pc).is_none()
-    {
-        nop == OP_JNZ
-    } else if nop == OP_CMP_JZ
-        && na == a
-        && (nc & (CMP_FLAG_FLOAT | CMP_FLAG_IMM_SH12)) == 0
-        && (nc & CMP_FLAG_IMM8) != 0
-        && nb == 0
-        && ((nc & 7) == CMP_COND_EQ || (nc & 7) == CMP_COND_NE)
-    {
-        !(((nc & 7) == CMP_COND_NE) ^ ((nc & CMP_FLAG_JNZ) != 0))
-    } else {
-        return None;
-    };
-    let jtgt = (next_pc as i32) + jrel;
-    let dead_after = st.use_cnt[a as usize] == 1
-        || (jtgt >= 0
-            && (jtgt as usize) < n
-            && is_dead_from(scratch_code, base, n, &st.leader_bits, next_pc + 1, a)
-            && is_dead_from(scratch_code, base, n, &st.leader_bits, jtgt as usize, a));
-    if !dead_after {
-        return None;
-    }
-    scratch_code[base + next_pc] = encode_insn(OP_TBZ, src, bit & 63, u8::from(is_nz), jrel);
-    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
-    Some(next_pc)
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_alu(
@@ -384,6 +331,30 @@ fn step_alu_inner(
             } else {
                 (b, imm as i64, b_mod)
             };
+            // Opt v7-C: Clobbered-temp symbolic `ADD_IMM a, b, imm; LOAD_IDX64/8 na, [nb + a]` CSE!
+            if !b_const && (ai_src as usize) < OPT_TRACK_REGS && fits_i32(ai_off) {
+                let mut np = pc + 1;
+                while np < n && (scratch_code[base + np] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, np) {
+                    np += 1;
+                }
+                if np < n && !is_bit(&st.leader_bits, np) {
+                    let (nop, na, nb, nc, _) = decode_insn(scratch_code[base + np]);
+                    if (nop == OP_LOAD_IDX64 || nop == OP_LOAD_IDX8) && nc == a && nb != a {
+                        let is8 = if nop == OP_LOAD_IDX8 { 3 } else { 2 };
+                        if let Some(prev_r) = st.mem.lookup_load(nb, ai_src, ai_off as i32, is8) {
+                            if na == a || is_dead_from(scratch_code, base, n, &st.leader_bits, np + 1, a) {
+                                scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                                scratch_code[base + np] = if na == prev_r {
+                                    encode_insn(OP_NOP, 0, 0, 0, 0)
+                                } else {
+                                    encode_insn(OP_MOV, na, prev_r, 0, 0)
+                                };
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
             invalidate_reg(
                 &mut st.const_bits,
                 &mut st.copy_bits,
@@ -502,7 +473,9 @@ fn step_alu_inner(
             match op {
                 OP_AND_MASK => {
                     let k = uimm.clamp(1, 63);
-                    if b_zh != 0 && (b_zh as u32) <= k {
+                    let mask_redundant =
+                        (b_zh != 0 && (b_zh as u32) <= k) || is_and_mask_redundant(scratch_code, base, n, pc, a, k, st);
+                    if mask_redundant {
                         if a == b {
                             scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
                         } else {

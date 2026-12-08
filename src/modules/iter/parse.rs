@@ -23,7 +23,13 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "rsplit" => Some((IterBaseKind::RSplit, 1)),
         "splitn" => Some((IterBaseKind::SplitN, 2)),
         "rsplitn" => Some((IterBaseKind::RSplitN, 2)),
+        "match_indices" => Some((IterBaseKind::MatchIndices, 1)),
+        "split_inclusive" => Some((IterBaseKind::SliceSplitInclusive, 1)),
         "drain" => Some((IterBaseKind::Drain, 1)),
+        "union" => Some((IterBaseKind::HashSetUnion, 1)),
+        "intersection" => Some((IterBaseKind::HashSetIntersection, 1)),
+        "difference" => Some((IterBaseKind::HashSetDifference, 1)),
+        "symmetric_difference" => Some((IterBaseKind::HashSetSymDiff, 1)),
         "windows" => Some((IterBaseKind::Windows, 1)),
         "chunks" => Some((IterBaseKind::Chunks, 1)),
         "chunks_mut" => Some((IterBaseKind::ChunksMut, 1)),
@@ -44,14 +50,25 @@ pub(crate) fn refine_iter_base_kind(
     if matches!(bk, IterBaseKind::Split) && parse_iter_closure(inner_arg).is_some_and(|cl| cl.params.len() == 1) {
         return IterBaseKind::SliceSplit;
     }
-    if matches!(bk, IterBaseKind::Iter) && recv_toks.len() == 1 && recv_toks[0].kind == PreTokKind::Ident {
+    if matches!(bk, IterBaseKind::RSplit) && parse_iter_closure(inner_arg).is_some_and(|cl| cl.params.len() == 1) {
+        return IterBaseKind::SliceRSplit;
+    }
+    if recv_toks.len() == 1 && recv_toks[0].kind == PreTokKind::Ident {
         if let Some(&ck) = col_kinds.get(&recv_toks[0].text) {
-            if ck == "BTreeMap" {
-                return IterBaseKind::BTreeMapIter;
-            }
-            if ck == "BTreeSet" {
-                return IterBaseKind::BTreeSetIter;
-            }
+            return match (bk, ck) {
+                (IterBaseKind::Iter, "BTreeMap") => IterBaseKind::BTreeMapIter,
+                (IterBaseKind::Iter, "BTreeSet") => IterBaseKind::BTreeSetIter,
+                (IterBaseKind::Iter, "HashMap") => IterBaseKind::HashMapIter,
+                (IterBaseKind::Iter, "HashSet") => IterBaseKind::HashSetIter,
+                (IterBaseKind::BTreeMapKeys, "HashMap") => IterBaseKind::HashMapKeys,
+                (IterBaseKind::BTreeMapValues, "HashMap") => IterBaseKind::HashMapValues,
+                (IterBaseKind::Drain, "String") => IterBaseKind::StrDrain,
+                (IterBaseKind::HashSetUnion, "BTreeSet") => IterBaseKind::BTreeSetUnion,
+                (IterBaseKind::HashSetIntersection, "BTreeSet") => IterBaseKind::BTreeSetIntersection,
+                (IterBaseKind::HashSetDifference, "BTreeSet") => IterBaseKind::BTreeSetDifference,
+                (IterBaseKind::HashSetSymDiff, "BTreeSet") => IterBaseKind::BTreeSetSymDiff,
+                _ => bk,
+            };
         }
     }
     bk
@@ -735,6 +752,24 @@ pub(crate) fn try_parse_iter_chain(
             }
             "max" if want_consumer && tf.is_none() && parts.is_empty() => {
                 consumer = Some(IterConsumer::Max);
+                cur = after_call;
+                break;
+            }
+            "min_by" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 2 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::MinBy(cl));
+                cur = after_call;
+                break;
+            }
+            "max_by" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 2 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::MaxBy(cl));
                 cur = after_call;
                 break;
             }

@@ -12,7 +12,7 @@ use super::lower_helpers::{
 };
 use super::parse::parse_opt_turbofish;
 use super::walk::desugar_iter_block;
-use super::{IterBaseKind, IterConsumer, IterDriver, IterVal, ParsedIterChain};
+use super::{IterConsumer, IterDriver, IterVal, ParsedIterChain};
 use crate::modules::pretok::{PreTok, PreTokKind, lex_pre_tokens, split_top_level_commas};
 
 /// Infer payload type `B` of a `find_map` closure returning `Option<B>` when no outer `hint_ty` exists.
@@ -668,44 +668,18 @@ pub(crate) fn lower_iter_consumer_chain(
             loop_body.extend(lex_pre_tokens("; }").unwrap());
         }
         IterConsumer::Collect(tf) => {
-            let out_v = format!("__it_col_{}", *uid);
-            *uid += 1;
-            let target = tf.as_deref().or(hint_ty);
-            let is_string = target.is_some_and(|t| t.len() == 1 && t[0].is_ident("String"));
-            if is_string {
-                pre.extend(lex_pre_tokens(&format!("let mut {} = String::new();", out_v)).unwrap());
-                let is_str_elem = !was_mapped
-                    && matches!(
-                        chain.driver.base_kind(),
-                        IterBaseKind::Lines
-                            | IterBaseKind::SplitWhitespace
-                            | IterBaseKind::Split
-                            | IterBaseKind::RSplit
-                            | IterBaseKind::SplitN
-                            | IterBaseKind::RSplitN
-                    );
-                let cv_name = cur_val.var_name().unwrap_or("__it_0");
-                if is_str_elem {
-                    loop_body.extend(lex_pre_tokens(&format!("{}.push_str({});", out_v, cv_name)).unwrap());
-                } else {
-                    loop_body.extend(lex_pre_tokens(&format!("{}.push({});", out_v, cv_name)).unwrap());
-                }
-            } else {
-                let elem_ty = target
-                    .and_then(extract_vec_inner_ty)
-                    .unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
-                let elem_is_ref = elem_ty.first().is_some_and(|t| t.is_punct("&"));
-                pre.extend(lex_pre_tokens(&format!("let mut {} = Vec::<", out_v)).unwrap());
-                pre.extend(elem_ty);
-                pre.extend(lex_pre_tokens(">::new();").unwrap());
-                loop_body.extend(lex_pre_tokens(&format!("{}.push(", out_v)).unwrap());
-                if cur_is_ref && !elem_is_ref {
-                    loop_body.push(PreTok::punct("*"));
-                }
-                loop_body.extend(cur_val.materialize_expr());
-                loop_body.extend(lex_pre_tokens(");").unwrap());
-            }
-            post.push(PreTok::ident(&out_v));
+            super::lower_ext::emit_collect_consumer(
+                tf.as_deref(),
+                hint_ty,
+                &chain.driver,
+                was_mapped,
+                &cur_val,
+                cur_is_ref,
+                uid,
+                &mut pre,
+                &mut loop_body,
+                &mut post,
+            );
         }
         IterConsumer::Min | IterConsumer::Max => {
             let is_max = matches!(consumer, IterConsumer::Max);
@@ -757,6 +731,72 @@ pub(crate) fn lower_iter_consumer_chain(
                 post.extend(ty_toks);
                 post.extend(lex_pre_tokens(&format!(">::Some({}); }} {}", best, res)).unwrap());
             }
+        }
+        IterConsumer::MinBy(cl) | IterConsumer::MaxBy(cl) => {
+            let is_max = matches!(consumer, IterConsumer::MaxBy(_));
+            let id = *uid;
+            *uid += 1;
+            let (res, cur_v, prev_v, ord_v, nxt_v) = (
+                format!("__it_res_{}", id),
+                format!("__it_cur_{}", id),
+                format!("__it_prev_{}", id),
+                format!("__it_ord_{}", id),
+                format!("__it_nxt_{}", id),
+            );
+            let ty_toks =
+                extract_option_inner_ty(hint_ty).unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
+            let out_is_ref = ty_toks.first().is_some_and(|t| t.is_punct("&"));
+            pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(">::None;").unwrap());
+
+            loop_body.extend(lex_pre_tokens(&format!("let {} = ", cur_v)).unwrap());
+            if cur_is_ref && !out_is_ref {
+                loop_body.push(PreTok::punct("*"));
+            }
+            loop_body.extend(cur_val.materialize_expr());
+            loop_body.extend(lex_pre_tokens(&format!("; let {} = match {} {{ Option::<", nxt_v, res)).unwrap());
+            loop_body.extend(ty_toks.iter().cloned());
+            loop_body.extend(lex_pre_tokens(">::None => Option::<").unwrap());
+            loop_body.extend(ty_toks.iter().cloned());
+            loop_body.extend(lex_pre_tokens(&format!(">::Some({}), Option::<", cur_v)).unwrap());
+            loop_body.extend(ty_toks.iter().cloned());
+            loop_body.extend(lex_pre_tokens(&format!(">::Some({}) => {{ let {} = {{ ", prev_v, ord_v)).unwrap());
+            let emit_min_max_param = |pat: &[PreTok], src_var: &str, out: &mut Vec<PreTok>| {
+                if pat.len() == 1 && pat[0].kind == PreTokKind::Ident && !pat[0].is_ident("_") {
+                    out.push(PreTok::ident("let"));
+                    out.push(pat[0].clone());
+                    out.push(PreTok::punct(":"));
+                    if !out_is_ref {
+                        out.push(PreTok::punct("&"));
+                    }
+                    out.extend(ty_toks.iter().cloned());
+                    out.push(PreTok::punct("="));
+                    if !out_is_ref {
+                        out.push(PreTok::punct("&"));
+                    }
+                    out.push(PreTok::ident(src_var));
+                    out.push(PreTok::punct(";"));
+                } else {
+                    let v = IterVal::Var(src_var.to_string(), out_is_ref);
+                    let need_ref = !out_is_ref || pat.first().is_some_and(|t| t.is_punct("&") || t.is_punct("&&"));
+                    emit_iter_val_bind(pat, &v, need_ref, out);
+                }
+            };
+            emit_min_max_param(&cl.params[0], &prev_v, &mut loop_body);
+            emit_min_max_param(&cl.params[1], &cur_v, &mut loop_body);
+            emit_closure_eval_block(&cl.body, &mut loop_body);
+            // Match `core::iter::Iterator::{min_by, max_by}` exact argument order `(prev, cur)` and tie-breaking:
+            // `min_by` keeps first min (replaces only on `Greater`); `max_by` keeps last max (replaces on `Less | Equal`).
+            let pred = if is_max { "is_le" } else { "is_gt" };
+            loop_body.extend(lex_pre_tokens(&format!("}}; if {}.{}() {{ Option::<", ord_v, pred)).unwrap());
+            loop_body.extend(ty_toks.iter().cloned());
+            loop_body.extend(lex_pre_tokens(&format!(">::Some({}) }} else {{ Option::<", cur_v)).unwrap());
+            loop_body.extend(ty_toks);
+            loop_body.extend(lex_pre_tokens(&format!(">::Some({}) }} }} }}; {} = {};", prev_v, res, nxt_v)).unwrap());
+            post.push(PreTok::ident(&res));
         }
         IterConsumer::MinByKey(cl) | IterConsumer::MaxByKey(cl) => {
             let is_max = matches!(consumer, IterConsumer::MaxByKey(_));

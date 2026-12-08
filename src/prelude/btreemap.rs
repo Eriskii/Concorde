@@ -129,6 +129,22 @@ impl<K, V, RefV, RefMutV> BTreeMap<K, V, RefV, RefMutV> {
     pub fn __eris_val_ref_at(&self, idx: usize) -> RefV {
         __eris_raw_ref(self.vals + (idx as i64) * 64)
     }
+    pub fn __eris_val_mut_at(&mut self, idx: usize) -> RefMutV {
+        __eris_raw_ref(self.vals + (idx as i64) * 64)
+    }
+    pub fn __eris_compact_slot(&mut self, dst: usize, src: usize) {
+        let s = (src as i64) * 64;
+        let d = (dst as i64) * 64;
+        let mut q: i64 = 0;
+        while q < 8 {
+            __eris_store64(self.keys, d + q * 8, __eris_load64(self.keys, s + q * 8));
+            __eris_store64(self.vals, d + q * 8, __eris_load64(self.vals, s + q * 8));
+            q += 1;
+        }
+    }
+    pub fn __eris_set_len(&mut self, new_len: usize) {
+        self.len = new_len as i64;
+    }
     pub fn __eris_entry_get_mut(&mut self, key: &K) -> RefMutV {
         let idx = self.lower_bound(key);
         __eris_raw_ref(self.vals + idx * 64)

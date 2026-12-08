@@ -139,4 +139,48 @@ impl<T, RefT> BTreeSet<T, RefT> {
     pub fn __eris_ref_at(&self, idx: usize) -> RefT {
         __eris_raw_ref(self.keys + (idx as i64) * 64)
     }
+    pub fn __eris_cmp_at(&self, idx: usize, val: RefT) -> i64 {
+        __eris_slot_cmp(self.keys, idx as i64, val)
+    }
+    pub fn __eris_compact_slot(&mut self, dst: usize, src: usize) {
+        let s = (src as i64) * 64;
+        let d = (dst as i64) * 64;
+        let mut q: i64 = 0;
+        while q < 8 {
+            __eris_store64(self.keys, d + q * 8, __eris_load64(self.keys, s + q * 8));
+            q += 1;
+        }
+    }
+    pub fn __eris_set_len(&mut self, new_len: usize) {
+        self.len = new_len as i64;
+    }
+    pub fn is_subset(&self, other: &Self) -> bool {
+        if self.len > other.len {
+            return false;
+        }
+        let mut i: i64 = 0;
+        while i < self.len {
+            if !other.contains(self.__eris_ref_at(i as usize)) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    pub fn is_superset(&self, other: &Self) -> bool {
+        other.is_subset(self)
+    }
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        if self.len == 0 || other.len == 0 {
+            return true;
+        }
+        let mut i: i64 = 0;
+        while i < self.len {
+            if other.contains(self.__eris_ref_at(i as usize)) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
 }

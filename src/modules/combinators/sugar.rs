@@ -39,6 +39,11 @@ pub(super) fn is_sugar_method_name(name: &str) -> bool {
             | "dedup_by_key"
             | "binary_search_by"
             | "binary_search_by_key"
+            | "starts_with"
+            | "ends_with"
+            | "strip_prefix"
+            | "strip_suffix"
+            | "replace_range"
     )
 }
 
@@ -60,7 +65,7 @@ fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
     let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
     match mname {
         "take" => argc == 0,
-        "resize_with" | "binary_search_by_key" => argc == 2,
+        "resize_with" | "binary_search_by_key" | "replace_range" => argc == 2,
         _ => argc == 1,
     }
 }
@@ -183,7 +188,7 @@ fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)
     }
     let mut p = start;
     match tokens[p].kind {
-        PreTokKind::LParen => p = skip_balanced_group(tokens, p),
+        PreTokKind::LParen | PreTokKind::LBracket => p = skip_balanced_group(tokens, p),
         PreTokKind::String | PreTokKind::Char | PreTokKind::Int => p += 1,
         PreTokKind::Ident => {
             if matches!(
@@ -548,6 +553,9 @@ pub(super) fn try_lower_sugar_chain(
         return Some(res);
     }
     if let Some(res) = super::vec_ext::try_lower_vec_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
+        return Some(res);
+    }
+    if let Some(res) = super::collections_ext::try_lower_collections_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
         return Some(res);
     }
 

@@ -1,6 +1,7 @@
 //! Section 6C: Option/Result combinator desugaring and turbofish-free generic free-function inference.
 
 mod cmp_opt;
+mod collections_ext;
 mod expr_ty;
 mod generic_infer;
 mod lower;
@@ -41,6 +42,19 @@ pub(super) fn desugar_comb_expr(
             i = end;
             continue;
         }
+        if let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
+            let tmp = format!("__cb_t_{}", *uid);
+            *uid += 1;
+            let (lowered, _) = lower_comb_chain(&chain, None, vars, fn_sigs, uid);
+            hoisted.push(PreTok::ident("let"));
+            hoisted.push(PreTok::ident(&tmp));
+            hoisted.push(PreTok::punct("="));
+            hoisted.extend(lowered);
+            hoisted.push(PreTok::punct(";"));
+            out.push(PreTok::ident(&tmp));
+            i = chain.end;
+            continue;
+        }
         if let Some(sg) = try_lower_sugar_chain(expr, i, vars, fn_sigs, uid) {
             let tmp = format!("__cb_t_{}", *uid);
             *uid += 1;
@@ -60,19 +74,6 @@ pub(super) fn desugar_comb_expr(
             hoisted.push(PreTok::punct(";"));
             out.push(PreTok::ident(&tmp));
             i = sg.end;
-            continue;
-        }
-        if let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
-            let tmp = format!("__cb_t_{}", *uid);
-            *uid += 1;
-            let (lowered, _) = lower_comb_chain(&chain, None, vars, fn_sigs, uid);
-            hoisted.push(PreTok::ident("let"));
-            hoisted.push(PreTok::ident(&tmp));
-            hoisted.push(PreTok::punct("="));
-            hoisted.extend(lowered);
-            hoisted.push(PreTok::punct(";"));
-            out.push(PreTok::ident(&tmp));
-            i = chain.end;
             continue;
         }
         out.push(expr[i].clone());

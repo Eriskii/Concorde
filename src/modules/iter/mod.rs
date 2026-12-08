@@ -6,6 +6,7 @@
 
 mod consumers;
 mod lower;
+mod lower_ext;
 mod lower_helpers;
 mod parse;
 mod walk;
@@ -31,8 +32,12 @@ pub(crate) enum IterBaseKind {
     RSplit,
     SplitN,
     RSplitN,
+    MatchIndices,
     SliceSplit,
+    SliceRSplit,
+    SliceSplitInclusive,
     Drain,
+    StrDrain,
     Windows,
     Chunks,
     ChunksMut,
@@ -44,6 +49,18 @@ pub(crate) enum IterBaseKind {
     BTreeMapKeys,
     BTreeMapValues,
     BTreeSetIter,
+    HashMapIter,
+    HashMapKeys,
+    HashMapValues,
+    HashSetIter,
+    HashSetUnion,
+    HashSetIntersection,
+    HashSetDifference,
+    HashSetSymDiff,
+    BTreeSetUnion,
+    BTreeSetIntersection,
+    BTreeSetDifference,
+    BTreeSetSymDiff,
 }
 
 impl IterBaseKind {
@@ -55,6 +72,17 @@ impl IterBaseKind {
                 | IterBaseKind::BTreeMapKeys
                 | IterBaseKind::BTreeMapValues
                 | IterBaseKind::BTreeSetIter
+                | IterBaseKind::HashMapKeys
+                | IterBaseKind::HashMapValues
+                | IterBaseKind::HashSetIter
+                | IterBaseKind::HashSetUnion
+                | IterBaseKind::HashSetIntersection
+                | IterBaseKind::HashSetDifference
+                | IterBaseKind::HashSetSymDiff
+                | IterBaseKind::BTreeSetUnion
+                | IterBaseKind::BTreeSetIntersection
+                | IterBaseKind::BTreeSetDifference
+                | IterBaseKind::BTreeSetSymDiff
         )
     }
     pub(super) fn is_btree_kind(self) -> bool {
@@ -74,10 +102,26 @@ impl IterBaseKind {
                     | IterBaseKind::RSplit
                     | IterBaseKind::SplitN
                     | IterBaseKind::RSplitN
+                    | IterBaseKind::MatchIndices
                     | IterBaseKind::SliceSplit
+                    | IterBaseKind::SliceRSplit
+                    | IterBaseKind::SliceSplitInclusive
                     | IterBaseKind::Drain
+                    | IterBaseKind::StrDrain
                     | IterBaseKind::RChunks
                     | IterBaseKind::RChunksExact
+                    | IterBaseKind::HashMapIter
+                    | IterBaseKind::HashMapKeys
+                    | IterBaseKind::HashMapValues
+                    | IterBaseKind::HashSetIter
+                    | IterBaseKind::HashSetUnion
+                    | IterBaseKind::HashSetIntersection
+                    | IterBaseKind::HashSetDifference
+                    | IterBaseKind::HashSetSymDiff
+                    | IterBaseKind::BTreeSetUnion
+                    | IterBaseKind::BTreeSetIntersection
+                    | IterBaseKind::BTreeSetDifference
+                    | IterBaseKind::BTreeSetSymDiff
             )
     }
     pub(super) fn supports_native_rev(self) -> bool {
@@ -87,6 +131,7 @@ impl IterBaseKind {
                 | IterBaseKind::Iter
                 | IterBaseKind::IterMut
                 | IterBaseKind::Drain
+                | IterBaseKind::StrDrain
                 | IterBaseKind::Bytes
                 | IterBaseKind::Chars
                 | IterBaseKind::CharIndices
@@ -99,14 +144,19 @@ impl IterBaseKind {
     pub(super) fn default_elem_ty(self) -> &'static str {
         match self {
             IterBaseKind::Bytes => "u8",
-            IterBaseKind::Chars | IterBaseKind::CharIndices => "char",
+            IterBaseKind::Chars | IterBaseKind::CharIndices | IterBaseKind::StrDrain => "char",
             IterBaseKind::Lines
             | IterBaseKind::SplitWhitespace
             | IterBaseKind::Split
             | IterBaseKind::RSplit
             | IterBaseKind::SplitN
-            | IterBaseKind::RSplitN => "&str",
-            IterBaseKind::RChunks | IterBaseKind::RChunksExact | IterBaseKind::SliceSplit => "&[i64]",
+            | IterBaseKind::RSplitN
+            | IterBaseKind::MatchIndices => "&str",
+            IterBaseKind::RChunks
+            | IterBaseKind::RChunksExact
+            | IterBaseKind::SliceSplit
+            | IterBaseKind::SliceRSplit
+            | IterBaseKind::SliceSplitInclusive => "&[i64]",
             _ => "i64",
         }
     }
@@ -158,6 +208,8 @@ pub(crate) enum IterConsumer {
     Unzip(Option<Vec<PreTok>>),
     Min,
     Max,
+    MinBy(IterClosure),
+    MaxBy(IterClosure),
     MinByKey(IterClosure),
     MaxByKey(IterClosure),
     Nth(Vec<PreTok>),

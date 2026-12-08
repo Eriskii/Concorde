@@ -652,3 +652,44 @@ fn immutable_m34_vec_mut_errors() {
         assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_34_sets_retain_slice_match() {
+    verify_example_against_rustc("examples/sets_retain_slice_match.rs", "sets_retain_slice_match");
+}
+
+#[test]
+fn immutable_m36_mut_collection_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        (
+            "hm_retain_immut",
+            "use std::collections::HashMap; fn main() { let m: HashMap<i64, i64> = HashMap::new(); m.retain(|&_k, v| *v > 0); }",
+        ),
+        (
+            "bm_retain_immut",
+            "use std::collections::BTreeMap; fn main() { let m: BTreeMap<i64, i64> = BTreeMap::new(); m.retain(|&_k, v| *v > 0); }",
+        ),
+        (
+            "hs_retain_immut",
+            "use std::collections::HashSet; fn main() { let s: HashSet<i64> = HashSet::new(); s.retain(|&x| x > 0); }",
+        ),
+        (
+            "bs_retain_immut",
+            "use std::collections::BTreeSet; fn main() { let s: BTreeSet<i64> = BTreeSet::new(); s.retain(|&x| x > 0); }",
+        ),
+        ("str_drain_immut", "fn main() { let s = String::from(\"abc\"); let _: String = s.drain(0..1).collect(); }"),
+        ("str_replace_range_immut", "fn main() { let s = String::from(\"abc\"); s.replace_range(0..1, \"z\"); }"),
+        (
+            "str_replace_range_aliased",
+            "fn main() { let mut s = String::from(\"abc\"); let r = &s; s.replace_range(0..1, \"z\"); println!(\"{}\", r.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m36_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
+    }
+}

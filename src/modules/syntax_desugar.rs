@@ -130,7 +130,8 @@ pub(crate) fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, Str
                     };
                     let is_hashmap_2arg = (t.text == "HashMap" || t.text == "BTreeMap") && args.len() == 2;
                     let is_vecdeque_1arg = t.text == "VecDeque" && args.len() == 1;
-                    let is_bheap_1arg = (t.text == "BinaryHeap" || t.text == "BTreeSet") && args.len() == 1;
+                    let is_bheap_1arg =
+                        (t.text == "BinaryHeap" || t.text == "BTreeSet" || t.text == "HashSet") && args.len() == 1;
                     let has_complex = args.iter().any(|&(s, e)| is_complex_arg(s, e));
                     if has_complex || is_hashmap_2arg || is_vecdeque_1arg || is_bheap_1arg {
                         let mut intern_alias = |toks: &[PreTok]| -> PreTok {

@@ -245,4 +245,23 @@ impl<K, V, RefV, RefMutV> HashMap<K, V, RefV, RefMutV> {
             idx = (idx + 1) & mask;
         }
     }
+    pub fn __eris_cap(&self) -> usize {
+        self.cap as usize
+    }
+    pub fn __eris_is_occ(&self, slot: usize) -> bool {
+        __eris_load8(self.states, slot as i64) == 1
+    }
+    pub fn __eris_key_opt_at(&self, slot: usize) -> Option<K> {
+        __eris_opt_some_from_slot(self.keys, slot as i64)
+    }
+    pub fn __eris_val_ref_at(&self, slot: usize) -> RefV {
+        __eris_raw_ref(self.vals + (slot as i64) * 64)
+    }
+    pub fn __eris_val_mut_at(&mut self, slot: usize) -> RefMutV {
+        __eris_raw_ref(self.vals + (slot as i64) * 64)
+    }
+    pub fn __eris_tombstone(&mut self, slot: usize) {
+        __eris_store8(self.states, slot as i64, 2);
+        self.len -= 1;
+    }
 }

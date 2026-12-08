@@ -376,8 +376,21 @@ pub(crate) fn infer_expr_ty(
     while p < n {
         if expr[p].kind == PreTokKind::LBracket {
             let end = skip_balanced_group(expr, p);
+            let is_range = expr[p + 1..end - 1].iter().any(|tk| tk.is_punct("..") || tk.is_punct("..="));
             cur_ty = cur_ty.and_then(|t| {
                 let (_, _, inner) = strip_ref_ty(&t);
+                if is_range {
+                    if inner.len() == 1 && (inner[0].is_ident("str") || inner[0].is_ident("String")) {
+                        return Some(vec![PreTok::ident("str")]);
+                    }
+                    let el = extract_bracket_elem_ty(inner).map(|e| e.to_vec()).or_else(|| {
+                        extract_generic_args(inner, "Vec").and_then(|mut va| (va.len() == 1).then(|| va.remove(0)))
+                    })?;
+                    let mut sl = vec![PreTok::synth(PreTokKind::LBracket, "[")];
+                    sl.extend(el);
+                    sl.push(PreTok::synth(PreTokKind::RBracket, "]"));
+                    return Some(sl);
+                }
                 if let Some(el) = extract_bracket_elem_ty(inner) {
                     Some(el.to_vec())
                 } else if let Some(va) = extract_generic_args(inner, "Vec")
@@ -416,6 +429,9 @@ pub(crate) fn infer_expr_ty(
                     | "contains"
                     | "starts_with"
                     | "ends_with"
+                    | "is_subset"
+                    | "is_superset"
+                    | "is_disjoint"
                     | "is_sorted"
                     | "is_ascii"
                     | "is_ascii_digit"
@@ -437,12 +453,32 @@ pub(crate) fn infer_expr_ty(
                     | "is_digit"
                     | "eq_ignore_ascii_case" => Some(vec![PreTok::ident("bool")]),
                     "to_digit" => lex_pre_tokens("Option<u32>").ok(),
-                    "to_string" | "repeat" | "replace" => Some(vec![PreTok::ident("String")]),
+                    "to_string" | "repeat" => Some(vec![PreTok::ident("String")]),
+                    "replace" => cur_ty
+                        .filter(|t| {
+                            let (_, _, inner) = strip_ref_ty(t);
+                            extract_generic_args(inner, "Option").is_some()
+                        })
+                        .or_else(|| Some(vec![PreTok::ident("String")])),
                     "as_str" | "trim" | "trim_start" | "trim_end" => lex_pre_tokens("&str").ok(),
                     "as_bytes" => lex_pre_tokens("&[u8]").ok(),
                     "find" | "rfind" => lex_pre_tokens("Option<usize>").ok(),
-                    "strip_prefix" | "strip_suffix" => lex_pre_tokens("Option<&str>").ok(),
-                    "binary_search" => lex_pre_tokens("Result<usize, usize>").ok(),
+                    "strip_prefix" | "strip_suffix" => cur_ty
+                        .and_then(|t| {
+                            let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;
+                            let mut out = lex_pre_tokens("Option<&[").ok()?;
+                            out.extend(el);
+                            out.extend(lex_pre_tokens("]>").ok()?);
+                            Some(out)
+                        })
+                        .or_else(|| lex_pre_tokens("Option<&str>").ok()),
+                    "binary_search" | "binary_search_by" | "binary_search_by_key" => {
+                        lex_pre_tokens("Result<usize, usize>").ok()
+                    }
+                    "take" => cur_ty.filter(|t| {
+                        let (_, _, inner) = strip_ref_ty(t);
+                        extract_generic_args(inner, "Option").is_some()
+                    }),
                     "parse" => {
                         let t = tf.unwrap_or_else(|| vec![PreTok::ident("i64")]);
                         let mut out = vec![PreTok::ident("Result"), PreTok::punct("<")];

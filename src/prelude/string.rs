@@ -186,6 +186,76 @@ impl String {
         self.len = pos;
         out
     }
+    pub fn __eris_drain_range(&mut self, start: usize, end: usize) -> Self {
+        let s = start as i64;
+        let e = end as i64;
+        if s > e {
+            __eris_trap(1);
+        }
+        self.check_boundary(s);
+        self.check_boundary(e);
+        let cnt = e - s;
+        let mut out = String::with_capacity(cnt as usize);
+        let mut i: i64 = 0;
+        while i < cnt {
+            __eris_store8(out.ptr, i, __eris_load8(self.ptr, s + i));
+            i += 1;
+        }
+        out.len = cnt;
+        let mut j = e;
+        let mut dst = s;
+        while j < self.len {
+            __eris_store8(self.ptr, dst, __eris_load8(self.ptr, j));
+            dst += 1;
+            j += 1;
+        }
+        self.len -= cnt;
+        out
+    }
+    pub fn __eris_drain_from(&mut self, start: usize) -> Self {
+        let end = self.len as usize;
+        self.__eris_drain_range(start, end)
+    }
+    pub fn __eris_replace_range(&mut self, start: usize, end: usize, rep: &str) {
+        let s = start as i64;
+        let e = end as i64;
+        if s > e {
+            __eris_trap(1);
+        }
+        self.check_boundary(s);
+        self.check_boundary(e);
+        let rb = rep.as_bytes();
+        let rlen = rb.len() as i64;
+        let old_cnt = e - s;
+        let tail_len = self.len - e;
+        let new_len = self.len - old_cnt + rlen;
+        if new_len > self.cap {
+            self.reserve((new_len - self.len) as usize);
+        }
+        if rlen > old_cnt {
+            let mut k = tail_len;
+            while k > 0 {
+                k -= 1;
+                __eris_store8(self.ptr, s + rlen + k, __eris_load8(self.ptr, e + k));
+            }
+        } else if rlen < old_cnt {
+            let mut k: i64 = 0;
+            while k < tail_len {
+                __eris_store8(self.ptr, s + rlen + k, __eris_load8(self.ptr, e + k));
+                k += 1;
+            }
+        }
+        let mut i: i64 = 0;
+        while i < rlen {
+            __eris_store8(self.ptr, s + i, rb[i as usize] as i64);
+            i += 1;
+        }
+        self.len = new_len;
+    }
+    pub fn __eris_replace_from(&mut self, start: usize, rep: &str) {
+        let end = self.len as usize;
+        self.__eris_replace_range(start, end, rep);
+    }
     pub fn push_byte(&mut self, b: u8) {
         if self.len >= self.cap {
             let new_cap = if self.cap == 0 { 16 } else { self.cap * 2 };

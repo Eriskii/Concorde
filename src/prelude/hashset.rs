@@ -1,4 +1,4 @@
-pub struct HashSet<K> {
+pub struct HashSet<K, RefK> {
     pub keys: i64,
     pub hashes: i64,
     pub states: i64,
@@ -7,7 +7,7 @@ pub struct HashSet<K> {
     pub cap: i64,
 }
 
-impl<K> HashSet<K> {
+impl<K, RefK> HashSet<K, RefK> {
     pub fn new() -> Self {
         Self { keys: 0, hashes: 0, states: 0, len: 0, used: 0, cap: 0 }
     }
@@ -148,5 +148,47 @@ impl<K> HashSet<K> {
             }
             idx = (idx + 1) & mask;
         }
+    }
+    pub fn __eris_cap(&self) -> usize {
+        self.cap as usize
+    }
+    pub fn __eris_is_occ(&self, slot: usize) -> bool {
+        __eris_load8(self.states, slot as i64) == 1
+    }
+    pub fn __eris_ref_at(&self, slot: usize) -> RefK {
+        __eris_raw_ref(self.keys + (slot as i64) * 64)
+    }
+    pub fn __eris_tombstone(&mut self, slot: usize) {
+        __eris_store8(self.states, slot as i64, 2);
+        self.len -= 1;
+    }
+    pub fn is_subset(&self, other: &Self) -> bool {
+        if self.len > other.len {
+            return false;
+        }
+        let mut i: i64 = 0;
+        while i < self.cap {
+            if __eris_load8(self.states, i) == 1 && !other.contains(self.__eris_ref_at(i as usize)) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    pub fn is_superset(&self, other: &Self) -> bool {
+        other.is_subset(self)
+    }
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        if self.len == 0 || other.len == 0 {
+            return true;
+        }
+        let mut i: i64 = 0;
+        while i < self.cap {
+            if __eris_load8(self.states, i) == 1 && other.contains(self.__eris_ref_at(i as usize)) {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 }

@@ -65,7 +65,7 @@ pub(crate) fn emit_vec_drain_call(recv: &[PreTok], range_arg: &[PreTok], out: &m
     true
 }
 
-fn emit_bind_as_slice(recv: &[PreTok], var: &str, id: usize, pre: &mut Vec<PreTok>) {
+pub(super) fn emit_bind_as_slice(recv: &[PreTok], var: &str, id: usize, pre: &mut Vec<PreTok>) {
     if recv.first().is_some_and(|t| t.kind == PreTokKind::LBracket) {
         let tmp = format!("__it_slraw_{}", id);
         pre.extend(lex_pre_tokens(&format!("let {} = ", tmp)).unwrap());
@@ -83,7 +83,7 @@ fn emit_bind_as_slice(recv: &[PreTok], var: &str, id: usize, pre: &mut Vec<PreTo
 }
 
 /// Normalize a single `char` literal pattern (`','`) to a `&str` literal (`","`) for `split_once`/`rsplit_once`.
-fn pat_as_str_toks(pat: &[PreTok]) -> Vec<PreTok> {
+pub(super) fn pat_as_str_toks(pat: &[PreTok]) -> Vec<PreTok> {
     if pat.len() == 1 && pat[0].kind == PreTokKind::Char && pat[0].text.len() >= 2 {
         let inner = &pat[0].text[1..pat[0].text.len() - 1];
         let escaped = if inner == "\"" { "\\\"" } else { inner };
@@ -421,6 +421,10 @@ pub(crate) fn prepare_driver(
                         outer_lbl,
                     },
                 }
+            } else if let Some(ext_drv) =
+                super::lower_ext::try_prepare_ext_driver(src, init_var.clone(), outer_lbl.clone(), user_label, uid, pre)
+            {
+                ext_drv
             } else {
                 PreparedDriver {
                     init_val: IterVal::Var(init_var.clone(), src.kind.is_ref_item()),

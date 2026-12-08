@@ -74,6 +74,12 @@ fn detect_col_kind(ty_or_expr: &[PreTok], is_ty: bool) -> Option<&'static str> {
             if ty_or_expr[p].is_ident("BTreeSet") {
                 return Some("BTreeSet");
             }
+            if ty_or_expr[p].is_ident("HashMap") {
+                return Some("HashMap");
+            }
+            if ty_or_expr[p].is_ident("HashSet") {
+                return Some("HashSet");
+            }
         }
         return None;
     }
@@ -136,6 +142,12 @@ fn detect_col_kind(ty_or_expr: &[PreTok], is_ty: bool) -> Option<&'static str> {
         if t.is_ident("BTreeSet") {
             return Some("BTreeSet");
         }
+        if t.is_ident("HashMap") {
+            return Some("HashMap");
+        }
+        if t.is_ident("HashSet") {
+            return Some("HashSet");
+        }
     }
     None
 }
@@ -178,6 +190,9 @@ fn try_desugar_vec_retain(
         return None;
     }
     let cl = parse_iter_closure(&parts[0])?;
+    if let Some(col_ret) = super::lower_ext::try_desugar_collection_retain(recv, &cl, uid, col_kinds) {
+        return Some(col_ret);
+    }
     if cl.params.len() != 1 {
         return None;
     }
@@ -710,6 +725,8 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "find"
                     | "min"
                     | "max"
+                    | "min_by"
+                    | "max_by"
                     | "min_by_key"
                     | "max_by_key"
                     | "rfind"
@@ -719,13 +736,21 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "rsplit"
                     | "splitn"
                     | "rsplitn"
+                    | "split_inclusive"
+                    | "match_indices"
                     | "zip"
                     | "chain"
                     | "keys"
                     | "values"
+                    | "union"
+                    | "intersection"
+                    | "difference"
+                    | "symmetric_difference"
                     | "retain"
                     | "BTreeMap"
                     | "BTreeSet"
+                    | "HashMap"
+                    | "HashSet"
             )
     });
     if !has_any {

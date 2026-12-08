@@ -68,6 +68,7 @@ pub(crate) fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, Str
                 let mut args: Vec<(usize, usize)> = Vec::new();
                 let mut close_pos = None;
                 let mut close_is_shr = false;
+                let mut last_arg_needs_gt = false;
 
                 while p < n {
                     let pt = &tokens[p];
@@ -98,6 +99,7 @@ pub(crate) fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, Str
                                 }
                                 close_pos = Some(p);
                                 close_is_shr = angle == 1;
+                                last_arg_needs_gt = angle == 2;
                                 break;
                             }
                             angle -= 2;
@@ -112,6 +114,13 @@ pub(crate) fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, Str
                 }
 
                 if let Some(cp) = close_pos {
+                    let arg_slice_toks = |idx: usize, s: usize, e: usize| -> Vec<PreTok> {
+                        let mut v = tokens[s..e].to_vec();
+                        if last_arg_needs_gt && idx + 1 == args.len() {
+                            v.push(PreTok::punct(">"));
+                        }
+                        v
+                    };
                     let is_complex_arg = |s: usize, e: usize| -> bool {
                         e > s + 1
                             && (tokens[s].kind == PreTokKind::LParen
@@ -123,7 +132,14 @@ pub(crate) fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, Str
                     let is_bheap_1arg = (t.text == "BinaryHeap" || t.text == "BTreeSet") && args.len() == 1;
                     let has_complex = args.iter().any(|&(s, e)| is_complex_arg(s, e));
                     if has_complex || is_hashmap_2arg || is_vecdeque_1arg || is_bheap_1arg {
-                        // Emit `Name` + optional `::` + `<`
+                        let mut intern_alias = |toks: &[PreTok]| -> PreTok {
+                            let rendered = render_tokens(toks);
+                            let alias = format!("__eris_ta_{:08x}", crate::bytecode::fnv1a_32(rendered.as_bytes()));
+                            if hoisted_seen.insert(alias.clone()) {
+                                hoisted_order.push((alias.clone(), rendered));
+                            }
+                            PreTok::ident(&alias)
+                        };
                         for tok in &tokens[i..=lt] {
                             out.push(tok.clone());
                         }
@@ -131,45 +147,26 @@ pub(crate) fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, Str
                             if idx > 0 {
                                 out.push(PreTok::punct(","));
                             }
+                            let atoks = arg_slice_toks(idx, s, e);
                             if is_complex_arg(s, e) {
-                                let rendered = render_tokens(&tokens[s..e]);
-                                let h = crate::bytecode::fnv1a_32(rendered.as_bytes());
-                                let alias = format!("__eris_ta_{:08x}", h);
-                                if hoisted_seen.insert(alias.clone()) {
-                                    hoisted_order.push((alias.clone(), rendered));
-                                }
-                                out.push(PreTok::ident(&alias));
+                                out.push(intern_alias(&atoks));
                             } else {
-                                for tok in &tokens[s..e] {
-                                    out.push(tok.clone());
-                                }
+                                out.extend(atoks);
                             }
                         }
                         if is_hashmap_2arg || is_vecdeque_1arg || is_bheap_1arg {
-                            // Append hoisted `RefT = &T` (and `RefMutT = &mut T` for HashMap/VecDeque)
-                            // matching `Option<&T>` / `Option<&mut T>` alias hashes!
-                            let (vs, ve) = if is_hashmap_2arg { args[1] } else { args[0] };
+                            let v_idx = if is_hashmap_2arg { 1 } else { 0 };
+                            let (vs, ve) = args[v_idx];
+                            let vtoks = arg_slice_toks(v_idx, vs, ve);
                             let mut ref_toks = vec![PreTok::punct("&")];
-                            ref_toks.extend_from_slice(&tokens[vs..ve]);
-                            let ref_rendered = render_tokens(&ref_toks);
-                            let ref_h = crate::bytecode::fnv1a_32(ref_rendered.as_bytes());
-                            let ref_alias = format!("__eris_ta_{:08x}", ref_h);
-                            if hoisted_seen.insert(ref_alias.clone()) {
-                                hoisted_order.push((ref_alias.clone(), ref_rendered));
-                            }
+                            ref_toks.extend(vtoks.iter().cloned());
                             out.push(PreTok::punct(","));
-                            out.push(PreTok::ident(&ref_alias));
+                            out.push(intern_alias(&ref_toks));
                             if is_hashmap_2arg || is_vecdeque_1arg {
                                 let mut mut_toks = vec![PreTok::punct("&"), PreTok::ident("mut")];
-                                mut_toks.extend_from_slice(&tokens[vs..ve]);
-                                let mut_rendered = render_tokens(&mut_toks);
-                                let mut_h = crate::bytecode::fnv1a_32(mut_rendered.as_bytes());
-                                let mut_alias = format!("__eris_ta_{:08x}", mut_h);
-                                if hoisted_seen.insert(mut_alias.clone()) {
-                                    hoisted_order.push((mut_alias.clone(), mut_rendered));
-                                }
+                                mut_toks.extend(vtoks);
                                 out.push(PreTok::punct(","));
-                                out.push(PreTok::ident(&mut_alias));
+                                out.push(intern_alias(&mut_toks));
                             }
                         }
                         if close_is_shr {

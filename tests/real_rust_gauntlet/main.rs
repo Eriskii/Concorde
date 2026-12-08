@@ -522,6 +522,37 @@ fn gauntlet_30_char_strings_and_combinators() {
 }
 
 #[test]
+fn gauntlet_31_entry_scan_windows_and_str() {
+    verify_example_against_rustc("examples/entry_scan_windows_and_str.rs", "entry_scan_windows_and_str");
+}
+
+#[test]
+fn immutable_m30_entry_borrowck_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        (
+            "imm_hashmap_entry",
+            "use std::collections::HashMap; fn main() { let m: HashMap<i64, i64> = HashMap::new(); *m.entry(1).or_insert(0) += 1; }",
+        ),
+        (
+            "imm_btreemap_entry",
+            "use std::collections::BTreeMap; fn main() { let m: BTreeMap<i64, i64> = BTreeMap::new(); *m.entry(1).or_default() += 1; }",
+        ),
+        (
+            "aliased_hashmap_entry",
+            "use std::collections::HashMap; fn main() { let mut m: HashMap<i64, i64> = HashMap::new(); m.insert(1, 2); let r = &m; *m.entry(3).or_insert(0) += 1; println!(\"{}\", r.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m30_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/mutability error for {}", tag);
+    }
+}
+
+#[test]
 fn immutable_m28_string_vec_mut_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

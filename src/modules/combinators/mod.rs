@@ -3,6 +3,7 @@
 mod expr_ty;
 mod generic_infer;
 mod lower;
+mod sugar;
 mod types;
 
 use std::collections::HashMap;
@@ -15,9 +16,10 @@ use crate::modules::syntax_desugar::desugar_destructured_let_ctrl;
 use expr_ty::infer_expr_ty;
 use generic_infer::infer_generic_fn_calls;
 use lower::{is_comb_method_name, lower_comb_chain, try_parse_comb_chain};
+use sugar::{is_sugar_method_name, try_lower_sugar_chain};
 use types::{FnSigInfo, collect_top_level_fn_sigs, parse_fn_param_bindings};
 
-fn desugar_comb_expr(
+pub(super) fn desugar_comb_expr(
     expr: &[PreTok],
     hoisted: &mut Vec<PreTok>,
     vars: &HashMap<String, Vec<PreTok>>,
@@ -35,6 +37,21 @@ fn desugar_comb_expr(
             out.extend(desugar_comb_block(&expr[i + 1..end - 1], &mut iv, fn_sigs, uid));
             out.push(expr[end - 1].clone());
             i = end;
+            continue;
+        }
+        if let Some(sg) = try_lower_sugar_chain(expr, i, vars, fn_sigs, uid) {
+            let tmp = format!("__cb_t_{}", *uid);
+            *uid += 1;
+            hoisted.push(PreTok::ident("let"));
+            if sg.needs_mut_bind {
+                hoisted.push(PreTok::ident("mut"));
+            }
+            hoisted.push(PreTok::ident(&tmp));
+            hoisted.push(PreTok::punct("="));
+            hoisted.extend(sg.lowered);
+            hoisted.push(PreTok::punct(";"));
+            out.push(PreTok::ident(&tmp));
+            i = sg.end;
             continue;
         }
         if let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
@@ -91,8 +108,38 @@ pub(super) fn desugar_comb_block(
             }
             if lb < n && body[lb].kind == PreTokKind::LBrace {
                 let rb_end = skip_balanced_group(body, lb);
+                let mut hoisted = Vec::new();
+                let mut hdr_rewritten: Option<Vec<PreTok>> = None;
+                if body[i].is_ident("for") {
+                    let mut in_pos = None;
+                    let mut pd = 0usize;
+                    for (k, tok) in body[i + 1..lb].iter().enumerate() {
+                        if Delim::from_open(tok.kind).is_some() {
+                            pd += 1;
+                        } else if matches!(tok.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                            pd = pd.saturating_sub(1);
+                        } else if pd == 0 && tok.is_ident("in") {
+                            in_pos = Some(i + 1 + k);
+                            break;
+                        }
+                    }
+                    if let Some(ip) = in_pos {
+                        let new_iter = desugar_comb_expr(&body[ip + 1..lb], &mut hoisted, vars, fn_sigs, uid);
+                        if !hoisted.is_empty() {
+                            let mut h = body[i..=ip].to_vec();
+                            h.extend(new_iter);
+                            h.push(body[lb].clone());
+                            hdr_rewritten = Some(h);
+                        }
+                    }
+                }
+                out.extend(hoisted);
                 out.extend_from_slice(label_toks);
-                out.extend_from_slice(&body[i..=lb]);
+                if let Some(h) = hdr_rewritten {
+                    out.extend(h);
+                } else {
+                    out.extend_from_slice(&body[i..=lb]);
+                }
                 let mut iv = vars.clone();
                 out.extend(desugar_comb_block(&body[lb + 1..rb_end - 1], &mut iv, fn_sigs, uid));
                 out.push(body[rb_end - 1].clone());
@@ -270,6 +317,34 @@ pub(super) fn desugar_comb_block(
                     None
                 };
 
+                if let Some(sg) = try_lower_sugar_chain(rhs, 0, vars, fn_sigs, uid)
+                    && sg.end == rhs.len()
+                {
+                    if let Some(vn) = vname {
+                        if let Some(ht) = hint_ty {
+                            vars.insert(vn, ht.to_vec());
+                        } else if let Some(ref ot) = sg.out_ty {
+                            vars.insert(vn, ot.clone());
+                        }
+                    }
+                    if hint_ty.is_none()
+                        && sg.needs_mut_bind
+                        && let Some(ref ot) = sg.out_ty
+                    {
+                        out.extend_from_slice(&stmt[..ep]);
+                        out.push(PreTok::punct(":"));
+                        out.extend(ot.iter().cloned());
+                        out.push(stmt[ep].clone());
+                    } else {
+                        out.extend_from_slice(&stmt[..=ep]);
+                    }
+                    out.extend(sg.lowered);
+                    if has_semi {
+                        out.push(body[st_end].clone());
+                    }
+                    i = if has_semi { st_end + 1 } else { st_end };
+                    continue;
+                }
                 if let Some(chain) = try_parse_comb_chain(rhs, 0, hint_ty, vars, fn_sigs)
                     && chain.end == rhs.len()
                 {
@@ -316,6 +391,16 @@ pub(super) fn desugar_comb_block(
             }
         }
 
+        if let Some(sg) = try_lower_sugar_chain(stmt, 0, vars, fn_sigs, uid)
+            && sg.end == stmt.len()
+        {
+            out.extend(sg.lowered);
+            if has_semi {
+                out.push(body[st_end].clone());
+            }
+            i = if has_semi { st_end + 1 } else { st_end };
+            continue;
+        }
         if let Some(chain) = try_parse_comb_chain(stmt, 0, None, vars, fn_sigs)
             && chain.end == stmt.len()
         {
@@ -341,7 +426,9 @@ pub(super) fn desugar_comb_block(
 }
 
 fn desugar_option_result_combinators(tokens: &[PreTok], fn_sigs: &HashMap<String, FnSigInfo>) -> Vec<PreTok> {
-    let has_any = tokens.iter().any(|t| t.kind == PreTokKind::Ident && is_comb_method_name(&t.text));
+    let has_any = tokens
+        .iter()
+        .any(|t| t.kind == PreTokKind::Ident && (is_comb_method_name(&t.text) || is_sugar_method_name(&t.text)));
     if !has_any {
         return tokens.to_vec();
     }

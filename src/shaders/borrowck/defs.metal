@@ -152,6 +152,9 @@ constant uint BCK_HASH_PUSH_STR          = 0x5ed1d569u;
 constant uint BCK_HASH_TRUNCATE          = 0x423c87b7u;
 constant uint BCK_HASH_RESERVE           = 0x27291b4bu;
 constant uint BCK_HASH_RESIZE            = 0xd17cb9a1u;
+constant uint BCK_HASH_ENTRY             = 0xcac3d793u;
+constant uint BCK_HASH_ENTRY_GET_MUT     = 0x9075c5b1u;
+constant uint BCK_HASH_ENTRY_INSERT_MUT  = 0x2a46da0cu;
 constant uint BCK_HASH_PUSH_BACK         = 0xd87b08d5u;
 constant uint BCK_HASH_PUSH_FRONT        = 0x869b9bc1u;
 constant uint BCK_HASH_POP_FRONT         = 0xcd40a8e0u;
@@ -335,7 +338,8 @@ inline bool bck_is_mutating_std_method(uint h) {
         || h == BCK_HASH_POP_FIRST || h == BCK_HASH_POP_LAST || h == BCK_HASH_RETAIN
         || h == BCK_HASH_INSERT_STR || h == BCK_HASH_SPLIT_OFF || h == BCK_HASH_APPEND
         || h == BCK_HASH_PUSH_STR || h == BCK_HASH_TRUNCATE
-        || h == BCK_HASH_RESERVE || h == BCK_HASH_RESIZE;
+        || h == BCK_HASH_RESERVE || h == BCK_HASH_RESIZE
+        || h == BCK_HASH_ENTRY || h == BCK_HASH_ENTRY_GET_MUT || h == BCK_HASH_ENTRY_INSERT_MUT;
 }
 
 inline bool bck_is_borrow_macro_hash(uint h) {

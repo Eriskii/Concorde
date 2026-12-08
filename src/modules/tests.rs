@@ -883,3 +883,29 @@ fn test_m28_char_strings_and_combinators_desugar() {
     assert!(out.contains("__it_ua_"), "expected unzip lowering:\n{}", out);
     assert_lexes_cleanly(&out);
 }
+
+#[test]
+fn test_m30_entry_iter_str_desugar() {
+    let src = r#"
+            use std::collections::HashMap;
+            fn demo(s: &str, xs: &[i64]) -> i64 {
+                let mut m: HashMap<i64, i64> = HashMap::new();
+                *m.entry(1).and_modify(|v| *v += 1).or_insert(0) += 1;
+                let a: i64 = xs.iter().copied().skip_while(|&x| x < 2).take_while(|&x| x < 10).sum();
+                let b: i64 = xs.iter().copied().scan(0i64, |st, x| { *st += x; Some(*st) }).sum();
+                let c = s.trim_matches('/').rsplit(',').count() as i64;
+                let mut d: i64 = 0;
+                for (i, _) in s.char_indices() { d += i as i64; }
+                a + b + c + d
+            }
+        "#;
+    let out = preprocess_source(src).expect("preprocess M30");
+    assert!(out.contains("__eris_entry_insert_mut"), "expected entry lowering:\n{}", out);
+    assert!(out.contains("__it_swd_"), "expected skip_while lowering:\n{}", out);
+    assert!(out.contains("__it_tw_"), "expected take_while lowering:\n{}", out);
+    assert!(out.contains("__it_sc_"), "expected scan lowering:\n{}", out);
+    assert!(out.contains("__it_cis_"), "expected char_indices lowering:\n{}", out);
+    assert!(out.contains("rsplit_once"), "expected rsplit lowering:\n{}", out);
+    assert!(out.contains("__tm_lo_"), "expected trim_matches lowering:\n{}", out);
+    assert_lexes_cleanly(&out);
+}

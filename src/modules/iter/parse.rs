@@ -16,9 +16,11 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "values" => Some((IterBaseKind::BTreeMapValues, 0)),
         "bytes" => Some((IterBaseKind::Bytes, 0)),
         "chars" => Some((IterBaseKind::Chars, 0)),
+        "char_indices" => Some((IterBaseKind::CharIndices, 0)),
         "lines" => Some((IterBaseKind::Lines, 0)),
         "split_whitespace" => Some((IterBaseKind::SplitWhitespace, 0)),
         "split" => Some((IterBaseKind::Split, 1)),
+        "rsplit" => Some((IterBaseKind::RSplit, 1)),
         "windows" => Some((IterBaseKind::Windows, 1)),
         "chunks" => Some((IterBaseKind::Chunks, 1)),
         "chunks_mut" => Some((IterBaseKind::ChunksMut, 1)),
@@ -248,6 +250,7 @@ pub(crate) fn parse_simple_iter_src(
             is_rev,
             is_copied: false,
             range_parts: Some((start_t, end_t, incl)),
+            extra_arg: None,
         });
     }
 
@@ -293,7 +296,8 @@ pub(crate) fn parse_simple_iter_src(
     if is_rev {
         src.extend(lex_pre_tokens(".rev()").unwrap());
     }
-    Some(SimpleIterSrc { source_toks: src, kind: bk, recv_toks, is_rev, is_copied, range_parts: None })
+    let extra_arg = (!inner.is_empty()).then(|| inner.to_vec());
+    Some(SimpleIterSrc { source_toks: src, kind: bk, recv_toks, is_rev, is_copied, range_parts: None, extra_arg })
 }
 
 /// Try to parse an iterator chain starting at `tokens[start]`.
@@ -328,6 +332,7 @@ pub(crate) fn try_parse_iter_chain(
                 is_rev: false,
                 is_copied: false,
                 range_parts: rp,
+                extra_arg: None,
             });
             base_end = rp_end;
         }
@@ -383,6 +388,7 @@ pub(crate) fn try_parse_iter_chain(
                             if argc == arity {
                                 let recv_toks = tokens[start..p].to_vec();
                                 let bk = refine_iter_base_kind(raw_bk, &recv_toks, col_kinds);
+                                let extra_arg = (!inner.is_empty()).then(|| inner.to_vec());
                                 base_src = Some(SimpleIterSrc {
                                     source_toks: tokens[start..after_call].to_vec(),
                                     kind: bk,
@@ -390,6 +396,7 @@ pub(crate) fn try_parse_iter_chain(
                                     is_rev: false,
                                     is_copied: false,
                                     range_parts: None,
+                                    extra_arg,
                                 });
                                 base_end = after_call;
                                 break;
@@ -496,6 +503,38 @@ pub(crate) fn try_parse_iter_chain(
             }
             "take" if tf.is_none() && parts.len() == 1 => {
                 adapters.push(IterAdapter::Take(parts[0].clone()));
+                cur = after_call;
+            }
+            "take_while" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::TakeWhile(cl));
+                cur = after_call;
+            }
+            "skip_while" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::SkipWhile(cl));
+                cur = after_call;
+            }
+            "inspect" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::Inspect(cl));
+                cur = after_call;
+            }
+            "scan" if tf.is_none() && parts.len() == 2 => {
+                let cl = parse_iter_closure(&parts[1])?;
+                if cl.params.len() != 2 {
+                    return None;
+                }
+                adapters.push(IterAdapter::Scan(parts[0].clone(), cl));
                 cur = after_call;
             }
             "step_by" if tf.is_none() && parts.len() == 1 => {
@@ -645,6 +684,24 @@ pub(crate) fn try_parse_iter_chain(
                 cur = after_call;
                 break;
             }
+            "min_by_key" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::MinByKey(cl));
+                cur = after_call;
+                break;
+            }
+            "max_by_key" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::MaxByKey(cl));
+                cur = after_call;
+                break;
+            }
             "nth" if want_consumer && tf.is_none() && parts.len() == 1 => {
                 consumer = Some(IterConsumer::Nth(parts[0].clone()));
                 cur = after_call;
@@ -662,7 +719,7 @@ pub(crate) fn try_parse_iter_chain(
     if want_consumer {
         consumer.as_ref()?;
     } else if let IterDriver::Single(ref s) = driver {
-        if !s.kind.is_btree_kind()
+        if !s.kind.is_desugared_src()
             && (adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Enumerate)))
         {
             // Pure `base.enumerate()` (or plain `base`) is handled natively by `frontend.metal`!

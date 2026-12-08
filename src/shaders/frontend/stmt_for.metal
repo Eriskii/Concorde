@@ -362,10 +362,15 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
         st.local_in_mem[li_idx] = 0;
         st.local_tv[li_idx] = (has_enumerate && !separate_ecnt && idx_hash != 0u && !enum_copy_idx) ? fe_uf_new(st, fe_ty_make(FE_TY_U64, 0u, 0u, 0u)) : 0xFF;
 
-        // Load len BEFORE ptr so `r_ptr == start_v.reg` never clobbers the fat pointer!
+        // Load the non-aliasing half first so neither `r_ptr == start_v.reg` nor `r_len == start_v.reg` clobbers the fat pointer!
         if (is_fat) {
-            fe_emit(st, encode_insn(OP_LOAD64, uint(r_len), uint(start_v.reg), 0u, 8));
-            fe_emit(st, encode_insn(OP_LOAD64, uint(r_ptr), uint(start_v.reg), 0u, 0));
+            if (r_len == start_v.reg) {
+                fe_emit(st, encode_insn(OP_LOAD64, uint(r_ptr), uint(start_v.reg), 0u, 0));
+                fe_emit(st, encode_insn(OP_LOAD64, uint(r_len), uint(start_v.reg), 0u, 8));
+            } else {
+                fe_emit(st, encode_insn(OP_LOAD64, uint(r_len), uint(start_v.reg), 0u, 8));
+                fe_emit(st, encode_insn(OP_LOAD64, uint(r_ptr), uint(start_v.reg), 0u, 0));
+            }
         } else {
             fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_len), 0u, 0u, int(static_len)));
             if (start_v.reg != r_ptr) {

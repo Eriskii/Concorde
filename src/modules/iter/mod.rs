@@ -22,9 +22,11 @@ pub(crate) enum IterBaseKind {
     IterMut,
     Bytes,
     Chars,
+    CharIndices,
     Lines,
     SplitWhitespace,
     Split,
+    RSplit,
     Windows,
     Chunks,
     ChunksMut,
@@ -56,6 +58,9 @@ impl IterBaseKind {
                 | IterBaseKind::BTreeSetIter
         )
     }
+    pub(super) fn is_desugared_src(self) -> bool {
+        self.is_btree_kind() || matches!(self, IterBaseKind::CharIndices | IterBaseKind::RSplit)
+    }
     pub(super) fn supports_native_rev(self) -> bool {
         matches!(
             self,
@@ -64,6 +69,7 @@ impl IterBaseKind {
                 | IterBaseKind::IterMut
                 | IterBaseKind::Bytes
                 | IterBaseKind::Chars
+                | IterBaseKind::CharIndices
                 | IterBaseKind::BTreeMapIter
                 | IterBaseKind::BTreeMapKeys
                 | IterBaseKind::BTreeMapValues
@@ -73,8 +79,8 @@ impl IterBaseKind {
     pub(super) fn default_elem_ty(self) -> &'static str {
         match self {
             IterBaseKind::Bytes => "u8",
-            IterBaseKind::Chars => "char",
-            IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split => "&str",
+            IterBaseKind::Chars | IterBaseKind::CharIndices => "char",
+            IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split | IterBaseKind::RSplit => "&str",
             _ => "i64",
         }
     }
@@ -92,6 +98,10 @@ pub(crate) enum IterAdapter {
     Enumerate,
     Skip(Vec<PreTok>),
     Take(Vec<PreTok>),
+    TakeWhile(IterClosure),
+    SkipWhile(IterClosure),
+    Inspect(IterClosure),
+    Scan(Vec<PreTok>, IterClosure),
     StepBy(Vec<PreTok>),
     Filter(IterClosure),
     Map(IterClosure),
@@ -117,6 +127,8 @@ pub(crate) enum IterConsumer {
     Unzip(Option<Vec<PreTok>>),
     Min,
     Max,
+    MinByKey(IterClosure),
+    MaxByKey(IterClosure),
     Nth(Vec<PreTok>),
     Last,
 }
@@ -129,6 +141,7 @@ pub(crate) struct SimpleIterSrc {
     pub(super) is_rev: bool,
     pub(super) is_copied: bool,
     pub(super) range_parts: Option<(Vec<PreTok>, Vec<PreTok>, bool)>,
+    pub(super) extra_arg: Option<Vec<PreTok>>,
 }
 
 impl SimpleIterSrc {

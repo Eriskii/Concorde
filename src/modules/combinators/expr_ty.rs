@@ -573,6 +573,7 @@ pub(crate) fn infer_expr_ty(
                         _ => Some(vec![PreTok::ident("String")]),
                     },
                     "split_once" | "rsplit_once" => lex_pre_tokens("Option<(&str, &str)>").ok(),
+                    "trim_matches" | "trim_start_matches" | "trim_end_matches" => lex_pre_tokens("&str").ok(),
                     "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "mul_add" | "min" | "max" | "clamp" => {
                         cur_ty
                     }

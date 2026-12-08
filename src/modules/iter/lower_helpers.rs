@@ -492,6 +492,63 @@ pub(crate) fn emit_iter_adapters(
                 pre.extend(lex_pre_tokens(") as usize;").unwrap());
                 body.extend(lex_pre_tokens(&format!("if {} == 0 {{ {} }} {} -= 1;", tv, brk, tv)).unwrap());
             }
+            IterAdapter::TakeWhile(cl) => {
+                let pv = format!("__it_tw_{}", *uid);
+                *uid += 1;
+                body.extend(lex_pre_tokens(&format!("let {}: bool = {{", pv)).unwrap());
+                emit_iter_val_bind(&cl.params[0], &cur_val, true, body);
+                emit_closure_eval_block(&cl.body, body);
+                body.extend(lex_pre_tokens(&format!("}}; if !{} {{ {} }}", pv, brk)).unwrap());
+            }
+            IterAdapter::SkipWhile(cl) => {
+                let dv = format!("__it_swd_{}", *uid);
+                let pv = format!("__it_swp_{}", *uid);
+                *uid += 1;
+                pre.extend(lex_pre_tokens(&format!("let mut {}: bool = false;", dv)).unwrap());
+                body.extend(lex_pre_tokens(&format!("if !{} {{ let {}: bool = {{", dv, pv)).unwrap());
+                emit_iter_val_bind(&cl.params[0], &cur_val, true, body);
+                emit_closure_eval_block(&cl.body, body);
+                body.extend(lex_pre_tokens(&format!("}}; if {} {{ continue; }} {} = true; }}", pv, dv)).unwrap());
+            }
+            IterAdapter::Inspect(cl) => {
+                body.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                emit_iter_val_bind(&cl.params[0], &cur_val, true, body);
+                if cl.body.len() >= 2
+                    && cl.body[0].kind == PreTokKind::LBrace
+                    && skip_balanced_group(&cl.body, 0) == cl.body.len()
+                {
+                    body.extend_from_slice(&cl.body[1..cl.body.len() - 1]);
+                } else {
+                    body.extend_from_slice(&cl.body);
+                    body.push(PreTok::punct(";"));
+                }
+                body.push(PreTok::synth(PreTokKind::RBrace, "}"));
+            }
+            IterAdapter::Scan(init_expr, cl) => {
+                let id = *uid;
+                *uid += 1;
+                let sv = format!("__it_sc_{}", id);
+                let ov = format!("__it_sco_{}", id);
+                let nv = format!("__it_{}", id);
+                pre.extend(lex_pre_tokens(&format!("let mut {} = (", sv)).unwrap());
+                pre.extend(init_expr.iter().cloned());
+                pre.extend(lex_pre_tokens(");").unwrap());
+                body.extend(lex_pre_tokens(&format!("let {} = {{ let ", ov)).unwrap());
+                body.extend(cl.params[0].iter().cloned());
+                body.extend(lex_pre_tokens(&format!(" = &mut {};", sv)).unwrap());
+                emit_iter_val_bind(&cl.params[1], &cur_val, false, body);
+                emit_closure_eval_block(&cl.body, body);
+                body.extend(
+                    lex_pre_tokens(&format!(
+                        "}}; let {} = match {} {{ Some(__scv) => __scv, None => {{ {} }} }};",
+                        nv, ov, brk
+                    ))
+                    .unwrap(),
+                );
+                cur_val = IterVal::Var(nv, false);
+                was_mapped = true;
+                prev_map_opt = false;
+            }
             IterAdapter::StepBy(expr) => {
                 let sv = format!("__it_sb_{}", *uid);
                 let iv = format!("__it_si_{}", *uid);

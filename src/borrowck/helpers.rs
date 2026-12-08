@@ -147,6 +147,9 @@ pub(super) fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_TRUNCATE
             | BCK_HASH_RESERVE
             | BCK_HASH_RESIZE
+            | BCK_HASH_ENTRY
+            | BCK_HASH_ENTRY_GET_MUT
+            | BCK_HASH_ENTRY_INSERT_MUT
     )
 }
 

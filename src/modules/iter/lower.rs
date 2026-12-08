@@ -119,6 +119,78 @@ pub(crate) fn prepare_driver(
                     break_lbl: outer_lbl.clone(),
                     loop_kind: PreparedLoopKind::SingleFor { init_var, source_toks, body_head, outer_lbl },
                 }
+            } else if src.kind == IterBaseKind::CharIndices {
+                let id = *uid;
+                *uid += 1;
+                let s_var = format!("__it_cis_{}", id);
+                let off_var = format!("__it_cio_{}", id);
+                let idx_var = format!("__it_cii_{}", id);
+                pre.extend(lex_pre_tokens(&format!("let {}: &str = (", s_var)).unwrap());
+                pre.extend(src.recv_toks.iter().cloned());
+                if src.is_rev {
+                    pre.extend(
+                        lex_pre_tokens(&format!(").as_str(); let mut {}: usize = {}.len();", off_var, s_var)).unwrap(),
+                    );
+                } else {
+                    pre.extend(lex_pre_tokens(&format!(").as_str(); let mut {}: usize = 0usize;", off_var)).unwrap());
+                }
+                let source_toks = if src.is_rev {
+                    lex_pre_tokens(&format!("{}.chars().rev()", s_var)).unwrap()
+                } else {
+                    lex_pre_tokens(&format!("{}.chars()", s_var)).unwrap()
+                };
+                let body_head = if src.is_rev {
+                    lex_pre_tokens(&format!(
+                        "{} -= {}.len_utf8(); let {}: usize = {};",
+                        off_var, init_var, idx_var, off_var
+                    ))
+                    .unwrap()
+                } else {
+                    lex_pre_tokens(&format!(
+                        "let {}: usize = {}; {} += {}.len_utf8();",
+                        idx_var, off_var, off_var, init_var
+                    ))
+                    .unwrap()
+                };
+                PreparedDriver {
+                    init_val: IterVal::Pair(
+                        Box::new(IterVal::Var(idx_var, false)),
+                        Box::new(IterVal::Var(init_var.clone(), false)),
+                    ),
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::SingleFor { init_var, source_toks, body_head, outer_lbl },
+                }
+            } else if src.kind == IterBaseKind::RSplit {
+                let id = *uid;
+                *uid += 1;
+                let rem_var = format!("__it_rsr_{}", id);
+                let done_var = format!("__it_rsd_{}", id);
+                let hd_var = format!("__it_rsh_{}", id);
+                let tl_var = format!("__it_rst_{}", id);
+                pre.extend(lex_pre_tokens(&format!("let mut {}: &str = (", rem_var)).unwrap());
+                pre.extend(src.recv_toks.iter().cloned());
+                pre.extend(lex_pre_tokens(&format!(").as_str(); let mut {}: bool = false;", done_var)).unwrap());
+                let pat_toks = src.extra_arg.as_deref().unwrap_or(&[]);
+                let p_var = format!("__it_rsp_{}", id);
+                let mut body_head =
+                    lex_pre_tokens(&format!("let {}: &str = match {}.rsplit_once(", init_var, rem_var)).unwrap();
+                body_head.extend_from_slice(pat_toks);
+                body_head.extend(
+                    lex_pre_tokens(&format!(
+                        ") {{ Some({}) => {{ let ({}, {}) = {}; {} = {}; {} }}, None => {{ {} = true; {} }} }};",
+                        p_var, hd_var, tl_var, p_var, rem_var, hd_var, tl_var, done_var, rem_var
+                    ))
+                    .unwrap(),
+                );
+                PreparedDriver {
+                    init_val: IterVal::Var(init_var, false),
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::ZipCharWhile {
+                        cond: lex_pre_tokens(&format!("!{}", done_var)).unwrap(),
+                        body_head,
+                        outer_lbl,
+                    },
+                }
             } else {
                 PreparedDriver {
                     init_val: IterVal::Var(init_var.clone(), src.kind.is_ref_item()),
@@ -677,7 +749,10 @@ pub(crate) fn lower_iter_consumer_chain(
                 let is_str_elem = !was_mapped
                     && matches!(
                         chain.driver.base_kind(),
-                        IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split
+                        IterBaseKind::Lines
+                            | IterBaseKind::SplitWhitespace
+                            | IterBaseKind::Split
+                            | IterBaseKind::RSplit
                     );
                 let cv_name = cur_val.var_name().unwrap_or("__it_0");
                 if is_str_elem {
@@ -752,6 +827,47 @@ pub(crate) fn lower_iter_consumer_chain(
                 post.extend(ty_toks);
                 post.extend(lex_pre_tokens(&format!(">::Some({}); }} {}", best, res)).unwrap());
             }
+        }
+        IterConsumer::MinByKey(cl) | IterConsumer::MaxByKey(cl) => {
+            let is_max = matches!(consumer, IterConsumer::MaxByKey(_));
+            let id = *uid;
+            *uid += 1;
+            let res = format!("__it_res_{}", id);
+            let has = format!("__it_has_{}", id);
+            let bk = format!("__it_bk_{}", id);
+            let kv = format!("__it_k_{}", id);
+            let ty_toks =
+                extract_option_inner_ty(hint_ty).unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
+            let out_is_ref = ty_toks.first().is_some_and(|t| t.is_punct("&"));
+            let is_float_key =
+                cl.body.iter().any(|t| (t.kind == PreTokKind::Int && t.text.contains('.')) || t.is_ident("f64"));
+            let init_key = if is_float_key { "0.0" } else { "0" };
+            pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+            pre.extend(ty_toks.iter().cloned());
+            pre.extend(
+                lex_pre_tokens(&format!(">::None; let mut {} = false; let mut {} = {};", has, bk, init_key)).unwrap(),
+            );
+            let cmp = if is_max { ">=" } else { "<" };
+            loop_body.extend(lex_pre_tokens(&format!("let {} = {{", kv)).unwrap());
+            emit_iter_val_bind(&cl.params[0], &cur_val, true, &mut loop_body);
+            emit_closure_eval_block(&cl.body, &mut loop_body);
+            loop_body.extend(
+                lex_pre_tokens(&format!(
+                    "}}; if !{} || {} {} {} {{ {} = {}; {} = Option::<",
+                    has, kv, cmp, bk, bk, kv, res
+                ))
+                .unwrap(),
+            );
+            loop_body.extend(ty_toks);
+            loop_body.extend(lex_pre_tokens(">::Some(").unwrap());
+            if cur_is_ref && !out_is_ref {
+                loop_body.push(PreTok::punct("*"));
+            }
+            loop_body.extend(cur_val.materialize_expr());
+            loop_body.extend(lex_pre_tokens(&format!("); {} = true; }}", has)).unwrap());
+            post.push(PreTok::ident(&res));
         }
         IterConsumer::Nth(n_expr) => {
             let res = format!("__it_res_{}", *uid);

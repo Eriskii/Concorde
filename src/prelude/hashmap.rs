@@ -194,4 +194,55 @@ impl<K, V, RefV, RefMutV> HashMap<K, V, RefV, RefMutV> {
             idx = (idx + 1) & mask;
         }
     }
+    pub fn __eris_entry_get_mut(&mut self, key: &K) -> RefMutV {
+        let h = __eris_hash_key(key) as i64;
+        let mask = self.cap - 1;
+        let mut idx = h & mask;
+        loop {
+            let st = __eris_load8(self.states, idx);
+            if st == 0 {
+                __eris_trap(1);
+                return __eris_raw_ref(self.vals);
+            }
+            if st == 1 && __eris_load64(self.hashes, idx * 8) == h && __eris_slot_eq(self.keys, idx, key) {
+                return __eris_raw_ref(self.vals + idx * 64);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    pub fn __eris_entry_insert_mut(&mut self, key: K, val: V) -> RefMutV {
+        if self.cap == 0 {
+            self.grow(16);
+        } else if (self.used + 1) * 10 >= self.cap * 7 {
+            let nc = if self.len * 2 >= self.cap { self.cap * 2 } else { self.cap };
+            self.grow(nc);
+        }
+        let h = __eris_hash_key(key) as i64;
+        let mask = self.cap - 1;
+        let mut idx = h & mask;
+        let mut first_tomb: i64 = -1;
+        loop {
+            let st = __eris_load8(self.states, idx);
+            if st == 0 {
+                let dst = if first_tomb >= 0 { first_tomb } else { idx };
+                if first_tomb < 0 {
+                    self.used += 1;
+                }
+                __eris_store8(self.states, dst, 1);
+                __eris_store64(self.hashes, dst * 8, h);
+                __eris_slot_store(self.keys, dst, key);
+                __eris_slot_store(self.vals, dst, val);
+                self.len += 1;
+                return __eris_raw_ref(self.vals + dst * 64);
+            } else if st == 2 {
+                if first_tomb < 0 {
+                    first_tomb = idx;
+                }
+            } else if __eris_load64(self.hashes, idx * 8) == h && __eris_slot_eq(self.keys, idx, key) {
+                __eris_slot_store(self.vals, idx, val);
+                return __eris_raw_ref(self.vals + idx * 64);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
 }

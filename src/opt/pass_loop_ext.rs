@@ -510,3 +510,374 @@ pub(super) fn opt_fold_const_branches(
     }
     live
 }
+
+fn is_same_or_straight_mov_src(
+    code: &[u64],
+    base: usize,
+    tgt_bits: &[u32; 64],
+    before_pc: usize,
+    dst_r: u8,
+    cand_r: u8,
+) -> bool {
+    if dst_r == cand_r {
+        return true;
+    }
+    for k in 0..before_pc {
+        let p = (before_pc - 1) - k;
+        let w = code[base + p];
+        let (op, a, b, _, _) = decode_insn(w);
+        if is_branch_op(op) || matches!(op, OP_RET | OP_RET_VOID | OP_TRAP) {
+            return false;
+        }
+        if op == OP_MOV && a == dst_r && b == cand_r {
+            return true;
+        }
+        if modifies_reg(w, dst_r) || modifies_reg(w, cand_r) || is_bit(tgt_bits, p) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Opt v13-B: Self-recursive early-exit base-case guard specialization (`fib`, `quicksort`, etc.).
+/// When a function begins with `0: CMP_JZ(params) -> +2; 1: RET_VOID | RET r_p`, insert the inverted
+/// 1-insn guard right before self-recursive `OP_CALL` sites whose destination already holds the
+/// base-case return value (or is dead for void calls), eliminating base-case `BL`+`RET` calls!
+pub(super) fn opt_guard_self_recursive_calls(
+    code: &mut [u64],
+    base: usize,
+    mut live: usize,
+    old_pc: u32,
+    param_count: u32,
+    scratch_cap: usize,
+) -> usize {
+    if live < 4 || param_count == 0 || param_count > 8 || live >= OPT_MAX_FN_INSNS {
+        return live;
+    }
+    let (op0, a0, b0, c0, imm0) = decode_insn(code[base]);
+    let (op1, a1, _, _, _) = decode_insn(code[base + 1]);
+    let p_lim = param_count as u8;
+    if op0 != OP_CMP_JZ || imm0 != 2 || a0 >= p_lim || ((c0 & CMP_FLAG_IMM8) == 0 && b0 >= p_lim) {
+        return live;
+    }
+    let is_void = op1 == OP_RET_VOID;
+    if !is_void && !(op1 == OP_RET && a1 < p_lim) {
+        return live;
+    }
+    for q in 1..live {
+        let (qop, _, _, _, qimm) = decode_insn(code[base + q]);
+        if is_branch_op(qop) && (q as i32) + qimm == 0 {
+            return live;
+        }
+    }
+
+    let mut tgt_bits = [0u32; 64];
+    let mut leader_bits = [0u32; 64];
+    let mut inserted = 0usize;
+    for _round in 0..2 {
+        if live + 1 > scratch_cap || live + 1 > OPT_MAX_FN_INSNS {
+            break;
+        }
+        build_tgt_and_leader_bits(code, base, live, &mut tgt_bits, &mut leader_bits);
+        let mut did_one = false;
+        for pc in 2..live {
+            let (cop, ca, cb, cc, cimm) = decode_insn(code[base + pc]);
+            if cop != OP_CALL {
+                continue;
+            }
+            if (cimm as u32) != old_pc || (cc as u32) != param_count || (cb as u32) + (cc as u32) > 255 {
+                continue;
+            }
+            if is_void {
+                if pc + 1 < live && !is_dead_from(code, base, live, &leader_bits, pc + 1, ca) {
+                    continue;
+                }
+            } else if ca != cb.wrapping_add(a1) {
+                continue;
+            }
+            let ga = cb.wrapping_add(a0);
+            let gb = if (c0 & CMP_FLAG_IMM8) != 0 { b0 } else { cb.wrapping_add(b0) };
+            let gc = c0 ^ CMP_FLAG_JNZ;
+            let guard_w = encode_insn(OP_CMP_JZ, ga, gb, gc, 2);
+            if code[base + pc - 1] == guard_w {
+                continue;
+            }
+            // If Round 2 copy-propagated an existing guard right before `pc`, canonicalize in-place
+            // instead of inserting a duplicate guard!
+            let (pop, pa, pb, pc_fl, pimm) = decode_insn(code[base + pc - 1]);
+            if pop == OP_CMP_JZ
+                && pc_fl == gc
+                && pimm == 2
+                && is_same_or_straight_mov_src(code, base, &tgt_bits, pc - 1, ga, pa)
+                && (((c0 & CMP_FLAG_IMM8) != 0 && pb == gb)
+                    || ((c0 & CMP_FLAG_IMM8) == 0
+                        && is_same_or_straight_mov_src(code, base, &tgt_bits, pc - 1, gb, pb)))
+            {
+                code[base + pc - 1] = guard_w;
+                continue;
+            }
+            let tail_cnt = live - pc;
+            for k in 0..tail_cnt {
+                let dst = live - k;
+                code[base + dst] = code[base + dst - 1];
+            }
+            code[base + pc] = guard_w;
+            live += 1;
+            for np in 0..live {
+                if np == pc {
+                    continue;
+                }
+                let nw = code[base + np];
+                let (nop, na, nb, nc, nimm) = decode_insn(nw);
+                if is_branch_op(nop) {
+                    let old_q = if np < pc { np } else { np - 1 };
+                    let old_t = (old_q as i32) + nimm;
+                    let new_t = if old_t > (pc as i32) { old_t + 1 } else { old_t };
+                    code[base + np] = encode_insn(nop, na, nb, nc, new_t - (np as i32));
+                }
+            }
+            inserted += 1;
+            did_one = true;
+            break;
+        }
+        if !did_one || inserted >= 2 {
+            break;
+        }
+    }
+    live
+}
+
+/// Opt v13-C: Non-escaping single-block small-`ALLOCA` SROA (<= 64 bytes) with `OP_LOAD_IMM` /
+/// `OP_RODATA_ADDR` / live-register slot forwarding (`&str` literals, `Option`/`Result` temporaries, `Vec3`).
+pub(super) fn opt_sroa_local_alloca(
+    code: &mut [u64],
+    base: usize,
+    mut live: usize,
+    param_count: u32,
+    old_to_new: &mut [u16; OPT_MAX_FN_INSNS],
+) -> usize {
+    if live < 3 || live > OPT_MAX_FN_INSNS {
+        return live;
+    }
+    let mut tgt_bits = [0u32; 64];
+    let mut leader_bits = [0u32; 64];
+    build_tgt_and_leader_bits(code, base, live, &mut tgt_bits, &mut leader_bits);
+    let mut did_any = false;
+    let mut def_kind = [0u8; 64];
+    let mut def_imm = [0i32; 64];
+    let mut reg_ver = [0u16; 64];
+    let mut slot_kind = [0u8; 8];
+    let mut slot_imm = [0i32; 8];
+    let mut slot_reg = [0u8; 8];
+    let mut slot_ver = [0u16; 8];
+
+    for ap in 0..live {
+        let (op, ra, _, _, sz) = decode_insn(code[base + ap]);
+        if op != OP_ALLOCA || sz <= 0 || sz > 64 || (ra as u32) < param_count || ra >= 64 {
+            continue;
+        }
+        let mut blk_end = live;
+        let mut redefined = false;
+        let mut ok = true;
+        for q in (ap + 1)..live {
+            if is_bit(&tgt_bits, q) {
+                blk_end = q;
+                break;
+            }
+            let qw = code[base + q];
+            let (qop, qa, qb, qc, qimm) = decode_insn(qw);
+            if is_branch_op(qop) || matches!(qop, OP_RET | OP_RET_VOID | OP_TRAP) {
+                if insn_reads(qw, ra) {
+                    ok = false;
+                }
+                blk_end = q;
+                break;
+            }
+            if qop == OP_STORE64 && qa == ra {
+                if qb == ra || qimm < 0 || qimm > 56 || (qimm & 7) != 0 {
+                    ok = false;
+                    break;
+                }
+            } else if qop == OP_STP64 && qa == ra {
+                if qb == ra || qc == ra || qimm < 0 || qimm > 48 || (qimm & 7) != 0 {
+                    ok = false;
+                    break;
+                }
+            } else if qop == OP_LOAD64 && qb == ra {
+                if qimm < 0 || qimm > 56 || (qimm & 7) != 0 {
+                    ok = false;
+                    break;
+                }
+                if qa == ra {
+                    redefined = true;
+                    blk_end = q + 1;
+                    break;
+                }
+            } else if insn_reads(qw, ra) {
+                ok = false;
+                break;
+            } else if modifies_reg(qw, ra) {
+                redefined = true;
+                blk_end = q;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if !redefined && blk_end < live && !is_dead_from(code, base, live, &leader_bits, blk_end, ra) {
+            continue;
+        }
+
+        for pass_idx in 0..2 {
+            def_kind.fill(0);
+            reg_ver.fill(0);
+            slot_kind.fill(0);
+            for q in (ap + 1)..blk_end {
+                let qw = code[base + q];
+                let (qop, qa, qb, qc, qimm) = decode_insn(qw);
+                if qop == OP_STORE64 && qa == ra {
+                    let s = (qimm as usize) >> 3;
+                    let qbu = qb as usize;
+                    if qbu >= 64 {
+                        ok = false;
+                        break;
+                    }
+                    if def_kind[qbu] != 0 {
+                        slot_kind[s] = def_kind[qbu];
+                        slot_imm[s] = def_imm[qbu];
+                    } else {
+                        slot_kind[s] = 3;
+                        slot_reg[s] = qb;
+                        slot_ver[s] = reg_ver[qbu];
+                    }
+                    if pass_idx == 1 {
+                        code[base + q] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                    }
+                } else if qop == OP_STP64 && qa == ra {
+                    let s0 = (qimm as usize) >> 3;
+                    let qbu = qb as usize;
+                    let qcu = qc as usize;
+                    if qbu >= 64 || qcu >= 64 {
+                        ok = false;
+                        break;
+                    }
+                    if def_kind[qbu] != 0 {
+                        slot_kind[s0] = def_kind[qbu];
+                        slot_imm[s0] = def_imm[qbu];
+                    } else {
+                        slot_kind[s0] = 3;
+                        slot_reg[s0] = qb;
+                        slot_ver[s0] = reg_ver[qbu];
+                    }
+                    if def_kind[qcu] != 0 {
+                        slot_kind[s0 + 1] = def_kind[qcu];
+                        slot_imm[s0 + 1] = def_imm[qcu];
+                    } else {
+                        slot_kind[s0 + 1] = 3;
+                        slot_reg[s0 + 1] = qc;
+                        slot_ver[s0 + 1] = reg_ver[qcu];
+                    }
+                    if pass_idx == 1 {
+                        code[base + q] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                    }
+                } else if qop == OP_LOAD64 && qb == ra {
+                    let s = (qimm as usize) >> 3;
+                    match slot_kind[s] {
+                        1 => {
+                            if pass_idx == 1 {
+                                code[base + q] = encode_insn(OP_LOAD_IMM, qa, 0, 0, slot_imm[s]);
+                            }
+                        }
+                        2 => {
+                            if pass_idx == 1 {
+                                code[base + q] = encode_insn(OP_RODATA_ADDR, qa, 0, 0, slot_imm[s]);
+                            }
+                        }
+                        3 => {
+                            let sr = slot_reg[s];
+                            if reg_ver[sr as usize] != slot_ver[s] {
+                                ok = false;
+                                break;
+                            }
+                            if pass_idx == 1 {
+                                code[base + q] = if qa == sr {
+                                    encode_insn(OP_NOP, 0, 0, 0, 0)
+                                } else {
+                                    encode_insn(OP_MOV, qa, sr, 0, 0)
+                                };
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (qa as usize) < 64 {
+                        def_kind[qa as usize] = 0;
+                        reg_ver[qa as usize] = (q + 1) as u16;
+                    }
+                } else {
+                    if qop == OP_LOAD_IMM && (qa as usize) < 64 {
+                        let has_hi = q + 1 < blk_end
+                            && (code[base + q + 1] & 0xFF) as u8 == OP_LOAD_HI32
+                            && (((code[base + q + 1] >> 8) & 0xFF) as u8) == qa;
+                        def_kind[qa as usize] = if has_hi { 0 } else { 1 };
+                        def_imm[qa as usize] = qimm;
+                        reg_ver[qa as usize] = (q + 1) as u16;
+                    } else if qop == OP_RODATA_ADDR && (qa as usize) < 64 {
+                        def_kind[qa as usize] = 2;
+                        def_imm[qa as usize] = qimm;
+                        reg_ver[qa as usize] = (q + 1) as u16;
+                    } else {
+                        if let Some(d) = insn_def(qw) {
+                            if (d as usize) < 64 {
+                                def_kind[d as usize] = 0;
+                                reg_ver[d as usize] = (q + 1) as u16;
+                            }
+                        }
+                        if qop == OP_LOAD_HI32 && (qa as usize) < 64 {
+                            def_kind[qa as usize] = 0;
+                            reg_ver[qa as usize] = (q + 1) as u16;
+                        } else if qop == OP_LDP64 {
+                            if (qa as usize) < 64 {
+                                def_kind[qa as usize] = 0;
+                                reg_ver[qa as usize] = (q + 1) as u16;
+                            }
+                            if (qc as usize) < 64 {
+                                def_kind[qc as usize] = 0;
+                                reg_ver[qc as usize] = (q + 1) as u16;
+                            }
+                        }
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            if pass_idx == 1 {
+                code[base + ap] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                // Clean up newly dead single-word `LOAD_IMM` / `RODATA_ADDR` producers in `(ap+1)..blk_end`.
+                for q in (ap + 1)..blk_end {
+                    let (qop, qa, _, _, _) = decode_insn(code[base + q]);
+                    if qop == OP_RODATA_ADDR || qop == OP_LOAD_IMM {
+                        let has_hi = qop == OP_LOAD_IMM
+                            && q + 1 < live
+                            && !is_bit(&tgt_bits, q + 1)
+                            && (code[base + q + 1] & 0xFF) as u8 == OP_LOAD_HI32
+                            && (((code[base + q + 1] >> 8) & 0xFF) as u8) == qa;
+                        if !has_hi && q + 1 < live && is_dead_from(code, base, live, &leader_bits, q + 1, qa) {
+                            code[base + q] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                        }
+                    }
+                }
+                did_any = true;
+            }
+        }
+    }
+
+    if did_any {
+        live = compact_nops(code, base, live, old_to_new);
+    }
+    live
+}

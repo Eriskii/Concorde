@@ -487,6 +487,11 @@ inline uint a64_fcmp(uint dn, uint dm) {
     return 0x1E602000u | ((dm & 31u) << 16) | ((dn & 31u) << 5);
 }
 
+// FCMP Dn, #0.0
+inline uint a64_fcmp_zero(uint dn) {
+    return 0x1E602008u | ((dn & 31u) << 5);
+}
+
 // SCVTF Dd, Xn (signed i64 -> f64)
 inline uint a64_scvtf(uint dd, uint xn) {
     return 0x9E620000u | ((xn & 31u) << 5) | (dd & 31u);

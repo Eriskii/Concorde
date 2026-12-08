@@ -31,7 +31,7 @@ struct OptFnMeta {
 constant uint OPT_MAX_FN_INSNS        = 2048u;
 constant uint OPT_MAX_INLINE_CALLEE   = 32u;
 constant uint OPT_MAX_INLINE_FN_INSNS = 1900u;
-constant uint OPT_TRE_SLACK           = 8u;
+constant uint OPT_TRE_SLACK           = 12u;
 constant uint OPT_TRACK_REGS          = 64u;
 
 inline uint opt_op(ulong w)    { return uint(w & 0xFFUL); }
@@ -250,6 +250,10 @@ inline uint opt_callee_ro_param_mask(device const ulong* in_code, uint cbase, ui
             if (ca < argc && ca < 32u) {
                 mask &= ~(1u << ca);
             }
+        } else if (cop == OP_LDP64) {
+            uint ca = opt_a(cw), cc = opt_c(cw);
+            if (ca < argc && ca < 32u) mask &= ~(1u << ca);
+            if (cc < argc && cc < 32u) mask &= ~(1u << cc);
         }
         if ((cop == OP_CALL || cop == OP_EXTERN_CALL) && opt_c(cw) >= 2u && opt_b(cw) < argc) {
             return 0u;

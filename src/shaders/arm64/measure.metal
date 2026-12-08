@@ -122,7 +122,7 @@ kernel void arm64_measure_insns(
             uint rhs = (u >> 8) & 0xFFu;
             uint fl = (u >> 16) & 0xFFu;
             uint cmp_w = ((fl & CMP_FLAG_FLOAT) != 0u)
-                ? (a64_count_load_fp(fn, lhs) + a64_count_load_fp(fn, rhs) + 1u)
+                ? (a64_count_load_fp(fn, lhs) + (((fl & CMP_FLAG_IMM8) != 0u) ? 0u : a64_count_load_fp(fn, rhs)) + 1u)
                 : (((fl & CMP_FLAG_IMM8) != 0u)
                     ? (a64_count_load_vr(fn, lhs) + 1u)
                     : (a64_count_load_vr(fn, lhs) + a64_count_load_vr(fn, rhs) + 1u));
@@ -242,7 +242,8 @@ kernel void arm64_measure_insns(
         }
         case OP_CMP_JZ: {
             if ((c & CMP_FLAG_FLOAT) != 0u) {
-                count += a64_count_load_fp(fn, a) + a64_count_load_fp(fn, b) + 1u + (short_br ? 1u : 2u);
+                uint rhs_w = ((c & CMP_FLAG_IMM8) != 0u) ? 0u : a64_count_load_fp(fn, b);
+                count += a64_count_load_fp(fn, a) + rhs_w + 1u + (short_br ? 1u : 2u);
             } else if (a64_is_cmp_jz_cbz(c, b, short_br)) {
                 count += a64_count_load_vr(fn, a) + 1u;
             } else {

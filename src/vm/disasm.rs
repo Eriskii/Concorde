@@ -100,11 +100,18 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                         _ => "?",
                     };
                     if (c & CMP_FLAG_IMM8) != 0 {
-                        let iv = if (c & CMP_FLAG_IMM_SH12) != 0 { (b as i64) << 12 } else { b as i64 };
-                        out.push_str(&format!(
-                            "  {:05}: {:12} !(r{} {} #{}) -> {:05} ({:+})\n",
-                            pc, name, a, cc, iv, target, imm
-                        ));
+                        if (c & CMP_FLAG_FLOAT) != 0 {
+                            out.push_str(&format!(
+                                "  {:05}: {:12} !(r{} {} #0.0) -> {:05} ({:+})\n",
+                                pc, name, a, cc, target, imm
+                            ));
+                        } else {
+                            let iv = if (c & CMP_FLAG_IMM_SH12) != 0 { (b as i64) << 12 } else { b as i64 };
+                            out.push_str(&format!(
+                                "  {:05}: {:12} !(r{} {} #{}) -> {:05} ({:+})\n",
+                                pc, name, a, cc, iv, target, imm
+                            ));
+                        }
                     } else {
                         out.push_str(&format!(
                             "  {:05}: {:12} !(r{} {} r{}) -> {:05} ({:+})\n",

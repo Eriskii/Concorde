@@ -212,8 +212,12 @@ pub(super) fn emit_insn(
             let fl = (u >> 16) & 0xFF;
             let cond = if (fl & (CMP_FLAG_FLOAT as u32)) != 0 {
                 let dl = emit_load_fp(out, &mut pos, f, lhs, 0, 9);
-                let dr = emit_load_fp(out, &mut pos, f, rhs, 1, 10);
-                out[pos] = fcmp(dl, dr);
+                if (fl & (CMP_FLAG_IMM8 as u32)) != 0 {
+                    out[pos] = fcmp_zero(dl);
+                } else {
+                    let dr = emit_load_fp(out, &mut pos, f, rhs, 1, 10);
+                    out[pos] = fcmp(dl, dr);
+                }
                 pos += 1;
                 cmp_float_jump_cond(fl | (CMP_FLAG_JNZ as u32))
             } else {
@@ -491,8 +495,12 @@ pub(super) fn emit_insn(
             }
             if (c_u8 & CMP_FLAG_FLOAT) != 0 {
                 let da = emit_load_fp(out, &mut pos, f, a, 0, 9);
-                let db = emit_load_fp(out, &mut pos, f, b, 1, 10);
-                out[pos] = fcmp(da, db);
+                if (c_u8 & CMP_FLAG_IMM8) != 0 {
+                    out[pos] = fcmp_zero(da);
+                } else {
+                    let db = emit_load_fp(out, &mut pos, f, b, 1, 10);
+                    out[pos] = fcmp(da, db);
+                }
                 pos += 1;
                 let jcond = cmp_float_jump_cond(c);
                 if short_br {
@@ -593,7 +601,36 @@ pub(super) fn emit_insn(
                 }
             }
             let target_mir = imm as u32;
-            let target_word = if target_mir < total_insns { offsets[target_mir as usize] } else { pos as u32 };
+            let mut target_word = if target_mir < total_insns { offsets[target_mir as usize] } else { pos as u32 };
+            // Opt v13-B: Direct-to-prologue `BL` when caller just executed the exact inverted early-exit
+            // guard right before a self-recursive call into a shrink-wrapped function (`fib`, `quicksort`).
+            if shrink && target_mir == f.pc && f.code_len <= 64 && gid_u32 > f.pc + 2 && c == fn_param_count(f) {
+                let (eop, ea, eb, ec, eimm) = decode_insn(mir_code[f.pc as usize]);
+                let (pop, pa, pb, pc_fl, pimm) = decode_insn(mir_code[gid - 1]);
+                let exp_b = if (ec & CMP_FLAG_IMM8) != 0 { eb } else { (b as u8).wrapping_add(eb) };
+                if eop == OP_CMP_JZ
+                    && eimm == 2
+                    && pop == OP_CMP_JZ
+                    && pimm == 2
+                    && pa == (b as u8).wrapping_add(ea)
+                    && pb == exp_b
+                    && pc_fl == (ec ^ CMP_FLAG_JNZ)
+                {
+                    let mut targeted = false;
+                    for q in f.pc..fn_end {
+                        let (qop, _, _, _, qimm) = decode_insn(mir_code[q as usize]);
+                        if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ)
+                            && (q as i32).wrapping_add(qimm) == gid_u32 as i32
+                        {
+                            targeted = true;
+                            break;
+                        }
+                    }
+                    if !targeted {
+                        target_word = offsets[(f.pc + 2) as usize];
+                    }
+                }
+            }
             let rel = (target_word as i32) - (pos as i32);
             out[pos] = bl(rel);
             pos += 1;

@@ -517,6 +517,12 @@ pub const fn fcmp(dn: u32, dm: u32) -> u32 {
     0x1E60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5)
 }
 
+/// `FCMP Dn, #0.0` (1-insn IEEE-754 f64 compare against exact zero, preserving NaN flags).
+#[inline]
+pub const fn fcmp_zero(dn: u32) -> u32 {
+    0x1E60_2008 | ((dn & 31) << 5)
+}
+
 #[inline]
 pub const fn scvtf(dd: u32, xn: u32) -> u32 {
     0x9E62_0000 | ((xn & 31) << 5) | (dd & 31)

@@ -212,8 +212,12 @@ kernel void arm64_emit_code(
             uint cond = 0u;
             if ((fl & CMP_FLAG_FLOAT) != 0u) {
                 uint dl = a64_emit_load_fp(arm64_words, pos, fn, lhs, 0u, 9u);
-                uint dr = a64_emit_load_fp(arm64_words, pos, fn, rhs, 1u, 10u);
-                arm64_words[pos++] = a64_fcmp(dl, dr);
+                if ((fl & CMP_FLAG_IMM8) != 0u) {
+                    arm64_words[pos++] = a64_fcmp_zero(dl);
+                } else {
+                    uint dr = a64_emit_load_fp(arm64_words, pos, fn, rhs, 1u, 10u);
+                    arm64_words[pos++] = a64_fcmp(dl, dr);
+                }
                 cond = a64_cmp_float_jump_cond(fl | CMP_FLAG_JNZ);
             } else {
                 uint rl = a64_emit_load_vr(arm64_words, pos, fn, lhs, 9u);
@@ -517,8 +521,12 @@ kernel void arm64_emit_code(
             }
             if ((c & CMP_FLAG_FLOAT) != 0u) {
                 uint da = a64_emit_load_fp(arm64_words, pos, fn, a, 0u, 9u);
-                uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 1u, 10u);
-                arm64_words[pos++] = a64_fcmp(da, db);
+                if ((c & CMP_FLAG_IMM8) != 0u) {
+                    arm64_words[pos++] = a64_fcmp_zero(da);
+                } else {
+                    uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 1u, 10u);
+                    arm64_words[pos++] = a64_fcmp(da, db);
+                }
                 uint jcond = a64_cmp_float_jump_cond(c);
                 if (short_br) {
                     int rel = int(target_word) - int(pos);
@@ -606,6 +614,35 @@ kernel void arm64_emit_code(
             }
             uint target_mir = as_type<uint>(imm);
             uint target_word = (target_mir < total_insns) ? arm64_offsets[target_mir] : pos;
+            // Opt v13-B: Direct-to-prologue `BL` when caller just executed the exact inverted early-exit
+            // guard right before a self-recursive call into a shrink-wrapped function (`fib`, `quicksort`).
+            if (shrink && target_mir == fn.pc && fn.code_len <= 64u && gid > fn.pc + 2u && c == a64_fn_param_count(fn)) {
+                ulong ew = mir_code[fn.pc];
+                ulong pw = mir_code[gid - 1u];
+                uint eop = uint(ew & 0xFFUL), ea = uint((ew >> 8) & 0xFFUL), eb = uint((ew >> 16) & 0xFFUL), ec = uint((ew >> 24) & 0xFFUL);
+                int eimm = as_type<int>(uint(ew >> 32));
+                uint pop = uint(pw & 0xFFUL), pa = uint((pw >> 8) & 0xFFUL), pb = uint((pw >> 16) & 0xFFUL), pc_fl = uint((pw >> 24) & 0xFFUL);
+                int pimm = as_type<int>(uint(pw >> 32));
+                uint exp_b = ((ec & CMP_FLAG_IMM8) != 0u) ? eb : ((b + eb) & 0xFFu);
+                if (eop == OP_CMP_JZ && eimm == 2 && pop == OP_CMP_JZ && pimm == 2
+                    && pa == ((b + ea) & 0xFFu) && pb == exp_b && pc_fl == (ec ^ CMP_FLAG_JNZ)) {
+                    bool targeted = false;
+                    for (uint q = fn.pc; q < fn_end; q++) {
+                        ulong qw = mir_code[q];
+                        uint qop = uint(qw & 0xFFUL);
+                        if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ) {
+                            int qimm = as_type<int>(uint(qw >> 32));
+                            if (int(q) + qimm == int(gid)) {
+                                targeted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!targeted) {
+                        target_word = arm64_offsets[fn.pc + 2u];
+                    }
+                }
+            }
             int rel = int(target_word) - int(pos);
             arm64_words[pos++] = a64_bl(rel);
             if (stack_args > 0u) {

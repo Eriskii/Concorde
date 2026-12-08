@@ -88,7 +88,10 @@ fn accum_fp_int_masks64(w: u64, fp_used: &mut u64, int_used: &mut u64) {
             let rhs = ((u >> 8) & 0xFF) as u8;
             let fl = ((u >> 16) & 0xFF) as u8;
             if (fl & CMP_FLAG_FLOAT) != 0 {
-                *fp_used |= bit64(lhs) | bit64(rhs);
+                *fp_used |= bit64(lhs);
+                if (fl & CMP_FLAG_IMM8) == 0 {
+                    *fp_used |= bit64(rhs);
+                }
             } else {
                 *int_used |= bit64(lhs);
                 if (fl & CMP_FLAG_IMM8) == 0 {
@@ -108,7 +111,7 @@ fn accum_fp_int_masks64(w: u64, fp_used: &mut u64, int_used: &mut u64) {
         OP_STORE_IDX64 | OP_STORE_IDX8 => *int_used |= bit64(a) | bit64(b) | if imm == 0 { bit64(c) } else { 0 },
         OP_CMP_JZ => {
             if (c & CMP_FLAG_FLOAT) != 0 {
-                *fp_used |= bit64(a) | bit64(b);
+                *fp_used |= bit64(a) | if (c & CMP_FLAG_IMM8) == 0 { bit64(b) } else { 0 };
             } else {
                 *int_used |= bit64(a) | if (c & CMP_FLAG_IMM8) == 0 { bit64(b) } else { 0 };
             }

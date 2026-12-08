@@ -101,7 +101,8 @@ inline void opt_accum_fp_int_masks64(ulong w, thread ulong& fp_used, thread ulon
             uint rhs = (u >> 8) & 0xFFu;
             uint fl = (u >> 16) & 0xFFu;
             if ((fl & CMP_FLAG_FLOAT) != 0u) {
-                fp_used |= opt_bit64(lhs) | opt_bit64(rhs);
+                fp_used |= opt_bit64(lhs);
+                if ((fl & CMP_FLAG_IMM8) == 0u) fp_used |= opt_bit64(rhs);
             } else {
                 int_used |= opt_bit64(lhs);
                 if ((fl & CMP_FLAG_IMM8) == 0u) int_used |= opt_bit64(rhs);
@@ -122,7 +123,7 @@ inline void opt_accum_fp_int_masks64(ulong w, thread ulong& fp_used, thread ulon
             int_used |= opt_bit64(a) | ((c == 0u) ? opt_bit64(b) : 0ul); break;
         case OP_CMP_JZ:
             if ((c & CMP_FLAG_FLOAT) != 0u) {
-                fp_used |= opt_bit64(a) | opt_bit64(b);
+                fp_used |= opt_bit64(a) | (((c & CMP_FLAG_IMM8) == 0u) ? opt_bit64(b) : 0ul);
             } else {
                 int_used |= opt_bit64(a) | (((c & CMP_FLAG_IMM8) == 0u) ? opt_bit64(b) : 0ul);
             }

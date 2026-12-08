@@ -875,6 +875,19 @@ pub(super) fn pass_post_cfg(
     // 3e4. Opt v12-A: Normalize void early-exit entry guard to `0: CMP_JZ -> +2; 1: RET_VOID` for shrink-wrapping.
     live = normalize_void_shrink_wrap(scratch_code, base, live, fn_meta.param_count, scratch_cap);
 
+    // 3e5. Opt v13-B: Self-recursive early-exit base-case guard specialization (`fib`, `quicksort`, etc.).
+    live = super::pass_loop_ext::opt_guard_self_recursive_calls(
+        scratch_code,
+        base,
+        live,
+        fn_meta.old_pc,
+        fn_meta.param_count,
+        scratch_cap,
+    );
+
+    // 3e6. Opt v13-C: Non-escaping small-`ALLOCA` SROA (`&str` literals, `Option`/`Result`, `Vec3`).
+    live = super::pass_loop_ext::opt_sroa_local_alloca(scratch_code, base, live, fn_meta.param_count, &mut old_to_new);
+
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `opt_fuse_ldp_stp`).
     live = fuse_ldp_stp(scratch_code, base, live, &mut old_to_new);
     (live, max_reg_plus1, false)

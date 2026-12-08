@@ -366,5 +366,40 @@ pub(super) fn step_mem(
         }
         return true;
     }
+
+    if op == OP_LDP64 {
+        invalidate_reg(
+            &mut st.const_bits,
+            &mut st.copy_bits,
+            &st.copy_src,
+            &mut st.ub_bits,
+            &mut st.zero_hi,
+            &mut st.shift_kind,
+            &mut st.add_bits,
+            &mut st.last_mod_pc,
+            &mut st.mem,
+            a,
+            mod_stamp,
+        );
+        invalidate_reg(
+            &mut st.const_bits,
+            &mut st.copy_bits,
+            &st.copy_src,
+            &mut st.ub_bits,
+            &mut st.zero_hi,
+            &mut st.shift_kind,
+            &mut st.add_bits,
+            &mut st.last_mod_pc,
+            &mut st.mem,
+            c,
+            mod_stamp,
+        );
+        return true;
+    }
+
+    if op == OP_STP64 {
+        st.mem.clear_loads();
+        return true;
+    }
     false
 }

@@ -57,6 +57,8 @@ pub const OPT_SHADER_SRC: &str = concat!(
     "\n",
     include_str!("../shaders/opt/pass_loop_sr.metal"),
     "\n",
+    include_str!("../shaders/opt/pass_loop_ext.metal"),
+    "\n",
     include_str!("../shaders/opt/pass_slice_promo.metal"),
     "\n",
     include_str!("../shaders/opt/pass_alu_bin.metal"),
@@ -77,7 +79,7 @@ pub const OPT_KERNELS: &[&str] =
 const OPT_MAX_FN_INSNS: usize = 2048;
 const OPT_MAX_INLINE_CALLEE: usize = 32;
 const OPT_MAX_INLINE_FN_INSNS: usize = 1900;
-const OPT_TRE_SLACK: usize = 8;
+const OPT_TRE_SLACK: usize = 12;
 const OPT_TRACK_REGS: usize = 64;
 
 /// Per-function GPU metadata uploaded to optimizer kernels (16 bytes).
@@ -94,8 +96,26 @@ const _: () = {
     assert!(std::mem::size_of::<OptFnMeta>() == 16);
 };
 
+pub use inline_pass::has_inlineable_leaf_call;
+
 /// Optimize a `CompiledProgram` completely on the Metal GPU using `OPT_KERNELS` + `SCAN_KERNELS`.
+/// Runs a 2nd GPU inline+optimize round automatically when Round 1 turns a callee into an inlineable leaf
+/// (e.g. `partition` after inlining `swap`, or `Vec3::add/sub/len` after inlining `Vec3::new/dot`).
 pub fn optimize_on_ctx(ctx: &MetalContext, prog: &CompiledProgram) -> Result<(CompiledProgram, f64), String> {
+    let (p1, ms1) = optimize_on_ctx_round(ctx, prog)?;
+    let metas1: Vec<OptFnMeta> = p1
+        .functions
+        .iter()
+        .map(|f| OptFnMeta { old_pc: f.pc, old_len: f.code_len, param_count: f.param_count, old_max_regs: f.max_regs })
+        .collect();
+    if inline_pass::has_inlineable_leaf_call(&p1.code, &metas1) {
+        let (p2, ms2) = optimize_on_ctx_round(ctx, &p1)?;
+        return Ok((p2, ms1 + ms2));
+    }
+    Ok((p1, ms1))
+}
+
+fn optimize_on_ctx_round(ctx: &MetalContext, prog: &CompiledProgram) -> Result<(CompiledProgram, f64), String> {
     let num_fns = prog.functions.len();
     let total_in = prog.code.len();
     if num_fns == 0 || total_in == 0 {
@@ -210,6 +230,19 @@ pub fn optimize_on_ctx(ctx: &MetalContext, prog: &CompiledProgram) -> Result<(Co
 
 /// Exact 1:1 CPU reference mirror of `src/shaders/opt.metal` for offline execution & differential verification.
 pub fn optimize_cpu_reference(prog: &CompiledProgram) -> CompiledProgram {
+    let p1 = optimize_cpu_round(prog);
+    let metas1: Vec<OptFnMeta> = p1
+        .functions
+        .iter()
+        .map(|f| OptFnMeta { old_pc: f.pc, old_len: f.code_len, param_count: f.param_count, old_max_regs: f.max_regs })
+        .collect();
+    if inline_pass::has_inlineable_leaf_call(&p1.code, &metas1) {
+        return optimize_cpu_round(&p1);
+    }
+    p1
+}
+
+fn optimize_cpu_round(prog: &CompiledProgram) -> CompiledProgram {
     let num_fns = prog.functions.len();
     let total_in = prog.code.len();
     if num_fns == 0 || total_in == 0 {
@@ -354,11 +387,22 @@ fn optimize_one_fn(scratch_code: &mut [u64], fn_meta: OptFnMeta) -> (u32, u32) {
     }
     for pc in 0..n {
         let w = scratch_code[base + pc];
-        let (op, a, _, _, imm) = decode_insn(w);
+        let (op, a, _, c, imm) = decode_insn(w);
         if op == OP_LOAD_HI32 {
             if (a as usize) < OPT_TRACK_REGS {
                 def_cnt[a as usize] = 2;
                 clr_bit(&mut st.single_const_bits, a as usize);
+            }
+            continue;
+        }
+        if op == OP_LDP64 {
+            if (a as usize) < OPT_TRACK_REGS {
+                def_cnt[a as usize] = 2;
+                clr_bit(&mut st.single_const_bits, a as usize);
+            }
+            if (c as usize) < OPT_TRACK_REGS {
+                def_cnt[c as usize] = 2;
+                clr_bit(&mut st.single_const_bits, c as usize);
             }
             continue;
         }
@@ -387,10 +431,17 @@ fn optimize_one_fn(scratch_code: &mut [u64], fn_meta: OptFnMeta) -> (u32, u32) {
         st.last_def_pc.fill(0);
         for q in 0..n {
             let qw = scratch_code[base + q];
-            let (qop, qa, _, _, _) = decode_insn(qw);
+            let (qop, qa, _, qc, _) = decode_insn(qw);
             if qop == OP_LOAD_HI32 {
                 if (qa as usize) < OPT_TRACK_REGS {
                     st.last_def_pc[qa as usize] = (q + 1) as u16;
+                }
+            } else if qop == OP_LDP64 {
+                if (qa as usize) < OPT_TRACK_REGS {
+                    st.last_def_pc[qa as usize] = (q + 1) as u16;
+                }
+                if (qc as usize) < OPT_TRACK_REGS {
+                    st.last_def_pc[qc as usize] = (q + 1) as u16;
                 }
             } else if let Some(dr) = analysis::insn_def(qw) {
                 if (dr as usize) < OPT_TRACK_REGS {

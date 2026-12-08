@@ -8,6 +8,14 @@ use super::analysis::{
 use super::inline_pass::{is_bit, set_bit, val_bit_width};
 use crate::bytecode::*;
 
+#[inline]
+fn is_const_fp_zero(st: &OptIterState, r: u8) -> bool {
+    let ru = r as usize;
+    ru < OPT_TRACK_REGS
+        && ((is_bit(&st.const_bits, ru) && (st.const_val[ru] == 0 || st.const_val[ru] == i64::MIN))
+            || (is_bit(&st.single_const_bits, ru) && st.single_const_val[ru] == 0))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_cfg(
     scratch_code: &mut [u64],
@@ -25,6 +33,17 @@ pub(super) fn step_cfg(
 ) -> bool {
     let pc = *pc_ref;
     if op == OP_CMP_JZ {
+        // Opt v13-E: Fold float `OP_CMP_JZ` against constant `±0.0` into 1-insn ARM64 `FCMP Dn, #0.0`.
+        if (c & CMP_FLAG_FLOAT) != 0 && (c & CMP_FLAG_IMM8) == 0 {
+            if is_const_fp_zero(st, b) {
+                scratch_code[base + pc] = encode_insn(OP_CMP_JZ, a, 0, c | CMP_FLAG_IMM8, imm);
+                return false;
+            } else if is_const_fp_zero(st, a) {
+                let nc = (c & !7) | swap_cmp_cond(c & 7) | CMP_FLAG_IMM8;
+                scratch_code[base + pc] = encode_insn(OP_CMP_JZ, b, 0, nc, imm);
+                return false;
+            }
+        }
         // Branchless if-conversion: `CMP_JZ !(a != #0 | a == #0) -> tgt` wrapping a single
         // `ADD_IMM rd, rd, ±1` (ignoring intervening OP_NOPs) becomes `BOOL_NORM/NOT; ADD/SUB`!
         if imm >= 2
@@ -325,8 +344,15 @@ pub(super) fn step_cfg(
                         && is_dead_from(scratch_code, base, n, &st.leader_bits, next_pc + 1, a)
                         && is_dead_from(scratch_code, base, n, &st.leader_bits, jtgt as usize, a));
                 if dead_after {
-                    let fcond = fcmp_op_to_cond(op) | CMP_FLAG_FLOAT | if nop == OP_JNZ { CMP_FLAG_JNZ } else { 0 };
-                    scratch_code[base + next_pc] = encode_insn(OP_CMP_JZ, b, c, fcond, jrel);
+                    let (flhs, frhs, fcc, fimm) = if is_const_fp_zero(st, c) {
+                        (b, 0, fcmp_op_to_cond(op), CMP_FLAG_IMM8)
+                    } else if is_const_fp_zero(st, b) {
+                        (c, 0, swap_cmp_cond(fcmp_op_to_cond(op)), CMP_FLAG_IMM8)
+                    } else {
+                        (b, c, fcmp_op_to_cond(op), 0)
+                    };
+                    let fcond = fcc | CMP_FLAG_FLOAT | fimm | if nop == OP_JNZ { CMP_FLAG_JNZ } else { 0 };
+                    scratch_code[base + next_pc] = encode_insn(OP_CMP_JZ, flhs, frhs, fcond, jrel);
                     scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
                     invalidate_reg(
                         &mut st.const_bits,
@@ -351,8 +377,15 @@ pub(super) fn step_cfg(
                     let dead_after = st.use_cnt[a as usize] == 1
                         || (next_pc + 1 < n && is_dead_from(scratch_code, base, n, &st.leader_bits, next_pc + 1, a));
                     if dead_after {
-                        let ffl = fcmp_op_to_cond(op) | CMP_FLAG_FLOAT;
-                        let packed = (b as i32) | ((c as i32) << 8) | ((ffl as i32) << 16);
+                        let (flhs, frhs, fcc, fimm) = if is_const_fp_zero(st, c) {
+                            (b, 0, fcmp_op_to_cond(op), CMP_FLAG_IMM8)
+                        } else if is_const_fp_zero(st, b) {
+                            (c, 0, swap_cmp_cond(fcmp_op_to_cond(op)), CMP_FLAG_IMM8)
+                        } else {
+                            (b, c, fcmp_op_to_cond(op), 0)
+                        };
+                        let ffl = fcc | CMP_FLAG_FLOAT | fimm;
+                        let packed = (flhs as i32) | ((frhs as i32) << 8) | ((ffl as i32) << 16);
                         scratch_code[base + next_pc] = encode_insn(OP_CMP_SELECT, sa, sb, sc, packed);
                         scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
                         invalidate_reg(
@@ -562,6 +595,15 @@ pub(super) fn step_cfg(
                     }
                 };
                 chosen = Some(if cond_t { b } else { c });
+            }
+        } else if (fl & CMP_FLAG_IMM8) == 0 {
+            if is_const_fp_zero(st, rhs) {
+                let packed = (lhs as i32) | (((fl | CMP_FLAG_IMM8) as i32) << 16);
+                scratch_code[base + pc] = encode_insn(OP_CMP_SELECT, a, b, c, packed);
+            } else if is_const_fp_zero(st, lhs) {
+                let nfl = (fl & !7) | swap_cmp_cond(fl & 7) | CMP_FLAG_IMM8;
+                let packed = (rhs as i32) | ((nfl as i32) << 16);
+                scratch_code[base + pc] = encode_insn(OP_CMP_SELECT, a, b, c, packed);
             }
         }
         if let Some(ch) = chosen {

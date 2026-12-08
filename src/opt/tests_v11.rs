@@ -333,3 +333,173 @@ fn test_opt_m39_zero_store_distributive_sieve_shrinkwrap_and_const_branch() {
         }
     }
 }
+
+#[test]
+fn test_opt_m41_two_round_inline_recursive_guard_sroa_licm_and_fcmp_zero() {
+    // 1. 41A: 2-round leaf inlining (`leaf_sq` -> `mid_sum` -> `top_two_round` leaves 0 CALLs in `top_two_round`!).
+    let leaf_sq = vec![encode_insn(OP_MUL, 0, 0, 0, 0), encode_insn(OP_RET, 0, 0, 0, 0)];
+    let leaf_pc = 0i32;
+    let mid_sum =
+        vec![encode_insn(OP_CALL, 2, 0, 1, leaf_pc), encode_insn(OP_ADD, 0, 2, 1, 0), encode_insn(OP_RET, 0, 0, 0, 0)];
+    let mid_pc = leaf_sq.len() as i32;
+    let top_two_round = vec![
+        encode_insn(OP_CALL, 2, 0, 2, mid_pc),
+        encode_insn(OP_ADD_IMM, 2, 2, 0, 7),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+
+    // 2. 41B: Self-recursive base-case guard (`fib_m41`) with exact 1 guard before CALL (no duplicate across 2 rounds!).
+    let fib_pc = (leaf_sq.len() + mid_sum.len() + top_two_round.len()) as i32;
+    let fib_m41 = vec![
+        encode_insn(OP_CMP_JZ, 0, 2, CMP_COND_LT | CMP_FLAG_IMM8, 2), // if !(r0 < 2) -> body
+        encode_insn(OP_RET, 0, 0, 0, 0),
+        encode_insn(OP_ADD_IMM, 1, 0, 0, -1),
+        encode_insn(OP_CALL, 1, 1, 1, fib_pc),
+        encode_insn(OP_ADD_IMM, 2, 0, 0, -2),
+        encode_insn(OP_CALL, 2, 2, 1, fib_pc),
+        encode_insn(OP_ADD, 0, 1, 2, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+
+    // 3. 41C: Non-escaping small-ALLOCA SROA (`sroa_ok` eliminates ALLOCA) vs escaping ALLOCA (`sroa_esc` keeps it).
+    let sroa_ok = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 16),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 123),
+        encode_insn(OP_STORE64, 2, 3, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 456), // clobbers r3 before LOAD64!
+        encode_insn(OP_STORE64, 2, 3, 0, 8),
+        encode_insn(OP_LOAD64, 4, 2, 0, 0),
+        encode_insn(OP_LOAD64, 5, 2, 0, 8),
+        encode_insn(OP_ADD, 4, 4, 5, 0),
+        encode_insn(OP_ADD, 0, 4, 0, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    let sroa_esc = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 16),
+        encode_insn(OP_STORE64, 1, 0, 0, 0),
+        encode_insn(OP_RET, 1, 0, 0, 0), // escapes via RET -> must NOT eliminate!
+    ];
+
+    // 4. 41D: Non-imm8 `LOAD_IMM 513` LICM hoisting out of loop (cannot fold into ADD_IMM since used by BIT_XOR).
+    let licm_513 = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 1),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_CMP_JZ, 2, 0, CMP_COND_LT, 5), // hdr -> ret at pc 7
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 513),
+        encode_insn(OP_BIT_XOR, 1, 1, 3, 0),
+        encode_insn(OP_ADD_IMM, 2, 2, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -4),
+        encode_insn(OP_RET, 1, 0, 0, 0),
+    ];
+
+    // 5. 41E: Float compare against `+0.0` (RHS) and `-0.0` (LHS swapped) -> `CMP_FLAG_FLOAT | CMP_FLAG_IMM8` (`FCMP Dn, #0.0`)!
+    let fcmp_zero_fn = vec![
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 0), // +0.0
+        encode_insn(OP_FGT, 4, 0, 3, 0),      // r0 > +0.0 (RHS zero)
+        encode_insn(OP_JZ, 4, 0, 0, 2),
+        encode_insn(OP_RET, 1, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 5, 0, 0, 0),
+        encode_insn(OP_LOAD_HI32, 5, 0, 0, i32::MIN), // -0.0 (0x8000_0000_0000_0000)
+        encode_insn(OP_FLT, 6, 5, 0, 0),              // -0.0 < r0 (LHS zero -> swap to r0 > 0.0!)
+        encode_insn(OP_SELECT, 7, 1, 2, 6),
+        encode_insn(OP_RET, 7, 0, 0, 0),
+    ];
+
+    let prog = make_prog(vec![
+        ("leaf_sq", 1, 2, leaf_sq),
+        ("mid_sum", 2, 3, mid_sum),
+        ("top_two_round", 2, 3, top_two_round),
+        ("fib_m41", 1, 3, fib_m41),
+        ("sroa_ok", 1, 6, sroa_ok),
+        ("sroa_esc", 1, 2, sroa_esc),
+        ("licm_513", 1, 4, licm_513),
+        ("fcmp_zero_fn", 3, 8, fcmp_zero_fn),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Ok(mut ctx) = MetalContext::new(&[("scan.metal", scan::SHADER_SCAN)], scan::SCAN_KERNELS) {
+        ctx.add_library("opt", &[("opt.metal", OPT_SHADER_SRC)], OPT_KERNELS).expect("Metal opt library");
+        let gpu_opt = optimize_on_ctx(&ctx, &prog).expect("GPU opt failed").0;
+        assert_eq!(opt.code, gpu_opt.code, "M41 GPU optimizer != CPU reference!");
+    }
+
+    assert_eq!(
+        count_op(fn_code(&opt, "top_two_round"), OP_CALL),
+        0,
+        "41A expected 0 CALLs:\n{}",
+        vm::disassemble(&opt)
+    );
+    let fc = fn_code(&opt, "fib_m41");
+    assert_eq!(count_op(fc, OP_CALL), 1, "expected TRE + 1 recursive call in fib_m41:\n{}", vm::disassemble(&opt));
+    let call_idx = fc.iter().position(|&w| (w & 0xFF) as u8 == OP_CALL).unwrap();
+    assert_eq!(
+        decode_insn(fc[call_idx - 1]).0,
+        OP_CMP_JZ,
+        "41B expected base-case guard right before self-recursive CALL:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_ne!(
+        decode_insn(fc[call_idx - 2]).0,
+        OP_CMP_JZ,
+        "41B must NOT duplicate guard across Round 2:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(count_op(fn_code(&opt, "sroa_ok"), OP_ALLOCA), 0, "41C expected SROA:\n{}", vm::disassemble(&opt));
+    assert_eq!(
+        count_op(fn_code(&opt, "sroa_esc"), OP_ALLOCA),
+        1,
+        "41C escaping ALLOCA kept:\n{}",
+        vm::disassemble(&opt)
+    );
+    let lf = fn_code(&opt, "licm_513");
+    let first_cmp = lf.iter().position(|&w| (w & 0xFF) as u8 == OP_CMP_JZ).unwrap();
+    assert!(
+        lf[..first_cmp].iter().any(|&w| decode_insn(w).0 == OP_LOAD_IMM && decode_insn(w).4 == 513),
+        "41D expected LOAD_IMM 513 hoisted before loop header:\n{}",
+        vm::disassemble(&opt)
+    );
+    let fz = fn_code(&opt, "fcmp_zero_fn");
+    assert!(
+        fz.iter().any(|&w| {
+            let (op, _, b, c, _) = decode_insn(w);
+            op == OP_CMP_JZ && (c & CMP_FLAG_FLOAT) != 0 && (c & CMP_FLAG_IMM8) != 0 && b == 0
+        }),
+        "41E expected float OP_CMP_JZ #0.0:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert!(
+        fz.iter().any(|&w| {
+            let (op, _, _, _, imm) = decode_insn(w);
+            let u = imm as u32;
+            let rhs = (u >> 8) & 0xFF;
+            let fl = ((u >> 16) & 0xFF) as u8;
+            op == OP_CMP_SELECT && (fl & CMP_FLAG_FLOAT) != 0 && (fl & CMP_FLAG_IMM8) != 0 && rhs == 0
+        }),
+        "41E expected float OP_CMP_SELECT #0.0 (swapped from LHS -0.0):\n{}",
+        vm::disassemble(&opt)
+    );
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &(a, b) in &[(3i64, 5i64), (-4, 10), (0, 7)] {
+        let e = vm::execute(&prog, "top_two_round", &[a, b]).unwrap();
+        assert_eq!(vm::execute(&opt, "top_two_round", &[a, b]).unwrap(), e);
+        assert_eq!(jit.call("top_two_round", &[a, b]).unwrap(), e);
+    }
+    for &n in &[0i64, 1, 2, 5, 10] {
+        let e = vm::execute(&prog, "fib_m41", &[n]).unwrap();
+        assert_eq!(vm::execute(&opt, "fib_m41", &[n]).unwrap(), e);
+        assert_eq!(jit.call("fib_m41", &[n]).unwrap(), e);
+    }
+    for &x in &[0i64, 7, 100] {
+        for name in ["sroa_ok", "licm_513"] {
+            let e = vm::execute(&prog, name, &[x]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[x]).unwrap(), e);
+            assert_eq!(jit.call(name, &[x]).unwrap(), e);
+        }
+    }
+    for &x in &[0.0f64, -0.0, 1.5, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bits = x.to_bits() as i64;
+        let e = vm::execute(&prog, "fcmp_zero_fn", &[bits, 111, 222]).unwrap();
+        assert_eq!(vm::execute(&opt, "fcmp_zero_fn", &[bits, 111, 222]).unwrap(), e, "vm x={x}");
+        assert_eq!(jit.call("fcmp_zero_fn", &[bits, 111, 222]).unwrap(), e, "jit x={x}");
+    }
+}

@@ -606,8 +606,11 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     let fl = ((u >> 16) & 0xFF) as u8;
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(lhs_u + 1);
                     if (fl & CMP_FLAG_FLOAT) != 0 {
-                        max_used_plus1 = max_used_plus1.max(rhs_u + 1);
-                        fp_used_mask |= bit20(lhs_u) | bit20(rhs_u);
+                        fp_used_mask |= bit20(lhs_u);
+                        if (fl & CMP_FLAG_IMM8) == 0 {
+                            max_used_plus1 = max_used_plus1.max(rhs_u + 1);
+                            fp_used_mask |= bit20(rhs_u);
+                        }
                     } else {
                         int_used_mask |= bit20(lhs_u);
                         if (fl & CMP_FLAG_IMM8) == 0 {
@@ -654,8 +657,11 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                 OP_CMP_JZ => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
                     if (c & CMP_FLAG_FLOAT) != 0 {
-                        max_used_plus1 = max_used_plus1.max(b_u + 1);
-                        fp_used_mask |= bit20(a_u) | bit20(b_u);
+                        fp_used_mask |= bit20(a_u);
+                        if (c & CMP_FLAG_IMM8) == 0 {
+                            max_used_plus1 = max_used_plus1.max(b_u + 1);
+                            fp_used_mask |= bit20(b_u);
+                        }
                     } else {
                         int_used_mask |= bit20(a_u);
                         if (c & CMP_FLAG_IMM8) == 0 {

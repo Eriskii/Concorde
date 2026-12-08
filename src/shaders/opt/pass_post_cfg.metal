@@ -698,9 +698,17 @@ static bool opt_pass_post_cfg(
 
     // 3e3. Opt v11-B + v12-C/D: IV/MUL-loop BCE, base-ptr SR, 2-insn backedge inversion, and const-branch folding.
     live = opt_loop_bce_and_sr(scratch_code, base, live, scratch_cap, max_reg_plus1, old_to_new);
+    live = opt_mul_loop_bce_and_invert(scratch_code, base, live, scratch_cap, max_reg_plus1, old_to_new);
+    live = opt_fold_const_branches(scratch_code, base, live, old_to_new);
 
     // 3e4. Opt v12-A: Normalize void early-exit entry guard to `0: CMP_JZ -> +2; 1: RET_VOID` for shrink-wrapping.
     live = opt_normalize_void_shrink_wrap(scratch_code, base, live, fn.param_count, scratch_cap);
+
+    // 3e5. Opt v13-B: Self-recursive early-exit base-case guard specialization (`fib`, `quicksort`, etc.).
+    live = opt_guard_self_recursive_calls(scratch_code, base, live, fn.old_pc, fn.param_count, scratch_cap);
+
+    // 3e6. Opt v13-C: Non-escaping small-`ALLOCA` SROA (`&str` literals, `Option`/`Result`, `Vec3`).
+    live = opt_sroa_local_alloca(scratch_code, base, live, fn.param_count, old_to_new);
 
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `fuse_ldp_stp`).
     live = opt_fuse_ldp_stp(scratch_code, base, live, old_to_new);

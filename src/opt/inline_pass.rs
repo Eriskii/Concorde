@@ -215,6 +215,13 @@ fn callee_ro_param_mask(in_code: &[u64], cbase: usize, clen: usize, argc: u32) -
             }
         } else if cop == OP_LOAD_HI32 && (ca as u32) < argc && (ca as u32) < 32 {
             mask &= !(1u32 << ca);
+        } else if cop == OP_LDP64 {
+            if (ca as u32) < argc && (ca as u32) < 32 {
+                mask &= !(1u32 << ca);
+            }
+            if (cc as u32) < argc && (cc as u32) < 32 {
+                mask &= !(1u32 << cc);
+            }
         }
         if (cop == OP_CALL || cop == OP_EXTERN_CALL) && cc >= 2 && (cb as u32) < argc {
             return 0;
@@ -364,6 +371,47 @@ pub fn measure_inline_one_fn(in_code: &[u64], fn_metas: &[OptFnMeta], fid: usize
         }
     }
     (out_len as u32, (out_len + OPT_TRE_SLACK) as u32)
+}
+
+/// Returns true iff at least one call site in `in_code` is eligible for leaf inlining in another round.
+pub fn has_inlineable_leaf_call(in_code: &[u64], fn_metas: &[OptFnMeta]) -> bool {
+    for fid in 0..fn_metas.len() {
+        let fn_m = fn_metas[fid];
+        let n = fn_m.old_len as usize;
+        if n == 0 || n > OPT_MAX_INLINE_FN_INSNS {
+            continue;
+        }
+        let caller_base_reg =
+            scan_max_reg_plus1(in_code, fn_m.old_pc as usize, n, fn_m.param_count.max(fn_m.old_max_regs));
+        for pc in 0..n {
+            let (op, _a, _b, c, imm) = decode_insn(in_code[fn_m.old_pc as usize + pc]);
+            if op != OP_CALL {
+                continue;
+            }
+            if let Some(cid) = find_fn_by_pc(fn_metas, imm as u32) {
+                let body_len = inline_callee_body_len(in_code, fn_metas, fid, cid, pc, n, false);
+                if body_len > 0 {
+                    let cm = fn_metas[cid];
+                    let argc = c as u32;
+                    let callee_regs = scan_max_reg_plus1(
+                        in_code,
+                        cm.old_pc as usize,
+                        cm.old_len as usize,
+                        cm.param_count.max(cm.old_max_regs),
+                    );
+                    let ro_mask = callee_ro_param_mask(in_code, cm.old_pc as usize, cm.old_len as usize, argc);
+                    let site_len = inline_copy_count(argc, ro_mask) + body_len;
+                    if argc == cm.param_count
+                        && caller_base_reg + callee_regs <= 240
+                        && n - 1 + site_len <= OPT_MAX_INLINE_FN_INSNS
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn expand_inline_one_fn(

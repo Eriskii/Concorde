@@ -96,7 +96,7 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
             let rhs = (u >> 8) & 0xFF;
             let fl = (u >> 16) & 0xFF;
             let cmp_w = if (fl & (CMP_FLAG_FLOAT as u32)) != 0 {
-                count_load_fp(f, lhs) + count_load_fp(f, rhs) + 1
+                count_load_fp(f, lhs) + if (fl & (CMP_FLAG_IMM8 as u32)) != 0 { 0 } else { count_load_fp(f, rhs) } + 1
             } else if (fl & (CMP_FLAG_IMM8 as u32)) != 0 {
                 count_load_vr(f, lhs) + 1
             } else {
@@ -160,7 +160,8 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
         }
         OP_CMP_JZ => {
             if (c_u8 & CMP_FLAG_FLOAT) != 0 {
-                count_load_fp(f, a) + count_load_fp(f, b) + 1 + if short_br { 1 } else { 2 }
+                let rhs_w = if (c_u8 & CMP_FLAG_IMM8) != 0 { 0 } else { count_load_fp(f, b) };
+                count_load_fp(f, a) + rhs_w + 1 + if short_br { 1 } else { 2 }
             } else if is_cmp_jz_cbz(c_u8, b, short_br) {
                 count_load_vr(f, a) + 1
             } else {

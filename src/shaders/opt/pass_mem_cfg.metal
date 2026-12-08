@@ -1,5 +1,12 @@
 // Pass 2b (Part 2) + 2c: Load/store forwarding, BCE, CMP_JZ/CMP_SELECT/diamond if-conv, and DCE.
 
+inline bool opt_is_const_fp_zero(thread const OptIterState& st, uint r) {
+    return (r < OPT_TRACK_REGS) && (
+        (opt_is_bit(st.const_bits, r) && (st.const_val[r] == 0L || as_type<ulong>(st.const_val[r]) == 0x8000000000000000UL)) ||
+        (opt_is_bit(st.single_const_bits, r) && st.single_const_val[r] == 0UL)
+    );
+}
+
 __attribute__((noinline))
 static void opt_step_mem_cfg(
     device ulong*        scratch_code,
@@ -258,7 +265,29 @@ static void opt_step_mem_cfg(
         return;
     }
 
+    if (op == OP_LDP64) {
+        opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
+        opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, c, mod_stamp);
+        return;
+    }
+
+    if (op == OP_STP64) {
+        st.mem.ld_valid = 0u;
+        return;
+    }
+
     if (op == OP_CMP_JZ) {
+        // Opt v13-E: Fold float `OP_CMP_JZ` against constant `±0.0` into 1-insn ARM64 `FCMP Dn, #0.0`.
+        if ((c & CMP_FLAG_FLOAT) != 0u && (c & CMP_FLAG_IMM8) == 0u) {
+            if (opt_is_const_fp_zero(st, b)) {
+                scratch_code[base + pc] = encode_insn(OP_CMP_JZ, a, 0u, c | CMP_FLAG_IMM8, imm);
+                return;
+            } else if (opt_is_const_fp_zero(st, a)) {
+                uint nc = (c & ~7u) | opt_swap_cmp_cond(c & 7u) | CMP_FLAG_IMM8;
+                scratch_code[base + pc] = encode_insn(OP_CMP_JZ, b, 0u, nc, imm);
+                return;
+            }
+        }
         // Branchless if-conversion: `CMP_JZ !(a != #0 | a == #0) -> tgt` wrapping a single
         // `ADD_IMM rd, rd, ±1` (ignoring intervening OP_NOPs) becomes `BOOL_NORM/NOT; ADD/SUB`!
         if (imm >= 2 && int(pc) + imm <= int(n) &&
@@ -488,8 +517,14 @@ static void opt_step_mem_cfg(
                     opt_is_dead_from(scratch_code, base, n, st.leader_bits, uint(jtgt), a)
                 );
                 if (dead_after) {
-                    uint fcond = opt_fcmp_op_to_cond(op) | CMP_FLAG_FLOAT | ((nop == OP_JNZ) ? CMP_FLAG_JNZ : 0u);
-                    scratch_code[base + next_pc] = encode_insn(OP_CMP_JZ, b, c, fcond, jrel);
+                    uint flhs = b, frhs = c, fcc = opt_fcmp_op_to_cond(op), fimm = 0u;
+                    if (opt_is_const_fp_zero(st, c)) {
+                        frhs = 0u; fimm = CMP_FLAG_IMM8;
+                    } else if (opt_is_const_fp_zero(st, b)) {
+                        flhs = c; frhs = 0u; fcc = opt_swap_cmp_cond(fcc); fimm = CMP_FLAG_IMM8;
+                    }
+                    uint fcond = fcc | CMP_FLAG_FLOAT | fimm | ((nop == OP_JNZ) ? CMP_FLAG_JNZ : 0u);
+                    scratch_code[base + next_pc] = encode_insn(OP_CMP_JZ, flhs, frhs, fcond, jrel);
                     scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
                     opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
                     pc = next_pc;
@@ -506,8 +541,14 @@ static void opt_step_mem_cfg(
                         opt_is_dead_from(scratch_code, base, n, st.leader_bits, next_pc + 1u, a)
                     );
                     if (dead_after) {
-                        uint ffl = opt_fcmp_op_to_cond(op) | CMP_FLAG_FLOAT;
-                        int packed = int(b | (c << 8) | (ffl << 16));
+                        uint flhs = b, frhs = c, fcc = opt_fcmp_op_to_cond(op), fimm = 0u;
+                        if (opt_is_const_fp_zero(st, c)) {
+                            frhs = 0u; fimm = CMP_FLAG_IMM8;
+                        } else if (opt_is_const_fp_zero(st, b)) {
+                            flhs = c; frhs = 0u; fcc = opt_swap_cmp_cond(fcc); fimm = CMP_FLAG_IMM8;
+                        }
+                        uint ffl = fcc | CMP_FLAG_FLOAT | fimm;
+                        int packed = int(flhs | (frhs << 8) | (ffl << 16));
                         scratch_code[base + next_pc] = encode_insn(OP_CMP_SELECT, sa, sb, sc, packed);
                         scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
                         opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
@@ -654,6 +695,15 @@ static void opt_step_mem_cfg(
                 }
                 has_ch = true;
                 ch = cond_t ? b : c;
+            }
+        } else if ((fl & CMP_FLAG_IMM8) == 0u) {
+            if (opt_is_const_fp_zero(st, rhs)) {
+                int packed = int(lhs | ((fl | CMP_FLAG_IMM8) << 16));
+                scratch_code[base + pc] = encode_insn(OP_CMP_SELECT, a, b, c, packed);
+            } else if (opt_is_const_fp_zero(st, lhs)) {
+                uint nfl = (fl & ~7u) | opt_swap_cmp_cond(fl & 7u) | CMP_FLAG_IMM8;
+                int packed = int(rhs | (nfl << 16));
+                scratch_code[base + pc] = encode_insn(OP_CMP_SELECT, a, b, c, packed);
             }
         }
         if (has_ch) {

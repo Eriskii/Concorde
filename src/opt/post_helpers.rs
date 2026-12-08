@@ -164,7 +164,13 @@ pub(super) fn hoist_loop_consts(code: &mut [u64], base: usize, live: usize, para
             break;
         }
     }
-    let reg_cap: u32 = if fn_has_call { 12 } else { 15 };
+    let reg_cap: u32 = if fn_has_call {
+        15
+    } else if *max_reg_plus1 > 15 {
+        25
+    } else {
+        15
+    };
     let mut tgt_bits = [0u32; 64];
     let mut hoisted = 0usize;
 
@@ -234,7 +240,7 @@ pub(super) fn hoist_loop_consts(code: &mut [u64], base: usize, live: usize, para
                 nop == OP_LOAD_HI32 && na == dst
             };
             let cnt = if has_hi32 { 2usize } else { 1usize };
-            if op != OP_LOAD_IMM || (!has_hi32 && (-65536..=65535).contains(&imm)) {
+            if op != OP_LOAD_IMM || (!has_hi32 && (0..=255).contains(&imm)) {
                 pc += 1;
                 continue;
             }
@@ -253,9 +259,11 @@ pub(super) fn hoist_loop_consts(code: &mut [u64], base: usize, live: usize, para
                 if c1_ok {
                     for q in hdr..=back_pc {
                         let qw = code[base + q];
-                        let (qop, qa, _, _, qimm) = decode_insn(qw);
+                        let (qop, qa, _, qc, qimm) = decode_insn(qw);
                         if !(q >= pc && q < pc + cnt)
-                            && (insn_def(qw) == Some(dst) || (qop == OP_LOAD_HI32 && qa == dst))
+                            && (insn_def(qw) == Some(dst)
+                                || (qop == OP_LOAD_HI32 && qa == dst)
+                                || (qop == OP_LDP64 && (qa == dst || qc == dst)))
                         {
                             c1_ok = false;
                             break;

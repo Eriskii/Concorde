@@ -78,6 +78,12 @@ kernel void opt_optimize_functions(
             }
             continue;
         }
+        if (op == OP_LDP64) {
+            uint a = opt_a(w), c = opt_c(w);
+            if (a < OPT_TRACK_REGS) { def_cnt[a] = 2; opt_clr_bit(st.single_const_bits, a); }
+            if (c < OPT_TRACK_REGS) { def_cnt[c] = 2; opt_clr_bit(st.single_const_bits, c); }
+            continue;
+        }
         uint dr = opt_insn_def(w);
         if (dr < OPT_TRACK_REGS) {
             if (def_cnt[dr] == 0 && op == OP_LOAD_IMM && opt_imm(w) >= 0) {
@@ -108,6 +114,10 @@ kernel void opt_optimize_functions(
             if (qop == OP_LOAD_HI32) {
                 uint qa = opt_a(qw);
                 if (qa < OPT_TRACK_REGS) st.last_def_pc[qa] = ushort(q + 1u);
+            } else if (qop == OP_LDP64) {
+                uint qa = opt_a(qw), qc = opt_c(qw);
+                if (qa < OPT_TRACK_REGS) st.last_def_pc[qa] = ushort(q + 1u);
+                if (qc < OPT_TRACK_REGS) st.last_def_pc[qc] = ushort(q + 1u);
             } else {
                 uint dr = opt_insn_def(qw);
                 if (dr < OPT_TRACK_REGS) st.last_def_pc[dr] = ushort(q + 1u);

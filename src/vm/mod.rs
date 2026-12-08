@@ -633,7 +633,7 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 let cc = flags & 7;
                 let cond_true = if (flags & CMP_FLAG_FLOAT) != 0 {
                     let fa = f64::from_bits(regs[fp + lhs_r] as u64);
-                    let fb = f64::from_bits(regs[fp + rhs_b] as u64);
+                    let fb = if (flags & CMP_FLAG_IMM8) != 0 { 0.0 } else { f64::from_bits(regs[fp + rhs_b] as u64) };
                     match cc {
                         CMP_COND_EQ => fa == fb,
                         CMP_COND_NE => fa != fb,
@@ -766,7 +766,7 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 };
                 let cond_true = if (c_u8 & CMP_FLAG_FLOAT) != 0 {
                     let fl = f64::from_bits(lhs as u64);
-                    let fr = f64::from_bits(rhs as u64);
+                    let fr = if (c_u8 & CMP_FLAG_IMM8) != 0 { 0.0 } else { f64::from_bits(rhs as u64) };
                     match c_u8 & 7 {
                         CMP_COND_EQ => fl == fr,
                         CMP_COND_NE => fl != fr,

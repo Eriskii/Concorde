@@ -301,10 +301,9 @@ fn test_opt_m27_const_index_mem_folding() {
         "expected constant-index IDX64 ops to fold into LOAD64/STORE64:\n{}",
         vm::disassemble(&opt)
     );
-    assert_eq!(
-        count_op(f64, OP_LOAD64),
-        1,
-        "expected second folded LOAD64 [r1+24] to forward from STORE64 (leaving at most 1 LOAD64):\n{}",
+    assert!(
+        count_op(f64, OP_LOAD64) <= 1,
+        "expected folded LOAD64s to forward/SROA (leaving at most 1 LOAD64):\n{}",
         vm::disassemble(&opt)
     );
     let f8 = fn_code(&opt, "idx8_fold");
@@ -454,7 +453,12 @@ fn test_opt_m29_straight_line_alloca_hoist_and_escape_safety() {
     }
     let f_ok = fn_code(&opt, "hoist_ok");
     assert_eq!((f_ok[0] & 0xFF) as u8, OP_ALLOCA, "expected hoisted ALLOCA at pc=0:\n{}", vm::disassemble(&opt));
-    assert_eq!((f_ok[1] & 0xFF) as u8, OP_ALLOCA, "expected both ALLOCAs at entry:\n{}", vm::disassemble(&opt));
+    assert_eq!(
+        count_op(&f_ok[1..], OP_ALLOCA),
+        0,
+        "expected NO ALLOCA remaining inside loop (hoisted or SROA-eliminated):\n{}",
+        vm::disassemble(&opt)
+    );
     let f_esc = fn_code(&opt, "hoist_escape");
     assert_ne!(
         (f_esc[1] & 0xFF) as u8,

@@ -470,27 +470,42 @@ pub(crate) fn verify_example_against_rustc(rel_path: &str, bin_name: &str) {
                 OptFnMeta { old_pc: f.pc, old_len: f.code_len, param_count: f.param_count, old_max_regs: f.max_regs }
             })
             .collect();
-        let sh_cap = (prog.code.len().max(raw_prog.code.len()) + 256).max(1);
-        let mut sh_code = vec![0u64; sh_cap];
-        let mut sh_lens = vec![0u32; num_fns.max(1)];
-        let mut sh_max_regs = vec![0u32; num_fns.max(1)];
-        let mut sh_pcs = vec![0u32; num_fns.max(1)];
-        let mut sh_total = 0u32;
-        unsafe {
-            (lib.opt_run)(
-                raw_prog.code.as_ptr(),
-                raw_prog.code.len() as u32,
-                metas.as_ptr(),
-                num_fns as u32,
-                sh_code.as_mut_ptr(),
-                sh_cap as u32,
-                sh_lens.as_mut_ptr(),
-                sh_max_regs.as_mut_ptr(),
-                sh_pcs.as_mut_ptr(),
-                &mut sh_total,
-            );
+        let run_opt_round = |in_code: &[u64], in_metas: &[OptFnMeta]| -> (Vec<u64>, Vec<u32>, Vec<u32>, Vec<u32>) {
+            let sh_cap = (prog.code.len().max(in_code.len()) * 2 + 512).max(1);
+            let mut out_code = vec![0u64; sh_cap];
+            let mut out_lens = vec![0u32; num_fns.max(1)];
+            let mut out_max_regs = vec![0u32; num_fns.max(1)];
+            let mut out_pcs = vec![0u32; num_fns.max(1)];
+            let mut out_total = 0u32;
+            unsafe {
+                (lib.opt_run)(
+                    in_code.as_ptr(),
+                    in_code.len() as u32,
+                    in_metas.as_ptr(),
+                    num_fns as u32,
+                    out_code.as_mut_ptr(),
+                    sh_cap as u32,
+                    out_lens.as_mut_ptr(),
+                    out_max_regs.as_mut_ptr(),
+                    out_pcs.as_mut_ptr(),
+                    &mut out_total,
+                );
+            }
+            out_code.truncate(out_total as usize);
+            (out_code, out_lens, out_max_regs, out_pcs)
+        };
+        let (mut sh_code, mut sh_lens, mut sh_max_regs, mut sh_pcs) = run_opt_round(&raw_prog.code, &metas);
+        let metas1: Vec<OptFnMeta> = (0..num_fns)
+            .map(|rank| OptFnMeta {
+                old_pc: sh_pcs[rank],
+                old_len: sh_lens[rank],
+                param_count: metas[rank].param_count,
+                old_max_regs: sh_max_regs[rank],
+            })
+            .collect();
+        if erisrustcompiler::opt::has_inlineable_leaf_call(&sh_code, &metas1) {
+            (sh_code, sh_lens, sh_max_regs, sh_pcs) = run_opt_round(&sh_code, &metas1);
         }
-        sh_code.truncate(sh_total as usize);
         assert_eq!(
             sh_code, prog.code,
             "VERBATIM opt.metal bytecode diverged from opt::optimize_cpu_reference on '{}'",

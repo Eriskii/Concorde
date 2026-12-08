@@ -18,7 +18,7 @@ static bool opt_step_alu(
     // Step 2a: Copy propagation into non-CALL scalar operands.
     bool changed_ops = false;
     if (op == OP_MOV || op == OP_NEG || op == OP_NOT || op == OP_BIT_NOT || op == OP_BOOL_NORM ||
-        op == OP_LOAD64 || op == OP_LOAD8 || op == OP_ADD_IMM ||
+        op == OP_LOAD64 || op == OP_LDP64 || op == OP_LOAD8 || op == OP_ADD_IMM ||
         op == OP_FNEG || op == OP_FSQRT || op == OP_FABS ||
         (op >= OP_FFLOOR && op <= OP_FTRUNC) ||
         (op >= OP_I64_TO_F64 && op <= OP_F64_TO_U64) ||
@@ -27,6 +27,11 @@ static bool opt_step_alu(
         op == OP_UDIV_IMM || op == OP_UMOD_IMM) {
         uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
         if (nb != b) { b = nb; changed_ops = true; }
+    } else if (op == OP_STP64) {
+        uint na = opt_resolve_copy(st.copy_bits, st.copy_src, a);
+        uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
+        uint nc = opt_resolve_copy(st.copy_bits, st.copy_src, c);
+        if (na != a || nb != b || nc != c) { a = na; b = nb; c = nc; changed_ops = true; }
     } else if (op == OP_STORE64) {
         uint na = opt_resolve_copy(st.copy_bits, st.copy_src, a);
         uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);

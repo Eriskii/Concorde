@@ -178,3 +178,72 @@ fn test_jit_m39_zero_store_and_void_shrink_wrap_loop() {
         assert_eq!(jit.call("driver", &[n]).unwrap(), vm::execute(&prog, "driver", &[n]).unwrap());
     }
 }
+
+#[test]
+fn test_jit_m41_direct_prolog_bl_and_fcmp_zero() {
+    // 1. Direct-to-prologue BL: guarded self-recursive `fib` jumps to `offsets[f.pc + 2]`, skipping entry check!
+    let fib_guarded = vec![
+        encode_insn(OP_CMP_JZ, 0, 2, CMP_COND_LT | CMP_FLAG_IMM8, 2), // 0: if !(n < 2) -> 2 (prolog)
+        encode_insn(OP_RET, 0, 0, 0, 0),                              // 1: fast return n
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 0),                         // 2: acc = 0 (prolog here!)
+        encode_insn(OP_ADD_IMM, 2, 0, 0, -1),                         // 3: r2 = n - 1
+        encode_insn(OP_CMP_JZ, 2, 2, CMP_COND_LT | CMP_FLAG_IMM8 | CMP_FLAG_JNZ, 2), // 4: if r2 < 2 -> 6
+        encode_insn(OP_CALL, 2, 2, 1, 0),                             // 5: BL -> pc 2 (prolog)!
+        encode_insn(OP_ADD_IMM, 0, 0, 0, -2),                         // 6: n -= 2
+        encode_insn(OP_ADD, 1, 1, 2, 0),                              // 7: acc += r2
+        encode_insn(OP_CMP_JZ, 0, 2, CMP_COND_LT | CMP_FLAG_IMM8, -5), // 8: if !(n < 2) -> 3
+        encode_insn(OP_ADD, 2, 0, 1, 0),                              // 9: n + acc
+        encode_insn(OP_RET, 2, 0, 0, 0),                              // 10
+    ];
+
+    // 2. Float `OP_CMP_JZ` and `OP_CMP_SELECT` with `CMP_FLAG_FLOAT | CMP_FLAG_IMM8` (`FCMP Dn, #0.0`) across all 6 conds!
+    let pack = |lhs: u8, rhs: u8, fl: u8| -> i32 { (lhs as i32) | ((rhs as i32) << 8) | ((fl as i32) << 16) };
+    let mut fcmp0_all = vec![encode_insn(OP_LOAD_IMM, 1, 0, 0, 0), encode_insn(OP_LOAD_IMM, 2, 0, 0, 1)];
+    for &(cc, bit) in
+        &[(CMP_COND_EQ, 1), (CMP_COND_NE, 2), (CMP_COND_LT, 4), (CMP_COND_LE, 8), (CMP_COND_GT, 16), (CMP_COND_GE, 32)]
+    {
+        // Test OP_CMP_JZ with JNZ=0 (bit) and OP_CMP_SELECT (bit << 6)
+        fcmp0_all.push(encode_insn(OP_CMP_JZ, 0, 0, cc | CMP_FLAG_FLOAT | CMP_FLAG_IMM8, 2));
+        fcmp0_all.push(encode_insn(OP_ADD_IMM, 1, 1, 0, bit));
+        fcmp0_all.push(encode_insn(OP_LOAD_IMM, 3, 0, 0, bit << 6));
+        fcmp0_all.push(encode_insn(OP_LOAD_IMM, 4, 0, 0, 0));
+        fcmp0_all.push(encode_insn(OP_CMP_SELECT, 3, 3, 4, pack(0, 0, cc | CMP_FLAG_FLOAT | CMP_FLAG_IMM8)));
+        fcmp0_all.push(encode_insn(OP_ADD, 1, 1, 3, 0));
+    }
+    fcmp0_all.push(encode_insn(OP_RET, 1, 0, 0, 0));
+
+    let prog = make_program(vec![("fib_guarded", 1, 3, fib_guarded), ("fcmp0_all", 1, 5, fcmp0_all)]);
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).expect("ARM64 M41 CPU compile failed");
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).expect("ARM64 M41 GPU compile failed");
+        assert_eq!(cpu_bin.words, gpu_bin.words, "M41 ARM64 GPU != CPU words!");
+    }
+
+    // Verify `FCMP Dn, #0.0` (0x1E60_2008 mask) emitted at least 12 times in `fcmp0_all`!
+    let fcmp0_entry = cpu_bin.functions["fcmp0_all"].word_offset;
+    let fcmp0_cnt = cpu_bin.words[fcmp0_entry as usize..].iter().filter(|&&w| (w & 0xFFFF_FC1F) == 0x1E60_2008).count();
+    assert_eq!(fcmp0_cnt, 12, "expected 12x 1-insn `FCMP Dn, #0.0` in fcmp0_all, got {fcmp0_cnt}");
+
+    // Verify `BL` in `fib_guarded` jumps strictly past word 0 (`target_word > 0`, i.e., direct to prologue)!
+    let bl_pos = cpu_bin.words[..fcmp0_entry as usize]
+        .iter()
+        .position(|&w| (w & 0xFC00_0000) == 0x9400_0000)
+        .expect("expected BL in fib_guarded");
+    let bl_word = cpu_bin.words[bl_pos];
+    let rel26 = (((bl_word & 0x03FF_FFFF) as i32) << 6) >> 6;
+    let bl_target = (bl_pos as i32) + rel26;
+    assert!(bl_target > 0, "expected direct-to-prologue BL target > 0, got {bl_target}");
+
+    let jit = cpu_bin.into_jit().unwrap();
+    for &n in &[0i64, 1, 2, 3, 7, 15] {
+        assert_eq!(jit.call("fib_guarded", &[n]).unwrap(), vm::execute(&prog, "fib_guarded", &[n]).unwrap());
+    }
+    for &x in &[0.0f64, -0.0, 1.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bits = x.to_bits() as i64;
+        assert_eq!(
+            jit.call("fcmp0_all", &[bits]).unwrap(),
+            vm::execute(&prog, "fcmp0_all", &[bits]).unwrap(),
+            "fcmp0_all parity failed for x={x}"
+        );
+    }
+}

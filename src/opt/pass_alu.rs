@@ -69,13 +69,24 @@ fn step_alu_inner(
         // 2a. Copy propagation into non-CALL scalar operands.
         let mut changed_ops = false;
         match op {
-            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
-            | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
-            | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
-            | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
+            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LDP64 | OP_LOAD8 | OP_ADD_IMM
+            | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
+            | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
+            | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
                 let nb = resolve_copy(&st.copy_bits, &st.copy_src, b);
                 if nb != b {
                     b = nb;
+                    changed_ops = true;
+                }
+            }
+            OP_STP64 => {
+                let na = resolve_copy(&st.copy_bits, &st.copy_src, a);
+                let nb = resolve_copy(&st.copy_bits, &st.copy_src, b);
+                let nc = resolve_copy(&st.copy_bits, &st.copy_src, c);
+                if na != a || nb != b || nc != c {
+                    a = na;
+                    b = nb;
+                    c = nc;
                     changed_ops = true;
                 }
             }

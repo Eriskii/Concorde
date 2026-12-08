@@ -90,7 +90,7 @@ static void opt_hoist_loop_consts(
             break;
         }
     }
-    uint reg_cap = fn_has_call ? 12u : 15u;
+    uint reg_cap = fn_has_call ? 15u : ((max_reg_plus1 > 15u) ? 25u : 15u);
     uint tgt_bits[64];
     uint hoisted = 0u;
 
@@ -148,7 +148,7 @@ static void opt_hoist_loop_consts(
                             (opt_op(code[base + pc + 1u]) == OP_LOAD_HI32) &&
                             (opt_a(code[base + pc + 1u]) == dst);
             uint cnt = has_hi32 ? 2u : 1u;
-            if (op != OP_LOAD_IMM || (!has_hi32 && imm >= -65536 && imm <= 65535)) {
+            if (op != OP_LOAD_IMM || (!has_hi32 && imm >= 0 && imm <= 255)) {
                 pc += 1u;
                 continue;
             }
@@ -164,8 +164,10 @@ static void opt_hoist_loop_consts(
                         ulong qw = code[base + q];
                         uint qop = opt_op(qw);
                         uint qa = opt_a(qw);
+                        uint qc = opt_c(qw);
                         if (!(q >= pc && q < pc + cnt) &&
-                            (opt_insn_def(qw) == dst || (qop == OP_LOAD_HI32 && qa == dst))) {
+                            (opt_insn_def(qw) == dst || (qop == OP_LOAD_HI32 && qa == dst) ||
+                             (qop == OP_LDP64 && (qa == dst || qc == dst)))) {
                             c1_ok = false;
                             break;
                         }

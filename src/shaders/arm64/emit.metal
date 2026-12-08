@@ -214,6 +214,40 @@ kernel void arm64_emit_code(
             break;
         }
 
+        case OP_UDIV_IMM: {
+            ulong m = 0UL;
+            uint sh = 0u;
+            a64_magic_div63(as_type<uint>(imm), m, sh);
+            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+            uint ra = a64_dst_vr(fn, a, 9u);
+            pos = a64_emit_load_u64(arm64_words, pos, 10u, m);
+            arm64_words[pos++] = a64_umulh(ra, rb, 10u);
+            if (sh != 0u) {
+                arm64_words[pos++] = a64_lsr_imm(ra, ra, sh);
+            }
+            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            break;
+        }
+
+        case OP_UMOD_IMM: {
+            uint d = as_type<uint>(imm);
+            if (d < 3u) d = 3u;
+            ulong m = 0UL;
+            uint sh = 0u;
+            a64_magic_div63(d, m, sh);
+            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+            uint ra = a64_dst_vr(fn, a, 9u);
+            pos = a64_emit_load_u64(arm64_words, pos, 10u, m);
+            arm64_words[pos++] = a64_umulh(11u, rb, 10u);
+            if (sh != 0u) {
+                arm64_words[pos++] = a64_lsr_imm(11u, 11u, sh);
+            }
+            pos = a64_emit_load_u32(arm64_words, pos, 10u, d);
+            arm64_words[pos++] = a64_msub(ra, 11u, 10u, rb);
+            a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            break;
+        }
+
         case OP_FADD:
         case OP_FSUB:
         case OP_FMUL:
@@ -401,6 +435,30 @@ kernel void arm64_emit_code(
                 arm64_words[pos++] = (op == OP_JZ) ? a64_cbz(ra, rel) : a64_cbnz(ra, rel);
             } else {
                 arm64_words[pos++] = (op == OP_JZ) ? a64_cbnz(ra, 2) : a64_cbz(ra, 2);
+                int rel = int(target_word) - int(pos);
+                arm64_words[pos++] = a64_b(rel);
+            }
+            break;
+        }
+
+        case OP_TBZ: {
+            uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+            uint bit = b & 63u;
+            bool short_tbz = (fn.max_regs & A64_FN_SHORT_TBZ) != 0u;
+            int target_mir_s = int(gid) + imm;
+            uint target_word = pos;
+            if (target_mir_s >= 0 && uint(target_mir_s) < total_insns) {
+                uint target_mir = uint(target_mir_s);
+                target_word = arm64_offsets[target_mir];
+                if (target_mir == fn_pc) {
+                    target_word += fn_prolog_len;
+                }
+            }
+            if (short_tbz) {
+                int rel = int(target_word) - int(pos);
+                arm64_words[pos++] = (c != 0u) ? a64_tbnz(ra, bit, rel) : a64_tbz(ra, bit, rel);
+            } else {
+                arm64_words[pos++] = (c != 0u) ? a64_tbz(ra, bit, 2) : a64_tbnz(ra, bit, 2);
                 int rel = int(target_word) - int(pos);
                 arm64_words[pos++] = a64_b(rel);
             }

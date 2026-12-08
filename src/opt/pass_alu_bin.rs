@@ -3,6 +3,7 @@
 use super::OPT_TRACK_REGS;
 use super::analysis::{OptIterState, invalidate_reg, is_dead_from};
 use super::inline_pass::{fits_i32, is_bit, low_mask_bits, pow2_shift, set_bit, val_bit_width};
+use super::pass_alu::try_fuse_tbz;
 use crate::bytecode::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -17,7 +18,7 @@ pub(super) fn step_alu_binop(
     c: u8,
     mod_stamp: u16,
     st: &mut OptIterState,
-) {
+) -> Option<usize> {
     let au = a as usize;
     let bu = b as usize;
     let cu = c as usize;
@@ -98,7 +99,7 @@ pub(super) fn step_alu_binop(
         if ror_is32 != 0 && au < OPT_TRACK_REGS {
             st.zero_hi[au] = 32;
         }
-        return;
+        return None;
     }
 
     if bc && cc {
@@ -155,7 +156,7 @@ pub(super) fn step_alu_binop(
                 st.const_val[au] = rv;
                 st.zero_hi[au] = val_bit_width(rv);
             }
-            return;
+            return None;
         }
     }
 
@@ -231,23 +232,49 @@ pub(super) fn step_alu_binop(
             }
         }
         OP_DIV | OP_UDIV => {
+            let non_neg = op == OP_UDIV || (b_zh != 0 && b_zh <= 63);
             if cc && cv == 1 {
                 scratch_code[base + pc] =
                     if a == b { encode_insn(OP_NOP, 0, 0, 0, 0) } else { encode_insn(OP_MOV, a, b, 0, 0) };
-            } else if op == OP_UDIV && cc && pow2_shift(cv as u64) != 0 {
+                if au < OPT_TRACK_REGS {
+                    st.zero_hi[au] = b_zh;
+                }
+            } else if non_neg && cc && cv >= 2 && pow2_shift(cv as u64) != 0 {
                 let k = pow2_shift(cv as u64);
                 scratch_code[base + pc] = encode_insn(OP_LSHR_IMM, a, b, 0, k as i32);
                 if au < OPT_TRACK_REGS {
-                    st.zero_hi[au] = (64 - k) as u8;
+                    st.zero_hi[au] = if b_zh != 0 {
+                        if (b_zh as u32) > k { (b_zh as u32 - k) as u8 } else { 1 }
+                    } else {
+                        (64 - k) as u8
+                    };
+                }
+            } else if b_zh != 0 && b_zh <= 63 && cc && cv >= 3 && cv <= 0x7FFF_FFFF {
+                scratch_code[base + pc] = encode_insn(OP_UDIV_IMM, a, b, 0, cv as i32);
+                if au < OPT_TRACK_REGS {
+                    st.zero_hi[au] = b_zh;
                 }
             }
         }
-        OP_UMOD => {
-            if cc && pow2_shift(cv as u64) != 0 {
+        OP_MOD | OP_UMOD => {
+            let non_neg = op == OP_UMOD || (b_zh != 0 && b_zh <= 63);
+            if non_neg && cc && cv == 1 {
+                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0, 0, 0);
+                if au < OPT_TRACK_REGS {
+                    set_bit(&mut st.const_bits, au);
+                    st.const_val[au] = 0;
+                    st.zero_hi[au] = 1;
+                }
+            } else if non_neg && cc && cv >= 2 && pow2_shift(cv as u64) != 0 {
                 let k = pow2_shift(cv as u64);
                 scratch_code[base + pc] = encode_insn(OP_AND_MASK, a, b, 0, k as i32);
                 if au < OPT_TRACK_REGS {
                     st.zero_hi[au] = k as u8;
+                }
+            } else if b_zh != 0 && b_zh <= 63 && cc && cv >= 3 && cv <= 0x7FFF_FFFF {
+                scratch_code[base + pc] = encode_insn(OP_UMOD_IMM, a, b, 0, cv as i32);
+                if au < OPT_TRACK_REGS {
+                    st.zero_hi[au] = val_bit_width(cv - 1);
                 }
             }
         }
@@ -278,6 +305,11 @@ pub(super) fn step_alu_binop(
                         }
                     }
                 } else {
+                    if k == 1 {
+                        if let Some(next_pc) = try_fuse_tbz(scratch_code, base, n, pc, a, b, 0, st) {
+                            return Some(next_pc);
+                        }
+                    }
                     scratch_code[base + pc] = encode_insn(OP_AND_MASK, a, b, 0, k as i32);
                     if au < OPT_TRACK_REGS {
                         st.zero_hi[au] = k as u8;
@@ -307,6 +339,11 @@ pub(super) fn step_alu_binop(
                         }
                     }
                 } else {
+                    if k == 1 {
+                        if let Some(next_pc) = try_fuse_tbz(scratch_code, base, n, pc, a, c, 0, st) {
+                            return Some(next_pc);
+                        }
+                    }
                     scratch_code[base + pc] = encode_insn(OP_AND_MASK, a, c, 0, k as i32);
                     if au < OPT_TRACK_REGS {
                         st.zero_hi[au] = k as u8;
@@ -322,6 +359,22 @@ pub(super) fn step_alu_binop(
                             st.shift_src_mod[au] = c_mod;
                         }
                     }
+                }
+            } else if cc && pow2_shift(cv as u64) != 0 {
+                let bit = pow2_shift(cv as u64) as u8;
+                if let Some(next_pc) = try_fuse_tbz(scratch_code, base, n, pc, a, b, bit, st) {
+                    return Some(next_pc);
+                }
+                if au < OPT_TRACK_REGS && b_zh != 0 && c_zh != 0 {
+                    st.zero_hi[au] = b_zh.min(c_zh);
+                }
+            } else if bc && pow2_shift(bv as u64) != 0 {
+                let bit = pow2_shift(bv as u64) as u8;
+                if let Some(next_pc) = try_fuse_tbz(scratch_code, base, n, pc, a, c, bit, st) {
+                    return Some(next_pc);
+                }
+                if au < OPT_TRACK_REGS && b_zh != 0 && c_zh != 0 {
+                    st.zero_hi[au] = b_zh.min(c_zh);
                 }
             } else if au < OPT_TRACK_REGS && b_zh != 0 && c_zh != 0 {
                 st.zero_hi[au] = b_zh.min(c_zh);
@@ -393,4 +446,5 @@ pub(super) fn step_alu_binop(
         }
         _ => {}
     }
+    None
 }

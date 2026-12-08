@@ -140,7 +140,7 @@ inline uint opt_inline_callee_body_len(
         if (op == OP_CALL || op == OP_EXTERN_CALL || op == OP_ALLOCA || op == OP_RODATA_ADDR) {
             return 0u;
         }
-        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
             int t = int(i) + opt_imm(cw);
             if (t < 0 || uint(t) > clen) {
                 return 0u;
@@ -168,7 +168,7 @@ inline uint opt_scan_max_reg_plus1(device const ulong* code, uint base, uint len
         switch (op) {
             case OP_NOP: case OP_JMP: case OP_RET_VOID: case OP_TRAP:
                 break;
-            case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ:
+            case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ:
             case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR:
                 if (a + 1u > m) m = a + 1u;
                 break;
@@ -177,7 +177,7 @@ inline uint opt_scan_max_reg_plus1(device const ulong* code, uint base, uint len
             case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
             case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-            case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+            case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
                 if (a + 1u > m) m = a + 1u;
                 if (b + 1u > m) m = b + 1u;
                 break;
@@ -286,7 +286,7 @@ inline ulong opt_offset_insn_regs(ulong w, uint reg_off, uint arg_base, uint arg
     switch (op) {
         case OP_NOP: case OP_JMP: case OP_RET_VOID: case OP_TRAP:
             return w;
-        case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ:
+        case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ:
         case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR:
             return encode_insn(op, ma, b, c, imm);
         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
@@ -294,7 +294,7 @@ inline ulong opt_offset_insn_regs(ulong w, uint reg_off, uint arg_base, uint arg
         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
             return encode_insn(op, ma, mb, c, imm);
         case OP_BOUNDS_CHK:
             return encode_insn(op, ma, (c == 0u) ? mb : b, c, imm);
@@ -334,7 +334,7 @@ inline ulong opt_shift_regs_ge(ulong w, uint thresh) {
     switch (op) {
         case OP_NOP: case OP_JMP: case OP_RET_VOID: case OP_TRAP:
             return w;
-        case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ:
+        case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ:
         case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR:
             return encode_insn(op, sa, b, c, imm);
         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
@@ -342,7 +342,7 @@ inline ulong opt_shift_regs_ge(ulong w, uint thresh) {
         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
             return encode_insn(op, sa, sb, c, imm);
         case OP_BOUNDS_CHK:
             return encode_insn(op, sa, (c == 0u) ? sb : b, c, imm);

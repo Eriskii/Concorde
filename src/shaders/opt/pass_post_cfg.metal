@@ -44,7 +44,7 @@ static bool opt_pass_post_cfg(
         uint c = opt_c(w);
         int imm = opt_imm(w);
 
-        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
             int old_t = int(pc) + imm;
             uint new_t = live;
             if (old_t >= 0 && uint(old_t) < n) {
@@ -73,7 +73,7 @@ static bool opt_pass_post_cfg(
             for (uint j = apc + 1u; j < live; j++) {
                 ulong jw = scratch_code[base + j];
                 uint jop = opt_op(jw);
-                if (jop == OP_JMP || jop == OP_JZ || jop == OP_JNZ || jop == OP_CMP_JZ) {
+                if (jop == OP_JMP || jop == OP_JZ || jop == OP_JNZ || jop == OP_CMP_JZ || jop == OP_TBZ) {
                     int t = int(j) + opt_imm(jw);
                     if (t >= 0 && uint(t) <= apc) {
                         in_loop = true;
@@ -183,7 +183,7 @@ static bool opt_pass_post_cfg(
                 for (uint new_pc = 1u; new_pc < live; new_pc++) {
                     ulong w = scratch_code[base + new_pc];
                     uint op = opt_op(w);
-                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                         uint old_pc = (new_pc <= apc) ? (new_pc - 1u) : new_pc;
                         int old_t = int(old_pc) + opt_imm(w);
                         int new_t = (old_t < int(apc)) ? (old_t + 1)
@@ -222,7 +222,7 @@ static bool opt_pass_post_cfg(
                 for (uint pc = 0u; pc < live; pc++) {
                     ulong w = scratch_code[base + pc];
                     uint op = opt_op(w);
-                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                         if (int(pc) + opt_imm(w) == int(tail_idx + 1u)) {
                             ret_targeted = true;
                             break;
@@ -252,7 +252,7 @@ static bool opt_pass_post_cfg(
                     for (uint pc = 0u; pc < tail_idx; pc++) {
                         ulong w = scratch_code[base + pc];
                         uint op = opt_op(w);
-                        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                             if (int(pc) + opt_imm(w) == int(tail_idx + 1u)) {
                                 scratch_code[base + pc] = encode_insn(op, opt_a(w), opt_b(w), opt_c(w), int(new_ret_pc) - int(pc));
                             }
@@ -295,7 +295,7 @@ static bool opt_pass_post_cfg(
                         body_ok = false;
                         break;
                     }
-                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                    if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                         int t = int(pc) + opt_imm(w);
                         if (t <= 2 || t >= int(live - 2u)) { body_ok = false; break; }
                     }
@@ -353,7 +353,7 @@ static bool opt_pass_post_cfg(
         for (uint pc = 0u; pc < live; pc++) {
             ulong w = scratch_code[base + pc];
             uint op = opt_op(w);
-            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                 int t = int(pc) + opt_imm(w);
                 if (t >= 0 && uint(t) < live) opt_set_bit(leader_bits, uint(t));
                 if (pc + 1u < live) opt_set_bit(leader_bits, pc + 1u);
@@ -409,7 +409,7 @@ static bool opt_pass_post_cfg(
                     if (qop == OP_NOP) continue;
                     if (opt_insn_reads(qw, r)) break;
                     if (qop == OP_JMP && (int(q) + opt_imm(qw) == 0)) { dead = true; break; }
-                    if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_RET || qop == OP_RET_VOID) break;
+                    if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ || qop == OP_RET || qop == OP_RET_VOID) break;
                     if (opt_insn_def(qw) == r) { dead = true; break; }
                 }
             }
@@ -440,7 +440,7 @@ static bool opt_pass_post_cfg(
                             if (qop == OP_NOP) continue;
                             if (opt_insn_reads(qw, def_r)) break;
                             if (qop == OP_JMP && (int(q) + opt_imm(qw) == 0)) { dead_t = true; break; }
-                            if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_RET || qop == OP_RET_VOID) break;
+                            if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ || qop == OP_RET || qop == OP_RET_VOID) break;
                             if (opt_insn_def(qw) == def_r) { dead_t = true; break; }
                         }
                     }
@@ -463,7 +463,7 @@ static bool opt_pass_post_cfg(
             ulong w = scratch_code[base + pc];
             uint op = opt_op(w);
             if (op == OP_NOP) continue;
-            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                 int old_t = int(pc) + opt_imm(w);
                 uint new_t = (old_t >= 0 && uint(old_t) < live) ? uint(old_to_new[uint(old_t)]) : live2;
                 w = encode_insn(op, opt_a(w), opt_b(w), opt_c(w), int(new_t) - int(out2));
@@ -483,7 +483,7 @@ static bool opt_pass_post_cfg(
         for (uint pc = 0u; pc < live; pc++) {
             ulong w = scratch_code[base + pc];
             uint op = opt_op(w);
-            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                 int t = int(pc) + opt_imm(w);
                 if (t >= 0 && uint(t) < live) opt_set_bit(tgt_bits, uint(t));
             }
@@ -506,7 +506,7 @@ static bool opt_pass_post_cfg(
                 uint qop = opt_op(qw);
                 uint qa = opt_a(qw);
                 if (qop == OP_CALL || qop == OP_EXTERN_CALL || qop == OP_JMP || qop == OP_JZ ||
-                    qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_RET_VOID || qop == OP_TRAP) {
+                    qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ || qop == OP_RET_VOID || qop == OP_TRAP) {
                     break;
                 }
                 if (opt_insn_reads(qw, a)) last_use_a = q;
@@ -537,7 +537,7 @@ static bool opt_pass_post_cfg(
                     uint qc = opt_c(qw);
                     int qimm = opt_imm(qw);
                     switch (qop) {
-                        case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_RET:
+                        case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ: case OP_RET:
                             if (qa == a) qa = b;
                             break;
                         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
@@ -545,7 +545,7 @@ static bool opt_pass_post_cfg(
                         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-                        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+                        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
                             if (qb == a) qb = b;
                             break;
                         case OP_STORE64: case OP_STORE8:
@@ -609,6 +609,9 @@ static bool opt_pass_post_cfg(
             uint inv_hc = opt_c(hw) ^ CMP_FLAG_JNZ;
             int new_rel = int(hdr + 1u) - int(jpc);
             scratch_code[base + jpc] = encode_insn(OP_CMP_JZ, opt_a(hw), opt_b(hw), inv_hc, new_rel);
+        } else if (opt_op(hw) == OP_TBZ && int(hdr) + opt_imm(hw) == int(jpc) + 1) {
+            int new_rel = int(hdr + 1u) - int(jpc);
+            scratch_code[base + jpc] = encode_insn(OP_TBZ, opt_a(hw), opt_b(hw), opt_c(hw) ^ 1u, new_rel);
         }
     }
     out_live = live;

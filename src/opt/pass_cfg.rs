@@ -408,19 +408,7 @@ pub(super) fn step_cfg(
                 for q in (sm.t_pc + 1)..clear_end {
                     scratch_code[base + q] = encode_insn(OP_NOP, 0, 0, 0, 0);
                 }
-                invalidate_reg(
-                    &mut st.const_bits,
-                    &mut st.copy_bits,
-                    &st.copy_src,
-                    &mut st.ub_bits,
-                    &mut st.zero_hi,
-                    &mut st.shift_kind,
-                    &mut st.add_bits,
-                    &mut st.last_mod_pc,
-                    &mut st.mem,
-                    ret_r,
-                    mod_stamp,
-                );
+                st.clear_forward_state();
                 *pc_ref = sm.m_pc;
                 return true;
             }
@@ -650,6 +638,7 @@ pub(super) fn step_cfg(
             scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
         } else if st.mem.has_chk(a, 0, b, eff_imm, u8::from(eff_const))
             || (sym_a != a && st.mem.has_chk(sym_a, sym_off, b, eff_imm, u8::from(eff_const)))
+            || (c == 0 && (st.has_entry_chk(a, b) || st.has_transitive_entry_chk(a, b)))
         {
             scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
         } else {
@@ -662,25 +651,22 @@ pub(super) fn step_cfg(
                     st.mem.record_chk(sym_a, sym_off, b, eff_imm, u8::from(eff_const));
                 }
             }
+            if c == 0
+                && !st.backedge_to_0
+                && pc < st.entry_end_pc
+                && (a as usize) < OPT_TRACK_REGS
+                && (b as usize) < OPT_TRACK_REGS
+                && (st.last_def_pc[a as usize] as usize) <= pc
+                && (st.last_def_pc[b as usize] as usize) <= pc
+            {
+                st.record_entry_chk(a, b);
+            }
         }
         return false;
     }
 
-    if op == OP_CALL || op == OP_EXTERN_CALL {
-        st.const_bits = [0; 2];
-        st.copy_bits = [0; 2];
-        st.ub_bits = [0; 2];
-        st.add_bits = [0; 2];
-        st.zero_hi.fill(0);
-        st.shift_kind.fill(0);
-        st.last_mod_pc.fill(0);
-        st.mem.clear_all();
-        return false;
-    }
-
-    if matches!(op, OP_JMP | OP_RET | OP_RET_VOID | OP_TRAP) {
-        st.ub_bits = [0; 2];
-        st.mem.clear_on_target();
+    if matches!(op, OP_CALL | OP_EXTERN_CALL | OP_JMP | OP_RET | OP_RET_VOID | OP_TRAP) {
+        st.clear_forward_state();
         return false;
     }
 

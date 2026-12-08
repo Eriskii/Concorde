@@ -536,3 +536,115 @@ fn test_jit_m21_cmp_select_int_imm_and_fp_nan() {
         }
     }
 }
+
+#[test]
+fn test_jit_m27_magic_div_mod_and_tbz() {
+    let divisors: [u32; 10] = [3, 5, 7, 9, 10, 13, 100, 10_000, 65_537, 0x7FFF_FFFF];
+    let mut fns: Vec<(String, u32, u32, Vec<u64>)> = Vec::new();
+    for &d in &divisors {
+        // Test both separate dst/src and in-place aliasing (a == b).
+        fns.push((
+            format!("div_{d}"),
+            1,
+            2,
+            vec![encode_insn(OP_UDIV_IMM, 1, 0, 0, d as i32), encode_insn(OP_RET, 1, 0, 0, 0)],
+        ));
+        fns.push((
+            format!("mod_{d}"),
+            1,
+            2,
+            vec![encode_insn(OP_UMOD_IMM, 0, 0, 0, d as i32), encode_insn(OP_RET, 0, 0, 0, 0)],
+        ));
+    }
+    // Spilled reg test for OP_UDIV_IMM / OP_UMOD_IMM (force spill via OP_ALLOCA + r24).
+    let spilled_divmod = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 16),
+        encode_insn(OP_MOV, 24, 0, 0, 0),
+        encode_insn(OP_UDIV_IMM, 25, 24, 0, 10_000),
+        encode_insn(OP_UMOD_IMM, 24, 24, 0, 10_000),
+        encode_insn(OP_ADD, 0, 25, 24, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    fns.push(("spilled_divmod".to_string(), 1, 26, spilled_divmod));
+
+    // Short TBZ/TBNZ across bits 0, 1, 31, 32, 63 (exercises b5=0 and b5=1, c=0 and c=1).
+    let tbz_short = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 0),
+        encode_insn(OP_TBZ, 0, 0, 0, 2), // if bit 0 == 0 -> skip +1
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 1),
+        encode_insn(OP_TBZ, 0, 1, 1, 2), // if bit 1 != 0 -> skip +2
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 2),
+        encode_insn(OP_TBZ, 0, 31, 0, 2), // if bit 31 == 0 -> skip +4
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 4),
+        encode_insn(OP_TBZ, 0, 32, 1, 2), // if bit 32 != 0 -> skip +8
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 8),
+        encode_insn(OP_TBZ, 0, 63, 0, 2), // if bit 63 == 0 -> skip +16
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 16),
+        encode_insn(OP_RET, 1, 0, 0, 0),
+    ];
+    fns.push(("tbz_short".to_string(), 1, 2, tbz_short));
+
+    // Long TBZ fallback (> 640 insns -> !A64_FN_SHORT_TBZ -> 2-insn TBNZ/TBZ +2; B rel26).
+    let mut tbz_long = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 100),
+        encode_insn(OP_TBZ, 0, 35, 0, 650), // jump over 649 NOPs + ADD_IMM if bit 35 == 0
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 7),
+    ];
+    for _ in 0..648 {
+        tbz_long.push(encode_insn(OP_NOP, 0, 0, 0, 0));
+    }
+    tbz_long.push(encode_insn(OP_TBZ, 0, 63, 1, 2)); // jump over ADD_IMM if bit 63 != 0
+    tbz_long.push(encode_insn(OP_ADD_IMM, 1, 1, 0, 13));
+    tbz_long.push(encode_insn(OP_RET, 1, 0, 0, 0));
+    fns.push(("tbz_long".to_string(), 1, 2, tbz_long));
+
+    let fn_refs: Vec<(&str, u32, u32, Vec<u64>)> =
+        fns.iter().map(|(n, p, r, c)| (n.as_str(), *p, *r, c.clone())).collect();
+    let prog = make_program(fn_refs);
+    let metas = build_fn_metas(&prog).unwrap();
+    let short_meta = metas.iter().find(|m| m.code_len == 12).unwrap();
+    let long_meta = metas.iter().find(|m| m.code_len > 640).unwrap();
+    assert_ne!(short_meta.max_regs & A64_FN_SHORT_TBZ, 0, "short fn must set A64_FN_SHORT_TBZ");
+    assert_eq!(long_meta.max_regs & A64_FN_SHORT_TBZ, 0, ">640 insn fn must clear A64_FN_SHORT_TBZ");
+
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).unwrap();
+        assert_eq!(
+            cpu_bin.words, gpu_bin.words,
+            "GPU and CPU ARM64 emission must be 100% bit-identical for M27 opcodes!"
+        );
+    }
+
+    let jit = cpu_bin.into_jit().unwrap();
+    let base_inputs: [i64; 9] =
+        [0, 1, 2, 12345, 999999999, 1 << 31, (1i64 << 40) + 777, (1i64 << 62) + 12345, i64::MAX];
+    for &d in &divisors {
+        let d_name = format!("div_{d}");
+        let m_name = format!("mod_{d}");
+        let d64 = d as i64;
+        for &n in base_inputs.iter().chain(&[d64 - 1, d64, d64 + 1, 2 * d64 - 1]) {
+            assert_eq!(jit.call(&d_name, &[n]).unwrap(), vm::execute(&prog, &d_name, &[n]).unwrap(), "{d_name}({n})");
+            assert_eq!(jit.call(&m_name, &[n]).unwrap(), vm::execute(&prog, &m_name, &[n]).unwrap(), "{m_name}({n})");
+        }
+    }
+    for &n in &base_inputs {
+        assert_eq!(jit.call("spilled_divmod", &[n]).unwrap(), vm::execute(&prog, "spilled_divmod", &[n]).unwrap());
+    }
+    for &mask in &[
+        0i64,
+        1,
+        2,
+        3,
+        1i64 << 31,
+        1i64 << 32,
+        1i64 << 35,
+        i64::MIN,
+        -1i64,
+        (1i64 << 35) | (1i64 << 63) | 1,
+        (1i64 << 31) | (1i64 << 32) | 2,
+    ] {
+        assert_eq!(jit.call("tbz_short", &[mask]).unwrap(), vm::execute(&prog, "tbz_short", &[mask]).unwrap());
+        assert_eq!(jit.call("tbz_long", &[mask]).unwrap(), vm::execute(&prog, "tbz_long", &[mask]).unwrap());
+    }
+}

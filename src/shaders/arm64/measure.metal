@@ -109,6 +109,23 @@ kernel void arm64_measure_insns(
         case OP_UMOD:
             count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 2u + a64_count_store_vr(fn, a);
             break;
+        case OP_UDIV_IMM: {
+            ulong m = 0UL;
+            uint sh = 0u;
+            a64_magic_div63(as_type<uint>(imm), m, sh);
+            count += a64_count_load_vr(fn, b) + a64_count_load_u64(m) + 1u + ((sh != 0u) ? 1u : 0u) + a64_count_store_vr(fn, a);
+            break;
+        }
+        case OP_UMOD_IMM: {
+            uint d = as_type<uint>(imm);
+            if (d < 3u) d = 3u;
+            ulong m = 0UL;
+            uint sh = 0u;
+            a64_magic_div63(d, m, sh);
+            count += a64_count_load_vr(fn, b) + a64_count_load_u64(m) + 1u + ((sh != 0u) ? 1u : 0u)
+                   + a64_count_load_u32(d) + 1u + a64_count_store_vr(fn, a);
+            break;
+        }
         case OP_NEG:
         case OP_BIT_NOT:
         case OP_SHL_IMM:
@@ -191,6 +208,11 @@ kernel void arm64_measure_insns(
         case OP_JNZ:
             count += a64_count_load_vr(fn, a) + (short_br ? 1u : 2u);
             break;
+        case OP_TBZ: {
+            bool short_tbz = (fn.max_regs & A64_FN_SHORT_TBZ) != 0u;
+            count += a64_count_load_vr(fn, a) + (short_tbz ? 1u : 2u);
+            break;
+        }
         case OP_CMP_JZ: {
             if ((c & CMP_FLAG_FLOAT) != 0u) {
                 count += a64_count_load_fp(fn, a) + a64_count_load_fp(fn, b) + 1u + (short_br ? 1u : 2u);

@@ -3,7 +3,7 @@
 use super::enc::*;
 use super::{
     A64_FN_CALLEE_HW_SHIFT, A64_FN_LEAF_20, A64_FN_LEAF_FAST, A64_FN_NO_ALLOCA, A64_FN_SCRATCH_X0, A64_FN_SCRATCH4,
-    A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta, RT_NUM_BUILTINS,
+    A64_FN_SHORT_TBZ, A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta, RT_NUM_BUILTINS,
 };
 use crate::bytecode::*;
 
@@ -19,6 +19,54 @@ pub(super) fn emit_load_u32(out: &mut [u32], mut pos: usize, rd: u32, u: u32) ->
     pos += 1;
     if hi16 != 0 {
         out[pos] = movk(rd, hi16, 1);
+        pos += 1;
+    }
+    pos
+}
+
+/// Pure-64-bit exact unsigned magic reciprocal `(m, sh)` for `3 <= d <= 0x7FFF_FFFF`
+/// and all dividends `0 <= n < 2^63`: `floor(n / d) == umulh(n, m) >> sh`.
+#[inline]
+pub(super) fn magic_div63(d_raw: u32) -> (u64, u32) {
+    let d = d_raw.max(3);
+    let l = 32u32 - (d - 1).leading_zeros();
+    let sh = l - 1;
+    let hi = 1u64 << sh;
+    let d64 = d as u64;
+    let t1 = hi << 32;
+    let q_hi = t1 / d64;
+    let rem1 = t1 % d64;
+    let t2 = rem1 << 32;
+    let q_lo = t2 / d64;
+    let rem2 = t2 % d64;
+    let m = ((q_hi << 32) | q_lo) + u64::from(rem2 != 0);
+    (m, sh)
+}
+
+#[inline]
+pub(super) fn count_load_u64(u: u64) -> u32 {
+    let mut cnt = 0u32;
+    for hw in 0..4u32 {
+        if ((u >> (hw * 16)) & 0xFFFF) != 0 {
+            cnt += 1;
+        }
+    }
+    cnt.max(1)
+}
+
+#[inline]
+pub(super) fn emit_load_u64(out: &mut [u32], mut pos: usize, rd: u32, u: u64) -> usize {
+    let mut first = true;
+    for hw in 0..4u32 {
+        let chunk = ((u >> (hw * 16)) & 0xFFFF) as u32;
+        if chunk != 0 {
+            out[pos] = if first { movz(rd, chunk, hw) } else { movk(rd, chunk, hw) };
+            pos += 1;
+            first = false;
+        }
+    }
+    if first {
+        out[pos] = movz(rd, 0, 0);
         pos += 1;
     }
     pos
@@ -683,6 +731,21 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
             cmp_w + sel_w
         }
         OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
+        OP_UDIV_IMM => {
+            let (m, sh) = magic_div63(imm as u32);
+            count_load_vr(f, b) + count_load_u64(m) + 1 + u32::from(sh != 0) + count_store_vr(f, a)
+        }
+        OP_UMOD_IMM => {
+            let d = (imm as u32).max(3);
+            let (m, sh) = magic_div63(d);
+            count_load_vr(f, b)
+                + count_load_u64(m)
+                + 1
+                + u32::from(sh != 0)
+                + count_load_u32(d)
+                + 1
+                + count_store_vr(f, a)
+        }
         OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_BSWAP => {
             count_load_vr(f, b) + 1 + count_store_vr(f, a)
         }
@@ -712,6 +775,10 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
         }
         OP_JMP => 1,
         OP_JZ | OP_JNZ => count_load_vr(f, a) + if short_br { 1 } else { 2 },
+        OP_TBZ => {
+            let short_tbz = (f.max_regs & A64_FN_SHORT_TBZ) != 0;
+            count_load_vr(f, a) + if short_tbz { 1 } else { 2 }
+        }
         OP_CMP_JZ => {
             if (c_u8 & CMP_FLAG_FLOAT) != 0 {
                 count_load_fp(f, a) + count_load_fp(f, b) + 1 + if short_br { 1 } else { 2 }

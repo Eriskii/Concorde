@@ -3,8 +3,8 @@
 use super::cpu_frame::*;
 use super::enc::*;
 use super::{
-    A64_FN_LEAF_FAST, A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta, RT_NUM_BUILTINS, RT_STUB_WORDS, rodata_word,
-    rt_table_word,
+    A64_FN_LEAF_FAST, A64_FN_SHORT_TBZ, A64_FN_SHRINK_WRAP, A64_SHORT_FN_MAX, Arm64FnMeta, RT_NUM_BUILTINS,
+    RT_STUB_WORDS, rodata_word, rt_table_word,
 };
 use crate::bytecode::*;
 
@@ -216,6 +216,36 @@ pub(super) fn emit_insn(
             pos += 1;
             emit_store_vr(out, &mut pos, f, a, ra);
         }
+        OP_UDIV_IMM => {
+            let (m, sh) = magic_div63(imm as u32);
+            let rb = emit_load_vr(out, &mut pos, f, b, 9);
+            let ra = dst_vr(f, a, 9);
+            pos = emit_load_u64(out, pos, 10, m);
+            out[pos] = umulh(ra, rb, 10);
+            pos += 1;
+            if sh != 0 {
+                out[pos] = lsr_imm(ra, ra, sh);
+                pos += 1;
+            }
+            emit_store_vr(out, &mut pos, f, a, ra);
+        }
+        OP_UMOD_IMM => {
+            let d = (imm as u32).max(3);
+            let (m, sh) = magic_div63(d);
+            let rb = emit_load_vr(out, &mut pos, f, b, 9);
+            let ra = dst_vr(f, a, 9);
+            pos = emit_load_u64(out, pos, 10, m);
+            out[pos] = umulh(11, rb, 10);
+            pos += 1;
+            if sh != 0 {
+                out[pos] = lsr_imm(11, 11, sh);
+                pos += 1;
+            }
+            pos = emit_load_u32(out, pos, 10, d);
+            out[pos] = msub(ra, 11, 10, rb);
+            pos += 1;
+            emit_store_vr(out, &mut pos, f, a, ra);
+        }
         OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
             let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
             let dc = emit_load_fp(out, &mut pos, f, c, 1, 10);
@@ -379,6 +409,31 @@ pub(super) fn emit_insn(
                 pos += 1;
             } else {
                 out[pos] = if op == OP_JZ { cbnz(ra, 2) } else { cbz(ra, 2) };
+                pos += 1;
+                let rel = (target_word as i32) - (pos as i32);
+                out[pos] = self::b(rel);
+                pos += 1;
+            }
+        }
+        OP_TBZ => {
+            let ra = emit_load_vr(out, &mut pos, f, a, 9);
+            let bit = b & 63;
+            let short_tbz = (f.max_regs & A64_FN_SHORT_TBZ) != 0;
+            let target_mir_s = (gid_u32 as i32).wrapping_add(imm);
+            let mut target_word = pos as u32;
+            if target_mir_s >= 0 && (target_mir_s as u32) < total_insns {
+                let target_mir = target_mir_s as u32;
+                target_word = offsets[target_mir as usize];
+                if target_mir == fn_pc {
+                    target_word += fn_prolog_len;
+                }
+            }
+            if short_tbz {
+                let rel = (target_word as i32) - (pos as i32);
+                out[pos] = if c != 0 { tbnz(ra, bit, rel) } else { tbz(ra, bit, rel) };
+                pos += 1;
+            } else {
+                out[pos] = if c != 0 { tbz(ra, bit, 2) } else { tbnz(ra, bit, 2) };
                 pos += 1;
                 let rel = (target_word as i32) - (pos as i32);
                 out[pos] = self::b(rel);

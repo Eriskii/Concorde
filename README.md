@@ -30,12 +30,13 @@ Workload: recursive `fib(35)` + `500× Sieve(4096)` + `200× Quicksort(256)` + `
 | M8 (GPU Inline + TRE + ROR/IDX8 + Leaf20 + Scratch4) | 478 | 916 words (3.6 KB) | 20.06 ms | 2.74× faster | 1.18× of -O2 | 13.19 ms | 2.06 ms | 1.26 ms | 1.54 ms |
 | M10 (Load/Store Fwd + Dyn BCE + FCMP_JZ + GPR FNEG/FABS + CBZ) | 468 | 881 words (3.4 KB) | 18.47 ms | 2.83× faster | 1.14× of -O2 | 12.34 ms | 1.97 ms | 1.16 ms | 1.42 ms |
 | M13 (Multi-Ret Inline + Hoist Alloca + If-Conv + Sym CSE + Freq RegAlloc + Scratch-X0 + FP `d`-Regs) | 409 | 755 words (2.9 KB) | 17.52 ms | 3.09× faster | 1.04× of -O2 | 13.15 ms | 1.44 ms | 1.17 ms | 0.48 ms |
-| **M16 (IEEE-754 `FMADD` + Auto `MADD`/`MSUB` + 15-GPR `LEAF_FAST` + 23-GPR `LEAF_23` + 7-Scratch `SCRATCH7` + Non-Leaf FP `d`-Regs)** | **409** | **699 words (2.7 KB)** | **16.30 ms** | **3.26× faster** | **1.01× of -O2** | **12.43 ms** | **1.33 ms** | **0.99 ms** | **0.45 ms** |
-| `rustc -O0` (LLVM) | — | — | 53.11 ms | 1.00× | — | — | — | — | — |
-| `rustc -O2` (LLVM) | — | — | 16.08 ms | — | 1.00× | — | — | — | — |
+| M16 (IEEE-754 `FMADD` + Auto `MADD`/`MSUB` + 15-GPR `LEAF_FAST` + 23-GPR `LEAF_23` + 7-Scratch `SCRATCH7` + Non-Leaf FP `d`-Regs) | 409 | 699 words (2.7 KB) | 16.30 ms | 3.26× faster | 1.01× of -O2 | 12.43 ms | 1.33 ms | 0.99 ms | 0.45 ms |
+| **M27 (Opt v6: Magic `UMULH` Div/Mod, `TBZ`/`TBNZ`, Dominator CSE, Entry/Transitive/Loop BCE, Const-Idx Folding, Slice-Header Promo & Backedge Inversion)** | **379** | **681 words (2.7 KB)** | **16.21 ms** | **3.28× faster** | **0.97× of -O2** | **12.34 ms** | **1.32 ms** | **0.97 ms** | **0.45 ms** |
+| `rustc -O0` (LLVM) | — | — | 53.18 ms | 1.00× | — | — | — | — | — |
+| `rustc -O2` (LLVM) | — | — | 16.66 ms | — | 1.00× | — | — | — | — |
 
-Floating-point showcase (`examples/raytracer_mandelbrot.rs` — 3D sphere raytracer + Mandelbrot + Newton-Raphson, **15 promoted hardware `d`-registers**, 2,349 ARM64 words / 9.2 KB):
-- **Eris Standalone Mach-O:** **1.11 ms** (**1.33× faster** than `rustc -O0` 1.47 ms, **0.80× / 24% faster than `rustc -O2`** 1.38 ms!).
+Floating-point showcase (`examples/raytracer_mandelbrot.rs` — 3D sphere raytracer + Mandelbrot + Newton-Raphson, **15 promoted hardware `d`-registers**, 2,685 MIR insns / 5,988 ARM64 words):
+- **Eris Standalone Mach-O:** **1.29 ms** (**1.03× faster** than `rustc -O0` 1.33 ms, **0.96× / faster than `rustc -O2`** 1.34 ms!).
 
 ## Modular Multi-Stage GPU Architecture
 
@@ -80,19 +81,23 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
      closures, `&`/`&mut` references with auto-deref (including `core::ops` `&Primitive` binary auto-deref),
      `for` over ranges (`a..b`/`a..=b`), collections, and iterator adapters (`.iter()`, `.iter_mut()`, `.bytes()`, `.chars()`, `.rev()`, `.lines()`, `.split_whitespace()`, `.split(pat)`, `.windows(k)`, `.chunks(k)`, `.chunks_mut(k)`, `.enumerate()`), `as` casts, 1-insn fused `OP_BOUNDS_CHK`,
      and Union-Find typing.
-7. **GPU-Parallel MIR Optimizer v4 ([src/shaders/opt.metal](src/shaders/opt.metal), [src/opt.rs](src/opt.rs))**:
+7. **GPU-Parallel MIR Optimizer v6 ([src/shaders/opt/](src/shaders/opt/), [src/opt/](src/opt/))**:
    - 5-pass parallel optimizer (`opt_measure_inline` → `encode_scan_u32` → `opt_expand_inline` → `opt_optimize_functions` → `encode_scan_u32` → `opt_pack_and_patch_calls`):
-     multi-return leaf function inlining (`<= 32` insns) with read-only parameter substitution, intra-block copy & constant propagation/folding,
+     multi-return leaf function inlining (`<= 32` insns) with read-only parameter substitution, dominator-safe forward copy/constant propagation & redundant `OP_LOAD_IMM` elimination across `CMP_JZ` fallthroughs,
+     fat-pointer slice-header promotion (`&[T]`/`&mut [T]` `[ptr+0]/[ptr+8]` hoisted once per function), constant-index `LOAD_IDX64`/`STORE_IDX64`/`LOAD_IDX8`/`STORE_IDX8` → `LOAD64`/`STORE64`/`LOAD8`/`STORE8` folding,
      redundant `OP_LOAD64`/`OP_LOAD8` & store-to-load forwarding, symbolic `OP_LOAD_IDX64`/`OP_LOAD_IDX8`/`OP_BOUNDS_CHK` CSE across `ADD_IMM` offsets,
-     chained `OP_ADD_IMM` collapsing & offset folding into loads/stores, power-of-2 strength reduction (`SHL_IMM`/`LSHR_IMM`/`AND_MASK`),
-     `zero_hi` bit-width tracking (redundant mask elimination), 32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass),
-     `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion, automatic integer `OP_MUL` + `OP_ADD`/`OP_SUB` → `OP_MADD`/`OP_MSUB` fusion, dominating constant (`#0..255`, `<256 -> <=255`, `CMP_FLAG_IMM_SH12` `b<<12`) & dynamic-register (`idx <u len`) BCE,
+     chained `OP_ADD_IMM` collapsing & offset folding into loads/stores, power-of-2 & non-negative signed strength reduction (`SHL_IMM`/`LSHR_IMM`/`AND_MASK`) + 63-bit magic-multiplier unsigned/non-neg constant division & modulo (`OP_UDIV_IMM`/`OP_UMOD_IMM`),
+     `zero_hi` bit-width tracking (redundant mask elimination), 32/64-bit `OP_ROR_IMM` fusion (with `AND_MASK 32` bypass), bit-test branch fusion (`AND_MASK`/`BIT_AND` + branch → `OP_TBZ`/`TBNZ`),
+     `OP_LOAD_IDX8`/`OP_STORE_IDX8` (`WZR` zero-store) fusion, automatic integer `OP_MUL` + `OP_ADD`/`OP_SUB` → `OP_MADD`/`OP_MSUB` fusion,
+     dominating constant (`#0..255`, `<256 -> <=255`, `CMP_FLAG_IMM_SH12` `b<<12`), dynamic-register (`idx <u len`), entry-block global + transitive (`j <u hi <u len`), and guarded do-while loop-header BCE,
+     loop-backedge inversion (eliminating unconditional backedge `OP_JMP` on integer & NaN-exact float loops),
      integer & IEEE-754 float `OP_CMP_JZ` fusion (NaN-exact), branchless if-conversion (`JZ`/`JNZ` 2-arm diamond, 1-arm guarded-MOV, & tail-return `if/else` → `OP_SELECT`, auto-fused with integer/float comparisons into 2-insn `OP_CMP_SELECT`, plus `CMP_JZ; ADD_IMM ±1` → `BOOL_NORM`/`NOT` + `ADD`/`SUB`),
      loop-invariant `OP_ALLOCA` hoisting to function entry when overwritten by `[val; N]` (`STORE_IDX64`/`STORE_IDX8`), direct & associative-accumulator tail-recursion elimination,
      single-arg `OP_CALL` dst/arg coalescing, CFG-worklist DCE, and cross-call liveness + loop-frequency guided register compaction.
-8. **Native Apple Silicon ARM64 GPU Backend + `MAP_JIT` ([src/shaders/arm64.metal](src/shaders/arm64.metal), [src/arm64.rs](src/arm64.rs))**:
+8. **Native Apple Silicon ARM64 GPU Backend v6 + `MAP_JIT` ([src/shaders/arm64/](src/shaders/arm64/), [src/arm64/](src/arm64/))**:
    - 3-pass 100% GPU-parallel AArch64 emitter (`arm64_measure_insns` → `encode_scan_u32` → `arm64_emit_code`)
-     covering all 87 MIR opcodes (hardware FP `d2..d7, d16..d29` register promotion for pure-FP leaf AND non-leaf `SCRATCH7` values with direct `LDR/STR d`, `FMOV d, d`, single-rounding `FMADD`, 1-insn `FRINTM`/`FRINTP`/`FRINTA`/`FRINTZ` rounding, and 2-insn fused `FCMP+FCSEL`,
+     covering all 90 MIR opcodes (magic `UMULH`+`LSR`+`MSUB` constant div/mod eliminating hardware `UDIV`/`SDIV`, 1-insn `TBZ`/`TBNZ` bit-test branches with automatic ±32 KB short-function guard & 2-insn fallback,
+     hardware FP `d2..d7, d16..d29` register promotion for pure-FP leaf AND non-leaf `SCRATCH7` values with direct `LDR/STR d`, `FMOV d, d`, single-rounding `FMADD`, 1-insn `FRINTM`/`FRINTP`/`FRINTA`/`FRINTZ` rounding, and 2-insn fused `FCMP+FCSEL`,
      2-insn fused `CMP+CSEL`, 1-insn integer `MADD`/`MSUB`, 1-insn hardware bit intrinsics `CLZ`/`RBIT+CLZ`/`REV` + SIMD `CNT+ADDV+UMOV` popcount, 1-cycle GPR `EOR`/`AND` `FNEG`/`FABS` + NaN-exact `FCMP`+`B.cond`, `CMP #b, LSL #12`, unsigned `UDIV`/`LSRV`,
      1-insn `CBZ`/`CBNZ` zero-compare branches, unrolled branchless 16B/32B `OP_ALLOCA`,
      1-insn immediate shifts/masks/`EXTR` 32&64-bit `ROR`, register-indexed `LDRB`/`STRB` with `WZR` zero-stores),
@@ -103,23 +108,23 @@ bit-for-bit CPU reference mirror and verbatim shader parity tests:
    - Emits standalone, ad-hoc FIPS 180-4 SHA-256 signed (`LC_CODE_SIGNATURE`, verified by `/usr/bin/codesign`)
      macOS ARM64 Mach-O executables with a pure-AArch64 `SVC #0x80` Darwin runtime (9 builtins incl. signed &
      unsigned 64-bit decimal formatting, zero `ld`, zero `clang`, zero `libc` link).
-10. **Register VM & Disassembler ([src/vm.rs](src/vm.rs))**:
+10. **Register VM & Disassembler ([src/vm/](src/vm/))**:
     - 64-bit sliding-window register VM with linear stack & heap memory for differential verification against native ARM64.
 
-## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet.rs`)
+## Real-Rust Differential Gauntlet (`tests/real_rust_gauntlet/`)
 
-26 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
+29 real-world standard Rust programs in `examples/` (`hello_m3`, `quicksort`, `sieve`, `sha256`, `brainfuck`,
 `multi_crate`, `expr_eval`, `generics_collections`, `json_scanner`, `crc32_base64`, `raytracer_mandelbrot`,
-`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`, `matrix_fma_linalg`, `config_geometry_engine`, `text_analytics_csel`, `bfs_priority_format_parse`, `sort_search_utf8_split_bits`, `rev_iter_strings_cmp_select`, `functional_iter_pipelines`, `float_fmt_combinators_generics`) verified **bit-for-bit**:
+`prng_siphash`, `state_machine_and_iters`, `patterns_tables_strings`, `mini_lisp_eval`, `dijkstra_and_lz77`, `http_regex_parser`, `hashmap_wordcount`, `matrix_fma_linalg`, `config_geometry_engine`, `text_analytics_csel`, `bfs_priority_format_parse`, `sort_search_utf8_split_bits`, `rev_iter_strings_cmp_select`, `functional_iter_pipelines`, `float_fmt_combinators_generics`, `zip_chain_and_opt_v5`, `btree_flatmap_strings`, `aggregate_vec_and_slices`) verified **bit-for-bit**:
 `official rustc` == `Unopt VM` == `Opt VM` == `Native ARM64 MAP_JIT` == `Standalone Zero-Linker Mach-O`,
-plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, and `arm64.metal`.
+plus verbatim `clang++` parity assertions on `frontend.metal`, `opt.metal`, `arm64.metal`, and `borrowck.metal`.
 
 ## Usage
 
 ```sh
 cargo build --release
 
-# Run full test suite + 20-program real-Rust differential gauntlet (100% offline)
+# Run full test suite + 29-program real-Rust differential gauntlet (100% offline)
 cargo test --offline
 
 # Run native ARM64 compute benchmark vs rustc -O0 and rustc -O2

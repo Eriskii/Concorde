@@ -8,11 +8,11 @@ pub(super) fn insn_reads(word: u64, r: u8) -> bool {
     let (op, a, b, c, imm) = decode_insn(word);
     match op {
         OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => false,
-        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => a == r,
+        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => a == r,
         OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
         | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
         | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ
-        | OP_CTZ | OP_BSWAP | OP_POPCNT => b == r,
+        | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => b == r,
         OP_STORE64 | OP_STORE8 => a == r || b == r,
         OP_BOUNDS_CHK => a == r || (c == 0 && b == r),
         OP_CMP_JZ => a == r || ((c & CMP_FLAG_IMM8) == 0 && b == r),
@@ -35,7 +35,7 @@ pub(super) fn replace_reg_reads(word: u64, old_r: u8, new_r: u8) -> u64 {
     match op {
         OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP | OP_CALL
         | OP_EXTERN_CALL => return word,
-        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => {
+        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => {
             if a == old_r {
                 a = new_r;
             }
@@ -43,7 +43,7 @@ pub(super) fn replace_reg_reads(word: u64, old_r: u8, new_r: u8) -> u64 {
         OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
         | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
         | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ
-        | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+        | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
             if b == old_r {
                 b = new_r;
             }
@@ -147,7 +147,8 @@ pub(super) fn insn_def(word: u64) -> Option<u8> {
         | OP_FMUL | OP_FDIV | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_FEQ
         | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64
         | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ
-        | OP_BSWAP | OP_POPCNT | OP_LOAD_IDX8 | OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT | OP_CMP_SELECT => Some(a),
+        | OP_BSWAP | OP_POPCNT | OP_LOAD_IDX8 | OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT | OP_CMP_SELECT
+        | OP_UDIV_IMM | OP_UMOD_IMM => Some(a),
         _ => None,
     }
 }
@@ -219,6 +220,8 @@ pub(super) fn is_pure_def(op: u8) -> bool {
             | OP_FMADD
             | OP_SELECT
             | OP_CMP_SELECT
+            | OP_UDIV_IMM
+            | OP_UMOD_IMM
     )
 }
 
@@ -285,7 +288,7 @@ pub(super) fn is_dead_from(
                 }
                 return false;
             }
-            if matches!(op, OP_JZ | OP_JNZ | OP_CMP_JZ) {
+            if matches!(op, OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                 let imm = (w >> 32) as u32 as i32;
                 let t = (q as i32) + imm;
                 if t >= 0 && (t as usize) < n && q + 1 < n {
@@ -428,17 +431,6 @@ impl OptMemState {
             chk_len_imm: [0; OPT_CHK_SLOTS],
             chk_is_const: [0; OPT_CHK_SLOTS],
         }
-    }
-
-    #[inline]
-    pub(super) fn clear_on_target(&mut self) {
-        self.ld_valid = 0;
-        self.chk_valid = 0;
-    }
-
-    #[inline]
-    pub(super) fn clear_on_leader(&mut self) {
-        self.add_imm_bits = [0; 2];
     }
 
     #[inline]
@@ -622,11 +614,11 @@ pub(super) fn count_uses(code: &[u64], base: usize, n: usize, leader_bits: &[u32
                     inc(a);
                 }
             }
-            OP_JZ | OP_JNZ | OP_RET => inc(a),
+            OP_JZ | OP_JNZ | OP_TBZ | OP_RET => inc(a),
             OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
             | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
             | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
-            | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => inc(b),
+            | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => inc(b),
             OP_STORE64 | OP_STORE8 => {
                 inc(a);
                 inc(b);
@@ -685,227 +677,4 @@ pub(super) fn count_uses(code: &[u64], base: usize, n: usize, leader_bits: &[u32
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct SelectMatch {
-    pub(super) dst: u8,
-    pub(super) true_v: u8,
-    pub(super) false_v: u8,
-    pub(super) t_pc: usize,
-    pub(super) jmp_pc: usize, // usize::MAX for 1-arm guarded MOV
-    pub(super) fv_pc: usize,  // usize::MAX for 1-arm guarded MOV
-    pub(super) m_pc: usize,
-}
-
-#[inline]
-pub(super) fn match_select_diamond(
-    code: &[u64],
-    base: usize,
-    n: usize,
-    target_bits: &[u32; 64],
-    jpc: usize,
-) -> Option<SelectMatch> {
-    let (jop, _ja, _, _, jimm) = decode_insn(code[base + jpc]);
-    if jop != OP_JZ && jop != OP_JNZ {
-        return None;
-    }
-    let tgt = (jpc as i32) + jimm;
-    if tgt <= (jpc as i32) || (tgt as usize) > n {
-        return None;
-    }
-    let tgt_u = tgt as usize;
-    let mut t_pc = jpc + 1;
-    while t_pc < tgt_u && ((code[base + t_pc] & 0xFF) as u8) == OP_NOP && !is_bit(target_bits, t_pc) {
-        t_pc += 1;
-    }
-    if t_pc >= tgt_u || is_bit(target_bits, t_pc) {
-        return None;
-    }
-    let (top, ta, tb, _, _) = decode_insn(code[base + t_pc]);
-    if top == OP_RET {
-        // Tail-return select diamond: `JZ/JNZ cond -> tgt_u; RET ta; [dead JMP]; tgt_u: RET fa`
-        for q in (t_pc + 1)..tgt_u {
-            let qop = (code[base + q] & 0xFF) as u8;
-            if (qop != OP_NOP && qop != OP_JMP) || is_bit(target_bits, q) {
-                return None;
-            }
-        }
-        if tgt_u >= n {
-            return None;
-        }
-        let mut fv_pc = tgt_u;
-        while fv_pc < n
-            && ((code[base + fv_pc] & 0xFF) as u8) == OP_NOP
-            && (fv_pc == tgt_u || !is_bit(target_bits, fv_pc))
-        {
-            fv_pc += 1;
-        }
-        if fv_pc >= n || (fv_pc != tgt_u && is_bit(target_bits, fv_pc)) {
-            return None;
-        }
-        let (fop, fa, _, _, _) = decode_insn(code[base + fv_pc]);
-        if fop != OP_RET {
-            return None;
-        }
-        let mut sole_pred = true;
-        for q in 0..n {
-            if q == jpc {
-                continue;
-            }
-            let (qop, _, _, _, qimm) = decode_insn(code[base + q]);
-            if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) && (q as i32) + qimm == tgt {
-                sole_pred = false;
-                break;
-            }
-        }
-        let (true_v, false_v) = if jop == OP_JZ { (ta, fa) } else { (fa, ta) };
-        return Some(SelectMatch {
-            dst: true_v,
-            true_v,
-            false_v,
-            t_pc,
-            jmp_pc: usize::MAX - 1, // sentinel: tail-return select
-            fv_pc: if sole_pred { fv_pc } else { usize::MAX },
-            m_pc: if sole_pred { fv_pc + 1 } else { tgt_u },
-        });
-    }
-    if top != OP_MOV {
-        return None;
-    }
-    let mut p2 = t_pc + 1;
-    while p2 < tgt_u && ((code[base + p2] & 0xFF) as u8) == OP_NOP && !is_bit(target_bits, p2) {
-        p2 += 1;
-    }
-    if p2 == tgt_u {
-        // 1-arm guarded MOV: `JZ/JNZ cond -> tgt_u; MOV dst, v_t`
-        let (true_v, false_v) = if jop == OP_JZ { (tb, ta) } else { (ta, tb) };
-        return Some(SelectMatch {
-            dst: ta,
-            true_v,
-            false_v,
-            t_pc,
-            jmp_pc: usize::MAX,
-            fv_pc: usize::MAX,
-            m_pc: tgt_u,
-        });
-    }
-    if is_bit(target_bits, p2) || tgt_u >= n {
-        return None;
-    }
-    let (j2op, _, _, _, j2imm) = decode_insn(code[base + p2]);
-    if j2op != OP_JMP {
-        return None;
-    }
-    let m_i = (p2 as i32) + j2imm;
-    if m_i <= tgt || (m_i as usize) > n {
-        return None;
-    }
-    let m_u = m_i as usize;
-    for q in (p2 + 1)..tgt_u {
-        if ((code[base + q] & 0xFF) as u8) != OP_NOP || is_bit(target_bits, q) {
-            return None;
-        }
-    }
-    // Ensure no other branch in the function jumps directly into the `else` arm `tgt_u`.
-    for q in 0..n {
-        if q == jpc {
-            continue;
-        }
-        let (qop, _, _, _, qimm) = decode_insn(code[base + q]);
-        if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) && (q as i32) + qimm == tgt {
-            return None;
-        }
-    }
-    let mut fv_pc = tgt_u;
-    while fv_pc < m_u
-        && ((code[base + fv_pc] & 0xFF) as u8) == OP_NOP
-        && (fv_pc == tgt_u || !is_bit(target_bits, fv_pc))
-    {
-        fv_pc += 1;
-    }
-    if fv_pc >= m_u || (fv_pc != tgt_u && is_bit(target_bits, fv_pc)) {
-        return None;
-    }
-    let (fop, fa, fb, _, _) = decode_insn(code[base + fv_pc]);
-    if fop != OP_MOV || fa != ta {
-        return None;
-    }
-    for q in (fv_pc + 1)..m_u {
-        if ((code[base + q] & 0xFF) as u8) != OP_NOP || is_bit(target_bits, q) {
-            return None;
-        }
-    }
-    let (true_v, false_v) = if jop == OP_JZ { (tb, fb) } else { (fb, tb) };
-    Some(SelectMatch { dst: ta, true_v, false_v, t_pc, jmp_pc: p2, fv_pc, m_pc: m_u })
-}
-
-pub(super) struct OptIterState {
-    pub leader_bits: [u32; 64],
-    pub target_bits: [u32; 64],
-    pub single_const_bits: [u32; 2],
-    pub single_const_val: [u64; OPT_TRACK_REGS],
-    pub const_bits: [u32; 2],
-    pub const_val: [i64; OPT_TRACK_REGS],
-    pub copy_bits: [u32; 2],
-    pub copy_src: [u8; OPT_TRACK_REGS],
-    pub ub_bits: [u32; 2],
-    pub ub_excl: [u64; OPT_TRACK_REGS],
-    pub zero_hi: [u8; OPT_TRACK_REGS],
-    pub shift_kind: [u8; OPT_TRACK_REGS],
-    pub shift_src: [u8; OPT_TRACK_REGS],
-    pub shift_amt: [u8; OPT_TRACK_REGS],
-    pub shift_src_mod: [u16; OPT_TRACK_REGS],
-    pub add_bits: [u32; 2],
-    pub add_lhs: [u8; OPT_TRACK_REGS],
-    pub add_rhs: [u8; OPT_TRACK_REGS],
-    pub add_lhs_mod: [u16; OPT_TRACK_REGS],
-    pub add_rhs_mod: [u16; OPT_TRACK_REGS],
-    pub last_mod_pc: [u16; OPT_TRACK_REGS],
-    pub use_cnt: [u16; 256],
-    pub mem: OptMemState,
-    pub last_mul_pc: u32,
-    pub last_mul_dst: u8,
-    pub last_mul_b: u8,
-    pub last_mul_c: u8,
-    pub prev_mul_pc: u32,
-    pub prev_mul_dst: u8,
-    pub prev_mul_b: u8,
-    pub prev_mul_c: u8,
-}
-
-impl OptIterState {
-    pub(super) fn new() -> Self {
-        Self {
-            leader_bits: [0; 64],
-            target_bits: [0; 64],
-            single_const_bits: [0; 2],
-            single_const_val: [0; OPT_TRACK_REGS],
-            const_bits: [0; 2],
-            const_val: [0; OPT_TRACK_REGS],
-            copy_bits: [0; 2],
-            copy_src: [0; OPT_TRACK_REGS],
-            ub_bits: [0; 2],
-            ub_excl: [0; OPT_TRACK_REGS],
-            zero_hi: [0; OPT_TRACK_REGS],
-            shift_kind: [0; OPT_TRACK_REGS],
-            shift_src: [0; OPT_TRACK_REGS],
-            shift_amt: [0; OPT_TRACK_REGS],
-            shift_src_mod: [0; OPT_TRACK_REGS],
-            add_bits: [0; 2],
-            add_lhs: [0; OPT_TRACK_REGS],
-            add_rhs: [0; OPT_TRACK_REGS],
-            add_lhs_mod: [0; OPT_TRACK_REGS],
-            add_rhs_mod: [0; OPT_TRACK_REGS],
-            last_mod_pc: [0; OPT_TRACK_REGS],
-            use_cnt: [0; 256],
-            mem: OptMemState::new(),
-            last_mul_pc: u32::MAX,
-            last_mul_dst: 0,
-            last_mul_b: 0,
-            last_mul_c: 0,
-            prev_mul_pc: u32::MAX,
-            prev_mul_dst: 0,
-            prev_mul_b: 0,
-            prev_mul_c: 0,
-        }
-    }
-}
+pub(super) use super::state::{OptIterState, match_select_diamond};

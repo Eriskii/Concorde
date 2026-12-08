@@ -35,6 +35,7 @@ constant uint A64_FN_LEAF_20         = 0x10000000u; // !has_call && param_count 
 constant uint A64_FN_SCRATCH4        = 0x08000000u; // has_call && param_count <= 8: r0..C-1->x20.., rC..C+6->x12..17,x8 (or x0,x12..17)
 constant uint A64_FN_CALLEE_HW_SHIFT = 23u;         // 4-bit C (0..8) for A64_FN_SCRATCH4
 constant uint A64_FN_SCRATCH_X0      = 0x00400000u; // SCRATCH4 with max_call_argc <= 1: rC->x0, r(C+1..C+6)->x12..17
+constant uint A64_FN_SHORT_TBZ       = 0x00200000u; // code_len <= 640 && max_call_argc <= 8 && param_count <= 8: +/-32KB TBZ guaranteed in range
 constant uint A64_SHORT_FN_MAX       = 16384u;      // max MIR insns where +/-1MB B.cond/CBZ is guaranteed in range
 
 // --- ARM64 Condition Codes ---
@@ -178,6 +179,11 @@ inline uint a64_neg_reg(uint rd, uint rm) {
 // MUL Xd, Xn, Xm  (alias of MADD Xd, Xn, Xm, xzr)
 inline uint a64_mul(uint rd, uint rn, uint rm) {
     return 0x9B007C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// UMULH Xd, Xn, Xm  (high 64 bits of unsigned 64x64 -> 128-bit product)
+inline uint a64_umulh(uint rd, uint rn, uint rm) {
+    return 0x9BC07C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
 // MADD Xd, Xn, Xm, Xa  (Xd = Xa + Xn * Xm)
@@ -506,6 +512,20 @@ inline uint a64_cbz(uint rt, int rel_words) {
 // CBNZ Xt, rel19 (PC-relative word offset)
 inline uint a64_cbnz(uint rt, int rel_words) {
     return 0xB5000000u | ((uint(rel_words) & 0x7FFFFu) << 5) | (rt & 31u);
+}
+
+// TBZ Xt, #bit, rel14 (test bit 0..=63 and branch if zero; +/-32KB reach)
+inline uint a64_tbz(uint rt, uint bit, int rel_words) {
+    uint b5  = (bit >> 5) & 1u;
+    uint b40 = bit & 0x1Fu;
+    return 0x36000000u | (b5 << 31) | (b40 << 19) | ((uint(rel_words) & 0x3FFFu) << 5) | (rt & 31u);
+}
+
+// TBNZ Xt, #bit, rel14 (test bit 0..=63 and branch if non-zero; +/-32KB reach)
+inline uint a64_tbnz(uint rt, uint bit, int rel_words) {
+    uint b5  = (bit >> 5) & 1u;
+    uint b40 = bit & 0x1Fu;
+    return 0x37000000u | (b5 << 31) | (b40 << 19) | ((uint(rel_words) & 0x3FFFu) << 5) | (rt & 31u);
 }
 
 inline uint a64_ret() {

@@ -181,7 +181,7 @@ kernel void opt_expand_inline(
                                 cur++;
                             } else {
                                 ulong ow = opt_offset_insn_regs(cw, reg_off, arg_base, argc, ro_mask);
-                                if (cop == OP_JMP || cop == OP_JZ || cop == OP_JNZ || cop == OP_CMP_JZ) {
+                                if (cop == OP_JMP || cop == OP_JZ || cop == OP_JNZ || cop == OP_CMP_JZ || cop == OP_TBZ) {
                                     int ot = int(ci) + opt_imm(cw);
                                     uint nt = inline_end;
                                     if (ot >= 0 && uint(ot) < clen) {
@@ -208,7 +208,7 @@ kernel void opt_expand_inline(
             }
         }
         if (!did_inline) {
-            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                 int old_t = int(pc) + opt_imm(w);
                 uint new_t = out_len_expected;
                 if (old_t >= 0 && uint(old_t) < n) {

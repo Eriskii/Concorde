@@ -65,6 +65,7 @@ pub const A64_FN_LEAF_20: u32 = 0x1000_0000;
 pub const A64_FN_SCRATCH4: u32 = 0x0800_0000;
 pub const A64_FN_CALLEE_HW_SHIFT: u32 = 23;
 pub const A64_FN_SCRATCH_X0: u32 = 0x0040_0000;
+pub const A64_FN_SHORT_TBZ: u32 = 0x0020_0000;
 pub const A64_SHORT_FN_MAX: u32 = 16_384;
 
 /// Per-function GPU metadata uploaded to `arm64_measure_insns` and `arm64_emit_code` (16 bytes).
@@ -346,7 +347,7 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                     out[k] |= live_in[i + 1][k];
                 }
             }
-            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                 let t = (i as i32) + imm;
                 if t >= 0 && (t as usize) < len {
                     for k in 0..4 {
@@ -371,6 +372,7 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                     | OP_STORE8
                     | OP_BOUNDS_CHK
                     | OP_CMP_JZ
+                    | OP_TBZ
                     | OP_TRAP
                     | OP_STORE_IDX8
             ) {
@@ -379,11 +381,11 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
             // Add used registers.
             match op {
                 OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => {}
-                OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => set_r(&mut in_s, a),
+                OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => set_r(&mut in_s, a),
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
                 | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
                 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
-                | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => set_r(&mut in_s, b),
+                | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => set_r(&mut in_s, b),
                 OP_STORE64 | OP_STORE8 => {
                     set_r(&mut in_s, a);
                     set_r(&mut in_s, b);
@@ -518,7 +520,7 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                 OP_LOAD_IMM | OP_RET => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
                 }
-                OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RODATA_ADDR => {
+                OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RODATA_ADDR => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1);
                     int_used_mask |= bit20(a_u);
                 }
@@ -596,7 +598,8 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     fp_used_mask |= bit20(b_u) | bit20(c_u);
                 }
                 OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_STORE8 | OP_ADD_IMM | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT
+                | OP_UDIV_IMM | OP_UMOD_IMM => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1);
                     int_used_mask |= bit20(a_u) | bit20(b_u);
                 }
@@ -667,6 +670,9 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
         if !has_alloca {
             flags |= A64_FN_NO_ALLOCA;
         }
+        if f.code_len <= 640 && max_call_argc <= 8 && f.param_count <= 8 {
+            flags |= A64_FN_SHORT_TBZ;
+        }
         // Promote pure-FP non-param virtual registers directly into zero-prologue caller-saved hardware
         // `d`-registers (`d2..d7, d16..d29`), packed into `param_count >> 9`.
         // Safe for leaf functions (`LEAF_FAST` / `LEAF_23`) AND non-leaf `SCRATCH7` registers strictly
@@ -708,7 +714,7 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                 let mut inner_jump_hits_head = false;
                 for i in 1..(f.code_len as usize) {
                     let (jop, _, _, _, jimm) = decode_insn(prog.code[start + i]);
-                    if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                    if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                         let t = (i as i32) + jimm;
                         if (0..=2).contains(&t) {
                             inner_jump_hits_head = true;

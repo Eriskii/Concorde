@@ -10,7 +10,7 @@ pub(super) fn step_mem(
     scratch_code: &mut [u64],
     base: usize,
     pc: usize,
-    op: u8,
+    mut op: u8,
     mut a: u8,
     mut b: u8,
     c: u8,
@@ -18,6 +18,40 @@ pub(super) fn step_mem(
     mod_stamp: u16,
     st: &mut OptIterState,
 ) -> bool {
+    // Fold constant-index indexed loads/stores into scaled immediate offset loads/stores
+    // (`LDR/STR [base, #off]`), freeing the index register and enabling load/store forwarding.
+    if op == OP_LOAD_IDX64 && (c as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, c as usize) {
+        let cv = st.const_val[c as usize];
+        if (0..4096).contains(&cv) {
+            op = OP_LOAD64;
+            imm = (cv * 8) as i32;
+            scratch_code[base + pc] = encode_insn(OP_LOAD64, a, b, 0, imm);
+        }
+    } else if op == OP_STORE_IDX64 && (b as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, b as usize) {
+        let bv = st.const_val[b as usize];
+        if (0..4096).contains(&bv) {
+            op = OP_STORE64;
+            b = c;
+            imm = (bv * 8) as i32;
+            scratch_code[base + pc] = encode_insn(OP_STORE64, a, b, 0, imm);
+        }
+    } else if op == OP_LOAD_IDX8 && (c as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, c as usize) {
+        let cv = st.const_val[c as usize];
+        if (0..4096).contains(&cv) {
+            op = OP_LOAD8;
+            imm = cv as i32;
+            scratch_code[base + pc] = encode_insn(OP_LOAD8, a, b, 0, imm);
+        }
+    } else if op == OP_STORE_IDX8 && imm == 0 && (b as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, b as usize) {
+        let bv = st.const_val[b as usize];
+        if (0..4096).contains(&bv) {
+            op = OP_STORE8;
+            b = c;
+            imm = bv as i32;
+            scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, 0, imm);
+        }
+    }
+
     if op == OP_LOAD64 {
         let bu = b as usize;
         if bu < OPT_TRACK_REGS

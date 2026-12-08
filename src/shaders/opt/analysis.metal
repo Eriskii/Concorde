@@ -16,6 +16,7 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_LOAD_HI32:
         case OP_JZ:
         case OP_JNZ:
+        case OP_TBZ:
         case OP_RET:
             return a == r;
         case OP_MOV:
@@ -46,6 +47,8 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_CTZ:
         case OP_BSWAP:
         case OP_POPCNT:
+        case OP_UDIV_IMM:
+        case OP_UMOD_IMM:
             return b == r;
         case OP_STORE64:
         case OP_STORE8:
@@ -88,7 +91,7 @@ inline ulong opt_replace_reg_reads(ulong word, uint old_r, uint new_r) {
         case OP_NOP: case OP_LOAD_IMM: case OP_JMP: case OP_RET_VOID:
         case OP_ALLOCA: case OP_RODATA_ADDR: case OP_TRAP: case OP_CALL: case OP_EXTERN_CALL:
             return word;
-        case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_RET:
+        case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ: case OP_RET:
             if (a == old_r) a = new_r;
             break;
         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
@@ -96,7 +99,7 @@ inline ulong opt_replace_reg_reads(ulong word, uint old_r, uint new_r) {
         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
             if (b == old_r) b = new_r;
             break;
         case OP_STORE64: case OP_STORE8:
@@ -223,6 +226,8 @@ inline uint opt_insn_def(ulong word) {
         case OP_FMADD:
         case OP_SELECT:
         case OP_CMP_SELECT:
+        case OP_UDIV_IMM:
+        case OP_UMOD_IMM:
             return opt_a(word);
         default:
             return 0xFFFFFFFFu;
@@ -295,6 +300,8 @@ inline bool opt_is_pure_def(uint op) {
         case OP_FMADD:
         case OP_SELECT:
         case OP_CMP_SELECT:
+        case OP_UDIV_IMM:
+        case OP_UMOD_IMM:
             return true;
         default:
             return false;
@@ -352,7 +359,7 @@ static bool opt_is_dead_from(
                 }
                 return false;
             }
-            if (op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+            if (op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                 int t = int(q) + opt_imm(w);
                 if (t >= 0 && uint(t) < n && q + 1u < n) {
                     ushort tu = ushort(t);
@@ -463,16 +470,6 @@ struct OptMemState {
     int    chk_len_imm[OPT_CHK_SLOTS];
     uchar  chk_is_const[OPT_CHK_SLOTS];
 };
-
-inline void opt_mem_clear_on_target(thread OptMemState& m) {
-    m.ld_valid  = 0u;
-    m.chk_valid = 0u;
-}
-
-inline void opt_mem_clear_on_leader(thread OptMemState& m) {
-    m.add_imm_bits[0] = 0u;
-    m.add_imm_bits[1] = 0u;
-}
 
 inline void opt_mem_clear_all(thread OptMemState& m) {
     m.add_imm_bits[0] = 0u;
@@ -652,6 +649,7 @@ static void opt_count_uses(
                 break;
             case OP_JZ:
             case OP_JNZ:
+            case OP_TBZ:
             case OP_RET:
                 if (use_cnt[a] < 65000u) use_cnt[a]++;
                 break;
@@ -683,6 +681,8 @@ static void opt_count_uses(
         case OP_CTZ:
         case OP_BSWAP:
         case OP_POPCNT:
+        case OP_UDIV_IMM:
+        case OP_UMOD_IMM:
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
                 break;
             case OP_STORE64:
@@ -743,162 +743,4 @@ static void opt_count_uses(
     }
 }
 
-struct OptSelectMatch {
-    uint dst;
-    uint true_v;
-    uint false_v;
-    uint t_pc;
-    uint jmp_pc; // 0xFFFFFFFFu for 1-arm guarded MOV
-    uint fv_pc;  // 0xFFFFFFFFu for 1-arm guarded MOV
-    uint m_pc;
-};
 
-__attribute__((noinline))
-static bool opt_match_select_diamond(
-    device const ulong* code,
-    uint                base,
-    uint                n,
-    thread const uint*  target_bits,
-    uint                jpc,
-    thread OptSelectMatch& out
-) {
-    ulong jw = code[base + jpc];
-    uint jop = opt_op(jw);
-    if (jop != OP_JZ && jop != OP_JNZ) return false;
-    int tgt = int(jpc) + opt_imm(jw);
-    if (tgt <= int(jpc) || uint(tgt) > n) return false;
-    uint tgt_u = uint(tgt);
-    uint t_pc = jpc + 1u;
-    while (t_pc < tgt_u && opt_op(code[base + t_pc]) == OP_NOP && !opt_is_bit(target_bits, t_pc)) {
-        t_pc++;
-    }
-    if (t_pc >= tgt_u || opt_is_bit(target_bits, t_pc)) return false;
-    ulong tw = code[base + t_pc];
-    uint top = opt_op(tw);
-    if (top == OP_RET) {
-        // Tail-return select diamond: `JZ/JNZ cond -> tgt_u; RET ta; [dead JMP]; tgt_u: RET fa`
-        for (uint q = t_pc + 1u; q < tgt_u; q++) {
-            uint qop = opt_op(code[base + q]);
-            if ((qop != OP_NOP && qop != OP_JMP) || opt_is_bit(target_bits, q)) return false;
-        }
-        if (tgt_u >= n) return false;
-        uint fv_pc = tgt_u;
-        while (fv_pc < n && opt_op(code[base + fv_pc]) == OP_NOP && (fv_pc == tgt_u || !opt_is_bit(target_bits, fv_pc))) {
-            fv_pc++;
-        }
-        if (fv_pc >= n || (fv_pc != tgt_u && opt_is_bit(target_bits, fv_pc))) return false;
-        ulong fw = code[base + fv_pc];
-        if (opt_op(fw) != OP_RET) return false;
-        bool sole_pred = true;
-        for (uint q = 0u; q < n; q++) {
-            if (q == jpc) continue;
-            ulong qw = code[base + q];
-            uint qop = opt_op(qw);
-            if ((qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ) && int(q) + opt_imm(qw) == tgt) {
-                sole_pred = false;
-                break;
-            }
-        }
-        uint ta_r = opt_a(tw);
-        uint fa_r = opt_a(fw);
-        uint tv = (jop == OP_JZ) ? ta_r : fa_r;
-        uint fv = (jop == OP_JZ) ? fa_r : ta_r;
-        out.dst = tv;
-        out.true_v = tv;
-        out.false_v = fv;
-        out.t_pc = t_pc;
-        out.jmp_pc = 0xFFFFFFFEu; // sentinel: tail-return select
-        out.fv_pc = sole_pred ? fv_pc : 0xFFFFFFFFu;
-        out.m_pc = sole_pred ? (fv_pc + 1u) : tgt_u;
-        return true;
-    }
-    if (top != OP_MOV) return false;
-    uint ta = opt_a(tw);
-    uint tb = opt_b(tw);
-
-    uint p2 = t_pc + 1u;
-    while (p2 < tgt_u && opt_op(code[base + p2]) == OP_NOP && !opt_is_bit(target_bits, p2)) {
-        p2++;
-    }
-    if (p2 == tgt_u) {
-        out.dst = ta;
-        out.true_v = (jop == OP_JZ) ? tb : ta;
-        out.false_v = (jop == OP_JZ) ? ta : tb;
-        out.t_pc = t_pc;
-        out.jmp_pc = 0xFFFFFFFFu;
-        out.fv_pc = 0xFFFFFFFFu;
-        out.m_pc = tgt_u;
-        return true;
-    }
-    if (opt_is_bit(target_bits, p2) || tgt_u >= n) return false;
-    ulong j2w = code[base + p2];
-    if (opt_op(j2w) != OP_JMP) return false;
-    int m_i = int(p2) + opt_imm(j2w);
-    if (m_i <= tgt || uint(m_i) > n) return false;
-    uint m_u = uint(m_i);
-    for (uint q = p2 + 1u; q < tgt_u; q++) {
-        if (opt_op(code[base + q]) != OP_NOP || opt_is_bit(target_bits, q)) return false;
-    }
-    for (uint q = 0u; q < n; q++) {
-        if (q == jpc) continue;
-        ulong qw = code[base + q];
-        uint qop = opt_op(qw);
-        if ((qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ) && int(q) + opt_imm(qw) == tgt) {
-            return false;
-        }
-    }
-    uint fv_pc = tgt_u;
-    while (fv_pc < m_u && opt_op(code[base + fv_pc]) == OP_NOP && (fv_pc == tgt_u || !opt_is_bit(target_bits, fv_pc))) {
-        fv_pc++;
-    }
-    if (fv_pc >= m_u || (fv_pc != tgt_u && opt_is_bit(target_bits, fv_pc))) return false;
-    ulong fw = code[base + fv_pc];
-    if (opt_op(fw) != OP_MOV || opt_a(fw) != ta) return false;
-    uint fb = opt_b(fw);
-    for (uint q = fv_pc + 1u; q < m_u; q++) {
-        if (opt_op(code[base + q]) != OP_NOP || opt_is_bit(target_bits, q)) return false;
-    }
-    out.dst = ta;
-    out.true_v = (jop == OP_JZ) ? tb : fb;
-    out.false_v = (jop == OP_JZ) ? fb : tb;
-    out.t_pc = t_pc;
-    out.jmp_pc = p2;
-    out.fv_pc = fv_pc;
-    out.m_pc = m_u;
-    return true;
-}
-
-
-struct OptIterState {
-    uint        leader_bits[64];
-    uint        target_bits[64];
-    uint        single_const_bits[2];
-    ulong       single_const_val[OPT_TRACK_REGS];
-    uint        const_bits[2];
-    long        const_val[OPT_TRACK_REGS];
-    uint        copy_bits[2];
-    uchar       copy_src[OPT_TRACK_REGS];
-    uint        ub_bits[2];
-    ulong       ub_excl[OPT_TRACK_REGS];
-    uchar       zero_hi[OPT_TRACK_REGS];
-    uchar       shift_kind[OPT_TRACK_REGS];
-    uchar       shift_src[OPT_TRACK_REGS];
-    uchar       shift_amt[OPT_TRACK_REGS];
-    ushort      shift_src_mod[OPT_TRACK_REGS];
-    uint        add_bits[2];
-    uchar       add_lhs[OPT_TRACK_REGS];
-    uchar       add_rhs[OPT_TRACK_REGS];
-    ushort      add_lhs_mod[OPT_TRACK_REGS];
-    ushort      add_rhs_mod[OPT_TRACK_REGS];
-    ushort      last_mod_pc[OPT_TRACK_REGS];
-    ushort      use_cnt[256];
-    OptMemState mem;
-    uint        last_mul_pc;
-    uint        last_mul_dst;
-    uint        last_mul_b;
-    uint        last_mul_c;
-    uint        prev_mul_pc;
-    uint        prev_mul_dst;
-    uint        prev_mul_b;
-    uint        prev_mul_c;
-};

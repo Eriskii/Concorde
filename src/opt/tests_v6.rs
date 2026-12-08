@@ -1,0 +1,325 @@
+//! Milestone 27 (Optimizer v6) unit tests: magic const div/mod, TBZ fusion, dominator-safe
+//! forward dataflow & redundant LOAD_IMM elim, entry-block + transitive + guarded do-while BCE,
+//! and constant-index memory folding.
+
+use super::tests::make_prog;
+use super::*;
+use crate::arm64::Arm64Backend;
+use crate::vm;
+
+fn fn_code<'a>(prog: &'a CompiledProgram, name: &str) -> &'a [u64] {
+    let f = prog.functions.iter().find(|f| f.name == name).unwrap();
+    &prog.code[f.pc as usize..(f.pc + f.code_len) as usize]
+}
+
+fn has_op(code: &[u64], op: u8) -> bool {
+    code.iter().any(|&w| (w & 0xFF) as u8 == op)
+}
+
+fn count_op(code: &[u64], op: u8) -> usize {
+    code.iter().filter(|&&w| (w & 0xFF) as u8 == op).count()
+}
+
+#[test]
+fn test_opt_m27_magic_const_div_mod_and_pow2_strength_reduction() {
+    // 1. Non-negative 31-bit value divided and modulo by 10000 -> OP_UDIV_IMM & OP_UMOD_IMM.
+    let div_mod_10k = vec![
+        encode_insn(OP_AND_MASK, 1, 0, 0, 31),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 10000),
+        encode_insn(OP_DIV, 3, 1, 2, 0),
+        encode_insn(OP_MOD, 4, 1, 2, 0),
+        encode_insn(OP_ADD, 5, 3, 4, 0),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    // 2. Non-negative signed pow2 div/mod -> OP_LSHR_IMM / OP_AND_MASK, and mod 1 -> 0.
+    let signed_pow2 = vec![
+        encode_insn(OP_AND_MASK, 1, 0, 0, 16),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 16),
+        encode_insn(OP_DIV, 3, 1, 2, 0),
+        encode_insn(OP_MOD, 4, 1, 2, 0),
+        encode_insn(OP_LOAD_IMM, 5, 0, 0, 1),
+        encode_insn(OP_MOD, 6, 1, 5, 0),
+        encode_insn(OP_ADD, 3, 3, 4, 0),
+        encode_insn(OP_ADD, 3, 3, 6, 0),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    // 3. Safety negative test: full-64-bit unsigned r0 / 10 (unknown zero_hi) MUST stay OP_UDIV!
+    let full_u64_div =
+        vec![encode_insn(OP_LOAD_IMM, 1, 0, 0, 10), encode_insn(OP_UDIV, 2, 0, 1, 0), encode_insn(OP_RET, 2, 0, 0, 0)];
+    let prog = make_prog(vec![
+        ("div_mod_10k", 1, 6, div_mod_10k),
+        ("signed_pow2", 1, 7, signed_pow2),
+        ("full_u64_div", 1, 3, full_u64_div),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+
+    let dm = fn_code(&opt, "div_mod_10k");
+    assert!(has_op(dm, OP_UDIV_IMM), "expected OP_UDIV_IMM:\n{}", vm::disassemble(&opt));
+    assert!(has_op(dm, OP_UMOD_IMM), "expected OP_UMOD_IMM:\n{}", vm::disassemble(&opt));
+    assert!(!has_op(dm, OP_DIV) && !has_op(dm, OP_MOD), "expected 0 DIV/MOD:\n{}", vm::disassemble(&opt));
+
+    let p2 = fn_code(&opt, "signed_pow2");
+    assert!(has_op(p2, OP_LSHR_IMM), "expected OP_LSHR_IMM:\n{}", vm::disassemble(&opt));
+    assert!(!has_op(p2, OP_DIV) && !has_op(p2, OP_MOD), "expected 0 DIV/MOD:\n{}", vm::disassemble(&opt));
+
+    let u64d = fn_code(&opt, "full_u64_div");
+    assert!(
+        has_op(u64d, OP_UDIV) && !has_op(u64d, OP_UDIV_IMM),
+        "unknown-range u64 UDIV must NOT use 63-bit magic UDIV_IMM:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &x in &[0i64, 1, 9999, 10000, 123456789, 0x7FFF_FFFF, -1, i64::MIN] {
+        for name in &["div_mod_10k", "signed_pow2", "full_u64_div"] {
+            let exp = vm::execute(&prog, name, &[x]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[x]).unwrap(), exp, "{name}({x}) vm");
+            assert_eq!(jit.call(name, &[x]).unwrap(), exp, "{name}({x}) jit");
+        }
+    }
+}
+
+#[test]
+fn test_opt_m27_tbz_fusion_and_branchless_counter_preservation() {
+    // 1. Multi-insn bit-test branch (`if (x & (1 << 5)) != 0 { acc = acc * 3 + 7; }`) -> OP_TBZ!
+    let bit5_branch = vec![
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 32), // 1 << 5
+        encode_insn(OP_BIT_AND, 3, 0, 2, 0),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 0),
+        encode_insn(OP_NE, 5, 3, 4, 0),
+        encode_insn(OP_JZ, 5, 0, 0, 4), // -> 8
+        encode_insn(OP_LOAD_IMM, 6, 0, 0, 3),
+        encode_insn(OP_MUL, 1, 1, 6, 0),
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 7),
+        encode_insn(OP_RET, 1, 0, 0, 0),
+    ];
+    // 2. Low-bit branchless counter (`if (x & 1) != 0 { cnt += 1; }`) MUST stay branchless (0 OP_TBZ)!
+    let bit0_counter = vec![
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 1),
+        encode_insn(OP_BIT_AND, 3, 0, 2, 0),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 0),
+        encode_insn(OP_NE, 5, 3, 4, 0),
+        encode_insn(OP_JZ, 5, 0, 0, 2), // -> 6
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 1),
+        encode_insn(OP_RET, 1, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![("bit5_branch", 2, 7, bit5_branch), ("bit0_counter", 2, 6, bit0_counter)]);
+    let opt = optimize_cpu_reference(&prog);
+
+    let b5 = fn_code(&opt, "bit5_branch");
+    assert!(has_op(b5, OP_TBZ), "expected OP_TBZ in bit5_branch:\n{}", vm::disassemble(&opt));
+    assert!(!has_op(b5, OP_BIT_AND), "expected OP_BIT_AND fused away:\n{}", vm::disassemble(&opt));
+
+    let b0 = fn_code(&opt, "bit0_counter");
+    assert!(!has_op(b0, OP_TBZ), "branchless counter must NOT regress into OP_TBZ:\n{}", vm::disassemble(&opt));
+    assert!(!has_op(b0, OP_JZ) && !has_op(b0, OP_CMP_JZ), "expected branchless counter:\n{}", vm::disassemble(&opt));
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &(x, y) in &[(0i64, 10), (1, 10), (31, 10), (32, 10), (33, -5), (-1, 42)] {
+        for name in &["bit5_branch", "bit0_counter"] {
+            let exp = vm::execute(&prog, name, &[x, y]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[x, y]).unwrap(), exp, "{name}({x},{y}) vm");
+            assert_eq!(jit.call(name, &[x, y]).unwrap(), exp, "{name}({x},{y}) jit");
+        }
+    }
+}
+
+#[test]
+fn test_opt_m27_dominator_forward_cse_and_redundant_load_imm() {
+    // Load [r0+0] before a CMP_JZ early exit; fallthrough loads [r0+0] again -> CSE'd across CMP_JZ!
+    // Also emits a redundant LOAD_IMM r4, 42 when r4 already holds 42.
+    let dom_cse = vec![
+        encode_insn(OP_LOAD64, 2, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 42),
+        encode_insn(OP_CMP_JZ, 1, 4, CMP_COND_LT, 3), // if !(r1 < 42) -> 5
+        encode_insn(OP_ADD, 5, 2, 4, 0),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+        // Fallthrough target is pc=5 (NOT a fallthrough, it's a jump target); test true fallthrough:
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+    let true_fallthrough_cse = vec![
+        encode_insn(OP_LOAD64, 2, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 42),
+        encode_insn(OP_CMP_JZ, 1, 4, CMP_COND_LT, 5), // if !(r1 < 42) -> 7
+        // True fallthrough (NOT a target): [r0+0] and r4==42 are STILL dominated!
+        encode_insn(OP_LOAD64, 3, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 42), // redundant LOAD_IMM!
+        encode_insn(OP_ADD, 5, 2, 3, 0),
+        encode_insn(OP_ADD, 5, 5, 4, 0),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    let caller = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 16),
+        encode_insn(OP_STORE64, 2, 0, 0, 0),
+        encode_insn(OP_MOV, 3, 2, 0, 0),
+        encode_insn(OP_MOV, 4, 1, 0, 0),
+        encode_insn(OP_CALL, 5, 3, 2, 0), // calls dom_cse or true_fallthrough_cse
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![
+        ("true_fallthrough_cse", 2, 6, true_fallthrough_cse),
+        ("dom_cse", 2, 6, dom_cse),
+        ("caller", 2, 6, caller),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+
+    let f = fn_code(&opt, "true_fallthrough_cse");
+    assert_eq!(
+        count_op(f, OP_LOAD64),
+        1,
+        "expected second LOAD64 [r0+0] across CMP_JZ fallthrough to be CSE'd:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(f, OP_LOAD_IMM),
+        1,
+        "expected redundant LOAD_IMM r4, 42 to be eliminated:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &(v, cond) in &[(10i64, 5), (10, 42), (10, 100), (-7, 0)] {
+        let exp = vm::execute(&prog, "caller", &[v, cond]).unwrap();
+        assert_eq!(vm::execute(&opt, "caller", &[v, cond]).unwrap(), exp);
+        assert_eq!(jit.call("caller", &[v, cond]).unwrap(), exp);
+    }
+}
+
+#[test]
+fn test_opt_m27_entry_transitive_bce_and_non_dominating_safety() {
+    // 1. Entry block proves `hi <u len`; loop `while j < hi { BOUNDS_CHK j <u len; ... }`
+    //    must eliminate the loop BOUNDS_CHK transitively (leaving only the 1 entry BOUNDS_CHK)!
+    let transitive_bce = vec![
+        encode_insn(OP_LOAD64, 3, 0, 0, 0),                               // ptr
+        encode_insn(OP_LOAD64, 4, 0, 0, 8),                               // len
+        encode_insn(OP_BOUNDS_CHK, 1, 4, 0, 0),                           // hi <u len (entry block!)
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),                             // j = 0
+        encode_insn(OP_LOAD_IMM, 5, 0, 0, 0),                             // acc = 0
+        encode_insn(OP_CMP_JZ, 2, 1, CMP_COND_LT | CMP_FLAG_UNSIGNED, 6), // while j <u hi -> 11
+        encode_insn(OP_BOUNDS_CHK, 2, 4, 0, 0),                           // j <u len (MUST be eliminated!)
+        encode_insn(OP_LOAD_IDX64, 6, 3, 2, 0),
+        encode_insn(OP_ADD, 5, 5, 6, 0),
+        encode_insn(OP_ADD_IMM, 2, 2, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -5), // -> 5
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    // 2. Negative safety test: BOUNDS_CHK inside conditional branch MUST NOT eliminate a later check!
+    let cond_bce_unsafe = vec![
+        encode_insn(OP_JZ, 0, 0, 0, 2),         // if cond == 0 -> pc 2
+        encode_insn(OP_BOUNDS_CHK, 1, 2, 0, 0), // conditional check ONLY when cond != 0
+        encode_insn(OP_BOUNDS_CHK, 1, 2, 0, 0), // unconditional check MUST survive!
+        encode_insn(OP_RET, 1, 0, 0, 0),
+    ];
+    let caller = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 32),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 5),
+        encode_insn(OP_STORE64, 2, 3, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 10),
+        encode_insn(OP_STORE64, 2, 3, 0, 8),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 15),
+        encode_insn(OP_STORE64, 2, 3, 0, 16),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 20),
+        encode_insn(OP_STORE64, 2, 3, 0, 24),
+        encode_insn(OP_ALLOCA, 4, 0, 0, 16),
+        encode_insn(OP_STORE64, 4, 2, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 4),
+        encode_insn(OP_STORE64, 4, 3, 0, 8),
+        encode_insn(OP_MOV, 5, 4, 0, 0),
+        encode_insn(OP_MOV, 6, 0, 0, 0),
+        encode_insn(OP_CALL, 7, 5, 2, 0), // calls transitive_bce at pc 0
+        encode_insn(OP_RET, 7, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![
+        ("transitive_bce", 2, 7, transitive_bce),
+        ("cond_bce_unsafe", 3, 3, cond_bce_unsafe),
+        ("caller", 1, 8, caller),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+
+    let tb = fn_code(&opt, "transitive_bce");
+    assert_eq!(
+        count_op(tb, OP_BOUNDS_CHK),
+        1,
+        "expected transitive BCE to eliminate loop BOUNDS_CHK leaving only 1 entry check:\n{}",
+        vm::disassemble(&opt)
+    );
+    let cu = fn_code(&opt, "cond_bce_unsafe");
+    assert_eq!(
+        count_op(cu, OP_BOUNDS_CHK),
+        2,
+        "conditional BOUNDS_CHK must NOT be promoted to entry_chk:\n{}",
+        vm::disassemble(&opt)
+    );
+    // Verify cond=0, idx=5, len=4 STILL traps in VM!
+    assert!(vm::execute(&opt, "cond_bce_unsafe", &[0, 5, 4]).is_err());
+    assert_eq!(vm::execute(&opt, "cond_bce_unsafe", &[0, 2, 4]).unwrap(), 2);
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &hi in &[0i64, 1, 2, 3] {
+        let exp = vm::execute(&prog, "caller", &[hi]).unwrap();
+        assert_eq!(vm::execute(&opt, "caller", &[hi]).unwrap(), exp);
+        assert_eq!(jit.call("caller", &[hi]).unwrap(), exp);
+    }
+}
+
+#[test]
+fn test_opt_m27_const_index_mem_folding() {
+    // 1. Constant-index STORE_IDX64 + LOAD_IDX64 -> folds to STORE64/LOAD64 -> store-to-load forwards!
+    let idx64_fold = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 64),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 3),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 11),
+        encode_insn(OP_LOAD_IMM, 5, 0, 0, 22),
+        encode_insn(OP_STORE_IDX64, 1, 2, 4, 0),
+        encode_insn(OP_STORE_IDX64, 1, 3, 5, 0),
+        encode_insn(OP_LOAD_IDX64, 6, 1, 2, 0),
+        encode_insn(OP_LOAD_IDX64, 7, 1, 3, 0),
+        encode_insn(OP_ADD, 8, 6, 7, 0),
+        encode_insn(OP_ADD, 8, 8, 0, 0),
+        encode_insn(OP_RET, 8, 0, 0, 0),
+    ];
+    // 2. Constant-index STORE_IDX8 + LOAD_IDX8 -> folds to STORE8/LOAD8!
+    let idx8_fold = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 16),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 5),
+        encode_insn(OP_STORE_IDX8, 1, 2, 0, 0),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 9),
+        encode_insn(OP_STORE_IDX8, 1, 3, 4, 0),
+        encode_insn(OP_LOAD_IDX8, 5, 1, 2, 0),
+        encode_insn(OP_LOAD_IDX8, 6, 1, 3, 0),
+        encode_insn(OP_ADD, 7, 5, 6, 0),
+        encode_insn(OP_RET, 7, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![("idx64_fold", 1, 9, idx64_fold), ("idx8_fold", 1, 8, idx8_fold)]);
+    let opt = optimize_cpu_reference(&prog);
+
+    let f64 = fn_code(&opt, "idx64_fold");
+    assert!(
+        !has_op(f64, OP_LOAD_IDX64) && !has_op(f64, OP_STORE_IDX64),
+        "expected constant-index IDX64 ops to fold into LOAD64/STORE64:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(f64, OP_LOAD64),
+        1,
+        "expected second folded LOAD64 [r1+24] to forward from STORE64 (leaving at most 1 LOAD64):\n{}",
+        vm::disassemble(&opt)
+    );
+    let f8 = fn_code(&opt, "idx8_fold");
+    assert!(
+        !has_op(f8, OP_LOAD_IDX8) && !has_op(f8, OP_STORE_IDX8),
+        "expected constant-index IDX8 ops to fold into LOAD8/STORE8:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &x in &[0i64, 7, 200, 255] {
+        for name in &["idx64_fold", "idx8_fold"] {
+            let exp = vm::execute(&prog, name, &[x]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[x]).unwrap(), exp, "{name}({x}) vm");
+            assert_eq!(jit.call(name, &[x]).unwrap(), exp, "{name}({x}) jit");
+        }
+    }
+}

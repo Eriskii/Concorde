@@ -71,6 +71,9 @@ fn test_aarch64_bit_encodings() {
     assert_eq!(enc::add_ext_sp(31, 31, 9), 0x8B29_63FF); // add sp, sp, x9, uxtx #0
     assert_eq!(enc::neg_reg(9, 9), 0xCB09_03E9); // neg x9, x9
     assert_eq!(enc::mul(0, 0, 1), 0x9B01_7C00); // mul x0, x0, x1
+    assert_eq!(enc::umulh(0, 1, 2), 0x9BC2_7C20); // umulh x0, x1, x2
+    assert_eq!(enc::tbz(0, 0, 2), 0x3600_0040); // tbz x0, #0, #8
+    assert_eq!(enc::tbnz(1, 63, -4), 0xB7FF_FF81); // tbnz x1, #63, #-16
     assert_eq!(enc::madd(0, 1, 2, 3), 0x9B02_0C20); // madd x0, x1, x2, x3
     assert_eq!(enc::sdiv(0, 0, 1), 0x9AC1_0C00); // sdiv x0, x0, x1
     assert_eq!(enc::msub(9, 11, 10, 9), 0x9B0A_A569); // msub x9, x11, x10, x9

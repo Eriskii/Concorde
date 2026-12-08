@@ -5,7 +5,7 @@ use crate::arm64::Arm64Backend;
 use crate::compiler::CompileTimings;
 use crate::vm;
 
-fn make_prog(fns: Vec<(&str, u32, u32, Vec<u64>)>) -> CompiledProgram {
+pub(super) fn make_prog(fns: Vec<(&str, u32, u32, Vec<u64>)>) -> CompiledProgram {
     let mut code = Vec::new();
     let mut functions = Vec::new();
     let mut fn_by_name = HashMap::new();
@@ -879,14 +879,21 @@ fn test_opt_m24_slice_header_promo_and_loop_backedge_inversion() {
     ]);
     let opt = optimize_cpu_reference(&prog);
 
-    // Verify slice_sum promoted both [r0+0] and [r0+8] (only 2 LOAD64s left!) AND inverted its backedge (0 JMPs!).
+    // Verify slice_sum promoted both [r0+0] and [r0+8] (only 2 header LOAD64s left!) AND inverted its backedge (0 JMPs!).
     let f_ss = opt.functions.iter().find(|f| f.name == "slice_sum").unwrap();
     let ss_code = &opt.code[f_ss.pc as usize..(f_ss.pc + f_ss.code_len) as usize];
-    let ld64_cnt = ss_code.iter().filter(|&&w| (w & 0xFF) as u8 == OP_LOAD64).count();
+    let hdr_ld64_cnt = ss_code.iter().filter(|&&w| (w & 0xFF) as u8 == OP_LOAD64 && ((w >> 16) & 0xFF) == 0).count();
     assert_eq!(
-        ld64_cnt,
+        hdr_ld64_cnt,
         2,
-        "expected slice_sum to promote [r0+0/8] leaving exactly 2 LOAD64s:\n{}",
+        "expected slice_sum to promote [r0+0/8] leaving exactly 2 header LOAD64s:\n{}",
+        vm::disassemble(&opt)
+    );
+    let idx_ld64_cnt = ss_code.iter().filter(|&&w| (w & 0xFF) as u8 == OP_LOAD_IDX64).count();
+    assert_eq!(
+        idx_ld64_cnt,
+        1,
+        "expected constant index 0 LOAD_IDX64 to fold into LOAD64 leaving 1 loop LOAD_IDX64:\n{}",
         vm::disassemble(&opt)
     );
     assert!(

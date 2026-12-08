@@ -143,6 +143,12 @@ pub const fn mul(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
+/// `UMULH Xd, Xn, Xm` (high 64 bits of unsigned 64x64 -> 128-bit product)
+#[inline]
+pub const fn umulh(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9BC0_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
 #[inline]
 pub const fn madd(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
     0x9B00_0000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
@@ -528,6 +534,22 @@ pub const fn cbz(rt: u32, rel_words: i32) -> u32 {
 #[inline]
 pub const fn cbnz(rt: u32, rel_words: i32) -> u32 {
     0xB500_0000 | (((rel_words as u32) & 0x7FFFF) << 5) | (rt & 31)
+}
+
+/// `TBZ Xt, #bit, rel14` (test bit `bit` in 0..=63 and branch if zero; ±32 KB reach)
+#[inline]
+pub const fn tbz(rt: u32, bit: u32, rel_words: i32) -> u32 {
+    let b5 = (bit >> 5) & 1;
+    let b40 = bit & 0x1F;
+    0x3600_0000 | (b5 << 31) | (b40 << 19) | (((rel_words as u32) & 0x3FFF) << 5) | (rt & 31)
+}
+
+/// `TBNZ Xt, #bit, rel14` (test bit `bit` in 0..=63 and branch if non-zero; ±32 KB reach)
+#[inline]
+pub const fn tbnz(rt: u32, bit: u32, rel_words: i32) -> u32 {
+    let b5 = (bit >> 5) & 1;
+    let b40 = bit & 0x1F;
+    0x3700_0000 | (b5 << 31) | (b40 << 19) | (((rel_words as u32) & 0x3FFF) << 5) | (rt & 31)
 }
 
 #[inline]

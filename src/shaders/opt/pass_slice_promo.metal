@@ -17,7 +17,7 @@ static void opt_pass_slice_header_promo(
             has_call_24a = true;
             break;
         }
-        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
             if (pc + 1u < block0_end) block0_end = pc + 1u;
             int t = int(pc) + opt_imm(w);
             if (t == 0) {

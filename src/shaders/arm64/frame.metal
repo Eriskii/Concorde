@@ -14,6 +14,54 @@ inline uint a64_emit_load_u32(device uint* out, uint pos, uint rd, uint u) {
     return pos;
 }
 
+// Pure-64-bit exact unsigned magic reciprocal `(m, sh)` for `3 <= d <= 0x7FFF_FFFF`
+// and all dividends `0 <= n < 2^63`: `floor(n / d) == umulh(n, m) >> sh`.
+inline void a64_magic_div63(uint d_raw, thread ulong& out_m, thread uint& out_sh) {
+    uint d = (d_raw < 3u) ? 3u : d_raw;
+    uint l = 0u;
+    uint tmp = d - 1u;
+    while (tmp != 0u) {
+        tmp >>= 1;
+        l++;
+    }
+    uint sh = l - 1u;
+    ulong hi = 1UL << sh;
+    ulong d64 = ulong(d);
+    ulong t1 = hi << 32;
+    ulong q_hi = t1 / d64;
+    ulong rem1 = t1 % d64;
+    ulong t2 = rem1 << 32;
+    ulong q_lo = t2 / d64;
+    ulong rem2 = t2 % d64;
+    out_m = ((q_hi << 32) | q_lo) + ((rem2 != 0UL) ? 1UL : 0UL);
+    out_sh = sh;
+}
+
+inline uint a64_count_load_u64(ulong u) {
+    uint cnt = 0u;
+    for (uint hw = 0u; hw < 4u; hw++) {
+        if (((u >> (hw * 16u)) & 0xFFFFUL) != 0UL) {
+            cnt++;
+        }
+    }
+    return (cnt > 0u) ? cnt : 1u;
+}
+
+inline uint a64_emit_load_u64(device uint* out, uint pos, uint rd, ulong u) {
+    bool first = true;
+    for (uint hw = 0u; hw < 4u; hw++) {
+        uint chunk = uint((u >> (hw * 16u)) & 0xFFFFUL);
+        if (chunk != 0u) {
+            out[pos++] = first ? a64_movz(rd, chunk, hw) : a64_movk(rd, chunk, hw);
+            first = false;
+        }
+    }
+    if (first) {
+        out[pos++] = a64_movz(rd, 0u, 0u);
+    }
+    return pos;
+}
+
 inline uint a64_count_load_imm32(int imm) {
     uint u = as_type<uint>(imm);
     if (imm >= 0) {

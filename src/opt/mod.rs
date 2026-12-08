@@ -32,8 +32,11 @@ mod pass_mem;
 mod pass_post_cfg;
 mod pass_regalloc;
 mod pass_slice_promo;
+mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v6;
 
 /// Concatenated modular Metal shader source for the GPU MIR optimizer.
 pub const OPT_SHADER_SRC: &str = concat!(
@@ -42,6 +45,8 @@ pub const OPT_SHADER_SRC: &str = concat!(
     include_str!("../shaders/opt/inline_pass.metal"),
     "\n",
     include_str!("../shaders/opt/analysis.metal"),
+    "\n",
+    include_str!("../shaders/opt/state.metal"),
     "\n",
     include_str!("../shaders/opt/pass_slice_promo.metal"),
     "\n",
@@ -307,17 +312,30 @@ fn optimize_one_fn(scratch_code: &mut [u64], fn_meta: OptFnMeta) -> (u32, u32) {
     let mut def_cnt = [0u8; OPT_TRACK_REGS];
     set_bit(&mut st.leader_bits, 0);
     set_bit(&mut st.target_bits, 0);
+    st.backedge_to_0 = false;
     for pc in 0..n {
         let (op, _a, _b, _c, imm) = decode_insn(scratch_code[base + pc]);
-        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
             let t = (pc as i32) + imm;
             if t >= 0 && (t as usize) < n {
+                if t == 0 {
+                    st.backedge_to_0 = true;
+                }
                 set_bit(&mut st.leader_bits, t as usize);
                 set_bit(&mut st.target_bits, t as usize);
             }
             if pc + 1 < n {
                 set_bit(&mut st.leader_bits, pc + 1);
             }
+        } else if matches!(op, OP_RET | OP_RET_VOID | OP_TRAP) && pc + 1 < n {
+            set_bit(&mut st.leader_bits, pc + 1);
+        }
+    }
+    st.entry_end_pc = n;
+    for pc in 1..n {
+        if is_bit(&st.leader_bits, pc) {
+            st.entry_end_pc = pc;
+            break;
         }
     }
     for r in 0..OPT_TRACK_REGS {
@@ -350,19 +368,27 @@ fn optimize_one_fn(scratch_code: &mut [u64], fn_meta: OptFnMeta) -> (u32, u32) {
 
     // 2. Run 3 optimization iterations.
     for iter_idx in 0..3 {
+        st.iter_idx = iter_idx;
         if iter_idx == 1 && fn_meta.param_count > 0 {
             pass_slice_promo::pass_slice_header_promo(scratch_code, base, n, fn_meta);
         }
         analysis::count_uses(scratch_code, base, n, &st.leader_bits, &mut st.use_cnt);
-        st.const_bits = [0; 2];
-        st.copy_bits = [0; 2];
-        st.ub_bits = [0; 2];
-        st.add_bits = [0; 2];
-        st.zero_hi.fill(0);
-        st.shift_kind.fill(0);
-        st.last_mod_pc.fill(0);
-        st.mem.clear_all();
-        st.last_mul_pc = u32::MAX;
+        st.last_def_pc.fill(0);
+        for q in 0..n {
+            let qw = scratch_code[base + q];
+            let (qop, qa, _, _, _) = decode_insn(qw);
+            if qop == OP_LOAD_HI32 {
+                if (qa as usize) < OPT_TRACK_REGS {
+                    st.last_def_pc[qa as usize] = (q + 1) as u16;
+                }
+            } else if let Some(dr) = analysis::insn_def(qw) {
+                if (dr as usize) < OPT_TRACK_REGS {
+                    st.last_def_pc[dr as usize] = (q + 1) as u16;
+                }
+            }
+        }
+        st.entry_chk_cnt = 0;
+        st.clear_forward_state();
         st.last_mul_dst = 0;
         st.last_mul_b = 0;
         st.last_mul_c = 0;
@@ -370,18 +396,37 @@ fn optimize_one_fn(scratch_code: &mut [u64], fn_meta: OptFnMeta) -> (u32, u32) {
         let mut pc = 0usize;
         while pc < n {
             if is_bit(&st.target_bits, pc) {
-                st.ub_bits = [0; 2];
-                st.mem.clear_on_target();
-            }
-            if is_bit(&st.leader_bits, pc) {
-                st.const_bits = [0; 2];
-                st.copy_bits = [0; 2];
-                st.add_bits = [0; 2];
-                st.zero_hi.fill(0);
-                st.shift_kind.fill(0);
-                st.last_mod_pc.fill(0);
-                st.mem.clear_on_leader();
-                st.last_mul_pc = u32::MAX;
+                st.clear_forward_state();
+                // Guarded do-while loop header BCE re-seeding:
+                // If fallthrough from `pc - 1` proves `x <u y` AND every branch targeting `pc`
+                // is `CMP_JZ(x, y, LT | UNSIGNED | JNZ) -> pc`, then `x <u y` holds on ALL incoming paths!
+                if pc > 0 {
+                    let (pop, pa, pb, pc_fl, _) = decode_insn(scratch_code[base + pc - 1]);
+                    if pop == OP_CMP_JZ
+                        && (pc_fl & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ | CMP_FLAG_IMM8)) == 0
+                        && (pc_fl & CMP_FLAG_UNSIGNED) != 0
+                        && (pc_fl & 7) == CMP_COND_LT
+                    {
+                        let mut has_back = false;
+                        let mut all_match = true;
+                        for q in 0..n {
+                            let (qop, qa, qb, qc, qimm) = decode_insn(scratch_code[base + q]);
+                            if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ)
+                                && (q as i32) + qimm == (pc as i32)
+                            {
+                                if qop == OP_CMP_JZ && qa == pa && qb == pb && qc == (pc_fl | CMP_FLAG_JNZ) {
+                                    has_back = true;
+                                } else {
+                                    all_match = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if has_back && all_match {
+                            st.mem.record_chk(pa, 0, pb, 0, 0);
+                        }
+                    }
+                }
             }
 
             let mut w = scratch_code[base + pc];

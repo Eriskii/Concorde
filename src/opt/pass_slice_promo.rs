@@ -15,7 +15,7 @@ pub(super) fn pass_slice_header_promo(scratch_code: &mut [u64], base: usize, n: 
             has_call_24a = true;
             break;
         }
-        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
             if pc + 1 < block0_end {
                 block0_end = pc + 1;
             }

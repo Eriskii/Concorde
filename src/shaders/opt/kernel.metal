@@ -32,19 +32,30 @@ kernel void opt_optimize_functions(
     }
     opt_set_bit(st.leader_bits, 0u);
     opt_set_bit(st.target_bits, 0u);
+    st.backedge_to_0 = 0;
 
     for (uint pc = 0u; pc < n; pc++) {
         ulong w = scratch_code[base + pc];
         uint op = opt_op(w);
-        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
             int t = int(pc) + opt_imm(w);
             if (t >= 0 && uint(t) < n) {
+                if (t == 0) st.backedge_to_0 = 1;
                 opt_set_bit(st.leader_bits, uint(t));
                 opt_set_bit(st.target_bits, uint(t));
             }
             if (pc + 1u < n) {
                 opt_set_bit(st.leader_bits, pc + 1u);
             }
+        } else if ((op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) && pc + 1u < n) {
+            opt_set_bit(st.leader_bits, pc + 1u);
+        }
+    }
+    st.entry_end_pc = n;
+    for (uint pc = 1u; pc < n; pc++) {
+        if (opt_is_bit(st.leader_bits, pc)) {
+            st.entry_end_pc = pc;
+            break;
         }
     }
 
@@ -83,41 +94,64 @@ kernel void opt_optimize_functions(
 
     // 2. Run 3 optimization iterations.
     for (uint iter = 0u; iter < 3u; iter++) {
+        st.iter_idx = iter;
         if (iter == 1u && fn.param_count > 0u) {
             opt_pass_slice_header_promo(scratch_code, base, n, fn);
         }
         opt_count_uses(scratch_code, base, n, st.leader_bits, st.use_cnt);
-        st.const_bits[0] = 0u; st.const_bits[1] = 0u;
-        st.copy_bits[0]  = 0u; st.copy_bits[1]  = 0u;
-        st.ub_bits[0]    = 0u; st.ub_bits[1]    = 0u;
-        st.add_bits[0]   = 0u; st.add_bits[1]   = 0u;
         for (uint r = 0u; r < OPT_TRACK_REGS; r++) {
-            st.zero_hi[r] = 0;
-            st.shift_kind[r] = 0;
-            st.last_mod_pc[r] = 0;
+            st.last_def_pc[r] = 0;
         }
-        opt_mem_clear_all(st.mem);
-        st.last_mul_pc = 0xFFFFFFFFu;
+        for (uint q = 0u; q < n; q++) {
+            ulong qw = scratch_code[base + q];
+            uint qop = opt_op(qw);
+            if (qop == OP_LOAD_HI32) {
+                uint qa = opt_a(qw);
+                if (qa < OPT_TRACK_REGS) st.last_def_pc[qa] = ushort(q + 1u);
+            } else {
+                uint dr = opt_insn_def(qw);
+                if (dr < OPT_TRACK_REGS) st.last_def_pc[dr] = ushort(q + 1u);
+            }
+        }
+        st.entry_chk_cnt = 0;
+        opt_clear_forward_state(st);
         st.last_mul_dst = 0u;
         st.last_mul_b = 0u;
         st.last_mul_c = 0u;
 
         for (uint pc = 0u; pc < n; pc++) {
             if (opt_is_bit(st.target_bits, pc)) {
-                st.ub_bits[0] = 0u; st.ub_bits[1] = 0u;
-                opt_mem_clear_on_target(st.mem);
-            }
-            if (opt_is_bit(st.leader_bits, pc)) {
-                st.const_bits[0] = 0u; st.const_bits[1] = 0u;
-                st.copy_bits[0]  = 0u; st.copy_bits[1]  = 0u;
-                st.add_bits[0]   = 0u; st.add_bits[1]   = 0u;
-                for (uint r = 0u; r < OPT_TRACK_REGS; r++) {
-                    st.zero_hi[r] = 0;
-                    st.shift_kind[r] = 0;
-                    st.last_mod_pc[r] = 0;
+                opt_clear_forward_state(st);
+                if (pc > 0u) {
+                    ulong pw = scratch_code[base + pc - 1u];
+                    uint pop = opt_op(pw);
+                    uint pa = opt_a(pw);
+                    uint pb = opt_b(pw);
+                    uint pc_fl = opt_c(pw);
+                    if (pop == OP_CMP_JZ &&
+                        (pc_fl & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ | CMP_FLAG_IMM8)) == 0u &&
+                        (pc_fl & CMP_FLAG_UNSIGNED) != 0u &&
+                        (pc_fl & 7u) == CMP_COND_LT) {
+                        bool has_back = false;
+                        bool all_match = true;
+                        for (uint q = 0u; q < n; q++) {
+                            ulong qw = scratch_code[base + q];
+                            uint qop = opt_op(qw);
+                            if ((qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ) &&
+                                int(q) + opt_imm(qw) == int(pc)) {
+                                if (qop == OP_CMP_JZ && opt_a(qw) == pa && opt_b(qw) == pb && opt_c(qw) == (pc_fl | CMP_FLAG_JNZ)) {
+                                    has_back = true;
+                                } else {
+                                    all_match = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (has_back && all_match) {
+                            opt_mem_record_chk(st.mem, pa, 0, pb, 0, 0);
+                        }
+                    }
                 }
-                opt_mem_clear_on_leader(st.mem);
-                st.last_mul_pc = 0xFFFFFFFFu;
             }
 
             ulong w = scratch_code[base + pc];

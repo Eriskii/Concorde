@@ -19,7 +19,7 @@ static uint opt_pass_regalloc(
         uint op = opt_op(w);
         if (op == OP_CALL) { has_user_call = true; has_call = true; }
         else if (op == OP_EXTERN_CALL) { has_call = true; }
-        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
             int t = int(pc) + opt_imm(w);
             if (t >= 0 && uint(t) <= pc && loop_cnt < 16u) {
                 loop_lo[loop_cnt] = ushort(t);
@@ -74,7 +74,7 @@ static uint opt_pass_regalloc(
         }
         switch (op) {
             case OP_JMP: case OP_RET_VOID: case OP_TRAP: break;
-            case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ:
+            case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ:
             case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR: {
                 opt_set_bit(used_bits, a);
                 uint sa = uint(reg_weight[a]) + w_pc;
@@ -86,7 +86,7 @@ static uint opt_pass_regalloc(
             case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
             case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
             case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-            case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: {
+            case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM: {
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b);
                 uint sa = uint(reg_weight[a]) + w_pc;
                 reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
@@ -202,7 +202,7 @@ static uint opt_pass_regalloc(
                 if (op == OP_JMP) {
                     int t = int(i) + imm;
                     if (t >= 0 && uint(t) < live) out |= live_in[uint(t)];
-                } else if (op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ) {
+                } else if (op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                     if (i + 1u < live) out |= live_in[i + 1u];
                     int t = int(i) + imm;
                     if (t >= 0 && uint(t) < live) out |= live_in[uint(t)];
@@ -216,7 +216,7 @@ static uint opt_pass_regalloc(
                     case OP_NOP: case OP_LOAD_IMM: case OP_JMP: case OP_RET_VOID:
                     case OP_ALLOCA: case OP_RODATA_ADDR: case OP_TRAP:
                         break;
-                    case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_RET:
+                    case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ: case OP_RET:
                         if (a < 32u) in_s |= (1u << a);
                         break;
                     case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
@@ -224,7 +224,7 @@ static uint opt_pass_regalloc(
                     case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                     case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                     case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-                    case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+                    case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
                         if (b < 32u) in_s |= (1u << b);
                         break;
                     case OP_STORE64: case OP_STORE8:
@@ -417,7 +417,7 @@ static uint opt_pass_regalloc(
             int imm = opt_imm(w);
             switch (op) {
                 case OP_JMP: case OP_RET_VOID: case OP_TRAP: break;
-                case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ:
+                case OP_LOAD_IMM: case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ:
                 case OP_RET: case OP_ALLOCA: case OP_RODATA_ADDR:
                     a = uint(remap[a]); break;
                 case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
@@ -425,7 +425,7 @@ static uint opt_pass_regalloc(
                 case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
                 case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
                 case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-                case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+                case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
                     a = uint(remap[a]); b = uint(remap[b]); break;
                 case OP_BOUNDS_CHK:
                     a = uint(remap[a]);

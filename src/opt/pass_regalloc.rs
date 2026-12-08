@@ -26,7 +26,7 @@ pub(super) fn pass_regalloc(
         } else if op == OP_EXTERN_CALL {
             has_call = true;
         }
-        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
             let t = (pc as i32) + imm;
             if t >= 0 && (t as usize) <= pc && loop_cnt < 16 {
                 loop_lo[loop_cnt] = t as u16;
@@ -73,14 +73,14 @@ pub(super) fn pass_regalloc(
         }
         match op {
             OP_JMP | OP_RET_VOID | OP_TRAP => {}
-            OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
+            OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
                 set_bit(&mut used_bits, a as usize);
                 add_w(&mut reg_weight, a as usize, w_pc);
             }
             OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8 | OP_STORE8
             | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
             | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-            | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+            | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
                 set_bit(&mut used_bits, a as usize);
                 set_bit(&mut used_bits, b as usize);
                 add_w(&mut reg_weight, a as usize, w_pc);
@@ -176,7 +176,7 @@ pub(super) fn pass_regalloc(
                     if t >= 0 && (t as usize) < live {
                         out |= live_in[t as usize];
                     }
-                } else if matches!(op, OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                } else if matches!(op, OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                     if i + 1 < live {
                         out |= live_in[i + 1];
                     }
@@ -195,7 +195,7 @@ pub(super) fn pass_regalloc(
                 }
                 match op {
                     OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => {}
-                    OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => {
+                    OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => {
                         if a < 32 {
                             in_s |= 1u32 << a;
                         }
@@ -203,7 +203,7 @@ pub(super) fn pass_regalloc(
                     OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
                     | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
                     | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-                    | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+                    | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
                         if b < 32 {
                             in_s |= 1u32 << b;
                         }
@@ -443,13 +443,14 @@ pub(super) fn pass_regalloc(
             let (op, mut a, mut b, mut c, mut imm) = decode_insn(scratch_code[base + pc]);
             match op {
                 OP_JMP | OP_RET_VOID | OP_TRAP => {}
-                OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
+                OP_LOAD_IMM | OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET | OP_ALLOCA | OP_RODATA_ADDR => {
                     a = remap[a as usize];
                 }
                 OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_STORE64 | OP_LOAD8
                 | OP_STORE8 | OP_ADD_IMM | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND
                 | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM
-                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+                | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT
+                | OP_UDIV_IMM | OP_UMOD_IMM => {
                     a = remap[a as usize];
                     b = remap[b as usize];
                 }

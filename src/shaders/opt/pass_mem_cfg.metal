@@ -15,6 +15,38 @@ static void opt_step_mem_cfg(
     uint                 mod_stamp,
     thread OptIterState& st
 ) {
+    if (op == OP_LOAD_IDX64 && c < OPT_TRACK_REGS && opt_is_bit(st.const_bits, c)) {
+        long cv = st.const_val[c];
+        if (cv >= 0L && cv < 4096L) {
+            op = OP_LOAD64;
+            imm = int(cv * 8L);
+            scratch_code[base + pc] = encode_insn(OP_LOAD64, a, b, 0u, imm);
+        }
+    } else if (op == OP_STORE_IDX64 && b < OPT_TRACK_REGS && opt_is_bit(st.const_bits, b)) {
+        long bv = st.const_val[b];
+        if (bv >= 0L && bv < 4096L) {
+            op = OP_STORE64;
+            b = c;
+            imm = int(bv * 8L);
+            scratch_code[base + pc] = encode_insn(OP_STORE64, a, b, 0u, imm);
+        }
+    } else if (op == OP_LOAD_IDX8 && c < OPT_TRACK_REGS && opt_is_bit(st.const_bits, c)) {
+        long cv = st.const_val[c];
+        if (cv >= 0L && cv < 4096L) {
+            op = OP_LOAD8;
+            imm = int(cv);
+            scratch_code[base + pc] = encode_insn(OP_LOAD8, a, b, 0u, imm);
+        }
+    } else if (op == OP_STORE_IDX8 && imm == 0 && b < OPT_TRACK_REGS && opt_is_bit(st.const_bits, b)) {
+        long bv = st.const_val[b];
+        if (bv >= 0L && bv < 4096L) {
+            op = OP_STORE8;
+            b = c;
+            imm = int(bv);
+            scratch_code[base + pc] = encode_insn(OP_STORE8, a, b, 0u, imm);
+        }
+    }
+
     if (op == OP_LOAD64) {
         if (b < OPT_TRACK_REGS && opt_is_bit(st.mem.add_imm_bits, b) &&
             uint(st.mem.add_imm_src[b]) < OPT_TRACK_REGS &&
@@ -487,7 +519,7 @@ static void opt_step_mem_cfg(
                 for (uint q = sm.t_pc + 1u; q < clear_end; q++) {
                     scratch_code[base + q] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
                 }
-                opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, ret_r, mod_stamp);
+                opt_clear_forward_state(st);
                 pc = sm.m_pc - 1u;
                 return;
             }
@@ -640,7 +672,8 @@ static void opt_step_mem_cfg(
             // Dominating unsigned loop guard proves `(u64)r[a] < (u64)len`!
             scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
         } else if (opt_mem_has_chk(st.mem, a, 0, b, eff_imm, eff_const ? 1 : 0) ||
-                   (sym_a != a && opt_mem_has_chk(st.mem, sym_a, sym_off, b, eff_imm, eff_const ? 1 : 0))) {
+                   (sym_a != a && opt_mem_has_chk(st.mem, sym_a, sym_off, b, eff_imm, eff_const ? 1 : 0)) ||
+                   (c == 0u && (opt_has_entry_chk(st, a, b) || opt_has_transitive_entry_chk(st, a, b)))) {
             scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
         } else {
             if (c == 0u && lc && lv >= 0L && lv <= 2147483647L) {
@@ -652,27 +685,17 @@ static void opt_step_mem_cfg(
                     opt_mem_record_chk(st.mem, sym_a, sym_off, b, eff_imm, eff_const ? 1 : 0);
                 }
             }
+            if (c == 0u && st.backedge_to_0 == 0 && pc < st.entry_end_pc &&
+                a < OPT_TRACK_REGS && b < OPT_TRACK_REGS &&
+                uint(st.last_def_pc[a]) <= pc && uint(st.last_def_pc[b]) <= pc) {
+                opt_record_entry_chk(st, a, b);
+            }
         }
         return;
     }
 
-    if (op == OP_CALL || op == OP_EXTERN_CALL) {
-        st.const_bits[0] = 0u; st.const_bits[1] = 0u;
-        st.copy_bits[0]  = 0u; st.copy_bits[1]  = 0u;
-        st.ub_bits[0]    = 0u; st.ub_bits[1]    = 0u;
-        st.add_bits[0]   = 0u; st.add_bits[1]   = 0u;
-        for (uint r = 0u; r < OPT_TRACK_REGS; r++) {
-            st.zero_hi[r] = 0;
-            st.shift_kind[r] = 0;
-            st.last_mod_pc[r] = 0;
-        }
-        opt_mem_clear_all(st.mem);
-        return;
-    }
-
-    if (op == OP_JMP || op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) {
-        st.ub_bits[0] = 0u; st.ub_bits[1] = 0u;
-        opt_mem_clear_on_target(st.mem);
+    if (op == OP_CALL || op == OP_EXTERN_CALL || op == OP_JMP || op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) {
+        opt_clear_forward_state(st);
         return;
     }
 

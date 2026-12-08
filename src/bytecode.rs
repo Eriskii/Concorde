@@ -237,6 +237,10 @@ pub const OP_POPCNT: u8 = 85; // c==0: (r[b] as u64).count_ones(); c==1: (r[b] a
 // Fused compare + branchless select (Milestone 21 -> ARM64 CMP/FCMP + CSEL/FCSEL in 2 insns!)
 // imm packs: lhs = imm & 0xFF, rhs = (imm >> 8) & 0xFF, flags = (imm >> 16) & 0xFF (CMP_COND_* | CMP_FLAG_*)
 pub const OP_CMP_SELECT: u8 = 86; // r[a] = if cmp(lhs, rhs, flags) { r[b] } else { r[c] }
+// Strength-reduced magic constant division/modulo & single-bit test-and-branch (Milestone 27)
+pub const OP_UDIV_IMM: u8 = 87; // r[a] = (r[b] as u64 / imm32 as u32 as u64) as i64 (0 <= r[b] < 2^63, 3 <= d < 2^31)
+pub const OP_UMOD_IMM: u8 = 88; // r[a] = (r[b] as u64 % imm32 as u32 as u64) as i64 (0 <= r[b] < 2^63, 3 <= d < 2^31)
+pub const OP_TBZ: u8 = 89; // bit = b & 63; if ((((r[a] as u64) >> bit) & 1) != 0) == (c != 0) { pc += imm32 }
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -470,6 +474,9 @@ pub fn op_name(op: u8) -> &'static str {
         OP_BSWAP => "BSWAP",
         OP_POPCNT => "POPCNT",
         OP_CMP_SELECT => "CMP_SELECT",
+        OP_UDIV_IMM => "UDIV_IMM",
+        OP_UMOD_IMM => "UMOD_IMM",
+        OP_TBZ => "TBZ",
         _ => "UNKNOWN_OP",
     }
 }

@@ -1,9 +1,63 @@
 //! Pass 2a + 2b (ALU): Copy prop, constant folding, strength reduction, bit intrinsics, MADD/ROR fusion (1:1 mirror of `pass_alu.metal`).
 
 use super::OPT_TRACK_REGS;
-use super::analysis::{OptIterState, invalidate_reg, resolve_copy};
+use super::analysis::{OptIterState, invalidate_reg, is_dead_from, match_select_diamond, resolve_copy};
 use super::inline_pass::{fits_i32, is_bit, set_bit, val_bit_width};
 use crate::bytecode::*;
+
+/// Fuse `(src & (1 << bit)) ==/!= 0` + branch (`OP_JZ`/`OP_JNZ`/`OP_CMP_JZ(a, #0, EQ|NE)`)
+/// into a single `OP_TBZ` on `iter_idx >= 1` (after iter 0 if-conversion / select-diamond fusion).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fuse_tbz(
+    scratch_code: &mut [u64],
+    base: usize,
+    n: usize,
+    pc: usize,
+    a: u8,
+    src: u8,
+    bit: u8,
+    st: &OptIterState,
+) -> Option<usize> {
+    if st.iter_idx < 2 {
+        return None;
+    }
+    let mut next_pc = pc + 1;
+    while next_pc < n && (scratch_code[base + next_pc] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, next_pc) {
+        next_pc += 1;
+    }
+    if next_pc >= n || is_bit(&st.leader_bits, next_pc) {
+        return None;
+    }
+    let (nop, na, nb, nc, jrel) = decode_insn(scratch_code[base + next_pc]);
+    let is_nz = if (nop == OP_JZ || nop == OP_JNZ)
+        && na == a
+        && match_select_diamond(scratch_code, base, n, &st.target_bits, next_pc).is_none()
+    {
+        nop == OP_JNZ
+    } else if nop == OP_CMP_JZ
+        && na == a
+        && (nc & (CMP_FLAG_FLOAT | CMP_FLAG_IMM_SH12)) == 0
+        && (nc & CMP_FLAG_IMM8) != 0
+        && nb == 0
+        && ((nc & 7) == CMP_COND_EQ || (nc & 7) == CMP_COND_NE)
+    {
+        !(((nc & 7) == CMP_COND_NE) ^ ((nc & CMP_FLAG_JNZ) != 0))
+    } else {
+        return None;
+    };
+    let jtgt = (next_pc as i32) + jrel;
+    let dead_after = st.use_cnt[a as usize] == 1
+        || (jtgt >= 0
+            && (jtgt as usize) < n
+            && is_dead_from(scratch_code, base, n, &st.leader_bits, next_pc + 1, a)
+            && is_dead_from(scratch_code, base, n, &st.leader_bits, jtgt as usize, a));
+    if !dead_after {
+        return None;
+    }
+    scratch_code[base + next_pc] = encode_insn(OP_TBZ, src, bit & 63, u8::from(is_nz), jrel);
+    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+    Some(next_pc)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_alu(
@@ -71,7 +125,7 @@ fn step_alu_inner(
             OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
             | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
             | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
-            | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+            | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
                 let nb = resolve_copy(&st.copy_bits, &st.copy_src, b);
                 if nb != b {
                     b = nb;
@@ -127,7 +181,7 @@ fn step_alu_inner(
                     changed_ops = true;
                 }
             }
-            OP_JZ | OP_JNZ | OP_RET => {
+            OP_JZ | OP_JNZ | OP_TBZ | OP_RET => {
                 let na = resolve_copy(&st.copy_bits, &st.copy_src, a);
                 if na != a {
                     a = na;
@@ -187,6 +241,18 @@ fn step_alu_inner(
         // 2b. Constant folding, strength reduction, ROR/IDX8 fusion, BCE, CMP_JZ fusion.
         if op == OP_LOAD_IMM {
             let mut v = imm as i64;
+            let next_is_hi32 = pc + 1 < n && !is_bit(&st.leader_bits, pc + 1) && {
+                let (nop, na, _, _, _) = decode_insn(scratch_code[base + pc + 1]);
+                nop == OP_LOAD_HI32 && na == a
+            };
+            if !next_is_hi32
+                && (a as usize) < OPT_TRACK_REGS
+                && is_bit(&st.const_bits, a as usize)
+                && st.const_val[a as usize] == v
+            {
+                scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                return true;
+            }
             invalidate_reg(
                 &mut st.const_bits,
                 &mut st.copy_bits,
@@ -455,18 +521,26 @@ fn step_alu_inner(
                                 st.shift_src_mod[au] = b_sm;
                             }
                         }
-                    } else if au < OPT_TRACK_REGS {
-                        st.zero_hi[au] = k as u8;
-                        if k == 32 && b_sk == 3 && b_ss != a {
-                            st.shift_kind[au] = 4;
-                            st.shift_src[au] = b_ss;
-                            st.shift_amt[au] = b_sa;
-                            st.shift_src_mod[au] = b_sm;
-                        } else if k == 32 && bu < OPT_TRACK_REGS && a != b {
-                            st.shift_kind[au] = 5;
-                            st.shift_src[au] = b;
-                            st.shift_amt[au] = 0;
-                            st.shift_src_mod[au] = b_mod;
+                    } else {
+                        if k == 1 {
+                            if let Some(next_pc) = try_fuse_tbz(scratch_code, base, n, pc, a, b, 0, st) {
+                                pc = next_pc;
+                                return true;
+                            }
+                        }
+                        if au < OPT_TRACK_REGS {
+                            st.zero_hi[au] = k as u8;
+                            if k == 32 && b_sk == 3 && b_ss != a {
+                                st.shift_kind[au] = 4;
+                                st.shift_src[au] = b_ss;
+                                st.shift_amt[au] = b_sa;
+                                st.shift_src_mod[au] = b_sm;
+                            } else if k == 32 && bu < OPT_TRACK_REGS && a != b {
+                                st.shift_kind[au] = 5;
+                                st.shift_src[au] = b;
+                                st.shift_amt[au] = 0;
+                                st.shift_src_mod[au] = b_mod;
+                            }
                         }
                     }
                 }
@@ -631,8 +705,55 @@ fn step_alu_inner(
             return true;
         }
 
+        if matches!(op, OP_UDIV_IMM | OP_UMOD_IMM) {
+            let bu = b as usize;
+            let au = a as usize;
+            let b_const = bu < OPT_TRACK_REGS && is_bit(&st.const_bits, bu);
+            let bv = if b_const { st.const_val[bu] } else { 0 };
+            let b_zh = if bu < OPT_TRACK_REGS { st.zero_hi[bu] } else { 0 };
+            invalidate_reg(
+                &mut st.const_bits,
+                &mut st.copy_bits,
+                &st.copy_src,
+                &mut st.ub_bits,
+                &mut st.zero_hi,
+                &mut st.shift_kind,
+                &mut st.add_bits,
+                &mut st.last_mod_pc,
+                &mut st.mem,
+                a,
+                mod_stamp,
+            );
+            let d = (imm as u32) as u64;
+            if b_const && d > 0 {
+                let bu64 = bv as u64;
+                let rv = if op == OP_UDIV_IMM { (bu64 / d) as i64 } else { (bu64 % d) as i64 };
+                if fits_i32(rv) {
+                    scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0, 0, rv as i32);
+                    if au < OPT_TRACK_REGS {
+                        set_bit(&mut st.const_bits, au);
+                        st.const_val[au] = rv;
+                        st.zero_hi[au] = val_bit_width(rv);
+                    }
+                    return true;
+                }
+            }
+            if au < OPT_TRACK_REGS && d > 0 {
+                if op == OP_UMOD_IMM {
+                    st.zero_hi[au] = val_bit_width((d - 1) as i64);
+                } else if b_zh != 0 {
+                    st.zero_hi[au] = b_zh;
+                }
+            }
+            return true;
+        }
+
         if (op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR) {
-            super::pass_alu_bin::step_alu_binop(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st);
+            if let Some(next_pc) =
+                super::pass_alu_bin::step_alu_binop(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st)
+            {
+                pc = next_pc;
+            }
             return true;
         }
         false

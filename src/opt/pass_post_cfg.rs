@@ -41,7 +41,7 @@ pub(super) fn pass_post_cfg(
         if op == OP_ALLOCA {
             has_alloca = true;
         }
-        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
             let old_t = (pc as i32) + imm;
             let new_t = if old_t >= 0 && (old_t as usize) < n { old_to_new[old_t as usize] as usize } else { live };
             let new_rel = (new_t as i32) - (out_pc as i32);
@@ -66,7 +66,7 @@ pub(super) fn pass_post_cfg(
             let mut in_loop = false;
             for j in (apc + 1)..live {
                 let (jop, _, _, _, jimm) = decode_insn(scratch_code[base + j]);
-                if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                     let t = (j as i32) + jimm;
                     if t >= 0 && (t as usize) <= apc {
                         in_loop = true;
@@ -185,7 +185,7 @@ pub(super) fn pass_post_cfg(
                 for new_pc in 1..live {
                     let w = scratch_code[base + new_pc];
                     let (op, a, b, c, imm) = decode_insn(w);
-                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                         let old_pc = if new_pc <= apc { new_pc - 1 } else { new_pc };
                         let old_t = (old_pc as i32) + imm;
                         let new_t = if old_t < (apc as i32) {
@@ -224,7 +224,9 @@ pub(super) fn pass_post_cfg(
                 let mut ret_targeted = false;
                 for pc in 0..live {
                     let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
-                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) && (pc as i32) + imm == (tidx + 1) as i32 {
+                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ)
+                        && (pc as i32) + imm == (tidx + 1) as i32
+                    {
                         ret_targeted = true;
                         break;
                     }
@@ -253,7 +255,9 @@ pub(super) fn pass_post_cfg(
                     scratch_code[base + new_ret_pc] = encode_insn(OP_RET_VOID, 0, 0, 0, 0);
                     for pc in 0..tidx {
                         let (op, a, b, c, imm) = decode_insn(scratch_code[base + pc]);
-                        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) && (pc as i32) + imm == (tidx + 1) as i32 {
+                        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ)
+                            && (pc as i32) + imm == (tidx + 1) as i32
+                        {
                             scratch_code[base + pc] = encode_insn(op, a, b, c, (new_ret_pc as i32) - (pc as i32));
                         }
                     }
@@ -311,7 +315,7 @@ pub(super) fn pass_post_cfg(
                             body_ok = false;
                             break;
                         }
-                        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                             let t = (pc as i32) + imm;
                             if t <= 2 || t >= (live as i32) - 2 {
                                 body_ok = false;
@@ -374,7 +378,7 @@ pub(super) fn pass_post_cfg(
         set_bit(&mut leader_bits, 0);
         for pc in 0..live {
             let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
-            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                 let t = (pc as i32) + imm;
                 if t >= 0 && (t as usize) < live {
                     set_bit(&mut leader_bits, t as usize);
@@ -451,7 +455,7 @@ pub(super) fn pass_post_cfg(
                         dead = true;
                         break;
                     }
-                    if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_RET | OP_RET_VOID) {
+                    if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ | OP_RET | OP_RET_VOID) {
                         break;
                     }
                     if insn_def(qw) == Some(r) {
@@ -501,7 +505,7 @@ pub(super) fn pass_post_cfg(
                                     dead_t = true;
                                     break;
                                 }
-                                if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_RET | OP_RET_VOID) {
+                                if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ | OP_RET | OP_RET_VOID) {
                                     break;
                                 }
                                 if insn_def(qw) == Some(def_r) {
@@ -532,7 +536,7 @@ pub(super) fn pass_post_cfg(
             if op == OP_NOP {
                 continue;
             }
-            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                 let old_t = (pc as i32) + imm;
                 let new_t =
                     if old_t >= 0 && (old_t as usize) < live { old_to_new[old_t as usize] as usize } else { live2 };
@@ -552,7 +556,7 @@ pub(super) fn pass_post_cfg(
         let mut tgt_bits = [0u32; 64];
         for pc in 0..live {
             let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
-            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                 let t = (pc as i32) + imm;
                 if t >= 0 && (t as usize) < live {
                     set_bit(&mut tgt_bits, t as usize);
@@ -579,8 +583,10 @@ pub(super) fn pass_post_cfg(
                 }
                 let qw = scratch_code[base + q];
                 let (qop, qa, _, _, _) = decode_insn(qw);
-                if matches!(qop, OP_CALL | OP_EXTERN_CALL | OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_RET_VOID | OP_TRAP)
-                {
+                if matches!(
+                    qop,
+                    OP_CALL | OP_EXTERN_CALL | OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ | OP_RET_VOID | OP_TRAP
+                ) {
                     break;
                 }
                 if insn_reads(qw, a) {
@@ -628,7 +634,7 @@ pub(super) fn pass_post_cfg(
                     let qw = scratch_code[base + q];
                     let (qop, mut qa, mut qb, mut qc, mut qimm) = decode_insn(qw);
                     match qop {
-                        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => {
+                        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => {
                             if qa == a {
                                 qa = b;
                             }
@@ -636,7 +642,8 @@ pub(super) fn pass_post_cfg(
                         OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
                         | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
                         | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM
-                        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+                        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT
+                        | OP_UDIV_IMM | OP_UMOD_IMM => {
                             if qb == a {
                                 qb = b;
                             }
@@ -745,6 +752,9 @@ pub(super) fn pass_post_cfg(
             let inv_hc = hc ^ CMP_FLAG_JNZ;
             let new_rel = ((hdr + 1) as i32) - (jpc as i32);
             scratch_code[base + jpc] = encode_insn(OP_CMP_JZ, ha, hb, inv_hc, new_rel);
+        } else if hop == OP_TBZ && (hdr as i32) + himm == (jpc as i32) + 1 {
+            let new_rel = ((hdr + 1) as i32) - (jpc as i32);
+            scratch_code[base + jpc] = encode_insn(OP_TBZ, ha, hb, hc ^ 1, new_rel);
         }
     }
     (live, max_reg_plus1, false)

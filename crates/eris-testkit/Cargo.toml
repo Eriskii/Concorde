@@ -1,0 +1,18 @@
+[package]
+name = "eris-testkit"
+version = "0.1.0"
+description = "Test corpora, rustc correctness oracle and differential runner for ErisRustCompiler"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "eris_testkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eris-testkit"
+path = "src/main.rs"
+
+# No dependencies on purpose: std threads, hand-written JSON and SHA-256.
+[dependencies]

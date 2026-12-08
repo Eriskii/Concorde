@@ -1,0 +1,751 @@
+//! Pass 3: NOP compaction, loop-invariant alloca hoisting, TRE, post-TRE cleanup, call coalescing, and backedge inversion (1:1 mirror of `pass_post_cfg.metal`).
+
+use super::analysis::{OptIterState, count_uses, insn_def, insn_reads, is_dead_from, is_pure_def, resolve_copy};
+use super::inline_pass::{clr_bit, is_bit, scan_max_reg_plus1, set_bit, shift_regs_ge};
+use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS, OPT_TRE_SLACK, OptFnMeta};
+use crate::bytecode::*;
+
+pub(super) fn pass_post_cfg(
+    scratch_code: &mut [u64],
+    base: usize,
+    n: usize,
+    fn_meta: OptFnMeta,
+    st: &mut OptIterState,
+) -> (usize, u32, bool) {
+    let mut leader_bits = [0u32; 64];
+    let mut copy_src = [0u8; OPT_TRACK_REGS];
+    let mut use_cnt = [0u16; 256];
+    let _ = st;
+    // 3. Compact OP_NOPs, remap relative jumps, and compute tight `max_regs`.
+    let mut old_to_new = [0u16; OPT_MAX_FN_INSNS];
+    let mut live = 0usize;
+    for pc in 0..n {
+        old_to_new[pc] = live as u16;
+        if (scratch_code[base + pc] & 0xFF) as u8 != OP_NOP {
+            live += 1;
+        }
+    }
+    if live == 0 {
+        scratch_code[base] = encode_insn(OP_RET_VOID, 0, 0, 0, 0);
+        return (1, fn_meta.param_count.max(1), true);
+    }
+
+    let mut has_alloca = false;
+    let mut out_pc = 0usize;
+    for pc in 0..n {
+        let mut w = scratch_code[base + pc];
+        let (op, a, b, c, imm) = decode_insn(w);
+        if op == OP_NOP {
+            continue;
+        }
+        if op == OP_ALLOCA {
+            has_alloca = true;
+        }
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+            let old_t = (pc as i32) + imm;
+            let new_t = if old_t >= 0 && (old_t as usize) < n { old_to_new[old_t as usize] as usize } else { live };
+            let new_rel = (new_t as i32) - (out_pc as i32);
+            w = encode_insn(op, a, b, c, new_rel);
+        }
+        scratch_code[base + out_pc] = w;
+        out_pc += 1;
+    }
+    let mut max_reg_plus1 = scan_max_reg_plus1(scratch_code, base, live, fn_meta.param_count);
+
+    // 3a. Loop-invariant OP_ALLOCA hoisting when immediately overwritten by a full `[val; N]` STORE_IDX64 loop.
+    if has_alloca && live >= 6 && live <= OPT_MAX_FN_INSNS {
+        let mut hoisted = 0usize;
+        for apc in 1..live {
+            if hoisted >= 4 {
+                break;
+            }
+            let (aop, aa, _, _, asz) = decode_insn(scratch_code[base + apc]);
+            if aop != OP_ALLOCA || asz <= 0 || (aa as u32) < fn_meta.param_count {
+                continue;
+            }
+            let mut in_loop = false;
+            for j in (apc + 1)..live {
+                let (jop, _, _, _, jimm) = decode_insn(scratch_code[base + j]);
+                if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                    let t = (j as i32) + jimm;
+                    if t >= 0 && (t as usize) <= apc {
+                        in_loop = true;
+                        break;
+                    }
+                }
+            }
+            if !in_loop {
+                continue;
+            }
+            let mut reg_ok = true;
+            for pc in 0..live {
+                if pc == apc {
+                    continue;
+                }
+                let w = scratch_code[base + pc];
+                let wop = (w & 0xFF) as u8;
+                if insn_def(w) == Some(aa) || (wop == OP_LOAD_HI32 && ((w >> 8) & 0xFF) as u8 == aa) {
+                    reg_ok = false;
+                    break;
+                }
+                if pc < apc && insn_reads(w, aa) {
+                    reg_ok = false;
+                    break;
+                }
+            }
+            if !reg_ok {
+                continue;
+            }
+            let mut c_reg = [0u8; 16];
+            let mut c_val = [0i64; 16];
+            let mut c_valid = 0u32;
+            let mut c_cnt = 0usize;
+            let mut full_overwrite = false;
+            let scan_end = live.min(apc + 12);
+            for q in (apc + 1)..scan_end {
+                let qw = scratch_code[base + q];
+                let (qop, qa, qb, qc, qimm) = decode_insn(qw);
+                if qop == OP_CMP_JZ {
+                    if q + 3 < live
+                        && (qc & (CMP_FLAG_FLOAT | CMP_FLAG_JNZ)) == 0
+                        && qimm == 4
+                        && ((qc & 7) == CMP_COND_LT || (qc & 7) == CMP_COND_LE)
+                    {
+                        let (sop, sa, sb, _, _) = decode_insn(scratch_code[base + q + 1]);
+                        let (iop, ia, ib, _, iimm) = decode_insn(scratch_code[base + q + 2]);
+                        let (jop, _, _, _, jimm) = decode_insn(scratch_code[base + q + 3]);
+                        if (sop == OP_STORE_IDX64 || sop == OP_STORE_IDX8)
+                            && sa == aa
+                            && sb == qa
+                            && iop == OP_ADD_IMM
+                            && ia == qa
+                            && ib == qa
+                            && iimm == 1
+                            && jop == OP_JMP
+                            && jimm == -3
+                        {
+                            let elem_bytes = if sop == OP_STORE_IDX64 { 8i64 } else { 1i64 };
+                            let mut idx_is_zero = false;
+                            for ci in 0..c_cnt {
+                                if (c_valid & (1u32 << ci)) != 0 && c_reg[ci] == qa && c_val[ci] == 0 {
+                                    idx_is_zero = true;
+                                    break;
+                                }
+                            }
+                            let mut bound_ok = false;
+                            let mut k_val = 0i64;
+                            if (qc & CMP_FLAG_IMM8) != 0 {
+                                k_val = if (qc & CMP_FLAG_IMM_SH12) != 0 { (qb as i64) << 12 } else { qb as i64 };
+                                bound_ok = true;
+                            } else {
+                                for ci in 0..c_cnt {
+                                    if (c_valid & (1u32 << ci)) != 0 && c_reg[ci] == qb {
+                                        k_val = c_val[ci];
+                                        bound_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if idx_is_zero && bound_ok {
+                                let excl = if (qc & 7) == CMP_COND_LT { k_val } else { k_val + 1 };
+                                if excl > 0 && excl * elem_bytes >= (asz as i64) {
+                                    full_overwrite = true;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                if is_pure_def(qop) && !insn_reads(qw, aa) {
+                    for ci in 0..c_cnt {
+                        if (c_valid & (1u32 << ci)) != 0 && c_reg[ci] == qa {
+                            c_valid &= !(1u32 << ci);
+                        }
+                    }
+                    let next_hi32 = q + 1 < live
+                        && ((scratch_code[base + q + 1] & 0xFF) as u8) == OP_LOAD_HI32
+                        && (((scratch_code[base + q + 1] >> 8) & 0xFF) as u8) == qa;
+                    if qop == OP_LOAD_IMM && !next_hi32 && c_cnt < 16 {
+                        c_reg[c_cnt] = qa;
+                        c_val[c_cnt] = qimm as i64;
+                        c_valid |= 1u32 << c_cnt;
+                        c_cnt += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if full_overwrite {
+                let mut carry = scratch_code[base + apc];
+                for i in 0..=apc {
+                    let tmp = scratch_code[base + i];
+                    scratch_code[base + i] = carry;
+                    carry = tmp;
+                }
+                for new_pc in 1..live {
+                    let w = scratch_code[base + new_pc];
+                    let (op, a, b, c, imm) = decode_insn(w);
+                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                        let old_pc = if new_pc <= apc { new_pc - 1 } else { new_pc };
+                        let old_t = (old_pc as i32) + imm;
+                        let new_t = if old_t < (apc as i32) {
+                            old_t + 1
+                        } else if old_t == (apc as i32) {
+                            (apc as i32) + 1
+                        } else {
+                            old_t
+                        };
+                        scratch_code[base + new_pc] = encode_insn(op, a, b, c, new_t - (new_pc as i32));
+                    }
+                }
+                hoisted += 1;
+            }
+        }
+    }
+
+    // 3b. Tail-Recursion Elimination (only when no OP_ALLOCA).
+    let scratch_cap = n + OPT_TRE_SLACK;
+    let mut did_tre = false;
+    if !has_alloca && fn_meta.param_count <= 4 && live >= 3 {
+        let mut tail_idx: Option<(usize, u8)> = None;
+        if live >= 2 {
+            let (cop, ca, _, cc, cimm) = decode_insn(scratch_code[base + live - 2]);
+            if cop == OP_CALL && (cimm as u32) == (base as u32) && (cc as u32) == fn_meta.param_count {
+                let (lop, la, _, _, _) = decode_insn(scratch_code[base + live - 1]);
+                if lop == OP_RET_VOID || (lop == OP_RET && la == ca) {
+                    tail_idx = Some((live - 2, lop));
+                }
+            }
+        }
+        if let Some((tidx, tail_lop)) = tail_idx {
+            let (_, _, arg_base, _, _) = decode_insn(scratch_code[base + tidx]);
+            let argc = fn_meta.param_count as usize;
+            if (arg_base as usize) >= argc || arg_base == 0 {
+                let mut ret_targeted = false;
+                for pc in 0..live {
+                    let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
+                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) && (pc as i32) + imm == (tidx + 1) as i32 {
+                        ret_targeted = true;
+                        break;
+                    }
+                }
+                if !ret_targeted && tidx + argc + 1 <= scratch_cap {
+                    let mut wp = tidx;
+                    for k in 0..(argc as u8) {
+                        if arg_base + k != k {
+                            scratch_code[base + wp] = encode_insn(OP_MOV, k, arg_base + k, 0, 0);
+                            wp += 1;
+                        }
+                    }
+                    scratch_code[base + wp] = encode_insn(OP_JMP, 0, 0, 0, -(wp as i32));
+                    live = wp + 1;
+                    did_tre = true;
+                } else if ret_targeted && tail_lop == OP_RET_VOID && tidx + argc + 2 <= scratch_cap {
+                    let mut wp = tidx;
+                    for k in 0..(argc as u8) {
+                        if arg_base + k != k {
+                            scratch_code[base + wp] = encode_insn(OP_MOV, k, arg_base + k, 0, 0);
+                            wp += 1;
+                        }
+                    }
+                    scratch_code[base + wp] = encode_insn(OP_JMP, 0, 0, 0, -(wp as i32));
+                    let new_ret_pc = wp + 1;
+                    scratch_code[base + new_ret_pc] = encode_insn(OP_RET_VOID, 0, 0, 0, 0);
+                    for pc in 0..tidx {
+                        let (op, a, b, c, imm) = decode_insn(scratch_code[base + pc]);
+                        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) && (pc as i32) + imm == (tidx + 1) as i32 {
+                            scratch_code[base + pc] = encode_insn(op, a, b, c, (new_ret_pc as i32) - (pc as i32));
+                        }
+                    }
+                    live = new_ret_pc + 1;
+                    did_tre = true;
+                }
+            }
+        } else if live >= 6
+            && live <= 64
+            && fn_meta.param_count >= 1
+            && live + (fn_meta.param_count as usize) + 3 <= scratch_cap
+            && max_reg_plus1 < 254
+        {
+            let (op0, a0, b0, c0, imm0) = decode_insn(scratch_code[base]);
+            let (op1, a1, _, _, _) = decode_insn(scratch_code[base + 1]);
+            let (cop, ca, cb, cc, cimm) = decode_insn(scratch_code[base + live - 3]);
+            let (aop, oa, ob, oc, _) = decode_insn(scratch_code[base + live - 2]);
+            let (rop, ra, _, _, _) = decode_insn(scratch_code[base + live - 1]);
+            let assoc_ok = matches!(aop, OP_ADD | OP_MUL | OP_BIT_OR | OP_BIT_XOR);
+            let p_lim = fn_meta.param_count as u8;
+            let head_ok = op0 == OP_CMP_JZ
+                && imm0 == 2
+                && a0 < p_lim
+                && ((c0 & CMP_FLAG_IMM8) != 0 || b0 < p_lim)
+                && op1 == OP_RET
+                && a1 < p_lim;
+            let tail_ok = cop == OP_CALL
+                && (cimm as u32) == (base as u32)
+                && cc == p_lim
+                && (cb >= p_lim || cb == 0)
+                && assoc_ok
+                && rop == OP_RET
+                && ra == oa;
+            let r_other = if tail_ok {
+                if ob == ca && oc != ca {
+                    Some(oc)
+                } else if oc == ca && ob != ca {
+                    Some(ob)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if head_ok && tail_ok {
+                if let Some(ro) = r_other {
+                    let mut body_ok = true;
+                    for pc in 2..(live - 1) {
+                        let (op, _, b, c, imm) = decode_insn(scratch_code[base + pc]);
+                        if matches!(op, OP_RET | OP_RET_VOID) {
+                            body_ok = false;
+                            break;
+                        }
+                        if matches!(op, OP_CALL | OP_EXTERN_CALL) && c > 0 && b < p_lim {
+                            body_ok = false;
+                            break;
+                        }
+                        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                            let t = (pc as i32) + imm;
+                            if t <= 2 || t >= (live as i32) - 2 {
+                                body_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if body_ok {
+                        let body_len = (live - 3) - 2;
+                        let mut tmp_body = [0u64; 64];
+                        for k in 0..body_len {
+                            tmp_body[k] = shift_regs_ge(scratch_code[base + 2 + k], p_lim);
+                        }
+                        let r_acc = p_lim;
+                        let r_other_s = if ro >= p_lim { ro + 1 } else { ro };
+                        let id_val = if aop == OP_MUL { 1 } else { 0 };
+                        scratch_code[base + 2] = encode_insn(OP_LOAD_IMM, r_acc, 0, 0, id_val);
+                        for k in 0..body_len {
+                            scratch_code[base + 3 + k] = tmp_body[k];
+                        }
+                        let mut wp = 3 + body_len;
+                        let arg_base = if cb >= p_lim { cb + 1 } else { cb };
+                        if r_other_s >= p_lim {
+                            for k in 0..p_lim {
+                                if arg_base + k != k {
+                                    scratch_code[base + wp] = encode_insn(OP_MOV, k, arg_base + k, 0, 0);
+                                    wp += 1;
+                                }
+                            }
+                            scratch_code[base + wp] = encode_insn(aop, r_acc, r_acc, r_other_s, 0);
+                            wp += 1;
+                        } else {
+                            scratch_code[base + wp] = encode_insn(aop, r_acc, r_acc, r_other_s, 0);
+                            wp += 1;
+                            for k in 0..p_lim {
+                                if arg_base + k != k {
+                                    scratch_code[base + wp] = encode_insn(OP_MOV, k, arg_base + k, 0, 0);
+                                    wp += 1;
+                                }
+                            }
+                        }
+                        scratch_code[base + wp] = encode_insn(OP_CMP_JZ, a0, b0, c0, 3 - (wp as i32));
+                        wp += 1;
+                        scratch_code[base + wp] = encode_insn(aop, r_acc, a1, r_acc, 0);
+                        wp += 1;
+                        scratch_code[base + wp] = encode_insn(OP_RET, r_acc, 0, 0, 0);
+                        wp += 1;
+                        live = wp;
+                        max_reg_plus1 += 1;
+                        did_tre = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3c. Post-TRE local copy-prop + dead-MOV + adjacent temp-MOV folding & re-compaction.
+    if did_tre && live <= OPT_MAX_FN_INSNS {
+        leader_bits.fill(0);
+        set_bit(&mut leader_bits, 0);
+        for pc in 0..live {
+            let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                let t = (pc as i32) + imm;
+                if t >= 0 && (t as usize) < live {
+                    set_bit(&mut leader_bits, t as usize);
+                }
+                if pc + 1 < live {
+                    set_bit(&mut leader_bits, pc + 1);
+                }
+            }
+        }
+        let mut copy_bits = [0u32; 2];
+        for pc in 0..live {
+            if is_bit(&leader_bits, pc) {
+                copy_bits = [0; 2];
+            }
+            let w = scratch_code[base + pc];
+            let (op, a, b, _, _) = decode_insn(w);
+            if op == OP_NOP {
+                continue;
+            }
+            if op == OP_MOV {
+                let rb = resolve_copy(&copy_bits, &copy_src, b);
+                if a == rb {
+                    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                } else {
+                    scratch_code[base + pc] = encode_insn(OP_MOV, a, rb, 0, 0);
+                    if (a as usize) < OPT_TRACK_REGS {
+                        clr_bit(&mut copy_bits, a as usize);
+                    }
+                    for k in 0..OPT_TRACK_REGS {
+                        if is_bit(&copy_bits, k) && copy_src[k] == a {
+                            clr_bit(&mut copy_bits, k);
+                        }
+                    }
+                    if (a as usize) < OPT_TRACK_REGS && (rb as usize) < OPT_TRACK_REGS {
+                        set_bit(&mut copy_bits, a as usize);
+                        copy_src[a as usize] = rb;
+                    }
+                }
+            } else if op == OP_CALL || op == OP_EXTERN_CALL {
+                copy_bits = [0; 2];
+            } else if let Some(dr) = insn_def(w) {
+                if (dr as usize) < OPT_TRACK_REGS {
+                    clr_bit(&mut copy_bits, dr as usize);
+                }
+                for k in 0..OPT_TRACK_REGS {
+                    if is_bit(&copy_bits, k) && copy_src[k] == dr {
+                        clr_bit(&mut copy_bits, k);
+                    }
+                }
+            }
+        }
+        count_uses(scratch_code, base, live, &leader_bits, &mut use_cnt);
+        for pc in 0..live {
+            let w = scratch_code[base + pc];
+            let (op, r, _, _, _) = decode_insn(w);
+            if op != OP_MOV {
+                continue;
+            }
+            let mut dead = use_cnt[r as usize] == 0 || is_dead_from(scratch_code, base, live, &leader_bits, pc + 1, r);
+            if !dead && (r as u32) >= fn_meta.param_count {
+                for q in (pc + 1)..live {
+                    if q > pc + 1 && is_bit(&leader_bits, q) {
+                        break;
+                    }
+                    let qw = scratch_code[base + q];
+                    let (qop, _, _, _, qimm) = decode_insn(qw);
+                    if qop == OP_NOP {
+                        continue;
+                    }
+                    if insn_reads(qw, r) {
+                        break;
+                    }
+                    if qop == OP_JMP && (q as i32) + qimm == 0 {
+                        dead = true;
+                        break;
+                    }
+                    if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_RET | OP_RET_VOID) {
+                        break;
+                    }
+                    if insn_def(qw) == Some(r) {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            if dead {
+                scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+            }
+        }
+        count_uses(scratch_code, base, live, &leader_bits, &mut use_cnt);
+        for pc in 0..live {
+            let w = scratch_code[base + pc];
+            let op = (w & 0xFF) as u8;
+            if op == OP_NOP {
+                continue;
+            }
+            if let Some(def_r) = insn_def(w) {
+                let mut next_pc = pc + 1;
+                while next_pc < live
+                    && (scratch_code[base + next_pc] & 0xFF) as u8 == OP_NOP
+                    && !is_bit(&leader_bits, next_pc)
+                {
+                    next_pc += 1;
+                }
+                if next_pc < live && !is_bit(&leader_bits, next_pc) {
+                    let (nop, na, nb, _, _) = decode_insn(scratch_code[base + next_pc]);
+                    if nop == OP_MOV && nb == def_r && na != def_r {
+                        let mut dead_t = use_cnt[def_r as usize] == 1
+                            || is_dead_from(scratch_code, base, live, &leader_bits, next_pc + 1, def_r);
+                        if !dead_t && (def_r as u32) >= fn_meta.param_count {
+                            for q in (next_pc + 1)..live {
+                                if q > next_pc + 1 && is_bit(&leader_bits, q) {
+                                    break;
+                                }
+                                let qw = scratch_code[base + q];
+                                let (qop, _, _, _, qimm) = decode_insn(qw);
+                                if qop == OP_NOP {
+                                    continue;
+                                }
+                                if insn_reads(qw, def_r) {
+                                    break;
+                                }
+                                if qop == OP_JMP && (q as i32) + qimm == 0 {
+                                    dead_t = true;
+                                    break;
+                                }
+                                if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_RET | OP_RET_VOID) {
+                                    break;
+                                }
+                                if insn_def(qw) == Some(def_r) {
+                                    dead_t = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if dead_t {
+                            scratch_code[base + pc] = (w & !0xFF00) | ((na as u64) << 8);
+                            scratch_code[base + next_pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                        }
+                    }
+                }
+            }
+        }
+        let mut live2 = 0usize;
+        for pc in 0..live {
+            old_to_new[pc] = live2 as u16;
+            if (scratch_code[base + pc] & 0xFF) as u8 != OP_NOP {
+                live2 += 1;
+            }
+        }
+        let mut out2 = 0usize;
+        for pc in 0..live {
+            let mut w = scratch_code[base + pc];
+            let (op, a, b, c, imm) = decode_insn(w);
+            if op == OP_NOP {
+                continue;
+            }
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                let old_t = (pc as i32) + imm;
+                let new_t =
+                    if old_t >= 0 && (old_t as usize) < live { old_to_new[old_t as usize] as usize } else { live2 };
+                w = encode_insn(op, a, b, c, (new_t as i32) - (out2 as i32));
+            }
+            scratch_code[base + out2] = w;
+            out2 += 1;
+        }
+        live = live2;
+        max_reg_plus1 = scan_max_reg_plus1(scratch_code, base, live, fn_meta.param_count);
+    }
+
+    // 3d. Single-arg OP_CALL dst/arg coalescing (`CALL a = f(b)` -> `CALL b = f(b)` when `b > a`
+    // and `a`'s entire live range is a straight-line post-call segment) so `A64_FN_SCRATCH_X0`
+    // keeps both arg0 and return value directly in `x0` with ZERO MOVs around `BL`!
+    if live >= 2 && live <= OPT_MAX_FN_INSNS {
+        let mut tgt_bits = [0u32; 64];
+        for pc in 0..live {
+            let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
+            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                let t = (pc as i32) + imm;
+                if t >= 0 && (t as usize) < live {
+                    set_bit(&mut tgt_bits, t as usize);
+                }
+            }
+        }
+        for pc in 0..live {
+            let (op, a, b, c, imm) = decode_insn(scratch_code[base + pc]);
+            if op != OP_CALL
+                || c != 1
+                || a == b
+                || b <= a
+                || (a as u32) < fn_meta.param_count
+                || (b as u32) < fn_meta.param_count
+            {
+                continue;
+            }
+            // Find straight-line post-call segment where `a` is read.
+            let seg_lim = live.min(pc + 9);
+            let mut last_use_a = 0usize;
+            for q in (pc + 1)..seg_lim {
+                if is_bit(&tgt_bits, q) {
+                    break;
+                }
+                let qw = scratch_code[base + q];
+                let (qop, qa, _, _, _) = decode_insn(qw);
+                if matches!(qop, OP_CALL | OP_EXTERN_CALL | OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_RET_VOID | OP_TRAP)
+                {
+                    break;
+                }
+                if insn_reads(qw, a) {
+                    last_use_a = q;
+                }
+                if insn_def(qw) == Some(b) || (qop == OP_LOAD_HI32 && qa == b) {
+                    break;
+                }
+                if qop == OP_RET {
+                    break;
+                }
+            }
+            if last_use_a == 0 {
+                continue;
+            }
+            // Verify `a` is only defined at `pc` and only read in `(pc + 1)..=last_use_a`,
+            // and `b` is never read anywhere except `pc` and never defined in `(pc + 1)..=last_use_a`.
+            let mut ok = true;
+            for q in 0..live {
+                if q == pc {
+                    continue;
+                }
+                let qw = scratch_code[base + q];
+                let (qop, qa, _, _, _) = decode_insn(qw);
+                if insn_def(qw) == Some(a) || (qop == OP_LOAD_HI32 && qa == a) {
+                    ok = false;
+                    break;
+                }
+                if insn_reads(qw, b) {
+                    ok = false;
+                    break;
+                }
+                if (q <= pc || q > last_use_a) && insn_reads(qw, a) {
+                    ok = false;
+                    break;
+                }
+                if q > pc && q <= last_use_a && (insn_def(qw) == Some(b) || (qop == OP_LOAD_HI32 && qa == b)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                scratch_code[base + pc] = encode_insn(OP_CALL, b, b, 1, imm);
+                for q in (pc + 1)..=last_use_a {
+                    let qw = scratch_code[base + q];
+                    let (qop, mut qa, mut qb, mut qc, mut qimm) = decode_insn(qw);
+                    match qop {
+                        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => {
+                            if qa == a {
+                                qa = b;
+                            }
+                        }
+                        OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
+                        | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
+                        | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM
+                        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+                            if qb == a {
+                                qb = b;
+                            }
+                        }
+                        OP_STORE64 | OP_STORE8 => {
+                            if qa == a {
+                                qa = b;
+                            }
+                            if qb == a {
+                                qb = b;
+                            }
+                        }
+                        OP_BOUNDS_CHK => {
+                            if qa == a {
+                                qa = b;
+                            }
+                            if qc == 0 && qb == a {
+                                qb = b;
+                            }
+                        }
+                        OP_STORE_IDX64 => {
+                            if qa == a {
+                                qa = b;
+                            }
+                            if qb == a {
+                                qb = b;
+                            }
+                            if qc == a {
+                                qc = b;
+                            }
+                        }
+                        OP_STORE_IDX8 => {
+                            if qa == a {
+                                qa = b;
+                            }
+                            if qb == a {
+                                qb = b;
+                            }
+                            if qimm == 0 && qc == a {
+                                qc = b;
+                            }
+                        }
+                        OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
+                            if qb == a {
+                                qb = b;
+                            }
+                            if qc == a {
+                                qc = b;
+                            }
+                            if ((qimm as u32 & 0xFF) as u8) == a {
+                                qimm = b as i32;
+                            }
+                        }
+                        OP_CMP_SELECT => {
+                            let u = qimm as u32;
+                            let mut ql = (u & 0xFF) as u8;
+                            let mut qr = ((u >> 8) & 0xFF) as u8;
+                            let qfl = ((u >> 16) & 0xFF) as u8;
+                            if qb == a {
+                                qb = b;
+                            }
+                            if qc == a {
+                                qc = b;
+                            }
+                            if ql == a {
+                                ql = b;
+                            }
+                            if (qfl & CMP_FLAG_IMM8) == 0 && qr == a {
+                                qr = b;
+                            }
+                            qimm = (ql as i32) | ((qr as i32) << 8) | ((qfl as i32) << 16);
+                        }
+                        _ => {
+                            if qb == a {
+                                qb = b;
+                            }
+                            if qc == a {
+                                qc = b;
+                            }
+                        }
+                    }
+                    scratch_code[base + q] = encode_insn(qop, qa, qb, qc, qimm);
+                }
+            }
+        }
+    }
+
+    // 3e. Zero-growth loop-backedge inversion (1:1 mirror of opt.metal):
+    // Replace `jpc: OP_JMP -> hdr` with inverted `OP_CMP_JZ(ha, hb, hc ^ CMP_FLAG_JNZ) -> (hdr + 1)`
+    // whenever `hdr` is `OP_CMP_JZ -> (jpc + 1)`, eliminating 1 unconditional branch per iteration.
+    for jpc in 2..live {
+        let (jop, _, _, _, jimm) = decode_insn(scratch_code[base + jpc]);
+        if jop != OP_JMP || jpc + 1 >= live {
+            continue;
+        }
+        let hdr_i = (jpc as i32) + jimm;
+        if hdr_i < 0 {
+            continue;
+        }
+        let hdr = hdr_i as usize;
+        if hdr + 1 >= jpc {
+            continue;
+        }
+        let (hop, ha, hb, hc, himm) = decode_insn(scratch_code[base + hdr]);
+        if hop == OP_CMP_JZ && (hdr as i32) + himm == (jpc as i32) + 1 {
+            let inv_hc = hc ^ CMP_FLAG_JNZ;
+            let new_rel = ((hdr + 1) as i32) - (jpc as i32);
+            scratch_code[base + jpc] = encode_insn(OP_CMP_JZ, ha, hb, inv_hc, new_rel);
+        }
+    }
+    (live, max_reg_plus1, false)
+}

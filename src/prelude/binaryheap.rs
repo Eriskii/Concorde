@@ -123,4 +123,13 @@ impl<T, RefT> BinaryHeap<T, RefT> {
         }
         Option::<RefT>::Some(__eris_raw_ref(self.ptr))
     }
+    pub fn into_sorted_vec(mut self) -> Vec<T> {
+        let n = self.len as usize;
+        let mut out = Vec::<T>::with_capacity(n);
+        while let Option::<T>::Some(v) = self.pop() {
+            out.push(v);
+        }
+        out.reverse();
+        out
+    }
 }

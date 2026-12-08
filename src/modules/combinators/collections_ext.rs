@@ -1,12 +1,17 @@
-//! Sugar lowering for slice prefix/suffix operations (`starts_with`, `ends_with`, `strip_prefix`,
-//! `strip_suffix`) and `String::replace_range`.
+//! Sugar lowering for slice operations (`starts_with`, `ends_with`, `strip_prefix`, `strip_suffix`,
+//! `join`, `concat`, `copy_from_slice`, `clone_from_slice`, `partition_point`, `split_first`,
+//! `split_last`) and `String`/`str` operations (`replace_range`, `replacen`, `find(|c| ...)`,
+//! `rfind(|c| ...)`).
 
 use std::collections::HashMap;
 
+use super::cmp_opt::{bind_sort_param_ty, infer_seq_elem_ty};
 use super::expr_ty::infer_expr_ty;
-use super::sugar::{ParsedSugar, lower_sub_expr};
+use super::sugar::{ParsedSugar, emit_wrapped_expr, lower_sub_expr};
 use super::types::{FnSigInfo, extract_bracket_elem_ty, extract_generic_args, strip_ref_ty};
-use crate::modules::iter::is_simple_lvalue_toks;
+use crate::modules::iter::{
+    emit_closure_eval_block, emit_iter_pat_bind, is_simple_lvalue_toks, parse_iter_closure, pat_as_str_toks,
+};
 use crate::modules::pretok::{Delim, PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
 
 /// If `ty` is a slice/array/`Vec` (optionally behind `&`/`&mut`), return its element type tokens.
@@ -247,6 +252,469 @@ fn try_lower_replace_range(
     Some(ParsedSugar { end: after_call, lowered: out, out_ty: None, needs_mut_bind: false })
 }
 
+fn is_slice_range_index_expr(expr: &[PreTok]) -> bool {
+    let n = expr.len();
+    if n < 4 || expr[0].is_punct("&") || expr[n - 1].kind != PreTokKind::RBracket {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut lb = None;
+    for idx in (0..n).rev() {
+        if matches!(expr[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            depth += 1;
+        } else if Delim::from_open(expr[idx].kind).is_some() {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                lb = Some(idx);
+                break;
+            }
+        }
+    }
+    let Some(lb_i) = lb else {
+        return false;
+    };
+    if lb_i == 0 || expr[lb_i].kind != PreTokKind::LBracket {
+        return false;
+    }
+    let mut d = 0usize;
+    for t in &expr[lb_i + 1..n - 1] {
+        if Delim::from_open(t.kind).is_some() {
+            d += 1;
+        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 && (t.is_punct("..") || t.is_punct("..=")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_typed_mut_slice_bind(expr: &[PreTok], elem_ty: &[PreTok], var: &str, out: &mut Vec<PreTok>) {
+    out.extend(lex_pre_tokens(&format!("let {}: &mut [", var)).unwrap());
+    out.extend_from_slice(elem_ty);
+    if is_slice_range_index_expr(expr) {
+        out.extend(lex_pre_tokens("] = &mut ").unwrap());
+        out.extend_from_slice(expr);
+        out.push(PreTok::punct(";"));
+    } else if is_simple_lvalue_toks(expr) {
+        out.extend(lex_pre_tokens("] = ").unwrap());
+        out.extend_from_slice(expr);
+        out.extend(lex_pre_tokens(".as_mut_slice();").unwrap());
+    } else {
+        out.extend(lex_pre_tokens("] = (").unwrap());
+        out.extend_from_slice(expr);
+        out.extend(lex_pre_tokens(").as_mut_slice();").unwrap());
+    }
+}
+
+fn emit_str_ref_bind(expr: &[PreTok], var: &str, out: &mut Vec<PreTok>) {
+    out.extend(lex_pre_tokens(&format!("let {}: &str = ", var)).unwrap());
+    if expr.len() == 1 && expr[0].kind == PreTokKind::String {
+        out.push(expr[0].clone());
+        out.push(PreTok::punct(";"));
+    } else if is_simple_lvalue_toks(expr) {
+        out.extend_from_slice(expr);
+        out.extend(lex_pre_tokens(".as_str();").unwrap());
+    } else {
+        emit_wrapped_expr(expr, out);
+        out.extend(lex_pre_tokens(".as_str();").unwrap());
+    }
+}
+
+fn try_lower_slice_join_concat(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    is_join: bool,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let inner = &tokens[cur + 3..after_call - 1];
+    let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+    if (is_join && args.len() != 1) || (!is_join && !args.is_empty()) {
+        return None;
+    }
+    let recv_ty = infer_expr_ty(recv, vars, fn_sigs)?;
+    let elem_ty = extract_slice_like_elem_ty(&recv_ty)?;
+    let (_, _, e_inner) = strip_ref_ty(&elem_ty);
+    let is_string_elem = e_inner.len() == 1 && e_inner[0].is_ident("String");
+    let is_str_elem = e_inner.len() == 1 && e_inner[0].is_ident("str");
+    if !is_string_elem && !is_str_elem {
+        return None;
+    }
+    let recv_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let sep_l = is_join.then(|| lower_sub_expr(&args[0], vars, fn_sigs, uid));
+
+    let id = *uid;
+    *uid += 1;
+    let (sl_v, sl_t, sp_v, out_v, n_v, i_v) = (
+        format!("__sj_s_{}", id),
+        format!("__sj_t_{}", id),
+        format!("__sj_p_{}", id),
+        format!("__sj_o_{}", id),
+        format!("__sj_n_{}", id),
+        format!("__sj_i_{}", id),
+    );
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    emit_typed_slice_bind(&recv_l, &elem_ty, &sl_v, &sl_t, &mut out);
+    if let Some(ref sep) = sep_l {
+        emit_str_ref_bind(sep, &sp_v, &mut out);
+    }
+    let sep_push =
+        if is_join { format!("if {} > 0usize {{ {}.push_str({}); }} ", i_v, out_v, sp_v) } else { String::new() };
+    let item_expr = if is_string_elem { format!("{}[{}].as_str()", sl_v, i_v) } else { format!("{}[{}]", sl_v, i_v) };
+    out.extend(
+        lex_pre_tokens(&format!(
+            "let mut {} = String::new(); let {}: usize = {}.len(); let mut {}: usize = 0usize; \
+             while {} < {} {{ {}{}.push_str({}); {} += 1usize; }} {} }}",
+            out_v, n_v, sl_v, i_v, i_v, n_v, sep_push, out_v, item_expr, i_v, out_v
+        ))
+        .unwrap(),
+    );
+    Some(ParsedSugar {
+        end: after_call,
+        lowered: out,
+        out_ty: Some(vec![PreTok::ident("String")]),
+        needs_mut_bind: false,
+    })
+}
+
+fn try_lower_slice_copy_from(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    is_clone: bool,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+    if args.len() != 1 {
+        return None;
+    }
+    let recv_ty = infer_expr_ty(recv, vars, fn_sigs)?;
+    let elem_ty = extract_slice_like_elem_ty(&recv_ty)?;
+    let recv_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let src_l = lower_sub_expr(&args[0], vars, fn_sigs, uid);
+
+    let id = *uid;
+    *uid += 1;
+    let (sd, ss, ss_t, lv, iv) = (
+        format!("__sc_d_{}", id),
+        format!("__sc_s_{}", id),
+        format!("__sc_t_{}", id),
+        format!("__sc_n_{}", id),
+        format!("__sc_i_{}", id),
+    );
+    let use_clone = is_clone && elem_ty.first().is_some_and(|t| t.is_ident("String") || t.is_ident("Vec"));
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    emit_typed_mut_slice_bind(&recv_l, &elem_ty, &sd, &mut out);
+    emit_typed_slice_bind(&src_l, &elem_ty, &ss, &ss_t, &mut out);
+    let rhs = if use_clone { format!("{}[{}].clone()", ss, iv) } else { format!("{}[{}]", ss, iv) };
+    out.extend(
+        lex_pre_tokens(&format!(
+            "let {}: usize = {}.len(); if {} != {}.len() {{ __eris_trap(1); }} \
+             let mut {}: usize = 0usize; while {} < {} {{ {}[{}] = {}; {} += 1usize; }} }}",
+            lv, sd, lv, ss, iv, iv, lv, sd, iv, rhs, iv
+        ))
+        .unwrap(),
+    );
+    Some(ParsedSugar { end: after_call, lowered: out, out_ty: None, needs_mut_bind: false })
+}
+
+fn try_lower_slice_partition_point(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+    if args.len() != 1 {
+        return None;
+    }
+    let cl = parse_iter_closure(&args[0])?;
+    if cl.params.len() != 1 {
+        return None;
+    }
+    let elem_ty = infer_seq_elem_ty(recv, vars, fn_sigs);
+    let mut cl_vars = vars.clone();
+    bind_sort_param_ty(&cl.params[0], &elem_ty, &mut cl_vars);
+    let recv_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let body_l = lower_sub_expr(&cl.body, &cl_vars, fn_sigs, uid);
+
+    let id = *uid;
+    *uid += 1;
+    let (sv, st, lo, hi, mid, el, ok) = (
+        format!("__pp_s_{}", id),
+        format!("__pp_t_{}", id),
+        format!("__pp_lo_{}", id),
+        format!("__pp_hi_{}", id),
+        format!("__pp_m_{}", id),
+        format!("__pp_e_{}", id),
+        format!("__pp_ok_{}", id),
+    );
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    emit_typed_slice_bind(&recv_l, &elem_ty, &sv, &st, &mut out);
+    out.extend(
+        lex_pre_tokens(&format!(
+            "let mut {}: usize = 0usize; let mut {}: usize = {}.len(); \
+             while {} < {} {{ let {}: usize = {} + ({} - {}) / 2usize; let {}: bool = {{ let {} = &{}[{}];",
+            lo, hi, sv, lo, hi, mid, lo, hi, lo, ok, el, sv, mid
+        ))
+        .unwrap(),
+    );
+    emit_iter_pat_bind(&cl.params[0], &el, None, false, &mut out);
+    emit_closure_eval_block(&body_l, &mut out);
+    out.extend(
+        lex_pre_tokens(&format!(
+            "}}; if {} {{ {} = {} + 1usize; }} else {{ {} = {}; }} }} {} }}",
+            ok, lo, mid, hi, mid, lo
+        ))
+        .unwrap(),
+    );
+    Some(ParsedSugar {
+        end: after_call,
+        lowered: out,
+        out_ty: Some(vec![PreTok::ident("usize")]),
+        needs_mut_bind: false,
+    })
+}
+
+fn try_lower_slice_split_first_last(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    is_last: bool,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    if cur + 3 != after_call - 1 {
+        return None;
+    }
+    let recv_ty = infer_expr_ty(recv, vars, fn_sigs)?;
+    let elem_ty = extract_slice_like_elem_ty(&recv_ty)?;
+    let recv_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+
+    let id = *uid;
+    *uid += 1;
+    let (sv, st, nv) = (format!("__sf_s_{}", id), format!("__sf_t_{}", id), format!("__sf_n_{}", id));
+
+    let mut opt_ty = lex_pre_tokens("Option<(&").unwrap();
+    opt_ty.extend(elem_ty.iter().cloned());
+    opt_ty.extend(lex_pre_tokens(", &[").unwrap());
+    opt_ty.extend(elem_ty.iter().cloned());
+    opt_ty.extend(lex_pre_tokens("])>").unwrap());
+
+    let mut opt_ctor = lex_pre_tokens("Option::<(&").unwrap();
+    opt_ctor.extend(elem_ty.iter().cloned());
+    opt_ctor.extend(lex_pre_tokens(", &[").unwrap());
+    opt_ctor.extend(elem_ty.iter().cloned());
+    opt_ctor.extend(lex_pre_tokens("])>").unwrap());
+
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    emit_typed_slice_bind(&recv_l, &elem_ty, &sv, &st, &mut out);
+    out.extend(lex_pre_tokens(&format!("let {}: usize = {}.len(); if {} == 0usize {{ ", nv, sv, nv)).unwrap());
+    out.extend(opt_ctor.iter().cloned());
+    out.extend(lex_pre_tokens("::None } else { ").unwrap());
+    out.extend(opt_ctor);
+    if is_last {
+        out.extend(
+            lex_pre_tokens(&format!("::Some((&{}[{} - 1usize], &{}[0usize..{} - 1usize])) }} }}", sv, nv, sv, nv))
+                .unwrap(),
+        );
+    } else {
+        out.extend(lex_pre_tokens(&format!("::Some((&{}[0usize], &{}[1usize..{}])) }} }}", sv, sv, nv)).unwrap());
+    }
+    Some(ParsedSugar { end: after_call, lowered: out, out_ty: Some(opt_ty), needs_mut_bind: false })
+}
+
+fn try_lower_str_replacen(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+    if args.len() != 3 {
+        return None;
+    }
+    let recv_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let from_l = pat_as_str_toks(&lower_sub_expr(&args[0], vars, fn_sigs, uid));
+    let to_l = lower_sub_expr(&args[1], vars, fn_sigs, uid);
+    let cnt_l = lower_sub_expr(&args[2], vars, fn_sigs, uid);
+
+    let id = *uid;
+    *uid += 1;
+    let (sv, fv, tv, rem, out_v, pos, bv, step, rel) = (
+        format!("__rn_s_{}", id),
+        format!("__rn_f_{}", id),
+        format!("__rn_t_{}", id),
+        format!("__rn_c_{}", id),
+        format!("__rn_o_{}", id),
+        format!("__rn_p_{}", id),
+        format!("__rn_b_{}", id),
+        format!("__rn_st_{}", id),
+        format!("__rn_r_{}", id),
+    );
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    emit_str_ref_bind(&recv_l, &sv, &mut out);
+    emit_str_ref_bind(&from_l, &fv, &mut out);
+    emit_str_ref_bind(&to_l, &tv, &mut out);
+    out.extend(lex_pre_tokens(&format!("let mut {}: usize = (", rem)).unwrap());
+    out.extend(cnt_l);
+    out.extend(
+        lex_pre_tokens(&format!(
+            ") as usize; let mut {} = String::new(); \
+             if {} == 0usize {{ {}.push_str({}); }} \
+             else if {}.is_empty() {{ \
+                 let mut {}: usize = 0usize; \
+                 while {} < {}.len() && {} > 0usize {{ \
+                     {}.push_str({}); {} -= 1usize; \
+                     let {}: u8 = {}.as_bytes()[{}]; \
+                     let {}: usize = if {} < 128u8 {{ 1usize }} else if {} < 224u8 {{ 2usize }} else if {} < 240u8 {{ 3usize }} else {{ 4usize }}; \
+                     {}.push_str(&{}[{}..{} + {}]); {} += {}; \
+                 }} \
+                 if {} < {}.len() {{ {}.push_str(&{}[{}..{}.len()]); }} \
+                 else if {} > 0usize {{ {}.push_str({}); }} \
+             }} else {{ \
+                 let mut {}: usize = 0usize; \
+                 while {} > 0usize {{ \
+                     if let Some({}) = (&{}[{}..{}.len()]).find({}) {{ \
+                         {}.push_str(&{}[{}..{} + {}]); {}.push_str({}); \
+                         {} += {} + {}.len(); {} -= 1usize; \
+                     }} else {{ break; }} \
+                 }} \
+                 {}.push_str(&{}[{}..{}.len()]); \
+             }} {} }}",
+            out_v,
+            rem, out_v, sv,
+            fv,
+            pos,
+            pos, sv, rem,
+            out_v, tv, rem,
+            bv, sv, pos,
+            step, bv, bv, bv,
+            out_v, sv, pos, pos, step, pos, step,
+            pos, sv, out_v, sv, pos, sv,
+            rem, out_v, tv,
+            pos,
+            rem,
+            rel, sv, pos, sv, fv,
+            out_v, sv, pos, pos, rel, out_v, tv,
+            pos, rel, fv, rem,
+            out_v, sv, pos, sv,
+            out_v
+        ))
+        .unwrap(),
+    );
+    Some(ParsedSugar {
+        end: after_call,
+        lowered: out,
+        out_ty: Some(vec![PreTok::ident("String")]),
+        needs_mut_bind: false,
+    })
+}
+
+fn try_lower_str_find_closure(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    is_rev: bool,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+    if args.len() != 1 {
+        return None;
+    }
+    let cl = parse_iter_closure(&args[0])?;
+    if cl.params.len() != 1 {
+        return None;
+    }
+    let recv_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let mut cl_vars = vars.clone();
+    let p = &cl.params[0];
+    let p_ident = if p.len() == 1 && p[0].kind == PreTokKind::Ident {
+        Some(&p[0].text)
+    } else if p.len() == 2 && p[0].is_ident("mut") && p[1].kind == PreTokKind::Ident {
+        Some(&p[1].text)
+    } else {
+        None
+    };
+    if let Some(pn) = p_ident {
+        cl_vars.insert(pn.clone(), vec![PreTok::ident("char")]);
+    }
+    let body_l = lower_sub_expr(&cl.body, &cl_vars, fn_sigs, uid);
+
+    let id = *uid;
+    *uid += 1;
+    let (sv, off, res, ch, ok) = (
+        format!("__fc_s_{}", id),
+        format!("__fc_o_{}", id),
+        format!("__fc_r_{}", id),
+        format!("__fc_c_{}", id),
+        format!("__fc_k_{}", id),
+    );
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    emit_str_ref_bind(&recv_l, &sv, &mut out);
+    if is_rev {
+        out.extend(
+            lex_pre_tokens(&format!(
+                "let mut {}: usize = {}.len(); let mut {}: Option<usize> = Option::<usize>::None; \
+                 for {} in {}.chars().rev() {{ {} -= {}.len_utf8(); let {}: bool = {{",
+                off, sv, res, ch, sv, off, ch, ok
+            ))
+            .unwrap(),
+        );
+        emit_iter_pat_bind(&cl.params[0], &ch, None, false, &mut out);
+        emit_closure_eval_block(&body_l, &mut out);
+        out.extend(
+            lex_pre_tokens(&format!(
+                "}}; if {} {{ {} = Option::<usize>::Some({}); break; }} }} {} }}",
+                ok, res, off, res
+            ))
+            .unwrap(),
+        );
+    } else {
+        out.extend(
+            lex_pre_tokens(&format!(
+                "let mut {}: usize = 0usize; let mut {}: Option<usize> = Option::<usize>::None; \
+                 for {} in {}.chars() {{ let {}: bool = {{",
+                off, res, ch, sv, ok
+            ))
+            .unwrap(),
+        );
+        emit_iter_pat_bind(&cl.params[0], &ch, None, false, &mut out);
+        emit_closure_eval_block(&body_l, &mut out);
+        out.extend(
+            lex_pre_tokens(&format!(
+                "}}; if {} {{ {} = Option::<usize>::Some({}); break; }} {} += {}.len_utf8(); }} {} }}",
+                ok, res, off, off, ch, res
+            ))
+            .unwrap(),
+        );
+    }
+    Some(ParsedSugar {
+        end: after_call,
+        lowered: out,
+        out_ty: lex_pre_tokens("Option<usize>").ok(),
+        needs_mut_bind: false,
+    })
+}
+
 pub(super) fn try_lower_collections_ext_sugar(
     tokens: &[PreTok],
     recv: &[PreTok],
@@ -260,6 +728,16 @@ pub(super) fn try_lower_collections_ext_sugar(
             try_lower_slice_prefix_suffix(tokens, recv, cur, m, vars, fn_sigs, uid)
         }
         "replace_range" => try_lower_replace_range(tokens, recv, cur, vars, fn_sigs, uid),
+        "join" => try_lower_slice_join_concat(tokens, recv, cur, true, vars, fn_sigs, uid),
+        "concat" => try_lower_slice_join_concat(tokens, recv, cur, false, vars, fn_sigs, uid),
+        "copy_from_slice" => try_lower_slice_copy_from(tokens, recv, cur, false, vars, fn_sigs, uid),
+        "clone_from_slice" => try_lower_slice_copy_from(tokens, recv, cur, true, vars, fn_sigs, uid),
+        "partition_point" => try_lower_slice_partition_point(tokens, recv, cur, vars, fn_sigs, uid),
+        "split_first" => try_lower_slice_split_first_last(tokens, recv, cur, false, vars, fn_sigs, uid),
+        "split_last" => try_lower_slice_split_first_last(tokens, recv, cur, true, vars, fn_sigs, uid),
+        "replacen" => try_lower_str_replacen(tokens, recv, cur, vars, fn_sigs, uid),
+        "find" => try_lower_str_find_closure(tokens, recv, cur, false, vars, fn_sigs, uid),
+        "rfind" => try_lower_str_find_closure(tokens, recv, cur, true, vars, fn_sigs, uid),
         _ => None,
     }
 }

@@ -401,7 +401,10 @@ pub(crate) fn prepare_zip_side(
             .unwrap();
             ZipSidePlan { elem_var, is_ref: false, len_var: None, char_cursor: Some((bv, pv)), body_head }
         }
-        IterBaseKind::BTreeMapKeys | IterBaseKind::BTreeMapValues | IterBaseKind::BTreeSetIter => {
+        IterBaseKind::BTreeMapKeys
+        | IterBaseKind::BTreeMapValues
+        | IterBaseKind::BTreeSetIter
+        | IterBaseKind::VecDequeIter => {
             let lv = format!("__it_zl_{}", id);
             let recv_toks = src.recv_toks.clone();
             pre.extend(lex_pre_tokens(&format!("let {}: usize = ", lv)).unwrap());
@@ -427,7 +430,7 @@ pub(crate) fn prepare_zip_side(
                     body_head.extend(recv_toks);
                     body_head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_expr)).unwrap());
                 }
-                IterBaseKind::BTreeSetIter => {
+                IterBaseKind::BTreeSetIter | IterBaseKind::VecDequeIter => {
                     let deref = if src.is_copied { "*" } else { "" };
                     body_head.extend(lex_pre_tokens(&format!("let {} = {}", elem_var, deref)).unwrap());
                     body_head.extend(recv_toks);
@@ -436,6 +439,14 @@ pub(crate) fn prepare_zip_side(
                 _ => unreachable!(),
             }
             ZipSidePlan { elem_var, is_ref: !src.is_copied, len_var: Some(lv), char_cursor: None, body_head }
+        }
+        IterBaseKind::Repeat => {
+            let rv = format!("__it_zrv_{}", id);
+            pre.extend(lex_pre_tokens(&format!("let {} = (", rv)).unwrap());
+            pre.extend_from_slice(src.extra_arg.as_deref().unwrap_or(&[]));
+            pre.extend(lex_pre_tokens(");").unwrap());
+            let body_head = lex_pre_tokens(&format!("let {} = {};", elem_var, rv)).unwrap();
+            ZipSidePlan { elem_var, is_ref: false, len_var: None, char_cursor: None, body_head }
         }
         _ => unreachable!("unsupported zip side"),
     }

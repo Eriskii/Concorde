@@ -44,6 +44,16 @@ pub(super) fn is_sugar_method_name(name: &str) -> bool {
             | "strip_prefix"
             | "strip_suffix"
             | "replace_range"
+            | "join"
+            | "concat"
+            | "copy_from_slice"
+            | "clone_from_slice"
+            | "partition_point"
+            | "split_first"
+            | "split_last"
+            | "replacen"
+            | "find"
+            | "rfind"
     )
 }
 
@@ -64,8 +74,10 @@ fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
     let inner = &tokens[dot_pos + 3..after - 1];
     let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
     match mname {
-        "take" => argc == 0,
+        "take" | "concat" | "split_first" | "split_last" => argc == 0,
         "resize_with" | "binary_search_by_key" | "replace_range" => argc == 2,
+        "replacen" => argc == 3,
+        "find" | "rfind" => argc == 1 && parse_iter_closure(inner).is_some_and(|cl| cl.params.len() == 1),
         _ => argc == 1,
     }
 }

@@ -5,6 +5,7 @@
 //! plus in-place `Vec::retain`.
 
 mod consumers;
+mod gen_iter;
 mod lower;
 mod lower_ext;
 mod lower_helpers;
@@ -13,7 +14,7 @@ mod walk;
 
 use super::pretok::{PreTok, PreTokKind, lex_pre_tokens};
 
-pub(crate) use lower::emit_vec_drain_call;
+pub(crate) use lower::{emit_vec_drain_call, pat_as_str_toks};
 pub(crate) use lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, is_simple_lvalue_toks};
 pub(crate) use parse::{parse_iter_closure, parse_opt_turbofish};
 pub(crate) use walk::desugar_iterator_chains;
@@ -61,6 +62,14 @@ pub(crate) enum IterBaseKind {
     BTreeSetIntersection,
     BTreeSetDifference,
     BTreeSetSymDiff,
+    VecDequeIter,
+    Once,
+    Repeat,
+    Empty,
+    Successors,
+    FromFn,
+    SplitTerminator,
+    RSplitTerminator,
 }
 
 impl IterBaseKind {
@@ -83,6 +92,7 @@ impl IterBaseKind {
                 | IterBaseKind::BTreeSetIntersection
                 | IterBaseKind::BTreeSetDifference
                 | IterBaseKind::BTreeSetSymDiff
+                | IterBaseKind::VecDequeIter
         )
     }
     pub(super) fn is_btree_kind(self) -> bool {
@@ -122,6 +132,14 @@ impl IterBaseKind {
                     | IterBaseKind::BTreeSetIntersection
                     | IterBaseKind::BTreeSetDifference
                     | IterBaseKind::BTreeSetSymDiff
+                    | IterBaseKind::VecDequeIter
+                    | IterBaseKind::Once
+                    | IterBaseKind::Repeat
+                    | IterBaseKind::Empty
+                    | IterBaseKind::Successors
+                    | IterBaseKind::FromFn
+                    | IterBaseKind::SplitTerminator
+                    | IterBaseKind::RSplitTerminator
             )
     }
     pub(super) fn supports_native_rev(self) -> bool {
@@ -139,6 +157,7 @@ impl IterBaseKind {
                 | IterBaseKind::BTreeMapKeys
                 | IterBaseKind::BTreeMapValues
                 | IterBaseKind::BTreeSetIter
+                | IterBaseKind::VecDequeIter
         )
     }
     pub(super) fn default_elem_ty(self) -> &'static str {
@@ -151,6 +170,8 @@ impl IterBaseKind {
             | IterBaseKind::RSplit
             | IterBaseKind::SplitN
             | IterBaseKind::RSplitN
+            | IterBaseKind::SplitTerminator
+            | IterBaseKind::RSplitTerminator
             | IterBaseKind::MatchIndices => "&str",
             IterBaseKind::RChunks
             | IterBaseKind::RChunksExact
@@ -236,7 +257,9 @@ impl SimpleIterSrc {
             | IterBaseKind::Range
             | IterBaseKind::BTreeMapKeys
             | IterBaseKind::BTreeMapValues
-            | IterBaseKind::BTreeSetIter => true,
+            | IterBaseKind::BTreeSetIter
+            | IterBaseKind::VecDequeIter
+            | IterBaseKind::Repeat => true,
             IterBaseKind::Chars => !self.is_rev,
             _ => false,
         }
@@ -247,6 +270,9 @@ impl SimpleIterSrc {
     }
 
     pub(super) fn default_item_ty_toks(&self) -> Vec<PreTok> {
+        if let Some(gt) = gen_iter::gen_default_elem_ty(self) {
+            return gt;
+        }
         let base = self.kind.default_elem_ty();
         if self.effective_is_ref() {
             lex_pre_tokens(&format!("&{}", base)).unwrap()
@@ -348,6 +374,18 @@ impl IterVal {
                 out
             }
             (IterVal::Var(_, is_ref), _) => {
+                if !*is_ref {
+                    let first_src = match driver {
+                        IterDriver::Single(s) => Some(s),
+                        IterDriver::Chain(v) => v.first(),
+                        IterDriver::Zip(a, _) => Some(a),
+                    };
+                    if let Some(s) = first_src
+                        && let Some(gt) = gen_iter::gen_default_elem_ty(s)
+                    {
+                        return gt;
+                    }
+                }
                 let base = driver.base_kind().default_elem_ty();
                 if *is_ref { lex_pre_tokens(&format!("&{}", base)).unwrap() } else { lex_pre_tokens(base).unwrap() }
             }

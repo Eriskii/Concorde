@@ -83,7 +83,7 @@ pub(super) fn emit_bind_as_slice(recv: &[PreTok], var: &str, id: usize, pre: &mu
 }
 
 /// Normalize a single `char` literal pattern (`','`) to a `&str` literal (`","`) for `split_once`/`rsplit_once`.
-pub(super) fn pat_as_str_toks(pat: &[PreTok]) -> Vec<PreTok> {
+pub(crate) fn pat_as_str_toks(pat: &[PreTok]) -> Vec<PreTok> {
     if pat.len() == 1 && pat[0].kind == PreTokKind::Char && pat[0].text.len() >= 2 {
         let inner = &pat[0].text[1..pat[0].text.len() - 1];
         let escaped = if inner == "\"" { "\\\"" } else { inner };
@@ -425,6 +425,10 @@ pub(crate) fn prepare_driver(
                 super::lower_ext::try_prepare_ext_driver(src, init_var.clone(), outer_lbl.clone(), user_label, uid, pre)
             {
                 ext_drv
+            } else if let Some(gen_drv) =
+                super::gen_iter::try_prepare_gen_driver(src, init_var.clone(), outer_lbl.clone(), uid, pre)
+            {
+                gen_drv
             } else {
                 PreparedDriver {
                     init_val: IterVal::Var(init_var.clone(), src.kind.is_ref_item()),
@@ -489,6 +493,13 @@ pub(crate) fn prepare_driver(
                     src_for.extend(range_toks);
                     sources.push((src_for, head));
                     init_val = IterVal::Var(init_var.clone(), true);
+                } else if let Some((src_for, head, is_r)) =
+                    super::gen_iter::try_prepare_chain_gen_src(s, si, &init_var, *uid)
+                {
+                    sources.push((src_for, head));
+                    if is_r {
+                        init_val = IterVal::Var(init_var.clone(), true);
+                    }
                 } else {
                     let mut src_for = vec![PreTok::ident(&init_var), PreTok::ident("in")];
                     src_for.extend(s.source_toks.iter().cloned());
@@ -511,25 +522,44 @@ pub(crate) fn prepare_driver(
                 let min_var = format!("__it_zn_{}", zid);
                 let plan_a = prepare_zip_side(lhs, &idx_var, Some(&min_var), uid, pre);
                 let plan_b = prepare_zip_side(rhs, &idx_var, Some(&min_var), uid, pre);
-                let la = plan_a.len_var.as_ref().unwrap();
-                let lb = plan_b.len_var.as_ref().unwrap();
-                pre.extend(
-                    lex_pre_tokens(&format!(
-                        "let {}: usize = if {} < {} {{ {} }} else {{ {} }};",
-                        min_var, la, lb, la, lb
-                    ))
-                    .unwrap(),
-                );
                 let mut body_head = plan_a.body_head;
                 body_head.extend(plan_b.body_head);
-                PreparedDriver {
-                    init_val: IterVal::Pair(
-                        Box::new(IterVal::Var(plan_a.elem_var, plan_a.is_ref)),
-                        Box::new(IterVal::Var(plan_b.elem_var, plan_b.is_ref)),
-                    ),
-                    break_lbl: outer_lbl.clone(),
-                    loop_kind: PreparedLoopKind::ZipRangeFor { idx_var, min_len_var: min_var, body_head, outer_lbl },
-                }
+                let init_val = IterVal::Pair(
+                    Box::new(IterVal::Var(plan_a.elem_var, plan_a.is_ref)),
+                    Box::new(IterVal::Var(plan_b.elem_var, plan_b.is_ref)),
+                );
+                let loop_kind = match (plan_a.len_var.as_ref(), plan_b.len_var.as_ref()) {
+                    (Some(la), Some(lb)) => {
+                        pre.extend(
+                            lex_pre_tokens(&format!(
+                                "let {}: usize = if {} < {} {{ {} }} else {{ {} }};",
+                                min_var, la, lb, la, lb
+                            ))
+                            .unwrap(),
+                        );
+                        PreparedLoopKind::ZipRangeFor {
+                            idx_var,
+                            min_len_var: min_var,
+                            body_head,
+                            outer_lbl: outer_lbl.clone(),
+                        }
+                    }
+                    (Some(l), None) | (None, Some(l)) => {
+                        pre.extend(lex_pre_tokens(&format!("let {}: usize = {};", min_var, l)).unwrap());
+                        PreparedLoopKind::ZipRangeFor {
+                            idx_var,
+                            min_len_var: min_var,
+                            body_head,
+                            outer_lbl: outer_lbl.clone(),
+                        }
+                    }
+                    (None, None) => PreparedLoopKind::ZipCharWhile {
+                        cond: vec![PreTok::ident("true")],
+                        body_head,
+                        outer_lbl: outer_lbl.clone(),
+                    },
+                };
+                PreparedDriver { init_val, break_lbl: outer_lbl, loop_kind }
             } else {
                 let plan_a = prepare_zip_side(lhs, &idx_var, None, uid, pre);
                 let plan_b = prepare_zip_side(rhs, &idx_var, None, uid, pre);

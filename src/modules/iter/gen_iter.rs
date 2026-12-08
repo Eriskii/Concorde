@@ -1,0 +1,407 @@
+//! Generator iterator sources (`std::iter::{once, repeat, empty, successors, from_fn}`),
+//! `VecDeque` iteration & `.retain()`, and `str::{split_terminator, rsplit_terminator}`.
+
+use super::lower::{PreparedDriver, PreparedLoopKind, pat_as_str_toks};
+use super::lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, emit_iter_val_bind};
+use super::parse::{parse_iter_closure, parse_opt_turbofish};
+use super::{IterBaseKind, IterClosure, IterVal, SimpleIterSrc};
+use crate::modules::pretok::{PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
+
+/// Try to parse a normalized `std::iter` generator call starting at `tokens[start]`:
+/// `__eris_iter_{once, repeat, empty, successors, from_fn}[::<T>](args...)`.
+pub(super) fn try_parse_gen_iter_base(tokens: &[PreTok], start: usize) -> Option<(SimpleIterSrc, usize)> {
+    let n = tokens.len();
+    if start >= n || tokens[start].kind != PreTokKind::Ident {
+        return None;
+    }
+    let kind = match tokens[start].text.as_str() {
+        "__eris_iter_once" => IterBaseKind::Once,
+        "__eris_iter_repeat" => IterBaseKind::Repeat,
+        "__eris_iter_empty" => IterBaseKind::Empty,
+        "__eris_iter_successors" => IterBaseKind::Successors,
+        "__eris_iter_from_fn" => IterBaseKind::FromFn,
+        _ => return None,
+    };
+    let (tf, after_tf) = parse_opt_turbofish(tokens, start + 1);
+    if after_tf >= n || tokens[after_tf].kind != PreTokKind::LParen {
+        return None;
+    }
+    let after_call = skip_balanced_group(tokens, after_tf);
+    let inner = &tokens[after_tf + 1..after_call - 1];
+    let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+    let expected = match kind {
+        IterBaseKind::Empty => 0,
+        IterBaseKind::Once | IterBaseKind::Repeat | IterBaseKind::FromFn => 1,
+        IterBaseKind::Successors => 2,
+        _ => unreachable!(),
+    };
+    if args.len() != expected {
+        return None;
+    }
+    if kind == IterBaseKind::FromFn && parse_iter_closure(&args[0]).is_none_or(|c| !c.params.is_empty()) {
+        return None;
+    }
+    if kind == IterBaseKind::Successors && parse_iter_closure(&args[1]).is_none_or(|c| c.params.len() != 1) {
+        return None;
+    }
+    let extra_arg = if kind == IterBaseKind::Empty { tf } else { (!inner.is_empty()).then(|| inner.to_vec()) };
+    let src = SimpleIterSrc {
+        source_toks: tokens[start..after_call].to_vec(),
+        kind,
+        recv_toks: Vec::new(),
+        is_rev: false,
+        is_copied: false,
+        range_parts: None,
+        extra_arg,
+    };
+    Some((src, after_call))
+}
+
+/// Infer default element type tokens for generator sources (`Once`, `Repeat`, `Empty`).
+pub(super) fn gen_default_elem_ty(src: &SimpleIterSrc) -> Option<Vec<PreTok>> {
+    match src.kind {
+        IterBaseKind::Empty => Some(src.extra_arg.clone().unwrap_or_else(|| vec![PreTok::ident("i64")])),
+        IterBaseKind::Once | IterBaseKind::Repeat => {
+            let arg = src.extra_arg.as_deref()?;
+            if arg.len() == 1 {
+                let t = &arg[0];
+                if t.kind == PreTokKind::String {
+                    return lex_pre_tokens(if t.text.starts_with("b\"") { "&[u8]" } else { "&str" }).ok();
+                }
+                if t.kind == PreTokKind::Char {
+                    return Some(vec![PreTok::ident(if t.text.starts_with("b'") { "u8" } else { "char" })]);
+                }
+                if t.is_ident("true") || t.is_ident("false") {
+                    return Some(vec![PreTok::ident("bool")]);
+                }
+                if t.kind == PreTokKind::Int {
+                    let s = t.text.as_str();
+                    for suf in ["u8", "u32", "u64", "usize", "i32", "i64", "isize", "f64", "f32"] {
+                        if s.ends_with(suf) {
+                            return Some(vec![PreTok::ident(if suf == "f32" { "f64" } else { suf })]);
+                        }
+                    }
+                    if s.contains('.') {
+                        return Some(vec![PreTok::ident("f64")]);
+                    }
+                }
+            }
+            Some(vec![PreTok::ident("i64")])
+        }
+        _ => None,
+    }
+}
+
+/// Lower generator sources, `VecDequeIter`, and `SplitTerminator`/`RSplitTerminator` into `PreparedDriver`.
+pub(super) fn try_prepare_gen_driver(
+    src: &SimpleIterSrc,
+    init_var: String,
+    outer_lbl: Option<String>,
+    uid: &mut usize,
+    pre: &mut Vec<PreTok>,
+) -> Option<PreparedDriver> {
+    match src.kind {
+        IterBaseKind::Once => {
+            let id = *uid;
+            *uid += 1;
+            let idx_var = format!("__it_oi_{}", id);
+            let mut body_head = lex_pre_tokens(&format!("let {} = (", init_var)).unwrap();
+            body_head.extend_from_slice(src.extra_arg.as_deref().unwrap_or(&[]));
+            body_head.extend(lex_pre_tokens(");").unwrap());
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::SingleFor {
+                    init_var: idx_var,
+                    source_toks: lex_pre_tokens("(0usize..1usize)").unwrap(),
+                    body_head,
+                    outer_lbl,
+                },
+            })
+        }
+        IterBaseKind::Repeat => {
+            let id = *uid;
+            *uid += 1;
+            let val_var = format!("__it_rv_{}", id);
+            pre.extend(lex_pre_tokens(&format!("let {} = (", val_var)).unwrap());
+            pre.extend_from_slice(src.extra_arg.as_deref().unwrap_or(&[]));
+            pre.extend(lex_pre_tokens(");").unwrap());
+            let body_head = lex_pre_tokens(&format!("let {} = {};", init_var, val_var)).unwrap();
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::ZipCharWhile { cond: vec![PreTok::ident("true")], body_head, outer_lbl },
+            })
+        }
+        IterBaseKind::Empty => {
+            let id = *uid;
+            *uid += 1;
+            let opt_var = format!("__it_eo_{}", id);
+            let ty_toks = src.extra_arg.clone().unwrap_or_else(|| vec![PreTok::ident("i64")]);
+            let mut body_head = lex_pre_tokens(&format!("let {}: Option<", opt_var)).unwrap();
+            body_head.extend(ty_toks.iter().cloned());
+            body_head.extend(lex_pre_tokens("> = Option::<").unwrap());
+            body_head.extend(ty_toks);
+            body_head.extend(lex_pre_tokens(&format!(">::None; let {} = {}.unwrap();", init_var, opt_var)).unwrap());
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::ZipCharWhile { cond: vec![PreTok::ident("false")], body_head, outer_lbl },
+            })
+        }
+        IterBaseKind::Successors => {
+            let id = *uid;
+            *uid += 1;
+            let parts = split_iter_call_args(src.extra_arg.as_deref().unwrap_or(&[]));
+            let first = parts.first()?;
+            let cl = parse_iter_closure(parts.get(1)?)?;
+            let (cur_v, sv, sr) = (format!("__it_sc_{}", id), format!("__it_sv_{}", id), format!("__it_sr_{}", id));
+            pre.extend(lex_pre_tokens(&format!("let mut {} = (", cur_v)).unwrap());
+            pre.extend_from_slice(first);
+            pre.extend(lex_pre_tokens(");").unwrap());
+            let mut body_head = lex_pre_tokens(&format!(
+                "let {} = match {} {{ Some({}) => {{ {} = {{ let {} = &{};",
+                init_var, cur_v, sv, cur_v, sr, sv
+            ))
+            .unwrap();
+            emit_iter_pat_bind(&cl.params[0], &sr, None, false, &mut body_head);
+            emit_closure_eval_block(&cl.body, &mut body_head);
+            body_head.extend(lex_pre_tokens(&format!("}}; {} }}, None => {{ break; }} }};", sv)).unwrap());
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::ZipCharWhile { cond: vec![PreTok::ident("true")], body_head, outer_lbl },
+            })
+        }
+        IterBaseKind::FromFn => {
+            let id = *uid;
+            *uid += 1;
+            let cl = parse_iter_closure(src.extra_arg.as_deref().unwrap_or(&[]))?;
+            let (opt_v, fv) = (format!("__it_fo_{}", id), format!("__it_fv_{}", id));
+            let mut body_head = lex_pre_tokens(&format!("let {} = {{", opt_v)).unwrap();
+            emit_closure_eval_block(&cl.body, &mut body_head);
+            body_head.extend(
+                lex_pre_tokens(&format!(
+                    "}}; let {} = match {} {{ Some({}) => {}, None => {{ break; }} }};",
+                    init_var, opt_v, fv, fv
+                ))
+                .unwrap(),
+            );
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::ZipCharWhile { cond: vec![PreTok::ident("true")], body_head, outer_lbl },
+            })
+        }
+        IterBaseKind::VecDequeIter => {
+            let id = *uid;
+            *uid += 1;
+            let idx_var = format!("__it_vdi_{}", id);
+            let mut src_toks = lex_pre_tokens("(0usize..").unwrap();
+            src_toks.extend(src.recv_toks.iter().cloned());
+            src_toks.extend(lex_pre_tokens(".len())").unwrap());
+            if src.is_rev {
+                src_toks.extend(lex_pre_tokens(".rev()").unwrap());
+            }
+            let mut body_head = lex_pre_tokens(&format!("let {} = ", init_var)).unwrap();
+            body_head.extend(src.recv_toks.iter().cloned());
+            body_head.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", idx_var)).unwrap());
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, true),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::SingleFor {
+                    init_var: idx_var,
+                    source_toks: src_toks,
+                    body_head,
+                    outer_lbl,
+                },
+            })
+        }
+        IterBaseKind::SplitTerminator | IterBaseKind::RSplitTerminator => {
+            let is_rev_st = src.kind == IterBaseKind::RSplitTerminator;
+            let id = *uid;
+            *uid += 1;
+            let (raw_v, pat_v, done_v, rem_v, lead_v, pos_v, end_v, b_v, step_v, p_v, hd_v, tl_v, tr_v) = (
+                format!("__it_st_r_{}", id),
+                format!("__it_st_p_{}", id),
+                format!("__it_st_d_{}", id),
+                format!("__it_st_m_{}", id),
+                format!("__it_st_l_{}", id),
+                format!("__it_st_o_{}", id),
+                format!("__it_st_e_{}", id),
+                format!("__it_st_b_{}", id),
+                format!("__it_st_k_{}", id),
+                format!("__it_st_q_{}", id),
+                format!("__it_st_h_{}", id),
+                format!("__it_st_t_{}", id),
+                format!("__it_st_s_{}", id),
+            );
+            let pat_toks = pat_as_str_toks(src.extra_arg.as_deref().unwrap_or(&[]));
+            pre.extend(lex_pre_tokens(&format!("let {}: &str = (", raw_v)).unwrap());
+            pre.extend(src.recv_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(&format!(").as_str(); let {}: &str = ", pat_v)).unwrap());
+            pre.extend(pat_toks);
+            pre.extend(
+                lex_pre_tokens(&format!(
+                    "; let mut {}: bool = {}.is_empty() && !{}.is_empty(); \
+                     let mut {}: &str = if {} || {}.is_empty() {{ {} }} else {{ match {}.strip_suffix({}) {{ Some({}) => {}, None => {} }} }}; \
+                     let mut {}: bool = false; let mut {}: usize = 0usize; let mut {}: usize = {}.len();",
+                    done_v, raw_v, pat_v,
+                    rem_v, done_v, pat_v, raw_v, raw_v, pat_v, tr_v, tr_v, raw_v,
+                    lead_v, pos_v, end_v, raw_v
+                ))
+                .unwrap(),
+            );
+            let split_fn = if is_rev_st { "rsplit_once" } else { "split_once" };
+            let (next_rem, yield_v) = if is_rev_st { (&hd_v, &tl_v) } else { (&tl_v, &hd_v) };
+            let empty_pat_branch = if is_rev_st {
+                format!(
+                    "if {} == 0usize {{ {} = true; \"\" }} else {{ \
+                         let mut {}: usize = {} - 1usize; \
+                         while {} > 0usize && ({}.as_bytes()[{}] & 192u8) == 128u8 {{ {} -= 1usize; }} \
+                         let {} = &{}[{}..{}]; {} = {}; {} \
+                     }}",
+                    end_v,
+                    done_v,
+                    pos_v,
+                    end_v,
+                    pos_v,
+                    raw_v,
+                    pos_v,
+                    pos_v,
+                    tr_v,
+                    raw_v,
+                    pos_v,
+                    end_v,
+                    end_v,
+                    pos_v,
+                    tr_v
+                )
+            } else {
+                format!(
+                    "if !{} {{ {} = true; if {} >= {}.len() {{ {} = true; }} \"\" }} else {{ \
+                         let {}: u8 = {}.as_bytes()[{}]; \
+                         let {}: usize = if {} < 128u8 {{ 1usize }} else if {} < 224u8 {{ 2usize }} else if {} < 240u8 {{ 3usize }} else {{ 4usize }}; \
+                         let {} = &{}[{}..{} + {}]; {} += {}; if {} >= {}.len() {{ {} = true; }} {} \
+                     }}",
+                    lead_v,
+                    lead_v,
+                    pos_v,
+                    raw_v,
+                    done_v,
+                    b_v,
+                    raw_v,
+                    pos_v,
+                    step_v,
+                    b_v,
+                    b_v,
+                    b_v,
+                    tr_v,
+                    raw_v,
+                    pos_v,
+                    pos_v,
+                    step_v,
+                    pos_v,
+                    step_v,
+                    pos_v,
+                    raw_v,
+                    done_v,
+                    tr_v
+                )
+            };
+            let body_head = lex_pre_tokens(&format!(
+                "let {}: &str = if {}.is_empty() {{ {} }} else {{ \
+                     match {}.{}({}) {{ Some({}) => {{ let ({}, {}) = {}; {} = {}; {} }}, None => {{ {} = true; {} }} }} \
+                 }};",
+                init_var, pat_v, empty_pat_branch,
+                rem_v, split_fn, pat_v, p_v, hd_v, tl_v, p_v, rem_v, next_rem, yield_v, done_v, rem_v
+            ))
+            .unwrap();
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::ZipCharWhile {
+                    cond: lex_pre_tokens(&format!("!{}", done_v)).unwrap(),
+                    body_head,
+                    outer_lbl,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Prepare a generator/VecDeque source inside `IterDriver::Chain`, returning `(src_for, head, is_ref)`.
+pub(super) fn try_prepare_chain_gen_src(
+    s: &SimpleIterSrc,
+    si: usize,
+    init_var: &str,
+    uid: usize,
+) -> Option<(Vec<PreTok>, Vec<PreTok>, bool)> {
+    match s.kind {
+        IterBaseKind::Once => {
+            let idx_v = format!("__it_coi_{}_{}", si, uid);
+            let src_for = lex_pre_tokens(&format!("{} in (0usize..1usize)", idx_v)).unwrap();
+            let mut head = lex_pre_tokens(&format!("let {} = (", init_var)).unwrap();
+            head.extend_from_slice(s.extra_arg.as_deref().unwrap_or(&[]));
+            head.extend(lex_pre_tokens(");").unwrap());
+            Some((src_for, head, false))
+        }
+        IterBaseKind::Empty => {
+            let idx_v = format!("__it_cei_{}_{}", si, uid);
+            let opt_v = format!("__it_ceo_{}_{}", si, uid);
+            let ty_toks = s.extra_arg.clone().unwrap_or_else(|| vec![PreTok::ident("i64")]);
+            let src_for = lex_pre_tokens(&format!("{} in (0usize..0usize)", idx_v)).unwrap();
+            let mut head = lex_pre_tokens(&format!("let {}: Option<", opt_v)).unwrap();
+            head.extend(ty_toks.iter().cloned());
+            head.extend(lex_pre_tokens("> = Option::<").unwrap());
+            head.extend(ty_toks);
+            head.extend(lex_pre_tokens(&format!(">::None; let {} = {}.unwrap();", init_var, opt_v)).unwrap());
+            Some((src_for, head, false))
+        }
+        IterBaseKind::VecDequeIter => {
+            let idx_v = format!("__it_cvdi_{}_{}", si, uid);
+            let mut src_for = lex_pre_tokens(&format!("{} in (0usize..", idx_v)).unwrap();
+            src_for.extend(s.recv_toks.iter().cloned());
+            src_for.extend(lex_pre_tokens(".len())").unwrap());
+            if s.is_rev {
+                src_for.extend(lex_pre_tokens(".rev()").unwrap());
+            }
+            let mut head = lex_pre_tokens(&format!("let {} = ", init_var)).unwrap();
+            head.extend(s.recv_toks.iter().cloned());
+            head.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", idx_v)).unwrap());
+            Some((src_for, head, true))
+        }
+        _ => None,
+    }
+}
+
+/// Lower `VecDeque::retain(|&x| pred)` using in-place ring-buffer compaction & `&mut` Polonius check.
+pub(super) fn desugar_vecdeque_retain(recv: &[PreTok], cl: &IterClosure, id: usize) -> Vec<PreTok> {
+    let (len_v, w_v, r_v, er, keep_v) = (
+        format!("__ret_vdl_{}", id),
+        format!("__ret_vdw_{}", id),
+        format!("__ret_vdr_{}", id),
+        format!("__ret_vde_{}", id),
+        format!("__ret_vdk_{}", id),
+    );
+    let mut out = lex_pre_tokens(&format!("{{ let {}: usize = ", len_v)).unwrap();
+    out.extend_from_slice(recv);
+    out.extend(
+        lex_pre_tokens(&format!(
+            ".len(); let mut {}: usize = 0usize; for {} in 0usize..{} {{ let {}: bool = {{ let {} = ",
+            w_v, r_v, len_v, keep_v, er
+        ))
+        .unwrap(),
+    );
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", r_v)).unwrap());
+    emit_iter_val_bind(&cl.params[0], &IterVal::Var(er, true), false, &mut out);
+    emit_closure_eval_block(&cl.body, &mut out);
+    out.extend(lex_pre_tokens(&format!("}}; if {} {{ if {} != {} {{ ", keep_v, w_v, r_v)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!(".__eris_copy_slot({}, {}); }} {} += 1usize; }} }} ", w_v, r_v, w_v)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!(".__eris_set_len({}); }}", w_v)).unwrap());
+    out
+}

@@ -382,6 +382,23 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                                         && tokens[i + 3].is_punct("::")
                                     {
                                         Some(vec![PreTok::ident("String")])
+                                    } else if tokens[i + 2].kind == PreTokKind::Int {
+                                        let s = tokens[i + 2].text.as_str();
+                                        if s.ends_with("usize") {
+                                            Some(vec![PreTok::ident("usize")])
+                                        } else if s.ends_with("u64") {
+                                            Some(vec![PreTok::ident("u64")])
+                                        } else if s.ends_with("u32") {
+                                            Some(vec![PreTok::ident("u32")])
+                                        } else if s.ends_with("i32") {
+                                            Some(vec![PreTok::ident("i32")])
+                                        } else if s.ends_with("u8") {
+                                            Some(vec![PreTok::ident("u8")])
+                                        } else if s.ends_with("f64") || s.contains('.') {
+                                            Some(vec![PreTok::ident("f64")])
+                                        } else {
+                                            None
+                                        }
                                     } else if tokens[i + 2].kind == PreTokKind::Ident
                                         && i + 3 < n
                                         && tokens[i + 3].kind == PreTokKind::LBrace
@@ -504,7 +521,16 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
         if idx > 0 && out[idx - 1].is_punct(".") && idx + 1 < out.len() && out[idx + 1].kind == PreTokKind::LParen {
             if matches!(t.text.as_str(), "find" | "rfind") {
                 need_opt_usize = true;
-            } else if matches!(t.text.as_str(), "split_once" | "rsplit_once" | "rsplit" | "splitn" | "rsplitn") {
+            } else if matches!(
+                t.text.as_str(),
+                "split_once"
+                    | "rsplit_once"
+                    | "rsplit"
+                    | "splitn"
+                    | "rsplitn"
+                    | "split_terminator"
+                    | "rsplit_terminator"
+            ) {
                 need_opt_usize = true;
                 need_str_split_once = true;
             } else if matches!(t.text.as_str(), "cmp" | "sort_by") {
@@ -593,6 +619,9 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     }
     if !need_res_parse.is_empty() || need_res_usize_usize {
         referenced.insert("Result");
+    }
+    if referenced.contains("BinaryHeap") {
+        referenced.insert("Vec");
     }
     if referenced.contains("Result")
         || referenced.contains("String")

@@ -604,6 +604,7 @@ pub(super) fn try_desugar_collection_retain(
             out.extend(lex_pre_tokens(&format!(".__eris_set_len({}); }}", w_v)).unwrap());
             Some(out)
         }
+        "VecDeque" if cl.params.len() == 1 => Some(super::gen_iter::desugar_vecdeque_retain(recv, cl, id)),
         _ => None,
     }
 }
@@ -646,6 +647,8 @@ pub(super) fn emit_collect_consumer(
                     | IterBaseKind::RSplit
                     | IterBaseKind::SplitN
                     | IterBaseKind::RSplitN
+                    | IterBaseKind::SplitTerminator
+                    | IterBaseKind::RSplitTerminator
             );
         let cv_name = cur_val.var_name().unwrap_or("__it_0");
         if is_str_elem {
@@ -656,8 +659,10 @@ pub(super) fn emit_collect_consumer(
         post.push(PreTok::ident(&out_v));
         return;
     }
-    for set_name in ["HashSet", "BTreeSet"] {
-        if let Some(args) = target.and_then(|t| extract_named_generic_args(t, set_name))
+    for (col_name, add_method) in
+        [("HashSet", "insert"), ("BTreeSet", "insert"), ("VecDeque", "push_back"), ("BinaryHeap", "push")]
+    {
+        if let Some(args) = target.and_then(|t| extract_named_generic_args(t, col_name))
             && args.len() == 1
         {
             let elem_ty = if args[0].len() == 1 && args[0][0].is_ident("_") {
@@ -666,10 +671,10 @@ pub(super) fn emit_collect_consumer(
                 args[0].clone()
             };
             let elem_is_ref = elem_ty.first().is_some_and(|t| t.is_punct("&"));
-            pre.extend(lex_pre_tokens(&format!("let mut {} = {}::<", out_v, set_name)).unwrap());
+            pre.extend(lex_pre_tokens(&format!("let mut {} = {}::<", out_v, col_name)).unwrap());
             pre.extend(elem_ty);
             pre.extend(lex_pre_tokens(">::new();").unwrap());
-            loop_body.extend(lex_pre_tokens(&format!("{}.insert(", out_v)).unwrap());
+            loop_body.extend(lex_pre_tokens(&format!("{}.{}(", out_v, add_method)).unwrap());
             if cur_is_ref && !elem_is_ref {
                 loop_body.push(PreTok::punct("*"));
             }

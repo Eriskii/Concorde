@@ -80,6 +80,9 @@ fn detect_col_kind(ty_or_expr: &[PreTok], is_ty: bool) -> Option<&'static str> {
             if ty_or_expr[p].is_ident("HashSet") {
                 return Some("HashSet");
             }
+            if ty_or_expr[p].is_ident("VecDeque") {
+                return Some("VecDeque");
+            }
         }
         return None;
     }
@@ -147,6 +150,9 @@ fn detect_col_kind(ty_or_expr: &[PreTok], is_ty: bool) -> Option<&'static str> {
         }
         if t.is_ident("HashSet") {
             return Some("HashSet");
+        }
+        if t.is_ident("VecDeque") {
+            return Some("VecDeque");
         }
     }
     None
@@ -736,6 +742,8 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "rsplit"
                     | "splitn"
                     | "rsplitn"
+                    | "split_terminator"
+                    | "rsplit_terminator"
                     | "split_inclusive"
                     | "match_indices"
                     | "zip"
@@ -751,6 +759,13 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "BTreeSet"
                     | "HashMap"
                     | "HashSet"
+                    | "VecDeque"
+                    | "BinaryHeap"
+                    | "__eris_iter_once"
+                    | "__eris_iter_repeat"
+                    | "__eris_iter_empty"
+                    | "__eris_iter_successors"
+                    | "__eris_iter_from_fn"
             )
     });
     if !has_any {

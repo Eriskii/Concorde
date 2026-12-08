@@ -242,6 +242,101 @@ pub(crate) fn infer_expr_ty(
                     return infer_expr_ty(&expr[lb..rb], vars, fn_sigs);
                 }
                 return None;
+            } else if id == "match" {
+                let mut lb = 1usize;
+                let mut bd = 0usize;
+                while lb < n {
+                    if bd == 0 && expr[lb].kind == PreTokKind::LBrace {
+                        break;
+                    }
+                    if Delim::from_open(expr[lb].kind).is_some() {
+                        bd += 1;
+                    } else if matches!(expr[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                        bd = bd.saturating_sub(1);
+                    }
+                    lb += 1;
+                }
+                if lb < n && expr[lb].kind == PreTokKind::LBrace {
+                    let rb = skip_balanced_group(expr, lb);
+                    let scrut_ty = infer_expr_ty(&expr[1..lb], vars, fn_sigs);
+                    let arms = &expr[lb + 1..rb - 1];
+                    let mut arrow = None;
+                    let mut ad = 0usize;
+                    for (idx, t) in arms.iter().enumerate() {
+                        if Delim::from_open(t.kind).is_some() {
+                            ad += 1;
+                        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                            ad = ad.saturating_sub(1);
+                        } else if ad == 0 && t.is_punct("=>") {
+                            arrow = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(ap) = arrow {
+                        let pat = &arms[..ap];
+                        let body_start = ap + 1;
+                        if body_start < arms.len() {
+                            let mut end = body_start;
+                            let mut ed = 0usize;
+                            while end < arms.len() {
+                                if Delim::from_open(arms[end].kind).is_some() {
+                                    ed += 1;
+                                } else if matches!(
+                                    arms[end].kind,
+                                    PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace
+                                ) {
+                                    ed = ed.saturating_sub(1);
+                                } else if ed == 0 && arms[end].is_punct(",") {
+                                    break;
+                                }
+                                end += 1;
+                            }
+                            let arm_body = &arms[body_start..end];
+                            let mut arm_vars = vars.clone();
+                            if let Some(ref st) = scrut_ty {
+                                let (_, _, inner) = strip_ref_ty(st);
+                                let payload_ty = if pat.iter().any(|t| t.is_ident("Some") || t.is_ident("Ok")) {
+                                    extract_generic_args(inner, "Option")
+                                        .or_else(|| extract_generic_args(inner, "Result"))
+                                        .and_then(|mut a| (!a.is_empty()).then(|| a.remove(0)))
+                                } else if pat.iter().any(|t| t.is_ident("Err")) {
+                                    extract_generic_args(inner, "Result")
+                                        .and_then(|mut a| (a.len() >= 2).then(|| a.remove(1)))
+                                } else {
+                                    None
+                                };
+                                if let Some(pt) = payload_ty
+                                    && let Some(lp) = pat.iter().position(|t| t.kind == PreTokKind::LParen)
+                                {
+                                    let rp = skip_balanced_group(pat, lp);
+                                    let p_in = &pat[lp + 1..rp.saturating_sub(1)];
+                                    if p_in.len() == 1 && p_in[0].kind == PreTokKind::Ident {
+                                        arm_vars.insert(p_in[0].text.clone(), pt);
+                                    } else if p_in.len() == 2
+                                        && p_in[0].is_punct("&")
+                                        && p_in[1].kind == PreTokKind::Ident
+                                    {
+                                        arm_vars.insert(p_in[1].text.clone(), peel_ref_layers_ty(&pt, 1));
+                                    } else if p_in.len() >= 2
+                                        && p_in[0].kind == PreTokKind::LParen
+                                        && skip_balanced_group(p_in, 0) == p_in.len()
+                                        && let Some(etys) = extract_tuple_tys(strip_ref_ty(&pt).2)
+                                    {
+                                        for (ep, et) in
+                                            split_top_level_commas(&p_in[1..p_in.len() - 1]).into_iter().zip(etys)
+                                        {
+                                            if ep.len() == 1 && ep[0].kind == PreTokKind::Ident {
+                                                arm_vars.insert(ep[0].text.clone(), et);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return infer_expr_ty(arm_body, &arm_vars, fn_sigs);
+                        }
+                    }
+                }
+                return None;
             } else if id == "Some" && n >= 3 && expr[1].kind == PreTokKind::LParen {
                 let end = skip_balanced_group(expr, 1);
                 let inner_ty =
@@ -420,7 +515,7 @@ pub(crate) fn infer_expr_ty(
             if after_tf < n && expr[after_tf].kind == PreTokKind::LParen {
                 let end = skip_balanced_group(expr, after_tf);
                 cur_ty = match mname {
-                    "len" | "capacity" | "len_utf8" => Some(vec![PreTok::ident("usize")]),
+                    "len" | "capacity" | "len_utf8" | "partition_point" => Some(vec![PreTok::ident("usize")]),
                     "is_empty"
                     | "is_some"
                     | "is_none"
@@ -453,7 +548,7 @@ pub(crate) fn infer_expr_ty(
                     | "is_digit"
                     | "eq_ignore_ascii_case" => Some(vec![PreTok::ident("bool")]),
                     "to_digit" => lex_pre_tokens("Option<u32>").ok(),
-                    "to_string" | "repeat" => Some(vec![PreTok::ident("String")]),
+                    "to_string" | "repeat" | "join" | "concat" | "replacen" => Some(vec![PreTok::ident("String")]),
                     "replace" => cur_ty
                         .filter(|t| {
                             let (_, _, inner) = strip_ref_ty(t);
@@ -463,6 +558,23 @@ pub(crate) fn infer_expr_ty(
                     "as_str" | "trim" | "trim_start" | "trim_end" => lex_pre_tokens("&str").ok(),
                     "as_bytes" => lex_pre_tokens("&[u8]").ok(),
                     "find" | "rfind" => lex_pre_tokens("Option<usize>").ok(),
+                    "split_first" | "split_last" => cur_ty.and_then(|t| {
+                        let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;
+                        let mut out = lex_pre_tokens("Option<(&").ok()?;
+                        out.extend(el.iter().cloned());
+                        out.extend(lex_pre_tokens(", &[").ok()?);
+                        out.extend(el);
+                        out.extend(lex_pre_tokens("])>").ok()?);
+                        Some(out)
+                    }),
+                    "into_sorted_vec" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "BinaryHeap")?;
+                        let mut out = vec![PreTok::ident("Vec"), PreTok::punct("<")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
                     "strip_prefix" | "strip_suffix" => cur_ty
                         .and_then(|t| {
                             let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;

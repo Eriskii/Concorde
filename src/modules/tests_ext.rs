@@ -77,3 +77,46 @@ fn test_m36_sets_retain_slice_match_desugar() {
     assert!(!out.contains(".split_inclusive("), "split_inclusive must be fully desugared:\n{}", out);
     assert!(!out.contains(".min_by("), "min_by must be fully desugared:\n{}", out);
 }
+
+#[test]
+fn test_m38_let_else_generators_slices_desugar() {
+    let src = r#"
+        use std::collections::{BinaryHeap, VecDeque};
+        use std::iter::{empty, from_fn, once, repeat, successors};
+        fn demo(mut dq: VecDeque<i64>, s: &str) -> i64 {
+            let Some(i) = s.find(|c| c == ':') else { return -1; };
+            let mut a = [0i64; 3];
+            a.copy_from_slice(&[1i64, 2, 3]);
+            let parts = ["a", "b"];
+            let _j = parts.join(",");
+            let _c = parts.concat();
+            let _pp = a.partition_point(|&x| x < 2);
+            let Some((h, _t)) = a.split_first() else { return 0; };
+            let _rn = s.replacen("a", "b", 1);
+            let _st: Vec<&str> = s.split_terminator(',').collect();
+            let _g1: Vec<i64> = once(1i64).chain(empty::<i64>()).collect();
+            let _g2: Vec<i64> = repeat(2i64).take(3).collect();
+            let _g3: Vec<i64> = successors(Some(1i64), |&n| if n < 4 { Some(n + 1) } else { None }).collect();
+            let mut k = 0i64;
+            let _g4: Vec<i64> = from_fn(|| { k += 1; if k <= 2 { Some(k) } else { None } }).collect();
+            dq.retain(|&x| x > 0);
+            let _bh: BinaryHeap<i64> = dq.iter().copied().collect();
+            (i as i64) + *h
+        }
+    "#;
+    let out = preprocess_source(src).expect("M38 desugar must succeed");
+    assert!(out.contains("match"), "expected let-else match lowering:\n{}", out);
+    assert!(out.contains("as_mut_slice("), "expected copy_from_slice mut check:\n{}", out);
+    assert!(out.contains(".__eris_copy_slot("), "expected VecDeque::retain compaction:\n{}", out);
+    assert!(out.contains("into_sorted_vec"), "expected BinaryHeap prelude:\n{}", out);
+    assert!(!out.contains(".copy_from_slice("), "copy_from_slice must be desugared:\n{}", out);
+    assert!(!out.contains(".partition_point("), "partition_point must be desugared:\n{}", out);
+    assert!(!out.contains(".split_first("), "split_first must be desugared:\n{}", out);
+    assert!(!out.contains(".replacen("), "replacen must be desugared:\n{}", out);
+    assert!(!out.contains(".split_terminator("), "split_terminator must be desugared:\n{}", out);
+    assert!(!out.contains("__eris_iter_once"), "iter::once must be desugared:\n{}", out);
+    assert!(!out.contains("__eris_iter_repeat"), "iter::repeat must be desugared:\n{}", out);
+    assert!(!out.contains("__eris_iter_empty"), "iter::empty must be desugared:\n{}", out);
+    assert!(!out.contains("__eris_iter_successors"), "iter::successors must be desugared:\n{}", out);
+    assert!(!out.contains("__eris_iter_from_fn"), "iter::from_fn must be desugared:\n{}", out);
+}

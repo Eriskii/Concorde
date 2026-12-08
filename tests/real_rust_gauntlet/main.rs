@@ -693,3 +693,50 @@ fn immutable_m36_mut_collection_errors() {
         assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_35_let_else_generators_slices_deque() {
+    verify_example_against_rustc("examples/let_else_generators_slices_deque.rs", "let_else_generators_slices_deque");
+}
+
+#[test]
+fn immutable_m38_mut_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        (
+            "copy_from_slice_immut",
+            "fn main() { let dst = [0i64; 3]; let src = [1i64, 2, 3]; dst.copy_from_slice(&src); }",
+        ),
+        (
+            "copy_from_slice_sub_immut",
+            "fn main() { let dst = [0i64; 4]; let src = [1i64, 2]; dst[1..3].copy_from_slice(&src); }",
+        ),
+        (
+            "clone_from_slice_immut",
+            "fn main() { let dst = [0i64; 2]; let src = [1i64, 2]; dst.clone_from_slice(&src); }",
+        ),
+        (
+            "copy_from_slice_aliased",
+            "fn main() { let mut dst = [0i64; 2]; let r = &dst; let src = [1i64, 2]; dst.copy_from_slice(&src); println!(\"{}\", r[0]); }",
+        ),
+        (
+            "deque_retain_immut",
+            "use std::collections::VecDeque; fn main() { let dq: VecDeque<i64> = VecDeque::new(); dq.retain(|&x| x > 0); }",
+        ),
+        (
+            "deque_rotate_left_immut",
+            "use std::collections::VecDeque; fn main() { let dq: VecDeque<i64> = VecDeque::new(); dq.rotate_left(0); }",
+        ),
+        (
+            "deque_rotate_right_immut",
+            "use std::collections::VecDeque; fn main() { let dq: VecDeque<i64> = VecDeque::new(); dq.rotate_right(0); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m38_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
+    }
+}

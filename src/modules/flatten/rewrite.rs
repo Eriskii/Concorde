@@ -77,6 +77,15 @@ fn try_resolve_qualified_path(
                 return Ok(Some((vec![PreTok::ident("__eris_cmp_max")], *seg_end_indices.last().unwrap())));
             }
         }
+        if seg_names.len() >= 3 && seg_names[seg_names.len() - 2] == "iter" {
+            let last = *seg_names.last().unwrap();
+            if matches!(last, "once" | "repeat" | "empty" | "successors" | "from_fn") {
+                return Ok(Some((
+                    vec![PreTok::ident(format!("__eris_iter_{}", last))],
+                    *seg_end_indices.last().unwrap(),
+                )));
+            }
+        }
         if seg_names.len() >= 3
             && seg_names[seg_names.len() - 2] == "num"
             && matches!(*seg_names.last().unwrap(), "ParseIntError" | "ParseFloatError")
@@ -103,6 +112,17 @@ fn try_resolve_qualified_path(
             }
         }
         return Ok(None);
+    }
+
+    // Handle `use std::iter; iter::{once, repeat, empty, successors, from_fn}`
+    if !leading_cc
+        && seg_names.len() == 2
+        && seg_names[0] == "iter"
+        && matches!(seg_names[1], "once" | "repeat" | "empty" | "successors" | "from_fn")
+        && !arena[mod_id].submodules.contains_key("iter")
+        && !arena[0].submodules.contains_key("iter")
+    {
+        return Ok(Some((vec![PreTok::ident(format!("__eris_iter_{}", seg_names[1]))], seg_end_indices[1])));
     }
 
     let mut cur_mod: Option<usize> = None;

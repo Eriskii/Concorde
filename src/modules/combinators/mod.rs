@@ -325,6 +325,32 @@ pub(super) fn desugar_comb_block(
                 } else {
                     None
                 };
+                let tup_vnames: Option<Vec<Option<String>>> = if pat.len() >= 2
+                    && pat[0].kind == PreTokKind::LParen
+                    && skip_balanced_group(pat, 0) == pat.len()
+                {
+                    let elems = crate::modules::pretok::split_top_level_commas(&pat[1..pat.len() - 1]);
+                    Some(
+                        elems
+                            .into_iter()
+                            .map(|el| {
+                                if el.len() == 1 && el[0].kind == PreTokKind::Ident && !el[0].is_ident("_") {
+                                    Some(el[0].text.clone())
+                                } else if el.len() == 2
+                                    && el[0].is_ident("mut")
+                                    && el[1].kind == PreTokKind::Ident
+                                    && !el[1].is_ident("_")
+                                {
+                                    Some(el[1].text.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
 
                 if let Some(sg) = try_lower_sugar_chain(rhs, 0, vars, fn_sigs, uid)
                     && sg.end == rhs.len()
@@ -380,6 +406,18 @@ pub(super) fn desugar_comb_block(
                         vars.insert(vn, ht.to_vec());
                     } else if let Some(inf) = infer_expr_ty(rhs, vars, fn_sigs) {
                         vars.insert(vn, inf);
+                    }
+                } else if let Some(tvs) = tup_vnames {
+                    let rhs_ty = hint_ty.map(|h| h.to_vec()).or_else(|| infer_expr_ty(rhs, vars, fn_sigs));
+                    if let Some(rt) = rhs_ty {
+                        let (_, _, inner) = types::strip_ref_ty(&rt);
+                        if let Some(etys) = types::extract_tuple_tys(inner) {
+                            for (mn, et) in tvs.into_iter().zip(etys.into_iter()) {
+                                if let Some(vn) = mn {
+                                    vars.insert(vn, et);
+                                }
+                            }
+                        }
                     }
                 }
                 if !hoisted.is_empty() {

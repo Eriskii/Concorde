@@ -131,4 +131,88 @@ impl<T, RefT, RefMutT> VecDeque<T, RefT, RefMutT> {
         let idx = (self.head + i) & (self.cap - 1);
         Option::<RefMutT>::Some(__eris_raw_ref(self.ptr + idx * 64))
     }
+    pub fn contains(&self, val: &T) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let mask = self.cap - 1;
+        let mut i: i64 = 0;
+        while i < self.len {
+            let idx = (self.head + i) & mask;
+            if __eris_slot_eq(self.ptr, idx, val) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    pub fn __eris_ref_at(&self, index: usize) -> RefT {
+        let idx = (self.head + (index as i64)) & (self.cap - 1);
+        __eris_raw_ref(self.ptr + idx * 64)
+    }
+    pub fn __eris_copy_slot(&mut self, dst: usize, src: usize) {
+        let mask = self.cap - 1;
+        let di = (self.head + (dst as i64)) & mask;
+        let si = (self.head + (src as i64)) & mask;
+        let mut q: i64 = 0;
+        while q < 8 {
+            __eris_store64(self.ptr, di * 64 + q * 8, __eris_load64(self.ptr, si * 64 + q * 8));
+            q += 1;
+        }
+    }
+    pub fn __eris_swap_slots(&mut self, a: usize, b: usize) {
+        let mask = self.cap - 1;
+        let ai = (self.head + (a as i64)) & mask;
+        let bi = (self.head + (b as i64)) & mask;
+        let mut q: i64 = 0;
+        while q < 8 {
+            let oa = ai * 64 + q * 8;
+            let ob = bi * 64 + q * 8;
+            let va = __eris_load64(self.ptr, oa);
+            let vb = __eris_load64(self.ptr, ob);
+            __eris_store64(self.ptr, oa, vb);
+            __eris_store64(self.ptr, ob, va);
+            q += 1;
+        }
+    }
+    pub fn __eris_set_len(&mut self, new_len: usize) {
+        self.len = new_len as i64;
+    }
+    pub fn rotate_left(&mut self, mid: usize) {
+        let n = self.len as usize;
+        if mid > n {
+            __eris_trap(1);
+        }
+        if n == 0 || mid == 0 || mid == n {
+            return;
+        }
+        let mut l: usize = 0;
+        let mut r: usize = mid - 1;
+        while l < r {
+            self.__eris_swap_slots(l, r);
+            l += 1;
+            r -= 1;
+        }
+        l = mid;
+        r = n - 1;
+        while l < r {
+            self.__eris_swap_slots(l, r);
+            l += 1;
+            r -= 1;
+        }
+        l = 0;
+        r = n - 1;
+        while l < r {
+            self.__eris_swap_slots(l, r);
+            l += 1;
+            r -= 1;
+        }
+    }
+    pub fn rotate_right(&mut self, k: usize) {
+        let n = self.len as usize;
+        if k > n {
+            __eris_trap(1);
+        }
+        self.rotate_left(n - k);
+    }
 }

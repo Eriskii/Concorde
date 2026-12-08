@@ -9,6 +9,7 @@ mod crate_loader;
 mod flatten;
 mod gpu_remap;
 mod iter;
+mod let_else;
 mod macros;
 mod prelude;
 mod pretok;
@@ -63,6 +64,7 @@ pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), Stri
     let tokens = synthesize_derived_defaults(&tokens);
     let tokens = strip_attributes(&tokens);
     let tokens = flatten_module_tokens(&tokens)?;
+    let tokens = let_else::desugar_let_else(&tokens);
     let tokens = desugar_iterator_chains(&tokens);
     let tokens = desugar_combinators_and_infer_generics(&tokens);
     let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);

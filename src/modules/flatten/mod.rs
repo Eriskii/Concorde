@@ -354,6 +354,11 @@ fn resolve_use_decl(
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "max" {
             "__eris_cmp_max".to_string()
         } else if segs.len() >= 3
+            && segs[segs.len() - 2] == "iter"
+            && matches!(last.as_str(), "once" | "repeat" | "empty" | "successors" | "from_fn")
+        {
+            format!("__eris_iter_{}", last)
+        } else if segs.len() >= 3
             && segs[segs.len() - 2] == "num"
             && (last == "ParseIntError" || last == "ParseFloatError")
         {

@@ -23,6 +23,8 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "rsplit" => Some((IterBaseKind::RSplit, 1)),
         "splitn" => Some((IterBaseKind::SplitN, 2)),
         "rsplitn" => Some((IterBaseKind::RSplitN, 2)),
+        "split_terminator" => Some((IterBaseKind::SplitTerminator, 1)),
+        "rsplit_terminator" => Some((IterBaseKind::RSplitTerminator, 1)),
         "match_indices" => Some((IterBaseKind::MatchIndices, 1)),
         "split_inclusive" => Some((IterBaseKind::SliceSplitInclusive, 1)),
         "drain" => Some((IterBaseKind::Drain, 1)),
@@ -60,6 +62,7 @@ pub(crate) fn refine_iter_base_kind(
                 (IterBaseKind::Iter, "BTreeSet") => IterBaseKind::BTreeSetIter,
                 (IterBaseKind::Iter, "HashMap") => IterBaseKind::HashMapIter,
                 (IterBaseKind::Iter, "HashSet") => IterBaseKind::HashSetIter,
+                (IterBaseKind::Iter, "VecDeque") => IterBaseKind::VecDequeIter,
                 (IterBaseKind::BTreeMapKeys, "HashMap") => IterBaseKind::HashMapKeys,
                 (IterBaseKind::BTreeMapValues, "HashMap") => IterBaseKind::HashMapValues,
                 (IterBaseKind::Drain, "String") => IterBaseKind::StrDrain,
@@ -259,6 +262,14 @@ pub(crate) fn parse_simple_iter_src(
         break;
     }
 
+    if let Some((mut gsrc, gend)) = super::gen_iter::try_parse_gen_iter_base(core, 0)
+        && gend == core.len()
+        && !is_rev
+    {
+        gsrc.is_copied = is_copied;
+        return Some(gsrc);
+    }
+
     if let Some((start_t, end_t, incl)) = split_range_expr(core) {
         let mut src = Vec::new();
         src.push(PreTok::synth(PreTokKind::LParen, "("));
@@ -347,7 +358,12 @@ pub(crate) fn try_parse_iter_chain(
     let mut base_src: Option<SimpleIterSrc> = None;
     let mut base_end = start;
 
-    if tokens[start].kind == PreTokKind::LParen {
+    if let Some((gsrc, gend)) = super::gen_iter::try_parse_gen_iter_base(tokens, start) {
+        base_src = Some(gsrc);
+        base_end = gend;
+    }
+
+    if base_src.is_none() && tokens[start].kind == PreTokKind::LParen {
         let rp_end = skip_balanced_group(tokens, start);
         if is_paren_range(tokens, start, rp_end) && rp_end < n && tokens[rp_end].is_punct(".") {
             let rp = split_range_expr(&tokens[start..rp_end]);

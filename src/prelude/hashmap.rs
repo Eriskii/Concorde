@@ -42,6 +42,32 @@ impl<K, V, RefV, RefMutV> HashMap<K, V, RefV, RefMutV> {
         self.len = 0;
         self.used = 0;
     }
+    pub fn clone(&self) -> Self {
+        if self.cap == 0 {
+            return Self::new();
+        }
+        let nk = __eris_alloc(self.cap * 64);
+        let nv = __eris_alloc(self.cap * 64);
+        let nh = __eris_alloc(self.cap * 8);
+        let ns = __eris_alloc(self.cap);
+        let mut i: i64 = 0;
+        while i < self.cap {
+            let st = __eris_load8(self.states, i);
+            __eris_store8(ns, i, st);
+            if st == 1 {
+                __eris_store64(nh, i * 8, __eris_load64(self.hashes, i * 8));
+                let mut q: i64 = 0;
+                while q < 8 {
+                    let off = i * 64 + q * 8;
+                    __eris_store64(nk, off, __eris_load64(self.keys, off));
+                    __eris_store64(nv, off, __eris_load64(self.vals, off));
+                    q += 1;
+                }
+            }
+            i += 1;
+        }
+        Self { keys: nk, vals: nv, hashes: nh, states: ns, len: self.len, used: self.used, cap: self.cap }
+    }
     pub fn grow(&mut self, new_cap: i64) {
         let nk = __eris_alloc(new_cap * 64);
         let nv = __eris_alloc(new_cap * 64);
@@ -253,6 +279,9 @@ impl<K, V, RefV, RefMutV> HashMap<K, V, RefV, RefMutV> {
     }
     pub fn __eris_key_opt_at(&self, slot: usize) -> Option<K> {
         __eris_opt_some_from_slot(self.keys, slot as i64)
+    }
+    pub fn __eris_val_opt_at(&self, slot: usize) -> Option<V> {
+        __eris_opt_some_from_slot(self.vals, slot as i64)
     }
     pub fn __eris_val_ref_at(&self, slot: usize) -> RefV {
         __eris_raw_ref(self.vals + (slot as i64) * 64)

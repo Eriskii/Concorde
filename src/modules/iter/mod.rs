@@ -49,10 +49,14 @@ pub(crate) enum IterBaseKind {
     BTreeMapIter,
     BTreeMapKeys,
     BTreeMapValues,
+    BTreeMapIntoKeys,
+    BTreeMapIntoValues,
     BTreeSetIter,
     HashMapIter,
     HashMapKeys,
     HashMapValues,
+    HashMapIntoKeys,
+    HashMapIntoValues,
     HashSetIter,
     HashSetUnion,
     HashSetIntersection,
@@ -65,6 +69,7 @@ pub(crate) enum IterBaseKind {
     VecDequeIter,
     Once,
     Repeat,
+    RepeatN,
     Empty,
     Successors,
     FromFn,
@@ -103,6 +108,8 @@ impl IterBaseKind {
             IterBaseKind::BTreeMapIter
                 | IterBaseKind::BTreeMapKeys
                 | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeMapIntoKeys
+                | IterBaseKind::BTreeMapIntoValues
                 | IterBaseKind::BTreeSetIter
         )
     }
@@ -125,6 +132,8 @@ impl IterBaseKind {
                     | IterBaseKind::HashMapIter
                     | IterBaseKind::HashMapKeys
                     | IterBaseKind::HashMapValues
+                    | IterBaseKind::HashMapIntoKeys
+                    | IterBaseKind::HashMapIntoValues
                     | IterBaseKind::HashSetIter
                     | IterBaseKind::HashSetUnion
                     | IterBaseKind::HashSetIntersection
@@ -137,6 +146,7 @@ impl IterBaseKind {
                     | IterBaseKind::VecDequeIter
                     | IterBaseKind::Once
                     | IterBaseKind::Repeat
+                    | IterBaseKind::RepeatN
                     | IterBaseKind::Empty
                     | IterBaseKind::Successors
                     | IterBaseKind::FromFn
@@ -160,8 +170,11 @@ impl IterBaseKind {
                 | IterBaseKind::BTreeMapIter
                 | IterBaseKind::BTreeMapKeys
                 | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeMapIntoKeys
+                | IterBaseKind::BTreeMapIntoValues
                 | IterBaseKind::BTreeSetIter
                 | IterBaseKind::VecDequeIter
+                | IterBaseKind::RepeatN
         )
     }
     pub(super) fn default_elem_ty(self) -> &'static str {
@@ -209,6 +222,7 @@ pub(crate) enum IterAdapter {
     Filter(IterClosure),
     Map(IterClosure),
     FilterMap(IterClosure),
+    MapWhile(IterClosure),
     FlatMap(IterClosure),
     Flatten,
 }
@@ -263,9 +277,12 @@ impl SimpleIterSrc {
             | IterBaseKind::Range
             | IterBaseKind::BTreeMapKeys
             | IterBaseKind::BTreeMapValues
+            | IterBaseKind::BTreeMapIntoKeys
+            | IterBaseKind::BTreeMapIntoValues
             | IterBaseKind::BTreeSetIter
             | IterBaseKind::VecDequeIter
-            | IterBaseKind::Repeat => true,
+            | IterBaseKind::Repeat
+            | IterBaseKind::RepeatN => true,
             IterBaseKind::Chars => !self.is_rev,
             _ => false,
         }
@@ -293,6 +310,7 @@ pub(crate) enum IterDriver {
     Single(SimpleIterSrc),
     Chain(Vec<SimpleIterSrc>),
     Zip(SimpleIterSrc, SimpleIterSrc),
+    Cycled(Box<IterDriver>),
 }
 
 impl IterDriver {
@@ -301,6 +319,40 @@ impl IterDriver {
             IterDriver::Single(s) => s.kind,
             IterDriver::Chain(v) => v[0].kind,
             IterDriver::Zip(a, _) => a.kind,
+            IterDriver::Cycled(inner) => inner.base_kind(),
+        }
+    }
+    pub(super) fn first_src(&self) -> Option<&SimpleIterSrc> {
+        match self {
+            IterDriver::Single(s) => Some(s),
+            IterDriver::Chain(v) => v.first(),
+            IterDriver::Zip(a, _) => Some(a),
+            IterDriver::Cycled(inner) => inner.first_src(),
+        }
+    }
+    pub(super) fn supports_cycle(&self) -> bool {
+        match self {
+            IterDriver::Single(s) => matches!(
+                s.kind,
+                IterBaseKind::Range
+                    | IterBaseKind::Iter
+                    | IterBaseKind::Bytes
+                    | IterBaseKind::Chars
+                    | IterBaseKind::BTreeMapIter
+                    | IterBaseKind::BTreeMapKeys
+                    | IterBaseKind::BTreeMapValues
+                    | IterBaseKind::BTreeSetIter
+                    | IterBaseKind::HashMapIter
+                    | IterBaseKind::HashMapKeys
+                    | IterBaseKind::HashMapValues
+                    | IterBaseKind::HashSetIter
+                    | IterBaseKind::VecDequeIter
+                    | IterBaseKind::Once
+                    | IterBaseKind::RepeatN
+                    | IterBaseKind::Empty
+            ),
+            IterDriver::Chain(v) => v.iter().all(|s| IterDriver::Single(s.clone()).supports_cycle()),
+            IterDriver::Zip(_, _) | IterDriver::Cycled(_) => false,
         }
     }
 }
@@ -380,17 +432,11 @@ impl IterVal {
                 out
             }
             (IterVal::Var(_, is_ref), _) => {
-                if !*is_ref {
-                    let first_src = match driver {
-                        IterDriver::Single(s) => Some(s),
-                        IterDriver::Chain(v) => v.first(),
-                        IterDriver::Zip(a, _) => Some(a),
-                    };
-                    if let Some(s) = first_src
-                        && let Some(gt) = gen_iter::gen_default_elem_ty(s)
-                    {
-                        return gt;
-                    }
+                if !*is_ref
+                    && let Some(s) = driver.first_src()
+                    && let Some(gt) = gen_iter::gen_default_elem_ty(s)
+                {
+                    return gt;
                 }
                 let base = driver.base_kind().default_elem_ty();
                 if *is_ref { lex_pre_tokens(&format!("&{}", base)).unwrap() } else { lex_pre_tokens(base).unwrap() }

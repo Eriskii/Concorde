@@ -468,7 +468,10 @@ pub(crate) fn infer_expr_ty(
                 let end = skip_balanced_group(expr, 1);
                 (Some(vec![PreTok::ident(id)]), end)
             } else {
-                (vars.get(id).cloned(), 1)
+                let vty = vars.get(id).cloned().or_else(|| {
+                    fn_sigs.contains_key(&format!("__unit_struct::{}", id)).then(|| vec![PreTok::ident(id)])
+                });
+                (vty, 1)
             }
         }
         _ => (None, 1),
@@ -546,6 +549,8 @@ pub(crate) fn infer_expr_ty(
                     | "is_superset"
                     | "is_disjoint"
                     | "is_sorted"
+                    | "is_sorted_by"
+                    | "is_sorted_by_key"
                     | "is_ascii"
                     | "is_ascii_digit"
                     | "is_ascii_alphabetic"
@@ -570,11 +575,16 @@ pub(crate) fn infer_expr_ty(
                     | "is_finite"
                     | "is_sign_positive"
                     | "is_sign_negative"
-                    | "is_char_boundary" => Some(vec![PreTok::ident("bool")]),
-                    "signum" | "fract" | "recip" | "copysign" | "to_degrees" | "to_radians" | "powi" => {
-                        Some(vec![PreTok::ident("f64")])
-                    }
+                    | "is_char_boundary"
+                    | "lt"
+                    | "le"
+                    | "gt"
+                    | "ge" => Some(vec![PreTok::ident("bool")]),
+                    "signum" | "fract" | "recip" | "copysign" | "to_degrees" | "to_radians" | "powi" | "sin"
+                    | "cos" | "tan" | "exp" | "exp2" | "ln" | "log2" | "log10" | "powf" | "atan" | "atan2" | "asin"
+                    | "acos" | "hypot" | "cbrt" | "sinh" | "cosh" | "tanh" => Some(vec![PreTok::ident("f64")]),
                     "total_cmp" => Some(vec![PreTok::ident("Ordering")]),
+                    "partial_cmp" => lex_pre_tokens("Option<Ordering>").ok(),
                     "to_digit" => lex_pre_tokens("Option<u32>").ok(),
                     "to_string" | "repeat" | "join" | "concat" | "replacen" => Some(vec![PreTok::ident("String")]),
                     "replace" => cur_ty
@@ -604,7 +614,16 @@ pub(crate) fn infer_expr_ty(
                         out.extend(lex_pre_tokens("])>").ok()?);
                         Some(out)
                     }),
-                    "first_mut" | "last_mut" => cur_ty.and_then(|t| {
+                    "split_at_checked" => cur_ty.and_then(|t| {
+                        let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;
+                        let mut out = lex_pre_tokens("Option<(&[").ok()?;
+                        out.extend(el.iter().cloned());
+                        out.extend(lex_pre_tokens("], &[").ok()?);
+                        out.extend(el);
+                        out.extend(lex_pre_tokens("])>").ok()?);
+                        Some(out)
+                    }),
+                    "first_mut" | "last_mut" | "get_mut" => cur_ty.and_then(|t| {
                         let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;
                         let mut out = lex_pre_tokens("Option<&mut ").ok()?;
                         out.extend(el);
@@ -707,14 +726,38 @@ pub(crate) fn infer_expr_ty(
                         (args.len() >= 2).then(|| args[1].clone())
                     }),
                     "copied" | "cloned" => cur_ty.and_then(|t| {
-                        let args = extract_generic_args(&t, "Option")?;
-                        let (_, _, inner) = strip_ref_ty(&args[0]);
+                        let (_, _, inner_t) = strip_ref_ty(&t);
+                        if let Some(args) = extract_generic_args(inner_t, "Option")
+                            && args.len() == 1
+                        {
+                            let (_, _, inner) = strip_ref_ty(&args[0]);
+                            let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                            out.extend_from_slice(inner);
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else if let Some(args) = extract_generic_args(inner_t, "Result")
+                            && args.len() == 2
+                        {
+                            let (_, _, inner) = strip_ref_ty(&args[0]);
+                            let mut out = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                            out.extend_from_slice(inner);
+                            out.push(PreTok::punct(","));
+                            out.extend(args[1].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    }),
+                    "or" | "and" | "xor" | "inspect" | "inspect_err" => cur_ty,
+                    "pop_if" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "Vec")?;
                         let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
-                        out.extend_from_slice(inner);
+                        out.extend(args[0].iter().cloned());
                         out.push(PreTok::punct(">"));
                         Some(out)
                     }),
-                    "or" | "and" => cur_ty,
                     "pop" => cur_ty.and_then(|t| {
                         let (_, _, inner) = strip_ref_ty(&t);
                         if inner.len() == 1 && inner[0].is_ident("String") {
@@ -758,7 +801,21 @@ pub(crate) fn infer_expr_ty(
                     }),
                     "get" => cur_ty.and_then(|t| {
                         let (_, _, inner) = strip_ref_ty(&t);
-                        if let Some(args) =
+                        if let Some(el) = super::collections_ext::extract_slice_like_elem_ty(&t) {
+                            let arg_toks = &expr[after_tf + 1..end - 1];
+                            let is_range = arg_toks.iter().any(|tk| tk.is_punct("..") || tk.is_punct("..="));
+                            if is_range {
+                                let mut out = lex_pre_tokens("Option<&[").ok()?;
+                                out.extend(el);
+                                out.extend(lex_pre_tokens("]>").ok()?);
+                                Some(out)
+                            } else {
+                                let mut out = vec![PreTok::ident("Option"), PreTok::punct("<"), PreTok::punct("&")];
+                                out.extend(el);
+                                out.push(PreTok::punct(">"));
+                                Some(out)
+                            }
+                        } else if let Some(args) =
                             extract_generic_args(inner, "HashMap").or_else(|| extract_generic_args(inner, "BTreeMap"))
                             && args.len() == 2
                         {

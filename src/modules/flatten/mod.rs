@@ -392,13 +392,14 @@ fn resolve_use_decl(
             "__eris_mem_take".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "drop" {
             "__eris_mem_drop".to_string()
-        } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "min" {
-            "__eris_cmp_min".to_string()
-        } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "max" {
-            "__eris_cmp_max".to_string()
+        } else if segs.len() >= 3
+            && segs[segs.len() - 2] == "cmp"
+            && matches!(last.as_str(), "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key")
+        {
+            format!("__eris_cmp_{}", last)
         } else if segs.len() >= 3
             && segs[segs.len() - 2] == "iter"
-            && matches!(last.as_str(), "once" | "repeat" | "empty" | "successors" | "from_fn")
+            && matches!(last.as_str(), "once" | "repeat" | "repeat_n" | "empty" | "successors" | "from_fn")
         {
             format!("__eris_iter_{}", last)
         } else if segs.len() >= 3

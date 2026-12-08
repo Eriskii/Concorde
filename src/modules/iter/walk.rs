@@ -15,7 +15,7 @@ use crate::modules::pretok::{
     Delim, PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args, split_top_level_commas,
 };
 
-fn desugar_iter_expr(
+pub(super) fn desugar_iter_expr(
     expr: &[PreTok],
     hoisted: &mut Vec<PreTok>,
     uid: &mut usize,
@@ -25,6 +25,32 @@ fn desugar_iter_expr(
     let n = expr.len();
     let mut i = 0usize;
     while i < n {
+        if expr[i].is_ident("match") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if expr[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(expr[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(expr[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && expr[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(expr, lb);
+                let scrut = desugar_iter_expr(&expr[i + 1..lb], hoisted, uid, col_kinds);
+                out.push(expr[i].clone());
+                out.extend(scrut);
+                out.push(expr[lb].clone());
+                out.extend(super::gen_iter::desugar_iter_match_arms(&expr[lb + 1..rb_end - 1], uid, col_kinds));
+                out.push(expr[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
         if expr[i].kind == PreTokKind::LBrace {
             let end = skip_balanced_group(expr, i);
             out.push(expr[i].clone());
@@ -524,20 +550,7 @@ pub(super) fn desugar_iter_block(
                 out.push(body[i].clone());
                 out.extend(scrut);
                 out.push(body[lb].clone());
-                // Recursively desugar `{ ... }` blocks inside match arms
-                let mut m = lb + 1;
-                while m < rb_end - 1 {
-                    if body[m].kind == PreTokKind::LBrace {
-                        let aend = skip_balanced_group(body, m);
-                        out.push(body[m].clone());
-                        out.extend(desugar_iter_block(&body[m + 1..aend - 1], uid, &col_kinds));
-                        out.push(body[aend - 1].clone());
-                        m = aend;
-                    } else {
-                        out.push(body[m].clone());
-                        m += 1;
-                    }
-                }
+                out.extend(super::gen_iter::desugar_iter_match_arms(&body[lb + 1..rb_end - 1], uid, &col_kinds));
                 out.push(body[rb_end - 1].clone());
                 i = rb_end;
                 continue;
@@ -598,7 +611,24 @@ pub(super) fn desugar_iter_block(
                 // Track `let [mut] name [: BTreeMap/BTreeSet/String] = ...` for sorted `.iter()` / `String::retain` dispatch!
                 let name_idx = if stmt.len() > 2 && stmt[1].is_ident("mut") { 2 } else { 1 };
                 if name_idx < ep && stmt[name_idx].kind == PreTokKind::Ident {
-                    let bkind = hint_ty.and_then(|t| detect_col_kind(t, true)).or_else(|| detect_col_kind(rhs, false));
+                    let bkind = hint_ty
+                        .and_then(|t| detect_col_kind(t, true))
+                        .or_else(|| detect_col_kind(rhs, false))
+                        .or_else(|| {
+                            if rhs.len() == 1 && rhs[0].kind == PreTokKind::Ident {
+                                col_kinds.get(&rhs[0].text).copied()
+                            } else if rhs.len() == 5
+                                && rhs[0].kind == PreTokKind::Ident
+                                && rhs[1].is_punct(".")
+                                && rhs[2].is_ident("clone")
+                                && rhs[3].kind == PreTokKind::LParen
+                                && rhs[4].kind == PreTokKind::RParen
+                            {
+                                col_kinds.get(&rhs[0].text).copied()
+                            } else {
+                                None
+                            }
+                        });
                     if let Some(ck) = bkind {
                         col_kinds.insert(stmt[name_idx].text.clone(), ck);
                     } else {
@@ -716,6 +746,8 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "unzip"
                     | "filter"
                     | "filter_map"
+                    | "map_while"
+                    | "cycle"
                     | "flat_map"
                     | "flatten"
                     | "map"
@@ -751,6 +783,8 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "chain"
                     | "keys"
                     | "values"
+                    | "into_keys"
+                    | "into_values"
                     | "union"
                     | "intersection"
                     | "difference"
@@ -764,6 +798,7 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "BinaryHeap"
                     | "__eris_iter_once"
                     | "__eris_iter_repeat"
+                    | "__eris_iter_repeat_n"
                     | "__eris_iter_empty"
                     | "__eris_iter_successors"
                     | "__eris_iter_from_fn"

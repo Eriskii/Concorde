@@ -21,6 +21,23 @@ fn is_non_str_ref_expr(
     if ty.first().is_some_and(|t| t.is_punct("&")) { !(ty.len() == 2 && ty[1].is_ident("str")) } else { false }
 }
 
+fn user_ty_has_method(
+    expr: &[PreTok],
+    method: &str,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) -> Option<String> {
+    let ty = infer_expr_ty(expr, vars, fn_sigs)?;
+    let (_, _, inner) = strip_ref_ty(&ty);
+    if inner.len() == 1 && inner[0].kind == PreTokKind::Ident {
+        let name = inner[0].text.as_str();
+        if fn_sigs.contains_key(&format!("{}::{}", name, method)) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 fn lower_single_cmp(
     lhs: &[PreTok],
     rhs: &[PreTok],
@@ -28,12 +45,20 @@ fn lower_single_cmp(
     fn_sigs: &HashMap<String, FnSigInfo>,
     uid: &mut usize,
 ) -> Vec<PreTok> {
+    let lhs_l = lower_sub_expr(lhs, vars, fn_sigs, uid);
+    let rhs_l = lower_sub_expr(rhs, vars, fn_sigs, uid);
+    if user_ty_has_method(lhs, "cmp", vars, fn_sigs).is_some() {
+        let mut out = Vec::new();
+        emit_wrapped_expr(&lhs_l, &mut out);
+        out.extend(lex_pre_tokens(".cmp(").unwrap());
+        out.extend(rhs_l);
+        out.push(PreTok::synth(PreTokKind::RParen, ")"));
+        return out;
+    }
     let id = *uid;
     *uid += 1;
     let lv = format!("__cmp_l_{}", id);
     let rv = format!("__cmp_r_{}", id);
-    let lhs_l = lower_sub_expr(lhs, vars, fn_sigs, uid);
-    let rhs_l = lower_sub_expr(rhs, vars, fn_sigs, uid);
     let borrow_lhs = is_simple_lvalue_toks(&lhs_l) && !is_non_str_ref_expr(&lhs_l, vars, fn_sigs);
 
     let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
@@ -481,6 +506,9 @@ pub(super) fn try_lower_cmp_opt_sugar(
     let mname = tokens[cur + 1].text.as_str();
     match mname {
         "cmp" | "then_with" => try_lower_cmp_then_chain(tokens, recv, cur, vars, fn_sigs, uid),
+        "partial_cmp" => try_lower_partial_cmp_sugar(tokens, recv, cur, vars, fn_sigs, uid),
+        "lt" | "le" | "gt" | "ge" => try_lower_rel_method_sugar(tokens, recv, cur, vars, fn_sigs, uid),
+        "sort" => try_lower_ord_sort(tokens, recv, cur, vars, fn_sigs, uid),
         "sort_by" => try_lower_sort_by(tokens, recv, cur, false, vars, fn_sigs, uid),
         "sort_by_key" => try_lower_sort_by(tokens, recv, cur, true, vars, fn_sigs, uid),
         "take" | "replace" | "get_or_insert" | "get_or_insert_with" => {
@@ -524,4 +552,137 @@ fn try_lower_prim_clone_sugar(
     out.extend(lex_pre_tokens(") }").unwrap());
     let out_ty = if is_str_ref { ty } else { inner.to_vec() };
     Some(ParsedSugar { end: after_call, lowered: out, out_ty: Some(out_ty), needs_mut_bind: false })
+}
+
+fn try_lower_ord_sort(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    if cur + 3 != after_call - 1 {
+        return None;
+    }
+    let elem_ty = infer_seq_elem_ty(recv, vars, fn_sigs);
+    if elem_ty.len() != 1 || elem_ty[0].kind != PreTokKind::Ident {
+        return None;
+    }
+    let tname = elem_ty[0].text.as_str();
+    if !fn_sigs.contains_key(&format!("{}::cmp", tname)) {
+        return None;
+    }
+    let synth = lex_pre_tokens(&format!(".sort_by(|__so_a, __so_b| {}::cmp(__so_a, __so_b))", tname)).ok()?;
+    let res = try_lower_sort_by(&synth, recv, 0, false, vars, fn_sigs, uid)?;
+    Some(ParsedSugar { end: after_call, lowered: res.lowered, out_ty: res.out_ty, needs_mut_bind: res.needs_mut_bind })
+}
+
+fn try_lower_partial_cmp_sugar(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+    if args.len() != 1 || user_ty_has_method(recv, "partial_cmp", vars, fn_sigs).is_some() {
+        return None;
+    }
+    let ty = infer_expr_ty(recv, vars, fn_sigs)?;
+    let (_, _, inner) = strip_ref_ty(&ty);
+    let is_fp = inner.len() == 1 && (inner[0].is_ident("f64") || inner[0].is_ident("f32"));
+    let lhs_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let rhs_l = lower_sub_expr(&args[0], vars, fn_sigs, uid);
+    let id = *uid;
+    *uid += 1;
+    let (lv, rv) = (format!("__pc_l_{}", id), format!("__pc_r_{}", id));
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    if is_fp {
+        out.extend(lex_pre_tokens(&format!("let {}: f64 = ", lv)).unwrap());
+        let (lref, _, _) = strip_ref_ty(&ty);
+        if lref {
+            out.push(PreTok::punct("*"));
+        }
+        emit_wrapped_expr(&lhs_l, &mut out);
+        out.extend(lex_pre_tokens(&format!("; let {}: f64 = *(", rv)).unwrap());
+        out.extend(rhs_l);
+        out.extend(
+            lex_pre_tokens(&format!(
+                "); if {l} < {r} {{ Some(Ordering::Less) }} else if {l} > {r} {{ Some(Ordering::Greater) }} else if {l} == {r} {{ Some(Ordering::Equal) }} else {{ None }} }}",
+                l = lv,
+                r = rv
+            ))
+            .unwrap(),
+        );
+    } else {
+        let ord_expr = lower_single_cmp(recv, &args[0], vars, fn_sigs, uid);
+        out.extend(lex_pre_tokens("Some(").unwrap());
+        out.extend(ord_expr);
+        out.extend(lex_pre_tokens(") }").unwrap());
+    }
+    Some(ParsedSugar {
+        end: after_call,
+        lowered: out,
+        out_ty: lex_pre_tokens("Option<Ordering>").ok(),
+        needs_mut_bind: false,
+    })
+}
+
+fn try_lower_rel_method_sugar(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let mname = tokens[cur + 1].text.as_str();
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+    if args.len() != 1 {
+        return None;
+    }
+    let has_pord = user_ty_has_method(recv, "partial_cmp", vars, fn_sigs).is_some();
+    let has_ord = user_ty_has_method(recv, "cmp", vars, fn_sigs).is_some();
+    if !has_pord && !has_ord {
+        return None;
+    }
+    let lhs_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let rhs_l = lower_sub_expr(&args[0], vars, fn_sigs, uid);
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    let pat = match mname {
+        "lt" => "Ordering::Less",
+        "le" => "Ordering::Less | Ordering::Equal",
+        "gt" => "Ordering::Greater",
+        _ => "Ordering::Greater | Ordering::Equal",
+    };
+    if has_ord {
+        out.extend(lex_pre_tokens("match ").unwrap());
+        emit_wrapped_expr(&lhs_l, &mut out);
+        out.extend(lex_pre_tokens(".cmp(").unwrap());
+        out.extend(rhs_l);
+        out.extend(lex_pre_tokens(&format!(") {{ {} => true, _ => false }} }}", pat)).unwrap());
+    } else {
+        out.extend(lex_pre_tokens("match ").unwrap());
+        emit_wrapped_expr(&lhs_l, &mut out);
+        out.extend(lex_pre_tokens(".partial_cmp(").unwrap());
+        out.extend(rhs_l);
+        out.extend(
+            lex_pre_tokens(&format!(
+                ") {{ Some(__rl) => match __rl {{ {} => true, _ => false }}, None => false }} }}",
+                pat
+            ))
+            .unwrap(),
+        );
+    }
+    Some(ParsedSugar {
+        end: after_call,
+        lowered: out,
+        out_ty: Some(vec![PreTok::ident("bool")]),
+        needs_mut_bind: false,
+    })
 }

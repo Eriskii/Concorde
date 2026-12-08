@@ -77,7 +77,7 @@ fn split_top_level_ty_args(inner: &[PreTok]) -> Vec<&[PreTok]> {
 }
 
 /// Extract `<Arg0, Arg1, ...>` if `ty_toks` is `Name<...>` (ignoring any leading `std::...::`).
-fn extract_named_generic_args<'a>(ty_toks: &'a [PreTok], name: &str) -> Option<Vec<&'a [PreTok]>> {
+pub(super) fn extract_named_generic_args<'a>(ty_toks: &'a [PreTok], name: &str) -> Option<Vec<&'a [PreTok]>> {
     let mut p = 0usize;
     while p + 2 < ty_toks.len() && ty_toks[p].kind == PreTokKind::Ident && ty_toks[p + 1].is_punct("::") {
         p += 2;
@@ -289,7 +289,7 @@ fn build_clone_expr_tokens(
     None
 }
 
-fn skip_field_attrs_and_pub(body: &[PreTok], mut p: usize) -> usize {
+pub(super) fn skip_field_attrs_and_pub(body: &[PreTok], mut p: usize) -> usize {
     while p + 1 < body.len() && body[p].is_punct("#") && body[p + 1].kind == PreTokKind::LBracket {
         p += 2;
         let mut d = 1usize;
@@ -320,7 +320,7 @@ fn skip_field_attrs_and_pub(body: &[PreTok], mut p: usize) -> usize {
     p
 }
 
-fn scan_field_ty_end(body: &[PreTok], mut p: usize) -> usize {
+pub(super) fn scan_field_ty_end(body: &[PreTok], mut p: usize) -> usize {
     let mut d = 0usize;
     let mut a = 0usize;
     while p < body.len() {
@@ -361,7 +361,7 @@ fn parse_named_fields(body: &[PreTok]) -> Option<Vec<(String, Vec<PreTok>)>> {
     Some(fields)
 }
 
-fn parse_tuple_fields(body: &[PreTok]) -> Vec<Vec<PreTok>> {
+pub(super) fn parse_tuple_fields(body: &[PreTok]) -> Vec<Vec<PreTok>> {
     let mut elems = Vec::new();
     let mut p = 0usize;
     while p < body.len() {
@@ -476,13 +476,16 @@ fn emit_enum_clone_impl(ename: &str, body: &[PreTok], uid: &mut usize, out: &mut
     }
 }
 
-/// Synthesize inherent `default()` (`#[derive(Default)]`) and `clone(&self)` (`#[derive(Clone)]`)
-/// impls immediately after any non-generic `struct` or `enum`, prior to attribute stripping.
+/// Synthesize inherent `default()` (`#[derive(Default)]`), `clone(&self)` (`#[derive(Clone)]`),
+/// and `cmp`/`partial_cmp` (`#[derive(PartialOrd, Ord)]`) impls immediately after any non-generic
+/// `struct` or `enum`, prior to attribute stripping.
 pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
     let n = tokens.len();
     let mut out = Vec::with_capacity(n + 128);
     let mut pending_default = false;
     let mut pending_clone = false;
+    let mut pending_partial_ord = false;
+    let mut pending_ord = false;
     let mut uid = 0usize;
     let mut i = 0usize;
 
@@ -499,6 +502,8 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                     PreTokKind::Ident if depth == 1 && tokens[j].text == "derive" => in_derive = true,
                     PreTokKind::Ident if in_derive && tokens[j].text == "Default" => pending_default = true,
                     PreTokKind::Ident if in_derive && tokens[j].text == "Clone" => pending_clone = true,
+                    PreTokKind::Ident if in_derive && tokens[j].text == "PartialOrd" => pending_partial_ord = true,
+                    PreTokKind::Ident if in_derive && tokens[j].text == "Ord" => pending_ord = true,
                     _ => {}
                 }
                 j += 1;
@@ -526,15 +531,19 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
             }
             continue;
         }
-        if (pending_default || pending_clone)
+        if (pending_default || pending_clone || pending_partial_ord || pending_ord)
             && tokens[i].is_ident("struct")
             && i + 2 < n
             && tokens[i + 1].kind == PreTokKind::Ident
         {
             let do_def = pending_default;
             let do_cl = pending_clone;
+            let do_pord = pending_partial_ord;
+            let do_ord = pending_ord;
             pending_default = false;
             pending_clone = false;
+            pending_partial_ord = false;
+            pending_ord = false;
             let sname = tokens[i + 1].text.clone();
             if tokens[i + 2].is_punct("<") {
                 out.push(tokens[i].clone());
@@ -608,6 +617,9 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                             }
                         }
                     }
+                    if do_pord || do_ord {
+                        super::derive_ord::emit_struct_ord_impl(&sname, &fields, do_pord, do_ord, &mut out);
+                    }
                 }
                 i = j;
                 continue;
@@ -674,6 +686,9 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                         }
                     }
                 }
+                if do_pord || do_ord {
+                    super::derive_ord::emit_tuple_struct_ord_impl(&sname, &elems_ty, do_pord, do_ord, &mut out);
+                }
                 i = j;
                 continue;
             } else if tokens[i + 2].is_punct(";") {
@@ -689,13 +704,25 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                 {
                     out.extend(t);
                 }
+                if do_pord || do_ord {
+                    super::derive_ord::emit_unit_struct_ord_impl(&sname, do_pord, do_ord, &mut out);
+                }
                 i += 3;
                 continue;
             }
         }
-        if pending_clone && tokens[i].is_ident("enum") && i + 2 < n && tokens[i + 1].kind == PreTokKind::Ident {
+        if (pending_clone || pending_partial_ord || pending_ord)
+            && tokens[i].is_ident("enum")
+            && i + 2 < n
+            && tokens[i + 1].kind == PreTokKind::Ident
+        {
+            let do_cl = pending_clone;
+            let do_pord = pending_partial_ord;
+            let do_ord = pending_ord;
             pending_default = false;
             pending_clone = false;
+            pending_partial_ord = false;
+            pending_ord = false;
             let ename = tokens[i + 1].text.clone();
             if tokens[i + 2].kind == PreTokKind::LBrace {
                 let mut j = i + 3;
@@ -710,7 +737,12 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
                 }
                 let body = &tokens[i + 3..j.saturating_sub(1)];
                 out.extend_from_slice(&tokens[i..j]);
-                emit_enum_clone_impl(&ename, body, &mut uid, &mut out);
+                if do_cl {
+                    emit_enum_clone_impl(&ename, body, &mut uid, &mut out);
+                }
+                if do_pord || do_ord {
+                    super::derive_ord::emit_enum_ord_impl(&ename, body, do_pord, do_ord, &mut out);
+                }
                 i = j;
                 continue;
             }
@@ -730,6 +762,8 @@ pub fn synthesize_derived_defaults(tokens: &[PreTok]) -> Vec<PreTok> {
         {
             pending_default = false;
             pending_clone = false;
+            pending_partial_ord = false;
+            pending_ord = false;
         }
         out.push(tokens[i].clone());
         i += 1;

@@ -370,6 +370,72 @@ pub(super) fn lower_extra_comb_step(
     final_ty: &mut Option<Vec<PreTok>>,
 ) {
     match step {
+        CombStep::OkOr(err_expr) => {
+            let in_t = match cur_kind.clone() {
+                CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => t,
+            };
+            let e_ty = step_hint
+                .and_then(|h| extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1))))
+                .or_else(|| infer_expr_ty(err_expr, vars, fn_sigs))
+                .unwrap_or_else(|| vec![PreTok::ident("i64")]);
+            let cv = format!("__cbv_{}", *uid);
+            *uid += 1;
+            out.extend(
+                lex_pre_tokens(&format!("{}match {} {{ Some({}) => Result::<", assign_prefix, cur_var, cv)).unwrap(),
+            );
+            out.extend(in_t.iter().cloned());
+            out.push(PreTok::punct(","));
+            out.extend(e_ty.iter().cloned());
+            out.extend(lex_pre_tokens(&format!(">::Ok({}), None => Result::<", cv)).unwrap());
+            out.extend(in_t.iter().cloned());
+            out.push(PreTok::punct(","));
+            out.extend(e_ty.iter().cloned());
+            out.extend(lex_pre_tokens(">::Err(").unwrap());
+            out.extend(err_expr.iter().cloned());
+            out.extend(lex_pre_tokens(&format!(") }}{}", assign_suffix)).unwrap());
+            *cur_kind = CombEnumKind::Res(in_t.clone(), e_ty.clone());
+            if is_last {
+                let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                ft.extend(in_t);
+                ft.push(PreTok::punct(","));
+                ft.extend(e_ty);
+                ft.push(PreTok::punct(">"));
+                *final_ty = Some(ft);
+            }
+        }
+        CombStep::OkOrElse(cl) => {
+            let in_t = match cur_kind.clone() {
+                CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => t,
+            };
+            let e_ty = step_hint
+                .and_then(|h| extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1))))
+                .or_else(|| infer_expr_ty(&cl.body, vars, fn_sigs))
+                .unwrap_or_else(|| vec![PreTok::ident("i64")]);
+            let cv = format!("__cbv_{}", *uid);
+            *uid += 1;
+            out.extend(
+                lex_pre_tokens(&format!("{}match {} {{ Some({}) => Result::<", assign_prefix, cur_var, cv)).unwrap(),
+            );
+            out.extend(in_t.iter().cloned());
+            out.push(PreTok::punct(","));
+            out.extend(e_ty.iter().cloned());
+            out.extend(lex_pre_tokens(&format!(">::Ok({}), None => Result::<", cv)).unwrap());
+            out.extend(in_t.iter().cloned());
+            out.push(PreTok::punct(","));
+            out.extend(e_ty.iter().cloned());
+            out.extend(lex_pre_tokens(">::Err({").unwrap());
+            emit_closure_eval_block(&cl.body, out);
+            out.extend(lex_pre_tokens(&format!("}}) }}{}", assign_suffix)).unwrap());
+            *cur_kind = CombEnumKind::Res(in_t.clone(), e_ty.clone());
+            if is_last {
+                let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                ft.extend(in_t);
+                ft.push(PreTok::punct(","));
+                ft.extend(e_ty);
+                ft.push(PreTok::punct(">"));
+                *final_ty = Some(ft);
+            }
+        }
         CombStep::Zip(other_expr) => {
             let in_t = match cur_kind.clone() {
                 CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => t,

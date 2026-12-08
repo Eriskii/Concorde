@@ -26,14 +26,33 @@ pub(super) fn is_float_ext_method_name(name: &str) -> bool {
             | "to_radians"
             | "powi"
             | "total_cmp"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "exp2"
+            | "ln"
+            | "log2"
+            | "log10"
+            | "powf"
+            | "atan"
+            | "atan2"
+            | "asin"
+            | "acos"
+            | "hypot"
+            | "cbrt"
+            | "sinh"
+            | "cosh"
+            | "tanh"
     )
 }
 
 pub(super) fn float_ext_arity(name: &str) -> Option<usize> {
     match name {
         "is_nan" | "is_infinite" | "is_finite" | "is_sign_positive" | "is_sign_negative" | "signum" | "fract"
-        | "recip" | "to_degrees" | "to_radians" => Some(0),
-        "copysign" | "powi" | "total_cmp" => Some(1),
+        | "recip" | "to_degrees" | "to_radians" | "sin" | "cos" | "tan" | "exp" | "exp2" | "ln" | "log2" | "log10"
+        | "atan" | "asin" | "acos" | "cbrt" | "sinh" | "cosh" | "tanh" => Some(0),
+        "copysign" | "powi" | "total_cmp" | "powf" | "atan2" | "hypot" => Some(1),
         _ => None,
     }
 }
@@ -190,6 +209,19 @@ fn lower_single_float_op(
                 .unwrap(),
             );
             "Ordering"
+        }
+        "sin" | "cos" | "tan" | "exp" | "exp2" | "ln" | "log2" | "log10" | "atan" | "asin" | "acos" | "cbrt"
+        | "sinh" | "cosh" | "tanh" => {
+            out.extend(lex_pre_tokens(&format!("__eris_f64_{}({}) }}", mname, fv)).unwrap());
+            "f64"
+        }
+        "powf" | "atan2" | "hypot" => {
+            let arg_l = lower_sub(&args[0], vars, fn_sigs, uid);
+            let yv = format!("__fl_y_{}", id);
+            out.extend(lex_pre_tokens(&format!("let {}: f64 = (", yv)).unwrap());
+            out.extend(arg_l);
+            out.extend(lex_pre_tokens(&format!("); __eris_f64_{}({}, {}) }}", mname, fv, yv)).unwrap());
+            "f64"
         }
         _ => return None,
     };

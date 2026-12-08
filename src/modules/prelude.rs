@@ -25,6 +25,7 @@ const PRELUDE_CHAR_EXT: &str = include_str!("../prelude/char_ext.rs");
 const PRELUDE_FLOAT_BI: &str = include_str!("../prelude/float_bi.rs");
 const PRELUDE_FLOAT_FMT: &str = include_str!("../prelude/float_fmt.rs");
 const PRELUDE_FLOAT_PARSE: &str = include_str!("../prelude/float_parse.rs");
+const PRELUDE_FLOAT_MATH: &str = include_str!("../prelude/float_math.rs");
 
 pub fn inject_prelude(src: &str) -> String {
     let Ok(tokens) = lex_pre_tokens(src) else {
@@ -491,6 +492,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     let mut need_str_case = false;
     let mut need_str_split_once = false;
     let mut need_char_ext = false;
+    let mut need_float_math = false;
     let mut has_opt_usize_alias = false;
     let mut has_opt_str_alias = false;
     let mut need_res_usize_usize = false;
@@ -515,6 +517,9 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
             continue;
         }
         if t.text == "f64" || t.text == "f32" {
+            has_f64_code = true;
+        } else if t.text.starts_with("__eris_f64_") {
+            need_float_math = true;
             has_f64_code = true;
         } else if t.text == "__eris_write_i64" || t.text == "__eris_fmt_push" {
             has_fmt_print = true;
@@ -555,6 +560,9 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                 need_str_split_once = true;
             } else if matches!(t.text.as_str(), "cmp" | "sort_by" | "total_cmp") {
                 referenced.insert("Ordering");
+            } else if t.text == "partial_cmp" {
+                referenced.insert("Ordering");
+                referenced.insert("Option");
             } else if matches!(t.text.as_str(), "strip_prefix" | "strip_suffix") {
                 need_opt_str = true;
             } else if t.text == "binary_search" {
@@ -703,6 +711,10 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     }
     if need_float_parse {
         prelude.push_str(PRELUDE_FLOAT_PARSE.trim());
+        prelude.push_str("\n\n");
+    }
+    if need_float_math {
+        prelude.push_str(PRELUDE_FLOAT_MATH.trim());
         prelude.push_str("\n\n");
     }
     let need_res_order: Vec<&'static str> = ["i64", "i32", "isize", "u64", "u32", "usize", "u8", "f64"]

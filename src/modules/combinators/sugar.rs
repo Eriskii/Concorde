@@ -26,6 +26,12 @@ pub(super) fn is_sugar_method_name(name: &str) -> bool {
             | "trim_start_matches"
             | "trim_end_matches"
             | "cmp"
+            | "partial_cmp"
+            | "lt"
+            | "le"
+            | "gt"
+            | "ge"
+            | "sort"
             | "then_with"
             | "sort_by"
             | "sort_by_key"
@@ -62,21 +68,14 @@ pub(super) fn is_sugar_method_name(name: &str) -> bool {
             | "replacen"
             | "find"
             | "rfind"
-            | "is_nan"
-            | "is_infinite"
-            | "is_finite"
-            | "is_sign_positive"
-            | "is_sign_negative"
-            | "signum"
-            | "fract"
-            | "recip"
-            | "copysign"
-            | "to_degrees"
-            | "to_radians"
-            | "powi"
-            | "total_cmp"
             | "clone"
-    )
+            | "get"
+            | "get_mut"
+            | "split_at_checked"
+            | "is_sorted_by"
+            | "is_sorted_by_key"
+            | "pop_if"
+    ) || super::float_ext::is_float_ext_method_name(name)
 }
 
 fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
@@ -95,12 +94,12 @@ fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
     let after = skip_balanced_group(tokens, dot_pos + 2);
     let inner = &tokens[dot_pos + 3..after - 1];
     let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
+    if let Some(exp) = super::float_ext::float_ext_arity(mname) {
+        return argc == exp;
+    }
     match mname {
-        "take" | "concat" | "first" | "last" | "first_mut" | "last_mut" | "split_first" | "split_last"
-        | "split_first_mut" | "split_last_mut" | "clone" | "is_nan" | "is_infinite" | "is_finite"
-        | "is_sign_positive" | "is_sign_negative" | "signum" | "fract" | "recip" | "to_degrees" | "to_radians" => {
-            argc == 0
-        }
+        "sort" | "take" | "concat" | "first" | "last" | "first_mut" | "last_mut" | "split_first" | "split_last"
+        | "split_first_mut" | "split_last_mut" | "clone" => argc == 0,
         "resize_with" | "binary_search_by_key" | "replace_range" => argc == 2,
         "replacen" => argc == 3,
         "find" | "rfind" => argc == 1 && parse_iter_closure(inner).is_some_and(|cl| cl.params.len() == 1),
@@ -604,6 +603,9 @@ pub(super) fn try_lower_sugar_chain(
         if let Some(res) =
             super::collections_ext::try_lower_collections_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid)
         {
+            return Some(res);
+        }
+        if let Some(res) = super::slice_ext::try_lower_slice_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
             return Some(res);
         }
         if let Some(res) = super::float_ext::try_lower_float_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {

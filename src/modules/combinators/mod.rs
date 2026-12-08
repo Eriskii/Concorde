@@ -6,6 +6,7 @@ mod expr_ty;
 mod float_ext;
 mod generic_infer;
 mod lower;
+mod slice_ext;
 mod sugar;
 mod types;
 mod vec_ext;
@@ -76,6 +77,15 @@ pub(super) fn desugar_comb_expr(
             out.extend(crate::modules::pretok::lex_pre_tokens(&format!("{{ let {} = (", dv)).unwrap());
             out.extend(arg_l);
             out.extend(crate::modules::pretok::lex_pre_tokens("); }").unwrap());
+            i = end;
+            continue;
+        }
+        // `std::cmp::{min_by, max_by, min_by_key, max_by_key}`
+        if expr[i].kind == PreTokKind::Ident
+            && expr[i].text.starts_with("__eris_cmp_")
+            && let Some((lowered, end)) = slice_ext::try_lower_cmp_free_fns(expr, i, vars, fn_sigs, uid)
+        {
+            out.extend(lowered);
             i = end;
             continue;
         }

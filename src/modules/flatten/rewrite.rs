@@ -83,16 +83,16 @@ fn try_resolve_qualified_path(
         }
         if seg_names.len() >= 3 && seg_names[seg_names.len() - 2] == "cmp" {
             let last = *seg_names.last().unwrap();
-            if last == "min" {
-                return Ok(Some((vec![PreTok::ident("__eris_cmp_min")], *seg_end_indices.last().unwrap())));
-            }
-            if last == "max" {
-                return Ok(Some((vec![PreTok::ident("__eris_cmp_max")], *seg_end_indices.last().unwrap())));
+            if matches!(last, "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key") {
+                return Ok(Some((
+                    vec![PreTok::ident(format!("__eris_cmp_{}", last))],
+                    *seg_end_indices.last().unwrap(),
+                )));
             }
         }
         if seg_names.len() >= 3 && seg_names[seg_names.len() - 2] == "iter" {
             let last = *seg_names.last().unwrap();
-            if matches!(last, "once" | "repeat" | "empty" | "successors" | "from_fn") {
+            if matches!(last, "once" | "repeat" | "repeat_n" | "empty" | "successors" | "from_fn") {
                 return Ok(Some((
                     vec![PreTok::ident(format!("__eris_iter_{}", last))],
                     *seg_end_indices.last().unwrap(),
@@ -127,15 +127,25 @@ fn try_resolve_qualified_path(
         return Ok(None);
     }
 
-    // Handle `use std::iter; iter::{once, repeat, empty, successors, from_fn}`
+    // Handle `use std::iter; iter::{once, repeat, repeat_n, empty, successors, from_fn}`
     if !leading_cc
         && seg_names.len() == 2
         && seg_names[0] == "iter"
-        && matches!(seg_names[1], "once" | "repeat" | "empty" | "successors" | "from_fn")
+        && matches!(seg_names[1], "once" | "repeat" | "repeat_n" | "empty" | "successors" | "from_fn")
         && !arena[mod_id].submodules.contains_key("iter")
         && !arena[0].submodules.contains_key("iter")
     {
         return Ok(Some((vec![PreTok::ident(format!("__eris_iter_{}", seg_names[1]))], seg_end_indices[1])));
+    }
+    // Handle `use std::cmp; cmp::{min, max, min_by, max_by, min_by_key, max_by_key}`
+    if !leading_cc
+        && seg_names.len() == 2
+        && seg_names[0] == "cmp"
+        && matches!(seg_names[1], "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key")
+        && !arena[mod_id].submodules.contains_key("cmp")
+        && !arena[0].submodules.contains_key("cmp")
+    {
+        return Ok(Some((vec![PreTok::ident(format!("__eris_cmp_{}", seg_names[1]))], seg_end_indices[1])));
     }
     // Handle `use std::mem; mem::{swap, replace, take, drop}`
     if !leading_cc

@@ -14,6 +14,8 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "iter_mut" => Some((IterBaseKind::IterMut, 0)),
         "keys" => Some((IterBaseKind::BTreeMapKeys, 0)),
         "values" => Some((IterBaseKind::BTreeMapValues, 0)),
+        "into_keys" => Some((IterBaseKind::BTreeMapIntoKeys, 0)),
+        "into_values" => Some((IterBaseKind::BTreeMapIntoValues, 0)),
         "bytes" => Some((IterBaseKind::Bytes, 0)),
         "chars" => Some((IterBaseKind::Chars, 0)),
         "char_indices" => Some((IterBaseKind::CharIndices, 0)),
@@ -71,6 +73,8 @@ pub(crate) fn refine_iter_base_kind(
                 (IterBaseKind::Iter, "VecDeque") => IterBaseKind::VecDequeIter,
                 (IterBaseKind::BTreeMapKeys, "HashMap") => IterBaseKind::HashMapKeys,
                 (IterBaseKind::BTreeMapValues, "HashMap") => IterBaseKind::HashMapValues,
+                (IterBaseKind::BTreeMapIntoKeys, "HashMap") => IterBaseKind::HashMapIntoKeys,
+                (IterBaseKind::BTreeMapIntoValues, "HashMap") => IterBaseKind::HashMapIntoValues,
                 (IterBaseKind::Drain, "String") => IterBaseKind::StrDrain,
                 (IterBaseKind::HashSetUnion, "BTreeSet") => IterBaseKind::BTreeSetUnion,
                 (IterBaseKind::HashSetIntersection, "BTreeSet") => IterBaseKind::BTreeSetIntersection,
@@ -611,6 +615,23 @@ pub(crate) fn try_parse_iter_chain(
                     return None;
                 }
                 adapters.push(IterAdapter::FilterMap(cl));
+                cur = after_call;
+            }
+            "map_while" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::MapWhile(cl));
+                cur = after_call;
+            }
+            "cycle" if tf.is_none() && parts.is_empty() => {
+                let can_cycle = driver.supports_cycle()
+                    && adapters.iter().all(|a| matches!(a, IterAdapter::Copied | IterAdapter::Map(_)));
+                if !can_cycle {
+                    break;
+                }
+                driver = IterDriver::Cycled(Box::new(driver));
                 cur = after_call;
             }
             "flat_map" if tf.is_none() && parts.len() == 1 => {

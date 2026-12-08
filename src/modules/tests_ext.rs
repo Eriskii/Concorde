@@ -174,3 +174,58 @@ fn test_m40_derive_clone_float_transpose_mem_and_str_desugar() {
     assert!(!out.contains(".split_inclusive("), "str split_inclusive must be fully desugared:\n{}", out);
     assert!(!out.contains(".split_ascii_whitespace("), "split_ascii_whitespace must be fully desugared:\n{}", out);
 }
+
+#[test]
+fn test_m42_derive_ord_transcendental_math_inspect_slice_and_iter_desugar() {
+    let src = r#"
+        use std::cmp::{min_by, max_by_key};
+        use std::collections::{BTreeMap, HashMap};
+        use std::iter::repeat_n;
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
+        struct Item { prio: i64, name: String }
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
+        enum Grade { A = 10, B = 2 }
+        fn demo(mut items: Vec<Item>, mut nums: Vec<i64>, x: f64) -> i64 {
+            items.sort();
+            let _ord = Grade::A.cmp(&Grade::B);
+            let _y = x.sin() + x.cos() + x.exp() + x.ln() + x.powf(2.5) + x.atan2(1.0) + x.hypot(2.0) + x.tanh();
+            let o: Option<i64> = Some(5);
+            let _o2 = o.inspect(|v| { let _ = *v; }).xor(None);
+            let r: Result<&i64, i64> = Ok(&nums[0]);
+            let _r2 = r.copied().inspect_err(|e| { let _ = *e; });
+            let _mn = min_by(1i64, 2i64, |a, b| a.cmp(b));
+            let _mx = max_by_key(1i64, 2i64, |v| -*v);
+            let _g = nums.get(0);
+            let _gr = nums.get(0..1);
+            let _gm = nums.get_mut(0);
+            let _sp = nums.split_at_checked(1);
+            let _sb = nums.is_sorted_by(|a, b| a <= b);
+            let _sk = nums.is_sorted_by_key(|v| *v);
+            let _pf = nums.pop_if(|v| *v > 0);
+            let _mw: Vec<i64> = nums.iter().copied().map_while(|v| if v > 0 { Some(v) } else { None }).collect();
+            let _rn: i64 = repeat_n(3i64, 4).sum();
+            let _cy: i64 = (0i64..3).cycle().take(5).sum();
+            let bm: BTreeMap<i64, i64> = BTreeMap::new();
+            let _bk: Vec<i64> = bm.into_keys().collect();
+            let hm: HashMap<i64, i64> = HashMap::new();
+            let _hv: i64 = hm.into_values().sum();
+            _rn + _cy + _hv
+        }
+    "#;
+    let out = preprocess_source(src).expect("M42 desugar must succeed");
+    assert!(out.contains("impl Item"), "expected synthesized Item Ord impl:\n{}", out);
+    assert!(out.contains("impl Grade"), "expected synthesized Grade Ord impl:\n{}", out);
+    assert!(out.contains("__eris_f64_sin("), "expected transcendental sin helper:\n{}", out);
+    assert!(out.contains("__eris_f64_tanh("), "expected transcendental tanh helper:\n{}", out);
+    assert!(out.contains("enum Ordering"), "expected Ordering prelude:\n{}", out);
+    assert!(!out.contains(".inspect_err("), "inspect_err must be desugared:\n{}", out);
+    assert!(!out.contains(".xor("), "Option::xor must be desugared:\n{}", out);
+    assert!(!out.contains(".split_at_checked("), "split_at_checked must be desugared:\n{}", out);
+    assert!(!out.contains(".is_sorted_by("), "is_sorted_by must be desugared:\n{}", out);
+    assert!(!out.contains(".pop_if("), "pop_if must be desugared:\n{}", out);
+    assert!(!out.contains(".map_while("), "map_while must be desugared:\n{}", out);
+    assert!(!out.contains(".cycle("), "cycle must be desugared:\n{}", out);
+    assert!(!out.contains(".into_keys("), "into_keys must be desugared:\n{}", out);
+    assert!(!out.contains(".into_values("), "into_values must be desugared:\n{}", out);
+    assert!(!out.contains("__eris_iter_repeat_n"), "repeat_n must be desugared:\n{}", out);
+}

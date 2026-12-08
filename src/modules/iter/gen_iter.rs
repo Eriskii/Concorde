@@ -1,11 +1,14 @@
 //! Generator iterator sources (`std::iter::{once, repeat, empty, successors, from_fn}`),
 //! `VecDeque` iteration & `.retain()`, and `str::{split_terminator, rsplit_terminator}`.
 
+use std::collections::HashMap;
+
 use super::lower::{PreparedDriver, PreparedLoopKind, pat_as_str_toks};
 use super::lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, emit_iter_val_bind};
 use super::parse::{parse_iter_closure, parse_opt_turbofish};
+use super::walk::{desugar_iter_block, desugar_iter_expr};
 use super::{IterBaseKind, IterClosure, IterVal, SimpleIterSrc};
-use crate::modules::pretok::{PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
+use crate::modules::pretok::{Delim, PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
 
 /// Try to parse a normalized `std::iter` generator call starting at `tokens[start]`:
 /// `__eris_iter_{once, repeat, empty, successors, from_fn}[::<T>](args...)`.
@@ -17,6 +20,7 @@ pub(super) fn try_parse_gen_iter_base(tokens: &[PreTok], start: usize) -> Option
     let kind = match tokens[start].text.as_str() {
         "__eris_iter_once" => IterBaseKind::Once,
         "__eris_iter_repeat" => IterBaseKind::Repeat,
+        "__eris_iter_repeat_n" => IterBaseKind::RepeatN,
         "__eris_iter_empty" => IterBaseKind::Empty,
         "__eris_iter_successors" => IterBaseKind::Successors,
         "__eris_iter_from_fn" => IterBaseKind::FromFn,
@@ -32,7 +36,7 @@ pub(super) fn try_parse_gen_iter_base(tokens: &[PreTok], start: usize) -> Option
     let expected = match kind {
         IterBaseKind::Empty => 0,
         IterBaseKind::Once | IterBaseKind::Repeat | IterBaseKind::FromFn => 1,
-        IterBaseKind::Successors => 2,
+        IterBaseKind::RepeatN | IterBaseKind::Successors => 2,
         _ => unreachable!(),
     };
     if args.len() != expected {
@@ -61,8 +65,15 @@ pub(super) fn try_parse_gen_iter_base(tokens: &[PreTok], start: usize) -> Option
 pub(super) fn gen_default_elem_ty(src: &SimpleIterSrc) -> Option<Vec<PreTok>> {
     match src.kind {
         IterBaseKind::Empty => Some(src.extra_arg.clone().unwrap_or_else(|| vec![PreTok::ident("i64")])),
-        IterBaseKind::Once | IterBaseKind::Repeat => {
-            let arg = src.extra_arg.as_deref()?;
+        IterBaseKind::Once | IterBaseKind::Repeat | IterBaseKind::RepeatN => {
+            let raw = src.extra_arg.as_deref()?;
+            let parts;
+            let arg = if src.kind == IterBaseKind::RepeatN {
+                parts = split_iter_call_args(raw);
+                parts.first()?.as_slice()
+            } else {
+                raw
+            };
             if arg.len() == 1 {
                 let t = &arg[0];
                 if t.kind == PreTokKind::String {
@@ -126,11 +137,36 @@ pub(super) fn try_prepare_gen_driver(
             pre.extend(lex_pre_tokens(&format!("let {} = (", val_var)).unwrap());
             pre.extend_from_slice(src.extra_arg.as_deref().unwrap_or(&[]));
             pre.extend(lex_pre_tokens(");").unwrap());
-            let body_head = lex_pre_tokens(&format!("let {} = {};", init_var, val_var)).unwrap();
+            let body_head = lex_pre_tokens(&format!("let {} = {}.clone();", init_var, val_var)).unwrap();
             Some(PreparedDriver {
                 init_val: IterVal::Var(init_var, false),
                 break_lbl: outer_lbl.clone(),
                 loop_kind: PreparedLoopKind::ZipCharWhile { cond: vec![PreTok::ident("true")], body_head, outer_lbl },
+            })
+        }
+        IterBaseKind::RepeatN => {
+            let id = *uid;
+            *uid += 1;
+            let parts = split_iter_call_args(src.extra_arg.as_deref().unwrap_or(&[]));
+            let val_e = parts.first()?;
+            let cnt_e = parts.get(1)?;
+            let (val_v, cnt_v, idx_v) =
+                (format!("__it_rnv_{}", id), format!("__it_rnc_{}", id), format!("__it_rni_{}", id));
+            pre.extend(lex_pre_tokens(&format!("let {} = (", val_v)).unwrap());
+            pre.extend_from_slice(val_e);
+            pre.extend(lex_pre_tokens(&format!("); let {}: usize = (", cnt_v)).unwrap());
+            pre.extend_from_slice(cnt_e);
+            pre.extend(lex_pre_tokens(") as usize;").unwrap());
+            let body_head = lex_pre_tokens(&format!("let {} = {}.clone();", init_var, val_v)).unwrap();
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::SingleFor {
+                    init_var: idx_v,
+                    source_toks: lex_pre_tokens(&format!("(0usize..{})", cnt_v)).unwrap(),
+                    body_head,
+                    outer_lbl,
+                },
             })
         }
         IterBaseKind::Empty => {
@@ -452,6 +488,7 @@ pub(super) fn try_prepare_chain_gen_src(
     si: usize,
     init_var: &str,
     uid: usize,
+    pre: &mut Vec<PreTok>,
 ) -> Option<(Vec<PreTok>, Vec<PreTok>, bool)> {
     match s.kind {
         IterBaseKind::Once => {
@@ -460,6 +497,24 @@ pub(super) fn try_prepare_chain_gen_src(
             let mut head = lex_pre_tokens(&format!("let {} = (", init_var)).unwrap();
             head.extend_from_slice(s.extra_arg.as_deref().unwrap_or(&[]));
             head.extend(lex_pre_tokens(");").unwrap());
+            Some((src_for, head, false))
+        }
+        IterBaseKind::RepeatN => {
+            let parts = split_iter_call_args(s.extra_arg.as_deref().unwrap_or(&[]));
+            let val_e = parts.first()?;
+            let cnt_e = parts.get(1)?;
+            let (val_v, cnt_v, idx_v) = (
+                format!("__it_crnv_{}_{}", si, uid),
+                format!("__it_crnc_{}_{}", si, uid),
+                format!("__it_crni_{}_{}", si, uid),
+            );
+            pre.extend(lex_pre_tokens(&format!("let {} = (", val_v)).unwrap());
+            pre.extend_from_slice(val_e);
+            pre.extend(lex_pre_tokens(&format!("); let {}: usize = (", cnt_v)).unwrap());
+            pre.extend_from_slice(cnt_e);
+            pre.extend(lex_pre_tokens(") as usize;").unwrap());
+            let src_for = lex_pre_tokens(&format!("{} in (0usize..{})", idx_v, cnt_v)).unwrap();
+            let head = lex_pre_tokens(&format!("let {} = {}.clone();", init_var, val_v)).unwrap();
             Some((src_for, head, false))
         }
         IterBaseKind::Empty => {
@@ -518,5 +573,82 @@ pub(super) fn desugar_vecdeque_retain(recv: &[PreTok], cl: &IterClosure, id: usi
     out.extend(lex_pre_tokens(&format!(".__eris_copy_slot({}, {}); }} {} += 1usize; }} }} ", w_v, r_v, w_v)).unwrap());
     out.extend_from_slice(recv);
     out.extend(lex_pre_tokens(&format!(".__eris_set_len({}); }}", w_v)).unwrap());
+    out
+}
+
+/// Desugar the arms inside a `match scrut { arm1, arm2, ... }` body without hoisting
+/// iterator temporaries across `pat =>` boundaries.
+pub(super) fn desugar_iter_match_arms(
+    arms: &[PreTok],
+    uid: &mut usize,
+    col_kinds: &HashMap<String, &'static str>,
+) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(arms.len());
+    let n = arms.len();
+    let mut m = 0usize;
+    while m < n {
+        let mut d = 0usize;
+        let mut arrow = None;
+        let mut p = m;
+        while p < n {
+            if Delim::from_open(arms[p].kind).is_some() {
+                d += 1;
+            } else if matches!(arms[p].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                d = d.saturating_sub(1);
+            } else if d == 0 && arms[p].is_punct("=>") {
+                arrow = Some(p);
+                break;
+            }
+            p += 1;
+        }
+        let Some(ap) = arrow else {
+            out.extend_from_slice(&arms[m..]);
+            break;
+        };
+        out.extend_from_slice(&arms[m..=ap]);
+        let body_start = ap + 1;
+        if body_start >= n {
+            break;
+        }
+        if arms[body_start].kind == PreTokKind::LBrace {
+            let aend = skip_balanced_group(arms, body_start);
+            out.push(arms[body_start].clone());
+            out.extend(desugar_iter_block(&arms[body_start + 1..aend - 1], uid, col_kinds));
+            out.push(arms[aend - 1].clone());
+            m = aend;
+            if m < n && arms[m].is_punct(",") {
+                out.push(arms[m].clone());
+                m += 1;
+            }
+        } else {
+            let mut aend = body_start;
+            let mut ad = 0usize;
+            while aend < n {
+                if Delim::from_open(arms[aend].kind).is_some() {
+                    ad += 1;
+                } else if matches!(arms[aend].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    ad = ad.saturating_sub(1);
+                } else if ad == 0 && arms[aend].is_punct(",") {
+                    break;
+                }
+                aend += 1;
+            }
+            let mut arm_hoisted = Vec::new();
+            let arm_expr = desugar_iter_expr(&arms[body_start..aend], &mut arm_hoisted, uid, col_kinds);
+            if arm_hoisted.is_empty() {
+                out.extend(arm_expr);
+            } else {
+                out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                out.extend(arm_hoisted);
+                out.extend(arm_expr);
+                out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+            }
+            m = aend;
+            if m < n && arms[m].is_punct(",") {
+                out.push(arms[m].clone());
+                m += 1;
+            }
+        }
+    }
     out
 }

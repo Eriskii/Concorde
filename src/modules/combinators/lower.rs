@@ -39,6 +39,10 @@ pub(crate) enum CombStep {
     IsSomeAnd(IterClosure),
     IsOkAnd(IterClosure),
     IsErrAnd(IterClosure),
+    Inspect(IterClosure),
+    InspectErr(IterClosure),
+    Xor(Vec<PreTok>),
+    Copied { cloned: bool },
 }
 
 pub(crate) struct ParsedCombChain {
@@ -102,6 +106,11 @@ pub(crate) fn is_comb_method_name(m: &str) -> bool {
             | "is_some_and"
             | "is_ok_and"
             | "is_err_and"
+            | "inspect"
+            | "inspect_err"
+            | "xor"
+            | "copied"
+            | "cloned"
     )
 }
 
@@ -357,6 +366,32 @@ pub(crate) fn try_parse_comb_chain(
                 cur = after_call;
                 break;
             }
+            "inspect" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                CombStep::Inspect(cl)
+            }
+            "inspect_err" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    forced_res = true;
+                }
+                CombStep::InspectErr(cl)
+            }
+            "xor" if parts.len() == 1 => {
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    forced_opt = true;
+                }
+                CombStep::Xor(parts[0].clone())
+            }
+            "copied" | "cloned" if parts.is_empty() => CombStep::Copied { cloned: mname == "cloned" },
             _ => break,
         };
         steps.push(step);
@@ -369,6 +404,18 @@ pub(crate) fn try_parse_comb_chain(
     let inferred_raw = infer_expr_ty(&base, vars, fn_sigs);
     let base_is_ref = inferred_raw.as_ref().is_some_and(|t| peel_leading_ref(t).1);
     let inferred_base = inferred_raw.as_deref().and_then(classify_comb_enum_from_ty);
+    if matches!(steps[0], CombStep::Copied { .. }) {
+        let ok_ref = match &inferred_base {
+            Some(CombEnumKind::Opt(t)) | Some(CombEnumKind::Res(t, _)) => peel_leading_ref(t).1,
+            None => false,
+        };
+        if !ok_ref {
+            return None;
+        }
+    }
+    if steps.iter().all(|s| matches!(s, CombStep::Inspect(_) | CombStep::Copied { .. })) && inferred_base.is_none() {
+        return None;
+    }
     let hint_base = hint_ty.and_then(classify_comb_enum_from_ty);
     if inferred_base.is_none() && !has_unambiguous && hint_base.is_none() {
         return None;
@@ -826,79 +873,9 @@ pub(crate) fn lower_comb_chain(
                     };
                 }
             }
-            CombStep::OkOr(err_expr) => {
-                let in_t = match cur_kind.clone() {
-                    CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => t,
-                };
-                let e_ty = step_hint
-                    .and_then(|h| {
-                        extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1)))
-                    })
-                    .or_else(|| infer_expr_ty(err_expr, vars, fn_sigs))
-                    .unwrap_or_else(|| vec![PreTok::ident("i64")]);
-                let cv = format!("__cbv_{}", *uid);
-                *uid += 1;
-                out.extend(
-                    lex_pre_tokens(&format!("{}match {} {{ Some({}) => Result::<", assign_prefix, cur_var, cv))
-                        .unwrap(),
-                );
-                out.extend(in_t.iter().cloned());
-                out.push(PreTok::punct(","));
-                out.extend(e_ty.iter().cloned());
-                out.extend(lex_pre_tokens(&format!(">::Ok({}), None => Result::<", cv)).unwrap());
-                out.extend(in_t.iter().cloned());
-                out.push(PreTok::punct(","));
-                out.extend(e_ty.iter().cloned());
-                out.extend(lex_pre_tokens(">::Err(").unwrap());
-                out.extend(err_expr.iter().cloned());
-                out.extend(lex_pre_tokens(&format!(") }}{}", assign_suffix)).unwrap());
-                cur_kind = CombEnumKind::Res(in_t.clone(), e_ty.clone());
-                if is_last {
-                    let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
-                    ft.extend(in_t);
-                    ft.push(PreTok::punct(","));
-                    ft.extend(e_ty);
-                    ft.push(PreTok::punct(">"));
-                    final_ty = Some(ft);
-                }
-            }
-            CombStep::OkOrElse(cl) => {
-                let in_t = match cur_kind.clone() {
-                    CombEnumKind::Opt(t) | CombEnumKind::Res(t, _) => t,
-                };
-                let e_ty = step_hint
-                    .and_then(|h| {
-                        extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1)))
-                    })
-                    .or_else(|| infer_expr_ty(&cl.body, vars, fn_sigs))
-                    .unwrap_or_else(|| vec![PreTok::ident("i64")]);
-                let cv = format!("__cbv_{}", *uid);
-                *uid += 1;
-                out.extend(
-                    lex_pre_tokens(&format!("{}match {} {{ Some({}) => Result::<", assign_prefix, cur_var, cv))
-                        .unwrap(),
-                );
-                out.extend(in_t.iter().cloned());
-                out.push(PreTok::punct(","));
-                out.extend(e_ty.iter().cloned());
-                out.extend(lex_pre_tokens(&format!(">::Ok({}), None => Result::<", cv)).unwrap());
-                out.extend(in_t.iter().cloned());
-                out.push(PreTok::punct(","));
-                out.extend(e_ty.iter().cloned());
-                out.extend(lex_pre_tokens(">::Err({").unwrap());
-                emit_closure_eval_block(&cl.body, &mut out);
-                out.extend(lex_pre_tokens(&format!("}}) }}{}", assign_suffix)).unwrap());
-                cur_kind = CombEnumKind::Res(in_t.clone(), e_ty.clone());
-                if is_last {
-                    let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
-                    ft.extend(in_t);
-                    ft.push(PreTok::punct(","));
-                    ft.extend(e_ty);
-                    ft.push(PreTok::punct(">"));
-                    final_ty = Some(ft);
-                }
-            }
-            CombStep::Zip(_)
+            CombStep::OkOr(_)
+            | CombStep::OkOrElse(_)
+            | CombStep::Zip(_)
             | CombStep::Flatten
             | CombStep::Transpose
             | CombStep::Clone
@@ -913,6 +890,21 @@ pub(crate) fn lower_comb_chain(
                     &assign_prefix,
                     assign_suffix,
                     step_hint,
+                    is_last,
+                    vars,
+                    fn_sigs,
+                    uid,
+                    &mut out,
+                    &mut final_ty,
+                );
+            }
+            CombStep::Inspect(_) | CombStep::InspectErr(_) | CombStep::Xor(_) | CombStep::Copied { .. } => {
+                super::slice_ext::lower_m42_comb_step(
+                    step,
+                    &cur_var,
+                    &mut cur_kind,
+                    &assign_prefix,
+                    assign_suffix,
                     is_last,
                     vars,
                     fn_sigs,

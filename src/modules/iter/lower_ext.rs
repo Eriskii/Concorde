@@ -203,27 +203,45 @@ pub(super) fn try_prepare_ext_driver(
         IterBaseKind::HashSetIter
         | IterBaseKind::HashMapIter
         | IterBaseKind::HashMapKeys
-        | IterBaseKind::HashMapValues => {
+        | IterBaseKind::HashMapValues
+        | IterBaseKind::HashMapIntoKeys
+        | IterBaseKind::HashMapIntoValues => {
             let id = *uid;
             *uid += 1;
             let idx_var = format!("__it_hi_{}", id);
+            let is_owned = matches!(src.kind, IterBaseKind::HashMapIntoKeys | IterBaseKind::HashMapIntoValues);
+            let recv: Vec<PreTok> = if is_owned {
+                let ov = format!("__it_ho_{}", id);
+                pre.extend(lex_pre_tokens(&format!("let {} = ", ov)).unwrap());
+                if super::lower_helpers::is_simple_lvalue_toks(&src.recv_toks) {
+                    pre.extend(src.recv_toks.iter().cloned());
+                    pre.push(PreTok::punct(";"));
+                } else {
+                    pre.push(PreTok::synth(PreTokKind::LParen, "("));
+                    pre.extend(src.recv_toks.iter().cloned());
+                    pre.extend(lex_pre_tokens(");").unwrap());
+                }
+                vec![PreTok::ident(&ov)]
+            } else {
+                src.recv_toks.clone()
+            };
             let mut src_toks = lex_pre_tokens("(0usize..").unwrap();
-            src_toks.extend(src.recv_toks.iter().cloned());
+            src_toks.extend(recv.iter().cloned());
             src_toks.extend(lex_pre_tokens(".__eris_cap())").unwrap());
             let mut body_head = lex_pre_tokens("if !").unwrap();
-            body_head.extend(src.recv_toks.iter().cloned());
+            body_head.extend(recv.iter().cloned());
             body_head.extend(lex_pre_tokens(&format!(".__eris_is_occ({}) {{ continue; }} ", idx_var)).unwrap());
             let init_val = match src.kind {
                 IterBaseKind::HashSetIter => {
                     body_head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
-                    body_head.extend(src.recv_toks.iter().cloned());
+                    body_head.extend(recv);
                     body_head.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", idx_var)).unwrap());
                     IterVal::Var(init_var, true)
                 }
                 IterBaseKind::HashMapKeys => {
                     let kv = format!("__it_hkv_{}", id);
                     body_head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
-                    body_head.extend(src.recv_toks.iter().cloned());
+                    body_head.extend(recv);
                     body_head.extend(
                         lex_pre_tokens(&format!(
                             ".__eris_key_opt_at({}).unwrap(); let {} = &{};",
@@ -235,16 +253,28 @@ pub(super) fn try_prepare_ext_driver(
                 }
                 IterBaseKind::HashMapValues => {
                     body_head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
-                    body_head.extend(src.recv_toks.iter().cloned());
+                    body_head.extend(recv);
                     body_head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_var)).unwrap());
                     IterVal::Var(init_var, true)
+                }
+                IterBaseKind::HashMapIntoKeys => {
+                    body_head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
+                    body_head.extend(recv);
+                    body_head.extend(lex_pre_tokens(&format!(".__eris_key_opt_at({}).unwrap();", idx_var)).unwrap());
+                    IterVal::Var(init_var, false)
+                }
+                IterBaseKind::HashMapIntoValues => {
+                    body_head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
+                    body_head.extend(recv);
+                    body_head.extend(lex_pre_tokens(&format!(".__eris_val_opt_at({}).unwrap();", idx_var)).unwrap());
+                    IterVal::Var(init_var, false)
                 }
                 _ => {
                     let kv = format!("__it_hkv_{}", id);
                     let kr = format!("__it_hk_{}", id);
                     let vr = format!("__it_hv_{}", id);
                     body_head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
-                    body_head.extend(src.recv_toks.iter().cloned());
+                    body_head.extend(recv.iter().cloned());
                     body_head.extend(
                         lex_pre_tokens(&format!(
                             ".__eris_key_opt_at({}).unwrap(); let {} = &{}; let {} = ",
@@ -252,7 +282,7 @@ pub(super) fn try_prepare_ext_driver(
                         ))
                         .unwrap(),
                     );
-                    body_head.extend(src.recv_toks.iter().cloned());
+                    body_head.extend(recv);
                     body_head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_var)).unwrap());
                     IterVal::Pair(Box::new(IterVal::Var(kr, true)), Box::new(IterVal::Var(vr, true)))
                 }

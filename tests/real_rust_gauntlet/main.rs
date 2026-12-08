@@ -777,3 +777,37 @@ fn immutable_m40_mut_and_drop_errors() {
         assert!(res.is_err(), "expected borrowck/immutability/move error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_37_derive_ord_math_inspect_slices() {
+    verify_example_against_rustc("examples/derive_ord_math_inspect_slices.rs", "derive_ord_math_inspect_slices");
+}
+
+#[test]
+fn immutable_m42_mut_and_move_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        ("get_mut_immut", "fn main() { let a = [1i64, 2, 3]; let _ = a.get_mut(0); }"),
+        ("get_mut_vec_immut", "fn main() { let v: Vec<i64> = vec![1, 2]; let _ = v.get_mut(0); }"),
+        ("pop_if_immut", "fn main() { let v: Vec<i64> = vec![1, 2]; let _ = v.pop_if(|x| *x > 0); }"),
+        (
+            "pop_if_aliased",
+            "fn main() { let mut v: Vec<i64> = vec![1, 2]; let r = &v; let _ = v.pop_if(|x| *x > 0); println!(\"{}\", r.len()); }",
+        ),
+        (
+            "btreemap_into_keys_use_after_move",
+            "use std::collections::BTreeMap; fn main() { let mut m: BTreeMap<i64, i64> = BTreeMap::new(); m.insert(1, 2); let _: Vec<i64> = m.into_keys().collect(); println!(\"{}\", m.len()); }",
+        ),
+        (
+            "hashmap_into_values_use_after_move",
+            "use std::collections::HashMap; fn main() { let mut m: HashMap<i64, i64> = HashMap::new(); m.insert(1, 2); let _: i64 = m.into_values().sum(); println!(\"{}\", m.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m42_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability/move error for {}", tag);
+    }
+}

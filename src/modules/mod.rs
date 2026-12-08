@@ -7,6 +7,7 @@ mod builtin_macros;
 mod combinators;
 mod crate_loader;
 mod derive;
+mod derive_ord;
 mod flatten;
 mod gpu_remap;
 mod iter;

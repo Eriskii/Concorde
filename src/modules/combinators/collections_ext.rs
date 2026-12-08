@@ -29,7 +29,7 @@ pub(super) fn extract_slice_like_elem_ty(ty: &[PreTok]) -> Option<Vec<PreTok>> {
     None
 }
 
-fn emit_typed_slice_bind(expr: &[PreTok], elem_ty: &[PreTok], var: &str, tmp: &str, out: &mut Vec<PreTok>) {
+pub(super) fn emit_typed_slice_bind(expr: &[PreTok], elem_ty: &[PreTok], var: &str, tmp: &str, out: &mut Vec<PreTok>) {
     let is_ref_bracket = expr.len() >= 3
         && expr[0].is_punct("&")
         && expr[1].kind == PreTokKind::LBracket
@@ -303,7 +303,7 @@ fn is_slice_range_index_expr(expr: &[PreTok]) -> bool {
     false
 }
 
-fn emit_typed_mut_slice_bind(expr: &[PreTok], elem_ty: &[PreTok], var: &str, out: &mut Vec<PreTok>) {
+pub(super) fn emit_typed_mut_slice_bind(expr: &[PreTok], elem_ty: &[PreTok], var: &str, out: &mut Vec<PreTok>) {
     out.extend(lex_pre_tokens(&format!("let {}: &mut [", var)).unwrap());
     out.extend_from_slice(elem_ty);
     if is_slice_range_index_expr(expr) {

@@ -403,10 +403,27 @@ pub(crate) fn prepare_zip_side(
         }
         IterBaseKind::BTreeMapKeys
         | IterBaseKind::BTreeMapValues
+        | IterBaseKind::BTreeMapIntoKeys
+        | IterBaseKind::BTreeMapIntoValues
         | IterBaseKind::BTreeSetIter
         | IterBaseKind::VecDequeIter => {
             let lv = format!("__it_zl_{}", id);
-            let recv_toks = src.recv_toks.clone();
+            let is_owned = matches!(src.kind, IterBaseKind::BTreeMapIntoKeys | IterBaseKind::BTreeMapIntoValues);
+            let recv_toks: Vec<PreTok> = if is_owned {
+                let ov = format!("__it_zbo_{}", id);
+                pre.extend(lex_pre_tokens(&format!("let {} = ", ov)).unwrap());
+                if is_simple_lvalue_toks(&src.recv_toks) {
+                    pre.extend(src.recv_toks.iter().cloned());
+                    pre.push(PreTok::punct(";"));
+                } else {
+                    pre.push(PreTok::synth(PreTokKind::LParen, "("));
+                    pre.extend(src.recv_toks.iter().cloned());
+                    pre.extend(lex_pre_tokens(");").unwrap());
+                }
+                vec![PreTok::ident(&ov)]
+            } else {
+                src.recv_toks.clone()
+            };
             pre.extend(lex_pre_tokens(&format!("let {}: usize = ", lv)).unwrap());
             pre.extend(recv_toks.iter().cloned());
             pre.extend(lex_pre_tokens(".len();").unwrap());
@@ -430,6 +447,16 @@ pub(crate) fn prepare_zip_side(
                     body_head.extend(recv_toks);
                     body_head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_expr)).unwrap());
                 }
+                IterBaseKind::BTreeMapIntoKeys => {
+                    body_head.extend(lex_pre_tokens(&format!("let {} = ", elem_var)).unwrap());
+                    body_head.extend(recv_toks);
+                    body_head.extend(lex_pre_tokens(&format!(".__eris_key_opt_at({}).unwrap();", idx_expr)).unwrap());
+                }
+                IterBaseKind::BTreeMapIntoValues => {
+                    body_head.extend(lex_pre_tokens(&format!("let {} = ", elem_var)).unwrap());
+                    body_head.extend(recv_toks);
+                    body_head.extend(lex_pre_tokens(&format!(".__eris_val_opt_at({}).unwrap();", idx_expr)).unwrap());
+                }
                 IterBaseKind::BTreeSetIter | IterBaseKind::VecDequeIter => {
                     let deref = if src.is_copied { "*" } else { "" };
                     body_head.extend(lex_pre_tokens(&format!("let {} = {}", elem_var, deref)).unwrap());
@@ -438,15 +465,32 @@ pub(crate) fn prepare_zip_side(
                 }
                 _ => unreachable!(),
             }
-            ZipSidePlan { elem_var, is_ref: !src.is_copied, len_var: Some(lv), char_cursor: None, body_head }
+            ZipSidePlan {
+                elem_var,
+                is_ref: !is_owned && !src.is_copied,
+                len_var: Some(lv),
+                char_cursor: None,
+                body_head,
+            }
         }
         IterBaseKind::Repeat => {
             let rv = format!("__it_zrv_{}", id);
             pre.extend(lex_pre_tokens(&format!("let {} = (", rv)).unwrap());
             pre.extend_from_slice(src.extra_arg.as_deref().unwrap_or(&[]));
             pre.extend(lex_pre_tokens(");").unwrap());
-            let body_head = lex_pre_tokens(&format!("let {} = {};", elem_var, rv)).unwrap();
+            let body_head = lex_pre_tokens(&format!("let {} = {}.clone();", elem_var, rv)).unwrap();
             ZipSidePlan { elem_var, is_ref: false, len_var: None, char_cursor: None, body_head }
+        }
+        IterBaseKind::RepeatN => {
+            let parts = crate::modules::pretok::split_iter_call_args(src.extra_arg.as_deref().unwrap_or(&[]));
+            let (rv, lv) = (format!("__it_zrv_{}", id), format!("__it_zl_{}", id));
+            pre.extend(lex_pre_tokens(&format!("let {} = (", rv)).unwrap());
+            pre.extend_from_slice(parts.first().map(|v| v.as_slice()).unwrap_or(&[]));
+            pre.extend(lex_pre_tokens(&format!("); let {}: usize = (", lv)).unwrap());
+            pre.extend_from_slice(parts.get(1).map(|v| v.as_slice()).unwrap_or(&[]));
+            pre.extend(lex_pre_tokens(") as usize;").unwrap());
+            let body_head = lex_pre_tokens(&format!("let {} = {}.clone();", elem_var, rv)).unwrap();
+            ZipSidePlan { elem_var, is_ref: false, len_var: Some(lv), char_cursor: None, body_head }
         }
         _ => unreachable!("unsupported zip side"),
     }
@@ -657,6 +701,24 @@ pub(crate) fn emit_iter_adapters(
                     lex_pre_tokens(&format!(
                         "}}; let {} = match {} {{ Some(__fmv) => __fmv, None => {{ continue; }} }};",
                         nv, ov
+                    ))
+                    .unwrap(),
+                );
+                cur_val = IterVal::Var(nv, false);
+                was_mapped = true;
+                prev_map_opt = false;
+            }
+            IterAdapter::MapWhile(cl) => {
+                let ov = format!("__it_mwo_{}", *uid);
+                let nv = format!("__it_{}", *uid);
+                *uid += 1;
+                body.extend(lex_pre_tokens(&format!("let {} = {{", ov)).unwrap());
+                emit_iter_val_bind(&cl.params[0], &cur_val, false, body);
+                emit_closure_eval_block(&cl.body, body);
+                body.extend(
+                    lex_pre_tokens(&format!(
+                        "}}; let {} = match {} {{ Some(__mwv) => __mwv, None => {{ {} }} }};",
+                        nv, ov, brk
                     ))
                     .unwrap(),
                 );

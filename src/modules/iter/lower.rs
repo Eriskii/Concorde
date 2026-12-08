@@ -103,22 +103,40 @@ pub(crate) enum PreparedLoopKind {
     ChainFor { init_var: String, sources: Vec<(Vec<PreTok>, Vec<PreTok>)>, lbl: String },
     ZipRangeFor { idx_var: String, min_len_var: String, body_head: Vec<PreTok>, outer_lbl: Option<String> },
     ZipCharWhile { cond: Vec<PreTok>, body_head: Vec<PreTok>, outer_lbl: Option<String> },
+    Cycled { inner: Box<PreparedLoopKind>, lbl: String, any_var: String },
 }
 
 pub(crate) fn prepare_btree_loop_src(
     src: &SimpleIterSrc,
     idx_var: &str,
     uid: &mut usize,
+    pre: &mut Vec<PreTok>,
 ) -> (Vec<PreTok>, Vec<PreTok>, IterVal) {
+    let id = *uid;
+    *uid += 1;
+    let is_owned = matches!(src.kind, IterBaseKind::BTreeMapIntoKeys | IterBaseKind::BTreeMapIntoValues);
+    let recv: Vec<PreTok> = if is_owned {
+        let ov = format!("__it_bo_{}", id);
+        pre.extend(lex_pre_tokens(&format!("let {} = ", ov)).unwrap());
+        if super::lower_helpers::is_simple_lvalue_toks(&src.recv_toks) {
+            pre.extend(src.recv_toks.iter().cloned());
+            pre.push(PreTok::punct(";"));
+        } else {
+            pre.push(PreTok::synth(PreTokKind::LParen, "("));
+            pre.extend(src.recv_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(");").unwrap());
+        }
+        vec![PreTok::ident(&ov)]
+    } else {
+        src.recv_toks.clone()
+    };
     let mut range_toks = vec![PreTok::synth(PreTokKind::LParen, "(")];
     range_toks.extend(lex_pre_tokens("0usize..").unwrap());
-    range_toks.extend(src.recv_toks.iter().cloned());
+    range_toks.extend(recv.iter().cloned());
     range_toks.extend(lex_pre_tokens(".len())").unwrap());
     if src.is_rev {
         range_toks.extend(lex_pre_tokens(".rev()").unwrap());
     }
-    let id = *uid;
-    *uid += 1;
     let mut head = Vec::new();
     match src.kind {
         IterBaseKind::BTreeMapIter => {
@@ -126,7 +144,7 @@ pub(crate) fn prepare_btree_loop_src(
             let kr = format!("__it_bk_{}", id);
             let vr = format!("__it_bv_{}", id);
             head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
-            head.extend(src.recv_toks.iter().cloned());
+            head.extend(recv.iter().cloned());
             head.extend(
                 lex_pre_tokens(&format!(
                     ".__eris_key_opt_at({}).unwrap(); let {} = &{}; let {} = ",
@@ -134,7 +152,7 @@ pub(crate) fn prepare_btree_loop_src(
                 ))
                 .unwrap(),
             );
-            head.extend(src.recv_toks.iter().cloned());
+            head.extend(recv);
             head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_var)).unwrap());
             let val = IterVal::Pair(Box::new(IterVal::Var(kr, true)), Box::new(IterVal::Var(vr, true)));
             (range_toks, head, val)
@@ -143,7 +161,7 @@ pub(crate) fn prepare_btree_loop_src(
             let kv = format!("__it_bkv_{}", id);
             let kr = format!("__it_bk_{}", id);
             head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
-            head.extend(src.recv_toks.iter().cloned());
+            head.extend(recv);
             head.extend(
                 lex_pre_tokens(&format!(".__eris_key_opt_at({}).unwrap(); let {} = &{};", idx_var, kr, kv)).unwrap(),
             );
@@ -152,14 +170,28 @@ pub(crate) fn prepare_btree_loop_src(
         IterBaseKind::BTreeMapValues => {
             let vr = format!("__it_bv_{}", id);
             head.extend(lex_pre_tokens(&format!("let {} = ", vr)).unwrap());
-            head.extend(src.recv_toks.iter().cloned());
+            head.extend(recv);
             head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_var)).unwrap());
             (range_toks, head, IterVal::Var(vr, true))
+        }
+        IterBaseKind::BTreeMapIntoKeys => {
+            let kv = format!("__it_bk_{}", id);
+            head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
+            head.extend(recv);
+            head.extend(lex_pre_tokens(&format!(".__eris_key_opt_at({}).unwrap();", idx_var)).unwrap());
+            (range_toks, head, IterVal::Var(kv, false))
+        }
+        IterBaseKind::BTreeMapIntoValues => {
+            let vv = format!("__it_bv_{}", id);
+            head.extend(lex_pre_tokens(&format!("let {} = ", vv)).unwrap());
+            head.extend(recv);
+            head.extend(lex_pre_tokens(&format!(".__eris_val_opt_at({}).unwrap();", idx_var)).unwrap());
+            (range_toks, head, IterVal::Var(vv, false))
         }
         IterBaseKind::BTreeSetIter => {
             let sr = format!("__it_bs_{}", id);
             head.extend(lex_pre_tokens(&format!("let {} = ", sr)).unwrap());
-            head.extend(src.recv_toks.iter().cloned());
+            head.extend(recv);
             head.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", idx_var)).unwrap());
             (range_toks, head, IterVal::Var(sr, true))
         }
@@ -194,7 +226,7 @@ pub(crate) fn prepare_driver(
             *uid += 1;
             let outer_lbl = make_outer_lbl(uid);
             if src.kind.is_btree_kind() {
-                let (source_toks, body_head, init_val) = prepare_btree_loop_src(src, &init_var, uid);
+                let (source_toks, body_head, init_val) = prepare_btree_loop_src(src, &init_var, uid, pre);
                 PreparedDriver {
                     init_val,
                     break_lbl: outer_lbl.clone(),
@@ -480,6 +512,16 @@ pub(crate) fn prepare_driver(
                             head.extend(s.recv_toks.iter().cloned());
                             head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_v)).unwrap());
                         }
+                        IterBaseKind::BTreeMapIntoKeys => {
+                            head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
+                            head.extend(s.recv_toks.iter().cloned());
+                            head.extend(lex_pre_tokens(&format!(".__eris_key_opt_at({}).unwrap();", idx_v)).unwrap());
+                        }
+                        IterBaseKind::BTreeMapIntoValues => {
+                            head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
+                            head.extend(s.recv_toks.iter().cloned());
+                            head.extend(lex_pre_tokens(&format!(".__eris_val_opt_at({}).unwrap();", idx_v)).unwrap());
+                        }
                         IterBaseKind::BTreeSetIter => {
                             head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
                             head.extend(s.recv_toks.iter().cloned());
@@ -492,9 +534,9 @@ pub(crate) fn prepare_driver(
                     let mut src_for = vec![PreTok::ident(&idx_v), PreTok::ident("in")];
                     src_for.extend(range_toks);
                     sources.push((src_for, head));
-                    init_val = IterVal::Var(init_var.clone(), true);
+                    init_val = IterVal::Var(init_var.clone(), s.kind.is_ref_item());
                 } else if let Some((src_for, head, is_r)) =
-                    super::gen_iter::try_prepare_chain_gen_src(s, si, &init_var, *uid)
+                    super::gen_iter::try_prepare_chain_gen_src(s, si, &init_var, *uid, pre)
                 {
                     sources.push((src_for, head));
                     if is_r {
@@ -591,6 +633,24 @@ pub(crate) fn prepare_driver(
                 }
             }
         }
+        IterDriver::Cycled(inner_drv) => {
+            let lbl = match user_label {
+                Some(l) => l.to_string(),
+                None => {
+                    let l = format!("'__it_cyc_{}", *uid);
+                    *uid += 1;
+                    l
+                }
+            };
+            let any_var = format!("__it_cyca_{}", *uid);
+            *uid += 1;
+            let inner_prep = prepare_driver(inner_drv, None, false, uid, pre);
+            PreparedDriver {
+                init_val: inner_prep.init_val,
+                break_lbl: Some(lbl.clone()),
+                loop_kind: PreparedLoopKind::Cycled { inner: Box::new(inner_prep.loop_kind), lbl, any_var },
+            }
+        }
     }
 }
 
@@ -653,6 +713,14 @@ pub(crate) fn emit_prepared_driver_loops(
             out.extend(body_head);
             out.extend(body_toks);
             out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        }
+        PreparedLoopKind::Cycled { inner, lbl, any_var } => {
+            emit_lbl(out, Some(lbl.clone()));
+            out.extend(lex_pre_tokens(&format!("loop {{ let mut {}: bool = false;", any_var)).unwrap());
+            let mut inner_body = lex_pre_tokens(&format!("{} = true;", any_var)).unwrap();
+            inner_body.extend(body_toks);
+            emit_prepared_driver_loops(*inner, &[], inner_body, out);
+            out.extend(lex_pre_tokens(&format!("if !{} {{ break {}; }} }}", any_var, lbl)).unwrap());
         }
     }
 }

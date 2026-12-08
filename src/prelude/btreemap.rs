@@ -21,6 +21,25 @@ impl<K, V, RefV, RefMutV> BTreeMap<K, V, RefV, RefMutV> {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    pub fn clone(&self) -> Self {
+        if self.len == 0 {
+            return Self::new();
+        }
+        let nk = __eris_alloc(self.len * 64);
+        let nv = __eris_alloc(self.len * 64);
+        let mut i: i64 = 0;
+        while i < self.len {
+            let mut q: i64 = 0;
+            while q < 8 {
+                let off = i * 64 + q * 8;
+                __eris_store64(nk, off, __eris_load64(self.keys, off));
+                __eris_store64(nv, off, __eris_load64(self.vals, off));
+                q += 1;
+            }
+            i += 1;
+        }
+        Self { keys: nk, vals: nv, len: self.len, cap: self.len }
+    }
     pub fn grow(&mut self, new_cap: i64) {
         let nk = __eris_alloc(new_cap * 64);
         let nv = __eris_alloc(new_cap * 64);
@@ -125,6 +144,9 @@ impl<K, V, RefV, RefMutV> BTreeMap<K, V, RefV, RefMutV> {
     }
     pub fn __eris_key_opt_at(&self, idx: usize) -> Option<K> {
         __eris_opt_some_from_slot(self.keys, idx as i64)
+    }
+    pub fn __eris_val_opt_at(&self, idx: usize) -> Option<V> {
+        __eris_opt_some_from_slot(self.vals, idx as i64)
     }
     pub fn __eris_val_ref_at(&self, idx: usize) -> RefV {
         __eris_raw_ref(self.vals + (idx as i64) * 64)

@@ -295,6 +295,86 @@ pub(crate) fn collect_top_level_fn_sigs(tokens: &[PreTok]) -> HashMap<String, Fn
                 i = end;
                 continue;
             }
+            if tokens[i + 2].is_punct(";") {
+                map.insert(
+                    format!("__unit_struct::{}", sname),
+                    FnSigInfo { type_params: Vec::new(), param_tys: Vec::new(), ret_ty: None },
+                );
+                i += 3;
+                continue;
+            }
+        }
+        if brace_depth == 0 && tokens[i].is_ident("impl") {
+            let mut p = i + 1;
+            // Skip optional `impl<T, ...>` generic params
+            if p < n && tokens[p].is_punct("<") {
+                p += 1;
+                let mut a = 1usize;
+                while p < n && a > 0 {
+                    if tokens[p].is_punct("<") {
+                        a += 1;
+                    } else if tokens[p].is_punct(">") {
+                        a -= 1;
+                    } else if tokens[p].is_punct(">>") {
+                        a = a.saturating_sub(2);
+                    }
+                    p += 1;
+                }
+            }
+            // Scan until `{`, picking the type name (after `for` if trait impl, else first ident)
+            let mut tname: Option<String> = None;
+            let mut saw_for = false;
+            let mut lb = None;
+            while p < n {
+                if tokens[p].kind == PreTokKind::LBrace {
+                    lb = Some(p);
+                    break;
+                }
+                if tokens[p].is_ident("for") {
+                    saw_for = true;
+                    tname = None;
+                } else if tokens[p].kind == PreTokKind::Ident
+                    && tname.is_none()
+                    && (saw_for || !tokens[p].is_ident("where"))
+                {
+                    tname = Some(tokens[p].text.clone());
+                } else if tokens[p].is_ident("where") {
+                    break;
+                }
+                p += 1;
+            }
+            while p < n && lb.is_none() {
+                if tokens[p].kind == PreTokKind::LBrace {
+                    lb = Some(p);
+                    break;
+                }
+                p += 1;
+            }
+            if let (Some(tn), Some(lb_pos)) = (tname, lb) {
+                let end = skip_balanced_group(tokens, lb_pos);
+                let mut m = lb_pos + 1;
+                let mut md = 0usize;
+                while m < end - 1 {
+                    if tokens[m].kind == PreTokKind::LBrace {
+                        md += 1;
+                    } else if tokens[m].kind == PreTokKind::RBrace {
+                        md = md.saturating_sub(1);
+                    } else if md == 0
+                        && tokens[m].is_ident("fn")
+                        && m + 1 < end - 1
+                        && tokens[m + 1].kind == PreTokKind::Ident
+                    {
+                        let mname = &tokens[m + 1].text;
+                        map.insert(
+                            format!("{}::{}", tn, mname),
+                            FnSigInfo { type_params: Vec::new(), param_tys: Vec::new(), ret_ty: None },
+                        );
+                    }
+                    m += 1;
+                }
+                i = end;
+                continue;
+            }
         }
         if brace_depth == 0 && tokens[i].is_ident("fn") && i + 1 < n && tokens[i + 1].kind == PreTokKind::Ident {
             let fname = tokens[i + 1].text.clone();

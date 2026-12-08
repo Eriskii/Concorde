@@ -16,7 +16,9 @@ Decisions (2026-12-08):
   time. v1's optimizer is frozen and will not be ported.
 - Checks that don't change the output program (borrowck, lints, most diagnostics) run off the critical path,
   concurrently with codegen. They still fail the build, and the binary is deleted on error.
-- Startup tricks (cached shader binaries, a resident daemon) are not yet approved: benchmarks are fully cold.
+- Benchmarks run with macOS's own Metal shader cache warm (OS-managed, like the page cache); the first-ever-run
+  number is reported separately. No daemon: every build is a fresh process and eats device creation (~30 ms),
+  overlapped with file I/O.
 
 Finish line, measured against `rustc 1.99.1`:
 

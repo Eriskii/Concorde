@@ -1387,6 +1387,28 @@ fn gauntlet_27_zip_chain_and_opt_v5() {
 }
 
 #[test]
+fn gauntlet_28_btree_flatmap_strings() {
+    verify_example_against_rustc("examples/btree_flatmap_strings.rs", "btree_flatmap_strings");
+    // Verify GPU Polonius borrowck catches use-after-move on `BTreeMap` and `Vec::retain` while borrowed!
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (idx, body) in [
+        "use std::collections::BTreeMap; fn take(m: BTreeMap<i64, i64>) -> usize { m.len() } fn main() { let mut m: BTreeMap<i64, i64> = BTreeMap::new(); m.insert(1, 2); let _ = take(m); println!(\"{}\", m.len()); }\n",
+        "fn main() { let mut v: Vec<i64> = vec![1, 2, 3]; let r = &v; v.retain(|&x| x > 1); println!(\"{}\", r.len()); }\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad = dir.join(format!("bad_m25_{}.rs", idx));
+        fs::write(&bad, body).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "M25 borrowck safety case {} must fail compilation", idx);
+    }
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

@@ -3262,7 +3262,17 @@ fn try_resolve_qualified_path(
         for (k, &seg) in seg_names.iter().enumerate() {
             if matches!(
                 seg,
-                "Option" | "Result" | "Vec" | "Box" | "String" | "HashMap" | "HashSet" | "VecDeque" | "BinaryHeap"
+                "Option"
+                    | "Result"
+                    | "Vec"
+                    | "Box"
+                    | "String"
+                    | "HashMap"
+                    | "HashSet"
+                    | "BTreeMap"
+                    | "BTreeSet"
+                    | "VecDeque"
+                    | "BinaryHeap"
             ) {
                 return Ok(Some((vec![PreTok::ident(seg)], seg_end_indices[k])));
             }
@@ -5117,6 +5127,326 @@ impl<T, RefT> BinaryHeap<T, RefT> {
 }
 "#;
 
+const PRELUDE_BTREEMAP: &str = r#"
+pub struct BTreeMap<K, V, RefV, RefMutV> {
+    pub keys: i64,
+    pub vals: i64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+impl<K, V, RefV, RefMutV> BTreeMap<K, V, RefV, RefMutV> {
+    pub fn new() -> Self {
+        Self { keys: 0, vals: 0, len: 0, cap: 0 }
+    }
+    pub fn default() -> Self {
+        Self { keys: 0, vals: 0, len: 0, cap: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    pub fn grow(&mut self, new_cap: i64) {
+        let nk = __eris_alloc(new_cap * 64);
+        let nv = __eris_alloc(new_cap * 64);
+        let mut i: i64 = 0;
+        while i < self.len {
+            let mut q: i64 = 0;
+            while q < 8 {
+                let off = i * 64 + q * 8;
+                __eris_store64(nk, off, __eris_load64(self.keys, off));
+                __eris_store64(nv, off, __eris_load64(self.vals, off));
+                q += 1;
+            }
+            i += 1;
+        }
+        if self.cap > 0 {
+            __eris_dealloc(self.keys);
+            __eris_dealloc(self.vals);
+        }
+        self.keys = nk;
+        self.vals = nv;
+        self.cap = new_cap;
+    }
+    pub fn lower_bound(&self, key: &K) -> i64 {
+        let mut lo: i64 = 0;
+        let mut hi: i64 = self.len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if __eris_slot_cmp(self.keys, mid, key) < 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+    pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        let idx = self.lower_bound(&key);
+        if idx < self.len && __eris_slot_cmp(self.keys, idx, &key) == 0 {
+            let old = __eris_opt_some_from_slot(self.vals, idx);
+            __eris_slot_store(self.vals, idx, val);
+            return old;
+        }
+        if self.len >= self.cap {
+            let nc = if self.cap == 0 { 8 } else { self.cap * 2 };
+            self.grow(nc);
+        }
+        let mut i = self.len;
+        while i > idx {
+            let src = (i - 1) * 64;
+            let dst = i * 64;
+            let mut q: i64 = 0;
+            while q < 8 {
+                __eris_store64(self.keys, dst + q * 8, __eris_load64(self.keys, src + q * 8));
+                __eris_store64(self.vals, dst + q * 8, __eris_load64(self.vals, src + q * 8));
+                q += 1;
+            }
+            i -= 1;
+        }
+        __eris_slot_store(self.keys, idx, key);
+        __eris_slot_store(self.vals, idx, val);
+        self.len += 1;
+        Option::<V>::None
+    }
+    pub fn get(&self, key: &K) -> Option<RefV> {
+        let idx = self.lower_bound(key);
+        if idx < self.len && __eris_slot_cmp(self.keys, idx, key) == 0 {
+            return Option::<RefV>::Some(__eris_raw_ref(self.vals + idx * 64));
+        }
+        Option::<RefV>::None
+    }
+    pub fn get_mut(&mut self, key: &K) -> Option<RefMutV> {
+        let idx = self.lower_bound(key);
+        if idx < self.len && __eris_slot_cmp(self.keys, idx, key) == 0 {
+            return Option::<RefMutV>::Some(__eris_raw_ref(self.vals + idx * 64));
+        }
+        Option::<RefMutV>::None
+    }
+    pub fn contains_key(&self, key: &K) -> bool {
+        let idx = self.lower_bound(key);
+        idx < self.len && __eris_slot_cmp(self.keys, idx, key) == 0
+    }
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let idx = self.lower_bound(key);
+        if idx >= self.len || __eris_slot_cmp(self.keys, idx, key) != 0 {
+            return Option::<V>::None;
+        }
+        let old = __eris_opt_some_from_slot(self.vals, idx);
+        let mut i = idx;
+        while i + 1 < self.len {
+            let src = (i + 1) * 64;
+            let dst = i * 64;
+            let mut q: i64 = 0;
+            while q < 8 {
+                __eris_store64(self.keys, dst + q * 8, __eris_load64(self.keys, src + q * 8));
+                __eris_store64(self.vals, dst + q * 8, __eris_load64(self.vals, src + q * 8));
+                q += 1;
+            }
+            i += 1;
+        }
+        self.len -= 1;
+        old
+    }
+    pub fn __eris_key_opt_at(&self, idx: usize) -> Option<K> {
+        __eris_opt_some_from_slot(self.keys, idx as i64)
+    }
+    pub fn __eris_val_ref_at(&self, idx: usize) -> RefV {
+        __eris_raw_ref(self.vals + (idx as i64) * 64)
+    }
+}
+"#;
+
+const PRELUDE_BTREESET: &str = r#"
+pub struct BTreeSet<T, RefT> {
+    pub keys: i64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+impl<T, RefT> BTreeSet<T, RefT> {
+    pub fn new() -> Self {
+        Self { keys: 0, len: 0, cap: 0 }
+    }
+    pub fn default() -> Self {
+        Self { keys: 0, len: 0, cap: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    pub fn grow(&mut self, new_cap: i64) {
+        let nk = __eris_alloc(new_cap * 64);
+        let mut i: i64 = 0;
+        while i < self.len {
+            let mut q: i64 = 0;
+            while q < 8 {
+                let off = i * 64 + q * 8;
+                __eris_store64(nk, off, __eris_load64(self.keys, off));
+                q += 1;
+            }
+            i += 1;
+        }
+        if self.cap > 0 {
+            __eris_dealloc(self.keys);
+        }
+        self.keys = nk;
+        self.cap = new_cap;
+    }
+    pub fn lower_bound(&self, val: &T) -> i64 {
+        let mut lo: i64 = 0;
+        let mut hi: i64 = self.len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if __eris_slot_cmp(self.keys, mid, val) < 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+    pub fn insert(&mut self, val: T) -> bool {
+        let idx = self.lower_bound(&val);
+        if idx < self.len && __eris_slot_cmp(self.keys, idx, &val) == 0 {
+            return false;
+        }
+        if self.len >= self.cap {
+            let nc = if self.cap == 0 { 8 } else { self.cap * 2 };
+            self.grow(nc);
+        }
+        let mut i = self.len;
+        while i > idx {
+            let src = (i - 1) * 64;
+            let dst = i * 64;
+            let mut q: i64 = 0;
+            while q < 8 {
+                __eris_store64(self.keys, dst + q * 8, __eris_load64(self.keys, src + q * 8));
+                q += 1;
+            }
+            i -= 1;
+        }
+        __eris_slot_store(self.keys, idx, val);
+        self.len += 1;
+        true
+    }
+    pub fn contains(&self, val: &T) -> bool {
+        let idx = self.lower_bound(val);
+        idx < self.len && __eris_slot_cmp(self.keys, idx, val) == 0
+    }
+    pub fn remove(&mut self, val: &T) -> bool {
+        let idx = self.lower_bound(val);
+        if idx >= self.len || __eris_slot_cmp(self.keys, idx, val) != 0 {
+            return false;
+        }
+        let mut i = idx;
+        while i + 1 < self.len {
+            let src = (i + 1) * 64;
+            let dst = i * 64;
+            let mut q: i64 = 0;
+            while q < 8 {
+                __eris_store64(self.keys, dst + q * 8, __eris_load64(self.keys, src + q * 8));
+                q += 1;
+            }
+            i += 1;
+        }
+        self.len -= 1;
+        true
+    }
+    pub fn first(&self) -> Option<RefT> {
+        if self.len == 0 {
+            return Option::<RefT>::None;
+        }
+        Option::<RefT>::Some(__eris_raw_ref(self.keys))
+    }
+    pub fn last(&self) -> Option<RefT> {
+        if self.len == 0 {
+            return Option::<RefT>::None;
+        }
+        Option::<RefT>::Some(__eris_raw_ref(self.keys + (self.len - 1) * 64))
+    }
+    pub fn pop_first(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return Option::<T>::None;
+        }
+        let old = __eris_opt_some_from_slot(self.keys, 0);
+        let mut i: i64 = 0;
+        while i + 1 < self.len {
+            let src = (i + 1) * 64;
+            let dst = i * 64;
+            let mut q: i64 = 0;
+            while q < 8 {
+                __eris_store64(self.keys, dst + q * 8, __eris_load64(self.keys, src + q * 8));
+                q += 1;
+            }
+            i += 1;
+        }
+        self.len -= 1;
+        old
+    }
+    pub fn pop_last(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return Option::<T>::None;
+        }
+        self.len -= 1;
+        __eris_opt_some_from_slot(self.keys, self.len)
+    }
+    pub fn __eris_ref_at(&self, idx: usize) -> RefT {
+        __eris_raw_ref(self.keys + (idx as i64) * 64)
+    }
+}
+"#;
+
+const PRELUDE_STR_CASE: &str = r#"
+pub fn __eris_str_to_lowercase(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut out = String::with_capacity(bs.len());
+    for &b in bs {
+        let c = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b };
+        out.push_byte(c);
+    }
+    out
+}
+
+pub fn __eris_str_to_uppercase(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut out = String::with_capacity(bs.len());
+    for &b in bs {
+        let c = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b };
+        out.push_byte(c);
+    }
+    out
+}
+"#;
+
+const PRELUDE_STR_SPLIT_ONCE: &str = r#"
+type __eris_str_pair = (&str, &str);
+
+pub fn __eris_str_split_once(s: &str, pat: &str) -> Option<__eris_str_pair> {
+    match s.find(pat) {
+        Some(idx) => Option::<__eris_str_pair>::Some((&s[0..idx], &s[idx + pat.len()..s.len()])),
+        None => Option::<__eris_str_pair>::None,
+    }
+}
+
+pub fn __eris_str_rsplit_once(s: &str, pat: &str) -> Option<__eris_str_pair> {
+    match s.rfind(pat) {
+        Some(idx) => Option::<__eris_str_pair>::Some((&s[0..idx], &s[idx + pat.len()..s.len()])),
+        None => Option::<__eris_str_pair>::None,
+    }
+}
+"#;
+
 const PRELUDE_FLOAT_BI: &str = r#"
 pub fn __eris_bi_set(a: &mut [u64], v: u64) -> usize {
     if v == 0u64 {
@@ -6051,6 +6381,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
     let mut referenced = HashSet::new();
     let mut need_opt_usize = false;
     let mut need_opt_str = false;
+    let mut need_str_case = false;
+    let mut need_str_split_once = false;
     let mut has_opt_usize_alias = false;
     let mut has_opt_str_alias = false;
     let mut need_res_usize_usize = false;
@@ -6093,14 +6425,32 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         if idx > 0 && out[idx - 1].is_punct(".") && idx + 1 < out.len() && out[idx + 1].kind == PreTokKind::LParen {
             if matches!(t.text.as_str(), "find" | "rfind") {
                 need_opt_usize = true;
+            } else if matches!(t.text.as_str(), "split_once" | "rsplit_once") {
+                need_opt_usize = true;
+                need_str_split_once = true;
             } else if matches!(t.text.as_str(), "strip_prefix" | "strip_suffix") {
                 need_opt_str = true;
             } else if t.text == "binary_search" {
                 need_res_usize_usize = true;
-            } else if matches!(t.text.as_str(), "to_string" | "repeat" | "replace") {
+            } else if matches!(
+                t.text.as_str(),
+                "to_string"
+                    | "repeat"
+                    | "replace"
+                    | "to_lowercase"
+                    | "to_uppercase"
+                    | "to_ascii_lowercase"
+                    | "to_ascii_uppercase"
+            ) {
                 referenced.insert("String");
                 if t.text == "to_string" {
                     has_fmt_print = true;
+                }
+                if matches!(
+                    t.text.as_str(),
+                    "to_lowercase" | "to_uppercase" | "to_ascii_lowercase" | "to_ascii_uppercase"
+                ) {
+                    need_str_case = true;
                 }
             } else if let Some(suf) = t.text.strip_prefix("__eris_parse_") {
                 if matches!(suf, "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64") {
@@ -6124,6 +6474,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
                 | "String"
                 | "HashMap"
                 | "HashSet"
+                | "BTreeMap"
+                | "BTreeSet"
                 | "VecDeque"
                 | "BinaryHeap"
                 | "OptionI64"
@@ -6143,10 +6495,13 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
     if referenced.contains("Result")
         || referenced.contains("String")
         || referenced.contains("HashMap")
+        || referenced.contains("BTreeMap")
+        || referenced.contains("BTreeSet")
         || referenced.contains("VecDeque")
         || referenced.contains("BinaryHeap")
         || need_opt_usize
         || need_opt_str
+        || need_str_split_once
     {
         referenced.insert("Option");
     }
@@ -6160,6 +6515,8 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
         ("String", PRELUDE_STRING),
         ("HashMap", PRELUDE_HASHMAP),
         ("HashSet", PRELUDE_HASHSET),
+        ("BTreeMap", PRELUDE_BTREEMAP),
+        ("BTreeSet", PRELUDE_BTREESET),
         ("VecDeque", PRELUDE_VECDEQUE),
         ("BinaryHeap", PRELUDE_BINARYHEAP),
         ("OptionI64", PRELUDE_OPTION_I64),
@@ -6170,6 +6527,14 @@ fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
             prelude.push_str(code.trim());
             prelude.push_str("\n\n");
         }
+    }
+    if need_str_case && !user_defined.contains("String") {
+        prelude.push_str(PRELUDE_STR_CASE.trim());
+        prelude.push_str("\n\n");
+    }
+    if need_str_split_once && !user_defined.contains("Option") {
+        prelude.push_str(PRELUDE_STR_SPLIT_ONCE.trim());
+        prelude.push_str("\n\n");
     }
     if need_float_fmt || need_float_parse {
         prelude.push_str(PRELUDE_FLOAT_BI.trim());
@@ -6234,6 +6599,8 @@ fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
     generic_names.insert("Box");
     generic_names.insert("HashMap");
     generic_names.insert("HashSet");
+    generic_names.insert("BTreeMap");
+    generic_names.insert("BTreeSet");
     generic_names.insert("VecDeque");
     generic_names.insert("BinaryHeap");
 
@@ -6329,9 +6696,9 @@ fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, String) {
                                 || tokens[s].is_punct("&")
                                 || tokens[s].kind == PreTokKind::LBracket)
                     };
-                    let is_hashmap_2arg = t.text == "HashMap" && args.len() == 2;
+                    let is_hashmap_2arg = (t.text == "HashMap" || t.text == "BTreeMap") && args.len() == 2;
                     let is_vecdeque_1arg = t.text == "VecDeque" && args.len() == 1;
-                    let is_bheap_1arg = t.text == "BinaryHeap" && args.len() == 1;
+                    let is_bheap_1arg = (t.text == "BinaryHeap" || t.text == "BTreeSet") && args.len() == 1;
                     let has_complex = args.iter().any(|&(s, e)| is_complex_arg(s, e));
                     if has_complex || is_hashmap_2arg || is_vecdeque_1arg || is_bheap_1arg {
                         // Emit `Name` + optional `::` + `<`
@@ -7069,11 +7436,31 @@ enum IterBaseKind {
     Windows,
     Chunks,
     ChunksMut,
+    BTreeMapIter,
+    BTreeMapKeys,
+    BTreeMapValues,
+    BTreeSetIter,
 }
 
 impl IterBaseKind {
     fn is_ref_item(self) -> bool {
-        matches!(self, IterBaseKind::Iter | IterBaseKind::IterMut)
+        matches!(
+            self,
+            IterBaseKind::Iter
+                | IterBaseKind::IterMut
+                | IterBaseKind::BTreeMapKeys
+                | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeSetIter
+        )
+    }
+    fn is_btree_kind(self) -> bool {
+        matches!(
+            self,
+            IterBaseKind::BTreeMapIter
+                | IterBaseKind::BTreeMapKeys
+                | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeSetIter
+        )
     }
     fn supports_native_rev(self) -> bool {
         matches!(
@@ -7083,6 +7470,10 @@ impl IterBaseKind {
                 | IterBaseKind::IterMut
                 | IterBaseKind::Bytes
                 | IterBaseKind::Chars
+                | IterBaseKind::BTreeMapIter
+                | IterBaseKind::BTreeMapKeys
+                | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeSetIter
         )
     }
     fn default_elem_ty(self) -> &'static str {
@@ -7111,6 +7502,8 @@ enum IterAdapter {
     Filter(IterClosure),
     Map(IterClosure),
     FilterMap(IterClosure),
+    FlatMap(IterClosure),
+    Flatten,
 }
 
 #[derive(Clone, Debug)]
@@ -7144,7 +7537,13 @@ struct SimpleIterSrc {
 impl SimpleIterSrc {
     fn supports_zip(&self) -> bool {
         match self.kind {
-            IterBaseKind::Iter | IterBaseKind::IterMut | IterBaseKind::Bytes | IterBaseKind::Range => true,
+            IterBaseKind::Iter
+            | IterBaseKind::IterMut
+            | IterBaseKind::Bytes
+            | IterBaseKind::Range
+            | IterBaseKind::BTreeMapKeys
+            | IterBaseKind::BTreeMapValues
+            | IterBaseKind::BTreeSetIter => true,
             IterBaseKind::Chars => !self.is_rev,
             _ => false,
         }
@@ -7275,6 +7674,8 @@ fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usize)> {
     match name {
         "iter" => Some((IterBaseKind::Iter, 0)),
         "iter_mut" => Some((IterBaseKind::IterMut, 0)),
+        "keys" => Some((IterBaseKind::BTreeMapKeys, 0)),
+        "values" => Some((IterBaseKind::BTreeMapValues, 0)),
         "bytes" => Some((IterBaseKind::Bytes, 0)),
         "chars" => Some((IterBaseKind::Chars, 0)),
         "lines" => Some((IterBaseKind::Lines, 0)),
@@ -7285,6 +7686,24 @@ fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usize)> {
         "chunks_mut" => Some((IterBaseKind::ChunksMut, 1)),
         _ => None,
     }
+}
+
+fn refine_iter_base_kind(
+    bk: IterBaseKind,
+    recv_toks: &[PreTok],
+    col_kinds: &HashMap<String, &'static str>,
+) -> IterBaseKind {
+    if matches!(bk, IterBaseKind::Iter) && recv_toks.len() == 1 && recv_toks[0].kind == PreTokKind::Ident {
+        if let Some(&ck) = col_kinds.get(&recv_toks[0].text) {
+            if ck == "BTreeMap" {
+                return IterBaseKind::BTreeMapIter;
+            }
+            if ck == "BTreeSet" {
+                return IterBaseKind::BTreeSetIter;
+            }
+        }
+    }
+    bk
 }
 
 /// Split a call argument list on top-level commas, respecting nested delimiters (`()`, `[]`, `{}`),
@@ -7483,7 +7902,7 @@ fn strip_trailing_zero_arg_method<'a>(toks: &'a [PreTok], name: &str) -> Option<
 /// Supports ranges (`a..b`, `a..=b`, `(a..b)`), `.iter()`, `.iter_mut()`, `.bytes()`, `.chars()`,
 /// `.lines()`, `.split_whitespace()`, `.split(p)`, `.windows(k)`, `.chunks(k)`, `.chunks_mut(k)`,
 /// plus optional trailing `.rev()` and `.copied()` / `.cloned()`.
-fn parse_simple_iter_src(toks: &[PreTok]) -> Option<SimpleIterSrc> {
+fn parse_simple_iter_src(toks: &[PreTok], col_kinds: &HashMap<String, &'static str>) -> Option<SimpleIterSrc> {
     if toks.is_empty() {
         return None;
     }
@@ -7554,17 +7973,18 @@ fn parse_simple_iter_src(toks: &[PreTok]) -> Option<SimpleIterSrc> {
         return None;
     }
     let mname = core[lp - 1].text.as_str();
-    let (bk, arity) = classify_iter_base_method(mname)?;
+    let (raw_bk, arity) = classify_iter_base_method(mname)?;
     let inner = &core[lp + 1..n - 1];
     let argc = if inner.is_empty() { 0 } else { split_top_level_commas(inner).len() };
     if argc != arity {
         return None;
     }
-    if is_rev && !bk.supports_native_rev() {
-        return None;
-    }
     let recv_toks = core[..lp - 2].to_vec();
     if recv_toks.is_empty() {
+        return None;
+    }
+    let bk = refine_iter_base_kind(raw_bk, &recv_toks, col_kinds);
+    if is_rev && !bk.supports_native_rev() {
         return None;
     }
     let mut src = core.to_vec();
@@ -7576,8 +7996,13 @@ fn parse_simple_iter_src(toks: &[PreTok]) -> Option<SimpleIterSrc> {
 
 /// Try to parse an iterator chain starting at `tokens[start]`.
 /// When `want_consumer` is true, requires a terminal consumer (`.sum()`, `.count()`, `.any()`, etc.).
-/// When `want_consumer` is false (used for `for x in <chain>`), requires at least one non-native adapter or `.zip`/`.chain`.
-fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) -> Option<ParsedIterChain> {
+/// When `want_consumer` is false (used for `for x in <chain>`), requires a non-native adapter/driver or BTree iter.
+fn try_parse_iter_chain(
+    tokens: &[PreTok],
+    start: usize,
+    want_consumer: bool,
+    col_kinds: &HashMap<String, &'static str>,
+) -> Option<ParsedIterChain> {
     let n = tokens.len();
     if start >= n {
         return None;
@@ -7650,14 +8075,16 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
                 if after_tf < n && tokens[after_tf].kind == PreTokKind::LParen {
                     let after_call = skip_balanced_group(tokens, after_tf);
                     if tf.is_none() {
-                        if let Some((bk, arity)) = classify_iter_base_method(mname) {
+                        if let Some((raw_bk, arity)) = classify_iter_base_method(mname) {
                             let inner = &tokens[after_tf + 1..after_call - 1];
                             let argc = if inner.is_empty() { 0 } else { split_top_level_commas(inner).len() };
                             if argc == arity {
+                                let recv_toks = tokens[start..p].to_vec();
+                                let bk = refine_iter_base_kind(raw_bk, &recv_toks, col_kinds);
                                 base_src = Some(SimpleIterSrc {
                                     source_toks: tokens[start..after_call].to_vec(),
                                     kind: bk,
-                                    recv_toks: tokens[start..p].to_vec(),
+                                    recv_toks,
                                     is_rev: false,
                                     is_copied: false,
                                     range_parts: None,
@@ -7714,7 +8141,7 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
                 if !lhs_ok {
                     break;
                 }
-                let Some(rhs) = parse_simple_iter_src(&parts[0]) else {
+                let Some(rhs) = parse_simple_iter_src(&parts[0], col_kinds) else {
                     break;
                 };
                 if !rhs.supports_zip() {
@@ -7737,7 +8164,7 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
                 if !matches!(driver, IterDriver::Single(_) | IterDriver::Chain(_)) {
                     break;
                 }
-                let Some(rhs) = parse_simple_iter_src(&parts[0]) else {
+                let Some(rhs) = parse_simple_iter_src(&parts[0], col_kinds) else {
                     break;
                 };
                 if rhs.is_copied && adapters.is_empty() {
@@ -7795,6 +8222,18 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
                     return None;
                 }
                 adapters.push(IterAdapter::FilterMap(cl));
+                cur = after_call;
+            }
+            "flat_map" if tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                adapters.push(IterAdapter::FlatMap(cl));
+                cur = after_call;
+            }
+            "flatten" if tf.is_none() && parts.is_empty() => {
+                adapters.push(IterAdapter::Flatten);
                 cur = after_call;
             }
             "sum" if want_consumer && parts.is_empty() => {
@@ -7897,11 +8336,13 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
 
     if want_consumer {
         consumer.as_ref()?;
-    } else if matches!(driver, IterDriver::Single(_))
-        && (adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Enumerate)))
-    {
-        // Pure `base.enumerate()` (or plain `base`) is handled natively by `frontend.metal`!
-        return None;
+    } else if let IterDriver::Single(ref s) = driver {
+        if !s.kind.is_btree_kind()
+            && (adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Enumerate)))
+        {
+            // Pure `base.enumerate()` (or plain `base`) is handled natively by `frontend.metal`!
+            return None;
+        }
     }
 
     Some(ParsedIterChain { end: cur, driver, adapters, consumer })
@@ -8226,8 +8667,87 @@ fn prepare_zip_side(
             .unwrap();
             ZipSidePlan { elem_var, is_ref: false, len_var: None, char_cursor: Some((bv, pv)), body_head }
         }
+        IterBaseKind::BTreeMapKeys | IterBaseKind::BTreeMapValues | IterBaseKind::BTreeSetIter => {
+            let lv = format!("__it_zl_{}", id);
+            let recv_toks = src.recv_toks.clone();
+            pre.extend(lex_pre_tokens(&format!("let {}: usize = ", lv)).unwrap());
+            pre.extend(recv_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(".len();").unwrap());
+            let mut body_head = Vec::new();
+            let idx_expr = if src.is_rev { format!("{} - 1usize - {}", lv, idx_var) } else { idx_var.to_string() };
+            match src.kind {
+                IterBaseKind::BTreeMapKeys => {
+                    let kv = format!("__it_zbkv_{}", id);
+                    body_head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
+                    body_head.extend(recv_toks);
+                    body_head.extend(lex_pre_tokens(&format!(".__eris_key_opt_at({}).unwrap();", idx_expr)).unwrap());
+                    if src.is_copied {
+                        body_head.extend(lex_pre_tokens(&format!("let {} = {};", elem_var, kv)).unwrap());
+                    } else {
+                        body_head.extend(lex_pre_tokens(&format!("let {} = &{};", elem_var, kv)).unwrap());
+                    }
+                }
+                IterBaseKind::BTreeMapValues => {
+                    let deref = if src.is_copied { "*" } else { "" };
+                    body_head.extend(lex_pre_tokens(&format!("let {} = {}", elem_var, deref)).unwrap());
+                    body_head.extend(recv_toks);
+                    body_head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_expr)).unwrap());
+                }
+                IterBaseKind::BTreeSetIter => {
+                    let deref = if src.is_copied { "*" } else { "" };
+                    body_head.extend(lex_pre_tokens(&format!("let {} = {}", elem_var, deref)).unwrap());
+                    body_head.extend(recv_toks);
+                    body_head.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", idx_expr)).unwrap());
+                }
+                _ => unreachable!(),
+            }
+            ZipSidePlan { elem_var, is_ref: !src.is_copied, len_var: Some(lv), char_cursor: None, body_head }
+        }
         _ => unreachable!("unsupported zip side"),
     }
+}
+
+fn flat_map_body_yields_ref(body: &[PreTok]) -> bool {
+    let n = body.len();
+    if n >= 4
+        && body[n - 4].is_punct(".")
+        && matches!(body[n - 3].text.as_str(), "iter" | "iter_mut" | "keys" | "values")
+        && body[n - 2].kind == PreTokKind::LParen
+        && body[n - 1].kind == PreTokKind::RParen
+    {
+        return true;
+    }
+    if n >= 8
+        && body[n - 4].is_punct(".")
+        && body[n - 3].is_ident("rev")
+        && body[n - 2].kind == PreTokKind::LParen
+        && body[n - 1].kind == PreTokKind::RParen
+    {
+        return flat_map_body_yields_ref(&body[..n - 4]);
+    }
+    false
+}
+
+fn chain_needs_nested_break_label(chain: &ParsedIterChain) -> bool {
+    let mut prev_map_opt = false;
+    for ad in &chain.adapters {
+        match ad {
+            IterAdapter::Map(cl) => {
+                prev_map_opt = cl.body.iter().any(|t| t.is_ident("Some") || t.is_ident("None"));
+            }
+            IterAdapter::FlatMap(_) => return true,
+            IterAdapter::Flatten => {
+                if !prev_map_opt {
+                    return true;
+                }
+                prev_map_opt = false;
+            }
+            _ => {
+                prev_map_opt = false;
+            }
+        }
+    }
+    false
 }
 
 fn emit_iter_adapters(
@@ -8237,9 +8757,11 @@ fn emit_iter_adapters(
     uid: &mut usize,
     pre: &mut Vec<PreTok>,
     body: &mut Vec<PreTok>,
-) -> (IterVal, bool) {
+) -> (IterVal, bool, usize) {
     let mut cur_val = init_val;
     let mut was_mapped = false;
+    let mut prev_map_opt = false;
+    let mut open_nested = 0usize;
     let brk = match break_lbl {
         Some(l) => format!("break {};", l),
         None => "break;".to_string(),
@@ -8254,6 +8776,7 @@ fn emit_iter_adapters(
                     body.extend(lex_pre_tokens(&format!("let {} = *{};", nv, cv)).unwrap());
                     cur_val = IterVal::Var(nv, false);
                 }
+                prev_map_opt = false;
             }
             IterAdapter::Enumerate => {
                 let cnt = format!("__it_ec_{}", *uid);
@@ -8262,6 +8785,7 @@ fn emit_iter_adapters(
                 pre.extend(lex_pre_tokens(&format!("let mut {}: usize = 0;", cnt)).unwrap());
                 body.extend(lex_pre_tokens(&format!("let {} = {}; {} += 1;", idx, cnt, cnt)).unwrap());
                 cur_val = IterVal::Pair(Box::new(IterVal::Var(idx, false)), Box::new(cur_val));
+                prev_map_opt = false;
             }
             IterAdapter::Skip(expr) => {
                 let sv = format!("__it_sk_{}", *uid);
@@ -8318,6 +8842,7 @@ fn emit_iter_adapters(
                 body.extend(lex_pre_tokens("};").unwrap());
                 cur_val = IterVal::Var(nv, false);
                 was_mapped = true;
+                prev_map_opt = cl.body.iter().any(|t| t.is_ident("Some") || t.is_ident("None"));
             }
             IterAdapter::FilterMap(cl) => {
                 let ov = format!("__it_fmo_{}", *uid);
@@ -8335,15 +8860,52 @@ fn emit_iter_adapters(
                 );
                 cur_val = IterVal::Var(nv, false);
                 was_mapped = true;
+                prev_map_opt = false;
+            }
+            IterAdapter::FlatMap(cl) => {
+                emit_iter_val_bind(&cl.params[0], &cur_val, false, body);
+                let nv = format!("__it_{}", *uid);
+                *uid += 1;
+                body.push(PreTok::ident("for"));
+                body.push(PreTok::ident(&nv));
+                body.push(PreTok::ident("in"));
+                body.extend(cl.body.iter().cloned());
+                body.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                open_nested += 1;
+                let inner_is_ref = flat_map_body_yields_ref(&cl.body);
+                cur_val = IterVal::Var(nv, inner_is_ref);
+                was_mapped = true;
+                prev_map_opt = false;
+            }
+            IterAdapter::Flatten => {
+                let cv = cur_val.var_name().unwrap_or("__it_0").to_string();
+                let nv = format!("__it_{}", *uid);
+                *uid += 1;
+                if prev_map_opt {
+                    body.extend(
+                        lex_pre_tokens(&format!(
+                            "let {} = match {} {{ Some(__flv) => __flv, None => {{ continue; }} }};",
+                            nv, cv
+                        ))
+                        .unwrap(),
+                    );
+                    cur_val = IterVal::Var(nv, false);
+                } else {
+                    body.extend(lex_pre_tokens(&format!("for {} in {}.iter() {{", nv, cv)).unwrap());
+                    open_nested += 1;
+                    cur_val = IterVal::Var(nv, true);
+                }
+                was_mapped = true;
+                prev_map_opt = false;
             }
         }
     }
 
-    (cur_val, was_mapped)
+    (cur_val, was_mapped, open_nested)
 }
 
-/// Prepare driver preamble & initial `IterVal` plus break label (for `Chain`), then emit the driver loop(s)
-/// wrapping `loop_body`.
+/// Prepare driver preamble & initial `IterVal` plus break label (for `Chain` or `FlatMap`/`Flatten`),
+/// then emit the driver loop(s) wrapping `loop_body`.
 struct PreparedDriver {
     init_val: IterVal,
     break_lbl: Option<String>,
@@ -8351,26 +8913,114 @@ struct PreparedDriver {
 }
 
 enum PreparedLoopKind {
-    SingleFor { init_var: String, source_toks: Vec<PreTok> },
-    ChainFor { init_var: String, sources: Vec<Vec<PreTok>>, lbl: String },
-    ZipRangeFor { idx_var: String, min_len_var: String, body_head: Vec<PreTok> },
-    ZipCharWhile { cond: Vec<PreTok>, body_head: Vec<PreTok> },
+    SingleFor { init_var: String, source_toks: Vec<PreTok>, body_head: Vec<PreTok>, outer_lbl: Option<String> },
+    ChainFor { init_var: String, sources: Vec<(Vec<PreTok>, Vec<PreTok>)>, lbl: String },
+    ZipRangeFor { idx_var: String, min_len_var: String, body_head: Vec<PreTok>, outer_lbl: Option<String> },
+    ZipCharWhile { cond: Vec<PreTok>, body_head: Vec<PreTok>, outer_lbl: Option<String> },
+}
+
+fn prepare_btree_loop_src(src: &SimpleIterSrc, idx_var: &str, uid: &mut usize) -> (Vec<PreTok>, Vec<PreTok>, IterVal) {
+    let mut range_toks = vec![PreTok::synth(PreTokKind::LParen, "(")];
+    range_toks.extend(lex_pre_tokens("0usize..").unwrap());
+    range_toks.extend(src.recv_toks.iter().cloned());
+    range_toks.extend(lex_pre_tokens(".len())").unwrap());
+    if src.is_rev {
+        range_toks.extend(lex_pre_tokens(".rev()").unwrap());
+    }
+    let id = *uid;
+    *uid += 1;
+    let mut head = Vec::new();
+    match src.kind {
+        IterBaseKind::BTreeMapIter => {
+            let kv = format!("__it_bkv_{}", id);
+            let kr = format!("__it_bk_{}", id);
+            let vr = format!("__it_bv_{}", id);
+            head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
+            head.extend(src.recv_toks.iter().cloned());
+            head.extend(
+                lex_pre_tokens(&format!(
+                    ".__eris_key_opt_at({}).unwrap(); let {} = &{}; let {} = ",
+                    idx_var, kr, kv, vr
+                ))
+                .unwrap(),
+            );
+            head.extend(src.recv_toks.iter().cloned());
+            head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_var)).unwrap());
+            let val = IterVal::Pair(Box::new(IterVal::Var(kr, true)), Box::new(IterVal::Var(vr, true)));
+            (range_toks, head, val)
+        }
+        IterBaseKind::BTreeMapKeys => {
+            let kv = format!("__it_bkv_{}", id);
+            let kr = format!("__it_bk_{}", id);
+            head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
+            head.extend(src.recv_toks.iter().cloned());
+            head.extend(
+                lex_pre_tokens(&format!(".__eris_key_opt_at({}).unwrap(); let {} = &{};", idx_var, kr, kv)).unwrap(),
+            );
+            (range_toks, head, IterVal::Var(kr, true))
+        }
+        IterBaseKind::BTreeMapValues => {
+            let vr = format!("__it_bv_{}", id);
+            head.extend(lex_pre_tokens(&format!("let {} = ", vr)).unwrap());
+            head.extend(src.recv_toks.iter().cloned());
+            head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_var)).unwrap());
+            (range_toks, head, IterVal::Var(vr, true))
+        }
+        IterBaseKind::BTreeSetIter => {
+            let sr = format!("__it_bs_{}", id);
+            head.extend(lex_pre_tokens(&format!("let {} = ", sr)).unwrap());
+            head.extend(src.recv_toks.iter().cloned());
+            head.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", idx_var)).unwrap());
+            (range_toks, head, IterVal::Var(sr, true))
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn prepare_driver(
     driver: &IterDriver,
     user_label: Option<&str>,
+    needs_nested_lbl: bool,
     uid: &mut usize,
     pre: &mut Vec<PreTok>,
 ) -> PreparedDriver {
+    let make_outer_lbl = |uid: &mut usize| -> Option<String> {
+        if !needs_nested_lbl {
+            return None;
+        }
+        match user_label {
+            Some(l) => Some(l.to_string()),
+            None => {
+                let l = format!("'__it_fm_{}", *uid);
+                *uid += 1;
+                Some(l)
+            }
+        }
+    };
+
     match driver {
         IterDriver::Single(src) => {
             let init_var = format!("__it_{}", *uid);
             *uid += 1;
-            PreparedDriver {
-                init_val: IterVal::Var(init_var.clone(), src.kind.is_ref_item()),
-                break_lbl: None,
-                loop_kind: PreparedLoopKind::SingleFor { init_var, source_toks: src.source_toks.clone() },
+            let outer_lbl = make_outer_lbl(uid);
+            if src.kind.is_btree_kind() {
+                let (source_toks, body_head, init_val) = prepare_btree_loop_src(src, &init_var, uid);
+                PreparedDriver {
+                    init_val,
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::SingleFor { init_var, source_toks, body_head, outer_lbl },
+                }
+            } else {
+                PreparedDriver {
+                    init_val: IterVal::Var(init_var.clone(), src.kind.is_ref_item()),
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::SingleFor {
+                        init_var,
+                        source_toks: src.source_toks.clone(),
+                        body_head: Vec::new(),
+                        outer_lbl,
+                    },
+                }
             }
         }
         IterDriver::Chain(srcs) => {
@@ -8380,9 +9030,58 @@ fn prepare_driver(
                 None => format!("'__it_ch_{}", *uid),
             };
             *uid += 1;
-            let sources = srcs.iter().map(|s| s.source_toks.clone()).collect();
+            let mut sources: Vec<(Vec<PreTok>, Vec<PreTok>)> = Vec::with_capacity(srcs.len());
+            let mut init_val = IterVal::Var(init_var.clone(), srcs[0].kind.is_ref_item());
+            for (si, s) in srcs.iter().enumerate() {
+                if s.kind.is_btree_kind() {
+                    let idx_v = format!("__it_ci_{}_{}", si, *uid);
+                    let mut range_toks = vec![PreTok::synth(PreTokKind::LParen, "(")];
+                    range_toks.extend(lex_pre_tokens("0usize..").unwrap());
+                    range_toks.extend(s.recv_toks.iter().cloned());
+                    range_toks.extend(lex_pre_tokens(".len())").unwrap());
+                    if s.is_rev {
+                        range_toks.extend(lex_pre_tokens(".rev()").unwrap());
+                    }
+                    let mut head = Vec::new();
+                    match s.kind {
+                        IterBaseKind::BTreeMapKeys => {
+                            let kv = format!("__it_cbkv_{}_{}", si, *uid);
+                            head.extend(lex_pre_tokens(&format!("let {} = ", kv)).unwrap());
+                            head.extend(s.recv_toks.iter().cloned());
+                            head.extend(
+                                lex_pre_tokens(&format!(
+                                    ".__eris_key_opt_at({}).unwrap(); let {} = &{};",
+                                    idx_v, init_var, kv
+                                ))
+                                .unwrap(),
+                            );
+                        }
+                        IterBaseKind::BTreeMapValues => {
+                            head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
+                            head.extend(s.recv_toks.iter().cloned());
+                            head.extend(lex_pre_tokens(&format!(".__eris_val_ref_at({});", idx_v)).unwrap());
+                        }
+                        IterBaseKind::BTreeSetIter => {
+                            head.extend(lex_pre_tokens(&format!("let {} = ", init_var)).unwrap());
+                            head.extend(s.recv_toks.iter().cloned());
+                            head.extend(lex_pre_tokens(&format!(".__eris_ref_at({});", idx_v)).unwrap());
+                        }
+                        _ => {}
+                    }
+                    // Store idx_v as init_var override via empty-marker? Simpler: reuse `init_var` in a nested `for`!
+                    // Actually, bind `let __it_X = ...` inside `for __it_ci in 0..len`: put `idx_v` by encoding in head!
+                    let mut src_for = vec![PreTok::ident(&idx_v), PreTok::ident("in")];
+                    src_for.extend(range_toks);
+                    sources.push((src_for, head));
+                    init_val = IterVal::Var(init_var.clone(), true);
+                } else {
+                    let mut src_for = vec![PreTok::ident(&init_var), PreTok::ident("in")];
+                    src_for.extend(s.source_toks.iter().cloned());
+                    sources.push((src_for, Vec::new()));
+                }
+            }
             PreparedDriver {
-                init_val: IterVal::Var(init_var.clone(), srcs[0].kind.is_ref_item()),
+                init_val,
                 break_lbl: Some(lbl.clone()),
                 loop_kind: PreparedLoopKind::ChainFor { init_var, sources, lbl },
             }
@@ -8391,6 +9090,7 @@ fn prepare_driver(
             let zid = *uid;
             *uid += 1;
             let idx_var = format!("__it_zi_{}", zid);
+            let outer_lbl = make_outer_lbl(uid);
             let has_chars = matches!(lhs.kind, IterBaseKind::Chars) || matches!(rhs.kind, IterBaseKind::Chars);
             if !has_chars {
                 let min_var = format!("__it_zn_{}", zid);
@@ -8412,8 +9112,8 @@ fn prepare_driver(
                         Box::new(IterVal::Var(plan_a.elem_var, plan_a.is_ref)),
                         Box::new(IterVal::Var(plan_b.elem_var, plan_b.is_ref)),
                     ),
-                    break_lbl: None,
-                    loop_kind: PreparedLoopKind::ZipRangeFor { idx_var, min_len_var: min_var, body_head },
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::ZipRangeFor { idx_var, min_len_var: min_var, body_head, outer_lbl },
                 }
             } else {
                 let plan_a = prepare_zip_side(lhs, &idx_var, None, uid, pre);
@@ -8441,8 +9141,8 @@ fn prepare_driver(
                         Box::new(IterVal::Var(plan_a.elem_var, plan_a.is_ref)),
                         Box::new(IterVal::Var(plan_b.elem_var, plan_b.is_ref)),
                     ),
-                    break_lbl: None,
-                    loop_kind: PreparedLoopKind::ZipCharWhile { cond, body_head },
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::ZipCharWhile { cond, body_head, outer_lbl },
                 }
             }
         }
@@ -8455,28 +9155,36 @@ fn emit_prepared_driver_loops(
     body_toks: Vec<PreTok>,
     out: &mut Vec<PreTok>,
 ) {
-    match loop_kind {
-        PreparedLoopKind::SingleFor { init_var, source_toks } => {
+    let emit_lbl = |out: &mut Vec<PreTok>, outer_lbl: Option<String>| {
+        if !label_toks.is_empty() {
             out.extend_from_slice(label_toks);
+        } else if let Some(lbl) = outer_lbl {
+            out.push(PreTok::synth(PreTokKind::Lifetime, &lbl));
+            out.push(PreTok::punct(":"));
+        }
+    };
+    match loop_kind {
+        PreparedLoopKind::SingleFor { init_var, source_toks, body_head, outer_lbl } => {
+            emit_lbl(out, outer_lbl);
             out.push(PreTok::ident("for"));
             out.push(PreTok::ident(&init_var));
             out.push(PreTok::ident("in"));
             out.extend(source_toks);
             out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            out.extend(body_head);
             out.extend(body_toks);
             out.push(PreTok::synth(PreTokKind::RBrace, "}"));
         }
-        PreparedLoopKind::ChainFor { init_var, sources, lbl } => {
+        PreparedLoopKind::ChainFor { init_var: _, sources, lbl } => {
             out.push(PreTok::synth(PreTokKind::Lifetime, &lbl));
             out.push(PreTok::punct(":"));
             out.push(PreTok::ident("loop"));
             out.push(PreTok::synth(PreTokKind::LBrace, "{"));
-            for src in sources {
+            for (src_for, head) in sources {
                 out.push(PreTok::ident("for"));
-                out.push(PreTok::ident(&init_var));
-                out.push(PreTok::ident("in"));
-                out.extend(src);
+                out.extend(src_for);
                 out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                out.extend(head);
                 out.extend(body_toks.iter().cloned());
                 out.push(PreTok::synth(PreTokKind::RBrace, "}"));
             }
@@ -8484,16 +9192,16 @@ fn emit_prepared_driver_loops(
             out.push(PreTok::punct(";"));
             out.push(PreTok::synth(PreTokKind::RBrace, "}"));
         }
-        PreparedLoopKind::ZipRangeFor { idx_var, min_len_var, body_head } => {
-            out.extend_from_slice(label_toks);
+        PreparedLoopKind::ZipRangeFor { idx_var, min_len_var, body_head, outer_lbl } => {
+            emit_lbl(out, outer_lbl);
             out.extend(lex_pre_tokens(&format!("for {} in 0usize..{}", idx_var, min_len_var)).unwrap());
             out.push(PreTok::synth(PreTokKind::LBrace, "{"));
             out.extend(body_head);
             out.extend(body_toks);
             out.push(PreTok::synth(PreTokKind::RBrace, "}"));
         }
-        PreparedLoopKind::ZipCharWhile { cond, body_head } => {
-            out.extend_from_slice(label_toks);
+        PreparedLoopKind::ZipCharWhile { cond, body_head, outer_lbl } => {
+            emit_lbl(out, outer_lbl);
             out.push(PreTok::ident("while"));
             out.extend(cond);
             out.push(PreTok::synth(PreTokKind::LBrace, "{"));
@@ -8505,16 +9213,23 @@ fn emit_prepared_driver_loops(
 }
 
 /// Lower a parsed consumer iterator chain into a self-contained `{ ... }` block expression.
-fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>, uid: &mut usize) -> Vec<PreTok> {
+fn lower_iter_consumer_chain(
+    chain: &ParsedIterChain,
+    hint_ty: Option<&[PreTok]>,
+    uid: &mut usize,
+    col_kinds: &HashMap<String, &'static str>,
+) -> Vec<PreTok> {
     let mut pre: Vec<PreTok> = Vec::new();
     let mut loop_body: Vec<PreTok> = Vec::new();
-    let prep = prepare_driver(&chain.driver, None, uid, &mut pre);
+    let needs_lbl = chain_needs_nested_break_label(chain);
+    let prep = prepare_driver(&chain.driver, None, needs_lbl, uid, &mut pre);
     let break_lbl = prep.break_lbl.as_deref();
     let brk = match break_lbl {
         Some(l) => format!("break {};", l),
         None => "break;".to_string(),
     };
-    let (cur_val, was_mapped) = emit_iter_adapters(chain, prep.init_val, break_lbl, uid, &mut pre, &mut loop_body);
+    let (cur_val, was_mapped, open_nested) =
+        emit_iter_adapters(chain, prep.init_val, break_lbl, uid, &mut pre, &mut loop_body);
     let cur_is_ref = cur_val.is_ref();
 
     let mut post: Vec<PreTok> = Vec::new();
@@ -8758,7 +9473,10 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
         }
     }
 
-    let lowered_body = desugar_iter_block(&loop_body, uid);
+    for _ in 0..open_nested {
+        loop_body.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    }
+    let lowered_body = desugar_iter_block(&loop_body, uid, col_kinds);
     let mut out = Vec::new();
     out.push(PreTok::synth(PreTokKind::LBrace, "{"));
     out.extend(pre);
@@ -8770,7 +9488,12 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
 
 /// Rewrite any consumer iterator chains inside `expr`, hoisting them into `hoisted` temp `let` bindings
 /// (and recursively transforming any nested `{ ... }` blocks inside `expr`).
-fn desugar_iter_expr(expr: &[PreTok], hoisted: &mut Vec<PreTok>, uid: &mut usize) -> Vec<PreTok> {
+fn desugar_iter_expr(
+    expr: &[PreTok],
+    hoisted: &mut Vec<PreTok>,
+    uid: &mut usize,
+    col_kinds: &HashMap<String, &'static str>,
+) -> Vec<PreTok> {
     let mut out = Vec::with_capacity(expr.len());
     let n = expr.len();
     let mut i = 0usize;
@@ -8778,15 +9501,15 @@ fn desugar_iter_expr(expr: &[PreTok], hoisted: &mut Vec<PreTok>, uid: &mut usize
         if expr[i].kind == PreTokKind::LBrace {
             let end = skip_balanced_group(expr, i);
             out.push(expr[i].clone());
-            out.extend(desugar_iter_block(&expr[i + 1..end - 1], uid));
+            out.extend(desugar_iter_block(&expr[i + 1..end - 1], uid, col_kinds));
             out.push(expr[end - 1].clone());
             i = end;
             continue;
         }
-        if let Some(chain) = try_parse_iter_chain(expr, i, true) {
+        if let Some(chain) = try_parse_iter_chain(expr, i, true, col_kinds) {
             let tmp = format!("__it_t_{}", *uid);
             *uid += 1;
-            let lowered = lower_iter_consumer_chain(&chain, None, uid);
+            let lowered = lower_iter_consumer_chain(&chain, None, uid, col_kinds);
             hoisted.push(PreTok::ident("let"));
             hoisted.push(PreTok::ident(&tmp));
             hoisted.push(PreTok::punct("="));
@@ -8802,8 +9525,86 @@ fn desugar_iter_expr(expr: &[PreTok], hoisted: &mut Vec<PreTok>, uid: &mut usize
     out
 }
 
+fn detect_btree_col_kind(ty_or_expr: &[PreTok]) -> Option<&'static str> {
+    for t in ty_or_expr {
+        if t.is_ident("BTreeMap") {
+            return Some("BTreeMap");
+        }
+        if t.is_ident("BTreeSet") {
+            return Some("BTreeSet");
+        }
+    }
+    None
+}
+
+/// Try to lower a statement `<recv>.retain(|pat| pred)` into zero-allocation in-place compaction.
+fn try_desugar_vec_retain(stmt: &[PreTok], uid: &mut usize) -> Option<Vec<PreTok>> {
+    let n = stmt.len();
+    if n < 6 || stmt[n - 1].kind != PreTokKind::RParen {
+        return None;
+    }
+    // Locate matching `(` for trailing `)`
+    let mut d = 0usize;
+    let mut lp = None;
+    for idx in (0..n).rev() {
+        if matches!(stmt[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d += 1;
+        } else if Delim::from_open(stmt[idx].kind).is_some() {
+            d = d.saturating_sub(1);
+            if d == 0 {
+                lp = Some(idx);
+                break;
+            }
+        }
+    }
+    let lp = lp?;
+    if lp < 2 || !stmt[lp - 2].is_punct(".") || !stmt[lp - 1].is_ident("retain") {
+        return None;
+    }
+    let recv = &stmt[..lp - 2];
+    if !is_simple_lvalue_toks(recv) {
+        return None;
+    }
+    let arg_slice = &stmt[lp + 1..n - 1];
+    let parts = split_iter_call_args(arg_slice);
+    if parts.len() != 1 {
+        return None;
+    }
+    let cl = parse_iter_closure(&parts[0])?;
+    if cl.params.len() != 1 {
+        return None;
+    }
+    let id = *uid;
+    *uid += 1;
+    let wv = format!("__ret_w_{}", id);
+    let lv = format!("__ret_len_{}", id);
+    let rv = format!("__ret_r_{}", id);
+    let vv = format!("__ret_v_{}", id);
+    let rf = format!("__ret_ref_{}", id);
+    let kv = format!("__ret_keep_{}", id);
+    let mut out = Vec::new();
+    out.extend(lex_pre_tokens(&format!("{{ let mut {}: usize = 0usize; let {}: usize = ", wv, lv)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!(".len(); for {} in 0usize..{} {{ let {} = ", rv, lv, vv)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!("[{}]; let {}: bool = {{ let {} = &{};", rv, kv, rf, vv)).unwrap());
+    emit_iter_val_bind(&cl.params[0], &IterVal::Var(rf, true), false, &mut out);
+    emit_closure_eval_block(&cl.body, &mut out);
+    out.extend(lex_pre_tokens(&format!("}}; if {} {{ if {} != {} {{ ", kv, wv, rv)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!("[{}] = {}; }} {} += 1usize; }} }} ", wv, vv, wv)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!(".truncate({}); }}", wv)).unwrap());
+    Some(out)
+}
+
 /// Desugar iterator chains inside a statement block `{ ... }`.
-fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
+fn desugar_iter_block(
+    body: &[PreTok],
+    uid: &mut usize,
+    parent_col_kinds: &HashMap<String, &'static str>,
+) -> Vec<PreTok> {
+    let mut col_kinds = parent_col_kinds.clone();
     let mut out = Vec::with_capacity(body.len());
     let n = body.len();
     let mut i = 0usize;
@@ -8852,8 +9653,8 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                 let rb_end = skip_balanced_group(body, lb);
                 let pat = &body[i + 1..in_pos];
                 let iter_expr = &body[in_pos + 1..lb];
-                let inner_body = desugar_iter_block(&body[lb + 1..rb_end - 1], uid);
-                if let Some(chain) = try_parse_iter_chain(iter_expr, 0, false) {
+                let inner_body = desugar_iter_block(&body[lb + 1..rb_end - 1], uid, &col_kinds);
+                if let Some(chain) = try_parse_iter_chain(iter_expr, 0, false, &col_kinds) {
                     if chain.end == iter_expr.len() {
                         let user_lbl = if label_toks.len() == 2 && label_toks[0].kind == PreTokKind::Lifetime {
                             Some(label_toks[0].text.as_str())
@@ -8862,17 +9663,22 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                         };
                         let mut pre = Vec::new();
                         let mut ad_body = Vec::new();
-                        let prep = prepare_driver(&chain.driver, user_lbl, uid, &mut pre);
+                        let needs_lbl = chain_needs_nested_break_label(&chain);
+                        let prep = prepare_driver(&chain.driver, user_lbl, needs_lbl, uid, &mut pre);
                         let break_lbl = prep.break_lbl.as_deref();
-                        let (cur_val, _) =
+                        let (cur_val, _, open_nested) =
                             emit_iter_adapters(&chain, prep.init_val, break_lbl, uid, &mut pre, &mut ad_body);
-                        let mut full_body = desugar_iter_block(&ad_body, uid);
+                        let mut full_body = ad_body;
                         emit_iter_val_bind(pat, &cur_val, false, &mut full_body);
                         if let Some(lbl) = break_lbl {
                             full_body.extend(rewrite_unlabeled_breaks(&inner_body, lbl));
                         } else {
                             full_body.extend(inner_body);
                         }
+                        for _ in 0..open_nested {
+                            full_body.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                        }
+                        let full_body = desugar_iter_block(&full_body, uid, &col_kinds);
                         out.push(PreTok::synth(PreTokKind::LBrace, "{"));
                         out.extend(pre);
                         emit_prepared_driver_loops(prep.loop_kind, label_toks, full_body, &mut out);
@@ -8909,7 +9715,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                 let rb_end = skip_balanced_group(body, lb);
                 out.extend_from_slice(label_toks);
                 out.extend_from_slice(&body[i..=lb]);
-                out.extend(desugar_iter_block(&body[lb + 1..rb_end - 1], uid));
+                out.extend(desugar_iter_block(&body[lb + 1..rb_end - 1], uid, &col_kinds));
                 out.push(body[rb_end - 1].clone());
                 i = rb_end;
                 continue;
@@ -8924,7 +9730,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
         if body[i].kind == PreTokKind::LBrace {
             let end = skip_balanced_group(body, i);
             out.push(body[i].clone());
-            out.extend(desugar_iter_block(&body[i + 1..end - 1], uid));
+            out.extend(desugar_iter_block(&body[i + 1..end - 1], uid, &col_kinds));
             out.push(body[end - 1].clone());
             i = end;
             continue;
@@ -8948,12 +9754,12 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
             if lb < n && body[lb].kind == PreTokKind::LBrace {
                 let rb_end = skip_balanced_group(body, lb);
                 let mut hoisted = Vec::new();
-                let cond = desugar_iter_expr(&body[i + 1..lb], &mut hoisted, uid);
+                let cond = desugar_iter_expr(&body[i + 1..lb], &mut hoisted, uid, &col_kinds);
                 out.extend(hoisted);
                 out.push(body[i].clone());
                 out.extend(cond);
                 out.push(body[lb].clone());
-                out.extend(desugar_iter_block(&body[lb + 1..rb_end - 1], uid));
+                out.extend(desugar_iter_block(&body[lb + 1..rb_end - 1], uid, &col_kinds));
                 out.push(body[rb_end - 1].clone());
                 i = rb_end;
                 while i < n && body[i].is_ident("else") {
@@ -8961,7 +9767,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                         let eb_end = skip_balanced_group(body, i + 1);
                         out.push(body[i].clone());
                         out.push(body[i + 1].clone());
-                        out.extend(desugar_iter_block(&body[i + 2..eb_end - 1], uid));
+                        out.extend(desugar_iter_block(&body[i + 2..eb_end - 1], uid, &col_kinds));
                         out.push(body[eb_end - 1].clone());
                         i = eb_end;
                         break;
@@ -9003,7 +9809,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                         }
                         out.push(body[i].clone());
                         out.push(PreTok::synth(PreTokKind::LBrace, "{"));
-                        out.extend(desugar_iter_block(&body[i + 1..end_chain], uid));
+                        out.extend(desugar_iter_block(&body[i + 1..end_chain], uid, &col_kinds));
                         out.push(PreTok::synth(PreTokKind::RBrace, "}"));
                         i = end_chain;
                         break;
@@ -9033,7 +9839,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
             if lb < n && body[lb].kind == PreTokKind::LBrace {
                 let rb_end = skip_balanced_group(body, lb);
                 let mut hoisted = Vec::new();
-                let scrut = desugar_iter_expr(&body[i + 1..lb], &mut hoisted, uid);
+                let scrut = desugar_iter_expr(&body[i + 1..lb], &mut hoisted, uid, &col_kinds);
                 out.extend(hoisted);
                 out.push(body[i].clone());
                 out.extend(scrut);
@@ -9044,7 +9850,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                     if body[m].kind == PreTokKind::LBrace {
                         let aend = skip_balanced_group(body, m);
                         out.push(body[m].clone());
-                        out.extend(desugar_iter_block(&body[m + 1..aend - 1], uid));
+                        out.extend(desugar_iter_block(&body[m + 1..aend - 1], uid, &col_kinds));
                         out.push(body[aend - 1].clone());
                         m = aend;
                     } else {
@@ -9109,10 +9915,20 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
             if let Some(ep) = eq_pos {
                 let rhs = &stmt[ep + 1..];
                 let hint_ty = colon_pos.and_then(|cp| (cp + 1 < ep).then_some(&stmt[cp + 1..ep]));
-                if let Some(chain) = try_parse_iter_chain(rhs, 0, true) {
+                // Track `let [mut] name [: BTreeMap/BTreeSet] = ...` for sorted `.iter()` dispatch!
+                let name_idx = if stmt.len() > 2 && stmt[1].is_ident("mut") { 2 } else { 1 };
+                if name_idx < ep && stmt[name_idx].kind == PreTokKind::Ident {
+                    let bkind = hint_ty.and_then(detect_btree_col_kind).or_else(|| detect_btree_col_kind(rhs));
+                    if let Some(ck) = bkind {
+                        col_kinds.insert(stmt[name_idx].text.clone(), ck);
+                    } else {
+                        col_kinds.remove(&stmt[name_idx].text);
+                    }
+                }
+                if let Some(chain) = try_parse_iter_chain(rhs, 0, true, &col_kinds) {
                     if chain.end == rhs.len() {
                         out.extend_from_slice(&stmt[..=ep]);
-                        out.extend(lower_iter_consumer_chain(&chain, hint_ty, uid));
+                        out.extend(lower_iter_consumer_chain(&chain, hint_ty, uid, &col_kinds));
                         if has_semi {
                             out.push(body[st_end].clone());
                         }
@@ -9121,7 +9937,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                     }
                 }
                 let mut hoisted = Vec::new();
-                let new_rhs = desugar_iter_expr(rhs, &mut hoisted, uid);
+                let new_rhs = desugar_iter_expr(rhs, &mut hoisted, uid, &col_kinds);
                 if !hoisted.is_empty() {
                     out.extend_from_slice(&stmt[..=ep]);
                     out.push(PreTok::synth(PreTokKind::LBrace, "{"));
@@ -9140,10 +9956,20 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
             }
         }
 
+        // Special case: `v.retain(|&x| pred);` zero-allocation in-place compaction
+        if let Some(ret_blk) = try_desugar_vec_retain(stmt, uid) {
+            out.extend(ret_blk);
+            if has_semi {
+                out.push(body[st_end].clone());
+            }
+            i = if has_semi { st_end + 1 } else { st_end };
+            continue;
+        }
+
         // Special case: standalone consumer expression statement (`arr.iter().for_each(...);` or tail expression)
-        if let Some(chain) = try_parse_iter_chain(stmt, 0, true) {
+        if let Some(chain) = try_parse_iter_chain(stmt, 0, true, &col_kinds) {
             if chain.end == stmt.len() {
-                out.extend(lower_iter_consumer_chain(&chain, None, uid));
+                out.extend(lower_iter_consumer_chain(&chain, None, uid, &col_kinds));
                 if has_semi {
                     out.push(body[st_end].clone());
                 }
@@ -9153,7 +9979,7 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
         }
 
         let mut hoisted = Vec::new();
-        let new_stmt = desugar_iter_expr(stmt, &mut hoisted, uid);
+        let new_stmt = desugar_iter_expr(stmt, &mut hoisted, uid, &col_kinds);
         out.extend(hoisted);
         out.extend(new_stmt);
         if has_semi {
@@ -9164,9 +9990,32 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
     out
 }
 
+fn collect_fn_param_btree_kinds(sig: &[PreTok]) -> HashMap<String, &'static str> {
+    let mut map = HashMap::new();
+    let Some(lp) = sig.iter().position(|t| t.kind == PreTokKind::LParen) else {
+        return map;
+    };
+    let rp_end = skip_balanced_group(sig, lp);
+    if rp_end <= lp + 2 {
+        return map;
+    }
+    for param in split_top_level_commas(&sig[lp + 1..rp_end - 1]) {
+        if let Some(col) = param.iter().position(|t| t.is_punct(":")) {
+            let name_idx = if !param.is_empty() && param[0].is_ident("mut") { 1 } else { 0 };
+            if name_idx < col && param[name_idx].kind == PreTokKind::Ident {
+                if let Some(ck) = detect_btree_col_kind(&param[col + 1..]) {
+                    map.insert(param[name_idx].text.clone(), ck);
+                }
+            }
+        }
+    }
+    map
+}
+
 /// Desugar functional Rust iterator pipelines (`.iter().filter(...).map(...).sum()`, `.count()`,
 /// `.any()`, `.all()`, `.position()`, `.find()`, `.fold()`, `.for_each()`, `.collect()`, `.min()`,
-/// `.max()`, `.nth()`, `.last()`, `.skip()`, `.take()`, `.step_by()`, `.copied()`, `.filter_map()`)
+/// `.max()`, `.nth()`, `.last()`, `.skip()`, `.take()`, `.step_by()`, `.copied()`, `.filter_map()`,
+/// `.flat_map()`, `.flatten()`, `.zip()`, `.chain()`, `BTreeMap`/`BTreeSet` sorted iteration, & `Vec::retain()`)
 /// into zero-overhead native `for` loops compiled through GPU borrowck, GPU frontend, MIR opt, and ARM64.
 fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
     let has_any = tokens.iter().any(|t| {
@@ -9184,6 +10033,8 @@ fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "collect"
                     | "filter"
                     | "filter_map"
+                    | "flat_map"
+                    | "flatten"
                     | "map"
                     | "skip"
                     | "take"
@@ -9195,6 +10046,11 @@ fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "max"
                     | "zip"
                     | "chain"
+                    | "keys"
+                    | "values"
+                    | "retain"
+                    | "BTreeMap"
+                    | "BTreeSet"
             )
     });
     if !has_any {
@@ -9222,8 +10078,9 @@ fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
             }
             if p < n && tokens[p].kind == PreTokKind::LBrace {
                 let end = skip_balanced_group(tokens, p);
+                let col_kinds = collect_fn_param_btree_kinds(&tokens[i..p]);
                 out.extend_from_slice(&tokens[i..=p]);
-                out.extend(desugar_iter_block(&tokens[p + 1..end - 1], &mut uid));
+                out.extend(desugar_iter_block(&tokens[p + 1..end - 1], &mut uid, &col_kinds));
                 out.push(tokens[end - 1].clone());
                 i = end;
                 continue;
@@ -9734,8 +10591,7 @@ fn infer_expr_ty(
     }
     if expr[0].is_punct("*") {
         let inner = infer_expr_ty(&expr[1..], vars, fn_sigs)?;
-        let (is_r, _, rest) = strip_ref_ty(&inner);
-        return if is_r { Some(rest.to_vec()) } else { Some(inner) };
+        return Some(peel_ref_layers_ty(&inner, 1));
     }
 
     // Array literal `[e0, ...]` or `[val; N]`
@@ -9900,7 +10756,8 @@ fn infer_expr_ty(
                     }
                     let ty = match id {
                         "String" => Some(vec![PreTok::ident("String")]),
-                        "Option" | "Result" | "Vec" | "Box" | "HashMap" | "HashSet" | "VecDeque" | "BinaryHeap" => {
+                        "Option" | "Result" | "Vec" | "Box" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"
+                        | "VecDeque" | "BinaryHeap" => {
                             let mut t = vec![PreTok::ident(id)];
                             if let Some(targs) = tf {
                                 t.push(PreTok::punct("<"));
@@ -10115,9 +10972,26 @@ fn infer_expr_ty(
                         out.push(PreTok::punct(">"));
                         Some(out)
                     }),
+                    "pop_first" | "pop_last" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "BTreeSet")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "first" | "last" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "BTreeSet")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<"), PreTok::punct("&")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
                     "get" => cur_ty.and_then(|t| {
                         let (_, _, inner) = strip_ref_ty(&t);
-                        if let Some(args) = extract_generic_args(inner, "HashMap")
+                        if let Some(args) =
+                            extract_generic_args(inner, "HashMap").or_else(|| extract_generic_args(inner, "BTreeMap"))
                             && args.len() == 2
                         {
                             let mut out = vec![PreTok::ident("Option"), PreTok::punct("<"), PreTok::punct("&")];
@@ -10128,6 +11002,24 @@ fn infer_expr_ty(
                             None
                         }
                     }),
+                    "remove" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        if let Some(args) =
+                            extract_generic_args(inner, "HashMap").or_else(|| extract_generic_args(inner, "BTreeMap"))
+                            && args.len() == 2
+                        {
+                            let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                            out.extend(args[1].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else {
+                            Some(vec![PreTok::ident("bool")])
+                        }
+                    }),
+                    "to_lowercase" | "to_uppercase" | "to_ascii_lowercase" | "to_ascii_uppercase" => {
+                        Some(vec![PreTok::ident("String")])
+                    }
+                    "split_once" | "rsplit_once" => lex_pre_tokens("Option<(&str, &str)>").ok(),
                     "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "mul_add" | "min" | "max" | "clamp" => {
                         cur_ty
                     }
@@ -10667,15 +11559,68 @@ fn try_parse_comb_chain(
     Some(ParsedCombChain { end: cur, base, base_kind, steps })
 }
 
-fn closure_param_ident(pat: &[PreTok]) -> Option<String> {
-    let mut p = 0usize;
-    while p < pat.len() && (pat[p].is_punct("&") || pat[p].is_punct("&&") || pat[p].is_ident("mut")) {
-        p += 1;
+fn peel_ref_layers_ty(ty: &[PreTok], mut refs: usize) -> Vec<PreTok> {
+    let mut cur = ty.to_vec();
+    while refs > 0 && !cur.is_empty() {
+        if cur[0].is_punct("&&") {
+            if refs >= 2 {
+                cur.remove(0);
+                if cur.first().is_some_and(|t| t.is_ident("mut")) {
+                    cur.remove(0);
+                }
+                refs -= 2;
+            } else {
+                cur[0] = PreTok::punct("&");
+                refs -= 1;
+            }
+        } else if cur[0].is_punct("&") {
+            if cur.len() == 2 && cur[1].is_ident("str") {
+                break;
+            }
+            cur.remove(0);
+            if cur.first().is_some_and(|t| t.is_ident("mut")) {
+                cur.remove(0);
+            }
+            refs -= 1;
+        } else {
+            break;
+        }
     }
-    if p + 1 == pat.len() && pat[p].kind == PreTokKind::Ident && !pat[p].is_ident("_") {
-        Some(pat[p].text.clone())
-    } else {
-        None
+    cur
+}
+
+fn bind_closure_param_ty(pat: &[PreTok], arg_ty: &[PreTok], vars: &mut HashMap<String, Vec<PreTok>>) {
+    let mut p = 0usize;
+    let mut refs = 0usize;
+    while p < pat.len() {
+        if pat[p].is_punct("&&") {
+            refs += 2;
+            p += 1;
+        } else if pat[p].is_punct("&") {
+            refs += 1;
+            p += 1;
+        } else if pat[p].is_ident("mut") {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    let peeled_ty = peel_ref_layers_ty(arg_ty, refs);
+    let rem = &pat[p..];
+    if rem.len() == 1 && rem[0].kind == PreTokKind::Ident && !rem[0].is_ident("_") {
+        vars.insert(rem[0].text.clone(), peeled_ty);
+    } else if rem.len() >= 2
+        && rem[0].kind == PreTokKind::LParen
+        && skip_balanced_group(rem, 0) == rem.len()
+        && peeled_ty.len() >= 2
+        && peeled_ty[0].kind == PreTokKind::LParen
+        && skip_balanced_group(&peeled_ty, 0) == peeled_ty.len()
+    {
+        let pat_elems = split_iter_call_args(&rem[1..rem.len() - 1]);
+        let ty_elems = split_iter_call_args(&peeled_ty[1..peeled_ty.len() - 1]);
+        for (pe, te) in pat_elems.iter().zip(ty_elems.iter()) {
+            bind_closure_param_ty(pe, te, vars);
+        }
     }
 }
 
@@ -10711,9 +11656,7 @@ fn lower_comb_chain(
             CombStep::Map(cl) => match cur_kind.clone() {
                 CombEnumKind::Opt(in_t) => {
                     let mut cl_vars = vars.clone();
-                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
-                        cl_vars.insert(pn, in_t.clone());
-                    }
+                    bind_closure_param_ty(&cl.params[0], &in_t, &mut cl_vars);
                     let u_ty = step_hint
                         .and_then(|h| extract_generic_args(h, "Option").map(|mut a| a.remove(0)))
                         .or_else(|| infer_expr_ty(&cl.body, &cl_vars, fn_sigs))
@@ -10741,9 +11684,7 @@ fn lower_comb_chain(
                 }
                 CombEnumKind::Res(in_t, in_e) => {
                     let mut cl_vars = vars.clone();
-                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
-                        cl_vars.insert(pn, in_t.clone());
-                    }
+                    bind_closure_param_ty(&cl.params[0], &in_t, &mut cl_vars);
                     let u_ty = step_hint
                         .and_then(|h| extract_generic_args(h, "Result").map(|mut a| a.remove(0)))
                         .or_else(|| infer_expr_ty(&cl.body, &cl_vars, fn_sigs))
@@ -10783,9 +11724,7 @@ fn lower_comb_chain(
                     CombEnumKind::Opt(t) => (t, vec![PreTok::ident("i64")]),
                 };
                 let mut cl_vars = vars.clone();
-                if let Some(pn) = closure_param_ident(&cl.params[0]) {
-                    cl_vars.insert(pn, in_e.clone());
-                }
+                bind_closure_param_ty(&cl.params[0], &in_e, &mut cl_vars);
                 let f_ty = step_hint
                     .and_then(|h| {
                         extract_generic_args(h, "Result").and_then(|mut a| (a.len() == 2).then(|| a.remove(1)))
@@ -10822,9 +11761,7 @@ fn lower_comb_chain(
             CombStep::AndThen(cl) => match cur_kind.clone() {
                 CombEnumKind::Opt(in_t) => {
                     let mut cl_vars = vars.clone();
-                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
-                        cl_vars.insert(pn, in_t.clone());
-                    }
+                    bind_closure_param_ty(&cl.params[0], &in_t, &mut cl_vars);
                     let u_ty = step_hint
                         .and_then(|h| extract_generic_args(h, "Option").map(|mut a| a.remove(0)))
                         .or_else(|| {
@@ -10852,9 +11789,7 @@ fn lower_comb_chain(
                 }
                 CombEnumKind::Res(in_t, in_e) => {
                     let mut cl_vars = vars.clone();
-                    if let Some(pn) = closure_param_ident(&cl.params[0]) {
-                        cl_vars.insert(pn, in_t.clone());
-                    }
+                    bind_closure_param_ty(&cl.params[0], &in_t, &mut cl_vars);
                     let u_ty = step_hint
                         .and_then(|h| extract_generic_args(h, "Result").map(|mut a| a.remove(0)))
                         .or_else(|| {
@@ -11532,12 +12467,112 @@ fn desugar_option_result_combinators(tokens: &[PreTok], fn_sigs: &HashMap<String
     out
 }
 
+/// Rewrite `let (a, b) [: T] = match|if|loop|{...};` and `let Struct { ... } = match|if|loop|{...};`
+/// into `let __eris_dt_N [: T] = <ctrl-expr>; let <pat> = __eris_dt_N;` so `frontend.metal`
+/// lowers the control-flow expression via its standard `let tmp = <ctrl>` path first!
+fn desugar_destructured_let_ctrl(tokens: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let n = tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        if tokens[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(tokens, i);
+            out.push(tokens[i].clone());
+            out.extend(desugar_destructured_let_ctrl(&tokens[i + 1..end - 1], uid));
+            out.push(tokens[end - 1].clone());
+            i = end;
+            continue;
+        }
+        let prev_is_ctrl = i > 0 && (tokens[i - 1].is_ident("if") || tokens[i - 1].is_ident("while"));
+        if !prev_is_ctrl
+            && tokens[i].is_ident("let")
+            && i + 3 < n
+            && (tokens[i + 1].kind == PreTokKind::LParen
+                || (tokens[i + 1].kind == PreTokKind::Ident
+                    && (tokens[i + 2].kind == PreTokKind::LBrace || tokens[i + 2].kind == PreTokKind::LParen)))
+        {
+            // Find statement end (depth-0 `;`)
+            let mut st_end = i;
+            let mut d = 0usize;
+            while st_end < n {
+                if Delim::from_open(tokens[st_end].kind).is_some() {
+                    d += 1;
+                } else if matches!(tokens[st_end].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace)
+                {
+                    d = d.saturating_sub(1);
+                } else if d == 0 && tokens[st_end].is_punct(";") {
+                    break;
+                }
+                st_end += 1;
+            }
+            if st_end < n && tokens[st_end].is_punct(";") {
+                let stmt = &tokens[i..st_end];
+                let mut colon_pos = None;
+                let mut eq_pos = None;
+                let mut sd = 0usize;
+                for (idx, t) in stmt.iter().enumerate().skip(1) {
+                    if Delim::from_open(t.kind).is_some() {
+                        sd += 1;
+                    } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                        sd = sd.saturating_sub(1);
+                    } else if sd == 0 {
+                        if t.is_punct(":") && colon_pos.is_none() {
+                            colon_pos = Some(idx);
+                        } else if t.is_punct("=") {
+                            eq_pos = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(ep) = eq_pos
+                    && ep + 1 < stmt.len()
+                {
+                    let rhs = &stmt[ep + 1..];
+                    let is_ctrl_rhs = rhs[0].is_ident("match")
+                        || rhs[0].is_ident("if")
+                        || rhs[0].is_ident("loop")
+                        || rhs[0].kind == PreTokKind::LBrace
+                        || (rhs.len() >= 3 && rhs[0].is_punct("'") && rhs[2].is_punct(":"));
+                    if is_ctrl_rhs {
+                        let tmp = format!("__eris_dt_{}", *uid);
+                        *uid += 1;
+                        let pat_end = colon_pos.unwrap_or(ep);
+                        let pat = &stmt[1..pat_end];
+                        let ty_annot = colon_pos.map(|cp| &stmt[cp..ep]);
+                        let new_rhs = desugar_destructured_let_ctrl(rhs, uid);
+                        out.push(PreTok::ident("let"));
+                        out.push(PreTok::ident(&tmp));
+                        if let Some(ta) = ty_annot {
+                            out.extend_from_slice(ta);
+                        }
+                        out.push(PreTok::punct("="));
+                        out.extend(new_rhs);
+                        out.push(PreTok::punct(";"));
+                        out.push(PreTok::ident("let"));
+                        out.extend_from_slice(pat);
+                        out.push(PreTok::punct("="));
+                        out.push(PreTok::ident(&tmp));
+                        out.push(PreTok::punct(";"));
+                        i = st_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 fn desugar_combinators_and_infer_generics(tokens: &[PreTok]) -> Vec<PreTok> {
     let fn_sigs = collect_top_level_fn_sigs(tokens);
     let tokens = infer_generic_fn_calls(tokens, &fn_sigs);
     let tokens = desugar_option_result_combinators(&tokens, &fn_sigs);
     // Second quick pass catches generic calls placed inside desugared combinator closure bodies!
-    infer_generic_fn_calls(&tokens, &fn_sigs)
+    let tokens = infer_generic_fn_calls(&tokens, &fn_sigs);
+    let mut dt_uid = 0usize;
+    desugar_destructured_let_ctrl(&tokens, &mut dt_uid)
 }
 
 pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), String> {
@@ -12400,6 +13435,36 @@ mod tests {
         assert!(out.contains("__it_zi_"), "expected zip index loop:\n{}", out);
         assert!(out.contains("'__it_ch_"), "expected labeled chain loop:\n{}", out);
         assert!(out.contains("__it_zcp_"), "expected UTF-8 chars zip decoder:\n{}", out);
+        assert_lexes_cleanly(&out);
+    }
+
+    #[test]
+    fn test_m25_btree_flatmap_retain_str_desugar() {
+        let src = r#"
+            use std::collections::{BTreeMap, BTreeSet};
+            fn demo(s: &str) -> i64 {
+                let mut m: BTreeMap<i64, i64> = BTreeMap::new();
+                m.insert(2, 20);
+                m.insert(1, 10);
+                let mut set: BTreeSet<i64> = BTreeSet::new();
+                set.insert(3);
+                let mut v: Vec<i64> = vec![1, 2, 3, 4];
+                v.retain(|&x| x % 2 == 0);
+                let fm: i64 = (1i64..=3).flat_map(|n| 1i64..=n).sum::<i64>();
+                let lo = s.to_lowercase();
+                let sp = s.split_once('=').is_some();
+                let ks: i64 = m.keys().copied().sum::<i64>() + set.iter().copied().sum::<i64>();
+                if sp { fm + ks + (lo.len() as i64) + (v.len() as i64) } else { 0 }
+            }
+        "#;
+        let out = preprocess_source(src).expect("preprocess M25");
+        assert!(out.contains("pub struct BTreeMap<"), "expected BTreeMap prelude:\n{}", out);
+        assert!(out.contains("pub struct BTreeSet<"), "expected BTreeSet prelude:\n{}", out);
+        assert!(out.contains("__eris_str_to_lowercase"), "expected str case prelude:\n{}", out);
+        assert!(out.contains("__eris_str_split_once"), "expected split_once prelude:\n{}", out);
+        assert!(out.contains("__ret_w_"), "expected Vec::retain compaction:\n{}", out);
+        assert!(out.contains("__eris_key_opt_at"), "expected BTreeMap::keys() lowering:\n{}", out);
+        assert!(out.contains("__eris_ref_at"), "expected BTreeSet::iter() lowering:\n{}", out);
         assert_lexes_cleanly(&out);
     }
 }

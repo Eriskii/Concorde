@@ -104,6 +104,8 @@ const BCK_HASH_BOX: u32 = 0xd5cb_7ed2;
 const BCK_HASH_STRING: u32 = 0x604f_4858;
 const BCK_HASH_HASHMAP: u32 = 0x10ed_206d;
 const BCK_HASH_HASHSET: u32 = 0xfb4f_da57;
+const BCK_HASH_BTREEMAP: u32 = 0x558a_dd41;
+const BCK_HASH_BTREESET: u32 = 0x9f37_5cf3;
 const BCK_HASH_COPY: u32 = 0x658f_3664;
 const BCK_HASH_DERIVE: u32 = 0x66b5_c436;
 const BCK_HASH_SELF: u32 = 0x645b_a277;
@@ -143,6 +145,9 @@ const BCK_HASH_CHUNKS_MUT: u32 = 0x3dc6_ed7a;
 const BCK_HASH_PUSH_BACK: u32 = 0xd87b_08d5;
 const BCK_HASH_PUSH_FRONT: u32 = 0x869b_9bc1;
 const BCK_HASH_POP_FRONT: u32 = 0xcd40_a8e0;
+const BCK_HASH_POP_FIRST: u32 = 0xec1f_e6d9;
+const BCK_HASH_POP_LAST: u32 = 0xe97a_8ee1;
+const BCK_HASH_RETAIN: u32 = 0x88bc_c57c;
 const BCK_HASH_POP_BACK: u32 = 0xff8b_d52a;
 const BCK_HASH_FRONT_MUT: u32 = 0x5ebd_4079;
 const BCK_HASH_BACK_MUT: u32 = 0x356b_5cdf;
@@ -882,7 +887,16 @@ fn cpu_is_primitive_copy_hash(h: u32) -> bool {
 
 #[inline]
 fn cpu_is_builtin_noncopy_hash(h: u32) -> bool {
-    matches!(h, BCK_HASH_VEC | BCK_HASH_BOX | BCK_HASH_STRING | BCK_HASH_HASHMAP | BCK_HASH_HASHSET)
+    matches!(
+        h,
+        BCK_HASH_VEC
+            | BCK_HASH_BOX
+            | BCK_HASH_STRING
+            | BCK_HASH_HASHMAP
+            | BCK_HASH_HASHSET
+            | BCK_HASH_BTREEMAP
+            | BCK_HASH_BTREESET
+    )
 }
 
 #[inline]
@@ -910,6 +924,9 @@ fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_POP_BACK
             | BCK_HASH_FRONT_MUT
             | BCK_HASH_BACK_MUT
+            | BCK_HASH_POP_FIRST
+            | BCK_HASH_POP_LAST
+            | BCK_HASH_RETAIN
     )
 }
 
@@ -4602,6 +4619,11 @@ mod tests {
             (b"__eris_fmt_push", BCK_HASH_ERIS_FMT_PUSH),
             (b"HashMap", BCK_HASH_HASHMAP),
             (b"HashSet", BCK_HASH_HASHSET),
+            (b"BTreeMap", BCK_HASH_BTREEMAP),
+            (b"BTreeSet", BCK_HASH_BTREESET),
+            (b"pop_first", BCK_HASH_POP_FIRST),
+            (b"pop_last", BCK_HASH_POP_LAST),
+            (b"retain", BCK_HASH_RETAIN),
             (b"println", BCK_HASH_PRINTLN),
             (b"eprintln", BCK_HASH_EPRINTLN),
             (b"print", BCK_HASH_PRINT),

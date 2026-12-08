@@ -1,0 +1,210 @@
+//! Convenience builder a frontend (or a test) uses to emit ops of one function. Slots are bump-allocated with
+//! natural alignment, keeping narrow slots below the unscaled-offset limits (see `IR.md`, "Frame").
+
+use crate::ir::*;
+use crate::opcodes::*;
+
+pub struct FuncBuilder<'m> {
+    pub m: &'m mut ModuleBuf,
+    pub id: FuncId,
+    frame: u32,
+    prologue: usize,
+}
+
+fn tysize(ty: u8) -> u32 {
+    1 << TY_LOG2[ty as usize]
+}
+
+impl<'m> FuncBuilder<'m> {
+    /// Start function `id`; `out_args` bytes at the bottom of the frame are reserved for stack-passed call args.
+    pub fn new(m: &'m mut ModuleBuf, id: FuncId, out_args: u32) -> Self {
+        let prologue = m.n_ops;
+        m.func_first_op.as_mut_slice()[id.0 as usize] = prologue as u32;
+        m.push(Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 });
+        FuncBuilder { m, id, frame: (out_args + 15) & !15, prologue }
+    }
+
+    /// Allocate a slot for a value of type `ty`.
+    pub fn slot(&mut self, ty: u8) -> Slot {
+        self.slot_bytes(tysize(ty), tysize(ty))
+    }
+
+    /// Allocate `size` bytes with `align` (a stack object, or a pair like `(value, overflow flag)`).
+    pub fn slot_bytes(&mut self, size: u32, align: u32) -> Slot {
+        let off = (self.frame + align - 1) & !(align - 1);
+        self.frame = off + size;
+        // Unsigned scaled immediates limit direct slot access: bytes < 4 KiB, halves < 8 KiB, words < 16 KiB, else 32 KiB.
+        let reach = match size {
+            1 => 4096,
+            2 => 8192,
+            4 => 16384,
+            _ => 32768,
+        };
+        assert!(size > 16 || off + size <= reach, "frame slot out of direct reach ({off}+{size} > {reach}); see IR.md");
+        off
+    }
+
+    /// Slot for an overflow-checked result pair `(value: ty, flag: u8)`; the flag lives at `slot + size(ty)`.
+    pub fn pair_slot(&mut self, ty: u8) -> Slot {
+        self.slot_bytes(tysize(ty) + 1, tysize(ty))
+    }
+
+    pub fn op(&mut self, code: u8, ty: u8, flags: u16, d: u32, a: u32, b: u32) {
+        self.m.push(Op { code, ty, flags, d, a, b });
+    }
+
+    pub fn new_block(&mut self) -> Block {
+        self.m.new_block()
+    }
+
+    pub fn place(&mut self, b: Block) {
+        self.m.place_block(b);
+    }
+
+    /// Start a fresh block right here.
+    pub fn block(&mut self) -> Block {
+        let b = self.m.new_block();
+        self.m.place_block(b);
+        b
+    }
+
+    pub fn konst(&mut self, ty: u8, d: Slot, v: u64) {
+        self.op(OP_CONST, ty, 0, d, v as u32, (v >> 32) as u32);
+    }
+
+    pub fn konst_new(&mut self, ty: u8, v: u64) -> Slot {
+        let d = self.slot(ty);
+        self.konst(ty, d, v);
+        d
+    }
+
+    pub fn copy(&mut self, ty: u8, d: Slot, a: Slot) {
+        self.op(OP_COPY, ty, 0, d, a, 0);
+    }
+
+    /// `d = a <code> b` for the plain three-slot ops (arithmetic, compares, float ops).
+    pub fn bin(&mut self, code: u8, ty: u8, d: Slot, a: Slot, b: Slot) {
+        self.op(code, ty, 0, d, a, b);
+    }
+
+    pub fn bin_new(&mut self, code: u8, ty: u8, a: Slot, b: Slot) -> Slot {
+        let d = self.slot(ty);
+        self.bin(code, ty, d, a, b);
+        d
+    }
+
+    /// Compare producing a bool (i8) in a new slot.
+    pub fn cmp_new(&mut self, code: u8, ty: u8, a: Slot, b: Slot) -> Slot {
+        let d = self.slot(TY_I8);
+        self.op(code, ty, 0, d, a, b);
+        d
+    }
+
+    pub fn imm(&mut self, code: u8, ty: u8, d: Slot, a: Slot, imm: u32) {
+        self.op(code, ty, 0, d, a, imm);
+    }
+
+    pub fn load(&mut self, ty: u8, d: Slot, ptr: Slot, off: u32) {
+        self.op(OP_LOAD, ty, 0, d, ptr, off);
+    }
+
+    pub fn store(&mut self, ty: u8, ptr: Slot, val: Slot, off: u32) {
+        self.op(OP_STORE, ty, 0, ptr, val, off);
+    }
+
+    pub fn frame_addr(&mut self, d: Slot, off: u32) {
+        self.op(OP_FRAMEADDR, TY_PTR, 0, d, off, 0);
+    }
+
+    pub fn global_addr(&mut self, d: Slot, rodata: bool, off: u32) {
+        self.op(OP_GLOBALADDR, TY_PTR, rodata as u16, d, off, 0);
+    }
+
+    pub fn func_addr(&mut self, d: Slot, f: FuncId) {
+        self.op(OP_FUNCADDR, TY_PTR, 0, d, f.0, 0);
+    }
+
+    pub fn br(&mut self, b: Block) {
+        self.op(OP_BR, TY_I8, 0, 0, b.0, 0);
+    }
+
+    /// Jump to `target` if bool slot `cond` is non-zero.
+    pub fn jmp_nz(&mut self, cond: Slot, target: Block) {
+        self.op(OP_JMPNZ, TY_I8, 0, 0, cond, target.0);
+    }
+
+    pub fn jmp_z(&mut self, cond: Slot, target: Block) {
+        self.op(OP_JMPZ, TY_I8, 0, 0, cond, target.0);
+    }
+
+    /// Fused compare-and-jump (`code` is one of `OP_JMP_*`).
+    pub fn jmp_cmp(&mut self, code: u8, ty: u8, a: Slot, b: Slot, target: Block) {
+        self.op(code, ty, 0, target.0, a, b);
+    }
+
+    pub fn ret(&mut self) {
+        self.op(OP_RET, TY_I8, 0, 0, 0, 0);
+    }
+
+    pub fn ret_val(&mut self, ty: u8, a: Slot) {
+        self.op(OP_RETI, ty, 0, 0, a, 0);
+    }
+
+    pub fn trap(&mut self) {
+        self.op(OP_TRAP, TY_I8, 0, 0, 0, 0);
+    }
+
+    /// Receive parameter register `k` (internal convention) into a new slot.
+    pub fn param(&mut self, ty: u8, k: u8) -> Slot {
+        let d = self.slot(ty);
+        self.op(OP_PARAM, ty, k as u16, d, 0, 0);
+        d
+    }
+
+    /// Load call arguments into x0.. (128-bit values take two registers).
+    fn args(&mut self, args: &[(u8, Slot)]) {
+        let mut k = 0u16;
+        for &(ty, s) in args {
+            self.op(OP_ARG, ty, k, 0, s, 0);
+            k += if ty == TY_I128 { 2 } else { 1 };
+        }
+    }
+
+    /// Internal-convention call: args in x0.., result (if any) from x0 into a new slot.
+    pub fn call(&mut self, f: FuncId, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
+        self.args(args);
+        self.op(OP_CALL, TY_I64, 0, 0, f.0, 0);
+        ret.map(|ty| {
+            let d = self.slot(ty);
+            self.op(OP_RETVAL, ty, 0, d, 0, 0);
+            d
+        })
+    }
+
+    /// C-ABI call into an imported function (integer/pointer args only here; narrow ints sign-extended if `s`).
+    pub fn call_ext(&mut self, imp: Import, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
+        self.args(args);
+        self.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        ret.map(|ty| {
+            let d = self.slot(ty);
+            self.op(OP_RETVAL, ty, 0, d, 0, 0);
+            d
+        })
+    }
+
+    pub fn call_ind(&mut self, fptr: Slot, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
+        self.args(args);
+        self.op(OP_CALLIND, TY_I64, 0, 0, fptr, 0);
+        ret.map(|ty| {
+            let d = self.slot(ty);
+            self.op(OP_RETVAL, ty, 0, d, 0, 0);
+            d
+        })
+    }
+
+    /// Finish the function: patch the prologue with the final frame size.
+    pub fn finish(self) {
+        let size = (self.frame + 15) & !15;
+        self.m.ops.as_mut_slice()[self.prologue].a = size;
+    }
+}

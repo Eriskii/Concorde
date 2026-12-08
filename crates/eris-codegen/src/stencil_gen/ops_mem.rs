@@ -1,0 +1,65 @@
+//! Data movement stencils: copies, loads/stores through pointers, address computation, prologue.
+
+use super::asm::*;
+use super::ops_int::{ldv, stv};
+use super::{Gen, MOVE_TYS};
+use crate::opcodes::*;
+
+pub fn define(g: &mut Gen) {
+    g.def(OP_NOP, TY_I8, 0, Asm::new());
+    g.each_ty(OP_COPY, &MOVE_TYS, |ty, a| {
+        ldv(a, ty, Ext::Zero, 0, S_A);
+        stv(a, ty, 0, S_D);
+    });
+    // Load: d = *(ty*)(ptr_slot(a) + b)
+    g.each_ty(OP_LOAD, &MOVE_TYS, |ty, a| {
+        let s = TY_LOG2[ty as usize] as u32;
+        a.ld(3, Ext::Zero, 9, SP, S_A);
+        if s == 4 {
+            a.ld(3, Ext::Zero, 0, 9, S_B).ld(3, Ext::Zero, 1, 9, S_B | S_PLUS8);
+        } else {
+            a.ld(s, Ext::Zero, 0, 9, S_B);
+        }
+        stv(a, ty, 0, S_D);
+    });
+    // Store: *(ty*)(ptr_slot(d) + b) = a
+    g.each_ty(OP_STORE, &MOVE_TYS, |ty, a| {
+        let s = TY_LOG2[ty as usize] as u32;
+        a.ld(3, Ext::Zero, 9, SP, S_D);
+        ldv(a, ty, Ext::Zero, 0, S_A);
+        if s == 4 {
+            a.st(3, 0, 9, S_B).st(3, 1, 9, S_B | S_PLUS8);
+        } else {
+            a.st(s, 0, 9, S_B);
+        }
+    });
+    // PtrIdx: d = a + (b << sub)
+    for sh in 0..5u8 {
+        let mut a = Asm::new();
+        a.ld(3, Ext::Zero, 0, SP, S_A).ld(3, Ext::Zero, 1, SP, S_B);
+        a.add_lsl(0, 0, 1, sh as u32);
+        a.st(3, 0, SP, S_D);
+        g.def(OP_PTRIDX, TY_I64, sh, a);
+    }
+    // FrameAddr: d = sp + a (a < 16 MiB)
+    let mut a = Asm::new();
+    a.add_hole(true, 0, SP, false, K_ADD12_LO, S_A);
+    a.add_hole(true, 0, 0, true, K_ADD12_HI, S_A);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_FRAMEADDR, TY_PTR, 0, a);
+    // GlobalAddr: sub 0 = data, sub 1 = rodata; FuncAddr: code address.
+    for (code, sub, src) in [(OP_GLOBALADDR, 0, S_DATA_A), (OP_GLOBALADDR, 1, S_RODATA_A), (OP_FUNCADDR, 0, S_FUNC_A)] {
+        let mut a = Asm::new();
+        a.adrp_hole(0, src);
+        a.add_hole(true, 0, 0, false, K_PAGEOFF0, src);
+        a.st(3, 0, SP, S_D);
+        g.def(code, TY_PTR, sub, a);
+    }
+    // Prologue: frame record, then reserve `a` bytes (multiple of 16, < 16 MiB) of slots below it.
+    let mut a = Asm::new();
+    a.push_frame();
+    a.mov_sp_from(FP, SP);
+    a.sub_hole(SP, SP, false, K_ADD12_LO, S_A);
+    a.sub_hole(SP, SP, true, K_ADD12_HI, S_A);
+    g.def(OP_PROLOGUE, TY_I64, 0, a);
+}

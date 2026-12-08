@@ -1,0 +1,156 @@
+// Stage 2: copy the stencil of every op to its offset and patch the holes.
+// Memory: `file` is the output executable (zero-copy mapped); text starts at byte `text_off`.
+
+// status[0] = 1 + highest op with no stencil; status[1] = 1 + highest op whose value did not fit its field.
+
+inline ulong plus_addend(uint p) {
+    return (p == 1u) ? 1ul : (p == 2u) ? 2ul : (p == 3u) ? 4ul : (p == 4u) ? 8ul : 0ul;
+}
+
+inline ulong src_value(uint src, Op op, device const uint* op_off, device const uint* block_first,
+                       device const uint* func_first, device const ulong* L) {
+    uint id = src & 15u;
+    ulong v = 0;
+    ulong text_vm = L[LF_TEXT_VM];
+    switch (id) {
+        case S_D: v = op.d; break;
+        case S_A: v = op.a; break;
+        case S_B: v = op.b; break;
+        case S_IMM64: v = ulong(op.a) | (ulong(op.b) << 32); break;
+        case S_BLOCK_A: v = text_vm + 4ul * op_off[block_first[op.a]]; break;
+        case S_BLOCK_B: v = text_vm + 4ul * op_off[block_first[op.b]]; break;
+        case S_BLOCK_D: v = text_vm + 4ul * op_off[block_first[op.d]]; break;
+        case S_FUNC_A: v = text_vm + 4ul * op_off[func_first[op.a]]; break;
+        case S_DATA_A: v = L[LF_DATA_VM] + op.a; break;
+        case S_RODATA_A: v = L[LF_RODATA_VM] + op.a; break;
+        case S_GOT_A: v = L[LF_GOT_VM] + 8ul * op.a; break;
+        default: break;
+    }
+    return v + plus_addend((src >> 4) & 15u);
+}
+
+inline uint patch_word(uint w, uint kind, ulong v, ulong pc, thread bool& bad) {
+    if (kind >= K_LDST0 && kind <= K_LDST4) {
+        uint s = kind - K_LDST0;
+        if ((v & ((1ul << s) - 1ul)) != 0ul || (v >> s) >= 4096ul) bad = true;
+        return w | uint((v >> s) & 0xFFFul) << 10;
+    }
+    switch (kind) {
+        case K_ADD12: if (v >= 4096ul) bad = true; return w | uint(v & 0xFFFul) << 10;
+        case K_ADD12_LO: return w | uint(v & 0xFFFul) << 10;
+        case K_ADD12_HI: if ((v >> 24) != 0ul) bad = true; return w | uint((v >> 12) & 0xFFFul) << 10;
+        case K_MOVW0: case K_MOVW0 + 1: case K_MOVW0 + 2: case K_MOVW3:
+            return w | uint((v >> (16u * (kind - K_MOVW0))) & 0xFFFFul) << 5;
+        case K_MOVW0_CHK: if (v >= 65536ul) bad = true; return w | uint(v & 0xFFFFul) << 5;
+        case K_B26: {
+            long rel = (long(v) - long(pc)) >> 2;
+            if (rel < -(1l << 25) || rel >= (1l << 25)) bad = true;
+            return w | uint(rel & 0x3FFFFFFl);
+        }
+        case K_ADRP: {
+            long pg = long(v >> 12) - long(pc >> 12);
+            if (pg < -(1l << 20) || pg >= (1l << 20)) bad = true;
+            return w | (uint(pg & 3l) << 29) | (uint((pg >> 2) & 0x7FFFFl) << 5);
+        }
+        case K_PAGEOFF0: return w | uint(v & 0xFFFul) << 10;
+        case K_PAGEOFF3: return w | uint((v & 0xFFFul) >> 3) << 10;
+        default: return w;
+    }
+}
+
+inline uint movw(uint base_x, uint base_w, bool wide, uint imm, uint hw) {
+    return (wide ? base_x : base_w) | (hw << 21) | (imm << 5);
+}
+
+kernel void cg_emit(
+    device const Op*    ops         [[buffer(0)]],
+    device const uint*  op_off      [[buffer(1)]],
+    device const uint*  blob        [[buffer(2)]],
+    device const uint*  block_first [[buffer(3)]],
+    device const uint*  func_first  [[buffer(4)]],
+    device const ulong* L           [[buffer(5)]],
+    device uint*        file        [[buffer(6)]],
+    device atomic_uint* status      [[buffer(7)]],
+    constant uint&      n_ops       [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n_ops) return;
+    Op op = ops[gid];
+    uint w0 = op_off[gid];
+    device uint* out = file + (L[LF_TEXT_OFF] >> 2) + w0;
+    ulong pc0 = L[LF_TEXT_VM] + 4ul * w0;
+    bool bad = false;
+
+    if (op.code == OP_CONST) {
+        uint count; bool neg, wide;
+        const_plan(op, count, neg, wide);
+        ulong v = const_value(op);
+        uint nch = wide ? 4u : 2u;
+        uint skip = neg ? 0xFFFFu : 0u;
+        uint n = 0;
+        for (uint k = 0; k < nch; k++) {
+            uint c = uint((v >> (16u * k)) & 0xFFFFul);
+            if (c == skip) continue;
+            if (n == 0u) {
+                out[0] = neg ? movw(0x92800000u, 0x12800000u, wide, (~c) & 0xFFFFu, k)
+                             : movw(0xD2800000u, 0x52800000u, wide, c, k);
+            } else {
+                out[n] = movw(0xF2800000u, 0x72800000u, wide, c, k);
+            }
+            n++;
+        }
+        if (n == 0u) {
+            out[0] = neg ? movw(0x92800000u, 0x12800000u, wide, 0u, 0u) : movw(0xD2800000u, 0x52800000u, wide, 0u, 0u);
+            n = 1u;
+        }
+        uint s = (op.ty == 0u) ? 0u : (op.ty == 1u) ? 1u : (op.ty == 2u || op.ty == 5u) ? 2u : 3u;
+        if ((op.d & ((1u << s) - 1u)) != 0u || (op.d >> s) >= 4096u) bad = true;
+        out[n] = 0x39000000u | (s << 30) | ((op.d >> s) << 10) | (31u << 5);
+    } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
+        uint n = op.b;
+        if (op.code == OP_COPYN) {
+            if (op.a >= 4096u || op.d >= 4096u) bad = true;
+            out[0] = 0x910003E0u | (op.d << 10) | 9u;   // add x9, sp, #d
+            out[1] = 0x910003E0u | (op.a << 10) | 10u;  // add x10, sp, #a
+        } else {
+            if ((op.d & 7u) != 0u || (op.a & 7u) != 0u || op.d >= 32768u || op.a >= 32768u) bad = true;
+            out[0] = 0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u;   // ldr x9, [sp, #d]
+            out[1] = 0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u;  // ldr x10, [sp, #a]
+        }
+        uint k = 2u, o = 0u;
+        for (uint s = 3; s != 0xFFFFFFFFu; s--) {
+            uint cnt = (s == 3u) ? (n >> 3) : ((n >> s) & 1u);
+            for (uint i = 0; i < cnt; i++) {
+                uint imm = (o >> s) & 0xFFFu;
+                if ((o >> s) >= 4096u) bad = true;
+                out[k++] = (0x39400000u | (s << 30)) | (imm << 10) | (10u << 5);  // ldr{b,h,w,x} x0, [x10, #o]
+                out[k++] = (0x39000000u | (s << 30)) | (imm << 10) | (9u << 5);   // str  x0, [x9, #o]
+                o += 1u << s;
+            }
+        }
+    } else {
+        uint id = stencil_id(blob, op);
+        if (id == NO_STENCIL) {
+            atomic_fetch_max_explicit(&status[0], gid + 1u, memory_order_relaxed);
+            return;
+        }
+        uint info0 = blob[blob[3] + 2u * id];
+        uint info1 = blob[blob[3] + 2u * id + 1u];
+        uint nw = (info0 >> 16) & 0xFFu;
+        uint nh = info0 >> 24;
+        device const uint* sw = blob + blob[4] + (info0 & 0xFFFFu);
+        for (uint i = 0; i < nw; i++) out[i] = sw[i];
+        device const uint* hs = blob + blob[5] + info1;
+        for (uint i = 0; i < nh; i++) {
+            uint h = hs[i];
+            uint wi = h & 0xFFu;
+            uint kind = (h >> 8) & 0xFFu;
+            uint src = (h >> 16) & 0xFFu;
+            ulong v = src_value(src, op, op_off, block_first, func_first, L);
+            out[wi] = patch_word(out[wi], kind, v, pc0 + 4ul * wi, bad);
+        }
+    }
+    if (bad) {
+        atomic_fetch_max_explicit(&status[1], gid + 1u, memory_order_relaxed);
+    }
+}

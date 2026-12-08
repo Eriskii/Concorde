@@ -1,0 +1,96 @@
+//! Control flow and call stencils.
+//!
+//! Frame layout: `x29` points at the frame record `(x29, x30)` at the top; slots are addressed `[sp, #off]` with
+//! `sp` fixed for the whole body. Conditional branches are always long: `b.<inverse> .+8; b target` (reach +-128 MiB).
+
+use super::asm::*;
+use super::ops_int::{emit_cmp, ldv, stv};
+use super::{ALL_TYS, Gen, INT_TYS128};
+use crate::opcodes::*;
+
+fn epilogue(a: &mut Asm) {
+    a.mov_sp_from(SP, FP);
+    a.pop_frame();
+    a.ret();
+}
+
+pub fn define(g: &mut Gen) {
+    let mut a = Asm::new();
+    a.b_hole(S_BLOCK_A);
+    g.def(OP_BR, TY_I8, 0, a);
+    for (code, nz) in [(OP_JMPNZ, false), (OP_JMPZ, true)] {
+        let mut a = Asm::new();
+        a.ld(0, Ext::Zero, 0, SP, S_A);
+        a.cbz_skip(nz, 0, 2);
+        a.b_hole(S_BLOCK_B);
+        g.def(code, TY_I8, 0, a);
+    }
+    for (i, code) in [OP_JMP_EQ, OP_JMP_NE, OP_JMP_ULT, OP_JMP_ULE, OP_JMP_SLT, OP_JMP_SLE].into_iter().enumerate() {
+        g.each_ty(code, &INT_TYS128, |ty, a| {
+            let c = emit_cmp(a, ty, i as u8);
+            a.b_cond_skip(c ^ 1, 2);
+            a.b_hole(S_BLOCK_D);
+        });
+    }
+    let mut a = Asm::new();
+    epilogue(&mut a);
+    g.def(OP_RET, TY_I8, 0, a);
+    g.each_ty(OP_RETI, &INT_TYS128, |ty, a| {
+        ldv(a, ty, Ext::Zero, 0, S_A);
+        epilogue(a);
+    });
+    let mut a = Asm::new();
+    a.brk(1);
+    g.def(OP_TRAP, TY_I8, 0, a);
+
+    // Parameters arriving in x0..x7 (internal convention: every value is a 64-bit word) or d0..d7 (extern "C").
+    for &ty in &ALL_TYS {
+        for k in 0..8u32 {
+            let wide = ty == TY_I128;
+            if wide && k > 6 {
+                continue;
+            }
+            let mut a = Asm::new();
+            stv(&mut a, ty, k, S_D);
+            g.def(OP_PARAM, ty, k as u8, a);
+            let mut a = Asm::new();
+            ldv(&mut a, ty, Ext::Zero, k, S_A);
+            g.def(OP_ARG, ty, k as u8, a);
+            if matches!(ty, TY_I8 | TY_I16) {
+                let mut a = Asm::new();
+                ldv(&mut a, ty, Ext::SignW, k, S_A);
+                g.def(OP_ARGS, ty, k as u8, a);
+            }
+        }
+    }
+    for &ty in &[TY_F32, TY_F64] {
+        let s = if ty == TY_F64 { 3 } else { 2 };
+        for k in 0..8u32 {
+            let mut a = Asm::new();
+            a.stf(s, k, SP, S_D);
+            g.def(OP_PARAMF, ty, k as u8, a);
+            let mut a = Asm::new();
+            a.ldf(s, k, SP, S_A);
+            g.def(OP_ARGF, ty, k as u8, a);
+        }
+    }
+    let mut a = Asm::new();
+    a.bl_hole(S_FUNC_A);
+    g.def(OP_CALL, TY_I64, 0, a);
+    let mut a = Asm::new();
+    a.ld(3, Ext::Zero, 16, SP, S_A);
+    a.blr(16);
+    g.def(OP_CALLIND, TY_I64, 0, a);
+    let mut a = Asm::new();
+    a.adrp_hole(16, S_GOT_A);
+    a.ld(3, Ext::Zero, 16, 16, S_NONE);
+    a.hole(K_PAGEOFF3, S_GOT_A);
+    a.blr(16);
+    g.def(OP_CALLEXT, TY_I64, 0, a);
+    g.each_ty(OP_RETVAL, &ALL_TYS, |ty, a| stv(a, ty, 0, S_D));
+    for &ty in &[TY_F32, TY_F64] {
+        let mut a = Asm::new();
+        a.stf(if ty == TY_F64 { 3 } else { 2 }, 0, SP, S_D);
+        g.def(OP_RETVALF, ty, 0, a);
+    }
+}

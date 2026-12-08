@@ -1,0 +1,69 @@
+//! IR opcode, type and hole numbering. Shared by the runtime crate, `build.rs` (stencil generator) and the Metal
+//! sources (`build.rs` also writes these as `#define`s), so there is exactly one definition.
+
+#![allow(dead_code)]
+
+macro_rules! numbered {
+    ($($name:ident = $v:expr),* $(,)?) => { $(pub const $name: u8 = $v;)* };
+}
+
+// Types (the `ty` byte of an op). `PTR` is an alias class of `I64` for stencils.
+numbered! { TY_I8 = 0, TY_I16 = 1, TY_I32 = 2, TY_I64 = 3, TY_I128 = 4, TY_F32 = 5, TY_F64 = 6, TY_PTR = 7 }
+pub const N_TY: usize = 8;
+/// log2 of the size in bytes of each type.
+pub const TY_LOG2: [u8; N_TY] = [0, 1, 2, 3, 4, 2, 3, 3];
+
+// Opcodes.
+numbered! {
+    OP_NOP = 0, OP_PROLOGUE = 1, OP_CONST = 2, OP_COPY = 3, OP_COPYN = 4, OP_FRAMEADDR = 5, OP_GLOBALADDR = 6,
+    OP_FUNCADDR = 7, OP_LOAD = 8, OP_STORE = 9, OP_MEMCPY = 10, OP_PTRIDX = 11,
+    OP_ADD = 12, OP_SUB = 13, OP_MUL = 14, OP_AND = 15, OP_OR = 16, OP_XOR = 17, OP_SHL = 18, OP_LSHR = 19,
+    OP_ASHR = 20, OP_UDIV = 21, OP_SDIV = 22, OP_UREM = 23, OP_SREM = 24,
+    OP_ADDI = 25, OP_SUBI = 26, OP_ANDI = 27, OP_ORI = 28, OP_SHLI = 29, OP_LSHRI = 30, OP_ASHRI = 31,
+    OP_NEG = 32, OP_NOT = 33, OP_ZEXT = 34, OP_SEXT = 35, OP_TRUNC = 36,
+    OP_ADDOVF_U = 37, OP_ADDOVF_S = 38, OP_SUBOVF_U = 39, OP_SUBOVF_S = 40, OP_MULOVF_U = 41, OP_MULOVF_S = 42,
+    OP_ICMP_EQ = 43, OP_ICMP_NE = 44, OP_ICMP_ULT = 45, OP_ICMP_ULE = 46, OP_ICMP_SLT = 47, OP_ICMP_SLE = 48,
+    OP_FADD = 49, OP_FSUB = 50, OP_FMUL = 51, OP_FDIV = 52, OP_FNEG = 53, OP_FSQRT = 54,
+    OP_FCMP_EQ = 55, OP_FCMP_NE = 56, OP_FCMP_LT = 57, OP_FCMP_LE = 58, OP_FCMP_GT = 59, OP_FCMP_GE = 60,
+    OP_SITOFP = 61, OP_UITOFP = 62, OP_FPTOSI = 63, OP_FPTOUI = 64, OP_FPEXT = 65, OP_FPTRUNC = 66,
+    OP_BR = 67, OP_JMPNZ = 68, OP_JMPZ = 69,
+    OP_JMP_EQ = 70, OP_JMP_NE = 71, OP_JMP_ULT = 72, OP_JMP_ULE = 73, OP_JMP_SLT = 74, OP_JMP_SLE = 75,
+    OP_RET = 76, OP_RETI = 77, OP_TRAP = 78,
+    OP_PARAM = 79, OP_PARAMF = 80, OP_ARG = 81, OP_ARGS = 82, OP_ARGF = 83,
+    OP_CALL = 84, OP_CALLIND = 85, OP_CALLEXT = 86, OP_RETVAL = 87, OP_RETVALF = 88,
+}
+pub const N_OPCODES: usize = 128;
+
+// Variant selection rules (per opcode).
+numbered! { RULE_FLAGS = 0, RULE_B12 = 1 }
+
+// Hole kinds: how a 32-bit instruction word is patched with a 64-bit value `v`.
+numbered! {
+    K_NONE = 0,
+    K_LDST0 = 1, K_LDST1 = 2, K_LDST2 = 3, K_LDST3 = 4, K_LDST4 = 5, // imm12 [21:10] = v >> s (checked)
+    K_ADD12 = 6,      // imm12 = v, must be < 4096 (checked)
+    K_ADD12_LO = 7,   // imm12 = v & 0xfff
+    K_ADD12_HI = 8,   // imm12 = (v >> 12) & 0xfff (v < 2^24 checked)
+    K_MOVW0 = 9, K_MOVW1 = 10, K_MOVW2 = 11, K_MOVW3 = 12, // imm16 [20:5] = (v >> 16k) & 0xffff
+    K_B26 = 13,       // v is an absolute address: imm26 = (v - pc) / 4 (checked)
+    K_ADRP = 14,      // v absolute: imm21 = (v >> 12) - (pc >> 12)
+    K_PAGEOFF0 = 15, K_PAGEOFF3 = 16, // imm12 = (v & 0xfff) >> s
+    K_MOVW0_CHK = 17, // imm16 = v, must be < 65536 (checked)
+}
+
+// Hole value sources (low 4 bits).
+numbered! {
+    S_NONE = 0, S_D = 1, S_A = 2, S_B = 3, S_IMM64 = 4, S_BLOCK_A = 5, S_BLOCK_B = 6, S_BLOCK_D = 7, S_FUNC_A = 8,
+    S_DATA_A = 9, S_RODATA_A = 10, S_GOT_A = 11,
+}
+// Source addend, in bits 4..7: value += [0, 1, 2, 4, 8][code].
+numbered! { S_PLUS1 = 0x10, S_PLUS2 = 0x20, S_PLUS4 = 0x30, S_PLUS8 = 0x40 }
+
+// Layout fields (indices into the `u64` layout array computed on the GPU by `cg_layout`).
+numbered! {
+    LF_ZERO = 0, LF_TEXT_OFF = 1, LF_TEXT_WORDS = 2, LF_TEXT_VM = 3, LF_RO_OFF = 4, LF_RODATA_VM = 5, LF_TS = 6,
+    LF_GOT_OFF = 7, LF_GOT_VM = 8, LF_DATA_OFF = 9, LF_DATA_VM = 10, LF_DS = 11, LF_LE_OFF = 12, LF_LE_VM = 13,
+    LF_STR_OFF = 14, LF_SIG_OFF = 15, LF_NSLOTS = 16, LF_CD_LEN = 17, LF_SB_LEN = 18, LF_SIG_SIZE = 19,
+    LF_FILE_SIZE = 20, LF_LE_SIZE = 21, LF_LE_VMSIZE = 22, LF_ENTRY_OFF = 23, LF_TEXT_SECT_SIZE = 24, LF_HASH_OFF = 25,
+}
+pub const N_LAYOUT: usize = 32;

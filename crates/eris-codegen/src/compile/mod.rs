@@ -1,0 +1,251 @@
+//! The whole back end: shader/pipeline setup, then one command buffer that measures, scans, lays out, emits,
+//! links and signs, writing straight into the mmapped output file.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
+
+use eris_gpu::{GpuBuffer, LibrarySpec, MetalContext};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLBuffer, MTLComputePipelineState};
+
+use crate::ir::ModuleBuf;
+use crate::macho::build_image;
+use crate::opcodes::{LF_FILE_SIZE, LF_TEXT_WORDS, N_LAYOUT};
+
+mod stages;
+use stages::{Bufs, Stage, pack_image};
+
+const CONSTS: &str = include_str!(concat!(env!("OUT_DIR"), "/cg_consts.metal"));
+const PRELUDE: &str = include_str!("../../shaders/cg_prelude.metal");
+const MEASURE: &str = include_str!("../../shaders/cg_measure.metal");
+const EMIT: &str = include_str!("../../shaders/cg_emit.metal");
+const LINK: &str = include_str!("../../shaders/cg_link.metal");
+const STENCILS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stencils.bin"));
+
+/// Layout parameters passed to `cg_layout` (matches `LayoutParams` in `cg_link.metal`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LayoutParams {
+    n_ops: u32,
+    entry_func: u32,
+    text_off: u32,
+    ro_pad: u32,
+    data_pad: u32,
+    fixups_len: u32,
+    hash_off: u32,
+    pad0: u32,
+}
+
+pub struct Backend {
+    stencils: GpuBuffer<u8>,
+    /// Profiling: run every stage in its own command buffer and time it.
+    pub split_stages: bool,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct SetupTimes {
+    /// Declaring and building all kernels (eris-gpu compiles libraries, then pipelines, in parallel).
+    pub shaders_ms: f64,
+    pub stencil_upload_ms: f64,
+    /// Per-library and per-pipeline compile times from eris-gpu.
+    pub report: String,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct CompileTimes {
+    pub image_ms: f64,
+    pub file_ms: f64,
+    pub buffers_ms: f64,
+    pub encode_ms: f64,
+    /// `commit` until the GPU is done, on the CPU clock.
+    pub gpu_wall_ms: f64,
+    /// Hardware GPU execution time.
+    pub gpu_busy_ms: f64,
+    pub finish_ms: f64,
+    pub touch_ms: f64,
+    pub total_ms: f64,
+    pub file_bytes: usize,
+    pub text_bytes: usize,
+    pub stage_ms: Vec<(&'static str, f64)>,
+}
+
+const MY_KERNELS: [&str; 6] = ["cg_measure", "cg_emit", "cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages"];
+
+fn tg(p: &ProtocolObject<dyn MTLComputePipelineState>) -> usize {
+    p.maxTotalThreadsPerThreadgroup().min(256)
+}
+
+impl Backend {
+    /// Declare and build the kernels (three small libraries plus eris-gpu's scan, compiled concurrently by
+    /// eris-gpu) and upload the stencil table. `salt` renames every kernel, which defeats Metal's on-disk shader
+    /// cache (a comment-only change does not); used to measure cold compiles.
+    pub fn new(ctx: &mut MetalContext, salt: Option<&str>) -> Result<(Self, SetupTimes), String> {
+        let t0 = Instant::now();
+        if let Some(salt) = salt {
+            ctx.set_source_salt(Some(salt.to_string()));
+        }
+        ctx.declare_libraries(&[
+            LibrarySpec {
+                label: "eris-codegen/measure",
+                sources: &[("cg_consts", CONSTS), ("cg_prelude", PRELUDE), ("cg_measure", MEASURE)],
+                kernels: &["cg_measure"],
+            },
+            LibrarySpec {
+                label: "eris-codegen/emit",
+                sources: &[("cg_consts", CONSTS), ("cg_prelude", PRELUDE), ("cg_emit", EMIT)],
+                kernels: &["cg_emit"],
+            },
+            LibrarySpec {
+                label: "eris-codegen/link",
+                sources: &[("cg_consts", CONSTS), ("cg_link", LINK)],
+                kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages"],
+            },
+        ])?;
+        eris_gpu::scan::register(ctx)?;
+        let mut all: Vec<&str> = MY_KERNELS.to_vec();
+        all.extend(["scan_u32_blocks", "scan_u32_add_offsets"]);
+        ctx.prewarm(&all)?;
+        let shaders_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let stencils = ctx.upload_slice(STENCILS)?;
+        let stencil_upload_ms = t.elapsed().as_secs_f64() * 1e3;
+        // The first dispatch in a process costs ~2.5 ms of GPU wake-up that an empty command buffer does not pay
+        // down: pay it now, asynchronously, with a zero-work dispatch.
+        let dummy = ctx.alloc_zeroed::<u32>(64)?;
+        let b = ctx.begin_batch()?;
+        b.bind_pipeline(ctx.pipeline("scan_u32_blocks"));
+        for i in 0..3 {
+            b.set_buffer(i, &dummy);
+        }
+        b.set_bytes(3, &0u32);
+        b.dispatch_threadgroups(1, 32);
+        drop(b.commit());
+        Ok((
+            Backend { stencils, split_stages: false },
+            SetupTimes { shaders_ms, stencil_upload_ms, report: ctx.report() },
+        ))
+    }
+
+    /// Compile `m` into an executable at `path`. One command buffer, one wait.
+    pub fn compile(&self, ctx: &MetalContext, m: &ModuleBuf, path: &str, touch: bool) -> Result<CompileTimes, String> {
+        let t_all = Instant::now();
+        let mut tm = CompileTimes::default();
+        let ident = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("eris_out");
+        let ident: String = ident.chars().take(40).collect();
+
+        let t = Instant::now();
+        let img = build_image(m, &ident);
+        tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        // Worst-case file size: text bound + every segment/alignment slack + a signature for that many pages.
+        let pre = img.text_off as u64
+            + 4 * m.bound_words
+            + img.ro_pad as u64
+            + 0x4000 * 3
+            + 0x4000
+            + img.data_pad as u64
+            + img.fixups_len as u64
+            + 64;
+        let bound = pre + img.hash_off as u64 + 64 + 32 * (pre / 4096 + 2);
+        let t = Instant::now();
+        // Never overwrite an executable in place: the kernel caches code-signature state per vnode.
+        let _ = std::fs::remove_file(path);
+        let out = ctx.create_output_file(Path::new(path), bound as usize)?;
+        tm.file_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        let t = Instant::now();
+        let n = m.n_ops;
+        let sizes = ctx.alloc_buffer::<u32>(n)?;
+        let op_off = ctx.alloc_buffer::<u32>(n)?;
+        let total = ctx.alloc_zeroed::<u32>(1)?;
+        let layout = ctx.alloc_zeroed::<u64>(N_LAYOUT)?;
+        let status = ctx.alloc_zeroed::<u32>(4)?;
+        let (blob_len, regions_off, patches_off, packed) = pack_image(&img);
+        let imgbuf = ctx.upload_slice(&packed)?;
+        tm.buffers_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        let t = Instant::now();
+        let params = LayoutParams {
+            n_ops: n as u32,
+            entry_func: m.entry_func,
+            text_off: img.text_off,
+            ro_pad: img.ro_pad,
+            data_pad: img.data_pad,
+            fixups_len: img.fixups_len,
+            hash_off: img.hash_off,
+            pad0: 0,
+        };
+        let bufs = Bufs {
+            sizes: &sizes,
+            op_off: &op_off,
+            total: &total,
+            layout: &layout,
+            status: &status,
+            imgbuf: &imgbuf,
+            blob_len,
+            regions_off,
+            patches_off,
+            n_patches: img.patches.len(),
+            n_regions: img.regions.len(),
+            params,
+            out: out.buffer(),
+            out_pages: out.buffer().len().div_ceil(4096),
+        };
+        if self.split_stages {
+            // Profiling mode: every stage in its own command buffer, timed on the GPU.
+            for st in Stage::ALL {
+                let b = ctx.begin_batch()?;
+                self.encode(ctx, m, &bufs, st, &b)?;
+                tm.stage_ms.push((st.name(), b.commit().wait()?));
+            }
+            tm.encode_ms = t.elapsed().as_secs_f64() * 1e3;
+            tm.gpu_busy_ms = tm.stage_ms.iter().map(|s| s.1).sum();
+            tm.gpu_wall_ms = tm.encode_ms;
+        } else {
+            let b = ctx.begin_batch()?;
+            for st in Stage::ALL {
+                self.encode(ctx, m, &bufs, st, &b)?;
+            }
+            tm.encode_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            tm.gpu_busy_ms = b.commit().wait()?;
+            tm.gpu_wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let st = status.as_slice();
+        if st[0] != 0 || st[1] != 0 {
+            let (op, why) = if st[0] != 0 {
+                (st[0] - 1, "no stencil for (opcode, type, variant)")
+            } else {
+                (st[1] - 1, "value does not fit its field")
+            };
+            let o = m.ops()[op as usize];
+            let _ = std::fs::remove_file(path);
+            return Err(format!("codegen error at op {op} ({o:?}): {why}"));
+        }
+        let l = layout.as_slice();
+        let file_size = l[LF_FILE_SIZE as usize] as usize;
+        tm.text_bytes = (l[LF_TEXT_WORDS as usize] * 4) as usize;
+        if file_size > out.buffer().len() {
+            let _ = std::fs::remove_file(path);
+            return Err(format!("output {file_size} exceeds mapped bound"));
+        }
+        let t = Instant::now();
+        if touch {
+            // The GPU wrote the pages behind the VM's back: one atomic RMW per page is a write fault that marks the
+            // page dirty, so the kernel cannot treat it as clean (and discard or re-read it).
+            let base = out.buffer().raw().contents().as_ptr().cast::<u8>();
+            for off in (0..file_size).step_by(16384) {
+                unsafe { AtomicU8::from_ptr(base.add(off)).fetch_or(0, Ordering::Relaxed) };
+            }
+        }
+        tm.touch_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        out.finish(file_size, 0o755)?;
+        tm.finish_ms = t.elapsed().as_secs_f64() * 1e3;
+        tm.file_bytes = file_size;
+        tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+        Ok(tm)
+    }
+}

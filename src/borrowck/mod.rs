@@ -33,6 +33,7 @@ use crate::scan::{SCAN_KERNELS, encode_scan_u32, scan_u32_total};
 use crate::{SHADER_COMMON, SHADER_LEXER, SHADER_SCAN};
 
 mod extract_ctrl;
+mod extract_rbrace;
 mod extract_stmt;
 mod helpers;
 mod scan_expr;

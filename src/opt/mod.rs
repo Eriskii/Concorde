@@ -26,6 +26,7 @@ use crate::scan;
 mod analysis;
 mod inline_pass;
 mod pass_alu;
+mod pass_alu_bin;
 mod pass_cfg;
 mod pass_mem;
 mod pass_post_cfg;

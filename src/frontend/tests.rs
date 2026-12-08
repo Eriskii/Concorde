@@ -1,9 +1,8 @@
 //! Offline unit tests & Apple M5 AGX safety checks for the GPU frontend.
 
 use super::*;
-use crate::bytecode::{TOK_IDENT, TOK_KW_FN, TOK_LBRACE, TOK_STRING};
-use crate::bytecode::{TOK_KW_IMPL, TOK_KW_TRAIT, TOK_RBRACE};
-use crate::ir::TY_STRUCT;
+use crate::bytecode::{ERR_NONE, TOK_IDENT, TOK_KW_FN, TOK_KW_IMPL, TOK_KW_TRAIT, TOK_LBRACE, TOK_RBRACE, TOK_STRING};
+use crate::ir::{ImplHeader, TY_STRUCT, TraitDef};
 use crate::lexer_fast;
 
 #[test]

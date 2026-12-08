@@ -24,16 +24,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use erisrustcompiler::arm64::{Arm64Backend, Arm64FnMeta, build_fn_metas};
+use erisrustcompiler::SHADER_COMMON;
+use erisrustcompiler::arm64::{Arm64Backend, Arm64FnMeta, SHADER_ARM64, build_fn_metas};
 use erisrustcompiler::borrowck;
 use erisrustcompiler::bytecode::{ERR_NONE, FnCompileResult, TOK_LBRACE, TOK_RBRACE, Token, error_name};
 use erisrustcompiler::compiler::{CompileTimings, CompiledFn, CompiledProgram};
-use erisrustcompiler::frontend::{extract_string_rodata, synthesize_trait_fns};
+use erisrustcompiler::frontend::{SHADER_FRONTEND, extract_string_rodata, synthesize_trait_fns};
 use erisrustcompiler::generics;
 use erisrustcompiler::ir::{
     ConstDef, EnumDef, FE_MAX_ENUM_VARIANTS, FE_MAX_FN_PARAMS, FE_MAX_STRUCT_FIELDS, FN_FLAG_HAS_SRET, FeFnHeader,
     FeParams, FieldDef, ImplHeader, MethodInfo, StructDef, TraitDef, TypeDesc, VariantDef,
 };
+use erisrustcompiler::opt::OPT_SHADER_SRC as SHADER_OPT;
 use erisrustcompiler::opt::OptFnMeta;
 use erisrustcompiler::{lexer_fast, macho, modules, vm};
 
@@ -395,20 +397,16 @@ fn load_fe_shader_lib() -> &'static FeShaderLib {
     static LIB: OnceLock<FeShaderLib> = OnceLock::new();
     LIB.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let common_path = root.join("src/shaders/common.metal");
-        let fe_path = root.join("src/shaders/frontend.metal");
-        let opt_path = root.join("src/shaders/opt.metal");
-        let arm64_path = root.join("src/shaders/arm64.metal");
         let out_dir = root.join("target/debug/gauntlet_cache");
         fs::create_dir_all(&out_dir).unwrap();
 
         let cpp_path = out_dir.join("fe_shader_emu.cpp");
         let dylib_path = out_dir.join("libfe_shader_emu.dylib");
 
-        let common_src = strip_metal_attrs(&fs::read_to_string(&common_path).unwrap());
-        let fe_src = strip_metal_attrs(&fs::read_to_string(&fe_path).unwrap());
-        let opt_src = strip_metal_attrs(&fs::read_to_string(&opt_path).unwrap());
-        let arm64_src = strip_metal_attrs(&fs::read_to_string(&arm64_path).unwrap());
+        let common_src = strip_metal_attrs(SHADER_COMMON);
+        let fe_src = strip_metal_attrs(SHADER_FRONTEND);
+        let opt_src = strip_metal_attrs(SHADER_OPT);
+        let arm64_src = strip_metal_attrs(SHADER_ARM64);
 
         let mut full_cpp =
             String::with_capacity(common_src.len() + fe_src.len() + opt_src.len() + arm64_src.len() + 16384);

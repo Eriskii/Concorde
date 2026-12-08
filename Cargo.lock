@@ -37,6 +37,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "eris-lex"
+version = "0.1.0"
+dependencies = [
+ "eris-gpu",
+]
+
+[[package]]
 name = "erisrustcompiler"
 version = "0.1.0"
 dependencies = [

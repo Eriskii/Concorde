@@ -701,6 +701,77 @@ fn step_alu_inner(
             return true;
         }
 
+        if matches!(op, OP_FNEG | OP_FABS) {
+            let bu = b as usize;
+            let au = a as usize;
+            let b_const = bu < OPT_TRACK_REGS && is_bit(&st.const_bits, bu);
+            let mut rv_known = b_const;
+            let mut rv = if b_const {
+                if op == OP_FNEG {
+                    ((st.const_val[bu] as u64) ^ 0x8000_0000_0000_0000u64) as i64
+                } else {
+                    ((st.const_val[bu] as u64) & 0x7FFF_FFFF_FFFF_FFFFu64) as i64
+                }
+            } else {
+                0
+            };
+            if pc >= 2 && !is_bit(&st.leader_bits, pc) && !is_bit(&st.leader_bits, pc - 1) {
+                let (p0op, p0a, _, _, p0imm) = decode_insn(scratch_code[base + pc - 2]);
+                let (p1op, p1a, _, _, p1imm) = decode_insn(scratch_code[base + pc - 1]);
+                if p0op == OP_LOAD_IMM
+                    && p0a == b
+                    && p1op == OP_LOAD_HI32
+                    && p1a == b
+                    && (a == b || is_dead_from(scratch_code, base, n, &st.leader_bits, pc + 1, b))
+                {
+                    let new_hi = if op == OP_FNEG {
+                        ((p1imm as u32) ^ 0x8000_0000) as i32
+                    } else {
+                        ((p1imm as u32) & 0x7FFF_FFFF) as i32
+                    };
+                    scratch_code[base + pc - 2] = encode_insn(OP_LOAD_IMM, a, 0, 0, p0imm);
+                    scratch_code[base + pc - 1] = encode_insn(OP_LOAD_HI32, a, 0, 0, new_hi);
+                    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                    rv = ((p0imm as u32 as u64) | ((new_hi as u32 as u64) << 32)) as i64;
+                    rv_known = true;
+                    if a != b {
+                        invalidate_reg(
+                            &mut st.const_bits,
+                            &mut st.copy_bits,
+                            &st.copy_src,
+                            &mut st.ub_bits,
+                            &mut st.zero_hi,
+                            &mut st.shift_kind,
+                            &mut st.add_bits,
+                            &mut st.last_mod_pc,
+                            &mut st.mem,
+                            b,
+                            mod_stamp,
+                        );
+                    }
+                }
+            }
+            invalidate_reg(
+                &mut st.const_bits,
+                &mut st.copy_bits,
+                &st.copy_src,
+                &mut st.ub_bits,
+                &mut st.zero_hi,
+                &mut st.shift_kind,
+                &mut st.add_bits,
+                &mut st.last_mod_pc,
+                &mut st.mem,
+                a,
+                mod_stamp,
+            );
+            if rv_known && au < OPT_TRACK_REGS {
+                set_bit(&mut st.const_bits, au);
+                st.const_val[au] = rv;
+                st.zero_hi[au] = val_bit_width(rv);
+            }
+            return true;
+        }
+
         if matches!(op, OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM) {
             let b_const = (b as usize) < OPT_TRACK_REGS && is_bit(&st.const_bits, b as usize);
             let bv = if b_const { st.const_val[b as usize] } else { 0 };

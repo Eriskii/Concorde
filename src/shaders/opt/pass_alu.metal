@@ -532,6 +532,42 @@ static bool opt_step_alu(
         return true;
     }
 
+    if (op == OP_FNEG || op == OP_FABS) {
+        bool b_const = (b < OPT_TRACK_REGS) && opt_is_bit(st.const_bits, b);
+        bool rv_known = b_const;
+        long rv = 0L;
+        if (b_const) {
+            ulong bu64 = as_type<ulong>(st.const_val[b]);
+            rv = as_type<long>((op == OP_FNEG) ? (bu64 ^ 0x8000000000000000UL) : (bu64 & 0x7FFFFFFFFFFFFFFFUL));
+        }
+        if (pc >= 2u && !opt_is_bit(st.leader_bits, pc) && !opt_is_bit(st.leader_bits, pc - 1u)) {
+            ulong w0 = scratch_code[base + pc - 2u];
+            ulong w1 = scratch_code[base + pc - 1u];
+            if (opt_op(w0) == OP_LOAD_IMM && opt_a(w0) == b &&
+                opt_op(w1) == OP_LOAD_HI32 && opt_a(w1) == b &&
+                (a == b || opt_is_dead_from(scratch_code, base, n, st.leader_bits, pc + 1u, b))) {
+                int p0imm = opt_imm(w0);
+                uint hi_u = as_type<uint>(opt_imm(w1));
+                int new_hi = as_type<int>((op == OP_FNEG) ? (hi_u ^ 0x80000000u) : (hi_u & 0x7FFFFFFFu));
+                scratch_code[base + pc - 2u] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, p0imm);
+                scratch_code[base + pc - 1u] = encode_insn(OP_LOAD_HI32, a, 0u, 0u, new_hi);
+                scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                rv = as_type<long>(ulong(as_type<uint>(p0imm)) | (ulong(as_type<uint>(new_hi)) << 32u));
+                rv_known = true;
+                if (a != b) {
+                    opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, b, mod_stamp);
+                }
+            }
+        }
+        opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
+        if (rv_known && a < OPT_TRACK_REGS) {
+            opt_set_bit(st.const_bits, a);
+            st.const_val[a] = rv;
+            st.zero_hi[a] = opt_val_bit_width(rv);
+        }
+        return true;
+    }
+
     if (op == OP_NEG || op == OP_NOT || op == OP_BIT_NOT || op == OP_BOOL_NORM) {
         bool b_const = (b < OPT_TRACK_REGS) && opt_is_bit(st.const_bits, b);
         long bv = b_const ? st.const_val[b] : 0L;

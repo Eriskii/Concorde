@@ -134,15 +134,18 @@ static void opt_hoist_loop_consts(
         if (!loop_ok) continue;
 
         uint pc = hdr + 1u;
+        bool in_prefix = true;
         while (pc < back_pc && hoisted < 4u) {
-            if (opt_is_bit(tgt_bits, pc)) break;
+            if (opt_is_bit(tgt_bits, pc)) { in_prefix = false; pc += 1u; continue; }
             ulong w = code[base + pc];
             uint op = opt_op(w);
             uint dst = opt_a(w);
             int imm = opt_imm(w);
             if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ ||
                 op == OP_TBZ || op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) {
-                break;
+                in_prefix = false;
+                pc += 1u;
+                continue;
             }
             bool has_hi32 = (op == OP_LOAD_IMM) && (pc + 1u < back_pc) && !opt_is_bit(tgt_bits, pc + 1u) &&
                             (opt_op(code[base + pc + 1u]) == OP_LOAD_HI32) &&
@@ -154,7 +157,7 @@ static void opt_hoist_loop_consts(
             }
 
             bool did_hoist = false;
-            if (dst >= param_count) {
+            if (in_prefix && dst >= param_count) {
                 bool c1_ok = true;
                 for (uint q = hdr; q < pc; q++) {
                     if (opt_insn_reads(code[base + q], dst)) { c1_ok = false; break; }

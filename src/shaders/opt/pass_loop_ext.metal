@@ -521,11 +521,11 @@ static uint opt_sroa_local_alloca(
                 break;
             }
             if (qop == OP_STORE64 && qa == ra) {
-                if (qb == ra || qimm < 0 || qimm > 56 || (qimm & 7) != 0) { ok = false; break; }
+                if (qb == ra || qimm < 0 || qimm > 56 || qimm + 8 > sz || (qimm & 7) != 0) { ok = false; break; }
             } else if (qop == OP_STP64 && qa == ra) {
-                if (qb == ra || qc == ra || qimm < 0 || qimm > 48 || (qimm & 7) != 0) { ok = false; break; }
+                if (qb == ra || qc == ra || qimm < 0 || qimm > 48 || qimm + 16 > sz || (qimm & 7) != 0) { ok = false; break; }
             } else if (qop == OP_LOAD64 && qb == ra) {
-                if (qimm < 0 || qimm > 56 || (qimm & 7) != 0) { ok = false; break; }
+                if (qimm < 0 || qimm > 56 || qimm + 8 > sz || (qimm & 7) != 0) { ok = false; break; }
                 if (qa == ra) { redefined = true; blk_end = q + 1u; break; }
             } else if (opt_insn_reads(qw, ra)) {
                 ok = false; break;
@@ -538,7 +538,7 @@ static uint opt_sroa_local_alloca(
 
         for (uint pass_idx = 0u; pass_idx < 2u; pass_idx++) {
             for (uint r = 0u; r < 64u; r++) { def_kind[r] = 0; reg_ver[r] = 0; }
-            for (uint s = 0u; s < 8u; s++) slot_kind[s] = 0;
+            for (uint s = 0u; s < 8u; s++) { slot_kind[s] = 1; slot_imm[s] = 0; }
             for (uint q = ap + 1u; q < blk_end; q++) {
                 ulong qw = code[base + q];
                 uint qop = opt_op(qw), qa = opt_a(qw), qb = opt_b(qw), qc = opt_c(qw);

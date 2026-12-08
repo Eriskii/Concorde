@@ -243,7 +243,7 @@ pub(super) fn opt_loop_bce_and_sr(
                     }
                 }
             }
-        } else if cc == CMP_COND_LT && !has_inner_back && !is_bit(&tgt_bits, hdr) {
+        } else if cc == CMP_COND_LT {
             let hi_r = bb;
             let mut hi_inv = true;
             for q in body..back {
@@ -253,6 +253,21 @@ pub(super) fn opt_loop_bce_and_sr(
                 }
             }
             if !hi_inv {
+                continue;
+            }
+            // Opt v14-B: Canonical loop IV BCE (`iv < hi_r` with `iv >= 0` or unsigned) — works even
+            // for outer loops containing nested inner loops (`has_inner_back == true`), eliminating
+            // inner-loop reloads of outer-IV `OP_BOUNDS_CHK iv <u len` (e.g. `step_nbody`, `nbody_energy`).
+            if (bc & CMP_FLAG_UNSIGNED) != 0 || find_iv_lower_bound(code, base, live, &tgt_bits, hdr, iv) >= 0 {
+                for q in body..(back - 1) {
+                    let (qop, qa, qb, qc, _) = decode_insn(code[base + q]);
+                    if qop == OP_BOUNDS_CHK && qc == 0 && qa == iv && qb == hi_r {
+                        code[base + q] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                        eliminated_bce = true;
+                    }
+                }
+            }
+            if has_inner_back || is_bit(&tgt_bits, hdr) {
                 continue;
             }
             // Scan straight-line preheader backward from `hdr - 1` tracking `mod_after` (regs written in `(p+1)..hdr`).

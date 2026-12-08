@@ -366,7 +366,7 @@ pub(super) fn pass_post_cfg(
     }
 
     // 3b. Tail-Recursion Elimination (only when no OP_ALLOCA).
-    let scratch_cap = n + OPT_TRE_SLACK;
+    let scratch_cap = (fn_meta.old_len as usize) + OPT_TRE_SLACK;
     let mut did_tre = false;
     if !has_alloca && fn_meta.param_count <= 4 && live >= 3 {
         let mut tail_idx: Option<(usize, u8)> = None;
@@ -834,6 +834,9 @@ pub(super) fn pass_post_cfg(
     // 3d1. Opt v10-C: Contiguous call-arg copy-run coalescing (1:1 mirror of `opt_coalesce_call_arg_runs`).
     live = coalesce_call_arg_runs(scratch_code, base, live, &mut old_to_new);
 
+    // 3d1b. Opt v14-C: Invert `COND_BR -> +2; JMP T` -> `!COND_BR -> T` before LICM & backedge inversion.
+    live = super::pass_post_v14::opt_invert_branch_over_jmp(scratch_code, base, live, &mut old_to_new);
+
     // 3d2. Inner-loop multi-word `OP_LOAD_IMM` / `OP_LOAD_HI32` LICM (1:1 mirror of `opt_hoist_loop_consts`).
     if live >= 5 && live <= OPT_MAX_FN_INSNS {
         hoist_loop_consts(scratch_code, base, live, fn_meta.param_count, &mut max_reg_plus1);
@@ -885,10 +888,39 @@ pub(super) fn pass_post_cfg(
         scratch_cap,
     );
 
+    // 3e5b. Opt v14-F1..3 + 14-D: Post-LICM const-branch fold, redundant guard/post-loop BCE, and read-only box SROA.
+    live = super::pass_post_v14_cfg::opt_post_v14_quicksort_and_const_br(
+        scratch_code,
+        base,
+        live,
+        fn_meta.param_count,
+        &mut old_to_new,
+    );
+    live = super::pass_post_v14::opt_sroa_readonly_box_alloca(
+        scratch_code,
+        base,
+        live,
+        fn_meta.param_count,
+        &mut old_to_new,
+    );
+
     // 3e6. Opt v13-C: Non-escaping small-`ALLOCA` SROA (`&str` literals, `Option`/`Result`, `Vec3`).
     live = super::pass_loop_ext::opt_sroa_local_alloca(scratch_code, base, live, fn_meta.param_count, &mut old_to_new);
 
+    // 3e7. Opt v14-E: Basic-block CSE for repeated `LOAD_IMM + MADD` base pointers (unlocks `LDP64`/`STP64`).
+    live = super::pass_post_v14::opt_cse_madd_base_ptrs(scratch_code, base, live, &mut max_reg_plus1, &mut old_to_new);
+
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `opt_fuse_ldp_stp`).
     live = fuse_ldp_stp(scratch_code, base, live, &mut old_to_new);
+
+    // 3g. Opt v14-F4: Tail-recursion loop invariant `OP_LDP64` + `OP_BOUNDS_CHK` backedge retargeting.
+    super::pass_post_v14_cfg::opt_hoist_tail_loop_ldp_bce(
+        scratch_code,
+        base,
+        live,
+        fn_meta.old_pc,
+        fn_meta.param_count,
+        &mut max_reg_plus1,
+    );
     (live, max_reg_plus1, false)
 }

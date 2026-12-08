@@ -2,10 +2,16 @@
 
 use super::analysis::{insn_def, insn_reads, replace_reg_reads};
 use super::inline_pass::scan_max_reg_plus1;
-use super::{OPT_TRACK_REGS, OptFnMeta};
+use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS, OptFnMeta};
 use crate::bytecode::*;
 
-pub(super) fn pass_slice_header_promo(scratch_code: &mut [u64], base: usize, n: usize, fn_meta: OptFnMeta) {
+pub(super) fn pass_slice_header_promo(
+    scratch_code: &mut [u64],
+    base: usize,
+    mut n: usize,
+    scratch_cap: usize,
+    fn_meta: OptFnMeta,
+) -> usize {
     let mut block0_end = n;
     let mut has_call_24a = false;
     let mut backedge_to_0 = false;
@@ -20,9 +26,9 @@ pub(super) fn pass_slice_header_promo(scratch_code: &mut [u64], base: usize, n: 
                 block0_end = pc + 1;
             }
             let t = (pc as i32) + imm;
-            if t == 0 {
+            if t <= 0 {
                 backedge_to_0 = true;
-            } else if t > 0 && (t as usize) < block0_end {
+            } else if (t as usize) < block0_end {
                 block0_end = t as usize;
             }
         } else if matches!(op, OP_RET | OP_RET_VOID | OP_TRAP) {
@@ -77,6 +83,9 @@ pub(super) fn pass_slice_header_promo(scratch_code: &mut [u64], base: usize, n: 
                     if last_ptr_reg != 255 {
                         if (matches!(op, OP_LOAD_IDX64 | OP_LOAD_IDX8) && b == last_ptr_reg)
                             || (matches!(op, OP_STORE_IDX64 | OP_STORE_IDX8) && a == last_ptr_reg)
+                            || (op == OP_MADD && ((imm as u32 & 0xFF) as u8) == last_ptr_reg)
+                            || (op == OP_ADD_SHL && b == last_ptr_reg)
+                            || (op == OP_ADD && (b == last_ptr_reg || c == last_ptr_reg))
                         {
                             used_as_slice = true;
                         }
@@ -96,6 +105,60 @@ pub(super) fn pass_slice_header_promo(scratch_code: &mut [u64], base: usize, n: 
             }
             if !p_ok || !used_as_slice || n_ld0 == 0 || n_ld8 == 0 || (n_ld0 + n_ld8) < 3 {
                 continue;
+            }
+            // Opt v14-A: If one half of the slice header (`ptr` or `len`) is loaded in entry block 0
+            // and the other half is only reloaded >= 2 times inside loops, hoist-insert the missing
+            // half right next to the entry load (zero branch-offset changes; fuses into `OP_LDP64`!).
+            if first_pc0 == usize::MAX
+                && n_ld0 >= 2
+                && first_pc8 < block0_end
+                && n + 1 <= scratch_cap
+                && n + 1 <= OPT_MAX_FN_INSNS
+                && max_reg_24a < OPT_TRACK_REGS
+            {
+                let r_hold = max_reg_24a as u8;
+                max_reg_24a += 1;
+                let ins_pc = first_pc8;
+                let mut carry = encode_insn(OP_LOAD64, r_hold, p, 0, 0);
+                for i in ins_pc..=n {
+                    let tmp = if i < n { scratch_code[base + i] } else { 0 };
+                    scratch_code[base + i] = carry;
+                    carry = tmp;
+                }
+                n += 1;
+                block0_end += 1;
+                first_pc8 += 1;
+                for pc in (ins_pc + 1)..n {
+                    let (op, a, b, _, imm) = decode_insn(scratch_code[base + pc]);
+                    if op == OP_LOAD64 && b == p && imm == 0 {
+                        scratch_code[base + pc] = encode_insn(OP_MOV, a, r_hold, 0, 0);
+                    }
+                }
+            } else if first_pc8 == usize::MAX
+                && n_ld8 >= 2
+                && first_pc0 < block0_end
+                && n + 1 <= scratch_cap
+                && n + 1 <= OPT_MAX_FN_INSNS
+                && max_reg_24a < OPT_TRACK_REGS
+            {
+                let r_hold = max_reg_24a as u8;
+                max_reg_24a += 1;
+                let ins_pc = first_pc0;
+                let mut carry = encode_insn(OP_LOAD64, r_hold, p, 0, 8);
+                for i in ins_pc..=n {
+                    let tmp = if i < n { scratch_code[base + i] } else { 0 };
+                    scratch_code[base + i] = carry;
+                    carry = tmp;
+                }
+                n += 1;
+                block0_end += 1;
+                first_pc0 += 1;
+                for pc in (ins_pc + 1)..n {
+                    let (op, a, b, _, imm) = decode_insn(scratch_code[base + pc]);
+                    if op == OP_LOAD64 && b == p && imm == 8 {
+                        scratch_code[base + pc] = encode_insn(OP_MOV, a, r_hold, 0, 0);
+                    }
+                }
             }
             let mut slots = [(usize::MAX, 0i32); 2];
             let mut slot_cnt = 0usize;
@@ -174,4 +237,5 @@ pub(super) fn pass_slice_header_promo(scratch_code: &mut [u64], base: usize, n: 
             }
         }
     }
+    n
 }

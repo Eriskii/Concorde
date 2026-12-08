@@ -141,6 +141,21 @@ fn bench_native_runtime_vs_rustc() {
     let fp_raw = compile_full_verbatim_pipeline(&fp_full, true).expect("Eris fp failed");
     let fp_prog = erisrustcompiler::opt::optimize_cpu_reference(&fp_raw);
     let fp_metas = build_fn_metas(&fp_prog).unwrap();
+    if std::env::var("ERIS_DUMP_FP_MIR").is_ok() {
+        for (idx, m) in fp_metas.iter().enumerate() {
+            println!(
+                "FP fn#{} pc={} len={} params={} fp_mask=0x{:x} max_regs={} flags=0x{:x}",
+                idx,
+                m.pc,
+                m.code_len,
+                m.param_count & 0x1FF,
+                m.param_count >> 9,
+                m.max_regs & 0xFFFF,
+                m.max_regs >> 16
+            );
+        }
+        println!("{}", vm::disassemble(&fp_prog));
+    }
     let fp_dregs: u32 = fp_metas.iter().map(|m| (m.param_count >> 9).count_ones()).sum();
     let fp_arm = Arm64Backend::compile_cpu_reference(&fp_prog).expect("ARM64 fp failed");
     let fp_words = fp_arm.words.len();

@@ -694,17 +694,17 @@ pub(super) fn opt_sroa_local_alloca(
                 break;
             }
             if qop == OP_STORE64 && qa == ra {
-                if qb == ra || qimm < 0 || qimm > 56 || (qimm & 7) != 0 {
+                if qb == ra || qimm < 0 || qimm > 56 || qimm + 8 > sz || (qimm & 7) != 0 {
                     ok = false;
                     break;
                 }
             } else if qop == OP_STP64 && qa == ra {
-                if qb == ra || qc == ra || qimm < 0 || qimm > 48 || (qimm & 7) != 0 {
+                if qb == ra || qc == ra || qimm < 0 || qimm > 48 || qimm + 16 > sz || (qimm & 7) != 0 {
                     ok = false;
                     break;
                 }
             } else if qop == OP_LOAD64 && qb == ra {
-                if qimm < 0 || qimm > 56 || (qimm & 7) != 0 {
+                if qimm < 0 || qimm > 56 || qimm + 8 > sz || (qimm & 7) != 0 {
                     ok = false;
                     break;
                 }
@@ -732,7 +732,9 @@ pub(super) fn opt_sroa_local_alloca(
         for pass_idx in 0..2 {
             def_kind.fill(0);
             reg_ver.fill(0);
-            slot_kind.fill(0);
+            // `OP_ALLOCA` deterministically zero-initializes all `[0..sz)` bytes in VM & ARM64.
+            slot_kind.fill(1);
+            slot_imm.fill(0);
             for q in (ap + 1)..blk_end {
                 let qw = code[base + q];
                 let (qop, qa, qb, qc, qimm) = decode_insn(qw);

@@ -503,3 +503,151 @@ fn test_opt_m41_two_round_inline_recursive_guard_sroa_licm_and_fcmp_zero() {
         assert_eq!(jit.call("fcmp_zero_fn", &[bits, 111, 222]).unwrap(), e, "jit x={x}");
     }
 }
+
+/// Milestone 43 (Optimizer v14): Slice-header entry hoist, `OP_FNEG`/`OP_FABS` const fold,
+/// outer-loop IV BCE, zero-init `ALLOCA` SROA, branch-over-`JMP` inversion (NaN-exact) + multi-branch
+/// LICM, read-only box `ALLOCA` SROA (preserving field-0 loads & across-branch uses), basic-block
+/// `MADD` base-pointer CSE, post-LICM const-branch fold, dominating redundant `CMP_JZ` & post-loop
+/// monotonic sub-IV BCE, and tail-loop `LDP64`+`BCE` hoisting.
+#[test]
+fn test_opt_m43_v14_passes_and_safety() {
+    let two_bits = 2.0f64.to_bits();
+    let neg3_bits = (-3.0f64).to_bits();
+    let fn1 = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, two_bits as u32 as i32),
+        encode_insn(OP_LOAD_HI32, 1, 0, 0, (two_bits >> 32) as u32 as i32),
+        encode_insn(OP_FNEG, 1, 1, 0, 0),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, neg3_bits as u32 as i32),
+        encode_insn(OP_LOAD_HI32, 2, 0, 0, (neg3_bits >> 32) as u32 as i32),
+        encode_insn(OP_FABS, 2, 2, 0, 0),
+        encode_insn(OP_FADD, 3, 1, 2, 0),
+        encode_insn(OP_CMP_JZ, 0, 3, CMP_COND_GT | CMP_FLAG_FLOAT, 2),
+        encode_insn(OP_JMP, 0, 0, 0, 3),
+        encode_insn(OP_LOAD_IMM, 0, 0, 0, 10),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 0, 0, 0, 20),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    let fn2 = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 16),
+        encode_insn(OP_STORE64, 1, 0, 0, 0),
+        encode_insn(OP_LOAD64, 2, 1, 0, 0),
+        encode_insn(OP_LOAD64, 3, 1, 0, 8),
+        encode_insn(OP_ADD, 0, 2, 3, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    let fn3 = vec![
+        encode_insn(OP_ALLOCA, 1, 0, 0, 16),
+        encode_insn(OP_STORE64, 1, 0, 0, 0),
+        encode_insn(OP_ADD_IMM, 3, 0, 0, 7),
+        encode_insn(OP_STORE64, 1, 3, 0, 8),
+        encode_insn(OP_ALLOCA, 2, 0, 0, 8),
+        encode_insn(OP_STORE64, 2, 1, 0, 0),
+        encode_insn(OP_MOV, 1, 2, 0, 0),
+        encode_insn(OP_LOAD64, 4, 1, 0, 0),
+        encode_insn(OP_LOAD64, 5, 4, 0, 0),
+        encode_insn(OP_CMP_JZ, 5, 0, CMP_COND_GT | CMP_FLAG_IMM8, 2),
+        encode_insn(OP_LOAD64, 6, 4, 0, 8),
+        encode_insn(OP_RET, 6, 0, 0, 0),
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    let pc_fn4 = (fn1.len() + fn2.len() + fn3.len()) as i32;
+    let fn4 = vec![
+        encode_insn(OP_LOAD64, 1, 0, 0, 8),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 0),
+        encode_insn(OP_CMP_JZ, 3, 1, CMP_COND_LT, 18),
+        encode_insn(OP_LOAD_IMM, 4, 0, 0, 0),
+        encode_insn(OP_CMP_JZ, 4, 1, CMP_COND_LT, 14),
+        encode_insn(OP_BOUNDS_CHK, 3, 1, 0, 0),
+        encode_insn(OP_LOAD64, 5, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 6, 0, 0, 16),
+        encode_insn(OP_MADD, 6, 3, 6, 5),
+        encode_insn(OP_LOAD64, 7, 6, 0, 0),
+        encode_insn(OP_LOAD64, 5, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 6, 0, 0, 16),
+        encode_insn(OP_MADD, 6, 3, 6, 5),
+        encode_insn(OP_LOAD64, 8, 6, 0, 8),
+        encode_insn(OP_ADD, 7, 7, 8, 0),
+        encode_insn(OP_ADD, 2, 2, 7, 0),
+        encode_insn(OP_ADD_IMM, 4, 4, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -13),
+        encode_insn(OP_ADD_IMM, 3, 3, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -17),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+    let fn5 = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 32),
+        encode_insn(OP_STORE64, 2, 0, 0, 0),
+        encode_insn(OP_STORE64, 2, 1, 0, 8),
+        encode_insn(OP_ADD_IMM, 3, 0, 0, 10),
+        encode_insn(OP_STORE64, 2, 3, 0, 16),
+        encode_insn(OP_ADD_IMM, 3, 1, 0, 20),
+        encode_insn(OP_STORE64, 2, 3, 0, 24),
+        encode_insn(OP_ALLOCA, 4, 0, 0, 16),
+        encode_insn(OP_STORE64, 4, 2, 0, 0),
+        encode_insn(OP_LOAD_IMM, 5, 0, 0, 2),
+        encode_insn(OP_STORE64, 4, 5, 0, 8),
+        encode_insn(OP_CALL, 0, 4, 1, pc_fn4),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![
+        ("fneg_fabs_and_br_inv", 1, 4, fn1),
+        ("zero_init_sroa", 1, 4, fn2),
+        ("box_sroa_field0", 1, 7, fn3),
+        ("sum_pairs_madd", 1, 9, fn4),
+        ("driver_m43", 2, 6, fn5),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Ok(mut ctx) = MetalContext::new(&[("scan.metal", scan::SHADER_SCAN)], scan::SCAN_KERNELS) {
+        ctx.add_library("opt", &[("opt.metal", OPT_SHADER_SRC)], OPT_KERNELS).expect("Metal opt library");
+        let gpu_opt = optimize_on_ctx(&ctx, &prog).expect("GPU opt failed").0;
+        assert_eq!(opt.code, gpu_opt.code, "M43 GPU optimizer != CPU reference!");
+    }
+
+    let c1 = fn_code(&opt, "fneg_fabs_and_br_inv");
+    assert_eq!(count_op(c1, OP_FNEG), 0, "14: expected OP_FNEG folded:\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(c1, OP_FABS), 0, "14: expected OP_FABS folded:\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(c1, OP_JMP), 0, "14-C: expected branch-over-JMP inverted:\n{}", vm::disassemble(&opt));
+    assert_eq!(
+        count_op(fn_code(&opt, "zero_init_sroa"), OP_ALLOCA),
+        0,
+        "14: expected zero-init ALLOCA SROA:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(fn_code(&opt, "box_sroa_field0"), OP_ALLOCA),
+        1,
+        "14-D: expected 8B box ALLOCA eliminated while keeping 16B struct ALLOCA:\n{}",
+        vm::disassemble(&opt)
+    );
+    let c4 = fn_code(&opt, "sum_pairs_madd");
+    assert_eq!(count_op(c4, OP_BOUNDS_CHK), 0, "14-B: expected outer-loop BCE:\n{}", vm::disassemble(&opt));
+    assert_eq!(
+        count_op(c4, OP_LDP64),
+        1,
+        "14-A: expected slice-header hoisted & LDP64-fused:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(count_op(c4, OP_MADD), 1, "14-E: expected duplicate MADD CSE'd to 1:\n{}", vm::disassemble(&opt));
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &x in &[-5.0f64, 0.0, 1.0, 1.0001, 5.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        let bits = x.to_bits() as i64;
+        let e = vm::execute(&prog, "fneg_fabs_and_br_inv", &[bits]).unwrap();
+        assert_eq!(vm::execute(&opt, "fneg_fabs_and_br_inv", &[bits]).unwrap(), e, "vm x={x}");
+        assert_eq!(jit.call("fneg_fabs_and_br_inv", &[bits]).unwrap(), e, "jit x={x}");
+    }
+    for &n in &[-3i64, 0, 5, 42] {
+        for name in ["zero_init_sroa", "box_sroa_field0"] {
+            let e = vm::execute(&prog, name, &[n]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[n]).unwrap(), e, "vm {name}({n})");
+            assert_eq!(jit.call(name, &[n]).unwrap(), e, "jit {name}({n})");
+        }
+    }
+    for &(a, b) in &[(3i64, 4i64), (-7, 19), (100, 200)] {
+        let e = vm::execute(&prog, "driver_m43", &[a, b]).unwrap();
+        assert_eq!(vm::execute(&opt, "driver_m43", &[a, b]).unwrap(), e);
+        assert_eq!(jit.call("driver_m43", &[a, b]).unwrap(), e);
+    }
+}

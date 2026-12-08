@@ -224,16 +224,22 @@ pub(super) fn hoist_loop_consts(code: &mut [u64], base: usize, live: usize, para
             continue;
         }
 
-        // Scan straight-line prefix of loop header block `(hdr + 1)..back_pc` for multi-word immediates.
+        // Scan `(hdr + 1)..back_pc` for multi-word immediates: Case 1 (reuse dst) stays in straight-line
+        // prefix; Case 2 (fresh HW reg) also hoists across internal branches (e.g. Mandelbrot escape check).
         let mut pc = hdr + 1;
+        let mut in_prefix = true;
         while pc < back_pc && hoisted < 4 {
             if is_bit(&tgt_bits, pc) {
-                break;
+                in_prefix = false;
+                pc += 1;
+                continue;
             }
             let w = code[base + pc];
             let (op, dst, _, _, imm) = decode_insn(w);
             if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ | OP_RET | OP_RET_VOID | OP_TRAP) {
-                break;
+                in_prefix = false;
+                pc += 1;
+                continue;
             }
             let has_hi32 = op == OP_LOAD_IMM && pc + 1 < back_pc && !is_bit(&tgt_bits, pc + 1) && {
                 let (nop, na, _, _, _) = decode_insn(code[base + pc + 1]);
@@ -245,10 +251,10 @@ pub(super) fn hoist_loop_consts(code: &mut [u64], base: usize, live: usize, para
                 continue;
             }
 
-            // Case 1 (0 extra regs): reuse `dst` if never read in `hdr..pc`, never redefined in `hdr..=back_pc`,
-            // no branch exits outside `hdr..=(back_pc + 1)`, and dead at loop exit `back_pc + 1`.
+            // Case 1 (0 extra regs): reuse `dst` if in straight-line prefix, never read in `hdr..pc`,
+            // never redefined in `hdr..=back_pc`, no branch exits outside `hdr..=(back_pc+1)`, dead at exit.
             let mut did_hoist = false;
-            if (dst as u32) >= param_count {
+            if in_prefix && (dst as u32) >= param_count {
                 let mut c1_ok = true;
                 for q in hdr..pc {
                     if insn_reads(code[base + q], dst) {

@@ -203,13 +203,24 @@ static uint opt_loop_bce_and_sr(
                     }
                 }
             }
-        } else if (cc == CMP_COND_LT && !has_inner_back && !opt_is_bit(tgt_bits, hdr)) {
+        } else if (cc == CMP_COND_LT) {
             uint hi_r = bb;
             bool hi_inv = true;
             for (uint q = body; q < back; q++) {
                 if (opt_sr_modifies_reg(code[base + q], hi_r)) { hi_inv = false; break; }
             }
             if (!hi_inv) continue;
+            // Opt v14-B: Canonical loop IV BCE (`iv < hi_r`), including outer loops with inner loops.
+            if ((bc & CMP_FLAG_UNSIGNED) != 0u || opt_sr_iv_lower_bound(code, base, live, tgt_bits, hdr, iv) >= 0L) {
+                for (uint q = body; q < back - 1u; q++) {
+                    ulong qw = code[base + q];
+                    if (opt_op(qw) == OP_BOUNDS_CHK && opt_c(qw) == 0u && opt_a(qw) == iv && opt_b(qw) == hi_r) {
+                        code[base + q] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        eliminated_bce = true;
+                    }
+                }
+            }
+            if (has_inner_back || opt_is_bit(tgt_bits, hdr)) continue;
             uint iv_init_reg = 0xFFu;
             long iv_init_imm = -1L;
             uint len_reg = 0xFFu;

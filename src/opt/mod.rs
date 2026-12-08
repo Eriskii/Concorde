@@ -32,6 +32,8 @@ mod pass_loop_ext;
 mod pass_loop_sr;
 mod pass_mem;
 mod pass_post_cfg;
+mod pass_post_v14;
+mod pass_post_v14_cfg;
 mod pass_regalloc;
 mod pass_slice_promo;
 mod post_helpers;
@@ -58,6 +60,10 @@ pub const OPT_SHADER_SRC: &str = concat!(
     include_str!("../shaders/opt/pass_loop_sr.metal"),
     "\n",
     include_str!("../shaders/opt/pass_loop_ext.metal"),
+    "\n",
+    include_str!("../shaders/opt/pass_post_v14.metal"),
+    "\n",
+    include_str!("../shaders/opt/pass_post_v14_cfg.metal"),
     "\n",
     include_str!("../shaders/opt/pass_slice_promo.metal"),
     "\n",
@@ -346,10 +352,11 @@ fn optimize_one_fn(scratch_code: &mut [u64], fn_meta: OptFnMeta) -> (u32, u32) {
     use inline_pass::{clr_bit, is_bit, set_bit};
 
     let base = fn_meta.old_pc as usize;
-    let n = fn_meta.old_len as usize;
+    let mut n = fn_meta.old_len as usize;
     if n == 0 || n > OPT_MAX_FN_INSNS {
         return (fn_meta.old_len, fn_meta.old_max_regs);
     }
+    let scratch_cap = n + OPT_TRE_SLACK;
 
     let mut st = OptIterState::new();
     // 1. Mark basic-block leaders & actual branch targets, and single-def constants.
@@ -425,7 +432,40 @@ fn optimize_one_fn(scratch_code: &mut [u64], fn_meta: OptFnMeta) -> (u32, u32) {
     for iter_idx in 0..3 {
         st.iter_idx = iter_idx;
         if iter_idx == 1 && fn_meta.param_count > 0 {
-            pass_slice_promo::pass_slice_header_promo(scratch_code, base, n, fn_meta);
+            let new_n = pass_slice_promo::pass_slice_header_promo(scratch_code, base, n, scratch_cap, fn_meta);
+            if new_n != n {
+                n = new_n;
+                st.leader_bits.fill(0);
+                st.target_bits.fill(0);
+                set_bit(&mut st.leader_bits, 0);
+                set_bit(&mut st.target_bits, 0);
+                st.backedge_to_0 = false;
+                for pc in 0..n {
+                    let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
+                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
+                        let t = (pc as i32) + imm;
+                        if t >= 0 && (t as usize) < n {
+                            if t == 0 {
+                                st.backedge_to_0 = true;
+                            }
+                            set_bit(&mut st.leader_bits, t as usize);
+                            set_bit(&mut st.target_bits, t as usize);
+                        }
+                        if pc + 1 < n {
+                            set_bit(&mut st.leader_bits, pc + 1);
+                        }
+                    } else if matches!(op, OP_RET | OP_RET_VOID | OP_TRAP) && pc + 1 < n {
+                        set_bit(&mut st.leader_bits, pc + 1);
+                    }
+                }
+                st.entry_end_pc = n;
+                for pc in 1..n {
+                    if is_bit(&st.leader_bits, pc) {
+                        st.entry_end_pc = pc;
+                        break;
+                    }
+                }
+            }
         }
         analysis::count_uses(scratch_code, base, n, &st.leader_bits, &mut st.use_cnt);
         st.last_def_pc.fill(0);

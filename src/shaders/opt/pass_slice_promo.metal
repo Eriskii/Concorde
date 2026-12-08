@@ -1,10 +1,11 @@
 // Pass 2a-pre: Read-only fat-pointer slice-header parameter promotion (`LOAD64 [param + 0/8]`).
 
 __attribute__((noinline))
-static void opt_pass_slice_header_promo(
+static uint opt_pass_slice_header_promo(
     device ulong* scratch_code,
     uint          base,
     uint          n,
+    uint          scratch_cap,
     OptFnMeta     fn
 ) {
     uint block0_end = n;
@@ -20,9 +21,9 @@ static void opt_pass_slice_header_promo(
         if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
             if (pc + 1u < block0_end) block0_end = pc + 1u;
             int t = int(pc) + opt_imm(w);
-            if (t == 0) {
+            if (t <= 0) {
                 backedge_to_0 = true;
-            } else if (t > 0 && uint(t) < block0_end) {
+            } else if (uint(t) < block0_end) {
                 block0_end = uint(t);
             }
         } else if (op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) {
@@ -71,7 +72,10 @@ static void opt_pass_slice_header_promo(
                 } else {
                     if (last_ptr_reg != 255u) {
                         if (((op == OP_LOAD_IDX64 || op == OP_LOAD_IDX8) && b == last_ptr_reg) ||
-                            ((op == OP_STORE_IDX64 || op == OP_STORE_IDX8) && a == last_ptr_reg)) {
+                            ((op == OP_STORE_IDX64 || op == OP_STORE_IDX8) && a == last_ptr_reg) ||
+                            (op == OP_MADD && (as_type<uint>(imm) & 0xFFu) == last_ptr_reg) ||
+                            (op == OP_ADD_SHL && b == last_ptr_reg) ||
+                            (op == OP_ADD && (b == last_ptr_reg || c == last_ptr_reg))) {
                             used_as_slice = true;
                         }
                         if (opt_insn_def(w) == last_ptr_reg) last_ptr_reg = 255u;
@@ -86,6 +90,48 @@ static void opt_pass_slice_header_promo(
             }
             if (!p_ok || !used_as_slice || n_ld0 == 0u || n_ld8 == 0u || (n_ld0 + n_ld8) < 3u) {
                 continue;
+            }
+            // Opt v14-A: Hoist-insert missing half of slice header right next to entry-block load.
+            if (first_pc0 == 0xFFFFFFFFu && n_ld0 >= 2u && first_pc8 < block0_end &&
+                n + 1u <= scratch_cap && n + 1u <= OPT_MAX_FN_INSNS && max_reg_24a < OPT_TRACK_REGS) {
+                uint r_hold = max_reg_24a;
+                max_reg_24a++;
+                uint ins_pc = first_pc8;
+                ulong carry = encode_insn(OP_LOAD64, r_hold, p, 0u, 0);
+                for (uint i = ins_pc; i <= n; i++) {
+                    ulong tmp = (i < n) ? scratch_code[base + i] : 0UL;
+                    scratch_code[base + i] = carry;
+                    carry = tmp;
+                }
+                n++;
+                block0_end++;
+                first_pc8++;
+                for (uint pc = ins_pc + 1u; pc < n; pc++) {
+                    ulong w = scratch_code[base + pc];
+                    if (opt_op(w) == OP_LOAD64 && opt_b(w) == p && opt_imm(w) == 0) {
+                        scratch_code[base + pc] = encode_insn(OP_MOV, opt_a(w), r_hold, 0u, 0);
+                    }
+                }
+            } else if (first_pc8 == 0xFFFFFFFFu && n_ld8 >= 2u && first_pc0 < block0_end &&
+                       n + 1u <= scratch_cap && n + 1u <= OPT_MAX_FN_INSNS && max_reg_24a < OPT_TRACK_REGS) {
+                uint r_hold = max_reg_24a;
+                max_reg_24a++;
+                uint ins_pc = first_pc0;
+                ulong carry = encode_insn(OP_LOAD64, r_hold, p, 0u, 8);
+                for (uint i = ins_pc; i <= n; i++) {
+                    ulong tmp = (i < n) ? scratch_code[base + i] : 0UL;
+                    scratch_code[base + i] = carry;
+                    carry = tmp;
+                }
+                n++;
+                block0_end++;
+                first_pc0++;
+                for (uint pc = ins_pc + 1u; pc < n; pc++) {
+                    ulong w = scratch_code[base + pc];
+                    if (opt_op(w) == OP_LOAD64 && opt_b(w) == p && opt_imm(w) == 8) {
+                        scratch_code[base + pc] = encode_insn(OP_MOV, opt_a(w), r_hold, 0u, 0);
+                    }
+                }
             }
             uint slot_pc[2];
             int  slot_off[2];
@@ -160,4 +206,5 @@ static void opt_pass_slice_header_promo(
             }
         }
     }
+    return n;
 }

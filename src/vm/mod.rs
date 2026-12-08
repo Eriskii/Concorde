@@ -191,7 +191,8 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 pc += 1;
             }
             OP_ADD => {
-                regs[fp + a] = regs[fp + b].wrapping_add(regs[fp + c]);
+                let v = regs[fp + b].wrapping_add(regs[fp + c]);
+                regs[fp + a] = if imm == 1 { (v as u32) as u64 as i64 } else { v };
                 pc += 1;
             }
             OP_ADD_IMM => {
@@ -199,11 +200,13 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 pc += 1;
             }
             OP_SUB => {
-                regs[fp + a] = regs[fp + b].wrapping_sub(regs[fp + c]);
+                let v = regs[fp + b].wrapping_sub(regs[fp + c]);
+                regs[fp + a] = if imm == 1 { (v as u32) as u64 as i64 } else { v };
                 pc += 1;
             }
             OP_MUL => {
-                regs[fp + a] = regs[fp + b].wrapping_mul(regs[fp + c]);
+                let v = regs[fp + b].wrapping_mul(regs[fp + c]);
+                regs[fp + a] = if imm == 1 { (v as u32) as u64 as i64 } else { v };
                 pc += 1;
             }
             OP_DIV => {
@@ -223,15 +226,18 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 pc += 1;
             }
             OP_BIT_AND => {
-                regs[fp + a] = regs[fp + b] & regs[fp + c];
+                let v = regs[fp + b] & regs[fp + c];
+                regs[fp + a] = if imm == 1 { (v as u32) as u64 as i64 } else { v };
                 pc += 1;
             }
             OP_BIT_OR => {
-                regs[fp + a] = regs[fp + b] | regs[fp + c];
+                let v = regs[fp + b] | regs[fp + c];
+                regs[fp + a] = if imm == 1 { (v as u32) as u64 as i64 } else { v };
                 pc += 1;
             }
             OP_BIT_XOR => {
-                regs[fp + a] = regs[fp + b] ^ regs[fp + c];
+                let v = regs[fp + b] ^ regs[fp + c];
+                regs[fp + a] = if imm == 1 { (v as u32) as u64 as i64 } else { v };
                 pc += 1;
             }
             OP_SHL => {
@@ -315,7 +321,8 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 pc += 1;
             }
             OP_BIT_BIC => {
-                regs[fp + a] = regs[fp + b] & !regs[fp + c];
+                let v = regs[fp + b] & !regs[fp + c];
+                regs[fp + a] = if imm == 1 { (v as u32) as u64 as i64 } else { v };
                 pc += 1;
             }
             OP_ADD_SHL => {
@@ -478,6 +485,24 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 let val = regs[fp + b];
                 let bytes = resolve_write_slice(&mut stack, &mut heap, addr, 8, pc)?;
                 bytes.copy_from_slice(&val.to_le_bytes());
+                pc += 1;
+            }
+            OP_LDP64 => {
+                let base_addr = regs[fp + b].wrapping_add(imm as i64);
+                let bytes = resolve_read_slice(&stack, rodata, &heap, base_addr, 16, pc)?;
+                let v0 = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                let v1 = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                regs[fp + a] = v0;
+                regs[fp + c] = v1;
+                pc += 1;
+            }
+            OP_STP64 => {
+                let base_addr = regs[fp + a].wrapping_add(imm as i64);
+                let v0 = regs[fp + b];
+                let v1 = regs[fp + c];
+                let bytes = resolve_write_slice(&mut stack, &mut heap, base_addr, 16, pc)?;
+                bytes[0..8].copy_from_slice(&v0.to_le_bytes());
+                bytes[8..16].copy_from_slice(&v1.to_le_bytes());
                 pc += 1;
             }
             OP_LOAD8 => {

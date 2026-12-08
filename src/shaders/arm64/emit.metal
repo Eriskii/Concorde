@@ -161,6 +161,10 @@ kernel void arm64_emit_code(
             else if (op == OP_SHL)     insn = a64_lslv(ra, rb, rc);
             else if (op == OP_SHR)     insn = a64_asrv(ra, rb, rc);
             else                       insn = a64_lsrv(ra, rb, rc);
+            if (imm == 1 && (op == OP_ADD || op == OP_SUB || op == OP_MUL ||
+                             op == OP_BIT_AND || op == OP_BIT_OR || op == OP_BIT_XOR || op == OP_BIT_BIC)) {
+                insn &= 0x7FFFFFFFu;
+            }
             arm64_words[pos++] = insn;
             a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             break;
@@ -699,6 +703,56 @@ kernel void arm64_emit_code(
                 arm64_words[pos++] = a64_str_uoff(rb, 9u, 0u);
             }
             break;
+
+        case OP_LDP64: {
+            uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 11u);
+            int slot = imm >> 3;
+            bool fp_a = a64_is_fp_reg(fn, a);
+            bool fp_c = a64_is_fp_reg(fn, c);
+            if (fp_a && fp_c) {
+                arm64_words[pos++] = a64_ldp_d_off(a64_fp_hw_reg(a), a64_fp_hw_reg(c), rb, slot);
+            } else if (!fp_a && !fp_c) {
+                uint ra = a64_dst_vr(fn, a, 9u);
+                uint rc = a64_dst_vr(fn, c, 10u);
+                arm64_words[pos++] = a64_ldp_off(ra, rc, rb, slot);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+                a64_emit_store_vr(arm64_words, pos, fn, c, rc);
+            } else if (fp_a) {
+                arm64_words[pos++] = a64_ldr_d_uoff(a64_fp_hw_reg(a), rb, uint(slot));
+                uint rc = a64_dst_vr(fn, c, 10u);
+                arm64_words[pos++] = a64_ldr_uoff(rc, rb, uint(slot) + 1u);
+                a64_emit_store_vr(arm64_words, pos, fn, c, rc);
+            } else {
+                uint ra = a64_dst_vr(fn, a, 9u);
+                arm64_words[pos++] = a64_ldr_uoff(ra, rb, uint(slot));
+                arm64_words[pos++] = a64_ldr_d_uoff(a64_fp_hw_reg(c), rb, uint(slot) + 1u);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            }
+            break;
+        }
+
+        case OP_STP64: {
+            uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 11u);
+            int slot = imm >> 3;
+            bool fp_b = a64_is_fp_reg(fn, b);
+            bool fp_c = a64_is_fp_reg(fn, c);
+            if (fp_b && fp_c) {
+                arm64_words[pos++] = a64_stp_d_off(a64_fp_hw_reg(b), a64_fp_hw_reg(c), ra, slot);
+            } else if (!fp_b && !fp_c) {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                uint rc = a64_emit_load_vr(arm64_words, pos, fn, c, 10u);
+                arm64_words[pos++] = a64_stp_off(rb, rc, ra, slot);
+            } else if (fp_b) {
+                uint rc = a64_emit_load_vr(arm64_words, pos, fn, c, 10u);
+                arm64_words[pos++] = a64_str_d_uoff(a64_fp_hw_reg(b), ra, uint(slot));
+                arm64_words[pos++] = a64_str_uoff(rc, ra, uint(slot) + 1u);
+            } else {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                arm64_words[pos++] = a64_str_uoff(rb, ra, uint(slot));
+                arm64_words[pos++] = a64_str_d_uoff(a64_fp_hw_reg(c), ra, uint(slot) + 1u);
+            }
+            break;
+        }
 
         case OP_LOAD_IDX64: {
             uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);

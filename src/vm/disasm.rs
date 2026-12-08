@@ -159,6 +159,15 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                     let wbits = if c != 0 { 32 } else { 64 };
                     out.push_str(&format!("  {:05}: {:12} r{}, r{} ({}b)\n", pc, name, a, b, wbits));
                 }
+                OP_LDP64 => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{}, [r{} {:+}]\n", pc, name, a, c, b, imm));
+                }
+                OP_STP64 => {
+                    out.push_str(&format!("  {:05}: {:12} [r{} {:+}], r{}, r{}\n", pc, name, a, imm, b, c));
+                }
+                OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_BIT_BIC if imm == 1 => {
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{} (32b)\n", pc, name, a, b, c));
+                }
                 _ => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}\n", pc, name, a, b, c));
                 }

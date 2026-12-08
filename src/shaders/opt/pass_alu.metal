@@ -360,11 +360,12 @@ static bool opt_step_alu(
                 if (np < n && !opt_is_bit(st.leader_bits, np)) {
                     ulong nw = scratch_code[base + np];
                     uint nop = opt_op(nw), na = opt_a(nw), nb = opt_b(nw), nc = opt_c(nw);
+                    int nimm = opt_imm(nw);
                     uint other = 0xFFFFFFFFu;
                     uint fimm = s;
-                    if (nop == OP_ADD && ((nb == a && nc != a) || (nc == a && nb != a))) {
+                    if (nimm == 0 && nop == OP_ADD && ((nb == a && nc != a) || (nc == a && nb != a))) {
                         other = (nb == a) ? nc : nb;
-                    } else if (nop == OP_SUB && nc == a && nb != a) {
+                    } else if (nimm == 0 && nop == OP_SUB && nc == a && nb != a) {
                         other = nb;
                         fimm = s | 0x100u;
                     }
@@ -550,7 +551,7 @@ static bool opt_step_alu(
                     (na == a || opt_is_dead_from(scratch_code, base, n, st.leader_bits, np + 1u, a))) {
                     uint other = (nb == a) ? nc : nb;
                     scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
-                    scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, 0);
+                    scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, opt_imm(nw));
                 }
             }
         } else if ((op == OP_NOT || op == OP_BOOL_NORM) && a < OPT_TRACK_REGS) {
@@ -611,7 +612,7 @@ static bool opt_step_alu(
         uint ror_src = 0u;
         uint ror_amt = 0u;
         uint ror_is32 = 0u;
-        if (op == OP_BIT_OR && b_sk != 0 && c_sk != 0) {
+        if (op == OP_BIT_OR && imm == 0 && b_sk != 0 && c_sk != 0) {
             uchar rk = 0, lk = 0, r_s = 0, l_s = 0, r_a = 0, l_a = 0;
             ushort r_m = 0, l_m = 0;
             if ((b_sk == 1 || b_sk == 2) && (c_sk == 3 || c_sk == 4)) {
@@ -683,6 +684,7 @@ static bool opt_step_alu(
             else if (op == OP_LSHR)    rv = as_type<long>(bu >> (uint(cu) & 63u));
             else                       rv = bv >> (uint(cu) & 63u);
 
+            if (opt_is_alu32_op(op) && imm == 1) rv = as_type<long>(as_type<ulong>(rv) & 0xFFFFFFFFUL);
             if (ok && opt_fits_i32(rv)) {
                 scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, int(rv));
                 if (a < OPT_TRACK_REGS) {
@@ -692,6 +694,10 @@ static bool opt_step_alu(
                 }
                 return true;
             }
+        }
+        if (opt_is_alu32_op(op) && imm == 1) {
+            if (a < OPT_TRACK_REGS) st.zero_hi[a] = 32;
+            return true;
         }
 
         // Immediate fusion, strength reduction & algebraic identities
@@ -908,6 +914,11 @@ static bool opt_step_alu(
             } else if (bc && bv == 0L && (as_type<uint>(imm) & 0x100u) == 0u) {
                 scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0u, int(as_type<uint>(imm) & 63u));
             }
+        }
+        uint fused_npc = 0u;
+        if (opt_op(scratch_code[base + pc]) == op &&
+            opt_try_fuse_alu32(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st, fused_npc)) {
+            pc = fused_npc;
         }
         return true;
     }

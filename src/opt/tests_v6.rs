@@ -370,8 +370,13 @@ fn test_opt_m29_redundant_and_mask_and_clobbered_cse() {
     }
     assert_eq!(
         count_op(fn_code(&opt, "mask_chain"), OP_AND_MASK),
-        1,
-        "expected intermediate AND_MASK #32 eliminated:\n{}",
+        0,
+        "expected intermediate AND_MASK #32 eliminated and final ADD+AND_MASK #32 fused into 32-bit ADD:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert!(
+        fn_code(&opt, "mask_chain").iter().any(|&w| (w & 0xFF) as u8 == OP_ADD && ((w >> 32) as u32 as i32) == 1),
+        "expected fused 32-bit OP_ADD in mask_chain:\n{}",
         vm::disassemble(&opt)
     );
     assert_eq!(
@@ -566,5 +571,122 @@ fn test_opt_m31_bic_add_shl_pair_fold_and_licm() {
             assert_eq!(vm::execute(&opt, name, &[n]).unwrap(), e, "{name}({n}) vm");
             assert_eq!(jit.call(name, &[n]).unwrap(), e, "{name}({n}) jit");
         }
+    }
+}
+
+#[test]
+fn test_opt_m33_alu32_ldp_stp_and_ret_coalesce() {
+    // 1. 32-bit ALU + AND_MASK #32 fusion (same-dst, dead-temp, BIC, XOR) + live-temp negative case.
+    let alu32_fuse = vec![
+        encode_insn(OP_ADD, 3, 0, 1, 0),
+        encode_insn(OP_AND_MASK, 3, 3, 0, 32), // -> ADD r3, r0, r1 (32b)
+        encode_insn(OP_SUB, 4, 3, 2, 0),
+        encode_insn(OP_AND_MASK, 5, 4, 0, 32), // r4 dead -> SUB r5, r3, r2 (32b)
+        encode_insn(OP_BIT_NOT, 6, 1, 0, 0),
+        encode_insn(OP_BIT_AND, 6, 5, 6, 0),
+        encode_insn(OP_AND_MASK, 6, 6, 0, 32), // -> BIT_BIC r6, r5, r1 (32b)
+        encode_insn(OP_RET, 6, 0, 0, 0),
+    ];
+    let alu32_live_neg = vec![
+        encode_insn(OP_ADD, 2, 0, 1, 0),       // r2 stays 64-bit because read below!
+        encode_insn(OP_AND_MASK, 3, 2, 0, 32), // MUST NOT fuse into ADD r3 (32b)!
+        encode_insn(OP_ADD, 4, 2, 3, 0),
+        encode_insn(OP_RET, 4, 0, 0, 0),
+    ];
+    // 2. Adjacent LOAD64/STORE64 -> LDP64/STP64 (forward + reverse + same-value STP) + aliasing/target safety!
+    let ldp_stp_ok = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 48),
+        encode_insn(OP_STORE64, 2, 0, 0, 0),
+        encode_insn(OP_STORE64, 2, 1, 0, 8), // -> STP64 [r2 +0], r0, r1
+        encode_insn(OP_STORE64, 2, 1, 0, 24),
+        encode_insn(OP_STORE64, 2, 1, 0, 16), // reverse same-val -> STP64 [r2 +16], r1, r1
+        encode_insn(OP_JMP, 0, 0, 0, 1),      // CFG leader barrier clears store-to-load forwarding
+        encode_insn(OP_JZ, 0, 0, 0, 1),       // (keeps leader bit on next insn after JMP fold)
+        encode_insn(OP_LOAD64, 3, 2, 0, 8),
+        encode_insn(OP_LOAD64, 4, 2, 0, 0), // reverse -> LDP64 r4, r3, [r2 +0]
+        encode_insn(OP_LOAD64, 5, 2, 0, 16),
+        encode_insn(OP_LOAD64, 6, 2, 0, 24), // forward -> LDP64 r5, r6, [r2 +16]
+        encode_insn(OP_ADD, 3, 3, 4, 0),
+        encode_insn(OP_ADD, 5, 5, 6, 0),
+        encode_insn(OP_ADD, 3, 3, 5, 0),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    let ldp_safety_neg = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 48),
+        encode_insn(OP_STORE64, 2, 0, 0, 0),
+        encode_insn(OP_STORE64, 2, 1, 0, 8),
+        encode_insn(OP_JZ, 0, 0, 0, 1),
+        encode_insn(OP_LOAD64, 3, 2, 0, 0),
+        encode_insn(OP_LOAD64, 3, 2, 0, 8), // same dst r3 == r3 -> MUST NOT fuse!
+        encode_insn(OP_JZ, 0, 0, 0, 2),
+        encode_insn(OP_LOAD64, 4, 2, 0, 0),
+        encode_insn(OP_LOAD64, 5, 2, 0, 8), // pc+1 is JZ target -> MUST NOT fuse!
+        encode_insn(OP_ADD, 3, 3, 5, 0),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    // 3. SCRATCH_X0 tail-return destination coalescing (`ADD r1, r1, r2; RET r1` -> `ADD r2, r1, r2; RET r2`).
+    let rec_callee = vec![
+        encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_LE | CMP_FLAG_IMM8, 2),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+        encode_insn(OP_ADD_IMM, 2, 0, 0, -1),
+        encode_insn(OP_CALL, 1, 2, 1, 0),
+        encode_insn(OP_ADD_IMM, 2, 0, 0, -2),
+        encode_insn(OP_CALL, 2, 2, 1, 0),
+        encode_insn(OP_ADD, 1, 1, 2, 0),
+        encode_insn(OP_RET, 1, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![
+        ("rec_callee", 1, 3, rec_callee),
+        ("alu32_fuse", 3, 7, alu32_fuse),
+        ("alu32_live_neg", 2, 5, alu32_live_neg),
+        ("ldp_stp_ok", 2, 7, ldp_stp_ok),
+        ("ldp_safety_neg", 2, 6, ldp_safety_neg),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Some(gpu_opt) = optimize_gpu_if_avail(&prog) {
+        assert_eq!(opt.code, gpu_opt.code, "GPU vs CPU parity failed on M33 opt tests");
+    }
+    assert_eq!(
+        count_op(fn_code(&opt, "alu32_fuse"), OP_AND_MASK),
+        0,
+        "expected all 3 AND_MASK #32 fused:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(fn_code(&opt, "alu32_live_neg"), OP_AND_MASK),
+        1,
+        "expected live temp NOT fused:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(count_op(fn_code(&opt, "ldp_stp_ok"), OP_STP64), 2, "expected 2 STP64:\n{}", vm::disassemble(&opt));
+    assert_eq!(count_op(fn_code(&opt, "ldp_stp_ok"), OP_LDP64), 2, "expected 2 LDP64:\n{}", vm::disassemble(&opt));
+    assert_eq!(
+        count_op(fn_code(&opt, "ldp_safety_neg"), OP_LDP64),
+        0,
+        "expected 0 unsafe LDP64:\n{}",
+        vm::disassemble(&opt)
+    );
+    let f_rec = fn_code(&opt, "rec_callee");
+    let last_ret = decode_insn(*f_rec.last().unwrap());
+    assert_eq!(last_ret.0, OP_RET);
+    assert_eq!(last_ret.1, 2, "expected tail RET coalesced into x0 scratch reg r2:\n{}", vm::disassemble(&opt));
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &(a, b, c) in &[(0x1_FFFF_FFFEi64, 7, 3), (-5, 0x8000_0005, 0xFFFF_FFFF)] {
+        let e = vm::execute(&prog, "alu32_fuse", &[a, b, c]).unwrap();
+        assert_eq!(vm::execute(&opt, "alu32_fuse", &[a, b, c]).unwrap(), e);
+        assert_eq!(jit.call("alu32_fuse", &[a, b, c]).unwrap(), e);
+    }
+    for &(a, b) in &[(0x1_0000_0005i64, 0x2_0000_0003), (0, 9), (-3, 14)] {
+        for name in &["alu32_live_neg", "ldp_stp_ok", "ldp_safety_neg"] {
+            let e = vm::execute(&prog, name, &[a, b]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[a, b]).unwrap(), e, "{name}");
+            assert_eq!(jit.call(name, &[a, b]).unwrap(), e, "{name}");
+        }
+    }
+    for &n in &[0i64, 1, 2, 7, 10] {
+        let e = vm::execute(&prog, "rec_callee", &[n]).unwrap();
+        assert_eq!(vm::execute(&opt, "rec_callee", &[n]).unwrap(), e, "rec_callee({n})");
+        assert_eq!(jit.call("rec_callee", &[n]).unwrap(), e, "rec_callee({n}) jit");
     }
 }

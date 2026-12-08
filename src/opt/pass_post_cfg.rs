@@ -4,9 +4,64 @@ use super::analysis::{
     OptIterState, count_uses, insn_def, insn_reads, is_dead_from, is_pure_def, replace_reg_reads, resolve_copy,
 };
 use super::inline_pass::{clr_bit, is_bit, scan_max_reg_plus1, set_bit, shift_regs_ge};
-use super::state::hoist_loop_consts;
+use super::state::{fuse_ldp_stp, hoist_loop_consts};
 use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS, OPT_TRE_SLACK, OptFnMeta};
 use crate::bytecode::*;
+
+#[inline]
+fn is_ret_x0_coalesce_op(op: u8) -> bool {
+    matches!(
+        op,
+        OP_LOAD_IMM
+            | OP_ADD
+            | OP_SUB
+            | OP_MUL
+            | OP_DIV
+            | OP_MOD
+            | OP_UDIV
+            | OP_UMOD
+            | OP_BIT_AND
+            | OP_BIT_OR
+            | OP_BIT_XOR
+            | OP_BIT_BIC
+            | OP_ADD_SHL
+            | OP_SHL
+            | OP_SHR
+            | OP_LSHR
+            | OP_NEG
+            | OP_NOT
+            | OP_BIT_NOT
+            | OP_BOOL_NORM
+            | OP_EQ
+            | OP_NE
+            | OP_LT
+            | OP_LE
+            | OP_GT
+            | OP_GE
+            | OP_ULT
+            | OP_ULE
+            | OP_UGT
+            | OP_UGE
+            | OP_ADD_IMM
+            | OP_SHL_IMM
+            | OP_SHR_IMM
+            | OP_LSHR_IMM
+            | OP_AND_MASK
+            | OP_ROR_IMM
+            | OP_CLZ
+            | OP_CTZ
+            | OP_BSWAP
+            | OP_POPCNT
+            | OP_MADD
+            | OP_MSUB
+            | OP_UDIV_IMM
+            | OP_UMOD_IMM
+            | OP_LOAD64
+            | OP_LOAD8
+            | OP_LOAD_IDX64
+            | OP_LOAD_IDX8
+    )
+}
 
 #[inline]
 fn is_reg_escaped_by(w: u64, reg: u8) -> bool {
@@ -432,9 +487,9 @@ pub(super) fn pass_post_cfg(
             let (op0, a0, b0, c0, imm0) = decode_insn(scratch_code[base]);
             let (op1, a1, _, _, _) = decode_insn(scratch_code[base + 1]);
             let (cop, ca, cb, cc, cimm) = decode_insn(scratch_code[base + live - 3]);
-            let (aop, oa, ob, oc, _) = decode_insn(scratch_code[base + live - 2]);
+            let (aop, oa, ob, oc, aimm) = decode_insn(scratch_code[base + live - 2]);
             let (rop, ra, _, _, _) = decode_insn(scratch_code[base + live - 1]);
-            let assoc_ok = matches!(aop, OP_ADD | OP_MUL | OP_BIT_OR | OP_BIT_XOR);
+            let assoc_ok = aimm == 0 && matches!(aop, OP_ADD | OP_MUL | OP_BIT_OR | OP_BIT_XOR);
             let p_lim = fn_meta.param_count as u8;
             let head_ok = op0 == OP_CMP_JZ
                 && imm0 == 2
@@ -712,8 +767,12 @@ pub(super) fn pass_post_cfg(
     // keeps both arg0 and return value directly in `x0` with ZERO MOVs around `BL`!
     if live >= 2 && live <= OPT_MAX_FN_INSNS {
         let mut tgt_bits = [0u32; 64];
+        let mut has_multi_arg_call = false;
         for pc in 0..live {
-            let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
+            let (op, _, _, c, imm) = decode_insn(scratch_code[base + pc]);
+            if (op == OP_CALL || op == OP_EXTERN_CALL) && c > 1 {
+                has_multi_arg_call = true;
+            }
             if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
                 let t = (pc as i32) + imm;
                 if t >= 0 && (t as usize) < live {
@@ -721,8 +780,15 @@ pub(super) fn pass_post_cfg(
                 }
             }
         }
+        let mut x0_ret_reg = 0xFFu8;
         for pc in 0..live {
             let (op, a, b, c, imm) = decode_insn(scratch_code[base + pc]);
+            if op == OP_CALL && c == 1 && a == b && (b as u32) >= fn_meta.param_count {
+                if x0_ret_reg == 0xFF || b < x0_ret_reg {
+                    x0_ret_reg = b;
+                }
+                continue;
+            }
             if op != OP_CALL
                 || c != 1
                 || a == b
@@ -791,6 +857,27 @@ pub(super) fn pass_post_cfg(
                 for q in (pc + 1)..=last_use_a {
                     scratch_code[base + q] = replace_reg_reads(scratch_code[base + q], a, b);
                 }
+                if x0_ret_reg == 0xFF || b < x0_ret_reg {
+                    x0_ret_reg = b;
+                }
+            }
+        }
+        // Opt v9-B: Coalesce `q: ALU dst=d; q+1: RET d` -> `dst=x0_ret_reg; RET x0_ret_reg` for SCRATCH_X0 fns!
+        if !has_multi_arg_call && x0_ret_reg != 0xFF && live >= 4 {
+            for q in 2..(live - 1) {
+                if is_bit(&tgt_bits, q + 1) {
+                    continue;
+                }
+                let (rop, ra, _, _, _) = decode_insn(scratch_code[base + q + 1]);
+                if rop != OP_RET || ra == x0_ret_reg {
+                    continue;
+                }
+                let qw = scratch_code[base + q];
+                let (qop, qa, _, _, _) = decode_insn(qw);
+                if qa == ra && is_ret_x0_coalesce_op(qop) {
+                    scratch_code[base + q] = (qw & !0xFF00) | ((x0_ret_reg as u64) << 8);
+                    scratch_code[base + q + 1] = encode_insn(OP_RET, x0_ret_reg, 0, 0, 0);
+                }
             }
         }
     }
@@ -826,5 +913,8 @@ pub(super) fn pass_post_cfg(
             scratch_code[base + jpc] = encode_insn(OP_TBZ, ha, hb, hc ^ 1, new_rel);
         }
     }
+
+    // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `opt_fuse_ldp_stp`).
+    live = fuse_ldp_stp(scratch_code, base, live, &mut old_to_new);
     (live, max_reg_plus1, false)
 }

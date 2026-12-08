@@ -766,3 +766,75 @@ fn test_jit_m31_bic_and_add_shl() {
         }
     }
 }
+
+#[test]
+fn test_jit_m33_alu32_and_ldp_stp() {
+    // 1. All 7 32-bit W-register ALU opcodes (imm == 1): wrap-around + zero-extended high 32 bits!
+    let alu32_fn = vec![
+        encode_insn(OP_ADD, 3, 0, 1, 1),
+        encode_insn(OP_SUB, 4, 3, 2, 1),
+        encode_insn(OP_MUL, 5, 4, 1, 1),
+        encode_insn(OP_BIT_AND, 6, 5, 0, 1),
+        encode_insn(OP_BIT_OR, 7, 6, 2, 1),
+        encode_insn(OP_BIT_XOR, 8, 7, 3, 1),
+        encode_insn(OP_BIT_BIC, 9, 8, 1, 1),
+        encode_insn(OP_RET, 9, 0, 0, 0),
+    ];
+    // 2. OP_LDP64 / OP_STP64 across GPR HW pairs, promoted FP d-reg pairs, mixed GPR+FP pairs, and spilled regs!
+    let ldp_gpr_fp = vec![
+        encode_insn(OP_ALLOCA, 2, 0, 0, 64),
+        encode_insn(OP_STP64, 2, 0, 1, 0), // GPR HW STP
+        encode_insn(OP_LDP64, 3, 2, 4, 0), // GPR HW LDP
+        encode_insn(OP_I64_TO_F64, 5, 3, 0, 0),
+        encode_insn(OP_I64_TO_F64, 6, 4, 0, 0),
+        encode_insn(OP_STP64, 2, 5, 6, 16),   // FP d-reg STP
+        encode_insn(OP_LDP64, 7, 2, 8, 16),   // FP d-reg LDP
+        encode_insn(OP_FADD, 9, 7, 8, 0),     // d7 + d8 (keeps r5..r9 pure-FP!)
+        encode_insn(OP_STP64, 2, 9, 3, 32),   // Mixed FP + GPR STP
+        encode_insn(OP_STP64, 2, 4, 9, 48),   // Mixed GPR + FP STP
+        encode_insn(OP_LDP64, 10, 2, 11, 32), // Mixed FP + GPR LDP (r10=FP, r11=GPR)
+        encode_insn(OP_LDP64, 12, 2, 13, 48), // Mixed GPR + FP LDP (r12=GPR, r13=FP)
+        encode_insn(OP_FADD, 10, 10, 13, 0),
+        encode_insn(OP_F64_TO_I64, 14, 10, 0, 0),
+        encode_insn(OP_ADD, 14, 14, 11, 0),
+        encode_insn(OP_ADD, 14, 14, 12, 0),
+        encode_insn(OP_RET, 14, 0, 0, 0),
+    ];
+    let ldp_spill = vec![
+        encode_insn(OP_ALLOCA, 24, 0, 0, 64),
+        encode_insn(OP_MOV, 25, 0, 0, 0),
+        encode_insn(OP_MOV, 26, 1, 0, 0),
+        encode_insn(OP_STP64, 24, 25, 26, 8),
+        encode_insn(OP_LDP64, 27, 24, 28, 8),
+        encode_insn(OP_ADD, 29, 27, 28, 0),
+        encode_insn(OP_RET, 29, 0, 0, 0),
+    ];
+    let prog = make_program(vec![
+        ("alu32", 3, 10, alu32_fn),
+        ("ldp_gpr_fp", 2, 15, ldp_gpr_fp),
+        ("ldp_spill", 2, 30, ldp_spill),
+    ]);
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).unwrap();
+        assert_eq!(cpu_bin.words, gpu_bin.words, "GPU and CPU ARM64 emission must match for M33 ALU32 & LDP/STP");
+    }
+    let jit = cpu_bin.into_jit().unwrap();
+    for &(a, b, c) in &[
+        (0xDEAD_BEEF_FFFF_FFF0u64 as i64, 0xCAFE_BABE_0000_0025u64 as i64, 0x1234_5678_9ABC_DEF0u64 as i64),
+        (-1i64, -2i64, -3i64),
+        (0x8000_0000i64, 0x8000_0000i64, 1i64),
+    ] {
+        let exp = vm::execute(&prog, "alu32", &[a, b, c]).unwrap();
+        let got = jit.call("alu32", &[a, b, c]).unwrap();
+        assert_eq!(got, exp, "alu32({a:#x}, {b:#x}, {c:#x})");
+        assert_eq!((got as u64) >> 32, 0, "alu32 must zero high 32 bits!");
+    }
+    for &(a, b) in &[(10i64, 25i64), (-7, 42), (0, 100)] {
+        for name in &["ldp_gpr_fp", "ldp_spill"] {
+            let exp = vm::execute(&prog, name, &[a, b]).unwrap();
+            let got = jit.call(name, &[a, b]).unwrap();
+            assert_eq!(got, exp, "{name}({a}, {b})");
+        }
+    }
+}

@@ -255,6 +255,11 @@ inline bool opt_try_fuse_tbz(
     return true;
 }
 
+inline bool opt_is_alu32_op(uint op) {
+    return op == OP_ADD || op == OP_SUB || op == OP_MUL ||
+           op == OP_BIT_AND || op == OP_BIT_OR || op == OP_BIT_XOR || op == OP_BIT_BIC;
+}
+
 __attribute__((noinline))
 static bool opt_is_and_mask_redundant(
     device const ulong*        scratch_code,
@@ -303,6 +308,9 @@ static bool opt_is_and_mask_redundant(
             return true;
         }
         if (k >= 32u && uop == OP_ROR_IMM && uc != 0u && ub == cur_r) {
+            return true;
+        }
+        if (k >= 32u && opt_is_alu32_op(uop) && uimm == 1) {
             return true;
         }
         if (hop == 0u && uop == OP_BIT_AND && found_u == first_non_nop) {
@@ -551,4 +559,133 @@ static void opt_hoist_loop_consts(
             pc += cnt;
         }
     }
+}
+
+// Opt v9-A: Fuse `OP_ADD/SUB/MUL/BIT_AND/OR/XOR/BIC` + `OP_AND_MASK #32` into 1-insn 32-bit `W`-reg ALU (`imm = 1`).
+inline bool opt_try_fuse_alu32(
+    device ulong*        scratch_code,
+    uint                 base,
+    uint                 n,
+    uint                 pc,
+    uint                 op,
+    uint                 a,
+    uint                 b,
+    uint                 c,
+    ushort               mod_stamp,
+    thread OptIterState& st,
+    thread uint&         out_npc
+) {
+    if (!opt_is_alu32_op(op)) return false;
+    uint npc = pc + 1u;
+    while (npc < n && opt_op(scratch_code[base + npc]) == OP_NOP && !opt_is_bit(st.leader_bits, npc)) {
+        npc++;
+    }
+    if (npc >= n || opt_is_bit(st.leader_bits, npc)) return false;
+    ulong nw = scratch_code[base + npc];
+    uint nop = opt_op(nw);
+    uint na = opt_a(nw);
+    uint nb = opt_b(nw);
+    int nimm = opt_imm(nw);
+    if (nop != OP_AND_MASK || nb != a || nimm != 32) return false;
+    if (na != a && st.use_cnt[a] != 1u &&
+        !opt_is_dead_from(scratch_code, base, n, st.leader_bits, npc + 1u, a)) {
+        return false;
+    }
+    scratch_code[base + pc] = encode_insn(op, na, b, c, 1);
+    scratch_code[base + npc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+    if (a < OPT_TRACK_REGS) {
+        opt_clr_bit(st.add_bits, a);
+        st.zero_hi[a] = 0;
+    }
+    st.last_mul_pc = 0xFFFFFFFFu;
+    opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, na, mod_stamp);
+    if (na < OPT_TRACK_REGS) st.zero_hi[na] = 32;
+    out_npc = npc;
+    return true;
+}
+
+// Opt v9-C: Fuse adjacent `OP_LOAD64`/`OP_STORE64` pairs at offsets `(off, off+8)` into 1-insn `OP_LDP64`/`OP_STP64`.
+__attribute__((noinline))
+static uint opt_fuse_ldp_stp(
+    device ulong*  code,
+    uint           base,
+    uint           live,
+    thread ushort* old_to_new
+) {
+    if (live < 2u || live > OPT_MAX_FN_INSNS) return live;
+    uint tgt_bits[64];
+    for (uint i = 0u; i < 64u; i++) tgt_bits[i] = 0u;
+    for (uint pc = 0u; pc < live; pc++) {
+        ulong w = code[base + pc];
+        uint op = opt_op(w);
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
+            int t = int(pc) + opt_imm(w);
+            if (t >= 0 && uint(t) < live) opt_set_bit(tgt_bits, uint(t));
+        }
+    }
+    bool fused = false;
+    uint pc = 0u;
+    while (pc + 1u < live) {
+        if (opt_is_bit(tgt_bits, pc + 1u)) {
+            pc++;
+            continue;
+        }
+        ulong w0 = code[base + pc];
+        ulong w1 = code[base + pc + 1u];
+        uint op0 = opt_op(w0), a0 = opt_a(w0), b0 = opt_b(w0);
+        int imm0 = opt_imm(w0);
+        uint op1 = opt_op(w1), a1 = opt_a(w1), b1 = opt_b(w1);
+        int imm1 = opt_imm(w1);
+        if (op0 == OP_LOAD64 && op1 == OP_LOAD64 && b0 == b1 && a0 != a1 && a0 != b0 && a1 != b0) {
+            if (imm0 >= 0 && imm0 <= 504 && (imm0 & 7) == 0 && imm1 == imm0 + 8) {
+                code[base + pc] = encode_insn(OP_LDP64, a0, b0, a1, imm0);
+                code[base + pc + 1u] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                fused = true;
+                pc += 2u;
+                continue;
+            }
+            if (imm1 >= 0 && imm1 <= 504 && (imm1 & 7) == 0 && imm0 == imm1 + 8) {
+                code[base + pc] = encode_insn(OP_LDP64, a1, b0, a0, imm1);
+                code[base + pc + 1u] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                fused = true;
+                pc += 2u;
+                continue;
+            }
+        } else if (op0 == OP_STORE64 && op1 == OP_STORE64 && a0 == a1) {
+            if (imm0 >= 0 && imm0 <= 504 && (imm0 & 7) == 0 && imm1 == imm0 + 8) {
+                code[base + pc] = encode_insn(OP_STP64, a0, b0, b1, imm0);
+                code[base + pc + 1u] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                fused = true;
+                pc += 2u;
+                continue;
+            }
+            if (imm1 >= 0 && imm1 <= 504 && (imm1 & 7) == 0 && imm0 == imm1 + 8) {
+                code[base + pc] = encode_insn(OP_STP64, a0, b1, b0, imm1);
+                code[base + pc + 1u] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                fused = true;
+                pc += 2u;
+                continue;
+            }
+        }
+        pc++;
+    }
+    if (!fused) return live;
+    uint live2 = 0u;
+    for (uint q = 0u; q < live; q++) {
+        old_to_new[q] = ushort(live2);
+        if (opt_op(code[base + q]) != OP_NOP) live2++;
+    }
+    uint out_q = 0u;
+    for (uint q = 0u; q < live; q++) {
+        ulong w = code[base + q];
+        uint op = opt_op(w);
+        if (op == OP_NOP) continue;
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
+            int old_t = int(q) + opt_imm(w);
+            uint new_t = (old_t >= 0 && uint(old_t) < live) ? uint(old_to_new[uint(old_t)]) : live2;
+            w = encode_insn(op, opt_a(w), opt_b(w), opt_c(w), int(new_t) - int(out_q));
+        }
+        code[base + out_q++] = w;
+    }
+    return live2;
 }

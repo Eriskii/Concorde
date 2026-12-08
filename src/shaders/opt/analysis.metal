@@ -25,6 +25,7 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_BIT_NOT:
         case OP_BOOL_NORM:
         case OP_LOAD64:
+        case OP_LDP64:
         case OP_LOAD8:
         case OP_ADD_IMM:
         case OP_FNEG:
@@ -58,6 +59,7 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_CMP_JZ:
             return (a == r) || ((c & CMP_FLAG_IMM8) == 0u && b == r);
         case OP_STORE_IDX64:
+        case OP_STP64:
             return (a == r) || (b == r) || (c == r);
         case OP_STORE_IDX8:
             return (a == r) || (b == r) || (imm == 0 && c == r);
@@ -95,7 +97,7 @@ inline ulong opt_replace_reg_reads(ulong word, uint old_r, uint new_r) {
             if (a == old_r) a = new_r;
             break;
         case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
-        case OP_LOAD64: case OP_LOAD8: case OP_ADD_IMM:
+        case OP_LOAD64: case OP_LDP64: case OP_LOAD8: case OP_ADD_IMM:
         case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
         case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
         case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
@@ -115,6 +117,7 @@ inline ulong opt_replace_reg_reads(ulong word, uint old_r, uint new_r) {
             if ((c & CMP_FLAG_IMM8) == 0u && b == old_r) b = new_r;
             break;
         case OP_STORE_IDX64:
+        case OP_STP64:
             if (a == old_r) a = new_r;
             if (b == old_r) b = new_r;
             if (c == old_r) c = new_r;
@@ -384,7 +387,7 @@ static bool opt_is_dead_from(
                 }
                 return false;
             }
-            if (opt_insn_def(w) == reg) break;
+            if (opt_insn_def(w) == reg || (op == OP_LDP64 && (opt_a(w) == reg || opt_c(w) == reg))) break;
             q += 1u;
         }
     }
@@ -663,6 +666,7 @@ static void opt_count_uses(
             case OP_BIT_NOT:
             case OP_BOOL_NORM:
             case OP_LOAD64:
+            case OP_LDP64:
             case OP_LOAD8:
             case OP_ADD_IMM:
             case OP_FNEG:
@@ -703,6 +707,7 @@ static void opt_count_uses(
                 if ((c & CMP_FLAG_IMM8) == 0u && use_cnt[b] < 65000u) use_cnt[b]++;
                 break;
             case OP_STORE_IDX64:
+            case OP_STP64:
                 if (use_cnt[a] < 65000u) use_cnt[a]++;
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
                 if (use_cnt[c] < 65000u) use_cnt[c]++;

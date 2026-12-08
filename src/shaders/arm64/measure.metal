@@ -312,6 +312,28 @@ kernel void arm64_measure_insns(
             }
             break;
         }
+        case OP_LDP64: {
+            bool fp_a = a64_is_fp_reg(fn, a), fp_c = a64_is_fp_reg(fn, c);
+            if (fp_a && fp_c) {
+                count += a64_count_load_vr(fn, b) + 1u;
+            } else if (!fp_a && !fp_c) {
+                count += a64_count_load_vr(fn, b) + 1u + a64_count_store_vr(fn, a) + a64_count_store_vr(fn, c);
+            } else {
+                count += a64_count_load_vr(fn, b) + 2u + (fp_a ? a64_count_store_vr(fn, c) : a64_count_store_vr(fn, a));
+            }
+            break;
+        }
+        case OP_STP64: {
+            bool fp_b = a64_is_fp_reg(fn, b), fp_c = a64_is_fp_reg(fn, c);
+            if (fp_b && fp_c) {
+                count += a64_count_load_vr(fn, a) + 1u;
+            } else if (!fp_b && !fp_c) {
+                count += a64_count_load_vr(fn, a) + a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 1u;
+            } else {
+                count += a64_count_load_vr(fn, a) + 2u + (fp_b ? a64_count_load_vr(fn, c) : a64_count_load_vr(fn, b));
+            }
+            break;
+        }
         case OP_LOAD_IDX64:
         case OP_LOAD_IDX8:
             count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 1u + a64_count_store_vr(fn, a);

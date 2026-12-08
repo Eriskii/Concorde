@@ -1,5 +1,23 @@
 // Pass 3: NOP compaction, loop-invariant alloca hoisting, TRE, post-TRE cleanup, call coalescing, backedge inversion.
 
+inline bool opt_is_ret_x0_coalesce_op(uint op) {
+    switch (op) {
+        case OP_LOAD_IMM: case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+        case OP_UDIV: case OP_UMOD: case OP_BIT_AND: case OP_BIT_OR: case OP_BIT_XOR:
+        case OP_BIT_BIC: case OP_ADD_SHL: case OP_SHL: case OP_SHR: case OP_LSHR:
+        case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
+        case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
+        case OP_ULT: case OP_ULE: case OP_UGT: case OP_UGE:
+        case OP_ADD_IMM: case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK:
+        case OP_ROR_IMM: case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
+        case OP_MADD: case OP_MSUB: case OP_UDIV_IMM: case OP_UMOD_IMM:
+        case OP_LOAD64: case OP_LOAD8: case OP_LOAD_IDX64: case OP_LOAD_IDX8:
+            return true;
+        default:
+            return false;
+    }
+}
+
 inline bool opt_is_reg_escaped_by(ulong w, uint reg) {
     uint wop = opt_op(w), wa = opt_a(w), wb = opt_b(w), wc = opt_c(w);
     return (wop == OP_RET && wa == reg)
@@ -356,7 +374,7 @@ static bool opt_pass_post_cfg(
             ulong wo = scratch_code[base + live - 2u];
             ulong wr = scratch_code[base + live - 1u];
             uint aop = opt_op(wo);
-            bool assoc_ok = (aop == OP_ADD || aop == OP_MUL || aop == OP_BIT_OR || aop == OP_BIT_XOR);
+            bool assoc_ok = (opt_imm(wo) == 0) && (aop == OP_ADD || aop == OP_MUL || aop == OP_BIT_OR || aop == OP_BIT_XOR);
             bool head_ok = (opt_op(w0) == OP_CMP_JZ && opt_imm(w0) == 2 &&
                             opt_a(w0) < fn.param_count &&
                             (((opt_c(w0) & CMP_FLAG_IMM8) != 0u) || opt_b(w0) < fn.param_count) &&
@@ -565,15 +583,18 @@ static bool opt_pass_post_cfg(
     // keeps both arg0 and return value directly in `x0` with ZERO MOVs around `BL`!
     if (live >= 2u && live <= OPT_MAX_FN_INSNS) {
         uint tgt_bits[64];
+        bool has_multi_arg_call = false;
         for (uint i = 0u; i < 64u; i++) tgt_bits[i] = 0u;
         for (uint pc = 0u; pc < live; pc++) {
             ulong w = scratch_code[base + pc];
             uint op = opt_op(w);
+            if ((op == OP_CALL || op == OP_EXTERN_CALL) && opt_c(w) > 1u) has_multi_arg_call = true;
             if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
                 int t = int(pc) + opt_imm(w);
                 if (t >= 0 && uint(t) < live) opt_set_bit(tgt_bits, uint(t));
             }
         }
+        uint x0_ret_reg = 0xFFu;
         for (uint pc = 0u; pc < live; pc++) {
             ulong w = scratch_code[base + pc];
             uint op = opt_op(w);
@@ -581,6 +602,10 @@ static bool opt_pass_post_cfg(
             uint b = opt_b(w);
             uint c = opt_c(w);
             int imm = opt_imm(w);
+            if (op == OP_CALL && c == 1u && a == b && b >= fn.param_count) {
+                if (x0_ret_reg == 0xFFu || b < x0_ret_reg) x0_ret_reg = b;
+                continue;
+            }
             if (op != OP_CALL || c != 1u || a == b || b <= a || a < fn.param_count || b < fn.param_count) {
                 continue;
             }
@@ -618,6 +643,22 @@ static bool opt_pass_post_cfg(
                 for (uint q = pc + 1u; q <= last_use_a; q++) {
                     scratch_code[base + q] = opt_replace_reg_reads(scratch_code[base + q], a, b);
                 }
+                if (x0_ret_reg == 0xFFu || b < x0_ret_reg) x0_ret_reg = b;
+            }
+        }
+        // Opt v9-B: Coalesce `q: ALU dst=d; q+1: RET d` -> `dst=x0_ret_reg; RET x0_ret_reg` for SCRATCH_X0 fns!
+        if (!has_multi_arg_call && x0_ret_reg != 0xFFu && live >= 4u) {
+            for (uint q = 2u; q + 1u < live; q++) {
+                if (opt_is_bit(tgt_bits, q + 1u)) continue;
+                ulong rw = scratch_code[base + q + 1u];
+                uint rop = opt_op(rw);
+                uint ra = opt_a(rw);
+                if (rop != OP_RET || ra == x0_ret_reg) continue;
+                ulong qw = scratch_code[base + q];
+                if (opt_a(qw) == ra && opt_is_ret_x0_coalesce_op(opt_op(qw))) {
+                    scratch_code[base + q] = (qw & ~0xFF00UL) | (ulong(x0_ret_reg) << 8);
+                    scratch_code[base + q + 1u] = encode_insn(OP_RET, x0_ret_reg, 0u, 0u, 0);
+                }
             }
         }
     }
@@ -647,6 +688,9 @@ static bool opt_pass_post_cfg(
             scratch_code[base + jpc] = encode_insn(OP_TBZ, opt_a(hw), opt_b(hw), opt_c(hw) ^ 1u, new_rel);
         }
     }
+
+    // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `fuse_ldp_stp`).
+    live = opt_fuse_ldp_stp(scratch_code, base, live, old_to_new);
     out_live = live;
     out_max_regs = max_reg_plus1;
     return false;

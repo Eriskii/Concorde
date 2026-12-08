@@ -166,6 +166,11 @@ fn test_aarch64_bit_encodings() {
     assert_eq!(enc::ldp_off(19, 20, 16, 0), 0xA940_5213); // ldp x19, x20, [x16]
     assert_eq!(enc::stp_d_off(8, 9, 2, 14), 0x6D07_2448); // stp d8, d9, [x2, #112]
     assert_eq!(enc::ldp_d_off(8, 9, 16, 14), 0x6D47_2608); // ldp d8, d9, [x16, #112]
+    // M33 32-bit W-register ALU (`sf = 0`, bit 31 cleared): zero-extends bits 32..63!
+    assert_eq!(enc::add_reg(0, 1, 2) & 0x7FFF_FFFF, 0x0B02_0020); // add w0, w1, w2
+    assert_eq!(enc::sub_reg(0, 1, 2) & 0x7FFF_FFFF, 0x4B02_0020); // sub w0, w1, w2
+    assert_eq!(enc::mul(0, 1, 2) & 0x7FFF_FFFF, 0x1B02_7C20); // mul w0, w1, w2
+    assert_eq!(enc::bic_reg(0, 1, 2) & 0x7FFF_FFFF, 0x0A22_0020); // bic w0, w1, w2
 }
 
 #[test]
@@ -271,9 +276,14 @@ fn test_measure_emit_exact_parity_all_37_opcodes() {
         encode_insn(OP_POPCNT, 10, 1, 0, 0),
         encode_insn(OP_POPCNT, 16, 17, 1, 0),
         encode_insn(OP_BIT_BIC, 10, 1, 2, 0),
-        encode_insn(OP_BIT_BIC, 16, 17, 18, 0),
+        encode_insn(OP_BIT_BIC, 16, 17, 18, 1),
+        encode_insn(OP_ADD, 10, 1, 2, 1),
         encode_insn(OP_ADD_SHL, 10, 1, 2, 4),
         encode_insn(OP_ADD_SHL, 16, 17, 18, 0x80 | 6),
+        encode_insn(OP_LDP64, 1, 11, 2, 0),
+        encode_insn(OP_LDP64, 16, 11, 17, 64),
+        encode_insn(OP_STP64, 11, 1, 2, 0),
+        encode_insn(OP_STP64, 11, 16, 17, 504),
         encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
         encode_insn(OP_RET_VOID, 0, 0, 0, 0),
         encode_insn(OP_RET, 0, 0, 0, 0),

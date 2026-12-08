@@ -335,15 +335,16 @@ fn gauntlet_27_zip_chain_and_opt_v5() {
     let raw = compile_full_verbatim_pipeline(&root.join("examples/zip_chain_and_opt_v5.rs"), true).unwrap();
     let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
 
-    // 1. Verify 24A promoted `[r0+0]` & `[r0+8]` in `slice_swap_and_sum` (leaving <= 2 OP_LOAD64s)
+    // 1. Verify 24A promoted `[r0+0]` & `[r0+8]` in `slice_swap_and_sum` (and M33 fused them into 1 OP_LDP64!)
     //    AND 24B inverted its loop backedge (0 OP_JMP)!
     let f_sw = opt.functions.iter().find(|f| f.name == "slice_swap_and_sum").expect("missing slice_swap_and_sum");
     let sw_code = &opt.code[f_sw.pc as usize..(f_sw.pc + f_sw.code_len) as usize];
     let ld64_cnt = sw_code.iter().filter(|&&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_LOAD64).count();
+    let ldp64_cnt = sw_code.iter().filter(|&&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_LDP64).count();
     assert_eq!(
-        ld64_cnt,
-        2,
-        "expected 24A slice-header promotion to leave 2 LOAD64s in slice_swap_and_sum:\n{}",
+        (ld64_cnt, ldp64_cnt),
+        (0, 1),
+        "expected 24A+M33 slice-header promotion + LDP64 fusion in slice_swap_and_sum:\n{}",
         vm::disassemble(&opt)
     );
     assert!(

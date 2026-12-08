@@ -2,9 +2,9 @@
 
 use crate::bytecode::*;
 
-use super::OPT_TRACK_REGS;
-use super::analysis::{OptMemState, insn_def, insn_reads, is_dead_from, replace_reg_reads};
-use super::inline_pass::{is_bit, set_bit};
+use super::analysis::{OptMemState, insn_def, insn_reads, invalidate_reg, is_dead_from, replace_reg_reads};
+use super::inline_pass::{clr_bit, is_bit, set_bit};
+use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS};
 
 #[derive(Clone, Copy)]
 pub(super) struct SelectMatch {
@@ -393,6 +393,9 @@ pub(super) fn is_and_mask_redundant(
         if k >= 32 && uop == OP_ROR_IMM && uc != 0 && ub == cur_r {
             return true;
         }
+        if k >= 32 && is_alu32_op(uop) && uimm == 1 {
+            return true;
+        }
         if hop == 0 && uop == OP_BIT_AND && found_u == first_non_nop {
             let other = if ub == cur_r && uc != cur_r {
                 Some(uc)
@@ -704,4 +707,156 @@ pub(super) fn hoist_loop_consts(code: &mut [u64], base: usize, live: usize, para
             }
         }
     }
+}
+
+#[inline]
+pub(super) fn is_alu32_op(op: u8) -> bool {
+    matches!(op, OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_BIT_BIC)
+}
+
+/// Opt v9-A: Fuse `OP_ADD/SUB/MUL/BIT_AND/OR/XOR/BIC` + `OP_AND_MASK #32` into 1-insn 32-bit `W`-reg ALU (`imm = 1`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fuse_alu32(
+    scratch_code: &mut [u64],
+    base: usize,
+    n: usize,
+    pc: usize,
+    op: u8,
+    a: u8,
+    b: u8,
+    c: u8,
+    mod_stamp: u16,
+    st: &mut OptIterState,
+) -> Option<usize> {
+    if !is_alu32_op(op) {
+        return None;
+    }
+    let mut npc = pc + 1;
+    while npc < n && (scratch_code[base + npc] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, npc) {
+        npc += 1;
+    }
+    if npc >= n || is_bit(&st.leader_bits, npc) {
+        return None;
+    }
+    let (nop, na, nb, _, nimm) = decode_insn(scratch_code[base + npc]);
+    if nop != OP_AND_MASK || nb != a || nimm != 32 {
+        return None;
+    }
+    if na != a && st.use_cnt[a as usize] != 1 && !is_dead_from(scratch_code, base, n, &st.leader_bits, npc + 1, a) {
+        return None;
+    }
+    scratch_code[base + pc] = encode_insn(op, na, b, c, 1);
+    scratch_code[base + npc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+    if (a as usize) < OPT_TRACK_REGS {
+        clr_bit(&mut st.add_bits, a as usize);
+        st.zero_hi[a as usize] = 0;
+    }
+    st.last_mul_pc = u32::MAX;
+    invalidate_reg(
+        &mut st.const_bits,
+        &mut st.copy_bits,
+        &st.copy_src,
+        &mut st.ub_bits,
+        &mut st.zero_hi,
+        &mut st.shift_kind,
+        &mut st.add_bits,
+        &mut st.last_mod_pc,
+        &mut st.mem,
+        na,
+        mod_stamp,
+    );
+    if (na as usize) < OPT_TRACK_REGS {
+        st.zero_hi[na as usize] = 32;
+    }
+    Some(npc)
+}
+
+/// Opt v9-C: Fuse adjacent `OP_LOAD64`/`OP_STORE64` pairs at offsets `(off, off+8)` into 1-insn `OP_LDP64`/`OP_STP64`.
+pub(super) fn fuse_ldp_stp(
+    code: &mut [u64],
+    base: usize,
+    live: usize,
+    old_to_new: &mut [u16; OPT_MAX_FN_INSNS],
+) -> usize {
+    if live < 2 || live > OPT_MAX_FN_INSNS {
+        return live;
+    }
+    let mut tgt_bits = [0u32; 64];
+    for pc in 0..live {
+        let (op, _, _, _, imm) = decode_insn(code[base + pc]);
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
+            let t = (pc as i32) + imm;
+            if t >= 0 && (t as usize) < live {
+                set_bit(&mut tgt_bits, t as usize);
+            }
+        }
+    }
+    let mut fused = false;
+    let mut pc = 0usize;
+    while pc + 1 < live {
+        if is_bit(&tgt_bits, pc + 1) {
+            pc += 1;
+            continue;
+        }
+        let (op0, a0, b0, _, imm0) = decode_insn(code[base + pc]);
+        let (op1, a1, b1, _, imm1) = decode_insn(code[base + pc + 1]);
+        if op0 == OP_LOAD64 && op1 == OP_LOAD64 && b0 == b1 && a0 != a1 && a0 != b0 && a1 != b0 {
+            if imm0 >= 0 && imm0 <= 504 && (imm0 & 7) == 0 && imm1 == imm0 + 8 {
+                code[base + pc] = encode_insn(OP_LDP64, a0, b0, a1, imm0);
+                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                fused = true;
+                pc += 2;
+                continue;
+            }
+            if imm1 >= 0 && imm1 <= 504 && (imm1 & 7) == 0 && imm0 == imm1 + 8 {
+                code[base + pc] = encode_insn(OP_LDP64, a1, b0, a0, imm1);
+                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                fused = true;
+                pc += 2;
+                continue;
+            }
+        } else if op0 == OP_STORE64 && op1 == OP_STORE64 && a0 == a1 {
+            if imm0 >= 0 && imm0 <= 504 && (imm0 & 7) == 0 && imm1 == imm0 + 8 {
+                code[base + pc] = encode_insn(OP_STP64, a0, b0, b1, imm0);
+                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                fused = true;
+                pc += 2;
+                continue;
+            }
+            if imm1 >= 0 && imm1 <= 504 && (imm1 & 7) == 0 && imm0 == imm1 + 8 {
+                code[base + pc] = encode_insn(OP_STP64, a0, b1, b0, imm1);
+                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                fused = true;
+                pc += 2;
+                continue;
+            }
+        }
+        pc += 1;
+    }
+    if !fused {
+        return live;
+    }
+    let mut live2 = 0usize;
+    for q in 0..live {
+        old_to_new[q] = live2 as u16;
+        if (code[base + q] & 0xFF) as u8 != OP_NOP {
+            live2 += 1;
+        }
+    }
+    let mut out_q = 0usize;
+    for q in 0..live {
+        let mut w = code[base + q];
+        let (op, a, b, c, imm) = decode_insn(w);
+        if op == OP_NOP {
+            continue;
+        }
+        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
+            let old_t = (q as i32) + imm;
+            let new_t = if old_t >= 0 && (old_t as usize) < live { old_to_new[old_t as usize] as usize } else { live2 };
+            w = encode_insn(op, a, b, c, (new_t as i32) - (out_q as i32));
+        }
+        code[base + out_q] = w;
+        out_q += 1;
+    }
+    live2
 }

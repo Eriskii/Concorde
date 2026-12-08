@@ -242,8 +242,11 @@ pub const OP_UDIV_IMM: u8 = 87; // r[a] = (r[b] as u64 / imm32 as u32 as u64) as
 pub const OP_UMOD_IMM: u8 = 88; // r[a] = (r[b] as u64 % imm32 as u32 as u64) as i64 (0 <= r[b] < 2^63, 3 <= d < 2^31)
 pub const OP_TBZ: u8 = 89; // bit = b & 63; if ((((r[a] as u64) >> bit) & 1) != 0) == (c != 0) { pc += imm32 }
 // Bit-clear & shifted-register add/sub fusion (Milestone 31 -> ARM64 BIC / ADD|SUB LSL #k)
-pub const OP_BIT_BIC: u8 = 90; // r[a] = r[b] & !r[c]
+pub const OP_BIT_BIC: u8 = 90; // r[a] = r[b] & !r[c] (imm==1: 32-bit zero-extended)
 pub const OP_ADD_SHL: u8 = 91; // sh = imm & 63; r[a] = if (imm & 0x100) != 0 { r[b] - (r[c] << sh) } else { r[b] + (r[c] << sh) }
+// Adjacent 64-bit load/store pair fusion (Milestone 33 -> ARM64 LDP/STP Xt1, Xt2 | Dt1, Dt2)
+pub const OP_LDP64: u8 = 92; // r[a] = *(i64*)(r[b] + imm32); r[c] = *(i64*)(r[b] + imm32 + 8) (a != c, a != b, 0<=imm<=504, 8B aligned)
+pub const OP_STP64: u8 = 93; // *(i64*)(r[a] + imm32) = r[b]; *(i64*)(r[a] + imm32 + 8) = r[c] (0<=imm<=504, 8B aligned)
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -482,6 +485,8 @@ pub fn op_name(op: u8) -> &'static str {
         OP_TBZ => "TBZ",
         OP_BIT_BIC => "BIT_BIC",
         OP_ADD_SHL => "ADD_SHL",
+        OP_LDP64 => "LDP64",
+        OP_STP64 => "STP64",
         _ => "UNKNOWN_OP",
     }
 }

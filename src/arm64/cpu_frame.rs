@@ -866,6 +866,26 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
                 count_load_vr(f, a) + count_add_imm32_reg(9, ra, imm) + val_w + 1
             }
         }
+        OP_LDP64 => {
+            let (fp_a, fp_c) = (is_fp_reg(f, a), is_fp_reg(f, c));
+            if fp_a && fp_c {
+                count_load_vr(f, b) + 1
+            } else if !fp_a && !fp_c {
+                count_load_vr(f, b) + 1 + count_store_vr(f, a) + count_store_vr(f, c)
+            } else {
+                count_load_vr(f, b) + 2 + if fp_a { count_store_vr(f, c) } else { count_store_vr(f, a) }
+            }
+        }
+        OP_STP64 => {
+            let (fp_b, fp_c) = (is_fp_reg(f, b), is_fp_reg(f, c));
+            if fp_b && fp_c {
+                count_load_vr(f, a) + 1
+            } else if !fp_b && !fp_c {
+                count_load_vr(f, a) + count_load_vr(f, b) + count_load_vr(f, c) + 1
+            } else {
+                count_load_vr(f, a) + 2 + if fp_b { count_load_vr(f, c) } else { count_load_vr(f, b) }
+            }
+        }
         OP_LOAD_IDX64 | OP_LOAD_IDX8 => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
         OP_STORE_IDX64 => count_load_vr(f, a) + count_load_vr(f, b) + count_load_vr(f, c) + 1,
         OP_STORE_IDX8 => count_load_vr(f, a) + count_load_vr(f, b) + if imm != 0 { 0 } else { count_load_vr(f, c) } + 1,

@@ -83,6 +83,18 @@ inline uint a64_ldp_off(uint rt1, uint rt2, uint rn, int slot_off) {
     return 0xA9400000u | (imm7 << 15) | ((rt2 & 31u) << 10) | ((rn & 31u) << 5) | (rt1 & 31u);
 }
 
+// STP Dt1, Dt2, [Xn|SP, #(slot_off * 8)]   (signed offset 64-bit FP pair store)
+inline uint a64_stp_d_off(uint dt1, uint dt2, uint rn, int slot_off) {
+    uint imm7 = uint(slot_off) & 0x7Fu;
+    return 0x6D000000u | (imm7 << 15) | ((dt2 & 31u) << 10) | ((rn & 31u) << 5) | (dt1 & 31u);
+}
+
+// LDP Dt1, Dt2, [Xn|SP, #(slot_off * 8)]   (signed offset 64-bit FP pair load)
+inline uint a64_ldp_d_off(uint dt1, uint dt2, uint rn, int slot_off) {
+    uint imm7 = uint(slot_off) & 0x7Fu;
+    return 0x6D400000u | (imm7 << 15) | ((dt2 & 31u) << 10) | ((rn & 31u) << 5) | (dt1 & 31u);
+}
+
 // STP Xt1, Xt2, [Xn|SP, #(slot_off * 8)]!  (pre-indexed 64-bit pair store)
 inline uint a64_stp_pre(uint rt1, uint rt2, uint rn, int slot_off) {
     uint imm7 = uint(slot_off) & 0x7Fu;

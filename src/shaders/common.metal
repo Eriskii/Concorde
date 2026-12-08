@@ -213,6 +213,8 @@ constant uint OP_TBZ         = 89;
 // Bit-clear & shifted-register add/sub fusion (Milestone 31 -> ARM64 BIC / ADD|SUB LSL #k)
 constant uint OP_BIT_BIC     = 90;
 constant uint OP_ADD_SHL     = 91;
+constant uint OP_LDP64       = 92;
+constant uint OP_STP64       = 93;
 
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;

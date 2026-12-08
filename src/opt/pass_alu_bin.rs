@@ -3,7 +3,7 @@
 use super::OPT_TRACK_REGS;
 use super::analysis::{OptIterState, invalidate_reg, is_dead_from};
 use super::inline_pass::{fits_i32, is_bit, low_mask_bits, pow2_shift, set_bit, val_bit_width};
-use super::state::try_fuse_tbz;
+use super::state::{is_alu32_op, try_fuse_alu32, try_fuse_tbz};
 use crate::bytecode::*;
 
 #[inline]
@@ -57,7 +57,7 @@ pub(super) fn step_alu_binop(
     let mut ror_src = 0u8;
     let mut ror_amt = 0i32;
     let mut ror_is32 = 0u8;
-    if op == OP_BIT_OR && b_sk != 0 && c_sk != 0 {
+    if op == OP_BIT_OR && imm == 0 && b_sk != 0 && c_sk != 0 {
         let pair = if (b_sk == 1 || b_sk == 2) && (c_sk == 3 || c_sk == 4) {
             Some((b_sk, b_ss, b_sa, b_sm, c_sk, c_ss, c_sa, c_sm))
         } else if (c_sk == 1 || c_sk == 2) && (b_sk == 3 || b_sk == 4) {
@@ -173,6 +173,7 @@ pub(super) fn step_alu_binop(
             OP_LSHR => (bu64 >> ((cu64 as u32) & 63)) as i64,
             _ => bv >> ((cu64 as u32) & 63),
         };
+        let rv = if is_alu32_op(op) && imm == 1 { ((rv as u64) & 0xFFFF_FFFF) as i64 } else { rv };
         if ok && fits_i32(rv) {
             scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0, 0, rv as i32);
             if au < OPT_TRACK_REGS {
@@ -182,6 +183,13 @@ pub(super) fn step_alu_binop(
             }
             return None;
         }
+    }
+
+    if is_alu32_op(op) && imm == 1 {
+        if au < OPT_TRACK_REGS {
+            st.zero_hi[au] = 32;
+        }
+        return None;
     }
 
     match op {
@@ -502,6 +510,11 @@ pub(super) fn step_alu_binop(
             }
         }
         _ => {}
+    }
+    if (scratch_code[base + pc] & 0xFF) as u8 == op {
+        if let Some(npc) = try_fuse_alu32(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st) {
+            return Some(npc);
+        }
     }
     None
 }

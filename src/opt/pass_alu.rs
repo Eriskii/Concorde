@@ -528,10 +528,11 @@ fn step_alu_inner(
                             np += 1;
                         }
                         if np < n && !is_bit(&st.leader_bits, np) {
-                            let (nop, na, nb, nc, _) = decode_insn(scratch_code[base + np]);
-                            let fused = if nop == OP_ADD && ((nb == a && nc != a) || (nc == a && nb != a)) {
+                            let (nop, na, nb, nc, nimm) = decode_insn(scratch_code[base + np]);
+                            let fused = if nimm == 0 && nop == OP_ADD && ((nb == a && nc != a) || (nc == a && nb != a))
+                            {
                                 Some((if nb == a { nc } else { nb }, s as i32))
-                            } else if nop == OP_SUB && nc == a && nb != a {
+                            } else if nimm == 0 && nop == OP_SUB && nc == a && nb != a {
                                 Some((nb, (s | 0x100) as i32))
                             } else {
                                 None
@@ -704,14 +705,14 @@ fn step_alu_inner(
                     np += 1;
                 }
                 if np < n && !is_bit(&st.leader_bits, np) {
-                    let (nop, na, nb, nc, _) = decode_insn(scratch_code[base + np]);
+                    let (nop, na, nb, nc, nimm) = decode_insn(scratch_code[base + np]);
                     if nop == OP_BIT_AND
                         && ((nb == a && nc != a) || (nc == a && nb != a))
                         && (na == a || is_dead_from(scratch_code, base, n, &st.leader_bits, np + 1, a))
                     {
                         let other = if nb == a { nc } else { nb };
                         scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
-                        scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, 0);
+                        scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, nimm);
                     }
                 }
             } else if matches!(op, OP_NOT | OP_BOOL_NORM) && (a as usize) < OPT_TRACK_REGS {

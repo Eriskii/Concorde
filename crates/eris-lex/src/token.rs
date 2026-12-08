@@ -56,3 +56,32 @@ impl TokenFlags {
 
 /// `aux` value for a literal without a suffix.
 pub const NO_SYM: u32 = u32::MAX;
+
+/// Values of `aux` for `TokenKind::Error` tokens. An error token spans the text `rustc_lexer` would have lexed as
+/// one token. Mirrored in `shaders/token_defs.h` as `LEX_ERR_*`.
+pub mod error_code {
+    /// A character that starts no token.
+    pub const UNKNOWN_CHAR: u32 = 1;
+    pub const UNTERM_BLOCK_COMMENT: u32 = 2;
+    /// `"..."`, `b"..."` or `c"..."` without a closing quote.
+    pub const UNTERM_STR: u32 = 3;
+    /// `'...'` or `b'...'` without a closing quote.
+    pub const UNTERM_CHAR: u32 = 4;
+    /// A raw string without a terminator carrying the right number of hashes.
+    pub const UNTERM_RAW_STR: u32 = 5;
+    /// `r#` or `r##` followed by something other than a quote (the offending character is part of the token).
+    pub const RAW_BAD_START: u32 = 6;
+    pub const RAW_TOO_MANY_HASHES: u32 = 7;
+    /// `0x`, `0b` or `0o` without digits.
+    pub const EMPTY_INT: u32 = 8;
+    /// `1e` or `1.0e+` without exponent digits.
+    pub const EMPTY_EXPONENT: u32 = 9;
+    /// A digit out of range for a binary or octal literal.
+    pub const BAD_DIGIT: u32 = 10;
+    /// A hexadecimal, octal or binary float such as `0x1.0`.
+    pub const NONDECIMAL_FLOAT: u32 = 11;
+    /// `'1` or an emoji in a lifetime.
+    pub const BAD_LIFETIME: u32 = 12;
+    /// An emoji in an identifier.
+    pub const BAD_IDENT: u32 = 13;
+}

@@ -118,11 +118,12 @@ One entry per token, struct-of-arrays, in source order:
 | `kind`   | u8   | `TokenKind` below |
 | `flags`  | u8   | bit 0 `JOINT` (punct immediately followed by punct), bit 1 `RAW` (raw ident/lifetime), bits 2-3 doc style |
 | `lo`,`hi`| u32  | byte range in `src` (doc comments: the whole comment) |
-| `aux`    | u32  | Ident/Lifetime: symbol id. Literals: suffix symbol id or `NO_SYM`. Punct: the ASCII char. Error: error code |
+| `aux`    | u32  | Ident/Lifetime: symbol id. Literals: suffix symbol id or `NO_SYM`. Punct and delimiters: the ASCII char. Error: `error_code::*` |
 
 `TokenKind`: `Ident`, `Lifetime`, `LitInt`, `LitFloat`, `LitChar`, `LitByte`, `LitStr`, `LitByteStr`, `LitCStr`,
 `LitRawStr`, `LitRawByteStr`, `LitRawCStr`, `Punct`, `OpenParen`, `CloseParen`, `OpenBracket`, `CloseBracket`,
-`OpenBrace`, `CloseBrace`, `DocComment`, `Error`. Whitespace and plain comments are dropped.
+`OpenBrace`, `CloseBrace`, `DocComment`, `Error`. Whitespace and plain comments are dropped. Buffers are sized by `LexLimits` (capacity > count): the real token
+count is `n_tokens[0]`, a GPU buffer, so later stages read it on the GPU without a CPU sync.
 
 Punctuation is single-character with a `JOINT` flag, exactly like `proc_macro`. The parser glues `::`, `->`, `>>=`
 etc. and can split them again (`Vec<Vec<u8>>`). This also matches what `macro_rules` needs. Lexing follows
@@ -130,7 +131,8 @@ etc. and can split them again (`Vec<Vec<u8>>`). This also matches what `macro_ru
 
 Symbols: `sym_lo`, `sym_hi` (u32) per symbol give one occurrence of its text. Keywords and other well-known names
 have fixed, pre-seeded ids listed in `eris-lex/src/sym.rs`. `r#fn` has the symbol of `fn` plus the `RAW` flag.
-Ids beyond the pre-seeded ones are assigned by rank of first occurrence (deterministic).
+Ids beyond the pre-seeded ones are assigned by rank of first occurrence (deterministic). Pre-seeded symbols that
+never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 
 ## Syntax (eris-syntax)
 

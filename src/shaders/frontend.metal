@@ -797,6 +797,33 @@ static TypeDesc fe_parse_type_core(
                 elem = fe_ty_str();
             }
         }
+        if (elem.kind == FE_TY_UNKNOWN && pos < limit && tokens[pos].kind == TOK_IDENT) {
+            uint alias_cid = fe_sym_lookup(const_sym_hashes, const_sym_ids, const_sym_mask, tokens[pos].data);
+            if (alias_cid != 0xFFFFFFFFu && consts[alias_cid].ty_kind == FE_TY_TYPE_ALIAS) {
+                pos++;
+                uint ap = consts[alias_cid].start_tok;
+                uint alim = consts[alias_cid].end_tok;
+                if (ap < alim && tokens[ap].kind == TOK_AMP) {
+                    uint sp = ap + 1u;
+                    if (sp < alim && tokens[sp].kind == TOK_APOSTROPHE) {
+                        sp++;
+                        if (sp < alim && tokens[sp].kind == TOK_IDENT) sp++;
+                    }
+                    if (sp < alim && tokens[sp].kind == TOK_IDENT && tokens[sp].data == FE_HASH_STR) {
+                        elem = fe_ty_str();
+                    }
+                }
+                if (elem.kind == FE_TY_UNKNOWN) {
+                    elem = fe_parse_base_type(
+                        tokens, ap, alim,
+                        struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                        enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                        self_ty, err_code
+                    );
+                    if (err_code != ERR_NONE) return fe_ty_unknown();
+                }
+            }
+        }
         if (elem.kind == FE_TY_UNKNOWN) {
             elem = fe_parse_base_type(
                 tokens, pos, limit,
@@ -2123,6 +2150,7 @@ kernel void fe_extract_fns(
     if (p < limit && tokens[p].kind == TOK_LPAREN) {
         p++; // consume `(`
         while (p < limit && tokens[p].kind != TOK_RPAREN) {
+            uint param_start = p;
             if (param_count >= FE_MAX_FN_PARAMS) { sig_err = ERR_STACK_OVERFLOW; break; }
 
             // Check receiver forms: `self`, `mut self`, `&self`, `&mut self`
@@ -2186,15 +2214,21 @@ kernel void fe_extract_fns(
             while (p < limit) {
                 uint pk = tokens[p].kind;
                 if (pk == TOK_LPAREN || pk == TOK_LBRACKET) pdepth++;
-                else if (pk == TOK_RPAREN || pk == TOK_RBRACKET) {
+                else if (pk == TOK_RPAREN) {
                     if (pdepth == 0u) break;
                     pdepth--;
+                } else if (pk == TOK_RBRACKET) {
+                    if (pdepth > 0u) pdepth--;
                 } else if (pk == TOK_COMMA && pdepth == 0u) {
                     break;
                 }
                 p++;
             }
             if (p < limit && tokens[p].kind == TOK_COMMA) p++;
+            if (p == param_start) {
+                if (sig_err == ERR_NONE) sig_err = ERR_SYNTAX;
+                break;
+            }
         }
         if (p < limit && tokens[p].kind == TOK_RPAREN) p++;
     }

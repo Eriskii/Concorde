@@ -851,6 +851,113 @@ mod cpu_ref {
     }
 
     #[inline]
+    fn replace_reg_reads(word: u64, old_r: u8, new_r: u8) -> u64 {
+        let (op, mut a, mut b, mut c, mut imm) = decode_insn(word);
+        match op {
+            OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP | OP_CALL
+            | OP_EXTERN_CALL => return word,
+            OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_RET => {
+                if a == old_r {
+                    a = new_r;
+                }
+            }
+            OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM | OP_FNEG
+            | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64 | OP_U64_TO_F64
+            | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM
+            | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT => {
+                if b == old_r {
+                    b = new_r;
+                }
+            }
+            OP_STORE64 | OP_STORE8 => {
+                if a == old_r {
+                    a = new_r;
+                }
+                if b == old_r {
+                    b = new_r;
+                }
+            }
+            OP_BOUNDS_CHK => {
+                if a == old_r {
+                    a = new_r;
+                }
+                if c == 0 && b == old_r {
+                    b = new_r;
+                }
+            }
+            OP_CMP_JZ => {
+                if a == old_r {
+                    a = new_r;
+                }
+                if (c & CMP_FLAG_IMM8) == 0 && b == old_r {
+                    b = new_r;
+                }
+            }
+            OP_STORE_IDX64 => {
+                if a == old_r {
+                    a = new_r;
+                }
+                if b == old_r {
+                    b = new_r;
+                }
+                if c == old_r {
+                    c = new_r;
+                }
+            }
+            OP_STORE_IDX8 => {
+                if a == old_r {
+                    a = new_r;
+                }
+                if b == old_r {
+                    b = new_r;
+                }
+                if imm == 0 && c == old_r {
+                    c = new_r;
+                }
+            }
+            OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
+                if b == old_r {
+                    b = new_r;
+                }
+                if c == old_r {
+                    c = new_r;
+                }
+                if ((imm as u32 & 0xFF) as u8) == old_r {
+                    imm = new_r as i32;
+                }
+            }
+            OP_CMP_SELECT => {
+                let u = imm as u32;
+                let mut ql = (u & 0xFF) as u8;
+                let mut qr = ((u >> 8) & 0xFF) as u8;
+                let qfl = ((u >> 16) & 0xFF) as u8;
+                if b == old_r {
+                    b = new_r;
+                }
+                if c == old_r {
+                    c = new_r;
+                }
+                if ql == old_r {
+                    ql = new_r;
+                }
+                if (qfl & CMP_FLAG_IMM8) == 0 && qr == old_r {
+                    qr = new_r;
+                }
+                imm = (ql as i32) | ((qr as i32) << 8) | ((qfl as i32) << 16);
+            }
+            _ => {
+                if b == old_r {
+                    b = new_r;
+                }
+                if c == old_r {
+                    c = new_r;
+                }
+            }
+        }
+        encode_insn(op, a, b, c, imm)
+    }
+
+    #[inline]
     fn insn_def(word: u64) -> Option<u8> {
         let (op, a, _b, _c, _imm) = decode_insn(word);
         match op {
@@ -1622,7 +1729,180 @@ mod cpu_ref {
         let mut use_cnt = [0u16; 256];
 
         let mut mem = OptMemState::new();
-        for _iter in 0..3 {
+        for iter_idx in 0..3 {
+            // 2a-pre (once after iter 0 copy-prop & inlined-arg cleanup): Read-only fat-pointer
+            // slice-header parameter promotion (`LOAD64 [param + 0/8]` -> register-held ptr/len).
+            if iter_idx == 1 && fn_meta.param_count > 0 {
+                let mut block0_end = n;
+                let mut has_call_24a = false;
+                let mut backedge_to_0 = false;
+                for pc in 0..n {
+                    let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
+                    if op == OP_CALL || op == OP_EXTERN_CALL {
+                        has_call_24a = true;
+                        break;
+                    }
+                    if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ) {
+                        if pc + 1 < block0_end {
+                            block0_end = pc + 1;
+                        }
+                        let t = (pc as i32) + imm;
+                        if t == 0 {
+                            backedge_to_0 = true;
+                        } else if t > 0 && (t as usize) < block0_end {
+                            block0_end = t as usize;
+                        }
+                    } else if matches!(op, OP_RET | OP_RET_VOID | OP_TRAP) {
+                        if pc + 1 < block0_end {
+                            block0_end = pc + 1;
+                        }
+                    }
+                }
+                if !has_call_24a && !backedge_to_0 && block0_end >= 2 {
+                    let mut max_reg_24a = scan_max_reg_plus1(scratch_code, base, n, fn_meta.param_count) as usize;
+                    let p_lim = (fn_meta.param_count as usize).min(8);
+                    for p_u in 0..p_lim {
+                        let p = p_u as u8;
+                        let mut p_ok = true;
+                        let mut n_ld0 = 0u32;
+                        let mut n_ld8 = 0u32;
+                        let mut first_pc0 = usize::MAX;
+                        let mut first_pc8 = usize::MAX;
+                        let mut used_as_slice = false;
+                        let mut last_ptr_reg = 255u8;
+                        let mut last_len_reg = 255u8;
+                        for pc in 0..n {
+                            let w = scratch_code[base + pc];
+                            let (op, a, b, c, imm) = decode_insn(w);
+                            if op == OP_NOP {
+                                continue;
+                            }
+                            if insn_def(w) == Some(p) || (op == OP_LOAD_HI32 && a == p) {
+                                p_ok = false;
+                                break;
+                            }
+                            if insn_reads(w, p) {
+                                if op == OP_LOAD64 && b == p && a != p && (imm == 0 || imm == 8) {
+                                    if imm == 0 {
+                                        n_ld0 += 1;
+                                        if pc < block0_end && first_pc0 == usize::MAX {
+                                            first_pc0 = pc;
+                                        }
+                                        last_ptr_reg = a;
+                                    } else {
+                                        n_ld8 += 1;
+                                        if pc < block0_end && first_pc8 == usize::MAX {
+                                            first_pc8 = pc;
+                                        }
+                                        last_len_reg = a;
+                                    }
+                                } else {
+                                    p_ok = false;
+                                    break;
+                                }
+                            } else {
+                                if last_ptr_reg != 255 {
+                                    if (matches!(op, OP_LOAD_IDX64 | OP_LOAD_IDX8) && b == last_ptr_reg)
+                                        || (matches!(op, OP_STORE_IDX64 | OP_STORE_IDX8) && a == last_ptr_reg)
+                                    {
+                                        used_as_slice = true;
+                                    }
+                                    if insn_def(w) == Some(last_ptr_reg) {
+                                        last_ptr_reg = 255;
+                                    }
+                                }
+                                if last_len_reg != 255 {
+                                    if op == OP_BOUNDS_CHK && c == 0 && b == last_len_reg {
+                                        used_as_slice = true;
+                                    }
+                                    if insn_def(w) == Some(last_len_reg) {
+                                        last_len_reg = 255;
+                                    }
+                                }
+                            }
+                        }
+                        if !p_ok || !used_as_slice || n_ld0 == 0 || n_ld8 == 0 || (n_ld0 + n_ld8) < 3 {
+                            continue;
+                        }
+                        let mut slots = [(usize::MAX, 0i32); 2];
+                        let mut slot_cnt = 0usize;
+                        if first_pc0 < block0_end && n_ld0 >= 2 {
+                            slots[slot_cnt] = (first_pc0, 0);
+                            slot_cnt += 1;
+                        }
+                        if first_pc8 < block0_end && n_ld8 >= 2 {
+                            slots[slot_cnt] = (first_pc8, 8);
+                            slot_cnt += 1;
+                        }
+                        if slot_cnt == 2 && slots[1].0 < slots[0].0 {
+                            slots.swap(0, 1);
+                        }
+                        for si in 0..slot_cnt {
+                            let (pc_first, off) = slots[si];
+                            let (fop, d_first, fb, _, fimm) = decode_insn(scratch_code[base + pc_first]);
+                            if fop != OP_LOAD64 || fb != p || fimm != off {
+                                continue;
+                            }
+                            let mut r_hold = 255u8;
+                            // Case 1: `d_first` is already single-def in `0..n` and never read before `pc_first`.
+                            if (d_first as u32) >= fn_meta.param_count && (d_first as usize) < OPT_TRACK_REGS {
+                                let mut single_ok = true;
+                                for q in 0..n {
+                                    if q == pc_first {
+                                        continue;
+                                    }
+                                    let qw = scratch_code[base + q];
+                                    let (qop, qa, _, _, _) = decode_insn(qw);
+                                    if insn_def(qw) == Some(d_first) || (qop == OP_LOAD_HI32 && qa == d_first) {
+                                        single_ok = false;
+                                        break;
+                                    }
+                                    if q < pc_first && insn_reads(qw, d_first) {
+                                        single_ok = false;
+                                        break;
+                                    }
+                                }
+                                if single_ok {
+                                    r_hold = d_first;
+                                }
+                            }
+                            // Case 2: `d_first` is redefined inside block 0 -> allocate a fresh tracked reg.
+                            if r_hold == 255 && max_reg_24a < OPT_TRACK_REGS {
+                                let mut redef_pc = usize::MAX;
+                                for q in (pc_first + 1)..block0_end {
+                                    let qw = scratch_code[base + q];
+                                    let (qop, qa, _, _, _) = decode_insn(qw);
+                                    if qop == OP_LOAD_HI32 && qa == d_first {
+                                        redef_pc = usize::MAX;
+                                        break;
+                                    }
+                                    if insn_def(qw) == Some(d_first) {
+                                        redef_pc = q;
+                                        break;
+                                    }
+                                }
+                                if redef_pc != usize::MAX {
+                                    r_hold = max_reg_24a as u8;
+                                    max_reg_24a += 1;
+                                    scratch_code[base + pc_first] = encode_insn(OP_LOAD64, r_hold, p, 0, off);
+                                    for q in (pc_first + 1)..=redef_pc {
+                                        scratch_code[base + q] =
+                                            replace_reg_reads(scratch_code[base + q], d_first, r_hold);
+                                    }
+                                }
+                            }
+                            if r_hold != 255 {
+                                for pc in (pc_first + 1)..n {
+                                    let (op, a, b, _, imm) = decode_insn(scratch_code[base + pc]);
+                                    if op == OP_LOAD64 && b == p && imm == off {
+                                        scratch_code[base + pc] = encode_insn(OP_MOV, a, r_hold, 0, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             count_uses(scratch_code, base, n, &leader_bits, &mut use_cnt);
             let mut const_bits = [0u32; 2];
             let mut copy_bits = [0u32; 2];
@@ -4463,6 +4743,30 @@ mod cpu_ref {
             }
         }
 
+        // 3e. Zero-growth loop-backedge inversion (1:1 mirror of opt.metal):
+        // Replace `jpc: OP_JMP -> hdr` with inverted `OP_CMP_JZ(ha, hb, hc ^ CMP_FLAG_JNZ) -> (hdr + 1)`
+        // whenever `hdr` is `OP_CMP_JZ -> (jpc + 1)`, eliminating 1 unconditional branch per iteration.
+        for jpc in 2..live {
+            let (jop, _, _, _, jimm) = decode_insn(scratch_code[base + jpc]);
+            if jop != OP_JMP || jpc + 1 >= live {
+                continue;
+            }
+            let hdr_i = (jpc as i32) + jimm;
+            if hdr_i < 0 {
+                continue;
+            }
+            let hdr = hdr_i as usize;
+            if hdr + 1 >= jpc {
+                continue;
+            }
+            let (hop, ha, hb, hc, himm) = decode_insn(scratch_code[base + hdr]);
+            if hop == OP_CMP_JZ && (hdr as i32) + himm == (jpc as i32) + 1 {
+                let inv_hc = hc ^ CMP_FLAG_JNZ;
+                let new_rel = ((hdr + 1) as i32) - (jpc as i32);
+                scratch_code[base + jpc] = encode_insn(OP_CMP_JZ, ha, hb, inv_hc, new_rel);
+            }
+        }
+
         // 4. Pinned-aware frequency + cross-call liveness guided register compaction (1:1 mirror of opt.metal).
         let mut loop_lo = [0u16; 16];
         let mut loop_hi = [0u16; 16];
@@ -5795,6 +6099,112 @@ mod tests {
             let exp = vm::execute(&prog, "min_f", &args).unwrap() as u64;
             assert_eq!(vm::execute(&opt, "min_f", &args).unwrap() as u64, exp);
             assert_eq!(jit.call("min_f", &args).unwrap() as u64, exp);
+        }
+    }
+
+    #[test]
+    fn test_opt_m24_slice_header_promo_and_loop_backedge_inversion() {
+        // 1. Fat-pointer slice-header promotion: repeated LOAD64 [r0+8] & [r0+0] across block 0 & loop
+        //    must collapse to just 2 LOAD64 instructions total!
+        let slice_sum = vec![
+            // Block 0: read a[0] (reuses temp r3 for len, r4 for ptr, then redefines r3=acc, r4=i)
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+            encode_insn(OP_LOAD64, 3, 0, 0, 8),
+            encode_insn(OP_BOUNDS_CHK, 2, 3, 0, 0),
+            encode_insn(OP_LOAD64, 4, 0, 0, 0),
+            encode_insn(OP_LOAD_IDX64, 5, 4, 2, 0), // acc = a[0]
+            encode_insn(OP_MOV, 3, 5, 0, 0),        // redef r3 in block 0
+            encode_insn(OP_LOAD_IMM, 4, 0, 0, 1),   // redef r4 = 1 in block 0
+            // Loop header (pc 7): while i < n
+            encode_insn(OP_CMP_JZ, 4, 1, CMP_COND_LT, 8), // -> 15
+            encode_insn(OP_LOAD64, 6, 0, 0, 8),
+            encode_insn(OP_BOUNDS_CHK, 4, 6, 0, 0),
+            encode_insn(OP_LOAD64, 7, 0, 0, 0),
+            encode_insn(OP_LOAD_IDX64, 8, 7, 4, 0),
+            encode_insn(OP_ADD, 3, 3, 8, 0),
+            encode_insn(OP_ADD_IMM, 4, 4, 0, 1),
+            encode_insn(OP_JMP, 0, 0, 0, -7), // -> 7
+            encode_insn(OP_RET, 3, 0, 0, 0),
+        ];
+        // Caller that stack-allocates `[10, 20, 30, 40]` + 16-byte slice header and calls slice_sum.
+        let slice_caller = vec![
+            encode_insn(OP_ALLOCA, 1, 0, 0, 32), // data
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 10),
+            encode_insn(OP_STORE64, 1, 2, 0, 0),
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 20),
+            encode_insn(OP_STORE64, 1, 2, 0, 8),
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 30),
+            encode_insn(OP_STORE64, 1, 2, 0, 16),
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 40),
+            encode_insn(OP_STORE64, 1, 2, 0, 24),
+            encode_insn(OP_ALLOCA, 3, 0, 0, 16), // fat header
+            encode_insn(OP_STORE64, 3, 1, 0, 0),
+            encode_insn(OP_LOAD_IMM, 4, 0, 0, 4),
+            encode_insn(OP_STORE64, 3, 4, 0, 8),
+            encode_insn(OP_MOV, 5, 3, 0, 0),
+            encode_insn(OP_MOV, 6, 0, 0, 0),
+            encode_insn(OP_CALL, 7, 5, 2, 0), // calls slice_sum at pc 0
+            encode_insn(OP_RET, 7, 0, 0, 0),
+        ];
+        // 2. NaN-exact floating-point loop for loop-backedge inversion (`while x < limit { x += 1.0; cnt += 1; }`).
+        let fp_loop = vec![
+            encode_insn(OP_LOAD_IMM, 2, 0, 0, 0), // cnt = 0
+            encode_insn(OP_LOAD_IMM, 3, 0, 0, 1),
+            encode_insn(OP_I64_TO_F64, 3, 3, 0, 0),                        // 1.0
+            encode_insn(OP_CMP_JZ, 0, 1, CMP_COND_LT | CMP_FLAG_FLOAT, 4), // -> 7
+            encode_insn(OP_FADD, 0, 0, 3, 0),
+            encode_insn(OP_ADD_IMM, 2, 2, 0, 1),
+            encode_insn(OP_JMP, 0, 0, 0, -3), // -> 3
+            encode_insn(OP_RET, 2, 0, 0, 0),
+        ];
+        let prog = make_prog(vec![
+            ("slice_sum", 2, 9, slice_sum),
+            ("slice_caller", 1, 8, slice_caller),
+            ("fp_loop", 2, 4, fp_loop),
+        ]);
+        let opt = optimize_cpu_reference(&prog);
+
+        // Verify slice_sum promoted both [r0+0] and [r0+8] (only 2 LOAD64s left!) AND inverted its backedge (0 JMPs!).
+        let f_ss = opt.functions.iter().find(|f| f.name == "slice_sum").unwrap();
+        let ss_code = &opt.code[f_ss.pc as usize..(f_ss.pc + f_ss.code_len) as usize];
+        let ld64_cnt = ss_code.iter().filter(|&&w| (w & 0xFF) as u8 == OP_LOAD64).count();
+        assert_eq!(
+            ld64_cnt,
+            2,
+            "expected slice_sum to promote [r0+0/8] leaving exactly 2 LOAD64s:\n{}",
+            vm::disassemble(&opt)
+        );
+        assert!(
+            !ss_code.iter().any(|&w| (w & 0xFF) as u8 == OP_JMP),
+            "expected loop-backedge inversion to eliminate OP_JMP in slice_sum:\n{}",
+            vm::disassemble(&opt)
+        );
+        assert!(
+            ss_code.iter().any(|&w| (w & 0xFF) as u8 == OP_CMP_JZ && ((w >> 32) as i32) < 0),
+            "expected negative-offset OP_CMP_JZ backedge in slice_sum:\n{}",
+            vm::disassemble(&opt)
+        );
+
+        // Verify fp_loop inverted its backedge with CMP_FLAG_FLOAT | CMP_FLAG_JNZ.
+        let f_fp = opt.functions.iter().find(|f| f.name == "fp_loop").unwrap();
+        let fp_code = &opt.code[f_fp.pc as usize..(f_fp.pc + f_fp.code_len) as usize];
+        assert!(
+            !fp_code.iter().any(|&w| (w & 0xFF) as u8 == OP_JMP),
+            "expected loop-backedge inversion to eliminate OP_JMP in fp_loop:\n{}",
+            vm::disassemble(&opt)
+        );
+
+        let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+        for &n in &[1i64, 2, 3, 4] {
+            let exp = vm::execute(&prog, "slice_caller", &[n]).unwrap();
+            assert_eq!(vm::execute(&opt, "slice_caller", &[n]).unwrap(), exp);
+            assert_eq!(jit.call("slice_caller", &[n]).unwrap(), exp);
+        }
+        for &(x, lim) in &[(0.0f64, 5.0), (5.0, 5.0), (1.5, 4.0), (f64::NAN, 5.0), (0.0, f64::NAN)] {
+            let args = [x.to_bits() as i64, lim.to_bits() as i64];
+            let exp = vm::execute(&prog, "fp_loop", &args).unwrap();
+            assert_eq!(vm::execute(&opt, "fp_loop", &args).unwrap(), exp);
+            assert_eq!(jit.call("fp_loop", &args).unwrap(), exp);
         }
     }
 }

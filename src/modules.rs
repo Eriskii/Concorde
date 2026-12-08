@@ -7132,10 +7132,141 @@ enum IterConsumer {
 }
 
 #[derive(Clone, Debug)]
+struct SimpleIterSrc {
+    source_toks: Vec<PreTok>,
+    kind: IterBaseKind,
+    recv_toks: Vec<PreTok>,
+    is_rev: bool,
+    is_copied: bool,
+    range_parts: Option<(Vec<PreTok>, Vec<PreTok>, bool)>,
+}
+
+impl SimpleIterSrc {
+    fn supports_zip(&self) -> bool {
+        match self.kind {
+            IterBaseKind::Iter | IterBaseKind::IterMut | IterBaseKind::Bytes | IterBaseKind::Range => true,
+            IterBaseKind::Chars => !self.is_rev,
+            _ => false,
+        }
+    }
+
+    fn effective_is_ref(&self) -> bool {
+        self.kind.is_ref_item() && !self.is_copied
+    }
+
+    fn default_item_ty_toks(&self) -> Vec<PreTok> {
+        let base = self.kind.default_elem_ty();
+        if self.effective_is_ref() {
+            lex_pre_tokens(&format!("&{}", base)).unwrap()
+        } else {
+            lex_pre_tokens(base).unwrap()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum IterDriver {
+    Single(SimpleIterSrc),
+    Chain(Vec<SimpleIterSrc>),
+    Zip(SimpleIterSrc, SimpleIterSrc),
+}
+
+impl IterDriver {
+    fn base_kind(&self) -> IterBaseKind {
+        match self {
+            IterDriver::Single(s) => s.kind,
+            IterDriver::Chain(v) => v[0].kind,
+            IterDriver::Zip(a, _) => a.kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum IterVal {
+    Var(String, bool),
+    Pair(Box<IterVal>, Box<IterVal>),
+}
+
+impl IterVal {
+    fn is_ref(&self) -> bool {
+        match self {
+            IterVal::Var(_, r) => *r,
+            IterVal::Pair(_, _) => false,
+        }
+    }
+
+    fn var_name(&self) -> Option<&str> {
+        match self {
+            IterVal::Var(s, _) => Some(s.as_str()),
+            IterVal::Pair(_, _) => None,
+        }
+    }
+
+    fn materialize_expr(&self) -> Vec<PreTok> {
+        match self {
+            IterVal::Var(name, _) => vec![PreTok::ident(name)],
+            IterVal::Pair(a, b) => {
+                let mut out = Vec::new();
+                out.push(PreTok::synth(PreTokKind::LParen, "("));
+                out.extend(a.materialize_expr());
+                out.push(PreTok::punct(","));
+                out.extend(b.materialize_expr());
+                out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                out
+            }
+        }
+    }
+
+    fn default_ty_toks(&self, driver: &IterDriver, was_mapped: bool) -> Vec<PreTok> {
+        if was_mapped {
+            return match self {
+                IterVal::Var(_, is_ref) => {
+                    if *is_ref {
+                        lex_pre_tokens("&i64").unwrap()
+                    } else {
+                        lex_pre_tokens("i64").unwrap()
+                    }
+                }
+                IterVal::Pair(a, b) => {
+                    let mut out = vec![PreTok::synth(PreTokKind::LParen, "(")];
+                    out.extend(a.default_ty_toks(driver, true));
+                    out.push(PreTok::punct(","));
+                    out.extend(b.default_ty_toks(driver, true));
+                    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                    out
+                }
+            };
+        }
+        match (self, driver) {
+            (IterVal::Pair(a, b), IterDriver::Zip(sa, sb))
+                if matches!(a.as_ref(), IterVal::Var(..)) && matches!(b.as_ref(), IterVal::Var(..)) =>
+            {
+                let mut out = vec![PreTok::synth(PreTokKind::LParen, "(")];
+                out.extend(sa.default_item_ty_toks());
+                out.push(PreTok::punct(","));
+                out.extend(sb.default_item_ty_toks());
+                out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                out
+            }
+            (IterVal::Pair(_, b), _) => {
+                // `.enumerate()` outer pair: `(usize, inner)`
+                let mut out = vec![PreTok::synth(PreTokKind::LParen, "("), PreTok::ident("usize"), PreTok::punct(",")];
+                out.extend(b.default_ty_toks(driver, was_mapped));
+                out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                out
+            }
+            (IterVal::Var(_, is_ref), _) => {
+                let base = driver.base_kind().default_elem_ty();
+                if *is_ref { lex_pre_tokens(&format!("&{}", base)).unwrap() } else { lex_pre_tokens(base).unwrap() }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct ParsedIterChain {
     end: usize,
-    base_source: Vec<PreTok>,
-    base_kind: IterBaseKind,
+    driver: IterDriver,
     adapters: Vec<IterAdapter>,
     consumer: Option<IterConsumer>,
 }
@@ -7311,9 +7442,141 @@ fn is_paren_range(tokens: &[PreTok], lp: usize, rp_end: usize) -> bool {
     false
 }
 
+/// Split a range expression (`a..b`, `a..=b`, optionally wrapped in outer `(...)`) into `(start, end, inclusive)`.
+fn split_range_expr(toks: &[PreTok]) -> Option<(Vec<PreTok>, Vec<PreTok>, bool)> {
+    let mut s = toks;
+    while s.len() >= 2 && s[0].kind == PreTokKind::LParen && skip_balanced_group(s, 0) == s.len() {
+        s = &s[1..s.len() - 1];
+    }
+    let mut d = 0usize;
+    for (idx, t) in s.iter().enumerate() {
+        if Delim::from_open(t.kind).is_some() {
+            d += 1;
+        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 && (t.is_punct("..") || t.is_punct("..=")) {
+            if idx == 0 || idx + 1 >= s.len() {
+                return None;
+            }
+            return Some((s[..idx].to_vec(), s[idx + 1..].to_vec(), t.is_punct("..=")));
+        }
+    }
+    None
+}
+
+/// Strip a single trailing zero-arg method call `.name()` from `toks`, returning the prefix slice.
+fn strip_trailing_zero_arg_method<'a>(toks: &'a [PreTok], name: &str) -> Option<&'a [PreTok]> {
+    let n = toks.len();
+    if n >= 4
+        && toks[n - 4].is_punct(".")
+        && toks[n - 3].is_ident(name)
+        && toks[n - 2].kind == PreTokKind::LParen
+        && toks[n - 1].kind == PreTokKind::RParen
+    {
+        Some(&toks[..n - 4])
+    } else {
+        None
+    }
+}
+
+/// Parse a simple iterator source expression (for arguments to `.zip(...)` and `.chain(...)`).
+/// Supports ranges (`a..b`, `a..=b`, `(a..b)`), `.iter()`, `.iter_mut()`, `.bytes()`, `.chars()`,
+/// `.lines()`, `.split_whitespace()`, `.split(p)`, `.windows(k)`, `.chunks(k)`, `.chunks_mut(k)`,
+/// plus optional trailing `.rev()` and `.copied()` / `.cloned()`.
+fn parse_simple_iter_src(toks: &[PreTok]) -> Option<SimpleIterSrc> {
+    if toks.is_empty() {
+        return None;
+    }
+    let mut core = toks;
+    let mut is_rev = false;
+    let mut is_copied = false;
+    loop {
+        if !is_copied {
+            if let Some(p) = strip_trailing_zero_arg_method(core, "copied")
+                .or_else(|| strip_trailing_zero_arg_method(core, "cloned"))
+            {
+                is_copied = true;
+                core = p;
+                continue;
+            }
+        }
+        if !is_rev {
+            if let Some(p) = strip_trailing_zero_arg_method(core, "rev") {
+                is_rev = true;
+                core = p;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if let Some((start_t, end_t, incl)) = split_range_expr(core) {
+        let mut src = Vec::new();
+        src.push(PreTok::synth(PreTokKind::LParen, "("));
+        src.extend(start_t.iter().cloned());
+        src.push(PreTok::punct(if incl { "..=" } else { ".." }));
+        src.extend(end_t.iter().cloned());
+        src.push(PreTok::synth(PreTokKind::RParen, ")"));
+        if is_rev {
+            src.extend(lex_pre_tokens(".rev()").unwrap());
+        }
+        return Some(SimpleIterSrc {
+            source_toks: src,
+            kind: IterBaseKind::Range,
+            recv_toks: Vec::new(),
+            is_rev,
+            is_copied: false,
+            range_parts: Some((start_t, end_t, incl)),
+        });
+    }
+
+    // Find top-level `.method(args)` at the very end of `core`.
+    let n = core.len();
+    if n < 4 || core[n - 1].kind != PreTokKind::RParen {
+        return None;
+    }
+    // Locate matching `(` for trailing `)`
+    let mut depth = 0usize;
+    let mut lp = None;
+    for idx in (0..n).rev() {
+        if matches!(core[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            depth += 1;
+        } else if Delim::from_open(core[idx].kind).is_some() {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                lp = Some(idx);
+                break;
+            }
+        }
+    }
+    let lp = lp?;
+    if lp < 2 || !core[lp - 2].is_punct(".") || core[lp - 1].kind != PreTokKind::Ident {
+        return None;
+    }
+    let mname = core[lp - 1].text.as_str();
+    let (bk, arity) = classify_iter_base_method(mname)?;
+    let inner = &core[lp + 1..n - 1];
+    let argc = if inner.is_empty() { 0 } else { split_top_level_commas(inner).len() };
+    if argc != arity {
+        return None;
+    }
+    if is_rev && !bk.supports_native_rev() {
+        return None;
+    }
+    let recv_toks = core[..lp - 2].to_vec();
+    if recv_toks.is_empty() {
+        return None;
+    }
+    let mut src = core.to_vec();
+    if is_rev {
+        src.extend(lex_pre_tokens(".rev()").unwrap());
+    }
+    Some(SimpleIterSrc { source_toks: src, kind: bk, recv_toks, is_rev, is_copied, range_parts: None })
+}
+
 /// Try to parse an iterator chain starting at `tokens[start]`.
 /// When `want_consumer` is true, requires a terminal consumer (`.sum()`, `.count()`, `.any()`, etc.).
-/// When `want_consumer` is false (used for `for x in <chain>`), requires at least one non-native adapter.
+/// When `want_consumer` is false (used for `for x in <chain>`), requires at least one non-native adapter or `.zip`/`.chain`.
 fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) -> Option<ParsedIterChain> {
     let n = tokens.len();
     if start >= n {
@@ -7324,18 +7587,26 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
         return None;
     }
 
-    let mut base_kind: Option<IterBaseKind> = None;
+    let mut base_src: Option<SimpleIterSrc> = None;
     let mut base_end = start;
 
     if tokens[start].kind == PreTokKind::LParen {
         let rp_end = skip_balanced_group(tokens, start);
         if is_paren_range(tokens, start, rp_end) && rp_end < n && tokens[rp_end].is_punct(".") {
-            base_kind = Some(IterBaseKind::Range);
+            let rp = split_range_expr(&tokens[start..rp_end]);
+            base_src = Some(SimpleIterSrc {
+                source_toks: tokens[start..rp_end].to_vec(),
+                kind: IterBaseKind::Range,
+                recv_toks: Vec::new(),
+                is_rev: false,
+                is_copied: false,
+                range_parts: rp,
+            });
             base_end = rp_end;
         }
     }
 
-    if base_kind.is_none() {
+    if base_src.is_none() {
         // Parse primary expression followed by postfix accesses until a base iterator method is found.
         let mut p = start;
         match tokens[p].kind {
@@ -7383,7 +7654,14 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
                             let inner = &tokens[after_tf + 1..after_call - 1];
                             let argc = if inner.is_empty() { 0 } else { split_top_level_commas(inner).len() };
                             if argc == arity {
-                                base_kind = Some(bk);
+                                base_src = Some(SimpleIterSrc {
+                                    source_toks: tokens[start..after_call].to_vec(),
+                                    kind: bk,
+                                    recv_toks: tokens[start..p].to_vec(),
+                                    is_rev: false,
+                                    is_copied: false,
+                                    range_parts: None,
+                                });
                                 base_end = after_call;
                                 break;
                             }
@@ -7399,8 +7677,7 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
         }
     }
 
-    let bk = base_kind?;
-    let mut base_source = tokens[start..base_end].to_vec();
+    let mut driver = IterDriver::Single(base_src?);
     let mut cur = base_end;
     let mut adapters: Vec<IterAdapter> = Vec::new();
     let mut consumer: Option<IterConsumer> = None;
@@ -7416,8 +7693,64 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
         let parts = if arg_slice.is_empty() { Vec::new() } else { split_iter_call_args(arg_slice) };
 
         match mname {
-            "rev" if tf.is_none() && parts.is_empty() && adapters.is_empty() && bk.supports_native_rev() => {
-                base_source.extend_from_slice(&tokens[cur..after_call]);
+            "rev" if tf.is_none() && parts.is_empty() && adapters.is_empty() => {
+                if let IterDriver::Single(ref mut s) = driver {
+                    if !s.is_rev && s.kind.supports_native_rev() {
+                        s.is_rev = true;
+                        s.source_toks.extend_from_slice(&tokens[cur..after_call]);
+                        cur = after_call;
+                        continue;
+                    }
+                }
+                break;
+            }
+            "zip" if tf.is_none() && parts.len() == 1 => {
+                let can_zip_ad =
+                    adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Copied));
+                if !can_zip_ad {
+                    break;
+                }
+                let lhs_ok = matches!(&driver, IterDriver::Single(s) if s.supports_zip());
+                if !lhs_ok {
+                    break;
+                }
+                let Some(rhs) = parse_simple_iter_src(&parts[0]) else {
+                    break;
+                };
+                if !rhs.supports_zip() {
+                    break;
+                }
+                let IterDriver::Single(mut lhs) = driver else { unreachable!() };
+                if !adapters.is_empty() {
+                    lhs.is_copied = true;
+                    adapters.clear();
+                }
+                driver = IterDriver::Zip(lhs, rhs);
+                cur = after_call;
+            }
+            "chain" if tf.is_none() && parts.len() == 1 => {
+                let can_chain_ad =
+                    adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Copied));
+                if !can_chain_ad {
+                    break;
+                }
+                if !matches!(driver, IterDriver::Single(_) | IterDriver::Chain(_)) {
+                    break;
+                }
+                let Some(rhs) = parse_simple_iter_src(&parts[0]) else {
+                    break;
+                };
+                if rhs.is_copied && adapters.is_empty() {
+                    adapters.push(IterAdapter::Copied);
+                }
+                driver = match driver {
+                    IterDriver::Single(lhs) => IterDriver::Chain(vec![lhs, rhs]),
+                    IterDriver::Chain(mut v) => {
+                        v.push(rhs);
+                        IterDriver::Chain(v)
+                    }
+                    _ => unreachable!(),
+                };
                 cur = after_call;
             }
             "copied" | "cloned" if tf.is_none() && parts.is_empty() => {
@@ -7564,16 +7897,18 @@ fn try_parse_iter_chain(tokens: &[PreTok], start: usize, want_consumer: bool) ->
 
     if want_consumer {
         consumer.as_ref()?;
-    } else if adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Enumerate)) {
+    } else if matches!(driver, IterDriver::Single(_))
+        && (adapters.is_empty() || (adapters.len() == 1 && matches!(adapters[0], IterAdapter::Enumerate)))
+    {
         // Pure `base.enumerate()` (or plain `base`) is handled natively by `frontend.metal`!
         return None;
     }
 
-    Some(ParsedIterChain { end: cur, base_source, base_kind: bk, adapters, consumer })
+    Some(ParsedIterChain { end: cur, driver, adapters, consumer })
 }
 
-/// Emit `let <pat> = <val>;` bindings for a closure parameter (handling `&x`, `&&x`, `(i, &x)`, `&(i, &x)`, `_`).
-fn emit_iter_pat_bind(pat: &[PreTok], item_var: &str, enum_var: Option<&str>, extra_ref: bool, out: &mut Vec<PreTok>) {
+/// Emit `let <pat> = <val>;` bindings for a closure parameter (handling `&x`, `&&x`, `(i, &x)`, `&(i, &x)`, `(i, (&x, &y))`, `_`).
+fn emit_iter_val_bind(pat: &[PreTok], val: &IterVal, extra_ref: bool, out: &mut Vec<PreTok>) {
     if pat.is_empty() {
         return;
     }
@@ -7595,19 +7930,36 @@ fn emit_iter_pat_bind(pat: &[PreTok], item_var: &str, enum_var: Option<&str>, ex
     if rest.is_empty() || (rest.len() == 1 && rest[0].is_ident("_")) {
         return;
     }
-    // Tuple pattern `(p0, p1)` matching `.enumerate()` without allocating a tuple!
-    if let Some(ev) = enum_var {
+    // Tuple pattern `(p0, p1)` matching `.enumerate()` or `.zip()` without allocating a tuple!
+    if let IterVal::Pair(lhs, rhs) = val {
         if rest.len() >= 2 && rest[0].kind == PreTokKind::LParen && rest[rest.len() - 1].kind == PreTokKind::RParen {
             let elems = split_top_level_commas(&rest[1..rest.len() - 1]);
             if elems.len() == 2 {
                 // Outer `&` (if present) absorbed `extra_ref`; otherwise pass `extra_ref` down to elements.
                 let elem_extra = extra_ref && amps == 0;
-                emit_iter_pat_bind(&elems[0], ev, None, elem_extra, out);
-                emit_iter_pat_bind(&elems[1], item_var, None, elem_extra, out);
+                emit_iter_val_bind(&elems[0], lhs, elem_extra, out);
+                emit_iter_val_bind(&elems[1], rhs, elem_extra, out);
                 return;
             }
         }
+        // Single identifier bound to a virtual pair: materialize `(lhs, rhs)` tuple on demand!
+        let eff_ref = if extra_ref { 1isize } else { 0isize };
+        let net_deref = (amps as isize) - eff_ref;
+        out.push(PreTok::ident("let"));
+        out.extend_from_slice(rest);
+        out.push(PreTok::punct("="));
+        if net_deref < 0 {
+            out.push(PreTok::punct("&"));
+        } else {
+            for _ in 0..net_deref {
+                out.push(PreTok::punct("*"));
+            }
+        }
+        out.extend(val.materialize_expr());
+        out.push(PreTok::punct(";"));
+        return;
     }
+    let item_var = val.var_name().unwrap();
     let eff_ref = if extra_ref { 1isize } else { 0isize };
     let net_deref = (amps as isize) - eff_ref;
     out.push(PreTok::ident("let"));
@@ -7622,6 +7974,15 @@ fn emit_iter_pat_bind(pat: &[PreTok], item_var: &str, enum_var: Option<&str>, ex
     }
     out.push(PreTok::ident(item_var));
     out.push(PreTok::punct(";"));
+}
+
+fn emit_iter_pat_bind(pat: &[PreTok], item_var: &str, enum_var: Option<&str>, extra_ref: bool, out: &mut Vec<PreTok>) {
+    let v = IterVal::Var(item_var.to_string(), false);
+    let val = match enum_var {
+        Some(ev) => IterVal::Pair(Box::new(IterVal::Var(ev.to_string(), false)), Box::new(v)),
+        None => v,
+    };
+    emit_iter_val_bind(pat, &val, extra_ref, out);
 }
 
 fn emit_closure_eval_block(body: &[PreTok], out: &mut Vec<PreTok>) {
@@ -7664,27 +8025,234 @@ fn ty_default_zero_str(ty: &[PreTok]) -> &'static str {
     }
 }
 
+fn is_simple_lvalue_toks(toks: &[PreTok]) -> bool {
+    !toks.is_empty()
+        && toks[0].kind == PreTokKind::Ident
+        && toks.iter().all(|t| matches!(t.kind, PreTokKind::Ident | PreTokKind::Int) || t.is_punct("."))
+}
+
+/// Rewrite unlabeled `break` statements at outer loop depth (skipping nested `for`/`while`/`loop` bodies)
+/// into `break '<lbl>` so `for x in a.iter().chain(b.iter()) { ... break; }` exits all segments cleanly.
+fn rewrite_unlabeled_breaks(toks: &[PreTok], lbl: &str) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(toks.len());
+    let n = toks.len();
+    let mut i = 0usize;
+    while i < n {
+        if toks[i].is_ident("for") || toks[i].is_ident("while") || toks[i].is_ident("loop") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if toks[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(toks[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(toks[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && toks[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(toks, lb);
+                out.extend_from_slice(&toks[i..rb_end]);
+                i = rb_end;
+                continue;
+            }
+        }
+        if toks[i].is_ident("break") && !(i + 1 < n && toks[i + 1].kind == PreTokKind::Lifetime) {
+            out.push(toks[i].clone());
+            out.push(PreTok::synth(PreTokKind::Lifetime, lbl));
+            i += 1;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Prepare one side of `.zip()` for iteration: emits pre-loop bindings (`len`, optional range cursor,
+/// optional `as_bytes()` slice, or temp receiver) and returns `(elem_var, init_is_ref, len_var_or_none,
+/// char_bytes_and_pos_or_none, step_stmt_tokens)`.
+struct ZipSidePlan {
+    elem_var: String,
+    is_ref: bool,
+    len_var: Option<String>,
+    char_cursor: Option<(String, String)>, // (bytes_var, pos_var)
+    /// Tokens emitted at the top of the loop body to bind `elem_var` and advance this side's cursor.
+    body_head: Vec<PreTok>,
+}
+
+fn prepare_zip_side(
+    src: &SimpleIterSrc,
+    idx_var: &str,
+    min_len_var: Option<&str>,
+    uid: &mut usize,
+    pre: &mut Vec<PreTok>,
+) -> ZipSidePlan {
+    let elem_var = format!("__it_ze_{}", *uid);
+    let id = *uid;
+    *uid += 1;
+
+    match src.kind {
+        IterBaseKind::Range => {
+            let (st_t, en_t, incl) = src.range_parts.as_ref().expect("range_parts");
+            let sv = format!("__it_zs_{}", id);
+            let ev = format!("__it_ze_end_{}", id);
+            let lv = format!("__it_zl_{}", id);
+            let cv = format!("__it_zc_{}", id);
+            pre.extend(lex_pre_tokens(&format!("let {} = (", sv)).unwrap());
+            pre.extend(st_t.iter().cloned());
+            pre.extend(lex_pre_tokens(&format!("); let {} = (", ev)).unwrap());
+            pre.extend(en_t.iter().cloned());
+            if *incl {
+                pre.extend(
+                    lex_pre_tokens(&format!(
+                        "); let {}: usize = if {} >= {} {{ ({} - {}) as usize + 1usize }} else {{ 0usize }};",
+                        lv, ev, sv, ev, sv
+                    ))
+                    .unwrap(),
+                );
+            } else {
+                pre.extend(
+                    lex_pre_tokens(&format!(
+                        "); let {}: usize = if {} > {} {{ ({} - {}) as usize }} else {{ 0usize }};",
+                        lv, ev, sv, ev, sv
+                    ))
+                    .unwrap(),
+                );
+            }
+            let init_expr = if src.is_rev {
+                if *incl {
+                    format!("let mut {} = {};", cv, ev)
+                } else {
+                    format!("let mut {} = if {} > 0usize {{ {} - 1 }} else {{ {} }};", cv, lv, ev, sv)
+                }
+            } else {
+                format!("let mut {} = {};", cv, sv)
+            };
+            pre.extend(lex_pre_tokens(&init_expr).unwrap());
+            let mut body_head = Vec::new();
+            let step_op = if src.is_rev { "-=" } else { "+=" };
+            let bound = min_len_var.unwrap_or(&lv);
+            body_head.extend(
+                lex_pre_tokens(&format!(
+                    "let {} = {}; if {} + 1usize < {} {{ {} {} 1; }}",
+                    elem_var, cv, idx_var, bound, cv, step_op
+                ))
+                .unwrap(),
+            );
+            ZipSidePlan { elem_var, is_ref: false, len_var: Some(lv), char_cursor: None, body_head }
+        }
+        IterBaseKind::Iter | IterBaseKind::IterMut => {
+            let lv = format!("__it_zl_{}", id);
+            let is_mut = matches!(src.kind, IterBaseKind::IterMut);
+            let recv_toks: Vec<PreTok> = if is_simple_lvalue_toks(&src.recv_toks) {
+                src.recv_toks.clone()
+            } else {
+                let rv = format!("__it_zr_{}", id);
+                let kw = if is_mut { "let mut" } else { "let" };
+                pre.extend(lex_pre_tokens(&format!("{} {} = (", kw, rv)).unwrap());
+                pre.extend(src.recv_toks.iter().cloned());
+                pre.extend(lex_pre_tokens(");").unwrap());
+                vec![PreTok::ident(&rv)]
+            };
+            pre.extend(lex_pre_tokens(&format!("let {}: usize = ", lv)).unwrap());
+            pre.extend(recv_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(".len();").unwrap());
+            let mut body_head = Vec::new();
+            let prefix = if src.is_copied {
+                ""
+            } else if is_mut {
+                "&mut "
+            } else {
+                "&"
+            };
+            body_head.extend(lex_pre_tokens(&format!("let {} = {}", elem_var, prefix)).unwrap());
+            body_head.extend(recv_toks);
+            if src.is_rev {
+                body_head.extend(lex_pre_tokens(&format!("[{} - 1usize - {}];", lv, idx_var)).unwrap());
+            } else {
+                body_head.extend(lex_pre_tokens(&format!("[{}];", idx_var)).unwrap());
+            }
+            ZipSidePlan { elem_var, is_ref: !src.is_copied, len_var: Some(lv), char_cursor: None, body_head }
+        }
+        IterBaseKind::Bytes => {
+            let bv = format!("__it_zbs_{}", id);
+            let lv = format!("__it_zl_{}", id);
+            pre.extend(lex_pre_tokens(&format!("let {} = (", bv)).unwrap());
+            pre.extend(src.recv_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(&format!(").as_bytes(); let {}: usize = {}.len();", lv, bv)).unwrap());
+            let mut body_head = Vec::new();
+            if src.is_rev {
+                body_head.extend(
+                    lex_pre_tokens(&format!("let {} = {}[{} - 1usize - {}];", elem_var, bv, lv, idx_var)).unwrap(),
+                );
+            } else {
+                body_head.extend(lex_pre_tokens(&format!("let {} = {}[{}];", elem_var, bv, idx_var)).unwrap());
+            }
+            ZipSidePlan { elem_var, is_ref: false, len_var: Some(lv), char_cursor: None, body_head }
+        }
+        IterBaseKind::Chars => {
+            let bv = format!("__it_zbs_{}", id);
+            let pv = format!("__it_zp_{}", id);
+            let b0 = format!("__it_zb0_{}", id);
+            let cp = format!("__it_zcp_{}", id);
+            pre.extend(lex_pre_tokens(&format!("let {} = (", bv)).unwrap());
+            pre.extend(src.recv_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(&format!(").as_bytes(); let mut {}: usize = 0usize;", pv)).unwrap());
+            let body_head = lex_pre_tokens(&format!(
+                "let {}: u32 = {}[{}] as u32; \
+                 let {}: u32 = if {} < 0x80u32 {{ {} += 1usize; {} }} \
+                 else if {} < 0xE0u32 && {} + 1usize < {}.len() {{ \
+                     let __c = (({} & 0x1Fu32) << 6) | (({}[{} + 1usize] as u32) & 0x3Fu32); \
+                     {} += 2usize; __c \
+                 }} else if {} < 0xF0u32 && {} + 2usize < {}.len() {{ \
+                     let __c = (({} & 0x0Fu32) << 12) | ((({}[{} + 1usize] as u32) & 0x3Fu32) << 6) | (({}[{} + 2usize] as u32) & 0x3Fu32); \
+                     {} += 3usize; __c \
+                 }} else if {} + 3usize < {}.len() {{ \
+                     let __c = (({} & 0x07u32) << 18) | ((({}[{} + 1usize] as u32) & 0x3Fu32) << 12) | ((({}[{} + 2usize] as u32) & 0x3Fu32) << 6) | (({}[{} + 3usize] as u32) & 0x3Fu32); \
+                     {} += 4usize; __c \
+                 }} else {{ {} += 1usize; 0xFFFDu32 }}; \
+                 let {}: char = {} as char;",
+                b0, bv, pv,
+                cp, b0, pv, b0,
+                b0, pv, bv, b0, bv, pv, pv,
+                b0, pv, bv, b0, bv, pv, bv, pv, pv,
+                pv, bv, b0, bv, pv, bv, pv, bv, pv, pv,
+                pv,
+                elem_var, cp
+            ))
+            .unwrap();
+            ZipSidePlan { elem_var, is_ref: false, len_var: None, char_cursor: Some((bv, pv)), body_head }
+        }
+        _ => unreachable!("unsupported zip side"),
+    }
+}
+
 fn emit_iter_adapters(
     chain: &ParsedIterChain,
+    init_val: IterVal,
+    break_lbl: Option<&str>,
     uid: &mut usize,
     pre: &mut Vec<PreTok>,
     body: &mut Vec<PreTok>,
-) -> (String, Option<String>, bool, bool) {
-    let mut cur_var = format!("__it_{}", *uid);
-    *uid += 1;
-    let mut cur_enum: Option<String> = None;
-    let mut cur_is_ref = chain.base_kind.is_ref_item();
+) -> (IterVal, bool) {
+    let mut cur_val = init_val;
     let mut was_mapped = false;
+    let brk = match break_lbl {
+        Some(l) => format!("break {};", l),
+        None => "break;".to_string(),
+    };
 
     for ad in &chain.adapters {
         match ad {
             IterAdapter::Copied => {
-                if cur_is_ref {
+                if let IterVal::Var(ref cv, true) = cur_val {
                     let nv = format!("__it_{}", *uid);
                     *uid += 1;
-                    body.extend(lex_pre_tokens(&format!("let {} = *{};", nv, cur_var)).unwrap());
-                    cur_var = nv;
-                    cur_is_ref = false;
+                    body.extend(lex_pre_tokens(&format!("let {} = *{};", nv, cv)).unwrap());
+                    cur_val = IterVal::Var(nv, false);
                 }
             }
             IterAdapter::Enumerate => {
@@ -7693,7 +8261,7 @@ fn emit_iter_adapters(
                 *uid += 1;
                 pre.extend(lex_pre_tokens(&format!("let mut {}: usize = 0;", cnt)).unwrap());
                 body.extend(lex_pre_tokens(&format!("let {} = {}; {} += 1;", idx, cnt, cnt)).unwrap());
-                cur_enum = Some(idx);
+                cur_val = IterVal::Pair(Box::new(IterVal::Var(idx, false)), Box::new(cur_val));
             }
             IterAdapter::Skip(expr) => {
                 let sv = format!("__it_sk_{}", *uid);
@@ -7709,7 +8277,7 @@ fn emit_iter_adapters(
                 pre.extend(lex_pre_tokens(&format!("let mut {}: usize = (", tv)).unwrap());
                 pre.extend(expr.iter().cloned());
                 pre.extend(lex_pre_tokens(") as usize;").unwrap());
-                body.extend(lex_pre_tokens(&format!("if {} == 0 {{ break; }} {} -= 1;", tv, tv)).unwrap());
+                body.extend(lex_pre_tokens(&format!("if {} == 0 {{ {} }} {} -= 1;", tv, brk, tv)).unwrap());
             }
             IterAdapter::StepBy(expr) => {
                 let sv = format!("__it_sb_{}", *uid);
@@ -7737,7 +8305,7 @@ fn emit_iter_adapters(
                 let pv = format!("__it_fp_{}", *uid);
                 *uid += 1;
                 body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
-                emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), true, body);
+                emit_iter_val_bind(&cl.params[0], &cur_val, true, body);
                 emit_closure_eval_block(&cl.body, body);
                 body.extend(lex_pre_tokens(&format!("}}; if !{} {{ continue; }}", pv)).unwrap());
             }
@@ -7745,12 +8313,10 @@ fn emit_iter_adapters(
                 let nv = format!("__it_{}", *uid);
                 *uid += 1;
                 body.extend(lex_pre_tokens(&format!("let {} = {{", nv)).unwrap());
-                emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, body);
+                emit_iter_val_bind(&cl.params[0], &cur_val, false, body);
                 emit_closure_eval_block(&cl.body, body);
                 body.extend(lex_pre_tokens("};").unwrap());
-                cur_var = nv;
-                cur_enum = None;
-                cur_is_ref = false;
+                cur_val = IterVal::Var(nv, false);
                 was_mapped = true;
             }
             IterAdapter::FilterMap(cl) => {
@@ -7758,7 +8324,7 @@ fn emit_iter_adapters(
                 let nv = format!("__it_{}", *uid);
                 *uid += 1;
                 body.extend(lex_pre_tokens(&format!("let {} = {{", ov)).unwrap());
-                emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, body);
+                emit_iter_val_bind(&cl.params[0], &cur_val, false, body);
                 emit_closure_eval_block(&cl.body, body);
                 body.extend(
                     lex_pre_tokens(&format!(
@@ -7767,24 +8333,189 @@ fn emit_iter_adapters(
                     ))
                     .unwrap(),
                 );
-                cur_var = nv;
-                cur_enum = None;
-                cur_is_ref = false;
+                cur_val = IterVal::Var(nv, false);
                 was_mapped = true;
             }
         }
     }
 
-    (cur_var, cur_enum, cur_is_ref, was_mapped)
+    (cur_val, was_mapped)
+}
+
+/// Prepare driver preamble & initial `IterVal` plus break label (for `Chain`), then emit the driver loop(s)
+/// wrapping `loop_body`.
+struct PreparedDriver {
+    init_val: IterVal,
+    break_lbl: Option<String>,
+    loop_kind: PreparedLoopKind,
+}
+
+enum PreparedLoopKind {
+    SingleFor { init_var: String, source_toks: Vec<PreTok> },
+    ChainFor { init_var: String, sources: Vec<Vec<PreTok>>, lbl: String },
+    ZipRangeFor { idx_var: String, min_len_var: String, body_head: Vec<PreTok> },
+    ZipCharWhile { cond: Vec<PreTok>, body_head: Vec<PreTok> },
+}
+
+fn prepare_driver(
+    driver: &IterDriver,
+    user_label: Option<&str>,
+    uid: &mut usize,
+    pre: &mut Vec<PreTok>,
+) -> PreparedDriver {
+    match driver {
+        IterDriver::Single(src) => {
+            let init_var = format!("__it_{}", *uid);
+            *uid += 1;
+            PreparedDriver {
+                init_val: IterVal::Var(init_var.clone(), src.kind.is_ref_item()),
+                break_lbl: None,
+                loop_kind: PreparedLoopKind::SingleFor { init_var, source_toks: src.source_toks.clone() },
+            }
+        }
+        IterDriver::Chain(srcs) => {
+            let init_var = format!("__it_{}", *uid);
+            let lbl = match user_label {
+                Some(l) => l.to_string(),
+                None => format!("'__it_ch_{}", *uid),
+            };
+            *uid += 1;
+            let sources = srcs.iter().map(|s| s.source_toks.clone()).collect();
+            PreparedDriver {
+                init_val: IterVal::Var(init_var.clone(), srcs[0].kind.is_ref_item()),
+                break_lbl: Some(lbl.clone()),
+                loop_kind: PreparedLoopKind::ChainFor { init_var, sources, lbl },
+            }
+        }
+        IterDriver::Zip(lhs, rhs) => {
+            let zid = *uid;
+            *uid += 1;
+            let idx_var = format!("__it_zi_{}", zid);
+            let has_chars = matches!(lhs.kind, IterBaseKind::Chars) || matches!(rhs.kind, IterBaseKind::Chars);
+            if !has_chars {
+                let min_var = format!("__it_zn_{}", zid);
+                let plan_a = prepare_zip_side(lhs, &idx_var, Some(&min_var), uid, pre);
+                let plan_b = prepare_zip_side(rhs, &idx_var, Some(&min_var), uid, pre);
+                let la = plan_a.len_var.as_ref().unwrap();
+                let lb = plan_b.len_var.as_ref().unwrap();
+                pre.extend(
+                    lex_pre_tokens(&format!(
+                        "let {}: usize = if {} < {} {{ {} }} else {{ {} }};",
+                        min_var, la, lb, la, lb
+                    ))
+                    .unwrap(),
+                );
+                let mut body_head = plan_a.body_head;
+                body_head.extend(plan_b.body_head);
+                PreparedDriver {
+                    init_val: IterVal::Pair(
+                        Box::new(IterVal::Var(plan_a.elem_var, plan_a.is_ref)),
+                        Box::new(IterVal::Var(plan_b.elem_var, plan_b.is_ref)),
+                    ),
+                    break_lbl: None,
+                    loop_kind: PreparedLoopKind::ZipRangeFor { idx_var, min_len_var: min_var, body_head },
+                }
+            } else {
+                let plan_a = prepare_zip_side(lhs, &idx_var, None, uid, pre);
+                let plan_b = prepare_zip_side(rhs, &idx_var, None, uid, pre);
+                let need_idx = plan_a.len_var.is_some() || plan_b.len_var.is_some();
+                if need_idx {
+                    pre.extend(lex_pre_tokens(&format!("let mut {}: usize = 0usize;", idx_var)).unwrap());
+                }
+                let mut cond_parts: Vec<String> = Vec::new();
+                for pl in [&plan_a, &plan_b] {
+                    if let Some((ref bv, ref pv)) = pl.char_cursor {
+                        cond_parts.push(format!("{} < {}.len()", pv, bv));
+                    } else if let Some(ref lv) = pl.len_var {
+                        cond_parts.push(format!("{} < {}", idx_var, lv));
+                    }
+                }
+                let cond = lex_pre_tokens(&cond_parts.join(" && ")).unwrap();
+                let mut body_head = plan_a.body_head;
+                body_head.extend(plan_b.body_head);
+                if need_idx {
+                    body_head.extend(lex_pre_tokens(&format!("{} += 1usize;", idx_var)).unwrap());
+                }
+                PreparedDriver {
+                    init_val: IterVal::Pair(
+                        Box::new(IterVal::Var(plan_a.elem_var, plan_a.is_ref)),
+                        Box::new(IterVal::Var(plan_b.elem_var, plan_b.is_ref)),
+                    ),
+                    break_lbl: None,
+                    loop_kind: PreparedLoopKind::ZipCharWhile { cond, body_head },
+                }
+            }
+        }
+    }
+}
+
+fn emit_prepared_driver_loops(
+    loop_kind: PreparedLoopKind,
+    label_toks: &[PreTok],
+    body_toks: Vec<PreTok>,
+    out: &mut Vec<PreTok>,
+) {
+    match loop_kind {
+        PreparedLoopKind::SingleFor { init_var, source_toks } => {
+            out.extend_from_slice(label_toks);
+            out.push(PreTok::ident("for"));
+            out.push(PreTok::ident(&init_var));
+            out.push(PreTok::ident("in"));
+            out.extend(source_toks);
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            out.extend(body_toks);
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        }
+        PreparedLoopKind::ChainFor { init_var, sources, lbl } => {
+            out.push(PreTok::synth(PreTokKind::Lifetime, &lbl));
+            out.push(PreTok::punct(":"));
+            out.push(PreTok::ident("loop"));
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            for src in sources {
+                out.push(PreTok::ident("for"));
+                out.push(PreTok::ident(&init_var));
+                out.push(PreTok::ident("in"));
+                out.extend(src);
+                out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                out.extend(body_toks.iter().cloned());
+                out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+            }
+            out.push(PreTok::ident("break"));
+            out.push(PreTok::punct(";"));
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        }
+        PreparedLoopKind::ZipRangeFor { idx_var, min_len_var, body_head } => {
+            out.extend_from_slice(label_toks);
+            out.extend(lex_pre_tokens(&format!("for {} in 0usize..{}", idx_var, min_len_var)).unwrap());
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            out.extend(body_head);
+            out.extend(body_toks);
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        }
+        PreparedLoopKind::ZipCharWhile { cond, body_head } => {
+            out.extend_from_slice(label_toks);
+            out.push(PreTok::ident("while"));
+            out.extend(cond);
+            out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+            out.extend(body_head);
+            out.extend(body_toks);
+            out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        }
+    }
 }
 
 /// Lower a parsed consumer iterator chain into a self-contained `{ ... }` block expression.
 fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>, uid: &mut usize) -> Vec<PreTok> {
-    let base_var_id = *uid;
     let mut pre: Vec<PreTok> = Vec::new();
     let mut loop_body: Vec<PreTok> = Vec::new();
-    let (cur_var, cur_enum, cur_is_ref, was_mapped) = emit_iter_adapters(chain, uid, &mut pre, &mut loop_body);
-    let init_var = format!("__it_{}", base_var_id);
+    let prep = prepare_driver(&chain.driver, None, uid, &mut pre);
+    let break_lbl = prep.break_lbl.as_deref();
+    let brk = match break_lbl {
+        Some(l) => format!("break {};", l),
+        None => "break;".to_string(),
+    };
+    let (cur_val, was_mapped) = emit_iter_adapters(chain, prep.init_val, break_lbl, uid, &mut pre, &mut loop_body);
+    let cur_is_ref = cur_val.is_ref();
 
     let mut post: Vec<PreTok> = Vec::new();
     let consumer = chain.consumer.as_ref().expect("consumer required");
@@ -7795,7 +8526,7 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             let acc = format!("__it_acc_{}", *uid);
             *uid += 1;
             let ty_toks: Vec<PreTok> = tf.clone().or_else(|| hint_ty.map(|h| h.to_vec())).unwrap_or_else(|| {
-                lex_pre_tokens(if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() }).unwrap()
+                lex_pre_tokens(if was_mapped { "i64" } else { chain.driver.base_kind().default_elem_ty() }).unwrap()
             });
             let is_f = ty_toks.len() == 1 && (ty_toks[0].is_ident("f64") || ty_toks[0].is_ident("f32"));
             let init_lit = match (is_prod, is_f) {
@@ -7809,7 +8540,8 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             pre.extend(lex_pre_tokens(&format!(" = {};", init_lit)).unwrap());
             let op = if is_prod { "*=" } else { "+=" };
             let deref = if cur_is_ref { "*" } else { "" };
-            loop_body.extend(lex_pre_tokens(&format!("{} {} {}{};", acc, op, deref, cur_var)).unwrap());
+            let cv_name = cur_val.var_name().unwrap_or("__it_0");
+            loop_body.extend(lex_pre_tokens(&format!("{} {} {}{};", acc, op, deref, cv_name)).unwrap());
             post.push(PreTok::ident(&acc));
         }
         IterConsumer::Count => {
@@ -7828,12 +8560,12 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
                 lex_pre_tokens(&format!("let mut {}: bool = {};", res, if is_all { "true" } else { "false" })).unwrap(),
             );
             loop_body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
-            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_iter_val_bind(&cl.params[0], &cur_val, false, &mut loop_body);
             emit_closure_eval_block(&cl.body, &mut loop_body);
             if is_all {
-                loop_body.extend(lex_pre_tokens(&format!("}}; if !{} {{ {} = false; break; }}", pv, res)).unwrap());
+                loop_body.extend(lex_pre_tokens(&format!("}}; if !{} {{ {} = false; {} }}", pv, res, brk)).unwrap());
             } else {
-                loop_body.extend(lex_pre_tokens(&format!("}}; if {} {{ {} = true; break; }}", pv, res)).unwrap());
+                loop_body.extend(lex_pre_tokens(&format!("}}; if {} {{ {} = true; {} }}", pv, res, brk)).unwrap());
             }
             post.push(PreTok::ident(&res));
         }
@@ -7850,12 +8582,12 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
                 .unwrap(),
             );
             loop_body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
-            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_iter_val_bind(&cl.params[0], &cur_val, false, &mut loop_body);
             emit_closure_eval_block(&cl.body, &mut loop_body);
             loop_body.extend(
                 lex_pre_tokens(&format!(
-                    "}}; if {} {{ {} = Option::<usize>::Some({}); break; }} {} += 1;",
-                    pv, res, pos, pos
+                    "}}; if {} {{ {} = Option::<usize>::Some({}); {} }} {} += 1;",
+                    pv, res, pos, brk, pos
                 ))
                 .unwrap(),
             );
@@ -7865,25 +8597,21 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             let res = format!("__it_res_{}", *uid);
             let pv = format!("__it_p_{}", *uid);
             *uid += 1;
-            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
-                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
-                if cur_is_ref {
-                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
-                } else {
-                    lex_pre_tokens(base_ty).unwrap()
-                }
-            });
+            let ty_toks =
+                extract_option_inner_ty(hint_ty).unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
             pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
             pre.extend(ty_toks.iter().cloned());
             pre.extend(lex_pre_tokens("> = Option::<").unwrap());
             pre.extend(ty_toks.iter().cloned());
             pre.extend(lex_pre_tokens(">::None;").unwrap());
             loop_body.extend(lex_pre_tokens(&format!("let {} = {{", pv)).unwrap());
-            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), true, &mut loop_body);
+            emit_iter_val_bind(&cl.params[0], &cur_val, true, &mut loop_body);
             emit_closure_eval_block(&cl.body, &mut loop_body);
             loop_body.extend(lex_pre_tokens(&format!("}}; if {} {{ {} = Option::<", pv, res)).unwrap());
             loop_body.extend(ty_toks.iter().cloned());
-            loop_body.extend(lex_pre_tokens(&format!(">::Some({}); break; }}", cur_var)).unwrap());
+            loop_body.extend(lex_pre_tokens(">::Some(").unwrap());
+            loop_body.extend(cur_val.materialize_expr());
+            loop_body.extend(lex_pre_tokens(&format!("); {} }}", brk)).unwrap());
             post.push(PreTok::ident(&res));
         }
         IterConsumer::Fold(init_expr, cl) => {
@@ -7893,15 +8621,15 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             pre.extend(init_expr.iter().cloned());
             pre.extend(lex_pre_tokens(");").unwrap());
             loop_body.extend(lex_pre_tokens(&format!("{} = {{", acc)).unwrap());
-            emit_iter_pat_bind(&cl.params[0], &acc, None, false, &mut loop_body);
-            emit_iter_pat_bind(&cl.params[1], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_iter_val_bind(&cl.params[0], &IterVal::Var(acc.clone(), false), false, &mut loop_body);
+            emit_iter_val_bind(&cl.params[1], &cur_val, false, &mut loop_body);
             emit_closure_eval_block(&cl.body, &mut loop_body);
             loop_body.extend(lex_pre_tokens("};").unwrap());
             post.push(PreTok::ident(&acc));
         }
         IterConsumer::ForEach(cl) => {
             loop_body.extend(lex_pre_tokens("{").unwrap());
-            emit_iter_pat_bind(&cl.params[0], &cur_var, cur_enum.as_deref(), false, &mut loop_body);
+            emit_iter_val_bind(&cl.params[0], &cur_val, false, &mut loop_body);
             emit_closure_eval_block(&cl.body, &mut loop_body);
             loop_body.extend(lex_pre_tokens("; }").unwrap());
         }
@@ -7914,24 +8642,29 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
                 pre.extend(lex_pre_tokens(&format!("let mut {} = String::new();", out_v)).unwrap());
                 let is_str_elem = !was_mapped
                     && matches!(
-                        chain.base_kind,
+                        chain.driver.base_kind(),
                         IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split
                     );
+                let cv_name = cur_val.var_name().unwrap_or("__it_0");
                 if is_str_elem {
-                    loop_body.extend(lex_pre_tokens(&format!("{}.push_str({});", out_v, cur_var)).unwrap());
+                    loop_body.extend(lex_pre_tokens(&format!("{}.push_str({});", out_v, cv_name)).unwrap());
                 } else {
-                    loop_body.extend(lex_pre_tokens(&format!("{}.push({});", out_v, cur_var)).unwrap());
+                    loop_body.extend(lex_pre_tokens(&format!("{}.push({});", out_v, cv_name)).unwrap());
                 }
             } else {
-                let elem_ty = target.and_then(extract_vec_inner_ty).unwrap_or_else(|| {
-                    lex_pre_tokens(if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() }).unwrap()
-                });
+                let elem_ty = target
+                    .and_then(extract_vec_inner_ty)
+                    .unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
                 let elem_is_ref = elem_ty.first().is_some_and(|t| t.is_punct("&"));
                 pre.extend(lex_pre_tokens(&format!("let mut {} = Vec::<", out_v)).unwrap());
                 pre.extend(elem_ty);
                 pre.extend(lex_pre_tokens(">::new();").unwrap());
-                let deref = if cur_is_ref && !elem_is_ref { "*" } else { "" };
-                loop_body.extend(lex_pre_tokens(&format!("{}.push({}{});", out_v, deref, cur_var)).unwrap());
+                loop_body.extend(lex_pre_tokens(&format!("{}.push(", out_v)).unwrap());
+                if cur_is_ref && !elem_is_ref {
+                    loop_body.push(PreTok::punct("*"));
+                }
+                loop_body.extend(cur_val.materialize_expr());
+                loop_body.extend(lex_pre_tokens(");").unwrap());
             }
             post.push(PreTok::ident(&out_v));
         }
@@ -7942,14 +8675,8 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             let best = format!("__it_best_{}", *uid);
             let vv = format!("__it_v_{}", *uid);
             *uid += 1;
-            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
-                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
-                if cur_is_ref {
-                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
-                } else {
-                    lex_pre_tokens(base_ty).unwrap()
-                }
-            });
+            let ty_toks =
+                extract_option_inner_ty(hint_ty).unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
             let out_is_ref = ty_toks.first().is_some_and(|t| t.is_punct("&"));
             let val_ty: Vec<PreTok> = if out_is_ref {
                 let skip = if ty_toks.len() > 1 && ty_toks[1].is_ident("mut") { 2 } else { 1 };
@@ -7967,22 +8694,23 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             pre.extend(lex_pre_tokens(&format!(" = {};", zero)).unwrap());
             let deref = if cur_is_ref { "*" } else { "" };
             let cmp = if is_max { ">" } else { "<" };
+            let cv_name = cur_val.var_name().unwrap_or("__it_0");
             if out_is_ref {
                 loop_body.extend(
                     lex_pre_tokens(&format!(
                         "let {} = {}{}; if !{} || {} {} {} {{ {} = {}; {} = Option::<",
-                        vv, deref, cur_var, has, vv, cmp, best, best, vv, res
+                        vv, deref, cv_name, has, vv, cmp, best, best, vv, res
                     ))
                     .unwrap(),
                 );
                 loop_body.extend(ty_toks);
-                loop_body.extend(lex_pre_tokens(&format!(">::Some({}); {} = true; }}", cur_var, has)).unwrap());
+                loop_body.extend(lex_pre_tokens(&format!(">::Some({}); {} = true; }}", cv_name, has)).unwrap());
                 post.push(PreTok::ident(&res));
             } else {
                 loop_body.extend(
                     lex_pre_tokens(&format!(
                         "let {} = {}{}; if !{} || {} {} {} {{ {} = {}; {} = true; }}",
-                        vv, deref, cur_var, has, vv, cmp, best, best, vv, has
+                        vv, deref, cv_name, has, vv, cmp, best, best, vv, has
                     ))
                     .unwrap(),
                 );
@@ -7995,14 +8723,8 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             let res = format!("__it_res_{}", *uid);
             let rem = format!("__it_rem_{}", *uid);
             *uid += 1;
-            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
-                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
-                if cur_is_ref {
-                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
-                } else {
-                    lex_pre_tokens(base_ty).unwrap()
-                }
-            });
+            let ty_toks =
+                extract_option_inner_ty(hint_ty).unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
             pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
             pre.extend(ty_toks.iter().cloned());
             pre.extend(lex_pre_tokens("> = Option::<").unwrap());
@@ -8012,20 +8734,16 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             pre.extend(lex_pre_tokens(") as usize;").unwrap());
             loop_body.extend(lex_pre_tokens(&format!("if {} == 0 {{ {} = Option::<", rem, res)).unwrap());
             loop_body.extend(ty_toks);
-            loop_body.extend(lex_pre_tokens(&format!(">::Some({}); break; }} {} -= 1;", cur_var, rem)).unwrap());
+            loop_body.extend(lex_pre_tokens(">::Some(").unwrap());
+            loop_body.extend(cur_val.materialize_expr());
+            loop_body.extend(lex_pre_tokens(&format!("); {} }} {} -= 1;", brk, rem)).unwrap());
             post.push(PreTok::ident(&res));
         }
         IterConsumer::Last => {
             let res = format!("__it_res_{}", *uid);
             *uid += 1;
-            let ty_toks = extract_option_inner_ty(hint_ty).unwrap_or_else(|| {
-                let base_ty = if was_mapped { "i64" } else { chain.base_kind.default_elem_ty() };
-                if cur_is_ref {
-                    lex_pre_tokens(&format!("&{}", base_ty)).unwrap()
-                } else {
-                    lex_pre_tokens(base_ty).unwrap()
-                }
-            });
+            let ty_toks =
+                extract_option_inner_ty(hint_ty).unwrap_or_else(|| cur_val.default_ty_toks(&chain.driver, was_mapped));
             pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
             pre.extend(ty_toks.iter().cloned());
             pre.extend(lex_pre_tokens("> = Option::<").unwrap());
@@ -8033,21 +8751,18 @@ fn lower_iter_consumer_chain(chain: &ParsedIterChain, hint_ty: Option<&[PreTok]>
             pre.extend(lex_pre_tokens(">::None;").unwrap());
             loop_body.extend(lex_pre_tokens(&format!("{} = Option::<", res)).unwrap());
             loop_body.extend(ty_toks);
-            loop_body.extend(lex_pre_tokens(&format!(">::Some({});", cur_var)).unwrap());
+            loop_body.extend(lex_pre_tokens(">::Some(").unwrap());
+            loop_body.extend(cur_val.materialize_expr());
+            loop_body.extend(lex_pre_tokens(");").unwrap());
             post.push(PreTok::ident(&res));
         }
     }
 
+    let lowered_body = desugar_iter_block(&loop_body, uid);
     let mut out = Vec::new();
     out.push(PreTok::synth(PreTokKind::LBrace, "{"));
     out.extend(pre);
-    out.push(PreTok::ident("for"));
-    out.push(PreTok::ident(&init_var));
-    out.push(PreTok::ident("in"));
-    out.extend(chain.base_source.iter().cloned());
-    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
-    out.extend(desugar_iter_block(&loop_body, uid));
-    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+    emit_prepared_driver_loops(prep.loop_kind, &[], lowered_body, &mut out);
     out.extend(post);
     out.push(PreTok::synth(PreTokKind::RBrace, "}"));
     out
@@ -8140,23 +8855,27 @@ fn desugar_iter_block(body: &[PreTok], uid: &mut usize) -> Vec<PreTok> {
                 let inner_body = desugar_iter_block(&body[lb + 1..rb_end - 1], uid);
                 if let Some(chain) = try_parse_iter_chain(iter_expr, 0, false) {
                     if chain.end == iter_expr.len() {
-                        let base_var_id = *uid;
+                        let user_lbl = if label_toks.len() == 2 && label_toks[0].kind == PreTokKind::Lifetime {
+                            Some(label_toks[0].text.as_str())
+                        } else {
+                            None
+                        };
                         let mut pre = Vec::new();
                         let mut ad_body = Vec::new();
-                        let (cur_var, cur_enum, _, _) = emit_iter_adapters(&chain, uid, &mut pre, &mut ad_body);
-                        let init_var = format!("__it_{}", base_var_id);
+                        let prep = prepare_driver(&chain.driver, user_lbl, uid, &mut pre);
+                        let break_lbl = prep.break_lbl.as_deref();
+                        let (cur_val, _) =
+                            emit_iter_adapters(&chain, prep.init_val, break_lbl, uid, &mut pre, &mut ad_body);
+                        let mut full_body = desugar_iter_block(&ad_body, uid);
+                        emit_iter_val_bind(pat, &cur_val, false, &mut full_body);
+                        if let Some(lbl) = break_lbl {
+                            full_body.extend(rewrite_unlabeled_breaks(&inner_body, lbl));
+                        } else {
+                            full_body.extend(inner_body);
+                        }
                         out.push(PreTok::synth(PreTokKind::LBrace, "{"));
                         out.extend(pre);
-                        out.extend_from_slice(label_toks);
-                        out.push(PreTok::ident("for"));
-                        out.push(PreTok::ident(&init_var));
-                        out.push(PreTok::ident("in"));
-                        out.extend(chain.base_source);
-                        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
-                        out.extend(desugar_iter_block(&ad_body, uid));
-                        emit_iter_pat_bind(pat, &cur_var, cur_enum.as_deref(), false, &mut out);
-                        out.extend(inner_body);
-                        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                        emit_prepared_driver_loops(prep.loop_kind, label_toks, full_body, &mut out);
                         out.push(PreTok::synth(PreTokKind::RBrace, "}"));
                         i = rb_end;
                         continue;
@@ -8474,6 +9193,8 @@ fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "find"
                     | "min"
                     | "max"
+                    | "zip"
+                    | "chain"
             )
     });
     if !has_any {
@@ -11659,6 +12380,26 @@ mod tests {
         assert!(out.contains("first_of::<f64>"), "expected inferred slice generic first_of::<f64>:\n{}", out);
         assert!(out.contains("__eris_parse_f64"), "expected f64 parse rewrite:\n{}", out);
         assert!(out.contains("__eris_parse_f64_str"), "expected PRELUDE_FLOAT_PARSE injected:\n{}", out);
+        assert_lexes_cleanly(&out);
+    }
+
+    #[test]
+    fn test_m24_zip_and_chain_desugar() {
+        let src = r#"
+            fn demo(a: &[i64], b: &[i64], s: &str) -> i64 {
+                let dot = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum::<i64>();
+                let ch = a.iter().chain(b.iter()).copied().take(4).sum::<i64>();
+                let mut acc = 0i64;
+                for (c1, c2) in s.chars().zip("abc".chars()) {
+                    if c1 == c2 { acc += 1; }
+                }
+                dot + ch + acc
+            }
+        "#;
+        let out = preprocess_source(src).expect("preprocess M24 zip+chain");
+        assert!(out.contains("__it_zi_"), "expected zip index loop:\n{}", out);
+        assert!(out.contains("'__it_ch_"), "expected labeled chain loop:\n{}", out);
+        assert!(out.contains("__it_zcp_"), "expected UTF-8 chars zip decoder:\n{}", out);
         assert_lexes_cleanly(&out);
     }
 }

@@ -1340,6 +1340,53 @@ fn gauntlet_26_float_fmt_combinators_generics() {
 }
 
 #[test]
+fn gauntlet_27_zip_chain_and_opt_v5() {
+    verify_example_against_rustc("examples/zip_chain_and_opt_v5.rs", "zip_chain_and_opt_v5");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = compile_full_verbatim_pipeline(&root.join("examples/zip_chain_and_opt_v5.rs"), true).unwrap();
+    let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
+
+    // 1. Verify 24A promoted `[r0+0]` & `[r0+8]` in `slice_swap_and_sum` (leaving <= 2 OP_LOAD64s)
+    //    AND 24B inverted its loop backedge (0 OP_JMP)!
+    let f_sw = opt.functions.iter().find(|f| f.name == "slice_swap_and_sum").expect("missing slice_swap_and_sum");
+    let sw_code = &opt.code[f_sw.pc as usize..(f_sw.pc + f_sw.code_len) as usize];
+    let ld64_cnt = sw_code.iter().filter(|&&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_LOAD64).count();
+    assert_eq!(
+        ld64_cnt,
+        2,
+        "expected 24A slice-header promotion to leave 2 LOAD64s in slice_swap_and_sum:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert!(
+        !sw_code.iter().any(|&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_JMP),
+        "expected 24B loop-backedge inversion to eliminate OP_JMP in slice_swap_and_sum:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    // 2. Verify 24B inverted the NaN-exact float loop backedge in `fp_step_count` (0 OP_JMP)!
+    let f_fp = opt.functions.iter().find(|f| f.name == "fp_step_count").expect("missing fp_step_count");
+    let fp_code = &opt.code[f_fp.pc as usize..(f_fp.pc + f_fp.code_len) as usize];
+    assert!(
+        !fp_code.iter().any(|&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_JMP),
+        "expected 24B loop-backedge inversion to eliminate OP_JMP in fp_step_count:\n{}",
+        vm::disassemble(&opt)
+    );
+
+    // 3. Verify GPU Polonius borrowck catches aliasing `a.iter_mut().zip(a.iter())`!
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_m24_zip_mut_alias.rs");
+    fs::write(
+        &bad,
+        "fn main() { let mut a = [1i64, 2, 3]; for (x, y) in a.iter_mut().zip(a.iter()) { *x += *y; } println!(\"{}\", a[0]); }\n",
+    )
+    .unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, true);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "aliasing a.iter_mut().zip(a.iter()) must fail borrowck");
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

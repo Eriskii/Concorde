@@ -1,0 +1,263 @@
+//! Zero-allocation functional iterator pipeline desugaring (Section 6B):
+//! `.iter()`/`.iter_mut()`/`.chars()`/`.bytes()`/`BTreeMap`/`BTreeSet`/ranges with `.zip()`,
+//! `.chain()`, `.flat_map()`, `.flatten()`, `.map()`, `.filter()`, `.enumerate()`, `.take()`,
+//! `.skip()`, `.rev()`, `.copied()`, `.collect()`, `.fold()`, `.sum()`, `.find()`, `.any()`, `.all()`,
+//! plus in-place `Vec::retain`.
+
+mod lower;
+mod lower_helpers;
+mod parse;
+mod walk;
+
+use super::pretok::{PreTok, PreTokKind, lex_pre_tokens};
+
+pub(crate) use lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind};
+pub(crate) use parse::{parse_iter_closure, parse_opt_turbofish};
+pub(crate) use walk::desugar_iterator_chains;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IterBaseKind {
+    Range,
+    Iter,
+    IterMut,
+    Bytes,
+    Chars,
+    Lines,
+    SplitWhitespace,
+    Split,
+    Windows,
+    Chunks,
+    ChunksMut,
+    BTreeMapIter,
+    BTreeMapKeys,
+    BTreeMapValues,
+    BTreeSetIter,
+}
+
+impl IterBaseKind {
+    pub(super) fn is_ref_item(self) -> bool {
+        matches!(
+            self,
+            IterBaseKind::Iter
+                | IterBaseKind::IterMut
+                | IterBaseKind::BTreeMapKeys
+                | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeSetIter
+        )
+    }
+    pub(super) fn is_btree_kind(self) -> bool {
+        matches!(
+            self,
+            IterBaseKind::BTreeMapIter
+                | IterBaseKind::BTreeMapKeys
+                | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeSetIter
+        )
+    }
+    pub(super) fn supports_native_rev(self) -> bool {
+        matches!(
+            self,
+            IterBaseKind::Range
+                | IterBaseKind::Iter
+                | IterBaseKind::IterMut
+                | IterBaseKind::Bytes
+                | IterBaseKind::Chars
+                | IterBaseKind::BTreeMapIter
+                | IterBaseKind::BTreeMapKeys
+                | IterBaseKind::BTreeMapValues
+                | IterBaseKind::BTreeSetIter
+        )
+    }
+    pub(super) fn default_elem_ty(self) -> &'static str {
+        match self {
+            IterBaseKind::Bytes => "u8",
+            IterBaseKind::Chars => "char",
+            IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split => "&str",
+            _ => "i64",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IterClosure {
+    pub(crate) params: Vec<Vec<PreTok>>,
+    pub(crate) body: Vec<PreTok>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum IterAdapter {
+    Copied,
+    Enumerate,
+    Skip(Vec<PreTok>),
+    Take(Vec<PreTok>),
+    StepBy(Vec<PreTok>),
+    Filter(IterClosure),
+    Map(IterClosure),
+    FilterMap(IterClosure),
+    FlatMap(IterClosure),
+    Flatten,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum IterConsumer {
+    Sum(Option<Vec<PreTok>>),
+    Product(Option<Vec<PreTok>>),
+    Count,
+    Any(IterClosure),
+    All(IterClosure),
+    Position(IterClosure),
+    Find(IterClosure),
+    Fold(Vec<PreTok>, IterClosure),
+    ForEach(IterClosure),
+    Collect(Option<Vec<PreTok>>),
+    Min,
+    Max,
+    Nth(Vec<PreTok>),
+    Last,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SimpleIterSrc {
+    pub(super) source_toks: Vec<PreTok>,
+    pub(super) kind: IterBaseKind,
+    pub(super) recv_toks: Vec<PreTok>,
+    pub(super) is_rev: bool,
+    pub(super) is_copied: bool,
+    pub(super) range_parts: Option<(Vec<PreTok>, Vec<PreTok>, bool)>,
+}
+
+impl SimpleIterSrc {
+    pub(super) fn supports_zip(&self) -> bool {
+        match self.kind {
+            IterBaseKind::Iter
+            | IterBaseKind::IterMut
+            | IterBaseKind::Bytes
+            | IterBaseKind::Range
+            | IterBaseKind::BTreeMapKeys
+            | IterBaseKind::BTreeMapValues
+            | IterBaseKind::BTreeSetIter => true,
+            IterBaseKind::Chars => !self.is_rev,
+            _ => false,
+        }
+    }
+
+    pub(super) fn effective_is_ref(&self) -> bool {
+        self.kind.is_ref_item() && !self.is_copied
+    }
+
+    pub(super) fn default_item_ty_toks(&self) -> Vec<PreTok> {
+        let base = self.kind.default_elem_ty();
+        if self.effective_is_ref() {
+            lex_pre_tokens(&format!("&{}", base)).unwrap()
+        } else {
+            lex_pre_tokens(base).unwrap()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum IterDriver {
+    Single(SimpleIterSrc),
+    Chain(Vec<SimpleIterSrc>),
+    Zip(SimpleIterSrc, SimpleIterSrc),
+}
+
+impl IterDriver {
+    pub(super) fn base_kind(&self) -> IterBaseKind {
+        match self {
+            IterDriver::Single(s) => s.kind,
+            IterDriver::Chain(v) => v[0].kind,
+            IterDriver::Zip(a, _) => a.kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum IterVal {
+    Var(String, bool),
+    Pair(Box<IterVal>, Box<IterVal>),
+}
+
+impl IterVal {
+    pub(super) fn is_ref(&self) -> bool {
+        match self {
+            IterVal::Var(_, r) => *r,
+            IterVal::Pair(_, _) => false,
+        }
+    }
+
+    pub(super) fn var_name(&self) -> Option<&str> {
+        match self {
+            IterVal::Var(s, _) => Some(s.as_str()),
+            IterVal::Pair(_, _) => None,
+        }
+    }
+
+    pub(super) fn materialize_expr(&self) -> Vec<PreTok> {
+        match self {
+            IterVal::Var(name, _) => vec![PreTok::ident(name)],
+            IterVal::Pair(a, b) => {
+                let mut out = Vec::new();
+                out.push(PreTok::synth(PreTokKind::LParen, "("));
+                out.extend(a.materialize_expr());
+                out.push(PreTok::punct(","));
+                out.extend(b.materialize_expr());
+                out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                out
+            }
+        }
+    }
+
+    pub(super) fn default_ty_toks(&self, driver: &IterDriver, was_mapped: bool) -> Vec<PreTok> {
+        if was_mapped {
+            return match self {
+                IterVal::Var(_, is_ref) => {
+                    if *is_ref {
+                        lex_pre_tokens("&i64").unwrap()
+                    } else {
+                        lex_pre_tokens("i64").unwrap()
+                    }
+                }
+                IterVal::Pair(a, b) => {
+                    let mut out = vec![PreTok::synth(PreTokKind::LParen, "(")];
+                    out.extend(a.default_ty_toks(driver, true));
+                    out.push(PreTok::punct(","));
+                    out.extend(b.default_ty_toks(driver, true));
+                    out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                    out
+                }
+            };
+        }
+        match (self, driver) {
+            (IterVal::Pair(a, b), IterDriver::Zip(sa, sb))
+                if matches!(a.as_ref(), IterVal::Var(..)) && matches!(b.as_ref(), IterVal::Var(..)) =>
+            {
+                let mut out = vec![PreTok::synth(PreTokKind::LParen, "(")];
+                out.extend(sa.default_item_ty_toks());
+                out.push(PreTok::punct(","));
+                out.extend(sb.default_item_ty_toks());
+                out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                out
+            }
+            (IterVal::Pair(_, b), _) => {
+                // `.enumerate()` outer pair: `(usize, inner)`
+                let mut out = vec![PreTok::synth(PreTokKind::LParen, "("), PreTok::ident("usize"), PreTok::punct(",")];
+                out.extend(b.default_ty_toks(driver, was_mapped));
+                out.push(PreTok::synth(PreTokKind::RParen, ")"));
+                out
+            }
+            (IterVal::Var(_, is_ref), _) => {
+                let base = driver.base_kind().default_elem_ty();
+                if *is_ref { lex_pre_tokens(&format!("&{}", base)).unwrap() } else { lex_pre_tokens(base).unwrap() }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedIterChain {
+    pub(super) end: usize,
+    pub(super) driver: IterDriver,
+    pub(super) adapters: Vec<IterAdapter>,
+    pub(super) consumer: Option<IterConsumer>,
+}

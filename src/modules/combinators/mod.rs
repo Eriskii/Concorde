@@ -1,0 +1,382 @@
+//! Section 6C: Option/Result combinator desugaring and turbofish-free generic free-function inference.
+
+mod expr_ty;
+mod generic_infer;
+mod lower;
+mod types;
+
+use std::collections::HashMap;
+
+use crate::modules::flatten::scan_item_end;
+use crate::modules::pretok::{
+    Delim, PreTok, PreTokKind, find_fn_body_and_params, find_let_colon_eq, find_stmt_end, skip_balanced_group,
+};
+use crate::modules::syntax_desugar::desugar_destructured_let_ctrl;
+use expr_ty::infer_expr_ty;
+use generic_infer::infer_generic_fn_calls;
+use lower::{is_comb_method_name, lower_comb_chain, try_parse_comb_chain};
+use types::{FnSigInfo, collect_top_level_fn_sigs, parse_fn_param_bindings};
+
+fn desugar_comb_expr(
+    expr: &[PreTok],
+    hoisted: &mut Vec<PreTok>,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(expr.len());
+    let n = expr.len();
+    let mut i = 0usize;
+    while i < n {
+        if expr[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(expr, i);
+            out.push(expr[i].clone());
+            let mut iv = vars.clone();
+            out.extend(desugar_comb_block(&expr[i + 1..end - 1], &mut iv, fn_sigs, uid));
+            out.push(expr[end - 1].clone());
+            i = end;
+            continue;
+        }
+        if let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
+            let tmp = format!("__cb_t_{}", *uid);
+            *uid += 1;
+            let (lowered, _) = lower_comb_chain(&chain, None, vars, fn_sigs, uid);
+            hoisted.push(PreTok::ident("let"));
+            hoisted.push(PreTok::ident(&tmp));
+            hoisted.push(PreTok::punct("="));
+            hoisted.extend(lowered);
+            hoisted.push(PreTok::punct(";"));
+            out.push(PreTok::ident(&tmp));
+            i = chain.end;
+            continue;
+        }
+        out.push(expr[i].clone());
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn desugar_comb_block(
+    body: &[PreTok],
+    vars: &mut HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(body.len());
+    let n = body.len();
+    let mut i = 0usize;
+    while i < n {
+        let lbl_start = i;
+        if i + 2 < n && body[i].kind == PreTokKind::Lifetime && body[i + 1].is_punct(":") {
+            i += 2;
+        }
+        let label_toks = &body[lbl_start..i];
+        if i >= n {
+            out.extend_from_slice(label_toks);
+            break;
+        }
+        if body[i].is_ident("for") || body[i].is_ident("while") || body[i].is_ident("loop") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                out.extend_from_slice(label_toks);
+                out.extend_from_slice(&body[i..=lb]);
+                let mut iv = vars.clone();
+                out.extend(desugar_comb_block(&body[lb + 1..rb_end - 1], &mut iv, fn_sigs, uid));
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
+        if !label_toks.is_empty() {
+            out.extend_from_slice(label_toks);
+        }
+        if body[i].kind == PreTokKind::LBrace {
+            let end = skip_balanced_group(body, i);
+            out.push(body[i].clone());
+            let mut iv = vars.clone();
+            out.extend(desugar_comb_block(&body[i + 1..end - 1], &mut iv, fn_sigs, uid));
+            out.push(body[end - 1].clone());
+            i = end;
+            continue;
+        }
+        if body[i].is_ident("if") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                let mut hoisted = Vec::new();
+                let cond = desugar_comb_expr(&body[i + 1..lb], &mut hoisted, vars, fn_sigs, uid);
+                out.extend(hoisted);
+                out.push(body[i].clone());
+                out.extend(cond);
+                out.push(body[lb].clone());
+                let mut iv = vars.clone();
+                out.extend(desugar_comb_block(&body[lb + 1..rb_end - 1], &mut iv, fn_sigs, uid));
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                while i < n && body[i].is_ident("else") {
+                    if i + 1 < n && body[i + 1].kind == PreTokKind::LBrace {
+                        let eb_end = skip_balanced_group(body, i + 1);
+                        out.push(body[i].clone());
+                        out.push(body[i + 1].clone());
+                        let mut ev = vars.clone();
+                        out.extend(desugar_comb_block(&body[i + 2..eb_end - 1], &mut ev, fn_sigs, uid));
+                        out.push(body[eb_end - 1].clone());
+                        i = eb_end;
+                        break;
+                    } else if i + 1 < n && body[i + 1].is_ident("if") {
+                        let mut end_chain = i + 1;
+                        while end_chain < n {
+                            if body[end_chain].is_ident("if") {
+                                let mut clb = end_chain + 1;
+                                let mut cd = 0usize;
+                                while clb < n {
+                                    if body[clb].kind == PreTokKind::LBrace && cd == 0 {
+                                        break;
+                                    }
+                                    if Delim::from_open(body[clb].kind).is_some() {
+                                        cd += 1;
+                                    } else if matches!(
+                                        body[clb].kind,
+                                        PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace
+                                    ) {
+                                        cd = cd.saturating_sub(1);
+                                    }
+                                    clb += 1;
+                                }
+                                if clb < n && body[clb].kind == PreTokKind::LBrace {
+                                    end_chain = skip_balanced_group(body, clb);
+                                    if end_chain < n && body[end_chain].is_ident("else") {
+                                        if end_chain + 1 < n && body[end_chain + 1].kind == PreTokKind::LBrace {
+                                            end_chain = skip_balanced_group(body, end_chain + 1);
+                                            break;
+                                        } else if end_chain + 1 < n && body[end_chain + 1].is_ident("if") {
+                                            end_chain += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        out.push(body[i].clone());
+                        out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                        let mut ev = vars.clone();
+                        out.extend(desugar_comb_block(&body[i + 1..end_chain], &mut ev, fn_sigs, uid));
+                        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                        i = end_chain;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if body[i].is_ident("match") {
+            let mut lb = i + 1;
+            let mut d = 0usize;
+            while lb < n {
+                if body[lb].kind == PreTokKind::LBrace && d == 0 {
+                    break;
+                }
+                if Delim::from_open(body[lb].kind).is_some() {
+                    d += 1;
+                } else if matches!(body[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    d = d.saturating_sub(1);
+                }
+                lb += 1;
+            }
+            if lb < n && body[lb].kind == PreTokKind::LBrace {
+                let rb_end = skip_balanced_group(body, lb);
+                let mut hoisted = Vec::new();
+                let scrut = desugar_comb_expr(&body[i + 1..lb], &mut hoisted, vars, fn_sigs, uid);
+                out.extend(hoisted);
+                out.push(body[i].clone());
+                out.extend(scrut);
+                out.push(body[lb].clone());
+                let mut m = lb + 1;
+                while m < rb_end - 1 {
+                    if body[m].kind == PreTokKind::LBrace {
+                        let aend = skip_balanced_group(body, m);
+                        out.push(body[m].clone());
+                        let mut av = vars.clone();
+                        out.extend(desugar_comb_block(&body[m + 1..aend - 1], &mut av, fn_sigs, uid));
+                        out.push(body[aend - 1].clone());
+                        m = aend;
+                    } else {
+                        out.push(body[m].clone());
+                        m += 1;
+                    }
+                }
+                out.push(body[rb_end - 1].clone());
+                i = rb_end;
+                continue;
+            }
+        }
+        if body[i].is_ident("struct")
+            || body[i].is_ident("enum")
+            || body[i].is_ident("const")
+            || body[i].is_ident("static")
+            || body[i].is_ident("type")
+        {
+            let end = scan_item_end(body, i);
+            out.extend_from_slice(&body[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Regular statement up to depth-0 `;` or end of block
+        let st_end = find_stmt_end(body, i);
+        let has_semi = st_end < n && body[st_end].is_punct(";");
+        let stmt = &body[i..st_end];
+
+        if stmt.len() >= 4 && stmt[0].is_ident("let") {
+            let (colon_pos, eq_pos) = find_let_colon_eq(stmt);
+            if let Some(ep) = eq_pos {
+                let rhs = &stmt[ep + 1..];
+                let hint_ty = colon_pos.and_then(|cp| (cp + 1 < ep).then_some(&stmt[cp + 1..ep]));
+                let pat_end = colon_pos.unwrap_or(ep);
+                let pat = &stmt[1..pat_end];
+                let vname = if pat.len() == 1 && pat[0].kind == PreTokKind::Ident {
+                    Some(pat[0].text.clone())
+                } else if pat.len() == 2 && pat[0].is_ident("mut") && pat[1].kind == PreTokKind::Ident {
+                    Some(pat[1].text.clone())
+                } else {
+                    None
+                };
+
+                if let Some(chain) = try_parse_comb_chain(rhs, 0, hint_ty, vars, fn_sigs)
+                    && chain.end == rhs.len()
+                {
+                    let (lowered, out_ty) = lower_comb_chain(&chain, hint_ty, vars, fn_sigs, uid);
+                    if let Some(vn) = vname {
+                        if let Some(ht) = hint_ty {
+                            vars.insert(vn, ht.to_vec());
+                        } else if let Some(ot) = out_ty {
+                            vars.insert(vn, ot);
+                        }
+                    }
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.extend(lowered);
+                    if has_semi {
+                        out.push(body[st_end].clone());
+                    }
+                    i = if has_semi { st_end + 1 } else { st_end };
+                    continue;
+                }
+                let mut hoisted = Vec::new();
+                let new_rhs = desugar_comb_expr(rhs, &mut hoisted, vars, fn_sigs, uid);
+                if let Some(vn) = vname {
+                    if let Some(ht) = hint_ty {
+                        vars.insert(vn, ht.to_vec());
+                    } else if let Some(inf) = infer_expr_ty(rhs, vars, fn_sigs) {
+                        vars.insert(vn, inf);
+                    }
+                }
+                if !hoisted.is_empty() {
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                    out.extend(hoisted);
+                    out.extend(new_rhs);
+                    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                } else {
+                    out.extend_from_slice(&stmt[..=ep]);
+                    out.extend(new_rhs);
+                }
+                if has_semi {
+                    out.push(body[st_end].clone());
+                }
+                i = if has_semi { st_end + 1 } else { st_end };
+                continue;
+            }
+        }
+
+        if let Some(chain) = try_parse_comb_chain(stmt, 0, None, vars, fn_sigs)
+            && chain.end == stmt.len()
+        {
+            let (lowered, _) = lower_comb_chain(&chain, None, vars, fn_sigs, uid);
+            out.extend(lowered);
+            if has_semi {
+                out.push(body[st_end].clone());
+            }
+            i = if has_semi { st_end + 1 } else { st_end };
+            continue;
+        }
+
+        let mut hoisted = Vec::new();
+        let new_stmt = desugar_comb_expr(stmt, &mut hoisted, vars, fn_sigs, uid);
+        out.extend(hoisted);
+        out.extend(new_stmt);
+        if has_semi {
+            out.push(body[st_end].clone());
+        }
+        i = if has_semi { st_end + 1 } else { st_end };
+    }
+    out
+}
+
+fn desugar_option_result_combinators(tokens: &[PreTok], fn_sigs: &HashMap<String, FnSigInfo>) -> Vec<PreTok> {
+    let has_any = tokens.iter().any(|t| t.kind == PreTokKind::Ident && is_comb_method_name(&t.text));
+    if !has_any {
+        return tokens.to_vec();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut uid = 0usize;
+    let n = tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        if tokens[i].is_ident("fn")
+            && let Some((param_bounds, p, end)) = find_fn_body_and_params(tokens, i)
+        {
+            let mut vars = HashMap::new();
+            if let Some((ps, pe)) = param_bounds {
+                for (pn, pt) in parse_fn_param_bindings(&tokens[ps..pe]) {
+                    vars.insert(pn, pt);
+                }
+            }
+            out.extend_from_slice(&tokens[i..=p]);
+            out.extend(desugar_comb_block(&tokens[p + 1..end - 1], &mut vars, fn_sigs, &mut uid));
+            out.push(tokens[end - 1].clone());
+            i = end;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn desugar_combinators_and_infer_generics(tokens: &[PreTok]) -> Vec<PreTok> {
+    let fn_sigs = collect_top_level_fn_sigs(tokens);
+    let tokens = infer_generic_fn_calls(tokens, &fn_sigs);
+    let tokens = desugar_option_result_combinators(&tokens, &fn_sigs);
+    // Second quick pass catches generic calls placed inside desugared combinator closure bodies!
+    let tokens = infer_generic_fn_calls(&tokens, &fn_sigs);
+    let mut dt_uid = 0usize;
+    desugar_destructured_let_ctrl(&tokens, &mut dt_uid)
+}

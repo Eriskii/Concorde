@@ -1,0 +1,565 @@
+//! Lightweight syntactic expression type inference for generic calls and Option/Result combinators.
+
+use std::collections::{HashMap, HashSet};
+
+use super::types::{
+    FnSigInfo, extract_bracket_elem_ty, extract_generic_args, extract_tuple_tys, peel_ref_layers_ty, strip_ref_ty,
+    subst_type_params, unify_type_pattern,
+};
+use crate::modules::iter::parse_opt_turbofish;
+use crate::modules::pretok::{
+    Delim, PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args, split_top_level_commas,
+};
+
+pub(crate) fn infer_expr_ty(
+    expr: &[PreTok],
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) -> Option<Vec<PreTok>> {
+    let n = expr.len();
+    if n == 0 {
+        return None;
+    }
+    // Strip outer parens `(e)` (but not tuples `(a, b)`)
+    if expr[0].kind == PreTokKind::LParen && skip_balanced_group(expr, 0) == n {
+        let inner = &expr[1..n - 1];
+        let elems = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+        if elems.len() == 1 {
+            return infer_expr_ty(&elems[0], vars, fn_sigs);
+        }
+        if elems.len() >= 2 {
+            let mut out = vec![PreTok::synth(PreTokKind::LParen, "(")];
+            for (idx, el) in elems.iter().enumerate() {
+                if idx > 0 {
+                    out.push(PreTok::punct(","));
+                }
+                out.extend(infer_expr_ty(el, vars, fn_sigs)?);
+            }
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            return Some(out);
+        }
+        return None;
+    }
+
+    // Check top-level `as Ty` cast or binary operators (lowest precedence first)
+    let mut d = 0usize;
+    let mut angle = 0usize;
+    let mut last_as: Option<usize> = None;
+    let mut has_cmp = false;
+    let mut first_arith: Option<usize> = None;
+    for idx in 0..n {
+        if Delim::from_open(expr[idx].kind).is_some() {
+            d += 1;
+        } else if matches!(expr[idx].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 {
+            if expr[idx].is_punct("::") && idx + 1 < n && expr[idx + 1].is_punct("<") {
+                angle += 1;
+            } else if angle > 0 && expr[idx].is_punct("<") {
+                angle += 1;
+            } else if angle > 0 && expr[idx].is_punct(">") {
+                angle = angle.saturating_sub(1);
+            } else if angle > 0 && expr[idx].is_punct(">>") {
+                angle = angle.saturating_sub(2);
+            } else if angle == 0 {
+                if expr[idx].is_ident("as") {
+                    last_as = Some(idx);
+                } else if matches!(expr[idx].text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+                    && expr[idx].kind == PreTokKind::Punct
+                {
+                    has_cmp = true;
+                } else if idx > 0
+                    && expr[idx].kind == PreTokKind::Punct
+                    && matches!(expr[idx].text.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>")
+                    && first_arith.is_none()
+                {
+                    first_arith = Some(idx);
+                }
+            }
+        }
+    }
+    if has_cmp {
+        return Some(vec![PreTok::ident("bool")]);
+    }
+    if let Some(ap) = first_arith {
+        let lt = infer_expr_ty(&expr[..ap], vars, fn_sigs);
+        let rt = infer_expr_ty(&expr[ap + 1..], vars, fn_sigs);
+        if rt.as_ref().is_some_and(|t| t.len() == 1 && t[0].is_ident("f64")) {
+            return rt;
+        }
+        return lt.or(rt);
+    }
+    if let Some(ap) = last_as
+        && ap + 1 < n
+    {
+        return Some(expr[ap + 1..].to_vec());
+    }
+
+    // Unary prefix: `-`, `!`, `&`, `&mut`, `*`
+    if expr[0].is_punct("!") {
+        return Some(vec![PreTok::ident("bool")]);
+    }
+    if expr[0].is_punct("-") {
+        return infer_expr_ty(&expr[1..], vars, fn_sigs);
+    }
+    if expr[0].is_punct("&") {
+        let is_mut = n > 1 && expr[1].is_ident("mut");
+        let inner = infer_expr_ty(&expr[if is_mut { 2 } else { 1 }..], vars, fn_sigs)?;
+        let mut out = vec![PreTok::punct("&")];
+        if is_mut {
+            out.push(PreTok::ident("mut"));
+        }
+        out.extend(inner);
+        return Some(out);
+    }
+    if expr[0].is_punct("*") {
+        let inner = infer_expr_ty(&expr[1..], vars, fn_sigs)?;
+        return Some(peel_ref_layers_ty(&inner, 1));
+    }
+
+    // Array literal `[e0, ...]` or `[val; N]`
+    if expr[0].kind == PreTokKind::LBracket && skip_balanced_group(expr, 0) == n {
+        let inner = &expr[1..n - 1];
+        if inner.is_empty() {
+            return None;
+        }
+        // Check `[val; N]`
+        let mut bd = 0usize;
+        for (idx, t) in inner.iter().enumerate() {
+            if Delim::from_open(t.kind).is_some() {
+                bd += 1;
+            } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                bd = bd.saturating_sub(1);
+            } else if bd == 0 && t.is_punct(";") {
+                let ety = infer_expr_ty(&inner[..idx], vars, fn_sigs)?;
+                let mut out = vec![PreTok::synth(PreTokKind::LBracket, "[")];
+                out.extend(ety);
+                out.push(PreTok::punct(";"));
+                out.extend_from_slice(&inner[idx + 1..]);
+                out.push(PreTok::synth(PreTokKind::RBracket, "]"));
+                return Some(out);
+            }
+        }
+        let elems = split_iter_call_args(inner);
+        let ety = infer_expr_ty(&elems[0], vars, fn_sigs)?;
+        let mut out = vec![PreTok::synth(PreTokKind::LBracket, "[")];
+        out.extend(ety);
+        out.push(PreTok::punct(";"));
+        out.push(PreTok::synth(PreTokKind::Int, elems.len().to_string()));
+        out.push(PreTok::synth(PreTokKind::RBracket, "]"));
+        return Some(out);
+    }
+
+    // Parse primary head + trailing postfix methods/fields
+    let (mut cur_ty, mut p): (Option<Vec<PreTok>>, usize) = match expr[0].kind {
+        PreTokKind::String => {
+            if expr[0].text.starts_with("b\"") || expr[0].text.starts_with("br") {
+                (lex_pre_tokens("&[u8]").ok(), 1)
+            } else {
+                (lex_pre_tokens("&str").ok(), 1)
+            }
+        }
+        PreTokKind::Char => {
+            if expr[0].text.starts_with("b'") {
+                (Some(vec![PreTok::ident("u8")]), 1)
+            } else {
+                (Some(vec![PreTok::ident("char")]), 1)
+            }
+        }
+        PreTokKind::Int => {
+            let s = expr[0].text.as_str();
+            let ty_name = if s.ends_with("f64") || s.ends_with("f32") {
+                "f64"
+            } else if s.ends_with("u64") {
+                "u64"
+            } else if s.ends_with("usize") {
+                "usize"
+            } else if s.ends_with("i64") {
+                "i64"
+            } else if s.ends_with("isize") {
+                "isize"
+            } else if s.ends_with("u32") {
+                "u32"
+            } else if s.ends_with("i32") {
+                "i32"
+            } else if s.ends_with("u8") {
+                "u8"
+            } else if s.contains('.')
+                || (!s.starts_with("0x") && !s.starts_with("0X") && (s.contains('e') || s.contains('E')))
+            {
+                "f64"
+            } else {
+                "i64"
+            };
+            (Some(vec![PreTok::ident(ty_name)]), 1)
+        }
+        PreTokKind::LParen => {
+            let end = skip_balanced_group(expr, 0);
+            (infer_expr_ty(&expr[..end], vars, fn_sigs), end)
+        }
+        PreTokKind::LBrace => {
+            let end = skip_balanced_group(expr, 0);
+            // Infer from final expression of block if simple
+            let inner = &expr[1..end - 1];
+            let mut last_semi = None;
+            let mut bd = 0usize;
+            for (idx, t) in inner.iter().enumerate() {
+                if Delim::from_open(t.kind).is_some() {
+                    bd += 1;
+                } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                    bd = bd.saturating_sub(1);
+                } else if bd == 0 && t.is_punct(";") {
+                    last_semi = Some(idx);
+                }
+            }
+            let tail = match last_semi {
+                Some(sp) => &inner[sp + 1..],
+                None => inner,
+            };
+            (infer_expr_ty(tail, vars, fn_sigs), end)
+        }
+        PreTokKind::Ident => {
+            let id = expr[0].text.as_str();
+            if id == "true" || id == "false" {
+                (Some(vec![PreTok::ident("bool")]), 1)
+            } else if id == "if" {
+                // `if cond { t } else { f }`: infer from `t` branch
+                let mut lb = 1usize;
+                let mut bd = 0usize;
+                while lb < n {
+                    if bd == 0 && expr[lb].kind == PreTokKind::LBrace {
+                        break;
+                    }
+                    if Delim::from_open(expr[lb].kind).is_some() {
+                        bd += 1;
+                    } else if matches!(expr[lb].kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                        bd = bd.saturating_sub(1);
+                    }
+                    lb += 1;
+                }
+                if lb < n && expr[lb].kind == PreTokKind::LBrace {
+                    let rb = skip_balanced_group(expr, lb);
+                    return infer_expr_ty(&expr[lb..rb], vars, fn_sigs);
+                }
+                return None;
+            } else if id == "Some" && n >= 3 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let inner_ty =
+                    infer_expr_ty(&expr[2..end - 1], vars, fn_sigs).unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                out.extend(inner_ty);
+                out.push(PreTok::punct(">"));
+                (Some(out), end)
+            } else if id == "Ok" && n >= 3 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let inner_ty =
+                    infer_expr_ty(&expr[2..end - 1], vars, fn_sigs).unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let mut out = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                out.extend(inner_ty);
+                out.push(PreTok::punct(","));
+                out.push(PreTok::ident("i64"));
+                out.push(PreTok::punct(">"));
+                (Some(out), end)
+            } else if id == "Err" && n >= 3 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let err_ty =
+                    infer_expr_ty(&expr[2..end - 1], vars, fn_sigs).unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                let mut out =
+                    vec![PreTok::ident("Result"), PreTok::punct("<"), PreTok::ident("i64"), PreTok::punct(",")];
+                out.extend(err_ty);
+                out.push(PreTok::punct(">"));
+                (Some(out), end)
+            } else if n > 1 && expr[1].is_punct("::") {
+                let (tf, after_tf) = parse_opt_turbofish(expr, 1);
+                if after_tf + 1 < n && expr[after_tf].is_punct("::") && expr[after_tf + 1].kind == PreTokKind::Ident {
+                    let assoc = expr[after_tf + 1].text.as_str();
+                    let mut end = after_tf + 2;
+                    if end < n && expr[end].kind == PreTokKind::LParen {
+                        end = skip_balanced_group(expr, end);
+                    }
+                    let ty = match id {
+                        "String" => Some(vec![PreTok::ident("String")]),
+                        "Option" | "Result" | "Vec" | "Box" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"
+                        | "VecDeque" | "BinaryHeap" => {
+                            let mut t = vec![PreTok::ident(id)];
+                            if let Some(targs) = tf {
+                                t.push(PreTok::punct("<"));
+                                t.extend(targs);
+                                t.push(PreTok::punct(">"));
+                            }
+                            Some(t)
+                        }
+                        "f64" | "f32" => Some(vec![PreTok::ident("f64")]),
+                        "i64" | "u64" | "i32" | "u32" | "u8" | "isize" | "usize" => {
+                            if assoc == "BITS" {
+                                Some(vec![PreTok::ident("u32")])
+                            } else {
+                                Some(vec![PreTok::ident(id)])
+                            }
+                        }
+                        _ => {
+                            let mut t = vec![PreTok::ident(id)];
+                            if let Some(targs) = tf {
+                                t.push(PreTok::punct("<"));
+                                t.extend(targs);
+                                t.push(PreTok::punct(">"));
+                            }
+                            Some(t)
+                        }
+                    };
+                    (ty, end)
+                } else if after_tf < n && expr[after_tf].kind == PreTokKind::LParen {
+                    // Generic free function call `foo::<T>(args)`
+                    let end = skip_balanced_group(expr, after_tf);
+                    let rty = fn_sigs.get(id).and_then(|sig| {
+                        let rt = sig.ret_ty.as_ref()?;
+                        if let Some(targs) = tf {
+                            let parts = split_top_level_commas(&targs);
+                            let mut map = HashMap::new();
+                            for (tp, ta) in sig.type_params.iter().zip(parts.into_iter()) {
+                                map.insert(tp.clone(), ta);
+                            }
+                            Some(subst_type_params(rt, &map))
+                        } else {
+                            Some(rt.clone())
+                        }
+                    });
+                    (rty, end)
+                } else {
+                    (None, 1)
+                }
+            } else if n > 1 && expr[1].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, 1);
+                let rty = fn_sigs.get(id).and_then(|sig| {
+                    let rt = sig.ret_ty.as_ref()?;
+                    if sig.type_params.is_empty() {
+                        Some(rt.clone())
+                    } else {
+                        let inner = &expr[2..end - 1];
+                        let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+                        let tp_set: HashSet<&str> = sig.type_params.iter().map(|s| s.as_str()).collect();
+                        let mut bindings = HashMap::new();
+                        for (pt, a) in sig.param_tys.iter().zip(args.iter()) {
+                            if let Some(at) = infer_expr_ty(a, vars, fn_sigs) {
+                                unify_type_pattern(pt, &at, &tp_set, &mut bindings);
+                            }
+                        }
+                        if sig.type_params.iter().all(|tp| bindings.contains_key(tp)) {
+                            Some(subst_type_params(rt, &bindings))
+                        } else {
+                            None
+                        }
+                    }
+                });
+                (rty, end)
+            } else if n > 1
+                && expr[1].kind == PreTokKind::LBrace
+                && id.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            {
+                let end = skip_balanced_group(expr, 1);
+                (Some(vec![PreTok::ident(id)]), end)
+            } else {
+                (vars.get(id).cloned(), 1)
+            }
+        }
+        _ => (None, 1),
+    };
+
+    // Walk postfix `.method(...)` / `[idx]`
+    while p < n {
+        if expr[p].kind == PreTokKind::LBracket {
+            let end = skip_balanced_group(expr, p);
+            cur_ty = cur_ty.and_then(|t| {
+                let (_, _, inner) = strip_ref_ty(&t);
+                if let Some(el) = extract_bracket_elem_ty(inner) {
+                    Some(el.to_vec())
+                } else if let Some(va) = extract_generic_args(inner, "Vec")
+                    && va.len() == 1
+                {
+                    Some(va[0].clone())
+                } else {
+                    None
+                }
+            });
+            p = end;
+        } else if expr[p].is_punct(".") && p + 1 < n {
+            if expr[p + 1].kind == PreTokKind::Int {
+                let idx_n: usize = expr[p + 1].text.parse().unwrap_or(99);
+                cur_ty = cur_ty.and_then(|t| {
+                    let (_, _, inner) = strip_ref_ty(&t);
+                    extract_tuple_tys(inner).and_then(|mut ts| (idx_n < ts.len()).then(|| ts.remove(idx_n)))
+                });
+                p += 2;
+                continue;
+            }
+            if expr[p + 1].kind != PreTokKind::Ident {
+                break;
+            }
+            let mname = expr[p + 1].text.as_str();
+            let (tf, after_tf) = parse_opt_turbofish(expr, p + 2);
+            if after_tf < n && expr[after_tf].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(expr, after_tf);
+                cur_ty = match mname {
+                    "len" | "capacity" => Some(vec![PreTok::ident("usize")]),
+                    "is_empty"
+                    | "is_some"
+                    | "is_none"
+                    | "is_ok"
+                    | "is_err"
+                    | "contains"
+                    | "starts_with"
+                    | "ends_with"
+                    | "is_sorted"
+                    | "is_ascii"
+                    | "is_ascii_digit"
+                    | "is_ascii_alphabetic"
+                    | "is_ascii_alphanumeric"
+                    | "is_ascii_whitespace"
+                    | "is_ascii_hexdigit"
+                    | "is_ascii_lowercase"
+                    | "is_ascii_uppercase" => Some(vec![PreTok::ident("bool")]),
+                    "to_string" | "repeat" | "replace" => Some(vec![PreTok::ident("String")]),
+                    "as_str" | "trim" | "trim_start" | "trim_end" => lex_pre_tokens("&str").ok(),
+                    "as_bytes" => lex_pre_tokens("&[u8]").ok(),
+                    "find" | "rfind" => lex_pre_tokens("Option<usize>").ok(),
+                    "strip_prefix" | "strip_suffix" => lex_pre_tokens("Option<&str>").ok(),
+                    "binary_search" => lex_pre_tokens("Result<usize, usize>").ok(),
+                    "parse" => {
+                        let t = tf.unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                        let mut out = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                        out.extend(t);
+                        out.push(PreTok::punct(","));
+                        out.push(PreTok::ident("i64"));
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }
+                    "ok" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Result")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "err" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Result")?;
+                        if args.len() < 2 {
+                            return None;
+                        }
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[1].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "unwrap" | "unwrap_or" | "expect" => cur_ty.and_then(|t| {
+                        if let Some(args) = extract_generic_args(&t, "Option") {
+                            Some(args[0].clone())
+                        } else if let Some(args) = extract_generic_args(&t, "Result") {
+                            Some(args[0].clone())
+                        } else {
+                            None
+                        }
+                    }),
+                    "unwrap_err" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Result")?;
+                        (args.len() >= 2).then(|| args[1].clone())
+                    }),
+                    "copied" | "cloned" => cur_ty.and_then(|t| {
+                        let args = extract_generic_args(&t, "Option")?;
+                        let (_, _, inner) = strip_ref_ty(&args[0]);
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend_from_slice(inner);
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "or" | "and" => cur_ty,
+                    "pop" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        if inner.len() == 1 && inner[0].is_ident("String") {
+                            lex_pre_tokens("Option<char>").ok()
+                        } else if let Some(args) =
+                            extract_generic_args(inner, "Vec").or_else(|| extract_generic_args(inner, "BinaryHeap"))
+                        {
+                            let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                            out.extend(args[0].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    }),
+                    "pop_front" | "pop_back" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "VecDeque")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "pop_first" | "pop_last" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "BTreeSet")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "first" | "last" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        let args = extract_generic_args(inner, "BTreeSet")?;
+                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<"), PreTok::punct("&")];
+                        out.extend(args[0].iter().cloned());
+                        out.push(PreTok::punct(">"));
+                        Some(out)
+                    }),
+                    "get" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        if let Some(args) =
+                            extract_generic_args(inner, "HashMap").or_else(|| extract_generic_args(inner, "BTreeMap"))
+                            && args.len() == 2
+                        {
+                            let mut out = vec![PreTok::ident("Option"), PreTok::punct("<"), PreTok::punct("&")];
+                            out.extend(args[1].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    }),
+                    "remove" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        if let Some(args) =
+                            extract_generic_args(inner, "HashMap").or_else(|| extract_generic_args(inner, "BTreeMap"))
+                            && args.len() == 2
+                        {
+                            let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                            out.extend(args[1].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else {
+                            Some(vec![PreTok::ident("bool")])
+                        }
+                    }),
+                    "to_lowercase" | "to_uppercase" | "to_ascii_lowercase" | "to_ascii_uppercase" => {
+                        Some(vec![PreTok::ident("String")])
+                    }
+                    "split_once" | "rsplit_once" => lex_pre_tokens("Option<(&str, &str)>").ok(),
+                    "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "mul_add" | "min" | "max" | "clamp" => {
+                        cur_ty
+                    }
+                    "to_bits" => Some(vec![PreTok::ident("u64")]),
+                    "leading_zeros" | "trailing_zeros" | "count_ones" => Some(vec![PreTok::ident("u32")]),
+                    "swap_bytes" | "rotate_left" | "rotate_right" | "wrapping_add" | "wrapping_sub"
+                    | "wrapping_mul" | "saturating_add" | "saturating_sub" | "pow" => cur_ty,
+                    _ => None,
+                };
+                p = end;
+            } else {
+                cur_ty = None;
+                p += 2;
+            }
+        } else {
+            break;
+        }
+    }
+    cur_ty
+}

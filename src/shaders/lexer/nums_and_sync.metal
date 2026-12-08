@@ -98,17 +98,17 @@ static ulong lex_dec_to_f64_bits(ulong mant, int exp10) {
         uint total_shift = uint(11 + shift); // 12..64
         ulong sig = 0UL;
         ulong rem = 0UL;
-        ulong half = 0UL;
+        ulong half_point = 0UL;
         if (total_shift == 64u) {
             sig = 0UL;
             rem = res_hi;
-            half = 1UL << 63;
+            half_point = 1UL << 63;
         } else {
             sig = res_hi >> total_shift;
             rem = res_hi & ((1UL << total_shift) - 1UL);
-            half = 1UL << (total_shift - 1u);
+            half_point = 1UL << (total_shift - 1u);
         }
-        if (rem > half || (rem == half && (res_lo != 0UL || (sig & 1UL) != 0UL))) {
+        if (rem > half_point || (rem == half_point && (res_lo != 0UL || (sig & 1UL) != 0UL))) {
             sig += 1UL;
         }
         return sig;

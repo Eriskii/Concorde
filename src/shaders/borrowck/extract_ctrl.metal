@@ -805,7 +805,7 @@ static void bck_extract_single_fn(
         if (k == TOK_KW_LET) {
             bck_extract_let(
                 tokens, pos, limit,
-                nc_hashes, nc_mask, cp_hashes, cp_mask,
+                noncopy_hashes, noncopy_mask, copy_hashes, copy_mask,
                 method_hashes, method_kinds, method_mask,
                 fn_ret_hashes, fn_ret_kinds, fn_ret_mask,
                 facts, ctx
@@ -816,7 +816,7 @@ static void bck_extract_single_fn(
         // --- Assignment or Expression / Tail Statement ---
         bck_extract_assign_or_expr(
             tokens, pos, limit, guard,
-            nc_hashes, nc_mask, cp_hashes, cp_mask,
+            noncopy_hashes, noncopy_mask, copy_hashes, copy_mask,
             method_hashes, method_kinds, method_mask,
             fn_ret_hashes, fn_ret_kinds, fn_ret_mask,
             facts, ctx

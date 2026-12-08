@@ -138,7 +138,9 @@ kernel void arm64_emit_code(
         case OP_BIT_XOR:
         case OP_SHL:
         case OP_SHR:
-        case OP_LSHR: {
+        case OP_LSHR:
+        case OP_BIT_BIC:
+        case OP_ADD_SHL: {
             uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
             uint rc = a64_emit_load_vr(arm64_words, pos, fn, c, 10u);
             uint ra = a64_dst_vr(fn, a, 9u);
@@ -151,6 +153,11 @@ kernel void arm64_emit_code(
             else if (op == OP_BIT_AND) insn = a64_and_reg(ra, rb, rc);
             else if (op == OP_BIT_OR)  insn = a64_orr_reg(ra, rb, rc);
             else if (op == OP_BIT_XOR) insn = a64_eor_reg(ra, rb, rc);
+            else if (op == OP_BIT_BIC) insn = a64_bic_reg(ra, rb, rc);
+            else if (op == OP_ADD_SHL) {
+                uint sh = as_type<uint>(imm) & 63u;
+                insn = ((as_type<uint>(imm) & 0x100u) != 0u) ? a64_sub_reg_lsl(ra, rb, rc, sh) : a64_add_reg_lsl(ra, rb, rc, sh);
+            }
             else if (op == OP_SHL)     insn = a64_lslv(ra, rb, rc);
             else if (op == OP_SHR)     insn = a64_asrv(ra, rb, rc);
             else                       insn = a64_lsrv(ra, rb, rc);

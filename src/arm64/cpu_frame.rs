@@ -719,7 +719,7 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
             }
         }
         OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
-        | OP_LSHR => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
+        | OP_LSHR | OP_BIT_BIC | OP_ADD_SHL => count_load_vr(f, b) + count_load_vr(f, c) + 1 + count_store_vr(f, a),
         OP_MADD | OP_MSUB => {
             let d = (imm as u32) & 0xFF;
             count_load_vr(f, b) + count_load_vr(f, c) + count_load_vr(f, d) + 1 + count_store_vr(f, a)

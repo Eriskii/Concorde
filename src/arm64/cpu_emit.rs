@@ -144,7 +144,7 @@ pub(super) fn emit_insn(
             }
         }
         OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_UDIV | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR
-        | OP_LSHR => {
+        | OP_LSHR | OP_BIT_BIC | OP_ADD_SHL => {
             let rb = emit_load_vr(out, &mut pos, f, b, 9);
             let rc = emit_load_vr(out, &mut pos, f, c, 10);
             let ra = dst_vr(f, a, 9);
@@ -157,6 +157,11 @@ pub(super) fn emit_insn(
                 OP_BIT_AND => and_reg(ra, rb, rc),
                 OP_BIT_OR => orr_reg(ra, rb, rc),
                 OP_BIT_XOR => eor_reg(ra, rb, rc),
+                OP_BIT_BIC => bic_reg(ra, rb, rc),
+                OP_ADD_SHL => {
+                    let sh = (imm as u32) & 63;
+                    if ((imm as u32) & 0x100) != 0 { sub_reg_lsl(ra, rb, rc, sh) } else { add_reg_lsl(ra, rb, rc, sh) }
+                }
                 OP_SHL => lslv(ra, rb, rc),
                 OP_SHR => asrv(ra, rb, rc),
                 OP_LSHR => lsrv(ra, rb, rc),

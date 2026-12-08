@@ -313,6 +313,7 @@ static bool opt_is_and_mask_redundant(
         }
         if (uop == OP_ADD || uop == OP_SUB || uop == OP_MUL ||
             uop == OP_BIT_AND || uop == OP_BIT_OR || uop == OP_BIT_XOR ||
+            uop == OP_BIT_BIC || uop == OP_ADD_SHL ||
             uop == OP_MOV || uop == OP_NEG || uop == OP_BIT_NOT ||
             uop == OP_ADD_IMM || uop == OP_SHL_IMM) {
             cur_r = ua;
@@ -322,4 +323,232 @@ static bool opt_is_and_mask_redundant(
         return false;
     }
     return false;
+}
+
+inline void opt_hoist_range_before(
+    device ulong* code,
+    uint          base,
+    uint          live,
+    uint          dst_pc,
+    uint          src_pc,
+    uint          back_pc,
+    uint          cnt
+) {
+    ulong w0 = code[base + src_pc];
+    ulong w1 = (cnt == 2u) ? code[base + src_pc + 1u] : 0UL;
+    ulong carry = w0;
+    for (uint i = dst_pc; i <= src_pc; i++) {
+        ulong tmp = code[base + i];
+        code[base + i] = carry;
+        carry = tmp;
+    }
+    if (cnt == 2u) {
+        ulong carry2 = w1;
+        for (uint i = dst_pc + 1u; i <= src_pc + 1u; i++) {
+            ulong tmp = code[base + i];
+            code[base + i] = carry2;
+            carry2 = tmp;
+        }
+    }
+    for (uint new_pc = 0u; new_pc < live; new_pc++) {
+        if (new_pc >= dst_pc && new_pc < dst_pc + cnt) continue;
+        ulong w = code[base + new_pc];
+        uint op = opt_op(w);
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ || op == OP_TBZ) {
+            uint old_pc = (new_pc >= dst_pc + cnt && new_pc < src_pc + cnt) ? (new_pc - cnt) : new_pc;
+            int old_t = int(old_pc) + opt_imm(w);
+            int new_t;
+            if (old_t < int(dst_pc)) {
+                new_t = old_t;
+            } else if (old_t == int(dst_pc)) {
+                new_t = (old_pc >= dst_pc && old_pc <= back_pc) ? int(dst_pc + cnt) : int(dst_pc);
+            } else if (old_t < int(src_pc)) {
+                new_t = old_t + int(cnt);
+            } else {
+                new_t = old_t;
+            }
+            code[base + new_pc] = encode_insn(op, opt_a(w), opt_b(w), opt_c(w), new_t - int(new_pc));
+        }
+    }
+}
+
+__attribute__((noinline))
+static void opt_hoist_loop_consts(
+    device ulong* code,
+    uint          base,
+    uint          live,
+    uint          param_count,
+    thread uint&  max_reg_plus1
+) {
+    if (live < 5u) return;
+    bool fn_has_call = false;
+    for (uint pc = 0u; pc < live; pc++) {
+        uint op = opt_op(code[base + pc]);
+        if (op == OP_CALL || op == OP_EXTERN_CALL) {
+            fn_has_call = true;
+            break;
+        }
+    }
+    uint reg_cap = fn_has_call ? 12u : 15u;
+    uint tgt_bits[64];
+    uint hoisted = 0u;
+
+    for (uint back_pc = 2u; back_pc < live; back_pc++) {
+        if (hoisted >= 4u) break;
+        ulong bw = code[base + back_pc];
+        if (opt_op(bw) != OP_JMP || back_pc + 1u >= live) continue;
+        int hdr_i = int(back_pc) + opt_imm(bw);
+        if (hdr_i < 0) continue;
+        uint hdr = uint(hdr_i);
+        if (hdr + 2u > back_pc) continue;
+        ulong hw = code[base + hdr];
+        uint hop = opt_op(hw);
+        if (!((hop == OP_CMP_JZ || hop == OP_TBZ) && int(hdr) + opt_imm(hw) == int(back_pc) + 1)) {
+            continue;
+        }
+        bool loop_ok = true;
+        for (uint q = hdr; q <= back_pc; q++) {
+            uint qop = opt_op(code[base + q]);
+            if (qop == OP_CALL || qop == OP_EXTERN_CALL) {
+                loop_ok = false;
+                break;
+            }
+        }
+        if (!loop_ok) continue;
+        for (uint k = 0u; k < 64u; k++) tgt_bits[k] = 0u;
+        for (uint j = 0u; j < live; j++) {
+            ulong jw = code[base + j];
+            uint jop = opt_op(jw);
+            if (jop == OP_JMP || jop == OP_JZ || jop == OP_JNZ || jop == OP_CMP_JZ || jop == OP_TBZ) {
+                int t = int(j) + opt_imm(jw);
+                if (t >= 0 && uint(t) < live) {
+                    uint tu = uint(t);
+                    opt_set_bit(tgt_bits, tu);
+                    if ((j < hdr || j > back_pc) && tu > hdr && tu <= back_pc) {
+                        loop_ok = false;
+                    }
+                }
+            }
+        }
+        if (!loop_ok) continue;
+
+        uint pc = hdr + 1u;
+        while (pc < back_pc && hoisted < 4u) {
+            if (opt_is_bit(tgt_bits, pc)) break;
+            ulong w = code[base + pc];
+            uint op = opt_op(w);
+            uint dst = opt_a(w);
+            int imm = opt_imm(w);
+            if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CMP_JZ ||
+                op == OP_TBZ || op == OP_RET || op == OP_RET_VOID || op == OP_TRAP) {
+                break;
+            }
+            bool has_hi32 = (op == OP_LOAD_IMM) && (pc + 1u < back_pc) && !opt_is_bit(tgt_bits, pc + 1u) &&
+                            (opt_op(code[base + pc + 1u]) == OP_LOAD_HI32) &&
+                            (opt_a(code[base + pc + 1u]) == dst);
+            uint cnt = has_hi32 ? 2u : 1u;
+            if (op != OP_LOAD_IMM || (!has_hi32 && imm >= -65536 && imm <= 65535)) {
+                pc += 1u;
+                continue;
+            }
+
+            bool did_hoist = false;
+            if (dst >= param_count) {
+                bool c1_ok = true;
+                for (uint q = hdr; q < pc; q++) {
+                    if (opt_insn_reads(code[base + q], dst)) { c1_ok = false; break; }
+                }
+                if (c1_ok) {
+                    for (uint q = hdr; q <= back_pc; q++) {
+                        ulong qw = code[base + q];
+                        uint qop = opt_op(qw);
+                        uint qa = opt_a(qw);
+                        if (!(q >= pc && q < pc + cnt) &&
+                            (opt_insn_def(qw) == dst || (qop == OP_LOAD_HI32 && qa == dst))) {
+                            c1_ok = false;
+                            break;
+                        }
+                        if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ) {
+                            int qt = int(q) + opt_imm(qw);
+                            if (qt < int(hdr) || qt > int(back_pc + 1u)) {
+                                c1_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (c1_ok && opt_is_dead_from(code, base, live, tgt_bits, back_pc + 1u, dst)) {
+                    opt_hoist_range_before(code, base, live, hdr, pc, back_pc, cnt);
+                    hdr += cnt;
+                    hoisted++;
+                    did_hoist = true;
+                }
+            }
+
+            if (!did_hoist && max_reg_plus1 < reg_cap) {
+                uint redef_pc = 0xFFFFFFFFu;
+                bool c2_ok = true;
+                bool any_read = false;
+                for (uint q = pc + cnt; q < back_pc; q++) {
+                    ulong qw = code[base + q];
+                    uint qop = opt_op(qw);
+                    uint qa = opt_a(qw);
+                    if (qop == OP_LOAD_HI32 && qa == dst) { c2_ok = false; break; }
+                    if (opt_insn_reads(qw, dst)) any_read = true;
+                    if (opt_insn_def(qw) == dst) { redef_pc = q; break; }
+                    if (qop == OP_RET || qop == OP_RET_VOID || qop == OP_TRAP) { c2_ok = false; break; }
+                    if (qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ || qop == OP_TBZ) {
+                        int qt = int(q) + opt_imm(qw);
+                        if (qt < int(pc + cnt)) { c2_ok = false; break; }
+                    }
+                }
+                if (c2_ok && redef_pc != 0xFFFFFFFFu && any_read) {
+                    bool redef_reads = opt_insn_reads(code[base + redef_pc], dst);
+                    for (uint j = 0u; j < live; j++) {
+                        ulong jw = code[base + j];
+                        uint jop = opt_op(jw);
+                        if (jop == OP_JMP || jop == OP_JZ || jop == OP_JNZ || jop == OP_CMP_JZ || jop == OP_TBZ) {
+                            int jt = int(j) + opt_imm(jw);
+                            bool in_reg = (j >= pc + cnt) && (j < redef_pc);
+                            if (in_reg) {
+                                if (jt < int(pc + cnt) || jt > int(redef_pc)) { c2_ok = false; break; }
+                            } else if (jt >= int(pc + cnt) &&
+                                       (jt < int(redef_pc) || (redef_reads && jt == int(redef_pc)))) {
+                                c2_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (c2_ok) {
+                        uint hreg = max_reg_plus1;
+                        max_reg_plus1++;
+                        code[base + pc] = encode_insn(OP_LOAD_IMM, hreg, 0u, 0u, imm);
+                        if (has_hi32) {
+                            code[base + pc + 1u] = encode_insn(OP_LOAD_HI32, hreg, 0u, 0u, opt_imm(code[base + pc + 1u]));
+                        }
+                        for (uint q = pc + cnt; q <= redef_pc; q++) {
+                            code[base + q] = opt_replace_reg_reads(code[base + q], dst, hreg);
+                        }
+                        opt_hoist_range_before(code, base, live, hdr, pc, back_pc, cnt);
+                        hdr += cnt;
+                        hoisted++;
+                        did_hoist = true;
+                    }
+                }
+            }
+
+            if (did_hoist) {
+                for (uint k = 0u; k < 64u; k++) tgt_bits[k] = 0u;
+                for (uint j = 0u; j < live; j++) {
+                    ulong jw = code[base + j];
+                    uint jop = opt_op(jw);
+                    if (jop == OP_JMP || jop == OP_JZ || jop == OP_JNZ || jop == OP_CMP_JZ || jop == OP_TBZ) {
+                        int t = int(j) + opt_imm(jw);
+                        if (t >= 0 && uint(t) < live) opt_set_bit(tgt_bits, uint(t));
+                    }
+                }
+            }
+            pc += cnt;
+        }
+    }
 }

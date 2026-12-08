@@ -467,3 +467,104 @@ fn test_opt_m29_straight_line_alloca_hoist_and_escape_safety() {
         }
     }
 }
+
+#[test]
+fn test_opt_m31_bic_add_shl_pair_fold_and_licm() {
+    // 1. BIT_NOT + BIT_AND -> OP_BIT_BIC, MUL *17 -> OP_ADD_SHL, SHL_IMM + ADD/SUB -> OP_ADD_SHL.
+    let alu_fuse = vec![
+        encode_insn(OP_BIT_NOT, 3, 0, 0, 0),
+        encode_insn(OP_BIT_AND, 4, 1, 3, 0), // -> BIT_BIC r4, r1, r0
+        encode_insn(OP_LOAD_IMM, 5, 0, 0, 17),
+        encode_insn(OP_MUL, 5, 0, 5, 0), // -> ADD_SHL r5, r0 + (r0 << 4)
+        encode_insn(OP_SHL_IMM, 6, 2, 0, 6),
+        encode_insn(OP_ADD, 6, 5, 6, 0), // -> ADD_SHL r6, r5 + (r2 << 6)
+        encode_insn(OP_SHL_IMM, 7, 1, 0, 3),
+        encode_insn(OP_SUB, 7, 6, 7, 0), // -> ADD_SHL r7, r6 - (r1 << 3)
+        encode_insn(OP_BIT_XOR, 0, 4, 7, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    // 2. LOAD_IMM + LOAD_HI32 + MOV pair folding -> zero OP_MOV.
+    let pair_fold = vec![
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 16843009),
+        encode_insn(OP_LOAD_HI32, 2, 0, 0, 16843009),
+        encode_insn(OP_MOV, 1, 2, 0, 0),
+        encode_insn(OP_ADD, 0, 0, 1, 0),
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    // 3. Inner-loop LICM Case 1 (0 extra regs, dead on exit) & Case 2 (redefined inside loop -> fresh HW reg).
+    let licm_c1 = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 0), // i = 0
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0), // acc = 0
+        encode_insn(OP_CMP_JZ, 1, 0, CMP_COND_LT, 6),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 16843009),
+        encode_insn(OP_MUL, 4, 1, 3, 0),
+        encode_insn(OP_ADD, 2, 2, 4, 0),
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -5),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+    let licm_c2 = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 0), // i = 0
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 1), // state = 1
+        encode_insn(OP_CMP_JZ, 1, 0, CMP_COND_LT, 7),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 1103515245),
+        encode_insn(OP_MUL, 3, 2, 3, 0), // reads & redefines r3!
+        encode_insn(OP_ADD_IMM, 2, 3, 0, 12345),
+        encode_insn(OP_AND_MASK, 2, 2, 0, 31),
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -6),
+        encode_insn(OP_RET, 2, 0, 0, 0),
+    ];
+    // 4. Negative LICM test: r3 is LIVE on loop exit (zero-iter returns initial 42, NOT 16843009!).
+    let licm_live_exit = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 42),
+        encode_insn(OP_CMP_JZ, 1, 0, CMP_COND_LT, 5),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 16843009),
+        encode_insn(OP_ADD, 3, 3, 1, 0),
+        encode_insn(OP_ADD_IMM, 1, 1, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -4),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    let prog = make_prog(vec![
+        ("alu_fuse", 3, 8, alu_fuse),
+        ("pair_fold", 1, 3, pair_fold),
+        ("licm_c1", 1, 5, licm_c1),
+        ("licm_c2", 1, 4, licm_c2),
+        ("licm_live_exit", 1, 4, licm_live_exit),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Some(gpu_opt) = optimize_gpu_if_avail(&prog) {
+        assert_eq!(opt.code, gpu_opt.code, "GPU vs CPU parity failed on M31 opt tests");
+    }
+    let f_alu = fn_code(&opt, "alu_fuse");
+    assert!(f_alu.iter().any(|&w| (w & 0xFF) as u8 == OP_BIT_BIC), "expected OP_BIT_BIC:\n{}", vm::disassemble(&opt));
+    let add_shl_cnt = f_alu.iter().filter(|&&w| (w & 0xFF) as u8 == OP_ADD_SHL).count();
+    assert_eq!(add_shl_cnt, 3, "expected 3 OP_ADD_SHL insns:\n{}", vm::disassemble(&opt));
+    let f_pair = fn_code(&opt, "pair_fold");
+    assert!(f_pair.iter().all(|&w| (w & 0xFF) as u8 != OP_MOV), "expected MOV folded away:\n{}", vm::disassemble(&opt));
+    let f_c1 = fn_code(&opt, "licm_c1");
+    let c1_hdr = f_c1.iter().position(|&w| (w & 0xFF) as u8 == OP_CMP_JZ).unwrap();
+    let c1_ld =
+        f_c1.iter().position(|&w| (w & 0xFF) as u8 == OP_LOAD_IMM && ((w >> 32) as u32 as i32) == 16843009).unwrap();
+    assert!(c1_ld < c1_hdr, "expected Case-1 LICM before CMP_JZ:\n{}", vm::disassemble(&opt));
+    let f_c2 = fn_code(&opt, "licm_c2");
+    let c2_hdr = f_c2.iter().position(|&w| (w & 0xFF) as u8 == OP_CMP_JZ).unwrap();
+    let c2_ld =
+        f_c2.iter().position(|&w| (w & 0xFF) as u8 == OP_LOAD_IMM && ((w >> 32) as u32 as i32) == 1103515245).unwrap();
+    assert!(c2_ld < c2_hdr, "expected Case-2 LICM before CMP_JZ:\n{}", vm::disassemble(&opt));
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &(a, b, c) in &[(7i64, 0xFF00, 13), (-5, 42, -9)] {
+        let e = vm::execute(&prog, "alu_fuse", &[a, b, c]).unwrap();
+        assert_eq!(vm::execute(&opt, "alu_fuse", &[a, b, c]).unwrap(), e);
+        assert_eq!(jit.call("alu_fuse", &[a, b, c]).unwrap(), e);
+    }
+    for &n in &[0i64, 1, 10] {
+        for name in &["pair_fold", "licm_c1", "licm_c2", "licm_live_exit"] {
+            let e = vm::execute(&prog, name, &[n]).unwrap();
+            assert_eq!(vm::execute(&opt, name, &[n]).unwrap(), e, "{name}({n}) vm");
+            assert_eq!(jit.call(name, &[n]).unwrap(), e, "{name}({n}) jit");
+        }
+    }
+}

@@ -156,6 +156,21 @@ inline uint a64_sub_reg(uint rd, uint rn, uint rm) {
     return 0xCB000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
+// ADD Xd, Xn, Xm, LSL #sh
+inline uint a64_add_reg_lsl(uint rd, uint rn, uint rm, uint sh) {
+    return 0x8B000000u | ((rm & 31u) << 16) | ((sh & 63u) << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// SUB Xd, Xn, Xm, LSL #sh
+inline uint a64_sub_reg_lsl(uint rd, uint rn, uint rm, uint sh) {
+    return 0xCB000000u | ((rm & 31u) << 16) | ((sh & 63u) << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// BIC Xd, Xn, Xm  (Xn & ~Xm)
+inline uint a64_bic_reg(uint rd, uint rn, uint rm) {
+    return 0x8A200000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
 // ADD Xd|SP, Xn|SP, Xm, UXTX #0  (extended register form required when Rd/Rn is SP)
 inline uint a64_add_ext_sp(uint rd, uint rn, uint rm) {
     return 0x8B206000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);

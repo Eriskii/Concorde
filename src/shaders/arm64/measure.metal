@@ -93,6 +93,8 @@ kernel void arm64_measure_insns(
         case OP_SHL:
         case OP_SHR:
         case OP_LSHR:
+        case OP_BIT_BIC:
+        case OP_ADD_SHL:
             count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 1u + a64_count_store_vr(fn, a);
             break;
         case OP_MADD:

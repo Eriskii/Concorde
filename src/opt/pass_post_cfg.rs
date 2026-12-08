@@ -4,6 +4,7 @@ use super::analysis::{
     OptIterState, count_uses, insn_def, insn_reads, is_dead_from, is_pure_def, replace_reg_reads, resolve_copy,
 };
 use super::inline_pass::{clr_bit, is_bit, scan_max_reg_plus1, set_bit, shift_regs_ge};
+use super::state::hoist_loop_consts;
 use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS, OPT_TRE_SLACK, OptFnMeta};
 use crate::bytecode::*;
 
@@ -788,104 +789,15 @@ pub(super) fn pass_post_cfg(
             if ok {
                 scratch_code[base + pc] = encode_insn(OP_CALL, b, b, 1, imm);
                 for q in (pc + 1)..=last_use_a {
-                    let qw = scratch_code[base + q];
-                    let (qop, mut qa, mut qb, mut qc, mut qimm) = decode_insn(qw);
-                    match qop {
-                        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => {
-                            if qa == a {
-                                qa = b;
-                            }
-                        }
-                        OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
-                        | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC
-                        | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM
-                        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT
-                        | OP_UDIV_IMM | OP_UMOD_IMM => {
-                            if qb == a {
-                                qb = b;
-                            }
-                        }
-                        OP_STORE64 | OP_STORE8 => {
-                            if qa == a {
-                                qa = b;
-                            }
-                            if qb == a {
-                                qb = b;
-                            }
-                        }
-                        OP_BOUNDS_CHK => {
-                            if qa == a {
-                                qa = b;
-                            }
-                            if qc == 0 && qb == a {
-                                qb = b;
-                            }
-                        }
-                        OP_STORE_IDX64 => {
-                            if qa == a {
-                                qa = b;
-                            }
-                            if qb == a {
-                                qb = b;
-                            }
-                            if qc == a {
-                                qc = b;
-                            }
-                        }
-                        OP_STORE_IDX8 => {
-                            if qa == a {
-                                qa = b;
-                            }
-                            if qb == a {
-                                qb = b;
-                            }
-                            if qimm == 0 && qc == a {
-                                qc = b;
-                            }
-                        }
-                        OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
-                            if qb == a {
-                                qb = b;
-                            }
-                            if qc == a {
-                                qc = b;
-                            }
-                            if ((qimm as u32 & 0xFF) as u8) == a {
-                                qimm = b as i32;
-                            }
-                        }
-                        OP_CMP_SELECT => {
-                            let u = qimm as u32;
-                            let mut ql = (u & 0xFF) as u8;
-                            let mut qr = ((u >> 8) & 0xFF) as u8;
-                            let qfl = ((u >> 16) & 0xFF) as u8;
-                            if qb == a {
-                                qb = b;
-                            }
-                            if qc == a {
-                                qc = b;
-                            }
-                            if ql == a {
-                                ql = b;
-                            }
-                            if (qfl & CMP_FLAG_IMM8) == 0 && qr == a {
-                                qr = b;
-                            }
-                            qimm = (ql as i32) | ((qr as i32) << 8) | ((qfl as i32) << 16);
-                        }
-                        _ => {
-                            if qb == a {
-                                qb = b;
-                            }
-                            if qc == a {
-                                qc = b;
-                            }
-                        }
-                    }
-                    scratch_code[base + q] = encode_insn(qop, qa, qb, qc, qimm);
+                    scratch_code[base + q] = replace_reg_reads(scratch_code[base + q], a, b);
                 }
             }
         }
+    }
+
+    // 3d2. Inner-loop multi-word `OP_LOAD_IMM` / `OP_LOAD_HI32` LICM (1:1 mirror of `opt_hoist_loop_consts`).
+    if live >= 5 && live <= OPT_MAX_FN_INSNS {
+        hoist_loop_consts(scratch_code, base, live, fn_meta.param_count, &mut max_reg_plus1);
     }
 
     // 3e. Zero-growth loop-backedge inversion (1:1 mirror of opt.metal):

@@ -86,6 +86,9 @@ fn test_aarch64_bit_encodings() {
     assert_eq!(enc::frintm(16, 17), 0x1E65_4230); // frintm d16, d17
     assert_eq!(enc::frinta(16, 17), 0x1E66_4230); // frinta d16, d17
     assert_eq!(enc::and_reg(0, 0, 1), 0x8A01_0000); // and x0, x0, x1
+    assert_eq!(enc::bic_reg(0, 1, 2), 0x8A22_0020); // bic x0, x1, x2
+    assert_eq!(enc::add_reg_lsl(0, 1, 2, 4), 0x8B02_1020); // add x0, x1, x2, lsl #4
+    assert_eq!(enc::sub_reg_lsl(0, 1, 2, 3), 0xCB02_0C20); // sub x0, x1, x2, lsl #3
     assert_eq!(enc::orr_reg(0, 0, 1), 0xAA01_0000); // orr x0, x0, x1
     assert_eq!(enc::eor_reg(0, 0, 1), 0xCA01_0000); // eor x0, x0, x1
     assert_eq!(enc::mvn_reg(9, 9), 0xAA29_03E9); // mvn x9, x9
@@ -267,6 +270,10 @@ fn test_measure_emit_exact_parity_all_37_opcodes() {
         encode_insn(OP_BSWAP, 16, 17, 1, 0),
         encode_insn(OP_POPCNT, 10, 1, 0, 0),
         encode_insn(OP_POPCNT, 16, 17, 1, 0),
+        encode_insn(OP_BIT_BIC, 10, 1, 2, 0),
+        encode_insn(OP_BIT_BIC, 16, 17, 18, 0),
+        encode_insn(OP_ADD_SHL, 10, 1, 2, 4),
+        encode_insn(OP_ADD_SHL, 16, 17, 18, 0x80 | 6),
         encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
         encode_insn(OP_RET_VOID, 0, 0, 0, 0),
         encode_insn(OP_RET, 0, 0, 0, 0),

@@ -729,3 +729,40 @@ fn test_jit_m29_fmov_imm8_and_load64_fusion() {
         }
     }
 }
+
+#[test]
+fn test_jit_m31_bic_and_add_shl() {
+    // Hardware registers (LEAF_FAST) + spilled registers (max_regs=28) exercising OP_BIT_BIC and OP_ADD_SHL (ADD & SUB).
+    let hw_fn = vec![
+        encode_insn(OP_BIT_BIC, 3, 0, 1, 0),        // r3 = r0 & !r1
+        encode_insn(OP_ADD_SHL, 4, 3, 2, 4),        // r4 = r3 + (r2 << 4)
+        encode_insn(OP_ADD_SHL, 5, 4, 1, 0x80 | 6), // r5 = r4 - (r1 << 6)
+        encode_insn(OP_ADD_SHL, 6, 5, 0, 63),       // r6 = r5 + (r0 << 63)
+        encode_insn(OP_ADD_SHL, 7, 6, 2, 0x80 | 1), // r7 = r6 - (r2 << 1)
+        encode_insn(OP_BIT_BIC, 0, 7, 2, 0),        // r0 = r7 & !r2
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    let spill_fn = vec![
+        encode_insn(OP_MOV, 24, 0, 0, 0),
+        encode_insn(OP_MOV, 25, 1, 0, 0),
+        encode_insn(OP_MOV, 26, 2, 0, 0),
+        encode_insn(OP_BIT_BIC, 27, 24, 25, 0),
+        encode_insn(OP_ADD_SHL, 24, 27, 26, 3),
+        encode_insn(OP_ADD_SHL, 25, 24, 25, 0x80 | 5),
+        encode_insn(OP_RET, 25, 0, 0, 0),
+    ];
+    let prog = make_program(vec![("hw_ops", 3, 8, hw_fn), ("spill_ops", 3, 28, spill_fn)]);
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).unwrap();
+        assert_eq!(cpu_bin.words, gpu_bin.words, "GPU and CPU ARM64 emission must match for M31 BIC & ADD_SHL");
+    }
+    let jit = cpu_bin.into_jit().unwrap();
+    for &(a, b, c) in &[(0xF0F0_1234i64, 0x0FF0_00AA, 17), (-1, 0x5555_5555, -9), (0, 0, 0), (1, -1, 12345)] {
+        for name in &["hw_ops", "spill_ops"] {
+            let exp = vm::execute(&prog, name, &[a, b, c]).unwrap();
+            let got = jit.call(name, &[a, b, c]).unwrap();
+            assert_eq!(got, exp, "{name}({a}, {b}, {c})");
+        }
+    }
+}

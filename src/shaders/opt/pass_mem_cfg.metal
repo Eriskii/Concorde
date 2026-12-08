@@ -719,6 +719,29 @@ static void opt_pass_dce(
         uint op = opt_op(w);
         if (op == OP_NOP) continue;
 
+        if (op == OP_LOAD_IMM && pc + 1u < n && !opt_is_bit(st.leader_bits, pc + 1u)) {
+            ulong hw = scratch_code[base + pc + 1u];
+            uint r = opt_a(w);
+            if (opt_op(hw) == OP_LOAD_HI32 && opt_a(hw) == r) {
+                uint next_pc = pc + 2u;
+                while (next_pc < n && opt_op(scratch_code[base + next_pc]) == OP_NOP && !opt_is_bit(st.leader_bits, next_pc)) {
+                    next_pc++;
+                }
+                if (next_pc < n && !opt_is_bit(st.leader_bits, next_pc)) {
+                    ulong nw = scratch_code[base + next_pc];
+                    if (opt_op(nw) == OP_MOV && opt_b(nw) == r && opt_a(nw) != r &&
+                        opt_is_dead_from(scratch_code, base, n, st.leader_bits, next_pc + 1u, r)) {
+                        uint na = opt_a(nw);
+                        scratch_code[base + pc] = (w & ~0xFF00UL) | (ulong(na & 0xFFu) << 8);
+                        scratch_code[base + pc + 1u] = (hw & ~0xFF00UL) | (ulong(na & 0xFFu) << 8);
+                        scratch_code[base + next_pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        pc++;
+                        continue;
+                    }
+                }
+            }
+        }
+
         uint def_r = opt_insn_def(w);
         if (def_r != 0xFFFFFFFFu) {
             uint next_pc = pc + 1u;

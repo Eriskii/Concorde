@@ -119,6 +119,16 @@ pub const fn sub_reg(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline]
+pub const fn add_reg_lsl(rd: u32, rn: u32, rm: u32, sh: u32) -> u32 {
+    0x8B00_0000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+pub const fn sub_reg_lsl(rd: u32, rn: u32, rm: u32, sh: u32) -> u32 {
+    0xCB00_0000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
 pub const fn add_ext_sp(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8B20_6000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }

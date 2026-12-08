@@ -241,6 +241,9 @@ pub const OP_CMP_SELECT: u8 = 86; // r[a] = if cmp(lhs, rhs, flags) { r[b] } els
 pub const OP_UDIV_IMM: u8 = 87; // r[a] = (r[b] as u64 / imm32 as u32 as u64) as i64 (0 <= r[b] < 2^63, 3 <= d < 2^31)
 pub const OP_UMOD_IMM: u8 = 88; // r[a] = (r[b] as u64 % imm32 as u32 as u64) as i64 (0 <= r[b] < 2^63, 3 <= d < 2^31)
 pub const OP_TBZ: u8 = 89; // bit = b & 63; if ((((r[a] as u64) >> bit) & 1) != 0) == (c != 0) { pc += imm32 }
+// Bit-clear & shifted-register add/sub fusion (Milestone 31 -> ARM64 BIC / ADD|SUB LSL #k)
+pub const OP_BIT_BIC: u8 = 90; // r[a] = r[b] & !r[c]
+pub const OP_ADD_SHL: u8 = 91; // sh = imm & 63; r[a] = if (imm & 0x100) != 0 { r[b] - (r[c] << sh) } else { r[b] + (r[c] << sh) }
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -477,6 +480,8 @@ pub fn op_name(op: u8) -> &'static str {
         OP_UDIV_IMM => "UDIV_IMM",
         OP_UMOD_IMM => "UMOD_IMM",
         OP_TBZ => "TBZ",
+        OP_BIT_BIC => "BIT_BIC",
+        OP_ADD_SHL => "ADD_SHL",
         _ => "UNKNOWN_OP",
     }
 }

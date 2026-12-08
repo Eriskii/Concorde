@@ -700,6 +700,35 @@ pub(super) fn pass_dce(scratch_code: &mut [u64], base: usize, n: usize, st: &mut
             continue;
         }
 
+        if op == OP_LOAD_IMM && pc + 1 < n && !is_bit(&st.leader_bits, pc + 1) {
+            let hw = scratch_code[base + pc + 1];
+            let (hop, ha, _, _, _) = decode_insn(hw);
+            let r = ((w >> 8) & 0xFF) as u8;
+            if hop == OP_LOAD_HI32 && ha == r {
+                let mut next_pc = pc + 2;
+                while next_pc < n
+                    && (scratch_code[base + next_pc] & 0xFF) as u8 == OP_NOP
+                    && !is_bit(&st.leader_bits, next_pc)
+                {
+                    next_pc += 1;
+                }
+                if next_pc < n && !is_bit(&st.leader_bits, next_pc) {
+                    let (nop, na, nb, _, _) = decode_insn(scratch_code[base + next_pc]);
+                    if nop == OP_MOV
+                        && nb == r
+                        && na != r
+                        && is_dead_from(scratch_code, base, n, &st.leader_bits, next_pc + 1, r)
+                    {
+                        scratch_code[base + pc] = (w & !0xFF00) | ((na as u64) << 8);
+                        scratch_code[base + pc + 1] = (hw & !0xFF00) | ((na as u64) << 8);
+                        scratch_code[base + next_pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                        pc += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
         if let Some(def_r) = insn_def(w) {
             let mut next_pc = pc + 1;
             while next_pc < n

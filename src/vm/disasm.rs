@@ -30,6 +30,11 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_UDIV_IMM | OP_UMOD_IMM => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, #{}\n", pc, name, a, b, imm as u32));
                 }
+                OP_ADD_SHL => {
+                    let sign = if ((imm as u32) & 0x100) != 0 { "-" } else { "+" };
+                    let sh = (imm as u32) & 63;
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{} {} (r{} << #{})\n", pc, name, a, b, sign, c, sh));
+                }
                 OP_ROR_IMM => {
                     let wbits = if c != 0 { 32 } else { 64 };
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, #{} ({}b)\n", pc, name, a, b, imm, wbits));

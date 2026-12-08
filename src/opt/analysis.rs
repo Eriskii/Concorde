@@ -148,7 +148,7 @@ pub(super) fn insn_def(word: u64) -> Option<u8> {
         | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE | OP_I64_TO_F64 | OP_U64_TO_F64 | OP_F64_TO_I64
         | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ
         | OP_BSWAP | OP_POPCNT | OP_LOAD_IDX8 | OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT | OP_CMP_SELECT
-        | OP_UDIV_IMM | OP_UMOD_IMM => Some(a),
+        | OP_UDIV_IMM | OP_UMOD_IMM | OP_BIT_BIC | OP_ADD_SHL => Some(a),
         _ => None,
     }
 }
@@ -222,6 +222,8 @@ pub(super) fn is_pure_def(op: u8) -> bool {
             | OP_CMP_SELECT
             | OP_UDIV_IMM
             | OP_UMOD_IMM
+            | OP_BIT_BIC
+            | OP_ADD_SHL
     )
 }
 

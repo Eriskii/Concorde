@@ -1,5 +1,15 @@
 // Pass 2a + 2b (Part 1): Copy propagation, constant folding, strength reduction, bit intrinsics, MADD/ROR/TBZ fusion.
 
+inline uint opt_mul_add_shl_k(long v) {
+    if (v == 3L)  return 1u;
+    if (v == 5L)  return 2u;
+    if (v == 9L)  return 3u;
+    if (v == 17L) return 4u;
+    if (v == 33L) return 5u;
+    if (v == 65L) return 6u;
+    return 0u;
+}
+
 __attribute__((noinline))
 static bool opt_step_alu(
     device ulong*        scratch_code,
@@ -74,6 +84,7 @@ static bool opt_step_alu(
         }
     } else if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_EQ && op <= OP_GE) ||
                op == OP_LOAD_IDX64 || op == OP_LOAD_IDX8 ||
+               op == OP_BIT_BIC || op == OP_ADD_SHL ||
                (op >= OP_UDIV && op <= OP_FDIV) || (op >= OP_FEQ && op <= OP_FGE)) {
         uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
         uint nc = opt_resolve_copy(st.copy_bits, st.copy_src, c);
@@ -343,6 +354,28 @@ static bool opt_step_alu(
             }
         } else if (op == OP_SHL_IMM) {
             uint s = uimm & 63u;
+            if (s > 0u) {
+                uint np = pc + 1u;
+                while (np < n && opt_op(scratch_code[base + np]) == OP_NOP && !opt_is_bit(st.leader_bits, np)) np++;
+                if (np < n && !opt_is_bit(st.leader_bits, np)) {
+                    ulong nw = scratch_code[base + np];
+                    uint nop = opt_op(nw), na = opt_a(nw), nb = opt_b(nw), nc = opt_c(nw);
+                    uint other = 0xFFFFFFFFu;
+                    uint fimm = s;
+                    if (nop == OP_ADD && ((nb == a && nc != a) || (nc == a && nb != a))) {
+                        other = (nb == a) ? nc : nb;
+                    } else if (nop == OP_SUB && nc == a && nb != a) {
+                        other = nb;
+                        fimm = s | 0x100u;
+                    }
+                    if (other != 0xFFFFFFFFu &&
+                        (na == a || opt_is_dead_from(scratch_code, base, n, st.leader_bits, np + 1u, a))) {
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        scratch_code[base + np] = encode_insn(OP_ADD_SHL, na, other, b, int(fimm));
+                        return true;
+                    }
+                }
+            }
             if (a < OPT_TRACK_REGS && s > 0u && b < OPT_TRACK_REGS && a != b) {
                 st.shift_kind[a] = 3;
                 st.shift_src[a] = uchar(b);
@@ -507,6 +540,19 @@ static bool opt_step_alu(
                     st.zero_hi[a] = opt_val_bit_width(rv);
                 }
             }
+        } else if (op == OP_BIT_NOT) {
+            uint np = pc + 1u;
+            while (np < n && opt_op(scratch_code[base + np]) == OP_NOP && !opt_is_bit(st.leader_bits, np)) np++;
+            if (np < n && !opt_is_bit(st.leader_bits, np)) {
+                ulong nw = scratch_code[base + np];
+                uint nop = opt_op(nw), na = opt_a(nw), nb = opt_b(nw), nc = opt_c(nw);
+                if (nop == OP_BIT_AND && ((nb == a && nc != a) || (nc == a && nb != a)) &&
+                    (na == a || opt_is_dead_from(scratch_code, base, n, st.leader_bits, np + 1u, a))) {
+                    uint other = (nb == a) ? nc : nb;
+                    scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                    scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, 0);
+                }
+            }
         } else if ((op == OP_NOT || op == OP_BOOL_NORM) && a < OPT_TRACK_REGS) {
             st.zero_hi[a] = 1;
         }
@@ -542,7 +588,7 @@ static bool opt_step_alu(
         return true;
     }
 
-    if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR)) {
+    if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR) || op == OP_BIT_BIC || op == OP_ADD_SHL) {
         bool bc = (b < OPT_TRACK_REGS) && opt_is_bit(st.const_bits, b);
         bool cc = (c < OPT_TRACK_REGS) && opt_is_bit(st.const_bits, c);
         long bv = bc ? st.const_val[b] : 0L;
@@ -627,6 +673,12 @@ static bool opt_step_alu(
             } else if (op == OP_BIT_AND) rv = bv & cv;
             else if (op == OP_BIT_OR)  rv = bv | cv;
             else if (op == OP_BIT_XOR) rv = bv ^ cv;
+            else if (op == OP_BIT_BIC) rv = bv & ~cv;
+            else if (op == OP_ADD_SHL) {
+                uint sh = as_type<uint>(imm) & 63u;
+                ulong shifted = cu << sh;
+                rv = ((as_type<uint>(imm) & 0x100u) != 0u) ? as_type<long>(bu - shifted) : as_type<long>(bu + shifted);
+            }
             else if (op == OP_SHL)     rv = as_type<long>(bu << (uint(cu) & 63u));
             else if (op == OP_LSHR)    rv = as_type<long>(bu >> (uint(cu) & 63u));
             else                       rv = bv >> (uint(cu) & 63u);
@@ -690,6 +742,10 @@ static bool opt_step_alu(
             } else if (bc && opt_pow2_shift(as_type<ulong>(bv)) != 0u) {
                 uint k = opt_pow2_shift(as_type<ulong>(bv));
                 scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0u, int(k));
+            } else if (cc && opt_mul_add_shl_k(cv) != 0u) {
+                scratch_code[base + pc] = encode_insn(OP_ADD_SHL, a, b, b, int(opt_mul_add_shl_k(cv)));
+            } else if (bc && opt_mul_add_shl_k(bv) != 0u) {
+                scratch_code[base + pc] = encode_insn(OP_ADD_SHL, a, c, c, int(opt_mul_add_shl_k(bv)));
             } else {
                 st.last_mul_pc = pc;
                 st.last_mul_dst = a;
@@ -834,6 +890,23 @@ static bool opt_step_alu(
                         }
                     }
                 }
+            }
+        } else if (op == OP_BIT_BIC) {
+            if (b == c || (bc && bv == 0L) || (cc && cv == -1L)) {
+                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, 0);
+                if (a < OPT_TRACK_REGS) { opt_set_bit(st.const_bits, a); st.const_val[a] = 0L; st.zero_hi[a] = 1; }
+            } else if (cc && cv == 0L) {
+                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
+                if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
+            } else if (a < OPT_TRACK_REGS && b_zh != 0) {
+                st.zero_hi[a] = b_zh;
+            }
+        } else if (op == OP_ADD_SHL) {
+            if (cc && cv == 0L) {
+                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
+                if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
+            } else if (bc && bv == 0L && (as_type<uint>(imm) & 0x100u) == 0u) {
+                scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0u, int(as_type<uint>(imm) & 63u));
             }
         }
         return true;

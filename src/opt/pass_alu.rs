@@ -167,6 +167,8 @@ fn step_alu_inner(
                 || (op >= OP_EQ && op <= OP_GE)
                 || op == OP_LOAD_IDX64
                 || op == OP_LOAD_IDX8
+                || op == OP_BIT_BIC
+                || op == OP_ADD_SHL
                 || (op >= OP_UDIV && op <= OP_FDIV)
                 || (op >= OP_FEQ && op <= OP_FGE) =>
             {
@@ -519,6 +521,30 @@ fn step_alu_inner(
                 }
                 OP_SHL_IMM => {
                     let s = uimm & 63;
+                    if s > 0 {
+                        let mut np = pc + 1;
+                        while np < n && (scratch_code[base + np] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, np)
+                        {
+                            np += 1;
+                        }
+                        if np < n && !is_bit(&st.leader_bits, np) {
+                            let (nop, na, nb, nc, _) = decode_insn(scratch_code[base + np]);
+                            let fused = if nop == OP_ADD && ((nb == a && nc != a) || (nc == a && nb != a)) {
+                                Some((if nb == a { nc } else { nb }, s as i32))
+                            } else if nop == OP_SUB && nc == a && nb != a {
+                                Some((nb, (s | 0x100) as i32))
+                            } else {
+                                None
+                            };
+                            if let Some((other, fimm)) = fused
+                                && (na == a || is_dead_from(scratch_code, base, n, &st.leader_bits, np + 1, a))
+                            {
+                                scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                                scratch_code[base + np] = encode_insn(OP_ADD_SHL, na, other, b, fimm);
+                                return true;
+                            }
+                        }
+                    }
                     if au < OPT_TRACK_REGS && s > 0 && bu < OPT_TRACK_REGS && a != b {
                         st.shift_kind[au] = 3;
                         st.shift_src[au] = b;
@@ -672,6 +698,22 @@ fn step_alu_inner(
                         st.zero_hi[a as usize] = val_bit_width(rv);
                     }
                 }
+            } else if op == OP_BIT_NOT {
+                let mut np = pc + 1;
+                while np < n && (scratch_code[base + np] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, np) {
+                    np += 1;
+                }
+                if np < n && !is_bit(&st.leader_bits, np) {
+                    let (nop, na, nb, nc, _) = decode_insn(scratch_code[base + np]);
+                    if nop == OP_BIT_AND
+                        && ((nb == a && nc != a) || (nc == a && nb != a))
+                        && (na == a || is_dead_from(scratch_code, base, n, &st.leader_bits, np + 1, a))
+                    {
+                        let other = if nb == a { nc } else { nb };
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                        scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, 0);
+                    }
+                }
             } else if matches!(op, OP_NOT | OP_BOOL_NORM) && (a as usize) < OPT_TRACK_REGS {
                 st.zero_hi[a as usize] = 1;
             }
@@ -721,9 +763,9 @@ fn step_alu_inner(
             return true;
         }
 
-        if (op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR) {
+        if (op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR) || op == OP_BIT_BIC || op == OP_ADD_SHL {
             if let Some(next_pc) =
-                super::pass_alu_bin::step_alu_binop(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st)
+                super::pass_alu_bin::step_alu_binop(scratch_code, base, n, pc, op, a, b, c, imm, mod_stamp, st)
             {
                 pc = next_pc;
             }

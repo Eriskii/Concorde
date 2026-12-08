@@ -616,68 +616,15 @@ static bool opt_pass_post_cfg(
             if (ok) {
                 scratch_code[base + pc] = encode_insn(OP_CALL, b, b, 1u, imm);
                 for (uint q = pc + 1u; q <= last_use_a; q++) {
-                    ulong qw = scratch_code[base + q];
-                    uint qop = opt_op(qw);
-                    uint qa = opt_a(qw);
-                    uint qb = opt_b(qw);
-                    uint qc = opt_c(qw);
-                    int qimm = opt_imm(qw);
-                    switch (qop) {
-                        case OP_LOAD_HI32: case OP_JZ: case OP_JNZ: case OP_TBZ: case OP_RET:
-                            if (qa == a) qa = b;
-                            break;
-                        case OP_MOV: case OP_NEG: case OP_NOT: case OP_BIT_NOT: case OP_BOOL_NORM:
-                        case OP_LOAD64: case OP_LOAD8: case OP_ADD_IMM:
-                        case OP_FNEG: case OP_FSQRT: case OP_FABS: case OP_FFLOOR: case OP_FCEIL: case OP_FROUND: case OP_FTRUNC:
-                        case OP_I64_TO_F64: case OP_U64_TO_F64: case OP_F64_TO_I64: case OP_F64_TO_U64:
-                        case OP_SHL_IMM: case OP_SHR_IMM: case OP_LSHR_IMM: case OP_AND_MASK: case OP_ROR_IMM:
-                        case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT: case OP_UDIV_IMM: case OP_UMOD_IMM:
-                            if (qb == a) qb = b;
-                            break;
-                        case OP_STORE64: case OP_STORE8:
-                            if (qa == a) qa = b;
-                            if (qb == a) qb = b;
-                            break;
-                        case OP_BOUNDS_CHK:
-                            if (qa == a) qa = b;
-                            if (qc == 0u && qb == a) qb = b;
-                            break;
-                        case OP_STORE_IDX64:
-                            if (qa == a) qa = b;
-                            if (qb == a) qb = b;
-                            if (qc == a) qc = b;
-                            break;
-                        case OP_STORE_IDX8:
-                            if (qa == a) qa = b;
-                            if (qb == a) qb = b;
-                            if (qimm == 0 && qc == a) qc = b;
-                            break;
-                        case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT:
-                            if (qb == a) qb = b;
-                            if (qc == a) qc = b;
-                            if ((as_type<uint>(qimm) & 0xFFu) == a) qimm = int(b);
-                            break;
-                        case OP_CMP_SELECT: {
-                            uint u = as_type<uint>(qimm);
-                            uint ql = u & 0xFFu;
-                            uint qr = (u >> 8) & 0xFFu;
-                            uint qfl = (u >> 16) & 0xFFu;
-                            if (qb == a) qb = b;
-                            if (qc == a) qc = b;
-                            if (ql == a) ql = b;
-                            if ((qfl & CMP_FLAG_IMM8) == 0u && qr == a) qr = b;
-                            qimm = int(ql | (qr << 8) | (qfl << 16));
-                            break;
-                        }
-                        default:
-                            if (qb == a) qb = b;
-                            if (qc == a) qc = b;
-                            break;
-                    }
-                    scratch_code[base + q] = encode_insn(qop, qa, qb, qc, qimm);
+                    scratch_code[base + q] = opt_replace_reg_reads(scratch_code[base + q], a, b);
                 }
             }
         }
+    }
+
+    // 3d2. Inner-loop multi-word `OP_LOAD_IMM` / `OP_LOAD_HI32` LICM (1:1 mirror of `hoist_loop_consts`).
+    if (live >= 5u && live <= OPT_MAX_FN_INSNS) {
+        opt_hoist_loop_consts(scratch_code, base, live, fn.param_count, max_reg_plus1);
     }
 
     // 3e. Zero-growth loop-backedge inversion (1:1 mirror of opt.rs):

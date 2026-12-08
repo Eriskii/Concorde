@@ -6,6 +6,19 @@ use super::inline_pass::{fits_i32, is_bit, low_mask_bits, pow2_shift, set_bit, v
 use super::state::try_fuse_tbz;
 use crate::bytecode::*;
 
+#[inline]
+fn mul_add_shl_k(v: i64) -> u32 {
+    match v {
+        3 => 1,
+        5 => 2,
+        9 => 3,
+        17 => 4,
+        33 => 5,
+        65 => 6,
+        _ => 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_alu_binop(
     scratch_code: &mut [u64],
@@ -16,6 +29,7 @@ pub(super) fn step_alu_binop(
     a: u8,
     b: u8,
     c: u8,
+    imm: i32,
     mod_stamp: u16,
     st: &mut OptIterState,
 ) -> Option<usize> {
@@ -145,6 +159,16 @@ pub(super) fn step_alu_binop(
             OP_BIT_AND => bv & cv,
             OP_BIT_OR => bv | cv,
             OP_BIT_XOR => bv ^ cv,
+            OP_BIT_BIC => bv & !cv,
+            OP_ADD_SHL => {
+                let sh = (imm as u32) & 63;
+                let shifted = cu64 << sh;
+                if ((imm as u32) & 0x100) != 0 {
+                    bu64.wrapping_sub(shifted) as i64
+                } else {
+                    bu64.wrapping_add(shifted) as i64
+                }
+            }
             OP_SHL => (bu64 << ((cu64 as u32) & 63)) as i64,
             OP_LSHR => (bu64 >> ((cu64 as u32) & 63)) as i64,
             _ => bv >> ((cu64 as u32) & 63),
@@ -224,6 +248,10 @@ pub(super) fn step_alu_binop(
             } else if bc && pow2_shift(bv as u64) != 0 {
                 let k = pow2_shift(bv as u64);
                 scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0, k as i32);
+            } else if cc && mul_add_shl_k(cv) != 0 {
+                scratch_code[base + pc] = encode_insn(OP_ADD_SHL, a, b, b, mul_add_shl_k(cv) as i32);
+            } else if bc && mul_add_shl_k(bv) != 0 {
+                scratch_code[base + pc] = encode_insn(OP_ADD_SHL, a, c, c, mul_add_shl_k(bv) as i32);
             } else {
                 st.last_mul_pc = pc as u32;
                 st.last_mul_dst = a;
@@ -442,6 +470,35 @@ pub(super) fn step_alu_binop(
                         }
                     }
                 }
+            }
+        }
+        OP_BIT_BIC => {
+            if b == c || (bc && bv == 0) || (cc && cv == -1) {
+                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0, 0, 0);
+                if au < OPT_TRACK_REGS {
+                    set_bit(&mut st.const_bits, au);
+                    st.const_val[au] = 0;
+                    st.zero_hi[au] = 1;
+                }
+            } else if cc && cv == 0 {
+                scratch_code[base + pc] =
+                    if a == b { encode_insn(OP_NOP, 0, 0, 0, 0) } else { encode_insn(OP_MOV, a, b, 0, 0) };
+                if au < OPT_TRACK_REGS {
+                    st.zero_hi[au] = b_zh;
+                }
+            } else if au < OPT_TRACK_REGS && b_zh != 0 {
+                st.zero_hi[au] = b_zh;
+            }
+        }
+        OP_ADD_SHL => {
+            if cc && cv == 0 {
+                scratch_code[base + pc] =
+                    if a == b { encode_insn(OP_NOP, 0, 0, 0, 0) } else { encode_insn(OP_MOV, a, b, 0, 0) };
+                if au < OPT_TRACK_REGS {
+                    st.zero_hi[au] = b_zh;
+                }
+            } else if bc && bv == 0 && ((imm as u32) & 0x100) == 0 {
+                scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0, ((imm as u32) & 63) as i32);
             }
         }
         _ => {}

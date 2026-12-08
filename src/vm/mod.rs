@@ -314,6 +314,20 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 regs[fp + a] = ((regs[fp + b] as u64) % d) as i64;
                 pc += 1;
             }
+            OP_BIT_BIC => {
+                regs[fp + a] = regs[fp + b] & !regs[fp + c];
+                pc += 1;
+            }
+            OP_ADD_SHL => {
+                let sh = (imm as u32) & 63;
+                let shifted = ((regs[fp + c] as u64) << sh) as i64;
+                regs[fp + a] = if ((imm as u32) & 0x100) != 0 {
+                    regs[fp + b].wrapping_sub(shifted)
+                } else {
+                    regs[fp + b].wrapping_add(shifted)
+                };
+                pc += 1;
+            }
             OP_LSHR => {
                 regs[fp + a] = ((regs[fp + b] as u64).wrapping_shr(regs[fp + c] as u32)) as i64;
                 pc += 1;

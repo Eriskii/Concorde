@@ -28,6 +28,8 @@ pub const SHADER_ARM64: &str = concat!(
     "\n",
     include_str!("../shaders/arm64/measure.metal"),
     "\n",
+    include_str!("../shaders/arm64/emit_mem.metal"),
+    "\n",
     include_str!("../shaders/arm64/emit.metal"),
 );
 
@@ -85,6 +87,7 @@ const _: () = {
 mod cpu_emit;
 mod cpu_emit_mem;
 mod cpu_frame;
+mod cpu_measure;
 pub mod enc;
 mod jit;
 #[cfg(test)]
@@ -272,7 +275,7 @@ impl Arm64Backend {
         // Pass A: measure exact AArch64 word count per MIR instruction.
         let mut counts = vec![0u32; total_insns];
         for gid in 0..total_insns {
-            counts[gid] = cpu_frame::measure_insn(&prog.code, &fn_metas, gid);
+            counts[gid] = cpu_measure::measure_insn(&prog.code, &fn_metas, gid);
         }
 
         // Pass B: exclusive prefix sum.

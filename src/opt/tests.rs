@@ -475,8 +475,8 @@ fn test_opt_m13_multi_return_inline_hoist_alloca_ifconv_and_sym_cse() {
         vm::disassemble(&opt)
     );
     assert!(
-        s2.iter().any(|&w| (w & 0xFF) as u8 == OP_BOOL_NORM),
-        "expected branchless if-conversion (OP_BOOL_NORM):\n{}",
+        s2.iter().any(|&w| (w & 0xFF) as u8 == OP_CINC),
+        "expected branchless if-conversion (OP_CINC):\n{}",
         vm::disassemble(&opt)
     );
 

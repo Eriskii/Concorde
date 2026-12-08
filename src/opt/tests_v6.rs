@@ -690,3 +690,135 @@ fn test_opt_m33_alu32_ldp_stp_and_ret_coalesce() {
         assert_eq!(jit.call("rec_callee", &[n]).unwrap(), e, "rec_callee({n}) jit");
     }
 }
+
+#[test]
+fn test_opt_m35_xor_shift_cinc_call_args_and_loop_cmp_imm() {
+    // 1. Opt v10-A: SHA-256 s0 = rotr32(x,7) ^ rotr32(x,18) ^ (x >> 3) + 64-bit XOR_SHIFT + safety neg!
+    let xor_shift_ok = vec![
+        encode_insn(OP_AND_MASK, 1, 0, 0, 32),
+        encode_insn(OP_ROR_IMM, 2, 1, 1, 7),
+        encode_insn(OP_ROR_IMM, 3, 1, 1, 18),
+        encode_insn(OP_BIT_XOR, 2, 2, 3, 0), // -> OP_XOR_SHIFT(32b, ROR #18)
+        encode_insn(OP_LSHR_IMM, 3, 1, 0, 3),
+        encode_insn(OP_BIT_XOR, 2, 2, 3, 0), // -> OP_XOR_SHIFT(64b, LSR #3)
+        encode_insn(OP_SHL_IMM, 4, 0, 0, 5),
+        encode_insn(OP_BIT_XOR, 5, 2, 4, 0), // -> OP_XOR_SHIFT(64b, LSL #5)
+        encode_insn(OP_RET, 5, 0, 0, 0),
+    ];
+    let xor_shift_hi64_neg = vec![
+        // r0 has unknown upper 32 bits -> 32b ROR + 64b XOR MUST NOT become 32b XOR_SHIFT!
+        encode_insn(OP_ROR_IMM, 2, 1, 1, 11),
+        encode_insn(OP_BIT_XOR, 3, 0, 2, 0),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    // 2. Opt v10-B: OP_NOT + OP_ADD & OP_BOOL_NORM + OP_ADD -> OP_CINC!
+    let cinc_ok = vec![
+        encode_insn(OP_NOT, 3, 1, 0, 0),
+        encode_insn(OP_ADD, 0, 0, 3, 0), // -> OP_CINC(imm=1)
+        encode_insn(OP_BOOL_NORM, 4, 2, 0, 0),
+        encode_insn(OP_ADD, 0, 0, 4, 0), // -> OP_CINC(imm=0)
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    // 3. Opt v10-C: Contiguous 3-arg call copy-run coalescing (+ safety test when arg reg is live after call!).
+    let helper3 = vec![
+        encode_insn(OP_ADD, 3, 0, 1, 0),
+        encode_insn(OP_MUL, 3, 3, 2, 0),
+        encode_insn(OP_ADD, 3, 3, 0, 0),
+        encode_insn(OP_ADD, 3, 3, 1, 0),
+        encode_insn(OP_ADD, 3, 3, 2, 0),
+        encode_insn(OP_ADD_IMM, 3, 3, 0, 7),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    let call_coalesce_ok = vec![
+        encode_insn(OP_MOV, 4, 0, 0, 0),
+        encode_insn(OP_MOV, 5, 1, 0, 0),
+        encode_insn(OP_MOV, 6, 2, 0, 0),
+        encode_insn(OP_CALL, 3, 4, 3, 0), // helper3 at pc 0 -> coalesces to base=r0!
+        encode_insn(OP_CALL, 4, 0, 3, 0), // second call prevents inlining
+        encode_insn(OP_ADD, 3, 3, 4, 0),
+        encode_insn(OP_RET, 3, 0, 0, 0),
+    ];
+    // 4. Opt v10-D: Preheader LOAD_IMM 256 & 64 fold into loop header & inverted backedge CMP_JZ!
+    let loop_cmp_imm = vec![
+        encode_insn(OP_LOAD_IMM, 1, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 2, 0, 0, 0),
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 256),
+        encode_insn(OP_CMP_JZ, 2, 3, CMP_COND_LT, 4), // -> 7
+        encode_insn(OP_ADD, 1, 1, 2, 0),
+        encode_insn(OP_ADD_IMM, 2, 2, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -3), // -> 3
+        encode_insn(OP_LOAD_IMM, 3, 0, 0, 64),
+        encode_insn(OP_CMP_JZ, 0, 3, CMP_COND_LT, 4), // -> 12
+        encode_insn(OP_ADD, 1, 1, 0, 0),
+        encode_insn(OP_ADD_IMM, 0, 0, 0, 1),
+        encode_insn(OP_JMP, 0, 0, 0, -3), // -> 8
+        encode_insn(OP_RET, 1, 0, 0, 0),
+    ];
+    // Make helper3 > 32 insns? Better: give helper3 a self-call guard (r0 < 0 -> recurse) so it's not a leaf!
+    let mut nonleaf_helper = vec![
+        encode_insn(OP_CMP_JZ, 0, 0, CMP_COND_LT | CMP_FLAG_IMM8, 3),
+        encode_insn(OP_ADD_IMM, 0, 0, 0, 1),
+        encode_insn(OP_CALL, 3, 0, 3, 0),
+    ];
+    nonleaf_helper.extend(helper3);
+    let prog = make_prog(vec![
+        ("helper3", 3, 4, nonleaf_helper),
+        ("xor_shift_ok", 1, 6, xor_shift_ok),
+        ("xor_shift_hi64_neg", 2, 4, xor_shift_hi64_neg),
+        ("cinc_ok", 3, 5, cinc_ok),
+        ("call_coalesce_ok", 3, 7, call_coalesce_ok),
+        ("loop_cmp_imm", 1, 4, loop_cmp_imm),
+    ]);
+    let opt = optimize_cpu_reference(&prog);
+    if let Some(gpu_opt) = optimize_gpu_if_avail(&prog) {
+        assert_eq!(opt.code, gpu_opt.code, "GPU vs CPU parity failed on M35 opt tests");
+    }
+    assert_eq!(
+        count_op(fn_code(&opt, "xor_shift_ok"), OP_XOR_SHIFT),
+        3,
+        "expected 3 OP_XOR_SHIFT:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(
+        count_op(fn_code(&opt, "xor_shift_hi64_neg"), OP_XOR_SHIFT),
+        0,
+        "unknown upper-32b XOR must NOT fuse with 32b ROR:\n{}",
+        vm::disassemble(&opt)
+    );
+    assert_eq!(count_op(fn_code(&opt, "cinc_ok"), OP_CINC), 2, "expected 2 OP_CINC:\n{}", vm::disassemble(&opt));
+    assert_eq!(
+        count_op(fn_code(&opt, "call_coalesce_ok"), OP_MOV),
+        0,
+        "expected 0 MOVs after 3-arg call run coalescing:\n{}",
+        vm::disassemble(&opt)
+    );
+    let lci = fn_code(&opt, "loop_cmp_imm");
+    let imm_cmps =
+        lci.iter().filter(|&&w| (w & 0xFF) as u8 == OP_CMP_JZ && (((w >> 24) as u8) & CMP_FLAG_IMM8) != 0).count();
+    assert_eq!(imm_cmps, 4, "expected all 4 header/backedge CMP_JZ folded to IMM8:\n{}", vm::disassemble(&opt));
+
+    let jit = Arm64Backend::compile_cpu_reference(&opt).unwrap().into_jit().unwrap();
+    for &x in &[0i64, 1, 42, 0x1234_5678_9ABC_DEF0u64 as i64, -7] {
+        let e = vm::execute(&prog, "xor_shift_ok", &[x]).unwrap();
+        assert_eq!(vm::execute(&opt, "xor_shift_ok", &[x]).unwrap(), e);
+        assert_eq!(jit.call("xor_shift_ok", &[x]).unwrap(), e);
+    }
+    for &(a, b) in &[(0xDEAD_BEEF_0000_0001u64 as i64, 0x1234_5678i64), (-1, 99)] {
+        let e = vm::execute(&prog, "xor_shift_hi64_neg", &[a, b]).unwrap();
+        assert_eq!(vm::execute(&opt, "xor_shift_hi64_neg", &[a, b]).unwrap(), e);
+        assert_eq!(jit.call("xor_shift_hi64_neg", &[a, b]).unwrap(), e);
+    }
+    for &(a, b, c) in &[(10i64, 0, 0), (10, 5, 0), (10, 0, -3), (10, 7, 9)] {
+        let e1 = vm::execute(&prog, "cinc_ok", &[a, b, c]).unwrap();
+        assert_eq!(vm::execute(&opt, "cinc_ok", &[a, b, c]).unwrap(), e1);
+        assert_eq!(jit.call("cinc_ok", &[a, b, c]).unwrap(), e1);
+        let e2 = vm::execute(&prog, "call_coalesce_ok", &[a, b, c]).unwrap();
+        assert_eq!(vm::execute(&opt, "call_coalesce_ok", &[a, b, c]).unwrap(), e2);
+        assert_eq!(jit.call("call_coalesce_ok", &[a, b, c]).unwrap(), e2);
+    }
+    for &x in &[0i64, 30, 64, 100] {
+        let e = vm::execute(&prog, "loop_cmp_imm", &[x]).unwrap();
+        assert_eq!(vm::execute(&opt, "loop_cmp_imm", &[x]).unwrap(), e);
+        assert_eq!(jit.call("loop_cmp_imm", &[x]).unwrap(), e);
+    }
+}

@@ -350,6 +350,27 @@ pub(super) fn emit_mem_and_misc_insn(
             pos += 1;
             emit_store_vr(out, &mut pos, f, a, ra);
         }
+        OP_XOR_SHIFT => {
+            let rb = emit_load_vr(out, &mut pos, f, b, 9);
+            let rc = emit_load_vr(out, &mut pos, f, c, 10);
+            let ra = dst_vr(f, a, 9);
+            let u = imm as u32;
+            let st = (u >> 6) & 3;
+            let is32 = ((u >> 8) & 1) != 0;
+            out[pos] = eor_shift_reg(ra, rb, rc, st, u & 63, is32);
+            pos += 1;
+            emit_store_vr(out, &mut pos, f, a, ra);
+        }
+        OP_CINC => {
+            let rb = emit_load_vr(out, &mut pos, f, b, 9);
+            let rc = emit_load_vr(out, &mut pos, f, c, 10);
+            let ra = dst_vr(f, a, 9);
+            out[pos] = cmp_imm(rc, 0);
+            pos += 1;
+            out[pos] = csinc(ra, rb, rb, if imm != 0 { COND_NE } else { COND_EQ });
+            pos += 1;
+            emit_store_vr(out, &mut pos, f, a, ra);
+        }
         OP_TRAP => {
             out[pos] = brk((imm as u32) & 0xFFFF);
             pos += 1;

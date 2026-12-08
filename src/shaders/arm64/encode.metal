@@ -258,6 +258,13 @@ inline uint a64_eor_reg(uint rd, uint rn, uint rm) {
     return 0xCA000000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
+// EOR Xd/Wd, Xn/Wn, Xm/Wm, LSL|LSR|ASR|ROR #sh
+inline uint a64_eor_shift_reg(uint rd, uint rn, uint rm, uint shift_type, uint sh, bool is32) {
+    uint base = is32 ? 0x4A000000u : 0xCA000000u;
+    uint amt = is32 ? (sh & 31u) : (sh & 63u);
+    return base | ((shift_type & 3u) << 22) | ((rm & 31u) << 16) | (amt << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
 // EOR Xd, Xn, #0x8000_0000_0000_0000 (1-cycle IEEE-754 f64 sign-bit negate in GPR)
 inline uint a64_eor_imm_signbit(uint rd, uint rn) {
     return 0xD2410000u | ((rn & 31u) << 5) | (rd & 31u);
@@ -426,6 +433,11 @@ inline uint a64_frintz(uint dd, uint dn) {
 // CSEL Xd, Xn, Xm, cond
 inline uint a64_csel(uint rd, uint rn, uint rm, uint cond) {
     return 0x9A800000u | ((rm & 31u) << 16) | ((cond & 15u) << 12) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// CSINC Xd, Xn, Xm, cond (Xd = cond ? Xn : Xm + 1)
+inline uint a64_csinc(uint rd, uint rn, uint rm, uint cond) {
+    return 0x9A800400u | ((rm & 31u) << 16) | ((cond & 15u) << 12) | ((rn & 31u) << 5) | (rd & 31u);
 }
 
 // FCSEL Dd, Dn, Dm, cond

@@ -171,6 +171,35 @@ pub(super) fn step_alu_binop(
             }
             OP_SHL => (bu64 << ((cu64 as u32) & 63)) as i64,
             OP_LSHR => (bu64 >> ((cu64 as u32) & 63)) as i64,
+            OP_XOR_SHIFT => {
+                let u = imm as u32;
+                let st_c = (u >> 6) & 3;
+                if ((u >> 8) & 1) != 0 {
+                    let sh = u & 31;
+                    let b32 = bu64 as u32;
+                    let c32 = cu64 as u32;
+                    let sc = match st_c {
+                        0 => c32.wrapping_shl(sh),
+                        1 => c32.wrapping_shr(sh),
+                        2 => (c32 as i32).wrapping_shr(sh) as u32,
+                        _ => c32.rotate_right(sh),
+                    };
+                    (b32 ^ sc) as u64 as i64
+                } else {
+                    let sh = u & 63;
+                    let sc = match st_c {
+                        0 => cu64.wrapping_shl(sh),
+                        1 => cu64.wrapping_shr(sh),
+                        2 => (cv >> sh) as u64,
+                        _ => cu64.rotate_right(sh),
+                    };
+                    (bu64 ^ sc) as i64
+                }
+            }
+            OP_CINC => {
+                let inc = if imm != 0 { i64::from(cv == 0) } else { i64::from(cv != 0) };
+                bv.wrapping_add(inc)
+            }
             _ => bv >> ((cu64 as u32) & 63),
         };
         let rv = if is_alu32_op(op) && imm == 1 { ((rv as u64) & 0xFFFF_FFFF) as i64 } else { rv };
@@ -507,6 +536,69 @@ pub(super) fn step_alu_binop(
                 }
             } else if bc && bv == 0 && ((imm as u32) & 0x100) == 0 {
                 scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0, ((imm as u32) & 63) as i32);
+            }
+        }
+        OP_XOR_SHIFT => {
+            let u = imm as u32;
+            let st_c = (u >> 6) & 3;
+            let is32 = ((u >> 8) & 1) != 0;
+            if is32 {
+                if au < OPT_TRACK_REGS {
+                    st.zero_hi[au] = 32;
+                }
+            } else {
+                let sh = u & 63;
+                if cc && cv == 0 {
+                    scratch_code[base + pc] =
+                        if a == b { encode_insn(OP_NOP, 0, 0, 0, 0) } else { encode_insn(OP_MOV, a, b, 0, 0) };
+                    if au < OPT_TRACK_REGS {
+                        st.zero_hi[au] = b_zh;
+                    }
+                } else if bc && bv == 0 {
+                    let iop = match st_c {
+                        0 => OP_SHL_IMM,
+                        1 => OP_LSHR_IMM,
+                        2 => OP_SHR_IMM,
+                        _ => OP_ROR_IMM,
+                    };
+                    scratch_code[base + pc] = encode_insn(iop, a, c, 0, sh as i32);
+                } else if au < OPT_TRACK_REGS && b_zh != 0 {
+                    let c_sh_zh = match st_c {
+                        1 => {
+                            if c_zh != 0 {
+                                if (c_zh as u32) > sh { (c_zh as u32 - sh) as u8 } else { 1 }
+                            } else if sh > 0 {
+                                (64 - sh) as u8
+                            } else {
+                                0
+                            }
+                        }
+                        0 if c_zh != 0 && (c_zh as u32) + sh <= 64 => ((c_zh as u32) + sh) as u8,
+                        2 if c_zh != 0 && c_zh < 64 => {
+                            if (c_zh as u32) > sh {
+                                (c_zh as u32 - sh) as u8
+                            } else {
+                                1
+                            }
+                        }
+                        _ => 0,
+                    };
+                    if c_sh_zh != 0 {
+                        st.zero_hi[au] = b_zh.max(c_sh_zh);
+                    }
+                }
+            }
+        }
+        OP_CINC => {
+            if cc {
+                let take = if imm != 0 { cv == 0 } else { cv != 0 };
+                scratch_code[base + pc] = if take {
+                    encode_insn(OP_ADD_IMM, a, b, 0, 1)
+                } else if a == b {
+                    encode_insn(OP_NOP, 0, 0, 0, 0)
+                } else {
+                    encode_insn(OP_MOV, a, b, 0, 0)
+                };
             }
         }
         _ => {}

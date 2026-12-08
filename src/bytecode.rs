@@ -247,6 +247,9 @@ pub const OP_ADD_SHL: u8 = 91; // sh = imm & 63; r[a] = if (imm & 0x100) != 0 { 
 // Adjacent 64-bit load/store pair fusion (Milestone 33 -> ARM64 LDP/STP Xt1, Xt2 | Dt1, Dt2)
 pub const OP_LDP64: u8 = 92; // r[a] = *(i64*)(r[b] + imm32); r[c] = *(i64*)(r[b] + imm32 + 8) (a != c, a != b, 0<=imm<=504, 8B aligned)
 pub const OP_STP64: u8 = 93; // *(i64*)(r[a] + imm32) = r[b]; *(i64*)(r[a] + imm32 + 8) = r[c] (0<=imm<=504, 8B aligned)
+// Shifted-register XOR & conditional increment fusion (Milestone 35 -> ARM64 EOR <st> #k / CMP+CSINC)
+pub const OP_XOR_SHIFT: u8 = 94; // imm = sh(0..5) | (st<<6: 0=LSL,1=LSR,2=ASR,3=ROR) | (is32<<8); r[a] = r[b] ^ shift(r[c])
+pub const OP_CINC: u8 = 95; // r[a] = r[b] + (if imm != 0 { r[c] == 0 } else { r[c] != 0 })
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -487,6 +490,8 @@ pub fn op_name(op: u8) -> &'static str {
         OP_ADD_SHL => "ADD_SHL",
         OP_LDP64 => "LDP64",
         OP_STP64 => "STP64",
+        OP_XOR_SHIFT => "XOR_SHIFT",
+        OP_CINC => "CINC",
         _ => "UNKNOWN_OP",
     }
 }

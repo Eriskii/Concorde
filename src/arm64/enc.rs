@@ -209,6 +209,14 @@ pub const fn eor_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCA00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
+/// `EOR Xd/Wd, Xn/Wn, Xm/Wm, LSL|LSR|ASR|ROR #sh` (`shift_type`: 0=LSL, 1=LSR, 2=ASR, 3=ROR)
+#[inline]
+pub const fn eor_shift_reg(rd: u32, rn: u32, rm: u32, shift_type: u32, sh: u32, is32: bool) -> u32 {
+    let base = if is32 { 0x4A00_0000 } else { 0xCA00_0000 };
+    let amt = if is32 { sh & 31 } else { sh & 63 };
+    base | ((shift_type & 3) << 22) | ((rm & 31) << 16) | (amt << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
 /// `EOR Xd, Xn, #0x8000_0000_0000_0000` (1-cycle IEEE-754 f64 sign-bit negate in GPR).
 #[inline]
 pub const fn eor_imm_signbit(rd: u32, rn: u32) -> u32 {
@@ -406,6 +414,12 @@ pub const fn frintz(dd: u32, dn: u32) -> u32 {
 #[inline]
 pub const fn csel(rd: u32, rn: u32, rm: u32, cond: u32) -> u32 {
     0x9A80_0000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+}
+
+/// `CSINC Xd, Xn, Xm, cond` (`Xd = cond ? Xn : Xm + 1`)
+#[inline]
+pub const fn csinc(rd: u32, rn: u32, rm: u32, cond: u32) -> u32 {
+    0x9A80_0400 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
 }
 
 /// `FCSEL Dd, Dn, Dm, cond`

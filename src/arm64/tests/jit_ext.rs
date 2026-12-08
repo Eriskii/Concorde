@@ -838,3 +838,45 @@ fn test_jit_m33_alu32_and_ldp_stp() {
         }
     }
 }
+
+#[test]
+fn test_jit_m35_xor_shift_and_cinc() {
+    let hw_fn = vec![
+        encode_insn(OP_XOR_SHIFT, 3, 0, 1, 5),                        // 64b LSL #5
+        encode_insn(OP_XOR_SHIFT, 4, 3, 2, 7 | (1 << 6)),             // 64b LSR #7
+        encode_insn(OP_XOR_SHIFT, 5, 4, 1, 9 | (2 << 6)),             // 64b ASR #9
+        encode_insn(OP_XOR_SHIFT, 6, 5, 0, 13 | (3 << 6)),            // 64b ROR #13
+        encode_insn(OP_XOR_SHIFT, 7, 6, 2, 18 | (3 << 6) | (1 << 8)), // 32b ROR #18 (zero-ext!)
+        encode_insn(OP_XOR_SHIFT, 7, 7, 1, 3 | (1 << 6) | (1 << 8)),  // in-place 32b LSR #3
+        encode_insn(OP_CINC, 7, 7, 0, 0),                             // r7 += (r0 != 0)
+        encode_insn(OP_CINC, 0, 7, 2, 1),                             // r0 = r7 + (r2 == 0)
+        encode_insn(OP_RET, 0, 0, 0, 0),
+    ];
+    let spill_fn = vec![
+        encode_insn(OP_MOV, 24, 0, 0, 0),
+        encode_insn(OP_MOV, 25, 1, 0, 0),
+        encode_insn(OP_MOV, 26, 2, 0, 0),
+        encode_insn(OP_XOR_SHIFT, 27, 24, 25, 11 | (3 << 6) | (1 << 8)),
+        encode_insn(OP_CINC, 27, 27, 26, 0),
+        encode_insn(OP_CINC, 27, 27, 24, 1),
+        encode_insn(OP_RET, 27, 0, 0, 0),
+    ];
+    let prog = make_program(vec![("hw_m35", 3, 8, hw_fn), ("spill_m35", 3, 28, spill_fn)]);
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).unwrap();
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).unwrap();
+        assert_eq!(cpu_bin.words, gpu_bin.words, "GPU and CPU ARM64 emission must match for M35 XOR_SHIFT & CINC");
+    }
+    let jit = cpu_bin.into_jit().unwrap();
+    for &(a, b, c) in &[
+        (0xDEAD_BEEF_1234_5678u64 as i64, -999999i64, 0i64),
+        (0i64, 0x8000_0001u64 as i64, 42i64),
+        (-1i64, 0xFFFF_FFFFi64, -1i64),
+    ] {
+        for name in &["hw_m35", "spill_m35"] {
+            let exp = vm::execute(&prog, name, &[a, b, c]).unwrap();
+            let got = jit.call(name, &[a, b, c]).unwrap();
+            assert_eq!(got, exp, "{name}({a:#x}, {b:#x}, {c:#x})");
+        }
+    }
+}

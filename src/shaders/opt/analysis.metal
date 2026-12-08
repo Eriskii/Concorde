@@ -233,6 +233,8 @@ inline uint opt_insn_def(ulong word) {
         case OP_UMOD_IMM:
         case OP_BIT_BIC:
         case OP_ADD_SHL:
+        case OP_XOR_SHIFT:
+        case OP_CINC:
             return opt_a(word);
         default:
             return 0xFFFFFFFFu;
@@ -309,6 +311,8 @@ inline bool opt_is_pure_def(uint op) {
         case OP_UMOD_IMM:
         case OP_BIT_BIC:
         case OP_ADD_SHL:
+        case OP_XOR_SHIFT:
+        case OP_CINC:
             return true;
         default:
             return false;

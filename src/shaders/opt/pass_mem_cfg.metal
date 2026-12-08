@@ -265,16 +265,21 @@ static void opt_step_mem_cfg(
                     (st.use_cnt[a] == 1u || opt_is_dead_from(scratch_code, base, n, st.leader_bits, tgt, a))) {
                     bool inc_nz = (((c & 7u) == CMP_COND_NE) != ((c & CMP_FLAG_JNZ) != 0u));
                     bool a_is_bool = (a < OPT_TRACK_REGS) && (st.zero_hi[a] == 1);
-                    if (inc_nz) {
-                        scratch_code[base + pc] = a_is_bool
-                            ? encode_insn(OP_NOP, 0u, 0u, 0u, 0)
-                            : encode_insn(OP_BOOL_NORM, a, a, 0u, 0);
+                    if (nimm == 1 && !(inc_nz && a_is_bool)) {
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        scratch_code[base + body_pc] = encode_insn(OP_CINC, na, na, a, inc_nz ? 0 : 1);
                     } else {
-                        scratch_code[base + pc] = encode_insn(OP_NOT, a, a, 0u, 0);
+                        if (inc_nz) {
+                            scratch_code[base + pc] = a_is_bool
+                                ? encode_insn(OP_NOP, 0u, 0u, 0u, 0)
+                                : encode_insn(OP_BOOL_NORM, a, a, 0u, 0);
+                        } else {
+                            scratch_code[base + pc] = encode_insn(OP_NOT, a, a, 0u, 0);
+                        }
+                        scratch_code[base + body_pc] = encode_insn((nimm == 1) ? OP_ADD : OP_SUB, na, na, a, 0);
+                        opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
+                        if (a < OPT_TRACK_REGS) st.zero_hi[a] = 1;
                     }
-                    scratch_code[base + body_pc] = encode_insn((nimm == 1) ? OP_ADD : OP_SUB, na, na, a, 0);
-                    opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
-                    if (a < OPT_TRACK_REGS) st.zero_hi[a] = 1;
                     opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, na, body_pc + 1u);
                     pc = tgt - 1u;
                     return;

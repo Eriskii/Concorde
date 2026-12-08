@@ -12,6 +12,7 @@ inline bool opt_is_ret_x0_coalesce_op(uint op) {
         case OP_ROR_IMM: case OP_CLZ: case OP_CTZ: case OP_BSWAP: case OP_POPCNT:
         case OP_MADD: case OP_MSUB: case OP_UDIV_IMM: case OP_UMOD_IMM:
         case OP_LOAD64: case OP_LOAD8: case OP_LOAD_IDX64: case OP_LOAD_IDX8:
+        case OP_XOR_SHIFT: case OP_CINC:
             return true;
         default:
             return false;
@@ -663,6 +664,9 @@ static bool opt_pass_post_cfg(
         }
     }
 
+    // 3d1. Opt v10-C: Contiguous call-arg copy-run coalescing (1:1 mirror of `coalesce_call_arg_runs`).
+    live = opt_coalesce_call_arg_runs(scratch_code, base, live, old_to_new);
+
     // 3d2. Inner-loop multi-word `OP_LOAD_IMM` / `OP_LOAD_HI32` LICM (1:1 mirror of `hoist_loop_consts`).
     if (live >= 5u && live <= OPT_MAX_FN_INSNS) {
         opt_hoist_loop_consts(scratch_code, base, live, fn.param_count, max_reg_plus1);
@@ -688,6 +692,9 @@ static bool opt_pass_post_cfg(
             scratch_code[base + jpc] = encode_insn(OP_TBZ, opt_a(hw), opt_b(hw), opt_c(hw) ^ 1u, new_rel);
         }
     }
+
+    // 3e2. Opt v10-D: Preheader LOAD_IMM fold into header & inverted backedge OP_CMP_JZ.
+    live = opt_fold_loop_header_cmp_imm(scratch_code, base, live, old_to_new);
 
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `fuse_ldp_stp`).
     live = opt_fuse_ldp_stp(scratch_code, base, live, old_to_new);

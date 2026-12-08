@@ -91,6 +91,11 @@ fn test_aarch64_bit_encodings() {
     assert_eq!(enc::sub_reg_lsl(0, 1, 2, 3), 0xCB02_0C20); // sub x0, x1, x2, lsl #3
     assert_eq!(enc::orr_reg(0, 0, 1), 0xAA01_0000); // orr x0, x0, x1
     assert_eq!(enc::eor_reg(0, 0, 1), 0xCA01_0000); // eor x0, x0, x1
+    assert_eq!(enc::eor_shift_reg(0, 1, 2, 0, 5, false), 0xCA02_1420); // eor x0, x1, x2, lsl #5
+    assert_eq!(enc::eor_shift_reg(0, 1, 2, 1, 3, false), 0xCA42_0C20); // eor x0, x1, x2, lsr #3
+    assert_eq!(enc::eor_shift_reg(0, 1, 2, 3, 18, true), 0x4AC2_4820); // eor w0, w1, w2, ror #18
+    assert_eq!(enc::csinc(0, 1, 1, enc::COND_EQ), 0x9A81_0420); // csinc x0, x1, x1, eq
+    assert_eq!(enc::csinc(0, 31, 31, enc::COND_NE), enc::cset(0, enc::COND_EQ));
     assert_eq!(enc::mvn_reg(9, 9), 0xAA29_03E9); // mvn x9, x9
     assert_eq!(enc::lslv(9, 9, 10), 0x9ACA_2129); // lslv x9, x9, x10
     assert_eq!(enc::asrv(9, 9, 10), 0x9ACA_2929); // asrv x9, x9, x10
@@ -284,6 +289,10 @@ fn test_measure_emit_exact_parity_all_37_opcodes() {
         encode_insn(OP_LDP64, 16, 11, 17, 64),
         encode_insn(OP_STP64, 11, 1, 2, 0),
         encode_insn(OP_STP64, 11, 16, 17, 504),
+        encode_insn(OP_XOR_SHIFT, 10, 1, 2, 18 | (3 << 6) | (1 << 8)),
+        encode_insn(OP_XOR_SHIFT, 16, 17, 18, 7 | (1 << 6)),
+        encode_insn(OP_CINC, 10, 1, 2, 0),
+        encode_insn(OP_CINC, 16, 17, 18, 1),
         encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
         encode_insn(OP_RET_VOID, 0, 0, 0, 0),
         encode_insn(OP_RET, 0, 0, 0, 0),

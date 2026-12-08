@@ -62,31 +62,37 @@ pub(super) fn step_cfg(
                 {
                     let inc_nz = ((c & 7) == CMP_COND_NE) != ((c & CMP_FLAG_JNZ) != 0);
                     let a_is_bool = (a as usize) < OPT_TRACK_REGS && st.zero_hi[a as usize] == 1;
-                    if inc_nz {
-                        scratch_code[base + pc] = if a_is_bool {
-                            encode_insn(OP_NOP, 0, 0, 0, 0)
-                        } else {
-                            encode_insn(OP_BOOL_NORM, a, a, 0, 0)
-                        };
+                    if nimm == 1 && !(inc_nz && a_is_bool) {
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+                        scratch_code[base + body_pc] = encode_insn(OP_CINC, na, na, a, if inc_nz { 0 } else { 1 });
                     } else {
-                        scratch_code[base + pc] = encode_insn(OP_NOT, a, a, 0, 0);
-                    }
-                    scratch_code[base + body_pc] = encode_insn(if nimm == 1 { OP_ADD } else { OP_SUB }, na, na, a, 0);
-                    invalidate_reg(
-                        &mut st.const_bits,
-                        &mut st.copy_bits,
-                        &st.copy_src,
-                        &mut st.ub_bits,
-                        &mut st.zero_hi,
-                        &mut st.shift_kind,
-                        &mut st.add_bits,
-                        &mut st.last_mod_pc,
-                        &mut st.mem,
-                        a,
-                        mod_stamp,
-                    );
-                    if (a as usize) < OPT_TRACK_REGS {
-                        st.zero_hi[a as usize] = 1;
+                        if inc_nz {
+                            scratch_code[base + pc] = if a_is_bool {
+                                encode_insn(OP_NOP, 0, 0, 0, 0)
+                            } else {
+                                encode_insn(OP_BOOL_NORM, a, a, 0, 0)
+                            };
+                        } else {
+                            scratch_code[base + pc] = encode_insn(OP_NOT, a, a, 0, 0);
+                        }
+                        scratch_code[base + body_pc] =
+                            encode_insn(if nimm == 1 { OP_ADD } else { OP_SUB }, na, na, a, 0);
+                        invalidate_reg(
+                            &mut st.const_bits,
+                            &mut st.copy_bits,
+                            &st.copy_src,
+                            &mut st.ub_bits,
+                            &mut st.zero_hi,
+                            &mut st.shift_kind,
+                            &mut st.add_bits,
+                            &mut st.last_mod_pc,
+                            &mut st.mem,
+                            a,
+                            mod_stamp,
+                        );
+                        if (a as usize) < OPT_TRACK_REGS {
+                            st.zero_hi[a as usize] = 1;
+                        }
                     }
                     invalidate_reg(
                         &mut st.const_bits,

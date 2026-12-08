@@ -4,64 +4,11 @@ use super::analysis::{
     OptIterState, count_uses, insn_def, insn_reads, is_dead_from, is_pure_def, replace_reg_reads, resolve_copy,
 };
 use super::inline_pass::{clr_bit, is_bit, scan_max_reg_plus1, set_bit, shift_regs_ge};
-use super::state::{fuse_ldp_stp, hoist_loop_consts};
+use super::post_helpers::{
+    coalesce_call_arg_runs, fold_loop_header_cmp_imm, fuse_ldp_stp, hoist_loop_consts, is_ret_x0_coalesce_op,
+};
 use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS, OPT_TRE_SLACK, OptFnMeta};
 use crate::bytecode::*;
-
-#[inline]
-fn is_ret_x0_coalesce_op(op: u8) -> bool {
-    matches!(
-        op,
-        OP_LOAD_IMM
-            | OP_ADD
-            | OP_SUB
-            | OP_MUL
-            | OP_DIV
-            | OP_MOD
-            | OP_UDIV
-            | OP_UMOD
-            | OP_BIT_AND
-            | OP_BIT_OR
-            | OP_BIT_XOR
-            | OP_BIT_BIC
-            | OP_ADD_SHL
-            | OP_SHL
-            | OP_SHR
-            | OP_LSHR
-            | OP_NEG
-            | OP_NOT
-            | OP_BIT_NOT
-            | OP_BOOL_NORM
-            | OP_EQ
-            | OP_NE
-            | OP_LT
-            | OP_LE
-            | OP_GT
-            | OP_GE
-            | OP_ULT
-            | OP_ULE
-            | OP_UGT
-            | OP_UGE
-            | OP_ADD_IMM
-            | OP_SHL_IMM
-            | OP_SHR_IMM
-            | OP_LSHR_IMM
-            | OP_AND_MASK
-            | OP_ROR_IMM
-            | OP_CLZ
-            | OP_CTZ
-            | OP_BSWAP
-            | OP_POPCNT
-            | OP_MADD
-            | OP_MSUB
-            | OP_UDIV_IMM
-            | OP_UMOD_IMM
-            | OP_LOAD64
-            | OP_LOAD8
-            | OP_LOAD_IDX64
-            | OP_LOAD_IDX8
-    )
-}
 
 #[inline]
 fn is_reg_escaped_by(w: u64, reg: u8) -> bool {
@@ -882,6 +829,9 @@ pub(super) fn pass_post_cfg(
         }
     }
 
+    // 3d1. Opt v10-C: Contiguous call-arg copy-run coalescing (1:1 mirror of `opt_coalesce_call_arg_runs`).
+    live = coalesce_call_arg_runs(scratch_code, base, live, &mut old_to_new);
+
     // 3d2. Inner-loop multi-word `OP_LOAD_IMM` / `OP_LOAD_HI32` LICM (1:1 mirror of `opt_hoist_loop_consts`).
     if live >= 5 && live <= OPT_MAX_FN_INSNS {
         hoist_loop_consts(scratch_code, base, live, fn_meta.param_count, &mut max_reg_plus1);
@@ -913,6 +863,9 @@ pub(super) fn pass_post_cfg(
             scratch_code[base + jpc] = encode_insn(OP_TBZ, ha, hb, hc ^ 1, new_rel);
         }
     }
+
+    // 3e2. Opt v10-D: Preheader LOAD_IMM fold into header & inverted backedge OP_CMP_JZ.
+    live = fold_loop_header_cmp_imm(scratch_code, base, live, &mut old_to_new);
 
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `opt_fuse_ldp_stp`).
     live = fuse_ldp_stp(scratch_code, base, live, &mut old_to_new);

@@ -215,6 +215,9 @@ constant uint OP_BIT_BIC     = 90;
 constant uint OP_ADD_SHL     = 91;
 constant uint OP_LDP64       = 92;
 constant uint OP_STP64       = 93;
+// Shifted-register XOR & conditional increment fusion (Milestone 35 -> ARM64 EOR <st> #k / CMP+CSINC)
+constant uint OP_XOR_SHIFT   = 94;
+constant uint OP_CINC        = 95;
 
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;

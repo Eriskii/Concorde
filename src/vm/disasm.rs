@@ -165,6 +165,23 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                 OP_STP64 => {
                     out.push_str(&format!("  {:05}: {:12} [r{} {:+}], r{}, r{}\n", pc, name, a, imm, b, c));
                 }
+                OP_XOR_SHIFT => {
+                    let u = imm as u32;
+                    let is32 = (u >> 8) & 1;
+                    let sh = if is32 != 0 { u & 31 } else { u & 63 };
+                    let st = match (u >> 6) & 3 {
+                        0 => "LSL",
+                        1 => "LSR",
+                        2 => "ASR",
+                        _ => "ROR",
+                    };
+                    let wb = if is32 != 0 { " (32b)" } else { "" };
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{} {} #{}{}\n", pc, name, a, b, c, st, sh, wb));
+                }
+                OP_CINC => {
+                    let cond = if imm != 0 { "==0" } else { "!=0" };
+                    out.push_str(&format!("  {:05}: {:12} r{}, r{} + (r{}{})\n", pc, name, a, b, c, cond));
+                }
                 OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_BIT_BIC if imm == 1 => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{} (32b)\n", pc, name, a, b, c));
                 }

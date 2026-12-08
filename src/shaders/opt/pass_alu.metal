@@ -1,14 +1,4 @@
-// Pass 2a + 2b (Part 1): Copy propagation, constant folding, strength reduction, bit intrinsics, MADD/ROR/TBZ fusion.
-
-inline uint opt_mul_add_shl_k(long v) {
-    if (v == 3L)  return 1u;
-    if (v == 5L)  return 2u;
-    if (v == 9L)  return 3u;
-    if (v == 17L) return 4u;
-    if (v == 33L) return 5u;
-    if (v == 65L) return 6u;
-    return 0u;
-}
+// Pass 2a + 2b (Part 1a): Copy propagation, constant folding, immediate/unary/shift/bit-intrinsic passes.
 
 __attribute__((noinline))
 static bool opt_step_alu(
@@ -84,7 +74,7 @@ static bool opt_step_alu(
         }
     } else if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_EQ && op <= OP_GE) ||
                op == OP_LOAD_IDX64 || op == OP_LOAD_IDX8 ||
-               op == OP_BIT_BIC || op == OP_ADD_SHL ||
+               op == OP_BIT_BIC || op == OP_ADD_SHL || op == OP_XOR_SHIFT || op == OP_CINC ||
                (op >= OP_UDIV && op <= OP_FDIV) || (op >= OP_FEQ && op <= OP_FGE)) {
         uint nb = opt_resolve_copy(st.copy_bits, st.copy_src, b);
         uint nc = opt_resolve_copy(st.copy_bits, st.copy_src, c);
@@ -376,6 +366,9 @@ static bool opt_step_alu(
                         return true;
                     }
                 }
+                if (opt_try_fuse_xor_shift(scratch_code, base, n, pc, a, b, 0u, s, false, b_zh, st)) {
+                    return true;
+                }
             }
             if (a < OPT_TRACK_REGS && s > 0u && b < OPT_TRACK_REGS && a != b) {
                 st.shift_kind[a] = 3;
@@ -385,6 +378,9 @@ static bool opt_step_alu(
             }
         } else if (op == OP_LSHR_IMM) {
             uint s = uimm & 63u;
+            if (s > 0u && opt_try_fuse_xor_shift(scratch_code, base, n, pc, a, b, 1u, s, false, b_zh, st)) {
+                return true;
+            }
             if (a < OPT_TRACK_REGS) {
                 if (b_zh != 0) {
                     st.zero_hi[a] = (uint(b_zh) > s) ? uchar(uint(b_zh) - s) : 1;
@@ -400,6 +396,9 @@ static bool opt_step_alu(
             }
         } else if (op == OP_SHR_IMM) {
             uint s = uimm & 63u;
+            if (s > 0u && opt_try_fuse_xor_shift(scratch_code, base, n, pc, a, b, 2u, s, false, b_zh, st)) {
+                return true;
+            }
             if (a < OPT_TRACK_REGS && b_zh != 0 && b_zh < 64) {
                 st.zero_hi[a] = (uint(b_zh) > s) ? uchar(uint(b_zh) - s) : 1;
                 if (s > 0u && b_zh <= 32 && b < OPT_TRACK_REGS && a != b) {
@@ -410,9 +409,15 @@ static bool opt_step_alu(
                 }
             }
         } else if (op == OP_ROR_IMM) {
+            uint src = (c != 0u && b_sk == 5 && uint(b_ss) < OPT_TRACK_REGS && st.last_mod_pc[b_ss] == b_sm)
+                ? uint(b_ss) : b;
+            uint s = (c != 0u) ? (uimm & 31u) : (uimm & 63u);
+            if (opt_try_fuse_xor_shift(scratch_code, base, n, pc, a, src, 3u, s, c != 0u, b_zh, st)) {
+                return true;
+            }
             if (c != 0u) {
-                if (b_sk == 5 && uint(b_ss) < OPT_TRACK_REGS && st.last_mod_pc[b_ss] == b_sm) {
-                    scratch_code[base + pc] = encode_insn(OP_ROR_IMM, a, uint(b_ss), c, imm);
+                if (src != b) {
+                    scratch_code[base + pc] = encode_insn(OP_ROR_IMM, a, src, c, imm);
                 }
                 if (a < OPT_TRACK_REGS) {
                     st.zero_hi[a] = 32;
@@ -554,8 +559,10 @@ static bool opt_step_alu(
                     scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, opt_imm(nw));
                 }
             }
-        } else if ((op == OP_NOT || op == OP_BOOL_NORM) && a < OPT_TRACK_REGS) {
-            st.zero_hi[a] = 1;
+        } else if (op == OP_NOT || op == OP_BOOL_NORM) {
+            if (!opt_try_fuse_cinc(scratch_code, base, n, pc, op, a, b, st) && a < OPT_TRACK_REGS) {
+                st.zero_hi[a] = 1;
+            }
         }
         return true;
     }
@@ -589,338 +596,5 @@ static bool opt_step_alu(
         return true;
     }
 
-    if ((op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR) || op == OP_BIT_BIC || op == OP_ADD_SHL) {
-        bool bc = (b < OPT_TRACK_REGS) && opt_is_bit(st.const_bits, b);
-        bool cc = (c < OPT_TRACK_REGS) && opt_is_bit(st.const_bits, c);
-        long bv = bc ? st.const_val[b] : 0L;
-        long cv = cc ? st.const_val[c] : 0L;
-        uchar b_zh = (b < OPT_TRACK_REGS) ? st.zero_hi[b] : 0;
-        uchar c_zh = (c < OPT_TRACK_REGS) ? st.zero_hi[c] : 0;
-        uchar b_sk = (b < OPT_TRACK_REGS) ? st.shift_kind[b] : 0;
-        uchar c_sk = (c < OPT_TRACK_REGS) ? st.shift_kind[c] : 0;
-        uchar b_ss = (b < OPT_TRACK_REGS) ? st.shift_src[b] : 0;
-        uchar c_ss = (c < OPT_TRACK_REGS) ? st.shift_src[c] : 0;
-        uchar b_sa = (b < OPT_TRACK_REGS) ? st.shift_amt[b] : 0;
-        uchar c_sa = (c < OPT_TRACK_REGS) ? st.shift_amt[c] : 0;
-        ushort b_sm = (b < OPT_TRACK_REGS) ? st.shift_src_mod[b] : 0;
-        ushort c_sm = (c < OPT_TRACK_REGS) ? st.shift_src_mod[c] : 0;
-        ushort b_mod = (b < OPT_TRACK_REGS) ? st.last_mod_pc[b] : 0;
-        ushort c_mod = (c < OPT_TRACK_REGS) ? st.last_mod_pc[c] : 0;
-
-        // Check 32/64-bit ROR fusion on OP_BIT_OR BEFORE invalidating `a`!
-        bool fused_ror = false;
-        uint ror_src = 0u;
-        uint ror_amt = 0u;
-        uint ror_is32 = 0u;
-        if (op == OP_BIT_OR && imm == 0 && b_sk != 0 && c_sk != 0) {
-            uchar rk = 0, lk = 0, r_s = 0, l_s = 0, r_a = 0, l_a = 0;
-            ushort r_m = 0, l_m = 0;
-            if ((b_sk == 1 || b_sk == 2) && (c_sk == 3 || c_sk == 4)) {
-                rk = b_sk; r_s = b_ss; r_a = b_sa; r_m = b_sm;
-                lk = c_sk; l_s = c_ss; l_a = c_sa; l_m = c_sm;
-            } else if ((c_sk == 1 || c_sk == 2) && (b_sk == 3 || b_sk == 4)) {
-                rk = c_sk; r_s = c_ss; r_a = c_sa; r_m = c_sm;
-                lk = b_sk; l_s = b_ss; l_a = b_sa; l_m = b_sm;
-            }
-            if (rk != 0 && r_s == l_s && uint(r_s) < OPT_TRACK_REGS &&
-                st.last_mod_pc[r_s] == r_m && st.last_mod_pc[r_s] == l_m) {
-                if (rk == 1 && lk == 3 && uint(r_a) + uint(l_a) == 64u) {
-                    fused_ror = true;
-                    ror_src = uint(r_s);
-                    ror_amt = uint(r_a);
-                    ror_is32 = 0u;
-                } else if ((rk == 1 || rk == 2) && lk == 4 && uint(r_a) + uint(l_a) == 32u &&
-                           st.zero_hi[r_s] != 0 && st.zero_hi[r_s] <= 32) {
-                    fused_ror = true;
-                    ror_src = uint(r_s);
-                    if (st.shift_kind[r_s] == 5 && uint(st.shift_src[r_s]) < OPT_TRACK_REGS &&
-                        st.last_mod_pc[st.shift_src[r_s]] == st.shift_src_mod[r_s]) {
-                        ror_src = uint(st.shift_src[r_s]);
-                    }
-                    ror_amt = uint(r_a);
-                    ror_is32 = 1u;
-                }
-            }
-        }
-
-        opt_invalidate_reg(st.const_bits, st.copy_bits, st.copy_src, st.ub_bits, st.zero_hi, st.shift_kind, st.add_bits, st.last_mod_pc, st.mem, a, mod_stamp);
-
-        if (fused_ror) {
-            scratch_code[base + pc] = encode_insn(OP_ROR_IMM, a, ror_src, ror_is32, int(ror_amt));
-            if (ror_is32 != 0u && a < OPT_TRACK_REGS) st.zero_hi[a] = 32;
-            return true;
-        }
-
-        if (bc && cc) {
-            bool ok = true;
-            long rv = 0L;
-            ulong bu = as_type<ulong>(bv);
-            ulong cu = as_type<ulong>(cv);
-            if (op == OP_ADD) rv = as_type<long>(bu + cu);
-            else if (op == OP_SUB) rv = as_type<long>(bu - cu);
-            else if (op == OP_MUL) rv = as_type<long>(bu * cu);
-            else if (op == OP_DIV) {
-                if (cv == 0L || (bv == (-9223372036854775807L - 1L) && cv == -1L)) ok = false;
-                else rv = bv / cv;
-            } else if (op == OP_MOD) {
-                if (cv == 0L || (bv == (-9223372036854775807L - 1L) && cv == -1L)) ok = false;
-                else rv = bv % cv;
-            } else if (op == OP_UDIV) {
-                if (cu == 0UL) ok = false;
-                else rv = as_type<long>(bu / cu);
-            } else if (op == OP_UMOD) {
-                if (cu == 0UL) ok = false;
-                else rv = as_type<long>(bu % cu);
-            } else if (op == OP_BIT_AND) rv = bv & cv;
-            else if (op == OP_BIT_OR)  rv = bv | cv;
-            else if (op == OP_BIT_XOR) rv = bv ^ cv;
-            else if (op == OP_BIT_BIC) rv = bv & ~cv;
-            else if (op == OP_ADD_SHL) {
-                uint sh = as_type<uint>(imm) & 63u;
-                ulong shifted = cu << sh;
-                rv = ((as_type<uint>(imm) & 0x100u) != 0u) ? as_type<long>(bu - shifted) : as_type<long>(bu + shifted);
-            }
-            else if (op == OP_SHL)     rv = as_type<long>(bu << (uint(cu) & 63u));
-            else if (op == OP_LSHR)    rv = as_type<long>(bu >> (uint(cu) & 63u));
-            else                       rv = bv >> (uint(cu) & 63u);
-
-            if (opt_is_alu32_op(op) && imm == 1) rv = as_type<long>(as_type<ulong>(rv) & 0xFFFFFFFFUL);
-            if (ok && opt_fits_i32(rv)) {
-                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, int(rv));
-                if (a < OPT_TRACK_REGS) {
-                    opt_set_bit(st.const_bits, a);
-                    st.const_val[a] = rv;
-                    st.zero_hi[a] = opt_val_bit_width(rv);
-                }
-                return true;
-            }
-        }
-        if (opt_is_alu32_op(op) && imm == 1) {
-            if (a < OPT_TRACK_REGS) st.zero_hi[a] = 32;
-            return true;
-        }
-
-        // Immediate fusion, strength reduction & algebraic identities
-        if (op == OP_ADD) {
-            if (cc && cv == 0L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-            } else if (bc && bv == 0L) {
-                scratch_code[base + pc] = (a == c) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, c, 0u, 0);
-            } else if (cc && opt_fits_i32(cv)) {
-                scratch_code[base + pc] = encode_insn(OP_ADD_IMM, a, b, 0u, int(cv));
-            } else if (bc && opt_fits_i32(bv)) {
-                scratch_code[base + pc] = encode_insn(OP_ADD_IMM, a, c, 0u, int(bv));
-            } else if (st.prev_mul_pc != 0xFFFFFFFFu &&
-                       ((b == st.prev_mul_dst && c != st.prev_mul_dst) || (c == st.prev_mul_dst && b != st.prev_mul_dst)) &&
-                       (a == st.prev_mul_dst || opt_is_dead_from(scratch_code, base, n, st.leader_bits, pc + 1u, st.prev_mul_dst))) {
-                uint acc = (b == st.prev_mul_dst) ? c : b;
-                scratch_code[base + st.prev_mul_pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
-                scratch_code[base + pc] = encode_insn(OP_MADD, a, st.prev_mul_b, st.prev_mul_c, int(acc));
-            } else if (a < OPT_TRACK_REGS && b < OPT_TRACK_REGS && c < OPT_TRACK_REGS && a != b && a != c) {
-                opt_set_bit(st.add_bits, a);
-                st.add_lhs[a] = uchar(b);
-                st.add_rhs[a] = uchar(c);
-                st.add_lhs_mod[a] = b_mod;
-                st.add_rhs_mod[a] = c_mod;
-            }
-        } else if (op == OP_SUB) {
-            if (cc && cv == 0L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-            } else if (cc && cv > -2147483648L && cv <= 2147483647L) {
-                scratch_code[base + pc] = encode_insn(OP_ADD_IMM, a, b, 0u, int(-cv));
-            } else if (st.prev_mul_pc != 0xFFFFFFFFu &&
-                       c == st.prev_mul_dst && b != st.prev_mul_dst &&
-                       (a == st.prev_mul_dst || opt_is_dead_from(scratch_code, base, n, st.leader_bits, pc + 1u, st.prev_mul_dst))) {
-                scratch_code[base + st.prev_mul_pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
-                scratch_code[base + pc] = encode_insn(OP_MSUB, a, st.prev_mul_b, st.prev_mul_c, int(b));
-            }
-        } else if (op == OP_MUL) {
-            if ((cc && cv == 0L) || (bc && bv == 0L)) {
-                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, 0);
-                if (a < OPT_TRACK_REGS) { opt_set_bit(st.const_bits, a); st.const_val[a] = 0L; st.zero_hi[a] = 1; }
-            } else if (cc && cv == 1L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-            } else if (bc && bv == 1L) {
-                scratch_code[base + pc] = (a == c) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, c, 0u, 0);
-            } else if (cc && opt_pow2_shift(as_type<ulong>(cv)) != 0u) {
-                uint k = opt_pow2_shift(as_type<ulong>(cv));
-                scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, b, 0u, int(k));
-            } else if (bc && opt_pow2_shift(as_type<ulong>(bv)) != 0u) {
-                uint k = opt_pow2_shift(as_type<ulong>(bv));
-                scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0u, int(k));
-            } else if (cc && opt_mul_add_shl_k(cv) != 0u) {
-                scratch_code[base + pc] = encode_insn(OP_ADD_SHL, a, b, b, int(opt_mul_add_shl_k(cv)));
-            } else if (bc && opt_mul_add_shl_k(bv) != 0u) {
-                scratch_code[base + pc] = encode_insn(OP_ADD_SHL, a, c, c, int(opt_mul_add_shl_k(bv)));
-            } else {
-                st.last_mul_pc = pc;
-                st.last_mul_dst = a;
-                st.last_mul_b = b;
-                st.last_mul_c = c;
-            }
-        } else if (op == OP_DIV || op == OP_UDIV) {
-            bool non_neg = (op == OP_UDIV) || (b_zh != 0 && b_zh <= 63);
-            if (cc && cv == 1L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
-            } else if (non_neg && cc && cv >= 2L && opt_pow2_shift(as_type<ulong>(cv)) != 0u) {
-                uint k = opt_pow2_shift(as_type<ulong>(cv));
-                scratch_code[base + pc] = encode_insn(OP_LSHR_IMM, a, b, 0u, int(k));
-                if (a < OPT_TRACK_REGS) {
-                    st.zero_hi[a] = (b_zh != 0) ? ((uint(b_zh) > k) ? uchar(uint(b_zh) - k) : 1) : uchar(64u - k);
-                }
-            } else if (b_zh != 0 && b_zh <= 63 && cc && cv >= 3L && cv <= 2147483647L) {
-                scratch_code[base + pc] = encode_insn(OP_UDIV_IMM, a, b, 0u, int(cv));
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
-            }
-        } else if (op == OP_MOD || op == OP_UMOD) {
-            bool non_neg = (op == OP_UMOD) || (b_zh != 0 && b_zh <= 63);
-            if (non_neg && cc && cv == 1L) {
-                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, 0);
-                if (a < OPT_TRACK_REGS) { opt_set_bit(st.const_bits, a); st.const_val[a] = 0L; st.zero_hi[a] = 1; }
-            } else if (non_neg && cc && cv >= 2L && opt_pow2_shift(as_type<ulong>(cv)) != 0u) {
-                uint k = opt_pow2_shift(as_type<ulong>(cv));
-                scratch_code[base + pc] = encode_insn(OP_AND_MASK, a, b, 0u, int(k));
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = uchar(k);
-            } else if (b_zh != 0 && b_zh <= 63 && cc && cv >= 3L && cv <= 2147483647L) {
-                scratch_code[base + pc] = encode_insn(OP_UMOD_IMM, a, b, 0u, int(cv));
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = opt_val_bit_width(cv - 1L);
-            }
-        } else if (op == OP_BIT_AND) {
-            if ((cc && cv == 0L) || (bc && bv == 0L)) {
-                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, 0);
-                if (a < OPT_TRACK_REGS) { opt_set_bit(st.const_bits, a); st.const_val[a] = 0L; st.zero_hi[a] = 1; }
-            } else if (cc && cv == -1L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-            } else if (bc && bv == -1L) {
-                scratch_code[base + pc] = (a == c) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, c, 0u, 0);
-            } else if (cc && opt_low_mask_bits(as_type<ulong>(cv)) != 0u) {
-                uint k = opt_low_mask_bits(as_type<ulong>(cv));
-                if (b_zh != 0 && uint(b_zh) <= k) {
-                    scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-                    if (a < OPT_TRACK_REGS) {
-                        st.zero_hi[a] = b_zh;
-                        if (a != b && b < OPT_TRACK_REGS) { opt_set_bit(st.copy_bits, a); st.copy_src[a] = uchar(b); }
-                    }
-                } else {
-                    uint fused_next = 0u;
-                    if (k == 1u && opt_try_fuse_tbz(scratch_code, base, n, pc, a, b, 0u, st, fused_next)) {
-                        pc = fused_next;
-                        return true;
-                    }
-                    scratch_code[base + pc] = encode_insn(OP_AND_MASK, a, b, 0u, int(k));
-                    if (a < OPT_TRACK_REGS) {
-                        st.zero_hi[a] = uchar(k);
-                        if (k == 32u && b_sk == 3 && uint(b_ss) != a) {
-                            st.shift_kind[a] = 4; st.shift_src[a] = b_ss; st.shift_amt[a] = b_sa; st.shift_src_mod[a] = b_sm;
-                        } else if (k == 32u && b < OPT_TRACK_REGS && a != b) {
-                            st.shift_kind[a] = 5; st.shift_src[a] = uchar(b); st.shift_amt[a] = 0; st.shift_src_mod[a] = b_mod;
-                        }
-                    }
-                }
-            } else if (bc && opt_low_mask_bits(as_type<ulong>(bv)) != 0u) {
-                uint k = opt_low_mask_bits(as_type<ulong>(bv));
-                if (c_zh != 0 && uint(c_zh) <= k) {
-                    scratch_code[base + pc] = (a == c) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, c, 0u, 0);
-                    if (a < OPT_TRACK_REGS) {
-                        st.zero_hi[a] = c_zh;
-                        if (a != c && c < OPT_TRACK_REGS) { opt_set_bit(st.copy_bits, a); st.copy_src[a] = uchar(c); }
-                    }
-                } else {
-                    uint fused_next = 0u;
-                    if (k == 1u && opt_try_fuse_tbz(scratch_code, base, n, pc, a, c, 0u, st, fused_next)) {
-                        pc = fused_next;
-                        return true;
-                    }
-                    scratch_code[base + pc] = encode_insn(OP_AND_MASK, a, c, 0u, int(k));
-                    if (a < OPT_TRACK_REGS) {
-                        st.zero_hi[a] = uchar(k);
-                        if (k == 32u && c_sk == 3 && uint(c_ss) != a) {
-                            st.shift_kind[a] = 4; st.shift_src[a] = c_ss; st.shift_amt[a] = c_sa; st.shift_src_mod[a] = c_sm;
-                        } else if (k == 32u && c < OPT_TRACK_REGS && a != c) {
-                            st.shift_kind[a] = 5; st.shift_src[a] = uchar(c); st.shift_amt[a] = 0; st.shift_src_mod[a] = c_mod;
-                        }
-                    }
-                }
-            } else if (cc && opt_pow2_shift(as_type<ulong>(cv)) != 0u) {
-                uint bit = opt_pow2_shift(as_type<ulong>(cv));
-                uint fused_next = 0u;
-                if (opt_try_fuse_tbz(scratch_code, base, n, pc, a, b, bit, st, fused_next)) {
-                    pc = fused_next;
-                    return true;
-                }
-                if (a < OPT_TRACK_REGS && b_zh != 0 && c_zh != 0) st.zero_hi[a] = min(b_zh, c_zh);
-            } else if (bc && opt_pow2_shift(as_type<ulong>(bv)) != 0u) {
-                uint bit = opt_pow2_shift(as_type<ulong>(bv));
-                uint fused_next = 0u;
-                if (opt_try_fuse_tbz(scratch_code, base, n, pc, a, c, bit, st, fused_next)) {
-                    pc = fused_next;
-                    return true;
-                }
-                if (a < OPT_TRACK_REGS && b_zh != 0 && c_zh != 0) st.zero_hi[a] = min(b_zh, c_zh);
-            } else if (a < OPT_TRACK_REGS && b_zh != 0 && c_zh != 0) {
-                st.zero_hi[a] = min(b_zh, c_zh);
-            }
-        } else if (op == OP_BIT_OR || op == OP_BIT_XOR) {
-            if (cc && cv == 0L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
-            } else if (bc && bv == 0L) {
-                scratch_code[base + pc] = (a == c) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, c, 0u, 0);
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = c_zh;
-            } else if (a < OPT_TRACK_REGS && b_zh != 0 && c_zh != 0) {
-                st.zero_hi[a] = max(b_zh, c_zh);
-            }
-        } else if (op == OP_SHL || op == OP_SHR || op == OP_LSHR) {
-            if (cc) {
-                uint s = uint(as_type<ulong>(cv)) & 63u;
-                if (s == 0u) {
-                    scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-                    if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
-                } else {
-                    uint iop = (op == OP_SHL) ? OP_SHL_IMM : ((op == OP_SHR) ? OP_SHR_IMM : OP_LSHR_IMM);
-                    scratch_code[base + pc] = encode_insn(iop, a, b, 0u, int(s));
-                    if (a < OPT_TRACK_REGS) {
-                        if (iop == OP_SHL_IMM && b < OPT_TRACK_REGS && a != b) {
-                            st.shift_kind[a] = 3; st.shift_src[a] = uchar(b); st.shift_amt[a] = uchar(s); st.shift_src_mod[a] = b_mod;
-                        } else if (iop == OP_LSHR_IMM) {
-                            st.zero_hi[a] = (b_zh != 0) ? ((uint(b_zh) > s) ? uchar(uint(b_zh) - s) : 1) : uchar(64u - s);
-                            if (b < OPT_TRACK_REGS && a != b) {
-                                st.shift_kind[a] = 1; st.shift_src[a] = uchar(b); st.shift_amt[a] = uchar(s); st.shift_src_mod[a] = b_mod;
-                            }
-                        } else if (iop == OP_SHR_IMM && b_zh != 0 && b_zh < 64) {
-                            st.zero_hi[a] = (uint(b_zh) > s) ? uchar(uint(b_zh) - s) : 1;
-                            if (b_zh <= 32 && b < OPT_TRACK_REGS && a != b) {
-                                st.shift_kind[a] = 2; st.shift_src[a] = uchar(b); st.shift_amt[a] = uchar(s); st.shift_src_mod[a] = b_mod;
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (op == OP_BIT_BIC) {
-            if (b == c || (bc && bv == 0L) || (cc && cv == -1L)) {
-                scratch_code[base + pc] = encode_insn(OP_LOAD_IMM, a, 0u, 0u, 0);
-                if (a < OPT_TRACK_REGS) { opt_set_bit(st.const_bits, a); st.const_val[a] = 0L; st.zero_hi[a] = 1; }
-            } else if (cc && cv == 0L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
-            } else if (a < OPT_TRACK_REGS && b_zh != 0) {
-                st.zero_hi[a] = b_zh;
-            }
-        } else if (op == OP_ADD_SHL) {
-            if (cc && cv == 0L) {
-                scratch_code[base + pc] = (a == b) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, a, b, 0u, 0);
-                if (a < OPT_TRACK_REGS) st.zero_hi[a] = b_zh;
-            } else if (bc && bv == 0L && (as_type<uint>(imm) & 0x100u) == 0u) {
-                scratch_code[base + pc] = encode_insn(OP_SHL_IMM, a, c, 0u, int(as_type<uint>(imm) & 63u));
-            }
-        }
-        uint fused_npc = 0u;
-        if (opt_op(scratch_code[base + pc]) == op &&
-            opt_try_fuse_alu32(scratch_code, base, n, pc, op, a, b, c, mod_stamp, st, fused_npc)) {
-            pc = fused_npc;
-        }
-        return true;
-    }
-    return false;
+    return opt_step_alu_bin(scratch_code, base, n, pc, op, a, b, c, imm, mod_stamp, st);
 }

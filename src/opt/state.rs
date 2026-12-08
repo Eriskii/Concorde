@@ -2,9 +2,9 @@
 
 use crate::bytecode::*;
 
-use super::analysis::{OptMemState, insn_def, insn_reads, invalidate_reg, is_dead_from, replace_reg_reads};
-use super::inline_pass::{clr_bit, is_bit, set_bit};
-use super::{OPT_MAX_FN_INSNS, OPT_TRACK_REGS};
+use super::OPT_TRACK_REGS;
+use super::analysis::{OptMemState, insn_def, insn_reads, invalidate_reg, is_dead_from};
+use super::inline_pass::{clr_bit, is_bit};
 
 #[derive(Clone, Copy)]
 pub(super) struct SelectMatch {
@@ -393,7 +393,7 @@ pub(super) fn is_and_mask_redundant(
         if k >= 32 && uop == OP_ROR_IMM && uc != 0 && ub == cur_r {
             return true;
         }
-        if k >= 32 && is_alu32_op(uop) && uimm == 1 {
+        if k >= 32 && ((is_alu32_op(uop) && uimm == 1) || (uop == OP_XOR_SHIFT && ((uimm as u32) & 0x100) != 0)) {
             return true;
         }
         if hop == 0 && uop == OP_BIT_AND && found_u == first_non_nop {
@@ -435,278 +435,6 @@ pub(super) fn is_and_mask_redundant(
         return false;
     }
     false
-}
-
-/// Rotate `cnt` (`1` or `2`) non-branch instructions at `src_pc..src_pc+cnt` right before
-/// natural loop header `dst_pc` (`dst_pc < src_pc`, `src_pc + cnt <= back_pc`), remapping all
-/// relative branches in `0..live` so external entries run the hoisted preheader while loop
-/// backedges / `continue` jumps targeting `dst_pc` land on `dst_pc + cnt`.
-#[inline]
-fn hoist_range_before(
-    code: &mut [u64],
-    base: usize,
-    live: usize,
-    dst_pc: usize,
-    src_pc: usize,
-    back_pc: usize,
-    cnt: usize,
-) {
-    let w0 = code[base + src_pc];
-    let w1 = if cnt == 2 { code[base + src_pc + 1] } else { 0 };
-    let mut carry = w0;
-    for i in dst_pc..=src_pc {
-        let tmp = code[base + i];
-        code[base + i] = carry;
-        carry = tmp;
-    }
-    if cnt == 2 {
-        let mut carry2 = w1;
-        for i in (dst_pc + 1)..=(src_pc + 1) {
-            let tmp = code[base + i];
-            code[base + i] = carry2;
-            carry2 = tmp;
-        }
-    }
-    for new_pc in 0..live {
-        if new_pc >= dst_pc && new_pc < dst_pc + cnt {
-            continue;
-        }
-        let w = code[base + new_pc];
-        let (op, a, b, c, imm) = decode_insn(w);
-        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-            let old_pc = if new_pc >= dst_pc + cnt && new_pc < src_pc + cnt { new_pc - cnt } else { new_pc };
-            let old_t = (old_pc as i32) + imm;
-            let new_t = if old_t < (dst_pc as i32) {
-                old_t
-            } else if old_t == (dst_pc as i32) {
-                if old_pc >= dst_pc && old_pc <= back_pc { (dst_pc + cnt) as i32 } else { dst_pc as i32 }
-            } else if old_t < (src_pc as i32) {
-                old_t + (cnt as i32)
-            } else {
-                old_t
-            };
-            code[base + new_pc] = encode_insn(op, a, b, c, new_t - (new_pc as i32));
-        }
-    }
-}
-
-/// Inner-loop multi-word `OP_LOAD_IMM` / `OP_LOAD_HI32` LICM (1:1 mirror of `opt_hoist_loop_consts`).
-/// Runs right before Pass 3e (backedge inversion) while natural loops have canonical
-/// `hdr: OP_CMP_JZ/OP_TBZ -> back_pc+1; ...; back_pc: OP_JMP -> hdr` form.
-pub(super) fn hoist_loop_consts(code: &mut [u64], base: usize, live: usize, param_count: u32, max_reg_plus1: &mut u32) {
-    if live < 5 {
-        return;
-    }
-    let mut fn_has_call = false;
-    for pc in 0..live {
-        let op = (code[base + pc] & 0xFF) as u8;
-        if op == OP_CALL || op == OP_EXTERN_CALL {
-            fn_has_call = true;
-            break;
-        }
-    }
-    let reg_cap: u32 = if fn_has_call { 12 } else { 15 };
-    let mut tgt_bits = [0u32; 64];
-    let mut hoisted = 0usize;
-
-    for back_pc in 2..live {
-        if hoisted >= 4 {
-            break;
-        }
-        let (bop, _, _, _, bimm) = decode_insn(code[base + back_pc]);
-        if bop != OP_JMP || back_pc + 1 >= live {
-            continue;
-        }
-        let hdr_i = (back_pc as i32) + bimm;
-        if hdr_i < 0 {
-            continue;
-        }
-        let mut hdr = hdr_i as usize;
-        if hdr + 2 > back_pc {
-            continue;
-        }
-        let (hop, _, _, _, himm) = decode_insn(code[base + hdr]);
-        if !((hop == OP_CMP_JZ || hop == OP_TBZ) && (hdr as i32) + himm == (back_pc as i32) + 1) {
-            continue;
-        }
-        // Require call-free loop body + single-entry natural loop (no external jumps into `(hdr+1)..=back_pc`).
-        let mut loop_ok = true;
-        for q in hdr..=back_pc {
-            let qop = (code[base + q] & 0xFF) as u8;
-            if qop == OP_CALL || qop == OP_EXTERN_CALL {
-                loop_ok = false;
-                break;
-            }
-        }
-        if !loop_ok {
-            continue;
-        }
-        tgt_bits.fill(0);
-        for j in 0..live {
-            let (jop, _, _, _, jimm) = decode_insn(code[base + j]);
-            if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-                let t = (j as i32) + jimm;
-                if t >= 0 && (t as usize) < live {
-                    let tu = t as usize;
-                    set_bit(&mut tgt_bits, tu);
-                    if (j < hdr || j > back_pc) && tu > hdr && tu <= back_pc {
-                        loop_ok = false;
-                    }
-                }
-            }
-        }
-        if !loop_ok {
-            continue;
-        }
-
-        // Scan straight-line prefix of loop header block `(hdr + 1)..back_pc` for multi-word immediates.
-        let mut pc = hdr + 1;
-        while pc < back_pc && hoisted < 4 {
-            if is_bit(&tgt_bits, pc) {
-                break;
-            }
-            let w = code[base + pc];
-            let (op, dst, _, _, imm) = decode_insn(w);
-            if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ | OP_RET | OP_RET_VOID | OP_TRAP) {
-                break;
-            }
-            let has_hi32 = op == OP_LOAD_IMM && pc + 1 < back_pc && !is_bit(&tgt_bits, pc + 1) && {
-                let (nop, na, _, _, _) = decode_insn(code[base + pc + 1]);
-                nop == OP_LOAD_HI32 && na == dst
-            };
-            let cnt = if has_hi32 { 2usize } else { 1usize };
-            if op != OP_LOAD_IMM || (!has_hi32 && (-65536..=65535).contains(&imm)) {
-                pc += 1;
-                continue;
-            }
-
-            // Case 1 (0 extra regs): reuse `dst` if never read in `hdr..pc`, never redefined in `hdr..=back_pc`,
-            // no branch exits outside `hdr..=(back_pc + 1)`, and dead at loop exit `back_pc + 1`.
-            let mut did_hoist = false;
-            if (dst as u32) >= param_count {
-                let mut c1_ok = true;
-                for q in hdr..pc {
-                    if insn_reads(code[base + q], dst) {
-                        c1_ok = false;
-                        break;
-                    }
-                }
-                if c1_ok {
-                    for q in hdr..=back_pc {
-                        let qw = code[base + q];
-                        let (qop, qa, _, _, qimm) = decode_insn(qw);
-                        if !(q >= pc && q < pc + cnt)
-                            && (insn_def(qw) == Some(dst) || (qop == OP_LOAD_HI32 && qa == dst))
-                        {
-                            c1_ok = false;
-                            break;
-                        }
-                        if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-                            let qt = (q as i32) + qimm;
-                            if qt < (hdr as i32) || qt > ((back_pc + 1) as i32) {
-                                c1_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if c1_ok && is_dead_from(code, base, live, &tgt_bits, back_pc + 1, dst) {
-                    hoist_range_before(code, base, live, hdr, pc, back_pc, cnt);
-                    hdr += cnt;
-                    hoisted += 1;
-                    did_hoist = true;
-                }
-            }
-
-            // Case 2 (fresh HW reg `hreg` < `reg_cap`): single-entry single-exit live range `(pc+cnt)..=redef_pc`.
-            if !did_hoist && *max_reg_plus1 < reg_cap {
-                let mut redef_pc = usize::MAX;
-                let mut c2_ok = true;
-                let mut any_read = false;
-                for q in (pc + cnt)..back_pc {
-                    let qw = code[base + q];
-                    let (qop, qa, _, _, qimm) = decode_insn(qw);
-                    if qop == OP_LOAD_HI32 && qa == dst {
-                        c2_ok = false;
-                        break;
-                    }
-                    if insn_reads(qw, dst) {
-                        any_read = true;
-                    }
-                    if insn_def(qw) == Some(dst) {
-                        redef_pc = q;
-                        break;
-                    }
-                    if matches!(qop, OP_RET | OP_RET_VOID | OP_TRAP) {
-                        c2_ok = false;
-                        break;
-                    }
-                    if matches!(qop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-                        let qt = (q as i32) + qimm;
-                        if qt < ((pc + cnt) as i32) {
-                            c2_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if c2_ok && redef_pc != usize::MAX && any_read {
-                    // Verify all branches inside `(pc+cnt)..redef_pc` stay in `(pc+cnt)..=redef_pc`,
-                    // and no branch from outside enters `(pc+cnt)..redef_pc` (or `redef_pc` if it reads `dst`).
-                    let redef_reads = insn_reads(code[base + redef_pc], dst);
-                    for j in 0..live {
-                        let (jop, _, _, _, jimm) = decode_insn(code[base + j]);
-                        if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-                            let jt = (j as i32) + jimm;
-                            let in_reg = j >= pc + cnt && j < redef_pc;
-                            if in_reg {
-                                if jt < ((pc + cnt) as i32) || jt > (redef_pc as i32) {
-                                    c2_ok = false;
-                                    break;
-                                }
-                            } else if jt >= ((pc + cnt) as i32)
-                                && (jt < (redef_pc as i32) || (redef_reads && jt == (redef_pc as i32)))
-                            {
-                                c2_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if c2_ok {
-                        let hreg = *max_reg_plus1 as u8;
-                        *max_reg_plus1 += 1;
-                        code[base + pc] = encode_insn(OP_LOAD_IMM, hreg, 0, 0, imm);
-                        if has_hi32 {
-                            let (_, _, _, _, him) = decode_insn(code[base + pc + 1]);
-                            code[base + pc + 1] = encode_insn(OP_LOAD_HI32, hreg, 0, 0, him);
-                        }
-                        for q in (pc + cnt)..=redef_pc {
-                            code[base + q] = replace_reg_reads(code[base + q], dst, hreg);
-                        }
-                        hoist_range_before(code, base, live, hdr, pc, back_pc, cnt);
-                        hdr += cnt;
-                        hoisted += 1;
-                        did_hoist = true;
-                    }
-                }
-            }
-
-            if did_hoist {
-                tgt_bits.fill(0);
-                for j in 0..live {
-                    let (jop, _, _, _, jimm) = decode_insn(code[base + j]);
-                    if matches!(jop, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-                        let t = (j as i32) + jimm;
-                        if t >= 0 && (t as usize) < live {
-                            set_bit(&mut tgt_bits, t as usize);
-                        }
-                    }
-                }
-                pc += cnt;
-            } else {
-                pc += cnt;
-            }
-        }
-    }
 }
 
 #[inline]
@@ -771,92 +499,87 @@ pub(super) fn try_fuse_alu32(
     Some(npc)
 }
 
-/// Opt v9-C: Fuse adjacent `OP_LOAD64`/`OP_STORE64` pairs at offsets `(off, off+8)` into 1-insn `OP_LDP64`/`OP_STP64`.
-pub(super) fn fuse_ldp_stp(
-    code: &mut [u64],
+/// Opt v10-A: Fuse `OP_SHL/LSHR/SHR/ROR_IMM` + `OP_BIT_XOR` into 1-insn `OP_XOR_SHIFT` (`EOR <st> #sh`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fuse_xor_shift(
+    scratch_code: &mut [u64],
     base: usize,
-    live: usize,
-    old_to_new: &mut [u16; OPT_MAX_FN_INSNS],
-) -> usize {
-    if live < 2 || live > OPT_MAX_FN_INSNS {
-        return live;
+    n: usize,
+    pc: usize,
+    a: u8,
+    src: u8,
+    st_code: u32,
+    sh: u32,
+    is32_ror: bool,
+    src_zh: u8,
+    st: &OptIterState,
+) -> bool {
+    let mut np = pc + 1;
+    while np < n && (scratch_code[base + np] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, np) {
+        np += 1;
     }
-    let mut tgt_bits = [0u32; 64];
-    for pc in 0..live {
-        let (op, _, _, _, imm) = decode_insn(code[base + pc]);
-        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-            let t = (pc as i32) + imm;
-            if t >= 0 && (t as usize) < live {
-                set_bit(&mut tgt_bits, t as usize);
-            }
-        }
+    if np >= n || is_bit(&st.leader_bits, np) {
+        return false;
     }
-    let mut fused = false;
-    let mut pc = 0usize;
-    while pc + 1 < live {
-        if is_bit(&tgt_bits, pc + 1) {
-            pc += 1;
-            continue;
-        }
-        let (op0, a0, b0, _, imm0) = decode_insn(code[base + pc]);
-        let (op1, a1, b1, _, imm1) = decode_insn(code[base + pc + 1]);
-        if op0 == OP_LOAD64 && op1 == OP_LOAD64 && b0 == b1 && a0 != a1 && a0 != b0 && a1 != b0 {
-            if imm0 >= 0 && imm0 <= 504 && (imm0 & 7) == 0 && imm1 == imm0 + 8 {
-                code[base + pc] = encode_insn(OP_LDP64, a0, b0, a1, imm0);
-                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
-                fused = true;
-                pc += 2;
-                continue;
-            }
-            if imm1 >= 0 && imm1 <= 504 && (imm1 & 7) == 0 && imm0 == imm1 + 8 {
-                code[base + pc] = encode_insn(OP_LDP64, a1, b0, a0, imm1);
-                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
-                fused = true;
-                pc += 2;
-                continue;
-            }
-        } else if op0 == OP_STORE64 && op1 == OP_STORE64 && a0 == a1 {
-            if imm0 >= 0 && imm0 <= 504 && (imm0 & 7) == 0 && imm1 == imm0 + 8 {
-                code[base + pc] = encode_insn(OP_STP64, a0, b0, b1, imm0);
-                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
-                fused = true;
-                pc += 2;
-                continue;
-            }
-            if imm1 >= 0 && imm1 <= 504 && (imm1 & 7) == 0 && imm0 == imm1 + 8 {
-                code[base + pc] = encode_insn(OP_STP64, a0, b1, b0, imm1);
-                code[base + pc + 1] = encode_insn(OP_NOP, 0, 0, 0, 0);
-                fused = true;
-                pc += 2;
-                continue;
-            }
-        }
-        pc += 1;
+    let (nop, na, nb, nc, nimm) = decode_insn(scratch_code[base + np]);
+    if nop != OP_BIT_XOR || !((nb == a && nc != a) || (nc == a && nb != a)) {
+        return false;
     }
-    if !fused {
-        return live;
+    if na != a && !is_dead_from(scratch_code, base, n, &st.leader_bits, np + 1, a) {
+        return false;
     }
-    let mut live2 = 0usize;
-    for q in 0..live {
-        old_to_new[q] = live2 as u16;
-        if (code[base + q] & 0xFF) as u8 != OP_NOP {
-            live2 += 1;
+    let other = if nb == a { nc } else { nb };
+    let out_is32 = if is32_ror {
+        if nimm == 1
+            || ((other as usize) < OPT_TRACK_REGS
+                && st.zero_hi[other as usize] != 0
+                && st.zero_hi[other as usize] <= 32)
+        {
+            1u32
+        } else {
+            return false;
         }
+    } else if nimm == 0 {
+        0u32
+    } else if nimm == 1 && sh < 32 && (st_code == 0 || (st_code == 1 && src_zh != 0 && src_zh <= 32)) {
+        1u32
+    } else {
+        return false;
+    };
+    let fimm = ((sh & 63) | ((st_code & 3) << 6) | (out_is32 << 8)) as i32;
+    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+    scratch_code[base + np] = encode_insn(OP_XOR_SHIFT, na, other, src, fimm);
+    true
+}
+
+/// Opt v10-B: Fuse `OP_BOOL_NORM`/`OP_NOT` + `OP_ADD(imm==0)` into 1-MIR (`CMP+CSINC`) `OP_CINC`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_fuse_cinc(
+    scratch_code: &mut [u64],
+    base: usize,
+    n: usize,
+    pc: usize,
+    op: u8,
+    a: u8,
+    b: u8,
+    st: &OptIterState,
+) -> bool {
+    let mut np = pc + 1;
+    while np < n && (scratch_code[base + np] & 0xFF) as u8 == OP_NOP && !is_bit(&st.leader_bits, np) {
+        np += 1;
     }
-    let mut out_q = 0usize;
-    for q in 0..live {
-        let mut w = code[base + q];
-        let (op, a, b, c, imm) = decode_insn(w);
-        if op == OP_NOP {
-            continue;
-        }
-        if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-            let old_t = (q as i32) + imm;
-            let new_t = if old_t >= 0 && (old_t as usize) < live { old_to_new[old_t as usize] as usize } else { live2 };
-            w = encode_insn(op, a, b, c, (new_t as i32) - (out_q as i32));
-        }
-        code[base + out_q] = w;
-        out_q += 1;
+    if np >= n || is_bit(&st.leader_bits, np) {
+        return false;
     }
-    live2
+    let (nop, na, nb, nc, nimm) = decode_insn(scratch_code[base + np]);
+    if nop != OP_ADD || nimm != 0 || !((nb == a && nc != a) || (nc == a && nb != a)) {
+        return false;
+    }
+    if na != a && !is_dead_from(scratch_code, base, n, &st.leader_bits, np + 1, a) {
+        return false;
+    }
+    let other = if nb == a { nc } else { nb };
+    scratch_code[base + pc] = encode_insn(OP_NOP, 0, 0, 0, 0);
+    scratch_code[base + np] = encode_insn(OP_CINC, na, other, b, if op == OP_NOT { 1 } else { 0 });
+    true
 }

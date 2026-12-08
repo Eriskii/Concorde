@@ -3,7 +3,7 @@
 use super::OPT_TRACK_REGS;
 use super::analysis::{OptIterState, invalidate_reg, is_dead_from, resolve_copy};
 use super::inline_pass::{fits_i32, is_bit, set_bit, val_bit_width};
-use super::state::{is_and_mask_redundant, try_fuse_tbz};
+use super::state::{is_and_mask_redundant, try_fuse_cinc, try_fuse_tbz, try_fuse_xor_shift};
 use crate::bytecode::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -169,6 +169,8 @@ fn step_alu_inner(
                 || op == OP_LOAD_IDX8
                 || op == OP_BIT_BIC
                 || op == OP_ADD_SHL
+                || op == OP_XOR_SHIFT
+                || op == OP_CINC
                 || (op >= OP_UDIV && op <= OP_FDIV)
                 || (op >= OP_FEQ && op <= OP_FGE) =>
             {
@@ -545,6 +547,9 @@ fn step_alu_inner(
                                 return true;
                             }
                         }
+                        if try_fuse_xor_shift(scratch_code, base, n, pc, a, b, 0, s, false, b_zh, st) {
+                            return true;
+                        }
                     }
                     if au < OPT_TRACK_REGS && s > 0 && bu < OPT_TRACK_REGS && a != b {
                         st.shift_kind[au] = 3;
@@ -555,6 +560,9 @@ fn step_alu_inner(
                 }
                 OP_LSHR_IMM => {
                     let s = uimm & 63;
+                    if s > 0 && try_fuse_xor_shift(scratch_code, base, n, pc, a, b, 1, s, false, b_zh, st) {
+                        return true;
+                    }
                     if au < OPT_TRACK_REGS {
                         if b_zh != 0 {
                             st.zero_hi[au] = if (b_zh as u32) > s { (b_zh as u32 - s) as u8 } else { 1 };
@@ -571,6 +579,9 @@ fn step_alu_inner(
                 }
                 OP_SHR_IMM => {
                     let s = uimm & 63;
+                    if s > 0 && try_fuse_xor_shift(scratch_code, base, n, pc, a, b, 2, s, false, b_zh, st) {
+                        return true;
+                    }
                     if au < OPT_TRACK_REGS && b_zh != 0 && b_zh < 64 {
                         st.zero_hi[au] = if (b_zh as u32) > s { (b_zh as u32 - s) as u8 } else { 1 };
                         if s > 0 && b_zh <= 32 && bu < OPT_TRACK_REGS && a != b {
@@ -582,9 +593,22 @@ fn step_alu_inner(
                     }
                 }
                 OP_ROR_IMM => {
+                    let src = if c != 0
+                        && b_sk == 5
+                        && (b_ss as usize) < OPT_TRACK_REGS
+                        && st.last_mod_pc[b_ss as usize] == b_sm
+                    {
+                        b_ss
+                    } else {
+                        b
+                    };
+                    let s = if c != 0 { uimm & 31 } else { uimm & 63 };
+                    if try_fuse_xor_shift(scratch_code, base, n, pc, a, src, 3, s, c != 0, b_zh, st) {
+                        return true;
+                    }
                     if c != 0 {
-                        if b_sk == 5 && (b_ss as usize) < OPT_TRACK_REGS && st.last_mod_pc[b_ss as usize] == b_sm {
-                            scratch_code[base + pc] = encode_insn(OP_ROR_IMM, a, b_ss, c, imm);
+                        if src != b {
+                            scratch_code[base + pc] = encode_insn(OP_ROR_IMM, a, src, c, imm);
                         }
                         if au < OPT_TRACK_REGS {
                             st.zero_hi[au] = 32;
@@ -715,8 +739,10 @@ fn step_alu_inner(
                         scratch_code[base + np] = encode_insn(OP_BIT_BIC, na, other, b, nimm);
                     }
                 }
-            } else if matches!(op, OP_NOT | OP_BOOL_NORM) && (a as usize) < OPT_TRACK_REGS {
-                st.zero_hi[a as usize] = 1;
+            } else if matches!(op, OP_NOT | OP_BOOL_NORM) {
+                if !try_fuse_cinc(scratch_code, base, n, pc, op, a, b, st) && (a as usize) < OPT_TRACK_REGS {
+                    st.zero_hi[a as usize] = 1;
+                }
             }
             return true;
         }
@@ -764,7 +790,13 @@ fn step_alu_inner(
             return true;
         }
 
-        if (op >= OP_ADD && op <= OP_SHR) || (op >= OP_UDIV && op <= OP_LSHR) || op == OP_BIT_BIC || op == OP_ADD_SHL {
+        if (op >= OP_ADD && op <= OP_SHR)
+            || (op >= OP_UDIV && op <= OP_LSHR)
+            || op == OP_BIT_BIC
+            || op == OP_ADD_SHL
+            || op == OP_XOR_SHIFT
+            || op == OP_CINC
+        {
             if let Some(next_pc) =
                 super::pass_alu_bin::step_alu_binop(scratch_code, base, n, pc, op, a, b, c, imm, mod_stamp, st)
             {

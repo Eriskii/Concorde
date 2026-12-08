@@ -833,12 +833,49 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                     pc += 1;
                 }
             }
+            OP_XOR_SHIFT => {
+                let u = imm as u32;
+                let st = (u >> 6) & 3;
+                let is32 = (u >> 8) & 1;
+                if is32 != 0 {
+                    let sh = u & 31;
+                    let b32 = regs[fp + b] as u32;
+                    let c32 = regs[fp + c] as u32;
+                    let sc = match st {
+                        0 => c32.wrapping_shl(sh),
+                        1 => c32.wrapping_shr(sh),
+                        2 => (c32 as i32).wrapping_shr(sh) as u32,
+                        _ => c32.rotate_right(sh),
+                    };
+                    regs[fp + a] = (b32 ^ sc) as u64 as i64;
+                } else {
+                    let sh = u & 63;
+                    let b64 = regs[fp + b] as u64;
+                    let c64 = regs[fp + c] as u64;
+                    let sc = match st {
+                        0 => c64.wrapping_shl(sh),
+                        1 => c64.wrapping_shr(sh),
+                        2 => (c64 as i64).wrapping_shr(sh) as u64,
+                        _ => c64.rotate_right(sh),
+                    };
+                    regs[fp + a] = (b64 ^ sc) as i64;
+                }
+                pc += 1;
+            }
+            OP_CINC => {
+                let inc = if imm != 0 { i64::from(regs[fp + c] == 0) } else { i64::from(regs[fp + c] != 0) };
+                regs[fp + a] = regs[fp + b].wrapping_add(inc);
+                pc += 1;
+            }
             OP_CALL => {
                 let target_pc = (imm as u32) as usize;
                 let dst_abs = fp + a;
-                let new_fp = fp + b;
+                let new_fp = fp + 256;
                 if new_fp + 256 > regs.len() {
                     regs.resize(new_fp + 4096, 0);
+                }
+                for i in 0..c {
+                    regs[new_fp + i] = regs[fp + b + i];
                 }
                 frames.push(CallFrame { ret_pc: pc + 1, old_fp: fp, old_sp: sp, dst_abs });
                 fp = new_fp;

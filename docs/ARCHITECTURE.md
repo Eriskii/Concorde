@@ -1,0 +1,140 @@
+# ErisRustCompiler v2 architecture
+
+Status: rebuild started 2026-12-08. The v1 code in `src/` (Gemini's) is frozen and will be deleted once v2
+passes the 39 programs in `examples/`. Nothing new goes into `src/`.
+
+## Goal and finish line
+
+A complete Rust compiler whose passes run on the Apple GPU (Metal), measured against `rustc 1.99.1`:
+
+1. Compile the real `core`, `alloc` and `std` from the toolchain's `rust-src` (1.99.1).
+2. Compile real crates.io crates.
+3. Pass rustc's own test suite (`tests/ui` at tag 1.99.1).
+4. Self-host.
+
+Targets: macOS ARM64 (Mach-O) first. Keep the design open to Linux and x86-64 later: nothing target-specific
+above codegen.
+
+## Principles
+
+1. **External oracles, held-out corpora.** Each stage is tested against something we did not write: `proc-macro2`
+   (tokens), `syn` (syntax), `rustc` (everything else, by differential compile-and-run). Progress is measured on
+   corpora we never tune against (rust-src, `tests/ui`, crates). No hand-picked showcase programs.
+2. **GPU first.** Every pass over program data is a Metal kernel. The CPU does file I/O, orchestration, kernel
+   launches, and reading back small counts. A CPU pass over program data needs an entry under "CPU exceptions"
+   below with the reason; there are none yet.
+3. **No mirrored CPU twins.** v1 hand-ported every kernel to Rust and called the agreement a test. Don't. A CPU
+   reference is allowed only as a tiny test helper for a primitive (e.g. scan), never for a compiler stage.
+4. **Flat data.** Struct-of-arrays in `StorageModeShared` buffers, `u32` indices, no pointers. Names are interned
+   symbol ids. A hash is only ever a hash-table key followed by a full equality check.
+5. **Measure → scan → emit** for every variable-size output: count per item, exclusive scan, write at offsets.
+6. **No silent caps.** If a kernel needs a bounded resource (an explicit stack, a per-item scratch slice), overflow
+   is detected and reported as a compile error naming the limit, and the bound is generous. Dropping data on
+   overflow is a bug.
+7. **Deterministic.** Same input → byte-identical output, every run. Atomics may race for slots but the ids and
+   order we expose must not depend on the race (e.g. intern symbols by rank of first occurrence).
+8. **Small kernels.** Metal has no offline compiler here (no Xcode), so shaders compile at runtime. v1's giant
+   libraries took 7+ minutes and 18 GB in `MTLCompilerService`. Rules: one stage = several small libraries; no
+   `noinline` mega-functions; no recursion (Metal forbids it anyway); large per-thread state lives in device
+   memory, not `thread` arrays. Each library must compile in under 1 s; every crate has a test that asserts it.
+9. **Small files.** Target ≤ 400 lines per file, hard limit 600. One concern per file. No `pass_v15`-style files.
+10. **Honest numbers.** Benchmarks time the whole pipeline the user would run, cold, and say what was measured.
+
+## Workspace layout
+
+```
+crates/
+  eris-gpu       Metal context, buffers, batches; primitives: scan, compaction, radix sort, segmented ops
+  eris-lex       source files -> token stream + symbol table (GPU)
+  eris-syntax    token trees, AST arena, parser (GPU)
+  eris-testkit   corpora (rust-src, tests/ui, crates), rustc differential runner, reports
+  -- later --
+  eris-expand    cfg, macro_rules, builtin macros, derives, proc macros (via our own JIT)
+  eris-resolve   module tree, imports, path resolution
+  eris-ty        type collection, inference, trait solving, const eval
+  eris-mir       typed MIR (CFG, places, drops, unwind) and MIR building
+  eris-borrowck  NLL / Polonius over MIR
+  eris-mono      monomorphization collection
+  eris-codegen   ARM64 from MIR (reuses v1's instruction encoders)
+  eris-link      Mach-O writer, codesign, libSystem dynamic linking (reuses v1's Mach-O + codesign)
+  eris-driver    CLI
+```
+
+Each crate's shaders live in `crates/<name>/shaders/`, registered into the shared `MetalContext` by a `register`
+function. Pipelines are looked up by kernel name, so kernel names are prefixed with the crate (`lex_`, `syn_`, ...).
+
+## Shared source model
+
+The driver loads all files of a crate into one byte buffer `src: [u8]`. `file_start: [u32]` has `n_files + 1`
+entries; file `f` is `src[file_start[f]..file_start[f+1]]`. Tokens never cross a file boundary. All spans are byte
+offsets into `src`.
+
+## Token contract (eris-lex output)
+
+One entry per token, struct-of-arrays, in source order:
+
+| buffer   | type | meaning |
+| -------- | ---- | ------- |
+| `kind`   | u8   | `TokenKind` below |
+| `flags`  | u8   | bit 0 `JOINT` (punct immediately followed by punct), bit 1 `RAW` (raw ident/lifetime), bits 2-3 doc style |
+| `lo`,`hi`| u32  | byte range in `src` (doc comments: the whole comment) |
+| `aux`    | u32  | Ident/Lifetime: symbol id. Literals: suffix symbol id or `NO_SYM`. Punct: the ASCII char. Error: error code |
+
+`TokenKind`: `Ident`, `Lifetime`, `LitInt`, `LitFloat`, `LitChar`, `LitByte`, `LitStr`, `LitByteStr`, `LitCStr`,
+`LitRawStr`, `LitRawByteStr`, `LitRawCStr`, `Punct`, `OpenParen`, `CloseParen`, `OpenBracket`, `CloseBracket`,
+`OpenBrace`, `CloseBrace`, `DocComment`, `Error`. Whitespace and plain comments are dropped.
+
+Punctuation is single-character with a `JOINT` flag, exactly like `proc_macro`. The parser glues `::`, `->`, `>>=`
+etc. and can split them again (`Vec<Vec<u8>>`). This also matches what `macro_rules` needs. Lexing follows
+`rustc_lexer` exactly, including its quirks (`x.0.1` lexes `0.1` as a float; the parser splits it, like rustc).
+
+Symbols: `sym_lo`, `sym_hi` (u32) per symbol give one occurrence of its text. Keywords and other well-known names
+have fixed, pre-seeded ids listed in `eris-lex/src/sym.rs`. `r#fn` has the symbol of `fn` plus the `RAW` flag.
+Ids beyond the pre-seeded ones are assigned by rank of first occurrence (deterministic).
+
+## Syntax (eris-syntax)
+
+1. **Token trees:** delimiter depth by scan, matching open/close pairs in parallel. Output `tree_match: [u32]`.
+   Unbalanced delimiters are errors.
+2. **AST:** one flat arena, pre-order. Per node: `kind: u16`, `parent: u32`, `size: u32` (subtree size, so
+   children are contiguous and skippable), `tok_lo`/`tok_hi`, and a `u32` payload whose meaning depends on kind.
+   The node-kind list and payload meanings are documented in `crates/eris-syntax/AST.md`. It covers all stable
+   Rust 1.99 syntax plus the nightly syntax used by `rust-src/library`.
+3. **Parsing on the GPU, two levels:**
+   - Units are items. A first dispatch parses item headers in parallel. Fn bodies, and other large brace groups
+     found by headers, become new units for a second dispatch, so parallelism tracks the number of bodies, not
+     files.
+   - Each unit is parsed by one thread running a table-driven pushdown parser with an explicit stack in device
+     memory.
+   - Output sizes are measured, scanned, then emitted.
+   - A later upgrade can replace per-unit threads with LLP-style fully parallel parsing (Pareas, Voetter et al.
+     2022) once the AST format is stable.
+4. Oracle: `syn` (full) parses the same file; both ASTs print to a canonical s-expression form and must match.
+   Files `syn` rejects (some nightly syntax) are reported separately, not skipped silently.
+
+## Later stages (designed when we reach them)
+
+- **Expansion:** fixpoint rounds; each round expands every ready invocation in parallel, re-lexes or re-parses
+  only the produced fragments, and re-resolves.
+- **Names:** module tree plus import resolution as a parallel fixpoint; path resolution parallel per body.
+- **Types:** item signatures in parallel per item, then inference per body (one thread or threadgroup per body).
+  Global impl and trait tables are read-only GPU hash tables, and the trait solver uses an explicit stack.
+  Const eval is a MIR interpreter on the GPU.
+- **MIR:** typed CFG with places, drops and unwinding; borrowck as per-body bitset dataflow.
+- **Mono and codegen:** mono as a worklist fixpoint; codegen per function (measure → scan → emit); Mach-O
+  linking against libSystem (std needs libc).
+
+## CPU exceptions
+
+None yet. Add an entry here (stage, reason, plan to remove) before landing any CPU pass over program data.
+
+## Working rules for agents
+
+- Work only inside your assigned crate(s). Do not edit `src/` (v1), other crates, or this file. Propose contract
+  changes in your report instead.
+- Do not commit; the lead reviews and commits.
+- Never run the v1 binary (`target/release/erisrustcompiler`): its shader compile can take 18 GB.
+- If a Metal compile takes more than a few seconds, stop and shrink the kernel. Check `MTLCompilerService` RSS with
+  `ps` if in doubt.
+- `cargo` is not on PATH; use `export PATH="$(dirname $(rustup which cargo)):$PATH"`.
+- Run `cargo fmt` (120 columns, from the monorepo `rustfmt.toml`) and keep `cargo clippy` clean for your crate.

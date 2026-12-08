@@ -28,6 +28,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eris-gpu"
+version = "0.1.0"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
 name = "erisrustcompiler"
 version = "0.1.0"
 dependencies = [
@@ -93,3 +102,35 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation",
 ]
+
+[[patch.unused]]
+name = "erisforge"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erisgis"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erisagentauth"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "erisharness"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erissandbox"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "erisdecisionengine"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "eris-inject"
+version = "0.1.2"
+
+[[patch.unused]]
+name = "eris-inject-payload"
+version = "0.1.2"

@@ -33,14 +33,19 @@ above codegen.
 - **Demand-driven.** Everything is lexed, matched and header-parsed, because that's cheap and needed for name
   lookup. Bodies are parsed, typed and compiled only if reachable from `main`. Hello-world must not pay for all
   of std.
-- **Zero-copy I/O.** Source files are mmapped and wrapped as Metal buffers without copying. The output executable
-  is an mmapped file the GPU writes directly, including the code-signature page hashes (SHA-256 per page is
-  embarrassingly parallel).
+- **I/O.** Sources are read with parallel `load_files` straight into one Metal buffer; measured faster than mmap,
+  because the driver wires mmapped pages on first GPU use (~8 ms per 64 MiB). The output executable *is* an
+  mmapped file the GPU writes directly (2.3 ms vs 12 ms for buffer + `fs::write` at 64 MiB), including the
+  code-signature page hashes (SHA-256 per page is embarrassingly parallel).
+- **Overlap fixed costs.** Metal device creation is 25-35 ms and the first submit ~3 ms in a fresh process. Start
+  both on a thread at process start, overlapped with file I/O, and `prewarm` pipelines in parallel immediately.
 - **Copy-and-patch codegen.** Machine-code stencils per IR operation are produced once at build time (clang and
   our own assembler are fine at build time). At compile time the GPU does measure → scan → copy → patch. There is
   no instruction selection or register allocation search on the critical path.
-- **Few round trips.** Stages are encoded into as few command buffers as possible. Sizes are read back only when
-  unavoidable; prefer worst-case-bounded allocation plus an overflow flag over a CPU sync.
+- **Few round trips.** A CPU round trip costs ~0.2 ms; a dependent dispatch ~1 us. Stages encode into one
+  command buffer, with counts kept on the GPU (`Len::device` + indirect dispatch, ~4.5 us per op). Read sizes
+  back only when unavoidable; prefer worst-case-bounded allocation plus a GPU overflow flag.
+- **Release builds only** for benchmarks and timing (debug objc2 adds ~1 s to device creation).
 - **Measure every stage** in a per-run timing breakdown, so the critical path is always visible.
 
 ## Principles
@@ -64,7 +69,10 @@ above codegen.
 8. **Small kernels.** Metal has no offline compiler here (no Xcode), so shaders compile at runtime. v1's giant
    libraries took 7+ minutes and 18 GB in `MTLCompilerService`. Rules: one stage = several small libraries; no
    `noinline` mega-functions; no recursion (Metal forbids it anyway); large per-thread state lives in device
-   memory, not `thread` arrays. Each library must compile in under 1 s; every crate has a test that asserts it.
+   memory, not `thread` arrays. Each library must compile in under 1 s cold, built in isolation with
+   `set_source_salt` (Metal's on-disk cache otherwise hides compile cost); every crate has a test that asserts it.
+   Libraries are declared lazily and built in parallel with `prewarm`. Benchmarks state whether the shader cache
+   was warm.
 9. **Small files.** Target ≤ 400 lines per file, hard limit 600. One concern per file. No `pass_v15`-style files.
 10. **Honest numbers.** Benchmarks time the whole pipeline the user would run, cold, and say what was measured.
 11. **Intermediate oracles are dev tools.** Matching `syn`/`proc-macro2` helps debugging. Internal formats are

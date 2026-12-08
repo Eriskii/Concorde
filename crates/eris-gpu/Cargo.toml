@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+block2 = "0.6"
+libc = "0.2"
 objc2.workspace = true
 objc2-foundation.workspace = true
-objc2-metal.workspace = true
+objc2-metal = { workspace = true, features = ["block2"] }

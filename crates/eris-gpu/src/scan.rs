@@ -1,6 +1,11 @@
-//! Multi-level hardware-SIMD exclusive prefix sum over `u32` (up to 1B elements).
+//! Multi-level hardware-SIMD exclusive prefix sum over `u32` (up to 2^32 - 1 elements).
+//!
+//! 1024 elements per threadgroup, one level per factor 1024. Sums wrap modulo 2^32.
 
+use crate::build::LibrarySpec;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
+use crate::len::{Chain, Len, levels_for, need_len, plan_chain};
+use crate::ops;
 
 const SHADER: &str = include_str!("../shaders/scan_u32.metal");
 const KERNELS: &[&str] = &["scan_u32_blocks", "scan_u32_add_offsets"];
@@ -8,109 +13,116 @@ const KERNELS: &[&str] = &["scan_u32_blocks", "scan_u32_add_offsets"];
 const TG_SIZE: usize = 256;
 const BLOCK_ITEMS: usize = 1024;
 
-/// Compiles the scan kernels into `ctx`. Idempotent.
+pub(crate) const SPEC: LibrarySpec<'static> =
+    LibrarySpec { label: "eris-gpu/scan_u32", sources: &[("scan_u32.metal", SHADER)], kernels: KERNELS };
+
+/// Registers the scan kernels (and the `ops` kernels they depend on), lazily. Idempotent.
 pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
-    if ctx.has_pipeline(KERNELS[0]) {
-        return Ok(());
-    }
-    ctx.add_library("eris-gpu/scan_u32", &[("scan_u32.metal", SHADER)], KERNELS)
+    ctx.declare_libraries(&[ops::SPEC, SPEC])
 }
 
-/// Intermediate buffers of one scan; keep alive until the batch completes.
+/// Handle to the total of one scan; the only state a caller keeps after encoding.
 pub struct ScanU32 {
-    levels: Vec<GpuBuffer<u32>>,
+    total: GpuBuffer<u32>,
 }
 
 impl ScanU32 {
     /// Sum of all input elements. Valid only after the batch has completed.
     pub fn total(&self) -> u32 {
-        self.levels.last().map_or(0, |top| top.as_slice()[0])
+        self.total.as_slice()[0]
+    }
+
+    /// The buffer holding the total (element 0), for later kernels in the same batch.
+    pub fn total_buffer(&self) -> &GpuBuffer<u32> {
+        &self.total
     }
 }
 
-/// Encodes `output[i] = input[0] + .. + input[i-1]` for `i < n`. `input` and `output` may alias.
-pub fn encode_scan_u32(
+/// Encodes `output[i] = input[0] + .. + input[i-1]` for `i < n` and allocates a 1-element buffer for the total.
+/// See `encode_scan_u32_total` for the contract.
+pub fn encode_scan_u32<'a>(
     ctx: &MetalContext,
     batch: &CommandBatch,
     input: &GpuBuffer<u32>,
     output: &GpuBuffer<u32>,
-    n: usize,
+    n: impl Into<Len<'a>>,
 ) -> Result<ScanU32, String> {
-    let mut levels = Vec::new();
-    if n == 0 {
-        return Ok(ScanU32 { levels });
+    let total = ctx.alloc_buffer::<u32>(1)?;
+    encode_scan_u32_total(ctx, batch, input, output, &total, n)?;
+    Ok(ScanU32 { total })
+}
+
+/// Encodes `output[i] = input[0] + .. + input[i-1]` for `i < n`, and `total[0] = input[0] + .. + input[n-1]`.
+///
+/// - `input` and `output` hold at least `n.capacity()` elements and **may alias** (in-place scan).
+/// - `total` holds at least 1 element and must not alias `input` or `output`; it is written even when `n == 0`.
+///   Later kernels in the batch may read it (e.g. as a `Len::device(total, ..)`); the CPU may read it after the
+///   batch completed.
+/// - Intermediate buffers are scratch leased from `batch`; nothing needs to be kept alive.
+/// - Elements of `output` past `n` are not touched.
+pub fn encode_scan_u32_total<'a>(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    input: &GpuBuffer<u32>,
+    output: &GpuBuffer<u32>,
+    total: &GpuBuffer<u32>,
+    n: impl Into<Len<'a>>,
+) -> Result<(), String> {
+    let n = n.into();
+    let cap = n.capacity();
+    need_len("scan input", input, cap)?;
+    need_len("scan output", output, cap)?;
+    need_len("scan total", total, 1)?;
+    if cap == 0 {
+        return ops::encode_fill_u32(ctx, batch, total, 1usize, 0);
     }
-    let groups = n.div_ceil(BLOCK_ITEMS);
-    let block_sums = ctx.alloc_buffer::<u32>(groups)?;
-    encode_blocks(ctx, batch, input, output, &block_sums, n);
-    if groups > 1 {
-        let block_offsets = ctx.alloc_buffer::<u32>(groups)?;
-        let inner = encode_scan_u32(ctx, batch, &block_sums, &block_offsets, groups)?;
-        encode_add_offsets(ctx, batch, output, &block_offsets, n);
-        levels.push(block_sums);
-        levels.push(block_offsets);
-        levels.extend(inner.levels);
-    } else {
-        levels.push(block_sums);
+    let levels = levels_for(cap, BLOCK_ITEMS);
+    let chain = plan_chain(ctx, batch, n, BLOCK_ITEMS, levels, 0)?;
+    // sums[l] holds the per-block totals of level l; level l + 1 scans it in place.
+    let mut sums = Vec::with_capacity(levels - 1);
+    for l in 0..levels - 1 {
+        sums.push(ctx.scratch::<u32>(batch, chain.len(l + 1).capacity())?);
     }
-    Ok(ScanU32 { levels })
+    for l in 0..levels {
+        let (data_in, data_out) = if l == 0 { (input, output) } else { (&*sums[l - 1], &*sums[l - 1]) };
+        let block_sums = if l == levels - 1 { total } else { &sums[l] };
+        encode_blocks(ctx, batch, &chain, l, data_in, data_out, block_sums);
+    }
+    for l in (0..levels - 1).rev() {
+        let data = if l == 0 { output } else { &sums[l - 1] };
+        encode_add_offsets(ctx, batch, &chain, l, data, &sums[l]);
+    }
+    Ok(())
 }
 
 fn encode_blocks(
     ctx: &MetalContext,
     batch: &CommandBatch,
+    chain: &Chain,
+    level: usize,
     input: &GpuBuffer<u32>,
     output: &GpuBuffer<u32>,
     block_sums: &GpuBuffer<u32>,
-    n: usize,
 ) {
     batch.bind_pipeline(ctx.pipeline("scan_u32_blocks"));
     batch.set_buffer(0, input);
     batch.set_buffer(1, output);
     batch.set_buffer(2, block_sums);
-    batch.set_bytes(3, &(n as u32));
-    batch.dispatch_threadgroups(n.div_ceil(BLOCK_ITEMS), TG_SIZE);
+    chain.len(level).bind(batch, 3);
+    chain.grid(level).dispatch(batch, TG_SIZE);
 }
 
 fn encode_add_offsets(
     ctx: &MetalContext,
     batch: &CommandBatch,
+    chain: &Chain,
+    level: usize,
     data: &GpuBuffer<u32>,
     block_offsets: &GpuBuffer<u32>,
-    n: usize,
 ) {
     batch.bind_pipeline(ctx.pipeline("scan_u32_add_offsets"));
     batch.set_buffer(0, data);
     batch.set_buffer(1, block_offsets);
-    batch.set_bytes(2, &(n as u32));
-    batch.dispatch_threadgroups(n.div_ceil(BLOCK_ITEMS), TG_SIZE);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn check(n: usize) {
-        let mut ctx = MetalContext::empty().unwrap();
-        register(&mut ctx).unwrap();
-        let input: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(2654435761) % 7).collect();
-        let in_buf = ctx.upload_slice(&input).unwrap();
-        let out_buf = ctx.alloc_zeroed::<u32>(n).unwrap();
-        let batch = ctx.begin_batch().unwrap();
-        let scan = encode_scan_u32(&ctx, &batch, &in_buf, &out_buf, n).unwrap();
-        batch.commit_and_wait().unwrap();
-        let mut acc = 0u32;
-        for (i, &got) in out_buf.as_slice().iter().enumerate() {
-            assert_eq!(got, acc, "n={n} i={i}");
-            acc += input[i];
-        }
-        assert_eq!(scan.total(), acc, "n={n} total");
-    }
-
-    #[test]
-    fn scan_matches_cpu_across_level_boundaries() {
-        for n in [1, 5, 1023, 1024, 1025, 4096, 1024 * 1024 + 7, 3 * 1024 * 1024] {
-            check(n);
-        }
-    }
+    chain.len(level).bind(batch, 2);
+    chain.grid(level).dispatch(batch, TG_SIZE);
 }

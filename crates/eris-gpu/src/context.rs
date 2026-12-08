@@ -1,94 +1,90 @@
 //! Pure-Rust Apple Metal compute runtime over `objc2-metal`.
 //!
-//! Uses `MTLResourceStorageModeShared` unified memory buffers on Apple Silicon
-//! for zero-copy CPU/GPU access and hardware GPU timestamping.
+//! Uses `MTLResourceStorageModeShared` unified memory buffers on Apple Silicon for zero-copy CPU/GPU access and
+//! hardware GPU timestamping. Every library and pipeline compile is timed (see `registry`), and scratch memory is
+//! pooled (see `scratch`).
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::rc::Rc;
+use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSize,
 };
+
+pub use crate::buffer::GpuBuffer;
+use crate::build::{Libraries, LibrarySpec};
+use crate::registry::{LibraryReport, format_report};
+use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
+
+/// One-time costs paid when the context is created.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartupReport {
+    pub device_ms: f64,
+    pub queue_ms: f64,
+}
 
 pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pipelines: HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    libs: Libraries,
+    startup: StartupReport,
+    pub(crate) pool: SharedPool,
 }
 
-/// Typed wrapper over a unified-memory `MTLBuffer` (`StorageModeShared`).
-pub struct GpuBuffer<T: Copy> {
-    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
-    len: usize,
-    _marker: PhantomData<T>,
-}
-
-impl<T: Copy> GpuBuffer<T> {
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn byte_len(&self) -> usize {
-        self.len * std::mem::size_of::<T>()
-    }
-
-    pub fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.raw
-    }
-
-    pub fn as_slice(&self) -> &[T] {
-        if self.len == 0 {
-            return &[];
-        }
-        let ptr = self.raw.contents().as_ptr() as *const T;
-        unsafe { std::slice::from_raw_parts(ptr, self.len) }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        if self.len == 0 {
-            return &mut [];
-        }
-        let ptr = self.raw.contents().as_ptr() as *mut T;
-        unsafe { std::slice::from_raw_parts_mut(ptr, self.len) }
-    }
-
-    pub fn zero(&mut self) {
-        if self.len == 0 {
-            return;
-        }
-        let ptr = self.raw.contents().as_ptr() as *mut u8;
-        unsafe {
-            std::ptr::write_bytes(ptr, 0, self.byte_len());
-        }
-    }
-}
-
+/// An open command buffer with one compute encoder. Dispatches run in encode order.
 pub struct CommandBatch {
     cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    pool: SharedPool,
+    pub(crate) leases: RefCell<BatchLeases>,
+    dispatches: Cell<u32>,
+    committed: Cell<bool>,
+}
+
+impl Drop for CommandBatch {
+    /// A batch dropped without `commit` (an encode error, say) is abandoned: its encoder is ended, since Metal
+    /// aborts on a command buffer released with an open encoder, and nothing is submitted.
+    fn drop(&mut self) {
+        if !self.committed.get() {
+            self.enc.endEncoding();
+        }
+    }
+}
+
+/// A committed batch. `wait` blocks until the GPU finished and returns the GPU execution time in ms.
+#[must_use = "a committed batch must be waited on before its results are read"]
+pub struct PendingBatch {
+    cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    pool: SharedPool,
+    leases: BatchLeases,
+    dispatches: u32,
 }
 
 impl CommandBatch {
+    /// Makes `pso` the pipeline of the following dispatches (get it from `MetalContext::pipeline`).
     pub fn bind_pipeline(&self, pso: &ProtocolObject<dyn MTLComputePipelineState>) {
         self.enc.setComputePipelineState(pso);
     }
 
+    /// Binds `buf` at buffer slot `index` for the following dispatches. The command buffer retains it.
     pub fn set_buffer<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>) {
+        self.set_buffer_offset(index, buf, 0);
+    }
+
+    /// Binds `buf` starting `byte_offset` bytes in (must be a multiple of 4; 16 or more is safest for vectors).
+    pub fn set_buffer_offset<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>, byte_offset: usize) {
         unsafe {
-            self.enc.setBuffer_offset_atIndex(Some(buf.raw()), 0, index);
+            self.enc.setBuffer_offset_atIndex(Some(buf.raw()), byte_offset, index);
         }
     }
 
+    /// Binds a copy of `val` (at most 4 KiB) at buffer slot `index`; a kernel reads it as `constant T&`.
     pub fn set_bytes<T: Copy>(&self, index: usize, val: &T) {
         let ptr = NonNull::from(val).cast::<c_void>();
         unsafe {
@@ -96,125 +92,203 @@ impl CommandBatch {
         }
     }
 
-    /// Dispatch exact total threads (`threads_per_grid`) with 1D threadgroup size.
+    /// Number of dispatches encoded so far.
+    pub fn dispatch_count(&self) -> u32 {
+        self.dispatches.get()
+    }
+
+    /// Dispatch exact total threads (`threads_per_grid`) with 1D threadgroup size. Does nothing for 0 threads.
     pub fn dispatch_threads(&self, total_threads: usize, tg_size: usize) {
         if total_threads == 0 {
             return;
         }
         let tg = tg_size.min(total_threads).max(1);
+        self.dispatches.set(self.dispatches.get() + 1);
         self.enc.dispatchThreads_threadsPerThreadgroup(
             MTLSize { width: total_threads, height: 1, depth: 1 },
             MTLSize { width: tg, height: 1, depth: 1 },
         );
     }
 
-    /// Dispatch exact number of threadgroups (for block scans / threadgroup-cooperative kernels).
+    /// Dispatch exact number of threadgroups (for block scans / threadgroup-cooperative kernels). Does nothing for
+    /// 0 groups.
     pub fn dispatch_threadgroups(&self, num_groups: usize, tg_size: usize) {
         if num_groups == 0 {
             return;
         }
+        self.dispatches.set(self.dispatches.get() + 1);
         self.enc.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: num_groups, height: 1, depth: 1 },
             MTLSize { width: tg_size, height: 1, depth: 1 },
         );
     }
 
-    /// Commit to GPU, block until completion, and return hardware GPU execution time in milliseconds.
-    pub fn commit_and_wait(self) -> Result<f64, String> {
+    /// Dispatch with the threadgroup count read on the GPU from `args[at..at + 3]` (`[x, y, z]` as `u32`).
+    /// `args` is retained by the command buffer. The dispatch sees writes of all earlier dispatches.
+    pub fn dispatch_threadgroups_indirect(&self, args: &GpuBuffer<u32>, at: usize, tg_size: usize) {
+        assert!(args.len() >= at + 3, "indirect args buffer too small");
+        self.dispatches.set(self.dispatches.get() + 1);
+        unsafe {
+            self.enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                args.raw(),
+                at * 4,
+                MTLSize { width: tg_size, height: 1, depth: 1 },
+            );
+        }
+    }
+
+    /// Ends encoding and submits to the GPU without waiting; the CPU is free until `PendingBatch::wait`. Scratch
+    /// buffers of the batch stay leased until then.
+    pub fn commit(self) -> PendingBatch {
         self.enc.endEncoding();
         self.cmd.commit();
+        self.committed.set(true);
+        PendingBatch {
+            cmd: self.cmd.clone(),
+            pool: self.pool.clone(),
+            leases: self.leases.take(),
+            dispatches: self.dispatches.get(),
+        }
+    }
+
+    /// Commit to GPU, block until completion, and return hardware GPU execution time in milliseconds.
+    pub fn commit_and_wait(self) -> Result<f64, String> {
+        self.commit().wait()
+    }
+}
+
+impl PendingBatch {
+    /// Number of dispatches in the batch.
+    pub fn dispatch_count(&self) -> u32 {
+        self.dispatches
+    }
+
+    /// Blocks until the GPU finished. Returns GPU execution time in ms, or the GPU error. Scratch buffers return
+    /// to the pool here, even on error.
+    pub fn wait(self) -> Result<f64, String> {
         self.cmd.waitUntilCompleted();
-        let start = self.cmd.GPUStartTime();
-        let end = self.cmd.GPUEndTime();
-        let gpu_ms = if end > start { (end - start) * 1000.0 } else { 0.0 };
-        Ok(gpu_ms)
+        self.finish()
+    }
+
+    /// Like `wait`, but polls the command buffer status in a busy loop instead of sleeping in the kernel. Burns
+    /// one CPU core while waiting; useful when the GPU work is short and wake-up latency matters.
+    pub fn wait_spin(self) -> Result<f64, String> {
+        while !matches!(self.cmd.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error) {
+            std::hint::spin_loop();
+        }
+        self.finish()
+    }
+
+    fn finish(mut self) -> Result<f64, String> {
+        self.pool.borrow_mut().release(self.leases.take_all());
+        if self.cmd.status() == MTLCommandBufferStatus::Error {
+            let msg = self.cmd.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
+            return Err(format!("Metal command buffer failed: {msg}"));
+        }
+        let (start, end) = (self.cmd.GPUStartTime(), self.cmd.GPUEndTime());
+        Ok(if end > start { (end - start) * 1000.0 } else { 0.0 })
     }
 }
 
 impl MetalContext {
     pub fn empty() -> Result<Self, String> {
+        let t0 = Instant::now();
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| "No Apple Metal GPU device available".to_string())?;
+        let device_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
         let queue = device.newCommandQueue().ok_or_else(|| "Failed to create Metal command queue".to_string())?;
-        Ok(Self { device, queue, pipelines: HashMap::new() })
+        let queue_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        Ok(Self {
+            device,
+            queue,
+            libs: Libraries::default(),
+            startup: StartupReport { device_ms, queue_ms },
+            pool: Rc::default(),
+        })
     }
 
-    /// Compile a self-contained MSL library and add its compute pipelines to this context.
+    /// Renames every kernel of every library declared from now on to `<name>__<salt>` (through `#define`s), which
+    /// changes the compiled code and so defeats Metal's on-disk shader cache: compile times become cold. A mere
+    /// comment does not work, the cache ignores it. Only for measurements; `salt` must be `[A-Za-z0-9_]+`.
+    pub fn set_source_salt(&mut self, salt: Option<String>) {
+        assert!(salt.as_ref().is_none_or(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')));
+        self.libs.set_salt(salt);
+    }
+
+    /// Registers libraries **lazily**: records the source and kernel names, compiles nothing (see `build`).
+    ///
+    /// Idempotent per label (a registered label is skipped). Kernel names are global: a name already used, or
+    /// repeated within `specs`, is an error and nothing is registered. Compile errors surface later, from
+    /// `prewarm`/`prewarm_all` (as `Err`) or from the first use of a kernel (as a panic).
+    pub fn declare_libraries(&mut self, specs: &[LibrarySpec]) -> Result<(), String> {
+        self.libs.declare(specs)
+    }
+
+    /// Registers one library and builds all its kernels now, in parallel. Compile errors are returned here.
     pub fn add_library(
         &mut self,
         lib_label: &str,
         shader_sources: &[(&str, &str)],
         kernel_names: &[&str],
     ) -> Result<(), String> {
-        let verbose = std::env::var_os("ERIS_VERBOSE_METAL").is_some();
-        let t_lib = std::time::Instant::now();
-        let mut combined = String::new();
-        for (name, src) in shader_sources {
-            combined.push_str(&format!("\n// ===== {} =====\n", name));
-            combined.push_str(src);
-            combined.push('\n');
-        }
+        self.add_libraries(&[LibrarySpec { label: lib_label, sources: shader_sources, kernels: kernel_names }])
+    }
 
-        let ns_src = NSString::from_str(&combined);
-        let lib = self
-            .device
-            .newLibraryWithSource_options_error(&ns_src, None)
-            .map_err(|e| format!("Metal shader compilation failed ({}):\n{}", lib_label, e.localizedDescription()))?;
-        if verbose {
-            eprintln!("[metal] library '{}' compiled in {:.1} ms", lib_label, t_lib.elapsed().as_secs_f64() * 1000.0);
-        }
+    /// Registers several libraries and builds all their kernels now, all in parallel. Compile errors are returned.
+    pub fn add_libraries(&mut self, specs: &[LibrarySpec]) -> Result<(), String> {
+        self.declare_libraries(specs)?;
+        let names: Vec<&str> = specs.iter().flat_map(|s| s.kernels.iter().copied()).collect();
+        self.prewarm(&names)
+    }
 
-        let mut errors = Vec::new();
-        let mut ok_count = 0usize;
-        for &kname in kernel_names {
-            let t_k = std::time::Instant::now();
-            if verbose {
-                eprint!("[metal]   pipeline '{}' ... ", kname);
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-            }
-            let ns_name = NSString::from_str(kname);
-            let Some(func) = lib.newFunctionWithName(&ns_name) else {
-                if verbose {
-                    eprintln!("NOT FOUND");
-                }
-                errors.push(format!("  {}: not found in library '{}'", kname, lib_label));
-                continue;
-            };
-            match self.device.newComputePipelineStateWithFunction_error(&func) {
-                Ok(pso) => {
-                    if verbose {
-                        eprintln!("ok ({:.1} ms)", t_k.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    self.pipelines.insert(kname.to_string(), pso);
-                    ok_count += 1;
-                }
-                Err(e) => {
-                    if verbose {
-                        eprintln!(
-                            "FAIL ({:.1} ms): {}",
-                            t_k.elapsed().as_secs_f64() * 1000.0,
-                            e.localizedDescription()
-                        );
-                    }
-                    errors.push(format!("  {}: {}", kname, e.localizedDescription()));
-                }
-            }
-        }
-        if !errors.is_empty() {
-            return Err(format!(
-                "Failed to build {} Metal pipeline(s) in '{}' (succeeded: {}):\n{}",
-                errors.len(),
-                lib_label,
-                ok_count,
-                errors.join("\n")
-            ));
-        }
-        Ok(())
+    /// Builds the named kernels now: compiles their libraries in parallel, then creates their pipelines in
+    /// parallel. Call it with the kernels a stage is about to use (ideally while the CPU does file I/O). Kernels
+    /// already built cost nothing.
+    pub fn prewarm(&self, kernels: &[&str]) -> Result<(), String> {
+        self.libs.prewarm(&self.device, kernels)
+    }
+
+    /// Builds every registered kernel, in parallel. Mostly for tests and for reporting compile times.
+    pub fn prewarm_all(&self) -> Result<(), String> {
+        self.libs.prewarm_all(&self.device)
     }
 
     pub fn new(shader_sources: &[(&str, &str)], kernel_names: &[&str]) -> Result<Self, String> {
         let mut ctx = Self::empty()?;
         ctx.add_library("default", shader_sources, kernel_names)?;
         Ok(ctx)
+    }
+
+    /// Whether a library with this label was registered.
+    pub fn has_library(&self, label: &str) -> bool {
+        self.libs.has_library(label)
+    }
+
+    /// Timing of every library compiled so far, with the pipelines created so far, in registration order.
+    pub fn libraries(&self) -> Vec<LibraryReport> {
+        self.libs.reports()
+    }
+
+    /// Total wall time spent building libraries and pipelines (they build in parallel, so this is less than the sum
+    /// of the per-library times).
+    pub fn registration_ms(&self) -> f64 {
+        self.libs.build_ms()
+    }
+
+    /// Device and queue creation times.
+    pub fn startup(&self) -> StartupReport {
+        self.startup
+    }
+
+    /// Text table of device/queue creation and every library and pipeline built so far.
+    pub fn report(&self) -> String {
+        format!(
+            "device creation {:.2} ms, queue creation {:.2} ms, library+pipeline build wall {:.1} ms (parallel)\n{}",
+            self.startup.device_ms,
+            self.startup.queue_ms,
+            self.registration_ms(),
+            format_report(&self.libraries())
+        )
     }
 
     pub fn device_name(&self) -> String {
@@ -229,21 +303,31 @@ impl MetalContext {
         (self.device.maxBufferLength() as u64) / (1024 * 1024)
     }
 
-    pub fn has_pipeline(&self, name: &str) -> bool {
-        self.pipelines.contains_key(name)
+    pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.device
     }
 
+    /// Whether a kernel of this name is registered (it may not be built yet).
+    pub fn has_pipeline(&self, name: &str) -> bool {
+        self.libs.has_kernel(name)
+    }
+
+    /// The compute pipeline of kernel `name`, built on first use if it was not prewarmed. Panics if the kernel is
+    /// not registered or does not build.
     pub fn pipeline(&self, name: &str) -> &ProtocolObject<dyn MTLComputePipelineState> {
-        self.pipelines.get(name).unwrap_or_else(|| panic!("Missing Metal pipeline '{}'", name))
+        self.libs.pipeline(&self.device, name)
+    }
+
+    /// Allocates a raw shared buffer of exactly `bytes` bytes.
+    pub(crate) fn alloc_raw(&self, bytes: usize) -> Result<RawBuffer, String> {
+        self.device
+            .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| format!("Metal failed to allocate {bytes} bytes"))
     }
 
     pub fn alloc_buffer<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
-        let alloc_bytes = (len * std::mem::size_of::<T>()).max(16);
-        let raw = self
-            .device
-            .newBufferWithLength_options(alloc_bytes, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(|| format!("Metal failed to allocate {} bytes", alloc_bytes))?;
-        Ok(GpuBuffer { raw, len, _marker: PhantomData })
+        let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or("buffer size overflow")?;
+        Ok(GpuBuffer::from_raw(self.alloc_raw(bytes)?, len))
     }
 
     pub fn alloc_zeroed<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
@@ -262,13 +346,20 @@ impl MetalContext {
             self.device.newBufferWithBytes_length_options(ptr, byte_len, MTLResourceOptions::StorageModeShared)
         }
         .ok_or_else(|| format!("Metal failed to upload {} bytes", byte_len))?;
-        Ok(GpuBuffer { raw, len: data.len(), _marker: PhantomData })
+        Ok(GpuBuffer::from_raw(raw, data.len()))
     }
 
     pub fn begin_batch(&self) -> Result<CommandBatch, String> {
         let cmd = self.queue.commandBuffer().ok_or_else(|| "Failed to allocate Metal command buffer".to_string())?;
         let enc =
             cmd.computeCommandEncoder().ok_or_else(|| "Failed to create Metal compute command encoder".to_string())?;
-        Ok(CommandBatch { cmd, enc })
+        Ok(CommandBatch {
+            cmd,
+            enc,
+            pool: self.pool.clone(),
+            leases: RefCell::default(),
+            dispatches: Cell::new(0),
+            committed: Cell::new(false),
+        })
     }
 }

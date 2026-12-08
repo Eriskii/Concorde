@@ -1,0 +1,151 @@
+//! Reusable scratch buffers.
+//!
+//! `MetalContext::scratch` leases a buffer to one `CommandBatch`. Contents are **undefined** (stale data from an
+//! earlier use); kernels must write before they read. A lease works like this:
+//!
+//! - While the `Scratch` value is alive the buffer is exclusively yours.
+//! - Dropping it makes the buffer reusable *by later `scratch` calls on the same batch*. This is safe because
+//!   dispatches inside one compute encoder execute in encode order, so every earlier use of the buffer finishes
+//!   before a later use starts.
+//! - The buffer goes back to the context-wide pool only when the batch has completed (`PendingBatch::wait`), so a
+//!   buffer is never shared by two command buffers that might be in flight together.
+//! - `Scratch<'b, T>` borrows the batch, so it cannot outlive `commit`. Anything the CPU must read after the
+//!   batch (counts, results) goes in a normal `GpuBuffer`, never in scratch.
+
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::rc::Rc;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::MTLBuffer;
+
+use crate::context::{CommandBatch, GpuBuffer, MetalContext};
+
+pub(crate) type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+/// Counters for the context-wide scratch pool.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ScratchStats {
+    /// Metal buffers allocated for scratch since the context was created (or last `trim_scratch`).
+    pub allocated_buffers: usize,
+    pub allocated_bytes: usize,
+    /// Leases served from the pool or from the batch's own idle list instead of a fresh allocation.
+    pub reused: usize,
+    /// Buffers currently idle in the pool.
+    pub pooled_buffers: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct ScratchPool {
+    free: Vec<RawBuffer>,
+    stats: ScratchStats,
+}
+
+impl ScratchPool {
+    pub(crate) fn release(&mut self, buffers: Vec<RawBuffer>) {
+        self.free.extend(buffers);
+    }
+
+    pub(crate) fn stats(&self) -> ScratchStats {
+        ScratchStats { pooled_buffers: self.free.len(), ..self.stats }
+    }
+
+    pub(crate) fn trim(&mut self) {
+        self.free.clear();
+        self.stats = ScratchStats::default();
+    }
+}
+
+/// Buffers leased to one batch: `all` is returned to the pool at completion, `idle` is the reusable subset.
+#[derive(Default)]
+pub(crate) struct BatchLeases {
+    idle: Vec<RawBuffer>,
+    all: Vec<RawBuffer>,
+}
+
+impl BatchLeases {
+    pub(crate) fn take_all(&mut self) -> Vec<RawBuffer> {
+        self.idle.clear();
+        std::mem::take(&mut self.all)
+    }
+}
+
+/// Smallest buffer in `list` with `class <= length <= 2 * class`, removed from the list.
+fn take_best_fit(list: &mut Vec<RawBuffer>, class: usize) -> Option<RawBuffer> {
+    let (i, _) = list
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.length() >= class && b.length() <= 2 * class)
+        .min_by_key(|(_, b)| b.length())?;
+    Some(list.swap_remove(i))
+}
+
+/// Rounds `bytes` up to a size class: at least 4 KiB, at most 12.5% waste.
+fn size_class(bytes: usize) -> usize {
+    let bytes = bytes.max(4096);
+    let step = (bytes.next_power_of_two() / 8).max(512);
+    bytes.div_ceil(step) * step
+}
+
+/// A scratch buffer leased from a batch; see the module docs. Derefs to `GpuBuffer<T>`.
+pub struct Scratch<'b, T: Copy> {
+    buf: GpuBuffer<T>,
+    batch: &'b CommandBatch,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Copy> Deref for Scratch<'_, T> {
+    type Target = GpuBuffer<T>;
+    fn deref(&self) -> &GpuBuffer<T> {
+        &self.buf
+    }
+}
+
+impl<T: Copy> Drop for Scratch<'_, T> {
+    fn drop(&mut self) {
+        self.batch.leases.borrow_mut().idle.push(self.buf.retained());
+    }
+}
+
+impl MetalContext {
+    /// Leases `len` elements of scratch for `batch`. Contents are undefined.
+    ///
+    /// Contract: write before read; never read it from the CPU; it is invalid to keep using it after dropping
+    /// it (the borrow checker enforces this). Reused within the batch after drop, and across batches after the
+    /// earlier batch completed. Zero-length requests are allowed.
+    pub fn scratch<'b, T: Copy>(&self, batch: &'b CommandBatch, len: usize) -> Result<Scratch<'b, T>, String> {
+        let class = size_class(len.checked_mul(std::mem::size_of::<T>()).ok_or("scratch size overflow")?);
+        let mut leases = batch.leases.borrow_mut();
+        let mut pool = self.pool.borrow_mut();
+        let raw = if let Some(raw) = take_best_fit(&mut leases.idle, class) {
+            pool.stats.reused += 1;
+            raw
+        } else if let Some(raw) = take_best_fit(&mut pool.free, class) {
+            pool.stats.reused += 1;
+            leases.all.push(raw.clone());
+            raw
+        } else {
+            let raw = self.alloc_raw(class)?;
+            pool.stats.allocated_buffers += 1;
+            pool.stats.allocated_bytes += class;
+            leases.all.push(raw.clone());
+            raw
+        };
+        drop((leases, pool));
+        Ok(Scratch { buf: GpuBuffer::from_raw(raw, len), batch, _marker: PhantomData })
+    }
+
+    /// Counters of the context-wide scratch pool.
+    pub fn scratch_stats(&self) -> ScratchStats {
+        self.pool.borrow().stats()
+    }
+
+    /// Frees every idle pooled buffer. Buffers leased to a batch that has not completed are unaffected.
+    pub fn trim_scratch(&self) {
+        self.pool.borrow_mut().trim();
+    }
+}
+
+pub(crate) type SharedPool = Rc<RefCell<ScratchPool>>;

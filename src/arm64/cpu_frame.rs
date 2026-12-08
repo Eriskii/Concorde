@@ -310,8 +310,26 @@ pub(super) fn fn_spill_bytes(f: Arm64FnMeta) -> u32 {
 }
 
 #[inline]
+pub(super) fn fn_fixed_sp(f: Arm64FnMeta) -> bool {
+    !fn_needs_x19(f) && ((f.max_regs & A64_FN_NO_ALLOCA) != 0)
+}
+
+/// Opt/Codegen v16-E: Call-free, alloca-free, spill-free `LEAF_25` functions never clobber `x29` or `x30`
+/// and skip saving/restoring the frame record (`STP/LDP x29, x30`), saving 2 insns + 16B stack frame.
+#[inline]
+pub(super) fn fn_leaf_no_fp_lr(f: Arm64FnMeta) -> bool {
+    is_leaf_20(f) && fn_fixed_sp(f) && fn_hw_pairs(f) > 0
+}
+
+#[inline]
 pub(super) fn fn_hw_base_slots(f: Arm64FnMeta) -> u32 {
-    if fn_needs_x19(f) { 4 } else { 2 }
+    if fn_leaf_no_fp_lr(f) {
+        0
+    } else if fn_needs_x19(f) {
+        4
+    } else {
+        2
+    }
 }
 
 #[inline]
@@ -492,14 +510,12 @@ pub(super) fn is_cmp_jz_cbz(c_u8: u8, b: u32, short_br: bool) -> bool {
 }
 
 #[inline]
-pub(super) fn fn_fixed_sp(f: Arm64FnMeta) -> bool {
-    !fn_needs_x19(f) && ((f.max_regs & A64_FN_NO_ALLOCA) != 0)
-}
-
-#[inline]
 pub(super) fn count_prologue(f: Arm64FnMeta) -> u32 {
     if is_leaf_fast(f) {
         return 0;
+    }
+    if fn_leaf_no_fp_lr(f) {
+        return fn_hw_pairs(f);
     }
     let leaf20 = is_leaf_20(f);
     let needs_x19 = fn_needs_x19(f);
@@ -525,6 +541,18 @@ pub(super) fn count_prologue(f: Arm64FnMeta) -> u32 {
 #[inline]
 pub(super) fn emit_prologue(out: &mut [u32], mut pos: usize, f: Arm64FnMeta) -> usize {
     if is_leaf_fast(f) {
+        return pos;
+    }
+    if fn_leaf_no_fp_lr(f) {
+        let hw_pairs = fn_hw_pairs(f);
+        let save_slots = fn_save_slots(f);
+        out[pos] = stp_pre(20, 21, 31, -(save_slots as i32));
+        pos += 1;
+        for p in 1..hw_pairs {
+            let (r0, r1) = if p < 4 { (20 + p * 2, 21 + p * 2) } else { (28, 19) };
+            out[pos] = stp_off(r0, r1, 31, (p * 2) as i32);
+            pos += 1;
+        }
         return pos;
     }
     let leaf20 = is_leaf_20(f);
@@ -585,9 +613,12 @@ pub(super) fn count_epilogue(f: Arm64FnMeta, op: u8, a: u32) -> u32 {
         return if op == OP_RET && !is_fp_reg(f, a) && a == 0 { 1 } else { 2 };
     }
     let hw_pairs = fn_hw_pairs(f);
+    let ret_w = if op == OP_RET && !is_fp_reg(f, a) && is_hw(f, a) && hw_reg(f, a) == 0 { 0 } else { 1 };
+    if fn_leaf_no_fp_lr(f) {
+        return 1 + ret_w + hw_pairs;
+    }
     let x19_w = u32::from(fn_needs_x19(f));
     let sp_w = u32::from(!fn_fixed_sp(f));
-    let ret_w = if op == OP_RET && !is_fp_reg(f, a) && is_hw(f, a) && hw_reg(f, a) == 0 { 0 } else { 1 };
     2 + ret_w + sp_w + hw_pairs + x19_w
 }
 
@@ -636,6 +667,17 @@ pub(super) fn emit_epilogue(out: &mut [u32], mut pos: usize, f: Arm64FnMeta, op:
     } else {
         out[pos] = movz(0, 0, 0);
         pos += 1;
+    }
+    if fn_leaf_no_fp_lr(f) {
+        for p in 1..hw_pairs {
+            let (r0, r1) = if p < 4 { (20 + p * 2, 21 + p * 2) } else { (28, 19) };
+            out[pos] = ldp_off(r0, r1, 31, (p * 2) as i32);
+            pos += 1;
+        }
+        out[pos] = ldp_post(20, 21, 31, save_slots as i32);
+        pos += 1;
+        out[pos] = ret();
+        return pos + 1;
     }
     if !fixed_sp {
         out[pos] = mov_sp(31, 29);

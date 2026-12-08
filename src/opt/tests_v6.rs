@@ -452,11 +452,10 @@ fn test_opt_m29_straight_line_alloca_hoist_and_escape_safety() {
         assert_eq!(opt.code, gpu_opt.code, "GPU vs CPU parity failed on M29 alloca hoist test");
     }
     let f_ok = fn_code(&opt, "hoist_ok");
-    assert_eq!((f_ok[0] & 0xFF) as u8, OP_ALLOCA, "expected hoisted ALLOCA at pc=0:\n{}", vm::disassemble(&opt));
     assert_eq!(
-        count_op(&f_ok[1..], OP_ALLOCA),
+        count_op(f_ok, OP_ALLOCA),
         0,
-        "expected NO ALLOCA remaining inside loop (hoisted or SROA-eliminated):\n{}",
+        "expected hoisted non-escaping ALLOCA completely SROA-eliminated:\n{}",
         vm::disassemble(&opt)
     );
     let f_esc = fn_code(&opt, "hoist_escape");

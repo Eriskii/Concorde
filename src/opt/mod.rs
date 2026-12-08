@@ -35,15 +35,19 @@ mod pass_post_cfg;
 mod pass_post_v14;
 mod pass_post_v14_cfg;
 mod pass_post_v15;
+mod pass_post_v16;
 mod pass_regalloc;
 mod pass_slice_promo;
 mod pass_sroa;
+mod pass_sroa_multi;
 mod post_helpers;
 mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_v11;
+#[cfg(test)]
+mod tests_v16;
 #[cfg(test)]
 mod tests_v6;
 
@@ -63,11 +67,15 @@ pub const OPT_SHADER_SRC: &str = concat!(
     "\n",
     include_str!("../shaders/opt/pass_loop_ext.metal"),
     "\n",
+    include_str!("../shaders/opt/pass_sroa_multi.metal"),
+    "\n",
     include_str!("../shaders/opt/pass_sroa.metal"),
     "\n",
     include_str!("../shaders/opt/pass_post_v14.metal"),
     "\n",
     include_str!("../shaders/opt/pass_post_v14_cfg.metal"),
+    "\n",
+    include_str!("../shaders/opt/pass_post_v16.metal"),
     "\n",
     include_str!("../shaders/opt/pass_post_v15.metal"),
     "\n",

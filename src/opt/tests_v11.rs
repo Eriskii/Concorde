@@ -6,7 +6,7 @@ use crate::arm64::Arm64Backend;
 use crate::compiler::{CompileTimings, CompiledFn, CompiledProgram};
 use crate::vm;
 
-fn make_prog(fns: Vec<(&str, u32, u32, Vec<u64>)>) -> CompiledProgram {
+pub(super) fn make_prog(fns: Vec<(&str, u32, u32, Vec<u64>)>) -> CompiledProgram {
     let mut code = Vec::new();
     let mut functions = Vec::new();
     let mut fn_by_name = std::collections::HashMap::new();
@@ -49,12 +49,12 @@ fn make_prog(fns: Vec<(&str, u32, u32, Vec<u64>)>) -> CompiledProgram {
     }
 }
 
-fn fn_code<'a>(prog: &'a CompiledProgram, name: &str) -> &'a [u64] {
+pub(super) fn fn_code<'a>(prog: &'a CompiledProgram, name: &str) -> &'a [u64] {
     let f = &prog.functions[prog.fn_by_name[name]];
     &prog.code[f.pc as usize..(f.pc + f.code_len) as usize]
 }
 
-fn count_op(slice: &[u64], op: u8) -> usize {
+pub(super) fn count_op(slice: &[u64], op: u8) -> usize {
     slice.iter().filter(|&&w| (w & 0xFF) as u8 == op).count()
 }
 
@@ -617,8 +617,8 @@ fn test_opt_m43_v14_passes_and_safety() {
     );
     assert_eq!(
         count_op(fn_code(&opt, "box_sroa_field0"), OP_ALLOCA),
-        1,
-        "14-D: expected 8B box ALLOCA eliminated while keeping 16B struct ALLOCA:\n{}",
+        0,
+        "14-D + 16-A: expected both 8B box ALLOCA and exposed 16B multi-block ALLOCA eliminated:\n{}",
         vm::disassemble(&opt)
     );
     let c4 = fn_code(&opt, "sum_pairs_madd");

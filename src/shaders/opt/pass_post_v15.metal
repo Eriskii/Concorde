@@ -534,8 +534,11 @@ static uint opt_hoist_loop_inv_v15(
                     }
                 }
 
-                if (op == OP_LOAD64 && !loop_has_store_or_call && b < 64u &&
-                    ((mod_mask >> b) & 1UL) == 0UL && max_reg_plus1 < reg_cap) {
+                if (op == OP_LOAD64 && b < 64u && ((mod_mask >> b) & 1UL) == 0UL && max_reg_plus1 < reg_cap &&
+                    (!loop_has_store_or_call ||
+                     opt_v16_load_disjoint_from_stores(
+                         code, base, tgt_bits, hdr, back_pc, mod_mask, has_ext_branch_to_hdr,
+                         pre_imm_cnt, pre_imm_reg, pre_imm_lo, pre_imm_is64, b, imm))) {
                     uint span_end = opt_v15_find_hoist_span(code, base, live, tgt_bits, leader_bits, hdr, back_pc, p, 1u, a);
                     if (span_end > 0u) {
                         uint h = max_reg_plus1++;
@@ -624,6 +627,10 @@ static uint opt_post_v15_passes(
     thread uint&   max_reg_plus1,
     thread ushort* old_to_new
 ) {
+    live = opt_elim_unreachable(code, base, live, old_to_new);
+    live = opt_post_v15_copy_prop(code, base, live, old_to_new);
+    live = opt_thread_const_jumps(code, base, live, old_to_new);
+    live = opt_post_v16_load_fwd(code, base, live, old_to_new);
     live = opt_post_v15_copy_prop(code, base, live, old_to_new);
     live = opt_fmul_two_to_fadd(code, base, live, old_to_new);
     live = opt_hoist_loop_inv_v15(code, base, live, max_reg_plus1, old_to_new);

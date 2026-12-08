@@ -259,7 +259,16 @@ inline uint a64_fn_spill_bytes(Arm64FnMeta fn) {
     return ((regs - sb) * 8u + 15u) & ~15u;
 }
 
+inline bool a64_fn_fixed_sp(Arm64FnMeta fn) {
+    return !a64_fn_needs_x19(fn) && ((fn.max_regs & A64_FN_NO_ALLOCA) != 0u);
+}
+
+inline bool a64_fn_leaf_no_fp_lr(Arm64FnMeta fn) {
+    return a64_is_leaf_20(fn) && a64_fn_fixed_sp(fn) && (a64_fn_hw_pairs(fn) > 0u);
+}
+
 inline uint a64_fn_hw_base_slots(Arm64FnMeta fn) {
+    if (a64_fn_leaf_no_fp_lr(fn)) return 0u;
     return a64_fn_needs_x19(fn) ? 4u : 2u; // [x29+32] if x19 saved else [x29+16]
 }
 
@@ -389,12 +398,9 @@ inline bool a64_is_cmp_jz_cbz(uint c, uint b, bool short_br) {
         && (((c & 7u) == CMP_COND_EQ) || ((c & 7u) == CMP_COND_NE));
 }
 
-inline bool a64_fn_fixed_sp(Arm64FnMeta fn) {
-    return !a64_fn_needs_x19(fn) && ((fn.max_regs & A64_FN_NO_ALLOCA) != 0u);
-}
-
 inline uint a64_count_prologue(Arm64FnMeta fn) {
     if (a64_is_leaf_fast(fn)) return 0u;
+    if (a64_fn_leaf_no_fp_lr(fn)) return a64_fn_hw_pairs(fn);
     bool leaf20 = a64_is_leaf_20(fn);
     bool needs_x19 = a64_fn_needs_x19(fn);
     bool fixed_sp = a64_fn_fixed_sp(fn);
@@ -416,6 +422,17 @@ inline uint a64_count_prologue(Arm64FnMeta fn) {
 
 inline uint a64_emit_prologue(device uint* out, uint pos, Arm64FnMeta fn) {
     if (a64_is_leaf_fast(fn)) return pos;
+    if (a64_fn_leaf_no_fp_lr(fn)) {
+        uint hw_pairs = a64_fn_hw_pairs(fn);
+        uint save_slots = a64_fn_save_slots(fn);
+        out[pos++] = a64_stp_pre(20u, 21u, 31u, -int(save_slots));
+        for (uint p = 1u; p < hw_pairs; p++) {
+            uint r0 = (p < 4u) ? (20u + p * 2u) : 28u;
+            uint r1 = (p < 4u) ? (21u + p * 2u) : 19u;
+            out[pos++] = a64_stp_off(r0, r1, 31u, int(p * 2u));
+        }
+        return pos;
+    }
     bool leaf20 = a64_is_leaf_20(fn);
     bool needs_x19 = a64_fn_needs_x19(fn);
     bool fixed_sp = a64_fn_fixed_sp(fn);
@@ -469,9 +486,10 @@ inline uint a64_count_epilogue(Arm64FnMeta fn, uint op, uint a) {
         return 2u;                                                       // MOV/FMOV x0 + RET
     }
     uint hw_pairs = a64_fn_hw_pairs(fn);
+    uint ret_w = (op == OP_RET && !a64_is_fp_reg(fn, a) && a64_is_hw(fn, a) && a64_hw_reg(fn, a) == 0u) ? 0u : 1u;
+    if (a64_fn_leaf_no_fp_lr(fn)) return 1u + ret_w + hw_pairs;
     uint x19_w = a64_fn_needs_x19(fn) ? 1u : 0u;
     uint sp_w = a64_fn_fixed_sp(fn) ? 0u : 1u;
-    uint ret_w = (op == OP_RET && !a64_is_fp_reg(fn, a) && a64_is_hw(fn, a) && a64_hw_reg(fn, a) == 0u) ? 0u : 1u;
     return 2u + ret_w + sp_w + hw_pairs + x19_w;
 }
 
@@ -508,6 +526,16 @@ inline uint a64_emit_epilogue(device uint* out, uint pos, Arm64FnMeta fn, uint o
         }
     } else {
         out[pos++] = a64_movz(0u, 0u, 0u);
+    }
+    if (a64_fn_leaf_no_fp_lr(fn)) {
+        for (uint p = 1u; p < hw_pairs; p++) {
+            uint r0 = (p < 4u) ? (20u + p * 2u) : 28u;
+            uint r1 = (p < 4u) ? (21u + p * 2u) : 19u;
+            out[pos++] = a64_ldp_off(r0, r1, 31u, int(p * 2u));
+        }
+        out[pos++] = a64_ldp_post(20u, 21u, 31u, int(save_slots));
+        out[pos++] = a64_ret();
+        return pos;
     }
     if (!fixed_sp) {
         out[pos++] = a64_mov_sp(31u, 29u);                     // MOV sp, x29 (reclaims spill + allocas)

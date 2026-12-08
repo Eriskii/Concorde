@@ -247,3 +247,68 @@ fn test_jit_m41_direct_prolog_bl_and_fcmp_zero() {
         );
     }
 }
+
+/// Milestone 47 (Codegen v16-E): Call-free, alloca-free, spill-free `LEAF_25` functions elide
+/// saving/restoring `x29`/`x30` (`STP/LDP x20, x21, [sp, #-N]!`) while preserving every callee-saved
+/// register (`x20..x28`, `x19`, `x29`, `x30`) across nested calls + bit-exact Metal GPU parity.
+#[test]
+fn test_jit_m47_leaf25_no_fp_lr() {
+    // Leaf function using 22 integer registers (`r0..r21`, `hw_pairs = 4`, saves `x20..x27`, NO `x29`/`x30`!).
+    let mut leaf22 = Vec::new();
+    for r in 2..22u8 {
+        leaf22.push(encode_insn(OP_ADD_IMM, r, r - 1, 0, (r as i32) * 3));
+    }
+    for r in 2..22u8 {
+        leaf22.push(encode_insn(OP_ADD, 0, 0, r, 0));
+    }
+    leaf22.push(encode_insn(OP_RET, 0, 0, 0, 0));
+
+    // Caller that keeps values live across `CALL leaf22` in callee-saved registers (`r0..r7` -> `x20..x27`!).
+    let caller = vec![
+        encode_insn(OP_ADD_IMM, 2, 0, 0, 11),
+        encode_insn(OP_ADD_IMM, 3, 1, 0, 23),
+        encode_insn(OP_ADD_IMM, 4, 2, 0, 37),
+        encode_insn(OP_ADD_IMM, 5, 3, 0, 41),
+        encode_insn(OP_MOV, 6, 0, 0, 0),
+        encode_insn(OP_MOV, 7, 1, 0, 0),
+        encode_insn(OP_CALL, 8, 6, 2, 0),
+        encode_insn(OP_ADD, 8, 8, 2, 0),
+        encode_insn(OP_ADD, 8, 8, 3, 0),
+        encode_insn(OP_ADD, 8, 8, 4, 0),
+        encode_insn(OP_ADD, 8, 8, 5, 0),
+        encode_insn(OP_RET, 8, 0, 0, 0),
+    ];
+
+    let prog = make_program(vec![("leaf22", 2, 22, leaf22), ("caller_chk", 2, 9, caller)]);
+    let cpu_bin = Arm64Backend::compile_cpu_reference(&prog).expect("ARM64 M47 CPU compile failed");
+    if let Ok(backend) = Arm64Backend::new() {
+        let gpu_bin = backend.compile(&prog).expect("ARM64 M47 GPU compile failed");
+        assert_eq!(cpu_bin.words, gpu_bin.words, "M47 ARM64 GPU != CPU words!");
+    }
+
+    // Verify `leaf22` prologue starts with `STP x20, x21, [sp, #-64]!` (NOT `STP x29, x30`) and ends with
+    // `LDP x20, x21, [sp], #64; RET`!
+    let leaf_end = cpu_bin.functions["caller_chk"].word_offset as usize;
+    let leaf_words = &cpu_bin.words[..leaf_end];
+    let stp_x20_x21_pre64 = 0xA980_0000u32 | (((-8i32) as u32 & 0x7F) << 15) | (21 << 10) | (31 << 5) | 20;
+    let ldp_x20_x21_post64 = 0xA8C0_0000u32 | ((8u32 & 0x7F) << 15) | (21 << 10) | (31 << 5) | 20;
+    assert_eq!(leaf_words[0], stp_x20_x21_pre64, "expected LEAF_25 prologue `STP x20, x21, [sp, #-64]!`");
+    assert_eq!(leaf_words[leaf_words.len() - 2], ldp_x20_x21_post64, "expected `LDP x20, x21, [sp], #64`");
+    assert_eq!(leaf_words[leaf_words.len() - 1], 0xD65F_03C0u32, "expected `RET`");
+    // Ensure NO `STP x29, x30` (`rt=29, rt2=30`) exists anywhere in `leaf22`!
+    assert!(
+        !leaf_words.iter().any(|&w| (w & 0xFFC0_7FFF) == (0xA980_0000 | (30 << 10) | (31 << 5) | 29)),
+        "LEAF_25 no-fp-lr must NOT save x29/x30"
+    );
+
+    let jit = cpu_bin.into_jit().unwrap();
+    for &(a, b) in &[(0i64, 0i64), (5, 13), (-7, 100), (12345, -6789)] {
+        for name in ["leaf22", "caller_chk"] {
+            assert_eq!(
+                jit.call(name, &[a, b]).unwrap(),
+                vm::execute(&prog, name, &[a, b]).unwrap(),
+                "{name}({a},{b}) parity"
+            );
+        }
+    }
+}

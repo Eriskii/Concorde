@@ -348,5 +348,5 @@ static uint opt_sroa_local_alloca(
         }
         if (!did_one) break;
     }
-    return live;
+    return opt_sroa_multiblock_alloca(code, base, live, param_count, scratch_cap, max_reg_plus1, old_to_new);
 }

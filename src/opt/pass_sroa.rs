@@ -499,5 +499,13 @@ pub(super) fn opt_sroa_local_alloca(
             break;
         }
     }
-    live
+    super::pass_sroa_multi::opt_sroa_multiblock_alloca(
+        code,
+        base,
+        live,
+        param_count,
+        scratch_cap,
+        max_reg_plus1,
+        old_to_new,
+    )
 }

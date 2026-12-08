@@ -700,12 +700,27 @@ pub(super) fn opt_hoist_loop_inv_v15(
                     }
                 }
 
-                // Case 4: Store-free, call-free loop-invariant `LOAD64 a, [b + off]`.
+                // Case 4: Store-free or stride-disjoint `MADD` loop-invariant `LOAD64 a, [b + off]`.
                 if op == OP_LOAD64
-                    && !loop_has_store_or_call
                     && (b as usize) < 64
                     && ((mod_mask >> b) & 1) == 0
                     && *max_reg_plus1 < reg_cap
+                    && (!loop_has_store_or_call
+                        || super::pass_post_v16::opt_v16_load_disjoint_from_stores(
+                            code,
+                            base,
+                            &tgt_bits,
+                            hdr,
+                            back_pc,
+                            mod_mask,
+                            has_ext_branch_to_hdr,
+                            pre_imm_cnt,
+                            &pre_imm_reg,
+                            &pre_imm_lo,
+                            &pre_imm_is64,
+                            b,
+                            imm,
+                        ))
                 {
                     if let Some((span_end, _)) =
                         find_hoist_span(code, base, live, &tgt_bits, &leader_bits, hdr, back_pc, p, 1, a)
@@ -811,7 +826,7 @@ pub(super) fn opt_fuse_gap_ldp64(
     live
 }
 
-/// Combined Opt v15 post-pass entry point called from `pass_post_cfg` (1:1 mirror of `opt_post_v15_passes`).
+/// Combined Opt v15 + v16 post-pass entry point called from `pass_post_cfg` (1:1 mirror of `opt_post_v15_passes`).
 pub(super) fn opt_post_v15_passes(
     code: &mut [u64],
     base: usize,
@@ -819,6 +834,10 @@ pub(super) fn opt_post_v15_passes(
     max_reg_plus1: &mut u32,
     old_to_new: &mut [u16; OPT_MAX_FN_INSNS],
 ) -> usize {
+    live = super::pass_post_v16::opt_elim_unreachable(code, base, live, old_to_new);
+    live = opt_post_v15_copy_prop(code, base, live, old_to_new);
+    live = super::pass_post_v16::opt_thread_const_jumps(code, base, live, old_to_new);
+    live = super::pass_post_v16::opt_post_v16_load_fwd(code, base, live, old_to_new);
     live = opt_post_v15_copy_prop(code, base, live, old_to_new);
     live = opt_fmul_two_to_fadd(code, base, live, old_to_new);
     live = opt_hoist_loop_inv_v15(code, base, live, max_reg_plus1, old_to_new);

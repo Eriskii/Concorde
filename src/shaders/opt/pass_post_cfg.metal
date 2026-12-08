@@ -696,6 +696,9 @@ static bool opt_pass_post_cfg(
     // 3e2. Opt v10-D: Preheader LOAD_IMM fold into header & inverted backedge OP_CMP_JZ.
     live = opt_fold_loop_header_cmp_imm(scratch_code, base, live, old_to_new);
 
+    // 3e3. Opt v11-B: IV range-offset BCE, monotonic sub-IV BCE, and indexed-offset base-pointer SR.
+    live = opt_loop_bce_and_sr(scratch_code, base, live, max_reg_plus1, old_to_new);
+
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `fuse_ldp_stp`).
     live = opt_fuse_ldp_stp(scratch_code, base, live, old_to_new);
     out_live = live;

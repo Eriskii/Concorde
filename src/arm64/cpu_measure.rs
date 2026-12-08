@@ -208,7 +208,7 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
         }
         OP_LOAD64 => {
             let dst_w = if is_fp_reg(f, a) { 0 } else { count_store_vr(f, a) };
-            if is_scaled_uoff64(imm) {
+            if is_scaled_uoff64(imm) || is_simm9(imm) {
                 count_load_vr(f, b) + 1 + dst_w
             } else {
                 let rb = if is_hw(f, b) { hw_reg(f, b) } else { 9 };
@@ -217,7 +217,7 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
         }
         OP_STORE64 => {
             let val_w = if is_fp_reg(f, b) { 0 } else { count_load_vr(f, b) };
-            if is_scaled_uoff64(imm) {
+            if is_scaled_uoff64(imm) || is_simm9(imm) {
                 count_load_vr(f, a) + val_w + 1
             } else {
                 let ra = if is_hw(f, a) { hw_reg(f, a) } else { 9 };
@@ -273,7 +273,7 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
             }
         }
         OP_LOAD8 => {
-            if is_uoff8(imm) {
+            if is_uoff8(imm) || is_simm9(imm) {
                 count_load_vr(f, b) + 1 + count_store_vr(f, a)
             } else {
                 let rb = if is_hw(f, b) { hw_reg(f, b) } else { 9 };
@@ -281,7 +281,7 @@ pub(super) fn measure_insn(mir_code: &[u64], fn_metas: &[Arm64FnMeta], gid: usiz
             }
         }
         OP_STORE8 => {
-            if is_uoff8(imm) {
+            if is_uoff8(imm) || is_simm9(imm) {
                 count_load_vr(f, a) + count_load_vr(f, b) + 1
             } else {
                 let ra = if is_hw(f, a) { hw_reg(f, a) } else { 9 };

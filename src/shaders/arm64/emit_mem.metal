@@ -47,6 +47,9 @@ static uint a64_emit_mem_and_misc(
                 if (a64_is_scaled_uoff64(imm)) {
                     uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
                     arm64_words[pos++] = a64_ldr_d_uoff(da, rb, uint(imm) >> 3);
+                } else if (a64_is_simm9(imm)) {
+                    uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                    arm64_words[pos++] = a64_ldur_d(da, rb, imm);
                 } else {
                     uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
                     pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, rb, 10u, imm);
@@ -56,6 +59,11 @@ static uint a64_emit_mem_and_misc(
                 uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
                 uint ra = a64_dst_vr(fn, a, 9u);
                 arm64_words[pos++] = a64_ldr_uoff(ra, rb, uint(imm) >> 3);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            } else if (a64_is_simm9(imm)) {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                uint ra = a64_dst_vr(fn, a, 9u);
+                arm64_words[pos++] = a64_ldur(ra, rb, imm);
                 a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             } else {
                 uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
@@ -72,6 +80,9 @@ static uint a64_emit_mem_and_misc(
                 if (a64_is_scaled_uoff64(imm)) {
                     uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                     arm64_words[pos++] = a64_str_d_uoff(db, ra, uint(imm) >> 3);
+                } else if (a64_is_simm9(imm)) {
+                    uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+                    arm64_words[pos++] = a64_stur_d(db, ra, imm);
                 } else {
                     uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                     pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, ra, 10u, imm);
@@ -81,6 +92,10 @@ static uint a64_emit_mem_and_misc(
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                 uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
                 arm64_words[pos++] = a64_str_uoff(rb, ra, uint(imm) >> 3);
+            } else if (a64_is_simm9(imm)) {
+                uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                arm64_words[pos++] = a64_stur(rb, ra, imm);
             } else {
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                 pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, ra, 10u, imm);
@@ -273,6 +288,11 @@ static uint a64_emit_mem_and_misc(
                 uint ra = a64_dst_vr(fn, a, 9u);
                 arm64_words[pos++] = a64_ldrb_uoff(ra, rb, uint(imm));
                 a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            } else if (a64_is_simm9(imm)) {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                uint ra = a64_dst_vr(fn, a, 9u);
+                arm64_words[pos++] = a64_ldurb(ra, rb, imm);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
             } else {
                 uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
                 pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, rb, 10u, imm);
@@ -287,6 +307,10 @@ static uint a64_emit_mem_and_misc(
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                 uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
                 arm64_words[pos++] = a64_strb_uoff(rb, ra, uint(imm));
+            } else if (a64_is_simm9(imm)) {
+                uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 10u);
+                arm64_words[pos++] = a64_sturb(rb, ra, imm);
             } else {
                 uint ra = a64_emit_load_vr(arm64_words, pos, fn, a, 9u);
                 pos = a64_emit_add_imm32_reg(arm64_words, pos, 9u, ra, 10u, imm);

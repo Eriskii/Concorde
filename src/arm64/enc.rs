@@ -94,6 +94,36 @@ pub const fn ldr_reg_lsl3(rt: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline]
+pub const fn stur(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0xF800_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+pub const fn ldur(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0xF840_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+pub const fn stur_d(dt: u32, rn: u32, simm9: i32) -> u32 {
+    0xFC00_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (dt & 31)
+}
+
+#[inline]
+pub const fn ldur_d(dt: u32, rn: u32, simm9: i32) -> u32 {
+    0xFC40_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (dt & 31)
+}
+
+#[inline]
+pub const fn sturb(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0x3800_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+pub const fn ldurb(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0x3840_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
 pub const fn add_imm(rd: u32, rn: u32, imm12: u32, shift12: u32) -> u32 {
     0x9100_0000 | ((shift12 & 1) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }

@@ -28,6 +28,7 @@ mod inline_pass;
 mod pass_alu;
 mod pass_alu_bin;
 mod pass_cfg;
+mod pass_loop_sr;
 mod pass_mem;
 mod pass_post_cfg;
 mod pass_regalloc;
@@ -36,6 +37,8 @@ mod post_helpers;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v11;
 #[cfg(test)]
 mod tests_v6;
 
@@ -50,6 +53,8 @@ pub const OPT_SHADER_SRC: &str = concat!(
     include_str!("../shaders/opt/state.metal"),
     "\n",
     include_str!("../shaders/opt/post_helpers.metal"),
+    "\n",
+    include_str!("../shaders/opt/pass_loop_sr.metal"),
     "\n",
     include_str!("../shaders/opt/pass_slice_promo.metal"),
     "\n",

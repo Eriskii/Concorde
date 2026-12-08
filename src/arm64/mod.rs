@@ -676,11 +676,13 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
             flags |= A64_FN_LEAF_20;
         } else if has_call && f.param_count <= 8 && (end - start) <= 4096 {
             if let Some(highest_cross) = compute_max_live_across_call(&prog.code[start..end]) {
-                if highest_cross <= 8 {
+                if highest_cross <= 10 {
                     let callee_hw = highest_cross.max(f.param_count.saturating_sub(7)).min(eff_regs);
-                    flags |= A64_FN_SCRATCH4 | (callee_hw << A64_FN_CALLEE_HW_SHIFT);
-                    if max_call_argc <= 1 {
-                        flags |= A64_FN_SCRATCH_X0;
+                    if callee_hw <= 9 || eff_regs <= callee_hw + 7 {
+                        flags |= A64_FN_SCRATCH4 | (callee_hw << A64_FN_CALLEE_HW_SHIFT);
+                        if max_call_argc <= 1 {
+                            flags |= A64_FN_SCRATCH_X0;
+                        }
                     }
                 }
             }
@@ -705,7 +707,7 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                 }
             }
         } else if (flags & A64_FN_SCRATCH4) != 0 {
-            let callee_hw = ((flags >> A64_FN_CALLEE_HW_SHIFT) & 0xF).min(8);
+            let callee_hw = ((flags >> A64_FN_CALLEE_HW_SHIFT) & 0xF).min(10);
             let lo = f.param_count.max(callee_hw);
             let lim = eff_regs.min(20);
             let pure_fp = fp_used_mask & !int_used_mask;

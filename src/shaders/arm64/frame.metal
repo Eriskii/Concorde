@@ -173,6 +173,10 @@ inline bool a64_is_uoff8(int imm) {
     return (imm >= 0) && (uint(imm) < 4096u);
 }
 
+inline bool a64_is_simm9(int imm) {
+    return (imm >= -256) && (imm <= 255);
+}
+
 inline uint a64_alloca_aligned(int imm) {
     uint raw = (imm > 8) ? uint(imm) : 8u;
     return (raw + 15u) & ~15u;
@@ -218,12 +222,11 @@ inline uint a64_fn_callee_hw(Arm64FnMeta fn) {
     uint regs = a64_fn_eff_regs(fn);
     if (a64_is_leaf_20(fn)) {
         if (regs <= 15u) return 0u;
-        uint c = regs - 15u;
-        return (c < 8u) ? c : 8u;
+        return (regs <= 25u) ? (regs - 15u) : 9u;
     }
     if (a64_is_scratch4(fn)) {
         uint c = (fn.max_regs >> A64_FN_CALLEE_HW_SHIFT) & 0xFu;
-        if (c > 8u) c = 8u;
+        if (c > 10u) c = 10u;
         return (c < regs) ? c : regs;
     }
     return (regs < 8u) ? regs : 8u;
@@ -231,18 +234,22 @@ inline uint a64_fn_callee_hw(Arm64FnMeta fn) {
 
 inline uint a64_fn_spill_base(Arm64FnMeta fn) {
     if (a64_is_leaf_fast(fn)) return 15u;
-    if (a64_is_leaf_20(fn)) return 23u;
+    if (a64_is_leaf_20(fn)) return (a64_fn_eff_regs(fn) <= 25u) ? 25u : 24u;
     if (a64_is_scratch4(fn)) return a64_fn_callee_hw(fn) + 7u;
     return 8u;
 }
 
-inline uint a64_fn_hw_pairs(Arm64FnMeta fn) {
-    uint hw = a64_fn_callee_hw(fn);
-    return (hw + 1u) >> 1; // 0..4 pairs of callee-saved x20..x27
-}
-
 inline bool a64_fn_needs_x19(Arm64FnMeta fn) {
     return a64_fn_eff_regs(fn) > a64_fn_spill_base(fn);
+}
+
+inline uint a64_fn_hw_pairs(Arm64FnMeta fn) {
+    uint hw = a64_fn_callee_hw(fn);
+    if (a64_fn_needs_x19(fn)) {
+        uint c8 = (hw < 8u) ? hw : 8u;
+        return (c8 + 1u) >> 1;
+    }
+    return (hw + 1u) >> 1; // 0..5 pairs: x20..x27 plus optional (x28, x19)
 }
 
 inline uint a64_fn_spill_bytes(Arm64FnMeta fn) {
@@ -271,11 +278,13 @@ inline uint a64_hw_reg(Arm64FnMeta fn, uint r) {
     if (a64_is_leaf_20(fn)) {
         if (r < 9u) return r;           // r0..r8   -> x0..x8
         if (r < 15u) return r + 3u;     // r9..r14  -> x12..x17
-        return 20u + (r - 15u);         // r15..r22 -> x20..x27
+        if (r < 23u) return 20u + (r - 15u); // r15..r22 -> x20..x27
+        if (r == 23u) return 28u;       // r23      -> x28
+        return 19u;                     // r24      -> x19 (zero-spill LEAF_25)
     }
     if (a64_is_scratch4(fn)) {
         uint c = a64_fn_callee_hw(fn);
-        if (r < c) return 20u + r;      // r0..C-1  -> x20..x(20+C-1)
+        if (r < c) return (r < 8u) ? (20u + r) : ((r == 8u) ? 28u : 19u);
         if ((fn.max_regs & A64_FN_SCRATCH_X0) != 0u) {
             return (r == c) ? 0u : (12u + (r - c - 1u));
         }
@@ -421,10 +430,14 @@ inline uint a64_emit_prologue(device uint* out, uint pos, Arm64FnMeta fn) {
         out[pos++] = a64_mov_sp(29u, 31u);                     // MOV x29, sp
     }
     if (needs_x19) {
-        out[pos++] = a64_str_uoff(19u, 29u, 2u);               // STR x19, [x29, #16]
+        out[pos++] = (a64_fn_callee_hw(fn) > 8u)
+            ? a64_stp_off(19u, 28u, 29u, 2)
+            : a64_str_uoff(19u, 29u, 2u);
     }
     for (uint p = 0u; p < hw_pairs; p++) {
-        out[pos++] = a64_stp_off(20u + p * 2u, 21u + p * 2u, frame_base, int(hw_base + p * 2u));
+        uint r0 = (p < 4u) ? (20u + p * 2u) : 28u;
+        uint r1 = (p < 4u) ? (21u + p * 2u) : 19u;
+        out[pos++] = a64_stp_off(r0, r1, frame_base, int(hw_base + p * 2u));
     }
     if (needs_x19) {
         pos = a64_emit_sub_sp(out, pos, spill_bytes, 9u);      // SUB sp, sp, #spill_bytes
@@ -500,10 +513,14 @@ inline uint a64_emit_epilogue(device uint* out, uint pos, Arm64FnMeta fn, uint o
         out[pos++] = a64_mov_sp(31u, 29u);                     // MOV sp, x29 (reclaims spill + allocas)
     }
     for (uint p = 0u; p < hw_pairs; p++) {
-        out[pos++] = a64_ldp_off(20u + p * 2u, 21u + p * 2u, frame_base, int(hw_base + p * 2u));
+        uint r0 = (p < 4u) ? (20u + p * 2u) : 28u;
+        uint r1 = (p < 4u) ? (21u + p * 2u) : 19u;
+        out[pos++] = a64_ldp_off(r0, r1, frame_base, int(hw_base + p * 2u));
     }
     if (needs_x19) {
-        out[pos++] = a64_ldr_uoff(19u, 29u, 2u);               // LDR x19, [x29, #16]
+        out[pos++] = (a64_fn_callee_hw(fn) > 8u)
+            ? a64_ldp_off(19u, 28u, 29u, 2)
+            : a64_ldr_uoff(19u, 29u, 2u);
     }
     out[pos++] = a64_ldp_post(29u, 30u, 31u, int(save_slots)); // LDP x29, x30, [sp], #save_bytes
     out[pos++] = a64_ret();

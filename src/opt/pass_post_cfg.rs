@@ -4,6 +4,7 @@ use super::analysis::{
     OptIterState, count_uses, insn_def, insn_reads, is_dead_from, is_pure_def, replace_reg_reads, resolve_copy,
 };
 use super::inline_pass::{clr_bit, is_bit, scan_max_reg_plus1, set_bit, shift_regs_ge};
+use super::pass_loop_sr::opt_loop_bce_and_sr;
 use super::post_helpers::{
     coalesce_call_arg_runs, fold_loop_header_cmp_imm, fuse_ldp_stp, hoist_loop_consts, is_ret_x0_coalesce_op,
 };
@@ -866,6 +867,9 @@ pub(super) fn pass_post_cfg(
 
     // 3e2. Opt v10-D: Preheader LOAD_IMM fold into header & inverted backedge OP_CMP_JZ.
     live = fold_loop_header_cmp_imm(scratch_code, base, live, &mut old_to_new);
+
+    // 3e3. Opt v11-B: IV range-offset BCE, monotonic sub-IV BCE, and indexed-offset base-pointer SR.
+    live = opt_loop_bce_and_sr(scratch_code, base, live, &mut max_reg_plus1, &mut old_to_new);
 
     // 3f. Opt v9-C: Adjacent LOAD64/STORE64 -> OP_LDP64/OP_STP64 fusion (1:1 mirror of `opt_fuse_ldp_stp`).
     live = fuse_ldp_stp(scratch_code, base, live, &mut old_to_new);

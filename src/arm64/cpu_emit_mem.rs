@@ -63,6 +63,10 @@ pub(super) fn emit_mem_and_misc_insn(
                     let rb = emit_load_vr(out, &mut pos, f, b, 9);
                     out[pos] = ldr_d_uoff(da, rb, (imm as u32) >> 3);
                     pos += 1;
+                } else if is_simm9(imm) {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    out[pos] = ldur_d(da, rb, imm);
+                    pos += 1;
                 } else {
                     let rb = emit_load_vr(out, &mut pos, f, b, 9);
                     pos = emit_add_imm32_reg(out, pos, 9, rb, 10, imm);
@@ -73,6 +77,12 @@ pub(super) fn emit_mem_and_misc_insn(
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
                 let ra = dst_vr(f, a, 9);
                 out[pos] = ldr_uoff(ra, rb, (imm as u32) >> 3);
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
+            } else if is_simm9(imm) {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = ldur(ra, rb, imm);
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
             } else {
@@ -91,6 +101,10 @@ pub(super) fn emit_mem_and_misc_insn(
                     let ra = emit_load_vr(out, &mut pos, f, a, 9);
                     out[pos] = str_d_uoff(db, ra, (imm as u32) >> 3);
                     pos += 1;
+                } else if is_simm9(imm) {
+                    let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                    out[pos] = stur_d(db, ra, imm);
+                    pos += 1;
                 } else {
                     let ra = emit_load_vr(out, &mut pos, f, a, 9);
                     pos = emit_add_imm32_reg(out, pos, 9, ra, 10, imm);
@@ -101,6 +115,11 @@ pub(super) fn emit_mem_and_misc_insn(
                 let ra = emit_load_vr(out, &mut pos, f, a, 9);
                 let rb = emit_load_vr(out, &mut pos, f, b, 10);
                 out[pos] = str_uoff(rb, ra, (imm as u32) >> 3);
+                pos += 1;
+            } else if is_simm9(imm) {
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                out[pos] = stur(rb, ra, imm);
                 pos += 1;
             } else {
                 let ra = emit_load_vr(out, &mut pos, f, a, 9);
@@ -313,6 +332,12 @@ pub(super) fn emit_mem_and_misc_insn(
                 out[pos] = ldrb_uoff(ra, rb, imm as u32);
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
+            } else if is_simm9(imm) {
+                let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                let ra = dst_vr(f, a, 9);
+                out[pos] = ldurb(ra, rb, imm);
+                pos += 1;
+                emit_store_vr(out, &mut pos, f, a, ra);
             } else {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
                 pos = emit_add_imm32_reg(out, pos, 9, rb, 10, imm);
@@ -327,6 +352,11 @@ pub(super) fn emit_mem_and_misc_insn(
                 let ra = emit_load_vr(out, &mut pos, f, a, 9);
                 let rb = emit_load_vr(out, &mut pos, f, b, 10);
                 out[pos] = strb_uoff(rb, ra, imm as u32);
+                pos += 1;
+            } else if is_simm9(imm) {
+                let ra = emit_load_vr(out, &mut pos, f, a, 9);
+                let rb = emit_load_vr(out, &mut pos, f, b, 10);
+                out[pos] = sturb(rb, ra, imm);
                 pos += 1;
             } else {
                 let ra = emit_load_vr(out, &mut pos, f, a, 9);

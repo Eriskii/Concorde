@@ -1,6 +1,7 @@
 //! Core AArch64 encoding, measure/emit parity, and MAP_JIT execution tests.
 
 mod jit_ext;
+mod jit_v2;
 
 use super::*;
 use crate::compiler::{CompileTimings, CompiledFn};
@@ -60,6 +61,12 @@ fn test_aarch64_bit_encodings() {
     assert_eq!(enc::mov_sp(31, 29), 0x9100_03BF); // mov sp, x29
     assert_eq!(enc::str_uoff(19, 31, 2), 0xF900_0BF3); // str x19, [sp, #16]
     assert_eq!(enc::ldr_uoff(19, 31, 2), 0xF940_0BF3); // ldr x19, [sp, #16]
+    assert_eq!(enc::ldur(0, 1, -8), 0xF85F_8020); // ldur x0, [x1, #-8]
+    assert_eq!(enc::stur(0, 1, -8), 0xF81F_8020); // stur x0, [x1, #-8]
+    assert_eq!(enc::ldur_d(2, 3, -16), 0xFC5F_0062); // ldur d2, [x3, #-16]
+    assert_eq!(enc::stur_d(2, 3, -16), 0xFC1F_0062); // stur d2, [x3, #-16]
+    assert_eq!(enc::ldurb(0, 1, -1), 0x385F_F020); // ldurb w0, [x1, #-1]
+    assert_eq!(enc::sturb(0, 1, -1), 0x381F_F020); // sturb w0, [x1, #-1]
     assert_eq!(enc::ret(), 0xD65F_03C0); // ret
     assert_eq!(enc::nop(), 0xD503_201F); // nop
 

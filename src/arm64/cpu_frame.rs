@@ -214,6 +214,11 @@ pub(super) fn is_uoff8(imm: i32) -> bool {
 }
 
 #[inline]
+pub(super) fn is_simm9(imm: i32) -> bool {
+    (-256..=255).contains(&imm)
+}
+
+#[inline]
 pub(super) fn alloca_aligned(imm: i32) -> u32 {
     let raw = if imm > 8 { imm as u32 } else { 8 };
     (raw + 15) & !15
@@ -261,10 +266,13 @@ pub(super) fn fn_callee_hw(f: Arm64FnMeta) -> u32 {
     }
     let regs = fn_eff_regs(f);
     if is_leaf_20(f) {
-        return regs.saturating_sub(15).min(8);
+        if regs <= 15 {
+            return 0;
+        }
+        return if regs <= 25 { regs - 15 } else { 9 };
     }
     if is_scratch4(f) {
-        let c = ((f.max_regs >> A64_FN_CALLEE_HW_SHIFT) & 0xF).min(8);
+        let c = ((f.max_regs >> A64_FN_CALLEE_HW_SHIFT) & 0xF).min(10);
         return c.min(regs);
     }
     regs.min(8)
@@ -275,7 +283,7 @@ pub(super) fn fn_spill_base(f: Arm64FnMeta) -> u32 {
     if is_leaf_fast(f) {
         15
     } else if is_leaf_20(f) {
-        23
+        if fn_eff_regs(f) <= 25 { 25 } else { 24 }
     } else if is_scratch4(f) {
         fn_callee_hw(f) + 7
     } else {
@@ -284,13 +292,14 @@ pub(super) fn fn_spill_base(f: Arm64FnMeta) -> u32 {
 }
 
 #[inline]
-pub(super) fn fn_hw_pairs(f: Arm64FnMeta) -> u32 {
-    (fn_callee_hw(f) + 1) >> 1
+pub(super) fn fn_needs_x19(f: Arm64FnMeta) -> bool {
+    fn_eff_regs(f) > fn_spill_base(f)
 }
 
 #[inline]
-pub(super) fn fn_needs_x19(f: Arm64FnMeta) -> bool {
-    fn_eff_regs(f) > fn_spill_base(f)
+pub(super) fn fn_hw_pairs(f: Arm64FnMeta) -> u32 {
+    let hw = fn_callee_hw(f);
+    if fn_needs_x19(f) { (hw.min(8) + 1) >> 1 } else { (hw + 1) >> 1 }
 }
 
 #[inline]
@@ -324,13 +333,23 @@ pub(super) fn hw_reg(f: Arm64FnMeta, r: u32) -> u32 {
             r
         } else if r < 15 {
             r + 3
-        } else {
+        } else if r < 23 {
             20 + (r - 15)
+        } else if r == 23 {
+            28
+        } else {
+            19
         }
     } else if is_scratch4(f) {
         let c = fn_callee_hw(f);
         if r < c {
-            20 + r
+            if r < 8 {
+                20 + r
+            } else if r == 8 {
+                28
+            } else {
+                19
+            }
         } else if (f.max_regs & A64_FN_SCRATCH_X0) != 0 {
             if r == c { 0 } else { 12 + (r - c - 1) }
         } else {
@@ -524,11 +543,12 @@ pub(super) fn emit_prologue(out: &mut [u32], mut pos: usize, f: Arm64FnMeta) -> 
         pos += 1;
     }
     if needs_x19 {
-        out[pos] = str_uoff(19, 29, 2);
+        out[pos] = if fn_callee_hw(f) > 8 { stp_off(19, 28, 29, 2) } else { str_uoff(19, 29, 2) };
         pos += 1;
     }
     for p in 0..hw_pairs {
-        out[pos] = stp_off(20 + p * 2, 21 + p * 2, frame_base, (hw_base + p * 2) as i32);
+        let (r0, r1) = if p < 4 { (20 + p * 2, 21 + p * 2) } else { (28, 19) };
+        out[pos] = stp_off(r0, r1, frame_base, (hw_base + p * 2) as i32);
         pos += 1;
     }
     if needs_x19 {
@@ -622,11 +642,12 @@ pub(super) fn emit_epilogue(out: &mut [u32], mut pos: usize, f: Arm64FnMeta, op:
         pos += 1;
     }
     for p in 0..hw_pairs {
-        out[pos] = ldp_off(20 + p * 2, 21 + p * 2, frame_base, (hw_base + p * 2) as i32);
+        let (r0, r1) = if p < 4 { (20 + p * 2, 21 + p * 2) } else { (28, 19) };
+        out[pos] = ldp_off(r0, r1, frame_base, (hw_base + p * 2) as i32);
         pos += 1;
     }
     if needs_x19 {
-        out[pos] = ldr_uoff(19, 29, 2);
+        out[pos] = if fn_callee_hw(f) > 8 { ldp_off(19, 28, 29, 2) } else { ldr_uoff(19, 29, 2) };
         pos += 1;
     }
     out[pos] = ldp_post(29, 30, 31, save_slots as i32);

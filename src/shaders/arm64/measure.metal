@@ -298,7 +298,7 @@ kernel void arm64_measure_insns(
         }
         case OP_LOAD64: {
             uint dst_w = a64_is_fp_reg(fn, a) ? 0u : a64_count_store_vr(fn, a);
-            if (a64_is_scaled_uoff64(imm)) {
+            if (a64_is_scaled_uoff64(imm) || a64_is_simm9(imm)) {
                 count += a64_count_load_vr(fn, b) + 1u + dst_w;
             } else {
                 uint rb = a64_is_hw(fn, b) ? a64_hw_reg(fn, b) : 9u;
@@ -308,7 +308,7 @@ kernel void arm64_measure_insns(
         }
         case OP_STORE64: {
             uint val_w = a64_is_fp_reg(fn, b) ? 0u : a64_count_load_vr(fn, b);
-            if (a64_is_scaled_uoff64(imm)) {
+            if (a64_is_scaled_uoff64(imm) || a64_is_simm9(imm)) {
                 count += a64_count_load_vr(fn, a) + val_w + 1u;
             } else {
                 uint ra = a64_is_hw(fn, a) ? a64_hw_reg(fn, a) : 9u;
@@ -375,7 +375,7 @@ kernel void arm64_measure_insns(
             }
             break;
         case OP_LOAD8:
-            if (a64_is_uoff8(imm)) {
+            if (a64_is_uoff8(imm) || a64_is_simm9(imm)) {
                 count += a64_count_load_vr(fn, b) + 1u + a64_count_store_vr(fn, a);
             } else {
                 uint rb = a64_is_hw(fn, b) ? a64_hw_reg(fn, b) : 9u;
@@ -383,7 +383,7 @@ kernel void arm64_measure_insns(
             }
             break;
         case OP_STORE8:
-            if (a64_is_uoff8(imm)) {
+            if (a64_is_uoff8(imm) || a64_is_simm9(imm)) {
                 count += a64_count_load_vr(fn, a) + a64_count_load_vr(fn, b) + 1u;
             } else {
                 uint ra = a64_is_hw(fn, a) ? a64_hw_reg(fn, a) : 9u;

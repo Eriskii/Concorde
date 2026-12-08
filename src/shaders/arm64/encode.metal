@@ -138,6 +138,26 @@ inline uint a64_str_reg_lsl3(uint rt, uint rn, uint rm) {
     return 0xF8207800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u);
 }
 
+// STUR/LDUR Xt/Dt/Wt, [Xn|SP, #simm9]      (signed unscaled 9-bit byte offset, -256..255)
+inline uint a64_stur(uint rt, uint rn, int simm9) {
+    return 0xF8000000u | ((uint(simm9) & 0x1FFu) << 12) | ((rn & 31u) << 5) | (rt & 31u);
+}
+inline uint a64_ldur(uint rt, uint rn, int simm9) {
+    return 0xF8400000u | ((uint(simm9) & 0x1FFu) << 12) | ((rn & 31u) << 5) | (rt & 31u);
+}
+inline uint a64_stur_d(uint dt, uint rn, int simm9) {
+    return 0xFC000000u | ((uint(simm9) & 0x1FFu) << 12) | ((rn & 31u) << 5) | (dt & 31u);
+}
+inline uint a64_ldur_d(uint dt, uint rn, int simm9) {
+    return 0xFC400000u | ((uint(simm9) & 0x1FFu) << 12) | ((rn & 31u) << 5) | (dt & 31u);
+}
+inline uint a64_sturb(uint rt, uint rn, int simm9) {
+    return 0x38000000u | ((uint(simm9) & 0x1FFu) << 12) | ((rn & 31u) << 5) | (rt & 31u);
+}
+inline uint a64_ldurb(uint rt, uint rn, int simm9) {
+    return 0x38400000u | ((uint(simm9) & 0x1FFu) << 12) | ((rn & 31u) << 5) | (rt & 31u);
+}
+
 // LDR Xt, [Xn|SP, Xm, LSL #3]
 inline uint a64_ldr_reg_lsl3(uint rt, uint rn, uint rm) {
     return 0xF8607800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u);

@@ -1,9 +1,151 @@
-//! Pass 4: Pinned-aware frequency + cross-call liveness guided register compaction (1:1 mirror of `pass_regalloc.metal`).
+//! Pass 4: Exact 64-reg liveness + interference-graph coloring & frequency-guided register compaction
+//! (1:1 mirror of `pass_regalloc.metal`).
 
 use super::OptFnMeta;
 use super::analysis::insn_def;
 use super::inline_pass::{is_bit, set_bit};
 use crate::bytecode::*;
+
+#[inline]
+fn bit64(r: u8) -> u64 {
+    if r < 64 { 1u64 << r } else { 0 }
+}
+
+#[inline]
+fn insn_def_mask64(w: u64) -> u64 {
+    let (op, a, _, c, _) = decode_insn(w);
+    match op {
+        OP_LDP64 => bit64(a) | bit64(c),
+        OP_LOAD_HI32 => bit64(a),
+        _ => insn_def(w).map_or(0, bit64),
+    }
+}
+
+#[inline]
+fn insn_use_mask64(w: u64) -> u64 {
+    let (op, a, b, c, imm) = decode_insn(w);
+    match op {
+        OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => 0,
+        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => bit64(a),
+        OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_LDP64 | OP_ADD_IMM
+        | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
+        | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK
+        | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => bit64(b),
+        OP_STORE64 | OP_STORE8 => bit64(a) | bit64(b),
+        OP_STP64 | OP_STORE_IDX64 => bit64(a) | bit64(b) | bit64(c),
+        OP_BOUNDS_CHK => bit64(a) | if c == 0 { bit64(b) } else { 0 },
+        OP_CMP_JZ => bit64(a) | if (c & CMP_FLAG_IMM8) == 0 { bit64(b) } else { 0 },
+        OP_STORE_IDX8 => bit64(a) | bit64(b) | if imm == 0 { bit64(c) } else { 0 },
+        OP_CALL | OP_EXTERN_CALL => {
+            let mut m = 0u64;
+            for ak in 0..(c as usize) {
+                let r = (b as usize) + ak;
+                if r < 64 {
+                    m |= 1u64 << r;
+                }
+            }
+            m
+        }
+        OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => bit64(b) | bit64(c) | bit64((imm as u32 & 0xFF) as u8),
+        OP_CMP_SELECT => {
+            let u = imm as u32;
+            let lhs = (u & 0xFF) as u8;
+            let rhs = ((u >> 8) & 0xFF) as u8;
+            let fl = ((u >> 16) & 0xFF) as u8;
+            bit64(b) | bit64(c) | bit64(lhs) | if (fl & CMP_FLAG_IMM8) == 0 { bit64(rhs) } else { 0 }
+        }
+        _ => bit64(b) | bit64(c),
+    }
+}
+
+#[inline]
+fn accum_fp_int_masks64(w: u64, fp_used: &mut u64, int_used: &mut u64) {
+    let (op, a, b, c, imm) = decode_insn(w);
+    match op {
+        OP_NOP | OP_JMP | OP_RET_VOID | OP_TRAP | OP_LOAD_IMM | OP_RET | OP_MOV => {}
+        OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RODATA_ADDR | OP_ALLOCA => *int_used |= bit64(a),
+        OP_LOAD64 | OP_LDP64 => *int_used |= bit64(b),
+        OP_STORE64 | OP_STP64 => *int_used |= bit64(a),
+        OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC => {
+            *fp_used |= bit64(a) | bit64(b);
+        }
+        OP_I64_TO_F64 | OP_U64_TO_F64 => {
+            *fp_used |= bit64(a);
+            *int_used |= bit64(b);
+        }
+        OP_F64_TO_I64 | OP_F64_TO_U64 => {
+            *int_used |= bit64(a);
+            *fp_used |= bit64(b);
+        }
+        OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => *fp_used |= bit64(a) | bit64(b) | bit64(c),
+        OP_FMADD => *fp_used |= bit64(a) | bit64(b) | bit64(c) | bit64((imm as u32 & 0xFF) as u8),
+        OP_MADD | OP_MSUB => *int_used |= bit64(a) | bit64(b) | bit64(c) | bit64((imm as u32 & 0xFF) as u8),
+        OP_SELECT => *int_used |= bit64((imm as u32 & 0xFF) as u8),
+        OP_CMP_SELECT => {
+            let u = imm as u32;
+            let lhs = (u & 0xFF) as u8;
+            let rhs = ((u >> 8) & 0xFF) as u8;
+            let fl = ((u >> 16) & 0xFF) as u8;
+            if (fl & CMP_FLAG_FLOAT) != 0 {
+                *fp_used |= bit64(lhs) | bit64(rhs);
+            } else {
+                *int_used |= bit64(lhs);
+                if (fl & CMP_FLAG_IMM8) == 0 {
+                    *int_used |= bit64(rhs);
+                }
+            }
+        }
+        OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
+            *int_used |= bit64(a);
+            *fp_used |= bit64(b) | bit64(c);
+        }
+        OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD8 | OP_STORE8 | OP_ADD_IMM | OP_SHL_IMM | OP_SHR_IMM
+        | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM
+        | OP_UMOD_IMM => *int_used |= bit64(a) | bit64(b),
+        OP_STORE_IDX8 => *int_used |= bit64(a) | bit64(b) | if imm == 0 { bit64(c) } else { 0 },
+        OP_BOUNDS_CHK => *int_used |= bit64(a) | if c == 0 { bit64(b) } else { 0 },
+        OP_CMP_JZ => {
+            if (c & CMP_FLAG_FLOAT) != 0 {
+                *fp_used |= bit64(a) | bit64(b);
+            } else {
+                *int_used |= bit64(a) | if (c & CMP_FLAG_IMM8) == 0 { bit64(b) } else { 0 };
+            }
+        }
+        OP_CALL | OP_EXTERN_CALL => {
+            *int_used |= bit64(a);
+            for ak in 0..(c as usize) {
+                let r = (b as usize) + ak;
+                if r < 64 {
+                    *int_used |= 1u64 << r;
+                }
+            }
+        }
+        _ => *int_used |= bit64(a) | bit64(b) | bit64(c),
+    }
+}
+
+#[inline]
+fn live_out_at(scratch_code: &[u64], base: usize, live: usize, i: usize, live_in: &[u64; 256]) -> u64 {
+    let (op, _, _, _, imm) = decode_insn(scratch_code[base + i]);
+    let mut out = 0u64;
+    if op == OP_JMP {
+        let t = (i as i32) + imm;
+        if t >= 0 && (t as usize) < live {
+            out |= live_in[t as usize];
+        }
+    } else if matches!(op, OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
+        if i + 1 < live {
+            out |= live_in[i + 1];
+        }
+        let t = (i as i32) + imm;
+        if t >= 0 && (t as usize) < live {
+            out |= live_in[t as usize];
+        }
+    } else if !matches!(op, OP_RET | OP_RET_VOID | OP_TRAP) && i + 1 < live {
+        out |= live_in[i + 1];
+    }
+    out
+}
 
 pub(super) fn pass_regalloc(
     scratch_code: &mut [u64],
@@ -12,18 +154,14 @@ pub(super) fn pass_regalloc(
     mut max_reg_plus1: u32,
     fn_meta: OptFnMeta,
 ) -> u32 {
-    // 4. Pinned-aware frequency + cross-call liveness guided register compaction (1:1 mirror of opt.metal).
+    // 4. Loop-depth weighting + exact 64-reg liveness/interference coloring (1:1 mirror of `pass_regalloc.metal`).
     let mut loop_lo = [0u16; 16];
     let mut loop_hi = [0u16; 16];
     let mut loop_cnt = 0usize;
-    let mut has_user_call = false;
     let mut has_call = false;
     for pc in 0..live {
         let (op, _, _, _, imm) = decode_insn(scratch_code[base + pc]);
-        if op == OP_CALL {
-            has_user_call = true;
-            has_call = true;
-        } else if op == OP_EXTERN_CALL {
+        if op == OP_CALL || op == OP_EXTERN_CALL {
             has_call = true;
         }
         if matches!(op, OP_JMP | OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
@@ -156,151 +294,26 @@ pub(super) fn pass_regalloc(
         }
     }
 
-    // Exact cross-call liveness for small non-leaf functions (`live <= 64, max_reg_plus1 <= 32`)
-    // so callee-saved hardware regs `x20..x27` pack densely at the bottom and caller-saved regs
-    // land in zero-prologue `SCRATCH4` (`x12..x15`) while preserving VM `OP_CALL` `fp + b` safety!
-    let mut cross_mask = 0u32;
-    let mut live_in = [0u32; 64];
-    let mut liveness_ok = false;
-    if has_call && live <= 64 && max_reg_plus1 <= 32 {
+    let mut remap = [0u8; 256];
+    for r in 0..256usize {
+        remap[r] = r as u8;
+    }
+    let mut compact_max_plus1 = fn_meta.param_count.max(1);
+    let mut any_remapped = false;
+    let mut colored = false;
+
+    // Exact 64-reg liveness + interference-graph coloring (reuses disjoint live ranges while
+    // preserving pinned params/multi-arg calls, cross-call callee-saved partition, & pure-FP d-regs).
+    if live <= 256 && max_reg_plus1 <= 64 {
+        let mut live_in = [0u64; 256];
         let mut converged = false;
-        for _iter in 0..16 {
+        for _iter in 0..24 {
             let mut changed = false;
             for k in 0..live {
                 let i = (live - 1) - k;
                 let w = scratch_code[base + i];
-                let (op, a, b, c, imm) = decode_insn(w);
-                let mut out = 0u32;
-                if op == OP_JMP {
-                    let t = (i as i32) + imm;
-                    if t >= 0 && (t as usize) < live {
-                        out |= live_in[t as usize];
-                    }
-                } else if matches!(op, OP_JZ | OP_JNZ | OP_CMP_JZ | OP_TBZ) {
-                    if i + 1 < live {
-                        out |= live_in[i + 1];
-                    }
-                    let t = (i as i32) + imm;
-                    if t >= 0 && (t as usize) < live {
-                        out |= live_in[t as usize];
-                    }
-                } else if !matches!(op, OP_RET | OP_RET_VOID | OP_TRAP) && i + 1 < live {
-                    out |= live_in[i + 1];
-                }
-                let mut in_s = out;
-                if let Some(d) = insn_def(w) {
-                    if d < 32 {
-                        in_s &= !(1u32 << d);
-                    }
-                }
-                match op {
-                    OP_NOP | OP_LOAD_IMM | OP_JMP | OP_RET_VOID | OP_ALLOCA | OP_RODATA_ADDR | OP_TRAP => {}
-                    OP_LOAD_HI32 | OP_JZ | OP_JNZ | OP_TBZ | OP_RET => {
-                        if a < 32 {
-                            in_s |= 1u32 << a;
-                        }
-                    }
-                    OP_MOV | OP_NEG | OP_NOT | OP_BIT_NOT | OP_BOOL_NORM | OP_LOAD64 | OP_LOAD8 | OP_ADD_IMM
-                    | OP_FNEG | OP_FSQRT | OP_FABS | OP_FFLOOR | OP_FCEIL | OP_FROUND | OP_FTRUNC | OP_I64_TO_F64
-                    | OP_U64_TO_F64 | OP_F64_TO_I64 | OP_F64_TO_U64 | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM
-                    | OP_AND_MASK | OP_ROR_IMM | OP_CLZ | OP_CTZ | OP_BSWAP | OP_POPCNT | OP_UDIV_IMM | OP_UMOD_IMM => {
-                        if b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                    }
-                    OP_STORE64 | OP_STORE8 => {
-                        if a < 32 {
-                            in_s |= 1u32 << a;
-                        }
-                        if b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                    }
-                    OP_BOUNDS_CHK => {
-                        if a < 32 {
-                            in_s |= 1u32 << a;
-                        }
-                        if c == 0 && b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                    }
-                    OP_CMP_JZ => {
-                        if a < 32 {
-                            in_s |= 1u32 << a;
-                        }
-                        if (c & CMP_FLAG_IMM8) == 0 && b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                    }
-                    OP_STORE_IDX64 => {
-                        if a < 32 {
-                            in_s |= 1u32 << a;
-                        }
-                        if b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                        if c < 32 {
-                            in_s |= 1u32 << c;
-                        }
-                    }
-                    OP_STORE_IDX8 => {
-                        if a < 32 {
-                            in_s |= 1u32 << a;
-                        }
-                        if b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                        if imm == 0 && c < 32 {
-                            in_s |= 1u32 << c;
-                        }
-                    }
-                    OP_CALL | OP_EXTERN_CALL => {
-                        for ak in 0..(c as usize) {
-                            let r = (b as usize) + ak;
-                            if r < 32 {
-                                in_s |= 1u32 << r;
-                            }
-                        }
-                    }
-                    OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
-                        let d = (imm as u32 & 0xFF) as u8;
-                        if b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                        if c < 32 {
-                            in_s |= 1u32 << c;
-                        }
-                        if d < 32 {
-                            in_s |= 1u32 << d;
-                        }
-                    }
-                    OP_CMP_SELECT => {
-                        let u = imm as u32;
-                        let lhs = (u & 0xFF) as u8;
-                        let rhs = ((u >> 8) & 0xFF) as u8;
-                        let fl = ((u >> 16) & 0xFF) as u8;
-                        if b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                        if c < 32 {
-                            in_s |= 1u32 << c;
-                        }
-                        if lhs < 32 {
-                            in_s |= 1u32 << lhs;
-                        }
-                        if (fl & CMP_FLAG_IMM8) == 0 && rhs < 32 {
-                            in_s |= 1u32 << rhs;
-                        }
-                    }
-                    _ => {
-                        if b < 32 {
-                            in_s |= 1u32 << b;
-                        }
-                        if c < 32 {
-                            in_s |= 1u32 << c;
-                        }
-                    }
-                }
+                let out = live_out_at(scratch_code, base, live, i, &live_in);
+                let in_s = (out & !insn_def_mask64(w)) | insn_use_mask64(w);
                 if in_s != live_in[i] {
                     live_in[i] = in_s;
                     changed = true;
@@ -312,29 +325,163 @@ pub(super) fn pass_regalloc(
             }
         }
         if converged {
-            liveness_ok = true;
+            let mut cross_mask = 0u64;
+            let mut fp_used = 0u64;
+            let mut int_used = 0u64;
             for i in 0..live {
-                let (op, a, _, _, _) = decode_insn(scratch_code[base + i]);
+                let w = scratch_code[base + i];
+                let (op, a, _, _, _) = decode_insn(w);
+                accum_fp_int_masks64(w, &mut fp_used, &mut int_used);
                 if op == OP_CALL || op == OP_EXTERN_CALL {
                     let out = if i + 1 < live { live_in[i + 1] } else { 0 };
-                    let after = if a < 32 { out & !(1u32 << a) } else { out };
-                    cross_mask |= after;
+                    cross_mask |= out & !bit64(a);
                 }
             }
+            let pure_fp_mask = fp_used & !int_used;
+            let mut adj = [0u64; 64];
+            let p_lim = (fn_meta.param_count as usize).min(64);
+            let param_mask = if p_lim >= 64 { u64::MAX } else { (1u64 << p_lim) - 1 };
+            let entry_live = live_in[0] | param_mask;
+            for r in 0..64usize {
+                if ((entry_live >> r) & 1) != 0 {
+                    adj[r] |= entry_live & !(1u64 << r);
+                }
+            }
+            for i in 0..live {
+                let w = scratch_code[base + i];
+                let (op, _, b, _, _) = decode_insn(w);
+                let in_m = live_in[i];
+                for r in 0..64usize {
+                    if ((in_m >> r) & 1) != 0 {
+                        adj[r] |= in_m & !(1u64 << r);
+                    }
+                }
+                let def_m = insn_def_mask64(w);
+                if def_m != 0 {
+                    let out_m = live_out_at(scratch_code, base, live, i, &live_in);
+                    let eff_out = (if op == OP_MOV { out_m & !bit64(b) } else { out_m }) | def_m;
+                    for d in 0..64usize {
+                        if ((def_m >> d) & 1) != 0 {
+                            adj[d] |= eff_out & !(1u64 << d);
+                        }
+                    }
+                    for u in 0..64usize {
+                        if ((eff_out >> u) & 1) != 0 {
+                            adj[u] |= def_m & !(1u64 << u);
+                        }
+                    }
+                }
+            }
+
+            let mut color_members = [0u64; 64];
+            let mut color_fp = 0u64;
+            let mut color_nonfp = 0u64;
+            let mut color_cross = 0u64;
+            let mut color_noncross = 0u64;
+            let mut done_mask = 0u64;
+            let mut unpinned_cnt = 0usize;
+            for r in 0..64usize {
+                if !is_bit(&used_bits, r) {
+                    continue;
+                }
+                if is_bit(&pinned_bits, r) {
+                    done_mask |= 1u64 << r;
+                    color_members[r] |= 1u64 << r;
+                    if ((pure_fp_mask >> r) & 1) != 0 {
+                        color_fp |= 1u64 << r;
+                    } else {
+                        color_nonfp |= 1u64 << r;
+                    }
+                    if has_call {
+                        if ((cross_mask >> r) & 1) != 0 {
+                            color_cross |= 1u64 << r;
+                        } else {
+                            color_noncross |= 1u64 << r;
+                        }
+                    }
+                    compact_max_plus1 = compact_max_plus1.max((r + 1) as u32);
+                } else {
+                    unpinned_cnt += 1;
+                }
+            }
+            for _step in 0..unpinned_cnt {
+                let mut best_r = 64usize;
+                let mut best_cross = false;
+                let mut best_w = 0u16;
+                for r in 0..64usize {
+                    if !is_bit(&used_bits, r) || ((done_mask >> r) & 1) != 0 {
+                        continue;
+                    }
+                    let rc = has_call && (((cross_mask >> r) & 1) != 0);
+                    let rw = reg_weight[r];
+                    if best_r == 64 || (rc && !best_cross) || (rc == best_cross && rw > best_w) {
+                        best_r = r;
+                        best_cross = rc;
+                        best_w = rw;
+                    }
+                }
+                if best_r >= 64 {
+                    break;
+                }
+                let r_fp = ((pure_fp_mask >> best_r) & 1) != 0;
+                let mut chosen = 64usize;
+                for c in 0..64usize {
+                    if (adj[best_r] & color_members[c]) != 0 {
+                        continue;
+                    }
+                    if r_fp && ((color_nonfp >> c) & 1) != 0 {
+                        continue;
+                    }
+                    if !r_fp && ((color_fp >> c) & 1) != 0 {
+                        continue;
+                    }
+                    if has_call {
+                        if best_cross && ((color_noncross >> c) & 1) != 0 {
+                            continue;
+                        }
+                        if !best_cross && ((color_cross >> c) & 1) != 0 {
+                            continue;
+                        }
+                        if !best_cross && r_fp && (c as u32) < fn_meta.param_count {
+                            continue;
+                        }
+                    }
+                    chosen = c;
+                    break;
+                }
+                if chosen >= 64 {
+                    chosen = best_r;
+                }
+                done_mask |= 1u64 << best_r;
+                color_members[chosen] |= 1u64 << best_r;
+                if r_fp {
+                    color_fp |= 1u64 << chosen;
+                } else {
+                    color_nonfp |= 1u64 << chosen;
+                }
+                if has_call {
+                    if best_cross {
+                        color_cross |= 1u64 << chosen;
+                    } else {
+                        color_noncross |= 1u64 << chosen;
+                    }
+                }
+                remap[best_r] = chosen as u8;
+                if chosen != best_r {
+                    any_remapped = true;
+                }
+                compact_max_plus1 = compact_max_plus1.max((chosen + 1) as u32);
+            }
+            colored = true;
         }
     }
 
-    let mut remap = [0u8; 256];
-    let mut compact_max_plus1 = fn_meta.param_count.max(1);
-    let mut any_remapped = false;
-    let mut use_freq_order = !has_user_call || liveness_ok;
-
-    if use_freq_order {
+    if !colored {
+        // Fallback frequency-ordered bijection for large functions (`live > 256 || max_reg_plus1 > 64`).
         let mut done_bits = pinned_bits;
         let mut taken_slots = pinned_bits;
         let mut unpinned_cnt = 0usize;
         for r in 0..256usize {
-            remap[r] = r as u8;
             if is_bit(&used_bits, r) {
                 if is_bit(&pinned_bits, r) {
                     compact_max_plus1 = compact_max_plus1.max((r + 1) as u32);
@@ -346,17 +493,14 @@ pub(super) fn pass_regalloc(
         let mut next_free = 0usize;
         for _step in 0..unpinned_cnt {
             let mut best_r = 256usize;
-            let mut best_cross = false;
             let mut best_w = 0u16;
             for r in 0..256usize {
                 if !is_bit(&used_bits, r) || is_bit(&done_bits, r) {
                     continue;
                 }
-                let rc = r < 32 && ((cross_mask >> r) & 1) != 0;
                 let rw = reg_weight[r];
-                if best_r == 256 || (rc && !best_cross) || (rc == best_cross && rw > best_w) {
+                if best_r == 256 || rw > best_w {
                     best_r = r;
-                    best_cross = rc;
                     best_w = rw;
                 }
             }
@@ -378,63 +522,6 @@ pub(super) fn pass_regalloc(
                 any_remapped = true;
             }
             compact_max_plus1 = compact_max_plus1.max((nr + 1) as u32);
-        }
-        if has_user_call {
-            // Verify VM sliding-window invariant: every register live across an `OP_CALL(base=b)`
-            // must remain strictly `< new_b` so the callee frame `fp + new_b` never clobbers it!
-            for i in 0..live {
-                let (op, a, b, c, _) = decode_insn(scratch_code[base + i]);
-                if op == OP_CALL {
-                    let out = if i + 1 < live { live_in[i + 1] } else { 0 };
-                    let after = if a < 32 { out & !(1u32 << a) } else { out };
-                    let new_b = if c == 1 { remap[b as usize] } else { b };
-                    for r in 0..32usize {
-                        if ((after >> r) & 1) != 0 && remap[r] >= new_b {
-                            use_freq_order = false;
-                            break;
-                        }
-                    }
-                    if !use_freq_order {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if !use_freq_order {
-        // Safe monotone downward-only compaction with all `OP_CALL` bases pinned so `remap[r] <= r < b`.
-        let mut mono_pinned = pinned_bits;
-        for pc in 0..live {
-            let (op, _, b, c, _) = decode_insn(scratch_code[base + pc]);
-            if op == OP_CALL && c == 1 {
-                set_bit(&mut mono_pinned, b as usize);
-            }
-        }
-        let mut next_free = 0usize;
-        compact_max_plus1 = fn_meta.param_count.max(1);
-        any_remapped = false;
-        for r in 0..256usize {
-            if !is_bit(&used_bits, r) {
-                remap[r] = r as u8;
-            } else if is_bit(&mono_pinned, r) {
-                remap[r] = r as u8;
-                compact_max_plus1 = compact_max_plus1.max((r + 1) as u32);
-            } else {
-                while next_free < 256 && is_bit(&mono_pinned, next_free) {
-                    next_free += 1;
-                }
-                let nr = if next_free < r { next_free } else { r };
-                set_bit(&mut mono_pinned, nr);
-                if nr == next_free {
-                    next_free += 1;
-                }
-                remap[r] = nr as u8;
-                if nr != r {
-                    any_remapped = true;
-                }
-                compact_max_plus1 = compact_max_plus1.max((nr + 1) as u32);
-            }
         }
     }
 
@@ -487,14 +574,14 @@ pub(super) fn pass_regalloc(
                 }
                 OP_CMP_SELECT => {
                     let u = imm as u32;
-                    let lhs = remap[(u & 0xFF) as usize];
-                    let rhs_raw = ((u >> 8) & 0xFF) as u8;
-                    let fl = ((u >> 16) & 0xFF) as u8;
-                    let rhs = if (fl & CMP_FLAG_IMM8) == 0 { remap[rhs_raw as usize] } else { rhs_raw };
+                    let lhs = remap[(u & 0xFF) as usize] as u32;
+                    let rhs_raw = ((u >> 8) & 0xFF) as usize;
+                    let fl = (u >> 16) & 0xFF;
+                    let rhs = if (fl & (CMP_FLAG_IMM8 as u32)) == 0 { remap[rhs_raw] as u32 } else { rhs_raw as u32 };
                     a = remap[a as usize];
                     b = remap[b as usize];
                     c = remap[c as usize];
-                    imm = (lhs as i32) | ((rhs as i32) << 8) | ((fl as i32) << 16);
+                    imm = (lhs | (rhs << 8) | (fl << 16)) as i32;
                 }
                 _ => {
                     a = remap[a as usize];

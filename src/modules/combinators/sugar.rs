@@ -49,11 +49,33 @@ pub(super) fn is_sugar_method_name(name: &str) -> bool {
             | "copy_from_slice"
             | "clone_from_slice"
             | "partition_point"
+            | "first"
+            | "last"
+            | "first_mut"
+            | "last_mut"
             | "split_first"
             | "split_last"
+            | "split_first_mut"
+            | "split_last_mut"
+            | "is_char_boundary"
+            | "retain_mut"
             | "replacen"
             | "find"
             | "rfind"
+            | "is_nan"
+            | "is_infinite"
+            | "is_finite"
+            | "is_sign_positive"
+            | "is_sign_negative"
+            | "signum"
+            | "fract"
+            | "recip"
+            | "copysign"
+            | "to_degrees"
+            | "to_radians"
+            | "powi"
+            | "total_cmp"
+            | "clone"
     )
 }
 
@@ -74,7 +96,11 @@ fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
     let inner = &tokens[dot_pos + 3..after - 1];
     let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
     match mname {
-        "take" | "concat" | "split_first" | "split_last" => argc == 0,
+        "take" | "concat" | "first" | "last" | "first_mut" | "last_mut" | "split_first" | "split_last"
+        | "split_first_mut" | "split_last_mut" | "clone" | "is_nan" | "is_infinite" | "is_finite"
+        | "is_sign_positive" | "is_sign_negative" | "signum" | "fract" | "recip" | "to_degrees" | "to_radians" => {
+            argc == 0
+        }
         "resize_with" | "binary_search_by_key" | "replace_range" => argc == 2,
         "replacen" => argc == 3,
         "find" | "rfind" => argc == 1 && parse_iter_closure(inner).is_some_and(|cl| cl.params.len() == 1),
@@ -192,11 +218,14 @@ pub(super) fn lower_sub_expr(
     }
 }
 
-/// Scan receiver expression prefix starting at `start`, stopping right before `.entry(` or `.trim*_matches(`.
-fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)> {
+/// Scan receiver expression prefix starting at `start`, collecting all candidate `.sugar(...)`
+/// dot positions along the postfix chain (so overloaded names like `.clone()` or `.starts_with()`
+/// that decline lowering never block a subsequent sugar call on the same expression).
+fn scan_sugar_candidates(tokens: &[PreTok], start: usize) -> Vec<usize> {
+    let mut cands = Vec::new();
     let n = tokens.len();
     if start >= n {
-        return None;
+        return cands;
     }
     let mut p = start;
     match tokens[p].kind {
@@ -230,7 +259,7 @@ fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)
                     | "in"
                     | "as"
             ) {
-                return None;
+                return cands;
             }
             p += 1;
             while p + 1 < n && tokens[p].is_punct("::") {
@@ -247,7 +276,7 @@ fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)
                 p = skip_balanced_group(tokens, p);
             }
         }
-        _ => return None,
+        _ => return cands,
     }
 
     loop {
@@ -257,7 +286,7 @@ fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)
         }
         if p + 2 < n && tokens[p].is_punct(".") && tokens[p + 1].kind == PreTokKind::Ident {
             if is_sugar_call_at(tokens, p) {
-                return Some((start, p));
+                cands.push(p);
             }
             let (_, after_tf) = parse_opt_turbofish(tokens, p + 2);
             if after_tf < n && tokens[after_tf].kind == PreTokKind::LParen {
@@ -273,7 +302,7 @@ fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)
         }
         break;
     }
-    None
+    cands
 }
 
 enum EntryTerm {
@@ -556,38 +585,51 @@ pub(super) fn try_lower_sugar_chain(
     fn_sigs: &HashMap<String, FnSigInfo>,
     uid: &mut usize,
 ) -> Option<ParsedSugar> {
-    let (r_start, mut cur) = scan_sugar_receiver(tokens, start)?;
-    let recv = &tokens[r_start..cur];
-    if tokens[cur + 1].is_ident("entry") {
-        return try_lower_entry_chain(tokens, recv, cur, vars, fn_sigs, uid);
-    }
-    if let Some(res) = super::cmp_opt::try_lower_cmp_opt_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
-        return Some(res);
-    }
-    if let Some(res) = super::vec_ext::try_lower_vec_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
-        return Some(res);
-    }
-    if let Some(res) = super::collections_ext::try_lower_collections_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
-        return Some(res);
-    }
-
+    let cands = scan_sugar_candidates(tokens, start);
     let n = tokens.len();
-    let mut lowered = recv.to_vec();
-    let mut matched = false;
-    while cur + 2 < n
-        && tokens[cur].is_punct(".")
-        && matches!(tokens[cur + 1].text.as_str(), "trim_matches" | "trim_start_matches" | "trim_end_matches")
-        && tokens[cur + 2].kind == PreTokKind::LParen
-    {
-        let mname = tokens[cur + 1].text.as_str();
-        let after_call = skip_balanced_group(tokens, cur + 2);
-        let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
-        if args.len() != 1 {
-            break;
+    for mut cur in cands {
+        let recv = &tokens[start..cur];
+        if tokens[cur + 1].is_ident("entry") {
+            if let Some(res) = try_lower_entry_chain(tokens, recv, cur, vars, fn_sigs, uid) {
+                return Some(res);
+            }
+            continue;
         }
-        lowered = lower_single_trim(&lowered, mname, &args[0], vars, fn_sigs, uid);
-        cur = after_call;
-        matched = true;
+        if let Some(res) = super::cmp_opt::try_lower_cmp_opt_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
+            return Some(res);
+        }
+        if let Some(res) = super::vec_ext::try_lower_vec_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
+            return Some(res);
+        }
+        if let Some(res) =
+            super::collections_ext::try_lower_collections_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid)
+        {
+            return Some(res);
+        }
+        if let Some(res) = super::float_ext::try_lower_float_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
+            return Some(res);
+        }
+
+        let mut lowered = recv.to_vec();
+        let mut matched = false;
+        while cur + 2 < n
+            && tokens[cur].is_punct(".")
+            && matches!(tokens[cur + 1].text.as_str(), "trim_matches" | "trim_start_matches" | "trim_end_matches")
+            && tokens[cur + 2].kind == PreTokKind::LParen
+        {
+            let mname = tokens[cur + 1].text.as_str();
+            let after_call = skip_balanced_group(tokens, cur + 2);
+            let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+            if args.len() != 1 {
+                break;
+            }
+            lowered = lower_single_trim(&lowered, mname, &args[0], vars, fn_sigs, uid);
+            cur = after_call;
+            matched = true;
+        }
+        if matched {
+            return Some(ParsedSugar { end: cur, lowered, out_ty: lex_pre_tokens("&str").ok(), needs_mut_bind: false });
+        }
     }
-    matched.then(|| ParsedSugar { end: cur, lowered, out_ty: lex_pre_tokens("&str").ok(), needs_mut_bind: false })
+    None
 }

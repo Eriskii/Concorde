@@ -70,6 +70,8 @@ pub(crate) enum IterBaseKind {
     FromFn,
     SplitTerminator,
     RSplitTerminator,
+    StrSplitInclusive,
+    SplitAsciiWhitespace,
 }
 
 impl IterBaseKind {
@@ -140,6 +142,8 @@ impl IterBaseKind {
                     | IterBaseKind::FromFn
                     | IterBaseKind::SplitTerminator
                     | IterBaseKind::RSplitTerminator
+                    | IterBaseKind::StrSplitInclusive
+                    | IterBaseKind::SplitAsciiWhitespace
             )
     }
     pub(super) fn supports_native_rev(self) -> bool {
@@ -172,6 +176,8 @@ impl IterBaseKind {
             | IterBaseKind::RSplitN
             | IterBaseKind::SplitTerminator
             | IterBaseKind::RSplitTerminator
+            | IterBaseKind::StrSplitInclusive
+            | IterBaseKind::SplitAsciiWhitespace
             | IterBaseKind::MatchIndices => "&str",
             IterBaseKind::RChunks
             | IterBaseKind::RChunksExact

@@ -315,6 +315,32 @@ pub(crate) fn is_std_root_name(name: &str) -> bool {
     matches!(name, "std" | "core" | "alloc")
 }
 
+pub(super) const F64_CONSTS: &[(&str, &str)] = &[
+    ("PI", "3.14159265358979323846264338327950288"),
+    ("TAU", "6.28318530717958647692528676655900577"),
+    ("E", "2.71828182845904523536028747135266250"),
+    ("FRAC_PI_2", "1.57079632679489661923132169163975144"),
+    ("FRAC_PI_3", "1.04719755119659774615421446109316763"),
+    ("FRAC_PI_4", "0.785398163397448309615660845819875721"),
+    ("FRAC_PI_6", "0.52359877559829887307710723054658381"),
+    ("FRAC_PI_8", "0.39269908169872415480783042290993786"),
+    ("FRAC_1_PI", "0.318309886183790671537767526745028724"),
+    ("FRAC_2_PI", "0.636619772367581343075535053490057448"),
+    ("FRAC_2_SQRT_PI", "1.12837916709551257389615890312154517"),
+    ("SQRT_2", "1.41421356237309504880168872420969808"),
+    ("FRAC_1_SQRT_2", "0.707106781186547524400844362104849039"),
+    ("LN_2", "0.693147180559945309417232121458176565"),
+    ("LN_10", "2.30258509299404568401799145468436421"),
+    ("LOG2_E", "1.44269504088896340735992468100189214"),
+    ("LOG10_E", "0.434294481903251827651128918916605082"),
+    ("LOG2_10", "3.321928094887362347870319429489390175864"),
+    ("LOG10_2", "0.301029995663981195213738894724493027"),
+];
+
+pub(super) fn f64_const_lit(name: &str) -> Option<&'static str> {
+    F64_CONSTS.iter().find(|&&(k, _)| k == name).map(|&(_, v)| v)
+}
+
 fn resolve_use_decl(
     mod_id: usize,
     decl: &UseDecl,
@@ -332,6 +358,12 @@ fn resolve_use_decl(
         && !arena[mod_id].submodules.contains_key(&segs[0])
     {
         if decl.is_glob {
+            if segs.len() >= 3 && segs[segs.len() - 2] == "f64" && segs[segs.len() - 1] == "consts" {
+                return Ok(F64_CONSTS
+                    .iter()
+                    .map(|&(k, v)| (k.to_string(), ResolvedTarget::Item { mangled: v.to_string(), kind: None }))
+                    .collect());
+            }
             return Ok(Vec::new());
         }
         let last = segs.last().unwrap().clone();
@@ -345,10 +377,21 @@ fn resolve_use_decl(
                 ResolvedTarget::TypeMember { mangled_type: "Ordering".to_string(), member: last },
             )]);
         }
+        if segs.len() >= 4
+            && segs[segs.len() - 3] == "f64"
+            && segs[segs.len() - 2] == "consts"
+            && let Some(lit) = f64_const_lit(&last)
+        {
+            return Ok(vec![(bind_name, ResolvedTarget::Item { mangled: lit.to_string(), kind: None })]);
+        }
         let mangled = if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "swap" {
             "__eris_mem_swap".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "replace" {
             "__eris_mem_replace".to_string()
+        } else if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "take" {
+            "__eris_mem_take".to_string()
+        } else if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "drop" {
+            "__eris_mem_drop".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "min" {
             "__eris_cmp_min".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "cmp" && last == "max" {

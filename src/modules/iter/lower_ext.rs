@@ -649,6 +649,8 @@ pub(super) fn emit_collect_consumer(
                     | IterBaseKind::RSplitN
                     | IterBaseKind::SplitTerminator
                     | IterBaseKind::RSplitTerminator
+                    | IterBaseKind::StrSplitInclusive
+                    | IterBaseKind::SplitAsciiWhitespace
             );
         let cv_name = cur_val.var_name().unwrap_or("__it_0");
         if is_str_elem {

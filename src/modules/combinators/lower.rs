@@ -33,6 +33,8 @@ pub(crate) enum CombStep {
     OkOrElse(IterClosure),
     Zip(Vec<PreTok>),
     Flatten,
+    Transpose,
+    Clone,
     UnwrapOrDefault,
     IsSomeAnd(IterClosure),
     IsOkAnd(IterClosure),
@@ -94,6 +96,8 @@ pub(crate) fn is_comb_method_name(m: &str) -> bool {
             | "ok_or_else"
             | "zip"
             | "flatten"
+            | "transpose"
+            | "clone"
             | "unwrap_or_default"
             | "is_some_and"
             | "is_ok_and"
@@ -320,6 +324,11 @@ pub(crate) fn try_parse_comb_chain(
                 }
                 CombStep::Flatten
             }
+            "transpose" if parts.is_empty() => {
+                has_unambiguous = true;
+                CombStep::Transpose
+            }
+            "clone" if parts.is_empty() => CombStep::Clone,
             "unwrap_or_default" if parts.is_empty() => {
                 has_unambiguous = true;
                 steps.push(CombStep::UnwrapOrDefault);
@@ -401,6 +410,7 @@ pub(crate) fn lower_comb_chain(
     *uid += 1;
     let first_as_ref = match chain.steps.first() {
         Some(CombStep::AsRef { is_mut }) => Some(*is_mut),
+        Some(CombStep::Clone) => Some(false),
         _ => None,
     };
     if let Some(is_mut) = first_as_ref
@@ -890,6 +900,8 @@ pub(crate) fn lower_comb_chain(
             }
             CombStep::Zip(_)
             | CombStep::Flatten
+            | CombStep::Transpose
+            | CombStep::Clone
             | CombStep::UnwrapOrDefault
             | CombStep::IsSomeAnd(_)
             | CombStep::IsOkAnd(_)

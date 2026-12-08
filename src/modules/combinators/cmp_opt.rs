@@ -486,6 +486,42 @@ pub(super) fn try_lower_cmp_opt_sugar(
         "take" | "replace" | "get_or_insert" | "get_or_insert_with" => {
             try_lower_option_mut_sugar(tokens, recv, cur, vars, fn_sigs, uid)
         }
+        "clone" => try_lower_prim_clone_sugar(tokens, recv, cur, vars, fn_sigs, uid),
         _ => None,
     }
+}
+
+fn try_lower_prim_clone_sugar(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    if cur + 3 != after_call - 1 {
+        return None;
+    }
+    let ty = infer_expr_ty(recv, vars, fn_sigs)?;
+    let (is_ref, _, inner) = strip_ref_ty(&ty);
+    let is_prim = inner.len() == 1
+        && matches!(
+            inner[0].text.as_str(),
+            "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64" | "f32" | "bool" | "char" | "Ordering"
+        );
+    let is_str_ref = is_ref && inner.len() == 1 && inner[0].is_ident("str");
+    if !is_prim && !is_str_ref {
+        return None;
+    }
+    let recv_l = lower_sub_expr(recv, vars, fn_sigs, uid);
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    if is_ref && !is_str_ref {
+        out.push(PreTok::punct("*"));
+    }
+    out.push(PreTok::synth(PreTokKind::LParen, "("));
+    out.extend(recv_l);
+    out.extend(lex_pre_tokens(") }").unwrap());
+    let out_ty = if is_str_ref { ty } else { inner.to_vec() };
+    Some(ParsedSugar { end: after_call, lowered: out, out_ty: Some(out_ty), needs_mut_bind: false })
 }

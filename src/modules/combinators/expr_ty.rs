@@ -432,28 +432,35 @@ pub(crate) fn infer_expr_ty(
                 }
             } else if n > 1 && expr[1].kind == PreTokKind::LParen {
                 let end = skip_balanced_group(expr, 1);
-                let rty = fn_sigs.get(id).and_then(|sig| {
-                    let rt = sig.ret_ty.as_ref()?;
-                    if sig.type_params.is_empty() {
-                        Some(rt.clone())
-                    } else {
-                        let inner = &expr[2..end - 1];
-                        let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
-                        let tp_set: HashSet<&str> = sig.type_params.iter().map(|s| s.as_str()).collect();
-                        let mut bindings = HashMap::new();
-                        for (pt, a) in sig.param_tys.iter().zip(args.iter()) {
-                            if let Some(at) = infer_expr_ty(a, vars, fn_sigs) {
-                                unify_type_pattern(pt, &at, &tp_set, &mut bindings);
+                if matches!(id, "__eris_mem_take" | "__eris_mem_replace") {
+                    let args = split_iter_call_args(&expr[2..end - 1]);
+                    let rty =
+                        args.first().and_then(|a| infer_expr_ty(a, vars, fn_sigs)).map(|t| peel_ref_layers_ty(&t, 1));
+                    (rty, end)
+                } else {
+                    let rty = fn_sigs.get(id).and_then(|sig| {
+                        let rt = sig.ret_ty.as_ref()?;
+                        if sig.type_params.is_empty() {
+                            Some(rt.clone())
+                        } else {
+                            let inner = &expr[2..end - 1];
+                            let args = if inner.is_empty() { Vec::new() } else { split_iter_call_args(inner) };
+                            let tp_set: HashSet<&str> = sig.type_params.iter().map(|s| s.as_str()).collect();
+                            let mut bindings = HashMap::new();
+                            for (pt, a) in sig.param_tys.iter().zip(args.iter()) {
+                                if let Some(at) = infer_expr_ty(a, vars, fn_sigs) {
+                                    unify_type_pattern(pt, &at, &tp_set, &mut bindings);
+                                }
+                            }
+                            if sig.type_params.iter().all(|tp| bindings.contains_key(tp)) {
+                                Some(subst_type_params(rt, &bindings))
+                            } else {
+                                None
                             }
                         }
-                        if sig.type_params.iter().all(|tp| bindings.contains_key(tp)) {
-                            Some(subst_type_params(rt, &bindings))
-                        } else {
-                            None
-                        }
-                    }
-                });
-                (rty, end)
+                    });
+                    (rty, end)
+                }
             } else if n > 1
                 && expr[1].kind == PreTokKind::LBrace
                 && id.chars().next().is_some_and(|c| c.is_ascii_uppercase())
@@ -499,10 +506,21 @@ pub(crate) fn infer_expr_ty(
             p = end;
         } else if expr[p].is_punct(".") && p + 1 < n {
             if expr[p + 1].kind == PreTokKind::Int {
-                let idx_n: usize = expr[p + 1].text.parse().unwrap_or(99);
+                let idx_s = expr[p + 1].text.as_str();
+                let idx_n: usize = idx_s.parse().unwrap_or(99);
                 cur_ty = cur_ty.and_then(|t| {
                     let (_, _, inner) = strip_ref_ty(&t);
-                    extract_tuple_tys(inner).and_then(|mut ts| (idx_n < ts.len()).then(|| ts.remove(idx_n)))
+                    extract_tuple_tys(inner).and_then(|mut ts| (idx_n < ts.len()).then(|| ts.remove(idx_n))).or_else(
+                        || {
+                            (inner.len() == 1 && inner[0].kind == PreTokKind::Ident)
+                                .then(|| {
+                                    fn_sigs
+                                        .get(&format!("__field::{}::{}", inner[0].text, idx_s))
+                                        .and_then(|s| s.ret_ty.clone())
+                                })
+                                .flatten()
+                        },
+                    )
                 });
                 p += 2;
                 continue;
@@ -546,7 +564,17 @@ pub(crate) fn infer_expr_ty(
                     | "is_lowercase"
                     | "is_uppercase"
                     | "is_digit"
-                    | "eq_ignore_ascii_case" => Some(vec![PreTok::ident("bool")]),
+                    | "eq_ignore_ascii_case"
+                    | "is_nan"
+                    | "is_infinite"
+                    | "is_finite"
+                    | "is_sign_positive"
+                    | "is_sign_negative"
+                    | "is_char_boundary" => Some(vec![PreTok::ident("bool")]),
+                    "signum" | "fract" | "recip" | "copysign" | "to_degrees" | "to_radians" | "powi" => {
+                        Some(vec![PreTok::ident("f64")])
+                    }
+                    "total_cmp" => Some(vec![PreTok::ident("Ordering")]),
                     "to_digit" => lex_pre_tokens("Option<u32>").ok(),
                     "to_string" | "repeat" | "join" | "concat" | "replacen" => Some(vec![PreTok::ident("String")]),
                     "replace" => cur_ty
@@ -565,6 +593,22 @@ pub(crate) fn infer_expr_ty(
                         out.extend(lex_pre_tokens(", &[").ok()?);
                         out.extend(el);
                         out.extend(lex_pre_tokens("])>").ok()?);
+                        Some(out)
+                    }),
+                    "split_first_mut" | "split_last_mut" => cur_ty.and_then(|t| {
+                        let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;
+                        let mut out = lex_pre_tokens("Option<(&mut ").ok()?;
+                        out.extend(el.iter().cloned());
+                        out.extend(lex_pre_tokens(", &mut [").ok()?);
+                        out.extend(el);
+                        out.extend(lex_pre_tokens("])>").ok()?);
+                        Some(out)
+                    }),
+                    "first_mut" | "last_mut" => cur_ty.and_then(|t| {
+                        let el = super::collections_ext::extract_slice_like_elem_ty(&t)?;
+                        let mut out = lex_pre_tokens("Option<&mut ").ok()?;
+                        out.extend(el);
+                        out.push(PreTok::punct(">"));
                         Some(out)
                     }),
                     "into_sorted_vec" => cur_ty.and_then(|t| {
@@ -590,6 +634,38 @@ pub(crate) fn infer_expr_ty(
                     "take" => cur_ty.filter(|t| {
                         let (_, _, inner) = strip_ref_ty(t);
                         extract_generic_args(inner, "Option").is_some()
+                    }),
+                    "clone" => cur_ty.map(|t| {
+                        let (is_ref, _, inner) = strip_ref_ty(&t);
+                        if is_ref && inner.len() == 1 && inner[0].is_ident("str") { t } else { inner.to_vec() }
+                    }),
+                    "transpose" => cur_ty.and_then(|t| {
+                        let (_, _, inner) = strip_ref_ty(&t);
+                        if let Some(oa) = extract_generic_args(inner, "Option")
+                            && oa.len() == 1
+                            && let Some(ra) = extract_generic_args(&oa[0], "Result")
+                            && ra.len() == 2
+                        {
+                            let mut out = lex_pre_tokens("Result<Option<").ok()?;
+                            out.extend(ra[0].iter().cloned());
+                            out.extend(lex_pre_tokens(">,").ok()?);
+                            out.extend(ra[1].iter().cloned());
+                            out.push(PreTok::punct(">"));
+                            Some(out)
+                        } else if let Some(ra) = extract_generic_args(inner, "Result")
+                            && ra.len() == 2
+                            && let Some(oa) = extract_generic_args(&ra[0], "Option")
+                            && oa.len() == 1
+                        {
+                            let mut out = lex_pre_tokens("Option<Result<").ok()?;
+                            out.extend(oa[0].iter().cloned());
+                            out.push(PreTok::punct(","));
+                            out.extend(ra[1].iter().cloned());
+                            out.extend(lex_pre_tokens(">>").ok()?);
+                            Some(out)
+                        } else {
+                            None
+                        }
                     }),
                     "parse" => {
                         let t = tf.unwrap_or_else(|| vec![PreTok::ident("i64")]);
@@ -672,9 +748,11 @@ pub(crate) fn infer_expr_ty(
                     }),
                     "first" | "last" => cur_ty.and_then(|t| {
                         let (_, _, inner) = strip_ref_ty(&t);
-                        let args = extract_generic_args(inner, "BTreeSet")?;
+                        let el = extract_generic_args(inner, "BTreeSet")
+                            .and_then(|mut args| (!args.is_empty()).then(|| args.remove(0)))
+                            .or_else(|| super::collections_ext::extract_slice_like_elem_ty(&t))?;
                         let mut out = vec![PreTok::ident("Option"), PreTok::punct("<"), PreTok::punct("&")];
-                        out.extend(args[0].iter().cloned());
+                        out.extend(el);
                         out.push(PreTok::punct(">"));
                         Some(out)
                     }),
@@ -710,7 +788,7 @@ pub(crate) fn infer_expr_ty(
                             Some(vec![PreTok::ident("bool")])
                         }
                     }),
-                    "split_off" | "clone" => cur_ty.map(|t| strip_ref_ty(&t).2.to_vec()),
+                    "split_off" => cur_ty.map(|t| strip_ref_ty(&t).2.to_vec()),
                     "to_lowercase" | "to_uppercase" => Some(vec![PreTok::ident("String")]),
                     "to_ascii_lowercase" | "to_ascii_uppercase" => match cur_ty.as_deref().map(strip_ref_ty) {
                         Some((_, _, inner))
@@ -733,7 +811,16 @@ pub(crate) fn infer_expr_ty(
                 };
                 p = end;
             } else {
-                cur_ty = None;
+                cur_ty = cur_ty.and_then(|t| {
+                    let (_, _, inner) = strip_ref_ty(&t);
+                    (inner.len() == 1 && inner[0].kind == PreTokKind::Ident)
+                        .then(|| {
+                            fn_sigs
+                                .get(&format!("__field::{}::{}", inner[0].text, mname))
+                                .and_then(|s| s.ret_ty.clone())
+                        })
+                        .flatten()
+                });
                 p += 2;
             }
         } else {

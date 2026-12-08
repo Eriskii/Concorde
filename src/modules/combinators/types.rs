@@ -251,6 +251,51 @@ pub(crate) fn collect_top_level_fn_sigs(tokens: &[PreTok]) -> HashMap<String, Fn
             i += 1;
             continue;
         }
+        if brace_depth == 0
+            && tokens[i].is_ident("struct")
+            && i + 2 < n
+            && tokens[i + 1].kind == PreTokKind::Ident
+            && !tokens[i + 2].is_punct("<")
+        {
+            let sname = &tokens[i + 1].text;
+            if tokens[i + 2].kind == PreTokKind::LBrace {
+                let end = skip_balanced_group(tokens, i + 2);
+                for f in split_top_level_commas(&tokens[i + 3..end - 1]) {
+                    let mut p = 0usize;
+                    if p < f.len() && f[p].is_ident("pub") {
+                        p += 1;
+                    }
+                    if p + 2 < f.len() && f[p].kind == PreTokKind::Ident && f[p + 1].is_punct(":") {
+                        let key = format!("__field::{}::{}", sname, f[p].text);
+                        map.insert(
+                            key,
+                            FnSigInfo {
+                                type_params: Vec::new(),
+                                param_tys: Vec::new(),
+                                ret_ty: Some(f[p + 2..].to_vec()),
+                            },
+                        );
+                    }
+                }
+                i = end;
+                continue;
+            }
+            if tokens[i + 2].kind == PreTokKind::LParen {
+                let end = skip_balanced_group(tokens, i + 2);
+                for (idx, f) in split_top_level_commas(&tokens[i + 3..end - 1]).into_iter().enumerate() {
+                    let p = usize::from(f.first().is_some_and(|t| t.is_ident("pub")));
+                    if p < f.len() {
+                        let key = format!("__field::{}::{}", sname, idx);
+                        map.insert(
+                            key,
+                            FnSigInfo { type_params: Vec::new(), param_tys: Vec::new(), ret_ty: Some(f[p..].to_vec()) },
+                        );
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
         if brace_depth == 0 && tokens[i].is_ident("fn") && i + 1 < n && tokens[i + 1].kind == PreTokKind::Ident {
             let fname = tokens[i + 1].text.clone();
             let mut p = i + 2;

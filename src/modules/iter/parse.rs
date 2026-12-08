@@ -19,6 +19,7 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "char_indices" => Some((IterBaseKind::CharIndices, 0)),
         "lines" => Some((IterBaseKind::Lines, 0)),
         "split_whitespace" => Some((IterBaseKind::SplitWhitespace, 0)),
+        "split_ascii_whitespace" => Some((IterBaseKind::SplitAsciiWhitespace, 0)),
         "split" => Some((IterBaseKind::Split, 1)),
         "rsplit" => Some((IterBaseKind::RSplit, 1)),
         "splitn" => Some((IterBaseKind::SplitN, 2)),
@@ -54,6 +55,11 @@ pub(crate) fn refine_iter_base_kind(
     }
     if matches!(bk, IterBaseKind::RSplit) && parse_iter_closure(inner_arg).is_some_and(|cl| cl.params.len() == 1) {
         return IterBaseKind::SliceRSplit;
+    }
+    if matches!(bk, IterBaseKind::SliceSplitInclusive)
+        && parse_iter_closure(inner_arg).is_none_or(|cl| cl.params.len() != 1)
+    {
+        return IterBaseKind::StrSplitInclusive;
     }
     if recv_toks.len() == 1 && recv_toks[0].kind == PreTokKind::Ident {
         if let Some(&ck) = col_kinds.get(&recv_toks[0].text) {

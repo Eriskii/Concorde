@@ -327,6 +327,121 @@ pub(super) fn try_prepare_gen_driver(
                 },
             })
         }
+        IterBaseKind::StrSplitInclusive => {
+            let id = *uid;
+            *uid += 1;
+            let (raw_v, pat_v, done_v, rem_v, lead_v, pos_v, b_v, step_v, idx_v, end_v, sl_v) = (
+                format!("__it_si_r_{}", id),
+                format!("__it_si_p_{}", id),
+                format!("__it_si_d_{}", id),
+                format!("__it_si_m_{}", id),
+                format!("__it_si_l_{}", id),
+                format!("__it_si_o_{}", id),
+                format!("__it_si_b_{}", id),
+                format!("__it_si_k_{}", id),
+                format!("__it_si_i_{}", id),
+                format!("__it_si_e_{}", id),
+                format!("__it_si_s_{}", id),
+            );
+            let pat_toks = pat_as_str_toks(src.extra_arg.as_deref().unwrap_or(&[]));
+            pre.extend(lex_pre_tokens(&format!("let {}: &str = (", raw_v)).unwrap());
+            pre.extend(src.recv_toks.iter().cloned());
+            pre.extend(lex_pre_tokens(&format!(").as_str(); let {}: &str = (", pat_v)).unwrap());
+            pre.extend(pat_toks);
+            pre.extend(
+                lex_pre_tokens(&format!(
+                    ").as_str(); let mut {}: bool = {}.is_empty() && !{}.is_empty(); \
+                     let mut {}: &str = {}; let mut {}: bool = false; let mut {}: usize = 0usize;",
+                    done_v, raw_v, pat_v, rem_v, raw_v, lead_v, pos_v
+                ))
+                .unwrap(),
+            );
+            let body_head = lex_pre_tokens(&format!(
+                "let {}: &str = if {}.is_empty() {{ \
+                     if !{} {{ {} = true; if {} >= {}.len() {{ {} = true; }} \"\" }} else {{ \
+                         let {}: u8 = {}.as_bytes()[{}]; \
+                         let {}: usize = if {} < 128u8 {{ 1usize }} else if {} < 224u8 {{ 2usize }} else if {} < 240u8 {{ 3usize }} else {{ 4usize }}; \
+                         let {} = &{}[{}..{} + {}]; {} += {}; if {} >= {}.len() {{ {} = true; }} {} \
+                     }} \
+                 }} else {{ \
+                     match {}.find({}) {{ \
+                         Some({}) => {{ \
+                             let {}: usize = {} + {}.len(); \
+                             let {} = &{}[0usize..{}]; \
+                             {} = &{}[{}..{}.len()]; \
+                             if {}.is_empty() {{ {} = true; }} \
+                             {} \
+                         }}, \
+                         None => {{ {} = true; {} }} \
+                     }} \
+                 }};",
+                init_var, pat_v,
+                lead_v, lead_v, pos_v, raw_v, done_v,
+                b_v, raw_v, pos_v,
+                step_v, b_v, b_v, b_v,
+                sl_v, raw_v, pos_v, pos_v, step_v, pos_v, step_v, pos_v, raw_v, done_v, sl_v,
+                rem_v, pat_v,
+                idx_v,
+                end_v, idx_v, pat_v,
+                sl_v, rem_v, end_v,
+                rem_v, rem_v, end_v, rem_v,
+                rem_v, done_v,
+                sl_v,
+                done_v, rem_v
+            ))
+            .unwrap();
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::ZipCharWhile {
+                    cond: lex_pre_tokens(&format!("!{}", done_v)).unwrap(),
+                    body_head,
+                    outer_lbl,
+                },
+            })
+        }
+        IterBaseKind::SplitAsciiWhitespace => {
+            let id = *uid;
+            *uid += 1;
+            let (s_v, n_v, i_v, st_v, b_v) = (
+                format!("__it_aw_s_{}", id),
+                format!("__it_aw_n_{}", id),
+                format!("__it_aw_i_{}", id),
+                format!("__it_aw_t_{}", id),
+                format!("__it_aw_b_{}", id),
+            );
+            let skip_ws = format!(
+                "while {} < {} {{ let {}: u8 = {}.as_bytes()[{}]; \
+                 if {} == 9u8 || {} == 10u8 || {} == 12u8 || {} == 13u8 || {} == 32u8 {{ {} += 1usize; }} else {{ break; }} }}",
+                i_v, n_v, b_v, s_v, i_v, b_v, b_v, b_v, b_v, b_v, i_v
+            );
+            pre.extend(lex_pre_tokens(&format!("let {}: &str = (", s_v)).unwrap());
+            pre.extend(src.recv_toks.iter().cloned());
+            pre.extend(
+                lex_pre_tokens(&format!(
+                    ").as_str(); let {}: usize = {}.len(); let mut {}: usize = 0usize; {}",
+                    n_v, s_v, i_v, skip_ws
+                ))
+                .unwrap(),
+            );
+            let body_head = lex_pre_tokens(&format!(
+                "let {}: usize = {}; \
+                 while {} < {} {{ let {}: u8 = {}.as_bytes()[{}]; \
+                 if {} == 9u8 || {} == 10u8 || {} == 12u8 || {} == 13u8 || {} == 32u8 {{ break; }} {} += 1usize; }} \
+                 let {}: &str = &{}[{}..{}]; {}",
+                st_v, i_v, i_v, n_v, b_v, s_v, i_v, b_v, b_v, b_v, b_v, b_v, i_v, init_var, s_v, st_v, i_v, skip_ws
+            ))
+            .unwrap();
+            Some(PreparedDriver {
+                init_val: IterVal::Var(init_var, false),
+                break_lbl: outer_lbl.clone(),
+                loop_kind: PreparedLoopKind::ZipCharWhile {
+                    cond: lex_pre_tokens(&format!("{} < {}", i_v, n_v)).unwrap(),
+                    body_head,
+                    outer_lbl,
+                },
+            })
+        }
         _ => None,
     }
 }

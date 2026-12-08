@@ -276,6 +276,62 @@ fn try_lower_binary_search_by(
     })
 }
 
+fn try_lower_vec_retain_mut(
+    tokens: &[PreTok],
+    recv: &[PreTok],
+    cur: usize,
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    uid: &mut usize,
+) -> Option<ParsedSugar> {
+    let after_call = skip_balanced_group(tokens, cur + 2);
+    let args = split_iter_call_args(&tokens[cur + 3..after_call - 1]);
+    if args.len() != 1 {
+        return None;
+    }
+    let cl = parse_iter_closure(&args[0])?;
+    if cl.params.len() != 1 {
+        return None;
+    }
+    let elem_ty = infer_seq_elem_ty(recv, vars, fn_sigs);
+    let mut cl_vars = vars.clone();
+    bind_sort_param_ty(&cl.params[0], &elem_ty, &mut cl_vars);
+    let body_l = lower_sub_expr(&cl.body, &cl_vars, fn_sigs, uid);
+
+    let id = *uid;
+    *uid += 1;
+    let (nv, wv, rv, ev, kv) = (
+        format!("__rm_n_{}", id),
+        format!("__rm_w_{}", id),
+        format!("__rm_r_{}", id),
+        format!("__rm_e_{}", id),
+        format!("__rm_k_{}", id),
+    );
+    let mut out = vec![PreTok::synth(PreTokKind::LBrace, "{")];
+    out.extend(lex_pre_tokens(&format!("let {}: usize = ", nv)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(
+        lex_pre_tokens(&format!(
+            ".len(); let mut {}: usize = 0usize; let mut {}: usize = 0usize; \
+             while {} < {} {{ let {}: bool = {{ let {} = &mut ",
+            wv, rv, rv, nv, kv, ev
+        ))
+        .unwrap(),
+    );
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!("[{}];", rv)).unwrap());
+    emit_iter_pat_bind(&cl.params[0], &ev, None, false, &mut out);
+    emit_closure_eval_block(&body_l, &mut out);
+    out.extend(lex_pre_tokens(&format!("}}; if {} {{ if {} != {} {{ ", kv, wv, rv)).unwrap());
+    out.extend_from_slice(recv);
+    out.extend(
+        lex_pre_tokens(&format!(".swap({}, {}); }} {} += 1usize; }} {} += 1usize; }} ", wv, rv, wv, rv)).unwrap(),
+    );
+    out.extend_from_slice(recv);
+    out.extend(lex_pre_tokens(&format!(".truncate({}); }}", wv)).unwrap());
+    Some(ParsedSugar { end: after_call, lowered: out, out_ty: None, needs_mut_bind: false })
+}
+
 pub(super) fn try_lower_vec_ext_sugar(
     tokens: &[PreTok],
     recv: &[PreTok],
@@ -291,6 +347,7 @@ pub(super) fn try_lower_vec_ext_sugar(
         "dedup_by_key" => try_lower_dedup_by(tokens, recv, cur, true, vars, fn_sigs, uid),
         "binary_search_by" => try_lower_binary_search_by(tokens, recv, cur, false, vars, fn_sigs, uid),
         "binary_search_by_key" => try_lower_binary_search_by(tokens, recv, cur, true, vars, fn_sigs, uid),
+        "retain_mut" => try_lower_vec_retain_mut(tokens, recv, cur, vars, fn_sigs, uid),
         _ => None,
     }
 }
@@ -397,6 +454,174 @@ pub(super) fn lower_extra_comb_step(
                 ft.extend(inner_t);
                 ft.push(PreTok::punct(">"));
                 *final_ty = Some(ft);
+            }
+        }
+        CombStep::Transpose => {
+            let id = *uid;
+            *uid += 1;
+            let (tv, kv, ev) = (format!("__cbtr_{}", id), format!("__cbtk_{}", id), format!("__cbte_{}", id));
+            match cur_kind.clone() {
+                CombEnumKind::Opt(inner) => {
+                    let (ok_ty, err_ty) = extract_generic_args(&inner, "Result")
+                        .and_then(|mut a| (a.len() == 2).then(|| (a.remove(0), a.remove(0))))
+                        .or_else(|| {
+                            step_hint
+                                .and_then(|h| extract_generic_args(h, "Result"))
+                                .and_then(|mut a| (a.len() == 2).then(|| (a.remove(0), a.remove(0))))
+                                .and_then(|(ot, et)| {
+                                    let t = extract_generic_args(&ot, "Option")?.into_iter().next()?;
+                                    Some((t, et))
+                                })
+                        })
+                        .unwrap_or_else(|| (vec![PreTok::ident("i64")], vec![PreTok::ident("i64")]));
+                    let mut opt_t = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                    opt_t.extend(ok_ty.iter().cloned());
+                    opt_t.push(PreTok::punct(">"));
+                    out.extend(
+                        lex_pre_tokens(&format!(
+                            "{}match {} {{ Some({}) => {{ match {} {{ Ok({}) => Result::<",
+                            assign_prefix, cur_var, tv, tv, kv
+                        ))
+                        .unwrap(),
+                    );
+                    out.extend(opt_t.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(err_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(">::Ok(Option::<").unwrap());
+                    out.extend(ok_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Some({})), Err({}) => Result::<", kv, ev)).unwrap());
+                    out.extend(opt_t.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(err_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Err({}) }} }}, None => Result::<", ev)).unwrap());
+                    out.extend(opt_t.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(err_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(">::Ok(Option::<").unwrap());
+                    out.extend(ok_ty);
+                    out.extend(lex_pre_tokens(&format!(">::None) }}{}", assign_suffix)).unwrap());
+                    *cur_kind = CombEnumKind::Res(opt_t.clone(), err_ty.clone());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                        ft.extend(opt_t);
+                        ft.push(PreTok::punct(","));
+                        ft.extend(err_ty);
+                        ft.push(PreTok::punct(">"));
+                        *final_ty = Some(ft);
+                    }
+                }
+                CombEnumKind::Res(ok_outer, err_ty) => {
+                    let ok_ty = extract_generic_args(&ok_outer, "Option")
+                        .and_then(|a| a.into_iter().next())
+                        .or_else(|| {
+                            step_hint
+                                .and_then(|h| extract_generic_args(h, "Option"))
+                                .and_then(|a| a.into_iter().next())
+                                .and_then(|r| extract_generic_args(&r, "Result"))
+                                .and_then(|a| a.into_iter().next())
+                        })
+                        .unwrap_or_else(|| vec![PreTok::ident("i64")]);
+                    let mut res_t = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                    res_t.extend(ok_ty.iter().cloned());
+                    res_t.push(PreTok::punct(","));
+                    res_t.extend(err_ty.iter().cloned());
+                    res_t.push(PreTok::punct(">"));
+                    out.extend(
+                        lex_pre_tokens(&format!(
+                            "{}match {} {{ Ok({}) => {{ match {} {{ Some({}) => Option::<",
+                            assign_prefix, cur_var, tv, tv, kv
+                        ))
+                        .unwrap(),
+                    );
+                    out.extend(res_t.iter().cloned());
+                    out.extend(lex_pre_tokens(">::Some(Result::<").unwrap());
+                    out.extend(ok_ty.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(err_ty.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Ok({})), None => Option::<", kv)).unwrap());
+                    out.extend(res_t.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::None }} }}, Err({}) => Option::<", ev)).unwrap());
+                    out.extend(res_t.iter().cloned());
+                    out.extend(lex_pre_tokens(">::Some(Result::<").unwrap());
+                    out.extend(ok_ty);
+                    out.push(PreTok::punct(","));
+                    out.extend(err_ty);
+                    out.extend(lex_pre_tokens(&format!(">::Err({})) }}{}", ev, assign_suffix)).unwrap());
+                    *cur_kind = CombEnumKind::Opt(res_t.clone());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        ft.extend(res_t);
+                        ft.push(PreTok::punct(">"));
+                        *final_ty = Some(ft);
+                    }
+                }
+            }
+        }
+        CombStep::Clone => {
+            let id = *uid;
+            *uid += 1;
+            let (kv, ev) = (format!("__cbcl_{}", id), format!("__cbce_{}", id));
+            let is_copy_prim = |ty: &[PreTok]| -> bool {
+                (ty.len() == 1
+                    && matches!(
+                        ty[0].text.as_str(),
+                        "i64"
+                            | "i32"
+                            | "isize"
+                            | "u64"
+                            | "u32"
+                            | "usize"
+                            | "u8"
+                            | "f64"
+                            | "f32"
+                            | "bool"
+                            | "char"
+                            | "Ordering"
+                    ))
+                    || (ty.len() >= 2 && ty[0].is_punct("&") && !ty[1].is_ident("mut"))
+            };
+            match cur_kind.clone() {
+                CombEnumKind::Opt(in_t) => {
+                    let v_expr = if is_copy_prim(&in_t) { kv.clone() } else { format!("{}.clone()", kv) };
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Some({}) => Option::<", assign_prefix, cur_var, kv))
+                            .unwrap(),
+                    );
+                    out.extend(in_t.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Some({}), None => Option::<", v_expr)).unwrap());
+                    out.extend(in_t.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::None }}{}", assign_suffix)).unwrap());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        ft.extend(in_t);
+                        ft.push(PreTok::punct(">"));
+                        *final_ty = Some(ft);
+                    }
+                }
+                CombEnumKind::Res(ok_t, err_t) => {
+                    let ok_e = if is_copy_prim(&ok_t) { kv.clone() } else { format!("{}.clone()", kv) };
+                    let err_e = if is_copy_prim(&err_t) { ev.clone() } else { format!("{}.clone()", ev) };
+                    out.extend(
+                        lex_pre_tokens(&format!("{}match {} {{ Ok({}) => Result::<", assign_prefix, cur_var, kv))
+                            .unwrap(),
+                    );
+                    out.extend(ok_t.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(err_t.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Ok({}), Err({}) => Result::<", ok_e, ev)).unwrap());
+                    out.extend(ok_t.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(err_t.iter().cloned());
+                    out.extend(lex_pre_tokens(&format!(">::Err({}) }}{}", err_e, assign_suffix)).unwrap());
+                    if is_last {
+                        let mut ft = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                        ft.extend(ok_t);
+                        ft.push(PreTok::punct(","));
+                        ft.extend(err_t);
+                        ft.push(PreTok::punct(">"));
+                        *final_ty = Some(ft);
+                    }
+                }
             }
         }
         CombStep::UnwrapOrDefault => {

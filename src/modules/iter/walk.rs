@@ -745,6 +745,7 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "split_terminator"
                     | "rsplit_terminator"
                     | "split_inclusive"
+                    | "split_ascii_whitespace"
                     | "match_indices"
                     | "zip"
                     | "chain"

@@ -120,3 +120,57 @@ fn test_m38_let_else_generators_slices_desugar() {
     assert!(!out.contains("__eris_iter_successors"), "iter::successors must be desugared:\n{}", out);
     assert!(!out.contains("__eris_iter_from_fn"), "iter::from_fn must be desugared:\n{}", out);
 }
+
+#[test]
+fn test_m40_derive_clone_float_transpose_mem_and_str_desugar() {
+    let src = r#"
+        use std::f64::consts::{PI, TAU, E};
+        use std::mem::{take, drop};
+        #[derive(Clone, Default)]
+        struct BoxedCfg { label: String, vals: Vec<i64>, note: Option<String> }
+        #[derive(Clone)]
+        enum Token { End = 9, Num(i64), Text(String) }
+        fn demo(mut cfg: BoxedCfg, mut v: Vec<i64>, s: &str, x: f64) -> bool {
+            let c2 = cfg.clone();
+            let t = Token::Text(String::from("hi"));
+            let _t2 = t.clone();
+            let _old = take(&mut cfg);
+            drop(c2);
+            let _ang = PI.to_degrees() + TAU.to_radians() + E.fract() + x.powi(-2) + x.copysign(-1.0);
+            let _ord = x.total_cmp(&1.0);
+            let or: Option<Result<i64, i64>> = Some(Ok(7));
+            let _tr = or.transpose();
+            let ro: Result<Option<i64>, i64> = Ok(Some(9));
+            let _tr2 = ro.transpose();
+            let _f = v.first();
+            let _l = v.last();
+            let _fm = v.first_mut();
+            let _lm = v.last_mut();
+            let _sfm = v.split_first_mut();
+            let _slm = v.split_last_mut();
+            v.retain_mut(|e| { *e += 1; *e > 0 });
+            let _sp = s.strip_prefix('a');
+            let _ss = s.strip_suffix('z');
+            let _si: Vec<&str> = s.split_inclusive(',').collect();
+            let _aw: Vec<&str> = s.split_ascii_whitespace().collect();
+            s.is_char_boundary(0) && x.is_finite()
+        }
+    "#;
+    let out = preprocess_source(src).expect("M40 desugar must succeed");
+    assert!(out.contains("impl BoxedCfg"), "expected synthesized BoxedCfg clone/default impl:\n{}", out);
+    assert!(out.contains("impl Token"), "expected synthesized Token clone impl:\n{}", out);
+    assert!(out.contains("__eris_mem_replace("), "expected std::mem::take -> __eris_mem_replace:\n{}", out);
+    assert!(out.contains("__eris_drop_"), "expected std::mem::drop move binding:\n{}", out);
+    assert!(out.contains("3.14159265358979323846"), "expected std::f64::consts::PI literal:\n{}", out);
+    assert!(out.contains("enum Ordering"), "expected total_cmp to inject Ordering:\n{}", out);
+    assert!(out.contains("split_at_mut("), "expected split_first_mut/split_last_mut lowering:\n{}", out);
+    assert!(!out.contains(".transpose("), "transpose must be fully desugared:\n{}", out);
+    assert!(!out.contains(".total_cmp("), "total_cmp must be fully desugared:\n{}", out);
+    assert!(!out.contains(".powi("), "powi must be fully desugared:\n{}", out);
+    assert!(!out.contains(".first_mut("), "first_mut must be fully desugared:\n{}", out);
+    assert!(!out.contains(".split_last_mut("), "split_last_mut must be fully desugared:\n{}", out);
+    assert!(!out.contains(".retain_mut("), "retain_mut must be fully desugared:\n{}", out);
+    assert!(!out.contains(".is_char_boundary("), "is_char_boundary must be fully desugared:\n{}", out);
+    assert!(!out.contains(".split_inclusive("), "str split_inclusive must be fully desugared:\n{}", out);
+    assert!(!out.contains(".split_ascii_whitespace("), "split_ascii_whitespace must be fully desugared:\n{}", out);
+}

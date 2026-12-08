@@ -740,3 +740,40 @@ fn immutable_m38_mut_errors() {
         assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_36_derive_clone_float_transpose_slices() {
+    verify_example_against_rustc(
+        "examples/derive_clone_float_transpose_slices.rs",
+        "derive_clone_float_transpose_slices",
+    );
+}
+
+#[test]
+fn immutable_m40_mut_and_drop_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        ("first_mut_immut", "fn main() { let a = [1i64, 2, 3]; let _ = a.first_mut(); }"),
+        ("last_mut_immut", "fn main() { let a = [1i64, 2, 3]; let _ = a.last_mut(); }"),
+        ("split_first_mut_immut", "fn main() { let a = [1i64, 2, 3]; let _ = a.split_first_mut(); }"),
+        ("split_last_mut_immut", "fn main() { let a = [1i64, 2, 3]; let _ = a.split_last_mut(); }"),
+        ("retain_mut_immut", "fn main() { let v: Vec<i64> = vec![1, 2]; v.retain_mut(|x| { *x += 1; true }); }"),
+        (
+            "retain_mut_aliased",
+            "fn main() { let mut v: Vec<i64> = vec![1, 2]; let r = &v; v.retain_mut(|x| { *x += 1; true }); println!(\"{}\", r.len()); }",
+        ),
+        ("mem_take_immut", "fn main() { let s = String::from(\"a\"); let _ = std::mem::take(&s); }"),
+        ("drop_use_after_move", "fn main() { let s = String::from(\"a\"); drop(s); println!(\"{}\", s.len()); }"),
+        (
+            "mem_drop_use_after_move",
+            "fn main() { let v: Vec<i64> = vec![1, 2]; std::mem::drop(v); println!(\"{}\", v.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m40_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability/move error for {}", tag);
+    }
+}

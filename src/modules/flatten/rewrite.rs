@@ -67,6 +67,19 @@ fn try_resolve_qualified_path(
             if last == "replace" {
                 return Ok(Some((vec![PreTok::ident("__eris_mem_replace")], *seg_end_indices.last().unwrap())));
             }
+            if last == "take" {
+                return Ok(Some((vec![PreTok::ident("__eris_mem_take")], *seg_end_indices.last().unwrap())));
+            }
+            if last == "drop" {
+                return Ok(Some((vec![PreTok::ident("__eris_mem_drop")], *seg_end_indices.last().unwrap())));
+            }
+        }
+        if seg_names.len() >= 4
+            && seg_names[seg_names.len() - 3] == "f64"
+            && seg_names[seg_names.len() - 2] == "consts"
+            && let Some(lit) = super::f64_const_lit(seg_names.last().unwrap())
+        {
+            return Ok(Some((vec![PreTok::synth(PreTokKind::Int, lit.to_string())], *seg_end_indices.last().unwrap())));
         }
         if seg_names.len() >= 3 && seg_names[seg_names.len() - 2] == "cmp" {
             let last = *seg_names.last().unwrap();
@@ -123,6 +136,26 @@ fn try_resolve_qualified_path(
         && !arena[0].submodules.contains_key("iter")
     {
         return Ok(Some((vec![PreTok::ident(format!("__eris_iter_{}", seg_names[1]))], seg_end_indices[1])));
+    }
+    // Handle `use std::mem; mem::{swap, replace, take, drop}`
+    if !leading_cc
+        && seg_names.len() == 2
+        && seg_names[0] == "mem"
+        && matches!(seg_names[1], "swap" | "replace" | "take" | "drop")
+        && !arena[mod_id].submodules.contains_key("mem")
+        && !arena[0].submodules.contains_key("mem")
+    {
+        return Ok(Some((vec![PreTok::ident(format!("__eris_mem_{}", seg_names[1]))], seg_end_indices[1])));
+    }
+    // Handle `use std::f64::consts; consts::PI`
+    if !leading_cc
+        && seg_names.len() == 2
+        && seg_names[0] == "consts"
+        && !arena[mod_id].submodules.contains_key("consts")
+        && !arena[0].submodules.contains_key("consts")
+        && let Some(lit) = super::f64_const_lit(seg_names[1])
+    {
+        return Ok(Some((vec![PreTok::synth(PreTokKind::Int, lit.to_string())], seg_end_indices[1])));
     }
 
     let mut cur_mod: Option<usize> = None;
@@ -214,7 +247,13 @@ fn resolve_unqualified_ident(name: &str, mod_id: usize, arena: &[ModuleNode]) ->
         return None;
     }
     match arena[mod_id].imports.get(name) {
-        Some(ResolvedTarget::Item { mangled, .. }) if mangled != name => Some(vec![PreTok::ident(mangled)]),
+        Some(ResolvedTarget::Item { mangled, .. }) if mangled != name => {
+            if mangled.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                Some(vec![PreTok::synth(PreTokKind::Int, mangled.clone())])
+            } else {
+                Some(vec![PreTok::ident(mangled)])
+            }
+        }
         Some(ResolvedTarget::TypeMember { mangled_type, member }) => {
             Some(vec![PreTok::ident(mangled_type), PreTok::punct("::"), PreTok::ident(member)])
         }

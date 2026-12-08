@@ -258,6 +258,16 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                 if tokens[p].is_punct("->") && p + 1 < n {
                     cur_fn_opt_ty = parse_option_ty_arg(tokens, p + 1);
                     cur_fn_res_ty = parse_result_ty_args(tokens, p + 1);
+                    if cur_fn_res_ty.is_none()
+                        && let Some(ref ot) = cur_fn_opt_ty
+                    {
+                        cur_fn_res_ty = parse_result_ty_args(ot, 0);
+                    }
+                    if cur_fn_opt_ty.is_none()
+                        && let Some((ref ok_t, _)) = cur_fn_res_ty
+                    {
+                        cur_fn_opt_ty = parse_option_ty_arg(ok_t, 0);
+                    }
                 }
                 p += 1;
             }
@@ -308,6 +318,16 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                 if p + 2 < n && tokens[p].kind == PreTokKind::Ident && tokens[p + 1].is_punct(":") {
                     cur_let_opt_ty = parse_option_ty_arg(tokens, p + 2);
                     cur_let_res_ty = parse_result_ty_args(tokens, p + 2);
+                    if cur_let_res_ty.is_none()
+                        && let Some(ref ot) = cur_let_opt_ty
+                    {
+                        cur_let_res_ty = parse_result_ty_args(ot, 0);
+                    }
+                    if cur_let_opt_ty.is_none()
+                        && let Some((ref ok_t, _)) = cur_let_res_ty
+                    {
+                        cur_let_opt_ty = parse_option_ty_arg(ok_t, 0);
+                    }
                 }
             }
 
@@ -519,7 +539,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
             need_char_ext = true;
         }
         if idx > 0 && out[idx - 1].is_punct(".") && idx + 1 < out.len() && out[idx + 1].kind == PreTokKind::LParen {
-            if matches!(t.text.as_str(), "find" | "rfind") {
+            if matches!(t.text.as_str(), "find" | "rfind" | "split_inclusive") {
                 need_opt_usize = true;
             } else if matches!(
                 t.text.as_str(),
@@ -533,7 +553,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
             ) {
                 need_opt_usize = true;
                 need_str_split_once = true;
-            } else if matches!(t.text.as_str(), "cmp" | "sort_by") {
+            } else if matches!(t.text.as_str(), "cmp" | "sort_by" | "total_cmp") {
                 referenced.insert("Ordering");
             } else if matches!(t.text.as_str(), "strip_prefix" | "strip_suffix") {
                 need_opt_str = true;

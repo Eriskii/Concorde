@@ -6,6 +6,7 @@
 mod builtin_macros;
 mod combinators;
 mod crate_loader;
+mod derive;
 mod flatten;
 mod gpu_remap;
 mod iter;
@@ -23,6 +24,7 @@ mod tests_ext;
 use std::path::Path;
 
 pub use crate_loader::{FileSpan, LoadedCrate, PreprocessedCrate, SourceLocation, load_crate_from_file};
+pub use derive::synthesize_derived_defaults;
 pub use flatten::flatten_modules;
 pub use gpu_remap::{
     GpuModuleRemapper, GpuRemapOutput, MOD_ACT_DROP, MOD_ACT_KEEP, MOD_ACT_RENAME, MOD_FLAG_ALLOW_BEFORE_COLON,
@@ -33,7 +35,7 @@ pub use gpu_remap::{
 pub use macros::expand_macros;
 pub use prelude::inject_prelude;
 pub use pretok::{PreTok, PreTokKind, lex_pre_tokens, render_tokens, strip_attributes};
-pub use syntax_desugar::{collect_derived_copy_type_hashes, synthesize_derived_defaults};
+pub use syntax_desugar::collect_derived_copy_type_hashes;
 
 use combinators::desugar_combinators_and_infer_generics;
 use flatten::flatten_module_tokens;

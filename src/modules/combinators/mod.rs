@@ -3,6 +3,7 @@
 mod cmp_opt;
 mod collections_ext;
 mod expr_ty;
+mod float_ext;
 mod generic_infer;
 mod lower;
 mod sugar;
@@ -42,7 +43,44 @@ pub(super) fn desugar_comb_expr(
             i = end;
             continue;
         }
-        if let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
+        // `std::mem::take(&mut place)` -> `__eris_mem_replace(&mut place, <default(T)>)`
+        if expr[i].is_ident("__eris_mem_take") && i + 1 < n && expr[i + 1].kind == PreTokKind::LParen {
+            let end = skip_balanced_group(expr, i + 1);
+            let raw_arg = &expr[i + 2..end - 1];
+            let arg_l = desugar_comb_expr(raw_arg, hoisted, vars, fn_sigs, uid);
+            let ty = infer_expr_ty(raw_arg, vars, fn_sigs)
+                .or_else(|| infer_expr_ty(&arg_l, vars, fn_sigs))
+                .unwrap_or_else(|| vec![PreTok::ident("i64")]);
+            let def_e = sugar::default_expr_for_ty(&ty);
+            out.push(PreTok::ident("__eris_mem_replace"));
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend(arg_l);
+            out.push(PreTok::punct(","));
+            out.extend(def_e);
+            out.push(PreTok::synth(PreTokKind::RParen, ")"));
+            i = end;
+            continue;
+        }
+        // `std::mem::drop(x)` / prelude `drop(x)` -> `{ let __eris_drop_N = (x); }` (enforces Polonius move!)
+        if (expr[i].is_ident("__eris_mem_drop")
+            || (expr[i].is_ident("drop")
+                && !fn_sigs.contains_key("drop")
+                && (i == 0 || (!expr[i - 1].is_punct(".") && !expr[i - 1].is_punct("::")))))
+            && i + 1 < n
+            && expr[i + 1].kind == PreTokKind::LParen
+        {
+            let end = skip_balanced_group(expr, i + 1);
+            let arg_l = desugar_comb_expr(&expr[i + 2..end - 1], hoisted, vars, fn_sigs, uid);
+            let dv = format!("__eris_drop_{}", *uid);
+            *uid += 1;
+            out.extend(crate::modules::pretok::lex_pre_tokens(&format!("{{ let {} = (", dv)).unwrap());
+            out.extend(arg_l);
+            out.extend(crate::modules::pretok::lex_pre_tokens("); }").unwrap());
+            i = end;
+            continue;
+        }
+        let after_member_op = i > 0 && (expr[i - 1].is_punct(".") || expr[i - 1].is_punct("::"));
+        if !after_member_op && let Some(chain) = try_parse_comb_chain(expr, i, None, vars, fn_sigs) {
             let tmp = format!("__cb_t_{}", *uid);
             *uid += 1;
             let (lowered, _) = lower_comb_chain(&chain, None, vars, fn_sigs, uid);
@@ -55,7 +93,7 @@ pub(super) fn desugar_comb_expr(
             i = chain.end;
             continue;
         }
-        if let Some(sg) = try_lower_sugar_chain(expr, i, vars, fn_sigs, uid) {
+        if !after_member_op && let Some(sg) = try_lower_sugar_chain(expr, i, vars, fn_sigs, uid) {
             let tmp = format!("__cb_t_{}", *uid);
             *uid += 1;
             hoisted.push(PreTok::ident("let"));
@@ -80,6 +118,123 @@ pub(super) fn desugar_comb_expr(
         i += 1;
     }
     out
+}
+
+fn bind_simple_pat_ty(pat: &[PreTok], ty: &[PreTok], vars: &mut HashMap<String, Vec<PreTok>>) {
+    if pat.len() == 1 && pat[0].kind == PreTokKind::Ident && pat[0].text != "_" {
+        vars.insert(pat[0].text.clone(), ty.to_vec());
+    } else if pat.len() == 2 && pat[0].is_ident("mut") && pat[1].kind == PreTokKind::Ident {
+        vars.insert(pat[1].text.clone(), ty.to_vec());
+    } else if pat.len() == 2 && pat[0].is_punct("&") && pat[1].kind == PreTokKind::Ident {
+        vars.insert(pat[1].text.clone(), types::peel_ref_layers_ty(ty, 1));
+    } else if pat.len() >= 2
+        && pat[0].kind == PreTokKind::LParen
+        && skip_balanced_group(pat, 0) == pat.len()
+        && let Some(etys) = types::extract_tuple_tys(types::strip_ref_ty(ty).2)
+    {
+        for (ep, et) in crate::modules::pretok::split_top_level_commas(&pat[1..pat.len() - 1]).into_iter().zip(etys) {
+            bind_simple_pat_ty(&ep, &et, vars);
+        }
+    }
+}
+
+fn infer_for_iter_elem_ty(
+    iter_expr: &[PreTok],
+    vars: &HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) -> Option<Vec<PreTok>> {
+    let mut core = iter_expr;
+    let mut is_enum = false;
+    let mut is_copied = false;
+    let mut is_ref_iter = false;
+    let mut is_mut_iter = false;
+    loop {
+        let n = core.len();
+        if n >= 4
+            && core[n - 4].is_punct(".")
+            && core[n - 3].kind == PreTokKind::Ident
+            && core[n - 2].kind == PreTokKind::LParen
+            && core[n - 1].kind == PreTokKind::RParen
+        {
+            match core[n - 3].text.as_str() {
+                "enumerate" => {
+                    is_enum = true;
+                    core = &core[..n - 4];
+                    continue;
+                }
+                "copied" | "cloned" => {
+                    is_copied = true;
+                    core = &core[..n - 4];
+                    continue;
+                }
+                "rev" => {
+                    core = &core[..n - 4];
+                    continue;
+                }
+                "iter" => {
+                    is_ref_iter = true;
+                    core = &core[..n - 4];
+                    break;
+                }
+                "iter_mut" => {
+                    is_mut_iter = true;
+                    core = &core[..n - 4];
+                    break;
+                }
+                "chars" => {
+                    let c = vec![PreTok::ident("char")];
+                    return Some(if is_enum {
+                        crate::modules::pretok::lex_pre_tokens("(usize, char)").unwrap()
+                    } else {
+                        c
+                    });
+                }
+                "bytes" => {
+                    let b = vec![PreTok::ident("u8")];
+                    return Some(if is_enum {
+                        crate::modules::pretok::lex_pre_tokens("(usize, u8)").unwrap()
+                    } else {
+                        b
+                    });
+                }
+                _ => break,
+            }
+        }
+        break;
+    }
+    let base_ty = infer_expr_ty(core, vars, fn_sigs)?;
+    let (base_ref, base_mut, _) = types::strip_ref_ty(&base_ty);
+    let el = collections_ext::extract_slice_like_elem_ty(&base_ty)?;
+    let item_ty = if !is_copied && (is_mut_iter || (!is_ref_iter && base_ref && base_mut)) {
+        let mut t = vec![PreTok::punct("&"), PreTok::ident("mut")];
+        t.extend(el);
+        t
+    } else if !is_copied && (is_ref_iter || base_ref) {
+        let mut t = vec![PreTok::punct("&")];
+        t.extend(el);
+        t
+    } else {
+        el
+    };
+    if is_enum {
+        let mut t = vec![PreTok::synth(PreTokKind::LParen, "("), PreTok::ident("usize"), PreTok::punct(",")];
+        t.extend(item_ty);
+        t.push(PreTok::synth(PreTokKind::RParen, ")"));
+        Some(t)
+    } else {
+        Some(item_ty)
+    }
+}
+
+fn bind_for_loop_pat_ty(
+    pat: &[PreTok],
+    iter_expr: &[PreTok],
+    vars: &mut HashMap<String, Vec<PreTok>>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+) {
+    if let Some(el_ty) = infer_for_iter_elem_ty(iter_expr, vars, fn_sigs) {
+        bind_simple_pat_ty(pat, &el_ty, vars);
+    }
 }
 
 pub(super) fn desugar_comb_block(
@@ -150,6 +305,23 @@ pub(super) fn desugar_comb_block(
                     out.extend_from_slice(&body[i..=lb]);
                 }
                 let mut iv = vars.clone();
+                if body[i].is_ident("for") {
+                    let mut in_pos = None;
+                    let mut pd = 0usize;
+                    for (k, tok) in body[i + 1..lb].iter().enumerate() {
+                        if Delim::from_open(tok.kind).is_some() {
+                            pd += 1;
+                        } else if matches!(tok.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+                            pd = pd.saturating_sub(1);
+                        } else if pd == 0 && tok.is_ident("in") {
+                            in_pos = Some(i + 1 + k);
+                            break;
+                        }
+                    }
+                    if let Some(ip) = in_pos {
+                        bind_for_loop_pat_ty(&body[i + 1..ip], &body[ip + 1..lb], &mut iv, fn_sigs);
+                    }
+                }
                 out.extend(desugar_comb_block(&body[lb + 1..rb_end - 1], &mut iv, fn_sigs, uid));
                 out.push(body[rb_end - 1].clone());
                 i = rb_end;
@@ -473,9 +645,12 @@ pub(super) fn desugar_comb_block(
 }
 
 fn desugar_option_result_combinators(tokens: &[PreTok], fn_sigs: &HashMap<String, FnSigInfo>) -> Vec<PreTok> {
-    let has_any = tokens
-        .iter()
-        .any(|t| t.kind == PreTokKind::Ident && (is_comb_method_name(&t.text) || is_sugar_method_name(&t.text)));
+    let has_any = tokens.iter().any(|t| {
+        t.kind == PreTokKind::Ident
+            && (is_comb_method_name(&t.text)
+                || is_sugar_method_name(&t.text)
+                || matches!(t.text.as_str(), "__eris_mem_take" | "__eris_mem_drop" | "drop"))
+    });
     if !has_any {
         return tokens.to_vec();
     }

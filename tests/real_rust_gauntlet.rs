@@ -1197,6 +1197,24 @@ fn gauntlet_20_config_geometry_engine() {
 }
 
 #[test]
+fn gauntlet_21_text_analytics_csel() {
+    verify_example_against_rustc("examples/text_analytics_csel.rs", "text_analytics_csel");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let raw = compile_full_verbatim_pipeline(&root.join("examples/text_analytics_csel.rs"), true).unwrap();
+    let opt = erisrustcompiler::opt::optimize_cpu_reference(&raw);
+    let sel_cnt = opt.code.iter().filter(|&&w| (w & 0xFF) as u8 == erisrustcompiler::bytecode::OP_SELECT).count();
+    assert!(sel_cnt >= 4, "expected branchless OP_SELECT (CSEL/FCSEL) in text_analytics_csel.rs, got {}", sel_cnt);
+    // Verify immutable `.chunks_mut(k)` is rejected!
+    let dir = root.join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_m18_chunks_mut.rs");
+    fs::write(&bad, "fn main() { let a = [1i64, 2, 3, 4]; for c in a.chunks_mut(2) { c[0] = 9; } }\n").unwrap();
+    let res = compile_full_verbatim_pipeline(&bad, true);
+    let _ = fs::remove_file(&bad);
+    assert!(res.is_err(), "immutable chunks_mut must fail compilation");
+}
+
+#[test]
 fn m15_hashmap_and_mem_swap_safety_errors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
     fs::create_dir_all(&dir).unwrap();

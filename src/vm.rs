@@ -530,6 +530,11 @@ pub fn execute_at_pc_full(code: &[u64], rodata: &[u8], entry_pc: usize, args: &[
                 regs[fp + a] = fb.mul_add(fc, fd).to_bits() as i64;
                 pc += 1;
             }
+            OP_SELECT => {
+                let d = (imm as u32 & 0xFF) as usize;
+                regs[fp + a] = if regs[fp + d] != 0 { regs[fp + b] } else { regs[fp + c] };
+                pc += 1;
+            }
             OP_EXTERN_CALL => {
                 let ret = match imm {
                     BUILTIN_PRINT_I64 => {
@@ -816,7 +821,7 @@ pub fn disassemble(prog: &CompiledProgram) -> String {
                         pc, name, a, imm as u32, b, c
                     ));
                 }
-                OP_MADD | OP_MSUB | OP_FMADD => {
+                OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
                     out.push_str(&format!("  {:05}: {:12} r{}, r{}, r{}, r{}\n", pc, name, a, b, c, imm as u32 & 0xFF));
                 }
                 _ => {

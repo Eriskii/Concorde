@@ -132,6 +132,7 @@ constant uint BCK_HASH_AS_MUT_SLICE = 0x68c0f791u;
 constant uint BCK_HASH_SPLIT_AT_MUT      = 0xa95e3cbcu;
 constant uint BCK_HASH_GET_MUT           = 0x4f8c06aeu;
 constant uint BCK_HASH_EXTEND_FROM_SLICE = 0xfd0caf53u;
+constant uint BCK_HASH_CHUNKS_MUT        = 0x3dc6ed7au;
 
 // Known borrow-only macro hashes (println!, assert_eq!, etc.)
 constant uint BCK_HASH_PRINTLN   = 0x18bff8a6u;
@@ -286,7 +287,7 @@ inline bool bck_is_mutating_std_method(uint h) {
         || h == BCK_HASH_INSERT || h == BCK_HASH_REMOVE || h == BCK_HASH_SORT
         || h == BCK_HASH_EXTEND || h == BCK_HASH_SWAP || h == BCK_HASH_REVERSE || h == BCK_HASH_FILL
         || h == BCK_HASH_AS_MUT_SLICE || h == BCK_HASH_SPLIT_AT_MUT || h == BCK_HASH_GET_MUT
-        || h == BCK_HASH_EXTEND_FROM_SLICE;
+        || h == BCK_HASH_EXTEND_FROM_SLICE || h == BCK_HASH_CHUNKS_MUT;
 }
 
 inline bool bck_is_borrow_macro_hash(uint h) {

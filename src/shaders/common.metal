@@ -197,6 +197,8 @@ constant uint OP_FFLOOR      = 77;
 constant uint OP_FCEIL       = 78;
 constant uint OP_FROUND      = 79;
 constant uint OP_FTRUNC      = 80;
+// Branchless conditional select (Milestone 18 -> ARM64 CSEL / FCSEL)
+constant uint OP_SELECT      = 81;
 
 // Condition codes for OP_CMP_JZ (`cond ^ 1u` is always the exact logical negation)
 constant uint CMP_COND_EQ       = 0;

@@ -100,6 +100,11 @@ constant uint FE_HASH_ITER                  = 0xba385e67u;
 constant uint FE_HASH_ITER_MUT              = 0xfd69e41eu;
 constant uint FE_HASH_ENUMERATE             = 0x3efba905u;
 constant uint FE_HASH_BYTES                 = 0x65b1d004u;
+constant uint FE_HASH_LINES                 = 0xe1e4263cu;
+constant uint FE_HASH_SPLIT_WHITESPACE      = 0xb87f8961u;
+constant uint FE_HASH_WINDOWS               = 0xd59726eau;
+constant uint FE_HASH_CHUNKS                = 0x5e0e1da3u;
+constant uint FE_HASH_CHUNKS_MUT            = 0x3dc6ed7au;
 constant uint FE_HASH_MIN                   = 0xc98f4557u;
 constant uint FE_HASH_MAX                   = 0xd7a2e319u;
 constant uint FE_HASH_SWAP                  = 0x64ed874eu;
@@ -4409,6 +4414,132 @@ static FeVal fe_emit_str_strip(
     return fe_val_make(call_dst, fe_ty_make(FE_TY_ENUM, dst_eid, 0u, 0u), 0xFF, 1, 0, 0);
 }
 
+// Emit next-line scan for `for line in s.lines()`, writing `{ptr, len}` into `r_var` and returning exit_jmp PC.
+__attribute__((noinline))
+static uint fe_emit_str_lines_step(
+    thread FeState& st,
+    uchar           r_ptr,
+    uchar           r_len,
+    uchar           r_pos,
+    uchar           r_var
+) {
+    uchar r_cmp = fe_alloc_temp(st);
+    uchar r_start = fe_alloc_temp(st);
+    uchar r_end = fe_alloc_temp(st);
+    uchar r_b = fe_alloc_temp(st);
+    uchar r_k = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_pos), uint(r_len), 0));
+    uint exit_jmp = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+
+    fe_emit(st, encode_insn(OP_MOV, uint(r_start), uint(r_pos), 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_k), 0u, 0u, 10)); // '\n'
+    uint scan_pc = st.pc;
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_pos), uint(r_len), 0));
+    uint j_scan_eof = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD_IDX8, uint(r_b), uint(r_ptr), uint(r_pos), 0));
+    fe_emit(st, encode_insn(OP_EQ, uint(r_cmp), uint(r_b), uint(r_k), 0));
+    uint j_scan_nl = st.pc;
+    fe_emit(st, encode_insn(OP_JNZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_pos), uint(r_pos), 0u, 1));
+    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(scan_pc) - int(st.pc)));
+    fe_patch_jmp(st, j_scan_eof, st.pc);
+    fe_patch_jmp(st, j_scan_nl, st.pc);
+
+    fe_emit(st, encode_insn(OP_MOV, uint(r_end), uint(r_pos), 0u, 0));
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_pos), uint(r_len), 0));
+    uint j_no_nl = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_pos), uint(r_pos), 0u, 1));
+    fe_emit(st, encode_insn(OP_UGT, uint(r_cmp), uint(r_end), uint(r_start), 0));
+    uint j_no_cr = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    uchar r_prev = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_prev), uint(r_end), 0u, -1));
+    fe_emit(st, encode_insn(OP_LOAD_IDX8, uint(r_b), uint(r_ptr), uint(r_prev), 0));
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_k), 0u, 0u, 13)); // '\r'
+    fe_emit(st, encode_insn(OP_EQ, uint(r_cmp), uint(r_b), uint(r_k), 0));
+    fe_emit(st, encode_insn(OP_SELECT, uint(r_end), uint(r_prev), uint(r_end), int(r_cmp)));
+    fe_patch_jmp(st, j_no_nl, st.pc);
+    fe_patch_jmp(st, j_no_cr, st.pc);
+
+    uchar r_lp = fe_alloc_temp(st);
+    uchar r_ll = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_ADD, uint(r_lp), uint(r_ptr), uint(r_start), 0));
+    fe_emit(st, encode_insn(OP_SUB, uint(r_ll), uint(r_end), uint(r_start), 0));
+    fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_lp), 0u, 0));
+    fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_ll), 0u, 8));
+    return exit_jmp;
+}
+
+// Emit next-word scan for `for w in s.split_whitespace()`, writing `{ptr, len}` into `r_var` and returning exit_jmp PC.
+__attribute__((noinline))
+static uint fe_emit_str_ws_step(
+    thread FeState& st,
+    uchar           r_ptr,
+    uchar           r_len,
+    uchar           r_pos,
+    uchar           r_var
+) {
+    uchar r_cmp = fe_alloc_temp(st);
+    uchar r_b = fe_alloc_temp(st);
+    uchar r_sp = fe_alloc_temp(st);
+    uchar r_c5 = fe_alloc_temp(st);
+    uchar r_t1 = fe_alloc_temp(st);
+    uchar r_t2 = fe_alloc_temp(st);
+    uchar r_start = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_sp), 0u, 0u, 32)); // ' '
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_c5), 0u, 0u, 5));  // 9..=13 (\t,\n,\x0b,\x0c,\r)
+
+    // Skip leading ASCII whitespace
+    uint skip_pc = st.pc;
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_pos), uint(r_len), 0));
+    uint j_skip_eof = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD_IDX8, uint(r_b), uint(r_ptr), uint(r_pos), 0));
+    fe_emit(st, encode_insn(OP_EQ, uint(r_t1), uint(r_b), uint(r_sp), 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_t2), uint(r_b), 0u, -9));
+    fe_emit(st, encode_insn(OP_ULT, uint(r_t2), uint(r_t2), uint(r_c5), 0));
+    fe_emit(st, encode_insn(OP_BIT_OR, uint(r_cmp), uint(r_t1), uint(r_t2), 0));
+    uint j_skip_nonws = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_pos), uint(r_pos), 0u, 1));
+    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(skip_pc) - int(st.pc)));
+    fe_patch_jmp(st, j_skip_eof, st.pc);
+    fe_patch_jmp(st, j_skip_nonws, st.pc);
+
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_pos), uint(r_len), 0));
+    uint exit_jmp = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+
+    // Scan contiguous non-whitespace word
+    fe_emit(st, encode_insn(OP_MOV, uint(r_start), uint(r_pos), 0u, 0));
+    uint word_pc = st.pc;
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_pos), uint(r_len), 0));
+    uint j_word_eof = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD_IDX8, uint(r_b), uint(r_ptr), uint(r_pos), 0));
+    fe_emit(st, encode_insn(OP_EQ, uint(r_t1), uint(r_b), uint(r_sp), 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_t2), uint(r_b), 0u, -9));
+    fe_emit(st, encode_insn(OP_ULT, uint(r_t2), uint(r_t2), uint(r_c5), 0));
+    fe_emit(st, encode_insn(OP_BIT_OR, uint(r_cmp), uint(r_t1), uint(r_t2), 0));
+    uint j_word_ws = st.pc;
+    fe_emit(st, encode_insn(OP_JNZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_pos), uint(r_pos), 0u, 1));
+    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(word_pc) - int(st.pc)));
+    fe_patch_jmp(st, j_word_eof, st.pc);
+    fe_patch_jmp(st, j_word_ws, st.pc);
+
+    uchar r_wp = fe_alloc_temp(st);
+    uchar r_wl = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_ADD, uint(r_wp), uint(r_ptr), uint(r_start), 0));
+    fe_emit(st, encode_insn(OP_SUB, uint(r_wl), uint(r_pos), uint(r_start), 0));
+    fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_wp), 0u, 0));
+    fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_wl), 0u, 8));
+    return exit_jmp;
+}
+
 // Emit bytecode for one of the runtime builtin intrinsics.
 __attribute__((noinline))
 static FeVal fe_finish_builtin(
@@ -4486,14 +4617,7 @@ static FeVal fe_finish_builtin(
         uchar r_cmp = fe_alloc_temp(st);
         uint cmp_op = (bi == FE_BI_MIN) ? fe_typed_bin_op(OP_LT, arg0_ty) : fe_typed_bin_op(OP_GT, arg0_ty);
         fe_emit(st, encode_insn(cmp_op, uint(r_cmp), uint(arg_base), uint(arg_base) + 1u, 0));
-        uint j_rhs = st.pc;
-        fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
-        fe_emit(st, encode_insn(OP_MOV, uint(call_dst), uint(arg_base), 0u, 0));
-        uint j_done = st.pc;
-        fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, 0));
-        fe_patch_jmp(st, j_rhs, st.pc);
-        fe_emit(st, encode_insn(OP_MOV, uint(call_dst), uint(arg_base) + 1u, 0u, 0));
-        fe_patch_jmp(st, j_done, st.pc);
+        fe_emit(st, encode_insn(OP_SELECT, uint(call_dst), uint(arg_base), uint(arg_base) + 1u, int(r_cmp)));
         return fe_val_make(call_dst, arg0_ty, 0xFF, 0, 0, 0);
     }
     if (bi == FE_BI_STARTS_WITH || bi == FE_BI_ENDS_WITH || bi == FE_BI_CONTAINS) {
@@ -4516,25 +4640,13 @@ static FeVal fe_finish_builtin(
     if (bi == FE_BI_CLAMP) {
         if (st.temp_top < uint(arg_base) + 3u) st.temp_top = uint(arg_base) + 3u;
         uchar r_cmp = fe_alloc_temp(st);
+        uchar r_mid = fe_alloc_temp(st);
         uint lt_op = fe_typed_bin_op(OP_LT, arg0_ty);
         uint gt_op = fe_typed_bin_op(OP_GT, arg0_ty);
         fe_emit(st, encode_insn(lt_op, uint(r_cmp), uint(arg_base), uint(arg_base) + 1u, 0));
-        uint j_not_lo = st.pc;
-        fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
-        fe_emit(st, encode_insn(OP_MOV, uint(call_dst), uint(arg_base) + 1u, 0u, 0));
-        uint j_done1 = st.pc;
-        fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, 0));
-        fe_patch_jmp(st, j_not_lo, st.pc);
+        fe_emit(st, encode_insn(OP_SELECT, uint(r_mid), uint(arg_base) + 1u, uint(arg_base), int(r_cmp)));
         fe_emit(st, encode_insn(gt_op, uint(r_cmp), uint(arg_base), uint(arg_base) + 2u, 0));
-        uint j_not_hi = st.pc;
-        fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
-        fe_emit(st, encode_insn(OP_MOV, uint(call_dst), uint(arg_base) + 2u, 0u, 0));
-        uint j_done2 = st.pc;
-        fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, 0));
-        fe_patch_jmp(st, j_not_hi, st.pc);
-        fe_emit(st, encode_insn(OP_MOV, uint(call_dst), uint(arg_base), 0u, 0));
-        fe_patch_jmp(st, j_done1, st.pc);
-        fe_patch_jmp(st, j_done2, st.pc);
+        fe_emit(st, encode_insn(OP_SELECT, uint(call_dst), uint(arg_base) + 2u, uint(r_mid), int(r_cmp)));
         return fe_val_make(call_dst, arg0_ty, 0xFF, 0, 0, 0);
     }
     if (bi == FE_BI_SAT_ADD || bi == FE_BI_SAT_SUB) {
@@ -7087,14 +7199,12 @@ static FeVal fe_parse_expr(thread FeState& st, bool stop_at_lbrace) {
                         if (member_hash == FE_HASH_ABS) {
                             uchar r_z = fe_alloc_temp(st);
                             uchar r_c = fe_alloc_temp(st);
-                            fe_emit(st, encode_insn(OP_MOV, uint(dst), uint(src_r), 0u, 0));
+                            uchar r_neg = fe_alloc_temp(st);
                             fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_z), 0u, 0u, 0));
                             fe_emit(st, encode_insn(OP_LT, uint(r_c), uint(src_r), uint(r_z), 0));
-                            uint j_pos = st.pc;
-                            fe_emit(st, encode_insn(OP_JZ, uint(r_c), 0u, 0u, 0));
-                            fe_emit(st, encode_insn(OP_NEG, uint(dst), uint(src_r), 0u, 0));
-                            fe_emit_int_narrow(st, dst, deref_obj);
-                            fe_patch_jmp(st, j_pos, st.pc);
+                            fe_emit(st, encode_insn(OP_NEG, uint(r_neg), uint(src_r), 0u, 0));
+                            fe_emit_int_narrow(st, r_neg, deref_obj);
+                            fe_emit(st, encode_insn(OP_SELECT, uint(dst), uint(r_neg), uint(src_r), int(r_c)));
                             val_stack[val_top - 1u] = fe_val_make(dst, deref_obj, 0xFF, 0, 0, 0);
                         } else {
                             uint op_k = (member_hash == FE_HASH_COUNT_ONES) ? 0u :
@@ -10462,7 +10572,16 @@ kernel void fe_compile_functions(
                         }
                     }
                     cont_top = cwi;
-                    fe_emit(st, encode_insn(OP_ADD_IMM, uint(frame.aux_reg), uint(frame.aux_reg), 0u, 1));
+                    if (frame.aux_reg != 0xFF) {
+                        if ((frame.flags & 8) != 0) {
+                            fe_emit(st, encode_insn(OP_ADD, uint(frame.aux_reg), uint(frame.aux_reg), uint(frame.aux_reg2), 0));
+                        } else {
+                            fe_emit(st, encode_insn(OP_ADD_IMM, uint(frame.aux_reg), uint(frame.aux_reg), 0u, 1));
+                        }
+                    }
+                    if ((frame.flags & 16) != 0 && frame.slot_reg != 0xFF) {
+                        fe_emit(st, encode_insn(OP_ADD_IMM, uint(frame.slot_reg), uint(frame.slot_reg), 0u, 1));
+                    }
                 }
 
                 int back_rel = int(frame.loop_start_pc) - int(st.pc);
@@ -11848,7 +11967,11 @@ kernel void fe_compile_functions(
             }
             uint iter_end = iter_lbrace;
             bool has_enumerate = false;
-            uint iter_mode = 0u; // 0 = direct, 1 = .iter(), 2 = .iter_mut(), 3 = .bytes()
+            // 0 = direct, 1 = .iter(), 2 = .iter_mut(), 3 = .bytes(), 4 = .lines(),
+            // 5 = .split_whitespace(), 6 = .windows(k), 7 = .chunks(k), 8 = .chunks_mut(k)
+            uint iter_mode = 0u;
+            uint iter_arg_start = 0u;
+            uint iter_arg_end = 0u;
             if (iter_end >= iter_start + 4u &&
                 tokens[iter_end - 4u].kind == TOK_DOT &&
                 tokens[iter_end - 3u].kind == TOK_IDENT &&
@@ -11873,6 +11996,49 @@ kernel void fe_compile_functions(
                 } else if (mh == FE_HASH_BYTES) {
                     iter_mode = 3u;
                     iter_end -= 4u;
+                } else if (mh == FE_HASH_LINES) {
+                    iter_mode = 4u;
+                    iter_end -= 4u;
+                } else if (mh == FE_HASH_SPLIT_WHITESPACE) {
+                    iter_mode = 5u;
+                    iter_end -= 4u;
+                }
+            }
+            if (iter_mode == 0u && iter_end >= iter_start + 5u && tokens[iter_end - 1u].kind == TOK_RPAREN) {
+                uint ad_dot = 0xFFFFFFFFu;
+                uint ad_d = 0u;
+                for (uint q = iter_start; q < iter_end; q++) {
+                    uint qk = tokens[q].kind;
+                    if (qk == TOK_LPAREN || qk == TOK_LBRACKET) {
+                        ad_d++;
+                    } else if (qk == TOK_RPAREN || qk == TOK_RBRACKET) {
+                        if (ad_d > 0u) ad_d--;
+                    } else if (ad_d == 0u && qk == TOK_DOT && q + 2u < iter_end &&
+                               tokens[q + 1u].kind == TOK_IDENT && tokens[q + 2u].kind == TOK_LPAREN) {
+                        uint mh = tokens[q + 1u].data;
+                        if (mh == FE_HASH_WINDOWS || mh == FE_HASH_CHUNKS || mh == FE_HASH_CHUNKS_MUT) {
+                            ad_dot = q;
+                        }
+                    }
+                }
+                if (ad_dot != 0xFFFFFFFFu) {
+                    uint cd = 1u;
+                    bool closes_at_end = true;
+                    for (uint q = ad_dot + 3u; q + 1u < iter_end; q++) {
+                        uint qk = tokens[q].kind;
+                        if (qk == TOK_LPAREN || qk == TOK_LBRACKET) cd++;
+                        else if (qk == TOK_RPAREN || qk == TOK_RBRACKET) {
+                            if (cd > 0u) cd--;
+                            if (cd == 0u) { closes_at_end = false; break; }
+                        }
+                    }
+                    if (closes_at_end && cd == 1u) {
+                        uint mh = tokens[ad_dot + 1u].data;
+                        iter_mode = (mh == FE_HASH_WINDOWS) ? 6u : ((mh == FE_HASH_CHUNKS) ? 7u : 8u);
+                        iter_arg_start = ad_dot + 3u;
+                        iter_arg_end = iter_end - 1u;
+                        iter_end = ad_dot;
+                    }
                 }
             }
             if (has_tuple_pat && !has_enumerate) {
@@ -11920,14 +12086,14 @@ kernel void fe_compile_functions(
                 uint static_len = 0u;
                 TypeDesc elem_ty = fe_ty_unknown();
 
-                if (iter_mode == 3u) {
-                    // `.bytes()` on `&str`, `String`, `&String`
+                if (iter_mode == 3u || iter_mode == 4u || iter_mode == 5u) {
+                    // `.bytes()`, `.lines()`, `.split_whitespace()` on `&str`, `String`, `&String`
                     TypeDesc d = (col_ty.kind == FE_TY_REF) ? fe_ty_deref(col_ty) : col_ty;
                     if (d.kind == FE_TY_STR || fe_is_string_struct(st, col_ty)) {
                         is_fat = true;
                         by_ref = false;
                         ref_mut = false;
-                        elem_ty = fe_ty_u8();
+                        elem_ty = (iter_mode == 3u) ? fe_ty_u8() : fe_ty_str();
                     } else {
                         fe_set_err(st, ERR_TYPE_MISMATCH, for_tok);
                         break;
@@ -11935,47 +12101,75 @@ kernel void fe_compile_functions(
                 } else if (col_ty.kind == FE_TY_ARRAY) {
                     is_fat = false;
                     by_ref = (iter_mode == 1u || iter_mode == 2u) ? !ref_pat : false;
-                    ref_mut = (iter_mode == 2u);
+                    ref_mut = (iter_mode == 2u || iter_mode == 8u);
+                    if (iter_mode == 8u && start_v.is_mut == 0 && start_v.is_fresh == 0) {
+                        fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
+                        break;
+                    }
                     static_len = col_ty.len;
                     elem_ty = fe_ty_elem(col_ty);
                 } else if (col_ty.kind == FE_TY_REF && fe_ty_deref(col_ty).kind == FE_TY_ARRAY) {
                     TypeDesc aty = fe_ty_deref(col_ty);
                     is_fat = false;
                     by_ref = !ref_pat;
-                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u) ? true : fe_ty_is_mut_ref(col_ty));
+                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u || iter_mode == 8u) ? true : fe_ty_is_mut_ref(col_ty));
+                    if (iter_mode == 8u && !fe_ty_is_mut_ref(col_ty)) {
+                        fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
+                        break;
+                    }
                     static_len = aty.len;
                     elem_ty = fe_ty_elem(aty);
                 } else if (col_ty.kind == FE_TY_SLICE) {
                     is_fat = true;
                     by_ref = !ref_pat;
-                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u) ? true : fe_ty_is_mut_slice(col_ty));
+                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u || iter_mode == 8u) ? true : fe_ty_is_mut_slice(col_ty));
+                    if (iter_mode == 8u && !fe_ty_is_mut_slice(col_ty)) {
+                        fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
+                        break;
+                    }
                     elem_ty = fe_ty_elem(col_ty);
                 } else if (col_ty.kind == FE_TY_REF && fe_ty_deref(col_ty).kind == FE_TY_SLICE) {
                     TypeDesc sty = fe_ty_deref(col_ty);
                     is_fat = true;
                     by_ref = !ref_pat;
-                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u) ? true : fe_ty_is_mut_slice(sty));
+                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u || iter_mode == 8u) ? true : fe_ty_is_mut_slice(sty));
+                    if (iter_mode == 8u && !fe_ty_is_mut_slice(sty)) {
+                        fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
+                        break;
+                    }
                     elem_ty = fe_ty_elem(sty);
                 } else if (col_ty.kind == FE_TY_STRUCT && fe_vec_elem_ty(st, col_ty).kind != FE_TY_UNKNOWN) {
                     is_fat = true;
                     by_ref = (iter_mode == 1u || iter_mode == 2u) ? !ref_pat : false;
-                    ref_mut = (iter_mode == 2u);
+                    ref_mut = (iter_mode == 2u || iter_mode == 8u);
+                    if (iter_mode == 8u && start_v.is_mut == 0 && start_v.is_fresh == 0) {
+                        fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
+                        break;
+                    }
                     vec_stride8 = true;
                     elem_ty = fe_vec_elem_ty(st, col_ty);
                 } else if (col_ty.kind == FE_TY_REF && fe_ty_deref(col_ty).kind == FE_TY_STRUCT &&
                            fe_vec_elem_ty(st, fe_ty_deref(col_ty)).kind != FE_TY_UNKNOWN) {
                     is_fat = true;
                     by_ref = !ref_pat;
-                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u) ? true : fe_ty_is_mut_ref(col_ty));
+                    ref_mut = (iter_mode == 1u) ? false : ((iter_mode == 2u || iter_mode == 8u) ? true : fe_ty_is_mut_ref(col_ty));
+                    if (iter_mode == 8u && !fe_ty_is_mut_ref(col_ty)) {
+                        fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
+                        break;
+                    }
                     vec_stride8 = true;
                     elem_ty = fe_vec_elem_ty(st, fe_ty_deref(col_ty));
                 } else {
                     fe_set_err(st, ERR_TYPE_MISMATCH, for_tok);
                     break;
                 }
+                if (iter_mode >= 6u && vec_stride8 && elem_ty.kind == FE_TY_U8) {
+                    fe_set_err(st, ERR_TYPE_MISMATCH, for_tok);
+                    break;
+                }
 
                 st.pos++; // consume `{`
-                if (st.local_count + 5u >= FE_MAX_LOCALS || ctrl_top >= FE_MAX_CTRL_STACK) {
+                if (st.local_count + 7u >= FE_MAX_LOCALS || ctrl_top >= FE_MAX_CTRL_STACK) {
                     fe_set_err(st, ERR_STACK_OVERFLOW, for_tok);
                     break;
                 }
@@ -11989,12 +12183,13 @@ kernel void fe_compile_functions(
                 uchar r_idx = uchar(li_idx);
                 st.local_hash[li_ptr] = 0u; st.local_reg[li_ptr] = r_ptr; st.local_mut[li_ptr] = 0; st.local_in_mem[li_ptr] = 0; st.local_tv[li_ptr] = 0xFF;
                 st.local_hash[li_len] = 0u; st.local_reg[li_len] = r_len; st.local_mut[li_len] = 0; st.local_in_mem[li_len] = 0; st.local_tv[li_len] = 0xFF;
+                bool separate_ecnt = (has_enumerate && (iter_mode == 4u || iter_mode == 5u || iter_mode == 7u || iter_mode == 8u));
                 bool enum_copy_idx = (has_enumerate && idx_hash != 0u && (idx_mut != 0 || fe_is_addr_taken(st, idx_hash)));
-                st.local_hash[li_idx] = (has_enumerate && idx_hash != 0u && !enum_copy_idx) ? idx_hash : 0u;
+                st.local_hash[li_idx] = (has_enumerate && !separate_ecnt && idx_hash != 0u && !enum_copy_idx) ? idx_hash : 0u;
                 st.local_reg[li_idx] = r_idx;
                 st.local_mut[li_idx] = 0;
                 st.local_in_mem[li_idx] = 0;
-                st.local_tv[li_idx] = (has_enumerate && idx_hash != 0u && !enum_copy_idx) ? fe_uf_new(st, fe_ty_make(FE_TY_U64, 0u, 0u, 0u)) : 0xFF;
+                st.local_tv[li_idx] = (has_enumerate && !separate_ecnt && idx_hash != 0u && !enum_copy_idx) ? fe_uf_new(st, fe_ty_make(FE_TY_U64, 0u, 0u, 0u)) : 0xFF;
 
                 // Load len BEFORE ptr so `r_ptr == start_v.reg` never clobbers the fat pointer!
                 if (is_fat) {
@@ -12007,6 +12202,55 @@ kernel void fe_compile_functions(
                     }
                 }
                 fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_idx), 0u, 0u, 0));
+
+                uchar r_step = 0xFF;
+                if (iter_mode >= 6u) {
+                    uint li_step = st.local_count++;
+                    r_step = uchar(li_step);
+                    st.local_hash[li_step] = 0u; st.local_reg[li_step] = r_step; st.local_mut[li_step] = 0; st.local_in_mem[li_step] = 0; st.local_tv[li_step] = 0xFF;
+                    if (st.local_count > st.max_regs) st.max_regs = st.local_count;
+                    st.temp_top = st.local_count;
+                    uint body_pos_save = st.pos;
+                    uint end_tok_save = st.end_tok;
+                    st.pos = iter_arg_start;
+                    st.end_tok = iter_arg_end;
+                    FeVal kv = fe_parse_expr(st, true);
+                    st.pos = body_pos_save;
+                    st.end_tok = end_tok_save;
+                    if (st.error_code != ERR_NONE) break;
+                    if (!fe_ty_is_int(kv.ty)) {
+                        fe_set_err(st, ERR_TYPE_MISMATCH, iter_arg_start);
+                        break;
+                    }
+                    fe_emit(st, encode_insn(OP_MOV, uint(r_step), uint(kv.reg), 0u, 0));
+                    // Rust panics on zero window/chunk size (`size == 0`)
+                    fe_emit(st, encode_insn(OP_JNZ, uint(r_step), 0u, 0u, 2));
+                    fe_emit(st, encode_insn(OP_TRAP, 0u, 0u, 0u, TRAP_BOUNDS));
+                    if (iter_mode == 6u) {
+                        // windows(k): limit = if len >= k { len - k + 1 } else { 0 }
+                        uchar r_has = fe_alloc_temp(st);
+                        uchar r_cnt = fe_alloc_temp(st);
+                        uchar r_z = fe_alloc_temp(st);
+                        fe_emit(st, encode_insn(OP_UGE, uint(r_has), uint(r_len), uint(r_step), 0));
+                        fe_emit(st, encode_insn(OP_SUB, uint(r_cnt), uint(r_len), uint(r_step), 0));
+                        fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_cnt), uint(r_cnt), 0u, 1));
+                        fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_z), 0u, 0u, 0));
+                        fe_emit(st, encode_insn(OP_SELECT, uint(r_len), uint(r_cnt), uint(r_z), int(r_has)));
+                    }
+                    st.temp_top = st.local_count;
+                }
+
+                uchar r_ecnt = r_idx;
+                if (separate_ecnt) {
+                    uint li_ec = st.local_count++;
+                    r_ecnt = uchar(li_ec);
+                    st.local_hash[li_ec] = (idx_hash != 0u && !enum_copy_idx) ? idx_hash : 0u;
+                    st.local_reg[li_ec] = r_ecnt;
+                    st.local_mut[li_ec] = 0;
+                    st.local_in_mem[li_ec] = 0;
+                    st.local_tv[li_ec] = (idx_hash != 0u && !enum_copy_idx) ? fe_uf_new(st, fe_ty_make(FE_TY_U64, 0u, 0u, 0u)) : 0xFF;
+                    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_ecnt), 0u, 0u, 0));
+                }
 
                 uchar r_enum_idx = 0xFF;
                 bool spill_enum_idx = false;
@@ -12026,10 +12270,14 @@ kernel void fe_compile_functions(
 
                 uint li_var = st.local_count++;
                 uchar r_var = uchar(li_var);
-                TypeDesc var_ty = by_ref ? fe_ty_make_ref(elem_ty, ref_mut) : elem_ty;
-                uint esz = vec_stride8 ? 8u : fe_elem_stride(elem_ty, structs, enums);
-                bool spill_scalar = (!by_ref && !fe_ty_is_aggregate(elem_ty) && vhash != 0u && fe_is_addr_taken(st, vhash));
-                bool copy_agg = (!by_ref && !vec_stride8 && fe_ty_is_aggregate(elem_ty) && vhash != 0u);
+                TypeDesc var_ty = (iter_mode == 4u || iter_mode == 5u)
+                    ? fe_ty_str()
+                    : ((iter_mode >= 6u) ? fe_ty_make_slice(elem_ty, iter_mode == 8u) : (by_ref ? fe_ty_make_ref(elem_ty, ref_mut) : elem_ty));
+                uint esz = (iter_mode >= 4u)
+                    ? ((iter_mode >= 6u) ? (vec_stride8 ? 8u : fe_elem_stride(elem_ty, structs, enums)) : 1u)
+                    : (vec_stride8 ? 8u : fe_elem_stride(elem_ty, structs, enums));
+                bool spill_scalar = (iter_mode < 4u && !by_ref && !fe_ty_is_aggregate(elem_ty) && vhash != 0u && fe_is_addr_taken(st, vhash));
+                bool copy_agg = (iter_mode < 4u && !by_ref && !vec_stride8 && fe_ty_is_aggregate(elem_ty) && vhash != 0u);
                 st.local_hash[li_var] = vhash;
                 st.local_reg[li_var] = r_var;
                 st.local_mut[li_var] = vmut;
@@ -12039,28 +12287,63 @@ kernel void fe_compile_functions(
                 st.temp_top = st.local_count;
 
                 // Hoist any per-loop-var stack slot BEFORE the loop header (zero stack growth per iter!).
-                if (copy_agg) {
+                if (iter_mode >= 4u) {
+                    fe_emit(st, encode_insn(OP_ALLOCA, uint(r_var), 0u, 0u, 16));
+                } else if (copy_agg) {
                     fe_emit(st, encode_insn(OP_ALLOCA, uint(r_var), 0u, 0u, int(esz)));
                 } else if (spill_scalar) {
                     fe_emit(st, encode_insn(OP_ALLOCA, uint(r_var), 0u, 0u, 8));
                 }
 
                 uint loop_cond_pc = st.pc;
-                uchar r_cmp = fe_alloc_temp(st);
-                fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_idx), uint(r_len), 0));
-                uint exit_jmp = st.pc;
-                fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
-                st.temp_top = st.local_count;
+                uint exit_jmp = 0u;
+                if (iter_mode == 4u) {
+                    exit_jmp = fe_emit_str_lines_step(st, r_ptr, r_len, r_idx, r_var);
+                    st.temp_top = st.local_count;
+                } else if (iter_mode == 5u) {
+                    exit_jmp = fe_emit_str_ws_step(st, r_ptr, r_len, r_idx, r_var);
+                    st.temp_top = st.local_count;
+                } else {
+                    uchar r_cmp = fe_alloc_temp(st);
+                    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_idx), uint(r_len), 0));
+                    exit_jmp = st.pc;
+                    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+                    st.temp_top = st.local_count;
+                }
 
                 if (enum_copy_idx) {
                     if (spill_enum_idx) {
-                        fe_emit(st, encode_insn(OP_STORE64, uint(r_enum_idx), uint(r_idx), 0u, 0));
+                        fe_emit(st, encode_insn(OP_STORE64, uint(r_enum_idx), uint(r_ecnt), 0u, 0));
                     } else {
-                        fe_emit(st, encode_insn(OP_MOV, uint(r_enum_idx), uint(r_idx), 0u, 0));
+                        fe_emit(st, encode_insn(OP_MOV, uint(r_enum_idx), uint(r_ecnt), 0u, 0));
                     }
                 }
 
-                if (vhash != 0u) {
+                if (iter_mode >= 6u && vhash != 0u) {
+                    uchar r_sp = fe_alloc_temp(st);
+                    if (esz == 1u) {
+                        fe_emit(st, encode_insn(OP_ADD, uint(r_sp), uint(r_ptr), uint(r_idx), 0));
+                    } else {
+                        uchar r_sz = fe_alloc_temp(st);
+                        uchar r_off = fe_alloc_temp(st);
+                        fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_sz), 0u, 0u, int(esz)));
+                        fe_emit(st, encode_insn(OP_MUL, uint(r_off), uint(r_idx), uint(r_sz), 0));
+                        fe_emit(st, encode_insn(OP_ADD, uint(r_sp), uint(r_ptr), uint(r_off), 0));
+                    }
+                    fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_sp), 0u, 0));
+                    if (iter_mode == 6u) {
+                        fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_step), 0u, 8));
+                    } else {
+                        uchar r_rem = fe_alloc_temp(st);
+                        uchar r_lt = fe_alloc_temp(st);
+                        uchar r_clen = fe_alloc_temp(st);
+                        fe_emit(st, encode_insn(OP_SUB, uint(r_rem), uint(r_len), uint(r_idx), 0));
+                        fe_emit(st, encode_insn(OP_ULT, uint(r_lt), uint(r_rem), uint(r_step), 0));
+                        fe_emit(st, encode_insn(OP_SELECT, uint(r_clen), uint(r_rem), uint(r_step), int(r_lt)));
+                        fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_clen), 0u, 8));
+                    }
+                    st.temp_top = st.local_count;
+                } else if (iter_mode < 4u && vhash != 0u) {
                     if (by_ref) {
                         if (esz == 1u) {
                             fe_emit(st, encode_insn(OP_ADD, uint(r_var), uint(r_ptr), uint(r_idx), 0));
@@ -12099,10 +12382,22 @@ kernel void fe_compile_functions(
                 ff.target_reg = 0xFF;
                 ff.target_tv = 0xFF;
                 ff.expect_semi = 0;
-                ff.aux_reg = r_idx;
-                ff.aux_reg2 = r_len;
-                ff.slot_reg = 0xFF;
-                ff.flags = 0;
+                if (iter_mode == 4u || iter_mode == 5u) {
+                    ff.aux_reg = has_enumerate ? r_ecnt : 0xFF;
+                    ff.aux_reg2 = 0xFF;
+                    ff.slot_reg = 0xFF;
+                    ff.flags = 0;
+                } else if (iter_mode == 7u || iter_mode == 8u) {
+                    ff.aux_reg = r_idx;
+                    ff.aux_reg2 = r_step;
+                    ff.slot_reg = has_enumerate ? r_ecnt : 0xFF;
+                    ff.flags = has_enumerate ? (8 | 16) : 8;
+                } else {
+                    ff.aux_reg = r_idx;
+                    ff.aux_reg2 = r_len;
+                    ff.slot_reg = 0xFF;
+                    ff.flags = 0;
+                }
                 ff.loop_start_pc = loop_cond_pc;
                 ff.false_jmp_pc = exit_jmp;
                 ff.aux_u32 = 0u;

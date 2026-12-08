@@ -124,6 +124,9 @@ inline uint opt_inline_callee_body_len(
     uint                    caller_len,
     bool                    peeled_self
 ) {
+    (void)call_pc;
+    (void)caller_len;
+    (void)peeled_self;
     OptFnMeta cm = fn_metas[cid];
     uint clen = cm.old_len;
     if (cid == fid || clen == 0u || clen > OPT_MAX_INLINE_CALLEE || cm.param_count > 8u || cm.old_max_regs > 48u) {
@@ -194,7 +197,7 @@ inline uint opt_scan_max_reg_plus1(device const ulong* code, uint base, uint len
                 if (a + 1u > m) m = a + 1u;
                 if (c > 0u && b + c > m) m = b + c;
                 break;
-            case OP_MADD: case OP_MSUB: case OP_FMADD: {
+            case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT: {
                 uint d = as_type<uint>(imm) & 0xFFu;
                 if (a + 1u > m) m = a + 1u;
                 if (b + 1u > m) m = b + 1u;
@@ -287,7 +290,7 @@ inline ulong opt_offset_insn_regs(ulong w, uint reg_off, uint arg_base, uint arg
             return encode_insn(op, ma, mb, (imm == 0) ? mc : c, imm);
         case OP_CALL: case OP_EXTERN_CALL:
             return encode_insn(op, ma, (c > 0u) ? mb : b, c, imm);
-        case OP_MADD: case OP_MSUB: case OP_FMADD: {
+        case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT: {
             uint md = opt_inline_map_reg(as_type<uint>(imm) & 0xFFu, reg_off, arg_base, argc, ro_mask);
             return encode_insn(op, ma, mb, mc, int(md));
         }
@@ -326,7 +329,7 @@ inline ulong opt_shift_regs_ge(ulong w, uint thresh) {
             return encode_insn(op, sa, sb, (imm == 0) ? sc : c, imm);
         case OP_CALL: case OP_EXTERN_CALL:
             return encode_insn(op, sa, (c > 0u) ? sb : b, c, imm);
-        case OP_MADD: case OP_MSUB: case OP_FMADD: {
+        case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT: {
             uint d = as_type<uint>(imm) & 0xFFu;
             uint sd = (d >= thresh) ? (d + 1u) : d;
             return encode_insn(op, sa, sb, sc, int(sd));
@@ -635,6 +638,7 @@ inline bool opt_insn_reads(ulong word, uint r) {
         case OP_MADD:
         case OP_MSUB:
         case OP_FMADD:
+        case OP_SELECT:
             return (b == r) || (c == r) || ((as_type<uint>(imm) & 0xFFu) == r);
         default:
             return (b == r) || (c == r);
@@ -712,6 +716,7 @@ inline uint opt_insn_def(ulong word) {
         case OP_MADD:
         case OP_MSUB:
         case OP_FMADD:
+        case OP_SELECT:
             return opt_a(word);
         default:
             return 0xFFFFFFFFu;
@@ -778,6 +783,7 @@ inline bool opt_is_pure_def(uint op) {
         case OP_MADD:
         case OP_MSUB:
         case OP_FMADD:
+        case OP_SELECT:
             return true;
         default:
             return false;
@@ -1195,7 +1201,8 @@ static void opt_count_uses(
                 break;
             case OP_MADD:
             case OP_MSUB:
-            case OP_FMADD: {
+            case OP_FMADD:
+            case OP_SELECT: {
                 uint d = as_type<uint>(imm) & 0xFFu;
                 if (use_cnt[b] < 65000u) use_cnt[b]++;
                 if (use_cnt[c] < 65000u) use_cnt[c]++;
@@ -1208,6 +1215,93 @@ static void opt_count_uses(
                 break;
         }
     }
+}
+
+struct OptSelectMatch {
+    uint dst;
+    uint true_v;
+    uint false_v;
+    uint t_pc;
+    uint jmp_pc; // 0xFFFFFFFFu for 1-arm guarded MOV
+    uint fv_pc;  // 0xFFFFFFFFu for 1-arm guarded MOV
+    uint m_pc;
+};
+
+__attribute__((noinline))
+static bool opt_match_select_diamond(
+    device const ulong* code,
+    uint                base,
+    uint                n,
+    thread const uint*  target_bits,
+    uint                jpc,
+    thread OptSelectMatch& out
+) {
+    ulong jw = code[base + jpc];
+    uint jop = opt_op(jw);
+    if (jop != OP_JZ && jop != OP_JNZ) return false;
+    int tgt = int(jpc) + opt_imm(jw);
+    if (tgt <= int(jpc) || uint(tgt) > n) return false;
+    uint tgt_u = uint(tgt);
+    uint t_pc = jpc + 1u;
+    while (t_pc < tgt_u && opt_op(code[base + t_pc]) == OP_NOP && !opt_is_bit(target_bits, t_pc)) {
+        t_pc++;
+    }
+    if (t_pc >= tgt_u || opt_is_bit(target_bits, t_pc)) return false;
+    ulong tw = code[base + t_pc];
+    if (opt_op(tw) != OP_MOV) return false;
+    uint ta = opt_a(tw);
+    uint tb = opt_b(tw);
+
+    uint p2 = t_pc + 1u;
+    while (p2 < tgt_u && opt_op(code[base + p2]) == OP_NOP && !opt_is_bit(target_bits, p2)) {
+        p2++;
+    }
+    if (p2 == tgt_u) {
+        out.dst = ta;
+        out.true_v = (jop == OP_JZ) ? tb : ta;
+        out.false_v = (jop == OP_JZ) ? ta : tb;
+        out.t_pc = t_pc;
+        out.jmp_pc = 0xFFFFFFFFu;
+        out.fv_pc = 0xFFFFFFFFu;
+        out.m_pc = tgt_u;
+        return true;
+    }
+    if (opt_is_bit(target_bits, p2) || tgt_u >= n) return false;
+    ulong j2w = code[base + p2];
+    if (opt_op(j2w) != OP_JMP) return false;
+    int m_i = int(p2) + opt_imm(j2w);
+    if (m_i <= tgt || uint(m_i) > n) return false;
+    uint m_u = uint(m_i);
+    for (uint q = p2 + 1u; q < tgt_u; q++) {
+        if (opt_op(code[base + q]) != OP_NOP || opt_is_bit(target_bits, q)) return false;
+    }
+    for (uint q = 0u; q < n; q++) {
+        if (q == jpc) continue;
+        ulong qw = code[base + q];
+        uint qop = opt_op(qw);
+        if ((qop == OP_JMP || qop == OP_JZ || qop == OP_JNZ || qop == OP_CMP_JZ) && int(q) + opt_imm(qw) == tgt) {
+            return false;
+        }
+    }
+    uint fv_pc = tgt_u;
+    while (fv_pc < m_u && opt_op(code[base + fv_pc]) == OP_NOP && (fv_pc == tgt_u || !opt_is_bit(target_bits, fv_pc))) {
+        fv_pc++;
+    }
+    if (fv_pc >= m_u || (fv_pc != tgt_u && opt_is_bit(target_bits, fv_pc))) return false;
+    ulong fw = code[base + fv_pc];
+    if (opt_op(fw) != OP_MOV || opt_a(fw) != ta) return false;
+    uint fb = opt_b(fw);
+    for (uint q = fv_pc + 1u; q < m_u; q++) {
+        if (opt_op(code[base + q]) != OP_NOP || opt_is_bit(target_bits, q)) return false;
+    }
+    out.dst = ta;
+    out.true_v = (jop == OP_JZ) ? tb : fb;
+    out.false_v = (jop == OP_JZ) ? fb : tb;
+    out.t_pc = t_pc;
+    out.jmp_pc = p2;
+    out.fv_pc = fv_pc;
+    out.m_pc = m_u;
+    return true;
 }
 
 // --- Pass O1: Optimize each function independently in parallel ---
@@ -1402,7 +1496,7 @@ kernel void opt_optimize_functions(
             } else if (op == OP_JZ || op == OP_JNZ || op == OP_RET) {
                 uint na = opt_resolve_copy(copy_bits, copy_src, a);
                 if (na != a) { a = na; changed_ops = true; }
-            } else if (op == OP_MADD || op == OP_MSUB || op == OP_FMADD) {
+            } else if (op == OP_MADD || op == OP_MSUB || op == OP_FMADD || op == OP_SELECT) {
                 uint d = as_type<uint>(imm) & 0xFFu;
                 uint nb = opt_resolve_copy(copy_bits, copy_src, b);
                 uint nc = opt_resolve_copy(copy_bits, copy_src, c);
@@ -2243,7 +2337,9 @@ kernel void opt_optimize_functions(
                 if (next_pc < n && !opt_is_bit(leader_bits, next_pc)) {
                     ulong nw = scratch_code[base + next_pc];
                     uint nop = opt_op(nw);
-                    if ((nop == OP_JZ || nop == OP_JNZ) && opt_a(nw) == a) {
+                    OptSelectMatch sm_chk;
+                    if ((nop == OP_JZ || nop == OP_JNZ) && opt_a(nw) == a &&
+                        !opt_match_select_diamond(scratch_code, base, n, target_bits, next_pc, sm_chk)) {
                         int jrel = opt_imm(nw);
                         int jtgt = int(next_pc) + jrel;
                         bool dead_after = (use_cnt[a] == 1u) || (
@@ -2334,7 +2430,9 @@ kernel void opt_optimize_functions(
                 if (next_pc < n && !opt_is_bit(leader_bits, next_pc)) {
                     ulong nw = scratch_code[base + next_pc];
                     uint nop = opt_op(nw);
-                    if ((nop == OP_JZ || nop == OP_JNZ) && opt_a(nw) == a) {
+                    OptSelectMatch sm_chk;
+                    if ((nop == OP_JZ || nop == OP_JNZ) && opt_a(nw) == a &&
+                        !opt_match_select_diamond(scratch_code, base, n, target_bits, next_pc, sm_chk)) {
                         int jrel = opt_imm(nw);
                         int jtgt = int(next_pc) + jrel;
                         bool dead_after = (use_cnt[a] == 1u) || (
@@ -2354,6 +2452,75 @@ kernel void opt_optimize_functions(
                 }
                 opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
                 if (a < OPT_TRACK_REGS) zero_hi[a] = 1;
+                continue;
+            }
+
+            if (op == OP_JZ || op == OP_JNZ) {
+                OptSelectMatch sm;
+                if (opt_match_select_diamond(scratch_code, base, n, target_bits, pc, sm)) {
+                    uint tv = opt_resolve_copy(copy_bits, copy_src, sm.true_v);
+                    uint fv = opt_resolve_copy(copy_bits, copy_src, sm.false_v);
+                    bool cond_const = (a < OPT_TRACK_REGS) && opt_is_bit(const_bits, a);
+                    ulong sel_w;
+                    if (tv == fv) {
+                        sel_w = (sm.dst == tv) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, sm.dst, tv, 0u, 0);
+                    } else if (cond_const) {
+                        uint chosen = (const_val[a] != 0L) ? tv : fv;
+                        sel_w = (sm.dst == chosen) ? encode_insn(OP_NOP, 0u, 0u, 0u, 0) : encode_insn(OP_MOV, sm.dst, chosen, 0u, 0);
+                    } else {
+                        sel_w = encode_insn(OP_SELECT, sm.dst, tv, fv, int(a));
+                    }
+                    scratch_code[base + pc] = sel_w;
+                    scratch_code[base + sm.t_pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                    if (sm.jmp_pc != 0xFFFFFFFFu) {
+                        scratch_code[base + sm.jmp_pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        scratch_code[base + sm.fv_pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                    }
+                    opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, sm.dst, mod_stamp);
+                    pc = sm.m_pc - 1u;
+                    continue;
+                }
+                continue;
+            }
+
+            if (op == OP_SELECT) {
+                uint d = as_type<uint>(imm) & 0xFFu;
+                bool dc = (d < OPT_TRACK_REGS) && opt_is_bit(const_bits, d);
+                bool has_ch = false;
+                uint ch = 0u;
+                if (b == c) {
+                    has_ch = true;
+                    ch = b;
+                } else if (dc) {
+                    has_ch = true;
+                    ch = (const_val[d] != 0L) ? b : c;
+                }
+                if (has_ch) {
+                    if (ch == a) {
+                        scratch_code[base + pc] = encode_insn(OP_NOP, 0u, 0u, 0u, 0);
+                        continue;
+                    }
+                    scratch_code[base + pc] = encode_insn(OP_MOV, a, ch, 0u, 0);
+                    bool ch_const = (ch < OPT_TRACK_REGS) && opt_is_bit(const_bits, ch);
+                    long ch_cv = ch_const ? const_val[ch] : 0L;
+                    uchar ch_zh = (ch < OPT_TRACK_REGS) ? zero_hi[ch] : 0;
+                    opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
+                    if (a < OPT_TRACK_REGS) {
+                        if (ch_const) {
+                            opt_set_bit(const_bits, a);
+                            const_val[a] = ch_cv;
+                            zero_hi[a] = opt_val_bit_width(ch_cv);
+                        } else {
+                            if (ch < OPT_TRACK_REGS) {
+                                opt_set_bit(copy_bits, a);
+                                copy_src[a] = uchar(ch);
+                            }
+                            zero_hi[a] = ch_zh;
+                        }
+                    }
+                    continue;
+                }
+                opt_invalidate_reg(const_bits, copy_bits, copy_src, ub_bits, zero_hi, shift_kind, add_bits, last_mod_pc, mem, a, mod_stamp);
                 continue;
             }
 
@@ -2569,9 +2736,11 @@ kernel void opt_optimize_functions(
                         ulong sw = scratch_code[base + q + 1u];
                         ulong iw = scratch_code[base + q + 2u];
                         ulong jw = scratch_code[base + q + 3u];
-                        if (opt_op(sw) == OP_STORE_IDX64 && opt_a(sw) == aa && opt_b(sw) == qa &&
+                        uint sop = opt_op(sw);
+                        if ((sop == OP_STORE_IDX64 || sop == OP_STORE_IDX8) && opt_a(sw) == aa && opt_b(sw) == qa &&
                             opt_op(iw) == OP_ADD_IMM && opt_a(iw) == qa && opt_b(iw) == qa && opt_imm(iw) == 1 &&
                             opt_op(jw) == OP_JMP && opt_imm(jw) == -3) {
+                            long elem_bytes = (sop == OP_STORE_IDX64) ? 8L : 1L;
                             bool idx_is_zero = false;
                             for (uint ci = 0u; ci < c_cnt; ci++) {
                                 if ((c_valid & (1u << ci)) != 0u && uint(c_reg[ci]) == qa && c_val[ci] == 0L) {
@@ -2595,7 +2764,7 @@ kernel void opt_optimize_functions(
                             }
                             if (idx_is_zero && bound_ok) {
                                 long excl = ((qc & 7u) == CMP_COND_LT) ? k_val : (k_val + 1L);
-                                if (excl > 0L && excl * 8L >= long(asz)) {
+                                if (excl > 0L && excl * elem_bytes >= long(asz)) {
                                     full_overwrite = true;
                                 }
                             }
@@ -3014,7 +3183,7 @@ kernel void opt_optimize_functions(
                             if (qb == a) qb = b;
                             if (qimm == 0 && qc == a) qc = b;
                             break;
-                        case OP_MADD: case OP_MSUB: case OP_FMADD:
+                        case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT:
                             if (qb == a) qb = b;
                             if (qc == a) qc = b;
                             if ((as_type<uint>(qimm) & 0xFFu) == a) qimm = int(b);
@@ -3156,7 +3325,7 @@ kernel void opt_optimize_functions(
                 reg_weight[a] = ushort(sa > 65000u ? 65000u : sa);
                 break;
             }
-            case OP_MADD: case OP_MSUB: case OP_FMADD: {
+            case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT: {
                 uint d = as_type<uint>(imm) & 0xFFu;
                 opt_set_bit(used_bits, a); opt_set_bit(used_bits, b); opt_set_bit(used_bits, c); opt_set_bit(used_bits, d);
                 uint sa = uint(reg_weight[a]) + w_pc;
@@ -3253,7 +3422,7 @@ kernel void opt_optimize_functions(
                             if (b + ak < 32u) in_s |= (1u << (b + ak));
                         }
                         break;
-                    case OP_MADD: case OP_MSUB: case OP_FMADD: {
+                    case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT: {
                         uint dm = as_type<uint>(imm) & 0xFFu;
                         if (b < 32u) in_s |= (1u << b);
                         if (c < 32u) in_s |= (1u << c);
@@ -3430,7 +3599,7 @@ kernel void opt_optimize_functions(
                     a = uint(remap[a]);
                     if (c == 1u) b = uint(remap[b]);
                     break;
-                case OP_MADD: case OP_MSUB: case OP_FMADD:
+                case OP_MADD: case OP_MSUB: case OP_FMADD: case OP_SELECT:
                     a = uint(remap[a]); b = uint(remap[b]); c = uint(remap[c]);
                     imm = int(uint(remap[as_type<uint>(imm) & 0xFFu]));
                     break;

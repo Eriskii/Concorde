@@ -390,6 +390,16 @@ inline uint a64_frintz(uint dd, uint dn) {
     return 0x1E65C000u | ((dn & 31u) << 5) | (dd & 31u);
 }
 
+// CSEL Xd, Xn, Xm, cond
+inline uint a64_csel(uint rd, uint rn, uint rm, uint cond) {
+    return 0x9A800000u | ((rm & 31u) << 16) | ((cond & 15u) << 12) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
+// FCSEL Dd, Dn, Dm, cond
+inline uint a64_fcsel(uint dd, uint dn, uint dm, uint cond) {
+    return 0x1E600C00u | ((dm & 31u) << 16) | ((cond & 15u) << 12) | ((dn & 31u) << 5) | (dd & 31u);
+}
+
 // FCMP Dn, Dm
 inline uint a64_fcmp(uint dn, uint dm) {
     return 0x1E602000u | ((dm & 31u) << 16) | ((dn & 31u) << 5);
@@ -1054,6 +1064,15 @@ kernel void arm64_measure_insns(
             count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + a64_count_load_vr(fn, d) + 1u + a64_count_store_vr(fn, a);
             break;
         }
+        case OP_SELECT: {
+            uint d = as_type<uint>(imm) & 0xFFu;
+            if (a64_is_fp_reg(fn, a) || a64_is_fp_reg(fn, b) || a64_is_fp_reg(fn, c)) {
+                count += a64_count_load_fp(fn, b) + a64_count_load_fp(fn, c) + a64_count_load_vr(fn, d) + 2u + a64_count_store_fp(fn, a);
+            } else {
+                count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + a64_count_load_vr(fn, d) + 2u + a64_count_store_vr(fn, a);
+            }
+            break;
+        }
         case OP_MOD:
         case OP_UMOD:
             count += a64_count_load_vr(fn, b) + a64_count_load_vr(fn, c) + 2u + a64_count_store_vr(fn, a);
@@ -1413,6 +1432,28 @@ kernel void arm64_emit_code(
             uint ra = a64_dst_vr(fn, a, 9u);
             arm64_words[pos++] = (op == OP_MADD) ? a64_madd(ra, rb, rc, rd) : a64_msub(ra, rb, rc, rd);
             a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            break;
+        }
+
+        case OP_SELECT: {
+            uint d = as_type<uint>(imm) & 0xFFu;
+            if (a64_is_fp_reg(fn, a) || a64_is_fp_reg(fn, b) || a64_is_fp_reg(fn, c)) {
+                uint db = a64_emit_load_fp(arm64_words, pos, fn, b, 0u, 9u);
+                uint dc = a64_emit_load_fp(arm64_words, pos, fn, c, 1u, 10u);
+                uint rd = a64_emit_load_vr(arm64_words, pos, fn, d, 11u);
+                uint da = a64_dst_fp(fn, a, 0u);
+                arm64_words[pos++] = a64_cmp_imm(rd, 0u);
+                arm64_words[pos++] = a64_fcsel(da, db, dc, A64_COND_NE);
+                a64_emit_store_fp(arm64_words, pos, fn, a, da);
+            } else {
+                uint rb = a64_emit_load_vr(arm64_words, pos, fn, b, 9u);
+                uint rc = a64_emit_load_vr(arm64_words, pos, fn, c, 10u);
+                uint rd = a64_emit_load_vr(arm64_words, pos, fn, d, 11u);
+                uint ra = a64_dst_vr(fn, a, 9u);
+                arm64_words[pos++] = a64_cmp_imm(rd, 0u);
+                arm64_words[pos++] = a64_csel(ra, rb, rc, A64_COND_NE);
+                a64_emit_store_vr(arm64_words, pos, fn, a, ra);
+            }
             break;
         }
 

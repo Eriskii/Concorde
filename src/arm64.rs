@@ -439,6 +439,18 @@ pub mod enc {
         0x1E65_C000 | ((dn & 31) << 5) | (dd & 31)
     }
 
+    /// `CSEL Xd, Xn, Xm, cond`
+    #[inline]
+    pub const fn csel(rd: u32, rn: u32, rm: u32, cond: u32) -> u32 {
+        0x9A80_0000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+    }
+
+    /// `FCSEL Dd, Dn, Dm, cond`
+    #[inline]
+    pub const fn fcsel(dd: u32, dn: u32, dm: u32, cond: u32) -> u32 {
+        0x1E60_0C00 | ((dm & 31) << 16) | ((cond & 15) << 12) | ((dn & 31) << 5) | (dd & 31)
+    }
+
     #[inline]
     pub const fn fcmp(dn: u32, dm: u32) -> u32 {
         0x1E60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5)
@@ -891,7 +903,7 @@ fn compute_max_live_across_call(insns: &[u64]) -> Option<u32> {
                         }
                     }
                 }
-                OP_MADD | OP_MSUB | OP_FMADD => {
+                OP_MADD | OP_MSUB | OP_FMADD | OP_SELECT => {
                     set_r(&mut in_s, b);
                     set_r(&mut in_s, c);
                     set_r(&mut in_s, (imm as u32 & 0xFF) as u8);
@@ -1027,6 +1039,13 @@ pub fn build_fn_metas(prog: &CompiledProgram) -> Result<Vec<Arm64FnMeta>, String
                     let d_u = (_imm as u32) & 0xFF;
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(d_u + 1);
                     int_used_mask |= bit20(a_u) | bit20(b_u) | bit20(c_u) | bit20(d_u);
+                }
+                OP_SELECT => {
+                    let d_u = (_imm as u32) & 0xFF;
+                    max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1).max(d_u + 1);
+                    // Only condition `d` is strictly integer; `a, b, c` stay FP-neutral (like OP_MOV) so
+                    // pure-FP selects emit hardware `FCSEL Dd, Dn, Dm, NE` with zero GPR transfers!
+                    int_used_mask |= bit20(d_u);
                 }
                 OP_FEQ | OP_FNE | OP_FLT | OP_FLE | OP_FGT | OP_FGE => {
                     max_used_plus1 = max_used_plus1.max(a_u + 1).max(b_u + 1).max(c_u + 1);
@@ -2274,6 +2293,14 @@ mod cpu_ref {
                 let d = (imm as u32) & 0xFF;
                 count_load_vr(f, b) + count_load_vr(f, c) + count_load_vr(f, d) + 1 + count_store_vr(f, a)
             }
+            OP_SELECT => {
+                let d = (imm as u32) & 0xFF;
+                if is_fp_reg(f, a) || is_fp_reg(f, b) || is_fp_reg(f, c) {
+                    count_load_fp(f, b) + count_load_fp(f, c) + count_load_vr(f, d) + 2 + count_store_fp(f, a)
+                } else {
+                    count_load_vr(f, b) + count_load_vr(f, c) + count_load_vr(f, d) + 2 + count_store_vr(f, a)
+                }
+            }
             OP_MOD | OP_UMOD => count_load_vr(f, b) + count_load_vr(f, c) + 2 + count_store_vr(f, a),
             OP_NEG | OP_BIT_NOT | OP_SHL_IMM | OP_SHR_IMM | OP_LSHR_IMM | OP_AND_MASK | OP_ROR_IMM => {
                 count_load_vr(f, b) + 1 + count_store_vr(f, a)
@@ -2555,6 +2582,30 @@ mod cpu_ref {
                 out[pos] = if op == OP_MADD { madd(ra, rb, rc, rd) } else { msub(ra, rb, rc, rd) };
                 pos += 1;
                 emit_store_vr(out, &mut pos, f, a, ra);
+            }
+            OP_SELECT => {
+                let d = (imm as u32) & 0xFF;
+                if is_fp_reg(f, a) || is_fp_reg(f, b) || is_fp_reg(f, c) {
+                    let db = emit_load_fp(out, &mut pos, f, b, 0, 9);
+                    let dc = emit_load_fp(out, &mut pos, f, c, 1, 10);
+                    let rd = emit_load_vr(out, &mut pos, f, d, 11);
+                    let da = dst_fp(f, a, 0);
+                    out[pos] = cmp_imm(rd, 0);
+                    pos += 1;
+                    out[pos] = fcsel(da, db, dc, COND_NE);
+                    pos += 1;
+                    emit_store_fp(out, &mut pos, f, a, da);
+                } else {
+                    let rb = emit_load_vr(out, &mut pos, f, b, 9);
+                    let rc = emit_load_vr(out, &mut pos, f, c, 10);
+                    let rd = emit_load_vr(out, &mut pos, f, d, 11);
+                    let ra = dst_vr(f, a, 9);
+                    out[pos] = cmp_imm(rd, 0);
+                    pos += 1;
+                    out[pos] = csel(ra, rb, rc, COND_NE);
+                    pos += 1;
+                    emit_store_vr(out, &mut pos, f, a, ra);
+                }
             }
             OP_MOD | OP_UMOD => {
                 let rb = emit_load_vr(out, &mut pos, f, b, 9);
@@ -3216,6 +3267,10 @@ mod tests {
         assert_eq!(enc::cset(0, enc::COND_LE), 0x9A9F_C7E0); // cset x0, le
         assert_eq!(enc::cset(0, enc::COND_GT), 0x9A9F_D7E0); // cset x0, gt
         assert_eq!(enc::cset(0, enc::COND_GE), 0x9A9F_B7E0); // cset x0, ge
+        assert_eq!(enc::csel(0, 1, 2, enc::COND_EQ), 0x9A82_0020); // csel x0, x1, x2, eq
+        assert_eq!(enc::csel(0, 1, 2, enc::COND_LT), 0x9A82_B020); // csel x0, x1, x2, lt
+        assert_eq!(enc::csel(12, 13, 14, enc::COND_NE), 0x9A8E_11AC); // csel x12, x13, x14, ne
+        assert_eq!(enc::fcsel(0, 1, 2, enc::COND_MI), 0x1E62_4C20); // fcsel d0, d1, d2, mi
 
         // Move wide
         assert_eq!(enc::movz(0, 0, 0), 0xD280_0000); // movz x0, #0
@@ -3344,6 +3399,8 @@ mod tests {
             encode_insn(OP_FCEIL, 16, 17, 0, 0),
             encode_insn(OP_FROUND, 10, 1, 0, 0),
             encode_insn(OP_FTRUNC, 16, 17, 0, 0),
+            encode_insn(OP_SELECT, 10, 1, 2, 3),
+            encode_insn(OP_SELECT, 16, 17, 18, 19),
             encode_insn(OP_TRAP, 0, 0, 0, TRAP_BOUNDS),
             encode_insn(OP_RET_VOID, 0, 0, 0, 0),
             encode_insn(OP_RET, 0, 0, 0, 0),
@@ -4360,6 +4417,40 @@ mod tests {
         for n in [-7, 0, 4, 21] {
             let exp = vm::execute(&prog, "nonleaf_scratch7_fp", &[n]).unwrap();
             assert_eq!(jit.call("nonleaf_scratch7_fp", &[n]).unwrap(), exp, "nonleaf_scratch7_fp({n})");
+        }
+    }
+
+    #[test]
+    fn test_jit_m18_select_csel_and_fcsel() {
+        // 1. Integer CSEL (including operand aliasing dst == cond!)
+        let int_sel = vec![
+            encode_insn(OP_LT, 3, 0, 1, 0),     // r3 = (a < b)
+            encode_insn(OP_SELECT, 3, 0, 1, 3), // r3 = if r3 != 0 { a } else { b } (dst == cond!)
+            encode_insn(OP_SELECT, 4, 3, 2, 0), // r4 = if a != 0 { r3 } else { c }
+            encode_insn(OP_RET, 4, 0, 0, 0),
+        ];
+        // 2. Pure-FP FCSEL keeping promoted hardware d-regs!
+        let fp_sel = vec![
+            encode_insn(OP_I64_TO_F64, 3, 0, 0, 0), // r3 -> d-reg!
+            encode_insn(OP_I64_TO_F64, 4, 1, 0, 0), // r4 -> d-reg!
+            encode_insn(OP_FLT, 5, 3, 4, 0),        // r5 (int) = (r3 < r4)
+            encode_insn(OP_SELECT, 6, 3, 4, 5),     // r6 -> d-reg via FCSEL!
+            encode_insn(OP_FADD, 6, 6, 3, 0),
+            encode_insn(OP_F64_TO_I64, 7, 6, 0, 0),
+            encode_insn(OP_RET, 7, 0, 0, 0),
+        ];
+        let prog = make_program(vec![("int_sel", 3, 5, int_sel), ("fp_sel", 2, 8, fp_sel)]);
+        let metas = build_fn_metas(&prog).unwrap();
+        let fp_mask = metas[1].param_count >> 9;
+        assert_ne!(fp_mask & (1 << 3), 0, "r3 must stay promoted d-reg across OP_SELECT");
+        assert_ne!(fp_mask & (1 << 4), 0, "r4 must stay promoted d-reg across OP_SELECT");
+        assert_ne!(fp_mask & (1 << 6), 0, "r6 (OP_SELECT dst) must stay promoted d-reg (FCSEL!)");
+        assert_eq!(fp_mask & (1 << 5), 0, "r5 (OP_SELECT cond) must stay integer GPR");
+
+        let jit = Arm64Backend::compile_cpu_reference(&prog).unwrap().into_jit().unwrap();
+        for (a, b, c) in [(0, 10, 99), (5, 10, 99), (20, 10, 99), (-7, -20, 42)] {
+            assert_eq!(jit.call("int_sel", &[a, b, c]).unwrap(), vm::execute(&prog, "int_sel", &[a, b, c]).unwrap());
+            assert_eq!(jit.call("fp_sel", &[a, b]).unwrap(), vm::execute(&prog, "fp_sel", &[a, b]).unwrap());
         }
     }
 }

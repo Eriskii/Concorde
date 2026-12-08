@@ -227,6 +227,8 @@ pub const OP_FFLOOR: u8 = 77; // r[a] = f64(r[b]).floor()
 pub const OP_FCEIL: u8 = 78; // r[a] = f64(r[b]).ceil()
 pub const OP_FROUND: u8 = 79; // r[a] = f64(r[b]).round() (ties away from zero, ARM64 FRINTA)
 pub const OP_FTRUNC: u8 = 80; // r[a] = f64(r[b]).trunc()
+// Branchless conditional select (Milestone 18 -> ARM64 CSEL / FCSEL)
+pub const OP_SELECT: u8 = 81; // r[a] = if r[imm as u8] != 0 { r[b] } else { r[c] }
 
 // Condition codes for OP_CMP_JZ (ordered so `cond ^ 1` is always the exact logical negation!)
 pub const CMP_COND_EQ: u8 = 0; // ==  (^1 -> NE)
@@ -454,6 +456,7 @@ pub fn op_name(op: u8) -> &'static str {
         OP_FCEIL => "FCEIL",
         OP_FROUND => "FROUND",
         OP_FTRUNC => "FTRUNC",
+        OP_SELECT => "SELECT",
         _ => "UNKNOWN_OP",
     }
 }

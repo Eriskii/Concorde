@@ -23,11 +23,14 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "rsplit" => Some((IterBaseKind::RSplit, 1)),
         "splitn" => Some((IterBaseKind::SplitN, 2)),
         "rsplitn" => Some((IterBaseKind::RSplitN, 2)),
+        "drain" => Some((IterBaseKind::Drain, 1)),
         "windows" => Some((IterBaseKind::Windows, 1)),
         "chunks" => Some((IterBaseKind::Chunks, 1)),
         "chunks_mut" => Some((IterBaseKind::ChunksMut, 1)),
         "chunks_exact" => Some((IterBaseKind::ChunksExact, 1)),
         "chunks_exact_mut" => Some((IterBaseKind::ChunksExactMut, 1)),
+        "rchunks" => Some((IterBaseKind::RChunks, 1)),
+        "rchunks_exact" => Some((IterBaseKind::RChunksExact, 1)),
         _ => None,
     }
 }
@@ -35,8 +38,12 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
 pub(crate) fn refine_iter_base_kind(
     bk: IterBaseKind,
     recv_toks: &[PreTok],
+    inner_arg: &[PreTok],
     col_kinds: &HashMap<String, &'static str>,
 ) -> IterBaseKind {
+    if matches!(bk, IterBaseKind::Split) && parse_iter_closure(inner_arg).is_some_and(|cl| cl.params.len() == 1) {
+        return IterBaseKind::SliceSplit;
+    }
     if matches!(bk, IterBaseKind::Iter) && recv_toks.len() == 1 && recv_toks[0].kind == PreTokKind::Ident {
         if let Some(&ck) = col_kinds.get(&recv_toks[0].text) {
             if ck == "BTreeMap" {
@@ -282,7 +289,7 @@ pub(crate) fn parse_simple_iter_src(
     let mname = core[lp - 1].text.as_str();
     let (raw_bk, arity) = classify_iter_base_method(mname)?;
     let inner = &core[lp + 1..n - 1];
-    let argc = if inner.is_empty() { 0 } else { split_top_level_commas(inner).len() };
+    let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
     if argc != arity {
         return None;
     }
@@ -290,7 +297,7 @@ pub(crate) fn parse_simple_iter_src(
     if recv_toks.is_empty() {
         return None;
     }
-    let bk = refine_iter_base_kind(raw_bk, &recv_toks, col_kinds);
+    let bk = refine_iter_base_kind(raw_bk, &recv_toks, inner, col_kinds);
     if is_rev && !bk.supports_native_rev() {
         return None;
     }
@@ -386,10 +393,10 @@ pub(crate) fn try_parse_iter_chain(
                     if tf.is_none() {
                         if let Some((raw_bk, arity)) = classify_iter_base_method(mname) {
                             let inner = &tokens[after_tf + 1..after_call - 1];
-                            let argc = if inner.is_empty() { 0 } else { split_top_level_commas(inner).len() };
+                            let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
                             if argc == arity {
                                 let recv_toks = tokens[start..p].to_vec();
-                                let bk = refine_iter_base_kind(raw_bk, &recv_toks, col_kinds);
+                                let bk = refine_iter_base_kind(raw_bk, &recv_toks, inner, col_kinds);
                                 let extra_arg = (!inner.is_empty()).then(|| inner.to_vec());
                                 base_src = Some(SimpleIterSrc {
                                     source_toks: tokens[start..after_call].to_vec(),
@@ -663,6 +670,24 @@ pub(crate) fn try_parse_iter_chain(
                     return None;
                 }
                 consumer = Some(IterConsumer::Fold(parts[0].clone(), cl));
+                cur = after_call;
+                break;
+            }
+            "try_fold" if want_consumer && tf.is_none() && parts.len() == 2 => {
+                let cl = parse_iter_closure(&parts[1])?;
+                if cl.params.len() != 2 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::TryFold(parts[0].clone(), cl));
+                cur = after_call;
+                break;
+            }
+            "try_for_each" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::TryForEach(cl));
                 cur = after_call;
                 break;
             }

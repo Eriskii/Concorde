@@ -125,7 +125,8 @@ pub(crate) fn hoist_complex_generic_args(tokens: &[PreTok]) -> (Vec<PreTok>, Str
                         e > s + 1
                             && (tokens[s].kind == PreTokKind::LParen
                                 || tokens[s].is_punct("&")
-                                || tokens[s].kind == PreTokKind::LBracket)
+                                || tokens[s].kind == PreTokKind::LBracket
+                                || (t.text == "Option" && tokens[s].is_ident("Option") && tokens[s + 1].is_punct("<")))
                     };
                     let is_hashmap_2arg = (t.text == "HashMap" || t.text == "BTreeMap") && args.len() == 2;
                     let is_vecdeque_1arg = t.text == "VecDeque" && args.len() == 1;

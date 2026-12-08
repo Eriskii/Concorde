@@ -154,7 +154,7 @@ fn try_lower_cmp_then_chain(
     Some(ParsedSugar { end: cur, lowered, out_ty: Some(vec![PreTok::ident("Ordering")]), needs_mut_bind: false })
 }
 
-fn infer_seq_elem_ty(
+pub(super) fn infer_seq_elem_ty(
     recv: &[PreTok],
     vars: &HashMap<String, Vec<PreTok>>,
     fn_sigs: &HashMap<String, FnSigInfo>,
@@ -173,7 +173,7 @@ fn infer_seq_elem_ty(
     vec![PreTok::ident("i64")]
 }
 
-fn bind_sort_param_ty(pat: &[PreTok], elem_ty: &[PreTok], vars: &mut HashMap<String, Vec<PreTok>>) {
+pub(super) fn bind_sort_param_ty(pat: &[PreTok], elem_ty: &[PreTok], vars: &mut HashMap<String, Vec<PreTok>>) {
     let mut amps = 0usize;
     let mut p = 0usize;
     while p < pat.len() {

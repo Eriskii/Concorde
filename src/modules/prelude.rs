@@ -93,7 +93,11 @@ fn parse_option_ty_arg(tokens: &[PreTok], idx: usize) -> Option<Vec<PreTok>> {
                     }
                 } else if tokens[p].is_punct(">>") {
                     if angle <= 2 {
-                        return (p > idx + 2).then(|| tokens[idx + 2..p].to_vec());
+                        let mut res = tokens[idx + 2..p].to_vec();
+                        if angle == 2 {
+                            res.push(PreTok::punct(">"));
+                        }
+                        return (!res.is_empty()).then_some(res);
                     }
                     angle -= 2;
                 } else if tokens[p].is_punct(";") || tokens[p].kind == PreTokKind::LBrace {
@@ -161,20 +165,58 @@ fn is_match_arm_pattern(tokens: &[PreTok], idx: usize, has_paren: bool) -> bool 
     false
 }
 
-/// Parse two single-ident type args from `Result<T, E>` starting at `Result`, returning `Some(("T", "E"))`.
-fn parse_result_ty_args(tokens: &[PreTok], idx: usize) -> Option<(String, String)> {
-    if idx + 5 < tokens.len()
-        && tokens[idx].is_ident("Result")
-        && tokens[idx + 1].is_punct("<")
-        && tokens[idx + 2].kind == PreTokKind::Ident
-        && tokens[idx + 3].is_punct(",")
-        && tokens[idx + 4].kind == PreTokKind::Ident
-        && (tokens[idx + 5].is_punct(">") || tokens[idx + 5].is_punct(">>"))
-    {
-        Some((tokens[idx + 2].text.clone(), tokens[idx + 4].text.clone()))
-    } else {
-        None
+/// Parse two balanced type args from `Result<T, E>` starting at `Result`, returning `Some((T_toks, E_toks))`.
+fn parse_result_ty_args(tokens: &[PreTok], idx: usize) -> Option<(Vec<PreTok>, Vec<PreTok>)> {
+    if idx + 4 >= tokens.len() || !tokens[idx].is_ident("Result") || !tokens[idx + 1].is_punct("<") {
+        return None;
     }
+    let mut p = idx + 2;
+    let mut angle = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut comma_pos = None;
+    while p < tokens.len() {
+        match tokens[p].kind {
+            PreTokKind::LParen => paren += 1,
+            PreTokKind::RParen => paren = paren.saturating_sub(1),
+            PreTokKind::LBracket => bracket += 1,
+            PreTokKind::RBracket => bracket = bracket.saturating_sub(1),
+            _ if paren == 0 && bracket == 0 => {
+                if tokens[p].is_punct("<") {
+                    angle += 1;
+                } else if tokens[p].is_punct(",") && angle == 1 && comma_pos.is_none() {
+                    comma_pos = Some(p);
+                } else if tokens[p].is_punct(">") {
+                    angle -= 1;
+                    if angle == 0 {
+                        let cp = comma_pos?;
+                        if cp > idx + 2 && p > cp + 1 {
+                            return Some((tokens[idx + 2..cp].to_vec(), tokens[cp + 1..p].to_vec()));
+                        }
+                        return None;
+                    }
+                } else if tokens[p].is_punct(">>") {
+                    if angle <= 2 {
+                        let cp = comma_pos?;
+                        if cp > idx + 2 && p > cp + 1 {
+                            let mut e_toks = tokens[cp + 1..p].to_vec();
+                            if angle == 2 {
+                                e_toks.push(PreTok::punct(">"));
+                            }
+                            return Some((tokens[idx + 2..cp].to_vec(), e_toks));
+                        }
+                        return None;
+                    }
+                    angle -= 2;
+                } else if tokens[p].is_punct(";") || tokens[p].kind == PreTokKind::LBrace {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        p += 1;
+    }
+    None
 }
 
 pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, String) {
@@ -192,9 +234,9 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     let n = tokens.len();
 
     let mut cur_fn_opt_ty: Option<Vec<PreTok>> = None;
-    let mut cur_fn_res_ty: Option<(String, String)> = None;
+    let mut cur_fn_res_ty: Option<(Vec<PreTok>, Vec<PreTok>)> = None;
     let mut cur_let_opt_ty: Option<Vec<PreTok>> = None;
-    let mut cur_let_res_ty: Option<(String, String)> = None;
+    let mut cur_let_res_ty: Option<(Vec<PreTok>, Vec<PreTok>)> = None;
     let mut fn_body_depth = 0usize;
     let mut in_fn = false;
 
@@ -288,9 +330,14 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                     continue;
                 }
                 if i + 2 < n && tokens[i + 1].kind == PreTokKind::LParen && tokens[i + 2].kind == PreTokKind::RParen {
-                    if let Some((ref t_ty, _)) = cur_let_res_ty {
-                        if matches!(t_ty.as_str(), "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64") {
-                            out.push(PreTok::ident(&format!("__eris_parse_{}", t_ty)));
+                    if let Some((ref t_ty, _)) = cur_let_res_ty
+                        && t_ty.len() == 1
+                    {
+                        if matches!(
+                            t_ty[0].text.as_str(),
+                            "i64" | "i32" | "isize" | "u64" | "u32" | "usize" | "u8" | "f64"
+                        ) {
+                            out.push(PreTok::ident(&format!("__eris_parse_{}", t_ty[0].text)));
                             did_rewrite = true;
                             i += 1;
                             continue;
@@ -358,10 +405,15 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                         out.push(PreTok::ident("Option"));
                         out.push(PreTok::punct("::"));
                         out.push(PreTok::punct("<"));
-                        out.extend(ty_toks);
+                        out.extend(ty_toks.iter().cloned());
                         out.push(PreTok::punct(">"));
                         out.push(PreTok::punct("::"));
                         out.push(tokens[i].clone());
+                        if name == "Some"
+                            && let Some(inner_opt) = parse_option_ty_arg(&ty_toks, 0)
+                        {
+                            cur_let_opt_ty = Some(inner_opt);
+                        }
                         did_rewrite = true;
                         i += 1;
                         continue;
@@ -373,13 +425,13 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                         let (t_ty, e_ty) = cur_let_res_ty
                             .clone()
                             .or_else(|| cur_fn_res_ty.clone())
-                            .unwrap_or_else(|| ("i64".to_string(), "i64".to_string()));
+                            .unwrap_or_else(|| (vec![PreTok::ident("i64")], vec![PreTok::ident("i64")]));
                         out.push(PreTok::ident("Result"));
                         out.push(PreTok::punct("::"));
                         out.push(PreTok::punct("<"));
-                        out.push(PreTok::ident(t_ty));
+                        out.extend(t_ty);
                         out.push(PreTok::punct(","));
-                        out.push(PreTok::ident(e_ty));
+                        out.extend(e_ty);
                         out.push(PreTok::punct(">"));
                         out.push(PreTok::punct("::"));
                         out.push(tokens[i].clone());

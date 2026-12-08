@@ -17,6 +17,9 @@ pub(crate) fn emit_iter_val_bind(pat: &[PreTok], val: &IterVal, extra_ref: bool,
         } else if pat[p].is_punct("&") {
             amps += 1;
             p += 1;
+            if p < pat.len() && pat[p].is_ident("mut") {
+                p += 1;
+            }
         } else {
             break;
         }
@@ -57,6 +60,48 @@ pub(crate) fn emit_iter_val_bind(pat: &[PreTok], val: &IterVal, extra_ref: bool,
     let item_var = val.var_name().unwrap();
     let eff_ref = if extra_ref { 1isize } else { 0isize };
     let net_deref = (amps as isize) - eff_ref;
+    if rest.len() >= 2 && rest[0].kind == PreTokKind::LParen && rest[rest.len() - 1].kind == PreTokKind::RParen {
+        let elems = split_top_level_commas(&rest[1..rest.len() - 1]);
+        if elems.len() >= 2 {
+            for (idx, el) in elems.iter().enumerate() {
+                let mut ep = 0usize;
+                let mut e_amps = 0usize;
+                while ep < el.len() {
+                    if el[ep].is_punct("&&") {
+                        e_amps += 2;
+                        ep += 1;
+                    } else if el[ep].is_punct("&") {
+                        e_amps += 1;
+                        ep += 1;
+                        if ep < el.len() && el[ep].is_ident("mut") {
+                            ep += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let erest = &el[ep..];
+                if erest.is_empty() || (erest.len() == 1 && erest[0].is_ident("_")) {
+                    continue;
+                }
+                out.push(PreTok::ident("let"));
+                out.extend_from_slice(erest);
+                out.push(PreTok::punct("="));
+                if net_deref < 0 && e_amps == 0 {
+                    out.push(PreTok::punct("&"));
+                } else {
+                    for _ in 0..e_amps {
+                        out.push(PreTok::punct("*"));
+                    }
+                }
+                out.push(PreTok::ident(item_var));
+                out.push(PreTok::punct("."));
+                out.push(PreTok::synth(PreTokKind::Int, idx.to_string()));
+                out.push(PreTok::punct(";"));
+            }
+            return;
+        }
+    }
     out.push(PreTok::ident("let"));
     out.extend_from_slice(rest);
     out.push(PreTok::punct("="));

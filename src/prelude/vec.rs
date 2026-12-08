@@ -245,4 +245,31 @@ impl<T> Vec<T> {
         out.len = self.len;
         out
     }
+    pub fn __eris_drain_range(&mut self, start: usize, end: usize) -> Self {
+        let s = start as i64;
+        let e = end as i64;
+        if s < 0 || e < s || e > self.len {
+            __eris_trap(1);
+        }
+        let cnt = e - s;
+        let mut out = Self::with_capacity(cnt as usize);
+        let mut i: i64 = 0;
+        while i < cnt {
+            let v = __eris_vec_load(self, s + i);
+            __eris_vec_store(&mut out, i, v);
+            i += 1;
+        }
+        out.len = cnt;
+        let mut k: i64 = e;
+        while k < self.len {
+            let v = __eris_vec_load(self, k);
+            __eris_vec_store(self, k - cnt, v);
+            k += 1;
+        }
+        self.len -= cnt;
+        out
+    }
+    pub fn __eris_drain_from(&mut self, start: usize) -> Self {
+        self.__eris_drain_range(start, self.len as usize)
+    }
 }

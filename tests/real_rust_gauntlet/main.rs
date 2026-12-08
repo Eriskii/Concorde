@@ -624,3 +624,31 @@ fn immutable_m32_sort_and_option_mut_errors() {
         assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_33_try_fold_drain_zip_search() {
+    verify_example_against_rustc("examples/try_fold_drain_zip_search.rs", "try_fold_drain_zip_search");
+}
+
+#[test]
+fn immutable_m34_vec_mut_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        ("drain_immut", "fn main() { let v: Vec<i64> = vec![1, 2, 3]; let _: Vec<i64> = v.drain(0..1).collect(); }"),
+        ("drain_stmt_immut", "fn main() { let v: Vec<i64> = vec![1, 2, 3]; v.drain(0..1); }"),
+        ("resize_with_immut", "fn main() { let v: Vec<i64> = vec![1, 2]; v.resize_with(4, || 0); }"),
+        ("dedup_by_immut", "fn main() { let v: Vec<i64> = vec![1, 1, 2]; v.dedup_by(|a, b| *a == *b); }"),
+        ("dedup_by_key_immut", "fn main() { let v: Vec<i64> = vec![1, 1, 2]; v.dedup_by_key(|x| *x); }"),
+        (
+            "drain_aliased",
+            "fn main() { let mut v: Vec<i64> = vec![1, 2, 3]; let r = &v; v.drain(0..1); println!(\"{}\", r.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m34_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
+    }
+}

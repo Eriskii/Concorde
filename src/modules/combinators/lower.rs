@@ -31,6 +31,12 @@ pub(crate) enum CombStep {
     OrElse(IterClosure),
     OkOr(Vec<PreTok>),
     OkOrElse(IterClosure),
+    Zip(Vec<PreTok>),
+    Flatten,
+    UnwrapOrDefault,
+    IsSomeAnd(IterClosure),
+    IsOkAnd(IterClosure),
+    IsErrAnd(IterClosure),
 }
 
 pub(crate) struct ParsedCombChain {
@@ -86,6 +92,12 @@ pub(crate) fn is_comb_method_name(m: &str) -> bool {
             | "or_else"
             | "ok_or"
             | "ok_or_else"
+            | "zip"
+            | "flatten"
+            | "unwrap_or_default"
+            | "is_some_and"
+            | "is_ok_and"
+            | "is_err_and"
     )
 }
 
@@ -295,6 +307,46 @@ pub(crate) fn try_parse_comb_chain(
                     forced_opt = true;
                 }
                 CombStep::OkOrElse(cl)
+            }
+            "zip" if parts.len() == 1 => {
+                if steps.is_empty() {
+                    forced_opt = true;
+                }
+                CombStep::Zip(parts[0].clone())
+            }
+            "flatten" if parts.is_empty() => {
+                if steps.is_empty() {
+                    forced_opt = true;
+                }
+                CombStep::Flatten
+            }
+            "unwrap_or_default" if parts.is_empty() => {
+                has_unambiguous = true;
+                steps.push(CombStep::UnwrapOrDefault);
+                cur = after_call;
+                break;
+            }
+            "is_some_and" | "is_ok_and" | "is_err_and" if parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    break;
+                }
+                has_unambiguous = true;
+                if steps.is_empty() {
+                    if mname == "is_some_and" {
+                        forced_opt = true;
+                    } else {
+                        forced_res = true;
+                    }
+                }
+                let s = match mname {
+                    "is_some_and" => CombStep::IsSomeAnd(cl),
+                    "is_ok_and" => CombStep::IsOkAnd(cl),
+                    _ => CombStep::IsErrAnd(cl),
+                };
+                steps.push(s);
+                cur = after_call;
+                break;
             }
             _ => break,
         };
@@ -835,6 +887,27 @@ pub(crate) fn lower_comb_chain(
                     ft.push(PreTok::punct(">"));
                     final_ty = Some(ft);
                 }
+            }
+            CombStep::Zip(_)
+            | CombStep::Flatten
+            | CombStep::UnwrapOrDefault
+            | CombStep::IsSomeAnd(_)
+            | CombStep::IsOkAnd(_)
+            | CombStep::IsErrAnd(_) => {
+                super::vec_ext::lower_extra_comb_step(
+                    step,
+                    &cur_var,
+                    &mut cur_kind,
+                    &assign_prefix,
+                    assign_suffix,
+                    step_hint,
+                    is_last,
+                    vars,
+                    fn_sigs,
+                    uid,
+                    &mut out,
+                    &mut final_ty,
+                );
             }
         }
         cur_var = next_var;

@@ -12,6 +12,7 @@ mod walk;
 
 use super::pretok::{PreTok, PreTokKind, lex_pre_tokens};
 
+pub(crate) use lower::emit_vec_drain_call;
 pub(crate) use lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, is_simple_lvalue_toks};
 pub(crate) use parse::{parse_iter_closure, parse_opt_turbofish};
 pub(crate) use walk::desugar_iterator_chains;
@@ -30,11 +31,15 @@ pub(crate) enum IterBaseKind {
     RSplit,
     SplitN,
     RSplitN,
+    SliceSplit,
+    Drain,
     Windows,
     Chunks,
     ChunksMut,
     ChunksExact,
     ChunksExactMut,
+    RChunks,
+    RChunksExact,
     BTreeMapIter,
     BTreeMapKeys,
     BTreeMapValues,
@@ -65,7 +70,14 @@ impl IterBaseKind {
         self.is_btree_kind()
             || matches!(
                 self,
-                IterBaseKind::CharIndices | IterBaseKind::RSplit | IterBaseKind::SplitN | IterBaseKind::RSplitN
+                IterBaseKind::CharIndices
+                    | IterBaseKind::RSplit
+                    | IterBaseKind::SplitN
+                    | IterBaseKind::RSplitN
+                    | IterBaseKind::SliceSplit
+                    | IterBaseKind::Drain
+                    | IterBaseKind::RChunks
+                    | IterBaseKind::RChunksExact
             )
     }
     pub(super) fn supports_native_rev(self) -> bool {
@@ -74,6 +86,7 @@ impl IterBaseKind {
             IterBaseKind::Range
                 | IterBaseKind::Iter
                 | IterBaseKind::IterMut
+                | IterBaseKind::Drain
                 | IterBaseKind::Bytes
                 | IterBaseKind::Chars
                 | IterBaseKind::CharIndices
@@ -93,6 +106,7 @@ impl IterBaseKind {
             | IterBaseKind::RSplit
             | IterBaseKind::SplitN
             | IterBaseKind::RSplitN => "&str",
+            IterBaseKind::RChunks | IterBaseKind::RChunksExact | IterBaseKind::SliceSplit => "&[i64]",
             _ => "i64",
         }
     }
@@ -135,6 +149,8 @@ pub(crate) enum IterConsumer {
     RFind(IterClosure),
     FindMap(IterClosure),
     Fold(Vec<PreTok>, IterClosure),
+    TryFold(Vec<PreTok>, IterClosure),
+    TryForEach(IterClosure),
     Reduce(IterClosure),
     ForEach(IterClosure),
     Collect(Option<Vec<PreTok>>),

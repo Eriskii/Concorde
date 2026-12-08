@@ -127,4 +127,31 @@ impl VecI64 {
             i += 1;
         }
     }
+    pub fn __eris_drain_range(&mut self, start: usize, end: usize) -> Self {
+        let s = start as i64;
+        let e = end as i64;
+        if s < 0 || e < s || e > self.len {
+            __eris_trap(1);
+        }
+        let cnt = e - s;
+        let mut out = Self::with_capacity(cnt);
+        let mut i: i64 = 0;
+        while i < cnt {
+            let v = __eris_load64(self.ptr, (s + i) * 8);
+            __eris_store64(out.ptr, i * 8, v);
+            i += 1;
+        }
+        out.len = cnt;
+        let mut k: i64 = e;
+        while k < self.len {
+            let v = __eris_load64(self.ptr, k * 8);
+            __eris_store64(self.ptr, (k - cnt) * 8, v);
+            k += 1;
+        }
+        self.len -= cnt;
+        out
+    }
+    pub fn __eris_drain_from(&mut self, start: usize) -> Self {
+        self.__eris_drain_range(start, self.len as usize)
+    }
 }

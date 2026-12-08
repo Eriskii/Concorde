@@ -16,6 +16,8 @@ mod syntax_desugar;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ext;
 
 use std::path::Path;
 

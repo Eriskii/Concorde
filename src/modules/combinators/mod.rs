@@ -6,6 +6,7 @@ mod generic_infer;
 mod lower;
 mod sugar;
 mod types;
+mod vec_ext;
 
 use std::collections::HashMap;
 
@@ -49,7 +50,7 @@ pub(super) fn desugar_comb_expr(
             }
             hoisted.push(PreTok::ident(&tmp));
             if let Some(ref ot) = sg.out_ty
-                && (sg.needs_mut_bind || ot.first().is_some_and(|t| t.is_ident("Option")))
+                && (sg.needs_mut_bind || ot.first().is_some_and(|t| t.is_ident("Option") || t.is_ident("Result")))
             {
                 hoisted.push(PreTok::punct(":"));
                 hoisted.extend(ot.iter().cloned());

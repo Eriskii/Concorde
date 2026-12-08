@@ -33,6 +33,12 @@ pub(super) fn is_sugar_method_name(name: &str) -> bool {
             | "replace"
             | "get_or_insert"
             | "get_or_insert_with"
+            | "drain"
+            | "resize_with"
+            | "dedup_by"
+            | "dedup_by_key"
+            | "binary_search_by"
+            | "binary_search_by_key"
     )
 }
 
@@ -54,6 +60,7 @@ fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
     let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
     match mname {
         "take" => argc == 0,
+        "resize_with" | "binary_search_by_key" => argc == 2,
         _ => argc == 1,
     }
 }
@@ -74,7 +81,7 @@ fn subst_free_ident(toks: &[PreTok], from: &str, to: &str) -> Vec<PreTok> {
     out
 }
 
-fn default_expr_for_ty(ty: &[PreTok]) -> Vec<PreTok> {
+pub(super) fn default_expr_for_ty(ty: &[PreTok]) -> Vec<PreTok> {
     let (_, _, inner) = strip_ref_ty(ty);
     if inner.len() == 1 {
         let s = match inner[0].text.as_str() {
@@ -538,6 +545,9 @@ pub(super) fn try_lower_sugar_chain(
         return try_lower_entry_chain(tokens, recv, cur, vars, fn_sigs, uid);
     }
     if let Some(res) = super::cmp_opt::try_lower_cmp_opt_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
+        return Some(res);
+    }
+    if let Some(res) = super::vec_ext::try_lower_vec_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
         return Some(res);
     }
 

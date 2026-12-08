@@ -1,8 +1,86 @@
 //! Driver loop synthesis (`SingleFor`, `ChainFor`, `ZipRangeFor`, `ZipCharWhile`, `BTree*`, `CharIndices`, `RSplit`, `SplitN`, `RSplitN`).
 
-use super::lower_helpers::prepare_zip_side;
+use super::lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, prepare_zip_side};
+use super::parse::parse_iter_closure;
 use super::{IterBaseKind, IterDriver, IterVal, SimpleIterSrc};
-use crate::modules::pretok::{PreTok, PreTokKind, lex_pre_tokens, split_iter_call_args};
+use crate::modules::pretok::{Delim, PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
+
+/// Emit `<recv>.__eris_drain_range(lo, hi)` or `<recv>.__eris_drain_from(lo)` for any of Rust's 6 range forms
+/// (`..`, `a..`, `..b`, `..=b`, `a..b`, `a..=b`). Returns `false` if `range_arg` is not a range expression.
+pub(crate) fn emit_vec_drain_call(recv: &[PreTok], range_arg: &[PreTok], out: &mut Vec<PreTok>) -> bool {
+    let mut s = range_arg;
+    while s.len() >= 2 && s[0].kind == PreTokKind::LParen && skip_balanced_group(s, 0) == s.len() {
+        s = &s[1..s.len() - 1];
+    }
+    let mut d = 0usize;
+    let mut split_at: Option<(usize, bool)> = None;
+    for (idx, t) in s.iter().enumerate() {
+        if Delim::from_open(t.kind).is_some() {
+            d += 1;
+        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 && (t.is_punct("..") || t.is_punct("..=")) {
+            split_at = Some((idx, t.is_punct("..=")));
+            break;
+        }
+    }
+    let Some((pos, incl)) = split_at else {
+        return false;
+    };
+    let lhs = &s[..pos];
+    let rhs = &s[pos + 1..];
+    out.extend_from_slice(recv);
+    if rhs.is_empty() {
+        if incl {
+            return false;
+        }
+        out.extend(lex_pre_tokens(".__eris_drain_from(").unwrap());
+        if lhs.is_empty() {
+            out.extend(lex_pre_tokens("0usize").unwrap());
+        } else {
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend_from_slice(lhs);
+            out.extend(lex_pre_tokens(") as usize").unwrap());
+        }
+        out.push(PreTok::synth(PreTokKind::RParen, ")"));
+    } else {
+        out.extend(lex_pre_tokens(".__eris_drain_range(").unwrap());
+        if lhs.is_empty() {
+            out.extend(lex_pre_tokens("0usize, ").unwrap());
+        } else {
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend_from_slice(lhs);
+            out.extend(lex_pre_tokens(") as usize, ").unwrap());
+        }
+        if incl {
+            out.extend(lex_pre_tokens("((").unwrap());
+            out.extend_from_slice(rhs);
+            out.extend(lex_pre_tokens(") as usize) + 1usize)").unwrap());
+        } else {
+            out.push(PreTok::synth(PreTokKind::LParen, "("));
+            out.extend_from_slice(rhs);
+            out.extend(lex_pre_tokens(") as usize)").unwrap());
+        }
+    }
+    true
+}
+
+fn emit_bind_as_slice(recv: &[PreTok], var: &str, id: usize, pre: &mut Vec<PreTok>) {
+    if recv.first().is_some_and(|t| t.kind == PreTokKind::LBracket) {
+        let tmp = format!("__it_slraw_{}", id);
+        pre.extend(lex_pre_tokens(&format!("let {} = ", tmp)).unwrap());
+        pre.extend_from_slice(recv);
+        pre.extend(lex_pre_tokens(&format!("; let {} = {}.as_slice();", var, tmp)).unwrap());
+    } else if recv.first().is_some_and(|t| t.is_punct("&")) {
+        pre.extend(lex_pre_tokens(&format!("let {} = (", var)).unwrap());
+        pre.extend_from_slice(recv);
+        pre.extend(lex_pre_tokens(").as_slice();").unwrap());
+    } else {
+        pre.extend(lex_pre_tokens(&format!("let {} = ", var)).unwrap());
+        pre.extend_from_slice(recv);
+        pre.extend(lex_pre_tokens(".as_slice();").unwrap());
+    }
+}
 
 /// Normalize a single `char` literal pattern (`','`) to a `&str` literal (`","`) for `split_once`/`rsplit_once`.
 fn pat_as_str_toks(pat: &[PreTok]) -> Vec<PreTok> {
@@ -226,6 +304,111 @@ pub(crate) fn prepare_driver(
                     lex_pre_tokens(&format!(
                         ") {{ Some({}) => {{ let ({}, {}) = {}; {} = {}; {} -= 1; {} }}, None => {{ {} = true; {} }} }} }};",
                         p_var, hd_var, tl_var, p_var, rem_var, next_rem, left_var, yield_v, done_var, rem_var
+                    ))
+                    .unwrap(),
+                );
+                PreparedDriver {
+                    init_val: IterVal::Var(init_var, false),
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::ZipCharWhile {
+                        cond: lex_pre_tokens(&format!("!{}", done_var)).unwrap(),
+                        body_head,
+                        outer_lbl,
+                    },
+                }
+            } else if src.kind == IterBaseKind::Drain {
+                let id = *uid;
+                *uid += 1;
+                let dr_var = format!("__it_dr_{}", id);
+                let idx_var = format!("__it_dri_{}", id);
+                pre.extend(lex_pre_tokens(&format!("let {} = ", dr_var)).unwrap());
+                let range_toks = src.extra_arg.as_deref().unwrap_or(&[]);
+                if !emit_vec_drain_call(&src.recv_toks, range_toks, pre) {
+                    pre.extend(src.recv_toks.iter().cloned());
+                    pre.extend(lex_pre_tokens(".__eris_drain_from(0usize)").unwrap());
+                }
+                pre.push(PreTok::punct(";"));
+                let mut src_toks = lex_pre_tokens(&format!("(0usize..{}.len())", dr_var)).unwrap();
+                if src.is_rev {
+                    src_toks.extend(lex_pre_tokens(".rev()").unwrap());
+                }
+                let body_head =
+                    lex_pre_tokens(&format!("let {} = {}.get({} as i64);", init_var, dr_var, idx_var)).unwrap();
+                PreparedDriver {
+                    init_val: IterVal::Var(init_var, false),
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::SingleFor {
+                        init_var: idx_var,
+                        source_toks: src_toks,
+                        body_head,
+                        outer_lbl,
+                    },
+                }
+            } else if matches!(src.kind, IterBaseKind::RChunks | IterBaseKind::RChunksExact) {
+                let is_exact = src.kind == IterBaseKind::RChunksExact;
+                let id = *uid;
+                *uid += 1;
+                let s_var = format!("__it_rcs_{}", id);
+                let k_var = format!("__it_rck_{}", id);
+                let end_var = format!("__it_rce_{}", id);
+                let st_var = format!("__it_rcb_{}", id);
+                emit_bind_as_slice(&src.recv_toks, &s_var, id, pre);
+                pre.extend(lex_pre_tokens(&format!("let {}: usize = (", k_var)).unwrap());
+                pre.extend_from_slice(src.extra_arg.as_deref().unwrap_or(&[]));
+                pre.extend(
+                    lex_pre_tokens(&format!(
+                        ") as usize; if {} == 0usize {{ __eris_trap(1); }} let mut {}: usize = {}.len();",
+                        k_var, end_var, s_var
+                    ))
+                    .unwrap(),
+                );
+                let cond_str =
+                    if is_exact { format!("{} >= {}", end_var, k_var) } else { format!("{} > 0usize", end_var) };
+                let body_head = lex_pre_tokens(&format!(
+                    "let {}: usize = if {} >= {} {{ {} - {} }} else {{ 0usize }}; let {} = &{}[{}..{}]; {} = {};",
+                    st_var, end_var, k_var, end_var, k_var, init_var, s_var, st_var, end_var, end_var, st_var
+                ))
+                .unwrap();
+                PreparedDriver {
+                    init_val: IterVal::Var(init_var, false),
+                    break_lbl: outer_lbl.clone(),
+                    loop_kind: PreparedLoopKind::ZipCharWhile {
+                        cond: lex_pre_tokens(&cond_str).unwrap(),
+                        body_head,
+                        outer_lbl,
+                    },
+                }
+            } else if src.kind == IterBaseKind::SliceSplit {
+                let id = *uid;
+                *uid += 1;
+                let s_var = format!("__it_sss_{}", id);
+                let len_var = format!("__it_ssl_{}", id);
+                let pos_var = format!("__it_ssp_{}", id);
+                let done_var = format!("__it_ssd_{}", id);
+                let st_var = format!("__it_ssb_{}", id);
+                let fnd_var = format!("__it_ssf_{}", id);
+                let el_var = format!("__it_sse_{}", id);
+                let pv_var = format!("__it_ssv_{}", id);
+                emit_bind_as_slice(&src.recv_toks, &s_var, id, pre);
+                pre.extend(
+                    lex_pre_tokens(&format!(
+                        "let {}: usize = {}.len(); let mut {}: usize = 0usize; let mut {}: bool = false;",
+                        len_var, s_var, pos_var, done_var
+                    ))
+                    .unwrap(),
+                );
+                let cl = parse_iter_closure(src.extra_arg.as_deref().unwrap_or(&[])).unwrap();
+                let mut body_head = lex_pre_tokens(&format!(
+                    "let {}: usize = {}; let mut {}: bool = false; while {} < {} {{ let {} = &{}[{}]; let {}: bool = {{",
+                    st_var, pos_var, fnd_var, pos_var, len_var, el_var, s_var, pos_var, pv_var
+                ))
+                .unwrap();
+                emit_iter_pat_bind(&cl.params[0], &el_var, None, false, &mut body_head);
+                emit_closure_eval_block(&cl.body, &mut body_head);
+                body_head.extend(
+                    lex_pre_tokens(&format!(
+                        "}}; if {} {{ {} = true; break; }} {} += 1usize; }} let {} = &{}[{}..{}]; if {} {{ {} += 1usize; }} else {{ {} = true; }}",
+                        pv_var, fnd_var, pos_var, init_var, s_var, st_var, pos_var, fnd_var, pos_var, done_var
                     ))
                     .unwrap(),
                 );

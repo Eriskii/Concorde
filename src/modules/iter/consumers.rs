@@ -37,6 +37,127 @@ fn infer_find_map_payload_ty(body: &[PreTok]) -> Option<Vec<PreTok>> {
     None
 }
 
+fn extract_result_inner_tys(hint: Option<&[PreTok]>) -> Option<(Vec<PreTok>, Vec<PreTok>)> {
+    let h = hint?;
+    if h.len() >= 6 && h[0].is_ident("Result") && h[1].is_punct("<") && h[h.len() - 1].is_punct(">") {
+        let parts = split_top_level_commas(&h[2..h.len() - 1]);
+        if parts.len() == 2 {
+            return Some((parts[0].clone(), parts[1].clone()));
+        }
+    }
+    None
+}
+
+fn body_uses_result_ctors(body: &[PreTok]) -> bool {
+    for (i, tok) in body.iter().enumerate() {
+        if tok.is_ident("Result") {
+            return true;
+        }
+        if (tok.is_ident("Ok") || tok.is_ident("Err")) && i + 1 < body.len() && body[i + 1].kind == PreTokKind::LParen {
+            return true;
+        }
+    }
+    false
+}
+
+fn infer_try_init_ty(init: &[PreTok]) -> Vec<PreTok> {
+    if let Some(elems) = split_paren_tuple(init) {
+        let mut out = vec![PreTok::synth(PreTokKind::LParen, "(")];
+        for (idx, el) in elems.iter().enumerate() {
+            if idx > 0 {
+                out.push(PreTok::punct(","));
+            }
+            out.extend(infer_try_init_ty(el));
+        }
+        out.push(PreTok::synth(PreTokKind::RParen, ")"));
+        return out;
+    }
+    if init.len() == 1 {
+        let t = &init[0];
+        if t.kind == PreTokKind::String {
+            return lex_pre_tokens("&str").unwrap();
+        }
+        if t.kind == PreTokKind::Char {
+            return vec![PreTok::ident("char")];
+        }
+        if t.is_ident("true") || t.is_ident("false") {
+            return vec![PreTok::ident("bool")];
+        }
+        if t.kind == PreTokKind::Int {
+            for sfx in ["usize", "isize", "u64", "i64", "u32", "i32", "u8"] {
+                if t.text.ends_with(sfx) {
+                    return vec![PreTok::ident(sfx)];
+                }
+            }
+        }
+        if t.text.contains('.') {
+            return vec![PreTok::ident("f64")];
+        }
+    }
+    if init.first().is_some_and(|t| t.is_ident("String")) {
+        return vec![PreTok::ident("String")];
+    }
+    if init.first().is_some_and(|t| t.is_ident("Vec")) {
+        return lex_pre_tokens("Vec<i64>").unwrap();
+    }
+    vec![PreTok::ident("i64")]
+}
+
+fn infer_try_err_ty(body: &[PreTok]) -> Vec<PreTok> {
+    for (i, tok) in body.iter().enumerate() {
+        if tok.is_ident("Err") && i + 2 < body.len() && body[i + 1].kind == PreTokKind::LParen {
+            let arg = &body[i + 2];
+            if arg.kind == PreTokKind::String {
+                return lex_pre_tokens("&str").unwrap();
+            }
+            if arg.is_ident("String") {
+                return vec![PreTok::ident("String")];
+            }
+            if arg.kind == PreTokKind::Int {
+                for sfx in ["usize", "isize", "u64", "i64", "u32", "i32", "u8"] {
+                    if arg.text.ends_with(sfx) {
+                        return vec![PreTok::ident(sfx)];
+                    }
+                }
+            }
+        }
+    }
+    vec![PreTok::ident("i64")]
+}
+
+/// Qualify bare `Some`/`None` or `Ok`/`Err` constructors inside `try_fold`/`try_for_each` closure bodies
+/// so prelude rewriting never defaults them to `Option::<i64>` / `Result::<i64, i64>`.
+fn qualify_bare_try_ctors(body: &[PreTok], a_ty: &[PreTok], e_ty: Option<&[PreTok]>) -> Vec<PreTok> {
+    let mut out = Vec::with_capacity(body.len() + 8);
+    let n = body.len();
+    for (i, tok) in body.iter().enumerate() {
+        let prev_sep = i > 0 && (body[i - 1].is_punct("::") || body[i - 1].is_punct("."));
+        let next_lp = i + 1 < n && body[i + 1].kind == PreTokKind::LParen;
+        let next_cc = i + 1 < n && body[i + 1].is_punct("::");
+        if !prev_sep && !next_cc {
+            if let Some(et) = e_ty {
+                if (tok.is_ident("Ok") || tok.is_ident("Err")) && next_lp {
+                    out.extend(lex_pre_tokens("Result::<").unwrap());
+                    out.extend(a_ty.iter().cloned());
+                    out.push(PreTok::punct(","));
+                    out.extend(et.iter().cloned());
+                    out.extend(lex_pre_tokens(">::").unwrap());
+                    out.push(tok.clone());
+                    continue;
+                }
+            } else if (tok.is_ident("Some") && next_lp) || (tok.is_ident("None") && !next_lp) {
+                out.extend(lex_pre_tokens("Option::<").unwrap());
+                out.extend(a_ty.iter().cloned());
+                out.extend(lex_pre_tokens(">::").unwrap());
+                out.push(tok.clone());
+                continue;
+            }
+        }
+        out.push(tok.clone());
+    }
+    out
+}
+
 /// Lower a parsed consumer iterator chain into a self-contained `{ ... }` block expression.
 pub(crate) fn lower_iter_consumer_chain(
     chain: &ParsedIterChain,
@@ -284,6 +405,109 @@ pub(crate) fn lower_iter_consumer_chain(
                 emit_closure_eval_block(&cl.body, &mut loop_body);
                 loop_body.extend(lex_pre_tokens("};").unwrap());
                 post.push(PreTok::ident(&acc));
+            }
+        }
+        IterConsumer::TryFold(init_expr, cl) => {
+            let id = *uid;
+            *uid += 1;
+            let res = format!("__it_tfr_{}", id);
+            let av = format!("__it_tfa_{}", id);
+            let ev = format!("__it_tfe_{}", id);
+            if let Some((a_ty, e_ty)) = extract_result_inner_tys(hint_ty).or_else(|| {
+                (extract_option_inner_ty(hint_ty).is_none() && body_uses_result_ctors(&cl.body))
+                    .then(|| (infer_try_init_ty(init_expr), infer_try_err_ty(&cl.body)))
+            }) {
+                pre.extend(lex_pre_tokens(&format!("let mut {}: Result<", res)).unwrap());
+                pre.extend(a_ty.iter().cloned());
+                pre.push(PreTok::punct(","));
+                pre.extend(e_ty.iter().cloned());
+                pre.extend(lex_pre_tokens("> = Result::<").unwrap());
+                pre.extend(a_ty.iter().cloned());
+                pre.push(PreTok::punct(","));
+                pre.extend(e_ty.iter().cloned());
+                pre.extend(lex_pre_tokens(">::Ok((").unwrap());
+                pre.extend(init_expr.iter().cloned());
+                pre.extend(lex_pre_tokens("));").unwrap());
+                loop_body.extend(lex_pre_tokens(&format!("{} = match {} {{ Result::<", res, res)).unwrap());
+                loop_body.extend(a_ty.iter().cloned());
+                loop_body.push(PreTok::punct(","));
+                loop_body.extend(e_ty.iter().cloned());
+                loop_body.extend(lex_pre_tokens(&format!(">::Ok({}) => {{", av)).unwrap());
+                let q_body = qualify_bare_try_ctors(&cl.body, &a_ty, Some(&e_ty));
+                emit_iter_val_bind(&cl.params[0], &IterVal::Var(av, false), false, &mut loop_body);
+                emit_iter_val_bind(&cl.params[1], &cur_val, false, &mut loop_body);
+                emit_closure_eval_block(&q_body, &mut loop_body);
+                loop_body.extend(lex_pre_tokens("} Result::<").unwrap());
+                loop_body.extend(a_ty.iter().cloned());
+                loop_body.push(PreTok::punct(","));
+                loop_body.extend(e_ty.iter().cloned());
+                loop_body.extend(lex_pre_tokens(&format!(">::Err({}) => Result::<", ev)).unwrap());
+                loop_body.extend(a_ty);
+                loop_body.push(PreTok::punct(","));
+                loop_body.extend(e_ty);
+                loop_body
+                    .extend(lex_pre_tokens(&format!(">::Err({}) }}; if {}.is_err() {{ {} }}", ev, res, brk)).unwrap());
+                post.push(PreTok::ident(&res));
+            } else {
+                let a_ty = extract_option_inner_ty(hint_ty).unwrap_or_else(|| infer_try_init_ty(init_expr));
+                pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+                pre.extend(a_ty.iter().cloned());
+                pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+                pre.extend(a_ty.iter().cloned());
+                pre.extend(lex_pre_tokens(">::Some((").unwrap());
+                pre.extend(init_expr.iter().cloned());
+                pre.extend(lex_pre_tokens("));").unwrap());
+                loop_body.extend(lex_pre_tokens(&format!("{} = match {} {{ Option::<", res, res)).unwrap());
+                loop_body.extend(a_ty.iter().cloned());
+                loop_body.extend(lex_pre_tokens(&format!(">::Some({}) => {{", av)).unwrap());
+                let q_body = qualify_bare_try_ctors(&cl.body, &a_ty, None);
+                emit_iter_val_bind(&cl.params[0], &IterVal::Var(av, false), false, &mut loop_body);
+                emit_iter_val_bind(&cl.params[1], &cur_val, false, &mut loop_body);
+                emit_closure_eval_block(&q_body, &mut loop_body);
+                loop_body.extend(lex_pre_tokens("} Option::<").unwrap());
+                loop_body.extend(a_ty.iter().cloned());
+                loop_body.extend(lex_pre_tokens(">::None => Option::<").unwrap());
+                loop_body.extend(a_ty);
+                loop_body.extend(lex_pre_tokens(&format!(">::None }}; if {}.is_none() {{ {} }}", res, brk)).unwrap());
+                post.push(PreTok::ident(&res));
+            }
+        }
+        IterConsumer::TryForEach(cl) => {
+            let id = *uid;
+            *uid += 1;
+            let res = format!("__it_tfe_{}", id);
+            if let Some((a_ty, e_ty)) = extract_result_inner_tys(hint_ty).or_else(|| {
+                (extract_option_inner_ty(hint_ty).is_none() && body_uses_result_ctors(&cl.body))
+                    .then(|| (lex_pre_tokens("()").unwrap(), infer_try_err_ty(&cl.body)))
+            }) {
+                let q_body = qualify_bare_try_ctors(&cl.body, &a_ty, Some(&e_ty));
+                pre.extend(lex_pre_tokens(&format!("let mut {}: Result<", res)).unwrap());
+                pre.extend(a_ty.iter().cloned());
+                pre.push(PreTok::punct(","));
+                pre.extend(e_ty.iter().cloned());
+                pre.extend(lex_pre_tokens("> = Result::<").unwrap());
+                pre.extend(a_ty);
+                pre.push(PreTok::punct(","));
+                pre.extend(e_ty);
+                pre.extend(lex_pre_tokens(">::Ok(());").unwrap());
+                loop_body.extend(lex_pre_tokens(&format!("{} = {{", res)).unwrap());
+                emit_iter_val_bind(&cl.params[0], &cur_val, false, &mut loop_body);
+                emit_closure_eval_block(&q_body, &mut loop_body);
+                loop_body.extend(lex_pre_tokens(&format!("}}; if {}.is_err() {{ {} }}", res, brk)).unwrap());
+                post.push(PreTok::ident(&res));
+            } else {
+                let a_ty = extract_option_inner_ty(hint_ty).unwrap_or_else(|| lex_pre_tokens("()").unwrap());
+                let q_body = qualify_bare_try_ctors(&cl.body, &a_ty, None);
+                pre.extend(lex_pre_tokens(&format!("let mut {}: Option<", res)).unwrap());
+                pre.extend(a_ty.iter().cloned());
+                pre.extend(lex_pre_tokens("> = Option::<").unwrap());
+                pre.extend(a_ty);
+                pre.extend(lex_pre_tokens(">::Some(());").unwrap());
+                loop_body.extend(lex_pre_tokens(&format!("{} = {{", res)).unwrap());
+                emit_iter_val_bind(&cl.params[0], &cur_val, false, &mut loop_body);
+                emit_closure_eval_block(&q_body, &mut loop_body);
+                loop_body.extend(lex_pre_tokens(&format!("}}; if {}.is_none() {{ {} }}", res, brk)).unwrap());
+                post.push(PreTok::ident(&res));
             }
         }
         IterConsumer::Reduce(cl) => {

@@ -19,7 +19,43 @@ pub(super) struct ParsedSugar {
 }
 
 pub(super) fn is_sugar_method_name(name: &str) -> bool {
-    matches!(name, "entry" | "trim_matches" | "trim_start_matches" | "trim_end_matches")
+    matches!(
+        name,
+        "entry"
+            | "trim_matches"
+            | "trim_start_matches"
+            | "trim_end_matches"
+            | "cmp"
+            | "then_with"
+            | "sort_by"
+            | "sort_by_key"
+            | "take"
+            | "replace"
+            | "get_or_insert"
+            | "get_or_insert_with"
+    )
+}
+
+fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
+    let n = tokens.len();
+    if dot_pos + 2 >= n
+        || !tokens[dot_pos].is_punct(".")
+        || tokens[dot_pos + 1].kind != PreTokKind::Ident
+        || tokens[dot_pos + 2].kind != PreTokKind::LParen
+    {
+        return false;
+    }
+    let mname = tokens[dot_pos + 1].text.as_str();
+    if !is_sugar_method_name(mname) {
+        return false;
+    }
+    let after = skip_balanced_group(tokens, dot_pos + 2);
+    let inner = &tokens[dot_pos + 3..after - 1];
+    let argc = if inner.is_empty() { 0 } else { split_iter_call_args(inner).len() };
+    match mname {
+        "take" => argc == 0,
+        _ => argc == 1,
+    }
 }
 
 /// Replace free occurrences of identifier `from` with `to` (skipping `.field`, `::path`, and `field:` labels).
@@ -94,7 +130,7 @@ fn default_expr_for_ty(ty: &[PreTok]) -> Vec<PreTok> {
     lex_pre_tokens("0").unwrap()
 }
 
-fn emit_wrapped_expr(expr: &[PreTok], out: &mut Vec<PreTok>) {
+pub(super) fn emit_wrapped_expr(expr: &[PreTok], out: &mut Vec<PreTok>) {
     if expr.len() >= 2 && expr[0].kind == PreTokKind::LBrace && skip_balanced_group(expr, 0) == expr.len() {
         out.extend_from_slice(expr);
     } else {
@@ -113,7 +149,7 @@ fn emit_stmt_body(body: &[PreTok], out: &mut Vec<PreTok>) {
     }
 }
 
-fn lower_sub_expr(
+pub(super) fn lower_sub_expr(
     toks: &[PreTok],
     vars: &HashMap<String, Vec<PreTok>>,
     fn_sigs: &HashMap<String, FnSigInfo>,
@@ -141,7 +177,7 @@ fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)
     let mut p = start;
     match tokens[p].kind {
         PreTokKind::LParen => p = skip_balanced_group(tokens, p),
-        PreTokKind::String | PreTokKind::Char => p += 1,
+        PreTokKind::String | PreTokKind::Char | PreTokKind::Int => p += 1,
         PreTokKind::Ident => {
             if matches!(
                 tokens[p].text.as_str(),
@@ -196,8 +232,7 @@ fn scan_sugar_receiver(tokens: &[PreTok], start: usize) -> Option<(usize, usize)
             continue;
         }
         if p + 2 < n && tokens[p].is_punct(".") && tokens[p + 1].kind == PreTokKind::Ident {
-            let mname = tokens[p + 1].text.as_str();
-            if is_sugar_method_name(mname) && tokens[p + 2].kind == PreTokKind::LParen {
+            if is_sugar_call_at(tokens, p) {
                 return Some((start, p));
             }
             let (_, after_tf) = parse_opt_turbofish(tokens, p + 2);
@@ -501,6 +536,9 @@ pub(super) fn try_lower_sugar_chain(
     let recv = &tokens[r_start..cur];
     if tokens[cur + 1].is_ident("entry") {
         return try_lower_entry_chain(tokens, recv, cur, vars, fn_sigs, uid);
+    }
+    if let Some(res) = super::cmp_opt::try_lower_cmp_opt_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
+        return Some(res);
     }
 
     let n = tokens.len();

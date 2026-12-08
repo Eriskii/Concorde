@@ -909,3 +909,25 @@ fn test_m30_entry_iter_str_desugar() {
     assert!(out.contains("__tm_lo_"), "expected trim_matches lowering:\n{}", out);
     assert_lexes_cleanly(&out);
 }
+
+#[test]
+fn test_m32_ordering_sort_by_option_mut_and_iter_desugar() {
+    let src = r#"
+        use std::cmp::Ordering;
+        fn demo(s: &str, xs: &mut [i64]) -> i64 {
+            let mut o: Option<i64> = Some(3);
+            let a = o.take().unwrap_or(0);
+            *o.get_or_insert(4) += 1;
+            xs.sort_by(|x, y| y.cmp(x).then_with(|| Ordering::Equal));
+            let p = xs.iter().rposition(|&x| x == 1).unwrap_or(0) as i64;
+            let k = s.splitn(2, ',').count() as i64;
+            a + o.unwrap_or(0) + p + k
+        }
+    "#;
+    let out = preprocess_source(src).expect("preprocess M32");
+    assert!(out.contains("enum Ordering"), "expected lazy Ordering prelude:\n{}", out);
+    assert!(out.contains("__sb_w_"), "expected stable sort_by lowering:\n{}", out);
+    assert!(out.contains("__eris_enum_as_ref(&mut"), "expected get_or_insert lowering:\n{}", out);
+    assert!(out.contains("split_once"), "expected splitn lowering:\n{}", out);
+    assert_lexes_cleanly(&out);
+}

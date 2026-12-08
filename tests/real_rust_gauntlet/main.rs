@@ -598,3 +598,28 @@ fn immutable_rotate_and_chunks_exact_mut_errors() {
         assert!(res.is_err(), "expected immutability error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_32_sort_by_ordering_option_mut() {
+    verify_example_against_rustc("examples/sort_by_ordering_option_mut.rs", "sort_by_ordering_option_mut");
+}
+
+#[test]
+fn immutable_m32_sort_and_option_mut_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        ("sort_by_immut", "fn main() { let v: Vec<i64> = vec![3, 1, 2]; v.sort_by(|a, b| a.cmp(b)); }"),
+        ("sort_by_key_immut", "fn main() { let v: Vec<i64> = vec![3, 1, 2]; v.sort_by_key(|&x| -x); }"),
+        ("opt_take_immut", "fn main() { let o: Option<i64> = Some(1); let _ = o.take(); }"),
+        ("opt_replace_immut", "fn main() { let o: Option<i64> = Some(1); let _ = o.replace(2); }"),
+        ("opt_get_or_ins_immut", "fn main() { let o: Option<i64> = None; let _ = o.get_or_insert(5); }"),
+        ("opt_as_mut_immut", "fn main() { let o: Option<i64> = Some(1); let _ = o.as_mut(); }"),
+    ] {
+        let bad = dir.join(format!("bad_m32_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
+    }
+}

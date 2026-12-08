@@ -21,6 +21,8 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "split_whitespace" => Some((IterBaseKind::SplitWhitespace, 0)),
         "split" => Some((IterBaseKind::Split, 1)),
         "rsplit" => Some((IterBaseKind::RSplit, 1)),
+        "splitn" => Some((IterBaseKind::SplitN, 2)),
+        "rsplitn" => Some((IterBaseKind::RSplitN, 2)),
         "windows" => Some((IterBaseKind::Windows, 1)),
         "chunks" => Some((IterBaseKind::Chunks, 1)),
         "chunks_mut" => Some((IterBaseKind::ChunksMut, 1)),
@@ -619,12 +621,39 @@ pub(crate) fn try_parse_iter_chain(
                 cur = after_call;
                 break;
             }
+            "rposition" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::RPosition(cl));
+                cur = after_call;
+                break;
+            }
             "find" if want_consumer && tf.is_none() && parts.len() == 1 => {
                 let cl = parse_iter_closure(&parts[0])?;
                 if cl.params.len() != 1 {
                     return None;
                 }
                 consumer = Some(IterConsumer::Find(cl));
+                cur = after_call;
+                break;
+            }
+            "rfind" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::RFind(cl));
+                cur = after_call;
+                break;
+            }
+            "find_map" if want_consumer && tf.is_none() && parts.len() == 1 => {
+                let cl = parse_iter_closure(&parts[0])?;
+                if cl.params.len() != 1 {
+                    return None;
+                }
+                consumer = Some(IterConsumer::FindMap(cl));
                 cur = after_call;
                 break;
             }

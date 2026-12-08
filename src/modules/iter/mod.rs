@@ -4,6 +4,7 @@
 //! `.skip()`, `.rev()`, `.copied()`, `.collect()`, `.fold()`, `.sum()`, `.find()`, `.any()`, `.all()`,
 //! plus in-place `Vec::retain`.
 
+mod consumers;
 mod lower;
 mod lower_helpers;
 mod parse;
@@ -27,6 +28,8 @@ pub(crate) enum IterBaseKind {
     SplitWhitespace,
     Split,
     RSplit,
+    SplitN,
+    RSplitN,
     Windows,
     Chunks,
     ChunksMut,
@@ -59,7 +62,11 @@ impl IterBaseKind {
         )
     }
     pub(super) fn is_desugared_src(self) -> bool {
-        self.is_btree_kind() || matches!(self, IterBaseKind::CharIndices | IterBaseKind::RSplit)
+        self.is_btree_kind()
+            || matches!(
+                self,
+                IterBaseKind::CharIndices | IterBaseKind::RSplit | IterBaseKind::SplitN | IterBaseKind::RSplitN
+            )
     }
     pub(super) fn supports_native_rev(self) -> bool {
         matches!(
@@ -80,7 +87,12 @@ impl IterBaseKind {
         match self {
             IterBaseKind::Bytes => "u8",
             IterBaseKind::Chars | IterBaseKind::CharIndices => "char",
-            IterBaseKind::Lines | IterBaseKind::SplitWhitespace | IterBaseKind::Split | IterBaseKind::RSplit => "&str",
+            IterBaseKind::Lines
+            | IterBaseKind::SplitWhitespace
+            | IterBaseKind::Split
+            | IterBaseKind::RSplit
+            | IterBaseKind::SplitN
+            | IterBaseKind::RSplitN => "&str",
             _ => "i64",
         }
     }
@@ -118,7 +130,10 @@ pub(crate) enum IterConsumer {
     Any(IterClosure),
     All(IterClosure),
     Position(IterClosure),
+    RPosition(IterClosure),
     Find(IterClosure),
+    RFind(IterClosure),
+    FindMap(IterClosure),
     Fold(Vec<PreTok>, IterClosure),
     Reduce(IterClosure),
     ForEach(IterClosure),

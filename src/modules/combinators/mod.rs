@@ -1,5 +1,6 @@
 //! Section 6C: Option/Result combinator desugaring and turbofish-free generic free-function inference.
 
+mod cmp_opt;
 mod expr_ty;
 mod generic_infer;
 mod lower;
@@ -47,6 +48,12 @@ pub(super) fn desugar_comb_expr(
                 hoisted.push(PreTok::ident("mut"));
             }
             hoisted.push(PreTok::ident(&tmp));
+            if let Some(ref ot) = sg.out_ty
+                && (sg.needs_mut_bind || ot.first().is_some_and(|t| t.is_ident("Option")))
+            {
+                hoisted.push(PreTok::punct(":"));
+                hoisted.extend(ot.iter().cloned());
+            }
             hoisted.push(PreTok::punct("="));
             hoisted.extend(sg.lowered);
             hoisted.push(PreTok::punct(";"));
@@ -462,7 +469,9 @@ pub(crate) fn desugar_combinators_and_infer_generics(tokens: &[PreTok]) -> Vec<P
     let fn_sigs = collect_top_level_fn_sigs(tokens);
     let tokens = infer_generic_fn_calls(tokens, &fn_sigs);
     let tokens = desugar_option_result_combinators(&tokens, &fn_sigs);
-    // Second quick pass catches generic calls placed inside desugared combinator closure bodies!
+    // Second pass handles chained sugar + combinators (e.g. `opt.take().map(...)` or `s.trim_matches(' ').cmp(&t)`).
+    let tokens = desugar_option_result_combinators(&tokens, &fn_sigs);
+    // Catch generic calls placed inside desugared combinator closure bodies!
     let tokens = infer_generic_fn_calls(&tokens, &fn_sigs);
     let mut dt_uid = 0usize;
     desugar_destructured_let_ctrl(&tokens, &mut dt_uid)

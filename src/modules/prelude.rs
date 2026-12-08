@@ -7,6 +7,7 @@ use super::pretok::{PreTok, PreTokKind, lex_pre_tokens, render_tokens};
 
 const PRELUDE_OPTION: &str = include_str!("../prelude/option.rs");
 const PRELUDE_RESULT: &str = include_str!("../prelude/result.rs");
+const PRELUDE_ORDERING: &str = include_str!("../prelude/ordering.rs");
 const PRELUDE_VEC: &str = include_str!("../prelude/vec.rs");
 const PRELUDE_BOX: &str = include_str!("../prelude/box_ty.rs");
 const PRELUDE_OPTION_I64: &str = include_str!("../prelude/option_i64.rs");
@@ -451,9 +452,11 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
         if idx > 0 && out[idx - 1].is_punct(".") && idx + 1 < out.len() && out[idx + 1].kind == PreTokKind::LParen {
             if matches!(t.text.as_str(), "find" | "rfind") {
                 need_opt_usize = true;
-            } else if matches!(t.text.as_str(), "split_once" | "rsplit_once") {
+            } else if matches!(t.text.as_str(), "split_once" | "rsplit_once" | "rsplit" | "splitn" | "rsplitn") {
                 need_opt_usize = true;
                 need_str_split_once = true;
+            } else if matches!(t.text.as_str(), "cmp" | "sort_by") {
+                referenced.insert("Ordering");
             } else if matches!(t.text.as_str(), "strip_prefix" | "strip_suffix") {
                 need_opt_str = true;
             } else if t.text == "binary_search" {
@@ -515,6 +518,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
             t.text.as_str(),
             "Option"
                 | "Result"
+                | "Ordering"
                 | "Vec"
                 | "Box"
                 | "String"
@@ -557,6 +561,7 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
     let entries: &[(&str, &str)] = &[
         ("Option", PRELUDE_OPTION),
         ("Result", PRELUDE_RESULT),
+        ("Ordering", PRELUDE_ORDERING),
         ("Vec", PRELUDE_VEC),
         ("Box", PRELUDE_BOX),
         ("String", PRELUDE_STRING),

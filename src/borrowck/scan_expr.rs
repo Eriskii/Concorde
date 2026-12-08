@@ -627,11 +627,14 @@ pub(super) fn cpu_scan_expr(
                         next_is_deref = false;
                         continue;
                     }
+                } else if p < e && tokens[p].kind == TOK_EQ {
+                    facts.pt_mutated[pt_i] |= vbit;
                 } else if followed_by_dot
                     || followed_by_idx
                     || next_is_deref
-                    || (p < e && (tokens[p].kind == TOK_EQ_EQ || tokens[p].kind == TOK_BANG_EQ))
-                    || (p >= 2 && (tokens[p - 2].kind == TOK_EQ_EQ || tokens[p - 2].kind == TOK_BANG_EQ))
+                    || (p < e && matches!(tokens[p].kind, TOK_EQ_EQ | TOK_BANG_EQ | TOK_LT | TOK_LE | TOK_GT | TOK_GE))
+                    || (p >= 2
+                        && matches!(tokens[p - 2].kind, TOK_EQ_EQ | TOK_BANG_EQ | TOK_LT | TOK_LE | TOK_GT | TOK_GE))
                 {
                     if call_sp > 0 {
                         let ci = call_sp - 1;

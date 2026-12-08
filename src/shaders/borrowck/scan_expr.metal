@@ -618,9 +618,15 @@ static void bck_scan_expr(
                         next_is_deref = false;
                         continue;
                     }
+                } else if (p < e && tokens[p].kind == TOK_EQ) {
+                    facts.pt_mutated[pt] |= vbit;
                 } else if (followed_by_dot || followed_by_idx || next_is_deref ||
-                           (p < e && (tokens[p].kind == TOK_EQ_EQ || tokens[p].kind == TOK_BANG_EQ)) ||
-                           (p >= 2u && (tokens[p - 2u].kind == TOK_EQ_EQ || tokens[p - 2u].kind == TOK_BANG_EQ))) {
+                           (p < e && (tokens[p].kind == TOK_EQ_EQ || tokens[p].kind == TOK_BANG_EQ ||
+                                      tokens[p].kind == TOK_LT || tokens[p].kind == TOK_LE ||
+                                      tokens[p].kind == TOK_GT || tokens[p].kind == TOK_GE)) ||
+                           (p >= 2u && (tokens[p - 2u].kind == TOK_EQ_EQ || tokens[p - 2u].kind == TOK_BANG_EQ ||
+                                        tokens[p - 2u].kind == TOK_LT || tokens[p - 2u].kind == TOK_LE ||
+                                        tokens[p - 2u].kind == TOK_GT || tokens[p - 2u].kind == TOK_GE))) {
                     // Field read `p.x`, array index `a[i]`, deref `*r`, or `==`/`!=` (`PartialEq` borrows): does NOT move `v`!
                     if (call_sp > 0u) {
                         uint ci = call_sp - 1u;

@@ -507,8 +507,9 @@ static FeVal fe_finish_builtin(
             else if (vd.name_hash == FE_HASH_OK && vd.field_count == 1u) { is_res = true; t0 = vd.field_tys[0]; }
             else if (vd.name_hash == FE_HASH_ERR && vd.field_count == 1u) { t1 = vd.field_tys[0]; }
         }
-        TypeDesc want_r0 = fe_ty_make_ref(t0, false);
-        TypeDesc want_r1 = fe_ty_make_ref(t1, false);
+        bool is_mut_ref = (arg0_ty.kind == FE_TY_REF && fe_ty_is_mut_ref(arg0_ty));
+        TypeDesc want_r0 = fe_ty_make_ref(t0, is_mut_ref);
+        TypeDesc want_r1 = fe_ty_make_ref(t1, is_mut_ref);
         uint dst_eid = 0xFFFFFFFFu;
         for (uint ei = 0u; ei < st.params.num_enums; ei++) {
             EnumDef ded = st.enums[ei];
@@ -522,7 +523,7 @@ static FeVal fe_finish_builtin(
                     if (vd.name_hash == FE_HASH_SOME && vd.field_count == 1u) {
                         bool ok_u = false;
                         fe_unify_types(vd.field_tys[0], want_r0, ok_u);
-                        if (ok_u && vd.field_tys[0].kind == FE_TY_REF && !fe_ty_is_mut_ref(vd.field_tys[0])) has_some = true;
+                        if (ok_u && vd.field_tys[0].kind == FE_TY_REF && fe_ty_is_mut_ref(vd.field_tys[0]) == is_mut_ref) has_some = true;
                     }
                 }
                 if (has_none && has_some) { dst_eid = ei; break; }
@@ -534,12 +535,12 @@ static FeVal fe_finish_builtin(
                     if (vd.name_hash == FE_HASH_OK && vd.field_count == 1u) {
                         bool ok_u = false;
                         fe_unify_types(vd.field_tys[0], want_r0, ok_u);
-                        if (ok_u && vd.field_tys[0].kind == FE_TY_REF && !fe_ty_is_mut_ref(vd.field_tys[0])) has_ok = true;
+                        if (ok_u && vd.field_tys[0].kind == FE_TY_REF && fe_ty_is_mut_ref(vd.field_tys[0]) == is_mut_ref) has_ok = true;
                     }
                     if (vd.name_hash == FE_HASH_ERR && vd.field_count == 1u) {
                         bool ok_u = false;
                         fe_unify_types(vd.field_tys[0], want_r1, ok_u);
-                        if (ok_u && vd.field_tys[0].kind == FE_TY_REF && !fe_ty_is_mut_ref(vd.field_tys[0])) has_err = true;
+                        if (ok_u && vd.field_tys[0].kind == FE_TY_REF && fe_ty_is_mut_ref(vd.field_tys[0]) == is_mut_ref) has_err = true;
                     }
                 }
                 if (has_ok && has_err) { dst_eid = ei; break; }

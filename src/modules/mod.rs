@@ -64,6 +64,12 @@ pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), Stri
     let tokens = desugar_iterator_chains(&tokens);
     let tokens = desugar_combinators_and_infer_generics(&tokens);
     let (tokens, _did_rewrite, prelude) = inject_prelude_tokens(&tokens);
+    if prelude.contains("enum Ordering") {
+        let ord_hash = crate::bytecode::fnv1a_32(b"Ordering");
+        if !copy_type_hashes.contains(&ord_hash) {
+            copy_type_hashes.push(ord_hash);
+        }
+    }
     let tokens = infer_let_turbofish(&tokens);
     let (tokens, alias_decls) = hoist_complex_generic_args(&tokens);
     let body = render_tokens(&tokens);

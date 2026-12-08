@@ -88,6 +88,7 @@ fn try_resolve_qualified_path(
                 seg,
                 "Option"
                     | "Result"
+                    | "Ordering"
                     | "Vec"
                     | "Box"
                     | "String"

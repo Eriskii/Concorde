@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use super::IterVal;
-use super::lower::{emit_prepared_driver_loops, lower_iter_consumer_chain, prepare_driver};
+use super::consumers::lower_iter_consumer_chain;
+use super::lower::{emit_prepared_driver_loops, prepare_driver};
 use super::lower_helpers::{
     chain_needs_nested_break_label, emit_closure_eval_block, emit_iter_adapters, emit_iter_val_bind,
     is_simple_lvalue_toks, rewrite_unlabeled_breaks,
@@ -711,8 +712,13 @@ pub(crate) fn desugar_iterator_chains(tokens: &[PreTok]) -> Vec<PreTok> {
                     | "max"
                     | "min_by_key"
                     | "max_by_key"
+                    | "rfind"
+                    | "rposition"
+                    | "find_map"
                     | "char_indices"
                     | "rsplit"
+                    | "splitn"
+                    | "rsplitn"
                     | "zip"
                     | "chain"
                     | "keys"

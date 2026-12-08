@@ -20,7 +20,7 @@ pub(crate) enum CombEnumKind {
 
 #[derive(Clone, Debug)]
 pub(crate) enum CombStep {
-    AsRef,
+    AsRef { is_mut: bool },
     Map(IterClosure),
     MapErr(IterClosure),
     AndThen(IterClosure),
@@ -75,6 +75,7 @@ pub(crate) fn is_comb_method_name(m: &str) -> bool {
     matches!(
         m,
         "as_ref"
+            | "as_mut"
             | "map"
             | "map_err"
             | "and_then"
@@ -179,7 +180,8 @@ pub(crate) fn try_parse_comb_chain(
         let arg_slice = &tokens[after_tf + 1..after_call - 1];
         let parts = if arg_slice.is_empty() { Vec::new() } else { split_iter_call_args(arg_slice) };
         let step = match mname {
-            "as_ref" if parts.is_empty() => CombStep::AsRef,
+            "as_ref" if parts.is_empty() => CombStep::AsRef { is_mut: false },
+            "as_mut" if parts.is_empty() => CombStep::AsRef { is_mut: true },
             "map" if parts.len() == 1 => {
                 let cl = parse_iter_closure(&parts[0])?;
                 if cl.params.len() != 1 {
@@ -345,18 +347,25 @@ pub(crate) fn lower_comb_chain(
 
     let mut cur_var = format!("__cb_{}", *uid);
     *uid += 1;
-    let first_is_as_ref = matches!(chain.steps.first(), Some(CombStep::AsRef));
-    if first_is_as_ref && !chain.base_is_ref {
+    let first_as_ref = match chain.steps.first() {
+        Some(CombStep::AsRef { is_mut }) => Some(*is_mut),
+        _ => None,
+    };
+    if let Some(is_mut) = first_as_ref
+        && !chain.base_is_ref
+    {
+        let amp = if is_mut { "&mut " } else { "&" };
         if is_simple_lvalue_toks(&chain.base) {
-            out.extend(lex_pre_tokens(&format!("let {} = &", cur_var)).unwrap());
+            out.extend(lex_pre_tokens(&format!("let {} = {}", cur_var, amp)).unwrap());
             out.extend(chain.base.iter().cloned());
             out.push(PreTok::punct(";"));
         } else {
             let tmp_var = format!("__cbt_{}", *uid);
             *uid += 1;
-            out.extend(lex_pre_tokens(&format!("let {} = ", tmp_var)).unwrap());
+            let mut_kw = if is_mut { "mut " } else { "" };
+            out.extend(lex_pre_tokens(&format!("let {}{} = ", mut_kw, tmp_var)).unwrap());
             out.extend(chain.base.iter().cloned());
-            out.extend(lex_pre_tokens(&format!("; let {} = &{};", cur_var, tmp_var)).unwrap());
+            out.extend(lex_pre_tokens(&format!("; let {} = {}{};", cur_var, amp, tmp_var)).unwrap());
         }
     } else {
         out.extend(lex_pre_tokens(&format!("let {} = ", cur_var)).unwrap());
@@ -377,12 +386,20 @@ pub(crate) fn lower_comb_chain(
         let assign_suffix = if is_last { "" } else { ";" };
 
         match step {
-            CombStep::AsRef => {
-                let borrow_arg = if sidx == 0 { cur_var.clone() } else { format!("&{}", cur_var) };
+            CombStep::AsRef { is_mut } => {
+                let amp = if *is_mut { "&mut " } else { "&" };
+                let borrow_arg = if sidx == 0 { cur_var.clone() } else { format!("{}{}", amp, cur_var) };
+                let mk_ref = |inner: &[PreTok]| -> Vec<PreTok> {
+                    let mut r = vec![PreTok::punct("&")];
+                    if *is_mut {
+                        r.push(PreTok::ident("mut"));
+                    }
+                    r.extend(inner.iter().cloned());
+                    r
+                };
                 match cur_kind.clone() {
                     CombEnumKind::Opt(in_t) => {
-                        let mut ref_t = vec![PreTok::punct("&")];
-                        ref_t.extend(in_t.iter().cloned());
+                        let ref_t = mk_ref(&in_t);
                         let mut opt_ref_ty = vec![PreTok::ident("Option"), PreTok::punct("<")];
                         opt_ref_ty.extend(ref_t.iter().cloned());
                         opt_ref_ty.push(PreTok::punct(">"));
@@ -400,10 +417,8 @@ pub(crate) fn lower_comb_chain(
                         cur_kind = CombEnumKind::Opt(ref_t);
                     }
                     CombEnumKind::Res(in_t, in_e) => {
-                        let mut ref_t = vec![PreTok::punct("&")];
-                        ref_t.extend(in_t.iter().cloned());
-                        let mut ref_e = vec![PreTok::punct("&")];
-                        ref_e.extend(in_e.iter().cloned());
+                        let ref_t = mk_ref(&in_t);
+                        let ref_e = mk_ref(&in_e);
                         let mut res_ref_ty = vec![PreTok::ident("Result"), PreTok::punct("<")];
                         res_ref_ty.extend(ref_t.iter().cloned());
                         res_ref_ty.push(PreTok::punct(","));

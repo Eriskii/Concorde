@@ -216,6 +216,122 @@ inline void fe_store_typed(
     }
 }
 
+// Lexicographical relational comparison (`<`, `<=`, `>`, `>=`) on scalar sequences / `&str` / `String`.
+__attribute__((noinline))
+static uchar fe_emit_seq_cmp(
+    thread FeState& st,
+    uchar           ptr1,
+    uchar           len1,
+    uchar           ptr2,
+    uchar           len2,
+    bool            is_u8_1,
+    bool            is_u8_2,
+    TypeDesc        elem_ty,
+    uint            cmp_op
+) {
+    uchar r_res = fe_alloc_temp(st);
+    uchar r_min = fe_alloc_temp(st);
+    uchar r_i   = fe_alloc_temp(st);
+    uchar r_cmp = fe_alloc_temp(st);
+    uchar r_e1  = fe_alloc_temp(st);
+    uchar r_e2  = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(len1), uint(len2), 0));
+    fe_emit(st, encode_insn(OP_SELECT, uint(r_min), uint(len1), uint(len2), int(r_cmp)));
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_i), 0u, 0u, 0));
+    uint loop_pc = st.pc;
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_i), uint(r_min), 0));
+    uint j_eq_prefix = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(is_u8_1 ? OP_LOAD_IDX8 : OP_LOAD_IDX64, uint(r_e1), uint(ptr1), uint(r_i), 0));
+    fe_emit(st, encode_insn(is_u8_2 ? OP_LOAD_IDX8 : OP_LOAD_IDX64, uint(r_e2), uint(ptr2), uint(r_i), 0));
+    uint eq_op = (elem_ty.kind == FE_TY_F64) ? OP_FEQ : OP_EQ;
+    fe_emit(st, encode_insn(eq_op, uint(r_cmp), uint(r_e1), uint(r_e2), 0));
+    uint j_diff = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_i), uint(r_i), 0u, 1));
+    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(loop_pc) - int(st.pc)));
+    fe_patch_jmp(st, j_eq_prefix, st.pc);
+    uint len_op = fe_typed_bin_op(cmp_op, fe_ty_make(FE_TY_U64, 0u, 0u, 0u));
+    fe_emit(st, encode_insn(len_op, uint(r_res), uint(len1), uint(len2), 0));
+    uint j_done = st.pc;
+    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, 0));
+    fe_patch_jmp(st, j_diff, st.pc);
+    uint el_op = fe_typed_bin_op(cmp_op, elem_ty);
+    fe_emit(st, encode_insn(el_op, uint(r_res), uint(r_e1), uint(r_e2), 0));
+    fe_patch_jmp(st, j_done, st.pc);
+    return r_res;
+}
+
+// Lexicographical relational comparison (`<`, `<=`, `>`, `>=`) on flat tuples of scalars & `&str`/`String`.
+__attribute__((noinline))
+static uchar fe_emit_tuple_cmp(
+    thread FeState& st,
+    uchar           l_ptr,
+    uchar           r_ptr,
+    TypeDesc        tup_ty,
+    uint            cmp_op,
+    uint            tok
+) {
+    uchar r_res = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_res), 0u, 0u, (cmp_op == OP_LE || cmp_op == OP_GE) ? 1 : 0));
+    uint done_jmps[8];
+    uint num_done = 0u;
+    for (uint fi = 0u; fi < tup_ty.len; fi++) {
+        TypeDesc ety = fe_tuple_elem_ty(tup_ty, fi);
+        uint eoff = fe_tuple_elem_offset(tup_ty, fi, st.structs, st.enums);
+        bool is_last = (fi + 1u == tup_ty.len);
+        bool is_str = (ety.kind == FE_TY_STR || fe_is_string_struct(st, ety));
+        if (is_str) {
+            uchar p1 = fe_alloc_temp(st);
+            uchar l1 = fe_alloc_temp(st);
+            uchar p2 = fe_alloc_temp(st);
+            uchar l2 = fe_alloc_temp(st);
+            fe_emit(st, encode_insn(OP_LOAD64, uint(p1), uint(l_ptr), 0u, int(eoff)));
+            fe_emit(st, encode_insn(OP_LOAD64, uint(l1), uint(l_ptr), 0u, int(eoff + 8u)));
+            fe_emit(st, encode_insn(OP_LOAD64, uint(p2), uint(r_ptr), 0u, int(eoff)));
+            fe_emit(st, encode_insn(OP_LOAD64, uint(l2), uint(r_ptr), 0u, int(eoff + 8u)));
+            uint j_next = 0xFFFFFFFFu;
+            if (!is_last) {
+                uchar r_eq = fe_emit_seq_eq(st, p1, l1, p2, l2, true, true, false, false);
+                j_next = st.pc;
+                fe_emit(st, encode_insn(OP_JNZ, uint(r_eq), 0u, 0u, 0));
+            }
+            uchar r_c = fe_emit_seq_cmp(st, p1, l1, p2, l2, true, true, fe_ty_u8(), cmp_op);
+            fe_emit(st, encode_insn(OP_MOV, uint(r_res), uint(r_c), 0u, 0));
+            if (!is_last && num_done < 8u) {
+                done_jmps[num_done++] = st.pc;
+                fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, 0));
+                fe_patch_jmp(st, j_next, st.pc);
+            }
+        } else if (!fe_ty_is_aggregate(ety) && ety.kind != FE_TY_REF) {
+            uchar r_a = fe_alloc_temp(st);
+            uchar r_b = fe_alloc_temp(st);
+            fe_emit(st, encode_insn(OP_LOAD64, uint(r_a), uint(l_ptr), 0u, int(eoff)));
+            fe_emit(st, encode_insn(OP_LOAD64, uint(r_b), uint(r_ptr), 0u, int(eoff)));
+            uint j_next = 0xFFFFFFFFu;
+            if (!is_last) {
+                uchar r_eq = fe_alloc_temp(st);
+                fe_emit(st, encode_insn((ety.kind == FE_TY_F64) ? OP_FEQ : OP_EQ, uint(r_eq), uint(r_a), uint(r_b), 0));
+                j_next = st.pc;
+                fe_emit(st, encode_insn(OP_JNZ, uint(r_eq), 0u, 0u, 0));
+            }
+            fe_emit(st, encode_insn(fe_typed_bin_op(cmp_op, ety), uint(r_res), uint(r_a), uint(r_b), 0));
+            if (!is_last && num_done < 8u) {
+                done_jmps[num_done++] = st.pc;
+                fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, 0));
+                fe_patch_jmp(st, j_next, st.pc);
+            }
+        } else {
+            fe_set_err(st, ERR_TYPE_MISMATCH, tok);
+            return r_res;
+        }
+    }
+    for (uint k = 0u; k < num_done; k++) {
+        fe_patch_jmp(st, done_jmps[k], st.pc);
+    }
+    return r_res;
+}
+
 // Apply a reduced unary, deref, ref, binary, or short-circuit operator.
 __attribute__((noinline))
 static void fe_apply_op(
@@ -448,6 +564,50 @@ static void fe_apply_op(
                 if (dst != r_res) {
                     fe_emit(st, encode_insn(OP_MOV, uint(dst), uint(r_res), 0u, 0));
                 }
+                val_stack[val_top - 1u] = fe_val_make(dst, fe_ty_bool(), 0xFF, 0, 0, 0);
+                st.temp_top = max(floor_r, uint(dst) + 1u);
+                return;
+            }
+        }
+
+        // Lexicographical relational ordering (`<`, `<=`, `>`, `>=`) on `&str`, `String`,
+        // scalar slices/arrays/Vecs, and flat tuples.
+        if (op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE) {
+            TypeDesc ld = (lhs.ty.kind == FE_TY_REF) ? fe_ty_deref(lhs.ty) : lhs.ty;
+            TypeDesc rd = (rhs.ty.kind == FE_TY_REF) ? fe_ty_deref(rhs.ty) : rhs.ty;
+            bool l_str = (ld.kind == FE_TY_STR || fe_is_string_struct(st, lhs.ty));
+            bool r_str = (rd.kind == FE_TY_STR || fe_is_string_struct(st, rhs.ty));
+            TypeDesc l_vet = (ld.kind == FE_TY_STRUCT) ? fe_vec_elem_ty(st, ld) : fe_ty_unknown();
+            TypeDesc r_vet = (rd.kind == FE_TY_STRUCT) ? fe_vec_elem_ty(st, rd) : fe_ty_unknown();
+            bool l_seq = (ld.kind == FE_TY_SLICE || ld.kind == FE_TY_ARRAY || l_vet.kind != FE_TY_UNKNOWN);
+            bool r_seq = (rd.kind == FE_TY_SLICE || rd.kind == FE_TY_ARRAY || r_vet.kind != FE_TY_UNKNOWN);
+            if ((l_str && r_str) || (l_seq && r_seq)) {
+                st.temp_top = max(st.temp_top, max(floor_r, max(uint(lhs.reg) + 1u, uint(rhs.reg) + 1u)));
+                uchar p1 = 0, l1 = 0, p2 = 0, l2 = 0;
+                bool u8_1 = false, u8_2 = false;
+                TypeDesc et1 = fe_ty_unknown(), et2 = fe_ty_unknown();
+                if (fe_extract_seq_ptr_len(st, lhs.reg, lhs.ty, p1, l1, u8_1, et1) &&
+                    fe_extract_seq_ptr_len(st, rhs.reg, rhs.ty, p2, l2, u8_2, et2)) {
+                    bool e_ok = (l_str && r_str);
+                    TypeDesc u_et = e_ok ? fe_ty_u8() : fe_unify_types(et1, et2, e_ok);
+                    if (!e_ok) { fe_set_err(st, ERR_TYPE_MISMATCH, st.pos); return; }
+                    uchar r_res = fe_emit_seq_cmp(st, p1, l1, p2, l2, u8_1, u8_2, u_et, op);
+                    uchar dst = (uint(lhs.reg) >= floor_r) ? lhs.reg : fe_alloc_temp(st);
+                    if (dst != r_res) fe_emit(st, encode_insn(OP_MOV, uint(dst), uint(r_res), 0u, 0));
+                    val_stack[val_top - 1u] = fe_val_make(dst, fe_ty_bool(), 0xFF, 0, 0, 0);
+                    st.temp_top = max(floor_r, uint(dst) + 1u);
+                    return;
+                }
+            }
+            if (ld.kind == FE_TY_TUPLE && rd.kind == FE_TY_TUPLE) {
+                bool tok_ok = false;
+                TypeDesc u_tup = fe_unify_types(ld, rd, tok_ok);
+                if (!tok_ok) { fe_set_err(st, ERR_TYPE_MISMATCH, st.pos); return; }
+                st.temp_top = max(st.temp_top, max(floor_r, max(uint(lhs.reg) + 1u, uint(rhs.reg) + 1u)));
+                uchar r_res = fe_emit_tuple_cmp(st, lhs.reg, rhs.reg, u_tup, op, st.pos);
+                if (st.error_code != ERR_NONE) return;
+                uchar dst = (uint(lhs.reg) >= floor_r) ? lhs.reg : fe_alloc_temp(st);
+                if (dst != r_res) fe_emit(st, encode_insn(OP_MOV, uint(dst), uint(r_res), 0u, 0));
                 val_stack[val_top - 1u] = fe_val_make(dst, fe_ty_bool(), 0xFF, 0, 0, 0);
                 st.temp_top = max(floor_r, uint(dst) + 1u);
                 return;

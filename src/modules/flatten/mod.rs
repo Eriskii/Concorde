@@ -336,6 +336,15 @@ fn resolve_use_decl(
         }
         let last = segs.last().unwrap().clone();
         let bind_name = decl.alias.clone().unwrap_or_else(|| last.clone());
+        if segs.len() >= 4
+            && segs[segs.len() - 2] == "Ordering"
+            && matches!(last.as_str(), "Less" | "Equal" | "Greater")
+        {
+            return Ok(vec![(
+                bind_name,
+                ResolvedTarget::TypeMember { mangled_type: "Ordering".to_string(), member: last },
+            )]);
+        }
         let mangled = if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "swap" {
             "__eris_mem_swap".to_string()
         } else if segs.len() >= 3 && segs[segs.len() - 2] == "mem" && last == "replace" {

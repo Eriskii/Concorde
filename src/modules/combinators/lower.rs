@@ -7,7 +7,8 @@ use super::expr_ty::infer_expr_ty;
 use super::types::{FnSigInfo, bind_closure_param_ty, extract_generic_args};
 use crate::modules::flatten::is_rust_keyword_or_prim;
 use crate::modules::iter::{
-    IterClosure, emit_closure_eval_block, emit_iter_pat_bind, parse_iter_closure, parse_opt_turbofish,
+    IterClosure, emit_closure_eval_block, emit_iter_pat_bind, is_simple_lvalue_toks, parse_iter_closure,
+    parse_opt_turbofish,
 };
 use crate::modules::pretok::{PreTok, PreTokKind, lex_pre_tokens, skip_balanced_group, split_iter_call_args};
 
@@ -19,6 +20,7 @@ pub(crate) enum CombEnumKind {
 
 #[derive(Clone, Debug)]
 pub(crate) enum CombStep {
+    AsRef,
     Map(IterClosure),
     MapErr(IterClosure),
     AndThen(IterClosure),
@@ -34,17 +36,34 @@ pub(crate) enum CombStep {
 pub(crate) struct ParsedCombChain {
     pub(super) end: usize,
     pub(super) base: Vec<PreTok>,
+    pub(super) base_is_ref: bool,
     pub(super) base_kind: CombEnumKind,
     pub(super) steps: Vec<CombStep>,
 }
 
+fn peel_leading_ref(ty: &[PreTok]) -> (&[PreTok], bool) {
+    if !ty.is_empty() && ty[0].is_punct("&") {
+        let mut p = 1usize;
+        if p < ty.len() && ty[p].kind == PreTokKind::Lifetime {
+            p += 1;
+        }
+        if p < ty.len() && ty[p].is_ident("mut") {
+            p += 1;
+        }
+        (&ty[p..], true)
+    } else {
+        (ty, false)
+    }
+}
+
 pub(crate) fn classify_comb_enum_from_ty(ty: &[PreTok]) -> Option<CombEnumKind> {
-    if let Some(args) = extract_generic_args(ty, "Option")
+    let (inner, _) = peel_leading_ref(ty);
+    if let Some(args) = extract_generic_args(inner, "Option")
         && args.len() == 1
     {
         return Some(CombEnumKind::Opt(args[0].clone()));
     }
-    if let Some(args) = extract_generic_args(ty, "Result")
+    if let Some(args) = extract_generic_args(inner, "Result")
         && args.len() == 2
     {
         return Some(CombEnumKind::Res(args[0].clone(), args[1].clone()));
@@ -55,7 +74,8 @@ pub(crate) fn classify_comb_enum_from_ty(ty: &[PreTok]) -> Option<CombEnumKind> 
 pub(crate) fn is_comb_method_name(m: &str) -> bool {
     matches!(
         m,
-        "map"
+        "as_ref"
+            | "map"
             | "map_err"
             | "and_then"
             | "filter"
@@ -155,6 +175,7 @@ pub(crate) fn try_parse_comb_chain(
         let arg_slice = &tokens[after_tf + 1..after_call - 1];
         let parts = if arg_slice.is_empty() { Vec::new() } else { split_iter_call_args(arg_slice) };
         let step = match mname {
+            "as_ref" if parts.is_empty() => CombStep::AsRef,
             "map" if parts.len() == 1 => {
                 let cl = parse_iter_closure(&parts[0])?;
                 if cl.params.len() != 1 {
@@ -278,7 +299,9 @@ pub(crate) fn try_parse_comb_chain(
     if steps.is_empty() {
         return None;
     }
-    let inferred_base = infer_expr_ty(&base, vars, fn_sigs).and_then(|t| classify_comb_enum_from_ty(&t));
+    let inferred_raw = infer_expr_ty(&base, vars, fn_sigs);
+    let base_is_ref = inferred_raw.as_ref().is_some_and(|t| peel_leading_ref(t).1);
+    let inferred_base = inferred_raw.as_deref().and_then(classify_comb_enum_from_ty);
     let hint_base = hint_ty.and_then(classify_comb_enum_from_ty);
     if inferred_base.is_none() && !has_unambiguous && hint_base.is_none() {
         return None;
@@ -303,7 +326,7 @@ pub(crate) fn try_parse_comb_chain(
         CombEnumKind::Opt(vec![PreTok::ident("i64")])
     };
 
-    Some(ParsedCombChain { end: cur, base, base_kind, steps })
+    Some(ParsedCombChain { end: cur, base, base_is_ref, base_kind, steps })
 }
 
 pub(crate) fn lower_comb_chain(
@@ -318,9 +341,24 @@ pub(crate) fn lower_comb_chain(
 
     let mut cur_var = format!("__cb_{}", *uid);
     *uid += 1;
-    out.extend(lex_pre_tokens(&format!("let {} = ", cur_var)).unwrap());
-    out.extend(chain.base.iter().cloned());
-    out.push(PreTok::punct(";"));
+    let first_is_as_ref = matches!(chain.steps.first(), Some(CombStep::AsRef));
+    if first_is_as_ref && !chain.base_is_ref {
+        if is_simple_lvalue_toks(&chain.base) {
+            out.extend(lex_pre_tokens(&format!("let {} = &", cur_var)).unwrap());
+            out.extend(chain.base.iter().cloned());
+            out.push(PreTok::punct(";"));
+        } else {
+            let tmp_var = format!("__cbt_{}", *uid);
+            *uid += 1;
+            out.extend(lex_pre_tokens(&format!("let {} = ", tmp_var)).unwrap());
+            out.extend(chain.base.iter().cloned());
+            out.extend(lex_pre_tokens(&format!("; let {} = &{};", cur_var, tmp_var)).unwrap());
+        }
+    } else {
+        out.extend(lex_pre_tokens(&format!("let {} = ", cur_var)).unwrap());
+        out.extend(chain.base.iter().cloned());
+        out.push(PreTok::punct(";"));
+    }
 
     let mut cur_kind = chain.base_kind.clone();
     let total = chain.steps.len();
@@ -335,6 +373,53 @@ pub(crate) fn lower_comb_chain(
         let assign_suffix = if is_last { "" } else { ";" };
 
         match step {
+            CombStep::AsRef => {
+                let borrow_arg = if sidx == 0 { cur_var.clone() } else { format!("&{}", cur_var) };
+                match cur_kind.clone() {
+                    CombEnumKind::Opt(in_t) => {
+                        let mut ref_t = vec![PreTok::punct("&")];
+                        ref_t.extend(in_t.iter().cloned());
+                        let mut opt_ref_ty = vec![PreTok::ident("Option"), PreTok::punct("<")];
+                        opt_ref_ty.extend(ref_t.iter().cloned());
+                        opt_ref_ty.push(PreTok::punct(">"));
+                        let dst_var = if is_last { format!("__cbar_{}", *uid) } else { next_var.clone() };
+                        if is_last {
+                            *uid += 1;
+                        }
+                        out.extend(lex_pre_tokens(&format!("let {}: ", dst_var)).unwrap());
+                        out.extend(opt_ref_ty.iter().cloned());
+                        out.extend(lex_pre_tokens(&format!(" = __eris_enum_as_ref({});", borrow_arg)).unwrap());
+                        if is_last {
+                            out.push(PreTok::ident(&dst_var));
+                            final_ty = Some(opt_ref_ty);
+                        }
+                        cur_kind = CombEnumKind::Opt(ref_t);
+                    }
+                    CombEnumKind::Res(in_t, in_e) => {
+                        let mut ref_t = vec![PreTok::punct("&")];
+                        ref_t.extend(in_t.iter().cloned());
+                        let mut ref_e = vec![PreTok::punct("&")];
+                        ref_e.extend(in_e.iter().cloned());
+                        let mut res_ref_ty = vec![PreTok::ident("Result"), PreTok::punct("<")];
+                        res_ref_ty.extend(ref_t.iter().cloned());
+                        res_ref_ty.push(PreTok::punct(","));
+                        res_ref_ty.extend(ref_e.iter().cloned());
+                        res_ref_ty.push(PreTok::punct(">"));
+                        let dst_var = if is_last { format!("__cbar_{}", *uid) } else { next_var.clone() };
+                        if is_last {
+                            *uid += 1;
+                        }
+                        out.extend(lex_pre_tokens(&format!("let {}: ", dst_var)).unwrap());
+                        out.extend(res_ref_ty.iter().cloned());
+                        out.extend(lex_pre_tokens(&format!(" = __eris_enum_as_ref({});", borrow_arg)).unwrap());
+                        if is_last {
+                            out.push(PreTok::ident(&dst_var));
+                            final_ty = Some(res_ref_ty);
+                        }
+                        cur_kind = CombEnumKind::Res(ref_t, ref_e);
+                    }
+                }
+            }
             CombStep::Map(cl) => match cur_kind.clone() {
                 CombEnumKind::Opt(in_t) => {
                     let mut cl_vars = vars.clone();

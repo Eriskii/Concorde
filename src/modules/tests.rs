@@ -839,3 +839,24 @@ fn test_m25_btree_flatmap_retain_str_desugar() {
     assert!(out.contains("__eris_ref_at"), "expected BTreeSet::iter() lowering:\n{}", out);
     assert_lexes_cleanly(&out);
 }
+
+#[test]
+fn test_m26_as_ref_vec_macro_and_tuple_for_desugar() {
+    let src = r#"
+            struct Pt { x: i64, y: i64 }
+            fn demo(pairs: &[(i64, i64)], o: Option<String>) -> i64 {
+                let pts = vec![Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }];
+                let len = o.as_ref().map(|s| s.len() as i64).unwrap_or(0);
+                let mut sum: i64 = 0;
+                for &(a, b) in pairs {
+                    sum += a + b;
+                }
+                sum + len + (pts.len() as i64)
+            }
+        "#;
+    let out = preprocess_source(src).expect("preprocess M26");
+    assert!(out.contains("Vec::<Pt>::new()"), "expected inferred Vec::<Pt>:\n{}", out);
+    assert!(out.contains("__eris_enum_as_ref"), "expected Option::as_ref lowering:\n{}", out);
+    assert!(out.contains("for &__ft_"), "expected tuple-for desugaring:\n{}", out);
+    assert_lexes_cleanly(&out);
+}

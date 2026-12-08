@@ -95,12 +95,30 @@ inline TypeDesc fe_ty_make_slice(TypeDesc elem, bool is_mut) {
         uint sm = ((elem.flags & FE_TY_FLAG_REF_MUT) != 0u) ? (1u << 17) : 0u;
         return fe_ty_make(FE_TY_SLICE, elem.id, 0u, mbit | sm | FE_TY_SLICE | ((elem.flags & 0xFFu) << 8));
     }
+    if (elem.kind == FE_TY_TUPLE) {
+        uint k0 = elem.flags & 0xFu;
+        uint k1 = (elem.flags >> 8) & 0xFu;
+        uint k2 = (elem.flags >> 16) & 0xFu;
+        uint k3 = (elem.flags >> 24) & 0xFu;
+        return fe_ty_make(FE_TY_SLICE, elem.id, elem.len,
+                          mbit | FE_TY_TUPLE | (k0 << 8) | (k1 << 12) | (k2 << 24) | (k3 << 28));
+    }
     return fe_ty_make(FE_TY_SLICE, elem.id, 0u, mbit | (elem.kind & 0xFFu));
 }
 
 inline TypeDesc fe_ty_make_ref(TypeDesc inner, bool is_mut) {
     uint mbit = is_mut ? FE_TY_FLAG_REF_MUT : 0u;
     if (inner.kind == FE_TY_ARRAY) {
+        if ((inner.flags & 0xFFu) == FE_TY_TUPLE) {
+            uint k0 = (inner.flags >> 8) & 0xFu;
+            uint k1 = (inner.flags >> 12) & 0xFu;
+            uint tlen = (inner.flags >> 18) & 0x7u;
+            uint k2 = (inner.flags >> 24) & 0xFu;
+            uint k3 = (inner.flags >> 28) & 0xFu;
+            return fe_ty_make(FE_TY_REF, inner.id, inner.len,
+                              mbit | FE_TY_ARRAY | (FE_TY_TUPLE << 8) | (k0 << 12) |
+                              (tlen << 17) | (k1 << 20) | (k2 << 24) | (k3 << 28));
+        }
         return fe_ty_make(FE_TY_REF, inner.id, inner.len, mbit | FE_TY_ARRAY | ((inner.flags & 0xFFu) << 8));
     }
     if (inner.kind == FE_TY_TUPLE) {
@@ -123,6 +141,15 @@ inline TypeDesc fe_ty_deref(TypeDesc t) {
     if (t.kind != FE_TY_REF) return t;
     uint inner_kind = t.flags & 0xFFu;
     if (inner_kind == FE_TY_ARRAY) {
+        if (((t.flags >> 8) & 0xFu) == FE_TY_TUPLE) {
+            uint k0 = (t.flags >> 12) & 0xFu;
+            uint tlen = (t.flags >> 17) & 0x7u;
+            uint k1 = (t.flags >> 20) & 0xFu;
+            uint k2 = (t.flags >> 24) & 0xFu;
+            uint k3 = (t.flags >> 28) & 0xFu;
+            return fe_ty_make(FE_TY_ARRAY, t.id, t.len,
+                              FE_TY_TUPLE | (k0 << 8) | (k1 << 12) | (tlen << 18) | (k2 << 24) | (k3 << 28));
+        }
         return fe_ty_make(FE_TY_ARRAY, t.id, t.len, (t.flags >> 8) & 0xFFu);
     }
     if (inner_kind == FE_TY_TUPLE) {
@@ -150,6 +177,14 @@ inline TypeDesc fe_ty_elem(TypeDesc arr_or_slice_ty) {
         uint sm = ((arr_or_slice_ty.flags & (1u << 17)) != 0u) ? FE_TY_FLAG_REF_MUT : 0u;
         return fe_ty_make(FE_TY_SLICE, arr_or_slice_ty.id, 0u, sm | ((arr_or_slice_ty.flags >> 8) & 0xFFu));
     }
+    if (ek == FE_TY_TUPLE) {
+        uint k0 = (arr_or_slice_ty.flags >> 8) & 0xFu;
+        uint k1 = (arr_or_slice_ty.flags >> 12) & 0xFu;
+        uint k2 = (arr_or_slice_ty.flags >> 24) & 0xFu;
+        uint k3 = (arr_or_slice_ty.flags >> 28) & 0xFu;
+        uint tlen = (arr_or_slice_ty.kind == FE_TY_SLICE) ? arr_or_slice_ty.len : ((arr_or_slice_ty.flags >> 18) & 0x7u);
+        return fe_ty_make(FE_TY_TUPLE, arr_or_slice_ty.id, tlen, k0 | (k1 << 8) | (k2 << 16) | (k3 << 24));
+    }
     return fe_ty_make(ek, arr_or_slice_ty.id, 0u, 0u);
 }
 
@@ -161,6 +196,14 @@ inline TypeDesc fe_ty_make_array(TypeDesc elem, uint arr_len) {
     if (elem.kind == FE_TY_SLICE) {
         uint sm = ((elem.flags & FE_TY_FLAG_REF_MUT) != 0u) ? (1u << 17) : 0u;
         return fe_ty_make(FE_TY_ARRAY, elem.id, arr_len, FE_TY_SLICE | sm | ((elem.flags & 0xFFu) << 8));
+    }
+    if (elem.kind == FE_TY_TUPLE) {
+        uint k0 = elem.flags & 0xFu;
+        uint k1 = (elem.flags >> 8) & 0xFu;
+        uint k2 = (elem.flags >> 16) & 0xFu;
+        uint k3 = (elem.flags >> 24) & 0xFu;
+        return fe_ty_make(FE_TY_ARRAY, elem.id, arr_len,
+                          FE_TY_TUPLE | (k0 << 8) | (k1 << 12) | ((elem.len & 0x7u) << 18) | (k2 << 24) | (k3 << 28));
     }
     return fe_ty_make(FE_TY_ARRAY, elem.id, arr_len, elem.kind & 0xFFu);
 }
@@ -263,6 +306,17 @@ inline uint fe_simple_type_byte_size(
     }
     if (ty.kind == FE_TY_STR || ty.kind == FE_TY_SLICE) {
         return 16u;
+    }
+    if (ty.kind == FE_TY_TUPLE) {
+        uint total = 0u;
+        for (uint ti = 0u; ti < ty.len && ti < FE_MAX_TUPLE_ELEMS; ti++) {
+            TypeDesc te = fe_tuple_elem_ty(ty, ti);
+            uint esz = (te.kind == FE_TY_STRUCT) ? ((structs[te.id].byte_size >= 8u) ? structs[te.id].byte_size : 8u)
+                     : (te.kind == FE_TY_ENUM)   ? ((enums[te.id].byte_size >= 8u) ? enums[te.id].byte_size : 8u)
+                     : (te.kind == FE_TY_STR || te.kind == FE_TY_SLICE) ? 16u : 8u;
+            total += esz;
+        }
+        return (total >= 8u) ? total : 8u;
     }
     if (ty.kind == FE_TY_ARRAY) {
         TypeDesc inner_el = fe_ty_elem(ty);
@@ -391,6 +445,140 @@ static TypeDesc fe_parse_base_type(
     }
     err_code = ERR_SYNTAX;
     return fe_ty_unknown();
+}
+
+// Non-recursive tuple type parser: `()`, `(T)`, `(T0, T1, ...)` up to `FE_MAX_TUPLE_ELEMS`.
+__attribute__((noinline))
+static TypeDesc fe_parse_tuple_type(
+    device const Token*    tokens,
+    thread uint&           pos,
+    uint                   limit,
+    device const uint*     struct_sym_hashes,
+    device const uint*     struct_sym_ids,
+    uint                   struct_sym_mask,
+    device const uint*     enum_sym_hashes,
+    device const uint*     enum_sym_ids,
+    uint                   enum_sym_mask,
+    device const ConstDef* consts,
+    device const uint*     const_sym_hashes,
+    device const uint*     const_sym_ids,
+    uint                   const_sym_mask,
+    TypeDesc               self_ty,
+    thread uint&           err_code
+) {
+    if (pos + 1u < limit && tokens[pos + 1u].kind == TOK_RPAREN) {
+        pos += 2u;
+        return fe_ty_unit();
+    }
+    pos++; // consume `(`
+    TypeDesc tup = fe_ty_make(FE_TY_TUPLE, 0u, 0u, 0u);
+    TypeDesc first_elem = fe_ty_unknown();
+    uint count = 0u;
+    bool saw_comma = false;
+    while (pos < limit && tokens[pos].kind != TOK_RPAREN && err_code == ERR_NONE) {
+        if (count >= FE_MAX_TUPLE_ELEMS) { err_code = ERR_STACK_OVERFLOW; break; }
+        bool eref = false;
+        bool emut = false;
+        if (tokens[pos].kind == TOK_AMP) {
+            eref = true;
+            pos++;
+            if (pos < limit && tokens[pos].kind == TOK_APOSTROPHE) {
+                pos++;
+                if (pos < limit && tokens[pos].kind == TOK_IDENT) pos++;
+            }
+            if (pos < limit && tokens[pos].kind == TOK_KW_MUT) { emut = true; pos++; }
+        }
+        TypeDesc ety = fe_ty_unknown();
+        if (eref && pos < limit && tokens[pos].kind == TOK_IDENT && tokens[pos].data == FE_HASH_STR) {
+            pos++;
+            ety = fe_ty_str();
+        } else if (eref && pos < limit && tokens[pos].kind == TOK_LBRACKET) {
+            pos++;
+            TypeDesc se = fe_parse_base_type(
+                tokens, pos, limit,
+                struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                self_ty, err_code
+            );
+            if (err_code != ERR_NONE) break;
+            if (pos >= limit || tokens[pos].kind != TOK_RBRACKET) { err_code = ERR_SYNTAX; break; }
+            pos++;
+            ety = fe_ty_make_slice(se, emut);
+        } else {
+            uint alias_cid = (pos < limit && tokens[pos].kind == TOK_IDENT)
+                ? fe_sym_lookup(const_sym_hashes, const_sym_ids, const_sym_mask, tokens[pos].data)
+                : 0xFFFFFFFFu;
+            if (alias_cid != 0xFFFFFFFFu && consts[alias_cid].ty_kind == FE_TY_TYPE_ALIAS) {
+                pos++;
+                uint ap = consts[alias_cid].start_tok;
+                uint alim = consts[alias_cid].end_tok;
+                bool aref = false;
+                bool amut = false;
+                if (ap < alim && tokens[ap].kind == TOK_AMP) {
+                    aref = true;
+                    ap++;
+                    if (ap < alim && tokens[ap].kind == TOK_APOSTROPHE) {
+                        ap++;
+                        if (ap < alim && tokens[ap].kind == TOK_IDENT) ap++;
+                    }
+                    if (ap < alim && tokens[ap].kind == TOK_KW_MUT) { amut = true; ap++; }
+                }
+                TypeDesc aty = fe_ty_unknown();
+                if (aref && ap < alim && tokens[ap].kind == TOK_IDENT && tokens[ap].data == FE_HASH_STR) {
+                    aty = fe_ty_str();
+                } else if (aref && ap < alim && tokens[ap].kind == TOK_LBRACKET) {
+                    ap++;
+                    TypeDesc se = fe_parse_base_type(
+                        tokens, ap, alim,
+                        struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                        enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                        self_ty, err_code
+                    );
+                    if (err_code != ERR_NONE) break;
+                    aty = fe_ty_make_slice(se, amut);
+                } else {
+                    TypeDesc ab = fe_parse_base_type(
+                        tokens, ap, alim,
+                        struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                        enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                        self_ty, err_code
+                    );
+                    if (err_code != ERR_NONE) break;
+                    aty = aref ? fe_ty_make_ref(ab, amut) : ab;
+                }
+                ety = eref ? fe_ty_make_ref(aty, emut) : aty;
+            } else {
+                TypeDesc eb = fe_parse_base_type(
+                    tokens, pos, limit,
+                    struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                    enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                    self_ty, err_code
+                );
+                if (err_code != ERR_NONE) break;
+                ety = eref ? fe_ty_make_ref(eb, emut) : eb;
+            }
+        }
+        if (count == 0u) first_elem = ety;
+        fe_tuple_set_elem(tup, count, ety);
+        count++;
+        if (pos < limit && tokens[pos].kind == TOK_COMMA) {
+            saw_comma = true;
+            pos++;
+        } else {
+            break;
+        }
+    }
+    if (err_code != ERR_NONE) return fe_ty_unknown();
+    if (pos >= limit || tokens[pos].kind != TOK_RPAREN) {
+        err_code = ERR_SYNTAX;
+        return fe_ty_unknown();
+    }
+    pos++; // consume `)`
+    if (count == 1u && !saw_comma) {
+        return first_elem;
+    }
+    tup.len = count;
+    return tup;
 }
 
 // Non-recursive core type parser: handles `&str`, `&[T]`, `&mut [T]`, `(A, B, ...)`,
@@ -547,6 +735,17 @@ static TypeDesc fe_parse_type_core(
             pos++; // consume inner `]`
             elem = fe_ty_make_array(ie, inner_len);
         }
+        // Allow tuple elements `[(T0, T1); N]` and `&[(T0, T1)]`
+        if (elem.kind == FE_TY_UNKNOWN && pos < limit && tokens[pos].kind == TOK_LPAREN) {
+            elem = fe_parse_tuple_type(
+                tokens, pos, limit,
+                struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                consts, const_sym_hashes, const_sym_ids, const_sym_mask,
+                self_ty, err_code
+            );
+            if (err_code != ERR_NONE) return fe_ty_unknown();
+        }
         if (elem.kind == FE_TY_UNKNOWN && pos < limit && tokens[pos].kind == TOK_IDENT) {
             uint alias_cid = fe_sym_lookup(const_sym_hashes, const_sym_ids, const_sym_mask, tokens[pos].data);
             if (alias_cid != 0xFFFFFFFFu && consts[alias_cid].ty_kind == FE_TY_TYPE_ALIAS) {
@@ -555,13 +754,34 @@ static TypeDesc fe_parse_type_core(
                 uint alim = consts[alias_cid].end_tok;
                 if (ap < alim && tokens[ap].kind == TOK_AMP) {
                     uint sp = ap + 1u;
+                    bool in_mut = false;
                     if (sp < alim && tokens[sp].kind == TOK_APOSTROPHE) {
                         sp++;
                         if (sp < alim && tokens[sp].kind == TOK_IDENT) sp++;
                     }
-                    if (sp < alim && tokens[sp].kind == TOK_IDENT && tokens[sp].data == FE_HASH_STR) {
+                    if (sp < alim && tokens[sp].kind == TOK_KW_MUT) { in_mut = true; sp++; }
+                    if (!in_mut && sp < alim && tokens[sp].kind == TOK_IDENT && tokens[sp].data == FE_HASH_STR) {
                         elem = fe_ty_str();
+                    } else if (sp < alim && tokens[sp].kind == TOK_LBRACKET) {
+                        uint ip = sp + 1u;
+                        TypeDesc se = fe_parse_base_type(
+                            tokens, ip, alim,
+                            struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                            enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                            self_ty, err_code
+                        );
+                        if (err_code != ERR_NONE) return fe_ty_unknown();
+                        elem = fe_ty_make_slice(se, in_mut);
                     }
+                } else if (ap < alim && tokens[ap].kind == TOK_LPAREN) {
+                    elem = fe_parse_tuple_type(
+                        tokens, ap, alim,
+                        struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+                        enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+                        consts, const_sym_hashes, const_sym_ids, const_sym_mask,
+                        self_ty, err_code
+                    );
+                    if (err_code != ERR_NONE) return fe_ty_unknown();
                 }
                 if (elem.kind == FE_TY_UNKNOWN) {
                     elem = fe_parse_base_type(
@@ -620,123 +840,14 @@ static TypeDesc fe_parse_type_core(
         pos++; // consume `]`
         inner = fe_ty_make_array(elem, arr_len);
     } else if (pos < limit && tokens[pos].kind == TOK_LPAREN) {
-        if (pos + 1u < limit && tokens[pos + 1u].kind == TOK_RPAREN) {
-            pos += 2u;
-            inner = fe_ty_unit();
-        } else {
-            // Tuple type `(T0, T1, ...)` up to FE_MAX_TUPLE_ELEMS (strictly non-recursive!)
-            pos++; // consume `(`
-            TypeDesc tup = fe_ty_make(FE_TY_TUPLE, 0u, 0u, 0u);
-            TypeDesc first_elem = fe_ty_unknown();
-            uint count = 0u;
-            bool saw_comma = false;
-            while (pos < limit && tokens[pos].kind != TOK_RPAREN && err_code == ERR_NONE) {
-                if (count >= FE_MAX_TUPLE_ELEMS) { err_code = ERR_STACK_OVERFLOW; break; }
-                bool eref = false;
-                bool emut = false;
-                if (tokens[pos].kind == TOK_AMP) {
-                    eref = true;
-                    pos++;
-                    if (pos < limit && tokens[pos].kind == TOK_APOSTROPHE) {
-                        pos++;
-                        if (pos < limit && tokens[pos].kind == TOK_IDENT) pos++;
-                    }
-                    if (pos < limit && tokens[pos].kind == TOK_KW_MUT) { emut = true; pos++; }
-                }
-                TypeDesc ety = fe_ty_unknown();
-                if (eref && pos < limit && tokens[pos].kind == TOK_IDENT && tokens[pos].data == FE_HASH_STR) {
-                    pos++;
-                    ety = fe_ty_str();
-                } else if (eref && pos < limit && tokens[pos].kind == TOK_LBRACKET) {
-                    pos++;
-                    TypeDesc se = fe_parse_base_type(
-                        tokens, pos, limit,
-                        struct_sym_hashes, struct_sym_ids, struct_sym_mask,
-                        enum_sym_hashes, enum_sym_ids, enum_sym_mask,
-                        self_ty, err_code
-                    );
-                    if (err_code != ERR_NONE) break;
-                    if (pos >= limit || tokens[pos].kind != TOK_RBRACKET) { err_code = ERR_SYNTAX; break; }
-                    pos++;
-                    ety = fe_ty_make_slice(se, emut);
-                } else {
-                    // Resolve 1-level `type Alias = TargetType;` inside tuple elements (non-recursive, AGX-safe)
-                    uint alias_cid = (pos < limit && tokens[pos].kind == TOK_IDENT)
-                        ? fe_sym_lookup(const_sym_hashes, const_sym_ids, const_sym_mask, tokens[pos].data)
-                        : 0xFFFFFFFFu;
-                    if (alias_cid != 0xFFFFFFFFu && consts[alias_cid].ty_kind == FE_TY_TYPE_ALIAS) {
-                        pos++;
-                        uint ap = consts[alias_cid].start_tok;
-                        uint alim = consts[alias_cid].end_tok;
-                        bool aref = false;
-                        bool amut = false;
-                        if (ap < alim && tokens[ap].kind == TOK_AMP) {
-                            aref = true;
-                            ap++;
-                            if (ap < alim && tokens[ap].kind == TOK_APOSTROPHE) {
-                                ap++;
-                                if (ap < alim && tokens[ap].kind == TOK_IDENT) ap++;
-                            }
-                            if (ap < alim && tokens[ap].kind == TOK_KW_MUT) { amut = true; ap++; }
-                        }
-                        TypeDesc aty = fe_ty_unknown();
-                        if (aref && ap < alim && tokens[ap].kind == TOK_IDENT && tokens[ap].data == FE_HASH_STR) {
-                            aty = fe_ty_str();
-                        } else if (aref && ap < alim && tokens[ap].kind == TOK_LBRACKET) {
-                            ap++;
-                            TypeDesc se = fe_parse_base_type(
-                                tokens, ap, alim,
-                                struct_sym_hashes, struct_sym_ids, struct_sym_mask,
-                                enum_sym_hashes, enum_sym_ids, enum_sym_mask,
-                                self_ty, err_code
-                            );
-                            if (err_code != ERR_NONE) break;
-                            aty = fe_ty_make_slice(se, amut);
-                        } else {
-                            TypeDesc ab = fe_parse_base_type(
-                                tokens, ap, alim,
-                                struct_sym_hashes, struct_sym_ids, struct_sym_mask,
-                                enum_sym_hashes, enum_sym_ids, enum_sym_mask,
-                                self_ty, err_code
-                            );
-                            if (err_code != ERR_NONE) break;
-                            aty = aref ? fe_ty_make_ref(ab, amut) : ab;
-                        }
-                        ety = eref ? fe_ty_make_ref(aty, emut) : aty;
-                    } else {
-                        TypeDesc eb = fe_parse_base_type(
-                            tokens, pos, limit,
-                            struct_sym_hashes, struct_sym_ids, struct_sym_mask,
-                            enum_sym_hashes, enum_sym_ids, enum_sym_mask,
-                            self_ty, err_code
-                        );
-                        if (err_code != ERR_NONE) break;
-                        ety = eref ? fe_ty_make_ref(eb, emut) : eb;
-                    }
-                }
-                if (count == 0u) first_elem = ety;
-                fe_tuple_set_elem(tup, count, ety);
-                count++;
-                if (pos < limit && tokens[pos].kind == TOK_COMMA) {
-                    saw_comma = true;
-                    pos++;
-                } else {
-                    break;
-                }
-            }
-            if (err_code != ERR_NONE) return fe_ty_unknown();
-            if (pos >= limit || tokens[pos].kind != TOK_RPAREN) {
-                err_code = ERR_SYNTAX;
-                return fe_ty_unknown();
-            }
-            pos++; // consume `)`
-            if (count == 1u && !saw_comma) {
-                inner = first_elem;
-            } else {
-                tup.len = count;
-                inner = tup;
-            }
-        }
+        inner = fe_parse_tuple_type(
+            tokens, pos, limit,
+            struct_sym_hashes, struct_sym_ids, struct_sym_mask,
+            enum_sym_hashes, enum_sym_ids, enum_sym_mask,
+            consts, const_sym_hashes, const_sym_ids, const_sym_mask,
+            self_ty, err_code
+        );
+        if (err_code != ERR_NONE) return fe_ty_unknown();
     } else {
         inner = fe_parse_base_type(
             tokens, pos, limit,

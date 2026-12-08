@@ -422,9 +422,9 @@ static void fe_stmt_assign(thread FeState& st, thread FeCtrlCtx& ctx, uint assig
             }
 
             TypeDesc elem_ty = is_vec_lhs ? vec_elem_lhs : fe_ty_elem(cur_ty);
-            uint esz = is_vec_lhs ? 8u : fe_elem_stride(elem_ty, structs, enums);
+            uint esz = fe_elem_stride(elem_ty, structs, enums);
 
-            if (!is_vec_lhs && elem_ty.kind == FE_TY_U8 && st.pos == assign_pos) {
+            if (elem_ty.kind == FE_TY_U8 && st.pos == assign_pos) {
                 uchar next_addr = fe_alloc_temp(st);
                 fe_emit(st, encode_insn(OP_ADD, uint(next_addr), uint(data_ptr), uint(iv.reg), 0));
                 addr_reg = next_addr;

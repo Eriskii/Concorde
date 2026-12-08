@@ -22,6 +22,8 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "windows" => Some((IterBaseKind::Windows, 1)),
         "chunks" => Some((IterBaseKind::Chunks, 1)),
         "chunks_mut" => Some((IterBaseKind::ChunksMut, 1)),
+        "chunks_exact" => Some((IterBaseKind::ChunksExact, 1)),
+        "chunks_exact_mut" => Some((IterBaseKind::ChunksExactMut, 1)),
         _ => None,
     }
 }

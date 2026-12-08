@@ -152,7 +152,7 @@ static uchar fe_emit_aggregate_eq(
                     is_f64 = (et.kind == FE_TY_F64);
                 } else {
                     if (fe_ty_is_aggregate(vec_et)) { fe_set_err(st, ERR_TYPE_MISMATCH, tok); break; }
-                    is_u8 = false; // `Vec<T>` stores 8-byte slots
+                    is_u8 = (vec_et.kind == FE_TY_U8);
                     is_f64 = (vec_et.kind == FE_TY_F64);
                 }
                 p1 = fe_alloc_temp(st);
@@ -323,6 +323,54 @@ static uchar fe_emit_aggregate_eq(
     if (is_ne) {
         fe_emit(st, encode_insn(OP_NOT, uint(r_res), uint(r_res), 0u, 0));
     }
+    return r_res;
+}
+
+// Element-wise sequence equality for aggregate-element sequences (`Vec<Point>`, `Vec<(i64, i64)>`,
+// `Vec<&str>`, `Vec<String>`, `Vec<Option<i64>>`, `&[Point]`, `&[(i64, i64)]`, `[Point; N]`).
+__attribute__((noinline))
+static uchar fe_emit_agg_seq_eq(
+    thread FeState& st,
+    uchar           p1,
+    uchar           l1,
+    uchar           p2,
+    uchar           l2,
+    TypeDesc        elem_ty,
+    bool            is_ne,
+    uint            tok
+) {
+    uchar r_res = fe_alloc_temp(st);
+    uchar r_cmp = fe_alloc_temp(st);
+    uchar r_i   = fe_alloc_temp(st);
+    uchar r_sz  = fe_alloc_temp(st);
+    uchar r_off = fe_alloc_temp(st);
+    uchar r_e1  = fe_alloc_temp(st);
+    uchar r_e2  = fe_alloc_temp(st);
+    uint esz = fe_elem_stride(elem_ty, st.structs, st.enums);
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_res), 0u, 0u, is_ne ? 1 : 0));
+    fe_emit(st, encode_insn(OP_EQ, uint(r_cmp), uint(l1), uint(l2), 0));
+    uint j_len_ne = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_i), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_sz), 0u, 0u, int(esz)));
+    uint loop_pc = st.pc;
+    fe_emit(st, encode_insn(OP_ULT, uint(r_cmp), uint(r_i), uint(l1), 0));
+    uint j_all_eq = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_cmp), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_MUL, uint(r_off), uint(r_i), uint(r_sz), 0));
+    fe_emit(st, encode_insn(OP_ADD, uint(r_e1), uint(p1), uint(r_off), 0));
+    fe_emit(st, encode_insn(OP_ADD, uint(r_e2), uint(p2), uint(r_off), 0));
+    uint saved_top = st.temp_top;
+    uchar r_eeq = fe_emit_aggregate_eq(st, r_e1, r_e2, elem_ty, false, tok);
+    uint j_elem_ne = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_eeq), 0u, 0u, 0));
+    st.temp_top = saved_top;
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_i), uint(r_i), 0u, 1));
+    fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(loop_pc) - int(st.pc)));
+    fe_patch_jmp(st, j_all_eq, st.pc);
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_res), 0u, 0u, is_ne ? 0 : 1));
+    fe_patch_jmp(st, j_len_ne, st.pc);
+    fe_patch_jmp(st, j_elem_ne, st.pc);
     return r_res;
 }
 

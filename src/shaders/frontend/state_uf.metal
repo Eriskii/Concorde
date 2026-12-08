@@ -375,7 +375,7 @@ static TypeDesc fe_unify_types(TypeDesc a, TypeDesc b, thread bool& ok) {
         uint ek_b = b.flags & 0xFFu;
         if (a.len != b.len || ek_a != ek_b || a.id != b.id) {
             ok = false;
-        } else if (ek_a == FE_TY_ARRAY && a.flags != b.flags) {
+        } else if ((ek_a == FE_TY_ARRAY || ek_a == FE_TY_TUPLE) && a.flags != b.flags) {
             ok = false;
         } else if (ek_a == FE_TY_SLICE && ((a.flags & 0xFFFFu) != (b.flags & 0xFFFFu))) {
             ok = false;
@@ -388,6 +388,8 @@ static TypeDesc fe_unify_types(TypeDesc a, TypeDesc b, thread bool& ok) {
         if (ek_a != ek_b || a.id != b.id) {
             ok = false;
         } else if (ek_a == FE_TY_ARRAY && ((a.flags & ~FE_TY_FLAG_REF_MUT) != (b.flags & ~FE_TY_FLAG_REF_MUT))) {
+            ok = false;
+        } else if (ek_a == FE_TY_TUPLE && (a.len != b.len || (a.flags & ~FE_TY_FLAG_REF_MUT) != (b.flags & ~FE_TY_FLAG_REF_MUT))) {
             ok = false;
         } else if (ek_a == FE_TY_SLICE && ((a.flags & 0xFFFFu) != (b.flags & 0xFFFFu))) {
             ok = false;
@@ -417,6 +419,9 @@ static TypeDesc fe_unify_types(TypeDesc a, TypeDesc b, thread bool& ok) {
         if ((a.flags & 0xFFu) == FE_TY_TUPLE) {
             if ((a.flags >> 24) != (b.flags >> 24)) ok = false;
         }
+        if ((a.flags & 0xFFu) == FE_TY_ARRAY && ((a.flags >> 8) & 0xFu) == FE_TY_TUPLE) {
+            if ((a.flags & ~FE_TY_FLAG_REF_MUT) != (b.flags & ~FE_TY_FLAG_REF_MUT)) ok = false;
+        }
         return a;
     }
     return a;
@@ -444,7 +449,7 @@ inline bool fe_check_assignable(TypeDesc expected, TypeDesc actual, thread TypeD
             return false; // cannot pass `&[T]` where `&mut [T]` is required
         }
         bool elem_ok = false;
-        fe_unify_leaf(fe_ty_elem(expected), fe_ty_elem(actual), elem_ok);
+        fe_unify_types(fe_ty_elem(expected), fe_ty_elem(actual), elem_ok);
         out_ty = expected;
         return elem_ok;
     }
@@ -463,7 +468,7 @@ inline bool fe_check_assignable(TypeDesc expected, TypeDesc actual, thread TypeD
             return false;
         }
         bool elem_ok = false;
-        fe_unify_leaf(fe_ty_elem(expected), fe_ty_elem(fe_ty_deref(actual)), elem_ok);
+        fe_unify_types(fe_ty_elem(expected), fe_ty_elem(fe_ty_deref(actual)), elem_ok);
         out_ty = expected;
         return elem_ok;
     }
@@ -601,6 +606,10 @@ inline uint fe_lookup_builtin(uint hash) {
     if (hash == FE_HASH_BI_CMP_MIN)    return FE_BI_MIN;
     if (hash == FE_HASH_BI_CMP_MAX)    return FE_BI_MAX;
     if (hash == FE_HASH_BI_FMT_PUSH)   return FE_BI_FMT_PUSH;
+    if (hash == FE_HASH_BI_VEC_STRIDE) return FE_BI_VEC_STRIDE;
+    if (hash == FE_HASH_BI_VEC_LOAD)   return FE_BI_VEC_LOAD;
+    if (hash == FE_HASH_BI_VEC_STORE)  return FE_BI_VEC_STORE;
+    if (hash == FE_HASH_BI_ENUM_AS_REF) return FE_BI_ENUM_AS_REF;
     return 0xFFFFFFFFu;
 }
 
@@ -608,18 +617,20 @@ inline uint fe_builtin_arity(uint bi) {
     if (bi == FE_BI_WRITE_NL) return 0u;
     if (bi == FE_BI_PRINT_I64 || bi == FE_BI_WRITE_I64 || bi == FE_BI_ALLOC ||
         bi == FE_BI_DEALLOC || bi == FE_BI_EXIT || bi == FE_BI_TRAP || bi == FE_BI_F64_FROM_BITS ||
-        bi == FE_BI_HASH_KEY || bi == FE_BI_RAW_REF) return 1u;
+        bi == FE_BI_HASH_KEY || bi == FE_BI_RAW_REF ||
+        bi == FE_BI_VEC_STRIDE || bi == FE_BI_ENUM_AS_REF) return 1u;
     if (bi == FE_BI_WRITE_STR || bi == FE_BI_LOAD64 || bi == FE_BI_LOAD8 ||
         bi == FE_BI_MAKE_STR || bi == FE_BI_MAKE_BYTES ||
         (bi >= FE_BI_WRAPPING_ADD && bi <= FE_BI_ROTR64) ||
         (bi >= FE_BI_MIN && bi <= FE_BI_CONTAINS) ||
         bi == FE_BI_SAT_ADD || bi == FE_BI_SAT_SUB || bi == FE_BI_SEQ_FILL || bi == FE_BI_SPLIT_AT ||
         bi == FE_BI_OPT_SOME_FROM_SLOT || bi == FE_BI_MEM_SWAP || bi == FE_BI_MEM_REPLACE ||
-        (bi >= FE_BI_POW && bi <= FE_BI_STR_REPEAT) || bi == FE_BI_STR_SPLIT_ONCE) return 2u;
+        (bi >= FE_BI_POW && bi <= FE_BI_STR_REPEAT) || bi == FE_BI_STR_SPLIT_ONCE ||
+        bi == FE_BI_VEC_LOAD || bi == FE_BI_SEQ_ROTATE_LEFT || bi == FE_BI_SEQ_ROTATE_RIGHT) return 2u;
     if (bi == FE_BI_REALLOC || bi == FE_BI_STORE64 || bi == FE_BI_STORE8 ||
         bi == FE_BI_CLAMP || bi == FE_BI_SEQ_SWAP ||
         bi == FE_BI_SLOT_STORE || bi == FE_BI_SLOT_EQ || bi == FE_BI_SLOT_CMP || bi == FE_BI_FMADD ||
-        bi == FE_BI_STR_REPLACE) return 3u;
+        bi == FE_BI_STR_REPLACE || bi == FE_BI_VEC_STORE) return 3u;
     return 0u;
 }
 
@@ -694,8 +705,8 @@ inline bool fe_extract_seq_ptr_len(
             out_len = fe_alloc_temp(st);
             fe_emit(st, encode_insn(OP_LOAD64, uint(out_ptr), uint(val_reg), 0u, 0));
             fe_emit(st, encode_insn(OP_LOAD64, uint(out_len), uint(val_reg), 0u, 8));
-            // `PRELUDE_VEC` stores all scalar elements in 8-byte slots (stride 8 even for Vec<u8>)!
-            out_is_u8 = false;
+            // `Vec<T>` stores packed elements at `fe_elem_stride(T)` (1B for `Vec<u8>`, 8B for scalars)
+            out_is_u8 = (vet.kind == FE_TY_U8);
             out_elem_ty = vet;
             return true;
         }

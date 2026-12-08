@@ -213,6 +213,37 @@ pub(super) fn desugar_iter_block(
                         continue;
                     }
                 }
+                // Desugar non-`.enumerate()` tuple-pattern `for` loops:
+                // `for (a, b) in expr { ... }` / `for &(a, b) in expr { ... }`
+                let is_enum_iter = super::parse::strip_trailing_zero_arg_method(iter_expr, "enumerate").is_some();
+                let is_ref_tup_pat = pat.len() >= 2 && pat[0].is_punct("&") && pat[1].kind == PreTokKind::LParen;
+                let is_val_tup_pat = !pat.is_empty() && pat[0].kind == PreTokKind::LParen;
+                if !is_enum_iter && (is_ref_tup_pat || is_val_tup_pat) {
+                    let tv = format!("__ft_{}", *uid);
+                    *uid += 1;
+                    out.extend_from_slice(label_toks);
+                    out.push(PreTok::ident("for"));
+                    if is_ref_tup_pat {
+                        out.push(PreTok::punct("&"));
+                    }
+                    out.push(PreTok::ident(&tv));
+                    out.push(PreTok::ident("in"));
+                    out.extend_from_slice(iter_expr);
+                    out.push(PreTok::synth(PreTokKind::LBrace, "{"));
+                    out.push(PreTok::ident("let"));
+                    if is_ref_tup_pat {
+                        out.extend_from_slice(&pat[1..]);
+                    } else {
+                        out.extend_from_slice(pat);
+                    }
+                    out.push(PreTok::punct("="));
+                    out.push(PreTok::ident(&tv));
+                    out.push(PreTok::punct(";"));
+                    out.extend(inner_body);
+                    out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+                    i = rb_end;
+                    continue;
+                }
                 out.extend_from_slice(label_toks);
                 out.extend_from_slice(&body[i..=lb]);
                 out.extend(inner_body);

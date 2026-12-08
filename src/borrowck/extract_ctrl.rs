@@ -483,7 +483,8 @@ pub(super) fn cpu_extract_single_fn(
                 && tokens[iter_start + 2].kind == TOK_IDENT
             {
                 let mh = tokens[iter_start + 2].data;
-                let is_mut_iter = mh == BCK_HASH_ITER_MUT || mh == BCK_HASH_CHUNKS_MUT;
+                let is_mut_iter =
+                    mh == BCK_HASH_ITER_MUT || mh == BCK_HASH_CHUNKS_MUT || mh == BCK_HASH_CHUNKS_EXACT_MUT;
                 let is_imm_iter = mh == BCK_HASH_ITER
                     || mh == BCK_HASH_BYTES
                     || mh == BCK_HASH_CHARS
@@ -491,7 +492,8 @@ pub(super) fn cpu_extract_single_fn(
                     || mh == BCK_HASH_SPLIT_WHITESPACE
                     || mh == BCK_HASH_SPLIT
                     || mh == BCK_HASH_WINDOWS
-                    || mh == BCK_HASH_CHUNKS;
+                    || mh == BCK_HASH_CHUNKS
+                    || mh == BCK_HASH_CHUNKS_EXACT;
                 if (is_mut_iter || is_imm_iter) && iter_pt != BCK_NO_PT {
                     let col_var = cpu_lookup_var(&ctx, facts.num_vars, tokens[iter_start].data);
                     if (col_var as usize) < BCK_MAX_VARS {

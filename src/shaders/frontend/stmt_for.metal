@@ -168,6 +168,7 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
             iter_end -= 4u;
         }
     }
+    bool chunks_exact = false;
     if (iter_mode == 0u && iter_end >= iter_start + 5u && tokens[iter_end - 1u].kind == TOK_RPAREN) {
         uint ad_dot = 0xFFFFFFFFu;
         uint ad_d = 0u;
@@ -180,7 +181,8 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
             } else if (ad_d == 0u && qk == TOK_DOT && q + 2u < iter_end &&
                        tokens[q + 1u].kind == TOK_IDENT && tokens[q + 2u].kind == TOK_LPAREN) {
                 uint mh = tokens[q + 1u].data;
-                if (mh == FE_HASH_WINDOWS || mh == FE_HASH_CHUNKS || mh == FE_HASH_CHUNKS_MUT || mh == FE_HASH_SPLIT) {
+                if (mh == FE_HASH_WINDOWS || mh == FE_HASH_CHUNKS || mh == FE_HASH_CHUNKS_MUT ||
+                    mh == FE_HASH_CHUNKS_EXACT || mh == FE_HASH_CHUNKS_EXACT_MUT || mh == FE_HASH_SPLIT) {
                     ad_dot = q;
                 }
             }
@@ -198,7 +200,15 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
             }
             if (closes_at_end && cd == 1u) {
                 uint mh = tokens[ad_dot + 1u].data;
-                iter_mode = (mh == FE_HASH_WINDOWS) ? 6u : ((mh == FE_HASH_CHUNKS) ? 7u : ((mh == FE_HASH_CHUNKS_MUT) ? 8u : 10u));
+                if (mh == FE_HASH_CHUNKS_EXACT) {
+                    iter_mode = 7u;
+                    chunks_exact = true;
+                } else if (mh == FE_HASH_CHUNKS_EXACT_MUT) {
+                    iter_mode = 8u;
+                    chunks_exact = true;
+                } else {
+                    iter_mode = (mh == FE_HASH_WINDOWS) ? 6u : ((mh == FE_HASH_CHUNKS) ? 7u : ((mh == FE_HASH_CHUNKS_MUT) ? 8u : 10u));
+                }
                 iter_arg_start = ad_dot + 3u;
                 iter_arg_end = iter_end - 1u;
                 iter_end = ad_dot;
@@ -246,7 +256,6 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
         bool is_fat = false;
         bool by_ref = false;
         bool ref_mut = false;
-        bool vec_stride8 = false;
         uint static_len = 0u;
         TypeDesc elem_ty = fe_ty_unknown();
 
@@ -310,7 +319,6 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
                 fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
                 return;
             }
-            vec_stride8 = true;
             elem_ty = fe_vec_elem_ty(st, col_ty);
         } else if (col_ty.kind == FE_TY_REF && fe_ty_deref(col_ty).kind == FE_TY_STRUCT &&
                    fe_vec_elem_ty(st, fe_ty_deref(col_ty)).kind != FE_TY_UNKNOWN) {
@@ -321,13 +329,8 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
                 fe_set_err(st, ERR_IMMUTABLE_ASSIGN, for_tok);
                 return;
             }
-            vec_stride8 = true;
             elem_ty = fe_vec_elem_ty(st, fe_ty_deref(col_ty));
         } else {
-            fe_set_err(st, ERR_TYPE_MISMATCH, for_tok);
-            return;
-        }
-        if (iter_mode >= 6u && iter_mode <= 8u && vec_stride8 && elem_ty.kind == FE_TY_U8) {
             fe_set_err(st, ERR_TYPE_MISMATCH, for_tok);
             return;
         }
@@ -420,6 +423,11 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
                     fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_cnt), uint(r_cnt), 0u, 1));
                     fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_z), 0u, 0u, 0));
                     fe_emit(st, encode_insn(OP_SELECT, uint(r_len), uint(r_cnt), uint(r_z), int(r_has)));
+                } else if (chunks_exact) {
+                    // chunks_exact(k): limit = (len / k) * k (drop trailing remainder < k!)
+                    uchar r_q = fe_alloc_temp(st);
+                    fe_emit(st, encode_insn(OP_UDIV, uint(r_q), uint(r_len), uint(r_step), 0));
+                    fe_emit(st, encode_insn(OP_MUL, uint(r_len), uint(r_q), uint(r_step), 0));
                 }
             }
             st.temp_top = st.local_count;
@@ -463,10 +471,10 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
                     ? fe_ty_make_slice(elem_ty, iter_mode == 8u)
                     : (by_ref ? fe_ty_make_ref(elem_ty, ref_mut) : elem_ty)));
         uint esz = (iter_mode >= 6u && iter_mode <= 8u)
-            ? (vec_stride8 ? 8u : fe_elem_stride(elem_ty, structs, enums))
-            : ((iter_mode >= 4u) ? 1u : (vec_stride8 ? 8u : fe_elem_stride(elem_ty, structs, enums)));
+            ? fe_elem_stride(elem_ty, structs, enums)
+            : ((iter_mode >= 4u) ? 1u : fe_elem_stride(elem_ty, structs, enums));
         bool spill_scalar = ((iter_mode < 4u || iter_mode == 9u) && !by_ref && !fe_ty_is_aggregate(elem_ty) && vhash != 0u && fe_is_addr_taken(st, vhash));
-        bool copy_agg = (iter_mode < 4u && !by_ref && !vec_stride8 && fe_ty_is_aggregate(elem_ty) && vhash != 0u);
+        bool copy_agg = (iter_mode < 4u && !by_ref && fe_ty_is_aggregate(elem_ty) && vhash != 0u);
         st.local_hash[li_var] = vhash;
         st.local_reg[li_var] = r_var;
         st.local_mut[li_var] = vmut;
@@ -532,7 +540,7 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
                 fe_emit(st, encode_insn(OP_ADD, uint(r_sp), uint(r_ptr), uint(r_off), 0));
             }
             fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_sp), 0u, 0));
-            if (iter_mode == 6u) {
+            if (iter_mode == 6u || chunks_exact) {
                 fe_emit(st, encode_insn(OP_STORE64, uint(r_var), uint(r_step), 0u, 8));
             } else {
                 uchar r_rem = fe_alloc_temp(st);
@@ -567,7 +575,7 @@ static void fe_stmt_for(thread FeState& st, thread FeCtrlCtx& ctx, uint pending_
                 fe_emit(st, encode_insn(OP_MUL, uint(r_off), uint(r_eidx), uint(r_sz), 0));
                 fe_emit(st, encode_insn(OP_ADD, uint(r_off), uint(r_ptr), uint(r_off), 0));
                 fe_emit_memcpy_qwords(st, r_var, 0u, r_off, 0u, esz);
-            } else if (!vec_stride8 && elem_ty.kind == FE_TY_U8) {
+            } else if (elem_ty.kind == FE_TY_U8) {
                 uchar r_p = fe_alloc_temp(st);
                 uchar r_v = spill_scalar ? fe_alloc_temp(st) : r_var;
                 fe_emit(st, encode_insn(OP_ADD, uint(r_p), uint(r_ptr), uint(r_eidx), 0));

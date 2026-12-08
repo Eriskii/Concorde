@@ -126,6 +126,11 @@ pub(super) fn cpu_is_mutating_std_method(h: u32) -> bool {
             | BCK_HASH_GET_MUT
             | BCK_HASH_EXTEND_FROM_SLICE
             | BCK_HASH_CHUNKS_MUT
+            | BCK_HASH_CHUNKS_EXACT_MUT
+            | BCK_HASH_ROTATE_LEFT
+            | BCK_HASH_ROTATE_RIGHT
+            | BCK_HASH_SWAP_REMOVE
+            | BCK_HASH_DEDUP
             | BCK_HASH_PUSH_BACK
             | BCK_HASH_PUSH_FRONT
             | BCK_HASH_POP_FRONT

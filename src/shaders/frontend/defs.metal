@@ -114,6 +114,8 @@ constant uint FE_HASH_IS_SORTED             = 0xabb706cfu;
 constant uint FE_HASH_WINDOWS               = 0xd59726eau;
 constant uint FE_HASH_CHUNKS                = 0x5e0e1da3u;
 constant uint FE_HASH_CHUNKS_MUT            = 0x3dc6ed7au;
+constant uint FE_HASH_CHUNKS_EXACT          = 0x58ae5b97u;
+constant uint FE_HASH_CHUNKS_EXACT_MUT      = 0x862ca3eeu;
 constant uint FE_HASH_MIN                   = 0xc98f4557u;
 constant uint FE_HASH_MAX                   = 0xd7a2e319u;
 constant uint FE_HASH_SWAP                  = 0x64ed874eu;
@@ -177,6 +179,10 @@ constant uint FE_HASH_BI_MEM_REPLACE = 0xfb7a4d3du;
 constant uint FE_HASH_BI_CMP_MIN    = 0x10b4c334u;
 constant uint FE_HASH_BI_CMP_MAX    = 0xfec82e96u;
 constant uint FE_HASH_BI_FMT_PUSH   = 0xbbaa532du;
+constant uint FE_HASH_BI_VEC_STRIDE = 0x8bd47df3u;
+constant uint FE_HASH_BI_VEC_LOAD   = 0xdc2c715eu;
+constant uint FE_HASH_BI_VEC_STORE  = 0xe9cb40afu;
+constant uint FE_HASH_BI_ENUM_AS_REF = 0x443edb7fu;
 constant uint FE_HASH_TO_STRING     = 0x069d491cu;
 constant uint FE_HASH_PARSE_I64     = 0x06832c12u;
 constant uint FE_HASH_PARSE_I32     = 0x927bb9b1u;
@@ -259,6 +265,12 @@ constant uint FE_BI_STR_REPEAT          = 47u;
 constant uint FE_BI_STR_REPLACE         = 48u;
 constant uint FE_BI_SLOT_CMP            = 49u;
 constant uint FE_BI_STR_SPLIT_ONCE      = 50u;
+constant uint FE_BI_VEC_STRIDE          = 51u;
+constant uint FE_BI_VEC_LOAD            = 52u;
+constant uint FE_BI_VEC_STORE           = 53u;
+constant uint FE_BI_ENUM_AS_REF         = 54u;
+constant uint FE_BI_SEQ_ROTATE_LEFT     = 55u;
+constant uint FE_BI_SEQ_ROTATE_RIGHT    = 56u;
 
 // --- Shared Flat GPU IR Structs (byte-for-byte parity with src/ir.rs) ---
 

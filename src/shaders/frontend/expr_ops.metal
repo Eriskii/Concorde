@@ -357,6 +357,38 @@ static void fe_apply_op(
                     st.temp_top = max(floor_r, uint(dst) + 1u);
                     return;
                 }
+                // Aggregate-element sequence equality (`Vec<Point>`, `Vec<(i64, i64)>`, `Vec<&str>`, `&[Point]`, etc.)
+                TypeDesc a_et1 = (l_vet.kind != FE_TY_UNKNOWN) ? l_vet : fe_ty_elem(ld);
+                TypeDesc a_et2 = (r_vet.kind != FE_TY_UNKNOWN) ? r_vet : fe_ty_elem(rd);
+                if (fe_ty_is_aggregate(a_et1) && fe_ty_is_aggregate(a_et2)) {
+                    bool e_ok = false;
+                    TypeDesc u_et = fe_unify_types(a_et1, a_et2, e_ok);
+                    if (!e_ok) { fe_set_err(st, ERR_TYPE_MISMATCH, st.pos); return; }
+                    uchar ap1 = (ld.kind == FE_TY_ARRAY) ? lhs.reg : fe_alloc_temp(st);
+                    uchar al1 = fe_alloc_temp(st);
+                    uchar ap2 = (rd.kind == FE_TY_ARRAY) ? rhs.reg : fe_alloc_temp(st);
+                    uchar al2 = fe_alloc_temp(st);
+                    if (ld.kind == FE_TY_ARRAY) {
+                        fe_emit(st, encode_insn(OP_LOAD_IMM, uint(al1), 0u, 0u, int(ld.len)));
+                    } else {
+                        fe_emit(st, encode_insn(OP_LOAD64, uint(ap1), uint(lhs.reg), 0u, 0));
+                        fe_emit(st, encode_insn(OP_LOAD64, uint(al1), uint(lhs.reg), 0u, 8));
+                    }
+                    if (rd.kind == FE_TY_ARRAY) {
+                        fe_emit(st, encode_insn(OP_LOAD_IMM, uint(al2), 0u, 0u, int(rd.len)));
+                    } else {
+                        fe_emit(st, encode_insn(OP_LOAD64, uint(ap2), uint(rhs.reg), 0u, 0));
+                        fe_emit(st, encode_insn(OP_LOAD64, uint(al2), uint(rhs.reg), 0u, 8));
+                    }
+                    uchar r_res = fe_emit_agg_seq_eq(st, ap1, al1, ap2, al2, u_et, (op == OP_NE), st.pos);
+                    uchar dst = (uint(lhs.reg) >= floor_r) ? lhs.reg : fe_alloc_temp(st);
+                    if (dst != r_res) {
+                        fe_emit(st, encode_insn(OP_MOV, uint(dst), uint(r_res), 0u, 0));
+                    }
+                    val_stack[val_top - 1u] = fe_val_make(dst, fe_ty_bool(), 0xFF, 0, 0, 0);
+                    st.temp_top = max(floor_r, uint(dst) + 1u);
+                    return;
+                }
             }
             if ((ld.kind == FE_TY_STRUCT && !l_str && l_vet.kind == FE_TY_UNKNOWN &&
                  rd.kind == FE_TY_STRUCT && !r_str && r_vet.kind == FE_TY_UNKNOWN) ||

@@ -174,23 +174,24 @@ static void fe_emit_seq_swap(
     }
 }
 
-// In-place reverse `seq.reverse()` for `u8`, 8B scalars, and aggregate elements.
+// In-place reverse of half-open range `[r_lo_in, r_hi_excl)` in `r_ptr` for `u8`, 8B scalars, and aggregates.
 __attribute__((noinline))
-static void fe_emit_seq_reverse(
+static void fe_emit_seq_reverse_range(
     thread FeState& st,
-    uchar           hdr_reg,
+    uchar           r_ptr,
+    uchar           r_lo_in,
+    uchar           r_hi_excl,
     uint            esz,
     bool            is_u8
 ) {
-    if (st.temp_top < uint(hdr_reg) + 1u) st.temp_top = uint(hdr_reg) + 1u;
-    uchar r_ptr = fe_alloc_temp(st);
+    uint need = max(uint(r_ptr), max(uint(r_lo_in), uint(r_hi_excl))) + 1u;
+    if (st.temp_top < need) st.temp_top = need;
+    uchar saved_top = uchar(st.temp_top);
     uchar r_lo  = fe_alloc_temp(st);
     uchar r_hi  = fe_alloc_temp(st);
     uchar r_cmp = fe_alloc_temp(st);
-    fe_emit(st, encode_insn(OP_LOAD64, uint(r_ptr), uint(hdr_reg), 0u, 0));
-    fe_emit(st, encode_insn(OP_LOAD64, uint(r_hi), uint(hdr_reg), 0u, 8));
-    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_lo), 0u, 0u, 0));
-    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_hi), uint(r_hi), 0u, -1));
+    fe_emit(st, encode_insn(OP_MOV, uint(r_lo), uint(r_lo_in), 0u, 0));
+    fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_hi), uint(r_hi_excl), 0u, -1));
     uint lpc = st.pc;
     fe_emit(st, encode_insn(OP_LT, uint(r_cmp), uint(r_lo), uint(r_hi), 0));
     uint j_done = st.pc;
@@ -237,6 +238,67 @@ static void fe_emit_seq_reverse(
     fe_emit(st, encode_insn(OP_ADD_IMM, uint(r_hi), uint(r_hi), 0u, -1));
     fe_emit(st, encode_insn(OP_JMP, 0u, 0u, 0u, int(lpc) - int(st.pc)));
     fe_patch_jmp(st, j_done, st.pc);
+    st.temp_top = uint(saved_top);
+}
+
+// In-place reverse `seq.reverse()` for `u8`, 8B scalars, and aggregate elements.
+__attribute__((noinline))
+static void fe_emit_seq_reverse(
+    thread FeState& st,
+    uchar           hdr_reg,
+    uint            esz,
+    bool            is_u8
+) {
+    if (st.temp_top < uint(hdr_reg) + 1u) st.temp_top = uint(hdr_reg) + 1u;
+    uchar r_ptr = fe_alloc_temp(st);
+    uchar r_len = fe_alloc_temp(st);
+    uchar r_z   = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_LOAD64, uint(r_ptr), uint(hdr_reg), 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD64, uint(r_len), uint(hdr_reg), 0u, 8));
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_z), 0u, 0u, 0));
+    fe_emit_seq_reverse_range(st, r_ptr, r_z, r_len, esz, is_u8);
+}
+
+// In-place `seq.rotate_left(k)` / `seq.rotate_right(k)` via 3-reversal algorithm (O(n), O(1) space).
+__attribute__((noinline))
+static void fe_emit_seq_rotate(
+    thread FeState& st,
+    uchar           hdr_reg,
+    uchar           k_reg,
+    uint            esz,
+    bool            is_u8,
+    bool            is_right
+) {
+    uint need = max(uint(hdr_reg), uint(k_reg)) + 1u;
+    if (st.temp_top < need) st.temp_top = need;
+    uchar r_ptr = fe_alloc_temp(st);
+    uchar r_len = fe_alloc_temp(st);
+    uchar r_ok  = fe_alloc_temp(st);
+    uchar r_mid = fe_alloc_temp(st);
+    uchar r_z   = fe_alloc_temp(st);
+    fe_emit(st, encode_insn(OP_LOAD64, uint(r_ptr), uint(hdr_reg), 0u, 0));
+    fe_emit(st, encode_insn(OP_LOAD64, uint(r_len), uint(hdr_reg), 0u, 8));
+    // Bounds check: `k <= len` (Rust panics if `k > len`)
+    fe_emit(st, encode_insn(OP_ULE, uint(r_ok), uint(k_reg), uint(r_len), 0));
+    fe_emit(st, encode_insn(OP_JNZ, uint(r_ok), 0u, 0u, 2));
+    fe_emit(st, encode_insn(OP_TRAP, 0u, 0u, 0u, TRAP_BOUNDS));
+    if (is_right) {
+        fe_emit(st, encode_insn(OP_SUB, uint(r_mid), uint(r_len), uint(k_reg), 0));
+    } else {
+        fe_emit(st, encode_insn(OP_MOV, uint(r_mid), uint(k_reg), 0u, 0));
+    }
+    fe_emit(st, encode_insn(OP_LOAD_IMM, uint(r_z), 0u, 0u, 0));
+    // Skip if mid == 0 || mid == len
+    uint j_zero = st.pc;
+    fe_emit(st, encode_insn(OP_JZ, uint(r_mid), 0u, 0u, 0));
+    fe_emit(st, encode_insn(OP_EQ, uint(r_ok), uint(r_mid), uint(r_len), 0));
+    uint j_full = st.pc;
+    fe_emit(st, encode_insn(OP_JNZ, uint(r_ok), 0u, 0u, 0));
+    fe_emit_seq_reverse_range(st, r_ptr, r_z, r_mid, esz, is_u8);
+    fe_emit_seq_reverse_range(st, r_ptr, r_mid, r_len, esz, is_u8);
+    fe_emit_seq_reverse_range(st, r_ptr, r_z, r_len, esz, is_u8);
+    fe_patch_jmp(st, j_zero, st.pc);
+    fe_patch_jmp(st, j_full, st.pc);
 }
 
 // In-place fill `seq.fill(val)` for `u8`, 8B scalars, and aggregate elements.

@@ -510,3 +510,28 @@ fn main() { println!("{}", f(Flag::A)); }
     let _ = fs::remove_file(&bad);
     assert!(res.is_err(), "guarded match arm must NOT satisfy exhaustiveness");
 }
+
+#[test]
+fn gauntlet_29_aggregate_vec_and_slices() {
+    verify_example_against_rustc("examples/aggregate_vec_and_slices.rs", "aggregate_vec_and_slices");
+}
+
+#[test]
+fn immutable_rotate_and_chunks_exact_mut_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        ("rot_l", "fn f(s: &[i64]) { s.rotate_left(1); } fn main() { let a = [1, 2]; f(&a); }"),
+        ("rot_r", "fn main() { let a = [1, 2, 3]; a.rotate_right(1); }"),
+        (
+            "ce_mut",
+            "fn f(s: &[i64]) { for c in s.chunks_exact_mut(2) { c[0] = 9; } } fn main() { let a = [1, 2]; f(&a); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m26_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected immutability error for {}", tag);
+    }
+}

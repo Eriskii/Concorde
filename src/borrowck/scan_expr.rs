@@ -550,7 +550,14 @@ pub(super) fn cpu_scan_expr(
                 }
                 call_stack[call_sp] = CpuCallFrame {
                     paren_depth,
-                    is_borrow_macro: u32::from(fn_hash == BCK_HASH_ERIS_WRITE_I64 || fn_hash == BCK_HASH_ERIS_FMT_PUSH),
+                    is_borrow_macro: u32::from(matches!(
+                        fn_hash,
+                        BCK_HASH_ERIS_WRITE_I64
+                            | BCK_HASH_ERIS_FMT_PUSH
+                            | BCK_HASH_ERIS_VEC_STRIDE
+                            | BCK_HASH_ERIS_VEC_LOAD
+                            | BCK_HASH_ERIS_VEC_STORE
+                    )),
                     propagate_ref_target: prop_tgt,
                     ..Default::default()
                 };

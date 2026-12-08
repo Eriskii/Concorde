@@ -541,7 +541,7 @@ static void bck_scan_expr(
                 call_stack[call_sp].arg_use_mask = 0UL;
                 call_stack[call_sp].arg_move_mask = 0UL;
                 call_stack[call_sp].paren_depth = paren_depth;
-                call_stack[call_sp].is_borrow_macro = (fn_hash == BCK_HASH_ERIS_WRITE_I64 || fn_hash == BCK_HASH_ERIS_FMT_PUSH) ? 1u : 0u;
+                call_stack[call_sp].is_borrow_macro = (fn_hash == BCK_HASH_ERIS_WRITE_I64 || fn_hash == BCK_HASH_ERIS_FMT_PUSH || fn_hash == BCK_HASH_ERIS_VEC_STRIDE || fn_hash == BCK_HASH_ERIS_VEC_LOAD || fn_hash == BCK_HASH_ERIS_VEC_STORE) ? 1u : 0u;
                 call_stack[call_sp].propagate_ref_target = prop_tgt;
                 call_stack[call_sp].pad0 = 0u;
                 call_sp++;

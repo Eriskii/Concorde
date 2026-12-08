@@ -371,7 +371,9 @@ pub(crate) fn infer_let_turbofish(tokens: &[PreTok]) -> Vec<PreTok> {
                         q += 1;
                     }
                 }
-                if depth == 0 && q + 4 < n && tokens[q].is_punct(">") && tokens[q + 1].is_punct("=") {
+                let closed_ok = tokens[q].is_punct(">") || tokens[q].is_punct(">>");
+                let extra_gt = tokens[q].is_punct(">>");
+                if depth == 0 && q + 4 < n && closed_ok && tokens[q + 1].is_punct("=") {
                     let rhs_start = q + 2;
                     if tokens[rhs_start].kind == PreTokKind::Ident
                         && tokens[rhs_start].text == *ty_name
@@ -386,21 +388,22 @@ pub(crate) fn infer_let_turbofish(tokens: &[PreTok]) -> Vec<PreTok> {
                         for t in &tokens[(lt_pos + 1)..q] {
                             out.push(t.clone());
                         }
+                        if extra_gt {
+                            out.push(PreTok::punct(">"));
+                        }
                         out.push(PreTok::punct(">"));
                         i = rhs_start + 1;
                         continue;
                     }
-                    // Also specialize `let [mut] v: Vec<T> = vec![...];` (expanded to `{ let mut __v = Vec::<i64>::new(); ... }` or `Vec::<i64>::new()`)!
+                    // Also specialize `let [mut] v: Vec<T> = vec![...];` (expanded to `{ let mut __v = Vec::<...>::new(); ... }` or `Vec::<...>::new()`)!
                     if ty_name == "Vec" {
-                        let vec_i64_pos = if rhs_start + 5 < n
+                        let vec_pos = if rhs_start + 3 < n
                             && tokens[rhs_start].is_ident("Vec")
                             && tokens[rhs_start + 1].is_punct("::")
                             && tokens[rhs_start + 2].is_punct("<")
-                            && tokens[rhs_start + 3].is_ident("i64")
-                            && tokens[rhs_start + 4].is_punct(">")
                         {
                             Some(rhs_start)
-                        } else if rhs_start + 10 < n
+                        } else if rhs_start + 8 < n
                             && tokens[rhs_start].kind == PreTokKind::LBrace
                             && tokens[rhs_start + 1].is_ident("let")
                             && tokens[rhs_start + 2].is_ident("mut")
@@ -409,22 +412,49 @@ pub(crate) fn infer_let_turbofish(tokens: &[PreTok]) -> Vec<PreTok> {
                             && tokens[rhs_start + 5].is_ident("Vec")
                             && tokens[rhs_start + 6].is_punct("::")
                             && tokens[rhs_start + 7].is_punct("<")
-                            && tokens[rhs_start + 8].is_ident("i64")
-                            && tokens[rhs_start + 9].is_punct(">")
                         {
                             Some(rhs_start + 5)
                         } else {
                             None
                         };
-                        if let Some(vp) = vec_i64_pos {
-                            for t in &tokens[i..=(vp + 2)] {
-                                out.push(t.clone());
+                        if let Some(vp) = vec_pos {
+                            // Scan balanced `<...>` on the `Vec::<...>` to find its closing `>`
+                            let mut close_gt = vp + 3;
+                            let mut vd = 1usize;
+                            while close_gt < n && vd > 0 {
+                                if tokens[close_gt].is_punct("<") {
+                                    vd += 1;
+                                } else if tokens[close_gt].is_punct(">") {
+                                    vd -= 1;
+                                    if vd == 0 {
+                                        break;
+                                    }
+                                } else if tokens[close_gt].is_punct(">>") {
+                                    if vd <= 2 {
+                                        break;
+                                    }
+                                    vd -= 2;
+                                }
+                                close_gt += 1;
                             }
-                            for t in &tokens[(lt_pos + 1)..q] {
-                                out.push(t.clone());
+                            if close_gt < n && (tokens[close_gt].is_punct(">") || tokens[close_gt].is_punct(">>")) {
+                                for t in &tokens[i..=(vp + 2)] {
+                                    out.push(t.clone());
+                                }
+                                for t in &tokens[(lt_pos + 1)..q] {
+                                    out.push(t.clone());
+                                }
+                                if extra_gt {
+                                    out.push(PreTok::punct(">"));
+                                }
+                                if tokens[close_gt].is_punct(">>") {
+                                    out.push(PreTok::punct(">"));
+                                    i = close_gt + 1;
+                                } else {
+                                    i = close_gt; // resume at `>`
+                                }
+                                continue;
                             }
-                            i = vp + 4; // resume at `>`
-                            continue;
                         }
                     }
                 }

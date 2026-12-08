@@ -161,6 +161,12 @@ const BCK_HASH_SPLIT_AT_MUT: u32 = 0xa95e_3cbc;
 const BCK_HASH_GET_MUT: u32 = 0x4f8c_06ae;
 const BCK_HASH_EXTEND_FROM_SLICE: u32 = 0xfd0c_af53;
 const BCK_HASH_CHUNKS_MUT: u32 = 0x3dc6_ed7a;
+const BCK_HASH_CHUNKS_EXACT: u32 = 0x58ae_5b97;
+const BCK_HASH_CHUNKS_EXACT_MUT: u32 = 0x862c_a3ee;
+const BCK_HASH_ROTATE_LEFT: u32 = 0x2839_d9c6;
+const BCK_HASH_ROTATE_RIGHT: u32 = 0xd4e9_0c7b;
+const BCK_HASH_SWAP_REMOVE: u32 = 0xa410_a1af;
+const BCK_HASH_DEDUP: u32 = 0xe91c_f76f;
 const BCK_HASH_PUSH_BACK: u32 = 0xd87b_08d5;
 const BCK_HASH_PUSH_FRONT: u32 = 0x869b_9bc1;
 const BCK_HASH_POP_FRONT: u32 = 0xcd40_a8e0;
@@ -191,6 +197,9 @@ const BCK_HASH_ASSERT_NE: u32 = 0xb5ad_13b9;
 const BCK_HASH_DBG: u32 = 0xc64c_b42c;
 const BCK_HASH_ERIS_WRITE_I64: u32 = 0xe5db_0862;
 const BCK_HASH_ERIS_FMT_PUSH: u32 = 0xbbaa_532d;
+const BCK_HASH_ERIS_VEC_STRIDE: u32 = 0x8bd4_7df3;
+const BCK_HASH_ERIS_VEC_LOAD: u32 = 0xdc2c_715e;
+const BCK_HASH_ERIS_VEC_STORE: u32 = 0xe9cb_40af;
 
 // --- Flat `#[repr(C)]` GPU Structs (1:1 parity with `src/shaders/borrowck.metal`) ---
 

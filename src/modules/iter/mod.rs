@@ -11,7 +11,7 @@ mod walk;
 
 use super::pretok::{PreTok, PreTokKind, lex_pre_tokens};
 
-pub(crate) use lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind};
+pub(crate) use lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, is_simple_lvalue_toks};
 pub(crate) use parse::{parse_iter_closure, parse_opt_turbofish};
 pub(crate) use walk::desugar_iterator_chains;
 
@@ -28,6 +28,8 @@ pub(crate) enum IterBaseKind {
     Windows,
     Chunks,
     ChunksMut,
+    ChunksExact,
+    ChunksExactMut,
     BTreeMapIter,
     BTreeMapKeys,
     BTreeMapValues,

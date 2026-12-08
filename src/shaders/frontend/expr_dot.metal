@@ -100,10 +100,6 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
                 st.temp_top = max(floor_r, uint(r_fat) + 1u);
             } else {
                 TypeDesc ety = fe_vec_elem_ty(st, deref_obj);
-                if (ety.kind == FE_TY_U8) {
-                    fe_set_err(st, ERR_TYPE_MISMATCH, member_tok);
-                    return false;
-                }
                 uchar r_fat = fe_alloc_temp(st);
                 uchar r_ptr = fe_alloc_temp(st);
                 uchar r_len = fe_alloc_temp(st);
@@ -139,11 +135,11 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
             uint esz = 1u;
             if (is_vec_split) {
                 TypeDesc vet = fe_vec_elem_ty(st, deref_obj);
-                if (fe_ty_is_aggregate(vet) || vet.kind == FE_TY_U8) {
+                if (fe_ty_is_aggregate(vet)) {
                     fe_set_err(st, ERR_TYPE_MISMATCH, member_tok);
                     return false;
                 }
-                esz = 8u;
+                esz = fe_elem_stride(vet, st.structs, st.enums);
             } else if (deref_obj.kind != FE_TY_STR && !fe_is_string_struct(st, obj.ty)) {
                 TypeDesc ety = fe_ty_elem(deref_obj);
                 if (fe_ty_is_aggregate(ety)) {
@@ -200,7 +196,8 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
               member_hash == FE_HASH_SPLIT_ONCE || member_hash == FE_HASH_RSPLIT_ONCE))) {
             bool is_u8 = (deref_obj.kind == FE_TY_STR || fe_is_string_struct(st, obj.ty) ||
                           ((deref_obj.kind == FE_TY_SLICE || deref_obj.kind == FE_TY_ARRAY) &&
-                           fe_ty_elem(deref_obj).kind == FE_TY_U8));
+                           fe_ty_elem(deref_obj).kind == FE_TY_U8) ||
+                          (deref_obj.kind == FE_TY_STRUCT && fe_vec_elem_ty(st, deref_obj).kind == FE_TY_U8));
             uint bi = FE_BI_STARTS_WITH;
             if (member_hash == FE_HASH_ENDS_WITH)         bi = FE_BI_ENDS_WITH;
             else if (member_hash == FE_HASH_CONTAINS)     bi = FE_BI_CONTAINS;
@@ -254,7 +251,7 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
              (deref_obj.kind == FE_TY_STRUCT && fe_vec_elem_ty(st, deref_obj).kind != FE_TY_UNKNOWN))) {
             bool is_vec_seq = (deref_obj.kind == FE_TY_STRUCT);
             TypeDesc elem_ty = is_vec_seq ? fe_vec_elem_ty(st, deref_obj) : fe_ty_elem(deref_obj);
-            bool is_u8 = (!is_vec_seq && elem_ty.kind == FE_TY_U8);
+            bool is_u8 = (elem_ty.kind == FE_TY_U8);
             if (member_hash == FE_HASH_IS_SORTED) {
                 if (!fe_ty_is_int(elem_ty) && elem_ty.kind != FE_TY_BOOL && elem_ty.kind != FE_TY_F64) {
                     fe_set_err(st, ERR_TYPE_MISMATCH, member_tok);
@@ -361,10 +358,14 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
             return true;
         }
 
-        // Built-in mutable slice/array in-place methods: `swap(a, b)`, `reverse()`, `fill(val)`
-        if ((deref_obj.kind == FE_TY_SLICE || deref_obj.kind == FE_TY_ARRAY) &&
-            (member_hash == FE_HASH_SWAP || member_hash == FE_HASH_REVERSE ||
-             member_hash == FE_HASH_FILL)) {
+        // Built-in mutable slice/array/Vec in-place methods: `swap(a, b)`, `reverse()`, `fill(val)`, `rotate_left(k)`, `rotate_right(k)`
+        if (((deref_obj.kind == FE_TY_SLICE || deref_obj.kind == FE_TY_ARRAY) &&
+             (member_hash == FE_HASH_SWAP || member_hash == FE_HASH_REVERSE ||
+              member_hash == FE_HASH_FILL || member_hash == FE_HASH_ROTATE_LEFT ||
+              member_hash == FE_HASH_ROTATE_RIGHT)) ||
+            (deref_obj.kind == FE_TY_STRUCT && fe_vec_elem_ty(st, deref_obj).kind != FE_TY_UNKNOWN &&
+             (member_hash == FE_HASH_FILL || member_hash == FE_HASH_ROTATE_LEFT ||
+              member_hash == FE_HASH_ROTATE_RIGHT))) {
             bool can_mut = (deref_obj.kind == FE_TY_SLICE)
                 ? fe_ty_is_mut_slice(deref_obj)
                 : ((obj.ty.kind == FE_TY_REF) ? fe_ty_is_mut_ref(obj.ty) : (obj.is_mut != 0));
@@ -372,7 +373,7 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
                 fe_set_err(st, ERR_IMMUTABLE_ASSIGN, member_tok);
                 return false;
             }
-            TypeDesc elem_ty = fe_ty_elem(deref_obj);
+            TypeDesc elem_ty = (deref_obj.kind == FE_TY_STRUCT) ? fe_vec_elem_ty(st, deref_obj) : fe_ty_elem(deref_obj);
             uint esz = fe_elem_stride(elem_ty, st.structs, st.enums);
             bool is_u8 = (elem_ty.kind == FE_TY_U8);
             if (member_hash == FE_HASH_REVERSE) {
@@ -401,7 +402,10 @@ static bool fe_parse_expr_dot(thread FeState& st, thread FeExprCtx& ex) {
                 ex.expect_operand = false;
                 return true;
             }
-            uint bi = (member_hash == FE_HASH_SWAP) ? FE_BI_SEQ_SWAP : FE_BI_SEQ_FILL;
+            uint bi = FE_BI_SEQ_SWAP;
+            if (member_hash == FE_HASH_FILL) bi = FE_BI_SEQ_FILL;
+            else if (member_hash == FE_HASH_ROTATE_LEFT) bi = FE_BI_SEQ_ROTATE_LEFT;
+            else if (member_hash == FE_HASH_ROTATE_RIGHT) bi = FE_BI_SEQ_ROTATE_RIGHT;
             ex.val_top--;
             uchar call_dst = fe_alloc_temp(st);
             uchar arg_base = uchar(st.temp_top);

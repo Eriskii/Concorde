@@ -135,6 +135,12 @@ constant uint BCK_HASH_SPLIT_AT_MUT      = 0xa95e3cbcu;
 constant uint BCK_HASH_GET_MUT           = 0x4f8c06aeu;
 constant uint BCK_HASH_EXTEND_FROM_SLICE = 0xfd0caf53u;
 constant uint BCK_HASH_CHUNKS_MUT        = 0x3dc6ed7au;
+constant uint BCK_HASH_CHUNKS_EXACT      = 0x58ae5b97u;
+constant uint BCK_HASH_CHUNKS_EXACT_MUT  = 0x862ca3eeu;
+constant uint BCK_HASH_ROTATE_LEFT       = 0x2839d9c6u;
+constant uint BCK_HASH_ROTATE_RIGHT      = 0xd4e90c7bu;
+constant uint BCK_HASH_SWAP_REMOVE       = 0xa410a1afu;
+constant uint BCK_HASH_DEDUP             = 0xe91cf76fu;
 constant uint BCK_HASH_POP_FIRST         = 0xec1fe6d9u;
 constant uint BCK_HASH_POP_LAST          = 0xe97a8ee1u;
 constant uint BCK_HASH_RETAIN            = 0x88bcc57cu;
@@ -164,8 +170,11 @@ constant uint BCK_HASH_ASSERT    = 0xa5655c7bu;
 constant uint BCK_HASH_ASSERT_EQ = 0xd1be88eeu;
 constant uint BCK_HASH_ASSERT_NE = 0xb5ad13b9u;
 constant uint BCK_HASH_DBG       = 0xc64cb42cu;
-constant uint BCK_HASH_ERIS_WRITE_I64 = 0xe5db0862u;
-constant uint BCK_HASH_ERIS_FMT_PUSH  = 0xbbaa532du;
+constant uint BCK_HASH_ERIS_WRITE_I64  = 0xe5db0862u;
+constant uint BCK_HASH_ERIS_FMT_PUSH   = 0xbbaa532du;
+constant uint BCK_HASH_ERIS_VEC_STRIDE = 0x8bd47df3u;
+constant uint BCK_HASH_ERIS_VEC_LOAD   = 0xdc2c715eu;
+constant uint BCK_HASH_ERIS_VEC_STORE  = 0xe9cb40afu;
 
 // --- Shared Flat GPU Structs (exact 1:1 layout with src/borrowck.rs) ---
 
@@ -310,6 +319,8 @@ inline bool bck_is_mutating_std_method(uint h) {
         || h == BCK_HASH_EXTEND || h == BCK_HASH_SWAP || h == BCK_HASH_REVERSE || h == BCK_HASH_FILL
         || h == BCK_HASH_AS_MUT_SLICE || h == BCK_HASH_SPLIT_AT_MUT || h == BCK_HASH_GET_MUT
         || h == BCK_HASH_EXTEND_FROM_SLICE || h == BCK_HASH_CHUNKS_MUT
+        || h == BCK_HASH_CHUNKS_EXACT_MUT || h == BCK_HASH_ROTATE_LEFT || h == BCK_HASH_ROTATE_RIGHT
+        || h == BCK_HASH_SWAP_REMOVE || h == BCK_HASH_DEDUP
         || h == BCK_HASH_PUSH_BACK || h == BCK_HASH_PUSH_FRONT
         || h == BCK_HASH_POP_FRONT || h == BCK_HASH_POP_BACK
         || h == BCK_HASH_FRONT_MUT || h == BCK_HASH_BACK_MUT

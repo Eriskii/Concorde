@@ -603,10 +603,11 @@ static void bck_extract_single_fn(
                        tokens[iter_start + 1u].kind == TOK_DOT &&
                        tokens[iter_start + 2u].kind == TOK_IDENT) {
                 uint mh = tokens[iter_start + 2u].data;
-                bool is_mut_iter = (mh == BCK_HASH_ITER_MUT || mh == BCK_HASH_CHUNKS_MUT);
+                bool is_mut_iter = (mh == BCK_HASH_ITER_MUT || mh == BCK_HASH_CHUNKS_MUT || mh == BCK_HASH_CHUNKS_EXACT_MUT);
                 bool is_imm_iter = (mh == BCK_HASH_ITER || mh == BCK_HASH_BYTES || mh == BCK_HASH_CHARS ||
                                     mh == BCK_HASH_LINES || mh == BCK_HASH_SPLIT_WHITESPACE ||
-                                    mh == BCK_HASH_SPLIT || mh == BCK_HASH_WINDOWS || mh == BCK_HASH_CHUNKS);
+                                    mh == BCK_HASH_SPLIT || mh == BCK_HASH_WINDOWS ||
+                                    mh == BCK_HASH_CHUNKS || mh == BCK_HASH_CHUNKS_EXACT);
                 if ((is_mut_iter || is_imm_iter) && iter_pt != BCK_NO_PT) {
                     uint col_var = bck_lookup_var(ctx, facts.num_vars, tokens[iter_start].data);
                     if (col_var < BCK_MAX_VARS) {

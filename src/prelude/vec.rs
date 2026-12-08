@@ -12,9 +12,14 @@ impl<T> Vec<T> {
         Self { ptr: 0, len: 0, cap: 0 }
     }
     pub fn with_capacity(cap: usize) -> Self {
-        let c = cap as i64;
-        let ptr = if c > 0 { __eris_alloc(c * 8) } else { 0 };
-        Self { ptr: ptr, len: 0, cap: c }
+        let mut v = Self { ptr: 0, len: 0, cap: 0 };
+        if cap > 0 {
+            let c = cap as i64;
+            let esz = __eris_vec_stride(&v);
+            v.ptr = __eris_alloc(c * esz);
+            v.cap = c;
+        }
+        v
     }
     pub fn len(&self) -> usize {
         self.len as usize
@@ -28,8 +33,9 @@ impl<T> Vec<T> {
     pub fn push(&mut self, val: T) {
         if self.len >= self.cap {
             let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
-            let old_bytes = self.cap * 8;
-            let new_bytes = new_cap * 8;
+            let esz = __eris_vec_stride(self);
+            let old_bytes = self.cap * esz;
+            let new_bytes = new_cap * esz;
             let new_ptr = if self.ptr == 0 {
                 __eris_alloc(new_bytes)
             } else {
@@ -38,7 +44,7 @@ impl<T> Vec<T> {
             self.ptr = new_ptr;
             self.cap = new_cap;
         }
-        __eris_store64(self.ptr, self.len * 8, val as i64);
+        __eris_vec_store(self, self.len, val);
         self.len += 1;
     }
     pub fn pop(&mut self) -> T {
@@ -46,19 +52,19 @@ impl<T> Vec<T> {
             __eris_trap(1);
         }
         self.len -= 1;
-        __eris_load64(self.ptr, self.len * 8) as T
+        __eris_vec_load(self, self.len)
     }
     pub fn get(&self, idx: i64) -> T {
         if idx < 0 || idx >= self.len {
             __eris_trap(1);
         }
-        __eris_load64(self.ptr, idx * 8) as T
+        __eris_vec_load(self, idx)
     }
     pub fn set(&mut self, idx: i64, val: T) {
         if idx < 0 || idx >= self.len {
             __eris_trap(1);
         }
-        __eris_store64(self.ptr, idx * 8, val as i64);
+        __eris_vec_store(self, idx, val);
     }
     pub fn clear(&mut self) {
         self.len = 0;
@@ -76,8 +82,9 @@ impl<T> Vec<T> {
             while new_cap < need {
                 new_cap *= 2;
             }
-            let old_bytes = self.cap * 8;
-            let new_bytes = new_cap * 8;
+            let esz = __eris_vec_stride(self);
+            let old_bytes = self.cap * esz;
+            let new_bytes = new_cap * esz;
             let new_ptr = if self.ptr == 0 {
                 __eris_alloc(new_bytes)
             } else {
@@ -94,7 +101,7 @@ impl<T> Vec<T> {
         } else {
             self.reserve((nl - self.len) as usize);
             while self.len < nl {
-                __eris_store64(self.ptr, self.len * 8, val as i64);
+                __eris_vec_store(self, self.len, val);
                 self.len += 1;
             }
         }
@@ -105,22 +112,86 @@ impl<T> Vec<T> {
         if ia < 0 || ia >= self.len || ib < 0 || ib >= self.len {
             __eris_trap(1);
         }
-        let va = __eris_load64(self.ptr, ia * 8);
-        let vb = __eris_load64(self.ptr, ib * 8);
-        __eris_store64(self.ptr, ia * 8, vb);
-        __eris_store64(self.ptr, ib * 8, va);
+        let va = __eris_vec_load(self, ia);
+        let vb = __eris_vec_load(self, ib);
+        __eris_vec_store(self, ia, vb);
+        __eris_vec_store(self, ib, va);
     }
     pub fn reverse(&mut self) {
         let mut lo: i64 = 0;
         let mut hi: i64 = self.len - 1;
         while lo < hi {
-            let va = __eris_load64(self.ptr, lo * 8);
-            let vb = __eris_load64(self.ptr, hi * 8);
-            __eris_store64(self.ptr, lo * 8, vb);
-            __eris_store64(self.ptr, hi * 8, va);
+            let va = __eris_vec_load(self, lo);
+            let vb = __eris_vec_load(self, hi);
+            __eris_vec_store(self, lo, vb);
+            __eris_vec_store(self, hi, va);
             lo += 1;
             hi -= 1;
         }
+    }
+    pub fn insert(&mut self, index: usize, val: T) {
+        let idx = index as i64;
+        if idx < 0 || idx > self.len {
+            __eris_trap(1);
+        }
+        self.reserve(1);
+        let mut k = self.len;
+        while k > idx {
+            let prev = __eris_vec_load(self, k - 1);
+            __eris_vec_store(self, k, prev);
+            k -= 1;
+        }
+        __eris_vec_store(self, idx, val);
+        self.len += 1;
+    }
+    pub fn remove(&mut self, index: usize) -> T {
+        let idx = index as i64;
+        if idx < 0 || idx >= self.len {
+            __eris_trap(1);
+        }
+        let out = __eris_vec_load(self, idx);
+        let mut k = idx;
+        let last = self.len - 1;
+        while k < last {
+            let nxt = __eris_vec_load(self, k + 1);
+            __eris_vec_store(self, k, nxt);
+            k += 1;
+        }
+        self.len = last;
+        out
+    }
+    pub fn swap_remove(&mut self, index: usize) -> T {
+        let idx = index as i64;
+        if idx < 0 || idx >= self.len {
+            __eris_trap(1);
+        }
+        let out = __eris_vec_load(self, idx);
+        let last = self.len - 1;
+        if idx < last {
+            let tail = __eris_vec_load(self, last);
+            __eris_vec_store(self, idx, tail);
+        }
+        self.len = last;
+        out
+    }
+    pub fn dedup(&mut self) {
+        if self.len <= 1 {
+            return;
+        }
+        let mut w: i64 = 1;
+        let mut r: i64 = 1;
+        while r < self.len {
+            let cur = __eris_vec_load(self, r);
+            let prev = __eris_vec_load(self, w - 1);
+            if cur != prev {
+                if w != r {
+                    __eris_vec_store(self, w, cur);
+                }
+                w += 1;
+            }
+            r += 1;
+        }
+        self.len = w;
     }
     pub fn extend_from_slice(&mut self, other: &[T]) {
         let n = other.len();

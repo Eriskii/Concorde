@@ -324,6 +324,21 @@ pub(crate) fn inject_prelude_tokens(tokens: &[PreTok]) -> (Vec<PreTok>, bool, St
                                 if name == "Some" && i + 2 < n {
                                     if tokens[i + 2].is_ident("true") || tokens[i + 2].is_ident("false") {
                                         Some(vec![PreTok::ident("bool")])
+                                    } else if tokens[i + 2].kind == PreTokKind::String {
+                                        Some(vec![PreTok::punct("&"), PreTok::ident("str")])
+                                    } else if tokens[i + 2].kind == PreTokKind::Char {
+                                        Some(vec![PreTok::ident("char")])
+                                    } else if tokens[i + 2].is_ident("String")
+                                        && i + 3 < n
+                                        && tokens[i + 3].is_punct("::")
+                                    {
+                                        Some(vec![PreTok::ident("String")])
+                                    } else if tokens[i + 2].kind == PreTokKind::Ident
+                                        && i + 3 < n
+                                        && tokens[i + 3].kind == PreTokKind::LBrace
+                                        && tokens[i + 2].text.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                                    {
+                                        Some(vec![PreTok::ident(&tokens[i + 2].text)])
                                     } else if tokens[i + 2].is_punct("&") {
                                         if i + 3 < n && tokens[i + 3].is_ident("mut") {
                                             Some(vec![PreTok::punct("&"), PreTok::ident("mut"), PreTok::ident("i64")])

@@ -393,7 +393,8 @@ pub(crate) fn expand_builtin_macro(name: &str, args: &[PreTok]) -> Result<Vec<Pr
                 if val_expr.is_empty() || count_expr.is_empty() {
                     return Err("invalid `vec![val; n]` syntax".to_string());
                 }
-                let mut out = lex_pre_tokens("{ let mut __v = Vec::<i64>::new(); let __val = (")?;
+                let elem_ty = infer_vec_macro_elem_ty(val_expr);
+                let mut out = lex_pre_tokens(&format!("{{ let mut __v = Vec::<{}>::new(); let __val = (", elem_ty))?;
                 out.extend(val_expr.iter().cloned());
                 out.extend(lex_pre_tokens("); let __n = (")?);
                 out.extend(count_expr.iter().cloned());
@@ -401,7 +402,8 @@ pub(crate) fn expand_builtin_macro(name: &str, args: &[PreTok]) -> Result<Vec<Pr
                 return Ok(out);
             }
             let elems = split_top_level_commas(args);
-            let mut out = lex_pre_tokens("{ let mut __v = Vec::<i64>::new();")?;
+            let elem_ty = elems.first().map(|e| infer_vec_macro_elem_ty(e)).unwrap_or_else(|| "i64".to_string());
+            let mut out = lex_pre_tokens(&format!("{{ let mut __v = Vec::<{}>::new();", elem_ty))?;
             for elem in elems {
                 out.push(PreTok::ident("__v"));
                 out.push(PreTok::punct("."));
@@ -432,4 +434,73 @@ pub(crate) fn expand_builtin_macro(name: &str, args: &[PreTok]) -> Result<Vec<Pr
         }
         _ => Err(format!("unknown builtin macro `{}!`", name)),
     }
+}
+
+/// Infer element type for `vec![e0, ...]` / `vec![val; n]` from the first element expression.
+/// Falls back to `i64` (and `desugar_let_turbofish` overrides with explicit `let v: Vec<T>`).
+fn infer_vec_macro_elem_ty(elem: &[PreTok]) -> String {
+    if elem.is_empty() {
+        return "i64".to_string();
+    }
+    if elem.len() == 1 {
+        let t = &elem[0];
+        if t.kind == PreTokKind::String {
+            return "&str".to_string();
+        }
+        if t.kind == PreTokKind::Char {
+            return "char".to_string();
+        }
+        if t.kind == PreTokKind::Ident && (t.text == "true" || t.text == "false") {
+            return "bool".to_string();
+        }
+        if t.kind == PreTokKind::Int {
+            for suf in ["u8", "u32", "u64", "usize", "i32", "i64", "isize", "f64", "f32"] {
+                if t.text.ends_with(suf) {
+                    return if suf == "f32" { "f64".to_string() } else { suf.to_string() };
+                }
+            }
+            if t.text.contains('.') || t.text.contains('e') || t.text.contains('E') {
+                return "f64".to_string();
+            }
+        }
+    }
+    // Negative float / suffixed int: `-1.5`, `-3i32`
+    if elem.len() == 2 && elem[0].is_punct("-") {
+        return infer_vec_macro_elem_ty(&elem[1..]);
+    }
+    // Struct literal `Point { ... }` or `String::from(...)`
+    if elem.len() >= 2 && elem[0].kind == PreTokKind::Ident {
+        if elem[1].kind == PreTokKind::LBrace && elem[0].text.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            return elem[0].text.clone();
+        }
+        if elem[0].text == "String" && elem[1].is_punct("::") {
+            return "String".to_string();
+        }
+        if elem[0].text == "Some"
+            && elem[1].kind == PreTokKind::LParen
+            && elem.last().is_some_and(|t| t.kind == PreTokKind::RParen)
+        {
+            let inner = infer_vec_macro_elem_ty(&elem[2..elem.len() - 1]);
+            return format!("Option<{}>", inner);
+        }
+    }
+    // Tuple literal `(a, b, ...)`
+    if elem.len() >= 4
+        && elem[0].kind == PreTokKind::LParen
+        && elem.last().is_some_and(|t| t.kind == PreTokKind::RParen)
+    {
+        let parts = split_top_level_commas(&elem[1..elem.len() - 1]);
+        if parts.len() >= 2 && parts.len() <= 4 {
+            let tys: Vec<String> = parts.iter().map(|p| infer_vec_macro_elem_ty(p)).collect();
+            return format!("({})", tys.join(", "));
+        }
+    }
+    // Trailing `as T` cast
+    if elem.len() >= 3 && elem[elem.len() - 2].is_ident("as") && elem[elem.len() - 1].kind == PreTokKind::Ident {
+        let t = elem[elem.len() - 1].text.as_str();
+        if matches!(t, "u8" | "u32" | "u64" | "usize" | "i32" | "i64" | "isize" | "f64" | "bool" | "char") {
+            return t.to_string();
+        }
+    }
+    "i64".to_string()
 }

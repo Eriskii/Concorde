@@ -479,7 +479,15 @@ static TypeDesc fe_parse_tuple_type(
         if (count >= FE_MAX_TUPLE_ELEMS) { err_code = ERR_STACK_OVERFLOW; break; }
         bool eref = false;
         bool emut = false;
-        if (tokens[pos].kind == TOK_AMP) {
+        TypeDesc ety = fe_ty_unknown();
+        if (tokens[pos].kind == TOK_AMP_AMP) {
+            uint sp = pos + 1u;
+            if (sp < limit && tokens[sp].kind == TOK_IDENT && tokens[sp].data == FE_HASH_STR) {
+                pos = sp + 1u;
+                ety = fe_ty_make_ref(fe_ty_str(), false);
+            }
+        }
+        if (ety.kind == FE_TY_UNKNOWN && tokens[pos].kind == TOK_AMP) {
             eref = true;
             pos++;
             if (pos < limit && tokens[pos].kind == TOK_APOSTROPHE) {
@@ -487,9 +495,14 @@ static TypeDesc fe_parse_tuple_type(
                 if (pos < limit && tokens[pos].kind == TOK_IDENT) pos++;
             }
             if (pos < limit && tokens[pos].kind == TOK_KW_MUT) { emut = true; pos++; }
+            if (pos < limit && tokens[pos].kind == TOK_AMP && pos + 1u < limit &&
+                tokens[pos + 1u].kind == TOK_IDENT && tokens[pos + 1u].data == FE_HASH_STR) {
+                pos += 2u;
+                ety = fe_ty_make_ref(fe_ty_str(), emut);
+            }
         }
-        TypeDesc ety = fe_ty_unknown();
-        if (eref && pos < limit && tokens[pos].kind == TOK_IDENT && tokens[pos].data == FE_HASH_STR) {
+        if (ety.kind != FE_TY_UNKNOWN) {
+        } else if (eref && pos < limit && tokens[pos].kind == TOK_IDENT && tokens[pos].data == FE_HASH_STR) {
             pos++;
             ety = fe_ty_str();
         } else if (eref && pos < limit && tokens[pos].kind == TOK_LBRACKET) {

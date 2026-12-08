@@ -651,7 +651,7 @@ pub(super) fn try_desugar_col_extend(
         let mut pre = Vec::new();
         let mut ad_body = Vec::new();
         let needs_lbl = chain_needs_nested_break_label(&chain);
-        let prep = prepare_driver(&chain.driver, None, needs_lbl, uid, &mut pre);
+        let prep = prepare_driver(&chain.driver, None, needs_lbl, col_kinds, uid, &mut pre);
         let break_lbl = prep.break_lbl.as_deref();
         let (cur_val, was_mapped, open_nested) =
             emit_iter_adapters(&chain, prep.init_val, break_lbl, uid, &mut pre, &mut ad_body);

@@ -8,6 +8,7 @@ mod float_ext;
 mod fmt_ext;
 mod generic_infer;
 mod lower;
+mod map_bool_ext;
 mod slice_ext;
 mod sugar;
 mod types;
@@ -102,6 +103,14 @@ pub(super) fn desugar_comb_expr(
         // `__eris_col_ext_push` / `__eris_map_ext_insert` from collection `.extend(iter)` (Milestone 44)
         if (expr[i].is_ident("__eris_col_ext_push") || expr[i].is_ident("__eris_map_ext_insert"))
             && let Some((lowered, end)) = array_ext::try_lower_col_extend_helpers(expr, i, vars, fn_sigs, uid)
+        {
+            out.extend(lowered);
+            i = end;
+            continue;
+        }
+        // `__eris_vec_splice(v, range, rep)` emitted by `iter::cmp_ext` (Milestone 46)
+        if expr[i].is_ident("__eris_vec_splice")
+            && let Some((lowered, end)) = map_bool_ext::try_lower_vec_splice_helper(expr, i, vars, fn_sigs, uid)
         {
             out.extend(lowered);
             i = end;

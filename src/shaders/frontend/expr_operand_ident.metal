@@ -141,6 +141,7 @@ static bool fe_parse_expr_operand_ident(
                    (member_hash == FE_HASH_UPPER_MIN || member_hash == FE_HASH_UPPER_MAX ||
                     member_hash == FE_HASH_UPPER_BITS || member_hash == FE_HASH_INFINITY ||
                     member_hash == FE_HASH_NEG_INFINITY || member_hash == FE_HASH_NAN ||
+                    member_hash == FE_HASH_MIN_POSITIVE || member_hash == FE_HASH_EPSILON ||
                     member_hash == FE_HASH_REPLACEMENT_CHARACTER)) {
             uint clo = 0u, chi = 0u;
             TypeDesc cty = fe_ty_unknown();
@@ -168,6 +169,8 @@ static bool fe_parse_expr_operand_ident(
                 else if (member_hash == FE_HASH_NAN) { clo = 0u; chi = 0x7FF80000u; cty = fe_ty_f64(); }
                 else if (member_hash == FE_HASH_UPPER_MAX) { clo = 0xFFFFFFFFu; chi = 0x7FEFFFFFu; cty = fe_ty_f64(); }
                 else if (member_hash == FE_HASH_UPPER_MIN) { clo = 0xFFFFFFFFu; chi = 0xFFEFFFFFu; cty = fe_ty_f64(); }
+                else if (member_hash == FE_HASH_MIN_POSITIVE) { clo = 0u; chi = 0x00100000u; cty = fe_ty_f64(); }
+                else if (member_hash == FE_HASH_EPSILON) { clo = 0u; chi = 0x3CB00000u; cty = fe_ty_f64(); }
             } else if (prefix_hash == FE_HASH_CHAR) {
                 if (member_hash == FE_HASH_UPPER_MAX) { clo = 0x10FFFFu; chi = 0u; cty = fe_ty_char(); }
                 else if (member_hash == FE_HASH_REPLACEMENT_CHARACTER) { clo = 0xFFFDu; chi = 0u; cty = fe_ty_char(); }

@@ -795,13 +795,9 @@ pub(crate) fn infer_expr_ty(
                         out.push(PreTok::punct(">"));
                         Some(out)
                     }),
-                    "pop_first" | "pop_last" => cur_ty.and_then(|t| {
-                        let (_, _, inner) = strip_ref_ty(&t);
-                        let args = extract_generic_args(inner, "BTreeSet")?;
-                        let mut out = vec![PreTok::ident("Option"), PreTok::punct("<")];
-                        out.extend(args[0].iter().cloned());
-                        out.push(PreTok::punct(">"));
-                        Some(out)
+                    "then" | "then_some" | "first_key_value" | "last_key_value" | "get_key_value" | "pop_first"
+                    | "pop_last" | "splice" => cur_ty.and_then(|t| {
+                        super::map_bool_ext::infer_map_bool_ty(mname, &t, &expr[after_tf + 1..end - 1], vars, fn_sigs)
                     }),
                     "first" | "last" => cur_ty.and_then(|t| {
                         let (_, _, inner) = strip_ref_ty(&t);

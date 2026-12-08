@@ -286,7 +286,7 @@ pub fn __eris_fmt_spec_f64_fixed(
     let mant = bits & 0x000F_FFFF_FFFF_FFFFu64;
     if exp_bits == 0x7FFu64 {
         if mant != 0u64 {
-            __eris_fmt_spec_num_pad(out, "", "NaN", false, fill, align, width);
+            __eris_fmt_spec_num_pad(out, "", "NaN", zero_pad, fill, align, width);
             return;
         }
         let sp = if neg {
@@ -296,7 +296,7 @@ pub fn __eris_fmt_spec_f64_fixed(
         } else {
             ""
         };
-        __eris_fmt_spec_num_pad(out, sp, "inf", false, fill, align, width);
+        __eris_fmt_spec_num_pad(out, sp, "inf", zero_pad, fill, align, width);
         return;
     }
     let prefix = if neg {
@@ -478,5 +478,194 @@ pub fn __eris_fmt_spec_f64_fixed(
             }
         }
     }
+    __eris_fmt_spec_num_pad(out, prefix, body.as_str(), zero_pad, fill, align, width);
+}
+
+pub fn __eris_fmt_spec_push_i64_raw(out: &mut String, v: i64) {
+    let mut mag: u64 = if v < 0 {
+        out.push_byte(45u8);
+        (0u64).wrapping_sub(v as u64)
+    } else {
+        v as u64
+    };
+    if mag == 0u64 {
+        out.push_byte(48u8);
+        return;
+    }
+    let mut buf: [u8; 24] = [0u8; 24];
+    let mut n: usize = 0;
+    while mag > 0u64 {
+        buf[n] = 48u8 + ((mag % 10u64) as u8);
+        mag /= 10u64;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push_byte(buf[n]);
+    }
+}
+
+pub fn __eris_fmt_spec_f64_exp(
+    out: &mut String,
+    x: f64,
+    prec_in: i64,
+    upper: bool,
+    sign_plus: bool,
+    zero_pad: bool,
+    fill: u32,
+    align: u8,
+    width: usize,
+) {
+    let bits = x.to_bits();
+    let neg = (bits >> 63u64) != 0u64;
+    let exp_bits = (bits >> 52u64) & 0x7FFu64;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    if exp_bits == 0x7FFu64 {
+        if mant != 0u64 {
+            __eris_fmt_spec_num_pad(out, "", "NaN", zero_pad, fill, align, width);
+            return;
+        }
+        let sp = if neg {
+            "-"
+        } else if sign_plus {
+            "+"
+        } else {
+            ""
+        };
+        __eris_fmt_spec_num_pad(out, sp, "inf", zero_pad, fill, align, width);
+        return;
+    }
+    let prefix = if neg {
+        "-"
+    } else if sign_plus {
+        "+"
+    } else {
+        ""
+    };
+    let e_ch: u8 = if upper { 69u8 } else { 101u8 };
+    let mut body = String::with_capacity(if prec_in > 0 { (prec_in as usize) + 16 } else { 32 });
+    if exp_bits == 0u64 && mant == 0u64 {
+        body.push_byte(48u8);
+        if prec_in > 0 {
+            body.push_byte(46u8);
+            __eris_fmt_spec_push_fill(&mut body, 48u32, prec_in as usize);
+        }
+        body.push_byte(e_ch);
+        body.push_byte(48u8);
+        __eris_fmt_spec_num_pad(out, prefix, body.as_str(), zero_pad, fill, align, width);
+        return;
+    }
+    let e = if exp_bits == 0u64 { -1074i64 } else { (exp_bits as i64) - 1075i64 };
+    let f = if exp_bits == 0u64 { mant } else { (1u64 << 52u64) | mant };
+    if prec_in < 0 {
+        let unequal = exp_bits > 1u64 && mant == 0u64;
+        let mut digits: [u8; 24] = [0u8; 24];
+        let (nd, k) = __eris_dragon4_digits(f, e, unequal, &mut digits);
+        body.push_byte(digits[0]);
+        if nd > 1 {
+            body.push_byte(46u8);
+            let mut i: usize = 1;
+            while i < nd {
+                body.push_byte(digits[i]);
+                i += 1;
+            }
+        }
+        body.push_byte(e_ch);
+        __eris_fmt_spec_push_i64_raw(&mut body, k - 1i64);
+        __eris_fmt_spec_num_pad(out, prefix, body.as_str(), zero_pad, fill, align, width);
+        return;
+    }
+    let prec = prec_in as usize;
+    let mut r: [u64; 44] = [0u64; 44];
+    let mut s: [u64; 44] = [0u64; 44];
+    let mut tmp: [u64; 44] = [0u64; 44];
+    let mut nr: usize = 0;
+    let mut ns: usize = 0;
+    if e >= 0 {
+        nr = __eris_bi_shl(&mut r, __eris_bi_set(&mut r, f), e as usize);
+        ns = __eris_bi_set(&mut s, 1u64);
+    } else {
+        nr = __eris_bi_set(&mut r, f);
+        ns = __eris_bi_shl(&mut s, __eris_bi_set(&mut s, 1u64), (-e) as usize);
+    }
+    let bl = (63u32 - f.leading_zeros()) as i64;
+    let mut k = ((e + bl) * 78913i64) >> 18i64;
+    if k < 0 {
+        let ku = (-k) as usize;
+        nr = __eris_bi_shl(&mut r, __eris_bi_mul_pow5(&mut r, nr, ku), ku);
+    } else if k > 0 {
+        let ku = k as usize;
+        ns = __eris_bi_shl(&mut s, __eris_bi_mul_pow5(&mut s, ns, ku), ku);
+    }
+    while __eris_bi_cmp(&r, nr, &s, ns) >= 0 {
+        ns = __eris_bi_mul_u32(&mut s, ns, 10u64);
+        k += 1;
+    }
+    loop {
+        __eris_bi_copy(&mut tmp, &r, nr);
+        let nt = __eris_bi_mul_u32(&mut tmp, nr, 10u64);
+        if __eris_bi_cmp(&tmp, nt, &s, ns) < 0 {
+            nr = __eris_bi_mul_u32(&mut r, nr, 10u64);
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut need_u = prec + 1;
+    if need_u > 380 {
+        need_u = 380;
+    }
+    let mut digs: [u8; 384] = [0u8; 384];
+    let mut idx: usize = 0;
+    while idx < need_u {
+        nr = __eris_bi_mul_u32(&mut r, nr, 10u64);
+        let mut d: u8 = 0;
+        while __eris_bi_cmp(&r, nr, &s, ns) >= 0 {
+            nr = __eris_bi_sub(&mut r, nr, &s, ns);
+            d += 1;
+        }
+        digs[idx] = d;
+        idx += 1;
+    }
+    __eris_bi_copy(&mut tmp, &r, nr);
+    let nt2 = __eris_bi_shl(&mut tmp, nr, 1);
+    let cm = __eris_bi_cmp(&tmp, nt2, &s, ns);
+    let round_up = cm > 0 || (cm == 0 && (digs[need_u - 1] & 1u8) != 0u8);
+    let mut carry_out = false;
+    if round_up {
+        let mut ci = need_u;
+        carry_out = true;
+        while ci > 0 && carry_out {
+            ci -= 1;
+            if digs[ci] < 9u8 {
+                digs[ci] += 1u8;
+                carry_out = false;
+            } else {
+                digs[ci] = 0u8;
+            }
+        }
+        if carry_out {
+            k += 1;
+        }
+    }
+    if carry_out {
+        body.push_byte(49u8);
+        if prec > 0 {
+            body.push_byte(46u8);
+            __eris_fmt_spec_push_fill(&mut body, 48u32, prec);
+        }
+    } else {
+        body.push_byte(48u8 + digs[0]);
+        if prec > 0 {
+            body.push_byte(46u8);
+            let mut j: usize = 1;
+            while j <= prec {
+                body.push_byte(if j < need_u { 48u8 + digs[j] } else { 48u8 });
+                j += 1;
+            }
+        }
+    }
+    body.push_byte(e_ch);
+    __eris_fmt_spec_push_i64_raw(&mut body, k - 1i64);
     __eris_fmt_spec_num_pad(out, prefix, body.as_str(), zero_pad, fill, align, width);
 }

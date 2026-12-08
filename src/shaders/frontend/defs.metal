@@ -215,6 +215,8 @@ constant uint FE_HASH_UPPER_MAX     = 0x1c599279u;
 constant uint FE_HASH_UPPER_BITS    = 0x4e9646b9u;
 constant uint FE_HASH_INFINITY      = 0x870b68b9u;
 constant uint FE_HASH_NEG_INFINITY  = 0x2d63e6fau;
+constant uint FE_HASH_MIN_POSITIVE  = 0x94fb92abu;
+constant uint FE_HASH_EPSILON       = 0x8fcce5fdu;
 constant uint FE_HASH_NAN           = 0xb1cbbedau;
 
 constant uint FE_BI_PRINT_I64 = 0u;

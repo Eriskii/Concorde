@@ -489,7 +489,35 @@ pub(crate) fn parse_fn_param_bindings(param_slice: &[PreTok]) -> Vec<(String, Ve
         return Vec::new();
     }
     let mut out = Vec::new();
-    for rp in split_top_level_commas(param_slice) {
+    // Split params on top-level commas while respecting both `()[]{}` AND generic `<A, B>` angle brackets.
+    let mut raw_params: Vec<&[PreTok]> = Vec::new();
+    let mut start = 0usize;
+    let mut d = 0usize;
+    let mut angle = 0usize;
+    for (idx, t) in param_slice.iter().enumerate() {
+        if Delim::from_open(t.kind).is_some() {
+            d += 1;
+        } else if matches!(t.kind, PreTokKind::RParen | PreTokKind::RBracket | PreTokKind::RBrace) {
+            d = d.saturating_sub(1);
+        } else if d == 0 {
+            if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct(">") {
+                angle = angle.saturating_sub(1);
+            } else if t.is_punct(">>") {
+                angle = angle.saturating_sub(2);
+            } else if angle == 0 && t.is_punct(",") {
+                if idx > start {
+                    raw_params.push(&param_slice[start..idx]);
+                }
+                start = idx + 1;
+            }
+        }
+    }
+    if start < param_slice.len() {
+        raw_params.push(&param_slice[start..]);
+    }
+    for rp in raw_params {
         let mut colon = None;
         let mut pd = 0usize;
         for (idx, t) in rp.iter().enumerate() {

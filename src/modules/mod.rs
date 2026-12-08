@@ -44,7 +44,7 @@ use flatten::flatten_module_tokens;
 use iter::desugar_iterator_chains;
 use macros::expand_macro_tokens;
 use prelude::inject_prelude_tokens;
-use syntax_desugar::{hoist_complex_generic_args, infer_let_turbofish};
+use syntax_desugar::{hoist_complex_generic_args, infer_let_turbofish, strip_const_fn_qualifiers};
 
 /// Full Track 3A preprocessing pipeline on a single source string.
 pub fn preprocess_source(src: &str) -> Result<String, String> {
@@ -67,6 +67,7 @@ pub fn preprocess_source_with_meta(src: &str) -> Result<(String, Vec<u32>), Stri
     }
     let tokens = synthesize_derived_defaults(&tokens);
     let tokens = strip_attributes(&tokens);
+    let tokens = strip_const_fn_qualifiers(&tokens);
     let tokens = flatten_module_tokens(&tokens)?;
     let tokens = let_else::desugar_let_else(&tokens);
     let tokens = desugar_iterator_chains(&tokens);

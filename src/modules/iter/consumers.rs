@@ -201,7 +201,7 @@ pub(crate) fn lower_iter_consumer_chain(
 
     let active_driver = driver_override.as_ref().unwrap_or(&chain.driver);
     let needs_lbl = chain_needs_nested_break_label(chain);
-    let prep = prepare_driver(active_driver, None, needs_lbl, uid, &mut pre);
+    let prep = prepare_driver(active_driver, None, needs_lbl, col_kinds, uid, &mut pre);
     let break_lbl = prep.break_lbl.as_deref();
     let brk = match break_lbl {
         Some(l) => format!("break {};", l),
@@ -875,6 +875,19 @@ pub(crate) fn lower_iter_consumer_chain(
             loop_body.extend(cur_val.materialize_expr());
             loop_body.extend(lex_pre_tokens(");").unwrap());
             post.push(PreTok::ident(&res));
+        }
+        IterConsumer::IterCmp(cmp_kind, rhs_toks) => {
+            super::cmp_ext::lower_iter_cmp_consumer(
+                *cmp_kind,
+                rhs_toks,
+                &cur_val,
+                &brk,
+                col_kinds,
+                uid,
+                &mut pre,
+                &mut loop_body,
+                &mut post,
+            );
         }
     }
 

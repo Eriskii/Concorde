@@ -1,8 +1,6 @@
 inline bool fe_is_addr_taken(thread const FeState& st, uint hash) {
-    for (uint i = 0u; i < st.addr_taken_count; i++) {
-        if (st.addr_taken_hashes[i] == hash) return true;
-    }
-    return false;
+    uint idx = (hash >> 5) & (FE_ADDR_TAKEN_WORDS - 1u);
+    return ((st.addr_taken_bits[idx] >> (hash & 31u)) & 1u) != 0u;
 }
 
 inline int fe_find_field(thread const FeState& st, uint struct_id, uint field_hash) {

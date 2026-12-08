@@ -1,5 +1,7 @@
 //! Driver loop synthesis (`SingleFor`, `ChainFor`, `ZipRangeFor`, `ZipCharWhile`, `BTree*`, `CharIndices`, `RSplit`, `SplitN`, `RSplitN`).
 
+use std::collections::HashMap;
+
 use super::lower_helpers::{emit_closure_eval_block, emit_iter_pat_bind, prepare_zip_side};
 use super::parse::parse_iter_closure;
 use super::{IterBaseKind, IterDriver, IterVal, SimpleIterSrc};
@@ -203,6 +205,7 @@ pub(crate) fn prepare_driver(
     driver: &IterDriver,
     user_label: Option<&str>,
     needs_nested_lbl: bool,
+    col_kinds: &HashMap<String, &'static str>,
     uid: &mut usize,
     pre: &mut Vec<PreTok>,
 ) -> PreparedDriver {
@@ -461,6 +464,10 @@ pub(crate) fn prepare_driver(
                 super::gen_iter::try_prepare_gen_driver(src, init_var.clone(), outer_lbl.clone(), uid, pre)
             {
                 gen_drv
+            } else if let Some(m46_drv) =
+                super::cmp_ext::try_prepare_m46_driver(src, init_var.clone(), outer_lbl.clone(), col_kinds, uid, pre)
+            {
+                m46_drv
             } else {
                 PreparedDriver {
                     init_val: IterVal::Var(init_var.clone(), src.kind.is_ref_item()),
@@ -644,7 +651,7 @@ pub(crate) fn prepare_driver(
             };
             let any_var = format!("__it_cyca_{}", *uid);
             *uid += 1;
-            let inner_prep = prepare_driver(inner_drv, None, false, uid, pre);
+            let inner_prep = prepare_driver(inner_drv, None, false, col_kinds, uid, pre);
             PreparedDriver {
                 init_val: inner_prep.init_val,
                 break_lbl: Some(lbl.clone()),

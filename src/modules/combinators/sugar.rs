@@ -82,6 +82,7 @@ pub(super) fn is_sugar_method_name(name: &str) -> bool {
             | "chunks_exact"
             | "rchunks_exact"
     ) || super::float_ext::is_float_ext_method_name(name)
+        || super::map_bool_ext::is_map_bool_ext_method_name(name)
 }
 
 fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
@@ -105,11 +106,12 @@ fn is_sugar_call_at(tokens: &[PreTok], dot_pos: usize) -> bool {
     }
     match mname {
         "sort" | "take" | "concat" | "first" | "last" | "first_mut" | "last_mut" | "split_first" | "split_last"
-        | "split_first_mut" | "split_last_mut" | "clone" => argc == 0,
-        "resize_with" | "binary_search_by_key" | "replace_range" => argc == 2,
+        | "split_first_mut" | "split_last_mut" | "clone" | "first_key_value" | "last_key_value" | "pop_first"
+        | "pop_last" => argc == 0,
+        "resize_with" | "binary_search_by_key" | "replace_range" | "splice" => argc == 2,
         "replacen" => argc == 3,
         "find" | "rfind" | "map" => argc == 1 && parse_iter_closure(inner).is_some_and(|cl| cl.params.len() == 1),
-        "fill_with" => argc == 1 && parse_iter_closure(inner).is_some_and(|cl| cl.params.is_empty()),
+        "fill_with" | "then" => argc == 1 && parse_iter_closure(inner).is_some_and(|cl| cl.params.is_empty()),
         "chunks_exact" | "rchunks_exact" => {
             argc == 1
                 && after + 4 <= n
@@ -627,6 +629,9 @@ pub(super) fn try_lower_sugar_chain(
             return Some(res);
         }
         if let Some(res) = super::float_ext::try_lower_float_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
+            return Some(res);
+        }
+        if let Some(res) = super::map_bool_ext::try_lower_map_bool_ext_sugar(tokens, recv, cur, vars, fn_sigs, uid) {
             return Some(res);
         }
 

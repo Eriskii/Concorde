@@ -122,9 +122,8 @@ struct FeState {
     uchar    uf_parent[FE_MAX_TY_VARS];
     TypeDesc uf_ty[FE_MAX_TY_VARS];
 
-    // Address-taken local variable hashes (pre-scanned once per function)
-    uint addr_taken_count;
-    uint addr_taken_hashes[FE_MAX_ADDR_TAKEN];
+    // Address-taken local variable 512-bit O(1) bitset (pre-scanned once per function; never overflows!)
+    uint addr_taken_bits[FE_ADDR_TAKEN_WORDS];
 
     // Local closures table (inline-evaluated with zero extra GPU passes and full local capture!)
     uint         closure_count;

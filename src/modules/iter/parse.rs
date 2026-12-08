@@ -30,7 +30,9 @@ pub(crate) fn classify_iter_base_method(name: &str) -> Option<(IterBaseKind, usi
         "rsplit_terminator" => Some((IterBaseKind::RSplitTerminator, 1)),
         "match_indices" => Some((IterBaseKind::MatchIndices, 1)),
         "split_inclusive" => Some((IterBaseKind::SliceSplitInclusive, 1)),
+        "chunk_by" => Some((IterBaseKind::SliceChunkBy, 1)),
         "drain" => Some((IterBaseKind::Drain, 1)),
+        "splice" => Some((IterBaseKind::VecSplice, 2)),
         "union" => Some((IterBaseKind::HashSetUnion, 1)),
         "intersection" => Some((IterBaseKind::HashSetIntersection, 1)),
         "difference" => Some((IterBaseKind::HashSetDifference, 1)),
@@ -57,6 +59,12 @@ pub(crate) fn refine_iter_base_kind(
     }
     if matches!(bk, IterBaseKind::RSplit) && parse_iter_closure(inner_arg).is_some_and(|cl| cl.params.len() == 1) {
         return IterBaseKind::SliceRSplit;
+    }
+    if matches!(bk, IterBaseKind::SplitN | IterBaseKind::RSplitN) {
+        let sp = split_iter_call_args(inner_arg);
+        if sp.len() == 2 && parse_iter_closure(&sp[1]).is_some_and(|cl| cl.params.len() == 1) {
+            return if bk == IterBaseKind::SplitN { IterBaseKind::SliceSplitN } else { IterBaseKind::SliceRSplitN };
+        }
     }
     if matches!(bk, IterBaseKind::SliceSplitInclusive)
         && parse_iter_closure(inner_arg).is_none_or(|cl| cl.params.len() != 1)
@@ -841,6 +849,15 @@ pub(crate) fn try_parse_iter_chain(
             }
             "last" if want_consumer && tf.is_none() && parts.is_empty() => {
                 consumer = Some(IterConsumer::Last);
+                cur = after_call;
+                break;
+            }
+            m if want_consumer
+                && tf.is_none()
+                && parts.len() == 1
+                && let Some(ck) = super::cmp_ext::IterCmpKind::from_method(m) =>
+            {
+                consumer = Some(IterConsumer::IterCmp(ck, parts[0].clone()));
                 cur = after_call;
                 break;
             }

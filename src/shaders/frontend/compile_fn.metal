@@ -84,7 +84,9 @@ kernel void fe_compile_functions(
     st.pinned_temp_floor = 0u;
     st.max_regs = 0u;
     st.uf_count = 0u;
-    st.addr_taken_count = 0u;
+    for (uint ai = 0u; ai < FE_ADDR_TAKEN_WORDS; ai++) {
+        st.addr_taken_bits[ai] = 0u;
+    }
     st.closure_count = 0u;
 
     uint sig_err = (hdr.flags >> 24) & 0xFFu;
@@ -101,19 +103,19 @@ kernel void fe_compile_functions(
         for (uint q = hdr.body_tok + 1u; q + 1u < hdr.end_tok; q++) {
             if (tokens[q].kind == TOK_AMP) {
                 uint pk = tokens[q - 1u].kind;
-                bool after_expr = (pk == TOK_IDENT || pk == TOK_INT || pk == TOK_INT_U64 ||
-                                   pk == TOK_INT_U32 || pk == TOK_INT_U8 || pk == TOK_INT_I32 ||
-                                   pk == TOK_FLOAT || pk == TOK_CHAR || pk == TOK_STRING ||
-                                   pk == TOK_KW_TRUE || pk == TOK_KW_FALSE || pk == TOK_KW_SELF_VAL ||
-                                   pk == TOK_RPAREN || pk == TOK_RBRACKET);
-                if (after_expr) continue;
+                bool skip_amp = (pk == TOK_IDENT || pk == TOK_INT || pk == TOK_INT_U64 ||
+                                 pk == TOK_INT_U32 || pk == TOK_INT_U8 || pk == TOK_INT_I32 ||
+                                 pk == TOK_FLOAT || pk == TOK_CHAR || pk == TOK_STRING ||
+                                 pk == TOK_KW_TRUE || pk == TOK_KW_FALSE || pk == TOK_KW_SELF_VAL ||
+                                 pk == TOK_RPAREN || pk == TOK_RBRACKET ||
+                                 pk == TOK_COLON || pk == TOK_ARROW);
+                if (skip_amp) continue;
                 uint r = q + 1u;
                 if (r < hdr.end_tok && tokens[r].kind == TOK_KW_MUT) r++;
                 if (r < hdr.end_tok && (tokens[r].kind == TOK_IDENT || fe_is_self_val(tokens[r]))) {
                     uint h = fe_is_self_val(tokens[r]) ? FE_HASH_SELF : tokens[r].data;
-                    if (!fe_is_addr_taken(st, h) && st.addr_taken_count < FE_MAX_ADDR_TAKEN) {
-                        st.addr_taken_hashes[st.addr_taken_count++] = h;
-                    }
+                    uint wi = (h >> 5) & (FE_ADDR_TAKEN_WORDS - 1u);
+                    st.addr_taken_bits[wi] |= (1u << (h & 31u));
                 }
             }
         }

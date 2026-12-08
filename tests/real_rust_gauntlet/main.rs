@@ -846,3 +846,35 @@ fn immutable_m44_mut_and_move_errors() {
         assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
     }
 }
+
+#[test]
+fn gauntlet_39_sci_fmt_constfn_iter_cmp_splice() {
+    verify_example_against_rustc("examples/sci_fmt_constfn_iter_cmp_splice.rs", "sci_fmt_constfn_iter_cmp_splice");
+}
+
+#[test]
+fn immutable_m46_mut_errors() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/gauntlet_bins");
+    fs::create_dir_all(&dir).unwrap();
+    for (tag, snippet) in [
+        (
+            "btreemap_pop_first_immut",
+            "use std::collections::BTreeMap; fn main() { let m: BTreeMap<i64, i64> = BTreeMap::new(); let _ = m.pop_first(); }",
+        ),
+        (
+            "btreemap_pop_last_immut",
+            "use std::collections::BTreeMap; fn main() { let m: BTreeMap<i64, i64> = BTreeMap::new(); let _ = m.pop_last(); }",
+        ),
+        ("vec_splice_immut", "fn main() { let v: Vec<i64> = vec![1, 2, 3]; v.splice(0..1, [9]); }"),
+        (
+            "vec_splice_aliased",
+            "fn main() { let mut v: Vec<i64> = vec![1, 2, 3]; let r = &v; v.splice(0..1, [9]); println!(\"{}\", r.len()); }",
+        ),
+    ] {
+        let bad = dir.join(format!("bad_m46_{}.rs", tag));
+        fs::write(&bad, snippet).unwrap();
+        let res = compile_full_verbatim_pipeline(&bad, true);
+        let _ = fs::remove_file(&bad);
+        assert!(res.is_err(), "expected borrowck/immutability error for {}", tag);
+    }
+}

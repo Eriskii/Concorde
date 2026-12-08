@@ -274,3 +274,52 @@ fn test_m44_fmt_specs_derive_debug_extend_and_slice_methods_desugar() {
     assert!(!out.contains(".extend_from_within("), "extend_from_within must be desugared:\n{}", out);
     assert!(!out.contains(".remainder("), "remainder must be desugared:\n{}", out);
 }
+
+#[test]
+fn test_m46_sci_fmt_constfn_iter_cmp_splice_desugar() {
+    let src = r#"
+        use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+        pub const fn add_c(a: i64, b: i64) -> i64 { a + b }
+        fn demo(
+            mut v: Vec<i64>,
+            mut bm: BTreeMap<i64, i64>,
+            hm: HashMap<&str, i64>,
+            dq: VecDeque<i64>,
+            bs: BTreeSet<i64>,
+        ) -> i64 {
+            let _s = format!("{:e} {:.2E} {:?} {:?} {:?}", 1234.5f64, 0.005f64, dq, bs, bm);
+            let _o1 = (add_c(1, 2) > 0).then(|| 42i64);
+            let _o2 = (false).then_some(7i64);
+            let a = [1i64, 2, 3];
+            let b = [1i64, 2, 4];
+            let _eq = a.iter().eq(b.iter());
+            let _ord = a.iter().cmp(b.iter());
+            let _cb = a.chunk_by(|x, y| x <= y).count();
+            let _sn = a.splitn(2, |&x| x == 2).count();
+            let _rsn = a.rsplitn(2, |&x| x == 2).count();
+            let _fk = bm.first_key_value();
+            let _lk = bm.last_key_value();
+            let _gk = bm.get_key_value(&1);
+            let _hk = hm.get_key_value(&"k");
+            let _pf = bm.pop_first();
+            let _pl = bm.pop_last();
+            let _rem: Vec<i64> = v.splice(0..1, [9i64, 10]).collect();
+            v.len() as i64
+        }
+    "#;
+    let out = preprocess_source(src).expect("M46 desugar must succeed");
+    assert!(!out.contains("const fn"), "const fn qualifier must be normalized:\n{}", out);
+    assert!(out.contains("__eris_fmt_spec_f64_exp("), "expected f64 scientific helper:\n{}", out);
+    assert!(!out.contains(".then("), "bool::then must be lowered:\n{}", out);
+    assert!(!out.contains(".then_some("), "bool::then_some must be lowered:\n{}", out);
+    assert!(!out.contains(".chunk_by("), "slice::chunk_by must be lowered:\n{}", out);
+    assert!(!out.contains(".splitn("), "slice::splitn must be lowered:\n{}", out);
+    assert!(!out.contains(".rsplitn("), "slice::rsplitn must be lowered:\n{}", out);
+    assert!(!out.contains(".first_key_value("), "first_key_value must be lowered:\n{}", out);
+    assert!(!out.contains(".last_key_value("), "last_key_value must be lowered:\n{}", out);
+    assert!(!out.contains(".get_key_value("), "get_key_value must be lowered:\n{}", out);
+    assert!(!out.contains(".pop_first("), "BTreeMap::pop_first must be lowered:\n{}", out);
+    assert!(!out.contains(".pop_last("), "BTreeMap::pop_last must be lowered:\n{}", out);
+    assert!(!out.contains(".splice("), "Vec::splice must be lowered:\n{}", out);
+    assert!(!out.contains("__eris_vec_splice("), "__eris_vec_splice helper must be lowered:\n{}", out);
+}

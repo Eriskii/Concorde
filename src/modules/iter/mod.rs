@@ -4,6 +4,7 @@
 //! `.skip()`, `.rev()`, `.copied()`, `.collect()`, `.fold()`, `.sum()`, `.find()`, `.any()`, `.all()`,
 //! plus in-place `Vec::retain`.
 
+mod cmp_ext;
 mod consumers;
 mod gen_iter;
 mod lower;
@@ -37,8 +38,12 @@ pub(crate) enum IterBaseKind {
     SliceSplit,
     SliceRSplit,
     SliceSplitInclusive,
+    SliceChunkBy,
+    SliceSplitN,
+    SliceRSplitN,
     Drain,
     StrDrain,
+    VecSplice,
     Windows,
     Chunks,
     ChunksMut,
@@ -125,8 +130,12 @@ impl IterBaseKind {
                     | IterBaseKind::SliceSplit
                     | IterBaseKind::SliceRSplit
                     | IterBaseKind::SliceSplitInclusive
+                    | IterBaseKind::SliceChunkBy
+                    | IterBaseKind::SliceSplitN
+                    | IterBaseKind::SliceRSplitN
                     | IterBaseKind::Drain
                     | IterBaseKind::StrDrain
+                    | IterBaseKind::VecSplice
                     | IterBaseKind::RChunks
                     | IterBaseKind::RChunksExact
                     | IterBaseKind::HashMapIter
@@ -164,6 +173,7 @@ impl IterBaseKind {
                 | IterBaseKind::IterMut
                 | IterBaseKind::Drain
                 | IterBaseKind::StrDrain
+                | IterBaseKind::VecSplice
                 | IterBaseKind::Bytes
                 | IterBaseKind::Chars
                 | IterBaseKind::CharIndices
@@ -196,7 +206,10 @@ impl IterBaseKind {
             | IterBaseKind::RChunksExact
             | IterBaseKind::SliceSplit
             | IterBaseKind::SliceRSplit
-            | IterBaseKind::SliceSplitInclusive => "&[i64]",
+            | IterBaseKind::SliceSplitInclusive
+            | IterBaseKind::SliceChunkBy
+            | IterBaseKind::SliceSplitN
+            | IterBaseKind::SliceRSplitN => "&[i64]",
             _ => "i64",
         }
     }
@@ -255,6 +268,7 @@ pub(crate) enum IterConsumer {
     MaxByKey(IterClosure),
     Nth(Vec<PreTok>),
     Last,
+    IterCmp(cmp_ext::IterCmpKind, Vec<PreTok>),
 }
 
 #[derive(Clone, Debug)]

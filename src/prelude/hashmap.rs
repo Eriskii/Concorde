@@ -293,4 +293,22 @@ impl<K, V, RefV, RefMutV> HashMap<K, V, RefV, RefMutV> {
         __eris_store8(self.states, slot as i64, 2);
         self.len -= 1;
     }
+    pub fn __eris_find_slot(&self, key: &K) -> i64 {
+        if self.len == 0 {
+            return -1i64;
+        }
+        let h = __eris_hash_key(key) as i64;
+        let mask = self.cap - 1;
+        let mut idx = h & mask;
+        loop {
+            let st = __eris_load8(self.states, idx);
+            if st == 0 {
+                return -1i64;
+            }
+            if st == 1 && __eris_load64(self.hashes, idx * 8) == h && __eris_slot_eq(self.keys, idx, key) {
+                return idx;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
 }

@@ -65,6 +65,10 @@ pub(super) fn desugar_iter_expr(
             let lowered = lower_iter_consumer_chain(&chain, None, uid, col_kinds);
             hoisted.push(PreTok::ident("let"));
             hoisted.push(PreTok::ident(&tmp));
+            if let Some(kt) = super::cmp_ext::consumer_known_ret_ty(chain.consumer.as_ref()) {
+                hoisted.push(PreTok::punct(":"));
+                hoisted.push(PreTok::ident(kt));
+            }
             hoisted.push(PreTok::punct("="));
             hoisted.extend(lowered);
             hoisted.push(PreTok::punct(";"));
@@ -339,7 +343,7 @@ pub(super) fn desugar_iter_block(
                         let mut pre = Vec::new();
                         let mut ad_body = Vec::new();
                         let needs_lbl = chain_needs_nested_break_label(&chain);
-                        let prep = prepare_driver(&chain.driver, user_lbl, needs_lbl, uid, &mut pre);
+                        let prep = prepare_driver(&chain.driver, user_lbl, needs_lbl, &col_kinds, uid, &mut pre);
                         let break_lbl = prep.break_lbl.as_deref();
                         let (cur_val, _, open_nested) =
                             emit_iter_adapters(&chain, prep.init_val, break_lbl, uid, &mut pre, &mut ad_body);
@@ -637,7 +641,16 @@ pub(super) fn desugar_iter_block(
                 }
                 if let Some(chain) = try_parse_iter_chain(rhs, 0, true, &col_kinds) {
                     if chain.end == rhs.len() {
-                        out.extend_from_slice(&stmt[..=ep]);
+                        if hint_ty.is_none()
+                            && let Some(kt) = super::cmp_ext::consumer_known_ret_ty(chain.consumer.as_ref())
+                        {
+                            out.extend_from_slice(&stmt[..ep]);
+                            out.push(PreTok::punct(":"));
+                            out.push(PreTok::ident(kt));
+                            out.push(stmt[ep].clone());
+                        } else {
+                            out.extend_from_slice(&stmt[..=ep]);
+                        }
                         out.extend(lower_iter_consumer_chain(&chain, hint_ty, uid, &col_kinds));
                         if has_semi {
                             out.push(body[st_end].clone());

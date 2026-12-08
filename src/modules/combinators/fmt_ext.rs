@@ -57,7 +57,8 @@ fn parse_fmt_spec(raw: &str) -> FmtSpec {
         i += 1;
     }
     let mut zero_pad = false;
-    if i < n && chars[i] == '0' && !(i + 1 < n && matches!(chars[i + 1], '.' | '?' | 'x' | 'X' | 'b' | 'o')) {
+    if i < n && chars[i] == '0' && !(i + 1 < n && matches!(chars[i + 1], '.' | '?' | 'x' | 'X' | 'b' | 'o' | 'e' | 'E'))
+    {
         zero_pad = true;
         i += 1;
     }
@@ -495,6 +496,71 @@ fn emit_debug_fmt_into(
         buf.push_byte_stmt(93, out);
         return;
     }
+    // `VecDeque<T>` -> `[e0, e1, ...]` and `BTreeSet<T>` -> `{e0, e1, ...}` (sorted!)
+    let col_seq: Option<(Vec<PreTok>, u8, u8)> = if let Some(dargs) = extract_generic_args(base_ty, "VecDeque")
+        && !dargs.is_empty()
+    {
+        Some((dargs[0].clone(), 91u8, 93u8))
+    } else if let Some(sargs) = extract_generic_args(base_ty, "BTreeSet")
+        && !sargs.is_empty()
+    {
+        Some((sargs[0].clone(), 123u8, 125u8))
+    } else {
+        None
+    };
+    if let Some((elem_ty_vec, open_b, close_b)) = col_seq {
+        let elem_ty = elem_ty_vec.as_slice();
+        let sv = bind_borrowed_ref(expr, refs, uid, out);
+        let iv = format!("__eris_di_{}", *uid);
+        *uid += 1;
+        buf.push_byte_stmt(open_b, out);
+        out.extend(
+            lex_pre_tokens(&format!("let mut {}: usize = 0; while {} < {}.len() {{ if {} > 0 {{", iv, iv, sv, iv))
+                .unwrap(),
+        );
+        buf.push_str_stmt(", ", out);
+        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        let elem_e = lex_pre_tokens(&format!("{}.__eris_ref_at({})", sv, iv)).unwrap();
+        let mut ref_elem_ty = vec![PreTok::punct("&")];
+        ref_elem_ty.extend(elem_ty.iter().cloned());
+        emit_debug_fmt_into(buf, &elem_e, &ref_elem_ty, fn_sigs, uid, out);
+        out.extend(lex_pre_tokens(&format!("{} += 1; }}", iv)).unwrap());
+        buf.push_byte_stmt(close_b, out);
+        return;
+    }
+    // `BTreeMap<K, V>` -> `{k0: v0, k1: v1, ...}` (deterministic sorted key order!)
+    if let Some(margs) = extract_generic_args(base_ty, "BTreeMap")
+        && margs.len() >= 2
+    {
+        let k_ty = margs[0].as_slice();
+        let v_ty = margs[1].as_slice();
+        let mv = bind_borrowed_ref(expr, refs, uid, out);
+        let iv = format!("__eris_di_{}", *uid);
+        let kv = format!("__eris_dk_{}", *uid);
+        *uid += 1;
+        buf.push_byte_stmt(123, out);
+        out.extend(
+            lex_pre_tokens(&format!("let mut {}: usize = 0; while {} < {}.len() {{ if {} > 0 {{", iv, iv, mv, iv))
+                .unwrap(),
+        );
+        buf.push_str_stmt(", ", out);
+        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        // Zero-copy reference directly into BTreeMap's heap key slot!
+        out.extend(lex_pre_tokens(&format!("let {}: &", kv)).unwrap());
+        out.extend(k_ty.iter().cloned());
+        out.extend(lex_pre_tokens(&format!(" = __eris_raw_ref({}.keys + ({} as i64) * 64i64);", mv, iv)).unwrap());
+        let mut ref_k_ty = vec![PreTok::punct("&")];
+        ref_k_ty.extend(k_ty.iter().cloned());
+        emit_debug_fmt_into(buf, &[PreTok::ident(&kv)], &ref_k_ty, fn_sigs, uid, out);
+        buf.push_str_stmt(": ", out);
+        let val_e = lex_pre_tokens(&format!("{}.__eris_val_ref_at({})", mv, iv)).unwrap();
+        let mut ref_v_ty = vec![PreTok::punct("&")];
+        ref_v_ty.extend(v_ty.iter().cloned());
+        emit_debug_fmt_into(buf, &val_e, &ref_v_ty, fn_sigs, uid, out);
+        out.extend(lex_pre_tokens(&format!("{} += 1; }}", iv)).unwrap());
+        buf.push_byte_stmt(125, out);
+        return;
+    }
     // Tuples `()` and `(T0, T1, ...)`
     if let Some(elems) = split_tuple_elem_tys(base_ty) {
         if elems.is_empty() {
@@ -660,6 +726,30 @@ pub(super) fn try_lower_fmt_spec_call(
             lex_pre_tokens(&format!(
                 ") as u64, {}u32, {}u64, {}, {}, {}, {}u32, {}u8, {});",
                 bits, base, upper, spec.alt, spec.zero_pad, spec.fill, spec.align, spec.width
+            ))
+            .unwrap(),
+        );
+        if let Some(ref bv) = print_buf_var {
+            out.extend(
+                lex_pre_tokens(&format!("__eris_write_str({b}.as_str().as_ptr(), {b}.len());", b = bv)).unwrap(),
+            );
+        }
+        out.push(PreTok::synth(PreTokKind::RBrace, "}"));
+        return Some((out, end));
+    }
+
+    // Scientific float notation (`{:e}`, `{:E}`, `{:.Ne}`, `{:.NE}`, `{:+.Ne}`, `{:0W.Ne}`).
+    if matches!(spec.kind, 'e' | 'E') && base_ty.len() == 1 && matches!(base_ty[0].text.as_str(), "f64" | "f32") {
+        let upper = spec.kind == 'E';
+        out.push(PreTok::ident("__eris_fmt_spec_f64_exp"));
+        out.push(PreTok::synth(PreTokKind::LParen, "("));
+        out.extend(buf.call_arg.iter().cloned());
+        out.push(PreTok::punct(","));
+        out.extend(deref_expr(&expr_l, refs));
+        out.extend(
+            lex_pre_tokens(&format!(
+                ", {}i64, {}, {}, {}, {}u32, {}u8, {});",
+                spec.prec, upper, spec.sign_plus, spec.zero_pad, spec.fill, spec.align, spec.width
             ))
             .unwrap(),
         );

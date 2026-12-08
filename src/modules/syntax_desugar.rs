@@ -531,3 +531,21 @@ pub(crate) fn desugar_destructured_let_ctrl(tokens: &[PreTok], uid: &mut usize) 
     }
     out
 }
+
+/// Normalize `const fn` / `pub const fn` / `pub(crate) const fn` declarations to `fn`
+/// (preserving `const NAME: T = ...;` items and `*const T` raw pointer types untouched).
+pub(crate) fn strip_const_fn_qualifiers(tokens: &[PreTok]) -> Vec<PreTok> {
+    let n = tokens.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if tokens[i].is_ident("const")
+            && i + 1 < n
+            && tokens[i + 1].is_ident("fn")
+            && (i == 0 || !tokens[i - 1].is_punct("*"))
+        {
+            continue;
+        }
+        out.push(tokens[i].clone());
+    }
+    out
+}

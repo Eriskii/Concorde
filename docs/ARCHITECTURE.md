@@ -153,7 +153,8 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 3. **Parsing on the GPU:** the grammar is bytecode (assembled by a Rust DSL) run by a pushdown interpreter, one
    thread per unit, explicit stack in device memory (grows, then reports). Units are files, large `{}` item lists
    and item-aligned ~32-token chunks, processed in levels inside one command buffer. Bodies (fn bodies, const
-   initializers, array lengths, discriminants) are opaque leaves listed in a body table, parsed later on demand.
+   initializers, array lengths, discriminants) are opaque leaves listed in a body table, parsed later on demand
+   by `parse_bodies` (long bodies are cut at statement, argument and arm boundaries into parallel units).
    The interpreter is latency-bound (~220 ns per grammar instruction per thread), so long units dominate.
 4. Oracle: `syn` (full) parses the same file; both ASTs print to a canonical s-expression form and must match.
    Files `syn` rejects (some nightly syntax) are reported separately, not skipped silently.
@@ -174,7 +175,7 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 
 1. **The boot window** (approved 2026-12-08). Until the device exists and its clocks have ramped, the GPU is
    slow or unavailable, so all CPU cores run the early stages: read, lex (`eris_lex::cpu`, 2.8 ms for
-   core+alloc+std), header-parse (`eris_syntax::cpu`, 2.7 ms), module loading and cfg (`eris-load`), and
+   core+alloc+std), header-parse (`eris_syntax::cpu`, 2-4 ms), module loading and cfg (`eris-load`), and
    whatever else wins there. They write into page-aligned memory that is wrapped as Metal buffers without a copy.
    CPU versions are Rust (never C++) and byte-identical to the GPU versions, enforced by tests. Whatever finishes
    fastest wins.

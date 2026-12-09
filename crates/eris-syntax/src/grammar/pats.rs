@@ -1,6 +1,7 @@
 //! Patterns and function parameters.
 
 use super::G;
+use super::pat_parts::{bound_start, emit_field_pat, emit_ident_binding, emit_lit_pat, emit_range};
 use crate::ast as k;
 use crate::classes as c;
 use crate::isa::*;
@@ -26,7 +27,7 @@ fn define_params(a: &mut Asm, g: &G) {
     a.open(k::PARAM);
     a.when(s.attr_start, |a| a.call(r.attrs));
     let (self_l, plain, done, var) = (a.label(), a.label(), a.label(), a.label());
-    a.ifx(X_SELF_PARAM, 0, false, self_l);
+    a.ifx(Look::SelfParam, 0, false, self_l);
     let ellipsis = a.s(&[c::ELLIPSIS]);
     a.if_(ellipsis, var);
     a.jmp(plain);
@@ -69,13 +70,6 @@ fn define_params(a: &mut Asm, g: &G) {
     a.ret();
 }
 
-/// Classes that can start a range bound or a path pattern.
-fn bound_start() -> Vec<u8> {
-    let mut v = path_segment_classes();
-    v.extend((c::LIT_INT..=c::LIT_OTHER).chain([c::MINUS, c::COLONCOLON, c::LT, c::KW_TRUE, c::KW_FALSE]));
-    v
-}
-
 fn define_pats(a: &mut Asm, g: &G) {
     let s = &g.s;
     let r = &g.r;
@@ -84,7 +78,7 @@ fn define_pats(a: &mut Asm, g: &G) {
     // pat: or-patterns allowed (nested position).
     a.def(r.pat, "pat");
     let (alt, single) = (a.label(), a.label());
-    a.ifx(X_PIPE, 0, false, alt);
+    a.ifx(Look::Pipe, 0, false, alt);
     a.bind(single);
     a.call(r.pat_single);
     a.ret();
@@ -123,7 +117,7 @@ fn define_pats(a: &mut Asm, g: &G) {
         });
         let (top, more, done) = (a.label(), a.label(), a.label());
         a.bind(top);
-        a.call(r.path_seg_mod);
+        a.call(r.path_seg_ty);
         a.cntinc();
         a.if_((s.cc, s.pathseg), more);
         a.jmp(done);
@@ -244,7 +238,7 @@ fn define_pats(a: &mut Asm, g: &G) {
     // literal (with optional `-`), possibly a range start
     a.bind(litp);
     let lit_leaf = a.label();
-    a.ifx(X_RANGE, 0, true, lit_leaf);
+    a.ifx(Look::Range, 0, true, lit_leaf);
     emit_range(a, g);
     a.ret();
     a.bind(lit_leaf);
@@ -256,7 +250,13 @@ fn define_pats(a: &mut Asm, g: &G) {
     a.bind(constp);
     a.open(k::PAT_CONST);
     a.adv();
+    let (cinl, cdone) = (a.label(), a.label());
+    a.ifx(Look::Inline, 0, false, cinl);
     a.skipg();
+    a.jmp(cdone);
+    a.bind(cinl);
+    a.call(r.block_expr);
+    a.bind(cdone);
     a.close();
     a.ret();
     // path based patterns
@@ -264,10 +264,10 @@ fn define_pats(a: &mut Asm, g: &G) {
     let (quick, macro_l, tstruct, sstruct, range2) = (a.label(), a.label(), a.label(), a.label(), a.label());
     let quick_follow = a.s(&[c::COLON, c::COMMA, c::AT, c::EOF, c::PIPE, c::EQ, c::RPAREN, c::RBRACK, c::KW_IF]);
     a.if_((s.ident, quick_follow), quick);
-    a.ifx(X_AFTER_PATH, s.bang_only, false, macro_l);
-    a.ifx(X_AFTER_PATH, s.lparen_only, false, tstruct);
-    a.ifx(X_AFTER_PATH, s.lbrace_only, false, sstruct);
-    a.ifx(X_RANGE, 0, false, range2);
+    a.ifx(Look::AfterPath, s.bang_only, false, macro_l);
+    a.ifx(Look::AfterPath, s.lparen_only, false, tstruct);
+    a.ifx(Look::AfterPath, s.lbrace_only, false, sstruct);
+    a.ifx(Look::Range, 0, false, range2);
     // `ident::..` is a path; a lone identifier is a binding; `self`, `Self`, `crate`, `::` and `<` start paths.
     let path_l = a.label();
     let not_single = a.s(&[c::COLONCOLON, c::LT]);
@@ -321,101 +321,4 @@ fn define_pats(a: &mut Asm, g: &G) {
     a.ret();
     a.bind(err);
     a.err();
-}
-
-fn emit_ident_binding(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    a.open(k::PAT_IDENT);
-    let kw_ref = a.s(&[c::KW_REF]);
-    a.when(kw_ref, |a| {
-        a.flag(k::F_PAT_REF);
-        a.adv();
-    });
-    a.when(s.kw_mut, |a| {
-        a.flag(k::F_PAT_MUT);
-        a.adv();
-    });
-    a.paytok();
-    a.exp(s.ident);
-    a.when(s.at, |a| {
-        a.flag(k::F_HAS_SUB);
-        a.adv();
-        a.call(g.r.pat_single);
-    });
-    a.close();
-}
-
-fn emit_lit_pat(a: &mut Asm, g: &G) {
-    a.open(k::PAT_LIT);
-    a.when(g.s.minus, |a| a.adv());
-    a.adv();
-    a.close();
-}
-
-fn emit_range_bound(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    let (lit, path, done) = (a.label(), a.label(), a.label());
-    let lit_cls: Vec<u8> = (c::LIT_INT..=c::LIT_OTHER).chain([c::MINUS, c::KW_TRUE, c::KW_FALSE]).collect();
-    a.switch(&[(&lit_cls, lit)], path);
-    a.bind(lit);
-    emit_lit_pat(a, g);
-    a.jmp(done);
-    a.bind(path);
-    a.call(g.r.pat_path);
-    a.bind(done);
-    let _ = s;
-}
-
-/// `lo..=hi`, `lo..hi`, `lo..`, `..=hi`, `..hi`, positioned at the start of `lo` (or at the operator).
-fn emit_range(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    a.open(k::PAT_RANGE);
-    let ops = s.range_ops;
-    let (op, lo_done) = (a.label(), a.label());
-    a.if_(ops, op);
-    emit_range_bound(a, g);
-    a.bind(op);
-    let _ = lo_done;
-    let (excl, incl, bad) = (a.label(), a.label(), a.label());
-    a.switch(&[(&[c::DOTDOT], excl), (&[c::DOTDOTEQ, c::ELLIPSIS], incl)], bad);
-    a.bind(bad);
-    a.err();
-    a.bind(incl);
-    a.flag(k::F_RANGE_INCL);
-    a.bind(excl);
-    a.adv();
-    let bs = a.s(&bound_start());
-    a.when(bs, |a| emit_range_bound(a, g));
-    a.close();
-}
-
-fn emit_field_pat(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    a.open(k::PAT_FIELD);
-    a.when(s.attr_start, |a| a.call(g.r.attrs));
-    let (named, short, done) = (a.label(), a.label(), a.label());
-    let name_cls: Vec<u8> = ident_like_classes().into_iter().chain([c::LIT_INT]).collect();
-    let name_set = a.s(&name_cls);
-    a.if_((name_set, s.colon), named);
-    a.bind(short);
-    let kw_ref = a.s(&[c::KW_REF]);
-    a.when(kw_ref, |a| {
-        a.flag(k::F_PAT_REF);
-        a.adv();
-    });
-    a.when(s.kw_mut, |a| {
-        a.flag(k::F_PAT_MUT);
-        a.adv();
-    });
-    a.flag(k::F_SHORTHAND);
-    a.paytok();
-    a.exp(s.ident);
-    a.jmp(done);
-    a.bind(named);
-    a.paytok();
-    a.adv();
-    a.adv();
-    a.call(g.r.pat);
-    a.bind(done);
-    a.close();
 }

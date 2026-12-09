@@ -1,0 +1,165 @@
+// Unit queue planning, relocation of the node pool into the pre-order arena, and the body table.
+
+// Level 0 = files.
+kernel void syn_init_units(
+    device const uint*  file_tok [[buffer(0)]],
+    device uint4*       uq       [[buffer(1)]],
+    device atomic_uint* ctl      [[buffer(2)]],
+    device uint*        lvl      [[buffer(3)]],
+    device const uint*  file_err [[buffer(4)]],
+    constant uint&      n_files  [[buffer(5)]],
+    uint f [[thread_position_in_grid]]
+) {
+    // Files with delimiter errors are not parsed (their token trees are unusable): empty unit.
+    if (f < n_files) uq[f] = uint4(file_tok[f], file_err[f] == NONE ? file_tok[f + 1] : file_tok[f], NONE, ENTRY_FILE);
+    if (f == 0) {
+        atomic_store_explicit(&ctl[CTL_QTAIL], n_files, memory_order_relaxed);
+        atomic_store_explicit(&ctl[CTL_OVERFLOW], 0u, memory_order_relaxed);
+        lvl[0] = 0;
+    }
+}
+
+// Level 0 of a body pass: the selected body table entries (`sel[i]` = table index, or all of them when `sel` is
+// null) become the first units.
+kernel void syn_body_queue(
+    device const uint4* units    [[buffer(0)]],
+    device const uint*  sel      [[buffer(1)]],
+    device uint4*       uq       [[buffer(2)]],
+    device atomic_uint* ctl      [[buffer(3)]],
+    device uint*        lvl      [[buffer(4)]],
+    constant uint2&     p        [[buffer(5)]],   // (count, use_sel)
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < p.x) uq[i] = units[p.y != 0u ? sel[i] : i];
+    if (i == 0) {
+        atomic_store_explicit(&ctl[CTL_QTAIL], p.x, memory_order_relaxed);
+        atomic_store_explicit(&ctl[CTL_OVERFLOW], 0u, memory_order_relaxed);
+        lvl[0] = 0;
+    }
+}
+
+// Closes level `level - 1`: level `level` runs over everything queued since.
+kernel void syn_parse_plan(
+    device uint*        lvl   [[buffer(0)]],
+    device atomic_uint* ctl   [[buffer(1)]],
+    device uint*        args  [[buffer(2)]],
+    constant uint2&     p     [[buffer(3)]]   // (level, unit_cap)
+) {
+    uint end = min(atomic_load_explicit(&ctl[CTL_QTAIL], memory_order_relaxed), p.y);
+    uint start = lvl[p.x];
+    lvl[p.x + 1] = end;
+    args[3 * p.x] = (end - start + PARSE_TG - 1u) / PARSE_TG;
+    args[3 * p.x + 1] = 1; args[3 * p.x + 2] = 1;
+}
+
+// Dispatch arguments for the relocation passes: one thread per pool record.
+kernel void syn_arena_plan(
+    device atomic_uint* ctl  [[buffer(0)]],
+    device uint*        args [[buffer(1)]],
+    constant uint&      pool_cap [[buffer(2)]]
+) {
+    uint used = min(atomic_load_explicit(&ctl[CTL_CHUNK], memory_order_relaxed) * CHUNK, pool_cap);
+    args[0] = (used + 255u) / 256u; args[1] = 1; args[2] = 1;
+}
+
+// Nodes starting at each token: one atomic add per pool record from `first_rec` on (earlier records are already
+// in `counts`).
+kernel void syn_count_records(
+    device const uint*  p_head [[buffer(0)]],
+    device const uint*  p_tok  [[buffer(1)]],
+    device atomic_uint* counts [[buffer(2)]],
+    device atomic_uint* ctl    [[buffer(3)]],
+    constant uint2&     p      [[buffer(4)]],   // (pool_cap, first_rec)
+    uint r [[thread_position_in_grid]]
+) {
+    uint used = min(atomic_load_explicit(&ctl[CTL_CHUNK], memory_order_relaxed) * CHUNK, p.x);
+    if (r >= used || r < p.y || p_head[r] == 0) return;
+    atomic_fetch_add_explicit(&counts[p_tok[r]], 1u, memory_order_relaxed);
+}
+
+// Arena position of every record: S[first token] + number of ancestors that start at the same token. (Two nodes that
+// start at one token are always nested, so they form a chain; the position is the rank in that chain.)
+kernel void syn_rec_pos(
+    device const uint*  p_head [[buffer(0)]],
+    device const uint*  p_pref [[buffer(1)]],
+    device const uint*  p_tok  [[buffer(2)]],
+    device const uint*  S      [[buffer(3)]],
+    device uint*        p_at   [[buffer(4)]],
+    device atomic_uint* ctl    [[buffer(5)]],
+    constant uint&      pool_cap [[buffer(6)]],
+    uint r [[thread_position_in_grid]]
+) {
+    uint used = min(atomic_load_explicit(&ctl[CTL_CHUNK], memory_order_relaxed) * CHUNK, pool_cap);
+    if (r >= used) return;
+    if (p_head[r] == 0) { p_at[r] = NONE; return; }
+    uint t = p_tok[r];
+    uint j = 0;
+    for (uint q = p_pref[r]; q != NONE && p_tok[q] == t; q = p_pref[q]) j++;
+    p_at[r] = S[t] + j;
+}
+
+// Final pre-order arena: size from S[end token], parent from the parent record's position.
+kernel void syn_relocate(
+    device const uint*  p_head [[buffer(0)]],
+    device const uint*  p_pref [[buffer(1)]],
+    device const uint*  p_tok  [[buffer(2)]],
+    device const uint*  p_thi  [[buffer(3)]],
+    device const uint*  p_pay  [[buffer(4)]],
+    device const uint*  p_at   [[buffer(5)]],
+    device const uint*  S      [[buffer(6)]],
+    device uint*        o_head [[buffer(7)]],
+    device uint*        o_par  [[buffer(8)]],
+    device uint*        o_size [[buffer(9)]],
+    device uint*        o_lo   [[buffer(10)]],
+    device uint*        o_hi   [[buffer(11)]],
+    device uint*        o_pay  [[buffer(12)]],
+    device uint*        o_rec  [[buffer(13)]],
+    device atomic_uint* ctl    [[buffer(14)]],
+    constant uint2&     caps   [[buffer(15)]],   // (pool_cap, nodes_cap)
+    uint r [[thread_position_in_grid]]
+) {
+    uint used = min(atomic_load_explicit(&ctl[CTL_CHUNK], memory_order_relaxed) * CHUNK, caps.x);
+    if (r >= used) return;
+    uint head = p_head[r];
+    if (head == 0) return;
+    uint at = p_at[r];
+    if (at >= caps.y) return;   // arena too small: the host sees total > nodes_cap and re-runs this pass
+    uint hi = p_thi[r];
+    o_head[at] = head; o_lo[at] = p_tok[r]; o_hi[at] = hi; o_pay[at] = p_pay[r]; o_rec[at] = r;
+    o_size[at] = S[hi] - at;
+    uint pr = p_pref[r];
+    o_par[at] = pr == NONE ? NONE : p_at[pr];
+}
+
+// ---- body table: the opaque nodes a later pass can expand on demand -----------------------------------------------
+
+inline bool is_body_kind(uint kind) { return kind >= BODY_KIND_FIRST && kind <= BODY_KIND_LAST; }
+
+// A body table entry is an opaque body leaf that has not been parsed yet (it has no children).
+kernel void syn_body_flags(
+    device const uint* head  [[buffer(0)]],
+    device const uint* size  [[buffer(1)]],
+    device uint*       flags [[buffer(2)]],
+    constant uint&     n     [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) flags[i] = (is_body_kind(head[i] & 0xFFFFu) && size[i] == 1u) ? 1u : 0u;
+}
+
+// Unit descriptors for the selected body nodes: (tok_lo, tok_hi, owner record, entry). The owner is the body leaf;
+// the body unit's root node becomes its child.
+kernel void syn_body_units(
+    device const uint*  sel    [[buffer(0)]],
+    device const uint*  head   [[buffer(1)]],
+    device const uint*  tok_lo [[buffer(2)]],
+    device const uint*  tok_hi [[buffer(3)]],
+    device const uint*  rec    [[buffer(4)]],
+    device const uint*  count  [[buffer(5)]],
+    device uint4*       units  [[buffer(6)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= count[0]) return;
+    uint node = sel[i];
+    uint kind = head[node] & 0xFFFFu;
+    units[i] = uint4(tok_lo[node], tok_hi[node], rec[node], ENTRY_BODY_BASE + (kind - BODY_KIND_FIRST));
+}

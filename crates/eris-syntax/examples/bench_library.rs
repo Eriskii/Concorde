@@ -17,6 +17,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut show_errors = 10usize;
     let mut runs = 5usize;
+    let mut bodies = false;
     let mut dirs = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -30,6 +31,7 @@ fn main() {
                 i += 1;
             }
             "--all" => dirs.push(support::library_dir()),
+            "--bodies" => bodies = true,
             d => dirs.push(d.into()),
         }
         i += 1;
@@ -98,7 +100,18 @@ fn main() {
         );
         last = Some((trees, res));
     }
-    let (trees, res) = last.unwrap();
+    let (trees, mut res) = last.unwrap();
+    if bodies {
+        let t = Instant::now();
+        let (r, passes) = parser.parse_all_bodies(&ctx, &trees, &up.input(), res).unwrap();
+        res = r;
+        println!(
+            "bodies: {passes} passes, {:.1} ms wall, {} nodes, last pass gpu {:.2} ms",
+            t.elapsed().as_secs_f64() * 1e3,
+            res.ast.n_nodes,
+            res.stats.gpu_ms
+        );
+    }
     if std::env::var_os("CHECK_TREES").is_some() {
         // test helper only: plain stack matching on the CPU
         let cls = trees.class.as_slice();

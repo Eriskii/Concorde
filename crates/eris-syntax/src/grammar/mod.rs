@@ -1,5 +1,6 @@
-//! The phase-1 grammar as parser machine code: items, attributes, visibility, generics, where clauses, types,
-//! patterns and function signatures. Expressions, initializers and bodies are opaque token ranges (see `AST.md`).
+//! The grammar as parser machine code. Phase 1: items, attributes, visibility, generics, where clauses, types,
+//! patterns and function signatures; function bodies, initializers, array lengths and discriminants are opaque
+//! token ranges. Phase 2 (`exprs`, `stmts`): the expressions and statements those ranges contain (see `AST.md`).
 //!
 //! Conventions every rule follows:
 //! - Rules are entered with the machine positioned at the first token of the construct and leave it after the last.
@@ -9,10 +10,16 @@
 //! - `flag`/`setk`/`paytok` act on the innermost open node, wherever in the call tree they execute.
 
 mod bounds;
+mod control;
+mod exprs;
 mod fields;
 mod items;
 mod misc;
+mod pat_parts;
 mod pats;
+mod primary;
+mod stmts;
+mod type_forms;
 mod types;
 
 use crate::classes as c;
@@ -168,6 +175,42 @@ pub struct Rules {
     pub pat: Rule,
     pub pat_single: Rule,
     pub pat_path: Rule,
+    // Phase 2: expressions, statements, blocks.
+    pub expr: Rule,
+    pub unary: Rule,
+    pub postfix: Rule,
+    pub path_expr: Rule,
+    pub fields: Rule,
+    pub field_init: Rule,
+    pub elem: Rule,
+    pub elem_list: Rule,
+    pub call_args: Rule,
+    pub block_expr: Rule,
+    pub block_body: Rule,
+    pub qual_block: Rule,
+    pub labeled: Rule,
+    pub stmts: Rule,
+    pub stmt: Rule,
+    pub if_expr: Rule,
+    pub else_chain: Rule,
+    pub match_expr: Rule,
+    pub arms: Rule,
+    pub arm: Rule,
+    pub loop_expr: Rule,
+    pub loop_tail: Rule,
+    pub while_expr: Rule,
+    pub while_tail: Rule,
+    pub for_expr: Rule,
+    pub for_tail: Rule,
+    pub let_expr: Rule,
+    pub return_expr: Rule,
+    pub yield_expr: Rule,
+    pub become_expr: Rule,
+    pub yeet_expr: Rule,
+    pub break_expr: Rule,
+    pub continue_expr: Rule,
+    pub closure_expr: Rule,
+    pub const_arg_inline: Rule,
 }
 
 pub struct G {
@@ -208,6 +251,41 @@ fn declare(a: &mut Asm) -> Rules {
         pat: a.rule(),
         pat_single: a.rule(),
         pat_path: a.rule(),
+        expr: a.rule(),
+        unary: a.rule(),
+        postfix: a.rule(),
+        path_expr: a.rule(),
+        fields: a.rule(),
+        field_init: a.rule(),
+        elem: a.rule(),
+        elem_list: a.rule(),
+        call_args: a.rule(),
+        block_expr: a.rule(),
+        block_body: a.rule(),
+        qual_block: a.rule(),
+        labeled: a.rule(),
+        stmts: a.rule(),
+        stmt: a.rule(),
+        if_expr: a.rule(),
+        else_chain: a.rule(),
+        match_expr: a.rule(),
+        arms: a.rule(),
+        arm: a.rule(),
+        loop_expr: a.rule(),
+        loop_tail: a.rule(),
+        while_expr: a.rule(),
+        while_tail: a.rule(),
+        for_expr: a.rule(),
+        for_tail: a.rule(),
+        let_expr: a.rule(),
+        return_expr: a.rule(),
+        yield_expr: a.rule(),
+        become_expr: a.rule(),
+        yeet_expr: a.rule(),
+        break_expr: a.rule(),
+        continue_expr: a.rule(),
+        closure_expr: a.rule(),
+        const_arg_inline: a.rule(),
     }
 }
 
@@ -223,6 +301,9 @@ pub fn build() -> Result<Program, String> {
     misc::define(&mut a, &g);
     types::define(&mut a, &g);
     pats::define(&mut a, &g);
+    let x = exprs::ExprSets::new(&mut a);
+    exprs::define(&mut a, &g, &x);
+    stmts::define(&mut a, &g, &x);
     a.entry(ENTRY_FILE, g.r.unit_file);
     a.entry(ENTRY_ITEMS, g.r.unit_items);
     a.finish()

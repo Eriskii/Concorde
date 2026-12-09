@@ -26,7 +26,7 @@ impl Syn<'_> {
                     i.subpat.as_ref().map_or(a("-"), |(_, s)| self.pat(s)),
                 ],
             ),
-            Pat::Lit(lit) => node("pat-lit", vec![a(self.text_of(lit))]),
+            Pat::Lit(lit) => node("pat-lit", vec![a(self.lit_text(&lit.lit))]),
             Pat::Range(r) => {
                 let incl = matches!(r.limits, RangeLimits::Closed(_));
                 node(
@@ -152,6 +152,9 @@ impl Syn<'_> {
         let (q, g, params, ret) = self.sig_parts(sig, defaultness);
         let body = body.map_or(a("nobody"), |(b, extra)| {
             use quote::ToTokens;
+            if self.full {
+                return self.plain_block(b);
+            }
             node("opaque", vec![a((leaf_count(b.to_token_stream(), self.text) + extra).to_string())])
         });
         node("fn", vec![a(id(name)), vis, q, attrs, g, params, ret, self.where_clause(&sig.generics), body])
@@ -242,7 +245,7 @@ impl Syn<'_> {
                             a(id(&v.ident)),
                             self.attrs(&v.attrs),
                             self.fields(&v.fields),
-                            v.discriminant.as_ref().map_or(none(), |(_, d)| self.opaque(d)),
+                            v.discriminant.as_ref().map_or(none(), |(_, d)| self.cexpr(d)),
                         ],
                     )
                 });
@@ -335,7 +338,7 @@ impl Syn<'_> {
                     self.attrs(&c.attrs),
                     self.generics(&c.generics),
                     self.ty(&c.ty),
-                    self.opaque(&c.expr),
+                    self.cexpr(&c.expr),
                 ],
             ),
             Item::Static(s) => node(
@@ -347,7 +350,7 @@ impl Syn<'_> {
                     node("q", vec![]),
                     self.attrs(&s.attrs),
                     self.ty(&s.ty),
-                    self.opaque(&s.expr),
+                    self.cexpr(&s.expr),
                 ],
             ),
             Item::Mod(m) => node(
@@ -442,7 +445,7 @@ impl Syn<'_> {
                     self.attrs(&c.attrs),
                     self.generics(&c.generics),
                     self.ty(&c.ty),
-                    c.default.as_ref().map_or(a("-"), |(_, e)| self.opaque(e)),
+                    c.default.as_ref().map_or(a("-"), |(_, e)| self.cexpr(e)),
                 ],
             ),
             TraitItem::Type(t) => self.type_alias(
@@ -481,7 +484,7 @@ impl Syn<'_> {
                     self.attrs(&c.attrs),
                     self.generics(&c.generics),
                     self.ty(&c.ty),
-                    self.opaque(&c.expr),
+                    self.cexpr(&c.expr),
                 ],
             ),
             ImplItem::Type(t) => self.type_alias(

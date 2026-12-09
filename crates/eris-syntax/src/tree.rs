@@ -67,7 +67,8 @@ struct TreeParams {
 pub fn encode_token_trees(ctx: &MetalContext, batch: &CommandBatch, t: &TokenInput) -> Result<TokenTrees, String> {
     let n = t.n;
     let n32 = n as u32;
-    let class = ctx.alloc_buffer::<u8>(n)?;
+    // Eight bytes of padding: the parser reads classes in aligned 8-byte words.
+    let class = ctx.alloc_buffer::<u8>(n + 8)?;
     let tree_match = ctx.alloc_buffer::<u32>(n)?;
     let dep = ctx.alloc_buffer::<u32>(n + 1)?;
     let file_tok = ctx.alloc_buffer::<u32>(t.n_files + 1)?;

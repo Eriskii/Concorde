@@ -9,6 +9,8 @@ use eris_syntax::ast as k;
 pub struct Ours<'a> {
     pub f: &'a Flat,
     pub c: &'a Corpus,
+    /// Print bodies, initializers and array lengths in full (they must have been parsed).
+    pub full: bool,
 }
 
 pub fn has(flags: u32, bit: u32) -> bool {
@@ -104,7 +106,6 @@ impl Ours<'_> {
             (k::F_UNSAFE, "unsafe"),
             (k::F_SAFE, "safe"),
             (k::F_GEN, "gen"),
-            (k::F_FINAL, "final"),
         ] {
             if has(fl, bit) {
                 q.push(a(name));
@@ -149,7 +150,7 @@ impl Ours<'_> {
             }
             _ => {
                 let ty = self.ty(kids[0]);
-                let def = kids.get(1).map(|&c| self.opaque(c));
+                let def = kids.get(1).map(|&c| self.cexpr(c));
                 node("const", vec![a(self.sym(p)), ty, def.unwrap_or(a("-"))])
             }
         }
@@ -234,7 +235,7 @@ impl Ours<'_> {
     pub fn arg(&self, c: usize) -> S {
         match self.f.kind(c) {
             k::LIFETIME => self.lt(c),
-            k::CONST_ARG => self.opaque(c),
+            k::CONST_ARG => self.cexpr(c),
             k::ASSOC_BINDING => {
                 let fl = self.f.flags(c);
                 let kids = self.kids(c);
@@ -246,7 +247,7 @@ impl Ours<'_> {
                 if has(fl, k::F_ASSOC_BOUND) {
                     node("constraint", vec![a(self.sym(c)), gat, l(rest.iter().map(|&b| self.bound(b)).collect())])
                 } else if self.f.kind(rest[0]) == k::CONST_ARG {
-                    node("assoc-const", vec![a(self.sym(c)), gat, self.opaque(rest[0])])
+                    node("assoc-const", vec![a(self.sym(c)), gat, self.cexpr(rest[0])])
                 } else {
                     node("assoc-type", vec![a(self.sym(c)), gat, self.ty(rest[0])])
                 }
@@ -277,13 +278,13 @@ impl Ours<'_> {
             }
             k::TY_PTR => node("*", vec![a(if has(fl, k::F_PTR_MUT) { "mut" } else { "const" }), self.ty(kids[0])]),
             k::TY_SLICE => node("[]", vec![self.ty(kids[0])]),
-            k::TY_ARRAY => node("[;]", vec![self.ty(kids[0]), self.opaque(kids[1])]),
+            k::TY_ARRAY => node("[;]", vec![self.ty(kids[0]), self.cexpr(kids[1])]),
             k::TY_TUPLE => node("tuple", kids.iter().map(|&c| self.ty(c)).collect()),
             k::TY_PAREN => node("paren", vec![self.ty(kids[0])]),
             k::TY_FN => {
                 let binder = kids.iter().find(|&&c| self.f.kind(c) == k::BINDER).map(|&c| self.binder(c));
                 let rest: Vec<usize> =
-                    kids.iter().copied().filter(|&c| !matches!(self.f.kind(c), k::BINDER | k::ABI)).collect();
+                    kids.iter().copied().filter(|&c| !matches!(self.f.kind(c), k::BINDER | k::ABI | k::ATTR)).collect();
                 let (inputs, ret) = if has(fl, k::F_HAS_RET) {
                     (&rest[..rest.len() - 1], Some(rest[rest.len() - 1]))
                 } else {

@@ -2,7 +2,18 @@
 
 Internal format, designed for the fastest consumption by name resolution and type checking on the GPU. It does not
 mimic `syn` or rustc; the `syn` comparison in `tests/oracle.rs` is a debugging oracle only. Machine form:
-`src/ast.rs` (kinds, flag bits), `src/isa.rs` (parser machine), `src/grammar/` (phase-1 grammar).
+`src/ast.rs` (kinds, flag bits), `src/isa.rs` (parser machine), `src/grammar/` (grammar: items, types, patterns in
+phase 1; `exprs.rs`, `primary.rs`, `stmts.rs`, `control.rs` for bodies).
+
+The parser machine's opcodes (`isa::Op`) and native lookahead ids (`isa::Look`) are defined once, by the `isa_enum!`
+macro in `src/isa.rs`. The assembler (`src/program/`) emits them, the CPU interpreter (`src/cpu/exec.rs`) matches on them
+exhaustively, and the shader's `#define OP_*` / `X_*` constants are generated from them, so a new opcode cannot be
+added to one side only (`tests/isa_sync.rs` also checks that the shader's `switch` has a `case` for every one).
+
+The same machine runs on the CPU (`src/cpu/`, for the device-boot window): header passes and body passes
+(`CpuParser::parse` / `parse_bodies`) produce the GPU's arena byte for byte, enforced by `tests/cpu_exact.rs`,
+`cpu_bodies.rs` and `cpu_errors.rs`. The one thing that differs is the owner record in a body table entry (`units[2]`),
+which names a record of the producing path's own pool.
 
 ## Arena
 
@@ -26,27 +37,45 @@ comments produce no node (they stay in the token ranges). Names are symbol ids a
 ### Position = token position
 
 A node's arena index is `S[tok_lo] + j`, where `S` is the exclusive prefix sum of the number of nodes starting at each
-token and `j` is the rank among nodes starting at the same token (parent before child). The parser threads write
-nodes into a chunked pool in creation order together with `(tok_lo, j)`; one scan over per-token counts and one
-scatter produce the final order. Consequences: the order is independent of which thread parsed what, units can be
-cut anywhere, and parsing more tokens later (bodies on demand) composes: new nodes start at tokens that have count 0
-today, and a second scan merges them into the same pre-order arena with each new subtree inside its body node.
+token and `j` is the number of its ancestors that start at the same token. (Two nodes that start at one token are
+always nested, so they form a chain; `j` is the rank in that chain, ancestors first.) The parser threads write nodes
+into a chunked pool in creation order, each record with its parent *record* and first token; per-token counts are one
+atomic add per record, `S` one scan, `j` one walk up the parent chain (`syn_rec_pos`), and one scatter produces the
+final order. Consequences: the order is independent of which thread parsed what, units can be cut anywhere, any number
+of nodes may start at one token (left-deep operator and method chains need no limit), and parsing more tokens later
+(bodies on demand) composes: the second pass appends records to the same pool and everything is relocated again, each
+new subtree inside its body node. A node whose first child is only known after parsing it (binary operators, postfix
+operations) is created with `WRAP` after that child: the new record takes the child's place under the current parent
+and the child's parent becomes the new record.
 
 ## Units and demand-driven bodies
 
-A unit is a token range parsed by one thread. Unit descriptor (`uint4`): `[tok_lo, tok_hi, owner_ref, entry | jbase << 8]`.
-`owner_ref = tok << 3 | j` names the parent node of the unit's roots (`NONE` for files); `jbase` is the number of nodes
-the parent already created at `tok_lo` (so the unit's first node gets `j = jbase`); `entry` selects the start rule.
+A unit is a token range parsed by one thread. Unit descriptor (`uint4`): `[tok_lo, tok_hi, owner, entry]`. `owner` is the
+pool record of the parent node of the unit's roots (`NONE` for files); `entry` selects the start rule.
 
 Header phase (implemented): level 0 = one unit per file; `{ .. }` item lists of `mod`/`impl`/`trait`/`extern` with at
 least 256 tokens become their own unit when the parent reaches them (`SPAWN`); any unit with at least 128 tokens is
 cut into item-aligned chunks of about 32 tokens (`SPLITIF`: a depth-0 `;` or `{..}` group followed by an item-start
 token). Levels run in one command buffer with indirect dispatch, no CPU round trip. Bodies are never parsed here.
 
-Body phase (designed, descriptors produced by `bodies::encode_body_table`): the opaque leaves `FN_BODY`, `CONST_INIT`,
-`ARRAY_LEN`, `DISCR`, `CONST_ARG` carry exactly the token range a body unit needs. A body unit is
-`[tok_lo, tok_hi, tok_lo << 3, (ENTRY_BODY_BASE + kind - FN_BODY) | 1 << 8]`; the body leaf is its owner. Only the
-start rules (block/statement/expression grammar) are missing; the queue, levels, pool, scan and relocation are shared.
+Body phase (implemented, `bodies.rs`): the opaque leaves `FN_BODY`, `CONST_INIT`, `ARRAY_LEN`, `DISCR`, `CONST_ARG` that have no
+children yet form the *body table* (`build_body_table`, arena order). An entry is a unit descriptor
+`[tok_lo, tok_hi, owner_record, entry]` with `entry = ENTRY_BODY_BASE + (kind - FN_BODY)`; the owner is the leaf's pool
+record, so the unit's root node becomes the leaf's only child. `Parser::parse_bodies(.., table, Select::All |
+Indices(..), ..)` parses exactly the selected entries (same queue, levels, pool; retries on overflow) and returns the merged
+arena plus the state for the next pass. Items found inside bodies are ordinary item nodes whose own bodies are opaque
+leaves: they appear in the next table (`parse_all_bodies` loops until the table is empty). A parsed leaf has size > 1,
+so the table of the merged arena lists exactly what is still unparsed.
+
+Long bodies are cut into independent units (`OP_SPLITBODY`, `shaders/parse_split.metal`), recursively, level by level in
+the same command buffer. Only boundaries that are certain are used: statement lists after a depth-0 `;` or after a `{..}`
+group followed by a token that can only start a statement; expression lists, struct literal fields and match arms after a
+depth-0 `,` (the scanner consumes turbofish, `as` types, closure parameter lists and return types, qualified paths and
+all delimiter groups whole, so no comma inside them is taken for a separator; ambiguous arm lists are left uncut);
+`if`/`else if` chains between branches; and any nested block with no cut becomes a unit of its own. Chunk units resume at
+`ENTRY_STMTS`, `ENTRY_ELEMS`, `ENTRY_ARMS`, `ENTRY_FIELDS` or `ENTRY_ELSE`; the unit's owner is the node whose children
+they produce. The tests parse the whole of rust-src with cutting disabled and with chunks as small as one token and
+require identical arenas.
 
 ## Flags (bits before `<< 16`)
 
@@ -138,14 +167,14 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 | `TY_MACRO` 62 | `PATH_SEG+`, `DELIM` | `GLOBAL` |
 | `TY_TYPEOF` 63 | none | covers `typeof(..)` |
 
-### Patterns (reachable in phase 1 only through function parameters)
+### Patterns (in phase 1 reachable only through function parameters)
 
 `PAT_WILD` 70 (leaf); `PAT_IDENT` 71 [sub-pattern] (`PAT_REF` 0, `PAT_MUT` 1, `HAS_SUB` 2; name);
 `PAT_LIT` 72 (leaf over `-`? literal, or `true`/`false`); `PAT_RANGE` 73 [`PAT_LIT`/`PAT_PATH` lo] [hi] (`RANGE_INCL`;
 which side is present follows from token positions); `PAT_PATH` 74 (same shape as `TY_PATH`); `PAT_TUPLE_STRUCT` 75
 `PAT_PATH` pat*; `PAT_STRUCT` 76 `PAT_PATH` `PAT_FIELD`* (`HAS_REST`); `PAT_FIELD` 77 `ATTR*` [pat] (`SHORTHAND`, `PAT_REF`,
 `PAT_MUT`; name); `PAT_TUPLE` 78, `PAT_SLICE` 79, `PAT_OR` 83 (pat*); `PAT_PAREN` 84 (pat); `PAT_REF` 80 pat (`PAT_MUT`);
-`PAT_BOX` 81; `PAT_REST` 82; `PAT_MACRO` 85 `PATH_SEG+` `DELIM`; `PAT_CONST` 86 (const block, opaque).
+`PAT_BOX` 81; `PAT_REST` 82; `PAT_MACRO` 85 `PATH_SEG+` `DELIM`; `PAT_CONST` 86 (const block: opaque in headers, an `E_BLOCK` child inside bodies).
 
 ### Opaque leaves (token ranges, each a body-unit entry)
 
@@ -155,33 +184,84 @@ array type. `DISCR` 93: enum discriminant expression. `CONST_ARG` 94: a const ge
 block, or path for const parameter defaults). `DELIM` 95: a delimited token tree including its delimiters (macro
 bodies, macro arguments). `OPAQUE` 96: reserved.
 
-## Not yet parsed (phase 2 and later)
+## Phase 2 kinds (bodies)
 
-Kinds from 100 are reserved for the rest of the language; each is a unit of work for the body units above.
+Statements and expressions. Attributes on a statement are its first children; an attribute written before an expression
+that is not a statement (call arguments, array elements, operands) is a sibling `ATTR` leaf just before that expression
+(it applies to the next sibling). Doc comments produce no node. Every position that holds a "constant expression"
+(`CONST_INIT`, `ARRAY_LEN`, `DISCR`, `CONST_ARG`) has the parsed expression as its only child once its body was parsed.
+Inside bodies, array lengths in types, const generic arguments and `const { }` patterns are parsed inline (`CTX_INLINE`);
+item headers keep them opaque.
 
-* Statements: `STMT_LET` (pattern, [type], [init], [else block]; `UNSAFE`/none), `STMT_EXPR`, `STMT_SEMI`, `STMT_ITEM` (any
-  item), `STMT_MACRO`, `STMT_EMPTY`.
-* Expressions (children in evaluation order, payload = symbol or literal token index): `E_LIT` (token), `E_PATH`
-  (`PATH_SEG+`, `QSELF` as in types), `E_UNARY` (`-`,`!`,`*` in flags), `E_BINARY` (operator in flags, lhs, rhs),
-  `E_ASSIGN`, `E_ASSIGN_OP`, `E_CALL` (callee, args), `E_METHOD` (receiver, method `PATH_SEG` with turbofish, args),
-  `E_FIELD` (base; payload = name), `E_TUPLE_FIELD` (base; payload = index), `E_INDEX`, `E_RANGE` (lo, hi; `INCL`),
-  `E_CAST` (expr, type), `E_REF` (`MUT`, `RAW_CONST`, `RAW_MUT`), `E_TRY`, `E_AWAIT`, `E_BLOCK` (`UNSAFE`, `CONST`, `ASYNC`,
-  `GEN`, `MOVE`, label; stmt*), `E_LOOP`, `E_WHILE` (cond may be `E_LET` chains), `E_FOR` (pat, iter, body, label), `E_IF`
-  (cond, then, [else]), `E_LET` (pat, scrutinee), `E_MATCH` (scrutinee, `ARM`*), `ARM` (attrs, pat, [guard], body),
-  `E_CLOSURE` (`MOVE`, `ASYNC`, params, [ret], body), `E_RETURN`, `E_BREAK` (label, [value]), `E_CONTINUE`, `E_YIELD`,
-  `E_BECOME`, `E_STRUCT` (path, `E_FIELD_INIT`*, [base]), `E_TUPLE`, `E_ARRAY`, `E_REPEAT`, `E_PAREN`, `E_MACRO`,
-  `E_BUILTIN` (`builtin # name(..)`: name + `DELIM`), `E_FORMAT_ARGS`.
-* Operator precedence is a property of the expression start rule, not of the format: the parser machine gets a
-  `BINARY` operation (precedence climbing on the machine's explicit stack, table of binding powers in a set-like
-  table), so adding it is a grammar change, not a shader change.
+### Statements
 
-## Nightly and recent syntax covered by phase 1
+| kind | children | flags / payload |
+| ---- | -------- | --------------- |
+| `STMT_LET` 100 | `ATTR*`, pattern, [type], [init expr], [else `E_BLOCK`] | `HAS_TY` (10), `LET_INIT` (11), `LET_ELSE` (12), `SUPER` (13, `super let`) |
+| `STMT_EXPR` 101 | `ATTR*`, expr | expression statement without `;` (block-like statements, the tail expression) |
+| `STMT_SEMI` 102 | `ATTR*`, expr | expression statement with `;` |
+| `STMT_MACRO` 103 | `ATTR*`, `PATH_SEG+`, `DELIM` | `GLOBAL`; `STMT_SEMI` (10) = followed by `;`. Brace macros and `m!(..);` only; `m!(..)` used as an expression is `E_MACRO` |
+
+Items inside blocks are plain item nodes (children of the block); empty statements `;` produce no node.
+
+### Expressions
+
+Children in source order; payload = symbol or token index as noted.
+
+| kind | children | flags / payload |
+| ---- | -------- | --------------- |
+| `E_LIT` 110 | none | payload = token index (literals and `true`/`false`) |
+| `E_PATH` 111 | `PATH_SEG+`; with `QSELF`: type then segments (trait segments first) | `GLOBAL`, `QSELF` (payload = trait segment count) |
+| `E_UNARY` 112 | operand | op in bits 0..1: `U_NEG` 0, `U_NOT` 1, `U_DEREF` 2 |
+| `E_BINARY` 113 | lhs, rhs | op in bits 0..4: `B_ADD` 0 `B_SUB` `B_MUL` `B_DIV` `B_REM` `B_SHL` `B_SHR` `B_BITAND` `B_BITXOR` `B_BITOR` `B_EQ` `B_NE` `B_LT` `B_LE` `B_GT` `B_GE` `B_AND` 16 `B_OR` 17 |
+| `E_ASSIGN` 114 | lhs, rhs | |
+| `E_ASSIGN_OP` 115 | lhs, rhs | op as `E_BINARY` (`+=` is `B_ADD`) |
+| `E_CALL` 116 | callee, arg* | |
+| `E_METHOD` 117 | receiver, `PATH_SEG` (method name; `ANGLE`+`TURBOFISH` children = turbofish arguments), arg* | |
+| `E_FIELD` 118 | base | payload = field name symbol |
+| `E_TUPLE_FIELD` 119 | base | payload = token index of the integer (or float) token; `x.0.1` lexes `0.1` as one float token and becomes two nested nodes over that token: `TF_FIRST` (0) = digits before the `.`, `TF_SECOND` (1) = digits after |
+| `E_INDEX` 120 | base, index | |
+| `E_RANGE` 121 | [lo], [hi] | `RANGE_INCL` (0), `RANGE_LO` (1), `RANGE_HI` (2): which children are present |
+| `E_CAST` 122 | expr, type | |
+| `E_REF` 123 | operand | `REF_MUT` (0), `REF_RAW` (1): `&raw const` is `RAW`, `&raw mut` is `RAW | MUT` |
+| `E_TRY` 124, `E_AWAIT` 125 | operand | |
+| `E_BLOCK` 126 | [`LIFETIME` label], `ATTR*` (inner), stmt* | `UNSAFE` (5), `CONST` (3), `ASYNC` (4), `GEN` (9), `MOVE` (10), `BLOCK_LABEL` (11), `TRY` (12) |
+| `E_LOOP` 127 | [label], `E_BLOCK` | `LABEL` (0): the first child is the `LIFETIME` |
+| `E_WHILE` 128 | [label], cond, `E_BLOCK` | `LABEL`; the condition may contain `E_LET` operands (let chains) |
+| `E_FOR` 129 | [label], pattern, iterator, `E_BLOCK` | `LABEL` |
+| `E_IF` 130 | (cond, `E_BLOCK`)+, [else `E_BLOCK`] | `HAS_ELSE` (1). An `else if` chain is one node: pairs, then the final else block |
+| `E_LET` 131 | pattern, scrutinee | `let` inside conditions |
+| `E_MATCH` 132 | scrutinee, `ATTR*` (inner), `ARM`* | |
+| `ARM` 133 | `ATTR*`, pattern, [guard], body | `HAS_GUARD` (0) |
+| `E_CLOSURE` 134 | [`BINDER`], `PARAM`*, [return type], body | `CONST` (3), `ASYNC` (4), `MOVE` (10), `CL_STATIC` (11), `CL_RET` (12), `CL_BINDER` (13); `PARAM` = `ATTR*`, pattern, [type] with `HAS_TY` (10) |
+| `E_RETURN` 135, `E_YIELD` 138 | [value] | `HAS_VALUE` (1) |
+| `E_BREAK` 136 | [`LIFETIME`], [value] | `LABEL` (0), `HAS_VALUE` (1) |
+| `E_CONTINUE` 137 | [`LIFETIME`] | `LABEL` |
+| `E_BECOME` 139 | value | |
+| `E_YEET` 140 | [value] | `do yeet`; `HAS_VALUE` |
+| `E_STRUCT` 141 | `E_PATH`, `E_FIELD_INIT`*, [base] | `HAS_BASE` (0), `STRUCT_REST` (1: `..` seen, with or without a base) |
+| `E_FIELD_INIT` 142 | `ATTR*`, [value] | payload = name symbol; `FI_SHORTHAND` (0): no value child; `FI_NUMERIC` (1): payload = token index of an integer name |
+| `E_TUPLE` 143, `E_ARRAY` 144 | elements | |
+| `E_REPEAT` 145 | element, length | |
+| `E_PAREN` 146 | expr | |
+| `E_MACRO` 147 | `PATH_SEG+`, `DELIM` | `GLOBAL` |
+| `E_BUILTIN` 148 | `DELIM` | `builtin # name(..)`; payload = name symbol |
+| `E_INFER` 149 | none | `_` as an expression |
+
+Precedence (lowest first): assignment (right assoc.) < `..`/`..=` < `||` < `&&` < comparisons < `|` < `^` < `&` < `<<` `>>` <
+`+` `-` < `*` `/` `%` < `as` < unary operators < postfix. Statement-position rules follow rustc: a block-like expression
+(`if`, `match`, `loop`, `while`, `for`, blocks, brace macros) ends an expression statement unless `.` or `?` follows;
+`(` and `[` after it start a new statement. `if`/`while`/`match`/`for` heads parse without struct literals.
+
+## Nightly and recent syntax
 
 `const impl`, `const trait`, `impl const Trait for X` (`CONST` flag), `[const] Trait` / `~const Trait` / `const Trait`
 bounds, `pub impl(self|crate|in path) trait` (`IMPL_RESTRICT`), `auto trait`, `unsafe trait`/`unsafe impl`, `default fn`/
 `default impl`/`default type`/`default const`, `final fn`, `unsafe extern "C" { safe fn .. }`, `safe static`, `gen fn`, `async gen
 fn`, `impl !Trait for X`, `macro name(..) {..}` (macro 2.0), trait aliases, `use<..>` precise capturing, GAT bindings, associated
-const equality, C-variadic `...`, raw identifiers, `builtin #` and `gen` blocks live inside opaque bodies.
+const equality, C-variadic `...`, raw identifiers. Phase 2 adds `const` / `async` / `gen` / `try` blocks, `async` / `static` / `const` closures and closure
+binders, `let` chains, `super let`, `become`, `do yeet`, `builtin #`, `&raw const`/`&raw mut`, inline `const { }` in
+expressions and patterns, labeled blocks with `break 'a value`.
 
 ## Reading the arena
 
@@ -189,6 +269,7 @@ const equality, C-variadic `...`, raw identifiers, `builtin #` and `gen` blocks 
 * Name of an item: `payload`. Visibility: `flags & 7` (plus the `VIS_PATH` child for `VIS_IN`). Attributes: the leading
   `ATTR` children (compare `payload` with well-known symbol ids; `cfg`, `derive`, `path`, `macro_use`, `macro_export`, `repr` need
   pre-seeded ids, see "Contract changes" in the report).
+* Function bodies: `FN_BODY` has one child, the `E_BLOCK`, once parsed (`size > 1`).
 * Module members: children of `FILE` or of `MOD`'s `ITEM_LIST`. Imports: every `USE_TREE` without `GROUP`; its full path is
   the concatenation of the `PATH_SEG` children of its ancestors (walk `parent` up to the `USE`) followed by its own.
 * Signatures: `FN`'s `PARAMS` then the next child is the return type iff `HAS_RET`; types are self-contained subtrees.

@@ -116,14 +116,11 @@ pub fn msl_defs() -> String {
     }
     s.push_str("#define C_FIRST_DYNAMIC_SYM 60u\n");
     for (i, name) in sym::PRESEEDED.iter().enumerate() {
-        if name.chars().all(|ch| ch.is_ascii_alphabetic()) {
-            s.push_str(&format!(
-                "#define C_KW_{}{} {i}u\n",
-                name.to_uppercase(),
-                if *name == "self" || *name == "Self" { "_X" } else { "" }
-            ));
+        if name.chars().all(|ch| ch.is_ascii_alphabetic()) && *name != "self" && *name != "Self" {
+            s.push_str(&format!("#define C_KW_{} {i}u\n", name.to_uppercase()));
         }
     }
+    s.push_str(&format!("#define C_UNDERSCORE {UNDERSCORE}u\n#define C_MACRO_RULES {MACRO_RULES}u\n"));
     s.push_str(&format!("#define C_KW_SELF_LOWER {}u\n#define C_KW_SELF_UPPER {}u\n", KW_SELF_LOWER, KW_SELF_UPPER));
     s
 }

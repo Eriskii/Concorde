@@ -3,7 +3,7 @@
 use super::G;
 use crate::ast as k;
 use crate::classes as c;
-use crate::isa::X_VIS_PAREN;
+use crate::isa::Look;
 use crate::program::{Asm, Label, Set};
 
 pub fn define(a: &mut Asm, g: &G) {
@@ -161,7 +161,7 @@ fn define_item(a: &mut Asm, g: &G) {
     // `impl(self)` / `impl(crate)` / `impl(in path)` restriction before `trait` (nightly impl restrictions).
     a.bind(q_impl);
     let restricted = a.label();
-    a.ifx(X_VIS_PAREN, 0, false, restricted);
+    a.ifx(Look::VisParen, 0, false, restricted);
     a.jmp(head);
     a.bind(restricted);
     a.open(k::IMPL_RESTRICT);

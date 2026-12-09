@@ -10,6 +10,16 @@ pub struct Syn<'a> {
     pub text: &'a str,
     /// Set whenever the printer hits something syn represents as `Verbatim` (unsupported syntax).
     pub verbatim: Cell<bool>,
+    /// Print bodies, initializers and array lengths in full instead of as opaque token counts.
+    pub full: bool,
+    /// The expression whose attributes the enclosing statement already printed.
+    pub skip_attrs: Cell<*const syn::Expr>,
+}
+
+impl<'a> Syn<'a> {
+    pub fn new(text: &'a str, full: bool) -> Syn<'a> {
+        Syn { text, verbatim: Cell::new(false), full, skip_attrs: Cell::new(std::ptr::null()) }
+    }
 }
 
 pub fn id(i: &Ident) -> String {
@@ -27,11 +37,17 @@ impl Syn<'_> {
         node("opaque", vec![a(leaf_count(t.to_token_stream(), self.text).to_string())])
     }
 
+    /// Source text of a literal (a negative literal syn builds in patterns and const arguments includes its sign).
+    pub fn lit_text(&self, l: &Lit) -> String {
+        let r = l.span().byte_range();
+        self.text[r.start..r.end].to_string()
+    }
+
     pub fn text_of<T: ToTokens>(&self, t: &T) -> String {
         joined_text(t.to_token_stream(), self.text)
     }
 
-    fn is_doc(&self, at: &Attribute) -> bool {
+    pub fn is_doc_attr(&self, at: &Attribute) -> bool {
         let r = at.pound_token.spans[0].byte_range();
         let s = &self.text[r.start..r.end];
         s.starts_with("//") || s.starts_with("/*")
@@ -45,7 +61,7 @@ impl Syn<'_> {
     pub fn attrs_filtered(&self, attrs: &[Attribute], drop_inner: bool) -> S {
         let v = attrs
             .iter()
-            .filter(|at| !self.is_doc(at) && !(drop_inner && matches!(at.style, AttrStyle::Inner(_))))
+            .filter(|at| !self.is_doc_attr(at) && !(drop_inner && matches!(at.style, AttrStyle::Inner(_))))
             .map(|at| {
                 let name = at.path().segments.first().map_or("?".into(), |s| id(&s.ident));
                 node(if matches!(at.style, AttrStyle::Inner(_)) { "attr!" } else { "attr" }, vec![a(name)])
@@ -116,7 +132,7 @@ impl Syn<'_> {
             ),
             GenericParam::Const(c) => node(
                 "const",
-                vec![a(id(&c.ident)), self.ty(&c.ty), c.default.as_ref().map_or(a("-"), |d| self.opaque(d))],
+                vec![a(id(&c.ident)), self.ty(&c.ty), c.default.as_ref().map_or(a("-"), |d| self.cexpr(d))],
             ),
         }
     }
@@ -179,7 +195,11 @@ impl Syn<'_> {
     }
 
     pub fn path(&self, p: &Path) -> S {
-        let mut v = vec![a(if p.leading_colon.is_some() { "::" } else { "-" })];
+        self.path_with(p, p.leading_colon.is_some())
+    }
+
+    pub fn path_with(&self, p: &Path, leading: bool) -> S {
+        let mut v = vec![a(if leading { "::" } else { "-" })];
         v.extend(p.segments.iter().map(|s| self.seg(s)));
         node("path", v)
     }
@@ -211,16 +231,16 @@ impl Syn<'_> {
         g.as_ref().map_or(a("-"), |g| self.args(g))
     }
 
-    fn arg(&self, g: &GenericArgument) -> S {
+    pub fn arg(&self, g: &GenericArgument) -> S {
         match g {
             GenericArgument::Lifetime(lt) => a(format!("'{}", id(&lt.ident))),
             GenericArgument::Type(t) => self.ty(t),
-            GenericArgument::Const(e) => self.opaque(e),
+            GenericArgument::Const(e) => self.cexpr(e),
             GenericArgument::AssocType(t) => {
                 node("assoc-type", vec![a(id(&t.ident)), self.gat(&t.generics), self.ty(&t.ty)])
             }
             GenericArgument::AssocConst(c) => {
-                node("assoc-const", vec![a(id(&c.ident)), self.gat(&c.generics), self.opaque(&c.value)])
+                node("assoc-const", vec![a(id(&c.ident)), self.gat(&c.generics), self.cexpr(&c.value)])
             }
             GenericArgument::Constraint(c) => node(
                 "constraint",
@@ -246,7 +266,7 @@ impl Syn<'_> {
             ),
             Type::Ptr(p) => node("*", vec![a(if p.mutability.is_some() { "mut" } else { "const" }), self.ty(&p.elem)]),
             Type::Slice(s) => node("[]", vec![self.ty(&s.elem)]),
-            Type::Array(arr) => node("[;]", vec![self.ty(&arr.elem), self.opaque(&arr.len)]),
+            Type::Array(arr) => node("[;]", vec![self.ty(&arr.elem), self.cexpr(&arr.len)]),
             Type::Tuple(t) => node("tuple", t.elems.iter().map(|e| self.ty(e)).collect()),
             Type::Paren(p) => node("paren", vec![self.ty(&p.elem)]),
             Type::Group(g) => self.ty(&g.elem),

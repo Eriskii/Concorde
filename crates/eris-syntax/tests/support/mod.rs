@@ -5,9 +5,11 @@ pub mod dump;
 pub mod lexer;
 pub mod oracle;
 pub mod ours;
+pub mod ours_expr;
 pub mod ours_items;
 pub mod sx;
 pub mod synp;
+pub mod synp_expr;
 pub mod synp_items;
 
 use eris_gpu::{GpuBuffer, MetalContext};

@@ -6,9 +6,11 @@
 pub mod ast;
 pub mod bodies;
 pub mod classes;
+pub mod cpu;
 pub mod grammar;
 pub mod isa;
 pub mod parse;
+mod pass;
 pub mod program;
 pub mod shaderdefs;
 pub mod tree;

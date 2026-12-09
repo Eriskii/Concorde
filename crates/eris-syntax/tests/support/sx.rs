@@ -55,22 +55,30 @@ impl S {
     }
 }
 
+/// Equality where a `verbatim` atom on the syn side (syntax syn cannot parse) matches anything.
+pub fn matches(ours: &S, syn: &S) -> bool {
+    match (ours, syn) {
+        (_, S::A(v)) if v == "verbatim" => true,
+        (S::L(xs), S::L(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| matches(x, y)),
+        _ => ours == syn,
+    }
+}
+
 /// Path through two trees to their first difference: `(ours, syn)` subtrees at the divergence and the head names
 /// along the way.
 pub fn first_diff<'a>(x: &'a S, y: &'a S, trail: &mut Vec<String>) -> Option<(&'a S, &'a S)> {
-    if x == y {
+    if matches(x, y) {
         return None;
     }
-    match (x, y) {
-        (S::L(xs), S::L(ys)) if xs.len() == ys.len() && xs.first() == ys.first() => {
-            trail.push(x.head().to_string());
-            for (p, q) in xs.iter().zip(ys) {
-                if let Some(d) = first_diff(p, q, trail) {
-                    return Some(d);
-                }
+    if let (S::L(xs), S::L(ys)) = (x, y)
+        && (xs.first() == ys.first() || xs.len() == ys.len())
+    {
+        trail.push(x.head().to_string());
+        for (p, q) in xs.iter().zip(ys) {
+            if !matches(p, q) {
+                return first_diff(p, q, trail);
             }
-            None
         }
-        _ => Some((x, y)),
     }
+    Some((x, y))
 }

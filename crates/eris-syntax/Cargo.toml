@@ -9,8 +9,14 @@ publish.workspace = true
 [dependencies]
 eris-gpu.workspace = true
 eris-lex = { path = "../eris-lex" }
+# Page-aligned anonymous mmap for the CPU parser's output (no new crate: eris-gpu already depends on libc).
+libc = "0.2"
 
 [dev-dependencies]
+# The no-copy wrap test (tests/cpu_wrap.rs) wraps the CPU parser's pages as Metal buffers; both are already in the
+# graph through eris-gpu.
+objc2.workspace = true
+objc2-metal = { workspace = true, features = ["block2"] }
 # Test-only oracles and scaffolding (see tests/support/mod.rs): proc-macro2 stands in for the GPU lexer until it lands.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "extra-traits"] }

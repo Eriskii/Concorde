@@ -102,7 +102,7 @@ impl Ours<'_> {
                 let ps: Vec<S> = f.children(params).into_iter().map(|p| self.param(p)).collect();
                 let after_params = kids.iter().position(|&c| c == params).unwrap() + 1;
                 let ret = if has(fl, k::F_HAS_RET) { self.ty(kids[after_params]) } else { a("-") };
-                let body = self.find(i, k::FN_BODY).map_or(a("nobody"), |b| self.opaque(b));
+                let body = self.find(i, k::FN_BODY).map_or(a("nobody"), |b| self.body(b));
                 node(
                     "fn",
                     vec![
@@ -128,7 +128,7 @@ impl Ours<'_> {
                     .copied()
                     .filter(|&c| f.kind(c) == k::VARIANT)
                     .map(|v| {
-                        let d = self.find(v, k::DISCR).map_or(a("-"), |d| self.opaque(d));
+                        let d = self.find(v, k::DISCR).map_or(a("-"), |d| self.cexpr(d));
                         node(
                             "variant",
                             vec![a(self.c.syms[f.pay[v] as usize].clone()), self.attrs(v), self.fields(v), d],
@@ -151,7 +151,7 @@ impl Ours<'_> {
                     );
                 }
                 let mut q = Vec::new();
-                for (bit, n) in [(k::F_UNSAFE, "unsafe"), (k::F_AUTO, "auto"), (k::F_CONST, "const")] {
+                for (bit, n) in [(k::F_UNSAFE, "unsafe"), (k::F_AUTO, "auto")] {
                     if has(fl, bit) {
                         q.push(a(n));
                     }
@@ -170,7 +170,7 @@ impl Ours<'_> {
                     (a("-"), tys[0])
                 };
                 let mut q = Vec::new();
-                for (bit, n) in [(k::F_DEFAULT, "default"), (k::F_UNSAFE, "unsafe"), (k::F_CONST, "const")] {
+                for (bit, n) in [(k::F_DEFAULT, "default"), (k::F_UNSAFE, "unsafe")] {
                     if has(fl, bit) {
                         q.push(a(n));
                     }
@@ -198,7 +198,7 @@ impl Ours<'_> {
             }
             k::CONST | k::STATIC => {
                 let ty = kids.iter().find(|&&c| self.is_ty(c)).map(|&t| self.ty(t)).unwrap();
-                let init = self.find(i, k::CONST_INIT).map_or(a("-"), |c| self.opaque(c));
+                let init = self.find(i, k::CONST_INIT).map_or(a("-"), |c| self.cexpr(c));
                 if f.kind(i) == k::CONST {
                     node("const", vec![a(name), vis, self.quals(i), attrs, self.generics_of(i), ty, init])
                 } else {

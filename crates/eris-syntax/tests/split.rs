@@ -81,8 +81,8 @@ fn body_table_lists_every_opaque_body() {
     for (k, &node) in expect.iter().enumerate() {
         assert_eq!(table.nodes.as_slice()[k] as usize, node);
         let u = table.units.as_slice()[k];
-        assert_eq!((u[0], u[1], u[2]), (flat.lo[node], flat.hi[node], flat.lo[node] << 3));
-        assert_eq!(u[3] >> 8, 1);
+        assert_eq!((u[0], u[1], u[2]), (flat.lo[node], flat.hi[node], res.ast.rec.as_slice()[node]));
+        assert_eq!(u[3], eris_syntax::isa::ENTRY_BODY_BASE + (flat.kind(node) - eris_syntax::ast::FN_BODY) as u32);
     }
 }
 

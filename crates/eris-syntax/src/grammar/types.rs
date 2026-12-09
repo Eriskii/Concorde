@@ -1,10 +1,10 @@
-//! Paths, generic arguments, types, bounds, generic parameters and where clauses.
+//! Paths, generic arguments, associated type bindings and const arguments. The type forms are in `type_forms.rs`.
 
 use super::G;
 use crate::ast as k;
 use crate::classes as c;
 use crate::isa::*;
-use crate::program::{Asm, Label, Rule};
+use crate::program::{Asm, Rule};
 
 /// `seg (:: seg)*` as consecutive sibling nodes, optionally counting segments in the node frame.
 fn segs_loop(a: &mut Asm, g: &G, seg: Rule, count: bool) {
@@ -23,7 +23,12 @@ fn segs_loop(a: &mut Asm, g: &G, seg: Rule, count: bool) {
 }
 
 /// `<T as Trait>::A::B` / `<T>::A` as a node of `kind`.
-fn qpath(a: &mut Asm, g: &G, kind: u16, seg: Rule) {
+pub(super) fn qpath(a: &mut Asm, g: &G, kind: u16, seg: Rule) {
+    qpath_with(a, g, kind, g.r.path_seg_ty, seg);
+}
+
+/// `<T as Trait<..>>::rest`: trait segments are type-style paths, the segments after `>::` use `seg`.
+pub(super) fn qpath_with(a: &mut Asm, g: &G, kind: u16, trait_seg: Rule, seg: Rule) {
     let s = &g.s;
     a.open(kind);
     a.flag(k::F_QSELF);
@@ -35,7 +40,7 @@ fn qpath(a: &mut Asm, g: &G, kind: u16, seg: Rule) {
             a.flag(k::F_GLOBAL);
             a.adv();
         });
-        segs_loop(a, g, seg, true);
+        segs_loop(a, g, trait_seg, true);
     });
     a.exp(s.gt);
     a.paycnt();
@@ -52,8 +57,11 @@ pub fn define(a: &mut Asm, g: &G) {
     // path_seg_ty: segment of a type path; generic args `<..>`, `::<..>` and `Fn(..) -> ..` sugar allowed.
     a.def(r.path_seg_ty, "path_seg_ty");
     let (full, angle, turbo, paren, done) = (a.label(), a.label(), a.label(), a.label(), a.label());
+    let plain_seg = a.label();
+    a.if_((s.pathseg, s.lt, s.eq), plain_seg);
     a.if_((s.pathseg, lt_lparen), full);
     a.if_((s.pathseg, s.cc, s.lt), full);
+    a.bind(plain_seg);
     a.leaf(k::PATH_SEG);
     a.ret();
     a.bind(full);
@@ -129,7 +137,7 @@ pub fn define(a: &mut Asm, g: &G) {
     a.jmp(next);
     a.bind(l_ident);
     let assoc = a.label();
-    a.ifx(X_ASSOC, 0, false, assoc);
+    a.ifx(Look::Assoc, 0, false, assoc);
     a.bind(l_type);
     a.call(r.ty);
     a.jmp(next);
@@ -176,6 +184,8 @@ pub fn define(a: &mut Asm, g: &G) {
     a.def(r.const_arg, "const_arg");
     a.open(k::CONST_ARG);
     let (blk, neg, lit, path, done) = (a.label(), a.label(), a.label(), a.label(), a.label());
+    let inline = a.label();
+    a.ifx(Look::Inline, 0, false, inline);
     let lit_cls: Vec<u8> = (c::LIT_INT..=c::LIT_OTHER).chain([c::KW_TRUE, c::KW_FALSE]).collect();
     let pathseg_cls = crate::program::path_segment_classes();
     a.switch(&[(&[c::LBRACE], blk), (&[c::MINUS], neg), (&lit_cls, lit), (&pathseg_cls, path)], done);
@@ -196,238 +206,30 @@ pub fn define(a: &mut Asm, g: &G) {
     a.bind(done);
     a.close();
     a.ret();
-
-    define_types(a, g);
-}
-
-fn ty_tuple(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    a.open(k::TY_TUPLE);
-    a.enter();
-    let (end, tuple, paren) = (a.label(), a.label(), a.label());
-    a.if_(s.eof, end);
-    a.call(g.r.ty);
-    a.if_(s.comma, tuple);
-    a.jmp(paren);
-    a.bind(tuple);
-    a.adv();
-    let (top, done) = (a.label(), a.label());
-    a.bind(top);
-    a.if_(s.eof, done);
-    a.call(g.r.ty);
-    a.ifn(s.comma, done);
-    a.adv();
-    a.jmp(top);
-    a.bind(done);
-    a.jmp(end);
-    a.bind(paren);
-    a.setk(k::TY_PAREN);
-    a.bind(end);
-    a.exit();
-    a.close();
-}
-
-fn ty_array(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    a.open(k::TY_ARRAY);
-    a.enter();
-    a.call(g.r.ty);
-    let (slice, done) = (a.label(), a.label());
-    a.ifn(s.semi, slice);
-    a.adv();
-    a.open(k::ARRAY_LEN);
-    a.skipx(0, false);
-    a.close();
+    // Inline (inside a body): the argument is parsed. Called with the `CONST_ARG` node open.
+    a.bind(inline);
+    a.call(r.const_arg_inline);
     a.jmp(done);
-    a.bind(slice);
-    a.setk(k::TY_SLICE);
-    a.bind(done);
-    a.exit();
+    a.def(r.const_arg_inline, "const_arg_inline");
+    let (iblk, ineg, ilit, ipath, idone) = (a.label(), a.label(), a.label(), a.label(), a.label());
+    a.switch(&[(&[c::LBRACE], iblk), (&[c::MINUS], ineg), (&lit_cls, ilit), (&pathseg_cls, ipath)], idone);
+    a.bind(iblk);
+    a.call(r.block_expr);
+    a.ret();
+    a.bind(ineg);
+    a.open(k::E_UNARY);
+    a.flag(k::U_NEG);
+    a.adv();
+    a.leafpos(k::E_LIT);
     a.close();
-}
+    a.ret();
+    a.bind(ilit);
+    a.leafpos(k::E_LIT);
+    a.ret();
+    a.bind(ipath);
+    a.call(r.path_expr);
+    a.bind(idone);
+    a.ret();
 
-fn ty_fn(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    a.open(k::TY_FN);
-    a.when(s.kw_for, |a| a.call(g.r.binder));
-    let kw_unsafe = a.s(&[c::KW_UNSAFE]);
-    a.when(kw_unsafe, |a| {
-        a.flag(k::F_UNSAFE);
-        a.adv();
-    });
-    let kw_extern = a.s(&[c::KW_EXTERN]);
-    a.when(kw_extern, |a| {
-        a.flag(k::F_EXTERN);
-        a.call(g.r.abi);
-    });
-    let kw_fn = a.s(&[c::KW_FN]);
-    a.exp(kw_fn);
-    let name_colon = a.s(&[
-        c::UNDERSCORE,
-        c::IDENT,
-        c::MACRO_RULES,
-        c::RAW,
-        c::SAFE,
-        c::UNION,
-        c::AUTO,
-        c::DEFAULT,
-        c::BUILTIN,
-        c::KW_GEN,
-    ]);
-    let ellipsis = a.s(&[c::ELLIPSIS]);
-    a.comma_group(s.eof, s.comma, |a| {
-        a.when(s.attr_start, |a| a.call(g.r.attrs));
-        a.when((name_colon, s.colon), |a| {
-            a.adv();
-            a.adv();
-        });
-        a.when_else(
-            ellipsis,
-            |a| {
-                a.flag(k::F_VARIADIC);
-                a.adv();
-            },
-            |a| a.call(g.r.ty),
-        );
-    });
-    a.when(s.arrow, |a| {
-        a.flag(k::F_HAS_RET);
-        a.adv();
-        a.call(g.r.ty);
-    });
-    a.close();
-}
-
-fn define_types(a: &mut Asm, g: &G) {
-    let s = &g.s;
-    let r = &g.r;
-    a.def(r.ty, "ty");
-    let ls: Vec<Label> = (0..16).map(|_| a.label()).collect();
-    let [paren, brack, refl, ptr, never, infer, fnl, forl, dynl, impll, qpath_l, typeof_l, path, err, ..] = ls[..]
-    else {
-        unreachable!()
-    };
-    let path_cls: Vec<u8> = crate::program::path_segment_classes().into_iter().chain([c::COLONCOLON]).collect();
-    a.switch(
-        &[
-            (&[c::LPAREN], paren),
-            (&[c::LBRACK], brack),
-            (&[c::AMP], refl),
-            (&[c::STAR], ptr),
-            (&[c::BANG], never),
-            (&[c::UNDERSCORE], infer),
-            (&[c::KW_FN, c::KW_UNSAFE, c::KW_EXTERN], fnl),
-            (&[c::KW_FOR], forl),
-            (&[c::KW_DYN], dynl),
-            (&[c::KW_IMPL], impll),
-            (&[c::LT], qpath_l),
-            (&[c::KW_TYPEOF], typeof_l),
-            (&path_cls, path),
-        ],
-        err,
-    );
-    a.bind(paren);
-    ty_tuple(a, g);
-    a.ret();
-    a.bind(brack);
-    ty_array(a, g);
-    a.ret();
-    a.bind(refl);
-    a.open(k::TY_REF);
-    a.adv();
-    a.when(s.lifetime, |a| a.leaf(k::LIFETIME));
-    a.when(s.kw_mut, |a| {
-        a.flag(k::F_PTR_MUT);
-        a.adv();
-    });
-    a.call(r.ty);
-    a.close();
-    a.ret();
-    a.bind(ptr);
-    a.open(k::TY_PTR);
-    a.adv();
-    let (is_const, is_mut, ok) = (a.label(), a.label(), a.label());
-    a.switch(&[(&[c::KW_CONST], is_const), (&[c::KW_MUT], is_mut)], err);
-    a.bind(is_const);
-    a.flag(k::F_PTR_CONST);
-    a.jmp(ok);
-    a.bind(is_mut);
-    a.flag(k::F_PTR_MUT);
-    a.bind(ok);
-    a.adv();
-    a.call(r.ty);
-    a.close();
-    a.ret();
-    a.bind(never);
-    a.leaf(k::TY_NEVER);
-    a.ret();
-    a.bind(infer);
-    a.leaf(k::TY_INFER);
-    a.ret();
-    a.bind(fnl);
-    ty_fn(a, g);
-    a.ret();
-    a.bind(forl);
-    let fn_start = s.fn_start;
-    a.ifx(X_AFTER_FOR, fn_start, false, fnl);
-    a.open(k::TY_DYN);
-    a.flag(k::F_BARE);
-    a.call(r.bounds);
-    a.close();
-    a.ret();
-    a.bind(dynl);
-    a.open(k::TY_DYN);
-    a.adv();
-    a.call(r.bounds);
-    a.close();
-    a.ret();
-    a.bind(impll);
-    a.open(k::TY_IMPL);
-    a.adv();
-    a.call(r.bounds);
-    a.close();
-    a.ret();
-    a.bind(qpath_l);
-    qpath(a, g, k::TY_PATH, r.path_seg_ty);
-    a.ret();
-    a.bind(typeof_l);
-    a.open(k::TY_TYPEOF);
-    a.adv();
-    a.enter();
-    a.toend();
-    a.exit();
-    a.close();
-    a.ret();
-    a.bind(path);
-    let (macro_l, maybe_macro, full) = (a.label(), a.label(), a.label());
-    a.if_((s.pathseg, s.simple_follow), maybe_macro);
-    a.jmp(full);
-    a.bind(maybe_macro);
-    a.open(k::TY_PATH);
-    a.leaf(k::PATH_SEG);
-    a.close();
-    a.ret();
-    a.bind(full);
-    a.if_((s.pathseg, s.bang), macro_l);
-    a.if_((s.pathseg, s.cc), ls[14]);
-    a.if_(s.cc, ls[14]);
-    let plain = a.label();
-    a.bind(plain);
-    a.open(k::TY_PATH);
-    a.call(r.path_segs_ty);
-    a.close();
-    a.ret();
-    a.bind(ls[14]);
-    a.ifx(X_AFTER_PATH, s.bang_only, true, plain);
-    a.bind(macro_l);
-    a.open(k::TY_MACRO);
-    a.call(r.path_segs_mod);
-    a.exp(s.bang);
-    a.open(k::DELIM);
-    a.skipg();
-    a.close();
-    a.close();
-    a.ret();
-    a.bind(err);
-    a.err();
+    super::type_forms::define(a, g);
 }

@@ -1,0 +1,27 @@
+//! T4: body type checking in data-parallel rounds, CPU-first (`docs/TYPES.md`). See `CHECK.md`.
+pub mod ast;
+pub mod closure;
+pub mod compare;
+pub mod cx;
+pub mod exec;
+pub mod facts;
+pub mod fire;
+pub mod fire_basic;
+pub mod fire_call;
+pub mod fire_method;
+pub mod fire_ops;
+pub mod fire_pat;
+pub mod fire_path;
+pub mod gen_misc;
+pub mod gen_pat;
+pub mod genr;
+pub mod genr_ctl;
+pub mod infer;
+pub mod lower_ty;
+pub mod oracle;
+pub mod prep;
+pub mod probe;
+pub mod result;
+pub mod round;
+pub mod sig;
+pub mod stats;

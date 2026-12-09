@@ -26,6 +26,7 @@ pub mod unify;
 pub mod world;
 mod world_build;
 
+pub use assemble::simp_of;
 pub use goal::{Answer, CandKind, Clause, Status, Why};
 pub use resolve::Instance;
 pub use solver::{Config, Solution, Solver};

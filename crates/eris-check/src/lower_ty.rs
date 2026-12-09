@@ -1,0 +1,195 @@
+//! Types written inside bodies (annotations, casts, turbofish, struct paths) to interned types.
+
+use crate::ast::k;
+use crate::cx::Chk;
+use eris_resolve::consts::{dk, res};
+use eris_ty::consts::{ck, tk, ty};
+
+pub fn prim_ty(i: u32) -> u32 {
+    match i {
+        0..=5 => ty::INT0 + i,
+        6..=11 => ty::UINT0 + (i - 6),
+        12..=15 => ty::FLOAT0 + (i - 12),
+        16 => ty::BOOL,
+        17 => ty::CHAR,
+        _ => ty::STR,
+    }
+}
+
+impl Chk<'_> {
+    pub fn const_usize(&mut self, n: u64) -> u32 {
+        self.s.tcx.intern_list(&[ck::VALUE, Self::usize_ty(), n as u32, (n >> 32) as u32])
+    }
+
+    /// The type arguments written in a path segment (`None` for `_`), skipping lifetimes.
+    pub fn seg_args(&mut self, bi: usize, seg: u32) -> Option<Vec<Option<u32>>> {
+        let b = self.bodies[bi];
+        let mut out = vec![];
+        for c in b.children(seg) {
+            match b.kind[c as usize] {
+                k::LIFETIME => {}
+                kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => {
+                    out.push(if kd == k::TY_INFER { None } else { Some(self.lower_ty(bi, c)) });
+                }
+                k::CONST_ARG => {
+                    self.unsupported(bi, "const generic argument");
+                    out.push(None);
+                }
+                k::ASSOC_BINDING => {
+                    self.unsupported(bi, "associated binding");
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Arguments of an ADT or alias `def` from explicit ones; missing ones take their default, else a fresh variable.
+    pub fn complete_args(&mut self, def: u32, given: &[Option<u32>], infer_missing: bool) -> Vec<u32> {
+        let n = self.w.gen_total[def as usize] as usize;
+        let mut args: Vec<u32> = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = match given.get(i).copied().flatten() {
+                Some(t) => t,
+                None if self.is_const_arg(def, i) => self.error_const(),
+                None if given.get(i).is_some() => self.fresh(),
+                None => {
+                    let pd = self.f.param_defs.get(&def).and_then(|v| v.get(i)).copied();
+                    match pd.and_then(|d| self.f.param_default.get(&d).copied()) {
+                        Some(dt) if !infer_missing || given.len() > 0 => self.s.tcx.subst(dt, &args),
+                        _ => self.fresh(),
+                    }
+                }
+            };
+            args.push(a);
+        }
+        args
+    }
+
+    pub fn lower_ty(&mut self, bi: usize, n: u32) -> u32 {
+        let b = self.bodies[bi];
+        let kd = b.kind[n as usize];
+        match kd {
+            k::TY_PAREN => b.children(n).next().map_or(ty::ERROR, |c| self.lower_ty(bi, c)),
+            k::TY_NEVER => ty::NEVER,
+            k::TY_INFER => self.fresh(),
+            k::TY_REF => {
+                let inner = b.children(n).find(|&c| b.kind[c as usize] != k::LIFETIME).unwrap();
+                let t = self.lower_ty(bi, inner);
+                self.ref_(t, b.fl(n) & k::F_PTR_MUT != 0)
+            }
+            k::TY_PTR => {
+                let inner = b.children(n).next().unwrap();
+                let t = self.lower_ty(bi, inner);
+                let m = b.fl(n) & k::F_PTR_MUT != 0;
+                self.mk(if m { tk::PTR_MUT } else { tk::PTR_CONST }, t, 0)
+            }
+            k::TY_SLICE => {
+                let t = self.lower_ty(bi, b.children(n).next().unwrap());
+                self.mk(tk::SLICE, t, 0)
+            }
+            k::TY_TUPLE => {
+                let es: Vec<u32> =
+                    b.children(n).collect::<Vec<_>>().into_iter().map(|c| self.lower_ty(bi, c)).collect();
+                self.tuple(&es)
+            }
+            k::TY_ARRAY => {
+                let kids: Vec<u32> = b.children(n).collect();
+                let t = self.lower_ty(bi, kids[0]);
+                match kids.get(1).and_then(|&l| self.lit_len(bi, l)) {
+                    Some(len) => {
+                        let c = self.const_usize(len);
+                        self.mk(tk::ARRAY, t, c)
+                    }
+                    None => {
+                        self.unsupported(bi, "array length");
+                        ty::ERROR
+                    }
+                }
+            }
+            k::TY_PATH => self.lower_path_ty(bi, n),
+            k::TY_FN => {
+                let kids: Vec<u32> = b
+                    .kids(n)
+                    .into_iter()
+                    .filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]))
+                    .collect();
+                let tys: Vec<u32> = kids.into_iter().map(|c| self.lower_ty(bi, c)).collect();
+                let mut l = vec![0u32];
+                let has_ret = b.fl(n) & k::F_HAS_RET != 0;
+                let (ins, out) =
+                    if has_ret { (&tys[..tys.len() - 1], tys[tys.len() - 1]) } else { (&tys[..], ty::UNIT) };
+                l.extend_from_slice(ins);
+                l.push(out);
+                let lid = self.s.tcx.intern_list(&l);
+                self.mk(tk::FN_PTR, lid, 0)
+            }
+            _ => {
+                self.unsupported(bi, "type kind");
+                ty::ERROR
+            }
+        }
+    }
+
+    fn lit_len(&mut self, bi: usize, l: u32) -> Option<u64> {
+        let b = self.bodies[bi];
+        let e = if b.kind[l as usize] == k::ARRAY_LEN { b.children(l).next()? } else { l };
+        if b.kind[e as usize] == k::E_LIT && b.lit[e as usize] == crate::ast::lit::INT {
+            self.int_value(bi, e)
+        } else {
+            None
+        }
+    }
+
+    pub fn lower_path_ty(&mut self, bi: usize, n: u32) -> u32 {
+        let b = self.bodies[bi];
+        let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
+        if r == 0 || rest != 0 || b.fl(n) & k::F_QSELF != 0 {
+            self.unsupported(bi, "type-relative or unresolved type path");
+            return ty::ERROR;
+        }
+        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        let last = *segs.last().unwrap();
+        match res::class(r) {
+            res::PRIM => prim_ty(res::payload(r)),
+            res::SELF_TY_PARAM => ty::SELF_PARAM,
+            res::SELF_TY_ALIAS => {
+                let d = res::payload(r);
+                if self.w.kind(d) == dk::IMPL {
+                    self.w.ty_of[d as usize]
+                } else {
+                    self.unsupported(bi, "Self of an ADT definition");
+                    ty::ERROR
+                }
+            }
+            res::DEF => {
+                let d = res::payload(r);
+                match self.w.kind(d) {
+                    dk::TY_PARAM => {
+                        let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
+                        self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
+                    }
+                    dk::STRUCT | dk::ENUM | dk::UNION => {
+                        let given = self.seg_args(bi, last).unwrap_or_default();
+                        let args = self.complete_args(d, &given, false);
+                        self.adt(d, &args)
+                    }
+                    dk::TY_ALIAS => {
+                        let given = self.seg_args(bi, last).unwrap_or_default();
+                        let args = self.complete_args(d, &given, false);
+                        let t = self.w.ty_of[d as usize];
+                        self.s.tcx.subst(t, &args)
+                    }
+                    _ => {
+                        self.unsupported(bi, "type path to a non-type");
+                        ty::ERROR
+                    }
+                }
+            }
+            _ => {
+                self.unsupported(bi, "type path");
+                ty::ERROR
+            }
+        }
+    }
+}

@@ -136,14 +136,21 @@ fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
         if (p ^ t) & CONST_TAG != 0 {
             // A const against a type: only an error on either side is tolerated.
             let (c, o) = if p & CONST_TAG != 0 { (p, t) } else { (t, p) };
-            if tcx.list(c & !CONST_TAG)[0] == ck::ERROR || tcx.kind(o) == tk::ERROR {
+            if tcx.list(c & !CONST_TAG).first().is_none_or(|&k| k == ck::ERROR) || tcx.kind(o) == tk::ERROR {
                 continue;
             }
             return false;
         }
         if p & CONST_TAG != 0 {
-            let pc = tcx.list(p & !CONST_TAG);
-            let tc = tcx.list(t & !CONST_TAG);
+            // An empty list is the error const (a header the lowering could not make).
+            let pc: &[u32] = match tcx.list(p & !CONST_TAG) {
+                [] => &[ck::ERROR, 0, 0, 0],
+                l => l,
+            };
+            let tc: &[u32] = match tcx.list(t & !CONST_TAG) {
+                [] => &[ck::ERROR, 0, 0, 0],
+                l => l,
+            };
             if mode == Mode::Pat && pc[0] == ck::PARAM {
                 let idx = pc[1] as usize;
                 if idx >= st.pbind.len() {

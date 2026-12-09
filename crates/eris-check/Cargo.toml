@@ -1,0 +1,18 @@
+[package]
+name = "eris-check"
+version = "0.1.0"
+description = "T4: body type checking in data-parallel rounds (CPU-first prototype)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+eris-gpu.workspace = true
+eris-cpu = { path = "../eris-cpu" }
+eris-lex = { path = "../eris-lex" }
+eris-syntax = { path = "../eris-syntax" }
+eris-load = { path = "../eris-load" }
+eris-expand = { path = "../eris-expand" }
+eris-resolve = { path = "../eris-resolve" }
+eris-ty = { path = "../eris-ty" }
+eris-front = { path = "../eris-front" }

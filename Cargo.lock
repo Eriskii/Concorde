@@ -28,6 +28,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "eris-check"
+version = "0.1.0"
+dependencies = [
+ "eris-cpu",
+ "eris-expand",
+ "eris-front",
+ "eris-gpu",
+ "eris-lex",
+ "eris-load",
+ "eris-resolve",
+ "eris-syntax",
+ "eris-ty",
+]
+
+[[package]]
 name = "eris-codegen"
 version = "0.1.0"
 dependencies = [

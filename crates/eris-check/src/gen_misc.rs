@@ -1,0 +1,228 @@
+//! Generation for paths, struct literals, `for` loops.
+
+use crate::ast::{NONE, k};
+use crate::cx::{Callee, Chk, Pending, pk};
+use eris_resolve::consts::{dk, res};
+use eris_ty::consts::tk;
+
+impl Chk<'_> {
+    /// Explicit generic arguments on the segments of path `n`, last segment first that has any.
+    fn path_args(&mut self, bi: usize, n: u32, skip_last: bool) -> Vec<Option<u32>> {
+        let b = self.bodies[bi];
+        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        for &s in segs.iter().rev().skip(skip_last as usize) {
+            if b.fl(s) & k::F_ANGLE != 0 {
+                return self.seg_args(bi, s).unwrap_or_default();
+            }
+        }
+        vec![]
+    }
+
+    /// The ADT def of a ctor def (struct or variant).
+    pub fn adt_of(&self, d: u32) -> u32 {
+        if self.w.kind(d) == dk::VARIANT { self.w.parent(d) } else { d }
+    }
+
+    pub fn gen_path(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let g = self.g(bi, n);
+        let t = self.ty[g as usize];
+        let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
+        if b.fl(n) & k::F_QSELF != 0 {
+            return self.unsupported(bi, "qualified path");
+        }
+        match res::class(r) {
+            res::LOCAL => {
+                let l = res::payload(r);
+                let lg = self.g(bi, l);
+                let lt = self.ty[lg as usize];
+                self.unify(t, lt);
+            }
+            res::DEF if rest == 0 => {
+                let d = res::payload(r);
+                match self.w.kind(d) {
+                    dk::FN | dk::ASSOC_FN => {
+                        let args = self.fresh_args(d);
+                        let given = self.path_args(bi, n, false);
+                        let own = self.w.gen_own[d as usize] as usize;
+                        let off = args.len().saturating_sub(own);
+                        for (i, a) in given.into_iter().enumerate() {
+                            if let (Some(a), Some(&v)) = (a, args.get(off + i)) {
+                                self.unify(v, a);
+                            }
+                        }
+                        let l = self.s.tcx.intern_list(&args);
+                        let ft = self.mk(tk::FN_DEF, d, l);
+                        self.unify(t, ft);
+                        self.register_preds(bi, d, &args);
+                        self.callee.insert(g, Callee { def: d, args });
+                    }
+                    dk::CONST | dk::STATIC | dk::ASSOC_CONST => {
+                        let ct = self.w.ty_of[d as usize];
+                        let ct = self.norm_aliases(bi, ct);
+                        self.unify(t, ct);
+                    }
+                    dk::STRUCT | dk::VARIANT => {
+                        let adt = self.adt_of(d);
+                        let given =
+                            self.path_args(bi, n, self.w.kind(d) == dk::VARIANT && self.has_angle_before_last(bi, n));
+                        let args = self.complete_args_infer(adt, &given);
+                        match self.f.ctor[d as usize] {
+                            0 => {
+                                let at = self.adt(adt, &args);
+                                self.unify(t, at);
+                            }
+                            1 => {
+                                let l = self.s.tcx.intern_list(&args);
+                                let ft = self.mk(tk::FN_DEF, d, l);
+                                self.unify(t, ft);
+                                self.callee.insert(g, Callee { def: d, args });
+                            }
+                            _ => {
+                                self.unsupported(bi, &format!("named struct as a value: {}", self.f.paths[d as usize]))
+                            }
+                        }
+                    }
+                    k_ => self
+                        .unsupported(bi, &format!("path to this kind of def: kind {k_} {}", self.f.paths[d as usize])),
+                }
+            }
+            res::DEF | res::PRIM | res::SELF_TY_ALIAS | res::SELF_TY_PARAM | res::SELF_CTOR => {
+                self.push(Pending {
+                    kind: pk::PATHREL,
+                    body: bi as u32,
+                    node: g,
+                    a: NONE,
+                    b: NONE,
+                    c: NONE,
+                    seen: 0,
+                    alive: true,
+                });
+                self.stats.created[pk::PATHREL as usize] += 1;
+            }
+            _ => {
+                let w: Vec<String> = b
+                    .children(n)
+                    .filter(|&c| b.kind[c as usize] == k::PATH_SEG)
+                    .map(|c| self.f.syms.get(b.payload[c as usize] as usize).cloned().unwrap_or_default())
+                    .collect();
+                self.unsupported(
+                    bi,
+                    &format!(
+                        "unresolved path: {} (res {:x}, words {:x?})",
+                        w.join("::"),
+                        r,
+                        crate::prep::locals::path_words(b, n)
+                    ),
+                )
+            }
+        }
+    }
+
+    fn has_angle_before_last(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        segs.len() >= 2 && b.fl(segs[segs.len() - 2]) & k::F_ANGLE != 0
+    }
+
+    /// Arguments of an ADT in an expression path: given ones, the rest fresh variables (defaults do not apply).
+    pub fn complete_args_infer(&mut self, def: u32, given: &[Option<u32>]) -> Vec<u32> {
+        let n = self.w.gen_total[def as usize] as usize;
+        (0..n)
+            .map(|i| match given.get(i).copied().flatten() {
+                Some(t) => t,
+                None if self.is_const_arg(def, i) => self.error_const(),
+                None => self.fresh(),
+            })
+            .collect()
+    }
+
+    pub fn gen_struct(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let g = self.g(bi, n);
+        let t = self.ty[g as usize];
+        let Some(pn) = b.first_of(n, k::E_PATH) else { return self.unsupported(bi, "struct literal path") };
+        let (r, rest) = (b.res[pn as usize], b.rest[pn as usize] & 0xFF);
+        let (def, at) = match res::class(r) {
+            res::DEF if rest == 0 && matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT | dk::UNION) => {
+                let d = res::payload(r);
+                let adt = self.adt_of(d);
+                let given = self.path_args(bi, pn, self.w.kind(d) == dk::VARIANT && self.has_angle_before_last(bi, pn));
+                let args = self.complete_args_infer(adt, &given);
+                (d, self.adt(adt, &args))
+            }
+            res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
+                let st = self.w.ty_of[res::payload(r) as usize];
+                if self.kind(st) != tk::ADT {
+                    return self.unsupported(bi, "Self struct literal");
+                }
+                (self.ent(st)[1], st)
+            }
+            _ => return self.unsupported(bi, "struct literal path"),
+        };
+        self.unify(t, at);
+        let args = self.list(self.ent(at)[2]);
+        let fields = self.f.fields.get(&def).cloned().unwrap_or_default();
+        for c in b.children(n).collect::<Vec<_>>() {
+            match b.kind[c as usize] {
+                k::E_FIELD_INIT => {
+                    let name = b.payload[c as usize];
+                    let numeric = b.fl(c) & k::F_FI_NUMERIC != 0;
+                    let fd = fields.iter().copied().find(|&f| !numeric && self.w.defs[f as usize].name == name);
+                    let Some(fd) = fd else {
+                        self.unsupported(bi, "unknown or numeric field in a struct literal");
+                        continue;
+                    };
+                    let ft = self.s.tcx.subst(self.w.ty_of[fd as usize], &args);
+                    let ft = self.norm_aliases(bi, ft);
+                    let gc = self.g(bi, c);
+                    self.unify(self.ty[gc as usize], ft);
+                    let vt = if b.fl(c) & k::F_FI_SHORTHAND != 0 {
+                        let r = b.res[c as usize];
+                        if res::class(r) != res::LOCAL {
+                            self.unsupported(bi, "shorthand field init");
+                            continue;
+                        }
+                        self.ty[self.g(bi, res::payload(r)) as usize]
+                    } else {
+                        let v = b.kids(c)[0];
+                        self.ty[self.g(bi, v) as usize]
+                    };
+                    let site = if b.fl(c) & k::F_FI_SHORTHAND != 0 { gc } else { self.g(bi, b.kids(c)[0]) };
+                    self.coerce_site(bi, site, vt, ft);
+                }
+                k::E_PATH => {}
+                kd if kd != k::ATTR => {
+                    let bt = self.ty[self.g(bi, c) as usize];
+                    self.unify(bt, at);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn gen_for(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let kids = b.kids(n);
+        let rest: Vec<u32> = if b.fl(n) & k::F_LABEL != 0 { kids[1..].to_vec() } else { kids };
+        if rest.len() != 3 {
+            return self.unsupported(bi, "for loop shape");
+        }
+        let (pat, iter) = (rest[0], rest[1]);
+        let it = self.ty[self.g(bi, iter) as usize];
+        let ii = self.mk_alias(self.lang.into_iter_into_iter, &[it]);
+        let v1 = self.fresh();
+        let item_alias = self.mk_alias(self.lang.iter_item, &[v1]);
+        let v2 = self.fresh();
+        for (alias, var) in [(ii, v1), (item_alias, v2)] {
+            self.push_proj(bi, alias, var);
+        }
+        let gp = self.g(bi, pat);
+        self.unify(self.pexp[gp as usize], v2);
+        self.bm[gp as usize] = 0;
+    }
+
+    pub fn mk_alias(&mut self, item: u32, args: &[u32]) -> u32 {
+        self.s.tcx.alias(item, args)
+    }
+}

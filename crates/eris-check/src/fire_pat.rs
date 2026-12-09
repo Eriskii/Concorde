@@ -1,0 +1,295 @@
+//! Patterns: wait for the matched type, peel references (default binding modes), relate the sub-patterns.
+
+use crate::ast::{NONE, k, lit};
+use crate::cx::Chk;
+use crate::fire::Fire;
+use eris_resolve::consts::{dk, res};
+use eris_ty::consts::tk;
+
+impl Chk<'_> {
+    fn set_child(&mut self, bi: usize, c: u32, t: u32, mode: u8) {
+        let g = self.g(bi, c) as usize;
+        let pe = self.pexp[g];
+        self.unify(pe, t);
+        self.bm[g] = mode;
+    }
+
+    /// Binds the binding pattern node `g` (a `PAT_IDENT` or shorthand `PAT_FIELD`) matched against `x` in mode `m`.
+    fn bind_node(&mut self, g: u32, x: u32, m: u8) {
+        let t = self.ty[g as usize];
+        let bt = match m {
+            0 => x,
+            1 => self.ref_(x, false),
+            _ => self.ref_(x, true),
+        };
+        self.unify(t, bt);
+    }
+
+    pub fn fire_pat(&mut self, i: usize) -> Fire {
+        let p = self.pend[i];
+        let bi = p.body as usize;
+        let b = self.bodies[bi];
+        let g = p.node;
+        let n = g - self.bi[bi].base;
+        let kd = b.kind[n as usize];
+        let x = self.pexp[g as usize];
+        let m = self.bm[g as usize];
+        if m == 255 {
+            return Fire::Wait;
+        }
+        let t = self.ty[g as usize];
+        let kids = b.kids(n);
+        // Identifier patterns: a binding, or a constant / unit item.
+        let mut path_def = None;
+        if kd == k::PAT_IDENT {
+            let rr = b.res[n as usize];
+            if rr != 0 && res::class(rr) == res::DEF {
+                path_def = Some(res::payload(rr));
+            } else {
+                let f = b.fl(n);
+                let mode = if f & k::F_PAT_REF != 0 { if f & k::F_PAT_MUT != 0 { 2 } else { 1 } } else { m };
+                self.bind_node(g, x, mode);
+                for &c in &kids {
+                    self.set_child(bi, c, x, m);
+                    if b.kind[c as usize] == k::PAT_REST {
+                        // `rest @ ..`: the binding is a slice of the element type.
+                        self.rest_binding(bi, g, x, mode);
+                    }
+                }
+                return Fire::Done;
+            }
+        }
+        match kd {
+            k::PAT_PAREN | k::PAT_OR => {
+                for &c in &kids {
+                    self.set_child(bi, c, x, m);
+                }
+                self.unify(t, x);
+                return Fire::Done;
+            }
+            k::PAT_REF => {
+                let xs = match self.head(x) {
+                    Some(h) => h,
+                    None if self.phase >= 1 => {
+                        let inner = self.fresh();
+                        let r = self.ref_(inner, b.fl(n) & k::F_PAT_MUT != 0);
+                        self.unify(x, r);
+                        r
+                    }
+                    None => return Fire::Wait,
+                };
+                if !matches!(self.kind(xs), tk::REF | tk::REF_MUT) {
+                    self.unify(t, x);
+                    return Fire::Done;
+                }
+                let inner = self.ent(xs)[1];
+                self.set_child(bi, kids[0], inner, 0);
+                self.unify(t, xs);
+                return Fire::Done;
+            }
+            _ => {}
+        }
+        // Everything else peels references off the matched type.
+        let no_peel = match kd {
+            k::PAT_LIT => matches!(b.lit[n as usize], lit::STR | lit::BYTESTR),
+            k::PAT_PATH => {
+                path_def_of(b, &kids, n).is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST))
+            }
+            _ => path_def.is_some_and(|d| matches!(self.w.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC)),
+        };
+        let mut xs = match self.head(x) {
+            Some(h) => h,
+            None if self.phase >= 1 => self.shallow(x),
+            None => return Fire::Wait,
+        };
+        let mut mode = m;
+        let mut peeled = 0;
+        while !no_peel && matches!(self.kind(xs), tk::REF | tk::REF_MUT) {
+            let e = self.ent(xs);
+            mode = if e[0] == tk::REF {
+                1
+            } else if mode == 1 {
+                1
+            } else {
+                2
+            };
+            xs = self.shallow(e[1]);
+            peeled += 1;
+        }
+        if peeled > 0 {
+            self.padj.insert(g, peeled);
+        }
+        let pt = xs;
+        match kd {
+            k::PAT_TUPLE => {
+                let rest = kids.iter().position(|&c| b.kind[c as usize] == k::PAT_REST);
+                let elems: Vec<u32> = if self.kind(pt) == tk::TUPLE {
+                    self.list(self.ent(pt)[1])
+                } else if self.is_infer(pt) && rest.is_none() {
+                    let es: Vec<u32> = kids.iter().map(|_| self.fresh()).collect();
+                    let tt = self.tuple(&es);
+                    self.unify(pt, tt);
+                    es
+                } else if self.is_infer(pt) {
+                    return Fire::Wait;
+                } else {
+                    self.stats.mismatches += 1;
+                    return Fire::Done;
+                };
+                self.relate_seq(bi, &kids, &elems, rest, mode);
+                self.unify(t, pt);
+            }
+            k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_PATH | k::PAT_IDENT => {
+                let d = match path_def.or_else(|| path_def_of(b, &kids, n)) {
+                    Some(d) => d,
+                    None => {
+                        self.unsupported(bi, "pattern path");
+                        return Fire::Done;
+                    }
+                };
+                match self.w.kind(d) {
+                    dk::CONST | dk::ASSOC_CONST | dk::STATIC => {
+                        let ct = self.w.ty_of[d as usize];
+                        self.unify(pt, ct);
+                        self.unify(t, pt);
+                        return Fire::Done;
+                    }
+                    dk::STRUCT | dk::VARIANT | dk::UNION => {}
+                    _ => {
+                        self.unsupported(bi, "pattern path def");
+                        return Fire::Done;
+                    }
+                }
+                let adt = self.adt_of(d);
+                let args = if self.kind(pt) == tk::ADT && self.ent(pt)[1] == adt {
+                    self.list(self.ent(pt)[2])
+                } else {
+                    let a = self.complete_args_infer(adt, &[]);
+                    let at = self.adt(adt, &a);
+                    self.unify(pt, at);
+                    a
+                };
+                let fields = self.f.fields.get(&d).cloned().unwrap_or_default();
+                let ftys: Vec<u32> = fields
+                    .iter()
+                    .map(|&f| {
+                        let ft = self.s.tcx.subst(self.w.ty_of[f as usize], &args);
+                        self.norm_aliases(bi, ft)
+                    })
+                    .collect();
+                if kd == k::PAT_TUPLE_STRUCT {
+                    let rest = kids[1..].iter().position(|&c| b.kind[c as usize] == k::PAT_REST);
+                    self.relate_seq(bi, &kids[1..], &ftys, rest, mode);
+                } else if kd == k::PAT_STRUCT {
+                    for &c in &kids[1..] {
+                        if b.kind[c as usize] != k::PAT_FIELD {
+                            continue;
+                        }
+                        let name = b.payload[c as usize];
+                        let Some(fi) = fields.iter().position(|&f| self.w.defs[f as usize].name == name) else {
+                            self.unsupported(bi, "pattern field");
+                            continue;
+                        };
+                        let gc = self.g(bi, c);
+                        if b.fl(c) & k::F_SHORTHAND != 0 {
+                            let fm = if b.fl(c) & k::F_PAT_REF != 0 {
+                                if b.fl(c) & k::F_PAT_MUT != 0 { 2 } else { 1 }
+                            } else {
+                                mode
+                            };
+                            self.bind_node(gc, ftys[fi], fm);
+                        } else if let Some(&sub) = b.kids(c).first() {
+                            self.set_child(bi, sub, ftys[fi], mode);
+                            let ct = self.ty[gc as usize];
+                            self.unify(ct, ftys[fi]);
+                        }
+                    }
+                }
+                self.unify(t, pt);
+            }
+            k::PAT_LIT => {
+                self.gen_lit(bi, n);
+                self.unify(t, pt);
+            }
+            k::PAT_RANGE => {
+                for &c in &kids {
+                    self.set_child(bi, c, pt, mode);
+                }
+                self.unify(t, pt);
+            }
+            k::PAT_SLICE => {
+                let e = match self.kind(pt) {
+                    tk::SLICE | tk::ARRAY => self.ent(pt)[1],
+                    tk::INFER => return Fire::Wait,
+                    _ => {
+                        self.stats.mismatches += 1;
+                        return Fire::Done;
+                    }
+                };
+                for &c in &kids {
+                    if b.kind[c as usize] == k::PAT_REST {
+                        continue;
+                    }
+                    self.set_child(bi, c, e, mode);
+                }
+                for &c in &kids {
+                    if b.kind[c as usize] == k::PAT_IDENT
+                        && b.kids(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
+                    {
+                        // `rest @ ..` binds a sub-slice (arrays: the remaining length, approximated by a slice).
+                        let sl = self.mk(tk::SLICE, e, 0);
+                        let gc = self.g(bi, c);
+                        let pe = self.pexp[gc as usize];
+                        let _ = pe;
+                        self.bm[gc as usize] = mode;
+                        let pe2 = self.pexp[gc as usize];
+                        self.unify(pe2, sl);
+                    }
+                }
+                self.unify(t, pt);
+            }
+            _ => {
+                self.unsupported(bi, "pattern");
+            }
+        }
+        Fire::Done
+    }
+
+    fn rest_binding(&mut self, _bi: usize, _g: u32, _x: u32, _mode: u8) {}
+
+    /// Relates positional sub-patterns to element types, honouring a `..` at index `rest`.
+    fn relate_seq(&mut self, bi: usize, kids: &[u32], elems: &[u32], rest: Option<usize>, mode: u8) {
+        let b = self.bodies[bi];
+        let n = kids.len();
+        for (j, &c) in kids.iter().enumerate() {
+            if b.kind[c as usize] == k::PAT_REST {
+                continue;
+            }
+            let idx = match rest {
+                Some(r) if j > r => elems.len().checked_sub(n - j),
+                _ => Some(j),
+            };
+            match idx.and_then(|ix| elems.get(ix)) {
+                Some(&e) => self.set_child(bi, c, e, mode),
+                None => self.stats.mismatches += 1,
+            }
+        }
+    }
+}
+
+/// The def a `PAT_PATH` (own, or the first child of a tuple-struct / struct pattern) resolved to.
+fn path_def_of(b: &crate::ast::Body, kids: &[u32], n: u32) -> Option<u32> {
+    let pn = if b.kind[n as usize] == k::PAT_PATH {
+        n
+    } else {
+        *kids.first().filter(|&&c| b.kind[c as usize] == k::PAT_PATH)?
+    };
+    let r = b.res[pn as usize];
+    if r == 0 || b.rest[pn as usize] & 0xFF != 0 || res::class(r) != res::DEF {
+        return None;
+    }
+    Some(res::payload(r))
+}
+
+#[allow(dead_code)]
+const _: u32 = NONE;

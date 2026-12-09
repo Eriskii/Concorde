@@ -1,0 +1,68 @@
+//! `recv.name::<..>(args)`: probe once the receiver's head is known, then instantiate the method.
+
+use crate::ast::k;
+use crate::cx::{Callee, Chk};
+use crate::fire::Fire;
+use eris_ty::consts::tk;
+use eris_ty::print::Printer;
+
+impl Chk<'_> {
+    pub fn fire_method(&mut self, i: usize) -> Fire {
+        let p = self.pend[i];
+        let bi = p.body as usize;
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let g = p.node;
+        let kids = b.kids(g - base);
+        let (recv, seg, args) = (kids[0], kids[1], &kids[2..]);
+        let rt = self.ty[(base + recv) as usize];
+        let rs = self.shallow(rt);
+        if self.is_infer(rs) && self.phase == 0 {
+            return Fire::Wait;
+        }
+        let rr = self.resolve(rt);
+        let fp = self.fingerprint(&[rr]);
+        if self.pend[i].seen == fp && self.phase == 0 {
+            return Fire::Wait;
+        }
+        let name = b.payload[seg as usize];
+        let Some(pick) = self.probe(bi, rr, name) else {
+            self.pend[i].seen = fp;
+            if self.phase >= 2 {
+                let rs = self.resolve(rt);
+                let names = Printer::new(self.s.tcx.view(), self.f);
+                let msg = format!(
+                    "method not found: .{} on {}",
+                    self.f.syms.get(name as usize).cloned().unwrap_or_default(),
+                    names.ty(rs)
+                );
+                self.unsupported(bi, &msg);
+                return Fire::Done;
+            }
+            return Fire::Wait;
+        };
+        let item = pick.item;
+        let fargs = self.fresh_args(item);
+        // Turbofish.
+        if b.fl(seg) & k::F_ANGLE != 0 {
+            let given = self.seg_args(bi, seg).unwrap_or_default();
+            let own = self.w.gen_own[item as usize] as usize;
+            let off = fargs.len().saturating_sub(own);
+            for (j, a) in given.into_iter().enumerate() {
+                if let (Some(a), Some(&v)) = (a, fargs.get(off + j)) {
+                    self.unify(v, a);
+                }
+            }
+        }
+        let Some((ins, out)) = self.inst_sig(bi, item, &fargs) else { return Fire::Done };
+        // The receiver, adjusted, is the first input.
+        self.unify(ins[0], pick.adjusted);
+        let recv_g = base + recv;
+        self.record_receiver_adjust(recv_g, &pick);
+        self.call_args(bi, g, args, &ins[1..], out, false);
+        self.register_preds(bi, item, &fargs);
+        let _ = tk::INFER;
+        self.callee.insert(g, Callee { def: item, args: fargs });
+        Fire::Done
+    }
+}

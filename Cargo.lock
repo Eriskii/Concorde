@@ -37,10 +37,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "eris-cpu"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "eris-expand"
+version = "0.1.0"
+dependencies = [
+ "eris-gpu",
+ "eris-lex",
+ "eris-syntax",
+]
+
+[[package]]
 name = "eris-gpu"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "eris-cpu",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -62,6 +79,30 @@ dependencies = [
  "syn 3.0.10",
  "unicode-ident",
  "unicode-properties",
+]
+
+[[package]]
+name = "eris-load"
+version = "0.1.0"
+dependencies = [
+ "eris-lex",
+ "eris-syntax",
+ "libc",
+ "objc2",
+ "objc2-metal",
+]
+
+[[package]]
+name = "eris-oracle"
+version = "0.1.0"
+
+[[package]]
+name = "eris-resolve"
+version = "0.1.0"
+dependencies = [
+ "eris-gpu",
+ "eris-lex",
+ "eris-syntax",
 ]
 
 [[package]]

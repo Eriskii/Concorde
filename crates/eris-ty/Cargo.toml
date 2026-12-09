@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 eris-gpu.workspace = true
+eris-cpu = { path = "../eris-cpu" }
 eris-lex = { path = "../eris-lex" }
 eris-syntax = { path = "../eris-syntax" }
 eris-resolve = { path = "../eris-resolve" }

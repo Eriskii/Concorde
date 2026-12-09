@@ -1,0 +1,264 @@
+//! The CPU type interner of the solver: a mutable copy of the GPU tables (entries and list pool), extended in place.
+//! Ids of types the GPU made are unchanged, so everything T1 and T2 produced stays valid. Equal types have equal ids.
+
+use crate::consts::{CONST_TAG, EMPTY_LIST, NONE, UNSET, ck, tf, tk};
+use crate::interner::{TyView, own_flags};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// A fast non-cryptographic hasher (the keys are small integers).
+#[derive(Default, Clone, Copy)]
+pub struct Fx(u64);
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for Fx {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.add(*b as u64);
+        }
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// Where the parts of a `DYN` list are: `[principal, #autos, autos.., #args, args.., #binds, (item, term)..]`.
+#[derive(Clone, Debug)]
+pub struct DynParts {
+    pub principal: u32,
+    pub autos: std::ops::Range<usize>,
+    pub args: std::ops::Range<usize>,
+    pub binds: std::ops::Range<usize>,
+}
+
+pub fn dyn_parts(l: &[u32]) -> DynParts {
+    let na = l[1] as usize;
+    let autos = 2..2 + na;
+    let p = 2 + na;
+    let nargs = l[p] as usize;
+    let args = p + 1..p + 1 + nargs;
+    let q = p + 1 + nargs;
+    let nb = l[q] as usize;
+    DynParts { principal: l[0], autos, args, binds: q + 1..q + 1 + 2 * nb }
+}
+
+#[derive(Clone)]
+pub struct Tcx {
+    pub ents: Vec<[u32; 4]>,
+    pub pool: Vec<u32>,
+    tmap: FxMap<(u32, u32, u32), u32>,
+    lmap: FxMap<Vec<u32>, u32>,
+    /// Entries added after construction (the GPU made `ents.len() - added`).
+    pub added: usize,
+}
+
+impl Tcx {
+    /// Copies the GPU interner. Flags are recomputed so that consts count (a const parameter is `HAS_PARAM`).
+    pub fn from_view(v: TyView<'_>, pool_words: usize) -> Tcx {
+        let n = v.n_types;
+        let mut t = Tcx {
+            ents: v.ents[..n].to_vec(),
+            pool: v.pool[..pool_words.max(1)].to_vec(),
+            tmap: FxMap::default(),
+            lmap: FxMap::default(),
+            added: 0,
+        };
+        t.tmap.reserve(n);
+        for id in 1..n {
+            let e = t.ents[id];
+            t.tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
+        }
+        let mut p = 0usize;
+        while p < t.pool.len() {
+            let len = t.pool[p] as usize;
+            if p + 1 + len > t.pool.len() {
+                break;
+            }
+            t.lmap.entry(t.pool[p + 1..p + 1 + len].to_vec()).or_insert(p as u32 + 1);
+            p += len + 1;
+        }
+        for id in 1..n {
+            let e = t.ents[id];
+            t.ents[id][3] = t.flags_for(e[0], e[1], e[2]);
+        }
+        t
+    }
+
+    pub fn view(&self) -> TyView<'_> {
+        TyView { ents: &self.ents, pool: &self.pool, n_types: self.ents.len() }
+    }
+
+    #[inline]
+    pub fn ent(&self, t: u32) -> [u32; 4] {
+        self.ents[t as usize]
+    }
+
+    #[inline]
+    pub fn kind(&self, t: u32) -> u32 {
+        self.ents[t as usize][0]
+    }
+
+    #[inline]
+    pub fn flags(&self, t: u32) -> u32 {
+        if t == UNSET || t == 0 || t & CONST_TAG != 0 { 0 } else { self.ents[t as usize][3] }
+    }
+
+    #[inline]
+    pub fn list(&self, id: u32) -> &[u32] {
+        let len = self.pool[id as usize - 1] as usize;
+        &self.pool[id as usize..id as usize + len]
+    }
+
+    pub fn intern_list(&mut self, elems: &[u32]) -> u32 {
+        if elems.is_empty() {
+            return EMPTY_LIST;
+        }
+        if let Some(&id) = self.lmap.get(elems) {
+            return id;
+        }
+        self.pool.push(elems.len() as u32);
+        let id = self.pool.len() as u32;
+        self.pool.extend_from_slice(elems);
+        self.lmap.insert(elems.to_vec(), id);
+        id
+    }
+
+    /// Flags of an argument: a type's flags, or those of a const.
+    pub fn arg_flags(&self, e: u32) -> u32 {
+        if e == UNSET || e == 0 {
+            0
+        } else if e & CONST_TAG != 0 {
+            self.const_flags(e & !CONST_TAG)
+        } else {
+            self.ents[e as usize][3]
+        }
+    }
+
+    pub fn const_flags(&self, c: u32) -> u32 {
+        let l = self.list(c);
+        match l[0] {
+            ck::PARAM => tf::HAS_PARAM,
+            ck::UNEVAL => {
+                let mut f = 0;
+                if l[2] != 0 && l[2] != UNSET {
+                    for &e in self.list(l[2]) {
+                        f |= self.arg_flags(e);
+                    }
+                }
+                f
+            }
+            _ => 0,
+        }
+    }
+
+    fn flags_for(&self, kind: u32, a: u32, b: u32) -> u32 {
+        let mut f = own_flags(kind);
+        let mut or_list = |l: u32, skip: usize| {
+            if l != 0 && l != UNSET {
+                for &e in &self.list(l)[skip..] {
+                    f |= self.arg_flags(e);
+                }
+            }
+        };
+        match kind {
+            tk::TUPLE => or_list(a, 0),
+            tk::FN_PTR => or_list(a, 1),
+            tk::FN_DEF | tk::CLOSURE | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => or_list(b, 0),
+            tk::ARRAY | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+                f |= self.arg_flags(a);
+                if kind == tk::ARRAY && b != 0 {
+                    f |= self.const_flags(b);
+                }
+            }
+            tk::DYN => {
+                let l = self.list(a);
+                let p = dyn_parts(l);
+                for &e in &l[p.args] {
+                    f |= self.arg_flags(e);
+                }
+                for pair in l[p.binds].chunks(2) {
+                    f |= self.arg_flags(pair[1]);
+                }
+            }
+            _ => {}
+        }
+        f
+    }
+
+    /// Finds or creates the type `(kind, a, b)`.
+    pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        if let Some(&id) = self.tmap.get(&(kind, a, b)) {
+            return id;
+        }
+        let f = self.flags_for(kind, a, b);
+        let id = self.ents.len() as u32;
+        self.ents.push([kind, a, b, f]);
+        self.tmap.insert((kind, a, b), id);
+        self.added += 1;
+        id
+    }
+
+    pub fn mk_list_ty(&mut self, kind: u32, a: u32, elems: &[u32]) -> u32 {
+        let l = self.intern_list(elems);
+        self.mk(kind, a, l)
+    }
+
+    pub fn adt(&mut self, def: u32, args: &[u32]) -> u32 {
+        self.mk_list_ty(tk::ADT, def, args)
+    }
+
+    pub fn tuple(&mut self, elems: &[u32]) -> u32 {
+        if elems.is_empty() {
+            return crate::consts::ty::UNIT;
+        }
+        let l = self.intern_list(elems);
+        self.mk(tk::TUPLE, l, 0)
+    }
+
+    pub fn infer(&mut self, var: u32, class: u32) -> u32 {
+        self.mk(tk::INFER, var, class)
+    }
+
+    pub fn alias(&mut self, item: u32, args: &[u32]) -> u32 {
+        self.mk_list_ty(tk::ALIAS_PROJ, item, args)
+    }
+
+    /// `(var, class)` of an inference variable type.
+    pub fn as_infer(&self, t: u32) -> Option<(u32, u32)> {
+        if t == UNSET || t == 0 || t & CONST_TAG != 0 {
+            return None;
+        }
+        let e = self.ents[t as usize];
+        (e[0] == tk::INFER).then_some((e[1], e[2]))
+    }
+
+    pub fn is_none(&self, t: u32) -> bool {
+        t == UNSET || t == NONE
+    }
+
+    /// Flags a pass over all entries would change (0 when the one-pass fix-up of `from_view` was enough).
+    pub fn flag_fixups_left(&self) -> usize {
+        (1..self.ents.len()).filter(|&i| self.ents[i][3] != self.flags_for(self.ents[i][0], self.ents[i][1], self.ents[i][2])).count()
+    }
+}

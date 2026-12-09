@@ -1,0 +1,329 @@
+//! Iterative (explicit stack, no recursion) folding of types: substitution, canonicalization, replacement.
+//! A folder sees every interesting node before its children; the result of a node is rebuilt from its folded kids.
+
+use super::tcx::{FxMap, Tcx, dyn_parts};
+use crate::consts::{CONST_TAG, UNSET, ck, tf, tk};
+
+pub enum Fold {
+    /// Descend into the kids (a leaf has none).
+    Keep,
+    /// This node becomes the given id, which is not folded again.
+    Replace(u32),
+    /// This node becomes the fold of the given id.
+    Again(u32),
+}
+
+pub trait Folder {
+    /// Types whose flags have none of these bits are left alone (consts always reach `visit`).
+    fn mask(&self) -> u32;
+    fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold;
+}
+
+struct Frame {
+    orig: u32,
+    t: u32,
+    kids: Vec<u32>,
+    out: Vec<u32>,
+}
+
+impl Tcx {
+    /// The type and const elements of a type, in the order `rebuild` takes them back.
+    pub fn kids(&self, t: u32, out: &mut Vec<u32>) {
+        let [k, a, b, _] = self.ents[t as usize];
+        match k {
+            tk::TUPLE => out.extend_from_slice(self.list(a)),
+            tk::ARRAY => {
+                out.push(a);
+                out.push(CONST_TAG | b);
+            }
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => out.push(a),
+            tk::FN_DEF | tk::CLOSURE | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+                if b != 0 && b != UNSET {
+                    out.extend_from_slice(self.list(b))
+                }
+            }
+            tk::FN_PTR => out.extend_from_slice(&self.list(a)[1..]),
+            tk::DYN => {
+                let l = self.list(a);
+                let p = dyn_parts(l);
+                out.extend_from_slice(&l[p.args]);
+                for pair in l[p.binds].chunks(2) {
+                    out.push(pair[1]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The type `t` with its kids replaced by `new` (same length and order as `kids`).
+    pub fn rebuild(&mut self, t: u32, new: &[u32]) -> u32 {
+        let [k, a, b, _] = self.ents[t as usize];
+        let _ = b;
+        match k {
+            tk::TUPLE => self.tuple(new),
+            tk::ARRAY => self.mk(k, new[0], new[1] & !CONST_TAG),
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => self.mk(k, new[0], 0),
+            tk::FN_DEF | tk::CLOSURE | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+                self.mk_list_ty(k, a, new)
+            }
+            tk::FN_PTR => {
+                let mut v = vec![self.list(a)[0]];
+                v.extend_from_slice(new);
+                let l = self.intern_list(&v);
+                self.mk(k, l, 0)
+            }
+            tk::DYN => {
+                let mut v = self.list(a).to_vec();
+                let p = dyn_parts(&v);
+                let na = p.args.len();
+                v[p.args.clone()].copy_from_slice(&new[..na]);
+                for (i, pair) in v[p.binds.clone()].chunks_mut(2).enumerate() {
+                    pair[1] = new[na + i];
+                }
+                let l = self.intern_list(&v);
+                self.mk(k, l, 0)
+            }
+            _ => t,
+        }
+    }
+
+    fn interesting(&self, t: u32, mask: u32) -> bool {
+        t != UNSET && t != 0 && self.ents[t as usize][3] & mask != 0
+    }
+
+    /// Folds `root` (a type or a tagged const) with `f`.
+    pub fn fold<F: Folder>(&mut self, root: u32, f: &mut F) -> u32 {
+        let mask = f.mask();
+        let mut memo: FxMap<u32, u32> = FxMap::default();
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut pending = Some(root);
+        let mut value = root;
+        loop {
+            if let Some(x) = pending.take() {
+                let mut t = x;
+                let mut fuel = 4096u32;
+                let done = loop {
+                    if let Some(&r) = memo.get(&x) {
+                        break Some(r);
+                    }
+                    if t == UNSET || t == 0 {
+                        break Some(t);
+                    }
+                    if t & CONST_TAG == 0 && !self.interesting(t, mask) {
+                        break Some(t);
+                    }
+                    match f.visit(self, t) {
+                        Fold::Replace(r) => break Some(r),
+                        Fold::Again(n) => {
+                            fuel -= 1;
+                            if fuel == 0 {
+                                break Some(t);
+                            }
+                            t = n;
+                        }
+                        Fold::Keep => break None,
+                    }
+                };
+                match done {
+                    Some(v) => {
+                        memo.insert(x, v);
+                        value = v;
+                    }
+                    None if t & CONST_TAG != 0 => {
+                        memo.insert(x, t);
+                        value = t;
+                    }
+                    None => {
+                        let mut kids = Vec::new();
+                        self.kids(t, &mut kids);
+                        if kids.is_empty() {
+                            memo.insert(x, t);
+                            value = t;
+                        } else {
+                            let first = kids[0];
+                            stack.push(Frame { orig: x, t, kids, out: Vec::new() });
+                            pending = Some(first);
+                            continue;
+                        }
+                    }
+                }
+            }
+            loop {
+                let Some(fr) = stack.last_mut() else { return value };
+                fr.out.push(value);
+                if fr.out.len() < fr.kids.len() {
+                    pending = Some(fr.kids[fr.out.len()]);
+                    break;
+                }
+                let fr = stack.pop().unwrap();
+                let v = if fr.out == fr.kids { fr.t } else { self.rebuild(fr.t, &fr.out) };
+                memo.insert(fr.orig, v);
+                value = v;
+            }
+        }
+    }
+
+    /// Replaces the parameters of `t` (a type or tagged const) by `args[index]`.
+    pub fn subst(&mut self, t: u32, args: &[u32]) -> u32 {
+        if t == UNSET || t == 0 || (t & CONST_TAG == 0 && self.ents[t as usize][3] & tf::HAS_PARAM == 0) {
+            return t;
+        }
+        self.fold(t, &mut Subst { args })
+    }
+
+    pub fn subst_all(&mut self, elems: &[u32], args: &[u32]) -> Vec<u32> {
+        elems.iter().map(|&e| self.subst(e, args)).collect()
+    }
+}
+
+struct Subst<'a> {
+    args: &'a [u32],
+}
+
+impl Folder for Subst<'_> {
+    fn mask(&self) -> u32 {
+        tf::HAS_PARAM
+    }
+
+    fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if t & CONST_TAG != 0 {
+            let l = tcx.list(t & !CONST_TAG);
+            return match l[0] {
+                ck::PARAM if (l[1] as usize) < self.args.len() => Fold::Replace(self.args[l[1] as usize]),
+                _ => Fold::Keep,
+            };
+        }
+        let e = tcx.ent(t);
+        if e[0] == tk::PARAM {
+            return match self.args.get(e[1] as usize) {
+                Some(&a) if a != UNSET => Fold::Replace(a),
+                _ => Fold::Keep,
+            };
+        }
+        Fold::Keep
+    }
+}
+
+/// Renumbers inference variables by first occurrence; `vars` receives the original ids in canonical order.
+pub struct Canon {
+    pub vars: Vec<u32>,
+    pub classes: Vec<u32>,
+}
+
+impl Folder for Canon {
+    fn mask(&self) -> u32 {
+        tf::HAS_INFER
+    }
+
+    fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if let Some((v, class)) = tcx.as_infer(t) {
+            let k = match self.vars.iter().position(|&x| x == v) {
+                Some(k) => k,
+                None => {
+                    self.vars.push(v);
+                    self.classes.push(class);
+                    self.vars.len() - 1
+                }
+            };
+            return Fold::Replace(tcx.infer(k as u32, class));
+        }
+        Fold::Keep
+    }
+}
+
+/// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains.
+pub struct Resolve<'a> {
+    pub vt: &'a [u32],
+}
+
+impl Folder for Resolve<'_> {
+    fn mask(&self) -> u32 {
+        tf::HAS_INFER
+    }
+
+    fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if let Some((v, _)) = tcx.as_infer(t) {
+            if let Some(&b) = self.vt.get(v as usize) {
+                if b != UNSET {
+                    return Fold::Again(b);
+                }
+            }
+        }
+        Fold::Keep
+    }
+}
+
+/// Replaces whole nodes by id.
+pub struct Replace<'a> {
+    pub map: &'a FxMap<u32, u32>,
+    pub mask: u32,
+}
+
+impl Folder for Replace<'_> {
+    fn mask(&self) -> u32 {
+        self.mask
+    }
+
+    fn visit(&mut self, _: &mut Tcx, t: u32) -> Fold {
+        match self.map.get(&t) {
+            Some(&r) => Fold::Replace(r),
+            None => Fold::Keep,
+        }
+    }
+}
+
+impl Tcx {
+    /// Canonical form of a list of arguments: (new list id, original variable ids in canonical order).
+    pub fn canonicalize(&mut self, elems: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
+            return (elems.to_vec(), Vec::new());
+        }
+        let mut c = Canon { vars: Vec::new(), classes: Vec::new() };
+        let out = elems.iter().map(|&e| self.fold(e, &mut c)).collect();
+        (out, c.vars)
+    }
+
+    /// Maps canonical variable `k` back to `vars[k]` in `t`.
+    pub fn uncanon(&mut self, t: u32, vars: &[u32]) -> u32 {
+        if vars.is_empty() || self.arg_flags(t) & tf::HAS_INFER == 0 {
+            return t;
+        }
+        struct Un<'a>(&'a [u32]);
+        impl Folder for Un<'_> {
+            fn mask(&self) -> u32 {
+                tf::HAS_INFER
+            }
+
+            fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+                match tcx.as_infer(t) {
+                    Some((k, class)) if (k as usize) < self.0.len() => Fold::Replace(tcx.infer(self.0[k as usize], class)),
+                    _ => Fold::Keep,
+                }
+            }
+        }
+        self.fold(t, &mut Un(vars))
+    }
+
+    pub fn resolve(&mut self, t: u32, vt: &[u32]) -> u32 {
+        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt }) }
+    }
+
+    /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).
+    pub fn any_node(&self, t: u32, mask: u32, pred: &dyn Fn(&Tcx, u32) -> bool) -> bool {
+        let mut stack = vec![t];
+        let mut kids = Vec::new();
+        let mut seen: FxMap<u32, ()> = FxMap::default();
+        while let Some(x) = stack.pop() {
+            if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.ents[x as usize][3] & mask == 0 || seen.insert(x, ()).is_some() {
+                continue;
+            }
+            if pred(self, x) {
+                return true;
+            }
+            kids.clear();
+            self.kids(x, &mut kids);
+            stack.extend_from_slice(&kids);
+        }
+        false
+    }
+}

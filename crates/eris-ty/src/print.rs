@@ -119,8 +119,11 @@ impl<'a> Printer<'a> {
             }
             tk::FN_PTR => self.fn_sig(e.a, out),
             tk::CLOSURE => {
+                // The own kind, signature and upvar arguments are implied: only the parent's are printed.
                 out.push_str("{closure ");
-                self.def_args(e.a, e.b, out);
+                out.push_str(&self.names.def_path(e.a));
+                let l = v.list(e.b);
+                self.arg_list(&l[..l.len().saturating_sub(3)], "<", ">", out);
                 out.push('}');
             }
             tk::ADT => self.def_args(e.a, e.b, out),

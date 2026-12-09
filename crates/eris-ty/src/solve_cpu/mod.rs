@@ -1,0 +1,34 @@
+//! T3: the CPU trait solver (`docs/TYPES.md`, "T3: trait solver"; `FORMAT.md`, "T3: the CPU solver").
+//!
+//! ```text
+//! World::build(&dump)                       tables from T1/T2 (per-def facts, predicate rows, impl records)
+//! Tcx::from_view(..)                        mutable CPU copy of the GPU interner (ids stay valid)
+//! Solver::new(&world, tcx)                  goal cache, work queue, stats
+//! solver.select / eval / project / normalize   root goals over canonicalized inference variables;
+//!                                           `Solution { ans, vars }`, `solver.bindings(&sol)` = variables bound
+//! solver.resolve_instance(item, args, env)  codegen: (trait method, concrete args) -> impl method or default
+//! ```
+mod assemble;
+mod env;
+mod resolve;
+mod builtin;
+pub mod consts;
+pub mod fold;
+pub mod oracle;
+pub mod goal;
+pub mod solver;
+mod stats;
+mod step_cand;
+mod step_proj;
+mod step_trait;
+pub mod tcx;
+pub mod unify;
+pub mod world;
+mod world_build;
+
+pub use resolve::Instance;
+pub use goal::{Answer, CandKind, Clause, Status, Why};
+pub use solver::{Config, Solution, Solver};
+pub use stats::Stats;
+pub use tcx::Tcx;
+pub use world::World;

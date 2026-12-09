@@ -1,0 +1,69 @@
+//! Constants of the CPU solver: lang items by index, result codes, budgets.
+
+/// Lang items the solver looks up by def: `World::lang[def]` is the index + 1 into `LANG` (0 for none).
+pub const LANG: [&str; 28] = [
+    "sized",
+    "meta_sized",
+    "pointee_sized",
+    "copy",
+    "clone",
+    "fn",
+    "fn_mut",
+    "fn_once",
+    "tuple_trait",
+    "pointee_trait",
+    "discriminant_kind",
+    "destruct",
+    "unsize",
+    "coerce_unsized",
+    "drop",
+    "fn_once_output",
+    "metadata_type",
+    "discriminant_type",
+    "dyn_metadata",
+    "freeze",
+    "unpin",
+    "owned_box",
+    "manually_drop",
+    "phantom_data",
+    "future_trait",
+    "iterator",
+    "deref",
+    "dispatch_from_dyn",
+];
+
+/// Indices (+1) into `LANG`.
+pub mod lk {
+    pub const SIZED: u32 = 1;
+    pub const META_SIZED: u32 = 2;
+    pub const POINTEE_SIZED: u32 = 3;
+    pub const COPY: u32 = 4;
+    pub const CLONE: u32 = 5;
+    pub const FN: u32 = 6;
+    pub const FN_MUT: u32 = 7;
+    pub const FN_ONCE: u32 = 8;
+    pub const TUPLE: u32 = 9;
+    pub const POINTEE: u32 = 10;
+    pub const DISCR_KIND: u32 = 11;
+    pub const DESTRUCT: u32 = 12;
+    pub const UNSIZE: u32 = 13;
+    pub const COERCE_UNSIZED: u32 = 14;
+    pub const DROP: u32 = 15;
+    pub const FN_ONCE_OUTPUT: u32 = 16;
+    pub const METADATA_TYPE: u32 = 17;
+    pub const DISCRIMINANT_TYPE: u32 = 18;
+    pub const DYN_METADATA: u32 = 19;
+}
+
+/// Per-def flags (`World::dflags`).
+pub mod dyf {
+    pub const AUTO: u32 = 1;
+    pub const COINDUCTIVE: u32 = 2;
+    pub const IN_TRAIT: u32 = 4;
+    pub const IN_IMPL: u32 = 8;
+    pub const HAS_VALUE: u32 = 16;
+}
+
+/// Default budgets. Every root goal gets `STEP_BUDGET` steps; a goal nested deeper than `MAX_DEPTH` overflows.
+pub const STEP_BUDGET: u32 = 200_000;
+pub const MAX_DEPTH: usize = 256;

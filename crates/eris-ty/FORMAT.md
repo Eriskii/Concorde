@@ -117,3 +117,34 @@ predicates. Items inside bodies are not seen (bodies are not parsed in the heade
   applied (so `repr`, `target_feature` and `rustc_*` attributes are visible as `ATTR` nodes).
 * **eris-load:** the std graph with the `rustc_*` attribute symbols pre-seeded in the lexer (`attr::NAMES`, `Output`) so
   `TyWellKnown` is a constant table.
+
+## T3: the CPU solver (`src/solve_cpu/`)
+
+Rust twin of the trait solver, written before any kernel (`docs/ARCHITECTURE.md`, "GPU safety"). It uses the T1 / T2
+results only as data (`World::build(&Dump)`: per-def facts, predicate rows, impl records, sorted impl entries,
+assoc items, lang items) and a mutable CPU copy of the interner (`Tcx::from_view`, ids of GPU-made types unchanged).
+No GPU work, no recursion: root goals run on an explicit stack of goal ids with a hard step budget and a depth limit.
+
+* **Goals** (`goal.rs`): `TRAIT` (selection), `EVAL` (selection plus the nested obligations of the choice),
+  `CANDEVAL` (nested obligations of one candidate, with an inference table: goal variables `0..ng` and impl parameters),
+  `PROJ`, `NORM`, `SPEC` (impl `a` specializes impl `b`: header covers, `b`'s predicates follow from `a`'s). Keys are
+  4 words `(op | def, list or type, env, extra)`; inference variables are canonicalized by first occurrence
+  (`Tcx::canonicalize`), so equal questions share one cache entry. The cache is global per `Solver`.
+* **Answers**: `Status` (`Ok`, `Ambig`, `No`, `Err(Why)`, `Rigid`), the candidate (`Impl` record, `Env` clause, `Builtin`,
+  `Object`, `Auto` assumed), `args` (the impl's full argument list), `term` (normalized type) and `binds` (a list over
+  the goal's canonical variables: the types the selection bound, `UNSET` otherwise). `Solver::bindings` maps them back
+  to the caller's variables. This is the interface T4 uses: `select`, `eval`, `project`, `normalize`, `env_of_def`.
+* **Candidates**: impls (simplified-type lookup, header unification), blanket impls, param-env clauses (elaborated
+  supertraits), builtin impls (`Sized` family, `Copy`/`Clone` of fn items, fn pointers, tuples and closures, `Fn*`,
+  `Tuple`, `Pointee`, `DiscriminantKind`, `Destruct`, `Unsize`), object candidates with supertraits, auto traits
+  (assumed, flagged `AUTO_ASSUMED`). Winnowing: static rules, evaluation of the survivors, negative and reservation
+  impls, specialization.
+* **Codegen**: `resolve_instance(item, args, env) -> Instance` (`Item`, `Virtual` with rustc's vtable slot numbering,
+  `Shim`, `Unresolved`).
+* **Measured** (`Stats`): steps, queue depth and rounds (longest dependency chain) per root: the budgets of a future
+  kernel derive from them.
+
+Gaps: items made by macros (derives, `impl_*!`, assoc items in impls) are not in the header arena; closures and user
+crate types exist only in the oracle comparison (closures as stand-in defs from the oracle's `closure` records);
+`T: Trait<Assoc: Bound>` bounds are not lowered by T1, so impls that need them leave parameters unbound
+(`Why::Unbound`); `async`, coroutines and opaque types are not handled; discriminant types ignore `repr`.

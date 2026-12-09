@@ -1,0 +1,239 @@
+//! Unification over interned types with an explicit stack of pairs.
+//!
+//! Two modes meet in one engine. `Pat`: the left side is an impl header whose `PARAM`s are bindable (`pbind[index]`);
+//! the right side is a goal, whose inference variables bind into `ivar`. `Tgt`: both sides are goal types, only
+//! inference variables bind; `PARAM`s are rigid. Aliases that block a decision are recorded in `deferred` and
+//! assumed equal for now (the caller normalizes them and compares).
+
+use super::tcx::{Tcx, dyn_parts};
+use crate::consts::{CONST_TAG, UNSET, ck, tf, tk};
+
+#[derive(Clone, Default, Debug)]
+pub struct UState {
+    /// Bindings of the pattern parameters (`UNSET` = unbound).
+    pub pbind: Vec<u32>,
+    /// Bindings of inference variables, indexed by variable.
+    pub ivar: Vec<u32>,
+    /// Whether `ivar[v]` is a type of the pattern side (its `PARAM`s are pattern parameters).
+    pub ipat: Vec<bool>,
+    /// Alias pairs whose equality is left to the caller.
+    /// `(left, right, left is in pattern space)`.
+    pub deferred: Vec<(u32, u32, bool)>,
+}
+
+impl UState {
+    pub fn new(nparams: usize) -> UState {
+        UState { pbind: vec![UNSET; nparams], ivar: Vec::new(), ipat: Vec::new(), deferred: Vec::new() }
+    }
+
+    pub fn var(&self, v: u32) -> u32 {
+        self.ivar.get(v as usize).copied().unwrap_or(UNSET)
+    }
+
+    fn set_var(&mut self, v: u32, t: u32, pat: bool) {
+        if self.ivar.len() <= v as usize {
+            self.ivar.resize(v as usize + 1, UNSET);
+        }
+        if self.ipat.len() <= v as usize {
+            self.ipat.resize(v as usize + 1, false);
+        }
+        self.ivar[v as usize] = t;
+        self.ipat[v as usize] = pat;
+    }
+
+    pub fn is_pat(&self, v: usize) -> bool {
+        self.ipat.get(v).copied().unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Pat,
+    Tgt,
+}
+
+/// Follows variable bindings at the head of `t`.
+fn shallow(tcx: &Tcx, st: &UState, mut t: u32) -> u32 {
+    for _ in 0..64 {
+        match tcx.as_infer(t) {
+            Some((v, _)) if st.var(v) != UNSET => t = st.var(v),
+            _ => break,
+        }
+    }
+    t
+}
+
+fn occurs(tcx: &Tcx, st: &UState, v: u32, t: u32) -> bool {
+    let mut stack = vec![t];
+    let mut kids = Vec::new();
+    let mut n = 0;
+    while let Some(x) = stack.pop() {
+        n += 1;
+        if n > 4096 {
+            return true;
+        }
+        let x = if x & CONST_TAG != 0 { continue } else { shallow(tcx, st, x) };
+        if x == UNSET || x == 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
+            continue;
+        }
+        if let Some((w, _)) = tcx.as_infer(x) {
+            if w == v {
+                return true;
+            }
+            continue;
+        }
+        kids.clear();
+        tcx.kids(x, &mut kids);
+        stack.extend_from_slice(&kids);
+    }
+    false
+}
+
+fn class_ok(tcx: &Tcx, class: u32, t: u32) -> bool {
+    match class {
+        1 => matches!(tcx.kind(t), tk::INT | tk::UINT | tk::INFER | tk::ERROR),
+        2 => matches!(tcx.kind(t), tk::FLOAT | tk::INFER | tk::ERROR),
+        _ => true,
+    }
+}
+
+/// Unifies `pat[i]` with `tgt[i]` for every `i` (arguments: types or tagged consts). `rigid`: the left side's
+/// parameters are ordinary types (where-clause matching, header comparison).
+pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: bool) -> bool {
+    if pat.len() != tgt.len() {
+        return false;
+    }
+    let mut stack: Vec<(u32, u32, Mode)> = Vec::with_capacity(16);
+    for i in (0..pat.len()).rev() {
+        stack.push((pat[i], tgt[i], if rigid { Mode::Tgt } else { Mode::Pat }));
+    }
+    run(tcx, &mut stack, st)
+}
+
+/// Unifies two goal types (inference variables bind, parameters are rigid).
+pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
+    let mut stack = vec![(a, b, Mode::Tgt)];
+    run(tcx, &mut stack, st)
+}
+
+fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
+    let mut kp = Vec::new();
+    let mut kt = Vec::new();
+    let mut fuel = 200_000u32;
+    while let Some((p, t, mode)) = stack.pop() {
+        fuel -= 1;
+        if fuel == 0 {
+            return false;
+        }
+        // Identical ids are equal, except that a pattern's parameters must still be bound (a trait ref compared with
+        // itself, both written over the parameters `T`, `I`).
+        if p == t && !(mode == Mode::Pat && p != UNSET && p != 0 && tcx.arg_flags(p) & tf::HAS_PARAM != 0) {
+            continue;
+        }
+        if p == UNSET || t == UNSET || p == 0 || t == 0 {
+            return false;
+        }
+        if (p ^ t) & CONST_TAG != 0 {
+            // A const against a type: only an error on either side is tolerated.
+            let (c, o) = if p & CONST_TAG != 0 { (p, t) } else { (t, p) };
+            if tcx.list(c & !CONST_TAG)[0] == ck::ERROR || tcx.kind(o) == tk::ERROR {
+                continue;
+            }
+            return false;
+        }
+        if p & CONST_TAG != 0 {
+            let pc = tcx.list(p & !CONST_TAG);
+            let tc = tcx.list(t & !CONST_TAG);
+            if mode == Mode::Pat && pc[0] == ck::PARAM {
+                let idx = pc[1] as usize;
+                if idx >= st.pbind.len() {
+                    return false;
+                }
+                if st.pbind[idx] == UNSET {
+                    st.pbind[idx] = t;
+                } else {
+                    stack.push((st.pbind[idx], t, Mode::Tgt));
+                }
+                continue;
+            }
+            if pc[0] == ck::ERROR || tc[0] == ck::ERROR || pc[0] == ck::UNEVAL || tc[0] == ck::UNEVAL {
+                continue;
+            }
+            return false;
+        }
+        let p = shallow(tcx, st, p);
+        let t = shallow(tcx, st, t);
+        if p == t && !(mode == Mode::Pat && tcx.flags(p) & tf::HAS_PARAM != 0) {
+            continue;
+        }
+        let (pe, te) = (tcx.ent(p), tcx.ent(t));
+        if mode == Mode::Pat && pe[0] == tk::PARAM {
+            let idx = pe[1] as usize;
+            if idx >= st.pbind.len() {
+                return false;
+            }
+            if st.pbind[idx] == UNSET {
+                st.pbind[idx] = t;
+            } else {
+                stack.push((st.pbind[idx], t, Mode::Tgt));
+            }
+            continue;
+        }
+        // Inference variables on either side.
+        match (pe[0] == tk::INFER, te[0] == tk::INFER) {
+            (true, true) => {
+                let (lo, hi) = if pe[2] >= te[2] { (pe, te) } else { (te, pe) };
+                if lo[2] != 0 && hi[2] != 0 && lo[2] != hi[2] {
+                    return false;
+                }
+                // Bind the more general variable to the more specific one.
+                st.set_var(if pe[2] <= te[2] { pe[1] } else { te[1] }, if pe[2] <= te[2] { t } else { p }, false);
+                continue;
+            }
+            (true, false) | (false, true) => {
+                let (v, other) = if pe[0] == tk::INFER { (pe, t) } else { (te, p) };
+                let from_pat = mode == Mode::Pat && pe[0] != tk::INFER;
+                if !class_ok(tcx, v[2], other) || occurs(tcx, st, v[1], other) {
+                    return false;
+                }
+                st.set_var(v[1], other, from_pat);
+                continue;
+            }
+            _ => {}
+        }
+        if pe[0] == tk::ALIAS_PROJ || te[0] == tk::ALIAS_PROJ {
+            st.deferred.push((p, t, mode == Mode::Pat));
+            continue;
+        }
+        if pe[0] != te[0] {
+            return false;
+        }
+        match pe[0] {
+            tk::PARAM => return false,
+            tk::ERROR => continue,
+            tk::FOREIGN | tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => return false,
+            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE if pe[1] != te[1] => return false,
+            tk::FN_PTR if tcx.list(pe[1])[0] != tcx.list(te[1])[0] => return false,
+            tk::DYN => {
+                let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
+                let (dp, dt) = (dyn_parts(lp), dyn_parts(lt));
+                let same_binds = dp.binds.len() == dt.binds.len() && lp[dp.binds.clone()].chunks(2).zip(lt[dt.binds.clone()].chunks(2)).all(|(a, b)| a[0] == b[0]);
+                if dp.principal != dt.principal || lp[dp.autos.clone()] != lt[dt.autos.clone()] || dp.args.len() != dt.args.len() || !same_binds {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        kp.clear();
+        kt.clear();
+        tcx.kids(p, &mut kp);
+        tcx.kids(t, &mut kt);
+        if kp.len() != kt.len() {
+            return false;
+        }
+        for i in (0..kp.len()).rev() {
+            stack.push((kp[i], kt[i], mode));
+        }
+    }
+    true
+}

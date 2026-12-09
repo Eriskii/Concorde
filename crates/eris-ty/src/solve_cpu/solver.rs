@@ -1,0 +1,338 @@
+//! The solver: goal nodes, the global goal cache and the work-queue driver.
+//!
+//! A root goal is solved with an explicit stack of goal ids, no recursion. Each step of a goal either finishes it or
+//! names the child goals it waits for; the driver pushes the unfinished ones on top and steps them first, then comes
+//! back to the waiting goal, which re-reads its children from the cache. A goal whose child is already on the stack
+//! is in a cycle (inductive: fails; coinductive traits: holds). Every root has a hard step budget; running out
+//! reports `Why::Overflow` for the goals still open instead of looping.
+
+use super::consts::{MAX_DEPTH, STEP_BUDGET};
+use super::goal::*;
+use super::stats::Stats;
+use super::tcx::{FxMap, Tcx};
+use super::world::World;
+use crate::consts::UNSET;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum St {
+    New,
+    Active,
+    Done,
+}
+
+pub(crate) enum Work {
+    None,
+    Trait(Box<super::step_trait::TraitWork>),
+    Cand(Box<super::step_cand::CandWork>),
+    Proj(Box<super::step_proj::ProjWork>),
+    Norm(Box<super::step_proj::NormWork>),
+}
+
+pub(crate) struct Node {
+    pub key: Key,
+    pub st: St,
+    pub ans: Answer,
+    pub work: Work,
+    pub child_rounds: u32,
+    pub rounds: u32,
+    pub cyc: bool,
+    pub root: u32,
+    /// The first trait whose goal answered `No` somewhere below this goal (`NONE` if none).
+    pub taint: u32,
+}
+
+pub(crate) enum Step {
+    Done(Answer),
+    Wait,
+}
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub step_budget: u32,
+    pub max_depth: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { step_budget: STEP_BUDGET, max_depth: MAX_DEPTH }
+    }
+}
+
+/// A param env: elaborated where-clauses.
+#[derive(Default, Clone)]
+pub struct Env {
+    pub clauses: Vec<Clause>,
+}
+
+/// The result of a root goal. `vars[k]` is the caller's variable that canonical variable `k` stands for.
+#[derive(Clone, Debug)]
+pub struct Solution {
+    pub ans: Answer,
+    pub vars: Vec<u32>,
+    /// The first trait that answered `No` below this goal (`NONE` if none): a hint for where a mismatch came from.
+    pub taint: u32,
+}
+
+pub struct Solver<'w> {
+    pub tcx: Tcx,
+    pub w: &'w World,
+    pub cfg: Config,
+    pub stats: Stats,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) cache: FxMap<Key, u32>,
+    pub(crate) envs: Vec<Env>,
+    pub(crate) want: Vec<u32>,
+    pub(crate) def_envs: FxMap<u32, u32>,
+    cur_root: u32,
+    /// Taint of the last root goal solved.
+    pub last_taint: u32,
+}
+
+impl<'w> Solver<'w> {
+    pub fn new(w: &'w World, tcx: Tcx) -> Solver<'w> {
+        Solver {
+            tcx,
+            w,
+            cfg: Config::default(),
+            stats: Stats::default(),
+            nodes: Vec::new(),
+            cache: FxMap::default(),
+            envs: vec![Env::default()],
+            want: Vec::new(),
+            def_envs: FxMap::default(),
+            cur_root: 0,
+            last_taint: crate::consts::NONE,
+        }
+    }
+
+    pub fn add_env(&mut self, clauses: Vec<Clause>) -> u32 {
+        self.envs.push(Env { clauses });
+        self.envs.len() as u32 - 1
+    }
+
+    /// Every goal created so far with its answer (debugging).
+    pub fn goal_log(&self) -> Vec<(Key, Answer)> {
+        self.nodes.iter().map(|n| (n.key, n.ans)).collect()
+    }
+
+    /// Forgets every goal (the interner keeps its types): the next root starts with a cold cache.
+    pub fn cache_clear(&mut self) {
+        self.nodes.clear();
+        self.cache.clear();
+    }
+
+    pub fn n_goals(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn node_for(&mut self, key: Key) -> (u32, bool) {
+        if let Some(&i) = self.cache.get(&key) {
+            return (i, false);
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            key,
+            st: St::New,
+            ans: Answer::default(),
+            work: Work::None,
+            child_rounds: 0,
+            rounds: 0,
+            cyc: false,
+            root: self.cur_root,
+            taint: crate::consts::NONE,
+        });
+        self.cache.insert(key, id);
+        self.stats.goals += 1;
+        (id, true)
+    }
+
+    /// Requests the answer to `key` on behalf of node `me`. `None`: not computed yet, the child was added to
+    /// `want`. `asked` records whether this slot looked the key up before (only first lookups count as cache hits).
+    pub(crate) fn child(&mut self, me: u32, key: Key, asked: &mut Option<Key>) -> Option<(u32, Answer)> {
+        let first = *asked != Some(key);
+        *asked = Some(key);
+        let (id, created) = self.node_for(key);
+        if first {
+            self.stats.lookups += 1;
+            if !created && self.nodes[id as usize].st == St::Done {
+                self.stats.hits += 1;
+                if self.nodes[id as usize].root != self.cur_root {
+                    self.stats.hits_cross += 1;
+                }
+            }
+        }
+        match self.nodes[id as usize].st {
+            St::Done => {
+                let (r, c, t) = (self.nodes[id as usize].rounds, self.nodes[id as usize].cyc, self.nodes[id as usize].taint);
+                let m = &mut self.nodes[me as usize];
+                m.child_rounds = m.child_rounds.max(r);
+                m.cyc |= c;
+                if m.taint == crate::consts::NONE {
+                    m.taint = t;
+                }
+                Some((id, self.nodes[id as usize].ans))
+            }
+            St::Active => {
+                self.nodes[me as usize].cyc = true;
+                self.stats.cycles += 1;
+                Some((id, self.cycle_answer(key)))
+            }
+            St::New => {
+                self.want.push(id);
+                None
+            }
+        }
+    }
+
+    fn cycle_answer(&self, key: Key) -> Answer {
+        let mut a = match key.op() {
+            op::TRAIT | op::EVAL if self.w.flags(key.def()) & super::consts::dyf::COINDUCTIVE != 0 => {
+                Answer { status: Status::Ok, cand: CandKind::Auto, ..Default::default() }
+            }
+            op::TRAIT | op::EVAL | op::CANDEVAL | op::SPEC => Answer::of(Status::No),
+            _ => Answer::err(Why::Child),
+        };
+        a.flags |= af::CYCLE;
+        a
+    }
+
+    fn finish(&mut self, g: u32, ans: Answer) {
+        let n = &mut self.nodes[g as usize];
+        n.ans = ans;
+        n.st = St::Done;
+        n.rounds = n.child_rounds + 1;
+        if ans.status == Status::No && n.taint == crate::consts::NONE && matches!(n.key.op(), op::TRAIT | op::EVAL | op::PROJ) {
+            n.taint = if n.key.op() == op::PROJ { self.w.parent(n.key.def()) } else { n.key.def() };
+        }
+    }
+
+    /// Solves the goal `key` to completion (or budget) and returns its node.
+    pub(crate) fn drive(&mut self, key: Key) -> u32 {
+        self.cur_root += 1;
+        let before = self.nodes.len();
+        let (root, _) = self.node_for(key);
+        if self.nodes[root as usize].st == St::Done {
+            self.stats.root_hits += 1;
+            return root;
+        }
+        let (mut steps, mut qmax) = (0u32, 1usize);
+        let mut stack = vec![root];
+        while let Some(&g) = stack.last() {
+            if self.nodes[g as usize].st == St::Done {
+                stack.pop();
+                continue;
+            }
+            if steps >= self.cfg.step_budget {
+                self.stats.overflows += 1;
+                for &s in &stack {
+                    if self.nodes[s as usize].st != St::Done {
+                        self.finish(s, Answer::err(Why::Overflow));
+                        self.nodes[s as usize].cyc = true;
+                    }
+                }
+                break;
+            }
+            steps += 1;
+            self.nodes[g as usize].st = St::Active;
+            self.want.clear();
+            let op = self.nodes[g as usize].key.op();
+            self.stats.ops[op as usize] += 1;
+            match self.step(g) {
+                Step::Done(a) => {
+                    self.finish(g, a);
+                    stack.pop();
+                }
+                Step::Wait => {
+                    let want = std::mem::take(&mut self.want);
+                    for &c in want.iter().rev() {
+                        if self.nodes[c as usize].st != St::New {
+                            continue;
+                        }
+                        if stack.len() >= self.cfg.max_depth {
+                            self.stats.depth_overflows += 1;
+                            self.finish(c, Answer::err(Why::Depth));
+                            self.nodes[c as usize].cyc = true;
+                        } else {
+                            stack.push(c);
+                        }
+                    }
+                    self.want = want;
+                }
+            }
+            qmax = qmax.max(stack.len());
+        }
+        // Results that rest on a provisional cycle are valid for this root only.
+        for i in before..self.nodes.len() {
+            if self.nodes[i].cyc && i as u32 != root {
+                let k = self.nodes[i].key;
+                self.cache.remove(&k);
+            }
+        }
+        let n = &self.nodes[root as usize];
+        self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before, key.op());
+        root
+    }
+
+    fn step(&mut self, g: u32) -> Step {
+        match self.nodes[g as usize].key.op() {
+            op::TRAIT => self.step_trait(g),
+            op::EVAL => self.step_eval(g),
+            op::CANDEVAL | op::SPEC => self.step_cand(g),
+            op::PROJ => self.step_proj(g),
+            op::NORM => self.step_norm(g),
+            _ => Step::Done(Answer::err(Why::Unsupported)),
+        }
+    }
+
+    // ---- the public interface -------------------------------------------------------------------------------
+
+    fn root_goal(&mut self, op: u32, def: u32, elems: &[u32], env: u32) -> Solution {
+        let (canon, vars) = self.tcx.canonicalize(elems);
+        let list = self.tcx.intern_list(&canon);
+        let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));
+        self.last_taint = self.nodes[g as usize].taint;
+        Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
+    }
+
+    /// Selects a candidate for `args[0]: trait_def<args[1..]>` (no nested obligations unless the choice needs them).
+    pub fn select(&mut self, trait_def: u32, args: &[u32], env: u32) -> Solution {
+        self.root_goal(op::TRAIT, trait_def, args, env)
+    }
+
+    /// Whether `args[0]: trait_def<args[1..]>` holds: selection plus its nested obligations.
+    pub fn eval(&mut self, trait_def: u32, args: &[u32], env: u32) -> Solution {
+        self.root_goal(op::EVAL, trait_def, args, env)
+    }
+
+    /// Normalizes the projection `<args[0] as Trait<..>>::item<own>`; `args` is `[Self, trait args.., own args..]`.
+    pub fn project(&mut self, item: u32, args: &[u32], env: u32) -> Solution {
+        self.root_goal(op::PROJ, item, args, env)
+    }
+
+    /// Normalizes every alias in `ty`.
+    pub fn normalize(&mut self, ty: u32, env: u32) -> Solution {
+        let (canon, vars) = self.tcx.canonicalize(&[ty]);
+        let g = self.drive(Key([op::NORM << 24, canon[0], env, 0]));
+        Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
+    }
+
+    /// The variables a solution binds: `(caller variable, type)` in the caller's variable numbering.
+    pub fn bindings(&mut self, s: &Solution) -> Vec<(u32, u32)> {
+        if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
+            return Vec::new();
+        }
+        let b = self.tcx.list(s.ans.binds).to_vec();
+        let mut out = Vec::new();
+        for (k, &t) in b.iter().enumerate() {
+            if t != UNSET && k < s.vars.len() {
+                out.push((s.vars[k], self.tcx.uncanon(t, &s.vars)));
+            }
+        }
+        out
+    }
+
+    /// The `term` of a projection or norm solution in the caller's variable numbering.
+    pub fn term(&mut self, s: &Solution) -> u32 {
+        self.tcx.uncanon(s.ans.term, &s.vars)
+    }
+}

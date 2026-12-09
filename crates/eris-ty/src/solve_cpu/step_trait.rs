@@ -1,0 +1,217 @@
+//! `TRAIT` (selection) and `EVAL` (selection plus the nested obligations of the choice).
+//!
+//! Selection assembles candidates and winnows them. One candidate is taken as it is, unless an impl parameter is
+//! left for the nested obligations to determine. Several candidates are evaluated (one `CANDEVAL` child each, in
+//! the same round), those that fail drop out, and the most specialized impl wins; what is still ambiguous stays so.
+
+use super::goal::*;
+use super::solver::{Solver, Step, Work};
+use super::unify::{UState, unify_args};
+use crate::consts::{EMPTY_LIST, UNSET, tk};
+use super::tcx::FxMap;
+
+pub(crate) struct TraitWork {
+    pub cands: Vec<Cand>,
+    pub last: Vec<Option<Key>>,
+    pub reserved: bool,
+    pub spec_last: Vec<Option<Key>>,
+}
+
+impl Solver<'_> {
+    /// Binds over the goal's canonical variables from a header unification whose parameters are all bound.
+    fn header_binds(&mut self, st: &UState, ng: usize) -> u32 {
+        let mut conv: Vec<u32> = (0..ng).map(|k| st.var(k as u32)).collect();
+        for k in 0..ng {
+            if conv[k] != UNSET && st.is_pat(k) {
+                conv[k] = self.tcx.subst(conv[k], &st.pbind);
+            }
+        }
+        let b: Vec<u32> = (0..ng).map(|k| if conv[k] == UNSET { UNSET } else { self.tcx.resolve(conv[k], &conv) }).collect();
+        if b.iter().all(|&x| x == UNSET) { 0 } else { self.tcx.intern_list(&b) }
+    }
+
+    /// The answer for a lone candidate when no nested obligation is needed to complete it.
+    fn lone(&mut self, goal: &[u32], c: Cand, env: u32) -> Option<Answer> {
+        let ng = self.max_var(goal) as usize;
+        let mut a = Answer { status: Status::Ok, cand: c.kind, rec: c.id, ..Default::default() };
+        match c.kind {
+            CandKind::Impl => {
+                let st = self.match_impl(c.id, goal)?;
+                if !st.deferred.is_empty() || st.pbind.contains(&UNSET) {
+                    return None;
+                }
+                a.args = if st.pbind.is_empty() { EMPTY_LIST } else { self.tcx.intern_list(&st.pbind) };
+                a.binds = self.header_binds(&st, ng);
+            }
+            CandKind::Env => {
+                let Clause::Trait { args, .. } = self.envs[env as usize].clauses[c.id as usize] else { return Some(a) };
+                let mut st = UState::new(0);
+                unify_args(&self.tcx, self.tcx.list(args), goal, &mut st, true);
+                a.binds = self.header_binds(&st, ng);
+            }
+            CandKind::Builtin if c.id != 0 => a.flags |= af::NESTED,
+            _ => {}
+        }
+        Some(a)
+    }
+
+    pub(crate) fn step_trait(&mut self, g: u32) -> Step {
+        let key = self.nodes[g as usize].key;
+        let (tr, env) = (key.def(), key.0[2]);
+        let goal = self.tcx.list(key.0[1]).to_vec();
+        let mut tw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
+            Work::Trait(t) => t,
+            _ => {
+                let me = goal[0];
+                if self.tcx.kind(me) == tk::INFER {
+                    return Step::Done(Answer::of(Status::Ambig));
+                }
+                if self.tcx.kind(me) == tk::ERROR && self.is_poisoned(me) {
+                    return Step::Done(Answer::err(Why::Unsupported));
+                }
+                if self.is_auto(tr) {
+                    return Step::Done(Answer { status: Status::Ok, cand: CandKind::Auto, flags: af::AUTO_ASSUMED, ..Default::default() });
+                }
+                let asm = self.assemble(tr, &goal, env);
+                if asm.neg || asm.cands.is_empty() {
+                    return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
+                }
+                if asm.cands.len() == 1 {
+                    if let Some(a) = self.lone(&goal, asm.cands[0], env) {
+                        return Step::Done(a);
+                    }
+                }
+                Box::new(TraitWork { last: vec![None; asm.cands.len()], cands: asm.cands, reserved: asm.reserved, spec_last: Vec::new() })
+            }
+        };
+        let mut evals: Vec<Option<Answer>> = Vec::new();
+        let mut waiting = false;
+        for i in 0..tw.cands.len() {
+            let c = tw.cands[i];
+            if !(c.kind == CandKind::Impl || (c.kind == CandKind::Builtin && c.id != 0)) {
+                evals.push(None);
+                continue;
+            }
+            match self.child(g, Key([op::CANDEVAL << 24, g, c.pack(), 0]), &mut tw.last[i]) {
+                None => waiting = true,
+                Some((_, a)) => evals.push(Some(a)),
+            }
+        }
+        if waiting {
+            self.nodes[g as usize].work = Work::Trait(tw);
+            return Step::Wait;
+        }
+        let mut alive: Vec<(Cand, Option<Answer>)> = Vec::new();
+        let mut any_err = false;
+        for (c, e) in tw.cands.iter().zip(evals) {
+            match e.map(|a| a.status) {
+                None | Some(Status::Ok) | Some(Status::Ambig) => alive.push((*c, e)),
+                Some(Status::Err) => any_err = true,
+                _ => {}
+            }
+        }
+        if alive.is_empty() {
+            return Step::Done(if any_err { Answer::err(Why::Child) } else { Answer::of(if tw.reserved { Status::Ambig } else { Status::No }) });
+        }
+        if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
+            self.nodes[g as usize].work = Work::Trait(tw);
+            return Step::Wait;
+        }
+        if alive.len() > 1 {
+            return Step::Done(Answer::of(Status::Ambig));
+        }
+        let (c, e) = alive[0];
+        let env = key.0[2];
+        if let Some(a) = e {
+            // Parameters nothing determined (T1 does not lower associated bounds like `I: Iterator<Item: Tr<X = U>>`).
+            if a.status == Status::Ambig && self.tcx.list(a.args).contains(&UNSET) {
+                return Step::Done(Answer::err(Why::Unbound));
+            }
+        }
+        Step::Done(match e {
+            Some(a) => Answer { flags: if a.status == Status::Ok { af::EVALUATED } else { 0 }, status: Status::Ok, ..a },
+            None => self.lone(&goal, c, env).unwrap_or(Answer { status: Status::Ok, cand: c.kind, rec: c.id, ..Default::default() }),
+        })
+    }
+
+    pub(crate) fn step_eval(&mut self, g: u32) -> Step {
+        let key = self.nodes[g as usize].key;
+        let mut tw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
+            Work::Trait(t) => t,
+            _ => Box::new(TraitWork { cands: Vec::new(), last: vec![None, None], reserved: false, spec_last: Vec::new() }),
+        };
+        let tkey = Key([super::goal::op::TRAIT << 24 | key.def(), key.0[1], key.0[2], 0]);
+        let Some((tid, sel)) = self.child(g, tkey, &mut tw.last[0]) else {
+            self.nodes[g as usize].work = Work::Trait(tw);
+            return Step::Wait;
+        };
+        if sel.status != Status::Ok {
+            return Step::Done(Answer { flags: sel.flags & !af::CYCLE, ..sel });
+        }
+        let needs = sel.flags & af::EVALUATED == 0 && (sel.cand == CandKind::Impl || sel.flags & af::NESTED != 0);
+        if !needs {
+            return Step::Done(Answer { flags: sel.flags | af::EVALUATED, ..sel });
+        }
+        let c = Cand { kind: sel.cand, id: sel.rec };
+        match self.child(g, Key([op::CANDEVAL << 24, tid, c.pack(), 0]), &mut tw.last[1]) {
+            None => {
+                self.nodes[g as usize].work = Work::Trait(tw);
+                Step::Wait
+            }
+            Some((_, a)) => Step::Done(match a.status {
+                Status::Ok => Answer { status: Status::Ok, flags: af::EVALUATED, ..a },
+                _ => Answer { flags: 0, ..a },
+            }),
+        }
+    }
+
+    /// Whether `general`'s header covers `specific`'s (specific is an instance of general).
+    fn header_covers(&self, general: u32, specific: u32) -> bool {
+        let (g, s) = (self.w.impls[general as usize], self.w.impls[specific as usize]);
+        let mut st = UState::new(self.w.gen_total[g.def as usize] as usize);
+        unify_args(&self.tcx, self.tcx.list(g.tref), self.tcx.list(s.tref), &mut st, false)
+    }
+
+    /// Drops impl candidates that another alive impl specializes. Impls with equal headers are ordered by their
+    /// predicates (`SPEC` goals); returns false when those goals are still open (children were requested).
+    fn spec_winnow(&mut self, g: u32, tw: &mut TraitWork, alive: &mut Vec<(Cand, Option<Answer>)>) -> bool {
+        let impls: Vec<u32> = alive.iter().filter(|(c, _)| c.kind == CandKind::Impl).map(|(c, _)| c.id).collect();
+        if impls.len() < 2 {
+            return true;
+        }
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for &a in &impls {
+            for &b in &impls {
+                if a != b && self.header_covers(b, a) && self.header_covers(a, b) {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        tw.spec_last.resize(pairs.len(), None);
+        let mut res: FxMap<(u32, u32), bool> = FxMap::default();
+        let mut waiting = false;
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            match self.child(g, Key([op::SPEC << 24, a, b, 0]), &mut tw.spec_last[i]) {
+                None => waiting = true,
+                Some((_, ans)) => {
+                    res.insert((a, b), ans.status == Status::Ok);
+                }
+            }
+        }
+        if waiting {
+            return false;
+        }
+        let spec = |s: &Self, a: u32, b: u32| -> bool {
+            if a == b || !s.header_covers(b, a) {
+                return false;
+            }
+            if !s.header_covers(a, b) {
+                return true;
+            }
+            res.get(&(a, b)).copied().unwrap_or(false) && !res.get(&(b, a)).copied().unwrap_or(false)
+        };
+        let drop: Vec<u32> = impls.iter().copied().filter(|&b| impls.iter().any(|&a| spec(self, a, b))).collect();
+        alive.retain(|(c, _)| !(c.kind == CandKind::Impl && drop.contains(&c.id)));
+        true
+    }
+}

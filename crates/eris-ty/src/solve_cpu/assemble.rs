@@ -1,0 +1,168 @@
+//! Candidate assembly for a trait goal: impls (index lookup plus header unification), where-clauses, builtin impls and
+//! object candidates, then rustc's static winnowing.
+
+use super::consts::dyf;
+use super::goal::*;
+use super::solver::Solver;
+use super::tcx::dyn_parts;
+use super::unify::{UState, unify_args};
+use crate::consts::{UNSET, pk, tf, tk};
+use crate::index::iflag;
+use std::collections::HashSet;
+
+pub(crate) struct Assembled {
+    pub cands: Vec<Cand>,
+    /// A negative impl matched: the goal does not hold.
+    pub neg: bool,
+    /// A reservation impl matched: ambiguous.
+    pub reserved: bool,
+}
+
+/// Simplified self type, as in the index (`shaders/index.metal`).
+pub fn simp_of(tcx: &super::tcx::Tcx, ty: u32) -> u32 {
+    if ty == 0 || ty == UNSET || ty & crate::consts::CONST_TAG != 0 {
+        return u32::MAX;
+    }
+    let e = tcx.ent(ty);
+    match e[0] {
+        tk::BOOL => 1 << 24,
+        tk::CHAR => 2 << 24,
+        tk::STR => 3 << 24,
+        tk::NEVER => 4 << 24,
+        tk::INT => (5 << 24) | e[1],
+        tk::UINT => (6 << 24) | e[1],
+        tk::FLOAT => (7 << 24) | e[1],
+        tk::TUPLE => (8 << 24) | tcx.list(e[1]).len() as u32,
+        tk::ARRAY => 9 << 24,
+        tk::SLICE => 10 << 24,
+        tk::PTR_CONST => 11 << 24,
+        tk::PTR_MUT => (11 << 24) | 1,
+        tk::REF => 12 << 24,
+        tk::REF_MUT => (12 << 24) | 1,
+        tk::FN_PTR => (13 << 24) | (tcx.list(e[1]).len() as u32 - 2),
+        tk::ADT => (14 << 24) | (e[1] & 0xFF_FFFF),
+        tk::FOREIGN => (15 << 24) | (e[1] & 0xFF_FFFF),
+        tk::DYN => (16 << 24) | (tcx.list(e[1])[0] & 0xFF_FFFF),
+        tk::FN_DEF => (17 << 24) | (e[1] & 0xFF_FFFF),
+        tk::CLOSURE => (18 << 24) | (e[1] & 0xFF_FFFF),
+        _ => u32::MAX,
+    }
+}
+
+impl Solver<'_> {
+    /// `(trait def, args)` of the principal of a `dyn` type and of its elaborated supertraits (principal first).
+    pub(crate) fn object_traits(&mut self, dyn_ty: u32) -> Vec<(u32, Vec<u32>)> {
+        let l = self.tcx.list(self.tcx.ent(dyn_ty)[1]).to_vec();
+        let p = dyn_parts(&l);
+        let mut args = vec![dyn_ty];
+        args.extend_from_slice(&l[p.args]);
+        self.elaborate(p.principal, &args)
+    }
+
+    /// The trait ref `args[0]: tr<..>` and all its supertraits (a worklist, no recursion).
+    pub(crate) fn elaborate(&mut self, tr: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
+        let mut out: Vec<(u32, Vec<u32>)> = vec![(tr, args.to_vec())];
+        let mut seen: HashSet<(u32, Vec<u32>)> = HashSet::new();
+        seen.insert(out[0].clone());
+        let mut i = 0;
+        while i < out.len() && out.len() < 256 {
+            let (t, a) = out[i].clone();
+            i += 1;
+            for pr in self.w.preds_of(t).to_vec() {
+                if pr.kind != pk::TRAIT || pr.neg || pr.tags & pk::TAG_SUPER == 0 {
+                    continue;
+                }
+                let elems = self.tcx.list(pr.a).to_vec();
+                let sub = self.tcx.subst_all(&elems, &a);
+                if seen.insert((pr.b, sub.clone())) {
+                    out.push((pr.b, sub));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn match_impl(&self, rec: u32, goal: &[u32]) -> Option<UState> {
+        let im = self.w.impls[rec as usize];
+        let mut st = UState::new(self.w.gen_total[im.def as usize] as usize);
+        unify_args(&self.tcx, self.tcx.list(im.tref), goal, &mut st, false).then_some(st)
+    }
+
+    pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
+        let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
+        // where-clauses
+        for (i, c) in self.envs[env as usize].clauses.iter().enumerate() {
+            if let Clause::Trait { trait_def, args } = *c {
+                if trait_def == tr && unify_args(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0), true) {
+                    a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
+                }
+            }
+        }
+        // builtin
+        let lkind = self.w.lk(tr);
+        if lkind != 0 {
+            if let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty()) {
+                a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
+            }
+        }
+        // object
+        if self.tcx.kind(goal[0]) == tk::DYN {
+            for (t, args) in self.object_traits(goal[0]) {
+                if t == tr && unify_args(&self.tcx, &args, goal, &mut UState::new(0), true) {
+                    a.cands.push(Cand { kind: CandKind::Object, id: 0 });
+                    break;
+                }
+            }
+        }
+        // impls: exact simplified type, then blanket
+        let simp = simp_of(&self.tcx, goal[0]);
+        let (exact, blanket) = self.w.impls_for(tr, simp);
+        for j in exact.chain(blanket) {
+            let rec = self.w.tent[j][2];
+            let im = self.w.impls[rec as usize];
+            if im.flags & iflag::ERROR != 0 {
+                continue;
+            }
+            if self.match_impl(rec, goal).is_some() {
+                if im.reservation {
+                    a.reserved = true;
+                } else if im.flags & iflag::NEG != 0 {
+                    a.neg = true;
+                } else {
+                    a.cands.push(Cand { kind: CandKind::Impl, id: rec });
+                }
+            }
+        }
+        self.winnow_static(&mut a.cands);
+        a
+    }
+
+    /// rustc's drop rules that need no evaluation: where-clauses beat everything, objects beat impls, builtins
+    /// without nested obligations beat impls, impls beat builtins with nested obligations.
+    fn winnow_static(&self, c: &mut Vec<Cand>) {
+        if c.len() < 2 {
+            return;
+        }
+        let has = |k: CandKind| c.iter().any(|x| x.kind == k);
+        let (env, obj) = (has(CandKind::Env), has(CandKind::Object));
+        let triv = c.iter().any(|x| x.kind == CandKind::Builtin && x.id == 0);
+        let imp = has(CandKind::Impl);
+        c.retain(|x| match x.kind {
+            CandKind::Env => true,
+            _ if env => false,
+            CandKind::Impl => !(obj || triv),
+            CandKind::Builtin => !(x.id != 0 && (imp || triv)) && !(x.id == 0 && false),
+            _ => true,
+        });
+        c.dedup();
+    }
+
+    pub(crate) fn is_auto(&self, tr: u32) -> bool {
+        self.w.flags(tr) & dyf::AUTO != 0
+    }
+
+    /// Whether any nested type of `t` is an error or an unsupported construct.
+    pub(crate) fn is_poisoned(&self, t: u32) -> bool {
+        self.tcx.flags(t) & (tf::HAS_ERROR | tf::HAS_UNSUPPORTED) != 0
+    }
+}

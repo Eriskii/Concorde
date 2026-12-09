@@ -15,6 +15,7 @@ mod pipeline;
 mod preds;
 pub mod print;
 mod rounds;
+pub mod solve_cpu;
 pub mod tables;
 
 use eris_gpu::{LibrarySpec, MetalContext};

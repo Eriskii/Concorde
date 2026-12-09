@@ -128,7 +128,13 @@ Then iterate again.
 
 That is everything lowering needs. Oracle: `--typeck`.
 
-**Order-sensitivity is the risk.** rustc decides some things at the moment it reaches an expression, using the
+**Fidelity means behavior, not internals** (user decision, 2026-12-09). The compiled program only has to behave
+identically to rustc's build. A mismatch with rustc's internal decisions matters only if it is semantic: a
+different callee/impl, a different integer or float type, different closure captures or kinds, different drop
+order, or a different panic. Non-semantic differences, such as coercion vs unification yielding the same values,
+adjustment representation or reborrow placement, are free choices: take whatever is cheapest for the rounds.
+
+**Order-sensitivity is the risk** (where it is semantic). rustc decides some things at the moment it reaches an expression, using the
 expectation it has right then: coercion vs unification at sites whose expected type is still unknown,
 least-upper-bound coercion of `if`/`match` arms, and closure signature deduction. For each such construct we either
 reproduce rustc's decision from local information, or mark the body order-sensitive and send it to the serial

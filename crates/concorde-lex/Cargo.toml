@@ -1,0 +1,28 @@
+[package]
+name = "concorde-lex"
+version = "0.1.0"
+description = "GPU lexer: source bytes to token stream and symbol table"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+concorde-gpu.workspace = true
+concorde-cpu = { path = "../concorde-cpu" }
+# The CPU lexer: anonymous mmap for page-aligned output, and objc2 to wrap it as Metal buffers without a copy.
+# All four are already in the workspace through concorde-gpu, so this adds no new crate.
+block2 = "0.6"
+libc = "0.2"
+objc2.workspace = true
+objc2-metal = { workspace = true, features = ["block2"] }
+
+[build-dependencies]
+unicode-ident = "1.0.27"
+unicode-properties = "0.1.5"
+
+[dev-dependencies]
+objc2-foundation.workspace = true
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+ra-ap-rustc_lexer = "=0.174.0"
+syn = { version = "3.0.10", features = ["full"] }

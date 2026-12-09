@@ -1,6 +1,6 @@
 # The middle: from parsed files to codegen IR
 
-Design for everything between the parser (`eris-syntax`) and the back end (`eris-codegen`). Read
+Design for everything between the parser (`concorde-syntax`) and the back end (`concorde-codegen`). Read
 `ARCHITECTURE.md`, `SIZING.md` and `CENSUS.md` first; the numbers there drive every choice here.
 
 ## Timeline of one compile
@@ -8,22 +8,22 @@ Design for everything between the parser (`eris-syntax`) and the back end (`eris
 ```
 t=0       process start: spawn the Metal device thread (25-30 ms), read the user crate
 CPU       boot window, all cores:
-          load: crate roots -> lex -> header parse -> cfg on `mod` -> next level of files   (eris-load)
+          load: crate roots -> lex -> header parse -> cfg on `mod` -> next level of files   (concorde-load)
           strip: cfg-false items, doc comments, inert attributes
           (later, if it fits: item-position macro expansion, module/name tables)
 t≈30 ms   GPU ready: wrap CPU buffers without copying, warm the clocks
 GPU       one command buffer, GPU-driven loops, no CPU syncs unless a capacity overflows:
-          expand item-position macros (bounded rounds)                                   (eris-expand)
-          resolve modules, imports, header paths                                         (eris-resolve)
-          collect signatures, intern types, build the impl index                         (eris-ty)
-          reachable bodies: parse -> expand -> resolve -> typecheck -> lower -> mono     (eris-ty, eris-mir)
-          codegen IR -> machine code -> Mach-O -> signature                               (eris-codegen)
+          expand item-position macros (bounded rounds)                                   (concorde-expand)
+          resolve modules, imports, header paths                                         (concorde-resolve)
+          collect signatures, intern types, build the impl index                         (concorde-ty)
+          reachable bodies: parse -> expand -> resolve -> typecheck -> lower -> mono     (concorde-ty, concorde-mir)
+          codegen IR -> machine code -> Mach-O -> signature                               (concorde-codegen)
 off path  borrowck and lints of the user crate only (std is known-good)
 ```
 
 ## Crates and their contracts
 
-### eris-load (CPU, boot window)
+### concorde-load (CPU, boot window)
 
 The std crate graph for aarch64-apple-darwin is fixed and hard-coded: 18 crates (see `CENSUS.md`), their
 dependency edges, editions, features, and the 8 cfgs plus `STD_ENV_ARCH` their build scripts emit. The user crate
@@ -46,7 +46,7 @@ Output:
 - A crate table and a module table: file, parent, cfg status, laziness.
 - A `dead` bit per item for items stripped by cfg, plus doc comments and inert attributes marked stripped.
 
-### eris-expand (GPU)
+### concorde-expand (GPU)
 
 - **Macro definitions:** `macro_rules` definitions are compiled once into matcher programs: a flat NFA over token
   trees, with fragment specifiers that call parser entry points.
@@ -66,7 +66,7 @@ Output:
 - **Termination:** expansion is a bounded unrolled loop (97% done by round 5, max depth 33). Stragglers continue
   in a second batch, and a capacity overflow sets a flag that the driver reacts to.
 
-### eris-resolve (GPU)
+### concorde-resolve (GPU)
 
 - **Name tables:** per-module tables over three namespaces (types, values, macros), built by sort + segment.
 - **Imports:** resolved as a fixpoint (at most ~7 rounds over ~6k edges), including globs, `pub use` chains and
@@ -75,7 +75,7 @@ Output:
 - **Output:** a `DefId` per item, and a `Res` per path in headers. Body paths are resolved later, on demand, by the
   same kernels.
 
-### eris-ty (GPU): signatures, impls, type checking
+### concorde-ty (GPU): signatures, impls, type checking
 
 - **Type interner:** a global hash-consed table. A type is a kind plus up to N child type ids; longer argument lists
   are spilled. Each `TyId` is unique, so type equality is id equality.
@@ -92,7 +92,7 @@ Output:
     lowering consumes.
 - **Const eval:** a typed-tree interpreter, for array lengths, consts and statics.
 
-### eris-mir (GPU): lowering and monomorphization
+### concorde-mir (GPU): lowering and monomorphization
 
 - **Lowering:** typed body to codegen IR per (body, substitution) instance, computing layouts and inserting drop
   glue and unwinding cleanup.

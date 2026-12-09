@@ -1,0 +1,350 @@
+//! CPU side of the Mach-O writer: builds the position-independent "static image" (headers, chained fixups,
+//! CodeDirectory header, GOT, data) plus patch/region tables. Every field that depends on the code size is a patch
+//! `value = addend + layout[field]` applied on the GPU (`cg_image_patch`), and each region is copied to
+//! `layout[field] + addend` by `cg_image_copy`. See `IR.md` for the layout.
+
+use crate::ir::ModuleBuf;
+use crate::opcodes::*;
+
+pub const IDENT_MAX: usize = 48;
+
+pub struct Image {
+    pub blob: Vec<u8>,
+    /// `{src_off, len, field, addend}`
+    pub regions: Vec<[u32; 4]>,
+    /// `{blob_off, width | big_endian << 8, field, addend}`
+    pub patches: Vec<[u32; 4]>,
+    pub text_off: u32,
+    pub ro_pad: u32,
+    pub data_pad: u32,
+    pub fixups_len: u32,
+    pub hash_off: u32,
+}
+
+struct W {
+    buf: Vec<u8>,
+    base: usize,
+    patches: Vec<[u32; 4]>,
+}
+
+impl W {
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn be32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn be64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn name16(&mut self, s: &str) {
+        let mut n = [0u8; 16];
+        n[..s.len()].copy_from_slice(s.as_bytes());
+        self.buf.extend_from_slice(&n);
+    }
+    fn patch(&mut self, width: u32, be: bool, field: u8, addend: u32) {
+        self.patches.push([(self.base + self.buf.len()) as u32, width | (be as u32) << 8, field as u32, addend]);
+        self.buf.resize(self.buf.len() + width as usize, 0);
+    }
+    fn p32(&mut self, field: u8) {
+        self.patch(4, false, field, 0);
+    }
+    fn p64(&mut self, field: u8) {
+        self.patch(8, false, field, 0);
+    }
+    fn cstr_padded(&mut self, s: &str, total: usize) {
+        self.buf.extend_from_slice(s.as_bytes());
+        self.buf.resize(self.buf.len() + total - s.len(), 0);
+    }
+    fn pad_to(&mut self, align: usize) {
+        while !self.buf.len().is_multiple_of(align) {
+            self.buf.push(0);
+        }
+    }
+}
+
+const VM_BASE: u64 = 0x1_0000_0000;
+const LC_SEGMENT_64: u32 = 0x19;
+
+#[derive(Clone, Copy)]
+enum V {
+    Fixed(u64),
+    Field(u8),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn segment(w: &mut W, name: &str, nsects: u32, flags: u32, prot: u32, vm: [V; 4]) {
+    w.u32(LC_SEGMENT_64);
+    w.u32(72 + 80 * nsects);
+    w.name16(name);
+    for v in vm {
+        match v {
+            V::Fixed(x) => w.u64(x),
+            V::Field(f) => w.p64(f),
+        }
+    }
+    w.u32(prot);
+    w.u32(prot);
+    w.u32(nsects);
+    w.u32(flags);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn section(w: &mut W, sect: &str, seg: &str, addr_f: u8, size: Result<u64, u8>, off_f: u8, align: u32, flags: u32) {
+    w.name16(sect);
+    w.name16(seg);
+    w.p64(addr_f);
+    match size {
+        Ok(s) => w.u64(s),
+        Err(f) => w.p64(f),
+    }
+    w.p32(off_f);
+    w.u32(align);
+    w.u32(0);
+    w.u32(0);
+    w.u32(flags);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+}
+
+fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32) {
+    let ro = !m.rodata.is_empty();
+    let has_data = !m.data.is_empty();
+    let got = (8 * m.imports.len()) as u64;
+    let ncmds = 14u32;
+    let dylib_len = 56u32;
+    let size_cmds = 72 * 5
+        + 80 * (1 + ro as u32 + (got > 0) as u32 + has_data as u32)
+        + 16
+        + 24
+        + 80
+        + 32
+        + 24
+        + 24
+        + 24
+        + dylib_len
+        + 16;
+    w.u32(0xFEED_FACF);
+    w.u32(0x0100_000C);
+    w.u32(0);
+    w.u32(2);
+    w.u32(ncmds);
+    w.u32(size_cmds);
+    w.u32(0x0000_0001 | 0x0000_0004 | 0x0000_0080 | 0x0020_0000);
+    w.u32(0);
+    let lc_start = w.buf.len();
+    segment(w, "__PAGEZERO", 0, 0, 0, [V::Fixed(0), V::Fixed(VM_BASE), V::Fixed(0), V::Fixed(0)]);
+    segment(w, "__TEXT", 1 + ro as u32, 0, 5, [V::Fixed(VM_BASE), V::Field(LF_TS), V::Fixed(0), V::Field(LF_TS)]);
+    section(w, "__text", "__TEXT", LF_TEXT_VM, Err(LF_TEXT_SECT_SIZE), LF_TEXT_OFF, 2, 0x8000_0400);
+    if ro {
+        section(w, "__const", "__TEXT", LF_RODATA_VM, Ok(m.rodata.len() as u64), LF_RO_OFF, 4, 0);
+    }
+    segment(
+        w,
+        "__DATA_CONST",
+        (got > 0) as u32,
+        0x10,
+        3,
+        [V::Field(LF_GOT_VM), V::Fixed(0x4000), V::Field(LF_GOT_OFF), V::Fixed(0x4000)],
+    );
+    if got > 0 {
+        section(w, "__got", "__DATA_CONST", LF_GOT_VM, Ok(got), LF_GOT_OFF, 3, 6);
+    }
+    segment(
+        w,
+        "__DATA",
+        has_data as u32,
+        0,
+        3,
+        [V::Field(LF_DATA_VM), V::Field(LF_DS), V::Field(LF_DATA_OFF), V::Field(LF_DS)],
+    );
+    if has_data {
+        section(w, "__data", "__DATA", LF_DATA_VM, Ok(m.data.len() as u64), LF_DATA_OFF, 4, 0);
+    }
+    segment(
+        w,
+        "__LINKEDIT",
+        0,
+        0,
+        1,
+        [V::Field(LF_LE_VM), V::Field(LF_LE_VMSIZE), V::Field(LF_LE_OFF), V::Field(LF_LE_SIZE)],
+    );
+    w.u32(0x8000_0034); // LC_DYLD_CHAINED_FIXUPS
+    w.u32(16);
+    w.p32(LF_LE_OFF);
+    w.u32(fixups_len);
+    w.u32(2); // LC_SYMTAB
+    w.u32(24);
+    w.p32(LF_STR_OFF);
+    w.u32(0);
+    w.p32(LF_STR_OFF);
+    w.u32(16);
+    w.u32(0xB); // LC_DYSYMTAB
+    w.u32(80);
+    w.buf.resize(w.buf.len() + 72, 0);
+    w.u32(0xE); // LC_LOAD_DYLINKER
+    w.u32(32);
+    w.u32(12);
+    w.cstr_padded("/usr/lib/dyld", 20);
+    w.u32(0x1B); // LC_UUID
+    w.u32(24);
+    w.buf.extend_from_slice(b"ConcordeCodegen0");
+    w.u32(0x32); // LC_BUILD_VERSION
+    w.u32(24);
+    w.u32(1);
+    w.u32(14 << 16);
+    w.u32(14 << 16);
+    w.u32(0);
+    w.u32(0x8000_0028); // LC_MAIN
+    w.u32(24);
+    w.p64(LF_ENTRY_OFF);
+    w.u64(0);
+    w.u32(0xC); // LC_LOAD_DYLIB
+    w.u32(dylib_len);
+    w.u32(24);
+    w.u32(2);
+    w.u32(1356 << 16);
+    w.u32(1 << 16);
+    w.cstr_padded("/usr/lib/libSystem.B.dylib", (dylib_len - 24) as usize);
+    w.u32(0x1D); // LC_CODE_SIGNATURE
+    w.u32(16);
+    w.p32(LF_SIG_OFF);
+    w.p32(LF_SIG_SIZE);
+    assert_eq!(w.buf.len() - lc_start, size_cmds as usize);
+}
+
+/// Chained fixups blob: one segment (`__DATA_CONST`) holding the GOT, one bind per import.
+fn fixups(m: &ModuleBuf, w: &mut W) {
+    let n = m.imports.len() as u32;
+    let mut syms = Vec::new();
+    let mut offs = Vec::new();
+    for s in &m.imports {
+        offs.push(syms.len() as u32);
+        syms.extend_from_slice(s.as_bytes());
+        syms.push(0);
+    }
+    let starts = 32u32;
+    let seg_info = starts + 24;
+    let imports = seg_info + 24;
+    let symbols = imports + 4 * n;
+    w.u32(0); // fixups_version
+    w.u32(starts);
+    w.u32(imports);
+    w.u32(symbols);
+    w.u32(n);
+    w.u32(1); // DYLD_CHAINED_IMPORT
+    w.u32(0); // uncompressed symbols
+    w.u32(0); // pad to 32
+    w.u32(5); // seg_count
+    for i in 0..5u32 {
+        w.u32(if i == 2 && n > 0 { 24 } else { 0 });
+    }
+    // dyld_chained_starts_in_segment for __DATA_CONST
+    w.u32(24);
+    w.u16(0x4000);
+    w.u16(2); // DYLD_CHAINED_PTR_64
+    w.patch(8, false, LF_GOT_OFF, 0);
+    w.u32(0);
+    w.u16(1);
+    w.u16(0);
+    assert_eq!(w.buf.len() as u32, imports);
+    for &o in &offs {
+        w.u32(1 | (o << 9)); // lib ordinal 1 (libSystem), name offset
+    }
+    w.buf.extend_from_slice(&syms);
+    w.pad_to(8);
+}
+
+fn codedir(ident: &str, hash_off: u32, w: &mut W) {
+    w.be32(0xFADE_0CC0);
+    w.patch(4, true, LF_SB_LEN, 0);
+    w.be32(1);
+    w.be32(0);
+    w.be32(20);
+    w.be32(0xFADE_0C02);
+    w.patch(4, true, LF_CD_LEN, 0);
+    w.be32(0x0002_0400);
+    w.be32(0x0002_0002);
+    w.be32(hash_off);
+    w.be32(88);
+    w.be32(0);
+    w.patch(4, true, LF_NSLOTS, 0);
+    w.patch(4, true, LF_SIG_OFF, 0);
+    w.buf.extend_from_slice(&[32, 2, 0, 12]);
+    w.be32(0);
+    w.be32(0);
+    w.be32(0);
+    w.be32(0);
+    w.be64(0);
+    w.be64(0);
+    w.patch(8, true, LF_TS, 0);
+    w.be64(1);
+    w.cstr_padded(ident, (hash_off - 88) as usize);
+}
+
+pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
+    assert!(ident.len() < IDENT_MAX);
+    let mut blob = Vec::new();
+    let mut regions = Vec::new();
+    let mut patches = Vec::new();
+    let add = |blob: &mut Vec<u8>, regions: &mut Vec<[u32; 4]>, bytes: &[u8], field: u8, addend: u32| {
+        regions.push([blob.len() as u32, bytes.len() as u32, field as u32, addend]);
+        blob.extend_from_slice(bytes);
+    };
+    // Fixups first: its length is needed by the header.
+    let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    fixups(m, &mut wf);
+    let fixups_len = wf.buf.len() as u32;
+    wf.buf.resize(wf.buf.len() + 16, 0); // empty string table
+    let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
+
+    let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    header(m, &mut wh, fixups_len);
+    let text_off = ((wh.buf.len() as u32) + 15) & !15;
+    wh.pad_to(4);
+    patches.append(&mut wh.patches);
+    add(&mut blob, &mut regions, &wh.buf, LF_ZERO, 0);
+
+    let base = blob.len();
+    for p in &mut wf.patches {
+        p[0] += base as u32;
+    }
+    patches.append(&mut wf.patches);
+    add(&mut blob, &mut regions, &wf.buf, LF_LE_OFF, 0);
+
+    let base = blob.len();
+    let mut wc = W { buf: Vec::new(), base, patches: Vec::new() };
+    codedir(ident, hash_off, &mut wc);
+    patches.append(&mut wc.patches);
+    add(&mut blob, &mut regions, &wc.buf, LF_SIG_OFF, 0);
+
+    if !m.imports.is_empty() {
+        let n = m.imports.len() as u64;
+        let mut got = Vec::new();
+        for i in 0..n {
+            let next = if i + 1 < n { 2u64 } else { 0 };
+            got.extend_from_slice(&(i | next << 51 | 1u64 << 63).to_le_bytes());
+        }
+        add(&mut blob, &mut regions, &got, LF_GOT_OFF, 0);
+    }
+    let ro_pad = (m.rodata.len() as u32 + 15) & !15;
+    if ro_pad > 0 {
+        let mut b = m.rodata.clone();
+        b.resize(ro_pad as usize, 0);
+        add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
+    }
+    let data_pad = (m.data.len() as u32 + 15) & !15;
+    if data_pad > 0 {
+        let mut b = m.data.clone();
+        b.resize(data_pad as usize, 0);
+        add(&mut blob, &mut regions, &b, LF_DATA_OFF, 0);
+    }
+    Image { blob, regions, patches, text_off, ro_pad, data_pad, fixups_len, hash_off }
+}

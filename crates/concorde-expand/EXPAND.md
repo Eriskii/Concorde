@@ -1,0 +1,103 @@
+# concorde-expand
+
+Macro expansion for Concorde v2: `macro_rules!` and `macro` compiled to bytecode with a Rust and a Metal
+interpreter, builtins, derives, hygiene, item-position rounds over the std graph, and on-demand expansion in bodies.
+`FORMAT.md` specifies `format_args!`.
+
+## Data
+
+* **Tokens** (`tok.rs`): the `concorde-lex` contract plus a parallel `ctx` (syntax context). Output tokens are appended to
+  the same buffer, so a fragment is a token range for ever. Two additions to the contract: flag `F_INVIS` (bit 4)
+  marks the parens (and the `<` `>`) the expander inserts around an interpolated `expr`/`ty` (consumers treat them as
+  transparent), and `aux == DOLLAR_CRATE` (`0xFFFF_FFF0`) is the identifier `$crate`, whose context names the crate.
+  Synthesized literal text (`stringify!`, `concat!`, `${index()}`) lives in `Source::ext`, addressed at or above
+  `EXT_BASE` (`0x8000_0000`).
+* **Arena** (`arena.rs`): the layout of `concorde-syntax/AST.md`. Expansion output is *segments appended to the arena*:
+  the parsed output of an expansion is a root `FILE` node whose `parent` is the expanded node (the `MACRO_CALL`, the
+  struct carrying `#[derive]`, a body macro node). `exp_of[node]` finds the `Exp` (`macro_id`, output tokens, root).
+  A `mod x;` links the file it loads the same way (`FILE.parent = MOD`). **Document order is the lexicographic order
+  of ancestor chains**; macro scoping is computed from it.
+* **Hygiene** (`hygiene.rs`): a context is a chain of marks. An expansion allocates one context per context class
+  of its macro's definition tokens (almost always one), `ctx_base + class`, so transcription needs no table lookup and
+  ids are assigned deterministically. `macro_rules!` marks are semi-transparent, `macro` marks opaque.
+
+## Bytecode (`isa.rs`, one definition, `msl_defs()` for the shaders)
+
+Instructions are `[w0, a, b, c]`. Matcher ops are a Thompson NFA over *glued tokens* (`tok::glue_len`: `=>` is one
+token as in rustc) run in lockstep like rustc's macro parser: `M_TOKI/TOKL/TOKLT/TOKP/OPEN/CLOSE`, `M_FRAG`
+(binding, fragment kind), `M_SPLIT/JMP`, `M_ITER` (logs an iteration), `M_END`. Threads share a persistent capture
+log (`[prev, tag|id, lo, hi]`), so forking costs one word. A fragment is parsed only when it is the single pending
+thread (ambiguity is a failed arm). Fragment recognizers (`frag/`, `shaders/frag*.metal`) find extents using the
+follow-set rules (an `expr` ends at a depth-0 `,` `;` `=>`) with turbofish, `as`, closure and qualified-path
+handling; they never recurse (types are one loop). Transcriber ops: `T_COPY` (runs of definition tokens per context
+class), `T_VAR`, `T_REP`/`T_RV`/`T_REPEND` (relative offsets), `T_CRATE`, `T_IDX/LEN/COUNT`, `T_CONCAT`. After a
+match, `bindings.rs` turns the log into tables (iteration ranges per repetition, one value per iteration per binding)
+and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with a context, or emit one token). The
+plan is written by `write_plan` / `exp_write`, one thread per op of at most 64 tokens: *count -> scan -> write*.
+Junctions: the last token of each copied run loses its `JOINT` flag (a glued pair is one token in rustc and must not
+re-glue); `expr` fragments are wrapped in invisible parens unless atomic; `ty` fragments before `::` become
+`<T>::`.
+
+## Builtins and derives
+
+`builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!`, `line!`,
+`column!`, `file!`, `module_path!`, `env!`, `option_env!`, `include_str!`, `include_bytes!`, `concat_idents!`,
+`format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics). `matches!` and `cfg_if!` are ordinary
+`macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
+`${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
+`derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
+ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed, parsed like any output.
+
+## Driver (`driver/`)
+
+`Expander::start` strips cfg and scans the crate roots, then the files that `mod x;` declarations link (a
+`ModResolver` maps `mod x;` to a loaded file), one level of the module tree per parallel pass (`merge.rs`):
+chunks of nodes evaluate `#[cfg]` (stripped subtrees are collected), then classify (macro definitions, invocations,
+derives, `mod` declarations); the events are applied in node order, and macro definitions compile in parallel into
+programs of their own that `Program::append` relocates. `round` resolves each queued call (textual `macro_rules!`
+scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene; `resolve_path` is the one function
+`concorde-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges
+(`append_parsed`, parallel) and scans. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
+rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there).
+
+On the CPU (`jobs.rs`, `outs.rs`) the `macro_rules!` invocations of a round run on `Expander::pool` (an
+`concorde_cpu::Pool`; default the shared one, tests and benches pass their own): hygiene contexts are allocated in job
+order, every job matches and transcribes to a plan in parallel (dynamic claiming, big arguments first), a scan of the
+plan sizes places the outputs, and one parallel write fills the reserved end of the token buffer. Job order, not
+thread timing, fixes the layout. Invocations that need the host (`${concat(..)}`) or fail go through the serial
+path. The calls an output ends with are expanded in further waves of the same round (`chain.rs`: `tt`-munchers
+such as `array_impl_default!` and `tuple_impls!` took 30 rounds); the nested call is found again in the parsed tree
+and gets its expansion attached as a later round would have (`ExpandOptions::chain_calls`).
+
+Derives (`derive/batch.rs`) of a round: the text of every derived impl is generated on the pool (it only reads the
+tree), all texts are lexed in one call and get their context; method bodies are left out (`{ __concorde_body }`).
+
+**Deferred bodies** (`driver/defer.rs`, `ExpandOptions::defer_bodies`, on by default). A function body written
+literally in an item-level stretch of a template (after `fn`, in the template itself or in `impl`/`trait`/`mod`/
+`extern` blocks and repetitions inside it, not in macro arguments or generic arguments, and without `${..}`
+expressions) compiles to a `T_BODY` region. An item-position expansion with deferral on writes `{` `}` (the two
+brace tokens of the template, with their contexts) instead, and records a `Deferred`: the expansion (macro, arm,
+argument tokens, hygiene contexts), the region of the transcriber and the repetition indices it was reached with.
+The parser sees an opaque `FN_BODY` leaf over two tokens. `materialize_bodies(leaves)` (and `expand_bodies`) matches
+the arm again and runs the transcriber over the region; the tokens are exactly those eager expansion writes.
+`expansion_tokens(exp)` gives an expansion with its placeholders replaced. Derived bodies are generated again from
+the item (`derive_body_tokens`; they compare as text, because the names they introduce are interned when first
+needed). `tests/defer.rs` checks all of std against eager expansion, and that every placeholder is an opaque leaf.
+`ExpandOptions::strip_inert_attrs` (off, not exact) also leaves `#[doc]`, `#[stable]`, `#[unstable]`,
+`#[rustc_const_stable]` and `#[rustc_const_unstable]` out of item-level template text.
+
+`expand_bodies(leaves)` parses bodies (a block unit over the body's tokens, no wrapper) and expands the macro nodes
+in them in rounds, parsing each output with the entry point of its position (`driver/body.rs`: expression, statement
+list, pattern, type; see `concorde-syntax/AST.md`, "Fragment units"); `format_args` becomes `E_FORMAT_ARGS`. An
+interpolated `expr` is wrapped in invisible parentheses; the nodes they make carry `F_PAREN_INVISIBLE`.
+
+## Tests and numbers
+
+`cargo test --release -p concorde-expand` (needs `target/release/concorde-oracle` for the oracle tests, created on first run
+under `target/oracle/`). `oracle_expansions.rs` compares every item-position `macro_rules!` expansion with the exact
+traced output of concorde-oracle; `oracle_derives.rs` compares derived impl headers; `gpu_vs_cpu.rs` and
+`core_rounds.rs` compare the two interpreters; `compile_time.rs` asserts the Metal libraries build in < 1 s cold.
+`cargo run --release -p concorde-expand --example bench_expand -- --cpu-only --cpu-runs 21 --quiet --variants default,eager,nochain,strip`
+runs the CPU variants alternately (so machine load hits them alike) and prints medians; `CONCORDE_POOL=threads[,spin_us]`
+sets the expander's pool and `CONCORDE_THREADS` the parser's. Run the tests with `-- --test-threads 1` while another
+process lexes with the CPU lexer's pool (two corpus loads at once can hang there).

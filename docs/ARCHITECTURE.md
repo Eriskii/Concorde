@@ -1,4 +1,4 @@
-# ErisRustCompiler v2 architecture
+# Concorde v2 architecture
 
 Status: rebuild started 2026-12-08. The v1 code in `src/` (Gemini's) is frozen and will be deleted once v2
 passes the 39 programs in `examples/`. Nothing new goes into `src/`.
@@ -6,7 +6,7 @@ passes the 39 programs in `examples/`. Nothing new goes into `src/`.
 ## The metric
 
 **Rust in, program out, as fast as possible.** The one number that matters is wall-clock time for a fresh
-`eris build main.rs` process, from start to a runnable signed executable on disk, with `core`/`alloc`/`std`
+`concorde build main.rs` process, from start to a runnable signed executable on disk, with `core`/`alloc`/`std`
 compiled from source on every run (a prebuilt std image may be added later as an option, but is never used for
 benchmarks). Nothing in between has to resemble rustc or a textbook pipeline: fuse stages, skip representations,
 get weird. Correctness is judged end to end against `rustc 1.99.1`.
@@ -44,7 +44,7 @@ above codegen.
   constructor thread, alongside helper threads that pre-touch what Metal needs. Wake the GPU with a tiny blit.
   GPU clocks then need ~10 ms of compute load to ramp (the first ~8 ms run at ~1/5 speed), so run a small FMA
   "pump" while the CPU does early stages, and hand over real work only when it's ready. All of this is
-  `eris_gpu::boot`: the driver binary invokes `boot_at_start!()`. Boot-window CPU workers must run at utility
+  `concorde_gpu::boot`: the driver binary invokes `boot_at_start!()`. Boot-window CPU workers must run at utility
   QoS; at default QoS they delay device creation from ~5.5 to ~20 ms.
 - **Copy-and-patch codegen.** Machine-code stencils per IR operation are produced once at build time (clang and
   our own assembler are fine at build time). At compile time the GPU does measure → scan → copy → patch. There is
@@ -90,22 +90,22 @@ above codegen.
 
 ```
 crates/
-  eris-gpu       Metal context, buffers, batches; primitives: scan, compaction, radix sort, segmented ops;
+  concorde-gpu       Metal context, buffers, batches; primitives: scan, compaction, radix sort, segmented ops;
                  boot (`boot_at_start!` constructor, fast device, helpers, wake, clock pump)
-  eris-cpu       CPU-side shared pieces: page-aligned PageBuf with prefault, utility-QoS thread pool
-  eris-lex       source files -> token stream + symbol table (GPU)
-  eris-syntax    token trees, AST arena, parser (GPU)
-  eris-testkit   corpora (rust-src, tests/ui, crates), rustc differential runner, reports
+  concorde-cpu       CPU-side shared pieces: page-aligned PageBuf with prefault, utility-QoS thread pool
+  concorde-lex       source files -> token stream + symbol table (GPU)
+  concorde-syntax    token trees, AST arena, parser (GPU)
+  concorde-testkit   corpora (rust-src, tests/ui, crates), rustc differential runner, reports
   -- later --
-  eris-expand    cfg, macro_rules, builtin macros, derives, proc macros (via our own JIT)
-  eris-resolve   module tree, imports, path resolution
-  eris-ty        type collection, inference, trait solving, const eval
-  eris-mir       typed MIR (CFG, places, drops, unwind) and MIR building
-  eris-borrowck  NLL / Polonius over MIR
-  eris-mono      monomorphization collection
-  eris-codegen   ARM64 by copy-and-patch stencils (reuses v1's instruction encoders to build stencils)
-  eris-link      Mach-O writer, codesign, libSystem dynamic linking (reuses v1's Mach-O + codesign)
-  eris-driver    CLI
+  concorde-expand    cfg, macro_rules, builtin macros, derives, proc macros (via our own JIT)
+  concorde-resolve   module tree, imports, path resolution
+  concorde-ty        type collection, inference, trait solving, const eval
+  concorde-mir       typed MIR (CFG, places, drops, unwind) and MIR building
+  concorde-borrowck  NLL / Polonius over MIR
+  concorde-mono      monomorphization collection
+  concorde-codegen   ARM64 by copy-and-patch stencils (reuses v1's instruction encoders to build stencils)
+  concorde-link      Mach-O writer, codesign, libSystem dynamic linking (reuses v1's Mach-O + codesign)
+  concorde-driver    CLI
 ```
 
 Each crate's shaders live in `crates/<name>/shaders/`, registered into the shared `MetalContext` by a `register`
@@ -117,7 +117,7 @@ The driver loads all files of a crate into one byte buffer `src: [u8]`. `file_st
 entries; file `f` is `src[file_start[f]..file_start[f+1]]`. Tokens never cross a file boundary. All spans are byte
 offsets into `src`.
 
-## Token contract (eris-lex output)
+## Token contract (concorde-lex output)
 
 One entry per token, struct-of-arrays, in source order:
 
@@ -138,14 +138,14 @@ etc. and can split them again (`Vec<Vec<u8>>`). This also matches what `macro_ru
 `rustc_lexer` exactly, including its quirks (`x.0.1` lexes `0.1` as a float; the parser splits it, like rustc).
 
 Tokens made by macro expansion are appended to the same buffers, with a parallel per-token syntax-context id
-(`eris-expand/FORMAT.md`).
+(`concorde-expand/FORMAT.md`).
 
 Symbols: `sym_lo`, `sym_hi` (u32) per symbol give one occurrence of its text. Keywords and other well-known names
-have fixed, pre-seeded ids listed in `eris-lex/src/sym.rs`. `r#fn` has the symbol of `fn` plus the `RAW` flag.
+have fixed, pre-seeded ids listed in `concorde-lex/src/sym.rs`. `r#fn` has the symbol of `fn` plus the `RAW` flag.
 Ids beyond the pre-seeded ones are assigned by rank of first occurrence (deterministic). Pre-seeded symbols that
 never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 
-## Syntax (eris-syntax)
+## Syntax (concorde-syntax)
 
 1. **Token trees:** delimiter depth by scan, matching open/close pairs in parallel. Output `tree_match: [u32]`.
    Unbalanced delimiters are errors.
@@ -153,7 +153,7 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
    (subtree size, so children are contiguous and skippable), `tok_lo`/`tok_hi`, and a `u32` payload whose meaning
    depends on kind. A node's arena index is `scan(per-token node counts)[tok_lo] + j`, so units can be cut
    anywhere and bodies parsed later merge into the same arena. The node-kind list and payload meanings are in
-   `crates/eris-syntax/AST.md`; it covers all stable Rust 1.99 syntax plus the nightly syntax in `rust-src/library`.
+   `crates/concorde-syntax/AST.md`; it covers all stable Rust 1.99 syntax plus the nightly syntax in `rust-src/library`.
 3. **Parsing on the GPU:** the grammar is bytecode (assembled by a Rust DSL) run by a pushdown interpreter, one
    thread per unit, explicit stack in device memory (grows, then reports). Units are files, large `{}` item lists
    and item-aligned ~32-token chunks, processed in levels inside one command buffer. Bodies (fn bodies, const
@@ -186,7 +186,7 @@ Not on the current path, but stages should not rule these out.
   implications now: type checking and lowering should accept "more bodies against existing state", and codegen
   should be able to emit into memory.
 - **Other things it enables:**
-  - shebang Rust scripts (`#!/usr/bin/env eris`) that start faster than Python
+  - shebang Rust scripts (`#!/usr/bin/env concorde`) that start faster than Python
   - hot-swapping function bodies in a running program
   - full compiler diagnostics on every keystroke
   - runtime specialization: generate Rust for data (a regex, a query) and compile it on the spot
@@ -196,8 +196,8 @@ Not on the current path, but stages should not rule these out.
 ## CPU exceptions
 
 1. **The boot window** (approved 2026-12-08). Until the device exists and its clocks have ramped, the GPU is
-   slow or unavailable, so all CPU cores run the early stages: read, lex (`eris_lex::cpu`, 2.8 ms for
-   core+alloc+std), header-parse (`eris_syntax::cpu`, 2-4 ms), module loading and cfg (`eris-load`), and
+   slow or unavailable, so all CPU cores run the early stages: read, lex (`concorde_lex::cpu`, 2.8 ms for
+   core+alloc+std), header-parse (`concorde_syntax::cpu`, 2-4 ms), module loading and cfg (`concorde-load`), and
    whatever else wins there. They write into page-aligned memory that is wrapped as Metal buffers without a copy.
    CPU versions are Rust (never C++) and byte-identical to the GPU versions, enforced by tests. Whatever finishes
    fastest wins.
@@ -212,7 +212,7 @@ stacking runaway kernels until the machine rebooted. Rules:
 0. **Never run an unproven kernel on the GPU.** A new GPU stage is written in Rust for the CPU first, and that
    version must terminate on every test input with measured iteration counts. Only then is the kernel written,
    with loop budgets derived from those measured maxima. Its first GPU runs use tiny inputs and
-   `ERIS_GPU_MAX_MS=100`. The CPU version stays as the twin it is tested against.
+   `CONCORDE_GPU_MAX_MS=100`. The CPU version stays as the twin it is tested against.
 1. **After any watchdog abort, stop.** The guard writes a tripwire file, and every later GPU context refuses to
    start until the lead has reviewed the kernel and deleted it. Agents never delete it and never retry.
 
@@ -220,10 +220,10 @@ stacking runaway kernels until the machine rebooted. Rules:
    status word. No `while` that relies on convergence alone. Fixpoint drivers cap rounds and report
    non-convergence.
 3. **Keep command buffers short.** Each one should do well under 100 ms of GPU work; split big work into several.
-4. **`eris_gpu::guard` is always on:**
+4. **`concorde_gpu::guard` is always on:**
    - One process at a time holds the GPU (cross-process lock; others wait).
-   - A command buffer over `ERIS_GPU_MAX_MS` (default 1000) of GPU time is an error.
-   - A wait longer than `ERIS_GPU_ABORT_MS` (default 5000) aborts the process.
+   - A command buffer over `CONCORDE_GPU_MAX_MS` (default 1000) of GPU time is an error.
+   - A wait longer than `CONCORDE_GPU_ABORT_MS` (default 5000) aborts the process.
    - Never raise these limits to make a test pass. Fix the kernel.
 5. **No concurrency stunts.** Never run dozens of GPU processes at once, and keep stress tests CPU-only or small.
 6. **Never attach debuggers or samplers** (`lldb`, `sample`, `dtrace`, Instruments). They pop a Developer Tools

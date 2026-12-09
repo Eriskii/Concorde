@@ -1,0 +1,17 @@
+[package]
+name = "concorde-front"
+version = "0.1.0"
+description = "The front half in one driver: load, item-position expansion, name resolution, header collection, solver world"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+concorde-gpu.workspace = true
+concorde-cpu = { path = "../concorde-cpu" }
+concorde-lex = { path = "../concorde-lex" }
+concorde-syntax = { path = "../concorde-syntax" }
+concorde-load = { path = "../concorde-load" }
+concorde-expand = { path = "../concorde-expand" }
+concorde-resolve = { path = "../concorde-resolve" }
+concorde-ty = { path = "../concorde-ty" }

@@ -1,0 +1,10 @@
+[package]
+name = "concorde-cpu"
+version = "0.1.0"
+description = "CPU-side utilities shared by Concorde stages: page-aligned buffers and a persistent thread pool"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"

@@ -1,0 +1,398 @@
+//! Seam 2: the expander's arena (original files plus appended expansion segments) to the arena the later stages read.
+//!
+//! The resolver finds an item's container by arena contiguity (a stack of open subtrees), not by `parent` links, so an
+//! expansion appended at the end of the arena would have no parent. This pass writes a new arena in which
+//!   * each crate is one contiguous range (files of a crate in load order; `FILE` roots stay separate roots, linked to
+//!     their `mod name;` by `ModFile`, as in the layout the resolver was proven on),
+//!   * the items an expansion made are children of the node the call was a child of, after the written ones, in the
+//!     order rustc's expansion queue makes them (see `ranks`; this is what numbers `{impl#N}` the way rustc does),
+//!     and the expanded `MACRO_CALL` node is dropped,
+//!   * everything cfg removed is gone (`dead` subtrees are not copied).
+//!
+//! It is what a parse of the fully expanded text would give. Token indices are untouched.
+
+use crate::adapt::CrateMap;
+use crate::upload::{self, Dst};
+use concorde_expand::arena::{NONE, k};
+use concorde_expand::driver::Expander;
+use concorde_gpu::{GpuBuffer, MetalContext};
+use concorde_load::Loaded;
+use concorde_load::output::FileKind;
+use concorde_resolve::ModFile;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+/// The six arena columns, allocated at an upper bound (the expander's arena) and filled by `splice`.
+pub struct Cols {
+    pub head: GpuBuffer<u32>,
+    pub parent: GpuBuffer<u32>,
+    pub size: GpuBuffer<u32>,
+    pub tok_lo: GpuBuffer<u32>,
+    pub tok_hi: GpuBuffer<u32>,
+    pub payload: GpuBuffer<u32>,
+}
+
+impl Cols {
+    pub fn alloc(ctx: &MetalContext, cap: usize) -> Result<Cols, String> {
+        let a = || ctx.alloc_buffer::<u32>(cap);
+        Ok(Cols { head: a()?, parent: a()?, size: a()?, tok_lo: a()?, tok_hi: a()?, payload: a()? })
+    }
+
+    pub fn cap(&self) -> usize {
+        self.head.len()
+    }
+
+    /// Touches the first `n` elements of every column, so the page faults happen on the calling thread now.
+    pub fn prefault(&mut self, n: usize) {
+        for c in
+            [&mut self.head, &mut self.parent, &mut self.size, &mut self.tok_lo, &mut self.tok_hi, &mut self.payload]
+        {
+            let s = c.as_mut_slice();
+            let n = n.min(s.len());
+            // One write per 16 KiB page (4096 words).
+            for i in (0..n).step_by(4096) {
+                unsafe { std::ptr::write_volatile(&mut s[i], 0) };
+            }
+        }
+    }
+}
+
+struct SendCols(Cols);
+// SAFETY: Metal buffers are thread-safe objects; the memory is only touched by one thread at a time here.
+unsafe impl Send for SendCols {}
+
+/// `Cols::prefault` running on a thread of its own.
+pub struct Prefault(std::thread::JoinHandle<SendCols>);
+
+impl Cols {
+    /// Prefaults the first `n` elements of every column on a helper thread (during the expansion).
+    pub fn prefault_async(self, n: usize) -> Prefault {
+        let c = SendCols(self);
+        Prefault(std::thread::spawn(move || {
+            let mut c = c;
+            c.0.prefault(n);
+            c
+        }))
+    }
+}
+
+impl Prefault {
+    pub fn join(self) -> Cols {
+        self.0.join().expect("prefault thread panicked").0
+    }
+}
+
+/// What is known about the merged arena besides its columns (`Cols`, which the later stages take over).
+pub struct Merged {
+    /// Nodes.
+    pub n: usize,
+    /// Old node (expander arena) of each new node; `new_of` is its inverse.
+    pub old: Vec<u32>,
+    /// Per compact crate id: `[lo, hi)` of its nodes and its root `FILE`.
+    pub range: Vec<(u32, u32)>,
+    pub root: Vec<u32>,
+    /// Every emitted file root, in order, with its load file index.
+    pub files: Vec<(u32, u32)>,
+    pub mod_files: Vec<ModFile>,
+    pub n_dead_dropped: usize,
+}
+
+impl Merged {
+    /// Old node to new node, `NONE` if dropped (`n_old` nodes in the expander's arena).
+    pub fn new_of(&self, n_old: usize) -> Vec<u32> {
+        let mut v = vec![NONE; n_old];
+        for (new, &old) in self.old.iter().enumerate() {
+            v[old as usize] = new as u32;
+        }
+        v
+    }
+}
+
+/// `[head, parent, size, tok_lo, tok_hi, payload, old node]` of a node; `parent` and the node numbers are local to
+/// the file's subtree until it is placed.
+type Row = [u32; 7];
+
+thread_local! {
+    /// Worker-local rows of the subtree being emitted (reused from file to file).
+    static SCRATCH: std::cell::RefCell<Vec<Row>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One file's subtree, emitted on its own (files are independent: an expansion output lands under the node its call
+/// was a child of, in the same file).
+struct Cx<'a> {
+    ex: &'a Expander,
+    /// Expansion index of each old node that was expanded (a flat table: a hash lookup per node costs 20 ms).
+    exp_at: &'a [u32],
+    /// Position of each expansion in rustc's queue.
+    rank: &'a [u32],
+    /// Bit per old node: a `mod name;` declaration some loaded file stands for (its new number is wanted).
+    want: &'a [u64],
+    rows: Vec<Row>,
+    /// `(old, local)` of the wanted nodes emitted.
+    decls: Vec<(u32, u32)>,
+    dead: usize,
+}
+
+/// The order rustc creates the defs of expansion outputs in: its queue is FIFO, an expansion's output is integrated
+/// (and its defs numbered) when it is expanded, and the calls found in an output go to the back. So: all calls of
+/// the source in document order, then the calls those outputs made (in the order of the outputs), and so on.
+fn ranks(ex: &Expander) -> Vec<u32> {
+    let n = ex.expansions.len();
+    let mut root_exp = std::collections::HashMap::new();
+    for (i, e) in ex.expansions.iter().enumerate() {
+        if e.root != NONE {
+            root_exp.insert(e.root, i as u32);
+        }
+    }
+    // Parent expansion (the one whose output holds the call) and depth.
+    let parent: Vec<u32> = ex
+        .expansions
+        .iter()
+        .map(|e| {
+            let mut x = e.node;
+            while x != NONE {
+                let p = ex.arena.parent[x as usize];
+                if p != NONE
+                    && let Some(&pe) = root_exp.get(&x)
+                {
+                    return pe;
+                }
+                x = p;
+            }
+            NONE
+        })
+        .collect();
+    let mut depth = vec![0u32; n];
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    // Parents were made before their children (a child is found in the output), so one pass in index order works.
+    for i in 0..n {
+        depth[i] = if parent[i] == NONE { 0 } else { depth[parent[i] as usize] + 1 };
+    }
+    let mut rank = vec![0u32; n];
+    order.sort_by_key(|&i| depth[i as usize]);
+    let (mut start, mut next) = (0, 0u32);
+    while start < n {
+        let d = depth[order[start] as usize];
+        let end = start + order[start..].iter().take_while(|&&i| depth[i as usize] == d).count();
+        let level = &mut order[start..end];
+        level.sort_by_key(|&i| {
+            (
+                if parent[i as usize] == NONE { 0 } else { rank[parent[i as usize] as usize] },
+                ex.expansions[i as usize].node,
+            )
+        });
+        for &i in level.iter() {
+            rank[i as usize] = next;
+            next += 1;
+        }
+        start = end;
+    }
+    rank
+}
+
+/// `(rank, expansion)`: rustc's expansion queue order (see `ranks`).
+type Queue = BinaryHeap<Reverse<(u32, u32)>>;
+
+impl Cx<'_> {
+    /// Emits the children of `old_parent` under `new_parent`: the written ones in place, then what expansions made, in
+    /// the order the expansions were made (rustc numbers `{impl#N}` and the other disambiguated defs in that order:
+    /// hand-written items first, then each expansion's items in the order of its queue).
+    fn children(&mut self, written: impl Iterator<Item = usize>, new_parent: u32) {
+        let mut queue = Queue::new();
+        for c in written {
+            self.item(c as u32, new_parent, &mut queue);
+        }
+        while let Some(Reverse((_, e))) = queue.pop() {
+            let root = self.ex.expansions[e as usize].root;
+            if root != NONE {
+                for c in self.ex.arena.children(root as usize) {
+                    self.item(c as u32, new_parent, &mut queue);
+                }
+            }
+        }
+    }
+
+    /// Emits the live subtree of `old` under `parent`; an expanded call is queued instead (its output follows).
+    fn item(&mut self, old: u32, parent: u32, queue: &mut Queue) {
+        let ex = self.ex;
+        if ex.dead[old as usize] != 0 {
+            self.dead += 1;
+            return;
+        }
+        let kd = ex.arena.kind(old as usize);
+        let exp = self.exp_at[old as usize];
+        if kd == k::MACRO_CALL && exp != NONE {
+            queue.push(Reverse((self.rank[exp as usize], exp)));
+            return;
+        }
+        let new = self.rows.len() as u32;
+        let a = &ex.arena;
+        let i = old as usize;
+        self.rows.push([a.head[i], parent, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], old]);
+        if self.want[i >> 6] >> (i & 63) & 1 != 0 {
+            self.decls.push((old, new));
+        }
+        self.children(a.children(i), new);
+        self.rows[new as usize][2] = self.rows.len() as u32 - new;
+        // Derives: the impls follow the item, as siblings.
+        if exp != NONE && ex.expansions[exp as usize].macro_id == NONE {
+            queue.push(Reverse((self.rank[exp as usize], exp)));
+        }
+    }
+}
+
+/// Emits one file's subtree on the calling worker, into its reused scratch rows.
+fn emit<'a>(c: &(&'a Expander, &'a [u32], &'a [u32], &'a [u64]), ld: &Loaded, fi: u32) -> Cx<'a> {
+    let (ex, exp_at, rank, want) = *c;
+    let mut rows = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    rows.clear();
+    let mut cx = Cx { ex, exp_at, rank, want, rows, decls: vec![], dead: 0 };
+    let root = ld.file_node[fi as usize];
+    let i = root as usize;
+    let a = &ex.arena;
+    cx.rows.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root]);
+    cx.children(a.children(i), 0);
+    cx.rows[0][2] = cx.rows.len() as u32;
+    cx
+}
+
+/// Builds the merged arena of everything `ex` expanded, into `cols` (`cap >= ex.arena.len()`). `ld` gives the
+/// files (their order and crates). Two parallel passes over the files: the first counts the nodes of each file's
+/// subtree, the second emits them again straight into their final place (so no big intermediate arrays are made and
+/// faulted in).
+pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Merged, Cols) {
+    let n_old = ex.arena.len();
+    assert!(cols.cap() >= n_old, "splice: columns smaller than the expander's arena");
+    let mut exp_at = vec![NONE; n_old];
+    for (&node, &e) in &ex.exp_of {
+        exp_at[node as usize] = e;
+    }
+    let rank = ranks(ex);
+    // Files by crate, in load order.
+    let mut by_crate: Vec<Vec<u32>> = vec![vec![]; map.to_load.len()];
+    for (fi, f) in ld.files.iter().enumerate() {
+        let c = map.to_ex[f.crate_id as usize];
+        let root = ld.file_node[fi];
+        if c == NONE || root == NONE || !matches!(f.kind, FileKind::Root | FileKind::Module) {
+            continue;
+        }
+        // A module file the expander never linked (its `mod` is dead or was never reached) is not part of the crate.
+        if f.kind == FileKind::Module && ex.arena.parent[root as usize] == NONE {
+            continue;
+        }
+        if ex.dead[root as usize] != 0 {
+            continue;
+        }
+        by_crate[c as usize].push(fi as u32);
+    }
+    let order: Vec<(usize, u32)> =
+        by_crate.iter().enumerate().flat_map(|(c, fs)| fs.iter().map(move |&f| (c, f))).collect();
+    // The `mod name;` nodes that module files hang under.
+    let mut want = vec![0u64; n_old.div_ceil(64)];
+    for &(_, fi) in &order {
+        if !f_is_root(ld, fi) {
+            let d = ex.arena.parent[ld.file_node[fi as usize] as usize] as usize;
+            want[d >> 6] |= 1 << (d & 63);
+        }
+    }
+    let shared = (ex, &exp_at[..], &rank[..], &want[..]);
+    // Biggest files first (by the loaded size; expansions only add to it).
+    let mut by_size: Vec<usize> = (0..order.len()).collect();
+    by_size.sort_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
+    // Pass 1: counts.
+    let counts: Vec<AtomicU32> = order.iter().map(|_| AtomicU32::new(0)).collect();
+    let deads: Vec<AtomicUsize> = order.iter().map(|_| AtomicUsize::new(0)).collect();
+    let tasks: Vec<upload::Task> = by_size
+        .iter()
+        .map(|&j| {
+            let fi = order[j].1;
+            let (count, dead) = (&counts[j], &deads[j]);
+            Box::new(move || {
+                let cx = emit(&shared, ld, fi);
+                count.store(cx.rows.len() as u32, Ordering::Relaxed);
+                dead.store(cx.dead, Ordering::Relaxed);
+                SCRATCH.with(|s| *s.borrow_mut() = cx.rows);
+            }) as upload::Task
+        })
+        .collect();
+    upload::par(tasks);
+    let mut base = Vec::with_capacity(order.len());
+    let mut total = 0u32;
+    for c in &counts {
+        base.push(total);
+        total += c.load(Ordering::Relaxed);
+    }
+    // Pass 2: emit and place.
+    let mut old = Vec::<u32>::with_capacity(total as usize);
+    let decls: Vec<Mutex<Vec<(u32, u32)>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
+    {
+        let dst: [Dst<u32>; 7] = [
+            Dst(cols.head.as_mut_slice().as_mut_ptr()),
+            Dst(cols.parent.as_mut_slice().as_mut_ptr()),
+            Dst(cols.size.as_mut_slice().as_mut_ptr()),
+            Dst(cols.tok_lo.as_mut_slice().as_mut_ptr()),
+            Dst(cols.tok_hi.as_mut_slice().as_mut_ptr()),
+            Dst(cols.payload.as_mut_slice().as_mut_ptr()),
+            Dst(old.as_mut_ptr()),
+        ];
+        let tasks: Vec<upload::Task> = by_size
+            .iter()
+            .map(|&j| {
+                let (fi, b, slot, want_n) = (order[j].1, base[j], &decls[j], &counts[j]);
+                Box::new(move || {
+                    let dst = dst;
+                    let cx = emit(&shared, ld, fi);
+                    assert_eq!(cx.rows.len() as u32, want_n.load(Ordering::Relaxed), "splice: passes disagree");
+                    for (j, r) in cx.rows.iter().enumerate() {
+                        let at = b as usize + j;
+                        // SAFETY: files cover disjoint ranges `[b, b + rows)` of the columns (sized by pass 1).
+                        unsafe {
+                            *dst[0].0.add(at) = r[0];
+                            *dst[1].0.add(at) = if r[1] == NONE { NONE } else { r[1] + b };
+                            for c in 2..7 {
+                                *dst[c].0.add(at) = r[c];
+                            }
+                        }
+                    }
+                    *slot.lock().unwrap() = cx.decls.iter().map(|&(o, l)| (o, l + b)).collect();
+                    SCRATCH.with(|s| *s.borrow_mut() = cx.rows);
+                }) as upload::Task
+            })
+            .collect();
+        upload::par(tasks);
+        // SAFETY: every element below `total` was written (`par` returned).
+        unsafe { old.set_len(total as usize) };
+    }
+    let n = total as usize;
+    for c in [&mut cols.head, &mut cols.parent, &mut cols.size, &mut cols.tok_lo, &mut cols.tok_hi, &mut cols.payload] {
+        c.truncate(n);
+    }
+    let decl_new: HashMap<u32, u32> = decls.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
+    let mut m = Merged { n, old, range: vec![], root: vec![], files: vec![], mod_files: vec![], n_dead_dropped: 0 };
+    // Crate ranges, roots, files, `mod name;` links.
+    let (mut pi, mut end) = (0, 0u32);
+    for c in 0..map.to_load.len() {
+        let lo = end;
+        while pi < order.len() && order[pi].0 == c {
+            let (fi, b) = (order[pi].1, base[pi]);
+            end = if pi + 1 < order.len() { base[pi + 1] } else { total };
+            m.n_dead_dropped += deads[pi].load(Ordering::Relaxed);
+            m.files.push((b, fi));
+            if f_is_root(ld, fi) {
+                m.root.push(b);
+            } else if let Some(&decl) = decl_new.get(&ex.arena.parent[ld.file_node[fi as usize] as usize]) {
+                m.mod_files.push(ModFile { decl_node: decl, file_node: b });
+            }
+            pi += 1;
+        }
+        m.range.push((lo, end));
+    }
+    (m, cols)
+}
+
+fn f_is_root(ld: &Loaded, fi: u32) -> bool {
+    ld.files[fi as usize].kind == FileKind::Root
+}

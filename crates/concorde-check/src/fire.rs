@@ -1,0 +1,116 @@
+//! Firing pending items: dispatch, the shared solver wrappers.
+
+use crate::ast::NONE;
+use crate::cx::{Chk, pk};
+use concorde_ty::consts::{UNSET, tk};
+use concorde_ty::solve_cpu::Status;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fire {
+    Done,
+    Wait,
+}
+
+impl Chk<'_> {
+    /// Tries pending item `i` against the current (snapshot) state.
+    pub fn fire(&mut self, i: usize) -> Fire {
+        let p = self.pend[i];
+        let bi = p.body as usize;
+        match p.kind {
+            pk::COERCE => self.fire_coerce(i),
+            pk::BLOCK => self.fire_block(i),
+            pk::PROJ => self.fire_proj(i),
+            pk::OBLIG => self.fire_oblig(i),
+            pk::CAST => self.fire_cast(i),
+            pk::TRY => self.fire_try(i),
+            pk::PAT => self.fire_pat(i),
+            pk::CALL => self.fire_call(i),
+            pk::PATHREL => self.fire_pathrel(i),
+            pk::METHOD => self.fire_method(i),
+            pk::FIELD | pk::TUPLE_FIELD => self.fire_field(i),
+            pk::INDEX => self.fire_index(i),
+            pk::DEREF => self.fire_deref(i),
+            pk::UNOP => self.fire_unop(i),
+            pk::BINOP | pk::ASSIGN_OP => self.fire_binop(i),
+            _ => {
+                self.unsupported(bi, "pending kind");
+                Fire::Done
+            }
+        }
+    }
+
+    /// The head of `t` if it is known (not an unbound variable); int/float variables count as unknown unless `numeric`.
+    pub fn head(&mut self, t: u32) -> Option<u32> {
+        let s = self.shallow(t);
+        (!self.is_infer(s)).then_some(s)
+    }
+
+    /// Hash of the resolved types: an attempt whose inputs did not change since the last failure is skipped.
+    pub fn fingerprint(&mut self, tys: &[u32]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for &t in tys {
+            let r = if t == UNSET || t == NONE { t } else { self.resolve(t) };
+            h = (h ^ r as u64).wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// Normalizes `<args[0] as Trait<..>>::item` with resolved args: the term (in the caller's variables) or `None`.
+    pub fn solve_proj(&mut self, bi: usize, item: u32, args: &[u32]) -> Result<u32, Status> {
+        let r: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
+        let env = self.bi[bi].env;
+        self.stats.solver_calls += 1;
+        let sol = self.s.project(item, &r, env);
+        match sol.ans.status {
+            Status::Ok | Status::Rigid => {
+                let t = self.s.term(&sol);
+                if t == UNSET || t == 0 { Err(Status::Err) } else { Ok(t) }
+            }
+            st => Err(st),
+        }
+    }
+
+    /// `args[0]: trait_def<args[1..]>`: the status and the variables the selection binds (already applied as equalities).
+    pub fn solve_trait(&mut self, bi: usize, trait_def: u32, args: &[u32], apply: bool) -> Status {
+        let r: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
+        let env = self.bi[bi].env;
+        self.stats.solver_calls += 1;
+        let sol = if self.use_eval { self.s.eval(trait_def, &r, env) } else { self.s.select(trait_def, &r, env) };
+        if sol.ans.status == Status::Ok && apply {
+            for (v, t) in self.s.bindings(&sol) {
+                let vt = self.inf.vty(&mut self.s.tcx, v);
+                self.unify(vt, t);
+            }
+        }
+        sol.ans.status
+    }
+
+    pub fn fire_block(&mut self, i: usize) -> Fire {
+        // A block without tail: `()`, or `!` when one of its statements diverges.
+        let p = self.pend[i];
+        let bi = p.body as usize;
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let n = p.node - base;
+        let mut unknown = false;
+        let mut diverges = false;
+        for s in b.kids(n) {
+            if matches!(b.kind[s as usize], crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR) {
+                let e = b.kids(s)[0];
+                let et = self.ty[(base + e) as usize];
+                let sh = self.shallow(et);
+                if self.kind(sh) == tk::NEVER {
+                    diverges = true;
+                } else if self.is_infer(sh) {
+                    unknown = true;
+                }
+            }
+        }
+        if unknown && !diverges && self.phase == 0 {
+            return Fire::Wait;
+        }
+        let t = self.ty[p.node as usize];
+        self.unify(t, if diverges { concorde_ty::consts::ty::NEVER } else { concorde_ty::consts::ty::UNIT });
+        Fire::Done
+    }
+}

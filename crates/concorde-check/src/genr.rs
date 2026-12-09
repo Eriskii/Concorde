@@ -1,0 +1,320 @@
+//! Constraint generation: per node, from the AST and the variables of its children only (so every node can be
+//! processed independently). Output: equalities on `inf.eqs`, pending items, per-node facts.
+
+use crate::ast::{NONE, k, lit};
+use crate::cx::{Chk, Pending, is_pat_kind, pk};
+use concorde_ty::consts::{tk, ty};
+
+impl Chk<'_> {
+    pub fn g(&self, bi: usize, n: u32) -> u32 {
+        self.bi[bi].base + n
+    }
+
+    pub fn int_value(&self, bi: usize, n: u32) -> Option<u64> {
+        let v = self.bodies[bi].litval[n as usize];
+        (v != u64::MAX).then_some(v)
+    }
+
+    pub fn gen_all(&mut self) {
+        // Pass 0: classes of literal variables, enclosing targets, break flags.
+        for bi in 0..self.bodies.len() {
+            let b = self.bodies[bi];
+            let base = self.bi[bi].base;
+            for n in 0..b.len() as u32 {
+                let g = base + n;
+                let kd = b.kind[n as usize];
+                if kd == k::E_LIT || kd == k::PAT_LIT {
+                    let c = match b.lit[n as usize] {
+                        lit::INT if b.suffix[n as usize] == NONE => crate::infer::CLASS_INT,
+                        lit::FLOAT if b.suffix[n as usize] == NONE => crate::infer::CLASS_FLOAT,
+                        _ => 0,
+                    };
+                    self.inf.class[g as usize] = c;
+                }
+                self.ty[g as usize] = self.inf.vty(&mut self.s.tcx, g);
+                if is_pat_kind(kd) || kd == k::SELF_PARAM {
+                    self.pexp[g as usize] = self.fresh();
+                    self.bm[g as usize] = 255;
+                }
+            }
+            for n in 0..b.len() as u32 {
+                let kd = b.kind[n as usize];
+                if matches!(
+                    kd,
+                    k::E_BREAK | k::E_CONTINUE | k::E_CLOSURE | k::E_LOOP | k::E_WHILE | k::E_FOR | k::E_BLOCK
+                ) {
+                    self.find_targets(bi, n);
+                }
+            }
+        }
+        for bi in 0..self.bodies.len() {
+            self.gen_body(bi);
+        }
+    }
+
+    /// For `break`/`continue`: the loop or labeled block they leave.
+    fn find_targets(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let kd = b.kind[n as usize];
+        if !matches!(kd, k::E_BREAK | k::E_CONTINUE) {
+            return;
+        }
+        let label = b.first_of(n, k::LIFETIME).map(|l| b.payload[l as usize]);
+        let mut p = b.parent[n as usize];
+        while p != NONE {
+            let pk_ = b.kind[p as usize];
+            let ok = match pk_ {
+                k::E_LOOP | k::E_WHILE | k::E_FOR => match label {
+                    None => true,
+                    Some(l) => b
+                        .first_of(p, k::LIFETIME)
+                        .is_some_and(|x| b.payload[x as usize] == l && b.fl(p) & k::F_LABEL != 0),
+                },
+                k::E_BLOCK => label.is_some_and(|l| {
+                    b.fl(p) & k::F_BLOCK_LABEL != 0
+                        && b.first_of(p, k::LIFETIME).is_some_and(|x| b.payload[x as usize] == l)
+                }),
+                k::E_CLOSURE => break,
+                _ => false,
+            };
+            if ok {
+                self.target[(base + n) as usize] = base + p;
+                if kd == k::E_BREAK {
+                    self.has_break[(base + p) as usize] = true;
+                }
+                return;
+            }
+            p = b.parent[p as usize];
+        }
+    }
+
+    fn gen_body(&mut self, bi: usize) {
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        // Parameters and the body block.
+        let params = self.bi[bi].params.clone();
+        let mut pi = 0;
+        if let Some(ps) = b.first_of(0, k::PARAMS) {
+            for c in b.children(ps).collect::<Vec<_>>() {
+                let pt = params.get(pi).copied().unwrap_or(ty::ERROR);
+                pi += 1;
+                let g = base + c;
+                self.unify(self.ty[g as usize], pt);
+                if b.kind[c as usize] == k::SELF_PARAM {
+                    self.unify(self.pexp[g as usize], pt);
+                    self.bm[g as usize] = 0;
+                } else if let Some(pat) = b.children(c).next() {
+                    self.unify(self.pexp[(base + pat) as usize], pt);
+                    self.bm[(base + pat) as usize] = 0;
+                }
+            }
+        }
+        let ret = self.bi[bi].ret;
+        if let Some(body) = b.children(0).find(|&c| b.kind[c as usize] == k::E_BLOCK) {
+            // The body's expected type is the return type: its tail is coerced to it, the block has that type.
+            let bt = self.ty[(base + body) as usize];
+            self.unify(bt, ret);
+            self.tail_coerce[(base + body) as usize] = true;
+        }
+        for n in 0..b.len() as u32 {
+            self.gen_node(bi, n);
+        }
+    }
+
+    pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
+        self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
+        self.stats.created[pk::COERCE as usize] += 1;
+    }
+
+    pub fn item(&mut self, kind: u8, bi: usize, node: u32) {
+        self.push(Pending { kind, body: bi as u32, node, a: NONE, b: NONE, c: NONE, seen: 0, alive: true });
+        self.stats.created[kind as usize] += 1;
+    }
+
+    pub fn gen_node(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let g = self.g(bi, n);
+        let t = self.ty[g as usize];
+        let kd = b.kind[n as usize];
+        let kids = b.kids(n);
+        let tk_ = |s: &Self, c: u32| s.ty[(s.bi[bi].base + c) as usize];
+        if is_pat_kind(kd) {
+            return self.gen_pat(bi, n);
+        }
+        match kd {
+            k::E_LIT => self.gen_lit(bi, n),
+            k::E_PAREN => {
+                let c = tk_(self, kids[0]);
+                self.unify(t, c)
+            }
+            k::E_PATH => {
+                let p = b.parent[n as usize];
+                if p == crate::ast::NONE || b.kind[p as usize] != k::E_STRUCT {
+                    self.gen_path(bi, n)
+                }
+            }
+            k::E_BLOCK => self.gen_block(bi, n),
+            k::STMT_LET => self.gen_let(bi, n),
+            k::STMT_EXPR | k::STMT_SEMI => {}
+            k::E_TUPLE => {
+                let es: Vec<u32> = kids.iter().map(|&c| tk_(self, c)).collect();
+                let tt = self.tuple(&es);
+                self.unify(t, tt)
+            }
+            k::E_ARRAY => {
+                let e = self.fresh();
+                for &c in &kids {
+                    let ct = tk_(self, c);
+                    self.coerce_site(bi, self.g(bi, c), ct, e);
+                }
+                let len = self.const_usize(kids.len() as u64);
+                let at = self.mk(tk::ARRAY, e, len);
+                self.unify(t, at)
+            }
+            k::E_REPEAT => {
+                let e = tk_(self, kids[0]);
+                let len = b.children(kids[1]).next().filter(|&x| b.kind[x as usize] == k::E_LIT).or(Some(kids[1]));
+                match len.and_then(|l| if b.kind[l as usize] == k::E_LIT { self.int_value(bi, l) } else { None }) {
+                    Some(n) => {
+                        let len = self.const_usize(n);
+                        let at = self.mk(tk::ARRAY, e, len);
+                        self.unify(t, at);
+                        let lt = tk_(self, kids[1]);
+                        self.unify(lt, Self::usize_ty());
+                    }
+                    None => self.unsupported(bi, "repeat length"),
+                }
+            }
+            k::E_REF => {
+                let c = tk_(self, kids[0]);
+                if b.fl(n) & k::F_REF_RAW != 0 {
+                    let tt = self.mk(if b.fl(n) & k::F_REF_MUT != 0 { tk::PTR_MUT } else { tk::PTR_CONST }, c, 0);
+                    self.unify(t, tt);
+                } else {
+                    let tt = self.ref_(c, b.fl(n) & k::F_REF_MUT != 0);
+                    self.unify(t, tt);
+                }
+            }
+            k::E_IF => self.gen_if(bi, n),
+            k::E_MATCH => self.gen_match(bi, n),
+            k::E_LOOP => {
+                if !self.has_break[g as usize] {
+                    self.unify(t, ty::NEVER);
+                }
+            }
+            k::E_WHILE | k::E_FOR | k::E_ASSIGN | k::E_ASSIGN_OP => {
+                self.unify(t, ty::UNIT);
+                match kd {
+                    k::E_WHILE => {
+                        let c = kids[kids.len() - 2];
+                        let ct = tk_(self, c);
+                        self.unify(ct, ty::BOOL);
+                    }
+                    k::E_FOR => self.gen_for(bi, n),
+                    k::E_ASSIGN => {
+                        let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
+                        self.coerce_site(bi, self.g(bi, kids[1]), r, l);
+                    }
+                    _ => self.item(pk::ASSIGN_OP, bi, g),
+                }
+            }
+            k::E_LET => {
+                self.unify(t, ty::BOOL);
+                let st = tk_(self, kids[1]);
+                self.unify(self.pexp[self.g(bi, kids[0]) as usize], st);
+                let gp = self.g(bi, kids[0]);
+                self.bm[gp as usize] = 0;
+            }
+            k::E_BREAK | k::E_CONTINUE | k::E_RETURN => self.gen_jump(bi, n),
+            k::E_CALL => self.item(pk::CALL, bi, g),
+            k::E_METHOD => self.item(pk::METHOD, bi, g),
+            k::E_FIELD => self.item(pk::FIELD, bi, g),
+            k::E_TUPLE_FIELD => self.item(pk::TUPLE_FIELD, bi, g),
+            k::E_INDEX => self.item(pk::INDEX, bi, g),
+            k::E_UNARY => {
+                let op = b.fl(n) & 3;
+                self.item(if op == k::U_DEREF { pk::DEREF } else { pk::UNOP }, bi, g)
+            }
+            k::E_BINARY => {
+                let op = b.fl(n) & k::F_OP_MASK;
+                if op >= k::B_AND {
+                    let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
+                    self.unify(l, ty::BOOL);
+                    self.unify(r, ty::BOOL);
+                    self.unify(t, ty::BOOL);
+                } else {
+                    self.item(pk::BINOP, bi, g)
+                }
+            }
+            k::E_CAST => {
+                let target = b.kids(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]));
+                if let Some(tc) = target {
+                    let tt = self.lower_ty(bi, tc);
+                    self.unify(t, tt);
+                    self.push(Pending {
+                        kind: pk::CAST,
+                        body: bi as u32,
+                        node: g,
+                        a: tt,
+                        b: NONE,
+                        c: NONE,
+                        seen: 0,
+                        alive: true,
+                    });
+                    self.stats.created[pk::CAST as usize] += 1;
+                }
+            }
+            k::E_RANGE => {
+                let fl = b.fl(n);
+                let lo = fl & k::F_RANGE_LO != 0;
+                let hi = fl & k::F_RANGE_HI != 0;
+                let incl = fl & k::F_RANGE_INCL != 0;
+                let idx = match (lo, hi, incl) {
+                    (false, false, _) => 0,
+                    (true, false, _) => 1,
+                    (false, true, false) => 2,
+                    (true, true, false) => 3,
+                    (true, true, true) => 4,
+                    (false, true, true) => 5,
+                };
+                let d = self.lang.range[idx];
+                if idx == 0 {
+                    let tt = self.adt(d, &[]);
+                    self.unify(t, tt);
+                } else {
+                    let e = self.fresh();
+                    for &c in &kids {
+                        let ct = tk_(self, c);
+                        self.unify(ct, e);
+                    }
+                    let tt = self.adt(d, &[e]);
+                    self.unify(t, tt);
+                }
+            }
+            k::E_TRY => self.item(pk::TRY, bi, g),
+            k::E_STRUCT => self.gen_struct(bi, n),
+            k::E_FORMAT_ARGS => {
+                let tt = self.adt(self.lang.arguments, &[]);
+                self.unify(t, tt)
+            }
+            k::E_CLOSURE => self.gen_closure(bi, n),
+            k::E_INFER => {}
+            k::ARRAY_LEN
+            | k::CONST_INIT
+            | k::DISCR
+            | k::FN
+            | k::PARAMS
+            | k::PARAM
+            | k::SELF_PARAM
+            | k::ARM
+            | k::E_FIELD_INIT
+            | k::ATTR
+            | k::LIFETIME
+            | k::PATH_SEG => {}
+            k::E_MACRO => self.unsupported(bi, "unexpanded macro"),
+            _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) || kd == k::TRAIT_BOUND || kd == k::CONST_ARG => {}
+            _ => self.unsupported(bi, k::kind_name(kd)),
+        }
+    }
+}

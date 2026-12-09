@@ -1,0 +1,65 @@
+//! Fragment entry points: macro output parsed over its own token range as an expression, pattern, type, statement
+//! list or item list, with no wrapper tokens (`CpuOptions::file_entry`). Each fragment is one unit; the roots of the
+//! arena are what the entry produces.
+
+use concorde_lex::cpu::CpuLexer;
+use concorde_syntax::ast::*;
+use concorde_syntax::cpu::{CpuOptions, CpuParser, Pool, Tokens};
+use concorde_syntax::grammar;
+use concorde_syntax::isa::*;
+
+/// Parses every `(text, entry)` as one unit and returns, per unit, the kinds of its root nodes and the errors.
+fn parse(frags: &[(&str, u32)]) -> (Vec<Vec<u16>>, usize) {
+    let mut bytes = vec![];
+    let mut fs = vec![0u32];
+    for (t, _) in frags {
+        bytes.extend_from_slice(t.as_bytes());
+        bytes.push(b'\n');
+        fs.push(bytes.len() as u32);
+    }
+    let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let n = out.token_count();
+    let iota: Vec<u32> = (0..n as u32).collect();
+    let toks =
+        Tokens { kind: out.kind(), flags: out.flags(), lo: &iota, aux: out.aux(), file_start: &out.file_token_start };
+    let program = grammar::build().unwrap();
+    let parser = CpuParser::new(&program).unwrap();
+    let opts = CpuOptions { file_entry: frags.iter().map(|f| f.1).collect(), ..CpuOptions::exact() };
+    let r = parser.parse(&Pool::new(1), &toks, &opts).unwrap();
+    let a = &r.ast;
+    let mut roots = vec![vec![]; frags.len()];
+    let mut i = 0;
+    while i < a.n_nodes {
+        let f = out.file_token_start.partition_point(|&s| s <= a.tok_lo.as_slice()[i]) - 1;
+        roots[f].push((a.head.as_slice()[i] & 0xFFFF) as u16);
+        i += a.size.as_slice()[i] as usize;
+    }
+    (roots, r.errors.len())
+}
+
+#[test]
+fn expression_pattern_type_statements_and_items_parse_without_wrappers() {
+    let (roots, errors) = parse(&[
+        ("a + b * 2", ENTRY_EXPR),
+        ("x.foo(1, 2).bar", ENTRY_EXPR),
+        ("Some(x) | None", ENTRY_PAT),
+        ("&'a mut [u8; 4]", ENTRY_TYPE),
+        ("Vec<Option<T>>", ENTRY_TYPE),
+        ("let x = 1; x + 1", ENTRY_STMTS),
+        ("fn f() {} struct S;", ENTRY_FILE),
+    ]);
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0], vec![E_BINARY]);
+    assert_eq!(roots[1], vec![E_FIELD]);
+    assert_eq!(roots[2], vec![PAT_OR]);
+    assert_eq!(roots[3], vec![TY_REF]);
+    assert_eq!(roots[4], vec![TY_PATH]);
+    assert_eq!(roots[5], vec![STMT_LET, STMT_EXPR]);
+    assert_eq!(roots[6], vec![FILE]);
+}
+
+#[test]
+fn a_fragment_must_consume_all_its_tokens() {
+    let (_, errors) = parse(&[("a + b c", ENTRY_EXPR), ("u8 u8", ENTRY_TYPE)]);
+    assert!(errors > 0);
+}

@@ -1,0 +1,214 @@
+//! Type-relative paths (`Vec::new`, `T::default`, `Self::CONST`, `Trait::method`, `Enum::Variant` through aliases).
+
+use crate::ast::{NONE, k};
+use crate::cx::{Callee, Chk};
+use crate::fire::Fire;
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::{tk, ty};
+use concorde_ty::solve_cpu::tcx::FxMap;
+use concorde_ty::solve_cpu::unify::{UState, unify_args};
+
+impl Chk<'_> {
+    /// Does impl `imp`'s self type (parameters free) unify with `s` (a resolved type)?
+    pub fn impl_matches(&mut self, imp: u32, s: u32) -> bool {
+        let pat = self.w.ty_of[imp as usize];
+        let (canon, _) = self.s.tcx.canonicalize(&[s]);
+        let mut st = UState::new(self.w.gen_total[imp as usize] as usize);
+        unify_args(&self.s.tcx, &[pat], &canon, &mut st, false)
+    }
+
+    /// Inherent associated item `name` of `s`: `(impl def, item def)`.
+    pub fn find_inherent(&mut self, s: u32, name: u32, want_fn: bool) -> Option<(u32, u32)> {
+        let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, s);
+        let recs = self.f.inherent.get(&simp)?.clone();
+        for r in recs {
+            let imp = self.w.impls[r as usize].def;
+            let Some(&item) = self.w.assoc.get(&(imp, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
+            else {
+                continue;
+            };
+            if want_fn && self.w.kind(item) != dk::ASSOC_FN {
+                continue;
+            }
+            if self.impl_matches(imp, s) {
+                return Some((imp, item));
+            }
+        }
+        None
+    }
+
+    /// The traits whose items a path or method call can name from body `bi`: in scope, plus the bounds of the owner.
+    pub fn traits_for(&self, bi: usize) -> Vec<u32> {
+        let mut v = self.bi[bi].scope_traits.clone();
+        v.extend(self.bi[bi].bound_traits.iter().copied());
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    pub fn fire_pathrel(&mut self, i: usize) -> Fire {
+        let p = self.pend[i];
+        let bi = p.body as usize;
+        let b = self.bodies[bi];
+        let g = p.node;
+        let n = g - self.bi[bi].base;
+        let t = self.ty[g as usize];
+        let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
+        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        let last = *segs.last().unwrap();
+        let name = b.payload[last as usize];
+        if rest > 1 {
+            self.unsupported(bi, "path with several type-relative segments");
+            return Fire::Done;
+        }
+        let prefix_seg = if rest == 1 && segs.len() >= 2 { Some(segs[segs.len() - 2]) } else { None };
+        // Trait path: `Trait::method`.
+        if res::class(r) == res::DEF && self.w.kind(res::payload(r)) == dk::TRAIT && rest == 1 {
+            let tr = res::payload(r);
+            let Some(&item) = self.w.assoc.get(&(tr, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
+            else {
+                self.unsupported(bi, "trait item not found");
+                return Fire::Done;
+            };
+            self.use_item(bi, g, item, None, last);
+            return Fire::Done;
+        }
+        if rest != 1 && res::class(r) != res::SELF_CTOR {
+            self.unsupported(bi, "type-relative path shape");
+            return Fire::Done;
+        }
+        // The prefix type.
+        let s = match res::class(r) {
+            res::PRIM => crate::lower_ty::prim_ty(res::payload(r)),
+            res::SELF_TY_PARAM => ty::SELF_PARAM,
+            res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => self.w.ty_of[res::payload(r) as usize],
+            res::DEF => {
+                let d = res::payload(r);
+                match self.w.kind(d) {
+                    dk::STRUCT | dk::ENUM | dk::UNION => {
+                        let given = match prefix_seg {
+                            Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),
+                            _ => vec![],
+                        };
+                        let args = self.complete_args_infer(d, &given);
+                        self.adt(d, &args)
+                    }
+                    dk::TY_PARAM => {
+                        let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
+                        self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
+                    }
+                    dk::TY_ALIAS => {
+                        let args = self.complete_args(d, &[], false);
+                        let at = self.w.ty_of[d as usize];
+                        self.s.tcx.subst(at, &args)
+                    }
+                    _ => {
+                        self.unsupported(bi, "type-relative prefix");
+                        return Fire::Done;
+                    }
+                }
+            }
+            _ => {
+                self.unsupported(bi, "type-relative prefix");
+                return Fire::Done;
+            }
+        };
+        let sr = self.resolve(s);
+        // Variants through an enum alias.
+        if self.kind(sr) == tk::ADT {
+            let e = self.ent(sr);
+            if let Some(vs) = self.f.variants.get(&e[1]).cloned()
+                && let Some(&v) = vs.iter().find(|&&v| self.w.defs[v as usize].name == name)
+            {
+                let args = self.list(e[2]);
+                match self.f.ctor[v as usize] {
+                    0 => self.unify(t, sr),
+                    _ => {
+                        let l = self.s.tcx.intern_list(&args);
+                        let ft = self.mk(tk::FN_DEF, v, l);
+                        self.unify(t, ft);
+                        self.callee.insert(g, Callee { def: v, args });
+                    }
+                }
+                return Fire::Done;
+            }
+        }
+        // Inherent items first.
+        if let Some((imp, item)) = self.find_inherent(sr, name, false) {
+            self.use_item(bi, g, item, Some((imp, sr)), last);
+            return Fire::Done;
+        }
+        // Then traits.
+        let traits = self.traits_for(bi);
+        let mut hits = vec![];
+        for tr in traits {
+            if let Some(&item) = self.w.assoc.get(&(tr, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))
+            {
+                let ng = self.w.gen_total[tr as usize] as usize;
+                let mut args = vec![sr];
+                for _ in 1..ng {
+                    args.push(self.fresh());
+                }
+                self.use_eval = true;
+                let st = self.solve_trait(bi, tr, &args, false);
+                self.use_eval = false;
+                if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
+                    hits.push(item);
+                }
+            }
+        }
+        match hits.first() {
+            Some(&item) => {
+                self.use_item(bi, g, item, Some((NONE, sr)), last);
+                Fire::Done
+            }
+            None if self.phase == 0 && self.is_infer(sr) => Fire::Wait,
+            None => {
+                self.unsupported(bi, "associated item not found");
+                Fire::Done
+            }
+        }
+    }
+
+    /// Types path node `g` as the item `item` (fn or const) with `Self`/impl bound to `sr`.
+    fn use_item(&mut self, bi: usize, g: u32, item: u32, owner: Option<(u32, u32)>, last_seg: u32) {
+        let t = self.ty[g as usize];
+        let args = self.fresh_args(item);
+        let parent = self.w.parent(item);
+        if let Some((imp, sr)) = owner {
+            if self.w.kind(parent) == dk::IMPL {
+                let ng = self.w.gen_total[imp as usize] as usize;
+                let it = self.w.ty_of[imp as usize];
+                let st = self.s.tcx.subst(it, &args[..ng]);
+                self.unify(st, sr);
+            } else if self.w.kind(parent) == dk::TRAIT {
+                self.unify(args[0], sr);
+            }
+        }
+        let b = self.bodies[bi];
+        if b.fl(last_seg) & k::F_ANGLE != 0 {
+            let given = self.seg_args(bi, last_seg).unwrap_or_default();
+            let own = self.w.gen_own[item as usize] as usize;
+            let off = args.len().saturating_sub(own);
+            for (i, a) in given.into_iter().enumerate() {
+                if let (Some(a), Some(&v)) = (a, args.get(off + i)) {
+                    self.unify(v, a);
+                }
+            }
+        }
+        if self.w.kind(item) == dk::ASSOC_FN {
+            let l = self.s.tcx.intern_list(&args);
+            let ft = self.mk(tk::FN_DEF, item, l);
+            self.unify(t, ft);
+        } else {
+            let ct = self.s.tcx.subst(self.w.ty_of[item as usize], &args);
+            let ct = self.norm_aliases(bi, ct);
+            self.unify(t, ct);
+        }
+        self.register_preds(bi, item, &args);
+        self.callee.insert(g, Callee { def: item, args });
+    }
+}
+
+#[allow(dead_code)]
+type _M = FxMap<u32, u32>;

@@ -1,0 +1,219 @@
+//! Seams 3 and 4: the merged arena, tokens and hygiene as the inputs of `concorde-resolve` and `concorde-ty`.
+//!
+//! Uploads copy (the expander's columns are `Vec`s); the pre-seeded symbols make `WellKnown` and `TyWellKnown`
+//! constant tables. `$crate` is the one name that is not a symbol of the text: the lexer gives it `aux ==
+//! DOLLAR_CRATE`, so that is the well-known word, and its syntax context names the crate (`Hygiene`).
+
+use crate::splice::{Cols, Merged};
+use crate::upload::TokBufs;
+use concorde_expand::arena::{NONE, k};
+use concorde_expand::driver::Expander;
+use concorde_expand::tok::{DOLLAR_CRATE, EXT_BASE};
+use concorde_gpu::{GpuBuffer, Len, MetalContext};
+use concorde_lex::sym;
+use concorde_resolve::consts::wk;
+use concorde_resolve::{ArenaView, CrateInfo, Hygiene, ModFile, ResolveInput, WellKnown};
+use concorde_ty::{TokenView, TyInput, TyWellKnown};
+
+pub struct Staged {
+    pub n_nodes: usize,
+    pub head: GpuBuffer<u32>,
+    pub parent: GpuBuffer<u32>,
+    pub size: GpuBuffer<u32>,
+    pub tok_lo: GpuBuffer<u32>,
+    pub tok_hi: GpuBuffer<u32>,
+    pub payload: GpuBuffer<u32>,
+    pub tok_ctx: GpuBuffer<u32>,
+    pub ctx_crate: GpuBuffer<u32>,
+    pub kind: GpuBuffer<u8>,
+    pub aux: GpuBuffer<u32>,
+    pub lo: GpuBuffer<u32>,
+    pub hi: GpuBuffer<u32>,
+    pub src: GpuBuffer<u8>,
+    pub crates: Vec<CrateInfo>,
+    pub mod_files: Vec<ModFile>,
+    pub wk: WellKnown,
+    pub tywk: TyWellKnown,
+    pub n_symbols: usize,
+    /// Byte length of the loaded sources; the synthesized text (`Source::ext`) follows it in `src`.
+    pub base_len: u32,
+}
+
+fn preseeded(name: &str) -> Option<u32> {
+    sym::PRESEEDED.iter().position(|p| *p == name).map(|i| i as u32)
+}
+
+/// A source offset of the expander (`>= EXT_BASE` indexes its extension) in the concatenated `src`.
+pub fn rebase(x: u32, base_len: u32) -> u32 {
+    if x >= EXT_BASE && x != u32::MAX { base_len + (x - EXT_BASE) } else { x }
+}
+
+pub fn well_known() -> WellKnown {
+    let mut w = WellKnown::from_lookup(preseeded);
+    w.syms[wk::DOLLAR_CRATE] = DOLLAR_CRATE;
+    w
+}
+
+fn flag_attr(ex: &Expander, c: &Cols, root: u32, names: &[&str]) -> Vec<bool> {
+    let (head, size, payload) = (c.head.as_slice(), c.size.as_slice(), c.payload.as_slice());
+    let mut found = vec![false; names.len()];
+    let end = root + size[root as usize];
+    let mut c = root + 1;
+    while c < end && head[c as usize] & 0xFFFF == k::ATTR as u32 {
+        if (head[c as usize] >> 16) & 1 != 0 && payload[c as usize] != NONE {
+            let t = ex.sym_text(payload[c as usize]);
+            for (i, n) in names.iter().enumerate() {
+                found[i] |= t == *n;
+            }
+        }
+        c += size[c as usize];
+    }
+    found
+}
+
+/// Symbol ids of the crate names and extern names (interning adds text to the sources, so it happens before the
+/// sources are copied).
+pub struct Names {
+    names: Vec<u32>,
+    dep_syms: Vec<Vec<(u32, u32)>>,
+    core: Option<usize>,
+    std: Option<usize>,
+    core_sym: u32,
+    std_sym: u32,
+}
+
+pub fn intern_names(ex: &mut Expander) -> Names {
+    let n = ex.crates.len();
+    let intern = |ex: &mut Expander, t: &str| ex.syms.intern(&mut ex.src, t.as_bytes());
+    let names: Vec<u32> = (0..n).map(|c| intern(ex, &ex.crates[c].name.clone())).collect();
+    let dep_syms: Vec<Vec<(u32, u32)>> =
+        (0..n).map(|c| ex.crates[c].deps.clone().iter().map(|(d, t)| (intern(ex, d), *t as u32)).collect()).collect();
+    let (core, std) = (ex.crates.iter().position(|c| c.name == "core"), ex.crates.iter().position(|c| c.name == "std"));
+    let (core_sym, std_sym) = (intern(ex, "core"), intern(ex, "std"));
+    Names { names, dep_syms, core, std, core_sym, std_sym }
+}
+
+/// Crates of the resolver's input: arena ranges, editions, `#![no_core]`/`#![no_std]`, extern preludes.
+pub fn crate_infos(ex: &Expander, nm: &Names, m: &Merged, cols: &Cols) -> Vec<CrateInfo> {
+    let n = ex.crates.len();
+    let (names, dep_syms, core, std, core_sym, std_sym) =
+        (&nm.names, &nm.dep_syms, nm.core, nm.std, nm.core_sym, nm.std_sym);
+    let mut out = vec![];
+    for c in 0..n {
+        let root = m.root[c];
+        let f = flag_attr(ex, cols, root, &["no_core", "no_std"]);
+        let (no_core, no_std) = (f[0], f[1]);
+        let mut ext = dep_syms[c].clone();
+        let mut push = |id: u32, idx: Option<usize>| {
+            if let Some(idx) = idx
+                && idx != c
+                && !ext.iter().any(|e| e.0 == id)
+            {
+                ext.push((id, idx as u32));
+            }
+        };
+        if !no_core {
+            push(core_sym, core);
+            if !no_std {
+                push(std_sym, std);
+            }
+        }
+        ext.sort_unstable();
+        let macro_use = match std {
+            Some(s) if !no_core && !no_std && s != c => vec![s as u32],
+            _ => vec![],
+        };
+        out.push(CrateInfo {
+            name: names[c],
+            root_node: root,
+            node_lo: m.range[c].0,
+            node_hi: m.range[c].1,
+            edition: ex.crates[c].edition as u32,
+            no_core,
+            no_std,
+            extern_prelude: ext,
+            macro_use,
+        });
+    }
+    out
+}
+
+/// `ctx_crate[c]`: the crate whose root `$crate` denotes in syntax context `c` (`NONE` for the root context).
+pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
+    (0..ex.hyg.ctx.len() as u32)
+        .map(|c| ex.hyg.dollar_crate_macro(c).map_or(NONE, |m| ex.macros[m as usize].crate_id as u32))
+        .collect()
+}
+
+/// The inputs of the resolver and the type stages: the arena columns the splice wrote and the token columns and
+/// sources `upload` filled (`tb`) are used in place.
+pub fn stage(
+    ctx: &MetalContext,
+    ex: &Expander,
+    nm: &Names,
+    m: &Merged,
+    cols: Cols,
+    tb: TokBufs,
+) -> Result<Staged, String> {
+    let crates = crate_infos(ex, nm, m, &cols);
+    let ctx_crate = ctx.upload_slice(&ctx_crates(ex))?;
+    Ok(Staged {
+        n_nodes: m.n,
+        head: cols.head,
+        parent: cols.parent,
+        size: cols.size,
+        tok_lo: cols.tok_lo,
+        tok_hi: cols.tok_hi,
+        payload: cols.payload,
+        tok_ctx: tb.tok_ctx,
+        ctx_crate,
+        kind: tb.kind,
+        aux: tb.aux,
+        lo: tb.lo,
+        hi: tb.hi,
+        src: tb.src,
+        crates,
+        mod_files: m.mod_files.clone(),
+        wk: well_known(),
+        tywk: TyWellKnown::from_lookup(preseeded),
+        n_symbols: ex.syms.len(),
+        base_len: tb.base_len,
+    })
+}
+
+impl Staged {
+    pub fn arena(&self) -> ArenaView<'_> {
+        ArenaView {
+            head: &self.head,
+            parent: &self.parent,
+            size: &self.size,
+            tok_lo: &self.tok_lo,
+            tok_hi: &self.tok_hi,
+            payload: &self.payload,
+            n_nodes: Len::Host(self.n_nodes),
+        }
+    }
+
+    pub fn resolve_input(&self) -> ResolveInput<'_> {
+        ResolveInput {
+            arena: self.arena(),
+            crates: &self.crates,
+            mod_files: &self.mod_files,
+            dead: None,
+            hygiene: Some(Hygiene { tok_ctx: &self.tok_ctx, ctx_crate: &self.ctx_crate }),
+            wk: &self.wk,
+            n_symbols: self.n_symbols,
+        }
+    }
+
+    pub fn ty_input<'a>(&'a self, res: &'a concorde_resolve::Resolved) -> TyInput<'a> {
+        TyInput {
+            arena: self.arena(),
+            n_nodes: self.n_nodes,
+            dead: None,
+            res,
+            tokens: TokenView { kind: &self.kind, aux: &self.aux, lo: &self.lo, hi: &self.hi, src: &self.src },
+            wk: &self.tywk,
+        }
+    }
+}

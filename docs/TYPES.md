@@ -1,7 +1,7 @@
 # Types: collection, trait solving, and body type checking on the GPU
 
-The largest stage. Read `MIDDLE.md` first. The oracle is `eris-oracle --sigs --typeck --mono`; its canonical type
-syntax (`crates/eris-oracle/FORMAT.md`) is what our dumps print too, so results can be diffed line by line.
+The largest stage. Read `MIDDLE.md` first. The oracle is `concorde-oracle --sigs --typeck --mono`; its canonical type
+syntax (`crates/concorde-oracle/FORMAT.md`) is what our dumps print too, so results can be diffed line by line.
 
 ## The core problem
 
@@ -42,7 +42,7 @@ This is the main bet in the design. The fallback, if fidelity can't be reached, 
 
 ## T1: collection (per item, parallel)
 
-For every surviving item, lower header ASTs (resolved paths from eris-resolve) into interned forms:
+For every surviving item, lower header ASTs (resolved paths from concorde-resolve) into interned forms:
 
 - `generics_of`: params, defaults, parent generics.
 - `predicates_of`: where-clauses, bounds, implicit `Sized`, supertrait elaboration.
@@ -147,12 +147,12 @@ Array lengths, const generic arguments, `const` and `static` initializers, and e
 an interpreter over typed bodies, in rounds, since evaluation can depend on other consts. `const fn` calls are
 evaluated by the same interpreter, with the `const_eval_select` / `const_heap` intrinsics std needs.
 
-## Layout (feeds eris-mir)
+## Layout (feeds concorde-mir)
 
 Layouts are computed per concrete type with rustc's algorithm: field reordering for `repr(Rust)`, niche filling
 (`Option<&T>`, `Option<NonZero*>`), and `repr(C)`/`repr(transparent)`/`repr(u8)`/`repr(align)`/`repr(packed)`.
 Programs and std observe `size_of`/`align_of` and rely on documented layout guarantees, so we match rustc exactly.
-Oracle: a layout dump to be added to eris-oracle.
+Oracle: a layout dump to be added to concorde-oracle.
 
 ## Build order
 

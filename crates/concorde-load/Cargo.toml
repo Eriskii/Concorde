@@ -1,0 +1,17 @@
+[package]
+name = "concorde-load"
+version = "0.1.0"
+description = "CPU loader for the device-boot window: crate graph, cfg, module discovery, lex and header-parse of the whole std graph"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+concorde-cpu = { path = "../concorde-cpu" }
+concorde-lex = { path = "../concorde-lex" }
+concorde-syntax = { path = "../concorde-syntax" }
+libc = "0.2"
+
+[dev-dependencies]
+objc2.workspace = true
+objc2-metal = { workspace = true }

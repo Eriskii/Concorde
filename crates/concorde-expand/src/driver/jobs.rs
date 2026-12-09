@@ -1,0 +1,153 @@
+//! The `macro_rules!` invocations of a round on all cores: *match and transcribe* every invocation to a plan (one
+//! job per invocation, claimed dynamically), scan the plan sizes, then *write* all plans in parallel straight into
+//! the reserved end of the token buffer. Job order, not thread timing, fixes the layout of the output, so runs are
+//! reproducible. Invocations that need the host (`${concat(..)}`) or fail are left to the serial path.
+
+use super::*;
+use crate::builtins::Call;
+use crate::expand::{ExpandCaps, ExpandError, plan_rules};
+use crate::isa::PS_NEEDS_HOST;
+use crate::matcher::{MatchCaps, MatchScratch};
+use crate::plan::{Cols, PlanOut, write_plan_raw};
+use concorde_cpu::RawSlice;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Fewer jobs than this run on the calling thread (waking the pool costs more than they take).
+const PAR_MIN: usize = 24;
+
+pub(crate) struct RuleJob {
+    pub node: u32,
+    /// `node`, or for a chained call (`NONE` node) the node whose expansion holds it.
+    pub scope: u32,
+    /// First output token of the expansion that holds a chained call, `NONE` for an ordinary one.
+    pub chain_of: u32,
+    pub m: u32,
+    pub call: Call,
+    pub ctx_base: u32,
+}
+
+pub(crate) enum Planned {
+    Done {
+        arm: u32,
+        plan: PlanOut,
+    },
+    /// Needs the serial path (`${concat(..)}` creates symbols).
+    Host,
+    Fail(String),
+}
+
+pub(crate) fn error_message(e: ExpandError) -> String {
+    match e {
+        ExpandError::NoMatch(s) => format!("no rules expected this token in macro call (arm statuses {s:?})"),
+        e => format!("{e:?}"),
+    }
+}
+
+impl Expander {
+    /// Runs `work(worker)` on every pool thread, or on this thread if `n` jobs are not worth waking the pool.
+    pub(crate) fn par(&self, n: usize, work: &(dyn Fn(usize) + Sync)) {
+        if n >= PAR_MIN && self.pool.threads() > 1 {
+            self.pool.run(work);
+        } else {
+            work(0);
+        }
+    }
+
+    /// Matches and transcribes every job (no token is written).
+    pub(crate) fn plan_jobs(&self, jobs: &[RuleJob]) -> Vec<Planned> {
+        let n = jobs.len();
+        let slots: Vec<Mutex<Option<Planned>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        // Big arguments first: the longest jobs then do not start last.
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
+        let defer = self.opts.defer_bodies;
+        let (prog, toks, src) = (&self.prog, &self.toks, &self.src);
+        let work = |_id: usize| {
+            let mut scr = MatchScratch::new(MatchCaps::default());
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                let j = order[k] as usize;
+                let job = &jobs[j];
+                let caps = ExpandCaps::default();
+                let r = plan_rules(prog, job.m, toks, src, job.call.args, job.ctx_base, &mut scr, caps, None, defer);
+                let p = match r {
+                    Ok((arm, plan)) => Planned::Done { arm, plan },
+                    Err(ExpandError::Plan(PS_NEEDS_HOST)) => Planned::Host,
+                    Err(e) => Planned::Fail(error_message(e)),
+                };
+                *slots[j].lock().unwrap() = Some(p);
+            }
+        };
+        self.par(n, &work);
+        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+    }
+
+    /// Writes the planned expansions at the end of the token buffer, in job order. Returns the first token of each
+    /// job's output (`Done` jobs only; the others get the end of the buffer).
+    pub(crate) fn write_planned(&mut self, planned: &[Planned]) -> Vec<u32> {
+        let base = self.toks.len();
+        let mut starts = Vec::with_capacity(planned.len());
+        let mut total = 0usize;
+        for p in planned {
+            starts.push((base + total) as u32);
+            if let Planned::Done { plan, .. } = p {
+                total += plan.n_tok as usize;
+            }
+        }
+        if total == 0 {
+            return starts;
+        }
+        let t = &mut self.toks;
+        t.kind.reserve(total);
+        t.flags.reserve(total);
+        t.lo.reserve(total);
+        t.hi.reserve(total);
+        t.aux.reserve(total);
+        t.ctx.reserve(total);
+        // SAFETY: the capacity was reserved above, the jobs write disjoint ranges of the spare capacity, and the
+        // sources (tokens below `base`) are not written while they run.
+        let cols = unsafe {
+            Cols {
+                kind: RawSlice::new(t.kind.as_mut_ptr().add(base), total),
+                flags: RawSlice::new(t.flags.as_mut_ptr().add(base), total),
+                lo: RawSlice::new(t.lo.as_mut_ptr().add(base), total),
+                hi: RawSlice::new(t.hi.as_mut_ptr().add(base), total),
+                aux: RawSlice::new(t.aux.as_mut_ptr().add(base), total),
+                ctx: RawSlice::new(t.ctx.as_mut_ptr().add(base), total),
+            }
+        };
+        let next = AtomicUsize::new(0);
+        let n = planned.len();
+        let src = &self.toks;
+        let starts_ref = &starts;
+        let work = |_id: usize| {
+            loop {
+                let j = next.fetch_add(1, Ordering::Relaxed);
+                if j >= n {
+                    break;
+                }
+                if let Planned::Done { plan, .. } = &planned[j] {
+                    // SAFETY: job `j` owns `starts[j]..starts[j] + plan.n_tok`.
+                    unsafe { write_plan_raw(&plan.ops, src, &cols, starts_ref[j] as usize - base) };
+                }
+            }
+        };
+        self.par(n, &work);
+        let t = &mut self.toks;
+        // SAFETY: every token of `base..base + total` was written by exactly one job.
+        unsafe {
+            t.kind.set_len(base + total);
+            t.flags.set_len(base + total);
+            t.lo.set_len(base + total);
+            t.hi.set_len(base + total);
+            t.aux.set_len(base + total);
+            t.ctx.set_len(base + total);
+        }
+        starts
+    }
+}

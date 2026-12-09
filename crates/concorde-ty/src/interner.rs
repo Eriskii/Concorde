@@ -1,0 +1,316 @@
+//! The global type and list interner: buffers, the encoding of one interning round, and host-side readers.
+//!
+//! See `FORMAT.md` ("Interner") for the entry layout and the determinism argument. A round takes a request array
+//! (`n` positions, each a type entry or "none", or a list of elements in a scratch array) and returns one id per
+//! position; ids depend only on the content and the positions, never on thread timing.
+
+use crate::consts::{self, EMPTY_LIST, UNSET, tf, tk};
+use crate::gpu::{Launch, bind_len};
+use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, scan};
+
+/// Mirrors `struct IParams` in `shaders/intern.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct IParams {
+    pub ty_mask: u32,
+    pub ty_cap: u32,
+    pub l_mask: u32,
+    pub l_cap: u32,
+    pub pool_cap: u32,
+    pub pad: [u32; 3],
+}
+
+/// Capacities (type entries, pool words). An overflow is reported in `ctl[2]`; the caller repeats with more.
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    pub types: usize,
+    pub pool_words: usize,
+}
+
+impl Caps {
+    /// From the arena size: std's header types and lists are about 12% and 70% of the node count (with margin).
+    pub fn for_nodes(n: usize) -> Self {
+        Caps { types: (n / 4).max(1 << 14), pool_words: (n * 2).max(1 << 16) }
+    }
+
+    pub fn doubled(self) -> Self {
+        Caps { types: self.types * 2, pool_words: self.pool_words * 2 }
+    }
+}
+
+pub struct Interner {
+    pub caps: Caps,
+    pub params: IParams,
+    /// `ents[id] = [kind, a, b, flags]`; id 0 is unused.
+    pub ents: GpuBuffer<[u32; 4]>,
+    /// Lists: the word before an id is the length; the empty list is id 1.
+    pub pool: GpuBuffer<u32>,
+    /// `[next type id, next pool word, status (1 type table full, 2 pool full, 4 probe overflow)]`.
+    pub ctl: GpuBuffer<u32>,
+    ty_tab: GpuBuffer<u32>,
+    ty_min: GpuBuffer<u32>,
+    l_tab: GpuBuffer<u32>,
+    l_min: GpuBuffer<u32>,
+}
+
+fn slots_for(cap: usize) -> usize {
+    (cap * 2).next_power_of_two().max(1024)
+}
+
+impl Interner {
+    pub fn new(ctx: &MetalContext, caps: Caps) -> Result<Self, String> {
+        let (ts, ls) = (slots_for(caps.types), slots_for(caps.pool_words / 2));
+        let params = IParams {
+            ty_mask: ts as u32 - 1,
+            ty_cap: caps.types as u32,
+            l_mask: ls as u32 - 1,
+            l_cap: (caps.pool_words / 2) as u32,
+            pool_cap: caps.pool_words as u32,
+            pad: [0; 3],
+        };
+        let mut ctl = ctx.alloc_zeroed::<u32>(8)?;
+        ctl.as_mut_slice()[0] = 1;
+        ctl.as_mut_slice()[1] = 1;
+        let mut pool = ctx.alloc_zeroed::<u32>(caps.pool_words)?;
+        pool.as_mut_slice()[0] = 0;
+        Ok(Interner {
+            caps,
+            params,
+            ents: ctx.alloc_zeroed(caps.types)?,
+            pool,
+            ctl,
+            ty_tab: ctx.alloc_buffer(ts)?,
+            ty_min: ctx.alloc_buffer(ts)?,
+            l_tab: ctx.alloc_buffer(ls)?,
+            l_min: ctx.alloc_buffer(ls)?,
+        })
+    }
+
+    /// Encodes the table initialisation and the interning of the preseeded types (ids `1..ty::N_PRESEEDED`).
+    pub fn encode_init(&self, ctx: &MetalContext, batch: &CommandBatch) -> Result<(), String> {
+        batch.bind_pipeline(ctx.pipeline("ty_tab_init"));
+        batch.set_buffer(0, &self.ty_tab);
+        batch.set_buffer(1, &self.ty_min);
+        batch.set_buffer(2, &self.l_tab);
+        batch.set_buffer(3, &self.l_min);
+        batch.set_bytes(4, &self.params);
+        batch.dispatch_threads(self.ty_tab.len().max(self.l_tab.len()), 256);
+        let seeds = crate::header::preseeded();
+        let req = ctx.upload_slice(&seeds)?;
+        let res = ctx.alloc_buffer::<u32>(seeds.len())?;
+        self.encode_types(ctx, batch, &req, &res, seeds.len())?;
+        Ok(())
+    }
+
+    /// One round of type interning over request positions `0..n` (`n` may be a GPU count). `req[p]` is
+    /// `[kind, a, b, flags]` (kind 0 = no request); `res[p]` receives the id (0 for no request).
+    pub fn encode_types<'a>(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        req: &GpuBuffer<[u32; 4]>,
+        res: &GpuBuffer<u32>,
+        n: impl Into<Len<'a>>,
+    ) -> Result<(), String> {
+        let n = n.into();
+        let cap = n.capacity();
+        if cap == 0 {
+            return Ok(());
+        }
+        let launch = Launch::plan(ctx, batch, n)?;
+        let rslot = ctx.scratch::<u32>(batch, cap)?;
+        let flags = ctx.scratch::<u32>(batch, cap)?;
+        let offs = ctx.scratch::<u32>(batch, cap)?;
+        let total = ctx.scratch::<u32>(batch, 1)?;
+        launch.run(ctx, batch, "ty_insert", 7, |b| {
+            b.set_buffer(0, req);
+            b.set_buffer(1, &rslot);
+            b.set_buffer(2, &self.ty_tab);
+            b.set_buffer(3, &self.ty_min);
+            b.set_buffer(4, &self.ents);
+            b.set_bytes(5, &self.params);
+            b.set_buffer(6, &self.ctl);
+        });
+        launch.run(ctx, batch, "ty_flag", 4, |b| {
+            b.set_buffer(0, &rslot);
+            b.set_buffer(1, &self.ty_tab);
+            b.set_buffer(2, &self.ty_min);
+            b.set_buffer(3, &flags);
+        });
+        scan::encode_scan_u32_total(ctx, batch, &flags, &offs, &total, n)?;
+        launch.run(ctx, batch, "ty_assign", 8, |b| {
+            b.set_buffer(0, req);
+            b.set_buffer(1, &rslot);
+            b.set_buffer(2, &flags);
+            b.set_buffer(3, &offs);
+            b.set_buffer(4, &self.ty_tab);
+            b.set_buffer(5, &self.ents);
+            b.set_buffer(6, &self.ctl);
+            b.set_bytes(7, &self.params);
+        });
+        batch.bind_pipeline(ctx.pipeline("ty_commit"));
+        batch.set_buffer(0, &self.ctl);
+        batch.set_buffer(1, &total);
+        batch.set_bytes(2, &self.params);
+        batch.dispatch_threads(1, 1);
+        launch.run(ctx, batch, "ty_resolve", 3, |b| {
+            b.set_buffer(0, &rslot);
+            b.set_buffer(1, &self.ty_tab);
+            b.set_buffer(2, res);
+        });
+        let _ = bind_len;
+        Ok(())
+    }
+
+    /// One round of list interning over request positions `0..n`. `lreq[p] = [offset into lsc, length]`: length
+    /// `u32::MAX` means no request (result 0), 0 the empty list (result 1). `res[p]` receives the list id.
+    pub fn encode_lists<'a>(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        lsc: &GpuBuffer<u32>,
+        lreq: &GpuBuffer<[u32; 2]>,
+        res: &GpuBuffer<u32>,
+        n: impl Into<Len<'a>>,
+    ) -> Result<(), String> {
+        let n = n.into();
+        let cap = n.capacity();
+        if cap == 0 {
+            return Ok(());
+        }
+        let launch = Launch::plan(ctx, batch, n)?;
+        let rslot = ctx.scratch::<u32>(batch, cap)?;
+        let size = ctx.scratch::<u32>(batch, cap)?;
+        let offs = ctx.scratch::<u32>(batch, cap)?;
+        let total = ctx.scratch::<u32>(batch, 1)?;
+        launch.run(ctx, batch, "ls_insert", 8, |b| {
+            b.set_buffer(0, lsc);
+            b.set_buffer(1, lreq);
+            b.set_buffer(2, &rslot);
+            b.set_buffer(3, &self.l_tab);
+            b.set_buffer(4, &self.l_min);
+            b.set_buffer(5, &self.pool);
+            b.set_bytes(6, &self.params);
+            b.set_buffer(7, &self.ctl);
+        });
+        launch.run(ctx, batch, "ls_flag", 5, |b| {
+            b.set_buffer(0, lreq);
+            b.set_buffer(1, &rslot);
+            b.set_buffer(2, &self.l_tab);
+            b.set_buffer(3, &self.l_min);
+            b.set_buffer(4, &size);
+        });
+        scan::encode_scan_u32_total(ctx, batch, &size, &offs, &total, n)?;
+        launch.run(ctx, batch, "ls_assign", 9, |b| {
+            b.set_buffer(0, lsc);
+            b.set_buffer(1, lreq);
+            b.set_buffer(2, &rslot);
+            b.set_buffer(3, &size);
+            b.set_buffer(4, &offs);
+            b.set_buffer(5, &self.l_tab);
+            b.set_buffer(6, &self.pool);
+            b.set_buffer(7, &self.ctl);
+            b.set_bytes(8, &self.params);
+        });
+        batch.bind_pipeline(ctx.pipeline("ls_commit"));
+        batch.set_buffer(0, &self.ctl);
+        batch.set_buffer(1, &total);
+        batch.set_bytes(2, &self.params);
+        batch.dispatch_threads(1, 1);
+        launch.run(ctx, batch, "ls_resolve", 4, |b| {
+            b.set_buffer(0, lreq);
+            b.set_buffer(1, &rslot);
+            b.set_buffer(2, &self.l_tab);
+            b.set_buffer(3, res);
+        });
+        Ok(())
+    }
+
+    /// Status bits after the batch completed: 1 type table full, 2 list pool full, 4 probe overflow.
+    pub fn status(&self) -> u32 {
+        self.ctl.as_slice()[2]
+    }
+
+    pub fn n_types(&self) -> usize {
+        self.ctl.as_slice()[0] as usize
+    }
+
+    pub fn pool_words(&self) -> usize {
+        self.ctl.as_slice()[1] as usize
+    }
+
+    /// Host view for printing and tests (valid after the producing batch completed).
+    pub fn view(&self) -> TyView<'_> {
+        TyView { ents: self.ents.as_slice(), pool: self.pool.as_slice(), n_types: self.n_types() }
+    }
+}
+
+/// A decoded type entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TyEntry {
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+    pub flags: u32,
+}
+
+/// Read-only host view of the interned tables.
+#[derive(Clone, Copy)]
+pub struct TyView<'a> {
+    pub ents: &'a [[u32; 4]],
+    pub pool: &'a [u32],
+    pub n_types: usize,
+}
+
+impl<'a> TyView<'a> {
+    pub fn ty(&self, id: u32) -> TyEntry {
+        let e = self.ents[id as usize];
+        TyEntry { kind: e[0], a: e[1], b: e[2], flags: e[3] }
+    }
+
+    pub fn list(&self, id: u32) -> &'a [u32] {
+        let len = self.pool[id as usize - 1] as usize;
+        &self.pool[id as usize..id as usize + len]
+    }
+
+    pub fn is_const(elem: u32) -> bool {
+        elem != UNSET && elem & consts::CONST_TAG != 0
+    }
+
+    /// Whether `id`'s flags contain `flag` (`tf::*`).
+    pub fn has(&self, id: u32, flag: u32) -> bool {
+        self.ents[id as usize][3] & flag != 0
+    }
+
+    /// Flags of a type, for the request builders on the host.
+    pub fn flags(&self, id: u32) -> u32 {
+        self.ents[id as usize][3]
+    }
+}
+
+/// The empty list id, re-exported for the request builders.
+pub const EMPTY: u32 = EMPTY_LIST;
+
+/// Flags a composite type inherits from its children.
+pub fn inherited(view: &TyView<'_>, elems: &[u32]) -> u32 {
+    let mut f = 0;
+    for &e in elems {
+        if !TyView::is_const(e) && e != UNSET && e != 0 {
+            f |= view.flags(e);
+        }
+    }
+    f
+}
+
+/// Kind-specific own flags (host-side mirror of the shader's `own_flags`), for tests.
+pub fn own_flags(kind: u32) -> u32 {
+    match kind {
+        tk::PARAM => tf::HAS_PARAM,
+        tk::ALIAS_PROJ => tf::HAS_PROJ,
+        tk::ERROR => tf::HAS_ERROR,
+        tk::INFER => tf::HAS_INFER,
+        tk::ALIAS_OPAQUE => tf::HAS_OPAQUE,
+        tk::ALIAS_FREE => tf::HAS_FREE_ALIAS,
+        _ => 0,
+    }
+}

@@ -1,0 +1,330 @@
+//! The wave: flat per-node arrays over all bodies of a chunk, the variable table, the pending-item list and the
+//! solver. Every pass in `gen*`, `fire*` and `round` reads and writes these arrays by node index.
+
+use crate::ast::{Body, k};
+use crate::facts::Facts;
+use crate::infer::{CLASS_ANY, Infer};
+use concorde_ty::consts::{UNSET, tk, ty};
+use concorde_ty::solve_cpu::tcx::FxMap;
+use concorde_ty::solve_cpu::{Solver, World};
+
+pub use concorde_ty::consts::ty as T;
+
+/// Well-known defs, looked up once by path.
+#[derive(Default, Clone)]
+pub struct Lang {
+    pub ops: [u32; 18],
+    pub ops_assign: [u32; 10],
+    pub neg: u32,
+    pub not: u32,
+    pub deref: u32,
+    pub deref_mut: u32,
+    pub index: u32,
+    pub index_mut: u32,
+    pub partial_eq: u32,
+    pub partial_ord: u32,
+    pub iterator: u32,
+    pub into_iterator: u32,
+    pub fn_once: u32,
+    pub fn_mut: u32,
+    pub fn_: u32,
+    pub fn_once_output: u32,
+    pub iter_item: u32,
+    pub deref_target: u32,
+    pub into_iter_into_iter: u32,
+    pub into_iter_item: u32,
+    pub option: u32,
+    pub result: u32,
+    pub range: [u32; 6],
+    pub arguments: u32,
+    pub try_: u32,
+    pub from_residual: u32,
+    pub from: u32,
+    pub string: u32,
+    pub boxed: u32,
+    pub sized: u32,
+}
+
+impl Lang {
+    pub fn new(f: &Facts) -> Lang {
+        let l = |p: &str| f.lookup(p);
+        let op = |n: &str, m: &str| l(&format!("core::ops::{m}::{n}"));
+        let ops = [
+            op("Add", "arith"),
+            op("Sub", "arith"),
+            op("Mul", "arith"),
+            op("Div", "arith"),
+            op("Rem", "arith"),
+            op("Shl", "bit"),
+            op("Shr", "bit"),
+            op("BitAnd", "bit"),
+            op("BitXor", "bit"),
+            op("BitOr", "bit"),
+            l("core::cmp::PartialEq"),
+            l("core::cmp::PartialEq"),
+            l("core::cmp::PartialOrd"),
+            l("core::cmp::PartialOrd"),
+            l("core::cmp::PartialOrd"),
+            l("core::cmp::PartialOrd"),
+            u32::MAX,
+            u32::MAX,
+        ];
+        let oa = ["AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign"];
+        let ob = ["ShlAssign", "ShrAssign", "BitAndAssign", "BitXorAssign", "BitOrAssign"];
+        let mut ops_assign = [u32::MAX; 10];
+        for i in 0..5 {
+            ops_assign[i] = op(oa[i], "arith");
+            ops_assign[5 + i] = op(ob[i], "bit");
+        }
+        let item = |t: &str, n: &str| l(&format!("{t}::{n}"));
+        Lang {
+            ops,
+            ops_assign,
+            neg: op("Neg", "arith"),
+            not: op("Not", "bit"),
+            deref: op("Deref", "deref"),
+            deref_mut: op("DerefMut", "deref"),
+            index: op("Index", "index"),
+            index_mut: op("IndexMut", "index"),
+            partial_eq: l("core::cmp::PartialEq"),
+            partial_ord: l("core::cmp::PartialOrd"),
+            iterator: l("core::iter::traits::iterator::Iterator"),
+            into_iterator: l("core::iter::traits::collect::IntoIterator"),
+            fn_once: op("FnOnce", "function"),
+            fn_mut: op("FnMut", "function"),
+            fn_: op("Fn", "function"),
+            fn_once_output: item("core::ops::function::FnOnce", "Output"),
+            iter_item: item("core::iter::traits::iterator::Iterator", "Item"),
+            deref_target: item("core::ops::deref::Deref", "Target"),
+            into_iter_into_iter: item("core::iter::traits::collect::IntoIterator", "IntoIter"),
+            into_iter_item: item("core::iter::traits::collect::IntoIterator", "Item"),
+            option: l("core::option::Option"),
+            result: l("core::result::Result"),
+            range: [
+                l("core::ops::range::RangeFull"),
+                l("core::ops::range::RangeFrom"),
+                l("core::ops::range::RangeTo"),
+                l("core::ops::range::Range"),
+                l("core::ops::range::RangeInclusive"),
+                l("core::ops::range::RangeToInclusive"),
+            ],
+            arguments: l("core::fmt::Arguments"),
+            try_: l("core::ops::try_trait::Try"),
+            from_residual: l("core::ops::try_trait::FromResidual"),
+            from: l("core::convert::From"),
+            string: l("alloc::string::String"),
+            boxed: l("alloc::boxed::Box"),
+            sized: l("core::marker::Sized"),
+        }
+    }
+}
+
+/// Pending item kinds.
+pub mod pk {
+    pub const CALL: u8 = 1;
+    pub const METHOD: u8 = 2;
+    pub const FIELD: u8 = 3;
+    pub const INDEX: u8 = 4;
+    pub const DEREF: u8 = 5;
+    pub const BINOP: u8 = 6;
+    pub const UNOP: u8 = 7;
+    pub const COERCE: u8 = 8;
+    pub const CAST: u8 = 9;
+    pub const CLOSURE: u8 = 10;
+    pub const TRY: u8 = 11;
+    pub const FOR: u8 = 12;
+    pub const OBLIG: u8 = 13;
+    pub const PROJ: u8 = 14;
+    pub const PAT: u8 = 15;
+    pub const BIND: u8 = 16;
+    pub const BLOCK: u8 = 17;
+    pub const ASSIGN_OP: u8 = 18;
+    pub const TUPLE_FIELD: u8 = 19;
+    pub const PATHREL: u8 = 20;
+    pub const NAMES: [&str; 21] = [
+        "?",
+        "call",
+        "method",
+        "field",
+        "index",
+        "deref",
+        "binop",
+        "unop",
+        "coerce",
+        "cast",
+        "closure",
+        "try",
+        "for",
+        "oblig",
+        "proj",
+        "pat",
+        "bind",
+        "block",
+        "assign_op",
+        "tuple_field",
+        "pathrel",
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pending {
+    pub kind: u8,
+    pub alive: bool,
+    pub body: u32,
+    /// Global node (or `NONE`).
+    pub node: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    /// Hash of the resolved inputs at the last failed attempt (an attempt is skipped when nothing changed).
+    pub seen: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Callee {
+    pub def: u32,
+    pub args: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adj {
+    NeverToAny,
+    Deref { overloaded: bool },
+    Borrow { mutable: bool },
+    Unsize,
+    Reify,
+    ClosureFnPtr,
+    MutToConst,
+}
+
+pub struct BodyInfo {
+    pub base: u32,
+    pub len: u32,
+    pub env: u32,
+    pub ret: u32,
+    pub params: Vec<u32>,
+    pub def: u32,
+    pub unsupported: Option<String>,
+    pub scope_traits: Vec<u32>,
+    pub bound_traits: Vec<u32>,
+    pub next_closure: u32,
+}
+
+pub struct Chk<'w> {
+    pub f: &'w Facts,
+    pub w: &'w World,
+    pub s: Solver<'w>,
+    pub inf: Infer,
+    pub lang: &'w Lang,
+    pub bodies: Vec<&'w Body>,
+    pub bi: Vec<BodyInfo>,
+    /// Type of each node (a variable's type until resolved).
+    pub ty: Vec<u32>,
+    /// Pattern nodes: the type of the value matched (variable), the binding mode (0 move, 1 ref, 2 ref mut, 255 unknown).
+    pub pexp: Vec<u32>,
+    pub bm: Vec<u8>,
+    pub pend: Vec<Pending>,
+    pub callee: FxMap<u32, Callee>,
+    pub adj: FxMap<u32, Vec<Adj>>,
+    pub n_nodes: usize,
+    pub stats: crate::stats::WaveStats,
+    /// Per node: the nearest enclosing loop / closure / labeled block (computed by `gen`).
+    pub target: Vec<u32>,
+    pub has_break: Vec<bool>,
+    /// 0 normal rounds; 1.. fallback phases (see `round`).
+    pub phase: u8,
+    pub const_seen: bool,
+    pub closure_count: FxMap<u32, u32>,
+    pub closure_path: FxMap<u32, String>,
+    pub probe_ambiguous: bool,
+    /// `solve_trait` evaluates nested obligations too (index and operator goals).
+    pub use_eval: bool,
+    /// Distinguishes closure def ids of different chunks run by one worker.
+    pub closure_salt: u32,
+    /// Closure node -> its return type variable; fake closure defs and their printed paths.
+    pub closure_ret: FxMap<u32, u32>,
+    pub closures: Vec<(u32, String)>,
+    /// Blocks whose tail is a coercion site to the block's (expected) type.
+    pub tail_coerce: Vec<bool>,
+    /// Per node: pattern adjustments (references peeled by default binding modes).
+    pub padj: FxMap<u32, u32>,
+}
+
+impl<'w> Chk<'w> {
+    pub fn body_of(&self, g: u32) -> usize {
+        self.bi.partition_point(|b| b.base <= g) - 1
+    }
+    pub fn local(&self, g: u32) -> u32 {
+        g - self.bi[self.body_of(g)].base
+    }
+    pub fn tcx(&mut self) -> &mut concorde_ty::solve_cpu::Tcx {
+        &mut self.s.tcx
+    }
+    pub fn unify(&mut self, a: u32, b: u32) {
+        self.inf.eqs.push((a, b));
+    }
+    pub fn unify_now(&mut self, a: u32, b: u32) -> bool {
+        self.inf.unify(&mut self.s.tcx, a, b)
+    }
+    pub fn fresh(&mut self) -> u32 {
+        self.inf.fresh(&mut self.s.tcx, CLASS_ANY)
+    }
+    pub fn shallow(&mut self, t: u32) -> u32 {
+        if t == UNSET || t & concorde_ty::consts::CONST_TAG != 0 {
+            return t;
+        }
+        self.inf.shallow(&self.s.tcx, t)
+    }
+    pub fn resolve(&mut self, t: u32) -> u32 {
+        self.inf.resolve(&mut self.s.tcx, t)
+    }
+    pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        self.s.tcx.mk(kind, a, b)
+    }
+    pub fn ref_(&mut self, t: u32, m: bool) -> u32 {
+        self.s.tcx.mk(if m { tk::REF_MUT } else { tk::REF }, t, 0)
+    }
+    pub fn tuple(&mut self, e: &[u32]) -> u32 {
+        self.s.tcx.tuple(e)
+    }
+    pub fn adt(&mut self, d: u32, a: &[u32]) -> u32 {
+        self.s.tcx.adt(d, a)
+    }
+    pub fn kind(&self, t: u32) -> u32 {
+        if t == UNSET || t == 0 || t & concorde_ty::consts::CONST_TAG != 0 { 0 } else { self.s.tcx.kind(t) }
+    }
+    pub fn ent(&self, t: u32) -> [u32; 4] {
+        if t == UNSET || t == 0 || t & concorde_ty::consts::CONST_TAG != 0 { [0, 0, 0, 0] } else { self.s.tcx.ent(t) }
+    }
+    pub fn list(&self, l: u32) -> Vec<u32> {
+        self.s.tcx.list(l).to_vec()
+    }
+    pub fn push(&mut self, p: Pending) {
+        self.pend.push(Pending { alive: true, ..p });
+    }
+    pub fn unsupported(&mut self, bi: usize, why: &str) {
+        if self.bi[bi].unsupported.is_none() {
+            self.bi[bi].unsupported = Some(why.to_string());
+        }
+    }
+    pub fn usize_ty() -> u32 {
+        ty::UINT0 + 5
+    }
+    pub fn is_int(&self, t: u32) -> bool {
+        matches!(self.kind(t), tk::INT | tk::UINT)
+    }
+    pub fn is_infer(&self, t: u32) -> bool {
+        self.kind(t) == tk::INFER
+    }
+    pub fn is_unset(t: u32) -> bool {
+        t == UNSET
+    }
+    pub fn node_kind(&self, g: u32) -> u16 {
+        let b = self.body_of(g);
+        self.bodies[b].kind[(g - self.bi[b].base) as usize]
+    }
+}
+
+pub fn is_pat_kind(kd: u16) -> bool {
+    (k::PAT_WILD..=k::PAT_CONST).contains(&kd)
+}

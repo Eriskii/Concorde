@@ -1,0 +1,156 @@
+//! GPU type interner, item signature collection (T1) and impl index (T2) for Concorde.
+//!
+//! See `FORMAT.md` for the representation and the contracts with concorde-resolve and concorde-expand, and
+//! `docs/TYPES.md` for the design.
+
+pub mod consts;
+pub mod dump;
+mod gpu;
+pub mod harness;
+mod header;
+pub mod index;
+pub mod input;
+pub mod interner;
+mod pipeline;
+mod preds;
+pub mod print;
+mod rounds;
+pub mod solve_cpu;
+pub mod tables;
+
+use concorde_gpu::{LibrarySpec, MetalContext};
+
+pub use input::{TokenView, TyInput, TyWellKnown};
+pub use interner::{Caps, Interner, TyEntry, TyView};
+pub use pipeline::{lower_headers, run as lower_once};
+pub use tables::{Limits, Lowered};
+
+/// Width of one list row in the lowering rounds (elements); mirrors `LK` in `shaders/common.metal`.
+pub const LK: usize = 32;
+/// A W node's row of list elements holds its kid count plus this many; mirrors `ROW_SLACK` in `shaders/lower.metal`.
+pub const ROW_SLACK: usize = 8;
+
+/// A shader library: sources after the generated header, and its kernels.
+pub struct Lib {
+    pub label: &'static str,
+    pub shaders: &'static [(&'static str, &'static str)],
+    pub kernels: &'static [&'static str],
+}
+
+const COMMON: &str = include_str!("../shaders/common.metal");
+
+/// Small libraries, each compiled on its own (ARCHITECTURE principle 8).
+pub const LIBS: &[Lib] = &[
+    Lib {
+        label: "concorde-ty/intern",
+        shaders: &[
+            ("control.metal", include_str!("../shaders/control.metal")),
+            ("intern.metal", include_str!("../shaders/intern.metal")),
+        ],
+        kernels: &[
+            "ty_plan",
+            "ty_zero1",
+            "ty_clamp1",
+            "ty_tab_init",
+            "ty_insert",
+            "ty_flag",
+            "ty_assign",
+            "ty_commit",
+            "ty_resolve",
+            "ls_insert",
+            "ls_flag",
+            "ls_assign",
+            "ls_commit",
+            "ls_resolve",
+        ],
+    },
+    Lib {
+        label: "concorde-ty/prep",
+        shaders: &[("common.metal", COMMON), ("prep.metal", include_str!("../shaders/prep.metal"))],
+        kernels: &["ty_classify", "ty_wscatter", "ty_pathmap", "ty_gen_info", "ty_defmap", "ty_clamp", "ty_clamp_kids"],
+    },
+    Lib {
+        label: "concorde-ty/kids",
+        shaders: &[
+            ("common.metal", COMMON),
+            ("assoc.metal", include_str!("../shaders/assoc.metal")),
+            ("kids.metal", include_str!("../shaders/kids.metal")),
+        ],
+        kernels: &["ty_kids_count", "ty_kids_emit"],
+    },
+    Lib {
+        label: "concorde-ty/inst",
+        shaders: &[("common.metal", COMMON), ("inst.metal", include_str!("../shaders/inst.metal"))],
+        kernels: &["ty_inst_init", "ty_inst_size", "ty_inst_copy", "ty_inst_commit"],
+    },
+    Lib {
+        label: "concorde-ty/leaf",
+        shaders: &[("common.metal", COMMON), ("leaf.metal", include_str!("../shaders/leaf.metal"))],
+        kernels: &["ty_leaf_info"],
+    },
+    Lib {
+        label: "concorde-ty/preds",
+        shaders: &[
+            ("common.metal", COMMON),
+            ("assoc.metal", include_str!("../shaders/assoc.metal")),
+            ("preds.metal", include_str!("../shaders/preds.metal")),
+        ],
+        kernels: &["ty_pred_flag", "ty_pred_count", "ty_pred_emit", "ty_pred_patch", "ty_pred_fin", "ty_lang_find"],
+    },
+    Lib {
+        label: "concorde-ty/index",
+        shaders: &[("common.metal", COMMON), ("index.metal", include_str!("../shaders/index.metal"))],
+        kernels: &["ix_flag", "ix_rec", "ix_tkeys", "ix_hkeys", "ix_tbound", "ix_hbound", "ix_spec"],
+    },
+    Lib {
+        label: "concorde-ty/attrs",
+        shaders: &[("common.metal", COMMON), ("attrs.metal", include_str!("../shaders/attrs.metal"))],
+        kernels: &["ty_attrs"],
+    },
+    Lib {
+        label: "concorde-ty/generics",
+        shaders: &[("common.metal", COMMON), ("generics.metal", include_str!("../shaders/generics.metal"))],
+        kernels: &["ty_param_req", "ty_param_fin", "ty_ident_req", "ty_ident_fin"],
+    },
+    Lib {
+        label: "concorde-ty/lower",
+        shaders: &[
+            ("common.metal", COMMON),
+            ("assoc.metal", include_str!("../shaders/assoc.metal")),
+            ("lower.metal", include_str!("../shaders/lower.metal")),
+        ],
+        kernels: &["ty_step_a", "ty_step_b", "ty_finish", "ty_unset_count"],
+    },
+];
+
+/// Declares every concorde-ty library (lazily: nothing compiles yet) and the concorde-gpu primitives it uses.
+pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
+    concorde_gpu::register_all(ctx)?;
+    let header = header::msl_header();
+    for lib in LIBS {
+        let mut sources: Vec<(&str, &str)> = vec![("header", &header)];
+        sources.extend_from_slice(lib.shaders);
+        ctx.declare_libraries(&[LibrarySpec { label: lib.label, sources: &sources, kernels: lib.kernels }])?;
+    }
+    Ok(())
+}
+
+/// The specs `register` declares, with `'static` sources (built once and leaked), for `boot_at_start!`: the libraries
+/// are compiled and their pipelines created on boot threads as soon as the device exists. `skip` leaves out labels
+/// the caller never runs.
+pub fn specs(skip: &[&str]) -> Vec<LibrarySpec<'static>> {
+    let h: &'static str = Box::leak(header::msl_header().into_boxed_str());
+    LIBS.iter()
+        .filter(|l| !skip.contains(&l.label))
+        .map(|lib| {
+            let mut sources: Vec<(&'static str, &'static str)> = vec![("header", h)];
+            sources.extend_from_slice(lib.shaders);
+            LibrarySpec { label: lib.label, sources: Box::leak(sources.into_boxed_slice()), kernels: lib.kernels }
+        })
+        .collect()
+}
+
+/// Names of every kernel, for prewarming.
+pub fn kernel_names() -> Vec<&'static str> {
+    LIBS.iter().flat_map(|l| l.kernels.iter().copied()).collect()
+}

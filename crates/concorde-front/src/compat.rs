@@ -1,0 +1,83 @@
+//! The test harness' `Corpus` (the stand-in of concorde-resolve that `concorde-ty::dump`, the solver's `World::build` and the
+//! oracle comparisons read) made from the integrated path's data, by moving the uploaded buffers into it.
+//!
+//! Tokens an expansion made lie after the loaded files; they belong to one pseudo file (`<expansion>`) at the end of
+//! the file table so that every token has a file, and a span built from one of them points into the macro's definition
+//! (or the call) like rustc's span of a macro-made item does not: such items never match an oracle span.
+
+use crate::inputs::{Staged, rebase};
+use concorde_expand::driver::Expander;
+use concorde_gpu::{GpuBuffer, MetalContext};
+use concorde_lex::LexOutput;
+use concorde_load::Loaded;
+use concorde_resolve::WellKnown;
+use concorde_resolve::harness::{Corpus, CrateSpec, Parsed};
+use concorde_syntax::parse::Ast;
+use std::path::PathBuf;
+
+pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Result<Corpus, String> {
+    let n_tokens = ex.toks.len();
+    let n_syms = ex.syms.len();
+    let flags = ctx.upload_slice(&ex.toks.flags)?;
+    let sym_lo: Vec<u32> = ex.syms.lo.iter().map(|&x| rebase(x, st.base_len)).collect();
+    let sym_hi: Vec<u32> = ex.syms.hi.iter().map(|&x| rebase(x, st.base_len)).collect();
+    let n_dyn = n_syms - concorde_lex::sym::FIRST_DYNAMIC as usize;
+    let lex = LexOutput::from_columns(
+        st.kind,
+        flags,
+        st.lo,
+        st.hi,
+        st.aux,
+        ctx.upload_slice(&[n_tokens as u32])?,
+        ctx.upload_slice(&sym_lo)?,
+        ctx.upload_slice(&sym_hi)?,
+        ctx.upload_slice(&[0, n_dyn as u32, 0, 0])?,
+    );
+    let ast = Ast {
+        n_nodes: st.n_nodes,
+        head: st.head,
+        parent: st.parent,
+        size: st.size,
+        tok_lo: st.tok_lo,
+        tok_hi: st.tok_hi,
+        payload: st.payload,
+        rec: ctx.alloc_buffer::<u32>(1)?,
+    };
+    let mut paths: Vec<PathBuf> = ld.files.iter().map(|f| f.path.clone()).collect();
+    paths.push(PathBuf::from("<expansion>"));
+    let mut file_start = ld.file_start.clone();
+    file_start.push(st.src.len() as u32);
+    let mut file_tok = ld.file_tok.clone();
+    file_tok.push(n_tokens as u32);
+    let parsed = Parsed { paths, bytes: st.src, file_start, lex, ast, file_tok };
+    let specs = ex
+        .crates
+        .iter()
+        .enumerate()
+        .map(|(c, ci)| CrateSpec {
+            name: ci.name.clone(),
+            root: parsed.paths.first().cloned().unwrap_or_default(),
+            edition: ci.edition as u32,
+            deps: ci.deps.iter().map(|(n, t)| (n.clone(), *t as usize)).collect(),
+            features: vec![],
+            cfgs: vec![],
+            debug_assertions: false,
+            no_core: st.crates[c].no_core,
+            no_std: st.crates[c].no_std,
+        })
+        .collect();
+    let dead: GpuBuffer<u32> = ctx.alloc_zeroed::<u32>(st.n_nodes.max(1))?;
+    let wk: WellKnown = st.wk.clone();
+    Ok(Corpus {
+        specs,
+        parsed,
+        crate_files: vec![0, ld.files.len()],
+        crates: st.crates,
+        mod_files: st.mod_files,
+        dead,
+        n_dead_roots: 0,
+        wk,
+        crate_sym_names: vec![],
+        n_lex_symbols: n_syms,
+    })
+}

@@ -1,0 +1,146 @@
+//! Macro name resolution as far as expansion needs it: textual `macro_rules!` scoping, `#[macro_use]`,
+//! `#[macro_export]` by crate and name, `$crate` paths through hygiene, builtins by definition. Paths through
+//! modules (`a::b::m!` after `pub(crate) use m;`) are approximated by the last segment within the crate. The
+//! interface is one function so `concorde-resolve` can replace it.
+
+use super::*;
+use crate::arena::k;
+
+impl Expander {
+    /// Ancestors of `n` from the root down to `n`, following `FILE` links to declarations and invocations.
+    fn chain(&self, mut n: u32) -> Vec<u32> {
+        let mut v = vec![n];
+        while self.arena.parent[n as usize] != NONE {
+            n = self.arena.parent[n as usize];
+            v.push(n);
+        }
+        v.reverse();
+        v
+    }
+
+    /// Does `a` come before `b` in document order (with files and expansions inlined)?
+    pub fn doc_before(&self, a: u32, b: u32) -> bool {
+        self.chain(a) < self.chain(b)
+    }
+
+    fn is_descendant(&self, mut n: u32, anc: u32) -> bool {
+        loop {
+            if n == anc {
+                return true;
+            }
+            let p = self.arena.parent[n as usize];
+            if p == NONE {
+                return false;
+            }
+            n = p;
+        }
+    }
+
+    /// The node whose subtree a `macro_rules!` defined at `d` is visible in: the enclosing module, or further out
+    /// through `#[macro_use]` modules.
+    fn scope_boundary(&self, d: u32) -> u32 {
+        let climb = |mut n: u32| -> u32 {
+            loop {
+                n = self.arena.parent[n as usize];
+                if n == NONE {
+                    return NONE;
+                }
+                if self.arena.kind(n as usize) == k::MOD || self.arena.parent[n as usize] == NONE {
+                    return n;
+                }
+            }
+        };
+        let mut b = climb(d);
+        while b != NONE && self.arena.kind(b as usize) == k::MOD && self.node_has_attr(b as usize, self.names.macro_use)
+        {
+            let up = climb(b);
+            if up == NONE {
+                break;
+            }
+            b = up;
+        }
+        b
+    }
+
+    fn visible(&self, def: u32, call: u32) -> bool {
+        let b = self.scope_boundary(def);
+        (b == NONE || self.is_descendant(call, b)) && self.doc_before(def, call)
+    }
+
+    /// Looks `name` up among the exported macros of crate `c` and, failing that, of its dependencies.
+    fn exported(&self, c: u16, name: u32, depth: u32) -> Option<u32> {
+        if let Some(&m) = self.exports.get(&(c, name)) {
+            return Some(m);
+        }
+        if depth == 0 {
+            return None;
+        }
+        self.crates[c as usize].deps.iter().find_map(|&(_, d)| self.exported(d, name, depth - 1))
+    }
+
+    /// Any definition named `name` in crate `c` (for paths through modules).
+    fn any_in_crate(&self, c: u16, name: u32) -> Option<u32> {
+        self.by_name.get(&name)?.iter().copied().find(|&m| self.macros[m as usize].crate_id == c)
+    }
+
+    /// Resolves the macro called by the `MACRO_CALL` node `call`.
+    pub fn resolve_call(&self, call: u32) -> Option<u32> {
+        let a = &self.arena;
+        let segs: Vec<(u32, u32)> = a
+            .children(call as usize)
+            .filter(|&c| a.kind(c) == k::PATH_SEG)
+            .map(|c| (a.payload[c], a.tok_lo[c]))
+            .collect();
+        self.resolve_path(call, &segs, a.flags(call as usize) & crate::arena::F_GLOBAL != 0)
+    }
+
+    /// Resolves a macro path as written at the position of node `at`: `segs` are `(name, first token)` of its
+    /// segments (the token gives the hygiene context of `$crate`), `global` is a leading `::`. A call that is not
+    /// parsed yet (in the output of an expansion) is resolved at the node that was expanded: its text sits there.
+    pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
+        let call = at;
+        let last = segs.last()?.0;
+        let first = segs[0].0;
+        let own = self.crate_of(call);
+        if segs.len() == 1 && !global {
+            // Textual scope: the nearest preceding visible definition.
+            let mut best: Option<u32> = None;
+            for &m in self.by_name.get(&last)? {
+                let info = &self.macros[m as usize];
+                if info.crate_id != own || self.arena.kind(info.def_node as usize) != k::MACRO_RULES {
+                    continue;
+                }
+                if self.visible(info.def_node, call)
+                    && best.is_none_or(|b| self.doc_before(self.macros[b as usize].def_node, info.def_node))
+                {
+                    best = Some(m);
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+            // Items and the macro-use prelude: exported macros of this crate and its dependencies.
+            return self.exported(own, last, 4).or_else(|| self.any_in_crate(own, last));
+        }
+        if first == DOLLAR_CRATE {
+            let ctx = self.toks.ctx[segs[0].1 as usize];
+            let m = self.hyg.dollar_crate_macro(ctx)?;
+            let c = self.macros[m as usize].crate_id;
+            return self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last));
+        }
+        let first_text = self.sym_text(first);
+        let target = match first_text.as_str() {
+            "crate" | "self" | "super" => Some(own),
+            name => self.crates[own as usize]
+                .deps
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|&(_, c)| c)
+                .or_else(|| self.crates.iter().position(|c| c.name == name).map(|p| p as u16)),
+        };
+        match target {
+            Some(c) => self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last)),
+            None => self.any_in_crate(own, last),
+        }
+    }
+}

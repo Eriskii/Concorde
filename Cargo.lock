@@ -18,76 +18,66 @@ dependencies = [
 ]
 
 [[package]]
-name = "dispatch2"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
+name = "concorde-check"
+version = "0.1.0"
 dependencies = [
- "bitflags",
- "objc2",
+ "concorde-cpu",
+ "concorde-expand",
+ "concorde-front",
+ "concorde-gpu",
+ "concorde-lex",
+ "concorde-load",
+ "concorde-resolve",
+ "concorde-syntax",
+ "concorde-ty",
 ]
 
 [[package]]
-name = "eris-check"
+name = "concorde-codegen"
 version = "0.1.0"
 dependencies = [
- "eris-cpu",
- "eris-expand",
- "eris-front",
- "eris-gpu",
- "eris-lex",
- "eris-load",
- "eris-resolve",
- "eris-syntax",
- "eris-ty",
-]
-
-[[package]]
-name = "eris-codegen"
-version = "0.1.0"
-dependencies = [
- "eris-gpu",
+ "concorde-gpu",
  "objc2",
  "objc2-metal",
 ]
 
 [[package]]
-name = "eris-cpu"
+name = "concorde-cpu"
 version = "0.1.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
-name = "eris-expand"
+name = "concorde-expand"
 version = "0.1.0"
 dependencies = [
- "eris-cpu",
- "eris-gpu",
- "eris-lex",
- "eris-syntax",
+ "concorde-cpu",
+ "concorde-gpu",
+ "concorde-lex",
+ "concorde-syntax",
 ]
 
 [[package]]
-name = "eris-front"
+name = "concorde-front"
 version = "0.1.0"
 dependencies = [
- "eris-cpu",
- "eris-expand",
- "eris-gpu",
- "eris-lex",
- "eris-load",
- "eris-resolve",
- "eris-syntax",
- "eris-ty",
+ "concorde-cpu",
+ "concorde-expand",
+ "concorde-gpu",
+ "concorde-lex",
+ "concorde-load",
+ "concorde-resolve",
+ "concorde-syntax",
+ "concorde-ty",
 ]
 
 [[package]]
-name = "eris-gpu"
+name = "concorde-gpu"
 version = "0.1.0"
 dependencies = [
  "block2",
- "eris-cpu",
+ "concorde-cpu",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -95,12 +85,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "eris-lex"
+name = "concorde-lex"
 version = "0.1.0"
 dependencies = [
  "block2",
- "eris-cpu",
- "eris-gpu",
+ "concorde-cpu",
+ "concorde-gpu",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -113,37 +103,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "eris-load"
+name = "concorde-load"
 version = "0.1.0"
 dependencies = [
- "eris-cpu",
- "eris-lex",
- "eris-syntax",
+ "concorde-cpu",
+ "concorde-lex",
+ "concorde-syntax",
  "libc",
  "objc2",
  "objc2-metal",
 ]
 
 [[package]]
-name = "eris-oracle"
+name = "concorde-oracle"
 version = "0.1.0"
 
 [[package]]
-name = "eris-resolve"
+name = "concorde-resolve"
 version = "0.1.0"
 dependencies = [
- "eris-gpu",
- "eris-lex",
- "eris-syntax",
+ "concorde-gpu",
+ "concorde-lex",
+ "concorde-syntax",
 ]
 
 [[package]]
-name = "eris-syntax"
+name = "concorde-syntax"
 version = "0.1.0"
 dependencies = [
- "eris-cpu",
- "eris-gpu",
- "eris-lex",
+ "concorde-cpu",
+ "concorde-gpu",
+ "concorde-lex",
  "libc",
  "objc2",
  "objc2-metal",
@@ -153,18 +143,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "eris-testkit"
+name = "concorde-testkit"
 version = "0.1.0"
 
 [[package]]
-name = "eris-ty"
+name = "concorde-ty"
 version = "0.1.0"
 dependencies = [
- "eris-cpu",
- "eris-gpu",
- "eris-lex",
- "eris-resolve",
- "eris-syntax",
+ "concorde-cpu",
+ "concorde-gpu",
+ "concorde-lex",
+ "concorde-resolve",
+ "concorde-syntax",
+]
+
+[[package]]
+name = "dispatch2"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
+dependencies = [
+ "bitflags",
+ "objc2",
 ]
 
 [[package]]
@@ -303,35 +303,3 @@ name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
-
-[[patch.unused]]
-name = "erisforge"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "erisgis"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "erisagentauth"
-version = "0.3.0"
-
-[[patch.unused]]
-name = "erisharness"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "erissandbox"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "erisdecisionengine"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "eris-inject"
-version = "0.1.2"
-
-[[patch.unused]]
-name = "eris-inject-payload"
-version = "0.1.2"

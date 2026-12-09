@@ -1,0 +1,13 @@
+[package]
+name = "concorde-codegen"
+version = "0.1.0"
+description = "Copy-and-patch ARM64 codegen on the GPU, Mach-O writer and GPU code signing (back-end prototype)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+concorde-gpu.workspace = true
+objc2.workspace = true
+objc2-metal.workspace = true

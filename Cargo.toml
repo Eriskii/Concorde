@@ -4,7 +4,7 @@ description = "Metal GPU-parallel cold-start Rust compiler"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Eriskii/ErisRustCompiler"
+repository = "https://github.com/Eriskii/Concorde"
 publish = false
 
 [dependencies]
@@ -41,7 +41,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
-eris-gpu = { path = "crates/eris-gpu" }
+concorde-gpu = { path = "crates/concorde-gpu" }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSObject", "NSString", "NSError", "NSRange"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [

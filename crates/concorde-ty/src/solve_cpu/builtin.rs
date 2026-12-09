@@ -1,0 +1,222 @@
+//! Builtin impls (the lang-item traits rustc implements itself) and builtin projections.
+
+use super::consts::lk;
+use super::solver::Solver;
+use super::step_cand::Obl;
+use super::tcx::dyn_parts;
+use crate::consts::{fnh, tk, ty};
+use concorde_resolve::consts::dk;
+
+/// A signature: input types, output, header word (`fnh`).
+pub(crate) struct Sig {
+    pub inputs: Vec<u32>,
+    pub output: u32,
+    pub header: u32,
+    /// Closure kind (0 Fn, 1 FnMut, 2 FnOnce), `None` for fn defs and fn pointers.
+    pub closure_kind: Option<u32>,
+}
+
+pub(crate) enum BiProj {
+    Term(u32),
+    Rigid,
+    Unsupported,
+}
+
+impl Solver<'_> {
+    pub(crate) fn fn_sig(&mut self, t: u32) -> Option<Sig> {
+        let e = self.tcx.ent(t);
+        let (fnptr, kind) = match e[0] {
+            tk::FN_PTR => (t, None),
+            tk::FN_DEF => {
+                let sig = *self.w.ty_of.get(e[1] as usize)?;
+                if sig == 0 || self.tcx.kind(sig) != tk::FN_PTR {
+                    return None;
+                }
+                let args = self.tcx.list(e[2]).to_vec();
+                (self.tcx.subst(sig, &args), None)
+            }
+            tk::CLOSURE => {
+                let a = self.tcx.list(e[2]);
+                if a.len() < 3 {
+                    return None;
+                }
+                let (k, sig) = (a[a.len() - 3], a[a.len() - 2]);
+                (sig, Some(k.wrapping_sub(ty::INT0)))
+            }
+            _ => return None,
+        };
+        if self.tcx.kind(fnptr) != tk::FN_PTR {
+            return None;
+        }
+        let l = self.tcx.list(self.tcx.ent(fnptr)[1]);
+        Some(Sig { inputs: l[1..l.len() - 1].to_vec(), output: l[l.len() - 1], header: l[0], closure_kind: kind })
+    }
+
+    /// The last field type of a struct, instantiated, if `adt` is a struct with fields.
+    fn struct_tail(&mut self, adt: u32, args: &[u32]) -> Option<u32> {
+        if self.w.kind(adt) != dk::STRUCT {
+            return None;
+        }
+        let f = *self.w.fields.get(&adt)?.last()?;
+        let t = self.w.ty_of[f as usize];
+        (t != 0).then(|| self.tcx.subst(t, args))
+    }
+
+    /// Whether `t` mentions something that may be unsized (a type argument of a struct that could be `?Sized`).
+    fn maybe_unsized(&self, t: u32) -> bool {
+        self.tcx.any_node(t, u32::MAX, &|tcx, x| {
+            matches!(tcx.kind(x), tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN | tk::PARAM | tk::ALIAS_PROJ | tk::INFER)
+        })
+    }
+
+    /// The builtin impl of lang trait `lkind` for `goal = [Self, args..]`: `Some(nested obligations)` if one exists.
+    pub(crate) fn builtin_cand(&mut self, lkind: u32, goal: &[u32]) -> Option<Vec<Obl>> {
+        let me = goal[0];
+        let e = self.tcx.ent(me);
+        let kind = e[0];
+        let trait_of = |s: &Self, l: u32| s.w.lang_def[l as usize - 1];
+        let yes = Some(Vec::new());
+        match lkind {
+            lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT => yes,
+            lk::META_SIZED | lk::SIZED => {
+                let unsized_ok = lkind == lk::META_SIZED;
+                match kind {
+                    tk::INT
+                    | tk::UINT
+                    | tk::FLOAT
+                    | tk::BOOL
+                    | tk::CHAR
+                    | tk::NEVER
+                    | tk::REF
+                    | tk::REF_MUT
+                    | tk::PTR_CONST
+                    | tk::PTR_MUT
+                    | tk::FN_DEF
+                    | tk::FN_PTR
+                    | tk::CLOSURE
+                    | tk::ARRAY
+                    | tk::ERROR => yes,
+                    tk::STR | tk::SLICE | tk::DYN => unsized_ok.then(Vec::new),
+                    tk::TUPLE => {
+                        let l = self.tcx.list(e[1]);
+                        match l.last() {
+                            Some(&last) if self.maybe_unsized(last) => {
+                                Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![last] }])
+                            }
+                            _ => yes,
+                        }
+                    }
+                    tk::ADT => {
+                        let args = self.tcx.list(e[2]).to_vec();
+                        if !args.iter().any(|&a| a & crate::consts::CONST_TAG == 0 && self.maybe_unsized(a)) {
+                            return yes;
+                        }
+                        match self.struct_tail(e[1], &args) {
+                            Some(tail) => Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![tail] }]),
+                            None => yes,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            lk::COPY | lk::CLONE => {
+                // rustc 1.99: scalars, references, pointers and arrays have library impls; only fn items, fn
+                // pointers, tuples and closures are builtin.
+                let me_trait = trait_of(self, lkind);
+                match kind {
+                    tk::FN_DEF | tk::FN_PTR | tk::ERROR => yes,
+                    tk::TUPLE => {
+                        Some(self.tcx.list(e[1]).iter().map(|&x| Obl::Trait { def: me_trait, args: vec![x] }).collect())
+                    }
+                    tk::CLOSURE => {
+                        let up = *self.tcx.list(e[2]).last()?;
+                        Some(vec![Obl::Trait { def: me_trait, args: vec![up] }])
+                    }
+                    _ => None,
+                }
+            }
+            lk::TUPLE => (kind == tk::TUPLE).then(Vec::new),
+            lk::FN | lk::FN_MUT | lk::FN_ONCE => {
+                let sig = self.fn_sig(me)?;
+                if sig.header & fnh::UNSAFE != 0 || sig.header >> fnh::ABI_SHIFT != 0 {
+                    return None;
+                }
+                if let Some(k) = sig.closure_kind {
+                    let want = match lkind {
+                        lk::FN => 0,
+                        lk::FN_MUT => 1,
+                        _ => 2,
+                    };
+                    if k > want {
+                        return None;
+                    }
+                }
+                let tup = self.tcx.tuple(&sig.inputs);
+                Some(vec![Obl::Eq(goal[1], tup)])
+            }
+            lk::UNSIZE => {
+                let tgt = goal[1];
+                let (se, te) = (e, self.tcx.ent(tgt));
+                match (se[0], te[0]) {
+                    (tk::ARRAY, tk::SLICE) => Some(vec![Obl::Eq(se[1], te[1])]),
+                    (tk::DYN, tk::DYN) => yes,
+                    (_, tk::DYN) if !matches!(se[0], tk::SLICE | tk::STR) => {
+                        let l = self.tcx.list(te[1]).to_vec();
+                        let p = dyn_parts(&l);
+                        let mut args = vec![me];
+                        args.extend_from_slice(&l[p.args]);
+                        let mut v = vec![Obl::Trait { def: p.principal, args }];
+                        let sized = self.w.lang_def[lk::SIZED as usize - 1];
+                        v.push(Obl::Trait { def: sized, args: vec![me] });
+                        Some(v)
+                    }
+                    (tk::ADT, tk::ADT) if se[1] == te[1] => yes,
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Normalization of an assoc type of a builtin trait.
+    pub(crate) fn builtin_proj(&mut self, item: u32, args: &[u32]) -> BiProj {
+        let me = args[0];
+        let e = self.tcx.ent(me);
+        match self.w.lk(item) {
+            lk::FN_ONCE_OUTPUT => match self.fn_sig(me) {
+                Some(s) => BiProj::Term(s.output),
+                None if matches!(e[0], tk::PARAM | tk::ALIAS_PROJ) => BiProj::Rigid,
+                None => BiProj::Unsupported,
+            },
+            lk::DISCRIMINANT_TYPE => match e[0] {
+                tk::PARAM | tk::ALIAS_PROJ | tk::INFER => BiProj::Rigid,
+                tk::ADT if self.w.kind(e[1]) == dk::ENUM => BiProj::Term(ty::INT0 + 5),
+                _ => BiProj::Term(ty::UINT0),
+            },
+            lk::METADATA_TYPE => match e[0] {
+                tk::PARAM | tk::ALIAS_PROJ | tk::INFER => BiProj::Rigid,
+                tk::STR | tk::SLICE => BiProj::Term(ty::UINT0 + 5),
+                tk::DYN => {
+                    let d = self.w.lang_def[lk::DYN_METADATA as usize - 1];
+                    if d == crate::consts::NONE { BiProj::Unsupported } else { BiProj::Term(self.tcx.adt(d, &[me])) }
+                }
+                tk::TUPLE => match self.tcx.list(e[1]).last().copied() {
+                    Some(l) if self.maybe_unsized(l) => BiProj::Term(self.tcx.alias(item, &[l])),
+                    _ => BiProj::Term(ty::UNIT),
+                },
+                tk::ADT => {
+                    let a = self.tcx.list(e[2]).to_vec();
+                    match self.struct_tail(e[1], &a) {
+                        Some(t) if a.iter().any(|&x| x & crate::consts::CONST_TAG == 0 && self.maybe_unsized(x)) => {
+                            BiProj::Term(self.tcx.alias(item, &[t]))
+                        }
+                        _ => BiProj::Term(ty::UNIT),
+                    }
+                }
+                tk::FOREIGN => BiProj::Term(ty::UNIT),
+                _ => BiProj::Term(ty::UNIT),
+            },
+            _ => BiProj::Unsupported,
+        }
+    }
+}

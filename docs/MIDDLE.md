@@ -99,19 +99,12 @@ Output:
 - **Mono:** collection is a GPU-driven worklist loop. Instances are deduplicated by hashing
   (DefId, substitution TyIds) into a table.
 
-## Reachability without 30 rounds of type checking
+## No reachability pass
 
-The call depth from `main` through std is around 30. Type-checking one round at a time would cost 30 sequential
-GPU waves. Instead:
-
-1. **Speculative wave.** Compute a type-free over-approximation of reachable bodies by name: paths resolve exactly,
-   and each method call pulls in every method with that name in impls of reachable types or traits. Iterate that
-   cheap closure on the GPU, then parse, expand and type-check every candidate body in one parallel wave.
-2. **Exact pass.** Mono collection walks the typed bodies exactly, starting from `main` and the lang-item roots
-   (`lang_start`, panic handler, allocator shims). Any body it needs that the speculative wave missed goes through
-   a small follow-up wave.
-
-How large the over-approximation is decides whether this wins. Measure it early (`fmt` is the dangerous name).
+Superseded on 2026-12-09: every body of the std graph is type-checked on every run (`ARCHITECTURE.md`, "Compile
+everything"), so there is no speculative reachability wave. Bodies are checked in one parallel wave. Mono
+collection then walks the typed bodies from `main`, the lang-item roots and every non-generic function, to find the
+generic instances to lower.
 
 ## GPU-driven loops
 

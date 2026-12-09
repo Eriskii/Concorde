@@ -32,9 +32,17 @@ above codegen.
 
 ## Speed strategy
 
-- **Demand-driven.** Everything is lexed, matched and header-parsed, because that's cheap and needed for name
-  lookup. Bodies are parsed, typed and compiled only if reachable from `main`. Hello-world must not pay for all
-  of std.
+- **Compile everything, every run** (decision of 2026-12-09). A build compiles the whole std graph the way
+  `cargo -Zbuild-std` does: all of `core`, `alloc`, `std` and every crate they depend on (`compiler_builtins`,
+  `libc`, `hashbrown`, `gimli`, `addr2line`, `object`, `miniz_oxide`, `memchr`, `rustc-demangle`, `std_detect`,
+  `unwind`, `panic_unwind`, ...), including `core_arch` and `core_simd`. Every body is parsed, expanded, resolved
+  and type-checked. Every non-generic function is lowered and code-generated, plus every generic instance the
+  program and std need. Doing less work for a smaller program is not a speed strategy. The speed has to come from
+  doing all of it fast, in parallel. Dead-stripping the final image is allowed, as `ld` does it, but only after
+  everything has been compiled.
+- **GPU first.** Per-body and per-item work runs on the GPU: parsing, expansion, resolution, type checking,
+  lowering, codegen. CPU versions exist as the twins that GPU safety rule 0 requires, and for glue that is
+  inherently serial. The CPU's cores work alongside the GPU (boot window, serial glue), not instead of it.
 - **I/O.** Sources are read with parallel `load_files` straight into one Metal buffer; measured faster than mmap,
   because the driver wires mmapped pages on first GPU use (~8 ms per 64 MiB). The output executable *is* an
   mmapped file the GPU writes directly (2.3 ms vs 12 ms for buffer + `fs::write` at 64 MiB), including the

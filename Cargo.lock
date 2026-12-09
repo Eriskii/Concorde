@@ -85,6 +85,7 @@ dependencies = [
 name = "eris-load"
 version = "0.1.0"
 dependencies = [
+ "eris-cpu",
  "eris-lex",
  "eris-syntax",
  "libc",

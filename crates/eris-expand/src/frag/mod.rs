@@ -1,0 +1,129 @@
+//! Fragment recognizers: where does an `expr`, `ty`, `pat`, ... starting at a token end?
+//!
+//! These are not parsers. The parser's job is the tree; the matcher only needs the extent, and Rust's follow-set
+//! rules make that cheap: an `expr` can only be followed by `=>`, `,` or `;`, a `pat` by `=>`, `,`, `=`, `if`, `in`
+//! (and `|` for `pat_param`), a `ty` ends where the type grammar ends. So each recognizer is a flat scan with a small
+//! amount of state (turbofish, closure parameters, `as` types, qualified paths, angle depth), no recursion and no
+//! allocation, which is what lets `shaders/frag.metal` mirror it line by line.
+//!
+//! `NONE` (`u32::MAX`) means "no such fragment here". Every function takes the exclusive limit `end` (the end of the
+//! invocation arguments) and never reads at or beyond it.
+
+pub mod expr;
+pub mod item;
+pub mod ty;
+
+use crate::isa::*;
+use crate::tok::*;
+use eris_lex::sym::*;
+
+pub struct Rec<'a> {
+    pub v: TokView<'a>,
+    pub end: usize,
+}
+
+pub(crate) fn reserved(s: u32) -> bool {
+    s < UNDERSCORE
+}
+
+impl Rec<'_> {
+    pub fn k(&self, i: usize) -> u8 {
+        if i < self.end { self.v.kind[i] } else { 255 }
+    }
+    pub fn kw(&self, i: usize, s: u32) -> bool {
+        i < self.end && self.v.kind[i] == kind::IDENT && self.v.aux[i] == s && self.v.flags[i] & F_RAW == 0
+    }
+    pub fn ident(&self, i: usize) -> bool {
+        self.k(i) == kind::IDENT
+    }
+    pub fn p(&self, i: usize, c: u8) -> bool {
+        i < self.end && self.v.kind[i] == kind::PUNCT && self.v.aux[i] == c as u32
+    }
+    pub fn joint(&self, i: usize) -> bool {
+        i < self.end && self.v.flags[i] & F_JOINT != 0
+    }
+    /// Two punctuation tokens `a b` written without a space.
+    pub fn p2(&self, i: usize, a: u8, b: u8) -> bool {
+        self.p(i, a) && self.joint(i) && self.p(i + 1, b)
+    }
+    pub fn open(&self, i: usize) -> bool {
+        kind::is_open(self.k(i))
+    }
+    pub fn ge(&self, i: usize) -> usize {
+        group_end(&self.v, i, self.end)
+    }
+    /// Index after the group opened at `i`, or `NONE` if it does not close.
+    pub fn after_group(&self, i: usize) -> u32 {
+        let c = self.ge(i);
+        if c >= self.end { NONE } else { c as u32 + 1 }
+    }
+    pub fn lit(&self, i: usize) -> bool {
+        kind::is_lit(self.k(i))
+    }
+    pub fn lifetime(&self, i: usize) -> bool {
+        self.k(i) == kind::LIFETIME
+    }
+}
+
+/// Can a fragment of kind `fk` start at token `i` (`i < end`)? Mirrors rustc's `nonterminal_may_begin_with`.
+pub fn may_begin(fk: u32, r: &Rec, i: usize) -> bool {
+    let (k, a) = (r.k(i), if i < r.end { r.v.aux[i] } else { 0 });
+    match fk {
+        FK_IDENT => k == kind::IDENT && a != UNDERSCORE,
+        FK_LIFETIME => k == kind::LIFETIME,
+        FK_TT => i < r.end && !kind::is_close(k),
+        FK_BLOCK => k == kind::OPEN_BRACE,
+        FK_LITERAL => {
+            r.lit(i)
+                || r.p(i, b'-') && r.lit(i + 1)
+                || k == kind::IDENT && (a == KW_TRUE || a == KW_FALSE)
+                || k == kind::OPEN_PAREN && r.v.flags[i] & F_INVIS != 0
+        }
+        FK_VIS => true,
+        FK_META => k == kind::IDENT || r.p2(i, b':', b':'),
+        FK_PATH => k == kind::IDENT || r.p2(i, b':', b':') || r.p(i, b'<'),
+        FK_TY => ty::can_begin_type(r, i),
+        FK_PAT | FK_PAT_PARAM => item::can_begin_pat(r, i),
+        FK_EXPR | FK_EXPR_2021 => expr::can_begin_expr(r, i),
+        FK_STMT => expr::can_begin_expr(r, i) || item::can_begin_item(r, i),
+        FK_ITEM => item::can_begin_item(r, i),
+        _ => false,
+    }
+}
+
+/// End (exclusive) of the fragment of kind `fk` starting at `i`, or `NONE`. `i == end` is only valid for `vis`.
+pub fn recognize(fk: u32, r: &Rec, i: usize) -> u32 {
+    if i >= r.end {
+        return if fk == FK_VIS { i as u32 } else { NONE };
+    }
+    match fk {
+        FK_IDENT | FK_LIFETIME => i as u32 + 1,
+        FK_TT => {
+            if r.open(i) {
+                r.after_group(i)
+            } else {
+                (i + glue_len(&r.v, i, r.end)) as u32
+            }
+        }
+        FK_BLOCK => r.after_group(i),
+        FK_LITERAL => {
+            if r.open(i) {
+                r.after_group(i)
+            } else if r.p(i, b'-') {
+                i as u32 + 2
+            } else {
+                i as u32 + 1
+            }
+        }
+        FK_VIS => item::skip_vis(r, i),
+        FK_META => item::skip_meta(r, i),
+        FK_PATH => ty::skip_path(r, i),
+        FK_TY => ty::skip_ty(r, i),
+        FK_PAT => item::skip_pat(r, i, true),
+        FK_PAT_PARAM => item::skip_pat(r, i, false),
+        FK_EXPR | FK_EXPR_2021 => expr::skip_expr(r, i),
+        FK_STMT => item::skip_stmt(r, i),
+        FK_ITEM => item::skip_item(r, i),
+        _ => NONE,
+    }
+}

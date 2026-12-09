@@ -123,9 +123,9 @@ One entry per token, struct-of-arrays, in source order:
 | buffer   | type | meaning |
 | -------- | ---- | ------- |
 | `kind`   | u8   | `TokenKind` below |
-| `flags`  | u8   | bit 0 `JOINT` (punct immediately followed by punct), bit 1 `RAW` (raw ident/lifetime), bits 2-3 doc style |
+| `flags`  | u8   | bit 0 `JOINT` (punct immediately followed by punct), bit 1 `RAW` (raw ident/lifetime), bits 2-3 doc style, bit 4 `INVIS` (expander-made invisible delimiter around an `expr`/`ty` fragment; consumers treat it as transparent) |
 | `lo`,`hi`| u32  | byte range in `src` (doc comments: the whole comment) |
-| `aux`    | u32  | Ident/Lifetime: symbol id. Literals: suffix symbol id or `NO_SYM`. Punct and delimiters: the ASCII char. Error: `error_code::*` |
+| `aux`    | u32  | Ident/Lifetime: symbol id. Literals: suffix symbol id or `NO_SYM`. Punct and delimiters: the ASCII char. Error: `error_code::*`. `0xFFFFFFF0`: `$crate` (its syntax context names the crate) |
 
 `TokenKind`: `Ident`, `Lifetime`, `LitInt`, `LitFloat`, `LitChar`, `LitByte`, `LitStr`, `LitByteStr`, `LitCStr`,
 `LitRawStr`, `LitRawByteStr`, `LitRawCStr`, `Punct`, `OpenParen`, `CloseParen`, `OpenBracket`, `CloseBracket`,
@@ -135,6 +135,9 @@ count is `n_tokens[0]`, a GPU buffer, so later stages read it on the GPU without
 Punctuation is single-character with a `JOINT` flag, exactly like `proc_macro`. The parser glues `::`, `->`, `>>=`
 etc. and can split them again (`Vec<Vec<u8>>`). This also matches what `macro_rules` needs. Lexing follows
 `rustc_lexer` exactly, including its quirks (`x.0.1` lexes `0.1` as a float; the parser splits it, like rustc).
+
+Tokens made by macro expansion are appended to the same buffers, with a parallel per-token syntax-context id
+(`eris-expand/FORMAT.md`).
 
 Symbols: `sym_lo`, `sym_hi` (u32) per symbol give one occurrence of its text. Keywords and other well-known names
 have fixed, pre-seeded ids listed in `eris-lex/src/sym.rs`. `r#fn` has the symbol of `fn` plus the `RAW` flag.

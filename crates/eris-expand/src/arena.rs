@@ -1,0 +1,124 @@
+//! The AST arena as owned vectors (the layout of `crates/eris-syntax/AST.md`), with the few queries expansion needs,
+//! and the kind numbers it reads (checked against `eris_syntax::ast` by `tests/kinds.rs` when that feature is on).
+
+pub mod k {
+    pub const FILE: u16 = 1;
+    pub const MOD: u16 = 2;
+    pub const ITEM_LIST: u16 = 3;
+    pub const EXTERN_CRATE: u16 = 4;
+    pub const USE: u16 = 5;
+    pub const FN: u16 = 7;
+    pub const STRUCT: u16 = 8;
+    pub const UNION: u16 = 9;
+    pub const ENUM: u16 = 10;
+    pub const TRAIT: u16 = 11;
+    pub const IMPL: u16 = 12;
+    pub const TYPE_ALIAS: u16 = 13;
+    pub const CONST: u16 = 14;
+    pub const STATIC: u16 = 15;
+    pub const EXTERN_BLOCK: u16 = 16;
+    pub const MACRO_CALL: u16 = 17;
+    pub const MACRO_RULES: u16 = 18;
+    pub const MACRO2: u16 = 19;
+    pub const ATTR: u16 = 21;
+    pub const VIS_PATH: u16 = 22;
+    pub const ABI: u16 = 23;
+    pub const FIELDS: u16 = 27;
+    pub const FIELD: u16 = 28;
+    pub const VARIANT: u16 = 29;
+    pub const GENERICS: u16 = 30;
+    pub const LIFETIME_PARAM: u16 = 31;
+    pub const TYPE_PARAM: u16 = 32;
+    pub const CONST_PARAM: u16 = 33;
+    pub const WHERE: u16 = 34;
+    pub const PATH_SEG: u16 = 40;
+    pub const TY_MACRO: u16 = 62;
+    pub const PAT_MACRO: u16 = 85;
+    pub const FN_BODY: u16 = 90;
+    pub const DELIM: u16 = 95;
+    pub const STMT_MACRO: u16 = 103;
+    pub const E_LIT: u16 = 110;
+    pub const E_TUPLE_FIELD: u16 = 119;
+    pub const E_BLOCK: u16 = 126;
+    pub const E_MACRO: u16 = 147;
+    pub const E_ARRAY: u16 = 144;
+    /// Reserved by eris-expand for `format_args!` (children: the argument expressions; payload: index into
+    /// `Expander::formats`). Not produced by the parser.
+    pub const E_FORMAT_ARGS: u16 = 150;
+    pub const E_FIELD_INIT: u16 = 142;
+}
+
+pub const NONE: u32 = u32::MAX;
+/// Flag of nodes that start with a leading `::`.
+pub const F_GLOBAL: u32 = 1 << 15;
+
+#[derive(Default, Clone)]
+pub struct Arena {
+    pub head: Vec<u32>,
+    pub parent: Vec<u32>,
+    pub size: Vec<u32>,
+    pub tok_lo: Vec<u32>,
+    pub tok_hi: Vec<u32>,
+    pub payload: Vec<u32>,
+}
+
+impl Arena {
+    pub fn len(&self) -> usize {
+        self.head.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.head.is_empty()
+    }
+    pub fn kind(&self, i: usize) -> u16 {
+        (self.head[i] & 0xFFFF) as u16
+    }
+    pub fn flags(&self, i: usize) -> u32 {
+        self.head[i] >> 16
+    }
+    pub fn end(&self, i: usize) -> usize {
+        i + self.size[i] as usize
+    }
+    pub fn children(&self, i: usize) -> Children<'_> {
+        Children { a: self, c: i + 1, end: self.end(i).min(self.len()) }
+    }
+    /// Does the node's payload hold a token index (rebased when a segment is merged)?
+    fn payload_is_token(&self, i: usize) -> bool {
+        match self.kind(i) {
+            k::ABI | k::E_LIT | k::E_TUPLE_FIELD => self.payload[i] != NONE,
+            k::E_FIELD_INIT => self.flags(i) & 2 != 0,
+            _ => false,
+        }
+    }
+    /// Appends `seg` (parsed from a token slice that starts at global token `tok_base`) and returns the index of
+    /// its first node. Roots get `root_parent`.
+    pub fn append(&mut self, seg: &Arena, tok_base: u32, root_parent: u32) -> usize {
+        let base = self.len() as u32;
+        for i in 0..seg.len() {
+            self.head.push(seg.head[i]);
+            self.parent.push(if seg.parent[i] == NONE { root_parent } else { seg.parent[i] + base });
+            self.size.push(seg.size[i]);
+            self.tok_lo.push(seg.tok_lo[i] + tok_base);
+            self.tok_hi.push(seg.tok_hi[i] + tok_base);
+            self.payload.push(if seg.payload_is_token(i) { seg.payload[i] + tok_base } else { seg.payload[i] });
+        }
+        base as usize
+    }
+}
+
+pub struct Children<'a> {
+    a: &'a Arena,
+    c: usize,
+    end: usize,
+}
+
+impl Iterator for Children<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        if self.c >= self.end {
+            return None;
+        }
+        let c = self.c;
+        self.c += (self.a.size[c] as usize).max(1);
+        Some(c)
+    }
+}

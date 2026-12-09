@@ -1,0 +1,175 @@
+//! From the match log to lookup tables for the transcriber.
+//!
+//! Repetitions form a tree (`rep_parent`). Iterations of repetition `R` are numbered globally in match order;
+//! those under one iteration of the parent are contiguous, so `cfirst/ccount[cbase[R] + parent_iteration]` is
+//! their range. A binding captured inside repetitions `R_0 > .. > R_{m-1}` has one value per iteration of
+//! `R_{m-1}` in `bval[bbase[x] + iteration]` (one value for a binding outside any repetition).
+//! Looking up `x` at indices `i_0..i_{t-1}` of the transcriber's repetitions descends `m` levels with `i_k`, exactly
+//! like rustc's `lookup_cur_matched` (outermost indices first, extra indices ignored).
+
+use crate::isa::*;
+use crate::program::Program;
+
+/// Default capacity of the tables (entries); the GPU kernels use `GpuCaps::tab_cap`.
+pub const TAB_CAP: usize = 1 << 16;
+
+#[derive(Clone)]
+pub struct Tables {
+    pub arm: u32,
+    pub nit: [u32; MAX_REPS],
+    pub cbase: [u32; MAX_REPS],
+    pub bbase: [u32; MAX_BINDINGS],
+    pub cfirst: Vec<u32>,
+    pub ccount: Vec<u32>,
+    pub bval: Vec<[u32; 2]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LookupErr {
+    NotRepeating,
+    Index,
+}
+
+impl Tables {
+    /// Replays the chain ending at `head`. `Err(PS_OVER_TABLES)` if the tables exceed `TAB_CAP`.
+    pub fn build(prog: &Program, arm: u32, log: &[[u32; 4]], head: u32, cap: usize) -> Result<Tables, u32> {
+        let mut order = vec![];
+        let mut l = head;
+        while l != LOG_NIL {
+            order.push(l);
+            l = log[l as usize][0];
+        }
+        order.reverse();
+        let (nb, nr) = (prog.arm_bindings(arm) as usize, prog.arm_reps(arm) as usize);
+        let mut t = Tables {
+            arm,
+            nit: [0; MAX_REPS],
+            cbase: [0; MAX_REPS],
+            bbase: [0; MAX_BINDINGS],
+            cfirst: vec![],
+            ccount: vec![],
+            bval: vec![],
+        };
+        for &e in &order {
+            let w = log[e as usize][1];
+            if w >> 24 == EV_ITER {
+                t.nit[(w & 0xFFFFFF) as usize] += 1;
+            }
+        }
+        let (mut c_total, mut b_total) = (0usize, 0usize);
+        for r in 0..nr {
+            t.cbase[r] = c_total as u32;
+            let p = prog.rep_parent(arm, r as u32);
+            c_total += if p == 0xFF { 1 } else { t.nit[p as usize] as usize };
+        }
+        let binfo: Vec<_> = (0..nb).map(|x| prog.bind_info(arm, x as u32)).collect();
+        for (x, bi) in binfo.iter().enumerate() {
+            t.bbase[x] = b_total as u32;
+            b_total += if bi.depth == 0 { 1 } else { t.nit[bi.chain[bi.depth as usize - 1] as usize] as usize };
+        }
+        if c_total > cap || b_total > cap {
+            return Err(PS_OVER_TABLES);
+        }
+        t.cfirst = vec![0; c_total];
+        t.ccount = vec![0; c_total];
+        t.bval = vec![[0, 0]; b_total];
+        let mut cur = [0u32; MAX_REPS];
+        let mut cnt = [0u32; MAX_REPS];
+        for &e in &order {
+            let [_, w, lo, hi] = log[e as usize];
+            let id = (w & 0xFFFFFF) as usize;
+            if w >> 24 == EV_ITER {
+                let p = prog.rep_parent(arm, id as u32);
+                let pg = if p == 0xFF { 0 } else { cur[p as usize] };
+                let g = cnt[id];
+                cnt[id] += 1;
+                cur[id] = g;
+                let ix = (t.cbase[id] + pg) as usize;
+                if t.ccount[ix] == 0 {
+                    t.cfirst[ix] = g;
+                }
+                t.ccount[ix] += 1;
+            } else {
+                let bi = &binfo[id];
+                let g = if bi.depth == 0 { 0 } else { cur[bi.chain[bi.depth as usize - 1] as usize] };
+                t.bval[(t.bbase[id] + g) as usize] = [lo, hi];
+            }
+        }
+        Ok(t)
+    }
+
+    /// Iteration range `(first, count)` of repetition level `k` of binding `x` under global iteration `g` of
+    /// level `k - 1` (`g` ignored for `k == 0`).
+    fn range(&self, prog: &Program, x: u32, k: u32, g: u32) -> (u32, u32) {
+        let bi = prog.bind_info(self.arm, x);
+        let r = bi.chain[k as usize] as usize;
+        let ix = (self.cbase[r] + if k == 0 { 0 } else { g }) as usize;
+        (self.cfirst[ix], self.ccount[ix])
+    }
+
+    /// The captured token range of `x` at transcriber indices `idx`.
+    pub fn lookup(&self, prog: &Program, x: u32, idx: &[u32]) -> Result<[u32; 2], LookupErr> {
+        let m = prog.bind_info(self.arm, x).depth;
+        let mut g = 0;
+        for k in 0..m {
+            if k as usize >= idx.len() {
+                return Err(LookupErr::NotRepeating);
+            }
+            let (first, count) = self.range(prog, x, k, g);
+            if idx[k as usize] >= count {
+                return Err(LookupErr::Index);
+            }
+            g = first + idx[k as usize];
+        }
+        Ok(self.bval[(self.bbase[x as usize] as usize) + g as usize])
+    }
+
+    /// Number of iterations binding `x` imposes on a repetition at depth `idx.len()`, or `None` when it is not
+    /// repeating at that depth.
+    pub fn iter_count(&self, prog: &Program, x: u32, idx: &[u32]) -> Result<Option<u32>, LookupErr> {
+        let m = prog.bind_info(self.arm, x).depth;
+        let t = idx.len() as u32;
+        if t >= m {
+            return Ok(None);
+        }
+        let mut g = 0;
+        for k in 0..t {
+            let (first, count) = self.range(prog, x, k, g);
+            if idx[k as usize] >= count {
+                return Err(LookupErr::Index);
+            }
+            g = first + idx[k as usize];
+        }
+        Ok(Some(self.range(prog, x, t, g).1))
+    }
+
+    /// `${count(x, depth)}` at transcriber indices `idx`: the number of repetitions of `x` `depth` levels below the
+    /// current position, summed over the levels in between (rustc's `count_repetitions`).
+    pub fn count(&self, prog: &Program, x: u32, depth: u32, idx: &[u32]) -> Result<u32, LookupErr> {
+        let m = prog.bind_info(self.arm, x).depth;
+        let lvl = (idx.len() as u32).min(m);
+        if lvl >= m {
+            return Err(LookupErr::NotRepeating);
+        }
+        let mut g = 0;
+        for k in 0..lvl {
+            let (first, count) = self.range(prog, x, k, g);
+            if idx[k as usize] >= count {
+                return Err(LookupErr::Index);
+            }
+            g = first + idx[k as usize];
+        }
+        if lvl + depth >= m {
+            return Err(LookupErr::Index);
+        }
+        Ok(self.count_below(prog, x, lvl, g, depth))
+    }
+
+    fn count_below(&self, prog: &Program, x: u32, lvl: u32, g: u32, depth: u32) -> u32 {
+        let (first, count) = self.range(prog, x, lvl, g);
+        if depth == 0 {
+            return count;
+        }
+        (first..first + count).map(|j| self.count_below(prog, x, lvl + 1, j, depth - 1)).sum()
+    }
+}

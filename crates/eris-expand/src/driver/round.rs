@@ -1,0 +1,348 @@
+//! Rounds: expand every ready invocation, parse the outputs, merge them, scan what they contain.
+
+use super::*;
+use crate::builtins::{self, Call};
+use crate::expand::{ExpandError, expand_rules};
+use crate::parse::FragParser;
+use crate::program::MF_OPAQUE;
+use crate::program::Program;
+
+/// Expands a batch of `macro_rules!` invocations (see `gpu::GpuBackend`).
+pub trait RuleBackend {
+    /// `jobs`: `(macro id, argument token range)`, with the hygiene context base of each. Outputs are appended to
+    /// `toks`; the result is `(arm, lo, hi)` of each job's output or `None` when the CPU has to do it.
+    fn expand_batch(
+        &mut self,
+        prog: &Program,
+        src: &Source,
+        toks: &mut Toks,
+        jobs: &[(u32, (u32, u32))],
+        ctx_bases: &[u32],
+    ) -> Result<Vec<Option<BatchOut>>, String>;
+}
+
+/// `(arm, lo, hi)` of one job's output tokens.
+pub type BatchOut = (u32, u32, u32);
+
+#[derive(Clone, Debug, Default)]
+pub struct RoundStats {
+    pub round: usize,
+    pub invocations: usize,
+    pub derives: usize,
+    pub unresolved: usize,
+    pub failed: usize,
+    /// Invocations the backend handed back to the CPU.
+    pub fallbacks: usize,
+    pub tokens: usize,
+    pub nodes: usize,
+    pub parse_errors: usize,
+    pub expand_ms: f64,
+    /// Of `expand_ms`: the `macro_rules!` invocations (backend or CPU interpreters), the builtins, the derives.
+    pub rules_ms: f64,
+    pub builtin_ms: f64,
+    pub derive_ms: f64,
+    pub parse_ms: f64,
+    pub scan_ms: f64,
+}
+
+impl Expander {
+    /// Applies cfg to and scans the crate roots, queuing everything expansion starts from.
+    pub fn start(&mut self) {
+        let roots: Vec<u32> = self.crates.iter().map(|c| c.root).collect();
+        for r in roots {
+            self.scan_file(r as usize);
+        }
+    }
+
+    fn scan_file(&mut self, root: usize) {
+        let end = self.arena.end(root);
+        self.kill_pass(root, end);
+        self.scan(root, end);
+        while let Some(f) = self.linked.pop() {
+            self.scan_file(f as usize);
+        }
+    }
+
+    /// Queued invocations (node indices), for backends that batch them.
+    pub fn pending_nodes(&self) -> Vec<u32> {
+        self.pending.clone()
+    }
+
+    /// Expansions still waiting (no macro resolved yet for them).
+    pub fn pending_calls(&self) -> usize {
+        self.pending.len() + self.derive_pending.len()
+    }
+
+    fn call_of(&self, node: u32) -> Option<Call> {
+        let a = &self.arena;
+        let delim = a.children(node as usize).filter(|&c| a.kind(c) == crate::arena::k::DELIM).last()?;
+        let first_seg = a.children(node as usize).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG)?;
+        Some(Call {
+            node,
+            args: (a.tok_lo[delim] as usize + 1, a.tok_hi[delim] as usize - 1),
+            path_tok: a.tok_lo[first_seg],
+        })
+    }
+
+    /// Expands one invocation on the CPU, appending its output tokens. With `ctx_base` the hygiene contexts were
+    /// already allocated (a batch backend did it). Returns the arm (0 for builtins).
+    pub(crate) fn expand_call(&mut self, m: u32, call: &Call, ctx_base: Option<u32>) -> Result<u32, String> {
+        let info = &self.macros[m as usize];
+        if info.builtin != 0 {
+            let id = info.builtin;
+            builtins::expand_builtin(self, m, id, call)?;
+            return Ok(0);
+        }
+        let ctx_base = ctx_base.unwrap_or_else(|| self.begin_rules(m, call));
+        let r = match expand_rules(&self.prog, m, &mut self.toks, &self.src, call.args, ctx_base, &mut self.scr) {
+            Err(ExpandError::Plan(crate::isa::PS_NEEDS_HOST)) => {
+                // `${concat(..)}` or a count the GPU cannot do: new identifiers are interned afterwards, in the
+                // order the transcriber asked for them, so the provisional ids it was given are the real ones.
+                self.syms.prepare(&self.src);
+                let base = self.syms.len() as u32;
+                let mut pending: Vec<Vec<u8>> = vec![];
+                let syms = &self.syms;
+                let mut intern = |text: &[u8]| -> u32 {
+                    if let Some(id) = syms.peek(text) {
+                        return id;
+                    }
+                    match pending.iter().position(|p| p == text) {
+                        Some(k) => base + k as u32,
+                        None => {
+                            pending.push(text.to_vec());
+                            base + pending.len() as u32 - 1
+                        }
+                    }
+                };
+                let r = crate::expand::expand_rules_host(
+                    &self.prog,
+                    m,
+                    &mut self.toks,
+                    &self.src,
+                    call.args,
+                    ctx_base,
+                    &mut self.scr,
+                    Default::default(),
+                    Some(&mut intern),
+                );
+                for text in pending {
+                    let id = self.syms.intern(&mut self.src, &text);
+                    debug_assert!(id >= base);
+                }
+                r
+            }
+            r => r,
+        };
+        match r {
+            Ok(e) => Ok(e.arm),
+            Err(ExpandError::NoMatch(s)) => {
+                Err(format!("no rules expected this token in macro call (arm statuses {s:?})"))
+            }
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+
+    /// Allocates the hygiene contexts of an expansion of the `macro_rules!`/`macro` macro `m`.
+    fn begin_rules(&mut self, m: u32, call: &Call) -> u32 {
+        let opaque = self.prog.macros[m as usize][2] & MF_OPAQUE != 0;
+        let classes: Vec<u32> = self.prog.macro_classes(m).to_vec();
+        let call_ctx = self.toks.ctx[call.path_tok as usize];
+        let transp = if opaque { crate::hygiene::TRANSP_OPAQUE } else { crate::hygiene::TRANSP_SEMI };
+        self.hyg.begin(m, transp, &classes, call.path_tok, call_ctx).1
+    }
+
+    /// One round on the CPU. Returns `None` when nothing was expandable.
+    pub fn round(&mut self, syn: &mut dyn FragParser) -> Result<Option<RoundStats>, String> {
+        self.round_with(syn, None)
+    }
+
+    /// One round; with a backend the `macro_rules!` invocations are expanded in one batch (the builtins and derives
+    /// always run on the CPU, as do the invocations the backend hands back).
+    pub fn round_with(
+        &mut self,
+        syn: &mut dyn FragParser,
+        mut backend: Option<&mut dyn RuleBackend>,
+    ) -> Result<Option<RoundStats>, String> {
+        let t0 = std::time::Instant::now();
+        let calls = std::mem::take(&mut self.pending);
+        let derives = std::mem::take(&mut self.derive_pending);
+        let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
+        let round_lo = self.toks.len();
+        // (output lo, output hi, node, macro id, arm)
+        let mut outs: Vec<(u32, u32, u32, u32, u32)> = vec![];
+        let mut still = vec![];
+        let mut rules: Vec<(u32, u32, Call)> = vec![];
+        let mut cpu_jobs: Vec<(u32, u32, Call)> = vec![];
+        for node in calls {
+            if self.dead[node as usize] != 0 {
+                continue;
+            }
+            let Some(m) = self.resolve_call(node) else {
+                still.push(node);
+                continue;
+            };
+            let Some(call) = self.call_of(node) else { continue };
+            if backend.is_some() && self.macros[m as usize].builtin == 0 {
+                rules.push((node, m, call));
+            } else {
+                cpu_jobs.push((node, m, call));
+            }
+        }
+        let tr = std::time::Instant::now();
+        if let Some(b) = backend.as_mut() {
+            let bases: Vec<u32> = rules.iter().map(|(_, m, call)| self.begin_rules(*m, call)).collect();
+            let jobs: Vec<(u32, (u32, u32))> =
+                rules.iter().map(|(_, m, c)| (*m, (c.args.0 as u32, c.args.1 as u32))).collect();
+            let res = b.expand_batch(&self.prog, &self.src, &mut self.toks, &jobs, &bases)?;
+            for (j, (node, m, call)) in rules.iter().enumerate() {
+                match res[j] {
+                    Some((arm, lo, hi)) => {
+                        outs.push((lo, hi, *node, *m, arm));
+                        st.invocations += 1;
+                    }
+                    None => {
+                        // The backend could not do it (a capacity, `${concat}`, or no arm matched): the CPU path
+                        // either succeeds or reports the failure.
+                        let start = self.toks.len();
+                        match self.expand_call(*m, call, Some(bases[j])) {
+                            Ok(arm) => {
+                                outs.push((start as u32, self.toks.len() as u32, *node, *m, arm));
+                                st.invocations += 1;
+                                st.fallbacks += 1;
+                            }
+                            Err(msg) => {
+                                self.truncate_toks(start);
+                                self.diags.push(Diag { node: *node, msg });
+                                st.failed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rules_end = std::time::Instant::now();
+        st.rules_ms += (rules_end - tr).as_secs_f64() * 1e3;
+        for (node, m, call) in cpu_jobs {
+            let start = self.toks.len();
+            match self.expand_call(m, &call, None) {
+                Ok(arm) => {
+                    outs.push((start as u32, self.toks.len() as u32, node, m, arm));
+                    st.invocations += 1;
+                }
+                Err(msg) => {
+                    self.truncate_toks(start);
+                    self.diags.push(Diag { node, msg });
+                    st.failed += 1;
+                }
+            }
+        }
+        let td = std::time::Instant::now();
+        st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
+        for node in derives {
+            if self.dead[node as usize] != 0 {
+                continue;
+            }
+            let start = self.toks.len();
+            match crate::derive::expand_derives(self, node) {
+                Ok(()) => {
+                    if self.toks.len() > start {
+                        outs.push((start as u32, self.toks.len() as u32, node, NONE, 0));
+                        st.derives += 1;
+                    }
+                }
+                Err(msg) => {
+                    self.truncate_toks(start);
+                    self.diags.push(Diag { node, msg });
+                    st.failed += 1;
+                }
+            }
+        }
+        st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
+        st.unresolved = still.len();
+        self.pending = still;
+        if outs.is_empty() {
+            self.stats.push(st.clone());
+            return Ok(None);
+        }
+        outs.sort_by_key(|o| o.0);
+        let starts: Vec<u32> = outs.iter().map(|o| o.0).collect();
+        let jobs: Vec<(u32, u32, u32)> = outs.iter().map(|o| (o.2, o.3, o.4)).collect();
+        let round_hi = self.toks.len();
+        st.tokens = round_hi - round_lo;
+        st.expand_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = std::time::Instant::now();
+        let parsed = syn.parse_items(&self.toks, round_lo, round_hi, &starts)?;
+        st.parse_ms = t1.elapsed().as_secs_f64() * 1e3;
+        st.parse_errors = parsed.errors.len();
+        for e in &parsed.errors {
+            let node = jobs.get(e.file).map_or(NONE, |j| j.0);
+            self.diags.push(Diag {
+                node,
+                msg: format!("parse error in expansion: {} (token {})", e.message, e.token + round_lo as u32),
+            });
+        }
+
+        let t2 = std::time::Instant::now();
+        let base = self.arena.append(&parsed.arena, round_lo as u32, NONE);
+        st.nodes = parsed.arena.len();
+        let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
+        let mut i = base;
+        while i < self.arena.len() {
+            let tl = self.arena.tok_lo[i];
+            let j = starts.partition_point(|&s| s <= tl) - 1;
+            self.arena.parent[i] = jobs[j].0;
+            exp_roots.push((j, i));
+            i += (self.arena.size[i] as usize).max(1);
+        }
+        let first_exp = self.expansions.len();
+        for (j, o) in outs.iter().enumerate() {
+            let idx = self.expansions.len() as u32;
+            self.expansions.push(Exp { node: o.2, macro_id: o.3, lo: o.0, hi: o.1, root: NONE, arm: o.4 });
+            self.exp_of.insert(o.2, idx);
+            let _ = j;
+        }
+        for (j, root) in exp_roots {
+            self.expansions[first_exp + j].root = root as u32;
+        }
+        self.kill_pass(base, self.arena.len());
+        self.scan(base, self.arena.len());
+        while let Some(f) = self.linked.pop() {
+            self.scan_file(f as usize);
+        }
+        st.scan_ms = t2.elapsed().as_secs_f64() * 1e3;
+        self.stats.push(st.clone());
+        Ok(Some(st))
+    }
+
+    pub(crate) fn truncate_toks(&mut self, n: usize) {
+        self.toks.kind.truncate(n);
+        self.toks.flags.truncate(n);
+        self.toks.lo.truncate(n);
+        self.toks.hi.truncate(n);
+        self.toks.aux.truncate(n);
+        self.toks.ctx.truncate(n);
+    }
+
+    /// Rounds until nothing is left to expand or `max_rounds` is reached.
+    pub fn run(&mut self, syn: &mut dyn FragParser, max_rounds: usize) -> Result<usize, String> {
+        self.run_with(syn, max_rounds, None)
+    }
+
+    pub fn run_with(
+        &mut self,
+        syn: &mut dyn FragParser,
+        max_rounds: usize,
+        mut backend: Option<&mut dyn RuleBackend>,
+    ) -> Result<usize, String> {
+        let mut n = 0;
+        while n < max_rounds {
+            let b = backend.as_mut().map(|b| &mut **b as &mut dyn RuleBackend);
+            if self.round_with(syn, b)?.is_none() {
+                break;
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+}

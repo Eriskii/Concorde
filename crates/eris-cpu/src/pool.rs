@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use crate::barrier::{Barrier, spin_or_yield};
+use crate::barrier::{Barrier, idle_spin, spin_or_yield};
 use crate::qos::Qos;
 
 type Job = dyn Fn(usize) + Sync;
@@ -130,11 +130,16 @@ impl Pool {
         s.abort.store(false, Ordering::Relaxed);
         s.barrier.reset();
         s.done.store(0, Ordering::Relaxed);
+        // The fat pointer to the job lives in this frame for the whole call, in memory: workers read it through
+        // `s.job` until their `done` increment. It must not be declared in the `if` below (its slot would be free to
+        // reuse once the block ends, and a worker reading it later would call garbage: a crash that came and went with
+        // unrelated changes to this function), and `black_box` at the end keeps the optimizer from treating it as dead
+        // after its last visible use.
+        // SAFETY: the pointer is only dereferenced by workers between the generation bump below and their `done`
+        // increment, and this function does not return before all workers incremented `done`.
+        let erased: &'static Job = unsafe { std::mem::transmute::<JobRef<'_>, &'static Job>(f) };
+        let cell: &&'static Job = &erased;
         if s.n > 1 {
-            // SAFETY: the pointer is only dereferenced by workers between the generation bump below and their
-            // `done` increment, and this function does not return before all workers incremented `done`.
-            let erased: &'static Job = unsafe { std::mem::transmute::<JobRef<'_>, &'static Job>(f) };
-            let cell: &&'static Job = &erased;
             s.job.store(cell as *const &'static Job as *mut &'static Job, Ordering::Relaxed);
             s.generation.fetch_add(1, Ordering::SeqCst);
             for id in 1..s.n {
@@ -151,6 +156,7 @@ impl Pool {
             spin_or_yield(&mut spins);
         }
         s.job.store(std::ptr::null_mut(), Ordering::Relaxed);
+        std::hint::black_box(cell);
         let panics = std::mem::take(&mut *s.panics.lock().unwrap_or_else(|e| e.into_inner()));
         if panics.is_empty() { Ok(()) } else { Err(format!("CPU worker panicked: {}", panics.join("; "))) }
     }
@@ -237,7 +243,7 @@ fn worker(s: Arc<Shared>, id: usize) {
             return;
         }
         if spins < 4096 || idle_since.elapsed() < s.cfg.spin {
-            spin_or_yield(&mut spins);
+            idle_spin(&mut spins);
         } else {
             // Dekker-style handshake with `broadcast`: announce parking, then re-check before sleeping. The
             // timeout is only a safety net.

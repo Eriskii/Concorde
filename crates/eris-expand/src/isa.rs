@@ -94,6 +94,12 @@ pub const T_COUNT: u32 = 28;
 /// `${concat(..)}`: def tokens `a..a+b`; needs the host (new symbols or text).
 pub const T_CONCAT: u32 = 29;
 pub const T_END: u32 = 30;
+/// Start of a *deferrable region*: the `a` instructions that follow (`T_COPY` of the opening brace, the contents,
+/// `T_COPY` of the closing brace) produce the body `{ .. }` of a function written literally in an item-position
+/// template. `b`, `c` = def tokens of the two braces, `flags` = `open_class | close_class << 12`. A transcriber that
+/// defers (`plan::Defer`) emits the two braces only and records where to resume; every other executor (the Metal
+/// kernels, the eager CPU path) treats the op as a no-op and so produces the body in place.
+pub const T_BODY: u32 = 31;
 
 // Plan ops (`[w0, a, b, c]`, `w0 = op | extra << 8`).
 /// Copy tokens `a..a+b` from the macro definition, output context `c`.
@@ -176,6 +182,7 @@ pub fn msl_defs() -> String {
         ("T_COUNT", T_COUNT),
         ("T_CONCAT", T_CONCAT),
         ("T_END", T_END),
+        ("T_BODY", T_BODY),
         ("P_COPY_DEF", P_COPY_DEF),
         ("P_COPY_ARG", P_COPY_ARG),
         ("P_EMIT", P_EMIT),

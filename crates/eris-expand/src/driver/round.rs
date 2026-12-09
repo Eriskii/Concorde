@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::builtins::{self, Call};
-use crate::expand::{ExpandError, expand_rules};
+use crate::expand::{ExpandError, expand_rules_full};
 use crate::parse::FragParser;
 use crate::program::MF_OPAQUE;
 use crate::program::Program;
@@ -48,19 +48,9 @@ pub struct RoundStats {
 impl Expander {
     /// Applies cfg to and scans the crate roots, queuing everything expansion starts from.
     pub fn start(&mut self) {
-        let roots: Vec<u32> = self.crates.iter().map(|c| c.root).collect();
-        for r in roots {
-            self.scan_file(r as usize);
-        }
-    }
-
-    fn scan_file(&mut self, root: usize) {
-        let end = self.arena.end(root);
-        self.kill_pass(root, end);
-        self.scan(root, end);
-        while let Some(f) = self.linked.pop() {
-            self.scan_file(f as usize);
-        }
+        let roots: Vec<(usize, usize)> =
+            self.crates.iter().map(|c| (c.root as usize, self.arena.end(c.root as usize))).collect();
+        self.kill_scan(roots);
     }
 
     /// Queued invocations (node indices), for backends that batch them.
@@ -86,7 +76,14 @@ impl Expander {
 
     /// Expands one invocation on the CPU, appending its output tokens. With `ctx_base` the hygiene contexts were
     /// already allocated (a batch backend did it). Returns the arm (0 for builtins).
-    pub(crate) fn expand_call(&mut self, m: u32, call: &Call, ctx_base: Option<u32>) -> Result<u32, String> {
+    pub(crate) fn expand_call(
+        &mut self,
+        m: u32,
+        call: &Call,
+        ctx_base: Option<u32>,
+        defer: bool,
+    ) -> Result<u32, String> {
+        self.last = LastExpand::default();
         let info = &self.macros[m as usize];
         if info.builtin != 0 {
             let id = info.builtin;
@@ -94,16 +91,32 @@ impl Expander {
             return Ok(0);
         }
         let ctx_base = ctx_base.unwrap_or_else(|| self.begin_rules(m, call));
-        let r = match expand_rules(&self.prog, m, &mut self.toks, &self.src, call.args, ctx_base, &mut self.scr) {
+        self.last.ctx_base = ctx_base;
+        let args = (call.args.0 as u32, call.args.1 as u32);
+        self.last.args = args;
+        let defer = defer && self.opts.defer_bodies;
+        let caps = crate::expand::ExpandCaps::default();
+        let r = match expand_rules_full(
+            &self.prog,
+            m,
+            &mut self.toks,
+            &self.src,
+            call.args,
+            ctx_base,
+            &mut self.scr,
+            caps,
+            None,
+            defer,
+        ) {
             Err(ExpandError::Plan(crate::isa::PS_NEEDS_HOST)) => {
                 // `${concat(..)}` or a count the GPU cannot do: new identifiers are interned afterwards, in the
                 // order the transcriber asked for them, so the provisional ids it was given are the real ones.
                 self.syms.prepare(&self.src);
                 let base = self.syms.len() as u32;
                 let mut pending: Vec<Vec<u8>> = vec![];
-                let syms = &self.syms;
+                let (syms, src) = (&self.syms, &self.src);
                 let mut intern = |text: &[u8]| -> u32 {
-                    if let Some(id) = syms.peek(text) {
+                    if let Some(id) = syms.peek(src, text) {
                         return id;
                     }
                     match pending.iter().position(|p| p == text) {
@@ -114,7 +127,7 @@ impl Expander {
                         }
                     }
                 };
-                let r = crate::expand::expand_rules_host(
+                let r = crate::expand::expand_rules_full(
                     &self.prog,
                     m,
                     &mut self.toks,
@@ -124,6 +137,7 @@ impl Expander {
                     &mut self.scr,
                     Default::default(),
                     Some(&mut intern),
+                    defer,
                 );
                 for text in pending {
                     let id = self.syms.intern(&mut self.src, &text);
@@ -134,7 +148,11 @@ impl Expander {
             r => r,
         };
         match r {
-            Ok(e) => Ok(e.arm),
+            Ok(e) => {
+                self.last.defers = e.defers;
+                self.last.stack = e.stack;
+                Ok(e.arm)
+            }
             Err(ExpandError::NoMatch(s)) => {
                 Err(format!("no rules expected this token in macro call (arm statuses {s:?})"))
             }
@@ -143,7 +161,7 @@ impl Expander {
     }
 
     /// Allocates the hygiene contexts of an expansion of the `macro_rules!`/`macro` macro `m`.
-    fn begin_rules(&mut self, m: u32, call: &Call) -> u32 {
+    pub(super) fn begin_rules(&mut self, m: u32, call: &Call) -> u32 {
         let opaque = self.prog.macros[m as usize][2] & MF_OPAQUE != 0;
         let classes: Vec<u32> = self.prog.macro_classes(m).to_vec();
         let call_ctx = self.toks.ctx[call.path_tok as usize];
@@ -168,8 +186,7 @@ impl Expander {
         let derives = std::mem::take(&mut self.derive_pending);
         let mut st = RoundStats { round: self.stats.len(), ..Default::default() };
         let round_lo = self.toks.len();
-        // (output lo, output hi, node, macro id, arm)
-        let mut outs: Vec<(u32, u32, u32, u32, u32)> = vec![];
+        let mut outs: Vec<Out> = vec![];
         let mut still = vec![];
         let mut rules: Vec<(u32, u32, Call)> = vec![];
         let mut cpu_jobs: Vec<(u32, u32, Call)> = vec![];
@@ -182,7 +199,7 @@ impl Expander {
                 continue;
             };
             let Some(call) = self.call_of(node) else { continue };
-            if backend.is_some() && self.macros[m as usize].builtin == 0 {
+            if self.macros[m as usize].builtin == 0 {
                 rules.push((node, m, call));
             } else {
                 cpu_jobs.push((node, m, call));
@@ -197,16 +214,17 @@ impl Expander {
             for (j, (node, m, call)) in rules.iter().enumerate() {
                 match res[j] {
                     Some((arm, lo, hi)) => {
-                        outs.push((lo, hi, *node, *m, arm));
+                        let args = (call.args.0 as u32, call.args.1 as u32);
+                        outs.push(Out::new(lo, hi, *node, *m, arm, bases[j], args));
                         st.invocations += 1;
                     }
                     None => {
                         // The backend could not do it (a capacity, `${concat}`, or no arm matched): the CPU path
                         // either succeeds or reports the failure.
                         let start = self.toks.len();
-                        match self.expand_call(*m, call, Some(bases[j])) {
+                        match self.expand_call(*m, call, Some(bases[j]), false) {
                             Ok(arm) => {
-                                outs.push((start as u32, self.toks.len() as u32, *node, *m, arm));
+                                outs.push(self.out_of(start, *node, *m, arm));
                                 st.invocations += 1;
                                 st.fallbacks += 1;
                             }
@@ -219,14 +237,16 @@ impl Expander {
                     }
                 }
             }
+        } else if !rules.is_empty() {
+            self.rules_on_cpu(&rules, &mut outs, &mut st);
         }
         let rules_end = std::time::Instant::now();
         st.rules_ms += (rules_end - tr).as_secs_f64() * 1e3;
         for (node, m, call) in cpu_jobs {
             let start = self.toks.len();
-            match self.expand_call(m, &call, None) {
+            match self.expand_call(m, &call, None, true) {
                 Ok(arm) => {
-                    outs.push((start as u32, self.toks.len() as u32, node, m, arm));
+                    outs.push(self.out_of(start, node, m, arm));
                     st.invocations += 1;
                 }
                 Err(msg) => {
@@ -238,24 +258,11 @@ impl Expander {
         }
         let td = std::time::Instant::now();
         st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
-        for node in derives {
-            if self.dead[node as usize] != 0 {
-                continue;
-            }
-            let start = self.toks.len();
-            match crate::derive::expand_derives(self, node) {
-                Ok(()) => {
-                    if self.toks.len() > start {
-                        outs.push((start as u32, self.toks.len() as u32, node, NONE, 0));
-                        st.derives += 1;
-                    }
-                }
-                Err(msg) => {
-                    self.truncate_toks(start);
-                    self.diags.push(Diag { node, msg });
-                    st.failed += 1;
-                }
-            }
+        let derives: Vec<u32> = derives.into_iter().filter(|&n| self.dead[n as usize] == 0).collect();
+        if !derives.is_empty() {
+            let before = outs.len();
+            st.failed += self.derives_on_cpu(&derives, &mut outs);
+            st.derives += outs.len() - before;
         }
         st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
         st.unresolved = still.len();
@@ -264,9 +271,9 @@ impl Expander {
             self.stats.push(st.clone());
             return Ok(None);
         }
-        outs.sort_by_key(|o| o.0);
-        let starts: Vec<u32> = outs.iter().map(|o| o.0).collect();
-        let jobs: Vec<(u32, u32, u32)> = outs.iter().map(|o| (o.2, o.3, o.4)).collect();
+        outs.sort_by_key(|o| o.lo);
+        let starts: Vec<u32> = outs.iter().map(|o| o.lo).collect();
+        let jobs: Vec<(u32, u32, u32)> = outs.iter().map(|o| (o.scope, o.macro_id, o.arm)).collect();
         let round_hi = self.toks.len();
         st.tokens = round_hi - round_lo;
         st.expand_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -284,32 +291,87 @@ impl Expander {
         }
 
         let t2 = std::time::Instant::now();
-        let base = self.arena.append(&parsed.arena, round_lo as u32, NONE);
+        let base = self.append_parsed(&parsed.arena, round_lo as u32, NONE);
         st.nodes = parsed.arena.len();
         let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
         let mut i = base;
         while i < self.arena.len() {
             let tl = self.arena.tok_lo[i];
             let j = starts.partition_point(|&s| s <= tl) - 1;
-            self.arena.parent[i] = jobs[j].0;
+            if outs[j].chain_of == NONE {
+                self.arena.parent[i] = outs[j].node;
+            }
             exp_roots.push((j, i));
             i += (self.arena.size[i] as usize).max(1);
         }
+        // Chained calls: find each one in the tree of the expansion that holds it (parents come first). An
+        // expansion with no tokens has no tree but its call must be found all the same.
+        let mut root_of: Vec<u32> = vec![NONE; outs.len()];
+        for &(j, root) in &exp_roots {
+            root_of[j] = root as u32;
+        }
+        // One scan of each parent's tree finds all the calls it holds.
+        let mut by_parent: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for j in 0..outs.len() {
+            if outs[j].chain_of != NONE {
+                by_parent.entry(starts.partition_point(|&s| s <= outs[j].chain_of) - 1).or_default().push(j);
+            }
+        }
+        for (pj, js) in by_parent {
+            let mut nodes: std::collections::HashMap<u32, u32> = Default::default();
+            if root_of[pj] != NONE {
+                let a = &self.arena;
+                let r = root_of[pj] as usize;
+                for n in r..a.end(r) {
+                    if a.kind(n) == crate::arena::k::MACRO_CALL
+                        && let Some(c) = a.children(n).find(|&c| a.kind(c) == crate::arena::k::PATH_SEG)
+                    {
+                        nodes.insert(a.tok_lo[c], n as u32);
+                    }
+                }
+            }
+            for j in js {
+                let node = match nodes.get(&outs[j].path_tok) {
+                    Some(&n) => n,
+                    None => {
+                        // The parser did not see a call there: keep the tree consistent and say so.
+                        self.diags
+                            .push(Diag { node: outs[j].scope, msg: "chained macro call not found in the tree".into() });
+                        outs[pj].node
+                    }
+                };
+                outs[j].node = node;
+                if root_of[j] != NONE {
+                    self.arena.parent[root_of[j] as usize] = node;
+                }
+            }
+        }
         let first_exp = self.expansions.len();
-        for (j, o) in outs.iter().enumerate() {
+        for o in outs.iter() {
             let idx = self.expansions.len() as u32;
-            self.expansions.push(Exp { node: o.2, macro_id: o.3, lo: o.0, hi: o.1, root: NONE, arm: o.4 });
-            self.exp_of.insert(o.2, idx);
-            let _ = j;
+            self.expansions.push(Exp {
+                node: o.node,
+                macro_id: o.macro_id,
+                lo: o.lo,
+                hi: o.hi,
+                root: NONE,
+                arm: o.arm,
+                ctx_base: o.ctx_base,
+                args: o.args,
+            });
+            if o.chain_of == NONE || !self.exp_of.contains_key(&o.node) {
+                self.exp_of.insert(o.node, idx);
+            }
+        }
+        for o in outs.iter_mut().filter(|o| !o.defers.is_empty() || !o.derive_defers.is_empty()) {
+            let exp = self.exp_of[&o.node];
+            self.push_defers(exp, o.lo, std::mem::take(&mut o.defers), &o.stack);
+            self.push_derive_defers(exp, o.node, &o.derive_defers);
         }
         for (j, root) in exp_roots {
             self.expansions[first_exp + j].root = root as u32;
         }
-        self.kill_pass(base, self.arena.len());
-        self.scan(base, self.arena.len());
-        while let Some(f) = self.linked.pop() {
-            self.scan_file(f as usize);
-        }
+        self.kill_scan(vec![(base, self.arena.len())]);
         st.scan_ms = t2.elapsed().as_secs_f64() * 1e3;
         self.stats.push(st.clone());
         Ok(Some(st))

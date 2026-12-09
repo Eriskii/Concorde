@@ -4,6 +4,44 @@ use super::*;
 
 const C: &str = "__eris_crate";
 
+/// What the text of a method body is replaced by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BodyMode {
+    /// `{ body }`.
+    Eager,
+    /// `{ __eris_body }`: a placeholder the expander finds again after lexing (see `Expander::expand_derives`).
+    Marker,
+    /// `{ body }`, also kept in `Bd::captured`: the text is generated to get this one piece.
+    Only,
+}
+
+pub struct Bd {
+    pub mode: BodyMode,
+    pub captured: Option<String>,
+    /// Number of bodies written so far.
+    pub n: usize,
+}
+
+impl Bd {
+    pub fn new(mode: BodyMode) -> Bd {
+        Bd { mode, captured: None, n: 0 }
+    }
+
+    /// The braces of a method body. The body text is only built when it is written out.
+    pub fn fmt(&mut self, body: impl FnOnce() -> String) -> String {
+        self.n += 1;
+        match self.mode {
+            BodyMode::Eager => format!("{{ {} }}", body()),
+            BodyMode::Marker => "{ __eris_body }".to_string(),
+            BodyMode::Only => {
+                let t = format!("{{ {} }}", body());
+                self.captured = Some(t.clone());
+                t
+            }
+        }
+    }
+}
+
 struct Head<'a> {
     info: &'a ItemInfo,
     is_const: bool,
@@ -83,7 +121,7 @@ fn field_expr(v: &VariantInfo, n: usize) -> String {
     }
 }
 
-pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool) -> Option<String> {
+pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut Bd) -> Option<String> {
     let h = Head { info: i, is_const };
     let n = &i.name;
     let e = i.is_enum;
@@ -94,28 +132,31 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool) -> Optio
             format!("{} {{}}", h.header(&format!("{C}::marker::ConstParamTy_"), &format!("{C}::marker::ConstParamTy_")))
         }
         "Clone" => {
-            let body = if i.is_union {
-                "*self".to_string()
-            } else if i.variants.is_empty() {
-                "match *self {}".to_string()
-            } else {
-                let arms: Vec<String> = i
-                    .variants
-                    .iter()
-                    .map(|v| {
-                        format!(
-                            "{} => {}",
-                            pat(v, n, e, "__self_"),
-                            construct(v, n, e, |k| format!("{C}::clone::Clone::clone(__self_{k})"))
-                        )
-                    })
-                    .collect();
-                format!("match self {{ {} }}", arms.join(", "))
+            let body = || -> String {
+                if i.is_union {
+                    "*self".to_string()
+                } else if i.variants.is_empty() {
+                    "match *self {}".to_string()
+                } else {
+                    let arms: Vec<String> = i
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            format!(
+                                "{} => {}",
+                                pat(v, n, e, "__self_"),
+                                construct(v, n, e, |k| format!("{C}::clone::Clone::clone(__self_{k})"))
+                            )
+                        })
+                        .collect();
+                    format!("match self {{ {} }}", arms.join(", "))
+                }
             };
             let mut out = format!(
-                "{} {{ #[inline] fn clone(&self) -> {n}{} {{ {body} }} }}",
+                "{} {{ #[inline] fn clone(&self) -> {n}{} {} }}",
                 h.header(&format!("{C}::clone::Clone"), &format!("{C}::clone::Clone")),
-                generic_args(i)
+                generic_args(i),
+                bd.fmt(body)
             );
             if has_copy && i.params.is_empty() {
                 let t = h.header(&format!("{C}::clone::TrivialClone"), &format!("{C}::clone::TrivialClone"));
@@ -131,40 +172,48 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool) -> Optio
             out
         }
         "PartialEq" => {
-            let body = if i.is_union {
-                "true".to_string()
-            } else if i.variants.is_empty() {
-                "match *self {}".to_string()
-            } else {
-                let arms: Vec<String> = i
-                    .variants
-                    .iter()
-                    .filter(|v| !v.fields.is_empty())
-                    .map(|v| {
-                        let conds: Vec<String> =
-                            (0..v.fields.len()).map(|k| format!("*__self_{k} == *__arg1_{k}")).collect();
-                        format!("({}, {}) => {}", pat(v, n, e, "__self_"), pat(v, n, e, "__arg1_"), conds.join(" && "))
-                    })
-                    .collect();
-                let m = if arms.is_empty() {
+            let body = || -> String {
+                if i.is_union {
                     "true".to_string()
-                } else if i.variants.iter().all(|v| !v.fields.is_empty()) && !e {
-                    format!("match (self, other) {{ {} }}", arms.join(", "))
+                } else if i.variants.is_empty() {
+                    "match *self {}".to_string()
                 } else {
-                    format!("match (self, other) {{ {}, _ => true }}", arms.join(", "))
-                };
-                if e {
-                    format!(
-                        "let __self_discr = {C}::intrinsics::discriminant_value(self); let __arg1_discr = {C}::intrinsics::discriminant_value(other); __self_discr == __arg1_discr && {m}"
-                    )
-                } else {
-                    m
+                    let arms: Vec<String> = i
+                        .variants
+                        .iter()
+                        .filter(|v| !v.fields.is_empty())
+                        .map(|v| {
+                            let conds: Vec<String> =
+                                (0..v.fields.len()).map(|k| format!("*__self_{k} == *__arg1_{k}")).collect();
+                            format!(
+                                "({}, {}) => {}",
+                                pat(v, n, e, "__self_"),
+                                pat(v, n, e, "__arg1_"),
+                                conds.join(" && ")
+                            )
+                        })
+                        .collect();
+                    let m = if arms.is_empty() {
+                        "true".to_string()
+                    } else if i.variants.iter().all(|v| !v.fields.is_empty()) && !e {
+                        format!("match (self, other) {{ {} }}", arms.join(", "))
+                    } else {
+                        format!("match (self, other) {{ {}, _ => true }}", arms.join(", "))
+                    };
+                    if e {
+                        format!(
+                            "let __self_discr = {C}::intrinsics::discriminant_value(self); let __arg1_discr = {C}::intrinsics::discriminant_value(other); __self_discr == __arg1_discr && {m}"
+                        )
+                    } else {
+                        m
+                    }
                 }
             };
             format!(
-                "{} {{ #[inline] fn eq(&self, other: &{n}{}) -> bool {{ {body} }} }} {} {{}}",
+                "{} {{ #[inline] fn eq(&self, other: &{n}{}) -> bool {} }} {} {{}}",
                 h.header(&format!("{C}::cmp::PartialEq"), &format!("{C}::cmp::PartialEq")),
                 generic_args(i),
+                bd.fmt(body),
                 Head { info: i, is_const: false }
                     .header(&format!("{C}::marker::StructuralPartialEq"), &format!("{C}::cmp::PartialEq"))
             )
@@ -193,32 +242,35 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool) -> Optio
                 }
                 s
             };
-            let body = if i.is_union || i.variants.is_empty() {
-                "match *self {}".to_string()
-            } else {
-                let mut arms: Vec<String> = i
-                    .variants
-                    .iter()
-                    .map(|v| format!("({}, {}) => {}", pat(v, n, e, "__self_"), pat(v, n, e, "__arg1_"), chain(v)))
-                    .collect();
-                if e {
-                    if i.variants.len() > 1 {
-                        arms.push(format!("_ => unsafe {{ {C}::intrinsics::unreachable() }}"));
-                    }
-                    format!(
-                        "let __self_discr = {C}::intrinsics::discriminant_value(self); let __arg1_discr = {C}::intrinsics::discriminant_value(other); \
-                         if __self_discr == __arg1_discr {{ match (self, other) {{ {} }} }} else {{ {cmp_path}(&__self_discr, &__arg1_discr) }}",
-                        arms.join(", ")
-                    )
+            let body = || -> String {
+                if i.is_union || i.variants.is_empty() {
+                    "match *self {}".to_string()
                 } else {
-                    format!("match (self, other) {{ {} }}", arms.join(", "))
+                    let mut arms: Vec<String> = i
+                        .variants
+                        .iter()
+                        .map(|v| format!("({}, {}) => {}", pat(v, n, e, "__self_"), pat(v, n, e, "__arg1_"), chain(v)))
+                        .collect();
+                    if e {
+                        if i.variants.len() > 1 {
+                            arms.push(format!("_ => unsafe {{ {C}::intrinsics::unreachable() }}"));
+                        }
+                        format!(
+                            "let __self_discr = {C}::intrinsics::discriminant_value(self); let __arg1_discr = {C}::intrinsics::discriminant_value(other); \
+                         if __self_discr == __arg1_discr {{ match (self, other) {{ {} }} }} else {{ {cmp_path}(&__self_discr, &__arg1_discr) }}",
+                            arms.join(", ")
+                        )
+                    } else {
+                        format!("match (self, other) {{ {} }}", arms.join(", "))
+                    }
                 }
             };
             let tr = if ord { "Ord" } else { "PartialOrd" };
             format!(
-                "{} {{ #[inline] fn {mname}(&self, other: &{n}{}) -> {ret_ty} {{ {body} }} }}",
+                "{} {{ #[inline] fn {mname}(&self, other: &{n}{}) -> {ret_ty} {} }}",
                 h.header(&format!("{C}::cmp::{tr}"), &format!("{C}::cmp::{tr}")),
-                generic_args(i)
+                generic_args(i),
+                bd.fmt(body)
             )
         }
         "Hash" => {
@@ -228,25 +280,31 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool) -> Optio
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let body = if i.is_union {
-                String::new()
-            } else if i.variants.is_empty() {
-                "match *self {}".to_string()
-            } else {
-                let arms: Vec<String> =
-                    i.variants.iter().map(|v| format!("{} => {{ {} }}", pat(v, n, e, "__self_"), hashes(v))).collect();
-                let discr = if e {
-                    format!(
-                        "let __self_discr = {C}::intrinsics::discriminant_value(self); {C}::hash::Hash::hash(&__self_discr, state); "
-                    )
-                } else {
+            let body = || -> String {
+                if i.is_union {
                     String::new()
-                };
-                format!("{discr}match self {{ {} }}", arms.join(", "))
+                } else if i.variants.is_empty() {
+                    "match *self {}".to_string()
+                } else {
+                    let arms: Vec<String> = i
+                        .variants
+                        .iter()
+                        .map(|v| format!("{} => {{ {} }}", pat(v, n, e, "__self_"), hashes(v)))
+                        .collect();
+                    let discr = if e {
+                        format!(
+                            "let __self_discr = {C}::intrinsics::discriminant_value(self); {C}::hash::Hash::hash(&__self_discr, state); "
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!("{discr}match self {{ {} }}", arms.join(", "))
+                }
             };
             format!(
-                "{} {{ #[inline] fn hash<__H: {C}::hash::Hasher>(&self, state: &mut __H) {{ {body} }} }}",
-                h.header(&format!("{C}::hash::Hash"), &format!("{C}::hash::Hash"))
+                "{} {{ #[inline] fn hash<__H: {C}::hash::Hasher>(&self, state: &mut __H) {} }}",
+                h.header(&format!("{C}::hash::Hash"), &format!("{C}::hash::Hash")),
+                bd.fmt(body)
             )
         }
         "Debug" => {
@@ -274,23 +332,27 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool) -> Optio
                 };
                 format!("{p} => {{ {body} }}")
             };
-            let body = if i.is_union || i.variants.is_empty() {
-                "match *self {}".to_string()
-            } else {
-                format!("match self {{ {} }}", i.variants.iter().map(arm).collect::<Vec<_>>().join(", "))
+            let body = || -> String {
+                if i.is_union || i.variants.is_empty() {
+                    "match *self {}".to_string()
+                } else {
+                    format!("match self {{ {} }}", i.variants.iter().map(arm).collect::<Vec<_>>().join(", "))
+                }
             };
             format!(
-                "{} {{ fn fmt(&self, f: &mut {C}::fmt::Formatter<'_>) -> {C}::fmt::Result {{ {body} }} }}",
-                h.header(&format!("{C}::fmt::Debug"), &format!("{C}::fmt::Debug"))
+                "{} {{ fn fmt(&self, f: &mut {C}::fmt::Formatter<'_>) -> {C}::fmt::Result {} }}",
+                h.header(&format!("{C}::fmt::Debug"), &format!("{C}::fmt::Debug")),
+                bd.fmt(body)
             )
         }
         "Default" => {
             let v = if e { i.variants.iter().find(|v| v.is_default)? } else { i.variants.first()? };
-            let body = construct(v, n, e, |_| format!("{C}::default::Default::default()"));
+            let body = || construct(v, n, e, |_| format!("{C}::default::Default::default()"));
             format!(
-                "{} {{ #[inline] fn default() -> {n}{} {{ {body} }} }}",
+                "{} {{ #[inline] fn default() -> {n}{} {} }}",
                 h.header(&format!("{C}::default::Default"), &format!("{C}::default::Default")),
-                generic_args(i)
+                generic_args(i),
+                bd.fmt(body)
             )
         }
         _ => return None,

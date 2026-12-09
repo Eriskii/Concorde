@@ -4,11 +4,13 @@
 //! a repetition body can be compiled on its own and spliced.
 
 use super::*;
-use eris_lex::sym::KW_CRATE;
+use eris_lex::sym::*;
 
 pub(crate) fn compile(cx: &mut Cx, prog: &mut Program, lo: usize, hi: usize) -> R<()> {
     let mut vars = vec![];
-    let code = body(cx, lo, hi, &mut vars)?;
+    // The top level of a template is an item list as far as deferral goes: an expansion in another position
+    // runs the regions in place (`T_BODY` is a no-op unless the caller defers).
+    let code = body(cx, lo, hi, &mut vars, true)?;
     prog.code.extend(code);
     prog.code.push(ins(T_END, 0, 0, 0, 0));
     Ok(())
@@ -48,11 +50,28 @@ fn lookup(cx: &Cx, name: u32) -> Option<u32> {
     cx.bindings.iter().position(|b| b.name == name).map(|p| p as u32)
 }
 
-fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>) -> R<Vec<Ins>> {
+/// What the last keywords of the current item say the next brace group is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kw {
+    None,
+    /// After `fn`: the group is the body (unless it sits in generic arguments).
+    Fn,
+    /// After `impl`, `trait`, `mod` (and `extern "C"`): the group is an item list.
+    Block,
+    Extern,
+    /// After `macro_rules` / `macro`: nothing in there is an item of this template.
+    Macro,
+}
+
+fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>, items: bool) -> R<Vec<Ins>> {
     let t = cx.env.toks;
     let mut out: Vec<Ins> = vec![];
     let mut run: Option<Run> = None;
     let mut i = lo;
+    let mut kw = Kw::None;
+    // Tokens below this index are inside a group that is not scanned for items (parameters, attributes, generic
+    // arguments, macro arguments, struct bodies).
+    let mut skip_until = lo;
     while i < hi {
         if t.kind[i] == kind::PUNCT && t.aux[i] == b'$' as u32 && i + 1 < hi {
             let (k1, a1) = (t.kind[i + 1], t.aux[i + 1]);
@@ -80,7 +99,8 @@ fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>) -> R<Vec<Ins>> {
                 let (sep, _op, next) = cx.kleene(close, hi)?;
                 flush(&mut out, &mut run);
                 let mut inner_vars = vec![];
-                let inner = body(cx, i + 2, close, &mut inner_vars)?;
+                let inner_items = items && kw == Kw::None && i >= skip_until;
+                let inner = body(cx, i + 2, close, &mut inner_vars, inner_items)?;
                 let mut uniq: Vec<u32> = vec![];
                 for v in inner_vars {
                     if !uniq.contains(&v) {
@@ -116,11 +136,129 @@ fn body(cx: &mut Cx, lo: usize, hi: usize, vars: &mut Vec<u32>) -> R<Vec<Ins>> {
                 continue;
             }
         }
+        if cx.strip_inert && items && i >= skip_until && is_inert_attr(cx, i, hi) {
+            // The variables inside still count for the repetition they are in; their code is dropped.
+            let close = group_end(&cx.v(), i + 1, hi);
+            body(cx, i, close + 1, vars, false)?;
+            i = close + 1;
+            continue;
+        }
+        if items && i >= skip_until {
+            match classify(cx, i, lo, hi, &mut kw) {
+                Item::Plain => {}
+                Item::Skip(end) => skip_until = end,
+                Item::Body(close) => {
+                    flush(&mut out, &mut run);
+                    let inner = body(cx, i + 1, close, vars, false)?;
+                    let (co, cc) = (cx.class_of(i), cx.class_of(close));
+                    out.push(ins(T_BODY, co | cc << 12, inner.len() as u32 + 2, i as u32, close as u32));
+                    out.push(ins(T_COPY, 0, i as u32, 1, co));
+                    out.extend(inner);
+                    out.push(ins(T_COPY, 0, close as u32, 1, cc));
+                    kw = Kw::None;
+                    i = close + 1;
+                    continue;
+                }
+                Item::List(close) => {
+                    add(cx, &mut out, &mut run, i);
+                    flush(&mut out, &mut run);
+                    let inner = body(cx, i + 1, close, vars, true)?;
+                    out.extend(inner);
+                    add(cx, &mut out, &mut run, close);
+                    kw = Kw::None;
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
         add(cx, &mut out, &mut run, i);
         i += 1;
     }
     flush(&mut out, &mut run);
     Ok(out)
+}
+
+/// Is token `i` the `#` of an outer attribute `#[name ..]` with an inert name?
+fn is_inert_attr(cx: &Cx, i: usize, hi: usize) -> bool {
+    let t = cx.env.toks;
+    if i + 3 >= hi || !cx.is_punct(i, b'#') || t.kind[i + 1] != kind::OPEN_BRACKET || t.kind[i + 2] != kind::IDENT {
+        return false;
+    }
+    let name = cx.env.syms.text(cx.env.src, t.aux[i + 2]);
+    if !matches!(name, b"doc" | b"stable" | b"unstable" | b"rustc_const_stable" | b"rustc_const_unstable") {
+        return false;
+    }
+    group_end(&cx.v(), i + 1, hi) < hi
+}
+
+enum Item {
+    Plain,
+    /// Do not classify tokens before this index.
+    Skip(usize),
+    /// The brace group closing at this index is a function body.
+    Body(usize),
+    /// The brace group closing at this index is an item list.
+    List(usize),
+}
+
+/// Looks at the literal token `i` of an item-level stretch of a template (`lo..hi`) and says what it is. `kw` is the
+/// state between tokens. Only certain cases are reported as bodies: a body is the first brace group after `fn` that
+/// is not inside generic arguments, and it is not deferred if it holds a `${..}` metavariable expression, whose
+/// values (new symbols, counts) are only available while the expansion runs.
+fn classify(cx: &Cx, i: usize, lo: usize, hi: usize, kw: &mut Kw) -> Item {
+    let t = cx.env.toks;
+    let k = t.kind[i];
+    let punct = |j: usize, c: u8| t.kind[j] == kind::PUNCT && t.aux[j] == c as u32;
+    if k == kind::IDENT && t.flags[i] & F_RAW == 0 {
+        match t.aux[i] {
+            KW_FN if matches!(*kw, Kw::None | Kw::Extern) => *kw = Kw::Fn,
+            KW_IMPL | KW_TRAIT | KW_MOD if *kw == Kw::None => *kw = Kw::Block,
+            KW_EXTERN if *kw == Kw::None => *kw = Kw::Extern,
+            KW_MACRO | MACRO_RULES => *kw = Kw::Macro,
+            _ => {}
+        }
+        return Item::Plain;
+    }
+    if punct(i, b';') {
+        *kw = Kw::None;
+        return Item::Plain;
+    }
+    if !kind::is_open(k) {
+        return Item::Plain;
+    }
+    let close = group_end(&cx.v(), i, hi);
+    if close >= hi {
+        return Item::Plain;
+    }
+    if k != kind::OPEN_BRACE {
+        return Item::Skip(close + 1);
+    }
+    // `name! { .. }` and `macro_rules! name { .. }`: macro arguments are not items of this template.
+    let ident = |j: usize| t.kind[j] == kind::IDENT;
+    let macro_args = (i >= lo + 2 && punct(i - 1, b'!') && ident(i - 2))
+        || (i >= lo + 3 && ident(i - 1) && punct(i - 2, b'!') && ident(i - 3));
+    if macro_args {
+        *kw = Kw::None;
+        return Item::Skip(close + 1);
+    }
+    // A group in generic arguments (`Foo<{ N }>`) is neither.
+    let in_generics =
+        (i > lo && t.kind[i - 1] == kind::PUNCT && matches!(t.aux[i - 1] as u8, b'<' | b',' | b'=' | b':'))
+            || (close + 1 < hi
+                && t.kind[close + 1] == kind::PUNCT
+                && matches!(t.aux[close + 1] as u8, b'>' | b',' | b'+' | b'=' | b':'));
+    if in_generics {
+        return Item::Skip(close + 1);
+    }
+    let meta_expr = (i + 1..close).any(|j| punct(j, b'$') && t.kind[j + 1] == kind::OPEN_BRACE);
+    match *kw {
+        Kw::Fn if !meta_expr => Item::Body(close),
+        Kw::Block | Kw::Extern => Item::List(close),
+        _ => {
+            *kw = Kw::None;
+            Item::Skip(close + 1)
+        }
+    }
 }
 
 /// `${name(args)}` with the contents of the braces at `lo..hi`.

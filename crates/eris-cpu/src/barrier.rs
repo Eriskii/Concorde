@@ -2,15 +2,42 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-/// One step of a spin wait: a CPU pause, and a `yield_now` every 1024th call so an oversubscribed machine still
-/// makes progress. Keep the counter across the loop.
+use std::time::Duration;
+
+/// Pause steps, then yield steps, before waits turn into short sleeps.
+const PAUSES: u32 = 256;
+const YIELDS: u32 = 2048;
+
+/// One step of a wait for another thread of the same job (a barrier, a count that others publish, units others
+/// run). Keep the counter across the loop.
+///
+/// - The first few hundred calls are CPU pauses (the thread waited for is usually microseconds behind).
+/// - Then `yield_now`, so that on an oversubscribed machine the thread waited for can run.
+/// - Past that, a short sleep: a wait this long means the waited-for thread is not running (more runnable threads
+///   than cores, as when several jobs run at once), and burning the core would only take it from the threads the
+///   wait is for. The wait costs at most one sleep (tens of microseconds) more once it ends.
 #[inline(always)]
 pub fn spin_or_yield(spins: &mut u32) {
-    *spins = spins.wrapping_add(1);
-    if spins.is_multiple_of(1024) {
+    let n = spins.wrapping_add(1);
+    *spins = n;
+    if n < PAUSES {
+        std::hint::spin_loop();
+    } else if n < YIELDS {
         std::thread::yield_now();
     } else {
+        std::thread::sleep(Duration::from_micros(25));
+    }
+}
+
+/// One step of a wait that may be long without anything being wrong: a pool worker with no job, a queue with nothing
+/// in it yet. Pauses, then yields.
+#[inline(always)]
+pub fn idle_spin(spins: &mut u32) {
+    *spins = spins.wrapping_add(1);
+    if *spins < PAUSES {
         std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
     }
 }
 

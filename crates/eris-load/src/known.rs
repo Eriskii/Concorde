@@ -54,11 +54,40 @@ pub const INERT: &[&str] = &[
 pub struct Known {
     pub ids: [u32; NAMES.len()],
     pub inert: Vec<u8>,
+    /// Subtracted from a symbol id to index `inert` (0 for a batch; `LOCAL_TAG` for the streaming loader's tagged
+    /// worker-local ids).
+    tag: u32,
+}
+
+/// The names the streaming loader reserves in every worker's symbol table (see `SymTab::init_reserved`), in order:
+/// the well-known names, then the inert attribute names that are not among them. Their local ids are fixed, so no
+/// scan is needed.
+pub fn reserved_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = NAMES.to_vec();
+    v.extend(INERT.iter().filter(|n| !NAMES.contains(n)));
+    v
 }
 
 impl Known {
     pub fn id(&self, k: K) -> u32 {
         self.ids[k as usize]
+    }
+
+    /// The well-known ids of tables initialized with [`reserved_names`]: worker-local ids, tagged.
+    pub fn reserved() -> Known {
+        use eris_lex::cpu::stream::LOCAL_TAG;
+        use eris_lex::sym::FIRST_DYNAMIC;
+        let names = reserved_names();
+        let tagged = |i: usize| (FIRST_DYNAMIC + i as u32) | LOCAL_TAG;
+        let mut ids = [NONE; NAMES.len()];
+        for (k, id) in ids.iter_mut().enumerate() {
+            *id = tagged(k);
+        }
+        let mut inert = vec![0u8; FIRST_DYNAMIC as usize + names.len()];
+        for (i, name) in names.iter().enumerate() {
+            inert[FIRST_DYNAMIC as usize + i] = INERT.contains(name) as u8;
+        }
+        Known { ids, inert, tag: LOCAL_TAG }
     }
 
     /// Scans symbols `0..n_syms` whose text is `src[sym_lo[i]..sym_hi[i]]` (`sym_lo == NONE`: pre-seeded and absent).
@@ -82,12 +111,12 @@ impl Known {
                 inert[i] = 1;
             }
         }
-        Known { ids, inert }
+        Known { ids, inert, tag: 0 }
     }
 
     /// Whether local symbol `s` names an inert attribute.
     #[inline]
     pub fn is_inert(&self, s: u32) -> bool {
-        self.inert.get(s as usize).is_some_and(|&b| b != 0)
+        self.inert.get(s.wrapping_sub(self.tag) as usize).is_some_and(|&b| b != 0)
     }
 }

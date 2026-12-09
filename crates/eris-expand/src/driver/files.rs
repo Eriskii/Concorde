@@ -60,24 +60,50 @@ impl Expander {
 
     /// Lexes `bytes` as synthesized text (in the source extension) and appends its tokens. Returns the token range.
     pub fn add_synth_source(&mut self, bytes: &[u8]) -> Result<(usize, usize), String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        Ok(self.add_synth_batch(&[text], &[0])?[0])
+    }
+
+    /// Lexes several texts in one call and appends their tokens; token `i` of text `j` gets context `ctxs[j]`.
+    /// Returns the token range of each text.
+    pub fn add_synth_batch(&mut self, texts: &[&str], ctxs: &[u32]) -> Result<Vec<(usize, usize)>, String> {
+        let total: usize = texts.iter().map(|t| t.len()).sum();
+        let mut bytes = Vec::with_capacity(total);
+        let mut fs = vec![0u32];
+        for t in texts {
+            bytes.extend_from_slice(t.as_bytes());
+            fs.push(bytes.len() as u32);
+        }
         let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(1));
-        let out = lexer.lex_blocking(bytes, &[0, bytes.len() as u32])?;
-        let (base, _) = self.src.add(bytes);
+        let out = lexer.lex_blocking(&bytes, &fs)?;
+        let (base, _) = self.src.add(&bytes);
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();
         for id in eris_lex::sym::FIRST_DYNAMIC as usize..out.symbol_count() {
             let text = &bytes[out.sym_lo()[id] as usize..out.sym_hi()[id] as usize];
             map[id] = self.syms.intern(&mut self.src, text);
         }
+        let n = out.token_count();
         let first = self.toks.len();
-        for i in 0..out.token_count() {
-            let k = out.kind()[i];
-            let mut aux = out.aux()[i];
-            if k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && aux != NO_SYM) {
-                aux = map[aux as usize];
+        let t = &mut self.toks;
+        t.kind.extend_from_slice(out.kind());
+        t.flags.extend_from_slice(out.flags());
+        t.lo.extend(out.lo().iter().map(|&x| x + base));
+        t.hi.extend(out.hi().iter().map(|&x| x + base));
+        t.aux.extend(out.kind().iter().zip(out.aux()).map(|(&k, &a)| {
+            if k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM) {
+                map[a as usize]
+            } else {
+                a
             }
-            self.toks.push(k, out.flags()[i], out.lo()[i] + base, out.hi()[i] + base, aux, 0);
+        }));
+        t.ctx.resize(first + n, 0);
+        let mut ranges = Vec::with_capacity(texts.len());
+        for (j, &ctx) in ctxs.iter().enumerate().take(texts.len()) {
+            let (lo, hi) = (first + out.file_token_start[j] as usize, first + out.file_token_start[j + 1] as usize);
+            t.ctx[lo..hi].fill(ctx);
+            ranges.push((lo, hi));
         }
-        Ok((first, self.toks.len()))
+        Ok(ranges)
     }
 
     /// Reads `rel` relative to the directory of the file containing `tok`.
@@ -103,7 +129,8 @@ impl Expander {
             if p == NONE {
                 return best;
             }
-            if a.kind(n as usize) == k::FILE && a.kind(p as usize) != k::MOD {
+            let under_macro = matches!(a.kind(p as usize), k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO);
+            if (a.kind(n as usize) == k::FILE && a.kind(p as usize) != k::MOD) || under_macro {
                 // `n` is the root of the expansion of `p`: continue from the call that produced it.
                 if let Some(seg) = a.children(p as usize).find(|&c| a.kind(c) == k::PATH_SEG) {
                     best = a.tok_lo[seg];

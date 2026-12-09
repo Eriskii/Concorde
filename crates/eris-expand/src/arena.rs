@@ -33,15 +33,20 @@ pub mod k {
     pub const WHERE: u16 = 34;
     pub const PATH_SEG: u16 = 40;
     pub const TY_MACRO: u16 = 62;
+    pub const TY_PAREN: u16 = 56;
+    pub const PAT_TUPLE: u16 = 78;
     pub const PAT_MACRO: u16 = 85;
     pub const FN_BODY: u16 = 90;
     pub const DELIM: u16 = 95;
+    pub const STMT_LET: u16 = 100;
     pub const STMT_MACRO: u16 = 103;
     pub const E_LIT: u16 = 110;
+    pub const E_BINARY: u16 = 113;
     pub const E_TUPLE_FIELD: u16 = 119;
     pub const E_BLOCK: u16 = 126;
     pub const E_MACRO: u16 = 147;
     pub const E_ARRAY: u16 = 144;
+    pub const E_PAREN: u16 = 146;
     /// Reserved by eris-expand for `format_args!` (children: the argument expressions; payload: index into
     /// `Expander::formats`). Not produced by the parser.
     pub const E_FORMAT_ARGS: u16 = 150;
@@ -49,6 +54,10 @@ pub mod k {
 }
 
 pub const NONE: u32 = u32::MAX;
+/// Flag (bit 0, before `<< 16`) that eris-expand sets on an `E_PAREN` / `TY_PAREN` made by an invisible group (the
+/// `F_INVIS` parentheses around an interpolated `expr`/`ty`): the node only groups, consumers treat it as its child.
+/// The parser has no terminal class for invisible delimiters, so it cannot do this itself.
+pub const F_PAREN_INVISIBLE: u32 = 1;
 /// Flag of nodes that start with a leading `::`.
 pub const F_GLOBAL: u32 = 1 << 15;
 
@@ -83,9 +92,12 @@ impl Arena {
     }
     /// Does the node's payload hold a token index (rebased when a segment is merged)?
     fn payload_is_token(&self, i: usize) -> bool {
-        match self.kind(i) {
-            k::ABI | k::E_LIT | k::E_TUPLE_FIELD => self.payload[i] != NONE,
-            k::E_FIELD_INIT => self.flags(i) & 2 != 0,
+        Self::payload_is_token_of(self.head[i], self.payload[i])
+    }
+    pub fn payload_is_token_of(head: u32, payload: u32) -> bool {
+        match (head & 0xFFFF) as u16 {
+            k::ABI | k::E_LIT | k::E_TUPLE_FIELD => payload != NONE,
+            k::E_FIELD_INIT => (head >> 16) & 2 != 0,
             _ => false,
         }
     }

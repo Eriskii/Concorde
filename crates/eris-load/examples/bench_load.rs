@@ -2,12 +2,16 @@
 //! metric is cold wall time per process.
 //!
 //! ```text
-//! cargo run --release -p eris-load --example bench_load -- scale  [--runs 20] [--threads 8,12,17]
-//!     std graph from process start to output ready, per phase and level; lazy and eager, interleaved.
+//! cargo run --release -p eris-load --example bench_load -- scale  [--runs 20] [--threads 8,12,17] [--level]
+//!     std graph from process start to output ready, with the CPU time of each phase summed over the workers; lazy
+//!     and eager, interleaved. `--level` loads level by level (`LoadOptions::stream = false`) instead.
 //! cargo run --release -p eris-load --example bench_load -- device [--runs 20] [--threads 17] [--eager]
 //!     the same with a Metal device being created on another thread (MTLCopyAllDevices), against the device alone.
 //! cargo run --release -p eris-load --example bench_load -- levels [--threads 17] [--eager]
 //!     one run's per-level table.
+//! cargo run --release -p eris-load --example bench_load -- ab EXE_A EXE_B [--runs 30] [--threads 8] [--eager]
+//!     interleaves fresh-process runs of two builds of this example (copies of the binary) and prints median / p90 /
+//!     min of start-to-ready for both (the machine is shared: only interleaved numbers mean anything).
 //! ```
 
 use eris_load::{LoadOptions, Loader};
@@ -56,12 +60,25 @@ fn run(args: &[String], t0: Instant) {
     let loader_ms = ms(t);
     let mut opts = LoadOptions::new(lib);
     opts.lazy = !eager;
+    opts.stream = !args.iter().any(|a| a == "--level");
     opts.overlap_placement = !args.iter().any(|a| a == "--sync-merge");
-    let ld = loader.load(opts).unwrap();
+    let repeat: usize = arg(args, "--repeat", 1);
+    // `--repeat K`: K further loads, for external sampling profilers (`sample`); the reported numbers are the first's.
+    let ld = loader.load(opts.clone()).unwrap();
     let load_done = ms(t0);
+    // Page faults and CPU times of the whole process so far (start included).
+    let (minflt, utime, stime) = unsafe {
+        let mut r: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut r);
+        let t = |v: libc::timeval| v.tv_sec as f64 * 1e3 + v.tv_usec as f64 / 1e3;
+        (r.ru_minflt, t(r.ru_utime), t(r.ru_stime))
+    };
+    for _ in 1..repeat {
+        drop(loader.load(opts.clone()).unwrap());
+    }
     let dev_ready = dev.map(|d| d.join().unwrap());
     let mut line = format!(
-        "RESULT threads={} loader_ms={loader_ms:.3} setup_ms={:.3} load_ms={:.3} load_done={load_done:.3} files={} tokens={} nodes={}",
+        "RESULT minflt={minflt} user_ms={utime:.1} sys_ms={stime:.1} threads={} loader_ms={loader_ms:.3} setup_ms={:.3} load_ms={:.3} load_done={load_done:.3} files={} tokens={} nodes={}",
         loader.lexer().threads(),
         ld.stats.setup_ms,
         ld.stats.total_ms,
@@ -82,6 +99,32 @@ fn run(args: &[String], t0: Instant) {
         sum(|l| l.merge_ms),
         ld.stats.levels.len()
     );
+    if let Some(st) = &ld.stats.stream {
+        line += &format!(
+            " s_read={:.2} s_lex={:.2} s_trees={:.2} s_walk={:.2} s_kids={:.2} s_graph={:.2} s_parse={:.2} s_analyze={:.2} s_place={:.2} s_idle={:.2} s_merge={:.2} s_files_done={:.2} s_tables={:.2} s_job={:.2} s_now={} s_late={}",
+            st.read_ms,
+            st.lex_ms,
+            st.trees_ms,
+            st.walk_ms,
+            st.kids_ms,
+            st.graph_ms,
+            st.parse_ms,
+            st.analyze_ms,
+            st.place_ms,
+            st.idle_ms,
+            st.merge_ms,
+            st.files_done_ms,
+            st.tables_ms,
+            st.job_ms,
+            st.placed_now,
+            st.placed_late
+        );
+    }
+    if let Some(st) = &ld.stats.stream {
+        for (i, (a, b)) in st.level_spans.iter().enumerate() {
+            line += &format!(" span{i}={a:.2}/{b:.2}");
+        }
+    }
     for l in &ld.stats.levels {
         line += &format!(
             " lv{}={:.2}/{:.2}/{:.2}/{:.2}/{:.2}/{:.2}/{}/{}",
@@ -123,6 +166,7 @@ fn column(rows: &[Row], k: &str) -> String {
 fn scale(args: &[String], exe: &std::path::Path) {
     let runs: usize = arg(args, "--runs", 20);
     let list: String = arg(args, "--threads", "8,12,17".to_string());
+    let level = args.iter().any(|a| a == "--level");
     let lib = library().display().to_string();
     let cfgs: Vec<(String, bool)> =
         list.split(',').flat_map(|t| [(t.to_string(), true), (t.to_string(), false)]).collect();
@@ -133,28 +177,99 @@ fn scale(args: &[String], exe: &std::path::Path) {
             if !*lazy {
                 extra.push("--eager");
             }
+            if level {
+                extra.push("--level");
+            }
             rows[i].push(child(exe, &lib, &extra));
         }
     }
-    println!("median/p90/min ms over {runs} fresh processes (interleaved)");
-    println!(
-        "{:>7} {:>6} {:>21} {:>21} {:>21} {:>21} {:>21} {:>21} {:>21}",
-        "threads", "mode", "wall (start->ready)", "loader init", "lex+read", "parse", "analyze", "merge", "resolve"
-    );
+    println!("median/p90/min ms over {runs} fresh processes (interleaved); CPU columns: ms summed over the workers");
+    if level {
+        println!(
+            "{:>7} {:>6} {:>21} {:>21} {:>21} {:>21} {:>21} {:>21}",
+            "threads", "mode", "wall (start->ready)", "lex+read", "parse", "analyze", "merge", "resolve"
+        );
+    } else {
+        println!(
+            "{:>7} {:>6} {:>21} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "threads",
+            "mode",
+            "wall (start->ready)",
+            "read",
+            "lex",
+            "trees",
+            "walk",
+            "parse",
+            "analyze",
+            "place",
+            "idle"
+        );
+    }
     for (i, (t, lazy)) in cfgs.iter().enumerate() {
         let r = &rows[i];
+        let mode = if *lazy { "lazy" } else { "eager" };
+        if level {
+            println!(
+                "{t:>7} {mode:>6} {:>21} {:>21} {:>21} {:>21} {:>21} {:>21}   files={} tokens={}",
+                column(r, "load_done"),
+                column(r, "lex"),
+                column(r, "parse"),
+                column(r, "analyze"),
+                column(r, "merge"),
+                column(r, "resolve"),
+                get(&r[0], "files"),
+                get(&r[0], "tokens")
+            );
+        } else {
+            let med = |k: &str| stats(r.iter().map(|x| get(x, k)).collect()).0;
+            println!(
+                "{t:>7} {mode:>6} {:>21} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1}   files={} tokens={}",
+                column(r, "load_done"),
+                med("s_read"),
+                med("s_lex"),
+                med("s_trees"),
+                med("s_walk"),
+                med("s_parse"),
+                med("s_analyze"),
+                med("s_place"),
+                med("s_idle"),
+                get(&r[0], "files"),
+                get(&r[0], "tokens")
+            );
+        }
+    }
+}
+
+/// A/B of two builds of this binary, interleaved; `a` and `b` are paths of copies of the example executable.
+fn ab(args: &[String]) {
+    let (a, b) = (args[1].clone(), args[2].clone());
+    let runs: usize = arg(args, "--runs", 30);
+    let lib = library().display().to_string();
+    let mut extra2: Vec<&str> = Vec::new();
+    let mut rest = args[3..].iter();
+    while let Some(x) = rest.next() {
+        if x == "--runs" {
+            rest.next();
+        } else {
+            extra2.push(x.as_str());
+        }
+    }
+    let (mut ra, mut rb) = (Vec::new(), Vec::new());
+    for i in 0..runs {
+        // Alternate which build goes first, so neither always follows the other.
+        let order = if i % 2 == 0 { [(&a, &mut ra), (&b, &mut rb)] } else { [(&b, &mut rb), (&a, &mut ra)] };
+        for (exe, rows) in order {
+            rows.push(child(std::path::Path::new(exe), &lib, &extra2));
+        }
+    }
+    println!("median/p90/min ms over {runs} interleaved fresh processes, args {extra2:?}");
+    for (name, rows) in [("A", &ra), ("B", &rb)] {
         println!(
-            "{t:>7} {:>6} {:>21} {:>21} {:>21} {:>21} {:>21} {:>21} {:>21}   files={} tokens={}",
-            if *lazy { "lazy" } else { "eager" },
-            column(r, "load_done"),
-            column(r, "loader_ms"),
-            column(r, "lex"),
-            column(r, "parse"),
-            column(r, "analyze"),
-            column(r, "merge"),
-            column(r, "resolve"),
-            get(&r[0], "files"),
-            get(&r[0], "tokens")
+            "{name}: load_done {}   lex {}  parse {}  analyze {}",
+            column(rows, "load_done"),
+            column(rows, "lex"),
+            column(rows, "parse"),
+            column(rows, "analyze")
         );
     }
 }
@@ -212,6 +327,7 @@ fn main() {
         }
         Some("scale") => scale(&args, &exe),
         Some("device") => device(&args, &exe),
+        Some("ab") => ab(&args),
         Some("levels") => {
             let lib = library().display().to_string();
             let t: String = arg(&args, "--threads", "17".to_string());

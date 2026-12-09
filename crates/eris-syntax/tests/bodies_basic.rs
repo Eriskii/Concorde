@@ -114,9 +114,9 @@ fn deep_nesting_grows_the_stack() {
     let (_, res) = parse_full(&ctx, &parser, &ok);
     assert!(res.errors.is_empty(), "{:?}", res.errors);
     assert!(res.stats.retries >= 1 || res.stats.max_stack_words > 128);
-    // Thousands of levels still parse (the stack is retried at 4x up to 49152 words); beyond that the limit is named,
-    // as for types (`errors.rs`), but the scaffolding lexer overflows its own stack before we get there.
-    let deep = format!("fn f() {{ {}1{} }}", "(".repeat(3000), ")".repeat(3000));
+    // Hundreds of levels still parse (the stack is retried at 4x up to 12288 words); beyond that the limit is named,
+    // as for types (`cpu_errors.rs`). Deeper inputs would keep one GPU thread busy for a long time.
+    let deep = format!("fn f() {{ {}1{} }}", "(".repeat(500), ")".repeat(500));
     let (_, res) = parse_full(&ctx, &parser, &deep);
     assert!(res.errors.is_empty(), "{:?}", res.errors.first());
 }

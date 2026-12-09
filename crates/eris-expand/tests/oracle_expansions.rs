@@ -230,6 +230,9 @@ fn compare(name: &str, specs: &[&corpus::CrateSpec], target_crate: u16) {
         return;
     };
     let oracle = load_oracle(&dir);
+    // Deferred bodies are produced first: the oracle's text has them.
+    let rows: Vec<Vec<eris_expand::driver::TokRow>> =
+        (0..c.ex.expansions.len()).map(|i| c.ex.expansion_tokens(i).unwrap()).collect();
     let ex = &c.ex;
     let a = &ex.arena;
     let lib = c.lib.to_string_lossy().to_string() + "/";
@@ -317,18 +320,22 @@ fn compare(name: &str, specs: &[&corpus::CrateSpec], target_crate: u16) {
             continue;
         }
         let mine = {
+            let mut tk = Toks::default();
+            for r in &rows[xi] {
+                tk.push(r.0, r.1, r.2, r.3, r.4, r.5);
+            }
             let mut s = String::new();
-            for i in e.lo as usize..e.hi as usize {
-                if ex.toks.flags[i] & F_INVIS != 0 || ex.toks.kind[i] == kind::DOC {
+            for i in 0..tk.len() {
+                if tk.flags[i] & F_INVIS != 0 || tk.kind[i] == kind::DOC {
                     continue;
                 }
                 if !s.is_empty() {
                     s.push(' ');
                 }
-                if ex.toks.aux[i] == DOLLAR_CRATE && ex.toks.kind[i] == kind::IDENT {
+                if tk.aux[i] == DOLLAR_CRATE && tk.kind[i] == kind::IDENT {
                     s.push_str("$ crate");
                 } else {
-                    eris_expand::print::push_token(&mut s, &ex.toks, &ex.src, &ex.syms, i);
+                    eris_expand::print::push_token(&mut s, &tk, &ex.src, &ex.syms, i);
                 }
             }
             s

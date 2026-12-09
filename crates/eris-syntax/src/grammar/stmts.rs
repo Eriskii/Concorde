@@ -229,4 +229,7 @@ fn define_entries(a: &mut Asm, g: &G, _x: &ExprSets) {
     entry(a, ENTRY_ARMS, "chunk_arms", &|a| a.call(r.arms));
     entry(a, ENTRY_FIELDS, "chunk_fields", &|a| a.call(r.fields));
     entry(a, ENTRY_ELSE, "chunk_else", &|a| a.call(r.else_chain));
+    // Fragments of macro expansion: a pattern and a type over their own token range.
+    entry(a, ENTRY_PAT, "frag_pat", &|a| a.call(r.pat));
+    entry(a, ENTRY_TYPE, "frag_type", &|a| a.call(r.ty));
 }

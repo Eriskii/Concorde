@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 eris-gpu.workspace = true
+eris-cpu = { path = "../eris-cpu" }
 # The CPU lexer: anonymous mmap for page-aligned output, and objc2 to wrap it as Metal buffers without a copy.
 # All four are already in the workspace through eris-gpu, so this adds no new crate.
 block2 = "0.6"

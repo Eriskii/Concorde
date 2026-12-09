@@ -202,6 +202,8 @@ inline uint plan_run(thread PCx& c, thread Emit& e, device const uchar* kind, de
             if (!e_emit(e, K_LIT_INT, 0u, nlo, nlo + num_len(v), NO_SYM, 0u)) return PS_OVER_OPS;
         } else if (o == T_CONCAT) {
             return PS_NEEDS_HOST;
+        } else if (o == T_BODY) {
+            // Deferrable region: the GPU always expands it in place.
         } else if (o == T_END) {
             return PS_OK;
         } else {

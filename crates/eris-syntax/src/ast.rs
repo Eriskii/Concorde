@@ -44,6 +44,9 @@ kinds! {
     E_MATCH = 132, ARM = 133, E_CLOSURE = 134, E_RETURN = 135, E_BREAK = 136, E_CONTINUE = 137, E_YIELD = 138,
     E_BECOME = 139, E_YEET = 140, E_STRUCT = 141, E_FIELD_INIT = 142, E_TUPLE = 143, E_ARRAY = 144, E_REPEAT = 145,
     E_PAREN = 146, E_MACRO = 147, E_BUILTIN = 148, E_INFER = 149,
+    // Reserved by eris-expand: `format_args!` and friends, children = the argument expressions, payload = index of
+    // its record. The parser never produces it; the expander rewrites the node of the argument array to it.
+    E_FORMAT_ARGS = 150,
 }
 
 // Common flag bits (before the `<< 16`).

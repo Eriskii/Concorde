@@ -5,6 +5,7 @@
 //! `__self_0` cannot clash with user names), and parsed like any other expansion output. Paths into the library
 //! are `$crate::..` of the crate that defines the builtin, as rustc's def-site hygiene gives them.
 
+mod batch;
 mod impls;
 
 use crate::arena::{NONE, k};
@@ -219,40 +220,4 @@ fn derive_list(ex: &Expander, item: usize) -> Vec<(String, bool)> {
         }
     }
     out
-}
-
-/// Lexes `text` and appends its tokens (identifiers get `ctx`; `__eris_crate` becomes `$crate`).
-fn append_text(ex: &mut Expander, text: &str, ctx: u32) -> Result<(), String> {
-    let (lo, hi) = ex.add_synth_source(text.as_bytes())?;
-    let crate_sym = ex.syms.find(&ex.src, b"__eris_crate");
-    for i in lo..hi {
-        ex.toks.ctx[i] = ctx;
-        if ex.toks.kind[i] == kind::IDENT && Some(ex.toks.aux[i]) == crate_sym {
-            ex.toks.aux[i] = DOLLAR_CRATE;
-        }
-    }
-    Ok(())
-}
-
-/// Appends the impls of the derives of `item` to the token buffer.
-pub fn expand_derives(ex: &mut Expander, item: u32) -> Result<(), String> {
-    let list = derive_list(ex, item as usize);
-    if list.is_empty() {
-        return Ok(());
-    }
-    let info = item_info(ex, item as usize);
-    // The derive macros are builtins defined in core; their crate is the one `$crate` means.
-    let macro_id = ex.macros.iter().position(|m| m.builtin == BI_CLONE).unwrap_or(0) as u32;
-    let call_tok = ex.arena.tok_lo[item as usize];
-    let call_ctx = ex.toks.ctx[call_tok as usize];
-    let (_, ctx) = ex.hyg.begin(macro_id, crate::hygiene::TRANSP_SEMI, &[0], call_tok, call_ctx);
-    let mut text = String::new();
-    for (name, is_const) in &list {
-        let has_copy = list.iter().any(|(n, _)| n == "Copy");
-        match impls::derive(&info, name, *is_const, has_copy) {
-            Some(s) => text.push_str(&s),
-            None => return Err(format!("cannot find derive macro `{name}` in this scope")),
-        }
-    }
-    append_text(ex, &text, ctx)
 }

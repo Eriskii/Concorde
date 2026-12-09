@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 eris-gpu.workspace = true
+eris-cpu = { path = "../eris-cpu" }
 eris-lex = { path = "../eris-lex" }
 # Page-aligned anonymous mmap for the CPU parser's output (no new crate: eris-gpu already depends on libc).
 libc = "0.2"

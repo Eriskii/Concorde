@@ -7,45 +7,90 @@ use crate::parser::{CpuHeaderParser, HeaderParser};
 use crate::pending::{PendKind, Pending};
 use crate::symbols::SymTab;
 use crate::toks::NONE;
+use eris_cpu::{Pool, PoolConfig};
 use eris_lex::cpu::{CpuLexer, SrcRegion};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-/// Thread pools and the header parser, created once per process (starting them overlaps file reading).
+/// The loader's thread pool, created once per process (starting it overlaps file reading). The level-by-level
+/// loader's own pools (a lexer and a header parser, each with its own spinning threads) are only started if that
+/// loader runs (`LoadOptions::stream` off, a custom parser, `Loaded::load_lazy`, or the fallback).
 pub struct Loader {
-    lexer: CpuLexer,
-    parser: Arc<dyn HeaderParser>,
+    pool: Pool,
+    lex_threads: usize,
+    parse_threads: usize,
+    lexer: OnceLock<CpuLexer>,
+    parser: OnceLock<Arc<dyn HeaderParser>>,
+    /// A parser that is not the CPU one: the streaming loader cannot be used.
+    custom_parser: bool,
+}
+
+/// `threads` as a pool size. 0 picks two thirds of the cores, at most 12 (the Metal device is created on another
+/// thread; measured on an 18-core M5 Pro, 12 workers load the std graph as fast as 16 and 17 do, which only spin more).
+fn thread_count(threads: usize) -> usize {
+    if threads != 0 {
+        return threads;
+    }
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (cores * 2 / 3).clamp(2.min(cores), 12)
 }
 
 impl Loader {
-    /// `threads` threads in each of the two pools (0: one fewer than the cores, as `CpuLexer::new`).
+    /// `threads` threads in the pool, and in each of the level-by-level loader's two pools if they are started (0:
+    /// two thirds of the cores, at most 12).
     pub fn new(threads: usize) -> Result<Self, String> {
-        let lexer = CpuLexer::new(threads);
-        let parser = CpuHeaderParser::new(lexer.threads())?;
-        Ok(Self { lexer, parser: Arc::new(parser) })
+        Ok(Self::build(thread_count(threads), thread_count(threads), None))
     }
 
-    /// Different thread counts for the lexer pool (also used for this crate's own passes) and the parser pool: their
-    /// idle threads spin after a job, so a big parser pool competes with the lexer's threads between levels.
+    /// Different thread counts for the lexer pool (also used for the level-by-level loader's own passes) and the
+    /// parser pool: their idle threads spin after a job, so a big parser pool competes with the lexer's threads
+    /// between levels. The streaming loader's pool has `lex_threads`.
     pub fn with_threads(lex_threads: usize, parse_threads: usize) -> Result<Self, String> {
-        Ok(Self { lexer: CpuLexer::new(lex_threads), parser: Arc::new(CpuHeaderParser::new(parse_threads)?) })
+        Ok(Self::build(thread_count(lex_threads), thread_count(parse_threads), None))
     }
 
-    /// With any header parser (the seam in `parser.rs`).
+    /// With any header parser (the seam in `parser.rs`); loads level by level.
     pub fn with_parser(threads: usize, parser: Box<dyn HeaderParser>) -> Self {
-        Self { lexer: CpuLexer::new(threads), parser: parser.into() }
+        Self::build(thread_count(threads), thread_count(threads), Some(parser.into()))
     }
 
+    fn build(lex_threads: usize, parse_threads: usize, parser: Option<Arc<dyn HeaderParser>>) -> Self {
+        let custom_parser = parser.is_some();
+        let cell = OnceLock::new();
+        if let Some(p) = parser {
+            let _ = cell.set(p);
+        }
+        Loader {
+            pool: Pool::with_config(PoolConfig::new(lex_threads)),
+            lex_threads,
+            parse_threads,
+            lexer: OnceLock::new(),
+            parser: cell,
+            custom_parser,
+        }
+    }
+
+    /// The streaming loader's pool.
+    pub(crate) fn stream_pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// The CPU lexer of the level-by-level loader (started on first use).
     pub fn lexer(&self) -> &CpuLexer {
-        &self.lexer
+        self.lexer.get_or_init(|| CpuLexer::new(self.lex_threads))
     }
 
     pub fn parser(&self) -> &dyn HeaderParser {
-        &*self.parser
+        &**self.parser_cell()
+    }
+
+    fn parser_cell(&self) -> &Arc<dyn HeaderParser> {
+        self.parser
+            .get_or_init(|| Arc::new(CpuHeaderParser::new(self.parse_threads).expect("the grammar of the CPU parser")))
     }
 
     pub(crate) fn parser_arc(&self) -> Arc<dyn HeaderParser> {
-        self.parser.clone()
+        self.parser_cell().clone()
     }
 
     /// Loads the std graph (and the user crate, if any): every file, level by level, into one set of columns.
@@ -108,9 +153,13 @@ impl Loader {
                 lazy: Vec::new(),
                 name_fixups: Vec::new(),
                 inflight: None,
+                syms_indexed: true,
             },
         };
-        ld.syms.prefault();
+        let stream = ld.st.opts.stream && !self.custom_parser;
+        if !stream {
+            ld.syms.prefault();
+        }
         let mut pending = Vec::new();
         for (c, path) in roots {
             let module = ld.modules.len() as u32;
@@ -135,7 +184,23 @@ impl Loader {
             });
         }
         ld.stats.setup_ms = t0.elapsed().as_secs_f64() * 1e3;
-        ld.run_levels(self, pending)?;
+        if stream {
+            match ld.load_stream(self, pending) {
+                Ok(stats) => ld.stats.stream = Some(stats),
+                Err(crate::stream::StreamError::Fail(e)) => return Err(e),
+                Err(crate::stream::StreamError::Mismatch(why)) => {
+                    // Token discovery and the arena disagree: do it the slow, exact way.
+                    if std::env::var_os("ERIS_LOAD_TRACE").is_some() {
+                        eprintln!("eris-load: streaming load dropped: {why}");
+                    }
+                    let mut o = ld.st.opts.clone();
+                    o.stream = false;
+                    return self.load(o);
+                }
+            }
+        } else {
+            ld.run_levels(self, pending)?;
+        }
         ld.stats.total_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(ld)
     }
@@ -199,6 +264,11 @@ impl Loaded {
         let Some(e) = self.st.lazy.iter_mut().find(|l| l.module == module && !l.done) else {
             return Ok(LazyStats::default());
         };
+        if !self.st.syms_indexed {
+            let src = &self.src.bytes()[..self.src_len];
+            self.syms.rebuild_index(src);
+            self.st.syms_indexed = true;
+        }
         e.done = true;
         let (crate_id, cands, path) = (e.crate_id, e.cands.clone(), e.path.clone());
         let before = (self.files.len(), self.n_tokens, self.n_nodes);

@@ -133,6 +133,8 @@ const PLAIN: &[&str] = &[
     "E_PAREN",
     "E_MACRO",
     "E_INFER",
+    // Reserved by eris-expand; the payload is the index of its record (copied).
+    "E_FORMAT_ARGS",
 ];
 
 #[test]

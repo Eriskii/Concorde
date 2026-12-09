@@ -50,13 +50,46 @@ ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed, parse
 
 ## Driver (`driver/`)
 
-`Expander::start` strips cfg (`kill_pass`), compiles every definition, queues invocations and derives, links file
-modules (a `ModResolver` maps `mod x;` to a loaded file). `round` resolves each queued call (textual `macro_rules!`
-scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene; `resolve_call` is the one function
-`eris-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges, scans.
-`run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of rounds with at least `min_jobs` jobs
-through Metal. `expand_bodies(leaves)` parses bodies (wrapped as `fn __eris_b() {..}`), expands the macro nodes in
-them in rounds with a wrapper per position (see `driver/body.rs`) and `format_args` becomes `E_FORMAT_ARGS`.
+`Expander::start` strips cfg and scans the crate roots, then the files that `mod x;` declarations link (a
+`ModResolver` maps `mod x;` to a loaded file), one level of the module tree per parallel pass (`merge.rs`):
+chunks of nodes evaluate `#[cfg]` (stripped subtrees are collected), then classify (macro definitions, invocations,
+derives, `mod` declarations); the events are applied in node order, and macro definitions compile in parallel into
+programs of their own that `Program::append` relocates. `round` resolves each queued call (textual `macro_rules!`
+scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene; `resolve_path` is the one function
+`eris-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges
+(`append_parsed`, parallel) and scans. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
+rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there).
+
+On the CPU (`jobs.rs`, `outs.rs`) the `macro_rules!` invocations of a round run on `Expander::pool` (an
+`eris_cpu::Pool`; default the shared one, tests and benches pass their own): hygiene contexts are allocated in job
+order, every job matches and transcribes to a plan in parallel (dynamic claiming, big arguments first), a scan of the
+plan sizes places the outputs, and one parallel write fills the reserved end of the token buffer. Job order, not
+thread timing, fixes the layout. Invocations that need the host (`${concat(..)}`) or fail go through the serial
+path. The calls an output ends with are expanded in further waves of the same round (`chain.rs`: `tt`-munchers
+such as `array_impl_default!` and `tuple_impls!` took 30 rounds); the nested call is found again in the parsed tree
+and gets its expansion attached as a later round would have (`ExpandOptions::chain_calls`).
+
+Derives (`derive/batch.rs`) of a round: the text of every derived impl is generated on the pool (it only reads the
+tree), all texts are lexed in one call and get their context; method bodies are left out (`{ __eris_body }`).
+
+**Deferred bodies** (`driver/defer.rs`, `ExpandOptions::defer_bodies`, on by default). A function body written
+literally in an item-level stretch of a template (after `fn`, in the template itself or in `impl`/`trait`/`mod`/
+`extern` blocks and repetitions inside it, not in macro arguments or generic arguments, and without `${..}`
+expressions) compiles to a `T_BODY` region. An item-position expansion with deferral on writes `{` `}` (the two
+brace tokens of the template, with their contexts) instead, and records a `Deferred`: the expansion (macro, arm,
+argument tokens, hygiene contexts), the region of the transcriber and the repetition indices it was reached with.
+The parser sees an opaque `FN_BODY` leaf over two tokens. `materialize_bodies(leaves)` (and `expand_bodies`) matches
+the arm again and runs the transcriber over the region; the tokens are exactly those eager expansion writes.
+`expansion_tokens(exp)` gives an expansion with its placeholders replaced. Derived bodies are generated again from
+the item (`derive_body_tokens`; they compare as text, because the names they introduce are interned when first
+needed). `tests/defer.rs` checks all of std against eager expansion, and that every placeholder is an opaque leaf.
+`ExpandOptions::strip_inert_attrs` (off, not exact) also leaves `#[doc]`, `#[stable]`, `#[unstable]`,
+`#[rustc_const_stable]` and `#[rustc_const_unstable]` out of item-level template text.
+
+`expand_bodies(leaves)` parses bodies (a block unit over the body's tokens, no wrapper) and expands the macro nodes
+in them in rounds, parsing each output with the entry point of its position (`driver/body.rs`: expression, statement
+list, pattern, type; see `eris-syntax/AST.md`, "Fragment units"); `format_args` becomes `E_FORMAT_ARGS`. An
+interpolated `expr` is wrapped in invisible parentheses; the nodes they make carry `F_PAREN_INVISIBLE`.
 
 ## Tests and numbers
 
@@ -64,4 +97,7 @@ them in rounds with a wrapper per position (see `driver/body.rs`) and `format_ar
 under `target/oracle/`). `oracle_expansions.rs` compares every item-position `macro_rules!` expansion with the exact
 traced output of eris-oracle; `oracle_derives.rs` compares derived impl headers; `gpu_vs_cpu.rs` and
 `core_rounds.rs` compare the two interpreters; `compile_time.rs` asserts the Metal libraries build in < 1 s cold.
-`cargo run --release -p eris-expand --example bench_expand` prints the benchmark.
+`cargo run --release -p eris-expand --example bench_expand -- --cpu-only --cpu-runs 21 --quiet --variants default,eager,nochain,strip`
+runs the CPU variants alternately (so machine load hits them alike) and prints medians; `ERIS_POOL=threads[,spin_us]`
+sets the expander's pool and `ERIS_THREADS` the parser's. Run the tests with `-- --test-threads 1` while another
+process lexes with the CPU lexer's pool (two corpus loads at once can hang there).

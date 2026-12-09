@@ -35,9 +35,9 @@ pub fn round_up_page(n: usize) -> usize {
 /// Mapping pieces are this big; ranges below four pieces stay one mapping.
 const PIECE: usize = 1 << 20;
 
-/// Maps `len` bytes (a multiple of the page size) of zero-filled anonymous memory as one contiguous range made of
-/// separately faultable pieces.
-fn reserve(len: usize) -> Result<*mut u8, String> {
+/// Maps `len` bytes (a multiple of the page size) of zero-filled anonymous memory as one contiguous range whose first
+/// `hot` bytes are made of separately faultable pieces (the rest is one plain mapping until `split_untouched`).
+fn reserve(len: usize, hot: usize) -> Result<*mut u8, String> {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
     let fail = |what: &str| format!("mmap ({what}) of {len} bytes failed: {}", std::io::Error::last_os_error());
     let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
@@ -45,18 +45,29 @@ fn reserve(len: usize) -> Result<*mut u8, String> {
         return Err(fail("reserve"));
     }
     // Only ranges big enough to matter are split; the first piece keeps the original mapping.
-    let mut off = PIECE;
-    while off < len && len >= 4 * PIECE {
+    if hot >= 4 * PIECE {
+        split_pieces(base.cast(), PIECE, hot.min(len), len).inspect_err(|_| unsafe {
+            libc::munmap(base, len);
+        })?;
+    }
+    Ok(base.cast())
+}
+
+/// Remaps `[from, to)` (offsets from `base`, `from` a multiple of `PIECE`) as separate anonymous mappings of one
+/// piece each. The range must not have been touched: remapping discards its contents.
+fn split_pieces(base: *mut u8, from: usize, to: usize, len: usize) -> Result<(), String> {
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
+    let mut off = from;
+    while off < to {
         let n = PIECE.min(len - off);
-        let at = unsafe { base.cast::<u8>().add(off) };
-        let p = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, flags | libc::MAP_FIXED, -1, 0) };
+        let at = unsafe { base.add(off) };
+        let p = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         if p == libc::MAP_FAILED {
-            unsafe { libc::munmap(base, len) };
-            return Err(fail("remap"));
+            return Err(format!("mmap (remap) of {n} bytes failed: {}", std::io::Error::last_os_error()));
         }
         off += PIECE;
     }
-    Ok(base.cast())
+    Ok(())
 }
 
 /// Regions that `prefault` mapped and touched ahead of time, waiting for the `PageBuf` that needs them.
@@ -85,7 +96,7 @@ pub fn prefault(pool: &Pool, specs: &[(usize, usize)]) -> Result<(), String> {
     let mut regions = Vec::new();
     for &(bytes, touch) in specs {
         let map_len = round_up_page(bytes.max(1));
-        regions.push((reserve(map_len)? as usize, map_len, touch.min(map_len).div_ceil(page)));
+        regions.push((reserve(map_len, map_len)? as usize, map_len, touch.min(map_len).div_ceil(page)));
     }
     touch_pages(pool, &regions);
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).extend(regions.iter().map(|&(addr, len, _)| (addr, len)));
@@ -129,9 +140,34 @@ impl<T: Copy> PageBuf<T> {
         let map_len = round_up_page(bytes.max(1));
         let (p, map_len) = match take_cached(map_len) {
             Some(hit) => hit,
-            None => (reserve(map_len)?, map_len),
+            None => (reserve(map_len, map_len)?, map_len),
         };
         Ok(Self { ptr: NonNull::new(p.cast()).ok_or("mmap returned null")?, len, map_len, _marker: PhantomData })
+    }
+
+    /// Maps room for `len` elements whose first `hot` are split into separately faultable pieces: the rest (a
+    /// reservation for later growth) costs one `mmap` and nothing else until `split_untouched` prepares it.
+    pub fn zeroed_with_headroom(hot: usize, len: usize) -> Result<Self, String> {
+        let size = std::mem::size_of::<T>();
+        assert!(std::mem::align_of::<T>() <= page_size());
+        let map_len = round_up_page((len * size).max(1));
+        let (p, map_len) = match take_cached(map_len) {
+            Some(hit) => hit,
+            None => (reserve(map_len, hot * size)?, map_len),
+        };
+        Ok(Self { ptr: NonNull::new(p.cast()).ok_or("mmap returned null")?, len, map_len, _marker: PhantomData })
+    }
+
+    /// Splits the elements `from..to` into separately faultable pieces (from the next piece boundary on) so that
+    /// threads can fault them in parallel. They must not have been touched yet.
+    pub fn split_untouched(&self, from: usize, to: usize) -> Result<(), String> {
+        let size = std::mem::size_of::<T>();
+        let start = (from * size).div_ceil(PIECE) * PIECE;
+        let end = (to * size).min(self.map_len);
+        if start >= end {
+            return Ok(());
+        }
+        split_pieces(self.ptr.as_ptr().cast(), start, end, self.map_len)
     }
 
     /// Like `zeroed`, but also touches the first `touch_bytes` bytes on the workers of `pool` (one mapping piece

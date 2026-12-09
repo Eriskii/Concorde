@@ -1,19 +1,23 @@
-//! The only place that touches eris-syntax: parsing produced tokens. Produced tokens are parsed as pseudo-files so
-//! that nothing but the public CPU parser is needed: each expansion's output is one "file" of a token slice whose
-//! `lo` column is replaced by a counter (the parser only uses `lo` to find file boundaries).
-//!
-//! What I would rather have: parser entry points for an item list, a statement list, an expression, a pattern and
-//! a type that start at a token range with a given parent, so that no wrapper tokens are needed (see
-//! `wrap_expr` and friends in `fragment.rs`).
+//! The only place that touches eris-syntax: parsing produced tokens. A round's outputs are parsed in one call of the
+//! CPU parser, one unit per expansion over its own token range: `ENTRY_FILE` for item lists (a `FILE` root per
+//! expansion) and the fragment entry points (`CpuOptions::file_entry`) for expressions, statement lists, patterns,
+//! types and bodies in bodies, with no wrapper tokens. The `lo` column handed to the parser is a counter (it only
+//! uses it to find unit boundaries).
 
 use crate::arena::Arena;
 use crate::parse::{FragParser, Parsed, SynError};
 use crate::tok::Toks;
 use eris_syntax::cpu::{CpuOptions, CpuParser, Pool, Tokens};
 
+/// Parses of at most this many tokens run on the calling thread: waking the pool and its barriers cost more than
+/// the parse (a 500-token round takes 40 us on one thread and 250 us on eight).
+pub const SMALL_PARSE: usize = 24_000;
+
 pub struct Syn {
     parser: CpuParser<'static>,
     pool: Pool,
+    /// One thread, for small parses.
+    small: Pool,
     opts: CpuOptions,
     iota: Vec<u32>,
 }
@@ -22,7 +26,13 @@ impl Syn {
     pub fn new(threads: usize) -> Result<Syn, String> {
         // The grammar is built once per process and lives as long as it.
         let program: &'static eris_syntax::program::Program = Box::leak(Box::new(eris_syntax::grammar::build()?));
-        Ok(Syn { parser: CpuParser::new(program)?, pool: Pool::new(threads), opts: CpuOptions::exact(), iota: vec![] })
+        Ok(Syn {
+            parser: CpuParser::new(program)?,
+            pool: Pool::new(threads),
+            small: Pool::new(1),
+            opts: CpuOptions::exact(),
+            iota: vec![],
+        })
     }
 
     fn iota(&mut self, n: usize) {
@@ -33,10 +43,18 @@ impl Syn {
     }
 
     pub fn parse(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {
-        self.parse_inner(t, lo, hi, starts, false)
+        self.parse_inner(t, lo, hi, starts, &[], false)
     }
 
-    fn parse_inner(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32], deep: bool) -> Result<Parsed, String> {
+    fn parse_inner(
+        &mut self,
+        t: &Toks,
+        lo: usize,
+        hi: usize,
+        starts: &[u32],
+        entries: &[u32],
+        deep: bool,
+    ) -> Result<Parsed, String> {
         self.iota(hi - lo);
         let mut fs: Vec<u32> = starts.iter().map(|&s| s - lo as u32).collect();
         fs.push((hi - lo) as u32);
@@ -47,9 +65,12 @@ impl Syn {
             aux: &t.aux[lo..hi],
             file_start: &fs,
         };
-        let mut out = self.parser.parse(&self.pool, &toks, &self.opts)?;
+        let pool = if hi - lo <= SMALL_PARSE { &self.small } else { &self.pool };
+        let mut opts = self.opts.clone();
+        opts.file_entry = entries.to_vec();
+        let mut out = self.parser.parse(pool, &toks, &opts)?;
         if deep {
-            out = self.parser.parse_all_bodies(&self.pool, &toks, out, &self.opts)?.0;
+            out = self.parser.parse_all_bodies(pool, &toks, out, &opts)?.0;
         }
         let a = &out.ast;
         let n = a.n_nodes;
@@ -68,8 +89,15 @@ impl Syn {
 }
 
 impl FragParser for Syn {
-    fn parse_deep(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {
-        self.parse_inner(t, lo, hi, starts, true)
+    fn parse_fragments(
+        &mut self,
+        t: &Toks,
+        lo: usize,
+        hi: usize,
+        starts: &[u32],
+        entries: &[u32],
+    ) -> Result<Parsed, String> {
+        self.parse_inner(t, lo, hi, starts, entries, true)
     }
 
     fn parse_items(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {

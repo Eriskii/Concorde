@@ -16,7 +16,7 @@ pub mod qos;
 mod queue;
 mod raw;
 
-pub use barrier::{Barrier, spin_or_yield};
+pub use barrier::{Barrier, idle_spin, spin_or_yield};
 pub use pages::{PageBuf, page_size, prefault, prefaulted_regions, round_up_page};
 pub use pool::{Pool, PoolConfig, shared_pool};
 pub use qos::{Qos, lower_current_thread_priority};

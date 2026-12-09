@@ -174,8 +174,7 @@ impl Loaded {
                 t,
                 a,
                 known: &known,
-                sym_lo: lex.sym_lo(),
-                sym_hi: lex.sym_hi(),
+                syms: crate::walk::SymSpans::Arrays { lo: lex.sym_lo(), hi: lex.sym_hi() },
                 strip,
                 lazy: self.st.opts.lazy,
             };

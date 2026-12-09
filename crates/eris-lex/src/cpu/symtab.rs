@@ -26,6 +26,9 @@ pub struct SymTab {
     slots: Vec<u64>, // hash << 32 | (id + 1); 0 is empty
     mask: usize,
     pub keys: Vec<Key>,
+    /// Texts of the reserved names (`init_reserved`), by `id - FIRST_DYNAMIC`: a reserved name has no occurrence in
+    /// the source to compare a long text with until it occurs.
+    reserved: Vec<&'static str>,
 }
 
 #[inline(always)]
@@ -80,15 +83,47 @@ impl SymTab {
     /// A table with no storage yet; call [`SymTab::init`] before use (so that the allocation happens on the thread
     /// that uses it).
     pub fn empty() -> Self {
-        Self { slots: Vec::new(), mask: 0, keys: Vec::new() }
+        Self { slots: Vec::new(), mask: 0, keys: Vec::new(), reserved: Vec::new() }
+    }
+
+    /// Like [`SymTab::init`], then adds `reserved` as dynamic symbols that have not occurred yet (`lo == NONE`): they
+    /// get the local ids `FIRST_DYNAMIC + i`, the same in every table initialized with the same list, so a caller
+    /// can compare token `aux` values against them while lexing. A reserved name that never occurs gets no global
+    /// id (the merge skips it); one that does occur is numbered like any other symbol.
+    pub fn init_reserved(&mut self, reserved: &[&'static str]) {
+        self.init_sized(1 << 13, 4096);
+        self.init_reserved_tail(reserved);
+    }
+
+    /// `init_reserved` for a table that will hold about `symbols` symbols (no growing on the way: the slots are
+    /// `4 * symbols` rounded up to a power of two).
+    pub fn init_reserved_for(&mut self, reserved: &[&'static str], symbols: usize) {
+        self.init_sized((symbols * 4).next_power_of_two().max(1 << 13), symbols.max(4096));
+        self.init_reserved_tail(reserved);
+    }
+
+    fn init_reserved_tail(&mut self, reserved: &[&'static str]) {
+        self.reserved = reserved.to_vec();
+        for s in reserved {
+            let (w0, w1, hash) = text_key(s.as_bytes(), 0, s.len());
+            let id = self.keys.len() as u32;
+            self.keys.push(Key { w0, w1, lo: NONE, len: s.len() as u32, hash });
+            self.place(id, hash);
+            if self.keys.len() * 2 > self.slots.len() {
+                self.grow();
+            }
+        }
     }
 
     /// (Re)initializes the table to hold only the pre-seeded symbols.
     pub fn init(&mut self) {
-        let cap = 1 << 13;
-        self.slots = vec![0; cap];
-        self.mask = cap - 1;
-        self.keys = Vec::with_capacity(4096);
+        self.init_sized(1 << 13, 4096);
+    }
+
+    fn init_sized(&mut self, slots: usize, keys: usize) {
+        self.slots = vec![0; slots];
+        self.mask = slots - 1;
+        self.keys = Vec::with_capacity(keys);
         for (id, s) in sym::PRESEEDED.iter().enumerate() {
             let (w0, w1, hash) = text_key(s.as_bytes(), 0, s.len());
             self.keys.push(Key { w0, w1, lo: NONE, len: s.len() as u32, hash });
@@ -128,10 +163,12 @@ impl SymTab {
             }
             if (s >> 32) as u32 == hash {
                 let id = (s as u32 - 1) as usize;
-                let k = unsafe { self.keys.get_unchecked_mut(id) };
-                if k.w0 == w0 && k.w1 == w1 && k.len as usize == len && (len <= 16 || k.same_bytes(b, lo, len)) {
+                let k = unsafe { self.keys.get_unchecked(id) };
+                if k.w0 == w0 && k.w1 == w1 && k.len as usize == len && (len <= 16 || self.same_long(id, b, lo, len)) {
                     // Files are not lexed in source order, so keep the smallest start seen.
-                    k.lo = k.lo.min(lo as u32);
+                    if (lo as u32) < k.lo {
+                        unsafe { self.keys.get_unchecked_mut(id).lo = lo as u32 };
+                    }
                     return id as u32;
                 }
             }
@@ -147,9 +184,17 @@ impl SymTab {
     }
 }
 
-impl Key {
+impl SymTab {
+    /// Whether the long text `b[lo..lo + len]` is the one of symbol `id` (whose first 16 and last 8 bytes matched).
     #[cold]
-    fn same_bytes(&self, b: &[u8], lo: usize, len: usize) -> bool {
-        self.lo != NONE && b[self.lo as usize..self.lo as usize + len] == b[lo..lo + len]
+    fn same_long(&self, id: usize, b: &[u8], lo: usize, len: usize) -> bool {
+        let k = &self.keys[id];
+        if k.lo != NONE {
+            return b[k.lo as usize..k.lo as usize + len] == b[lo..lo + len];
+        }
+        // Not seen yet: only a reserved name can have a long text.
+        id.checked_sub(sym::FIRST_DYNAMIC as usize)
+            .and_then(|i| self.reserved.get(i))
+            .is_some_and(|r| r.as_bytes() == &b[lo..lo + len])
     }
 }

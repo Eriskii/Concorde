@@ -77,6 +77,24 @@ all delimiter groups whole, so no comma inside them is taken for a separator; am
 they produce. The tests parse the whole of rust-src with cutting disabled and with chunks as small as one token and
 require identical arenas.
 
+## Fragment units (macro expansion output)
+
+Macro expansion parses its output over the token range it produced, with no wrapper tokens: a unit has an entry point
+for each position. `ENTRY_FILE` (a `FILE` root, inner attributes allowed) and `ENTRY_ITEMS` (items as roots) for item
+positions, `ENTRY_STMTS` for a statement list (statements as roots), `ENTRY_EXPR` for one expression (the same entry as
+a constant initializer, `CONST_INIT`), `ENTRY_PAT` for one pattern, `ENTRY_TYPE` for one type, and `ENTRY_BODY_BASE`
+for a function body (one `E_BLOCK` root). Every unit must consume all its tokens (a leftover is a parse error of that
+unit). The roots have no parent: the driver links them under the node that was expanded. The CPU executor runs any
+entry that the grammar defines; `CpuOptions::file_entry[f]` gives the entry of file `f` of a header pass (missing
+entries are `ENTRY_FILE`), so one `CpuParser::parse` call parses a whole round of fragments of different kinds.
+`tests/fragments.rs` covers it.
+
+Invisible delimiters. The expander wraps an interpolated `expr` in parentheses with the token flag `F_INVIS`
+(`eris-lex` token contract, bit 4), and the parser makes an ordinary `E_PAREN` / `TY_PAREN` of them: it has no
+terminal class for them, since delimiter matching works on a fixed range of classes. The expander therefore sets bit 0
+of the node's flags on such a node (`F_PAREN_INVISIBLE`; not set by the parser): the node only groups, and consumers
+treat it as its single child.
+
 ## Flags (bits before `<< 16`)
 
 Item-like nodes: bits 0..2 visibility (`VIS_PRIV 0, VIS_PUB 1, VIS_CRATE 2, VIS_SELF 3, VIS_SUPER 4, VIS_IN 5`; for
@@ -247,6 +265,7 @@ Children in source order; payload = symbol or token index as noted.
 | `E_MACRO` 147 | `PATH_SEG+`, `DELIM` | `GLOBAL` |
 | `E_BUILTIN` 148 | `DELIM` | `builtin # name(..)`; payload = name symbol |
 | `E_INFER` 149 | none | `_` as an expression |
+| `E_FORMAT_ARGS` 150 | argument expressions | reserved by eris-expand (`format_args!`, see `eris-expand/FORMAT.md`); payload = index of its record. The parser never produces it |
 
 Precedence (lowest first): assignment (right assoc.) < `..`/`..=` < `||` < `&&` < comparisons < `|` < `^` < `&` < `<<` `>>` <
 `+` `-` < `*` `/` `%` < `as` < unary operators < postfix. Statement-position rules follow rustc: a block-like expression

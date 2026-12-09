@@ -8,7 +8,7 @@
 
 use crate::attrs;
 use crate::cfgeval;
-use crate::found::{Branch, Found, Parent};
+use crate::found::{Branch, Found, PENDING_NODE, Parent};
 use crate::walk::{Cur, FileCx};
 use eris_lex::TokenKind;
 use std::sync::atomic::Ordering;
@@ -75,20 +75,56 @@ impl FileCx<'_> {
             return;
         };
         found.branches.push(Branch { call_node, lo: open as u32 + 1, hi: close as u32 });
-        self.tokens(open + 1, close, cur, found);
+        self.tokens(open + 1, close, cur, found, false);
     }
 
-    /// Walks the items in tokens `lo..hi`.
-    pub fn tokens(&self, lo: usize, hi: usize, cur: &Cur, found: &mut Found) {
+    /// Walks the items of a whole file on tokens, as the arena walk would (`FileCx::items`): the declarations get
+    /// `PENDING_NODE` instead of their arena node. Returns false, with nothing found, when a false inner `#![cfg]`
+    /// removes the file.
+    pub fn file_items(&self, cur: &Cur, found: &mut Found) -> bool {
+        let (start, keep) = self.file_start(found);
+        if !keep {
+            return false;
+        }
+        self.tokens(start, self.lv.t.len(), cur, found, true);
+        true
+    }
+
+    /// Where the items of the file start (after its inner attributes) and whether it is kept.
+    pub fn file_start(&self, found: &mut Found) -> (usize, bool) {
+        self.inner_attrs(0, self.lv.t.len(), found)
+    }
+
+    /// Skips the inner attributes (and doc comments) at the start of tokens `lo..hi`; returns where the items start
+    /// and whether the inner `#![cfg(..)]` attributes keep the enclosing module or file.
+    fn inner_attrs(&self, lo: usize, hi: usize, found: &mut Found) -> (usize, bool) {
         let t = &self.lv.t;
+        let mut ranges = Vec::new();
         let mut i = lo;
         while i < hi {
+            if t.is(i, TokenKind::DocComment) && t.flags[i] & eris_lex::TokenFlags::DOC_INNER != 0 {
+                i += 1;
+            } else if t.is_punct(i, b'#') && t.is_punct(i + 1, b'!') && t.is(i + 2, TokenKind::OpenBracket) {
+                let close = t.close(i + 2);
+                ranges.push((i, close + 1));
+                i = close + 1;
+            } else {
+                break;
+            }
+        }
+        let (keep, _) = self.eval_attrs(found, ranges.iter().copied());
+        (i, keep)
+    }
+
+    /// Skips the doc comments and attributes in front of the item at `i` (the item starts there, as the arena's node
+    /// does): returns the attribute ranges and where the item proper starts (after the visibility, in `.1`).
+    fn item_head(&self, mut i: usize, hi: usize) -> (Vec<(usize, usize)>, usize, usize) {
+        let t = &self.lv.t;
+        let mut ranges = Vec::new();
+        loop {
             if t.is(i, TokenKind::DocComment) {
                 i += 1;
-                continue;
-            }
-            let mut ranges = Vec::new();
-            while t.is_punct(i, b'#') {
+            } else if t.is_punct(i, b'#') {
                 let j = if t.is_punct(i + 1, b'!') { i + 2 } else { i + 1 };
                 if !t.is(j, TokenKind::OpenBracket) {
                     break;
@@ -96,14 +132,77 @@ impl FileCx<'_> {
                 let close = t.close(j);
                 ranges.push((i, close + 1));
                 i = close + 1;
+            } else {
+                break;
             }
-            let mut j = i;
-            if t.is_ident(j, b"pub") {
-                j += 1;
-                if t.is(j, TokenKind::OpenParen) {
-                    j = t.close(j) + 1;
+        }
+        let mut j = i;
+        if i < hi && t.is_ident(j, b"pub") {
+            j += 1;
+            if t.is(j, TokenKind::OpenParen) {
+                j = t.close(j) + 1;
+            }
+        }
+        (ranges, i, j)
+    }
+
+    /// Token ranges of the items in `lo..hi` (and in the inline modules among them) that `cfg` removes, in order.
+    /// Items nested in other items (impl and trait members, fields) are not looked at.
+    pub fn dead_item_ranges(&self, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+        let t = &self.lv.t;
+        let mut scratch = Found::default();
+        let mut i = lo;
+        while i < hi {
+            let start = i;
+            let (ranges, after_attrs, j) = self.item_head(i, hi);
+            if after_attrs >= hi {
+                break;
+            }
+            let (keep, _) = self.eval_attrs(&mut scratch, ranges.iter().copied());
+            let end;
+            if t.is_ident(j, b"mod") && t.is(j + 1, TokenKind::Ident) && t.is(j + 2, TokenKind::OpenBrace) {
+                let close = t.close(j + 2);
+                end = close + 1;
+                if keep {
+                    let (items, inner_keep) = self.inner_attrs(j + 3, close, &mut scratch);
+                    if inner_keep {
+                        self.dead_item_ranges(items, close, out);
+                    } else {
+                        out.push((start, end));
+                    }
                 }
+            } else if t.is_ident(j, b"mod") && t.is(j + 1, TokenKind::Ident) && t.is_punct(j + 2, b';') {
+                end = j + 3;
+            } else if let Some((_, open)) = self.macro_form(j) {
+                let close = t.close(open);
+                end = close + 1 + t.is_punct(close + 1, b';') as usize;
+            } else {
+                end = self.skip_item(j.max(after_attrs), hi);
             }
+            if !keep {
+                out.push((start, end));
+            }
+            i = end.max(start + 1);
+        }
+    }
+
+    /// Walks the items in tokens `lo..hi`. `top`: the items are in the item list of a file or of an inline module
+    /// below it (they have arena nodes), not inside a macro branch.
+    pub fn tokens(&self, lo: usize, hi: usize, cur: &Cur, found: &mut Found, top: bool) {
+        let node = if top { PENDING_NODE } else { NONE };
+        let t = &self.lv.t;
+        let mut i = lo;
+        while i < hi {
+            // The item starts at its first doc comment or attribute (as the arena's node does).
+            let item_start = i as u32;
+            let (ranges, after_attrs, j) = self.item_head(i, hi);
+            i = after_attrs;
+            if i >= hi {
+                break;
+            }
+            // Declarations in the item list of a file have an arena node, which starts at `item_start`; the ones in
+            // macro branches are recorded at their keyword.
+            let at = |keyword: usize| if top { item_start } else { keyword as u32 };
             if t.is_ident(j, b"mod") && t.is(j + 1, TokenKind::Ident) {
                 let (name_tok, after) = (j + 1, j + 2);
                 let (keep, path) = self.eval_attrs(found, ranges.iter().copied());
@@ -111,21 +210,25 @@ impl FileCx<'_> {
                 let name = String::from_utf8_lossy(raw.strip_prefix(b"r#").unwrap_or(raw)).into_owned();
                 let local = t.aux[name_tok];
                 if t.is_punct(after, b';') {
-                    self.add_mod(found, cur, name, local, (NONE, j as u32), path.as_deref(), false, !keep);
+                    self.add_mod(found, cur, name, local, (node, at(j)), path.as_deref(), false, !keep);
                     i = after + 1;
                     continue;
                 }
                 if t.is(after, TokenKind::OpenBrace) {
-                    let idx =
-                        self.add_mod(found, cur, name.clone(), local, (NONE, j as u32), path.as_deref(), true, !keep);
                     let close = t.close(after);
+                    // Inner attributes of the module (`#![cfg(..)]`) are read before its items.
+                    let (items, inner_keep) =
+                        if keep { self.inner_attrs(after + 1, close, found) } else { (after + 1, true) };
+                    let keep = keep && inner_keep;
+                    let idx =
+                        self.add_mod(found, cur, name.clone(), local, (node, at(j)), path.as_deref(), true, !keep);
                     if keep {
                         let inner = Cur {
                             parent: Parent::Local(idx as u32),
                             dir: cur.dir.inline(&name, path.as_deref()),
                             path: found.mods[idx].path.clone(),
                         };
-                        self.tokens(after + 1, close, &inner, found);
+                        self.tokens(items, close, &inner, found, top);
                     }
                     i = close + 1;
                     continue;
@@ -134,14 +237,14 @@ impl FileCx<'_> {
             if t.is(j, TokenKind::Ident) && t.is_punct(j + 1, b'!') && t.is_open(j + 2) {
                 let (keep, _) = self.eval_attrs(found, ranges.iter().copied());
                 if keep {
-                    self.declared_mods(t.text(j), (NONE, j as u32), cur, found);
+                    self.declared_mods(t.text(j), (node, at(j)), cur, found);
                 }
             }
             if let Some((form, open)) = self.macro_form(j) {
                 let (keep, _) = self.eval_attrs(found, ranges.iter().copied());
                 let close = t.close(open);
                 if keep {
-                    self.macro_branches(form, NONE, open + 1, close, cur, found);
+                    self.macro_branches(form, node, open + 1, close, cur, found);
                 }
                 i = close + 1 + t.is_punct(close + 1, b';') as usize;
                 continue;

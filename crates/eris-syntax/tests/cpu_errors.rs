@@ -137,7 +137,8 @@ fn capacity_overflow_reruns_and_matches() {
 #[test]
 fn stack_limit_matches() {
     let e = env();
-    let deep = format!("type T = {}u8{};", "Vec<".repeat(3000), ">".repeat(3000));
+    // Deep enough to overflow the final 8192-word stack, shallow enough to keep the GPU run well under a second.
+    let deep = format!("type T = {}u8{};", "Vec<".repeat(900), ">".repeat(900));
     let h = e.gpu.lex_sources(&[deep.as_bytes()]);
     assert!(matches!(check(&e, &h), Verdict::Same { errors: 1, .. }));
     let ok = format!("type T = {}u8{};", "Vec<".repeat(100), ">".repeat(100));

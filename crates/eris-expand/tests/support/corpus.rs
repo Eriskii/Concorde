@@ -16,6 +16,11 @@ pub fn library_dir() -> PathBuf {
     PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
 }
 
+/// Worker threads of the CPU parser (`ERIS_THREADS`, default 8).
+pub fn threads() -> usize {
+    std::env::var("ERIS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+}
+
 pub struct CrateSpec {
     pub name: &'static str,
     pub root: &'static str,
@@ -129,7 +134,7 @@ pub fn load(specs: &[&CrateSpec]) -> Corpus {
     for f in 0..files.len() {
         starts.push(lex.file_token_start[f]);
     }
-    let mut syn = Syn::new(8).unwrap();
+    let mut syn = Syn::new(threads()).unwrap();
     let parsed = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
     assert!(parsed.errors.is_empty(), "corpus parse errors: {:?}", &parsed.errors[..parsed.errors.len().min(5)]);
     let arena = parsed.arena;
@@ -174,12 +179,16 @@ pub fn load(specs: &[&CrateSpec]) -> Corpus {
         .zip(&loaded.file_start)
         .map(|(p, &s)| eris_expand::driver::FileMeta { path: p.clone(), start: s })
         .collect();
-    ex.mod_resolver = Some(make_resolver(files.clone(), file_root.clone(), root_file));
+    ex.mod_resolver = Some(ModResolver::new(make_resolver(files.clone(), file_root.clone(), root_file)));
     Corpus { ex, syn, files, file_root, n_tokens, file_start: loaded.file_start.clone(), lib }
 }
 
-fn make_resolver(files: Vec<PathBuf>, file_root: HashMap<PathBuf, u32>, root_file: HashMap<u32, usize>) -> ModResolver {
-    Box::new(move |ex: &Expander, node: u32| {
+fn make_resolver(
+    files: Vec<PathBuf>,
+    file_root: HashMap<PathBuf, u32>,
+    root_file: HashMap<u32, usize>,
+) -> impl FnMut(&Expander, u32) -> Option<u32> + Send + 'static {
+    move |ex: &Expander, node: u32| {
         let a = &ex.arena;
         // Enclosing loaded file and the inline modules in between.
         let mut nest: Vec<String> = vec![];
@@ -226,7 +235,7 @@ fn make_resolver(files: Vec<PathBuf>, file_root: HashMap<PathBuf, u32>, root_fil
             cands.push(base.join(&name).join("mod.rs"));
         }
         cands.iter().find_map(|c| file_root.get(&normalize(c)).copied())
-    })
+    }
 }
 
 fn normalize(p: &Path) -> PathBuf {

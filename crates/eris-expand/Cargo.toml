@@ -15,6 +15,7 @@ syntax = ["dep:eris-syntax"]
 
 [dependencies]
 eris-gpu.workspace = true
+eris-cpu = { path = "../eris-cpu" }
 eris-lex = { path = "../eris-lex" }
 eris-syntax = { path = "../eris-syntax", optional = true }
 

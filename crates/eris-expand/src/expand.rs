@@ -4,7 +4,7 @@
 use crate::bindings::Tables;
 use crate::isa::*;
 use crate::matcher::{MatchScratch, match_arm};
-use crate::plan::write_plan;
+use crate::plan::{DeferRec, Entry, PlanOut, plan_entry, write_plan};
 use crate::program::Program;
 use crate::tok::*;
 
@@ -23,6 +23,9 @@ pub struct Expansion {
     /// Output tokens `lo..hi` in the buffer.
     pub lo: usize,
     pub hi: usize,
+    /// Function bodies left out of the output (only with `defer`), and the stack words they point into.
+    pub defers: Vec<DeferRec>,
+    pub stack: Vec<u32>,
 }
 
 pub const OP_CAP: usize = 1 << 22;
@@ -78,15 +81,53 @@ pub fn expand_rules_host(
     ctx_base: u32,
     scr: &mut MatchScratch,
     caps: ExpandCaps,
-    mut host: Option<crate::plan::Intern>,
+    host: Option<crate::plan::Intern>,
 ) -> Result<Expansion, ExpandError> {
+    expand_rules_full(prog, mac, t, src, args, ctx_base, scr, caps, host, false)
+}
+
+/// The general form. With `defer`, function bodies of item-position templates (`T_BODY`) are left out of the output.
+#[allow(clippy::too_many_arguments)]
+pub fn expand_rules_full(
+    prog: &Program,
+    mac: u32,
+    t: &mut Toks,
+    src: &Source,
+    args: (usize, usize),
+    ctx_base: u32,
+    scr: &mut MatchScratch,
+    caps: ExpandCaps,
+    host: Option<crate::plan::Intern>,
+    defer: bool,
+) -> Result<Expansion, ExpandError> {
+    let (arm, plan) = plan_rules(prog, mac, t, src, args, ctx_base, scr, caps, host, defer)?;
+    let lo = t.len();
+    write_plan(&plan, t);
+    Ok(Expansion { arm, lo, hi: t.len(), defers: plan.defers, stack: plan.stack })
+}
+
+/// Matches the arms of `mac` against the arguments and transcribes the first that matches to a plan, without
+/// writing any token (the plan can be written later, and in parallel: `driver::jobs`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_rules(
+    prog: &Program,
+    mac: u32,
+    t: &Toks,
+    src: &Source,
+    args: (usize, usize),
+    ctx_base: u32,
+    scr: &mut MatchScratch,
+    caps: ExpandCaps,
+    mut host: Option<crate::plan::Intern>,
+    defer: bool,
+) -> Result<(u32, PlanOut), ExpandError> {
     let mut statuses = vec![];
     for arm in prog.macro_arms(mac) {
         let m = match_arm(prog, arm, t, src, args.0, args.1, scr);
         match m.status {
             MS_OK => {
                 let tab = Tables::build(prog, arm, &scr.log, m.head, caps.tab).map_err(ExpandError::Plan)?;
-                let plan = crate::plan::plan_arm_host(
+                let plan = plan_entry(
                     prog,
                     arm,
                     &tab,
@@ -95,17 +136,47 @@ pub fn expand_rules_host(
                     ctx_base,
                     caps.ops,
                     host.as_deref_mut().map(|h| h as crate::plan::Intern),
+                    defer,
+                    &Entry::arm(prog, arm),
                 );
                 if plan.status != PS_OK {
                     return Err(ExpandError::Plan(plan.status));
                 }
-                let lo = t.len();
-                write_plan(&plan, t);
-                return Ok(Expansion { arm, lo, hi: t.len() });
+                return Ok((arm, plan));
             }
             MS_FAIL | MS_AMBIG => statuses.push(m.status),
             s => return Err(ExpandError::Match(s)),
         }
     }
     Err(ExpandError::NoMatch(statuses))
+}
+
+/// Produces the tokens of one deferred region (`rec`, recorded by an expansion of `arm` of `mac` on `args` with
+/// `ctx_base`): the match is repeated, then the transcriber runs from the region start to its end. The tokens (the
+/// braces and everything between) are appended to `t`; returns their range.
+#[allow(clippy::too_many_arguments)]
+pub fn expand_region(
+    prog: &Program,
+    arm: u32,
+    t: &mut Toks,
+    src: &Source,
+    args: (usize, usize),
+    ctx_base: u32,
+    scr: &mut MatchScratch,
+    rec: &DeferRec,
+    stack: &[u32],
+) -> Result<(usize, usize), ExpandError> {
+    let caps = ExpandCaps::default();
+    let m = match_arm(prog, arm, t, src, args.0, args.1, scr);
+    if m.status != MS_OK {
+        return Err(ExpandError::Match(m.status));
+    }
+    let tab = Tables::build(prog, arm, &scr.log, m.head, caps.tab).map_err(ExpandError::Plan)?;
+    let plan = plan_entry(prog, arm, &tab, t, src, ctx_base, caps.ops, None, false, &Entry::region(rec, stack));
+    if plan.status != PS_OK {
+        return Err(ExpandError::Plan(plan.status));
+    }
+    let lo = t.len();
+    write_plan(&plan, t);
+    Ok((lo, t.len()))
 }

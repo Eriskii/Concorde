@@ -36,21 +36,26 @@ pub fn collect_errors(
         if pos == NONE {
             continue;
         }
-        let message = match code {
-            ERR_STACK => format!("parser stack limit of {stack_words} words exceeded"),
-            ERR_WRAP => "internal: nothing to wrap".to_string(),
-            ERR_EMPTY_NODE => "internal: node covers no token".to_string(),
-            ERR_EOF_NODE => "unexpected end of input".to_string(),
-            ERR_SKIPG | ERR_ENTER | ERR_EXIT => "unbalanced or unexpected delimiter".to_string(),
-            ERR_SKIPX => "expected an expression".to_string(),
-            ERR_POOL | ERR_QUEUE => "internal: capacity overflow".to_string(),
-            f if f & 0xFFF0_0000 == ERR_FUEL => {
-                format!("internal: parser made no progress {}", program.describe(f & 0xF_FFFF))
-            }
-            pc => program.describe(pc),
-        };
+        let message = unit_error_message(program, code, stack_words);
         errors.push(ParseError { unit, unit_range: (u.desc[0], u.desc[1]), file: file_of(pos), token: pos, message });
     }
     errors.sort_by_key(|e| (e.file, e.token));
     errors
+}
+
+/// The message of a unit that failed with `code` (what `collect_errors` reports for it).
+pub fn unit_error_message(program: &Program, code: u32, stack_words: u32) -> String {
+    match code {
+        ERR_STACK => format!("parser stack limit of {stack_words} words exceeded"),
+        ERR_WRAP => "internal: nothing to wrap".to_string(),
+        ERR_EMPTY_NODE => "internal: node covers no token".to_string(),
+        ERR_EOF_NODE => "unexpected end of input".to_string(),
+        ERR_SKIPG | ERR_ENTER | ERR_EXIT => "unbalanced or unexpected delimiter".to_string(),
+        ERR_SKIPX => "expected an expression".to_string(),
+        ERR_POOL | ERR_QUEUE => "internal: capacity overflow".to_string(),
+        f if f & 0xFFF0_0000 == ERR_FUEL => {
+            format!("internal: parser made no progress {}", program.describe(f & 0xF_FFFF))
+        }
+        pc => program.describe(pc),
+    }
 }

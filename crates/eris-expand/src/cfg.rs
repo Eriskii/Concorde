@@ -36,8 +36,25 @@ pub struct CfgCx<'a> {
 pub struct CfgError(pub String);
 
 impl CfgCx<'_> {
-    fn text(&self, i: usize) -> String {
-        String::from_utf8_lossy(self.syms.text(self.src, self.t.aux[i])).to_string()
+    fn text(&self, i: usize) -> &str {
+        std::str::from_utf8(self.syms.text(self.src, self.t.aux[i])).unwrap_or("")
+    }
+
+    /// The next comma-separated part of the predicate list `start..close`: `(lo, hi, start of the next part)`.
+    fn part(&self, start: usize, close: usize) -> (usize, usize, usize) {
+        let t = self.t;
+        let mut i = start;
+        while i < close {
+            if kind::is_open(t.kind[i]) {
+                i = group_end(&t.view(), i, close) + 1;
+                continue;
+            }
+            if t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32 {
+                return (start, i, i + 1);
+            }
+            i += 1;
+        }
+        (start, close, close)
     }
 
     /// Evaluates the predicate in tokens `lo..hi`.
@@ -51,47 +68,38 @@ impl CfgCx<'_> {
         }
         let name = self.text(lo);
         if lo + 1 == hi {
-            return Ok(match name.as_str() {
+            return Ok(match name {
                 "true" => true,
                 "false" => false,
-                _ => set.has(&name),
+                _ => set.has(name),
             });
         }
         if t.kind[lo + 1] == kind::OPEN_PAREN {
             let close = group_end(&t.view(), lo + 1, hi);
-            let mut parts = vec![];
             let mut start = lo + 2;
-            let mut i = lo + 2;
-            while i < close {
-                if kind::is_open(t.kind[i]) {
-                    i = group_end(&t.view(), i, close) + 1;
-                    continue;
-                }
-                if t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32 {
-                    parts.push((start, i));
-                    start = i + 1;
-                }
-                i += 1;
-            }
-            if start < close {
-                parts.push((start, close));
-            }
-            return match name.as_str() {
-                "all" => {
-                    let mut r = true;
-                    for (a, b) in parts {
-                        r &= self.eval(set, a, b)?;
+            return match name {
+                "all" | "any" => {
+                    let all = name == "all";
+                    let mut r = all;
+                    while start < close {
+                        let (a, b, next) = self.part(start, close);
+                        let v = self.eval(set, a, b)?;
+                        if all {
+                            r &= v;
+                        } else {
+                            r |= v;
+                        }
+                        start = next;
                     }
                     Ok(r)
                 }
-                "any" => {
-                    let mut r = false;
-                    for (a, b) in parts {
-                        r |= self.eval(set, a, b)?;
+                "not" => {
+                    let (a, b, next) = self.part(start, close);
+                    if start >= close || next < close {
+                        return Err(CfgError(format!("unknown cfg operator {name}")));
                     }
-                    Ok(r)
+                    Ok(!self.eval(set, a, b)?)
                 }
-                "not" if parts.len() == 1 => Ok(!self.eval(set, parts[0].0, parts[0].1)?),
                 _ => Err(CfgError(format!("unknown cfg operator {name}"))),
             };
         }
@@ -101,8 +109,17 @@ impl CfgCx<'_> {
             && t.kind[lo + 2] == kind::LIT_STR
         {
             let raw = self.src.text(t.lo[lo + 2], t.hi[lo + 2]);
-            let v = String::from_utf8_lossy(&raw[1..raw.len() - 1]).to_string();
-            return Ok(set.has_kv(&name, &v));
+            let v = std::str::from_utf8(&raw[1..raw.len() - 1]).unwrap_or("");
+            // `name=value` without allocating for the usual short ones.
+            let mut buf = [0u8; 96];
+            if name.len() + 1 + v.len() <= buf.len() {
+                buf[..name.len()].copy_from_slice(name.as_bytes());
+                buf[name.len()] = b'=';
+                buf[name.len() + 1..name.len() + 1 + v.len()].copy_from_slice(v.as_bytes());
+                let key = std::str::from_utf8(&buf[..name.len() + 1 + v.len()]).unwrap_or("");
+                return Ok(set.has(key));
+            }
+            return Ok(set.has_kv(name, v));
         }
         Err(CfgError(format!("malformed cfg predicate starting at {name}")))
     }

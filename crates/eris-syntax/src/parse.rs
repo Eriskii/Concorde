@@ -17,8 +17,9 @@ use crate::shaderdefs;
 use crate::tree::{TokenInput, TokenTrees};
 use eris_gpu::{CommandBatch, GpuBuffer, MetalContext, ops, scan};
 
-/// Largest explicit per-unit stack the driver will retry with before reporting a stack-limit error.
-pub(crate) const MAX_STACK_WORDS: usize = 16384;
+/// Largest explicit per-unit stack the driver will retry with before reporting a stack-limit error. All of
+/// rust-src peaks at 93 words; a higher cap only lets pathological nesting run one GPU thread for over a second.
+pub(crate) const MAX_STACK_WORDS: usize = 8192;
 
 const KERNELS_PARSE: &[&str] = &["syn_parse"];
 const KERNELS_ARENA: &[&str] = &[

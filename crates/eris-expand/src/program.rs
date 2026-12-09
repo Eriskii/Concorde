@@ -69,3 +69,30 @@ impl Program {
         r[0]..r[0] + r[1]
     }
 }
+
+impl Program {
+    /// Appends the macros of `o` (a program compiled on its own) and returns the id of its first one. The absolute
+    /// pcs of the matcher (`M_SPLIT`, `M_JMP`) and the offsets into `meta` and `arms` are shifted.
+    pub fn append(&mut self, o: &Program) -> u32 {
+        let (code_base, arm_base, meta_base) = (self.code.len() as u32, self.arms.len() as u32, self.meta.len() as u32);
+        let first = self.macros.len() as u32;
+        let mut code = o.code.clone();
+        for a in &o.arms {
+            for ins in &mut code[a[0] as usize..a[1] as usize] {
+                match op(ins) {
+                    M_SPLIT => {
+                        ins[1] += code_base;
+                        ins[2] += code_base;
+                    }
+                    M_JMP => ins[1] += code_base,
+                    _ => {}
+                }
+            }
+        }
+        self.code.extend(code);
+        self.arms.extend(o.arms.iter().map(|a| [a[0] + code_base, a[1] + code_base, a[2], a[3] + meta_base]));
+        self.meta.extend_from_slice(&o.meta);
+        self.macros.extend(o.macros.iter().map(|m| [m[0] + arm_base, m[1], m[2], m[3] + meta_base]));
+        first
+    }
+}

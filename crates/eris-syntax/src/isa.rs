@@ -231,6 +231,14 @@ pub const ENTRY_FIELDS: u32 = 10;
 /// Branches of an `if` chain (`else if cond { .. }` and a final `else { .. }`) cut out by `OP_SPLITBODY` kind 4; the
 /// unit's owner is the `E_IF` node.
 pub const ENTRY_ELSE: u32 = 11;
+/// Fragment units (macro expansion output parsed over a token range, no wrapper tokens; the unit's owner is the
+/// expanded node): an item list is `ENTRY_ITEMS` (roots: items), a statement list `ENTRY_STMTS` (roots: statements,
+/// `ENTRY_BODY_BASE`'s `CTX_TOP` aside), an expression `ENTRY_EXPR` (one root: the expression, parsed like a
+/// constant initializer: `CONST_INIT` is the same entry), a pattern `ENTRY_PAT` and a type `ENTRY_TYPE` (one root
+/// each). Every unit must consume all its tokens.
+pub const ENTRY_EXPR: u32 = ENTRY_BODY_BASE + 1;
+pub const ENTRY_PAT: u32 = 12;
+pub const ENTRY_TYPE: u32 = 13;
 pub const N_ENTRIES: usize = 16;
 
 /// Jump table entry meaning `RET`.
@@ -302,6 +310,7 @@ pub fn msl_defs() -> String {
     s.push_str(&format!(
         "#define ENTRY_ELSE {ENTRY_ELSE}u\n#define ENTRY_STMTS {ENTRY_STMTS}u\n#define ENTRY_ELEMS {ENTRY_ELEMS}u\n\
          #define ENTRY_ARMS {ENTRY_ARMS}u\n#define ENTRY_FIELDS {ENTRY_FIELDS}u\n\
+         #define ENTRY_PAT {ENTRY_PAT}u\n#define ENTRY_TYPE {ENTRY_TYPE}u\n\
          #define CTX_MINP_MASK {CTX_MINP_MASK}u\n#define CTX_NOSTRUCT {CTX_NOSTRUCT}u\n#define CTX_STMT {CTX_STMT}u\n\
          #define CTX_INLINE {CTX_INLINE}u\n#define CTX_TOP {CTX_TOP}u\n"
     ));

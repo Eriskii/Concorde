@@ -10,6 +10,12 @@
 //! Files are handed out largest first (those over `BIG_FILE`), then in file order. The big ones are the only
 //! source of imbalance at the end of the run, and having their counts published early lets the small files behind
 //! them place at once. A big file's tokens live in a scratch of their own, so they do not pin the small-file arena.
+//!
+//! **Rule: a thread never waits while it holds a claimed file whose count is not published.** Every wait here
+//! (`drain`, the reader hand-over) is for counts of files other threads hold, and a thread that waits with a file
+//! claimed but unlexed is a link in a possible cycle (the files placed after it need its count). So a file that finds
+//! the arena full is lexed into memory of its own (`Loc::Heap`) instead of waiting for room; `drain` runs only
+//! after the thread's last file is lexed and published. `tests/cpu_stress.rs` has the regression tests.
 
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering::*;
@@ -17,7 +23,7 @@ use std::sync::atomic::Ordering::*;
 use super::cls::Src;
 use super::file::{Out, lex_file};
 use super::merge;
-use super::shared::{Ctx, Scratch, Worker};
+use super::shared::{Ctx, RECORD_BYTES, Scratch, Worker};
 
 const LOCAL: u64 = 1 << 62;
 const INCLUSIVE: u64 = 2 << 62;
@@ -32,6 +38,9 @@ enum Loc {
     Arena(usize),
     /// In the file's own scratch slot.
     Own,
+    /// In memory of its own, taken because the arena had no room: the records, and the memory (`u32` words, so that
+    /// the arrays are aligned).
+    Heap(usize, Vec<u32>),
 }
 
 struct Pending {
@@ -45,9 +54,10 @@ struct Pending {
 
 impl Pending {
     fn scratch(&self, cx: &Ctx, arena: Scratch) -> (Scratch, usize) {
-        match self.loc {
-            Loc::Arena(off) => (arena, off),
+        match &self.loc {
+            Loc::Arena(off) => (arena, *off),
             Loc::Own => (cx.big_scratch(self.f, big_records(cx, self.f)), 0),
+            Loc::Heap(records, mem) => (Scratch::at(mem.as_ptr() as *mut u8, *records), 0),
         }
     }
 }
@@ -123,26 +133,47 @@ fn place_ready(cx: &Ctx, w: &mut Worker, arena: Scratch, pending: &mut Vec<Pendi
 /// Waits until everything pending is placed.
 fn drain(cx: &Ctx, w: &mut Worker, arena: Scratch, pending: &mut Vec<Pending>) {
     let mut spins = 0u32;
+    let started = std::time::Instant::now();
     while !pending.is_empty() {
         place_ready(cx, w, arena, pending);
         if pending.is_empty() {
             return;
         }
         spin_wait(cx, &mut spins);
+        if spins.is_multiple_of(1024) && started.elapsed() > STUCK {
+            panic!("{}", stuck_report(cx, pending));
+        }
     }
 }
 
-/// One step of a wait for another thread: spin, then yield; panics if another thread panicked.
-fn spin_wait(cx: &Ctx, spins: &mut u32) {
-    *spins += 1;
-    if *spins < 1 << 12 {
-        std::hint::spin_loop();
-    } else {
-        if cx.poison.load(Relaxed) {
-            panic!("a lexer thread panicked");
-        }
-        std::thread::yield_now();
+/// A wait for other threads that lasts this long is a bug (a lex takes milliseconds, and a machine would have to be
+/// unusable for a minute for a starved thread to hold it up): the wait panics and says what it is waiting for.
+const STUCK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a stuck `drain` is waiting for: per pending file, the earlier file whose count is not published.
+fn stuck_report(cx: &Ctx, pending: &[Pending]) -> String {
+    let claimed = cx.next_file.load(Relaxed).min(cx.n_files);
+    let mut s = format!("lexer stuck in drain: {claimed} of {} files claimed; waiting for:", cx.n_files);
+    for p in pending.iter().take(8) {
+        let j = p.walk_j.saturating_sub(1);
+        let st = cx.state.get(j).map_or(0, |a| a.load(Acquire));
+        let state = match st & !VALUE {
+            INCLUSIVE => "inclusive",
+            LOCAL => "published",
+            _ => "unpublished",
+        };
+        s += &format!(" [file {} ({} tokens) needs file {j}: {state}]", p.f, p.n);
     }
+    s
+}
+
+/// One step of a wait for another thread (`eris_cpu::spin_or_yield`: pauses, yields, then short sleeps; a long wait
+/// raises the class of the waiting threads, see there); panics if another thread panicked.
+fn spin_wait(cx: &Ctx, spins: &mut u32) {
+    if *spins % 64 == 63 && cx.poison.load(Relaxed) {
+        panic!("a lexer thread panicked");
+    }
+    eris_cpu::spin_or_yield(spins);
 }
 
 /// Reader threads (`id < cx.readers`): prepare every file, in lexing order, and publish it as ready. Threads that
@@ -213,8 +244,12 @@ pub fn lex_files(cx: &Ctx, id: usize, w: &mut Worker) {
             Some(prepare) if cx.readers == 0 => prepare(f),
             Some(_) => {
                 let mut spins = 0u32;
+                let started = std::time::Instant::now();
                 while !cx.ready[f].load(Acquire) {
                     spin_wait(cx, &mut spins);
+                    if spins.is_multiple_of(1024) && started.elapsed() > STUCK {
+                        panic!("lexer stuck: file {f} was claimed but never read (readers: {})", cx.readers);
+                    }
                 }
             }
             None => {}
@@ -222,11 +257,20 @@ pub fn lex_files(cx: &Ctx, id: usize, w: &mut Worker) {
         let (a, fe) = (cx.file_start[f] as usize, cx.file_start[f + 1] as usize);
         let need = fe - a + 1;
         let big = cx.big_off[f] != usize::MAX;
-        if !big && top + need > arena.records {
-            drain(cx, w, arena, &mut pending);
-            top = 0;
-        }
-        let (sc, base) = if big { (cx.big_scratch(f, big_records(cx, f)), 0) } else { (arena, top) };
+        // Where the tokens wait. A file this thread has claimed must be lexed, and its count published, before this
+        // thread waits for anything: the files placed after it (the big ones this thread may still hold, whose
+        // places depend on every file before them) cannot be placed until it is published, so waiting for room in
+        // the arena here ("drain") deadlocks a thread with itself, or two threads with each other, as soon as the
+        // arena is full while others are slow (an oversubscribed machine). Without room the file gets memory of its own.
+        let (sc, base, mut loc) = if big {
+            (cx.big_scratch(f, big_records(cx, f)), 0, Loc::Own)
+        } else if top + need <= arena.records {
+            (arena, top, Loc::Arena(top))
+        } else {
+            let records = need.next_multiple_of(64);
+            let mem = vec![0u32; (records * RECORD_BYTES).div_ceil(4)];
+            (Scratch::at(mem.as_ptr() as *mut u8, records), 0, Loc::Heap(records, mem))
+        };
         // SAFETY: `base + need <= records`, and a file has at most one token per byte.
         let mut out = unsafe {
             Out {
@@ -242,12 +286,10 @@ pub fn lex_files(cx: &Ctx, id: usize, w: &mut Worker) {
         w.files += 1;
         let n = out.n;
         cx.state[f].store(LOCAL | n as u64, Release);
-        if big {
-            pending.push(Pending { f, n, loc: Loc::Own, walk_j: f, walk_sum: 0 });
-        } else {
-            pending.push(Pending { f, n, loc: Loc::Arena(top), walk_j: f, walk_sum: 0 });
+        if let Loc::Arena(_) = loc {
             top += n;
         }
+        pending.push(Pending { f, n, loc: std::mem::replace(&mut loc, Loc::Own), walk_j: f, walk_sum: 0 });
         if place_ready(cx, w, arena, &mut pending) == 0 {
             top = 0;
         }

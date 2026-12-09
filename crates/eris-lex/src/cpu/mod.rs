@@ -28,8 +28,11 @@
 //!   while the threads run, because that stalls all of them.
 //! - Reading (`files`): `lex_paths` stats, then a few threads read files into the page-aligned source while the
 //!   others lex what is ready.
-//! - Threads (`pool`) are started in a tree, run at utility priority (the device's own threads then lose ~0.6 ms
-//!   instead of ~8 ms) and are reused; the caller is one of them.
+//! - Threads are `eris_cpu::Pool`'s (`pool`): started in a tree, run at utility priority (the device's own threads
+//!   then lose ~0.6 ms instead of ~8 ms) and reused; the caller is one of them. Memory is `eris_cpu::PageBuf`
+//!   (`region`).
+//! - [`stream`] has the per-file pieces (a worker's symbol table, lexing one file, the symbol merge steps) for
+//!   callers that schedule files themselves: `eris-load` lexes files as it finds them and merges the symbols once.
 //!
 //! Debugging: `ERIS_LEX_TRACE=1` prints every thread's timeline of one lex to stderr.
 //!
@@ -49,6 +52,7 @@ mod run;
 mod scan;
 mod shared;
 mod simd;
+pub mod stream;
 mod symtab;
 mod token;
 mod wrap;
@@ -73,13 +77,22 @@ impl CpuLexer {
     /// on 18 cores 17 threads had a p90 of 2.9 ms, 18 threads 3.6 to 4.6 ms). Starting the threads takes about
     /// 0.15 ms (they start in a tree and the call returns at once), so create it early, before the files are known.
     pub fn new(threads: usize) -> Self {
+        Self::with_cache(threads, run::Cache::default())
+    }
+
+    /// Like [`CpuLexer::new`], with arenas of `arena_records` records per worker (the default is 2^19; a file that
+    /// does not fit in what is left gets memory of its own, which is slower: for tests).
+    pub fn with_arena_records(threads: usize, arena_records: usize) -> Self {
+        Self::with_cache(threads, run::Cache::with_arena_records(arena_records))
+    }
+
+    fn with_cache(threads: usize, cache: run::Cache) -> Self {
         let n = if threads == 0 {
             let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
             if cores > 2 { cores - 1 } else { cores }
         } else {
             threads
         };
-        let cache = run::Cache::default();
         // Map the scratch memory now: it costs nothing until touched, and mapping while other threads fault pages
         // stalls them.
         let _ = cache.prepare(n);

@@ -31,6 +31,11 @@ pub struct ArenaView<'a> {
 }
 
 impl ArenaView<'_> {
+    /// No nodes at all (a walk on tokens only).
+    pub fn empty() -> ArenaView<'static> {
+        ArenaView { head: &[], parent: &[], size: &[], tok_lo: &[], tok_hi: &[], payload: &[], mark: &[] }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.head.len()

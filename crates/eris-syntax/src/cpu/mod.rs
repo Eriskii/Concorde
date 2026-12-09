@@ -15,6 +15,9 @@
 //! body table through the same machine, appends to the record pool of the pass before and relocates everything
 //! again, so the merged arena is the GPU's `Parser::parse_bodies` result.
 //!
+//! [`FileParser`] is the same machine for one file on the calling thread, with state it reuses from file to file
+//! (`file.rs`): `eris-load` parses each file right after lexing it, while its tokens are in the worker's cache.
+//!
 //! Decomposition. Where units are cut can change the result for invalid input (see [`Cuts`]), so the default cuts
 //! exactly where the GPU does and makes the queue cheap instead: spawned units are pushed in batches and claimed
 //! in batches. [`CpuOptions::coarse`] cuts far less often and is identical for valid input.
@@ -22,9 +25,10 @@
 //! Usage, in the boot window: `Pool::new(n)` at process start, `CpuParser::new(&grammar::build()?)` on any thread,
 //! `CpuParser::prefault` once the source size is known, then `CpuParser::parse` with the lexer's token buffers.
 //!
-//! Memory. First-touch page faults are the one cost that does not scale with cores (0.6 us per 16 KiB page, one
-//! lock per mapping), so `PageBuf` splits its mapping into 1 MiB pieces (parallel faults, still contiguous) and
-//! `prefault` can fault the output in ahead of time. Nodes starting at each token are counted by the records as they
+//! Memory (`eris_cpu::PageBuf`, the pool and the unit queue are the shared ones of `eris_cpu`). First-touch page
+//! faults are the one cost that does not scale with cores (0.6 us per 16 KiB page, one lock per mapping), so
+//! `PageBuf` splits its mapping into 1 MiB pieces (parallel faults, still contiguous) and `prefault` can fault the
+//! output in ahead of time. Nodes starting at each token are counted by the records as they
 //! are created (one relaxed atomic add), and the scan turns the counts into arena positions.
 //!
 //! Unsafe code: the interpreter reads classes, delimiter partners and class sets through bare pointers; the
@@ -37,6 +41,7 @@ mod classify_neon;
 mod env;
 mod errors;
 mod exec;
+mod file;
 mod look;
 mod native;
 mod pages;
@@ -54,6 +59,7 @@ mod trees;
 pub use crate::isa::{Look, Op};
 pub use classify::Tokens;
 pub use env::UnitResult;
+pub use file::{FileArena, FileParse, FileParser, FileTokens, FileTrees};
 pub use pages::{PageBuf, RawSlice, page_size, prefault};
 pub use parser::{CpuParser, CpuSyntax};
 pub use program::CpuProgram;
@@ -199,10 +205,10 @@ pub enum Cuts {
 #[derive(Clone, Debug)]
 pub struct CpuOptions {
     pub cuts: Cuts,
-    /// Words of explicit stack per unit. The GPU grows its stack 4x per retry from 128 words and gives up above
-    /// 16384, so its final value is 32768; running with that directly gives the same result.
+    /// Words of explicit stack per unit. The GPU grows its stack 4x per retry from 128 words while below 8192, so
+    /// its final value is 8192; running with that directly gives the same result.
     pub stack_words: u32,
-    /// The same for body passes: the GPU starts at 192 words, so its final value is 49152.
+    /// The same for body passes: the GPU starts at 192 words, so its final value is 12288.
     pub body_stack_words: u32,
     /// Count executed instructions per pc into `CpuStats::pc_counts` (slower).
     pub profile: bool,
@@ -210,12 +216,28 @@ pub struct CpuOptions {
     /// the records beyond those of the pass before). A parse that outgrows them is rerun with larger capacities
     /// (`CpuStats::reruns`); tests use tiny values to exercise that.
     pub capacity: Option<(usize, usize)>,
+    /// Entry point (`isa::ENTRY_*`) of each file of a header pass; missing entries are `ENTRY_FILE`. A driver parses
+    /// macro output as an expression, pattern, type or statement list over its own token range this way, with no
+    /// wrapper tokens (see "Fragment units" in `AST.md`).
+    pub file_entry: Vec<u32>,
 }
 
 impl CpuOptions {
     /// Exactly the GPU's decomposition (the default).
     pub fn exact() -> Self {
-        CpuOptions { cuts: Cuts::Gpu, stack_words: 32768, body_stack_words: 49152, profile: false, capacity: None }
+        CpuOptions {
+            cuts: Cuts::Gpu,
+            stack_words: 8192,
+            body_stack_words: 12288,
+            profile: false,
+            capacity: None,
+            file_entry: Vec::new(),
+        }
+    }
+
+    /// Entry point of file `f` of a header pass.
+    pub fn entry_of(&self, f: usize) -> u32 {
+        self.file_entry.get(f).copied().unwrap_or(crate::isa::ENTRY_FILE)
     }
 
     /// Coarse cuts: about 17x fewer units than the GPU's, for valid input an identical arena. See [`Cuts::Fixed`].

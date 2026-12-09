@@ -12,7 +12,6 @@ use super::records::{Records, Worker};
 use super::threads::Barrier;
 use super::trees::{Local, NONE, resolve_global};
 use super::{CpuAst, CpuBodies, CpuOptions, CpuTrees, phases};
-use crate::isa::ENTRY_FILE;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -95,7 +94,7 @@ impl<'a> Run<'a> {
             s: PageBuf::zeroed(n + 1)?,
             block_sums: PageBuf::zeroed(phases::n_scan_blocks(n))?,
             recs: s.recs,
-            queue: Queue::new(s.unit_cap, n_seed, n_singles, s.threads)?,
+            queue: Queue::with_seeds(s.unit_cap, n_seed, n_singles, s.threads)?,
             barrier: Barrier::new(s.threads),
             counters: Default::default(),
             deferred: Mutex::new(Vec::new()),
@@ -229,7 +228,7 @@ fn fixup_files(run: &Run, w: &mut Worker, env: &Env) {
             run.unsupported.store(true, Ordering::Relaxed);
             continue;
         }
-        let desc = [lo, lo, NONE, ENTRY_FILE];
+        let desc = [lo, lo, NONE, run.opts.entry_of(*f)];
         let r = run_unit::<false>(env, w, desc);
         run.unit_failed.fetch_or(r.err_pos != NONE, Ordering::Relaxed);
         run.queue.finish(*f as u32, desc, r.err_pos, r.err_code, r.steps, r.max_sp);

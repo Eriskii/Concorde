@@ -10,7 +10,7 @@ use super::run::Run;
 use super::trees::{NONE, match_file};
 use super::{CpuAst, CpuBodies, classify};
 use crate::ast::{CONST_ARG, FN_BODY};
-use crate::isa::{ENTRY_BODY_BASE, ENTRY_FILE};
+use crate::isa::ENTRY_BODY_BASE;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -132,7 +132,7 @@ pub fn parse_phase(run: &Run, w: &mut Worker, abort: &AtomicBool) {
                     continue;
                 }
                 unsafe { fe.set(f, local.bad) };
-                [lo, if local.bad == NONE { hi } else { lo }, NONE, ENTRY_FILE]
+                [lo, if local.bad == NONE { hi } else { lo }, NONE, run.opts.entry_of(f)]
             } else {
                 run.queue.desc(id)
             };
@@ -223,44 +223,67 @@ fn same_token_ancestors(recs: &RawSlice<Rec>, r: usize, tok: u32) -> u32 {
     }
 }
 
-/// Scatters the pool records to their pre-order positions (`syn_rec_pos` and `syn_relocate`): a record's position is
-/// `s[first token]` plus the number of its ancestors that start at the same token.
-pub fn relocate(run: &Run, ast: &CpuAst) {
-    let recs = run.recs.raw();
-    let s = run.s.as_slice();
-    let (head, parent, size, rec) = (ast.head.raw(), ast.parent.raw(), ast.size.raw(), ast.rec.raw());
-    let (lo, hi, pay) = (ast.tok_lo.raw(), ast.tok_hi.raw(), ast.payload.raw());
-    let total = ast.n_nodes;
-    tasks(&run.counters[3], run.recs.blocks() as usize, |b| {
-        let used = run.recs.used(b as u32) as usize;
-        for r in b * BLK as usize..b * BLK as usize + used {
-            // SAFETY: the pool is final after the parse barrier; each arena position is written by one record, and
-            // the position is checked against the arena size once for all seven arrays.
-            unsafe {
-                let [h, pref, tok, thi, p] = recs.get(r);
-                let same = same_token_ancestors(&recs, r, tok);
-                let a = s[tok as usize] + same;
-                let i = a as usize;
-                assert!(i < total);
-                head.set_unchecked(i, h);
-                lo.set_unchecked(i, tok);
-                hi.set_unchecked(i, thi);
-                pay.set_unchecked(i, p);
+/// The arena arrays a relocation writes: all `n_nodes` entries long, and optionally the pool record of each node.
+#[derive(Clone, Copy)]
+pub(super) struct ArenaCols {
+    pub head: RawSlice<u32>,
+    pub parent: RawSlice<u32>,
+    pub size: RawSlice<u32>,
+    pub tok_lo: RawSlice<u32>,
+    pub tok_hi: RawSlice<u32>,
+    pub payload: RawSlice<u32>,
+    pub rec: Option<RawSlice<u32>>,
+}
+
+/// Scatters the records of pool block `b` to their pre-order positions (`syn_rec_pos` and `syn_relocate`): a
+/// record's position is `s[first token]` plus the number of its ancestors that start at the same token.
+pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &ArenaCols, total: usize, b: u32) {
+    let raw = recs.raw();
+    let used = recs.used(b) as usize;
+    for r in b as usize * BLK as usize..b as usize * BLK as usize + used {
+        // SAFETY: the pool is final (the workers that wrote it passed a barrier, or ran on this thread); each arena
+        // position is written by one record, and the position is checked against the arena size once for all arrays.
+        unsafe {
+            let [h, pref, tok, thi, p] = raw.get(r);
+            let same = same_token_ancestors(&raw, r, tok);
+            let a = s[tok as usize] + same;
+            let i = a as usize;
+            assert!(i < total);
+            cols.head.set_unchecked(i, h);
+            cols.tok_lo.set_unchecked(i, tok);
+            cols.tok_hi.set_unchecked(i, thi);
+            cols.payload.set_unchecked(i, p);
+            if let Some(rec) = cols.rec {
                 rec.set_unchecked(i, r as u32);
-                size.set_unchecked(i, s[thi as usize].wrapping_sub(a));
-                let par = if pref == NONE {
-                    NONE
-                } else if same > 0 {
-                    // The parent starts at the same token: it is the next one up the chain.
-                    a - 1
-                } else {
-                    let ptok = recs.word(pref as usize, 2);
-                    s[ptok as usize] + same_token_ancestors(&recs, pref as usize, ptok)
-                };
-                parent.set_unchecked(i, par);
             }
+            cols.size.set_unchecked(i, s[thi as usize].wrapping_sub(a));
+            let par = if pref == NONE {
+                NONE
+            } else if same > 0 {
+                // The parent starts at the same token: it is the next one up the chain.
+                a - 1
+            } else {
+                let ptok = raw.word(pref as usize, 2);
+                s[ptok as usize] + same_token_ancestors(&raw, pref as usize, ptok)
+            };
+            cols.parent.set_unchecked(i, par);
         }
-    });
+    }
+}
+
+/// `relocate_block` over every block of the pass, claimed dynamically.
+pub fn relocate(run: &Run, ast: &CpuAst) {
+    let s = run.s.as_slice();
+    let cols = ArenaCols {
+        head: ast.head.raw(),
+        parent: ast.parent.raw(),
+        size: ast.size.raw(),
+        tok_lo: ast.tok_lo.raw(),
+        tok_hi: ast.tok_hi.raw(),
+        payload: ast.payload.raw(),
+        rec: Some(ast.rec.raw()),
+    };
+    tasks(&run.counters[3], run.recs.blocks() as usize, |b| relocate_block(&run.recs, s, &cols, ast.n_nodes, b as u32));
 }
 
 fn is_body(h: u32) -> bool {

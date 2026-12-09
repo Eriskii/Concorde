@@ -56,6 +56,10 @@ pub struct LoadOptions {
     /// Place each level in the global columns on a background thread while the next level is read and lexed
     /// (default); `false` places it before going on, for measuring.
     pub overlap_placement: bool,
+    /// Load with the streaming loader (default): one job on one pool, files lexed, walked, parsed and placed as they
+    /// are found. `false` loads level by level (the slower, exact reference; also what the streaming loader falls
+    /// back to when its discovery on tokens disagrees with the arena's).
+    pub stream: bool,
     pub capacity: Capacity,
 }
 
@@ -69,6 +73,7 @@ impl LoadOptions {
             doc_includes: false,
             proc_macro: false,
             overlap_placement: true,
+            stream: true,
             capacity: Capacity::default(),
         }
     }
@@ -139,7 +144,7 @@ pub struct ModuleRow {
 pub struct BranchRow {
     /// The `MACRO_CALL` node, or `NONE` for a call inside another call's branch.
     pub call_node: u32,
-    /// Tokens of the branch's contents (inside its braces); empty if no branch holds.
+    /// Tokens of the branch's contents (inside its braces); `0..0` if no branch holds.
     pub tok_lo: u32,
     pub tok_hi: u32,
 }
@@ -181,6 +186,8 @@ pub struct LoadStats {
     pub total_ms: f64,
     pub cfg_errors: u32,
     pub doc_includes_skipped: u32,
+    /// Where the time went in a streaming load (`None` for a level-by-level one).
+    pub stream: Option<crate::stream::StreamStats>,
 }
 
 /// Everything the loader keeps to continue (lazy modules).
@@ -194,6 +201,9 @@ pub(crate) struct State {
     pub name_fixups: Vec<(u32, String)>,
     /// The placement of the previous level, still running on the parser's pool.
     pub inflight: Option<Inflight>,
+    /// Whether `syms` has its hash index (the streaming loader does not build it; a later level-by-level load of a
+    /// lazy module needs it).
+    pub syms_indexed: bool,
 }
 
 /// A level being placed in the global columns by a background thread (see `Loaded::finish_merge`).
@@ -205,6 +215,7 @@ pub(crate) struct Inflight {
     pub fixes: Vec<(u32, u32)>,
 }
 
+#[derive(Clone)]
 pub(crate) struct FileState {
     pub dir: DirCtx,
     pub path: Vec<String>,

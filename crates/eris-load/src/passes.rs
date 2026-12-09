@@ -136,6 +136,82 @@ pub fn strip_pass(cx: &PassCx, lo: usize, hi: usize) -> Vec<u32> {
     found
 }
 
+/// Calls `f(i)` for every token `i` whose class is a doc comment or `#` (the only tokens `strip_marks` looks at),
+/// 16 tokens per step on aarch64.
+fn marker_tokens(class: &[u8], mut f: impl FnMut(usize)) {
+    use eris_syntax::classes as c;
+    let is_marker = |cl: u8| cl == c::DOC_OUTER || cl == c::DOC_INNER || cl == c::HASH;
+    let n = class.len();
+    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: loads read `class[i..i + 16]`, inside the slice by the loop condition.
+        unsafe {
+            let (a, b, h) = (vdupq_n_u8(c::DOC_OUTER), vdupq_n_u8(c::DOC_INNER), vdupq_n_u8(c::HASH));
+            while i + 16 <= n {
+                let v = vld1q_u8(class.as_ptr().add(i));
+                let m = vorrq_u8(vorrq_u8(vceqq_u8(v, a), vceqq_u8(v, b)), vceqq_u8(v, h));
+                if vmaxvq_u8(m) != 0 {
+                    for (k, &cl) in class[i..i + 16].iter().enumerate() {
+                        if is_marker(cl) {
+                            f(i + k);
+                        }
+                    }
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < n {
+        if is_marker(class[i]) {
+            f(i);
+        }
+        i += 1;
+    }
+}
+
+/// `strip_pass`'s marks, for one thread working on a whole file with the parser's classes at hand: only the doc
+/// comments and `#` tokens are visited (a vector scan finds them), and bytes are updated without atomic operations
+/// (`cx.strip` must not be written by anyone else meanwhile).
+pub fn strip_marks(cx: &PassCx, class: &[u8]) {
+    use eris_syntax::classes as c;
+    let (t, k) = (&cx.t, cx.known);
+    marker_tokens(class, |i| {
+        if class[i] != c::HASH {
+            let s = &cx.strip[i];
+            s.store(s.load(Relaxed) | mark::DOC, Relaxed);
+            return;
+        }
+        let j = if t.is_punct(i + 1, b'!') { i + 2 } else { i + 1 };
+        if t.is(j, TokenKind::OpenBracket) && t.is(j + 1, TokenKind::Ident) && k.is_inert(t.aux[j + 1]) {
+            for s in &cx.strip[i..=t.close(j)] {
+                s.store(s.load(Relaxed) | mark::INERT, Relaxed);
+            }
+        }
+    });
+}
+
+/// The positions in tokens `lo..hi` of `include!`-family names followed by `! ( "literal" )` (what `strip_pass` also
+/// finds), without marking anything. The streaming loader looks for them on a file's tokens before it is parsed.
+pub fn include_candidates(t: &Toks, known: &Known, lo: usize, hi: usize) -> Vec<u32> {
+    let incl = [known.id(K::Include), known.id(K::IncludeStr), known.id(K::IncludeBytes)];
+    let mut found = Vec::new();
+    if incl.iter().all(|&s| s == NONE) {
+        return found;
+    }
+    let ident = TokenKind::Ident as u8;
+    for i in lo..hi {
+        if t.kind[i] == ident && incl.contains(&t.aux[i]) && t.is_punct(i + 1, b'!') && t.is_open(i + 2) {
+            let lit = i + 3;
+            if t.str_value(lit).is_some() && t.close(i + 2) == lit + 1 {
+                found.push(i as u32);
+            }
+        }
+    }
+    found
+}
+
 /// Turns candidate positions into include sites: drops those in dead code, resolves the literal against the
 /// including file (`includer_path(file index)`), and flags documentation includes.
 pub fn include_sites(

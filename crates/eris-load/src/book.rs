@@ -92,10 +92,12 @@ impl Loaded {
             }
             for b in &found.branches {
                 let g = |v: u32| if v == NONE { NONE } else { v };
+                // A call with no selected branch has the empty range 0..0.
+                let (lo, hi) = if b.lo == b.hi { (0, 0) } else { (b.lo + tok_base as u32, b.hi + tok_base as u32) };
                 self.branches.push(BranchRow {
                     call_node: if b.call_node == NONE { NONE } else { g(b.call_node) + node_base as u32 },
-                    tok_lo: b.lo + tok_base as u32,
-                    tok_hi: b.hi + tok_base as u32,
+                    tok_lo: lo,
+                    tok_hi: hi,
                 });
             }
             self.stats.cfg_errors += found.cfg_errors;

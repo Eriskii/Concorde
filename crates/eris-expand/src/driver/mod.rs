@@ -8,8 +8,13 @@
 //! (file modules are linked to their `mod` declaration the same way), which is what macro scoping uses.
 
 mod body;
+mod chain;
+mod defer;
 mod defs;
 mod files;
+mod jobs;
+mod merge;
+mod outs;
 mod round;
 mod scope;
 
@@ -21,7 +26,9 @@ use crate::program::Program;
 use crate::tok::*;
 use std::collections::HashMap;
 
+pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
+pub(crate) use outs::{LastExpand, Out};
 pub use round::{BatchOut, RoundStats, RuleBackend};
 
 pub struct CrateInfo {
@@ -77,9 +84,43 @@ pub struct Exp {
     /// Root `FILE` node of the parsed output, `NONE` if it is empty.
     pub root: u32,
     pub arm: u32,
+    /// Hygiene contexts of the macro's definition tokens in this expansion (`ctx_base + class`) and the argument
+    /// tokens, so a deferred body can be transcribed again.
+    pub ctx_base: u32,
+    pub args: (u32, u32),
 }
 
-pub type ModResolver = Box<dyn FnMut(&Expander, u32) -> Option<u32>>;
+/// What the expander may skip or leave for later.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpandOptions {
+    /// Leave the bodies of functions written in item-position templates (and of derived methods) out of the
+    /// output; they are produced by `materialize_bodies` when something asks for them.
+    pub defer_bodies: bool,
+    /// Leave `#[doc]`, `#[stable]`, `#[unstable]`, `#[rustc_const_stable]` and `#[rustc_const_unstable]` out of the
+    /// item-level output of macros (see `compile::CF_STRIP_INERT`). Not exact: off by default. Must be set before
+    /// `start`, which compiles the macros.
+    pub strip_inert_attrs: bool,
+    /// Expand the calls that an expansion's output ends with in the same round (see `chain.rs`).
+    pub chain_calls: bool,
+}
+
+impl Default for ExpandOptions {
+    fn default() -> Self {
+        ExpandOptions { defer_bodies: true, strip_inert_attrs: false, chain_calls: true }
+    }
+}
+
+pub type ModResolverFn = Box<dyn FnMut(&Expander, u32) -> Option<u32> + Send>;
+
+/// Maps a `mod name;` declaration to the root `FILE` node of a loaded file. A lock makes it `Sync`, so that
+/// `&Expander` can be shared by the parallel phases (which never call it).
+pub struct ModResolver(std::sync::Mutex<ModResolverFn>);
+
+impl ModResolver {
+    pub fn new(f: impl FnMut(&Expander, u32) -> Option<u32> + Send + 'static) -> ModResolver {
+        ModResolver(std::sync::Mutex::new(Box::new(f)))
+    }
+}
 
 pub struct Expander {
     pub toks: Toks,
@@ -100,6 +141,16 @@ pub struct Expander {
     /// `format_args!` records; `E_FORMAT_ARGS` nodes index into it.
     pub formats: Vec<crate::builtins::FormatArgs>,
     pub(crate) last_format: Option<u32>,
+    pub opts: ExpandOptions,
+    /// Worker threads for the parallel phases (the process-wide pool unless replaced).
+    pub pool: &'static eris_cpu::Pool,
+    pub(crate) last: LastExpand,
+    /// Function bodies left out of expansion outputs, sorted by the token index of their placeholder `{`.
+    pub deferred: Vec<Deferred>,
+    /// Repetition indices and counts of the deferred regions (`DeferKind::Rules::stack` points here).
+    pub(crate) defer_stack: Vec<u32>,
+    /// Deferred body -> token range of its materialized tokens (`{ .. }`).
+    pub(crate) materialized: HashMap<u32, (u32, u32)>,
     /// Body leaf -> root `FILE` of its parsed copy, and the macro invocations found inside parsed bodies.
     pub body_root: HashMap<u32, u32>,
     pub(crate) body_pending: Vec<u32>,
@@ -162,6 +213,12 @@ impl Expander {
             stats: vec![],
             formats: vec![],
             last_format: None,
+            opts: ExpandOptions::default(),
+            pool: eris_cpu::shared_pool(),
+            last: LastExpand::default(),
+            deferred: vec![],
+            defer_stack: vec![],
+            materialized: HashMap::new(),
             body_root: HashMap::new(),
             body_pending: vec![],
             files: vec![],

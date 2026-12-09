@@ -3,7 +3,7 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 
-use super::merge::{Part, RankEnt, SymEnt};
+use super::merge::{MergeEnv, Part, RankEnt, SymEnt};
 use super::out::Regions;
 use super::symtab::SymTab;
 
@@ -26,7 +26,7 @@ impl<T> Owned<T> {
     }
 }
 
-/// A worker's private data.
+/// A worker's private data: its symbol table, where its tokens went, and its share of the symbol merge.
 pub struct Worker {
     pub tab: SymTab,
     /// `(first output index, tokens kept)` of every file this worker placed.
@@ -40,6 +40,12 @@ pub struct Worker {
     pub files: usize,
     /// Trace marks (ms from the start of the lex): files done, symbols scattered, everything placed.
     pub marks: [f64; 3],
+}
+
+impl Default for Worker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Worker {
@@ -104,6 +110,19 @@ pub struct Ctx<'a> {
 unsafe impl Sync for Ctx<'_> {}
 
 impl Ctx<'_> {
+    /// The inputs of the symbol merge steps.
+    pub fn merge_env(&self) -> MergeEnv<'_> {
+        MergeEnv {
+            workers: &self.workers,
+            src: self.src,
+            n_src: self.file_start.last().copied().unwrap_or(0),
+            sym_cap: self.sym_cap,
+            sym_lo: self.sym_lo_ptr(),
+            sym_hi: self.sym_hi_ptr(),
+            ranked: &self.ranked,
+        }
+    }
+
     pub fn arena(&self, worker: usize) -> Scratch {
         self.arenas[worker]
     }

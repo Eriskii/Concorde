@@ -54,19 +54,32 @@ pub const ARENA_RECORDS: usize = 1 << 19;
 /// Memory a `CpuLexer` keeps between lexes: scratch mappings (so a second lex starts with warm pages and a lex
 /// never maps or unmaps memory while other threads are faulting, which stalls them all), and the spent state of
 /// the last lex, freed later instead of on the critical path.
-#[derive(Default)]
 pub struct Cache {
+    /// Records of each worker's arena.
+    arena_records: usize,
     arenas: std::sync::Mutex<Vec<PageRegion>>,
     big: std::sync::Mutex<Option<PageRegion>>,
     spent: std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>,
 }
 
+impl Default for Cache {
+    fn default() -> Self {
+        Cache::with_arena_records(ARENA_RECORDS)
+    }
+}
+
 impl Cache {
+    /// A cache whose arenas hold `arena_records` records (files that do not fit get memory of their own: tests use
+    /// tiny arenas to make that path the common one).
+    pub fn with_arena_records(arena_records: usize) -> Cache {
+        Cache { arena_records, arenas: Default::default(), big: Default::default(), spent: Default::default() }
+    }
+
     /// Maps the per-worker scratch arenas for `threads` workers (a no-op when they exist).
     pub fn prepare(&self, threads: usize) -> Result<(), String> {
         let mut a = lock(&self.arenas);
         while a.len() < threads {
-            a.push(PageRegion::new(ARENA_RECORDS * RECORD_BYTES)?);
+            a.push(PageRegion::new(self.arena_records * RECORD_BYTES)?);
         }
         Ok(())
     }
@@ -98,7 +111,8 @@ pub fn lex(
     cache.reap();
     cache.prepare(threads)?;
     let arena_guard = lock(&cache.arenas);
-    let arenas: Vec<Scratch> = arena_guard[..threads].iter().map(|r| Scratch::at(r.as_ptr(), ARENA_RECORDS)).collect();
+    let arenas: Vec<Scratch> =
+        arena_guard[..threads].iter().map(|r| Scratch::at(r.as_ptr(), cache.arena_records)).collect();
     // A slot for every big file.
     let order = file_order(file_start);
     let mut big_off = vec![usize::MAX; n_files];
@@ -168,20 +182,25 @@ pub fn lex(
             *lex_done.lock().unwrap() = t0.elapsed().as_secs_f64() * 1e3;
             cx.total_tokens.store(total as u64, Relaxed);
         }
-        merge::merge_part(&cx, id, cut);
+        let env = cx.merge_env();
+        merge::merge_part(&env, id, cut);
         if id == 0 {
-            merge::alloc_ranked(&cx);
+            merge::alloc_ranked(&env);
         }
         pool.barrier();
         mark(id, 3);
-        merge::place_ranked(&cx, id, cut);
+        merge::place_ranked(&env, id, cut);
         pool.barrier();
-        merge::assign(&cx, id);
+        merge::assign(&env, id);
         pool.barrier();
         mark(id, 4);
-        merge::fill_maps(&cx, id, total, cut);
+        merge::fill_maps(&env, id);
+        if id == 0 {
+            merge::write_header(&cx, total, cut);
+        }
         pool.barrier();
-        merge::remap(&cx, id);
+        // SAFETY: the tokens of the ranges this worker placed are its own to rewrite.
+        unsafe { merge::remap(&env, cx.aux_ptr(), id) };
         mark(id, 5);
     });
     if trace {

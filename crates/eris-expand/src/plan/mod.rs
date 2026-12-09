@@ -10,12 +10,14 @@
 //! flag; every other op ends with the flag cleared (a glued pair is one token in rustc and must not re-glue with
 //! whatever follows).
 
+mod wrap;
+mod write;
 use crate::bindings::{LookupErr, Tables};
-use crate::frag::{Rec, ty};
 use crate::isa::*;
 use crate::program::Program;
 use crate::tok::*;
-use eris_lex::sym::*;
+use wrap::*;
+pub use write::{Cols, write_plan, write_plan_raw};
 
 pub type PlanOp = [u32; 8];
 pub const CH: u32 = 64;
@@ -24,17 +26,72 @@ pub const MAX_FUEL: u32 = 1 << 24;
 /// Flag of `T_VAR` (bits of `w0 >> 8`): the variable is followed by `::`.
 pub const VF_PATH_PREFIX: u32 = 1;
 
+/// A function body that the transcriber left out (`T_BODY` with deferral on): the output holds the two braces, and
+/// this says how to produce what goes between them. See `driver::defer`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeferRec {
+    /// Offset of the placeholder `{` in the expansion's output tokens.
+    pub out_off: u32,
+    /// First instruction of the region (the `T_COPY` of the opening brace) and the number of instructions in it.
+    pub pc: u32,
+    pub n: u32,
+    /// Repetition depth at that point; `depth` (index, count) pairs are at `PlanOut::stack[stack..]`.
+    pub depth: u32,
+    pub stack: u32,
+}
+
 #[derive(Default, Clone)]
 pub struct PlanOut {
     pub status: u32,
     pub n_tok: u32,
     pub ops: Vec<PlanOp>,
+    pub defers: Vec<DeferRec>,
+    pub stack: Vec<u32>,
 }
 
 struct P<'a> {
     out: PlanOut,
     t: &'a Toks,
     cap: usize,
+    defer: bool,
+}
+
+/// Where the transcriber starts and stops: the whole arm, or one deferred region with the repetition indices it was
+/// reached with.
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub pc: usize,
+    pub end: usize,
+    pub depth: usize,
+    pub idx: [u32; MAX_DEPTH],
+    pub cnt: [u32; MAX_DEPTH],
+}
+
+impl Entry {
+    pub fn arm(prog: &Program, arm: u32) -> Entry {
+        Entry {
+            pc: prog.arms[arm as usize][1] as usize,
+            end: usize::MAX,
+            depth: 0,
+            idx: [0; MAX_DEPTH],
+            cnt: [0; MAX_DEPTH],
+        }
+    }
+    /// The region recorded by `rec`; `stack` is the `PlanOut::stack` words it points into (from `rec.stack`).
+    pub fn region(rec: &DeferRec, stack: &[u32]) -> Entry {
+        let mut e = Entry {
+            pc: rec.pc as usize,
+            end: (rec.pc + rec.n) as usize,
+            depth: rec.depth as usize,
+            idx: [0; MAX_DEPTH],
+            cnt: [0; MAX_DEPTH],
+        };
+        for d in 0..e.depth {
+            e.idx[d] = stack[2 * d];
+            e.cnt[d] = stack[2 * d + 1];
+        }
+        e
+    }
 }
 
 impl P<'_> {
@@ -73,48 +130,6 @@ fn lookup_err(e: LookupErr) -> u32 {
     }
 }
 
-/// How a substituted fragment is wrapped.
-enum Wrap {
-    None,
-    Paren,
-    Angle,
-}
-
-fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> Wrap {
-    let n = hi - lo;
-    let v = t.view();
-    match fk {
-        FK_EXPR | FK_EXPR_2021 => {
-            let atomic = n <= 1
-                || (kind::is_open(t.kind[lo]) && t.kind[lo] != kind::OPEN_BRACE && group_end(&v, lo, hi) == hi - 1)
-                || (lo..hi).all(|i| t.kind[i] == kind::IDENT || (t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32));
-            if atomic { Wrap::None } else { Wrap::Paren }
-        }
-        FK_TY => {
-            let rec = Rec { v, end: hi };
-            let plain = n > 0
-                && t.kind[lo] == kind::IDENT
-                && !matches!(t.aux[lo], KW_DYN | KW_IMPL | KW_FN | KW_FOR | KW_UNSAFE | KW_EXTERN)
-                && ty::skip_path(&rec, lo) == hi as u32;
-            let generic = (lo..hi).any(|i| t.kind[i] == kind::PUNCT && t.aux[i] == b'<' as u32);
-            let group = n > 0 && kind::is_open(t.kind[lo]) && group_end(&v, lo, hi) == hi - 1;
-            if plain && !generic || group {
-                Wrap::None
-            } else if flags & VF_PATH_PREFIX != 0 {
-                Wrap::Angle
-            } else if plain {
-                Wrap::None
-            } else if n > 0 && matches!(t.aux[lo], KW_DYN | KW_IMPL | KW_FOR) && t.kind[lo] == kind::IDENT {
-                Wrap::Paren
-            } else {
-                Wrap::None
-            }
-        }
-        FK_LITERAL if n == 2 && t.kind[lo] == kind::PUNCT => Wrap::Paren,
-        _ => Wrap::None,
-    }
-}
-
 /// Runs the transcriber of `arm`. `ctx_base + class` is the output context of def tokens of context class `class`.
 pub fn plan_arm(
     prog: &Program,
@@ -140,10 +155,28 @@ pub fn plan_arm_host(
     src: &Source,
     ctx_base: u32,
     op_cap: usize,
-    mut host: Option<Intern>,
+    host: Option<Intern>,
 ) -> PlanOut {
-    let mut p = P { out: PlanOut::default(), t, cap: op_cap };
-    let st = run(prog, arm, tab, t, src, ctx_base, &mut p, &mut host);
+    plan_entry(prog, arm, tab, t, src, ctx_base, op_cap, host, false, &Entry::arm(prog, arm))
+}
+
+/// The general form: `defer` leaves `T_BODY` regions out (recording them in the result), `entry` selects the
+/// stretch of the transcriber to run.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_entry(
+    prog: &Program,
+    arm: u32,
+    tab: &Tables,
+    t: &Toks,
+    src: &Source,
+    ctx_base: u32,
+    op_cap: usize,
+    mut host: Option<Intern>,
+    defer: bool,
+    entry: &Entry,
+) -> PlanOut {
+    let mut p = P { out: PlanOut::default(), t, cap: op_cap, defer };
+    let st = run(prog, arm, tab, t, src, ctx_base, &mut p, &mut host, entry);
     p.out.status = if p.out.status != PS_OK { p.out.status } else { st };
     p.out
 }
@@ -158,10 +191,11 @@ fn run(
     ctx_base: u32,
     p: &mut P,
     host: &mut Option<Intern>,
+    entry: &Entry,
 ) -> u32 {
-    let mut pc = prog.arms[arm as usize][1] as usize;
-    let mut depth = 0usize;
-    let (mut idx, mut cnt, mut rpc) = ([0u32; MAX_DEPTH], [0u32; MAX_DEPTH], [0usize; MAX_DEPTH]);
+    let mut pc = entry.pc;
+    let mut depth = entry.depth;
+    let (mut idx, mut cnt, mut rpc) = (entry.idx, entry.cnt, [0usize; MAX_DEPTH]);
     let mut fuel = 0u32;
     macro_rules! ok {
         ($e:expr) => {
@@ -171,6 +205,9 @@ fn run(
         };
     }
     loop {
+        if pc == entry.end {
+            return PS_OK;
+        }
         fuel += 1;
         if fuel > MAX_FUEL {
             return PS_FUEL;
@@ -297,43 +334,28 @@ fn run(
                 let first = i[1] as usize;
                 ok!(p.emit(kind::IDENT, 0, t.lo[first], t.hi[first], sym, ctx_base + i[3]));
             }
+            T_BODY if p.defer => {
+                let rec = DeferRec {
+                    out_off: p.out.n_tok,
+                    pc: pc as u32 + 1,
+                    n: i[1],
+                    depth: depth as u32,
+                    stack: p.out.stack.len() as u32,
+                };
+                for d in 0..depth {
+                    p.out.stack.push(idx[d]);
+                    p.out.stack.push(cnt[d]);
+                }
+                p.out.defers.push(rec);
+                let (co, cc) = (flags(&i) & 0xFFF, flags(&i) >> 12);
+                ok!(p.copy(P_COPY_DEF, i[2], 1, ctx_base + co));
+                ok!(p.copy(P_COPY_DEF, i[3], 1, ctx_base + cc));
+                pc += i[1] as usize;
+            }
+            T_BODY => {}
             T_END => return PS_OK,
             _ => return PS_BAD_REPEAT,
         }
         pc += 1;
-    }
-}
-
-fn piece_text(t: &Toks, src: &Source, i: usize) -> String {
-    let text = String::from_utf8_lossy(src.text(t.lo[i], t.hi[i])).to_string();
-    match t.kind[i] {
-        kind::LIT_STR => text.trim_matches('"').to_string(),
-        _ => text.trim_start_matches("r#").to_string(),
-    }
-}
-
-/// Appends the plan's tokens to `t` (the invocation's tokens and the definition are read from the same buffer).
-pub fn write_plan(plan: &PlanOut, t: &mut Toks) {
-    let ops = &plan.ops;
-    for (n, o) in ops.iter().enumerate() {
-        let op_ = o[0] & 0xFF;
-        let first = t.len();
-        match op_ {
-            P_COPY_DEF | P_COPY_ARG => {
-                for k in 0..o[2] {
-                    let s = (o[1] + k) as usize;
-                    let c = if op_ == P_COPY_DEF { o[4] } else { t.ctx[s] };
-                    t.push(t.kind[s], t.flags[s], t.lo[s], t.hi[s], t.aux[s], c);
-                }
-            }
-            _ => {
-                t.push((o[0] >> 8 & 255) as u8, (o[0] >> 16 & 255) as u8, o[1], o[2], o[3], o[4]);
-            }
-        }
-        let cont = o[0] & PF_CONT != 0 && n + 1 < ops.len();
-        if !cont && t.len() > first {
-            let last = t.len() - 1;
-            t.flags[last] &= !F_JOINT;
-        }
     }
 }

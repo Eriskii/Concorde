@@ -4,6 +4,7 @@
 mod support;
 use eris_expand::driver::Expander;
 use eris_expand::gpu::{self, GpuBackend, GpuCaps, GpuExpander};
+use eris_expand::tok::*;
 use eris_gpu::MetalContext;
 use support::corpus;
 
@@ -11,19 +12,30 @@ fn specs() -> Vec<&'static corpus::CrateSpec> {
     vec![&corpus::CORE, &corpus::ALLOC, &corpus::CFG_IF, &corpus::STD]
 }
 
-/// FNV-1a over the kind, flags, aux and context of every output token of every expansion. Context ids depend on
-/// the order expansions were started in (the batch backend starts its jobs first), so a context counts as the macro
-/// whose expansion marked it.
-fn expansion_hashes(ex: &Expander) -> Vec<u64> {
-    ex.expansions
-        .iter()
-        .map(|e| {
+/// FNV-1a over the kind, flags, text and context of every output token of every expansion (deferred bodies
+/// materialized). Context ids depend on the order expansions were started in (the batch backend starts its jobs
+/// first), so a context counts as the macro whose expansion marked it; symbol ids depend on when a name was first
+/// needed, so an identifier counts as its text.
+fn expansion_hashes(ex: &mut Expander) -> Vec<u64> {
+    (0..ex.expansions.len())
+        .map(|i| {
             let mut h = 0xcbf29ce484222325u64;
-            for i in e.lo as usize..e.hi as usize {
-                let c = ex.toks.ctx[i] as usize;
-                let cm = if c == 0 { u32::MAX } else { ex.hyg.expn[ex.hyg.ctx[c].expn as usize].macro_id };
-                for v in [ex.toks.kind[i] as u32, ex.toks.flags[i] as u32, ex.toks.aux[i], cm] {
-                    h = (h ^ v as u64).wrapping_mul(0x100000001b3);
+            let mut feed = |v: u64| h = (h ^ v).wrapping_mul(0x100000001b3);
+            for (kd, fl, lo, hi, aux, c) in ex.expansion_tokens(i).unwrap() {
+                let cm = if c == 0 { u32::MAX } else { ex.hyg.expn[ex.hyg.ctx[c as usize].expn as usize].macro_id };
+                feed(kd as u64);
+                feed(fl as u64);
+                feed(cm as u64);
+                if kd == kind::IDENT || kd == kind::LIFETIME {
+                    if aux == DOLLAR_CRATE {
+                        feed(1);
+                    } else {
+                        ex.syms.text(&ex.src, aux).iter().for_each(|&b| feed(b as u64));
+                    }
+                } else if kind::is_lit(kd) {
+                    ex.src.text(lo, hi).iter().for_each(|&b| feed(b as u64));
+                } else {
+                    feed(aux as u64);
                 }
             }
             h
@@ -39,7 +51,7 @@ fn std_item_expansion_is_complete_and_deterministic() {
         let rounds = c.ex.run(&mut c.syn, 64).unwrap();
         (c, rounds)
     };
-    let (a, rounds) = run();
+    let (mut a, rounds) = run();
     println!("{rounds} rounds, {} expansions, {} diagnostics", a.ex.expansions.len(), a.ex.diags.len());
     for d in a.ex.diags.iter().take(5) {
         println!("  diag: {}", d.msg);
@@ -47,8 +59,8 @@ fn std_item_expansion_is_complete_and_deterministic() {
     assert_eq!(a.ex.pending_calls(), 0, "unexpanded invocations");
     assert!(a.ex.diags.len() <= 2, "{:?}", a.ex.diags);
     assert!(rounds <= 40);
-    let (b, _) = run();
-    assert_eq!(expansion_hashes(&a.ex), expansion_hashes(&b.ex), "two runs differ");
+    let (mut b, _) = run();
+    assert_eq!(expansion_hashes(&mut a.ex), expansion_hashes(&mut b.ex), "two runs differ");
     assert_eq!(a.ex.arena.head, b.ex.arena.head);
     assert_eq!(a.ex.arena.parent, b.ex.arena.parent);
     assert_eq!(a.ex.arena.payload, b.ex.arena.payload);
@@ -69,7 +81,7 @@ fn metal_interpreters_give_the_same_expansions() {
     assert_eq!(cpu.ex.expansions.len(), g.ex.expansions.len());
     assert_eq!(cpu.ex.diags.len(), g.ex.diags.len());
     // Outputs sit at different token positions (the GPU writes its batch first), so compare the multiset.
-    let (mut x, mut y) = (expansion_hashes(&cpu.ex), expansion_hashes(&g.ex));
+    let (mut x, mut y) = (expansion_hashes(&mut cpu.ex), expansion_hashes(&mut g.ex));
     x.sort();
     y.sort();
     assert_eq!(x, y);

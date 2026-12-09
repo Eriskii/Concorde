@@ -6,6 +6,17 @@ use crate::cfg::CfgCx;
 use crate::compile::{Env, Rules, compile_macro};
 use crate::program::*;
 
+/// A macro definition found in the tree.
+pub(super) struct MacroDecl {
+    pub node: u32,
+    pub name: u32,
+    pub crate_id: u16,
+    pub macro2: bool,
+    pub rules: Rules,
+    pub exported: bool,
+    pub builtin: u32,
+}
+
 impl Expander {
     /// Evaluates `#[cfg]` on the nodes `lo..hi` and marks what it strips (and what `cfg_attr` hides is handled by
     /// `effective_attrs`). `lo..hi` must be whole subtrees.
@@ -92,15 +103,21 @@ impl Expander {
     }
 
     /// Registers the definition at `node` (a `MACRO_RULES` or `MACRO2`).
-    fn register_macro(&mut self, node: usize) {
+    pub(super) fn register_macro(&mut self, node: usize) {
+        if let Some(d) = self.macro_decl(node) {
+            let r = self.compile_decl(&d);
+            self.commit_macro(d, r);
+        }
+    }
+
+    /// What the tree says about the definition at `node` (`None` for a malformed one).
+    pub(super) fn macro_decl(&self, node: usize) -> Option<MacroDecl> {
         let a = &self.arena;
         let kind_ = a.kind(node);
         let delims: Vec<usize> = a.children(node).filter(|&c| a.kind(c) == k::DELIM).collect();
         if delims.is_empty() {
-            return;
+            return None;
         }
-        let name = a.payload[node];
-        let crate_id = self.crate_of(node as u32);
         let inner = |d: usize| (a.tok_lo[d] as usize + 1, a.tok_hi[d] as usize - 1);
         let rules = if kind_ == k::MACRO2 && delims.len() == 2 {
             Rules::Single { args: inner(delims[0]), body: inner(delims[1]) }
@@ -108,38 +125,57 @@ impl Expander {
             let (lo, hi) = inner(delims[0]);
             Rules::Body { lo, hi }
         };
-        let exported = kind_ == k::MACRO2 || self.node_has_attr(node, self.names.macro_export);
-        let builtin = self.builtin_of(node);
-        let id = self.macros.len() as u32;
-        let compiled = if builtin != 0 {
-            let off = self.prog.meta.len() as u32;
-            self.prog.meta.push(0);
-            self.prog.macros.push([self.prog.arms.len() as u32, 0, MK_BUILTIN, off]);
-            Ok(id)
+        Some(MacroDecl {
+            node: node as u32,
+            name: a.payload[node],
+            crate_id: self.crate_of(node as u32),
+            macro2: kind_ == k::MACRO2,
+            rules,
+            exported: kind_ == k::MACRO2 || self.node_has_attr(node, self.names.macro_export),
+            builtin: self.builtin_of(node),
+        })
+    }
+
+    /// Compiles a definition into a program of its own (position independent until `Program::append`).
+    pub(super) fn compile_decl(&self, d: &MacroDecl) -> Result<Program, crate::compile::CompileError> {
+        let mut prog = Program::default();
+        if d.builtin != 0 {
+            prog.meta.push(0);
+            prog.macros.push([0, 0, MK_BUILTIN, 0]);
         } else {
             let env = Env { toks: &self.toks, src: &self.src, syms: &self.syms };
-            let flags = if kind_ == k::MACRO2 { MK_MACRO2 | MF_OPAQUE } else { MK_RULES };
-            compile_macro(&env, &mut self.prog, rules, flags)
-        };
+            let mut flags = if d.macro2 { MK_MACRO2 | MF_OPAQUE } else { MK_RULES };
+            if self.opts.strip_inert_attrs {
+                flags |= crate::compile::CF_STRIP_INERT;
+            }
+            compile_macro(&env, &mut prog, d.rules.clone(), flags)?;
+        }
+        Ok(prog)
+    }
+
+    /// Adds a compiled definition to the program and the name tables.
+    pub(super) fn commit_macro(&mut self, d: MacroDecl, compiled: Result<Program, crate::compile::CompileError>) {
         match compiled {
-            Ok(mid) => {
+            Ok(p) => {
+                let id = self.macros.len() as u32;
+                let mid = self.prog.append(&p);
                 debug_assert_eq!(mid, id);
                 self.macros.push(MacroInfo {
-                    name,
-                    crate_id,
-                    def_node: node as u32,
-                    exported,
-                    builtin,
-                    opaque: kind_ == k::MACRO2,
+                    name: d.name,
+                    crate_id: d.crate_id,
+                    def_node: d.node,
+                    exported: d.exported,
+                    builtin: d.builtin,
+                    opaque: d.macro2,
                 });
-                self.by_name.entry(name).or_default().push(id);
-                if exported {
-                    self.exports.insert((crate_id, name), id);
+                self.by_name.entry(d.name).or_default().push(id);
+                if d.exported {
+                    self.exports.insert((d.crate_id, d.name), id);
                 }
             }
-            Err(e) => self
-                .diags
-                .push(Diag { node: node as u32, msg: format!("macro definition: {} (token {})", e.msg, e.tok) }),
+            Err(e) => {
+                self.diags.push(Diag { node: d.node, msg: format!("macro definition: {} (token {})", e.msg, e.tok) })
+            }
         }
     }
 
@@ -189,21 +225,21 @@ impl Expander {
         self.scanned = hi;
     }
 
-    fn has_derive(&self, n: usize) -> bool {
+    pub(super) fn has_derive(&self, n: usize) -> bool {
         let (d, dc) = (self.names.derive, self.names.derive_const);
         self.effective_attrs(n)
             .iter()
             .any(|&(lo, _)| self.toks.kind[lo] == kind::IDENT && (self.toks.aux[lo] == d || self.toks.aux[lo] == dc))
     }
 
-    fn link_mod(&mut self, node: usize) {
-        let Some(mut r) = self.mod_resolver.take() else { return };
-        if let Some(file_root) = r(self, node as u32)
+    pub(super) fn link_mod(&mut self, node: usize) {
+        let Some(r) = &self.mod_resolver else { return };
+        let found = (r.0.lock().unwrap_or_else(|e| e.into_inner()))(self, node as u32);
+        if let Some(file_root) = found
             && self.arena.parent[file_root as usize] == NONE
         {
             self.arena.parent[file_root as usize] = node as u32;
             self.linked.push(file_root);
         }
-        self.mod_resolver = Some(r);
     }
 }

@@ -84,6 +84,17 @@ impl Records {
         Ok(bigger)
     }
 
+    /// Empties the pool for a new, independent pass (a worker parsing file after file with a pool of its own).
+    pub fn reset(&mut self) {
+        self.next_block.store(0, Ordering::Relaxed);
+        self.overflow.store(false, Ordering::Relaxed);
+    }
+
+    /// Records the pool can hold.
+    pub fn capacity(&self) -> usize {
+        self.cap_blocks as usize * BLK as usize
+    }
+
     /// Hands out a fresh block: the index of its first record, or `None` (raising `overflow`) when the pool is full.
     #[cold]
     #[inline(never)]

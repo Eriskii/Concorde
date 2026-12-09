@@ -86,11 +86,23 @@ impl Expander {
     /// Resolves the macro called by the `MACRO_CALL` node `call`.
     pub fn resolve_call(&self, call: u32) -> Option<u32> {
         let a = &self.arena;
-        let segs: Vec<usize> = a.children(call as usize).filter(|&c| a.kind(c) == k::PATH_SEG).collect();
-        let last = a.payload[*segs.last()?];
-        let first = a.payload[segs[0]];
+        let segs: Vec<(u32, u32)> = a
+            .children(call as usize)
+            .filter(|&c| a.kind(c) == k::PATH_SEG)
+            .map(|c| (a.payload[c], a.tok_lo[c]))
+            .collect();
+        self.resolve_path(call, &segs, a.flags(call as usize) & crate::arena::F_GLOBAL != 0)
+    }
+
+    /// Resolves a macro path as written at the position of node `at`: `segs` are `(name, first token)` of its
+    /// segments (the token gives the hygiene context of `$crate`), `global` is a leading `::`. A call that is not
+    /// parsed yet (in the output of an expansion) is resolved at the node that was expanded: its text sits there.
+    pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
+        let call = at;
+        let last = segs.last()?.0;
+        let first = segs[0].0;
         let own = self.crate_of(call);
-        if segs.len() == 1 && a.flags(call as usize) & crate::arena::F_GLOBAL == 0 {
+        if segs.len() == 1 && !global {
             // Textual scope: the nearest preceding visible definition.
             let mut best: Option<u32> = None;
             for &m in self.by_name.get(&last)? {
@@ -111,7 +123,7 @@ impl Expander {
             return self.exported(own, last, 4).or_else(|| self.any_in_crate(own, last));
         }
         if first == DOLLAR_CRATE {
-            let ctx = self.toks.ctx[a.tok_lo[segs[0]] as usize];
+            let ctx = self.toks.ctx[segs[0].1 as usize];
             let m = self.hyg.dollar_crate_macro(ctx)?;
             let c = self.macros[m as usize].crate_id;
             return self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last));

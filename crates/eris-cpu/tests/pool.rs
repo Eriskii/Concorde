@@ -133,3 +133,29 @@ fn the_shared_pool_is_one_pool() {
     });
     assert_eq!(n.load(Ordering::Relaxed), eris_cpu::shared_pool().threads());
 }
+
+/// Jobs that capture different state, back to back from several threads (one pool each), on more threads than cores:
+/// every worker must run the closure of its own job. (The job pointer used to live in a block of `broadcast` that had
+/// ended by the time a late worker read it, so such a worker called whatever the frame held next: a crash that came
+/// and went with unrelated changes to the function.)
+#[test]
+fn every_worker_runs_the_closure_of_its_own_job_under_load() {
+    let callers = 6;
+    std::thread::scope(|s| {
+        for c in 0..callers {
+            s.spawn(move || {
+                let pool = Pool::new(12);
+                for round in 0..3000usize {
+                    let tag = c * 1_000_000 + round;
+                    let sum = AtomicUsize::new(0);
+                    pool.run(&|id| {
+                        // Reads the captured values, so a wrong closure or a stale environment shows.
+                        sum.fetch_add(tag + id, Ordering::Relaxed);
+                    });
+                    let want: usize = (0..pool.threads()).map(|id| tag + id).sum();
+                    assert_eq!(sum.load(Ordering::Relaxed), want, "caller {c}, round {round}");
+                }
+            });
+        }
+    });
+}

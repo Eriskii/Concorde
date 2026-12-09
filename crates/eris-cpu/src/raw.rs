@@ -57,6 +57,26 @@ impl<T: Copy> RawSlice<T> {
         unsafe { *self.ptr.add(i) = v }
     }
 
+    /// Reads element `i`, which the caller has checked to be in bounds.
+    ///
+    /// # Safety
+    /// `i < len`, and no other thread writes element `i` concurrently.
+    #[inline(always)]
+    pub unsafe fn get_unchecked(&self, i: usize) -> T {
+        debug_assert!(i < self.len);
+        unsafe { *self.ptr.add(i) }
+    }
+
+    /// Writes element `i`, which the caller has checked to be in bounds.
+    ///
+    /// # Safety
+    /// `i < len`, and no other thread accesses element `i` concurrently.
+    #[inline(always)]
+    pub unsafe fn set_unchecked(&self, i: usize, v: T) {
+        debug_assert!(i < self.len);
+        unsafe { *self.ptr.add(i) = v }
+    }
+
     /// Elements `lo..hi` as a shared slice.
     ///
     /// # Safety
@@ -105,6 +125,17 @@ impl<const N: usize> RawSlice<[u32; N]> {
     pub unsafe fn set_word(&self, i: usize, k: usize, v: u32) {
         assert!(i < self.len && k < N);
         unsafe { *self.ptr.add(i).cast::<u32>().add(k) = v }
+    }
+
+    /// Word `k` of record `i` as an atomic, for words that another thread may write concurrently (a chunk unit
+    /// sets flags and payload on the record of its owner).
+    ///
+    /// # Safety
+    /// Every concurrent access to this word goes through this accessor.
+    #[inline(always)]
+    pub unsafe fn atomic_word(&self, i: usize, k: usize) -> &std::sync::atomic::AtomicU32 {
+        assert!(i < self.len && k < N);
+        unsafe { &*self.ptr.add(i).cast::<u32>().add(k).cast::<std::sync::atomic::AtomicU32>() }
     }
 }
 

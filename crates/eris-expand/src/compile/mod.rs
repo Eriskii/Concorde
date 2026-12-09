@@ -43,6 +43,8 @@ pub(crate) struct Cx<'a> {
     pub bindings: Vec<Binding>,
     pub rep_parent: Vec<u8>,
     pub classes: Vec<u32>,
+    /// Leave inert attributes (`doc`, `stable`, ..) out of item-level transcriber text.
+    pub strip_inert: bool,
 }
 
 impl Cx<'_> {
@@ -94,7 +96,14 @@ impl Cx<'_> {
     }
 }
 
+/// Compile-time flag in `kind_flags` of `compile_macro` (not stored): drop the inert attributes (`doc`, `stable`,
+/// `unstable`, `rustc_const_stable`, `rustc_const_unstable`) written in the item-level text of transcribers. They
+/// change nothing about the program, and make 35% of the tokens of the std expansions. The output then differs from
+/// rustc's by exactly those attributes.
+pub const CF_STRIP_INERT: u32 = 1 << 16;
+
 /// Where the rules of a definition are.
+#[derive(Clone)]
 pub enum Rules {
     /// `macro_rules!` or multi-rule `macro`: the tokens between the braces.
     Body { lo: usize, hi: usize },
@@ -104,7 +113,9 @@ pub enum Rules {
 
 /// Compiles one definition into `prog` and returns the macro id.
 pub fn compile_macro(env: &Env, prog: &mut Program, rules: Rules, kind_flags: u32) -> R<u32> {
-    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![] };
+    let strip_inert = kind_flags & CF_STRIP_INERT != 0;
+    let kind_flags = kind_flags & !CF_STRIP_INERT;
+    let mut cx = Cx { env, bindings: vec![], rep_parent: vec![], classes: vec![], strip_inert };
     let first_arm = prog.arms.len() as u32;
     let mut spans: Vec<((usize, usize), (usize, usize))> = vec![];
     match rules {

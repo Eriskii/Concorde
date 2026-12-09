@@ -179,12 +179,33 @@ impl Source {
 pub struct Symbols {
     pub lo: Vec<u32>,
     pub hi: Vec<u32>,
-    map: Option<std::collections::HashMap<Vec<u8>, u32>>,
+    index: Option<SymIndex>,
+}
+
+/// Text -> id: an open-addressing table of ids (no key is stored: the text is compared in place). Building it for
+/// the 60k symbols of core + alloc + std takes 0.5 ms; a `HashMap<Vec<u8>, u32>` took 5.
+#[derive(Clone)]
+struct SymIndex {
+    slots: Vec<u32>,
+    mask: usize,
+    n: usize,
+}
+
+const EMPTY: u32 = u32::MAX;
+
+fn text_hash(b: &[u8]) -> usize {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ b.len() as u64;
+    for c in b.chunks(8) {
+        let mut w = [0u8; 8];
+        w[..c.len()].copy_from_slice(c);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    (h ^ (h >> 32)) as usize
 }
 
 impl Symbols {
     pub fn new(lo: Vec<u32>, hi: Vec<u32>) -> Symbols {
-        Symbols { lo, hi, map: None }
+        Symbols { lo, hi, index: None }
     }
     pub fn len(&self) -> usize {
         self.lo.len()
@@ -204,39 +225,77 @@ impl Symbols {
     }
     /// Builds the text index (needed before `peek`).
     pub fn prepare(&mut self, src: &Source) {
-        self.ensure_map(src);
+        self.ensure_index(src);
     }
     /// Id of the symbol with this text if the index (see `prepare`) knows it.
-    pub fn peek(&self, text: &[u8]) -> Option<u32> {
-        self.map.as_ref()?.get(text).copied()
+    pub fn peek(&self, src: &Source, text: &[u8]) -> Option<u32> {
+        self.lookup(src, text, self.index.as_ref()?)
     }
-    fn ensure_map(&mut self, src: &Source) {
-        if self.map.is_none() {
-            let mut m = std::collections::HashMap::new();
-            for id in 0..self.lo.len() as u32 {
-                // Pre-seeded symbols that never occur have no text of their own; they are found by id.
-                let t = self.text(src, id).to_vec();
-                m.entry(t).or_insert(id);
+    fn lookup(&self, src: &Source, text: &[u8], ix: &SymIndex) -> Option<u32> {
+        let mut i = text_hash(text) & ix.mask;
+        loop {
+            let id = ix.slots[i];
+            if id == EMPTY {
+                return None;
             }
-            self.map = Some(m);
+            if self.text(src, id) == text {
+                return Some(id);
+            }
+            i = (i + 1) & ix.mask;
+        }
+    }
+    fn insert(&self, src: &Source, ix: &mut SymIndex, id: u32) {
+        let text = self.text(src, id);
+        let mut i = text_hash(text) & ix.mask;
+        loop {
+            let other = ix.slots[i];
+            if other == EMPTY {
+                ix.slots[i] = id;
+                ix.n += 1;
+                return;
+            }
+            // The first id with a text wins (`r#fn` and `fn` are one symbol, pre-seeded ones that never occur too).
+            if self.text(src, other) == text {
+                return;
+            }
+            i = (i + 1) & ix.mask;
+        }
+    }
+    fn build(&self, src: &Source) -> SymIndex {
+        let cap = (self.lo.len() * 2 + 4096).next_power_of_two();
+        let mut ix = SymIndex { slots: vec![EMPTY; cap], mask: cap - 1, n: 0 };
+        for id in 0..self.lo.len() as u32 {
+            self.insert(src, &mut ix, id);
+        }
+        ix
+    }
+    fn ensure_index(&mut self, src: &Source) {
+        if self.index.is_none() {
+            self.index = Some(self.build(src));
         }
     }
     /// Id of the symbol with this text, if there is one.
     pub fn find(&mut self, src: &Source, text: &[u8]) -> Option<u32> {
-        self.ensure_map(src);
-        self.map.as_ref().unwrap().get(text).copied()
+        self.ensure_index(src);
+        self.peek(src, text)
     }
     /// Id of the symbol with this text, creating it (text appended to the source extension) if it is new.
     pub fn intern(&mut self, src: &mut Source, text: &[u8]) -> u32 {
-        self.ensure_map(src);
-        if let Some(&id) = self.map.as_ref().unwrap().get(text) {
+        self.ensure_index(src);
+        if let Some(id) = self.peek(src, text) {
             return id;
         }
         let (lo, hi) = src.add(text);
         let id = self.lo.len() as u32;
         self.lo.push(lo);
         self.hi.push(hi);
-        self.map.as_mut().unwrap().insert(text.to_vec(), id);
+        let mut ix = self.index.take().unwrap();
+        if (ix.n + 1) * 2 > ix.slots.len() {
+            ix = self.build(src);
+        } else {
+            self.insert(src, &mut ix, id);
+        }
+        self.index = Some(ix);
         id
     }
 }

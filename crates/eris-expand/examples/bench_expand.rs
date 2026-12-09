@@ -52,30 +52,96 @@ fn main() {
         .unwrap_or(256);
     let cold_shaders = args.iter().any(|a| a == "--cold-shaders");
 
-    // CPU interpreters.
-    for r in 0..runs.min(2) {
-        let mut c = corpus::load(&specs());
-        let t = Instant::now();
-        c.ex.start();
-        let start_ms = t.elapsed().as_secs_f64() * 1e3;
-        let t = Instant::now();
-        c.ex.run(&mut c.syn, 64).unwrap();
-        let wall = t.elapsed().as_secs_f64() * 1e3;
-        summary(&format!("CPU run {r}"), start_ms, wall, &c.ex.stats, &c.ex);
-        if r == 0 {
-            println!(
-                "  corpus: {} tokens, {} macros compiled, {} expansions",
-                c.n_tokens,
-                c.ex.macros.len(),
-                c.ex.expansions.len()
-            );
-            for s in &c.ex.stats {
-                println!(
-                    "  round {:2}: {:5} invocations {:4} derives {:8} tokens   expand {:6.2} ms  parse {:6.2} ms  scan {:5.2} ms",
-                    s.round, s.invocations, s.derives, s.tokens, s.expand_ms, s.parse_ms, s.scan_ms
-                );
+    // CPU interpreters. `--variants default,strip,eager,nochain` runs the variants alternately (so machine load hits them
+    // alike) and reports medians; the pool is `ERIS_POOL=threads[,spin_us]`, the parser's `ERIS_THREADS`.
+    let cpu_only = args.iter().any(|a| a == "--cpu-only");
+    let gpu_only = args.iter().any(|a| a == "--gpu-only");
+    let cpu_runs: usize = args
+        .iter()
+        .position(|a| a == "--cpu-runs")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(runs.min(2));
+    let variants: Vec<String> = args
+        .iter()
+        .position(|a| a == "--variants")
+        .and_then(|i| args.get(i + 1))
+        .map(|v| v.split(',').map(|x| x.to_string()).collect())
+        .unwrap_or_else(|| vec!["default".to_string()]);
+    let mut res: Vec<Vec<[f64; 6]>> = vec![vec![]; variants.len()];
+    if !gpu_only {
+        for r in 0..cpu_runs {
+            for (vi, v) in variants.iter().enumerate() {
+                let mut c = corpus::load(&specs());
+                if r == 0 && vi == 0 {
+                    // What `Expander::new` pays once for the text index of the symbol table.
+                    let mut s = eris_expand::tok::Symbols::new(c.ex.syms.lo.clone(), c.ex.syms.hi.clone());
+                    let t = Instant::now();
+                    s.prepare(&c.ex.src);
+                    println!("symbol index of {} symbols: {:.2} ms", s.len(), t.elapsed().as_secs_f64() * 1e3);
+                }
+                if let Ok(p) = std::env::var("ERIS_POOL") {
+                    let mut it = p.split(',');
+                    let threads: usize = it.next().unwrap().parse().unwrap();
+                    let spin_us: u64 = it.next().map_or(20000, |x| x.parse().unwrap());
+                    let cfg = eris_cpu::PoolConfig {
+                        threads,
+                        spin: std::time::Duration::from_micros(spin_us),
+                        ..Default::default()
+                    };
+                    c.ex.pool = Box::leak(Box::new(eris_cpu::Pool::with_config(cfg)));
+                }
+                c.ex.opts.strip_inert_attrs = v.contains("strip");
+                c.ex.opts.defer_bodies = !v.contains("eager");
+                c.ex.opts.chain_calls = !v.contains("nochain");
+                let t = Instant::now();
+                c.ex.start();
+                let start_ms = t.elapsed().as_secs_f64() * 1e3;
+                let t = Instant::now();
+                c.ex.run(&mut c.syn, 64).unwrap();
+                let wall = t.elapsed().as_secs_f64() * 1e3;
+                let sum = |f: fn(&RoundStats) -> f64| c.ex.stats.iter().map(f).sum::<f64>();
+                let toks: usize = c.ex.stats.iter().map(|s| s.tokens).sum();
+                res[vi].push([
+                    start_ms + wall,
+                    start_ms,
+                    sum(|s| s.expand_ms),
+                    sum(|s| s.parse_ms),
+                    sum(|s| s.scan_ms),
+                    toks as f64,
+                ]);
+                if r == 0 && !args.iter().any(|a| a == "--quiet") {
+                    summary(&format!("CPU {v}"), start_ms, wall, &c.ex.stats, &c.ex);
+                    for s in c.ex.stats.iter().take(6) {
+                        println!(
+                            "  round {:2}: {:5} invocations {:4} derives {:8} tokens   expand {:6.2} ms  parse {:6.2} ms  scan {:5.2} ms",
+                            s.round, s.invocations, s.derives, s.tokens, s.expand_ms, s.parse_ms, s.scan_ms
+                        );
+                    }
+                }
             }
         }
+        for (vi, v) in variants.iter().enumerate() {
+            let med = |k: usize| {
+                let mut x: Vec<f64> = res[vi].iter().map(|r| r[k]).collect();
+                x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                x[x.len() / 2]
+            };
+            let min = res[vi].iter().map(|r| r[0]).fold(f64::MAX, f64::min);
+            println!(
+                "CPU {v:<14} {} runs: total median {:5.1} ms (min {min:5.1}) = start {:4.1} + expand {:5.1} + parse {:5.1} + merge/scan {:4.1}   ({:.0} tokens)",
+                res[vi].len(),
+                med(0),
+                med(1),
+                med(2),
+                med(3),
+                med(4),
+                med(5)
+            );
+        }
+    }
+    if cpu_only {
+        return;
     }
 
     // Metal interpreters.

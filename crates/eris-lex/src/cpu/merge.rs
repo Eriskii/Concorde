@@ -15,8 +15,12 @@
 //!    rank, so the id; write the symbol arrays and tell the owning partition.
 //! 5. `fill_maps` (after a barrier): each partition tells every entry's worker the id of its symbol.
 //! 6. `remap` (after a barrier): rewrite the local ids in the tokens, which carry `LOCAL_TAG` so no kinds are read.
+//!
+//! The steps take a [`MergeEnv`] instead of a lexer context, so callers that run the per-file pieces themselves
+//! (`eris-load`'s streaming loader, which keeps the workers' tables for its whole run) can merge the same way.
+//! Entries whose `lo` is `NONE` (reserved names that never occurred, see `SymTab::init_reserved`) are not sent.
 
-use super::shared::Ctx;
+use super::shared::{Ctx, Owned, Worker};
 use super::symtab::{Key, NONE};
 use crate::sym::FIRST_DYNAMIC;
 use crate::token::NO_SYM;
@@ -48,6 +52,24 @@ struct Rep {
     lo: u32,
     id: u32,
 }
+
+/// What the merge steps read and write: the workers' tables, the source (symbol texts are compared in it), and
+/// the symbol arrays to fill.
+pub struct MergeEnv<'a> {
+    pub workers: &'a [Owned<Worker>],
+    pub src: &'a [u8],
+    /// Length of the source in bytes (the offsets of first occurrences are below it).
+    pub n_src: u32,
+    /// Capacity of the symbol arrays, pre-seeded symbols included.
+    pub sym_cap: usize,
+    pub sym_lo: *mut u32,
+    pub sym_hi: *mut u32,
+    /// Scratch for the ranked symbols (see `alloc_ranked`).
+    pub ranked: &'a Owned<Vec<RankEnt>>,
+}
+
+// SAFETY: the pointers are the symbol arrays the steps write in disjoint entries; the rest is shared references.
+unsafe impl Sync for MergeEnv<'_> {}
 
 /// A distinct symbol in the global order, before sorting within its bucket.
 #[derive(Clone, Copy, Default)]
@@ -81,12 +103,15 @@ fn bucket_shift(n_src: u32) -> u32 {
 }
 
 /// Step 1: buckets this worker's dynamic symbols by partition and sizes its id map.
-pub fn scatter(w: &mut super::shared::Worker, parts: usize) {
+pub fn scatter(w: &mut Worker, parts: usize) {
     let dynamic = &w.tab.keys[FIRST_DYNAMIC as usize..];
     w.out.clear();
     w.out.resize_with(parts, || Vec::with_capacity(dynamic.len() / parts * 5 / 4 + 8));
     for (lid, k) in dynamic.iter().enumerate() {
         let Key { w0, w1, hash, lo, len } = *k;
+        if lo == NONE {
+            continue;
+        }
         w.out[partition(hash, parts)].push(SymEnt { w0, w1, hash, lo, len, lid: lid as u32 });
     }
     w.map.clear();
@@ -136,7 +161,7 @@ impl Part {
 
 /// Step 2: dedupes the entries of partition `id` and histograms the distinct symbols that survive the cut (first
 /// occurrence at an offset below `cut`, i.e. among the tokens that fit).
-pub fn merge_part(cx: &Ctx, id: usize, cut: u32) {
+pub fn merge_part(cx: &MergeEnv, id: usize, cut: u32) {
     // SAFETY: after the barrier every worker's `out` is final; only this worker touches its own `part`.
     let part = &mut unsafe { cx.workers[id].get() }.part;
     let total: usize = cx.workers.iter().map(|w| unsafe { w.get() }.out[id].len()).sum();
@@ -154,7 +179,7 @@ pub fn merge_part(cx: &Ctx, id: usize, cut: u32) {
     }
     part.hist.clear();
     part.hist.resize(BUCKETS, 0);
-    let shift = bucket_shift(cx.file_start.last().copied().unwrap_or(0));
+    let shift = bucket_shift(cx.n_src);
     part.included = 0;
     for r in &part.reps {
         if r.lo < cut {
@@ -165,7 +190,7 @@ pub fn merge_part(cx: &Ctx, id: usize, cut: u32) {
 }
 
 /// Leader, once: allocates the global order (room for every symbol any worker has).
-pub fn alloc_ranked(cx: &Ctx) {
+pub fn alloc_ranked(cx: &MergeEnv) {
     let total: usize = cx.workers.iter().map(|w| unsafe { w.get() }.tab.keys.len().saturating_sub(60)).sum();
     // SAFETY: the other workers are inside `merge_part`, which does not touch `ranked`.
     *unsafe { cx.ranked.get() } = vec![RankEnt::default(); total];
@@ -173,9 +198,9 @@ pub fn alloc_ranked(cx: &Ctx) {
 
 /// Step 3: computes the start of every bucket in the global order and copies this worker's distinct symbols to
 /// their buckets (unsorted within a bucket).
-pub fn place_ranked(cx: &Ctx, id: usize, cut: u32) {
+pub fn place_ranked(cx: &MergeEnv, id: usize, cut: u32) {
     let me = unsafe { cx.workers[id].get() };
-    let shift = bucket_shift(cx.file_start.last().copied().unwrap_or(0));
+    let shift = bucket_shift(cx.n_src);
     let parts: Vec<&Vec<u32>> = cx.workers.iter().map(|w| &unsafe { w.get() }.part.hist).collect();
     me.part.bucket_start.clear();
     let mut next = vec![0u32; BUCKETS];
@@ -205,11 +230,11 @@ pub fn place_ranked(cx: &Ctx, id: usize, cut: u32) {
 /// Step 4: this worker's share of the buckets: sorts each by first occurrence, gives every symbol its id (its
 /// position in the global order, after the pre-seeded ones) and writes the symbol arrays. Symbols beyond the
 /// table capacity get no id.
-pub fn assign(cx: &Ctx, id: usize) {
+pub fn assign(cx: &MergeEnv, id: usize) {
     let me = unsafe { cx.workers[id].get() };
     let first = FIRST_DYNAMIC as usize;
     let ids = cx.sym_cap - first;
-    let (sym_lo, sym_hi) = (cx.sym_lo_ptr(), cx.sym_hi_ptr());
+    let (sym_lo, sym_hi) = (cx.sym_lo, cx.sym_hi);
     let ranked = unsafe { cx.ranked.get() };
     let n = cx.workers.len();
     for b in BUCKETS * id / n..BUCKETS * (id + 1) / n {
@@ -231,26 +256,24 @@ pub fn assign(cx: &Ctx, id: usize) {
     }
 }
 
-/// Step 5: tells every worker the id of each of its symbols that this partition holds. Worker 0 also writes the
-/// pre-seeded symbols' spans, the token count and the status words.
-pub fn fill_maps(cx: &Ctx, id: usize, total: usize, cut: u32) {
+/// Step 5: tells every worker the id of each of its symbols that this partition holds.
+pub fn fill_maps(cx: &MergeEnv, id: usize) {
     let part = &unsafe { cx.workers[id].get() }.part;
     for &(w, lid, r) in &part.links {
         // SAFETY: each (worker, local id) is in exactly one entry of exactly one partition.
         unsafe { cx.workers[w as usize].get().map[lid as usize] = part.reps[r as usize].id };
     }
-    if id == 0 {
-        write_header(cx, total, cut);
-    }
 }
 
-fn write_header(cx: &Ctx, total: usize, cut: u32) {
+/// Worker 0, after step 5 (the other workers may be remapping already): writes the spans of the pre-seeded symbols
+/// that occur (the first occurrence below `cut`, over all workers).
+pub fn preseeded_spans(cx: &MergeEnv, cut: u32) {
     let first = FIRST_DYNAMIC as usize;
-    let (sym_lo, sym_hi) = (cx.sym_lo_ptr(), cx.sym_hi_ptr());
+    let (sym_lo, sym_hi) = (cx.sym_lo, cx.sym_hi);
     for id in 0..first {
         let mut best = u32::MAX;
         let mut len = 0;
-        for w in &cx.workers {
+        for w in cx.workers {
             let k = &unsafe { w.get() }.tab.keys[id];
             if k.lo != NONE && k.lo < cut && k.lo < best {
                 best = k.lo;
@@ -262,7 +285,19 @@ fn write_header(cx: &Ctx, total: usize, cut: u32) {
             *sym_hi.add(id) = if best == u32::MAX { u32::MAX } else { best + len };
         }
     }
-    let distinct: usize = cx.workers.iter().map(|w| unsafe { w.get() }.part.included).sum();
+}
+
+/// Number of distinct dynamic symbols among the tokens that fit (after step 2 of every partition).
+pub fn distinct_symbols(cx: &MergeEnv) -> usize {
+    cx.workers.iter().map(|w| unsafe { w.get() }.part.included).sum()
+}
+
+/// The lexer's own tail of the merge: pre-seeded spans, the token count and the status words.
+pub(super) fn write_header(cx: &Ctx, total: usize, cut: u32) {
+    let env = cx.merge_env();
+    preseeded_spans(&env, cut);
+    let first = FIRST_DYNAMIC as usize;
+    let distinct = distinct_symbols(&env);
     let kept = distinct.min(cx.sym_cap - first) as u32;
     let mut s0 = 0;
     if distinct > (cx.sym_cap >> 2) * 3 {
@@ -281,8 +316,12 @@ fn write_header(cx: &Ctx, total: usize, cut: u32) {
     }
 }
 
-/// Step 6: rewrites the local symbol ids in the tokens this worker placed.
-pub fn remap(cx: &Ctx, id: usize) {
+/// Step 6: rewrites the local symbol ids in the tokens this worker placed (`aux` is the base of the token `aux`
+/// array, which the ranges in `Worker::placed` index).
+///
+/// # Safety
+/// `aux` is an array covering every range in the worker's `placed`, which this worker alone writes now.
+pub unsafe fn remap(cx: &MergeEnv, aux: *mut u32, id: usize) {
     let w = unsafe { cx.workers[id].get() };
     let first = FIRST_DYNAMIC;
     let map = &w.map;
@@ -290,7 +329,6 @@ pub fn remap(cx: &Ctx, id: usize) {
         return;
     }
     let n = map.len() as u32;
-    let aux = cx.aux_ptr();
     for &(excl, keep) in &w.placed {
         for i in excl as usize..(excl + keep) as usize {
             // SAFETY: this worker wrote and owns tokens `excl..excl + keep`; `k < n` bounds the map index.

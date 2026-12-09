@@ -10,9 +10,9 @@ children are the argument expressions and whose `payload` indexes `Expander::for
    (`expr`, or `name = expr`), appends the implicit captures (`{x}` adds the path expression `x`, in the context of
    the string literal), and emits the tokens `[arg0, arg1, ...]`: an array of the argument expressions in the order
    explicit positional, explicit named, implicit captures.
-2. `expand_bodies` wraps the tokens for expression position, parses them, finds the `E_ARRAY` node of the result
-   and rewrites its head to `E_FORMAT_ARGS`, payload = record index. The children are untouched, so type checking
-   sees ordinary parsed expressions.
+2. `expand_bodies` parses the tokens as an expression (`ENTRY_EXPR`), finds the `E_ARRAY` node of the result (its
+   root) and rewrites its head to `E_FORMAT_ARGS`, payload = record index. The children are untouched, so type
+   checking sees ordinary parsed expressions. The kind is reserved in `eris-syntax` (`ast::E_FORMAT_ARGS`).
 
 ## The record (`builtins::format::FormatArgs`)
 

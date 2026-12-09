@@ -3,7 +3,10 @@
 `eris-load` runs on CPU cores during the device-boot window. From a hard-coded std crate graph (and an optional
 user crate) it finds every source file rustc would read, lexes and header-parses them with the CPU lexer
 (`eris_lex::cpu`) and CPU parser (`eris_syntax::cpu`), strips what `cfg` removes, and leaves **one set of global,
-deterministic columns** that later stages (CPU or a no-copy Metal wrap) index directly.
+deterministic columns** that later stages (CPU or a no-copy Metal wrap) index directly. There are two loaders with
+the same output, byte for byte (`tests/stream.rs`): the **streaming loader** (default, one job on one pool, see
+below) and the **level-by-level loader** (`LoadOptions::stream = false`), which is the exact reference, what the
+streaming loader falls back to when its discovery on tokens is wrong, and what `Loaded::load_lazy` uses.
 
 ```rust
 let loader = Loader::new(8)?;                      // pools + grammar, once per process
@@ -13,9 +16,54 @@ let mut ld: Loaded = loader.load(opts)?;           // std graph + user crate
 ld.load_lazy(&loader, module_id)?;                 // core_arch / core_simd, on demand
 ```
 
-## Pipeline and the design decision
+## The streaming loader (`stream/`)
 
-Module discovery is level by level (`level.rs`). One level is:
+The whole load is **one `eris_cpu::Pool` job** (utility-class workers, one pool for the process; the level-by-level
+loader's two spinning pools are only started if that loader runs). A *file* is the unit of work, so there is no
+barrier between levels:
+
+1. **graph** (`graph.rs`, one lock, a few microseconds per file): a file gets its index and its place in the source
+   buffer once everything before it in load order is known. Levels are *consumed* in order (a file's `mod`
+   declarations become module rows and children), but a level is assigned as soon as the one before it is sealed, and
+   its files are queued as their parents are consumed, so levels overlap. Module ids, file order, `include!`
+   order (after the module children of a level) are exactly the level-by-level loader's.
+2. **read** (`worker.rs`): a worker reads a queued file into its place in the source buffer (at most three reads at a
+   time: `open` stops scaling beyond a few threads, 5.4 us single-threaded and 3.4 us per file at eight; a lookahead
+   of two files per worker keeps the lexers fed).
+3. **lex** (`eris_lex::cpu::stream`): per worker, into the worker's own arrays, with a symbol table that lives for the
+   whole run (local ids tagged `LOCAL_TAG`; the well-known names are reserved at fixed local ids, so no symbol scan is
+   needed).
+4. **trees and walk** (`file.rs`): classes and delimiter matches (`eris_syntax::cpu::FileParser`), then the file's
+   items are walked *on tokens* (`macro_items.rs`: attributes, `mod name;`, inline modules with their inner
+   `#![cfg]`, `cfg_if!` / `cfg_select!` branches, the libc `prelude!`) to find the files it declares. The candidates
+   are `stat`ed (and `include_str!` data read) right there, the graph gets the result, and the children start before
+   this file is parsed.
+5. **parse and analyze**: the file is header-parsed serially (`FileParser`, one unit, same arena as any cut for valid
+   input), then `dead_pass`/`strip_marks` and a **check**: the walk on the arena (`walk.rs`, the level-by-level
+   loader's) must agree with the walk on tokens (modules, flags, candidates, branches) and the live `include!` sites
+   with the candidates. If not, the run is dropped and the load redone level by level (`StreamError::Mismatch`;
+   never on the std graph). Documentation includes are not loaded unless asked for, so only their count comes from
+   the arena pass. A candidate inside an item that `cfg` removes at file or inline-module level is filtered on
+   tokens (`dead_item_ranges`: `#[cfg(test)] mod tests { include_str!(..) }`); one nested deeper (an impl member) is
+   what the check catches (`tests/stream.rs::nested_dead_include_falls_back`).
+6. **place** (`place.rs`): a file's first token and first node are sums over all earlier files, resolved by two
+   decoupled look-backs (token counts are published right after lexing, node counts after parsing). The token
+   columns (80% of the bytes) are copied to their final place as soon as the token place is known, the arena and the
+   marks when the node place is; a worker keeps a dense copy of what still waits and retries after every file.
+7. **end**: workers merge their symbol tables once (`eris_lex::cpu::stream::merge_part` ... the lexer's own merge
+   steps, on the workers' tables), rewrite the local ids in tokens and arena payloads, and worker 0 builds the
+   tables from the graph and the per-file results (`finish.rs`). Everything is numbered as one lex and parse of the
+   files in load order would number it (`tests/merge.rs`).
+
+A background thread pair faults in the columns and the source buffer ahead of the workers (`prefault.rs`; about 8000
+page faults of 1 to 2 us each otherwise), and the workers' memory is released on a detached thread after the run.
+`ERIS_LOAD_TRACE=1` reports a dropped streaming run; `ERIS_LOAD_IO`, `ERIS_LOAD_PREFAULT`, `ERIS_LOAD_SYMS` and
+`ERIS_LOAD_WINDOW` tune the read permits, the prefault threads, the symbol table size and how many queued files the
+reader looks at to take the biggest, for measuring.
+
+## Level-by-level loader (reference)
+
+Module discovery is level by level (`level.rs`) in this loader. One level is:
 
 1. **resolve**: for every pending file, probe the candidate paths (`stat`, in parallel, first existing wins) and
    give the file its place in the global source buffer;
@@ -54,28 +102,43 @@ not built: discover with a cheap scanner, then lex and parse the whole set once.
 set: one lex of everything 5.4 ms against 9.7 ms summed over the six levels (which also reads the files), one parse
 4.7 ms against 4.6 summed; so only the lex differs, by about 4 ms, and the scanner would be a second tokenizer.
 
-## Timings (M5 Pro, warm page cache, other agents running: load average 5-10, so read medians, mins are 8% lower)
+## Timings (M5 Pro, warm page cache, shared with other agents)
 
-Fresh process, `bench_load scale`, process start to output ready, std graph, 15 runs interleaved (median / min ms):
+The metric is wall time of a fresh process, process start to the loaded std graph (`bench_load`, `envab`-style runs
+interleaved so that every variant sees the same load). The machine was never quiet: load average 5-10 for the first
+set, 25-50 for the second, so read ratios, not absolute values.
 
-| threads | lazy (988 files, 17 MB) | eager (1038 files, 25 MB) |
+Load average 5-10 (median ms, lazy = 988 files / 17 MB), before this loader (levels, two spinning pools) and after:
+
+| threads | level-by-level | streaming |
 | --- | --- | --- |
-| 8 | 19.9 / 18.3 | 31.7 / 28.8 |
-| 12 | 21.4 / 18.8 | 33.7 / 26.7 |
-| 17 | 34.7 / 28.9 | 44.9 / 35.3 |
+| 8 | 21.6 | 13.8-16 |
+| 12 | 21.4 | 11.2 (min 10.4) |
 
-At 8 threads (lazy, summed over the six levels): read+lex 9.7, header parse 4.6, cfg strip and discovery 3.1,
-resolve (stat) 1.0, loader start (pools, grammar) 0.3; placement 4.6 runs in the background and is off the critical path.
-Per level (8 threads, lazy; resolve / lex / parse / analyze ms): L0 20 files 0.1/0.3/0.2/0.3, L1 189 files 6.3 MB
-0.2/2.8/1.7/0.9, L2 303 files 6.0 MB 0.3/3.1/1.8/1.0, L3 347 files 3.6 MB 0.4/2.4/1.5/0.8, L4 107 files 0.9 MB
-0.1/0.8/0.4/0.2, L5 22 files 0.1/0.2/0.2/0.1. `bench_load levels` prints it. More threads lose on a shared machine:
-the pools spin and every barrier waits for the slowest thread.
+Load average 25-50 (median / p90 ms, 25 interleaved runs per row; `v1` is the original loader, `level` the same code
+with `--level`, `stream` the default):
 
-With the Metal device created on another thread (`MTLCopyAllDevices`, `bench_load device`, 8 threads, lazy, 15 runs):
-device alone 8.2 ms (p90 10.6), device while loading 10.5 ms (+2.3), load alone 21.9, load with the device running
-22.9 (+1.0), both ready at 22.9 versus 30.3 if run one after the other: the device is fully hidden (ready 11.8 ms
-before the load ends). The lexer docs' rule holds: the pool threads run at utility QoS, which keeps the device's own
-threads from waiting for cores.
+| threads | lazy v1 | lazy level | lazy stream | eager v1 | eager level | eager stream |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8 | 45.5 / 54.4 | 37.8 / 41.2 | 29.1 / 34.4 | 59.0 / 66.1 | 55.8 / 59.4 | 51.1 / 58.7 |
+| 12 | 45.7 / 62.9 | 40.7 / 46.8 | 32.8 / 36.6 | 59.4 / 68.6 | | 55.1 / 66.3 |
+| 17 | 65.8 / 76.7 | | 30.4 / 38.7 | | | 56.0 / 67.0 |
+
+Streaming does not degrade with more threads (v1 did: its pools spin and every barrier waits for the slowest
+thread). Eager mode is limited by the seven stdarch files of 1-3 MB, each parsed serially by one worker.
+
+What is left (lazy, 12 threads, one 13.2 ms run at load average 22; `bench_load run` prints it): process setup
+0.2 ms, all 988 files done at 11.7 ms, symbol merge and tables 1.2 ms. The CPU time summed over the workers is
+about 100 ms user and 60 ms system (11,400 page faults and the file reads): read 23, lex 33, trees and walk 18,
+parse 24, analyze 7, place 16, graph lock 5, idle 12. Two floors: the work itself, about 160 ms over 12 cores, and
+the dependency chain of six levels (a child cannot start before its parent is read, lexed and walked; each level
+starts 2 to 3 ms after the one before it, `span0` to `span5`), of which the last two levels are small and only add
+their latency. Neither shrinks with more threads, which is why 12 and 17 threads are not faster than 12.
+
+With the Metal device created on another thread (`MTLCopyAllDevices`, `bench_load device`): the device is ready at
+about 8.5 ms with the load running against 7.6 ms alone, and the load finishes after it, so the device boot is hidden
+behind the load rather than added to it. The pool threads run at utility QoS, which keeps the device's own threads
+from waiting for cores.
 
 ## The source buffer and file table
 
@@ -142,13 +205,13 @@ build-script cfgs; user crate: plus `debug_assertions`, `overflow_checks`, `ub_c
 | --- | --- |
 | `crate_id`, `parent` | `parent` is a module id, `NONE` for a crate root |
 | `name` | global symbol id, `NONE` for a root |
-| `decl_file`, `decl_node`, `decl_tok` | declaring file, global arena index of the `MOD` node (`NONE` for roots and declarations inside macro branches), global index of the `mod` keyword token |
+| `decl_file`, `decl_node`, `decl_tok` | declaring file, global arena index of the `MOD` node (`NONE` for roots and declarations inside macro branches), global index of the declaration's first token: the `MOD` node's `tok_lo` (its first doc comment, attribute or visibility token) in an item list, the `mod` keyword inside a macro branch |
 | `body_file` | the file holding the items: own file for file modules, the declaring file for inline ones, `NONE` for cfg-false and unread lazy modules |
 | `flags` | `INLINE` (1), `LAZY` (2), `CFG_FALSE` (4: also for a file with a false inner `#![cfg]`), `IN_MACRO` (8), `LOADED` (16) |
 
 `mod name;` items, in the arena or produced by expansion, resolve to files through `(parent, name)` in this table.
 Descendants of cfg-false modules are not recorded. `branches: Vec<BranchRow>`: every `cfg_if!`/`cfg_select!` call
-`(call_node, tok_lo, tok_hi)` with the selected branch's contents (empty if no branch holds; `call_node == NONE` for a call
+`(call_node, tok_lo, tok_hi)` with the selected branch's contents (`tok_lo = tok_hi = 0` if no branch holds; `call_node == NONE` for a call
 inside another's branch). `diags`: parse errors with file and token (none on std). `stats`: per-level timings.
 
 ## What the loader decides, exactly as rustc does
@@ -183,3 +246,6 @@ equals the `.rs` files in rustc's `--emit=dep-info` files, per crate: **1038 fil
 nodes** eager (the numbers of `docs/CENSUS.md`), minus stdarch and portable-simd's `core_simd` in lazy mode (988 files,
 17.0 MB, 2.22M tokens, 0.47M nodes), plus `proc_macro` and `rustc_literal_escaper` on request (1056).
 `tests/determinism.rs` loads with 1, 2, 4, 8, 12, 17 threads (twice for 8) and compares a digest of every column and table.
+`tests/stream.rs` loads the std graph (lazy and eager) and trees that stress discovery on tokens (inner `#![cfg]` of
+inline modules, doc comments before `mod`, `cfg_select!` with nested `cfg_if!`, includes inside `#[cfg(test)]`) both
+ways and compares every column and table; one tree whose dead `include!` sits in an impl member checks the fallback.

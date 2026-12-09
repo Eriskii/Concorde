@@ -1,7 +1,8 @@
 //! The kind numbers eris-expand reads are the ones eris-syntax produces.
 #![cfg(feature = "syntax")]
 use eris_expand::arena::k;
-use eris_syntax::ast;
+use eris_expand::parse as p;
+use eris_syntax::{ast, isa};
 
 #[test]
 fn kinds_match_eris_syntax() {
@@ -32,6 +33,9 @@ fn kinds_match_eris_syntax() {
         (k::FN_BODY, ast::FN_BODY),
         (k::DELIM, ast::DELIM),
         (k::STMT_MACRO, ast::STMT_MACRO),
+        (k::PAT_TUPLE, ast::PAT_TUPLE),
+        (k::STMT_LET, ast::STMT_LET),
+        (k::E_BINARY, ast::E_BINARY),
         (k::E_LIT, ast::E_LIT),
         (k::E_ARRAY, ast::E_ARRAY),
         (k::E_BLOCK, ast::E_BLOCK),
@@ -42,6 +46,14 @@ fn kinds_match_eris_syntax() {
     for (mine, theirs) in pairs {
         assert_eq!(mine, theirs);
     }
-    // The kind reserved for `format_args` must stay free.
-    assert!(ast::ALL.iter().all(|(_, v)| *v != k::E_FORMAT_ARGS));
+    // `format_args` has its kind reserved in eris-syntax; the parser never makes it.
+    assert_eq!(k::E_FORMAT_ARGS, ast::E_FORMAT_ARGS);
+    assert!(ast::ALL.iter().any(|(_, v)| *v == k::E_FORMAT_ARGS));
+    // Fragment entry points.
+    assert_eq!(p::ENTRY_FILE, isa::ENTRY_FILE);
+    assert_eq!(p::ENTRY_BLOCK, isa::ENTRY_BODY_BASE);
+    assert_eq!(p::ENTRY_EXPR, isa::ENTRY_EXPR);
+    assert_eq!(p::ENTRY_STMTS, isa::ENTRY_STMTS);
+    assert_eq!(p::ENTRY_PAT, isa::ENTRY_PAT);
+    assert_eq!(p::ENTRY_TYPE, isa::ENTRY_TYPE);
 }

@@ -74,6 +74,11 @@ impl<'p> CpuParser<'p> {
         &self.prog
     }
 
+    /// The grammar this parser decoded.
+    pub fn grammar(&self) -> &Program {
+        self.program
+    }
+
     /// Maps and touches the memory a parse of about `est_tokens` tokens in `est_files` files will need, spread over
     /// `pool`, so the parse itself does not pay the page faults. Call it as soon as the source size is known (in the
     /// device-boot window, say) and parse afterwards; see [`prefault`](super::prefault).

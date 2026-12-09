@@ -12,6 +12,10 @@ pub enum Parent {
     Local(u32),
 }
 
+/// `RawMod::decl_node` / `Branch::call_node` of a declaration found on tokens in the item list of a file (not inside a
+/// macro branch): it has an arena node, which is filled in once the file is parsed.
+pub const PENDING_NODE: u32 = u32::MAX - 1;
+
 /// Module flags (`ModuleRow::flags`).
 pub mod mflag {
     /// `mod x { .. }`: its items are in the declaring file.

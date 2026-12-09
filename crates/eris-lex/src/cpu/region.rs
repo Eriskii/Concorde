@@ -2,67 +2,35 @@
 //! can later wrap it with `newBufferWithBytesNoCopy`, which needs a page-aligned address and a whole number of
 //! pages (16 KiB on Apple Silicon).
 
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use eris_cpu::PageBuf;
 
-/// The VM page size (16 KiB on Apple Silicon).
-pub fn page_size() -> usize {
-    static CACHED: AtomicUsize = AtomicUsize::new(0);
-    let mut v = CACHED.load(Ordering::Relaxed);
-    if v == 0 {
-        v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        CACHED.store(v, Ordering::Relaxed);
-    }
-    v
-}
+pub use eris_cpu::{page_size, round_up_page};
 
-/// Rounds `n` up to a multiple of the page size.
-pub fn round_up_page(n: usize) -> usize {
-    n.div_ceil(page_size()) * page_size()
-}
-
-/// An anonymous private read-write mapping, zero-filled by the kernel (pages are faulted in on first touch, so a
-/// large reservation costs nothing until used). Unmapped on drop.
+/// An anonymous private mapping, zero-filled by the kernel (pages are faulted in on first touch, so a large
+/// reservation costs nothing until used): an `eris_cpu::PageBuf<u8>` in one piece (splitting a mapping costs a
+/// syscall per MiB, and that takes the map lock while other threads fault), which also takes regions made by
+/// `eris_cpu::prefault`. Unmapped on drop.
 pub struct PageRegion {
-    ptr: NonNull<u8>,
-    len: usize,
+    buf: PageBuf<u8>,
 }
-
-// SAFETY: the region is plain memory; users coordinate access (the lexer writes disjoint ranges from its threads).
-unsafe impl Send for PageRegion {}
-unsafe impl Sync for PageRegion {}
 
 impl PageRegion {
     /// Maps at least `bytes` bytes (rounded up to whole pages, and at least one page).
     pub fn new(bytes: usize) -> Result<Self, String> {
-        let len = round_up_page(bytes.max(1));
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(format!("mmap of {len} bytes failed: {}", std::io::Error::last_os_error()));
-        }
-        Ok(Self { ptr: NonNull::new(p.cast()).ok_or("mmap returned null")?, len })
+        Ok(Self { buf: PageBuf::zeroed_with_headroom(0, bytes.max(1))? })
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
+        self.buf.as_ptr()
     }
 
     /// Length in bytes, a multiple of the page size.
     pub fn len(&self) -> usize {
-        self.len
+        self.buf.map_len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// The whole region as bytes. The caller must not hold it while another thread writes.
@@ -70,23 +38,12 @@ impl PageRegion {
     /// # Safety
     /// No concurrent writes to the region while the slice is alive.
     pub unsafe fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr(), self.len()) }
     }
 
     /// Hints that the pages are not needed any more (the kernel may reclaim them; they read as zero afterwards).
     pub fn discard(&self, offset: usize, bytes: usize) {
-        let page = page_size();
-        let lo = offset.div_ceil(page) * page;
-        let hi = ((offset + bytes) / page * page).min(self.len);
-        if hi > lo {
-            unsafe { libc::madvise(self.ptr.as_ptr().add(lo).cast(), hi - lo, libc::MADV_FREE) };
-        }
-    }
-}
-
-impl Drop for PageRegion {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+        self.buf.discard(offset, bytes);
     }
 }
 

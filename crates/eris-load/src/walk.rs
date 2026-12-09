@@ -13,14 +13,43 @@ use crate::toks::{NONE, Toks};
 use eris_syntax::ast;
 use std::sync::atomic::AtomicU8;
 
-/// Level-wide, read-only inputs of a walk.
+/// Where the text of a symbol id found in the tokens or the arena comes from.
+#[derive(Clone, Copy)]
+pub enum SymSpans<'a> {
+    /// A batch's symbol arrays: id -> its span in `t.src`.
+    Arrays { lo: &'a [u32], hi: &'a [u32] },
+    /// A worker's symbol table (the streaming loader): dynamic ids carry `LOCAL_TAG`, the text is at the first
+    /// occurrence the table recorded; the pre-seeded ids are the lexer's.
+    Table(&'a [eris_lex::cpu::stream::Key]),
+}
+
+impl SymSpans<'_> {
+    /// The text of symbol `s` in `src`.
+    pub fn text<'b>(&self, src: &'b [u8], s: u32) -> std::borrow::Cow<'b, [u8]>
+    where
+        Self: 'b,
+    {
+        use eris_lex::cpu::stream::LOCAL_TAG;
+        match *self {
+            SymSpans::Arrays { lo, hi } => {
+                std::borrow::Cow::Borrowed(&src[lo[s as usize] as usize..hi[s as usize] as usize])
+            }
+            SymSpans::Table(keys) if s & LOCAL_TAG != 0 => {
+                let k = &keys[(s - LOCAL_TAG) as usize];
+                std::borrow::Cow::Borrowed(&src[k.lo as usize..(k.lo + k.len) as usize])
+            }
+            SymSpans::Table(_) => std::borrow::Cow::Owned(eris_lex::sym::PRESEEDED[s as usize].as_bytes().to_vec()),
+        }
+    }
+}
+
+/// Level-wide (or, for the streaming loader, file-wide), read-only inputs of a walk.
 pub struct Level<'a> {
     pub t: Toks<'a>,
     pub a: ArenaView<'a>,
     pub known: &'a Known,
-    /// Batch-local symbol id -> its text in `t.src`.
-    pub sym_lo: &'a [u32],
-    pub sym_hi: &'a [u32],
+    /// Symbol id (of the tokens and the arena) -> its text in `t.src`.
+    pub syms: SymSpans<'a>,
     /// This batch's slice of the global token `strip` column.
     pub strip: &'a [AtomicU8],
     pub lazy: bool,
@@ -45,7 +74,8 @@ pub struct FileCx<'a> {
 impl FileCx<'_> {
     /// Text of a batch-local symbol, without a raw-identifier prefix.
     pub fn sym_text(&self, s: u32) -> String {
-        let b = &self.lv.t.src[self.lv.sym_lo[s as usize] as usize..self.lv.sym_hi[s as usize] as usize];
+        let text = self.lv.syms.text(self.lv.t.src, s);
+        let b: &[u8] = &text;
         String::from_utf8_lossy(b.strip_prefix(b"r#").unwrap_or(b)).into_owned()
     }
 

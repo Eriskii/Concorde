@@ -134,7 +134,7 @@ fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32
 }
 
 /// Identity arguments of the fn `d` (its parents' parameters first); synthetic ones are `PARAM(idx, impl_sym)`.
-fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> Vec<u32> {
+pub fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> Vec<u32> {
     let n = w.gen_total[d as usize] as usize;
     let mut v: Vec<u32> = (0..n as u32).map(|i| tcx.mk(tk::PARAM, i, impl_sym)).collect();
     let mut o = d;
@@ -155,7 +155,7 @@ fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> Vec<u
                 };
             }
         }
-        o = w.parent(o);
+        o = w.generics_parent(o);
     }
     v
 }
@@ -165,6 +165,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     let leaf = ty::ERR0 + err::IMPL_TRAIT;
     let impl_sym = f.syms.len() as u32;
     f.syms.push("impl Trait".to_string());
+    f.impl_sym = impl_sym;
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     for def in &dump.defs {
         if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {

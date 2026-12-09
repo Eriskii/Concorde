@@ -109,6 +109,9 @@ impl<'a> Dump<'a> {
         let def = self.defs[d as usize];
         let p = if let Some(o) = self.path_override.get(&d) {
             o.clone()
+        } else if def.kind == dk::MOD && def.parent != NONE && self.sym(def.name) == "{block}" {
+            // The anonymous module that holds the items of a fn body (concorde-expand `block_items`): not in rustc's paths.
+            self.path(def.parent)
         } else {
             let label = match def.kind {
                 dk::IMPL | dk::FOREIGN_MOD if self.strict_join => format!("{{unjoined#{d}}}"),

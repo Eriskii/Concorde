@@ -76,7 +76,9 @@ impl Chk<'_> {
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
         let sol = if self.use_eval { self.s.eval(trait_def, &r, env) } else { self.s.select(trait_def, &r, env) };
-        if sol.ans.status == Status::Ok && apply {
+        // An ambiguous evaluation still reports what its one selected candidate determined (the header, and nested
+        // obligations that held): rustc's fulfillment makes that progress too.
+        if matches!(sol.ans.status, Status::Ok | Status::Ambig) && apply {
             for (v, t) in self.s.bindings(&sol) {
                 let vt = self.inf.vty(&mut self.s.tcx, v);
                 self.unify(vt, t);

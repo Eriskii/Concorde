@@ -37,7 +37,7 @@ impl Chk<'_> {
             if self.f.const_params.get(&d).is_some_and(|v| v.contains(&(i as u32))) {
                 return true;
             }
-            d = self.w.parent(d);
+            d = self.w.generics_parent(d);
         }
         false
     }
@@ -171,7 +171,7 @@ impl Chk<'_> {
                     _ => {}
                 }
             }
-            d = self.w.parent(d);
+            d = self.w.generics_parent(d);
             hops += 1;
         }
     }

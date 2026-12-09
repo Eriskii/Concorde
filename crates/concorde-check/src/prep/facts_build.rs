@@ -18,6 +18,12 @@ pub fn facts(d: &Dump<'_>, w: &SWorld, _r: &Resolved, c: &Corpus) -> Facts {
     f.names = w.defs.iter().map(|x| x.name).collect();
     f.module_of = d.defs.iter().map(|x| x.module).collect();
     f.krate = d.defs.iter().map(|x| x.krate).collect();
+    // Bodies with items: the container of the fn's `{block}` module (concorde-expand `block_items`).
+    for x in d.defs.iter().filter(|x| x.kind == dk::MOD && x.cidx != NONE && x.parent != NONE) {
+        if matches!(w.kind(x.parent), dk::FN | dk::ASSOC_FN) && d.sym(x.name) == "{block}" {
+            f.body_scope.insert(x.parent, x.cidx);
+        }
+    }
     f.ctor = vec![0; n];
     f.has_self = vec![false; n];
     let (head, size) = (c.parsed.ast.head.as_slice(), c.parsed.ast.size.as_slice());
@@ -154,6 +160,7 @@ pub fn scope_traits_all(f: &mut Facts, r: &Resolved, w: &SWorld, d: &Dump<'_>) {
         .iter()
         .filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE)
         .map(|x| x.module)
+        .chain(f.body_scope.values().copied())
         .collect();
     scope_traits_of(f, r, w, want, d)
 }

@@ -275,7 +275,10 @@ impl Fx<'_, '_, '_> {
                 self.emit_call(Target::Indirect(fp), &v2, ret)
             }
             Instance::Shim { args: a, builtin, method } => self.shim_call(method, &a, builtin, vals, ret),
-            Instance::Unresolved(st, why) => Err(format!("cannot resolve {} ({st:?}, {why:?})", self.cx.path(def))),
+            Instance::Unresolved(st, why) => {
+                let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
+                Err(format!("cannot resolve {} <{}> ({st:?}, {why:?})", self.cx.path(def), a.join(", ")))
+            }
         }
     }
 

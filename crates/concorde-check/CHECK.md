@@ -58,6 +58,18 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   records what the visitor needs: reborrows (`deref; borrow`) at reference coercion sites and on by-value reference
   receivers, autoderef steps on the base expression of fields / indexing, never-to-any. Overloaded `Deref` / `Index`
   borrows are decided by the visitor from types and the mutability context.
+* Block-level items: the front hoists the items of fn bodies into an anonymous `{block}` module under the fn
+  (concorde-expand `block_items.rs`); `Facts::body_scope` maps the fn to that module's container, and the body's paths
+  (except `self::`/`super::` ones) and traits in scope are looked up there. Items in nested blocks share one scope.
+  Generics and where-clauses are inherited only up to a module (`World::generics_parent`), so a nested fn sees nothing
+  of the enclosing fn.
+* Ambiguous evaluations still bind: an `EVAL` answer that is `Ambig` (one candidate selected, a nested obligation
+  undecided) carries the bindings of its header and of the nested obligations that held; the checker applies them
+  (`solve_trait`), and so does a candidate's nested obligation (`step_cand`). This is rustc's fulfillment making
+  progress, e.g. `[_; 6]: Index<Range<{integer}>>` binds the integer to `usize` through `Range<usize>: SliceIndex`.
+* Method calls and indexing wait (phase 0) while the receiver's autoderef chain ends in an unknown type, as rustc's
+  `structurally_resolve_type` would have resolved it first; an operator whose trait has several impls keeps its
+  obligation registered with the right operand's type (`&u32 * {integer}` selects `Mul<u32>`).
 * Item bounds: the solver's environment is elaborated with the item bounds of the associated types of every trait clause
   (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their bounds.
 
@@ -67,7 +79,7 @@ const generics (const parameters of callees are instantiated with the error cons
 lengths are literals, const parameters or the error const; no const evaluation, no const inference variables), the
 `{unsupported:default-params}` supertrait arguments of T1 (`Try: FromResidual<Self::Residual>`), `T: Trait<Assoc: Bound>`
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
-`async`/`try`/`gen` blocks, `builtin #`, block-level items in bodies (no DefIds: unresolved paths), hygiene of locals,
+`async`/`try`/`gen` blocks, `builtin #`, block-level items of `const`/`static` initializers (fn bodies are covered, below), hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
 `impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
 adjustments, dyn upcasting. Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the

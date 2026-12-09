@@ -79,6 +79,13 @@ impl World {
         self.defs.get(d as usize).map_or(NONE, |x| x.parent)
     }
 
+    /// The parent whose generics and where-clauses `d` inherits: `NONE` at a module. An item declared in a fn body
+    /// sits in the body's anonymous `{block}` module, so it sees nothing of the enclosing fn (as in rustc).
+    pub fn generics_parent(&self, d: u32) -> u32 {
+        let p = self.parent(d);
+        if p == NONE || self.kind(p) == concorde_resolve::consts::dk::MOD { NONE } else { p }
+    }
+
     /// Lang item index + 1 of `d` (`consts::lk`), 0 if none.
     pub fn lk(&self, d: u32) -> u32 {
         self.lang.get(d as usize).copied().unwrap_or(0) as u32

@@ -139,6 +139,12 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
     let rounds = ex.run(&mut syn, opts.max_rounds)?;
+    // Bodies with block-level items: parsed now, so their items are in the tree the header stages see.
+    let tb = Instant::now();
+    let block_bodies = ex.expand_block_item_bodies(&mut syn)?;
+    if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
+        eprintln!("[front] bodies with block-level items: {block_bodies} ({:.1} ms)", ms(tb));
+    }
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
 

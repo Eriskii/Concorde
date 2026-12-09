@@ -91,6 +91,14 @@ in them in rounds, parsing each output with the entry point of its position (`dr
 list, pattern, type; see `concorde-syntax/AST.md`, "Fragment units"); `format_args` becomes `E_FORMAT_ARGS`. An
 interpolated `expr` is wrapped in invisible parentheses; the nodes they make carry `F_PAREN_INVISIBLE`.
 
+**Block-level items** (`driver/block_items.rs`). Items written inside fn bodies have no `DefId` unless their body is
+parsed before the headers are resolved. `expand_block_item_bodies` (called by the front after the item rounds) finds the
+bodies that may hold one (a parallel token scan: an item keyword at statement start, a brace statement macro, or a call
+of a macro whose definition has an item keyword), parses and expands them, and hoists their items into
+`mod {block} { use super::*; <copies> }`, registered as a macro-less expansion of the `FN_BODY` leaf (the splice emits it
+as a child of the fn). Copies keep their tokens, `dead` bits and expansions (derives). Bodies of hoisted fns are searched
+next, up to 8 levels. Parsing a body here does not decide whether it is compiled; it is simply found parsed later.
+
 ## Tests and numbers
 
 `cargo test --release -p concorde-expand` (needs `target/release/concorde-oracle` for the oracle tests, created on first run

@@ -6,7 +6,6 @@
 
 use crate::ast::{NONE, k};
 use crate::cx::Chk;
-use concorde_resolve::consts::dk;
 use concorde_ty::consts::{tk, ty};
 
 /// Stand-in defs of closures are unique over the process (solver caches are keyed by them).
@@ -15,26 +14,8 @@ static NEXT_CLOSURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 impl Chk<'_> {
     /// `PARAM` types for all generics of `def` (parents first), the arguments a closure inherits.
     pub fn identity_args(&mut self, def: u32) -> Vec<u32> {
-        let mut chain = vec![];
-        let mut d = def;
-        while d != NONE && chain.len() < 4 {
-            chain.push(d);
-            d = self.w.parent(d);
-        }
-        let mut out = vec![];
-        for &d in chain.iter().rev() {
-            if self.w.kind(d) == dk::TRAIT {
-                out.push(ty::SELF_PARAM);
-            }
-            for &p in self.f.param_defs.get(&d).cloned().unwrap_or_default().iter() {
-                if self.f.const_params.get(&d).is_some_and(|v| v.contains(&self.f.param_index[&p])) {
-                    out.push(self.error_const());
-                } else {
-                    out.push(self.mk(tk::PARAM, self.f.param_index[&p], self.w.defs[p as usize].name));
-                }
-            }
-        }
-        out
+        let sym = self.f.impl_sym;
+        crate::prep::synth::identity(self.f, self.w, &mut self.s.tcx, def, sym)
     }
 
     pub fn gen_closure(&mut self, bi: usize, n: u32) {

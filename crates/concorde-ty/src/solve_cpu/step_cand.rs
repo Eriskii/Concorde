@@ -33,6 +33,8 @@ pub(crate) struct CandWork {
 enum OblRes {
     Done,
     Stuck,
+    /// Still ambiguous, but its answer bound variables (other stuck obligations may move now).
+    StuckBound,
     Wait,
     Fail(Answer),
 }
@@ -165,6 +167,7 @@ impl Solver<'_> {
                         progress = true;
                     }
                     OblRes::Stuck => {}
+                    OblRes::StuckBound => progress = true,
                     OblRes::Wait => waiting = true,
                     OblRes::Fail(a) => return Some(a),
                 }
@@ -255,6 +258,15 @@ impl Solver<'_> {
                             } else {
                                 OblRes::Fail(Answer::of(Status::No))
                             }
+                        }
+                        // An ambiguous evaluation of one selected candidate still binds what it determined.
+                        Status::Ambig if a.binds != 0 => {
+                            let before = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
+                            if !self.apply_binds(w, &a, &vars) {
+                                return OblRes::Fail(Answer::of(Status::No));
+                            }
+                            let after = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
+                            if after > before { OblRes::StuckBound } else { OblRes::Stuck }
                         }
                         Status::Ambig | Status::None => OblRes::Stuck,
                         Status::No => OblRes::Fail(Answer::of(Status::No)),

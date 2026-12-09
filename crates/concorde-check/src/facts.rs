@@ -38,6 +38,8 @@ pub struct Facts {
     pub scope_traits: FxMap<u32, Vec<u32>>,
     /// Per def: the module container it lives in.
     pub module_of: Vec<u32>,
+    /// Fns whose body declares items: the container of their anonymous `{block}` module (the scope of the body's paths).
+    pub body_scope: FxMap<u32, u32>,
     /// Per def: crate index.
     pub krate: Vec<u32>,
     /// Symbol texts that are printed (type parameter names).
@@ -45,9 +47,16 @@ pub struct Facts {
     pub gen_total: Vec<u32>,
     pub parents: Vec<u32>,
     pub names: Vec<u32>,
+    /// Symbol of the name given to synthetic `impl Trait` parameters.
+    pub impl_sym: u32,
 }
 
 impl Facts {
+    /// The container in which the paths of `def`'s body are resolved.
+    pub fn scope_of(&self, def: u32) -> u32 {
+        self.body_scope.get(&def).copied().unwrap_or(self.module_of[def as usize])
+    }
+
     pub fn def(&self, path: &str) -> Option<u32> {
         self.by_path.get(path).and_then(|v| v.first().copied())
     }

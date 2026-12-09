@@ -4,12 +4,13 @@
 mod facts_build;
 pub mod flatten;
 pub mod locals;
-mod synth;
+pub mod synth;
 
 use crate::ast::{Body, NONE, k};
 use crate::facts::Facts;
 use concorde_expand::syntax_glue::Syn;
 use concorde_front::World;
+use concorde_lex::sym::{KW_SELF_LOWER, KW_SUPER};
 use concorde_resolve::consts::{NS_VALUE, dk, res};
 use concorde_resolve::query::Query;
 use concorde_ty::dump::{Dump, OracleItems};
@@ -195,7 +196,11 @@ fn resolve_bodies(
     bodies: &mut [Body],
 ) -> Result<(), String> {
     let arena = w.corpus.input().arena;
-    let scope_of = |d: u32| dump.defs[d as usize].module;
+    // A body with items resolves in its `{block}` module; `self::` and `super::` still start at the enclosing module.
+    let scope_of = |d: u32| facts.scope_of(d);
+    let scope_for = |d: u32, first: u32| {
+        if first == KW_SELF_LOWER || first == KW_SUPER { dump.defs[d as usize].module } else { facts.scope_of(d) }
+    };
     let mut q1: Vec<Query> = vec![];
     let mut q1_at: Vec<(usize, u32)> = vec![];
     for (bi, b) in bodies.iter().enumerate() {
@@ -229,7 +234,8 @@ fn resolve_bodies(
         wk.run();
         let qs = std::mem::take(&mut wk.queries);
         for q in qs {
-            q2.push(Query { segs: q.segs, scope: scope_of(def), def, ns: q.ns });
+            let scope = scope_for(def, q.segs.first().copied().unwrap_or(NONE));
+            q2.push(Query { segs: q.segs, scope, def, ns: q.ns });
             q2_at.push((bi, q.node));
         }
         for (&n, &(r, _)) in ip {

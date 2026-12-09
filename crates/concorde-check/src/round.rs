@@ -50,7 +50,7 @@ impl<'w> Chk<'w> {
                 params = l[1..l.len() - 1].iter().map(|&t| norm(&mut s, t)).collect();
                 ret = norm(&mut s, l[l.len() - 1]);
             }
-            let scope_traits = f.scope_traits.get(&f.module_of[def as usize]).cloned().unwrap_or_default();
+            let scope_traits = f.scope_traits.get(&f.scope_of(def)).cloned().unwrap_or_default();
             let mut bound_traits = vec![];
             let mut d = def;
             for _ in 0..4 {
@@ -65,7 +65,7 @@ impl<'w> Chk<'w> {
                         bound_traits.push(pr.b);
                     }
                 }
-                d = w.parent(d);
+                d = w.generics_parent(d);
             }
             // Supertraits.
             let mut i = 0;

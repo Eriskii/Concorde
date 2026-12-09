@@ -67,8 +67,7 @@ fn check_file(label: &str, src: &str, mine: &[CTok]) -> FileResult {
     res
 }
 
-#[test]
-fn rust_src_oracle() {
+fn load_sources() -> Vec<(String, String)> {
     let root = library_dir();
     let mut paths = Vec::new();
     collect(&root, &mut paths);
@@ -90,11 +89,12 @@ fn rust_src_oracle() {
         total_lines,
         root.display()
     );
-    let files: Vec<&[u8]> = sources.iter().map(|s| s.1.as_bytes()).collect();
-    let l = lex_files(&files);
-    println!("GPU tokens: {}, symbols: {}", l.toks.len(), l.sym_text.len());
-    let (toks, sym_text, file_start) = (&l.toks, &l.sym_text, &l.file_start);
+    sources
+}
 
+/// Checks the tokens of one lexer (given as flat arrays over all files) against both oracles, file by file.
+fn run_oracle(who: &str, sources: &[(String, String)], toks: &[common::Tok], sym_text: &[Vec<u8>], file_start: &[u32]) {
+    println!("{who} tokens: {}, symbols: {}", toks.len(), sym_text.len());
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let per = sources.len().div_ceil(threads);
     let results: Vec<FileResult> = std::thread::scope(|s| {
@@ -121,7 +121,7 @@ fn rust_src_oracle() {
     let (mut pm2, mut refl_rep) = (Report::default(), Report::default());
     let mut rejected = Vec::new();
     let mut joint: std::collections::BTreeMap<String, u64> = Default::default();
-    for (r, (label, _)) in results.into_iter().zip(&sources) {
+    for (r, (label, _)) in results.into_iter().zip(sources) {
         pm2.merge(r.pm2);
         refl_rep.merge(r.refl);
         if let Some(e) = r.pm2_rejected {
@@ -131,8 +131,8 @@ fn rust_src_oracle() {
             *joint.entry(k).or_default() += n;
         }
     }
-    refl_rep.print("GPU lexer vs rustc_lexer (ra-ap-rustc_lexer 0.174.0)");
-    pm2.print("GPU lexer vs proc-macro2 (fallback lexer)");
+    refl_rep.print(&format!("{who} vs rustc_lexer (ra-ap-rustc_lexer 0.174.0)"));
+    pm2.print(&format!("{who} vs proc-macro2 (fallback lexer)"));
     println!("files rejected by proc-macro2: {}", rejected.len());
     for r in rejected.iter().take(10) {
         println!("    {r}");
@@ -140,6 +140,22 @@ fn rust_src_oracle() {
     for (k, n) in &joint {
         println!("informational: {n} puncts: {k}");
     }
-    assert_eq!(refl_rep.disagreements(), 0, "GPU lexer disagrees with rustc_lexer");
-    assert_eq!(pm2.disagreements(), 0, "GPU lexer disagrees with proc-macro2");
+    assert_eq!(refl_rep.disagreements(), 0, "{who} disagrees with rustc_lexer");
+    assert_eq!(pm2.disagreements(), 0, "{who} disagrees with proc-macro2");
+}
+
+#[test]
+fn rust_src_oracle() {
+    let sources = load_sources();
+    let files: Vec<&[u8]> = sources.iter().map(|s| s.1.as_bytes()).collect();
+    let l = lex_files(&files);
+    run_oracle("GPU lexer", &sources, &l.toks, &l.sym_text, &l.file_start);
+}
+
+#[test]
+fn rust_src_oracle_cpu() {
+    let sources = load_sources();
+    let files: Vec<&[u8]> = sources.iter().map(|s| s.1.as_bytes()).collect();
+    let l = common::cpu::lex_files_cpu(&files);
+    run_oracle("CPU lexer", &sources, &l.toks, &l.sym_text, &l.file_start);
 }

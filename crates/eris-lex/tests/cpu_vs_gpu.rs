@@ -1,0 +1,274 @@
+//! The CPU lexer against the GPU lexer: the buffers must be byte-identical (token arrays, symbol ids and table,
+//! counts, status words), on all of rust-src, on the fuzz corpus, on degenerate inputs and on the overflow paths.
+//! Run with `cargo test --release -p eris-lex --test cpu_vs_gpu -- --nocapture`.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::cpu::{assert_same, concat, gpu_lex, lexer};
+use common::fuzzgen::{Rng, random_file};
+use eris_lex::LexLimits;
+use eris_lex::cpu::CpuLexer;
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        let md = std::fs::symlink_metadata(&p).unwrap();
+        if md.is_dir() {
+            collect(&p, out);
+        } else if md.is_file() && p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+fn library_dir() -> PathBuf {
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")
+}
+
+/// Lexes with both lexers under the same limits and asserts identical output.
+fn same(label: &str, files: &[&[u8]], limits: Option<LexLimits>) {
+    let (src, file_start) = concat(files);
+    let limits = limits.unwrap_or_else(|| LexLimits::for_source(src.len()));
+    let cpu = lexer().lex_with(&src, &file_start, limits).unwrap();
+    let gpu = gpu_lex(&src, &file_start, limits, 256);
+    assert_same(label, &cpu, &gpu);
+}
+
+#[test]
+fn rust_src_every_file_identical() {
+    let root = library_dir();
+    let mut paths = Vec::new();
+    collect(&root, &mut paths);
+    let contents: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let files: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
+    let (src, file_start) = concat(&files);
+    let limits = LexLimits::for_source(src.len());
+    let gpu = gpu_lex(&src, &file_start, limits, 256);
+    gpu.check().unwrap();
+    println!(
+        "{} files, {} bytes, {} tokens, {} symbols",
+        paths.len(),
+        src.len(),
+        gpu.token_count(),
+        gpu.symbol_count()
+    );
+    // Several thread counts: the output must not depend on scheduling.
+    for threads in [1, 2, 7, 18] {
+        let cpu = CpuLexer::new(threads).lex_with(&src, &file_start, limits).unwrap();
+        assert_same(&format!("rust-src, {threads} threads"), &cpu, &gpu);
+        let want: Vec<u32> = (0..=paths.len()).map(|f| file_start[f]).collect();
+        assert_eq!(want, file_start);
+        // File boundaries in token indices: every token of file f starts inside file f.
+        let (lo, fts) = (cpu.lo(), &cpu.file_token_start);
+        for f in 0..paths.len() {
+            for &t in &lo[fts[f] as usize..fts[f + 1] as usize] {
+                assert!(t >= file_start[f] && t < file_start[f + 1].max(file_start[f] + 1));
+            }
+        }
+    }
+    // Also every file on its own (different symbol ids, different token positions).
+    for (i, p) in paths.iter().enumerate().step_by(7) {
+        same(&p.display().to_string(), &[files[i]], None);
+    }
+}
+
+#[test]
+fn fuzz_corpus_identical() {
+    let batches: u64 = std::env::var("FUZZ_BATCHES").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let mut rng = Rng(0x9E3779B97F4A7C15);
+    let chunk_sizes = [1u32, 2, 3, 5, 13, 100, 256];
+    let mut total_tokens = 0usize;
+    for batch in 0..batches {
+        let files: Vec<String> = (0..48).map(|_| random_file(&mut rng)).collect();
+        let bytes: Vec<&[u8]> = files.iter().map(|f| f.as_bytes()).collect();
+        let (src, file_start) = concat(&bytes);
+        let limits = LexLimits::for_source(src.len());
+        let chunk = chunk_sizes[batch as usize % chunk_sizes.len()];
+        let gpu = gpu_lex(&src, &file_start, limits, chunk);
+        let cpu = lexer().lex_with(&src, &file_start, limits).unwrap();
+        assert_same(&format!("fuzz batch {batch} (gpu chunk {chunk})"), &cpu, &gpu);
+        total_tokens += cpu.token_count();
+    }
+    println!("fuzz: {batches} batches, {total_tokens} tokens identical");
+}
+
+/// Invalid UTF-8, overlong sequences, surrogates and truncated sequences at the end of files: the GPU decoder's
+/// answers are the reference.
+#[test]
+fn malformed_utf8_identical() {
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let pieces: &[&[u8]] = &[
+        b"\xC0\x80",
+        b"\xE0\x80\x80",
+        b"\xED\xA0\x80",
+        b"\xF4\x90\x80\x80",
+        b"\xF8",
+        b"\xFF",
+        b"\x80",
+        b"\xC2",
+        b"\xE2\x82",
+        b"\xF0\x9F\x98",
+        b"\xE2\x80\xA8",
+        b"\xC2\x85",
+        "é".as_bytes(),
+        "😀".as_bytes(),
+        b"a",
+        b" ",
+        b"'",
+        b"\"",
+        b"/*",
+        b"//",
+        b"\n",
+        b"r#",
+        b"b'",
+        b"1",
+        b"x",
+    ];
+    for batch in 0..200 {
+        let files: Vec<Vec<u8>> = (0..16)
+            .map(|_| (0..1 + rng.below(40)).flat_map(|_| pieces[rng.below(pieces.len())].to_vec()).collect())
+            .collect();
+        let refs: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
+        same(&format!("malformed batch {batch}"), &refs, None);
+    }
+}
+
+#[test]
+fn degenerate_inputs_identical() {
+    same("no files", &[], None);
+    same("one empty file", &[b""], None);
+    same("three empty files", &[b"", b"", b""], None);
+    same("whitespace", &[b"\n\n\n   \t\r\n"], None);
+    same("mixed", &[b"x", b"", b"y", b"\n", b"z"], None);
+    same("bom and shebang", &[b"\xEF\xBB\xBF#!/bin/x\nfn a(){}", b"#![a]\n", b"#! /* c */ [b]", b"#!x"], None);
+    let long_line = "a + ".repeat(50_000);
+    same("long line", &[long_line.as_bytes()], None);
+    let comment = format!("/* {} */ x", "word ".repeat(40_000));
+    same("long comment", &[comment.as_bytes(), comment.as_bytes()], None);
+    let big_str = format!("\"{}\" y", "line\n".repeat(30_000));
+    same("long string", &[big_str.as_bytes()], None);
+    let many: Vec<String> = (0..2000).map(|i| format!("fn f{i}() {{ let x{i} = {i}u{}; }}", i % 7)).collect();
+    let refs: Vec<&[u8]> = many.iter().map(|f| f.as_bytes()).collect();
+    same("many small files", &refs, None);
+}
+
+#[test]
+fn token_overflow_identical() {
+    // Dense input: one token per byte; cut at several capacities, including inside and between files.
+    let a = ";".repeat(3000);
+    let b = "ident1 ident2 'x' 5u8 r#fn ".repeat(300);
+    let c = "later_symbol only_here".to_string();
+    let files: Vec<&[u8]> = vec![a.as_bytes(), b.as_bytes(), c.as_bytes()];
+    let (src, _) = concat(&files);
+    for token_capacity in [1, 5, 100, 2999, 3000, 3001, 3002, 3010, 4000, 5000, src.len() / 2] {
+        let limits = LexLimits { token_capacity, symbol_table_capacity: 4096 };
+        same(&format!("token capacity {token_capacity}"), &files, Some(limits));
+    }
+    // The overflow report, and a blocking lex that grows the limits and reruns.
+    let (src, file_start) = concat(&files);
+    let out =
+        lexer().lex_with(&src, &file_start, LexLimits { token_capacity: 100, symbol_table_capacity: 4096 }).unwrap();
+    assert!(out.check().unwrap_err().contains("token buffer"));
+    assert!(out.token_overflow().is_some());
+    let full = lexer().lex_blocking(&src, &file_start).unwrap();
+    assert_eq!(full.token_count(), out.token_overflow().unwrap());
+}
+
+#[test]
+fn symbol_overflow_status_identical() {
+    // More distinct symbols than three quarters of the smallest table (1024 slots). Which symbols get slots when
+    // the GPU's table overflows depends on thread timing, so only the status words and the token arrays other
+    // than `aux` are compared.
+    let src: String = (0..3600).map(|i| format!("a{i} ")).collect();
+    let (bytes, file_start) = concat(&[src.as_bytes()]);
+    let limits = LexLimits { token_capacity: 8192, symbol_table_capacity: 1024 };
+    let cpu = lexer().lex_with(&bytes, &file_start, limits).unwrap();
+    let gpu = gpu_lex(&bytes, &file_start, limits, 256);
+    let st = gpu.status.as_slice();
+    assert_eq!(st[0] & 1, 1);
+    assert_eq!(cpu.status()[0], st[0]);
+    assert_eq!(cpu.token_count(), gpu.token_count());
+    assert_eq!(cpu.kind(), &gpu.kind.as_slice()[..gpu.token_count()]);
+    assert_eq!(cpu.lo(), &gpu.lo.as_slice()[..gpu.token_count()]);
+    assert_eq!(cpu.hi(), &gpu.hi.as_slice()[..gpu.token_count()]);
+    assert!(cpu.check().unwrap_err().contains("symbol table"));
+    // Just under the limit (768 of 1024) does not overflow and must be identical.
+    let ok: String = (0..768).map(|i| format!("a{i} ")).collect();
+    same(
+        "symbols at the limit",
+        &[ok.as_bytes()],
+        Some(LexLimits { token_capacity: 8192, symbol_table_capacity: 1024 }),
+    );
+    let over: String = (0..769).map(|i| format!("a{i} ")).collect();
+    let (bytes, fs) = concat(&[over.as_bytes()]);
+    let limits = LexLimits { token_capacity: 8192, symbol_table_capacity: 1024 };
+    assert!(lexer().lex_with(&bytes, &fs, limits).unwrap().symbol_overflow());
+    assert!(gpu_lex(&bytes, &fs, limits, 256).symbol_overflow());
+}
+
+#[test]
+fn lex_paths_matches_lex_of_the_loaded_bytes() {
+    let root = library_dir().join("core/src/num");
+    let mut paths = Vec::new();
+    collect(&root, &mut paths);
+    let loaded = lexer().lex_paths(&paths).unwrap();
+    let contents: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let files: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
+    let (src, file_start) = concat(&files);
+    assert_eq!(loaded.src.bytes(), &src[..]);
+    assert_eq!(loaded.file_start, file_start);
+    let gpu = gpu_lex(&src, &file_start, LexLimits::for_source(src.len()), 256);
+    assert_same("lex_paths", &loaded.lex, &gpu);
+    assert!(lexer().lex_paths(&[root.join("does-not-exist.rs")]).err().unwrap().contains("does-not-exist"));
+}
+
+#[test]
+fn wrap_without_copy_shares_the_memory() {
+    use objc2_metal::{MTLBuffer, MTLCreateSystemDefaultDevice};
+    let files: Vec<&[u8]> = vec![b"fn main() { let x = 1; }", b"struct S<'a>(&'a str);"];
+    let (src, file_start) = concat(&files);
+    let out = lexer().lex_blocking(&src, &file_start).unwrap();
+    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
+    let m = out.wrap_no_copy(&device).unwrap();
+    let r = out.regions();
+    assert_eq!(m.kind.contents().as_ptr() as usize, r.kind.as_ptr() as usize);
+    assert_eq!(m.aux.contents().as_ptr() as usize, r.aux.as_ptr() as usize);
+    assert_eq!(m.sym_hi.contents().as_ptr() as usize, r.sym_hi.as_ptr() as usize);
+    assert_eq!(m.status.contents().as_ptr() as usize, r.status_ptr() as usize);
+    assert!(m.token_capacity >= out.token_count());
+    assert_eq!(m.n_tokens.length(), eris_lex::cpu::page_size());
+    let region = eris_lex::cpu::SrcRegion::from_bytes(&src).unwrap();
+    let sb = region.wrap_no_copy(&device).unwrap();
+    assert_eq!(sb.contents().as_ptr() as usize, region.region().as_ptr() as usize);
+    // The wrapped buffer keeps the memory alive after the output is dropped.
+    drop(out);
+    let n = m.n_tokens.contents().as_ptr() as *const u32;
+    assert!(unsafe { *n } > 0);
+}
+
+#[test]
+fn a_panic_in_a_reader_ends_the_lex_instead_of_hanging_it() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let lexer = CpuLexer::new(6);
+        let files: Vec<Vec<u8>> = (0..200).map(|i| format!("fn f{i}() {{}}\n").into_bytes()).collect();
+        let refs: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
+        let (src, file_start) = concat(&refs);
+        let region = eris_lex::cpu::SrcRegion::from_bytes(&src).unwrap();
+        let limits = LexLimits::for_source(src.len());
+        let prepare = |f: usize| assert_ne!(f, 17, "injected failure");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lexer.lex_region(&region, &file_start, limits, Some(&prepare)).map(|_| ())
+        }));
+        // The lexer is still usable afterwards.
+        let again = lexer.lex_region(&region, &file_start, limits, Some(&|_| {})).unwrap();
+        tx.send((r.is_err(), again.token_count())).unwrap();
+    });
+    let (panicked, tokens) = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the lex hung");
+    assert!(panicked);
+    assert_eq!(tokens, 200 * 6);
+}

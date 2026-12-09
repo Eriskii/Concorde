@@ -4,7 +4,10 @@
 //! a symbol table (see [`LexOutput`]). The whole lexer, symbol interning included, is encoded into the caller's
 //! `CommandBatch` with no CPU round trip: buffers are sized up front by [`LexLimits`] and an overflow is reported
 //! through a status word ([`LexOutput::check`]) instead of a readback in the middle.
+//!
+//! [`cpu`] is a multithreaded CPU twin with byte-identical output, for the window while the Metal device is created.
 
+pub mod cpu;
 mod lexer;
 mod output;
 mod slots;

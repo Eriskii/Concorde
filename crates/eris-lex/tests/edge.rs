@@ -32,6 +32,18 @@ fn check(src: &str) -> Vec<CTok> {
         );
         first.get_or_insert(mine);
     }
+    // The CPU lexer has no chunks; it must agree with the oracle on the same input.
+    let cpu = common::cpu::lex_cpu(src);
+    let mine = from_gpu(&cpu.toks, &cpu.sym_text, &cpu.file_start, 0);
+    let mut rep = Report::default();
+    compare("case", src, &mine, &reference, &mut rep);
+    assert_eq!(
+        rep.disagreements(),
+        0,
+        "CPU lexer, source {src:?}: {:?}",
+        rep.cats.iter().map(|(k, v)| (k, &v.examples)).collect::<Vec<_>>()
+    );
+    assert_eq!(mine, first.as_ref().unwrap().clone(), "CPU and GPU tokens differ for {src:?}");
     first.unwrap()
 }
 

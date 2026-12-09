@@ -5,6 +5,8 @@ use std::cell::RefCell;
 
 pub mod canon;
 pub mod cmp;
+pub mod cpu;
+pub mod fuzzgen;
 pub mod lit;
 pub mod pm2;
 pub mod refl;

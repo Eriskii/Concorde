@@ -204,19 +204,28 @@ Not on the current path, but stages should not rule these out.
 ## GPU safety (read this first)
 
 On 2026-12-09 a test kernel ran ~100 s on the GPU while other agents also ran GPU tests. WindowServer starved and
-macOS rebooted the user's machine. Rules:
+macOS rebooted the user's machine. The same day it happened again: the watchdog aborted the runaway test five
+times, but **aborting a process does not stop a kernel already running on the GPU**, and the agent kept retrying,
+stacking runaway kernels until the machine rebooted. Rules:
 
-1. **Every loop in a kernel has an iteration budget** (fuel) that ends the loop and reports overflow through a
+0. **Never run an unproven kernel on the GPU.** A new GPU stage is written in Rust for the CPU first, and that
+   version must terminate on every test input with measured iteration counts. Only then is the kernel written,
+   with loop budgets derived from those measured maxima. Its first GPU runs use tiny inputs and
+   `ERIS_GPU_MAX_MS=100`. The CPU version stays as the twin it is tested against.
+1. **After any watchdog abort, stop.** The guard writes a tripwire file, and every later GPU context refuses to
+   start until the lead has reviewed the kernel and deleted it. Agents never delete it and never retry.
+
+2. **Every loop in a kernel has an iteration budget** (fuel) that ends the loop and reports overflow through a
    status word. No `while` that relies on convergence alone. Fixpoint drivers cap rounds and report
    non-convergence.
-2. **Keep command buffers short.** Each one should do well under 100 ms of GPU work; split big work into several.
-3. **`eris_gpu::guard` is always on:**
+3. **Keep command buffers short.** Each one should do well under 100 ms of GPU work; split big work into several.
+4. **`eris_gpu::guard` is always on:**
    - One process at a time holds the GPU (cross-process lock; others wait).
    - A command buffer over `ERIS_GPU_MAX_MS` (default 1000) of GPU time is an error.
    - A wait longer than `ERIS_GPU_ABORT_MS` (default 5000) aborts the process.
    - Never raise these limits to make a test pass. Fix the kernel.
-4. **No concurrency stunts.** Never run dozens of GPU processes at once, and keep stress tests CPU-only or small.
-5. **Never attach debuggers or samplers** (`lldb`, `sample`, `dtrace`, Instruments). They pop a Developer Tools
+5. **No concurrency stunts.** Never run dozens of GPU processes at once, and keep stress tests CPU-only or small.
+6. **Never attach debuggers or samplers** (`lldb`, `sample`, `dtrace`, Instruments). They pop a Developer Tools
    dialog on the user's screen. Debug from inside the process (watchdog threads, status words, logging).
 
 ## Working rules for agents

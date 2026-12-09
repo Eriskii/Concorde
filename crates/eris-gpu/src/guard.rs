@@ -9,6 +9,11 @@
 //! - **Soft limit.** A batch whose GPU time exceeds `ERIS_GPU_MAX_MS` (default 1000) returns an error, so slow
 //!   kernels fail loudly long before they become dangerous.
 //!
+//! - **Tripwire.** Aborting a process does not stop a kernel already running on the GPU, so retrying stacks more
+//!   runaway work (that rebooted the machine a second time). Before aborting, the watchdog writes
+//!   `$TMPDIR/eris-gpu.tripped`; while that file exists, every new context refuses to start. Only the lead removes
+//!   it, after the kernel has been fixed and reviewed.
+//!
 //! None of this replaces bounded kernels: every loop in a kernel needs an iteration budget that reports overflow.
 
 use std::fs::{File, OpenOptions};
@@ -19,8 +24,28 @@ use std::time::{Duration, Instant};
 
 static LOCK: OnceLock<Option<File>> = OnceLock::new();
 
-/// Takes the process-wide GPU lock once (blocking while another process holds it). Later calls are free.
+fn tripwire_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("eris-gpu.tripped")
+}
+
+/// Panics if an earlier process tripped the watchdog; GPU use stays disabled until a person clears the tripwire.
+fn refuse_if_tripped() {
+    let path = tripwire_path();
+    if let Ok(note) = std::fs::read_to_string(&path) {
+        panic!(
+            "GPU use is disabled: a previous process tripped the GPU watchdog ({}). A runaway kernel may still be \
+             occupying the GPU, and retrying stacks more of them. Fix and review the kernel; only the lead deletes \
+             {} to re-enable the GPU.",
+            note.trim(),
+            path.display()
+        );
+    }
+}
+
+/// Takes the process-wide GPU lock once (blocking while another process holds it). Later calls are free. Refuses
+/// (panics) while the watchdog tripwire is set.
 pub(crate) fn acquire_process_lock() {
+    refuse_if_tripped();
     LOCK.get_or_init(|| {
         if std::env::var_os("ERIS_GPU_LOCK").is_some_and(|v| v == "0") {
             return None;
@@ -89,6 +114,13 @@ fn watchdog() {
         let now = Instant::now();
         let overdue = WATCHES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| w.deadline <= now);
         if overdue {
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+            let when = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let note = format!("pid {} ({exe}) at unix time {when}", std::process::id());
+            let _ = std::fs::write(tripwire_path(), note);
             eprintln!(
                 "[eris-gpu] a GPU wait exceeded ERIS_GPU_ABORT_MS; aborting the process to stop a runaway kernel \
                  before it starves the display. Bound every loop in your kernels."

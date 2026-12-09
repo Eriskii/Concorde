@@ -186,7 +186,13 @@ impl Tcx {
         match kind {
             tk::TUPLE => or_list(a, 0),
             tk::FN_PTR => or_list(a, 1),
-            tk::FN_DEF | tk::CLOSURE | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => or_list(b, 0),
+            tk::FN_DEF
+            | tk::CLOSURE
+            | tk::ADT
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE => or_list(b, 0),
             tk::ARRAY | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
                 f |= self.arg_flags(a);
                 if kind == tk::ARRAY && b != 0 {
@@ -261,6 +267,8 @@ impl Tcx {
 
     /// Flags a pass over all entries would change (0 when the one-pass fix-up of `from_view` was enough).
     pub fn flag_fixups_left(&self) -> usize {
-        (1..self.ents.len()).filter(|&i| self.ents[i][3] != self.flags_for(self.ents[i][0], self.ents[i][1], self.ents[i][2])).count()
+        (1..self.ents.len())
+            .filter(|&i| self.ents[i][3] != self.flags_for(self.ents[i][0], self.ents[i][1], self.ents[i][2]))
+            .count()
     }
 }

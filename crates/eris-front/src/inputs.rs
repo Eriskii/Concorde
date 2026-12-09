@@ -4,7 +4,8 @@
 //! constant tables. `$crate` is the one name that is not a symbol of the text: the lexer gives it `aux ==
 //! DOLLAR_CRATE`, so that is the well-known word, and its syntax context names the crate (`Hygiene`).
 
-use crate::splice::Merged;
+use crate::splice::{Cols, Merged};
+use crate::upload::TokBufs;
 use eris_expand::arena::{NONE, k};
 use eris_expand::driver::Expander;
 use eris_expand::tok::{DOLLAR_CRATE, EXT_BASE};
@@ -53,24 +54,35 @@ pub fn well_known() -> WellKnown {
     w
 }
 
-fn flag_attr(ex: &Expander, m: &Merged, root: u32, names: &[&str]) -> Vec<bool> {
+fn flag_attr(ex: &Expander, c: &Cols, root: u32, names: &[&str]) -> Vec<bool> {
+    let (head, size, payload) = (c.head.as_slice(), c.size.as_slice(), c.payload.as_slice());
     let mut found = vec![false; names.len()];
-    let end = root + m.size[root as usize];
+    let end = root + size[root as usize];
     let mut c = root + 1;
-    while c < end && m.head[c as usize] & 0xFFFF == k::ATTR as u32 {
-        if (m.head[c as usize] >> 16) & 1 != 0 && m.payload[c as usize] != NONE {
-            let t = ex.sym_text(m.payload[c as usize]);
+    while c < end && head[c as usize] & 0xFFFF == k::ATTR as u32 {
+        if (head[c as usize] >> 16) & 1 != 0 && payload[c as usize] != NONE {
+            let t = ex.sym_text(payload[c as usize]);
             for (i, n) in names.iter().enumerate() {
                 found[i] |= t == *n;
             }
         }
-        c += m.size[c as usize];
+        c += size[c as usize];
     }
     found
 }
 
-/// Crates of the resolver's input: arena ranges, editions, `#![no_core]`/`#![no_std]`, extern preludes.
-pub fn crate_infos(ex: &mut Expander, m: &Merged) -> Vec<CrateInfo> {
+/// Symbol ids of the crate names and extern names (interning adds text to the sources, so it happens before the
+/// sources are copied).
+pub struct Names {
+    names: Vec<u32>,
+    dep_syms: Vec<Vec<(u32, u32)>>,
+    core: Option<usize>,
+    std: Option<usize>,
+    core_sym: u32,
+    std_sym: u32,
+}
+
+pub fn intern_names(ex: &mut Expander) -> Names {
     let n = ex.crates.len();
     let intern = |ex: &mut Expander, t: &str| ex.syms.intern(&mut ex.src, t.as_bytes());
     let names: Vec<u32> = (0..n).map(|c| intern(ex, &ex.crates[c].name.clone())).collect();
@@ -78,10 +90,18 @@ pub fn crate_infos(ex: &mut Expander, m: &Merged) -> Vec<CrateInfo> {
         (0..n).map(|c| ex.crates[c].deps.clone().iter().map(|(d, t)| (intern(ex, d), *t as u32)).collect()).collect();
     let (core, std) = (ex.crates.iter().position(|c| c.name == "core"), ex.crates.iter().position(|c| c.name == "std"));
     let (core_sym, std_sym) = (intern(ex, "core"), intern(ex, "std"));
+    Names { names, dep_syms, core, std, core_sym, std_sym }
+}
+
+/// Crates of the resolver's input: arena ranges, editions, `#![no_core]`/`#![no_std]`, extern preludes.
+pub fn crate_infos(ex: &Expander, nm: &Names, m: &Merged, cols: &Cols) -> Vec<CrateInfo> {
+    let n = ex.crates.len();
+    let (names, dep_syms, core, std, core_sym, std_sym) =
+        (&nm.names, &nm.dep_syms, nm.core, nm.std, nm.core_sym, nm.std_sym);
     let mut out = vec![];
     for c in 0..n {
         let root = m.root[c];
-        let f = flag_attr(ex, m, root, &["no_core", "no_std"]);
+        let f = flag_attr(ex, cols, root, &["no_core", "no_std"]);
         let (no_core, no_std) = (f[0], f[1]);
         let mut ext = dep_syms[c].clone();
         let mut push = |id: u32, idx: Option<usize>| {
@@ -125,39 +145,39 @@ pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
         .collect()
 }
 
-/// Uploads everything the resolver and the type stages read.
-pub fn stage(ctx: &MetalContext, ex: &mut Expander, m: &Merged) -> Result<Staged, String> {
-    let crates = crate_infos(ex, m);
-    let base_len = ex.src.base.len() as u32;
-    let up = |v: &[u32]| ctx.upload_slice(v);
-    let lo: Vec<u32> = ex.toks.lo.iter().map(|&x| rebase(x, base_len)).collect();
-    let hi: Vec<u32> = ex.toks.hi.iter().map(|&x| rebase(x, base_len)).collect();
-    let mut src = Vec::with_capacity(ex.src.base.len() + ex.src.ext.len());
-    src.extend_from_slice(&ex.src.base);
-    src.extend_from_slice(&ex.src.ext);
-    let wk = well_known();
-    let tywk = TyWellKnown::from_lookup(preseeded);
+/// The inputs of the resolver and the type stages: the arena columns the splice wrote and the token columns and
+/// sources `upload` filled (`tb`) are used in place.
+pub fn stage(
+    ctx: &MetalContext,
+    ex: &Expander,
+    nm: &Names,
+    m: &Merged,
+    cols: Cols,
+    tb: TokBufs,
+) -> Result<Staged, String> {
+    let crates = crate_infos(ex, nm, m, &cols);
+    let ctx_crate = ctx.upload_slice(&ctx_crates(ex))?;
     Ok(Staged {
-        n_nodes: m.head.len(),
-        head: up(&m.head)?,
-        parent: up(&m.parent)?,
-        size: up(&m.size)?,
-        tok_lo: up(&m.tok_lo)?,
-        tok_hi: up(&m.tok_hi)?,
-        payload: up(&m.payload)?,
-        tok_ctx: up(&ex.toks.ctx)?,
-        ctx_crate: up(&ctx_crates(ex))?,
-        kind: ctx.upload_slice(&ex.toks.kind)?,
-        aux: up(&ex.toks.aux)?,
-        lo: up(&lo)?,
-        hi: up(&hi)?,
-        src: ctx.upload_slice(&src)?,
+        n_nodes: m.n,
+        head: cols.head,
+        parent: cols.parent,
+        size: cols.size,
+        tok_lo: cols.tok_lo,
+        tok_hi: cols.tok_hi,
+        payload: cols.payload,
+        tok_ctx: tb.tok_ctx,
+        ctx_crate,
+        kind: tb.kind,
+        aux: tb.aux,
+        lo: tb.lo,
+        hi: tb.hi,
+        src: tb.src,
         crates,
         mod_files: m.mod_files.clone(),
-        wk,
-        tywk,
+        wk: well_known(),
+        tywk: TyWellKnown::from_lookup(preseeded),
         n_symbols: ex.syms.len(),
-        base_len,
+        base_len: tb.base_len,
     })
 }
 

@@ -37,7 +37,13 @@ impl Tcx {
                 out.push(CONST_TAG | b);
             }
             tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => out.push(a),
-            tk::FN_DEF | tk::CLOSURE | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+            tk::FN_DEF
+            | tk::CLOSURE
+            | tk::ADT
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE => {
                 if b != 0 && b != UNSET {
                     out.extend_from_slice(self.list(b))
                 }
@@ -63,9 +69,13 @@ impl Tcx {
             tk::TUPLE => self.tuple(new),
             tk::ARRAY => self.mk(k, new[0], new[1] & !CONST_TAG),
             tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => self.mk(k, new[0], 0),
-            tk::FN_DEF | tk::CLOSURE | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
-                self.mk_list_ty(k, a, new)
-            }
+            tk::FN_DEF
+            | tk::CLOSURE
+            | tk::ADT
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE => self.mk_list_ty(k, a, new),
             tk::FN_PTR => {
                 let mut v = vec![self.list(a)[0]];
                 v.extend_from_slice(new);
@@ -296,7 +306,9 @@ impl Tcx {
 
             fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
                 match tcx.as_infer(t) {
-                    Some((k, class)) if (k as usize) < self.0.len() => Fold::Replace(tcx.infer(self.0[k as usize], class)),
+                    Some((k, class)) if (k as usize) < self.0.len() => {
+                        Fold::Replace(tcx.infer(self.0[k as usize], class))
+                    }
                     _ => Fold::Keep,
                 }
             }
@@ -314,7 +326,12 @@ impl Tcx {
         let mut kids = Vec::new();
         let mut seen: FxMap<u32, ()> = FxMap::default();
         while let Some(x) = stack.pop() {
-            if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.ents[x as usize][3] & mask == 0 || seen.insert(x, ()).is_some() {
+            if x == UNSET
+                || x == 0
+                || x & CONST_TAG != 0
+                || self.ents[x as usize][3] & mask == 0
+                || seen.insert(x, ()).is_some()
+            {
                 continue;
             }
             if pred(self, x) {

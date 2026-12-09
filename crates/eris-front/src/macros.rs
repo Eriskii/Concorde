@@ -33,6 +33,7 @@ pub fn check(ctx: &MetalContext, ex: &Expander, m: &Merged, st: &Staged, r: &Res
     let defs = r.defs();
     let mod_cidx: HashMap<u32, u32> = defs.iter().filter(|d| d.kind == dk::MOD).map(|d| (d.node, d.cidx)).collect();
     let a = &ex.arena;
+    let new_of = m.new_of(a.len());
     let mut out = MacroCheck::default();
     let (mut queries, mut want, mut names) = (vec![], vec![], vec![]);
     for e in &ex.expansions {
@@ -50,7 +51,7 @@ pub fn check(ctx: &MetalContext, ex: &Expander, m: &Merged, st: &Staged, r: &Res
         let mut n = a.parent[e.node as usize];
         let mut scope = NONE;
         while n != NONE {
-            let nn = m.new_of[n as usize];
+            let nn = new_of[n as usize];
             if nn != NONE
                 && let Some(&c) = mod_cidx.get(&nn)
             {
@@ -59,7 +60,7 @@ pub fn check(ctx: &MetalContext, ex: &Expander, m: &Merged, st: &Staged, r: &Res
             }
             n = a.parent[n as usize];
         }
-        let target = m.new_of[ex.macros[e.macro_id as usize].def_node as usize];
+        let target = new_of[ex.macros[e.macro_id as usize].def_node as usize];
         if scope == NONE || target == NONE {
             continue;
         }

@@ -99,7 +99,11 @@ impl Solver<'_> {
                         }
                         None => {
                             let t = self.w.ty_of[item as usize];
-                            if self.w.flags(item) & dyf::HAS_VALUE == 0 || t == 0 { None } else { Some(self.tcx.subst(t, &args)) }
+                            if self.w.flags(item) & dyf::HAS_VALUE == 0 || t == 0 {
+                                None
+                            } else {
+                                Some(self.tcx.subst(t, &args))
+                            }
                         }
                     }
                 }
@@ -190,7 +194,14 @@ impl Solver<'_> {
         let (ty, env) = (key.0[1], key.0[2]);
         let mut nw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
             Work::Norm(n) => n,
-            _ => Box::new(NormWork { order: Vec::new(), started: false, map: FxMap::default(), idx: 0, last: None, failed: false }),
+            _ => Box::new(NormWork {
+                order: Vec::new(),
+                started: false,
+                map: FxMap::default(),
+                idx: 0,
+                last: None,
+                failed: false,
+            }),
         };
         if !nw.started {
             nw.started = true;
@@ -198,7 +209,11 @@ impl Solver<'_> {
         }
         while nw.idx < nw.order.len() {
             let a = nw.order[nw.idx];
-            let a2 = if nw.map.is_empty() { a } else { self.tcx.fold(a, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ }) };
+            let a2 = if nw.map.is_empty() {
+                a
+            } else {
+                self.tcx.fold(a, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ })
+            };
             let e = self.tcx.ent(a2);
             let elems = self.tcx.list(e[2]).to_vec();
             if e[0] != tk::ALIAS_PROJ || self.tcx.kind(elems[0]) == tk::INFER {
@@ -230,7 +245,11 @@ impl Solver<'_> {
         if nw.failed {
             return Step::Done(Answer::err(Why::Child));
         }
-        let term = if nw.map.is_empty() { ty } else { self.tcx.fold(ty, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ }) };
+        let term = if nw.map.is_empty() {
+            ty
+        } else {
+            self.tcx.fold(ty, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ })
+        };
         Step::Done(Answer { status: Status::Ok, term, ..Default::default() })
     }
 }

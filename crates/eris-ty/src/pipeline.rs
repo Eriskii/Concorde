@@ -21,8 +21,8 @@ struct PrepParams {
     pad: [u32; 2],
 }
 
-/// Rounds of the lowering fixpoint per command buffer.
-pub const ROUNDS: usize = 12;
+/// Rounds of the lowering fixpoint per command buffer (std's graph needs 14 to 16; a second buffer costs ~3 ms).
+pub const ROUNDS: usize = 16;
 /// Maximum command buffers of lowering rounds (each `ROUNDS` long) before giving up.
 const MAX_BATCHES: usize = 4;
 /// Rounds of alias instantiation (uses of aliases with parameters inside alias bodies nest this deep).
@@ -69,6 +69,7 @@ pub fn run(ctx: &MetalContext, input: &TyInput, lim: Limits, caps: Caps) -> Resu
     let n = input.n_nodes;
     let interner = Interner::new(ctx, caps)?;
     let mut l = Lowered::alloc(ctx, n, input.res.limits.defs, lim, interner)?;
+    let alloc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
     l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
     let r = input.res;
     let a = input.arena;
@@ -324,6 +325,7 @@ pub fn run(ctx: &MetalContext, input: &TyInput, lim: Limits, caps: Caps) -> Resu
         }
         ops::encode_fill_u32(ctx, &b, &l.out, lim.nwt(), NONE)?;
     }
+    l.stats.alloc_ms = alloc_ms;
     l.stats.encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
     let t0 = Instant::now();
     if std::env::var_os("ERIS_TY_DEBUG").is_some() {
@@ -341,7 +343,9 @@ pub fn run(ctx: &MetalContext, input: &TyInput, lim: Limits, caps: Caps) -> Resu
     let mut batch = b;
     for _ in 0..MAX_BATCHES {
         let rounds = std::env::var("ERIS_TY_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS);
+        let te = Instant::now();
         encode_rounds(ctx, &batch, input, &l, rounds)?;
+        l.stats.rounds_encode_ms.push(te.elapsed().as_secs_f64() * 1e3);
         l.stats.rounds += rounds;
         l.stats.gpu_ms.push(batch.commit_and_wait()?);
         l.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);

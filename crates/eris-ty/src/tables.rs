@@ -21,12 +21,12 @@ pub struct Limits {
 impl Limits {
     pub fn for_nodes(n: usize) -> Self {
         Limits {
-            nw: n * 3 / 10 + 1024,
+            nw: n * 7 / 20 + 1024,
             ninst: n / 16 + 1024,
             kinst: n / 16 + 1024,
             ns: n / 4 + 1024,
             nr: n / 6 + 1024,
-            np: n / 8 + 256,
+            np: n / 24 + 256,
             no: n / 8 + 256,
             kids: n / 3 + 2048,
         }
@@ -64,6 +64,10 @@ pub struct LowerStats {
     pub rounds: usize,
     pub retries: usize,
     pub encode_ms: f64,
+    /// Interner and table allocation (part of `encode_ms`).
+    pub alloc_ms: f64,
+    /// Encoding time of each rounds batch.
+    pub rounds_encode_ms: Vec<f64>,
 }
 
 pub struct Lowered {

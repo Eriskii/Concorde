@@ -30,7 +30,11 @@ impl Solver<'_> {
                     .copied()
                     .filter(|&m| {
                         self.w.gen_own[m as usize] == 0
-                            && !self.w.preds_of(m).iter().any(|p| p.kind == crate::consts::pk::TRAIT && p.b == sized && self.tcx.list(p.a)[0] == ty::SELF_PARAM)
+                            && !self.w.preds_of(m).iter().any(|p| {
+                                p.kind == crate::consts::pk::TRAIT
+                                    && p.b == sized
+                                    && self.tcx.list(p.a)[0] == ty::SELF_PARAM
+                            })
                     })
                     .collect()
             })
@@ -129,7 +133,9 @@ impl Solver<'_> {
                     }
                     None => Instance::Unresolved(Status::Err, Why::MissingItem),
                 },
-                None if self.w.flags(item) & super::consts::dyf::HAS_VALUE != 0 => Instance::Item { def: item, args: args.to_vec() },
+                None if self.w.flags(item) & super::consts::dyf::HAS_VALUE != 0 => {
+                    Instance::Item { def: item, args: args.to_vec() }
+                }
                 None => Instance::Unresolved(Status::Err, Why::MissingItem),
             },
             CandKind::Object => match self.vtable_slot(args[0], item) {

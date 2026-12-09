@@ -6,6 +6,7 @@
 //! (`CrateMap`). `mod name;` declarations, in the arena or made by expansion, find their file through the loader's
 //! `(parent module, name)` table (`ModResolver`).
 
+use crate::upload;
 use eris_expand::arena::{Arena, NONE, k};
 use eris_expand::cfg::CfgSet;
 use eris_expand::driver::{CrateInfo, ExpandInput, Expander, FileMeta, ModResolver};
@@ -36,17 +37,35 @@ impl CrateMap {
 
 /// The expander for everything `ld` loaded, with its `mod name;` resolver installed (not started).
 pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
-    let toks = Toks::from_slices(ld.kind(), ld.flags(), ld.lo(), ld.hi(), ld.aux());
-    let src = Source::new(ld.src().to_vec());
-    let syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
-    let arena = Arena {
-        head: ld.head().to_vec(),
-        parent: ld.parent().to_vec(),
-        size: ld.size().to_vec(),
-        tok_lo: ld.tok_lo().to_vec(),
-        tok_hi: ld.tok_hi().to_vec(),
-        payload: ld.payload().to_vec(),
+    let (n, na) = (ld.n_tokens, ld.n_nodes);
+    // About 80 MB of columns, copied by all cores into `Vec`s with room for what expansion appends (about 0.65x the
+    // tokens and 0.9x the nodes; a `Vec` that outgrows its allocation moves everything).
+    let mut tasks = vec![];
+    macro_rules! cp {
+        ($s:expr, $room:expr) => {
+            upload::pending($s, $room, &mut tasks)
+        };
+    }
+    let (kind, flags) = (cp!(ld.kind(), n * 2), cp!(ld.flags(), n * 2));
+    let (lo, hi, aux) = (cp!(ld.lo(), n * 2), cp!(ld.hi(), n * 2), cp!(ld.aux(), n * 2));
+    let src_base = cp!(ld.src(), 0);
+    let arena_cols =
+        [ld.head(), ld.parent(), ld.size(), ld.tok_lo(), ld.tok_hi(), ld.payload()].map(|c| cp!(c, na * 2));
+    let ctx = upload::pending_zero::<u32>(n, n * 2, &mut tasks);
+    upload::par(tasks);
+    let toks = Toks {
+        kind: kind.finish(),
+        flags: flags.finish(),
+        lo: lo.finish(),
+        hi: hi.finish(),
+        aux: aux.finish(),
+        ctx: ctx.finish(),
     };
+    let mut src = Source::new(Vec::new());
+    src.base = src_base.finish();
+    let syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
+    let [head, parent, size, tok_lo, tok_hi, payload] = arena_cols.map(|c| c.finish());
+    let arena = Arena { head, parent, size, tok_lo, tok_hi, payload };
     let crates = map
         .to_load
         .iter()

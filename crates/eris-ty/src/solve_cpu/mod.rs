@@ -9,13 +9,13 @@
 //! solver.resolve_instance(item, args, env)  codegen: (trait method, concrete args) -> impl method or default
 //! ```
 mod assemble;
-mod env;
-mod resolve;
 mod builtin;
 pub mod consts;
+mod env;
 pub mod fold;
-pub mod oracle;
 pub mod goal;
+pub mod oracle;
+mod resolve;
 pub mod solver;
 mod stats;
 mod step_cand;
@@ -26,8 +26,8 @@ pub mod unify;
 pub mod world;
 mod world_build;
 
-pub use resolve::Instance;
 pub use goal::{Answer, CandKind, Clause, Status, Why};
+pub use resolve::Instance;
 pub use solver::{Config, Solution, Solver};
 pub use stats::Stats;
 pub use tcx::Tcx;

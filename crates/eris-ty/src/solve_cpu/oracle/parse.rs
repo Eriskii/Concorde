@@ -37,7 +37,11 @@ impl<'a, P: Paths> Parser<'a, P> {
     }
 
     fn expect(&mut self, t: &str) -> R<()> {
-        if self.eat(t) { Ok(()) } else { Err(format!("expected `{t}` at `{}`", &self.rest()[..self.rest().len().min(30)])) }
+        if self.eat(t) {
+            Ok(())
+        } else {
+            Err(format!("expected `{t}` at `{}`", &self.rest()[..self.rest().len().min(30)]))
+        }
     }
 
     /// A def path: identifier segments joined by `::`, `{...}` segments balanced.
@@ -58,7 +62,10 @@ impl<'a, P: Paths> Parser<'a, P> {
                     }
                 }
             } else {
-                let n = self.rest().find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#' || c == '!')).unwrap_or(self.rest().len());
+                let n = self
+                    .rest()
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#' || c == '!'))
+                    .unwrap_or(self.rest().len());
                 if n == 0 {
                     break;
                 }
@@ -68,7 +75,11 @@ impl<'a, P: Paths> Parser<'a, P> {
                 break;
             }
         }
-        if self.p == start { Err(format!("expected a path at `{}`", &self.rest()[..self.rest().len().min(30)])) } else { Ok(self.s[start..self.p].to_string()) }
+        if self.p == start {
+            Err(format!("expected a path at `{}`", &self.rest()[..self.rest().len().min(30)]))
+        } else {
+            Ok(self.s[start..self.p].to_string())
+        }
     }
 
     pub fn args_pub(&mut self) -> R<Vec<usize>> {
@@ -252,7 +263,9 @@ impl<'a, P: Paths> Parser<'a, P> {
         self.expect("}")?;
         let text = &self.s[start..self.p];
         let _ = path;
-        let Some((def, kind, sig, upv)) = self.paths.closure(text) else { return Ok(self.ast.add(Node::Unsupported("closure"))) };
+        let Some((def, kind, sig, upv)) = self.paths.closure(text) else {
+            return Ok(self.ast.add(Node::Unsupported("closure")));
+        };
         let s = Parser::new(&sig, self.paths, &mut *self.ast).ty()?;
         let u = Parser::new(&upv, self.paths, &mut *self.ast).ty()?;
         Ok(self.ast.add(Node::Closure(def, kind, parent, s, u)))
@@ -352,10 +365,9 @@ impl<'a, P: Paths> Parser<'a, P> {
         };
         let mut binds = Vec::new();
         for (name, t) in binds_txt {
-            let item = self
-                .paths
-                .def(&format!("{principal_path}::{name}"))
-                .or_else(|| (name == "Output").then(|| self.paths.def("core::ops::function::FnOnce::Output")).flatten());
+            let item = self.paths.def(&format!("{principal_path}::{name}")).or_else(|| {
+                (name == "Output").then(|| self.paths.def("core::ops::function::FnOnce::Output")).flatten()
+            });
             match item {
                 Some(i) => binds.push((i, t)),
                 None => return Ok(self.ast.add(Node::Unsupported("dyn binding"))),
@@ -370,4 +382,3 @@ impl<'a, P: Paths> Parser<'a, P> {
         Ok(self.ast.add(Node::Dyn { principal, autos, args, binds }))
     }
 }
-

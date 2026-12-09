@@ -116,7 +116,9 @@ impl World {
         // Predicate rows grouped by owner def.
         let n_rows = l.crows.as_slice()[0] as usize;
         let (p0, _) = (l.prow0.as_slice(), 0);
-        let mut order: Vec<(u32, u32)> = (0..n_rows).filter_map(|i| (dof[p0[i][0] as usize] != NONE).then_some((dof[p0[i][0] as usize], i as u32))).collect();
+        let mut order: Vec<(u32, u32)> = (0..n_rows)
+            .filter_map(|i| (dof[p0[i][0] as usize] != NONE).then_some((dof[p0[i][0] as usize], i as u32)))
+            .collect();
         order.sort_unstable();
         let (mut pred_first, mut pred_count) = (vec![0u32; n_defs], vec![0u32; n_defs]);
         let mut preds = Vec::with_capacity(order.len());
@@ -126,7 +128,13 @@ impl World {
                 pred_first[def as usize] = preds.len() as u32;
             }
             pred_count[def as usize] += 1;
-            preds.push(Pred { kind: r[1] & 0xFF, tags: (r[1] >> 8) & 0xFF, neg: (r[1] >> 16) & 1 != 0, a: r[2], b: r[3] });
+            preds.push(Pred {
+                kind: r[1] & 0xFF,
+                tags: (r[1] >> 8) & 0xFF,
+                neg: (r[1] >> 16) & 1 != 0,
+                a: r[2],
+                b: r[3],
+            });
         }
         let _ = pk::TRAIT;
         // Associated items and fields.
@@ -138,7 +146,9 @@ impl World {
                 continue;
             }
             let pk_ = d.defs[def.parent as usize].kind;
-            if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) && (pk_ == dk::TRAIT || pk_ == dk::IMPL) {
+            if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST)
+                && (pk_ == dk::TRAIT || pk_ == dk::IMPL)
+            {
                 let ns = if def.kind == dk::ASSOC_TY { NS_TYPE } else { NS_VALUE };
                 assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
             }
@@ -150,7 +160,25 @@ impl World {
             }
         }
         let _ = iflag::NEG;
-        World { defs, gen_total, gen_own, ty_of, lang, dflags, pred_first, pred_count, preds, impls, tent, tseg, spec_parent, assoc, fields, lang_def, trait_fns }
+        World {
+            defs,
+            gen_total,
+            gen_own,
+            ty_of,
+            lang,
+            dflags,
+            pred_first,
+            pred_count,
+            preds,
+            impls,
+            tent,
+            tseg,
+            spec_parent,
+            assoc,
+            fields,
+            lang_def,
+            trait_fns,
+        }
     }
 }
 

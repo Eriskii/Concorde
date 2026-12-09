@@ -46,7 +46,12 @@ fn fixture() -> &'static Fx {
         let d = Dump::new(&w.corpus, &w.r, l, overrides);
         let t = std::time::Instant::now();
         let sw = SWorld::build(&d);
-        eprintln!("solver world: {:.0} ms ({} impls, {} defs)", t.elapsed().as_secs_f64() * 1e3, sw.impls.len(), sw.defs.len());
+        eprintln!(
+            "solver world: {:.0} ms ({} impls, {} defs)",
+            t.elapsed().as_secs_f64() * 1e3,
+            sw.impls.len(),
+            sw.defs.len()
+        );
         let mut names: HashMap<String, Vec<u32>> = HashMap::new();
         for def in &d.defs {
             if def.node != u32::MAX && def.kind != eris_resolve::consts::dk::MACRO {
@@ -160,22 +165,40 @@ fn print_log(fx: &Fx, s: &Solver) {
         let txt = match k.op() {
             3 => {
                 let c = eris_ty::solve_cpu::goal::Cand::unpack(k.0[2]);
-                let at = if c.kind == eris_ty::solve_cpu::CandKind::Impl { fx.d.path(fx.w.impls[c.id as usize].def) } else { String::new() };
+                let at = if c.kind == eris_ty::solve_cpu::CandKind::Impl {
+                    fx.d.path(fx.w.impls[c.id as usize].def)
+                } else {
+                    String::new()
+                };
                 format!("cand {:?}#{} {} of goal {}", c.kind, c.id, at, k.0[1])
             }
             5 => p.ty(k.0[1]),
             6 => format!("impl#{} vs impl#{}", k.0[1], k.0[2]),
-            _ => format!("{} [{}]", if (k.def() as usize) < fx.w.defs.len() { fx.d.path(k.def()) } else { "?".into() }, list(k.0[1])),
+            _ => format!(
+                "{} [{}]",
+                if (k.def() as usize) < fx.w.defs.len() { fx.d.path(k.def()) } else { "?".into() },
+                list(k.0[1])
+            ),
         };
-        println!("  #{i} {} {} env{} => {:?} {:?} {:?}", eris_ty::solve_cpu::goal::op::NAMES[k.op() as usize], txt, k.0[2], a.status, a.cand, a.why);
+        println!(
+            "  #{i} {} {} env{} => {:?} {:?} {:?}",
+            eris_ty::solve_cpu::goal::op::NAMES[k.op() as usize],
+            txt,
+            k.0[2],
+            a.status,
+            a.cand,
+            a.why
+        );
     }
 }
 
 fn records() -> Vec<Rec> {
-    let only: Option<Vec<String>> = std::env::var("ERIS_INST_ONLY").ok().map(|v| v.split(',').map(String::from).collect());
+    let only: Option<Vec<String>> =
+        std::env::var("ERIS_INST_ONLY").ok().map(|v| v.split(',').map(String::from).collect());
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    let mut dirs: Vec<_> = std::fs::read_dir(inst_dir()).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    let mut dirs: Vec<_> =
+        std::fs::read_dir(inst_dir()).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     dirs.sort();
     for d in dirs {
         let name = d.file_name().unwrap().to_string_lossy().to_string();
@@ -185,7 +208,9 @@ fn records() -> Vec<Rec> {
         if let Ok(t) = std::fs::read_to_string(d.join("instances.txt")) {
             for r in parse_records(&t) {
                 let grep = std::env::var("ERIS_INST_GREP").ok();
-                if (r.tag == "closure" || grep.as_ref().is_none_or(|g| r.key.contains(g.as_str()))) && seen.insert(r.clone()) {
+                if (r.tag == "closure" || grep.as_ref().is_none_or(|g| r.key.contains(g.as_str())))
+                    && seen.insert(r.clone())
+                {
                     out.push(r);
                 }
             }
@@ -251,8 +276,14 @@ fn throughput() {
     let warm = t.elapsed().as_secs_f64();
     println!(
         "{} root goals: cold {:.1} ms ({:.2} M goals/s, {} goal nodes, {:.0} k steps, child-lookup hit rate {:.1}%), warm {:.1} ms ({:.1} M/s)",
-        goals.len(), cold * 1e3, goals.len() as f64 / cold / 1e6, cold_stats.goals, cold_stats.steps as f64 / 1e3,
-        100.0 * cold_stats.hit_rate(), warm * 1e3, goals.len() as f64 / warm / 1e6
+        goals.len(),
+        cold * 1e3,
+        goals.len() as f64 / cold / 1e6,
+        cold_stats.goals,
+        cold_stats.steps as f64 / 1e3,
+        100.0 * cold_stats.hit_rate(),
+        warm * 1e3,
+        goals.len() as f64 / warm / 1e6
     );
     println!("{}", cold_stats.report());
     // All cores: every worker solves every goal (a stress of independent solvers), then a split of one workload.
@@ -271,7 +302,9 @@ fn throughput() {
     let par = t.elapsed().as_secs_f64();
     println!(
         "{n} workers x {reps} cold passes: {:.0} ms, {:.2} M goals/s total ({:.2} M/s per worker, includes one interner copy per worker)",
-        par * 1e3, (n * reps * goals.len()) as f64 / par / 1e6, (reps * goals.len()) as f64 / par / 1e6
+        par * 1e3,
+        (n * reps * goals.len()) as f64 / par / 1e6,
+        (reps * goals.len()) as f64 / par / 1e6
     );
 }
 
@@ -300,5 +333,8 @@ fn deep_goal_chains() {
     let sol = s.eval(display, &[t], 0);
     assert_ne!(sol.ans.status, Status::Ok);
     assert!(s.stats.depth_overflows > 0 || s.stats.overflows > 0);
-    println!("depth 5100: status {:?} why {:?}; depth-overflows {}", sol.ans.status, sol.ans.why, s.stats.depth_overflows);
+    println!(
+        "depth 5100: status {:?} why {:?}; depth-overflows {}",
+        sol.ans.status, sol.ans.why, s.stats.depth_overflows
+    );
 }

@@ -49,11 +49,25 @@ impl Stats {
     }
 
     pub fn report(&self) -> String {
-        let q = |c| format!("p50 {} p99 {} max {}", self.quantile(c, 0.5), self.quantile(c, 0.99), self.quantile(c, 1.0));
+        let q =
+            |c| format!("p50 {} p99 {} max {}", self.quantile(c, 0.5), self.quantile(c, 0.99), self.quantile(c, 1.0));
         format!(
             "roots {} (answered from cache {}), goals created {}, steps {}\n  child lookups {} hits {} ({:.1}%), of which from earlier roots {}\n  cycles {} overflows {} depth-overflows {}\n  steps/root: {}\n  queue depth/root: {}\n  rounds/root: {}\n  goals/root: {}",
-            self.roots, self.root_hits, self.goals, self.steps, self.lookups, self.hits, 100.0 * self.hit_rate(), self.hits_cross,
-            self.cycles, self.overflows, self.depth_overflows, q(0), q(1), q(2), q(3)
+            self.roots,
+            self.root_hits,
+            self.goals,
+            self.steps,
+            self.lookups,
+            self.hits,
+            100.0 * self.hit_rate(),
+            self.hits_cross,
+            self.cycles,
+            self.overflows,
+            self.depth_overflows,
+            q(0),
+            q(1),
+            q(2),
+            q(3)
         )
     }
 }

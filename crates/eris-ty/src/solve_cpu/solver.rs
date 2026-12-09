@@ -163,7 +163,8 @@ impl<'w> Solver<'w> {
         }
         match self.nodes[id as usize].st {
             St::Done => {
-                let (r, c, t) = (self.nodes[id as usize].rounds, self.nodes[id as usize].cyc, self.nodes[id as usize].taint);
+                let (r, c, t) =
+                    (self.nodes[id as usize].rounds, self.nodes[id as usize].cyc, self.nodes[id as usize].taint);
                 let m = &mut self.nodes[me as usize];
                 m.child_rounds = m.child_rounds.max(r);
                 m.cyc |= c;
@@ -201,7 +202,10 @@ impl<'w> Solver<'w> {
         n.ans = ans;
         n.st = St::Done;
         n.rounds = n.child_rounds + 1;
-        if ans.status == Status::No && n.taint == crate::consts::NONE && matches!(n.key.op(), op::TRAIT | op::EVAL | op::PROJ) {
+        if ans.status == Status::No
+            && n.taint == crate::consts::NONE
+            && matches!(n.key.op(), op::TRAIT | op::EVAL | op::PROJ)
+        {
             n.taint = if n.key.op() == op::PROJ { self.w.parent(n.key.def()) } else { n.key.def() };
         }
     }

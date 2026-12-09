@@ -40,15 +40,15 @@ pub struct Limits {
 
 impl Limits {
     /// Capacities from the arena size: the ratios measured on core+alloc+std (items 9.5% of the nodes, paths 17%,
-    /// defs 8.4%, containers 0.23%, imports 1%, entries 6.4%) with a margin, and floors for small inputs. Memory
+    /// defs 8.4%; with the item-position expansion of eris-front's std graph: items 11.9%, paths 22%, defs 10.8%, containers 0.23%, imports 1%, entries 6.4%) with a margin, and floors for small inputs. Memory
     /// matters: the driver wires every buffer a command buffer references (about 8 ms per 64 MiB), so capacities
     /// that are not tight cost milliseconds. An overflow is detected and the run repeated with doubled capacities.
     pub fn for_nodes(n: usize) -> Self {
         let f = |num: usize, den: usize, floor: usize| (n * num / den).max(floor);
         Limits {
-            items: f(1, 8, 256),
-            paths: f(1, 5, 256),
-            defs: f(1, 9, 256),
+            items: f(3, 20, 256),
+            paths: f(1, 4, 256),
+            defs: f(1, 8, 256),
             conts: f(1, 64, 64),
             imports: f(1, 60, 64),
             entries: f(1, 11, 256),

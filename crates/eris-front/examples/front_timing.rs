@@ -8,7 +8,7 @@ use eris_ty::dump::Dump;
 use eris_ty::solve_cpu::World as SWorld;
 use std::time::Instant;
 
-eris_gpu::boot_at_start!();
+eris_gpu::boot_at_start!(eris_front::specs);
 
 fn library() -> std::path::PathBuf {
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
@@ -27,7 +27,7 @@ fn main() {
     let r = &f.resolved;
     println!(
         "nodes {} (loaded {}, dead subtrees dropped {}), expansions {} in {} rounds, unresolved calls {}, diags {}, cfg_attr {:?}",
-        f.merged.head.len(),
+        f.merged.n,
         f.ld.n_nodes,
         f.merged.n_dead_dropped,
         f.ex.expansions.len(),
@@ -46,6 +46,33 @@ fn main() {
         r.status.as_slice()[st::DUPLICATES],
         r.status.as_slice()[st::OVERFLOW]
     );
+    if std::env::var_os("ERIS_FRONT_ROUNDS").is_some() {
+        for r in &f.ex.stats {
+            println!("round {r:?}");
+        }
+    }
+    println!(
+        "tokens {} (loaded {}), src base {} ext {}, arena {} (loaded {})",
+        f.ex.toks.len(),
+        f.ld.n_tokens,
+        f.ex.src.base.len(),
+        f.ex.src.ext.len(),
+        f.ex.arena.len(),
+        f.ld.n_nodes
+    );
+    println!(
+        "resolve counts (limit at 1x nodes): items {} paths {} defs {} conts {} imports {} entries {} of {} nodes",
+        r.n(slot::ITEMS),
+        r.n(slot::PATHS),
+        r.n(slot::DEFS),
+        r.n(slot::CONTS),
+        r.n(slot::IMPORTS),
+        r.n(slot::ENTRIES),
+        f.merged.n
+    );
+    println!("scratch after collect: {:?}", f.ctx.scratch_stats());
+    println!("resolve stats: {:?}", f.resolved.stats);
+    println!("collect stats: {:?}", f.lowered.stats);
     let kinds = |k: eris_load::output::FileKind| f.ld.files.iter().filter(|x| x.kind == k).count();
     use eris_load::output::FileKind::*;
     println!(

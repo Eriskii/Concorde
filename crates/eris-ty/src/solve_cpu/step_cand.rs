@@ -44,7 +44,12 @@ impl Solver<'_> {
         let mut kids = Vec::new();
         let mut seen: FxMap<u32, ()> = FxMap::default();
         while let Some(x) = stack.pop() {
-            if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.tcx.flags(x) & tf::HAS_INFER == 0 || seen.insert(x, ()).is_some() {
+            if x == UNSET
+                || x == 0
+                || x & CONST_TAG != 0
+                || self.tcx.flags(x) & tf::HAS_INFER == 0
+                || seen.insert(x, ()).is_some()
+            {
                 continue;
             }
             if let Some((v, _)) = self.tcx.as_infer(x) {
@@ -59,8 +64,7 @@ impl Solver<'_> {
     }
 
     fn has_local_var(&self, t: u32, ng: u32) -> bool {
-        t != UNSET
-            && self.tcx.any_node(t, tf::HAS_INFER, &|tcx, x| matches!(tcx.as_infer(x), Some((v, _)) if v >= ng))
+        t != UNSET && self.tcx.any_node(t, tf::HAS_INFER, &|tcx, x| matches!(tcx.as_infer(x), Some((v, _)) if v >= ng))
     }
 
     fn init_cand(&mut self, g: u32) -> Result<Box<CandWork>, Answer> {
@@ -71,7 +75,8 @@ impl Solver<'_> {
         let (tr, env) = (tkey.def(), tkey.0[2]);
         let goal = self.tcx.list(tkey.0[1]).to_vec();
         let ng = self.max_var(&goal);
-        let mut w = CandWork { ng, np: 0, st: UState::new(0), obls: Vec::new(), done: Vec::new(), last: Vec::new(), cand, env };
+        let mut w =
+            CandWork { ng, np: 0, st: UState::new(0), obls: Vec::new(), done: Vec::new(), last: Vec::new(), cand, env };
         match cand.kind {
             CandKind::Impl => {
                 let Some(mut st) = self.match_impl(cand.id, &goal) else { return Err(Answer::of(Status::No)) };
@@ -195,7 +200,15 @@ impl Solver<'_> {
             return Answer::err(Why::Unbound);
         }
         let args_l = if args.is_empty() { EMPTY_LIST } else { self.tcx.intern_list(&args) };
-        Answer { status, cand: w.cand.kind, rec: w.cand.id, args: args_l, binds: binds_l, flags: af::EVALUATED, ..Default::default() }
+        Answer {
+            status,
+            cand: w.cand.kind,
+            rec: w.cand.id,
+            args: args_l,
+            binds: binds_l,
+            flags: af::EVALUATED,
+            ..Default::default()
+        }
     }
 
     /// Binds the variables an answer (over canonical variables) reports.
@@ -237,7 +250,11 @@ impl Solver<'_> {
                     None => OblRes::Wait,
                     Some((_, a)) => match a.status {
                         Status::Ok | Status::Rigid => {
-                            if self.apply_binds(w, &a, &vars) { OblRes::Done } else { OblRes::Fail(Answer::of(Status::No)) }
+                            if self.apply_binds(w, &a, &vars) {
+                                OblRes::Done
+                            } else {
+                                OblRes::Fail(Answer::of(Status::No))
+                            }
                         }
                         Status::Ambig | Status::None => OblRes::Stuck,
                         Status::No => OblRes::Fail(Answer::of(Status::No)),
@@ -250,7 +267,11 @@ impl Solver<'_> {
                 let e = self.tcx.ent(al);
                 if e[0] != tk::ALIAS_PROJ {
                     let t = self.resolved(w, term);
-                    return if unify_tgt(&self.tcx, al, t, &mut w.st) { OblRes::Done } else { OblRes::Fail(Answer::of(Status::No)) };
+                    return if unify_tgt(&self.tcx, al, t, &mut w.st) {
+                        OblRes::Done
+                    } else {
+                        OblRes::Fail(Answer::of(Status::No))
+                    };
                 }
                 let elems = self.tcx.list(e[2]).to_vec();
                 if self.tcx.as_infer(elems[0]).is_some() {
@@ -266,7 +287,11 @@ impl Solver<'_> {
                             let got = self.tcx.uncanon(a.term, &vars);
                             let got = self.resolved(w, got);
                             let want = self.resolved(w, term);
-                            if unify_tgt(&self.tcx, got, want, &mut w.st) { OblRes::Done } else { OblRes::Fail(Answer::of(Status::No)) }
+                            if unify_tgt(&self.tcx, got, want, &mut w.st) {
+                                OblRes::Done
+                            } else {
+                                OblRes::Fail(Answer::of(Status::No))
+                            }
                         }
                         Status::Ambig | Status::None => OblRes::Stuck,
                         Status::No => OblRes::Fail(Answer::of(Status::No)),
@@ -283,7 +308,9 @@ impl Solver<'_> {
                         let key = Key([op::NORM << 24, canon[0], w.env, 0]);
                         match self.child(g, key, &mut w.last[i][s]) {
                             None => return OblRes::Wait,
-                            Some((_, a)) if a.status == Status::Ok || a.status == Status::Rigid => side[s] = self.tcx.uncanon(a.term, &vars),
+                            Some((_, a)) if a.status == Status::Ok || a.status == Status::Rigid => {
+                                side[s] = self.tcx.uncanon(a.term, &vars)
+                            }
                             Some(_) => return OblRes::Fail(Answer::err(Why::Child)),
                         }
                     }

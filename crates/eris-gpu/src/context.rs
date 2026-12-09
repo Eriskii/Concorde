@@ -20,8 +20,8 @@ use objc2_metal::{
 use crate::boot::{self, BootGpu};
 pub use crate::buffer::GpuBuffer;
 use crate::build::{Libraries, LibrarySpec};
-use crate::guard;
 use crate::device::select_device;
+use crate::guard;
 use crate::registry::{LibraryReport, format_report};
 use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
 
@@ -366,9 +366,9 @@ impl MetalContext {
     }
 
     pub fn alloc_zeroed<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {
-        let mut buf = self.alloc_buffer::<T>(len)?;
-        buf.zero();
-        Ok(buf)
+        // `newBufferWithLength` documents zero-filled storage; a memset here would only fault every page in on the CPU
+        // (about 1.7 ms for the 30 MB of eris-ty's tables) before the GPU touches it.
+        self.alloc_buffer::<T>(len)
     }
 
     pub fn upload_slice<T: Copy>(&self, data: &[T]) -> Result<GpuBuffer<T>, String> {

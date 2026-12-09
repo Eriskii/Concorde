@@ -3,7 +3,6 @@
 use crate::consts::ty;
 use std::collections::HashMap;
 
-
 /// Resolution of def paths: ADTs and foreign types, traits and fns, assoc items by `trait path::Name`.
 pub trait Paths {
     fn adt(&self, path: &str) -> Option<(u32, bool)>;
@@ -27,7 +26,12 @@ pub enum Node {
     Foreign(u32),
     FnDef(u32, Vec<usize>),
     Proj(u32, Vec<usize>),
-    Dyn { principal: u32, autos: Vec<u32>, args: Vec<usize>, binds: Vec<(u32, usize)> },
+    Dyn {
+        principal: u32,
+        autos: Vec<u32>,
+        args: Vec<usize>,
+        binds: Vec<(u32, usize)>,
+    },
     /// `(stand-in def, kind, parent args, signature, upvars)`
     Closure(u32, u32, Vec<usize>, usize, usize),
 }
@@ -51,7 +55,6 @@ impl Ast {
     }
 }
 
-
 pub const PRIMS: [(&str, u32); 19] = [
     ("bool", ty::BOOL),
     ("char", ty::CHAR),
@@ -73,4 +76,3 @@ pub const PRIMS: [(&str, u32); 19] = [
     ("f64", ty::FLOAT0 + 2),
     ("f128", ty::FLOAT0 + 3),
 ];
-

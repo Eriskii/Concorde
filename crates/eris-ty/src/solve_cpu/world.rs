@@ -100,7 +100,9 @@ impl World {
 
     /// Trait segment bounds: exact-key range and blanket range in `tent` for `(trait, simp)`.
     pub fn impls_for(&self, trait_def: u32, simp: u32) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
-        let Some(seg) = self.tseg.get(trait_def as usize).copied().filter(|s| s[0] != NONE) else { return (0..0, 0..0) };
+        let Some(seg) = self.tseg.get(trait_def as usize).copied().filter(|s| s[0] != NONE) else {
+            return (0..0, 0..0);
+        };
         let hi = seg[2] as usize;
         let lo = seg[0] as usize;
         let exact = if simp == u32::MAX {

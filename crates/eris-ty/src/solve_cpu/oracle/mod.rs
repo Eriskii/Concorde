@@ -215,7 +215,11 @@ impl Names for HNames<'_> {
     }
 
     fn def_path(&self, def: u32) -> String {
-        if def >= self.base { self.fake.get((def - self.base) as usize).cloned().unwrap_or_default() } else { self.d.path(def) }
+        if def >= self.base {
+            self.fake.get((def - self.base) as usize).cloned().unwrap_or_default()
+        } else {
+            self.d.path(def)
+        }
     }
 
     fn def_name(&self, def: u32) -> String {

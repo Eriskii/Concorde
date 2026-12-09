@@ -42,7 +42,11 @@ impl Harness<'_> {
     /// Category label: a mismatch whose dependency tree answered `No` for a trait with macro-made impls is
     /// probably caused by the missing impls.
     fn lab(&self, taint: u32, cat: String) -> String {
-        if taint != crate::consts::NONE && self.macro_traits.contains(&taint) { format!("[macro-made dependency] {cat}") } else { cat }
+        if taint != crate::consts::NONE && self.macro_traits.contains(&taint) {
+            format!("[macro-made dependency] {cat}")
+        } else {
+            cat
+        }
     }
 
     fn why_cat(&self, s: Status, why: Why) -> String {
@@ -61,7 +65,8 @@ impl Harness<'_> {
         self.paths.add_closures(recs);
         let mut rep = Report::default();
         let mut ast = Ast::default();
-        self.sel_macro = recs.iter().filter(|r| r.tag == "sel" && self.oracle_impl_macro(r)).map(|r| r.key.clone()).collect();
+        self.sel_macro =
+            recs.iter().filter(|r| r.tag == "sel" && self.oracle_impl_macro(r)).map(|r| r.key.clone()).collect();
         let mut pend: Vec<Pending> = Vec::new();
         let mut roots: Vec<usize> = Vec::new();
         for (ri, r) in recs.iter().enumerate() {
@@ -71,7 +76,9 @@ impl Harness<'_> {
             };
             let parsed = match tag {
                 "call" => self.parse_inst(&r.key, &mut ast).map(|(d, a)| (d, a, 0u8)),
-                _ => Parser::new(&r.key, &self.paths, &mut ast).proj_parts().map(|(d, a)| (d, a, if tag == "sel" { 1 } else { 2 })),
+                _ => Parser::new(&r.key, &self.paths, &mut ast)
+                    .proj_parts()
+                    .map(|(d, a)| (d, a, if tag == "sel" { 1 } else { 2 })),
             };
             match parsed {
                 Ok((Some(def), nodes, kind)) => {
@@ -152,7 +159,9 @@ impl Harness<'_> {
                 let args = self.list_text(a.args);
                 let macro_made = self.oracle_impl_macro(r);
                 if imp != r.field("impl") && macro_made {
-                    rep.fail("sel", "oracle impl is macro-made, ours picked another impl", || format!("{} ours {imp} oracle {}", r.key, r.field("impl")))
+                    rep.fail("sel", "oracle impl is macro-made, ours picked another impl", || {
+                        format!("{} ours {imp} oracle {}", r.key, r.field("impl"))
+                    })
                 } else if imp != r.field("impl") {
                     let cat = self.lab(sol.taint, "different impl".into());
                     rep.fail("sel", cat, || format!("{} ours {imp} oracle {}", r.key, r.field("impl")))
@@ -187,7 +196,10 @@ impl Harness<'_> {
             let cat = self.lab(sol.taint, self.why_cat(a.status, a.why));
             return rep.fail("proj", cat, || r.key.clone());
         }
-        let ours = { let n = self.names(); self.printer(&n).ty(a.term) };
+        let ours = {
+            let n = self.names();
+            self.printer(&n).ty(a.term)
+        };
         if ours == r.field("ty") {
             rep.ok("proj")
         } else {
@@ -200,36 +212,63 @@ impl Harness<'_> {
         let (want, wkind) = (r.field("inst"), r.field("kind"));
         let macro_made = self.oracle_impl_macro(r);
         let taint = self.s.last_taint;
-        let tag = |m: bool, s: &str| if m { "oracle impl is macro-made, ours differs".to_string() } else { self.lab(taint, s.to_string()) };
+        let tag = |m: bool, s: &str| {
+            if m { "oracle impl is macro-made, ours differs".to_string() } else { self.lab(taint, s.to_string()) }
+        };
         match inst {
             Instance::Item { def, args: a } => {
                 let ours = self.instance_text(*def, a);
-                let default_chosen = self.w.parent(*def) != crate::consts::NONE && self.w.kind(self.w.parent(*def)) == eris_resolve::consts::dk::TRAIT;
+                let default_chosen = self.w.parent(*def) != crate::consts::NONE
+                    && self.w.kind(self.w.parent(*def)) == eris_resolve::consts::dk::TRAIT;
                 if ours == want && wkind == "item" {
                     rep.ok("call")
                 } else if default_chosen && r.field("impl") != "-" {
-                    rep.fail("call", tag(macro_made, "trait default chosen, oracle uses an impl item (item missing in our headers?)"), || format!("{} ours {ours} oracle {want}", r.key))
+                    rep.fail(
+                        "call",
+                        tag(
+                            macro_made,
+                            "trait default chosen, oracle uses an impl item (item missing in our headers?)",
+                        ),
+                        || format!("{} ours {ours} oracle {want}", r.key),
+                    )
                 } else {
-                    rep.fail("call", tag(macro_made, "different instance"), || format!("{} ours {ours} oracle {want} ({wkind})", r.key))
+                    rep.fail("call", tag(macro_made, "different instance"), || {
+                        format!("{} ours {ours} oracle {want} ({wkind})", r.key)
+                    })
                 }
             }
             Instance::Virtual { slot, .. } => {
                 if wkind == format!("virtual#{slot}") {
                     rep.ok("call")
                 } else {
-                    rep.fail("call", "different virtual slot", || format!("{} ours virtual#{slot} oracle {wkind}", r.key))
+                    rep.fail("call", "different virtual slot", || {
+                        format!("{} ours virtual#{slot} oracle {wkind}", r.key)
+                    })
                 }
             }
             Instance::Shim { method, args: a, builtin } => {
-                let ours = format!("{}({})", self.instance_text(*method, a), { let n = self.names(); self.printer(&n).ty(a[0]) });
+                let ours = format!("{}({})", self.instance_text(*method, a), {
+                    let n = self.names();
+                    self.printer(&n).ty(a[0])
+                });
                 if *builtin == "fn_ptr" && wkind == "shim:fn_ptr" {
-                    if ours == want { rep.ok("call") } else { rep.fail("call", "different shim text", || format!("{} ours {ours} oracle {want}", r.key)) }
+                    if ours == want {
+                        rep.ok("call")
+                    } else {
+                        rep.fail("call", "different shim text", || format!("{} ours {ours} oracle {want}", r.key))
+                    }
                 } else {
-                    rep.fail("call", format!("builtin shim not modelled ({builtin} vs oracle {wkind})"), || r.key.clone())
+                    rep.fail("call", format!("builtin shim not modelled ({builtin} vs oracle {wkind})"), || {
+                        r.key.clone()
+                    })
                 }
             }
             Instance::Unresolved(s, why) => {
-                let cat = if macro_made { "oracle impl is macro-made (absent from our headers)".to_string() } else { self.lab(taint, format!("{} (oracle kind {wkind})", self.why_cat(*s, *why))) };
+                let cat = if macro_made {
+                    "oracle impl is macro-made (absent from our headers)".to_string()
+                } else {
+                    self.lab(taint, format!("{} (oracle kind {wkind})", self.why_cat(*s, *why)))
+                };
                 let _ = args;
                 rep.fail("call", cat, || r.key.clone())
             }

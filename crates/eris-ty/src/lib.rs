@@ -135,6 +135,21 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     Ok(())
 }
 
+/// The specs `register` declares, with `'static` sources (built once and leaked), for `boot_at_start!`: the libraries
+/// are compiled and their pipelines created on boot threads as soon as the device exists. `skip` leaves out labels
+/// the caller never runs.
+pub fn specs(skip: &[&str]) -> Vec<LibrarySpec<'static>> {
+    let h: &'static str = Box::leak(header::msl_header().into_boxed_str());
+    LIBS.iter()
+        .filter(|l| !skip.contains(&l.label))
+        .map(|lib| {
+            let mut sources: Vec<(&'static str, &'static str)> = vec![("header", h)];
+            sources.extend_from_slice(lib.shaders);
+            LibrarySpec { label: lib.label, sources: Box::leak(sources.into_boxed_slice()), kernels: lib.kernels }
+        })
+        .collect()
+}
+
 /// Names of every kernel, for prewarming.
 pub fn kernel_names() -> Vec<&'static str> {
     LIBS.iter().flat_map(|l| l.kernels.iter().copied()).collect()

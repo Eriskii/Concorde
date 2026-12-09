@@ -6,9 +6,9 @@
 
 use super::goal::*;
 use super::solver::{Solver, Step, Work};
+use super::tcx::FxMap;
 use super::unify::{UState, unify_args};
 use crate::consts::{EMPTY_LIST, UNSET, tk};
-use super::tcx::FxMap;
 
 pub(crate) struct TraitWork {
     pub cands: Vec<Cand>,
@@ -26,7 +26,8 @@ impl Solver<'_> {
                 conv[k] = self.tcx.subst(conv[k], &st.pbind);
             }
         }
-        let b: Vec<u32> = (0..ng).map(|k| if conv[k] == UNSET { UNSET } else { self.tcx.resolve(conv[k], &conv) }).collect();
+        let b: Vec<u32> =
+            (0..ng).map(|k| if conv[k] == UNSET { UNSET } else { self.tcx.resolve(conv[k], &conv) }).collect();
         if b.iter().all(|&x| x == UNSET) { 0 } else { self.tcx.intern_list(&b) }
     }
 
@@ -70,7 +71,12 @@ impl Solver<'_> {
                     return Step::Done(Answer::err(Why::Unsupported));
                 }
                 if self.is_auto(tr) {
-                    return Step::Done(Answer { status: Status::Ok, cand: CandKind::Auto, flags: af::AUTO_ASSUMED, ..Default::default() });
+                    return Step::Done(Answer {
+                        status: Status::Ok,
+                        cand: CandKind::Auto,
+                        flags: af::AUTO_ASSUMED,
+                        ..Default::default()
+                    });
                 }
                 let asm = self.assemble(tr, &goal, env);
                 if asm.neg || asm.cands.is_empty() {
@@ -81,7 +87,12 @@ impl Solver<'_> {
                         return Step::Done(a);
                     }
                 }
-                Box::new(TraitWork { last: vec![None; asm.cands.len()], cands: asm.cands, reserved: asm.reserved, spec_last: Vec::new() })
+                Box::new(TraitWork {
+                    last: vec![None; asm.cands.len()],
+                    cands: asm.cands,
+                    reserved: asm.reserved,
+                    spec_last: Vec::new(),
+                })
             }
         };
         let mut evals: Vec<Option<Answer>> = Vec::new();
@@ -111,7 +122,11 @@ impl Solver<'_> {
             }
         }
         if alive.is_empty() {
-            return Step::Done(if any_err { Answer::err(Why::Child) } else { Answer::of(if tw.reserved { Status::Ambig } else { Status::No }) });
+            return Step::Done(if any_err {
+                Answer::err(Why::Child)
+            } else {
+                Answer::of(if tw.reserved { Status::Ambig } else { Status::No })
+            });
         }
         if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
             self.nodes[g as usize].work = Work::Trait(tw);
@@ -129,8 +144,15 @@ impl Solver<'_> {
             }
         }
         Step::Done(match e {
-            Some(a) => Answer { flags: if a.status == Status::Ok { af::EVALUATED } else { 0 }, status: Status::Ok, ..a },
-            None => self.lone(&goal, c, env).unwrap_or(Answer { status: Status::Ok, cand: c.kind, rec: c.id, ..Default::default() }),
+            Some(a) => {
+                Answer { flags: if a.status == Status::Ok { af::EVALUATED } else { 0 }, status: Status::Ok, ..a }
+            }
+            None => self.lone(&goal, c, env).unwrap_or(Answer {
+                status: Status::Ok,
+                cand: c.kind,
+                rec: c.id,
+                ..Default::default()
+            }),
         })
     }
 
@@ -138,7 +160,12 @@ impl Solver<'_> {
         let key = self.nodes[g as usize].key;
         let mut tw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
             Work::Trait(t) => t,
-            _ => Box::new(TraitWork { cands: Vec::new(), last: vec![None, None], reserved: false, spec_last: Vec::new() }),
+            _ => Box::new(TraitWork {
+                cands: Vec::new(),
+                last: vec![None, None],
+                reserved: false,
+                spec_last: Vec::new(),
+            }),
         };
         let tkey = Key([super::goal::op::TRAIT << 24 | key.def(), key.0[1], key.0[2], 0]);
         let Some((tid, sel)) = self.child(g, tkey, &mut tw.last[0]) else {

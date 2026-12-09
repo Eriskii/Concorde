@@ -47,6 +47,11 @@ impl<T: Copy> GpuBuffer<T> {
         self.len == 0
     }
 
+    /// Shortens the view to `len` elements (the memory stays; for a buffer allocated at an upper bound).
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
     pub fn byte_len(&self) -> usize {
         self.len * std::mem::size_of::<T>()
     }

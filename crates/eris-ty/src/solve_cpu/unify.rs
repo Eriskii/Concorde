@@ -212,13 +212,22 @@ fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
             tk::PARAM => return false,
             tk::ERROR => continue,
             tk::FOREIGN | tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => return false,
-            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE if pe[1] != te[1] => return false,
+            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE
+                if pe[1] != te[1] =>
+            {
+                return false;
+            }
             tk::FN_PTR if tcx.list(pe[1])[0] != tcx.list(te[1])[0] => return false,
             tk::DYN => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
                 let (dp, dt) = (dyn_parts(lp), dyn_parts(lt));
-                let same_binds = dp.binds.len() == dt.binds.len() && lp[dp.binds.clone()].chunks(2).zip(lt[dt.binds.clone()].chunks(2)).all(|(a, b)| a[0] == b[0]);
-                if dp.principal != dt.principal || lp[dp.autos.clone()] != lt[dt.autos.clone()] || dp.args.len() != dt.args.len() || !same_binds {
+                let same_binds = dp.binds.len() == dt.binds.len()
+                    && lp[dp.binds.clone()].chunks(2).zip(lt[dt.binds.clone()].chunks(2)).all(|(a, b)| a[0] == b[0]);
+                if dp.principal != dt.principal
+                    || lp[dp.autos.clone()] != lt[dt.autos.clone()]
+                    || dp.args.len() != dt.args.len()
+                    || !same_binds
+                {
                     return false;
                 }
             }

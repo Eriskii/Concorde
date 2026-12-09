@@ -64,7 +64,9 @@ impl Solver<'_> {
 
     /// Whether `t` mentions something that may be unsized (a type argument of a struct that could be `?Sized`).
     fn maybe_unsized(&self, t: u32) -> bool {
-        self.tcx.any_node(t, u32::MAX, &|tcx, x| matches!(tcx.kind(x), tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN | tk::PARAM | tk::ALIAS_PROJ | tk::INFER))
+        self.tcx.any_node(t, u32::MAX, &|tcx, x| {
+            matches!(tcx.kind(x), tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN | tk::PARAM | tk::ALIAS_PROJ | tk::INFER)
+        })
     }
 
     /// The builtin impl of lang trait `lkind` for `goal = [Self, args..]`: `Some(nested obligations)` if one exists.
@@ -79,8 +81,21 @@ impl Solver<'_> {
             lk::META_SIZED | lk::SIZED => {
                 let unsized_ok = lkind == lk::META_SIZED;
                 match kind {
-                    tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::NEVER | tk::REF | tk::REF_MUT | tk::PTR_CONST
-                    | tk::PTR_MUT | tk::FN_DEF | tk::FN_PTR | tk::CLOSURE | tk::ARRAY | tk::ERROR => yes,
+                    tk::INT
+                    | tk::UINT
+                    | tk::FLOAT
+                    | tk::BOOL
+                    | tk::CHAR
+                    | tk::NEVER
+                    | tk::REF
+                    | tk::REF_MUT
+                    | tk::PTR_CONST
+                    | tk::PTR_MUT
+                    | tk::FN_DEF
+                    | tk::FN_PTR
+                    | tk::CLOSURE
+                    | tk::ARRAY
+                    | tk::ERROR => yes,
                     tk::STR | tk::SLICE | tk::DYN => unsized_ok.then(Vec::new),
                     tk::TUPLE => {
                         let l = self.tcx.list(e[1]);
@@ -110,7 +125,9 @@ impl Solver<'_> {
                 let me_trait = trait_of(self, lkind);
                 match kind {
                     tk::FN_DEF | tk::FN_PTR | tk::ERROR => yes,
-                    tk::TUPLE => Some(self.tcx.list(e[1]).iter().map(|&x| Obl::Trait { def: me_trait, args: vec![x] }).collect()),
+                    tk::TUPLE => {
+                        Some(self.tcx.list(e[1]).iter().map(|&x| Obl::Trait { def: me_trait, args: vec![x] }).collect())
+                    }
                     tk::CLOSURE => {
                         let up = *self.tcx.list(e[2]).last()?;
                         Some(vec![Obl::Trait { def: me_trait, args: vec![up] }])

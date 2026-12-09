@@ -5,9 +5,18 @@ use crate::cx::{Adj, Chk};
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{tk, ty};
+use concorde_ty::print::Printer;
 use concorde_ty::solve_cpu::Status;
 
 impl Chk<'_> {
+    /// Does the block node `g` end in a tail expression (rustc then types it by the coercion of the tail)?
+    pub fn block_has_tail(&self, g: u32) -> bool {
+        let bi = self.body_of(g);
+        let b = self.bodies[bi];
+        let n = g - self.bi[bi].base;
+        b.kids(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+    }
+
     pub fn record_adj(&mut self, node: u32, a: Adj) {
         if node != NONE {
             self.adj.entry(node).or_default().push(a);
@@ -51,6 +60,11 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let from = self.shallow(p.a);
+        if std::env::var_os("ECHK_COERCE").is_some() {
+            let (a, b) = (self.resolve(p.a), self.resolve(p.b));
+            let pr = Printer::new(self.s.tcx.view(), self.f);
+            eprintln!("coerce node {} phase {} from {} to {}", p.node, self.phase, pr.ty(a), pr.ty(b));
+        }
         if self.is_infer(from) {
             // Both sides unknown, or only the target known: the source decides when it is known.
             if self.phase >= 1 {
@@ -59,6 +73,11 @@ impl Chk<'_> {
             }
             // A class variable meeting a concrete numeric type is just a unification.
             let to = self.shallow(p.b);
+            // A literal's class variable meeting a still unknown target: nothing but unification can happen.
+            if matches!(self.ent(from)[2], 1 | 2) && self.is_unresolved_var(to) {
+                self.unify(p.a, p.b);
+                return Fire::Done;
+            }
             if !self.is_infer(to)
                 && matches!(self.ent(from)[2], 1 | 2)
                 && !matches!(self.kind(to), tk::REF | tk::REF_MUT | tk::ADT)
@@ -81,6 +100,9 @@ impl Chk<'_> {
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
         if fk == tk::NEVER {
+            if self.node_kind(p.node) == k::E_BLOCK && !self.is_infer(to) && self.block_has_tail(p.node) {
+                self.never_to.insert(p.node, p.b);
+            }
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }
@@ -90,43 +112,57 @@ impl Chk<'_> {
         }
         match (fk, tk_) {
             (tk::REF | tk::REF_MUT, tk::REF | tk::REF_MUT) => {
+                // rustc reborrows: `deref(builtin)` of the reference, then the autoref (`borrow`) of the target's mutability.
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
-                if fk == tk::REF_MUT && tk_ == tk::REF {
-                    self.record_adj(p.node, Adj::Deref { overloaded: false });
-                    self.record_adj(p.node, Adj::Borrow { mutable: false });
-                }
+                let m = tk_ == tk::REF_MUT;
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
-                if self.heads_compatible(sa, sb) && !(self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE) {
+                let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
+                if self.heads_compatible(sa, sb) && !arr_slice {
                     self.unify(a, b);
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: m });
                     return Fire::Done;
                 }
                 // Unsize: `&[T; N]` to `&[T]`, `&T` to `&dyn Trait`.
-                if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
+                if arr_slice {
                     let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
                     self.unify(ea, eb);
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: m });
                     self.record_adj(p.node, Adj::Unsize);
                     return Fire::Done;
                 }
                 if self.kind(sb) == tk::DYN {
+                    self.unsize_hint(bi, sa, sb);
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: m });
                     self.record_adj(p.node, Adj::Unsize);
                     return Fire::Done;
                 }
                 // Deref coercion: step through `a` until a head matches `b`.
                 let mut cur = self.resolve(sa);
+                let mut steps = vec![Adj::Deref { overloaded: false }];
                 for _ in 0..8 {
                     let Some((n, ov)) = self.deref_step(bi, cur) else { break };
                     let n = self.resolve(n);
                     let sn = self.shallow(n);
-                    self.record_adj(p.node, Adj::Deref { overloaded: ov });
+                    steps.push(Adj::Deref { overloaded: ov });
                     if self.heads_compatible(sn, sb) {
                         self.unify(n, b);
-                        self.record_adj(p.node, Adj::Borrow { mutable: tk_ == tk::REF_MUT });
+                        steps.push(Adj::Borrow { mutable: m });
+                        for s in steps {
+                            self.record_adj(p.node, s);
+                        }
                         return Fire::Done;
                     }
                     if self.kind(sn) == tk::ARRAY && self.kind(sb) == tk::SLICE {
                         let (ea, eb) = (self.ent(sn)[1], self.ent(sb)[1]);
                         self.unify(ea, eb);
-                        self.record_adj(p.node, Adj::Unsize);
+                        steps.push(Adj::Borrow { mutable: m });
+                        steps.push(Adj::Unsize);
+                        for s in steps {
+                            self.record_adj(p.node, s);
+                        }
                         return Fire::Done;
                     }
                     cur = sn;
@@ -168,12 +204,28 @@ impl Chk<'_> {
                 Fire::Done
             }
             (_, tk::DYN) | (tk::ADT, tk::ADT) if self.is_unsize_adt(from, to) => {
+                let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
+                let (sx, sy) = (self.shallow(x), self.shallow(y));
+                self.unsize_hint(bi, sx, sy);
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
             _ => {
                 self.unify(from, to);
                 Fire::Done
+            }
+        }
+    }
+
+    /// A closure unsized to `dyn Fn*(A) -> R`: the object type is the closure's expected signature (rustc deduces it
+    /// from the expected type), so selecting `closure: Unsize<dyn ..>` binds the parameter and return types.
+    fn unsize_hint(&mut self, bi: usize, from: u32, to: u32) {
+        if self.kind(from) == tk::CLOSURE {
+            let tr = self.f.lookup("core::marker::Unsize");
+            if tr != u32::MAX {
+                self.use_eval = true;
+                let _ = self.solve_trait(bi, tr, &[from, to], true);
+                self.use_eval = false;
             }
         }
     }
@@ -232,27 +284,6 @@ impl Chk<'_> {
                 self.stats.mismatches += 1;
                 Fire::Done
             }
-        }
-    }
-
-    pub fn fire_oblig(&mut self, i: usize) -> Fire {
-        let p = self.pend[i];
-        let bi = p.body as usize;
-        let args = self.list(p.b);
-        // A class variable (`{integer}`) is a good enough self type: only the integer impls can match.
-        if self.is_unresolved_var(args[0]) {
-            return Fire::Wait;
-        }
-        let fp = self.fingerprint(&args);
-        if self.pend[i].seen == fp {
-            return Fire::Wait;
-        }
-        match self.solve_trait(bi, p.a, &args, true) {
-            Status::Ambig => {
-                self.pend[i].seen = fp;
-                Fire::Wait
-            }
-            _ => Fire::Done,
         }
     }
 

@@ -43,5 +43,8 @@ fn body(dir: std::path::PathBuf) {
     assert!(rep.bodies_compared >= 200, "only {} bodies compared", rep.bodies_compared);
     let (exact, bad): (usize, usize) = rep.by_kind.values().fold((0, 0), |a, v| (a.0 + v[0], a.1 + v[1]));
     assert!(exact * 100 >= (exact + bad) * 93, "fidelity fell below 93%: {exact} exact, {bad} wrong");
+    // Closure kinds and captures (rustc 2021 disjoint captures) against the oracle's `closure` / `capture` records.
+    let c = rep.cl;
+    assert!(c[0] < 20 || (c[1] * 100 >= c[0] * 90 && c[2] * 100 >= c[0] * 85), "closure fidelity fell: {c:?}");
     assert!(!r.stats.budget_overflow, "a round or unification budget overflowed");
 }

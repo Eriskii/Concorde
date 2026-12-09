@@ -13,17 +13,17 @@ pub struct PathQ {
 
 /// Segment words of a path node (`E_PATH`, `TY_PATH`, `PAT_PATH`), `None` for qualified paths.
 pub fn path_words(b: &Body, n: u32) -> Option<Vec<u32>> {
-    if b.fl(n) & k::F_QSELF != 0 {
+    // A qualified path queries its trait path (the first `payload` segments), if it has one.
+    let qself = b.fl(n) & k::F_QSELF != 0;
+    let take = if qself { b.payload[n as usize] as usize } else { usize::MAX };
+    if qself && take == 0 {
         return None;
     }
     let mut w = vec![];
     if b.fl(n) & k::F_GLOBAL != 0 {
         w.push(seg::ROOT);
     }
-    for c in b.children(n) {
-        if b.kind[c as usize] != k::PATH_SEG {
-            continue;
-        }
+    for c in b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).take(take) {
         let p = b.payload[c as usize];
         w.push(match p {
             x if x == concorde_lex::sym::KW_CRATE => seg::CRATE,
@@ -60,6 +60,7 @@ impl<'a> Walker<'a> {
 
     fn query(&mut self, n: u32, ns: u32) {
         if let Some(segs) = path_words(self.b, n) {
+            let ns = if self.b.fl(n) & k::F_QSELF != 0 { NS_TYPE } else { ns };
             self.queries.push(PathQ { node: n, segs, ns });
         }
     }
@@ -212,7 +213,7 @@ impl<'a> Walker<'a> {
                 }
                 self.kids_all(n);
             }
-            k::TY_PATH => {
+            k::TY_PATH | k::TRAIT_BOUND => {
                 self.query(n, NS_TYPE);
                 self.kids_all(n);
             }

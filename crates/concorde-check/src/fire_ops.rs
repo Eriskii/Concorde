@@ -69,7 +69,7 @@ impl Chk<'_> {
             };
             if let Some(ft) = ft {
                 for &(_, ov) in steps.iter().take(si + 1).skip(1) {
-                    self.record_adj(p.node, Adj::Deref { overloaded: ov });
+                    self.record_adj(base + bse, Adj::Deref { overloaded: ov });
                 }
                 let t = self.ty[p.node as usize];
                 self.unify(t, ft);
@@ -110,7 +110,7 @@ impl Chk<'_> {
                 let e = self.ent(s)[1];
                 self.unify(t, e);
                 for &(_, ov) in steps.iter().take(si + 1).skip(1) {
-                    self.record_adj(p.node, Adj::Deref { overloaded: ov });
+                    self.record_adj(base + kids[0], Adj::Deref { overloaded: ov });
                 }
                 return Fire::Done;
             }
@@ -131,7 +131,7 @@ impl Chk<'_> {
                     self.push_proj(bi, alias, out);
                     self.unify(t, out);
                     for &(_, ov) in steps.iter().take(si + 1).skip(1) {
-                        self.record_adj(p.node, Adj::Deref { overloaded: ov });
+                        self.record_adj(base + kids[0], Adj::Deref { overloaded: ov });
                     }
                     return Fire::Done;
                 }

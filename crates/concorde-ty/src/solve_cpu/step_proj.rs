@@ -124,6 +124,12 @@ impl Solver<'_> {
                 }
                 CandKind::Builtin => match self.builtin_proj(item, &args) {
                     BiProj::Term(t) => Some(t),
+                    // `<T as Pointee>::Metadata` of a type the environment knows to be `Sized` is `()`.
+                    BiProj::Rigid
+                        if self.w.lk(item) == super::consts::lk::METADATA_TYPE && self.env_has_sized(env, args[0]) =>
+                    {
+                        Some(crate::consts::ty::UNIT)
+                    }
                     BiProj::Rigid => return Step::Done(rigid),
                     BiProj::Unsupported => return Step::Done(Answer::err(Why::Builtin)),
                 },
@@ -251,5 +257,16 @@ impl Solver<'_> {
             self.tcx.fold(ty, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ })
         };
         Step::Done(Answer { status: Status::Ok, term, ..Default::default() })
+    }
+}
+
+impl Solver<'_> {
+    /// Does the environment contain `ty: Sized`?
+    pub(crate) fn env_has_sized(&self, env: u32, ty: u32) -> bool {
+        let sized = self.w.lang_def[super::consts::lk::SIZED as usize - 1];
+        self.envs[env as usize].clauses.iter().any(|c| {
+            matches!(*c, Clause::Trait { trait_def, args }
+                if trait_def == sized && self.tcx.list(args).first() == Some(&ty))
+        })
     }
 }

@@ -83,6 +83,7 @@ pub struct Solver<'w> {
     pub(crate) envs: Vec<Env>,
     pub(crate) want: Vec<u32>,
     pub(crate) def_envs: FxMap<u32, u32>,
+    pub(crate) opaque_envs: FxMap<(u32, u32), u32>,
     cur_root: u32,
     /// Taint of the last root goal solved.
     pub last_taint: u32,
@@ -100,6 +101,7 @@ impl<'w> Solver<'w> {
             envs: vec![Env::default()],
             want: Vec::new(),
             def_envs: FxMap::default(),
+            opaque_envs: FxMap::default(),
             cur_root: 0,
             last_taint: crate::consts::NONE,
         }
@@ -291,6 +293,7 @@ impl<'w> Solver<'w> {
     // ---- the public interface -------------------------------------------------------------------------------
 
     fn root_goal(&mut self, op: u32, def: u32, elems: &[u32], env: u32) -> Solution {
+        let env = self.env_with_opaques(env, elems);
         let (canon, vars) = self.tcx.canonicalize(elems);
         let list = self.tcx.intern_list(&canon);
         let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));
@@ -315,6 +318,7 @@ impl<'w> Solver<'w> {
 
     /// Normalizes every alias in `ty`.
     pub fn normalize(&mut self, ty: u32, env: u32) -> Solution {
+        let env = self.env_with_opaques(env, &[ty]);
         let (canon, vars) = self.tcx.canonicalize(&[ty]);
         let g = self.drive(Key([op::NORM << 24, canon[0], env, 0]));
         Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }

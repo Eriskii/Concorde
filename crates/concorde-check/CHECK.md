@@ -16,6 +16,9 @@ final report of the task that built it; reproduce with the example below).
 | `genr*`, `gen_pat`, `gen_misc`, `closure` | constraint generation per node (reads the node's children only). |
 | `fire*`, `probe`, `sig` | pending items: calls, methods (autoderef probe: inherent, then traits in scope, evaluated with the CPU solver), fields, index, deref, operators, coercion sites, casts, `?`, patterns, obligations and projections. |
 | `round` | setup, rounds, fallback phases. `exec` runs chunks on `concorde_cpu::Pool`. |
+| `capture*` | closure capture analysis and kind inference after the rounds (below). `capture_place` (places, printing), `capture_use` / `capture_expr` / `capture_pat` (rustc's `ExprUseVisitor`), `capture` (restriction, minimization, kinds). |
+| `qpath`, `lower_dyn`, `opaque_body` | `<T as Tr>::f` / `T::Assoc` paths, `dyn Trait<..>` types in bodies, the hidden type of `-> impl Trait` inside its defining body. |
+| `prep/synth` | CPU post-pass over the collected tables (the header kernels are untouched): argument-position `impl Trait` becomes synthetic type parameters with predicate rows, return-position `impl Trait` becomes an opaque type (a stand-in def with the bounds as predicate rows). |
 | `result`, `oracle`, `compare` | printing in the oracle's syntax, `--typeck` parser, per-construct report with SEMANTIC / non-semantic tags. |
 
 ## Rounds
@@ -43,16 +46,31 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   by then).
 * A method probe that finds several impls for a receiver with unknowns waits instead of taking the first.
 * Closures: signature deduction is not a separate step: the closure's variables are bound by the `Fn*` obligations and
-  projections on its type once it meets the parameter that names them. Capture analysis is not done: kind is `Fn`,
-  upvars `()`.
+  projections on its type once it meets the parameter that names them (an `Fn*` obligation on a closure is evaluated with
+  its nested argument-tuple equality, so the parameters are bound; a closure unsized to `dyn Fn(A) -> R` binds them
+  through `closure: Unsize<dyn ..>`). The kind is deduced like rustc does: the most restrictive `Fn*` obligation on the
+  closure's type (`cl_expected`), else inferred from the captures.
+* Capture analysis (`capture*`, edition 2021+ disjoint fields) runs per closure, inner closures first, on final types:
+  the use visitor records `(place, kind)` events (copy and shared borrow = `ref`, mutation / `&mut` = `ref_mut`, move =
+  `value`, a `&mut` dereference dropped by truncation turns `ref_mut` into `ref_unique`); events are restricted (raw
+  pointers, unions, indexing), optimized (tails behind a shared reference), the kind is read off them, `move` / by-value /
+  `Drop` truncations are applied and the places are reduced to the minimal set (ancestors absorb descendants). The checker
+  records what the visitor needs: reborrows (`deref; borrow`) at reference coercion sites and on by-value reference
+  receivers, autoderef steps on the base expression of fields / indexing, never-to-any. Overloaded `Deref` / `Index`
+  borrows are decided by the visitor from types and the mutability context.
+* Item bounds: the solver's environment is elaborated with the item bounds of the associated types of every trait clause
+  (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their bounds.
 
 ## Not done / known gaps
 
-const generics (const parameters are instantiated with the error const), `impl Trait` in argument position (T1 leaves
-`{unsupported:impl-trait}`), `T: Trait<Assoc: Bound>` bounds (T1/T3 gap, shows up as unresolved projections), qualified
-paths `<T as Trait>::f` and `T::Item` type paths, byte strings, `async`/`try`/`gen` blocks, `builtin #`, block-level items
-in bodies (no DefIds: unresolved paths), hygiene of locals, closure kinds and captures, drop-related adjustments,
-dyn upcasting. Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
+const generics (const parameters of callees are instantiated with the error const, which unifies with anything; array
+lengths are literals, const parameters or the error const; no const evaluation, no const inference variables), the
+`{unsupported:default-params}` supertrait arguments of T1 (`Try: FromResidual<Self::Residual>`), `T: Trait<Assoc: Bound>`
+written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
+`async`/`try`/`gen` blocks, `builtin #`, block-level items in bodies (no DefIds: unresolved paths), hygiene of locals,
+captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
+`impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
+adjustments, dyn upcasting. Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
 firing is sequential because the solver and interner are single-threaded (see the report for the GPU consequences).
 
 ## Seams outside this crate
@@ -69,4 +87,6 @@ cargo run --release -p concorde-check --example check -- --oracle core=DIR_CORE 
 cargo run --release -p concorde-check --example check -- --oracle prog=DIR --prog path/to/prog.rs --max-nodes 100000
 CONCORDE_CHECK_ORACLE=DIR_CORE cargo test --release -p concorde-check --test oracle -- --test-threads=1
 ```
-`ECHK_DEBUG=1` prints bodies and probes.
+`ECHK_DEBUG=1` prints bodies and probes. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
+`ECHK_STUCK` (obligations / projections still pending after the rounds), `ECHK_CAP` (capture events), `ECHK_OBL`,
+`ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category).

@@ -70,6 +70,19 @@ pub fn facts(d: &Dump<'_>, w: &SWorld, _r: &Resolved, c: &Corpus) -> Facts {
             f.param_defs.entry(p).or_default().push(id);
             if def.kind == dk::CONST_PARAM {
                 f.const_params.entry(p).or_default().push(own_off + self_off + *pos);
+                if def.node != NONE {
+                    let (mut ch, end) = (def.node + 1, def.node + size[def.node as usize]);
+                    while ch < end {
+                        let kd = concorde_syntax::ast::kind_of(head[ch as usize]);
+                        if (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd) {
+                            if let Some(t) = d.out_of(ch) {
+                                f.const_param_ty.insert(id, t);
+                            }
+                            break;
+                        }
+                        ch += size[ch as usize].max(1);
+                    }
+                }
             }
             if def.kind == dk::TY_PARAM
                 && def.node != NONE

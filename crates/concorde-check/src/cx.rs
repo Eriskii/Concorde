@@ -248,6 +248,13 @@ pub struct Chk<'w> {
     pub tail_coerce: Vec<bool>,
     /// Per node: pattern adjustments (references peeled by default binding modes).
     pub padj: FxMap<u32, u32>,
+    /// Closure node -> capture analysis result; `(body, type)` -> is `Copy`.
+    pub cl_info: FxMap<u32, crate::capture::ClosureInfo>,
+    pub cap_copy: FxMap<(u32, u32), bool>,
+    /// Closure node -> kind its `Fn*` obligations demand (rustc deduces the kind from the expected type).
+    pub cl_expected: FxMap<u32, u8>,
+    /// Block nodes of type `!` coerced to a known type: rustc records that type for the block (the tail is what diverges).
+    pub never_to: FxMap<u32, u32>,
 }
 
 impl<'w> Chk<'w> {

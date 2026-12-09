@@ -66,6 +66,55 @@ impl Solver<'_> {
                 }
             }
         }
+        self.add_item_bounds(&mut clauses);
         self.add_env(clauses)
+    }
+
+    /// Item bounds of the associated types of every trait clause (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`):
+    /// what rustc's alias-bound candidates provide for rigid projections, elaborated transitively (bounded).
+    pub(crate) fn add_item_bounds(&mut self, clauses: &mut Vec<Clause>) {
+        let mut i = 0;
+        while i < clauses.len() && clauses.len() < 600 {
+            let Clause::Trait { trait_def, args } = clauses[i] else {
+                i += 1;
+                continue;
+            };
+            i += 1;
+            let targs = self.tcx.list(args).to_vec();
+            for a in self.w.trait_tys.get(&trait_def).cloned().unwrap_or_default() {
+                for pr in self.w.preds_of(a).to_vec() {
+                    if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
+                        continue;
+                    }
+                    match pr.kind {
+                        pk::TRAIT => {
+                            let elems = self.tcx.list(pr.a).to_vec();
+                            let sub = self.tcx.subst_all(&elems, &targs);
+                            for (t, a2) in self.elaborate(pr.b, &sub) {
+                                let l = self.tcx.intern_list(&a2);
+                                let c = Clause::Trait { trait_def: t, args: l };
+                                if !clauses.contains(&c) {
+                                    clauses.push(c);
+                                }
+                            }
+                        }
+                        pk::PROJ => {
+                            let e = self.tcx.ent(pr.a);
+                            if e[0] == crate::consts::tk::ALIAS_PROJ {
+                                let al = self.tcx.list(e[2]).to_vec();
+                                let sub = self.tcx.subst_all(&al, &targs);
+                                let l = self.tcx.intern_list(&sub);
+                                let term = self.tcx.subst(pr.b, &targs);
+                                let c = Clause::Proj { item: e[1], args: l, term };
+                                if !clauses.contains(&c) {
+                                    clauses.push(c);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }

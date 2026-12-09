@@ -14,6 +14,7 @@ pub mod consts;
 mod env;
 pub mod fold;
 pub mod goal;
+mod opaque;
 pub mod oracle;
 mod resolve;
 pub mod solver;

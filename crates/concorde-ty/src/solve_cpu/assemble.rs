@@ -93,6 +93,11 @@ impl Solver<'_> {
         // where-clauses
         for (i, c) in self.envs[env as usize].clauses.iter().enumerate() {
             if let Clause::Trait { trait_def, args } = *c {
+                // A clause about a projection says nothing about a concrete type (it would have been normalized).
+                let (c0, g0) = (self.tcx.list(args)[0], self.tcx.kind(goal[0]));
+                if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
+                    continue;
+                }
                 if trait_def == tr && unify_args(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0), true) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
@@ -117,7 +122,20 @@ impl Solver<'_> {
         // impls: exact simplified type, then blanket
         let simp = simp_of(&self.tcx, goal[0]);
         let (exact, blanket) = self.w.impls_for(tr, simp);
-        for j in exact.chain(blanket) {
+        let mut js: Vec<usize> = exact.chain(blanket).collect();
+        // An integer / float variable (`{integer}`) can still be any integer / float type: the impls of each.
+        let ge = self.tcx.ent(goal[0]);
+        if ge[0] == tk::INFER && matches!(ge[2], 1 | 2) {
+            let kinds: Vec<u32> = if ge[2] == 1 {
+                (0..6).flat_map(|k| [(5 << 24) | k, (6 << 24) | k]).collect()
+            } else {
+                (0..4).map(|k| (7 << 24) | k).collect()
+            };
+            for sp in kinds {
+                js.extend(self.w.impls_for(tr, sp).0);
+            }
+        }
+        for j in js {
             let rec = self.w.tent[j][2];
             let im = self.w.impls[rec as usize];
             if im.flags & iflag::ERROR != 0 {

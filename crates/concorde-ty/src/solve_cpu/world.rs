@@ -62,6 +62,8 @@ pub struct World {
     pub lang_def: [u32; LANG.len()],
     /// Associated fns of each trait, in def order.
     pub trait_fns: FxMap<u32, Vec<u32>>,
+    /// Associated types (without generics of their own) of each trait, in def order.
+    pub trait_tys: FxMap<u32, Vec<u32>>,
 }
 
 pub const NS_TYPE: u32 = 0;

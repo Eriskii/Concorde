@@ -22,6 +22,9 @@ pub struct Report {
     pub callee_examples: Vec<String>,
     pub adjust: [usize; 4], // nodes we adjust: oracle sequence equal, oracle has none, sequences differ
     pub tys_total: usize,
+    /// Closures: compared, kind exact, captures exact (place, kind, type, order), same (place, kind) set, no oracle record.
+    pub cl: [usize; 5],
+    pub cl_kind: [[usize; 3]; 3],
 }
 
 /// Def path without the oracle's `#N` disambiguators on named segments (`Leaf#1`); `{impl#N}` and friends are kept.
@@ -149,8 +152,9 @@ pub fn comparable(b: &Body, n: u32) -> bool {
 impl Report {
     fn cat(&mut self, c: &str, sem: bool, ex: String) {
         *self.cats.entry((c.to_string(), sem)).or_default() += 1;
+        let lim = std::env::var("ECHK_EX").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
         let v = self.examples.entry(c.to_string()).or_default();
-        if v.len() < 6 {
+        if v.len() < lim {
             v.push(ex);
         }
     }
@@ -158,6 +162,9 @@ impl Report {
     pub fn body(&mut self, path: &str, b: &Body, fm: &FileMap, r: &BodyResult, o: &OBody) {
         if let Some(u) = &r.unsupported {
             self.bodies_unsupported += 1;
+            if std::env::var_os("ECHK_UNSUP").is_some() {
+                eprintln!("UNSUP {path}: {u}");
+            }
             let key = u.split(':').next().unwrap_or(u).to_string();
             let v = self.examples.entry(format!("unsupported: {key}")).or_default();
             if v.len() < 5 {
@@ -276,6 +283,7 @@ impl Report {
         for (kk, steps) in &o.adjusts {
             let _ = (kk, steps);
         }
+        all_exact &= self.closures(path, r, o);
         if all_exact {
             self.bodies_exact += 1;
         }
@@ -320,6 +328,7 @@ impl Report {
             "adjustments recorded by us: {} nodes, {} have an oracle adjust, {} do not\n",
             self.adjust[0], self.adjust[1], self.adjust[2]
         );
+        s += &self.print_closures();
         s += "unsupported bodies by reason:\n";
         let mut v: Vec<_> = self.unsupported_reasons.iter().collect();
         v.sort_by_key(|x| std::cmp::Reverse(*x.1));

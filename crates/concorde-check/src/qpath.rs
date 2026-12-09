@@ -1,0 +1,202 @@
+//! Qualified paths `<T as Trait<A>>::item` and `<T>::item` in expressions, and `<T as Trait<A>>::Assoc` / `T::Assoc`
+//! in types (the trait of a type-relative `T::Assoc` is found among the bounds of the owner).
+
+use crate::ast::{NONE, k};
+use crate::cx::{Chk, Pending, pk};
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::tk;
+use concorde_ty::solve_cpu::world::{NS_TYPE, NS_VALUE};
+
+impl Chk<'_> {
+    /// `(self type node, segments, trait segment count)` of a qualified path node.
+    fn qparts(&self, bi: usize, n: u32) -> Option<(u32, Vec<u32>, usize)> {
+        let b = self.bodies[bi];
+        let ty_node = b.kids(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]))?;
+        let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+        Some((ty_node, segs, b.payload[n as usize] as usize))
+    }
+
+    /// The trait (and its supertraits') associated item `name` in namespace `ns`, with the args of its owner.
+    pub fn trait_item(&mut self, tr: u32, targs: &[u32], name: u32, ns: u32, depth: u32) -> Option<(u32, Vec<u32>)> {
+        if let Some(&i) = self.w.assoc.get(&(tr, ns | (name & 0x7FFF_FFFF))) {
+            return Some((i, targs.to_vec()));
+        }
+        if depth > 6 {
+            return None;
+        }
+        for pr in self.w.preds_of(tr).to_vec() {
+            if pr.kind == concorde_ty::consts::pk::TRAIT
+                && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0
+                && pr.a != 0
+            {
+                let sa: Vec<u32> = self.list(pr.a).into_iter().map(|e| self.s.tcx.subst(e, targs)).collect();
+                if let Some(x) = self.trait_item(pr.b, &sa, name, ns, depth + 1) {
+                    return Some(x);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn gen_qself_path(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let g = self.g(bi, n);
+        let Some((ty_node, segs, nt)) = self.qparts(bi, n) else { return self.unsupported(bi, "qualified path") };
+        if segs.len() != nt + 1 {
+            return self.unsupported(bi, "qualified path with several item segments");
+        }
+        let self_ty = self.lower_ty(bi, ty_node);
+        let last = segs[nt];
+        if nt == 0 {
+            self.push(Pending {
+                kind: pk::PATHREL,
+                body: bi as u32,
+                node: g,
+                a: self_ty,
+                b: 1,
+                c: NONE,
+                seen: 0,
+                alive: true,
+            });
+            self.stats.created[pk::PATHREL as usize] += 1;
+            return;
+        }
+        let r = b.res[n as usize];
+        if res::class(r) != res::DEF || self.w.kind(res::payload(r)) != dk::TRAIT {
+            return self.unsupported(bi, "qualified path: trait not resolved");
+        }
+        let tr = res::payload(r);
+        let given = self.seg_args(bi, segs[nt - 1]).unwrap_or_default();
+        let name = b.payload[last as usize];
+        let targs = {
+            let mut a = vec![self_ty];
+            for x in given.iter() {
+                a.push(x.unwrap_or(concorde_ty::consts::ty::ERROR));
+            }
+            a
+        };
+        let Some((item, _)) = self.trait_item(tr, &targs, name, NS_VALUE, 0) else {
+            return self.unsupported(bi, "qualified path: item not found");
+        };
+        self.use_item_with(bi, g, item, Some((NONE, self_ty)), last, &given);
+    }
+
+    /// `<T as Trait<A>>::Assoc` and `T::Assoc` as types.
+    pub fn lower_assoc_path(&mut self, bi: usize, n: u32) -> u32 {
+        let b = self.bodies[bi];
+        let (base, name, tr_given): (u32, u32, Option<(u32, Vec<Option<u32>>)>) = if b.fl(n) & k::F_QSELF != 0 {
+            let Some((ty_node, segs, nt)) = self.qparts(bi, n) else { return self.fail_ty(bi) };
+            if segs.len() != nt + 1 {
+                return self.fail_ty(bi);
+            }
+            let base = self.lower_ty(bi, ty_node);
+            let tr = if nt == 0 {
+                None
+            } else {
+                let r = b.res[n as usize];
+                if res::class(r) != res::DEF || self.w.kind(res::payload(r)) != dk::TRAIT {
+                    return self.fail_ty(bi);
+                }
+                Some((res::payload(r), self.seg_args(bi, segs[nt - 1]).unwrap_or_default()))
+            };
+            (base, b.payload[segs[nt] as usize], tr)
+        } else {
+            let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
+            let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
+            if rest != 1 || segs.len() < 2 {
+                return self.fail_ty(bi);
+            }
+            let prefix = segs[segs.len() - 2];
+            let base = match res::class(r) {
+                res::SELF_TY_PARAM => concorde_ty::consts::ty::SELF_PARAM,
+                res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => {
+                    self.w.ty_of[res::payload(r) as usize]
+                }
+                res::DEF if self.w.kind(res::payload(r)) == dk::TY_PARAM => {
+                    let d = res::payload(r);
+                    let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
+                    self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
+                }
+                res::DEF if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
+                    let d = res::payload(r);
+                    let given = self.seg_args(bi, prefix).unwrap_or_default();
+                    let args = self.complete_args(d, &given, false);
+                    self.adt(d, &args)
+                }
+                _ => return self.fail_ty(bi),
+            };
+            (base, b.payload[segs[segs.len() - 1] as usize], None)
+        };
+        let owner = self.bi_def_chain(bi);
+        // The trait: explicit, else a bound of the owner (or the impl's trait for `Self::Assoc`) that provides `name`.
+        let (tr, targs) = match tr_given {
+            Some((tr, given)) => {
+                let mut a = vec![base];
+                a.extend(given.iter().map(|x| x.unwrap_or(concorde_ty::consts::ty::ERROR)));
+                (tr, a)
+            }
+            None => match self.find_bound_trait(bi, base, name, &owner) {
+                Some(x) => x,
+                None => return self.fail_ty(bi),
+            },
+        };
+        let Some((item, iargs)) = self.trait_item(tr, &targs, name, NS_TYPE, 0) else { return self.fail_ty(bi) };
+        let al = self.s.tcx.alias(item, &iargs);
+        self.norm_aliases(bi, al)
+    }
+
+    fn fail_ty(&mut self, bi: usize) -> u32 {
+        self.unsupported(bi, "type-relative or unresolved type path");
+        concorde_ty::consts::ty::ERROR
+    }
+
+    fn bi_def_chain(&self, bi: usize) -> Vec<u32> {
+        let mut v = vec![];
+        let mut d = self.bi[bi].def;
+        while d != NONE && v.len() < 6 {
+            v.push(d);
+            d = self.w.parent(d);
+        }
+        v
+    }
+
+    /// The `(trait, args)` among the where-clauses of `owner` (and the impl's trait ref) for `base` that has `name`.
+    fn find_bound_trait(&mut self, bi: usize, base: u32, name: u32, owner: &[u32]) -> Option<(u32, Vec<u32>)> {
+        let mut cands: Vec<(u32, Vec<u32>)> = vec![];
+        for &d in owner {
+            if self.w.kind(d) == dk::TRAIT && base == concorde_ty::consts::ty::SELF_PARAM {
+                let n = self.w.gen_total[d as usize];
+                let mut a: Vec<u32> = (0..n).map(|i| self.mk(tk::PARAM, i, 0)).collect();
+                if !a.is_empty() {
+                    a[0] = concorde_ty::consts::ty::SELF_PARAM;
+                }
+                cands.push((d, a));
+            }
+            if self.w.kind(d) == dk::IMPL {
+                if let Some(im) = self.w.impls.iter().find(|x| x.def == d) {
+                    if im.trait_def != NONE && im.tref != 0 {
+                        let l = self.list(im.tref);
+                        if l.first() == Some(&base) {
+                            cands.push((im.trait_def, l));
+                        }
+                    }
+                }
+            }
+            for pr in self.w.preds_of(d).to_vec() {
+                if pr.kind == concorde_ty::consts::pk::TRAIT && pr.a != 0 && !pr.neg {
+                    let l = self.list(pr.a);
+                    if l.first() == Some(&base) {
+                        cands.push((pr.b, l));
+                    }
+                }
+            }
+        }
+        let _ = bi;
+        for (tr, a) in cands {
+            if self.trait_item(tr, &a, name, NS_TYPE, 0).is_some() {
+                return Some((tr, a));
+            }
+        }
+        None
+    }
+}

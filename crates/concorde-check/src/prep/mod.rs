@@ -4,6 +4,7 @@
 mod facts_build;
 pub mod flatten;
 pub mod locals;
+mod synth;
 
 use crate::ast::{Body, NONE, k};
 use crate::facts::Facts;
@@ -99,6 +100,7 @@ pub fn prepare(
     let mut sworld = sworld;
     let mut facts = facts_build::facts(&dump, &sworld, &w.resolved, &w.corpus);
     ctor_sigs(&facts, &mut sworld, &mut tcx);
+    synth::synth_params(&dump, &w.resolved, &mut facts, &mut sworld, &mut tcx);
     st.ms.push(("tables", ms(t)));
 
     // Find the wanted fns and their arena nodes in the expander's arena (tokens are the stable identity).

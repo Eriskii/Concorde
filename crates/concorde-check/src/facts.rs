@@ -25,6 +25,8 @@ pub struct Facts {
     /// Owner -> indices (in the full argument list) of its const parameters.
     pub const_params: FxMap<u32, Vec<u32>>,
     pub param_default: FxMap<u32, u32>,
+    /// Const parameter def -> its declared type.
+    pub const_param_ty: FxMap<u32, u32>,
     /// Simplified self type -> inherent impl records (index into `World::impls`).
     pub inherent: FxMap<u32, Vec<u32>>,
     /// Trait method name -> `(trait, fn)` for fns that take `self`.

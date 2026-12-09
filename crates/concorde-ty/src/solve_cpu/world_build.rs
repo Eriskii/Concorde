@@ -141,6 +141,7 @@ impl World {
         let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
         let mut fields: FxMap<u32, Vec<u32>> = FxMap::default();
         let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::default();
+        let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::default();
         for def in &d.defs {
             if def.parent == NONE {
                 continue;
@@ -154,6 +155,9 @@ impl World {
             }
             if def.kind == dk::ASSOC_FN && pk_ == dk::TRAIT {
                 trait_fns.entry(def.parent).or_default().push(def.id);
+            }
+            if def.kind == dk::ASSOC_TY && pk_ == dk::TRAIT && gen_own[def.id as usize] == 0 {
+                trait_tys.entry(def.parent).or_default().push(def.id);
             }
             if def.kind == dk::FIELD && matches!(pk_, dk::STRUCT | dk::UNION) {
                 fields.entry(def.parent).or_default().push(def.id);
@@ -178,6 +182,7 @@ impl World {
             fields,
             lang_def,
             trait_fns,
+            trait_tys,
         }
     }
 }

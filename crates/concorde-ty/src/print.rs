@@ -132,7 +132,7 @@ impl<'a> Printer<'a> {
             tk::PARAM => out.push_str(&self.names.sym(e.b)),
             tk::ALIAS_PROJ => self.projection(e.a, v.list(e.b), out),
             tk::ALIAS_OPAQUE => {
-                out.push_str(&format!("{{opaque #{}", e.a));
+                out.push_str(&format!("{{opaque {}", self.names.def_path(e.a)));
                 self.arg_list(v.list(e.b), "<", ">", out);
                 out.push('}');
             }

@@ -41,8 +41,8 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
-        if b.fl(n) & (k::F_ASYNC | k::F_CONST | k::F_CL_STATIC) != 0 {
-            return self.unsupported(bi, "async/const/static closure");
+        if b.fl(n) & (k::F_ASYNC | k::F_CL_STATIC) != 0 {
+            return self.unsupported(bi, "async/static closure");
         }
         let kids = b.kids(n);
         let body = *kids.last().unwrap();

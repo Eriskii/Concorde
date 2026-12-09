@@ -117,6 +117,10 @@ impl<'w> Chk<'w> {
             closures: vec![],
             tail_coerce: vec![false; nn],
             padj: FxMap::default(),
+            cl_info: FxMap::default(),
+            cap_copy: FxMap::default(),
+            cl_expected: FxMap::default(),
+            never_to: FxMap::default(),
         }
     }
 
@@ -193,6 +197,7 @@ impl<'w> Chk<'w> {
     }
 
     pub fn run(&mut self) {
+        self.define_opaque_returns();
         self.gen_all();
         let r0 = self.rounds();
         self.stats.rounds = r0;
@@ -209,6 +214,34 @@ impl<'w> Chk<'w> {
                 self.stats.stuck[p.kind as usize] += 1;
             }
         }
+        if std::env::var_os("ECHK_STUCK").is_some() {
+            for i in 0..self.pend.len() {
+                let p = self.pend[i];
+                if !p.alive
+                    || self.bi[p.body as usize].unsupported.is_some()
+                    || !matches!(p.kind, crate::cx::pk::PROJ | crate::cx::pk::OBLIG)
+                {
+                    continue;
+                }
+                let t = if p.kind == crate::cx::pk::PROJ {
+                    self.resolve(p.a)
+                } else {
+                    let l = self.list(p.b);
+                    let r: Vec<u32> = l.iter().map(|&x| self.resolve(x)).collect();
+                    let li = self.s.tcx.intern_list(&r);
+                    self.mk(tk::TUPLE, li, 0)
+                };
+                let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
+                let owner = self.f.paths[self.bi[p.body as usize].def as usize].clone();
+                eprintln!(
+                    "STUCK {} {} {} :: {owner}",
+                    crate::cx::pk::NAMES[p.kind as usize],
+                    if p.kind == crate::cx::pk::OBLIG { self.f.paths[p.a as usize].clone() } else { String::new() },
+                    pr.ty(t)
+                );
+            }
+        }
+        self.analyze_captures();
         let st = &self.inf.st;
         self.stats.unify_steps = st.steps;
         self.stats.unify_passes = st.passes;

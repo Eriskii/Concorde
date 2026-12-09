@@ -1,0 +1,306 @@
+//! rustc's `ExprUseVisitor` over the flat body: walks one closure's body with final types and adjustments and records
+//! how each place rooted in a variable outside the closure is used (copy / borrow / mutate / move).
+//! Overloaded dereferences and indexing are decided here from the types and the mutability context `mc` (rustc fixes the
+//! recorded adjustments up to `DerefMut` / `IndexMut` the same way), so the checker's own adjustment records only need
+//! the autoderef steps of receivers and bases.
+
+use crate::ast::{Body, NONE, k};
+use crate::capture_place::*;
+use crate::cx::{Adj, Chk};
+use concorde_resolve::consts::res;
+use concorde_ty::consts::{UNSET, tk, ty};
+
+pub struct Vis<'a, 'w> {
+    pub c: &'a mut Chk<'w>,
+    pub bi: usize,
+    pub b: &'w Body,
+    /// The closure's own subtree `[lo, hi)`: locals declared outside it are upvars.
+    pub lo: u32,
+    pub hi: u32,
+    pub evs: Vec<(Place, u8)>,
+}
+
+impl<'a, 'w> Vis<'a, 'w> {
+    pub fn g(&self, n: u32) -> u32 {
+        self.c.bi[self.bi].base + n
+    }
+    pub fn ty(&mut self, n: u32) -> u32 {
+        let t = self.c.ty[self.g(n) as usize];
+        if t == UNSET { ty::ERROR } else { self.c.resolve(t) }
+    }
+    fn adjs(&self, n: u32) -> Vec<Adj> {
+        self.c.adj.get(&self.g(n)).cloned().unwrap_or_default()
+    }
+    fn upvar(&self, d: u32) -> bool {
+        d < self.lo || d >= self.hi
+    }
+
+    pub fn borrow(&mut self, p: &Place, mut kind: u8) {
+        if !self.upvar(p.var) {
+            return;
+        }
+        let raw = (0..p.projs.len()).any(|i| p.projs[i].k == PK::Deref && self.c.is_raw(p.ty_before(i)));
+        if raw {
+            kind = IMM;
+        }
+        self.evs.push((p.clone(), kind));
+    }
+
+    pub fn consume_place(&mut self, p: &Place) {
+        if !self.upvar(p.var) {
+            return;
+        }
+        let t = p.ty();
+        if self.c.is_copy(self.bi, t) {
+            self.borrow(p, IMM);
+        } else {
+            self.evs.push((p.clone(), VALUE));
+        }
+    }
+
+    pub fn deref_place(&mut self, p: &Place) -> Option<Place> {
+        let pt = self.c.builtin_deref(p.ty())?;
+        Some(p.with(PK::Deref, pt))
+    }
+
+    fn local_place(&mut self, n: u32) -> Option<Place> {
+        let b = self.b;
+        let r = b.res[n as usize];
+        if res::class(r) != res::LOCAL || b.rest[n as usize] & 0xFF != 0 {
+            return None;
+        }
+        let mut d = res::payload(r);
+        while (d as usize) < b.alias.len() && b.alias[d as usize] != NONE {
+            d = b.alias[d as usize];
+        }
+        let name =
+            if b.kind[d as usize] == k::SELF_PARAM { concorde_lex::sym::KW_SELF_LOWER } else { b.payload[d as usize] };
+        let t = self.ty(n);
+        Some(Place { var: d, name, base_ty: t, projs: vec![] })
+    }
+
+    /// The place an expression denotes before its adjustments.
+    pub fn cat_un(&mut self, n: u32) -> Option<Place> {
+        let b = self.b;
+        let kids = b.kids(n);
+        match b.kind[n as usize] {
+            k::E_PAREN => self.cat(*kids.first()?),
+            k::E_PATH => self.local_place(n),
+            k::E_FIELD_INIT if b.fl(n) & k::F_FI_SHORTHAND != 0 => self.local_place(n),
+            k::E_FIELD | k::E_TUPLE_FIELD => {
+                let bp = self.cat(*kids.first()?)?;
+                let tuple = b.kind[n as usize] == k::E_TUPLE_FIELD;
+                let idx = tuple.then(|| b.litval[n as usize] as usize);
+                let (fi, ft) = self.c.proj_field(self.bi, bp.ty(), b.payload[n as usize], idx)?;
+                Some(bp.with(PK::Field(fi, 0), ft))
+            }
+            k::E_INDEX => {
+                let bp = self.cat(*kids.first()?)?;
+                let it = self.ty(*kids.get(1)?);
+                if matches!(self.c.kind(bp.ty()), tk::ARRAY | tk::SLICE) && self.c.kind(it) == tk::UINT {
+                    let el = self.c.ent(bp.ty())[1];
+                    return Some(bp.with(PK::Index, el));
+                }
+                None
+            }
+            k::E_UNARY if b.fl(n) & 3 == k::U_DEREF => {
+                let p = self.cat(*kids.first()?)?;
+                self.deref_place(&p)
+            }
+            _ => None,
+        }
+    }
+
+    /// The place after the recorded adjustments (`None`: an rvalue).
+    pub fn cat(&mut self, n: u32) -> Option<Place> {
+        let mut p = self.cat_un(n);
+        for a in self.adjs(n) {
+            p = match a {
+                Adj::Deref { overloaded: false } => p.and_then(|p| self.deref_place(&p)),
+                _ => None,
+            };
+        }
+        p
+    }
+
+    fn walk_adjust(&mut self, n: u32, mc: bool) {
+        let adjs = self.adjs(n);
+        if adjs.is_empty() {
+            return;
+        }
+        let last_mut = matches!(adjs.last(), Some(Adj::Borrow { mutable: true }));
+        let mut p = self.cat_un(n);
+        for a in adjs {
+            match a {
+                Adj::Deref { overloaded: false } => p = p.and_then(|p| self.deref_place(&p)),
+                Adj::Deref { overloaded: true } => {
+                    if let Some(pl) = &p {
+                        self.borrow(pl, if mc || last_mut { MUT } else { IMM });
+                    }
+                    p = None;
+                }
+                Adj::Borrow { mutable } => {
+                    if let Some(pl) = &p {
+                        self.borrow(pl, if mutable { MUT } else { IMM });
+                    }
+                    p = None;
+                }
+                _ => {
+                    if let Some(pl) = &p {
+                        self.consume_place(pl);
+                    }
+                    p = None;
+                }
+            }
+        }
+    }
+
+    pub fn consume(&mut self, n: u32) {
+        if let Some(p) = self.cat(n) {
+            self.consume_place(&p);
+        }
+        self.walk(n, false);
+    }
+
+    fn borrow_expr(&mut self, n: u32, kind: u8) {
+        if let Some(p) = self.cat(n) {
+            self.borrow(&p, kind);
+        }
+        self.walk(n, kind == MUT);
+    }
+
+    fn mutate_expr(&mut self, n: u32) {
+        let b = self.b;
+        match b.kind[n as usize] {
+            // Destructuring assignment.
+            k::E_TUPLE | k::E_ARRAY => {
+                for c in b.kids(n) {
+                    self.mutate_expr(c);
+                }
+            }
+            k::E_INFER => {}
+            k::E_PAREN => self.mutate_expr(b.kids(n)[0]),
+            _ => self.borrow_expr(n, MUT),
+        }
+    }
+
+    pub fn walk(&mut self, n: u32, mc: bool) {
+        self.walk_adjust(n, mc);
+        let b = self.b;
+        let kids = b.kids(n);
+        match b.kind[n as usize] {
+            k::E_PAREN => self.walk(kids[0], mc),
+            k::E_UNARY => {
+                let op = kids[0];
+                if b.fl(n) & 3 == k::U_DEREF {
+                    let ot = self.ty(op);
+                    let p = self.cat(op);
+                    let builtin = self.c.builtin_deref(ot).is_some();
+                    if !builtin {
+                        if let Some(p) = p {
+                            self.borrow(&p, if mc { MUT } else { IMM });
+                        }
+                    }
+                    self.walk(op, builtin && mc);
+                } else {
+                    self.consume(op);
+                }
+            }
+            k::E_FIELD | k::E_TUPLE_FIELD => self.walk(kids[0], mc),
+            k::E_INDEX => {
+                let bt = self.cat(kids[0]);
+                let it = self.ty(kids[1]);
+                if let Some(p) = bt {
+                    if !(matches!(self.c.kind(p.ty()), tk::ARRAY | tk::SLICE) && self.c.kind(it) == tk::UINT) {
+                        self.borrow(&p, if mc { MUT } else { IMM });
+                    }
+                }
+                self.walk(kids[0], mc);
+                self.consume(kids[1]);
+            }
+            k::E_CALL => self.call(&kids),
+            k::E_METHOD => {
+                self.consume(kids[0]);
+                for &a in &kids[2..] {
+                    self.consume(a);
+                }
+            }
+            k::E_BINARY => {
+                let op = b.fl(n) & k::F_OP_MASK;
+                if (k::B_EQ..=k::B_GE).contains(&op) {
+                    self.borrow_expr(kids[0], IMM);
+                    self.borrow_expr(kids[1], IMM);
+                } else {
+                    self.consume(kids[0]);
+                    self.consume(kids[1]);
+                }
+            }
+            k::E_ASSIGN | k::E_ASSIGN_OP => {
+                self.mutate_expr(kids[0]);
+                self.consume(kids[1]);
+            }
+            k::E_REF => self.borrow_expr(kids[0], if b.fl(n) & k::F_REF_MUT != 0 { MUT } else { IMM }),
+            k::E_CAST | k::E_TRY | k::E_AWAIT | k::E_REPEAT => self.consume(kids[0]),
+            k::E_TUPLE | k::E_ARRAY | k::E_RANGE => {
+                for c in kids {
+                    self.consume(c);
+                }
+            }
+            k::E_FORMAT_ARGS => {
+                for c in kids {
+                    self.borrow_expr(c, IMM);
+                }
+            }
+            k::E_BLOCK => self.block(n),
+            k::E_LOOP => self.consume(*kids.last().unwrap()),
+            k::E_WHILE | k::E_IF => {
+                for c in kids {
+                    if b.kind[c as usize] != k::LIFETIME {
+                        self.consume(c);
+                    }
+                }
+            }
+            k::E_FOR => {
+                let rest: Vec<u32> = kids.into_iter().filter(|&c| b.kind[c as usize] != k::LIFETIME).collect();
+                if rest.len() == 3 {
+                    self.consume(rest[1]);
+                    self.consume(rest[2]);
+                }
+            }
+            k::E_LET => {
+                let (pat, init) = (kids[0], kids[1]);
+                let pl = self.cat(init);
+                if let Some(p) = &pl {
+                    self.borrow(p, IMM);
+                }
+                self.walk(init, false);
+                self.walk_pat(pl, pat);
+            }
+            k::E_MATCH => self.match_(&kids),
+            k::E_CLOSURE => {
+                let g = self.g(n);
+                if let Some(info) = self.c.cl_info.get(&g).cloned() {
+                    for cap in info.caps {
+                        if !self.upvar(cap.place.var) {
+                            continue;
+                        }
+                        if cap.kind == VALUE {
+                            self.evs.push((cap.place, VALUE));
+                        } else {
+                            self.borrow(&cap.place, cap.kind);
+                        }
+                    }
+                }
+            }
+            k::E_RETURN | k::E_BREAK | k::E_YIELD | k::E_BECOME | k::E_YEET => {
+                for c in kids {
+                    if b.kind[c as usize] != k::LIFETIME {
+                        self.consume(c);
+                    }
+                }
+            }
+            k::E_STRUCT => self.struct_expr(n, &kids),
+            _ => {}
+        }
+    }
+}

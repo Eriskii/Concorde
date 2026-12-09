@@ -31,10 +31,7 @@ impl Chk<'_> {
                 kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => {
                     out.push(if kd == k::TY_INFER { None } else { Some(self.lower_ty(bi, c)) });
                 }
-                k::CONST_ARG => {
-                    self.unsupported(bi, "const generic argument");
-                    out.push(None);
-                }
+                k::CONST_ARG => out.push(None),
                 k::ASSOC_BINDING => {
                     self.unsupported(bi, "associated binding");
                 }
@@ -96,18 +93,14 @@ impl Chk<'_> {
             k::TY_ARRAY => {
                 let kids: Vec<u32> = b.children(n).collect();
                 let t = self.lower_ty(bi, kids[0]);
-                match kids.get(1).and_then(|&l| self.lit_len(bi, l)) {
-                    Some(len) => {
-                        let c = self.const_usize(len);
-                        self.mk(tk::ARRAY, t, c)
-                    }
-                    None => {
-                        self.unsupported(bi, "array length");
-                        ty::ERROR
-                    }
-                }
+                let c = match kids.get(1) {
+                    Some(&l) => self.len_const(bi, l),
+                    None => self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0]),
+                };
+                self.mk(tk::ARRAY, t, c)
             }
             k::TY_PATH => self.lower_path_ty(bi, n),
+            k::TY_DYN => self.lower_dyn(bi, n),
             k::TY_FN => {
                 let kids: Vec<u32> = b
                     .kids(n)
@@ -131,6 +124,27 @@ impl Chk<'_> {
         }
     }
 
+    /// The const of an array length: a literal, a const parameter, else the error const (no const evaluation here).
+    pub fn len_const(&mut self, bi: usize, l: u32) -> u32 {
+        let b = self.bodies[bi];
+        let e = if matches!(b.kind[l as usize], k::ARRAY_LEN | k::CONST_ARG) { b.children(l).next() } else { Some(l) };
+        if let Some(e) = e {
+            if let Some(n) = self.lit_len(bi, e) {
+                return self.const_usize(n);
+            }
+            let r = b.res[e as usize];
+            if b.kind[e as usize] == k::E_PATH
+                && res::class(r) == res::DEF
+                && self.w.kind(res::payload(r)) == dk::CONST_PARAM
+            {
+                let d = res::payload(r);
+                let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
+                return self.s.tcx.intern_list(&[ck::PARAM, idx, self.w.defs[d as usize].name, 0]);
+            }
+        }
+        self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0])
+    }
+
     fn lit_len(&mut self, bi: usize, l: u32) -> Option<u64> {
         let b = self.bodies[bi];
         let e = if b.kind[l as usize] == k::ARRAY_LEN { b.children(l).next()? } else { l };
@@ -144,7 +158,10 @@ impl Chk<'_> {
     pub fn lower_path_ty(&mut self, bi: usize, n: u32) -> u32 {
         let b = self.bodies[bi];
         let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
-        if r == 0 || rest != 0 || b.fl(n) & k::F_QSELF != 0 {
+        if b.fl(n) & k::F_QSELF != 0 || rest != 0 {
+            return self.lower_assoc_path(bi, n);
+        }
+        if r == 0 {
             self.unsupported(bi, "type-relative or unresolved type path");
             return ty::ERROR;
         }

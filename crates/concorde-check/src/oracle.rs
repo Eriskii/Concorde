@@ -26,6 +26,10 @@ pub struct OBody {
     pub recs: HashMap<String, Vec<ORec>>,
     pub callees: HashMap<String, Vec<OCallee>>,
     pub adjusts: HashMap<String, Vec<String>>,
+    /// Closure def path -> inferred kind (`Fn`, `FnMut`, `FnOnce`).
+    pub closures: HashMap<String, String>,
+    /// Closure def path -> captures `(place, kind, type)` in order.
+    pub captures: HashMap<String, Vec<(String, String, String)>>,
 }
 
 pub fn strip_ctor(s: &str) -> String {
@@ -76,6 +80,22 @@ pub fn parse(text: &str, want: &HashSet<String>) -> HashMap<String, OBody> {
             }
             continue;
         }
+        if tag == "capture" {
+            let mut body = key;
+            while !want.contains(body) {
+                match body.rfind("::{closure#") {
+                    Some(i) => body = &body[..i],
+                    None => break,
+                }
+            }
+            if want.contains(body) {
+                let fields: HashMap<&str, &str> = it.filter_map(|f| f.split_once('=')).collect();
+                let f = |n: &str| fields.get(n).unwrap_or(&"").to_string();
+                let b = out.entry(body.to_string()).or_default();
+                b.captures.entry(key.to_string()).or_default().push((f("place"), f("kind"), f("ty")));
+            }
+            continue;
+        }
         let Some((body, span, mac)) = split_key(key) else { continue };
         if !want.contains(body) {
             continue;
@@ -102,6 +122,12 @@ pub fn parse(text: &str, want: &HashSet<String>) -> HashMap<String, OBody> {
                 def: strip_ctor(fields.get("def").unwrap_or(&"")),
                 args: fields.get("args").unwrap_or(&"-").to_string(),
             }),
+            "closure" => {
+                b.closures.insert(
+                    fields.get("def").unwrap_or(&"").to_string(),
+                    fields.get("kind").unwrap_or(&"").to_string(),
+                );
+            }
             "adjust" => b.adjusts.entry(span).or_default().push(fields.get("steps").unwrap_or(&"").to_string()),
             _ => {}
         }

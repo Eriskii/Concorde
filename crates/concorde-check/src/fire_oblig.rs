@@ -1,0 +1,68 @@
+//! Pending trait obligations (`T: Trait<..>` from the where-clauses of instantiated items).
+
+use crate::cx::Chk;
+use crate::fire::Fire;
+use concorde_ty::consts::{tk, ty};
+use concorde_ty::print::Printer;
+use concorde_ty::solve_cpu::Status;
+
+impl Chk<'_> {
+    pub fn fire_oblig(&mut self, i: usize) -> Fire {
+        let p = self.pend[i];
+        let bi = p.body as usize;
+        let args = self.list(p.b);
+        // A class variable (`{integer}`) is a good enough self type: only the integer impls can match.
+        if self.is_unresolved_var(args[0]) {
+            return Fire::Wait;
+        }
+        let fp = self.fingerprint(&args);
+        if self.pend[i].seen == fp {
+            return Fire::Wait;
+        }
+        if std::env::var_os("ECHK_OBL").is_some() {
+            let rs: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
+            let pr = Printer::new(self.s.tcx.view(), self.f);
+            let t: Vec<String> = rs.iter().map(|&a| pr.ty(a)).collect();
+            eprintln!("oblig {} {:?} phase {}", self.f.paths[p.a as usize], t, self.phase);
+        }
+        // `{integer}: SliceIndex<..>`: when exactly one integer (float) type satisfies the bound, the variable is that type.
+        let hs = self.shallow(args[0]);
+        if self.is_infer(hs) && matches!(self.ent(hs)[2], 1 | 2) && p.a != self.lang.sized {
+            let tys: Vec<u32> = if self.ent(hs)[2] == 1 {
+                (0..6).flat_map(|k| [ty::INT0 + k, ty::UINT0 + k]).collect()
+            } else {
+                (0..4).map(|k| ty::FLOAT0 + k).collect()
+            };
+            let mut ok = vec![];
+            for t in tys {
+                let mut a2 = args.clone();
+                a2[0] = t;
+                self.use_eval = true;
+                let st = self.solve_trait(bi, p.a, &a2, false);
+                self.use_eval = false;
+                if st == Status::Ok {
+                    ok.push(t);
+                }
+            }
+            if ok.len() == 1 {
+                self.unify(args[0], ok[0]);
+            }
+        }
+        // A closure meeting an `Fn*` bound: the nested equality of the argument tuple binds the parameter variables.
+        let sh = self.shallow(args[0]);
+        let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].contains(&p.a);
+        self.use_eval = fn_like && self.kind(sh) == tk::CLOSURE;
+        let st = self.solve_trait(bi, p.a, &args, true);
+        self.use_eval = false;
+        if std::env::var_os("ECHK_OBL").is_some() {
+            eprintln!("  -> {st:?}");
+        }
+        match st {
+            Status::Ambig => {
+                self.pend[i].seen = fp;
+                Fire::Wait
+            }
+            _ => Fire::Done,
+        }
+    }
+}

@@ -52,11 +52,14 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let g = p.node;
         let n = g - self.bi[bi].base;
-        let t = self.ty[g as usize];
         let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
         let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
         let last = *segs.last().unwrap();
         let name = b.payload[last as usize];
+        if p.b == 1 {
+            // `<T>::name`: the prefix type was lowered when the path was generated.
+            return self.pathrel_on(bi, g, p.a, name, last);
+        }
         if rest > 1 {
             self.unsupported(bi, "path with several type-relative segments");
             return Fire::Done;
@@ -113,6 +116,12 @@ impl Chk<'_> {
                 return Fire::Done;
             }
         };
+        self.pathrel_on(bi, g, s, name, last)
+    }
+
+    /// `S::name` for the type `s`: variants, inherent items, then items of traits in scope that `s` implements.
+    fn pathrel_on(&mut self, bi: usize, g: u32, s: u32, name: u32, last: u32) -> Fire {
+        let t = self.ty[g as usize];
         let sr = self.resolve(s);
         // Variants through an enum alias.
         if self.kind(sr) == tk::ADT {
@@ -171,7 +180,20 @@ impl Chk<'_> {
     }
 
     /// Types path node `g` as the item `item` (fn or const) with `Self`/impl bound to `sr`.
-    fn use_item(&mut self, bi: usize, g: u32, item: u32, owner: Option<(u32, u32)>, last_seg: u32) {
+    pub fn use_item(&mut self, bi: usize, g: u32, item: u32, owner: Option<(u32, u32)>, last_seg: u32) {
+        self.use_item_with(bi, g, item, owner, last_seg, &[])
+    }
+
+    /// As `use_item`; `trait_given` are explicit arguments of the trait (after `Self`) of a trait item.
+    pub fn use_item_with(
+        &mut self,
+        bi: usize,
+        g: u32,
+        item: u32,
+        owner: Option<(u32, u32)>,
+        last_seg: u32,
+        trait_given: &[Option<u32>],
+    ) {
         let t = self.ty[g as usize];
         let args = self.fresh_args(item);
         let parent = self.w.parent(item);
@@ -183,6 +205,11 @@ impl Chk<'_> {
                 self.unify(st, sr);
             } else if self.w.kind(parent) == dk::TRAIT {
                 self.unify(args[0], sr);
+                for (i, a) in trait_given.iter().enumerate() {
+                    if let (Some(a), Some(&v)) = (a, args.get(1 + i)) {
+                        self.unify(v, *a);
+                    }
+                }
             }
         }
         let b = self.bodies[bi];

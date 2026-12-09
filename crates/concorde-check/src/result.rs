@@ -38,6 +38,15 @@ pub struct BodyResult {
     pub callees: Vec<(u32, String, Vec<String>)>,
     pub adjs: Vec<(u32, Vec<Adj>)>,
     pub peeled: Vec<(u32, u32)>,
+    pub closures: Vec<ClosureRes>,
+}
+
+/// A closure's inferred kind (0 `Fn`, 1 `FnMut`, 2 `FnOnce`) and captures `(place, kind, type)` in order.
+#[derive(Clone, Debug, Default)]
+pub struct ClosureRes {
+    pub path: String,
+    pub kind: u8,
+    pub caps: Vec<(String, u8, String)>,
 }
 
 /// The printer indexes const lists that the header lowering left empty (error consts): print `{unprintable}` then.
@@ -48,15 +57,53 @@ fn safe(f: impl FnOnce() -> String) -> String {
 impl Chk<'_> {
     pub fn results(&mut self) -> Vec<BodyResult> {
         let n = self.n_nodes;
+        // Final types are normalized once more: a variable bound to a projection before it could be solved still
+        // holds the alias (rustc normalizes every type it records).
         let resolved: Vec<u32> = (0..n)
-            .map(|g| if self.ty[g] == concorde_ty::consts::UNSET { 0 } else { self.resolve(self.ty[g]) })
+            .map(|g| {
+                if self.ty[g] == concorde_ty::consts::UNSET {
+                    return 0;
+                }
+                let mut t = self.resolve(self.ty[g]);
+                if self.kind(t) == concorde_ty::consts::tk::NEVER {
+                    if let Some(&to) = self.never_to.get(&(g as u32)) {
+                        t = self.resolve(to);
+                    }
+                }
+                let bi = self.body_of(g as u32);
+                self.norm_now(bi, t)
+            })
             .collect();
         let callee_res: Vec<(u32, u32, Vec<u32>)> = {
             let mut v: Vec<(u32, u32, Vec<u32>)> =
                 self.callee.iter().map(|(&g, c)| (g, c.def, c.args.clone())).collect();
             v.sort_by_key(|x| x.0);
-            v.into_iter().map(|(g, d, a)| (g, d, a.into_iter().map(|t| self.resolve(t)).collect())).collect()
+            v.into_iter()
+                .map(|(g, d, a)| {
+                    let bi = self.body_of(g);
+                    (
+                        g,
+                        d,
+                        a.into_iter()
+                            .map(|t| {
+                                let r = self.resolve(t);
+                                self.norm_now(bi, r)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
         };
+        let mut gs: Vec<u32> = self.cl_info.keys().copied().collect();
+        gs.sort_unstable();
+        let mut cls: Vec<(usize, String, u8, Vec<(String, u8, u32)>)> = vec![];
+        for g in gs {
+            let info = self.cl_info[&g].clone();
+            let path = self.closure_path.get(&g).cloned().unwrap_or_default();
+            let caps =
+                info.caps.iter().map(|c| (self.place_text(&c.place), c.kind, self.resolve(c.place.ty()))).collect();
+            cls.push((self.body_of(g), path, info.kind, caps));
+        }
         let names = ChkNames { f: self.f, closures: &self.closures };
         let pr = Printer::new(self.s.tcx.view(), &names);
         let mut out: Vec<BodyResult> = (0..self.bodies.len()).map(|_| BodyResult::default()).collect();
@@ -70,6 +117,10 @@ impl Chk<'_> {
                     out[bi].tys.push((l as u32, safe(|| pr.ty(t))));
                 }
             }
+        }
+        for (bi, path, kind, caps) in cls {
+            let caps = caps.into_iter().map(|(p, k, t)| (p, k, safe(|| pr.ty(t)))).collect();
+            out[bi].closures.push(ClosureRes { path, kind, caps });
         }
         for (g, d, args) in callee_res {
             let bi = self.body_of(g);

@@ -83,21 +83,40 @@ impl Chk<'_> {
 
     /// `f(args)` where `f: Fn*(A..) -> R`: select the trait, project `FnOnce::Output`.
     fn overloaded_call(&mut self, i: usize, callee_ty: u32, args: &[u32]) -> Fire {
+        // The callee is autodereferenced to the callable (`f: &mut F` calls through `F`, like rustc's autoderef steps).
+        let mut callee_ty = callee_ty;
+        while matches!(self.kind(callee_ty), tk::REF | tk::REF_MUT) {
+            let inner = self.ent(callee_ty)[1];
+            match self.head(inner) {
+                Some(h) => callee_ty = h,
+                None => break,
+            }
+        }
         let p = self.pend[i];
         let bi = p.body as usize;
         let base = self.bi[bi].base;
         let ats: Vec<u32> = args.iter().map(|&a| self.ty[(base + a) as usize]).collect();
-        let tup = self.tuple(&ats);
+        // The formal inputs come from the bound (`F: Fn(&T, &T) -> bool`), the arguments are coercion sites to them.
+        let formals: Vec<u32> = ats.iter().map(|_| self.fresh()).collect();
+        let mut tup = self.tuple(&formals);
         let mut chosen = None;
-        for (tr, name) in [
-            (self.lang.fn_, "Fn::call"),
-            (self.lang.fn_mut, "FnMut::call_mut"),
-            (self.lang.fn_once, "FnOnce::call_once"),
-        ] {
-            if self.solve_trait(bi, tr, &[callee_ty, tup], true) == Status::Ok {
-                chosen = Some(name);
+        let mut bound_formals = true;
+        for pass in 0..2 {
+            for (tr, name) in [
+                (self.lang.fn_, "Fn::call"),
+                (self.lang.fn_mut, "FnMut::call_mut"),
+                (self.lang.fn_once, "FnOnce::call_once"),
+            ] {
+                if self.solve_trait(bi, tr, &[callee_ty, tup], true) == Status::Ok {
+                    chosen = Some(name);
+                    break;
+                }
+            }
+            if chosen.is_some() || pass == 1 {
                 break;
             }
+            bound_formals = false;
+            tup = self.tuple(&ats);
         }
         let Some(name) = chosen else {
             if self.phase >= 1 {
@@ -106,6 +125,12 @@ impl Chk<'_> {
             }
             return Fire::Wait;
         };
+        for (j, &a) in args.iter().enumerate() {
+            let ga = base + a;
+            if bound_formals {
+                self.coerce_site(bi, ga, ats[j], formals[j]);
+            }
+        }
         let out = self.fresh();
         let alias = self.mk_alias(self.lang.fn_once_output, &[callee_ty, tup]);
         self.push_proj(bi, alias, out);

@@ -54,7 +54,15 @@ impl Chk<'_> {
             Some(s) => {
                 let e = b.kids(s)[0];
                 let et = self.ty[self.g(bi, e) as usize];
-                if labeled || self.tail_coerce[self.g(bi, n) as usize] {
+                let tail_kind = b.kind[e as usize];
+                if self.tail_coerce[self.g(bi, n) as usize] && matches!(tail_kind, k::E_BLOCK | k::E_IF | k::E_MATCH) {
+                    // The expected type reaches a nested block / `if` / `match` tail: its arms coerce to that type.
+                    self.unify(t, et);
+                    if tail_kind == k::E_BLOCK {
+                        let ge = self.g(bi, e);
+                        self.tail_coerce[ge as usize] = true;
+                    }
+                } else if labeled || self.tail_coerce[self.g(bi, n) as usize] {
                     self.coerce_site(bi, self.g(bi, e), et, t);
                 } else {
                     self.unify(t, et);

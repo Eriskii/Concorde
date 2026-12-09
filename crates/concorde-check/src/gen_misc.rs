@@ -29,7 +29,7 @@ impl Chk<'_> {
         let t = self.ty[g as usize];
         let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
         if b.fl(n) & k::F_QSELF != 0 {
-            return self.unsupported(bi, "qualified path");
+            return self.gen_qself_path(bi, n);
         }
         match res::class(r) {
             res::LOCAL => {
@@ -57,6 +57,10 @@ impl Chk<'_> {
                         self.register_preds(bi, d, &args);
                         self.callee.insert(g, Callee { def: d, args });
                     }
+                    dk::CONST_PARAM => match self.f.const_param_ty.get(&d) {
+                        Some(&ct) => self.unify(t, ct),
+                        None => self.unsupported(bi, "const parameter type"),
+                    },
                     dk::CONST | dk::STATIC | dk::ASSOC_CONST => {
                         let ct = self.w.ty_of[d as usize];
                         let ct = self.norm_aliases(bi, ct);

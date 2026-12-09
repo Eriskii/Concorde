@@ -1,0 +1,228 @@
+//! Closure capture analysis and closure kind inference (rustc `upvar.rs`, edition 2021+ disjoint captures), run after
+//! the rounds on the final types: per closure, post-order (inner closures first), the use visitor collects `(place, kind)`
+//! events; they are restricted (raw pointers, unions, arrays), optimized (shared-reference tails), the closure kind is
+//! read off them (by value: `FnOnce`, mutable: `FnMut`), `move` / by-value / `Drop` adjustments are applied, and the
+//! places are reduced to the minimal set (ancestors absorb descendants, kinds merge by maximum).
+
+use crate::ast::k;
+use crate::capture_place::*;
+use crate::capture_use::Vis;
+use crate::cx::Chk;
+use concorde_ty::consts::tk;
+use concorde_ty::solve_cpu::Status;
+
+#[derive(Clone, Debug)]
+pub struct Cap {
+    pub place: Place,
+    pub kind: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClosureInfo {
+    /// 0 `Fn`, 1 `FnMut`, 2 `FnOnce`.
+    pub kind: u8,
+    pub caps: Vec<Cap>,
+}
+
+impl<'w> Chk<'w> {
+    /// Kinds demanded by `Fn*` obligations whose self type is a closure: the most restrictive wins (`Fn` over `FnOnce`).
+    fn expected_kinds(&mut self) {
+        let by_def: Vec<(u32, u32)> = self
+            .closures
+            .iter()
+            .filter_map(|(d, p)| Some((*d, *self.closure_path.iter().find(|(_, q)| *q == p)?.0)))
+            .collect();
+        let traits = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once];
+        for i in 0..self.pend.len() {
+            let p = self.pend[i];
+            if p.kind != crate::cx::pk::OBLIG {
+                continue;
+            }
+            let Some(kd) = traits.iter().position(|&t| t == p.a) else { continue };
+            let Some(&s) = self.list(p.b).first() else { continue };
+            let s = self.resolve(s);
+            if self.kind(s) != tk::CLOSURE {
+                continue;
+            }
+            let def = self.ent(s)[1];
+            if let Some(&(_, g)) = by_def.iter().find(|x| x.0 == def) {
+                let e = self.cl_expected.entry(g).or_insert(2);
+                *e = (*e).min(kd as u8);
+            }
+        }
+    }
+
+    pub fn analyze_captures(&mut self) {
+        self.expected_kinds();
+        for bi in 0..self.bodies.len() {
+            if self.bi[bi].unsupported.is_some() {
+                continue;
+            }
+            let b = self.bodies[bi];
+            let mut cls: Vec<u32> = (0..b.len() as u32).filter(|&n| b.kind[n as usize] == k::E_CLOSURE).collect();
+            cls.sort_by_key(|&n| (n + b.size[n as usize], std::cmp::Reverse(n)));
+            for n in cls {
+                self.analyze_closure(bi, n);
+            }
+        }
+    }
+
+    fn analyze_closure(&mut self, bi: usize, n: u32) {
+        let b = self.bodies[bi];
+        let kids = b.kids(n);
+        let Some(&body) = kids.last() else { return };
+        let (lo, hi) = (n, n + b.size[n as usize]);
+        let evs = {
+            let mut v = Vis { c: self, bi, b, lo, hi, evs: vec![] };
+            v.consume(body);
+            v.evs
+        };
+        let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs);
+        let g = self.bi[bi].base + n;
+        if let Some(&e) = self.cl_expected.get(&g) {
+            info.kind = e;
+        }
+        self.cl_info.insert(g, info);
+    }
+
+    fn truncate_place(&self, p: &mut Place, kd: &mut u8, len: usize) {
+        p.truncate(len, kd, &|t| self.kind(t) == tk::REF_MUT);
+    }
+
+    /// `restrict_capture_precision`: raw pointers, unions, indexing.
+    fn restrict(&self, p: &mut Place, kd: &mut u8) {
+        if self.is_raw(p.base_ty) || self.is_union(p.base_ty) {
+            self.truncate_place(p, kd, 0);
+        }
+        for i in 0..p.projs.len() {
+            let t = p.projs[i].ty;
+            if self.is_raw(t) || self.is_union(t) {
+                self.truncate_place(p, kd, i + 1);
+                break;
+            }
+        }
+        if let Some(i) = p.projs.iter().position(|x| matches!(x.k, PK::Index | PK::Subslice)) {
+            self.truncate_place(p, kd, i);
+        }
+    }
+
+    /// `truncate_capture_for_optimization`: fields read through a shared reference need no precision.
+    fn optimize(&self, p: &mut Place, kd: &mut u8) {
+        if let Some(i) = p.projs.iter().rposition(|x| x.k == PK::Deref) {
+            if self.kind(p.ty_before(i)) == tk::REF {
+                self.truncate_place(p, kd, i + 1);
+            }
+        }
+    }
+
+    fn finish_closure(&mut self, bi: usize, is_move: bool, evs: Vec<(Place, u8)>) -> ClosureInfo {
+        if std::env::var_os("ECHK_CAP").is_some() {
+            for (p, k) in &evs {
+                eprintln!("  cap event {} kind {k}", self.place_text(p));
+            }
+        }
+        let mut kind = 0u8;
+        let mut processed: Vec<(Place, u8)> = vec![];
+        for (mut pl, mut kd) in evs {
+            self.restrict(&mut pl, &mut kd);
+            self.optimize(&mut pl, &mut kd);
+            kind = kind.max(match kd {
+                VALUE => 2,
+                MUT | UNIQUE => 1,
+                _ => 0,
+            });
+            let first_deref = pl.projs.iter().position(|x| x.k == PK::Deref);
+            if is_move || kd == VALUE {
+                if let Some(i) = first_deref {
+                    self.truncate_place(&mut pl, &mut kd, i);
+                }
+                if is_move {
+                    kd = VALUE;
+                }
+            }
+            if kd == VALUE && !self.is_copy(bi, pl.ty()) {
+                for i in 0..pl.projs.len() {
+                    let t = pl.ty_before(i);
+                    if self.has_drop_impl(bi, t) {
+                        self.truncate_place(&mut pl, &mut kd, i);
+                        break;
+                    }
+                }
+            }
+            match processed.iter_mut().find(|e| e.0.same(&pl)) {
+                Some(e) => e.1 = e.1.max(kd),
+                None => processed.push((pl, kd)),
+            }
+        }
+        let mut roots: Vec<(u32, Vec<(Place, u8)>)> = vec![];
+        for (pl, kd) in processed {
+            let ri = match roots.iter().position(|r| r.0 == pl.var) {
+                Some(i) => i,
+                None => {
+                    roots.push((pl.var, vec![]));
+                    roots.len() - 1
+                }
+            };
+            let list = &mut roots[ri].1;
+            let mut kd2 = kd;
+            let before = list.len();
+            let mut_ref = |t: u32| self.kind(t) == tk::REF_MUT;
+            // A descendant absorbed into its ancestor is truncated to it first (a `&mut` dereference turns mutable unique).
+            list.retain(|(p2, k2)| {
+                let desc = pl.is_prefix_of(p2) && pl.projs.len() < p2.projs.len();
+                if desc {
+                    let (mut q, mut kk) = (p2.clone(), *k2);
+                    q.truncate(pl.projs.len(), &mut kk, &mut_ref);
+                    kd2 = kd2.max(kk);
+                }
+                !desc
+            });
+            if list.len() == before {
+                if let Some(e) = list.iter_mut().find(|(p2, _)| p2.is_prefix_of(&pl)) {
+                    let (mut q, mut kk) = (pl.clone(), kd);
+                    q.truncate(e.0.projs.len(), &mut kk, &mut_ref);
+                    e.1 = e.1.max(kk);
+                    continue;
+                }
+            }
+            list.push((pl, kd2));
+        }
+        let mut caps = vec![];
+        for (_, mut list) in roots {
+            list.sort_by(|a, b| {
+                for (x, y) in a.0.projs.iter().zip(b.0.projs.iter()) {
+                    if let (PK::Field(i, _), PK::Field(j, _)) = (x.k, y.k) {
+                        if i != j {
+                            return i.cmp(&j);
+                        }
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            caps.extend(list.into_iter().map(|(place, kind)| Cap { place, kind }));
+        }
+        ClosureInfo { kind, caps }
+    }
+
+    /// Kind of the closure type `t` if its body has been analyzed.
+    pub fn closure_kind_of(&self, t: u32) -> Option<u8> {
+        let def = self.ent(t)[1];
+        let path = &self.closures.iter().find(|c| c.0 == def)?.1;
+        let g = self.closure_path.iter().find(|(_, p)| *p == path)?.0;
+        self.cl_info.get(g).map(|i| i.kind)
+    }
+
+    /// Which `Fn*` trait a call of a value of type `t` resolves to (0 `Fn`, 1 `FnMut`, 2 `FnOnce`).
+    pub fn call_trait_kind(&mut self, bi: usize, t: u32, args: &[u32]) -> u8 {
+        // Only the arity matters: the arguments are coerced to the bound's inputs (`F: FnMut(&T)` accepts `&mut T`).
+        let vars: Vec<u32> = args.iter().map(|_| self.fresh()).collect();
+        let tup = self.tuple(&vars);
+        let env = self.bi[bi].env;
+        for (i, tr) in [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].into_iter().enumerate() {
+            if matches!(self.s.eval(tr, &[t, tup], env).ans.status, Status::Ok | Status::Ambig) {
+                return i as u8;
+            }
+        }
+        2
+    }
+}

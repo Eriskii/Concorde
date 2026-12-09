@@ -64,7 +64,8 @@ impl Solver<'_> {
             Work::Trait(t) => t,
             _ => {
                 let me = goal[0];
-                if self.tcx.kind(me) == tk::INFER {
+                // A general variable decides nothing; an integer / float variable can still select the integer impls.
+                if self.tcx.kind(me) == tk::INFER && !matches!(self.tcx.as_infer(me), Some((_, 1 | 2))) {
                     return Step::Done(Answer::of(Status::Ambig));
                 }
                 if self.tcx.kind(me) == tk::ERROR && self.is_poisoned(me) {

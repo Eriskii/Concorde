@@ -174,17 +174,11 @@ impl Chk<'_> {
             }
             k::E_REPEAT => {
                 let e = tk_(self, kids[0]);
-                let len = b.children(kids[1]).next().filter(|&x| b.kind[x as usize] == k::E_LIT).or(Some(kids[1]));
-                match len.and_then(|l| if b.kind[l as usize] == k::E_LIT { self.int_value(bi, l) } else { None }) {
-                    Some(n) => {
-                        let len = self.const_usize(n);
-                        let at = self.mk(tk::ARRAY, e, len);
-                        self.unify(t, at);
-                        let lt = tk_(self, kids[1]);
-                        self.unify(lt, Self::usize_ty());
-                    }
-                    None => self.unsupported(bi, "repeat length"),
-                }
+                let len = self.len_const(bi, kids[1]);
+                let at = self.mk(tk::ARRAY, e, len);
+                self.unify(t, at);
+                let lt = tk_(self, kids[1]);
+                self.unify(lt, Self::usize_ty());
             }
             k::E_REF => {
                 let c = tk_(self, kids[0]);

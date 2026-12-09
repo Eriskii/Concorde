@@ -70,6 +70,10 @@ impl Chk<'_> {
             return None;
         }
         let input0 = l[1];
+        // A projection that stays rigid (`<P as Pattern>::Searcher`) is an opaque type: only a bare `Self` accepts it.
+        if matches!(self.kind(adj), tk::ALIAS_PROJ | tk::ALIAS_OPAQUE) && self.kind(input0) != tk::PARAM {
+            return None;
+        }
         let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
         let mut st = UState::new(self.w.gen_total[item as usize] as usize);
         if !unify_args(&self.s.tcx, &[input0], &canon, &mut st, false) {
@@ -104,6 +108,10 @@ impl Chk<'_> {
             .unwrap_or_default();
         // Methods of the principal trait of a `dyn` receiver count like inherent ones (in scope or not).
         if std::env::var_os("ECHK_DEBUG").is_some() {
+            let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
+            for (s, ov) in &steps {
+                eprintln!("  step {} overloaded={ov}", pr.ty(*s));
+            }
             eprintln!(
                 "probe name={} steps={} traits_in_scope={} tcands={:?} bound={}",
                 self.f.syms[name as usize],
@@ -115,6 +123,10 @@ impl Chk<'_> {
         }
         for (si, &(s, _)) in steps.iter().enumerate() {
             let ss = self.shallow(s);
+            // An autoderef step whose type is still unknown cannot be probed (rustc has inferred earlier statements by now).
+            if self.is_unresolved_var(ss) && self.phase < 2 {
+                return None;
+            }
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
             let inh: Vec<(u32, u32)> = self.f.inherent_methods.get(&(simp, name)).cloned().unwrap_or_default();
             for mode in 0..3u8 {
@@ -160,6 +172,15 @@ impl Chk<'_> {
     }
 
     pub fn record_receiver_adjust(&mut self, node: u32, pick: &Pick) {
+        if std::env::var_os("ECHK_CAP").is_some() {
+            eprintln!(
+                "recv adjust node {node}: item {} step {} mode {} steps {}",
+                self.f.paths[pick.item as usize],
+                pick.step,
+                pick.mode,
+                pick.steps.len()
+            );
+        }
         for (j, &(_, ov)) in pick.steps.iter().enumerate().take(pick.step + 1).skip(1) {
             let _ = j;
             self.record_adj(node, Adj::Deref { overloaded: ov });
@@ -174,6 +195,11 @@ impl Chk<'_> {
         }
         if pick.mode > 0 {
             self.record_adj(node, Adj::Borrow { mutable: pick.mode == 2 });
+        } else if matches!(self.kind(last), tk::REF | tk::REF_MUT) {
+            // A by-value pick on a reference receiver gets a `&*` / `&mut *` reborrow.
+            let m = self.kind(last) == tk::REF_MUT;
+            self.record_adj(node, Adj::Deref { overloaded: false });
+            self.record_adj(node, Adj::Borrow { mutable: m });
         }
     }
 

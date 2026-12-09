@@ -1,0 +1,162 @@
+//! Lex and parse a list of files with the GPU lexer and header parser (the stand-in for `eris-load`'s boot-window
+//! CPU path). The result keeps host-readable views of the tokens for cfg evaluation and symbol text.
+
+use super::cfg::Toks;
+use eris_gpu::{GpuBuffer, MetalContext};
+use eris_lex::{LexOutput, Lexer, TokenKind};
+use eris_syntax::parse::{Ast, ParseLimits, Parser};
+use eris_syntax::tree::{self, TokenInput};
+use std::path::PathBuf;
+
+/// A context with every library registered, plus the lexer and parser.
+pub struct Stack {
+    pub ctx: MetalContext,
+    pub lexer: Lexer,
+    pub parser: Parser,
+}
+
+impl Stack {
+    pub fn new() -> Result<Stack, String> {
+        let mut ctx = MetalContext::empty()?;
+        eris_syntax::register(&mut ctx)?;
+        crate::register(&mut ctx)?;
+        let lexer = Lexer::new(&mut ctx)?;
+        let parser = Parser::new(&ctx)?;
+        Ok(Stack { ctx, lexer, parser })
+    }
+
+    /// Reads, lexes and header-parses `paths` (each its own file of one shared buffer).
+    pub fn parse_files(&self, paths: &[PathBuf]) -> Result<Parsed, String> {
+        self.parse_files_opts(paths, false)
+    }
+
+    /// `bodies`: also parse every function body, constant initialiser, ... (and those of items inside them).
+    pub fn parse_files_opts(&self, paths: &[PathBuf], bodies: bool) -> Result<Parsed, String> {
+        let ctx = &self.ctx;
+        let loaded = ctx.load_files(paths, 4)?;
+        let (lex, _) = self.lexer.lex_blocking(ctx, &loaded.bytes, &loaded.file_start)?;
+        let n = lex.token_count();
+        let file_start = ctx.upload_slice(&loaded.file_start)?;
+        let input = TokenInput {
+            kind: &lex.kind,
+            flags: &lex.flags,
+            lo: &lex.lo,
+            aux: &lex.aux,
+            n,
+            file_start: &file_start,
+            n_files: paths.len(),
+        };
+        let batch = ctx.begin_batch()?;
+        let trees = tree::encode_token_trees(ctx, &batch, &input)?;
+        batch.commit_and_wait()?;
+        let lim = ParseLimits::for_tokens(n, paths.len());
+        let mut res = self.parser.parse(ctx, &trees, &input, lim)?;
+        if bodies {
+            res = self.parser.parse_all_bodies(ctx, &trees, &input, res)?.0;
+        }
+        if !res.errors.is_empty() {
+            let e = &res.errors[0];
+            return Err(format!(
+                "{} parse errors, first in {}: {}",
+                res.errors.len(),
+                paths.get(e.file).map(|p| p.display().to_string()).unwrap_or_default(),
+                e.message
+            ));
+        }
+        let file_tok: Vec<u32> = trees.file_tok.as_slice().to_vec();
+        Ok(Parsed {
+            paths: paths.to_vec(),
+            bytes: loaded.bytes,
+            file_start: loaded.file_start,
+            lex,
+            ast: res.ast,
+            file_tok,
+        })
+    }
+}
+
+/// Lexed and parsed files.
+pub struct Parsed {
+    pub paths: Vec<PathBuf>,
+    pub bytes: GpuBuffer<u8>,
+    pub file_start: Vec<u32>,
+    pub lex: LexOutput,
+    pub ast: Ast,
+    /// First token index of each file, then the token count.
+    pub file_tok: Vec<u32>,
+}
+
+impl Parsed {
+    pub fn src(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    pub fn n_tokens(&self) -> usize {
+        self.lex.token_count()
+    }
+
+    pub fn head(&self, i: usize) -> u32 {
+        self.ast.head.as_slice()[i]
+    }
+
+    pub fn kind(&self, i: usize) -> u16 {
+        eris_syntax::ast::kind_of(self.head(i))
+    }
+
+    pub fn flags(&self, i: usize) -> u32 {
+        eris_syntax::ast::flags_of(self.head(i))
+    }
+
+    /// Text of symbol `id`.
+    pub fn sym_text(&self, id: u32) -> String {
+        String::from_utf8_lossy(self.lex.symbol_text(self.src(), id)).into_owned()
+    }
+
+    /// Source text of token `t`.
+    pub fn tok_text(&self, t: usize) -> String {
+        let (lo, hi) = (self.lex.lo.as_slice()[t] as usize, self.lex.hi.as_slice()[t] as usize);
+        String::from_utf8_lossy(&self.src()[lo..hi]).into_owned()
+    }
+
+    /// Children of node `i`.
+    pub fn children(&self, i: usize) -> Vec<usize> {
+        let size = self.ast.size.as_slice();
+        let mut v = Vec::new();
+        let mut c = i + 1;
+        while c < i + size[i] as usize {
+            v.push(c);
+            c += size[c] as usize;
+        }
+        v
+    }
+
+    /// Symbol ids by text, for the symbols of this lex (a hash map over the whole table).
+    pub fn symbol_map(&self) -> std::collections::HashMap<Vec<u8>, u32> {
+        let mut m = std::collections::HashMap::new();
+        for id in 0..self.lex.symbol_count() as u32 {
+            m.insert(self.lex.symbol_text(self.src(), id).to_vec(), id);
+        }
+        m
+    }
+}
+
+impl Toks for Parsed {
+    fn n(&self) -> usize {
+        self.n_tokens()
+    }
+
+    fn class(&self, i: usize) -> (u8, String) {
+        let kind = self.lex.kind.as_slice()[i];
+        match TokenKind::from_u8(kind) {
+            Some(TokenKind::Ident) => (0, self.tok_text(i)),
+            Some(TokenKind::LitStr) => {
+                let t = self.tok_text(i);
+                (1, t.trim_matches('"').to_string())
+            }
+            Some(TokenKind::Punct) => (2, char::from(self.lex.aux.as_slice()[i] as u8).to_string()),
+            Some(TokenKind::OpenParen) => (3, String::new()),
+            Some(TokenKind::CloseParen) => (4, String::new()),
+            _ => (5, String::new()),
+        }
+    }
+}

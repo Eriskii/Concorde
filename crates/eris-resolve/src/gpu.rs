@@ -1,0 +1,74 @@
+//! Dispatch helpers: counts that live on the GPU and indirect dispatch sized from them.
+//!
+//! Every list length of the resolver is a slot of one `counts` buffer. `plan` turns all slots into indirect
+//! dispatch records (`args`), `dispatch` binds a slot's count at buffer 30 and launches a kernel over it.
+
+use crate::consts::slot;
+use eris_gpu::{CommandBatch, GpuBuffer, MetalContext};
+
+pub const TG: usize = 256;
+/// Buffer index of the dispatch count in every kernel that has one.
+pub const BUF_N: usize = 30;
+
+pub struct Gpu<'a> {
+    pub ctx: &'a MetalContext,
+    pub batch: &'a CommandBatch,
+    pub counts: &'a GpuBuffer<u32>,
+    pub args: &'a GpuBuffer<u32>,
+}
+
+impl<'a> Gpu<'a> {
+    /// Computes the indirect dispatch records of every slot from the counts written so far.
+    pub fn plan(&self) {
+        let b = self.batch;
+        b.bind_pipeline(self.ctx.pipeline("res_plan"));
+        b.set_buffer(0, self.counts);
+        b.set_buffer(1, self.args);
+        b.set_bytes(2, &(slot::N as u32));
+        b.dispatch_threads(slot::N, 32);
+    }
+
+    /// Launches `kernel` over the items of `slot` (threads = count, or threadgroups = count for `slot::BLOCKS`).
+    /// `bind` sets the kernel's buffers; the count is bound at buffer 30.
+    pub fn dispatch(&self, kernel: &str, slot: usize, bind: impl FnOnce(&CommandBatch)) {
+        let b = self.batch;
+        b.bind_pipeline(self.ctx.pipeline(kernel));
+        bind(b);
+        b.set_buffer_offset(BUF_N, self.counts, slot * 4);
+        b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
+    }
+
+    /// One thread, no count.
+    pub fn single(&self, kernel: &str, bind: impl FnOnce(&CommandBatch)) {
+        self.batch.bind_pipeline(self.ctx.pipeline(kernel));
+        bind(self.batch);
+        self.batch.dispatch_threads(1, 1);
+    }
+
+    /// `threads` threads with a host-known count.
+    pub fn threads(&self, kernel: &str, threads: usize, bind: impl FnOnce(&CommandBatch)) {
+        self.batch.bind_pipeline(self.ctx.pipeline(kernel));
+        bind(self.batch);
+        self.batch.dispatch_threads(threads, TG);
+    }
+
+    /// Copies up to four 1-element totals (scan totals) into count slots, adding a constant to each.
+    pub fn collect(&self, items: &[(usize, &GpuBuffer<u32>, u32)]) {
+        assert!(items.len() <= 4);
+        let b = self.batch;
+        b.bind_pipeline(self.ctx.pipeline("res_collect"));
+        b.set_buffer(0, self.counts);
+        let (mut slots, mut adds) = ([u32::MAX; 4], [0u32; 4]);
+        for i in 0..4 {
+            let src = items.get(i).map(|x| x.1).unwrap_or(self.counts);
+            if let Some(x) = items.get(i) {
+                slots[i] = x.0 as u32;
+                adds[i] = x.2;
+            }
+            b.set_buffer(1 + i, src);
+        }
+        b.set_bytes(5, &slots);
+        b.set_bytes(6, &adds);
+        b.dispatch_threads(4, 4);
+    }
+}

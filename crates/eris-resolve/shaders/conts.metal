@@ -1,0 +1,52 @@
+// Stage 3b: containers (modules, enums, traits), the module of every def, and crate roots.
+
+// d1[d] = (module, cidx, crate, 0); for containers also cont_def[cidx] and cinfo[cidx] = (def, module, kind, crate).
+kernel void res_def_module(
+    device const uint4* d0       [[buffer(0)]],
+    device const uint*  s_cont   [[buffer(1)]],   // exclusive scan of the container flags
+    device const uint4* crates   [[buffer(2)]],
+    device uint4*       d1       [[buffer(3)]],
+    device uint*        cont_def [[buffer(4)]],
+    device uint4*       cinfo    [[buffer(5)]],
+    constant Params&    P        [[buffer(6)]],
+    device atomic_uint* status   [[buffer(7)]],
+    constant uint&      n        [[buffer(BUF_N)]],
+    uint d [[thread_position_in_grid]]
+) {
+    if (d >= n) return;
+    uint4 info = d0[d];
+    uint kd = def_kind_of(info);
+    bool cont = (kd == DK_MOD || kd == DK_ENUM || kd == DK_TRAIT);
+    uint module = NONE;
+    uint p = info.w;
+    while (p != NONE) {
+        uint4 pi = d0[p];
+        if (def_kind_of(pi) == DK_MOD) { module = s_cont[p]; break; }
+        p = pi.w;
+    }
+    uint crate = crate_of_node(crates, P.n_crates, info.x);
+    uint c = cont ? s_cont[d] : NONE;
+    d1[d] = uint4(module, c, crate, 0u);
+    if (cont) {
+        if (c >= P.conts_cap) { atomic_fetch_or_explicit(&status[ST_OVERFLOW], 8u, memory_order_relaxed); return; }
+        cont_def[c] = d;
+        cinfo[c] = uint4(d, module, kd, crate);
+    }
+}
+
+// croot[c] = container index of crate c's root module; croot_def[c] = its DefId.
+kernel void res_croot(
+    device const uint*  dnode     [[buffer(0)]],
+    device const uint4* d1        [[buffer(1)]],
+    device const uint4* crates    [[buffer(2)]],
+    device uint*        croot     [[buffer(3)]],
+    device uint*        croot_def [[buffer(4)]],
+    constant Params&    P         [[buffer(5)]],
+    constant uint&      n_defs    [[buffer(BUF_N)]],
+    uint c [[thread_position_in_grid]]
+) {
+    if (c >= P.n_crates) return;
+    uint d = def_of_node(dnode, n_defs, crates[c].x);
+    croot_def[c] = d;
+    croot[c] = (d == NONE) ? NONE : d1[d].y;
+}

@@ -1,0 +1,13 @@
+[package]
+name = "eris-resolve"
+version = "0.1.0"
+description = "GPU name resolution: DefIds, module name tables, import fixpoint, header paths"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+eris-gpu.workspace = true
+# Only the test harness (`harness`, a stand-in for eris-load) and the syntax constants use these.
+eris-lex = { path = "../eris-lex" }
+eris-syntax = { path = "../eris-syntax" }

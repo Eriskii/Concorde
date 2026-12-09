@@ -1,0 +1,119 @@
+//! GPU name resolution for ErisRustCompiler: DefIds, per-module name tables, the import fixpoint, header paths.
+//!
+//! See `FORMAT.md` for the input and output contracts and `docs/MIDDLE.md` ("eris-resolve") for the design.
+
+pub mod bodies;
+pub mod consts;
+pub mod cpu;
+mod gpu;
+pub mod harness;
+pub mod input;
+pub mod output;
+mod pipeline;
+pub mod query;
+mod rounds;
+pub mod tables;
+
+use eris_gpu::{LibrarySpec, MetalContext};
+
+pub use input::{ArenaView, CrateInfo, Hygiene, ModFile, ResolveInput, WellKnown};
+pub use pipeline::resolve_headers;
+pub use tables::{Limits, Params, ResolveStats, Resolved};
+
+const COMMON: &str = include_str!("../shaders/common.metal");
+const TABLES: &str = include_str!("../shaders/tables.metal");
+const LOOKUP: &str = include_str!("../shaders/lookup.metal");
+
+/// A shader library: its sources (after the generated header and `common.metal`) and kernels.
+pub struct Lib {
+    pub label: &'static str,
+    pub shaders: &'static [(&'static str, &'static str)],
+    pub kernels: &'static [&'static str],
+}
+
+/// Small libraries, each compiled on its own (ARCHITECTURE principle 8).
+pub const LIBS: &[Lib] = &[
+    Lib {
+        label: "eris-resolve/select",
+        shaders: &[
+            ("control.metal", include_str!("../shaders/control.metal")),
+            ("select.metal", include_str!("../shaders/select.metal")),
+        ],
+        kernels: &["res_plan", "res_collect", "res_init", "res_sel_count", "res_sel_emit"],
+    },
+    Lib {
+        label: "eris-resolve/defs",
+        shaders: &[
+            ("tables.metal", TABLES),
+            ("defs.metal", include_str!("../shaders/defs.metal")),
+            ("conts.metal", include_str!("../shaders/conts.metal")),
+            ("vis.metal", include_str!("../shaders/vis.metal")),
+        ],
+        kernels: &["res_classify", "res_def_scatter", "res_def_parent", "res_def_module", "res_croot", "res_def_vis"],
+    },
+    Lib {
+        label: "eris-resolve/entries",
+        shaders: &[
+            ("tables.metal", TABLES),
+            ("entries.metal", include_str!("../shaders/entries.metal")),
+            ("imports_prep.metal", include_str!("../shaders/imports_prep.metal")),
+        ],
+        kernels: &[
+            "res_ent_items",
+            "res_synth_entries",
+            "res_ent_post",
+            "res_imp_scatter",
+            "res_imp_count",
+            "res_imp_emit",
+            "res_glob_flag",
+            "res_glob_emit",
+            "res_glob_seg",
+            "res_zero_u2",
+        ],
+    },
+    Lib {
+        label: "eris-resolve/imports",
+        shaders: &[
+            ("tables.metal", TABLES),
+            ("lookup.metal", LOOKUP),
+            ("imports.metal", include_str!("../shaders/imports.metal")),
+        ],
+        kernels: &["res_import_round", "res_import_final", "res_prelude_init"],
+    },
+    Lib {
+        label: "eris-resolve/paths",
+        shaders: &[
+            ("tables.metal", TABLES),
+            ("lookup.metal", LOOKUP),
+            ("paths.metal", include_str!("../shaders/paths.metal")),
+        ],
+        kernels: &["res_paths", "res_query"],
+    },
+    Lib {
+        label: "eris-resolve/bodies",
+        shaders: &[
+            ("tables.metal", TABLES),
+            ("lookup.metal", LOOKUP),
+            ("paths.metal", include_str!("../shaders/paths.metal")),
+            ("bodies.metal", include_str!("../shaders/bodies.metal")),
+        ],
+        kernels: &["res_body_count", "res_body_paths"],
+    },
+];
+
+/// Declares every eris-resolve library (lazily, nothing compiles yet), and the eris-gpu primitives it uses.
+pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
+    eris_gpu::register_all(ctx)?;
+    let header = consts::msl_header();
+    for lib in LIBS {
+        let mut sources: Vec<(&str, &str)> = vec![("header", &header), ("common.metal", COMMON)];
+        sources.extend_from_slice(lib.shaders);
+        ctx.declare_libraries(&[LibrarySpec { label: lib.label, sources: &sources, kernels: lib.kernels }])?;
+    }
+    Ok(())
+}
+
+/// Names of every kernel, for prewarming.
+pub fn kernel_names() -> Vec<&'static str> {
+    LIBS.iter().flat_map(|l| l.kernels.iter().copied()).collect()
+}

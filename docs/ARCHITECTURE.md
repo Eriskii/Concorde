@@ -174,6 +174,24 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 - **Mono and codegen:** mono as a worklist fixpoint; codegen per function (measure → scan → emit); Mach-O
   linking against libSystem (std needs libc).
 
+## Future: resident mode and what fast compiles enable
+
+Not on the current path, but stages should not rule these out.
+
+- **REPL.** A resident session boots the GPU once and keeps std loaded, expanded, resolved and its signatures
+  collected, as session state. Each input type-checks against that state, compiles only newly reachable bodies,
+  and runs from executable memory (`MAP_JIT`) instead of a Mach-O file. The target is about 1-2 ms per line.
+  REPL semantics (values living across inputs, redefinition, printing) can borrow from evcxr. Design
+  implications now: type checking and lowering should accept "more bodies against existing state", and codegen
+  should be able to emit into memory.
+- **Other things it enables:**
+  - shebang Rust scripts (`#!/usr/bin/env eris`) that start faster than Python
+  - hot-swapping function bodies in a running program
+  - full compiler diagnostics on every keystroke
+  - runtime specialization: generate Rust for data (a regex, a query) and compile it on the spot
+  - mutation testing and compiler fuzzing at thousands of builds per second
+  - running all of `tests/ui` or crater-style crates.io sweeps locally in seconds
+
 ## CPU exceptions
 
 1. **The boot window** (approved 2026-12-08). Until the device exists and its clocks have ramped, the GPU is

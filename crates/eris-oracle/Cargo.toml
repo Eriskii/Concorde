@@ -20,6 +20,11 @@ name = "oracle"
 path = "tests/oracle.rs"
 required-features = ["rustc"]
 
+[[test]]
+name = "instances"
+path = "tests/instances.rs"
+required-features = ["rustc"]
+
 # The oracle links rustc's internals (`rustc_private`), which needs `RUSTC_BOOTSTRAP=1` on the stable toolchain.
 # That would break `cargo build --workspace` for everybody else, so the real code sits behind this feature:
 #   RUSTC_BOOTSTRAP=1 cargo build --release -p eris-oracle --features rustc

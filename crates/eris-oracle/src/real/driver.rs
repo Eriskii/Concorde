@@ -66,6 +66,7 @@ impl Callbacks for Oracle {
                 Dump::Sigs => super::sigs::dump(&cx),
                 Dump::Typeck => super::typeck::dump(&cx),
                 Dump::Mono => super::mono::dump(&cx),
+                Dump::Instances => super::instances::dump(&cx),
             };
             results.push((d, sink, t.elapsed().as_secs_f64()));
         }
@@ -81,6 +82,34 @@ impl Callbacks for Oracle {
             }
         }
         Compilation::Stop
+    }
+}
+
+/// rustc finds the *dependencies* of an `--extern` crate (std's `hashbrown` needs `rustc_std_workspace_alloc`) by
+/// name and hash in the `-L` search paths, never through `--extern`, and falls back to the toolchain's own copy
+/// (a different hash: E0460 "found possibly newer version"). Cargo therefore passes `-L dependency=DIR`; do the same
+/// for every directory an `--extern` file lives in, so a `-Zbuild-std` deps directory works as it is.
+fn add_extern_search_paths(args: &mut Vec<String>) {
+    let mut dirs: Vec<String> = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let value = match args[i].strip_prefix("--extern=") {
+            Some(v) => Some(v.to_string()),
+            None if args[i] == "--extern" => args.get(i + 1).cloned(),
+            None => None,
+        };
+        i += 1;
+        // `[options:]name=path`
+        let Some(path) = value.as_deref().and_then(|v| v.split_once('=')).map(|(_, p)| p) else { continue };
+        let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) else { continue };
+        let dir = dir.to_string_lossy().to_string();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for d in dirs {
+        args.push("-L".to_string());
+        args.push(format!("dependency={d}"));
     }
 }
 
@@ -106,6 +135,7 @@ pub fn main() -> ExitCode {
     if !args.iter().any(|a| a == "--sysroot" || a.starts_with("--sysroot=")) && !super::ctx::sysroot().is_empty() {
         args.push(format!("--sysroot={}", super::ctx::sysroot()));
     }
+    add_extern_search_paths(&mut args);
     let early_dcx = EarlyDiagCtxt::new(ErrorOutputType::default());
     rustc_driver::init_rustc_env_logger(&early_dcx);
     rustc_driver::install_ice_hook("https://github.com/rust-lang/rust/issues/new", |_| ());

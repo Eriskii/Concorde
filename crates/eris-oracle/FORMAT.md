@@ -16,16 +16,20 @@ target/release/eris-oracle --items --typeck --edition=2024 --crate-type=bin main
 
 `rustc_private` needs `RUSTC_BOOTSTRAP=1` on the stable toolchain, so the real code is behind the `rustc` feature
 and the binary and its tests have `required-features`; plain `cargo build --workspace` skips them. The oracle sets
-`RUSTC_BOOTSTRAP=1` and `RUSTC_ICE=0` itself when running (std needs unstable features) and adds `--sysroot`.
+`RUSTC_BOOTSTRAP=1` and `RUSTC_ICE=0` itself when running (std needs unstable features), adds `--sysroot`, and adds `-L dependency=DIR` for
+the directory of every `--extern` file (rustc finds the *dependencies* of an extern crate only through `-L`, as cargo
+arranges; without it the toolchain's own copy of e.g. `compiler_builtins` is picked and rustc reports E0460).
 
 Everything that is not an oracle flag goes to rustc unchanged (`--edition`, `--cfg`, `--extern`, `-C`, `-Z`...);
 `--` ends oracle flags. The oracle stops right after its dumps: nothing is codegenned, linked or written.
 
 | flag | meaning |
 | --- | --- |
-| `--items --expansions --resolve --sigs --typeck --mono`, `--all` | which dumps to produce |
+| `--items --expansions --resolve --sigs --typeck --mono`, `--all` | which dumps to produce (`--all` is these six) |
+| `--instances` | the `instances` dump (trait-method resolution on concrete types); **not** part of `--all` |
+| `--oracle-walk W` | `instances`: which MIR bodies to walk, `mono` (default) or `bodies` |
 | `--oracle-out DIR` | write `DIR/<dump>.txt` (default: stdout, each dump under a `## name` header) |
-| `--oracle-filter PFX` | keep records whose def path (owner for `resolve`, root for `typeck`, instance for `mono`) starts with `PFX`; repeatable; `expansions` is not filtered |
+| `--oracle-filter PFX` | keep records whose def path (owner for `resolve`, root for `typeck`, instance for `mono`, walked caller instance for `instances`) starts with `PFX`; repeatable; `expansions` is not filtered |
 | `--oracle-expand SEL` | print output tokens (`tokens` records): `all`, a macro name, or `span:FILE:LO-HI` |
 | `--oracle-line-col` | append `@line:col-line:col` to every span |
 | `--oracle-all-defs` | `items` also lists generic params, anon consts, closures, opaque types |
@@ -259,6 +263,42 @@ cross-crate-inlinable are linked, not instantiated, so a hello world lists a doz
 (everything reachable from `main` across core/alloc/std, which is what our mono stage computes) is obtained by
 building std so that nothing is exported: see "Running on std" below.
 
+### instances
+
+`call  KEY  inst= kind= impl= caller=`, `sel  KEY  src= impl= impl_args=`, `proj  KEY  ty=`, `closure  KEY  kind= sig= upvars=`
+
+rustc's own trait-method resolution on concrete types (`TypingEnv::fully_monomorphized()`; not in `--all`), one record per key.
+
+**Bodies walked** (`--oracle-walk`). `mono` (default, for programs with the whole-program std below): the optimized MIR
+of every `MonoItem::Fn(inst)` with `InstanceKind::Item` and MIR available, instantiated with `inst.args`; shims (drop
+glue, vtable, clone...) are not walked. `bodies` (for core/alloc/std themselves): every local fn, assoc fn and closure
+body with no type/const params, own or of its typeck root (lifetimes are fine), with identity args, so calls that involve
+generic params are not seen. `--oracle-filter PFX` selects walked bodies by instance text (the `caller`); `sel`/`proj`
+follow the surviving calls. Harvested: `Call`/`TailCall` terminators whose callee type, instantiated and normalized (regions erased), is
+`FnDef(def, args)` with `def` a trait's assoc fn (required or default method) and `args` fully concrete (no params,
+inference vars, placeholders, bound vars, errors). Primitive operators are not calls; `dyn` calls are (`virtual#N`).
+
+- `call`: `KEY` = `TRAIT::method<ARGS>`, ARGS the full substitution (Self, trait args, own args). `inst` is
+  `Instance::try_resolve` printed like a `mono` instance: the impl's method with the impl's args
+  (`alloc::vec::{impl#18}::next<i32, alloc::alloc::Global>`), for a default method the trait method with the full
+  args, a closure for `Fn::call`, shims with their `(type)` suffix; `-` for none/error. `kind`: `item`, `intrinsic`,
+  `virtual#N`, `shim:...` (as `mono`), `none` (`Ok(None)`), `error` (`Err`, or a panic caught in the resolution).
+  `impl`: the impl the resolved item is in, `-` if not an impl item. `caller`: smallest text of a walked body with the call.
+- `sel`: one per distinct trait ref of a harvested call, `KEY` = `<Self as Trait<Args>>` (`<Self as Trait>` without args),
+  from `codegen_select_candidate`. `src`: `impl` (+ `impl`, `impl_args` = the impl's full arg list, `-` if none), `param`,
+  `object` (`dyn`), `builtin:DETAIL` (`closure fn_pointer fn_def async_closure clone copy sized tuple pointee
+  discriminant_kind destruct unsize auto coroutine other`), `none` (ambiguous, unimplemented, panic).
+- `proj`: each assoc type without generics of its own (no GATs, no RPITIT types) of each distinct harvested trait ref,
+  `KEY` = `<Self as Trait<Args>>::Name`, `ty` = `try_normalize_erasing_regions` of it, `{error}` if that fails.
+- `closure`: one per closure type printed in the text of any `call`, `sel` or `proj` record (keys, `inst`, `caller`, `ty`,
+  nested ones too, and those in a closure's own `sig`/`upvars`), `KEY` = its text `{closure PATH<PARENT ARGS>}`, or
+  `{async-closure ...}`. `kind`: `Fn`/`FnMut`/`FnOnce` as inferred; `sig`: untupled `fn(A, B) -> R` (`async fn(A) -> R`,
+  R what the future yields, for async closures); `upvars`: the tupled captures, `()`, `(T,)`, `(A, B)`.
+
+A panic (ICE) in one body walk or resolution is caught and counted on stderr; the dump survives. `instances.sh` runs
+it on hello, every `examples/*.rs` (`mono`, whole-program std as in "Whole-program mono") and core/alloc/std (`bodies`)
+into `target/oracle/inst/<name>/{instances,items}.txt` and `summary.txt`: no `none`, `error` or panic in 31,913 calls.
+
 ## Running on std
 
 The std crates are driven exactly as `cargo build -Zbuild-std` drives rustc. Capture the command lines once:
@@ -281,7 +321,7 @@ eris-oracle --all --oracle-out OUT --crate-name core --edition=2024 \
 ```
 
 `alloc` adds `--extern priv:compiler_builtins=...rmeta --extern core=...rmeta` (the artifacts of that cargo run, in
-`target/aarch64-apple-darwin/debug/deps`) and `-Z unstable-options`; `std` adds its `--cfg 'feature="..."'` list, its
+`target/aarch64-apple-darwin/debug/deps`; see "std recipe" below for the isolated build the tests use) and `-Z unstable-options`; `std` adds its `--cfg 'feature="..."'` list, its
 `--extern` list, and needs `STD_ENV_ARCH=aarch64` in the environment (set by std's build script). A binary is
 compiled against the same artifacts with `--extern noprelude,nounused:std=...rlib` etc. exactly as cargo prints it.
 
@@ -296,6 +336,36 @@ eris-oracle --mono ... -Zcross-crate-inline-threshold=always -Zshare-generics=no
 
 Std is built at opt-level 0 (no MIR inlining), like our pipeline; at `-O` rustc's MIR inliner changes the set.
 
+### std recipe
+
+`crates/eris-oracle/mkstd.sh` builds the dependency graph that `std`'s `--extern` flags need and, with `--dump`,
+produces the dump:
+
+```
+crates/eris-oracle/mkstd.sh [--force] [--dump]
+RUSTC_BOOTSTRAP=1 cargo build --release -p eris-oracle --features rustc    # once, and after oracle changes
+```
+
+- It runs ONE `cargo build --release -Zbuild-std=std,panic_unwind --target aarch64-apple-darwin` of a hello world
+  (`RUSTC_BOOTSTRAP=1`, no `RUSTFLAGS`, rust-src of the active toolchain, `CARGO_BUILD_JOBS` default 4, about 10 s) into
+  a target directory of its own, **`target/oracle/std-deps`** (override with `ERIS_STD_DEPS`). Nothing else may write
+  there: the deps directory `target/oracle/std-deps/aarch64-apple-darwin/release/deps` must hold exactly one `.rmeta` and
+  `.rlib` per crate (core, alloc, std, compiler_builtins, cfg_if, hashbrown, libc, miniz_oxide, object, addr2line,
+  rustc_demangle, std_detect, panic_abort, panic_unwind, unwind, adler2, gimli, memchr, rustc_std_workspace_core and
+  `_alloc`), all from the same build, so their crate hashes agree.
+- Idempotent: it checks that exactly one rlib and rmeta of each crate exists and that `.mkstd-stamp` (rustc commit,
+  build-std crate list, target) matches, and then does nothing. `--force` deletes the directory and rebuilds.
+- `--dump` runs `target/release/eris-oracle --items --expansions --oracle-expand all --oracle-out target/oracle/std`
+  on `std/src/lib.rs` with the flags `oracle_dir("std")` in `eris-expand/tests/oracle_expansions.rs` uses (the `--cfg
+  feature="..."` list, `--extern priv:compiler_builtins=...` and one `--extern name=...rmeta` per direct dependency,
+  `STD_ENV_ARCH=aarch64`). rustc 1.99.1: 10,320 items, 2,366 expansion lines (1,441 invocations, 925 with tokens),
+  0.3 s, byte-identical on every run.
+- Why a plain `--extern` list failed before (E0460, "found possibly newer version of crate `compiler_builtins` which
+  `alloc` depends on"): rustc loads the dependencies of `alloc`, `libc`, `unwind`, `miniz_oxide`... by name and hash from
+  the `-L` search paths, never from `--extern`, and the only search path was the toolchain's sysroot, whose
+  `compiler_builtins` and `rustc_std_workspace_core` are different builds (different hash). The artifacts were not
+  stale; the oracle now adds `-L dependency=DIR` for the directory of each `--extern` file.
+
 ## Measured (rustc 1.99.1, release oracle, M-series Mac, one thread)
 
 | input | dumps | records | text | wall | max RSS |
@@ -305,6 +375,7 @@ Std is built at opt-level 0 (no MIR inlining), like our pipeline; at `-O` rustc'
 | std | all six | 197 k | 32 MiB | 1.8 s | 0.5 GB |
 | hello, std at opt-level 0 | all six | 13 mono items | 3 kB | 0.08 s | |
 | hello, whole-program std | all six | 2,598 mono items | 0.4 MiB | 0.2 s | |
+| core, `--instances --oracle-walk=bodies` | instances | 3,054 calls, 2,706 sels, 1,581 projs | 1.2 MiB | 4.3 s | 1.4 GB |
 
 core by dump: items 59,484 (19 MiB), expansions 55,397 lines (23 MiB with all tokens; 41,669 invocations: 39,790
 bang, 624 attr, 1,255 derive), resolve 478,091 (112 MiB), sigs 68,762 (11 MiB), typeck 732,021 (112 MiB), mono 3,533

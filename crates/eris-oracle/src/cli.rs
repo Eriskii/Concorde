@@ -11,10 +11,26 @@ pub enum Dump {
     Sigs,
     Typeck,
     Mono,
+    /// Trait-method resolution on concrete types; not part of `--all`.
+    Instances,
+}
+
+/// Which MIR bodies `--instances` walks (`--oracle-walk`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Walk {
+    /// The bodies of the collected mono items (`InstanceKind::Item`), instantiated with their own args.
+    #[default]
+    Mono,
+    /// Every non-generic local fn/closure body, with identity args (for the std crates themselves).
+    Bodies,
 }
 
 impl Dump {
+    /// What `--all` selects.
     pub const ALL: [Dump; 6] = [Dump::Items, Dump::Expansions, Dump::Resolve, Dump::Sigs, Dump::Typeck, Dump::Mono];
+    /// Every dump, in the order they are produced.
+    pub const EVERY: [Dump; 7] =
+        [Dump::Items, Dump::Expansions, Dump::Resolve, Dump::Sigs, Dump::Typeck, Dump::Mono, Dump::Instances];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -24,6 +40,7 @@ impl Dump {
             Dump::Sigs => "sigs",
             Dump::Typeck => "typeck",
             Dump::Mono => "mono",
+            Dump::Instances => "instances",
         }
     }
 }
@@ -47,6 +64,8 @@ pub struct Opts {
     pub all_defs: bool,
     /// Path prefixes removed from file names (the current directory and the rust-src root always are).
     pub strip: Vec<String>,
+    /// `instances`: which bodies to walk.
+    pub walk: Walk,
     /// Arguments for rustc, `argv[0]` first.
     pub rustc_args: Vec<String>,
 }
@@ -56,20 +75,24 @@ eris-oracle: compile a crate exactly as rustc would and dump facts as stable tex
 
 usage: eris-oracle [DUMPS] [OPTIONS] [RUSTC ARGS...] [-- RUSTC ARGS...]
 
-dumps:    --items --expansions --resolve --sigs --typeck --mono --all
+dumps:    --items --expansions --resolve --sigs --typeck --mono --all (these six; not --instances)
+          --instances            trait-method resolution on concrete types: call / sel / proj records
 options:  --oracle-out DIR       write DIR/<dump>.txt (default: stdout with `## name` headers)
-          --oracle-filter PFX    only records whose def path starts with PFX (repeatable)
+          --oracle-filter PFX    only records whose def path starts with PFX (repeatable; instances: the walked
+                                 caller's instance text)
           --oracle-expand SEL    print output tokens of expansions: `all`, a macro name, `span:FILE:LO-HI`
           --oracle-line-col      also print @line:col spans
           --oracle-all-defs      items: also generic params, anon consts, closures
           --oracle-check         run rustc's full analysis after the dumps (report every error rustc would)
           --oracle-strip PFX     strip PFX from file names (repeatable)
+          --oracle-walk W        instances: `mono` (bodies of the mono items, default) or `bodies` (every
+                                 non-generic local body; for core/alloc/std)
 anything else goes to rustc, e.g. `eris-oracle --items --typeck --edition=2024 main.rs`";
 
 /// Parses the oracle's flags; `Err` carries a message (or the usage text for `--help`).
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
     let mut o = Opts::default();
-    let mut dumps = [false; 6];
+    let mut dumps = [false; 7];
     let mut rest = vec!["rustc".to_string()];
     let mut it = args.into_iter();
     let _argv0 = it.next();
@@ -89,7 +112,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             "--sigs" => dumps[3] = true,
             "--typeck" => dumps[4] = true,
             "--mono" => dumps[5] = true,
-            "--all" => dumps = [true; 6],
+            "--instances" => dumps[6] = true,
+            "--all" => dumps[..6].fill(true),
             "--oracle-out" => o.out_dir = Some(PathBuf::from(value(&mut it)?)),
             "--oracle-filter" => o.filter.push(value(&mut it)?),
             "--oracle-expand" => o.expand.push(value(&mut it)?),
@@ -97,6 +121,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             "--oracle-line-col" => o.line_col = true,
             "--oracle-all-defs" => o.all_defs = true,
             "--oracle-check" => o.check = true,
+            "--oracle-walk" => {
+                o.walk = match value(&mut it)?.as_str() {
+                    "mono" => Walk::Mono,
+                    "bodies" => Walk::Bodies,
+                    w => return Err(format!("--oracle-walk: expected `mono` or `bodies`, got `{w}`")),
+                }
+            }
             "--" => {
                 rest.extend(it.by_ref());
                 break;
@@ -104,7 +135,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             _ => rest.push(a),
         }
     }
-    o.dumps = Dump::ALL.iter().zip(dumps).filter(|(_, on)| *on).map(|(d, _)| *d).collect();
+    o.dumps = Dump::EVERY.iter().zip(dumps).filter(|(_, on)| *on).map(|(d, _)| *d).collect();
     if o.dumps.is_empty() {
         return Err(format!("no dump requested\n\n{USAGE}"));
     }
@@ -133,6 +164,29 @@ mod tests {
         let o = p("eris-oracle --all -- --items x.rs").unwrap();
         assert_eq!(o.dumps.len(), 6);
         assert_eq!(o.rustc_args, ["rustc", "--items", "x.rs"]);
+    }
+
+    #[test]
+    fn instances_is_not_part_of_all() {
+        let o = p("eris-oracle --all a.rs").unwrap();
+        assert!(!o.dumps.contains(&Dump::Instances));
+        assert_eq!(o.walk, Walk::Mono);
+        let o = p("eris-oracle --all --instances a.rs").unwrap();
+        assert_eq!(o.dumps.len(), 7);
+        assert_eq!(o.dumps.last(), Some(&Dump::Instances));
+        let o = p("eris-oracle --instances --items a.rs").unwrap();
+        assert_eq!(o.dumps, vec![Dump::Items, Dump::Instances]);
+    }
+
+    #[test]
+    fn walk_option() {
+        let o = p("eris-oracle --instances --oracle-walk=bodies a.rs").unwrap();
+        assert_eq!(o.walk, Walk::Bodies);
+        assert_eq!(o.rustc_args, ["rustc", "a.rs"]);
+        let o = p("eris-oracle --instances --oracle-walk mono a.rs").unwrap();
+        assert_eq!(o.walk, Walk::Mono);
+        assert!(p("eris-oracle --instances --oracle-walk=all a.rs").unwrap_err().contains("--oracle-walk"));
+        assert!(p("eris-oracle --instances --oracle-walk").is_err());
     }
 
     #[test]

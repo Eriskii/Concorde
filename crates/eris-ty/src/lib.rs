@@ -1,0 +1,140 @@
+//! GPU type interner, item signature collection (T1) and impl index (T2) for ErisRustCompiler.
+//!
+//! See `FORMAT.md` for the representation and the contracts with eris-resolve and eris-expand, and
+//! `docs/TYPES.md` for the design.
+
+pub mod consts;
+pub mod dump;
+mod gpu;
+pub mod harness;
+mod header;
+pub mod index;
+pub mod input;
+pub mod interner;
+mod pipeline;
+mod preds;
+pub mod print;
+mod rounds;
+pub mod tables;
+
+use eris_gpu::{LibrarySpec, MetalContext};
+
+pub use input::{TokenView, TyInput, TyWellKnown};
+pub use interner::{Caps, Interner, TyEntry, TyView};
+pub use pipeline::{lower_headers, run as lower_once};
+pub use tables::{Limits, Lowered};
+
+/// Width of one list row in the lowering rounds (elements); mirrors `LK` in `shaders/common.metal`.
+pub const LK: usize = 16;
+/// A W node's row of list elements holds its kid count plus this many; mirrors `ROW_SLACK` in `shaders/lower.metal`.
+pub const ROW_SLACK: usize = 8;
+
+/// A shader library: sources after the generated header, and its kernels.
+pub struct Lib {
+    pub label: &'static str,
+    pub shaders: &'static [(&'static str, &'static str)],
+    pub kernels: &'static [&'static str],
+}
+
+const COMMON: &str = include_str!("../shaders/common.metal");
+
+/// Small libraries, each compiled on its own (ARCHITECTURE principle 8).
+pub const LIBS: &[Lib] = &[
+    Lib {
+        label: "eris-ty/intern",
+        shaders: &[
+            ("control.metal", include_str!("../shaders/control.metal")),
+            ("intern.metal", include_str!("../shaders/intern.metal")),
+        ],
+        kernels: &[
+            "ty_plan",
+            "ty_zero1",
+            "ty_clamp1",
+            "ty_tab_init",
+            "ty_insert",
+            "ty_flag",
+            "ty_assign",
+            "ty_commit",
+            "ty_resolve",
+            "ls_insert",
+            "ls_flag",
+            "ls_assign",
+            "ls_commit",
+            "ls_resolve",
+        ],
+    },
+    Lib {
+        label: "eris-ty/prep",
+        shaders: &[("common.metal", COMMON), ("prep.metal", include_str!("../shaders/prep.metal"))],
+        kernels: &["ty_classify", "ty_wscatter", "ty_pathmap", "ty_gen_info", "ty_defmap", "ty_clamp", "ty_clamp_kids"],
+    },
+    Lib {
+        label: "eris-ty/kids",
+        shaders: &[
+            ("common.metal", COMMON),
+            ("assoc.metal", include_str!("../shaders/assoc.metal")),
+            ("kids.metal", include_str!("../shaders/kids.metal")),
+        ],
+        kernels: &["ty_kids_count", "ty_kids_emit"],
+    },
+    Lib {
+        label: "eris-ty/inst",
+        shaders: &[("common.metal", COMMON), ("inst.metal", include_str!("../shaders/inst.metal"))],
+        kernels: &["ty_inst_init", "ty_inst_size", "ty_inst_copy", "ty_inst_commit"],
+    },
+    Lib {
+        label: "eris-ty/leaf",
+        shaders: &[("common.metal", COMMON), ("leaf.metal", include_str!("../shaders/leaf.metal"))],
+        kernels: &["ty_leaf_info"],
+    },
+    Lib {
+        label: "eris-ty/preds",
+        shaders: &[
+            ("common.metal", COMMON),
+            ("assoc.metal", include_str!("../shaders/assoc.metal")),
+            ("preds.metal", include_str!("../shaders/preds.metal")),
+        ],
+        kernels: &["ty_pred_flag", "ty_pred_count", "ty_pred_emit", "ty_pred_patch", "ty_pred_fin", "ty_lang_find"],
+    },
+    Lib {
+        label: "eris-ty/index",
+        shaders: &[("common.metal", COMMON), ("index.metal", include_str!("../shaders/index.metal"))],
+        kernels: &["ix_flag", "ix_rec", "ix_tkeys", "ix_hkeys", "ix_tbound", "ix_hbound", "ix_spec"],
+    },
+    Lib {
+        label: "eris-ty/attrs",
+        shaders: &[("common.metal", COMMON), ("attrs.metal", include_str!("../shaders/attrs.metal"))],
+        kernels: &["ty_attrs"],
+    },
+    Lib {
+        label: "eris-ty/generics",
+        shaders: &[("common.metal", COMMON), ("generics.metal", include_str!("../shaders/generics.metal"))],
+        kernels: &["ty_param_req", "ty_param_fin", "ty_ident_req", "ty_ident_fin"],
+    },
+    Lib {
+        label: "eris-ty/lower",
+        shaders: &[
+            ("common.metal", COMMON),
+            ("assoc.metal", include_str!("../shaders/assoc.metal")),
+            ("lower.metal", include_str!("../shaders/lower.metal")),
+        ],
+        kernels: &["ty_step_a", "ty_step_b", "ty_finish", "ty_unset_count"],
+    },
+];
+
+/// Declares every eris-ty library (lazily: nothing compiles yet) and the eris-gpu primitives it uses.
+pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
+    eris_gpu::register_all(ctx)?;
+    let header = header::msl_header();
+    for lib in LIBS {
+        let mut sources: Vec<(&str, &str)> = vec![("header", &header)];
+        sources.extend_from_slice(lib.shaders);
+        ctx.declare_libraries(&[LibrarySpec { label: lib.label, sources: &sources, kernels: lib.kernels }])?;
+    }
+    Ok(())
+}
+
+/// Names of every kernel, for prewarming.
+pub fn kernel_names() -> Vec<&'static str> {
+    LIBS.iter().flat_map(|l| l.kernels.iter().copied()).collect()
+}

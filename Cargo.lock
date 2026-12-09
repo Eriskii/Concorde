@@ -47,6 +47,7 @@ dependencies = [
 name = "eris-expand"
 version = "0.1.0"
 dependencies = [
+ "eris-cpu",
  "eris-gpu",
  "eris-lex",
  "eris-syntax",
@@ -69,6 +70,7 @@ name = "eris-lex"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "eris-cpu",
  "eris-gpu",
  "libc",
  "objc2",
@@ -110,6 +112,7 @@ dependencies = [
 name = "eris-syntax"
 version = "0.1.0"
 dependencies = [
+ "eris-cpu",
  "eris-gpu",
  "eris-lex",
  "libc",
@@ -123,6 +126,16 @@ dependencies = [
 [[package]]
 name = "eris-testkit"
 version = "0.1.0"
+
+[[package]]
+name = "eris-ty"
+version = "0.1.0"
+dependencies = [
+ "eris-gpu",
+ "eris-lex",
+ "eris-resolve",
+ "eris-syntax",
+]
 
 [[package]]
 name = "erisrustcompiler"

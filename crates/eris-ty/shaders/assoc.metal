@@ -1,0 +1,203 @@
+// Associated item lookup for type-relative paths (`T::Item`, `Self::Output`, `<T as Tr>::X` where `X` comes from a
+// supertrait) and for assoc type bindings: bounds in scope, supertrait search, all from resolver tables only.
+
+struct NameTab {
+    device const ulong* ekey;
+    device const uint* eval;
+    device const uint2* seg;
+    device const uint4* d1;
+    device const uint4* d0;
+    uint sb;  // symbol bits of the name table keys
+};
+
+// The assoc type named `name` of trait `tdef`, or NONE.
+inline uint lookup_assoc_ty(thread const NameTab& t, uint tdef, uint name) {
+    uint c = t.d1[tdef].y;
+    if (c == NONE) return NONE;
+    ulong key = (ulong(c) << (t.sb + 2u)) | (ulong(NS_TYPE) << t.sb) | ulong(name);
+    uint2 sg = t.seg[c];
+    uint lo = sg.x, hi = sg.y;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (t.ekey[mid] < key) lo = mid + 1u; else hi = mid;
+    }
+    if (lo >= sg.y || t.ekey[lo] != key) return NONE;
+    uint r = t.eval[lo];
+    if (res_class(r) != RC_DEF) return NONE;
+    uint d = res_payload(r);
+    return ((t.d0[d].y & 0xFFu) == DK_ASSOC_TY) ? d : NONE;
+}
+
+// The trait a bound names (its path is a header path with a DEF resolution), or NONE.
+inline uint bound_trait(
+    device const uint* ppos, device const uint* pres, device const uint* pflags, thread const NameTab& t, uint b
+) {
+    uint p = ppos[b];
+    if (p == NONE || (pflags[p] & PF_REST_MASK) != 0u) return NONE;
+    uint r = pres[p];
+    if (res_class(r) != RC_DEF) return NONE;
+    uint d = res_payload(r);
+    uint k = t.d0[d].y & 0xFFu;
+    return (k == DK_TRAIT || k == DK_TRAIT_ALIAS) ? d : NONE;
+}
+
+// The k-th supertrait bound node of a trait: its direct bounds, then the bounds of `where Self: ..` clauses.
+inline uint nth_super_bound(
+    device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
+    uint trait_node, uint k
+) {
+    uint n = 0u;
+    uint c = trait_node + 1u, end = trait_node + size[trait_node];
+    while (c < end) {
+        uint ck = kind_of(head[c]);
+        if (ck == K_TRAIT_BOUND) {
+            if (n == k) return c;
+            n++;
+        } else if (ck == K_WHERE) {
+            uint w = c + 1u, wend = c + size[c];
+            while (w < wend) {
+                if (kind_of(head[w]) == K_WHERE_TYPE) {
+                    uint bt = NONE, x = w + 1u, xend = w + size[w];
+                    while (x < xend && bt == NONE) {
+                        if (is_ty_kind(kind_of(head[x]))) bt = x;
+                        x += size[x];
+                    }
+                    uint p = (bt == NONE) ? NONE : ppos[bt];
+                    if (p != NONE && res_class(pres[p]) == RC_SELF_TY_PARAM) {
+                        x = w + 1u;
+                        while (x < xend) {
+                            if (kind_of(head[x]) == K_TRAIT_BOUND) {
+                                if (n == k) return x;
+                                n++;
+                            }
+                            x += size[x];
+                        }
+                    }
+                }
+                w += size[w];
+            }
+        }
+        c += size[c];
+    }
+    return NONE;
+}
+
+// Finds the assoc type `name` in trait `t0` or its supertraits (depth <= 3). Fills `hops` with the supertrait bound
+// nodes on the way (their trait refs, lowered with `Self`, give each step's arguments) and returns the item.
+inline uint find_assoc(
+    device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
+    device const uint* pflags, thread const NameTab& t, uint t0, uint name, thread uint* hops, thread uint& nh
+) {
+    nh = 0u;
+    uint a = lookup_assoc_ty(t, t0, name);
+    if (a != NONE) return a;
+    uint ts[3], ks[3];
+    uint depth = 0u;
+    ts[0] = t0;
+    ks[0] = 0u;
+    for (uint guard = 0u; guard < 96u; guard++) {
+        uint b = nth_super_bound(head, size, ppos, pres, t.d0[ts[depth]].x, ks[depth]);
+        ks[depth]++;
+        if (b == NONE) {
+            if (depth == 0u) return NONE;
+            depth--;
+            continue;
+        }
+        uint t1 = bound_trait(ppos, pres, pflags, t, b);
+        if (t1 == NONE) continue;
+        hops[depth] = b;
+        a = lookup_assoc_ty(t, t1, name);
+        if (a != NONE) { nh = depth + 1u; return a; }
+        if (depth < 2u) {
+            depth++;
+            ts[depth] = t1;
+            ks[depth] = 0u;
+        }
+    }
+    return NONE;
+}
+
+// The first bound in scope of type parameter `pdef` (a DEF of kind TY_PARAM) that provides `name`: the parameter's
+// own bounds, then `where P: ..` clauses of the enclosing owner and of its parent owner. Returns the bound node.
+inline uint find_param_bound(
+    device const uint* head, device const uint* parent, device const uint* size, device const uint* ppos,
+    device const uint* pres, device const uint* pflags, thread const NameTab& t, uint at_node, uint pnode,
+    uint name, thread uint* hops, thread uint& nh, thread uint& item
+) {
+    // The parameter's own bounds.
+    uint c = pnode + 1u, end = pnode + size[pnode];
+    while (c < end) {
+        if (kind_of(head[c]) == K_TRAIT_BOUND) {
+            uint tr = bound_trait(ppos, pres, pflags, t, c);
+            if (tr != NONE) {
+                item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
+                if (item != NONE) return c;
+            }
+        }
+        c += size[c];
+    }
+    // Where clauses of the enclosing owners.
+    uint owner = enclosing_owner(head, parent, at_node);
+    for (uint level = 0u; level < 2u && owner != NONE; level++) {
+        uint wc = find_child(head, size, owner, K_WHERE);
+        if (wc != NONE) {
+            uint w = wc + 1u, wend = wc + size[wc];
+            while (w < wend) {
+                if (kind_of(head[w]) == K_WHERE_TYPE) {
+                    uint bt = NONE, x = w + 1u, xend = w + size[w];
+                    while (x < xend && bt == NONE) {
+                        if (is_ty_kind(kind_of(head[x]))) bt = x;
+                        x += size[x];
+                    }
+                    uint p = (bt == NONE) ? NONE : ppos[bt];
+                    if (p != NONE && (pflags[p] & PF_REST_MASK) == 0u && res_class(pres[p]) == RC_DEF &&
+                        t.d0[res_payload(pres[p])].x == pnode) {
+                        x = w + 1u;
+                        while (x < xend) {
+                            if (kind_of(head[x]) == K_TRAIT_BOUND) {
+                                uint tr = bound_trait(ppos, pres, pflags, t, x);
+                                if (tr != NONE) {
+                                    item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
+                                    if (item != NONE) return x;
+                                }
+                            }
+                            x += size[x];
+                        }
+                    }
+                }
+                w += size[w];
+            }
+        }
+        owner = parent_owner(head, parent, owner);
+    }
+    item = NONE;
+    return NONE;
+}
+
+// Flags of a list element: a type id, or a tagged const.
+inline uint elem_flags(device const uint4* ents, device const uint* pool, uint e) {
+    if (e == UNSET) return 0u;
+    if ((e & CONST_TAG) != 0u) {
+        uint c = e & ~CONST_TAG;
+        uint ck = pool[c];
+        if (ck == CK_PARAM) return TF_HAS_PARAM;
+        if (ck == CK_UNEVAL) return TF_HAS_PARAM;
+        if (ck == CK_ERROR) return TF_HAS_ERROR | (pool[c + 1u] != 0u ? TF_HAS_UNSUPPORTED : 0u);
+        return 0u;
+    }
+    return ents[e].w;
+}
+
+// A supertrait bound's argument seen from the sub-trait: parameter `k` becomes the sub-trait's argument `k`.
+inline uint map_hop_arg(device const uint4* ents, device const uint* pool, uint e, thread const uint* cur, uint ncur) {
+    if ((e & CONST_TAG) != 0u) {
+        uint c = e & ~CONST_TAG;
+        if (pool[c] == CK_PARAM) { uint k = pool[c + 1u]; return k < ncur ? cur[k] : TY_ERROR; }
+        return e;
+    }
+    uint4 t = ents[e];
+    if (t.x == TK_PARAM) return t.y < ncur ? cur[t.y] : TY_ERROR;
+    if ((t.w & TF_HAS_PARAM) != 0u) return TY_ERR0 + ERR_ASSOC_SHORTHAND;
+    return e;
+}
+

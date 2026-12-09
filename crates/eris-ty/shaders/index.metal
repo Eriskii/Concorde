@@ -1,0 +1,290 @@
+// T2: the impl index. One record per impl (`irec0 = (def, trait def | NONE, self type, flags)`, `irec1 = (simplified
+// self type, trait ref list, 0, 0)`), trait impls sorted by (trait, simplified self type) with per-trait segments and
+// the blanket impls (`impl<T> Tr for T`) at the end of each, inherent impls sorted by simplified self type, and the
+// specialization parent of every impl of a trait that has `default` items or a `default impl`.
+//
+// Simplified type = `kind << 24 | payload` (rustc's `SimplifiedType`): ADT / foreign def, int and float widths,
+// tuple and fn pointer arity, mutability of references and pointers; BLANKET (all ones) for parameters, projections
+// and anything else that can unify with every type.
+
+#define SIMP_BLANKET 0xFFFFFFFFu
+#define IF_NEG 1u
+#define IF_DEFAULT_IMPL 2u
+#define IF_DEFAULT_ITEMS 4u
+#define IF_UNSAFE 8u
+#define IF_CONST 16u
+#define IF_TRAIT 32u
+#define IF_ERROR 64u
+
+inline uint simp_of(device const uint4* ents, device const uint* pool, uint ty) {
+    if (ty == 0u || ty == UNSET || (ty & CONST_TAG) != 0u) return SIMP_BLANKET;
+    uint4 e = ents[ty];
+    switch (e.x) {
+        case TK_BOOL: return 1u << 24;
+        case TK_CHAR: return 2u << 24;
+        case TK_STR: return 3u << 24;
+        case TK_NEVER: return 4u << 24;
+        case TK_INT: return (5u << 24) | e.y;
+        case TK_UINT: return (6u << 24) | e.y;
+        case TK_FLOAT: return (7u << 24) | e.y;
+        case TK_TUPLE: return (8u << 24) | pool[e.y - 1u];
+        case TK_ARRAY: return 9u << 24;
+        case TK_SLICE: return 10u << 24;
+        case TK_PTR_CONST: return 11u << 24;
+        case TK_PTR_MUT: return (11u << 24) | 1u;
+        case TK_REF: return 12u << 24;
+        case TK_REF_MUT: return (12u << 24) | 1u;
+        case TK_FN_PTR: return (13u << 24) | (pool[e.y - 1u] - 2u);
+        case TK_ADT: return (14u << 24) | (e.y & 0xFFFFFFu);
+        case TK_FOREIGN: return (15u << 24) | (e.y & 0xFFFFFFu);
+        case TK_DYN: return (16u << 24) | (pool[e.y] & 0xFFFFFFu);  // the principal trait (all ones if none)
+        case TK_FN_DEF: return (17u << 24) | (e.y & 0xFFFFFFu);
+        case TK_CLOSURE: return (18u << 24) | (e.y & 0xFFFFFFu);
+        default: return SIMP_BLANKET;
+    }
+}
+
+kernel void ix_flag(
+    device const uint* head   [[buffer(0)]],
+    device const uint* parent [[buffer(1)]],
+    device const uint* dead   [[buffer(2)]],
+    device uint* flag         [[buffer(3)]],
+    constant PrepParams& p    [[buffer(4)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= p.n_nodes) return;
+    flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead)) ? 1u : 0u;
+}
+
+// Records of the impls in `ilist` (arena nodes). tflag / hflag mark trait and inherent impls.
+kernel void ix_rec(
+    device const uint* ilist  [[buffer(0)]],
+    device const uint* head   [[buffer(1)]],
+    device const uint* size   [[buffer(2)]],
+    device const uint* wpos   [[buffer(3)]],
+    device const uint* out    [[buffer(4)]],
+    device const uint* ppos   [[buffer(5)]],
+    device const uint* pres   [[buffer(6)]],
+    device const uint4* ents  [[buffer(7)]],
+    device const uint* pool   [[buffer(8)]],
+    device const uint* abits  [[buffer(9)]],
+    device const uint* dof    [[buffer(10)]],
+    device uint4* irec0       [[buffer(11)]],
+    device uint4* irec1       [[buffer(12)]],
+    device uint* tflag        [[buffer(13)]],
+    device uint* hflag        [[buffer(14)]],
+    device atomic_uint* trait_special [[buffer(15)]],
+    constant uint& n          [[buffer(16)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= n) return;
+    uint node = ilist[i];
+    uint fl = flags_of(head[node]);
+    bool is_trait = (fl & A_F_TRAIT) != 0u;
+    uint tys[2] = {NONE, NONE};
+    uint nt = 0u;
+    uint c = node + 1u, end = node + size[node];
+    uint items_default = 0u;
+    while (c < end) {
+        uint ck = kind_of(head[c]);
+        if (is_ty_kind(ck) && nt < 2u) tys[nt++] = c;
+        if (ck == K_ITEM_LIST) {
+            uint x = c + 1u, xend = c + size[c];
+            while (x < xend) {
+                if ((flags_of(head[x]) & A_F_DEFAULT) != 0u) items_default = 1u;
+                x += size[x];
+            }
+        }
+        c += size[c];
+    }
+    uint self_node = tys[is_trait ? 1u : 0u];
+    uint w = (self_node == NONE) ? NONE : wpos[self_node];
+    uint self_ty = (w == NONE) ? 0u : out[w];
+    uint trait_def = NONE, tref = 0u;
+    if (is_trait && tys[0] != NONE) {
+        uint p = ppos[tys[0]];
+        if (p != NONE && res_class(pres[p]) == RC_DEF) trait_def = res_payload(pres[p]);
+        uint tw = wpos[tys[0]];
+        tref = (tw == NONE) ? 0u : out[tw];
+    }
+    uint flags = 0u;
+    if ((fl & A_F_NEG) != 0u || (abits[node] & (1u << 7)) != 0u) flags |= IF_NEG;
+    if ((fl & A_F_DEFAULT) != 0u) flags |= IF_DEFAULT_IMPL;
+    if (items_default != 0u) flags |= IF_DEFAULT_ITEMS;
+    if ((fl & A_F_UNSAFE) != 0u) flags |= IF_UNSAFE;
+    if ((fl & A_F_CONST) != 0u) flags |= IF_CONST;
+    if (is_trait) flags |= IF_TRAIT;
+    if (self_ty == 0u || self_ty == UNSET || (ents[self_ty].w & TF_HAS_ERROR) != 0u) flags |= IF_ERROR;
+    uint simp = simp_of(ents, pool, self_ty);
+    irec0[i] = uint4(dof[node], trait_def, self_ty, flags);
+    irec1[i] = uint4(simp, tref, node, 0u);
+    tflag[i] = is_trait ? 1u : 0u;
+    hflag[i] = is_trait ? 0u : 1u;
+    if (is_trait && trait_def != NONE && (items_default != 0u || (fl & A_F_DEFAULT) != 0u))
+        atomic_store_explicit(&trait_special[trait_def], 1u, memory_order_relaxed);
+}
+
+// keys of trait impls: (trait << 32 | simp); values: the record index.
+kernel void ix_tkeys(
+    device const uint* tlist  [[buffer(0)]],
+    device const uint4* irec0 [[buffer(1)]],
+    device const uint4* irec1 [[buffer(2)]],
+    device ulong* tkeys       [[buffer(3)]],
+    device uint* tvals        [[buffer(4)]],
+    constant uint& ndefs      [[buffer(6)]],
+    constant uint& n          [[buffer(5)]],
+    uint j [[thread_position_in_grid]]
+) {
+    if (j >= n) return;
+    uint i = tlist[j];
+    uint tr = irec0[i].y;
+    tkeys[j] = (ulong(tr == NONE ? ndefs : tr) << 32) | ulong(irec1[i].x);
+    tvals[j] = i;
+}
+
+kernel void ix_hkeys(
+    device const uint* hlist  [[buffer(0)]],
+    device const uint4* irec1 [[buffer(1)]],
+    device uint* hkeys        [[buffer(2)]],
+    device uint* hvals        [[buffer(3)]],
+    constant uint& n          [[buffer(4)]],
+    uint j [[thread_position_in_grid]]
+) {
+    if (j >= n) return;
+    uint i = hlist[j];
+    hkeys[j] = irec1[i].x;
+    hvals[j] = i;
+}
+
+// Per-trait segments of the sorted trait impls: lo, blanket start, hi (exclusive); and a flag per new (trait, simp).
+kernel void ix_tbound(
+    device const ulong* tkeys [[buffer(0)]],
+    device uint* trait_lo     [[buffer(1)]],
+    device uint* trait_bl     [[buffer(2)]],
+    device uint* trait_hi     [[buffer(3)]],
+    device uint* segflag      [[buffer(4)]],
+    constant uint& n          [[buffer(5)]],
+    constant uint& ndefs      [[buffer(6)]],
+    uint j [[thread_position_in_grid]]
+) {
+    if (j >= n) return;
+    ulong k = tkeys[j];
+    uint tr = uint(k >> 32), sp = uint(k);
+    bool first = (j == 0u) || uint(tkeys[j - 1u] >> 32) != tr;
+    bool last = (j + 1u == n) || uint(tkeys[j + 1u] >> 32) != tr;
+    segflag[j] = (j == 0u || tkeys[j - 1u] != k) ? 1u : 0u;
+    if (tr >= ndefs) return;
+    if (first) trait_lo[tr] = j;
+    if (last) trait_hi[tr] = j + 1u;
+    if (sp == SIMP_BLANKET && (first || uint(tkeys[j - 1u]) != SIMP_BLANKET)) trait_bl[tr] = j;
+}
+
+kernel void ix_hbound(
+    device const uint* hkeys [[buffer(0)]],
+    device uint* segflag     [[buffer(1)]],
+    constant uint& n         [[buffer(2)]],
+    uint j [[thread_position_in_grid]]
+) {
+    if (j >= n) return;
+    segflag[j] = (j == 0u || hkeys[j - 1u] != hkeys[j]) ? 1u : 0u;
+}
+
+// ---- specialization parents -------------------------------------------------------------------------------------
+
+// Does the header (trait ref list) `pat` match every instance... i.e. is `pat` at least as general as `tgt`? Params of
+// `pat` bind consistently to subtrees of `tgt`; everything else must be identical.
+inline bool header_ge(device const uint4* ents, device const uint* pool, uint pat, uint tgt) {
+    if (pat == 0u || tgt == 0u || pool[pat - 1u] != pool[tgt - 1u]) return false;
+    uint binds[16];
+    for (uint k = 0u; k < 16u; k++) binds[k] = UNSET;
+    uint sp[64], st[64];
+    uint top = 0u;
+    uint len = pool[pat - 1u];
+    for (uint k = 0u; k < len && top < 64u; k++) { sp[top] = pool[pat + k]; st[top] = pool[tgt + k]; top++; }
+    for (uint guard = 0u; guard < 512u && top > 0u; guard++) {
+        top--;
+        uint p = sp[top], t = st[top];
+        if (p == t) continue;
+        if (((p ^ t) & CONST_TAG) != 0u) return false;
+        if ((p & CONST_TAG) != 0u) {
+            uint pc = p & ~CONST_TAG;
+            if (pool[pc] != CK_PARAM) return false;
+            uint idx = pool[pc + 1u];
+            if (idx >= 16u) return false;
+            if (binds[idx] == UNSET) binds[idx] = t; else if (binds[idx] != t) return false;
+            continue;
+        }
+        uint4 pe = ents[p], te = ents[t];
+        if (pe.x == TK_PARAM) {
+            if (pe.y >= 16u) return false;
+            if (binds[pe.y] == UNSET) binds[pe.y] = t; else if (binds[pe.y] != t) return false;
+            continue;
+        }
+        if ((pe.w & TF_HAS_PARAM) == 0u) return false;  // no parameters and not identical
+        if (pe.x != te.x) return false;
+        switch (pe.x) {
+            case TK_SLICE: case TK_PTR_CONST: case TK_PTR_MUT: case TK_REF: case TK_REF_MUT:
+                if (top >= 64u) return false;
+                sp[top] = pe.y; st[top] = te.y; top++;
+                break;
+            case TK_ARRAY:
+                if (top + 2u > 64u) return false;
+                sp[top] = pe.y; st[top] = te.y; top++;
+                sp[top] = CONST_TAG | pe.z; st[top] = CONST_TAG | te.z; top++;
+                break;
+            case TK_TUPLE: case TK_FN_PTR: case TK_ADT: case TK_ALIAS_PROJ: {
+                uint pl = (pe.x == TK_TUPLE || pe.x == TK_FN_PTR) ? pe.y : pe.z;
+                uint tl = (te.x == TK_TUPLE || te.x == TK_FN_PTR) ? te.y : te.z;
+                if ((pe.x == TK_ADT || pe.x == TK_ALIAS_PROJ) && pe.y != te.y) return false;
+                uint m = pool[pl - 1u];
+                if (m != pool[tl - 1u] || top + m > 64u) return false;
+                for (uint k = 0u; k < m; k++) { sp[top] = pool[pl + k]; st[top] = pool[tl + k]; top++; }
+                break;
+            }
+            default: return false;
+        }
+    }
+    return top == 0u;
+}
+
+// specialization parent of the trait impl at sorted position j: the most specific impl of the same trait whose
+// header is more general (record index), or NONE. Only for traits with `default` items.
+kernel void ix_spec(
+    device const ulong* tkeys [[buffer(0)]],
+    device const uint* tvals  [[buffer(1)]],
+    device const uint4* irec0 [[buffer(2)]],
+    device const uint4* irec1 [[buffer(3)]],
+    device const uint* trait_lo [[buffer(4)]],
+    device const uint* trait_hi [[buffer(5)]],
+    device const uint* trait_special [[buffer(6)]],
+    device const uint4* ents  [[buffer(7)]],
+    device const uint* pool   [[buffer(8)]],
+    device uint* spec_parent  [[buffer(9)]],
+    constant uint& n          [[buffer(10)]],
+    constant uint& ndefs      [[buffer(11)]],
+    uint j [[thread_position_in_grid]]
+) {
+    if (j >= n) return;
+    uint i = tvals[j];
+    spec_parent[i] = NONE;
+    uint tr = uint(tkeys[j] >> 32);
+    if (tr >= ndefs || trait_special[tr] == 0u) return;
+    uint lo = trait_lo[tr], hi = trait_hi[tr];
+    uint tref_i = irec1[i].y;
+    uint best = NONE;
+    for (uint a = lo; a < hi; a++) {
+        uint x = tvals[a];
+        if (x == i || (irec0[x].w & IF_NEG) != 0u) continue;
+        uint tref_x = irec1[x].y;
+        if (!header_ge(ents, pool, tref_x, tref_i)) continue;
+        bool strict = !header_ge(ents, pool, tref_i, tref_x);
+        // Equivalent headers: the impl with `default` items is the parent of the one without.
+        if (!strict && !((irec0[x].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) != 0u &&
+                         (irec0[i].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) == 0u)) continue;
+        if (best == NONE) { best = x; continue; }
+        uint tref_b = irec1[best].y;
+        // `x` replaces `best` when it is more specific (best is at least as general as x, not the other way).
+        if (header_ge(ents, pool, tref_b, tref_x) && !header_ge(ents, pool, tref_x, tref_b)) best = x;
+    }
+    spec_parent[i] = best;
+}

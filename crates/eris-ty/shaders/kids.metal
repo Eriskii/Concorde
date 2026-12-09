@@ -1,0 +1,480 @@
+// Each W node's inputs ("kids"): other W nodes whose results it needs, stored in `wkids` as the signed distance
+// `kid - w`. `winfo[w] = (x, y, z, w)` carries what the node's op needs to interpret its kids; for paths the shorthand
+// plan (which bound provides an associated type, through which supertraits) is computed here from resolver tables.
+//
+// OP_PATH `info`: z = 0 ok, else an error (1 missing default, 3 unresolved, 4 alias without a type, 5 unsupported
+// form, 6 no bound provides the name) or 7 (alias with parameters: a use site that gets an instance). For a plain path x = explicit args (kids [explicit..,
+// defaults..]). For a type-relative or qualified path x = an_t | nh << 8 | an_g << 16 | mode << 28, y = the assoc
+// item, kids = [qself or candidate W, trait args.., defaults.., hops.., gat args..] with modes: 1 `<T as Tr>::Name`,
+// 2 `<T as Tr>::Name` found in a supertrait, 3 `P::Name` through a bound of parameter P, 4 `Self::Name` in a trait,
+// 5 `Self::Name` in a trait impl.
+// OP_BOUND `info`: x = start of the explicit args in kids, y = explicit arg count, z = error, w = self code (0 the
+// first kid, 1 the parent type parameter, 2 `Self` of the trait, 4 none).
+
+struct KidCtx {
+    uint sym_output;
+    device const uint* head;
+    device const uint* parent;
+    device const uint* size;
+    device const uint* payload;
+    device const uint* wpos;
+    device const uint* ppos;
+    device const uint* pres;
+    device const uint* pflags;
+    device const uint4* ginfo;
+    NameTab nt;
+};
+
+// The i-th explicit type/const parameter of an owner.
+inline uint param_node(device const uint* head, device const uint* size, uint owner, uint i) {
+    uint g = find_child(head, size, owner, K_GENERICS);
+    if (g == NONE) return NONE;
+    uint c = g + 1u, end = g + size[g], r = 0u;
+    while (c < end) {
+        uint ck = kind_of(head[c]);
+        if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) {
+            if (r == i) return c;
+            r++;
+        }
+        c += size[c];
+    }
+    return NONE;
+}
+
+// The default type or const of a parameter node, or NONE.
+inline uint default_node(device const uint* head, device const uint* size, uint param) {
+    if ((flags_of(head[param]) & A_F_HAS_DEFAULT) == 0u) return NONE;
+    return last_child(head, size, param);
+}
+
+inline uint kid_w(thread const KidCtx& c, uint node) { return node == NONE ? NONE : c.wpos[node]; }
+
+struct Kids {
+    device uint* out;
+    uint at;
+    uint n;
+    bool emit;
+    uint cap;
+    device uint* aux;  // per kid entry: extra word (dyn types: what the kid is)
+};
+inline void push_kid_aux(thread Kids& k, uint w, uint kw, uint aux) {
+    if (k.emit && k.at + k.n < k.cap) {
+        k.out[k.at + k.n] = kw - w;
+        k.aux[k.at + k.n] = aux;
+    }
+    k.n++;
+}
+inline void push_kid(thread Kids& k, uint w, uint kw) { push_kid_aux(k, w, kw, 0u); }
+
+// The self type node of an impl: the type child after the trait path (or the first one for inherent impls).
+inline uint impl_self_node(device const uint* head, device const uint* size, uint impl_) {
+    uint c = impl_ + 1u, end = impl_ + size[impl_];
+    uint want = ((flags_of(head[impl_]) & A_F_TRAIT) != 0u) ? 1u : 0u, nty = 0u;
+    while (c < end) {
+        if (is_ty_kind(kind_of(head[c]))) {
+            if (nty == want) return c;
+            nty++;
+        }
+        c += size[c];
+    }
+    return NONE;
+}
+
+// Pushes the W kids among the generic arguments of path segment `seg`; returns how many.
+inline uint push_seg_args(thread const KidCtx& c, thread Kids& k, uint w, uint seg) {
+    uint cnt = 0u;
+    uint a = seg + 1u, aend = seg + c.size[seg];
+    while (a < aend) {
+        uint ak = kind_of(c.head[a]);
+        uint kw = kid_w(c, a);
+        if (kw != NONE && (is_ty_kind(ak) || ak == K_CONST_ARG)) { push_kid(k, w, kw); cnt++; }
+        a += c.size[a];
+    }
+    return cnt;
+}
+
+// Pushes the default of each missing explicit parameter of trait/adt item `dn` (own count `own` including `Self` when
+// `skip_self`), parameters `an..`. Returns false if one has no default.
+inline bool push_defaults(thread const KidCtx& c, thread Kids& k, uint w, uint dn, uint own, uint an) {
+    for (uint i = an; i < own; i++) {
+        uint pn = param_node(c.head, c.size, dn, i);
+        uint dflt = (pn == NONE) ? NONE : default_node(c.head, c.size, pn);
+        uint kw = kid_w(c, dflt);
+        if (kw == NONE) return false;
+        push_kid(k, w, kw);
+    }
+    return true;
+}
+
+// The n-th PATH_SEG child at or after `first`.
+inline uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
+    uint s = first;
+    for (uint j = 0u; j < n && s < end; j++) s += c.size[s];
+    return s < end ? s : NONE;
+}
+
+inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k) {
+    uint4 info = uint4(0u, 0u, 0u, 0u);
+    uint h = c.head[node];
+    uint end = node + c.size[node];
+    uint p = c.ppos[node];
+    if (p == NONE) { info.z = 3u; return info; }
+    uint res = c.pres[p];
+    uint rest = c.pflags[p] & PF_REST_MASK;
+    uint ch = node + 1u;
+    bool qself = (flags_of(h) & A_F_QSELF) != 0u;
+    uint qkid = NONE;
+    if (qself && ch < end) {
+        qkid = kid_w(c, ch);
+        ch += c.size[ch];
+    }
+    uint nseg = 0u;
+    for (uint s = ch; s < end; s += c.size[s]) nseg++;
+    uint cls = res_class(res);
+    uint pay = res_payload(res);
+    if (!qself && rest == 0u) {
+        uint seg = nth_seg(c, ch, end, nseg - 1u);
+        info.x = (seg == NONE) ? 0u : push_seg_args(c, k, w, seg);
+        if (cls == RC_SELF_TY_ALIAS) {
+            uint4 di = c.nt.d0[pay];
+            if ((di.y & 0xFFu) == DK_IMPL) {
+                uint kw = kid_w(c, impl_self_node(c.head, c.size, di.x));
+                if (kw == NONE) info.z = 1u; else push_kid(k, w, kw);
+            }
+        } else if (cls == RC_DEF) {
+            uint4 di = c.nt.d0[pay];
+            uint dk = di.y & 0xFFu;
+            uint dn = di.x;
+            if (dk == DK_STRUCT || dk == DK_UNION || dk == DK_ENUM) {
+                if (!push_defaults(c, k, w, dn, c.ginfo[dn].x, info.x)) info.z = 1u;
+            } else if (dk == DK_TY_ALIAS) {
+                if (c.ginfo[dn].x != 0u) {
+                    // An alias with parameters: its body is instantiated per use (see `inst.metal`); the kids are the
+                    // explicit arguments and the defaults of the missing ones.
+                    info.z = 7u;
+                    if (info.x > c.ginfo[dn].x || !push_defaults(c, k, w, dn, c.ginfo[dn].x, info.x)) info.z = 1u;
+                } else {
+                    uint ch2 = dn + 1u, e2 = dn + c.size[dn], body = NONE;
+                    while (ch2 < e2) {
+                        if (is_ty_kind(kind_of(c.head[ch2]))) body = ch2;
+                        ch2 += c.size[ch2];
+                    }
+                    uint kw = kid_w(c, body);
+                    if (kw == NONE) info.z = 4u; else push_kid(k, w, kw);
+                }
+            }
+        }
+        return info;
+    }
+    // Type-relative and qualified paths: find the associated item and the bounds that lead to it.
+    uint hops[3];
+    uint nh = 0u, item = NONE, mode = 0u, an_t = 0u, an_g = 0u;
+    uint name_seg = nth_seg(c, ch, end, nseg - 1u);
+    uint name = (name_seg == NONE) ? NONE : c.payload[name_seg];
+    uint tdef = NONE;
+    if (qself) {
+        if (qkid == NONE) { info.z = 3u; return info; }
+        uint ntrait = c.payload[node];
+        uint tseg = nth_seg(c, ch, end, ntrait == 0u ? 0u : ntrait - 1u);
+        if (cls != RC_DEF || tseg == NONE) { info.z = 5u; return info; }
+        push_kid(k, w, qkid);
+        an_t = push_seg_args(c, k, w, tseg);
+        uint4 di = c.nt.d0[pay];
+        uint dk = di.y & 0xFFu;
+        if (dk == DK_ASSOC_TY && rest == 0u) {
+            item = pay;
+            tdef = c.nt.d0[pay].w;
+            mode = 1u;
+        } else if (dk == DK_TRAIT && rest == 1u) {
+            tdef = pay;
+            mode = 2u;
+        } else {
+            info.z = 5u;
+            return info;
+        }
+        uint tn = c.nt.d0[tdef].x;
+        if (!push_defaults(c, k, w, tn, c.ginfo[tn].x - 1u, an_t)) { info.z = 1u; return info; }
+        if (mode == 2u) {
+            item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, tdef, name, hops, nh);
+            if (item == NONE) { info.z = 6u; return info; }
+            for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));
+        }
+    } else {
+        if (rest != 1u || nseg < 2u) { info.z = 5u; return info; }
+        if (cls == RC_DEF && (c.nt.d0[pay].y & 0xFFu) == DK_TY_PARAM) {
+            uint bnode = find_param_bound(c.head, c.parent, c.size, c.ppos, c.pres, c.pflags, c.nt, node,
+                                          c.nt.d0[pay].x, name, hops, nh, item);
+            if (bnode == NONE) { info.z = 6u; return info; }
+            mode = 3u;
+            push_kid(k, w, kid_w(c, bnode));
+        } else if (cls == RC_SELF_TY_PARAM) {
+            mode = 4u;
+            item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, pay, name, hops, nh);
+            if (item == NONE) { info.z = 6u; return info; }
+        } else if (cls == RC_SELF_TY_ALIAS && (c.nt.d0[pay].y & 0xFFu) == DK_IMPL &&
+                   (flags_of(c.head[c.nt.d0[pay].x]) & A_F_TRAIT) != 0u) {
+            uint impl_ = c.nt.d0[pay].x;
+            uint tp = impl_ + 1u, iend = impl_ + c.size[impl_];
+            while (tp < iend && !is_ty_kind(kind_of(c.head[tp]))) tp += c.size[tp];
+            uint td = bound_trait(c.ppos, c.pres, c.pflags, c.nt, tp);
+            uint kw = kid_w(c, tp);
+            if (td == NONE || kw == NONE) { info.z = 5u; return info; }
+            mode = 5u;
+            push_kid(k, w, kw);
+            item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, name, hops, nh);
+            if (item == NONE) { info.z = 6u; return info; }
+        } else {
+            info.z = 5u;
+            return info;
+        }
+        if (mode == 3u) { /* hops were found together with the bound */ }
+        for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));
+    }
+    if (name_seg != NONE) an_g = push_seg_args(c, k, w, name_seg);
+    info.x = an_t | (nh << 8) | (an_g << 16) | (mode << 28);
+    info.y = item;
+    info.w = tdef;
+    return info;
+}
+
+// Enumerates the kids of W node `w` (arena node `node`, op `op`). Returns info (see the header comment).
+inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, thread Kids& k) {
+    uint4 info = uint4(0u, 0u, 0u, 0u);
+    uint h = c.head[node];
+    uint end = node + c.size[node];
+    switch (op) {
+        case OP_PAREN: case OP_REF: case OP_PTR: case OP_SLICE: case OP_TUPLE: case OP_FN_PTR: {
+            uint ch = node + 1u;
+            while (ch < end) {
+                uint kw = kid_w(c, ch);
+                if (kw != NONE && is_ty_kind(kind_of(c.head[ch]))) push_kid(k, w, kw);
+                ch += c.size[ch];
+            }
+            break;
+        }
+        case OP_PAREN_SEG: {
+            // `Fn(A, B) -> R`: the inputs form a tuple; the return type is not an input.
+            uint last = ((h >> 16) & A_F_HAS_RET) != 0u ? last_child(c.head, c.size, node) : NONE;
+            uint ch = node + 1u;
+            while (ch < end) {
+                uint kw = kid_w(c, ch);
+                if (ch != last && kw != NONE && is_ty_kind(kind_of(c.head[ch]))) push_kid(k, w, kw);
+                ch += c.size[ch];
+            }
+            break;
+        }
+        case OP_ARRAY: {
+            uint ch = node + 1u;
+            while (ch < end) {
+                uint ck = kind_of(c.head[ch]);
+                uint kw = kid_w(c, ch);
+                if (kw != NONE && (is_ty_kind(ck) || ck == K_ARRAY_LEN)) push_kid(k, w, kw);
+                ch += c.size[ch];
+            }
+            break;
+        }
+        case OP_PATH:
+            info = path_kids(c, w, node, k);
+            break;
+        case OP_DYN: {
+            // kids = the bounds, then one term per assoc type binding; `aux` says what each is: kind << 28 with 1 = a
+            // bound (bit 27 = auto trait, low bits = trait def), 2 = a binding (low bits = assoc item def), 3 = a
+            // binding to `()` (`Fn()` without a return type; the kid is only a placeholder).
+            uint ch = node + 1u;
+            while (ch < end) {
+                if (kind_of(c.head[ch]) == K_TRAIT_BOUND) {
+                    uint td = bound_trait(c.ppos, c.pres, c.pflags, c.nt, ch);
+                    uint kw = kid_w(c, ch);
+                    if (td != NONE && kw != NONE) {
+                        bool au = (flags_of(c.head[c.nt.d0[td].x]) & A_F_AUTO) != 0u;
+                        push_kid_aux(k, w, kw, (1u << 28) | (au ? (1u << 27) : 0u) | td);
+                    }
+                }
+                ch += c.size[ch];
+            }
+            ch = node + 1u;
+            while (ch < end) {
+                uint td = (kind_of(c.head[ch]) == K_TRAIT_BOUND) ? bound_trait(c.ppos, c.pres, c.pflags, c.nt, ch) : NONE;
+                uint seg = (td == NONE) ? NONE : last_child(c.head, c.size, ch);
+                if (seg != NONE && kind_of(c.head[seg]) == K_PATH_SEG) {
+                    uint hops[3];
+                    uint nh = 0u;
+                    if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
+                        uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.sym_output, hops, nh);
+                        uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg) : NONE;
+                        if (item != NONE) {
+                            if (ret != NONE && kid_w(c, ret) != NONE) push_kid_aux(k, w, kid_w(c, ret), (2u << 28) | item);
+                            else if (kid_w(c, seg) != NONE) push_kid_aux(k, w, kid_w(c, seg), (3u << 28) | item);
+                        }
+                    } else {
+                        uint a = seg + 1u, aend = seg + c.size[seg];
+                        while (a < aend) {
+                            if (kind_of(c.head[a]) == K_ASSOC_BINDING && (flags_of(c.head[a]) & A_F_ASSOC_BOUND) == 0u) {
+                                uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.payload[a], hops, nh);
+                                uint x = a + 1u, xend = a + c.size[a], term = NONE;
+                                while (x < xend && term == NONE) {
+                                    uint xk = kind_of(c.head[x]);
+                                    if (is_ty_kind(xk) || xk == K_CONST_ARG) term = x;
+                                    x += c.size[x];
+                                }
+                                if (item != NONE && kid_w(c, term) != NONE) push_kid_aux(k, w, kid_w(c, term), (2u << 28) | item);
+                            }
+                            a += c.size[a];
+                        }
+                    }
+                }
+                ch += c.size[ch];
+            }
+            break;
+        }
+        case OP_TRAITREF: case OP_BOUND: {
+            // kids = [self (when it is a W node)] ++ explicit args ++ defaults; info = (start, explicit count, error, self code)
+            uint p = c.ppos[node];
+            uint tdef = (op == OP_BOUND) ? bound_trait(c.ppos, c.pres, c.pflags, c.nt, node)
+                                         : ((p != NONE && res_class(c.pres[p]) == RC_DEF) ? res_payload(c.pres[p]) : NONE);
+            if (tdef == NONE) { info.z = 3u; break; }
+            uint par = c.parent[node];
+            uint pk = (par == NONE) ? 0u : kind_of(c.head[par]);
+            uint self_kid = NONE;
+            if (op == OP_TRAITREF) {
+                self_kid = kid_w(c, impl_self_node(c.head, c.size, par));
+                info.w = 0u;
+            } else if (pk == K_TYPE_PARAM) {
+                info.w = 1u;
+            } else if (pk == K_TRAIT) {
+                info.w = 2u;
+            } else if (pk == K_WHERE_TYPE) {
+                uint x = par + 1u, xend = par + c.size[par];
+                while (x < xend && !is_ty_kind(kind_of(c.head[x]))) x += c.size[x];
+                self_kid = kid_w(c, x < xend ? x : NONE);
+            } else if (pk == K_TYPE_ALIAS || pk == K_TY_IMPL) {
+                self_kid = kid_w(c, par);
+            } else {
+                info.w = 4u;
+            }
+            if (info.w == 0u) {
+                if (self_kid == NONE) { info.z = 3u; break; }
+                push_kid(k, w, self_kid);
+            }
+            info.x = k.n;
+            uint seg = last_child(c.head, c.size, node);
+            if (seg == NONE || kind_of(c.head[seg]) != K_PATH_SEG) { info.z = 3u; break; }
+            if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
+                uint kw = kid_w(c, seg);
+                if (kw == NONE) { info.z = 3u; break; }
+                push_kid(k, w, kw);
+                info.y = 1u;
+            } else {
+                info.y = push_seg_args(c, k, w, seg);
+            }
+            uint tn = c.nt.d0[tdef].x;
+            if (!push_defaults(c, k, w, tn, c.ginfo[tn].x - 1u, info.y)) info.z = 1u;
+            break;
+        }
+        case OP_SELF_PARAM: {
+            if ((flags_of(h) & A_F_TYPED) != 0u) {
+                uint ch = node + 1u;
+                while (ch < end) {
+                    uint kw = kid_w(c, ch);
+                    if (kw != NONE && is_ty_kind(kind_of(c.head[ch]))) push_kid(k, w, kw);
+                    ch += c.size[ch];
+                }
+            } else {
+                // Plain `self`, `&self`, `&mut self`: Self is the trait's Self parameter, or the impl's self type.
+                uint fn_ = c.parent[node];
+                fn_ = (fn_ == NONE) ? NONE : c.parent[fn_];
+                uint il = (fn_ == NONE) ? NONE : c.parent[fn_];
+                uint own = (il == NONE) ? NONE : c.parent[il];
+                if (own != NONE && kind_of(c.head[own]) == K_IMPL) {
+                    uint kw = kid_w(c, impl_self_node(c.head, c.size, own));
+                    if (kw == NONE) info.z = 1u; else push_kid(k, w, kw);
+                } else {
+                    info.y = 1u;  // trait context: `Self` is the preseeded type
+                }
+            }
+            break;
+        }
+        case OP_SIG: {
+            // PARAMS: one kid per parameter (its type, or the SELF_PARAM node), then the return type.
+            uint ch = node + 1u;
+            while (ch < end) {
+                uint ck = kind_of(c.head[ch]);
+                if (ck == K_SELF_PARAM) {
+                    uint kw = kid_w(c, ch);
+                    if (kw != NONE) { push_kid(k, w, kw); info.x++; }
+                } else if (ck == K_PARAM) {
+                    if ((flags_of(c.head[ch]) & A_F_VARIADIC) == 0u) {
+                        uint kw = kid_w(c, last_child(c.head, c.size, ch));
+                        if (kw != NONE) { push_kid(k, w, kw); info.x++; } else { info.z = 1u; }
+                    }
+                }
+                ch += c.size[ch];
+            }
+            uint f = c.parent[node];
+            if (f != NONE && kind_of(c.head[f]) == K_FN && (flags_of(c.head[f]) & A_F_HAS_RET) != 0u) {
+                // The return type follows PARAMS; a trailing WHERE or FN_BODY are not types.
+                uint fend = f + c.size[f];
+                uint rc = node + c.size[node];
+                uint rt = NONE;
+                while (rc < fend) {
+                    if (is_ty_kind(kind_of(c.head[rc]))) { rt = rc; break; }
+                    rc += c.size[rc];
+                }
+                uint kw = kid_w(c, rt);
+                if (kw != NONE) { push_kid(k, w, kw); info.y = 1u; } else { info.z = 1u; }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return info;
+}
+
+#define KID_BINDINGS \
+    device const uint* head [[buffer(0)]], device const uint* parent [[buffer(1)]], \
+    device const uint* size [[buffer(2)]], device const uint* payload [[buffer(3)]], \
+    device const uint* wpos [[buffer(4)]], device const uint* ppos [[buffer(5)]], \
+    device const uint* pres [[buffer(6)]], device const uint* pflags [[buffer(7)]], \
+    device const uint4* ginfo [[buffer(8)]], device const ulong* ekey [[buffer(9)]], \
+    device const uint* eval [[buffer(10)]], device const uint2* seg [[buffer(11)]], \
+    device const uint4* d1 [[buffer(12)]], device const uint4* d0 [[buffer(13)]], \
+    constant uint& sb [[buffer(14)]]
+
+kernel void ty_kids_count(
+    KID_BINDINGS,
+    device uint4* wrec  [[buffer(15)]],
+    device uint4* winfo [[buffer(16)]],
+    device uint* kcount [[buffer(17)]],
+    constant uint& n    [[buffer(18)]],
+    constant uint& sym_output [[buffer(21)]],
+    uint w [[thread_position_in_grid]]
+) {
+    if (w >= n) return;
+    KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb}};
+    uint4 r = wrec[w];
+    Kids k = {nullptr, 0u, 0u, false, 0u, nullptr};
+    uint4 info = enum_kids(c, w, r.x, r.w, k);
+    winfo[w] = info;
+    wrec[w].z = k.n;
+    kcount[w] = k.n;
+}
+
+kernel void ty_kids_emit(
+    KID_BINDINGS,
+    device uint4* wrec       [[buffer(15)]],
+    device const uint* koff  [[buffer(16)]],
+    device uint* wkids       [[buffer(17)]],
+    constant uint& kcap      [[buffer(19)]],
+    device uint* wkaux       [[buffer(20)]],
+    constant uint& sym_output [[buffer(21)]],
+    constant uint& n         [[buffer(18)]],
+    uint w [[thread_position_in_grid]]
+) {
+    if (w >= n) return;
+    KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb}};
+    uint4 r = wrec[w];
+    Kids k = {wkids, koff[w], 0u, true, kcap, wkaux};
+    enum_kids(c, w, r.x, r.w, k);
+    wrec[w].y = koff[w];
+}

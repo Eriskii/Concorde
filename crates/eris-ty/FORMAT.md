@@ -1,0 +1,119 @@
+# eris-ty: formats
+
+The type foundation of the middle (`docs/TYPES.md`, build-order step 1): the global type interner, T1 collection
+(generics, signatures, predicates, attributes) and T2 (the impl index), all as Metal kernels in command buffers with
+GPU-resident counts. Regions are erased everywhere. Source: `src/` (host), `shaders/` (MSL). Tests: `tests/`.
+
+```
+lower_headers(ctx, &TyInput) -> Lowered       T1 + predicates + T2 in one command buffer (plus continuations if the
+                                              lowering rounds have not converged); retries with doubled capacities
+Interner::{encode_types, encode_lists}        one interning round over request positions (usable by later stages)
+Interner::view() -> TyView                    host reader of entries and lists;  print::Printer: canonical syntax
+dump::{Dump, compare, erase_regions}          host dump in the oracle's `sigs` format and the comparison with it
+harness::World                                std graph + resolve + lower (stand-in for eris-load / eris-expand)
+```
+
+## Interner (`interner.rs`, `shaders/intern.metal`)
+
+* **Type entry** = `[kind, a, b, flags]` (`ents[id]`, id 0 unused). Kinds and payloads are in `consts::tk`; the content
+  is `(kind, a, b)`, `flags` is the OR of the children's flags plus the type's own (`consts::tf`: `HAS_PARAM`,
+  `HAS_PROJ`, `HAS_ERROR`, `HAS_INFER`, `HAS_OPAQUE`, `HAS_UNSUPPORTED`). Equal types have equal ids.
+* **List** = `u32` elements in `pool`; the word before an id is the length, the id is the pool offset of element 0, id 1 is
+  the empty list. Fn pointers are `FN_PTR(list [header, inputs.., output])` (`fnh::*`: unsafe, variadic, ABI code),
+  tuples, ADT / projection arguments and consts are lists too. A generic argument is a type id or, with bit 31 set
+  (`CONST_TAG`), a const; a const is a list `[kind, x, y, z]` (`consts::ck`: value `[VALUE, ty, lo32, hi32]`, param
+  `[PARAM, index, name, 0]`, unevaluated, error).
+* **Preseeded ids** (`consts::ty`): bool, char, str, `!`, the ints, uints, floats, error, `()`, `Self`, and one `ERROR(r)` per
+  unsupported-construct reason (`consts::err`). An `ERROR` leaf with reason > 0 marks "not lowered yet" (flag
+  `HAS_UNSUPPORTED`); reason 0 is a real error (unresolved path).
+* **Determinism.** A round has request positions `0..n` (each a content or none). Hash tables (open addressing, 32-bit
+  CAS only) hold either an old id or "claimed by request q this round" whose content sits in the immutable request
+  array. Every request does `atomic_min` of its position into its slot; the request whose position equals the slot's
+  minimum owns the new entry; an exclusive scan of the owners gives the rank, and the id is `next + rank`. The race
+  decides where an entry lives, never its id; ids are a function of content and request positions only. Positions are
+  W indices (lowering) or row indices (predicates), so rounds must not depend on timing either: results of a lowering
+  round are written by a separate dispatch (`ty_finish`), never by the kernel that reads them.
+* Capacities (`Caps`) overflow into `ctl[2]`; the driver retries with doubled sizes. Nothing is dropped silently.
+
+## Inputs (`input.rs`)
+
+`TyInput { arena: ArenaView, n_nodes, dead, res: &Resolved, tokens: TokenView, wk: &TyWellKnown }`. From eris-resolve:
+`d0`/`d1`/`dvis` (defs), `pnode`/`pres`/`pflags` (header paths, with the unresolved trailing segments), the sorted name
+table (`ekey`, `eval`, `seg`, `params.sym_bits`) for associated item lookup in traits. Macro-generated items need nothing
+special: they are ordinary item nodes in the arena (eris-expand parses its output into it) and are lowered like any
+other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`) and `Output`.
+
+## T1 (`pipeline.rs`, `rounds.rs`, `shaders/{prep,kids,leaf,generics,inst,lower,attrs}.metal`)
+
+1. **Prep.** A *W node* is an arena node with a lowering result: every type node, array lengths and const arguments,
+   `PARAMS` (the fn signature), `SELF_PARAM`, trait bounds, parenthesized generic arguments (`Fn(A) -> B`) and the
+   associated types of traits (their projection is the self type of their bounds). `wpos[node]`, `wrec[w] = (node, first
+   kid, kid count, op)`, `winfo[w]`, `wkids` (kid = `w + delta`), `wleaf` (const leaves and signature headers from the
+   tokens). Kids are the W nodes whose results a node needs, including the *shorthand plan* of type-relative paths
+   (`T::Item`, `Self::Output`, `<T as Tr>::X`): the bound that provides the name, found among the parameter's own bounds,
+   the enclosing `where` clauses, the trait itself or the impl's trait, and the supertrait hops to the trait that
+   owns the item, all from resolver tables (`assoc.metal`).
+2. **Generics.** `ginfo[node] = (own count, parent owner, total, trait?)` (lifetimes are erased; `Self` is index 0 of a
+   trait; synthetic `impl Trait` parameters are counted), `pidx[param node]`, `pout[param node]` (the parameter's type or
+   const), `gident[owner]` (identity argument list).
+3. **Instances.** A path to an alias with parameters gets a copy of the alias body's W range whose parameter paths read
+   the use site's arguments (`wenv`, `inst_root`); sizes are static, allocated by scan, three rounds for nesting.
+4. **Rounds** (12 per command buffer): every W node whose kids are done computes its result: type requests, list
+   requests (rows of `lsc`, `kids + 8` elements per node), results applied in a separate dispatch. `out[w]` is a type
+   id, a tagged const, or (trait refs) a list `[Self, args..]` (0 = error). Defaults of missing generic arguments are the
+   W nodes of the default types (`Rhs = Self` takes the self type); a hop through a supertrait maps the super bound's
+   parameters to the sub-trait's arguments.
+5. **Predicates** (`preds.rs`, `preds.metal`): one row per clause, built by measure / scan / emit over the sources
+   (bounds, parameters, traits, assoc types of traits): trait clauses (negative flag), projection clauses (`Item = T`,
+   `Fn(A) -> R`), const parameter types, the implicit `Sized` / `MetaSized` bounds with `?Sized` and explicit-bound
+   rules (this rustc has the sized hierarchy), supertrait clauses and item bounds (tags `pred`, `super`, `bound`).
+6. **Attributes** (`attrs.metal`): one bit per semantic attribute (`consts::attr`) in `abits[item]` and the token of the
+   `lang` string in `lang_tok[item]`; the defs of `sized`, `meta_sized`, `pointee_sized` are found on the GPU (`lang`).
+
+Results: `Lowered { interner, out, wpos, wrec, pout, gident, ginfo, prow0/prow1 + crows, abits, lang_tok, index, .. }`.
+`type_of` of an item is the `out` of its type child (fields, consts, statics, aliases, assoc types, impl self types), of
+`PARAMS` (fn signatures, as an `FN_PTR` type), the trait ref `out` of an impl's trait path.
+
+## T2 (`index.rs`, `shaders/index.metal`)
+
+`irec0 = (impl def, trait def | NONE, self type, flags)` (`index::iflag`: negative or reservation, `default impl`, has
+`default` items, unsafe, const, trait impl, error), `irec1 = (simplified self type, trait ref list, node, 0)`. Simplified
+type = `kind << 24 | payload` (ADT / foreign / dyn def, int and float width, tuple and fn arity, mutability), all ones for
+the blanket case. Trait impls are sorted (stable radix sort) by `trait << 32 | simp` in `tkeys` / `tvals` (record
+index): `trait_lo/hi[trait]` is the trait's segment, `trait_bl[trait]` the start of its blanket impls (the tail), `tseg`
+lists the first position of each distinct key. Inherent impls are sorted by simplified self type (`hkeys`, `hvals`,
+`hseg`); those on primitives are the incoherent ones. `spec_parent[record]` is the most specific impl of the same trait
+whose header is more general, for traits with `default` items (`trait_special`): header matching only (parameters bind
+consistently), predicates are not compared, equal headers are ordered by "has `default` items" (needs T3 to be exact).
+
+## The oracle comparison (`dump/`, `tests/oracle.rs`)
+
+`Dump::records()` / `pred_records()` print our tables as `sigs` records. The oracle prints regions; its text is first
+stripped of lifetimes, `for<..>` binders and region-only clauses (`erase_regions`). Records are matched by `(tag, key)`;
+impls and foreign mods, whose paths carry rustc's disambiguators, are joined to the oracle's `items` dump by span. Per
+record kind: `exact`, `unsupported` (a construct not lowered yet, printed `{unsupported:reason}`), `unresolved` (a path to
+something macro-made: `{error}`), `wrong`; oracle-only records are classified `macro-made`, `opaque or closure`, or
+`not among our defs (inside a body?)`. core runs the oracle itself; alloc and std need `ERIS_ORACLE_DUMPS=DIR` with
+`DIR/{alloc,std}/{sigs,items}.txt`, made from the `-Zbuild-std -v` rustc lines of a dev-profile run exactly as
+`crates/eris-oracle/FORMAT.md` describes, with `--sigs --items --oracle-line-col`.
+
+## Not done yet
+
+`dyn` types (principal, bindings, auto traits) and arg-position `impl Trait` (synthetic parameters named by their
+bounds) are `ERROR(reason)` leaves; return-position `impl Trait` (opaque types) and `async fn`; const evaluation
+(array lengths and const arguments that are not literals or parameters; enum discriminants are literals only, others
+print `{unsupported:const-expr}`); `where` clauses on lifetimes, `T: 'a` (regions are erased); `{host-effect}` clauses;
+associated bounds `Name: Bound` inside a bound; `#[cfg_attr(.., repr(..))]`; instances of alias bodies with nested
+parameter uses other than bare parameters (they map to an unsupported error). Specialization parents ignore
+predicates. Items inside bodies are not seen (bodies are not parsed in the header-only arena).
+
+## Requests to the other crates
+
+* **eris-resolve:** `Res` for the identifiers in `ARRAY_LEN` / `CONST_ARG` leaves (const items named in array lengths) and
+  a def for `impl Trait` nodes (opaque types, synthetic parameters); macro-generated assoc items need the numbering
+  of impl items in def order (our `{impl#N}` is per parent in arena order, which equals rustc's only without macro-made
+  siblings).
+* **eris-expand:** expansion output in the arena with correct `parent` links and `dead` for cfg'd nodes; `#[cfg_attr]`
+  applied (so `repr`, `target_feature` and `rustc_*` attributes are visible as `ATTR` nodes).
+* **eris-load:** the std graph with the `rustc_*` attribute symbols pre-seeded in the lexer (`attr::NAMES`, `Output`) so
+  `TyWellKnown` is a constant table.

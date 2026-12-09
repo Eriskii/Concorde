@@ -1,0 +1,440 @@
+// The lowering rounds: every W node whose inputs (kids) are done computes its result.
+//
+// One round = `ty_step_a` (decides what each ready node needs: an immediate result, a list, a type), the list
+// interning round, `ty_step_b` (patches the list id into the type request), the type interning round, `ty_finish`
+// (writes the results). Positions of the requests are W indices, so ids do not depend on timing.
+//
+// tmode: 1 = type request ready, 2 / 3 = type request whose word `a` / `b` takes the list id, 4 = the result is a
+// const made from the list, 5 = the result is the list id itself.
+
+#define ROW_SLACK 8u  // a node's row in `lsc` holds (kids + ROW_SLACK) elements (mirrors `ROW_SLACK` in lib.rs)
+
+struct Lw {
+    device uint* out;
+    device uint4* treq;
+    device uint2* lreq;
+    device uint* lsc;
+    device uint* tmode;
+    device uint* imm;
+    uint w;
+    uint row_off;  // this node's row in `lsc`
+};
+
+// Results are applied by `ty_finish`, never in this dispatch: another thread reading `out` must see the same value
+// whatever the timing, so a node completes in the same round every run.
+inline void set_out(thread Lw& s, uint v) {
+    s.imm[s.w] = v;
+    s.tmode[s.w] = 6u;
+}
+inline void req_type(thread Lw& s, uint kind, uint a, uint b, uint flags) {
+    s.treq[s.w] = uint4(kind, a, b, flags);
+    s.tmode[s.w] = 1u;
+}
+// A list request from `row`, with `mode` telling what to do with the list id.
+inline void req_list(thread Lw& s, uint n, uint mode) {
+    s.lreq[s.w] = uint2(s.row_off, n);
+    s.tmode[s.w] = mode;
+}
+
+// Const parameter named `sym` visible from `node`: the generics of the enclosing owner and of its parent owner.
+inline uint find_const_param(
+    device const uint* head, device const uint* parent, device const uint* size, device const uint* payload,
+    device const uint* pout, uint node, uint sym
+) {
+    uint owner = enclosing_owner(head, parent, node);
+    for (uint level = 0u; level < 2u && owner != NONE; level++) {
+        uint g = find_child(head, size, owner, K_GENERICS);
+        if (g != NONE) {
+            uint c = g + 1u, end = g + size[g];
+            while (c < end) {
+                if (kind_of(head[c]) == K_CONST_PARAM && payload[c] == sym) return pout[c];
+                c += size[c];
+            }
+        }
+        owner = parent_owner(head, parent, owner);
+    }
+    return UNSET;
+}
+
+kernel void ty_step_a(
+    device const uint* head    [[buffer(0)]],
+    device const uint* parent  [[buffer(1)]],
+    device const uint* size    [[buffer(2)]],
+    device const uint* payload [[buffer(3)]],
+    device const uint4* wrec   [[buffer(4)]],
+    device const uint4* winfo  [[buffer(5)]],
+    device const uint* wkids   [[buffer(6)]],
+    device const uint4* wleaf  [[buffer(7)]],
+    device uint* out           [[buffer(8)]],
+    device uint4* treq         [[buffer(9)]],
+    device uint2* lreq         [[buffer(10)]],
+    device uint* lsc           [[buffer(11)]],
+    device uint* tmode         [[buffer(12)]],
+    device const uint4* ents   [[buffer(13)]],
+    device const uint* pool    [[buffer(14)]],
+    device const uint* ppos    [[buffer(15)]],
+    device const uint* pres    [[buffer(16)]],
+    device const uint* pflags  [[buffer(17)]],
+    device const uint4* d0     [[buffer(18)]],
+    device const uint4* ginfo  [[buffer(19)]],
+    device const uint* pout    [[buffer(20)]],
+    device const uint* gident  [[buffer(21)]],
+    device const uint* dof     [[buffer(22)]],
+    device atomic_uint* status [[buffer(23)]],
+    device uint* imm           [[buffer(25)]],
+    device const uint* pidx    [[buffer(26)]],
+    device const uint* wenv    [[buffer(27)]],
+    device const uint* inst_root [[buffer(28)]],
+    device const uint* wkaux   [[buffer(29)]],
+    constant uint& n           [[buffer(24)]],
+    uint w [[thread_position_in_grid]]
+) {
+    if (w >= n) return;
+    tmode[w] = 0u;
+    treq[w] = uint4(0u, 0u, 0u, 0u);
+    lreq[w] = uint2(0u, NO_REQ);
+    if (out[w] != UNSET) return;
+    uint4 r = wrec[w];
+    uint node = r.x, kid0 = r.y, nk = r.z, op = r.w;
+    uint4 info = winfo[w];
+    uint kf = 0u;
+    for (uint i = 0u; i < nk; i++) {
+        uint o = out[w + wkids[kid0 + i]];
+        if (o == UNSET) return;
+        kf |= elem_flags(ents, pool, o);
+    }
+    Lw s = {out, treq, lreq, lsc, tmode, imm, w, kid0 + ROW_SLACK * w};
+    device uint* row = lsc + kid0 + ROW_SLACK * w;
+    uint h = head[node];
+    uint fl = flags_of(h);
+    switch (op) {
+        case OP_NEVER: set_out(s, TY_NEVER); break;
+        case OP_INFER: set_out(s, TY_ERROR); break;
+        case OP_UNSUPPORTED: {
+            uint k = kind_of(h);
+            uint reason = k == K_TY_DYN ? ERR_DYN : (k == K_TY_IMPL ? ERR_IMPL_TRAIT : ERR_MACRO);
+            set_out(s, TY_ERR0 + reason);
+            break;
+        }
+        case OP_ASSOC_SELF: {
+            // `<Self as Trait<identity>>::Name<own params>` of an associated type of a trait.
+            req_type(s, TK_ALIAS_PROJ, dof[node], gident[node], TF_HAS_PARAM | TF_HAS_PROJ);
+            break;
+        }
+        case OP_DYN: {
+            // `dyn Principal<Args, Item = T> + Auto..`: list [principal | NONE, #autos, autos.., #args, args.., #bindings,
+            // (assoc item, term).. ] with autos sorted by def and bindings by (item, term).
+            uint principal = NONE, plist = 0u, na = 0u, nb = 0u;
+            uint autos[8], bi[8], bt[8];
+            bool bad = false;
+            for (uint i = 0u; i < nk; i++) {
+                uint ax = wkaux[kid0 + i], kd = ax >> 28, pl = ax & 0x07FFFFFFu;
+                uint o = out[w + wkids[kid0 + i]];
+                if (kd == 1u) {
+                    if ((ax >> 27 & 1u) != 0u) { if (na < 8u) autos[na++] = pl; else bad = true; }
+                    else if (principal == NONE) { principal = pl; plist = o; }
+                } else if (kd == 2u || kd == 3u) {
+                    if (nb < 8u) { bi[nb] = pl; bt[nb] = (kd == 3u) ? TY_UNIT : o; nb++; } else bad = true;
+                }
+            }
+            for (uint i = 1u; i < na; i++) { uint v = autos[i], j = i; while (j > 0u && autos[j - 1u] > v) { autos[j] = autos[j - 1u]; j--; } autos[j] = v; }
+            for (uint i = 1u; i < nb; i++) {
+                uint vi = bi[i], vt = bt[i], j = i;
+                while (j > 0u && (bi[j - 1u] > vi || (bi[j - 1u] == vi && bt[j - 1u] > vt))) { bi[j] = bi[j - 1u]; bt[j] = bt[j - 1u]; j--; }
+                bi[j] = vi; bt[j] = vt;
+            }
+            uint nargs = (principal != NONE && plist != 0u && plist != UNSET) ? pool[plist - 1u] - 1u : 0u;
+            uint total = 4u + na + nargs + 2u * nb;
+            if (bad || total > nk + ROW_SLACK) { set_out(s, TY_ERR0 + ERR_DYN); break; }
+            uint q = 0u, af = 0u;
+            row[q++] = principal;
+            row[q++] = na;
+            for (uint i = 0u; i < na; i++) row[q++] = autos[i];
+            row[q++] = nargs;
+            for (uint i = 0u; i < nargs; i++) { uint v = pool[plist + 1u + i]; row[q++] = v; af |= elem_flags(ents, pool, v); }
+            row[q++] = nb;
+            for (uint i = 0u; i < nb; i++) { row[q++] = bi[i]; row[q++] = bt[i]; af |= elem_flags(ents, pool, bt[i]); }
+            treq[w] = uint4(TK_DYN, 0u, 0u, af);
+            req_list(s, total, 2u);
+            break;
+        }
+        case OP_PAREN: set_out(s, out[w + wkids[kid0]]); break;
+        case OP_REF: {
+            uint t = out[w + wkids[kid0]];
+            req_type(s, (fl & A_F_PTR_MUT) != 0u ? TK_REF_MUT : TK_REF, t, 0u, kf);
+            break;
+        }
+        case OP_PTR: {
+            uint t = out[w + wkids[kid0]];
+            req_type(s, (fl & A_F_PTR_MUT) != 0u ? TK_PTR_MUT : TK_PTR_CONST, t, 0u, kf);
+            break;
+        }
+        case OP_SLICE: {
+            uint t = out[w + wkids[kid0]];
+            req_type(s, TK_SLICE, t, 0u, kf);
+            break;
+        }
+        case OP_TUPLE: case OP_PAREN_SEG: {
+            if (nk == 0u) { set_out(s, TY_UNIT); break; }
+            for (uint i = 0u; i < nk; i++) row[i] = out[w + wkids[kid0 + i]];
+            treq[w] = uint4(TK_TUPLE, 0u, 0u, kf);
+            req_list(s, nk, 2u);
+            break;
+        }
+        case OP_ARRAY: {
+            if (nk != 2u) { set_out(s, TY_ERROR); break; }
+            uint elem = out[w + wkids[kid0]];
+            uint len = out[w + wkids[kid0 + 1u]];
+            req_type(s, TK_ARRAY, elem, len & ~CONST_TAG, kf);
+            break;
+        }
+        case OP_FN_PTR: case OP_SIG: {
+            bool sig = (op == OP_SIG);
+            uint n_in = sig ? info.x : (nk - (((fl & A_F_HAS_RET) != 0u && nk > 0u) ? 1u : 0u));
+            bool has_ret = sig ? (info.y != 0u) : ((fl & A_F_HAS_RET) != 0u && nk > 0u);
+            uint4 leaf = wleaf[w];
+            row[0] = leaf.x;
+            for (uint i = 0u; i < n_in; i++) row[1u + i] = out[w + wkids[kid0 + i]];
+            row[1u + n_in] = has_ret ? out[w + wkids[kid0 + n_in]] : TY_UNIT;
+            if (sig && leaf.y != 0u) row[1u + n_in] = TY_ERR0 + ERR_ASYNC;
+            treq[w] = uint4(TK_FN_PTR, 0u, 0u, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
+            req_list(s, n_in + 2u, 2u);
+            break;
+        }
+        case OP_SELF_PARAM: {
+            if ((fl & A_F_TYPED) != 0u) { set_out(s, out[w + wkids[kid0]]); break; }
+            uint self_ty = (info.y == 1u) ? TY_SELF_PARAM : out[w + wkids[kid0]];
+            if ((fl & A_F_REF) != 0u) {
+                req_type(s, (fl & A_F_SELF_MUT) != 0u ? TK_REF_MUT : TK_REF, self_ty, 0u, elem_flags(ents, pool, self_ty));
+            } else {
+                set_out(s, self_ty);
+            }
+            break;
+        }
+        case OP_ARRAY_LEN: case OP_CONST_ARG: {
+            uint4 leaf = wleaf[w];
+            if (leaf.x == 1u) {
+                row[0] = CK_VALUE; row[1] = TY_UINT0 + 5u; row[2] = leaf.y; row[3] = leaf.z;
+                req_list(s, 4u, 4u);
+            } else if (leaf.x == 4u) {
+                row[0] = CK_VALUE; row[1] = TY_BOOL; row[2] = leaf.y; row[3] = 0u;
+                req_list(s, 4u, 4u);
+            } else {
+                uint c = (leaf.x == 2u) ? find_const_param(head, parent, size, payload, pout, node, leaf.y) : UNSET;
+                if (c != UNSET) {
+                    set_out(s, c);
+                } else {
+                    row[0] = CK_ERROR; row[1] = ERR_CONST_EXPR; row[2] = 0u; row[3] = 0u;
+                    req_list(s, 4u, 4u);
+                }
+            }
+            break;
+        }
+        case OP_TRAITREF: case OP_BOUND: {
+            // [Self, explicit args..., defaults...]; kids = [self?, explicit..., defaults...]
+            if (info.z != 0u) { set_out(s, 0u); break; }
+            uint self_ty = TY_ERROR;
+            uint first = info.x;
+            if (info.w == 0u) self_ty = out[w + wkids[kid0]];
+            else if (info.w == 1u) self_ty = pout[parent[node]];
+            else if (info.w == 2u) self_ty = TY_SELF_PARAM;
+            uint total = 1u + (nk - first);
+            row[0] = self_ty;
+            for (uint i = first; i < nk; i++) {
+                uint v = out[w + wkids[kid0 + i]];
+                // A default that is exactly `Self` (`Rhs = Self`) takes the self type.
+                if (i >= first + info.y && v == TY_SELF_PARAM) v = self_ty;
+                else if (i >= first + info.y && (elem_flags(ents, pool, v) & TF_HAS_PARAM) != 0u) v = TY_ERR0 + ERR_DEFAULT_PARAMS;
+                row[1u + i - first] = v;
+            }
+            req_list(s, total, 5u);
+            break;
+        }
+        case OP_PATH: {
+            uint p = ppos[node];
+            uint res = (p == NONE) ? 0u : pres[p];
+            uint pf = (p == NONE) ? 0u : pflags[p];
+            uint rest = pf & PF_REST_MASK;
+            if (res == 0u || res_class(res) == RC_ERR || (pf & PF_UNRESOLVED) != 0u) { set_out(s, TY_ERROR); break; }
+            uint cls = res_class(res);
+            uint pay = res_payload(res);
+            uint mode = info.x >> 28;
+            if (info.z == 7u) {
+                // An alias with parameters: the result of the copy of its body made for this use.
+                uint ir = inst_root[w];
+                if (ir == NONE) { set_out(s, TY_ERR0 + ERR_ALIAS_PARAMS); break; }
+                uint o = out[ir];
+                if (o == UNSET) break;
+                set_out(s, o);
+                break;
+            }
+            if (info.z != 0u) {
+                // 1 missing default, 3 unresolved, 4 alias without type, 5 unsupported form, 6 no bound provides the name
+                set_out(s, info.z >= 5u ? (TY_ERR0 + ERR_ASSOC_SHORTHAND) : TY_ERROR);
+                break;
+            }
+            if (mode != 0u) {
+                // `<T as Tr>::Name`, `P::Name`, `Self::Name`: an alias type from the trait ref that leads to the item.
+                uint an_t = info.x & 0xFFu, nh = (info.x >> 8) & 0xFFu, an_g = (info.x >> 16) & 0xFFFu;
+                uint cur[16];
+                uint ncur = 0u, kp = 0u;
+                if (mode == 1u || mode == 2u) {
+                    uint own_t = ginfo[d0[info.w].x].x;
+                    uint m = own_t - 1u - an_t;
+                    uint qself = out[w + wkids[kid0]];
+                    cur[0] = qself;
+                    ncur = 1u;
+                    for (uint i = 0u; i < an_t + m && ncur < 16u; i++) {
+                        uint v = out[w + wkids[kid0 + 1u + i]];
+                        if (i >= an_t && v == TY_SELF_PARAM) v = qself;
+                        cur[ncur++] = v;
+                    }
+                    kp = 1u + an_t + m;
+                } else {
+                    uint list = 0u;
+                    if (mode == 4u) {
+                        list = gident[d0[pay].x];
+                    } else {
+                        list = out[w + wkids[kid0]];
+                        kp = 1u;
+                    }
+                    if (list == 0u || list == UNSET) { set_out(s, TY_ERR0 + ERR_ASSOC_SHORTHAND); break; }
+                    uint len = pool[list - 1u];
+                    for (uint i = 0u; i < len && ncur < 16u; i++) cur[ncur++] = pool[list + i];
+                }
+                bool bad = false;
+                uint e = wenv[w];
+                if (e != 0u && mode >= 3u) {
+                    // Inside a copy of an alias body: the bound's trait ref speaks of the alias's parameters, which
+                    // stand for the arguments of the use site.
+                    uint u = e - 1u, nu = wrec[u].z;
+                    uint env[16];
+                    bool waiting = false;
+                    for (uint i = 0u; i < nu && i < 16u; i++) {
+                        uint v = out[u + wkids[wrec[u].y + i]];
+                        if (v == UNSET) { waiting = true; break; }
+                        env[i] = v;
+                    }
+                    if (waiting) break;
+                    for (uint i = 0u; i < ncur; i++) cur[i] = map_hop_arg(ents, pool, cur[i], env, nu);
+                }
+                for (uint hop = 0u; hop < nh; hop++) {
+                    uint hl = out[w + wkids[kid0 + kp + hop]];
+                    if (hl == 0u || hl == UNSET) { bad = true; break; }
+                    uint hlen = pool[hl - 1u];
+                    uint nxt[16];
+                    uint nn = 0u;
+                    nxt[nn++] = cur[0];
+                    for (uint i = 1u; i < hlen && nn < 16u; i++) nxt[nn++] = map_hop_arg(ents, pool, pool[hl + i], cur, ncur);
+                    for (uint i = 0u; i < nn; i++) cur[i] = nxt[i];
+                    ncur = nn;
+                }
+                kp += nh;
+                uint total = ncur + an_g;
+                if (bad || total > nk + ROW_SLACK) {
+                    atomic_fetch_or_explicit(&status[0], 2u, memory_order_relaxed);
+                    set_out(s, TY_ERR0 + ERR_ASSOC_SHORTHAND);
+                    break;
+                }
+                uint af = 0u;
+                for (uint i = 0u; i < ncur; i++) { row[i] = cur[i]; af |= elem_flags(ents, pool, cur[i]); }
+                for (uint i = 0u; i < an_g; i++) {
+                    uint v = out[w + wkids[kid0 + kp + i]];
+                    row[ncur + i] = v;
+                    af |= elem_flags(ents, pool, v);
+                }
+                treq[w] = uint4(TK_ALIAS_PROJ, info.y, 0u, af | TF_HAS_PROJ);
+                req_list(s, total, 3u);
+                break;
+            }
+            if (rest != 0u || (fl & A_F_QSELF) != 0u) { set_out(s, TY_ERR0 + ERR_ASSOC_SHORTHAND); break; }
+            if (cls == RC_PRIM) { set_out(s, prim_ty(pay)); break; }
+            if (cls == RC_SELF_TY_PARAM) { set_out(s, TY_SELF_PARAM); break; }
+            if (cls == RC_SELF_TY_ALIAS) {
+                uint4 di = d0[pay];
+                if ((di.y & 0xFFu) == DK_IMPL) { set_out(s, out[w + wkids[kid0 + nk - 1u]]); break; }
+                uint gi = gident[di.x];
+                uint4 gg = ginfo[di.x];
+                req_type(s, TK_ADT, pay, gi, gg.z != 0u ? TF_HAS_PARAM : 0u);
+                break;
+            }
+            if (cls != RC_DEF) { set_out(s, TY_ERROR); break; }
+            uint4 di = d0[pay];
+            uint dk = di.y & 0xFFu;
+            if (dk == DK_STRUCT || dk == DK_UNION || dk == DK_ENUM) {
+                uint own = ginfo[di.x].x;
+                uint an = info.x;
+                if (an > own || nk != own) { set_out(s, TY_ERROR); break; }
+                uint df = 0u;
+                for (uint i = an; i < nk; i++) df |= elem_flags(ents, pool, out[w + wkids[kid0 + i]]);
+                if ((df & TF_HAS_PARAM) != 0u) { set_out(s, TY_ERR0 + ERR_DEFAULT_PARAMS); break; }
+                if (nk == 0u) { req_type(s, TK_ADT, pay, EMPTY_LIST, 0u); break; }
+                for (uint i = 0u; i < nk; i++) row[i] = out[w + wkids[kid0 + i]];
+                treq[w] = uint4(TK_ADT, pay, 0u, kf);
+                req_list(s, nk, 3u);
+            } else if (dk == DK_TY_ALIAS) {
+                set_out(s, out[w + wkids[kid0 + nk - 1u]]);
+            } else if (dk == DK_TY_PARAM || dk == DK_CONST_PARAM) {
+                uint e = wenv[w];
+                if (e == 0u) { set_out(s, pout[di.x]); break; }
+                // Inside a copy of an alias body: the argument of the use site that created it.
+                uint u = e - 1u;
+                uint k = pidx[di.x];
+                if (k >= wrec[u].z) { set_out(s, TY_ERROR); break; }
+                uint ao = out[u + wkids[wrec[u].y + k]];
+                if (ao == UNSET) break;
+                set_out(s, ao);
+            } else if (dk == DK_FOREIGN_TY) {
+                req_type(s, TK_FOREIGN, pay, 0u, 0u);
+            } else {
+                set_out(s, TY_ERROR);
+            }
+            break;
+        }
+        default:
+            set_out(s, TY_ERROR);
+            break;
+    }
+}
+
+kernel void ty_step_b(
+    device const uint* tmode [[buffer(0)]],
+    device const uint* lres  [[buffer(1)]],
+    device uint4* treq       [[buffer(2)]],
+    constant uint& n         [[buffer(3)]],
+    uint w [[thread_position_in_grid]]
+) {
+    if (w >= n) return;
+    uint m = tmode[w];
+    if (m == 2u) treq[w].y = lres[w];
+    else if (m == 3u) treq[w].z = lres[w];
+}
+
+kernel void ty_finish(
+    device const uint* tmode [[buffer(0)]],
+    device const uint* tres  [[buffer(1)]],
+    device const uint* lres  [[buffer(2)]],
+    device uint* out         [[buffer(3)]],
+    constant uint& n         [[buffer(4)]],
+    device const uint* imm   [[buffer(5)]],
+    uint w [[thread_position_in_grid]]
+) {
+    if (w >= n) return;
+    uint m = tmode[w];
+    if (m == 0u) return;
+    if (m == 6u) out[w] = imm[w];
+    else if (m <= 3u) out[w] = tres[w];
+    else if (m == 4u) out[w] = CONST_TAG | lres[w];
+    else out[w] = lres[w];
+}
+
+// status[1] = number of W nodes still without a result (the caller decides whether to run more rounds).
+kernel void ty_unset_count(
+    device const uint* out [[buffer(0)]],
+    device atomic_uint* status [[buffer(1)]],
+    constant uint& n [[buffer(2)]],
+    uint w [[thread_position_in_grid]]
+) {
+    if (w >= n) return;
+    if (out[w] == UNSET) atomic_fetch_add_explicit(&status[1], 1u, memory_order_relaxed);
+}

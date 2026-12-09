@@ -2,6 +2,7 @@
 //! traits in scope. Candidate tests are read-only matches (impl and trait parameters bind in a scratch state).
 
 use crate::cx::{Adj, Chk};
+use crate::gpu::prof::{self, sp};
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{UNSET, tk};
 use concorde_ty::solve_cpu::Status;
@@ -22,6 +23,7 @@ pub struct Pick {
 impl Chk<'_> {
     /// Autoderef chain of a resolved type: `(type, produced by an overloaded deref)`, plus whether it ended at an unknown.
     pub fn autoderef(&mut self, bi: usize, t: u32) -> (Vec<(u32, bool)>, bool) {
+        let _p = prof::span(sp::AUTODEREF);
         let mut steps = vec![(t, false)];
         let mut cur = t;
         let mut stuck = false;
@@ -98,6 +100,7 @@ impl Chk<'_> {
     }
 
     pub fn probe(&mut self, bi: usize, recv: u32, name: u32) -> Option<Pick> {
+        let _p = prof::span(sp::PROBE);
         let (steps, _stuck) = self.autoderef(bi, recv);
         let traits = self.traits_for(bi);
         let tcands: Vec<(u32, u32)> = self

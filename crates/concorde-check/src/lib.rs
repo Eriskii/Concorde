@@ -23,6 +23,7 @@ pub mod gen_misc;
 pub mod gen_pat;
 pub mod genr;
 pub mod genr_ctl;
+pub mod gpu;
 pub mod infer;
 pub mod lower_dyn;
 pub mod lower_ty;

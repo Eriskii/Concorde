@@ -141,6 +141,40 @@ reproduce rustc's decision from local information, or mark the body order-sensit
 fallback checker. We measure fidelity per construct against the oracle across core/alloc/std and `tests/ui`, and
 treat every mismatch as a bug.
 
+### T4 profile (CPU prototype, 2026-12-09)
+
+Where `concorde_check::exec::run` spends its time, from the in-process spans of `concorde_check::gpu::prof`
+(`CONCORDE_CHECK_PROF=1` on the `check` example; spans nest, "excl" is a span's own time). Workload: the 10,724
+bodies of ≤400 nodes the oracle selects from core/alloc/std (342k nodes), 170 chunks of ≤64 bodies / ≤4000 nodes,
+one thread (so nothing is hidden by parallelism), M5 Pro under load from three other agents. The uninstrumented run
+takes 250-310 ms on 1 thread and 60-67 ms on 8; the instrumented one 248 ms.
+
+| span | excl ms | share | calls | notes |
+| --- | ---: | ---: | ---: | --- |
+| param env (`Solver::env_of_def` in `Chk::new`) | 59.7 | 24.0% | 10,724 | 5.6 us per body: where-clause elaboration per fn, cached per def only |
+| results (oracle text) | 40.2 | 16.2% | 170 | printing for the comparison; lowering uses `typed()` instead |
+| solver eval / select / project / normalize | 22.7 / 14.1 / 12.0 / 4.7 | 21.5% | 61.8k | T3 root goals (eval 2.1 us, select 0.8, project 0.4) |
+| gen_all | 16.2 | 6.5% | 170 | constraint generation (interns fresh variables and node types) |
+| method probe / inst_sig / register_preds / autoderef / norm_aliases | 10.4 / 10.8 / 4.6 / 1.7 / 0.7 | 11.3% | | candidate matching, signature substitution, obligations |
+| fire, own time of all kinds | 31.7 | 12.8% | 334k attempts | method 6.7, coerce 6.5, oblig 5.2, pathrel 2.9, proj 1.9, pat 1.9, field 1.9 |
+| round loop (scan of the item list) | 8.0 | 3.2% | 2,268 rounds | |
+| unify drain | 5.4 | 2.2% | 4,536 passes | 346k unify steps |
+| captures, int fallback, deferred aliases, rest | 4 | 1.6% | | |
+
+Items and rounds (all chunks): 150k items created (coerce 46.8k, pat 24.4k, method 17.5k, oblig 16.7k, call 11.8k,
+field 8.3k, proj 6.5k, binop 4.8k, pathrel 3.8k, rest 9k). 334k fire attempts, of which 150k finish the item: 55% of
+attempts are an item re-checking inputs that are still unknown. Rounds per chunk before fallback: 5-24 (median 9),
+plus 2-3 per fallback phase; 29 at most in total. Live items per round in one chunk: 1,412 at most in round 1, then
+1140, 737, 576, ... and a long tail of about 120 items that wait for the fallback phases. Per chunk at most 5,326 unify
+steps, 1,739 in one drain, a variable chain of 13, 893 solver calls.
+
+What this means for the GPU (design below): the data-parallel, table-only part of the rounds (unification, the cheap
+item kinds, the scan that decides which items are still waiting) is about 12% of the checker's CPU time (unify 5.4 ms,
+scan 8.0 ms, the table-only kinds about 13 ms of their own time, wait checks of the rest); another 6.5% is generation,
+which interns. Two thirds of the time is the CPU solver, probing and signature instantiation (which
+intern new types and ask T3) plus the per-def param envs, and those stay on the CPU in this design. Moving T4's
+rounds to the GPU can therefore remove at most about an eighth of the work unless the interner and T3 move too.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

@@ -4,6 +4,7 @@
 use crate::ast::Body;
 use crate::cx::{Chk, Lang};
 use crate::facts::Facts;
+use crate::gpu::prof::{self, sp};
 use crate::result::BodyResult;
 use crate::stats::WaveStats;
 use concorde_cpu::Pool;
@@ -51,9 +52,15 @@ fn attempt<'w>(
     let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
     let s = solver.take().unwrap_or_else(|| Solver::new(w, tcx.clone()));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut chk = Chk::new(f, w, s, lang, refs);
+        let mut chk = {
+            let _p = prof::span(sp::SETUP);
+            Chk::new(f, w, s, lang, refs)
+        };
         chk.run();
-        let res = chk.results();
+        let res = {
+            let _p = prof::span(sp::RESULTS);
+            chk.results()
+        };
         let st = chk.stats.clone();
         (res, st, chk.into_solver())
     }));
@@ -120,6 +127,7 @@ pub fn run(
             }
             out.lock().unwrap().push((c, done, st));
         }
+        prof::flush();
     });
     let wall = t0.elapsed().as_secs_f64() * 1e3;
     let mut all = out.into_inner().unwrap();

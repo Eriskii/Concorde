@@ -120,6 +120,9 @@ fn real_main() {
             p.bodies.len() as f64 / (r.wall_ms / 1e3),
             nodes as f64 / (r.wall_ms / 1e3)
         );
+        if concorde_check::gpu::prof::enabled() {
+            eprintln!("[check] {threads} threads {}", concorde_check::gpu::prof::take().report());
+        }
         if threads != 1 || arg("--threads", 16) == 1 {
             report(&p, &r, &ob);
         }

@@ -54,6 +54,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "eris-front"
+version = "0.1.0"
+dependencies = [
+ "eris-cpu",
+ "eris-expand",
+ "eris-gpu",
+ "eris-lex",
+ "eris-load",
+ "eris-resolve",
+ "eris-syntax",
+ "eris-ty",
+]
+
+[[package]]
 name = "eris-gpu"
 version = "0.1.0"
 dependencies = [
@@ -131,6 +145,7 @@ version = "0.1.0"
 name = "eris-ty"
 version = "0.1.0"
 dependencies = [
+ "eris-cpu",
  "eris-gpu",
  "eris-lex",
  "eris-resolve",

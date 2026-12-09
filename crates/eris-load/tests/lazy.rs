@@ -58,7 +58,10 @@ fn lazy_modules_load_on_demand_and_append() {
     assert_eq!(before.2, &ld.aux()[..n_tok]);
     assert_eq!(before.3, &ld.parent()[..n_nodes]);
     assert_eq!(before.4, &ld.payload()[..n_nodes]);
-    assert_eq!(before.5[..], ld.sym_lo()[..before.5.len()]);
+    // A pre-seeded name that no loaded file mentioned yet (`NONE`) may get its first occurrence from a lazy module.
+    for (i, (&b, &a)) in before.5.iter().zip(ld.sym_lo()).enumerate() {
+        assert!(b == u32::MAX || b == a, "symbol {i}: span moved from {b} to {a}");
+    }
     // And the grown columns are what a one-shot lex and parse of the new file order gives.
     assert_equals_one_shot(&ld);
     let _ = library();

@@ -192,7 +192,10 @@ impl SymTab {
         if k.lo != NONE {
             return b[k.lo as usize..k.lo as usize + len] == b[lo..lo + len];
         }
-        // Not seen yet: only a reserved name can have a long text.
+        // Not seen yet: only a pre-seeded or reserved name can have a long text.
+        if let Some(p) = sym::PRESEEDED.get(id) {
+            return p.as_bytes() == &b[lo..lo + len];
+        }
         id.checked_sub(sym::FIRST_DYNAMIC as usize)
             .and_then(|i| self.reserved.get(i))
             .is_some_and(|r| r.as_bytes() == &b[lo..lo + len])

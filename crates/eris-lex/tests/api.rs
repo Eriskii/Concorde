@@ -14,17 +14,17 @@ fn symbol_ids_follow_first_occurrence() {
     let l = lex_files(&[b"zeta fn alpha zeta 'beta beta 1u8 2u8 3zz alpha r#fn self"]);
     let aux: Vec<u32> = l.toks.iter().map(|t| t.aux).collect();
     let f = sym::FIRST_DYNAMIC;
-    // zeta alpha beta u8 zz get 60, 61, 62, 63, 64 by first occurrence; keywords keep their fixed ids.
+    // zeta alpha beta zz get FIRST_DYNAMIC + 0..4 by first occurrence; keywords and `u8` keep their fixed ids.
     assert_eq!(&aux[..5], &[f, sym::KW_FN, f + 1, f, f + 2]);
     assert_eq!(aux[5], f + 2);
-    assert_eq!(aux[6], f + 3);
-    assert_eq!(aux[7], f + 3);
-    assert_eq!(aux[8], f + 4);
+    assert_eq!(aux[6], sym::S_U8);
+    assert_eq!(aux[7], sym::S_U8);
+    assert_eq!(aux[8], f + 3);
     assert_eq!(l.sym(f), "zeta");
-    assert_eq!(l.sym(f + 4), "zz");
+    assert_eq!(l.sym(f + 3), "zz");
     assert_eq!(l.sym(sym::KW_SELF_LOWER), "self");
     assert_eq!(l.sym(sym::KW_WHILE), "while");
-    assert_eq!(l.out.symbol_count(), f as usize + 5);
+    assert_eq!(l.out.symbol_count(), f as usize + 4);
     // `fn` occurs in the source, so its span points at the first occurrence; `while` never does.
     assert_eq!(l.out.sym_lo.as_slice()[sym::KW_FN as usize], 5);
     assert_eq!(l.out.sym_lo.as_slice()[sym::KW_WHILE as usize], u32::MAX);

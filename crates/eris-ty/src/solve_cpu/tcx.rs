@@ -157,7 +157,9 @@ impl Tcx {
 
     pub fn const_flags(&self, c: u32) -> u32 {
         let l = self.list(c);
-        match l[0] {
+        // The empty list is the error const (id 0, an argument the header lowering could not make).
+        let Some(&kind) = l.first() else { return tf::HAS_ERROR };
+        match kind {
             ck::PARAM => tf::HAS_PARAM,
             ck::UNEVAL => {
                 let mut f = 0;

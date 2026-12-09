@@ -235,6 +235,7 @@ pub fn msl_defs() -> String {
             "self" => "SELF_LOWER".to_string(),
             "Self" => "SELF_UPPER".to_string(),
             "_" => "UNDERSCORE".to_string(),
+            "$crate" => "DOLLAR_CRATE".to_string(),
             n => n.to_uppercase(),
         };
         s.push_str(&format!("#define SYM_{id} {i}u\n"));

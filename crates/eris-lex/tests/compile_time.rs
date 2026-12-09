@@ -28,5 +28,5 @@ fn token_defs_header_compiles_in_another_library() {
     b.set_buffer(0, &out);
     b.dispatch_threads(1, 1);
     b.commit_and_wait().unwrap();
-    assert_eq!(out.as_slice()[0], 20 + 8 + 13 + 52 + 60);
+    assert_eq!(out.as_slice()[0], 20 + 8 + 13 + 52 + eris_lex::sym::FIRST_DYNAMIC);
 }

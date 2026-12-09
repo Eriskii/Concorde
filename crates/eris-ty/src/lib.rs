@@ -26,7 +26,7 @@ pub use pipeline::{lower_headers, run as lower_once};
 pub use tables::{Limits, Lowered};
 
 /// Width of one list row in the lowering rounds (elements); mirrors `LK` in `shaders/common.metal`.
-pub const LK: usize = 16;
+pub const LK: usize = 32;
 /// A W node's row of list elements holds its kid count plus this many; mirrors `ROW_SLACK` in `shaders/lower.metal`.
 pub const ROW_SLACK: usize = 8;
 

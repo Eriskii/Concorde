@@ -44,6 +44,37 @@ pub struct ChunkStats {
 }
 
 impl LexOutput {
+    /// Wraps token and symbol columns made elsewhere (a host-side loader plus expander) so that tools written against
+    /// `LexOutput` read them. `status` is `[0, n_dynamic_symbols, 0, 0]`; `chunk_stats` is not available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_columns(
+        kind: GpuBuffer<u8>,
+        flags: GpuBuffer<u8>,
+        lo: GpuBuffer<u32>,
+        hi: GpuBuffer<u32>,
+        aux: GpuBuffer<u32>,
+        n_tokens: GpuBuffer<u32>,
+        sym_lo: GpuBuffer<u32>,
+        sym_hi: GpuBuffer<u32>,
+        status: GpuBuffer<u32>,
+    ) -> LexOutput {
+        let cap = kind.len();
+        LexOutput {
+            kind,
+            flags,
+            lo,
+            hi,
+            aux,
+            n_tokens,
+            sym_lo,
+            sym_hi,
+            status,
+            token_capacity: cap,
+            symbol_table_capacity: 0,
+            keep: Vec::new(),
+        }
+    }
+
     /// Chunk statistics. Valid after the batch completed.
     pub fn chunk_stats(&self) -> ChunkStats {
         let (slot_lo, starts, ends, entry) =

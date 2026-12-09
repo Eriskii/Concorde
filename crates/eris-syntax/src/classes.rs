@@ -114,8 +114,8 @@ pub fn msl_defs() -> String {
     for (name, v) in NAMED {
         s.push_str(&format!("#define C_{name} {v}u\n"));
     }
-    s.push_str("#define C_FIRST_DYNAMIC_SYM 60u\n");
-    for (i, name) in sym::PRESEEDED.iter().enumerate() {
+    s.push_str(&format!("#define C_FIRST_DYNAMIC_SYM {}u\n", sym::N_KEYWORD_SYMS));
+    for (i, name) in sym::PRESEEDED.iter().enumerate().take(sym::N_KEYWORD_SYMS as usize) {
         if name.chars().all(|ch| ch.is_ascii_alphabetic()) && *name != "self" && *name != "Self" {
             s.push_str(&format!("#define C_KW_{} {i}u\n", name.to_uppercase()));
         }
@@ -127,7 +127,7 @@ pub fn msl_defs() -> String {
 
 /// Human-readable name of a class, for diagnostics.
 pub fn class_name(c: u8) -> String {
-    if (c as usize) < sym::PRESEEDED.len() {
+    if (c as u32) < sym::N_KEYWORD_SYMS {
         return format!("`{}`", sym::PRESEEDED[c as usize]);
     }
     if let Some((n, _)) = NAMED.iter().find(|(_, v)| *v == c) {

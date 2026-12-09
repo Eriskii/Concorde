@@ -65,6 +65,8 @@ pub struct Known {
 pub fn reserved_names() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = NAMES.to_vec();
     v.extend(INERT.iter().filter(|n| !NAMES.contains(n)));
+    // Names the lexer pre-seeds have global ids already.
+    v.retain(|n| !eris_lex::sym::PRESEEDED.contains(n));
     v
 }
 
@@ -81,9 +83,15 @@ impl Known {
         let tagged = |i: usize| (FIRST_DYNAMIC + i as u32) | LOCAL_TAG;
         let mut ids = [NONE; NAMES.len()];
         for (k, id) in ids.iter_mut().enumerate() {
-            *id = tagged(k);
+            *id = match eris_lex::sym::PRESEEDED.iter().position(|p| *p == NAMES[k]) {
+                Some(p) => p as u32,
+                None => tagged(names.iter().position(|n| *n == NAMES[k]).expect("reserved")),
+            };
         }
         let mut inert = vec![0u8; FIRST_DYNAMIC as usize + names.len()];
+        for (i, p) in eris_lex::sym::PRESEEDED.iter().enumerate() {
+            inert[i] = INERT.contains(p) as u8;
+        }
         for (i, name) in names.iter().enumerate() {
             inert[FIRST_DYNAMIC as usize + i] = INERT.contains(name) as u8;
         }
@@ -117,6 +125,8 @@ impl Known {
     /// Whether local symbol `s` names an inert attribute.
     #[inline]
     pub fn is_inert(&self, s: u32) -> bool {
-        self.inert.get(s.wrapping_sub(self.tag) as usize).is_some_and(|&b| b != 0)
+        // Pre-seeded ids are global and untagged.
+        let i = if s < eris_lex::sym::FIRST_DYNAMIC { s } else { s.wrapping_sub(self.tag) };
+        self.inert.get(i as usize).is_some_and(|&b| b != 0)
     }
 }

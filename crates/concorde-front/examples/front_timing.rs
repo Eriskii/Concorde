@@ -1,6 +1,6 @@
 //! Runs the whole front half on the std graph in a fresh process and prints the per-stage wall time since process
 //! start, ending with the CPU solver's world. `cargo run --release -p concorde-front --example front_timing --
-//! [--eager] [--library DIR]`. The Metal device is created by the boot constructor while the loader runs.
+//! [--lazy] [--library DIR]` (`--lazy` leaves `core_arch` and `core_simd` out, for comparisons only). The Metal device is created by the boot constructor while the loader runs.
 
 use concorde_front::{Options, run};
 use concorde_resolve::consts::{slot, st};
@@ -21,7 +21,7 @@ fn main() {
     // The sysroot lookup above is not part of the measurement (a driver knows its library path).
     let t0 = Instant::now();
     let mut o = Options::new(lib);
-    o.lazy = !args.iter().any(|a| a == "--eager");
+    o.lazy = args.iter().any(|a| a == "--lazy");
     let f = run(&o, t0).unwrap_or_else(|e| panic!("front failed: {e}"));
     println!("{}", f.timings.report());
     let r = &f.resolved;

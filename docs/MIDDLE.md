@@ -38,8 +38,8 @@ Module discovery runs in levels. Each level:
 
 `include!`/`include_str!` targets are loaded the same way.
 
-Some modules are **lazy**: `core::arch`/stdarch and `core::simd`/portable-simd for now. They are recorded but not
-read until resolution asks for a name inside them.
+Every module is read, `core::arch`/stdarch and `core::simd`/portable-simd included (`LoadOptions::lazy`, which
+records those two without reading them, is off by default and only for tools and tests).
 
 Output:
 - One global token buffer and one arena, concatenated across all crates.

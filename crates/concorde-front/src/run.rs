@@ -19,7 +19,8 @@ pub struct Options {
     /// `<sysroot>/lib/rustlib/src/rust/library`.
     pub library: PathBuf,
     pub user: Option<UserCrate>,
-    /// Leave `core_arch` / `core_simd` unread (the default of the loader and the metric).
+    /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
+    /// tests only.
     pub lazy: bool,
     /// Worker threads of the loader and of the expansion parser (0: the loader's default).
     pub threads: usize,
@@ -28,7 +29,7 @@ pub struct Options {
 
 impl Options {
     pub fn new(library: impl Into<PathBuf>) -> Options {
-        Options { library: library.into(), user: None, lazy: true, threads: 0, max_rounds: 200 }
+        Options { library: library.into(), user: None, lazy: false, threads: 0, max_rounds: 200 }
     }
 }
 

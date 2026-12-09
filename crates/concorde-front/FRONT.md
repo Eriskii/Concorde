@@ -22,6 +22,7 @@ Not done: bodies (expression-position macros stay unexpanded, `FN_BODY` leaves a
 file is read again by the expander, a second `cfg_attr` attribute of one `#[cfg_attr(..)]` has no node (counted),
 macro 2.0 item hygiene.
 
-`cargo run --release -p concorde-front --example front_timing [-- --eager]` prints the per-stage breakdown. Tests (need
+`cargo run --release -p concorde-front --example front_timing [-- --lazy]` prints the per-stage breakdown (the whole
+std graph; `--lazy` leaves `core_arch` and `core_simd` out, for comparisons only). Tests (need
 `CONCORDE_ORACLE_DUMPS`, a directory with `{core,alloc,std}/{resolve,sigs,items}.txt` from `concorde-oracle`, and
 `target/oracle/{core,alloc,std,inst}`): `--test-threads=1`.

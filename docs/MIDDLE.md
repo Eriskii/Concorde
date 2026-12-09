@@ -119,10 +119,13 @@ Every fixpoint is an unrolled loop of K iterations encoded into one command buff
 are read through indirect dispatch, so an empty iteration costs about 5 µs. If the final iteration still has work,
 a flag is set and the driver encodes another K. There is no CPU round trip per iteration.
 
-## Single-source kernels (proposal, pending the user's OK)
+## CPU versions of stages
 
-Complex stages (expansion matcher, resolution, type checking) are the ones we would like to run on CPU cores in
-the boot window as well. The parser solved this with a bytecode interpreter that both sides execute. For C-like
-kernel code, a second option is to write it once in the C++14 subset that Metal Shading Language accepts, with
-address-space qualifiers as macros, and compile the same source with clang++ for the CPU (build time only). CPU and
-GPU would then agree by construction.
+All host and CPU code is Rust (the user rejected compiling MSL as C++ for the CPU). When a stage needs a CPU
+version, there are two options:
+
+- **Bytecode programs** (as the parser does): one program, executed by a Metal interpreter and by a Rust
+  interpreter. Opcodes are an exhaustive enum, so the two executors can't drift.
+- **A Rust twin**, kept byte-identical to the GPU kernel by exhaustive differential tests.
+
+Choose per stage, by which is faster on the critical path.

@@ -90,3 +90,20 @@ CONCORDE_CHECK_ORACLE=DIR_CORE cargo test --release -p concorde-check --test ora
 `ECHK_DEBUG=1` prints bodies and probes. Other env switches (reports on stderr): `ECHK_UNSUP` (every unsupported body),
 `ECHK_STUCK` (obligations / projections still pending after the rounds), `ECHK_CAP` (capture events), `ECHK_OBL`,
 `ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category).
+
+## Demand-driven API for lowering (`typed`, `session`, `prep::prepare_defs`)
+
+`concorde-lower` checks bodies as its mono worklist reaches them, instead of a pre-selected list:
+
+* `prep::prepare_world(world, dump, strips)` builds the tables once (facts, solver world, interner) and fills
+  `scope_traits` for every module with a fn. `prep::BodySrc` (built once) finds a fn's arena node by token.
+* `prep::prepare_defs(expander, refs, dump, src, facts, sworld, defs)` parses, expands, flattens and resolves the bodies of
+  any fn, assoc fn, `const`, assoc const or `static` by `DefId` (a const initializer is wrapped as `fn() -> T { init }`).
+  The oracle path `prep::prepare` is a wrapper over the same pieces.
+* `session::Session::ensure(tcx, provider, defs)` prepares what is missing and checks it as one wave over the caller's
+  interner (the lowerer's layout engine shares it). `Chk::typed()` returns `typed::TypedBody` per body: final node types as
+  interner ids (projections normalized, closure types completed with their kind and upvar tuple, so closure layouts work),
+  callees with arguments, adjustments plus the coercion target type (`coerce_to`), pattern peels and binding variables,
+  closures with captures (root local, projections, kind, types). `-> impl Trait` bodies report the hidden type as `ret`.
+* Flattening decodes literals (`Body::lits`, `litval`), drops `assert_unsafe_precondition!` (UB checks are off) and byte
+  strings are typed `&[u8; N]`. Array elements wait for an expected element type before unifying with the first element.

@@ -97,6 +97,7 @@ impl Chk<'_> {
             }
             return Fire::Wait;
         }
+        self.coerce_to.insert(p.node, p.b);
         let to = self.shallow(p.b);
         let (fk, tk_) = (self.kind(from), self.kind(to));
         if fk == tk::NEVER {
@@ -107,6 +108,9 @@ impl Chk<'_> {
             return Fire::Done;
         }
         if tk_ == tk::INFER {
+            if p.c == 1 && self.phase == 0 {
+                return Fire::Wait;
+            }
             self.unify(from, to);
             return Fire::Done;
         }

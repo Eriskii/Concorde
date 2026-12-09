@@ -141,8 +141,24 @@ pub fn facts(d: &Dump<'_>, w: &SWorld, _r: &Resolved, c: &Corpus) -> Facts {
 }
 
 /// Traits in scope for the modules of `bodies`: explicit entries, glob targets, the crate prelude.
+#[allow(dead_code)]
 pub fn scope_traits(f: &mut Facts, r: &Resolved, w: &SWorld, bodies: &[Body], d: &Dump<'_>) {
     let want: HashSet<u32> = bodies.iter().map(|b| d.defs[b.def as usize].module).collect();
+    scope_traits_of(f, r, w, want, d)
+}
+
+/// `scope_traits` for every module that holds a fn (the demand-driven path: any body may be asked for later).
+pub fn scope_traits_all(f: &mut Facts, r: &Resolved, w: &SWorld, d: &Dump<'_>) {
+    let want: HashSet<u32> = d
+        .defs
+        .iter()
+        .filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE)
+        .map(|x| x.module)
+        .collect();
+    scope_traits_of(f, r, w, want, d)
+}
+
+fn scope_traits_of(f: &mut Facts, r: &Resolved, w: &SWorld, want: HashSet<u32>, d: &Dump<'_>) {
     let mut explicit: HashMap<u32, Vec<u32>> = HashMap::new();
     for (c, ns, _name, rs, _vis) in r.entries() {
         if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {

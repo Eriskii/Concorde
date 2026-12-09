@@ -25,7 +25,15 @@ impl<'w> Chk<'w> {
             let env = s.env_of_def(def);
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
-            if sig == 0 || s.tcx.kind(sig) != tk::FN_PTR || s.tcx.flags(sig) & tf::HAS_UNSUPPORTED != 0 {
+            if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
+                ret = sig;
+                if s.tcx.flags(sig) & tf::HAS_PROJ != 0 {
+                    let sol = s.normalize(sig, env);
+                    if matches!(sol.ans.status, Status::Ok | Status::Rigid) && sol.ans.term != UNSET && sol.ans.term != 0 {
+                        ret = s.term(&sol);
+                    }
+                }
+            } else if sig == 0 || s.tcx.kind(sig) != tk::FN_PTR || s.tcx.flags(sig) & tf::HAS_UNSUPPORTED != 0 {
                 unsup = Some("signature not lowered".to_string());
             } else {
                 let l = s.tcx.list(s.tcx.ent(sig)[1]).to_vec();
@@ -121,6 +129,7 @@ impl<'w> Chk<'w> {
             cap_copy: FxMap::default(),
             cl_expected: FxMap::default(),
             never_to: FxMap::default(),
+            coerce_to: FxMap::default(),
         }
     }
 

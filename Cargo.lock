@@ -50,6 +50,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-driver"
+version = "0.1.0"
+dependencies = [
+ "concorde-check",
+ "concorde-codegen",
+ "concorde-cpu",
+ "concorde-expand",
+ "concorde-front",
+ "concorde-gpu",
+ "concorde-layout",
+ "concorde-load",
+ "concorde-lower",
+ "concorde-resolve",
+ "concorde-ty",
+]
+
+[[package]]
 name = "concorde-expand"
 version = "0.1.0"
 dependencies = [
@@ -122,6 +139,19 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-metal",
+]
+
+[[package]]
+name = "concorde-lower"
+version = "0.1.0"
+dependencies = [
+ "concorde-check",
+ "concorde-codegen",
+ "concorde-gpu",
+ "concorde-layout",
+ "concorde-resolve",
+ "concorde-syntax",
+ "concorde-ty",
 ]
 
 [[package]]

@@ -46,6 +46,9 @@ pub struct Body {
     /// For `E_FORMAT_ARGS`: nothing extra yet. Items found in the body and macros that stayed unexpanded.
     pub n_items: u32,
     pub n_unexpanded: u32,
+    /// Decoded bytes of string-like literals; `litval` of those nodes is `offset << 32 | len`. Floats: `litval` is the
+    /// `f64` bit pattern; chars and bytes: the value; negative integer literal patterns: the wrapped negation.
+    pub lits: Vec<u8>,
 }
 
 impl Body {

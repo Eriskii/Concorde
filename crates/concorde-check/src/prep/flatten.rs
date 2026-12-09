@@ -23,6 +23,31 @@ impl<'a> Flattener<'a> {
         }
     }
 
+    fn mentions(&self, node: usize, needle: &str) -> bool {
+        let a = &self.ex.arena;
+        let t = &self.ex.toks;
+        let (lo, hi) = (a.tok_lo[node] as usize, a.tok_hi[node] as usize);
+        (lo..hi.min(t.lo.len())).any(|i| String::from_utf8_lossy(self.ex.src.text(t.lo[i], t.hi[i])) == needle)
+    }
+
+    fn is_ub_check(&self, stmt: usize) -> bool {
+        let a = &self.ex.arena;
+        let Some(inner) = a.children(stmt).find(|&c| a.kind(c) != k::ATTR) else { return false };
+        if a.kind(inner) == xk::E_MACRO {
+            return self.mentions(inner, "assert_unsafe_precondition");
+        }
+        if a.kind(inner) != k::E_IF {
+            return false;
+        }
+        let Some(cond) = a.children(inner).next() else { return false };
+        let (lo, hi) = (a.tok_lo[cond] as usize, a.tok_hi[cond] as usize);
+        let t = &self.ex.toks;
+        (lo..hi.min(t.lo.len())).any(|i| {
+            let s = String::from_utf8_lossy(self.ex.src.text(t.lo[i], t.hi[i]));
+            s.contains("check_language_ub") || s.contains("check_library_ub")
+        })
+    }
+
     fn lit_class(&self, tok: u32) -> (u8, u32) {
         let t = &self.ex.toks;
         let (kd, aux) = (t.kind[tok as usize], t.aux[tok as usize]);
@@ -39,6 +64,65 @@ impl<'a> Flattener<'a> {
         };
         let suffix = if matches!(kd, 2 | 3 | 4 | 5 | 6 | 7) && aux != NONE { aux } else { NONE };
         (c, suffix)
+    }
+
+    /// The value of literal token `tok` of class `c` (see `Body::lits`).
+    fn lit_value(&mut self, tok: u32, c: u8) -> u64 {
+        let t = &self.ex.toks;
+        let text = self.ex.src.text(t.lo[tok as usize], t.hi[tok as usize]).to_vec();
+        match c {
+            lit::INT => self.int_value(tok),
+            lit::BOOL => (text == b"true") as u64,
+            lit::FLOAT => {
+                let s = String::from_utf8_lossy(&text).replace('_', "");
+                let end = s
+                    .char_indices()
+                    .find(|&(i, ch)| {
+                        ch.is_ascii_alphabetic() && !(matches!(ch, 'e' | 'E') && s[i + 1..].starts_with(|d: char| d.is_ascii_digit() || d == '-' || d == '+'))
+                    })
+                    .map_or(s.len(), |x| x.0);
+                s[..end].parse::<f64>().unwrap_or(f64::NAN).to_bits()
+            }
+            lit::CHAR | lit::BYTE => {
+                let inner = &text[if c == lit::BYTE { 2 } else { 1 }..];
+                let (v, _) = unescape_one(inner);
+                v as u64
+            }
+            lit::STR | lit::BYTESTR | lit::CSTR => {
+                let raw = text.first() == Some(&b'r') || text.starts_with(b"br") || text.starts_with(b"cr");
+                let q = text.iter().position(|&b| b == b'"').unwrap_or(0);
+                let hashes = if raw { q - text.iter().position(|&b| b == b'r').unwrap_or(0) - 1 } else { 0 };
+                let end = text.len().saturating_sub(1 + hashes).max(q + 1);
+                let inner = &text[q + 1..end];
+                let off = self.b.lits.len() as u64;
+                if raw {
+                    self.b.lits.extend_from_slice(inner);
+                } else {
+                    let mut i = 0;
+                    while i < inner.len() {
+                        if inner[i] == b'\\' && matches!(inner.get(i + 1), Some(b'\n' | b'\r')) {
+                            i += 1;
+                            while i < inner.len() && inner[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        let (v, n) = unescape_one(&inner[i..]);
+                        if inner[i] == b'\\' && inner.get(i + 1) == Some(&b'x') && c != lit::STR {
+                            self.b.lits.push(v as u8);
+                        } else {
+                            let ch = char::from_u32(v).unwrap_or('?');
+                            let mut buf = [0u8; 4];
+                            self.b.lits.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        i += n;
+                    }
+                }
+                let len = self.b.lits.len() as u64 - off;
+                off << 32 | len
+            }
+            _ => 0,
+        }
     }
 
     fn int_value(&self, tok: u32) -> u64 {
@@ -76,6 +160,9 @@ impl<'a> Flattener<'a> {
         let ex = self.ex;
         let a = &ex.arena;
         let kd = a.kind(i);
+        if kd == xk::STMT_MACRO && self.mentions(i, "assert_unsafe_precondition") {
+            return;
+        }
         if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
             match self.exp_roots(i) {
                 Some(roots) => {
@@ -93,6 +180,11 @@ impl<'a> Flattener<'a> {
         }
         if (k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE {
             self.b.n_items += 1;
+            return;
+        }
+        // `assert_unsafe_precondition!` expands to `if ub_checks::check_language_ub() { precondition_check(..) }` with a
+        // nested fn item. Undefined-behavior checks are off in our builds (as with `-C debug-assertions=off` of std).
+        if matches!(kd, k::STMT_SEMI | k::STMT_EXPR) && self.is_ub_check(i) {
             return;
         }
         // `m!(..);` as a statement: the expansion is a list of statements that replaces this statement.
@@ -150,20 +242,22 @@ impl<'a> Flattener<'a> {
         }
         if kd == k::PAT_LIT {
             let mut t = a.tok_lo[i];
+            let mut neg = false;
             if ex.toks.kind[t as usize] == 12 {
                 t += 1;
+                neg = true;
             }
             let (c, s) = self.lit_class(t);
             self.b.lit[me as usize] = c;
             self.b.suffix[me as usize] = s;
+            let v = self.lit_value(t, c);
+            self.b.litval[me as usize] = if neg { v.wrapping_neg() } else { v };
         }
         if kd == k::E_LIT {
             let (c, s) = self.lit_class(a.payload[i]);
             self.b.lit[me as usize] = c;
             self.b.suffix[me as usize] = s;
-            if c == lit::INT {
-                self.b.litval[me as usize] = self.int_value(a.payload[i]);
-            }
+            self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
         }
         let kids: Vec<usize> = a.children(i).collect();
         for c in kids {
@@ -200,6 +294,52 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
         f.b.size[pn as usize] = f.b.len() as u32 - pn;
     }
     f.emit(root as usize, 0);
+    f.b.size[0] = f.b.len() as u32;
+    Some(f.b)
+}
+
+/// One (possibly escaped) character at the start of `b`: its code point (or byte for `\x` escapes) and bytes consumed.
+fn unescape_one(b: &[u8]) -> (u32, usize) {
+    if b.first() != Some(&b'\\') {
+        let s = String::from_utf8_lossy(&b[..b.len().min(4)]);
+        let ch = s.chars().next().unwrap_or('\0');
+        let n = if b.is_empty() { 0 } else { ch.len_utf8().min(b.len()) };
+        return (ch as u32, n.max(1));
+    }
+    match b.get(1) {
+        Some(b'n') => (10, 2),
+        Some(b'r') => (13, 2),
+        Some(b't') => (9, 2),
+        Some(b'0') => (0, 2),
+        Some(b'x') => {
+            let h = std::str::from_utf8(&b[2..4]).unwrap_or("0");
+            (u32::from_str_radix(h, 16).unwrap_or(0), 4)
+        }
+        Some(b'u') => {
+            let close = b.iter().position(|&x| x == b'}').unwrap_or(b.len() - 1);
+            let h: String = String::from_utf8_lossy(&b[3..close]).replace('_', "");
+            (u32::from_str_radix(&h, 16).unwrap_or(0), close + 1)
+        }
+        Some(&c) => (c as u32, 2),
+        None => (92, 1),
+    }
+}
+
+/// A const or static initializer as a body: a synthetic `FN` root with an empty parameter list and a block whose tail
+/// is the initializer expression, so it is checked like `fn() -> T { init }`.
+pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
+    let root = *ex.body_root.get(&leaf)?;
+    let mut f = Flattener { ex, b: Body { def, ..Default::default() } };
+    let a = &ex.arena;
+    let sp = f.span(item as usize);
+    f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);
+    let pn = f.b.push(k::PARAMS, 0, NONE, 0, sp);
+    f.b.size[pn as usize] = 1;
+    let blk = f.b.push(k::E_BLOCK, 0, NONE, 0, sp);
+    let st = f.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
+    f.emit(root as usize, st);
+    f.b.size[st as usize] = f.b.len() as u32 - st;
+    f.b.size[blk as usize] = f.b.len() as u32 - blk;
     f.b.size[0] = f.b.len() as u32;
     Some(f.b)
 }

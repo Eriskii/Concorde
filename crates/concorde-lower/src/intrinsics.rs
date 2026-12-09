@@ -1,0 +1,283 @@
+//! `core::intrinsics` lowered inline.
+
+use crate::R;
+use crate::expr::V;
+use crate::fx::{Base, Fx, Pl};
+use concorde_codegen::opcodes::*;
+use concorde_ty::consts::tk;
+
+impl Fx<'_, '_, '_> {
+    pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
+        if let Some(v) = self.intrinsic_bits(name, &vals, ret)? {
+            return Ok(v);
+        }
+        let rtl = self.tl(ret)?;
+        let sc = |s: &mut Self, i: usize| -> R<concorde_codegen::ir::Slot> {
+            let (v, t) = vals[i];
+            let ty = s.tl(t)?.sc.ok_or("scalar intrinsic argument")?;
+            s.sc(v, ty)
+        };
+        match name {
+            "size_of" | "align_of" | "min_align_of" | "pref_align_of" => {
+                let tl = self.tl(targs[0])?;
+                let v = if name == "size_of" { tl.size } else { tl.align };
+                Ok(V::Sc(self.konst(TY_I64, v as u64), TY_I64))
+            }
+            "needs_drop" => {
+                let nd = self.cx.needs_drop(targs[0]);
+                Ok(V::Sc(self.konst(TY_I8, nd as u64), TY_I8))
+            }
+            "abort" | "unreachable" => {
+                self.b.trap();
+                self.b.block();
+                Ok(V::Zst)
+            }
+            "assume" | "cold_path" => Ok(V::Zst),
+            "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, 1), TY_I8)),
+            "black_box" | "likely" | "unlikely" | "forget" | "ub_checks" => {
+                if name == "ub_checks" {
+                    return Ok(V::Sc(self.konst(TY_I8, 0), TY_I8));
+                }
+                Ok(vals.first().map(|x| x.0).unwrap_or(V::Zst))
+            }
+            "transmute" | "transmute_unchecked" => {
+                let (v, t) = vals[0];
+                let stl = self.tl(t)?;
+                let p = self.v_place(v, &stl);
+                Ok(self.load_v(p, &rtl))
+            }
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let ty = self.tl(vals[0].1)?.sc.ok_or("int")?;
+                let code = if name.ends_with("add") {
+                    OP_ADD
+                } else if name.ends_with("sub") {
+                    OP_SUB
+                } else {
+                    OP_MUL
+                };
+                Ok(V::Sc(self.b.bin_new(code, ty, a, b), ty))
+            }
+            "unchecked_div" | "unchecked_rem" | "exact_div" => {
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let t = vals[0].1;
+                let (ty, signed) = self.tint(t).ok_or("int")?;
+                let code = match (name == "unchecked_rem", signed) {
+                    (false, false) => OP_UDIV,
+                    (false, true) => OP_SDIV,
+                    (true, false) => OP_UREM,
+                    (true, true) => OP_SREM,
+                };
+                Ok(V::Sc(self.b.bin_new(code, ty, a, b), ty))
+            }
+            "unchecked_shl" | "unchecked_shr" => {
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let (ty, signed) = self.tint(vals[0].1).ok_or("int")?;
+                let (rty, _) = self.tint(vals[1].1).ok_or("int")?;
+                let b2 = self.int_conv(b, rty, ty, false);
+                let code = if name == "unchecked_shl" {
+                    OP_SHL
+                } else if signed {
+                    OP_ASHR
+                } else {
+                    OP_LSHR
+                };
+                Ok(V::Sc(self.b.bin_new(code, ty, a, b2), ty))
+            }
+            "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let (ty, signed) = self.tint(vals[0].1).ok_or("int")?;
+                let code = match (name.as_bytes()[0], signed) {
+                    (b'a', false) => OP_ADDOVF_U,
+                    (b'a', true) => OP_ADDOVF_S,
+                    (b's', false) => OP_SUBOVF_U,
+                    (b's', true) => OP_SUBOVF_S,
+                    (_, false) => OP_MULOVF_U,
+                    (_, true) => OP_MULOVF_S,
+                };
+                let p = self.b.pair_slot(ty);
+                self.b.bin(code, ty, p, a, b);
+                let out = self.obj(rtl.size, rtl.align);
+                let v = self.ld(Pl { b: Base::Fr(p), off: 0, meta: None }, ty);
+                let f = self.ld(Pl { b: Base::Fr(p), off: crate::place::tsize(ty), meta: None }, TY_I8);
+                let off1 = self.field_off(&rtl, 0, 1)?;
+                let off0 = self.field_off(&rtl, 0, 0)?;
+                self.st(out.at(off0), ty, v);
+                self.st(out.at(off1), TY_I8, f);
+                Ok(V::Mem(out))
+            }
+            "copy_nonoverlapping" | "copy" | "volatile_copy_memory" => {
+                let tl = self.tl(targs[0])?;
+                let (s, d, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let sz = self.konst(TY_I64, tl.size as u64);
+                let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);
+                let imp = self.b.m.import(if name == "copy" { "_memmove" } else { "_memcpy" });
+                self.b.op(OP_ARG, TY_PTR, 0, 0, d, 0);
+                self.b.op(OP_ARG, TY_PTR, 1, 0, s, 0);
+                self.b.op(OP_ARG, TY_I64, 2, 0, bytes, 0);
+                self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                Ok(V::Zst)
+            }
+            "write_bytes" => {
+                let tl = self.tl(targs[0])?;
+                let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let sz = self.konst(TY_I64, tl.size as u64);
+                let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);
+                let imp = self.b.m.import("_memset");
+                self.b.op(OP_ARG, TY_PTR, 0, 0, d, 0);
+                self.b.op(OP_ARG, TY_I8, 1, 0, v, 0);
+                self.b.op(OP_ARG, TY_I64, 2, 0, bytes, 0);
+                self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                Ok(V::Zst)
+            }
+            "offset" | "arith_offset" => {
+                let pt = self.cx.pointee(vals[0].1).ok_or("offset of a non-pointer")?;
+                let tl = self.tl(pt)?;
+                let (p, n) = (sc(self, 0)?, sc(self, 1)?);
+                let n64 = {
+                    let (ty, signed) = self.tint(vals[1].1).ok_or("offset count")?;
+                    self.int_conv(n, ty, TY_I64, signed)
+                };
+                Ok(V::Sc(self.scaled_ptr(p, n64, tl.size), TY_PTR))
+            }
+            "drop_in_place" => {
+                let pt = self.cx.pointee(vals[0].1).ok_or("drop_in_place")?;
+                let (d, m) = self.ptr_parts(vals[0].0, vals[0].1)?;
+                self.drop_value(Pl { b: Base::Ptr(d), off: 0, meta: m }, pt)?;
+                Ok(V::Zst)
+            }
+            "discriminant_value" => {
+                let pt = self.cx.pointee(vals[0].1).ok_or("discriminant_value")?;
+                let d = sc(self, 0)?;
+                let s = self.discr_value(Pl { b: Base::Ptr(d), off: 0, meta: None }, pt)?;
+                let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
+                Ok(V::Sc(self.int_conv(s, TY_I64, ty, false), ty))
+            }
+            "ptr_metadata" => {
+                if rtl.size == 0 {
+                    return Ok(V::Zst);
+                }
+                let (_, m) = self.ptr_parts(vals[0].0, vals[0].1)?;
+                let m = m.ok_or("metadata of a thin pointer")?;
+                Ok(V::Sc(m, TY_I64))
+            }
+            "aggregate_raw_ptr" => {
+                let d = sc(self, 0)?;
+                match vals[1].0 {
+                    V::Zst => Ok(V::Sc(d, TY_PTR)),
+                    mv => {
+                        let m = self.sc(mv, TY_I64)?;
+                        Ok(self.fat_v(d, m))
+                    }
+                }
+            }
+            "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
+                let p = sc(self, 0)?;
+                let tl = self.tl(ret)?;
+                let src = Pl { b: Base::Ptr(p), off: 0, meta: None };
+                let dst = self.obj(tl.size, tl.align);
+                self.copy(dst, src, tl.size);
+                Ok(self.load_v(dst, &tl))
+            }
+            "write_via_move" | "volatile_store" | "unaligned_volatile_store" => {
+                let p = sc(self, 0)?;
+                let (v, t) = vals[1];
+                let tl = self.tl(t)?;
+                self.store_v(Pl { b: Base::Ptr(p), off: 0, meta: None }, v, &tl);
+                Ok(V::Zst)
+            }
+            "size_of_val" | "min_align_of_val" => {
+                let t = targs[0];
+                if !self.cx.is_unsized(t) {
+                    let tl = self.tl(t)?;
+                    let v = if name == "size_of_val" { tl.size } else { tl.align };
+                    return Ok(V::Sc(self.konst(TY_I64, v as u64), TY_I64));
+                }
+                let (_, m) = self.ptr_parts(vals[0].0, vals[0].1)?;
+                let m = m.unwrap();
+                match self.cx.kind_of(t) {
+                    concorde_layout::tycx::Kind::Slice(e) => {
+                        let etl = self.tl(e)?;
+                        if name == "size_of_val" {
+                            let sz = self.konst(TY_I64, etl.size as u64);
+                            Ok(V::Sc(self.b.bin_new(OP_MUL, TY_I64, m, sz), TY_I64))
+                        } else {
+                            Ok(V::Sc(self.konst(TY_I64, etl.align as u64), TY_I64))
+                        }
+                    }
+                    concorde_layout::tycx::Kind::Str => {
+                        Ok(V::Sc(if name == "size_of_val" { m } else { self.konst(TY_I64, 1) }, TY_I64))
+                    }
+                    _ => {
+                        let slot = if name == "size_of_val" { 1 } else { 2 };
+                        let d = self.tmp(TY_I64);
+                        self.b.load(TY_I64, d, m, slot * 8);
+                        Ok(V::Sc(d, TY_I64))
+                    }
+                }
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+                let pt = self.cx.pointee(vals[0].1).ok_or("ptr_offset_from")?;
+                let tl = self.tl(pt)?;
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let diff = self.b.bin_new(OP_SUB, TY_I64, a, b);
+                if tl.size <= 1 {
+                    return Ok(V::Sc(diff, TY_I64));
+                }
+                let sz = self.konst(TY_I64, tl.size as u64);
+                let op = if name == "ptr_offset_from" { OP_SDIV } else { OP_UDIV };
+                Ok(V::Sc(self.b.bin_new(op, TY_I64, diff, sz), TY_I64))
+            }
+            "typed_swap_nonoverlapping" => {
+                let pt = self.cx.pointee(vals[0].1).ok_or("swap pointer")?;
+                let tl = self.tl(pt)?;
+                let (x, y) = (sc(self, 0)?, sc(self, 1)?);
+                let (xp, yp) = (Pl { b: Base::Ptr(x), off: 0, meta: None }, Pl { b: Base::Ptr(y), off: 0, meta: None });
+                let tmp = self.obj(tl.size, tl.align);
+                self.copy(tmp, xp, tl.size);
+                self.copy(xp, yp, tl.size);
+                self.copy(yp, tmp, tl.size);
+                Ok(V::Zst)
+            }
+            "is_val_statically_known" => Ok(V::Sc(self.konst(TY_I8, 0), TY_I8)),
+            "const_eval_select" => {
+                // The runtime arm: call the third argument (a fn item) with the elements of the argument tuple.
+                let (tv, tt) = vals[0];
+                let fnt = vals[2].1;
+                if self.cx.tkind(fnt) != tk::FN_DEF {
+                    return Err("const_eval_select with a non-fn-item arm".into());
+                }
+                let e = self.cx.ent(fnt);
+                let fargs = self.cx.list(e[2]);
+                let tys = self.field_tys(tt, 0).unwrap_or_default();
+                let tl = self.tl(tt)?;
+                let tp = self.v_place(tv, &tl);
+                let mut cv = vec![];
+                for (i, &ft) in tys.iter().enumerate() {
+                    let fp = self.field_pl(tp, tt, 0, i)?;
+                    let ftl = self.tl(ft)?;
+                    cv.push((self.load_v(fp, &ftl), ft));
+                }
+                self.call_def(e[1], fargs, cv, ret)
+            }
+            "select_unpredictable" => {
+                let c = sc(self, 0)?;
+                let res = self.obj(rtl.size.max(1), rtl.align);
+                let (a, b, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
+                self.b.jmp_nz(c, a);
+                self.goto(b);
+                self.b.place(b);
+                self.store_v(res, vals[2].0, &rtl);
+                self.goto(done);
+                self.b.place(a);
+                self.store_v(res, vals[1].0, &rtl);
+                self.enter(done);
+                Ok(self.load_v(res, &rtl))
+            }
+            _ => {
+                let _ = tk::BOOL;
+                Err(format!("intrinsic `{name}` is not supported yet"))
+            }
+        }
+    }
+}

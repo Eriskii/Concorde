@@ -1,0 +1,369 @@
+//! Expressions: values and states (place or value), adjustments, literals, paths, aggregates.
+
+use crate::R;
+use crate::fx::{Base, Fx, Pl};
+use crate::ty::TL;
+use concorde_check::ast::{NONE, k};
+use concorde_check::cx::Adj;
+use concorde_codegen::ir::Slot;
+use concorde_codegen::opcodes::*;
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::{tk, ty};
+use std::rc::Rc;
+
+/// The value of an expression.
+#[derive(Clone, Copy, Debug)]
+pub enum V {
+    Zst,
+    Sc(Slot, u8),
+    Mem(Pl),
+}
+
+/// An expression's result before it is consumed: a place (with its type) or a value.
+#[derive(Clone, Copy, Debug)]
+pub enum St {
+    P(Pl, u32),
+    Vl(V, u32),
+}
+
+impl Fx<'_, '_, '_> {
+    pub fn nk(&self, n: u32) -> u16 {
+        self.tb.body.kind[n as usize]
+    }
+    pub fn fl(&self, n: u32) -> u32 {
+        self.tb.body.flags[n as usize]
+    }
+    pub fn kids(&self, n: u32) -> Vec<u32> {
+        self.tb.body.kids(n)
+    }
+    pub fn mono(&mut self, t: u32) -> R<u32> {
+        if let Some(&r) = self.tmemo.get(&t) {
+            return Ok(r);
+        }
+        let r = self.cx.mono(t, &self.args)?;
+        self.tmemo.insert(t, r);
+        Ok(r)
+    }
+    /// The type of node `n` before adjustments.
+    pub fn nty(&mut self, n: u32) -> R<u32> {
+        let t = self.tb.ty[n as usize];
+        if t == 0 {
+            return Err(format!("node {n} ({}) has no type", concorde_check::ast::k::kind_name(self.nk(n))));
+        }
+        self.mono(t)
+    }
+    pub fn tl(&mut self, t: u32) -> R<Rc<TL>> {
+        self.cx.tl(t)
+    }
+
+    pub fn load_v(&mut self, p: Pl, tl: &TL) -> V {
+        if tl.size == 0 {
+            V::Zst
+        } else if let Some(ty) = tl.sc {
+            V::Sc(self.ld(p, ty), ty)
+        } else {
+            V::Mem(p)
+        }
+    }
+
+    pub fn store_v(&mut self, dst: Pl, v: V, tl: &TL) {
+        match v {
+            V::Zst => {}
+            V::Sc(s, ty) => self.st(dst, ty, s),
+            V::Mem(src) => {
+                let same = matches!((dst.b, src.b), (Base::Fr(a), Base::Fr(b)) if a + dst.off == b + src.off);
+                if !same {
+                    self.copy(dst, src, tl.size);
+                }
+            }
+        }
+    }
+
+    /// The scalar slot of a value (loads a place-held scalar).
+    pub fn sc(&mut self, v: V, ty: u8) -> R<Slot> {
+        match v {
+            V::Sc(s, _) => Ok(s),
+            V::Mem(p) => Ok(self.ld(p, ty)),
+            V::Zst => Err("scalar expected, got a zero-sized value".into()),
+        }
+    }
+
+    /// The value as a place: a temp object when it lives in a scalar slot.
+    pub fn v_place(&mut self, v: V, tl: &TL) -> Pl {
+        match v {
+            V::Mem(p) => p,
+            V::Sc(s, ty) => {
+                let p = self.obj(tl.size, tl.align);
+                self.st(p, ty, s);
+                p
+            }
+            V::Zst => self.obj(0, 1),
+        }
+    }
+
+    pub fn fat_v(&mut self, data: Slot, meta: Slot) -> V {
+        let p = self.obj(16, 8);
+        self.store_fat(p, data, meta);
+        V::Mem(p)
+    }
+
+    /// `(data, meta)` of a pointer value of type `t`.
+    pub fn ptr_parts(&mut self, v: V, t: u32) -> R<(Slot, Option<Slot>)> {
+        if self.cx.is_fat(t) {
+            let V::Mem(p) = v else { return Err(format!("fat pointer value of type {} is {v:?}", self.cx.show(t))) };
+            let (d, m) = self.load_fat(p);
+            Ok((d, Some(m)))
+        } else {
+            Ok((self.sc(v, TY_PTR)?, None))
+        }
+    }
+
+    pub fn undef(&mut self, t: u32) -> R<V> {
+        let tl = self.tl(t)?;
+        if tl.size == 0 {
+            return Ok(V::Zst);
+        }
+        let p = self.obj(tl.size, tl.align);
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn is_place(&self, n: u32) -> bool {
+        match self.nk(n) {
+            k::E_FIELD_INIT => self.kids(n).is_empty(),
+            k::E_PATH => {
+                let r = self.tb.body.res[n as usize];
+                match res::class(r) {
+                    res::LOCAL => true,
+                    res::DEF => self.cx.w.kind(res::payload(r)) == dk::STATIC,
+                    _ => false,
+                }
+            }
+            k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX => true,
+            k::E_UNARY => self.fl(n) & 3 == k::U_DEREF,
+            k::E_PAREN => self.is_place(self.kids(n)[0]),
+            _ => false,
+        }
+    }
+
+    pub fn raw_state(&mut self, n: u32) -> R<St> {
+        if self.is_place(n) {
+            let (p, t) = self.place_raw(n)?;
+            Ok(St::P(p, t))
+        } else {
+            let t = self.nty(n)?;
+            Ok(St::Vl(self.expr_raw(n)?, t))
+        }
+    }
+
+    pub fn adjusted(&mut self, n: u32) -> R<St> {
+        let adjs = self.tb.adj.get(&n).cloned().unwrap_or_default();
+        let mut st = self.raw_state(n)?;
+        for (i, a) in adjs.iter().enumerate() {
+            st = self.apply_adj(st, *a, n, &adjs[i + 1..])?;
+        }
+        Ok(st)
+    }
+
+    /// The place of a state (a temp for a value).
+    pub fn into_place(&mut self, st: St) -> R<(Pl, u32)> {
+        match st {
+            St::P(p, t) => Ok((p, t)),
+            St::Vl(v, t) => {
+                let tl = self.tl(t)?;
+                let p = self.v_place(v, &tl);
+                if self.cx.needs_drop(t) {
+                    self.reg_temp(p, t);
+                }
+                Ok((p, t))
+            }
+        }
+    }
+
+    pub fn state_value(&mut self, st: St, origin: Option<u32>) -> R<(V, u32)> {
+        match st {
+            St::Vl(v, t) => Ok((v, t)),
+            St::P(p, t) => {
+                let tl = self.tl(t)?;
+                if self.cx.needs_drop(t) {
+                    if let Some(n) = origin {
+                        self.note_move(n);
+                    }
+                }
+                Ok((self.load_v(p, &tl), t))
+            }
+        }
+    }
+
+    pub fn apply_adj(&mut self, st: St, a: Adj, n: u32, rest: &[Adj]) -> R<St> {
+        match a {
+            Adj::Deref { overloaded: false } => {
+                // The pseudo-step of an array receiver towards its slice (the `Unsize` that follows does the work).
+                if let St::P(_, t) | St::Vl(_, t) = st {
+                    if self.cx.tkind(t) == tk::ARRAY {
+                        return Ok(st);
+                    }
+                }
+                let (v, t) = self.state_value(st, None)?;
+                let Some(pt) = self.cx.pointee(t) else { return Err(format!("deref of {}", self.cx.show(t))) };
+                let (d, m) = self.ptr_parts(v, t)?;
+                let pl = Pl { b: Base::Ptr(d), off: 0, meta: m };
+                Ok(St::P(pl, pt))
+            }
+            Adj::Deref { overloaded: true } => {
+                let (pl, t) = self.into_place(st)?;
+                let want_mut = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: true }));
+                let (target, pl2) = self.overloaded_deref(pl, t, want_mut)?;
+                Ok(St::P(pl2, target))
+            }
+            Adj::Borrow { mutable } => {
+                let (pl, t) = self.into_place(st)?;
+                let rt = self.cx.tcx().mk(if mutable { tk::REF_MUT } else { tk::REF }, t, 0);
+                let a = self.addr(pl);
+                let v = match pl.meta {
+                    Some(m) => self.fat_v(a, m),
+                    None => V::Sc(a, TY_PTR),
+                };
+                Ok(St::Vl(v, rt))
+            }
+            Adj::Unsize => {
+                let target = self.tb.coerce_to.get(&n).copied();
+                match st {
+                    St::P(pl, t) if self.cx.tkind(t) == tk::ARRAY => {
+                        let (et, len) = self.array_parts(t)?;
+                        let m = self.konst(TY_I64, len);
+                        let s = self.cx.tcx().mk(tk::SLICE, et, 0);
+                        Ok(St::P(Pl { meta: Some(m), ..pl }, s))
+                    }
+                    other => {
+                        let Some(target) = target else { return Err("unsize without a target".into()) };
+                        let target = self.mono(target)?;
+                        let (v, t) = self.state_value(other, None)?;
+                        let (d, _) = self.ptr_parts(v, t)?;
+                        let (from_pt, to_pt) = (self.cx.pointee(t), self.cx.pointee(target));
+                        let (Some(fp), Some(tp)) = (from_pt, to_pt) else {
+                            return Err("unsize of a non-pointer".into());
+                        };
+                        let meta = self.unsize_meta(fp, tp)?;
+                        Ok(St::Vl(self.fat_v(d, meta), target))
+                    }
+                }
+            }
+            Adj::Reify => {
+                let (_, t) = self.state_value(st, None)?;
+                let tgt = self.tb.coerce_to.get(&n).copied();
+                let tgt = match tgt {
+                    Some(x) => self.mono(x)?,
+                    None => t,
+                };
+                let p = self.fn_item_ptr(t)?;
+                Ok(St::Vl(V::Sc(p, TY_PTR), tgt))
+            }
+            Adj::ClosureFnPtr => {
+                let (_, t) = self.state_value(st, None)?;
+                let tgt = self.tb.coerce_to.get(&n).copied().ok_or("closure to fn pointer without a target")?;
+                let tgt = self.mono(tgt)?;
+                let p = self.closure_fn_ptr(t)?;
+                Ok(St::Vl(V::Sc(p, TY_PTR), tgt))
+            }
+            Adj::MutToConst => {
+                let (v, t) = self.state_value(st, None)?;
+                let tgt = match self.tb.coerce_to.get(&n).copied() {
+                    Some(x) => self.mono(x)?,
+                    None => t,
+                };
+                Ok(St::Vl(v, tgt))
+            }
+            Adj::NeverToAny => {
+                let tgt = match self.tb.coerce_to.get(&n).copied() {
+                    Some(x) => self.mono(x)?,
+                    None => ty::UNIT,
+                };
+                let v = self.undef(tgt)?;
+                Ok(St::Vl(v, tgt))
+            }
+        }
+    }
+
+    pub fn array_parts(&mut self, t: u32) -> R<(u32, u64)> {
+        let e = self.cx.ent(t);
+        let c = self.cx.list(e[2]);
+        if c.len() >= 4 && c[0] == concorde_ty::consts::ck::VALUE {
+            Ok((e[1], c[2] as u64 | (c[3] as u64) << 32))
+        } else {
+            Err(format!("array length of {} is not a value", self.cx.show(t)))
+        }
+    }
+
+    /// A value expression with its adjustments applied (moving out of places).
+    pub fn expr(&mut self, n: u32) -> R<V> {
+        Ok(self.expr_t(n)?.0)
+    }
+
+    pub fn expr_t(&mut self, n: u32) -> R<(V, u32)> {
+        let r = self.adjusted(n).and_then(|st| self.state_value(st, Some(n)));
+        r.map_err(|e| {
+            if e.contains(" [in ") {
+                e
+            } else {
+                format!(
+                    "{e} [in {} at byte {:?}]",
+                    concorde_check::ast::k::kind_name(self.nk(n)),
+                    self.tb.body.span[n as usize]
+                )
+            }
+        })
+    }
+
+    /// Evaluates `n` into `dst`.
+    pub fn expr_to(&mut self, n: u32, dst: Pl) -> R<()> {
+        let (v, t) = self.expr_t(n)?;
+        let tl = self.tl(t)?;
+        self.store_v(dst, v, &tl);
+        Ok(())
+    }
+
+    /// The place of `n` with adjustments (a temp for rvalues).
+    pub fn place_adj(&mut self, n: u32) -> R<(Pl, u32)> {
+        let st = self.adjusted(n)?;
+        self.into_place(st)
+    }
+
+    pub fn expr_raw(&mut self, n: u32) -> R<V> {
+        match self.nk(n) {
+            k::E_LIT => self.lit(n),
+            k::E_PAREN | k::E_FIELD_INIT => self.expr(self.kids(n)[0]),
+            k::E_PATH => self.path_value(n),
+            k::E_UNARY => self.unary(n),
+            k::E_BINARY => self.binary(n),
+            k::E_ASSIGN => self.assign(n),
+            k::E_ASSIGN_OP => self.assign_op(n),
+            k::E_CALL | k::E_METHOD => self.call(n),
+            k::E_CAST => self.cast(n),
+            k::E_REF => self.ref_expr(n),
+            k::E_BLOCK => self.block_expr(n),
+            k::E_IF => self.if_expr(n),
+            k::E_MATCH => self.match_expr(n),
+            k::E_LOOP | k::E_WHILE | k::E_FOR => self.loop_expr(n),
+            k::E_RETURN => self.return_expr(n),
+            k::E_BREAK => self.break_expr(n),
+            k::E_CONTINUE => self.continue_expr(n),
+            k::E_TUPLE => self.tuple_expr(n),
+            k::E_ARRAY => self.array_expr(n),
+            k::E_REPEAT => self.repeat_expr(n),
+            k::E_STRUCT => self.struct_expr(n),
+            k::E_RANGE => self.range_expr(n),
+            k::E_CLOSURE => self.closure_expr(n),
+            k::E_TRY => self.try_expr(n),
+            k::E_LET => Err("`let` outside a condition".into()),
+            kd => Err(format!("unsupported expression {}", concorde_check::ast::k::kind_name(kd))),
+        }
+    }
+
+
+    pub fn unit_v(&self) -> V {
+        V::Zst
+    }
+}
+
+#[allow(dead_code)]
+const _N: u32 = NONE;

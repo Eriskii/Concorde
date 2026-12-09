@@ -1,0 +1,390 @@
+//! Calls: argument marshalling under the internal ABI, instance resolution, direct, indirect, virtual and C calls.
+
+use crate::R;
+use crate::abi::Abi;
+use crate::expr::V;
+use crate::fx::{Fx, Pl};
+use crate::inst::{Key, kind};
+use crate::place::tsize;
+use concorde_check::ast::k;
+use concorde_codegen::ir::{FuncId, Slot};
+use concorde_codegen::opcodes::*;
+use concorde_resolve::consts::dk;
+use concorde_ty::consts::tk;
+use concorde_ty::solve_cpu::Instance;
+
+pub enum Target {
+    Direct(FuncId),
+    Indirect(Slot),
+}
+
+impl Fx<'_, '_, '_> {
+    /// An 8-byte word holding the bytes of `v` (of `size` bytes), for the first argument register class.
+    fn word(&mut self, v: V, size: u32) -> R<Slot> {
+        match v {
+            V::Sc(s, ty) if size == 8 && ty != TY_I128 => Ok(s),
+            V::Sc(s, ty) => {
+                let w = self.b.slot(TY_I64);
+                let z = self.konst(TY_I64, 0);
+                self.b.copy(TY_I64, w, z);
+                self.b.copy(ty, w, s);
+                Ok(w)
+            }
+            V::Mem(p) => {
+                let w = self.b.slot(TY_I64);
+                let z = self.konst(TY_I64, 0);
+                self.b.copy(TY_I64, w, z);
+                self.copy(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, p, size);
+                Ok(w)
+            }
+            V::Zst => Err("word of a ZST".into()),
+        }
+    }
+
+    fn dword(&mut self, v: V, size: u32) -> R<Slot> {
+        match v {
+            V::Sc(s, TY_I128) => Ok(s),
+            _ => {
+                let w = self.b.slot(TY_I128);
+                let z = self.konst(TY_I64, 0);
+                self.b.copy(TY_I64, w, z);
+                self.b.copy(TY_I64, w + 8, z);
+                let dst = Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None };
+                match v {
+                    V::Sc(s, ty) => self.st(dst, ty, s),
+                    V::Mem(p) => self.copy(dst, p, size),
+                    V::Zst => return Err("dword of a ZST".into()),
+                }
+                Ok(w)
+            }
+        }
+    }
+
+    /// Marshals `vals` (value, type) and calls `target`; returns the result of type `ret`.
+    pub fn emit_call(&mut self, target: Target, vals: &[(V, u32)], ret: u32) -> R<V> {
+        let rtl = self.tl(ret)?;
+        let rabi = Abi::of(&rtl);
+        let mut args: Vec<(u8, Slot)> = vec![];
+        let rpl = if rabi == Abi::Ind {
+            let p = self.obj(rtl.size, rtl.align);
+            let a = self.addr(p);
+            args.push((TY_PTR, a));
+            Some(p)
+        } else {
+            None
+        };
+        for &(v, t) in vals {
+            let tl = self.tl(t)?;
+            match Abi::of(&tl) {
+                Abi::Zst => {}
+                Abi::W8 => args.push((TY_I64, self.word(v, tl.size)?)),
+                Abi::W16 => args.push((TY_I128, self.dword(v, tl.size)?)),
+                Abi::Ind => {
+                    let p = self.obj(tl.size, tl.align);
+                    self.store_v(p, v, &tl);
+                    let a = self.addr(p);
+                    args.push((TY_PTR, a));
+                }
+            }
+        }
+        for (i, a) in args.iter().enumerate() {
+            if a.0 != TY_I8 && a.1 % tsize(a.0).min(8) != 0 {
+                return Err(format!(
+                    "misaligned call argument {i} (slot {}, ir type {}) of value {:?} type {}",
+                    a.1,
+                    a.0,
+                    vals.get(i),
+                    vals.get(i).map(|v| self.cx.show(v.1)).unwrap_or_default()
+                ));
+            }
+        }
+        let rty = match rabi {
+            Abi::W8 => Some(TY_I64),
+            Abi::W16 => Some(TY_I128),
+            _ => None,
+        };
+        let r = match target {
+            Target::Direct(f) => self.b.call(f, &args, rty),
+            Target::Indirect(p) => self.b.call_ind(p, &args, rty),
+        };
+        if self.cx.tkind(ret) == tk::NEVER {
+            self.b.trap();
+            self.b.block();
+            return Ok(V::Zst);
+        }
+        Ok(match (rabi, r) {
+            (Abi::Zst, _) => V::Zst,
+            (Abi::Ind, _) => V::Mem(rpl.unwrap()),
+            (Abi::W8, Some(s)) | (Abi::W16, Some(s)) => match rtl.sc {
+                Some(ty) => V::Sc(s, ty),
+                None => V::Mem(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
+            },
+            _ => V::Zst,
+        })
+    }
+
+    pub fn call(&mut self, n: u32) -> R<V> {
+        let kids = self.kids(n);
+        let ret = self.nty(n)?;
+        if self.nk(n) == k::E_METHOD {
+            let (def, args) = self.tb.callee.get(&n).cloned().ok_or("method call without a callee")?;
+            let args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
+            let mut vals = vec![];
+            for &a in kids.iter().filter(|&&c| self.nk(c) != k::PATH_SEG).collect::<Vec<_>>() {
+                vals.push(self.expr_t(a)?);
+            }
+            return self.call_def(def, args, vals, ret);
+        }
+        let callee = kids[0];
+        let ct = self.nty(callee)?;
+        let argn = &kids[1..];
+        match self.cx.tkind(ct) {
+            tk::FN_DEF => {
+                let e = self.cx.ent(ct);
+                let args = self.cx.list(e[2]);
+                let mut vals = vec![];
+                for &a in argn {
+                    vals.push(self.expr_t(a)?);
+                }
+                self.call_def(e[1], args, vals, ret)
+            }
+            tk::FN_PTR => {
+                let (cv, _) = self.expr_t(callee)?;
+                let p = self.sc(cv, TY_PTR)?;
+                let mut vals = vec![];
+                for &a in argn {
+                    vals.push(self.expr_t(a)?);
+                }
+                self.emit_call(Target::Indirect(p), &vals, ret)
+            }
+            _ => self.call_callable(n, callee, argn, ret),
+        }
+    }
+
+    /// `f(args)` where `f` is a closure, a reference to one, or a `dyn Fn*` object.
+    fn call_callable(&mut self, n: u32, callee: u32, argn: &[u32], ret: u32) -> R<V> {
+        let st = self.adjusted(callee)?;
+        let (mut pl, mut t) = match st {
+            crate::expr::St::P(p, t) => (p, t),
+            other => self.into_place(other)?,
+        };
+        // Peel references (the checker autoderefs the callee).
+        while matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
+            let pt = self.cx.pointee(t).unwrap();
+            let tl = self.tl(t)?;
+            let v = self.load_v(pl, &tl);
+            let (d, m) = self.ptr_parts(v, t)?;
+            pl = Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m };
+            t = pt;
+        }
+        match self.cx.tkind(t) {
+            tk::CLOSURE => {
+                let e = self.cx.ent(t);
+                let cargs = self.cx.list(e[2]);
+                let key = Key { kind: kind::CLOSURE, def: e[1], args: cargs[..cargs.len() - 3].to_vec() };
+                let f = self.cx.func_id(self.b.m, key);
+                let env = self.addr(pl);
+                let mut vals = vec![(V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, t, 0))];
+                for &a in argn {
+                    vals.push(self.expr_t(a)?);
+                }
+                if cargs[cargs.len() - 3] == concorde_ty::consts::ty::INT0 + 2 {
+                    self.note_move(callee);
+                }
+                self.emit_call(Target::Direct(f), &vals, ret)
+            }
+            tk::FN_DEF => {
+                let e = self.cx.ent(t);
+                let args = self.cx.list(e[2]);
+                let mut vals = vec![];
+                for &a in argn {
+                    vals.push(self.expr_t(a)?);
+                }
+                self.call_def(e[1], args, vals, ret)
+            }
+            tk::FN_PTR => {
+                let p = self.ld(pl, TY_PTR);
+                let mut vals = vec![];
+                for &a in argn {
+                    vals.push(self.expr_t(a)?);
+                }
+                self.emit_call(Target::Indirect(p), &vals, ret)
+            }
+            tk::DYN => {
+                let (def, args) = self.tb.callee.get(&n).cloned().ok_or("dyn call without a callee")?;
+                let args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
+                let Instance::Virtual { slot, .. } = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) else {
+                    return Err("dyn call is not virtual".into());
+                };
+                let data = self.addr(pl);
+                let meta = pl.meta.ok_or("dyn place without a vtable")?;
+                let mut vals = vec![(V::Sc(data, TY_PTR), 0)];
+                vals[0].1 = self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0);
+                for &a in argn {
+                    vals.push(self.expr_t(a)?);
+                }
+                let fp = self.vtable_fn(meta, slot);
+                self.emit_call(Target::Indirect(fp), &vals, ret)
+            }
+            _ => Err(format!("call of a value of type {}", self.cx.show(t))),
+        }
+    }
+
+    /// The function pointer in slot `slot` of the vtable at `vt`.
+    pub fn vtable_fn(&mut self, vt: Slot, slot: u32) -> Slot {
+        let d = self.tmp(TY_PTR);
+        self.b.load(TY_PTR, d, vt, slot * 8);
+        d
+    }
+
+    /// Calls the fn `def` with the (monomorphic) full generic arguments `args`.
+    pub fn call_def(&mut self, def: u32, args: Vec<u32>, vals: Vec<(V, u32)>, ret: u32) -> R<V> {
+        let w = self.cx.w;
+        if matches!(w.kind(def), dk::STRUCT | dk::VARIANT) {
+            return self.build_ctor(def, ret, &vals);
+        }
+        if self.cx.is_foreign(def) {
+            return self.extern_call(def, &vals, ret);
+        }
+        let path = self.cx.path(def);
+        if path.starts_with("core::intrinsics::") {
+            return self.intrinsic(&path["core::intrinsics::".len()..], &args, vals, ret);
+        }
+        let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
+        match inst {
+            Instance::Item { def: d, args: a } => {
+                if self.cx.f.krate.get(d as usize) != Some(&self.cx.user_krate) && self.cx.tkind(ret) == tk::NEVER {
+                    self.emit_panic_call();
+                    self.b.trap();
+                    self.b.block();
+                    return Ok(V::Zst);
+                }
+                if let Some(v) = self.special_item(d, &a, &vals, ret)? {
+                    return Ok(v);
+                }
+                let f = self.cx.func_id(self.b.m, Key::item(d, a));
+                self.emit_call(Target::Direct(f), &vals, ret)
+            }
+            Instance::Virtual { slot, .. } => {
+                let (recv, rt) = *vals.first().ok_or("virtual call without a receiver")?;
+                let (d, m) = self.ptr_parts(recv, rt)?;
+                let vt = m.ok_or("virtual call on a thin pointer")?;
+                let fp = self.vtable_fn(vt, slot);
+                let mut v2 = vals.clone();
+                v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0));
+                self.emit_call(Target::Indirect(fp), &v2, ret)
+            }
+            Instance::Shim { args: a, builtin, method } => self.shim_call(method, &a, builtin, vals, ret),
+            Instance::Unresolved(st, why) => Err(format!("cannot resolve {} ({st:?}, {why:?})", self.cx.path(def))),
+        }
+    }
+
+    fn shim_call(&mut self, method: u32, args: &[u32], builtin: &str, vals: Vec<(V, u32)>, ret: u32) -> R<V> {
+        let name = self.cx.name_of(method);
+        match builtin {
+            // `Clone::clone` of a builtin Copy type (tuples, arrays, fn pointers, closures): a bitwise copy.
+            "clone" if name == "clone" => {
+                let (v, rt) = vals[0];
+                let (d, _) = self.ptr_parts(v, rt)?;
+                let tl = self.tl(ret)?;
+                let p = Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: None };
+                let dst = self.obj(tl.size, tl.align);
+                self.copy(dst, p, tl.size);
+                Ok(self.load_v(dst, &tl))
+            }
+            _ => Err(format!("shim {builtin} for {} ({} args)", self.cx.path(method), args.len())),
+        }
+    }
+
+    /// Builds a tuple struct / variant value from constructor arguments.
+    pub fn build_ctor(&mut self, def: u32, t: u32, vals: &[(V, u32)]) -> R<V> {
+        let vi = self.variant_of_def(def);
+        let tl = self.tl(t)?;
+        let p = self.obj(tl.size, tl.align);
+        self.set_variant(p, t, vi)?;
+        for (i, &(v, ft)) in vals.iter().enumerate() {
+            let fp = self.field_pl(p, t, vi, i)?;
+            let ftl = self.tl(ft)?;
+            self.store_v(fp, v, &ftl);
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
+    /// A C call through the GOT (AAPCS64 for scalars and pointers).
+    pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
+        let name = format!("_{}", self.cx.name_of(def));
+        let imp = self.b.m.import(&name);
+        let mut args: Vec<(u8, Slot)> = vec![];
+        let (mut ni, mut nf) = (0u16, 0u16);
+        for &(v, t) in vals {
+            let tl = self.tl(t)?;
+            let Some(ty) = tl.sc else {
+                if tl.size == 0 {
+                    continue;
+                }
+                return Err(format!("C call with an aggregate argument ({})", self.cx.show(t)));
+            };
+            let s = self.sc(v, ty)?;
+            match ty {
+                TY_F32 | TY_F64 => {
+                    self.b.op(OP_ARGF, ty, nf, 0, s, 0);
+                    nf += 1;
+                }
+                TY_I8 | TY_I16 | TY_I32 => {
+                    let signed = matches!(self.cx.tkind(t), tk::INT) && ty != TY_I32;
+                    self.b.op(if signed { OP_ARGS } else { OP_ARG }, ty, ni, 0, s, 0);
+                    ni += 1;
+                }
+                _ => {
+                    self.b.op(OP_ARG, ty, ni, 0, s, 0);
+                    ni += 1;
+                    if ty == TY_I128 {
+                        ni += 1;
+                    }
+                }
+            }
+            let _ = &mut args;
+        }
+        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        let rtl = self.tl(ret)?;
+        if self.cx.tkind(ret) == tk::NEVER {
+            self.b.trap();
+            self.b.block();
+            return Ok(V::Zst);
+        }
+        let Some(ty) = rtl.sc else { return Ok(V::Zst) };
+        let d = self.tmp(ty);
+        if ty == TY_F32 || ty == TY_F64 {
+            self.b.op(OP_RETVALF, ty, 0, d, 0, 0);
+        } else {
+            self.b.op(OP_RETVAL, ty, 0, d, 0, 0);
+        }
+        Ok(V::Sc(d, ty))
+    }
+
+    /// The address of the function a fn item type names (for reification and `as` casts).
+    pub fn fn_item_ptr(&mut self, t: u32) -> R<Slot> {
+        if self.cx.tkind(t) != tk::FN_DEF {
+            return Err("reify of a non-fn-item".into());
+        }
+        let e = self.cx.ent(t);
+        let args = self.cx.list(e[2]);
+        let def = e[1];
+        let key = if matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT) {
+            Key { kind: kind::CTOR, def, args }
+        } else {
+            match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+                Instance::Item { def, args } => Key::item(def, args),
+                other => return Err(format!("fn pointer to {other:?}")),
+            }
+        };
+        let f = self.cx.func_id(self.b.m, key);
+        let d = self.tmp(TY_PTR);
+        self.b.func_addr(d, f);
+        Ok(d)
+    }
+}
+
+fn ty_unit() -> u32 {
+    concorde_ty::consts::ty::UNIT
+}

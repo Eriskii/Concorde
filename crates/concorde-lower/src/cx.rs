@@ -1,0 +1,100 @@
+//! Global lowering state: layouts, the instance table and worklist, rodata, vtables, lang items.
+
+use crate::R;
+use crate::inst::Key;
+use crate::ty::TL;
+use concorde_check::facts::Facts;
+use concorde_check::session::{Provider, Session};
+use concorde_check::typed::TypedBody;
+use concorde_codegen::ir::{FuncId, ModuleBuf};
+use concorde_layout::{HeaderCx, LayoutCx};
+use concorde_resolve::consts::dk;
+use concorde_ty::solve_cpu::World;
+use concorde_ty::solve_cpu::tcx::FxMap;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub struct Cx<'a> {
+    pub f: &'a Facts,
+    pub w: &'a World,
+    pub sess: Session<'a>,
+    pub prov: Provider<'a>,
+    pub lc: LayoutCx<HeaderCx<'a>>,
+    pub tls: FxMap<u32, Rc<TL>>,
+    pub nd: FxMap<u32, bool>,
+    pub fids: FxMap<Key, FuncId>,
+    pub queue: Vec<Key>,
+    pub strs: HashMap<Vec<u8>, u32>,
+    pub vtables: FxMap<(u32, u32), u32>,
+    pub statics: FxMap<u32, u32>,
+    /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`.
+    pub static_list: Vec<(u32, u32, u32)>,
+    pub user_krate: u32,
+    pub panic_fn: Option<u32>,
+    pub panic_info: Option<u32>,
+    pub bodies: usize,
+    pub check_ms: f64,
+}
+
+impl<'a> Cx<'a> {
+    /// The function id of instance `key`, declaring it and queueing it for lowering the first time.
+    pub fn func_id(&mut self, m: &mut ModuleBuf, key: Key) -> FuncId {
+        if let Some(&f) = self.fids.get(&key) {
+            return f;
+        }
+        let id = m.declare_func();
+        self.fids.insert(key.clone(), id);
+        self.queue.push(key);
+        id
+    }
+
+    /// The checked body of fn `def` (checking it, and parsing it first, on demand).
+    pub fn body_of(&mut self, def: u32) -> R<Rc<TypedBody>> {
+        if !self.sess.typed.contains_key(&def) {
+            let t = std::time::Instant::now();
+            let tcx = &mut self.lc.tcx.solver.tcx;
+            self.sess.ensure(tcx, &mut self.prov, &[def])?;
+            self.check_ms += t.elapsed().as_secs_f64() * 1e3;
+            self.bodies += 1;
+        }
+        let tb = self.sess.typed.get(&def).cloned().ok_or_else(|| format!("no body for {}", self.path(def)))?;
+        if let Some(u) = &tb.unsupported {
+            return Err(format!("{}: checker: {u}", self.path(def)));
+        }
+        Ok(tb)
+    }
+
+    pub fn path(&self, def: u32) -> String {
+        self.f.paths.get(def as usize).cloned().unwrap_or_else(|| format!("def{def}"))
+    }
+
+    pub fn name_of(&self, def: u32) -> String {
+        let n = self.w.defs.get(def as usize).map_or(0, |d| d.name);
+        self.f.syms.get(n as usize).cloned().unwrap_or_default()
+    }
+
+    pub fn is_foreign(&self, def: u32) -> bool {
+        self.w.kind(self.w.parent(def)) == dk::FOREIGN_MOD
+    }
+
+    /// Does the fn `def` carry the attribute `name` (looked up in the expander's arena)?
+    pub fn has_attr(&self, def: u32, name: &str) -> bool {
+        let node = self.w.defs[def as usize].node;
+        let tl = self.prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+        let Some(&fnode) = self.prov.src.fn_by_tok.get(&tl) else { return false };
+        let a = &self.prov.ex.arena;
+        a.children(fnode as usize).any(|c| {
+            a.kind(c) == concorde_syntax::ast::ATTR && self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == name)
+        })
+    }
+
+    /// Interns a byte string in rodata (not NUL-terminated), returning its offset.
+    pub fn rodata(&mut self, m: &mut ModuleBuf, bytes: &[u8]) -> u32 {
+        if let Some(&o) = self.strs.get(bytes) {
+            return o;
+        }
+        let o = m.add_rodata(bytes, 1);
+        self.strs.insert(bytes.to_vec(), o);
+        o
+    }
+}

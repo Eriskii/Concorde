@@ -83,84 +83,117 @@ fn ms(t: std::time::Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// `items`: `(crate name, oracle items.txt text)` for the impl numbering; `strip`: the rust-src prefix to remove from
-/// file names; `want`: oracle def paths of the bodies to prepare (only plain fns and assoc fns with a body).
-pub fn prepare(
-    w: &mut World,
-    items: &[(&str, String, String)],
-    strips: &[String],
-    want: &[String],
-) -> Result<Prepared, String> {
-    let mut st = PrepStats { wanted: want.len(), ..Default::default() };
+/// Everything `prepare_defs` needs to find a fn's arena nodes again and parse more bodies (built once).
+pub struct BodySrc {
+    pub fn_by_tok: HashMap<u32, u32>,
+    pub syn: Syn,
+    pub n_file_toks: u32,
+    pub base_len: u32,
+}
+
+impl BodySrc {
+    pub fn new(w: &World) -> Result<BodySrc, String> {
+        let ex = &w.ex;
+        let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
+        for i in 0..ex.arena.len() {
+            if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC) {
+                fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
+            }
+        }
+        let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
+        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, n_file_toks, base_len: ex.src.base.len() as u32 })
+    }
+}
+
+/// The tables only (no bodies): facts, solver world, interner, with the traits in scope of every module.
+pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared {
+    let mut st = PrepStats::default();
     let t = std::time::Instant::now();
-    let dump = dump_with_items(&w.corpus, &w.resolved, &w.lowered, items);
-    let sworld = SWorld::build(&dump);
+    let sworld = SWorld::build(dump);
     let il = &w.lowered.interner;
     let mut tcx = Tcx::from_view(il.view(), il.pool_words());
     let mut sworld = sworld;
-    let mut facts = facts_build::facts(&dump, &sworld, &w.resolved, &w.corpus);
+    let mut facts = facts_build::facts(dump, &sworld, &w.resolved, &w.corpus);
     ctor_sigs(&facts, &mut sworld, &mut tcx);
-    synth::synth_params(&dump, &w.resolved, &mut facts, &mut sworld, &mut tcx);
+    synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx);
     st.ms.push(("tables", ms(t)));
-
-    // Find the wanted fns and their arena nodes in the expander's arena (tokens are the stable identity).
     let t = std::time::Instant::now();
-    let ex = &w.ex;
-    let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
-    for i in 0..ex.arena.len() {
-        if ex.arena.kind(i) == k::FN {
-            fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
-        }
+    facts_build::scope_traits_all(&mut facts, &w.resolved, &sworld, dump);
+    st.ms.push(("scopes", ms(t)));
+    let fm = file_map(w, strips);
+    Prepared { facts, sworld, tcx, bodies: vec![], body_paths: vec![], file_of: fm, stats: st }
+}
+
+fn file_map(w: &World, strips: &[String]) -> FileMap {
+    FileMap {
+        starts: w.corpus.parsed.file_start[..w.corpus.parsed.paths.len().saturating_sub(1)].to_vec(),
+        names: w.corpus.parsed.paths[..w.corpus.parsed.paths.len().saturating_sub(1)]
+            .iter()
+            .map(|p| {
+                let mut t = p.to_string_lossy().to_string();
+                for s in strips {
+                    t = t.replace(s.as_str(), "");
+                }
+                t.replace("library/core/src/../../", "library/")
+            })
+            .collect(),
+        base_len: w.ex.src.base.len() as u32,
     }
-    let ast = &w.corpus.parsed.ast;
-    let base_len = ex.src.base.len() as u32;
-    let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
-    let mut picked: Vec<(u32, u32, u32, String)> = vec![]; // (def, fn node, leaf, path)
-    for p in want {
-        let Some(defs) = facts.by_path.get(p) else { continue };
-        let Some(&d) = defs.iter().find(|&&d| matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN)) else {
-            st.not_fn += 1;
+}
+
+/// The parts of a `World` that body preparation reads (the expander is passed separately, mutably).
+pub struct WorldRefs<'a> {
+    pub corpus: &'a concorde_resolve::harness::Corpus,
+    pub resolved: &'a concorde_resolve::Resolved,
+    pub ctx: &'a concorde_gpu::MetalContext,
+}
+
+/// Parses, expands, flattens and name-resolves the bodies of the fn defs `defs` (those that have one, in order).
+pub fn prepare_defs(
+    ex: &mut concorde_expand::driver::Expander,
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    src: &mut BodySrc,
+    facts: &Facts,
+    sworld: &SWorld,
+    defs: &[u32],
+) -> Result<Vec<Body>, String> {
+    let mut picked: Vec<(u32, u32, u32)> = vec![];
+    for &d in defs {
+        if !matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
             continue;
-        };
+        }
         let node = sworld.defs[d as usize].node;
-        let tl = ast.tok_lo.as_slice()[node as usize];
-        let Some(&fnode) = fn_by_tok.get(&tl) else { continue };
-        if tl >= n_file_toks {
-            st.macro_made += 1;
-            continue;
-        }
+        let tl = w.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+        let Some(&fnode) = src.fn_by_tok.get(&tl) else { continue };
         let a = &ex.arena;
-        let Some(leaf) = a.children(fnode as usize).find(|&c| a.kind(c) == k::FN_BODY) else {
-            st.no_body += 1;
-            continue;
-        };
-        picked.push((d, fnode, leaf as u32, p.clone()));
+        let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+        let want_kind = if is_const { k::CONST_INIT } else { k::FN_BODY };
+        let Some(leaf) = a.children(fnode as usize).find(|&c| a.kind(c) == want_kind) else { continue };
+        picked.push((d, fnode, leaf as u32));
     }
-    st.found = picked.len();
-    st.ms.push(("select", ms(t)));
-
-    // Parse and expand the bodies (the expander keeps the results in its arena).
-    let t = std::time::Instant::now();
-    let mut syn = Syn::new(8)?;
     let leaves: Vec<u32> = picked.iter().map(|p| p.2).collect();
-    let bs = w.ex.expand_bodies(&mut syn, &leaves)?;
-    st.expand_invocations = bs.invocations;
-    st.ms.push(("expand_bodies", ms(t)));
-
-    let t = std::time::Instant::now();
-    let ex = &w.ex;
+    ex.expand_bodies(&mut src.syn, &leaves)?;
     let mut bodies = vec![];
-    let mut body_paths = vec![];
-    for (d, fnode, leaf, p) in &picked {
-        if let Some(b) = flatten::flatten_fn(ex, *fnode, *leaf, *d) {
+    for &(d, fnode, leaf) in &picked {
+        let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+        let b = if is_const { flatten::flatten_const(ex, fnode, leaf, d) } else { flatten::flatten_fn(ex, fnode, leaf, d) };
+        if let Some(b) = b {
             bodies.push(b);
-            body_paths.push(p.clone());
         }
     }
-    st.ms.push(("flatten", ms(t)));
+    resolve_bodies(w, dump, facts, sworld, &mut bodies)?;
+    Ok(bodies)
+}
 
-    // Query batch 1: identifier patterns (do they name a constant or unit item?).
-    let t = std::time::Instant::now();
+/// Query batches 1 and 2: identifier patterns that name items, then every other path of the bodies.
+fn resolve_bodies(
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    facts: &Facts,
+    sworld: &SWorld,
+    bodies: &mut [Body],
+) -> Result<(), String> {
     let arena = w.corpus.input().arena;
     let scope_of = |d: u32| dump.defs[d as usize].module;
     let mut q1: Vec<Query> = vec![];
@@ -174,7 +207,6 @@ pub fn prepare(
         }
     }
     let r1 = w.resolved.query(&w.ctx, &arena, &q1)?;
-    st.queries += q1.len();
     let mut is_path: Vec<HashMap<u32, (u32, u32)>> = vec![HashMap::new(); bodies.len()];
     for (i, &(bi, n)) in q1_at.iter().enumerate() {
         let r = r1[i];
@@ -188,7 +220,6 @@ pub fn prepare(
             }
         }
     }
-    // Local scopes, then query batch 2: every other path.
     let mut q2: Vec<Query> = vec![];
     let mut q2_at: Vec<(usize, u32)> = vec![];
     for (bi, b) in bodies.iter_mut().enumerate() {
@@ -206,7 +237,6 @@ pub fn prepare(
         }
     }
     let r2 = w.resolved.query(&w.ctx, &arena, &q2)?;
-    st.queries += q2.len();
     for (i, &(bi, n)) in q2_at.iter().enumerate() {
         let b = &mut bodies[bi];
         if b.res[n as usize] == 0 {
@@ -214,26 +244,58 @@ pub fn prepare(
             b.rest[n as usize] = r2[i].rest;
         }
     }
-    st.ms.push(("resolve", ms(t)));
+    Ok(())
+}
 
+/// `items`: `(crate name, oracle items.txt text)` for the impl numbering; `strip`: the rust-src prefix to remove from
+/// file names; `want`: oracle def paths of the bodies to prepare (only plain fns and assoc fns with a body).
+pub fn prepare(
+    w: &mut World,
+    items: &[(&str, String, String)],
+    strips: &[String],
+    want: &[String],
+) -> Result<Prepared, String> {
+    let dump = dump_with_items(&w.corpus, &w.resolved, &w.lowered, items);
+    let mut p = prepare_world(w, &dump, strips);
+    let mut st = PrepStats { wanted: want.len(), ..Default::default() };
+    let mut src = BodySrc::new(w)?;
+    let mut defs = vec![];
+    let mut paths = vec![];
+    for pth in want {
+        match p.facts.by_path.get(pth).and_then(|d| d.iter().find(|&&d| matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN))) {
+            Some(&d) => {
+                defs.push(d);
+                paths.push(pth.clone());
+            }
+            None => st.not_fn += 1,
+        }
+    }
     let t = std::time::Instant::now();
-    facts_build::scope_traits(&mut facts, &w.resolved, &sworld, &bodies, &dump);
-    st.ms.push(("scopes", ms(t)));
-    let fm = FileMap {
-        starts: w.corpus.parsed.file_start[..w.corpus.parsed.paths.len().saturating_sub(1)].to_vec(),
-        names: w.corpus.parsed.paths[..w.corpus.parsed.paths.len().saturating_sub(1)]
-            .iter()
-            .map(|p| {
-                let mut t = p.to_string_lossy().to_string();
-                for s in strips {
-                    t = t.replace(s.as_str(), "");
-                }
-                t.replace("library/core/src/../../", "library/")
-            })
-            .collect(),
-        base_len,
-    };
-    Ok(Prepared { facts, sworld, tcx, bodies, body_paths, file_of: fm, stats: st })
+    // The oracle comparison skips bodies defined inside macro output: rustc's spans for them point into the macro,
+    // so span-keyed comparison is unreliable. (`prepare_defs` itself prepares them; the driver needs them.)
+    let ast = &w.corpus.parsed.ast;
+    let mut bodies = vec![];
+    let mut body_paths = vec![];
+    for (d, pth) in defs.iter().zip(paths) {
+        let node = p.sworld.defs[*d as usize].node;
+        if ast.tok_lo.as_slice()[node as usize] >= src.n_file_toks {
+            st.macro_made += 1;
+            continue;
+        }
+        let refs = WorldRefs { corpus: &w.corpus, resolved: &w.resolved, ctx: &w.ctx };
+        let mut one = prepare_defs(&mut w.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &[*d])?;
+        if let Some(b) = one.pop() {
+            bodies.push(b);
+            body_paths.push(pth);
+        }
+    }
+    st.found = bodies.len();
+    st.ms.push(("bodies", ms(t)));
+    st.ms.extend(p.stats.ms.drain(..));
+    p.bodies = bodies;
+    p.body_paths = body_paths;
+    p.stats = st;
+    Ok(p)
 }
 
 /// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's

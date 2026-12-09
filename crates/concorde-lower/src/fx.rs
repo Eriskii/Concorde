@@ -1,0 +1,193 @@
+//! Per-function state: the frame, temporaries, scopes with drop flags, loops, and the function prologue and epilogue.
+
+use crate::R;
+use crate::cx::Cx;
+use crate::inst::{Key, kind};
+use concorde_check::typed::{ClosT, TypedBody};
+use concorde_codegen::builder::FuncBuilder;
+use concorde_codegen::ir::{Block, FuncId, ModuleBuf, Slot};
+use concorde_codegen::opcodes::*;
+use concorde_ty::solve_cpu::tcx::FxMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Base {
+    /// A frame object at this offset from `sp`.
+    Fr(u32),
+    /// A pointer held in this slot.
+    Ptr(Slot),
+}
+
+/// A place: a base plus a byte offset, with the metadata slot (length or vtable) of an unsized place.
+#[derive(Clone, Copy, Debug)]
+pub struct Pl {
+    pub b: Base,
+    pub off: u32,
+    pub meta: Option<Slot>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DropEnt {
+    pub pl: Pl,
+    pub ty: u32,
+    pub flag: Slot,
+}
+
+pub struct LoopCx {
+    pub label: u32,
+    pub brk: Block,
+    pub cont: Option<Block>,
+    pub res: Option<Pl>,
+    pub depth: usize,
+    pub node: u32,
+}
+
+/// The environment of a closure body being lowered.
+pub struct CloEnv {
+    pub info: ClosT,
+    pub env_ptr: Slot,
+    /// Field offsets of the captures in the closure object.
+    pub offs: Vec<u32>,
+}
+
+pub struct Fx<'c, 'a, 'm> {
+    pub cx: &'c mut Cx<'a>,
+    pub b: FuncBuilder<'m>,
+    pub tb: Rc<TypedBody>,
+    pub args: Vec<u32>,
+    pub locals: FxMap<u32, (Pl, u32)>,
+    /// Binding node -> its drop flag.
+    pub lflag: FxMap<u32, Slot>,
+    /// Temporaries of the current statement that need drops.
+    pub temps: Vec<DropEnt>,
+    /// Temporaries are extended to the enclosing scope (a `let` initializer's `&rvalue`).
+    pub extending: bool,
+    pub scopes: Vec<Vec<DropEnt>>,
+    pub loops: Vec<LoopCx>,
+    pub ret_ty: u32,
+    pub sret: Option<Slot>,
+    pub flags: Vec<Slot>,
+    pub init_blk: Block,
+    pub body_blk: Block,
+    pub panic_blk: Option<Block>,
+    pub tmemo: FxMap<u32, u32>,
+    pub clo: Option<CloEnv>,
+    pub fid: FuncId,
+}
+
+pub const OUT_ARGS: u32 = 192;
+
+impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
+    pub fn new(cx: &'c mut Cx<'a>, m: &'m mut ModuleBuf, fid: FuncId, tb: Rc<TypedBody>, args: Vec<u32>) -> Self {
+        let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
+        let init_blk = b.new_block();
+        let body_blk = b.new_block();
+        Fx {
+            cx,
+            b,
+            tb,
+            args,
+            locals: FxMap::default(),
+            lflag: FxMap::default(),
+            temps: vec![],
+            extending: false,
+            scopes: vec![vec![]],
+            loops: vec![],
+            ret_ty: 0,
+            sret: None,
+            flags: vec![],
+            init_blk,
+            body_blk,
+            panic_blk: None,
+            tmemo: FxMap::default(),
+            clo: None,
+            fid,
+        }
+    }
+
+    pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        match key.kind {
+            kind::ITEM => Fx::lower_item(cx, m, key, fid),
+            kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),
+            kind::DROP => Fx::lower_drop_glue(cx, m, key, fid),
+            kind::CTOR => Fx::lower_ctor(cx, m, key, fid),
+            kind::ONCE => Fx::lower_once_shim(cx, m, key, fid),
+            k => Err(format!("unknown instance kind {k}")),
+        }
+    }
+
+    /// Starts the real body: `Br body` ends the entry run (prologue and parameters), then the body block begins.
+    pub fn begin_body(&mut self) {
+        self.b.br(self.body_blk);
+        self.b.place(self.body_blk);
+    }
+
+    /// Ends the function: the zeroing of drop flags goes in the init block, which jumps back to the body.
+    pub fn finish(mut self) {
+        self.b.trap();
+        self.b.block();
+        if let Some(pb) = self.panic_blk {
+            self.b.place(pb);
+            self.emit_panic_call();
+            self.b.trap();
+            self.b.block();
+        }
+        self.b.place(self.init_blk);
+        for f in std::mem::take(&mut self.flags) {
+            let z = self.b.konst_new(TY_I8, 0);
+            self.b.copy(TY_I8, f, z);
+        }
+        self.b.br(self.body_blk);
+        self.b.block();
+        self.b.finish();
+    }
+
+    /// Branches to `blk` and continues in a fresh (so far unreachable) block.
+    pub fn goto(&mut self, blk: Block) {
+        self.b.br(blk);
+        self.b.block();
+    }
+
+    /// Falls through into `blk` (ends the current block with a jump) and makes it current.
+    pub fn enter(&mut self, blk: Block) {
+        self.b.br(blk);
+        self.b.place(blk);
+    }
+
+    /// `if c goto t else goto f`; the current block ends and a fresh one starts.
+    pub fn branch(&mut self, c: Slot, t: Block, f: Block) {
+        self.b.jmp_nz(c, t);
+        self.b.br(f);
+        self.b.block();
+    }
+
+    pub fn flag_slot(&mut self) -> Slot {
+        let s = self.b.slot(TY_I8);
+        self.flags.push(s);
+        s
+    }
+
+    pub fn push_scope(&mut self) {
+        self.scopes.push(vec![]);
+    }
+
+    /// Pops the innermost scope, dropping its locals (reverse order) on the fallthrough path.
+    pub fn pop_scope(&mut self) -> R<()> {
+        let ents = self.scopes.pop().unwrap_or_default();
+        for e in ents.iter().rev() {
+            self.drop_ent(*e)?;
+        }
+        Ok(())
+    }
+
+    /// Emits drops for the scopes above `depth` without popping them (a jump out of them).
+    pub fn drop_to(&mut self, depth: usize) -> R<()> {
+        for i in (depth..self.scopes.len()).rev() {
+            let ents = self.scopes[i].clone();
+            for e in ents.iter().rev() {
+                self.drop_ent(*e)?;
+            }
+        }
+        Ok(())
+    }
+}

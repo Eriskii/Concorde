@@ -1,0 +1,198 @@
+//! Aggregate expressions: tuples, arrays, repeats, struct and variant literals, ranges.
+
+use crate::R;
+use crate::expr::V;
+use crate::fx::Fx;
+use concorde_check::ast::{k, lit};
+use concorde_codegen::opcodes::*;
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::tk;
+
+impl Fx<'_, '_, '_> {
+    pub fn tuple_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let tl = self.tl(t)?;
+        let p = self.obj(tl.size, tl.align);
+        for (i, c) in self.kids(n).into_iter().enumerate() {
+            let (v, ft) = self.expr_t(c)?;
+            let fp = self.field_pl(p, t, 0, i)?;
+            let ftl = self.tl(ft)?;
+            self.store_v(fp, v, &ftl);
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn array_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let tl = self.tl(t)?;
+        let (et, _) = self.array_parts(t)?;
+        let etl = self.tl(et)?;
+        let p = self.obj(tl.size, tl.align);
+        for (i, c) in self.kids(n).into_iter().enumerate() {
+            let (v, _) = self.expr_t(c)?;
+            self.store_v(p.at(i as u32 * etl.size), v, &etl);
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn repeat_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let tl = self.tl(t)?;
+        let (et, len) = self.array_parts(t)?;
+        let etl = self.tl(et)?;
+        let p = self.obj(tl.size, tl.align);
+        let (v, _) = self.expr_t(self.kids(n)[0])?;
+        if len == 0 {
+            return Ok(self.load_v(p, &tl));
+        }
+        self.store_v(p, v, &etl);
+        if etl.size == 0 || len == 1 {
+            return Ok(self.load_v(p, &tl));
+        }
+        if len <= 8 {
+            for i in 1..len as u32 {
+                self.copy(p.at(i * etl.size), p, etl.size);
+            }
+        } else {
+            let base = self.addr(p);
+            let i = self.b.slot(TY_I64);
+            let one = self.konst(TY_I64, 1);
+            self.b.copy(TY_I64, i, one);
+            let n_ = self.konst(TY_I64, len);
+            let (head, body, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
+            self.enter(head);
+            self.b.jmp_cmp(OP_JMP_ULT, TY_I64, i, n_, body);
+            self.goto(done);
+            self.b.place(body);
+            let dst = self.scaled_ptr(base, i, etl.size);
+            let dpl = crate::fx::Pl { b: crate::fx::Base::Ptr(dst), off: 0, meta: None };
+            self.copy(dpl, p, etl.size);
+            self.b.bin(OP_ADD, TY_I64, i, i, one);
+            self.goto(head);
+            self.b.place(done);
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn struct_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let tl = self.tl(t)?;
+        let kids = self.kids(n);
+        let path = kids[0];
+        let r = self.tb.body.res[path as usize];
+        let def = match res::class(r) {
+            res::DEF if matches!(self.cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT | dk::UNION) => {
+                res::payload(r)
+            }
+            _ => self.cx.ent(t)[1],
+        };
+        let vi = self.variant_of_def(def);
+        let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+        let ftys = self.field_tys(t, vi)?;
+        let p = self.obj(tl.size, tl.align);
+        self.set_variant(p, t, vi)?;
+        let mut given = vec![false; fields.len()];
+        let mut base = None;
+        for &c in &kids[1..] {
+            if self.nk(c) == k::E_FIELD_INIT {
+                let name = self.tb.body.payload[c as usize];
+                let fi = fields
+                    .iter()
+                    .position(|&f| self.cx.w.defs[f as usize].name == name)
+                    .ok_or("unknown field in a struct literal")?;
+                let (v, _) = self.expr_t(c)?;
+                let fp = self.field_pl(p, t, vi, fi)?;
+                let ftl = self.tl(ftys[fi])?;
+                self.store_v(fp, v, &ftl);
+                given[fi] = true;
+            } else if self.nk(c) != k::E_PATH {
+                base = Some(c);
+            }
+        }
+        if let Some(b) = base {
+            let (bp, _) = self.place_adj(b)?;
+            for fi in 0..fields.len() {
+                if !given[fi] {
+                    let ftl = self.tl(ftys[fi])?;
+                    let off = self.field_off(&tl, vi, fi)?;
+                    self.copy(p.at(off), bp.at(off), ftl.size);
+                }
+            }
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn range_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        if self.cx.tkind(t) != tk::ADT {
+            return Err("range type".into());
+        }
+        let tl = self.tl(t)?;
+        let def = self.cx.ent(t)[1];
+        let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+        let ftys = self.field_tys(t, 0)?;
+        let flags = self.fl(n);
+        let kids = self.kids(n);
+        let mut it = kids.into_iter();
+        let lo = if flags & k::F_RANGE_LO != 0 { it.next() } else { None };
+        let hi = if flags & k::F_RANGE_HI != 0 { it.next() } else { None };
+        let p = self.obj(tl.size, tl.align);
+        for (fi, &fd) in fields.iter().enumerate() {
+            let name = self.cx.name_of(fd);
+            let src = match name.as_str() {
+                "start" => lo,
+                "end" => hi,
+                _ => None,
+            };
+            let fp = self.field_pl(p, t, 0, fi)?;
+            let ftl = self.tl(ftys[fi])?;
+            match src {
+                Some(c) => {
+                    let (v, _) = self.expr_t(c)?;
+                    self.store_v(fp, v, &ftl);
+                }
+                None => self.zero(fp, ftl.size),
+            }
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn lit(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let body = &self.tb.body;
+        let (class, val) = (body.lit[n as usize], body.litval[n as usize]);
+        let tl = self.tl(t)?;
+        match class {
+            lit::INT | lit::CHAR | lit::BYTE | lit::BOOL => {
+                let ty = tl.sc.ok_or("integer literal of a non-scalar type")?;
+                if ty == TY_F32 || ty == TY_F64 {
+                    let f = val as f64;
+                    return Ok(V::Sc(
+                        self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }),
+                        ty,
+                    ));
+                }
+                Ok(V::Sc(self.konst(ty, val), ty))
+            }
+            lit::FLOAT => {
+                let ty = tl.sc.ok_or("float literal type")?;
+                let f = f64::from_bits(val);
+                Ok(V::Sc(self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }), ty))
+            }
+            lit::STR | lit::BYTESTR => {
+                let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);
+                let bytes = self.tb.body.lits[off..off + len].to_vec();
+                let ro = self.cx.rodata(self.b.m, &bytes);
+                let p = self.tmp(TY_PTR);
+                self.b.global_addr(p, true, ro);
+                if class == lit::STR {
+                    let l = self.konst(TY_I64, len as u64);
+                    Ok(self.fat_v(p, l))
+                } else {
+                    Ok(V::Sc(p, TY_PTR))
+                }
+            }
+            c => Err(format!("literal class {c}")),
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "concorde-driver"
+version = "0.1.0"
+description = "The `concorde` binary: Rust in, signed Mach-O out (front half, check, lower, codegen)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "concorde"
+path = "src/main.rs"
+
+[dependencies]
+concorde-gpu.workspace = true
+concorde-cpu = { path = "../concorde-cpu" }
+concorde-load = { path = "../concorde-load" }
+concorde-front = { path = "../concorde-front" }
+concorde-expand = { path = "../concorde-expand" }
+concorde-resolve = { path = "../concorde-resolve" }
+concorde-ty = { path = "../concorde-ty" }
+concorde-check = { path = "../concorde-check" }
+concorde-layout = { path = "../concorde-layout" }
+concorde-codegen = { path = "../concorde-codegen" }
+concorde-lower = { path = "../concorde-lower" }

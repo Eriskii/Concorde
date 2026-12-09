@@ -1,0 +1,314 @@
+//! Operators: arithmetic with Rust's checks, comparisons, casts, assignments, references.
+
+use crate::R;
+use crate::expr::V;
+use crate::fx::Fx;
+use crate::place::tsize;
+use concorde_check::ast::k;
+use concorde_codegen::ir::{Block, Slot};
+use concorde_codegen::opcodes::*;
+use concorde_ty::consts::tk;
+
+/// `(IR type, signed)` of an integer-like Rust type; bool, char and pointers count as unsigned.
+pub fn int_info(kind: u32, e: [u32; 4]) -> Option<(u8, bool)> {
+    let w = |i: u32| match i {
+        0 => TY_I8,
+        1 => TY_I16,
+        2 => TY_I32,
+        3 => TY_I64,
+        4 => TY_I128,
+        _ => TY_I64,
+    };
+    match kind {
+        tk::INT => Some((w(e[1]), true)),
+        tk::UINT => Some((w(e[1]), false)),
+        tk::BOOL => Some((TY_I8, false)),
+        tk::CHAR => Some((TY_I32, false)),
+        tk::PTR_CONST | tk::PTR_MUT | tk::FN_PTR => Some((TY_I64, false)),
+        _ => None,
+    }
+}
+
+pub fn bits(ty: u8) -> u32 {
+    tsize(ty) * 8
+}
+
+impl Fx<'_, '_, '_> {
+    pub fn tint(&mut self, t: u32) -> Option<(u8, bool)> {
+        let (kd, e) = (self.cx.tkind(t), self.cx.ent(t));
+        int_info(kd, e)
+    }
+
+    pub fn tfloat(&mut self, t: u32) -> Option<u8> {
+        if self.cx.tkind(t) == tk::FLOAT { Some(if self.cx.ent(t)[1] == 1 { TY_F32 } else { TY_F64 }) } else { None }
+    }
+
+    pub fn panic_target(&mut self) -> Block {
+        match self.panic_blk {
+            Some(b) => b,
+            None => {
+                let b = self.b.new_block();
+                self.panic_blk = Some(b);
+                b
+            }
+        }
+    }
+
+    pub fn panic_if(&mut self, flag: Slot) {
+        let pb = self.panic_target();
+        self.b.jmp_nz(flag, pb);
+    }
+
+    pub fn int_conv(&mut self, s: Slot, from: u8, to: u8, signed: bool) -> Slot {
+        if from == to || (from == TY_I64 && to == TY_I64) {
+            return s;
+        }
+        let d = self.tmp(to);
+        if tsize(to) > tsize(from) {
+            self.b.op(if signed { OP_SEXT } else { OP_ZEXT }, to, from as u16, d, s, 0);
+        } else {
+            self.b.op(OP_TRUNC, to, 0, d, s, 0);
+        }
+        d
+    }
+
+    fn min_value(ty: u8) -> u64 {
+        match ty {
+            TY_I8 => 0x80,
+            TY_I16 => 0x8000,
+            TY_I32 => 0x8000_0000,
+            _ => 0x8000_0000_0000_0000,
+        }
+    }
+
+    pub fn unary(&mut self, n: u32) -> R<V> {
+        let op = self.fl(n) & 3;
+        let (v, t) = self.expr_t(self.kids(n)[0])?;
+        if op == k::U_NEG {
+            if let Some(fty) = self.tfloat(t) {
+                let a = self.sc(v, fty)?;
+                let d = self.tmp(fty);
+                self.b.op(OP_FNEG, fty, 0, d, a, 0);
+                return Ok(V::Sc(d, fty));
+            }
+            let (ty, _) = self.tint(t).ok_or("neg of a non-number")?;
+            let a = self.sc(v, ty)?;
+            if ty != TY_I128 {
+                let mn = self.konst(ty, Self::min_value(ty));
+                let pb = self.panic_target();
+                self.b.jmp_cmp(OP_JMP_EQ, ty, a, mn, pb);
+            }
+            let d = self.tmp(ty);
+            self.b.op(OP_NEG, ty, 0, d, a, 0);
+            return Ok(V::Sc(d, ty));
+        }
+        let (ty, _) = self.tint(t).ok_or("`!` of a non-integer")?;
+        let a = self.sc(v, ty)?;
+        let d = self.tmp(ty);
+        if self.cx.tkind(t) == tk::BOOL {
+            let one = self.konst(TY_I8, 1);
+            self.b.bin(OP_XOR, TY_I8, d, a, one);
+        } else {
+            self.b.op(OP_NOT, ty, 0, d, a, 0);
+        }
+        Ok(V::Sc(d, ty))
+    }
+
+    /// `l op r` on two scalars of the same type (the shift's right operand has its own type).
+    pub fn arith(&mut self, op: u32, lt: u32, l: Slot, rt: u32, r: Slot) -> R<V> {
+        if let Some(fty) = self.tfloat(lt) {
+            let code = match op {
+                k::B_ADD => OP_FADD,
+                k::B_SUB => OP_FSUB,
+                k::B_MUL => OP_FMUL,
+                k::B_DIV => OP_FDIV,
+                _ => return Err("float remainder is not supported yet".into()),
+            };
+            let d = self.tmp(fty);
+            self.b.bin(code, fty, d, l, r);
+            return Ok(V::Sc(d, fty));
+        }
+        let (ty, signed) = self.tint(lt).ok_or_else(|| format!("arithmetic on {}", self.cx.show(lt)))?;
+        let d = self.tmp(ty);
+        match op {
+            k::B_ADD | k::B_SUB | k::B_MUL if ty != TY_I128 => {
+                let code = match (op, signed) {
+                    (k::B_ADD, false) => OP_ADDOVF_U,
+                    (k::B_ADD, true) => OP_ADDOVF_S,
+                    (k::B_SUB, false) => OP_SUBOVF_U,
+                    (k::B_SUB, true) => OP_SUBOVF_S,
+                    (_, false) => OP_MULOVF_U,
+                    (_, true) => OP_MULOVF_S,
+                };
+                let p = self.b.pair_slot(ty);
+                self.b.bin(code, ty, p, l, r);
+                self.panic_if(p + tsize(ty));
+                self.b.copy(ty, d, p);
+            }
+            k::B_ADD => self.b.bin(OP_ADD, ty, d, l, r),
+            k::B_SUB => self.b.bin(OP_SUB, ty, d, l, r),
+            k::B_MUL => self.b.bin(OP_MUL, ty, d, l, r),
+            k::B_DIV | k::B_REM => {
+                if ty == TY_I128 {
+                    return Err("128-bit division is not supported yet".into());
+                }
+                let zero = self.konst(ty, 0);
+                let pb = self.panic_target();
+                self.b.jmp_cmp(OP_JMP_EQ, ty, r, zero, pb);
+                if signed {
+                    let m1 = self.konst(ty, u64::MAX);
+                    let ok = self.b.new_block();
+                    self.b.jmp_cmp(OP_JMP_NE, ty, r, m1, ok);
+                    let mn = self.konst(ty, Self::min_value(ty));
+                    self.b.jmp_cmp(OP_JMP_EQ, ty, l, mn, pb);
+                    self.enter(ok);
+                }
+                let code = match (op == k::B_DIV, signed) {
+                    (true, false) => OP_UDIV,
+                    (true, true) => OP_SDIV,
+                    (false, false) => OP_UREM,
+                    (false, true) => OP_SREM,
+                };
+                self.b.bin(code, ty, d, l, r);
+            }
+            k::B_SHL | k::B_SHR => {
+                let (rty, _) = self.tint(rt).ok_or("shift amount")?;
+                if rty != TY_I128 {
+                    let lim = self.konst(rty, (bits(ty) - 1) as u64);
+                    let pb = self.panic_target();
+                    self.b.jmp_cmp(OP_JMP_ULT, rty, lim, r, pb);
+                }
+                let r2 = if rty == TY_I128 {
+                    self.int_conv(r, rty, TY_I64, false)
+                } else {
+                    self.int_conv(r, rty, ty, false)
+                };
+                let code = if op == k::B_SHL {
+                    OP_SHL
+                } else if signed {
+                    OP_ASHR
+                } else {
+                    OP_LSHR
+                };
+                self.b.bin(code, ty, d, l, r2);
+            }
+            k::B_BITAND => self.b.bin(OP_AND, ty, d, l, r),
+            k::B_BITOR => self.b.bin(OP_OR, ty, d, l, r),
+            k::B_BITXOR => self.b.bin(OP_XOR, ty, d, l, r),
+            _ => return Err(format!("operator {op}")),
+        }
+        Ok(V::Sc(d, ty))
+    }
+
+    pub fn compare(&mut self, op: u32, t: u32, l: Slot, r: Slot) -> R<V> {
+        let d = self.tmp(TY_I8);
+        if let Some(fty) = self.tfloat(t) {
+            let code = match op {
+                k::B_EQ => OP_FCMP_EQ,
+                k::B_NE => OP_FCMP_NE,
+                k::B_LT => OP_FCMP_LT,
+                k::B_LE => OP_FCMP_LE,
+                k::B_GT => OP_FCMP_GT,
+                _ => OP_FCMP_GE,
+            };
+            self.b.bin(code, fty, d, l, r);
+            return Ok(V::Sc(d, TY_I8));
+        }
+        let (ty, signed) = self.tint(t).ok_or_else(|| format!("comparison of {}", self.cx.show(t)))?;
+        let (code, swap) = match (op, signed) {
+            (k::B_EQ, _) => (OP_ICMP_EQ, false),
+            (k::B_NE, _) => (OP_ICMP_NE, false),
+            (k::B_LT, false) => (OP_ICMP_ULT, false),
+            (k::B_LE, false) => (OP_ICMP_ULE, false),
+            (k::B_GT, false) => (OP_ICMP_ULT, true),
+            (k::B_GE, false) => (OP_ICMP_ULE, true),
+            (k::B_LT, true) => (OP_ICMP_SLT, false),
+            (k::B_LE, true) => (OP_ICMP_SLE, false),
+            (k::B_GT, true) => (OP_ICMP_SLT, true),
+            _ => (OP_ICMP_SLE, true),
+        };
+        let (a, b) = if swap { (r, l) } else { (l, r) };
+        self.b.bin(code, ty, d, a, b);
+        Ok(V::Sc(d, TY_I8))
+    }
+
+    pub fn is_scalar_ty(&mut self, t: u32) -> bool {
+        matches!(self.cx.tkind(t), tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::PTR_CONST | tk::PTR_MUT)
+    }
+
+    pub fn binary(&mut self, n: u32) -> R<V> {
+        let op = self.fl(n) & k::F_OP_MASK;
+        let kids = self.kids(n);
+        if op == k::B_AND || op == k::B_OR {
+            return self.short_circuit(n, op == k::B_AND, kids[0], kids[1]);
+        }
+        let lt = self.ety(kids[0])?;
+        let rt = self.ety(kids[1])?;
+        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+            return self.overloaded_binary(n, op, kids[0], kids[1], lt, rt);
+        }
+        let (lv, _) = self.expr_t(kids[0])?;
+        let (rv, _) = self.expr_t(kids[1])?;
+        let sty = self.tl(lt)?.sc.ok_or("scalar")?;
+        let rty = self.tl(rt)?.sc.ok_or("scalar")?;
+        let (l, r) = (self.sc(lv, sty)?, self.sc(rv, rty)?);
+        if (k::B_EQ..=k::B_GE).contains(&op) {
+            return self.compare(op, lt, l, r);
+        }
+        self.arith(op, lt, l, rt, r)
+    }
+
+    fn short_circuit(&mut self, _n: u32, is_and: bool, l: u32, r: u32) -> R<V> {
+        let res = self.tmp(TY_I8);
+        let (lv, _) = self.expr_t(l)?;
+        let ls = self.sc(lv, TY_I8)?;
+        self.b.copy(TY_I8, res, ls);
+        let (rhs, done) = (self.b.new_block(), self.b.new_block());
+        if is_and {
+            self.b.jmp_nz(ls, rhs);
+            self.goto(done);
+        } else {
+            self.b.jmp_z(ls, rhs);
+            self.goto(done);
+        }
+        self.b.place(rhs);
+        let (rv, _) = self.expr_t(r)?;
+        let rs = self.sc(rv, TY_I8)?;
+        self.b.copy(TY_I8, res, rs);
+        self.enter(done);
+        Ok(V::Sc(res, TY_I8))
+    }
+
+    pub fn assign(&mut self, n: u32) -> R<V> {
+        let kids = self.kids(n);
+        let (v, t) = self.expr_t(kids[1])?;
+        let tl = self.tl(t)?;
+        let (pl, pt) = self.place_adj(kids[0])?;
+        if self.cx.needs_drop(pt) {
+            self.drop_assigned(kids[0], pl, pt)?;
+        }
+        self.store_v(pl, v, &tl);
+        self.set_flag_for(kids[0]);
+        Ok(V::Zst)
+    }
+
+    pub fn assign_op(&mut self, n: u32) -> R<V> {
+        let op = self.fl(n) & k::F_OP_MASK;
+        let kids = self.kids(n);
+        let lt = self.ety(kids[0])?;
+        let rt = self.ety(kids[1])?;
+        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+            return self.overloaded_assign_op(op, kids[0], kids[1], lt, rt);
+        }
+        let (rv, _) = self.expr_t(kids[1])?;
+        let sty = self.tl(lt)?.sc.ok_or("scalar")?;
+        let rty = self.tl(rt)?.sc.ok_or("scalar")?;
+        let r = self.sc(rv, rty)?;
+        let (pl, _) = self.place_adj(kids[0])?;
+        let l = self.ld(pl, sty);
+        let v = self.arith(op, lt, l, rt, r)?;
+        let V::Sc(d, ty) = v else { return Err("compound assignment result".into()) };
+        self.st(pl, ty, d);
+        Ok(V::Zst)
+    }
+}

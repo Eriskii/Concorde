@@ -1,0 +1,306 @@
+//! Control flow: blocks, `if`, loops, `match`, `return`, `break`, `continue`, conditions with `let`.
+
+use crate::R;
+use crate::abi::Abi;
+use crate::expr::V;
+use crate::fx::{Fx, LoopCx, Pl};
+use crate::ty::TL;
+use concorde_check::ast::{NONE, k};
+use concorde_codegen::ir::Block;
+use concorde_codegen::opcodes::*;
+use concorde_ty::consts::tk;
+use std::rc::Rc;
+
+impl Fx<'_, '_, '_> {
+    /// Storage for the result of a control-flow expression of type `t` (none for zero-sized results).
+    pub fn result_dst(&mut self, t: u32) -> R<(Option<Pl>, Rc<TL>)> {
+        let tl = self.tl(t)?;
+        let p = if tl.size == 0 { None } else { Some(self.obj(tl.size, tl.align)) };
+        Ok((p, tl))
+    }
+
+    pub fn finish_result(&mut self, dst: Option<Pl>, tl: &TL) -> V {
+        match dst {
+            Some(p) => self.load_v(p, tl),
+            None => V::Zst,
+        }
+    }
+
+    /// Evaluates `n` for its value into `dst` (a zero-sized or absent destination just runs the code).
+    pub fn expr_into(&mut self, n: u32, dst: Option<Pl>) -> R<()> {
+        let (v, t) = self.expr_t(n)?;
+        if let Some(d) = dst {
+            let tl = self.tl(t)?;
+            self.store_v(d, v, &tl);
+        }
+        Ok(())
+    }
+
+    pub fn block_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let (dst, tl) = self.result_dst(t)?;
+        let kids = self.kids(n);
+        let labeled = self.fl(n) & k::F_BLOCK_LABEL != 0;
+        let end = self.b.new_block();
+        if labeled {
+            let label = self.tb.body.payload[kids[0] as usize];
+            self.loops.push(LoopCx { label, brk: end, cont: None, res: dst, depth: self.scopes.len(), node: n });
+        }
+        self.push_scope();
+        let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+        for (i, &c) in stmts.iter().enumerate() {
+            if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
+                let e = self.kids(c)[0];
+                let mark = self.temps.len();
+                let (v, vt) = self.expr_t(e)?;
+                if let Some(d) = dst {
+                    let vtl = self.tl(vt)?;
+                    self.store_v(d, v, &vtl);
+                }
+                self.flush_temps(mark)?;
+            } else {
+                self.stmt(c)?;
+            }
+        }
+        self.pop_scope()?;
+        if labeled {
+            self.loops.pop();
+            self.enter(end);
+        }
+        Ok(self.finish_result(dst, &tl))
+    }
+
+    /// `cond` jumps to `t` when true and `f` when false; the current block ends and a fresh one starts.
+    pub fn cond_jump(&mut self, c: u32, t: Block, f: Block) -> R<()> {
+        match self.nk(c) {
+            k::E_PAREN => self.cond_jump(self.kids(c)[0], t, f),
+            k::E_BINARY if matches!(self.fl(c) & k::F_OP_MASK, k::B_AND | k::B_OR) => {
+                let kids = self.kids(c);
+                let m = self.b.new_block();
+                if self.fl(c) & k::F_OP_MASK == k::B_AND {
+                    self.cond_jump(kids[0], m, f)?;
+                } else {
+                    self.cond_jump(kids[0], t, m)?;
+                }
+                self.b.place(m);
+                self.cond_jump(kids[1], t, f)
+            }
+            k::E_UNARY
+                if self.fl(c) & 3 == k::U_NOT && {
+                    let t = self.nty(c)?;
+                    self.cx.tkind(t) == tk::BOOL
+                } =>
+            {
+                self.cond_jump(self.kids(c)[0], f, t)
+            }
+            k::E_LET => {
+                let kids = self.kids(c);
+                let (pat, scr) = (kids[0], kids[1]);
+                let origin = self.scrutinee_origin(scr);
+                let mark = self.temps.len();
+                let st = self.adjusted(scr)?;
+                let (pl, ty) = self.into_place(st)?;
+                let origin = origin.or_else(|| self.temp_origin(mark));
+                self.test_pat(pat, pl, ty, f)?;
+                self.bind_pat(pat, pl, ty, origin)?;
+                self.goto(t);
+                Ok(())
+            }
+            _ => {
+                let (v, _) = self.expr_t(c)?;
+                let s = self.sc(v, TY_I8)?;
+                self.branch(s, t, f);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn if_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let (dst, tl) = self.result_dst(t)?;
+        let kids = self.kids(n);
+        let has_else = self.fl(n) & k::F_HAS_ELSE != 0;
+        let npairs = if has_else { (kids.len() - 1) / 2 } else { kids.len() / 2 };
+        let end = self.b.new_block();
+        for i in 0..npairs {
+            let (cond, blk) = (kids[2 * i], kids[2 * i + 1]);
+            let (then, next) = (self.b.new_block(), self.b.new_block());
+            self.push_scope();
+            let mark = self.temps.len();
+            self.cond_jump(cond, then, next)?;
+            self.b.place(then);
+            self.flush_temps(mark)?;
+            self.expr_into(blk, dst)?;
+            self.pop_scope()?;
+            self.goto(end);
+            self.b.place(next);
+        }
+        if has_else {
+            self.expr_into(*kids.last().unwrap(), dst)?;
+        } else if let Some(d) = dst {
+            // `if` without `else` has type `()`: nothing to store.
+            let _ = d;
+        }
+        self.enter(end);
+        Ok(self.finish_result(dst, &tl))
+    }
+
+    pub fn loop_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let (dst, tl) = self.result_dst(t)?;
+        let kids = self.kids(n);
+        let label = if self.fl(n) & k::F_LABEL != 0 { self.tb.body.payload[kids[0] as usize] } else { NONE };
+        let kids: Vec<u32> = kids.into_iter().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+        let (head, done) = (self.b.new_block(), self.b.new_block());
+        let depth = self.scopes.len();
+        match self.nk(n) {
+            k::E_LOOP => {
+                self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: dst, depth, node: n });
+                self.enter(head);
+                self.expr_into(kids[0], None)?;
+                self.goto(head);
+            }
+            k::E_WHILE => {
+                self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: None, depth, node: n });
+                self.enter(head);
+                let body = self.b.new_block();
+                self.push_scope();
+                let mark = self.temps.len();
+                self.cond_jump(kids[0], body, done)?;
+                self.b.place(body);
+                self.flush_temps(mark)?;
+                self.expr_into(kids[1], None)?;
+                self.pop_scope()?;
+                self.goto(head);
+            }
+            _ => return self.for_loop(n, label, &kids, done, head, dst, tl),
+        }
+        self.loops.pop();
+        self.b.place(done);
+        Ok(self.finish_result(dst, &tl))
+    }
+
+    fn find_loop(&self, label: u32, want_label: bool) -> R<usize> {
+        for i in (0..self.loops.len()).rev() {
+            let l = &self.loops[i];
+            if want_label {
+                if l.label == label {
+                    return Ok(i);
+                }
+            } else if l.cont.is_some() {
+                return Ok(i);
+            }
+        }
+        Err("break or continue outside of a loop".into())
+    }
+
+    pub fn break_expr(&mut self, n: u32) -> R<V> {
+        let kids = self.kids(n);
+        let labeled = self.fl(n) & k::F_LABEL != 0;
+        let label = if labeled { self.tb.body.payload[kids[0] as usize] } else { NONE };
+        let li = self.find_loop(label, labeled)?;
+        if self.fl(n) & k::F_HAS_VALUE != 0 {
+            let v = *kids.last().unwrap();
+            let res = self.loops[li].res;
+            self.expr_into(v, res)?;
+        }
+        let (depth, brk) = (self.loops[li].depth, self.loops[li].brk);
+        self.drop_to(depth)?;
+        self.goto(brk);
+        Ok(V::Zst)
+    }
+
+    pub fn continue_expr(&mut self, n: u32) -> R<V> {
+        let kids = self.kids(n);
+        let labeled = self.fl(n) & k::F_LABEL != 0;
+        let label = if labeled { self.tb.body.payload[kids[0] as usize] } else { NONE };
+        let li = self.find_loop(label, labeled)?;
+        let (depth, cont) = (self.loops[li].depth, self.loops[li].cont.ok_or("continue to a block")?);
+        self.drop_to(depth)?;
+        self.goto(cont);
+        Ok(V::Zst)
+    }
+
+    pub fn return_expr(&mut self, n: u32) -> R<V> {
+        let v = if self.fl(n) & k::F_HAS_VALUE != 0 {
+            let (v, t) = self.expr_t(self.kids(n)[0])?;
+            Some((v, t))
+        } else {
+            None
+        };
+        self.emit_return(v)?;
+        Ok(V::Zst)
+    }
+
+    /// Stages the result, runs the drops of every open scope, and returns.
+    pub fn emit_return(&mut self, v: Option<(V, u32)>) -> R<()> {
+        let rt = self.ret_ty;
+        let rtl = self.tl(rt)?;
+        let abi = Abi::of(&rtl);
+        let mut staged: Option<(u8, concorde_codegen::ir::Slot)> = None;
+        if let Some((v, _)) = v {
+            match abi {
+                Abi::Zst => {}
+                Abi::W8 | Abi::W16 => {
+                    let p = self.v_place(v, &rtl);
+                    let (ty, w) = if abi == Abi::W8 { (TY_I64, 8) } else { (TY_I128, 16) };
+                    let tmp = self.b.slot_bytes(w, w);
+                    let z = self.konst(TY_I64, 0);
+                    self.b.copy(TY_I64, tmp, z);
+                    if w == 16 {
+                        self.b.copy(TY_I64, tmp + 8, z);
+                    }
+                    self.copy(Pl { b: crate::fx::Base::Fr(tmp), off: 0, meta: None }, p, rtl.size);
+                    staged = Some((ty, tmp));
+                }
+                Abi::Ind => {
+                    let sret = self.sret.ok_or("sret missing")?;
+                    let dst = self.deref_slot(sret);
+                    self.store_v(dst, v, &rtl);
+                }
+            }
+        }
+        self.drop_to(0)?;
+        match staged {
+            Some((ty, s)) => self.b.ret_val(ty, s),
+            None => self.b.ret(),
+        }
+        self.b.block();
+        Ok(())
+    }
+}
+
+impl Fx<'_, '_, '_> {
+    /// `e?`: `match Try::branch(e) { Continue(v) => v, Break(r) => return FromResidual::from_residual(r) }`.
+    pub fn try_expr(&mut self, n: u32) -> R<V> {
+        let lang = self.cx.sess.lang.clone();
+        let (v, t) = self.expr_t(self.kids(n)[0])?;
+        let out_alias = self.cx.f.lookup("core::ops::try_trait::Try::Output");
+        let res_alias = self.cx.f.lookup("core::ops::try_trait::Try::Residual");
+        let (oa, ra) = (self.cx.tcx().alias(out_alias, &[t]), self.cx.tcx().alias(res_alias, &[t]));
+        let (out_t, res_t) = (self.cx.norm(oa)?, self.cx.norm(ra)?);
+        let cf = self.cx.f.lookup("core::ops::control_flow::ControlFlow");
+        let cf_t = self.cx.tcx().adt(cf, &[res_t, out_t]);
+        let branch = self.cx.trait_fn(lang.try_, "branch")?;
+        let r = self.call_def(branch, vec![t], vec![(v, t)], cf_t)?;
+        let ctl = self.tl(cf_t)?;
+        let cp = self.v_place(r, &ctl);
+        let vi = self.variant_index(cp, cf_t)?;
+        let zero = self.konst(TY_I64, 0);
+        let (cont, brk) = (self.b.new_block(), self.b.new_block());
+        self.b.jmp_cmp(OP_JMP_EQ, TY_I64, vi, zero, cont);
+        self.goto(brk);
+        self.b.place(brk);
+        let rp = self.field_pl(cp, cf_t, 1, 0)?;
+        let rtl = self.tl(res_t)?;
+        let rv = self.load_v(rp, &rtl);
+        let from = self.cx.trait_fn(lang.from_residual, "from_residual")?;
+        let ret = self.ret_ty;
+        let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret)?;
+        self.emit_return(Some((rr, ret)))?;
+        self.b.place(cont);
+        let op = self.field_pl(cp, cf_t, 0, 0)?;
+        let otl = self.tl(out_t)?;
+        Ok(self.load_v(op, &otl))
+    }
+}

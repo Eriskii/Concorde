@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Differential runner for the M1 programs: rustc 1.99.1 (-C panic=abort) against `concorde build`, stdout + exit status.
+
+usage: run_m1.py [--out DIR] [--rustc-only] [name-substring ...]
+Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end.
+"""
+import os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
+
+def run(cmd, timeout=20):
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return "timeout", b"", b""
+
+def main():
+    args = sys.argv[1:]
+    out = "/tmp/concorde_m1"
+    if "--out" in args:
+        i = args.index("--out"); out = args[i + 1]; del args[i:i + 2]
+    os.makedirs(out, exist_ok=True)
+    progs = sorted(f for f in os.listdir(os.path.join(HERE, "m1")) if f.endswith(".rs"))
+    if args:
+        progs = [p for p in progs if any(a in p for a in args)]
+    passed, rows, fails = 0, [], []
+    for p in progs:
+        name = p[:-3]
+        src = os.path.join(HERE, "m1", p)
+        ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
+        rc, _, err = run(["rustc", "--edition", "2021", "-C", "panic=abort", "-C", "link-arg=-lSystem", src, "-o", ref], 120)
+        if rc != 0:
+            fails.append((name, "rustc failed: " + err.decode()[-300:])); continue
+        rrc, rout, _ = run([ref])
+        if os.path.exists(mine): os.remove(mine)
+        t = time.time()
+        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings"], 120)
+        wall = (time.time() - t) * 1e3
+        cerr = cerr.decode(errors="replace")
+        if crc != 0 or not os.path.exists(mine):
+            first = [l for l in cerr.splitlines() if "error" in l]
+            fails.append((name, "BUILD: " + (first[0] if first else cerr[-300:]))); continue
+        mrc, mout, _ = run([mine])
+        stages = {}
+        for l in cerr.splitlines():
+            m = re.match(r"\s{2}(.+?)\s+([\d.]+) ms$", l)
+            if m: stages[m.group(1).strip()] = float(m.group(2))
+        tot = re.search(r"total ([\d.]+) ms", cerr)
+        ok = (mrc == rrc and mout == rout)
+        if ok:
+            passed += 1; rows.append((name, wall, stages, float(tot.group(1)) if tot else 0))
+        else:
+            why = "exit %s vs %s" % (mrc, rrc) if mrc != rrc else "stdout differs"
+            if mout != rout:
+                a, b = mout.decode(errors="replace").splitlines(), rout.decode(errors="replace").splitlines()
+                for i in range(max(len(a), len(b))):
+                    x = a[i] if i < len(a) else "<none>"; y = b[i] if i < len(b) else "<none>"
+                    if x != y:
+                        why += " | line %d: got %r want %r" % (i + 1, x, y); break
+            fails.append((name, "RUN: " + why))
+    print("passed %d / %d" % (passed, len(progs)))
+    for n, why in fails: print("  FAIL %-22s %s" % (n, why))
+    if rows:
+        print("\nper-program wall time of a fresh `concorde build` (ms) and stage breakdown:")
+        keys = ["front (load..collect)", "tables (solver world, facts)", "check+lower (demand-driven)", "codegen + link + sign (cpu)"]
+        print("  %-22s %7s | %s" % ("program", "wall", " | ".join(k.split(" ")[0] for k in keys)))
+        for n, w, st, tot in rows:
+            print("  %-22s %7.0f | %s" % (n, w, " | ".join("%6.1f" % st.get(k, 0) for k in keys)))
+        ws = sorted(r[1] for r in rows)
+        print("  median %.0f ms, min %.0f ms, max %.0f ms" % (ws[len(ws) // 2], ws[0], ws[-1]))
+
+main()

@@ -1,0 +1,138 @@
+//! Places and memory: frame objects, loads, stores, copies, addresses, and the `Pl` helpers.
+
+use crate::R;
+use crate::fx::{Base, Fx, Pl};
+use concorde_codegen::ir::Slot;
+use concorde_codegen::opcodes::*;
+
+pub fn tsize(ty: u8) -> u32 {
+    1 << TY_LOG2[ty as usize]
+}
+
+fn reach(ty: u8) -> u32 {
+    match tsize(ty) {
+        1 => 4096,
+        2 => 8192,
+        4 => 16384,
+        _ => 32768,
+    }
+}
+
+impl Pl {
+    pub fn at(self, off: u32) -> Pl {
+        Pl { off: self.off + off, meta: None, ..self }
+    }
+    pub fn unsized_(mut self, meta: Slot) -> Pl {
+        self.meta = Some(meta);
+        self
+    }
+}
+
+impl Fx<'_, '_, '_> {
+    /// A fresh frame object.
+    pub fn obj(&mut self, size: u32, align: u32) -> Pl {
+        let align = align.max(1);
+        let o = self.b.slot_bytes(size.max(1), if size >= 8 { align.max(8) } else { align });
+        Pl { b: Base::Fr(o), off: 0, meta: None }
+    }
+
+    pub fn tmp(&mut self, ty: u8) -> Slot {
+        self.b.slot(ty)
+    }
+
+    pub fn konst(&mut self, ty: u8, v: u64) -> Slot {
+        self.b.konst_new(ty, v)
+    }
+
+    /// Pointer to the place.
+    pub fn addr(&mut self, p: Pl) -> Slot {
+        match p.b {
+            Base::Fr(o) => {
+                let d = self.tmp(TY_PTR);
+                self.b.frame_addr(d, o + p.off);
+                d
+            }
+            Base::Ptr(s) if p.off == 0 => s,
+            Base::Ptr(s) => {
+                let d = self.tmp(TY_PTR);
+                self.b.imm(OP_ADDI, TY_I64, d, s, p.off);
+                d
+            }
+        }
+    }
+
+    pub fn ld(&mut self, p: Pl, ty: u8) -> Slot {
+        let sz = tsize(ty);
+        let d = self.tmp(ty);
+        match p.b {
+            Base::Fr(o) if (o + p.off) % sz == 0 && o + p.off + sz <= reach(ty) => self.b.copy(ty, d, o + p.off),
+            Base::Ptr(s) if p.off % sz == 0 && p.off / sz < 4096 => self.b.load(ty, d, s, p.off),
+            _ => {
+                let a = self.addr(p);
+                self.b.load(ty, d, a, 0);
+            }
+        }
+        d
+    }
+
+    pub fn st(&mut self, p: Pl, ty: u8, v: Slot) {
+        let sz = tsize(ty);
+        match p.b {
+            Base::Fr(o) if (o + p.off) % sz == 0 && o + p.off + sz <= reach(ty) => self.b.copy(ty, o + p.off, v),
+            Base::Ptr(s) if p.off % sz == 0 && p.off / sz < 4096 => self.b.store(ty, s, v, p.off),
+            _ => {
+                let a = self.addr(p);
+                self.b.store(ty, a, v, 0);
+            }
+        }
+    }
+
+    /// `n` bytes from `src` to `dst` (non-overlapping).
+    pub fn copy(&mut self, dst: Pl, src: Pl, n: u32) {
+        if n == 0 {
+            return;
+        }
+        if let (Base::Fr(a), Base::Fr(b)) = (dst.b, src.b) {
+            let (a, b) = (a + dst.off, b + src.off);
+            if a < 4096 && b < 4096 && n <= 32768 {
+                self.b.op(OP_COPYN, TY_I8, 0, a, b, n);
+                return;
+            }
+        }
+        let (d, s) = (self.addr(dst), self.addr(src));
+        self.b.op(OP_MEMCPY, TY_I8, 0, d, s, n);
+    }
+
+    pub fn zero(&mut self, p: Pl, n: u32) {
+        let mut off = 0;
+        let z = self.konst(TY_I64, 0);
+        while off + 8 <= n {
+            self.st(p.at(off), TY_I64, z);
+            off += 8;
+        }
+        while off < n {
+            let z8 = self.konst(TY_I8, 0);
+            self.st(p.at(off), TY_I8, z8);
+            off += 1;
+        }
+    }
+
+    /// A pointer slot as the base of a place.
+    pub fn deref_slot(&self, ptr: Slot) -> Pl {
+        Pl { b: Base::Ptr(ptr), off: 0, meta: None }
+    }
+
+    /// Loads the 16 bytes of a fat pointer value at `p` into `(data, meta)` slots.
+    pub fn load_fat(&mut self, p: Pl) -> (Slot, Slot) {
+        (self.ld(p, TY_PTR), self.ld(p.at(8), TY_I64))
+    }
+
+    pub fn store_fat(&mut self, p: Pl, data: Slot, meta: Slot) {
+        self.st(p, TY_PTR, data);
+        self.st(p.at(8), TY_I64, meta);
+    }
+
+    pub fn ok_unit(&self) -> R<()> {
+        Ok(())
+    }
+}

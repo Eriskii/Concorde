@@ -1,0 +1,280 @@
+//! Place expressions: locals, captures, statics, fields, indexing, dereferences.
+
+use crate::R;
+use crate::expr::V;
+use crate::fx::{Base, Fx, Pl};
+use concorde_check::ast::k;
+use concorde_check::capture_place::{PK, VALUE};
+use concorde_codegen::ir::Slot;
+use concorde_codegen::opcodes::*;
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::tk;
+
+impl Fx<'_, '_, '_> {
+    pub fn place_raw(&mut self, n: u32) -> R<(Pl, u32)> {
+        match self.nk(n) {
+            k::E_PAREN => {
+                let st = self.adjusted(self.kids(n)[0])?;
+                self.into_place(st)
+            }
+            k::E_PATH | k::E_FIELD_INIT => {
+                let r = self.tb.body.res[n as usize];
+                match res::class(r) {
+                    res::LOCAL => self.local_place(res::payload(r)),
+                    res::DEF if self.cx.w.kind(res::payload(r)) == dk::STATIC => self.static_place(res::payload(r)),
+                    _ => Err("path is not a place".into()),
+                }
+            }
+            k::E_FIELD | k::E_TUPLE_FIELD => {
+                if let Some(c) = self.capture_exact(n)? {
+                    return Ok(c);
+                }
+                let base = self.kids(n)[0];
+                let st = self.adjusted(base)?;
+                let (bp, bt) = self.into_place(st)?;
+                let ft = self.nty(n)?;
+                let fi = self.field_index(n, bt)?;
+                let tl = self.tl(bt)?;
+                let off = self.field_off(&tl, 0, fi)?;
+                // A field of a (possibly unsized) tail keeps the metadata.
+                let p = Pl { meta: if self.cx.is_unsized(ft) { bp.meta } else { None }, ..bp.at(off) };
+                let p = if p.meta.is_none() && bp.meta.is_some() && self.cx.is_unsized(ft) {
+                    Pl { meta: bp.meta, ..p }
+                } else {
+                    p
+                };
+                Ok((p, ft))
+            }
+            k::E_INDEX => self.index_place(n),
+            k::E_UNARY => {
+                if let Some(c) = self.capture_exact(n)? {
+                    return Ok(c);
+                }
+                let op = self.kids(n)[0];
+                let st = self.adjusted(op)?;
+                let (v, t) = self.state_value(st, Some(op))?;
+                if let Some(pt) = self.cx.pointee(t) {
+                    let (d, m) = self.ptr_parts(v, t)?;
+                    return Ok((Pl { b: Base::Ptr(d), off: 0, meta: m }, pt));
+                }
+                let tl = self.tl(t)?;
+                let pl = self.v_place(v, &tl);
+                let (target, p2) = self.overloaded_deref(pl, t, false)?;
+                Ok((p2, target))
+            }
+            kd => Err(format!("{} is not a place", concorde_check::ast::k::kind_name(kd))),
+        }
+    }
+
+    fn field_index(&mut self, n: u32, bt: u32) -> R<usize> {
+        if self.nk(n) == k::E_TUPLE_FIELD {
+            return Ok(self.tb.body.litval[n as usize] as usize);
+        }
+        let name = self.tb.body.payload[n as usize];
+        if self.cx.tkind(bt) != tk::ADT {
+            return Err("named field of a non-ADT".into());
+        }
+        let def = self.cx.ent(bt)[1];
+        let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+        fields
+            .iter()
+            .position(|&f| self.cx.w.defs[f as usize].name == name)
+            .ok_or_else(|| format!("no field in {}", self.cx.show(bt)))
+    }
+
+    pub fn local_place(&mut self, var: u32) -> R<(Pl, u32)> {
+        if let Some(&(p, t)) = self.locals.get(&var) {
+            return Ok((p, t));
+        }
+        if self.clo.is_some() {
+            if let Some(c) = self.capture_place(var, &[])? {
+                return Ok(c);
+            }
+        }
+        Err(format!("unbound local (node {var})"))
+    }
+
+    /// The path of a place expression made of a local, fields and builtin dereferences.
+    fn chain_of_named(&mut self, n: u32) -> Option<(u32, Vec<PK>)> {
+        match self.nk(n) {
+            k::E_PATH | k::E_FIELD_INIT => {
+                let r = self.tb.body.res[n as usize];
+                (res::class(r) == res::LOCAL).then(|| (res::payload(r), vec![]))
+            }
+            k::E_PAREN => {
+                let c = self.kids(n)[0];
+                self.chain_of_named(c)
+            }
+            k::E_FIELD | k::E_TUPLE_FIELD => {
+                let base = self.kids(n)[0];
+                let (v, mut p) = self.chain_of_named(base)?;
+                for a in self.tb.adj.get(&base).into_iter().flatten() {
+                    match a {
+                        concorde_check::cx::Adj::Deref { overloaded: false } => p.push(PK::Deref),
+                        _ => return None,
+                    }
+                }
+                let idx = if self.nk(n) == k::E_TUPLE_FIELD {
+                    self.tb.body.litval[n as usize] as usize
+                } else {
+                    let bt = self.ety(base).ok()?;
+                    self.field_index(n, bt).ok()?
+                };
+                p.push(PK::Field(idx as u32, 0));
+                Some((v, p))
+            }
+            k::E_UNARY if self.fl(n) & 3 == k::U_DEREF => {
+                let c = self.kids(n)[0];
+                let (v, mut p) = self.chain_of_named(c)?;
+                p.push(PK::Deref);
+                Some((v, p))
+            }
+            _ => None,
+        }
+    }
+
+    /// A capture of the enclosing closure that is exactly the place `n`.
+    fn capture_exact(&mut self, n: u32) -> R<Option<(Pl, u32)>> {
+        if self.clo.is_none() {
+            return Ok(None);
+        }
+        let Some((var, projs)) = self.chain_of_named(n) else { return Ok(None) };
+        self.capture_place(var, &projs)
+    }
+
+    /// The place of the capture of `var` with exactly `projs`.
+    pub fn capture_place(&mut self, var: u32, projs: &[PK]) -> R<Option<(Pl, u32)>> {
+        let Some(clo) = &self.clo else { return Ok(None) };
+        let Some(i) = clo.info.caps.iter().position(|c| c.var == var && c.projs == projs) else { return Ok(None) };
+        let (kind, place_ty, field_ty) = (clo.info.caps[i].kind, clo.info.caps[i].place_ty, clo.info.caps[i].field_ty);
+        let (env, off) = (clo.env_ptr, clo.offs[i]);
+        let pt = self.mono(place_ty)?;
+        let field = Pl { b: Base::Ptr(env), off, meta: None };
+        if kind == VALUE {
+            Ok(Some((field, pt)))
+        } else {
+            let _ = field_ty;
+            let p = self.ld(field, TY_PTR);
+            Ok(Some((Pl { b: Base::Ptr(p), off: 0, meta: None }, pt)))
+        }
+    }
+
+    pub fn static_place(&mut self, def: u32) -> R<(Pl, u32)> {
+        let t = self.cx.static_ty(def)?;
+        let off = self.cx.static_data(self.b.m, def, t)?;
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, t))
+    }
+
+    fn index_place(&mut self, n: u32) -> R<(Pl, u32)> {
+        let kids = self.kids(n);
+        let st = self.adjusted(kids[0])?;
+        let (bp, bt) = self.into_place(st)?;
+        let it = self.ety(kids[1])?;
+        let usize_idx = self.cx.tkind(it) == tk::UINT && self.cx.ent(it)[1] == 5;
+        let bk = self.cx.tkind(bt);
+        if usize_idx && matches!(bk, tk::ARRAY | tk::SLICE) {
+            let (iv, _) = self.expr_t(kids[1])?;
+            let idx = self.sc(iv, TY_I64)?;
+            let et = self.nty(n)?;
+            let len = if bk == tk::ARRAY {
+                let (_, l) = self.array_parts(bt)?;
+                self.konst(TY_I64, l)
+            } else {
+                bp.meta.ok_or("slice place without a length")?
+            };
+            let pb = self.panic_target();
+            self.b.jmp_cmp(OP_JMP_ULE, TY_I64, len, idx, pb);
+            let tl = self.tl(et)?;
+            let base = self.addr(bp);
+            let p = self.scaled_ptr(base, idx, tl.size);
+            return Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, et));
+        }
+        // Overloaded: `*Index::index(&base, idx)`.
+        let (iv, _) = self.expr_t(kids[1])?;
+        let et = self.nty(n)?;
+        let want_mut = self.is_mut_context(n);
+        let r = self.index_call(bp, bt, iv, it, et, want_mut)?;
+        Ok((r, et))
+    }
+
+    /// Whether the place expression `n` is being written or mutably borrowed (decides `IndexMut` and `DerefMut`).
+    pub fn is_mut_context(&self, n: u32) -> bool {
+        let p = self.tb.body.parent[n as usize];
+        if p == u32::MAX {
+            return false;
+        }
+        match self.nk(p) {
+            k::E_ASSIGN | k::E_ASSIGN_OP => self.kids(p)[0] == n,
+            k::E_REF => self.fl(p) & k::F_REF_MUT != 0,
+            k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_PAREN => self.kids(p)[0] == n && self.is_mut_context(p),
+            _ => self
+                .tb
+                .adj
+                .get(&n)
+                .is_some_and(|a| a.iter().any(|x| matches!(x, concorde_check::cx::Adj::Borrow { mutable: true }))),
+        }
+    }
+
+    pub fn scaled_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
+        let d = self.tmp(TY_PTR);
+        if size.is_power_of_two() && size <= 16 {
+            self.b.op(OP_PTRIDX, TY_I64, size.trailing_zeros() as u16, d, base, idx);
+        } else {
+            let sz = self.konst(TY_I64, size as u64);
+            let off = self.tmp(TY_I64);
+            self.b.bin(OP_MUL, TY_I64, off, idx, sz);
+            self.b.bin(OP_ADD, TY_I64, d, base, off);
+        }
+        d
+    }
+
+    pub fn path_value(&mut self, n: u32) -> R<V> {
+        let r = self.tb.body.res[n as usize];
+        let t = self.nty(n)?;
+        if let Some((d, a)) = self.tb.callee.get(&n).cloned() {
+            if matches!(self.cx.w.kind(d), dk::CONST | dk::ASSOC_CONST) {
+                let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
+                return self.const_inst(d, args, t);
+            }
+        }
+        match res::class(r) {
+            res::DEF => {
+                let d = res::payload(r);
+                match self.cx.w.kind(d) {
+                    dk::FN | dk::ASSOC_FN => Ok(V::Zst),
+                    dk::CONST | dk::ASSOC_CONST => self.const_value(d, n, t),
+                    dk::STRUCT | dk::VARIANT => self.unit_ctor_or_fn(d, t),
+                    kd => Err(format!("path to def kind {kd}")),
+                }
+            }
+            res::SELF_CTOR => {
+                let d = self.cx.ent(t)[1];
+                self.unit_ctor_or_fn(d, t)
+            }
+            c => Err(format!("path class {c}")),
+        }
+    }
+
+    /// A unit struct / variant value; a tuple constructor used as a fn item is a zero-sized value.
+    fn unit_ctor_or_fn(&mut self, d: u32, t: u32) -> R<V> {
+        if self.cx.tkind(t) == tk::FN_DEF {
+            return Ok(V::Zst);
+        }
+        let (adt_t, vi) = (t, self.variant_of_def(d));
+        let tl = self.tl(adt_t)?;
+        let p = self.obj(tl.size, tl.align);
+        self.set_variant(p, adt_t, vi)?;
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn variant_of_def(&self, d: u32) -> usize {
+        if self.cx.w.kind(d) == dk::VARIANT {
+            let en = self.cx.w.parent(d);
+            self.cx.f.variants.get(&en).and_then(|v| v.iter().position(|&x| x == d)).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}

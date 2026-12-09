@@ -1,0 +1,16 @@
+[package]
+name = "concorde-lower"
+version = "0.1.0"
+description = "Lowering: typed bodies straight to codegen IR per instance, mono worklist, layouts, drops (CPU, M1)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+concorde-gpu.workspace = true
+concorde-codegen = { path = "../concorde-codegen" }
+concorde-check = { path = "../concorde-check" }
+concorde-layout = { path = "../concorde-layout" }
+concorde-ty = { path = "../concorde-ty" }
+concorde-resolve = { path = "../concorde-resolve" }
+concorde-syntax = { path = "../concorde-syntax" }

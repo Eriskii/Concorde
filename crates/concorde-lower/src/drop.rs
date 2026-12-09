@@ -1,0 +1,242 @@
+//! Drops: flags, scope exits, temporaries, and drop glue instances.
+
+use crate::R;
+use crate::fx::{DropEnt, Fx, Pl};
+use crate::inst::{Key, kind};
+use concorde_check::ast::k;
+use concorde_check::typed::TypedBody;
+use concorde_codegen::ir::{FuncId, ModuleBuf};
+use concorde_codegen::opcodes::*;
+use concorde_layout::data::Variants;
+use concorde_layout::tycx::Kind;
+use concorde_resolve::consts::res;
+use concorde_ty::solve_cpu::Instance;
+
+impl Fx<'_, '_, '_> {
+    /// A fresh local for binding node `node` of type `ty`; types that need drop get a flag and a scope entry.
+    pub fn declare_local(&mut self, node: u32, ty: u32) -> R<Pl> {
+        let tl = self.tl(ty)?;
+        let pl = self.obj(tl.size, tl.align);
+        self.locals.insert(node, (pl, ty));
+        if self.cx.needs_drop(ty) {
+            let flag = self.flag_slot();
+            self.lflag.insert(node, flag);
+            self.scopes.last_mut().unwrap().push(DropEnt { pl, ty, flag });
+        }
+        Ok(pl)
+    }
+
+    pub fn set_local_flag(&mut self, node: u32) {
+        if let Some(&f) = self.lflag.get(&node) {
+            let one = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, f, one);
+        }
+    }
+
+    fn root_local(&self, n: u32) -> Option<u32> {
+        let mut c = n;
+        loop {
+            match self.nk(c) {
+                k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD => c = self.kids(c)[0],
+                k::E_PATH => {
+                    let r = self.tb.body.res[c as usize];
+                    return (res::class(r) == res::LOCAL).then(|| res::payload(r));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// A value was moved out of the place named by expression `n`: its local is not dropped any more (siblings of a
+    /// partially moved field leak, a documented approximation).
+    pub fn note_move(&mut self, n: u32) {
+        if let Some(v) = self.root_local(n) {
+            if let Some(&f) = self.lflag.get(&v) {
+                let z = self.konst(TY_I8, 0);
+                self.b.copy(TY_I8, f, z);
+            }
+        }
+    }
+
+    pub fn set_flag_for(&mut self, lhs: u32) {
+        if self.nk(lhs) == k::E_PATH {
+            if let Some(v) = self.root_local(lhs) {
+                self.set_local_flag(v);
+            }
+        }
+    }
+
+    /// Drops the old value of an assignment target (only if initialized, for a local with a flag).
+    pub fn drop_assigned(&mut self, lhs: u32, pl: Pl, ty: u32) -> R<()> {
+        if self.nk(lhs) == k::E_PATH {
+            if let Some(v) = self.root_local(lhs) {
+                if let Some(&flag) = self.lflag.get(&v) {
+                    return self.drop_ent(DropEnt { pl, ty, flag });
+                }
+            }
+        }
+        self.drop_value(pl, ty)
+    }
+
+    pub fn reg_temp(&mut self, pl: Pl, ty: u32) {
+        let flag = self.flag_slot();
+        let one = self.konst(TY_I8, 1);
+        self.b.copy(TY_I8, flag, one);
+        let e = DropEnt { pl, ty, flag };
+        if self.extending {
+            self.scopes.last_mut().unwrap().push(e);
+        } else {
+            self.temps.push(e);
+        }
+    }
+
+    pub fn flush_temps(&mut self, mark: usize) -> R<()> {
+        while self.temps.len() > mark {
+            let e = self.temps.pop().unwrap();
+            self.drop_ent(e)?;
+        }
+        Ok(())
+    }
+
+    /// `if flag { flag = 0; drop_in_place(place) }`
+    pub fn drop_ent(&mut self, e: DropEnt) -> R<()> {
+        let skip = self.b.new_block();
+        self.b.jmp_z(e.flag, skip);
+        let z = self.konst(TY_I8, 0);
+        self.b.copy(TY_I8, e.flag, z);
+        self.drop_value(e.pl, e.ty)?;
+        self.enter(skip);
+        Ok(())
+    }
+
+    /// Runs the drop glue of the value at `pl`.
+    pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
+        if !self.cx.needs_drop(ty) {
+            return Ok(());
+        }
+        let f = self.cx.func_id(self.b.m, Key { kind: kind::DROP, def: ty, args: vec![] });
+        let a = self.addr(pl);
+        match pl.meta {
+            Some(m) => self.b.call(f, &[(TY_PTR, a), (TY_I64, m)], None),
+            None => self.b.call(f, &[(TY_PTR, a)], None),
+        };
+        Ok(())
+    }
+
+    pub fn lower_drop_glue(cx: &mut crate::cx::Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let t = key.def;
+        let unsized_ = cx.is_unsized(t);
+        let tb = std::rc::Rc::new(TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, vec![]);
+        fx.ret_ty = concorde_ty::consts::ty::UNIT;
+        let (p, meta) = if unsized_ {
+            let s = fx.b.params(&[TY_PTR, TY_I64]);
+            (s[0], Some(s[1]))
+        } else {
+            (fx.b.params(&[TY_PTR])[0], None)
+        };
+        fx.begin_body();
+        let pl = Pl { b: crate::fx::Base::Ptr(p), off: 0, meta };
+        fx.drop_fields(pl, t)?;
+        fx.b.ret();
+        fx.b.block();
+        fx.finish();
+        Ok(())
+    }
+
+    /// `Drop::drop` (if implemented) and then the fields.
+    fn drop_fields(&mut self, pl: Pl, t: u32) -> R<()> {
+        if self.cx.has_drop_impl(t) {
+            let drop_tr = self.cx.w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
+            let m = self.cx.w.trait_fns.get(&drop_tr).and_then(|v| v.first().copied()).ok_or("Drop::drop")?;
+            let Instance::Item { def, args } = self.cx.lc.tcx.solver.resolve_instance(m, &[t], 0) else {
+                return Err("Drop impl not resolved".into());
+            };
+            let f = self.cx.func_id(self.b.m, Key::item(def, args));
+            let a = self.addr(pl);
+            match pl.meta {
+                Some(mm) => self.b.call(f, &[(TY_PTR, a), (TY_I64, mm)], None),
+                None => self.b.call(f, &[(TY_PTR, a)], None),
+            };
+        }
+        match self.cx.kind_of(t) {
+            Kind::Adt(a) => {
+                let tl = self.tl(t)?;
+                let multi = matches!(tl.l.variants, Variants::Multiple { .. });
+                let idx = if multi { Some(self.variant_index(pl, t)?) } else { None };
+                let end = self.b.new_block();
+                for (vi, fs) in a.variants.iter().enumerate() {
+                    if !fs.iter().any(|&f| self.cx.needs_drop(f)) {
+                        continue;
+                    }
+                    let next = self.b.new_block();
+                    if let Some(i) = idx {
+                        let c = self.konst(TY_I64, vi as u64);
+                        self.b.jmp_cmp(OP_JMP_NE, TY_I64, i, c, next);
+                    }
+                    for (fi, &ft) in fs.iter().enumerate() {
+                        if self.cx.needs_drop(ft) {
+                            let fp = self.field_pl(pl, t, vi, fi)?;
+                            let fp = if self.cx.is_unsized(ft) { Pl { meta: pl.meta, ..fp } } else { fp };
+                            self.drop_value(fp, ft)?;
+                        }
+                    }
+                    self.goto(end);
+                    self.b.place(next);
+                }
+                self.enter(end);
+            }
+            Kind::Tuple(v) | Kind::Closure(v) => {
+                for (fi, &ft) in v.iter().enumerate() {
+                    if self.cx.needs_drop(ft) {
+                        let fp = self.field_pl(pl, t, 0, fi)?;
+                        self.drop_value(fp, ft)?;
+                    }
+                }
+            }
+            Kind::Array(e, n) => {
+                let etl = self.tl(e)?;
+                self.drop_elems(pl, e, etl.size, None, n.unwrap_or(0))?;
+            }
+            Kind::Slice(e) => {
+                let etl = self.tl(e)?;
+                self.drop_elems(pl, e, etl.size, pl.meta, 0)?;
+            }
+            Kind::Dyn => {
+                let vt = pl.meta.ok_or("dyn drop without a vtable")?;
+                let f = self.vtable_fn(vt, 0);
+                let z = self.konst(TY_I64, 0);
+                let skip = self.b.new_block();
+                self.b.jmp_cmp(OP_JMP_EQ, TY_I64, f, z, skip);
+                let a = self.addr(pl);
+                self.b.call_ind(f, &[(TY_PTR, a)], None);
+                self.enter(skip);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn drop_elems(&mut self, pl: Pl, e: u32, size: u32, len: Option<concorde_codegen::ir::Slot>, n: u64) -> R<()> {
+        let len = match len {
+            Some(l) => l,
+            None => self.konst(TY_I64, n),
+        };
+        let base = self.addr(pl);
+        let i = self.b.slot(TY_I64);
+        let z = self.konst(TY_I64, 0);
+        self.b.copy(TY_I64, i, z);
+        let one = self.konst(TY_I64, 1);
+        let (head, body, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
+        self.enter(head);
+        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, i, len, body);
+        self.goto(done);
+        self.b.place(body);
+        let p = self.scaled_ptr(base, i, size);
+        self.drop_value(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, e)?;
+        self.b.bin(OP_ADD, TY_I64, i, i, one);
+        self.goto(head);
+        self.b.place(done);
+        Ok(())
+    }
+}

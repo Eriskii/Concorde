@@ -1,0 +1,260 @@
+//! Statements, `let`, `match`, `for`.
+
+use crate::R;
+use crate::expr::V;
+use crate::fx::{Fx, LoopCx};
+use concorde_check::ast::{NONE, k};
+use concorde_codegen::ir::Block;
+use concorde_codegen::opcodes::*;
+use concorde_ty::consts::tk;
+
+impl Fx<'_, '_, '_> {
+    pub fn stmt(&mut self, c: u32) -> R<()> {
+        let mark = self.temps.len();
+        match self.nk(c) {
+            k::STMT_LET => self.let_stmt(c)?,
+            k::STMT_EXPR | k::STMT_SEMI => {
+                let e = self.kids(c)[0];
+                let (v, t) = self.expr_t(e)?;
+                if self.cx.needs_drop(t) && !matches!(v, V::Zst) {
+                    let tl = self.tl(t)?;
+                    let p = self.v_place(v, &tl);
+                    self.reg_temp(p, t);
+                }
+            }
+            kd => return Err(format!("unsupported statement {}", concorde_check::ast::k::kind_name(kd))),
+        }
+        self.flush_temps(mark)
+    }
+
+    fn let_stmt(&mut self, c: u32) -> R<()> {
+        let kids = self.kids(c);
+        let fl = self.fl(c);
+        let pat = kids[0];
+        let mut idx = 1;
+        if fl & k::F_HAS_TY != 0 {
+            idx += 1;
+        }
+        let init = if fl & k::F_LET_INIT != 0 { Some(kids[idx]) } else { None };
+        let else_blk = if fl & k::F_LET_ELSE != 0 { Some(*kids.last().unwrap()) } else { None };
+        let ty = self.tb.pexp[pat as usize];
+        let ty = if ty == 0 { self.nty(pat)? } else { self.mono(ty)? };
+        let simple = self.nk(pat) == k::PAT_IDENT
+            && self.tb.body.res[pat as usize] == 0
+            && self.fl(pat) & k::F_HAS_SUB == 0
+            && self.binding_mode(pat, ty)? == 0;
+        if simple {
+            let pl = self.declare_local(pat, ty)?;
+            if let Some(e) = init {
+                let ext = matches!(
+                    self.nk(e),
+                    k::E_REF | k::E_STRUCT | k::E_TUPLE | k::E_ARRAY | k::E_CAST | k::E_BLOCK | k::E_PAREN
+                );
+                self.extending = ext;
+                let r = self.expr_to(e, pl);
+                self.extending = false;
+                r?;
+                self.set_local_flag(pat);
+            }
+            return Ok(());
+        }
+        let e = init.ok_or("`let` with a pattern needs an initializer")?;
+        let origin = self.scrutinee_origin(e);
+        let mark = self.temps.len();
+        self.extending = true;
+        let st = self.adjusted(e);
+        self.extending = false;
+        let (pl, t) = self.into_place(st?)?;
+        let origin = origin.or_else(|| self.temp_origin(mark));
+        match else_blk {
+            Some(eb) => {
+                let fail = self.b.new_block();
+                let ok = self.b.new_block();
+                self.test_pat(pat, pl, t, fail)?;
+                self.goto(ok);
+                self.b.place(fail);
+                self.expr_into(eb, None)?;
+                self.b.trap();
+                self.b.block();
+                self.b.place(ok);
+            }
+            None => {}
+        }
+        self.bind_pat(pat, pl, t, origin)
+    }
+
+    pub fn match_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let (dst, tl) = self.result_dst(t)?;
+        let kids = self.kids(n);
+        let scr = kids[0];
+        let origin = self.scrutinee_origin(scr);
+        let mark = self.temps.len();
+        let st = self.adjusted(scr)?;
+        let (pl, sty) = self.into_place(st)?;
+        let origin = origin.or_else(|| self.temp_origin(mark));
+        let end = self.b.new_block();
+        let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
+        for arm in arms {
+            let ak = self.kids(arm);
+            let (pat, body) = (ak[0], *ak.last().unwrap());
+            let next = self.b.new_block();
+            self.test_pat(pat, pl, sty, next)?;
+            self.push_scope();
+            self.bind_pat(pat, pl, sty, origin)?;
+            if self.fl(arm) & k::F_HAS_GUARD != 0 {
+                let ok = self.b.new_block();
+                self.cond_jump(ak[1], ok, next)?;
+                self.b.place(ok);
+            }
+            self.expr_into(body, dst)?;
+            self.pop_scope()?;
+            self.goto(end);
+            self.b.place(next);
+        }
+        self.b.trap();
+        self.b.block();
+        self.b.place(end);
+        Ok(self.finish_result(dst, &tl))
+    }
+
+    /// `for pat in iter { body }`: a counter loop for integer ranges, `IntoIterator` / `Iterator::next` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_loop(
+        &mut self,
+        n: u32,
+        label: u32,
+        kids: &[u32],
+        done: Block,
+        head: Block,
+        dst: Option<crate::fx::Pl>,
+        tl: std::rc::Rc<crate::ty::TL>,
+    ) -> R<V> {
+        let (pat, iter, body) = (kids[0], kids[1], kids[2]);
+        let depth = self.scopes.len();
+        let mut inner = iter;
+        while self.nk(inner) == k::E_PAREN {
+            inner = self.kids(inner)[0];
+        }
+        if self.nk(inner) == k::E_RANGE
+            && self.fl(inner) & (k::F_RANGE_LO | k::F_RANGE_HI) == (k::F_RANGE_LO | k::F_RANGE_HI)
+        {
+            let ik = self.kids(inner);
+            let et = self.ety(ik[0])?;
+            if let Some((ir, signed)) = self.tint(et) {
+                if ir != TY_I128 && self.cx.tkind(et) != tk::CHAR && !self.tb.adj.contains_key(&iter) {
+                    let incl = self.fl(inner) & k::F_RANGE_INCL != 0;
+                    return self.for_range(
+                        n,
+                        label,
+                        (pat, incl),
+                        (ik[0], ik[1]),
+                        body,
+                        (et, ir, signed),
+                        (done, head),
+                        depth,
+                        dst,
+                        tl,
+                    );
+                }
+            }
+        }
+        let (iv, it) = self.expr_t(iter)?;
+        let lang = self.cx.sess.lang.clone();
+        let into_iter = self.cx.trait_fn(lang.into_iterator, "into_iter")?;
+        let alias = self.cx.tcx().alias(lang.into_iter_into_iter, &[it]);
+        let iter_ty = self.cx.norm(alias)?;
+        let ivv = self.call_def(into_iter, vec![it], vec![(iv, it)], iter_ty)?;
+        let itl = self.tl(iter_ty)?;
+        let ip = self.v_place(ivv, &itl);
+        let next = self.cx.trait_fn(lang.iterator, "next")?;
+        let ialias = self.cx.tcx().alias(lang.iter_item, &[iter_ty]);
+        let item_ty = self.cx.norm(ialias)?;
+        let opt_ty = self.cx.tcx().adt(lang.option, &[item_ty]);
+        let mref = self.cx.tcx().mk(tk::REF_MUT, iter_ty, 0);
+        self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: None, depth, node: n });
+        self.enter(head);
+        let ia = self.addr(ip);
+        let ov = self.call_def(next, vec![iter_ty], vec![(V::Sc(ia, TY_PTR), mref)], opt_ty)?;
+        let otl = self.tl(opt_ty)?;
+        let op = self.v_place(ov, &otl);
+        let vi = self.variant_index(op, opt_ty)?;
+        let one = self.konst(TY_I64, 1);
+        self.b.jmp_cmp(OP_JMP_NE, TY_I64, vi, one, done);
+        let payload = self.field_pl(op, opt_ty, 1, 0)?;
+        self.push_scope();
+        let fail = self.b.new_block();
+        self.test_pat(pat, payload, item_ty, fail)?;
+        self.bind_pat(pat, payload, item_ty, None)?;
+        self.expr_into(body, None)?;
+        self.pop_scope()?;
+        self.goto(head);
+        self.b.place(fail);
+        self.b.trap();
+        self.b.block();
+        self.loops.pop();
+        self.b.place(done);
+        // The iterator is dropped after the loop.
+        if self.cx.needs_drop(iter_ty) {
+            self.drop_value(ip, iter_ty)?;
+        }
+        Ok(self.finish_result(dst, &tl))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_range(
+        &mut self,
+        n: u32,
+        label: u32,
+        (pat, incl): (u32, bool),
+        (lo, hi): (u32, u32),
+        body: u32,
+        (et, ir, signed): (u32, u8, bool),
+        (done, head): (Block, Block),
+        depth: usize,
+        dst: Option<crate::fx::Pl>,
+        tl: std::rc::Rc<crate::ty::TL>,
+    ) -> R<V> {
+        let (lv, _) = self.expr_t(lo)?;
+        let (hv, _) = self.expr_t(hi)?;
+        let (ls, hs) = (self.sc(lv, ir)?, self.sc(hv, ir)?);
+        let i = self.b.slot(ir);
+        self.b.copy(ir, i, ls);
+        let hi_s = self.b.slot(ir);
+        self.b.copy(ir, hi_s, hs);
+        let cont = self.b.new_block();
+        self.loops.push(LoopCx { label, brk: done, cont: Some(cont), res: None, depth, node: n });
+        let ipl = self.obj(crate::place::tsize(ir), crate::place::tsize(ir));
+        let (lt, le) = if signed { (OP_JMP_SLT, OP_JMP_SLE) } else { (OP_JMP_ULT, OP_JMP_ULE) };
+        let body_blk = self.b.new_block();
+        self.enter(head);
+        // Continue while `i < hi` (or `i <= hi`).
+        self.b.jmp_cmp(if incl { le } else { lt }, ir, i, hi_s, body_blk);
+        self.goto(done);
+        self.b.place(body_blk);
+        self.st(ipl, ir, i);
+        self.push_scope();
+        let fail = self.b.new_block();
+        self.test_pat(pat, ipl, et, fail)?;
+        self.bind_pat(pat, ipl, et, None)?;
+        self.expr_into(body, None)?;
+        self.pop_scope()?;
+        self.goto(cont);
+        self.b.place(fail);
+        self.b.trap();
+        self.b.block();
+        self.b.place(cont);
+        if incl {
+            // Stop after the last value (no wrap-around at the type's maximum).
+            self.b.jmp_cmp(OP_JMP_EQ, ir, i, hi_s, done);
+        }
+        self.b.imm(OP_ADDI, ir, i, i, 1);
+        self.goto(head);
+        self.loops.pop();
+        self.b.place(done);
+        Ok(self.finish_result(dst, &tl))
+    }
+}
+
+#[allow(dead_code)]
+const _N: u32 = NONE;

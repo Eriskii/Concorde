@@ -1,0 +1,195 @@
+//! Closures: construction (captures as fields) and closure body instances.
+
+use crate::R;
+use crate::abi::Abi;
+use crate::cx::Cx;
+use crate::expr::V;
+use crate::fx::{Base, CloEnv, DropEnt, Fx, Pl};
+use crate::inst::Key;
+use concorde_check::ast::k;
+use concorde_check::capture_place::{PK, VALUE};
+use concorde_codegen::ir::{FuncId, ModuleBuf};
+use concorde_codegen::opcodes::*;
+use concorde_layout::tycx::Kind;
+use concorde_ty::consts::tk;
+
+impl Fx<'_, '_, '_> {
+    /// The place named by a captured variable and projections, as seen from the function being lowered.
+    fn chain_place(&mut self, var: u32, projs: &[PK]) -> R<(Pl, u32)> {
+        let mut start = None;
+        if self.clo.is_some() {
+            for kk in (0..=projs.len()).rev() {
+                if let Some(c) = self.capture_place(var, &projs[..kk])? {
+                    start = Some((c, kk));
+                    break;
+                }
+            }
+        }
+        let ((mut pl, mut ty), from) = match start {
+            Some(x) => x,
+            None => (self.local_place(var)?, 0),
+        };
+        for p in &projs[from..] {
+            match *p {
+                PK::Deref => {
+                    let pt = self.cx.pointee(ty).ok_or("capture deref of a non-pointer")?;
+                    let d = self.ld(pl, TY_PTR);
+                    pl = Pl { b: Base::Ptr(d), off: 0, meta: None };
+                    ty = pt;
+                }
+                PK::Field(i, v) => {
+                    let tys = self.field_tys(ty, v as usize)?;
+                    pl = self.field_pl(pl, ty, v as usize, i as usize)?;
+                    ty = tys[i as usize];
+                }
+                _ => return Err("capture projection".into()),
+            }
+        }
+        Ok((pl, ty))
+    }
+
+    pub fn closure_expr(&mut self, n: u32) -> R<V> {
+        let t = self.nty(n)?;
+        let tl = self.tl(t)?;
+        let cl = self.tb.closures.iter().find(|c| c.node == n).cloned().ok_or("closure without capture info")?;
+        let p = self.obj(tl.size, tl.align);
+        for (i, cap) in cl.caps.iter().enumerate() {
+            let fp = self.field_pl(p, t, 0, i)?;
+            let (src, sty) = self.chain_place(cap.var, &cap.projs)?;
+            if cap.kind == VALUE {
+                let stl = self.tl(sty)?;
+                self.copy(fp, src, stl.size);
+                if self.cx.needs_drop(sty) {
+                    if let Some(&f) = self.lflag.get(&cap.var) {
+                        let z = self.konst(TY_I8, 0);
+                        self.b.copy(TY_I8, f, z);
+                    }
+                }
+            } else {
+                let a = self.addr(src);
+                self.st(fp, TY_PTR, a);
+            }
+        }
+        Ok(self.load_v(p, &tl))
+    }
+
+    pub fn closure_fn_ptr(&mut self, _t: u32) -> R<concorde_codegen::ir::Slot> {
+        Err("closure to fn pointer coercions are not supported yet".into())
+    }
+
+    pub fn lower_closure(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let (owner, node) = *cx.sess.closures.get(&key.def).ok_or("unknown closure")?;
+        let tb = cx.body_of(owner)?;
+        let cl = tb.closures.iter().find(|c| c.node == node).cloned().ok_or("closure info")?;
+        let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        let ret = fx.mono(cl.ret)?;
+        fx.ret_ty = ret;
+        let cty = fx.mono(cl.ty)?;
+        let ctl = fx.tl(cty)?;
+        let rabi = fx.abi_of_ty(ret)?;
+        let mut ptys = vec![];
+        if rabi == Abi::Ind {
+            ptys.push(TY_PTR);
+        }
+        ptys.push(TY_PTR);
+        let mut pts = vec![];
+        for &p in &cl.params {
+            let t = fx.mono(p)?;
+            let tl = fx.tl(t)?;
+            ptys.push(match Abi::of(&tl) {
+                Abi::Zst => 0xFF,
+                Abi::W8 => TY_I64,
+                Abi::W16 => TY_I128,
+                Abi::Ind => TY_PTR,
+            });
+            pts.push(t);
+        }
+        let real: Vec<u8> = ptys.iter().copied().filter(|&t| t != 0xFF).collect();
+        let slots = fx.b.params(&real);
+        let mut si = 0;
+        if rabi == Abi::Ind {
+            fx.sret = Some(slots[si]);
+            si += 1;
+        }
+        let env_ptr = slots[si];
+        si += 1;
+        let mut offs = vec![];
+        for i in 0..cl.caps.len() {
+            offs.push(fx.field_off(&ctl, 0, i)?);
+        }
+        fx.clo = Some(CloEnv { info: cl.clone(), env_ptr, offs: offs.clone() });
+        fx.begin_body();
+        // A `FnOnce` closure owns its by-value captures.
+        if cl.kind == 2 {
+            for (i, cap) in cl.caps.iter().enumerate() {
+                if cap.kind == VALUE {
+                    let pt = fx.mono(cap.place_ty)?;
+                    if fx.cx.needs_drop(pt) {
+                        let flag = fx.flag_slot();
+                        let one = fx.konst(TY_I8, 1);
+                        fx.b.copy(TY_I8, flag, one);
+                        let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
+                        fx.scopes[0].push(DropEnt { pl, ty: pt, flag });
+                        if cap.projs.is_empty() {
+                            fx.lflag.insert(cap.var, flag);
+                        }
+                    }
+                }
+            }
+        }
+        let kids = fx.kids(node);
+        let params: Vec<u32> = kids.iter().copied().filter(|&c| fx.nk(c) == k::PARAM).collect();
+        for (pn, &t) in params.iter().zip(&pts) {
+            let tl = fx.tl(t)?;
+            let pl = match Abi::of(&tl) {
+                Abi::Zst => fx.obj(0, 1),
+                Abi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
+                _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
+            };
+            if Abi::of(&tl) != Abi::Zst {
+                si += 1;
+            }
+            let pat = fx.kids(*pn)[0];
+            fx.bind_param(pat, pl, t)?;
+        }
+        let body = *kids.last().unwrap();
+        let (v, vt) = fx.expr_t(body)?;
+        fx.emit_return(Some((v, vt)))?;
+        fx.finish();
+        Ok(())
+    }
+
+    /// Binds a parameter pattern to the incoming place (a plain identifier takes the place over).
+    pub fn bind_param(&mut self, pat: u32, pl: Pl, t: u32) -> R<()> {
+        let simple = self.nk(pat) == k::SELF_PARAM
+            || (self.nk(pat) == k::PAT_IDENT
+                && self.tb.body.res[pat as usize] == 0
+                && self.fl(pat) & k::F_HAS_SUB == 0);
+        if simple && (self.nk(pat) == k::SELF_PARAM || self.binding_mode(pat, t)? == 0) {
+            self.locals.insert(pat, (pl, t));
+            if self.cx.needs_drop(t) {
+                let flag = self.flag_slot();
+                let one = self.konst(TY_I8, 1);
+                self.b.copy(TY_I8, flag, one);
+                self.lflag.insert(pat, flag);
+                self.scopes[0].push(DropEnt { pl, ty: t, flag });
+            }
+            return Ok(());
+        }
+        let fail = self.b.new_block();
+        self.test_pat(pat, pl, t, fail)?;
+        self.bind_pat(pat, pl, t, None)?;
+        let cont = self.b.new_block();
+        self.goto(cont);
+        self.b.place(fail);
+        self.b.trap();
+        self.b.block();
+        self.b.place(cont);
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: Kind<u32>) -> u32 {
+    tk::BOOL
+}

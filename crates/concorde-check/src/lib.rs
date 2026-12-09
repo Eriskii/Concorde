@@ -34,4 +34,6 @@ pub mod qpath;
 pub mod result;
 pub mod round;
 pub mod sig;
+pub mod session;
 pub mod stats;
+pub mod typed;

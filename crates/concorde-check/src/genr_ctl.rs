@@ -22,6 +22,13 @@ impl Chk<'_> {
                 let r = self.ref_(ty::STR, false);
                 self.unify(t, r)
             }
+            lit::BYTESTR => {
+                let n = b.litval[n as usize] & 0xFFFF_FFFF;
+                let len = self.const_usize(n);
+                let at = self.mk(concorde_ty::consts::tk::ARRAY, ty::UINT0, len);
+                let r = self.ref_(at, false);
+                self.unify(t, r)
+            }
             lit::CHAR => self.unify(t, ty::CHAR),
             lit::BYTE => self.unify(t, ty::UINT0),
             lit::BOOL => self.unify(t, ty::BOOL),

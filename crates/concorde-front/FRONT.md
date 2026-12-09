@@ -8,7 +8,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | --- | --- | --- |
 | `adapt` | load -> expand | `ExpandInput` columns (copied), compact crate ids (unloaded crates left out), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or in an expansion) to its loaded file through the loader's `(parent module, name)` table |
 | `splice` | expand -> resolve, ty | resolve finds containers by arena contiguity, not by `parent`; so one contiguous range per crate, expansion outputs spliced under the node the call was a child of (after the written children, in rustc's queue order), expanded calls and cfg-dead subtrees dropped, `FILE` roots separate, `ModFile` pairs |
-| `cfgattr` | expand -> ty | `#[cfg_attr(p, repr(C))]` becomes the `ATTR` node `repr` (payload = name, `tok_lo` = its first token) |
+| `cfgattr` | expand -> ty | `#[cfg_attr(p, repr(C))]` becomes the `ATTR` node `repr` (payload = name, `tok_lo` = its first token), applied by the splice to each row it emits |
 | `inputs` | -> resolve, ty | `CrateInfo` (ranges, edition, `no_core`/`no_std`, extern prelude), `WellKnown` and `TyWellKnown` as constants (pre-seeded symbols; `$crate` is `aux == DOLLAR_CRATE`), `Hygiene` (`tok_ctx`, `ctx_crate` from the expander's contexts), token columns for `TokenView` |
 | `macros` | resolve -> expand | path-based macro calls re-resolved with `Resolved::query` in `NS_MACRO`, compared with the expander's own result |
 | `compat` | -> solver, oracles | the harness `Corpus` that `concorde-ty::dump` and `World::build` read, made by moving the uploaded buffers |

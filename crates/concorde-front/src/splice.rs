@@ -12,6 +12,7 @@
 //! It is what a parse of the fully expanded text would give. Token indices are untouched.
 
 use crate::adapt::CrateMap;
+use crate::cfgattr::{self, CfgAttrStats};
 use crate::upload::{self, Dst};
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
@@ -98,6 +99,8 @@ pub struct Merged {
     pub files: Vec<(u32, u32)>,
     pub mod_files: Vec<ModFile>,
     pub n_dead_dropped: usize,
+    /// `cfg_attr` applied to the emitted rows (`cfgattr::row`).
+    pub cfg_attr: CfgAttrStats,
 }
 
 impl Merged {
@@ -262,7 +265,7 @@ fn emit<'a>(c: &(&'a Expander, &'a [u32], &'a [u32], &'a [u64]), ld: &Loaded, fi
 /// Builds the merged arena of everything `ex` expanded, into `cols` (`cap >= ex.arena.len()`). `ld` gives the
 /// files (their order and crates). Two parallel passes over the files: the first counts the nodes of each file's
 /// subtree, the second emits them again straight into their final place (so no big intermediate arrays are made and
-/// faulted in).
+/// faulted in), applying `cfg_attr` to each row on the way.
 pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Merged, Cols) {
     let n_old = ex.arena.len();
     assert!(cols.cap() >= n_old, "splice: columns smaller than the expander's arena");
@@ -328,6 +331,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     // Pass 2: emit and place.
     let mut old = Vec::<u32>::with_capacity(total as usize);
     let decls: Vec<Mutex<Vec<(u32, u32)>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
+    let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     {
         let dst: [Dst<u32>; 7] = [
             Dst(cols.head.as_mut_slice().as_mut_ptr()),
@@ -341,11 +345,18 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         let tasks: Vec<upload::Task> = by_size
             .iter()
             .map(|&j| {
-                let (fi, b, slot, want_n) = (order[j].1, base[j], &decls[j], &counts[j]);
+                let (c, fi, b, slot, want_n) = (order[j].0, order[j].1, base[j], &decls[j], &counts[j]);
+                let cfg_attr = &cfg_attr;
                 Box::new(move || {
                     let dst = dst;
-                    let cx = emit(&shared, ld, fi);
+                    let mut cx = emit(&shared, ld, fi);
                     assert_eq!(cx.rows.len() as u32, want_n.load(Ordering::Relaxed), "splice: passes disagree");
+                    let mut st = CfgAttrStats::default();
+                    for r in cx.rows.iter_mut() {
+                        let [head, _, _, tok_lo, tok_hi, payload, _] = r;
+                        cfgattr::row(ex, c, *head, *tok_hi, payload, tok_lo, &mut st);
+                    }
+                    cfg_attr.lock().unwrap().add(&st);
                     for (j, r) in cx.rows.iter().enumerate() {
                         let at = b as usize + j;
                         // SAFETY: files cover disjoint ranges `[b, b + rows)` of the columns (sized by pass 1).
@@ -371,7 +382,9 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         c.truncate(n);
     }
     let decl_new: HashMap<u32, u32> = decls.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
-    let mut m = Merged { n, old, range: vec![], root: vec![], files: vec![], mod_files: vec![], n_dead_dropped: 0 };
+    let cfg_attr = cfg_attr.into_inner().unwrap();
+    let mut m =
+        Merged { n, old, range: vec![], root: vec![], files: vec![], mod_files: vec![], n_dead_dropped: 0, cfg_attr };
     // Crate ranges, roots, files, `mod name;` links.
     let (mut pi, mut end) = (0, 0u32);
     for c in 0..map.to_load.len() {

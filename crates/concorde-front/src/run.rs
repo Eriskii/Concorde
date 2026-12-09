@@ -1,7 +1,7 @@
 //! The driver: every stage once, in order, with a wall-clock breakdown.
 
 use crate::adapt::{self, CrateMap};
-use crate::cfgattr::{self, CfgAttrStats};
+use crate::cfgattr::CfgAttrStats;
 use crate::inputs::{self, Staged};
 use crate::splice::{self, Merged};
 use crate::upload;
@@ -43,8 +43,8 @@ pub struct Timings {
     pub load: f64,
     pub adapt: f64,
     pub expand: f64,
+    /// The splice, `cfg_attr` included.
     pub splice: f64,
-    pub cfg_attr: f64,
     pub stage: f64,
     /// Waiting for the token copies after the splice finished.
     pub overlap_wait: f64,
@@ -56,13 +56,12 @@ pub struct Timings {
 impl Timings {
     pub fn report(&self) -> String {
         format!(
-            "load {:.1} | adapt {:.1} | expand {:.1} | splice {:.1} | cfg_attr {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
+            "load {:.1} | adapt {:.1} | expand {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
              collect {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
             self.load,
             self.adapt,
             self.expand,
             self.splice,
-            self.cfg_attr,
             self.stage,
             self.overlap_wait,
             self.resolve,
@@ -156,18 +155,16 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     tm.stage = ms(t);
     let seq = std::env::var_os("CONCORDE_FRONT_SEQ").is_some();
     let (early, tasks) = if seq { (tasks, vec![]) } else { (vec![], tasks) };
-    let (merged, cols, cfg_attr) = upload::overlapped(tasks, || {
+    let (merged, cols) = upload::overlapped(tasks, || {
         let t = Instant::now();
-        let (merged, mut cols) = splice::splice(&ex, &ld, &map, cols);
+        let r = splice::splice(&ex, &ld, &map, cols);
         tm.splice = ms(t);
-        let t = Instant::now();
-        let cfg_attr = cfgattr::apply(&ex, &merged, &mut cols);
-        tm.cfg_attr = ms(t);
-        (merged, cols, cfg_attr)
+        r
     });
+    let cfg_attr = merged.cfg_attr;
     let tw = Instant::now();
     upload::par(early);
-    tm.overlap_wait = ms(tw) + ms(t) - tm.stage - tm.splice - tm.cfg_attr;
+    tm.overlap_wait = ms(tw) + ms(t) - tm.stage - tm.splice;
     let t = Instant::now();
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
     tm.stage += ms(t);

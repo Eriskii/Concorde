@@ -63,8 +63,9 @@ above codegen.
 2. **GPU first.** Every pass over program data is a Metal kernel. The CPU does file I/O, orchestration, kernel
    launches, and reading back small counts. A CPU pass over program data needs an entry under "CPU exceptions"
    below with the reason; there are none yet.
-3. **No mirrored CPU twins.** v1 hand-ported every kernel to Rust and called the agreement a test. Don't. A CPU
-   reference is allowed only as a tiny test helper for a primitive (e.g. scan), never for a compiler stage.
+3. **CPU twins are a safety harness, not an oracle.** Every GPU stage has a Rust CPU version, written first and
+   proven to terminate (see "GPU safety"); the boot window also uses them. Agreement between our two versions
+   is not a correctness test: correctness still comes from the external oracles in principle 1.
 4. **Flat data.** Struct-of-arrays in `StorageModeShared` buffers, `u32` indices, no pointers. Names are interned
    symbol ids. A hash is only ever a hash-table key followed by a full equality check.
 5. **Measure → scan → emit** for every variable-size output: count per item, exclusive scan, write at offsets.

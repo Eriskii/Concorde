@@ -1,0 +1,202 @@
+//! `layout_of`: the layout of a concrete type, with a cache keyed by the type. Ported from `layout_of_uncached`
+//! (rustc_ty_utils/src/layout.rs, rustc 1.99.1); generic over the type provider (`TyCx`).
+
+use crate::abi::*;
+use crate::calc::{StructKind, univariant};
+use crate::calc_enum::{Input, layout_of_struct_or_enum};
+use crate::calc_union::{layout_of_union, simd_type};
+use crate::data::*;
+use crate::repr::*;
+use crate::tycx::*;
+use concorde_ty::solve_cpu::tcx::FxMap;
+use std::rc::Rc;
+
+const MAX_DEPTH: u32 = 400;
+
+pub struct LayoutCx<C: TyCx> {
+    pub tcx: C,
+    cache: FxMap<C::Ty, Result<L, LayoutError>>,
+    depth: u32,
+    pub computed: usize,
+}
+
+/// The unsized tail of a type: what a pointer to it carries as metadata.
+enum Tail {
+    Sized,
+    Slice,
+    Dyn,
+    Foreign,
+}
+
+impl<C: TyCx> LayoutCx<C> {
+    pub fn new(tcx: C) -> Self {
+        LayoutCx { tcx, cache: FxMap::default(), depth: 0, computed: 0 }
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Forgets every computed layout.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    pub fn layout_of(&mut self, t: C::Ty) -> R<L> {
+        if let Some(r) = self.cache.get(&t) {
+            return r.clone();
+        }
+        if self.depth >= MAX_DEPTH {
+            return Err(LayoutError::TooDeep);
+        }
+        self.depth += 1;
+        let r = self.uncached(t).map(Rc::new);
+        self.depth -= 1;
+        self.computed += 1;
+        self.cache.insert(t, r.clone());
+        r
+    }
+
+    fn tail(&mut self, mut t: C::Ty) -> R<Tail> {
+        for _ in 0..MAX_DEPTH {
+            match self.tcx.kind(t) {
+                Kind::Slice(_) | Kind::Str => return Ok(Tail::Slice),
+                Kind::Dyn => return Ok(Tail::Dyn),
+                Kind::Foreign => return Ok(Tail::Foreign),
+                Kind::Tuple(v) => match v.last() {
+                    Some(&l) => t = l,
+                    None => return Ok(Tail::Sized),
+                },
+                Kind::Adt(a) if a.kind == AdtKind::Struct => match a.variants.first().and_then(|v| v.last()) {
+                    Some(&l) => t = l,
+                    None => return Ok(Tail::Sized),
+                },
+                Kind::Bad(why) => return Err(LayoutError::Unsupported(why)),
+                _ => return Ok(Tail::Sized),
+            }
+        }
+        Err(LayoutError::TooDeep)
+    }
+
+    fn uncached(&mut self, t: C::Ty) -> R<Layout> {
+        let ptr = || Scalar::unit(Primitive::Pointer);
+        Ok(match self.tcx.kind(t) {
+            Kind::Bool => Layout::scalar(Scalar::Initialized {
+                value: Primitive::Int(Integer::I8, false),
+                valid_range: WrappingRange { start: 0, end: 1 },
+            }),
+            Kind::Char => Layout::scalar(Scalar::Initialized {
+                value: Primitive::Int(Integer::I32, false),
+                valid_range: WrappingRange { start: 0, end: 0x10FFFF },
+            }),
+            Kind::Int(i, s) => Layout::scalar(Scalar::unit(Primitive::Int(i, s))),
+            Kind::Float(f) => Layout::scalar(Scalar::unit(Primitive::Float(f))),
+            Kind::FnPtr => Layout::scalar(nonnull(ptr())),
+            Kind::Never => Layout::never_type(),
+            Kind::Ref(p) | Kind::RawPtr(p) => {
+                let is_ref = matches!(self.tcx.kind(t), Kind::Ref(_));
+                let data = if is_ref { nonnull(ptr()) } else { ptr() };
+                match self.tail(p)? {
+                    Tail::Sized | Tail::Foreign => Layout::scalar(data),
+                    Tail::Slice => Layout::scalar_pair(data, Scalar::unit(Primitive::Int(Integer::I64, false))),
+                    Tail::Dyn => Layout::scalar_pair(data, nonnull(ptr())),
+                }
+            }
+            Kind::Array(e, len) => {
+                let len = len.ok_or_else(|| LayoutError::Unsupported("array length".into()))?;
+                let el = self.layout_of(e)?;
+                Layout::array_like(&el, Some(len)).ok_or(LayoutError::SizeOverflow)?
+            }
+            Kind::Slice(e) => {
+                let el = self.layout_of(e)?;
+                Layout::array_like(&el, None).ok_or(LayoutError::SizeOverflow)?
+            }
+            Kind::Str => {
+                let el = Layout::scalar(Scalar::unit(Primitive::Int(Integer::I8, false)));
+                Layout::array_like(&el, None).ok_or(LayoutError::SizeOverflow)?
+            }
+            Kind::FnDef => Layout::unit(true),
+            Kind::Dyn | Kind::Foreign => Layout::unit(false),
+            Kind::Closure(tys) => {
+                let f = self.layouts(&tys)?;
+                univariant(&f, &Repr::default(), StructKind::AlwaysSized)?
+            }
+            Kind::Tuple(tys) => {
+                let f = self.layouts(&tys)?;
+                let kind = if tys.is_empty() { StructKind::AlwaysSized } else { StructKind::MaybeUnsized };
+                univariant(&f, &Repr::default(), kind)?
+            }
+            Kind::Pat(base, range) => {
+                let mut l = Layout::clone(&*self.layout_of(base)?);
+                let scalar = match &mut l.backend_repr {
+                    BackendRepr::Scalar(Scalar::Initialized { valid_range, .. })
+                    | BackendRepr::ScalarPair { a: Scalar::Initialized { valid_range, .. }, .. } => valid_range,
+                    _ => return Err(LayoutError::Unsupported("pattern type on a non-scalar".into())),
+                };
+                *scalar = range;
+                let value = match l.backend_repr {
+                    BackendRepr::Scalar(s) | BackendRepr::ScalarPair { a: s, .. } => s.primitive(),
+                    _ => unreachable!(),
+                };
+                l.largest_niche = Some(Niche { offset: 0, value, valid_range: range });
+                l.fields = FieldsShape::Arbitrary { offsets: vec![0], in_memory_order: vec![0] };
+                l
+            }
+            Kind::Adt(adt) => self.adt(&adt)?,
+            Kind::Bad(why) => return Err(LayoutError::Unsupported(why)),
+        })
+    }
+
+    fn layouts(&mut self, tys: &[C::Ty]) -> R<Vec<L>> {
+        tys.iter().map(|&t| self.layout_of(t)).collect()
+    }
+
+    fn adt(&mut self, adt: &Adt<C::Ty>) -> R<Layout> {
+        let mut variants: Vec<Vec<L>> = Vec::with_capacity(adt.variants.len());
+        for v in &adt.variants {
+            variants.push(self.layouts(v)?);
+        }
+        let repr = &adt.repr;
+        if repr.scalable {
+            return Err(LayoutError::Unsupported("scalable vector".into()));
+        }
+        if repr.simd && adt.kind == AdtKind::Struct {
+            let [field] = variants[0].as_slice() else { return Err(LayoutError::InvalidSimd("not one field")) };
+            let FieldsShape::Array { count, .. } = field.fields else {
+                return Err(LayoutError::InvalidSimd("field is not an array"));
+            };
+            let elem = match self.tcx.kind(adt.variants[0][0]) {
+                Kind::Array(e, _) => self.layout_of(e)?,
+                _ => return Err(LayoutError::InvalidSimd("field is not an array")),
+            };
+            return simd_type(&elem, count, repr.packed());
+        }
+        if adt.kind == AdtKind::Union {
+            if repr.pack.is_some() && repr.align.is_some() {
+                return Err(LayoutError::ReprConflict);
+            }
+            return layout_of_union(repr, &variants[0]);
+        }
+        let is_enum = adt.kind == AdtKind::Enum;
+        let discriminants: Vec<(usize, u128)> =
+            if is_enum { adt.discrs.iter().copied().enumerate().collect() } else { vec![] };
+        let l = layout_of_struct_or_enum(&Input {
+            repr,
+            variants: &variants,
+            is_enum,
+            is_special_no_niche: adt.special_no_niche,
+            discriminants: &discriminants,
+            always_sized: !adt.maybe_unsized,
+        })?;
+        if adt.maybe_unsized || !l.is_unsized() { Ok(l) } else { Err(LayoutError::UnexpectedUnsized) }
+    }
+}
+
+fn nonnull(s: Scalar) -> Scalar {
+    match s {
+        Scalar::Initialized { value, valid_range } => {
+            Scalar::Initialized { value, valid_range: valid_range.with_start(1) }
+        }
+        u => u,
+    }
+}

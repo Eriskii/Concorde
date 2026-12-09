@@ -1,0 +1,12 @@
+[package]
+name = "concorde-layout"
+version = "0.1.0"
+description = "Type layouts (size, align, ABI, fields, enums, niches) matching rustc 1.99 on aarch64-apple-darwin"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+concorde-ty = { path = "../concorde-ty" }
+concorde-resolve = { path = "../concorde-resolve" }
+concorde-syntax = { path = "../concorde-syntax" }

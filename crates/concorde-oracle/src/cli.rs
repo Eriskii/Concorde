@@ -13,6 +13,8 @@ pub enum Dump {
     Mono,
     /// Trait-method resolution on concrete types; not part of `--all`.
     Instances,
+    /// rustc's own layouts of concrete types; not part of `--all`.
+    Layout,
 }
 
 /// Which MIR bodies `--instances` walks (`--oracle-walk`).
@@ -29,8 +31,16 @@ impl Dump {
     /// What `--all` selects.
     pub const ALL: [Dump; 6] = [Dump::Items, Dump::Expansions, Dump::Resolve, Dump::Sigs, Dump::Typeck, Dump::Mono];
     /// Every dump, in the order they are produced.
-    pub const EVERY: [Dump; 7] =
-        [Dump::Items, Dump::Expansions, Dump::Resolve, Dump::Sigs, Dump::Typeck, Dump::Mono, Dump::Instances];
+    pub const EVERY: [Dump; 8] = [
+        Dump::Items,
+        Dump::Expansions,
+        Dump::Resolve,
+        Dump::Sigs,
+        Dump::Typeck,
+        Dump::Mono,
+        Dump::Instances,
+        Dump::Layout,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -41,6 +51,7 @@ impl Dump {
             Dump::Typeck => "typeck",
             Dump::Mono => "mono",
             Dump::Instances => "instances",
+            Dump::Layout => "layout",
         }
     }
 }
@@ -66,6 +77,10 @@ pub struct Opts {
     pub strip: Vec<String>,
     /// `instances`: which bodies to walk.
     pub walk: Walk,
+    /// `layout`: also instantiate every local ADT with type parameters with a fixed set of types.
+    pub layout_instantiate: bool,
+    /// `layout`: extra types to describe, in the canonical syntax (`--oracle-layout-ty`).
+    pub layout_tys: Vec<String>,
     /// Arguments for rustc, `argv[0]` first.
     pub rustc_args: Vec<String>,
 }
@@ -77,6 +92,7 @@ usage: concorde-oracle [DUMPS] [OPTIONS] [RUSTC ARGS...] [-- RUSTC ARGS...]
 
 dumps:    --items --expansions --resolve --sigs --typeck --mono --all (these six; not --instances)
           --instances            trait-method resolution on concrete types: call / sel / proj records
+          --layout               rustc's layouts: mono-item types, param-free ADTs, `--oracle-layout-ty` types
 options:  --oracle-out DIR       write DIR/<dump>.txt (default: stdout with `## name` headers)
           --oracle-filter PFX    only records whose def path starts with PFX (repeatable; instances: the walked
                                  caller's instance text)
@@ -85,6 +101,10 @@ options:  --oracle-out DIR       write DIR/<dump>.txt (default: stdout with `## 
           --oracle-all-defs      items: also generic params, anon consts, closures
           --oracle-check         run rustc's full analysis after the dumps (report every error rustc would)
           --oracle-strip PFX     strip PFX from file names (repeatable)
+          --oracle-layout-instantiate
+                                 layout: also instantiate generic local ADTs with a fixed set of types (u8, char, &u8, ...)
+          --oracle-layout-ty T   layout: also describe type T (canonical syntax; ADT paths must occur in the crate or
+                                 its mono items; repeatable)
           --oracle-walk W        instances: `mono` (bodies of the mono items, default) or `bodies` (every
                                  non-generic local body; for core/alloc/std)
 anything else goes to rustc, e.g. `concorde-oracle --items --typeck --edition=2024 main.rs`";
@@ -92,7 +112,7 @@ anything else goes to rustc, e.g. `concorde-oracle --items --typeck --edition=20
 /// Parses the oracle's flags; `Err` carries a message (or the usage text for `--help`).
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
     let mut o = Opts::default();
-    let mut dumps = [false; 7];
+    let mut dumps = [false; 8];
     let mut rest = vec!["rustc".to_string()];
     let mut it = args.into_iter();
     let _argv0 = it.next();
@@ -113,6 +133,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             "--typeck" => dumps[4] = true,
             "--mono" => dumps[5] = true,
             "--instances" => dumps[6] = true,
+            "--layout" => dumps[7] = true,
             "--all" => dumps[..6].fill(true),
             "--oracle-out" => o.out_dir = Some(PathBuf::from(value(&mut it)?)),
             "--oracle-filter" => o.filter.push(value(&mut it)?),
@@ -121,6 +142,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             "--oracle-line-col" => o.line_col = true,
             "--oracle-all-defs" => o.all_defs = true,
             "--oracle-check" => o.check = true,
+            "--oracle-layout-instantiate" => o.layout_instantiate = true,
+            "--oracle-layout-ty" => o.layout_tys.push(value(&mut it)?),
             "--oracle-walk" => {
                 o.walk = match value(&mut it)?.as_str() {
                     "mono" => Walk::Mono,

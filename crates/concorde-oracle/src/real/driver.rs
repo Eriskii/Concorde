@@ -67,6 +67,7 @@ impl Callbacks for Oracle {
                 Dump::Typeck => super::typeck::dump(&cx),
                 Dump::Mono => super::mono::dump(&cx),
                 Dump::Instances => super::instances::dump(&cx),
+                Dump::Layout => super::layout::dump(&cx),
             };
             results.push((d, sink, t.elapsed().as_secs_f64()));
         }

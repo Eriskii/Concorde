@@ -1,0 +1,289 @@
+//! `HeaderCx`: the type provider over concorde-ty's interner, T1 tables and the CPU solver. ADT field types are
+//! the generic `type_of` of each field, substituted with the instance's arguments and normalized by the solver.
+
+use crate::abi::*;
+use crate::header_adt::{AdtInfo, AdtTable, Field};
+use crate::repr::Repr;
+use crate::tycx::*;
+use concorde_resolve::consts::dk;
+use concorde_ty::consts::{CONST_TAG, UNSET, ck, err, tf, tk};
+use concorde_ty::dump::Dump;
+use concorde_ty::print::Printer;
+use concorde_ty::solve_cpu::goal::Status;
+use concorde_ty::solve_cpu::tcx::FxMap;
+use concorde_ty::solve_cpu::{Solver, Tcx, World};
+use std::rc::Rc;
+
+/// Synthetic type ids (pattern types) start here; real ids are far below and tagged consts have bit 31.
+const PAT_BASE: u32 = 0x4000_0000;
+
+pub struct HeaderCx<'a> {
+    pub solver: Solver<'a>,
+    pub dump: &'a Dump<'a>,
+    table: AdtTable,
+    shapes: FxMap<u32, Rc<Adt<u32>>>,
+    pats: Vec<(u32, Option<u128>, u128)>,
+    pub stats: Stats,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Stats {
+    pub normalizations: usize,
+    pub substitutions: usize,
+}
+
+impl<'a> HeaderCx<'a> {
+    pub fn new(dump: &'a Dump<'a>, world: &'a World) -> Self {
+        let il = &dump.l.interner;
+        let tcx = Tcx::from_view(il.view(), il.pool_words());
+        let mut table = AdtTable::build(dump, world);
+        let mut tcx = tcx;
+        crate::known::apply(&mut table.adts, &mut tcx);
+        HeaderCx {
+            solver: Solver::new(world, tcx),
+            dump,
+            table,
+            shapes: FxMap::default(),
+            pats: vec![],
+            stats: Stats::default(),
+        }
+    }
+
+    /// Forgets the ADT instances and the solver's goals (a cold start; the interner keeps its types).
+    pub fn forget(&mut self) {
+        self.shapes.clear();
+        self.solver.cache_clear();
+    }
+
+    pub fn tcx(&mut self) -> &mut Tcx {
+        &mut self.solver.tcx
+    }
+
+    fn pat_id(&mut self, base: u32, start: u128, end: Option<u128>) -> u32 {
+        let k = (base, end, start);
+        if let Some(i) = self.pats.iter().position(|p| *p == k) {
+            return PAT_BASE + i as u32;
+        }
+        self.pats.push(k);
+        PAT_BASE + self.pats.len() as u32 - 1
+    }
+
+    /// Normalizes the aliases inside `t` (a no-op for types without projections).
+    fn normalize(&mut self, t: u32) -> Result<u32, String> {
+        if self.solver.tcx.flags(t) & tf::HAS_PROJ == 0 {
+            return Ok(t);
+        }
+        self.stats.normalizations += 1;
+        let sol = self.solver.normalize(t, 0);
+        if sol.ans.status != Status::Ok {
+            return Err(format!("cannot normalize ({:?})", sol.ans.status));
+        }
+        let n = self.solver.term(&sol);
+        if self.solver.tcx.flags(n) & tf::HAS_PROJ != 0 { Err("alias stays rigid".into()) } else { Ok(n) }
+    }
+
+    /// Whether the generic type `t` of a field of `owner` may be unsized (`T: ?Sized`, slices, `dyn`, nested structs).
+    fn may_be_unsized(&mut self, t: u32, owner: u32, depth: u32) -> bool {
+        if depth > 32 || t == UNSET || t == 0 || t & CONST_TAG != 0 {
+            return false;
+        }
+        let e = self.solver.tcx.ent(t);
+        match e[0] {
+            tk::SLICE | tk::STR | tk::DYN => true,
+            tk::PARAM => {
+                let sized = self.solver.w.lang_def[0];
+                let w = self.solver.w;
+                let (mut d, mut n) = (owner, 0);
+                while d != u32::MAX && n < 4 {
+                    let has = w.preds_of(d).iter().any(|p| {
+                        p.kind == concorde_ty::consts::pk::TRAIT
+                            && p.b == sized
+                            && !p.neg
+                            && p.a != 0
+                            && self.solver.tcx.list(p.a).first() == Some(&t)
+                    });
+                    if has {
+                        return false;
+                    }
+                    d = w.parent(d);
+                    n += 1;
+                }
+                true
+            }
+            tk::TUPLE => {
+                let l = self.solver.tcx.list(e[1]).to_vec();
+                l.last().is_some_and(|&x| self.may_be_unsized(x, owner, depth + 1))
+            }
+            tk::ADT => {
+                let Some(info) = self.table.adts.get(&e[1]) else { return false };
+                if info.kind != AdtKind::Struct {
+                    return false;
+                }
+                let Some(Field::Ty(last)) = info.variants[0].last().copied() else { return false };
+                let args = self.solver.tcx.list(e[2]).to_vec();
+                let inner = self.solver.tcx.subst(last, &args);
+                self.may_be_unsized(inner, owner, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn adt_instance(&mut self, def: u32, args_list: u32) -> Result<Rc<Adt<u32>>, String> {
+        let info: AdtInfo = self.table.adts.get(&def).cloned().ok_or_else(|| format!("no ADT info for def {def}"))?;
+        let args = self.solver.tcx.list(args_list).to_vec();
+        let mut variants = Vec::with_capacity(info.variants.len());
+        for v in &info.variants {
+            let mut fs = Vec::with_capacity(v.len());
+            for f in v {
+                self.stats.substitutions += 1;
+                fs.push(match *f {
+                    Field::Ty(t) => {
+                        let s = self.solver.tcx.subst(t, &args);
+                        self.normalize(s)?
+                    }
+                    Field::Pat { base, start, end } => {
+                        let b = self.solver.tcx.subst(base, &args);
+                        self.pat_id(b, start, end)
+                    }
+                });
+            }
+            variants.push(fs);
+        }
+        let discrs = info.discrs.clone()?;
+        let maybe_unsized = info.kind == AdtKind::Struct
+            && match info.variants[0].last() {
+                Some(Field::Ty(last)) => self.may_be_unsized(*last, def, 0),
+                _ => false,
+            };
+        let special = info.path == "core::cell::UnsafeCell" || info.path == "core::pin::unsafe_pinned::UnsafePinned";
+        Ok(Rc::new(Adt {
+            kind: info.kind,
+            repr: info.repr,
+            variants,
+            discrs,
+            maybe_unsized,
+            special_no_niche: special,
+        }))
+    }
+
+    fn pat_kind(&mut self, i: usize) -> Kind<u32> {
+        let (base, end, start) = self.pats[i];
+        let end = match end {
+            Some(e) => e,
+            None => match self.kind(base) {
+                Kind::Int(i, _) => int_max(i.size()),
+                Kind::Char => 0x10FFFF,
+                Kind::RawPtr(_) | Kind::Ref(_) | Kind::FnPtr => int_max(POINTER_SIZE),
+                _ => return Kind::Bad("pattern base".into()),
+            },
+        };
+        Kind::Pat(base, WrappingRange { start, end })
+    }
+}
+
+fn int_of(width: u32, signed: bool) -> Kind<u32> {
+    let i = [Integer::I8, Integer::I16, Integer::I32, Integer::I64, Integer::I128, Integer::I64][width.min(5) as usize];
+    Kind::Int(i, signed)
+}
+
+impl TyCx for HeaderCx<'_> {
+    type Ty = u32;
+
+    fn text(&mut self, t: u32) -> String {
+        if t >= PAT_BASE {
+            return format!("{{pattern #{}}}", t - PAT_BASE);
+        }
+        Printer::new(self.solver.tcx.view(), self.dump).ty(t)
+    }
+
+    fn kind(&mut self, t: u32) -> Kind<u32> {
+        if t >= PAT_BASE && t & CONST_TAG == 0 {
+            return self.pat_kind((t - PAT_BASE) as usize);
+        }
+        if t == 0 || t == UNSET || t & CONST_TAG != 0 {
+            return Kind::Bad("missing type".into());
+        }
+        let e = self.solver.tcx.ent(t);
+        match e[0] {
+            tk::BOOL => Kind::Bool,
+            tk::CHAR => Kind::Char,
+            tk::STR => Kind::Str,
+            tk::NEVER => Kind::Never,
+            tk::INT => int_of(e[1], true),
+            tk::UINT => int_of(e[1], false),
+            tk::FLOAT => Kind::Float([Float::F16, Float::F32, Float::F64, Float::F128][e[1].min(3) as usize]),
+            tk::TUPLE => Kind::Tuple(self.solver.tcx.list(e[1]).to_vec()),
+            tk::ARRAY => {
+                let c = self.solver.tcx.list(e[2]);
+                let len = (c.len() >= 4 && c[0] == ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32);
+                Kind::Array(e[1], len)
+            }
+            tk::SLICE => Kind::Slice(e[1]),
+            tk::PTR_CONST | tk::PTR_MUT => Kind::RawPtr(e[1]),
+            tk::REF | tk::REF_MUT => Kind::Ref(e[1]),
+            tk::FN_DEF => Kind::FnDef,
+            tk::FN_PTR => Kind::FnPtr,
+            tk::CLOSURE => {
+                let l = self.solver.tcx.list(e[2]);
+                match l.last().map(|&u| self.solver.tcx.ent(u)) {
+                    Some(u) if u[0] == tk::TUPLE => Kind::Closure(self.solver.tcx.list(u[1]).to_vec()),
+                    Some(_) => Kind::Closure(vec![]),
+                    None => Kind::Bad("closure without captures".into()),
+                }
+            }
+            tk::FOREIGN => Kind::Foreign,
+            tk::DYN => Kind::Dyn,
+            tk::ADT => {
+                if let Some(a) = self.shapes.get(&t) {
+                    return Kind::Adt(a.clone());
+                }
+                match self.adt_instance(e[1], e[2]) {
+                    Ok(a) => {
+                        self.shapes.insert(t, a.clone());
+                        Kind::Adt(a)
+                    }
+                    Err(why) => Kind::Bad(why),
+                }
+            }
+            tk::ALIAS_PROJ | tk::ALIAS_INHERENT | tk::ALIAS_FREE | tk::ALIAS_OPAQUE => match self.normalize(t) {
+                Ok(n) if n != t => self.kind(n),
+                Ok(_) => Kind::Bad("alias".into()),
+                Err(why) => Kind::Bad(why),
+            },
+            tk::PARAM => Kind::Bad("type parameter".into()),
+            tk::ERROR => Kind::Bad(format!("error type ({})", err::NAMES.get(e[1] as usize).copied().unwrap_or("?"))),
+            _ => Kind::Bad("inference variable".into()),
+        }
+    }
+}
+
+/// Whether `def` is an ADT of the arena (for callers that look types up).
+pub fn is_adt_def(d: &Dump, def: u32) -> bool {
+    matches!(d.defs[def as usize].kind, dk::STRUCT | dk::ENUM | dk::UNION)
+}
+
+pub fn repr_of(h: &HeaderCx, def: u32) -> Option<Repr> {
+    h.table.adts.get(&def).map(|a| a.repr)
+}
+
+impl HeaderCx<'_> {
+    /// ADT fields whose generic type the front end could not lower: `(ADT path, variant, field, type text)`.
+    pub fn error_fields(&mut self) -> Vec<(String, usize, usize, String)> {
+        let mut out = Vec::new();
+        let mut defs: Vec<u32> = self.table.adts.keys().copied().collect();
+        defs.sort();
+        for def in defs {
+            let info = self.table.adts[&def].clone();
+            for (vi, v) in info.variants.iter().enumerate() {
+                for (fi, f) in v.iter().enumerate() {
+                    let Field::Ty(t) = *f else { continue };
+                    if t == 0 || self.solver.tcx.flags(t) & (tf::HAS_ERROR | tf::HAS_UNSUPPORTED) != 0 {
+                        let text = if t == 0 { "<missing>".to_string() } else { self.text(t) };
+                        out.push((info.path.clone(), vi, fi, text));
+                    }
+                }
+            }
+        }
+        out
+    }
+}

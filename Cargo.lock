@@ -86,6 +86,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-layout"
+version = "0.1.0"
+dependencies = [
+ "concorde-resolve",
+ "concorde-syntax",
+ "concorde-ty",
+]
+
+[[package]]
 name = "concorde-lex"
 version = "0.1.0"
 dependencies = [

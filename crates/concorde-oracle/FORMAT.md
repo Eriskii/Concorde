@@ -27,6 +27,9 @@ Everything that is not an oracle flag goes to rustc unchanged (`--edition`, `--c
 | --- | --- |
 | `--items --expansions --resolve --sigs --typeck --mono`, `--all` | which dumps to produce (`--all` is these six) |
 | `--instances` | the `instances` dump (trait-method resolution on concrete types); **not** part of `--all` |
+| `--layout` | the `layout` dump (rustc's layouts of concrete types, below); **not** part of `--all` |
+| `--oracle-layout-ty T` | `layout`: also describe type `T` (canonical syntax; ADT paths must be local or occur in a collected type); repeatable |
+| `--oracle-layout-instantiate` | `layout`: also instantiate every generic local ADT with a fixed set of types (`u8`..`u128`, `bool`, `char`, `f32`, `&u8`, `()`, `(u8, u32)`, `[u16; 3]`, `*const u8`, `!`; const params 3) |
 | `--oracle-walk W` | `instances`: which MIR bodies to walk, `mono` (default) or `bodies` |
 | `--oracle-out DIR` | write `DIR/<dump>.txt` (default: stdout, each dump under a `## name` header) |
 | `--oracle-filter PFX` | keep records whose def path (owner for `resolve`, root for `typeck`, instance for `mono`, walked caller instance for `instances`) starts with `PFX`; repeatable; `expansions` is not filtered |
@@ -298,6 +301,38 @@ inference vars, placeholders, bound vars, errors). Primitive operators are not c
 A panic (ICE) in one body walk or resolution is caught and counted on stderr; the dump survives. `instances.sh` runs
 it on hello, every `examples/*.rs` (`mono`, whole-program std as in "Whole-program mono") and core/alloc/std (`bodies`)
 into `target/oracle/inst/<name>/{instances,items}.txt` and `summary.txt`: no `none`, `error` or panic in 31,913 calls.
+
+### layout
+
+`layout  TYPE  size= align= abi= prims= uninhabited= fields= niche= variants= [tag= enc= vl0= vl1= ..] [shape fields]`
+
+`rustc`'s own `layout_of` (`TypingEnv::fully_monomorphized()`, aarch64-apple-darwin) of concrete types, one record per type text,
+sorted. Types described: every type in a collected mono item (instance args, the instantiated MIR locals of
+`InstanceKind::Item` bodies, shim types, statics; binaries only), every local ADT whose generics are lifetimes only,
+the `--oracle-layout-ty` types, and everything inside those (generic args, ADT fields, closure captures). Types
+without a layout in rustc (too generic, errors) are skipped and counted on stderr.
+
+- `size`, `align`: bytes. `uninhabited`: `true`/`false`.
+- `abi`: the backend representation's class, `scalar`, `scalar_pair`, `vector`, `aggregate`, `unsized`; `prims` its
+  scalars as `PRIM[RANGE]` (`PRIM`: `u8`, `i32`, `f64`, `ptr`; `RANGE`: `start..=end` in unsigned bits, a wrapping range
+  when `start > end`; `[union]` for scalars that may be uninitialized); a pair prints `A|B@OFFSET_OF_B`.
+- `fields`: `prim` (scalars, `!`), `union(N)`, `array(STRIDE,COUNT)`, or `[OFFSET@INDEX,..]` **in memory order**
+  (`INDEX` the source field index): for an enum, the single field is the tag.
+- `niche`: the largest niche as `OFFSET:PRIM[RANGE]`, `-` if none.
+- `variants`: `empty`, `single(I)`, or `multiple(N)`. For `multiple(N)`: `tag` is `PRIM[RANGE]@OFFSET`, `enc` is `direct`
+  or `niche(untagged=V,variants=A..=B,start=N)` (`start`: the niche value of the first niche variant), and `vl{I}` is
+  the layout of variant `I` as `size;abi;prims;[OFFSET@INDEX,..];niche;uninhabited`.
+- Shape fields (so a consumer can rerun its algorithm on rustc's own field types, macro-made ADTs included): ADTs have
+  `adt` (`struct`, `enum`, `union`), `repr` (`C`, `transparent`, `packed(N)`, `align(N)`, `simd`, `linear`, `scalable`,
+  and the `repr(int)` type, comma separated), `maybe_unsized` (the last field's declared type is not known `Sized`),
+  `special` (`UnsafeCell`/`UnsafePinned`: no niches exposed), `discr` (the discriminant of each variant as
+  `Discr::val`, comma separated; enums) and `vt{I}` (the substituted, normalized field types of variant `I`, ` | `
+  separated, `-` if none; a pattern type prints `{pattern BASE is START..=END}`, the range being its scalar's). A
+  closure has `upvars` (the tupled capture types), `kind` and `sig` as in the `closure` records of `instances`.
+
+`layout.sh` runs it on hello, every `examples/*.rs` (whole-program std) and core, alloc, std (with
+`--oracle-layout-instantiate`) into `target/oracle/layout/<name>/layout.txt`: about 125k records (40k distinct types).
+`concorde-layout`'s tests compare against them.
 
 ## Running on std
 

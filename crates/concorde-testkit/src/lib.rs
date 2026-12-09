@@ -29,6 +29,7 @@ pub mod paths;
 pub mod proc;
 pub mod report;
 pub mod rustc;
+pub mod sysroot;
 
 pub use case::TestCase;
 pub use differential::{Filter, run_differential, try_run_differential};

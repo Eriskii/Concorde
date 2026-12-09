@@ -126,7 +126,7 @@ fn build_aux_crate(
         }
         AuxKind::Lib => {}
     }
-    c.args(&args).args(&flags);
+    c.args(&args).args(crate::sysroot::extern_args(&src)).args(&flags);
     let out = proc::run(&mut c, COMPILE_TIMEOUT);
     if !out.success() {
         return Err(out);
@@ -203,7 +203,14 @@ pub fn compile(o: &Options, rustc: &Path, timeout: Duration) -> Build {
         }
     }
     let mut c = command(o, rustc);
-    c.arg(&o.rel_path).args(&aux_args).args(&extra).args(o.rustc_args()).arg("--out-dir").arg(&o.out_dir);
+    let main_src = fs::read_to_string(o.root.join(&o.rel_path)).unwrap_or_default();
+    c.arg(&o.rel_path)
+        .args(&aux_args)
+        .args(crate::sysroot::extern_args(&main_src))
+        .args(&extra)
+        .args(o.rustc_args())
+        .arg("--out-dir")
+        .arg(&o.out_dir);
     if o.mode.starts_with("check-") {
         c.arg("--emit=metadata");
     }

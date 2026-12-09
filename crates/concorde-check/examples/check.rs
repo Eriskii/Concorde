@@ -109,6 +109,7 @@ fn real_main() {
     let ob = oracle::parse(&typeck, &wanted);
     drop(typeck);
 
+    let mut cpu_runs = vec![];
     for threads in [1, threads] {
         let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, 64);
         let nodes: usize = p.bodies.iter().map(|b| b.len()).sum();
@@ -126,6 +127,10 @@ fn real_main() {
         if threads != 1 || arg("--threads", 16) == 1 {
             report(&p, &r, &ob);
         }
+        cpu_runs.push((threads, r.results));
+    }
+    if args.iter().any(|x| x == "--twin") {
+        gpu_twin(&p, &cpu_runs);
     }
     p.stats.ms.clear();
 }
@@ -203,4 +208,33 @@ fn report(p: &prep::Prepared, r: &exec::Run, ob: &std::collections::HashMap<Stri
         *dist.entry(c.rounds).or_insert(0) += 1;
     }
     println!("round-count distribution over chunks (rounds before fallback -> chunks): {dist:?}");
+}
+
+/// The hybrid checker with the kernels' CPU twin, against `exec::run` on the same thread count.
+fn gpu_twin(p: &prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::result::BodyResult>)]) {
+    use concorde_check::gpu::{driver::Twin, flat::Statics, run};
+    let lang = concorde_check::cx::Lang::new(&p.facts);
+    let st = Statics::new(&p.facts, &p.sworld, &lang);
+    let e = run::Env { f: &p.facts, w: &p.sworld, tcx: &p.tcx, lang: &lang, st: &st, bodies: &p.bodies };
+    if cpu_runs.len() == 2 {
+        let d = run::diff(&cpu_runs[0].1, &cpu_runs[1].1);
+        eprintln!("[twin] exec::run on 1 vs {} threads: {} bodies differ", cpu_runs[1].0, d.len());
+        for &i in d.iter().take(3) {
+            eprintln!("  differs: {}", p.body_paths[i]);
+        }
+    }
+    for (threads, cpu) in cpu_runs {
+        let (r, rec) = run::run(&e, *threads, 4000, 64, &|| Twin);
+        let d = run::diff(cpu, &r.results);
+        eprintln!(
+            "[twin] {threads} threads: {:.1} ms wall, {} bodies differ from exec::run, {} panics\n  {}",
+            r.wall_ms,
+            d.len(),
+            r.panics,
+            rec.report()
+        );
+        for &i in d.iter().take(5) {
+            eprintln!("  differs: {}\n    cpu  {:?}\n    twin {:?}", p.body_paths[i], cpu[i], r.results[i]);
+        }
+    }
 }

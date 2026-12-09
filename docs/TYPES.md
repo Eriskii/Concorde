@@ -175,6 +175,44 @@ which interns. Two thirds of the time is the CPU solver, probing and signature i
 intern new types and ask T3) plus the per-def param envs, and those stay on the CPU in this design. Moving T4's
 rounds to the GPU can therefore remove at most about an eighth of the work unless the interner and T3 move too.
 
+### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
+
+The CPU checker stays the authority; the GPU takes the parts of each round that are pure table work, and the result
+must be identical to `exec::run`'s, body for body.
+
+- **What a round does.** (1) Drain the chunk's equality stack. (2) Decide every live item against the round's
+  snapshot (variables after the drain): a kernel thread per item runs the item rule and writes a fixed-size record
+  (`gpu::out`): a verdict `DONE`, `WAIT` or `CPU`, and the side effects the CPU rule would have had (at most 8
+  equalities, 8 binding-mode writes, 8 adjustments of one node, the `coerce_to` / `never_to` / pattern-peel facts, a
+  mismatch count). (3) The host walks the items in order: it applies `DONE`/`WAIT` records and calls `Chk::fire` for
+  `CPU` items, so the equality stack, the maps and the fresh variable numbering come out in the CPU's order. (4) Drain,
+  normalize the deferred alias pairs on the CPU (solver), drain. Rounds are capped at `MAX_ROUNDS` like the CPU's.
+- **What the kernels decide.** Everything that only reads the type table, the variable table and the AST: literals
+  in casts, blocks without a tail, builtin derefs, scalar unary and binary operators, array/slice indexing with an
+  integer index, `?` on `Option`/`Result`, tuple fields and struct fields reached through `&`/`&mut`/`Box` whose type is
+  closed or a bare parameter, coercion sites that are unifications, reborrows, `&[T; N]` to `&[T]`, pointer
+  weakening, never-to-any and `Box<T>` to `Box<dyn ..>`, and every pattern that needs no fresh variables. For the
+  solver kinds (method, call, obligation, projection) the kernel decides the `WAIT` (inputs still unknown), which is
+  most of their attempts. `CPU` means the CPU rule would intern a type (`&x` bindings, substituted signatures, fresh
+  variables), ask T3 (operator traits, overloaded deref, method probes, `Fn*` calls), or report.
+- **The drain** is `Infer::drain` in kernel shape: one thread per chunk pops the chunk's stack in the CPU's order
+  (equal ivar tables, not just equivalent ones) and logs its bindings, which the host replays into `Infer::ivar`.
+- **One cross-item effect.** A pattern item writes its sub-patterns' binding modes immediately and a later
+  sub-pattern item reads them in the same round (Gauss-Seidel, not Jacobi). The host re-decides a pattern item with
+  the twin rule when its mode changed during the round (4.4k of 73k pattern attempts).
+- **Twin first (rule 0).** `gpu::rules`, `gpu::rules_pat` and `gpu::unify` are the kernels written as Rust over
+  flat arrays, one function per `Chk::fire_*` with the same name and order of tests, every loop bounded. Over the
+  10,724-body selection the twin checker's results equal `exec::run`'s for every body on one thread
+  (`check --twin`; `tests/gpu_twin.rs` on core). The kernels decide 80.1% of the 334k item attempts (86.6k
+  `DONE`, 181k `WAIT`); 66.5k go to the CPU path (method 20.1k, oblig 18.2k, call 11.4k, proj 6.9k, pathrel 3.8k,
+  field 3.1k, the rest under 1k each). Measured maxima per thread: 90 loop iterations per item, a variable chain of
+  13, 1,739 drain steps and stack entries per chunk and drain, occurs-check stack 11, 5,513 variables per chunk, 1,412
+  live items per chunk and round.
+- **Two findings on the CPU checker.** Its results can depend on solver history: with 8 threads, which chunks a
+  worker's solver saw first changes `core::iter::adapters::map_windows::{impl#6}::next` (a projection normalized or
+  not), so 8-thread runs differ from each other by that body. And some chunks panic in `Tcx::const_flags`
+  (`tcx.rs:166`), which ones depending on chunking and solver history; `exec::run` retries them body by body.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

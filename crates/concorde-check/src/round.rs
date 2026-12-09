@@ -195,6 +195,12 @@ impl<'w> Chk<'w> {
 
     fn deferred_aliases(&mut self) {
         let _p = prof::span(sp::DEFER);
+        self.deferred_unify();
+        self.inf.drain(&mut self.s.tcx);
+    }
+
+    /// Normalizes the alias pairs the drains deferred and queues the equalities (the next drain applies them).
+    pub(crate) fn deferred_unify(&mut self) {
         let d = std::mem::take(&mut self.inf.deferred);
         for (a, b) in d {
             let ra = self.resolve(a);
@@ -209,10 +215,9 @@ impl<'w> Chk<'w> {
                 }
             }
         }
-        self.inf.drain(&mut self.s.tcx);
     }
 
-    fn int_fallback(&mut self) {
+    pub(crate) fn int_fallback(&mut self) {
         for v in 0..self.inf.ivar.len() {
             if self.inf.ivar[v] == UNSET {
                 match self.inf.class[v] {

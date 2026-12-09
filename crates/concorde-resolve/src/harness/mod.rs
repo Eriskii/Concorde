@@ -261,6 +261,19 @@ impl Corpus {
         }
     }
 
+    /// The bytes behind `sym_text` (borrowed for lexer symbols and synthetic names).
+    pub fn sym_bytes(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        let i = id as usize;
+        if i < self.n_lex_symbols {
+            std::borrow::Cow::Borrowed(self.parsed.lex.symbol_text(self.parsed.src(), id))
+        } else {
+            match self.crate_sym_names.get(i - self.n_lex_symbols) {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+                None => std::borrow::Cow::Owned(format!("_gensym{id}").into_bytes()),
+            }
+        }
+    }
+
     /// Symbol ids by text of the final lex.
     pub fn symbols(&self) -> HashMap<Vec<u8>, u32> {
         self.parsed.symbol_map()

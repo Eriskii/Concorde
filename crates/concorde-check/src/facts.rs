@@ -1,14 +1,15 @@
 //! Owned, GPU-free tables the checker reads besides the solver's `World` (everything the front half computed that
 //! body checking needs: paths, fields, variants, parameter indices, inherent impls, traits in scope).
 
+use concorde_ty::dump::DefPaths;
 use concorde_ty::print::Names;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Facts {
-    /// Def path in the oracle's spelling (impl numbers joined by span).
-    pub paths: Vec<String>,
+    /// Def path in the oracle's spelling (impl numbers joined by span), made on first use; `paths.find` looks defs
+    /// up by path (modules and defs without a node are not listed).
+    pub paths: DefPaths,
     /// `struct`/`union`/`variant` -> field defs in order.
     pub fields: FxMap<u32, Vec<u32>>,
     /// `enum` -> variant defs.
@@ -33,7 +34,6 @@ pub struct Facts {
     pub methods_by_name: FxMap<u32, Vec<(u32, u32)>>,
     /// `(simplified self type, method name)` -> `(impl, fn)` for inherent methods that take `self`.
     pub inherent_methods: FxMap<(u32, u32), Vec<(u32, u32)>>,
-    pub by_path: HashMap<String, Vec<u32>>,
     /// Module container -> traits in scope there (explicit items, glob imports, the crate's prelude).
     pub scope_traits: FxMap<u32, Vec<u32>>,
     /// Per def: the module container it lives in.
@@ -49,7 +49,7 @@ pub struct Facts {
 
 impl Facts {
     pub fn def(&self, path: &str) -> Option<u32> {
-        self.by_path.get(path).and_then(|v| v.first().copied())
+        self.paths.find(path).next()
     }
     pub fn lookup(&self, path: &str) -> u32 {
         self.def(path).unwrap_or(u32::MAX)

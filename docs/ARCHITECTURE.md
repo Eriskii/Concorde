@@ -39,8 +39,11 @@ above codegen.
   because the driver wires mmapped pages on first GPU use (~8 ms per 64 MiB). The output executable *is* an
   mmapped file the GPU writes directly (2.3 ms vs 12 ms for buffer + `fs::write` at 64 MiB), including the
   code-signature page hashes (SHA-256 per page is embarrassingly parallel).
-- **Overlap fixed costs.** Metal device creation is 25-35 ms and the first submit ~3 ms in a fresh process. Start
-  both on a thread at process start, overlapped with file I/O, and `prewarm` pipelines in parallel immediately.
+- **Overlap fixed costs.** Create the Metal device with `MTLCopyAllDevices`, not `MTLCreateSystemDefaultDevice`:
+  the latter blocks on tccd and WindowServer (20 ms -> 6 ms hot, 38 -> 13 ms idle). Start it from a process-start
+  constructor thread, alongside helper threads that pre-touch what Metal needs. Wake the GPU with a tiny blit.
+  GPU clocks then need ~10 ms of compute load to ramp (the first ~8 ms run at ~1/5 speed), so run a small FMA
+  "pump" while the CPU does early stages, and hand over real work only when it's ready.
 - **Copy-and-patch codegen.** Machine-code stencils per IR operation are produced once at build time (clang and
   our own assembler are fine at build time). At compile time the GPU does measure → scan → copy → patch. There is
   no instruction selection or register allocation search on the critical path.
@@ -165,11 +168,12 @@ never occur in the source have `sym_lo = sym_hi = u32::MAX`.
 
 ## CPU exceptions
 
-1. **The device-boot window** (approved 2026-12-08). Metal device creation takes ~25-30 ms per process, and the GPU
-   can do nothing before it. During that window all CPU cores work on the early stages (read, lex, header-parse,
-   and whatever else fits), writing into page-aligned memory that is wrapped as Metal buffers without a copy once
-   the device exists. Everything after the GPU is ready runs on the GPU. CPU versions of a stage must produce
-   output byte-identical to the GPU version, enforced by tests. Whatever finishes fastest wins.
+1. **The boot window** (approved 2026-12-08). Until the device exists and its clocks have ramped, the GPU is
+   slow or unavailable, so all CPU cores run the early stages: read, lex (`eris_lex::cpu`, 2.8 ms for
+   core+alloc+std), header-parse (`eris_syntax::cpu`, 2.7 ms), module loading and cfg (`eris-load`), and
+   whatever else wins there. They write into page-aligned memory that is wrapped as Metal buffers without a copy.
+   CPU versions are Rust (never C++) and byte-identical to the GPU versions, enforced by tests. Whatever finishes
+   fastest wins.
 
 ## Working rules for agents
 

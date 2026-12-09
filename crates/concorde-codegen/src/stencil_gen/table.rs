@@ -105,6 +105,7 @@ pub fn metal_defines() -> String {
         ("S_DATA_A", S_DATA_A),
         ("S_RODATA_A", S_RODATA_A),
         ("S_GOT_A", S_GOT_A),
+        ("S_TVAR_A", S_TVAR_A),
         ("RULE_B12", RULE_B12),
         ("LF_ZERO", LF_ZERO),
         ("LF_TEXT_OFF", LF_TEXT_OFF),
@@ -132,6 +133,7 @@ pub fn metal_defines() -> String {
         ("LF_ENTRY_OFF", LF_ENTRY_OFF),
         ("LF_TEXT_SECT_SIZE", LF_TEXT_SECT_SIZE),
         ("LF_HASH_OFF", LF_HASH_OFF),
+        ("LF_TVARS_REL", LF_TVARS_REL),
     ] {
         d(n, v as u32);
     }

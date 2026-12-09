@@ -10,6 +10,7 @@ use crate::demos::emit_print_u64;
 use crate::ir::*;
 use crate::opcodes::*;
 
+mod atomic;
 mod conv;
 mod int;
 mod mem;
@@ -129,7 +130,7 @@ impl<'a, 'm> Ck<'a, 'm> {
 
 /// Build the program. Returns the module and the test names (index = printed failure id).
 pub fn build(ctx: &MetalContext) -> Result<(ModuleBuf, Vec<String>), String> {
-    let mut m = ModuleBuf::new(ctx, Caps { ops: 400_000, funcs: 32, blocks: 120_000 })?;
+    let mut m = ModuleBuf::new(ctx, Caps { ops: 1_400_000, funcs: 40, blocks: 500_000 })?;
     let write = m.import("_write");
     let imps = [m.import("_abs"), m.import("_sqrt"), m.import("_sqrtf"), m.import("_strlen")];
     m.add_rodata(b"Hello, world!\n\0", 1);
@@ -182,6 +183,18 @@ pub fn build(ctx: &MetalContext) -> Result<(ModuleBuf, Vec<String>), String> {
         let mut ck =
             Ck { b: &mut b, print, data_ptr: dp, n: names.len() as u32, names: &mut names, sc: [[None; 6]; 8] };
         g(&mut ck);
+        b.ret();
+        b.finish();
+    }
+    for part in 0..3 {
+        let f = m.declare_func();
+        fns.push(f);
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        let dp = b.slot(TY_PTR);
+        b.global_addr(dp, false, 0);
+        let mut ck =
+            Ck { b: &mut b, print, data_ptr: dp, n: names.len() as u32, names: &mut names, sc: [[None; 6]; 8] };
+        atomic::atomic_group(&mut ck, part);
         b.ret();
         b.finish();
     }

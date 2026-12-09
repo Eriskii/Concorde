@@ -74,6 +74,23 @@ pub fn define(g: &mut Gen) {
             g.def(OP_ARGF, ty, k as u8, a);
         }
     }
+    // Stack words: value of `ty` (zero-extended to 8 bytes; I128 = two words) <-> [sp, #b] / [x29, #a].
+    for &ty in &ALL_TYS {
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 16, S_A);
+        a.st(3, 16, SP, S_B);
+        if ty == TY_I128 {
+            a.st(3, 17, SP, S_B | S_PLUS8);
+        }
+        g.def(OP_ARGSTK, ty, 0, a);
+        let mut a = Asm::new();
+        a.ld(3, Ext::Zero, 16, FP, S_A);
+        if ty == TY_I128 {
+            a.ld(3, Ext::Zero, 17, FP, S_A | S_PLUS8);
+        }
+        stv(&mut a, ty, 16, S_D);
+        g.def(OP_PARAMSTK, ty, 0, a);
+    }
     let mut a = Asm::new();
     a.bl_hole(S_FUNC_A);
     g.def(OP_CALL, TY_I64, 0, a);

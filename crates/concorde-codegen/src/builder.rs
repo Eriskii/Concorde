@@ -1,6 +1,7 @@
 //! Convenience builder a frontend (or a test) uses to emit ops of one function. Slots are bump-allocated with
 //! natural alignment, keeping narrow slots below the unscaled-offset limits (see `IR.md`, "Frame").
 
+use crate::builder_ext::{Place, arg_places};
 use crate::ir::*;
 use crate::opcodes::*;
 
@@ -9,6 +10,7 @@ pub struct FuncBuilder<'m> {
     pub id: FuncId,
     frame: u32,
     prologue: usize,
+    out_args: u32,
 }
 
 fn tysize(ty: u8) -> u32 {
@@ -21,7 +23,7 @@ impl<'m> FuncBuilder<'m> {
         let prologue = m.n_ops;
         m.func_first_op.as_mut_slice()[id.0 as usize] = prologue as u32;
         m.push(Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 });
-        FuncBuilder { m, id, frame: (out_args + 15) & !15, prologue }
+        FuncBuilder { m, id, frame: (out_args + 15) & !15, prologue, out_args: (out_args + 15) & !15 }
     }
 
     /// Allocate a slot for a value of type `ty`.
@@ -161,13 +163,72 @@ impl<'m> FuncBuilder<'m> {
         d
     }
 
-    /// Load call arguments into x0.. (128-bit values take two registers).
+    /// Place call arguments: registers for the first 8 words (`OP_ARG`), then the outgoing stack area (`OP_ARGSTK`).
+    /// See `arg_places` for the assignment rule.
     fn args(&mut self, args: &[(u8, Slot)]) {
-        let mut k = 0u16;
-        for &(ty, s) in args {
-            self.op(OP_ARG, ty, k, 0, s, 0);
-            k += if ty == TY_I128 { 2 } else { 1 };
+        let tys: Vec<u8> = args.iter().map(|a| a.0).collect();
+        let (places, stack) = arg_places(&tys);
+        assert!(stack <= self.out_args, "call needs {stack} B of outgoing stack arguments, {} reserved", self.out_args);
+        for (&(ty, s), pl) in args.iter().zip(places) {
+            match pl {
+                Place::Reg(k) => self.op(OP_ARG, ty, k as u16, 0, s, 0),
+                Place::Stack(off) => self.op(OP_ARGSTK, ty, 0, 0, s, off),
+            }
         }
+    }
+
+    /// Receive all parameters of the internal convention (see `arg_places`) into new slots.
+    pub fn params(&mut self, tys: &[u8]) -> Vec<Slot> {
+        let (places, _) = arg_places(tys);
+        let mut slots: Vec<Slot> = tys.iter().map(|&t| self.slot(t)).collect();
+        // Registers first (x0..x7 are live until saved); stack words use x16/x17 only.
+        for (i, (&ty, pl)) in tys.iter().zip(&places).enumerate() {
+            if let Place::Reg(k) = *pl {
+                self.op(OP_PARAM, ty, k as u16, slots[i], 0, 0);
+            }
+        }
+        for (i, (&ty, pl)) in tys.iter().zip(&places).enumerate() {
+            if let Place::Stack(off) = *pl {
+                self.op(OP_PARAMSTK, ty, 0, slots[i], 16 + off, 0);
+            }
+        }
+        std::mem::take(&mut slots)
+    }
+
+    /// C call of a variadic function (Apple arm64: the variadic part goes on the stack, 8 bytes per argument,
+    /// 16-aligned for I128). `fixed` are integer/pointer arguments in x0..; floats in `var` must already be F64 and
+    /// narrow integers widened to I32 by the frontend (C default promotions).
+    pub fn call_ext_variadic(
+        &mut self,
+        imp: Import,
+        fixed: &[(u8, Slot)],
+        var: &[(u8, Slot)],
+        ret: Option<u8>,
+    ) -> Option<Slot> {
+        assert!(fixed.len() <= 8 && fixed.iter().all(|a| !matches!(a.0, TY_I128 | TY_F32 | TY_F64)));
+        let mut off = 0u32;
+        for &(ty, s) in var {
+            assert!(ty != TY_F32 && ty != TY_I8 && ty != TY_I16, "promote variadic float/narrow arguments first");
+            if ty == TY_I128 {
+                off = (off + 15) & !15;
+            }
+            assert!(
+                off + tysize(ty).max(8) <= self.out_args,
+                "variadic call needs more than the {} B reserved",
+                self.out_args
+            );
+            self.op(OP_ARGSTK, ty, 0, 0, s, off);
+            off += tysize(ty).max(8);
+        }
+        for (k, &(ty, s)) in fixed.iter().enumerate() {
+            self.op(OP_ARG, ty, k as u16, 0, s, 0);
+        }
+        self.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        ret.map(|ty| {
+            let d = self.slot(ty);
+            self.op(OP_RETVAL, ty, 0, d, 0, 0);
+            d
+        })
     }
 
     /// Internal-convention call: args in x0.., result (if any) from x0 into a new slot.

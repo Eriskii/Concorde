@@ -11,7 +11,7 @@ use objc2_metal::{MTLBuffer, MTLComputePipelineState};
 
 use crate::ir::ModuleBuf;
 use crate::macho::build_image;
-use crate::opcodes::{LF_FILE_SIZE, LF_TEXT_WORDS, N_LAYOUT};
+use crate::opcodes::{LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT};
 
 mod stages;
 use stages::{Bufs, Stage, pack_image};
@@ -70,7 +70,8 @@ pub struct CompileTimes {
     pub stage_ms: Vec<(&'static str, f64)>,
 }
 
-const MY_KERNELS: [&str; 6] = ["cg_measure", "cg_emit", "cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages"];
+const MY_KERNELS: [&str; 7] =
+    ["cg_measure", "cg_emit", "cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc"];
 
 fn tg(p: &ProtocolObject<dyn MTLComputePipelineState>) -> usize {
     p.maxTotalThreadsPerThreadgroup().min(256)
@@ -99,7 +100,7 @@ impl Backend {
             LibrarySpec {
                 label: "concorde-codegen/link",
                 sources: &[("cg_consts", CONSTS), ("cg_link", LINK)],
-                kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages"],
+                kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc"],
             },
         ])?;
         concorde_gpu::scan::register(ctx)?;
@@ -159,9 +160,10 @@ impl Backend {
         let sizes = ctx.alloc_buffer::<u32>(n)?;
         let op_off = ctx.alloc_buffer::<u32>(n)?;
         let total = ctx.alloc_zeroed::<u32>(1)?;
-        let layout = ctx.alloc_zeroed::<u64>(N_LAYOUT)?;
+        let mut layout = ctx.alloc_zeroed::<u64>(N_LAYOUT)?;
         let status = ctx.alloc_zeroed::<u32>(4)?;
-        let (blob_len, regions_off, patches_off, packed) = pack_image(&img);
+        let (blob_len, regions_off, patches_off, relocs_off, packed) = pack_image(&img);
+        layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
         let imgbuf = ctx.upload_slice(&packed)?;
         tm.buffers_ms = t.elapsed().as_secs_f64() * 1e3;
 
@@ -186,6 +188,8 @@ impl Backend {
             blob_len,
             regions_off,
             patches_off,
+            relocs_off,
+            n_relocs: img.relocs.len(),
             n_patches: img.patches.len(),
             n_regions: img.regions.len(),
             params,

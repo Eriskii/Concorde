@@ -4,6 +4,7 @@
 //! `layout[field] + addend` by `cg_image_copy`. See `IR.md` for the layout.
 
 use crate::ir::ModuleBuf;
+use crate::macho_fixups::{DataPlan, PAGE, plan_data};
 use crate::opcodes::*;
 
 pub const IDENT_MAX: usize = 48;
@@ -19,6 +20,10 @@ pub struct Image {
     pub data_pad: u32,
     pub fixups_len: u32,
     pub hash_off: u32,
+    /// Rebase records for `cg_reloc` (see `macho_fixups`), and the TLV descriptor offset inside `__DATA` (a layout
+    /// input written to `L[LF_TVARS_REL]` before the emit stage).
+    pub relocs: Vec<[u32; 4]>,
+    pub tvars_rel: u32,
 }
 
 struct W {
@@ -95,16 +100,29 @@ fn segment(w: &mut W, name: &str, nsects: u32, flags: u32, prot: u32, vm: [V; 4]
     w.u32(flags);
 }
 
+/// A section header; `addr` and `off` are layout fields plus addends (`off` `None` for zerofill).
 #[allow(clippy::too_many_arguments)]
-fn section(w: &mut W, sect: &str, seg: &str, addr_f: u8, size: Result<u64, u8>, off_f: u8, align: u32, flags: u32) {
+fn section(
+    w: &mut W,
+    sect: &str,
+    seg: &str,
+    addr: (u8, u32),
+    size: Result<u64, u8>,
+    off: Option<(u8, u32)>,
+    align: u32,
+    flags: u32,
+) {
     w.name16(sect);
     w.name16(seg);
-    w.p64(addr_f);
+    w.patch(8, false, addr.0, addr.1);
     match size {
         Ok(s) => w.u64(s),
         Err(f) => w.p64(f),
     }
-    w.p32(off_f);
+    match off {
+        Some((f, a)) => w.patch(4, false, f, a),
+        None => w.u32(0),
+    }
     w.u32(align);
     w.u32(0);
     w.u32(0);
@@ -114,37 +132,29 @@ fn section(w: &mut W, sect: &str, seg: &str, addr_f: u8, size: Result<u64, u8>, 
     w.u32(0);
 }
 
-fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32) {
+fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan) {
     let ro = !m.rodata.is_empty();
-    let has_data = !m.data.is_empty();
+    let n_dsect =
+        (!m.data.is_empty()) as u32 + (d.tvars_size > 0) as u32 + (d.tdata_size > 0) as u32 + (d.tbss_size > 0) as u32;
     let got = (8 * m.imports.len()) as u64;
     let ncmds = 14u32;
     let dylib_len = 56u32;
-    let size_cmds = 72 * 5
-        + 80 * (1 + ro as u32 + (got > 0) as u32 + has_data as u32)
-        + 16
-        + 24
-        + 80
-        + 32
-        + 24
-        + 24
-        + 24
-        + dylib_len
-        + 16;
+    let size_cmds =
+        72 * 5 + 80 * (1 + ro as u32 + (got > 0) as u32 + n_dsect) + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + 16;
     w.u32(0xFEED_FACF);
     w.u32(0x0100_000C);
     w.u32(0);
     w.u32(2);
     w.u32(ncmds);
     w.u32(size_cmds);
-    w.u32(0x0000_0001 | 0x0000_0004 | 0x0000_0080 | 0x0020_0000);
+    w.u32(0x0000_0001 | 0x0000_0004 | 0x0000_0080 | 0x0020_0000 | if d.tvars_size > 0 { 0x0080_0000 } else { 0 });
     w.u32(0);
     let lc_start = w.buf.len();
     segment(w, "__PAGEZERO", 0, 0, 0, [V::Fixed(0), V::Fixed(VM_BASE), V::Fixed(0), V::Fixed(0)]);
     segment(w, "__TEXT", 1 + ro as u32, 0, 5, [V::Fixed(VM_BASE), V::Field(LF_TS), V::Fixed(0), V::Field(LF_TS)]);
-    section(w, "__text", "__TEXT", LF_TEXT_VM, Err(LF_TEXT_SECT_SIZE), LF_TEXT_OFF, 2, 0x8000_0400);
+    section(w, "__text", "__TEXT", (LF_TEXT_VM, 0), Err(LF_TEXT_SECT_SIZE), Some((LF_TEXT_OFF, 0)), 2, 0x8000_0400);
     if ro {
-        section(w, "__const", "__TEXT", LF_RODATA_VM, Ok(m.rodata.len() as u64), LF_RO_OFF, 4, 0);
+        section(w, "__const", "__TEXT", (LF_RODATA_VM, 0), Ok(m.rodata.len() as u64), Some((LF_RO_OFF, 0)), 4, 0);
     }
     segment(
         w,
@@ -155,18 +165,31 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32) {
         [V::Field(LF_GOT_VM), V::Fixed(0x4000), V::Field(LF_GOT_OFF), V::Fixed(0x4000)],
     );
     if got > 0 {
-        section(w, "__got", "__DATA_CONST", LF_GOT_VM, Ok(got), LF_GOT_OFF, 3, 6);
+        section(w, "__got", "__DATA_CONST", (LF_GOT_VM, 0), Ok(got), Some((LF_GOT_OFF, 0)), 3, 6);
     }
     segment(
         w,
         "__DATA",
-        has_data as u32,
+        n_dsect,
         0,
         3,
         [V::Field(LF_DATA_VM), V::Field(LF_DS), V::Field(LF_DATA_OFF), V::Field(LF_DS)],
     );
-    if has_data {
-        section(w, "__data", "__DATA", LF_DATA_VM, Ok(m.data.len() as u64), LF_DATA_OFF, 4, 0);
+    let dsec = |w: &mut W, name: &str, off: u32, size: u32, flags: u32, zerofill: bool| {
+        let o = if zerofill { None } else { Some((LF_DATA_OFF, off)) };
+        section(w, name, "__DATA", (LF_DATA_VM, off), Ok(size as u64), o, 4, flags);
+    };
+    if !m.data.is_empty() {
+        dsec(w, "__data", 0, m.data.len() as u32, 0, false);
+    }
+    if d.tvars_size > 0 {
+        dsec(w, "__thread_vars", d.tvars_off, d.tvars_size, 0x13, false);
+    }
+    if d.tdata_size > 0 {
+        dsec(w, "__thread_data", d.tdata_off, d.tdata_size, 0x11, false);
+    }
+    if d.tbss_size > 0 {
+        dsec(w, "__thread_bss", d.tbss_off, d.tbss_size, 0x12, true);
     }
     segment(
         w,
@@ -220,8 +243,9 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32) {
     assert_eq!(w.buf.len() - lc_start, size_cmds as usize);
 }
 
-/// Chained fixups blob: one segment (`__DATA_CONST`) holding the GOT, one bind per import.
-fn fixups(m: &ModuleBuf, w: &mut W) {
+/// Chained fixups blob: `__DATA_CONST` holds the GOT (one bind per import); `__DATA` holds the chains over the
+/// data image (rebases, TLV thunk binds).
+fn fixups(m: &ModuleBuf, d: &DataPlan, w: &mut W) {
     let n = m.imports.len() as u32;
     let mut syms = Vec::new();
     let mut offs = Vec::new();
@@ -231,8 +255,11 @@ fn fixups(m: &ModuleBuf, w: &mut W) {
         syms.push(0);
     }
     let starts = 32u32;
-    let seg_info = starts + 24;
-    let imports = seg_info + 24;
+    let got_starts = 24u32; // offset of each starts_in_segment from `starts`
+    let got_len = if n > 0 { 24 } else { 0 };
+    let data_starts = got_starts + got_len;
+    let data_len = if d.n_fixups > 0 { (22 + 2 * d.page_start.len() as u32 + 7) & !7 } else { 0 };
+    let imports = starts + data_starts + data_len;
     let symbols = imports + 4 * n;
     w.u32(0); // fixups_version
     w.u32(starts);
@@ -244,16 +271,34 @@ fn fixups(m: &ModuleBuf, w: &mut W) {
     w.u32(0); // pad to 32
     w.u32(5); // seg_count
     for i in 0..5u32 {
-        w.u32(if i == 2 && n > 0 { 24 } else { 0 });
+        w.u32(match i {
+            2 if n > 0 => got_starts,
+            3 if d.n_fixups > 0 => data_starts,
+            _ => 0,
+        });
     }
-    // dyld_chained_starts_in_segment for __DATA_CONST
-    w.u32(24);
-    w.u16(0x4000);
-    w.u16(2); // DYLD_CHAINED_PTR_64
-    w.patch(8, false, LF_GOT_OFF, 0);
-    w.u32(0);
-    w.u16(1);
-    w.u16(0);
+    if n > 0 {
+        // dyld_chained_starts_in_segment for __DATA_CONST
+        w.u32(24);
+        w.u16(PAGE as u16);
+        w.u16(2); // DYLD_CHAINED_PTR_64
+        w.patch(8, false, LF_GOT_OFF, 0);
+        w.u32(0);
+        w.u16(1);
+        w.u16(0);
+    }
+    if d.n_fixups > 0 {
+        w.u32(data_len);
+        w.u16(PAGE as u16);
+        w.u16(2);
+        w.patch(8, false, LF_DATA_OFF, 0);
+        w.u32(0);
+        w.u16(d.page_start.len() as u16);
+        for &p in &d.page_start {
+            w.u16(p);
+        }
+        w.pad_to(8);
+    }
     assert_eq!(w.buf.len() as u32, imports);
     for &o in &offs {
         w.u32(1 | (o << 9)); // lib ordinal 1 (libSystem), name offset
@@ -300,13 +345,14 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
     };
     // Fixups first: its length is needed by the header.
     let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    fixups(m, &mut wf);
+    let plan = plan_data(m);
+    fixups(m, &plan, &mut wf);
     let fixups_len = wf.buf.len() as u32;
     wf.buf.resize(wf.buf.len() + 16, 0); // empty string table
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
 
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len);
+    header(m, &mut wh, fixups_len, &plan);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     wh.pad_to(4);
     patches.append(&mut wh.patches);
@@ -340,11 +386,10 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
         b.resize(ro_pad as usize, 0);
         add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
     }
-    let data_pad = (m.data.len() as u32 + 15) & !15;
+    let data_pad = plan.total;
     if data_pad > 0 {
-        let mut b = m.data.clone();
-        b.resize(data_pad as usize, 0);
-        add(&mut blob, &mut regions, &b, LF_DATA_OFF, 0);
+        add(&mut blob, &mut regions, &plan.bytes, LF_DATA_OFF, 0);
     }
-    Image { blob, regions, patches, text_off, ro_pad, data_pad, fixups_len, hash_off }
+    let tvars_rel = plan.tvars_off;
+    Image { blob, regions, patches, text_off, ro_pad, data_pad, fixups_len, hash_off, relocs: plan.relocs, tvars_rel }
 }

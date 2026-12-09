@@ -1,0 +1,202 @@
+//! Rust twin of `cg_emit.metal`: copy the stencil of one op to its words and patch the holes.
+
+use super::tables::{NO_STENCIL, Tables, const_plan, const_value};
+use crate::ir::Op;
+use crate::opcodes::*;
+
+/// What `emit_op` needs from the layout, op offsets and block/function tables.
+pub struct EmitCtx<'a> {
+    pub t: &'a Tables,
+    pub op_off: &'a [u32],
+    pub block_first: &'a [u32],
+    pub func_first: &'a [u32],
+    pub layout: &'a [u64],
+}
+
+/// Outcome of one op; the driver turns these into the two status words (highest failing op + 1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct OpStatus {
+    pub no_stencil: bool,
+    pub bad: bool,
+}
+
+fn plus_addend(p: u32) -> u64 {
+    match p {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 0,
+    }
+}
+
+impl EmitCtx<'_> {
+    fn src_value(&self, src: u32, op: &Op) -> u64 {
+        let l = self.layout;
+        let text_vm = l[LF_TEXT_VM as usize];
+        let v = match (src & 15) as u8 {
+            S_D => op.d as u64,
+            S_A => op.a as u64,
+            S_B => op.b as u64,
+            S_IMM64 => op.a as u64 | (op.b as u64) << 32,
+            S_BLOCK_A => text_vm + 4 * self.op_off[self.block_first[op.a as usize] as usize] as u64,
+            S_BLOCK_B => text_vm + 4 * self.op_off[self.block_first[op.b as usize] as usize] as u64,
+            S_BLOCK_D => text_vm + 4 * self.op_off[self.block_first[op.d as usize] as usize] as u64,
+            S_FUNC_A => text_vm + 4 * self.op_off[self.func_first[op.a as usize] as usize] as u64,
+            S_DATA_A => l[LF_DATA_VM as usize] + op.a as u64,
+            S_RODATA_A => l[LF_RODATA_VM as usize] + op.a as u64,
+            S_GOT_A => l[LF_GOT_VM as usize] + 8 * op.a as u64,
+            S_TVAR_A => l[LF_DATA_VM as usize] + l[LF_TVARS_REL as usize] + 24 * op.a as u64,
+            _ => 0,
+        };
+        v.wrapping_add(plus_addend((src >> 4) & 15))
+    }
+}
+
+fn patch_word(w: u32, kind: u32, v: u64, pc: u64, bad: &mut bool) -> u32 {
+    if kind >= K_LDST0 as u32 && kind <= K_LDST4 as u32 {
+        let s = kind - K_LDST0 as u32;
+        if v & ((1u64 << s) - 1) != 0 || (v >> s) >= 4096 {
+            *bad = true;
+        }
+        return w | (((v >> s) & 0xFFF) as u32) << 10;
+    }
+    match kind as u8 {
+        K_ADD12 => {
+            if v >= 4096 {
+                *bad = true;
+            }
+            w | ((v & 0xFFF) as u32) << 10
+        }
+        K_ADD12_LO => w | ((v & 0xFFF) as u32) << 10,
+        K_ADD12_HI => {
+            if (v >> 24) != 0 {
+                *bad = true;
+            }
+            w | (((v >> 12) & 0xFFF) as u32) << 10
+        }
+        K_MOVW0 | K_MOVW1 | K_MOVW2 | K_MOVW3 => w | (((v >> (16 * (kind - K_MOVW0 as u32))) & 0xFFFF) as u32) << 5,
+        K_MOVW0_CHK => {
+            if v >= 65536 {
+                *bad = true;
+            }
+            w | ((v & 0xFFFF) as u32) << 5
+        }
+        K_B26 => {
+            let rel = (v as i64).wrapping_sub(pc as i64) >> 2;
+            if !(-(1 << 25)..(1 << 25)).contains(&rel) {
+                *bad = true;
+            }
+            w | (rel & 0x3FF_FFFF) as u32
+        }
+        K_ADRP => {
+            let pg = ((v >> 12) as i64).wrapping_sub((pc >> 12) as i64);
+            if !(-(1 << 20)..(1 << 20)).contains(&pg) {
+                *bad = true;
+            }
+            w | (((pg & 3) as u32) << 29) | ((((pg >> 2) & 0x7FFFF) as u32) << 5)
+        }
+        K_PAGEOFF0 => w | ((v & 0xFFF) as u32) << 10,
+        K_PAGEOFF3 => w | (((v & 0xFFF) >> 3) as u32) << 10,
+        _ => w,
+    }
+}
+
+fn movw(base_x: u32, base_w: u32, wide: bool, imm: u32, hw: u32) -> u32 {
+    (if wide { base_x } else { base_w }) | (hw << 21) | (imm << 5)
+}
+
+/// Emit op number `_gid` into `out` (its words, starting at op offset `w0`), `pc0` its virtual address.
+pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
+    let mut bad = false;
+    if op.code == OP_CONST {
+        let (_, neg, wide) = const_plan(op);
+        let v = const_value(op);
+        let nch = if wide { 4 } else { 2 };
+        let skip = if neg { 0xFFFF } else { 0 };
+        let mut n = 0usize;
+        for k in 0..nch {
+            let c = ((v >> (16 * k)) & 0xFFFF) as u32;
+            if c == skip {
+                continue;
+            }
+            out[n] = if n == 0 {
+                if neg {
+                    movw(0x9280_0000, 0x1280_0000, wide, (!c) & 0xFFFF, k)
+                } else {
+                    movw(0xD280_0000, 0x5280_0000, wide, c, k)
+                }
+            } else {
+                movw(0xF280_0000, 0x7280_0000, wide, c, k)
+            };
+            n += 1;
+        }
+        if n == 0 {
+            out[0] = if neg {
+                movw(0x9280_0000, 0x1280_0000, wide, 0, 0)
+            } else {
+                movw(0xD280_0000, 0x5280_0000, wide, 0, 0)
+            };
+            n = 1;
+        }
+        let s = match op.ty {
+            0 => 0,
+            1 => 1,
+            2 | 5 => 2,
+            _ => 3,
+        };
+        if (op.d & ((1 << s) - 1)) != 0 || (op.d >> s) >= 4096 {
+            bad = true;
+        }
+        out[n] = 0x3900_0000 | (s << 30) | ((op.d >> s) << 10) | (31 << 5);
+    } else if op.code == OP_COPYN || op.code == OP_MEMCPY {
+        let n = op.b;
+        if op.code == OP_COPYN {
+            if op.a >= 4096 || op.d >= 4096 {
+                bad = true;
+            }
+            out[0] = 0x9100_03E0 | (op.d << 10) | 9;
+            out[1] = 0x9100_03E0 | (op.a << 10) | 10;
+        } else {
+            if (op.d & 7) != 0 || (op.a & 7) != 0 || op.d >= 32768 || op.a >= 32768 {
+                bad = true;
+            }
+            out[0] = 0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9;
+            out[1] = 0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10;
+        }
+        let (mut k, mut o) = (2usize, 0u32);
+        for s in (0..=3u32).rev() {
+            let cnt = if s == 3 { n >> 3 } else { (n >> s) & 1 };
+            for _ in 0..cnt {
+                let imm = (o >> s) & 0xFFF;
+                if (o >> s) >= 4096 {
+                    bad = true;
+                }
+                out[k] = (0x3940_0000 | (s << 30)) | (imm << 10) | (10 << 5);
+                out[k + 1] = (0x3900_0000 | (s << 30)) | (imm << 10) | (9 << 5);
+                k += 2;
+                o += 1 << s;
+            }
+        }
+    } else {
+        let id = x.t.stencil_id(op);
+        if id == NO_STENCIL {
+            return OpStatus { no_stencil: true, bad: false };
+        }
+        let b = &x.t.blob;
+        let (info0, info1) = x.t.info(id);
+        let nw = ((info0 >> 16) & 0xFF) as usize;
+        let nh = (info0 >> 24) as usize;
+        let sw = b[4] as usize + (info0 & 0xFFFF) as usize;
+        out[..nw].copy_from_slice(&b[sw..sw + nw]);
+        let hs = b[5] as usize + info1 as usize;
+        for &h in &b[hs..hs + nh] {
+            let wi = (h & 0xFF) as usize;
+            let kind = (h >> 8) & 0xFF;
+            let src = (h >> 16) & 0xFF;
+            let v = x.src_value(src, op);
+            out[wi] = patch_word(out[wi], kind, v, pc0 + 4 * wi as u64, &mut bad);
+        }
+    }
+    OpStatus { no_stencil: false, bad }
+}

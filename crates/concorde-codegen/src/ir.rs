@@ -20,6 +20,33 @@ pub struct Op {
     pub b: u32,
 }
 
+/// What a pointer-sized static (a rebase fixup in `__DATA`) points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocTarget {
+    /// Code: the function's entry plus `addend` bytes.
+    Func(FuncId),
+    /// An offset into the rodata image (`add_rodata`), plus `addend`.
+    Rodata(u32),
+    /// An offset into the data image (`add_data`), plus `addend`.
+    Data(u32),
+}
+
+/// An 8-byte slot at `at` in the data image that dyld fills with `target` plus the ASLR slide.
+#[derive(Clone, Copy, Debug)]
+pub struct Reloc {
+    pub at: u32,
+    pub target: RelocTarget,
+    pub addend: u32,
+}
+
+/// A thread-local variable: where its initial bytes live (`__thread_data`, or `__thread_bss` when `zero`).
+#[derive(Clone, Copy, Debug)]
+pub struct Tlv {
+    pub zero: bool,
+    /// Offset inside `tdata` (initialized) or `tbss` (zero-initialized).
+    pub off: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
     pub ops: usize,
@@ -44,6 +71,12 @@ pub struct ModuleBuf {
     pub data: Vec<u8>,
     /// libSystem symbols (with the leading underscore); import `i` has GOT entry `i`.
     pub imports: Vec<String>,
+    /// Rebase fixups for statics holding pointers (see `add_reloc`).
+    pub relocs: Vec<Reloc>,
+    /// Thread-local variables (`add_tlv`), their initial image and the zero-initialized size.
+    pub tlvs: Vec<Tlv>,
+    pub tdata: Vec<u8>,
+    pub tbss_len: u32,
 }
 
 impl ModuleBuf {
@@ -60,6 +93,10 @@ impl ModuleBuf {
             rodata: Vec::new(),
             data: Vec::new(),
             imports: Vec::new(),
+            relocs: Vec::new(),
+            tlvs: Vec::new(),
+            tdata: Vec::new(),
+            tbss_len: 0,
         })
     }
 
@@ -119,6 +156,42 @@ impl ModuleBuf {
         let off = self.data.len() as u32;
         self.data.extend_from_slice(bytes);
         off
+    }
+
+    /// Declare that the 8 bytes at data offset `at` (8-aligned, inside `data`) hold a pointer to `target + addend`.
+    /// dyld rebases it at load time (chained `DYLD_CHAINED_PTR_64`), so ASLR works. The bytes already in `data` there
+    /// are ignored. Pointers to code are resolved by the back end after layout (`cg_reloc`).
+    pub fn add_reloc(&mut self, at: u32, target: RelocTarget, addend: u32) {
+        assert!(at.is_multiple_of(8) && at as usize + 8 <= self.data.len(), "reloc outside the data image");
+        assert!(
+            !matches!(target, RelocTarget::Func(f) if f.0 as usize >= self.n_funcs),
+            "reloc to an undeclared function"
+        );
+        assert!(self.relocs.len() < (1 << 24), "too many relocations");
+        self.relocs.push(Reloc { at, target, addend });
+    }
+
+    /// Declare a thread-local of `size` bytes (alignment at most 16): initialized from `init` if given (padded with
+    /// zeros), else zero. Returns its index for `TlsAddr`. Needs `import("__tlv_bootstrap")`, done here.
+    pub fn add_tlv(&mut self, init: Option<&[u8]>, size: u32, align: u32) -> u32 {
+        assert!(align.is_power_of_two() && align <= 16 && init.is_none_or(|b| b.len() <= size as usize));
+        self.import("__tlv_bootstrap");
+        let (zero, off) = if let Some(b) = init {
+            while !self.tdata.len().is_multiple_of(align as usize) {
+                self.tdata.push(0);
+            }
+            let off = self.tdata.len() as u32;
+            self.tdata.extend_from_slice(b);
+            self.tdata.resize(off as usize + size as usize, 0);
+            (false, off)
+        } else {
+            self.tbss_len = self.tbss_len.next_multiple_of(align);
+            let off = self.tbss_len;
+            self.tbss_len += size;
+            (true, off)
+        };
+        self.tlvs.push(Tlv { zero, off });
+        self.tlvs.len() as u32 - 1
     }
 
     pub fn ops(&self) -> &[Op] {

@@ -31,7 +31,20 @@ numbered! {
     OP_RET = 76, OP_RETI = 77, OP_TRAP = 78,
     OP_PARAM = 79, OP_PARAMF = 80, OP_ARG = 81, OP_ARGS = 82, OP_ARGF = 83,
     OP_CALL = 84, OP_CALLIND = 85, OP_CALLEXT = 86, OP_RETVAL = 87, OP_RETVALF = 88,
+    // Atomics (aarch64 LSE). `sub` = memory ordering, see `ORD_*`.
+    OP_ATOMIC_LOAD = 89, OP_ATOMIC_STORE = 90, OP_ATOMIC_XCHG = 91, OP_ATOMIC_CAS = 92,
+    OP_FETCH_ADD = 93, OP_FETCH_SUB = 94, OP_FETCH_AND = 95, OP_FETCH_OR = 96, OP_FETCH_XOR = 97,
+    OP_FETCH_SMAX = 98, OP_FETCH_SMIN = 99, OP_FETCH_UMAX = 100, OP_FETCH_UMIN = 101, OP_FETCH_NAND = 102,
+    OP_FENCE = 103,
+    // Thread-locals: `d = &tlv[a]` through the descriptor thunk.
+    OP_TLSADDR = 104,
+    // Stack-passed arguments: `ArgStk` stores slot `a` as 8-byte word(s) at `[sp, #b]` (outgoing area), `ParamStk` loads
+    // slot `d` from `[x29, #a]` (incoming, a >= 16). Both use x16/x17 only.
+    OP_ARGSTK = 105, OP_PARAMSTK = 106,
 }
+
+// Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.
+numbered! { ORD_RELAXED = 0, ORD_ACQUIRE = 1, ORD_RELEASE = 2, ORD_ACQREL = 3 }
 pub const N_OPCODES: usize = 128;
 
 // Variant selection rules (per opcode).
@@ -55,6 +68,8 @@ numbered! {
 numbered! {
     S_NONE = 0, S_D = 1, S_A = 2, S_B = 3, S_IMM64 = 4, S_BLOCK_A = 5, S_BLOCK_B = 6, S_BLOCK_D = 7, S_FUNC_A = 8,
     S_DATA_A = 9, S_RODATA_A = 10, S_GOT_A = 11,
+    // Address of TLV descriptor `a`: data base + `L[LF_TVARS_REL]` + 24 * a.
+    S_TVAR_A = 12,
 }
 // Source addend, in bits 4..7: value += [0, 1, 2, 4, 8][code].
 numbered! { S_PLUS1 = 0x10, S_PLUS2 = 0x20, S_PLUS4 = 0x30, S_PLUS8 = 0x40 }
@@ -65,5 +80,7 @@ numbered! {
     LF_GOT_OFF = 7, LF_GOT_VM = 8, LF_DATA_OFF = 9, LF_DATA_VM = 10, LF_DS = 11, LF_LE_OFF = 12, LF_LE_VM = 13,
     LF_STR_OFF = 14, LF_SIG_OFF = 15, LF_NSLOTS = 16, LF_CD_LEN = 17, LF_SB_LEN = 18, LF_SIG_SIZE = 19,
     LF_FILE_SIZE = 20, LF_LE_SIZE = 21, LF_LE_VMSIZE = 22, LF_ENTRY_OFF = 23, LF_TEXT_SECT_SIZE = 24, LF_HASH_OFF = 25,
+    // Written by the host before the dispatches (the GPU layout kernel leaves it alone).
+    LF_TVARS_REL = 26,
 }
 pub const N_LAYOUT: usize = 32;

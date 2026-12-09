@@ -36,6 +36,7 @@ dependencies = [
 name = "concorde-codegen"
 version = "0.1.0"
 dependencies = [
+ "concorde-cpu",
  "concorde-gpu",
  "objc2",
  "objc2-metal",

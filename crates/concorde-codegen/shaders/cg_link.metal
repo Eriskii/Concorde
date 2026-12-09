@@ -182,3 +182,28 @@ kernel void cg_sha_pages(
     ulong dest = (L[LF_SIG_OFF] + 20ul + L[LF_HASH_OFF] + 32ul * ulong(gid)) >> 2;
     for (uint j = 0; j < 8u; j++) file[dest + j] = bswap32(h[j]);
 }
+
+// Rebase fixups of statics holding pointers: one thread per record {at, kind | next << 8, arg, addend}, kind 0 =
+// function (arg = function id), 1 = rodata offset, 2 = data offset. Writes a DYLD_CHAINED_PTR_64 rebase entry
+// (target[0:36] = unslid vmaddr, next[51:63]) at data offset `at`. No loops.
+kernel void cg_reloc(
+    device const uint4* rel        [[buffer(0)]],
+    device const uint*  op_off     [[buffer(1)]],
+    device const uint*  func_first [[buffer(2)]],
+    device const ulong* L          [[buffer(3)]],
+    device uint*        file       [[buffer(4)]],
+    constant uint&      n          [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    uint4 r = rel[gid];
+    uint kind = r.y & 0xFFu;
+    ulong next = ulong(r.y >> 8);
+    ulong base = (kind == 0u) ? L[LF_TEXT_VM] + 4ul * ulong(op_off[func_first[r.z]])
+               : (kind == 1u) ? L[LF_RODATA_VM] + ulong(r.z)
+                              : L[LF_DATA_VM] + ulong(r.z);
+    ulong v = ((base + ulong(r.w)) & 0xFFFFFFFFFul) | (next << 51);
+    ulong dest = (L[LF_DATA_OFF] + ulong(r.x)) >> 2;
+    file[dest] = uint(v & 0xFFFFFFFFul);
+    file[dest + 1ul] = uint(v >> 32);
+}

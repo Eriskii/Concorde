@@ -14,12 +14,21 @@ pub(super) enum Stage {
     ImagePatch,
     ImageCopy,
     Emit,
+    Reloc,
     Sha,
 }
 
 impl Stage {
-    pub(super) const ALL: [Stage; 7] =
-        [Stage::Measure, Stage::Scan, Stage::Layout, Stage::ImagePatch, Stage::ImageCopy, Stage::Emit, Stage::Sha];
+    pub(super) const ALL: [Stage; 8] = [
+        Stage::Measure,
+        Stage::Scan,
+        Stage::Layout,
+        Stage::ImagePatch,
+        Stage::ImageCopy,
+        Stage::Emit,
+        Stage::Reloc,
+        Stage::Sha,
+    ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -29,6 +38,7 @@ impl Stage {
             Stage::ImagePatch => "image_patch",
             Stage::ImageCopy => "image_copy",
             Stage::Emit => "emit",
+            Stage::Reloc => "reloc",
             Stage::Sha => "sha256_pages",
         }
     }
@@ -45,6 +55,8 @@ pub(super) struct Bufs<'a> {
     pub(super) blob_len: usize,
     pub(super) regions_off: usize,
     pub(super) patches_off: usize,
+    pub(super) relocs_off: usize,
+    pub(super) n_relocs: usize,
     pub(super) n_patches: usize,
     pub(super) n_regions: usize,
     pub(super) params: LayoutParams,
@@ -119,6 +131,20 @@ impl Backend {
                 b.set_bytes(8, &(n as u32));
                 b.dispatch_threads(n, tg(p));
             }
+            // Rebase fixups: one thread per record, after layout and after the data image was copied.
+            Stage::Reloc => {
+                if x.n_relocs > 0 {
+                    let p = ctx.pipeline("cg_reloc");
+                    b.bind_pipeline(p);
+                    b.set_buffer_offset(0, x.imgbuf, x.relocs_off);
+                    b.set_buffer(1, x.op_off);
+                    b.set_buffer(2, &m.func_first_op);
+                    b.set_buffer(3, x.layout);
+                    b.set_buffer(4, x.out);
+                    b.set_bytes(5, &(x.n_relocs as u32));
+                    b.dispatch_threads(x.n_relocs, tg(p));
+                }
+            }
             // One thread per 4 KiB page, sized for the worst case; threads past the real page count exit.
             Stage::Sha => {
                 let p = ctx.pipeline("cg_sha_pages");
@@ -133,8 +159,8 @@ impl Backend {
 }
 
 /// Pack blob | regions | patches (each 16-aligned) into one upload. The patch kernel patches the blob in place
-/// before the copy kernel moves it. Returns (blob length, regions offset, patches offset, bytes).
-pub(super) fn pack_image(img: &Image) -> (usize, usize, usize, Vec<u8>) {
+/// before the copy kernel moves it; rebase records follow. Returns (blob length, regions, patches and relocs offsets, bytes).
+pub(super) fn pack_image(img: &Image) -> (usize, usize, usize, usize, Vec<u8>) {
     let mut v = Vec::new();
     let blob_len = img.blob.len().next_multiple_of(16);
     v.extend_from_slice(&img.blob);
@@ -152,6 +178,13 @@ pub(super) fn pack_image(img: &Image) -> (usize, usize, usize, Vec<u8>) {
             v.extend_from_slice(&w.to_le_bytes());
         }
     }
+    v.resize(v.len().next_multiple_of(16), 0);
+    let relocs_off = v.len();
+    for r in &img.relocs {
+        for w in r {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+    }
     v.resize(v.len() + 16, 0);
-    (img.blob.len(), regions_off, patches_off, v)
+    (img.blob.len(), regions_off, patches_off, relocs_off, v)
 }

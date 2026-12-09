@@ -92,9 +92,7 @@ asserts the bound. Slow path if ever needed: a "far" variant of each stencil tha
 (`I128` takes two consecutive registers `xk, xk+1`; floats travel as their bit patterns in integer registers).
 The result is in `x0` (`x0,x1` for I128/pairs). Nothing is callee-saved except `sp`/`x29`/`x30`: all values live
 in memory between ops, so no stencil keeps anything in registers across a call. `x19..x28` are never touched,
-so a C callee's saved registers are preserved. Overflow past 8 words: the caller stores words at
-`[sp, #8 * i]` in its reserved outgoing area, the callee reads `[x29, #16 + 8 * i]` (designed; the builder
-reserves the area, no stencil is needed beyond `Copy` plus a `Param` from `[x29, ...]`, not yet implemented).
+so a C callee's saved registers are preserved. Overflow past 8 words (implemented): the first 8 words travel in `x0..x7`; an argument that does not fit in the registers left, and every later one, goes to the stack in 8-byte words (an `I128` never straddles: it goes whole to the stack and `x7` stays unused). The caller stores them with `ArgStk` at `[sp, #8 * i]` in its reserved outgoing area (`FuncBuilder::new`'s `out_args`, checked by the builder), the callee reads them with `ParamStk` from `[x29, #16 + 8 * i]`. The rule is one function, `builder_ext::arg_places`, used by `FuncBuilder::call*` and `FuncBuilder::params`. Stack words use `x16`/`x17` only, so they may be emitted before or after the register `Arg`s.
 Larger aggregates are passed by pointer (caller makes the copy); aggregate returns use a hidden first pointer
 argument (sret). Both are frontend lowering decisions, nothing special in the back end.
 
@@ -104,8 +102,7 @@ internal convention that the IR exposes:
 - Narrow integer args are extended to 32 bits by the *caller*: use `Arg` (zero-extend) or `ArgS` (sign-extend).
 - Float args use `ArgF` (`s`/`d` register `k`); float results use `RetValF`; float parameters of our own
   `extern "C"` functions use `ParamF`.
-- Variadic callees (`printf`): Apple passes the variadic part on the stack, 8 bytes per arg, so lower them to
-  stores at `[sp, #8 * i]` in the outgoing area before the call (not yet implemented in the builder).
+- Variadic callees (`printf`, implemented): Apple passes the variadic part on the stack, 8 bytes per argument (16-aligned for `I128`). `FuncBuilder::call_ext_variadic(imp, fixed, var, ret)` puts the fixed integer/pointer arguments in `x0..` and the variadic ones with `ArgStk` at `[sp, #8 * i]`. The frontend applies C's default promotions first (`F32` to `F64`, `I8`/`I16` to `I32`; the builder rejects the unpromoted types). `ArgStk` always stores a whole 8-byte word, so it is also right for named stack arguments of 8 bytes; named narrow stack arguments of a C function are packed by AAPCS64 and are not covered.
 - Register indices are explicit in `flags` (`sub`) so a frontend can place a float after integers independently
   (`Arg k=0` and `ArgF k=0` are different registers).
 `CallExt` loads the callee from the GOT: `adrp x16, got; ldr x16,[x16,#off]; blr x16`. Imports are bound by dyld
@@ -157,14 +154,24 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `CallInd` | - | - | s(ptr) | - | `blr` |
 | `CallExt` | - | - | I | - | call through the GOT |
 | `RetVal` / `RetValF` | any / F32,F64 | s | - | - | store `x0` (`x0,x1`) / `d0` after a call |
+| `ArgStk` | any | - | s | byte off | store `a` (zero-extended to 8 bytes; `I128` two words) at `[sp, #b]`, `b` multiple of 8 < 32 KiB |
+| `ParamStk` | any | s | byte off | - | load `[x29, #a]` (`a >= 16`, multiple of 8) into slot `d` |
+| `TlsAddr` | PTR | s | TLV index | - | `d` = address of thread-local `a` for the calling thread (`adrp`/`add` the descriptor, call its thunk) |
+| `AtomicLoad` | I8..I64, PTR, I128 | s | s(ptr) | - | `d = *a`; `sub`: relaxed (plain `ldr`), acquire / acqrel (`ldar`); `I128`: `casp` |
+| `AtomicStore` | I8..I64, PTR, I128 | s(ptr) | s | - | `*d = a`; `sub`: relaxed (`str`), release / acqrel (`stlr`); `I128`: `casp` loop |
+| `AtomicXchg` | I8..I64, PTR, I128 | s(old) | s(ptr) | s | `d = swap(*a, b)` (`swp`; `I128` `casp` loop) |
+| `AtomicCas` | I8..I64, PTR, I128 | s(pair) | s(ptr) | s(2 values) | `cas`: expected at `b`, desired at `b + size` (adjacent); result pair: old value at `d`, success flag (I8) at `d + size`; `I128`: `casp`, needs `b`, `d` < 4096 |
+| `FetchAdd FetchSub FetchAnd FetchOr FetchXor FetchSMax FetchSMin FetchUMax FetchUMin FetchNand` | I8..I64, PTR, I128 | s(old) | s(ptr) | s | `d = old; *a = old <op> b` (`ldadd`; sub = negate + `ldadd`; and = `ldclr` of the complement; or/xor/max/min = `ldset`/`ldeor`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`; nand = `cas` loop); `I128`: `casp` loop |
+| `Fence` | - | - | - | - | `dmb ish` (`sub` release/acqrel), `dmb ishld` (acquire), nothing (relaxed, compiler-only) |
+
+Atomics: `sub` is the memory ordering: `ORD_RELAXED` 0, `ORD_ACQUIRE` 1, `ORD_RELEASE` 2, `ORD_ACQREL` 3 (use 3 for both AcqRel and SeqCst: on arm64 `ldar`/`stlr`/`...al` are sequentially consistent). Orderings invalid for an op (acquire store, release load) have no stencil and are reported as errors. For `AtomicCas` pass the success ordering with acquire added when the failure ordering is Acquire/SeqCst (`cas` has one ordering); weak and strong are the same instruction. Addresses must be naturally aligned (the frontend guarantees it). Builder helpers: `atomic_load`, `atomic_store`, `atomic_rmw`, `atomic_cas`, `fence`.
+
 
 Jump-target encoding: `Br`: block in `a`; `JmpNz/JmpZ`: block in `b`; `Jmp<cmp>`: block in `d`.
 Branches are always long form (`b.<inverse cond> +8; b target`), so function size is unbounded for branch reach
 purposes. `bl` reaches +-128 MiB; a program with more code needs call veneers (error reported, not silent).
 
-Not in the IR on purpose: `Select` (use branches), switches (compare chains; a `JmpTable` stencil is the
-natural addition: `adr`+`ldr` from a rodata table of block offsets, then `br`), atomics (stencils with `ldaxr`/
-`stlxr` loops or LSE `cas`/`ldadd`, one per op/type), 128-bit shifts and divisions (libcalls).
+Not in the IR on purpose: `Select` (use branches), switches (compare chains; a `JmpTable` stencil is the natural addition: `adr`+`ldr` from a rodata table of block offsets, then `br`), 128-bit shifts and divisions (libcalls).
 
 ## Fast paths ("register-cached")
 
@@ -181,10 +188,16 @@ immediates, a rule evaluated on the op (`RULE_B12`).
 __PAGEZERO    4 GiB
 __TEXT        file 0, 16 KiB-aligned: header + load commands, __text (all code), __const (rodata)
 __DATA_CONST  one 16 KiB page: __got (one chained-fixup bind per import)
-__DATA        >= 16 KiB: __data (initialized writable statics)
+__DATA        >= 16 KiB: __data (initialized writable statics), __thread_vars, __thread_data, __thread_bss
 __LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (CodeDirectory v0x20400, SHA-256,
               4 KiB pages, linker-signed flag, no requirements)
 ```
+
+`__DATA` image: `[ data | __thread_vars (24 B per TLV) | __thread_data | __thread_bss ]`, each part 16-aligned (`src/macho_fixups.rs`). The `__DATA` fixup chains (`DYLD_CHAINED_PTR_64`, stride 4, one chain per 16 KiB page, page starts in `starts_in_segment`) hold rebase entries (statics holding pointers) and the TLV thunk binds.
+
+**Statics holding pointers.** `ModuleBuf::add_reloc(at, RelocTarget::{Func(f) | Rodata(off) | Data(off)}, addend)` declares that the 8 bytes at data offset `at` are a pointer (`at` 8-aligned; the bytes already there are ignored). The host sorts the relocations and the TLV binds by offset and builds the chains and page starts (independent of the code size). After layout, `cg_reloc` (CPU twin `cpu/reloc.rs`) writes each rebase entry: `target` (36 bits, the unslid vmaddr; code targets need the per-op offsets, which is why this is a stage of its own) | `next << 51`. dyld slides them (the image is PIE, ASLR is on).
+
+**Thread-locals.** `ModuleBuf::add_tlv(init, size, align)` (align <= 16) returns a TLV index and imports `__tlv_bootstrap`. Descriptors `{thunk, key, offset}` live in `__thread_vars`, the thunk a chained bind of `__tlv_bootstrap` (dyld replaces it with `tlv_get_addr` because the header carries `MH_HAS_TLV_DESCRIPTORS`); `offset` is relative to the start of `__thread_data`, with `__thread_bss` (section type `S_THREAD_LOCAL_ZEROFILL`) after it for zero-initialized TLVs. `TlsAddr d, index` is `adrp`/`add` of the descriptor (hole source `S_TVAR_A` = data base + `L[LF_TVARS_REL]` + 24 * index; the host writes `LF_TVARS_REL` before the dispatches), then `ldr x16, [x0]; blr x16`, result in `x0` stored to `d`. Builder: `tls_addr`.
 
 Everything that depends on the code size is computed on the GPU (`cg_layout`) and patched into a
 position-independent template (`cg_image_patch`, `cg_image_copy`); see `src/macho.rs`.
@@ -195,34 +208,30 @@ position-independent template (`cg_image_patch`, `cg_image_copy`); see `src/mach
   function with the same `UNWIND_ARM64_MODE_FRAME` encoding: one compressed page table, writable by a scan.
   Landing pads need a personality routine, an LSDA per function (call-site table from `Call*` op ranges to cleanup
   blocks) and `__eh_frame`-free `__unwind_info` entries; panics as aborts need none of it.
-- **Statics with pointers.** Needs rebase fixups in `__DATA` (pointers to code/data must be relocated for ASLR):
-  a sorted relocation list becomes chained `DYLD_CHAINED_PTR_64` entries, one thread per relocation; `__DATA`'s
-  `starts_in_segment` gets page starts. Plain data (`GlobalAddr`, strings, counters) already works.
-- **Thread locals.** `__thread_vars` descriptors in `__DATA` plus `tlv_get_addr` through the GOT
-  (`_tlv_bootstrap` bind); an op `TlsAddr` = `adrp/ldr/blr` of the descriptor.
+- **Statics with pointers, thread-locals, atomics, variadic C calls, argument overflow**: done, see above.
 - **Aggregate ABI.** Lowering, not codegen: Rust ABI is ours (internal convention, by-pointer/sret for > 2 words);
   `extern "C"` structs follow AAPCS64 (HFA in `d` registers, <= 16 bytes in `x` pairs, larger by reference), which
   only needs more `Arg`/`ParamF` placement by the frontend.
 - **Large frames.** Probing for frames > one guard page, far slot addressing (above).
-- **Atomics, 128-bit division/shifts, `memcpy` > 32 KiB, jump tables, overflow past 8 arg words**: stencils or
-  libcalls as listed above.
+- **128-bit division/shifts, `memcpy` > 32 KiB, jump tables**: stencils or libcalls as listed above.
+- **Known limits of the new pieces:** TLV alignment above 16; `I128` `AtomicCas` needs its slots below 4 KiB; `I128` atomic load/store use `casp` (a write, so not for read-only memory); named narrow stack arguments of C calls.
 
 ## Back end in one page
 
-Stencils (`src/stencil_gen/`, run by `build.rs`): one machine-code template per (opcode, type, variant), 430 of them,
-about 1500 instructions, written with a small ARM64 assembler that records each instruction's text. They are
+Stencils (`src/stencil_gen/`, run by `build.rs`): one machine-code template per (opcode, type, variant), about 700 of them, about 3300 instructions, written with a small ARM64 assembler that records each instruction's text. They are
 hand-assembled, not clang-compiled, on purpose: Mach-O arm64 has no absolute-immediate relocation (a C extern "hole"
 becomes an `adrp`+GOT load, i.e. an extra memory access per immediate), the slot-per-value design makes the code
 trivial (load, op, store), and exact hole positions come from construction instead of parsing an object file. The
-unit test assembles every recorded instruction with `clang` and compares words (1506 instructions, 0 mismatches);
-`src/opcheck/` then executes 23k self-checks (every op family, edge values, expected results from Rust) in a
+unit test assembles every recorded instruction with `clang` and compares words (3292 instructions, 0 mismatches);
+`src/opcheck/` then executes 45k self-checks (every op family including every atomic op, type and ordering, edge values, expected results from Rust) in a
 generated executable. Output of the generator is one 30 KB blob (`stencils.bin`) uploaded to a GPU buffer.
+
+The CPU twin (`src/cpu/`, `CpuBackend`) runs the same stages in Rust on `concorde-cpu`'s utility-QoS pool and writes byte-identical files. It is the Rule 0 oracle for the kernels, the fallback in the boot window, and faster than the GPU path for everything measured (warm, one process, whole `compile` call: hello 0.1 vs 1.2 ms, tree5k (87k ops) 0.4 vs 1.3 ms, opcheck (543k ops) 1.8 vs 3.0 ms, tree50k (867k ops) 2.6 vs 3.3 ms). Page hashing uses the ARMv8 SHA-2 instructions. Tests: `tests/cpu_twin.rs` (demos, opcheck, the 50k-function module, random IR from `src/randir.rs` including error cases). Any kernel change needs the matching change in `src/cpu/` first.
 
 GPU stages, all in one command buffer, one wait (`src/compile/`, kernels in `shaders/`):
 `cg_measure` (words per op) -> concorde-gpu `encode_scan_u32_total` (offsets and total) -> `cg_layout` (one thread: file
 layout from the total) -> `cg_image_patch` + `cg_image_copy` (headers, chained fixups, CodeDirectory header, GOT,
-rodata, data copied into the output) -> `cg_emit` (stencil copy + hole patching, one thread per op) ->
-`cg_sha_pages` (one thread per 4 KiB page; hashes written into the CodeDirectory). The output file is mmapped
+rodata, data copied into the output) -> `cg_emit` (stencil copy + hole patching, one thread per op) -> `cg_reloc` (rebase entries, one thread per relocation, skipped when there are none) -> `cg_sha_pages` (one thread per 4 KiB page; hashes written into the CodeDirectory). The output file is mmapped
 (`create_output_file`) and wrapped as the GPU buffer; its size is a worst-case bound from the per-opcode maxima
 tracked while the IR is pushed, trimmed after completion. Errors (no stencil, value does not fit a field) are
 reported through a status buffer with the op index and the file is deleted.

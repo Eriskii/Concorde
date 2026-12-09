@@ -2,10 +2,17 @@
 //! GPU-computed code signature. See `IR.md` for the IR contract.
 
 pub mod builder;
+pub mod builder_ext;
 pub mod compile;
+pub mod cpu;
 pub mod demos;
+pub mod demos_call;
+pub mod demos_dyn;
+pub mod demos_mt;
 pub mod ir;
 pub mod macho;
+mod macho_fixups;
 pub mod opcheck;
 pub mod opcodes;
+pub mod randir;
 pub mod stencil_gen;

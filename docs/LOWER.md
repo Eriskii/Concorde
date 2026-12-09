@@ -113,13 +113,17 @@ type the oracle's mono items use. Add it.
   `needs_drop`, `type_id`, `type_name`, `abort`, `unreachable`, `assume`, `likely`, `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
-- **Atomics** need IR ops: `ldar`/`stlr` and LSE `cas`/`swp`/`ldadd`/`ldclr`/`ldset`/`ldeor`, plus fences. std uses
-  them everywhere, even single-threaded. These are new stencils in concorde-codegen.
+- **Atomics:** done in concorde-codegen (2026-12-09). LSE load/store/xchg/cas/fetch-ops for I8..I64, PTR and I128
+  via `casp`, plus fences, with the memory ordering in `sub`. See `IR.md`.
 - **Thread-locals** (`thread_local!`, used by std for output capture, thread info and panic counts) need Mach-O
   `__thread_vars`/`__thread_data`/`__thread_bss` plus `_tlv_bootstrap` from libSystem, and access via the TLV
-  descriptor's thunk. This is a codegen addition.
+  descriptor's thunk. Done in concorde-codegen: `add_tlv` and the `TlsAddr` op.
 - **Statics holding pointers** (vtables, `&'static str` in statics, function pointers in tables) need rebase
-  fixups in `__DATA` as chained `DYLD_CHAINED_PTR_64` entries. This is a codegen addition, see `IR.md`.
+  fixups in `__DATA` as chained `DYLD_CHAINED_PTR_64` entries. Done in concorde-codegen: `ModuleBuf::add_reloc`.
+- **Variadic C calls and >8-word internal arguments** are done (`call_ext_variadic`, `ArgStk`/`ParamStk`).
+- **Codegen on the CPU:** concorde-codegen has a byte-identical CPU twin (`CpuBackend`), and warm it is as fast or
+  faster than the GPU path at every size measured (hello 0.1 vs 1.2 ms, 867k ops 2.6 vs 3.3 ms). Use whichever
+  wins per input size.
 - **Compiler-generated shims:**
   - C `main(argc, argv)` -> `std::rt::lang_start(user_main, argc, argv, sigpipe)`
   - the allocator shims `__rust_alloc`/`__rust_dealloc`/`__rust_realloc`/`__rust_alloc_zeroed` -> std's

@@ -4,7 +4,9 @@
 //! where the emit kernel copies a stencil per IR op and patches its holes.
 
 pub mod asm;
+mod asm_atomic;
 mod asm_fp;
+mod ops_atomic;
 mod ops_ctl;
 mod ops_fp;
 mod ops_int;
@@ -108,6 +110,7 @@ pub fn generate() -> Table {
     ops_fp::define(&mut g);
     ops_mem::define(&mut g);
     ops_ctl::define(&mut g);
+    ops_atomic::define(&mut g);
     g.t.rules[OP_ADDI as usize] = RULE_B12;
     g.t.rules[OP_SUBI as usize] = RULE_B12;
     g.t

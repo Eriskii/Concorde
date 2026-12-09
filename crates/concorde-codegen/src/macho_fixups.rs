@@ -1,0 +1,97 @@
+//! The `__DATA` segment image: plain data, thread-local descriptors/templates, and the chained-fixup chains over
+//! it (rebase entries for statics holding pointers, bind entries for TLV thunks). Everything here is independent of
+//! the code size except the *values* of rebase entries, which `cg_reloc` writes after layout.
+//!
+//! Image layout: `[ m.data | __thread_vars (24 B per TLV) | __thread_data | __thread_bss (zeros) ]`, each part
+//! 16-aligned. Chain format `DYLD_CHAINED_PTR_64`, stride 4, one chain per 16 KiB page, sorted by offset.
+
+use crate::ir::{ModuleBuf, RelocTarget};
+
+pub const PAGE: u32 = 0x4000;
+pub const TLV_DESC: u32 = 24;
+
+pub struct DataPlan {
+    /// The data image (including zeroed bss), `total` bytes; bind entries are final, rebase slots are zero.
+    pub bytes: Vec<u8>,
+    pub total: u32,
+    pub tvars_off: u32,
+    pub tvars_size: u32,
+    pub tdata_off: u32,
+    pub tdata_size: u32,
+    pub tbss_off: u32,
+    pub tbss_size: u32,
+    /// Rebase records for `cg_reloc`: `{at, kind | next << 8, arg, addend}`; kind 0 func, 1 rodata, 2 data.
+    pub relocs: Vec<[u32; 4]>,
+    /// `page_start` per 16 KiB page of the segment (`0xFFFF` = no fixups).
+    pub page_start: Vec<u16>,
+    pub n_fixups: usize,
+}
+
+fn align16(v: u32) -> u32 {
+    (v + 15) & !15
+}
+
+pub fn plan_data(m: &ModuleBuf) -> DataPlan {
+    let data_len = align16(m.data.len() as u32);
+    let n_tlv = m.tlvs.len() as u32;
+    let tvars_off = data_len;
+    let tvars_size = n_tlv * TLV_DESC;
+    let tdata_off = align16(tvars_off + tvars_size);
+    let tdata_size = align16(m.tdata.len() as u32);
+    let tbss_off = tdata_off + tdata_size;
+    let tbss_size = align16(m.tbss_len);
+    let total = tbss_off + tbss_size;
+    let mut bytes = vec![0u8; total as usize];
+    bytes[..m.data.len()].copy_from_slice(&m.data);
+    bytes[tdata_off as usize..tdata_off as usize + m.tdata.len()].copy_from_slice(&m.tdata);
+    // (offset, is_rebase, index)
+    let mut fx: Vec<(u32, bool, usize)> = m.relocs.iter().enumerate().map(|(i, r)| (r.at, true, i)).collect();
+    fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));
+    fx.sort();
+    assert!(fx.windows(2).all(|w| w[1].0 >= w[0].0 + 8), "overlapping fixups in the data image");
+    let tlv_import = m.imports.iter().position(|s| s == "__tlv_bootstrap").unwrap_or(0) as u64;
+    let tls_base = if m.tdata.is_empty() { tbss_off } else { tdata_off };
+    let pages = total.max(1).div_ceil(PAGE) as usize;
+    let mut page_start = vec![0xFFFFu16; pages];
+    let mut relocs = Vec::new();
+    for (k, &(at, is_rebase, idx)) in fx.iter().enumerate() {
+        let page = (at / PAGE) as usize;
+        if page_start[page] == 0xFFFF {
+            page_start[page] = (at % PAGE) as u16;
+        }
+        let next = match fx.get(k + 1) {
+            Some(&(nat, ..)) if nat / PAGE == at / PAGE => (nat - at) / 4,
+            _ => 0,
+        };
+        if is_rebase {
+            let r = m.relocs[idx];
+            let (kind, arg) = match r.target {
+                RelocTarget::Func(f) => (0, f.0),
+                RelocTarget::Rodata(o) => (1, o),
+                RelocTarget::Data(o) => (2, o),
+            };
+            relocs.push([at, kind | next << 8, arg, r.addend]);
+        } else {
+            let t = m.tlvs[idx];
+            let entry = tlv_import | (next as u64) << 51 | 1 << 63;
+            let a = at as usize;
+            bytes[a..a + 8].copy_from_slice(&entry.to_le_bytes());
+            // key stays zero; offset from the start of the thread-local template.
+            let off = if t.zero { tbss_off - tls_base + t.off } else { tdata_off - tls_base + t.off };
+            bytes[a + 16..a + 24].copy_from_slice(&(off as u64).to_le_bytes());
+        }
+    }
+    DataPlan {
+        bytes,
+        total,
+        tvars_off,
+        tvars_size,
+        tdata_off,
+        tdata_size,
+        tbss_off,
+        tbss_size,
+        relocs,
+        page_start,
+        n_fixups: fx.len(),
+    }
+}

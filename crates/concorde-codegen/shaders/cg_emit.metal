@@ -24,6 +24,7 @@ inline ulong src_value(uint src, Op op, device const uint* op_off, device const 
         case S_DATA_A: v = L[LF_DATA_VM] + op.a; break;
         case S_RODATA_A: v = L[LF_RODATA_VM] + op.a; break;
         case S_GOT_A: v = L[LF_GOT_VM] + 8ul * op.a; break;
+        case S_TVAR_A: v = L[LF_DATA_VM] + L[LF_TVARS_REL] + 24ul * op.a; break;
         default: break;
     }
     return v + plus_addend((src >> 4) & 15u);

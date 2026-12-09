@@ -55,6 +55,14 @@ pub fn define(g: &mut Gen) {
         a.st(3, 0, SP, S_D);
         g.def(code, TY_PTR, sub, a);
     }
+    // TlsAddr: d = &thread_local[a]: x0 = descriptor, call its thunk (`tlv_get_addr`, installed by dyld), result in x0.
+    let mut a = Asm::new();
+    a.adrp_hole(0, S_TVAR_A);
+    a.add_hole(true, 0, 0, false, K_PAGEOFF0, S_TVAR_A);
+    a.ld(3, Ext::Zero, 16, 0, S_NONE);
+    a.blr(16);
+    a.st(3, 0, SP, S_D);
+    g.def(OP_TLSADDR, TY_PTR, 0, a);
     // Prologue: frame record, then reserve `a` bytes (multiple of 16, < 16 MiB) of slots below it.
     let mut a = Asm::new();
     a.push_frame();

@@ -1,0 +1,24 @@
+//! CPU-side utilities shared by the compiler stages that run in the device-boot window (see "CPU exceptions" in
+//! `docs/ARCHITECTURE.md`):
+//!
+//! - [`PageBuf`]: page-aligned zeroed memory in 1 MiB mapping pieces, with [`prefault`], ready to be wrapped as a
+//!   Metal buffer without a copy (`eris_gpu::MetalContext::wrap_pages`).
+//! - [`Pool`]: a persistent spin-then-park thread pool with a spin barrier and QoS control, and [`shared_pool`]
+//!   for one process-wide instance. Workers default to the utility class, which keeps them from delaying Metal
+//!   device creation (0.6 ms instead of 8 ms for 17 busy threads).
+//! - [`UnitQueue`]: a lock-free ticket queue over a table of work-unit records.
+//! - [`RawSlice`], [`Owned`]: unchecked views for data the threads of one job partition among themselves.
+
+mod barrier;
+mod pages;
+mod pool;
+pub mod qos;
+mod queue;
+mod raw;
+
+pub use barrier::{Barrier, spin_or_yield};
+pub use pages::{PageBuf, page_size, prefault, prefaulted_regions, round_up_page};
+pub use pool::{Pool, PoolConfig, shared_pool};
+pub use qos::{Qos, lower_current_thread_priority};
+pub use queue::{Row, UnitQueue};
+pub use raw::{Owned, RawSlice};

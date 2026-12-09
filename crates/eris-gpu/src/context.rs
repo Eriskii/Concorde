@@ -14,11 +14,13 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSize,
+    MTLComputePipelineState, MTLDevice, MTLResourceOptions, MTLSize,
 };
 
+use crate::boot::{self, BootGpu};
 pub use crate::buffer::GpuBuffer;
 use crate::build::{Libraries, LibrarySpec};
+use crate::device::select_device;
 use crate::registry::{LibraryReport, format_report};
 use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
 
@@ -27,6 +29,9 @@ use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
 pub struct StartupReport {
     pub device_ms: f64,
     pub queue_ms: f64,
+    /// The device came from `boot` (created on a thread started at process start), so the times above ran
+    /// concurrently with the caller's own work.
+    pub boot: bool,
 }
 
 pub struct MetalContext {
@@ -140,6 +145,8 @@ impl CommandBatch {
     /// Ends encoding and submits to the GPU without waiting; the CPU is free until `PendingBatch::wait`. Scratch
     /// buffers of the batch stay leased until then.
     pub fn commit(self) -> PendingBatch {
+        // Real work is handed over: a running clock pump must not queue anything behind it.
+        boot::pump_handover();
         self.enc.endEncoding();
         self.cmd.commit();
         self.committed.set(true);
@@ -191,20 +198,33 @@ impl PendingBatch {
 }
 
 impl MetalContext {
+    /// A context on the best Metal device (see `device::select_device`). If `boot` was started (by `boot_at_start!`
+    /// or `boot::start`), takes its device and queue, blocking until they exist; otherwise creates them here.
     pub fn empty() -> Result<Self, String> {
+        if boot::is_started() {
+            return Ok(Self::from_boot(boot::device()?));
+        }
         let t0 = Instant::now();
-        let device = MTLCreateSystemDefaultDevice().ok_or_else(|| "No Apple Metal GPU device available".to_string())?;
+        let device = select_device()?;
         let device_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
         let queue = device.newCommandQueue().ok_or_else(|| "Failed to create Metal command queue".to_string())?;
         let queue_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        Ok(Self {
-            device,
-            queue,
-            libs: Libraries::default(),
-            startup: StartupReport { device_ms, queue_ms },
-            pool: Rc::default(),
-        })
+        Ok(Self::from_parts(device, queue, StartupReport { device_ms, queue_ms, boot: false }))
+    }
+
+    /// A context on a device and queue you created yourself.
+    pub fn from_parts(
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        startup: StartupReport,
+    ) -> Self {
+        Self { device, queue, libs: Libraries::default(), startup, pool: Rc::default() }
+    }
+
+    pub(crate) fn from_boot(gpu: &BootGpu) -> Self {
+        let startup = StartupReport { device_ms: gpu.device_ms(), queue_ms: gpu.queue_ms(), boot: true };
+        Self::from_parts(gpu.device().clone(), gpu.queue().clone(), startup)
     }
 
     /// Renames every kernel of every library declared from now on to `<name>__<salt>` (through `#define`s), which
@@ -283,9 +303,10 @@ impl MetalContext {
     /// Text table of device/queue creation and every library and pipeline built so far.
     pub fn report(&self) -> String {
         format!(
-            "device creation {:.2} ms, queue creation {:.2} ms, library+pipeline build wall {:.1} ms (parallel)\n{}",
+            "device creation {:.2} ms, queue creation {:.2} ms{}, library+pipeline build wall {:.1} ms (parallel)\n{}",
             self.startup.device_ms,
             self.startup.queue_ms,
+            if self.startup.boot { " (boot thread)" } else { "" },
             self.registration_ms(),
             format_report(&self.libraries())
         )

@@ -8,6 +8,7 @@
 //! - `pipeline(name)` builds on first use if nobody prewarmed it (serially; slower).
 //!
 //! Metal's `MTLDevice` and `MTLLibrary` are documented thread-safe, which is what makes the worker threads sound.
+//! Libraries that `boot::prewarm` already started on the boot threads are adopted instead of compiled again.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
@@ -18,7 +19,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLLibrary};
 
+use crate::boot;
 use crate::registry::{LibraryReport, PipelineReport};
+use crate::sendable::Shared;
 
 pub(crate) type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
@@ -31,11 +34,6 @@ pub struct LibrarySpec<'a> {
     pub sources: &'a [(&'a str, &'a str)],
     pub kernels: &'a [&'a str],
 }
-
-/// A Metal object moved to or shared with a worker thread; see the module docs for why that is sound.
-struct Shared<T>(T);
-unsafe impl<T> Send for Shared<T> {}
-unsafe impl<T> Sync for Shared<T> {}
 
 struct LibSlot {
     label: String,
@@ -59,7 +57,8 @@ pub(crate) struct Libraries {
     build_ms: Cell<f64>,
 }
 
-fn combine(spec: &LibrarySpec, suffix: &str) -> String {
+/// The source text of `spec` as compiled: every kernel renamed with `suffix` (the salt) unless it is empty.
+pub(crate) fn combine(spec: &LibrarySpec, suffix: &str) -> String {
     let mut combined = String::new();
     for k in spec.kernels.iter().filter(|_| !suffix.is_empty()) {
         combined.push_str(&format!("#define {k} {k}{suffix}\n"));
@@ -134,11 +133,12 @@ impl Libraries {
         let t = Instant::now();
         let mut errors = Vec::new();
 
-        // Phase 1: compile the libraries that are not compiled yet.
+        // Phase 1: take what `boot::prewarm` built (waiting for it if still running) and compile the rest.
         let mut need: Vec<usize> =
             slots.iter().map(|(_, s)| s.lib).filter(|&l| self.libs[l].lib.get().is_none()).collect();
         need.sort_unstable();
         need.dedup();
+        need.retain(|&l| !self.adopt_boot(l));
         let sources: Vec<(&str, &str)> = need.iter().map(|&l| (&*self.libs[l].label, &*self.libs[l].source)).collect();
         for (&l, result) in need.iter().zip(compile_parallel(device, &sources)) {
             match result {
@@ -152,7 +152,7 @@ impl Libraries {
 
         // Phase 2: create the pipelines whose library compiled.
         let ready: Vec<&(&str, &KernelSlot)> =
-            slots.iter().filter(|(_, s)| self.libs[s.lib].lib.get().is_some()).collect();
+            slots.iter().filter(|(_, s)| self.libs[s.lib].lib.get().is_some() && s.pso.get().is_none()).collect();
         let jobs: Vec<(&Library, String, &str)> = ready
             .iter()
             .map(|(name, s)| {
@@ -172,6 +172,23 @@ impl Libraries {
         }
         self.build_ms.set(self.build_ms.get() + t.elapsed().as_secs_f64() * 1000.0);
         if errors.is_empty() { Ok(()) } else { Err(format!("Metal build failed:\n{}", errors.join("\n"))) }
+    }
+
+    /// Takes the library with the same label and source that `boot::prewarm` built, together with the pipelines it
+    /// made, waiting if it is still building. False if boot has no such library or it failed to build (the normal
+    /// path then compiles it and reports the error).
+    fn adopt_boot(&self, l: usize) -> bool {
+        let slot = &self.libs[l];
+        let Some(built) = boot::adopt(&slot.label, &slot.source) else { return false };
+        let _ = slot.lib.set(built.lib);
+        slot.compile_ms.set(built.compile_ms);
+        for (name, pso, ms) in built.psos {
+            if let Some(k) = self.kernels.get(&name).filter(|k| k.lib == l) {
+                let _ = k.pso.set(pso);
+                k.create_ms.set(ms);
+            }
+        }
+        true
     }
 
     pub(crate) fn prewarm_all(&self, device: &Device) -> Result<(), String> {

@@ -24,10 +24,6 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
-
-use block2::RcBlock;
-use objc2_metal::{MTLDevice, MTLResourceOptions};
 
 use crate::context::{GpuBuffer, MetalContext};
 
@@ -37,6 +33,21 @@ fn page_size() -> usize {
 
 fn round_up(n: usize, to: usize) -> usize {
     n.div_ceil(to) * to
+}
+
+/// An owned `mmap` range, unmapped on drop: the keepalive of a wrapped file mapping.
+struct Mapping {
+    ptr: *mut c_void,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain memory owned by this guard; unmapping from any thread is fine.
+unsafe impl Send for Mapping {}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr, self.len) };
+    }
 }
 
 impl MetalContext {
@@ -78,24 +89,8 @@ impl MetalContext {
 
     /// Wraps an existing page-aligned mapping; unmaps it (also on failure).
     fn wrap_mapping(&self, ptr: *mut c_void, map_len: usize, len: usize) -> Result<GpuBuffer<u8>, String> {
-        let dealloc = RcBlock::new(move |p: NonNull<c_void>, l: usize| unsafe {
-            libc::munmap(p.as_ptr(), l);
-        });
-        let raw = unsafe {
-            self.device().newBufferWithBytesNoCopy_length_options_deallocator(
-                NonNull::new(ptr).ok_or("null mapping")?,
-                map_len,
-                MTLResourceOptions::StorageModeShared,
-                Some(&dealloc),
-            )
-        };
-        match raw {
-            Some(raw) => Ok(GpuBuffer::from_raw(raw, len)),
-            None => {
-                unsafe { libc::munmap(ptr, map_len) };
-                Err(format!("Metal refused to wrap a {map_len} byte mapping without copying"))
-            }
-        }
+        let raw = self.wrap_raw(ptr, map_len, Mapping { ptr, len: map_len })?;
+        Ok(GpuBuffer::from_raw(raw, len))
     }
 
     /// Creates (or truncates) `path`, sizes it to at least `capacity` bytes, and maps it read-write and shared, so

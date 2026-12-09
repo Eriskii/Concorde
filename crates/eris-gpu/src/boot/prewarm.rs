@@ -1,0 +1,277 @@
+//! Library and pipeline builds that start the moment the device exists, on threads of their own.
+//!
+//! `boot::prewarm(specs)` records each library and, once the device thread has published the device, compiles it
+//! on a thread of its own and creates all its pipelines on one thread per kernel (the same shape as
+//! `MetalContext::prewarm`, minus the wait for the caller). `MetalContext::prewarm` and `pipeline` then adopt the
+//! finished objects of any library whose label and source text match, blocking only if the build is still running,
+//! so nothing compiles twice. A library whose build failed is ignored here; the normal path compiles it again and
+//! reports the error.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLLibrary};
+
+use super::{BootGpu, threads};
+use crate::build::{LibrarySpec, combine};
+use crate::sendable::Shared;
+
+type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// The finished objects of one library build.
+pub(crate) struct Built {
+    pub lib: Library,
+    pub compile_ms: f64,
+    /// `(kernel name, pipeline, creation ms)` for every kernel that was built.
+    pub psos: Vec<(String, Pipeline, f64)>,
+}
+
+#[derive(Default)]
+struct State {
+    done: bool,
+    error: Option<String>,
+    lib: Option<Shared<Library>>,
+    compile_ms: f64,
+    psos: Vec<(String, Shared<Pipeline>, f64)>,
+    /// Pipelines still being created.
+    open: usize,
+}
+
+/// One library being built, shared between the builder threads and whoever waits for it.
+pub(crate) struct LibBuild {
+    label: String,
+    source: String,
+    kernels: Vec<String>,
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+impl LibBuild {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a failure and finishes the build (waiters wake up and see the error).
+    fn fail(&self, error: String) {
+        let mut st = self.lock();
+        st.error.get_or_insert(error);
+        st.done = true;
+        self.ready.notify_all();
+    }
+
+    /// Blocks until the build finished and returns its objects.
+    pub(crate) fn wait(&self) -> Result<Built, String> {
+        let mut st = self.lock();
+        while !st.done {
+            st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(e) = &st.error {
+            return Err(e.clone());
+        }
+        let lib = st.lib.as_ref().ok_or("library missing")?.0.clone();
+        let psos = st.psos.iter().map(|(n, p, ms)| (n.clone(), p.0.clone(), *ms)).collect();
+        Ok(Built { lib, compile_ms: st.compile_ms, psos })
+    }
+}
+
+/// Marks a build failed if its thread unwinds before finishing it, so waiters never hang.
+struct FailOnUnwind(Arc<LibBuild>);
+
+impl Drop for FailOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.fail("boot builder thread panicked".to_string());
+        }
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    all: Vec<Arc<LibBuild>>,
+    /// Registered before the device existed.
+    waiting: Vec<Arc<LibBuild>>,
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry { all: Vec::new(), waiting: Vec::new() });
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts building `specs` as soon as the device exists (immediately if it already does), starting boot itself if
+/// that has not happened. Cheap: records the sources and returns; a library already registered with the same label
+/// and source is skipped. Give it every library the run is likely to need, with all their kernels: a context that
+/// declares the same libraries (`register_all`) adopts the results when it prewarms them.
+pub fn prewarm(specs: &[LibrarySpec]) {
+    super::start();
+    register(specs);
+}
+
+/// Like `prewarm`, returning the build of each spec (existing or new) in order.
+pub(crate) fn register(specs: &[LibrarySpec]) -> Vec<Arc<LibBuild>> {
+    let mut reg = registry();
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let source = combine(spec, "");
+        if let Some(b) = reg.all.iter().find(|b| b.label == spec.label && b.source == source) {
+            out.push(b.clone());
+            continue;
+        }
+        let b = Arc::new(LibBuild {
+            label: spec.label.to_string(),
+            source,
+            kernels: spec.kernels.iter().map(|k| k.to_string()).collect(),
+            state: Mutex::new(State::default()),
+            ready: Condvar::new(),
+        });
+        reg.all.push(b.clone());
+        match super::gpu() {
+            Some(Ok(gpu)) => start_build(gpu, b.clone()),
+            Some(Err(e)) => b.fail(e.clone()),
+            None => reg.waiting.push(b.clone()),
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Called by the device thread right after it published the device: starts every build registered so far.
+pub(super) fn device_ready(gpu: &'static BootGpu) {
+    let waiting = std::mem::take(&mut registry().waiting);
+    for b in waiting {
+        start_build(gpu, b);
+    }
+}
+
+/// Called by the device thread when there is no device: fails every build registered so far.
+pub(super) fn device_failed(error: &str) {
+    for b in std::mem::take(&mut registry().waiting) {
+        b.fail(error.to_string());
+    }
+}
+
+/// The finished (or still running, then waited for) build of the library with this label and source, if one was
+/// registered and succeeded.
+pub(crate) fn adopt(label: &str, source: &str) -> Option<Built> {
+    let build = registry().all.iter().find(|b| b.label == label && b.source == source)?.clone();
+    build.wait().ok()
+}
+
+fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {
+    threads::spawn(move || {
+        let _guard = FailOnUnwind(b.clone());
+        let t = Instant::now();
+        let lib = match gpu.device().newLibraryWithSource_options_error(&NSString::from_str(&b.source), None) {
+            Ok(lib) => lib,
+            Err(e) => {
+                return b.fail(format!("Metal shader compilation failed ({}):\n{}", b.label, e.localizedDescription()));
+            }
+        };
+        {
+            let mut st = b.lock();
+            st.lib = Some(Shared(lib.clone()));
+            st.compile_ms = t.elapsed().as_secs_f64() * 1000.0;
+            st.open = b.kernels.len();
+            if st.open == 0 {
+                st.done = true;
+                b.ready.notify_all();
+            }
+        }
+        // One thread per pipeline, the first kernel on this thread.
+        let lib = Shared(lib);
+        for k in b.kernels.iter().skip(1) {
+            let (b, lib, k) = (b.clone(), Shared(lib.0.clone()), k.clone());
+            threads::spawn(move || create_pipeline(gpu, &b, &lib.0, &k));
+        }
+        if let Some(k) = b.kernels.first() {
+            create_pipeline(gpu, &b, &lib.0, k);
+        }
+    });
+}
+
+fn create_pipeline(gpu: &BootGpu, b: &Arc<LibBuild>, lib: &Library, kernel: &str) {
+    let _guard = FailOnUnwind(b.clone());
+    let t = Instant::now();
+    let made = lib
+        .newFunctionWithName(&NSString::from_str(kernel))
+        .ok_or_else(|| format!("kernel '{kernel}' not found in library '{}'", b.label))
+        .and_then(|f| {
+            gpu.device()
+                .newComputePipelineStateWithFunction_error(&f)
+                .map_err(|e| format!("pipeline '{kernel}' of library '{}': {}", b.label, e.localizedDescription()))
+        });
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let mut st = b.lock();
+    match made {
+        Ok(pso) => st.psos.push((kernel.to_string(), Shared(pso), ms)),
+        Err(e) => {
+            st.error.get_or_insert(e);
+        }
+    }
+    st.open -= 1;
+    if st.open == 0 {
+        st.done = true;
+        b.ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MetalContext;
+
+    const SRC: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+        kernel void boot_unit_fill(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) { out[gid] = gid + 3u; }\n";
+    const SPEC: LibrarySpec<'static> =
+        LibrarySpec { label: "boot_unit", sources: &[("t.metal", SRC)], kernels: &["boot_unit_fill"] };
+
+    #[test]
+    fn a_context_adopts_the_boot_built_library_and_pipeline() {
+        prewarm(&[SPEC]);
+        prewarm(&[SPEC]); // same label and source: skipped
+        assert_eq!(registry().all.iter().filter(|b| b.label == "boot_unit").count(), 1);
+
+        let mut ctx = MetalContext::empty().unwrap();
+        assert!(ctx.startup().boot, "boot is running, so the context must take its device");
+        ctx.declare_libraries(&[SPEC]).unwrap();
+        let built = adopt(SPEC.label, &combine(&SPEC, "")).expect("boot build succeeded");
+        assert_eq!(built.psos.len(), 1);
+
+        ctx.prewarm(&["boot_unit_fill"]).unwrap();
+        let ours = ctx.pipeline("boot_unit_fill") as *const ProtocolObject<dyn MTLComputePipelineState>;
+        let theirs = Retained::as_ptr(&built.psos[0].1);
+        assert_eq!(ours, theirs, "the context must reuse the pipeline boot created, not build its own");
+        let report = ctx.libraries();
+        assert_eq!(report.len(), 1);
+        assert!((report[0].compile_ms - built.compile_ms).abs() < 1e-9);
+
+        let buf = ctx.alloc_buffer::<u32>(1000).unwrap();
+        let batch = ctx.begin_batch().unwrap();
+        batch.bind_pipeline(ctx.pipeline("boot_unit_fill"));
+        batch.set_buffer(0, &buf);
+        batch.dispatch_threads(1000, 256);
+        batch.commit_and_wait().unwrap();
+        assert!(buf.as_slice().iter().enumerate().all(|(i, &v)| v == i as u32 + 3));
+    }
+
+    #[test]
+    fn a_different_source_is_not_adopted_and_a_bad_library_reports_its_error() {
+        const BAD: LibrarySpec<'static> = LibrarySpec {
+            label: "boot_unit_bad",
+            sources: &[("bad.metal", "this is not metal")],
+            kernels: &["boot_unit_nothing"],
+        };
+        prewarm(&[BAD]);
+        assert!(adopt(BAD.label, &combine(&BAD, "")).is_none(), "a failed build is never adopted");
+        let mut ctx = MetalContext::empty().unwrap();
+        ctx.declare_libraries(&[BAD]).unwrap();
+        let err = ctx.prewarm(&["boot_unit_nothing"]).unwrap_err();
+        assert!(err.contains("boot_unit_bad"), "{err}");
+        // Same label, other text: the registry does not match it.
+        assert!(adopt("boot_unit", "// other source").is_none());
+    }
+}

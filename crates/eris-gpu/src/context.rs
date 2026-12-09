@@ -20,6 +20,7 @@ use objc2_metal::{
 use crate::boot::{self, BootGpu};
 pub use crate::buffer::GpuBuffer;
 use crate::build::{Libraries, LibrarySpec};
+use crate::guard;
 use crate::device::select_device;
 use crate::registry::{LibraryReport, format_report};
 use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
@@ -173,16 +174,20 @@ impl PendingBatch {
     /// Blocks until the GPU finished. Returns GPU execution time in ms, or the GPU error. Scratch buffers return
     /// to the pool here, even on error.
     pub fn wait(self) -> Result<f64, String> {
+        let watch = guard::WaitWatch::start();
         self.cmd.waitUntilCompleted();
+        drop(watch);
         self.finish()
     }
 
     /// Like `wait`, but polls the command buffer status in a busy loop instead of sleeping in the kernel. Burns
     /// one CPU core while waiting; useful when the GPU work is short and wake-up latency matters.
     pub fn wait_spin(self) -> Result<f64, String> {
+        let watch = guard::WaitWatch::start();
         while !matches!(self.cmd.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error) {
             std::hint::spin_loop();
         }
+        drop(watch);
         self.finish()
     }
 
@@ -193,7 +198,15 @@ impl PendingBatch {
             return Err(format!("Metal command buffer failed: {msg}"));
         }
         let (start, end) = (self.cmd.GPUStartTime(), self.cmd.GPUEndTime());
-        Ok(if end > start { (end - start) * 1000.0 } else { 0.0 })
+        let gpu_ms = if end > start { (end - start) * 1000.0 } else { 0.0 };
+        if gpu_ms > guard::max_gpu_ms() {
+            return Err(format!(
+                "command buffer ran {gpu_ms:.0} ms on the GPU, over ERIS_GPU_MAX_MS ({:.0} ms); split the work or \
+                 bound the kernel's loops",
+                guard::max_gpu_ms()
+            ));
+        }
+        Ok(gpu_ms)
     }
 }
 
@@ -219,6 +232,7 @@ impl MetalContext {
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         startup: StartupReport,
     ) -> Self {
+        guard::acquire_process_lock();
         Self { device, queue, libs: Libraries::default(), startup, pool: Rc::default() }
     }
 

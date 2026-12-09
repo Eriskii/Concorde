@@ -219,6 +219,7 @@ fn run(epoch: u64, started: Instant, cfg: PumpConfig, build: Arc<LibBuild>) {
         queued.push_back(cmd);
         while queued.len() > cfg.inflight.max(1) {
             if let Some(oldest) = queued.pop_front() {
+                let _watch = crate::guard::WaitWatch::start();
                 oldest.waitUntilCompleted();
             }
         }
@@ -232,6 +233,7 @@ fn run(epoch: u64, started: Instant, cfg: PumpConfig, build: Arc<LibBuild>) {
         }
     }
     for cmd in queued {
+        let _watch = crate::guard::WaitWatch::start();
         cmd.waitUntilCompleted();
     }
 }

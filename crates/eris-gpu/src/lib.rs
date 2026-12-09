@@ -12,6 +12,7 @@ mod buffer;
 mod build;
 pub mod compact;
 mod context;
+mod guard;
 pub mod device;
 pub mod len;
 pub mod load;

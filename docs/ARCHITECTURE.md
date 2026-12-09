@@ -201,6 +201,24 @@ Not on the current path, but stages should not rule these out.
    CPU versions are Rust (never C++) and byte-identical to the GPU versions, enforced by tests. Whatever finishes
    fastest wins.
 
+## GPU safety (read this first)
+
+On 2026-12-09 a test kernel ran ~100 s on the GPU while other agents also ran GPU tests. WindowServer starved and
+macOS rebooted the user's machine. Rules:
+
+1. **Every loop in a kernel has an iteration budget** (fuel) that ends the loop and reports overflow through a
+   status word. No `while` that relies on convergence alone. Fixpoint drivers cap rounds and report
+   non-convergence.
+2. **Keep command buffers short.** Each one should do well under 100 ms of GPU work; split big work into several.
+3. **`eris_gpu::guard` is always on:**
+   - One process at a time holds the GPU (cross-process lock; others wait).
+   - A command buffer over `ERIS_GPU_MAX_MS` (default 1000) of GPU time is an error.
+   - A wait longer than `ERIS_GPU_ABORT_MS` (default 5000) aborts the process.
+   - Never raise these limits to make a test pass. Fix the kernel.
+4. **No concurrency stunts.** Never run dozens of GPU processes at once, and keep stress tests CPU-only or small.
+5. **Never attach debuggers or samplers** (`lldb`, `sample`, `dtrace`, Instruments). They pop a Developer Tools
+   dialog on the user's screen. Debug from inside the process (watchdog threads, status words, logging).
+
 ## Working rules for agents
 
 - Work only inside your assigned crate(s). Do not edit `src/` (v1), other crates, or this file. Propose contract

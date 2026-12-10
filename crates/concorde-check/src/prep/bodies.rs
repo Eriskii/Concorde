@@ -151,13 +151,19 @@ pub fn prepare_batch(
     let leaves: Vec<u32> = picked.iter().map(|p| p.2).collect();
     let n_diags = ex.diags.len();
     let first_seg = ex.arena.len();
-    let staged = ex.stage_bodies(&leaves)?;
+    // The parser's buffers are allocated as soon as the staged size is known and made resident by a batch of their
+    // own while the tokens are written.
+    let plan = ex.plan_stage(&leaves)?;
+    let mut g = src.gpu.as_ref().map(|gp| concorde_expand::syntax_glue::GpuSyn::new(w.ctx, gp));
+    if let (Some(g), Some(gp), true) = (g.as_mut(), src.gpu.as_ref(), plan.units() > 0) {
+        g.scratch = Some(gp.frag_scratch(w.ctx, plan.tokens(), plan.units())?);
+    }
+    let staged = ex.write_stage(plan);
     out.ms.push(("stage tokens (transcribe deferred bodies) [cpu]", ms(t)));
     let t = Instant::now();
     let (lo, hi) = (staged.lo, staged.hi);
-    let parsed = match &src.gpu {
-        Some(gp) => {
-            let mut g = concorde_expand::syntax_glue::GpuSyn::new(w.ctx, gp);
+    let parsed = match g.as_mut() {
+        Some(g) => {
             let r = g.parse_fragments(&ex.toks, lo, hi, &staged.starts, &staged.entries)?;
             out.parse_gpu_ms = g.stats.gpu_ms;
             r
@@ -169,11 +175,13 @@ pub fn prepare_batch(
     ex.attach_bodies(&staged, &parsed);
     drop(parsed);
     out.ms.push(("attach parsed bodies [cpu]", ms(t)));
+    fingerprint(ex, "parsed");
     let t = Instant::now();
     let st = ex.expand_in_bodies(first_seg, &mut src.syn, Default::default())?;
     out.invocations = st.invocations;
     out.ms.push(("expand macro calls in bodies [cpu]", ms(t)));
     progress(&format!("expand {:.1} ms: {st:?}", ms(t)));
+    fingerprint(ex, "expanded");
 
     // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
     let t = Instant::now();
@@ -263,6 +271,37 @@ pub fn prepare_batch(
         }
     }
     Ok(out)
+}
+
+/// Development aid (`CONCORDE_BODY_HASH=1`): hashes of the expander's tokens, source, symbols, arena and body roots,
+/// to check that a change to staging, parsing or expansion leaves them byte-identical.
+fn fingerprint(ex: &Expander, at: &str) {
+    use std::hash::{Hash, Hasher};
+    if std::env::var_os("CONCORDE_BODY_HASH").is_none() {
+        return;
+    }
+    let h = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        f(&mut s);
+        s.finish()
+    };
+    let t = &ex.toks;
+    let toks = h(&|s| (&t.kind, &t.flags, &t.lo, &t.hi, &t.aux, &t.ctx).hash(s));
+    let src = h(&|s| ex.src.ext.hash(s));
+    let syms = h(&|s| (&ex.syms.lo, &ex.syms.hi).hash(s));
+    let a = &ex.arena;
+    let arena = h(&|s| (&a.head, &a.parent, &a.size, &a.tok_lo, &a.tok_hi, &a.payload).hash(s));
+    let mut roots: Vec<(u32, u32)> = ex.body_root.iter().map(|(&k, &v)| (k, v)).collect();
+    roots.sort_unstable();
+    let (n_roots, roots) = (roots.len(), h(&|s| roots.hash(s)));
+    eprintln!(
+        "[hash] {at}: toks {} {toks:016x} src {} {src:016x} syms {} {syms:016x} arena {} {arena:016x} roots {} {roots:016x}",
+        t.len(),
+        ex.src.ext.len(),
+        ex.syms.lo.len(),
+        a.len(),
+        n_roots
+    );
 }
 
 fn progress(msg: &str) {

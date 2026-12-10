@@ -101,3 +101,22 @@ fn many_units_with_long_bodies_split_alike() {
     }
     compare(&frags, true);
 }
+
+/// Bodies nested four deep (and errors and unbalanced delimiters inside nested bodies): the body passes in the units
+/// pass's batch (`concorde_syntax::deep`), and the passes after them, give the CPU twin's arena and errors.
+#[test]
+fn deeply_nested_bodies_match() {
+    compare(
+        &[
+            (
+                "{ fn a() { fn b() { fn c() { fn d() { 4 } d() + [0u8; { const N: usize = 1; N }].len() } c() } b() } a() }",
+                ENTRY_BODY_BASE,
+            ),
+            ("{ fn a() { fn b() { let = 1; } } }", ENTRY_BODY_BASE),
+            ("{ fn a() { fn b() { fn c() { ( } } } }", ENTRY_BODY_BASE),
+            ("{ struct S<const N: usize>; fn f() -> S<{ fn g() -> usize { 3 } g() }> { S } }", ENTRY_BODY_BASE),
+            ("{ impl T { fn m(&self) { let x: [u8; { fn h() -> usize { 2 } h() }] = [0; 2]; } } }", ENTRY_BODY_BASE),
+        ],
+        true,
+    );
+}

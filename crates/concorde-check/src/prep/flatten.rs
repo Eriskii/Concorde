@@ -274,10 +274,36 @@ impl<'a> Flattener<'a> {
     }
 }
 
+/// A body with room for about as many nodes as the parsed body `root` will flatten to (its subtree plus half again for
+/// what macro expansions add): growing 14 columns from empty, body by body, cost more than the flattening itself.
+fn body_for(ex: &Expander, def: u32, root: u32, extra: usize) -> Body {
+    let n = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize) * 3 / 2 + extra + 8;
+    Body {
+        def,
+        kind: Vec::with_capacity(n),
+        flags: Vec::with_capacity(n),
+        payload: Vec::with_capacity(n),
+        size: Vec::with_capacity(n),
+        parent: Vec::with_capacity(n),
+        span: Vec::with_capacity(n),
+        tok: Vec::with_capacity(n),
+        res: Vec::with_capacity(n),
+        rest: Vec::with_capacity(n),
+        lit: Vec::with_capacity(n),
+        suffix: Vec::with_capacity(n),
+        litval: Vec::with_capacity(n),
+        alias: Vec::with_capacity(n),
+        old: Vec::with_capacity(n),
+        ..Default::default()
+    }
+}
+
 /// Flattens one function: a synthetic `FN` root with the parameters (patterns only) and the body block.
 pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body> {
     let root = *ex.body_root.get(&leaf)?;
-    let mut f = Flattener { ex, b: Body { def, ..Default::default() } };
+    let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
+    let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
+    let mut f = Flattener { ex, b: body_for(ex, def, root, extra) };
     let a = &ex.arena;
     let sp = f.span(fnode as usize);
     f.b.push(k::FN, 0, a.payload[fnode as usize], NONE, sp);
@@ -338,7 +364,7 @@ fn unescape_one(b: &[u8]) -> (u32, usize) {
 /// is the initializer expression, so it is checked like `fn() -> T { init }`.
 pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
     let root = *ex.body_root.get(&leaf)?;
-    let mut f = Flattener { ex, b: Body { def, ..Default::default() } };
+    let mut f = Flattener { ex, b: body_for(ex, def, root, 4) };
     let a = &ex.arena;
     let sp = f.span(item as usize);
     f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);

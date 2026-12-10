@@ -32,6 +32,8 @@ pub(crate) const KERNELS_ARENA: &[&str] = &[
     "syn_relocate",
     "syn_body_flags",
     "syn_body_units",
+    "syn_deep_queue",
+    "syn_frag_seeds",
 ];
 pub(crate) const PARSE_TG: usize = 256;
 
@@ -78,6 +80,9 @@ pub struct ParseLimits {
     pub nodes_cap: usize,
     /// Words of explicit stack per unit.
     pub stack_words: usize,
+    /// A stack overflow is retried with 4x the stack while `stack_words` is below this; then it is reported
+    /// (`MAX_STACK_WORDS`; tests lower it to reach the report with shallow input).
+    pub max_stack_words: usize,
     /// Item lists with at least this many tokens become their own unit.
     pub split_min: u32,
     /// Units with at least this many tokens are cut into item-aligned chunks of about `chunk` tokens (statement
@@ -99,6 +104,7 @@ impl ParseLimits {
             pool_cap: nodes_cap + unit_cap * CHUNK as usize + n_tokens,
             nodes_cap,
             stack_words: 128,
+            max_stack_words: MAX_STACK_WORDS,
             split_min,
             split_big: env("CONCORDE_SYN_SPLIT_BIG", 128),
             chunk: env("CONCORDE_SYN_CHUNK", 32),
@@ -285,7 +291,7 @@ impl Parser {
                 grow = true;
             }
             let stack_overflow = pass.uerr.as_slice()[..qtail.min(pass.uerr.len())].iter().any(|e| e[1] == ERR_STACK);
-            if stack_overflow && lim.stack_words < MAX_STACK_WORDS {
+            if stack_overflow && lim.stack_words < lim.max_stack_words {
                 lim.stack_words *= 4;
                 grow = true;
             }

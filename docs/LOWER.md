@@ -39,8 +39,11 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    phase-A state (instance table, statics, vtables, strings, interner, ADT table) and its own copy of the module, and
    lowers its roots and their instances. `merge.rs` then appends the shards' modules to the base in shard order,
    shifting every function, block, op, rodata, data, import and thread-local reference; a static several shards
-   reference exists once (the first shard's copy). A generic instance two shards both need is lowered twice (about 14%
-   more functions for a std hello world). The output depends on the shard count only, never on timing.
+   reference exists once (the first shard's copy). An instance two shards both need (a generic instance, or a fn both
+   call) is lowered by both, and the merge keeps the first shard's copy: shards name their new functions by canonical
+   key (`canon.rs`: interner ids of the prefix every shard shares as they are, what a shard added spelled out field by
+   field), later copies are left out and their references go to the kept one (std hello: 6,857 of 55,393 functions,
+   executable 12.5 -> 10.6 MB). The output depends on the shard count only, never on timing.
 3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
    rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
 

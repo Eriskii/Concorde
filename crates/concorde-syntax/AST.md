@@ -92,7 +92,13 @@ entries are `ENTRY_FILE`), so one `CpuParser::parse` call parses a whole round o
 On the GPU the same is `Parser::parse_frags` (`frags.rs`): token columns cut into units, each a pseudo-file for
 delimiter matching, with the level-0 parser units given by the host (`(first token, end, NONE, entry)`, empty when the
 unit's delimiters do not match, installed by `syn_body_queue`) instead of `syn_init_units`; with `deep`, every body
-below the units is then parsed by `parse_all_bodies`. Its twin is `frags::cpu_parse_frags` (`parse` with
+below the units is then parsed as by `parse_all_bodies`. The deep form runs in one batch (`deep.rs`): the token trees,
+the level-0 units straight from them (`syn_frag_seeds`), the units pass, then up to `DEEP_PASSES` body passes, each
+seeded by `syn_deep_queue` from the record pool (every record the relocated arena would show as an unparsed body leaf,
+from node counts recomputed over the pool; its kernel-shaped twin `deep::queue_twin` selects exactly the body table on
+the std arenas) and cut with `parse_bodies`' parameters, and one relocation at the end; a final count over the pool
+hands any bodies still waiting to `parse_all_bodies`. The driver allocates the batch's buffers ahead and makes them
+resident while the expander writes the tokens (`Parser::frag_scratch`). Its twin is `frags::cpu_parse_frags` (`parse` with
 `file_entry`, then `parse_all_bodies`); `tests/frags.rs` checks that arenas and errors are identical, and
 `concorde-check`'s `examples/body_parse.rs` does it for every body of the std graph (53k bodies, 1.7M tokens, 1.22M
 nodes; deepest unit stack 170 words, largest unit 1,861 instructions, at most 2.2% of its fuel). The expander's

@@ -103,7 +103,7 @@ per stage:
   any fns, assoc fns, `const`s, assoc consts and `static`s by `DefId` (a const initializer is wrapped as
   `fn() -> T { init }`): a front run with `Options::bodies` (the driver's default) has parsed and expanded them
   already; otherwise the expander stages every body's tokens (`stage_bodies`, transcribing deferred macro-made
-  bodies), one GPU call parses them all (`syntax_glue::GpuSyn` over `concorde_syntax::frags`; `CONCORDE_BODY_PARSE=cpu`
+  bodies on the pool), one GPU call parses them all (`syntax_glue::GpuSyn` over `concorde_syntax::frags`; `CONCORDE_BODY_PARSE=cpu`
   uses the byte-identical CPU parser), `attach_bodies` links them in and `expand_in_bodies` expands their macro calls.
   Flattening runs on worker threads, and paths come from the front's GPU body resolver (`World::bodies`;
   `records::apply` maps each record's arena node through `World::merged_old` and `Body::old` to the flat node:

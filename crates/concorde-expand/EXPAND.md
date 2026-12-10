@@ -83,6 +83,11 @@ the arm again and runs the transcriber over the region; the tokens are exactly t
 `expansion_tokens(exp)` gives an expansion with its placeholders replaced. Derived bodies are generated again from
 the item (`derive_body_tokens`; they compare as text, because the names they introduce are interned when first
 needed). `tests/defer.rs` checks all of std against eager expansion, and that every placeholder is an opaque leaf.
+`stage_bodies(leaves)` (`driver/stage.rs`) stages a whole batch on the pool: deferred template bodies are planned
+per expansion (one match of its arguments for all its bodies), derived bodies are generated per item and lexed in one
+call, their text and new symbols are added in leaf order as the one-at-a-time path (`stage_bodies_serial`, the twin;
+`CONCORDE_STAGE_SERIAL=1`) adds them, and all pieces are written in parallel after a scan of their sizes. Tokens,
+source and symbols come out byte-identical (`tests/defer.rs`); for the std graph 81 ms serial becomes 11-12 ms.
 `ExpandOptions::strip_inert_attrs` (off, not exact) also leaves `#[doc]`, `#[stable]`, `#[unstable]`,
 `#[rustc_const_stable]` and `#[rustc_const_unstable]` out of item-level template text.
 

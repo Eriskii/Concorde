@@ -90,17 +90,27 @@ fn capacity_overflow_is_detected_and_retried() {
     assert_eq!(&res.ast.head.as_slice()[..res.ast.n_nodes], &reference.ast.head.as_slice()[..res.ast.n_nodes]);
 }
 
+/// Stack words the stack-limit tests stop growing at: nesting that exceeds it costs a few milliseconds of GPU time,
+/// whereas exceeding the real `MAX_STACK_WORDS` (8192) takes ~900 levels and well over 100 ms in one command buffer
+/// (the CPU twin checks that depth: `cpu_errors::stack_limit_at_the_real_cap_is_reported`).
+const TEST_MAX_STACK: usize = 512;
+
 #[test]
 fn stack_limit_is_reported_never_silent() {
     let (ctx, parser) = setup();
-    // Nesting far beyond any real code: the driver retries with bigger stacks, then names the limit.
-    let depth = 3000;
+    // Nesting beyond the (lowered) cap: the driver retries with a bigger stack, then names the limit.
+    let depth = 120;
     let src = format!("type T = {}u8{};", "Vec<".repeat(depth), ">".repeat(depth));
-    let corpus = Corpus::from_str(&src);
-    let res = run(&ctx, &parser, &corpus, |_| {});
+    let res = run(&ctx, &parser, &Corpus::from_str(&src), |l| l.max_stack_words = TEST_MAX_STACK);
     assert_eq!(res.errors.len(), 1, "{:?}", res.errors);
-    assert!(res.errors[0].message.contains("stack limit"), "{}", res.errors[0].message);
-    // A moderately deep type parses (and grows the stack automatically).
+    assert!(res.errors[0].message.contains("stack limit of 512 words"), "{}", res.errors[0].message);
+    assert!(res.stats.retries >= 1);
+}
+
+#[test]
+fn moderate_nesting_grows_the_stack() {
+    let (ctx, parser) = setup();
+    // A moderately deep type parses: the stack grows automatically.
     let src = format!("type T = {}u8{};", "Vec<".repeat(100), ">".repeat(100));
     let res = run(&ctx, &parser, &Corpus::from_str(&src), |_| {});
     assert!(res.errors.is_empty(), "{:?}", res.errors);

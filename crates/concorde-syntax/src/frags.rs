@@ -12,8 +12,8 @@
 use crate::cpu::{CpuOptions, CpuParser, CpuSyntax, Pool as CpuPool, Tokens};
 use crate::parse::{ParseLimits, ParseResult, Parser};
 use crate::shaderdefs::NONE;
-use crate::tree::{TokenInput, encode_token_trees};
-use concorde_gpu::MetalContext;
+use crate::tree::{TokenInput, TokenTrees, encode_token_trees};
+use concorde_gpu::{GpuBuffer, MetalContext};
 use std::time::Instant;
 
 /// Initial explicit stack per unit of a fragment pass (see `parse_frags`).
@@ -77,6 +77,17 @@ impl Parser {
     /// relative to the input; parse errors name their unit as `file`. Capacity overflows are retried with larger
     /// capacities, as in `parse`.
     pub fn parse_frags(&self, ctx: &MetalContext, inp: &FragInput) -> Result<(ParseResult, FragStats), String> {
+        self.parse_frags_with(ctx, inp, None)
+    }
+
+    /// `parse_frags` with the parser's buffers allocated (and made resident) ahead (`Parser::frag_scratch`); used if
+    /// they are large enough for `inp`.
+    pub fn parse_frags_with(
+        &self,
+        ctx: &MetalContext,
+        inp: &FragInput,
+        scratch: Option<crate::deep::FragScratch>,
+    ) -> Result<(ParseResult, FragStats), String> {
         inp.check()?;
         let (n, n_units) = (inp.n(), inp.starts.len());
         let mut st = FragStats::default();
@@ -92,46 +103,68 @@ impl Parser {
         st.upload_ms = ms(t);
         let tokens =
             TokenInput { kind: &kind, flags: &flags, lo: &lo, aux: &aux, n, file_start: &file_start, n_files: n_units };
-        let t = Instant::now();
-        let b = ctx.begin_batch()?;
-        let trees = encode_token_trees(ctx, &b, &tokens)?;
-        st.gpu_ms += b.commit_and_wait()?;
-        st.trees_ms = ms(t);
-        // Level-0 units: each unit from its first token to its end, at its entry point; a unit whose delimiters do
-        // not match is left empty (its token trees are unusable), like a file of a header pass.
-        let (ft, fe) = (trees.file_tok.as_slice(), trees.file_err.as_slice());
-        let seeds: Vec<[u32; 4]> = (0..n_units)
-            .map(|f| [ft[f], if fe[f] == NONE { ft[f + 1] } else { ft[f] }, NONE, inp.entries[f]])
-            .collect();
-        let seeds = ctx.upload_slice(&seeds)?;
-        let t = Instant::now();
-        let mut lim = ParseLimits::for_tokens(n, n_units);
-        // Statement lists nest deeper than item lists: over the 64k units of every std body the deepest stack is 170
-        // words (the header pass starts at 128, and an overflow re-runs the whole pass with 4x).
-        lim.stack_words = FRAG_STACK_WORDS;
-        // Bodies are denser than headers: 0.72 nodes per token over the std bodies (headers: under 0.3). An arena
-        // that is too small costs one more relocation.
-        lim.nodes_cap = lim.nodes_cap.max(n * 3 / 4 + 1024);
-        lim.pool_cap = lim.pool_cap.max(lim.nodes_cap + lim.unit_cap * crate::isa::CHUNK as usize);
-        let res = self.parse_seeded(ctx, &trees, &tokens, lim, Some(&seeds))?;
-        st.units_pass_ms = ms(t);
-        if std::env::var_os("CONCORDE_FRAG_TIMING").is_some() {
-            eprintln!(
-                "[frags] units pass {:.2} ms wall, gpu {:.2} ms, retries {}, nodes {}",
-                st.units_pass_ms, res.stats.gpu_ms, res.stats.retries, res.ast.n_nodes
-            );
-        }
-        st.gpu_ms += res.stats.gpu_ms;
-        st.units = res.stats.units;
-        if !inp.deep {
+        let lim = frag_limits(n, n_units);
+        if inp.deep {
+            // The token trees, the units pass and its nested bodies in one batch (`deep.rs`).
+            let t = Instant::now();
+            let entries = ctx.upload_slice(inp.entries)?;
+            let (res, passes) = self.parse_deep(ctx, &tokens, &entries, lim, scratch)?;
+            st.units_pass_ms = ms(t);
+            if std::env::var_os("CONCORDE_FRAG_TIMING").is_some() {
+                eprintln!(
+                    "[frags] trees, units pass and nested bodies {:.2} ms wall, gpu {:.2} ms, retries {}, nodes {}, units {}",
+                    st.units_pass_ms, res.stats.gpu_ms, res.stats.retries, res.ast.n_nodes, res.stats.units
+                );
+            }
+            st.gpu_ms += res.stats.gpu_ms;
+            st.units = res.stats.units;
+            st.body_passes = passes;
             return Ok((res, st));
         }
         let t = Instant::now();
-        let (res, passes) = self.parse_all_bodies(ctx, &trees, &tokens, res)?;
-        st.bodies_ms = ms(t);
-        st.body_passes = passes;
+        let (trees, seeds, gpu_ms) = self.frag_trees(ctx, &tokens, inp.entries)?;
+        st.gpu_ms += gpu_ms;
+        st.trees_ms = ms(t);
+        let t = Instant::now();
+        let res = self.parse_seeded(ctx, &trees, &tokens, lim, Some(&seeds))?;
+        st.units_pass_ms = ms(t);
+        st.gpu_ms += res.stats.gpu_ms;
+        st.units = res.stats.units;
         Ok((res, st))
     }
+
+    /// The token trees of a fragment batch (a batch of their own) and its level-0 units: each unit from its first
+    /// token to its end, at its entry point; a unit whose delimiters do not match is left empty (its token trees are
+    /// unusable), like a file of a header pass. Returns the trees, the units and the GPU time.
+    pub(crate) fn frag_trees(
+        &self,
+        ctx: &MetalContext,
+        tokens: &TokenInput,
+        entries: &[u32],
+    ) -> Result<(TokenTrees, GpuBuffer<[u32; 4]>, f64), String> {
+        let b = ctx.begin_batch()?;
+        let trees = encode_token_trees(ctx, &b, tokens)?;
+        let gpu_ms = b.commit_and_wait()?;
+        let (ft, fe) = (trees.file_tok.as_slice(), trees.file_err.as_slice());
+        let seeds: Vec<[u32; 4]> = (0..tokens.n_files)
+            .map(|f| [ft[f], if fe[f] == NONE { ft[f + 1] } else { ft[f] }, NONE, entries[f]])
+            .collect();
+        let seeds = ctx.upload_slice(&seeds)?;
+        Ok((trees, seeds, gpu_ms))
+    }
+}
+
+/// The limits of a fragment pass over `n` tokens in `n_units` units.
+pub(crate) fn frag_limits(n: usize, n_units: usize) -> ParseLimits {
+    let mut lim = ParseLimits::for_tokens(n, n_units);
+    // Statement lists nest deeper than item lists: over the 64k units of every std body the deepest stack is 170
+    // words (the header pass starts at 128, and an overflow re-runs the whole pass with 4x).
+    lim.stack_words = FRAG_STACK_WORDS;
+    // Bodies are denser than headers: 0.72 nodes per token over the std bodies (headers: under 0.3). An arena that is
+    // too small costs one more relocation.
+    lim.nodes_cap = lim.nodes_cap.max(n * 3 / 4 + 1024);
+    lim.pool_cap = lim.pool_cap.max(lim.nodes_cap + lim.unit_cap * crate::isa::CHUNK as usize);
+    lim
 }
 
 /// The CPU twin of `Parser::parse_frags` (the same arena and errors): `parse` with `file_entry`, then (with `deep`)

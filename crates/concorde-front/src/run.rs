@@ -199,7 +199,15 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let mut body_stats = None;
     if opts.bodies {
         let t = Instant::now();
-        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn)?);
+        // The bodies are parsed by the GPU's batch parser (`CONCORDE_BODY_PARSE=cpu`: by its CPU twin).
+        let gpu_parser = if std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
+            None
+        } else {
+            concorde_syntax::register(&mut ctx)?;
+            Some(concorde_syntax::parse::Parser::new(&ctx)?)
+        };
+        let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
+        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu)?);
         tm.bodies = ms(t);
     }
 

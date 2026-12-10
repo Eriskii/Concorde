@@ -80,6 +80,20 @@ pub struct Stats {
     /// Function ids of the roots (`Opts::roots`, in order), and how many of them were stubbed.
     pub root_fids: Vec<u32>,
     pub roots_stubbed: usize,
+    /// Every function lowered, in order, with the ops and blocks it occupies (for the merge of phase-B shards).
+    pub spans: Vec<Span>,
+    /// Functions phase-B shards lowered that an earlier shard also lowered (left out of the merged module).
+    pub shared: usize,
+}
+
+/// One lowered function: its id, its ops and blocks (`lo..hi` each), its class and whether it was stubbed.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub fid: u32,
+    pub ops: (u32, u32),
+    pub blocks: (u32, u32),
+    pub class: u8,
+    pub stubbed: bool,
 }
 
 fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
@@ -153,8 +167,16 @@ impl Drain {
                     }
                 };
                 let c = class_of(cx, &key);
+                let span = |m: &ModuleBuf, stubbed| Span {
+                    fid: fid.0,
+                    ops: (saved.0 as u32, m.n_ops as u32),
+                    blocks: (saved.1 as u32, m.n_blocks as u32),
+                    class: c as u8,
+                    stubbed,
+                };
                 let Some(e) = err else {
                     st.ok[c] += 1;
+                    st.spans.push(span(m, false));
                     continue;
                 };
                 let user = is_user(cx, &key);
@@ -163,6 +185,7 @@ impl Drain {
                 }
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 stub(m, fid);
+                st.spans.push(span(m, true));
                 st.stubbed[c] += 1;
                 st.stubs.push(Stub {
                     class: c,

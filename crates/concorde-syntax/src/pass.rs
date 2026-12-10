@@ -88,11 +88,22 @@ pub(crate) struct Pass {
 
 impl Parser {
     pub(crate) fn alloc_pass(&self, ctx: &MetalContext, n_tokens: usize, lim: &ParseLimits) -> Result<Pass, String> {
+        self.alloc_pass_levels(ctx, n_tokens, lim, lim.levels)
+    }
+
+    /// `alloc_pass` with room for `levels` levels (several passes in one batch: `deep.rs`).
+    pub(crate) fn alloc_pass_levels(
+        &self,
+        ctx: &MetalContext,
+        n_tokens: usize,
+        lim: &ParseLimits,
+        levels: usize,
+    ) -> Result<Pass, String> {
         Ok(Pass {
             uq: ctx.alloc_buffer::<[u32; 4]>(lim.unit_cap)?,
             ctl: ctx.alloc_zeroed::<u32>(4)?,
-            lvl: ctx.alloc_buffer::<u32>(lim.levels + 2)?,
-            args: ctx.alloc_buffer::<u32>(3 * (lim.levels + 1))?,
+            lvl: ctx.alloc_buffer::<u32>(levels + 2)?,
+            args: ctx.alloc_buffer::<u32>(3 * (levels + 1))?,
             uerr: ctx.alloc_buffer::<[u32; 2]>(lim.unit_cap)?,
             ustat: ctx.alloc_buffer::<[u32; 2]>(lim.unit_cap)?,
             stack: ctx.alloc_buffer::<u32>(lim.unit_cap * lim.stack_words)?,
@@ -133,38 +144,55 @@ impl Parser {
         inp: &Inputs,
         levels: std::ops::RangeInclusive<usize>,
     ) {
-        let (trees, tokens, lim) = (inp.trees, inp.tokens, inp.lim);
-        let ucap = lim.unit_cap as u32;
         let mut params = self.params(inp, pool.cap);
         for level in levels {
-            batch.bind_pipeline(ctx.pipeline("syn_parse_plan"));
-            batch.set_buffer(0, &p.lvl);
-            batch.set_buffer(1, &p.ctl);
-            batch.set_buffer(2, &p.args);
-            batch.set_bytes(3, &[level as u32, ucap]);
-            batch.dispatch_threads(1, 1);
-            if level == lim.levels {
+            if level == inp.lim.levels {
+                self.encode_level(ctx, batch, p, pool, inp, level, None);
                 break;
             }
             params.level = level as u32;
-            batch.bind_pipeline(ctx.pipeline("syn_parse"));
-            batch.set_buffer(0, &trees.class);
-            batch.set_buffer(1, tokens.aux);
-            batch.set_buffer(2, &trees.tree_match);
-            batch.set_buffer(3, &self.prog);
-            batch.set_buffer(4, &self.sets);
-            batch.set_buffer(5, &p.uq);
-            batch.set_buffer(6, &p.ctl);
-            batch.set_buffer(7, &p.stack);
-            pool.bind(batch, 8);
-            batch.set_buffer(13, &p.uerr);
-            batch.set_buffer(14, &p.lvl);
-            batch.set_buffer(15, &self.jt);
-            batch.set_buffer(16, &p.ustat);
-            batch.set_bytes(17, &params);
-            batch.set_buffer(18, tokens.flags);
-            batch.dispatch_threadgroups_indirect(&p.args, 3 * level, PARSE_TG);
+            self.encode_level(ctx, batch, p, pool, inp, level, Some(&params));
         }
+    }
+
+    /// Encodes level `level`: the planning kernel (which closes the level before: `level` runs over everything queued
+    /// since), then, with `params`, the parse kernel over it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_level(
+        &self,
+        ctx: &MetalContext,
+        batch: &CommandBatch,
+        p: &Pass,
+        pool: &Pool,
+        inp: &Inputs,
+        level: usize,
+        params: Option<&ParseParams>,
+    ) {
+        let (trees, tokens) = (inp.trees, inp.tokens);
+        batch.bind_pipeline(ctx.pipeline("syn_parse_plan"));
+        batch.set_buffer(0, &p.lvl);
+        batch.set_buffer(1, &p.ctl);
+        batch.set_buffer(2, &p.args);
+        batch.set_bytes(3, &[level as u32, inp.lim.unit_cap as u32]);
+        batch.dispatch_threads(1, 1);
+        let Some(params) = params else { return };
+        batch.bind_pipeline(ctx.pipeline("syn_parse"));
+        batch.set_buffer(0, &trees.class);
+        batch.set_buffer(1, tokens.aux);
+        batch.set_buffer(2, &trees.tree_match);
+        batch.set_buffer(3, &self.prog);
+        batch.set_buffer(4, &self.sets);
+        batch.set_buffer(5, &p.uq);
+        batch.set_buffer(6, &p.ctl);
+        batch.set_buffer(7, &p.stack);
+        pool.bind(batch, 8);
+        batch.set_buffer(13, &p.uerr);
+        batch.set_buffer(14, &p.lvl);
+        batch.set_buffer(15, &self.jt);
+        batch.set_buffer(16, &p.ustat);
+        batch.set_bytes(17, params);
+        batch.set_buffer(18, tokens.flags);
+        batch.dispatch_threadgroups_indirect(&p.args, 3 * level, PARSE_TG);
     }
 
     /// Counts the nodes starting at each token: `counts` = `prior` (or zeros) plus one per pool record from

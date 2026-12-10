@@ -9,7 +9,7 @@
 //! | `parse.metal`        | `cpu/exec.rs`, `cpu/split.rs` (`SPLITIF`) |
 //! | `parse_look.metal`   | `cpu/look.rs`, `cpu/native.rs` |
 //! | `parse_split.metal`  | `cpu/split.rs` |
-//! | `arena.metal`        | `cpu/phases.rs` (counts, positions, relocation, body table), `cpu/run.rs` |
+//! | `arena.metal`        | `cpu/phases.rs` (counts, positions, relocation, body table), `cpu/run.rs`; `deep.rs` (`queue_twin`: `syn_deep_queue`), `frags.rs` (`frag_trees`: `syn_frag_seeds`) |
 //! | `tokens.metal`       | `cpu/classify.rs`, `cpu/classify_neon.rs`, `cpu/trees.rs` |
 
 /// FNV-1a over the bytes of a shader.
@@ -21,7 +21,7 @@ const SHADERS: [(&str, &str, u64); 5] = [
     ("parse.metal", include_str!("../shaders/parse.metal"), 0x260fcacfa6ecb6fd),
     ("parse_look.metal", include_str!("../shaders/parse_look.metal"), 0x08f8e6bf6acdbcc8),
     ("parse_split.metal", include_str!("../shaders/parse_split.metal"), 0xc883b05478799d62),
-    ("arena.metal", include_str!("../shaders/arena.metal"), 0x4448bb5a80854b3c),
+    ("arena.metal", include_str!("../shaders/arena.metal"), 0xbac43c20affacf6f),
     ("tokens.metal", include_str!("../shaders/tokens.metal"), 0xab8e7c42339ca97a),
 ];
 

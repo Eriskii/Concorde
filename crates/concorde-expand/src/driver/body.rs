@@ -54,9 +54,8 @@ impl Expander {
         Ok(st.order.len())
     }
 
-    /// Appends a copy of the tokens of every leaf that was not parsed yet (transcribing deferred bodies first), one
-    /// piece per leaf: a function body as a block, an initializer as an expression.
-    pub fn stage_bodies(&mut self, leaves: &[u32]) -> Result<StagedBodies, String> {
+    /// `stage_bodies` one leaf at a time on this thread: the twin the parallel version (`stage.rs`) must equal.
+    pub fn stage_bodies_serial(&mut self, leaves: &[u32]) -> Result<StagedBodies, String> {
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
         for &leaf in leaves {
             if self.body_root.contains_key(&leaf) || self.dead[leaf as usize] != 0 {

@@ -47,7 +47,9 @@ On a quieter machine (load 3-4) main measured 381 ms (3 interleaved runs, 8 thre
 ## The timeline (main, 8 threads, load 3.7, one traced run: 397 ms exec to exit)
 
 Cores: process CPU time over wall (user + system, idle pool spinning included). Sys: system time alone, in cores.
-Faults: page reclaims (16 KB pages). GPU: GPU busy time inside the stage, excluding the clock pump.
+Faults: page reclaims (16 KB pages). GPU: GPU busy time inside the stage, excluding the clock pump. The sys and faults
+columns come from a trace of eb570d3 (the same code on 16 threads, load about 5; the sampler recorded system time and
+faults only from then on); the check and lower rows of those two columns are therefore 16-thread values.
 
 | stage (driver thread) | start | end | wall | cores | sys | faults | GPU ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -36,7 +36,7 @@ impl Solver<'_> {
         if let Some(&e) = self.opaque_envs.get(&key) {
             return e;
         }
-        let mut clauses = self.envs[env as usize].clauses.clone();
+        let mut clauses = super::solver::env_clauses(self.w, &self.envs, env).to_vec();
         for o in ops {
             let e = self.tcx.ent(o);
             let args = self.tcx.list(e[2]).to_vec();

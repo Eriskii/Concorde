@@ -10,6 +10,9 @@ use concorde_resolve::consts::dk;
 impl Solver<'_> {
     /// The param env of `def`: its own and its parents' where-clauses and bounds, elaborated.
     pub fn env_of_def(&mut self, def: u32) -> u32 {
+        if let Some(&e) = self.w.env_of.get(&def) {
+            return e + 1;
+        }
         if let Some(&e) = self.def_envs.get(&def) {
             return e;
         }

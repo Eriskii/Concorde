@@ -373,8 +373,10 @@ list, clause for clause. So:
 2. One `Solver::env_clauses` call per distinct list, on scoped threads (env `i` on thread `i % T`, each thread
    interning into its own clone of the base interner), then `gpu::import` copies the new types into the base
    interner in env order (deterministic whatever the timing).
-3. `install` puts the table on `World` (`envs`, `env_of`); every `Solver::new` starts with it, so `Chk::new`'s
-   `env_of_def` is a lookup. Defs outside the table still get their env built lazily, as before.
+3. `install` puts the table on `World` (`envs`, `env_of`); every solver reads it in place (env ids `1..=envs.len()`
+   are the world's, a solver's own additions come after them), so `Chk::new`'s `env_of_def` is a lookup and
+   `Solver::new` copies nothing (copying the 8.3k envs, 488k clauses, cost ~3.6 ms per solver: per checker worker and
+   per lowering shard). Defs outside the table still get their env built lazily, as before.
 
 Also in T3: the clause de-duplication in `env_clauses` / `add_item_bounds` was a linear `contains` per insertion
 (envs reach 650 clauses); it is now a hash set beside the vector, same order. Measured on the 10,724-body selection

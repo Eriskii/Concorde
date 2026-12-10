@@ -32,6 +32,12 @@ fn body_kernels_equal_the_twin() {
     // The merge: a fresh header resolution (deterministic) with the twin's merge applied equals the front's table.
     let fresh = concorde_resolve::resolve_headers(&f.ctx, &s.resolve_input()).expect("resolve");
     let np = fresh.n(slot::PATHS);
+    // The header kernels' paths equal their CPU twin's with every body in the arena too (the headers of items
+    // declared inside bodies are left to the body resolver).
+    let cpu = concorde_resolve::cpu::resolve_cpu(&s.resolve_input(), true);
+    let gp = fresh.paths();
+    let differ = gp.iter().zip(&cpu.paths).filter(|(a, b)| a != b).count();
+    assert_eq!((differ, gp.len()), (0, cpu.paths.len()), "header paths differ from the CPU twin's");
     assert_eq!(np, f.resolved.n(slot::PATHS));
     let pnode = &fresh.pnode.as_slice()[..np];
     let (mut pres, mut pflags) = (fresh.pres.as_slice()[..np].to_vec(), fresh.pflags.as_slice()[..np].to_vec());

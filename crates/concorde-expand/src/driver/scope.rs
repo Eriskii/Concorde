@@ -1,5 +1,6 @@
-//! Macro name resolution as far as expansion needs it: textual `macro_rules!` scoping, `#[macro_use]`,
-//! `#[macro_export]` by crate and name, `$crate` paths through hygiene, builtins by definition. Paths through
+//! Macro name resolution as far as expansion needs it: textual `macro_rules!` scoping, `macro` (2.0) items of the
+//! blocks around a call, `#[macro_use]`, `#[macro_export]` by crate and name, `$crate` paths through hygiene, builtins
+//! by definition. Paths through
 //! modules (`a::b::m!` after `pub(crate) use m;`) are approximated by the last segment within the crate. The
 //! interface is one function so `concorde-resolve` can replace it.
 
@@ -118,6 +119,26 @@ impl Expander {
             }
             if best.is_some() {
                 return best;
+            }
+            // A `macro` (2.0) item of a block around the call: block items are in scope in the whole block, and the
+            // innermost block wins (two fns of `std::ffi::os_str` each define their own `macro spec_str`).
+            let mut inner: Option<(u32, usize)> = None;
+            for &m in self.by_name.get(&last)? {
+                let info = &self.macros[m as usize];
+                if info.crate_id != own || self.arena.kind(info.def_node as usize) != k::MACRO2 {
+                    continue;
+                }
+                let block = self.arena.parent[info.def_node as usize];
+                if block == NONE || self.arena.kind(block as usize) != k::E_BLOCK || !self.is_descendant(call, block) {
+                    continue;
+                }
+                let depth = self.chain(block).len();
+                if inner.is_none_or(|(_, d)| depth > d) {
+                    inner = Some((m, depth));
+                }
+            }
+            if let Some((m, _)) = inner {
+                return Some(m);
             }
             // Items and the macro-use prelude: exported macros of this crate and its dependencies.
             return self.exported(own, last, 4).or_else(|| self.any_in_crate(own, last));

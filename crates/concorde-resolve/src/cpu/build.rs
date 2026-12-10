@@ -23,6 +23,9 @@ pub struct Arena<'a> {
     pub payload: &'a [u32],
     pub dead: Option<&'a [u32]>,
     pub n: usize,
+    /// `tok_lo` and the hygiene columns (`tok_ctx`, `ctx_crate`): the crate a `$crate` segment names.
+    pub tok_lo: &'a [u32],
+    pub hyg: Option<(&'a [u32], &'a [u32])>,
 }
 
 impl<'a> Arena<'a> {
@@ -39,6 +42,8 @@ impl<'a> Arena<'a> {
             payload: a.payload.as_slice(),
             dead: input.dead.map(|d| d.as_slice()),
             n,
+            tok_lo: a.tok_lo.as_slice(),
+            hyg: input.hygiene.as_ref().map(|h| (h.tok_ctx.as_slice(), h.ctx_crate.as_slice())),
         }
     }
     pub fn kind(&self, i: u32) -> u32 {

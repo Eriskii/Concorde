@@ -232,15 +232,17 @@ kernel void res_paths(
     uint n_defs = cnt[1];
     uint node = pnode[p];
     uint ovf = 0;
-    // The enclosing def (or FILE), and whether the path sits inside a body.
+    // The enclosing def (or FILE), and whether the path sits inside a body or in the header of an item declared inside
+    // one (block-local names are in scope there: the body resolver resolves it, `res_body_paths`). CPU twin:
+    // `cpu::paths::resolve`.
     uint up = parent[node];
     uint dn = NONE;
     bool in_body = false;
-    for (uint f = 0u; up != NONE; f++) {
+    for (uint f = 0u; up != NONE && !in_body; f++) {
         if (f >= FUEL_UP) { ovf |= OVF_FUEL; up = NONE; break; }
         uint k = kind_of(head[up]);
         if (k == K_FN_BODY || k == K_CONST_INIT || k == K_ARRAY_LEN || k == K_DISCR || k == K_CONST_ARG) in_body = true;
-        if (k == K_FILE || is_def_kind(k)) { dn = up; break; }
+        if (dn == NONE && (k == K_FILE || is_def_kind(k))) dn = up;
         up = parent[up];
     }
     if (in_body || dn == NONE) {

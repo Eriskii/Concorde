@@ -146,7 +146,6 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
         facts.syms = syms.join().unwrap();
         let mut tcx = tcx.join().unwrap();
         ctor_sigs(&facts, &mut sworld, &mut tcx);
-        sworld.fix_body_impls(dump, &mut tcx);
         let sites = sites.join().unwrap();
         synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
         facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx);

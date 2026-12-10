@@ -189,3 +189,50 @@ fn nested_fn_with_const_generic_and_for_loop() {
     assert_eq!(b.get("CHUNK_SIZE", 0), "const t::outer::CHUNK_SIZE", "block constant");
     assert_eq!(b.get("x", 0), "local x", "parameter of the nested fn, used in its loop");
 }
+
+#[test]
+fn block_local_names_in_the_headers_of_block_items() {
+    // `impl<I: Iterator> SpecAdvanceBy for I` in `Iterator::advance_by`: the header names a trait of the same block.
+    let src = format!(
+        "{PRELUDE} pub struct Spec; fn f() {{
+            trait Spec {{ fn s(&self); }}
+            struct Local;
+            impl Spec for Local {{ fn s(&self) {{}} }}
+            struct Holder(Local);
+            fn g(x: Local) -> Holder {{ Holder(x) }}
+        }}"
+    );
+    let stack = Stack::new().unwrap();
+    let dir = tmp_dir("block_headers");
+    let corpus =
+        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
+    let cpu = concorde_resolve::cpu::resolve_cpu(&corpus.input(), true);
+    assert_eq!(r.paths(), cpu.paths, "header paths: kernel and CPU twin");
+    let nodes = corpus.body_nodes();
+    let arena = corpus.input().arena;
+    let br = r.resolve_bodies(&stack.ctx, &arena, corpus.input().hygiene, &nodes, false).unwrap();
+    r.merge_body_paths(&stack.ctx, &arena, &br).unwrap();
+    let syms = corpus.symbols();
+    let w = World { stack, corpus, r, syms };
+    let a = &w.corpus.parsed.ast;
+    let text = |n: u32| {
+        let (lo, hi) = (a.tok_lo.as_slice()[n as usize] as usize, a.tok_hi.as_slice()[n as usize] as usize);
+        (lo..hi).map(|t| w.corpus.parsed.tok_text(t)).collect::<Vec<_>>().join("")
+    };
+    let header: Vec<(String, String)> =
+        w.r.paths()
+            .iter()
+            .filter(|p| ["Spec", "Local", "Holder"].contains(&text(p.0).as_str()))
+            .map(|p| (text(p.0), if p.1 == 0 || res::class(p.1) == res::ERR { "none".into() } else { w.text(p.1) }))
+            .collect();
+    let want = [
+        ("Spec", "trait t::f::Spec"),
+        ("Local", "struct t::f::Local"),
+        ("Local", "struct t::f::Local"),
+        ("Local", "struct t::f::Local"),
+        ("Holder", "struct t::f::Holder"),
+    ];
+    let want: Vec<(String, String)> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    assert_eq!(header, want, "the block's items, not the module's `Spec`");
+}

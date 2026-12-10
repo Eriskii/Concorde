@@ -68,9 +68,11 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   | number of unresolved trailing segments (bits 0..8: type-relative remainder such as `T::Item`, `Self::Output`,
   `Vec::new`). `<T as Trait>::Name` resolves to the trait item when `Name` is an item of the trait (rustc does the same),
   else to the trait with 1 segment left, `pf::QSELF` set. A path to a module that is spelled like a primitive is the primitive.
-  A path inside a body (or an array length, discriminant, const argument) is left unresolved with `pf::IN_BODY`;
-  `merge_body_paths` replaces those placeholders with the body resolver's records (the headers of items declared inside
-  bodies need them before collect).
+  A path inside a body (or an array length, discriminant, const argument), or in the header of an item declared
+  inside one (`impl SpecAdvanceBy for I` in a fn body names a trait of the same block), is left unresolved with
+  `pf::IN_BODY`; `merge_body_paths` replaces those placeholders with the body resolver's records, which see the items
+  and `use`s of the blocks around (collect needs them; on the std graph 26,836 such paths, 113 of which the module
+  scope alone left unresolved).
 * **Body paths** (`bodies.rs`, `BodyRes`): per body leaf (`FN_BODY`, `CONST_INIT`), records `(node, res, flags | rest)`
   for every path-bearing node of the body and of the owner fn's parameter patterns (expression, pattern and type paths,
   trait bounds, identifier patterns, shorthand field patterns and initialisers), in walk order (parameters first);

@@ -1,8 +1,8 @@
 //! Param envs for every def at once, before any body is checked (`docs/TYPES.md`, "Param envs ahead of time").
 //!
-//! A def's env (`Solver::env_clauses`) is the elaborated where-clauses of the defs on its parent chain (at most 8),
-//! and only some defs add clauses: traits (`Self: Trait`) and defs with predicate rows that become clauses. So the
-//! env is a function of the chain's *contributors*: two defs with the same contributor list have the same clause list,
+//! A def's env (`Solver::env_clauses`) is the elaborated where-clauses of the defs on its `World::gen_parent` chain
+//! (at most 8), and only some defs add clauses: traits (`Self: Trait`) and defs with predicate rows that become clauses.
+//! So the env is a function of the chain's *contributors*: two defs with the same contributor list have the same clause list,
 //! clause for clause. Pass 1 (a table pass, one thread per def) computes each def's contributor list; pass 2 builds one
 //! clause list per distinct list (one solver call per list instead of per body) and interns the types into the base
 //! interner; `install` puts the table on the `World`, so every `Solver::new` starts with it and `Chk::new` only
@@ -17,7 +17,7 @@ use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::time::Instant;
 
-/// `Solver::env_clauses` walks at most this many defs up the parent chain.
+/// `Solver::env_clauses` walks at most this many defs up the `gen_parent` chain.
 pub const CHAIN: usize = 8;
 
 /// Whether `d` adds clauses to the envs at and below it.
@@ -51,7 +51,7 @@ pub fn key(w: &World, contrib: &[bool], d: u32) -> ([u32; CHAIN], usize) {
             k[n] = x;
             n += 1;
         }
-        x = w.parent(x);
+        x = w.gen_parent(x);
     }
     (k, n)
 }

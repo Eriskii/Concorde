@@ -4,7 +4,7 @@
 
 use super::consts::LANG;
 use super::tcx::FxMap;
-use crate::consts::NONE;
+use crate::consts::{NONE, dk};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefInfo {
@@ -40,6 +40,7 @@ pub struct ImplRec {
     pub reservation: bool,
 }
 
+#[derive(Default)]
 pub struct World {
     pub defs: Vec<DefInfo>,
     pub gen_total: Vec<u32>,
@@ -81,6 +82,17 @@ impl World {
 
     pub fn parent(&self, d: u32) -> u32 {
         self.defs.get(d as usize).map_or(NONE, |x| x.parent)
+    }
+
+    /// The def whose generics and where-clauses `d` extends (their parameters come first in `d`'s arguments): an
+    /// associated item's impl or trait, a variant's enum, a field's struct, union or variant. `NONE` for every other
+    /// def: a free item starts its generics afresh, also when it is declared inside a body (an `fn` inside a method
+    /// sees neither the method's nor the impl's parameters and where-clauses).
+    pub fn gen_parent(&self, d: u32) -> u32 {
+        match self.kind(d) {
+            dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST | dk::VARIANT | dk::FIELD => self.parent(d),
+            _ => NONE,
+        }
     }
 
     /// Lang item index + 1 of `d` (`consts::lk`), 0 if none.

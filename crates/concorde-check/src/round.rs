@@ -72,7 +72,7 @@ impl<'w> Chk<'w> {
                         bound_traits.push(pr.b);
                     }
                 }
-                d = w.parent(d);
+                d = w.gen_parent(d);
             }
             // Supertraits.
             let mut i = 0;

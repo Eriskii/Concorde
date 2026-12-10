@@ -19,7 +19,7 @@ impl Chk<'_> {
         let mut d = def;
         while d != NONE && chain.len() < 4 {
             chain.push(d);
-            d = self.w.parent(d);
+            d = self.w.gen_parent(d);
         }
         let mut out = vec![];
         for &d in chain.iter().rev() {

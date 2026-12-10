@@ -170,7 +170,7 @@ fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> Vec<u
                 };
             }
         }
-        o = w.parent(o);
+        o = w.gen_parent(o);
     }
     v
 }

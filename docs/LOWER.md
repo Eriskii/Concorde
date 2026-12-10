@@ -161,8 +161,10 @@ type the oracle's mono items use. Add it.
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,
   `align_of`, `transmute`, `copy_nonoverlapping`/`copy`/`write_bytes` via `memcpy`/`memmove`/`memset`, `offset`,
   `ctpop`/`ctlz`/`cttz`/`bswap`/`bitreverse`, wrapping/checked/saturating arithmetic, `discriminant_value`,
-  `needs_drop`, `type_id`, `type_name`, `compare_bytes` (`memcmp`), `slice_get_unchecked`, `abort`, `unreachable`,
-  `assume`, `likely`, `black_box`, and
+  `needs_drop`, `type_id`, `type_name`, `compare_bytes` (`memcmp`), `slice_get_unchecked`, `ptr_mask`,
+  `align_of_val`, the `atomic_*` family (every ordering as seq_cst on the codegen's LSE atomics), `catch_unwind`
+  (phase 1: the closure is called and 0 returned, since panics abort), `abort`, `unreachable`, `assume`, `likely`,
+  `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
 - **Atomics:** done in concorde-codegen (2026-12-09). LSE load/store/xchg/cas/fetch-ops for I8..I64, PTR and I128
@@ -179,7 +181,9 @@ type the oracle's mono items use. Add it.
 - **Compiler-generated shims:**
   - C `main(argc, argv)` -> `std::rt::lang_start(user_main, argc, argv, sigpipe)`
   - the allocator shims `__rust_alloc`/`__rust_dealloc`/`__rust_realloc`/`__rust_alloc_zeroed` -> std's
-    `__rdl_*` (or a `#[global_allocator]`'s methods), plus `__rust_alloc_error_handler`
+    `__rdl_*` (or a `#[global_allocator]`'s methods), plus `__rust_alloc_error_handler`. Done as call redirects
+    (`call.rs` `allocator_shim`): the `__rdl_*` fns, alloc's `__rdl_alloc_error_handler`, and nothing for
+    `__rust_no_alloc_shim_is_unstable_v2`; `#[global_allocator]` is not handled yet
   - drop glue, vtables, `FnOnce` shims for closures and fn pointers, `Clone` shims for closures and tuples
 
 ## Milestones

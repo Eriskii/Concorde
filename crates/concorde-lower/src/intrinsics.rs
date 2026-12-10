@@ -16,6 +16,9 @@ impl Fx<'_, '_, '_> {
         if let Some(v) = self.intrinsic_bits(name, &vals, ret)? {
             return Ok(v);
         }
+        if let Some(op) = name.strip_prefix("atomic_") {
+            return self.atomic(op, &vals, ret);
+        }
         let rtl = self.tl(ret)?;
         let sc = |s: &mut Self, i: usize| -> R<concorde_codegen::ir::Slot> {
             let (v, t) = vals[i];
@@ -206,7 +209,7 @@ impl Fx<'_, '_, '_> {
                 self.store_v(Pl { b: Base::Ptr(p), off: 0, meta: None }, v, &tl);
                 Ok(V::Zst)
             }
-            "size_of_val" | "min_align_of_val" => {
+            "size_of_val" | "min_align_of_val" | "align_of_val" => {
                 let t = targs[0];
                 if !self.cx.is_unsized(t) {
                     let tl = self.tl(t)?;
@@ -235,6 +238,23 @@ impl Fx<'_, '_, '_> {
                         Ok(V::Sc(d, TY_I64))
                     }
                 }
+            }
+            // `ptr & mask`, keeping the pointer's metadata.
+            "ptr_mask" => {
+                let (v, t) = vals[0];
+                let (d, m) = self.ptr_parts(v, t)?;
+                let mask = sc(self, 1)?;
+                let a = self.b.bin_new(OP_AND, TY_I64, d, mask);
+                Ok(match m {
+                    Some(m) => self.fat_v(a, m),
+                    None => V::Sc(a, TY_PTR),
+                })
+            }
+            // Phase-1 panics abort the process, so nothing ever unwinds into this: run `try_fn(data)`, return 0.
+            "catch_unwind" => {
+                let (f, d) = (sc(self, 0)?, sc(self, 1)?);
+                self.b.call_ind(f, &[(TY_PTR, d)], None);
+                Ok(V::Sc(self.konst(TY_I32, 0), TY_I32))
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("ptr_offset_from")?;
@@ -375,6 +395,64 @@ impl Fx<'_, '_, '_> {
                 let _ = tk::BOOL;
                 Err(format!("intrinsic `{name}` is not supported yet"))
             }
+        }
+    }
+
+    /// `core::intrinsics::atomic_*`: every ordering is lowered as sequentially consistent (stronger than asked, the
+    /// same results), on the codegen's LSE atomics.
+    fn atomic(&mut self, op: &str, vals: &[(V, u32)], ret: u32) -> R<V> {
+        let ord = ORD_ACQREL;
+        let sc = |s: &mut Self, i: usize| -> R<(concorde_codegen::ir::Slot, u8)> {
+            let (v, t) = vals[i];
+            let ty = s.tl(t)?.sc.ok_or("atomic operand of a non-scalar type")?;
+            Ok((s.sc(v, ty)?, ty))
+        };
+        match op {
+            "fence" | "singlethreadfence" => {
+                self.b.fence(ord);
+                Ok(V::Zst)
+            }
+            "load" => {
+                let (p, _) = sc(self, 0)?;
+                let ty = self.tl(ret)?.sc.ok_or("atomic load of a non-scalar type")?;
+                Ok(V::Sc(self.b.atomic_load(ty, ord, p), ty))
+            }
+            "store" => {
+                let ((p, _), (v, ty)) = (sc(self, 0)?, sc(self, 1)?);
+                self.b.atomic_store(ty, ord, p, v);
+                Ok(V::Zst)
+            }
+            "xchg" | "xadd" | "xsub" | "and" | "nand" | "or" | "xor" | "max" | "min" | "umax" | "umin" => {
+                let ty = self.tl(ret)?.sc.ok_or("atomic operation on a non-scalar type")?;
+                let ((p, _), (v, vty)) = (sc(self, 0)?, sc(self, 1)?);
+                // `AtomicPtr::fetch_add` passes a `usize` for a pointer: same width.
+                let v = if vty != ty && vty != TY_PTR && ty != TY_PTR { self.int_conv(v, vty, ty, false) } else { v };
+                let code = match op {
+                    "xchg" => OP_ATOMIC_XCHG,
+                    "xadd" => OP_FETCH_ADD,
+                    "xsub" => OP_FETCH_SUB,
+                    "and" => OP_FETCH_AND,
+                    "nand" => OP_FETCH_NAND,
+                    "or" => OP_FETCH_OR,
+                    "xor" => OP_FETCH_XOR,
+                    "max" => OP_FETCH_SMAX,
+                    "min" => OP_FETCH_SMIN,
+                    "umax" => OP_FETCH_UMAX,
+                    _ => OP_FETCH_UMIN,
+                };
+                Ok(V::Sc(self.b.atomic_rmw(code, ty, ord, p, v), ty))
+            }
+            "cxchg" | "cxchgweak" => {
+                let ((p, _), (old, ty), (new, _)) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let (res, ok) = self.b.atomic_cas(ty, ord, p, old, new);
+                let rtl = self.tl(ret)?;
+                let out = self.obj(rtl.size, rtl.align);
+                let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
+                self.st(out.at(o0), ty, res);
+                self.st(out.at(o1), TY_I8, ok);
+                Ok(self.load_v(out, &rtl))
+            }
+            _ => Err(format!("intrinsic `atomic_{op}` is not supported yet")),
         }
     }
 }

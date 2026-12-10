@@ -159,7 +159,7 @@ impl Fx<'_, '_, '_> {
 
     /// The value of the integer literal at node `n`, from its token text (`0x_FFFF_u128`).
     fn lit128(&self, n: u32) -> Option<u128> {
-        let ex = &*self.cx.prov.ex;
+        let ex = self.cx.prov.ex;
         let tok = *self.tb.body.tok.get(n as usize)? as usize;
         let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).replace('_', "");
         let (digits, radix) = match text.get(..2) {

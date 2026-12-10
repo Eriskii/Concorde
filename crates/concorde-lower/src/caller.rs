@@ -52,7 +52,7 @@ impl Cx<'_> {
     /// The byte offset a location for token `tok` names: the first token of the outermost macro call whose expansion
     /// made it (tokens a macro copied from its arguments keep their own place).
     pub fn site_byte(&self, tok: u32) -> u32 {
-        let ex = &*self.prov.ex;
+        let ex = self.prov.ex;
         let mut tok = tok;
         let mut c = ex.toks.ctx.get(tok as usize).copied().unwrap_or(0);
         for _ in 0..256 {

@@ -251,6 +251,9 @@ impl Fx<'_, '_, '_> {
             if self.cx.name_of(def) == "panic_impl" {
                 return self.panic_impl_call(&vals, ret);
             }
+            if let Some(v) = self.allocator_shim(def, &vals, ret)? {
+                return Ok(v);
+            }
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
@@ -317,6 +320,28 @@ impl Fx<'_, '_, '_> {
             self.store_v(fp, v, &ftl);
         }
         Ok(self.load_v(p, &tl))
+    }
+
+    /// The allocator shim rustc generates when there is no `#[global_allocator]`: `__rust_alloc` and friends are
+    /// std's `__rdl_*`, `__rust_alloc_error_handler` is alloc's default handler (it prints the same message and
+    /// aborts), and `__rust_no_alloc_shim_is_unstable_v2` does nothing.
+    fn allocator_shim(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        let target = match self.cx.name_of(def).as_str() {
+            "__rust_no_alloc_shim_is_unstable_v2" => return Ok(Some(V::Zst)),
+            "__rust_alloc" => "std::alloc::__default_lib_allocator::__rdl_alloc",
+            "__rust_dealloc" => "std::alloc::__default_lib_allocator::__rdl_dealloc",
+            "__rust_realloc" => "std::alloc::__default_lib_allocator::__rdl_realloc",
+            "__rust_alloc_zeroed" => "std::alloc::__default_lib_allocator::__rdl_alloc_zeroed",
+            "__rust_alloc_error_handler" => "alloc::alloc::__alloc_error_handler::__rdl_alloc_error_handler",
+            _ => return Ok(None),
+        };
+        let Some(d) = self.cx.f.def(target) else {
+            return Err(format!(
+                "allocator shim: `{target}` not found (a program without std needs a `#[global_allocator]`)"
+            ));
+        };
+        let f = self.cx.func_id(self.b.m, Key::item(d, vec![]));
+        self.emit_call(Target::Direct(f), vals, ret).map(Some)
     }
 
     /// A C call through the GOT (AAPCS64 for scalars and pointers).

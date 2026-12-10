@@ -227,9 +227,18 @@ pub fn lower_all<'a>(
     let mut st = Stats::default();
     let t0 = Instant::now();
     let main = user_fn(&cx, "main").ok_or("no `main` function in the user crate")?;
-    let ph = (0..cx.w.defs.len() as u32).find(|&d| {
-        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && cx.has_attr(d, "panic_handler")
-    });
+    // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
+    let ph = (0..cx.w.defs.len() as u32)
+        .find(|&d| {
+            cx.w.kind(d) == dk::FN
+                && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
+                && cx.has_attr(d, "panic_handler")
+        })
+        .or_else(|| {
+            cx.f.paths
+                .find("std::panicking::panic_handler")
+                .find(|&d| cx.w.kind(d) == dk::FN && cx.has_attr(d, "panic_handler"))
+        });
     // `panic_impl` (the `extern "Rust"` end of `core::panicking::panic_fmt`) is a call of the program's handler.
     if let Some(p) = ph {
         cx.panic_handler = Some(p);

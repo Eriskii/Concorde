@@ -218,6 +218,10 @@ pub fn skip_item(r: &Rec, start: usize) -> u32 {
                 if r.k(k) == kind::LIT_STR {
                     k += 1;
                 }
+                // `extern "C" { .. }`: an extern block.
+                if r.k(k) == kind::OPEN_BRACE {
+                    break;
+                }
             }
             _ => break,
         }

@@ -231,10 +231,13 @@ must be identical to `exec::run`'s, body for body.
   CPU (or becomes a parallel union-find that gives up the CPU's exact binding order), and the rounds have to be
   batched over all chunks in lockstep, one command buffer per round, before this can compete; even then it removes
   at most the ~12% the profile above allows.
-- **Two findings on the CPU checker.** Its results can depend on solver history: with 8 threads, which chunks a
-  worker's solver saw first changes `core::iter::adapters::map_windows::{impl#6}::next` (a projection normalized or
-  not), so 8-thread runs differ from each other by that body. And some chunks panic in `Tcx::const_flags`
-  (`tcx.rs:166`), which ones depending on chunking and solver history; `exec::run` retries them body by body.
+- **Solver history (fixed 2026-12-10).** Results used to depend on which chunks a worker's solver saw first
+  (`core::iter::adapters::map_windows::{impl#6}::next` on 2, 6, 7, 9, 17 or 31 threads), and some chunks panicked in
+  `Tcx::const_flags`. One cause: the solver instantiates an impl's parameters with type variables, const parameters
+  included, and `subst` put that variable's type id into an array's length slot, where it was read as a const list id
+  (whatever list sat at that pool offset of the worker's interner, so the outcome depended on the interner's history).
+  Now a const parameter takes the const its impl header matched, and a type in a const position becomes the error
+  const (`Tcx::error_const`). `check --sweep` compares `exec::run` on 2..31 threads against 1 thread: 0 bodies differ.
 
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 

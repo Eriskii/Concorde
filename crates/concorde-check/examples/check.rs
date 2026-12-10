@@ -134,6 +134,18 @@ fn real_main() {
         }
         cpu_runs.push((threads, r.results));
     }
+    // History independence: which chunks a worker's solver saw before must not change any result.
+    if args.iter().any(|x| x == "--sweep") {
+        for t in [2, 3, 5, 6, 7, 9, 12, 16, 17, 31] {
+            let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, t, 4000, 64);
+            let d = concorde_check::gpu::run::diff(&cpu_runs[0].1, &r.results);
+            eprintln!(
+                "[sweep] {t} threads vs 1: {} bodies differ {:?}",
+                d.len(),
+                d.iter().take(3).map(|&i| &p.body_paths[i]).collect::<Vec<_>>()
+            );
+        }
+    }
     if args.iter().any(|x| x == "--twin") {
         gpu_twin(&p, &cpu_runs);
     }

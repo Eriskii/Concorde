@@ -141,6 +141,128 @@ reproduce rustc's decision from local information, or mark the body order-sensit
 fallback checker. We measure fidelity per construct against the oracle across core/alloc/std and `tests/ui`, and
 treat every mismatch as a bug.
 
+### T4 profile (CPU prototype, 2026-12-09)
+
+Where `concorde_check::exec::run` spends its time, from the in-process spans of `concorde_check::gpu::prof`
+(`CONCORDE_CHECK_PROF=1` on the `check` example; spans nest, "excl" is a span's own time). Workload: the 10,724
+bodies of ≤400 nodes the oracle selects from core/alloc/std (342k nodes), 170 chunks of ≤64 bodies / ≤4000 nodes,
+one thread (so nothing is hidden by parallelism), M5 Pro under load from three other agents. The uninstrumented run
+takes 250-310 ms on 1 thread and 60-67 ms on 8; the instrumented one 248 ms.
+
+| span | excl ms | share | calls | notes |
+| --- | ---: | ---: | ---: | --- |
+| param env (`Solver::env_of_def` in `Chk::new`) | 59.7 | 24.0% | 10,724 | 5.6 us per body: where-clause elaboration per fn, cached per def only |
+| results (oracle text) | 40.2 | 16.2% | 170 | printing for the comparison; lowering uses `typed()` instead |
+| solver eval / select / project / normalize | 22.7 / 14.1 / 12.0 / 4.7 | 21.5% | 61.8k | T3 root goals (eval 2.1 us, select 0.8, project 0.4) |
+| gen_all | 16.2 | 6.5% | 170 | constraint generation (interns fresh variables and node types) |
+| method probe / inst_sig / register_preds / autoderef / norm_aliases | 10.4 / 10.8 / 4.6 / 1.7 / 0.7 | 11.3% | | candidate matching, signature substitution, obligations |
+| fire, own time of all kinds | 31.7 | 12.8% | 334k attempts | method 6.7, coerce 6.5, oblig 5.2, pathrel 2.9, proj 1.9, pat 1.9, field 1.9 |
+| round loop (scan of the item list) | 8.0 | 3.2% | 2,268 rounds | |
+| unify drain | 5.4 | 2.2% | 4,536 passes | 346k unify steps |
+| captures, int fallback, deferred aliases, rest | 4 | 1.6% | | |
+
+Items and rounds (all chunks): 150k items created (coerce 46.8k, pat 24.4k, method 17.5k, oblig 16.7k, call 11.8k,
+field 8.3k, proj 6.5k, binop 4.8k, pathrel 3.8k, rest 9k). 334k fire attempts, of which 150k finish the item: 55% of
+attempts are an item re-checking inputs that are still unknown. Rounds per chunk before fallback: 5-24 (median 9),
+plus 2-3 per fallback phase; 29 at most in total. Live items per round in one chunk: 1,412 at most in round 1, then
+1140, 737, 576, ... and a long tail of about 120 items that wait for the fallback phases. Per chunk at most 5,326 unify
+steps, 1,739 in one drain, a variable chain of 13, 893 solver calls.
+
+What this means for the GPU (design below): the data-parallel, table-only part of the rounds (unification, the cheap
+item kinds, the scan that decides which items are still waiting) is about 12% of the checker's CPU time (unify 5.4 ms,
+scan 8.0 ms, the table-only kinds about 13 ms of their own time, wait checks of the rest); another 6.5% is generation,
+which interns. Two thirds of the time is the CPU solver, probing and signature instantiation (which
+intern new types and ask T3) plus the per-def param envs, and those stay on the CPU in this design. Moving T4's
+rounds to the GPU can therefore remove at most about an eighth of the work unless the interner and T3 move too.
+
+Root solver goals (`CONCORDE_CHECK_PROF=1`, `Prof::goal_report`): 57,828 calls over 501 distinct (entry point, def)
+pairs. `project Deref::Target` alone is 39.2% (22,647, from autoderef in method probes and field access); then
+`eval ExactSizeIterator` 3.7%, `select Allocator` 3.6%, `eval Iterator` 3.5%, `project FnOnce::Output` 3.5%,
+`project Iterator::Item` 3.2%, `select Iterator` 2.8%, `select Destruct` 2.8%; the top 25 cover 79%. Work per root
+goal as the solver records it (38,533 roots that were not root-cache hits): steps p50 3, p90 9, p99 27, max 229;
+work-queue depth p99 10, max 112; rounds p99 8, max 18; goals created p99 17, max 149. These are the budgets a
+bounded GPU solver for the common shapes would start from, falling back to the CPU solver past them.
+
+### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
+
+The CPU checker stays the authority; the GPU takes the parts of each round that are pure table work, and the result
+must be identical to `exec::run`'s, body for body.
+
+- **What a round does.** (1) Drain the chunk's equality stack. (2) Decide every live item against the round's
+  snapshot (variables after the drain): a kernel thread per item runs the item rule and writes a fixed-size record
+  (`gpu::out`): a verdict `DONE`, `WAIT` or `CPU`, and the side effects the CPU rule would have had (at most 8
+  equalities, 8 binding-mode writes, 8 adjustments of one node, the `coerce_to` / `never_to` / pattern-peel facts, a
+  mismatch count). (3) The host walks the items in order: it applies `DONE`/`WAIT` records and calls `Chk::fire` for
+  `CPU` items, so the equality stack, the maps and the fresh variable numbering come out in the CPU's order. (4) Drain,
+  normalize the deferred alias pairs on the CPU (solver), drain. Rounds are capped at `MAX_ROUNDS` like the CPU's.
+- **What the kernels decide.** Everything that only reads the type table, the variable table and the AST: literals
+  in casts, blocks without a tail, builtin derefs, scalar unary and binary operators, array/slice indexing with an
+  integer index, `?` on `Option`/`Result`, tuple fields and struct fields reached through `&`/`&mut`/`Box` whose type is
+  closed or a bare parameter, coercion sites that are unifications, reborrows, `&[T; N]` to `&[T]`, pointer
+  weakening, never-to-any and `Box<T>` to `Box<dyn ..>`, and every pattern that needs no fresh variables. For the
+  solver kinds (method, call, obligation, projection) the kernel decides the `WAIT` (inputs still unknown), which is
+  most of their attempts. `CPU` means the CPU rule would intern a type (`&x` bindings, substituted signatures, fresh
+  variables), ask T3 (operator traits, overloaded deref, method probes, `Fn*` calls), or report.
+- **The drain** is `Infer::drain` in kernel shape: one thread per chunk pops the chunk's stack in the CPU's order
+  (equal ivar tables, not just equivalent ones) and logs its bindings, which the host replays into `Infer::ivar`.
+- **One cross-item effect.** A pattern item writes its sub-patterns' binding modes immediately and a later
+  sub-pattern item reads them in the same round (Gauss-Seidel, not Jacobi). The host re-decides a pattern item with
+  the twin rule when its mode changed during the round (4.4k of 73k pattern attempts).
+- **Twin first (rule 0).** `gpu::rules`, `gpu::rules_pat` and `gpu::unify` are the kernels written as Rust over
+  flat arrays, one function per `Chk::fire_*` with the same name and order of tests, every loop bounded. Over the
+  10,724-body selection the twin checker's results equal `exec::run`'s for every body on one thread
+  (`check --twin`; `tests/gpu_twin.rs` on core). The kernels decide 80.1% of the 334k item attempts (86.6k
+  `DONE`, 181k `WAIT`); 66.5k go to the CPU path (method 20.1k, oblig 18.2k, call 11.4k, proj 6.9k, pathrel 3.8k,
+  field 3.1k, the rest under 1k each). Measured maxima per thread: 90 loop iterations per item, a variable chain of
+  13, 1,739 drain steps and stack entries per chunk and drain, occurs-check stack 11, 5,513 variables per chunk, 1,412
+  live items per chunk and round.
+- **On the GPU** (`gpu::metal`, `shaders/check_*.metal`): `chk_fire`, `chk_fire_field` and `chk_fire_pat` (the
+  item rules split three ways so each library compiles cold in under a second: 600, 161 and 278 ms) run back to back
+  over one item list; `chk_drain` is the drain. A drain that sets a status word (fuel 65,536 steps, a full stack,
+  occurs or deferred buffer, an out-of-range read) is redone on the CPU twin from the state before the dispatch;
+  none was. Over the 10,724-body selection the GPU checker's results equal `exec::run`'s for every body, and with
+  verification on, all 334,161 item records and 1,784 drains equal the twin's (`check --gpu`; `tests/gpu_twin.rs`
+  with `CONCORDE_CHECK_GPU=1` on core). First runs: 2 bodies, then 29, then all, with `CONCORDE_GPU_MAX_MS=100`.
+- **Measured (under load, one worker, one chunk per dispatch):** 4,029 command buffers, 467-783 ms of GPU time, of
+  which 401-669 ms are drains (346k unify steps: 1.2-1.9 us per step on one GPU thread, against about 16 ns on a
+  CPU core) and 66-114 ms the item kernels (2,268 dispatches of 30-50 us, mostly launch cost); 1.4-1.8 s wall
+  against 255-267 ms for `exec::run` on one thread. So, as built: the item rules are cheap on the GPU, but a
+  serial drain on a GPU thread is a loss, and a round trip per chunk and round is a loss. A drain belongs on the
+  CPU (or becomes a parallel union-find that gives up the CPU's exact binding order), and the rounds have to be
+  batched over all chunks in lockstep, one command buffer per round, before this can compete; even then it removes
+  at most the ~12% the profile above allows.
+- **Two findings on the CPU checker.** Its results can depend on solver history: with 8 threads, which chunks a
+  worker's solver saw first changes `core::iter::adapters::map_windows::{impl#6}::next` (a projection normalized or
+  not), so 8-thread runs differ from each other by that body. And some chunks panic in `Tcx::const_flags`
+  (`tcx.rs:166`), which ones depending on chunking and solver history; `exec::run` retries them body by body.
+
+### Param envs ahead of time (`concorde_check::gpu::env`)
+
+The profile's largest item (24%) was `Solver::env_of_def` per body: every fn re-elaborated its parents'
+where-clauses. A def's env is a function of the *contributors* on its parent chain (at most 8 defs): traits
+(`Self: Trait`) and defs whose predicate rows become clauses. Defs with the same contributor list get the same clause
+list, clause for clause. So:
+
+1. One table pass over all defs: contributes or not; per def its contributor list (bounded walk, 8 steps).
+2. One `Solver::env_clauses` call per distinct list, on scoped threads (env `i` on thread `i % T`, each thread
+   interning into its own clone of the base interner), then `gpu::import` copies the new types into the base
+   interner in env order (deterministic whatever the timing).
+3. `install` puts the table on `World` (`envs`, `env_of`); every `Solver::new` starts with it, so `Chk::new`'s
+   `env_of_def` is a lookup. Defs outside the table still get their env built lazily, as before.
+
+Also in T3: the clause de-duplication in `env_clauses` / `add_item_bounds` was a linear `contains` per insertion
+(envs reach 650 clauses); it is now a hash set beside the vector, same order. Measured on the 10,724-body selection
+(under load): 3,960 distinct envs for 10,724 bodies (126,687 clauses, at most 607 in one); for all 44,281 fns of the
+std graph 8,087 envs (474,631 clauses, 11,149 contributing defs, 6,266 new types). Building them: 127-137 ms on one
+thread (197 ms before the de-duplication fix), 45 ms on 8 threads, 35 ms on 18; the bodies' 3,960 envs take
+15-18 ms. With the table, `exec::run` takes 179-180 ms on 1 thread (245-251 without), 50.6 ms on 8 (62.8), 55.7 ms
+on 18 (65.9): more than the env time itself, because bodies that share an env now share solver cache entries.
+Results equal `exec::run`'s except two bodies: `map_windows::{impl#6}::next` (the history dependence above) and
+`core_simd::vector::{impl#5}::partial_cmp`, whose array-length const printed as `{unsupported:?}` before, a const
+list id read in the wrong interner (a pre-existing bug), and prints `{const ..}` with the table. Still on the CPU:
+per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
+needs the GPU interner (the next step).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

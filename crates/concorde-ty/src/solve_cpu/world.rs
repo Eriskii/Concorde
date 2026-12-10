@@ -64,6 +64,10 @@ pub struct World {
     pub trait_fns: FxMap<u32, Vec<u32>>,
     /// Associated types (without generics of their own) of each trait, in def order.
     pub trait_tys: FxMap<u32, Vec<u32>>,
+    /// Param envs computed ahead of time for many defs at once (empty unless a caller installs them): clause lists,
+    /// and def -> index into `envs`. Every `Solver::new` starts with them, so `env_of_def` only looks them up.
+    pub envs: Vec<Vec<super::goal::Clause>>,
+    pub env_of: FxMap<u32, u32>,
 }
 
 pub const NS_TYPE: u32 = 0;

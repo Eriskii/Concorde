@@ -1,0 +1,26 @@
+//! T4 on the GPU (`docs/TYPES.md`, "T4 on the GPU"): the profile that sized it, the kernel-shaped CPU twin, and the
+//! Metal kernels with their host driver.
+//!
+//! | module | role |
+//! | --- | --- |
+//! | `env` | param envs of all defs built ahead of time, one per distinct list of contributing parents |
+//! | `prof` | in-process spans and counters of the CPU checker (`CONCORDE_CHECK_PROF=1`) |
+//! | `tys`, `flat` | what the kernels read: type table, round snapshot, flat AST, per-def tables |
+//! | `out` | an item's verdict and side effects as fixed-size words, applied by the host in item order |
+//! | `rules`, `rules_pat` | the item rules, one function per `Chk::fire_*` (mirrored in `shaders/check_rules.metal`) |
+//! | `unify` | `Infer::drain` in kernel shape (mirrored in `shaders/check_unify.metal`) |
+//! | `driver`, `run` | the hybrid round loop and `exec::run` over it, generic in the backend (twin or Metal) |
+//! | `metal`, `msl` | the Metal backend (`shaders/check_*.metal`) and the constants header it is compiled with |
+pub mod driver;
+pub mod env;
+pub mod flat;
+pub mod import;
+pub mod metal;
+pub mod msl;
+pub mod out;
+pub mod prof;
+pub mod rules;
+pub mod rules_pat;
+pub mod run;
+pub mod tys;
+pub mod unify;

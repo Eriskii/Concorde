@@ -109,6 +109,7 @@ fn real_main() {
     let ob = oracle::parse(&typeck, &wanted);
     drop(typeck);
 
+    let mut cpu_runs = vec![];
     for threads in [1, threads] {
         let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, 64);
         let nodes: usize = p.bodies.iter().map(|b| b.len()).sum();
@@ -120,9 +121,27 @@ fn real_main() {
             p.bodies.len() as f64 / (r.wall_ms / 1e3),
             nodes as f64 / (r.wall_ms / 1e3)
         );
+        if concorde_check::gpu::prof::enabled() {
+            let pr = concorde_check::gpu::prof::take();
+            eprintln!("[check] {threads} threads {}", pr.report());
+            eprintln!(
+                "[check] {}",
+                pr.goal_report(25, &|d| p.facts.paths.get(d as usize).cloned().unwrap_or_default())
+            );
+        }
         if threads != 1 || arg("--threads", 16) == 1 {
             report(&p, &r, &ob);
         }
+        cpu_runs.push((threads, r.results));
+    }
+    if args.iter().any(|x| x == "--twin") {
+        gpu_twin(&p, &cpu_runs);
+    }
+    if args.iter().any(|x| x == "--gpu") {
+        gpu_metal(&p, &cpu_runs[0].1);
+    }
+    if args.iter().any(|x| x == "--envs") {
+        envs_ahead(&mut p, &cpu_runs);
     }
     p.stats.ms.clear();
 }
@@ -200,4 +219,98 @@ fn report(p: &prep::Prepared, r: &exec::Run, ob: &std::collections::HashMap<Stri
         *dist.entry(c.rounds).or_insert(0) += 1;
     }
     println!("round-count distribution over chunks (rounds before fallback -> chunks): {dist:?}");
+}
+
+/// The hybrid checker with the kernels' CPU twin, against `exec::run` on the same thread count.
+fn gpu_twin(p: &prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::result::BodyResult>)]) {
+    use concorde_check::gpu::{driver::Twin, flat::Statics, run};
+    let lang = concorde_check::cx::Lang::new(&p.facts);
+    let st = Statics::new(&p.facts, &p.sworld, &lang);
+    let e = run::Env { f: &p.facts, w: &p.sworld, tcx: &p.tcx, lang: &lang, st: &st, bodies: &p.bodies };
+    if cpu_runs.len() == 2 {
+        let d = run::diff(&cpu_runs[0].1, &cpu_runs[1].1);
+        eprintln!("[twin] exec::run on 1 vs {} threads: {} bodies differ", cpu_runs[1].0, d.len());
+        for &i in d.iter().take(3) {
+            eprintln!("  differs: {}", p.body_paths[i]);
+        }
+    }
+    for (threads, cpu) in cpu_runs {
+        let (r, rec) = run::run(&e, *threads, 4000, 64, &|| Twin);
+        let d = run::diff(cpu, &r.results);
+        eprintln!(
+            "[twin] {threads} threads: {:.1} ms wall, {} bodies differ from exec::run, {} panics\n  {}",
+            r.wall_ms,
+            d.len(),
+            r.panics,
+            rec.report()
+        );
+        for &i in d.iter().take(5) {
+            eprintln!("  differs: {}\n    cpu  {:?}\n    twin {:?}", p.body_paths[i], cpu[i], r.results[i]);
+        }
+    }
+}
+
+/// The hybrid checker with the Metal kernels (one worker, every dispatch verified against the twin), against
+/// `exec::run` on one thread.
+fn gpu_metal(p: &prep::Prepared, cpu: &[concorde_check::result::BodyResult]) {
+    use concorde_check::gpu::{flat::Statics, metal::Metal, run};
+    let lang = concorde_check::cx::Lang::new(&p.facts);
+    let st = Statics::new(&p.facts, &p.sworld, &lang);
+    let e = run::Env { f: &p.facts, w: &p.sworld, tcx: &p.tcx, lang: &lang, st: &st, bodies: &p.bodies };
+    let verify = std::env::var_os("CONCORDE_CHECK_GPU_VERIFY").is_none_or(|v| v != "0");
+    let (r, rec) = run::run(&e, 1, 4000, 64, &|| Metal::new(&p.tcx, &st, verify).expect("Metal backend"));
+    let d = run::diff(cpu, &r.results);
+    eprintln!(
+        "[gpu] 1 thread: {:.1} ms wall, {} bodies differ from exec::run, {} panics\n  {}",
+        r.wall_ms,
+        d.len(),
+        r.panics,
+        rec.report()
+    );
+    for &i in d.iter().take(5) {
+        eprintln!("  differs: {}\n    cpu {:?}\n    gpu {:?}", p.body_paths[i], cpu[i], r.results[i]);
+    }
+}
+
+/// Param envs built ahead of time for every body (`gpu::env`), then `exec::run` again: results must not change.
+fn envs_ahead(p: &mut prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::result::BodyResult>)]) {
+    use concorde_check::gpu::{env, prof, run};
+    let mut all: Vec<u32> = (0..p.sworld.defs.len() as u32)
+        .filter(|&d| {
+            matches!(p.sworld.kind(d), concorde_resolve::consts::dk::FN | concorde_resolve::consts::dk::ASSOC_FN)
+        })
+        .collect();
+    // What every fn of the std graph would cost (on a copy, so the run below sees only the bodies' table).
+    let mut tcx_all = p.tcx.clone();
+    let t_all = env::build(&p.sworld, &mut tcx_all, &all, 1);
+    eprintln!("[envs] all {} fns of the world, 1 thread: {:?}", all.len(), t_all.stats);
+    let mut tcx_all = p.tcx.clone();
+    let t_all = env::build(&p.sworld, &mut tcx_all, &all, arg("--threads", 8));
+    eprintln!("[envs] all {} fns of the world: {:?}", all.len(), t_all.stats);
+    drop((tcx_all, t_all));
+    all.clear();
+    let defs: Vec<u32> = p.bodies.iter().map(|b| b.def).collect();
+    let t = env::build(&p.sworld, &mut p.tcx, &defs, arg("--threads", 8));
+    let st = env::install(&mut p.sworld, t);
+    eprintln!("[envs] the {} bodies: {:?}", defs.len(), st);
+    for (threads, cpu) in cpu_runs {
+        let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, *threads, 4000, 64);
+        let d = run::diff(cpu, &r.results);
+        eprintln!(
+            "[envs] exec::run {threads} threads with the table: {:.1} ms wall, {} bodies differ",
+            r.wall_ms,
+            d.len()
+        );
+        for &i in d.iter().take(3) {
+            eprintln!("  differs: {}", p.body_paths[i]);
+            let (a, b) = (format!("{:?}", cpu[i]), format!("{:?}", r.results[i]));
+            let (a, b): (Vec<&str>, Vec<&str>) = (a.split("), (").collect(), b.split("), (").collect());
+            for (x, y) in a.iter().zip(&b).filter(|(x, y)| x != y).take(4) {
+                eprintln!("    before {x}\n    after  {y}");
+            }
+        }
+        if prof::enabled() {
+            eprintln!("[envs] {}", prof::take().report());
+        }
+    }
 }

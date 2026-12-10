@@ -2,6 +2,7 @@
 
 use crate::ast::NONE;
 use crate::cx::{Chk, pk};
+use crate::gpu::prof::{self, sp};
 use concorde_ty::consts::{UNSET, tk};
 use concorde_ty::solve_cpu::Status;
 
@@ -14,6 +15,14 @@ pub enum Fire {
 impl Chk<'_> {
     /// Tries pending item `i` against the current (snapshot) state.
     pub fn fire(&mut self, i: usize) -> Fire {
+        let p = self.pend[i];
+        let _p = prof::span(sp::FIRE + p.kind as usize);
+        let r = self.fire_kind(i);
+        prof::attempt(p.kind, self.phase, r == Fire::Done);
+        r
+    }
+
+    fn fire_kind(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
         match p.kind {
@@ -60,7 +69,11 @@ impl Chk<'_> {
         let r: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
-        let sol = self.s.project(item, &r, env);
+        let sol = {
+            let _p = prof::span(sp::SOLVE_PROJ);
+            prof::goal(sp::SOLVE_PROJ, item);
+            self.s.project(item, &r, env)
+        };
         match sol.ans.status {
             Status::Ok | Status::Rigid => {
                 let t = self.s.term(&sol);
@@ -75,7 +88,11 @@ impl Chk<'_> {
         let r: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
-        let sol = if self.use_eval { self.s.eval(trait_def, &r, env) } else { self.s.select(trait_def, &r, env) };
+        let sol = {
+            let _p = prof::span(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT });
+            prof::goal(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT }, trait_def);
+            if self.use_eval { self.s.eval(trait_def, &r, env) } else { self.s.select(trait_def, &r, env) }
+        };
         if sol.ans.status == Status::Ok && apply {
             for (v, t) in self.s.bindings(&sol) {
                 let vt = self.inf.vty(&mut self.s.tcx, v);

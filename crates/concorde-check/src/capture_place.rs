@@ -80,7 +80,10 @@ impl Chk<'_> {
             return t;
         }
         let env = self.bi[bi].env;
-        let sol = self.s.normalize(t, env);
+        let sol = {
+            let _p = crate::gpu::prof::span(crate::gpu::prof::sp::NORMALIZE);
+            self.s.normalize(t, env)
+        };
         match sol.ans.status {
             Status::Ok | Status::Rigid if sol.ans.term != concorde_ty::consts::UNSET && sol.ans.term != 0 => {
                 self.s.term(&sol)

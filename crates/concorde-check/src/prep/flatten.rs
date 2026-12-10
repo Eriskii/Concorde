@@ -262,8 +262,7 @@ impl<'a> Flattener<'a> {
             self.b.suffix[me as usize] = s;
             self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
         }
-        let kids: Vec<usize> = a.children(i).collect();
-        for c in kids {
+        for c in a.children(i) {
             self.emit(c, me);
         }
         self.b.size[me as usize] = self.b.len() as u32 - me;

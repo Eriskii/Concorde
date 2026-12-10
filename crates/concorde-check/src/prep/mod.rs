@@ -8,7 +8,7 @@ pub mod flatten;
 pub mod locals;
 mod synth;
 
-pub use bodies::{BodyBatch, BodySrc, QUERY_CHUNK, par_map, prepare, prepare_batch, prepare_defs, why};
+pub use bodies::{BodyBatch, BodySrc, QUERY_CHUNK, par_map, par_map_mut, prepare, prepare_batch, prepare_defs, why};
 
 use crate::ast::{Body, NONE};
 use crate::facts::Facts;

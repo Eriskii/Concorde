@@ -204,18 +204,67 @@ pub fn prepare_defs(
     Ok(prepare_batch(ex, w, dump, src, facts, sworld, defs, 1)?.bodies)
 }
 
+/// Items per unit of work handed to a worker: bodies differ a lot in size (and big ones cluster, `core_arch`), so
+/// workers take small blocks as they go instead of one contiguous share each.
+const BLOCK: usize = 64;
+
 /// `f` over `items` on up to `threads` scoped threads, results in order.
 pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = threads.max(1).min(items.len().max(1));
+    let threads = threads.max(1).min(items.len().div_ceil(BLOCK).max(1));
     if threads == 1 {
         return items.iter().map(f).collect();
     }
-    let per = items.len().div_ceil(threads);
-    let f = &f;
-    std::thread::scope(|s| {
-        let hs: Vec<_> = items.chunks(per).map(|c| s.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let n_blocks = items.len().div_ceil(BLOCK);
+    let (f, next) = (&f, &next);
+    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut done = vec![];
+                    loop {
+                        let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if b >= n_blocks {
+                            break;
+                        }
+                        let hi = ((b + 1) * BLOCK).min(items.len());
+                        done.push((b, items[b * BLOCK..hi].iter().map(f).collect::<Vec<R>>()));
+                    }
+                    done
+                })
+            })
+            .collect();
         hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
-    })
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().flat_map(|p| p.1).collect()
+}
+
+/// `f` over `items` (mutably) on up to `threads` scoped threads, in blocks taken as workers go; results in order.
+pub fn par_map_mut<T: Send, R: Send>(items: &mut [T], threads: usize, f: impl Fn(&mut T) -> R + Sync) -> Vec<R> {
+    let threads = threads.max(1).min(items.len().div_ceil(BLOCK).max(1));
+    if threads == 1 {
+        return items.iter_mut().map(f).collect();
+    }
+    let blocks = std::sync::Mutex::new(items.chunks_mut(BLOCK).enumerate());
+    let (f, blocks) = (&f, &blocks);
+    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut done = vec![];
+                    loop {
+                        let Some((b, c)) = blocks.lock().unwrap().next() else { break };
+                        done.push((b, c.iter_mut().map(f).collect::<Vec<R>>()));
+                    }
+                    done
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().flat_map(|p| p.1).collect()
 }
 
 fn query_chunked(w: &WorldRefs<'_>, qs: &[Query]) -> Result<Vec<QueryResult>, String> {
@@ -240,17 +289,23 @@ fn resolve_bodies(
 ) -> Result<(usize, usize), String> {
     let t = Instant::now();
     let scope_of = |d: u32| dump.defs[d as usize].module;
+    let pats: Vec<Vec<u32>> = par_map(bodies, threads, |b| {
+        (0..b.len() as u32)
+            .filter(|&n| {
+                b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0
+            })
+            .collect()
+    });
     let mut q1: Vec<Query> = vec![];
     let mut q1_at: Vec<(usize, u32)> = vec![];
-    for (bi, b) in bodies.iter().enumerate() {
-        for n in 0..b.len() as u32 {
-            if b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0 {
-                q1.push(Query { segs: vec![b.payload[n as usize]], scope: scope_of(b.def), def: b.def, ns: NS_VALUE });
-                q1_at.push((bi, n));
-            }
+    for (bi, ns) in pats.into_iter().enumerate() {
+        let b = &bodies[bi];
+        for n in ns {
+            q1.push(Query { segs: vec![b.payload[n as usize]], scope: scope_of(b.def), def: b.def, ns: NS_VALUE });
+            q1_at.push((bi, n));
         }
     }
-    tm.push(("resolve: gather item-name patterns [cpu]", ms(t)));
+    tm.push(("resolve: gather item-name patterns [cpu, threads]", ms(t)));
     let t = Instant::now();
     let r1 = query_chunked(w, &q1)?;
     tm.push(("resolve: query set 1 [gpu]", ms(t)));
@@ -271,28 +326,15 @@ fn resolve_bodies(
     // The locals walk is per body: run it on worker threads, then gather the queries in body order.
     type Work<'a> = (&'a mut Body, &'a HashMap<u32, (u32, u32)>);
     let mut work: Vec<Work<'_>> = bodies.iter_mut().zip(is_path.iter()).collect();
-    let per = work.len().div_ceil(threads.max(1)).max(1);
-    let walked: Vec<Vec<locals::PathQ>> = std::thread::scope(|s| {
-        let hs: Vec<_> = work
-            .chunks_mut(per)
-            .map(|c| {
-                s.spawn(move || {
-                    c.iter_mut()
-                        .map(|(b, ip)| {
-                            let pi = |n: u32| ip.contains_key(&n);
-                            let mut wk = locals::Walker::new(b, &pi);
-                            wk.run();
-                            let qs = std::mem::take(&mut wk.queries);
-                            for (&n, &(r, _)) in ip.iter() {
-                                b.res[n as usize] = r;
-                            }
-                            qs
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        hs.into_iter().flat_map(|h| h.join().expect("locals worker panicked")).collect()
+    let walked: Vec<Vec<locals::PathQ>> = par_map_mut(&mut work, threads, |(b, ip)| {
+        let pi = |n: u32| ip.contains_key(&n);
+        let mut wk = locals::Walker::new(b, &pi);
+        wk.run();
+        let qs = std::mem::take(&mut wk.queries);
+        for (&n, &(r, _)) in ip.iter() {
+            b.res[n as usize] = r;
+        }
+        qs
     });
     let mut q2: Vec<Query> = vec![];
     let mut q2_at: Vec<(usize, u32)> = vec![];

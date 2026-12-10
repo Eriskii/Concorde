@@ -6,10 +6,11 @@
 //!
 //! A static first referenced in phase B may be referenced by several shards, each of which gave it room in its own
 //! data appendix; it must exist once, so every shard's references to it go to the copy of the first shard that has it.
-//! An instance several shards lowered (a generic instance, or a fn two shards both call) is kept once too: each shard
-//! names its new functions by canonical key (`canon.rs`), the first shard's copy is kept and every reference to a later
-//! copy goes to it; the later copies' ops and blocks are left out. Kept functions keep their order (shard by shard, by
-//! id), so the merged module depends on the shard count only.
+//! An instance several shards lowered (a generic instance two shards both need) is kept once too: each shard names its
+//! new functions by canonical key (`canon.rs`), the first shard's copy is kept and every reference to a later copy goes
+//! to it; the later copies' ops and blocks are left out. A root another shard owns is only declared by the shards that
+//! call it (`FnRec::ext`): once every shard is laid out, their references go to the owner's copy, wherever it is. Kept
+//! functions keep their order (shard by shard, by id), so the merged module depends on the shard count only.
 
 use concorde_codegen::ir::{ModuleBuf, Op, RelocTarget, Tlv};
 use concorde_codegen::opcodes::*;
@@ -89,6 +90,8 @@ pub struct FnRec {
     pub ops: (u32, u32),
     pub blocks: (u32, u32),
     pub key: Option<Vec<u32>>,
+    /// Declared, not lowered: a root another shard owns (no ops or blocks; its references go to the owner's copy).
+    pub ext: bool,
 }
 
 /// Where a shard's appendix went in the merged module: the merged id of each function it added, and which of them
@@ -222,8 +225,15 @@ fn tiles(base: Base, sh: &Appendix) -> bool {
 }
 
 /// Decides which of the shard's functions are kept (their merged ids from `next`) and which go to an earlier copy
-/// (`canon`), and lays out the kept ones' ops and blocks from `ops`, `blocks`.
-fn plan_funcs(base: Base, sh: &Appendix, canon: &mut HashMap<Vec<u32>, u32>, plan: &mut Plan, dropped: &mut Vec<bool>) {
+/// (`canon`), and lays out the kept ones' ops and blocks from `ops`, `blocks`. The shard's `ext` functions are left out
+/// with merged id `u32::MAX`, for `merge` to fill in.
+fn plan_funcs(
+    base: Base,
+    sh: &Appendix,
+    canon: &mut HashMap<Vec<u32>, u32>,
+    plan: &mut Plan,
+    dropped: &mut Vec<bool>,
+) -> Result<(), String> {
     let m = &sh.m;
     let (next_f, next_o, next_b) = (plan.funcs, plan.ops, plan.blocks);
     let new_funcs = m.n_funcs - base.funcs;
@@ -233,6 +243,11 @@ fn plan_funcs(base: Base, sh: &Appendix, canon: &mut HashMap<Vec<u32>, u32>, pla
     *dropped = vec![false; new_funcs];
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     if !tiles(base, sh) {
+        if sh.funcs.iter().any(|r| r.ext) {
+            return Err("lowering shard: its function records do not tile its module, and it calls other shards' \
+                        roots"
+                .into());
+        }
         // Everything is kept, as one run; keys are still registered so later shards can use these copies.
         for (i, x) in plan.func_map.iter_mut().enumerate() {
             *x = next_f + i as u32;
@@ -252,11 +267,15 @@ fn plan_funcs(base: Base, sh: &Appendix, canon: &mut HashMap<Vec<u32>, u32>, pla
             new_op: next_o,
         }];
         (plan.n_funcs, plan.n_blocks, plan.n_ops) = (new_funcs, m.n_blocks - base.blocks, m.n_ops - base.ops);
-        return;
+        return Ok(());
     }
     let (mut f, mut o, mut b) = (next_f, next_o, next_b);
     for r in &sh.funcs {
         let i = r.fid as usize - base.funcs;
+        if r.ext {
+            dropped[i] = true;
+            continue;
+        }
         if let Some(&c) = r.key.as_ref().and_then(|k| canon.get(k)) {
             plan.func_map[i] = c;
             dropped[i] = true;
@@ -284,6 +303,7 @@ fn plan_funcs(base: Base, sh: &Appendix, canon: &mut HashMap<Vec<u32>, u32>, pla
     plan.n_funcs = (f - next_f) as usize;
     plan.n_blocks = (b - next_b) as usize;
     plan.n_ops = (o - next_o) as usize;
+    Ok(())
 }
 
 /// Appends every shard's appendix to `out` (which holds the base, with room for everything), each function a shard
@@ -294,7 +314,7 @@ pub fn merge(out: &mut ModuleBuf, base: Base, shards: &[Appendix]) -> Result<Vec
     let mut canon: HashMap<u32, u32> = HashMap::new();
     let mut fn_canon: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut plans = vec![];
-    let mut shifts = vec![];
+    let mut drops = vec![];
     for sh in shards {
         let m = &sh.m;
         let d_base = congruent(out.data.len(), base.data);
@@ -322,7 +342,7 @@ pub fn merge(out: &mut ModuleBuf, base: Base, shards: &[Appendix]) -> Result<Vec
             n_ops: 0,
         };
         let mut dropped = vec![];
-        plan_funcs(base, sh, &mut fn_canon, &mut plan, &mut dropped);
+        plan_funcs(base, sh, &mut fn_canon, &mut plan, &mut dropped)?;
         if out.n_ops + plan.n_ops > out.ops.len()
             || out.n_funcs + plan.n_funcs > out.func_first_op.len()
             || out.n_blocks + plan.n_blocks > out.block_first_op.len()
@@ -358,9 +378,22 @@ pub fn merge(out: &mut ModuleBuf, base: Base, shards: &[Appendix]) -> Result<Vec
         out.n_funcs += plan.n_funcs;
         out.n_blocks += plan.n_blocks;
         out.bound_words += m.bound_words - base.bound_words;
-        shifts.push(Shift { base_funcs: base.funcs as u32, map: plan.func_map.clone(), dropped });
+        drops.push(dropped);
         plans.push(plan);
     }
+    // Calls of other shards' roots go to the owners' copies.
+    for (sh, plan) in shards.iter().zip(&mut plans) {
+        for r in sh.funcs.iter().filter(|r| r.ext) {
+            let c = r.key.as_ref().and_then(|k| fn_canon.get(k));
+            plan.func_map[r.fid as usize - base.funcs] =
+                *c.ok_or("lowering shards: a root a shard called was not lowered by the shard that owns it")?;
+        }
+    }
+    let shifts: Vec<Shift> = plans
+        .iter()
+        .zip(drops)
+        .map(|(p, dropped)| Shift { base_funcs: base.funcs as u32, map: p.func_map.clone(), dropped })
+        .collect();
     // Ops, function and block starts: disjoint destinations, one thread per shard.
     let op_lens: Vec<usize> = plans.iter().map(|p| p.n_ops).collect();
     let fn_lens: Vec<usize> = plans.iter().map(|p| p.n_funcs).collect();

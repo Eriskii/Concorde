@@ -51,6 +51,23 @@ fn compare(frags: &[(&str, u32)], deep: bool) {
     let ge: Vec<(usize, u32, String)> = g.errors.iter().map(|e| (e.file, e.token, e.message.clone())).collect();
     let ce: Vec<(usize, u32, String)> = c.errors.iter().map(|e| (e.file, e.token, e.message.clone())).collect();
     assert_eq!(ge, ce, "errors");
+    if deep {
+        // The same parse committed and waited for in two steps (`begin_frags`, `PendingFrags::finish`).
+        let (h, _) = gp.begin_frags(&ctx, &inp, None).unwrap().expect("a deep input").finish(&gp, &ctx).unwrap();
+        assert_eq!(h.ast.n_nodes, n, "node counts, two steps");
+        for (name, x, y) in [
+            ("head", &h.ast.head, &g.ast.head),
+            ("parent", &h.ast.parent, &g.ast.parent),
+            ("size", &h.ast.size, &g.ast.size),
+            ("tok_lo", &h.ast.tok_lo, &g.ast.tok_lo),
+            ("tok_hi", &h.ast.tok_hi, &g.ast.tok_hi),
+            ("payload", &h.ast.payload, &g.ast.payload),
+        ] {
+            assert_eq!(&x.as_slice()[..n], &y.as_slice()[..n], "column {name}, two steps");
+        }
+        let he: Vec<(usize, u32, String)> = h.errors.iter().map(|e| (e.file, e.token, e.message.clone())).collect();
+        assert_eq!(he, ge, "errors, two steps");
+    }
 }
 
 const BODIES: &[(&str, u32)] = &[

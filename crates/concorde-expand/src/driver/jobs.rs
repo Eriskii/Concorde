@@ -54,15 +54,14 @@ impl Expander {
         }
     }
 
-    /// Matches and transcribes every job (no token is written).
-    pub(crate) fn plan_jobs(&self, jobs: &[RuleJob]) -> Vec<Planned> {
+    /// Matches and transcribes every job (no token is written); `defer` leaves template bodies out (`ExpandOptions`).
+    pub(crate) fn plan_jobs(&self, jobs: &[RuleJob], defer: bool) -> Vec<Planned> {
         let n = jobs.len();
         let slots: Vec<Mutex<Option<Planned>>> = (0..n).map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         // Big arguments first: the longest jobs then do not start last.
         let mut order: Vec<u32> = (0..n as u32).collect();
         order.sort_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
-        let defer = self.opts.defer_bodies;
         let (prog, toks, src) = (&self.prog, &self.toks, &self.src);
         let work = |_id: usize| {
             let mut scr = MatchScratch::new(MatchCaps::default());

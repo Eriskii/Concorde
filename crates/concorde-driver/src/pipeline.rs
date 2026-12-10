@@ -169,62 +169,72 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let t = Instant::now();
     // With `CONCORDE_CHECK_GPU=1` the item rules of every round run on the GPU (`concorde_check::gpu::lockstep`). If the
     // GPU cannot be set up, the CPU checks everything.
-    let mut on_gpu = check_on_gpu();
-    let mut bodies = batch.bodies;
-    let mut tr = None;
-    if on_gpu {
-        let opts = concorde_check::gpu::lockstep::Opts::from_env();
-        let th = cfg.threads;
-        match concorde_check::gpu::lockstep::run_typed_gpu(
-            &p.facts,
-            &p.sworld,
-            &mut p.tcx,
-            bodies,
-            th,
-            WAVE_NODES,
-            WAVE_BODIES,
-            opts,
-        ) {
-            Ok((r, rec, gs)) => {
-                sc.notes.push(format!(
-                    "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \
-                     setup {:.1} ms, workers busy {:.1} ms and waiting {:.1} ms summed, {} chunks redone on the CPU{}",
-                    gs.gpu_ms,
-                    gs.cmd_buffers,
-                    gs.submits,
-                    gs.items,
-                    rec.rounds,
-                    gs.setup_ms,
-                    gs.cpu_ms,
-                    gs.wait_ms,
-                    gs.cpu_chunks,
-                    gs.error.map(|e| format!(", GPU error (rest decided on the CPU): {e}")).unwrap_or_default()
-                ));
-                if opts.verify {
+    // The lowerer's ADT table needs only the dump and the solver world: it is built meanwhile, on a thread of its own.
+    let (tr, on_gpu, adts) = std::thread::scope(|scope| {
+        let inputs = AdtInputs(&dump, &p.sworld);
+        let adts = scope.spawn(move || {
+            let t = Instant::now();
+            (inputs.build(), ms(t))
+        });
+        let mut on_gpu = check_on_gpu();
+        let mut bodies = batch.bodies;
+        let mut tr = None;
+        if on_gpu {
+            let opts = concorde_check::gpu::lockstep::Opts::from_env();
+            let th = cfg.threads;
+            match concorde_check::gpu::lockstep::run_typed_gpu(
+                &p.facts,
+                &p.sworld,
+                &mut p.tcx,
+                bodies,
+                th,
+                WAVE_NODES,
+                WAVE_BODIES,
+                opts,
+            ) {
+                Ok((r, rec, gs)) => {
                     sc.notes.push(format!(
-                        "check on the GPU, verified: {} item records, {} differ from the twin",
-                        rec.verify[0], rec.verify[1]
+                        "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \
+                         setup {:.1} ms, workers busy {:.1} ms and waiting {:.1} ms summed, {} chunks redone on the CPU{}",
+                        gs.gpu_ms,
+                        gs.cmd_buffers,
+                        gs.submits,
+                        gs.items,
+                        rec.rounds,
+                        gs.setup_ms,
+                        gs.cpu_ms,
+                        gs.wait_ms,
+                        gs.cpu_chunks,
+                        gs.error.map(|e| format!(", GPU error (rest decided on the CPU): {e}")).unwrap_or_default()
                     ));
+                    if opts.verify {
+                        sc.notes.push(format!(
+                            "check on the GPU, verified: {} item records, {} differ from the twin",
+                            rec.verify[0], rec.verify[1]
+                        ));
+                    }
+                    tr = Some(r);
+                    bodies = vec![];
                 }
-                tr = Some(r);
-                bodies = vec![];
-            }
-            Err((b, e)) => {
-                sc.notes.push(format!("check: no GPU ({e}), checked on the CPU"));
-                bodies = b;
-                on_gpu = false;
+                Err((b, e)) => {
+                    sc.notes.push(format!("check: no GPU ({e}), checked on the CPU"));
+                    bodies = b;
+                    on_gpu = false;
+                }
             }
         }
-    }
-    let tr = match tr {
-        Some(r) => r,
-        None => run_typed(&p.facts, &p.sworld, &mut p.tcx, bodies, cfg.threads, WAVE_NODES, WAVE_BODIES),
-    };
+        let tr = match tr {
+            Some(r) => r,
+            None => run_typed(&p.facts, &p.sworld, &mut p.tcx, bodies, cfg.threads, WAVE_NODES, WAVE_BODIES),
+        };
+        (tr, on_gpu, adts.join().expect("ADT table thread"))
+    });
     let mode = if on_gpu { "gpu+cpu" } else { "cpu" };
     sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), ms(t));
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
     sc.stage_sub("import types [cpu, serial]", tr.import_ms);
     sc.stage_sub("rewrite results [cpu, threads]", tr.fix_ms);
+    sc.stage_sub("lowering's ADT table, overlapped [cpu, 1 thread]", adts.1);
     sc.notes.push(format!(
         "check: {} chunks, solver copies {:.1} ms summed, {} new types/list words imported, {} solver panics, rounds max {}",
         tr.chunks, tr.setup_ms, tr.new_types, tr.panics, tr.stats.rounds_total
@@ -263,6 +273,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         user_krate: user,
         user_file: cfg.file.clone(),
         ctx: Some(&world.ctx),
+        adts: Some(adts.0),
     };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
@@ -300,6 +311,19 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     std::mem::forget((m, p.facts, p.sworld, dump));
     std::mem::forget(world);
     Ok(())
+}
+
+/// What the ADT table is built from, sent to the thread that builds it.
+struct AdtInputs<'a>(&'a concorde_ty::dump::Dump<'a>, &'a concorde_ty::solve_cpu::World);
+
+// SAFETY: the dump views Metal buffers (not `Sync`), but nothing writes them or the solver world while the type check
+// runs; both threads only read them (as the lowering shards do, `concorde-lower/src/shards.rs`).
+unsafe impl Send for AdtInputs<'_> {}
+
+impl AdtInputs<'_> {
+    fn build(self) -> concorde_layout::AdtTable {
+        concorde_layout::AdtTable::build(self.0, self.1)
+    }
 }
 
 /// The crate index of the user crate: the last one the loader added.

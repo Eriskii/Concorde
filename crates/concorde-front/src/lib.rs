@@ -13,6 +13,7 @@ pub mod adapt;
 pub mod bodies;
 pub mod cfgattr;
 pub mod compat;
+pub mod early;
 pub mod inputs;
 pub mod macros;
 pub mod run;

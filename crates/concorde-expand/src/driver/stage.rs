@@ -78,6 +78,16 @@ impl StagePlan {
     pub fn units(&self) -> usize {
         self.st.order.len()
     }
+
+    /// Piece by piece: its leaf, and the token range it copies if it is a plain copy of existing tokens (`None`
+    /// for transcribed and generated pieces, and for all of them when the serial path staged them).
+    pub fn copies(&self) -> Vec<(u32, Option<(u32, u32)>)> {
+        let copy = |i: usize| match self.pieces.get(i) {
+            Some(&Piece::Copy(a, b)) => Some((a, b)),
+            _ => None,
+        };
+        self.st.order.iter().enumerate().map(|(i, &leaf)| (leaf, copy(i))).collect()
+    }
 }
 
 impl Expander {

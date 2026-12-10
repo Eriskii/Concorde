@@ -40,6 +40,7 @@ struct ModState {
     statics: FxMap<u32, u32>,
     static_list: Vec<(u32, u32, u32)>,
     locs: HashMap<(String, u32, u32), u32>,
+    ext_funcs: Vec<concorde_codegen::ir::FuncId>,
 }
 
 impl Cx<'_> {
@@ -51,6 +52,7 @@ impl Cx<'_> {
         std::mem::swap(&mut self.statics, &mut st.statics);
         std::mem::swap(&mut self.static_list, &mut st.static_list);
         std::mem::swap(&mut self.locs, &mut st.locs);
+        std::mem::swap(&mut self.ext_funcs, &mut st.ext_funcs);
     }
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
@@ -98,9 +100,12 @@ impl Cx<'_> {
         let mut m = ModuleBuf::new(self.prov.refs.ctx, Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 })?;
         let mut st = ModState::default();
         self.swap_state(&mut st);
+        // The scratch module lowers everything the run calls itself: no other shard's copy exists in it.
+        let owners = self.owners.take();
         self.const_active.push(ckey.clone());
         let r = self.eval_in(&mut m, key, &tl);
         self.const_active.pop();
+        self.owners = owners;
         self.swap_state(&mut st);
         let v = Rc::new(r.map_err(|e| format!("evaluating a const of {}: {e}", self.path(def)))?);
         self.const_vals.insert(ckey, v.clone());

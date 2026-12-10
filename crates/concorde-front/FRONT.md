@@ -108,6 +108,7 @@ traps in the front's stubs: it runs into the btree code of `stack_overflow::thre
 `BTreeMap` panics at node.rs:694 after 11 inserts: lowering). Next: `{unsupported:default-params}` (collect gives up
 on an ADT default that mentions other parameters: gimli's `UnitHeader<R, Offset = <R as Reader>::Offset>`, 49 check
 failures), extern-block numbering (`{extern#11}` against rustc's `#12` in libc::unix), per-block traits in scope.
+(Both done in the fifth session.)
 
 **Status (2026-12-10, agent "fixed", fifth session).** Defaults that mention other parameters: a struct, union or
 enum path, a trait bound or an impl's trait ref that leaves out arguments whose defaults mention a parameter or `Self`
@@ -119,6 +120,12 @@ a tiny crate, `concorde-ty/tests/defaults.rs`). gimli's `UnitHeader<R>` is `Unit
 main reaches 5,270 -> 8,794 functions, reachable stubs 53 -> 61 (more of backtrace lowers and meets the next gaps).
 Oracle 10,636 compared, 99.11% -> 99.12%, semantic 531. Front stages unchanged (collect 11.8 vs 11.9 ms, medians of
 7 interleaved runs, load 6-7).
+Expansion order: rustc expands depth first (`fully_expand_fragment` pops its invocations from a stack, an output's
+calls pushed in reverse), not first in, first out as `splice::ranks` assumed; the ranks are now a pre-order walk of the
+expansion tree in document order. libc's `cfg_if!` recurses once per arm, so the empty `extern "C" {}` of its macOS
+arm is `libc::unix::{extern#4}`, and `define_valid_range_type!`'s derived impls in `core::num::niche_types` follow
+each call: the check oracle's names that differed only in `{extern#N}` / `{impl#N}` 24 -> 0, semantic 531 -> 507,
+fully exact bodies 9,979 -> 10,019.
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

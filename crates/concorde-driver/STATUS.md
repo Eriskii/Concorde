@@ -22,9 +22,25 @@ on the CPU twin. Front "bodies": 93.8 -> 71.0 ms (first round 85.7 -> 62.8 ms; o
 The parse's GPU time itself is ~18-20 ms, latency-bound in the interpreter (level 0 ~4 ms, then ~2, 1.8, 1.6, 1.4,
 1 ms); threadgroup sizes 128/512/1024 were measured and are not better than 256.
 
-Open, in order of expected gain:
+| attribute diagnostics + flatten | 28-34 ms | 22 ms | each body's 14 columns reserved ahead (`prep/flatten.rs`) |
+| lowering output | 55,393 functions, 12.49 MB | 48,536 / 10.64 MB (pre-merge), 51,251 / 11.59 MB (after main 57ecb4f) | instances several shards lowered kept once (`concorde-lower/src/canon.rs`, `merge.rs`) |
 
-1. Flatten on the GPU (`concorde-check/src/prep/flatten.rs`): count, scan, emit per node; kernel-shaped twin first.
-2. Macro calls inside bodies (`expand_in_bodies`) on the GPU rule backend (`concorde-expand/src/gpu.rs`).
-3. Lowering: deduplicate generic instances across the 8 shards, better shard balance (`concorde-lower` worklist,
-   shards, merge).
+Open, with what was measured:
+
+1. **Flatten on the GPU.** Not started. Two findings shape it: materializing the 54k `Body` values (14 `Vec`s each)
+   costs 11-12 ms on 8 threads by itself (cloning the finished 1.56M nodes), so a kernel only pays if the checker
+   takes flat columns; and the front's splice (`concorde-front/src/splice/body.rs`) already emits every body into the
+   GPU-resident merged arena with macros replaced by their expansion roots and the `m!(..);` fix-up done. Flatten from
+   that arena is a per-node filter (cut items, `assert_unsafe_precondition` and UB-check statements, children of
+   unexpanded macros: a difference array and a prefix sum), a scan for positions (sizes `P[end] - P[start]`,
+   parents through `World::merged_old`), synthetic `FN`/`PARAMS` nodes, and a CPU pass for literals, tuple fields and
+   `$crate` payloads. Its twin must equal `flatten_fn`/`flatten_const` on every std body.
+2. **Macro calls inside bodies** (front, first round): builtins 3.6 ms (7,643), `macro_rules!` 5.7 ms (7,898), parsing
+   the outputs 8.7 ms (CPU parser; the biggest round is 260k tokens, too small for the GPU call's fixed cost), linking
+   1.3 ms. Planning the `macro_rules!` calls on the pool (as `jobs.rs` does for items) must keep hygiene contexts,
+   symbols and source text in node order: builtins allocate contexts, intern symbols and add text as they go.
+3. **Shard balance.** Shards take 10.6-32.8 ms; the slowest is std-heavy (3,430 roots, 8,653 functions). 10, 12, 14,
+   16, 24 shards were measured: 12 is at best within noise of 8 (with the dedup the merged module is the same for 8 and
+   12). A better weight needs an estimate of each root's instance work.
+4. Timing note: other agents' processes hold the GPU lock for seconds at times; it shows up as front `ctx` (the wait
+   for the context). Discard such runs.

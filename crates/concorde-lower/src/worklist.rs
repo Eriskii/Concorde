@@ -331,6 +331,11 @@ pub fn lower_all<'a>(
         m.entry_func = wrapper.0;
         cx.static_list = all;
     }
+    if let Some(byte) = crate::item::poison_byte() {
+        let (entry, w) = (FuncId(m.entry_func), m.declare_func());
+        crate::item::build_poison(&mut m, w, entry, byte);
+        m.entry_func = w.0;
+    }
     let total = t0.elapsed().as_secs_f64() * 1e3;
     let beside = opts.shards > 1 && env.ctx.is_some();
     st.stages = vec![

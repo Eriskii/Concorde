@@ -81,8 +81,31 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
     let refs = WorldRefs { corpus: &world.corpus, resolved: &world.resolved, ctx: &world.ctx };
-    let batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, cfg.threads)?;
+    // With `CONCORDE_ENV_TABLE=1`, the param envs of every def with a body are elaborated meanwhile, on threads of their
+    // own (`concorde_check::gpu::env`; they need only the solver world). Off by default: the table's types shift the
+    // interner's ids, and 3 of the 30 M1 binaries then come out different (same behavior), so something after the
+    // check depends on type id order; and on 8 threads it does not pay (docs/TYPES.md).
+    let env_table = std::env::var_os("CONCORDE_ENV_TABLE").is_some_and(|v| v == "1");
+    let (batch, envs) = {
+        let (sw, tcx, facts) = (&p.sworld, &mut p.tcx, &p.facts);
+        std::thread::scope(|scope| {
+            let h = env_table.then(|| {
+                scope.spawn(|| {
+                    let t = Instant::now();
+                    (concorde_check::gpu::env::build(sw, tcx, &defs, cfg.threads), ms(t))
+                })
+            });
+            let batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, facts, sw, &defs, cfg.threads);
+            (batch, h.map(|h| h.join().expect("param env thread")))
+        })
+    };
+    let batch = batch?;
     sc.stage("bodies: parse+expand, flatten, resolve", ms(t));
+    if let Some((et, env_ms)) = envs {
+        sc.stage_sub("param envs of all defs, overlapped [cpu, threads]", env_ms);
+        let st = concorde_check::gpu::env::install(&mut p.sworld, et);
+        sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
+    }
     for (k, v) in &batch.ms {
         sc.stage_sub(k, *v);
     }

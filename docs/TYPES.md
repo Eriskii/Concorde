@@ -357,6 +357,12 @@ answers the item rules see.
 8. Tables: **field types whose array lengths are const expressions** (`TypeId`, `pthread_mutex_t`) carry
    `[UNEVAL, field, 0, 3 | ARRAY_LEN << 2]` like signature lengths, for fields of non-generic ADTs
    (`prep/synth.rs`, `anon_array_lens`; the sites are prepared and checked with the signature consts).
+9. Solver: **of two unified variables of one class, the younger binds to the older** (`unify.rs`, `run_fuel`; was:
+   the left one). A candidate's parameters are numbered after the goal's variables, so an impl parameter only a
+   where-clause determines binds to the goal's variable instead of the other way round, and the answer reports it:
+   `B` of `impl<B, I, F: FnMut(I::Item) -> B> Iterator for Map<I, F>` against a closure whose return type is still
+   unknown (`.map(|p| p.parse().unwrap()).collect()`) was left unbound, the evaluation `Err(Unbound)` and the method
+   probe found no `collect`.
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

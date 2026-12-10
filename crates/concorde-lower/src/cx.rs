@@ -125,16 +125,10 @@ impl<'a> Cx<'a> {
 
     /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.
     pub fn link_name(&self, def: u32) -> Option<String> {
-        let node = self.w.defs[def as usize].node;
-        let tl = *self.prov.refs.corpus.parsed.ast.tok_lo.as_slice().get(node as usize)?;
-        let &fnode = self.prov.src.fn_by_tok.get(&tl)?;
+        let c = self.item_attr_node(def, "link_name")?;
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
         let ex = self.prov.ex;
-        let a = &ex.arena;
-        let c = a.children(fnode as usize).find(|&c| {
-            a.kind(c) == concorde_syntax::ast::ATTR
-                && self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "link_name")
-        })?;
-        let (lo, hi) = (a.tok_lo[c] as usize, a.tok_hi[c] as usize);
         let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(lo)?, *ex.toks.hi.get(hi.checked_sub(1)?)?))
             .into_owned();
         let q0 = text.find('"')?;
@@ -144,11 +138,17 @@ impl<'a> Cx<'a> {
 
     /// Does the item `def` carry the outer attribute `name` (in the header AST, before expansion)?
     pub fn item_attr(&self, def: u32, name: &str) -> bool {
+        self.item_attr_node(def, name).is_some()
+    }
+
+    /// The `ATTR` node `name` of the item `def` in the spliced header AST, where `concorde-front` applied `cfg_attr`
+    /// (a `cfg_attr` whose predicate holds is the attribute it stands for).
+    fn item_attr_node(&self, def: u32, name: &str) -> Option<usize> {
         let ast = &self.prov.refs.corpus.parsed.ast;
         let node = self.w.defs[def as usize].node as usize;
         let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
         if node >= ast.n_nodes {
-            return false;
+            return None;
         }
         let end = node + size[node] as usize;
         let mut c = node + 1;
@@ -156,11 +156,11 @@ impl<'a> Cx<'a> {
             if concorde_syntax::ast::kind_of(head[c]) == concorde_syntax::ast::ATTR
                 && self.f.syms.get(payload[c] as usize).is_some_and(|s| s == name)
             {
-                return true;
+                return Some(c);
             }
             c += size[c].max(1) as usize;
         }
-        false
+        None
     }
 
     /// The `#[global_allocator]` static of the program, if any.

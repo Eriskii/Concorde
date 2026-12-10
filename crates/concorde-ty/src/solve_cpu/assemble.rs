@@ -90,6 +90,9 @@ impl Solver<'_> {
 
     pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
         let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
+        let n_env = self.envs[env as usize].clauses.len() as u32;
+        self.tick(super::probe::unit::ENV, n_env);
+        let mut n_checks = 0u32;
         // where-clauses
         for (i, c) in self.envs[env as usize].clauses.iter().enumerate() {
             if let Clause::Trait { trait_def, args } = *c {
@@ -98,6 +101,7 @@ impl Solver<'_> {
                 if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
                     continue;
                 }
+                n_checks += (trait_def == tr) as u32;
                 if trait_def == tr && unify_args(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0), true) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
@@ -106,15 +110,19 @@ impl Solver<'_> {
         // builtin
         let lkind = self.w.lk(tr);
         if lkind != 0 {
+            n_checks += 1;
             if let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty()) {
                 a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
+                self.mark(super::probe::rf::BUILTIN);
             }
         }
         // object
         if self.tcx.kind(goal[0]) == tk::DYN {
             for (t, args) in self.object_traits(goal[0]) {
+                n_checks += 1;
                 if t == tr && unify_args(&self.tcx, &args, goal, &mut UState::new(0), true) {
                     a.cands.push(Cand { kind: CandKind::Object, id: 0 });
+                    self.mark(super::probe::rf::OBJECT);
                     break;
                 }
             }
@@ -141,6 +149,7 @@ impl Solver<'_> {
             if im.flags & iflag::ERROR != 0 {
                 continue;
             }
+            n_checks += 1;
             if self.match_impl(rec, goal).is_some() {
                 if im.reservation {
                     a.reserved = true;
@@ -152,6 +161,7 @@ impl Solver<'_> {
             }
         }
         self.winnow_static(&mut a.cands);
+        self.tick(super::probe::unit::CAND, n_checks);
         a
     }
 

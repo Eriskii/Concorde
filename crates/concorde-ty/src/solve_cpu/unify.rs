@@ -117,12 +117,18 @@ pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
 }
 
 fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
+    let mut fuel = 200_000u32;
+    let r = run_fuel(tcx, stack, st, &mut fuel);
+    super::probe::count_unify(200_000 - fuel);
+    r
+}
+
+fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel: &mut u32) -> bool {
     let mut kp = Vec::new();
     let mut kt = Vec::new();
-    let mut fuel = 200_000u32;
     while let Some((p, t, mode)) = stack.pop() {
-        fuel -= 1;
-        if fuel == 0 {
+        *fuel -= 1;
+        if *fuel == 0 {
             return false;
         }
         // Identical ids are equal, except that a pattern's parameters must still be bound (a trait ref compared with

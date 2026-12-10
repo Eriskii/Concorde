@@ -338,7 +338,9 @@ impl<'w, 'a> Worker<'w, 'a> {
         }
         let mut redo: Vec<usize> = self.runs.iter_mut().flat_map(|v| v.drain(..)).map(|r| r.c).collect();
         redo.extend(extra);
+        super::t3probe::collect(&mut self.solver);
         self.solver = Solver::new(sh.w, sh.base_tcx.clone());
+        super::t3probe::attach(&mut self.solver);
         let mut s = None;
         for c in redo {
             let o = check_chunk_cpu(sh.f, sh.w, sh.base_tcx, sh.lang, sh.bodies, &mut s, &sh.cs[c], sh.panics);
@@ -742,9 +744,11 @@ pub fn run_typed_gpu(
                             cpu_chunks: 0,
                             dry: false,
                         };
+                        super::t3probe::attach(&mut wk.solver);
                         let t = Instant::now();
                         wk.run();
                         let busy = t.elapsed().as_secs_f64() * 1e3 - wk.wait_ms;
+                        super::t3probe::collect(&mut wk.solver);
                         recs.lock().unwrap().push((std::mem::take(&mut wk.rec), wk.wait_ms, busy, wk.cpu_chunks));
                     })
                     .expect("checker thread");
@@ -811,6 +815,9 @@ pub fn run_typed_gpu(
     rec.batches = gs.cmd_buffers;
     let all: Vec<ChunkOut> = out.into_inner().unwrap().into_iter().map(|s| s.expect("chunk not checked")).collect();
     let tr = finish_typed(w, tcx, bodies.len(), all, threads, check_ms, gs.setup_ms, panics.load(Ordering::Relaxed));
+    if super::t3probe::enabled() {
+        eprint!("{}", super::t3probe::report(&super::t3probe::take(), lang.deref_target));
+    }
     Ok((tr, rec, gs))
 }
 

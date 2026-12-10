@@ -14,6 +14,7 @@ pub mod interner;
 mod pipeline;
 mod preds;
 pub mod print;
+mod reserve;
 mod rounds;
 pub mod solve_cpu;
 pub mod tables;
@@ -22,7 +23,8 @@ use concorde_gpu::{LibrarySpec, MetalContext};
 
 pub use input::{TokenView, TyInput, TyWellKnown};
 pub use interner::{Caps, Interner, TyEntry, TyView};
-pub use pipeline::{lower_headers, run as lower_once};
+pub use pipeline::{lower_headers, lower_headers_reserved, run as lower_once};
+pub use reserve::Reserve;
 pub use tables::{Limits, Lowered};
 
 /// Width of one list row in the lowering rounds (elements); mirrors `LK` in `shaders/common.metal`.

@@ -35,6 +35,8 @@ fn main() {
         keep_going: false,
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
     };
+    // The directory `concorde scoreboard` writes its hello world to (removed at the end).
+    let mut scratch: Option<std::path::PathBuf> = None;
     match mode {
         "build" => {
             cfg.file = file_arg.unwrap_or_else(|| usage());
@@ -55,6 +57,7 @@ fn main() {
                     std::fs::write(&f, STD_HELLO).expect("write hello.rs");
                     cfg.file = f.to_string_lossy().to_string();
                     cfg.out = out_arg.unwrap_or_else(|| dir.join("hello").to_string_lossy().to_string());
+                    scratch = Some(dir);
                 }
             }
         }
@@ -70,7 +73,11 @@ fn main() {
     rss::watchdog();
     // The expansion and lowering recurse over deep trees: run on a big stack.
     let h = std::thread::Builder::new().stack_size(1 << 30).spawn(move || pipeline::build(&cfg, t0)).unwrap();
-    match h.join() {
+    let r = h.join();
+    if let Some(d) = &scratch {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    match r {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             eprintln!("concorde: error: {e}");

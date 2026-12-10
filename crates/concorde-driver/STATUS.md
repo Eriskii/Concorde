@@ -25,6 +25,21 @@ swing by 2x when another process holds or shares the GPU (it shows as front `ctx
 | `format_args!` widths | `{:02x}` failed ("unknown format trait `2x`"): 18 calls, 15 bodies | fixed (`builtins/format.rs`) | 15,478 calls expand, 48,511 bodies check clean; oracle 10,225 / 98.61% / 795 |
 | body parse | one GPU batch in the first body round (~24 ms, latency-bound) | the bodies of files linked at `Expander::start` (29,848 leaves, 942k tokens) are committed as a GPU batch before item expansion and taken by the first round; the rest (757k tokens) is parsed then; assembled per piece into the arena (`early.rs`) | front 'bodies' 91-107 vs 98-139 ms in interleaved pairs (heavy GPU contention); early start 2.4-3.2 ms, wait 0.5-1 ms |
 
+Main (1ffd071) against this branch, medians of 9 interleaved runs (min in brackets), no GPU-lock waits in that set
+but heavy GPU sharing (the type check, GPU-bound, swings by +-50 ms and dominates the total):
+
+| stage | main | this branch |
+| ----- | ---- | ----------- |
+| front | 266.9 [251.5] | 254.3 [243.3] |
+| front: expand (now includes the early batch's start) | 31.6 [31.1] | 35.5 [33.2] |
+| front: bodies | 102.0 [84.0] | 79.7 [73.6] |
+| bodies stage (bounded by the param-env build) | 42.6 [40.0] | 43.2 [41.6] |
+| lower | 75.6 [66.5] | 51.6 [48.4] |
+| lower: layout tables | 13.6 [12.9] | 1.4 [1.1] |
+| lower: phase B | 60.8 [50.5] | 49.6 [46.2] |
+| type check (not this area) | 314.7 [253.2] | 300.8 [257.1] |
+| total | 730.7 [663.3] | 742.2 [643.7] |
+
 `CONCORDE_FRONT_ROUNDS=1` prints each body round's parts (stage, parse, attach, item rounds, rules, builtins, parsing
 the macro outputs, linking) and the early batch's stats. `CONCORDE_LOWER_TRACE=1` prints each shard (index, roots,
 functions, ops, other shards' roots called, time) and the functions left out of the merge by class.

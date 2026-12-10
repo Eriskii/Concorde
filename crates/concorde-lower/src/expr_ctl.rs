@@ -41,6 +41,11 @@ impl Fx<'_, '_, '_> {
             return self.try_block_expr(n);
         }
         let t = self.nty(n)?;
+        // `const { .. }` runs at compile time; one of a zero-sized type (`const { assert!(..) }`) leaves nothing to
+        // do at run time. Others are evaluated where they stand (the same value).
+        if self.fl(n) & k::F_CONST != 0 && self.tl(t)?.size == 0 {
+            return Ok(V::Zst);
+        }
         let (dst, tl) = self.result_dst(t)?;
         let kids = self.kids(n);
         let labeled = self.fl(n) & k::F_BLOCK_LABEL != 0;

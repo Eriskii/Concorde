@@ -71,7 +71,10 @@ impl Fx<'_, '_, '_> {
             V::Zst => {}
             V::Sc(s, ty) => self.st(dst, ty, s),
             V::Mem(src) => {
-                let same = matches!((dst.b, src.b), (Base::Fr(a), Base::Fr(b)) if a + dst.off == b + src.off);
+                let same = match (dst.b, src.b) {
+                    (Base::Fr(a), Base::Fr(b)) | (Base::Far(a), Base::Far(b)) => a + dst.off == b + src.off,
+                    _ => false,
+                };
                 if !same {
                     self.copy(dst, src, tl.size);
                 }

@@ -248,6 +248,33 @@ impl Fx<'_, '_, '_> {
                 Ok(V::Zst)
             }
             "caller_location" => Ok(V::Sc(self.caller_arg()?, TY_PTR)),
+            // A `TypeId` is the interned id of the (monomorphic) type: unique per type in one compilation.
+            "type_id" => {
+                let out = self.obj(rtl.size, rtl.align);
+                self.zero(out, rtl.size);
+                let id = self.konst(TY_I64, targs[0] as u64);
+                self.st(out, TY_I64, id);
+                Ok(self.load_v(out, &rtl))
+            }
+            // `TypeId == TypeId`: the 16 bytes compared (only the first word is set by `type_id`).
+            "type_id_eq" => {
+                let (a, b) = (vals[0], vals[1]);
+                let (atl, btl) = (self.tl(a.1)?, self.tl(b.1)?);
+                let (pa, pb) = (self.v_place(a.0, &atl), self.v_place(b.0, &btl));
+                let (x0, y0) = (self.ld(pa, TY_I64), self.ld(pb, TY_I64));
+                let (x1, y1) = (self.ld(pa.at(8), TY_I64), self.ld(pb.at(8), TY_I64));
+                let e0 = self.b.cmp_new(OP_ICMP_EQ, TY_I64, x0, y0);
+                let e1 = self.b.cmp_new(OP_ICMP_EQ, TY_I64, x1, y1);
+                Ok(V::Sc(self.b.bin_new(OP_AND, TY_I8, e0, e1), TY_I8))
+            }
+            "type_name" => {
+                let name = self.cx.show(targs[0]);
+                let off = self.cx.rodata(self.b.m, name.as_bytes());
+                let p = self.tmp(TY_PTR);
+                self.b.global_addr(p, true, off);
+                let n = self.konst(TY_I64, name.len() as u64);
+                Ok(self.fat_v(p, n))
+            }
             "is_val_statically_known" => Ok(V::Sc(self.konst(TY_I8, 0), TY_I8)),
             "const_eval_select" => {
                 // The runtime arm: call the third argument (a fn item) with the elements of the argument tuple.

@@ -16,6 +16,9 @@ pub enum Base {
     Fr(u32),
     /// A pointer held in this slot.
     Ptr(Slot),
+    /// An aggregate frame object at this offset into the function's far area, which `finish` puts above every slot
+    /// (so narrow slots stay within the direct reach of their accesses, `IR.md` "Frame"); reached by `FrameAddr`.
+    Far(u32),
 }
 
 /// A place: a base plus a byte offset, with the metadata slot (length or vtable) of an unsized place.
@@ -75,6 +78,10 @@ pub struct Fx<'c, 'a, 'm> {
     pub caller_loc: Option<Slot>,
     /// The body node whose code is being emitted (the site of calls and checks).
     pub site: u32,
+    /// The far area: its size and alignment, and the `FrameAddr` ops that address it (patched by `finish`).
+    pub far_size: u32,
+    pub far_align: u32,
+    pub far_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
     pub fid: FuncId,
@@ -106,6 +113,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             panics: vec![],
             caller_loc: None,
             site: u32::MAX,
+            far_size: 0,
+            far_align: 16,
+            far_ops: vec![],
             tmemo: FxMap::default(),
             clo: None,
             fid,
@@ -143,6 +153,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         self.b.br(self.body_blk);
         self.b.block();
+        if self.far_size > 0 {
+            let base = self.b.slot_bytes(self.far_size.max(32), self.far_align);
+            for &i in &self.far_ops {
+                self.b.m.ops.as_mut_slice()[i].a += base;
+            }
+        }
         self.b.finish();
         Ok(())
     }

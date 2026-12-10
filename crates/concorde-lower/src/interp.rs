@@ -9,7 +9,7 @@
 //! evaluate).
 
 use crate::R;
-use concorde_codegen::ir::{ModuleBuf, Op};
+use concorde_codegen::ir::{ModuleBuf, Op, RelocTarget};
 use concorde_codegen::opcodes::*;
 
 const RO_BASE: u64 = 0x1_0000_0000;
@@ -24,16 +24,62 @@ struct Frame {
     caller_sp: u64,
 }
 
-pub struct Interp<'m> {
-    m: &'m ModuleBuf,
-    ops: &'m [Op],
+/// What a run is waiting for.
+pub enum Outcome {
+    /// The outermost function returned `(x0, x1)`.
+    Done(u64, u64),
+    /// A call reached a function that is not lowered yet; lower it and run again (the call is retried).
+    Need(u32),
+}
+
+/// The machine state, kept between runs (the module grows in between: the caller lowers what a run needs).
+pub struct State {
+    mem: Vec<u8>,
     data: Vec<u8>,
-    stack: Vec<u8>,
     sp: u64,
     fp: u64,
     x: [u64; 9],
     f: [u64; 8],
-    pub steps: u64,
+    steps: u64,
+    frames: Vec<Frame>,
+    pc: usize,
+    /// The function the next run enters (the start, until it is lowered).
+    enter: Option<u32>,
+}
+
+impl State {
+    /// A machine about to call function `f` with integer arguments `args` (internal convention).
+    pub fn new(f: u32, args: &[u64]) -> State {
+        let mut x = [0; 9];
+        for (i, &a) in args.iter().enumerate().take(8) {
+            x[i] = a;
+        }
+        State {
+            mem: vec![0; STACK_SIZE],
+            data: vec![],
+            sp: STACK_BASE + STACK_SIZE as u64,
+            fp: 0,
+            x,
+            f: [0; 8],
+            steps: 0,
+            frames: vec![],
+            pc: 0,
+            enter: Some(f),
+        }
+    }
+
+    /// A scratch object on the stack (for an sret result), before the run starts.
+    pub fn alloc_stack(&mut self, n: usize) -> u64 {
+        self.sp -= (n as u64 + 15) & !15;
+        self.sp
+    }
+}
+
+pub struct Interp<'m> {
+    m: &'m ModuleBuf,
+    ops: &'m [Op],
+    s: &'m mut State,
+    ready: &'m dyn Fn(u32) -> bool,
 }
 
 fn size(ty: u8) -> usize {
@@ -53,30 +99,34 @@ fn sext(v: u128, ty: u8) -> i128 {
 }
 
 impl<'m> Interp<'m> {
-    pub fn new(m: &'m ModuleBuf) -> Interp<'m> {
-        Interp {
-            m,
-            ops: m.ops(),
-            data: m.data.clone(),
-            stack: vec![0; STACK_SIZE],
-            sp: STACK_BASE + STACK_SIZE as u64,
-            fp: 0,
-            x: [0; 9],
-            f: [0; 8],
-            steps: 0,
+    /// `ready(f)`: whether function `f` has its code in `m`.
+    pub fn new(m: &'m ModuleBuf, s: &'m mut State, ready: &'m dyn Fn(u32) -> bool) -> Interp<'m> {
+        // Data added since the last run (statics, `Location`s), with its pointers at their fake addresses.
+        let old = s.data.len();
+        if m.data.len() > old {
+            s.data.extend_from_slice(&m.data[old..]);
+            for r in m.relocs.iter().filter(|r| r.at as usize >= old) {
+                let v = match r.target {
+                    RelocTarget::Rodata(o) => RO_BASE + (o + r.addend) as u64,
+                    RelocTarget::Data(o) => DATA_BASE + (o + r.addend) as u64,
+                    RelocTarget::Func(f) => FUNC_BASE + f.0 as u64 * 16 + r.addend as u64,
+                };
+                s.data[r.at as usize..r.at as usize + 8].copy_from_slice(&v.to_le_bytes());
+            }
         }
+        Interp { m, ops: m.ops(), s, ready }
     }
 
-    /// The data image after the run (statics written by the code).
-    pub fn data(&self) -> &[u8] {
-        &self.data
+    /// Reads `n` bytes at a fake address (the result of a const that returns by pointer).
+    pub fn bytes(&mut self, addr: u64, n: usize) -> R<Vec<u8>> {
+        (0..n).map(|i| self.read(addr + i as u64, 1).map(|b| b as u8)).collect()
     }
 
     fn mem(&mut self, addr: u64, n: usize) -> R<&mut [u8]> {
         let (img, off): (&mut [u8], u64) = if (STACK_BASE..STACK_BASE + STACK_SIZE as u64).contains(&addr) {
-            (&mut self.stack, addr - STACK_BASE)
-        } else if (DATA_BASE..DATA_BASE + self.data.len() as u64).contains(&addr) {
-            (&mut self.data, addr - DATA_BASE)
+            (&mut self.s.mem, addr - STACK_BASE)
+        } else if (DATA_BASE..DATA_BASE + self.s.data.len() as u64).contains(&addr) {
+            (&mut self.s.data, addr - DATA_BASE)
         } else {
             return Err(format!("const eval: write to or read of a bad address {addr:#x}"));
         };
@@ -103,11 +153,11 @@ impl<'m> Interp<'m> {
     }
 
     fn rd(&mut self, ty: u8, slot: u32) -> R<u128> {
-        self.read(self.sp + slot as u64, size(ty))
+        self.read(self.s.sp + slot as u64, size(ty))
     }
 
     fn wr(&mut self, ty: u8, slot: u32, v: u128) -> R<()> {
-        self.write(self.sp + slot as u64, size(ty), v & mask(ty))
+        self.write(self.s.sp + slot as u64, size(ty), v & mask(ty))
     }
 
     fn copy(&mut self, dst: u64, src: u64, n: usize) -> R<()> {
@@ -132,29 +182,31 @@ impl<'m> Interp<'m> {
         Ok(self.m.func_first_op.as_slice()[f as usize] as usize)
     }
 
-    /// Runs function `f` with the integer arguments `args` (already in the internal convention) and returns
-    /// `(x0, x1)`.
-    pub fn call(&mut self, f: u32, args: &[u64]) -> R<(u64, u64)> {
-        for (i, &a) in args.iter().enumerate().take(8) {
-            self.x[i] = a;
+    /// Runs until the outermost function returns or a call needs a function that is not lowered yet.
+    pub fn run(&mut self) -> R<Outcome> {
+        if let Some(f) = self.s.enter.take() {
+            if !(self.ready)(f) {
+                self.s.enter = Some(f);
+                return Ok(Outcome::Need(f));
+            }
+            self.s.pc = self.func_pc(f)?;
         }
-        let mut stack: Vec<Frame> = vec![];
-        let mut pc = self.func_pc(f)?;
         loop {
-            self.steps += 1;
-            if self.steps > STEP_BUDGET {
+            self.s.steps += 1;
+            if self.s.steps > STEP_BUDGET {
                 return Err("const eval: step budget exhausted".into());
             }
+            let pc = self.s.pc;
             let op = *self.ops.get(pc).ok_or("const eval: ran off the code")?;
-            pc += 1;
+            self.s.pc = pc + 1;
             let (ty, d, a, b, sub) = (op.ty, op.d, op.a, op.b, (op.flags & 7) as u8);
             match op.code {
                 OP_NOP | OP_FENCE => {}
                 OP_PROLOGUE => {
-                    self.sp -= 16;
-                    self.fp = self.sp;
-                    self.sp -= a as u64;
-                    if self.sp < STACK_BASE {
+                    self.s.sp -= 16;
+                    self.s.fp = self.s.sp;
+                    self.s.sp -= a as u64;
+                    if self.s.sp < STACK_BASE {
                         return Err("const eval: stack overflow".into());
                     }
                 }
@@ -163,8 +215,8 @@ impl<'m> Interp<'m> {
                     let v = self.rd(ty, a)?;
                     self.wr(ty, d, v)?;
                 }
-                OP_COPYN => self.copy(self.sp + d as u64, self.sp + a as u64, b as usize)?,
-                OP_FRAMEADDR => self.wr(TY_PTR, d, (self.sp + a as u64) as u128)?,
+                OP_COPYN => self.copy(self.s.sp + d as u64, self.s.sp + a as u64, b as usize)?,
+                OP_FRAMEADDR => self.wr(TY_PTR, d, (self.s.sp + a as u64) as u128)?,
                 OP_GLOBALADDR => {
                     let base = if op.flags & 1 != 0 { RO_BASE } else { DATA_BASE };
                     self.wr(TY_PTR, d, (base + a as u64) as u128)?;
@@ -230,50 +282,50 @@ impl<'m> Interp<'m> {
                     self.wr(TY_I8, d, icmp(op.code - OP_ICMP_EQ, ty, x, y) as u128)?;
                 }
                 OP_FADD..=OP_FSQRT | OP_FCMP_EQ..=OP_FPTRUNC => self.float(op)?,
-                OP_BR => pc = self.block_pc(a),
+                OP_BR => self.s.pc = self.block_pc(a),
                 OP_JMPNZ | OP_JMPZ => {
                     let c = self.rd(TY_I8, a)?;
                     if (c != 0) == (op.code == OP_JMPNZ) {
-                        pc = self.block_pc(b);
+                        self.s.pc = self.block_pc(b);
                     }
                 }
                 OP_JMP_EQ..=OP_JMP_SLE => {
                     let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
                     if icmp(op.code - OP_JMP_EQ, ty, x, y) {
-                        pc = self.block_pc(d);
+                        self.s.pc = self.block_pc(d);
                     }
                 }
                 OP_RET | OP_RETI => {
                     if op.code == OP_RETI {
                         let v = self.rd(ty, a)?;
-                        self.x[0] = v as u64;
-                        self.x[1] = (v >> 64) as u64;
+                        self.s.x[0] = v as u64;
+                        self.s.x[1] = (v >> 64) as u64;
                     }
-                    self.sp = self.fp + 16;
-                    match stack.pop() {
+                    self.s.sp = self.s.fp + 16;
+                    match self.s.frames.pop() {
                         Some(fr) => {
-                            pc = fr.ret_pc;
-                            self.fp = self.read(self.sp - 16, 8)? as u64;
-                            debug_assert_eq!(self.sp, fr.caller_sp);
+                            self.s.pc = fr.ret_pc;
+                            self.s.fp = self.read(self.s.sp - 16, 8)? as u64;
+                            debug_assert_eq!(self.s.sp, fr.caller_sp);
                         }
-                        None => return Ok((self.x[0], self.x[1])),
+                        None => return Ok(Outcome::Done(self.s.x[0], self.s.x[1])),
                     }
                 }
                 OP_TRAP => return Err("const eval: the evaluation panicked or aborted".into()),
                 OP_PARAM => {
-                    let v = self.x[sub as usize] as u128 | (self.x[sub as usize + 1] as u128) << 64;
+                    let v = self.s.x[sub as usize] as u128 | (self.s.x[sub as usize + 1] as u128) << 64;
                     self.wr(ty, d, v)?;
                 }
-                OP_PARAMF => self.wr(ty, d, self.f[sub as usize] as u128)?,
+                OP_PARAMF => self.wr(ty, d, self.s.f[sub as usize] as u128)?,
                 OP_ARG | OP_ARGS => {
                     let v = self.rd(ty, a)?;
                     let v = if op.code == OP_ARGS { sext(v, ty) as u128 } else { v };
-                    self.x[sub as usize] = v as u64;
+                    self.s.x[sub as usize] = v as u64;
                     if ty == TY_I128 {
-                        self.x[sub as usize + 1] = (v >> 64) as u64;
+                        self.s.x[sub as usize + 1] = (v >> 64) as u64;
                     }
                 }
-                OP_ARGF => self.f[sub as usize] = self.rd(ty, a)? as u64,
+                OP_ARGF => self.s.f[sub as usize] = self.rd(ty, a)? as u64,
                 OP_CALL | OP_CALLIND => {
                     let callee = if op.code == OP_CALL {
                         a
@@ -284,27 +336,32 @@ impl<'m> Interp<'m> {
                         }
                         ((p - FUNC_BASE) / 16) as u32
                     };
+                    if !(self.ready)(callee) {
+                        // Retry this call once the callee is lowered.
+                        self.s.pc = pc;
+                        return Ok(Outcome::Need(callee));
+                    }
                     // `stp x29, x30, [sp, -16]!` happens in the callee's prologue; save x29 where it would be.
-                    self.write(self.sp - 16, 8, self.fp as u128)?;
-                    stack.push(Frame { ret_pc: pc, caller_sp: self.sp });
-                    if stack.len() > 10_000 {
+                    self.write(self.s.sp - 16, 8, self.s.fp as u128)?;
+                    self.s.frames.push(Frame { ret_pc: pc + 1, caller_sp: self.s.sp });
+                    if self.s.frames.len() > 10_000 {
                         return Err("const eval: call depth".into());
                     }
-                    pc = self.func_pc(callee)?;
+                    self.s.pc = self.func_pc(callee)?;
                 }
                 OP_CALLEXT => self.ext(a)?,
                 OP_RETVAL => {
-                    let v = self.x[0] as u128 | (self.x[1] as u128) << 64;
+                    let v = self.s.x[0] as u128 | (self.s.x[1] as u128) << 64;
                     self.wr(ty, d, v)?;
                 }
-                OP_RETVALF => self.wr(ty, d, self.f[0] as u128)?,
+                OP_RETVALF => self.wr(ty, d, self.s.f[0] as u128)?,
                 OP_ARGSTK => {
                     let v = self.rd(ty, a)?;
                     let n = if ty == TY_I128 { 16 } else { 8 };
-                    self.write(self.sp + b as u64, n, v)?;
+                    self.write(self.s.sp + b as u64, n, v)?;
                 }
                 OP_PARAMSTK => {
-                    let v = self.read(self.fp + a as u64, size(ty))?;
+                    let v = self.read(self.s.fp + a as u64, size(ty))?;
                     self.wr(ty, d, v)?;
                 }
                 OP_ATOMIC_LOAD => {
@@ -486,17 +543,17 @@ impl<'m> Interp<'m> {
     /// The libSystem calls lowering emits for memory intrinsics.
     fn ext(&mut self, imp: u32) -> R<()> {
         let name = self.m.imports.get(imp as usize).cloned().unwrap_or_default();
-        let (a0, a1, a2) = (self.x[0], self.x[1], self.x[2]);
+        let (a0, a1, a2) = (self.s.x[0], self.s.x[1], self.s.x[2]);
         match name.as_str() {
             "_memcpy" | "_memmove" => {
                 self.copy(a0, a1, a2 as usize)?;
-                self.x[0] = a0;
+                self.s.x[0] = a0;
             }
             "_memset" => {
                 for i in 0..a2 {
                     self.write(a0 + i, 1, a1 as u8 as u128)?;
                 }
-                self.x[0] = a0;
+                self.s.x[0] = a0;
             }
             "_memcmp" | "_bcmp" => {
                 let mut r = 0i64;
@@ -507,22 +564,11 @@ impl<'m> Interp<'m> {
                         break;
                     }
                 }
-                self.x[0] = r as u64;
+                self.s.x[0] = r as u64;
             }
             _ => return Err(format!("const eval: call of `{name}`")),
         }
         Ok(())
-    }
-
-    /// Reads `n` bytes at a fake address (the result of a const that returns by pointer).
-    pub fn bytes(&mut self, addr: u64, n: usize) -> R<Vec<u8>> {
-        (0..n).map(|i| self.read(addr + i as u64, 1).map(|b| b as u8)).collect()
-    }
-
-    /// A scratch object on the stack below the current frame (for an sret result).
-    pub fn alloc_stack(&mut self, n: usize) -> u64 {
-        self.sp -= (n as u64 + 15) & !15;
-        self.sp
     }
 }
 

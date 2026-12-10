@@ -42,7 +42,11 @@ pub struct Cx<'a> {
     pub line_starts: FxMap<u32, Rc<Vec<u32>>>,
     /// Values of consts evaluated at compile time (`ceval.rs`), and types with their const lengths evaluated.
     pub const_vals: HashMap<(u32, u32, Vec<u32>), Rc<Vec<u8>>>,
+    /// Consts being evaluated (a cycle is an error, not a stack overflow).
+    pub const_active: Vec<(u32, u32, Vec<u32>)>,
     pub evald: FxMap<(u32, u32), u32>,
+    /// Types whose ADT shapes `fix_shapes` looked at.
+    pub shapes_seen: std::collections::HashSet<u32>,
     /// Checked anonymous consts of signatures: (fn, header node) -> body.
     pub sig_consts: FxMap<(u32, u32), Rc<TypedBody>>,
     pub bodies: usize,

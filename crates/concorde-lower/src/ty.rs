@@ -121,6 +121,7 @@ impl Cx<'_> {
         if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
+        self.fix_shapes(t)?;
         let l = self.lc.layout_of(t).map_err(|e| format!("layout of {}: {e:?}", self.show(t)))?;
         let sc = match l.backend_repr {
             BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),

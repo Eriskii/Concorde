@@ -23,20 +23,30 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
                 {
                     j = if kind::is_open(t.kind[j]) { group_end(&t.view(), j, hi) + 1 } else { j + 1 };
                 }
-                if j + 2 >= hi || !kind::is_open(t.kind[j + 2]) {
-                    return Err("cfg_select!: expected `=> { .. }`".into());
+                if j + 2 >= hi {
+                    return Err("cfg_select!: expected `=> ..`".into());
                 }
-                let close = group_end(&t.view(), j + 2, hi);
+                // The arm is `{ tokens }` or, in expression position, an expression up to a depth-0 `,`.
+                let (body, next) = if t.kind[j + 2] == kind::OPEN_BRACE {
+                    let close = group_end(&t.view(), j + 2, hi);
+                    (j + 3..close, close + 1)
+                } else {
+                    let mut e = j + 2;
+                    while e < hi && !(t.kind[e] == kind::PUNCT && t.aux[e] == b',' as u32) {
+                        e = if kind::is_open(t.kind[e]) { group_end(&t.view(), e, hi) + 1 } else { e + 1 };
+                    }
+                    (j + 2..e, e + 1)
+                };
                 let wildcard = j == i + 1 && t.kind[i] == kind::IDENT && t.aux[i] == concorde_lex::sym::UNDERSCORE;
                 let cx = CfgCx { t, src: &ex.src, syms: &ex.syms };
                 let holds = wildcard || cx.eval(&ex.crates[cr].cfg, i, j).map_err(|e| e.0)?;
                 if holds {
-                    for k in j + 3..close {
+                    for k in body {
                         ex.toks.copy_from(k, ex.toks.ctx[k]);
                     }
                     return Ok(());
                 }
-                i = close + 1;
+                i = next;
             }
             Ok(())
         }

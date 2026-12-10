@@ -29,9 +29,16 @@ impl Pl {
 }
 
 impl Fx<'_, '_, '_> {
-    /// A fresh frame object.
+    /// A fresh frame object: a slot for at most 16 bytes, else in the far area.
     pub fn obj(&mut self, size: u32, align: u32) -> Pl {
         let align = align.max(1);
+        if size > 16 {
+            let a = align.max(8);
+            let o = (self.far_size + a - 1) & !(a - 1);
+            self.far_size = o + size;
+            self.far_align = self.far_align.max(a);
+            return Pl { b: Base::Far(o), off: 0, meta: None };
+        }
         let o = self.b.slot_bytes(size.max(1), if size >= 8 { align.max(8) } else { align });
         Pl { b: Base::Fr(o), off: 0, meta: None }
     }
@@ -49,6 +56,12 @@ impl Fx<'_, '_, '_> {
         match p.b {
             Base::Fr(o) => {
                 let d = self.tmp(TY_PTR);
+                self.b.frame_addr(d, o + p.off);
+                d
+            }
+            Base::Far(o) => {
+                let d = self.tmp(TY_PTR);
+                self.far_ops.push(self.b.m.n_ops);
                 self.b.frame_addr(d, o + p.off);
                 d
             }

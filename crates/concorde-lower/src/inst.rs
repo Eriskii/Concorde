@@ -96,8 +96,10 @@ pub fn lower_program<'a>(
         locs: HashMap::new(),
         line_starts: FxMap::default(),
         const_vals: HashMap::new(),
+        const_active: vec![],
         evald: FxMap::default(),
         sig_consts: FxMap::default(),
+        shapes_seen: Default::default(),
         bodies: 0,
         check_ms: 0.0,
     };

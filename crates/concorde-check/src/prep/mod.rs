@@ -212,12 +212,16 @@ pub fn prepare_sig_const(
     let node = sworld.defs[owner as usize].node;
     let ast = &w.corpus.parsed.ast;
     let (ftl, ltl) = (ast.tok_lo.as_slice()[node as usize], ast.tok_lo.as_slice()[len as usize]);
-    let Some(&fnode) = src.fn_by_tok.get(&ftl) else { return Ok(None) };
     let a = &ex.arena;
-    let Some(leaf) = (fnode as usize..a.end(fnode as usize)).find(|&i| a.kind(i) == k::ARRAY_LEN && a.tok_lo[i] == ltl)
-    else {
+    // A fn's subtree; for a field (`TypeId { data: [..; N] }`) the whole arena (rare).
+    let (fnode, range) = match src.fn_by_tok.get(&ftl) {
+        Some(&f) => (f, f as usize..a.end(f as usize)),
+        None => (NONE, 0..a.len()),
+    };
+    let Some(leaf) = range.into_iter().find(|&i| a.kind(i) == k::ARRAY_LEN && a.tok_lo[i] == ltl) else {
         return Ok(None);
     };
+    let fnode = if fnode == NONE { leaf as u32 } else { fnode };
     ex.expand_bodies(&mut src.syn, &[leaf as u32])?;
     let Some(mut b) = flatten::flatten_const(ex, fnode, leaf as u32, owner) else { return Ok(None) };
     b.ret_override = concorde_ty::consts::ty::UINT0 + 5;

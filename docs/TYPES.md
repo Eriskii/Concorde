@@ -369,7 +369,9 @@ resolved yet. Re-measure on a quiet machine before relying on any number here.
    Measured (std hello scoreboard, 8 threads, medians of 7 and of 6 alternating runs under the load above): check
    stage 327 / 277 ms with the old blocking loop, 272 / 374 with the new loop at depth 1, 261 / 287 at depth 2;
    "wait for records" 1,234 / 827, 836 / 1,587, 827 / 883 ms summed; a third set of 10 alternating runs, old loop
-   against depth 2: 278 against 275 ms, wait 898 against 1,007 ms summed (GPU 100% busy throughout). Not resolved: with
+   against depth 2: 278 against 275 ms, wait 898 against 1,007 ms summed (GPU 100% busy throughout); a fourth set (6
+   each): old 334, depth 1 285, depth 2 271, depth 2 with item 2's resolve 294 ms. Depth 2 was lowest or level in all
+   four sets (medians 261 / 287 / 275 / 271 against 327 / 277 / 278 / 334 for the old loop), but not resolved: with
    the GPU saturated by other work, our buffers queue behind it whatever the depth. The expected gain on a quiet machine
    is the CPU-side gap per buffer (encode, commit, wake-up, about 0.1-0.2 ms) times the buffers that found the GPU
    thread busy.

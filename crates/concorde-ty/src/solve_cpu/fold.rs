@@ -400,7 +400,23 @@ impl Tcx {
     }
 
     pub fn resolve(&mut self, t: u32, vt: &[u32]) -> u32 {
-        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt }) }
+        if self.arg_flags(t) & tf::HAS_INFER == 0 {
+            return t;
+        }
+        // A variable bound (through a chain) to a type without variables needs no fold: the same answer.
+        if t & CONST_TAG == 0 {
+            let mut x = t;
+            for _ in 0..64 {
+                match self.as_infer(x).and_then(|(v, _)| vt.get(v as usize)) {
+                    Some(&b) if b != UNSET => x = b,
+                    _ => break,
+                }
+            }
+            if x != t && self.arg_flags(x) & tf::HAS_INFER == 0 {
+                return x;
+            }
+        }
+        self.fold(t, &mut Resolve { vt })
     }
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).

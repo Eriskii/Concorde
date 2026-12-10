@@ -73,6 +73,9 @@ pub struct Tcx {
     pub added: usize,
     /// Buffers `fold` reuses.
     pub(crate) scratch: super::fold::FoldScratch,
+    /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
+    /// found without hashing.
+    infer_ids: Vec<[u32; 3]>,
 }
 
 impl Tcx {
@@ -86,6 +89,7 @@ impl Tcx {
             lmap: FxMap::default(),
             added: 0,
             scratch: Default::default(),
+            infer_ids: Vec::new(),
         };
         t.tmap.reserve(n);
         for id in 1..n {
@@ -260,6 +264,18 @@ impl Tcx {
     }
 
     pub fn infer(&mut self, var: u32, class: u32) -> u32 {
+        let (v, c) = (var as usize, class as usize);
+        if c < 3 && v < 1 << 20 {
+            if let Some(&id) = self.infer_ids.get(v).map(|r| &r[c]).filter(|&&id| id != 0) {
+                return id;
+            }
+            let id = self.mk(tk::INFER, var, class);
+            if self.infer_ids.len() <= v {
+                self.infer_ids.resize(v + 1, [0; 3]);
+            }
+            self.infer_ids[v][c] = id;
+            return id;
+        }
         self.mk(tk::INFER, var, class)
     }
 

@@ -38,9 +38,10 @@ impl Fx<'_, '_, '_> {
         loop {
             match self.nk(c) {
                 k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD => c = self.kids(c)[0],
-                k::E_PATH => {
+                // A shorthand field init (`S { name }`) names the local itself.
+                k::E_PATH | k::E_FIELD_INIT if self.nk(c) == k::E_PATH || self.kids(c).is_empty() => {
                     let r = self.tb.body.res[c as usize];
-                    return (res::class(r) == res::LOCAL).then(|| res::payload(r));
+                    return (res::class(r) == res::LOCAL).then(|| self.binding_root(res::payload(r)));
                 }
                 _ => return None,
             }

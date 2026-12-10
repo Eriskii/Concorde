@@ -236,6 +236,7 @@ impl Fx<'_, '_, '_> {
                 if let Some(a0) = args.first_mut() {
                     *a0 = t;
                 }
+                let def = self.dyn_call_method(t, def)?;
                 let slot = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
                     Instance::Virtual { slot, .. } => slot,
                     other => {
@@ -274,6 +275,22 @@ impl Fx<'_, '_, '_> {
         let mut projs = chain;
         projs.push(concorde_check::capture_place::PK::Deref);
         self.capture_place(var, &projs)
+    }
+
+    /// The method a call of the object `t` (`dyn Fn*`) goes through: its own trait's (`call` of `dyn Fn`, `call_mut`
+    /// of `dyn FnMut`), as rustc's overloaded call picks it by autoderef, whatever trait the checker named for the
+    /// callee (`F: FnOnce` with `F = &dyn Fn()` in `catch_unwind::do_call` names `FnOnce::call_once`, whose vtable
+    /// slot holds a by-value shim).
+    fn dyn_call_method(&mut self, t: u32, def: u32) -> R<u32> {
+        use concorde_ty::solve_cpu::consts::lk;
+        let lid = self.cx.ent(t)[1];
+        let l = self.cx.list(lid);
+        let principal = concorde_ty::solve_cpu::tcx::dyn_parts(&l).principal;
+        match self.cx.w.lk(principal) {
+            lk::FN => self.cx.trait_fn(principal, "call"),
+            lk::FN_MUT => self.cx.trait_fn(principal, "call_mut"),
+            _ => Ok(def),
+        }
     }
 
     /// The function pointer in slot `slot` of the vtable at `vt`.

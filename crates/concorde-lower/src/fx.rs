@@ -172,6 +172,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     fn lower_key_kind(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        // Not in const evaluation: its interpreter does not call libSystem.
+        let trace = call_trace() && cx.const_active.is_empty();
+        TRACE_NAME.set(trace.then(|| crate::worklist::describe(cx, &key)));
         match key.kind {
             kind::ITEM => Fx::lower_item(cx, m, key, fid),
             kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),
@@ -186,6 +189,16 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
 
     /// Starts the real body: `Br body` ends the entry run (prologue and parameters), then the body block begins.
     pub fn begin_body(&mut self) {
+        if let Some(name) = TRACE_NAME.take() {
+            let msg = format!("> {name}\n");
+            let off = self.b.m.add_rodata(msg.as_bytes(), 1);
+            let imp = self.b.m.import("_write");
+            let fd = self.b.konst_new(TY_I64, 2);
+            let p = self.b.slot(TY_PTR);
+            self.b.global_addr(p, true, off);
+            let n = self.b.konst_new(TY_I64, msg.len() as u64);
+            self.b.call_ext(imp, &[(TY_I64, fd), (TY_PTR, p), (TY_I64, n)], Some(TY_I64));
+        }
         self.b.br(self.body_blk);
         self.b.place(self.body_blk);
     }
@@ -261,4 +274,16 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         Ok(())
     }
+}
+
+/// Debugging aid (`CONCORDE_CALL_TRACE=1`, off by default): every lowered function writes `> <name>` to stderr when it
+/// is entered, so the last lines before a crash name where it happened.
+fn call_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CONCORDE_CALL_TRACE").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The name `begin_body` writes for the function being lowered (`call_trace`).
+    static TRACE_NAME: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }

@@ -5,8 +5,10 @@ usage: run_m1.py [--set m1|m2|m3] [--out DIR] [name-substring ...]
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) uses rustc's default panic strategy, whose exit status (101) phase-1 panics reproduce.
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end.
+`--out` defaults to a new directory per run: runs sharing one delete and rebuild each other's binaries while they
+execute. A reference that times out fails the program instead of comparing two timeouts.
 """
-import os, re, subprocess, sys, time
+import os, re, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -21,12 +23,14 @@ def run(cmd, timeout=20):
 
 def main():
     args = sys.argv[1:]
-    out = "/tmp/concorde_m1"
+    out = None
     pset = "m1"
     if "--set" in args:
         i = args.index("--set"); pset = args[i + 1]; del args[i:i + 2]
     if "--out" in args:
         i = args.index("--out"); out = args[i + 1]; del args[i:i + 2]
+    if out is None:
+        out = tempfile.mkdtemp(prefix="concorde_%s_" % pset)
     os.makedirs(out, exist_ok=True)
     progs = sorted(f for f in os.listdir(os.path.join(HERE, pset)) if f.endswith(".rs"))
     if args:
@@ -41,6 +45,9 @@ def main():
         if rc != 0:
             fails.append((name, "rustc failed: " + err.decode()[-300:])); continue
         rrc, rout, _ = run([ref])
+        if rrc == "timeout":
+            # A reference that never ends (a panic into a `loop {}` handler) tests nothing.
+            fails.append((name, "rustc's build timed out")); continue
         if os.path.exists(mine): os.remove(mine)
         t = time.time()
         crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings"], 120)

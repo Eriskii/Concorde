@@ -104,6 +104,29 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The binding a binding node stands for: itself, or for a name an or-pattern repeats (`(x, 0) | (0, x)`), the
+    /// first alternative's binding, whose local every alternative fills and every use names.
+    pub fn binding_root(&self, node: u32) -> u32 {
+        let al = &self.tb.body.alias;
+        let mut d = node;
+        for _ in 0..al.len() {
+            match al.get(d as usize) {
+                Some(&a) if a != concorde_check::ast::NONE => d = a,
+                _ => break,
+            }
+        }
+        d
+    }
+
+    /// The local of binding node `node` (declared here, or for a repeated or-pattern name, the first alternative's).
+    fn binding_local(&mut self, node: u32, ty: u32) -> R<Pl> {
+        let root = self.binding_root(node);
+        match self.locals.get(&root) {
+            Some(&(pl, _)) if root != node => Ok(pl),
+            _ => self.declare_local(root, ty),
+        }
+    }
+
     /// Declares the local of binding node `node` for the matched place `pl` of type `ty`.
     pub fn bind_var(&mut self, node: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
         let bm = self.binding_mode(node, ty)?;
@@ -115,16 +138,16 @@ impl Fx<'_, '_, '_> {
                 None => crate::expr::V::Sc(a, TY_PTR),
             };
             let tl = self.tl(rt)?;
-            let lp = self.declare_local(node, rt)?;
+            let lp = self.binding_local(node, rt)?;
             self.store_v(lp, v, &tl);
             return Ok(());
         }
         let tl = self.tl(ty)?;
-        let lp = self.declare_local(node, ty)?;
+        let lp = self.binding_local(node, ty)?;
         self.copy(lp, pl, tl.size);
         if self.cx.needs_drop(ty) {
             self.clear_origin(origin);
-            self.set_local_flag(node);
+            self.set_local_flag(self.binding_root(node));
         }
         Ok(())
     }

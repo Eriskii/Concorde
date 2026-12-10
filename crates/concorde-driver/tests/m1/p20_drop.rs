@@ -105,6 +105,10 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let m = make(4);
     take(m);
     let _p = Pair { a: make(5), b: make(6) };
+    // Shorthand field inits move their locals: each value is dropped once, by the pair.
+    let (a, b) = (make(11), make(12));
+    let q = Pair { a, b };
+    take_pair(q);
     let mut r = make(7);
     r = make(8);
     out(b"after assign\n");
@@ -120,4 +124,8 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     }
     out(b"end of main\n");
     r.0 as i32
+}
+
+fn take_pair(_p: Pair) {
+    out(b"took pair\n");
 }

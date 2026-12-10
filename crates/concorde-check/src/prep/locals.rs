@@ -218,9 +218,10 @@ impl<'a> Walker<'a> {
                 self.kids_all(n);
             }
             k::E_STRUCT => {
+                // The first child is the struct's path; a path after it is the `..base` expression.
                 for c in self.b.children(n).collect::<Vec<_>>() {
                     match self.b.kind[c as usize] {
-                        k::E_PATH => {
+                        k::E_PATH if c == n + 1 => {
                             self.query(c, NS_TYPE);
                             self.kids_all(c);
                         }

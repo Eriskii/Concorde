@@ -113,5 +113,10 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     line(b"size Rect", core::mem::size_of::<Rect>() as i64);
     line(b"size tuple", core::mem::size_of::<(u8, u16, u32, u64)>() as i64);
     line(b"align Wrapper", core::mem::align_of::<Wrapper>() as i64);
+    // Struct update syntax: a path base (partly moved, as in BTreeMap's root split) and an expression base.
+    let r2 = Rect { min: Point::new(-1, -2), ..r };
+    line(b"update path", (r2.min.x * 1000 + r2.max.x * 100 + r2.max.y) as i64);
+    let r3 = Rect { max: Point::new(20, 30), ..Rect { min: Point::new(5, 7), max: Point::new(0, 0) } };
+    line(b"update expr", r3.area() as i64);
     0
 }

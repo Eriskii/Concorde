@@ -88,6 +88,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn local_place(&mut self, var: u32) -> R<(Pl, u32)> {
+        let var = self.binding_root(var);
         if let Some(&(p, t)) = self.locals.get(&var) {
             return Ok((p, t));
         }

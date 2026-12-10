@@ -153,6 +153,20 @@ fn block_items_and_block_uses() {
 }
 
 #[test]
+fn struct_literal_base_is_a_value() {
+    // The struct's path names a type; `..base` after it is an expression, here a local (it resolved in the type
+    // namespace and failed) or a call.
+    let b = bodies(&format!(
+        "{PRELUDE} pub struct P {{ x: u8, y: u8 }} fn mk() -> P {{ P {{ x: 0, y: 0 }} }}
+        fn f(base: P) -> P {{ let q = P {{ x: 1, ..base }}; P {{ y: q.y, ..mk() }} }}"
+    ));
+    assert_eq!(b.get("P", 1), "struct t::P", "the literal's path");
+    assert_eq!(b.get("base", 0), "local base", "a path base");
+    assert_eq!(b.get("P", 2), "struct t::P");
+    assert_eq!(b.get("mk", 0), "fn t::mk", "inside an expression base");
+}
+
+#[test]
 fn multi_segment_paths_and_generics() {
     let b = bodies(&format!(
         "{PRELUDE} fn f<T: Tr>(t: T) -> T::Item {{ let _x: Option<T> = None; Thing::new(); crate::m::free(); <T as Tr>::Item; loop {{}} }}"

@@ -267,3 +267,32 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 }
+
+/// Debugging aid (`CONCORDE_POISON_STACK=<byte>`, off by default): the byte the program fills the 1 MiB of stack below
+/// its entry frame with before anything else runs, so a read of a frame slot nothing wrote sees that byte instead of
+/// whatever dyld left there. Running a program with two different bytes and comparing finds such reads.
+pub fn poison_byte() -> Option<u8> {
+    let v = std::env::var("CONCORDE_POISON_STACK").ok()?;
+    let v = v.trim_start_matches("0x");
+    u8::from_str_radix(v, 16).ok()
+}
+
+/// The entry wrapper of `CONCORDE_POISON_STACK`: `memset(sp - 1 MiB, byte, 1 MiB)`, then the real entry.
+/// (`_platform_memset` uses no stack, so it does not write into the range it fills.)
+pub fn build_poison(m: &mut ModuleBuf, fid: FuncId, entry: FuncId, byte: u8) {
+    use concorde_codegen::builder::FuncBuilder;
+    let imp = m.import("_memset");
+    let mut b = FuncBuilder::new(m, fid, 0);
+    let ps = b.params(&[TY_I64, TY_I64]);
+    let sp = b.slot(TY_PTR);
+    b.frame_addr(sp, 0);
+    let lo = b.slot(TY_PTR);
+    b.imm(OP_SUBI, TY_I64, lo, sp, 1 << 20);
+    let c = b.konst_new(TY_I64, byte as u64);
+    let n = b.konst_new(TY_I64, 1 << 20);
+    b.call_ext(imp, &[(TY_PTR, lo), (TY_I64, c), (TY_I64, n)], Some(TY_PTR));
+    let r = b.call(entry, &[(TY_I64, ps[0]), (TY_I64, ps[1])], Some(TY_I64)).unwrap();
+    b.ret_val(TY_I64, r);
+    b.block();
+    b.finish();
+}

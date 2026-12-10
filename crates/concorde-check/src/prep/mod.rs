@@ -107,8 +107,9 @@ impl<T: ?Sized> Copy for Ro<'_, T> {}
 
 /// The tables only (no bodies): facts, solver world, interner, with the traits in scope of every module. Everything
 /// that does not need the solver world runs on scoped threads next to `SWorld::build`: def paths, the traits in
-/// scope, the interner copy, symbol texts, the file map, the impl-Trait scan and the facts the dump alone gives.
-pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared {
+/// scope, the interner copy, symbol texts, the file map, the impl-Trait scan and the facts the dump alone gives. The
+/// serial tail's scans use `threads` threads.
+pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usize) -> Prepared {
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
     let (wr, dr) = (Ro(w), Ro(dump));
@@ -147,17 +148,33 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
         let mut facts = facts.join().unwrap();
         drop(span);
         let _span = concorde_cpu::trace::span("prepare_world: serial tail");
+        let sp = concorde_cpu::trace::span("prepare_world tail: facts_world");
         facts_build::facts_world(&mut facts, &sworld);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: join paths, syms, tcx");
         facts.paths = paths.join().unwrap();
         facts.syms = syms.join().unwrap();
         let mut tcx = tcx.join().unwrap();
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: ctor_sigs");
         ctor_sigs(&facts, &mut sworld, &mut tcx);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: join sites");
         let sites = sites.join().unwrap();
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: synth_params");
         synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
-        facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: anon_array_lens");
+        facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx, threads);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: body_traits");
         facts.body_traits = body_traits(dump, &sworld);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: join scopes, fm");
         facts.scope_traits = scopes.join().unwrap();
         let fm = fm.join().unwrap();
+        drop(sp);
         (facts, sworld, tcx, fm)
     });
     st.ms.push(("tables", ms(t)));

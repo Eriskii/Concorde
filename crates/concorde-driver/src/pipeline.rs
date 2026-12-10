@@ -106,7 +106,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     drop(span_d);
     let span_w = trace::span("tables: prepare_world");
-    let mut p = prepare_world(&world, &dump, &strips);
+    let mut p = prepare_world(&world, &dump, &strips, cfg.threads);
     drop(span_w);
     let span_s = trace::span("tables: BodySrc");
     let mut src = BodySrc::with_items(&world, Some(items))?;
@@ -171,6 +171,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let st = concorde_check::gpu::env::install(&mut p.sworld, et);
         sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
     }
+    fingerprint("param envs", &p.tcx, &p.sworld, &[]);
     for (k, v) in &batch.ms {
         sc.stage_sub(k, *v);
     }
@@ -291,6 +292,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             Verdict::InferLeft(k) => sc.fail(2, format!("inference variable left at {k}")),
         }
     }
+    fingerprint("type check", &p.tcx, &p.sworld, &tr.typed);
     let mut sess = Session::new(&p.facts, &p.sworld);
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, &tr.typed, &tr.verdicts, &pat);
@@ -366,6 +368,50 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     std::mem::forget((m, p.facts, p.sworld, dump));
     std::mem::forget(world);
     Ok(())
+}
+
+/// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed
+/// param envs and the typed results, to check that a change to the scheduling of the env table or the check leaves
+/// them byte-identical.
+fn fingerprint(
+    at: &str,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    w: &concorde_ty::solve_cpu::World,
+    typed: &[concorde_check::typed::TypedBody],
+) {
+    use std::hash::{Hash, Hasher};
+    if std::env::var_os("CONCORDE_BODY_HASH").is_none() {
+        return;
+    }
+    let h = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        f(&mut s);
+        s.finish()
+    };
+    let ents = h(&|s| tcx.ents.hash(s));
+    let pool = h(&|s| tcx.pool.hash(s));
+    let mut env_of: Vec<(u32, u32)> = w.env_of.iter().map(|(&k, &v)| (k, v)).collect();
+    env_of.sort_unstable();
+    let envs = h(&|s| (&w.envs, &env_of).hash(s));
+    let res = h(&|s| {
+        for tb in typed {
+            // Messages name closure stand-in defs by a process-wide counter (timing-dependent): only their presence.
+            (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(s);
+            let mut c: Vec<_> = tb.callee.iter().collect();
+            c.sort_unstable();
+            c.hash(s);
+            let mut c: Vec<_> = tb.coerce_to.iter().collect();
+            c.sort_unstable();
+            c.hash(s);
+        }
+    });
+    eprintln!(
+        "[hash] {at}: types {} {ents:016x} pool {} {pool:016x} envs {} {envs:016x} typed {} {res:016x}",
+        tcx.ents.len(),
+        tcx.pool.len(),
+        w.envs.len(),
+        typed.len()
+    );
 }
 
 /// What the ADT table is built from, sent to the thread that builds it.

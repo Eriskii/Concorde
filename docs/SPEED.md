@@ -162,6 +162,8 @@ the critical path; the loader is (23 ms, 12 threads, 5 of them in the kernel).
 | bodies flattened beside the front | prep's flatten step 22 -> 11-13 ms under load (it now only takes and moves) | `run_with` + `side.rs` in the front; `prep/preflat.rs`; `CONCORDE_EARLY_FLATTEN=0` / `=check` |
 | check import beside the workers | the tail after the last worker: 13.7 -> about 6 ms (2.3 import + 4 moving bodies in) | `concorde-check/src/typed_run.rs` |
 | lowering blocks dealt by weight | largest shard 2.0-2.2x -> 1.4-1.5x the mean; lower 54 -> 46 ms (load 15) | `shards.rs` `partition` |
+| param envs: the serial import cut to the clauses with a new top-level item, the rest rewritten on the workers | import 15 -> 4.8-5.6 ms at one core, rewrite 0.7 ms on 16 threads; bodies prep 35.9 -> 32.1 ms (7 interleaved runs, load 6-8) | `gpu/env.rs` (`fresh_clauses`), `gpu/import.rs` (`imported_*`) |
+| tables: the anonymous-array-length scan on threads | serial tail 6.5-7.4 -> 4.2-4.4 ms; tables 11.6 -> 9.5 ms (same runs) | `prep/synth.rs` `anon_array_lens` |
 
 All of them give byte-identical executables run to run and for any thread count; the thread, flatten and import
 changes give the same bytes as before them, the shard count and the dealing change the layout (same functions, ops,

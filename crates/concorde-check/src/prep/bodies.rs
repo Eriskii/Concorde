@@ -620,7 +620,8 @@ pub fn prepare(
 ) -> Result<Prepared, String> {
     concorde_syntax::register(&mut w.ctx)?;
     let dump = dump_with_items(&w.corpus, &w.resolved, &w.lowered, items);
-    let mut p = prepare_world(w, &dump, strips);
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
+    let mut p = prepare_world(w, &dump, strips, threads);
     let mut st = PrepStats { wanted: want.len(), ..Default::default() };
     let mut src = BodySrc::new(w)?;
     let t = Instant::now();
@@ -648,7 +649,6 @@ pub fn prepare(
         bodies: w.bodies.as_ref(),
         merged_old: &w.merged_old,
     };
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
     let batch = prepare_batch(&mut w.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, threads)?;
     st.queries = batch.queries;
     st.expand_invocations = batch.invocations;

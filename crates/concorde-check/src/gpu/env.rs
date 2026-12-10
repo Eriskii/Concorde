@@ -10,7 +10,7 @@
 
 use super::import::Import;
 use concorde_resolve::consts::dk;
-use concorde_ty::consts::{NONE, pk, tk};
+use concorde_ty::consts::{CONST_TAG, NONE, UNSET, pk, tk};
 use concorde_ty::interner::TyView;
 use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -75,9 +75,14 @@ pub struct EnvTable {
 }
 
 /// Builds the envs of `defs` on `threads` scoped threads (each interns into its own clone of `tcx`), then imports the
-/// new types into `tcx` (the base interner every solver starts from) thread by thread, env by env.
+/// new types into `tcx` (the base interner every solver starts from) in env order. The import is the same sequence of
+/// interner calls as importing every clause in env order (so the ids do not depend on the thread count), split in
+/// three: each worker marks the clauses with a top-level type or list it had not met in an earlier clause of its own
+/// envs; this thread imports only those, in env order (every other clause would be memo hits only); then every worker
+/// rewrites all of its clauses by memo lookups alone, in parallel.
 pub fn build(w: &World, tcx: &mut Tcx, defs: &[u32], threads: usize) -> EnvTable {
     let t0 = Instant::now();
+    let span = concorde_cpu::trace::span("param envs: contributors and keys");
     let contrib: Vec<bool> = (0..w.defs.len() as u32).map(|d| contributes(w, tcx, d)).collect();
     let mut index: FxMap<([u32; CHAIN], usize), u32> = FxMap::default();
     let mut reps: Vec<u32> = vec![];
@@ -90,6 +95,7 @@ pub fn build(w: &World, tcx: &mut Tcx, defs: &[u32], threads: usize) -> EnvTable
         });
         env_of.insert(d, e);
     }
+    drop(span);
     let keys_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     let (n0, p0) = (tcx.ents.len(), tcx.pool.len());
@@ -100,30 +106,53 @@ pub fn build(w: &World, tcx: &mut Tcx, defs: &[u32], threads: usize) -> EnvTable
         *tcx = s.tcx;
         envs
     } else {
-        // Env `i` is built by thread `i % threads` (sizes vary from 1 to ~650 clauses, so interleave), and imported in
-        // env order whatever the thread timing.
+        // Env `i` is built by thread `i % threads` (sizes vary from 1 to ~650 clauses, so interleave).
         let base: &Tcx = tcx;
         let reps = &reps;
-        let parts: Vec<(Tcx, Vec<Vec<Clause>>)> = std::thread::scope(|sc| {
+        let parts: Vec<Part> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|t| {
                     sc.spawn(move || {
+                        let _s = concorde_cpu::trace::span("param envs: worker");
                         let mut s = Solver::new(w, base.clone());
                         let envs: Vec<Vec<Clause>> =
                             reps.iter().skip(t).step_by(threads).map(|&d| s.env_clauses(d)).collect();
-                        (s.tcx, envs)
+                        let fresh = fresh_clauses(&envs, n0 as u32, p0 as u32);
+                        Part { tcx: s.tcx, envs, fresh }
                     })
                 })
                 .collect();
             hs.into_iter().map(|h| h.join().expect("env worker")).collect()
         });
-        let mut ims: Vec<Import> = parts.iter().map(|(src, _)| Import::new(src, n0, p0)).collect();
-        (0..reps.len())
-            .map(|i| {
-                let (t, j) = (i % threads, i / threads);
-                parts[t].1[j].iter().map(|c| import_clause(&mut ims[t], tcx, *c)).collect()
-            })
-            .collect()
+        let span = concorde_cpu::trace::span("param envs: import (serial)");
+        let mut ims: Vec<Import> = parts.iter().map(|p| Import::new(&p.tcx, n0, p0)).collect();
+        for i in 0..reps.len() {
+            let (t, j) = (i % threads, i / threads);
+            let env = &parts[t].envs[j];
+            for &c in &parts[t].fresh[j] {
+                import_clause(&mut ims[t], tcx, env[c as usize]);
+            }
+        }
+        drop(span);
+        let (parts, ims) = (&parts, &ims);
+        let mut mine: Vec<Vec<Vec<Clause>>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|t| {
+                    sc.spawn(move || {
+                        let _s = concorde_cpu::trace::span("param envs: rewrite");
+                        let im = &ims[t];
+                        parts[t]
+                            .envs
+                            .iter()
+                            .map(|e| e.iter().map(|&c| imported_clause(im, c)).collect::<Vec<Clause>>())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("env rewrite")).collect()
+        });
+        let mut its: Vec<_> = mine.iter_mut().map(|v| v.drain(..)).collect();
+        (0..reps.len()).map(|i| its[i % threads].next().expect("env of thread")).collect()
     };
     let stats = EnvStats {
         defs: defs.len(),
@@ -136,6 +165,59 @@ pub fn build(w: &World, tcx: &mut Tcx, defs: &[u32], threads: usize) -> EnvTable
         build_ms: t1.elapsed().as_secs_f64() * 1e3,
     };
     EnvTable { envs, env_of, stats }
+}
+
+/// One env worker's interner, envs (in its order) and, per env, the clauses `fresh_clauses` marked.
+struct Part {
+    tcx: Tcx,
+    envs: Vec<Vec<Clause>>,
+    fresh: Vec<Vec<u32>>,
+}
+
+/// Per env (in order), the clauses with a top-level type or list (one the importer memoizes: argument lists, a
+/// projection's term) newer than the base (`n0` types, `p0` pool words) and not met in an earlier clause. Importing
+/// only these, in order, makes the same interner calls as importing every clause: a clause whose top-level items were
+/// all met before is all memo hits.
+fn fresh_clauses(envs: &[Vec<Clause>], n0: u32, p0: u32) -> Vec<Vec<u32>> {
+    let mut seen: FxMap<u64, ()> = FxMap::default();
+    let mut new = |key: Option<u64>| key.is_some_and(|k| seen.insert(k, ()).is_none());
+    let args = |l: u32| (l != 0 && l != UNSET && l >= p0).then_some(1u64 << 32 | l as u64);
+    let arg = |e: u32| {
+        if e == 0 || e == UNSET {
+            None
+        } else if e & CONST_TAG != 0 {
+            let l = e & !CONST_TAG;
+            (l >= p0).then_some(2u64 << 32 | l as u64)
+        } else {
+            (e >= n0).then_some(e as u64)
+        }
+    };
+    envs.iter()
+        .map(|e| {
+            let mut out = vec![];
+            for (i, c) in e.iter().enumerate() {
+                let fresh = match *c {
+                    Clause::Trait { args: a, .. } => new(args(a)),
+                    Clause::Proj { args: a, term, .. } => new(args(a)) | new(arg(term)),
+                };
+                if fresh {
+                    out.push(i as u32);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// A clause rewritten by memo lookups alone (every top-level item was imported before: `fresh_clauses`).
+fn imported_clause(im: &Import, c: Clause) -> Clause {
+    let args = |l: u32| im.imported_args(l).expect("env clause arguments imported");
+    match c {
+        Clause::Trait { trait_def, args: a } => Clause::Trait { trait_def, args: args(a) },
+        Clause::Proj { item, args: a, term } => {
+            Clause::Proj { item, args: args(a), term: im.imported_arg(term).expect("env clause term imported") }
+        }
+    }
 }
 
 fn import_clause(im: &mut Import, dst: &mut Tcx, c: Clause) -> Clause {

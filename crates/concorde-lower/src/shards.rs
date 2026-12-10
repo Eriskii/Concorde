@@ -14,7 +14,7 @@ use crate::R;
 use crate::canon::{Prefix, canon_key};
 use crate::cx::Cx;
 use crate::inst::Key;
-use crate::merge::{self, Appendix, Base, FnRec};
+use crate::merge::{self, Appendix, Base, FnRec, Merger};
 use crate::worklist::{Drain, Opts, Stats, Stub, describe, is_user};
 use concorde_check::facts::Facts;
 use concorde_check::session::{Provider, Session};
@@ -54,12 +54,16 @@ struct Job<'a> {
     owners: &'a FxMap<u32, u32>,
     index: u32,
     roots: Vec<u32>,
-    m: ModuleBuf,
+    /// The base module (phase A's), which the shard copies into a module of capacity `caps` (in its thread).
+    base: &'a ModuleBuf,
+    ctx: &'a concorde_gpu::MetalContext,
+    caps: Caps,
 }
 
 // SAFETY: a job moves to one shard thread and is used only there. What it shares with the other shards (facts, solver
-// world, dump and the GPU buffers it views, expander arena, typed bodies behind `Arc`, the phase-A state it copies) is
-// only read during phase B; its module is its own (Metal buffer retain counts are atomic).
+// world, dump and the GPU buffers it views, expander arena, typed bodies behind `Arc`, the phase-A state and base module
+// it copies) is only read during phase B; its module is its own (Metal buffer retain counts are atomic, and the device
+// allocates from any thread).
 unsafe impl Send for Job<'_> {}
 
 struct Out {
@@ -91,12 +95,12 @@ fn partition(roots: &[u32], weight: impl Fn(u32) -> usize, shards: usize) -> Vec
 
 fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     let t0 = std::time::Instant::now();
-    let base = Base::of(&j.m);
+    let mut m = merge::fork(j.ctx, j.base, j.caps)?;
+    let base = Base::of(&m);
     let base_statics = j.phase.static_list.len();
     let ph = j.phase;
     let hcx = HeaderCx::with_table(j.dump, j.w, ph.tcx.clone(), ph.table.clone());
     let t_setup = t0.elapsed().as_secs_f64() * 1e3;
-    let mut m = j.m;
     let mut cx = Cx {
         f: j.f,
         w: j.w,
@@ -228,21 +232,25 @@ pub(crate) fn phase_b<'a>(
         locs: &cx.locs,
     };
     let mut jobs = vec![];
+    let (bm, owners) = (&*m, &owners);
     for (i, roots) in parts.into_iter().enumerate() {
-        let m = merge::fork(ctx, m, caps)?;
-        let (owners, index) = (&owners, i as u32);
         let sess = cx.sess.share();
-        jobs.push(Some(Job { f: cx.f, w: cx.w, dump, sess, prov: cx.prov, phase: &phase, owners, index, roots, m }));
+        let (f, w, prov, phase, index) = (cx.f, cx.w, cx.prov, &phase, i as u32);
+        jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, roots, base: bm, ctx, caps }));
     }
     let t_jobs = t0.elapsed().as_secs_f64() * 1e3;
-    // Shards are taken by the threads as they go; results are kept by shard index, so the merge order is fixed.
+    // Shards are taken by the threads as they go; results are kept by shard index, so the merge order is fixed. This
+    // thread lays out each shard as soon as it and every earlier one are done (`Merger::add`), while later ones run.
     let n = jobs.len();
     let jobs = std::sync::Mutex::new(jobs);
     let outs: std::sync::Mutex<Vec<Option<R<Out>>>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (done, next) = (std::sync::Condvar::new(), std::sync::atomic::AtomicUsize::new(0));
+    let mut merger = Merger::new(bm, base);
+    let (mut planned, mut err): (Vec<Out>, Option<String>) = (vec![], None);
+    let mut t_last = 0.0;
     std::thread::scope(|s| {
         for _ in 0..opts.threads.clamp(1, n) {
-            let (jobs, outs, next) = (&jobs, &outs, &next);
+            let (jobs, outs, next, done) = (&jobs, &outs, &next, &done);
             std::thread::Builder::new()
                 .stack_size(512 << 20)
                 .spawn_scoped(s, move || {
@@ -255,20 +263,43 @@ pub(crate) fn phase_b<'a>(
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(j, opts)))
                             .unwrap_or_else(|_| Err("lowering shard panicked".into()));
                         outs.lock().unwrap()[i] = Some(r);
+                        done.notify_all();
                     }
                 })
                 .expect("lowering shard thread");
         }
+        for i in 0..n {
+            let mut g = outs.lock().unwrap();
+            let r = loop {
+                match g[i].take() {
+                    Some(r) => break r,
+                    None => g = done.wait(g).unwrap(),
+                }
+            };
+            drop(g);
+            t_last = t0.elapsed().as_secs_f64() * 1e3;
+            match r {
+                Ok(mut o) if err.is_none() => {
+                    if let Err(e) = merger.add(&mut o.app) {
+                        err = Some(e);
+                    }
+                    planned.push(o);
+                }
+                Ok(_) => {}
+                Err(e) => err = err.take().or(Some(e)),
+            }
+        }
     });
-    let outs: Vec<R<Out>> = outs.into_inner().unwrap().into_iter().map(|o| o.expect("shard result")).collect();
-    let outs: Vec<Out> = outs.into_iter().collect::<R<Vec<_>>>()?;
+    if let Some(e) = err {
+        return Err(e);
+    }
     type Rest = (Stats, Vec<(u32, String, bool)>);
-    let (apps, rest): (Vec<Appendix>, Vec<Rest>) = outs.into_iter().map(|o| (o.app, (o.st, o.names))).unzip();
+    let (apps, rest): (Vec<Appendix>, Vec<Rest>) = planned.into_iter().map(|o| (o.app, (o.st, o.names))).unzip();
     let t_run = t0.elapsed().as_secs_f64() * 1e3;
-    let shifts = merge::merge(m, base, &apps)?;
+    let shifts = merger.finish(m, &apps)?;
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
-            "[shards] jobs ready {t_jobs:.1} ms, shards done {t_run:.1} ms, merged {:.1} ms",
+            "[shards] jobs ready {t_jobs:.1} ms, last shard done {t_last:.1} ms, laid out {t_run:.1} ms, merged {:.1} ms",
             t0.elapsed().as_secs_f64() * 1e3
         );
     }

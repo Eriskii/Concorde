@@ -36,8 +36,9 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    crate the program links. The worklist continues until no new instance appears, so it collects the generic instances
    all those bodies need. Phase B runs in a fixed number of shards (`Opts::shards`, 8 in the driver) on as many threads
    (`concorde-lower/src/shards.rs`): the roots are cut into contiguous ranges of about equal size, each shard copies the
-   phase-A state (instance table, statics, vtables, strings, interner, ADT table) and its own copy of the module, and
-   lowers its roots and their instances. `merge.rs` then appends the shards' modules to the base in shard order,
+   phase-A state (instance table, statics, vtables, strings, interner, ADT table) and its own copy of the module (in its
+   own thread), and lowers its roots and their instances. `merge.rs` then appends the shards' modules to the base in
+   shard order (laying out each shard as soon as it and every earlier one are done, while later ones still run),
    shifting every function, block, op, rodata, data, import and thread-local reference; a static several shards
    reference exists once (the first shard's copy). A root is lowered only by the shard that owns it: a shard that calls
    another shard's root declares it without lowering it, and the merge points those calls at the owner's copy once every

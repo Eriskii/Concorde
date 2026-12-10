@@ -15,7 +15,8 @@ pub const SMALL_PARSE: usize = 24_000;
 
 pub struct Syn {
     parser: CpuParser<'static>,
-    pool: Pool,
+    /// Big parses run here: a pool of its own, or the process-wide one the expander also uses.
+    pool: PoolRef,
     /// One thread, for small parses.
     small: Pool,
     opts: CpuOptions,
@@ -23,17 +24,23 @@ pub struct Syn {
 }
 
 impl Syn {
+    /// With a pool of `threads` threads of its own.
     pub fn new(threads: usize) -> Result<Syn, String> {
+        Syn::with_pool(PoolRef::Own(Pool::new(threads)))
+    }
+
+    /// On the process-wide pool (`concorde_cpu::shared_pool`) that the expander's own phases use, so parses and
+    /// expansion phases take turns on one set of threads instead of two pools spinning against each other. The pool
+    /// is looked up at the first big parse (starting it earlier would spin its threads against the loader's).
+    pub fn shared() -> Result<Syn, String> {
+        Syn::with_pool(PoolRef::Shared)
+    }
+
+    fn with_pool(pool: PoolRef) -> Result<Syn, String> {
         // The grammar is built once per process and lives as long as it.
         let program: &'static concorde_syntax::program::Program =
             Box::leak(Box::new(concorde_syntax::grammar::build()?));
-        Ok(Syn {
-            parser: CpuParser::new(program)?,
-            pool: Pool::new(threads),
-            small: Pool::new(1),
-            opts: CpuOptions::exact(),
-            iota: vec![],
-        })
+        Ok(Syn { parser: CpuParser::new(program)?, pool, small: Pool::new(1), opts: CpuOptions::exact(), iota: vec![] })
     }
 
     fn iota(&mut self, n: usize) {
@@ -66,7 +73,7 @@ impl Syn {
             aux: &t.aux[lo..hi],
             file_start: &fs,
         };
-        let pool = if hi - lo <= SMALL_PARSE { &self.small } else { &self.pool };
+        let pool = if hi - lo <= SMALL_PARSE { &self.small } else { self.pool.get() };
         let mut opts = self.opts.clone();
         opts.file_entry = entries.to_vec();
         let mut out = self.parser.parse(pool, &toks, &opts)?;
@@ -103,5 +110,19 @@ impl FragParser for Syn {
 
     fn parse_items(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {
         self.parse(t, lo, hi, starts)
+    }
+}
+
+enum PoolRef {
+    Own(Pool),
+    Shared,
+}
+
+impl PoolRef {
+    fn get(&self) -> &Pool {
+        match self {
+            PoolRef::Own(p) => p,
+            PoolRef::Shared => concorde_cpu::shared_pool(),
+        }
     }
 }

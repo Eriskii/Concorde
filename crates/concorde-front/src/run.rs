@@ -22,7 +22,8 @@ pub struct Options {
     /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
     /// tests only.
     pub lazy: bool,
-    /// Worker threads of the loader and of the expansion parser (0: the loader's default).
+    /// Worker threads of the loader and of the expansion parser (0: the loader's default, and the parser on the
+    /// process-wide pool the expander uses).
     pub threads: usize,
     pub max_rounds: usize,
 }
@@ -104,7 +105,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     // Helper: the expansion parser's grammar (the Metal device is created by `concorde_gpu::boot_at_start!` in a binary
     // that opts in; otherwise `MetalContext::empty` creates it on first use, below).
     let threads = opts.threads;
-    let syn_thread = std::thread::spawn(move || Syn::new(if threads == 0 { 8 } else { threads }));
+    let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
 
     let t = Instant::now();
     let loader = Loader::new(opts.threads)?;

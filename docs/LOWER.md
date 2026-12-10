@@ -149,7 +149,11 @@ type the oracle's mono items use. Add it.
   interpreter. `mono` replaces such lengths by their values. Const parameters used as values read the instance's
   arguments. Signature consts are checked before lowering (`Session::sig_consts`); each lowering shard evaluates
   what it needs with its own caches (`Cx::const_vals`), and the `Location` constants of phase A are copied into the
-  shards.
+  shards. Scratch modules and interpreter stacks are reused from one evaluation to the next (allocating them per
+  evaluation cost ~45 us each, contended between shards), and an anonymous const whose subtree mentions no generic
+  parameter (`{ AO::Relaxed }` in `atomic_compare_exchange::<T>`) is keyed without the owner's arguments, so it is
+  evaluated once instead of once per instance: std hello went from 1,853 evaluations (105 ms of thread time serially,
+  85 ms of it in one of 8 shards) to 479 (3.5 ms; 635 and 5.9 ms summed over 8 shards).
 - **128-bit integers** (`wide.rs`): add/subtract/multiply with their overflow checks on 64-bit limbs, division and
   remainder through libSystem's `__udivti3`/`__umodti3`/`__divti3`/`__modti3` (it has no `__muloti4` or 128-bit
   shift helpers), shifts on halves, constants as two words, literals re-read from their tokens (the flat body keeps

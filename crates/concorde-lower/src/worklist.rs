@@ -251,6 +251,7 @@ pub fn lower_all<'a>(
         check_ms: 0.0,
         owners: None,
         ext_funcs: vec![],
+        ceval: Default::default(),
     };
     let mut st = Stats::default();
     let t0 = Instant::now();

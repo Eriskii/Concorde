@@ -127,6 +127,7 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
         check_ms: 0.0,
         owners: Some((j.owners, j.index)),
         ext_funcs: vec![],
+        ceval: Default::default(),
     };
     let mut st = Stats::default();
     let mut dr =

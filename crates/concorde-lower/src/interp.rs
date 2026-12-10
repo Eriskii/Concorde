@@ -45,19 +45,28 @@ pub struct State {
     pc: usize,
     /// The function the next run enters (the start, until it is lowered).
     enter: Option<u32>,
+    /// The lowest stack address accessed (`take_stack` zeroes from here up).
+    low: u64,
 }
 
 impl State {
     /// A machine about to call function `f` with integer arguments `args` (internal convention).
     pub fn new(f: u32, args: &[u64]) -> State {
+        State::with_stack(f, args, vec![0; STACK_SIZE])
+    }
+
+    /// `new` on the stack memory of an earlier state (`take_stack`): all zero, as a new one is.
+    pub fn with_stack(f: u32, args: &[u64], mem: Vec<u8>) -> State {
+        debug_assert_eq!(mem.len(), STACK_SIZE);
         let mut x = [0; 9];
         for (i, &a) in args.iter().enumerate().take(8) {
             x[i] = a;
         }
+        let top = STACK_BASE + STACK_SIZE as u64;
         State {
-            mem: vec![0; STACK_SIZE],
+            mem,
             data: vec![],
-            sp: STACK_BASE + STACK_SIZE as u64,
+            sp: top,
             fp: 0,
             x,
             f: [0; 8],
@@ -65,7 +74,17 @@ impl State {
             frames: vec![],
             pc: 0,
             enter: Some(f),
+            low: top,
         }
+    }
+
+    /// The stack memory, zeroed where runs wrote it, for the next state (`with_stack`). Allocating and freeing 8 MiB
+    /// per evaluation costs more than most evaluations (the kernel's VM work, contended between lowering shards).
+    pub fn take_stack(&mut self) -> Vec<u8> {
+        let lo = self.low.clamp(STACK_BASE, STACK_BASE + STACK_SIZE as u64) - STACK_BASE;
+        let mut mem = std::mem::take(&mut self.mem);
+        mem[lo as usize..].fill(0);
+        mem
     }
 
     /// A scratch object on the stack (for an sret result), before the run starts.
@@ -124,6 +143,7 @@ impl<'m> Interp<'m> {
 
     fn mem(&mut self, addr: u64, n: usize) -> R<&mut [u8]> {
         let (img, off): (&mut [u8], u64) = if (STACK_BASE..STACK_BASE + STACK_SIZE as u64).contains(&addr) {
+            self.s.low = self.s.low.min(addr);
             (&mut self.s.mem, addr - STACK_BASE)
         } else if (DATA_BASE..DATA_BASE + self.s.data.len() as u64).contains(&addr) {
             (&mut self.s.data, addr - DATA_BASE)

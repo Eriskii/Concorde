@@ -57,6 +57,8 @@ pub struct Cx<'a> {
     pub owners: Option<(&'a FxMap<u32, u32>, u32)>,
     /// Functions declared for roots another shard owns, in id order.
     pub ext_funcs: Vec<FuncId>,
+    /// Scratch modules and stacks for const evaluation, and which anonymous consts are generic (`ceval.rs`).
+    pub ceval: crate::ceval::Scratch,
 }
 
 impl<'a> Cx<'a> {

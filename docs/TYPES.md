@@ -141,47 +141,64 @@ reproduce rustc's decision from local information, or mark the body order-sensit
 fallback checker. We measure fidelity per construct against the oracle across core/alloc/std and `tests/ui`, and
 treat every mismatch as a bug.
 
-### T4 profile (CPU prototype, 2026-12-09)
+### Check-stage profile (whole build, 2026-12-10): the reference
 
-Where `concorde_check::exec::run` spends its time, from the in-process spans of `concorde_check::gpu::prof`
-(`CONCORDE_CHECK_PROF=1` on the `check` example; spans nest, "excl" is a span's own time). Workload: the 10,724
-bodies of ≤400 nodes the oracle selects from core/alloc/std (342k nodes), 170 chunks of ≤64 bodies / ≤4000 nodes,
-one thread (so nothing is hidden by parallelism), M5 Pro under load from three other agents. The uninstrumented run
-takes 250-310 ms on 1 thread and 60-67 ms on 8; the instrumented one 248 ms.
+Where the check stage's worker time goes over the whole std hello build (`concorde scoreboard`, all 52,988 bodies, 863
+chunks, 8 workers, lockstep GPU rounds), from the in-process spans of `concorde_check::gpu::prof`
+(`CONCORDE_CHECK_PROF=1`). The span stack is `concorde_ty::solve_cpu::span`'s, so the solver's own spans (opaque env,
+canonicalize, key and root cache, `drive`, uncanon) sit in the same table; `CONCORDE_CHECK_PROF=2` also times every
+`Tcx::mk` / `intern_list` (a span costs about as much as a lookup, so that run is for proportions only). "excl" is a
+span's own time, summed over workers; the exclusive times add up to the workers' wall time (busy plus waiting). One
+profiled run each, under load from other agents; the profile itself adds about 10%.
 
-| span | excl ms | share | calls | notes |
-| --- | ---: | ---: | ---: | --- |
-| param env (`Solver::env_of_def` in `Chk::new`) | 59.7 | 24.0% | 10,724 | 5.6 us per body: where-clause elaboration per fn, cached per def only |
-| results (oracle text) | 40.2 | 16.2% | 170 | printing for the comparison; lowering uses `typed()` instead |
-| solver eval / select / project / normalize | 22.7 / 14.1 / 12.0 / 4.7 | 21.5% | 61.8k | T3 root goals (eval 2.1 us, select 0.8, project 0.4) |
-| gen_all | 16.2 | 6.5% | 170 | constraint generation (interns fresh variables and node types) |
-| method probe / inst_sig / register_preds / autoderef / norm_aliases | 10.4 / 10.8 / 4.6 / 1.7 / 0.7 | 11.3% | | candidate matching, signature substitution, obligations |
-| fire, own time of all kinds | 31.7 | 12.8% | 334k attempts | method 6.7, coerce 6.5, oblig 5.2, pathrel 2.9, proj 1.9, pat 1.9, field 1.9 |
-| round loop (scan of the item list) | 8.0 | 3.2% | 2,268 rounds | |
-| unify drain | 5.4 | 2.2% | 4,536 passes | 346k unify steps |
-| captures, int fallback, deferred aliases, rest | 4 | 1.6% | | |
+| span (excl ms, summed) | before | after | notes |
+| --- | ---: | ---: | --- |
+| wait for records | 109 | 188 | the GPU's round trips; grows as the CPU work shrinks (window 12 is still best: 6 and 24 are slower) |
+| solver `drive` (63.3k solved roots) | 139 | 107 | T3 proper; 139k more roots are root-cache hits |
+| typed results (`Chk::typed`) | 163 | 75 | was 41 ms of `Body` clones (now moved in by `finish_typed`) and 76 of per-node resolve |
+| `gen_all` | 104 | 64 | node variables (`Tcx::infer` now indexes a table instead of hashing) |
+| submit slot (variables, binding modes, items, type delta) | 47 | 43 | per round and chunk |
+| round end (`Stepper::end`'s own time: applying records) | 52 | 39 | |
+| method probe (incl. autoderef and solver calls: 72) | 68 | 33 | each probe tested `ECHK_DEBUG` with `env::var_os` |
+| `inst_sig` | 50 | 30 | substitution: `fold` no longer allocates per call |
+| unify drain (CPU, kernel-shaped) | 35 | 29 | |
+| flat AST, node upload | 29, 19 | 25, 10 | |
+| solver: key + root cache, canonicalize, opaque env | 26, 11, 5 | 21, 5, 2 | repeated roots now hit a cache keyed by the raw arguments |
+| export delta, verdicts | 23, 4 | 20, 7 | |
+| fire method / oblig / call / pathrel (own time) | 54 / 104 / 17 / 15 | 20 / 13 / 12 / 10 | `fire_oblig` read `ECHK_OBL` twice per attempt (127k attempts) |
+| `register_preds` | 23 | 18 | |
+| `Chk::new` (setup), param env, scope traits | 33, 8, 6 | 8, 10, 5 | `Chk::new` read `ECHK_DEBUG` per body |
+| everything else | ~60 | ~45 | |
+| **total** (busy + wait) | **1,262** | **864** | interning: 2.70M `mk` (352k new) before, 0.83M after; 0.79-0.89M lists (164k new) |
 
-Items and rounds (all chunks): 150k items created (coerce 46.8k, pat 24.4k, method 17.5k, oblig 16.7k, call 11.8k,
-field 8.3k, proj 6.5k, binop 4.8k, pathrel 3.8k, rest 9k). 334k fire attempts, of which 150k finish the item: 55% of
-attempts are an item re-checking inputs that are still unknown. Rounds per chunk before fallback: 5-24 (median 9),
-plus 2-3 per fallback phase; 29 at most in total. Live items per round in one chunk: 1,412 at most in round 1, then
-1140, 737, 576, ... and a long tail of about 120 items that wait for the fallback phases. Per chunk at most 5,326 unify
-steps, 1,739 in one drain, a variable chain of 13, 893 solver calls.
+Without the profile (medians of 5 alternating runs under load): check stage 210 -> 140 ms on 8 threads (workers busy
+975 -> 675 ms summed) and 160 -> 109 ms on 18 threads (busy 1,670 -> 857 ms). What changed, all with byte-identical
+outputs (the 30 M1 binaries and the std hello binary, against the old binary and CPU path against GPU path):
 
-What this means for the GPU (design below): the data-parallel, table-only part of the rounds (unification, the cheap
-item kinds, the scan that decides which items are still waiting) is about 12% of the checker's CPU time (unify 5.4 ms,
-scan 8.0 ms, the table-only kinds about 13 ms of their own time, wait checks of the rest); another 6.5% is generation,
-which interns. Two thirds of the time is the CPU solver, probing and signature instantiation (which
-intern new types and ask T3) plus the per-def param envs, and those stay on the CPU in this design. Moving T4's
-rounds to the GPU can therefore remove at most about an eighth of the work unless the interner and T3 move too.
+- `ECHK_*` debug switches are read once per process (`concorde_check::dbg`), not with `env::var_os` per attempt
+  (a global lock and a scan of the environment each time; about 120 ms summed).
+- `Tcx::fold` (substitution, canonicalization, resolution) keeps its frames, kids and memo in reusable buffers
+  instead of allocating a map and two vectors per node; `Tcx::resolve` of a variable bound to a closed type skips the
+  fold; `Tcx::infer` finds a variable's type by index.
+- Root goals are also cached by their raw arguments (`Solver::raw`: up to 4 arguments plus op, def and env), so the
+  139k repeated roots skip the opaque env, canonicalization and key interning. Valid because those are functions of
+  the arguments and finished root nodes stay cached; `check --sweep` (2..31 threads against 1) and `check --lockstep`
+  still find 0 differing bodies.
+- Typed results no longer clone every `Body`: `part_of` leaves `body` empty and `finish_typed` moves the bodies in.
 
-Root solver goals (`CONCORDE_CHECK_PROF=1`, `Prof::goal_report`): 57,828 calls over 501 distinct (entry point, def)
-pairs. `project Deref::Target` alone is 39.2% (22,647, from autoderef in method probes and field access); then
-`eval ExactSizeIterator` 3.7%, `select Allocator` 3.6%, `eval Iterator` 3.5%, `project FnOnce::Output` 3.5%,
-`project Iterator::Item` 3.2%, `select Iterator` 2.8%, `select Destruct` 2.8%; the top 25 cover 79%. Work per root
-goal as the solver records it (38,533 roots that were not root-cache hits): steps p50 3, p90 9, p99 27, max 229;
-work-queue depth p99 10, max 112; rounds p99 8, max 18; goals created p99 17, max 149. These are the budgets a
-bounded GPU solver for the common shapes would start from, falling back to the CPU solver past them.
+Tried and dropped: a per-worker memo of method probes on closed receivers (keyed by receiver, name, env and the
+body's traits in scope, replaying the probe's fresh variables). It hit 36% of probes and saved about 10 ms summed of
+probe time, which the memo's own cost ate: no measurable change end to end. `inst_sig` results are not cacheable as
+they are: their arguments are fresh inference variables at every call site.
+
+What is left, as a guide for the GPU work: no CPU category dominates any more. The largest are the GPU round trips
+(188), T3 `drive` (107; `Deref::Target` is only 8 of it, see below), typed results (75: per-node resolve, normalize and
+closure completion, interning) and `gen_all` (64). Interning is about 1.6M calls, roughly 50 ms summed.
+
+The selection profile of 2026-12-09 (10,724 bodies, one thread, before any of this) measured the root goals: 57,828
+calls over 501 distinct (entry point, def) pairs, `project Deref::Target` 39.2%, then `eval ExactSizeIterator` 3.7%,
+`select Allocator` 3.6%, `eval Iterator` 3.5%; per root goal that missed the root cache, steps p99 27 (max 229),
+queue depth p99 10 (max 112), goals created p99 17 (max 149).
 
 ### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
 
@@ -258,7 +275,8 @@ must be identical to `exec::run`'s, body for body.
 - **Measured** (std hello scoreboard, all 52,988 bodies, medians of 5, under load from other agents): check stage
   188 ms against 224 for the CPU path on 8 threads, 168 against 233 on 18 (another set, heavier load: 202 / 266 and
   171 / 265). About 30-85 ms of GPU time in 130-450 command buffers (1.43M item records); workers wait for records
-  50-200 ms summed on 8 threads. GPU setup 2-3 ms with the libraries built (they are prewarmed on the boot threads
+  50-200 ms summed on 8 threads. After the CPU overhead cuts of 2026-12-10 ("Check-stage profile" above): 140 ms on
+  8 threads and 109 ms on 18 (the old binary: 210 and 160 in the same alternating runs). GPU setup 2-3 ms with the libraries built (they are prewarmed on the boot threads
   from the driver's start; a cold build takes about 140 ms).
 - **Faults.** A solver panic poisons the worker's interner, which its other chunks share: all its chunks in flight
   are checked again on the CPU path and the worker starts over. A GPU error moves every later round to the twin
@@ -272,7 +290,7 @@ must be identical to `exec::run`'s, body for body.
   Now a const parameter takes the const its impl header matched, and a type in a const position becomes the error
   const (`Tcx::error_const`). `check --sweep` compares `exec::run` on 2..31 threads against 1 thread: 0 bodies differ.
 
-### Next: T3 on the GPU (plan approved 2026-12-10, nothing built yet)
+### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified
 by their whole goal subtree: 88.4% use only TRAIT/EVAL/CANDEVAL/PROJ nodes with impl/env/builtin candidates, no
@@ -306,6 +324,20 @@ Tests as for the item kernels: a kernel-shaped twin (`solve_twin`) whose answer 
 solver's (status, candidate, canonical term, binds) on every root goal of the selection and the std build, GPU equal
 to the twin bit for bit, byte-identical builds. First step: instrument the CPU solver to measure each v1 root's total
 work in those units, and the share of Deref roots whose answer needs no new type.
+
+
+**Status (2026-12-10).** Step 1 is done: `CONCORDE_T3_PROBE=1` (`concorde_ty::solve_cpu::probe`,
+`concorde_check::gpu::t3probe`) logs every solved root goal's work in the fuel units of condition 2, its subtree's
+features and whether its answer needed a new type, and prints a summary per run. Whole std build, 8 workers: 202,264
+root calls, 63,287 solved (the rest root-cache hits); `Deref::Target` 33,621 calls, 23,234 of them root-cache hits,
+10,387 solved (9,388 answer `No`: structs without a `Deref` impl; 998 `Ok`). 99.30% of the solved ones are in the v1
+class and 99.10% need no new type (the term already existed, no binds). Maximum total work of a v1 root: 655 units,
+almost all env clause scans (up to 649 clauses; unify steps at most 6, candidate checks 3, cache probes 3, stack pushes
+2). On the selection: 13,556 solved `Deref` roots, 99.24% without a new type, maximum work 615. But the summed `drive`
+time of all solved roots was about 147 ms of 889 ms of worker time, and of the `Deref` roots about 8 ms: v1 could
+save at most about 1 ms of wall time. The lead stopped v1 there (no twin, no kernel) and redirected the work to the
+whole-build profile and the CPU overhead above. The fuel numbers stay as the starting budgets if T3 moves to the GPU
+later with shapes that pay.
 
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 

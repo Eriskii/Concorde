@@ -144,7 +144,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
-    let prov = Provider { ex: &mut world.ex, refs, dump: &dump, src };
+    let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
     let env = concorde_lower::Env { facts: &p.facts, sworld: &p.sworld, dump: &dump, tcx: p.tcx, user_krate: user };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let lo = concorde_lower::Opts { roots, keep_going: cfg.keep_going };

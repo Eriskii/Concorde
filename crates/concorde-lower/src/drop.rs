@@ -126,7 +126,7 @@ impl Fx<'_, '_, '_> {
     pub fn lower_drop_glue(cx: &mut crate::cx::Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let t = key.def;
         let unsized_ = cx.is_unsized(t);
-        let tb = std::rc::Rc::new(TypedBody::default());
+        let tb = std::sync::Arc::new(TypedBody::default());
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         fx.ret_ty = concorde_ty::consts::ty::UNIT;
         let (p, meta) = if unsized_ {

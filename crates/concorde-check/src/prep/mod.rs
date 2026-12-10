@@ -167,6 +167,7 @@ fn file_map(w: &World, strips: &[String]) -> FileMap {
 }
 
 /// The parts of a `World` that body preparation reads (the expander is passed separately, mutably).
+#[derive(Clone, Copy)]
 pub struct WorldRefs<'a> {
     pub corpus: &'a concorde_resolve::harness::Corpus,
     pub resolved: &'a concorde_resolve::Resolved,

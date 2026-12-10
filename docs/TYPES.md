@@ -368,7 +368,9 @@ resolved yet. Re-measure on a quiet machine before relying on any number here.
    byte-identical (30 M1 + std hello), all 1,415,519 item records equal the twin's, `check --lockstep` 0 diffs.
    Measured (std hello scoreboard, 8 threads, medians of 7 and of 6 alternating runs under the load above): check
    stage 327 / 277 ms with the old blocking loop, 272 / 374 with the new loop at depth 1, 261 / 287 at depth 2;
-   "wait for records" 1,234 / 827, 836 / 1,587, 827 / 883 ms summed. Not resolved; the expected gain on a quiet machine
+   "wait for records" 1,234 / 827, 836 / 1,587, 827 / 883 ms summed; a third set of 10 alternating runs, old loop
+   against depth 2: 278 against 275 ms, wait 898 against 1,007 ms summed (GPU 100% busy throughout). Not resolved: with
+   the GPU saturated by other work, our buffers queue behind it whatever the depth. The expected gain on a quiet machine
    is the CPU-side gap per buffer (encode, commit, wake-up, about 0.1-0.2 ms) times the buffers that found the GPU
    thread busy.
 2. **Typed results on the GPU (`gpu::resolve`, `chk_resolve`; built, off by default).** Measured first: of the

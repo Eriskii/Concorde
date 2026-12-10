@@ -1,6 +1,6 @@
-//! Typed results on the GPU (`docs/TYPES.md`, "Typed results on the GPU"): at a chunk's end every node type is resolved
-//! under the final variable table (`Chk::typed`). The kernel `chk_resolve` (one thread per node) does the part of
-//! `Tcx::resolve` that needs no interning: it follows the variable chain (at most `CHAIN` links, the CPU shortcut's
+//! Typed results on the GPU (`docs/TYPES.md`, "Status of the approved GPU steps", item 2): at a chunk's end every node
+//! type is resolved under the final variable table (`Chk::typed`). The kernel `chk_resolve` (one thread per node) does
+//! the part of `Tcx::resolve` that needs no interning: it follows the variable chain (at most `CHAIN` links, the CPU shortcut's
 //! bound) and stops at a type without variables or at an unbound variable. Everything else is `UNSET` and goes to the
 //! CPU path: a chain that ends in a type with variables inside (a fold, which may intern), a projection (normalized by
 //! the solver), the never type of an expression node (`never_to`), an out-of-range read. Read-only: no type is made,

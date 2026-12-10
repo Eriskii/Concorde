@@ -81,11 +81,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
     let refs = WorldRefs { corpus: &world.corpus, resolved: &world.resolved, ctx: &world.ctx };
-    // With `CONCORDE_ENV_TABLE=1`, the param envs of every def with a body are elaborated meanwhile, on threads of their
-    // own (`concorde_check::gpu::env`; they need only the solver world). Off by default: the table's types shift the
-    // interner's ids, and 3 of the 30 M1 binaries then come out different (same behavior), so something after the
-    // check depends on type id order; and on 8 threads it does not pay (docs/TYPES.md).
-    let env_table = std::env::var_os("CONCORDE_ENV_TABLE").is_some_and(|v| v == "1");
+    // The param envs of every def with a body are elaborated meanwhile, on threads of their own
+    // (`concorde_check::gpu::env`; they need only the solver world). The table shifts the interner's ids; the output
+    // does not depend on them (docs/TYPES.md). `CONCORDE_ENV_TABLE=0` turns it off.
+    let env_table = std::env::var_os("CONCORDE_ENV_TABLE").is_none_or(|v| v != "0");
     let (batch, envs) = {
         let (sw, tcx, facts) = (&p.sworld, &mut p.tcx, &p.facts);
         std::thread::scope(|scope| {

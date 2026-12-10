@@ -260,19 +260,17 @@ std graph 8,087 envs (474,631 clauses, 11,149 contributing defs, 6,266 new types
 thread (197 ms before the de-duplication fix), 45 ms on 8 threads, 35 ms on 18; the bodies' 3,960 envs take
 15-18 ms. With the table, `exec::run` takes 179-180 ms on 1 thread (245-251 without), 50.6 ms on 8 (62.8), 55.7 ms
 on 18 (65.9): more than the env time itself, because bodies that share an env now share solver cache entries.
-Results equal `exec::run`'s except two bodies: `map_windows::{impl#6}::next` (the history dependence above) and
-`core_simd::vector::{impl#5}::partial_cmp`, whose array-length const printed as `{unsupported:?}` before, a const
-list id read in the wrong interner (a pre-existing bug), and prints `{const ..}` with the table. Still on the CPU:
+Results equal `exec::run`'s for every body (`check --envs`; before the const-parameter fix above, two bodies differed: `map_windows::{impl#6}::next` and `core_simd::vector::{impl#5}::partial_cmp`, both reading a type id as a const list id). Still on the CPU:
 per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
 needs the GPU interner (the next step).
 
-In the driver (`concorde scoreboard`, std hello, all 52,988 bodies, under load) the table for every def with a body
-is built during body preparation, on threads of its own (40-52 ms, overlapped). Type check: 8 threads 238-277 ms
-(median 257) against 267-271 (269) without, but preparation slows by about 25 ms; 18 threads 247-255 ms (253) against
-266-280 (268), preparation unchanged. Verdicts are identical (46,755 clean). It is **off by default**
-(`CONCORDE_ENV_TABLE=1`): the table's types shift interner ids, and 3 of the 30 M1 binaries (p05, p07, p11) then
-differ byte-wise while behaving the same, so code after the check depends on type id order. Builds without it are
-byte-identical run to run.
+In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table for every def with a body is built
+during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
+(`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,
+preparation 213 against 201; 18 threads, check 237 against 246, preparation unchanged. Verdicts are identical. The
+table shifts interner ids; the 30 M1 binaries and the std hello binary are byte-identical with and without it. (Before
+the const-parameter fix, 3 M1 binaries changed with the table: the shifted ids changed which list a dangling const id
+read, not any id order in lowering.)
 
 ## T5: const eval
 

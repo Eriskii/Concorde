@@ -61,8 +61,9 @@ pub struct GpuStats {
     pub cmd_buffers: u64,
     pub submits: u64,
     pub items: u64,
-    /// Time workers spent waiting for records (summed over workers).
+    /// Time workers spent waiting for records, and working (CPU drains, fires, uploads), summed over workers.
     pub wait_ms: f64,
+    pub cpu_ms: f64,
     /// Chunks checked on the CPU path instead (a solver panic in a worker).
     pub cpu_chunks: usize,
     /// The first GPU error; every round after it was decided on the CPU (the results are complete either way).
@@ -691,7 +692,7 @@ pub fn run_typed_gpu(
     let out: Mutex<Vec<Option<ChunkOut>>> = Mutex::new((0..cs.len()).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let panics = AtomicUsize::new(0);
-    let recs: Mutex<Vec<(Record, f64, usize)>> = Mutex::new(vec![]);
+    let recs: Mutex<Vec<(Record, f64, f64, usize)>> = Mutex::new(vec![]);
     let t1 = Instant::now();
     let mut err = None;
     {
@@ -741,8 +742,10 @@ pub fn run_typed_gpu(
                             cpu_chunks: 0,
                             dry: false,
                         };
+                        let t = Instant::now();
                         wk.run();
-                        recs.lock().unwrap().push((std::mem::take(&mut wk.rec), wk.wait_ms, wk.cpu_chunks));
+                        let busy = t.elapsed().as_secs_f64() * 1e3 - wk.wait_ms;
+                        recs.lock().unwrap().push((std::mem::take(&mut wk.rec), wk.wait_ms, busy, wk.cpu_chunks));
                     })
                     .expect("checker thread");
             }
@@ -798,9 +801,10 @@ pub fn run_typed_gpu(
     gs.error = err;
     let check_ms = t1.elapsed().as_secs_f64() * 1e3;
     let mut rec = Record::default();
-    for (r, wait, cpu) in recs.into_inner().unwrap() {
+    for (r, wait, busy, cpu) in recs.into_inner().unwrap() {
         rec.merge(&r);
         gs.wait_ms += wait;
+        gs.cpu_ms += busy;
         gs.cpu_chunks += cpu;
     }
     rec.gpu_ms = gs.gpu_ms;

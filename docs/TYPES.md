@@ -272,6 +272,41 @@ must be identical to `exec::run`'s, body for body.
   Now a const parameter takes the const its impl header matched, and a type in a const position becomes the error
   const (`Tcx::error_const`). `check --sweep` compares `exec::run` on 2..31 threads against 1 thread: 0 bodies differ.
 
+### Next: T3 on the GPU (plan approved 2026-12-10, nothing built yet)
+
+Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified
+by their whole goal subtree: 88.4% use only TRAIT/EVAL/CANDEVAL/PROJ nodes with impl/env/builtin candidates, no
+cycle, at most 32 steps / 32 goals / queue 16; 9.9% contain NORM, 0.65% exceed that fuel, 0.4% have a cycle, 0.3%
+overflow/depth/unsupported, 0.3% object or auto candidates. `project Deref::Target` is 54% of the non-cached roots,
+99.4% of them in that class.
+
+Integration: after the item kernels of a lockstep round, a pass emits the root goals CPU-verdict items are about to
+ask (deduplicated by canonical key), the GPU answers them, and the worker puts the answers into its solver's root
+cache before its CPU fires (safe because answers are a function of the goal and env; the tests check equality).
+The lead's conditions, all required before any of it runs on the GPU:
+
+1. v1 scope: `Deref::Target` projections plus the TRAIT/EVAL subgoals they spawn, impl/env/builtin candidates only.
+   Other shapes only after v1 is merged, measured, and pays.
+2. One total fuel counter per thread, decremented by every inner iteration (unify steps, candidate checks, env clause
+   scans, cache probes, stack pushes), FALLBACK at zero; set from the measured maximum total work of any v1 root over
+   the whole build, times 2. Per-loop caps stay too.
+3. State the per-thread worst case (fuel x cost per unit) and the per-command-buffer worst case with every thread
+   out of fuel; size goals per buffer so that stays under 50 ms (start at 4k goals per buffer).
+4. No shared mutable cache inside a dispatch: each thread writes only its own output slot; answers are merged on the
+   CPU or before the next dispatch.
+5. Cycles: a new goal equal to one on the thread's stack is a FALLBACK.
+6. Audit every loop of the concorde-ty interner kernels before feeding them solver-made inputs (`node_alive` in
+   `common.metal` has a fuel-less `while (true)`); add fuel and status words, prove with a twin. If that is large,
+   start with the Deref goals whose answer needs no new type, and report that rate.
+7. A fuel-exhaustion test with tiny fuel on tiny inputs (`CONCORDE_GPU_MAX_MS=100`) exercising FALLBACK and the
+   status words on the GPU.
+8. On by default only if the check stage gets faster end to end with byte-identical outputs.
+
+Tests as for the item kernels: a kernel-shaped twin (`solve_twin`) whose answer is FALLBACK or exactly the CPU
+solver's (status, candidate, canonical term, binds) on every root goal of the selection and the std build, GPU equal
+to the twin bit for bit, byte-identical builds. First step: instrument the CPU solver to measure each v1 root's total
+work in those units, and the share of Deref roots whose answer needs no new type.
+
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 
 The profile's largest item (24%) was `Solver::env_of_def` per body: every fn re-elaborated its parents'

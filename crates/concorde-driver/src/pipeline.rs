@@ -166,13 +166,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         ) {
             Ok((r, rec, gs)) => {
                 sc.notes.push(format!(
-                    "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items), setup {:.1} ms, \
-                     workers waited {:.1} ms summed, {} chunks redone on the CPU{}",
+                    "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \
+                     setup {:.1} ms, workers busy {:.1} ms and waiting {:.1} ms summed, {} chunks redone on the CPU{}",
                     gs.gpu_ms,
                     gs.cmd_buffers,
                     gs.submits,
                     gs.items,
+                    rec.rounds,
                     gs.setup_ms,
+                    gs.cpu_ms,
                     gs.wait_ms,
                     gs.cpu_chunks,
                     gs.error.map(|e| format!(", GPU error (rest decided on the CPU): {e}")).unwrap_or_default()

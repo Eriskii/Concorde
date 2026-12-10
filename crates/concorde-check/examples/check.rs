@@ -122,7 +122,12 @@ fn real_main() {
             nodes as f64 / (r.wall_ms / 1e3)
         );
         if concorde_check::gpu::prof::enabled() {
-            eprintln!("[check] {threads} threads {}", concorde_check::gpu::prof::take().report());
+            let pr = concorde_check::gpu::prof::take();
+            eprintln!("[check] {threads} threads {}", pr.report());
+            eprintln!(
+                "[check] {}",
+                pr.goal_report(25, &|d| p.facts.paths.get(d as usize).cloned().unwrap_or_default())
+            );
         }
         if threads != 1 || arg("--threads", 16) == 1 {
             report(&p, &r, &ob);

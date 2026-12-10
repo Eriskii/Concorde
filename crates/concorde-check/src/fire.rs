@@ -71,6 +71,7 @@ impl Chk<'_> {
         self.stats.solver_calls += 1;
         let sol = {
             let _p = prof::span(sp::SOLVE_PROJ);
+            prof::goal(sp::SOLVE_PROJ, item);
             self.s.project(item, &r, env)
         };
         match sol.ans.status {
@@ -89,6 +90,7 @@ impl Chk<'_> {
         self.stats.solver_calls += 1;
         let sol = {
             let _p = prof::span(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT });
+            prof::goal(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT }, trait_def);
             if self.use_eval { self.s.eval(trait_def, &r, env) } else { self.s.select(trait_def, &r, env) }
         };
         if sol.ans.status == Status::Ok && apply {

@@ -71,6 +71,10 @@ pub struct Prof {
     pub rounds: [u64; 3],
     pub live_items: [u64; 3],
     pub chunks: u64,
+    /// Root solver goals by entry point (`sp::SOLVE_*`) and trait or item def.
+    pub goals: std::collections::HashMap<(usize, u32), u64>,
+    /// Steps, queue depth and rounds per root goal, as the solver recorded them (`Stats::log`).
+    pub roots: Vec<[u32; 4]>,
 }
 
 impl Default for Prof {
@@ -84,6 +88,8 @@ impl Default for Prof {
             rounds: [0; 3],
             live_items: [0; 3],
             chunks: 0,
+            goals: Default::default(),
+            roots: vec![],
         }
     }
 }
@@ -175,6 +181,20 @@ pub fn round(phase: u8, live: u32) {
     });
 }
 
+/// Records one root goal of entry point `op` on `def`.
+pub fn goal(op: usize, def: u32) {
+    if enabled() {
+        LOCAL.with(|l| *l.borrow_mut().p.goals.entry((op, def)).or_insert(0) += 1);
+    }
+}
+
+/// Adds a solver's per-root log (`Stats::log`) to this thread's counters.
+pub fn roots(log: &[[u32; 4]]) {
+    if enabled() {
+        LOCAL.with(|l| l.borrow_mut().p.roots.extend_from_slice(log));
+    }
+}
+
 pub fn chunk() {
     if enabled() {
         LOCAL.with(|l| l.borrow_mut().p.chunks += 1);
@@ -205,6 +225,10 @@ pub fn flush() {
         t.live_items[ph] += p.live_items[ph];
     }
     t.chunks += p.chunks;
+    for (k, v) in p.goals {
+        *t.goals.entry(k).or_insert(0) += v;
+    }
+    t.roots.extend_from_slice(&p.roots);
 }
 
 /// Takes the global total (and resets it).
@@ -217,6 +241,48 @@ fn name(i: usize) -> String {
 }
 
 impl Prof {
+    /// Root goals by entry point and def (top `n`, named by `name`), and percentiles of the per-root solver work.
+    pub fn goal_report(&self, n: usize, name: &dyn Fn(u32) -> String) -> String {
+        let total: u64 = self.goals.values().sum();
+        let mut v: Vec<(&(usize, u32), &u64)> = self.goals.iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(*x.1));
+        let mut out = format!("root goals {total}, {} distinct (entry point, def):\n", v.len());
+        let mut acc = 0;
+        for ((op, d), c) in v.into_iter().take(n) {
+            acc += c;
+            out += &format!(
+                "  {:>6} {:>5.1}% (cum {:>5.1}%) {:<16} {}\n",
+                c,
+                100.0 * *c as f64 / total.max(1) as f64,
+                100.0 * acc as f64 / total.max(1) as f64,
+                sp::NAMES[*op],
+                name(*d)
+            );
+        }
+        let q = |col: usize, p: f64| {
+            let mut x: Vec<u32> = self.roots.iter().map(|r| r[col]).collect();
+            x.sort_unstable();
+            if x.is_empty() { 0 } else { x[((x.len() - 1) as f64 * p) as usize] }
+        };
+        out += &format!(
+            "  per root ({} roots): steps p50 {} p90 {} p99 {} max {} | queue p50 {} p99 {} max {} | rounds p99 {} max {} \
+             | goals p99 {} max {}\n",
+            self.roots.len(),
+            q(0, 0.5),
+            q(0, 0.9),
+            q(0, 0.99),
+            q(0, 1.0),
+            q(1, 0.5),
+            q(1, 0.99),
+            q(1, 1.0),
+            q(2, 0.99),
+            q(2, 1.0),
+            q(3, 0.99),
+            q(3, 1.0)
+        );
+        out
+    }
+
     pub fn report(&self) -> String {
         let total: u64 = self.excl_ns.iter().sum();
         let mut out = format!(

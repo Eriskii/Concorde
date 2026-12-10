@@ -127,6 +127,9 @@ pub fn run(
             }
             out.lock().unwrap().push((c, done, st));
         }
+        if let Some(s) = &solver {
+            prof::roots(&s.stats.log);
+        }
         prof::flush();
     });
     let wall = t0.elapsed().as_secs_f64() * 1e3;

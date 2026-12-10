@@ -175,6 +175,14 @@ which interns. Two thirds of the time is the CPU solver, probing and signature i
 intern new types and ask T3) plus the per-def param envs, and those stay on the CPU in this design. Moving T4's
 rounds to the GPU can therefore remove at most about an eighth of the work unless the interner and T3 move too.
 
+Root solver goals (`CONCORDE_CHECK_PROF=1`, `Prof::goal_report`): 57,828 calls over 501 distinct (entry point, def)
+pairs. `project Deref::Target` alone is 39.2% (22,647, from autoderef in method probes and field access); then
+`eval ExactSizeIterator` 3.7%, `select Allocator` 3.6%, `eval Iterator` 3.5%, `project FnOnce::Output` 3.5%,
+`project Iterator::Item` 3.2%, `select Iterator` 2.8%, `select Destruct` 2.8%; the top 25 cover 79%. Work per root
+goal as the solver records it (38,533 roots that were not root-cache hits): steps p50 3, p90 9, p99 27, max 229;
+work-queue depth p99 10, max 112; rounds p99 8, max 18; goals created p99 17, max 149. These are the budgets a
+bounded GPU solver for the common shapes would start from, falling back to the CPU solver past them.
+
 ### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
 
 The CPU checker stays the authority; the GPU takes the parts of each round that are pure table work, and the result

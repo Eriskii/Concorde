@@ -88,6 +88,11 @@ pub fn complete_closures(tcx: &mut Tcx, t: u32, map: &FxMap<u32, (u32, u32)>, me
 
 impl Chk<'_> {
     pub fn typed(&mut self) -> Vec<TypedBody> {
+        self.typed_with(true)
+    }
+
+    /// `typed`; without `clone_bodies` each result's `body` is left empty for the caller to move the body in.
+    pub fn typed_with(&mut self, clone_bodies: bool) -> Vec<TypedBody> {
         // Closure upvar tuples, inner closures first.
         let mut gs: Vec<u32> = self.cl_info.keys().copied().collect();
         gs.sort_by_key(|&g| {
@@ -135,7 +140,8 @@ impl Chk<'_> {
         for bi in 0..self.bodies.len() {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
-            let mut tb = TypedBody { body: self.bodies[bi].clone(), def: self.bi[bi].def, unsupported: self.bi[bi].unsupported.clone(), ..Default::default() };
+            let body = if clone_bodies { self.bodies[bi].clone() } else { Default::default() };
+            let mut tb = TypedBody { body, def: self.bi[bi].def, unsupported: self.bi[bi].unsupported.clone(), ..Default::default() };
             tb.ty = vec![0; len];
             tb.pexp = vec![0; len];
             tb.bm = vec![255; len];

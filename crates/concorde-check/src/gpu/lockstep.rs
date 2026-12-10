@@ -828,7 +828,7 @@ pub fn run_typed_gpu(
     rec.gpu_ms = gs.gpu_ms;
     rec.batches = gs.cmd_buffers;
     let all: Vec<ChunkOut> = out.into_inner().unwrap().into_iter().map(|s| s.expect("chunk not checked")).collect();
-    let tr = finish_typed(w, tcx, bodies.len(), all, threads, check_ms, gs.setup_ms, panics.load(Ordering::Relaxed));
+    let tr = finish_typed(w, tcx, bodies, all, threads, check_ms, gs.setup_ms, panics.load(Ordering::Relaxed));
     if super::t3probe::enabled() {
         eprint!("{}", super::t3probe::report(&super::t3probe::take(), lang.deref_target));
     }

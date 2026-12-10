@@ -180,6 +180,7 @@ pub fn note_drain(chk: &mut Chk, o: &DrainOut, rec: &mut Record) {
 
 impl Backend for Twin {
     fn drain(&mut self, chk: &mut Chk, rec: &mut Record) {
+        let _p = prof::span(prof::sp::DRAIN);
         let mut stack = std::mem::take(&mut chk.inf.eqs);
         let mut o = DrainOut::default();
         let tys = Tys { ents: &chk.s.tcx.ents, pool: &chk.s.tcx.pool };
@@ -225,6 +226,7 @@ impl Stepper {
 
     /// Starts a round: drains (on the CPU, the kernel-shaped drain) and lists the live items.
     pub fn begin(&mut self, chk: &mut Chk, be: &mut dyn Backend, rec: &mut Record) {
+        let _p = prof::span(prof::sp::BEGIN);
         debug_assert!(!self.finished && self.r < MAX_ROUNDS);
         be.drain(chk, rec);
         self.live.clear();
@@ -240,6 +242,7 @@ impl Stepper {
 
     /// Finishes the round begun last with one record per live item.
     pub fn end(&mut self, chk: &mut Chk, w: &WaveCx, outs: &[Out], be: &mut dyn Backend, rec: &mut Record) {
+        let _p = prof::span(prof::sp::END);
         let mut fired = 0u32;
         for (j, &i) in self.live.iter().enumerate() {
             let i = i as usize;
@@ -326,8 +329,15 @@ impl Default for Stepper {
 /// `gen_all` and the chunk's flat tables (what `Chk::run` does before its rounds).
 pub fn prepare(chk: &mut Chk) -> FlatAst {
     prof::chunk();
-    chk.define_opaque_returns();
-    chk.gen_all();
+    {
+        let _p = prof::span(prof::sp::OPAQUE);
+        chk.define_opaque_returns();
+    }
+    {
+        let _p = prof::span(prof::sp::GEN);
+        chk.gen_all();
+    }
+    let _p = prof::span(prof::sp::FLAT);
     let mut ast = FlatAst::default();
     for b in &chk.bodies {
         ast.push_body(chk.f, b);

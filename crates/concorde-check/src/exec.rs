@@ -239,8 +239,15 @@ pub(crate) struct Part {
 
 /// The typed results of a checked chunk, with their verdicts and the delta of new types (`chk.s` holds the types).
 pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base) -> Part {
-    let mut typed = chk.typed();
-    let verdicts: Vec<Verdict> = typed.iter().map(|tb| verdict(&chk.s.tcx, tb)).collect();
+    let mut typed = {
+        let _p = prof::span(sp::TYPED);
+        chk.typed()
+    };
+    let verdicts: Vec<Verdict> = {
+        let _p = prof::span(sp::VERDICT);
+        typed.iter().map(|tb| verdict(&chk.s.tcx, tb)).collect()
+    };
+    let _p = prof::span(sp::EXPORT);
     let mut ex = Export::new(&chk.s.tcx, base);
     for tb in typed.iter_mut() {
         ex.body(tb);

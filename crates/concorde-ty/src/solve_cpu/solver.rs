@@ -8,6 +8,7 @@
 
 use super::consts::{MAX_DEPTH, STEP_BUDGET};
 use super::goal::*;
+use super::span;
 use super::stats::Stats;
 use super::tcx::{FxMap, Tcx};
 use super::world::World;
@@ -248,6 +249,7 @@ impl<'w> Solver<'w> {
             self.probe_hit(key);
             return root;
         }
+        let _s = span::span(span::k::DRIVE);
         self.probe_begin();
         self.tick(super::probe::unit::PROBE, 1);
         self.tick(super::probe::unit::PUSH, 1);
@@ -333,11 +335,18 @@ impl<'w> Solver<'w> {
 
     fn root_goal(&mut self, op: u32, def: u32, elems: &[u32], env: u32) -> Solution {
         let env0 = env;
-        let env = self.env_with_opaques(env, elems);
+        let env = {
+            let _s = span::span(span::k::OPAQUE_ENV);
+            self.env_with_opaques(env, elems)
+        };
         if env != env0 {
             self.mark_next_root(super::probe::rf::OPAQUE);
         }
-        let (canon, vars) = self.tcx.canonicalize(elems);
+        let (canon, vars) = {
+            let _s = span::span(span::k::CANON);
+            self.tcx.canonicalize(elems)
+        };
+        let _s = span::span(span::k::KEY);
         let list = self.tcx.intern_list(&canon);
         let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));
         self.last_taint = self.nodes[g as usize].taint;
@@ -361,8 +370,15 @@ impl<'w> Solver<'w> {
 
     /// Normalizes every alias in `ty`.
     pub fn normalize(&mut self, ty: u32, env: u32) -> Solution {
-        let env = self.env_with_opaques(env, &[ty]);
-        let (canon, vars) = self.tcx.canonicalize(&[ty]);
+        let env = {
+            let _s = span::span(span::k::OPAQUE_ENV);
+            self.env_with_opaques(env, &[ty])
+        };
+        let (canon, vars) = {
+            let _s = span::span(span::k::CANON);
+            self.tcx.canonicalize(&[ty])
+        };
+        let _s = span::span(span::k::KEY);
         let g = self.drive(Key([op::NORM << 24, canon[0], env, 0]));
         Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
     }
@@ -372,6 +388,7 @@ impl<'w> Solver<'w> {
         if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
             return Vec::new();
         }
+        let _s = span::span(span::k::UNCANON);
         let b = self.tcx.list(s.ans.binds).to_vec();
         let mut out = Vec::new();
         for (k, &t) in b.iter().enumerate() {
@@ -384,6 +401,7 @@ impl<'w> Solver<'w> {
 
     /// The `term` of a projection or norm solution in the caller's variable numbering.
     pub fn term(&mut self, s: &Solution) -> u32 {
+        let _s = span::span(span::k::UNCANON);
         self.tcx.uncanon(s.ans.term, &s.vars)
     }
 }

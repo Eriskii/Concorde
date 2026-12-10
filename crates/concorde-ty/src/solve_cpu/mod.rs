@@ -19,6 +19,7 @@ pub mod oracle;
 pub mod probe;
 mod resolve;
 pub mod solver;
+pub mod span;
 mod stats;
 mod step_cand;
 mod step_proj;

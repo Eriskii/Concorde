@@ -71,6 +71,8 @@ pub struct Tcx {
     lmap: FxMap<Vec<u32>, u32>,
     /// Entries added after construction (the GPU made `ents.len() - added`).
     pub added: usize,
+    /// Buffers `fold` reuses.
+    pub(crate) scratch: super::fold::FoldScratch,
 }
 
 impl Tcx {
@@ -83,6 +85,7 @@ impl Tcx {
             tmap: FxMap::default(),
             lmap: FxMap::default(),
             added: 0,
+            scratch: Default::default(),
         };
         t.tmap.reserve(n);
         for id in 1..n {
@@ -134,9 +137,12 @@ impl Tcx {
         if elems.is_empty() {
             return EMPTY_LIST;
         }
+        let _s = super::span::span2(super::span::k::INTERN);
         if let Some(&id) = self.lmap.get(elems) {
+            super::span::count_intern(true, false);
             return id;
         }
+        super::span::count_intern(true, true);
         self.pool.push(elems.len() as u32);
         let id = self.pool.len() as u32;
         self.pool.extend_from_slice(elems);
@@ -222,9 +228,12 @@ impl Tcx {
 
     /// Finds or creates the type `(kind, a, b)`.
     pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        let _s = super::span::span2(super::span::k::INTERN);
         if let Some(&id) = self.tmap.get(&(kind, a, b)) {
+            super::span::count_intern(false, false);
             return id;
         }
+        super::span::count_intern(false, true);
         let f = self.flags_for(kind, a, b);
         let id = self.ents.len() as u32;
         self.ents.push([kind, a, b, f]);

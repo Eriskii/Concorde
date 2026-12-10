@@ -49,6 +49,33 @@ fn main() {
         r.status.as_slice()[st::DUPLICATES],
         r.status.as_slice()[st::OVERFLOW]
     );
+    {
+        // Header paths left unresolved (not counting type-relative remainders), and those of bodies no record replaced;
+        // `CONCORDE_FRONT_UNRESOLVED=N` lists the N most common texts.
+        use concorde_resolve::consts::pf;
+        let st = &f.staged;
+        let text = |nd: u32| {
+            let (a, b) = (st.tok_lo.as_slice()[nd as usize] as usize, st.tok_hi.as_slice()[nd as usize] as usize);
+            (a..b.min(a + 24))
+                .map(|i| String::from_utf8_lossy(f.ex.src.text(f.ex.toks.lo[i], f.ex.toks.hi[i])))
+                .collect()
+        };
+        let bad: Vec<(u32, u32)> =
+            r.paths().into_iter().filter(|p| p.2 & (pf::UNRESOLVED | pf::IN_BODY) != 0).map(|p| (p.0, p.2)).collect();
+        let in_body = bad.iter().filter(|p| p.1 & pf::IN_BODY != 0).count();
+        println!("header paths unresolved: {} ({in_body} in bodies without a record)", bad.len());
+        if let Some(top) = std::env::var("CONCORDE_FRONT_UNRESOLVED").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let mut hist: std::collections::HashMap<String, usize> = Default::default();
+            for &(nd, _) in &bad {
+                *hist.entry(text(nd)).or_default() += 1;
+            }
+            let mut v: Vec<(String, usize)> = hist.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            for (t, c) in v.iter().take(top) {
+                println!("  unresolved {c:>5} {t}");
+            }
+        }
+    }
     if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
         for r in &f.ex.stats {
             println!("round {r:?}");

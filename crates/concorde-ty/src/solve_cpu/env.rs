@@ -1,5 +1,5 @@
-//! Param envs from predicate rows: the where-clauses of a def and its parents, plus `Self: Trait` inside a trait,
-//! elaborated with supertraits.
+//! Param envs from predicate rows: the where-clauses of a def and its generics parents (`World::generics_parent`), plus
+//! `Self: Trait` inside a trait, elaborated with supertraits.
 
 use super::goal::*;
 use super::solver::Solver;
@@ -8,7 +8,7 @@ use crate::consts::{pk, ty};
 use concorde_resolve::consts::dk;
 
 impl Solver<'_> {
-    /// The param env of `def`: its own and its parents' where-clauses and bounds, elaborated.
+    /// The param env of `def`: its own and its generics parents' where-clauses and bounds, elaborated.
     pub fn env_of_def(&mut self, def: u32) -> u32 {
         if let Some(&e) = self.w.env_of.get(&def) {
             return e + 1;
@@ -134,5 +134,48 @@ impl Solver<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::world::{DefInfo, Pred, World};
+    use super::super::{Solver, Tcx};
+    use super::*;
+    use crate::consts::{NONE, tk};
+    use crate::interner::TyView;
+
+    /// `impl<T, const N: usize> S<T, N> where T: A { fn m() { fn inner<T, U: B, const M: usize>() {} } }`: the method
+    /// extends the impl's generics, the inner fn starts afresh. Its env is `U: B` alone, not the impl's `T: A`, whose
+    /// parameter index would name the inner fn's `U` (that mix-up put a const into a trait goal's self type and panicked
+    /// the solver in `Tcx::kind`).
+    #[test]
+    fn items_inside_bodies_do_not_extend_the_enclosing_generics() {
+        let mut tcx = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let (p0, p1) = (tcx.mk(tk::PARAM, 0, 0), tcx.mk(tk::PARAM, 1, 0));
+        let (on_p0, on_p1) = (tcx.intern_list(&[p0]), tcx.intern_list(&[p1]));
+        let def = |kind, parent| DefInfo { kind, parent, ..Default::default() };
+        // 0 mod, 1 impl, 2 method, 3 inner fn, 4 trait A, 5 trait B.
+        let mut w = World {
+            defs: vec![
+                def(dk::MOD, NONE),
+                def(dk::IMPL, 0),
+                def(dk::ASSOC_FN, 1),
+                def(dk::FN, 2),
+                def(dk::TRAIT, 0),
+                def(dk::TRAIT, 0),
+            ],
+            gen_total: vec![0, 2, 2, 3, 1, 1],
+            gen_own: vec![0, 2, 0, 3, 1, 1],
+            pred_first: vec![0, 0, 1, 1, 2, 2],
+            pred_count: vec![0, 1, 0, 1, 0, 0],
+            ..Default::default()
+        };
+        let pred = |a, b| Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a, b };
+        w.preds = vec![pred(on_p0, 4), pred(on_p1, 5)];
+        assert_eq!((w.generics_parent(2), w.generics_parent(1), w.generics_parent(3)), (1, NONE, NONE));
+        let mut s = Solver::new(&w, tcx);
+        assert_eq!(s.env_clauses(2), vec![Clause::Trait { trait_def: 4, args: on_p0 }]);
+        assert_eq!(s.env_clauses(3), vec![Clause::Trait { trait_def: 5, args: on_p1 }]);
     }
 }

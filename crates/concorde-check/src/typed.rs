@@ -88,11 +88,12 @@ pub fn complete_closures(tcx: &mut Tcx, t: u32, map: &FxMap<u32, (u32, u32)>, me
 
 impl Chk<'_> {
     pub fn typed(&mut self) -> Vec<TypedBody> {
-        self.typed_with(true)
+        self.typed_with(true, None)
     }
 
-    /// `typed`; without `clone_bodies` each result's `body` is left empty for the caller to move the body in.
-    pub fn typed_with(&mut self, clone_bodies: bool) -> Vec<TypedBody> {
+    /// `typed`; without `clone_bodies` each result's `body` is left empty for the caller to move the body in. `pre`:
+    /// node types the GPU resolved already (`gpu::resolve`; `UNSET` where the CPU path has to run).
+    pub fn typed_with(&mut self, clone_bodies: bool, pre: Option<&crate::gpu::resolve::Pre>) -> Vec<TypedBody> {
         // Closure upvar tuples, inner closures first.
         let mut gs: Vec<u32> = self.cl_info.keys().copied().collect();
         gs.sort_by_key(|&g| {
@@ -153,18 +154,32 @@ impl Chk<'_> {
             for l in 0..len {
                 let g = base + l;
                 if self.ty[g] != UNSET {
-                    let mut t = self.resolve(self.ty[g]);
-                    if self.kind(t) == tk::NEVER {
-                        if let Some(&to) = self.never_to.get(&(g as u32)) {
-                            t = self.resolve(to);
+                    let t = match pre.map(|p| p.ty[g]) {
+                        Some(x) if x != UNSET && !crate::dbg::on(crate::dbg::RESOLVE) => x,
+                        p => {
+                            let mut t = self.resolve(self.ty[g]);
+                            if self.kind(t) == tk::NEVER
+                                && let Some(&to) = self.never_to.get(&(g as u32))
+                            {
+                                t = self.resolve(to);
+                            }
+                            let t = self.norm_now(bi, t);
+                            crate::gpu::resolve::check(p, t);
+                            t
                         }
-                    }
-                    let t = self.norm_now(bi, t);
+                    };
                     tb.ty[l] = complete_closures(&mut self.s.tcx, t, &map, &mut memo);
                 }
                 if self.pexp[g] != UNSET {
-                    let t = self.resolve(self.pexp[g]);
-                    let t = self.norm_now(bi, t);
+                    let t = match pre.map(|p| p.pexp[g]) {
+                        Some(x) if x != UNSET && !crate::dbg::on(crate::dbg::RESOLVE) => x,
+                        p => {
+                            let t = self.resolve(self.pexp[g]);
+                            let t = self.norm_now(bi, t);
+                            crate::gpu::resolve::check(p, t);
+                            t
+                        }
+                    };
                     tb.pexp[l] = complete_closures(&mut self.s.tcx, t, &map, &mut memo);
                 }
                 tb.bm[l] = self.bm[g];

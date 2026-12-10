@@ -240,10 +240,11 @@ pub(crate) struct Part {
 }
 
 /// The typed results of a checked chunk, with their verdicts and the delta of new types (`chk.s` holds the types).
-pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base) -> Part {
+/// `pre`: the chunk's node types as `gpu::resolve` resolved them.
+pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base, pre: Option<&crate::gpu::resolve::Pre>) -> Part {
     let mut typed = {
         let _p = prof::span(sp::TYPED);
-        chk.typed_with(false)
+        chk.typed_with(false, pre)
     };
     let verdicts: Vec<Verdict> = {
         let _p = prof::span(sp::VERDICT);
@@ -315,7 +316,10 @@ fn attempt_typed<'w>(
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut chk = Chk::new(f, w, s, lang, refs);
         chk.run();
-        let part = part_of(&mut chk, idx, base);
+        let twin = crate::dbg::on(crate::dbg::RESOLVE_TWIN)
+            .then(|| crate::gpu::resolve::twin_pre(&chk.s.tcx.ents, &chk.inf.ivar, &chk.ty, &chk.pexp));
+        let pre = twin.as_ref().map(|(ty, pexp)| crate::gpu::resolve::Pre { ty, pexp });
+        let part = part_of(&mut chk, idx, base, pre.as_ref());
         let st = chk.stats.clone();
         (part, st, chk.into_solver())
     }));
@@ -401,6 +405,11 @@ pub(crate) fn finish_typed(
     setup_ms: f64,
     panics: usize,
 ) -> TypedRun {
+    if crate::dbg::on(crate::dbg::RESOLVE) {
+        let m = &crate::gpu::resolve::MISMATCH;
+        let (bad, all) = (m[0].load(Ordering::Relaxed), m[1].load(Ordering::Relaxed));
+        eprintln!("[check] resolve: {all} precomputed node types compared with the CPU path, {bad} differ");
+    }
     let chunks = all.len();
     let n = bodies.len();
     let t = Instant::now();

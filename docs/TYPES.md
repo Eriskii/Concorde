@@ -246,10 +246,38 @@ must be identical to `exec::run`'s, body for body.
   255-267 ms for `exec::run` on one thread. A serial drain on a GPU thread and a round trip per chunk and round are
   both losses; `gpu::lockstep` fixes both.
 
-### The check stage on the GPU (`gpu::lockstep`, default since 2026-12-10)
+### The check stage on the GPU (`gpu::lockstep`; off by default again since the M2 merge, `CONCORDE_CHECK_GPU=1`)
 
-`run_typed_gpu` is `exec::run_typed` with every chunk's rounds split at the GPU; the driver uses it unless
-`CONCORDE_CHECK_GPU=0` (and falls back to `run_typed` when no GPU context can be made).
+`run_typed_gpu` is `exec::run_typed` with every chunk's rounds split at the GPU; the driver uses it with
+`CONCORDE_CHECK_GPU=1` (and falls back to `run_typed` when no GPU context can be made). It was the default from
+2026-12-10 until the M2 typing rules landed on the CPU only (lead's decision, 2026-12-10).
+
+- **Equality after M2 (2026-12-10).** The M2 rules (ambiguous answers' bindings applied, operators with several impls
+  keeping their obligation, waits on a stuck autoderef chain, closure returns, const variables and const arguments,
+  `Self` constructors, diverging-variable fallback) changed `Infer::drain`, `Chk::run`'s phases and the rules of seven
+  item kinds, so the GPU path had drifted (std hello 93.6% clean against 97.5%). Restored, as a first safe step:
+  `Stepper` calls the same `Chk::fallback` and `Chk::settle_consts` as `Chk::run`; the lockstep and twin backends drain
+  with `Infer::drain` itself (the kernel-shaped `unify::drain` / `chk_drain` predate const variables; the one-chunk
+  Metal backend keeps its GPU drain only for chunks without const variables); and the records of the kinds whose rule
+  changed (`driver::STALE`: coerce, obligation, path-relative, method, index, binary and assignment operators) are
+  ignored, the CPU rule fires instead. Check: std hello, the 30 M1 and the 16 building M2 programs byte-identical
+  between the CPU and the GPU path; `check --lockstep`, `--sweep` and `--twin` 0 bodies differ; `tests/gpu_twin.rs`
+  passes. Then the port: of the seven kinds only coercions changed where the kernels decide (a never-to-any into an
+  unknown target now records a diverging variable: CPU; an unknown target waits only when the source could coerce:
+  `may_coerce`; `&?X` to `&dyn`/`&[T]` waits in phase 0), now in `rules::fire_coerce` and `check_rules.metal`; the
+  others changed only past the points where the kernels answer (method and obligation `WAIT`s come first, index and
+  operator `DONE`s never reach the new waits and trait paths, path-relative items always go to the CPU). `STALE` is
+  empty again. Twin: `check --twin` 0 bodies differ; GPU at `CONCORDE_GPU_MAX_MS=100` on 2 and 30 bodies, then the
+  selection (316,223 records) and the std build (1,399,429 records), 0 differ from the twin; std hello, M1 and M2
+  byte-identical between the paths. The drain stays `Infer::drain` (its twin `unify::drain` lacks const variables).
+- **GPU path against CPU path after M2 (measured 2026-12-10, std hello, 8 threads, medians of 6 alternating runs, the
+  GPU 92-100% busy with other processes).** CPU path (`run_typed`, the default) 121 ms; GPU path 257 ms at depth 2 and
+  278 at depth 1. Without the GPU wait it would still not win: its workers are busy 923 ms summed, more than the CPU
+  path's whole check (98 ms x 8, about 790 ms). The lockstep's own CPU work (flat AST, node tables, slot copies,
+  applying records, the extra round structure) costs more than the item decisions the kernels take over, which are
+  mostly `WAIT`s, cheap on the CPU. So the GPU path stays off by default and the two approved steps below stay paused:
+  neither can make it beat 120 ms while that overhead stands. What would: deciding whole rounds on the GPU without a
+  per-round host apply, or moving the solver-bound CPU fires (method, obligation, call) instead of the cheap ones.
 
 - **Workers and slots.** Each CPU worker owns a solver and keeps up to `2 * window` chunks in flight (window 12,
   `CONCORDE_CHECK_GPU_WINDOW`) in two groups; a chunk stays on its worker (its types are in that worker's interner)
@@ -260,8 +288,11 @@ must be identical to `exec::run`'s, body for body.
   which is submitted; the worker serves its other group meanwhile, then `end`s this one. The solver is swapped into
   a chunk's checker while the worker serves it (`Solver::stand_in` holds the place).
 - **The GPU thread** (the caller's) puts every submission that is ready into one command buffer (at most 2^20
-  items): the three item kernels, per slot. Node tables (flat AST, node types, pattern types) are written once per
-  chunk into whole-build buffers at the chunk's node offset; binding modes are rewritten each round.
+  items): the three item kernels, per slot. Up to two buffers are in flight (`CommandBatch::commit_notify`, see
+  "Status of the approved steps" below): a submission that arrives while one runs goes into the next at once, and the
+  buffers' completion handlers wake the thread, which retires them in commit order. Node tables (flat AST, node types,
+  pattern types) are written once per chunk into whole-build buffers at the chunk's node offset; binding modes are
+  rewritten each round.
 - **Drains stay on the CPU** (not built on the GPU per body, deliberately). Every drain sits on a round's dependency
   chain (before the items are decided, and after the CPU fires), so a GPU drain adds a round trip per drain, 2-3 per
   round, against a CPU cost of about 16 ns per unify step: 346k steps on the selection, roughly 5x that over the
@@ -289,6 +320,15 @@ must be identical to `exec::run`'s, body for body.
   (whatever list sat at that pool offset of the worker's interner, so the outcome depended on the interner's history).
   Now a const parameter takes the const its impl header matched, and a type in a const position becomes the error
   const (`Tcx::error_const`). `check --sweep` compares `exec::run` on 2..31 threads against 1 thread: 0 bodies differ.
+- **Items inside bodies (fixed 2026-12-10).** The remaining `Tcx::kind` / `const_flags` panics (6 bodies per std build,
+  each poisoning its worker: 48-72 chunks redone on the CPU) came from walking a def's *def* parents for its generics
+  and where-clauses: an `fn` declared inside a method of `impl<T, const N: usize> Mask<T, N>` took the impl's const
+  parameter `N` (index 1) for its own `U` (index 1), so `U: FixEndianness` became a trait goal whose self type was a
+  const. Every such walk now goes up `World::generics_parent` (which stops at a module and at a body owner; the
+  "prog" work landed the same rule independently, and the merge kept its function): the solver's param envs, the envs
+  ahead of time, `is_const_arg`, `register_preds`, closure and synthetic identity arguments, bound traits and
+  type-relative paths. 0 solver panics on the std build and the selection; oracle 98.61% -> 98.63% exact, semantic
+  794 -> 770 (before the merge).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
@@ -339,28 +379,69 @@ save at most about 1 ms of wall time. The lead stopped v1 there (no twin, no ker
 whole-build profile and the CPU overhead above. The fuel numbers stay as the starting budgets if T3 moves to the GPU
 later with shapes that pay.
 
-### Next: the approved GPU steps after the CPU cuts (2026-12-10, nothing built yet)
+### Status of the approved GPU steps (2026-12-10; paused, see "GPU path against CPU path after M2")
 
-Chosen from the profile above ("Check-stage profile"); both approved by the lead, in this order.
+Chosen from the profile above ("Check-stage profile"); both approved by the lead, in this order. Both are built, and
+both still work after the M2 merge (the resolve kernel's results equal the CPU path's in `tests/gpu_twin.rs`).
+Measurements of this round were taken while other processes kept the GPU 83-99% busy (`Device Utilization %` of
+`IOAccelerator`, sampled between runs) and the load average was 6-21: GPU time per command buffer was 3-7x the quiet
+value and medians of alternating runs moved by +-30% from set to set, so no end-to-end difference below that is
+resolved yet. Re-measure on a quiet machine before relying on any number here.
 
-1. **Two command buffers in flight.** The lockstep GPU thread calls `commit_and_wait`, so submissions that arrive
-   while a buffer runs wait for it and then for their own; "wait for records" is now the largest item (188 ms summed
-   on 8 workers). Needs a non-blocking commit plus completion in `concorde_gpu`'s batch API; no new kernel.
-   Conditions: every wait stays under the guard's `WaitWatch`; each buffer still counts against
-   `CONCORDE_GPU_MAX_MS`; the in-flight depth is capped at 2; the cross-process lock and the tripwire behave as
-   before; a test checks that the guard still trips on an over-limit buffer.
-2. **A typed-results resolve kernel, twin first.** At a chunk's end every node type is resolved under the final
-   variable table (`Chk::typed`, 75 ms summed). Measured on the whole build: 1.54M node types, of which only 19.5k
-   (1.3%) resolve to a type the worker's interner does not have yet, and 11k still hold projections (normalized on the
-   CPU). v1: one thread per node type follows the ivar chain and finds the resolved type with read-only lookups in a
-   hash of the base interner plus the worker's delta; a miss or a projection falls back to the CPU. Conditions:
-   read-only, no interner writes on the GPU (the concorde-ty interner audit of rule 6 comes only if the GPU is ever
-   to create the 1.3%); the chain walk's fuel comes from the measured maximum; hash probes are bounded; tiny first
-   runs with `CONCORDE_GPU_MAX_MS=100`; GPU results equal to the twin's; then byte-identical builds; on by default
-   only if the check stage gets faster end to end.
-
-Later: `gen_all` as a kernel; T3 `drive` (107 ms summed) only for goal shapes that pay, starting from the probe's
-budgets above.
+1. **Two command buffers in flight (built, on).** `concorde_gpu::CommandBatch::commit_notify` commits a batch and
+   calls a closure from its Metal completion handler; the batch is watched by the guard from the commit on (as if
+   waited on all the while), `wait` still applies `CONCORDE_GPU_MAX_MS` to each batch on its own, and at most
+   `MAX_IN_FLIGHT` (2) such batches of a context may be pending (one more is refused, not submitted). The lock and the
+   tripwire are untouched. `tests/guard_inflight.rs` checks that two in-flight batches over a 0 ms limit both fail,
+   the third is refused, and the depth is released by waiting. The lockstep GPU thread commits whenever fewer than
+   `CONCORDE_CHECK_GPU_DEPTH` (default 2) buffers are in flight and sleeps on its request channel otherwise. Outputs
+   byte-identical (30 M1 + std hello), all 1,415,519 item records equal the twin's, `check --lockstep` 0 diffs.
+   Measured (std hello scoreboard, 8 threads, medians of 7 and of 6 alternating runs under the load above): check
+   stage 327 / 277 ms with the old blocking loop, 272 / 374 with the new loop at depth 1, 261 / 287 at depth 2;
+   "wait for records" 1,234 / 827, 836 / 1,587, 827 / 883 ms summed; a third set of 10 alternating runs, old loop
+   against depth 2: 278 against 275 ms, wait 898 against 1,007 ms summed (GPU 100% busy throughout); a fourth set (6
+   each): old 334, depth 1 285, depth 2 271, depth 2 with item 2's resolve 294 ms. Depth 2 was lowest or level in all
+   four sets (medians 261 / 287 / 275 / 271 against 327 / 277 / 278 / 334 for the old loop), but not resolved: with
+   the GPU saturated by other work, our buffers queue behind it whatever the depth. The expected gain on a quiet machine
+   is the CPU-side gap per buffer (encode, commit, wake-up, about 0.1-0.2 ms) times the buffers that found the GPU
+   thread busy.
+2. **Typed results on the GPU (`gpu::resolve`, `chk_resolve`; built, off by default).** Measured first: of the
+   1.71M node types (expression types and pattern types) at chunk ends, 845k are variables chained to a type without
+   variables and 725k variables chained to an *unbound* variable; only 143k need a structural fold, 20k of which make
+   a new type. The 725k went through `Tcx::fold` only to rediscover the variable: `Tcx::resolve` now returns it
+   directly (CPU, same answer, byte-identical; typed results 117 -> 102 ms summed in one profiled set). Of the folds'
+   results 89% are types of the worker's delta, not of the base interner, so a lookup kernel would need a hash of every
+   worker's delta per slot, maintained on each submission. v1 therefore makes no lookups at all: one thread per node
+   follows the chain (at most 64 links, `Tcx::resolve`'s own bound, so no measured fuel is needed) and returns the end
+   when it is a type without variables or an unbound variable, and `UNSET` (the CPU path) for a fold, a projection,
+   the never type of an expression node (`never_to`), a const, or a read past the slot's delta. Read-only; writes only
+   its node's two output words. A finished chunk is parked and resolved in its group's next command buffer, then
+   retires with `typed_with(.., Some(pre))`; `CONCORDE_CHECK_GPU_RESOLVE=1` parks while chunks keep coming, `=2` always.
+   Twin first: `resolve_node` decides 1,544,170 node types of the std build and all equal the CPU path
+   (`ECHK_RESOLVE=1 ECHK_RESOLVE_TWIN=1` on the CPU path, byte-identical outputs); first GPU runs 2 and 30 bodies at
+   `CONCORDE_GPU_MAX_MS=100`, then core (`tests/gpu_twin.rs`), the selection and the std build: 1,545,330 node types on
+   the GPU, 168,538 on the CPU path, 0 differ from the twin; outputs byte-identical with `=1` and `=2`. The library
+   compiles cold in 88 ms. But the check stage got slower: 245 -> 329 (`=1`) / 356 ms (`=2`), and 287 -> 317 ms (`=1`)
+   in a second set, with GPU time 90 -> 168 ms and workers' wait 706 -> 1,381 ms summed, against about 20 ms summed of
+   worker CPU time saved. The kernel adds GPU time to the same buffers the round trips wait for, and with the GPU
+   time-shared that costs more than the CPU work it removes (8 workers do it in parallel). So it stays off; it may pay
+   on a quiet GPU, or in buffers of its own that never delay an item buffer.
+3. **Proposal, not built: `gen_all` as a kernel.** Profile: `gen_all` 64 ms summed excl. on 8 workers in the reference
+   table (94 ms under this round's load), plus the `inst_sig` (30) and `register_preds` (18) it calls for paths. What
+   it does per node: the node's variable (`Infer::vty`: an `INFER(v, class)` type), the pattern variable, literal
+   classes, and per kind equalities (pushed in node order) between node variables and types it builds: tuples, arrays,
+   references and pointers of child variables, closure signatures, `FN_DEF(def, fresh args)` with substituted
+   signatures and predicates for paths, lowered annotations. Interning it needs: (a) the `INFER` types of variable
+   numbers 0..n per class, which can be made once per worker ahead (`Tcx::infer_ids` already indexes them by number);
+   (b) new composite types containing fresh variables (unique per node, so they need ids, not dedup, except within one
+   instantiation, where a per-thread memo keeps "equal types, equal ids"): measure, scan, emit into the worker's delta;
+   (c) closed subterms (literal suffix types, `&str`, `bool`, substitution results without parameters) found by
+   read-only lookup in a base+delta hash. But every type the GPU makes must also enter the worker's CPU hash maps
+   (`tmap`, `lmap`), because the CPU rules intern the same shapes later (`&?v`), and that insertion is most of what
+   `mk` costs today. Fresh variable numbering and the item and equality order must come out as the CPU's (prefix sums
+   per node). Expected gain: the traversal and branching of 64 ms summed, minus the hash insertion of the types it
+   makes, minus a round trip per admitted chunk; on the measurements of item 2 the GPU time it adds lands on the
+   round trips' critical path. Not recommended before the GPU is the less contended resource.
 
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 

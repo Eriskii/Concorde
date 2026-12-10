@@ -4,8 +4,9 @@
 //! - **One GPU process at a time.** The first context in a process takes an exclusive `flock` on a per-user lock
 //!   file and holds it until exit, so concurrent test runs and agents queue up instead of piling onto the GPU.
 //!   `CONCORDE_GPU_LOCK=0` opts out (for the real compiler binary, later).
-//! - **Hard deadline.** Every wait on a command buffer is watched; if it is still waiting after
-//!   `CONCORDE_GPU_ABORT_MS` (default 5000), the process aborts, which tears down its GPU work.
+//! - **Hard deadline.** Every wait on a command buffer is watched, and a batch committed with `commit_notify` is
+//!   watched from its commit on; if one is still waiting after `CONCORDE_GPU_ABORT_MS` (default 5000), the process
+//!   aborts, which tears down its GPU work. At most `MAX_IN_FLIGHT` (2) `commit_notify` batches are pending at once.
 //! - **Soft limit.** A batch whose GPU time exceeds `CONCORDE_GPU_MAX_MS` (default 1000) returns an error, so slow
 //!   kernels fail loudly long before they become dangerous.
 //!

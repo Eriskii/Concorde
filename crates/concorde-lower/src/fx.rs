@@ -148,10 +148,13 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                     std::panic::resume_unwind(p);
                 }
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
+                // The reserve is for this function only: it must not outlive the retry, even when the retry panics (a
+                // reserve left behind put every later function of the shard's slots out of reach).
                 cx.small_reserve = 3584;
-                let r = Self::lower_key_once(cx, m, key, fid);
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key, fid)));
                 cx.small_reserve = 0;
-                r
+                r.unwrap_or_else(|p| std::panic::resume_unwind(p))
             }
         }
     }

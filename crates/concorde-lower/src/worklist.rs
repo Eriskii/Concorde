@@ -216,7 +216,10 @@ pub fn lower_all<'a>(
     opts: &Opts,
 ) -> R<(ModuleBuf, Stats)> {
     let t_h = Instant::now();
-    let hcx = HeaderCx::with_tcx(env.dump, env.sworld, env.tcx);
+    let hcx = match env.adts {
+        Some(t) => HeaderCx::with_adts(env.dump, env.sworld, env.tcx, t),
+        None => HeaderCx::with_tcx(env.dump, env.sworld, env.tcx),
+    };
     let hcx_ms = t_h.elapsed().as_secs_f64() * 1e3;
     let mut cx = Cx {
         f: env.facts,

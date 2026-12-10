@@ -263,6 +263,14 @@ list id read in the wrong interner (a pre-existing bug), and prints `{const ..}`
 per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
 needs the GPU interner (the next step).
 
+In the driver (`concorde scoreboard`, std hello, all 52,988 bodies, under load) the table for every def with a body
+is built during body preparation, on threads of its own (40-52 ms, overlapped). Type check: 8 threads 238-277 ms
+(median 257) against 267-271 (269) without, but preparation slows by about 25 ms; 18 threads 247-255 ms (253) against
+266-280 (268), preparation unchanged. Verdicts are identical (46,755 clean). It is **off by default**
+(`CONCORDE_ENV_TABLE=1`): the table's types shift interner ids, and 3 of the 30 M1 binaries (p05, p07, p11) then
+differ byte-wise while behaving the same, so code after the check depends on type id order. Builds without it are
+byte-identical run to run.
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

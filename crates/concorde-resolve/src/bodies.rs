@@ -184,6 +184,7 @@ impl Resolved {
         params.n_bodies = n;
         params.out_cap = n_recs as u32;
         params.has_hyg = hyg.is_some() as u32;
+        params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
         let batch = ctx.begin_batch()?;
         batch.bind_pipeline(ctx.pipeline("res_body_paths"));
         bind_tab(&batch, self);

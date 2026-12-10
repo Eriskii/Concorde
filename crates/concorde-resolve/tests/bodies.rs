@@ -236,3 +236,18 @@ fn block_local_names_in_the_headers_of_block_items() {
     let want: Vec<(String, String)> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     assert_eq!(header, want, "the block's items, not the module's `Spec`");
 }
+
+#[test]
+fn items_of_extern_blocks_in_a_block() {
+    // `extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`, and core_arch's LLVM intrinsics.
+    let b = bodies(&format!(
+        "{PRELUDE} fn f() {{
+            unsafe extern \"C\" {{ fn ext(x: u8) -> u8; static S: u8; }}
+            unsafe {{ ext(S); }}
+        }}
+        fn g() {{ ext(0); }}"
+    ));
+    assert!(b.get("ext", 0).ends_with("ext"), "{}", b.get("ext", 0));
+    assert!(b.get("S", 0).ends_with("S"), "{}", b.get("S", 0));
+    assert_eq!(b.get("ext", 1), "none", "not outside the block");
+}

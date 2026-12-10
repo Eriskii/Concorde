@@ -2,7 +2,7 @@
 
 use super::look::Tab;
 use super::paths::{PathOut, def_attrs_of, def_kind_of, def_of_node0, find_child};
-use super::scope::{NameCache, block_has_scope_items, node_words, param_pattern, resolve_words};
+use super::scope::{NameCache, block_has_scope_items, def_site_retry, node_words, param_pattern, resolve_words};
 use super::{Meter, class};
 use crate::consts::{NONE, NS_TYPE, NS_VALUE, bst, da, dk, fuel, ovf, pf, res, seg};
 use concorde_lex::sym;
@@ -404,6 +404,7 @@ pub fn body_paths(
                 }
             }
             p = resolve_words(t, a, d0, &wd, first, &mut nc, &blocks[..nb], d, dd, mm, cr, ed, &mut o, m);
+            p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mm, p, &mut o, m);
         }
         // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
         if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {

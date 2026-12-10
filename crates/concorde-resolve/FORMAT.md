@@ -22,7 +22,7 @@ concorde_resolve::twin::resolve_bodies(&Resolved, ..)            the body resolv
 | `CrateInfo[k]` | crate name symbol, root `FILE` node, arena range `[node_lo, node_hi)`, edition, `no_core`, `no_std`, **extern prelude** `(name symbol, crate)` (must include `core`/`std` as rustc's does), `macro_use` crates | concorde-load (hard-coded std graph + user crate) |
 | `ModFile[]` | `(decl MOD node without body, FILE node of its file)`, sorted by `file_node` | concorde-load |
 | `dead` | per arena node, nonzero = stripped by cfg (subtree is dead) | concorde-load |
-| `Hygiene` | `tok_ctx[token]` and `ctx_crate[ctx]` (crate of `$crate`), optional | concorde-expand |
+| `Hygiene` | `tok_ctx[token]` and `ctx_crate[ctx]` (crate of `$crate`), optional; with `n_ctx > 0`, `ctx_crate[n_ctx + ctx]` is the arena node of the definition of the innermost `macro` (2.0) the context went through | concorde-expand (the front) |
 | `WellKnown` | symbol ids of `macro_export`, `macro_use`, `prelude_import`, `non_exhaustive`, `no_implicit_prelude`, `rustc_builtin_macro`, `$crate`, the 19 primitive type names, `std`, `core`, `prelude`, `rust_2015..2024` | concorde-lex pre-seeding (see below) |
 
 Assumptions about the arena: children of a node are contiguous inside `[i, i + size[i])` and `parent` links are right; the
@@ -98,7 +98,10 @@ root-relative `use` paths and `::a::b`); `core`/`std` preludes per crate and edi
 `#[non_exhaustive]` lowers it to the crate); trait items; `macro_rules` re-exported by `use name;`; cfg-dead items; `file`
 modules with `#[path]`/`cfg_attr(path)`. Body paths: locals (let, params, closure params, match arms, `for`, `if let`,
 `while let`, let chains, `if let` guards) with their scopes and shadowing, or-patterns binding a name once, `self`,
-block-level items and `use`s (also for nested fns; every statement of a block is looked at), paths in parameter patterns,
+block-level items and `use`s (also for nested fns; every statement of a block is looked at), the items of `extern`
+blocks in blocks (`panic_impl` in `core::panicking::panic_fmt`, core_arch's LLVM intrinsics), def-site hygiene of
+`macro` (2.0) as a fallback (a path such a macro wrote that the call site leaves unresolved resolves in the module of
+the definition: `const_eval_select(..)` of `const_eval_select!` in a `const_panic!`), paths in parameter patterns,
 constants and unit constructors in patterns, generics of the owner and of nested items, `$crate` through `Hygiene`,
 a leading `::`.
 

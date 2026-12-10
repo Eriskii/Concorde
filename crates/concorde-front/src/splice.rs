@@ -128,6 +128,8 @@ pub struct Merged {
     pub bodies: bool,
     /// The leaves (`FN_BODY`, `CONST_INIT`) a body was emitted under, ascending.
     pub body_leaves: Vec<u32>,
+    /// New node of the definition of every `macro` (2.0, opaque) macro that was emitted (`inputs::ctx_tables`).
+    pub opaque_defs: HashMap<u32, u32>,
 }
 
 impl Merged {
@@ -395,8 +397,15 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     }
     let order: Vec<(usize, u32)> =
         by_crate.iter().enumerate().flat_map(|(c, fs)| fs.iter().map(move |&f| (c, f))).collect();
-    // The `mod name;` nodes that module files hang under.
+    // The `mod name;` nodes that module files hang under, and the definitions of opaque macros.
     let mut want = vec![0u64; n_old.div_ceil(64)];
+    let opaque: Vec<u32> = ex.macros.iter().filter(|m| m.opaque && m.def_node != NONE).map(|m| m.def_node).collect();
+    for &d in &opaque {
+        let d = d as usize;
+        if d < n_old {
+            want[d >> 6] |= 1 << (d & 63);
+        }
+    }
     for &(_, fi) in &order {
         if !f_is_root(ld, fi) {
             let d = ex.arena.parent[ld.file_node[fi as usize] as usize] as usize;
@@ -498,6 +507,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         c.truncate(n);
     }
     let decl_new: HashMap<u32, u32> = decls.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
+    let opaque_defs: HashMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
     let cfg_attr = cfg_attr.into_inner().unwrap();
     let bodies = n_bodies.into_inner() > 0;
     // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
@@ -513,6 +523,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         cfg_attr,
         bodies,
         body_leaves,
+        opaque_defs,
     };
     // Crate ranges, roots, files, `mod name;` links.
     let (mut pi, mut end) = (0, 0u32);

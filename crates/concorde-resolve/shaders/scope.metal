@@ -6,7 +6,32 @@ inline bool is_type_item(uint k) {
     return k == K_STRUCT || k == K_UNION || k == K_ENUM || k == K_TRAIT || k == K_TYPE_ALIAS || k == K_MOD;
 }
 
-// Items declared directly in block `blk` named `name`, in namespace `ns`.
+// The item of the `extern` block `eb` named `name`, in namespace `ns` (`fn`s and `static`s are values, `type`s types).
+inline uint foreign_item(
+    thread const Arena& a, device const uint4* d0, uint n_defs, uint eb, uint name, uint ns, thread uint& ovf
+) {
+    uint end = eb + a.size[eb];
+    uint f = 0u;
+    for (uint l = eb + 1u; l < end; l += a.size[l]) {
+        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (kind_of(a.head[l]) != K_ITEM_LIST) continue;
+        uint lend = l + a.size[l];
+        uint fi = 0u;
+        for (uint c = l + 1u; c < lend; c += a.size[c]) {
+            if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+            uint k = kind_of(a.head[c]);
+            bool ok = (ns == NS_VALUE) ? (k == K_FN || k == K_STATIC) : (ns == NS_TYPE && k == K_TYPE_ALIAS);
+            if (ok && a.payload[c] == name) {
+                uint d = def_of_node0(d0, n_defs, c);
+                if (d != NONE) return res_make(RC_DEF, d);
+            }
+        }
+    }
+    return 0u;
+}
+
+// Items declared directly in block `blk` named `name`, in namespace `ns`, or an item of an `extern` block declared
+// there (`extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`). Twin: `twin::scope`.
 inline uint block_item(
     thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns, thread uint& ovf
 ) {
@@ -14,6 +39,11 @@ inline uint block_item(
     uint f = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
         if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (kind_of(a.head[c]) == K_EXTERN_BLOCK) {
+            uint r = foreign_item(a, d0, n_defs, c, name, ns, ovf);
+            if (r != 0u) return r;
+            continue;
+        }
         if (a.payload[c] != name) continue;
         uint k = kind_of(a.head[c]);
         bool ok = false;
@@ -35,7 +65,7 @@ inline bool block_has_scope_items(thread const Arena& a, uint blk, thread uint& 
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
         if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
         uint k = kind_of(a.head[c]);
-        if (is_def_kind(k) && k != K_EXTERN_BLOCK && k != K_MACRO_RULES && k != K_IMPL) return true;
+        if (is_def_kind(k) && k != K_MACRO_RULES && k != K_IMPL) return true;
         if (k == K_USE) return true;
     }
     return false;

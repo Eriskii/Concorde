@@ -366,6 +366,23 @@ kernel void res_body_paths(
             }
             o = resolve_words(t, a, d0, n_defs, wd, first, nc, sc.blocks, sc.nb, d, dd, m, cr, ed, tok_ctx, ctx_crate,
                               hy, ovf);
+            // Def-site hygiene of `macro` (2.0): a path such a macro wrote that the call site left unresolved resolves
+            // in the module of the macro's definition, if that is another module (`const_eval_select(..)` of
+            // `const_eval_select!` in a `const_panic!`). Twin: `twin::scope::def_site_retry`.
+            bool unres = o.res == 0u || res_class(o.res) == RC_ERR || (o.flags & PF_UNRESOLVED) != 0u;
+            if (unres && hy != 0u && P.n_ctx != 0u && (k == K_E_PATH || k == K_TY_PATH || k == K_TRAIT_BOUND || k == K_PAT_PATH)) {
+                uint site = ctx_crate[P.n_ctx + tok_ctx[tok_lo[i]]];
+                uint sd = (site == NONE) ? NONE : def_of_node0(d0, n_defs, site);
+                uint sm = (sd == NONE) ? NONE : t.d1[sd].x;
+                if (sm != NONE && sm != m) {
+                    uint scr = t.d1[sd].z;
+                    uint sed = crates[scr].w & 3u;
+                    PathOut q = wd.qself
+                        ? resolve_qself(t, a, d0, n_defs, dd, sm, scr, wd.sw, wd.cnt, wd.nt, wd.ns_last, sed, ovf)
+                        : resolve_segs(t, a, d0, n_defs, dd, sm, scr, wd.sw, wd.cnt, wd.ns_last, sed, ovf);
+                    if (!(q.res == 0u || res_class(q.res) == RC_ERR || (q.flags & PF_UNRESOLVED) != 0u)) o = q;
+                }
+            }
         }
         // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
         if (k == K_PAT_IDENT || k == K_PAT_FIELD) {

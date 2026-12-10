@@ -27,7 +27,9 @@ pub struct Staged {
     pub node_flags: GpuBuffer<u32>,
     pub bodies: bool,
     pub tok_ctx: GpuBuffer<u32>,
+    /// `ctx_tables`: the crate of `$crate` and the def-site node per context (`n_ctx` contexts).
     pub ctx_crate: GpuBuffer<u32>,
+    pub n_ctx: u32,
     pub kind: GpuBuffer<u8>,
     pub aux: GpuBuffer<u32>,
     pub lo: GpuBuffer<u32>,
@@ -148,6 +150,30 @@ pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
         .collect()
 }
 
+/// The hygiene tables of `concorde_resolve::Hygiene` in one buffer: `ctx_crates`, then per context the new node of
+/// the definition of the innermost opaque (`macro` 2.0) macro the context went through (`NONE` if none). A context's
+/// parent is older than the context (`Hygiene::begin`), so one pass in id order finds it.
+pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
+    let n = ex.hyg.ctx.len();
+    let mut out = ctx_crates(ex);
+    out.reserve(n);
+    for c in 0..n {
+        let d = ex.hyg.ctx[c];
+        let site = if c == 0 {
+            NONE
+        } else if d.transp == concorde_expand::hygiene::TRANSP_OPAQUE {
+            let mac = ex.hyg.expn.get(d.expn as usize).and_then(|e| ex.macros.get(e.macro_id as usize));
+            mac.and_then(|mi| m.opaque_defs.get(&mi.def_node)).copied().unwrap_or(NONE)
+        } else if (d.parent as usize) < c {
+            out[n + d.parent as usize]
+        } else {
+            NONE
+        };
+        out.push(site);
+    }
+    out
+}
+
 /// The inputs of the resolver and the type stages: the arena columns the splice wrote and the token columns and
 /// sources `upload` filled (`tb`) are used in place.
 pub fn stage(
@@ -159,7 +185,7 @@ pub fn stage(
     tb: TokBufs,
 ) -> Result<Staged, String> {
     let crates = crate_infos(ex, nm, m, &cols);
-    let ctx_crate = ctx.upload_slice(&ctx_crates(ex))?;
+    let ctx_crate = ctx.upload_slice(&ctx_tables(ex, m))?;
     Ok(Staged {
         n_nodes: m.n,
         head: cols.head,
@@ -172,6 +198,7 @@ pub fn stage(
         bodies: m.bodies,
         tok_ctx: tb.tok_ctx,
         ctx_crate,
+        n_ctx: ex.hyg.ctx.len() as u32,
         kind: tb.kind,
         aux: tb.aux,
         lo: tb.lo,
@@ -205,7 +232,7 @@ impl Staged {
             crates: &self.crates,
             mod_files: &self.mod_files,
             dead: None,
-            hygiene: Some(Hygiene { tok_ctx: &self.tok_ctx, ctx_crate: &self.ctx_crate }),
+            hygiene: Some(Hygiene { tok_ctx: &self.tok_ctx, ctx_crate: &self.ctx_crate, n_ctx: self.n_ctx }),
             wk: &self.wk,
             n_symbols: self.n_symbols,
         }

@@ -18,6 +18,8 @@ pub struct Arena<'a> {
     pub payload: &'a [u32],
     pub tok_ctx: &'a [u32],
     pub ctx_crate: &'a [u32],
+    /// The def-site table of `Hygiene` (`ctx_crate[n_ctx..]`), empty without one.
+    pub ctx_site: &'a [u32],
 }
 
 impl Arena<'_> {

@@ -8,7 +8,7 @@
 use super::flatten;
 use super::locals;
 use super::{PrepStats, Prepared, WorldRefs, dump_with_items, ms, prepare_world};
-use crate::ast::{Body, NONE, k};
+use crate::ast::{Body, k};
 use crate::facts::Facts;
 use concorde_expand::driver::Expander;
 use concorde_expand::parse::FragParser;
@@ -263,11 +263,8 @@ pub fn prepare_batch(
         q += q2;
         unresolved += u2;
     }
-    let t = Instant::now();
-    let fixed = def_site_paths(ex, w, dump, &mut out.bodies)?;
-    out.ms.push(("resolve: def-site paths of `macro` (2.0) [cpu]", ms(t)));
     out.queries = q;
-    out.unresolved = unresolved.saturating_sub(fixed);
+    out.unresolved = unresolved;
     if let Ok(pat) = std::env::var("CONCORDE_DUMP_BODY") {
         for b in out.bodies.iter().filter(|b| facts.paths[b.def as usize].contains(&pat)) {
             super::records::dump(b, facts);
@@ -305,99 +302,6 @@ fn fingerprint(ex: &Expander, at: &str) {
         a.len(),
         n_roots
     );
-}
-
-/// Value paths the body resolver leaves unresolved, settled on the CPU:
-/// - an item of an `extern` block declared in the body (`panic_impl` in `core::panicking::panic_fmt`), by name;
-/// - def-site hygiene: a path a `macro` (2.0) wrote resolves at the macro's definition (`const_eval_select(..)`
-///   inside `const_eval_select!`, used in a `const_panic!` of another module);
-/// - a `$crate::` path the body resolver left open, queried again.
-///
-/// Returns how many paths it resolved.
-fn def_site_paths(ex: &Expander, w: &WorldRefs<'_>, dump: &Dump<'_>, bodies: &mut [Body]) -> Result<usize, String> {
-    // (fn, name) -> the item of an `extern` block inside that fn's body.
-    let mut foreign: HashMap<(u32, u32), u32> = HashMap::new();
-    for d in &dump.defs {
-        let fm = d.parent;
-        if fm == NONE || dump.defs[fm as usize].kind != dk::FOREIGN_MOD {
-            continue;
-        }
-        let owner = dump.defs[fm as usize].parent;
-        if owner != NONE && matches!(dump.defs[owner as usize].kind, dk::FN | dk::ASSOC_FN) {
-            foreign.insert((owner, d.name), d.id);
-        }
-    }
-    let mut fixed = 0;
-    for b in bodies.iter_mut() {
-        for n in 0..b.len() as u32 {
-            let r = b.res[n as usize];
-            if b.kind[n as usize] != k::E_PATH || (r != 0 && res::class(r) != res::ERR) {
-                continue;
-            }
-            if let Some(&[s]) = locals::path_words(b, n).as_deref()
-                && let Some(&d) = foreign.get(&(b.def, s))
-            {
-                b.res[n as usize] = res::make(res::DEF, d);
-                b.rest[n as usize] = 0;
-                fixed += 1;
-            }
-        }
-    }
-    let mut macro_scope: HashMap<u32, u32> = HashMap::new();
-    let tl = w.corpus.parsed.ast.tok_lo.as_slice();
-    for d in dump.defs.iter().filter(|d| d.kind == dk::MACRO && d.node != NONE) {
-        macro_scope.insert(tl[d.node as usize], d.module);
-    }
-    let scope_of_tok = |tok: u32| -> Option<u32> {
-        let mut c = *ex.toks.ctx.get(tok as usize)?;
-        let mut m = None;
-        for _ in 0..256 {
-            if c == 0 {
-                break;
-            }
-            let d = ex.hyg.ctx[c as usize];
-            if d.transp == concorde_expand::hygiene::TRANSP_OPAQUE {
-                m = ex.hyg.expn.get(d.expn as usize).map(|x| x.macro_id);
-                break;
-            }
-            c = d.parent;
-        }
-        let def_node = ex.macros.get(m? as usize)?.def_node;
-        macro_scope.get(ex.arena.tok_lo.get(def_node as usize)?).copied()
-    };
-    let mut qs: Vec<Query> = vec![];
-    let mut at: Vec<(usize, u32)> = vec![];
-    for (bi, b) in bodies.iter().enumerate() {
-        for n in 0..b.len() as u32 {
-            let r = b.res[n as usize];
-            if b.kind[n as usize] != k::E_PATH || (r != 0 && res::class(r) != res::ERR) {
-                continue;
-            }
-            let Some(segs) = locals::path_words(b, n) else { continue };
-            // A `$crate::..` path resolves from its crate's root wherever it is (`$crate::panicking::panic_fmt` of
-            // core's `panic_2021!` inside std's `panic!`).
-            let dollar = segs.first().is_some_and(|&w| w & 0xFF00_0000 == concorde_resolve::consts::seg::DOLLAR);
-            let scope = match scope_of_tok(b.tok[n as usize]) {
-                Some(s) => s,
-                None if dollar => dump.defs[b.def as usize].module,
-                None => continue,
-            };
-            qs.push(Query { segs, scope, def: b.def, ns: NS_VALUE });
-            at.push((bi, n));
-        }
-    }
-    if qs.is_empty() {
-        return Ok(fixed);
-    }
-    let rs = query_chunked(w, &qs)?;
-    for (r, &(bi, n)) in rs.iter().zip(&at) {
-        if r.res != 0 && res::class(r.res) != res::ERR && r.flags & concorde_resolve::consts::pf::UNRESOLVED == 0 {
-            bodies[bi].res[n as usize] = r.res;
-            bodies[bi].rest[n as usize] = r.rest;
-            fixed += 1;
-        }
-    }
-    Ok(fixed)
 }
 
 /// The anonymous consts of fn signatures (`Facts::sig_consts`), each parsed, expanded, flattened and resolved as

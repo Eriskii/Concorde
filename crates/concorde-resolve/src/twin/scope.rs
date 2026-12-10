@@ -19,7 +19,56 @@ fn is_type_item(x: u32) -> bool {
     [k::STRUCT, k::UNION, k::ENUM, k::TRAIT, k::TYPE_ALIAS, k::MOD].iter().any(|&d| kk(d) == x)
 }
 
-/// `block_item`: the item declared directly in block `blk` named `name`, in namespace `ns`.
+/// `foreign_item`: the item of the `extern` block `eb` named `name`, in namespace `ns` (`fn`s and `static`s are values,
+/// `type`s types); 0 if none.
+fn foreign_item(a: &Arena<'_>, d0: &[[u32; 4]], eb: u32, name: u32, ns: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let end = eb.wrapping_add(a.size(eb));
+    let mut c = eb + 1;
+    let (mut f, mut r) = (0u32, 0u32);
+    while c < end && r == 0 {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let list = c;
+        c = c.wrapping_add(a.size(list));
+        if a.kind(list) != kk(k::ITEM_LIST) {
+            continue;
+        }
+        let lend = list.wrapping_add(a.size(list));
+        let mut i = list + 1;
+        let mut fi = 0u32;
+        while i < lend {
+            fi += 1;
+            if fi > fuel::KIDS {
+                *o |= ovf::FUEL;
+                break;
+            }
+            let cur = i;
+            i = i.wrapping_add(a.size(cur));
+            let x = a.kind(cur);
+            let ok = if ns == NS_VALUE {
+                x == kk(k::FN) || x == kk(k::STATIC)
+            } else {
+                ns == NS_TYPE && x == kk(k::TYPE_ALIAS)
+            };
+            if ok && a.payload[cur as usize] == name {
+                let d = def_of_node0(d0, cur);
+                if d != NONE {
+                    r = res::make(res::DEF, d);
+                    break;
+                }
+            }
+        }
+        m.note(class::KIDS, fi);
+    }
+    m.note(class::KIDS, f);
+    r
+}
+
+/// `block_item`: the item declared directly in block `blk` named `name`, in namespace `ns`, or an item of an `extern`
+/// block declared there (`extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`).
 fn block_item(a: &Arena<'_>, d0: &[[u32; 4]], blk: u32, name: u32, ns: u32, o: &mut u32, m: &mut Meter) -> u32 {
     let end = blk.wrapping_add(a.size(blk));
     let mut c = blk + 1;
@@ -32,6 +81,13 @@ fn block_item(a: &Arena<'_>, d0: &[[u32; 4]], blk: u32, name: u32, ns: u32, o: &
         }
         let cur = c;
         c = c.wrapping_add(a.size(cur));
+        if a.kind(cur) == kk(k::EXTERN_BLOCK) {
+            r = foreign_item(a, d0, cur, name, ns, o, m);
+            if r != 0 {
+                break;
+            }
+            continue;
+        }
         if a.payload[cur as usize] != name {
             continue;
         }
@@ -70,9 +126,7 @@ pub(super) fn block_has_scope_items(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mu
             break;
         }
         let x = a.kind(c);
-        if (is_def_kind(x) && x != kk(k::EXTERN_BLOCK) && x != kk(k::MACRO_RULES) && x != kk(k::IMPL))
-            || x == kk(k::USE)
-        {
+        if (is_def_kind(x) && x != kk(k::MACRO_RULES) && x != kk(k::IMPL)) || x == kk(k::USE) {
             r = true;
             break;
         }
@@ -397,4 +451,51 @@ pub(super) fn resolve_words(
     } else {
         PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED }
     }
+}
+
+fn unresolved(p: &PathOut) -> bool {
+    p.res == 0 || res::class(p.res) == res::ERR || p.flags & pf::UNRESOLVED != 0
+}
+
+/// `def_site_retry`: def-site hygiene of `macro` (2.0). A path of record node `i` that the call site left unresolved,
+/// written by such a macro (`Arena::ctx_site` of its first token's context), is resolved again in the module of the
+/// macro's definition when that is not the body's module `mm` (`const_eval_select(..)` of `const_eval_select!` in a
+/// `const_panic!` of another module). Identifier patterns and shorthand fields are left as they are.
+pub(super) fn def_site_retry(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    crates: &[[u32; 4]],
+    wd: &Words,
+    i: u32,
+    x: u32,
+    dd: u32,
+    mm: u32,
+    p: PathOut,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    if !unresolved(&p)
+        || a.ctx_site.is_empty()
+        || ![k::E_PATH, k::TY_PATH, k::TRAIT_BOUND, k::PAT_PATH].contains(&(x as u16))
+    {
+        return p;
+    }
+    let site = a.ctx_site[a.tok_ctx[a.tok_lo[i as usize] as usize] as usize];
+    let sd = if site == NONE { NONE } else { def_of_node0(d0, site) };
+    if sd == NONE {
+        return p;
+    }
+    let (sm, scr) = (t.d1[sd as usize][0], t.d1[sd as usize][2]);
+    if sm == NONE || sm == mm {
+        return p;
+    }
+    let ed = crates[scr as usize][3] & 3;
+    let n = wd.cnt as u32;
+    let q = if wd.qself {
+        resolve_qself(t, a, d0, dd, sm, scr, &wd.sw, n, wd.nt, wd.ns_last, ed, o, m)
+    } else {
+        resolve_segs(t, a, d0, dd, sm, scr, &wd.sw, n, wd.ns_last, ed, o, m)
+    };
+    if unresolved(&q) { p } else { q }
 }

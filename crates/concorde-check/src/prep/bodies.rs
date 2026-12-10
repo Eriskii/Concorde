@@ -1,0 +1,358 @@
+//! The body side of preparation, batched: every requested body is parsed and macro-expanded in one expander call,
+//! flattened and walked for locals on worker threads, and its paths resolved by two batched query sets on the GPU
+//! (`Resolved::query`, split into command buffers of at most `QUERY_CHUNK` queries). Nothing here runs per body on the
+//! GPU, and nothing is prepared twice.
+
+use super::flatten;
+use super::locals;
+use super::{PrepStats, Prepared, WorldRefs, dump_with_items, ms, prepare_world};
+use crate::ast::{Body, k};
+use crate::facts::Facts;
+use concorde_expand::driver::Expander;
+use concorde_expand::syntax_glue::Syn;
+use concorde_front::World;
+use concorde_resolve::consts::{NS_VALUE, dk, res};
+use concorde_resolve::query::{Query, QueryResult};
+use concorde_ty::dump::Dump;
+use concorde_ty::solve_cpu::World as SWorld;
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// Queries per command buffer: the query kernel takes well under a microsecond per path, so this stays far below the
+/// GPU-time limit of one command buffer.
+pub const QUERY_CHUNK: usize = 1 << 18;
+
+/// Everything `prepare_batch` needs to find a fn's arena nodes again and parse more bodies (built once).
+pub struct BodySrc {
+    pub fn_by_tok: HashMap<u32, u32>,
+    pub syn: Syn,
+    pub n_file_toks: u32,
+    pub base_len: u32,
+}
+
+impl BodySrc {
+    pub fn new(w: &World) -> Result<BodySrc, String> {
+        let ex = &w.ex;
+        let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
+        for i in 0..ex.arena.len() {
+            if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC) {
+                fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
+            }
+        }
+        let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
+        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, n_file_toks, base_len: ex.src.base.len() as u32 })
+    }
+}
+
+/// Why a def with a body was not prepared.
+pub mod why {
+    pub const NO_NODE: &str = "parse: item node not found in the expander arena";
+    pub const PARSE_ERROR: &str = "parse: syntax error in the body";
+    pub const NOT_PARSED: &str = "parse: body was not parsed";
+    pub const FLATTEN: &str = "prepare: flattening failed";
+}
+
+/// The result of preparing a batch of defs.
+#[derive(Default)]
+pub struct BodyBatch {
+    /// Prepared bodies, in the order of the requested defs.
+    pub bodies: Vec<Body>,
+    /// Defs with a body that was not prepared, and why (`why::*`).
+    pub fails: Vec<(u32, &'static str)>,
+    /// Requested defs of a body kind with nothing to prepare: foreign fns, required trait methods, assoc consts
+    /// without a default.
+    pub no_body: usize,
+    /// Defs that have a body (prepared or failed).
+    pub with_body: usize,
+    pub parsed: usize,
+    /// Macro invocations expanded inside the bodies, and those that failed (the body is still prepared).
+    pub invocations: usize,
+    pub expand_failed: usize,
+    pub queries: usize,
+    /// Paths of the prepared bodies that resolved to nothing.
+    pub unresolved: usize,
+    pub ms: Vec<(&'static str, f64)>,
+}
+
+/// Parses, expands, flattens and name-resolves the bodies of the defs `defs` (fns, assoc fns, consts, assoc consts and
+/// statics that have one; a const initializer is wrapped as `fn() -> T { init }`), in one batch.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_batch(
+    ex: &mut Expander,
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    src: &mut BodySrc,
+    facts: &Facts,
+    sworld: &SWorld,
+    defs: &[u32],
+    threads: usize,
+) -> Result<BodyBatch, String> {
+    let mut out = BodyBatch::default();
+    let t = Instant::now();
+    let mut picked: Vec<(u32, u32, u32)> = vec![];
+    for &d in defs {
+        let kd = sworld.kind(d);
+        if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+            || sworld.kind(sworld.parent(d)) == dk::FOREIGN_MOD
+        {
+            out.no_body += 1;
+            continue;
+        }
+        let node = sworld.defs[d as usize].node;
+        let tl = w.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+        let Some(&fnode) = src.fn_by_tok.get(&tl) else {
+            out.fails.push((d, why::NO_NODE));
+            continue;
+        };
+        let a = &ex.arena;
+        let want_kind = if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC) { k::CONST_INIT } else { k::FN_BODY };
+        let Some(leaf) = a.children(fnode as usize).find(|&c| a.kind(c) == want_kind) else {
+            out.no_body += 1;
+            continue;
+        };
+        picked.push((d, fnode, leaf as u32));
+    }
+    out.with_body = picked.len() + out.fails.len();
+    out.ms.push(("pick", ms(t)));
+    progress(&format!("picked {} bodies of {} defs", picked.len(), defs.len()));
+
+    let t = Instant::now();
+    let leaves: Vec<u32> = picked.iter().map(|p| p.2).collect();
+    let n_diags = ex.diags.len();
+    let st = ex.expand_bodies(&mut src.syn, &leaves)?;
+    out.invocations = st.invocations;
+    out.ms.push(("parse+expand", ms(t)));
+    progress(&format!("parse+expand {:.1} ms: {st:?}", ms(t)));
+
+    // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
+    let t = Instant::now();
+    let leaf_ix: HashMap<u32, usize> = picked.iter().enumerate().map(|(i, p)| (p.2, i)).collect();
+    let mut bad = vec![false; picked.len()];
+    let mut exp_failed = vec![false; picked.len()];
+    for dg in &ex.diags[n_diags..] {
+        let mut n = dg.node;
+        let mut steps = 0;
+        while n != crate::ast::NONE && steps < 100_000 {
+            if let Some(&i) = leaf_ix.get(&n) {
+                if dg.msg.starts_with("parse error in body") {
+                    bad[i] = true;
+                } else {
+                    exp_failed[i] = true;
+                }
+                break;
+            }
+            n = ex.arena.parent[n as usize];
+            steps += 1;
+        }
+    }
+    out.expand_failed = exp_failed.iter().filter(|&&b| b).count();
+    // Flatten on worker threads (the expander is read-only from here on).
+    let exr: &Expander = ex;
+    let flat: Vec<Option<Body>> = par_map(&picked, threads, |&(d, fnode, leaf)| {
+        let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+        if is_const { flatten::flatten_const(exr, fnode, leaf, d) } else { flatten::flatten_fn(exr, fnode, leaf, d) }
+    });
+    for (i, b) in flat.into_iter().enumerate() {
+        let d = picked[i].0;
+        if !exr.body_root.contains_key(&picked[i].2) {
+            out.fails.push((d, why::NOT_PARSED));
+        } else if bad[i] {
+            out.parsed += 1;
+            out.fails.push((d, why::PARSE_ERROR));
+        } else if let Some(b) = b {
+            out.parsed += 1;
+            out.bodies.push(b);
+        } else {
+            out.parsed += 1;
+            out.fails.push((d, why::FLATTEN));
+        }
+    }
+    out.ms.push(("flatten", ms(t)));
+    progress(&format!("flatten {:.1} ms", ms(t)));
+
+    let t = Instant::now();
+    let (q, unresolved) = resolve_bodies(w, dump, facts, sworld, &mut out.bodies, threads)?;
+    out.queries = q;
+    out.unresolved = unresolved;
+    out.ms.push(("resolve", ms(t)));
+    Ok(out)
+}
+
+fn progress(msg: &str) {
+    if std::env::var_os("CONCORDE_PROGRESS").is_some() {
+        eprintln!("[progress] bodies: {msg}");
+    }
+}
+
+/// The old entry point: the prepared bodies only.
+pub fn prepare_defs(
+    ex: &mut Expander,
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    src: &mut BodySrc,
+    facts: &Facts,
+    sworld: &SWorld,
+    defs: &[u32],
+) -> Result<Vec<Body>, String> {
+    Ok(prepare_batch(ex, w, dump, src, facts, sworld, defs, 1)?.bodies)
+}
+
+/// `f` over `items` on up to `threads` scoped threads, results in order.
+pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = threads.max(1).min(items.len().max(1));
+    if threads == 1 {
+        return items.iter().map(f).collect();
+    }
+    let per = items.len().div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|s| {
+        let hs: Vec<_> = items.chunks(per).map(|c| s.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
+    })
+}
+
+fn query_chunked(w: &WorldRefs<'_>, qs: &[Query]) -> Result<Vec<QueryResult>, String> {
+    let arena = w.corpus.input().arena;
+    let mut out = Vec::with_capacity(qs.len());
+    for c in qs.chunks(QUERY_CHUNK) {
+        out.extend(w.resolved.query(w.ctx, &arena, c)?);
+    }
+    Ok(out)
+}
+
+/// Query batches 1 and 2: identifier patterns that name items, then every other path of the bodies. Returns the
+/// number of queries and of paths that resolved to nothing.
+fn resolve_bodies(
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    facts: &Facts,
+    sworld: &SWorld,
+    bodies: &mut [Body],
+    threads: usize,
+) -> Result<(usize, usize), String> {
+    let scope_of = |d: u32| dump.defs[d as usize].module;
+    let mut q1: Vec<Query> = vec![];
+    let mut q1_at: Vec<(usize, u32)> = vec![];
+    for (bi, b) in bodies.iter().enumerate() {
+        for n in 0..b.len() as u32 {
+            if b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0 {
+                q1.push(Query { segs: vec![b.payload[n as usize]], scope: scope_of(b.def), def: b.def, ns: NS_VALUE });
+                q1_at.push((bi, n));
+            }
+        }
+    }
+    let r1 = query_chunked(w, &q1)?;
+    let mut is_path: Vec<HashMap<u32, (u32, u32)>> = vec![HashMap::new(); bodies.len()];
+    for (i, &(bi, n)) in q1_at.iter().enumerate() {
+        let r = r1[i];
+        if r.res != 0 && r.rest == 0 && res::class(r.res) == res::DEF {
+            let kd = sworld.kind(res::payload(r.res));
+            let unit = facts.ctor.get(res::payload(r.res) as usize).copied() == Some(0);
+            if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+                || (matches!(kd, dk::VARIANT | dk::STRUCT) && unit)
+            {
+                is_path[bi].insert(n, (r.res, 0));
+            }
+        }
+    }
+    // The locals walk is per body: run it on worker threads, then gather the queries in body order.
+    type Work<'a> = (&'a mut Body, &'a HashMap<u32, (u32, u32)>);
+    let mut work: Vec<Work<'_>> = bodies.iter_mut().zip(is_path.iter()).collect();
+    let per = work.len().div_ceil(threads.max(1)).max(1);
+    let walked: Vec<Vec<locals::PathQ>> = std::thread::scope(|s| {
+        let hs: Vec<_> = work
+            .chunks_mut(per)
+            .map(|c| {
+                s.spawn(move || {
+                    c.iter_mut()
+                        .map(|(b, ip)| {
+                            let pi = |n: u32| ip.contains_key(&n);
+                            let mut wk = locals::Walker::new(b, &pi);
+                            wk.run();
+                            let qs = std::mem::take(&mut wk.queries);
+                            for (&n, &(r, _)) in ip.iter() {
+                                b.res[n as usize] = r;
+                            }
+                            qs
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().expect("locals worker panicked")).collect()
+    });
+    let mut q2: Vec<Query> = vec![];
+    let mut q2_at: Vec<(usize, u32)> = vec![];
+    for (bi, qs) in walked.into_iter().enumerate() {
+        let def = bodies[bi].def;
+        for q in qs {
+            q2.push(Query { segs: q.segs, scope: scope_of(def), def, ns: q.ns });
+            q2_at.push((bi, q.node));
+        }
+    }
+    let r2 = query_chunked(w, &q2)?;
+    let mut unresolved = 0;
+    for (i, &(bi, n)) in q2_at.iter().enumerate() {
+        let b = &mut bodies[bi];
+        if b.res[n as usize] == 0 {
+            b.res[n as usize] = r2[i].res;
+            b.rest[n as usize] = r2[i].rest;
+            if r2[i].res == 0 {
+                unresolved += 1;
+            }
+        }
+    }
+    Ok((q1.len() + q2.len(), unresolved))
+}
+
+/// `items`: `(crate name, oracle items.txt text)` for the impl numbering; `strip`: the rust-src prefix to remove from
+/// file names; `want`: oracle def paths of the bodies to prepare (only plain fns and assoc fns with a body).
+pub fn prepare(
+    w: &mut World,
+    items: &[(&str, String, String)],
+    strips: &[String],
+    want: &[String],
+) -> Result<Prepared, String> {
+    let dump = dump_with_items(&w.corpus, &w.resolved, &w.lowered, items);
+    let mut p = prepare_world(w, &dump, strips);
+    let mut st = PrepStats { wanted: want.len(), ..Default::default() };
+    let mut src = BodySrc::new(w)?;
+    let t = Instant::now();
+    // The oracle comparison skips bodies defined inside macro output: rustc's spans for them point into the macro,
+    // so span-keyed comparison is unreliable. (`prepare_batch` itself prepares them; the driver needs them.)
+    let ast = &w.corpus.parsed.ast;
+    let mut defs = vec![];
+    let mut paths: HashMap<u32, String> = HashMap::new();
+    for pth in want {
+        match p
+            .facts
+            .by_path
+            .get(pth)
+            .and_then(|d| d.iter().find(|&&d| matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN)))
+        {
+            Some(&d) => {
+                if ast.tok_lo.as_slice()[p.sworld.defs[d as usize].node as usize] >= src.n_file_toks {
+                    st.macro_made += 1;
+                } else if paths.insert(d, pth.clone()).is_none() {
+                    defs.push(d);
+                }
+            }
+            None => st.not_fn += 1,
+        }
+    }
+    let refs = WorldRefs { corpus: &w.corpus, resolved: &w.resolved, ctx: &w.ctx };
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
+    let batch = prepare_batch(&mut w.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, threads)?;
+    st.queries = batch.queries;
+    st.expand_invocations = batch.invocations;
+    st.no_body = batch.no_body + batch.fails.len();
+    let body_paths = batch.bodies.iter().map(|b| paths[&b.def].clone()).collect();
+    st.found = batch.bodies.len();
+    st.ms.push(("bodies", ms(t)));
+    st.ms.extend(batch.ms.iter().map(|&(k, v)| (k, v)));
+    st.ms.append(&mut p.stats.ms);
+    p.bodies = batch.bodies;
+    p.body_paths = body_paths;
+    p.stats = st;
+    Ok(p)
+}

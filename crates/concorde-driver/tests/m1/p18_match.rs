@@ -124,7 +124,8 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     line(b"axis2", describe((0, 9)) as i64);
     line(b"diag", describe((4, 4)) as i64);
     line(b"mul", describe((3, 5)) as i64);
-    line(b"buckets", (bucket(b'q') + bucket(b'Q') * 10 + bucket(b'5') * 100 + bucket(b' ') * 20 + bucket(b'#')) as i64);
+    let b = |c: u8| bucket(c) as i64;
+    line(b"buckets", b(b'q') + b(b'Q') * 10 + b(b'5') * 100 + b(b' ') * 20 + b(b'#'));
     line(b"bind", (bind(3) + bind(50) + bind(500)) as i64);
     line(b"arr", (arr([0, 1, 2]) + arr([1, 0, 2]) * 10 + arr([1, 2, 3]) * 100) as i64);
     line(b"bools", (bools(true, false) * 10 + bools(false, true)) as i64);

@@ -27,9 +27,10 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Phase B of lowering runs in this many shards, one thread each (`CONCORDE_LOWER_SHARDS` overrides; 1 = serial). The
-/// output depends on it, so it is fixed rather than taken from the machine.
-const LOWER_SHARDS: usize = 8;
+/// Phase B of lowering runs in this many shards, taken by the worker threads as they go (`CONCORDE_LOWER_SHARDS`
+/// overrides; 1 = serial). The output depends on it, so it is fixed rather than taken from the machine. 16 on 16
+/// threads: lower 47-48 ms against 58-63 for 8 shards on 8 threads (std hello, docs/SPEED.md).
+const LOWER_SHARDS: usize = 16;
 
 /// Chunk sizes of the type checker's waves (nodes, bodies).
 const WAVE_NODES: usize = 4000;

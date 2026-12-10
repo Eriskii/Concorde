@@ -85,3 +85,19 @@ fn cfg_select_takes_the_first_true_arm() {
     let r = run("cfg_select! { windows => { mod a; } _ => { mod c; } }");
     assert_eq!(r, ["mod c;"]);
 }
+
+#[test]
+fn cfg_select_arms_may_end_with_commas() {
+    let r = run("cfg_select! { windows => { mod a; }, target_os = \"macos\" => { mod b; }, _ => { mod c; } }");
+    assert_eq!(r, ["mod b;"]);
+    let r = run("cfg_select! { windows => { 512 }, _ => { 8 * 1024 } }");
+    assert_eq!(r, ["8 * 1024"]);
+}
+
+#[test]
+fn assert_condition_is_an_expression() {
+    // The comma of the turbofish belongs to the condition (rustc parses it as an expression).
+    let r = run("assert!(size_of::<A>() == size_of::<B<u16, N>>());");
+    let cond = "size_of::< A > () == size_of::< B < u16, N >> ()";
+    assert_eq!(r[0], format!("if!({cond}) {{ $crate::panicking::panic(\"assertion failed: {cond}\") }}"));
+}

@@ -8,6 +8,7 @@ use concorde_check::exec::{Verdict, run_typed};
 use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world};
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
+use concorde_cpu::trace;
 use concorde_front::{Options, run};
 use concorde_load::UserCrate;
 use std::time::Instant;
@@ -74,20 +75,26 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     opts.bodies = true;
     opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
     let t = Instant::now();
+    let span = trace::span("front");
     let front = run(&opts, t0)?;
+    drop(span);
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     sc.notes.push(format!("front: {}", front.timings.report()));
     let t = Instant::now();
+    let span = trace::span("world");
     let mut world = front.into_world()?;
     concorde_syntax::register(&mut world.ctx)?;
     sc.stage("world", ms(t));
+    drop(span);
 
     let t = Instant::now();
+    let span = trace::span("tables");
     let strips = vec![strip, format!("{}/", abs.parent().unwrap().to_string_lossy())];
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     let mut p = prepare_world(&world, &dump, &strips);
     let mut src = BodySrc::new(&world)?;
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
+    drop(span);
     for (k, v) in &p.stats.ms {
         sc.stage_sub(k, *v);
     }
@@ -100,6 +107,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
+    let span = trace::span("bodies prep");
     let refs = WorldRefs {
         corpus: &world.corpus,
         resolved: &world.resolved,
@@ -117,6 +125,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             let h = env_table.then(|| {
                 scope.spawn(|| {
                     let t = Instant::now();
+                    let _s = trace::span("param envs");
                     (concorde_check::gpu::env::build(sw, tcx, &defs, cfg.threads), ms(t))
                 })
             });
@@ -126,6 +135,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     };
     let batch = batch?;
     sc.stage("bodies: parse+expand, flatten, resolve", ms(t));
+    drop(span);
     if let Some((et, env_ms)) = envs {
         sc.stage_sub("param envs of all defs, overlapped [cpu, threads]", env_ms);
         let st = concorde_check::gpu::env::install(&mut p.sworld, et);
@@ -167,6 +177,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Type check: one parallel batch over every prepared body.
     let t = Instant::now();
+    let span = trace::span("type check");
     // With `CONCORDE_CHECK_GPU=1` the item rules of every round run on the GPU (`concorde_check::gpu::lockstep`). If the
     // GPU cannot be set up, the CPU checks everything.
     // The lowerer's ADT table needs only the dump and the solver world: it is built meanwhile, on a thread of its own.
@@ -174,6 +185,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let inputs = AdtInputs(&dump, &p.sworld);
         let adts = scope.spawn(move || {
             let t = Instant::now();
+            let _s = trace::span("ADT table");
             (inputs.build(), ms(t))
         });
         let mut on_gpu = check_on_gpu();
@@ -229,6 +241,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         };
         (tr, on_gpu, adts.join().expect("ADT table thread"))
     });
+    drop(span);
     let mode = if on_gpu { "gpu+cpu" } else { "cpu" };
     sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), ms(t));
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
@@ -255,10 +268,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sess.fill(tr.typed);
     // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared and checked here, evaluated by lowering.
     let t = Instant::now();
+    let span = trace::span("signature consts");
     let sig = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld)?;
     let n_sig = sig.len();
     sess.check_sig_consts(&mut p.tcx, sig);
     sc.stage(&format!("signature consts ({n_sig}): prepare + check [cpu]"), ms(t));
+    drop(span);
 
     let t = Instant::now();
     let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
@@ -278,7 +293,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
     let lo = concorde_lower::Opts { roots, keep_going: cfg.keep_going, shards, threads: cfg.threads };
+    let span = trace::span("lower");
     let (m, ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
+    drop(span);
     sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
     if shards > 1 {
         sc.notes.push(format!(
@@ -302,12 +319,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     let mut m = m;
     let t = Instant::now();
+    let span = trace::span("codegen");
     let mut rejected = crate::codegen::check_imports(&mut m, &ls, cfg.keep_going)?;
     let t_imports = ms(t);
     let mut runs = vec![];
     rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, cfg.keep_going, &mut runs)?);
     sc.take_rejected(&rejected, &ls);
     sc.stage("codegen + link + sign (cpu)", ms(t));
+    drop(span);
     sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
     for (i, r) in runs.iter().enumerate() {
         sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);

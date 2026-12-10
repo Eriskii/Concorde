@@ -20,6 +20,7 @@ use concorde_check::facts::Facts;
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::{Caps, FuncId, ModuleBuf};
+use concorde_cpu::trace;
 use concorde_layout::{AdtTable, HeaderCx, LayoutCx};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -151,12 +152,15 @@ fn start_cx<'a>(
 
 fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     let t0 = std::time::Instant::now();
+    let span = trace::span_with(|| format!("lower: shard {} setup", j.index));
     let mut m = merge::fork(j.ctx, j.base, j.caps)?;
     let base = Base::of(&m);
     let base_statics = j.phase.static_list.len();
     let ph = j.phase;
     let mut cx = start_cx(j.f, j.w, j.sess, j.prov, j.dump, ph, Some((j.owners, j.index)));
     let t_setup = t0.elapsed().as_secs_f64() * 1e3;
+    drop(span);
+    let span = trace::span_with(|| format!("lower: shard {} drain", j.index));
     let mut st = Stats::default();
     let mut dr =
         Drain { qi: cx.queue.len(), statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::new() };
@@ -165,6 +169,8 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
         st.root_fids.push(f.0);
     }
     dr.run(&mut cx, &mut m, opts, &mut st)?;
+    drop(span);
+    let _span = trace::span_with(|| format!("lower: shard {} keys", j.index));
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
             "[shard {}] {} roots from {}, setup {t_setup:.1} ms, lowered {} functions ({} ops, {} stubs, {} panics, {} roots \
@@ -251,7 +257,9 @@ pub(crate) fn phase_b<'a>(
         callees.dedup();
         tb.body.len().max(1) + callees.iter().filter_map(|c| typed.get(c)).map(|t| t.body.len()).sum::<usize>()
     };
+    let span = trace::span("lower: partition");
     let parts = partition(&opts.roots, weight, opts.shards, opts.threads);
+    drop(span);
     let mut owners: FxMap<u32, u32> = FxMap::default();
     for (i, p) in parts.iter().enumerate() {
         owners.extend(p.iter().map(|&d| (d, i as u32)));
@@ -309,10 +317,12 @@ pub(crate) fn phase_b<'a>(
                 .expect("lowering shard thread");
         }
         // Phase A, on this thread; its module is `m` itself, laid out before every shard's.
+        let span = trace::span("lower: phase A");
         let mut a = start_cx(cx.f, cx.w, cx.sess.share(), cx.prov, dump, &phase, None);
         if let Err(e) = dr.run(&mut a, m, opts, st) {
             err = Some(e);
         }
+        drop(span);
         (st.reach_funcs, st.reach_statics) = (a.queue.len(), a.static_list.len());
         t_a = t0.elapsed().as_secs_f64() * 1e3;
         let mg = merger.insert(Merger::new(m, base));
@@ -333,6 +343,7 @@ pub(crate) fn phase_b<'a>(
             };
             drop(g);
             t_last = t0.elapsed().as_secs_f64() * 1e3;
+            let _span = trace::span_with(|| format!("lower: merge plan shard {i}"));
             match r {
                 Ok(mut o) if err.is_none() => {
                     if let Err(e) = mg.add(&mut o.app) {
@@ -351,7 +362,9 @@ pub(crate) fn phase_b<'a>(
     type Rest = (Stats, Names);
     let (apps, rest): (Vec<Appendix>, Vec<Rest>) = planned.into_iter().map(|o| (o.app, (o.st, o.names))).unzip();
     let t_run = t0.elapsed().as_secs_f64() * 1e3;
+    let span = trace::span("lower: merge write");
     let shifts = merger.expect("merger").finish(m, &apps)?;
+    drop(span);
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
             "[shards] jobs ready {t_jobs:.1} ms, phase A done {t_a:.1} ms, last shard done {t_last:.1} ms, laid out \

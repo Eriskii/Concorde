@@ -76,6 +76,7 @@ fn missing_imports(m: &ModuleBuf) -> Vec<bool> {
 
 /// Stubs every function that calls an import libSystem lacks, and binds those imports to `abort`.
 pub fn check_imports(m: &mut ModuleBuf, ls: &Stats, keep_going: bool) -> Result<Vec<Rejected>, String> {
+    let _span = concorde_cpu::trace::span("codegen: imports libSystem lacks");
     let miss = missing_imports(m);
     if !miss.iter().any(|&x| x) {
         return Ok(vec![]);
@@ -121,7 +122,9 @@ pub fn compile(
     for _ in 0..MAX_RUNS {
         let _ = std::fs::remove_file(out);
         let t = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("codegen: back end run");
         let r = be.compile_collect(m, out);
+        drop(span);
         runs.push(t.elapsed().as_secs_f64() * 1e3);
         let bad = match r {
             Ok(_) => return Ok(rejected),

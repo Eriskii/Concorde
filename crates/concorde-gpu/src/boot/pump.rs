@@ -210,6 +210,9 @@ fn run(epoch: u64, started: Instant, cfg: PumpConfig, build: Arc<LibBuild>) {
             if !c.running || c.epoch != epoch {
                 break;
             }
+            if concorde_cpu::trace::enabled() {
+                crate::context::trace_on_completion(&cmd, "pump".to_string());
+            }
             cmd.commit();
             if c.stats.command_buffers == 0 {
                 c.stats.first_commit_ms = started.elapsed().as_secs_f64() * 1000.0;

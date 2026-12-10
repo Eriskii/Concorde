@@ -362,6 +362,7 @@ pub fn run_typed(
                 let b = std::thread::Builder::new().stack_size(256 << 20);
                 b.spawn_scoped(sc, move || {
                     let ts = Instant::now();
+                    let _span = concorde_cpu::trace::span("check worker");
                     let mut solver = Some(Solver::new(w, shared.clone()));
                     if let Some(s) = solver.as_mut() {
                         crate::gpu::t3probe::attach(s);
@@ -375,7 +376,9 @@ pub fn run_typed(
                         if c >= cs.len() {
                             break;
                         }
+                        let span = concorde_cpu::trace::span("check chunk");
                         let out = check_chunk_cpu(f, w, shared, lang, bodies, &mut solver, &cs[c], panics);
+                        drop(span);
                         slots.lock().unwrap()[c] = Some(out);
                     }
                     if let Some(s) = solver.as_mut() {
@@ -413,6 +416,7 @@ pub(crate) fn finish_typed(
     let chunks = all.len();
     let n = bodies.len();
     let t = Instant::now();
+    let span = concorde_cpu::trace::span("check: import types (serial)");
     let n_before = tcx.ents.len() + tcx.pool.len();
     let mut stats = WaveStats::default();
     let mut maps = vec![];
@@ -428,13 +432,16 @@ pub(crate) fn finish_typed(
     }
     let new_types = tcx.ents.len() + tcx.pool.len() - n_before;
     let import_ms = t.elapsed().as_secs_f64() * 1e3;
+    drop(span);
     let t = Instant::now();
+    let _span = concorde_cpu::trace::span("check: rewrite results");
     let mut parts: Vec<Part> = all.into_iter().flat_map(|(p, _)| p).collect();
     {
         let per = parts.len().div_ceil(threads.max(1)).max(1);
         std::thread::scope(|sc| {
             for (ps, ms) in parts.chunks_mut(per).zip(maps.chunks(per)) {
                 sc.spawn(move || {
+                    let _span = concorde_cpu::trace::span("check: rewrite results (thread)");
                     for (p, m) in ps.iter_mut().zip(ms) {
                         for tb in p.typed.iter_mut() {
                             m.body(tb);

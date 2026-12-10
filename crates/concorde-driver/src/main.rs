@@ -32,6 +32,9 @@ fn usage() -> ! {
 
 fn main() {
     let t0 = std::time::Instant::now();
+    // `CONCORDE_TRACE=<file>`: the whole-process timeline (docs/SPEED.md).
+    concorde_cpu::trace::mark("main");
+    concorde_cpu::trace::start_sampler();
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
     let file_arg = args.get(2).filter(|a| !a.starts_with('-')).cloned();
@@ -86,6 +89,8 @@ fn main() {
     if let Some(d) = &scratch {
         let _ = std::fs::remove_dir_all(d);
     }
+    concorde_cpu::trace::mark("exit");
+    concorde_cpu::trace::finish();
     match r {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {

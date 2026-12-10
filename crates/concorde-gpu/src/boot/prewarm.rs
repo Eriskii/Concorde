@@ -165,12 +165,14 @@ fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {
     threads::spawn(move || {
         let _guard = FailOnUnwind(b.clone());
         let t = Instant::now();
+        let span = concorde_cpu::trace::span_with(|| format!("boot: compile {}", b.label));
         let lib = match gpu.device().newLibraryWithSource_options_error(&NSString::from_str(&b.source), None) {
             Ok(lib) => lib,
             Err(e) => {
                 return b.fail(format!("Metal shader compilation failed ({}):\n{}", b.label, e.localizedDescription()));
             }
         };
+        drop(span);
         {
             let mut st = b.lock();
             st.lib = Some(Shared(lib.clone()));
@@ -196,6 +198,7 @@ fn start_build(gpu: &'static BootGpu, b: Arc<LibBuild>) {
 fn create_pipeline(gpu: &BootGpu, b: &Arc<LibBuild>, lib: &Library, kernel: &str) {
     let _guard = FailOnUnwind(b.clone());
     let t = Instant::now();
+    let _span = concorde_cpu::trace::span_with(|| format!("boot: pipeline {kernel}"));
     let made = lib
         .newFunctionWithName(&NSString::from_str(kernel))
         .ok_or_else(|| format!("kernel '{kernel}' not found in library '{}'", b.label))

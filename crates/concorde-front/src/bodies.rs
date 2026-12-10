@@ -99,20 +99,27 @@ fn expand_round(
 ) -> Result<BodyStats, String> {
     let first_seg = ex.arena.len();
     let t = std::time::Instant::now();
+    let span = concorde_cpu::trace::span("bodies: plan + stage");
     let plan = ex.plan_stage(leaves)?;
     if let (Some(early), Some(gpu)) = (early, gpu) {
         let copies = plan.copies();
         let st = ex.write_stage(plan);
+        drop(span);
         let mut bs = BodyStats { bodies: st.order.len(), stage_ms: ms(t), ..Default::default() };
         let t = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("bodies: parse (early batch + late pieces)");
         let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies)?;
+        drop(span);
         bs.parse_ms = ms(t);
         if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
             eprintln!("[front] early batch: {es:?}");
         }
         let t = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("bodies: link");
         ex.link_bodies(&st, base, &errors);
         bs.attach_ms = ms(t);
+        drop(span);
+        let _span = concorde_cpu::trace::span("bodies: expand macro calls");
         return ex.expand_in_bodies(first_seg, syn, bs);
     }
     let gpu = gpu.filter(|_| plan.tokens() >= GPU_MIN_TOKENS);
@@ -121,10 +128,12 @@ fn expand_round(
         g.scratch = Some(parser.frag_scratch(ctx, plan.tokens(), plan.units())?);
     }
     let st = ex.write_stage(plan);
+    drop(span);
     let n = st.order.len();
     let mut bs = BodyStats { bodies: n, stage_ms: ms(t), ..Default::default() };
     if n > 0 {
         let t = std::time::Instant::now();
+        let _span = concorde_cpu::trace::span_with(|| format!("bodies: parse round ({} tokens)", st.hi - st.lo));
         let parsed = match g.as_mut() {
             Some(g) => g.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
             None => syn.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
@@ -139,6 +148,7 @@ fn expand_round(
         ex.attach_bodies(&st, &parsed);
         bs.attach_ms = ms(t);
     }
+    let _span = concorde_cpu::trace::span("bodies: expand macro calls");
     ex.expand_in_bodies(first_seg, syn, bs)
 }
 
@@ -154,7 +164,9 @@ pub fn expand_all(
     let mut total = BodyStats::default();
     let mut from = 0;
     for _ in 0..MAX_NESTING {
+        let span = concorde_cpu::trace::span("bodies: find leaves");
         let leaves = unparsed_leaves(ex, from);
+        drop(span);
         if leaves.is_empty() {
             break;
         }

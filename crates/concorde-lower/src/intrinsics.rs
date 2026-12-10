@@ -8,10 +8,10 @@ use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
     pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
-        if let Some(op) = name.strip_prefix("simd::") {
-            if let Some(v) = self.simd_intrinsic(op, &vals, ret)? {
-                return Ok(v);
-            }
+        if let Some(op) = name.strip_prefix("simd::")
+            && let Some(v) = self.simd_intrinsic(op, &vals, ret)?
+        {
+            return Ok(v);
         }
         if let Some(v) = self.intrinsic_bits(name, &vals, ret)? {
             return Ok(v);

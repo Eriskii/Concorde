@@ -92,8 +92,7 @@ impl Fx<'_, '_, '_> {
             (Some((a, sg)), _, _, Some(f)) => {
                 let d = self.tmp(f);
                 let s2 = if a == TY_I8 || a == TY_I16 || a == TY_I32 { self.int_conv(s, a, TY_I64, sg) } else { s };
-                let src_ty = if a == TY_I128 { TY_I64 } else { TY_I64 };
-                self.b.op(if sg { OP_SITOFP } else { OP_UITOFP }, f, src_ty as u16, d, s2, 0);
+                self.b.op(if sg { OP_SITOFP } else { OP_UITOFP }, f, TY_I64 as u16, d, s2, 0);
                 Ok(V::Sc(d, f))
             }
             (_, Some(f), Some((b, sg)), _) => {

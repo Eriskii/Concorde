@@ -107,10 +107,10 @@ impl Cx<'_> {
             if root.to_string_lossy() == p {
                 return self.user_file.clone();
             }
-            if let (Some(dir), Some(gdir)) = (root.parent(), given.parent()) {
-                if let Ok(rel) = std::path::Path::new(&p).strip_prefix(dir) {
-                    return gdir.join(rel).to_string_lossy().to_string();
-                }
+            if let (Some(dir), Some(gdir)) = (root.parent(), given.parent())
+                && let Ok(rel) = std::path::Path::new(&p).strip_prefix(dir)
+            {
+                return gdir.join(rel).to_string_lossy().to_string();
             }
         }
         p

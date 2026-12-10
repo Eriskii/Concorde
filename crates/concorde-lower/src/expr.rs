@@ -229,10 +229,10 @@ impl Fx<'_, '_, '_> {
             St::Vl(v, t) => Ok((v, t)),
             St::P(p, t) => {
                 let tl = self.tl(t)?;
-                if self.cx.needs_drop(t) {
-                    if let Some(n) = origin {
-                        self.note_move(n);
-                    }
+                if self.cx.needs_drop(t)
+                    && let Some(n) = origin
+                {
+                    self.note_move(n);
                 }
                 Ok((self.load_v(p, &tl), t))
             }

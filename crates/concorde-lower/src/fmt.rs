@@ -119,10 +119,10 @@ impl Fx<'_, '_, '_> {
         let mut counts: Vec<u32> = vec![];
         for p in &phs {
             for c in [&p.width, &p.precision] {
-                if let Count::Arg(a) = *c {
-                    if !counts.contains(&a) {
-                        counts.push(a);
-                    }
+                if let Count::Arg(a) = *c
+                    && !counts.contains(&a)
+                {
+                    counts.push(a);
                 }
             }
         }

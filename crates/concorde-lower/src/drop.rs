@@ -50,30 +50,29 @@ impl Fx<'_, '_, '_> {
     /// A value was moved out of the place named by expression `n`: its local is not dropped any more (siblings of a
     /// partially moved field leak, a documented approximation).
     pub fn note_move(&mut self, n: u32) {
-        if let Some(v) = self.root_local(n) {
-            if let Some(&f) = self.lflag.get(&v) {
-                let z = self.konst(TY_I8, 0);
-                self.b.copy(TY_I8, f, z);
-            }
+        if let Some(v) = self.root_local(n)
+            && let Some(&f) = self.lflag.get(&v)
+        {
+            let z = self.konst(TY_I8, 0);
+            self.b.copy(TY_I8, f, z);
         }
     }
 
     pub fn set_flag_for(&mut self, lhs: u32) {
-        if self.nk(lhs) == k::E_PATH {
-            if let Some(v) = self.root_local(lhs) {
-                self.set_local_flag(v);
-            }
+        if self.nk(lhs) == k::E_PATH
+            && let Some(v) = self.root_local(lhs)
+        {
+            self.set_local_flag(v);
         }
     }
 
     /// Drops the old value of an assignment target (only if initialized, for a local with a flag).
     pub fn drop_assigned(&mut self, lhs: u32, pl: Pl, ty: u32) -> R<()> {
-        if self.nk(lhs) == k::E_PATH {
-            if let Some(v) = self.root_local(lhs) {
-                if let Some(&flag) = self.lflag.get(&v) {
-                    return self.drop_ent(DropEnt { pl, ty, flag });
-                }
-            }
+        if self.nk(lhs) == k::E_PATH
+            && let Some(v) = self.root_local(lhs)
+            && let Some(&flag) = self.lflag.get(&v)
+        {
+            return self.drop_ent(DropEnt { pl, ty, flag });
         }
         self.drop_value(pl, ty)
     }

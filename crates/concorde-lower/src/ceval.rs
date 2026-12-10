@@ -282,10 +282,10 @@ impl Cx<'_> {
             for &c in kids.iter().rev() {
                 stack.push(c);
             }
-            if dump.kind(n) == concorde_syntax::ast::TY_ARRAY {
-                if let Some(l) = kids.iter().copied().find(|&c| dump.kind(c) == concorde_syntax::ast::ARRAY_LEN) {
-                    lens.push(l);
-                }
+            if dump.kind(n) == concorde_syntax::ast::TY_ARRAY
+                && let Some(l) = kids.iter().copied().find(|&c| dump.kind(c) == concorde_syntax::ast::ARRAY_LEN)
+            {
+                lens.push(l);
             }
         }
         if lens.len() != arrays.len() {
@@ -333,13 +333,12 @@ fn replace_arrays(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, map: &[(u32, u3
     if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
         return t;
     }
-    if tcx.kind(t) == concorde_ty::consts::tk::ARRAY {
-        if let Some(&(old, new)) = map.get(*next) {
-            if old == t {
-                *next += 1;
-                return new;
-            }
-        }
+    if tcx.kind(t) == concorde_ty::consts::tk::ARRAY
+        && let Some(&(old, new)) = map.get(*next)
+        && old == t
+    {
+        *next += 1;
+        return new;
     }
     let mut kids = vec![];
     tcx.kids(t, &mut kids);

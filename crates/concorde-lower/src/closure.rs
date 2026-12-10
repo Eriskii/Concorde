@@ -64,11 +64,11 @@ impl Fx<'_, '_, '_> {
             if cap.kind == VALUE {
                 let stl = self.tl(sty)?;
                 self.copy(fp, src, stl.size);
-                if self.cx.needs_drop(sty) {
-                    if let Some(&f) = self.lflag.get(&cap.var) {
-                        let z = self.konst(TY_I8, 0);
-                        self.b.copy(TY_I8, f, z);
-                    }
+                if self.cx.needs_drop(sty)
+                    && let Some(&f) = self.lflag.get(&cap.var)
+                {
+                    let z = self.konst(TY_I8, 0);
+                    self.b.copy(TY_I8, f, z);
                 }
             } else {
                 // A borrow of an unsized place is a fat pointer.

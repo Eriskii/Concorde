@@ -331,7 +331,7 @@ impl<'m> Interp<'m> {
                         a
                     } else {
                         let p = self.rd(TY_PTR, a)? as u64;
-                        if p < FUNC_BASE || (p - FUNC_BASE) % 16 != 0 {
+                        if p < FUNC_BASE || !(p - FUNC_BASE).is_multiple_of(16) {
                             return Err(format!("const eval: indirect call of {p:#x}"));
                         }
                         ((p - FUNC_BASE) / 16) as u32

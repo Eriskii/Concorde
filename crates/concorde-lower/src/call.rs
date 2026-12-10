@@ -254,8 +254,8 @@ impl Fx<'_, '_, '_> {
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
-        if path.starts_with("core::intrinsics::") {
-            return self.intrinsic(&path["core::intrinsics::".len()..], &args, vals, ret);
+        if let Some(name) = path.strip_prefix("core::intrinsics::") {
+            return self.intrinsic(name, &args, vals, ret);
         }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {

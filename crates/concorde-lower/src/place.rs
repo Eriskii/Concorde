@@ -82,8 +82,10 @@ impl Fx<'_, '_, '_> {
         let sz = tsize(ty);
         let d = self.tmp(ty);
         match p.b {
-            Base::Fr(o) if (o + p.off) % sz == 0 && o + p.off + sz <= reach(ty) => self.b.copy(ty, d, o + p.off),
-            Base::Ptr(s) if p.off % sz == 0 && p.off / sz < 4096 => self.b.load(ty, d, s, p.off),
+            Base::Fr(o) if (o + p.off).is_multiple_of(sz) && o + p.off + sz <= reach(ty) => {
+                self.b.copy(ty, d, o + p.off)
+            }
+            Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.load(ty, d, s, p.off),
             _ => {
                 let a = self.addr(p);
                 self.b.load(ty, d, a, 0);
@@ -95,8 +97,10 @@ impl Fx<'_, '_, '_> {
     pub fn st(&mut self, p: Pl, ty: u8, v: Slot) {
         let sz = tsize(ty);
         match p.b {
-            Base::Fr(o) if (o + p.off) % sz == 0 && o + p.off + sz <= reach(ty) => self.b.copy(ty, o + p.off, v),
-            Base::Ptr(s) if p.off % sz == 0 && p.off / sz < 4096 => self.b.store(ty, s, v, p.off),
+            Base::Fr(o) if (o + p.off).is_multiple_of(sz) && o + p.off + sz <= reach(ty) => {
+                self.b.copy(ty, o + p.off, v)
+            }
+            Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.store(ty, s, v, p.off),
             _ => {
                 let a = self.addr(p);
                 self.b.store(ty, a, v, 0);

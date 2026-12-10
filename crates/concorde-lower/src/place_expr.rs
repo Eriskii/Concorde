@@ -86,10 +86,10 @@ impl Fx<'_, '_, '_> {
         if let Some(&(p, t)) = self.locals.get(&var) {
             return Ok((p, t));
         }
-        if self.clo.is_some() {
-            if let Some(c) = self.capture_place(var, &[])? {
-                return Ok(c);
-            }
+        if self.clo.is_some()
+            && let Some(c) = self.capture_place(var, &[])?
+        {
+            return Ok(c);
         }
         Err(format!("unbound local (node {var})"))
     }

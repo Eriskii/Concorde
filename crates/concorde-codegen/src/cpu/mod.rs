@@ -25,6 +25,31 @@ mod tables;
 pub use sha::sha256;
 use tables::Tables;
 
+/// Finds ops that have no stencil, before code generation: a frontend can then replace the function that contains one
+/// instead of failing the whole build at emit time.
+pub struct StencilCheck {
+    t: Tables,
+}
+
+impl Default for StencilCheck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StencilCheck {
+    pub fn new() -> Self {
+        StencilCheck { t: Tables::new() }
+    }
+
+    /// Index of the first op in `ops` with no stencil (`Const`, `CopyN` and `Memcpy` are emitted without one).
+    pub fn first_missing(&self, ops: &[crate::ir::Op]) -> Option<usize> {
+        ops.iter().position(|op| {
+            !matches!(op.code, OP_CONST | OP_COPYN | OP_MEMCPY) && self.t.stencil_id(op) == tables::NO_STENCIL
+        })
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct CpuTimes {
     pub image_ms: f64,

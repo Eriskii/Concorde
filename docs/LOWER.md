@@ -23,16 +23,26 @@ because the IR is already a stack-slot language. The things MIR exists for are h
 
 ## Monomorphization
 
-A CPU worklist for now, a GPU-driven loop later (`MIDDLE.md`):
+A CPU worklist for now (`concorde-lower/src/worklist.rs`), a GPU-driven loop later (`MIDDLE.md`). Every body is checked
+before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads the typed bodies and never checks on demand.
 
-1. Roots: the user's `main`, wrapped by the compiler-generated C `main` that calls `std::rt::lang_start`, plus the
-   lang items codegen needs, the allocator shims (below), and anything referenced by statics.
-2. Lowering an instance emits calls as (callee def, concrete generic args). Each goes through the solver's
-   `resolve_instance` (impl method, provided default, virtual call or shim), then into a dedup table keyed by
-   (def, interned args), which assigns a function id.
-3. Each new instance is lowered. Vtables are emitted per (concrete type, trait) the first time an unsize to
-   `dyn Trait` is lowered, with slots in rustc's order (`resolve_instance` already numbers them), plus drop, size
-   and align.
+1. **Phase A:** the user's `main` (plus `#[panic_handler]`), and later the compiler-generated C `main` that calls
+   `std::rt::lang_start`, the lang items codegen needs and the allocator shims (below). Lowering an instance emits
+   calls as (callee def, concrete generic args); each goes through the solver's `resolve_instance` (impl method,
+   provided default, virtual call or shim), then into a dedup table keyed by (def, interned args), which assigns a
+   function id. Statics referenced along the way get their initializers lowered too; exactly these statics (the ones
+   `main` reaches) are initialized before `main`.
+2. **Phase B:** every other root, from the driver: every non-generic fn, assoc fn, const and static initializer of every
+   crate the program links. The worklist continues until no new instance appears, so it collects the generic instances
+   all those bodies need.
+3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
+   rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
+
+**Failures are counted, never hidden.** An instance that fails to lower (an error or a panic of the lowerer, or an op
+without a stencil) has its partial ops rolled back and becomes a trap stub (`Prologue; Trap`), recorded with its reason
+and whether phase A reached it. The driver applies the same policy to functions the back end rejects and to functions
+that call a libSystem symbol that does not exist. A failure in the user crate is a build error (except in
+`concorde scoreboard`). `concorde build --timings` prints the counts and the most common reasons per stage.
 
 Generic bodies are type-checked once. Substitution happens at lowering time: every type a node carries is
 substituted and normalized (projections) before layout. Cache layouts and normalizations per concrete type.

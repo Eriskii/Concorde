@@ -1,0 +1,56 @@
+//! What a build compiles: every def with a body in every crate the program links. A std program links the whole std
+//! graph (`std` and its dependencies, transitively); a `#![no_std]` program links `core` and `compiler_builtins`, plus
+//! the crates it names with `extern crate` (and their dependencies).
+
+use concorde_check::facts::Facts;
+use concorde_resolve::consts::dk;
+use concorde_resolve::harness::CrateSpec;
+use concorde_ty::consts::tf;
+use concorde_ty::solve_cpu::{Tcx, World};
+
+/// Per crate index: whether the program links it (the user crate included).
+pub fn linked_crates(specs: &[CrateSpec], f: &Facts, w: &World, user: u32) -> Vec<bool> {
+    let by_name = |n: &str| specs.iter().position(|s| s.name == n);
+    let mut roots: Vec<usize> = vec![user as usize];
+    let base: &[&str] =
+        if specs[user as usize].no_std { &["core", "compiler_builtins"] } else { &["std", "core", "alloc"] };
+    roots.extend(base.iter().filter_map(|n| by_name(n)));
+    for d in 0..w.defs.len() as u32 {
+        if w.kind(d) == dk::EXTERN_CRATE && f.krate.get(d as usize) == Some(&user) {
+            let name = f.syms.get(w.defs[d as usize].name as usize).map(String::as_str).unwrap_or("");
+            roots.extend(by_name(name));
+        }
+    }
+    let mut linked = vec![false; specs.len()];
+    while let Some(c) = roots.pop() {
+        if std::mem::replace(&mut linked[c], true) {
+            continue;
+        }
+        if c != user as usize {
+            roots.extend(specs[c].deps.iter().map(|d| d.1));
+        }
+    }
+    linked
+}
+
+/// Defs of a body-bearing kind (fns, assoc fns, consts, assoc consts, statics; not foreign items) in linked crates,
+/// in def order.
+pub fn body_defs(f: &Facts, w: &World, linked: &[bool]) -> Vec<u32> {
+    (0..w.defs.len() as u32)
+        .filter(|&d| {
+            matches!(w.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+                && w.kind(w.parent(d)) != dk::FOREIGN_MOD
+                && f.krate.get(d as usize).is_some_and(|&k| linked.get(k as usize) == Some(&true))
+        })
+        .collect()
+}
+
+/// A def that is lowered once, on its own: no generic parameters (its own or its parents'), and a signature without
+/// type parameters (argument-position `impl Trait` adds synthetic ones).
+pub fn non_generic(w: &World, tcx: &Tcx, d: u32) -> bool {
+    w.gen_total.get(d as usize) == Some(&0) && tcx.flags(w.ty_of[d as usize]) & tf::HAS_PARAM == 0
+}
+
+pub fn is_const(w: &World, d: u32) -> bool {
+    matches!(w.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+}

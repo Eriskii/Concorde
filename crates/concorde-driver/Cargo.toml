@@ -20,6 +20,8 @@ concorde-expand = { path = "../concorde-expand" }
 concorde-resolve = { path = "../concorde-resolve" }
 concorde-ty = { path = "../concorde-ty" }
 concorde-check = { path = "../concorde-check" }
+concorde-syntax = { path = "../concorde-syntax" }
 concorde-layout = { path = "../concorde-layout" }
 concorde-codegen = { path = "../concorde-codegen" }
 concorde-lower = { path = "../concorde-lower" }
+libc = "0.2"

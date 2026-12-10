@@ -1,5 +1,6 @@
 //! Lowering: typed bodies straight to codegen IR per instance (`docs/LOWER.md`), CPU-only, milestone M1.
 //!
+//! * `worklist`: the driver (roots, mono collection, trap stubs for what fails to lower).
 //! * `cx`: global state (layouts, instance table, worklist, rodata).
 //! * `ty`: type queries over the solver's interner (substitution, normalization, layout classes, drop needs).
 //! * `fx`: per-function state (frame, places, loads and stores, scopes and drop flags).
@@ -32,7 +33,9 @@ pub mod place;
 pub mod place_expr;
 pub mod stmt;
 pub mod ty;
+pub mod worklist;
 
-pub use inst::{Env, Stats, lower_program};
+pub use inst::Env;
+pub use worklist::{Opts, Stats, Stub, class, lower_all};
 
 pub type R<T> = Result<T, String>;

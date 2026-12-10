@@ -82,12 +82,15 @@ impl Expander {
             });
         }
         let base = self.append_parsed(&parsed.arena, lo as u32, NONE);
-        let mut i = base;
-        while i < self.arena.len() {
+        // The roots are the nodes the parser gave no parent. (Stepping from root to root by `size` would go wrong
+        // after a unit with a parse error, whose sizes need not be consistent, and lose the roots of later units.)
+        for i in base..self.arena.len() {
+            if self.arena.parent[i] != NONE {
+                continue;
+            }
             let j = starts.partition_point(|&s| s <= self.arena.tok_lo[i]) - 1;
             self.arena.parent[i] = order[j];
             self.body_root.entry(order[j]).or_insert(i as u32);
-            i += (self.arena.size[i] as usize).max(1);
         }
         self.kill_scan(vec![(base, self.arena.len())]);
         Ok(order.len())
@@ -158,8 +161,11 @@ impl Expander {
             self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: NONE, arm, ctx_base: 0, args: (0, 0) });
             self.exp_of.insert(node, idx);
         }
-        let mut i = base;
-        while i < self.arena.len() {
+        // The roots are the nodes the parser gave no parent (see `materialize_bodies`).
+        for i in base..self.arena.len() {
+            if self.arena.parent[i] != NONE {
+                continue;
+            }
             let j = starts.partition_point(|&s| s <= self.arena.tok_lo[i]) - 1;
             self.arena.parent[i] = jobs[j].0;
             if self.expansions[first_exp + j].root == NONE {
@@ -167,12 +173,13 @@ impl Expander {
             }
             if let Some(f) = jobs[j].3 {
                 // The array of arguments becomes the `format_args` node.
-                if let Some(arr) = (i..self.arena.end(i)).find(|&n| self.arena.kind(n) == k::E_ARRAY) {
+                if let Some(arr) =
+                    (i..self.arena.end(i).min(self.arena.len())).find(|&n| self.arena.kind(n) == k::E_ARRAY)
+                {
                     self.arena.head[arr] = k::E_FORMAT_ARGS as u32;
                     self.arena.payload[arr] = f;
                 }
             }
-            i += (self.arena.size[i] as usize).max(1);
         }
         self.kill_scan(vec![(base, self.arena.len())]);
         Ok(())

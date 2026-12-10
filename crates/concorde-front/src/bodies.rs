@@ -7,6 +7,10 @@ use concorde_expand::driver::{BodyStats, Expander};
 use concorde_expand::parse::FragParser;
 use concorde_expand::syntax_glue::Syn;
 
+fn ms(t: std::time::Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
 /// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
 const MAX_NESTING: usize = 32;
 
@@ -59,6 +63,7 @@ pub type Gpu<'a> = (&'a concorde_gpu::MetalContext, &'a concorde_syntax::parse::
 /// the expander writes the tokens (`Parser::frag_scratch`).
 fn expand_round(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>, leaves: &[u32]) -> Result<BodyStats, String> {
     let first_seg = ex.arena.len();
+    let t = std::time::Instant::now();
     let plan = ex.plan_stage(leaves)?;
     let gpu = gpu.filter(|_| plan.tokens() >= GPU_MIN_TOKENS);
     let mut g = gpu.map(|(ctx, parser)| concorde_expand::syntax_glue::GpuSyn::new(ctx, parser));
@@ -67,14 +72,24 @@ fn expand_round(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>, leaves: &[u3
     }
     let st = ex.write_stage(plan);
     let n = st.order.len();
+    let mut bs = BodyStats { bodies: n, stage_ms: ms(t), ..Default::default() };
     if n > 0 {
+        let t = std::time::Instant::now();
         let parsed = match g.as_mut() {
             Some(g) => g.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
             None => syn.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
         };
+        bs.parse_ms = ms(t);
+        if let Some(g) = g.as_ref()
+            && std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some()
+        {
+            eprintln!("[front] gpu parse {:?}, {} tokens", g.stats, st.hi - st.lo);
+        }
+        let t = std::time::Instant::now();
         ex.attach_bodies(&st, &parsed);
+        bs.attach_ms = ms(t);
     }
-    ex.expand_in_bodies(first_seg, syn, BodyStats { bodies: n, ..Default::default() })
+    ex.expand_in_bodies(first_seg, syn, bs)
 }
 
 /// Parses and expands every body; returns the totals of all rounds. With `gpu`, big rounds parse on the GPU.
@@ -92,17 +107,15 @@ pub fn expand_all(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>) -> Result<
         let st = expand_round(ex, syn, gpu, &leaves)?;
         if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
             eprintln!(
-                "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms",
+                "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms ({})",
                 leaves.len(),
                 st.bodies,
                 st.invocations,
-                t.elapsed().as_secs_f64() * 1e3
+                ms(t),
+                st.times()
             );
         }
-        total.bodies += st.bodies;
-        total.invocations += st.invocations;
-        total.rounds += st.rounds;
-        total.failed += st.failed;
+        total.add(&st);
     }
     Ok(total)
 }

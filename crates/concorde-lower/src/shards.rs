@@ -128,11 +128,13 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     dr.run(&mut cx, &mut m, opts, &mut st)?;
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
-            "[shard] {} roots from {}, setup {t_setup:.1} ms, lowered {} functions ({} stubs, {} panics, {} roots of \
-             other shards called) in {:.1} ms",
+            "[shard {}] {} roots from {}, setup {t_setup:.1} ms, lowered {} functions ({} ops, {} stubs, {} panics, {} roots \
+             of other shards called) in {:.1} ms",
+            j.index,
             j.roots.len(),
             j.roots.first().map_or(String::new(), |&d| cx.path(d)),
             st.spans.len(),
+            m.n_ops - base.ops,
             st.stubs.len(),
             st.stubs.iter().filter(|s| s.reason.starts_with("lowerer panicked")).count(),
             cx.ext_funcs.len(),

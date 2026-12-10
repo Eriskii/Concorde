@@ -294,13 +294,22 @@ fn fingerprint(ex: &Expander, at: &str) {
     let mut roots: Vec<(u32, u32)> = ex.body_root.iter().map(|(&k, &v)| (k, v)).collect();
     roots.sort_unstable();
     let (n_roots, roots) = (roots.len(), h(&|s| roots.hash(s)));
+    let hy = &ex.hyg;
+    let hyg = h(&|s| {
+        hy.ctx.iter().for_each(|c| (c.parent, c.expn, c.transp).hash(s));
+        hy.expn.iter().for_each(|e| (e.macro_id, e.call_tok, e.call_ctx).hash(s));
+    });
+    let exps = h(&|s| ex.expansions.iter().for_each(|e| (e.node, e.macro_id, e.lo, e.hi, e.root, e.arm).hash(s)));
     eprintln!(
-        "[hash] {at}: toks {} {toks:016x} src {} {src:016x} syms {} {syms:016x} arena {} {arena:016x} roots {} {roots:016x}",
+        "[hash] {at}: toks {} {toks:016x} src {} {src:016x} syms {} {syms:016x} arena {} {arena:016x} roots {} {roots:016x} \
+         hygiene {} {hyg:016x} expansions {} {exps:016x}",
         t.len(),
         ex.src.ext.len(),
         ex.syms.lo.len(),
         a.len(),
-        n_roots
+        n_roots,
+        hy.ctx.len(),
+        ex.expansions.len()
     );
 }
 

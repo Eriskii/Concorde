@@ -26,6 +26,59 @@ pub struct BodyStats {
     pub invocations: usize,
     pub rounds: usize,
     pub failed: usize,
+    /// Wall ms of the parts: staging the bodies' tokens, parsing them, linking the parse into the arena (set by the
+    /// caller that does these), the item rounds of blocks (`run`), and the macro calls in bodies: expanding the
+    /// `macro_rules!` ones and the builtins, parsing the outputs, linking them.
+    pub stage_ms: f64,
+    pub parse_ms: f64,
+    pub attach_ms: f64,
+    pub items_ms: f64,
+    pub rules_ms: f64,
+    pub builtin_ms: f64,
+    pub out_parse_ms: f64,
+    pub link_ms: f64,
+    /// Passes that planned `macro_rules!` calls on the pool, and calls expanded on the calling thread instead
+    /// (`calls.rs`).
+    pub planned_passes: usize,
+    pub serial_rules: usize,
+}
+
+impl BodyStats {
+    /// Adds the counts and times of `o`.
+    pub fn add(&mut self, o: &BodyStats) {
+        self.bodies += o.bodies;
+        self.invocations += o.invocations;
+        self.rounds += o.rounds;
+        self.failed += o.failed;
+        self.stage_ms += o.stage_ms;
+        self.parse_ms += o.parse_ms;
+        self.attach_ms += o.attach_ms;
+        self.items_ms += o.items_ms;
+        self.rules_ms += o.rules_ms;
+        self.builtin_ms += o.builtin_ms;
+        self.out_parse_ms += o.out_parse_ms;
+        self.link_ms += o.link_ms;
+        self.planned_passes += o.planned_passes;
+        self.serial_rules += o.serial_rules;
+    }
+
+    /// One line of the times, for reports.
+    pub fn times(&self) -> String {
+        format!(
+            "stage {:.1} | parse {:.1} | attach {:.1} | items {:.1} | rules {:.1} | builtins {:.1} | parse outputs {:.1} \
+             | link {:.1} ({} planning passes, {} rules calls on one thread)",
+            self.stage_ms,
+            self.parse_ms,
+            self.attach_ms,
+            self.items_ms,
+            self.rules_ms,
+            self.builtin_ms,
+            self.out_parse_ms,
+            self.link_ms,
+            self.planned_passes,
+            self.serial_rules
+        )
+    }
 }
 
 /// The token copies of a batch of body leaves, ready for one parser call (`Expander::stage_bodies`): tokens
@@ -111,106 +164,6 @@ impl Expander {
         self.kill_scan(vec![(base, self.arena.len())]);
     }
 
-    /// Expands the macro invocations `nodes` (found in parsed bodies or in headers): one wrapped pseudo-file each.
-    fn expand_macro_nodes(
-        &mut self,
-        syn: &mut dyn FragParser,
-        nodes: Vec<u32>,
-        st: &mut BodyStats,
-    ) -> Result<(), String> {
-        let lo = self.toks.len();
-        let mut starts: Vec<u32> = vec![];
-        let mut entries: Vec<u32> = vec![];
-        let mut jobs: Vec<(u32, u32, u32, Option<u32>)> = vec![]; // (node, macro, arm, format record)
-        for node in nodes {
-            if self.dead[node as usize] != 0 || self.exp_of.contains_key(&node) {
-                continue;
-            }
-            let Some(m) = self.resolve_call(node) else {
-                self.body_pending.push(node);
-                continue;
-            };
-            let Some(call) = self.call_of_node(node) else { continue };
-            let entry = match self.arena.kind(node as usize) {
-                k::TY_MACRO => crate::parse::ENTRY_TYPE,
-                k::PAT_MACRO => crate::parse::ENTRY_PAT,
-                k::STMT_MACRO => crate::parse::ENTRY_STMTS,
-                _ => {
-                    let p = self.arena.parent[node as usize];
-                    let whole_stmt = p != NONE && matches!(self.arena.kind(p as usize), 101 | 102);
-                    if whole_stmt { crate::parse::ENTRY_STMTS } else { crate::parse::ENTRY_EXPR }
-                }
-            };
-            let start = self.toks.len();
-            self.last_format = None;
-            match self.expand_call(m, &call, None, false) {
-                Ok(arm) => {
-                    starts.push(start as u32);
-                    entries.push(entry);
-                    jobs.push((node, m, arm, self.last_format.take()));
-                    st.invocations += 1;
-                }
-                Err(msg) => {
-                    self.truncate_toks(start);
-                    self.diags.push(Diag { node, msg });
-                    st.failed += 1;
-                }
-            }
-        }
-        if jobs.is_empty() {
-            return Ok(());
-        }
-        let hi = self.toks.len();
-        let parsed = syn.parse_fragments(&self.toks, lo, hi, &starts, &entries)?;
-        for e in &parsed.errors {
-            let node = jobs.get(e.file).map_or(NONE, |j| j.0);
-            self.diags.push(Diag {
-                node,
-                msg: format!("parse error in expansion: {} (token {})", e.message, e.token + lo as u32),
-            });
-        }
-        let base = self.append_parsed(&parsed.arena, lo as u32, NONE);
-        let first_exp = self.expansions.len();
-        for &(node, m, arm, _) in &jobs {
-            let idx = self.expansions.len() as u32;
-            self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: NONE, arm, ctx_base: 0, args: (0, 0) });
-            self.exp_of.insert(node, idx);
-        }
-        // The roots are the nodes the parser gave no parent (see `materialize_bodies`).
-        for i in base..self.arena.len() {
-            if self.arena.parent[i] != NONE {
-                continue;
-            }
-            let j = starts.partition_point(|&s| s <= self.arena.tok_lo[i]) - 1;
-            self.arena.parent[i] = jobs[j].0;
-            if self.expansions[first_exp + j].root == NONE {
-                self.expansions[first_exp + j].root = i as u32;
-            }
-            if let Some(f) = jobs[j].3 {
-                // The array of arguments becomes the `format_args` node.
-                if let Some(arr) =
-                    (i..self.arena.end(i).min(self.arena.len())).find(|&n| self.arena.kind(n) == k::E_ARRAY)
-                {
-                    self.arena.head[arr] = k::E_FORMAT_ARGS as u32;
-                    self.arena.payload[arr] = f;
-                }
-            }
-        }
-        self.kill_scan(vec![(base, self.arena.len())]);
-        Ok(())
-    }
-
-    fn call_of_node(&self, node: u32) -> Option<crate::builtins::Call> {
-        let a = &self.arena;
-        let delim = a.children(node as usize).filter(|&c| a.kind(c) == k::DELIM).last()?;
-        let seg = a.children(node as usize).find(|&c| a.kind(c) == k::PATH_SEG)?;
-        Some(crate::builtins::Call {
-            node,
-            args: (a.tok_lo[delim] as usize + 1, a.tok_hi[delim] as usize - 1),
-            path_tok: a.tok_lo[seg],
-        })
-    }
-
     /// Parses the given body leaves and expands every macro invocation in them, transitively.
     pub fn expand_bodies(&mut self, syn: &mut dyn FragParser, leaves: &[u32]) -> Result<BodyStats, String> {
         self.expand_bodies_with(None, syn, leaves)
@@ -243,7 +196,9 @@ impl Expander {
         let mut stuck = 0;
         loop {
             // Items in blocks and their derives go through the ordinary rounds.
+            let t = std::time::Instant::now();
             self.run(syn, 64)?;
+            st.items_ms += t.elapsed().as_secs_f64() * 1e3;
             let (todo, keep): (Vec<u32>, Vec<u32>) =
                 std::mem::take(&mut self.body_pending).into_iter().partition(|&n| n as usize >= first_seg);
             self.body_pending = keep;

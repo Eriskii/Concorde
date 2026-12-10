@@ -5,7 +5,8 @@
 use super::bodies::{is_def_kind, kk};
 use super::look::{LK_FOUND, Tab};
 use super::paths::{
-    Arena, PATH_MAX_SEGS, PathOut, def_of_node0, first_named, resolve_qself, resolve_segs, resolve_tail, seg_word,
+    Arena, PATH_MAX_SEGS, PathOut, def_of_node0, first_named, qself_finish, resolve_qself, resolve_segs, resolve_tail,
+    seg_word,
 };
 use super::{Meter, class};
 use crate::consts::{ABSENT, NONE, NS_TYPE, NS_VALUE, fuel, ovf, pf, res, seg};
@@ -505,6 +506,16 @@ pub(super) fn resolve_words(
         }
         if first != 0 {
             return resolve_tail(t, d0, &wd.sw, n, 1, first, NONE, mm, wd.ns_last, p.flags, o, m);
+        }
+    }
+    let nt = wd.nt;
+    if wd.qself && !blocks.is_empty() && nt != 0 && nt <= n && w0 < seg::SPECIAL {
+        // The trait path of `<T as Trait>::Name` sees the items and `use`s of the blocks too (`use core::ptr::Pointee;`
+        // before `size_of::<<T as Pointee>::Metadata>()` in core_simd's `cast`).
+        let f = scope_first(t, a, d0, nc, blocks, d, dd, mm, cr, ed, w0, NS_TYPE, NS_TYPE, nt, &mut p.flags, o, m);
+        if f != 0 {
+            let tp = resolve_tail(t, d0, &wd.sw, nt, 1, f, NONE, mm, NS_TYPE, p.flags, o, m);
+            return qself_finish(t, tp, &wd.sw, n, nt, wd.ns_last, mm, o, m);
         }
     }
     if wd.qself {

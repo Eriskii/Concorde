@@ -258,6 +258,16 @@ __attribute__((noinline)) PathOut resolve_words(
                                 wd.ns_last, n, o.flags, ovf);
         if (first != 0u) return resolve_tail(t, d0, wd.sw, n, 1u, first, NONE, m, wd.ns_last, o.flags, ovf);
     }
+    if (wd.qself && nb > 0u && wd.nt != 0u && wd.nt <= n && w0 < SEG_SPECIAL) {
+        // The trait path of `<T as Trait>::Name` sees the items and `use`s of the blocks too (`use core::ptr::Pointee;`
+        // before `size_of::<<T as Pointee>::Metadata>()` in core_simd's `cast`).
+        uint f = scope_first(t, a, d0, n_defs, nc, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, NS_TYPE,
+                             NS_TYPE, wd.nt, o.flags, ovf);
+        if (f != 0u) {
+            PathOut tp = resolve_tail(t, d0, wd.sw, wd.nt, 1u, f, NONE, m, NS_TYPE, o.flags, ovf);
+            return qself_finish(t, tp, wd.sw, n, wd.nt, wd.ns_last, m, ovf);
+        }
+    }
     if (wd.qself) return resolve_qself(t, a, d0, n_defs, dd, m, cr, wd.sw, n, wd.nt, wd.ns_last, ed, ovf);
     if (wd.cnt > 0u) return resolve_segs(t, a, d0, n_defs, dd, m, cr, wd.sw, n, wd.ns_last, ed, ovf);
     o.res = res_make(RC_ERR, 0u);

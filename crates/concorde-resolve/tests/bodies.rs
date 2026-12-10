@@ -349,3 +349,14 @@ fn a_failed_path_through_a_module_named_like_a_primitive_is_the_primitive() {
     assert_eq!(b.get("char::helper", 0), "fn t::char::helper", "found in the module: the module's");
     assert_eq!(b.get("char", 0), "prim char");
 }
+
+#[test]
+fn the_trait_of_a_qualified_path_sees_block_uses() {
+    let b = bodies(&format!(
+        "{PRELUDE} pub mod p {{ pub trait Pointee {{ type Metadata; }} }}
+        fn f<T: p::Pointee>() {{ use crate::p::Pointee; let _m: <T as Pointee>::Metadata; }}
+        fn g<T: p::Pointee>() {{ let _m: <T as Pointee>::Metadata; }}"
+    ));
+    assert_eq!(b.get("<TasPointee>::Metadata", 0), "assoc_ty t::p::Pointee::Metadata");
+    assert_eq!(b.get("<TasPointee>::Metadata", 1), "none", "no `use` in `g`");
+}

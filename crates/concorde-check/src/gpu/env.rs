@@ -11,7 +11,6 @@
 use super::import::Import;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, NONE, UNSET, pk, tk};
-use concorde_ty::interner::TyView;
 use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
@@ -99,13 +98,9 @@ pub fn build(w: &World, tcx: &mut Tcx, defs: &[u32], threads: usize) -> EnvTable
     let keys_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     let (n0, p0) = (tcx.ents.len(), tcx.pool.len());
-    let envs = if threads <= 1 {
-        let spare = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
-        let mut s = Solver::new(w, std::mem::replace(tcx, spare));
-        let envs: Vec<Vec<Clause>> = reps.iter().map(|&d| s.env_clauses(d)).collect();
-        *tcx = s.tcx;
-        envs
-    } else {
+    // One worker too goes through the import, so the interner is the same for every thread count.
+    let threads = threads.max(1);
+    let envs: Vec<Vec<Clause>> = {
         // Env `i` is built by thread `i % threads` (sizes vary from 1 to ~650 clauses, so interleave).
         let base: &Tcx = tcx;
         let reps = &reps;

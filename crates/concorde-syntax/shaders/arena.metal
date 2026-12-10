@@ -38,6 +38,26 @@ kernel void syn_body_queue(
     }
 }
 
+// Level 0 of a fragment pass (deep.rs), straight from the token trees in the same batch: unit `f` from its first token
+// to its end at entry `entries[f]`; a unit whose delimiters do not match is left empty, like a file of a header pass.
+kernel void syn_frag_seeds(
+    device const uint*  file_tok [[buffer(0)]],
+    device const uint*  file_err [[buffer(1)]],
+    device const uint*  entries  [[buffer(2)]],
+    device uint4*       uq       [[buffer(3)]],
+    device atomic_uint* ctl      [[buffer(4)]],
+    device uint*        lvl      [[buffer(5)]],
+    constant uint&      n_files  [[buffer(6)]],
+    uint f [[thread_position_in_grid]]
+) {
+    if (f < n_files) uq[f] = uint4(file_tok[f], file_err[f] == NONE ? file_tok[f + 1] : file_tok[f], NONE, entries[f]);
+    if (f == 0) {
+        atomic_store_explicit(&ctl[CTL_QTAIL], n_files, memory_order_relaxed);
+        atomic_store_explicit(&ctl[CTL_OVERFLOW], 0u, memory_order_relaxed);
+        lvl[0] = 0;
+    }
+}
+
 // Closes level `level - 1`: level `level` runs over everything queued since.
 kernel void syn_parse_plan(
     device uint*        lvl   [[buffer(0)]],
@@ -162,4 +182,41 @@ kernel void syn_body_units(
     uint node = sel[i];
     uint kind = head[node] & 0xFFFFu;
     units[i] = uint4(tok_lo[node], tok_hi[node], rec[node], ENTRY_BODY_BASE + (kind - BODY_KIND_FIRST));
+}
+
+// ---- nested bodies in the batch of their pass (deep.rs) -----------------------------------------------------------
+
+// Every pool record the relocated arena would show as an unparsed body leaf (a body kind whose subtree size,
+// `S[tok_hi]` minus its position `S[tok_lo] + rank`, is 1: what `syn_body_flags` selects) becomes a unit of the next
+// body pass (`p.z == 0`), or is only counted in `ctl[CTL_PROBE]` (`p.z == 1`). `S` is the scan of the node counts over
+// the pool so far. The rank walk is `syn_rec_pos`'s, with at most `p.w` steps (`ctl[CTL_OVERFLOW]` = 1 beyond).
+kernel void syn_deep_queue(
+    device const uint*  p_head [[buffer(0)]],
+    device const uint*  p_pref [[buffer(1)]],
+    device const uint*  p_tok  [[buffer(2)]],
+    device const uint*  p_thi  [[buffer(3)]],
+    device const uint*  S      [[buffer(4)]],
+    device uint4*       uq     [[buffer(5)]],
+    device atomic_uint* ctl    [[buffer(6)]],
+    constant uint4&     p      [[buffer(7)]],   // (pool_cap, unit_cap, count only, rank fuel)
+    uint r [[thread_position_in_grid]]
+) {
+    uint used = min(atomic_load_explicit(&ctl[CTL_CHUNK], memory_order_relaxed) * CHUNK, p.x);
+    if (r >= used) return;
+    uint head = p_head[r];
+    uint kind = head & 0xFFFFu;
+    if (head == 0u || !is_body_kind(kind)) return;
+    uint t = p_tok[r];
+    uint j = 0u;
+    uint q = p_pref[r];
+    for (uint fuel = p.w; q != NONE && p_tok[q] == t; fuel--) {
+        if (fuel == 0u) { atomic_store_explicit(&ctl[CTL_OVERFLOW], 1u, memory_order_relaxed); return; }
+        j++;
+        q = p_pref[q];
+    }
+    uint hi = p_thi[r];
+    if (S[hi] - (S[t] + j) != 1u) return;
+    if (p.z != 0u) { atomic_fetch_add_explicit(&ctl[CTL_PROBE], 1u, memory_order_relaxed); return; }
+    uint slot = atomic_fetch_add_explicit(&ctl[CTL_QTAIL], 1u, memory_order_relaxed);
+    if (slot < p.y) uq[slot] = uint4(t, hi, r, ENTRY_BODY_BASE + (kind - BODY_KIND_FIRST));
 }

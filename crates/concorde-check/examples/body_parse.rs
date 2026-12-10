@@ -28,6 +28,35 @@ fn budgets(c: &CpuSyntax) -> (usize, u32, f64, u32) {
     (c.units.len(), steps, frac, sp)
 }
 
+/// The twin of the GPU's nested-body queue (`concorde_syntax::deep::queue_twin`) over the arena of a CPU pass, taken as
+/// a record pool, against the pass's body table: the same units (as token ranges and entries). Returns the number of
+/// units and the longest rank walk.
+fn check_queue_twin(c: &CpuSyntax) -> (usize, u32) {
+    let a = &c.ast;
+    let n = a.n_nodes;
+    let (head, parent) = (&a.head.as_slice()[..n], &a.parent.as_slice()[..n]);
+    let (lo, hi) = (&a.tok_lo.as_slice()[..n], &a.tok_hi.as_slice()[..n]);
+    let n_tok = hi.iter().copied().max().unwrap_or(0) as usize + 1;
+    let mut s = vec![0u32; n_tok + 1];
+    for &t in lo {
+        s[t as usize] += 1;
+    }
+    let mut acc = 0;
+    for x in s.iter_mut() {
+        let v = *x;
+        *x = acc;
+        acc += v;
+    }
+    let (units, longest) = concorde_syntax::deep::queue_twin(head, parent, lo, hi, &s).expect("rank walk within fuel");
+    let mut got: Vec<[u32; 3]> = units.iter().map(|u| [u[0], u[1], u[3]]).collect();
+    let mut want: Vec<[u32; 3]> =
+        c.bodies.units.as_slice()[..c.bodies.count].iter().map(|u| [u[0], u[1], u[3]]).collect();
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want, "queue twin against the body table");
+    (units.len(), longest)
+}
+
 fn main() {
     let h = std::thread::Builder::new().stack_size(512 << 20).spawn(real_main).unwrap();
     h.join().unwrap();
@@ -91,6 +120,8 @@ fn real_main() {
     );
     let mut errors = vec![];
     let mut passes = 0;
+    let q = check_queue_twin(&c);
+    eprintln!("[body_parse] queue twin after the units pass: {} units (= body table), longest rank walk {}", q.0, q.1);
     while passes < 8 && c.bodies.count > 0 {
         errors.append(&mut c.errors);
         let t = Instant::now();
@@ -106,6 +137,11 @@ fn real_main() {
             b.3
         );
         passes += 1;
+        let q = check_queue_twin(&c);
+        eprintln!(
+            "[body_parse] queue twin after body pass {passes}: {} units (= body table), longest walk {}",
+            q.0, q.1
+        );
     }
     errors.append(&mut c.errors);
     errors.sort_by_key(|e| (e.file, e.token));

@@ -212,9 +212,21 @@ impl Parser {
         ctx: &MetalContext,
         trees: &TokenTrees,
         tokens: &TokenInput,
-        mut res: ParseResult,
+        res: ParseResult,
     ) -> Result<(ParseResult, usize), String> {
-        let mut passes = 0;
+        self.parse_all_bodies_from(ctx, trees, tokens, res, 0)
+    }
+
+    /// `parse_all_bodies` after `done` body passes already ran (`deep.rs`): at most 8 in all.
+    pub(crate) fn parse_all_bodies_from(
+        &self,
+        ctx: &MetalContext,
+        trees: &TokenTrees,
+        tokens: &TokenInput,
+        mut res: ParseResult,
+        done: usize,
+    ) -> Result<(ParseResult, usize), String> {
+        let mut passes = done;
         let mut errors = Vec::new();
         while passes < 8 {
             let (table, _) = build_body_table(ctx, &res.ast)?;

@@ -134,11 +134,13 @@ pub struct GpuSyn<'a> {
     pub parser: &'a concorde_syntax::parse::Parser,
     /// Timings of the last call.
     pub stats: concorde_syntax::frags::FragStats,
+    /// Buffers allocated ahead for the next deep call (`Parser::frag_scratch`).
+    pub scratch: Option<concorde_syntax::deep::FragScratch>,
 }
 
 impl<'a> GpuSyn<'a> {
     pub fn new(ctx: &'a concorde_gpu::MetalContext, parser: &'a concorde_syntax::parse::Parser) -> Self {
-        GpuSyn { ctx, parser, stats: Default::default() }
+        GpuSyn { ctx, parser, stats: Default::default(), scratch: None }
     }
 
     fn run(
@@ -172,7 +174,8 @@ impl<'a> GpuSyn<'a> {
             return Ok(Parsed { arena: empty, errors: vec![] });
         }
         let inp = concorde_syntax::frags::FragInput { kind, flags, aux, starts, entries, deep };
-        let (res, st) = self.parser.parse_frags(self.ctx, &inp)?;
+        let scratch = if deep { self.scratch.take() } else { None };
+        let (res, st) = self.parser.parse_frags_with(self.ctx, &inp, scratch)?;
         self.stats = st;
         let a = &res.ast;
         let n = a.n_nodes;

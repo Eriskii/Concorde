@@ -32,6 +32,8 @@ pub(crate) const KERNELS_ARENA: &[&str] = &[
     "syn_relocate",
     "syn_body_flags",
     "syn_body_units",
+    "syn_deep_queue",
+    "syn_frag_seeds",
 ];
 pub(crate) const PARSE_TG: usize = 256;
 

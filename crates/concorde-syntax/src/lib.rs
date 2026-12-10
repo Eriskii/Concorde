@@ -7,6 +7,7 @@ pub mod ast;
 pub mod bodies;
 pub mod classes;
 pub mod cpu;
+pub mod deep;
 pub mod frags;
 pub mod grammar;
 pub mod isa;

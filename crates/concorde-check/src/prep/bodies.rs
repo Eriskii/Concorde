@@ -142,13 +142,19 @@ pub fn prepare_batch(
     let leaves: Vec<u32> = picked.iter().map(|p| p.2).collect();
     let n_diags = ex.diags.len();
     let first_seg = ex.arena.len();
-    let staged = ex.stage_bodies(&leaves)?;
+    // The parser's buffers are allocated as soon as the staged size is known and made resident by a batch of their
+    // own while the tokens are written.
+    let plan = ex.plan_stage(&leaves)?;
+    let mut g = src.gpu.as_ref().map(|gp| concorde_expand::syntax_glue::GpuSyn::new(w.ctx, gp));
+    if let (Some(g), Some(gp)) = (g.as_mut(), src.gpu.as_ref()) {
+        g.scratch = Some(gp.frag_scratch(w.ctx, plan.tokens(), plan.units())?);
+    }
+    let staged = ex.write_stage(plan);
     out.ms.push(("stage tokens (transcribe deferred bodies) [cpu]", ms(t)));
     let t = Instant::now();
     let (lo, hi) = (staged.lo, staged.hi);
-    let parsed = match &src.gpu {
-        Some(gp) => {
-            let mut g = concorde_expand::syntax_glue::GpuSyn::new(w.ctx, gp);
+    let parsed = match g.as_mut() {
+        Some(g) => {
             let r = g.parse_fragments(&ex.toks, lo, hi, &staged.starts, &staged.entries)?;
             out.parse_gpu_ms = g.stats.gpu_ms;
             r

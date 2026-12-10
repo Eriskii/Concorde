@@ -54,12 +54,46 @@ fn deferred_err(e: ExpandError) -> String {
     format!("deferred body: {e:?}")
 }
 
+/// A batch of leaves planned for staging (`Expander::plan_stage`): what each piece is made of and how many tokens it
+/// takes, so that a caller can size the parser's buffers before the tokens are written (`Expander::write_stage`). The
+/// token buffer must not change in between.
+pub struct StagePlan {
+    st: StagedBodies,
+    pieces: Vec<Piece>,
+    plans: Vec<Option<PlanOut>>,
+    rows: Rows,
+    /// First token of each piece, and the end.
+    at: Vec<usize>,
+    /// The serial path staged everything already (`CONCORDE_STAGE_SERIAL=1`).
+    done: bool,
+}
+
+impl StagePlan {
+    /// Tokens the staged range will have.
+    pub fn tokens(&self) -> usize {
+        if self.done { self.st.hi - self.st.lo } else { self.at.last().map_or(0, |&e| e - self.st.lo) }
+    }
+
+    /// Pieces (parser units) it will have.
+    pub fn units(&self) -> usize {
+        self.st.order.len()
+    }
+}
+
 impl Expander {
     /// Appends a copy of the tokens of every leaf that was not parsed yet (transcribing deferred bodies first), one
     /// piece per leaf: a function body as a block, an initializer as an expression. See the module comment.
     pub fn stage_bodies(&mut self, leaves: &[u32]) -> Result<StagedBodies, String> {
+        let plan = self.plan_stage(leaves)?;
+        Ok(self.write_stage(plan))
+    }
+
+    /// The first half of `stage_bodies`: every piece planned (deferred bodies transcribed to plans, derived ones
+    /// generated and lexed) and laid out; nothing is written to the token buffer yet.
+    pub fn plan_stage(&mut self, leaves: &[u32]) -> Result<StagePlan, String> {
         if std::env::var_os("CONCORDE_STAGE_SERIAL").is_some_and(|v| v == "1") {
-            return self.stage_bodies_serial(leaves);
+            let st = self.stage_bodies_serial(leaves)?;
+            return Ok(StagePlan { st, pieces: vec![], plans: vec![], rows: Rows::default(), at: vec![], done: true });
         }
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
         let mut pieces: Vec<Piece> = vec![];
@@ -82,7 +116,9 @@ impl Expander {
                         // The same deferred body twice (a leaf listed twice): the serial path copies the second
                         // from the first.
                         if !seen.insert(d) {
-                            return self.stage_bodies_serial(leaves);
+                            let st = self.stage_bodies_serial(leaves)?;
+                            let rows = Rows::default();
+                            return Ok(StagePlan { st, pieces: vec![], plans: vec![], rows, at: vec![], done: true });
                         }
                         match self.deferred[d].kind {
                             DeferKind::Rules { .. } => Piece::Plan(d),
@@ -98,20 +134,30 @@ impl Expander {
         }
         let plans = self.plan_deferred(&pieces)?;
         let rows = self.lex_derived(&mut pieces)?;
-
         // Layout: piece sizes, scanned.
-        let base = self.toks.len();
         let mut at: Vec<usize> = Vec::with_capacity(pieces.len() + 1);
-        let mut total = 0usize;
+        let mut end = st.lo;
         for (i, p) in pieces.iter().enumerate() {
-            at.push(base + total);
-            total += match *p {
+            at.push(end);
+            end += match *p {
                 Piece::Copy(a, b) => (b - a) as usize,
                 Piece::Plan(_) => plans[i].as_ref().map_or(0, |p| p.n_tok as usize),
                 Piece::Lexed(_, lo, hi) => hi - lo,
             };
         }
-        at.push(base + total);
+        at.push(end);
+        Ok(StagePlan { st, pieces, plans, rows, at, done: false })
+    }
+
+    /// The second half of `stage_bodies`: writes the planned pieces (in parallel) and records the deferred bodies as
+    /// produced.
+    pub fn write_stage(&mut self, plan: StagePlan) -> StagedBodies {
+        let StagePlan { mut st, pieces, plans, rows, at, done } = plan;
+        if done {
+            return st;
+        }
+        assert_eq!(self.toks.len(), st.lo, "the token buffer changed between plan_stage and write_stage");
+        let total = at[pieces.len()] - st.lo;
         self.write_pieces(&pieces, &plans, &rows, &at, total);
         for (i, p) in pieces.iter().enumerate() {
             st.starts.push(at[i] as u32);
@@ -120,7 +166,7 @@ impl Expander {
             }
         }
         st.hi = self.toks.len();
-        Ok(st)
+        st
     }
 
     /// The plans of the deferred template bodies among `pieces` (`None` for the other pieces), on the pool: one job

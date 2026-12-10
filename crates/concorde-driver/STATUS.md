@@ -12,12 +12,14 @@ arena and body roots after the parse and after expansion) and compare the scoreb
 | step | before | after | how |
 | ---- | ------ | ----- | --- |
 | stage tokens (transcribe deferred bodies) | 81 ms serial | 11-12 ms | `concorde-expand/src/driver/stage.rs`; twin `stage_bodies_serial` (`CONCORDE_STAGE_SERIAL=1`), `tests/defer.rs` |
+| parse bodies [gpu] | 38 ms (7 batches) | 25.8 ms (1 batch) | `concorde-syntax/src/deep.rs`: trees, units pass and nested body passes in one batch, buffers allocated and made resident during staging (`Parser::frag_scratch`); `CONCORDE_DEEP_PASSES=0` is the old path; `tests/frags.rs`, `examples/body_parse.rs` (all std bodies, GPU == CPU) |
+
+The parse's GPU time itself is ~18-20 ms, latency-bound in the interpreter (level 0 ~4 ms, then ~2, 1.8, 1.6, 1.4,
+1 ms); threadgroup sizes 128/512/1024 were measured and are not better than 256.
 
 Open, in order of expected gain:
 
-1. Body parse in one GPU command buffer (`concorde-syntax/src/frags.rs`, `bodies.rs`): queue nested bodies straight
-   from the record pool as further levels, relocate once, and reuse/prewarm the scratch buffers.
-2. Flatten on the GPU (`concorde-check/src/prep/flatten.rs`): count, scan, emit per node; kernel-shaped twin first.
-3. Macro calls inside bodies (`expand_in_bodies`) on the GPU rule backend (`concorde-expand/src/gpu.rs`).
-4. Lowering: deduplicate generic instances across the 8 shards, better shard balance (`concorde-lower` worklist,
+1. Flatten on the GPU (`concorde-check/src/prep/flatten.rs`): count, scan, emit per node; kernel-shaped twin first.
+2. Macro calls inside bodies (`expand_in_bodies`) on the GPU rule backend (`concorde-expand/src/gpu.rs`).
+3. Lowering: deduplicate generic instances across the 8 shards, better shard balance (`concorde-lower` worklist,
    shards, merge).

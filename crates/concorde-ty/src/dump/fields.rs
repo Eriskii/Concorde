@@ -61,6 +61,10 @@ impl Dump<'_> {
 
     pub(super) fn type_text(&self, n: Option<u32>) -> String {
         match n.and_then(|n| self.out_of(n)) {
+            // A pattern type is lowered as its base (`pattern.rs`); the oracle prints it as `{pattern BASE}`.
+            Some(o) if n.is_some_and(|n| super::pattern::base_node(self, n).is_some()) => {
+                format!("{{pattern {}}}", self.printer().ty(o))
+            }
             Some(o) => self.printer().ty(o),
             None => "{missing}".into(),
         }

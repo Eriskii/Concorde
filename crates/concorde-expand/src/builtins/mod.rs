@@ -12,6 +12,7 @@ pub mod format;
 mod items;
 mod lit;
 mod panics;
+pub mod types;
 pub use emit::{Emit, split_commas, unquote};
 pub use format::FormatArgs;
 
@@ -73,6 +74,7 @@ pub fn expand_builtin(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result
         | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR => lit::expand(ex, m, id, call),
         BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => format::expand(ex, m, id, call),
         BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, m, id, call),
+        BI_PATTERN_TYPE => types::expand(ex, m, id, call),
         _ => Err(format!("builtin macro `{}` is not implemented yet", builtin_name(id))),
     }
 }

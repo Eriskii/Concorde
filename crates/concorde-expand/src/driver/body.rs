@@ -265,6 +265,47 @@ impl Expander {
         Ok(st)
     }
 
+    /// The type-position macro calls of item headers (`type RawOsError = cfg_select! { .. };`, a field of type
+    /// `pattern_type!(u32 is 1..)`): the scan queues them with the calls of bodies, but they sit outside every body
+    /// leaf, so no body round takes them. Each is expanded and its output parsed as a type under its node; an output
+    /// holding further type macros takes another round (at most `max_rounds`). Calls whose macro is not found stay
+    /// queued. Returns what was expanded.
+    pub fn expand_header_types(&mut self, syn: &mut dyn FragParser, max_rounds: usize) -> Result<BodyStats, String> {
+        let mut st = BodyStats::default();
+        for _ in 0..max_rounds {
+            let (todo, keep): (Vec<u32>, Vec<u32>) = std::mem::take(&mut self.body_pending)
+                .into_iter()
+                .partition(|&n| self.arena.kind(n as usize) == k::TY_MACRO && !self.under_body_leaf(n));
+            self.body_pending = keep;
+            if todo.is_empty() {
+                break;
+            }
+            let before = self.expansions.len();
+            self.expand_macro_nodes(syn, todo, &mut st)?;
+            st.rounds += 1;
+            if self.expansions.len() == before {
+                break;
+            }
+        }
+        Ok(st)
+    }
+
+    /// Whether `n` lies inside an opaque leaf of a header (`FN_BODY`, `CONST_INIT`, `ARRAY_LEN`, `DISCR`,
+    /// `CONST_ARG`): code, not a header type. The walk up is bounded by the arena size.
+    fn under_body_leaf(&self, n: u32) -> bool {
+        let mut p = self.arena.parent[n as usize];
+        for _ in 0..self.arena.len() {
+            if p == NONE {
+                break;
+            }
+            if (k::FN_BODY..=94).contains(&self.arena.kind(p as usize)) {
+                return true;
+            }
+            p = self.arena.parent[p as usize];
+        }
+        false
+    }
+
     /// The `FN_BODY` and `CONST_INIT` leaves among the descendants of `node` (what a caller usually wants to expand).
     pub fn body_leaves(&self, node: u32) -> Vec<u32> {
         (node as usize..self.arena.end(node as usize))

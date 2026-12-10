@@ -33,7 +33,11 @@ inline uint w_op(device const uint* head, device const uint* parent, device cons
         case K_TY_NEVER: return OP_NEVER;
         case K_TY_INFER: return OP_INFER;
         case K_TY_DYN: return OP_DYN;
-        case K_TY_IMPL: case K_TY_MACRO: case K_TY_TYPEOF: return OP_UNSUPPORTED;
+        // An expanded pattern type (`pattern_type!(T is P)`): the splice puts its base type first, and it is lowered
+        // as that type (`concorde-front` splice/types.rs). Any other type macro left here was not expanded. CPU twin:
+        // `classify::ty_macro_op`.
+        case K_TY_MACRO: return (size[n] > 1u && is_ty_kind(kind_of(head[n + 1u]))) ? OP_PAREN : OP_UNSUPPORTED;
+        case K_TY_IMPL: case K_TY_TYPEOF: return OP_UNSUPPORTED;
         case K_ARRAY_LEN: return OP_ARRAY_LEN;
         case K_CONST_ARG: return OP_CONST_ARG;
         case K_PARAMS: return OP_SIG;

@@ -13,6 +13,7 @@
 //! expander (`Expander::body_root`) are emitted under their leaves (`body.rs`).
 
 mod body;
+mod types;
 
 use crate::adapt::CrateMap;
 use crate::cfgattr::{self, CfgAttrStats};
@@ -298,10 +299,28 @@ impl Cx<'_> {
             queue.push(Reverse((self.rank[exp as usize], exp)));
             return;
         }
-        let new = self.rows.len() as u32;
         let a = &ex.arena;
         let i = old as usize;
+        // An expanded type macro of a header: its output in place, except for a pattern type (see `pattern_type`).
+        let mut base = None;
+        if kd == k::TY_MACRO
+            && let Some(roots) = self.exp_roots(old)
+        {
+            if !self.is_pattern_type(exp) {
+                for r in roots {
+                    self.item(r, parent, queue);
+                }
+                return;
+            }
+            if !self.in_impl_header(parent) {
+                base = roots.first().copied();
+            }
+        }
+        let new = self.rows.len() as u32;
         self.rows.push([a.head[i], parent, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], old, 0]);
+        if let Some(b) = base {
+            self.item(b, new, queue);
+        }
         if self.want[i >> 6] >> (i & 63) & 1 != 0 {
             self.decls.push((old, new));
         }

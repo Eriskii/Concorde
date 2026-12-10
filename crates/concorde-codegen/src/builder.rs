@@ -74,7 +74,13 @@ impl<'m> FuncBuilder<'m> {
     pub fn pair_slot(&mut self, ty: u8) -> Slot {
         match self.take_small(tysize(ty) + 1, tysize(ty)) {
             Some(o) => o,
-            None => self.slot_bytes(tysize(ty) + 1, tysize(ty)),
+            None => {
+                let o = self.slot_bytes(tysize(ty) + 1, tysize(ty));
+                // The flag is read as a byte: it has the byte reach.
+                let end = o + tysize(ty) + 1;
+                assert!(end <= 4096, "frame slot out of direct reach (pair flag at {end} > 4096); see IR.md");
+                o
+            }
         }
     }
 

@@ -116,6 +116,11 @@ impl Fx<'_, '_, '_> {
             (Abi::Zst, _) => V::Zst,
             (Abi::Ind, _) => V::Mem(rpl.unwrap()),
             (Abi::W8, Some(s)) | (Abi::W16, Some(s)) => match rtl.sc {
+                // The result register's slot is word-sized; a narrower value read from it in place must be within
+                // that narrower type's direct reach, else it moves to a slot of its own.
+                Some(ty) if tsize(ty) < 8 && s + tsize(ty) > crate::place::reach(ty) => {
+                    V::Sc(self.ld(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }, ty), ty)
+                }
                 Some(ty) => V::Sc(s, ty),
                 None => V::Mem(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
             },
@@ -167,10 +172,12 @@ impl Fx<'_, '_, '_> {
 
     /// `f(args)` where `f` is a closure, a reference to one, or a `dyn Fn*` object.
     fn call_callable(&mut self, n: u32, callee: u32, argn: &[u32], ret: u32) -> R<V> {
-        let st = self.adjusted(callee)?;
-        let (mut pl, mut t) = match st {
-            crate::expr::St::P(p, t) => (p, t),
-            other => self.into_place(other)?,
+        let (mut pl, mut t) = match self.callee_capture(callee)? {
+            Some(x) => x,
+            None => match self.adjusted(callee)? {
+                crate::expr::St::P(p, t) => (p, t),
+                other => self.into_place(other)?,
+            },
         };
         // Peel references and boxes (the checker autoderefs the callee).
         loop {
@@ -253,6 +260,21 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// In a closure, a callee `f: &mut F` of the enclosing fn that the closure captured only behind the reference
+    /// (the call reborrows `*f`, so the capture is `*f`): the place of the `F`.
+    fn callee_capture(&mut self, callee: u32) -> R<Option<(Pl, u32)>> {
+        if self.clo.is_none() {
+            return Ok(None);
+        }
+        let Some((var, chain)) = self.chain_of_named(callee) else { return Ok(None) };
+        if self.locals.contains_key(&var) || self.capture_place(var, &chain)?.is_some() {
+            return Ok(None);
+        }
+        let mut projs = chain;
+        projs.push(concorde_check::capture_place::PK::Deref);
+        self.capture_place(var, &projs)
+    }
+
     /// The function pointer in slot `slot` of the vtable at `vt`.
     pub fn vtable_fn(&mut self, vt: Slot, slot: u32) -> Slot {
         let d = self.tmp(TY_PTR);
@@ -274,6 +296,9 @@ impl Fx<'_, '_, '_> {
                 return Ok(v);
             }
             if let Some(v) = self.panic_runtime(def, ret)? {
+                return Ok(v);
+            }
+            if let Some(v) = self.llvm_intrinsic(def)? {
                 return Ok(v);
             }
             return self.extern_call(def, &vals, ret);
@@ -417,6 +442,30 @@ impl Fx<'_, '_, '_> {
                 self.b.trap();
                 self.b.block();
                 self.undef(ret).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// LLVM intrinsics that `core_arch` declares in `extern "unadjusted"` blocks: the barriers. `isb` (the hint of
+    /// `core::hint::spin_loop`) orders nothing a program can observe and is a no-op; `dmb` and `dsb` are full fences.
+    fn llvm_intrinsic(&mut self, def: u32) -> R<Option<V>> {
+        let sig = self.cx.w.ty_of[def as usize];
+        if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
+            return Ok(None);
+        }
+        let hl = self.cx.ent(sig)[1];
+        let hdr = self.cx.list(hl)[0];
+        if concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize)
+            != Some(&"unadjusted")
+        {
+            return Ok(None);
+        }
+        match self.cx.name_of(def).as_str() {
+            "isb" => Ok(Some(V::Zst)),
+            "dmb" | "dsb" => {
+                self.b.fence(ORD_ACQREL);
+                Ok(Some(V::Zst))
             }
             _ => Ok(None),
         }

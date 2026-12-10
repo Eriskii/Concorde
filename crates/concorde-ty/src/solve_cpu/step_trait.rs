@@ -81,7 +81,9 @@ impl Solver<'_> {
                 if self.tcx.kind(me) == tk::ERROR && self.is_poisoned(me) {
                     return Step::Done(Answer::err(Why::Unsupported));
                 }
-                if self.is_auto(tr) {
+                // An auto trait is assumed to hold, except for a type parameter: it holds for one only through a
+                // where-clause (specialization asks whether `T: FreezeMarker` follows from an impl's bounds).
+                if self.is_auto(tr) && self.tcx.kind(me) != tk::PARAM {
                     self.mark(super::probe::rf::AUTO);
                     return Step::Done(Answer {
                         status: Status::Ok,

@@ -9,7 +9,7 @@ pub fn tsize(ty: u8) -> u32 {
     1 << TY_LOG2[ty as usize]
 }
 
-fn reach(ty: u8) -> u32 {
+pub fn reach(ty: u8) -> u32 {
     match tsize(ty) {
         1 => 4096,
         2 => 8192,

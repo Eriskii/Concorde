@@ -4,9 +4,11 @@
 //! plain copy of tokens the loader read. Their tokens are gathered and parsed in one deep fragment batch, committed
 //! at once (`Parser::begin_frags`) and waited for by the first body round, after item expansion. That round stages its
 //! leaves exactly as before (same token buffer, same order); a piece that copies the same tokens for the same leaf
-//! takes its nodes from the early batch, the others are parsed then, and the two outputs are put together piece by
-//! piece into the arena that one parse of the whole staged range gives: a unit's nodes are contiguous, ordered by
-//! token, and depend on its tokens and entry only. `CONCORDE_EARLY_PARSE=0` turns it off (same arena either way).
+//! takes its nodes from the early batch, the others are parsed then (the longest ~30% of their tokens by the CPU twin
+//! while the GPU parses the rest: the GPU parse is bound by the depth of its longest units), and the outputs are put
+//! together piece by piece into the arena that one parse of the whole staged range gives: a unit's nodes are
+//! contiguous, ordered by token, and depend on its tokens and entry only. `CONCORDE_EARLY_PARSE=0` turns it off (same
+//! arena either way).
 
 use crate::bodies::{GPU_MIN_TOKENS, Gpu, unparsed_leaves};
 use concorde_expand::arena::{Arena, NONE, k};
@@ -75,36 +77,59 @@ impl Early {
     ) -> Result<(usize, Vec<SynError>, EarlyStats), String> {
         let n = st.order.len();
         let end = |i: usize| if i + 1 < n { st.starts[i + 1] } else { st.hi as u32 };
-        // Which piece comes from where: `(0, early piece)` or `(1, late piece)`.
+        // Which piece comes from where: `(0, early piece)`, `(1, late piece on the GPU)` or `(2, late piece on the CPU)`.
         let mut src: Vec<(usize, usize)> = Vec::with_capacity(n);
-        let (mut ranges, mut entries) = (vec![], vec![]);
+        let mut late = vec![];
         for (i, &(leaf, copy)) in copies.iter().enumerate() {
             match self.pieces.get(&leaf) {
                 Some(&(p, range)) if copy == Some(range) && st.order[i] == leaf => src.push((0, p as usize)),
                 _ => {
-                    src.push((1, ranges.len()));
-                    ranges.push((st.starts[i], end(i)));
-                    entries.push(st.entries[i]);
+                    src.push((1, late.len()));
+                    late.push(i);
                 }
             }
         }
+        let late_n: usize = late.iter().map(|&i| (end(i) - st.starts[i]) as usize).sum();
+        // The CPU twin parses the longest late pieces while the GPU parses the others: the GPU parse is bound by the
+        // depth of its longest units, which the CPU runs at native speed.
+        let to_cpu = cpu_share(&late, |i| (end(i) - st.starts[i]) as usize, late_n);
+        let (mut on_gpu, mut on_cpu) = ((vec![], vec![]), (vec![], vec![]));
+        for (k, &i) in late.iter().enumerate() {
+            let (side, part) = if to_cpu[k] { (&mut on_cpu, 2) } else { (&mut on_gpu, 1) };
+            src[i] = (part, side.0.len());
+            side.0.push((st.starts[i], end(i)));
+            side.1.push(st.entries[i]);
+        }
         let t = std::time::Instant::now();
-        let (toks, starts, late_n) = gather(ex, gpu.0, &ranges)?;
         let mut es =
-            EarlyStats { start_ms: self.start_ms, reused: n - ranges.len(), late_tokens: late_n, ..Default::default() };
-        let mut late_at = starts.clone();
-        late_at.push(late_n as u32);
-        let (late_gpu, late_cpu) = if late_n >= GPU_MIN_TOKENS {
-            let p = gpu.1.begin_frags_in(gpu.0, toks, late_n, &starts, &entries, None)?.ok_or("no late parse")?;
-            let (res, fs) = p.finish(gpu.1, gpu.0)?;
-            es.late_gpu_ms = fs.gpu_ms;
-            (Some(res), None)
-        } else if late_n == 0 {
-            (None, None)
+            EarlyStats { start_ms: self.start_ms, reused: n - late.len(), late_tokens: late_n, ..Default::default() };
+        let (toks, starts, gpu_n) = gather(ex, gpu.0, &on_gpu.0)?;
+        let mut gpu_at = starts.clone();
+        gpu_at.push(gpu_n as u32);
+        let pending = if gpu_n > 0 {
+            Some(gpu.1.begin_frags_in(gpu.0, toks, gpu_n, &starts, &on_gpu.1, None)?.ok_or("no late parse")?)
         } else {
+            None
+        };
+        let (ctoks, cstarts, cpu_n) = gather(ex, gpu.0, &on_cpu.0)?;
+        let mut cpu_at = cstarts.clone();
+        cpu_at.push(cpu_n as u32);
+        let late_cpu = if cpu_n > 0 {
             let (kind, flags, aux) =
-                (&toks.kind.as_slice()[..late_n], &toks.flags.as_slice()[..late_n], &toks.aux.as_slice()[..late_n]);
-            (None, Some(syn.parse_cols(kind, flags, aux, &starts, &entries, true)?))
+                (&ctoks.kind.as_slice()[..cpu_n], &ctoks.flags.as_slice()[..cpu_n], &ctoks.aux.as_slice()[..cpu_n]);
+            Some(syn.parse_cols(kind, flags, aux, &cstarts, &on_cpu.1, true)?)
+        } else {
+            None
+        };
+        es.late_cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        es.late_cpu_tokens = cpu_n;
+        let late_gpu = match pending {
+            Some(p) => {
+                let (res, fs) = p.finish(gpu.1, gpu.0)?;
+                es.late_gpu_ms = fs.gpu_ms;
+                Some(res)
+            }
+            None => None,
         };
         es.late_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = std::time::Instant::now();
@@ -112,18 +137,37 @@ impl Early {
         es.wait_ms = t.elapsed().as_secs_f64() * 1e3;
         es.early_gpu_ms = fs.gpu_ms;
         let t = std::time::Instant::now();
-        let none = Part::empty(&late_at);
-        let late = match (&late_gpu, &late_cpu) {
-            (Some(r), _) => Part::gpu(r, &late_at),
-            (_, Some(p)) => Part::cpu(p, &late_at),
-            _ => none,
-        };
-        let parts = [Part::gpu(&early, &self.at), late];
+        let lg = late_gpu.as_ref().map_or_else(|| Part::empty(&gpu_at), |r| Part::gpu(r, &gpu_at));
+        let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
+        let parts = [Part::gpu(&early, &self.at), lg, lc];
         let base = assemble(ex, st, &src, &parts);
         es.assemble_ms = t.elapsed().as_secs_f64() * 1e3;
         Ok((base, errors(st, &src, &parts), es))
     }
 }
+
+/// Which of the late pieces `late` (lengths `len`, `total` tokens in all) the CPU twin parses: the longest ones, up to
+/// `CPU_SHARE` of the tokens (`CONCORDE_LATE_CPU` overrides, in percent); none when the GPU would not be used.
+fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize) -> Vec<bool> {
+    let pct = std::env::var("CONCORDE_LATE_CPU").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(CPU_SHARE);
+    if total < GPU_MIN_TOKENS {
+        return vec![true; late.len()];
+    }
+    let mut by_len: Vec<usize> = (0..late.len()).collect();
+    by_len.sort_by_key(|&k| (std::cmp::Reverse(len(late[k])), k));
+    let (mut out, mut taken) = (vec![false; late.len()], 0usize);
+    for k in by_len {
+        if (taken + len(late[k])) * 100 > total * pct {
+            break;
+        }
+        taken += len(late[k]);
+        out[k] = true;
+    }
+    out
+}
+
+/// Percent of the late tokens the CPU twin takes (the longest pieces).
+const CPU_SHARE: usize = 30;
 
 /// The tokens `ranges` of the expander's buffer one after another in GPU-visible columns (copied on the pool), where
 /// each range starts there, and how many tokens there are.
@@ -199,6 +243,9 @@ pub struct EarlyStats {
     pub start_ms: f64,
     pub reused: usize,
     pub late_tokens: usize,
+    /// Late tokens the CPU twin parsed beside the GPU, and wall ms until it was done.
+    pub late_cpu_tokens: usize,
+    pub late_cpu_ms: f64,
     pub late_ms: f64,
     pub wait_ms: f64,
     pub assemble_ms: f64,
@@ -271,8 +318,8 @@ impl<'a> Part<'a> {
 
 /// Appends the staged pieces' nodes to the arena in staged order (`src[i]`: which part and which of its pieces), with
 /// token indices moved to the staged range and parents to the new positions; returns the first new index.
-fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts: &[Part; 2]) -> usize {
-    let blk = [parts[0].blocks(), parts[1].blocks()];
+fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> usize {
+    let blk: Vec<Vec<(u32, u32)>> = parts.iter().map(|p| p.blocks()).collect();
     // Where each piece's nodes go.
     let mut dst = Vec::with_capacity(src.len());
     let mut total = 0usize;
@@ -339,8 +386,8 @@ fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts:
 
 /// The parse errors of the staged pieces, relative to `st.lo` and named by staged piece, sorted as one parse sorts
 /// them.
-fn errors(st: &StagedBodies, src: &[(usize, usize)], parts: &[Part; 2]) -> Vec<SynError> {
-    let mut back = [HashMap::new(), HashMap::new()];
+fn errors(st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> Vec<SynError> {
+    let mut back = vec![HashMap::new(); parts.len()];
     for (i, &(w, p)) in src.iter().enumerate() {
         back[w].insert(p, i);
     }

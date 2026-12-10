@@ -56,7 +56,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
     let t = Instant::now();
     let front = run(&opts, t0)?;
-    sc.stage("front (load..collect, full graph)", ms(t));
+    sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     sc.notes.push(format!("front: {}", front.timings.report()));
     let t = Instant::now();
     let mut world = front.into_world()?;
@@ -67,7 +67,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     let mut p = prepare_world(&world, &dump, &strips);
     let mut src = BodySrc::new(&world)?;
-    sc.stage("tables (solver world, facts)", ms(t));
+    sc.stage("tables (solver world, facts) [cpu]", ms(t));
     for (k, v) in &p.stats.ms {
         sc.stage_sub(k, *v);
     }
@@ -94,6 +94,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.expand_failed = batch.expand_failed;
     sc.queries = batch.queries;
     sc.unresolved = batch.unresolved;
+    sc.inner_items = batch.inner_items;
+    sc.bodies_with_items = batch.bodies_with_items;
+    sc.unexpanded = batch.unexpanded;
     let mut body_kind: Vec<(u32, bool)> = batch.bodies.iter().map(|b| (b.def, is_const(&p.sworld, b.def))).collect();
     body_kind.extend(batch.fails.iter().map(|&(d, _)| (d, is_const(&p.sworld, d))));
     sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
@@ -110,10 +113,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // Type check: one parallel batch over every prepared body.
     let t = Instant::now();
     let tr = run_typed(&p.facts, &p.sworld, &mut p.tcx, batch.bodies, cfg.threads, WAVE_NODES, WAVE_BODIES);
-    sc.stage(&format!("type check (T4, {} threads)", cfg.threads), ms(t));
-    sc.stage_sub("check (parallel)", tr.check_ms);
-    sc.stage_sub("import types (serial)", tr.import_ms);
-    sc.stage_sub("rewrite results (parallel)", tr.fix_ms);
+    sc.stage(&format!("type check (T4) [cpu, {} threads]", cfg.threads), ms(t));
+    sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
+    sc.stage_sub("import types [cpu, serial]", tr.import_ms);
+    sc.stage_sub("rewrite results [cpu, threads]", tr.fix_ms);
     sc.notes.push(format!(
         "check: {} chunks, solver copies {:.1} ms summed, {} new types/list words imported, {} solver panics, rounds max {}",
         tr.chunks, tr.setup_ms, tr.new_types, tr.panics, tr.stats.rounds_total
@@ -139,12 +142,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let t = Instant::now();
     let prov = Provider { ex: &mut world.ex, refs, dump: &dump, src };
     let env = concorde_lower::Env { facts: &p.facts, sworld: &p.sworld, dump: &dump, tcx: p.tcx, user_krate: user };
+    let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
     let lo = concorde_lower::Opts { roots, keep_going: cfg.keep_going };
     let (m, ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
-    sc.stage("lower (all roots + instances)", ms(t));
+    sc.stage("lower (all roots + instances) [cpu, 1 thread]", ms(t));
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }
+    sc.root_kind = ls.root_fids.iter().copied().zip(root_const).collect();
     sc.take_lower(&ls);
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
@@ -161,6 +166,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.take_rejected(&rejected, &ls);
     sc.stage("codegen + link + sign (cpu)", ms(t));
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
+    // The process ends here: freeing the world, the tables and the module would cost ~18 ms (std hello world).
+    std::mem::forget((m, p.facts, p.sworld, dump));
+    std::mem::forget(world);
     Ok(())
 }
 

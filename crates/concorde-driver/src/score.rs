@@ -25,10 +25,17 @@ pub struct Score {
     pub expand_failed: usize,
     pub queries: usize,
     pub unresolved: usize,
+    pub inner_items: usize,
+    pub bodies_with_items: usize,
+    pub unexpanded: usize,
     pub checked: usize,
     pub clean: usize,
     pub roots: usize,
     pub roots_consts: usize,
+    /// Function id of each root -> whether it is a const/static initializer.
+    pub root_kind: HashMap<u32, bool>,
+    /// Roots that ended up stubbed (lowering or back end): fns, initializers.
+    pub roots_stubbed: [usize; 2],
     pub ok: [usize; class::N],
     pub stubbed: [usize; class::N],
     pub reach_stubs: usize,
@@ -86,6 +93,33 @@ pub fn reason_key(s: &str) -> String {
     r
 }
 
+/// The cause a normalized reason belongs to: without the leading def path, the trailing `[in NODE at byte ..]`, the
+/// details after a second `: `, and names in backticks. The histograms are printed by cause (`CONCORDE_SCORE_ALL=1`
+/// prints every reason).
+pub fn cause_key(r: &str) -> String {
+    let mut s = r.trim_start_matches("<path> ").to_string();
+    if let Some(i) = s.find(" [in ") {
+        s.truncate(i);
+    }
+    if let Some(i) = s.find(": ").and_then(|a| s[a + 2..].find(": ").map(|b| a + 2 + b)) {
+        s.truncate(i);
+    }
+    let mut out = String::new();
+    let mut in_tick = false;
+    for c in s.chars() {
+        if c == '`' {
+            if !in_tick {
+                out.push_str("`..");
+            }
+            in_tick = !in_tick;
+        }
+        if !in_tick {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn pct(a: usize, b: usize) -> String {
     if b == 0 { "-".into() } else { format!("{:.1}%", a as f64 * 100.0 / b as f64) }
 }
@@ -114,6 +148,9 @@ impl Score {
         self.all_statics = ls.all_statics;
         for s in &ls.stubs {
             self.fail(3, s.reason.clone());
+            if let Some(&c) = self.root_kind.get(&s.fid) {
+                self.roots_stubbed[c as usize] += 1;
+            }
             if s.reachable {
                 self.reach_stubs += 1;
                 if self.reach_examples.len() < 8 {
@@ -130,6 +167,9 @@ impl Score {
     pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats) {
         for r in rj {
             self.fail(3, r.reason.clone());
+            if let Some(&c) = self.root_kind.get(&(r.func as u32)) {
+                self.roots_stubbed[c as usize] += 1;
+            }
             self.codegen_stubs += 1;
             let reachable = r.func < ls.reach_funcs;
             if reachable {
@@ -179,21 +219,24 @@ impl Score {
             self.unresolved
         ));
         e(format!(
+            "    not counted    {:>7}   items declared inside {} bodies (no DefIds yet: not checked, not compiled); {} macro calls left unexpanded",
+            self.inner_items, self.bodies_with_items, self.unexpanded
+        ));
+        e(format!(
             "    type-checked   {:>7}   clean {} = {} of all bodies ({} of checked)",
             self.checked,
             self.clean,
             pct(self.clean, self.with_body),
             pct(self.clean, self.checked)
         ));
-        let ok_roots = self.ok[class::FN] + self.ok[class::CONST];
+        let roots_fns = self.roots - self.roots_consts;
+        let ok_fns = roots_fns - self.roots_stubbed[0];
+        let ok_consts = self.roots_consts - self.roots_stubbed[1];
         e(format!(
-            "    lowered        {:>7}   of {} non-generic ({}): fns {}/{}, const/static initializers {}/{}",
-            ok_roots,
+            "    lowered        {:>7}   of {} non-generic ({}): fns {ok_fns}/{roots_fns}, const/static initializers {ok_consts}/{}",
+            ok_fns + ok_consts,
             self.roots,
-            pct(ok_roots, self.roots),
-            self.ok[class::FN],
-            self.roots - self.roots_consts,
-            self.ok[class::CONST],
+            pct(ok_fns + ok_consts, self.roots),
             self.roots_consts
         ));
         let stubbed: usize = self.stubbed.iter().sum::<usize>() + self.codegen_stubs;
@@ -213,14 +256,20 @@ impl Score {
         for (i, st) in STAGES.iter().enumerate() {
             let n: usize = self.fails[i].values().sum();
             e(format!("  failures: {st} ({n})"));
-            let mut v: Vec<(&String, &usize)> = self.fails[i].iter().collect();
-            v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-            for (r, c) in v.iter().take(TOP) {
+            let all = std::env::var_os("CONCORDE_SCORE_ALL").is_some();
+            let mut by: HashMap<String, usize> = HashMap::new();
+            for (r, c) in &self.fails[i] {
+                *by.entry(if all { r.clone() } else { cause_key(r) }).or_insert(0) += c;
+            }
+            let mut v: Vec<(String, usize)> = by.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let top = if all { v.len() } else { TOP };
+            for (r, c) in v.iter().take(top) {
                 e(format!("    {c:>7}  {r}"));
             }
-            if v.len() > TOP {
-                let rest: usize = v[TOP..].iter().map(|x| *x.1).sum();
-                e(format!("    {rest:>7}  ({} other reasons)", v.len() - TOP));
+            if v.len() > top {
+                let rest: usize = v[top..].iter().map(|x| x.1).sum();
+                e(format!("    {rest:>7}  ({} other causes; CONCORDE_SCORE_ALL=1 lists every reason)", v.len() - top));
             }
         }
         for x in &self.reach_examples {

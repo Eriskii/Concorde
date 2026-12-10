@@ -172,6 +172,21 @@ pub struct TypedRun {
     pub new_types: usize,
 }
 
+/// Expressions and patterns (the nodes the oracle comparison reads), except the path naming the struct or variant of
+/// a struct expression or a tuple-struct / struct pattern, which has no type of its own (rustc records none).
+fn typed_node(b: &Body, n: u32) -> bool {
+    use crate::ast::k;
+    if !crate::compare::comparable(b, n) {
+        return false;
+    }
+    let p = b.parent[n as usize];
+    let ctor_path = matches!(b.kind[n as usize], k::E_PATH | k::PAT_PATH)
+        && p != crate::ast::NONE
+        && p + 1 == n
+        && matches!(b.kind[p as usize], k::E_STRUCT | k::PAT_STRUCT | k::PAT_TUPLE_STRUCT);
+    !ctor_path
+}
+
 fn verdict(tcx: &Tcx, tb: &TypedBody) -> Verdict {
     use concorde_ty::consts::tf;
     if let Some(u) = &tb.unsupported {
@@ -179,8 +194,7 @@ fn verdict(tcx: &Tcx, tb: &TypedBody) -> Verdict {
     }
     let mut infer = None;
     for (n, &t) in tb.ty.iter().enumerate() {
-        // Expressions and patterns (the nodes the oracle comparison reads); structural nodes carry no type.
-        if !crate::compare::comparable(&tb.body, n as u32) {
+        if !typed_node(&tb.body, n as u32) {
             continue;
         }
         let fl = tcx.flags(t);

@@ -54,6 +54,7 @@ pub struct Stub {
     pub reachable: bool,
     pub user: bool,
     pub name: String,
+    pub fid: u32,
 }
 
 #[derive(Default)]
@@ -71,6 +72,9 @@ pub struct Stats {
     pub reach_funcs: usize,
     pub reach_statics: usize,
     pub all_statics: usize,
+    /// Function ids of the roots (`Opts::roots`, in order), and how many of them were stubbed.
+    pub root_fids: Vec<u32>,
+    pub roots_stubbed: usize,
 }
 
 fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
@@ -155,7 +159,14 @@ impl Drain {
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 stub(m, fid);
                 st.stubbed[c] += 1;
-                st.stubs.push(Stub { class: c, reason: e, reachable: self.phase_a, user, name: describe(cx, &key) });
+                st.stubs.push(Stub {
+                    class: c,
+                    reason: e,
+                    reachable: self.phase_a,
+                    user,
+                    name: describe(cx, &key),
+                    fid: fid.0,
+                });
             }
             if self.statics_done == cx.static_list.len() {
                 return Ok(());
@@ -218,7 +229,8 @@ pub fn lower_all<'a>(
     st.reach_statics = cx.static_list.len();
     dr.phase_a = false;
     for &d in &opts.roots {
-        cx.func_id(&mut m, Key::item(d, vec![]));
+        let f = cx.func_id(&mut m, Key::item(d, vec![]));
+        st.root_fids.push(f.0);
     }
     dr.run(&mut cx, &mut m, opts, &mut st)?;
     st.all_statics = cx.static_list.len();
@@ -238,6 +250,9 @@ pub fn lower_all<'a>(
         ("  of which: phase B (everything else)", total - t_a),
     ];
     st.bodies = cx.sess.typed.len();
+    let roots: std::collections::HashSet<u32> = st.root_fids.iter().copied().collect();
+    st.roots_stubbed = st.stubs.iter().filter(|s| roots.contains(&s.fid)).count();
+    let tn = Instant::now();
     let mut names = vec![String::new(); m.n_funcs];
     let mut user = vec![false; m.n_funcs];
     let keys: Vec<(Key, u32)> = cx.fids.iter().map(|(k, f)| (k.clone(), f.0)).collect();
@@ -247,6 +262,10 @@ pub fn lower_all<'a>(
     }
     st.names = names;
     st.user = user;
+    st.stages.push(("  of which: names for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
+    // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens
+    // of ms (39 ms measured for a std hello world) for nothing.
+    std::mem::forget(cx);
     Ok((m, st))
 }
 

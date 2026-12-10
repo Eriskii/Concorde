@@ -64,6 +64,7 @@ pub struct BodyBatch {
     pub no_body: usize,
     /// Defs that have a body (prepared or failed).
     pub with_body: usize,
+    /// Bodies parsed without a syntax error.
     pub parsed: usize,
     /// Macro invocations expanded inside the bodies, and those that failed (the body is still prepared).
     pub invocations: usize,
@@ -71,6 +72,12 @@ pub struct BodyBatch {
     pub queries: usize,
     /// Paths of the prepared bodies that resolved to nothing.
     pub unresolved: usize,
+    /// Items declared inside the prepared bodies (fns, consts, `use`, extern blocks, ..), and how many bodies have
+    /// some: they have no DefIds, so they are neither checked nor compiled and paths to them do not resolve.
+    pub inner_items: usize,
+    pub bodies_with_items: usize,
+    /// Macro calls left unexpanded in the prepared bodies.
+    pub unexpanded: usize,
     pub ms: Vec<(&'static str, f64)>,
 }
 
@@ -113,7 +120,7 @@ pub fn prepare_batch(
         picked.push((d, fnode, leaf as u32));
     }
     out.with_body = picked.len() + out.fails.len();
-    out.ms.push(("pick", ms(t)));
+    out.ms.push(("pick [cpu]", ms(t)));
     progress(&format!("picked {} bodies of {} defs", picked.len(), defs.len()));
 
     let t = Instant::now();
@@ -121,7 +128,7 @@ pub fn prepare_batch(
     let n_diags = ex.diags.len();
     let st = ex.expand_bodies(&mut src.syn, &leaves)?;
     out.invocations = st.invocations;
-    out.ms.push(("parse+expand", ms(t)));
+    out.ms.push(("parse+expand [cpu: parser pool, expander]", ms(t)));
     progress(&format!("parse+expand {:.1} ms: {st:?}", ms(t)));
 
     // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
@@ -157,7 +164,6 @@ pub fn prepare_batch(
         if !exr.body_root.contains_key(&picked[i].2) {
             out.fails.push((d, why::NOT_PARSED));
         } else if bad[i] {
-            out.parsed += 1;
             out.fails.push((d, why::PARSE_ERROR));
         } else if let Some(b) = b {
             out.parsed += 1;
@@ -167,14 +173,15 @@ pub fn prepare_batch(
             out.fails.push((d, why::FLATTEN));
         }
     }
-    out.ms.push(("flatten", ms(t)));
+    out.ms.push(("attribute diagnostics, flatten [cpu, threads]", ms(t)));
     progress(&format!("flatten {:.1} ms", ms(t)));
 
-    let t = Instant::now();
-    let (q, unresolved) = resolve_bodies(w, dump, facts, sworld, &mut out.bodies, threads)?;
+    out.inner_items = out.bodies.iter().map(|b| b.n_items as usize).sum();
+    out.bodies_with_items = out.bodies.iter().filter(|b| b.n_items > 0).count();
+    out.unexpanded = out.bodies.iter().map(|b| b.n_unexpanded as usize).sum();
+    let (q, unresolved) = resolve_bodies(w, dump, facts, sworld, &mut out.bodies, threads, &mut out.ms)?;
     out.queries = q;
     out.unresolved = unresolved;
-    out.ms.push(("resolve", ms(t)));
     Ok(out)
 }
 
@@ -229,7 +236,9 @@ fn resolve_bodies(
     sworld: &SWorld,
     bodies: &mut [Body],
     threads: usize,
+    tm: &mut Vec<(&'static str, f64)>,
 ) -> Result<(usize, usize), String> {
+    let t = Instant::now();
     let scope_of = |d: u32| dump.defs[d as usize].module;
     let mut q1: Vec<Query> = vec![];
     let mut q1_at: Vec<(usize, u32)> = vec![];
@@ -241,7 +250,11 @@ fn resolve_bodies(
             }
         }
     }
+    tm.push(("resolve: gather item-name patterns [cpu]", ms(t)));
+    let t = Instant::now();
     let r1 = query_chunked(w, &q1)?;
+    tm.push(("resolve: query set 1 [gpu]", ms(t)));
+    let t = Instant::now();
     let mut is_path: Vec<HashMap<u32, (u32, u32)>> = vec![HashMap::new(); bodies.len()];
     for (i, &(bi, n)) in q1_at.iter().enumerate() {
         let r = r1[i];
@@ -290,14 +303,17 @@ fn resolve_bodies(
             q2_at.push((bi, q.node));
         }
     }
+    tm.push(("resolve: locals walk [cpu, threads]", ms(t)));
+    let t = Instant::now();
     let r2 = query_chunked(w, &q2)?;
+    tm.push(("resolve: query set 2 [gpu]", ms(t)));
     let mut unresolved = 0;
     for (i, &(bi, n)) in q2_at.iter().enumerate() {
         let b = &mut bodies[bi];
         if b.res[n as usize] == 0 {
             b.res[n as usize] = r2[i].res;
             b.rest[n as usize] = r2[i].rest;
-            if r2[i].res == 0 {
+            if r2[i].res == 0 || r2[i].flags & concorde_resolve::consts::pf::UNRESOLVED != 0 {
                 unresolved += 1;
             }
         }

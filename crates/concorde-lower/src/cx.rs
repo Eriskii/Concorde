@@ -52,6 +52,8 @@ pub struct Cx<'a> {
     pub shapes_seen: std::collections::HashSet<u32>,
     pub bodies: usize,
     pub check_ms: f64,
+    /// The `#[global_allocator]` static, once looked up.
+    pub global_alloc: Option<Option<u32>>,
 }
 
 impl<'a> Cx<'a> {
@@ -104,6 +106,38 @@ impl<'a> Cx<'a> {
         a.children(fnode as usize).any(|c| {
             a.kind(c) == concorde_syntax::ast::ATTR && self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == name)
         })
+    }
+
+    /// Does the item `def` carry the outer attribute `name` (in the header AST, before expansion)?
+    pub fn item_attr(&self, def: u32, name: &str) -> bool {
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let node = self.w.defs[def as usize].node as usize;
+        let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
+        if node >= ast.n_nodes {
+            return false;
+        }
+        let end = node + size[node] as usize;
+        let mut c = node + 1;
+        while c < end {
+            if concorde_syntax::ast::kind_of(head[c]) == concorde_syntax::ast::ATTR
+                && self.f.syms.get(payload[c] as usize).is_some_and(|s| s == name)
+            {
+                return true;
+            }
+            c += size[c].max(1) as usize;
+        }
+        false
+    }
+
+    /// The `#[global_allocator]` static of the program, if any.
+    pub fn global_allocator(&mut self) -> Option<u32> {
+        if let Some(g) = self.global_alloc {
+            return g;
+        }
+        let g = (0..self.w.defs.len() as u32)
+            .find(|&d| self.w.kind(d) == dk::STATIC && self.item_attr(d, "global_allocator"));
+        self.global_alloc = Some(g);
+        g
     }
 
     /// Interns a byte string in rodata (not NUL-terminated), returning its offset.

@@ -157,6 +157,18 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     fn lower_key_once(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        // The generic arguments go into the message (the stub names the def only).
+        let args = if key.kind == kind::ANON_CONST { vec![] } else { key.args.clone() };
+        Self::lower_key_kind(cx, m, key, fid).map_err(|e| {
+            if args.is_empty() {
+                return e;
+            }
+            let a: Vec<String> = args.iter().map(|&x| cx.show(x)).collect();
+            format!("{e} (instance <{}>)", a.join(", "))
+        })
+    }
+
+    fn lower_key_kind(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         match key.kind {
             kind::ITEM => Fx::lower_item(cx, m, key, fid),
             kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),
@@ -164,6 +176,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::CTOR => Fx::lower_ctor(cx, m, key, fid),
             kind::ONCE => Fx::lower_once_shim(cx, m, key, fid),
             kind::ANON_CONST => Fx::lower_anon_const(cx, m, key, fid),
+            kind::REIFY => Fx::lower_reify_shim(cx, m, key, fid),
             k => Err(format!("unknown instance kind {k}")),
         }
     }

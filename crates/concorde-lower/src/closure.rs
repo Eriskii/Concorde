@@ -5,7 +5,7 @@ use crate::abi::Abi;
 use crate::cx::Cx;
 use crate::expr::V;
 use crate::fx::{Base, CloEnv, DropEnt, Fx, Pl};
-use crate::inst::Key;
+use crate::inst::{Key, kind};
 use concorde_check::ast::k;
 use concorde_check::capture_place::{PK, VALUE};
 use concorde_codegen::ir::{FuncId, ModuleBuf};
@@ -31,6 +31,7 @@ impl Fx<'_, '_, '_> {
         };
         for p in &projs[from..] {
             match *p {
+                PK::Deref if self.cx.box_inner(ty).is_some() => (pl, ty) = self.box_deref(pl, ty)?,
                 PK::Deref => {
                     let pt = self.cx.pointee(ty).ok_or("capture deref of a non-pointer")?;
                     pl = if self.cx.is_unsized(pt) {
@@ -82,8 +83,47 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(p, &tl))
     }
 
-    pub fn closure_fn_ptr(&mut self, _t: u32) -> R<concorde_codegen::ir::Slot> {
-        Err("closure to fn pointer coercions are not supported yet".into())
+    /// The address of the fn-pointer version of a non-capturing closure of type `t` (a `REIFY` shim).
+    pub fn closure_fn_ptr(&mut self, t: u32) -> R<concorde_codegen::ir::Slot> {
+        if self.cx.tkind(t) != tk::CLOSURE {
+            return Err(format!("closure to fn pointer from {}", self.cx.show(t)));
+        }
+        let e = self.cx.ent(t);
+        let cargs = self.cx.list(e[2]);
+        let key = Key { kind: kind::REIFY, def: e[1], args: cargs[..cargs.len() - 3].to_vec() };
+        let f = self.cx.func_id(self.b.m, key);
+        let d = self.tmp(TY_PTR);
+        self.b.func_addr(d, f);
+        Ok(d)
+    }
+
+    /// A non-capturing closure as a fn pointer: takes the closure's parameters (no environment) and calls its body
+    /// with a pointer to an empty environment.
+    pub fn lower_reify_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let (owner, node) = *cx.sess.closures.get(&key.def).ok_or("unknown closure")?;
+        let tb = cx.body_of(owner)?;
+        let cl = tb.closures.iter().find(|c| c.node == node).cloned().ok_or("closure info")?;
+        if !cl.caps.is_empty() {
+            return Err("fn pointer to a capturing closure".into());
+        }
+        let mut fx = Fx::new(cx, m, fid, tb, key.args.clone());
+        let ret = fx.mono(cl.ret)?;
+        fx.ret_ty = ret;
+        let pts = cl.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let cty = fx.mono(cl.ty)?;
+        let env = fx.obj(0, 1);
+        let env = fx.addr(env);
+        let mut vals = vec![(V::Sc(env, TY_PTR), fx.cx.tcx().mk(tk::PTR_MUT, cty, 0))];
+        for (pl, &t) in pls.into_iter().zip(&pts) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(pl, &tl), t));
+        }
+        let f = fx.cx.func_id(fx.b.m, Key { kind: kind::CLOSURE, def: key.def, args: key.args });
+        let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
     }
 
     pub fn lower_closure(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {

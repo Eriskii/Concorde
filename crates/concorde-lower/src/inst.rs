@@ -25,6 +25,8 @@ pub mod kind {
     pub const ONCE: u8 = 4;
     /// An anonymous const (`[x; size_of::<usize>()]`): `def` = the owner fn, `args` = `[node, owner's args..]`.
     pub const ANON_CONST: u8 = 5;
+    /// A non-capturing closure coerced to a fn pointer (`def`, `args` as for `CLOSURE`): calls the closure body.
+    pub const REIFY: u8 = 6;
 }
 
 impl Key {

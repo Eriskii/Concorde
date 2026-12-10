@@ -121,6 +121,7 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
         shapes_seen: Default::default(),
         bodies: 0,
         check_ms: 0.0,
+        global_alloc: None,
     };
     let mut st = Stats::default();
     let mut dr =

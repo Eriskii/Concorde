@@ -12,6 +12,10 @@ use concorde_layout::tycx::Kind;
 impl Fx<'_, '_, '_> {
     /// Byte offset of field `fi` of variant `vi`.
     pub fn field_off(&mut self, tl: &TL, vi: usize, fi: usize) -> R<u32> {
+        // A value of an uninhabited type (`Result<Infallible, !>`) never exists: code naming its fields is unreachable.
+        if tl.l.uninhabited && !matches!(tl.l.fields, FieldsShape::Arbitrary { .. }) {
+            return Ok(0);
+        }
         let offs = match &tl.l.variants {
             Variants::Multiple { variants, .. } => &variants[vi].field_offsets,
             _ => match &tl.l.fields {

@@ -74,6 +74,15 @@ impl<'w> Chk<'w> {
                 }
                 o = w.parent(o);
             }
+            // Inside a trait impl the implemented trait is in scope (rustc's `current_trait_ref`): `kind.fmt(f)` in
+            // `impl fmt::Display for Error` is `Display::fmt` though only `fmt` is imported.
+            let imp = w.generics_parent(def);
+            if imp != NONE && w.kind(imp) == dk::IMPL {
+                let tr = w.trait_of_impl(imp);
+                if tr != NONE && !scope_traits.contains(&tr) {
+                    scope_traits.push(tr);
+                }
+            }
             let mut bound_traits = vec![];
             let mut d = def;
             for _ in 0..4 {

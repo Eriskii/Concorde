@@ -122,6 +122,45 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// A value of `from` unsized to `to`: a pointer gets its metadata (`&[T; N]` to `&[T]`, `&T` to `&dyn Tr`), and a
+    /// `CoerceUnsized` struct (`Box<T>`, `Rc<T>`, `NonNull<T>`, ..) is rebuilt with its one pointer field unsized.
+    pub fn unsize_value(&mut self, v: V, from: u32, to: u32) -> R<V> {
+        if let (Some(fp), Some(tp)) = (self.cx.pointee(from), self.cx.pointee(to)) {
+            let (d, _) = self.ptr_parts(v, from)?;
+            let meta = self.unsize_meta(fp, tp)?;
+            return Ok(self.fat_v(d, meta));
+        }
+        let (fk, tk_) = (self.cx.tkind(from), self.cx.tkind(to));
+        if fk != tk::ADT || tk_ != tk::ADT || self.cx.ent(from)[1] != self.cx.ent(to)[1] {
+            return Err(format!("unsize {} to {}", self.cx.show(from), self.cx.show(to)));
+        }
+        let def = self.cx.ent(from)[1];
+        // `NonNull` is a transparent raw pointer (its field is a pattern type).
+        if self.cx.path(def) == "core::ptr::non_null::NonNull" {
+            let (fp, tp) = (self.cx.targs(from)[0], self.cx.targs(to)[0]);
+            let d = self.sc(v, TY_PTR)?;
+            let meta = self.unsize_meta(fp, tp)?;
+            return Ok(self.fat_v(d, meta));
+        }
+        let (ftl, ttl) = (self.tl(from)?, self.tl(to)?);
+        let src = self.v_place(v, &ftl);
+        let dst = self.obj(ttl.size, ttl.align);
+        let (ff, tf) = (self.field_tys(from, 0)?, self.field_tys(to, 0)?);
+        for i in 0..ff.len().min(tf.len()) {
+            let sp = self.field_pl(src, from, 0, i)?;
+            let dp = self.field_pl(dst, to, 0, i)?;
+            let (a, b) = (self.tl(ff[i])?, self.tl(tf[i])?);
+            if ff[i] == tf[i] || (a.size == 0 && b.size == 0) {
+                self.copy(dp, sp, a.size);
+            } else {
+                let fv = self.load_v(sp, &a);
+                let nv = self.unsize_value(fv, ff[i], tf[i])?;
+                self.store_v(dp, nv, &b);
+            }
+        }
+        Ok(self.load_v(dst, &ttl))
+    }
+
     fn ref_ty(&mut self, t: u32, m: bool) -> u32 {
         self.cx.tcx().mk(if m { tk::REF_MUT } else { tk::REF }, t, 0)
     }

@@ -219,7 +219,7 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
     let mut w = W { tcx, p, out: Vec::with_capacity(4 + key.args.len() * 2) };
     w.push(key.kind as u32)?;
     match key.kind {
-        kind::ITEM | kind::CLOSURE | kind::CTOR => w.push(key.def)?,
+        kind::ITEM | kind::CLOSURE | kind::CTOR | kind::REIFY => w.push(key.def)?,
         kind::DROP => w.ty(key.def, 0)?,
         _ => return None,
     }

@@ -74,7 +74,8 @@ impl Cx<'_> {
         self.eval_consts(s, args)
     }
 
-    /// Replaces opaque `impl Trait` types by the hidden type of their defining fn's body (whole-return opaques).
+    /// Replaces opaque `impl Trait` types by the hidden type of their defining fn's body: the part of the body's return
+    /// type at the opaque's position in the declared one (`Option<impl Write>` against `Option<Stderr>`).
     pub fn reveal(&mut self, t: u32) -> R<u32> {
         if t == 0 || t & CONST_TAG != 0 || self.tcx().arg_flags(t) & tf::HAS_OPAQUE == 0 {
             return Ok(t);
@@ -83,8 +84,17 @@ impl Cx<'_> {
         if e[0] == tk::ALIAS_OPAQUE {
             let f = self.w.parent(e[1]);
             let tb = self.body_of(f)?;
+            let decl = self.w.ty_of[f as usize];
+            let mut hidden = tb.ret;
+            if decl != 0 && self.tkind(decl) == tk::FN_PTR {
+                let dl = self.ent(decl)[1];
+                let l = self.list(dl);
+                if let Some(h) = self.opaque_at(l[l.len() - 1], tb.ret, e[1]) {
+                    hidden = h;
+                }
+            }
             let args = self.list(e[2]);
-            let h = self.tcx().subst(tb.ret, &args);
+            let h = self.tcx().subst(hidden, &args);
             return self.reveal(h);
         }
         let mut kids = vec![];
@@ -94,6 +104,27 @@ impl Cx<'_> {
             new.push(self.reveal(k)?);
         }
         Ok(self.tcx().rebuild(t, &new))
+    }
+
+    /// The part of `body` (a body's return type) at the position of the opaque `op` in `decl` (its declared one).
+    fn opaque_at(&mut self, decl: u32, body: u32, op: u32) -> Option<u32> {
+        if decl == 0 || decl & CONST_TAG != 0 || self.tcx().arg_flags(decl) & tf::HAS_OPAQUE == 0 {
+            return None;
+        }
+        let e = self.ent(decl);
+        if e[0] == tk::ALIAS_OPAQUE {
+            return (e[1] == op).then_some(body);
+        }
+        if body == 0 || body & CONST_TAG != 0 || self.tkind(body) != e[0] {
+            return None;
+        }
+        let (mut dk, mut bk) = (vec![], vec![]);
+        self.tcx().kids(decl, &mut dk);
+        self.tcx().kids(body, &mut bk);
+        if dk.len() != bk.len() {
+            return None;
+        }
+        dk.into_iter().zip(bk).find_map(|(d, b)| self.opaque_at(d, b, op))
     }
 
     pub fn norm(&mut self, s: u32) -> R<u32> {
@@ -142,6 +173,14 @@ impl Cx<'_> {
             tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => Some(self.ent(t)[1]),
             _ => None,
         }
+    }
+
+    /// The pointee of a `Box<T, A>`.
+    pub fn box_inner(&mut self, t: u32) -> Option<u32> {
+        if self.tkind(t) != tk::ADT || self.ent(t)[1] != self.sess.lang.boxed {
+            return None;
+        }
+        self.targs(t).first().copied()
     }
 
     /// Whether pointers to `t` carry metadata (slices, `str`, `dyn`).

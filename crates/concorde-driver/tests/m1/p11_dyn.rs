@@ -132,5 +132,19 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         m += s.scaled(2);
     }
     line(b"scaled", m as i64);
+    // A `&dyn Fn` and a `&mut dyn FnMut` passed where an `FnOnce` is expected (std's `catch_unwind` calls `main` so).
+    let c = 40;
+    let f: &dyn Fn() -> u32 = &|| c + 2;
+    line(b"dyn Fn as FnOnce", once(f) as i64);
+    let mut n = 0;
+    let g: &mut dyn FnMut() -> u32 = &mut || {
+        n += 7;
+        n
+    };
+    line(b"dyn FnMut as FnOnce", once(&mut *g) as i64 + once(g) as i64);
     0
+}
+
+fn once<F: FnOnce() -> u32>(f: F) -> u32 {
+    f()
 }

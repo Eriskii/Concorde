@@ -91,7 +91,7 @@ pub mod sp {
     ];
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Prof {
     /// Span times and calls: the solver's kinds, then this module's at `tspan::TY + kind`.
     pub t: Totals,
@@ -106,21 +106,6 @@ pub struct Prof {
     pub goals: std::collections::HashMap<(usize, u32), u64>,
     /// Steps, queue depth and rounds per root goal, as the solver recorded them (`Stats::log`).
     pub roots: Vec<[u32; 4]>,
-}
-
-impl Default for Prof {
-    fn default() -> Prof {
-        Prof {
-            t: Totals::default(),
-            attempts: [[0; 3]; 21],
-            done: [[0; 3]; 21],
-            rounds: [0; 3],
-            live_items: [0; 3],
-            chunks: 0,
-            goals: Default::default(),
-            roots: vec![],
-        }
-    }
 }
 
 #[derive(Default)]

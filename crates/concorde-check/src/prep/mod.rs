@@ -6,6 +6,7 @@ mod bodies;
 mod facts_build;
 pub mod flatten;
 pub mod locals;
+pub mod records;
 mod synth;
 
 pub use bodies::{BodyBatch, BodySrc, QUERY_CHUNK, par_map, par_map_mut, prepare, prepare_batch, prepare_defs, why};
@@ -174,6 +175,21 @@ pub struct WorldRefs<'a> {
     pub corpus: &'a concorde_resolve::harness::Corpus,
     pub resolved: &'a concorde_resolve::Resolved,
     pub ctx: &'a concorde_gpu::MetalContext,
+    /// The front's body path records (`Options::bodies`) and the expander node of every arena node.
+    pub bodies: Option<&'a concorde_resolve::bodies::BodyRes>,
+    pub merged_old: &'a [u32],
+}
+
+impl<'a> WorldRefs<'a> {
+    pub fn of(w: &'a World) -> WorldRefs<'a> {
+        WorldRefs {
+            corpus: &w.corpus,
+            resolved: &w.resolved,
+            ctx: &w.ctx,
+            bodies: w.bodies.as_ref(),
+            merged_old: &w.merged_old,
+        }
+    }
 }
 
 /// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's

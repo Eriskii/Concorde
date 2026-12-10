@@ -87,6 +87,8 @@ fn real_main() {
 
     let mut opts = Options::new(&library);
     opts.lazy = false;
+    // Body paths from the front's GPU body resolver (`--no-bodies`: the old CPU walk and query sets).
+    opts.bodies = !args.iter().any(|a| a == "--no-bodies");
     if let Some(p) = &prog {
         let abs = std::fs::canonicalize(p).unwrap();
         let name = abs.file_stem().unwrap().to_string_lossy().to_string();

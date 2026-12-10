@@ -1,7 +1,9 @@
-//! The body side of preparation, batched: every requested body is parsed and macro-expanded in one expander call,
-//! flattened and walked for locals on worker threads, and its paths resolved by two batched query sets on the GPU
-//! (`Resolved::query`, split into command buffers of at most `QUERY_CHUNK` queries). Nothing here runs per body on the
-//! GPU, and nothing is prepared twice.
+//! The body side of preparation, batched: every requested body is parsed and macro-expanded in one expander call
+//! (a front run with `Options::bodies` has done that already), flattened on worker threads, and given its paths: from
+//! the front's GPU body resolver (`World::bodies`, mapped onto the flat bodies by `records`), or, for a body the front
+//! has no records of (or a front run without `Options::bodies`), by the CPU locals walk and two batched query sets on
+//! the GPU (`Resolved::query`, split into command buffers of at most `QUERY_CHUNK` queries). Nothing is prepared
+//! twice.
 
 use super::flatten;
 use super::locals;
@@ -28,6 +30,8 @@ pub struct BodySrc {
     pub syn: Syn,
     pub n_file_toks: u32,
     pub base_len: u32,
+    /// The index of each body leaf (expander node) in the front's body path records.
+    pub leaf_rec: HashMap<u32, u32>,
 }
 
 impl BodySrc {
@@ -40,7 +44,8 @@ impl BodySrc {
             }
         }
         let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
-        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, n_file_toks, base_len: ex.src.base.len() as u32 })
+        let leaf_rec = w.bodies.as_ref().map(|b| super::records::leaf_index(b, &w.merged_old)).unwrap_or_default();
+        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, n_file_toks, base_len: ex.src.base.len() as u32, leaf_rec })
     }
 }
 
@@ -72,8 +77,12 @@ pub struct BodyBatch {
     pub queries: usize,
     /// Paths of the prepared bodies that resolved to nothing.
     pub unresolved: usize,
+    /// Prepared bodies whose paths came from the front's GPU body resolver, and those resolved here on the CPU.
+    pub gpu_resolved: usize,
+    pub cpu_resolved: usize,
     /// Items declared inside the prepared bodies (fns, consts, `use`, extern blocks, ..), and how many bodies have
-    /// some: they have no DefIds, so they are neither checked nor compiled and paths to them do not resolve.
+    /// some. With `Options::bodies` they have DefIds (their bodies are bodies of their own); without, they have none,
+    /// so they are neither checked nor compiled and paths to them do not resolve.
     pub inner_items: usize,
     pub bodies_with_items: usize,
     /// Macro calls left unexpanded in the prepared bodies.
@@ -159,6 +168,7 @@ pub fn prepare_batch(
         let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
         if is_const { flatten::flatten_const(exr, fnode, leaf, d) } else { flatten::flatten_fn(exr, fnode, leaf, d) }
     });
+    let mut flat_leaves = vec![];
     for (i, b) in flat.into_iter().enumerate() {
         let d = picked[i].0;
         if !exr.body_root.contains_key(&picked[i].2) {
@@ -168,20 +178,55 @@ pub fn prepare_batch(
         } else if let Some(b) = b {
             out.parsed += 1;
             out.bodies.push(b);
+            flat_leaves.push(picked[i].2);
         } else {
             out.parsed += 1;
             out.fails.push((d, why::FLATTEN));
         }
     }
+    let leaf_of: Vec<u32> = flat_leaves;
     out.ms.push(("attribute diagnostics, flatten [cpu, threads]", ms(t)));
     progress(&format!("flatten {:.1} ms", ms(t)));
 
     out.inner_items = out.bodies.iter().map(|b| b.n_items as usize).sum();
     out.bodies_with_items = out.bodies.iter().filter(|b| b.n_items > 0).count();
     out.unexpanded = out.bodies.iter().map(|b| b.n_unexpanded as usize).sum();
-    let (q, unresolved) = resolve_bodies(w, dump, facts, sworld, &mut out.bodies, threads, &mut out.ms)?;
+    // Paths: the front's records where it has them, the CPU walk and query sets for the rest.
+    let t = Instant::now();
+    let mut cpu: Vec<usize> = (0..out.bodies.len()).collect();
+    let (mut q, mut unresolved) = (0, 0);
+    if let Some(br) = w.bodies {
+        type Work<'a> = (&'a mut Body, u32);
+        let mut work: Vec<Work<'_>> = out.bodies.iter_mut().zip(leaf_of.iter().copied()).collect();
+        let got: Vec<Option<(usize, usize)>> = par_map_mut(&mut work, threads, |(b, leaf)| {
+            let t = *src.leaf_rec.get(leaf)? as usize;
+            Some((br.of(t).len(), super::records::apply(b, br.of(t), w.merged_old, sworld)))
+        });
+        cpu = got.iter().enumerate().filter(|x| x.1.is_none()).map(|x| x.0).collect();
+        for (n, u) in got.into_iter().flatten() {
+            q += n;
+            unresolved += u;
+        }
+        out.ms.push(("resolve: GPU body records onto the flat bodies [cpu, threads]", ms(t)));
+    }
+    out.gpu_resolved = out.bodies.len() - cpu.len();
+    out.cpu_resolved = cpu.len();
+    if !cpu.is_empty() {
+        let mut rest: Vec<Body> = cpu.iter().map(|&i| std::mem::take(&mut out.bodies[i])).collect();
+        let (q2, u2) = resolve_bodies(w, dump, facts, sworld, &mut rest, threads, &mut out.ms)?;
+        for (&i, b) in cpu.iter().zip(rest) {
+            out.bodies[i] = b;
+        }
+        q += q2;
+        unresolved += u2;
+    }
     out.queries = q;
     out.unresolved = unresolved;
+    if let Ok(pat) = std::env::var("CONCORDE_DUMP_BODY") {
+        for b in out.bodies.iter().filter(|b| facts.paths[b.def as usize].contains(&pat)) {
+            super::records::dump(b, facts);
+        }
+    }
     Ok(out)
 }
 
@@ -393,7 +438,13 @@ pub fn prepare(
             None => st.not_fn += 1,
         }
     }
-    let refs = WorldRefs { corpus: &w.corpus, resolved: &w.resolved, ctx: &w.ctx };
+    let refs = WorldRefs {
+        corpus: &w.corpus,
+        resolved: &w.resolved,
+        ctx: &w.ctx,
+        bodies: w.bodies.as_ref(),
+        merged_old: &w.merged_old,
+    };
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
     let batch = prepare_batch(&mut w.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, threads)?;
     st.queries = batch.queries;

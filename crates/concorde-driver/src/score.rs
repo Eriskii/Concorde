@@ -219,7 +219,7 @@ impl Score {
             self.unresolved
         ));
         e(format!(
-            "    not counted    {:>7}   items declared inside {} bodies (no DefIds yet: not checked, not compiled); {} macro calls left unexpanded",
+            "    inner items    {:>7}   items declared inside {} bodies (defs of their own: their bodies are counted above); {} macro calls left unexpanded",
             self.inner_items, self.bodies_with_items, self.unexpanded
         ));
         e(format!(

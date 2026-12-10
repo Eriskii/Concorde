@@ -34,7 +34,13 @@ fn attempt<'w>(
     idx: &[usize],
 ) -> Option<(Vec<BodyResult>, WaveStats)> {
     let refs: Vec<&Body> = idx.iter().map(|&i| &e.bodies[i]).collect();
-    let s = solver.take().unwrap_or_else(|| Solver::new(e.w, e.tcx.clone()));
+    let s = match solver.take() {
+        Some(s) => s,
+        None => {
+            be.new_solver();
+            Solver::new(e.w, e.tcx.clone())
+        }
+    };
     let mut r1 = Record::default();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut chk = Chk::new(e.f, e.w, s, e.lang, refs);
@@ -101,6 +107,9 @@ pub fn run<B: Backend>(
             }
             out.lock().unwrap().push((c, done, st, rec));
         }
+        let mut rec = Record::default();
+        be.finish(&mut rec);
+        out.lock().unwrap().push((usize::MAX, vec![], WaveStats::default(), rec));
         prof::flush();
     });
     let wall = t0.elapsed().as_secs_f64() * 1e3;
@@ -108,13 +117,16 @@ pub fn run<B: Backend>(
     all.sort_by_key(|x| x.0);
     let mut results: Vec<BodyResult> = (0..e.bodies.len()).map(|_| BodyResult::default()).collect();
     let (mut stats, mut rec, mut chunk_stats) = (WaveStats::default(), Record::default(), vec![]);
-    for (_, rs, st, r) in all {
+    for (c, rs, st, r) in all {
+        rec.merge(&r);
+        if c == usize::MAX {
+            continue;
+        }
         for (i, x) in rs {
             results[i] = x;
         }
         stats.merge(&st);
         chunk_stats.push(st);
-        rec.merge(&r);
     }
     let run = Run { results, chunk_stats, stats, wall_ms: wall, setup_ms: 0.0, panics: panics.load(Ordering::Relaxed) };
     (run, rec)

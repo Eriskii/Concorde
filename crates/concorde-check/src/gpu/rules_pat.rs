@@ -11,7 +11,7 @@ use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
 /// Longest chain of references a pattern peels.
-const FUEL_PEEL: u32 = 64;
+pub const FUEL_PEEL: u32 = 64;
 
 /// `set_child`: the sub-pattern `c` matches `t` in binding mode `mode`.
 fn set_child(s: &Snap, o: &mut Out, c: u32, t: u32, mode: u32) {

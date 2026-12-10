@@ -9,8 +9,11 @@
 //! | `rules`, `rules_pat` | the item rules, one function per `Chk::fire_*` (mirrored in `shaders/check_rules.metal`) |
 //! | `unify` | `Infer::drain` in kernel shape (mirrored in `shaders/check_unify.metal`) |
 //! | `driver`, `run` | the hybrid round loop and `exec::run` over it, generic in the backend (twin or Metal) |
+//! | `metal`, `msl` | the Metal backend (`shaders/check_*.metal`) and the constants header it is compiled with |
 pub mod driver;
 pub mod flat;
+pub mod metal;
+pub mod msl;
 pub mod out;
 pub mod prof;
 pub mod rules;

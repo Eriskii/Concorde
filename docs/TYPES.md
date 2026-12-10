@@ -208,6 +208,21 @@ must be identical to `exec::run`'s, body for body.
   field 3.1k, the rest under 1k each). Measured maxima per thread: 90 loop iterations per item, a variable chain of
   13, 1,739 drain steps and stack entries per chunk and drain, occurs-check stack 11, 5,513 variables per chunk, 1,412
   live items per chunk and round.
+- **On the GPU** (`gpu::metal`, `shaders/check_*.metal`): `chk_fire`, `chk_fire_field` and `chk_fire_pat` (the
+  item rules split three ways so each library compiles cold in under a second: 600, 161 and 278 ms) run back to back
+  over one item list; `chk_drain` is the drain. A drain that sets a status word (fuel 65,536 steps, a full stack,
+  occurs or deferred buffer, an out-of-range read) is redone on the CPU twin from the state before the dispatch;
+  none was. Over the 10,724-body selection the GPU checker's results equal `exec::run`'s for every body, and with
+  verification on, all 334,161 item records and 1,784 drains equal the twin's (`check --gpu`; `tests/gpu_twin.rs`
+  with `CONCORDE_CHECK_GPU=1` on core). First runs: 2 bodies, then 29, then all, with `CONCORDE_GPU_MAX_MS=100`.
+- **Measured (under load, one worker, one chunk per dispatch):** 4,029 command buffers, 467-783 ms of GPU time, of
+  which 401-669 ms are drains (346k unify steps: 1.2-1.9 us per step on one GPU thread, against about 16 ns on a
+  CPU core) and 66-114 ms the item kernels (2,268 dispatches of 30-50 us, mostly launch cost); 1.4-1.8 s wall
+  against 255-267 ms for `exec::run` on one thread. So, as built: the item rules are cheap on the GPU, but a
+  serial drain on a GPU thread is a loss, and a round trip per chunk and round is a loss. A drain belongs on the
+  CPU (or becomes a parallel union-find that gives up the CPU's exact binding order), and the rounds have to be
+  batched over all chunks in lockstep, one command buffer per round, before this can compete; even then it removes
+  at most the ~12% the profile above allows.
 - **Two findings on the CPU checker.** Its results can depend on solver history: with 8 threads, which chunks a
   worker's solver saw first changes `core::iter::adapters::map_windows::{impl#6}::next` (a projection normalized or
   not), so 8-thread runs differ from each other by that body. And some chunks panic in `Tcx::const_flags`

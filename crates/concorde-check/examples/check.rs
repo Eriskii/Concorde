@@ -132,6 +132,9 @@ fn real_main() {
     if args.iter().any(|x| x == "--twin") {
         gpu_twin(&p, &cpu_runs);
     }
+    if args.iter().any(|x| x == "--gpu") {
+        gpu_metal(&p, &cpu_runs[0].1);
+    }
     p.stats.ms.clear();
 }
 
@@ -236,5 +239,27 @@ fn gpu_twin(p: &prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::result::
         for &i in d.iter().take(5) {
             eprintln!("  differs: {}\n    cpu  {:?}\n    twin {:?}", p.body_paths[i], cpu[i], r.results[i]);
         }
+    }
+}
+
+/// The hybrid checker with the Metal kernels (one worker, every dispatch verified against the twin), against
+/// `exec::run` on one thread.
+fn gpu_metal(p: &prep::Prepared, cpu: &[concorde_check::result::BodyResult]) {
+    use concorde_check::gpu::{flat::Statics, metal::Metal, run};
+    let lang = concorde_check::cx::Lang::new(&p.facts);
+    let st = Statics::new(&p.facts, &p.sworld, &lang);
+    let e = run::Env { f: &p.facts, w: &p.sworld, tcx: &p.tcx, lang: &lang, st: &st, bodies: &p.bodies };
+    let verify = std::env::var_os("CONCORDE_CHECK_GPU_VERIFY").is_none_or(|v| v != "0");
+    let (r, rec) = run::run(&e, 1, 4000, 64, &|| Metal::new(&p.tcx, &st, verify).expect("Metal backend"));
+    let d = run::diff(cpu, &r.results);
+    eprintln!(
+        "[gpu] 1 thread: {:.1} ms wall, {} bodies differ from exec::run, {} panics\n  {}",
+        r.wall_ms,
+        d.len(),
+        r.panics,
+        rec.report()
+    );
+    for &i in d.iter().take(5) {
+        eprintln!("  differs: {}\n    cpu {:?}\n    gpu {:?}", p.body_paths[i], cpu[i], r.results[i]);
     }
 }

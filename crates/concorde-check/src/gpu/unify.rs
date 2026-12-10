@@ -11,6 +11,9 @@ pub const FUEL_DRAIN: u64 = 50_000_000;
 pub const OCCURS_POPS: u32 = 4096;
 /// Variable chain `shallow` follows.
 pub const FUEL_CHAIN: u32 = 1024;
+/// Steps of one drain on the GPU (the CPU checker measured at most 1,739 on the std selection). A chunk that runs
+/// out reports it, and the host drains it again on the CPU from the state before the dispatch.
+pub const FUEL_GDRAIN: u32 = 1 << 16;
 
 #[derive(Default, Debug, Clone)]
 pub struct DrainOut {

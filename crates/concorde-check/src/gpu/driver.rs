@@ -22,10 +22,18 @@ pub trait Backend {
     fn drain(&mut self, chk: &mut Chk, rec: &mut Record);
     /// One record per item of `live`, decided against the current state.
     fn fire(&mut self, chk: &Chk, w: &WaveCx, live: &[u32], rec: &mut Record) -> Vec<Out>;
+    /// The worker replaced its solver (after a panic): types the backend copied from the old interner are stale.
+    fn new_solver(&mut self) {}
+    /// Called once when the worker that owns the backend is done.
+    fn finish(&mut self, _rec: &mut Record) {}
 }
+
+static WAVE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The per-chunk tables the rules read besides `Chk` itself.
 pub struct WaveCx<'a> {
+    /// Distinct per chunk run (a backend keeps the chunk's nodes uploaded while it stays the same).
+    pub id: u64,
     pub ast: FlatAst,
     pub body_ret: Vec<u32>,
     pub st: &'a Statics,
@@ -48,6 +56,13 @@ pub struct Record {
     pub max_live: usize,
     pub gpu_ms: f64,
     pub batches: u64,
+    /// GPU time of the drains alone, and their number of steps on the GPU.
+    pub gpu_drain_ms: f64,
+    pub gpu_drain_steps: u64,
+    /// GPU drains redone on the CPU (a status word was set).
+    pub gpu_fallbacks: u64,
+    /// GPU against the twin, when verified: items and drains compared, and how many differed.
+    pub verify: [u64; 4],
 }
 
 impl Record {
@@ -69,6 +84,12 @@ impl Record {
         self.max_live = self.max_live.max(o.max_live);
         self.gpu_ms += o.gpu_ms;
         self.batches += o.batches;
+        self.gpu_drain_ms += o.gpu_drain_ms;
+        self.gpu_drain_steps += o.gpu_drain_steps;
+        self.gpu_fallbacks += o.gpu_fallbacks;
+        for i in 0..4 {
+            self.verify[i] += o.verify[i];
+        }
     }
 
     pub fn report(&self) -> String {
@@ -88,7 +109,8 @@ impl Record {
         format!(
             "item attempts {}: kernel decided {:.1}% ({} done, {} wait), CPU path {} ({:.1}%); re-decided patterns {}\n  \
              per kind done/wait/cpu: {}\n  rounds {}, drains {}, maxima: item loop iterations {}, drain steps {}, \
-             stack {}, occurs stack {}, chain {}, variables {}, live items {}",
+             stack {}, occurs stack {}, chain {}, variables {}, live items {}\n  GPU: {} batches, {:.1} ms ({:.1} ms in drains of {} steps), {} drains \
+             redone on the CPU; verified against the twin: {} items ({} differ), {} drains ({} differ)",
             all,
             100.0 * (w + d) as f64 / all as f64,
             d,
@@ -105,7 +127,16 @@ impl Record {
             self.max_occurs,
             self.max_chain,
             self.max_vars,
-            self.max_live
+            self.max_live,
+            self.batches,
+            self.gpu_ms,
+            self.gpu_drain_ms,
+            self.gpu_drain_steps,
+            self.gpu_fallbacks,
+            self.verify[0],
+            self.verify[1],
+            self.verify[2],
+            self.verify[3]
         )
     }
 }
@@ -234,7 +265,8 @@ pub fn run_chunk(chk: &mut Chk, st: &Statics, be: &mut dyn Backend, rec: &mut Re
     for b in &chk.bodies {
         ast.push_body(chk.f, b);
     }
-    let w = WaveCx { ast, body_ret: chk.bi.iter().map(|b| b.ret).collect(), st };
+    let id = WAVE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let w = WaveCx { id, ast, body_ret: chk.bi.iter().map(|b| b.ret).collect(), st };
     let r0 = rounds(chk, &w, be, rec);
     chk.stats.rounds = r0;
     let mut total = r0;

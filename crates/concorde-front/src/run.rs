@@ -129,6 +129,12 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let mut ex = adapt::expander(&ld, &map);
     tm.adapt = ms(t);
 
+    // The token columns and sources the type stages read, faulted in during the expansion (which adds about 0.4x
+    // the tokens). Not earlier: the adapter's copies fault pages in on all cores.
+    let (nt, ns) = (ld.n_tokens, ld.src().len());
+    let prefault_toks = upload::TokBufs::alloc_cap(&ctx, nt * 2 + (1 << 16), ns + ns / 4 + (1 << 20))?
+        .prefault_async(nt * 3 / 2, ns + ns / 16);
+
     let t = Instant::now();
     let w = Instant::now();
     let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
@@ -146,7 +152,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     // splices.
     let t = Instant::now();
     let nm = inputs::intern_names(&mut ex);
-    let mut tb = upload::TokBufs::alloc(&ctx, &ex)?;
+    let mut tb = prefault_toks.join().fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
     let mut cols = prefault.join();
     if cols.cap() < ex.arena.len() {

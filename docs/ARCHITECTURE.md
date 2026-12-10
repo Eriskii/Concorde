@@ -64,7 +64,8 @@ above codegen.
 - **Measure every stage** in a per-run timing breakdown, so the critical path is always visible. `concorde build
   --timings` prints it as a scoreboard: wall ms per stage (marked cpu or gpu), how many bodies got through each stage,
   the most common failure causes per stage, and what was emitted; `concorde scoreboard [file.rs]` prints the same for a
-  std hello world (by default) without stopping at failures.
+  std hello world (by default) without stopping at failures. `CONCORDE_TRACE=<file>` writes the whole-process timeline
+  (spans per thread, GPU command buffers, CPU and system time, page faults; `docs/SPEED.md`).
 
 ## Principles
 

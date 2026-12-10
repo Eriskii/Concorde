@@ -25,14 +25,24 @@ agents, so every number says what the load was.
 
 ## Headline numbers
 
-| | main (730843d) | this branch |
-| --- | --- | --- |
-| quiet machine (load 3-4), scoreboard total, medians | 381 ms (8 threads; 3 interleaved runs) | 348-352 ms after the thread change alone; see the last table for the full branch |
-| loaded (load 12-13), 5 interleaved A/B runs, total | 529.5 ms | 441.1 ms |
-| the same, external wall | 555.1 ms | 472.7 ms |
+Interleaved A/B runs of `concorde scoreboard` (std hello), main (730843d) against this branch (1352182), medians of 7
+(each binary's first run is an outlier: main's took 16 s compiling its shaders cold), load average 9-11 from other
+agents:
 
-Per stage, the loaded A/B (medians): check 111 -> 65 ms, lower 83 -> 66 (before the block dealing), codegen 25 -> 10,
-bodies prep 46 -> 42; the front is unchanged (222 / 226).
+| | main | this branch |
+| --- | ---: | ---: |
+| scoreboard total | 444.7 ms | 367.7 ms |
+| external wall (process start to exit) | 469.6 | 396.7 |
+| front | 187.7 | 186.6 |
+| tables | 16.1 | 13.3 |
+| bodies prep (flatten + records; param envs beside) | 38.2 | 39.0 |
+| type check | 100.8 | 52.1 |
+| lower | 70.4 | 46.6 |
+| codegen + link + sign | 19.9 | 8.2 |
+
+On a quieter machine (load 3-4) main measured 381 ms (3 interleaved runs, 8 threads) and the thread change alone
+348-352 ms. Bodies prep did not move: with flattening gone from it, it is bound by the param-env table (about 38 ms:
+16 interner copies, then a serial import of 483k clauses at one core for about 15 ms, `gpu/env.rs`).
 
 ## The timeline (main, 8 threads, load 3.7, one traced run: 397 ms exec to exit)
 

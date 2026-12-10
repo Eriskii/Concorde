@@ -21,12 +21,14 @@ impl Cx<'_> {
     /// The data-image offset of static `def` (zero-initialized; its initializer is not evaluated yet).
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
         if let Some(&o) = self.statics.get(&def) {
+            self.log_static(def);
             return Ok(o);
         }
         let tl = self.tl(t)?;
         let o = m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(8) as usize);
         self.statics.insert(def, o);
         self.static_list.push((def, o, t));
+        self.log_static(def);
         Ok(o)
     }
 }
@@ -245,15 +247,20 @@ impl Fx<'_, '_, '_> {
         fx.finish()
     }
 
-    /// The program entry when there are statics: run their initializers (in discovery order), then the user's `main`.
-    pub fn build_entry(cx: &mut Cx<'_>, m: &mut ModuleBuf, fid: FuncId, main: FuncId) -> R<()> {
+    /// The program entry when there are statics: run their initializers (`inits`: initializer, data offset and type
+    /// of each, in discovery order), then the user's `main`.
+    pub fn build_entry(
+        cx: &mut Cx<'_>,
+        m: &mut ModuleBuf,
+        fid: FuncId,
+        main: FuncId,
+        inits: &[(FuncId, u32, u32)],
+    ) -> R<()> {
         let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let ps = fx.b.params(&[TY_I64, TY_I64]);
         fx.begin_body();
-        let list = fx.cx.static_list.clone();
-        for (def, off, t) in list {
-            let f = fx.cx.func_id(fx.b.m, Key::item(def, vec![]));
+        for &(f, off, t) in inits {
             let v = fx.emit_call(crate::call::Target::Direct(f), &[], t)?;
             let tl = fx.tl(t)?;
             let p = fx.tmp(TY_PTR);

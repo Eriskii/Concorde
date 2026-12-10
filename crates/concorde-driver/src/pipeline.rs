@@ -330,9 +330,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     drop(span);
     sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
     if shards > 1 {
+        let mx = ls.shard_ms.iter().copied().fold(0.0, f64::max);
+        let mean = ls.shard_ms.iter().sum::<f64>() / ls.shard_ms.len().max(1) as f64;
         sc.notes.push(format!(
-            "lowering: phase B in {shards} shards on {} threads; {} functions more than one shard lowered were kept once",
+            "lowering: {shards} shards on {} threads, {} rounds (instances dealt: {}); shard time largest {mx:.1} ms, \
+             mean {mean:.1} ms; {} functions lowered by more than one shard (kept once)",
             cfg.threads.min(shards),
+            ls.rounds.len(),
+            ls.rounds.iter().map(|r| r.0.to_string()).collect::<Vec<_>>().join(" "),
             ls.shared
         ));
     }

@@ -171,7 +171,7 @@ impl Score {
                 self.roots_stubbed[c as usize] += 1;
             }
             self.codegen_stubs += 1;
-            let reachable = r.func < ls.reach_funcs;
+            let reachable = ls.reachable.get(r.func) == Some(&true);
             if reachable {
                 self.reach_stubs += 1;
                 if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {

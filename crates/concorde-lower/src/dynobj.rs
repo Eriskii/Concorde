@@ -42,6 +42,7 @@ impl Cx<'_> {
     /// The vtable of `t` as `dynty` (drop glue, size, align, methods in rustc's slot order), in the data image.
     pub fn vtable(&mut self, m: &mut ModuleBuf, t: u32, dynty: u32) -> R<u32> {
         if let Some(&o) = self.vtables.get(&(t, dynty)) {
+            self.log_vtable(o);
             return Ok(o);
         }
         let dl = self.ent(dynty)[1];
@@ -89,6 +90,7 @@ impl Cx<'_> {
         bytes[8..16].copy_from_slice(&(tl.size as u64).to_le_bytes());
         bytes[16..24].copy_from_slice(&(tl.align as u64).to_le_bytes());
         let off = m.add_data(&bytes, 8);
+        self.vtable_making();
         if self.needs_drop(t) {
             let f = self.func_id(m, Key { kind: kind::DROP, def: t, args: vec![] });
             m.add_reloc(off, RelocTarget::Func(f), 0);
@@ -100,6 +102,7 @@ impl Cx<'_> {
             }
         }
         self.vtables.insert((t, dynty), off);
+        self.vtable_made(off);
         Ok(off)
     }
 }

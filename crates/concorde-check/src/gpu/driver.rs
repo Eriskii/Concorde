@@ -63,6 +63,9 @@ pub struct Record {
     pub gpu_fallbacks: u64,
     /// GPU against the twin, when verified: items and drains compared, and how many differed.
     pub verify: [u64; 4],
+    /// Node types of finished chunks resolved on the GPU (`gpu::resolve`), sent to the CPU path, and (verified)
+    /// differing from the twin.
+    pub resolve: [u64; 3],
 }
 
 impl Record {
@@ -86,6 +89,9 @@ impl Record {
         self.batches += o.batches;
         self.gpu_drain_ms += o.gpu_drain_ms;
         self.gpu_drain_steps += o.gpu_drain_steps;
+        for k in 0..3 {
+            self.resolve[k] += o.resolve[k];
+        }
         self.gpu_fallbacks += o.gpu_fallbacks;
         for i in 0..4 {
             self.verify[i] += o.verify[i];

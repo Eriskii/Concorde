@@ -23,6 +23,7 @@ use super::flat::Statics;
 use super::metal::{ChunkD, FIRE_KERNELS, Glob};
 use super::out::{CPU, OUT_WORDS, Out};
 use super::prof::{self, sp};
+use super::resolve::{self, Pre};
 use crate::ast::Body;
 use crate::cx::{Chk, Lang};
 use crate::exec::{ChunkOut, TypedRun, check_chunk_cpu, chunks, finish_typed, part_of};
@@ -48,6 +49,10 @@ pub struct Opts {
     pub verify: bool,
     /// Command buffers in flight at most, 1 or 2 (`CONCORDE_CHECK_GPU_DEPTH`, default 2).
     pub depth: usize,
+    /// A finished chunk's node types are resolved on the GPU (`gpu::resolve`) in its group's next command buffer
+    /// before it retires (`CONCORDE_CHECK_GPU_RESOLVE`): 0 never, 1 while chunks keep coming (at the end of the work
+    /// the round trip would only add latency), 2 always.
+    pub resolve: u8,
 }
 
 impl Opts {
@@ -56,7 +61,8 @@ impl Opts {
         let window = num("CONCORDE_CHECK_GPU_WINDOW").unwrap_or(WINDOW);
         let verify = std::env::var_os("CONCORDE_CHECK_GPU_VERIFY").is_some_and(|v| v == "1");
         let depth = num("CONCORDE_CHECK_GPU_DEPTH").unwrap_or(MAX_IN_FLIGHT);
-        Opts { window: window.max(1), verify, depth: depth.clamp(1, MAX_IN_FLIGHT) }
+        let resolve = num("CONCORDE_CHECK_GPU_RESOLVE").unwrap_or(0).min(2) as u8;
+        Opts { window: window.max(1), verify, depth: depth.clamp(1, MAX_IN_FLIGHT), resolve }
     }
 }
 
@@ -108,6 +114,9 @@ struct Nodes {
     pexp: Raw<u32>,
     bm: Raw<u8>,
     body_ret: Raw<u32>,
+    /// `chk_resolve`'s outputs per node (`gpu::resolve`).
+    rty: Raw<u32>,
+    rpe: Raw<u32>,
 }
 
 /// Capacities of a slot.
@@ -192,8 +201,9 @@ impl SlotBufs {
 }
 
 enum Req {
-    /// Slot `slot` holds `n_items` items of `n_chunks` chunks: decide them.
-    Submit { slot: usize, n_items: usize, n_chunks: usize },
+    /// Slot `slot` holds `n_items` items of `n_chunks` chunks: decide them; and resolve the node types of the finished
+    /// chunks `res` (`(chunk index in the slot, nodes)`).
+    Submit { slot: usize, n_items: usize, n_chunks: usize, res: Vec<(u32, u32)> },
     /// Slot `slot` needs at least these capacities (it is idle), keeping its first `ed`/`pd` delta entries.
     Grow { slot: usize, need: Caps, ed: usize, pd: usize },
     /// A command buffer finished (from its completion handler).
@@ -211,10 +221,13 @@ impl Drop for Bye {
     }
 }
 
-/// A command buffer in flight: the submissions `(slot, items, chunks)` it decides.
+/// A submission: slot, items, chunks, finished chunks to resolve.
+type Sub = (usize, usize, usize, Vec<(u32, u32)>);
+
+/// A command buffer in flight: the submissions it decides.
 struct Flight {
     pending: PendingBatch,
-    subs: Vec<(usize, usize, usize)>,
+    subs: Vec<Sub>,
     items: usize,
 }
 
@@ -232,6 +245,8 @@ struct Run<'w, 'a> {
     step: Stepper,
     /// Where its items start in the slot of the round in flight (`None`: no items this round).
     at: Option<usize>,
+    /// Finished and waiting for `chk_resolve`: the worker's delta length the GPU saw.
+    res_delta: usize,
 }
 
 /// The worker's side of one slot: its view, and how much of the worker's type delta it holds.
@@ -276,6 +291,8 @@ struct Worker<'w, 'a> {
     sh: &'a Shared<'w, 'a>,
     solver: Solver<'w>,
     runs: [Vec<Run<'w, 'a>>; 2],
+    /// Finished chunks whose node types the slot's batch in flight resolves (`Opts::resolve`).
+    parked: [Vec<Run<'w, 'a>>; 2],
     slots: [Slot; 2],
     tx: Sender<Req>,
     /// Replies per slot (a slot has at most one request outstanding).
@@ -344,16 +361,27 @@ impl<'w, 'a> Worker<'w, 'a> {
             sh.nodes.pexp.slice(no, n).copy_from_slice(&chk.pexp[..n]);
             sh.nodes.body_ret.slice(sh.body_off[c], wave.body_ret.len()).copy_from_slice(&wave.body_ret);
         }
-        Some(Run { c, chk, wave, step: Stepper::new(), at: None })
+        Some(Run { c, chk, wave, step: Stepper::new(), at: None, res_delta: 0 })
     }
 
-    /// The chunk is done: its results, exported from the worker's interner.
-    fn retire(&mut self, mut run: Run<'w, 'a>) {
+    /// The chunk is done: its results, exported from the worker's interner. `gpu`: its node types were resolved by the
+    /// batch that just completed (`gpu::resolve`).
+    fn retire(&mut self, mut run: Run<'w, 'a>, gpu: bool) {
         let _p = prof::span(sp::RETIRE);
         let sh = self.sh;
         let base = Base::of(sh.base_tcx);
         let idx = sh.cs[run.c].clone();
-        let part = Self::with(&mut self.solver, &mut run, |r| part_of(&mut r.chk, &idx, base));
+        let (no, n) = (sh.node_off[run.c], run.wave.ast.len());
+        // SAFETY: the batch that resolved the chunk is complete; its node range belongs to this worker.
+        let pre = gpu.then(|| unsafe { Pre { ty: sh.nodes.rty.slice(no, n), pexp: sh.nodes.rpe.slice(no, n) } });
+        if let Some(p) = &pre {
+            let nb = sh.base_tcx.ents.len();
+            let tcx = &self.solver.tcx;
+            let v =
+                resolve::View { eb: &sh.base_tcx.ents, ed: &tcx.ents[nb..nb + run.res_delta], ivar: &run.chk.inf.ivar };
+            resolve::tally(&mut self.rec, &v, &run.chk.ty[..n], &run.chk.pexp[..n], p, sh.opts.verify);
+        }
+        let part = Self::with(&mut self.solver, &mut run, |r| part_of(&mut r.chk, &idx, base, pre.as_ref()));
         let st = run.chk.stats.clone();
         sh.out.lock().unwrap()[run.c] = Some((vec![part], st));
     }
@@ -370,7 +398,8 @@ impl<'w, 'a> Worker<'w, 'a> {
             self.slots[g].ed_len = 0;
             self.slots[g].pd_len = 0;
         }
-        let mut redo: Vec<usize> = self.runs.iter_mut().flat_map(|v| v.drain(..)).map(|r| r.c).collect();
+        let mut redo: Vec<usize> =
+            self.runs.iter_mut().chain(self.parked.iter_mut()).flat_map(|v| v.drain(..)).map(|r| r.c).collect();
         redo.extend(extra);
         super::t3probe::collect(&mut self.solver);
         self.solver = Solver::new(sh.w, sh.base_tcx.clone());
@@ -398,6 +427,9 @@ impl<'w, 'a> Worker<'w, 'a> {
             }
             self.wait_ms += t.elapsed().as_secs_f64() * 1e3;
             self.slots[g].pending = false;
+        }
+        for run in std::mem::take(&mut self.parked[g]) {
+            self.retire(run, gpu_ok);
         }
         let view = self.slots[g].view;
         let verify = self.sh.opts.verify;
@@ -443,6 +475,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         }
         // Begin the next round of every chunk of the group; chunks without live items run their rounds on the spot.
         let mut keep = Vec::with_capacity(runs.len());
+        let mut park = vec![];
         let mut queue: std::collections::VecDeque<Run> = runs.into();
         while keep.len() < self.sh.opts.window {
             let mut run = match queue.pop_front() {
@@ -468,12 +501,14 @@ impl<'w, 'a> Worker<'w, 'a> {
                 })
             }));
             match ok {
-                Ok(true) => self.retire(run),
+                // The group's next batch resolves a finished chunk's node types (`Opts::resolve`).
+                Ok(true) if self.sh.opts.resolve == 2 || (self.sh.opts.resolve == 1 && !self.dry) => park.push(run),
+                Ok(true) => self.retire(run, false),
                 Ok(false) => keep.push(run),
                 Err(_) => {
                     let c = run.c;
                     self.rec = rec;
-                    self.runs[g] = keep.into_iter().chain(queue).collect();
+                    self.runs[g] = keep.into_iter().chain(queue).chain(park).collect();
                     self.poisoned(vec![c]);
                     return false;
                 }
@@ -482,6 +517,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         debug_assert!(queue.is_empty());
         self.rec = rec;
         self.runs[g] = keep;
+        self.parked[g] = park;
         self.submit(g);
         true
     }
@@ -491,7 +527,8 @@ impl<'w, 'a> Worker<'w, 'a> {
         let _p = prof::span(sp::SUBMIT);
         let sh = self.sh;
         let runs = &self.runs[g];
-        if runs.is_empty() {
+        let parked = &self.parked[g];
+        if runs.is_empty() && parked.is_empty() {
             return;
         }
         let nb = sh.base_tcx.ents.len();
@@ -499,8 +536,8 @@ impl<'w, 'a> Worker<'w, 'a> {
         let tcx = &self.solver.tcx;
         let need = Caps {
             items: runs.iter().map(|r| r.step.live.len()).sum(),
-            chunks: runs.len(),
-            ivar: runs.iter().map(|r| r.chk.inf.ivar.len()).sum(),
+            chunks: runs.len() + parked.len(),
+            ivar: runs.iter().chain(parked).map(|r| r.chk.inf.ivar.len()).sum(),
             ed: tcx.ents.len() - nb,
             pd: tcx.pool.len() - pbl,
         };
@@ -559,10 +596,28 @@ impl<'w, 'a> Worker<'w, 'a> {
             at += live.len();
             var_at += nv;
         }
+        let n_chunks = descs.len();
+        let mut res = vec![];
+        for run in self.parked[g].iter_mut() {
+            let (n, nv) = (run.wave.ast.len(), run.chk.inf.ivar.len());
+            // SAFETY: as above.
+            unsafe { v.ivar.slice(var_at, nv).copy_from_slice(&run.chk.inf.ivar) };
+            res.push((descs.len() as u32, n as u32));
+            descs.push(ChunkD {
+                node_off: sh.node_off[run.c] as u32,
+                n_nodes: n as u32,
+                var_off: var_at as u32,
+                n_vars: nv as u32,
+                n_delta: need.ed as u32,
+                ..Default::default()
+            });
+            run.res_delta = need.ed;
+            var_at += nv;
+        }
         // SAFETY: as above.
         unsafe { v.chunks.slice(0, descs.len()).copy_from_slice(&descs) };
         let slot = &mut self.slots[g];
-        self.tx.send(Req::Submit { slot: slot.id, n_items: at, n_chunks: descs.len() }).expect("GPU thread gone");
+        self.tx.send(Req::Submit { slot: slot.id, n_items: at, n_chunks, res }).expect("GPU thread gone");
         slot.pending = true;
     }
 
@@ -571,7 +626,7 @@ impl<'w, 'a> Worker<'w, 'a> {
             for g in 0..2 {
                 while !self.advance(g) {}
             }
-            if self.dry && self.runs.iter().all(|r| r.is_empty()) {
+            if self.dry && self.runs.iter().chain(&self.parked).all(|r| r.is_empty()) {
                 break;
             }
         }
@@ -597,6 +652,8 @@ struct Gpu {
     pexp: GpuBuffer<u32>,
     bm: GpuBuffer<u8>,
     body_ret: GpuBuffer<u32>,
+    rty: GpuBuffer<u32>,
+    rpe: GpuBuffer<u32>,
     glob: Glob,
     slots: Vec<SlotBufs>,
 }
@@ -642,6 +699,8 @@ impl Gpu {
             pexp: ctx.alloc_buffer(n_nodes.max(1))?,
             bm: ctx.alloc_buffer(n_nodes.max(1))?,
             body_ret: ctx.alloc_buffer(n_bodies.max(1))?,
+            rty: ctx.alloc_buffer(n_nodes.max(1))?,
+            rpe: ctx.alloc_buffer(n_nodes.max(1))?,
             glob,
             slots,
             ctx,
@@ -655,11 +714,13 @@ impl Gpu {
             pexp: Raw::of(&mut self.pexp),
             bm: Raw::of(&mut self.bm),
             body_ret: Raw::of(&mut self.body_ret),
+            rty: Raw::of(&mut self.rty),
+            rpe: Raw::of(&mut self.rpe),
         }
     }
 
-    /// One command buffer over the submissions `subs` (`(slot, items, chunks)`), encoded, not committed.
-    fn decide(&self, subs: &[(usize, usize, usize)]) -> Result<CommandBatch, String> {
+    /// One command buffer over the submissions `subs`, encoded, not committed.
+    fn decide(&self, subs: &[Sub]) -> Result<CommandBatch, String> {
         let b = self.ctx.begin_batch()?;
         for k in FIRE_KERNELS {
             b.bind_pipeline(self.ctx.pipeline(k));
@@ -673,7 +734,7 @@ impl Gpu {
             b.set_buffer(10, &self.fs);
             b.set_buffer(11, &self.fld);
             b.set_buffer(12, &self.body_ret);
-            for &(s, n_items, n_chunks) in subs {
+            for &(s, n_items, n_chunks, _) in subs {
                 let sl = &self.slots[s];
                 let glob = Glob { n_items: n_items as u32, n_chunks: n_chunks as u32, ..self.glob };
                 b.set_buffer(1, &sl.ed);
@@ -684,6 +745,24 @@ impl Gpu {
                 b.set_bytes(15, &glob);
                 b.set_buffer(16, &sl.outs);
                 b.dispatch_threads(n_items, 64);
+            }
+        }
+        if subs.iter().any(|s| !s.3.is_empty()) {
+            b.bind_pipeline(self.ctx.pipeline(resolve::KERNEL));
+            b.set_buffer(0, &self.eb);
+            b.set_buffer(3, &self.ty);
+            b.set_buffer(4, &self.pexp);
+            b.set_buffer(7, &self.rty);
+            b.set_buffer(8, &self.rpe);
+            for (s, .., res) in subs {
+                let sl = &self.slots[*s];
+                b.set_buffer(1, &sl.ed);
+                b.set_buffer(2, &sl.ivar);
+                b.set_buffer(5, &sl.chunks);
+                for &(chunk, n) in res {
+                    b.set_bytes(6, &resolve::RGlob { chunk, n_base: self.glob.n_base });
+                    b.dispatch_threads(n as usize, 64);
+                }
             }
         }
         Ok(b)
@@ -774,6 +853,7 @@ pub fn run_typed_gpu(
                             sh,
                             solver: Solver::new(sh.w, sh.base_tcx.clone()),
                             runs: [vec![], vec![]],
+                            parked: [vec![], vec![]],
                             slots,
                             tx: req_tx,
                             rx: [rx0, rx1],
@@ -798,7 +878,7 @@ pub fn run_typed_gpu(
             // The GPU thread: every submission that is ready goes into the next command buffer (several if they
             // hold more than `MAX_CMD_ITEMS` items) as soon as fewer than `depth` buffers are in flight; buffers retire
             // in commit order. After a GPU error nothing more is committed and the workers decide on the CPU.
-            let mut queued: Vec<(usize, usize, usize)> = vec![];
+            let mut queued: Vec<Sub> = vec![];
             let mut flights: VecDeque<Flight> = VecDeque::new();
             let mut byes = 0;
             while byes < threads || !flights.is_empty() || !queued.is_empty() {
@@ -806,7 +886,7 @@ pub fn run_typed_gpu(
                 let first = if room { req_rx.try_recv().ok() } else { req_rx.recv().ok() };
                 for r in first.into_iter().chain(std::iter::from_fn(|| req_rx.try_recv().ok())) {
                     match r {
-                        Req::Submit { slot, n_items, n_chunks } => queued.push((slot, n_items, n_chunks)),
+                        Req::Submit { slot, n_items, n_chunks, res } => queued.push((slot, n_items, n_chunks, res)),
                         Req::Grow { slot, need, ed, pd } => {
                             let s = &mut gpu.slots[slot];
                             let rep = match s.grow(&gpu.ctx, need, ed, pd) {
@@ -878,6 +958,10 @@ pub fn run_typed_gpu(
     }
     rec.gpu_ms = gs.gpu_ms;
     rec.batches = gs.cmd_buffers;
+    if opts.resolve > 0 && (opts.verify || std::env::var_os("CONCORDE_CHECK_GPU_TRACE").is_some()) {
+        let [on, cpu, diff] = rec.resolve;
+        eprintln!("[lockstep] resolve: {on} node types on the GPU, {cpu} on the CPU path, {diff} differ from the twin");
+    }
     let all: Vec<ChunkOut> = out.into_inner().unwrap().into_iter().map(|s| s.expect("chunk not checked")).collect();
     let tr = finish_typed(w, tcx, bodies, all, threads, check_ms, gs.setup_ms, panics.load(Ordering::Relaxed));
     if super::t3probe::enabled() {

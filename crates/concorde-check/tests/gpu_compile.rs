@@ -13,7 +13,7 @@ fn check_libraries_compile_cold_in_under_a_second() {
     ctx.add_libraries(&concorde_check::gpu::metal::specs(&header)).unwrap();
     println!("{}", ctx.report());
     let libs: Vec<_> = ctx.libraries().into_iter().filter(|l| l.label.starts_with("concorde-check/")).collect();
-    assert_eq!(libs.len(), 4);
+    assert_eq!(libs.len(), 5);
     for lib in libs {
         assert!(lib.total_ms() < 1000.0, "{} took {:.0} ms", lib.label, lib.total_ms());
     }

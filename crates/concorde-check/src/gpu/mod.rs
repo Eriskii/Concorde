@@ -13,6 +13,7 @@
 //! | `t3probe` | the CPU solver's per-root work log, summarized for T3 on the GPU (`CONCORDE_T3_PROBE=1`) |
 //! | `lockstep` | `exec::run_typed` with the item rules on the GPU for the whole build (the driver's default) |
 //! | `metal`, `msl` | the Metal backend (`shaders/check_*.metal`) and the constants header it is compiled with |
+//! | `resolve` | typed results: a finished chunk's node types resolved on the GPU where no type has to be made |
 pub mod driver;
 pub mod env;
 pub mod flat;
@@ -22,6 +23,7 @@ pub mod metal;
 pub mod msl;
 pub mod out;
 pub mod prof;
+pub mod resolve;
 pub mod rules;
 pub mod rules_pat;
 pub mod run;

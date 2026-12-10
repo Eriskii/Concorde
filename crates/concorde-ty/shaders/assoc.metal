@@ -8,6 +8,7 @@ struct NameTab {
     device const uint4* d1;
     device const uint4* d0;
     uint sb;  // symbol bits of the name table keys
+    device atomic_uint* fu;  // the fuel buffer (fuel.metal)
 };
 
 // The assoc type named `name` of trait `tdef`, or NONE.
@@ -16,8 +17,9 @@ inline uint lookup_assoc_ty(thread const NameTab& t, uint tdef, uint name) {
     if (c == NONE) return NONE;
     ulong key = (ulong(c) << (t.sb + 2u)) | (ulong(NS_TYPE) << t.sb) | ulong(name);
     uint2 sg = t.seg[c];
-    uint lo = sg.x, hi = sg.y;
+    uint lo = sg.x, hi = sg.y, f = 0u;
     while (lo < hi) {
+        FUEL_STEP(t.fu, f, ASSOC_BIN);
         uint mid = (lo + hi) >> 1;
         if (t.ekey[mid] < key) lo = mid + 1u; else hi = mid;
     }
@@ -44,28 +46,33 @@ inline uint bound_trait(
 // The k-th supertrait bound node of a trait: its direct bounds, then the bounds of `where Self: ..` clauses.
 inline uint nth_super_bound(
     device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
-    uint trait_node, uint k
+    uint trait_node, uint k, device atomic_uint* fu
 ) {
-    uint n = 0u;
+    uint n = 0u, f = 0u;
     uint c = trait_node + 1u, end = trait_node + size[trait_node];
     while (c < end) {
+        FUEL_STEP(fu, f, SUPER_KIDS);
         uint ck = kind_of(head[c]);
         if (ck == K_TRAIT_BOUND) {
             if (n == k) return c;
             n++;
         } else if (ck == K_WHERE) {
-            uint w = c + 1u, wend = c + size[c];
+            uint w = c + 1u, wend = c + size[c], fw = 0u;
             while (w < wend) {
+                FUEL_STEP(fu, fw, SUPER_WHERE);
                 if (kind_of(head[w]) == K_WHERE_TYPE) {
-                    uint bt = NONE, x = w + 1u, xend = w + size[w];
+                    uint bt = NONE, x = w + 1u, xend = w + size[w], fx = 0u;
                     while (x < xend && bt == NONE) {
+                        FUEL_STEP(fu, fx, SUPER_WHERE_TY);
                         if (is_ty_kind(kind_of(head[x]))) bt = x;
                         x += size[x];
                     }
                     uint p = (bt == NONE) ? NONE : ppos[bt];
                     if (p != NONE && res_class(pres[p]) == RC_SELF_TY_PARAM) {
                         x = w + 1u;
+                        fx = 0u;
                         while (x < xend) {
+                            FUEL_STEP(fu, fx, SUPER_WHERE_BOUND);
                             if (kind_of(head[x]) == K_TRAIT_BOUND) {
                                 if (n == k) return x;
                                 n++;
@@ -95,8 +102,9 @@ inline uint find_assoc(
     uint depth = 0u;
     ts[0] = t0;
     ks[0] = 0u;
-    for (uint guard = 0u; guard < 96u; guard++) {
-        uint b = nth_super_bound(head, size, ppos, pres, t.d0[ts[depth]].x, ks[depth]);
+    for (uint f = 0u;;) {
+        FUEL_STEP(t.fu, f, ASSOC_SEARCH);
+        uint b = nth_super_bound(head, size, ppos, pres, t.d0[ts[depth]].x, ks[depth], t.fu);
         ks[depth]++;
         if (b == NONE) {
             if (depth == 0u) return NONE;
@@ -125,8 +133,9 @@ inline uint find_param_bound(
     uint name, thread uint* hops, thread uint& nh, thread uint& item
 ) {
     // The parameter's own bounds.
-    uint c = pnode + 1u, end = pnode + size[pnode];
+    uint c = pnode + 1u, end = pnode + size[pnode], f = 0u;
     while (c < end) {
+        FUEL_STEP(t.fu, f, PB_KIDS);
         if (kind_of(head[c]) == K_TRAIT_BOUND) {
             uint tr = bound_trait(ppos, pres, pflags, t, c);
             if (tr != NONE) {
@@ -137,15 +146,17 @@ inline uint find_param_bound(
         c += size[c];
     }
     // Where clauses of the enclosing owners.
-    uint owner = enclosing_owner(head, parent, at_node);
-    for (uint level = 0u; level < 2u && owner != NONE; level++) {
-        uint wc = find_child(head, size, owner, K_WHERE);
+    uint owner = enclosing_owner(head, parent, at_node, t.fu);
+    for (uint level = 0u; level < 2u && owner != NONE; level++) {  // fuel: bounded
+        uint wc = find_child(head, size, owner, K_WHERE, t.fu);
         if (wc != NONE) {
-            uint w = wc + 1u, wend = wc + size[wc];
+            uint w = wc + 1u, wend = wc + size[wc], fw = 0u;
             while (w < wend) {
+                FUEL_STEP(t.fu, fw, PB_WHERE);
                 if (kind_of(head[w]) == K_WHERE_TYPE) {
-                    uint bt = NONE, x = w + 1u, xend = w + size[w];
+                    uint bt = NONE, x = w + 1u, xend = w + size[w], fx = 0u;
                     while (x < xend && bt == NONE) {
+                        FUEL_STEP(t.fu, fx, PB_WHERE_TY);
                         if (is_ty_kind(kind_of(head[x]))) bt = x;
                         x += size[x];
                     }
@@ -153,7 +164,9 @@ inline uint find_param_bound(
                     if (p != NONE && (pflags[p] & PF_REST_MASK) == 0u && res_class(pres[p]) == RC_DEF &&
                         t.d0[res_payload(pres[p])].x == pnode) {
                         x = w + 1u;
+                        fx = 0u;
                         while (x < xend) {
+                            FUEL_STEP(t.fu, fx, PB_WHERE_BOUND);
                             if (kind_of(head[x]) == K_TRAIT_BOUND) {
                                 uint tr = bound_trait(ppos, pres, pflags, t, x);
                                 if (tr != NONE) {

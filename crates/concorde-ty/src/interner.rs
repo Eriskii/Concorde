@@ -47,6 +47,9 @@ pub struct Interner {
     pub pool: GpuBuffer<u32>,
     /// `[next type id, next pool word, status (1 type table full, 2 pool full, 4 probe overflow)]`.
     pub ctl: GpuBuffer<u32>,
+    /// The fuel buffer of the run (`fuel.rs`): every kernel of the run that loops, the interner's included, counts
+    /// the loops that ran out of fuel here.
+    pub fuel: GpuBuffer<u32>,
     ty_tab: GpuBuffer<u32>,
     ty_min: GpuBuffer<u32>,
     l_tab: GpuBuffer<u32>,
@@ -72,6 +75,8 @@ impl Interner {
             pool_cap: caps.pool_words as u32,
             pad: [0; 3],
         };
+        let mut fuel = al.buf::<u32>(crate::fuel::words())?;
+        fuel.zero();
         let mut ctl = al.buf::<u32>(8)?;
         ctl.as_mut_slice()[0] = 1;
         ctl.as_mut_slice()[1] = 1;
@@ -83,6 +88,7 @@ impl Interner {
             ents: al.buf(caps.types)?,
             pool,
             ctl,
+            fuel,
             ty_tab: al.buf(ts)?,
             ty_min: al.buf(ts)?,
             l_tab: al.buf(ls)?,
@@ -134,6 +140,7 @@ impl Interner {
             b.set_buffer(4, &self.ents);
             b.set_bytes(5, &self.params);
             b.set_buffer(6, &self.ctl);
+            b.set_buffer(crate::fuel::BUF, &self.fuel);
         });
         launch.run(ctx, batch, "ty_flag", 4, |b| {
             b.set_buffer(0, &rslot);
@@ -196,6 +203,7 @@ impl Interner {
             b.set_buffer(5, &self.pool);
             b.set_bytes(6, &self.params);
             b.set_buffer(7, &self.ctl);
+            b.set_buffer(crate::fuel::BUF, &self.fuel);
         });
         launch.run(ctx, batch, "ls_flag", 5, |b| {
             b.set_buffer(0, lreq);
@@ -215,6 +223,7 @@ impl Interner {
             b.set_buffer(6, &self.pool);
             b.set_buffer(7, &self.ctl);
             b.set_bytes(8, &self.params);
+            b.set_buffer(crate::fuel::BUF, &self.fuel);
         });
         batch.bind_pipeline(ctx.pipeline("ls_commit"));
         batch.set_buffer(0, &self.ctl);

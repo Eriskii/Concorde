@@ -212,6 +212,25 @@ fn text_hash(b: &[u8]) -> usize {
     (h ^ (h >> 32)) as usize
 }
 
+/// Inserts `id` into `ix` unless a symbol with the same text is there (`text` gives a symbol's text).
+fn insert_with<'a>(text: impl Fn(u32) -> &'a [u8], ix: &mut SymIndex, id: u32) {
+    let t = text(id);
+    let mut i = text_hash(t) & ix.mask;
+    loop {
+        let other = ix.slots[i];
+        if other == EMPTY {
+            ix.slots[i] = id;
+            ix.n += 1;
+            return;
+        }
+        // The first id with a text wins (`r#fn` and `fn` are one symbol, pre-seeded ones that never occur too).
+        if text(other) == t {
+            return;
+        }
+        i = (i + 1) & ix.mask;
+    }
+}
+
 impl Symbols {
     pub fn new(lo: Vec<u32>, hi: Vec<u32>) -> Symbols {
         Symbols { lo, hi, index: None }
@@ -254,29 +273,32 @@ impl Symbols {
         }
     }
     fn insert(&self, src: &Source, ix: &mut SymIndex, id: u32) {
-        let text = self.text(src, id);
-        let mut i = text_hash(text) & ix.mask;
-        loop {
-            let other = ix.slots[i];
-            if other == EMPTY {
-                ix.slots[i] = id;
-                ix.n += 1;
-                return;
-            }
-            // The first id with a text wins (`r#fn` and `fn` are one symbol, pre-seeded ones that never occur too).
-            if self.text(src, other) == text {
-                return;
-            }
-            i = (i + 1) & ix.mask;
-        }
+        insert_with(|id| self.text(src, id), ix, id);
     }
     fn build(&self, src: &Source) -> SymIndex {
+        self.build_with(|id| self.text(src, id))
+    }
+    fn build_with<'a>(&self, text: impl Fn(u32) -> &'a [u8]) -> SymIndex {
         let cap = (self.lo.len() * 2 + 4096).next_power_of_two();
         let mut ix = SymIndex { slots: vec![EMPTY; cap], mask: cap - 1, n: 0 };
         for id in 0..self.lo.len() as u32 {
-            self.insert(src, &mut ix, id);
+            insert_with(&text, &mut ix, id);
         }
         ix
+    }
+    /// Builds the text index (see `prepare`) from `base`, the bytes the source's `base` holds or will hold, so it can
+    /// be built before the source exists (`concorde-front` builds it while the loader's columns are copied). Every
+    /// symbol's text must be in `base` or pre-seeded.
+    pub fn prepare_over(&mut self, base: &[u8]) {
+        let (lo, hi) = (&self.lo, &self.hi);
+        self.index = Some(self.build_with(|id| {
+            let i = id as usize;
+            if lo[i] == u32::MAX {
+                concorde_lex::sym::PRESEEDED.get(i).map_or(&b""[..], |s| s.as_bytes())
+            } else {
+                &base[lo[i] as usize..hi[i] as usize]
+            }
+        }));
     }
     fn ensure_index(&mut self, src: &Source) {
         if self.index.is_none() {

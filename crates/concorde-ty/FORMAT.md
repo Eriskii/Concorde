@@ -86,6 +86,35 @@ lists the first position of each distinct key. Inherent impls are sorted by simp
 whose header is more general, for traits with `default` items (`trait_special`): header matching only (parameters bind
 consistently), predicates are not compared, equal headers are ordered by "has `default` items" (needs T3 to be exact).
 
+## Fuel (GPU safety rule 0; `fuel.rs`, `shaders/fuel.metal`, `tests/fuel.rs`)
+
+Every loop of every kernel is a *site* (`fuel::SITES`, 75 of them) that counts its steps (`FUEL_STEP`) against the
+budget of its class and leaves the loop when the budget is spent; loops bounded by a compile-time constant (or by a
+thread-local count that is) are marked `// fuel: bounded` instead, and `tests/fuel.rs` checks that every loop is one or
+the other. The fuel buffer (`Interner::fuel`, bound at buffer 30 of every kernel that loops) counts the loop exits that
+ran out (word 0) and names the largest site that did (word 1); `lower_headers` then fails with that site, never
+retries, and its tables are never used. `CONCORDE_TY_FUEL_STATS=1` builds the shaders with a per-site maximum (words
+`8 + site`), which `front_timing` prints. The budgets, against the maxima measured on the std graph with every body
+in the arena (`front_timing --bodies`, 2026-12-10):
+
+| class | budget | measured max (site) | what one step is |
+| --- | --- | --- | --- |
+| `Up` | 4,096 | 29 (`ALIVE`) | a step up the parent chain |
+| `Kids` | 65,536 | 176 (`IMPL_ITEMS`; `FIND_CHILD` 132) | a child of one node (`c += size[c]`) |
+| `Nodes` | 65,536 | 128 (`OWN_PARAMS`) | a node of one subtree (a parameter list, an alias body's W range) |
+| `List` | 65,536 | 34 (`LIST_HASH`, `LIST_CMP`, `LIST_COPY`; `READY` 33) | an element of one list or kid row |
+| `Toks` | 65,536 | 10 (`ATTR_TOKS`) | a token of one attribute |
+| `Bytes` | 65,536 | 4 (`LIT_BYTES`) | a byte of one integer literal |
+| `Probe` | 4,096 | 3 (`TY_PROBE`) | a probe of one interner insert, failed weak CAS retries included (tables are at most half full) |
+| `Bin` | 40 | 18 (`INST_BIN`) | a binary search step (a 32-bit range needs 33) |
+| `Assoc` | 1,024 | 39 (`ASSOC_SEARCH`; was a silent cap of 96) | a supertrait bound visited by one associated type search |
+| `Supers` | 1,024 | 41 (`SUPERS`; was a silent cap of 64) | a supertrait bound of one trait |
+| `Match` | 4,096 | 5 (`MATCH`; was a silent cap of 512) | a step of one impl header comparison |
+| `Impls` | 262,144 | 363 (`SPEC_IMPLS`) | an impl of one trait in the specialization search |
+
+The former silent caps (`find_assoc`, `trait_self_sizedness`, `header_ge` returned "not found" when they ran out) now
+fail the stage; the std graph stays well below them, so the outputs are unchanged.
+
 ## The oracle comparison (`dump/`, `tests/oracle.rs`)
 
 `Dump::records()` / `pred_records()` print our tables as `sigs` records. The oracle prints regions; its text is first

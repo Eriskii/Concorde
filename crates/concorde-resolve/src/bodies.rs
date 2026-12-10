@@ -66,8 +66,12 @@ const CHUNK: usize = 1 << 17;
 /// similar size diverge on every branch: on the std graph this order takes 13.8 ms of GPU time, the arena order 20
 /// ms and largest-first 52 ms.
 fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
-    let mut by_size: Vec<u32> = (0..part.len() as u32).collect();
-    by_size.sort_by_key(|&t| std::cmp::Reverse(sizes[part[t as usize] as usize]));
+    // Sizes read once (the comparisons of a sort by a key read the arena column 2 million times: 2 to 3 ms), ties
+    // in list order as in a stable sort.
+    let mut keyed: Vec<(std::cmp::Reverse<u32>, u32)> =
+        part.iter().enumerate().map(|(t, &b)| (std::cmp::Reverse(sizes[b as usize]), t as u32)).collect();
+    keyed.sort_unstable();
+    let by_size: Vec<u32> = keyed.into_iter().map(|(_, t)| t).collect();
     let n = by_size.len();
     let rows = n.div_ceil(32);
     let mut order = Vec::with_capacity(n);
@@ -102,7 +106,12 @@ impl Resolved {
             let (recs, off, status, cf) = self.run_bodies(ctx, arena, hyg, part, merge, &mut out)?;
             count_fuel |= cf;
             let base = out.recs.len() as u32;
-            out.recs.extend(recs);
+            // One part on the std graph: its records are moved, not copied.
+            if out.recs.is_empty() {
+                out.recs = recs;
+            } else {
+                out.recs.extend(recs);
+            }
             out.off.extend(off[1..].iter().map(|&o| base + o));
             out.status.extend(status);
         }

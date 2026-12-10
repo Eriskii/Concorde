@@ -1,7 +1,8 @@
 //! Seam 1: `concorde-load` output to `concorde-expand` input.
 //!
 //! The expander owns `Vec` copies of the token, source and arena columns (it appends to all of them), so this is a
-//! copy of the loader's columns (about 6 ms for the lazy std graph, measured by `front_timing`). Crates that were not
+//! copy of the loader's columns (about 5 ms for the std graph, measured by `front_timing`); the symbols' text index is
+//! built from the loaded source on another thread meanwhile. Crates that were not
 //! loaded (`proc_macro` and its dependency unless asked for) are left out and the crate ids are compacted
 //! (`CrateMap`). `mod name;` declarations, in the arena or made by expansion, find their file through the loader's
 //! `(parent module, name)` table (`ModResolver`).
@@ -52,7 +53,12 @@ pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
     let arena_cols =
         [ld.head(), ld.parent(), ld.size(), ld.tok_lo(), ld.tok_hi(), ld.payload()].map(|c| cp!(c, na * 2));
     let ctx = upload::pending_zero::<u32>(n, n * 2, &mut tasks);
-    upload::par(tasks);
+    // The symbols' text index (about 2 ms, serial) is built from the loaded source meanwhile.
+    let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
+    std::thread::scope(|s| {
+        s.spawn(|| syms.prepare_over(ld.src()));
+        upload::par(tasks);
+    });
     let toks = Toks {
         kind: kind.finish(),
         flags: flags.finish(),
@@ -63,7 +69,6 @@ pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
     };
     let mut src = Source::new(Vec::new());
     src.base = src_base.finish();
-    let syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
     let [head, parent, size, tok_lo, tok_hi, payload] = arena_cols.map(|c| c.finish());
     let arena = Arena { head, parent, size, tok_lo, tok_hi, payload };
     let crates = map

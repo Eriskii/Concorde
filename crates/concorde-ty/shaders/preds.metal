@@ -71,8 +71,9 @@ inline bool is_sizedness(thread const PCtx& c, uint t) {
 // 0 = no sizedness bound, 1 = only `?Sized`, 2 = an explicit `Sized` / `MetaSized` / `PointeeSized` bound.
 inline uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, uint where_owner, uint pdef_node) {
     bool relaxed = false, explicit_ = false;
-    uint ch = first_bound_parent + 1u, end = first_bound_parent + c.size[first_bound_parent];
+    uint ch = first_bound_parent + 1u, end = first_bound_parent + c.size[first_bound_parent], f = 0u;
     while (first_bound_parent != NONE && ch < end) {
+        FUEL_STEP(c.nt.fu, f, SZ_BOUNDS);
         if (kind_of(c.head[ch]) == K_TRAIT_BOUND) {
             uint t = bound_trait(c.ppos, c.pres, c.pflags, c.nt, ch);
             if (is_sizedness(c, t)) {
@@ -81,13 +82,15 @@ inline uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, u
         }
         ch += c.size[ch];
     }
-    uint wc = (where_owner == NONE) ? NONE : find_child(c.head, c.size, where_owner, K_WHERE);
+    uint wc = (where_owner == NONE) ? NONE : find_child(c.head, c.size, where_owner, K_WHERE, c.nt.fu);
     if (wc != NONE && pdef_node != NONE) {
-        uint w = wc + 1u, wend = wc + c.size[wc];
+        uint w = wc + 1u, wend = wc + c.size[wc], fw = 0u;
         while (w < wend) {
+            FUEL_STEP(c.nt.fu, fw, SZ_WHERE);
             if (kind_of(c.head[w]) == K_WHERE_TYPE) {
-                uint bt = NONE, x = w + 1u, xend = w + c.size[w];
+                uint bt = NONE, x = w + 1u, xend = w + c.size[w], fx = 0u;
                 while (x < xend && bt == NONE) {
+                    FUEL_STEP(c.nt.fu, fx, SZ_WHERE_TY);
                     if (is_ty_kind(kind_of(c.head[x]))) bt = x;
                     x += c.size[x];
                 }
@@ -96,7 +99,9 @@ inline uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, u
                             c.nt.d0[res_payload(c.pres[p])].x == pdef_node;
                 if (mine) {
                     x = w + 1u;
+                    fx = 0u;
                     while (x < xend) {
+                        FUEL_STEP(c.nt.fu, fx, SZ_WHERE_BOUND);
                         if (kind_of(c.head[x]) == K_TRAIT_BOUND) {
                             uint t = bound_trait(c.ppos, c.pres, c.pflags, c.nt, x);
                             if (is_sizedness(c, t)) {
@@ -116,8 +121,9 @@ inline uint sizedness_of_bounds(thread const PCtx& c, uint first_bound_parent, u
 // Sizedness among a trait's supertrait bounds (including `where Self: ..`).
 inline uint trait_self_sizedness(thread const PCtx& c, uint trait_node) {
     bool relaxed = false, explicit_ = false;
-    for (uint k = 0u; k < 64u; k++) {
-        uint b = nth_super_bound(c.head, c.size, c.ppos, c.pres, trait_node, k);
+    for (uint k = 0u, f = 0u;; k++) {
+        FUEL_STEP(c.nt.fu, f, SUPERS);
+        uint b = nth_super_bound(c.head, c.size, c.ppos, c.pres, trait_node, k, c.nt.fu);
         if (b == NONE) break;
         uint t = bound_trait(c.ppos, c.pres, c.pflags, c.nt, b);
         if (is_sizedness(c, t)) {
@@ -142,23 +148,28 @@ inline bool put_projection(
     bool bad = (item == NONE || bound_list == 0u || bound_list == UNSET);
     if (r.emit && !bad) {
         uint len = c.pool[bound_list - 1u];
-        for (uint k = 0u; k < len && ncur < 16u; k++) cur[ncur++] = c.pool[bound_list + k];
-        for (uint hop = 0u; hop < nh && !bad; hop++) {
+        for (uint k = 0u; k < len && ncur < 16u; k++) cur[ncur++] = c.pool[bound_list + k];  // fuel: bounded
+        for (uint hop = 0u; hop < nh && !bad; hop++) {  // fuel: bounded (nh <= 3)
             uint hl = w_out(c, hops[hop]);
             if (hl == 0u || hl == UNSET) { bad = true; break; }
             uint hlen = c.pool[hl - 1u];
             uint nxt[16];
             uint nn = 0u;
             nxt[nn++] = cur[0];
-            for (uint k = 1u; k < hlen && nn < 16u; k++) nxt[nn++] = map_hop_arg(c.ents, c.pool, c.pool[hl + k], cur, ncur);
-            for (uint k = 0u; k < nn; k++) cur[k] = nxt[k];
+            for (uint k = 1u; k < hlen && nn < 16u; k++) {  // fuel: bounded (nn < 16)
+                nxt[nn++] = map_hop_arg(c.ents, c.pool, c.pool[hl + k], cur, ncur);
+            }
+            for (uint k = 0u; k < nn; k++) cur[k] = nxt[k];  // fuel: bounded
             ncur = nn;
         }
     }
     put_row(r, owner, PK_PROJ, tags, 0u, bad ? (TY_ERR0 + ERR_ASSOC_SHORTHAND) : 0u, term, bound_node);
     if (r.emit && !bad && i < r.cap) {
         uint af = 0u;
-        for (uint k = 0u; k < ncur; k++) { r.lsc[i * LK + k] = cur[k]; af |= elem_flags(c.ents, c.pool, cur[k]); }
+        for (uint k = 0u; k < ncur; k++) {  // fuel: bounded (ncur <= 16)
+            r.lsc[i * LK + k] = cur[k];
+            af |= elem_flags(c.ents, c.pool, cur[k]);
+        }
         r.lreq[i] = uint2(i * LK, ncur);
         r.treq[i] = uint4(TK_ALIAS_PROJ, item, 0u, af | TF_HAS_PROJ);
     }
@@ -177,8 +188,12 @@ inline void pred_rows(thread const PCtx& c, uint s, thread Rows& r) {
             owner = c.parent[c.parent[par]];
             if (kind_of(c.head[owner]) == K_TRAIT) {
                 // `where Self: Bound` on a trait is a supertrait clause too.
-                uint bt = NONE, x = par + 1u, xend = par + c.size[par];
-                while (x < xend && bt == NONE) { if (is_ty_kind(kind_of(c.head[x]))) bt = x; x += c.size[x]; }
+                uint bt = NONE, x = par + 1u, xend = par + c.size[par], f = 0u;
+                while (x < xend && bt == NONE) {
+                    FUEL_STEP(c.nt.fu, f, PRED_WHERE_SELF);
+                    if (is_ty_kind(kind_of(c.head[x]))) bt = x;
+                    x += c.size[x];
+                }
                 uint pp = (bt == NONE) ? NONE : c.ppos[bt];
                 if (pp != NONE && res_class(c.pres[pp]) == RC_SELF_TY_PARAM) tags = 3u;
             }
@@ -192,21 +207,23 @@ inline void pred_rows(thread const PCtx& c, uint s, thread Rows& r) {
         if ((fl & A_F_MAYBE) != 0u || tdef == c.lang[2]) return;
         uint list = w_out(c, s);
         put_row(r, owner, PK_TRAIT, tags, (fl & A_F_BOUND_NEG) != 0u ? 1u : 0u, list, tdef, s);
-        uint seg = last_child(c.head, c.size, s);
+        uint seg = last_child(c.head, c.size, s, c.nt.fu);
         if (seg == NONE || kind_of(c.head[seg]) != K_PATH_SEG) return;
         if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
             // `Fn(A) -> R`: `<Self as FnOnce<(A,)>>::Output == R`.
-            uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg) : NONE;
+            uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg, c.nt.fu) : NONE;
             uint term = (ret == NONE) ? TY_UNIT : w_out(c, ret);
             put_projection(c, r, owner, tags, s, tdef, list, c.wk[32], term);
             return;
         }
-        uint a = seg + 1u, aend = seg + c.size[seg];
+        uint a = seg + 1u, aend = seg + c.size[seg], fa = 0u;
         while (a < aend) {
+            FUEL_STEP(c.nt.fu, fa, PRED_ARGS);
             if (kind_of(c.head[a]) == K_ASSOC_BINDING && (flags_of(c.head[a]) & A_F_ASSOC_BOUND) == 0u) {
                 uint term = TY_ERROR;
-                uint x = a + 1u, xend = a + c.size[a];
+                uint x = a + 1u, xend = a + c.size[a], fx = 0u;
                 while (x < xend) {
+                    FUEL_STEP(c.nt.fu, fx, PRED_TERM);
                     uint xk = kind_of(c.head[x]);
                     if (is_ty_kind(xk) || xk == K_CONST_ARG) { term = w_out(c, x); break; }
                     x += c.size[x];
@@ -222,8 +239,12 @@ inline void pred_rows(thread const PCtx& c, uint s, thread Rows& r) {
         uint owner = (g == NONE) ? NONE : c.parent[g];
         if (owner == NONE || !is_owner_kind(kind_of(c.head[owner]))) return;
         if (k == K_CONST_PARAM) {
-            uint ty = NONE, x = s + 1u, xend = s + c.size[s];
-            while (x < xend && ty == NONE) { if (is_ty_kind(kind_of(c.head[x]))) ty = x; x += c.size[x]; }
+            uint ty = NONE, x = s + 1u, xend = s + c.size[s], f = 0u;
+            while (x < xend && ty == NONE) {
+                FUEL_STEP(c.nt.fu, f, PRED_CONST_TY);
+                if (is_ty_kind(kind_of(c.head[x]))) ty = x;
+                x += c.size[x];
+            }
             put_row(r, owner, PK_CONST, 1u, 0u, c.pout[s], w_out(c, ty), s);
             return;
         }
@@ -270,7 +291,7 @@ kernel void ty_pred_flag(
     device const uint* dead   [[buffer(3)]],
     device uint* flag         [[buffer(4)]],
     constant PrepParams& p    [[buffer(5)]],
-    device atomic_uint* status [[buffer(6)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n_nodes) return;
@@ -286,9 +307,7 @@ kernel void ty_pred_flag(
         uint tr = (il == NONE || kind_of(head[il]) != K_ITEM_LIST) ? NONE : parent[il];
         src = tr != NONE && kind_of(head[tr]) == K_TRAIT;
     }
-    uint ovf = 0;
-    flag[i] = (src && node_alive(dead, parent, i, p.has_dead, ovf)) ? 1u : 0u;
-    if (ovf != 0u) atomic_fetch_add_explicit(&status[TY_ST_FUEL], 1u, memory_order_relaxed);
+    flag[i] = (src && node_alive(dead, parent, i, p.has_dead, fu)) ? 1u : 0u;
 }
 
 #define PRED_BINDINGS \
@@ -298,12 +317,12 @@ kernel void ty_pred_flag(
     device const uint* pres [[buffer(6)]], device const uint* pflags [[buffer(7)]], \
     device const ulong* ekey [[buffer(8)]], device const uint* eval [[buffer(9)]], \
     device const uint2* seg [[buffer(10)]], device const uint4* d1 [[buffer(11)]], \
-    device const uint4* d0 [[buffer(12)]], constant uint& sb [[buffer(13)]], \
+    device const uint4* d0 [[buffer(12)]], constant uint2& sbc [[buffer(13)]], \
     device const uint* out [[buffer(14)]], device const uint* pool [[buffer(15)]], \
     device const uint4* ents [[buffer(16)]], device const uint* wk [[buffer(17)]], \
     device const uint* lang [[buffer(18)]], device const uint* pout [[buffer(19)]], \
     device const uint* gident [[buffer(20)]], device const uint* dof [[buffer(21)]], \
-    device const uint* slist [[buffer(22)]]
+    device const uint* slist [[buffer(22)]], device atomic_uint* fu [[buffer(30)]]
 
 kernel void ty_pred_count(
     PRED_BINDINGS,
@@ -312,7 +331,8 @@ kernel void ty_pred_count(
     uint q [[thread_position_in_grid]]
 ) {
     if (q >= n) return;
-    PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sb}, out, pool, ents, wk, lang, pout, gident, dof};
+    PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
+              lang, pout, gident, dof};
     Rows r = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, false, 0u};
     pred_rows(c, slist[q], r);
     pcount[q] = r.n;
@@ -326,13 +346,13 @@ kernel void ty_pred_emit(
     device uint2* lreq      [[buffer(26)]],
     device uint* lsc        [[buffer(27)]],
     device uint4* treq      [[buffer(28)]],
-    constant uint& rcap     [[buffer(29)]],
-    constant uint& n        [[buffer(30)]],
+    constant uint& n        [[buffer(29)]],
     uint q [[thread_position_in_grid]]
 ) {
     if (q >= n) return;
-    PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sb}, out, pool, ents, wk, lang, pout, gident, dof};
-    Rows r = {r0, r1, lreq, lsc, treq, poff[q], 0u, true, rcap};
+    PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
+              lang, pout, gident, dof};
+    Rows r = {r0, r1, lreq, lsc, treq, poff[q], 0u, true, sbc.y};
     pred_rows(c, slist[q], r);
 }
 
@@ -379,11 +399,11 @@ kernel void ty_lang_find(
     uint t = lang_tok[i];
     if (t == NONE || dof[i] == NONE) return;
     uint lo = tlo_b[t] + 1u, len = thi_b[t] - tlo_b[t] - 2u;
-    for (uint k = 0u; k < N_LANG_FIND; k++) {
+    for (uint k = 0u; k < N_LANG_FIND; k++) {  // fuel: bounded
         uint a = LANG_OFF[k], b = LANG_OFF[k + 1u];
         if (b - a != len) continue;
         bool same = true;
-        for (uint j = 0u; same && j < len; j++) same = (src[lo + j] == LANG_TEXT[a + j]);
+        for (uint j = 0u; same && j < len; j++) same = (src[lo + j] == LANG_TEXT[a + j]);  // fuel: bounded (len = b - a)
         if (same) atomic_store_explicit(&lang[k], dof[i], memory_order_relaxed);
     }
 }

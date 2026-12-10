@@ -1,11 +1,19 @@
 //! The MSL header: every constant of `consts` as a `#define`, after concorde-resolve's own header.
 
 use crate::consts::*;
+use crate::fuel::FuelOpts;
 use concorde_syntax::ast;
 
-/// `#define`s of everything above, after concorde-resolve's header (AST kinds, `Res` classes, def kinds, flags).
+/// `#define`s of everything above, after concorde-resolve's header (AST kinds, `Res` classes, def kinds, flags), with
+/// the fuel options of the environment (`FuelOpts::from_env`).
 pub fn msl_header() -> String {
+    msl_header_with(&FuelOpts::from_env())
+}
+
+/// `msl_header` with the given fuel options (the loop sites and their budgets, `fuel.rs`).
+pub fn msl_header_with(opts: &FuelOpts) -> String {
     let mut s = concorde_resolve::consts::msl_header();
+    s.push_str(&crate::fuel::defines(opts));
     let mut def = |name: &str, v: u64| s.push_str(&format!("#define {name} {v}u\n"));
     def("UNSET", UNSET as u64);
     def("ATTR_TARGET_FEATURE", attr::TARGET_FEATURE as u64);

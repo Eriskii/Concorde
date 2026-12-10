@@ -26,11 +26,12 @@ struct KidCtx {
 };
 
 // The i-th explicit type/const parameter of an owner.
-inline uint param_node(device const uint* head, device const uint* size, uint owner, uint i) {
-    uint g = find_child(head, size, owner, K_GENERICS);
+inline uint param_node(device const uint* head, device const uint* size, uint owner, uint i, device atomic_uint* fu) {
+    uint g = find_child(head, size, owner, K_GENERICS, fu);
     if (g == NONE) return NONE;
-    uint c = g + 1u, end = g + size[g], r = 0u;
+    uint c = g + 1u, end = g + size[g], r = 0u, f = 0u;
     while (c < end) {
+        FUEL_STEP(fu, f, PARAM_NODE);
         uint ck = kind_of(head[c]);
         if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) {
             if (r == i) return c;
@@ -42,9 +43,9 @@ inline uint param_node(device const uint* head, device const uint* size, uint ow
 }
 
 // The default type or const of a parameter node, or NONE.
-inline uint default_node(device const uint* head, device const uint* size, uint param) {
+inline uint default_node(device const uint* head, device const uint* size, uint param, device atomic_uint* fu) {
     if ((flags_of(head[param]) & A_F_HAS_DEFAULT) == 0u) return NONE;
-    return last_child(head, size, param);
+    return last_child(head, size, param, fu);
 }
 
 inline uint kid_w(thread const KidCtx& c, uint node) { return node == NONE ? NONE : c.wpos[node]; }
@@ -67,10 +68,11 @@ inline void push_kid_aux(thread Kids& k, uint w, uint kw, uint aux) {
 inline void push_kid(thread Kids& k, uint w, uint kw) { push_kid_aux(k, w, kw, 0u); }
 
 // The self type node of an impl: the type child after the trait path (or the first one for inherent impls).
-inline uint impl_self_node(device const uint* head, device const uint* size, uint impl_) {
+inline uint impl_self_node(device const uint* head, device const uint* size, uint impl_, device atomic_uint* fu) {
     uint c = impl_ + 1u, end = impl_ + size[impl_];
-    uint want = ((flags_of(head[impl_]) & A_F_TRAIT) != 0u) ? 1u : 0u, nty = 0u;
+    uint want = ((flags_of(head[impl_]) & A_F_TRAIT) != 0u) ? 1u : 0u, nty = 0u, f = 0u;
     while (c < end) {
+        FUEL_STEP(fu, f, IMPL_SELF);
         if (is_ty_kind(kind_of(head[c]))) {
             if (nty == want) return c;
             nty++;
@@ -82,9 +84,10 @@ inline uint impl_self_node(device const uint* head, device const uint* size, uin
 
 // Pushes the W kids among the generic arguments of path segment `seg`; returns how many.
 inline uint push_seg_args(thread const KidCtx& c, thread Kids& k, uint w, uint seg) {
-    uint cnt = 0u;
+    uint cnt = 0u, f = 0u;
     uint a = seg + 1u, aend = seg + c.size[seg];
     while (a < aend) {
+        FUEL_STEP(c.nt.fu, f, SEG_ARGS);
         uint ak = kind_of(c.head[a]);
         uint kw = kid_w(c, a);
         if (kw != NONE && (is_ty_kind(ak) || ak == K_CONST_ARG)) { push_kid(k, w, kw); cnt++; }
@@ -96,9 +99,10 @@ inline uint push_seg_args(thread const KidCtx& c, thread Kids& k, uint w, uint s
 // Pushes the default of each missing explicit parameter of trait/adt item `dn` (own count `own` including `Self` when
 // `skip_self`), parameters `an..`. Returns false if one has no default.
 inline bool push_defaults(thread const KidCtx& c, thread Kids& k, uint w, uint dn, uint own, uint an) {
-    for (uint i = an; i < own; i++) {
-        uint pn = param_node(c.head, c.size, dn, i);
-        uint dflt = (pn == NONE) ? NONE : default_node(c.head, c.size, pn);
+    for (uint i = an, f = 0u; i < own; i++) {
+        FUEL_STEP(c.nt.fu, f, DEFAULTS);
+        uint pn = param_node(c.head, c.size, dn, i, c.nt.fu);
+        uint dflt = (pn == NONE) ? NONE : default_node(c.head, c.size, pn, c.nt.fu);
         uint kw = kid_w(c, dflt);
         if (kw == NONE) return false;
         push_kid(k, w, kw);
@@ -109,7 +113,10 @@ inline bool push_defaults(thread const KidCtx& c, thread Kids& k, uint w, uint d
 // The n-th PATH_SEG child at or after `first`.
 inline uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
     uint s = first;
-    for (uint j = 0u; j < n && s < end; j++) s += c.size[s];
+    for (uint j = 0u, f = 0u; j < n && s < end; j++) {
+        FUEL_STEP(c.nt.fu, f, NTH_SEG);
+        s += c.size[s];
+    }
     return s < end ? s : NONE;
 }
 
@@ -129,7 +136,10 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
         ch += c.size[ch];
     }
     uint nseg = 0u;
-    for (uint s = ch; s < end; s += c.size[s]) nseg++;
+    for (uint s = ch, f = 0u; s < end; s += c.size[s]) {
+        FUEL_STEP(c.nt.fu, f, NSEG);
+        nseg++;
+    }
     uint cls = res_class(res);
     uint pay = res_payload(res);
     if (!qself && rest == 0u) {
@@ -138,7 +148,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
         if (cls == RC_SELF_TY_ALIAS) {
             uint4 di = c.nt.d0[pay];
             if ((di.y & 0xFFu) == DK_IMPL) {
-                uint kw = kid_w(c, impl_self_node(c.head, c.size, di.x));
+                uint kw = kid_w(c, impl_self_node(c.head, c.size, di.x, c.nt.fu));
                 if (kw == NONE) info.z = 1u; else push_kid(k, w, kw);
             }
         } else if (cls == RC_DEF) {
@@ -154,8 +164,9 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
                     info.z = 7u;
                     if (info.x > c.ginfo[dn].x || !push_defaults(c, k, w, dn, c.ginfo[dn].x, info.x)) info.z = 1u;
                 } else {
-                    uint ch2 = dn + 1u, e2 = dn + c.size[dn], body = NONE;
+                    uint ch2 = dn + 1u, e2 = dn + c.size[dn], body = NONE, f = 0u;
                     while (ch2 < e2) {
+                        FUEL_STEP(c.nt.fu, f, ALIAS_BODY);
                         if (is_ty_kind(kind_of(c.head[ch2]))) body = ch2;
                         ch2 += c.size[ch2];
                     }
@@ -197,7 +208,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
         if (mode == 2u) {
             item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, tdef, name, hops, nh);
             if (item == NONE) { info.z = 6u; return info; }
-            for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));
+            for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= 3)
         }
     } else {
         if (rest != 1u || nseg < 2u) { info.z = 5u; return info; }
@@ -214,8 +225,11 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
         } else if (cls == RC_SELF_TY_ALIAS && (c.nt.d0[pay].y & 0xFFu) == DK_IMPL &&
                    (flags_of(c.head[c.nt.d0[pay].x]) & A_F_TRAIT) != 0u) {
             uint impl_ = c.nt.d0[pay].x;
-            uint tp = impl_ + 1u, iend = impl_ + c.size[impl_];
-            while (tp < iend && !is_ty_kind(kind_of(c.head[tp]))) tp += c.size[tp];
+            uint tp = impl_ + 1u, iend = impl_ + c.size[impl_], f = 0u;
+            while (tp < iend && !is_ty_kind(kind_of(c.head[tp]))) {
+                FUEL_STEP(c.nt.fu, f, IMPL_TRAIT);
+                tp += c.size[tp];
+            }
             uint td = bound_trait(c.ppos, c.pres, c.pflags, c.nt, tp);
             uint kw = kid_w(c, tp);
             if (td == NONE || kw == NONE) { info.z = 5u; return info; }
@@ -228,7 +242,7 @@ inline uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids& k
             return info;
         }
         if (mode == 3u) { /* hops were found together with the bound */ }
-        for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));
+        for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= 3)
     }
     if (name_seg != NONE) an_g = push_seg_args(c, k, w, name_seg);
     info.x = an_t | (nh << 8) | (an_g << 16) | (mode << 28);
@@ -244,8 +258,9 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
     uint end = node + c.size[node];
     switch (op) {
         case OP_PAREN: case OP_REF: case OP_PTR: case OP_SLICE: case OP_TUPLE: case OP_FN_PTR: {
-            uint ch = node + 1u;
+            uint ch = node + 1u, f = 0u;
             while (ch < end) {
+                FUEL_STEP(c.nt.fu, f, KIDS_TY);
                 uint kw = kid_w(c, ch);
                 if (kw != NONE && is_ty_kind(kind_of(c.head[ch]))) push_kid(k, w, kw);
                 ch += c.size[ch];
@@ -254,9 +269,10 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
         }
         case OP_PAREN_SEG: {
             // `Fn(A, B) -> R`: the inputs form a tuple; the return type is not an input.
-            uint last = ((h >> 16) & A_F_HAS_RET) != 0u ? last_child(c.head, c.size, node) : NONE;
-            uint ch = node + 1u;
+            uint last = ((h >> 16) & A_F_HAS_RET) != 0u ? last_child(c.head, c.size, node, c.nt.fu) : NONE;
+            uint ch = node + 1u, f = 0u;
             while (ch < end) {
+                FUEL_STEP(c.nt.fu, f, KIDS_PAREN_SEG);
                 uint kw = kid_w(c, ch);
                 if (ch != last && kw != NONE && is_ty_kind(kind_of(c.head[ch]))) push_kid(k, w, kw);
                 ch += c.size[ch];
@@ -264,8 +280,9 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
             break;
         }
         case OP_ARRAY: {
-            uint ch = node + 1u;
+            uint ch = node + 1u, f = 0u;
             while (ch < end) {
+                FUEL_STEP(c.nt.fu, f, KIDS_ARRAY);
                 uint ck = kind_of(c.head[ch]);
                 uint kw = kid_w(c, ch);
                 if (kw != NONE && (is_ty_kind(ck) || ck == K_ARRAY_LEN)) push_kid(k, w, kw);
@@ -280,8 +297,9 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
             // kids = the bounds, then one term per assoc type binding; `aux` says what each is: kind << 28 with 1 = a
             // bound (bit 27 = auto trait, low bits = trait def), 2 = a binding (low bits = assoc item def), 3 = a
             // binding to `()` (`Fn()` without a return type; the kid is only a placeholder).
-            uint ch = node + 1u;
+            uint ch = node + 1u, f = 0u;
             while (ch < end) {
+                FUEL_STEP(c.nt.fu, f, DYN_BOUNDS);
                 if (kind_of(c.head[ch]) == K_TRAIT_BOUND) {
                     uint td = bound_trait(c.ppos, c.pres, c.pflags, c.nt, ch);
                     uint kw = kid_w(c, ch);
@@ -293,26 +311,30 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
                 ch += c.size[ch];
             }
             ch = node + 1u;
+            f = 0u;
             while (ch < end) {
+                FUEL_STEP(c.nt.fu, f, DYN_BINDINGS);
                 uint td = (kind_of(c.head[ch]) == K_TRAIT_BOUND) ? bound_trait(c.ppos, c.pres, c.pflags, c.nt, ch) : NONE;
-                uint seg = (td == NONE) ? NONE : last_child(c.head, c.size, ch);
+                uint seg = (td == NONE) ? NONE : last_child(c.head, c.size, ch, c.nt.fu);
                 if (seg != NONE && kind_of(c.head[seg]) == K_PATH_SEG) {
                     uint hops[3];
                     uint nh = 0u;
                     if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
                         uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.sym_output, hops, nh);
-                        uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg) : NONE;
+                        uint ret = ((flags_of(c.head[seg]) & A_F_HAS_RET) != 0u) ? last_child(c.head, c.size, seg, c.nt.fu) : NONE;
                         if (item != NONE) {
                             if (ret != NONE && kid_w(c, ret) != NONE) push_kid_aux(k, w, kid_w(c, ret), (2u << 28) | item);
                             else if (kid_w(c, seg) != NONE) push_kid_aux(k, w, kid_w(c, seg), (3u << 28) | item);
                         }
                     } else {
-                        uint a = seg + 1u, aend = seg + c.size[seg];
+                        uint a = seg + 1u, aend = seg + c.size[seg], fa = 0u;
                         while (a < aend) {
+                            FUEL_STEP(c.nt.fu, fa, DYN_ARGS);
                             if (kind_of(c.head[a]) == K_ASSOC_BINDING && (flags_of(c.head[a]) & A_F_ASSOC_BOUND) == 0u) {
                                 uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.payload[a], hops, nh);
-                                uint x = a + 1u, xend = a + c.size[a], term = NONE;
+                                uint x = a + 1u, xend = a + c.size[a], term = NONE, fx = 0u;
                                 while (x < xend && term == NONE) {
+                                    FUEL_STEP(c.nt.fu, fx, DYN_TERM);
                                     uint xk = kind_of(c.head[x]);
                                     if (is_ty_kind(xk) || xk == K_CONST_ARG) term = x;
                                     x += c.size[x];
@@ -337,15 +359,18 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
             uint pk = (par == NONE) ? 0u : kind_of(c.head[par]);
             uint self_kid = NONE;
             if (op == OP_TRAITREF) {
-                self_kid = kid_w(c, impl_self_node(c.head, c.size, par));
+                self_kid = kid_w(c, impl_self_node(c.head, c.size, par, c.nt.fu));
                 info.w = 0u;
             } else if (pk == K_TYPE_PARAM) {
                 info.w = 1u;
             } else if (pk == K_TRAIT) {
                 info.w = 2u;
             } else if (pk == K_WHERE_TYPE) {
-                uint x = par + 1u, xend = par + c.size[par];
-                while (x < xend && !is_ty_kind(kind_of(c.head[x]))) x += c.size[x];
+                uint x = par + 1u, xend = par + c.size[par], f = 0u;
+                while (x < xend && !is_ty_kind(kind_of(c.head[x]))) {
+                    FUEL_STEP(c.nt.fu, f, BOUND_SELF);
+                    x += c.size[x];
+                }
                 self_kid = kid_w(c, x < xend ? x : NONE);
             } else if (pk == K_TYPE_ALIAS || pk == K_TY_IMPL) {
                 self_kid = kid_w(c, par);
@@ -357,7 +382,7 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
                 push_kid(k, w, self_kid);
             }
             info.x = k.n;
-            uint seg = last_child(c.head, c.size, node);
+            uint seg = last_child(c.head, c.size, node, c.nt.fu);
             if (seg == NONE || kind_of(c.head[seg]) != K_PATH_SEG) { info.z = 3u; break; }
             if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
                 uint kw = kid_w(c, seg);
@@ -373,8 +398,9 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
         }
         case OP_SELF_PARAM: {
             if ((flags_of(h) & A_F_TYPED) != 0u) {
-                uint ch = node + 1u;
+                uint ch = node + 1u, f = 0u;
                 while (ch < end) {
+                    FUEL_STEP(c.nt.fu, f, SELF_TYPED);
                     uint kw = kid_w(c, ch);
                     if (kw != NONE && is_ty_kind(kind_of(c.head[ch]))) push_kid(k, w, kw);
                     ch += c.size[ch];
@@ -386,7 +412,7 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
                 uint il = (fn_ == NONE) ? NONE : c.parent[fn_];
                 uint own = (il == NONE) ? NONE : c.parent[il];
                 if (own != NONE && kind_of(c.head[own]) == K_IMPL) {
-                    uint kw = kid_w(c, impl_self_node(c.head, c.size, own));
+                    uint kw = kid_w(c, impl_self_node(c.head, c.size, own, c.nt.fu));
                     if (kw == NONE) info.z = 1u; else push_kid(k, w, kw);
                 } else {
                     info.y = 1u;  // trait context: `Self` is the preseeded type
@@ -396,15 +422,16 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
         }
         case OP_SIG: {
             // PARAMS: one kid per parameter (its type, or the SELF_PARAM node), then the return type.
-            uint ch = node + 1u;
+            uint ch = node + 1u, fp = 0u;
             while (ch < end) {
+                FUEL_STEP(c.nt.fu, fp, SIG_PARAMS);
                 uint ck = kind_of(c.head[ch]);
                 if (ck == K_SELF_PARAM) {
                     uint kw = kid_w(c, ch);
                     if (kw != NONE) { push_kid(k, w, kw); info.x++; }
                 } else if (ck == K_PARAM) {
                     if ((flags_of(c.head[ch]) & A_F_VARIADIC) == 0u) {
-                        uint kw = kid_w(c, last_child(c.head, c.size, ch));
+                        uint kw = kid_w(c, last_child(c.head, c.size, ch, c.nt.fu));
                         if (kw != NONE) { push_kid(k, w, kw); info.x++; } else { info.z = 1u; }
                     }
                 }
@@ -415,8 +442,9 @@ inline uint4 enum_kids(thread const KidCtx& c, uint w, uint node, uint op, threa
                 // The return type follows PARAMS; a trailing WHERE or FN_BODY are not types.
                 uint fend = f + c.size[f];
                 uint rc = node + c.size[node];
-                uint rt = NONE;
+                uint rt = NONE, fr = 0u;
                 while (rc < fend) {
+                    FUEL_STEP(c.nt.fu, fr, SIG_RET);
                     if (is_ty_kind(kind_of(c.head[rc]))) { rt = rc; break; }
                     rc += c.size[rc];
                 }
@@ -448,10 +476,11 @@ kernel void ty_kids_count(
     device uint* kcount [[buffer(17)]],
     constant uint& n    [[buffer(18)]],
     constant uint& sym_output [[buffer(21)]],
+    device atomic_uint* fu   [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= n) return;
-    KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb}};
+    KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb, fu}};
     uint4 r = wrec[w];
     Kids k = {nullptr, 0u, 0u, false, 0u, nullptr};
     uint4 info = enum_kids(c, w, r.x, r.w, k);
@@ -469,10 +498,11 @@ kernel void ty_kids_emit(
     device uint* wkaux       [[buffer(20)]],
     constant uint& sym_output [[buffer(21)]],
     constant uint& n         [[buffer(18)]],
+    device atomic_uint* fu   [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= n) return;
-    KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb}};
+    KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb, fu}};
     uint4 r = wrec[w];
     Kids k = {wkids, koff[w], 0u, true, kcap, wkaux};
     enum_kids(c, w, r.x, r.w, k);

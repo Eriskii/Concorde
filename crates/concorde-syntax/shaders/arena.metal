@@ -15,6 +15,7 @@ kernel void syn_init_units(
     if (f == 0) {
         atomic_store_explicit(&ctl[CTL_QTAIL], n_files, memory_order_relaxed);
         atomic_store_explicit(&ctl[CTL_OVERFLOW], 0u, memory_order_relaxed);
+        atomic_store_explicit(&ctl[CTL_FUEL], 0u, memory_order_relaxed);
         lvl[0] = 0;
     }
 }
@@ -34,6 +35,7 @@ kernel void syn_body_queue(
     if (i == 0) {
         atomic_store_explicit(&ctl[CTL_QTAIL], p.x, memory_order_relaxed);
         atomic_store_explicit(&ctl[CTL_OVERFLOW], 0u, memory_order_relaxed);
+        atomic_store_explicit(&ctl[CTL_FUEL], 0u, memory_order_relaxed);
         lvl[0] = 0;
     }
 }
@@ -114,7 +116,12 @@ kernel void syn_rec_pos(
     if (p_head[r] == 0) { p_at[r] = NONE; return; }
     uint t = p_tok[r];
     uint j = 0;
-    for (uint q = p_pref[r]; q != NONE && p_tok[q] == t; q = p_pref[q]) j++;
+    // Fuel (GPU safety rule 0): an acyclic chain has fewer links than there are records; a longer walk sets
+    // ctl[CTL_FUEL], which fails the pass (`Parser::run_pass`).
+    for (uint q = p_pref[r]; q != NONE && p_tok[q] == t; q = p_pref[q]) {
+        if (j >= used) { atomic_fetch_add_explicit(&ctl[CTL_FUEL], 1u, memory_order_relaxed); break; }
+        j++;
+    }
     p_at[r] = S[t] + j;
 }
 

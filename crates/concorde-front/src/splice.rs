@@ -175,12 +175,8 @@ struct Cx<'a> {
 /// the source in document order, then the calls those outputs made (in the order of the outputs), and so on.
 fn ranks(ex: &Expander) -> Vec<u32> {
     let n = ex.expansions.len();
-    let mut root_exp = std::collections::HashMap::new();
-    for (i, e) in ex.expansions.iter().enumerate() {
-        if e.root != NONE {
-            root_exp.insert(e.root, i as u32);
-        }
-    }
+    let roots = ex.expansions.iter().enumerate().filter(|(_, e)| e.root != NONE).map(|(i, e)| (e.root, i as u32));
+    let root_exp = RootMap::new(roots);
     // Parent expansion (the one whose output holds the call) and depth.
     let parent: Vec<u32> = ex
         .expansions
@@ -190,7 +186,7 @@ fn ranks(ex: &Expander) -> Vec<u32> {
             while x != NONE {
                 let p = ex.arena.parent[x as usize];
                 if p != NONE
-                    && let Some(&pe) = root_exp.get(&x)
+                    && let Some(pe) = root_exp.get(x)
                 {
                     return pe;
                 }
@@ -225,6 +221,46 @@ fn ranks(ex: &Expander) -> Vec<u32> {
         start = end;
     }
     rank
+}
+
+/// Expansion root node -> expansion: open addressing with a multiplicative hash (the walks of `ranks` look up about
+/// 150,000 nodes of the std graph; a `HashMap` costs 0.6 ms more there).
+struct RootMap {
+    keys: Vec<u32>,
+    vals: Vec<u32>,
+    mask: usize,
+}
+
+impl RootMap {
+    fn new(items: impl Iterator<Item = (u32, u32)>) -> RootMap {
+        let items: Vec<(u32, u32)> = items.collect();
+        let cap = (items.len() * 2).next_power_of_two().max(16);
+        let mut m = RootMap { keys: vec![NONE; cap], vals: vec![NONE; cap], mask: cap - 1 };
+        for (k, v) in items {
+            let mut s = m.slot(k);
+            while m.keys[s] != NONE && m.keys[s] != k {
+                s = (s + 1) & m.mask;
+            }
+            // A later expansion with the same root wins, as with `HashMap::insert`.
+            (m.keys[s], m.vals[s]) = (k, v);
+        }
+        m
+    }
+
+    fn slot(&self, k: u32) -> usize {
+        (k.wrapping_mul(0x9E37_79B1) >> 7) as usize & self.mask
+    }
+
+    fn get(&self, k: u32) -> Option<u32> {
+        let mut s = self.slot(k);
+        while self.keys[s] != NONE {
+            if self.keys[s] == k {
+                return Some(self.vals[s]);
+            }
+            s = (s + 1) & self.mask;
+        }
+        None
+    }
 }
 
 /// `(rank, expansion)`: rustc's expansion queue order (see `ranks`).
@@ -312,11 +348,15 @@ fn emit<'a>(c: &(&'a Expander, &'a [u32], &'a [u32], &'a [u64]), ld: &Loaded, fi
 pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Merged, Cols) {
     let n_old = ex.arena.len();
     assert!(cols.cap() >= n_old, "splice: columns smaller than the expander's arena");
-    let mut exp_at = vec![NONE; n_old];
-    for (&node, &e) in &ex.exp_of {
-        exp_at[node as usize] = e;
-    }
-    let rank = ranks(ex);
+    // The expansion order on a thread of its own while this one fills the flat table (about 2 and 1 ms).
+    let (rank, exp_at) = std::thread::scope(|s| {
+        let h = s.spawn(|| ranks(ex));
+        let mut exp_at = vec![NONE; n_old];
+        for (&node, &e) in &ex.exp_of {
+            exp_at[node as usize] = e;
+        }
+        (h.join().expect("splice: ranks thread panicked"), exp_at)
+    });
     // Files by crate, in load order.
     let mut by_crate: Vec<Vec<u32>> = vec![vec![]; map.to_load.len()];
     for (fi, f) in ld.files.iter().enumerate() {

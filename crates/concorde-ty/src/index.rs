@@ -2,6 +2,7 @@
 //! buffer, from the impl headers alone; coherence is not checked.
 
 use crate::consts::NONE;
+use crate::fuel::BUF as FUEL;
 use crate::gpu::{Launch, TG};
 use crate::input::TyInput;
 use crate::reserve::TyAlloc;
@@ -119,7 +120,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(2, dead);
         bb.set_buffer(3, &iflag_buf);
         bb.set_bytes(4, &pp);
-        bb.set_buffer(5, &l.status);
+        bb.set_buffer(FUEL, &l.interner.fuel);
     });
     compact::encode_select_indices(ctx, b, &iflag_buf, &ix.ilist, &ix.n_impls, n)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {
@@ -148,6 +149,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(13, &tflag);
         bb.set_buffer(14, &hflag);
         bb.set_buffer(15, &ix.trait_special);
+        bb.set_buffer(FUEL, &l.interner.fuel);
     });
     // Trait impls: sort by (trait, simplified self type).
     compact::encode_select_indices(ctx, b, &tflag, &ix.tlist, &ix.n_trait, ni)?;
@@ -185,6 +187,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(8, &l.interner.pool);
         bb.set_buffer(9, &ix.spec_parent);
         bb.set_bytes(11, &(ndefs as u32));
+        bb.set_buffer(FUEL, &l.interner.fuel);
     });
     // Inherent impls: sort by simplified self type.
     compact::encode_select_indices(ctx, b, &hflag, &ix.hlist, &ix.n_inherent, ni)?;

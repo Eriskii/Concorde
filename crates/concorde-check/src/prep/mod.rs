@@ -149,7 +149,7 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
         let sites = sites.join().unwrap();
         synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
         facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx);
-        facts.body_traits = body_traits(dump);
+        facts.body_traits = body_traits(dump, &sworld);
         facts.scope_traits = scopes.join().unwrap();
         let fm = fm.join().unwrap();
         (facts, sworld, tcx, fm)
@@ -198,13 +198,22 @@ impl<'a> WorldRefs<'a> {
     }
 }
 
-/// The traits declared inside fn bodies, by the fn whose body (directly) holds them.
-fn body_traits(dump: &Dump<'_>) -> concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> {
+/// Traits in scope beyond the module's, by def (the checker adds those of a body's def and of its parents): the traits
+/// declared inside fn bodies, by the fn whose body (directly) holds them, and the trait of a trait impl, by the impl,
+/// which is in scope in the impl's items (rustc's `current_trait_ref`: `self.0.fmt(f)` in `impl Display for
+/// WrappedIndex` calls `Display::fmt` without a `use`).
+fn body_traits(dump: &Dump<'_>, w: &SWorld) -> concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> {
     let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> = Default::default();
     for d in dump.defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
         let p = dump.defs[d.parent as usize];
         if matches!(p.kind, dk::FN | dk::ASSOC_FN) {
             out.entry(p.id).or_default().push(d.id);
+        }
+    }
+    for im in w.impls.iter().filter(|im| im.trait_def != NONE && im.def != NONE) {
+        let v = out.entry(im.def).or_default();
+        if !v.contains(&im.trait_def) {
+            v.push(im.trait_def);
         }
     }
     out

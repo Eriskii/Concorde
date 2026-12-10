@@ -9,7 +9,8 @@
 //! | `out` | an item's verdict and side effects as fixed-size words, applied by the host in item order |
 //! | `rules`, `rules_pat` | the item rules, one function per `Chk::fire_*` (mirrored in `shaders/check_rules.metal`) |
 //! | `unify` | `Infer::drain` in kernel shape (mirrored in `shaders/check_unify.metal`) |
-//! | `driver`, `run` | the hybrid round loop and `exec::run` over it, generic in the backend (twin or Metal) |
+//! | `driver`, `run` | the hybrid round loop (`Stepper`) and `exec::run` over it, generic in the backend (twin or Metal) |
+//! | `lockstep` | `exec::run_typed` with the item rules on the GPU for the whole build (the driver's default) |
 //! | `metal`, `msl` | the Metal backend (`shaders/check_*.metal`) and the constants header it is compiled with |
 pub mod driver;
 pub mod env;

@@ -270,6 +270,14 @@ must be identical to `exec::run`'s, body for body.
   empty again. Twin: `check --twin` 0 bodies differ; GPU at `CONCORDE_GPU_MAX_MS=100` on 2 and 30 bodies, then the
   selection (316,223 records) and the std build (1,399,429 records), 0 differ from the twin; std hello, M1 and M2
   byte-identical between the paths. The drain stays `Infer::drain` (its twin `unify::drain` lacks const variables).
+- **GPU path against CPU path after M2 (measured 2026-12-10, std hello, 8 threads, medians of 6 alternating runs, the
+  GPU 92-100% busy with other processes).** CPU path (`run_typed`, the default) 121 ms; GPU path 257 ms at depth 2 and
+  278 at depth 1. Without the GPU wait it would still not win: its workers are busy 923 ms summed, more than the CPU
+  path's whole check (98 ms x 8, about 790 ms). The lockstep's own CPU work (flat AST, node tables, slot copies,
+  applying records, the extra round structure) costs more than the item decisions the kernels take over, which are
+  mostly `WAIT`s, cheap on the CPU. So the GPU path stays off by default and the two approved steps below stay paused:
+  neither can make it beat 120 ms while that overhead stands. What would: deciding whole rounds on the GPU without a
+  per-round host apply, or moving the solver-bound CPU fires (method, obligation, call) instead of the cheap ones.
 
 - **Workers and slots.** Each CPU worker owns a solver and keeps up to `2 * window` chunks in flight (window 12,
   `CONCORDE_CHECK_GPU_WINDOW`) in two groups; a chunk stays on its worker (its types are in that worker's interner)
@@ -371,9 +379,10 @@ save at most about 1 ms of wall time. The lead stopped v1 there (no twin, no ker
 whole-build profile and the CPU overhead above. The fuel numbers stay as the starting budgets if T3 moves to the GPU
 later with shapes that pay.
 
-### Status of the approved GPU steps (2026-12-10)
+### Status of the approved GPU steps (2026-12-10; paused, see "GPU path against CPU path after M2")
 
-Chosen from the profile above ("Check-stage profile"); both approved by the lead, in this order. Both are built.
+Chosen from the profile above ("Check-stage profile"); both approved by the lead, in this order. Both are built, and
+both still work after the M2 merge (the resolve kernel's results equal the CPU path's in `tests/gpu_twin.rs`).
 Measurements of this round were taken while other processes kept the GPU 83-99% busy (`Device Utilization %` of
 `IOAccelerator`, sampled between runs) and the load average was 6-21: GPU time per command buffer was 3-7x the quiet
 value and medians of alternating runs moved by +-30% from set to set, so no end-to-end difference below that is

@@ -36,8 +36,13 @@ pub struct World {
 
 impl World {
     pub fn new(specs: Vec<CrateSpec>) -> Result<World, String> {
+        World::new_with(specs, &crate::FuelOpts::from_env())
+    }
+
+    /// `new` with the shaders built with the given fuel options.
+    pub fn new_with(specs: Vec<CrateSpec>, fuel: &crate::FuelOpts) -> Result<World, String> {
         let mut stack = Stack::new()?;
-        crate::register(&mut stack.ctx)?;
+        crate::register_with(&mut stack.ctx, fuel)?;
         let corpus = Corpus::build(&stack, specs)?;
         let r = resolve_headers(&stack.ctx, &corpus.input())?;
         let syms = corpus.symbols();

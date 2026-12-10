@@ -12,7 +12,9 @@
 //   assign  - owners write the entry at base + rank, so ids depend only on the request positions, never on timing
 //   commit  - the counters advance by the scan total
 //   resolve - every request reads the id of its slot
-// The CAS race decides only where an entry lives, never its id.
+// The CAS race decides only where an entry lives, never its id. A probe sequence ends at the table size (probe overflow:
+// the caller repeats with bigger tables) or, counting the retries of a failed weak CAS, at its fuel (fuel.metal; the
+// stage fails).
 
 #define EMPTY_REF 0xFFFFFFFFu
 #define NEWBIT 0x80000000u
@@ -55,6 +57,7 @@ kernel void ty_insert(
     constant IParams& p [[buffer(5)]],
     device atomic_uint* ctl [[buffer(6)]],
     constant uint& n [[buffer(7)]],
+    device atomic_uint* fu [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
@@ -62,7 +65,8 @@ kernel void ty_insert(
     rslot[i] = EMPTY_REF;
     if (r.x == 0u) return;
     uint s = hash_ty(r) & p.ty_mask;
-    for (uint probe = 0u; probe <= p.ty_mask; probe++) {
+    for (uint probe = 0u, f = 0u; probe <= p.ty_mask; probe++) {
+        FUEL_STEP(fu, f, TY_PROBE);
         uint cur = atomic_load_explicit(&tab[s], memory_order_relaxed);
         if (cur == EMPTY_REF) {
             uint expected = EMPTY_REF;
@@ -146,9 +150,12 @@ kernel void ty_resolve(
 // ---- lists -------------------------------------------------------------------------------------------------------
 // A request is (offset into `lsc`, length); length NO_REQ means no request, 0 the empty list (no table access).
 
-inline uint hash_list(device const uint* e, uint n) {
+inline uint hash_list(device const uint* e, uint n, device atomic_uint* fu) {
     uint h = mix1(0x7654321u, n);
-    for (uint k = 0u; k < n; k++) h = mix1(h, e[k]);
+    for (uint k = 0u, f = 0u; k < n; k++) {
+        FUEL_STEP(fu, f, LIST_HASH);
+        h = mix1(h, e[k]);
+    }
     return h;
 }
 
@@ -162,6 +169,7 @@ kernel void ls_insert(
     constant IParams& p [[buffer(6)]],
     device atomic_uint* ctl [[buffer(7)]],
     constant uint& n [[buffer(8)]],
+    device atomic_uint* fu [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
@@ -169,8 +177,9 @@ kernel void ls_insert(
     rslot[i] = EMPTY_REF;
     if (r.y == NO_REQ || r.y == 0u) return;
     device const uint* mine = lsc + r.x;
-    uint s = hash_list(mine, r.y) & p.l_mask;
-    for (uint probe = 0u; probe <= p.l_mask; probe++) {
+    uint s = hash_list(mine, r.y, fu) & p.l_mask;
+    for (uint probe = 0u, f = 0u; probe <= p.l_mask; probe++) {
+        FUEL_STEP(fu, f, LS_PROBE);
         uint cur = atomic_load_explicit(&tab[s], memory_order_relaxed);
         if (cur == EMPTY_REF) {
             uint expected = EMPTY_REF;
@@ -195,7 +204,10 @@ kernel void ls_insert(
             m = pool[cur - 1u];
         }
         bool same = (m == r.y);
-        for (uint k = 0u; same && k < m; k++) same = (other[k] == mine[k]);
+        for (uint k = 0u, fk = 0u; same && k < m; k++) {
+            FUEL_STEP(fu, fk, LIST_CMP);
+            same = (other[k] == mine[k]);
+        }
         if (same) {
             rslot[i] = s;
             atomic_fetch_min_explicit(&tmin[s], i, memory_order_relaxed);
@@ -233,6 +245,7 @@ kernel void ls_assign(
     device const uint* ctl [[buffer(7)]],
     constant IParams& p [[buffer(8)]],
     constant uint& n [[buffer(9)]],
+    device atomic_uint* fu [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n || size[i] == 0u) return;
@@ -241,7 +254,10 @@ kernel void ls_assign(
     if (at + len + 1u > p.pool_cap) return;
     pool[at] = len;
     device const uint* src = lsc + lreq[i].x;
-    for (uint k = 0u; k < len; k++) pool[at + 1u + k] = src[k];
+    for (uint k = 0u, f = 0u; k < len; k++) {
+        FUEL_STEP(fu, f, LIST_COPY);
+        pool[at + 1u + k] = src[k];
+    }
     tab[rslot[i]] = at + 1u;
 }
 

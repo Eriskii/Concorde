@@ -44,12 +44,13 @@ kernel void ty_param_fin(
 
 inline uint push_params(
     device const uint* head, device const uint* size, device const uint* pout, device uint* row,
-    uint owner, uint count
+    uint owner, uint count, device atomic_uint* fu
 ) {
-    uint g = find_child(head, size, owner, K_GENERICS);
+    uint g = find_child(head, size, owner, K_GENERICS, fu);
     if (g == NONE) return count;
-    uint c = g + 1u, end = g + size[g];
+    uint c = g + 1u, end = g + size[g], f = 0u;
     while (c < end) {
+        FUEL_STEP(fu, f, PUSH_PARAMS);
         uint ck = kind_of(head[c]);
         if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) {
             if (count < LK) row[count] = pout[c];
@@ -73,6 +74,7 @@ kernel void ty_ident_req(
     device uint* lsc         [[buffer(7)]],
     device atomic_uint* status [[buffer(8)]],
     constant uint& n         [[buffer(9)]],
+    device atomic_uint* fu   [[buffer(30)]],
     uint o [[thread_position_in_grid]]
 ) {
     if (o >= n) return;
@@ -82,11 +84,15 @@ kernel void ty_ident_req(
     uint count = 0u;
     if (gi.y != NONE) {
         if (kind_of(head[gi.y]) == K_TRAIT) { row[count] = TY_SELF_PARAM; count++; }
-        count = push_params(head, size, pout, row, gi.y, count);
+        count = push_params(head, size, pout, row, gi.y, count, fu);
     }
     if (kind_of(head[node]) == K_TRAIT) { if (count < LK) row[count] = TY_SELF_PARAM; count++; }
-    count = push_params(head, size, pout, row, node, count);
-    while (count < gi.z) { if (count < LK) row[count] = TY_ERROR; count++; }
+    count = push_params(head, size, pout, row, node, count, fu);
+    for (uint f = 0u; count < gi.z;) {
+        FUEL_STEP(fu, f, IDENT_PAD);
+        if (count < LK) row[count] = TY_ERROR;
+        count++;
+    }
     if (count > LK) { atomic_fetch_or_explicit(&status[0], 1u, memory_order_relaxed); count = LK; }
     lreq[o] = uint2(o * LK, count);
 }

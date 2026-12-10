@@ -8,14 +8,17 @@
 // ---- classification ----------------------------------------------------------------------------------------------
 
 // The lowering op of arena node n, or 0 if it is not a W node.
-inline uint w_op(device const uint* head, device const uint* parent, device const uint* size, uint n) {
+inline uint w_op(device const uint* head, device const uint* parent, device const uint* size, uint n, device atomic_uint* fu) {
     uint h = head[n];
     switch (kind_of(h)) {
         case K_TY_PATH: {
             uint p = parent[n];
             if (p != NONE && kind_of(head[p]) == K_IMPL && (flags_of(head[p]) & A_F_TRAIT) != 0u) {
-                uint c = p + 1u, end = p + size[p];
-                while (c < end && !is_ty_kind(kind_of(head[c]))) c += size[c];
+                uint c = p + 1u, end = p + size[p], f = 0u;
+                while (c < end && !is_ty_kind(kind_of(head[c]))) {
+                    FUEL_STEP(fu, f, TRAIT_PATH);
+                    c += size[c];
+                }
                 if (c == n) return OP_TRAITREF;
             }
             return OP_PATH;
@@ -56,17 +59,15 @@ kernel void ty_classify(
     device uint* pflag        [[buffer(5)]],
     device uint* oflag        [[buffer(6)]],
     constant PrepParams& p    [[buffer(7)]],
-    device atomic_uint* status [[buffer(8)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n_nodes) return;
     uint k = kind_of(head[i]);
     bool maybe = is_ty_kind(k) || k == K_ARRAY_LEN || k == K_CONST_ARG || k == K_PARAMS || k == K_SELF_PARAM ||
                  k == K_TYPE_PARAM || k == K_CONST_PARAM || is_owner_kind(k) || k == K_TRAIT_BOUND || k == K_PATH_SEG;
-    uint ovf = 0;
-    bool alive = maybe && node_alive(dead, parent, i, p.has_dead, ovf);
-    if (ovf != 0u) atomic_fetch_add_explicit(&status[TY_ST_FUEL], 1u, memory_order_relaxed);
-    wflag[i] = (alive && w_op(head, parent, size, i) != 0u) ? 1u : 0u;
+    bool alive = maybe && node_alive(dead, parent, i, p.has_dead, fu);
+    wflag[i] = (alive && w_op(head, parent, size, i, fu) != 0u) ? 1u : 0u;
     pflag[i] = (alive && (k == K_TYPE_PARAM || k == K_CONST_PARAM)) ? 1u : 0u;
     oflag[i] = (alive && is_owner_kind(k)) ? 1u : 0u;
 }
@@ -80,12 +81,13 @@ kernel void ty_wscatter(
     device uint* wpos         [[buffer(4)]],
     device uint4* wrec        [[buffer(5)]],
     constant uint& n          [[buffer(6)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= n) return;
     uint node = wlist[w];
     wpos[node] = w;
-    wrec[w] = uint4(node, 0u, 0u, w_op(head, parent, size, node));
+    wrec[w] = uint4(node, 0u, 0u, w_op(head, parent, size, node, fu));
 }
 
 // ppos[node] = index of the header path at that node (ppos is pre-filled with NONE).
@@ -110,15 +112,16 @@ kernel void ty_gen_info(
     device uint4* ginfo       [[buffer(3)]],
     device uint* pidx         [[buffer(4)]],
     constant PrepParams& p    [[buffer(5)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n_nodes) return;
     uint k = kind_of(head[i]);
     pidx[i] = NONE;
     if (is_owner_kind(k)) {
-        uint own = own_count(head, size, i);
+        uint own = own_count(head, size, i, fu);
         uint po = parent_owner(head, parent, i);
-        uint total = own + (po != NONE ? own_count(head, size, po) : 0u);
+        uint total = own + (po != NONE ? own_count(head, size, po, fu) : 0u);
         ginfo[i] = uint4(own, po, total, k == K_TRAIT ? 1u : 0u);
     } else {
         ginfo[i] = uint4(0u, NONE, 0u, 0u);
@@ -127,15 +130,16 @@ kernel void ty_gen_info(
         uint g = parent[i];
         uint owner = (g == NONE) ? NONE : parent[g];
         if (owner != NONE && kind_of(head[g]) == K_GENERICS && is_owner_kind(kind_of(head[owner]))) {
-            uint rank = 0u;
+            uint rank = 0u, f = 0u;
             uint c = g + 1u;
             while (c < i) {
+                FUEL_STEP(fu, f, GEN_RANK);
                 uint ck = kind_of(head[c]);
                 if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) rank++;
                 c += size[c];
             }
             uint po = parent_owner(head, parent, owner);
-            uint base = (po != NONE) ? own_count(head, size, po) : 0u;
+            uint base = (po != NONE) ? own_count(head, size, po, fu) : 0u;
             pidx[i] = base + (kind_of(head[owner]) == K_TRAIT ? 1u : 0u) + rank;
         }
     }

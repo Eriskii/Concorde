@@ -58,6 +58,7 @@ pub(crate) fn encode_rounds(
             b.set_buffer(27, &l.wenv);
             b.set_buffer(28, &l.inst_root);
             b.set_buffer(29, &l.wkaux);
+            b.set_buffer(crate::fuel::BUF, &l.interner.fuel);
         });
         l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, nw)?;
         wl.run(ctx, b, "ty_step_b", 3, |b| {

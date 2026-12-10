@@ -14,17 +14,19 @@ kernel void ty_attrs(
     device atomic_uint* abits [[buffer(7)]],
     device uint* lang_tok     [[buffer(8)]],
     constant uint& n          [[buffer(9)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n || kind_of(head[i]) != K_ATTR || (flags_of(head[i]) & 1u) != 0u) return;
     uint sym = payload[i];
     uint p = parent[i];
     if (p == NONE || sym == NONE) return;
-    for (uint b = 0u; b < N_ATTR; b++) {
+    for (uint b = 0u; b < N_ATTR; b++) {  // fuel: bounded
         if (wk[b] != sym) continue;
         atomic_fetch_or_explicit(&abits[p], 1u << b, memory_order_relaxed);
         if (b == 0u) {
-            for (uint t = tok_lo[i]; t < tok_hi[i]; t++) {
+            for (uint t = tok_lo[i], f = 0u; t < tok_hi[i]; t++) {
+                FUEL_STEP(fu, f, ATTR_TOKS);
                 if (uint(tkind[t]) == TOK_LIT_STR) { lang_tok[p] = t; break; }
             }
         }

@@ -39,14 +39,15 @@ inline void req_list(thread Lw& s, uint n, uint mode) {
 // Const parameter named `sym` visible from `node`: the generics of the enclosing owner and of its parent owner.
 inline uint find_const_param(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* payload,
-    device const uint* pout, uint node, uint sym
+    device const uint* pout, uint node, uint sym, device atomic_uint* fu
 ) {
-    uint owner = enclosing_owner(head, parent, node);
-    for (uint level = 0u; level < 2u && owner != NONE; level++) {
-        uint g = find_child(head, size, owner, K_GENERICS);
+    uint owner = enclosing_owner(head, parent, node, fu);
+    for (uint level = 0u; level < 2u && owner != NONE; level++) {  // fuel: bounded
+        uint g = find_child(head, size, owner, K_GENERICS, fu);
         if (g != NONE) {
-            uint c = g + 1u, end = g + size[g];
+            uint c = g + 1u, end = g + size[g], f = 0u;
             while (c < end) {
+                FUEL_STEP(fu, f, CONST_PARAM);
                 if (kind_of(head[c]) == K_CONST_PARAM && payload[c] == sym) return pout[c];
                 c += size[c];
             }
@@ -87,6 +88,7 @@ kernel void ty_step_a(
     device const uint* inst_root [[buffer(28)]],
     device const uint* wkaux   [[buffer(29)]],
     constant uint& n           [[buffer(24)]],
+    device atomic_uint* fu     [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= n) return;
@@ -98,7 +100,8 @@ kernel void ty_step_a(
     uint node = r.x, kid0 = r.y, nk = r.z, op = r.w;
     uint4 info = winfo[w];
     uint kf = 0u;
-    for (uint i = 0u; i < nk; i++) {
+    for (uint i = 0u, f = 0u; i < nk; i++) {
+        FUEL_STEP(fu, f, READY);
         uint o = out[w + wkids[kid0 + i]];
         if (o == UNSET) return;
         kf |= elem_flags(ents, pool, o);
@@ -127,7 +130,8 @@ kernel void ty_step_a(
             uint principal = NONE, plist = 0u, na = 0u, nb = 0u;
             uint autos[8], bi[8], bt[8];
             bool bad = false;
-            for (uint i = 0u; i < nk; i++) {
+            for (uint i = 0u, f = 0u; i < nk; i++) {
+                FUEL_STEP(fu, f, DYN_KIDS);
                 uint ax = wkaux[kid0 + i], kd = ax >> 28, pl = ax & 0x07FFFFFFu;
                 uint o = out[w + wkids[kid0 + i]];
                 if (kd == 1u) {
@@ -137,10 +141,19 @@ kernel void ty_step_a(
                     if (nb < 8u) { bi[nb] = pl; bt[nb] = (kd == 3u) ? TY_UNIT : o; nb++; } else bad = true;
                 }
             }
-            for (uint i = 1u; i < na; i++) { uint v = autos[i], j = i; while (j > 0u && autos[j - 1u] > v) { autos[j] = autos[j - 1u]; j--; } autos[j] = v; }
-            for (uint i = 1u; i < nb; i++) {
+            // Insertion sorts of at most 8 elements.
+            for (uint i = 1u; i < na; i++) {  // fuel: bounded (na <= 8)
+                uint v = autos[i], j = i;
+                while (j > 0u && autos[j - 1u] > v) { autos[j] = autos[j - 1u]; j--; }  // fuel: bounded (j <= 8)
+                autos[j] = v;
+            }
+            for (uint i = 1u; i < nb; i++) {  // fuel: bounded (nb <= 8)
                 uint vi = bi[i], vt = bt[i], j = i;
-                while (j > 0u && (bi[j - 1u] > vi || (bi[j - 1u] == vi && bt[j - 1u] > vt))) { bi[j] = bi[j - 1u]; bt[j] = bt[j - 1u]; j--; }
+                while (j > 0u && (bi[j - 1u] > vi || (bi[j - 1u] == vi && bt[j - 1u] > vt))) {  // fuel: bounded (j <= 8)
+                    bi[j] = bi[j - 1u];
+                    bt[j] = bt[j - 1u];
+                    j--;
+                }
                 bi[j] = vi; bt[j] = vt;
             }
             uint nargs = (principal != NONE && plist != 0u && plist != UNSET) ? pool[plist - 1u] - 1u : 0u;
@@ -149,11 +162,20 @@ kernel void ty_step_a(
             uint q = 0u, af = 0u;
             row[q++] = principal;
             row[q++] = na;
-            for (uint i = 0u; i < na; i++) row[q++] = autos[i];
+            for (uint i = 0u; i < na; i++) row[q++] = autos[i];  // fuel: bounded (na <= 8)
             row[q++] = nargs;
-            for (uint i = 0u; i < nargs; i++) { uint v = pool[plist + 1u + i]; row[q++] = v; af |= elem_flags(ents, pool, v); }
+            for (uint i = 0u, f = 0u; i < nargs; i++) {
+                FUEL_STEP(fu, f, DYN_PRINCIPAL_ARGS);
+                uint v = pool[plist + 1u + i];
+                row[q++] = v;
+                af |= elem_flags(ents, pool, v);
+            }
             row[q++] = nb;
-            for (uint i = 0u; i < nb; i++) { row[q++] = bi[i]; row[q++] = bt[i]; af |= elem_flags(ents, pool, bt[i]); }
+            for (uint i = 0u; i < nb; i++) {  // fuel: bounded (nb <= 8)
+                row[q++] = bi[i];
+                row[q++] = bt[i];
+                af |= elem_flags(ents, pool, bt[i]);
+            }
             treq[w] = uint4(TK_DYN, 0u, 0u, af);
             req_list(s, total, 2u);
             break;
@@ -176,7 +198,10 @@ kernel void ty_step_a(
         }
         case OP_TUPLE: case OP_PAREN_SEG: {
             if (nk == 0u) { set_out(s, TY_UNIT); break; }
-            for (uint i = 0u; i < nk; i++) row[i] = out[w + wkids[kid0 + i]];
+            for (uint i = 0u, f = 0u; i < nk; i++) {
+                FUEL_STEP(fu, f, TUPLE);
+                row[i] = out[w + wkids[kid0 + i]];
+            }
             treq[w] = uint4(TK_TUPLE, 0u, 0u, kf);
             req_list(s, nk, 2u);
             break;
@@ -194,7 +219,10 @@ kernel void ty_step_a(
             bool has_ret = sig ? (info.y != 0u) : ((fl & A_F_HAS_RET) != 0u && nk > 0u);
             uint4 leaf = wleaf[w];
             row[0] = leaf.x;
-            for (uint i = 0u; i < n_in; i++) row[1u + i] = out[w + wkids[kid0 + i]];
+            for (uint i = 0u, f = 0u; i < n_in; i++) {
+                FUEL_STEP(fu, f, FN_INPUTS);
+                row[1u + i] = out[w + wkids[kid0 + i]];
+            }
             row[1u + n_in] = has_ret ? out[w + wkids[kid0 + n_in]] : TY_UNIT;
             if (sig && leaf.y != 0u) row[1u + n_in] = TY_ERR0 + ERR_ASYNC;
             treq[w] = uint4(TK_FN_PTR, 0u, 0u, kf | (leaf.y != 0u && sig ? (TF_HAS_ERROR | TF_HAS_UNSUPPORTED) : 0u));
@@ -220,7 +248,7 @@ kernel void ty_step_a(
                 row[0] = CK_VALUE; row[1] = TY_BOOL; row[2] = leaf.y; row[3] = 0u;
                 req_list(s, 4u, 4u);
             } else {
-                uint c = (leaf.x == 2u) ? find_const_param(head, parent, size, payload, pout, node, leaf.y) : UNSET;
+                uint c = (leaf.x == 2u) ? find_const_param(head, parent, size, payload, pout, node, leaf.y, fu) : UNSET;
                 if (c != UNSET) {
                     set_out(s, c);
                 } else {
@@ -240,7 +268,8 @@ kernel void ty_step_a(
             else if (info.w == 2u) self_ty = TY_SELF_PARAM;
             uint total = 1u + (nk - first);
             row[0] = self_ty;
-            for (uint i = first; i < nk; i++) {
+            for (uint i = first, f = 0u; i < nk; i++) {
+                FUEL_STEP(fu, f, TRAIT_ARGS);
                 uint v = out[w + wkids[kid0 + i]];
                 // A default that is exactly `Self` (`Rhs = Self`) takes the self type.
                 if (i >= first + info.y && v == TY_SELF_PARAM) v = self_ty;
@@ -284,7 +313,7 @@ kernel void ty_step_a(
                     uint qself = out[w + wkids[kid0]];
                     cur[0] = qself;
                     ncur = 1u;
-                    for (uint i = 0u; i < an_t + m && ncur < 16u; i++) {
+                    for (uint i = 0u; i < an_t + m && ncur < 16u; i++) {  // fuel: bounded (ncur < 16)
                         uint v = out[w + wkids[kid0 + 1u + i]];
                         if (i >= an_t && v == TY_SELF_PARAM) v = qself;
                         cur[ncur++] = v;
@@ -300,7 +329,7 @@ kernel void ty_step_a(
                     }
                     if (list == 0u || list == UNSET) { set_out(s, TY_ERR0 + ERR_ASSOC_SHORTHAND); break; }
                     uint len = pool[list - 1u];
-                    for (uint i = 0u; i < len && ncur < 16u; i++) cur[ncur++] = pool[list + i];
+                    for (uint i = 0u; i < len && ncur < 16u; i++) cur[ncur++] = pool[list + i];  // fuel: bounded
                 }
                 bool bad = false;
                 uint e = wenv[w];
@@ -310,23 +339,26 @@ kernel void ty_step_a(
                     uint u = e - 1u, nu = wrec[u].z;
                     uint env[16];
                     bool waiting = false;
-                    for (uint i = 0u; i < nu && i < 16u; i++) {
+                    for (uint i = 0u; i < nu && i < 16u; i++) {  // fuel: bounded
                         uint v = out[u + wkids[wrec[u].y + i]];
                         if (v == UNSET) { waiting = true; break; }
                         env[i] = v;
                     }
                     if (waiting) break;
-                    for (uint i = 0u; i < ncur; i++) cur[i] = map_hop_arg(ents, pool, cur[i], env, nu);
+                    for (uint i = 0u; i < ncur; i++) cur[i] = map_hop_arg(ents, pool, cur[i], env, nu);  // fuel: bounded
                 }
-                for (uint hop = 0u; hop < nh; hop++) {
+                for (uint hop = 0u, fh = 0u; hop < nh; hop++) {
+                    FUEL_STEP(fu, fh, PROJ_HOPS);
                     uint hl = out[w + wkids[kid0 + kp + hop]];
                     if (hl == 0u || hl == UNSET) { bad = true; break; }
                     uint hlen = pool[hl - 1u];
                     uint nxt[16];
                     uint nn = 0u;
                     nxt[nn++] = cur[0];
-                    for (uint i = 1u; i < hlen && nn < 16u; i++) nxt[nn++] = map_hop_arg(ents, pool, pool[hl + i], cur, ncur);
-                    for (uint i = 0u; i < nn; i++) cur[i] = nxt[i];
+                    for (uint i = 1u; i < hlen && nn < 16u; i++) {  // fuel: bounded (nn < 16)
+                        nxt[nn++] = map_hop_arg(ents, pool, pool[hl + i], cur, ncur);
+                    }
+                    for (uint i = 0u; i < nn; i++) cur[i] = nxt[i];  // fuel: bounded
                     ncur = nn;
                 }
                 kp += nh;
@@ -337,8 +369,9 @@ kernel void ty_step_a(
                     break;
                 }
                 uint af = 0u;
-                for (uint i = 0u; i < ncur; i++) { row[i] = cur[i]; af |= elem_flags(ents, pool, cur[i]); }
-                for (uint i = 0u; i < an_g; i++) {
+                for (uint i = 0u; i < ncur; i++) { row[i] = cur[i]; af |= elem_flags(ents, pool, cur[i]); }  // fuel: bounded
+                for (uint i = 0u, f = 0u; i < an_g; i++) {
+                    FUEL_STEP(fu, f, PROJ_OWN_ARGS);
                     uint v = out[w + wkids[kid0 + kp + i]];
                     row[ncur + i] = v;
                     af |= elem_flags(ents, pool, v);
@@ -366,10 +399,16 @@ kernel void ty_step_a(
                 uint an = info.x;
                 if (an > own || nk != own) { set_out(s, TY_ERROR); break; }
                 uint df = 0u;
-                for (uint i = an; i < nk; i++) df |= elem_flags(ents, pool, out[w + wkids[kid0 + i]]);
+                for (uint i = an, f = 0u; i < nk; i++) {
+                    FUEL_STEP(fu, f, ADT_DEFAULTS);
+                    df |= elem_flags(ents, pool, out[w + wkids[kid0 + i]]);
+                }
                 if ((df & TF_HAS_PARAM) != 0u) { set_out(s, TY_ERR0 + ERR_DEFAULT_PARAMS); break; }
                 if (nk == 0u) { req_type(s, TK_ADT, pay, EMPTY_LIST, 0u); break; }
-                for (uint i = 0u; i < nk; i++) row[i] = out[w + wkids[kid0 + i]];
+                for (uint i = 0u, f = 0u; i < nk; i++) {
+                    FUEL_STEP(fu, f, ADT_ARGS);
+                    row[i] = out[w + wkids[kid0 + i]];
+                }
                 treq[w] = uint4(TK_ADT, pay, 0u, kf);
                 req_list(s, nk, 3u);
             } else if (dk == DK_TY_ALIAS) {

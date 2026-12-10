@@ -150,13 +150,15 @@ pub fn ctx_crates(ex: &Expander) -> Vec<u32> {
         .collect()
 }
 
-/// The hygiene tables of `concorde_resolve::Hygiene` in one buffer: `ctx_crates`, then per context the new node of
-/// the definition of the innermost opaque (`macro` 2.0) macro the context went through (`NONE` if none). A context's
-/// parent is older than the context (`Hygiene::begin`), so one pass in id order finds it.
+/// The hygiene tables of `concorde_resolve::Hygiene` in one buffer: `ctx_crates`; then per context the new node of
+/// the definition of the innermost opaque (`macro` 2.0) macro the context went through (`NONE` if none; a context's
+/// parent is older than the context, `Hygiene::begin`, so one pass in id order finds it); then per context its parent
+/// if its mark is that of a `macro_rules!` declared inside a body, else `NONE` (such a macro's body sees the locals in
+/// scope where it is declared: `run_unchecked_loop!` in `from_str_radix`).
 pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
     let n = ex.hyg.ctx.len();
     let mut out = ctx_crates(ex);
-    out.reserve(n);
+    out.reserve(2 * n);
     for c in 0..n {
         let d = ex.hyg.ctx[c];
         let site = if c == 0 {
@@ -170,6 +172,33 @@ pub fn ctx_tables(ex: &Expander, m: &Merged) -> Vec<u32> {
             NONE
         };
         out.push(site);
+    }
+    let a = &ex.arena;
+    let in_body = |node: u32| {
+        let mut p = a.parent[node as usize];
+        for _ in 0..a.len() {
+            if p == NONE {
+                return false;
+            }
+            if matches!(a.kind(p as usize), k::FN_BODY | concorde_syntax::ast::CONST_INIT) {
+                return true;
+            }
+            p = a.parent[p as usize];
+        }
+        false
+    };
+    let local: Vec<bool> = ex
+        .macros
+        .iter()
+        .map(|mi| mi.def_node != NONE && a.kind(mi.def_node as usize) == k::MACRO_RULES && in_body(mi.def_node))
+        .collect();
+    for c in 0..n {
+        let d = ex.hyg.ctx[c];
+        let mac = ex.hyg.expn.get(d.expn as usize).map(|e| e.macro_id as usize);
+        let strip = c != 0
+            && d.transp == concorde_expand::hygiene::TRANSP_SEMI
+            && mac.is_some_and(|x| local.get(x) == Some(&true));
+        out.push(if strip { d.parent } else { NONE });
     }
     out
 }

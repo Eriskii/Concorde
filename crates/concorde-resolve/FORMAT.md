@@ -101,7 +101,9 @@ modules with `#[path]`/`cfg_attr(path)`. Body paths: locals (let, params, closur
 block-level items and `use`s (also for nested fns; every statement of a block is looked at), the items of `extern`
 blocks in blocks (`panic_impl` in `core::panicking::panic_fmt`, core_arch's LLVM intrinsics), def-site hygiene of
 `macro` (2.0) as a fallback (a path such a macro wrote that the call site leaves unresolved resolves in the module of
-the definition: `const_eval_select(..)` of `const_eval_select!` in a `const_panic!`), paths in parameter patterns,
+the definition: `const_eval_select(..)` of `const_eval_select!` in a `const_panic!`), hygiene of locals (a use sees a binding only if their names carry the same syntax context, after the marks of
+`macro_rules!` declared inside a body come off the use's: such a macro sees the locals around its declaration),
+paths in parameter patterns,
 constants and unit constructors in patterns, generics of the owner and of nested items, `$crate` through `Hygiene`,
 a leading `::`.
 
@@ -123,8 +125,10 @@ steps of one body thread: 23,489 (p99 1,916, all bodies 10.6M); the twin runs al
 
 **Not done yet.** Macro name resolution with textual `macro_rules` scope and `#[macro_use]` (the tables have what is needed:
 `query` resolves path-based macro names; textual scope is concorde-expand's), macro 2.0 item hygiene (names are keyed by symbol
-only; `$crate` works through `Hygiene`), glob imports inside blocks, hygiene of locals, lifetimes and labels, relocation of
-tables after bodies are parsed.
+only; `$crate` works through `Hygiene`; def-site resolution in bodies only as a fallback), glob imports inside blocks,
+the declaration-order rule of locals in body-local macros (such a macro sees any local of its declaration's context
+that is in scope at the use, not only those declared before it), lifetimes and labels, relocation of tables after
+bodies are parsed.
 
 ## Requests to the other crates
 

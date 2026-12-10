@@ -112,7 +112,9 @@ impl WellKnown {
 /// both; without them every token is in the root context. With `n_ctx > 0` (the number of contexts) the same buffer
 /// holds a second table after the first: `ctx_crate[n_ctx + c]` is the arena node of the definition of the innermost
 /// `macro` (2.0, opaque) that context `c` went through, `NONE` if none; the body resolver resolves a path such a
-/// macro wrote, that the call site leaves unresolved, in the module of that definition (def-site hygiene).
+/// macro wrote, that the call site leaves unresolved, in the module of that definition (def-site hygiene). A third
+/// table follows: `ctx_crate[2 * n_ctx + c]` is the parent of `c` if `c`'s mark is that of a `macro_rules!` declared
+/// inside a body, else `NONE` (hygiene of locals: such a macro's body sees the locals in scope where it is declared).
 #[derive(Clone, Copy)]
 pub struct Hygiene<'a> {
     pub tok_ctx: &'a GpuBuffer<u32>,

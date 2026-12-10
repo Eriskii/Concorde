@@ -18,8 +18,10 @@ pub struct Arena<'a> {
     pub payload: &'a [u32],
     pub tok_ctx: &'a [u32],
     pub ctx_crate: &'a [u32],
-    /// The def-site table of `Hygiene` (`ctx_crate[n_ctx..]`), empty without one.
+    /// The def-site table of `Hygiene` (`ctx_crate[n_ctx..]`) and the table of contexts whose mark a local's name may
+    /// lose (`ctx_crate[2 * n_ctx..]`), empty without them.
     pub ctx_site: &'a [u32],
+    pub ctx_strip: &'a [u32],
 }
 
 impl Arena<'_> {

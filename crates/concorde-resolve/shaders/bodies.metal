@@ -18,6 +18,29 @@
 // the list says.
 
 #define BODY_BLOCKS 16u
+// Marks of body-local `macro_rules!` a use's context may lose to see a local (twin: `twin::bodies::LOCAL_MARKS`).
+#define LOCAL_MARKS 8u
+
+// Hygiene of locals: a use (node `u`) sees the binding at node `bind` only if their names carry the same syntax
+// context, after the marks of `macro_rules!` declared inside a body come off the use's (`ctx_crate[2 n_ctx + c]`, the
+// parent context, or NONE). The binding's name token follows `ref` and `mut`. Twin: `twin::bodies::same_local_ctx`.
+inline bool same_local_ctx(
+    thread const Arena& a, uint bind, uint u, device const uint* tok_ctx, device const uint* ctx_crate, uint hy,
+    uint n_ctx
+) {
+    if (hy == 0u) return true;
+    uint fl = flags_of(a.head[bind]);
+    uint nt = a.tok_lo[bind] + ((fl & A_F_PAT_REF) != 0u ? 1u : 0u) + ((fl & A_F_PAT_MUT) != 0u ? 1u : 0u);
+    uint b = tok_ctx[nt];
+    uint c = tok_ctx[a.tok_lo[u]];
+    for (uint s = 0u; s < LOCAL_MARKS; s++) {  // fuel: bounded
+        if (c == b) return true;
+        uint p = (n_ctx != 0u) ? ctx_crate[2u * n_ctx + c] : NONE;
+        if (p == NONE) return false;
+        c = p;
+    }
+    return c == b;
+}
 
 inline bool body_path_kind(uint k) {
     return k == K_E_PATH || k == K_TY_PATH || k == K_TRAIT_BOUND || k == K_PAT_PATH || k == K_PAT_IDENT
@@ -360,7 +383,8 @@ kernel void res_body_paths(
                 if (ns0 == NS_VALUE && !nested && !(k == K_PAT_IDENT && !pbc)) {
                     for (uint r = sc.nl; r > 0u && first == 0u; r--) {
                         uint4 l = lcl[r - 1u];
-                        if (l.x == w0 && l.z <= i && i < l.w) first = res_make(RC_LOCAL, l.y);
+                        if (l.x == w0 && l.z <= i && i < l.w && same_local_ctx(a, l.y, i, tok_ctx, ctx_crate, hy, P.n_ctx))
+                            first = res_make(RC_LOCAL, l.y);
                     }
                 }
             }

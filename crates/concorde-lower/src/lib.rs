@@ -14,6 +14,7 @@ pub mod abi;
 pub mod adt;
 pub mod aggr;
 pub mod call;
+pub mod canon;
 pub mod closure;
 pub mod cx;
 pub mod drop;

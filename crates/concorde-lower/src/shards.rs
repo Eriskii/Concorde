@@ -5,13 +5,15 @@
 //! threads take shards as they go. The shard count is fixed, not the thread count, and each shard is sequential, so the
 //! merged module is the same on every run.
 //!
-//! What shards share is read-only during phase B: facts, solver world, dump, expander arena, typed bodies. A generic
-//! instance two shards both need is lowered by both (each calls its own copy); a static both reference exists once.
+//! What shards share is read-only during phase B: facts, solver world, dump, expander arena, typed bodies. An instance
+//! two shards both need (a generic instance, or a fn both call) is lowered by both, and the merge keeps the first
+//! shard's copy (by canonical key, `canon.rs`); a static both reference exists once.
 
 use crate::R;
+use crate::canon::{Prefix, canon_key};
 use crate::cx::Cx;
 use crate::inst::Key;
-use crate::merge::{self, Appendix, Base};
+use crate::merge::{self, Appendix, Base, FnRec};
 use crate::worklist::{Drain, Opts, Stats, Stub, describe, is_user};
 use concorde_check::facts::Facts;
 use concorde_check::session::{Provider, Session};
@@ -137,10 +139,32 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     }
     let keys: Vec<(Key, u32)> =
         cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs).map(|(k, f)| (k.clone(), f.0)).collect();
+    // The new functions, by id, with their canonical keys (types named in the prefix every shard shares).
+    let prefix = Prefix::of(ph.tcx);
+    let mut key_of: Vec<Option<&Key>> = vec![None; m.n_funcs - base.funcs];
+    for (k, f) in &keys {
+        key_of[*f as usize - base.funcs] = Some(k);
+    }
+    let mut spans = std::mem::take(&mut st.spans);
+    spans.sort_by_key(|sp| sp.fid);
+    let funcs = spans
+        .iter()
+        .map(|sp| FnRec {
+            fid: sp.fid,
+            ops: sp.ops,
+            blocks: sp.blocks,
+            key: key_of
+                .get(sp.fid as usize - base.funcs)
+                .copied()
+                .flatten()
+                .and_then(|k| canon_key(&cx.lc.tcx.solver.tcx, prefix, k)),
+        })
+        .collect();
+    st.spans = spans;
     let names = keys.into_iter().map(|(k, f)| (f, describe(&cx, &k), is_user(&cx, &k))).collect();
     // The process ends soon: freeing the shard's caches and interner would only cost time.
     std::mem::forget(cx);
-    Ok(Out { app: Appendix { m, statics }, st, names })
+    Ok(Out { app: Appendix { m, statics, funcs }, st, names })
 }
 
 /// Lowers `roots` in `opts.shards` shards started from the phase-A state in `cx` and `m`, and merges their modules into
@@ -223,14 +247,29 @@ pub(crate) fn phase_b<'a>(
     // The shards' modules are merged: their Metal buffers are no longer needed, but freeing them is not worth the time.
     std::mem::forget(apps);
     let mut names = vec![];
+    let mut dropped = 0;
     for ((s, n), sh) in rest.into_iter().zip(&shifts) {
-        for c in 0..s.ok.len() {
-            st.ok[c] += s.ok[c];
-            st.stubbed[c] += s.stubbed[c];
+        // A function left out of the merge (an earlier shard has the same instance) is counted once, there.
+        let mut ok = s.ok;
+        let mut stubbed = s.stubbed;
+        for sp in s.spans.iter().filter(|sp| sh.is_dropped(sp.fid)) {
+            let c = sp.class as usize;
+            if sp.stubbed {
+                stubbed[c] -= 1
+            } else {
+                ok[c] -= 1
+            }
+            dropped += 1;
         }
-        st.stubs.extend(s.stubs.into_iter().map(|x| Stub { fid: sh.func(x.fid), ..x }));
+        for c in 0..ok.len() {
+            st.ok[c] += ok[c];
+            st.stubbed[c] += stubbed[c];
+        }
+        st.stubs
+            .extend(s.stubs.into_iter().filter(|x| !sh.is_dropped(x.fid)).map(|x| Stub { fid: sh.func(x.fid), ..x }));
         st.root_fids.extend(s.root_fids.iter().map(|&f| sh.func(f)));
-        names.extend(n.into_iter().map(|(f, name, user)| (sh.func(f), name, user)));
+        names.extend(n.into_iter().filter(|x| !sh.is_dropped(x.0)).map(|(f, name, user)| (sh.func(f), name, user)));
     }
+    st.shared = dropped;
     Ok(names)
 }

@@ -187,8 +187,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
     if shards > 1 {
         sc.notes.push(format!(
-            "lowering: phase B in {shards} shards on {} threads; instance counts include generic instances that more than one shard lowered",
-            cfg.threads.min(shards)
+            "lowering: phase B in {shards} shards on {} threads; {} functions more than one shard lowered were kept once",
+            cfg.threads.min(shards),
+            ls.shared
         ));
     }
     for (k, v) in &ls.stages {

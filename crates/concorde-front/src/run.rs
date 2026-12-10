@@ -22,8 +22,10 @@ pub struct Options {
     /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
     /// tests only.
     pub lazy: bool,
-    /// Parse and expand every body here and put the bodies into the resolver's arena (`bodies.rs`), so items
-    /// declared inside bodies get DefIds. Off until the later stages take body paths from the resolver.
+    /// Parse and expand every body here, put the bodies into the resolver's arena (`bodies.rs`), so items declared
+    /// inside bodies get DefIds, and resolve every path of every body on the GPU (`Resolved::resolve_bodies`): the
+    /// records go to `World::bodies`, and those of type paths into the header path table before collect, so the
+    /// headers of items declared inside bodies resolve.
     pub bodies: bool,
     /// Worker threads of the loader and of the expansion parser (0: the loader's default, and the parser on the
     /// process-wide pool the expander uses).
@@ -55,6 +57,8 @@ pub struct Timings {
     /// Waiting for the token copies after the splice finished.
     pub overlap_wait: f64,
     pub resolve: f64,
+    /// Resolving the paths of every body and merging those of type paths into the header table (`Options::bodies`).
+    pub body_resolve: f64,
     pub collect: f64,
     pub total: f64,
 }
@@ -63,7 +67,7 @@ impl Timings {
     pub fn report(&self) -> String {
         format!(
             "load {:.1} | adapt {:.1} | expand {:.1} | bodies {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
-             collect {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
+             body paths {:.1} | collect {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
             self.load,
             self.adapt,
             self.expand,
@@ -72,6 +76,7 @@ impl Timings {
             self.stage,
             self.overlap_wait,
             self.resolve,
+            self.body_resolve,
             self.collect,
             self.ctx,
             self.wait_helpers,
@@ -93,6 +98,8 @@ pub struct Front {
     pub rounds: usize,
     /// What parsing and expanding every body did (`Options::bodies`).
     pub body_stats: Option<concorde_expand::driver::BodyStats>,
+    /// The resolved paths of every body (`Options::bodies`), keyed by the leaves of `Merged::body_leaves`.
+    pub body_paths: Option<concorde_resolve::bodies::BodyRes>,
     /// Calls the expander could not resolve (nothing found for their macro name).
     pub unresolved_calls: usize,
     pub diags: Vec<Diag>,
@@ -251,6 +258,17 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         );
     }
 
+    // Every body's paths, and those of type paths into the header table (the headers of items inside bodies).
+    let mut body_paths = None;
+    // `CONCORDE_FRONT_BODY_PATHS=0` leaves them out (the first runs of a changed body kernel on small inputs).
+    if opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0") {
+        let t = Instant::now();
+        let arena = staged.arena();
+        let br = resolved.resolve_bodies(&ctx, &arena, staged.resolve_input().hygiene, &merged.body_leaves, true)?;
+        tm.body_resolve = ms(t);
+        body_paths = Some(br);
+    }
+
     if std::env::var_os("CONCORDE_FRONT_TWICE").is_some() {
         let t = Instant::now();
         let l = concorde_ty::lower_headers(&ctx, &staged.ty_input(&resolved))?;
@@ -273,6 +291,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         cfg_attr,
         rounds,
         body_stats,
+        body_paths,
         unresolved_calls,
         diags,
         timings: tm,
@@ -290,6 +309,10 @@ pub struct World {
     pub timings: Timings,
     /// Milliseconds spent moving the buffers into the `Corpus` (`compat`).
     pub compat_ms: f64,
+    /// The resolved paths of every body (`Options::bodies`), and the expander node of every arena node
+    /// (`Merged::old`), which maps the records' arena nodes back to the expander's.
+    pub bodies: Option<concorde_resolve::bodies::BodyRes>,
+    pub merged_old: Vec<u32>,
 }
 
 impl Front {
@@ -305,6 +328,8 @@ impl Front {
             ld: self.ld,
             timings: self.timings,
             compat_ms: ms(t),
+            bodies: self.body_paths,
+            merged_old: self.merged.old,
         })
     }
 }

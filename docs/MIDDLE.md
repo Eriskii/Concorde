@@ -72,8 +72,11 @@ Output:
 - **Imports:** resolved as a fixpoint (at most ~7 rounds over ~6k edges), including globs, `pub use` chains and
   the prelude (`std::prelude::rust_2024`).
 - **Macro names:** resolved with textual `macro_rules` scoping, `#[macro_export]` and `#[macro_use]`.
-- **Output:** a `DefId` per item, and a `Res` per path in headers. Body paths are resolved later, on demand, by the
-  same kernels.
+- **Output:** a `DefId` per item (items declared inside bodies included: the front parses every body before
+  resolving), and a `Res` per path in headers. Then every path of every body is resolved in one pass (one thread per
+  body: locals with their scopes, block items and `use`s, the owner's generics, then the module scope as for headers),
+  and the type paths among them go into the header table, so the headers of items inside bodies resolve before
+  collection (`concorde-resolve/FORMAT.md`, "Body paths").
 
 ### concorde-ty (GPU): signatures, impls, type checking
 

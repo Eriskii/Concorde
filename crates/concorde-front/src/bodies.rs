@@ -9,19 +9,18 @@ use concorde_expand::syntax_glue::Syn;
 /// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
 const MAX_NESTING: usize = 32;
 
-/// The body leaves (`FN_BODY`, `CONST_INIT` of a fn, const or static) that are not parsed yet, in arena order: live
-/// (no dead node up the ancestor chain) and part of a crate (the chain ends at a crate root, not at a file no
-/// `mod` declaration linked).
+/// The body leaves (`FN_BODY`, `CONST_INIT` of a fn, const or static) that are not parsed as bodies yet, in arena
+/// order: live (no dead node up the ancestor chain) and part of a crate (the chain ends at a crate root, not at a file
+/// no `mod` declaration linked). A leaf that already has children (an initializer the header parser parsed in place,
+/// a body a macro's output came with) is parsed again as a body like the others, as body preparation always did: its
+/// macros are expanded and the splice emits the body in place of those children.
 fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
     let a = &ex.arena;
     let roots: std::collections::HashSet<u32> = ex.crates.iter().map(|c| c.root).collect();
     let mut out = vec![];
     for i in from..a.len() {
         let kd = a.kind(i);
-        if !matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT)
-            || a.size[i] != 1
-            || ex.body_root.contains_key(&(i as u32))
-        {
+        if !matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT) || ex.body_root.contains_key(&(i as u32)) {
             continue;
         }
         let owner = a.parent[i];
@@ -57,7 +56,17 @@ pub fn expand_all(ex: &mut Expander, syn: &mut Syn) -> Result<BodyStats, String>
         }
         // Leaves found later can only sit in what this round appends.
         from = ex.arena.len();
+        let t = std::time::Instant::now();
         let st = ex.expand_bodies(syn, &leaves)?;
+        if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
+            eprintln!(
+                "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms",
+                leaves.len(),
+                st.bodies,
+                st.invocations,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
         total.bodies += st.bodies;
         total.invocations += st.invocations;
         total.rounds += st.rounds;

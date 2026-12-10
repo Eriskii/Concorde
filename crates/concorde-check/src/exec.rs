@@ -332,68 +332,9 @@ fn attempt_typed<'w>(
     }
 }
 
-/// Checks `bodies` on `threads` workers (chunks of at most `max_nodes` nodes / `max_bodies` bodies, each worker with
-/// its own copy of `tcx`), then moves every result into `tcx`: chunk deltas are imported in chunk order (so the ids
-/// do not depend on thread timing) and the results rewritten in parallel. Closure stand-in defs are renumbered from
-/// `w.defs.len()` in the same order.
-pub fn run_typed(
-    f: &Facts,
-    w: &World,
-    tcx: &mut Tcx,
-    bodies: Vec<Body>,
-    threads: usize,
-    max_nodes: usize,
-    max_bodies: usize,
-) -> TypedRun {
-    let lang = Lang::new(f);
-    let cs = chunks(&bodies, max_nodes, max_bodies);
-    let threads = threads.clamp(1, cs.len().max(1));
-    let slots: Mutex<Vec<Option<ChunkOut>>> = Mutex::new((0..cs.len()).map(|_| None).collect());
-    let setup = Mutex::new(0f64);
-    let panics = AtomicUsize::new(0);
-    let t0 = Instant::now();
-    {
-        let shared: &Tcx = tcx;
-        let (bodies, lang, cs) = (&bodies, &lang, &cs);
-        let next = AtomicUsize::new(0);
-        let (slots, setup, panics, next) = (&slots, &setup, &panics, &next);
-        std::thread::scope(|sc| {
-            for _ in 0..threads {
-                let b = std::thread::Builder::new().stack_size(256 << 20);
-                b.spawn_scoped(sc, move || {
-                    let ts = Instant::now();
-                    let _span = concorde_cpu::trace::span("check worker");
-                    let mut solver = Some(Solver::new(w, shared.clone()));
-                    if let Some(s) = solver.as_mut() {
-                        crate::gpu::t3probe::attach(s);
-                    }
-                    *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
-                    // Chunks are taken in order by whichever worker is free. A solver's caches carry over between its
-                    // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
-                    // results.
-                    loop {
-                        let c = next.fetch_add(1, Ordering::Relaxed);
-                        if c >= cs.len() {
-                            break;
-                        }
-                        let span = concorde_cpu::trace::span("check chunk");
-                        let out = check_chunk_cpu(f, w, shared, lang, bodies, &mut solver, &cs[c], panics);
-                        drop(span);
-                        slots.lock().unwrap()[c] = Some(out);
-                    }
-                    if let Some(s) = solver.as_mut() {
-                        crate::gpu::t3probe::collect(s);
-                    }
-                })
-                .expect("checker thread");
-            }
-        });
-    }
-    let check_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let all: Vec<ChunkOut> = slots.into_inner().unwrap().into_iter().map(|s| s.unwrap()).collect();
-    let setup_ms = *setup.lock().unwrap();
-    finish_typed(w, tcx, bodies, all, threads, check_ms, setup_ms, panics.load(Ordering::Relaxed))
-}
+/// `run_typed` imports each chunk beside the workers (`typed_run.rs`); `finish_typed` below is the import after the
+/// fact, for the GPU path.
+pub use crate::typed_run::run_typed;
 
 /// Moves the chunks' results (in chunk order) into `tcx`: their deltas imported serially, the results rewritten in
 /// parallel on `threads` threads.

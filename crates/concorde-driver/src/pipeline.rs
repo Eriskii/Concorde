@@ -270,8 +270,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let mode = if on_gpu { "gpu+cpu" } else { "cpu" };
     sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), ms(t));
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
-    sc.stage_sub("import types [cpu, serial]", tr.import_ms);
-    sc.stage_sub("rewrite results [cpu, threads]", tr.fix_ms);
+    sc.stage_sub("import types, chunk by chunk beside the workers [cpu, 1 thread]", tr.import_ms);
+    sc.stage_sub("rewrite results, the same [cpu, 1 thread]", tr.fix_ms);
     sc.stage_sub("lowering's ADT table, overlapped [cpu, 1 thread]", adts.1);
     sc.notes.push(format!(
         "check: {} chunks, solver copies {:.1} ms summed, {} new types/list words imported, {} solver panics, rounds max {}",

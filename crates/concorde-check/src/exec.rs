@@ -290,18 +290,23 @@ pub fn run_typed(
     {
         let shared: &Tcx = tcx;
         let (bodies, lang, cs) = (&bodies, &lang, &cs);
-        let (slots, setup, panics) = (&slots, &setup, &panics);
+        let next = AtomicUsize::new(0);
+        let (slots, setup, panics, next) = (&slots, &setup, &panics, &next);
         std::thread::scope(|sc| {
-            for wi in 0..threads {
+            for _ in 0..threads {
                 let b = std::thread::Builder::new().stack_size(256 << 20);
                 b.spawn_scoped(sc, move || {
                     let ts = Instant::now();
                     let mut solver = Some(Solver::new(w, shared.clone()));
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
-                    // Worker `wi` takes chunks `wi, wi + threads, ..`: a solver's caches carry over between its chunks
-                    // and can change results, so which worker checks which chunk must not depend on timing. (Measured on
-                    // the std graph: faster than dynamic scheduling with shared caches, and than a fresh solver per chunk.)
-                    for c in (wi..cs.len()).step_by(threads) {
+                    // Chunks are taken in order by whichever worker is free. A solver's caches carry over between its
+                    // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
+                    // results.
+                    loop {
+                        let c = next.fetch_add(1, Ordering::Relaxed);
+                        if c >= cs.len() {
+                            break;
+                        }
                         let mut parts = vec![];
                         let mut st = WaveStats::default();
                         match attempt_typed(f, w, shared, lang, bodies, &mut solver, &cs[c]) {

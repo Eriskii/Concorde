@@ -223,14 +223,47 @@ must be identical to `exec::run`'s, body for body.
   none was. Over the 10,724-body selection the GPU checker's results equal `exec::run`'s for every body, and with
   verification on, all 334,161 item records and 1,784 drains equal the twin's (`check --gpu`; `tests/gpu_twin.rs`
   with `CONCORDE_CHECK_GPU=1` on core). First runs: 2 bodies, then 29, then all, with `CONCORDE_GPU_MAX_MS=100`.
-- **Measured (under load, one worker, one chunk per dispatch):** 4,029 command buffers, 467-783 ms of GPU time, of
-  which 401-669 ms are drains (346k unify steps: 1.2-1.9 us per step on one GPU thread, against about 16 ns on a
-  CPU core) and 66-114 ms the item kernels (2,268 dispatches of 30-50 us, mostly launch cost); 1.4-1.8 s wall
-  against 255-267 ms for `exec::run` on one thread. So, as built: the item rules are cheap on the GPU, but a
-  serial drain on a GPU thread is a loss, and a round trip per chunk and round is a loss. A drain belongs on the
-  CPU (or becomes a parallel union-find that gives up the CPU's exact binding order), and the rounds have to be
-  batched over all chunks in lockstep, one command buffer per round, before this can compete; even then it removes
-  at most the ~12% the profile above allows.
+- **Measured, one chunk at a time (`gpu::run`, the first version):** 4,029 command buffers, 467-783 ms of GPU time,
+  of which 401-669 ms are drains (346k unify steps: 1.2-1.9 us per step on one GPU thread, against about 16 ns on a
+  CPU core) and 66-114 ms the item kernels (2,268 dispatches of 30-50 us, mostly launch cost); 1.4-1.8 s wall against
+  255-267 ms for `exec::run` on one thread. A serial drain on a GPU thread and a round trip per chunk and round are
+  both losses; `gpu::lockstep` fixes both.
+
+### The check stage on the GPU (`gpu::lockstep`, default since 2026-12-10)
+
+`run_typed_gpu` is `exec::run_typed` with every chunk's rounds split at the GPU; the driver uses it unless
+`CONCORDE_CHECK_GPU=0` (and falls back to `run_typed` when no GPU context can be made).
+
+- **Workers and slots.** Each CPU worker owns a solver and keeps up to `2 * window` chunks in flight (window 12,
+  `CONCORDE_CHECK_GPU_WINDOW`) in two groups; a chunk stays on its worker (its types are in that worker's interner)
+  and new chunks go to whichever worker has room. `driver::Stepper` is `Chk::run`'s rounds and fallback phases as a
+  state machine: `begin` drains (on the CPU) and lists the live items, `end` applies the records in item order with
+  the CPU fires and drains. A group's round: `begin` for each of its chunks, then the items, variables and binding
+  modes go into the worker's slot for that group (plus the worker's new types since the slot's last submission),
+  which is submitted; the worker serves its other group meanwhile, then `end`s this one. The solver is swapped into
+  a chunk's checker while the worker serves it (`Solver::stand_in` holds the place).
+- **The GPU thread** (the caller's) puts every submission that is ready into one command buffer (at most 2^20
+  items): the three item kernels, per slot. Node tables (flat AST, node types, pattern types) are written once per
+  chunk into whole-build buffers at the chunk's node offset; binding modes are rewritten each round.
+- **Drains stay on the CPU** (not built on the GPU per body, deliberately). Every drain sits on a round's dependency
+  chain (before the items are decided, and after the CPU fires), so a GPU drain adds a round trip per drain, 2-3 per
+  round, against a CPU cost of about 16 ns per unify step: 346k steps on the selection, roughly 5x that over the
+  whole build, so about 27 ms of CPU time, 3-4 ms of wall on 8 threads, is all a GPU drain could save. Whether
+  inference variables ever cross bodies of a chunk (the precondition for one GPU thread per body) is unverified.
+- **Equality.** Answers do not depend on solver history (`check --sweep`), so checking a chunk on any worker, in any
+  interleaving, gives `run_typed`'s results. On the 10,724-body selection the typed results, the verdicts and the
+  merged interner equal `run_typed`'s (`check --lockstep`; `tests/gpu_twin.rs` on core); over the whole std build,
+  all 1,433,004 item records equal the twin's (`CONCORDE_CHECK_GPU_VERIFY=1`), and the std hello binary and the 30 M1
+  binaries are byte-identical to the CPU path's.
+- **Measured** (std hello scoreboard, all 52,988 bodies, medians of 5, under load from other agents): check stage
+  188 ms against 224 for the CPU path on 8 threads, 168 against 233 on 18 (another set, heavier load: 202 / 266 and
+  171 / 265). About 30-85 ms of GPU time in 130-450 command buffers (1.43M item records); workers wait for records
+  50-200 ms summed on 8 threads. GPU setup 2-3 ms with the libraries built (they are prewarmed on the boot threads
+  from the driver's start; a cold build takes about 140 ms).
+- **Faults.** A solver panic poisons the worker's interner, which its other chunks share: all its chunks in flight
+  are checked again on the CPU path and the worker starts over. A GPU error moves every later round to the twin
+  (complete results, `GpuStats::error`).
+
 - **Solver history (fixed 2026-12-10).** Results used to depend on which chunks a worker's solver saw first
   (`core::iter::adapters::map_windows::{impl#6}::next` on 2, 6, 7, 9, 17 or 31 threads), and some chunks panicked in
   `Tcx::const_flags`. One cause: the solver instantiates an impl's parameters with type variables, const parameters

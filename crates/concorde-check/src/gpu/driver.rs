@@ -201,25 +201,51 @@ impl Backend for Twin {
     }
 }
 
-/// `Chk::rounds` with the backend: rounds until nothing fires. Returns the number of rounds run.
-fn rounds(chk: &mut Chk, w: &WaveCx, be: &mut dyn Backend, rec: &mut Record) -> usize {
-    let mut r = 0;
-    while r < MAX_ROUNDS {
+/// `Chk::run`'s rounds and fallback phases as a state machine, so a caller can hold many chunks between the two
+/// halves of a round: `begin` drains and lists the live items (the GPU decides them against the state right after
+/// it), `end` applies their records in item order with the CPU fires, drains, and moves on to the next round, the next
+/// phase, or the end of the chunk.
+pub struct Stepper {
+    /// Rounds run in the current phase.
+    r: usize,
+    total: usize,
+    /// The live items of the round begun last, in order.
+    pub live: Vec<u32>,
+    n_live: u32,
+    len: usize,
+    bm0: Vec<u8>,
+    pub finished: bool,
+}
+
+impl Stepper {
+    /// After `gen_all`: phase 0, no round begun.
+    pub fn new() -> Stepper {
+        Stepper { r: 0, total: 0, live: vec![], n_live: 0, len: 0, bm0: vec![], finished: false }
+    }
+
+    /// Starts a round: drains (on the CPU, the kernel-shaped drain) and lists the live items.
+    pub fn begin(&mut self, chk: &mut Chk, be: &mut dyn Backend, rec: &mut Record) {
+        debug_assert!(!self.finished && self.r < MAX_ROUNDS);
         be.drain(chk, rec);
-        let live: Vec<u32> = (0..chk.pend.len() as u32).filter(|&i| chk.pend[i as usize].alive).collect();
-        let n_live = live.len() as u32;
-        chk.stats.max_pending = chk.stats.max_pending.max(n_live);
-        prof::round(chk.phase, n_live);
-        rec.max_live = rec.max_live.max(live.len());
-        let len = chk.pend.len();
-        let bm0 = chk.bm.clone();
-        let outs = be.fire(chk, w, &live, rec);
+        self.live.clear();
+        self.live.extend((0..chk.pend.len() as u32).filter(|&i| chk.pend[i as usize].alive));
+        self.n_live = self.live.len() as u32;
+        chk.stats.max_pending = chk.stats.max_pending.max(self.n_live);
+        prof::round(chk.phase, self.n_live);
+        rec.max_live = rec.max_live.max(self.live.len());
+        self.len = chk.pend.len();
+        self.bm0.clear();
+        self.bm0.extend_from_slice(&chk.bm);
+    }
+
+    /// Finishes the round begun last with one record per live item.
+    pub fn end(&mut self, chk: &mut Chk, w: &WaveCx, outs: &[Out], be: &mut dyn Backend, rec: &mut Record) {
         let mut fired = 0u32;
-        for (j, &i) in live.iter().enumerate() {
+        for (j, &i) in self.live.iter().enumerate() {
             let i = i as usize;
             let p = chk.pend[i];
             let mut o = outs[j];
-            if p.kind == pk::PAT && o.verdict() != CPU && chk.bm[p.node as usize] != bm0[p.node as usize] {
+            if p.kind == pk::PAT && o.verdict() != CPU && chk.bm[p.node as usize] != self.bm0[p.node as usize] {
                 o = rules::fire(&snap(chk, w), &p);
                 rec.redecided += 1;
             }
@@ -235,29 +261,70 @@ fn rounds(chk: &mut Chk, w: &WaveCx, be: &mut dyn Backend, rec: &mut Record) -> 
                 fired += 1;
             }
         }
-        let new_items = chk.pend.len() > len;
+        let new_items = chk.pend.len() > self.len;
         be.drain(chk, rec);
         chk.deferred_unify();
         be.drain(chk, rec);
-        chk.stats.pending_per_round.push(n_live);
+        chk.stats.pending_per_round.push(self.n_live);
         chk.stats.fired_per_round.push(fired);
-        r += 1;
+        self.r += 1;
         rec.rounds += 1;
-        if fired == 0 && !new_items {
-            break;
+        let stop = (fired == 0 && !new_items) || self.n_live == 0 || self.r >= MAX_ROUNDS;
+        if !stop {
+            return;
         }
-        if n_live == 0 {
-            break;
+        if self.r >= MAX_ROUNDS {
+            chk.stats.budget_overflow = true;
+        }
+        self.total += self.r;
+        match chk.phase {
+            0 => {
+                chk.stats.rounds = self.r;
+                chk.phase = 1;
+            }
+            1 => {
+                chk.int_fallback();
+                chk.phase = 2;
+            }
+            _ => {
+                self.finish(chk, rec);
+                return;
+            }
+        }
+        self.r = 0;
+    }
+
+    fn finish(&mut self, chk: &mut Chk, rec: &mut Record) {
+        self.finished = true;
+        chk.stats.fallback_phases = 2;
+        chk.stats.rounds_total = self.total;
+        for p in &chk.pend {
+            if p.alive {
+                chk.stats.stuck[p.kind as usize] += 1;
+            }
+        }
+        chk.analyze_captures();
+        rec.max_vars = rec.max_vars.max(chk.inf.ivar.len());
+        let s = &chk.inf.st;
+        chk.stats.unify_steps = s.steps;
+        chk.stats.unify_passes = s.passes;
+        chk.stats.max_chain = s.max_chain;
+        chk.stats.max_pass_len = s.max_pass_len;
+        chk.stats.mismatches += s.mismatches;
+        if s.budget_hits > 0 {
+            chk.stats.budget_overflow = true;
         }
     }
-    if r >= MAX_ROUNDS {
-        chk.stats.budget_overflow = true;
-    }
-    r
 }
 
-/// `Chk::run` with the hybrid rounds.
-pub fn run_chunk(chk: &mut Chk, st: &Statics, be: &mut dyn Backend, rec: &mut Record) {
+impl Default for Stepper {
+    fn default() -> Self {
+        Stepper::new()
+    }
+}
+
+/// `gen_all` and the chunk's flat tables (what `Chk::run` does before its rounds).
+pub fn prepare(chk: &mut Chk) -> FlatAst {
     prof::chunk();
     chk.define_opaque_returns();
     chk.gen_all();
@@ -265,32 +332,18 @@ pub fn run_chunk(chk: &mut Chk, st: &Statics, be: &mut dyn Backend, rec: &mut Re
     for b in &chk.bodies {
         ast.push_body(chk.f, b);
     }
+    ast
+}
+
+/// `Chk::run` with the hybrid rounds.
+pub fn run_chunk(chk: &mut Chk, st: &Statics, be: &mut dyn Backend, rec: &mut Record) {
+    let ast = prepare(chk);
     let id = WAVE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let w = WaveCx { id, ast, body_ret: chk.bi.iter().map(|b| b.ret).collect(), st };
-    let r0 = rounds(chk, &w, be, rec);
-    chk.stats.rounds = r0;
-    let mut total = r0;
-    chk.phase = 1;
-    total += rounds(chk, &w, be, rec);
-    chk.int_fallback();
-    chk.phase = 2;
-    total += rounds(chk, &w, be, rec);
-    chk.stats.fallback_phases = 2;
-    chk.stats.rounds_total = total;
-    for p in &chk.pend {
-        if p.alive {
-            chk.stats.stuck[p.kind as usize] += 1;
-        }
-    }
-    chk.analyze_captures();
-    rec.max_vars = rec.max_vars.max(chk.inf.ivar.len());
-    let s = &chk.inf.st;
-    chk.stats.unify_steps = s.steps;
-    chk.stats.unify_passes = s.passes;
-    chk.stats.max_chain = s.max_chain;
-    chk.stats.max_pass_len = s.max_pass_len;
-    chk.stats.mismatches += s.mismatches;
-    if s.budget_hits > 0 {
-        chk.stats.budget_overflow = true;
+    let mut s = Stepper::new();
+    while !s.finished {
+        s.begin(chk, be, rec);
+        let outs = if s.live.is_empty() { vec![] } else { be.fire(chk, &w, &s.live, rec) };
+        s.end(chk, &w, &outs, be, rec);
     }
 }

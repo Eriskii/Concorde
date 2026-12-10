@@ -219,8 +219,11 @@ pub mod st {
 /// the data to end it. The budgets come from the maxima the CPU twin measured on the std graph with every body in the
 /// arena (`FORMAT.md`, "Fuel"), with a wide margin; the twin (`crate::twin`) uses the same constants.
 pub mod fuel {
-    /// Steps up the parent chain of one arena node (measured: 56, the deepest node of the arena).
-    pub const UP: u32 = 1024;
+    /// Steps up the parent chain of one arena node (measured: 56, the deepest node of the std graph). A chain is as long
+    /// as the program nests, and legal input nests deep: a left-associative `a + b + ...` of N terms is N binary nodes
+    /// deep, and an item in a block at its bottom walks all of them (`concorde-front/tests/deep_nesting.rs`, 6,000
+    /// terms). Was 1,024, which such input hit.
+    pub const UP: u32 = 1 << 16;
     /// Children of one node walked with `c += size[c]`, or the nodes of a small subtree (a `use` item, a parameter
     /// list) (measured: 3,668 children of one node, 128 in one loop of the body walk).
     pub const KIDS: u32 = 1 << 16;

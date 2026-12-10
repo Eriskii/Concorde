@@ -36,7 +36,8 @@ pub enum Class {
 impl Class {
     pub const fn budget(self) -> u32 {
         match self {
-            Class::Up => 4096,
+            // As concorde-resolve's `fuel::UP`: legal input nests as deep as its longest expression chain.
+            Class::Up => 1 << 16,
             Class::Kids => 1 << 16,
             Class::Nodes => 1 << 16,
             Class::List => 1 << 16,

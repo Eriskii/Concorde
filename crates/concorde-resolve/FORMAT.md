@@ -116,7 +116,7 @@ budget in `consts::fuel` and on running out sets `ovf::FUEL`; the header kernels
 (`res_imp_emit`: bit 256 of `explicit_pre[n_crates]`) and `resolve_headers` fails, the body kernels in their status
 words. Binary searches run at most 40 steps. The budgets come from the maxima the twin measured on the std graph with
 every body in the arena (`concorde-front/examples/body_twin.rs`): parent chains 24 in the body walk and 56 for the deepest
-node (`UP` = 1024), 128 children in one loop of the body walk and 3,668 children of one node (`KIDS` = 65,536), the
+node (`UP` = 65,536: a chain is as long as the program nests, and a left-associative `a + b + ...` of N terms nests N deep; 1,024 was hit by such input, `concorde-front/tests/deep_nesting.rs`), 128 children in one loop of the body walk and 3,668 children of one node (`KIDS` = 65,536), the
 largest body 4,467 nodes (`WALK` = 2^20), def chains 10 (`DEFS` = 256), module chains 7 (`CONTS` = 256), and 135 steps for
 the longest lookup there can be, a name that is nowhere looked up from every container (`LOOK` = 16,384). The most loop
 steps of one body thread: 23,489 (p99 1,916, all bodies 10.6M); the twin runs all 54k bodies in 7 ms on 8 threads.

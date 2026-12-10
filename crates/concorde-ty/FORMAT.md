@@ -108,7 +108,7 @@ in the arena (`front_timing --bodies`, 2026-12-10):
 
 | class | budget | measured max (site) | what one step is |
 | --- | --- | --- | --- |
-| `Up` | 4,096 | 29 (`ALIVE`) | a step up the parent chain |
+| `Up` | 65,536 | 29 (`ALIVE`) | a step up the parent chain (legal input nests as deep as its longest expression chain: `concorde-front/tests/deep_nesting.rs`) |
 | `Kids` | 65,536 | 176 (`IMPL_ITEMS`; `FIND_CHILD` 132) | a child of one node (`c += size[c]`) |
 | `Nodes` | 65,536 | 128 (`OWN_PARAMS`) | a node of one subtree (a parameter list, an alias body's W range) |
 | `List` | 65,536 | 34 (`LIST_HASH`, `LIST_CMP`, `LIST_COPY`; `READY` 33) | an element of one list or kid row |

@@ -66,6 +66,26 @@ discovery-first scheduling (needs per-file token memory instead of the worker's 
 glob imports in blocks (scoreboard: 4,985 unresolved path queries of 386,782; 2,874 bodies "unsupported: unresolved
 path", 2,452 "checker: unresolved path").
 
+**Status (2026-12-10, agent "fixed", third session).** Done, for the std hello (M3) blockers that came from the front:
+type macros of item headers are expanded after the item rounds (`Expander::expand_header_types`; `cfg_select!` in
+`type RawOsError`), `pattern_type!` expands to its base type and keeps its `TY_MACRO` node (`splice/types.rs`), which
+collect lowers as the base (twin `concorde_ty::classify`), with the valid range for layout read from its tokens
+(`concorde_ty::dump::pattern`): layout failures "error type (macro)" 1,005 -> 0 (`ErrorData`, `UsizeNoHighBit`,
+`FileDesc`). Headers of items declared inside bodies are resolved by the body resolver with the blocks' names in scope
+(`World::fix_body_impls` removed); a `macro` (2.0) item of a block wins over others of its name in the expander. The
+body resolver (twin first, GPU equal to it on every body) now covers the items of `extern` blocks in blocks and
+def-site paths of `macro` (2.0) (body preparation's CPU `def_site_paths` removed; the front adds a def-site table to the
+hygiene buffer), hygiene of locals (M2 p16 passes), and glob `use`s in blocks. Parent-chain fuel (resolve `UP`, the type
+stage's `Up`) is 65,536: a 6,000-term `a + b + ...` with an item at its bottom is legal and hit 1,024
+(`tests/deep_nesting.rs`). Body preparation adds the trait of a trait impl to the traits in scope of its items.
+Scoreboard, main 346030f -> this branch: clean bodies 52,655 -> 52,956, check failures 1,343 -> 1,042 ("method not
+found" 293 -> 122), prepare's unresolved paths 2,134 -> 1,897, lowered non-generic 33,719 -> 34,927 (stubs 6,895 ->
+5,585; reachable stubs 38 -> 63, as more of the hello path lowers and then meets codegen's "value does not fit its
+field"). Front stage medians (11 interleaved runs under load) unchanged within noise (total 215 vs 208 ms; body paths
+19.5 vs 20.2 ms). Next: traits imported by `use` in blocks are not in scope for method calls (only the ones declared
+there); def-site resolution is a fallback, not exact hygiene; 108 header paths of items in bodies stay unresolved
+(libc names through `syscall!`'s `$t`, `<T as Pointee>::Metadata`, core_arch types in macro-made bodies).
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

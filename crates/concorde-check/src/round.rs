@@ -154,6 +154,7 @@ impl<'w> Chk<'w> {
             cap_copy: FxMap::default(),
             cl_expected: FxMap::default(),
             never_to: FxMap::default(),
+            diverging: vec![],
             coerce_to: FxMap::default(),
         }
     }
@@ -264,6 +265,12 @@ impl<'w> Chk<'w> {
         {
             let _p = prof::span(sp::FALLBACK);
             self.int_fallback();
+            // Diverging type variables fall back to `()` (rustc's fallback for edition 2021).
+            for v in std::mem::take(&mut self.diverging) {
+                if self.is_unresolved_var(v) {
+                    self.unify(v, ty::UNIT);
+                }
+            }
         }
         self.phase = 2;
         total += self.rounds();

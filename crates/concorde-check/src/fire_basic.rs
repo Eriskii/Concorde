@@ -104,6 +104,9 @@ impl Chk<'_> {
             if self.node_kind(p.node) == k::E_BLOCK && !self.is_infer(to) && self.block_has_tail(p.node) {
                 self.never_to.insert(p.node, p.b);
             }
+            if self.is_unresolved_var(to) {
+                self.diverging.push(p.b);
+            }
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }

@@ -42,6 +42,8 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   with unknown source wait (deref coercion, unsize).
 * `if`/`match` arms and array elements are coercion sites to the node's variable (first known arm decides, like
   rustc's LUB for the common cases).
+* Diverging type variables (targets of a never-to-any coercion that were unknown then) still unknown at the integer
+  fallback become `()`, like rustc's fallback (a `match` whose arms all diverge, `{ panic_fmt(..); }` arms).
 * Operators: builtin when both sides are scalars (class variables count), otherwise the trait path with a fresh `Rhs`
   variable that the selection binds; an unresolved general variable on either side waits (rustc has checked both operands
   by then).

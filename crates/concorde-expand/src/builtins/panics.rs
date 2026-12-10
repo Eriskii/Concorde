@@ -1,5 +1,6 @@
 //! `panic!`, `unreachable!`, `assert!`: rewritten to calls into `panicking` (edition 2021 semantics: the message is
-//! always a `format_args`). The library path is `$crate` of the macro's crate, so inside core it is core's own.
+//! always a `format_args`). The library path is `$crate` of the macro's crate, so inside core it is core's own; std's
+//! `panic!` goes through `$crate::rt::panic_fmt` (std has no `panicking::panic_fmt`; `rt` re-exports core's).
 
 use super::emit::*;
 use super::*;
@@ -7,7 +8,28 @@ use super::*;
 pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let (lo, hi) = call.args;
     match id {
-        BI_CORE_PANIC | BI_STD_PANIC => {
+        BI_STD_PANIC => {
+            let mut e = Emit::new(ex, call, m);
+            if lo == hi {
+                e.crate_path(&["rt", "panic_fmt"]);
+                e.open('(');
+                e.dollar_crate();
+                e.colons();
+                e.ident("const_format_args");
+                e.punct('!', false);
+                e.open('(');
+                e.str_lit("explicit panic");
+                e.close(')');
+                e.close(')');
+            } else {
+                // As core's `panic_2021!`: a block with the call as a statement.
+                e.open('{');
+                panic_fmt_at(&mut e, &["rt", "panic_fmt"], lo, hi, None);
+                e.punct(';', false);
+                e.close('}');
+            }
+        }
+        BI_CORE_PANIC => {
             let mut e = Emit::new(ex, call, m);
             if lo == hi {
                 e.crate_path(&["panicking", "panic"]);
@@ -57,7 +79,12 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
 
 /// `$crate::panicking::panic_fmt($crate::const_format_args!(args))`, with an optional message prefix.
 fn panic_fmt(e: &mut Emit, lo: usize, hi: usize, prefix: Option<&str>) {
-    e.crate_path(&["panicking", "panic_fmt"]);
+    panic_fmt_at(e, &["panicking", "panic_fmt"], lo, hi, prefix)
+}
+
+/// `$crate::<path>($crate::const_format_args!(args))`, with an optional message prefix.
+fn panic_fmt_at(e: &mut Emit, path: &[&str], lo: usize, hi: usize, prefix: Option<&str>) {
+    e.crate_path(path);
     e.open('(');
     e.dollar_crate();
     e.colons();

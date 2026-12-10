@@ -271,7 +271,8 @@ pub fn prepare_batch(
 /// Value paths the body resolver leaves unresolved, settled on the CPU:
 /// - an item of an `extern` block declared in the body (`panic_impl` in `core::panicking::panic_fmt`), by name;
 /// - def-site hygiene: a path a `macro` (2.0) wrote resolves at the macro's definition (`const_eval_select(..)`
-///   inside `const_eval_select!`, used in a `const_panic!` of another module).
+///   inside `const_eval_select!`, used in a `const_panic!` of another module);
+/// - a `$crate::` path the body resolver left open, queried again.
 ///
 /// Returns how many paths it resolved.
 fn def_site_paths(ex: &Expander, w: &WorldRefs<'_>, dump: &Dump<'_>, bodies: &mut [Body]) -> Result<usize, String> {
@@ -333,8 +334,15 @@ fn def_site_paths(ex: &Expander, w: &WorldRefs<'_>, dump: &Dump<'_>, bodies: &mu
             if b.kind[n as usize] != k::E_PATH || (r != 0 && res::class(r) != res::ERR) {
                 continue;
             }
-            let Some(scope) = scope_of_tok(b.tok[n as usize]) else { continue };
             let Some(segs) = locals::path_words(b, n) else { continue };
+            // A `$crate::..` path resolves from its crate's root wherever it is (`$crate::panicking::panic_fmt` of
+            // core's `panic_2021!` inside std's `panic!`).
+            let dollar = segs.first().is_some_and(|&w| w & 0xFF00_0000 == concorde_resolve::consts::seg::DOLLAR);
+            let scope = match scope_of_tok(b.tok[n as usize]) {
+                Some(s) => s,
+                None if dollar => dump.defs[b.def as usize].module,
+                None => continue,
+            };
             qs.push(Query { segs, scope, def: b.def, ns: NS_VALUE });
             at.push((bi, n));
         }

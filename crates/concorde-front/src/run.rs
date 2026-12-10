@@ -151,7 +151,7 @@ pub fn run_with<R: Send>(
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
     lo.lazy = opts.lazy;
-    let ld = loader.load(lo)?;
+    let mut ld = loader.load(lo)?;
     tm.load = ms(t);
     drop(span);
 
@@ -177,7 +177,7 @@ pub fn run_with<R: Send>(
     let t = Instant::now();
     let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
-    let mut ex = adapt::expander(&ld, &map);
+    let mut ex = adapt::expander(&mut ld, &map);
     tm.adapt = ms(t);
     drop(span);
 

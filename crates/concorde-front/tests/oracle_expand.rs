@@ -142,9 +142,9 @@ fn compare(name: &str) {
     let loader = Loader::new(0).unwrap();
     let mut lo = LoadOptions::new(&lib);
     lo.lazy = false;
-    let ld = loader.load(lo).unwrap();
+    let mut ld = loader.load(lo).unwrap();
     let map = adapt::CrateMap::new(&ld);
-    let mut c = Corpus { ex: adapt::expander(&ld, &map) };
+    let mut c = Corpus { ex: adapt::expander(&mut ld, &map) };
     let target_crate = c.ex.crates.iter().position(|x| x.name == name).unwrap() as u16;
     let mut syn = Syn::new(8).unwrap();
     c.ex.start();

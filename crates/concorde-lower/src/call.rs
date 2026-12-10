@@ -27,7 +27,8 @@ impl Fx<'_, '_, '_> {
                 let w = self.b.slot(TY_I64);
                 let z = self.konst(TY_I64, 0);
                 self.b.copy(TY_I64, w, z);
-                self.b.copy(ty, w, s);
+                // Through `st`: a narrow value has a shorter direct reach than the word slot it goes into.
+                self.st(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, ty, s);
                 Ok(w)
             }
             V::Mem(p) => {
@@ -485,7 +486,7 @@ impl Fx<'_, '_, '_> {
 
     /// A C call through the GOT (AAPCS64 for scalars and pointers).
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
-        let name = format!("_{}", self.cx.name_of(def));
+        let name = format!("_{}", self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def)));
         let imp = self.b.m.import(&name);
         let mut args: Vec<(u8, Slot)> = vec![];
         let (mut ni, mut nf) = (0u16, 0u16);

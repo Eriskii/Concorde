@@ -121,6 +121,25 @@ impl<'a> Cx<'a> {
         })
     }
 
+    /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.
+    pub fn link_name(&self, def: u32) -> Option<String> {
+        let node = self.w.defs[def as usize].node;
+        let tl = *self.prov.refs.corpus.parsed.ast.tok_lo.as_slice().get(node as usize)?;
+        let &fnode = self.prov.src.fn_by_tok.get(&tl)?;
+        let ex = self.prov.ex;
+        let a = &ex.arena;
+        let c = a.children(fnode as usize).find(|&c| {
+            a.kind(c) == concorde_syntax::ast::ATTR
+                && self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "link_name")
+        })?;
+        let (lo, hi) = (a.tok_lo[c] as usize, a.tok_hi[c] as usize);
+        let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(lo)?, *ex.toks.hi.get(hi.checked_sub(1)?)?))
+            .into_owned();
+        let q0 = text.find('"')?;
+        let q1 = q0 + 1 + text[q0 + 1..].find('"')?;
+        Some(text[q0 + 1..q1].to_string())
+    }
+
     /// Does the item `def` carry the outer attribute `name` (in the header AST, before expansion)?
     pub fn item_attr(&self, def: u32, name: &str) -> bool {
         let ast = &self.prov.refs.corpus.parsed.ast;

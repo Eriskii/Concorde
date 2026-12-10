@@ -148,6 +148,10 @@ impl Fx<'_, '_, '_> {
             let d = adt.discrs.get(index).copied().unwrap_or(0);
             return Ok(self.konst(TY_I64, d as u64));
         }
+        // Discriminants equal to the variant indices (no explicit ones): the index is the value.
+        if adt.discrs.iter().enumerate().all(|(i, &d)| d as i128 == i as i128) {
+            return Ok(vi);
+        }
         // Chain over the variants' discriminants.
         let res = self.tmp(TY_I64);
         let done = self.b.new_block();

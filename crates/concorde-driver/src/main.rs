@@ -14,6 +14,10 @@ mod score;
 
 concorde_gpu::boot_at_start!(boot_specs);
 
+/// The system allocator, counted when `CONCORDE_MEM=1` (with `CONCORDE_TRACE`; docs/SPEED.md, "Memory").
+#[global_allocator]
+static ALLOC: concorde_cpu::mem::Counting = concorde_cpu::mem::Counting;
+
 /// The front half's libraries plus the parser's (bodies are parsed on the GPU), built on boot threads.
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     let mut v = concorde_front::specs();

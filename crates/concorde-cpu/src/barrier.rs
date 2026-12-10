@@ -67,6 +67,7 @@ impl Barrier {
             return !abort.load(Ordering::Relaxed);
         }
         let mut spins = 0u32;
+        let _idle = crate::trace::Idle::wait();
         while self.generation.load(Ordering::Acquire) == gen_before {
             if abort.load(Ordering::Relaxed) {
                 return false;

@@ -35,15 +35,20 @@ pub fn round_up_page(n: usize) -> usize {
 /// Mapping pieces are this big; ranges below four pieces stay one mapping.
 const PIECE: usize = 1 << 20;
 
+/// The `fd` argument of an anonymous `mmap` carries its VM tag (`VM_MAKE_TAG`), which tells `PageBuf` memory apart
+/// in the resident-memory accounting (`crate::mem::vm_resident`).
+const TAG_FD: i32 = crate::mem::PAGEBUF_TAG << 24;
+
 /// Maps `len` bytes (a multiple of the page size) of zero-filled anonymous memory as one contiguous range whose first
 /// `hot` bytes are made of separately faultable pieces (the rest is one plain mapping until `split_untouched`).
 fn reserve(len: usize, hot: usize) -> Result<*mut u8, String> {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
     let fail = |what: &str| format!("mmap ({what}) of {len} bytes failed: {}", std::io::Error::last_os_error());
-    let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, flags, TAG_FD, 0) };
     if base == libc::MAP_FAILED {
         return Err(fail("reserve"));
     }
+    crate::mem::note_map(crate::mem::BigKind::Map, len);
     // Only ranges big enough to matter are split; the first piece keeps the original mapping.
     if hot >= 4 * PIECE {
         split_pieces(base.cast(), PIECE, hot.min(len), len).inspect_err(|_| unsafe {
@@ -61,7 +66,7 @@ fn split_pieces(base: *mut u8, from: usize, to: usize, len: usize) -> Result<(),
     while off < to {
         let n = PIECE.min(len - off);
         let at = unsafe { base.add(off) };
-        let p = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
+        let p = unsafe { libc::mmap(at.cast(), n, libc::PROT_READ | libc::PROT_WRITE, flags, TAG_FD, 0) };
         if p == libc::MAP_FAILED {
             return Err(format!("mmap (remap) of {n} bytes failed: {}", std::io::Error::last_os_error()));
         }

@@ -429,6 +429,7 @@ impl MetalContext {
 
     /// Allocates a raw shared buffer of exactly `bytes` bytes.
     pub(crate) fn alloc_raw(&self, bytes: usize) -> Result<RawBuffer, String> {
+        concorde_cpu::mem::note_map(concorde_cpu::mem::BigKind::Metal, bytes);
         self.device
             .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| format!("Metal failed to allocate {bytes} bytes"))
@@ -450,6 +451,7 @@ impl MetalContext {
             return self.alloc_zeroed::<T>(0);
         }
         let byte_len = std::mem::size_of_val(data);
+        concorde_cpu::mem::note_map(concorde_cpu::mem::BigKind::Metal, byte_len);
         let ptr = NonNull::new(data.as_ptr() as *mut c_void).unwrap();
         let raw = unsafe {
             self.device.newBufferWithBytes_length_options(ptr, byte_len, MTLResourceOptions::StorageModeShared)

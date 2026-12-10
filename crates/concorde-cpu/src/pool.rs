@@ -237,16 +237,19 @@ fn worker(s: Arc<Shared>, id: usize) {
     let mut seen = 0u64;
     let mut idle_since = Instant::now();
     let mut spins = 0u32;
+    let mut idle = crate::trace::Idle::pool(s.cfg.name);
     loop {
         let g = s.generation.load(Ordering::Acquire);
         if g != seen {
             seen = g;
+            drop(idle);
             let job = s.job.load(Ordering::Relaxed);
             // SAFETY: see `broadcast`; `job` points at a live `&Job` until we bump `done`.
             let f: &Job = unsafe { *job };
             run_one(&s, f, id);
             s.done.fetch_add(1, Ordering::Release);
             idle_since = Instant::now();
+            idle = crate::trace::Idle::pool(s.cfg.name);
             spins = 0;
             continue;
         }

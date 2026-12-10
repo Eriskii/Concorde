@@ -61,6 +61,8 @@ pub struct Timings {
     /// Resolving the paths of every body and merging those of type paths into the header table (`Options::bodies`).
     pub body_resolve: f64,
     pub collect: f64,
+    /// Waiting for `run_with`'s side job after collect.
+    pub side_wait: f64,
     pub total: f64,
 }
 
@@ -68,7 +70,7 @@ impl Timings {
     pub fn report(&self) -> String {
         format!(
             "load {:.1} | adapt {:.1} | expand {:.1} | bodies {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
-             body paths {:.1} | collect {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
+             body paths {:.1} | collect {:.1} | side-wait {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
             self.load,
             self.adapt,
             self.expand,
@@ -79,6 +81,7 @@ impl Timings {
             self.resolve,
             self.body_resolve,
             self.collect,
+            self.side_wait,
             self.ctx,
             self.wait_helpers,
             self.total
@@ -121,6 +124,16 @@ fn ms(t: Instant) -> f64 {
 
 /// Runs the whole front half. `t0` is the process start (for the total).
 pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
+    run_with(opts, t0, |_| ()).map(|(f, ())| f)
+}
+
+/// `run`, and `side` over the final expander on a thread of its own, from the end of the splice until the end of collect:
+/// resolve, body paths and collect run meanwhile, mostly waiting for the GPU (`side.rs`).
+pub fn run_with<R: Send>(
+    opts: &Options,
+    t0: Instant,
+    side: impl FnOnce(&Expander) -> R + Send,
+) -> Result<(Front, R), String> {
     let mut tm = Timings::default();
     // Keep the GPU clocks climbing during the long CPU stages; `CommandBatch::commit` hands over by itself.
     let pump = std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0");
@@ -271,6 +284,10 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let span = trace::span("front: stage inputs");
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
     drop(span);
+    // From here on the expander is only read until it moves into `Front`, after the side job is joined; resolve, body
+    // paths and collect mostly wait for the GPU meanwhile. (Started before the splice, the job slowed the splice down
+    // from about 11 to 17-21 ms: both allocate and fault in memory.)
+    let side = crate::side::Side::start(&ex, side);
     tm.stage += ms(t);
 
     if std::env::var_os("CONCORDE_FRONT_CPU_RESOLVE").is_some() {
@@ -322,9 +339,15 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let _span = trace::span("front: collect");
     let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve)?;
     tm.collect = ms(t);
+    let w = Instant::now();
+    let side = {
+        let _span = trace::span("front: wait for the side job");
+        side.join()?
+    };
+    tm.side_wait = ms(w);
     tm.total = ms(t0);
     let diags = ex.diags.clone();
-    Ok(Front {
+    let front = Front {
         ctx,
         ld,
         map,
@@ -341,7 +364,8 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         unresolved_calls,
         diags,
         timings: tm,
-    })
+    };
+    Ok((front, side))
 }
 
 /// Everything the oracle comparisons and the solver read, with the staged buffers moved into the harness' `Corpus`.

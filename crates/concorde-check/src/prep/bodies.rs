@@ -36,6 +36,8 @@ pub struct BodySrc {
     pub base_len: u32,
     /// The index of each body leaf (expander node) in the front's body path records.
     pub leaf_rec: HashMap<u32, u32>,
+    /// Bodies flattened while the front's last stages ran (`preflat.rs`), taken by `prepare_batch`.
+    pub pre: Option<super::preflat::PreFlat>,
 }
 
 impl BodySrc {
@@ -54,7 +56,15 @@ impl BodySrc {
             Some(concorde_syntax::parse::Parser::new(&w.ctx)?)
         };
         let leaf_rec = w.bodies.as_ref().map(|b| super::records::leaf_index(b, &w.merged_old)).unwrap_or_default();
-        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, gpu, n_file_toks, base_len: ex.src.base.len() as u32, leaf_rec })
+        Ok(BodySrc {
+            fn_by_tok,
+            syn: Syn::new(8)?,
+            gpu,
+            n_file_toks,
+            base_len: ex.src.base.len() as u32,
+            leaf_rec,
+            pre: None,
+        })
     }
 }
 
@@ -185,6 +195,7 @@ pub fn prepare_batch(
 
     // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
     let t = Instant::now();
+    let span = concorde_cpu::trace::span("prep: attribute diagnostics");
     let leaf_ix: HashMap<u32, usize> = picked.iter().enumerate().map(|(i, p)| (p.2, i)).collect();
     let mut bad = vec![false; picked.len()];
     let mut exp_failed = vec![false; picked.len()];
@@ -205,12 +216,60 @@ pub fn prepare_batch(
         }
     }
     out.expand_failed = exp_failed.iter().filter(|&&b| b).count();
-    // Flatten on worker threads (the expander is read-only from here on).
+    drop(span);
+    let span = concorde_cpu::trace::span("prep: flatten (or take)");
+    // Flatten on worker threads (the expander is read-only from here on), or take the body flattened ahead.
     let exr: &Expander = ex;
-    let flat: Vec<Option<Body>> = par_map(&picked, threads, |&(d, fnode, leaf)| {
-        let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
-        if is_const { flatten::flatten_const(exr, fnode, leaf, d) } else { flatten::flatten_fn(exr, fnode, leaf, d) }
-    });
+    let pre = src.pre.as_ref();
+    let flat: Vec<Option<Body>> = match pre.filter(|p| !p.check) {
+        // Taking is a lookup and a move: serially, and only what is missing is flattened on threads (which would
+        // otherwise wait for cores behind the param-env threads).
+        Some(p) => {
+            let mut v: Vec<Option<Option<Body>>> =
+                picked.iter().map(|&(d, fnode, leaf)| p.take(fnode, leaf, d)).collect();
+            let miss: Vec<usize> = (0..v.len()).filter(|&i| v[i].is_none()).collect();
+            let fresh = par_map(&miss, threads, |&i| {
+                let (d, fnode, leaf) = picked[i];
+                let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+                if is_const {
+                    flatten::flatten_const(exr, fnode, leaf, d)
+                } else {
+                    flatten::flatten_fn(exr, fnode, leaf, d)
+                }
+            });
+            for (&i, b) in miss.iter().zip(fresh) {
+                v[i] = Some(b);
+            }
+            v.into_iter().map(|b| b.unwrap_or_default()).collect()
+        }
+        None => par_map(&picked, threads, |&(d, fnode, leaf)| {
+            let fresh = || {
+                let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+                if is_const {
+                    flatten::flatten_const(exr, fnode, leaf, d)
+                } else {
+                    flatten::flatten_fn(exr, fnode, leaf, d)
+                }
+            };
+            match pre.and_then(|p| p.take(fnode, leaf, d)) {
+                Some(b) => {
+                    if pre.is_some_and(|p| p.check) {
+                        let f = fresh();
+                        let same = match (&b, &f) {
+                            (Some(x), Some(y)) => super::preflat::same(x, y),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        assert!(same, "CONCORDE_EARLY_FLATTEN=check: def {d} (leaf {leaf}) flattened ahead differs");
+                    }
+                    b
+                }
+                None => fresh(),
+            }
+        }),
+    };
+    drop(span);
+    let span = concorde_cpu::trace::span("prep: collect flat bodies");
     let mut flat_leaves = vec![];
     for (i, b) in flat.into_iter().enumerate() {
         let d = picked[i].0;
@@ -228,6 +287,7 @@ pub fn prepare_batch(
         }
     }
     let leaf_of: Vec<u32> = flat_leaves;
+    drop(span);
     out.ms.push(("attribute diagnostics, flatten [cpu, threads]", ms(t)));
     progress(&format!("flatten {:.1} ms", ms(t)));
 
@@ -236,6 +296,7 @@ pub fn prepare_batch(
     out.unexpanded = out.bodies.iter().map(|b| b.n_unexpanded as usize).sum();
     // Paths: the front's records where it has them, the CPU walk and query sets for the rest.
     let t = Instant::now();
+    let _span = concorde_cpu::trace::span("prep: records onto the flat bodies");
     let mut cpu: Vec<usize> = (0..out.bodies.len()).collect();
     let (mut q, mut unresolved) = (0, 0);
     if let Some(br) = w.bodies {

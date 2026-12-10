@@ -9,8 +9,9 @@ use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_batch, p
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
-use concorde_front::{Options, run};
+use concorde_front::{Options, run_with};
 use concorde_load::UserCrate;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 pub struct Cfg {
@@ -77,7 +78,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
     let t = Instant::now();
     let span = trace::span("front");
-    let front = run(&opts, t0)?;
+    // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
+    let threads = cfg.threads;
+    let (front, pre) = run_with(&opts, t0, |ex| {
+        let _s = trace::span("flatten ahead (beside the front)");
+        concorde_check::prep::preflat::enabled().then(|| concorde_check::prep::preflat::PreFlat::build(ex, threads))
+    })?;
     drop(span);
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
     sc.notes.push(format!("front: {}", front.timings.report()));
@@ -91,9 +97,23 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let t = Instant::now();
     let span = trace::span("tables");
     let strips = vec![strip, format!("{}/", abs.parent().unwrap().to_string_lossy())];
+    let span_d = trace::span("tables: dump");
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    drop(span_d);
+    let span_w = trace::span("tables: prepare_world");
     let mut p = prepare_world(&world, &dump, &strips);
+    drop(span_w);
+    let span_s = trace::span("tables: BodySrc");
     let mut src = BodySrc::new(&world)?;
+    drop(span_s);
+    if let Some(pre) = &pre {
+        sc.notes.push(format!(
+            "flattened {} bodies ahead, beside the front's last stages: {:.1} ms",
+            pre.len(),
+            pre.ms
+        ));
+    }
+    src.pre = pre;
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
     drop(span);
     for (k, v) in &p.stats.ms {
@@ -135,6 +155,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         })
     };
     let batch = batch?;
+    if let Some(pre) = &src.pre {
+        let (taken, missed) = (pre.taken.load(Relaxed), pre.missed.load(Relaxed));
+        sc.notes.push(format!("bodies flattened ahead: {taken} taken, {missed} flattened during preparation"));
+    }
     sc.stage("bodies: parse+expand, flatten, resolve", ms(t));
     drop(span);
     if let Some((et, env_ms)) = envs {

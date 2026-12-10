@@ -17,10 +17,11 @@ pub mod early;
 pub mod inputs;
 pub mod macros;
 pub mod run;
+mod side;
 pub mod splice;
 pub mod upload;
 
-pub use run::{Front, Options, Timings, World, run};
+pub use run::{Front, Options, Timings, World, run, run_with};
 
 /// Every library the front half runs, for `concorde_gpu::boot_at_start!(concorde_front::specs)`: with it the shaders are
 /// compiled and the pipelines created on boot threads while the loader reads files (without it the first use of each

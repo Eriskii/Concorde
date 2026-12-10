@@ -6,6 +6,7 @@ mod bodies;
 mod facts_build;
 pub mod flatten;
 pub mod locals;
+pub mod preflat;
 pub mod records;
 pub mod synth;
 
@@ -139,8 +140,13 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
             let dump = dr;
             facts_build::facts(dump.0)
         });
+        let span = concorde_cpu::trace::span("prepare_world: SWorld::build");
         let mut sworld = SWorld::build(dump);
+        drop(span);
+        let span = concorde_cpu::trace::span("prepare_world: wait for facts");
         let mut facts = facts.join().unwrap();
+        drop(span);
+        let _span = concorde_cpu::trace::span("prepare_world: serial tail");
         facts_build::facts_world(&mut facts, &sworld);
         facts.paths = paths.join().unwrap();
         facts.syms = syms.join().unwrap();

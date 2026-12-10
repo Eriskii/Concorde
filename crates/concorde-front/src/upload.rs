@@ -7,7 +7,7 @@
 
 use crate::inputs::rebase;
 use concorde_expand::driver::Expander;
-use concorde_gpu::{GpuBuffer, MetalContext};
+use concorde_gpu::{GpuBuffer, MetalContext, PendingBatch, ops};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -106,6 +106,11 @@ impl TokBufs {
         TokBufs::alloc_cap(ctx, ex.toks.len(), ex.src.base.len() + ex.src.ext.len())?.fit(ctx, ex)
     }
 
+    /// The u32 columns and the byte columns, for `make_resident`.
+    pub fn columns(&self) -> (Vec<&GpuBuffer<u32>>, Vec<&GpuBuffer<u8>>) {
+        (vec![&self.aux, &self.lo, &self.hi, &self.tok_ctx], vec![&self.kind, &self.src])
+    }
+
     /// Exactly the size of `ex`'s tokens and sources: truncated, or allocated again if `ex` outgrew the room.
     pub fn fit(mut self, ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
         let (n, src) = (ex.toks.len(), ex.src.base.len() + ex.src.ext.len());
@@ -152,6 +157,26 @@ impl TokBufs {
         copy_tasks(e, &ex.src.ext, plain, &mut t);
         t
     }
+}
+
+/// Commits a command buffer that reads (and writes back) one element of every buffer of `words` and `bytes`, so the
+/// driver makes the buffers resident (wires and maps them for the GPU) now rather than in the first real command
+/// buffer that uses them. Wait for it before the CPU writes them.
+pub fn make_resident(
+    ctx: &MetalContext,
+    words: &[&GpuBuffer<u32>],
+    bytes: &[&GpuBuffer<u8>],
+    more: &[GpuBuffer<u8>],
+) -> Result<PendingBatch, String> {
+    let b = ctx.begin_batch()?;
+    for buf in words {
+        ops::encode_copy_u32(ctx, &b, buf, buf, 1usize)?;
+    }
+    for buf in bytes.iter().copied().chain(more) {
+        let w = buf.reinterpret::<u32>();
+        ops::encode_copy_u32(ctx, &b, &w, &w, 1usize)?;
+    }
+    Ok(b.commit())
 }
 
 /// One write per 16 KiB page of the first `n` elements.

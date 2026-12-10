@@ -18,6 +18,13 @@ parser's classes), `LexOutput::from_columns`; `concorde-load` reserved names ski
 (a tuple impl of `Extend` has 25 generic parameters; the identity list overflowed), the solver's `const_flags` accepts the
 error const.
 
+GPU residency: the Metal driver wires and maps a buffer when the first command buffer that uses it is submitted
+(measured with `kernelStartTime`/`kernelEndTime`: about 4 ms of kernel time for the 150 MB of staged columns and
+another 4 ms for the type stage's tables, before the GPU starts). `run` therefore allocates the type stage's tables
+early (`concorde_ty::Reserve`, for 1.75x the loaded nodes) and the staged columns before the expansion, and commits a
+command buffer touching one element of each (`upload::make_resident`) while the CPU expands: resolve 5.0 -> 3.2 ms,
+collect 15.2 -> 8.9 ms (interleaved medians under load).
+
 Not done: bodies (expression-position macros stay unexpanded, `FN_BODY` leaves are opaque), `include!` of a loaded
 file is read again by the expander, a second `cfg_attr` attribute of one `#[cfg_attr(..)]` has no node (counted),
 macro 2.0 item hygiene.

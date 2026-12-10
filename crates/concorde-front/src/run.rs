@@ -7,7 +7,7 @@ use crate::splice::{self, Merged};
 use crate::upload;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
-use concorde_gpu::MetalContext;
+use concorde_gpu::{GpuBuffer, MetalContext};
 use concorde_load::{LoadOptions, Loaded, Loader, UserCrate};
 use concorde_resolve::Resolved;
 use concorde_ty::Lowered;
@@ -99,7 +99,8 @@ fn ms(t: Instant) -> f64 {
 pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let mut tm = Timings::default();
     // Keep the GPU clocks climbing during the long CPU stages; `CommandBatch::commit` hands over by itself.
-    if std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0") {
+    let pump = std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0");
+    if pump {
         concorde_gpu::boot::pump_start();
     }
     // Helper: the expansion parser's grammar (the Metal device is created by `concorde_gpu::boot_at_start!` in a binary
@@ -136,6 +137,15 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let prefault_toks = upload::TokBufs::alloc_cap(&ctx, nt * 2 + (1 << 16), ns + ns / 4 + (1 << 20))?
         .prefault_async(nt * 3 / 2, ns + ns / 16);
 
+    // The type stage's tables, allocated now for an upper bound of the node count (expansion adds about 0.55x the
+    // nodes) and handed to the GPU driver, which makes them resident (wires and maps them; several ms of kernel
+    // work, otherwise paid by the type stage's command buffer) while the CPU expands.
+    let reserve = concorde_ty::Reserve::new(&ctx, ld.n_nodes * 7 / 4 + (1 << 16))?;
+    let warm_tables = upload::make_resident(&ctx, &[], &[], reserve.buffers())?;
+    if pump {
+        concorde_gpu::boot::pump_start();
+    }
+
     let t = Instant::now();
     let w = Instant::now();
     let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
@@ -145,7 +155,17 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    let rounds = ex.run(&mut syn, opts.max_rounds)?;
+    // After the first round the prefaulted buffers are taken back and made resident the same way (about 4 ms of
+    // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
+    let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
+    let (cols, tb) = (prefault.join(), prefault_toks.join());
+    let (tw, tbytes) = tb.columns();
+    let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
+    let warm = upload::make_resident(&ctx, &words, &tbytes, &[])?;
+    if pump {
+        concorde_gpu::boot::pump_start();
+    }
+    let rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
 
@@ -153,9 +173,11 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     // splices.
     let t = Instant::now();
     let nm = inputs::intern_names(&mut ex);
-    let mut tb = prefault_toks.join().fit(&ctx, &ex)?;
+    warm.wait()?;
+    warm_tables.wait()?;
+    let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
-    let mut cols = prefault.join();
+    let mut cols = cols;
     if cols.cap() < ex.arena.len() {
         cols = splice::Cols::alloc(&ctx, ex.arena.len())?;
     }
@@ -208,7 +230,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         eprintln!("[front] first collect {:.1} ms: {:?}", ms(t), l.stats);
     }
     let t = Instant::now();
-    let lowered = concorde_ty::lower_headers(&ctx, &staged.ty_input(&resolved))?;
+    let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve)?;
     tm.collect = ms(t);
     tm.total = ms(t0);
     let diags = ex.diags.clone();

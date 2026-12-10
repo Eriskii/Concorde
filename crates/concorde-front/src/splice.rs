@@ -46,6 +46,10 @@ impl Cols {
         self.head.len()
     }
 
+    pub fn columns(&self) -> Vec<&GpuBuffer<u32>> {
+        vec![&self.head, &self.parent, &self.size, &self.tok_lo, &self.tok_hi, &self.payload]
+    }
+
     /// Touches the first `n` elements of every column, so the page faults happen on the calling thread now.
     pub fn prefault(&mut self, n: usize) {
         for c in

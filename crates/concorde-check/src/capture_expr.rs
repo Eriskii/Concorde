@@ -88,8 +88,12 @@ impl Vis<'_, '_> {
     pub(crate) fn struct_expr(&mut self, n: u32, kids: &[u32]) {
         let b = self.b;
         let mut named = vec![];
-        let mut base = None;
+        // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
+        let base = if b.fl(n) & k::F_HAS_BASE != 0 { kids.last().copied() } else { None };
         for &c in kids {
+            if Some(c) == base {
+                continue;
+            }
             match b.kind[c as usize] {
                 k::E_FIELD_INIT => {
                     named.push(b.payload[c as usize]);
@@ -99,8 +103,7 @@ impl Vis<'_, '_> {
                         self.consume(v);
                     }
                 }
-                k::E_PATH | k::ATTR => {}
-                _ => base = Some(c),
+                _ => {}
             }
         }
         let Some(base) = base else { return };

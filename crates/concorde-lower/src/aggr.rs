@@ -92,9 +92,10 @@ impl Fx<'_, '_, '_> {
         let p = self.obj(tl.size, tl.align);
         self.set_variant(p, t, vi)?;
         let mut given = vec![false; fields.len()];
-        let mut base = None;
+        // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
+        let base = if self.fl(n) & k::F_HAS_BASE != 0 { kids.last().copied() } else { None };
         for &c in &kids[1..] {
-            if self.nk(c) == k::E_FIELD_INIT {
+            if Some(c) != base && self.nk(c) == k::E_FIELD_INIT {
                 let name = self.tb.body.payload[c as usize];
                 let fi = fields
                     .iter()
@@ -105,18 +106,22 @@ impl Fx<'_, '_, '_> {
                 let ftl = self.tl(ftys[fi])?;
                 self.store_v(fp, v, &ftl);
                 given[fi] = true;
-            } else if self.nk(c) != k::E_PATH {
-                base = Some(c);
             }
         }
         if let Some(b) = base {
             let (bp, _) = self.place_adj(b)?;
+            let mut moved = false;
             for fi in 0..fields.len() {
                 if !given[fi] {
                     let ftl = self.tl(ftys[fi])?;
                     let off = self.field_off(&tl, vi, fi)?;
                     self.copy(p.at(off), bp.at(off), ftl.size);
+                    moved |= self.cx.needs_drop(ftys[fi]);
                 }
+            }
+            // The fields taken move out of the base (like any partial move, the base is then not dropped).
+            if moved {
+                self.note_move(b);
             }
         }
         Ok(self.load_v(p, &tl))

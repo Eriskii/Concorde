@@ -363,6 +363,10 @@ answers the item rules see.
    `B` of `impl<B, I, F: FnMut(I::Item) -> B> Iterator for Map<I, F>` against a closure whose return type is still
    unknown (`.map(|p| p.parse().unwrap()).collect()`) was left unbound, the evaluation `Err(Unbound)` and the method
    probe found no `collect`.
+10. **A struct literal's `..base` is its last child whenever `F_HAS_BASE` is set, a path too** (`gen_misc.rs`,
+   `gen_struct`; capture analysis `capture_expr.rs`, `struct_expr`): the base's type unifies with the literal's. Every
+   `E_PATH` child was taken for the struct's path, so `S { left: root, ..split }` left `split` out (the lowering copied
+   nothing from it either: BTreeMap's root split pushed an edge of height 0). Kernel: `rules::gen` for `E_STRUCT`.
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

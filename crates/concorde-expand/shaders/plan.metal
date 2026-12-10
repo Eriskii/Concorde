@@ -252,7 +252,7 @@ kernel void exp_plan(device const uint4* code [[buffer(0)]], device const uint4*
         c.cfirst = cfirst;
         c.ccount = ccount;
         c.bval = bval;
-        uint ts = build_tables(c, logbuf + (ulong)j * P.log_cap, mr.z, order, P.tab_cap);
+        uint ts = build_tables(c, logbuf + (ulong)j * P.log_cap, mr.z, order, P.tab_cap, P.log_cap);
         if (ts != 0) {
             plan_out[j] = uint4(ts, 0u, 0u, 0u);
             continue;

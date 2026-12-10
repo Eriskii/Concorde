@@ -25,11 +25,15 @@ inline uint bi_chain(thread const PCx& c, uint x, uint k) {
 }
 inline uint rep_parent(thread const PCx& c, uint r) { return c.meta[c.meta_off + 4 * c.nb + r]; }
 
-// Builds the tables from the log chain ending at `head`; returns 0 or PS_OVER_TABLES.
-inline uint build_tables(thread PCx& c, device const uint4* log, uint head, device uint* order, uint tab_cap) {
+// Builds the tables from the log chain ending at `head`; returns 0, PS_OVER_TABLES, or PS_FUEL when the chain is longer
+// than the log (GPU safety rule 0: an acyclic chain has at most `log_cap` entries).
+inline uint build_tables(
+    thread PCx& c, device const uint4* log, uint head, device uint* order, uint tab_cap, uint log_cap
+) {
     uint n = 0;
     uint l = head;
     while (l != LOG_NIL) {
+        if (n >= log_cap) return PS_FUEL;
         order[n++] = l;
         l = log[l].x;
     }

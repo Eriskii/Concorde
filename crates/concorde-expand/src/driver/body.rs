@@ -142,15 +142,22 @@ impl Expander {
     /// Links the parse of staged bodies into the arena: the roots of piece `i` go under leaf `order[i]`; parse
     /// errors become diagnostics on the leaf.
     pub fn attach_bodies(&mut self, st: &StagedBodies, parsed: &crate::parse::Parsed) {
+        let base = self.append_parsed(&parsed.arena, st.lo as u32, NONE);
+        self.link_bodies(st, base, &parsed.errors);
+    }
+
+    /// The rest of `attach_bodies` for nodes appended to the arena from `base` on (global token indices, roots without
+    /// a parent) by some other means: `errors` (relative to `st.lo`) become diagnostics, the roots go under their
+    /// leaves, and the new nodes are scanned.
+    pub fn link_bodies(&mut self, st: &StagedBodies, base: usize, errors: &[crate::parse::SynError]) {
         let lo = st.lo;
-        for e in &parsed.errors {
+        for e in errors {
             let node = st.order.get(e.file).copied().unwrap_or(NONE);
             self.diags.push(Diag {
                 node,
                 msg: format!("parse error in body: {} (token {})", e.message, e.token + lo as u32),
             });
         }
-        let base = self.append_parsed(&parsed.arena, lo as u32, NONE);
         // The roots are the nodes the parser gave no parent. (Stepping from root to root by `size` would go wrong
         // after a unit with a parse error, whose sizes need not be consistent, and lose the roots of later units.)
         for i in base..self.arena.len() {

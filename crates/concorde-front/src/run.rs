@@ -183,6 +183,18 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
+    // The body parser (`CONCORDE_BODY_PARSE=cpu`: its CPU twin parses the bodies), and the bodies of the files linked
+    // already, parsed on the GPU while the items expand (`early.rs`).
+    let gpu_parser = if !opts.bodies || std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
+        None
+    } else {
+        concorde_syntax::register(&mut ctx)?;
+        Some(concorde_syntax::parse::Parser::new(&ctx)?)
+    };
+    let early = match &gpu_parser {
+        Some(p) => crate::early::Early::start(&ex, (&ctx, p))?,
+        None => None,
+    };
     // After the first round the prefaulted buffers are taken back and made resident the same way (about 4 ms of
     // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
@@ -190,7 +202,8 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let (tw, tbytes) = tb.columns();
     let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
     let warm = upload::make_resident(&ctx, &words, &tbytes, &[])?;
-    if pump {
+    // While the early body batch runs, the GPU is busy anyway.
+    if pump && early.is_none() {
         concorde_gpu::boot::pump_start();
     }
     let rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
@@ -199,15 +212,8 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let mut body_stats = None;
     if opts.bodies {
         let t = Instant::now();
-        // The bodies are parsed by the GPU's batch parser (`CONCORDE_BODY_PARSE=cpu`: by its CPU twin).
-        let gpu_parser = if std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
-            None
-        } else {
-            concorde_syntax::register(&mut ctx)?;
-            Some(concorde_syntax::parse::Parser::new(&ctx)?)
-        };
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu)?);
+        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early)?);
         tm.bodies = ms(t);
     }
 

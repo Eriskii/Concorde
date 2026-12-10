@@ -2,6 +2,7 @@
 //! the crates define (also those of items declared inside bodies, which appear as their enclosing bodies are parsed),
 //! so the splice can put them into the resolver's arena and items inside bodies get DefIds.
 
+use crate::early::Early;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::{BodyStats, Expander};
 use concorde_expand::parse::FragParser;
@@ -19,11 +20,38 @@ const MAX_NESTING: usize = 32;
 /// no `mod` declaration linked). A leaf that already has children (an initializer the header parser parsed in place,
 /// a body a macro's output came with) is parsed again as a body like the others, as body preparation always did: its
 /// macros are expanded and the splice emits the body in place of those children.
-fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
-    let a = &ex.arena;
+pub(crate) fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
     let roots: std::collections::HashSet<u32> = ex.crates.iter().map(|c| c.root).collect();
+    let n = ex.arena.len().max(from);
+    let chunks = (n - from).div_ceil(LEAF_CHUNK);
+    let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..chunks).map(|_| Default::default()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = |_id: usize| {
+        loop {
+            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if c >= chunks {
+                break;
+            }
+            let lo = from + c * LEAF_CHUNK;
+            *found[c].lock().unwrap() = leaves_in(ex, &roots, lo, (lo + LEAF_CHUNK).min(n));
+        }
+    };
+    if chunks > 1 && ex.pool.threads() > 1 {
+        ex.pool.run(&work);
+    } else {
+        work(0);
+    }
+    found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+}
+
+/// Nodes per unit of work of `unparsed_leaves`.
+const LEAF_CHUNK: usize = 1 << 16;
+
+/// `unparsed_leaves` among the nodes `lo..hi`.
+fn leaves_in(ex: &Expander, roots: &std::collections::HashSet<u32>, lo: usize, hi: usize) -> Vec<u32> {
+    let a = &ex.arena;
     let mut out = vec![];
-    for i in from..a.len() {
+    for i in lo..hi {
         let kd = a.kind(i);
         if !matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT) || ex.body_root.contains_key(&(i as u32)) {
             continue;
@@ -53,18 +81,40 @@ fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
 /// Rounds with at least this many staged tokens are parsed on the GPU (`gpu`); smaller ones on the CPU, where a
 /// round of a thousand nested bodies (~30k tokens) takes less than the GPU call's fixed costs. Both give the same
 /// arena (the CPU parser is the GPU parser's twin).
-const GPU_MIN_TOKENS: usize = 1 << 16;
+pub(crate) const GPU_MIN_TOKENS: usize = 1 << 16;
 
 /// The GPU body parser: the context and the parser (`concorde_syntax::frags`).
 pub type Gpu<'a> = (&'a concorde_gpu::MetalContext, &'a concorde_syntax::parse::Parser);
 
 /// Parses the bodies `leaves` and expands their macro calls (`Expander::expand_bodies`), with the bodies themselves
 /// parsed in one GPU call when there are enough of them: the parser's buffers are allocated and made resident while
-/// the expander writes the tokens (`Parser::frag_scratch`).
-fn expand_round(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>, leaves: &[u32]) -> Result<BodyStats, String> {
+/// the expander writes the tokens (`Parser::frag_scratch`). With `early`, the pieces it parsed already are taken
+/// from it and the others parsed now (`early.rs`).
+fn expand_round(
+    ex: &mut Expander,
+    syn: &mut Syn,
+    gpu: Option<Gpu>,
+    leaves: &[u32],
+    early: Option<Early>,
+) -> Result<BodyStats, String> {
     let first_seg = ex.arena.len();
     let t = std::time::Instant::now();
     let plan = ex.plan_stage(leaves)?;
+    if let (Some(early), Some(gpu)) = (early, gpu) {
+        let copies = plan.copies();
+        let st = ex.write_stage(plan);
+        let mut bs = BodyStats { bodies: st.order.len(), stage_ms: ms(t), ..Default::default() };
+        let t = std::time::Instant::now();
+        let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies)?;
+        bs.parse_ms = ms(t);
+        if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
+            eprintln!("[front] early batch: {es:?}");
+        }
+        let t = std::time::Instant::now();
+        ex.link_bodies(&st, base, &errors);
+        bs.attach_ms = ms(t);
+        return ex.expand_in_bodies(first_seg, syn, bs);
+    }
     let gpu = gpu.filter(|_| plan.tokens() >= GPU_MIN_TOKENS);
     let mut g = gpu.map(|(ctx, parser)| concorde_expand::syntax_glue::GpuSyn::new(ctx, parser));
     if let (Some(g), Some((ctx, parser))) = (g.as_mut(), gpu) {
@@ -92,8 +142,15 @@ fn expand_round(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>, leaves: &[u3
     ex.expand_in_bodies(first_seg, syn, bs)
 }
 
-/// Parses and expands every body; returns the totals of all rounds. With `gpu`, big rounds parse on the GPU.
-pub fn expand_all(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>) -> Result<BodyStats, String> {
+/// Parses and expands every body; returns the totals of all rounds. With `gpu`, big rounds parse on the GPU; `early`
+/// is the batch `Early::start` committed before the items expanded, used by the first round.
+pub fn expand_all(
+    ex: &mut Expander,
+    syn: &mut Syn,
+    gpu: Option<Gpu>,
+    early: Option<Early>,
+) -> Result<BodyStats, String> {
+    let mut early = early;
     let mut total = BodyStats::default();
     let mut from = 0;
     for _ in 0..MAX_NESTING {
@@ -104,7 +161,7 @@ pub fn expand_all(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>) -> Result<
         // Leaves found later can only sit in what this round appends.
         from = ex.arena.len();
         let t = std::time::Instant::now();
-        let st = expand_round(ex, syn, gpu, &leaves)?;
+        let st = expand_round(ex, syn, gpu, &leaves, early.take())?;
         if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
             eprintln!(
                 "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms ({})",

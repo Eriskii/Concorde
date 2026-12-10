@@ -21,6 +21,30 @@ use std::rc::Rc;
 const RUST_SRC: &str = env!("CONCORDE_RUST_SRC");
 const RUSTC_COMMIT: &str = env!("CONCORDE_RUSTC_COMMIT");
 
+/// Pushes `at + i` for every newline `s[i]`, eight bytes at a time (a file is scanned once per lowering context, and
+/// the shards scan megabytes).
+fn newlines(s: &[u8], at: u32, out: &mut Vec<u32>) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let (chunks, tail) = s.as_chunks::<8>();
+    let mut i = 0u32;
+    for c in chunks {
+        let x = u64::from_le_bytes(*c) ^ (ONES * b'\n' as u64);
+        // A byte of `x` is zero exactly where `c` has a newline; this marks the high bit of exactly those bytes.
+        let mut z = !(((x & !HIGH) + !HIGH) | x) & HIGH;
+        while z != 0 {
+            out.push(at + i + z.trailing_zeros() / 8);
+            z &= z - 1;
+        }
+        i += 8;
+    }
+    for (k, &b) in tail.iter().enumerate() {
+        if b == b'\n' {
+            out.push(at + i + k as u32);
+        }
+    }
+}
+
 impl Cx<'_> {
     /// Whether instances of `def` take the hidden caller location: the attribute on the fn, or (inherited, as in
     /// rustc) on the trait method an impl method implements (`SliceIndex::index`).
@@ -81,9 +105,7 @@ impl Cx<'_> {
             Some(l) => l.clone(),
             None => {
                 let mut v = vec![lo as u32];
-                v.extend(
-                    base[lo..hi].iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| (lo + i + 1) as u32),
-                );
+                newlines(&base[lo..hi], lo as u32 + 1, &mut v);
                 let v = Rc::new(v);
                 self.line_starts.insert(f as u32, v.clone());
                 v
@@ -166,5 +188,28 @@ impl Fx<'_, '_, '_> {
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn newlines_equal_a_byte_scan() {
+        // Every byte value around newlines, every alignment of the input and of its tail.
+        let mut s: Vec<u8> = (0..=255u8).collect();
+        s.extend(b"\n\n\x0a\x8a\x0b\x09\n");
+        for k in 0..300 {
+            s.push(if k % 7 == 0 { b'\n' } else { (k * 37 % 251) as u8 });
+        }
+        for lo in 0..16 {
+            for hi in s.len() - 16..=s.len() {
+                let t = &s[lo..hi];
+                let mut fast = vec![];
+                super::newlines(t, 5, &mut fast);
+                let slow: Vec<u32> =
+                    t.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| 5 + i as u32).collect();
+                assert_eq!(fast, slow, "lo {lo} hi {hi}");
+            }
+        }
     }
 }

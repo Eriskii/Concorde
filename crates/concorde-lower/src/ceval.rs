@@ -4,7 +4,9 @@
 //!
 //! A const is evaluated by lowering its initializer instance (and everything it calls) into a scratch module with
 //! the ordinary lowering, then running it with the IR interpreter (`interp.rs`). The per-module state of `Cx` (the
-//! instance table, worklist, rodata and data interning) is set aside meanwhile, so evaluation can nest.
+//! instance table, worklist, rodata and data interning) is set aside meanwhile, so evaluation can nest. Scratch modules
+//! and interpreter stacks are reused (`Scratch`), and an anonymous const that does not use its owner's generic
+//! arguments is evaluated once, not once per instance of the owner.
 
 use crate::R;
 use crate::abi::Abi;
@@ -12,8 +14,11 @@ use crate::cx::Cx;
 use crate::fx::Fx;
 use crate::inst::Key;
 use crate::interp::{Interp, Outcome, State};
-use concorde_codegen::ir::{Caps, ModuleBuf};
-use concorde_ty::consts::{CONST_TAG, ck, ty};
+use concorde_check::ast::k;
+use concorde_check::typed::TypedBody;
+use concorde_codegen::ir::{Caps, ModuleBuf, Op};
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::{CONST_TAG, ck, tf, ty};
 use concorde_ty::solve_cpu::Instance;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
@@ -29,6 +34,34 @@ pub const ANON: u32 = 2;
 pub const SIG_ANON: u32 = 3;
 /// `args[0]` of an `ANON_CONST` instance with this bit names a signature const (a header node), else a body node.
 pub const SIG_BIT: u32 = 1 << 31;
+
+/// What const evaluation keeps in a `Cx` from one evaluation to the next. A new scratch module (Metal buffers) and
+/// interpreter stack (8 MiB) per evaluation cost more than most evaluations: the kernel's VM work behind allocating
+/// and freeing them is contended between the lowering shards.
+#[derive(Default)]
+pub struct Scratch {
+    /// Finished scratch modules, emptied (`recycle`).
+    modules: Vec<ModuleBuf>,
+    /// Interpreter stacks, zeroed (`State::take_stack`).
+    stacks: Vec<Vec<u8>>,
+    /// Whether the anonymous const `(owner, node)` uses its owner's generic arguments (`anon_is_generic`).
+    generic: FxMap<(u32, u32), bool>,
+}
+
+/// `m` as `ModuleBuf::new` makes it: no ops, functions, blocks or data, and the used parts of its tables zero.
+fn recycle(mut m: ModuleBuf) -> ModuleBuf {
+    m.ops.as_mut_slice()[..m.n_ops].fill(Op::default());
+    m.func_first_op.as_mut_slice()[..m.n_funcs].fill(0);
+    m.block_first_op.as_mut_slice()[..m.n_blocks].fill(0);
+    (m.n_ops, m.n_funcs, m.n_blocks, m.entry_func, m.bound_words, m.tbss_len) = (0, 0, 0, 0, 0, 0);
+    m.rodata.clear();
+    m.data.clear();
+    m.imports.clear();
+    m.relocs.clear();
+    m.tlvs.clear();
+    m.tdata.clear();
+    m
+}
 
 /// `Cx` state that belongs to one module.
 #[derive(Default)]
@@ -66,11 +99,57 @@ impl Cx<'_> {
         self.eval_key(Key::item(d, a), t)
     }
 
-    /// The bytes of the anonymous const at `node` of `owner`'s body, of type `t`, with the owner's `args`.
+    /// The bytes of the anonymous const at `node` of `owner`'s body, of type `t`, with the owner's `args` (dropped
+    /// when the const does not use them, so that every instance of the owner shares one evaluation).
     pub fn eval_anon(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<Vec<u8>>> {
         let mut a = vec![node];
-        a.extend_from_slice(args);
+        if !args.is_empty() {
+            let generic = match self.ceval.generic.get(&(owner, node)) {
+                Some(&g) => g,
+                None => {
+                    let g = self.anon_is_generic(owner, node);
+                    self.ceval.generic.insert((owner, node), g);
+                    g
+                }
+            };
+            if generic {
+                a.extend_from_slice(args);
+            }
+        }
         self.eval_key(Key { kind: crate::inst::kind::ANON_CONST, def: owner, args: a }, t)
+    }
+
+    /// Whether the anonymous const at `node` of `owner` (a body node, or `SIG_BIT |` a signature's `ARRAY_LEN` node)
+    /// uses the owner's generic arguments: a node type, callee argument or coercion target with a generic parameter or
+    /// an anonymous const in it, a const parameter's value, or a closure. If not, it lowers to the same code with any
+    /// arguments (`atomic_compare_exchange::<T>` names its orderings as `{ AO::Relaxed }`: 30 such consts, for each
+    /// `T`). A body that cannot be read counts as generic (its evaluation reports why).
+    fn anon_is_generic(&mut self, owner: u32, node: u32) -> bool {
+        let (tb, node) = if node & SIG_BIT != 0 {
+            let Ok(tb) = self.sig_const_body(owner, node & !SIG_BIT) else { return true };
+            let blk = tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK);
+            let Some(blk) = blk else { return true };
+            (tb, blk)
+        } else {
+            let Ok(tb) = self.body_of(owner) else { return true };
+            (tb, node)
+        };
+        let tb: &TypedBody = &tb;
+        let (b, w, tcx) = (&tb.body, self.w, &self.lc.tcx.solver.tcx);
+        let generic = |t: u32| uses_generics(tcx, t);
+        if node as usize >= b.kind.len() {
+            return true;
+        }
+        (node..b.end(node)).any(|n| {
+            let i = n as usize;
+            let r = b.res[i];
+            b.kind[i] == k::E_CLOSURE
+                || tb.ty.get(i).is_some_and(|&t| generic(t))
+                || tb.pexp.get(i).is_some_and(|&t| generic(t))
+                || tb.callee.get(&n).is_some_and(|(_, a)| a.iter().any(|&t| generic(t)))
+                || tb.coerce_to.get(&n).is_some_and(|&t| generic(t))
+                || (res::class(r) == res::DEF && w.kind(res::payload(r)) == dk::CONST_PARAM)
+        })
     }
 
     /// The checked body of a signature's anonymous const (checked before lowering: `Session::sig_consts`).
@@ -97,16 +176,22 @@ impl Cx<'_> {
             return Err(format!("const evaluation cycle (or nesting too deep) at {}", self.path(def)));
         }
         let tl = self.tl(t)?;
-        let mut m = ModuleBuf::new(self.prov.refs.ctx, Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 })?;
+        let mut m = match self.ceval.modules.pop() {
+            Some(m) => m,
+            None => ModuleBuf::new(self.prov.refs.ctx, Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 })?,
+        };
         let mut st = ModState::default();
         self.swap_state(&mut st);
         // The scratch module lowers everything the run calls itself: no other shard's copy exists in it.
         let owners = self.owners.take();
         self.const_active.push(ckey.clone());
-        let r = self.eval_in(&mut m, key, &tl);
+        // A panic of the lowerer (caught per function by the worklist) must not leave the scratch state in place.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_in(&mut m, key, &tl)));
         self.const_active.pop();
         self.owners = owners;
         self.swap_state(&mut st);
+        self.ceval.modules.push(recycle(m));
+        let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
         let v = Rc::new(r.map_err(|e| format!("evaluating a const of {}: {e}", self.path(def)))?);
         self.const_vals.insert(ckey, v.clone());
         Ok(v)
@@ -118,19 +203,31 @@ impl Cx<'_> {
         let f = self.func_id(m, key);
         let n = tl.size as usize;
         let abi = Abi::of(tl);
-        let mut st = State::new(f.0, &[]);
+        let state = |mem: Option<Vec<u8>>, args: &[u64]| match mem {
+            Some(mem) => State::with_stack(f.0, args, mem),
+            None => State::new(f.0, args),
+        };
+        let mut st = state(self.ceval.stacks.pop(), &[]);
         let ret = if abi == Abi::Ind {
             let p = st.alloc_stack(n);
-            st = State::new(f.0, &[p]);
+            st = state(Some(st.take_stack()), &[p]);
             let _ = st.alloc_stack(n);
             Some(p)
         } else {
             None
         };
+        let r = self.run(m, &mut st, abi, ret, n);
+        self.ceval.stacks.push(st.take_stack());
+        r
+    }
+
+    /// Runs the evaluation in `st` to its end, lowering what it calls; `ret` is the result's place when it returns by
+    /// pointer, `n` its size.
+    fn run(&mut self, m: &mut ModuleBuf, st: &mut State, abi: Abi, ret: Option<u64>, n: usize) -> R<Vec<u8>> {
         let mut lowered: std::collections::HashSet<u32> = std::collections::HashSet::new();
         loop {
             let ready = |g: u32| lowered.contains(&g);
-            let out = Interp::new(m, &mut st, &ready).run()?;
+            let out = Interp::new(m, st, &ready).run()?;
             match out {
                 Outcome::Need(g) => {
                     // Functions of the scratch module are declared in worklist order.
@@ -146,7 +243,7 @@ impl Cx<'_> {
                         (Abi::Zst, _) => vec![],
                         (_, Some(p)) => {
                             let ready = |g: u32| lowered.contains(&g);
-                            Interp::new(m, &mut st, &ready).bytes(p, n)?
+                            Interp::new(m, st, &ready).bytes(p, n)?
                         }
                         _ => {
                             let mut b = x0.to_le_bytes().to_vec();
@@ -311,6 +408,27 @@ impl Cx<'_> {
         let t = replace_arrays(self.tcx(), decl, &map, &mut next);
         self.mono(t, args)
     }
+}
+
+/// Whether `t` mentions a generic parameter or an anonymous const (whose value `eval_consts` takes with the instance's
+/// arguments). An id that is not a type of the interner counts as generic.
+fn uses_generics(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
+    if t == 0 || t == u32::MAX {
+        return false;
+    }
+    if t & CONST_TAG == 0 && t as usize >= tcx.ents.len() {
+        return true;
+    }
+    if tcx.arg_flags(t) & tf::HAS_PARAM != 0 {
+        return true;
+    }
+    if t & CONST_TAG != 0 {
+        let l = tcx.list(t & !CONST_TAG);
+        return l.len() == 4 && l[0] == ck::UNEVAL && matches!(l[3] & 3, ANON | SIG_ANON);
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    kids.into_iter().any(|c| uses_generics(tcx, c))
 }
 
 fn array_types(tcx: &concorde_ty::solve_cpu::Tcx, t: u32, out: &mut Vec<u32>) {

@@ -65,6 +65,17 @@ pub struct Env {
     pub clauses: Vec<Clause>,
 }
 
+/// The clauses of env `id` (see `Solver::envs`): a free function over the two tables, so callers keep their other
+/// fields borrowable.
+#[inline]
+pub(crate) fn env_clauses<'a>(w: &'a World, own: &'a [Env], id: u32) -> &'a [Clause] {
+    match (id as usize).checked_sub(1) {
+        None => &[],
+        Some(i) if i < w.envs.len() => &w.envs[i],
+        Some(i) => &own[i - w.envs.len()].clauses,
+    }
+}
+
 /// The result of a root goal. `vars[k]` is the caller's variable that canonical variable `k` stands for.
 #[derive(Clone, Debug)]
 pub struct Solution {
@@ -85,8 +96,11 @@ pub struct Solver<'w> {
     /// The opaque env and the canonical form are functions of those arguments, and finished root nodes stay cached,
     /// so a repeated root goal skips both (most root goals are root-cache hits).
     pub(crate) raw: FxMap<[u32; 7], (u32, Vec<u32>)>,
+    /// Param envs this solver added (`add_env`). Env ids: 0 is the empty env, `1..=w.envs.len()` the world's envs
+    /// (read in place: copying ~8k envs per solver cost ~3.6 ms), then these.
     pub(crate) envs: Vec<Env>,
     pub(crate) want: Vec<u32>,
+    /// Envs of defs this solver built (`env_of_def`; the world's `env_of` is looked up first).
     pub(crate) def_envs: FxMap<u32, u32>,
     pub(crate) opaque_envs: FxMap<(u32, u32), u32>,
     cur_root: u32,
@@ -106,9 +120,9 @@ impl<'w> Solver<'w> {
             nodes: Vec::new(),
             cache: FxMap::default(),
             raw: FxMap::default(),
-            envs: std::iter::once(Env::default()).chain(w.envs.iter().map(|c| Env { clauses: c.clone() })).collect(),
+            envs: Vec::new(),
             want: Vec::new(),
-            def_envs: w.env_of.iter().map(|(&d, &e)| (d, e + 1)).collect(),
+            def_envs: FxMap::default(),
             opaque_envs: FxMap::default(),
             cur_root: 0,
             last_taint: crate::consts::NONE,
@@ -140,7 +154,7 @@ impl<'w> Solver<'w> {
 
     pub fn add_env(&mut self, clauses: Vec<Clause>) -> u32 {
         self.envs.push(Env { clauses });
-        self.envs.len() as u32 - 1
+        (self.w.envs.len() + self.envs.len()) as u32
     }
 
     /// Every goal created so far with its answer (debugging).

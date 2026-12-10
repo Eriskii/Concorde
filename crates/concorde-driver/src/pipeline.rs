@@ -303,9 +303,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let mut m = m;
     let t = Instant::now();
     let mut rejected = crate::codegen::check_imports(&mut m, &ls, cfg.keep_going)?;
-    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, cfg.keep_going)?);
+    let t_imports = ms(t);
+    let mut runs = vec![];
+    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, cfg.keep_going, &mut runs)?);
     sc.take_rejected(&rejected, &ls);
     sc.stage("codegen + link + sign (cpu)", ms(t));
+    sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
+    for (i, r) in runs.iter().enumerate() {
+        sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);
+    }
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
     // The process ends here: freeing the world, the tables and the module would cost ~18 ms (std hello world).
     std::mem::forget((m, p.facts, p.sworld, dump));

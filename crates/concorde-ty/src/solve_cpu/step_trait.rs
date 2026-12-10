@@ -45,7 +45,10 @@ impl Solver<'_> {
                 a.binds = self.header_binds(&st, ng);
             }
             CandKind::Env => {
-                let Clause::Trait { args, .. } = self.envs[env as usize].clauses[c.id as usize] else { return Some(a) };
+                let Clause::Trait { args, .. } = super::solver::env_clauses(self.w, &self.envs, env)[c.id as usize]
+                else {
+                    return Some(a);
+                };
                 let mut st = UState::new(0);
                 unify_args(&self.tcx, self.tcx.list(args), goal, &mut st, true);
                 a.binds = self.header_binds(&st, ng);

@@ -14,7 +14,7 @@ use crate::R;
 use crate::canon::{Prefix, canon_key};
 use crate::cx::Cx;
 use crate::inst::Key;
-use crate::merge::{self, Appendix, Base, FnRec};
+use crate::merge::{self, Appendix, Base, FnRec, Merger};
 use crate::worklist::{Drain, Opts, Stats, Stub, describe, is_user};
 use concorde_check::facts::Facts;
 use concorde_check::session::{Provider, Session};
@@ -54,54 +54,71 @@ struct Job<'a> {
     owners: &'a FxMap<u32, u32>,
     index: u32,
     roots: Vec<u32>,
-    m: ModuleBuf,
+    /// The base module (phase A's), which the shard copies into a module of capacity `caps` (in its thread).
+    base: &'a ModuleBuf,
+    ctx: &'a concorde_gpu::MetalContext,
+    caps: Caps,
 }
 
 // SAFETY: a job moves to one shard thread and is used only there. What it shares with the other shards (facts, solver
-// world, dump and the GPU buffers it views, expander arena, typed bodies behind `Arc`, the phase-A state it copies) is
-// only read during phase B; its module is its own (Metal buffer retain counts are atomic).
+// world, dump and the GPU buffers it views, expander arena, typed bodies behind `Arc`, the phase-A state and base module
+// it copies) is only read during phase B; its module is its own (Metal buffer retain counts are atomic, and the device
+// allocates from any thread).
 unsafe impl Send for Job<'_> {}
+
+/// Names and user flags of functions, by function id.
+type Names = Vec<(u32, String, bool)>;
 
 struct Out {
     app: Appendix,
     st: Stats,
     /// Names and user flags of the shard's new functions, by shard function id.
-    names: Vec<(u32, String, bool)>,
+    names: Names,
 }
 
 // SAFETY: as for `Job`: the module and everything else in it belong to this shard alone.
 unsafe impl Send for Out {}
 
-/// Contiguous ranges of `roots` with about equal total weight.
-fn partition(roots: &[u32], weight: impl Fn(u32) -> usize, shards: usize) -> Vec<Vec<u32>> {
-    let total: usize = roots.iter().map(|&d| weight(d)).sum();
+/// Contiguous ranges of `roots` with about equal total weight (the weights computed on `threads` threads).
+fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize, threads: usize) -> Vec<Vec<u32>> {
+    let chunk = roots.len().div_ceil(threads.max(1)).max(1);
+    let weights: Vec<usize> = std::thread::scope(|s| {
+        let hs: Vec<_> =
+            roots.chunks(chunk).map(|c| s.spawn(|| c.iter().map(|&d| weight(d)).collect::<Vec<usize>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().expect("weights")).collect()
+    });
+    let total: usize = weights.iter().sum();
     let per = total.div_ceil(shards.max(1)).max(1);
     let mut out = vec![vec![]];
     let mut acc = 0;
-    for &d in roots {
+    for (&d, &w) in roots.iter().zip(&weights) {
         if acc >= per && out.len() < shards {
             out.push(vec![]);
             acc = 0;
         }
-        acc += weight(d);
+        acc += w;
         out.last_mut().unwrap().push(d);
     }
     out
 }
 
-fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
-    let t0 = std::time::Instant::now();
-    let base = Base::of(&j.m);
-    let base_statics = j.phase.static_list.len();
-    let ph = j.phase;
-    let hcx = HeaderCx::with_table(j.dump, j.w, ph.tcx.clone(), ph.table.clone());
-    let t_setup = t0.elapsed().as_secs_f64() * 1e3;
-    let mut m = j.m;
-    let mut cx = Cx {
-        f: j.f,
-        w: j.w,
-        sess: j.sess,
-        prov: j.prov,
+/// A lowering context started from the state `ph` (a shard's; phase A's when it runs beside the shards): copies of the
+/// instance table, worklist, statics, vtables, strings, interner and ADT table, with fresh caches.
+fn start_cx<'a>(
+    f: &'a Facts,
+    w: &'a World,
+    sess: Session<'a>,
+    prov: Provider<'a>,
+    dump: &'a Dump<'a>,
+    ph: &Phase<'_>,
+    owners: Option<(&'a FxMap<u32, u32>, u32)>,
+) -> Cx<'a> {
+    let hcx = HeaderCx::with_table(dump, w, ph.tcx.clone(), ph.table.clone());
+    Cx {
+        f,
+        w,
+        sess,
+        prov,
         lc: LayoutCx::new(hcx),
         tls: FxMap::default(),
         nd: FxMap::default(),
@@ -125,9 +142,20 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
         shapes_seen: Default::default(),
         bodies: 0,
         check_ms: 0.0,
-        owners: Some((j.owners, j.index)),
+        owners,
         ext_funcs: vec![],
-    };
+        ceval: Default::default(),
+    }
+}
+
+fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
+    let t0 = std::time::Instant::now();
+    let mut m = merge::fork(j.ctx, j.base, j.caps)?;
+    let base = Base::of(&m);
+    let base_statics = j.phase.static_list.len();
+    let ph = j.phase;
+    let mut cx = start_cx(j.f, j.w, j.sess, j.prov, j.dump, ph, Some((j.owners, j.index)));
+    let t_setup = t0.elapsed().as_secs_f64() * 1e3;
     let mut st = Stats::default();
     let mut dr =
         Drain { qi: cx.queue.len(), statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::new() };
@@ -192,8 +220,12 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     Ok(Out { app: Appendix { m, statics, funcs }, st, names })
 }
 
-/// Lowers `roots` in `opts.shards` shards started from the phase-A state in `cx` and `m`, and merges their modules into
-/// `m`. Adds the shards' counts, stubs and roots to `st`; returns the names of the new functions (merged ids).
+/// Lowers `opts.roots` in `opts.shards` shards started from the state in `cx` and `m` (`main` and the
+/// `#[panic_handler]` declared, nothing lowered) while this thread runs phase A (`dr`) in a context of its own started
+/// from the same state, then merges the shards' modules after phase A's in `m`; `cx` is left with phase A's state. A
+/// root phase A lowered is lowered by its owner too, and a generic instance phase A and a shard both need by both: the
+/// merge keeps phase A's copies. Adds phase A's and the shards' counts, stubs and roots to `st`; returns the names of
+/// the shards' new functions (merged ids) and the time phase A took.
 pub(crate) fn phase_b<'a>(
     cx: &mut Cx<'a>,
     m: &mut ModuleBuf,
@@ -201,11 +233,24 @@ pub(crate) fn phase_b<'a>(
     ctx: &concorde_gpu::MetalContext,
     opts: &Opts,
     st: &mut Stats,
-) -> R<Vec<(u32, String, bool)>> {
+    dr: &mut Drain,
+) -> R<(Names, f64)> {
     let t0 = std::time::Instant::now();
     let base = Base::of(m);
+    // What the shards copy, apart from `m`, which phase A writes meanwhile.
+    let bm = merge::fork(ctx, m, Caps { ops: base.ops.max(1), funcs: base.funcs.max(1), blocks: base.blocks.max(1) })?;
     let typed = cx.sess.typed.clone();
-    let parts = partition(&opts.roots, |d| typed.get(&d).map_or(1, |tb| tb.body.len().max(1)), opts.shards);
+    // A root's weight: its typed nodes plus those of the generic fns it calls (once each). Generic instances are most
+    // of what makes a shard slow (std's range: 38 of its 61 ms), and the plain node count put 2-3x more work in it than
+    // in others; this roughly halves that excess.
+    let weight = |d: u32| -> usize {
+        let Some(tb) = typed.get(&d) else { return 1 };
+        let mut callees: Vec<u32> = tb.callee.values().filter(|(_, a)| !a.is_empty()).map(|(c, _)| *c).collect();
+        callees.sort_unstable();
+        callees.dedup();
+        tb.body.len().max(1) + callees.iter().filter_map(|c| typed.get(c)).map(|t| t.body.len()).sum::<usize>()
+    };
+    let parts = partition(&opts.roots, weight, opts.shards, opts.threads);
     let mut owners: FxMap<u32, u32> = FxMap::default();
     for (i, p) in parts.iter().enumerate() {
         owners.extend(p.iter().map(|&d| (d, i as u32)));
@@ -227,21 +272,24 @@ pub(crate) fn phase_b<'a>(
         locs: &cx.locs,
     };
     let mut jobs = vec![];
+    let (bm, owners, prefix) = (&bm, &owners, Prefix::of(phase.tcx));
     for (i, roots) in parts.into_iter().enumerate() {
-        let m = merge::fork(ctx, m, caps)?;
-        let (owners, index) = (&owners, i as u32);
         let sess = cx.sess.share();
-        jobs.push(Some(Job { f: cx.f, w: cx.w, dump, sess, prov: cx.prov, phase: &phase, owners, index, roots, m }));
+        let (f, w, prov, phase, index) = (cx.f, cx.w, cx.prov, &phase, i as u32);
+        jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, roots, base: bm, ctx, caps }));
     }
     let t_jobs = t0.elapsed().as_secs_f64() * 1e3;
-    // Shards are taken by the threads as they go; results are kept by shard index, so the merge order is fixed.
+    // Shards are taken by the threads as they go; results are kept by shard index, so the merge order is fixed. This
+    // thread lays out each shard as soon as it and every earlier one are done (`Merger::add`), while later ones run.
     let n = jobs.len();
     let jobs = std::sync::Mutex::new(jobs);
     let outs: std::sync::Mutex<Vec<Option<R<Out>>>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (done, next) = (std::sync::Condvar::new(), std::sync::atomic::AtomicUsize::new(0));
+    let (mut planned, mut err): (Vec<Out>, Option<String>) = (vec![], None);
+    let (mut t_a, mut t_last, mut cxa, mut merger) = (0.0, 0.0, None, None);
     std::thread::scope(|s| {
         for _ in 0..opts.threads.clamp(1, n) {
-            let (jobs, outs, next) = (&jobs, &outs, &next);
+            let (jobs, outs, next, done) = (&jobs, &outs, &next, &done);
             std::thread::Builder::new()
                 .stack_size(512 << 20)
                 .spawn_scoped(s, move || {
@@ -254,28 +302,69 @@ pub(crate) fn phase_b<'a>(
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(j, opts)))
                             .unwrap_or_else(|_| Err("lowering shard panicked".into()));
                         outs.lock().unwrap()[i] = Some(r);
+                        done.notify_all();
                     }
                 })
                 .expect("lowering shard thread");
         }
+        // Phase A, on this thread; its module is `m` itself, laid out before every shard's.
+        let mut a = start_cx(cx.f, cx.w, cx.sess.share(), cx.prov, dump, &phase, None);
+        if let Err(e) = dr.run(&mut a, m, opts, st) {
+            err = Some(e);
+        }
+        (st.reach_funcs, st.reach_statics) = (a.queue.len(), a.static_list.len());
+        t_a = t0.elapsed().as_secs_f64() * 1e3;
+        let mg = merger.insert(Merger::new(m, base));
+        let tcx = &a.lc.tcx.solver.tcx;
+        let keys = a.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs);
+        mg.seed(
+            keys.filter_map(|(k, f)| Some((canon_key(tcx, prefix, k)?, f.0))),
+            a.static_list.iter().map(|&(def, off, _)| (def, off)),
+        );
+        cxa = Some(a);
+        for i in 0..n {
+            let mut g = outs.lock().unwrap();
+            let r = loop {
+                match g[i].take() {
+                    Some(r) => break r,
+                    None => g = done.wait(g).unwrap(),
+                }
+            };
+            drop(g);
+            t_last = t0.elapsed().as_secs_f64() * 1e3;
+            match r {
+                Ok(mut o) if err.is_none() => {
+                    if let Err(e) = mg.add(&mut o.app) {
+                        err = Some(e);
+                    }
+                    planned.push(o);
+                }
+                Ok(_) => {}
+                Err(e) => err = err.take().or(Some(e)),
+            }
+        }
     });
-    let outs: Vec<R<Out>> = outs.into_inner().unwrap().into_iter().map(|o| o.expect("shard result")).collect();
-    let outs: Vec<Out> = outs.into_iter().collect::<R<Vec<_>>>()?;
-    type Rest = (Stats, Vec<(u32, String, bool)>);
-    let (apps, rest): (Vec<Appendix>, Vec<Rest>) = outs.into_iter().map(|o| (o.app, (o.st, o.names))).unzip();
+    if let Some(e) = err {
+        return Err(e);
+    }
+    type Rest = (Stats, Names);
+    let (apps, rest): (Vec<Appendix>, Vec<Rest>) = planned.into_iter().map(|o| (o.app, (o.st, o.names))).unzip();
     let t_run = t0.elapsed().as_secs_f64() * 1e3;
-    let shifts = merge::merge(m, base, &apps)?;
+    let shifts = merger.expect("merger").finish(m, &apps)?;
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
-            "[shards] jobs ready {t_jobs:.1} ms, shards done {t_run:.1} ms, merged {:.1} ms",
+            "[shards] jobs ready {t_jobs:.1} ms, phase A done {t_a:.1} ms, last shard done {t_last:.1} ms, laid out \
+             {t_run:.1} ms, merged {:.1} ms",
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
-    let mut new_statics: std::collections::HashSet<u32> = Default::default();
+    // From here on `cx` is phase A's context (the one it replaces is only the starting state: not worth freeing).
+    std::mem::forget(std::mem::replace(cx, cxa.expect("phase A context")));
+    let mut statics: std::collections::HashSet<u32> = cx.static_list.iter().map(|s| s.0).collect();
     for a in &apps {
-        new_statics.extend(a.statics.iter().filter(|s| (s.1 as usize) >= base.data).map(|s| s.0));
+        statics.extend(a.statics.iter().filter(|s| (s.1 as usize) >= base.data).map(|s| s.0));
     }
-    st.all_statics = cx.static_list.len() + new_statics.len();
+    st.all_statics = statics.len();
     // The shards' modules are merged: their Metal buffers are no longer needed, but freeing them is not worth the time.
     std::mem::forget(apps);
     let mut names = vec![];
@@ -309,5 +398,5 @@ pub(crate) fn phase_b<'a>(
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!("[shards] functions left out of the merge, by class: {by_class:?}");
     }
-    Ok(names)
+    Ok((names, t_a))
 }

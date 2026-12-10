@@ -113,10 +113,10 @@ impl Solver<'_> {
                 }
                 CandKind::Env => {
                     self.mark(super::probe::rf::ENV_CAND);
-                    let n_env = self.envs[env as usize].clauses.len() as u32;
+                    let n_env = super::solver::env_clauses(self.w, &self.envs, env).len() as u32;
                     self.tick(super::probe::unit::ENV, n_env);
                     let mut found = None;
-                    for c in self.envs[env as usize].clauses.clone() {
+                    for c in super::solver::env_clauses(self.w, &self.envs, env).to_vec() {
                         if let Clause::Proj { item: it, args: a, term } = c {
                             if it == item && unify_args(&self.tcx, self.tcx.list(a), &args, &mut UState::new(0), true) {
                                 found = Some(term);
@@ -271,7 +271,7 @@ impl Solver<'_> {
     /// Does the environment contain `ty: Sized`?
     pub(crate) fn env_has_sized(&self, env: u32, ty: u32) -> bool {
         let sized = self.w.lang_def[super::consts::lk::SIZED as usize - 1];
-        self.envs[env as usize].clauses.iter().any(|c| {
+        super::solver::env_clauses(self.w, &self.envs, env).iter().any(|c| {
             matches!(*c, Clause::Trait { trait_def, args }
                 if trait_def == sized && self.tcx.list(args).first() == Some(&ty))
         })

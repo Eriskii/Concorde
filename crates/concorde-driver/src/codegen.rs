@@ -9,6 +9,9 @@ use concorde_codegen::opcodes::{OP_CALLEXT, OP_TRAP, TY_I8};
 use concorde_lower::Stats;
 use std::ffi::CString;
 
+/// Threads that look the imports up in libSystem.
+const IMPORT_THREADS: usize = 8;
+
 /// Code generation runs before giving up (every run stubs all the functions the previous one rejected).
 const MAX_RUNS: usize = 4;
 
@@ -17,12 +20,30 @@ pub struct Rejected {
     pub reason: String,
 }
 
-/// The function that contains op `n`, and the end of its op run.
-fn func_of(m: &ModuleBuf, n: u32) -> (usize, usize) {
-    let fo = &m.func_first_op.as_slice()[..m.n_funcs];
-    let f = (0..m.n_funcs).filter(|&f| fo[f] <= n).max_by_key(|&f| fo[f]).unwrap_or(0);
-    let end = (0..m.n_funcs).map(|g| fo[g] as usize).filter(|&x| x > fo[f] as usize).min().unwrap_or(m.n_ops);
-    (f, end)
+/// Functions by first op, to find the function of an op (`func_of`).
+struct ByFirstOp {
+    /// `(first op, function)`, sorted.
+    starts: Vec<(u32, usize)>,
+    n_ops: usize,
+}
+
+impl ByFirstOp {
+    fn new(m: &ModuleBuf) -> ByFirstOp {
+        let fo = &m.func_first_op.as_slice()[..m.n_funcs];
+        let mut starts: Vec<(u32, usize)> = fo.iter().enumerate().map(|(f, &o)| (o, f)).collect();
+        starts.sort_unstable();
+        ByFirstOp { starts, n_ops: m.n_ops }
+    }
+
+    /// The function that contains op `n` (of those starting at or before it, the last to start, the highest id among
+    /// equal starts), and the end of its op run (the next larger start).
+    fn func_of(&self, n: u32) -> (usize, usize) {
+        let s = &self.starts;
+        let i = s.partition_point(|&(o, _)| o <= n);
+        let Some(&(first, f)) = i.checked_sub(1).map(|i| &s[i]) else { return (0, self.n_ops) };
+        let j = s.partition_point(|&(o, _)| o <= first);
+        (f, s.get(j).map_or(self.n_ops, |&(o, _)| o as usize))
+    }
 }
 
 fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize) {
@@ -38,15 +59,19 @@ fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize) {
 fn missing_imports(m: &ModuleBuf) -> Vec<bool> {
     let lib = CString::new("/usr/lib/libSystem.B.dylib").unwrap();
     // SAFETY: libSystem is loaded in every process; RTLD_NOLOAD only returns a handle to it.
-    let h = unsafe { libc::dlopen(lib.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LAZY) };
-    m.imports
-        .iter()
-        .map(|name| {
-            let Ok(c) = CString::new(name.strip_prefix('_').unwrap_or(name)) else { return true };
-            // SAFETY: a symbol lookup in a loaded image.
-            !h.is_null() && unsafe { libc::dlsym(h, c.as_ptr()) }.is_null()
-        })
-        .collect()
+    let h = unsafe { libc::dlopen(lib.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LAZY) } as usize;
+    let missing = |name: &String| {
+        let Ok(c) = CString::new(name.strip_prefix('_').unwrap_or(name)) else { return true };
+        // SAFETY: a symbol lookup in a loaded image.
+        h != 0 && unsafe { libc::dlsym(h as *mut libc::c_void, c.as_ptr()) }.is_null()
+    };
+    // A lookup that misses searches every library libSystem re-exports (~8 us); thousands of them run on threads.
+    let chunk = m.imports.len().div_ceil(IMPORT_THREADS).max(64);
+    std::thread::scope(|s| {
+        let hs: Vec<_> =
+            m.imports.chunks(chunk).map(|c| s.spawn(move || c.iter().map(missing).collect::<Vec<bool>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().expect("import lookups")).collect()
+    })
 }
 
 /// Stubs every function that calls an import libSystem lacks, and binds those imports to `abort`.
@@ -80,25 +105,36 @@ pub fn check_imports(m: &mut ModuleBuf, ls: &Stats, keep_going: bool) -> Result<
     Ok(out)
 }
 
-/// Compiles `m` to `out`, stubbing rejected functions (user functions only when `keep_going`).
-pub fn compile(m: &mut ModuleBuf, out: &str, ls: &Stats, keep_going: bool) -> Result<Vec<Rejected>, String> {
+/// Compiles `m` to `out`, stubbing rejected functions (user functions only when `keep_going`). Pushes the wall ms of
+/// each back-end run to `runs`.
+pub fn compile(
+    m: &mut ModuleBuf,
+    out: &str,
+    ls: &Stats,
+    keep_going: bool,
+    runs: &mut Vec<f64>,
+) -> Result<Vec<Rejected>, String> {
     let mut rejected = vec![];
     let be = CpuBackend::new();
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
     // compile, so a second run normally succeeds (a third covers a function pushed out of range by the first stubs).
     for _ in 0..MAX_RUNS {
         let _ = std::fs::remove_file(out);
-        let bad = match be.compile_collect(m, out) {
+        let t = std::time::Instant::now();
+        let r = be.compile_collect(m, out);
+        runs.push(t.elapsed().as_secs_f64() * 1e3);
+        let bad = match r {
             Ok(_) => return Ok(rejected),
             Err(CompileError::Other(e)) => return Err(e),
             Err(CompileError::Ops(v)) => v,
         };
         let mut done = std::collections::HashSet::new();
+        let funcs = ByFirstOp::new(m);
         for &(n, why) in &bad {
             if n as usize >= m.n_ops {
                 return Err(format!("codegen error at op {n}: {why}"));
             }
-            let (f, end) = func_of(m, n);
+            let (f, end) = funcs.func_of(n);
             if !done.insert(f) {
                 continue;
             }

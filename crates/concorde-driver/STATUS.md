@@ -29,6 +29,7 @@ fixes, in order of size:
 | large-frame retry | a retry that panicked left the 3.5 KiB small-slot reserve on for the rest of the context: later functions' slots did not fit their fields, the back end rejected them, and which ones depended on order (2,096 rejected with 8 shards, 2,687 serially) | 1,647 either way (1,610 call symbols libSystem lacks); serial and sharded lowering now give the same roots, functions and ops | `fx.rs` `lower_key` (prog's file, a small fix); codegen needs fewer passes |
 | shard balance | equal typed-node ranges: the std range took 1.75x the mean | a root also weighs the nodes of the distinct generic fns it calls: 1.42-1.47x | `shards.rs` `partition` (weights on the lowering threads, 1.2-1.9 ms "jobs ready") |
 | codegen stage | 75-110 ms: between back-end runs (~5-7 ms each) every rejected op (1,178) scanned all 54k functions twice for its own (~70 ms); 2,456 libSystem lookups on one thread (19 ms; 2,309 miss, ~8 us each) | 22-29 ms | `driver/codegen.rs`: function starts sorted once per run, binary search; lookups on 8 threads; the scoreboard shows the import check and each back-end run |
+| line starts | each context scanned every file it made a `Location` for byte by byte: 1.3-6.3 MB, 0.7-7.3 ms per shard | eight bytes per step: 0.35-1.2 ms | `caller.rs` `newlines` (prog's file; unit test against the byte scan) |
 | late body parse | one GPU batch of the 757k late tokens: ~13 ms wall, 9 ms of GPU (depth of the longest units) | the longest pieces (30% of the tokens, `CONCORDE_LATE_CPU` in percent) on the CPU twin while the GPU parses the rest: GPU 4.6 ms, 7.9-9.5 ms wall; the round's parse 22-23 -> 17-19 ms | `concorde-front/src/early.rs` (three parts assembled piece by piece; identical arena and executable at every share) |
 
 Main (ff3b837) against this branch, medians of 5 interleaved runs (min in brackets), load average 7-16:
@@ -84,7 +85,9 @@ rules 6.5, builtins 4.2, parsing macro outputs 9.4 (13 dependent rounds: 3.9, 2.
    than setup now: 24 shards summed ~337 ms of thread time against ~270 for 8 (cold layout and solver caches,
    ~4 ms per extra shard), and their output differs per count. What would remove the imbalance: lowering generic
    instances in rounds across shards, deduplicated by canonical key (also removes the ~3.9k functions lowered twice),
-   which needs keys re-interned from one shard's interner into another's.
+   which needs keys re-interned from one shard's interner into another's. 8, 10 and 12 shards on 8 threads, 5
+   interleaved runs at load 11-24: lower 70.9 / 69.4 / 66.3 ms median, inside the noise; 8 stays. A phase-B shard
+   cannot skip what phase A lowers without making its module (data, rodata, ids) depend on timing.
 5. **Lowering on the GPU:** designed in `docs/LOWER.md` ("GPU lowering"), with the per-activity profile. The CPU twin of
    the simplest kinds waits until prog's expression rules settle (it must reproduce the lowerer's slot and block
    numbering for an equality test to mean anything).

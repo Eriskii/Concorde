@@ -78,7 +78,9 @@ impl<'a> Flattener<'a> {
                 let end = s
                     .char_indices()
                     .find(|&(i, ch)| {
-                        ch.is_ascii_alphabetic() && !(matches!(ch, 'e' | 'E') && s[i + 1..].starts_with(|d: char| d.is_ascii_digit() || d == '-' || d == '+'))
+                        ch.is_ascii_alphabetic()
+                            && !(matches!(ch, 'e' | 'E')
+                                && s[i + 1..].starts_with(|d: char| d.is_ascii_digit() || d == '-' || d == '+'))
                     })
                     .map_or(s.len(), |x| x.0);
                 s[..end].parse::<f64>().unwrap_or(f64::NAN).to_bits()
@@ -148,7 +150,8 @@ impl<'a> Flattener<'a> {
         let mut r = self.ex.expansions[e as usize].root;
         let mut out = vec![];
         let a = &self.ex.arena;
-        while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i as u32 {
+        // A root of size 0 (an empty parse of the expansion) would never advance.
+        while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i as u32 && a.size[r as usize] != 0 {
             out.push(r as usize);
             r += a.size[r as usize];
         }
@@ -259,8 +262,7 @@ impl<'a> Flattener<'a> {
             self.b.suffix[me as usize] = s;
             self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
         }
-        let kids: Vec<usize> = a.children(i).collect();
-        for c in kids {
+        for c in a.children(i) {
             self.emit(c, me);
         }
         self.b.size[me as usize] = self.b.len() as u32 - me;

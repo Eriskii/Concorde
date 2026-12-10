@@ -1,5 +1,7 @@
-//! Demand-driven checking: prepare and check arbitrary fn bodies by `DefId`, on one growing interner. The mono worklist
-//! of the lowerer drives it (`ensure`), so only reachable bodies are ever parsed and typed.
+//! The typed bodies lowering reads, by `DefId`, on one growing interner. The driver checks every body of the program's
+//! crates up front (`exec::run_typed`) and hands the results over with `fill`; the session is then closed, and a def
+//! without a typed body is simply missing. `ensure` (prepare and check on demand, one wave at a time) remains for
+//! tools that check a few bodies.
 
 use crate::cx::{Chk, Lang};
 use crate::facts::Facts;
@@ -22,6 +24,8 @@ pub struct Session<'w> {
     pub waves: usize,
     pub ms: f64,
     pub prep_ms: f64,
+    /// Every body was checked up front (`fill`): `ensure` prepares nothing.
+    pub closed: bool,
 }
 
 impl<'w> Session<'w> {
@@ -38,7 +42,20 @@ impl<'w> Session<'w> {
             waves: 0,
             ms: 0.0,
             prep_ms: 0.0,
+            closed: false,
         }
+    }
+
+    /// Takes the results of a batch check (type ids already in the lowering interner) and closes the session.
+    pub fn fill(&mut self, typed: Vec<TypedBody>) {
+        self.typed.reserve(typed.len());
+        for tb in typed {
+            for c in &tb.closures {
+                self.closures.insert(c.def, (tb.def, c.node));
+            }
+            self.typed.insert(tb.def, Rc::new(tb));
+        }
+        self.closed = true;
     }
 
     /// Checks `bodies` (prepared) as one wave over `tcx` (the interner all type ids live in) and records the results.
@@ -78,10 +95,17 @@ impl Session<'_> {
     /// Prepares and checks the bodies of the fns in `defs` that are not checked yet, as one wave. Defs without a body
     /// (extern, macro-made) are remembered in `missing`.
     pub fn ensure(&mut self, tcx: &mut Tcx, prov: &mut Provider<'_>, defs: &[u32]) -> Result<(), String> {
-        let mut need: Vec<u32> = defs.iter().copied().filter(|d| !self.typed.contains_key(d) && !self.missing.contains_key(d)).collect();
+        let mut need: Vec<u32> =
+            defs.iter().copied().filter(|d| !self.typed.contains_key(d) && !self.missing.contains_key(d)).collect();
         need.sort_unstable();
         need.dedup();
         if need.is_empty() {
+            return Ok(());
+        }
+        if self.closed {
+            for d in need {
+                self.missing.insert(d, ());
+            }
             return Ok(());
         }
         let t0 = std::time::Instant::now();

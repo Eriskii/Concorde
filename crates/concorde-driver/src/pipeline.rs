@@ -1,90 +1,174 @@
-//! The stages of one build, with a wall-clock breakdown.
+//! The stages of one build, each over everything at once: the front half over the full std graph, the bodies of every
+//! linked crate parsed, expanded, flattened and resolved in one batch, type-checked in one parallel batch, every
+//! non-generic function lowered with the generic instances they need, then the CPU code generator.
 
-use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_world};
+use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
+use crate::score::Score;
+use concorde_check::exec::{Verdict, run_typed};
+use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_world};
 use concorde_check::session::{Provider, Session};
-use concorde_codegen::cpu::CpuBackend;
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_front::{Options, run};
 use concorde_load::UserCrate;
 use std::time::Instant;
 
+pub struct Cfg {
+    pub file: String,
+    pub out: String,
+    pub timings: bool,
+    pub dump_ir: bool,
+    /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
+    pub keep_going: bool,
+    pub threads: usize,
+}
+
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-pub fn build(file: &str, out: &str, timings: bool, dump_ir: bool, t0: Instant) -> Result<(), String> {
-    let mut tm: Vec<(&str, f64)> = vec![];
+/// Chunk sizes of the type checker's waves (nodes, bodies).
+const WAVE_NODES: usize = 4000;
+const WAVE_BODIES: usize = 64;
+
+pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
+    let mut sc = Score { threads: cfg.threads, ..Default::default() };
+    let r = stages(cfg, t0, &mut sc);
+    sc.total_ms = ms(t0);
+    if cfg.timings || (cfg.keep_going && r.is_err()) {
+        sc.print(&cfg.file, r.as_ref().err());
+    } else if sc.reach_stubs > 0 {
+        eprintln!(
+            "concorde: warning: {} functions reachable from main failed to compile and abort if called (--timings lists why)",
+            sc.reach_stubs
+        );
+    }
+    r
+}
+
+fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
     let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
-    let abs = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
+    let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     let name = abs.file_stem().unwrap().to_string_lossy().to_string();
     let mut opts = Options::new(&library);
+    // Everything: `core_arch` and `core_simd` are compiled like the rest.
+    opts.lazy = false;
     opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
     let t = Instant::now();
     let front = run(&opts, t0)?;
-    tm.push(("front (load..collect)", ms(t)));
-    if timings {
-        eprintln!("  front: {}", front.timings.report());
-    }
+    sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
+    sc.notes.push(format!("front: {}", front.timings.report()));
     let t = Instant::now();
     let mut world = front.into_world()?;
-    tm.push(("world", ms(t)));
+    sc.stage("world", ms(t));
 
     let t = Instant::now();
     let strips = vec![strip, format!("{}/", abs.parent().unwrap().to_string_lossy())];
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
-    let p = prepare_world(&world, &dump, &strips);
-    let src = BodySrc::new(&world)?;
-    tm.push(("tables (solver world, facts)", ms(t)));
-    if timings {
-        for (k, v) in &p.stats.ms {
-            eprintln!("    tables: {k:<10} {v:8.2} ms");
+    let mut p = prepare_world(&world, &dump, &strips);
+    let mut src = BodySrc::new(&world)?;
+    sc.stage("tables (solver world, facts) [cpu]", ms(t));
+    for (k, v) in &p.stats.ms {
+        sc.stage_sub(k, *v);
+    }
+
+    // Which crates, which bodies.
+    let user = user_crate(&dump)?;
+    let linked = linked_crates(&world.corpus.specs, &p.facts, &p.sworld, user);
+    sc.crates = world.corpus.specs.iter().zip(&linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
+    let defs = body_defs(&p.facts, &p.sworld, &linked);
+
+    // Parse, expand, flatten, resolve: one batch.
+    let t = Instant::now();
+    let refs = WorldRefs { corpus: &world.corpus, resolved: &world.resolved, ctx: &world.ctx };
+    let batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, cfg.threads)?;
+    sc.stage("bodies: parse+expand, flatten, resolve", ms(t));
+    for (k, v) in &batch.ms {
+        sc.stage_sub(k, *v);
+    }
+    sc.with_body = batch.with_body;
+    sc.no_body = batch.no_body;
+    sc.parsed = batch.parsed;
+    sc.prepared = batch.bodies.len();
+    sc.invocations = batch.invocations;
+    sc.expand_failed = batch.expand_failed;
+    sc.queries = batch.queries;
+    sc.unresolved = batch.unresolved;
+    sc.inner_items = batch.inner_items;
+    sc.bodies_with_items = batch.bodies_with_items;
+    sc.unexpanded = batch.unexpanded;
+    let mut body_kind: Vec<(u32, bool)> = batch.bodies.iter().map(|b| (b.def, is_const(&p.sworld, b.def))).collect();
+    body_kind.extend(batch.fails.iter().map(|&(d, _)| (d, is_const(&p.sworld, d))));
+    sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
+    for &(_, why) in &batch.fails {
+        let stage = if why.starts_with("parse") { 0 } else { 1 };
+        sc.fail(stage, why.to_string());
+    }
+    // Non-generic bodies are the lowering roots (failed ones too: they become counted stubs).
+    let mut roots: Vec<u32> = body_kind.iter().map(|x| x.0).filter(|&d| non_generic(&p.sworld, &p.tcx, d)).collect();
+    roots.sort_unstable();
+    sc.roots = roots.len();
+    sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
+
+    // Type check: one parallel batch over every prepared body.
+    let t = Instant::now();
+    let tr = run_typed(&p.facts, &p.sworld, &mut p.tcx, batch.bodies, cfg.threads, WAVE_NODES, WAVE_BODIES);
+    sc.stage(&format!("type check (T4) [cpu, {} threads]", cfg.threads), ms(t));
+    sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
+    sc.stage_sub("import types [cpu, serial]", tr.import_ms);
+    sc.stage_sub("rewrite results [cpu, threads]", tr.fix_ms);
+    sc.notes.push(format!(
+        "check: {} chunks, solver copies {:.1} ms summed, {} new types/list words imported, {} solver panics, rounds max {}",
+        tr.chunks, tr.setup_ms, tr.new_types, tr.panics, tr.stats.rounds_total
+    ));
+    sc.checked = tr.typed.len();
+    for v in &tr.verdicts {
+        match v {
+            Verdict::Clean => sc.clean += 1,
+            Verdict::Unsupported(u) => sc.fail(2, format!("unsupported: {u}")),
+            Verdict::ErrorType(k) => sc.fail(2, format!("error type at {k}")),
+            Verdict::InferLeft(k) => sc.fail(2, format!("inference variable left at {k}")),
         }
     }
-    let refs = WorldRefs { corpus: &world.corpus, resolved: &world.resolved, ctx: &world.ctx };
-    let prov = Provider { ex: &mut world.ex, refs, dump: &dump, src };
-    let sess = Session::new(&p.facts, &p.sworld);
+    let mut sess = Session::new(&p.facts, &p.sworld);
+    if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
+        show(&p.facts, &p.tcx, &tr.typed, &tr.verdicts, &pat);
+    }
+    sess.fill(tr.typed);
 
     let t = Instant::now();
-    let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 22, funcs: 1 << 16, blocks: 1 << 21 })?;
-    tm.push(("module alloc", ms(t)));
+    let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
+    sc.stage("module alloc", ms(t));
     let t = Instant::now();
-    let user = user_crate(&dump)?;
+    let prov = Provider { ex: &mut world.ex, refs, dump: &dump, src };
     let env = concorde_lower::Env { facts: &p.facts, sworld: &p.sworld, dump: &dump, tcx: p.tcx, user_krate: user };
-    let (m, lstats) = concorde_lower::lower_program(env, sess, prov, m)?;
-    tm.push(("check+lower (demand-driven)", ms(t)));
-    for (k, v) in &lstats.stages {
-        tm.push((k, *v));
+    let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
+    let lo = concorde_lower::Opts { roots, keep_going: cfg.keep_going };
+    let (m, ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
+    sc.stage("lower (all roots + instances) [cpu, 1 thread]", ms(t));
+    for (k, v) in &ls.stages {
+        sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }
-    if dump_ir {
+    sc.root_kind = ls.root_fids.iter().copied().zip(root_const).collect();
+    sc.take_lower(&ls);
+    sc.funcs = m.n_funcs;
+    sc.ops = m.n_ops;
+    sc.blocks = m.n_blocks;
+    sc.code_bound_words = m.bound_words;
+    if cfg.dump_ir {
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
+
+    let mut m = m;
     let t = Instant::now();
-    let _ = std::fs::remove_file(out);
-    CpuBackend::new().compile(&m, out).map_err(|e| {
-        // "codegen error at op N": name the function that contains op N.
-        let n = e
-            .split("at op ")
-            .nth(1)
-            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|x| x.parse::<u32>().ok());
-        match n {
-            Some(n) => {
-                let fo = &m.func_first_op.as_slice()[..m.n_funcs];
-                let f = (0..m.n_funcs).filter(|&f| fo[f] <= n).max_by_key(|&f| fo[f]).unwrap_or(0);
-                format!("{e} (in {})", lstats.names.get(f).cloned().unwrap_or_default())
-            }
-            None => e,
-        }
-    })?;
-    tm.push(("codegen + link + sign (cpu)", ms(t)));
-    if timings {
-        eprintln!("concorde build {file}: total {:.1} ms", ms(t0));
-        for (k, v) in &tm {
-            eprintln!("  {k:<34} {v:8.2} ms");
-        }
-        eprintln!("  funcs {} ops {} bodies checked {}", m.n_funcs, m.n_ops, lstats.bodies);
-    }
+    let mut rejected = crate::codegen::check_imports(&mut m, &ls, cfg.keep_going)?;
+    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, cfg.keep_going)?);
+    sc.take_rejected(&rejected, &ls);
+    sc.stage("codegen + link + sign (cpu)", ms(t));
+    sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
+    // The process ends here: freeing the world, the tables and the module would cost ~18 ms (std hello world).
+    std::mem::forget((m, p.facts, p.sworld, dump));
+    std::mem::forget(world);
     Ok(())
 }
 
@@ -95,4 +179,34 @@ fn user_crate(dump: &concorde_ty::dump::Dump<'_>) -> Result<u32, String> {
         return Err("no crates".into());
     }
     Ok(n as u32 - 1)
+}
+
+/// Development aid (`CONCORDE_SHOW=path-substring`): the typed bodies whose def path contains the pattern, node by
+/// node with their types.
+fn show(
+    f: &concorde_check::facts::Facts,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    typed: &[concorde_check::typed::TypedBody],
+    verdicts: &[Verdict],
+    pat: &str,
+) {
+    let pr = concorde_ty::print::Printer::new(tcx.view(), f);
+    for (tb, v) in typed.iter().zip(verdicts) {
+        let path = f.paths.get(tb.def as usize).map_or("", |s| s.as_str());
+        if !path.contains(pat) {
+            continue;
+        }
+        eprintln!("== {path}: {v:?}");
+        for n in 0..tb.body.len() {
+            let mut depth = 0;
+            let mut a = tb.body.parent[n];
+            while a != u32::MAX && depth < 64 {
+                depth += 1;
+                a = tb.body.parent[a as usize];
+            }
+            let t = tb.ty.get(n).copied().unwrap_or(0);
+            let ts = if t == 0 || t == u32::MAX { String::new() } else { pr.ty(t) };
+            eprintln!("  {n:4} {:w$}{} : {ts}", "", concorde_syntax::ast::kind_name(tb.body.kind[n]), w = depth * 2);
+        }
+    }
 }

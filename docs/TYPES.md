@@ -228,6 +228,33 @@ must be identical to `exec::run`'s, body for body.
   not), so 8-thread runs differ from each other by that body. And some chunks panic in `Tcx::const_flags`
   (`tcx.rs:166`), which ones depending on chunking and solver history; `exec::run` retries them body by body.
 
+### Param envs ahead of time (`concorde_check::gpu::env`)
+
+The profile's largest item (24%) was `Solver::env_of_def` per body: every fn re-elaborated its parents'
+where-clauses. A def's env is a function of the *contributors* on its parent chain (at most 8 defs): traits
+(`Self: Trait`) and defs whose predicate rows become clauses. Defs with the same contributor list get the same clause
+list, clause for clause. So:
+
+1. One table pass over all defs: contributes or not; per def its contributor list (bounded walk, 8 steps).
+2. One `Solver::env_clauses` call per distinct list, on scoped threads (env `i` on thread `i % T`, each thread
+   interning into its own clone of the base interner), then `gpu::import` copies the new types into the base
+   interner in env order (deterministic whatever the timing).
+3. `install` puts the table on `World` (`envs`, `env_of`); every `Solver::new` starts with it, so `Chk::new`'s
+   `env_of_def` is a lookup. Defs outside the table still get their env built lazily, as before.
+
+Also in T3: the clause de-duplication in `env_clauses` / `add_item_bounds` was a linear `contains` per insertion
+(envs reach 650 clauses); it is now a hash set beside the vector, same order. Measured on the 10,724-body selection
+(under load): 3,960 distinct envs for 10,724 bodies (126,687 clauses, at most 607 in one); for all 44,281 fns of the
+std graph 8,087 envs (474,631 clauses, 11,149 contributing defs, 6,266 new types). Building them: 127-137 ms on one
+thread (197 ms before the de-duplication fix), 45 ms on 8 threads, 35 ms on 18; the bodies' 3,960 envs take
+15-18 ms. With the table, `exec::run` takes 179-180 ms on 1 thread (245-251 without), 50.6 ms on 8 (62.8), 55.7 ms
+on 18 (65.9): more than the env time itself, because bodies that share an env now share solver cache entries.
+Results equal `exec::run`'s except two bodies: `map_windows::{impl#6}::next` (the history dependence above) and
+`core_simd::vector::{impl#5}::partial_cmp`, whose array-length const printed as `{unsupported:?}` before, a const
+list id read in the wrong interner (a pre-existing bug), and prints `{const ..}` with the table. Still on the CPU:
+per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
+needs the GPU interner (the next step).
+
 ## T5: const eval
 
 Array lengths, const generic arguments, `const` and `static` initializers, and enum discriminants are evaluated by

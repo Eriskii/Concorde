@@ -108,6 +108,8 @@ impl World {
             lang_def,
             trait_fns,
             trait_tys,
+            envs: Vec::new(),
+            env_of: FxMap::default(),
         }
     }
 }

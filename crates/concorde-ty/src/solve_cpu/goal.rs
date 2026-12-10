@@ -144,7 +144,7 @@ impl Cand {
 }
 
 /// A where-clause of a param env (elaborated by the caller or by `Solver::env_of_def`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Clause {
     /// `args[0]: Trait<args[1..]>`
     Trait { trait_def: u32, args: u32 },

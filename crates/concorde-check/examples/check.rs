@@ -135,6 +135,9 @@ fn real_main() {
     if args.iter().any(|x| x == "--gpu") {
         gpu_metal(&p, &cpu_runs[0].1);
     }
+    if args.iter().any(|x| x == "--envs") {
+        envs_ahead(&mut p, &cpu_runs);
+    }
     p.stats.ms.clear();
 }
 
@@ -261,5 +264,48 @@ fn gpu_metal(p: &prep::Prepared, cpu: &[concorde_check::result::BodyResult]) {
     );
     for &i in d.iter().take(5) {
         eprintln!("  differs: {}\n    cpu {:?}\n    gpu {:?}", p.body_paths[i], cpu[i], r.results[i]);
+    }
+}
+
+/// Param envs built ahead of time for every body (`gpu::env`), then `exec::run` again: results must not change.
+fn envs_ahead(p: &mut prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::result::BodyResult>)]) {
+    use concorde_check::gpu::{env, prof, run};
+    let mut all: Vec<u32> = (0..p.sworld.defs.len() as u32)
+        .filter(|&d| {
+            matches!(p.sworld.kind(d), concorde_resolve::consts::dk::FN | concorde_resolve::consts::dk::ASSOC_FN)
+        })
+        .collect();
+    // What every fn of the std graph would cost (on a copy, so the run below sees only the bodies' table).
+    let mut tcx_all = p.tcx.clone();
+    let t_all = env::build(&p.sworld, &mut tcx_all, &all, 1);
+    eprintln!("[envs] all {} fns of the world, 1 thread: {:?}", all.len(), t_all.stats);
+    let mut tcx_all = p.tcx.clone();
+    let t_all = env::build(&p.sworld, &mut tcx_all, &all, arg("--threads", 8));
+    eprintln!("[envs] all {} fns of the world: {:?}", all.len(), t_all.stats);
+    drop((tcx_all, t_all));
+    all.clear();
+    let defs: Vec<u32> = p.bodies.iter().map(|b| b.def).collect();
+    let t = env::build(&p.sworld, &mut p.tcx, &defs, arg("--threads", 8));
+    let st = env::install(&mut p.sworld, t);
+    eprintln!("[envs] the {} bodies: {:?}", defs.len(), st);
+    for (threads, cpu) in cpu_runs {
+        let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, *threads, 4000, 64);
+        let d = run::diff(cpu, &r.results);
+        eprintln!(
+            "[envs] exec::run {threads} threads with the table: {:.1} ms wall, {} bodies differ",
+            r.wall_ms,
+            d.len()
+        );
+        for &i in d.iter().take(3) {
+            eprintln!("  differs: {}", p.body_paths[i]);
+            let (a, b) = (format!("{:?}", cpu[i]), format!("{:?}", r.results[i]));
+            let (a, b): (Vec<&str>, Vec<&str>) = (a.split("), (").collect(), b.split("), (").collect());
+            for (x, y) in a.iter().zip(&b).filter(|(x, y)| x != y).take(4) {
+                eprintln!("    before {x}\n    after  {y}");
+            }
+        }
+        if prof::enabled() {
+            eprintln!("[envs] {}", prof::take().report());
+        }
     }
 }

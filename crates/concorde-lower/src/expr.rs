@@ -181,23 +181,27 @@ impl Fx<'_, '_, '_> {
         Ok(st)
     }
 
-    /// `(place, type, adjustments used)` when `n` is a local of the enclosing fn that this closure captured only
-    /// behind the first `k` builtin derefs of its adjustments.
+    /// `(place, type, adjustments used)` when the place `n` (a local, or fields and derefs of one) is captured by
+    /// this closure only behind the first `k` builtin derefs of its adjustments (`|f| value.fmt(f)` captures
+    /// `*value`, `self.inner.fmt.write_str(..)` captures `*(*self).inner.fmt`).
     fn captured_deref_base(&mut self, n: u32, adjs: &[Adj]) -> R<Option<(Pl, u32, usize)>> {
-        if self.clo.is_none() || !matches!(self.nk(n), k::E_PATH | k::E_FIELD_INIT) {
-            return Ok(None);
-        }
-        let r = self.tb.body.res[n as usize];
-        if res::class(r) != res::LOCAL {
-            return Ok(None);
-        }
-        let var = res::payload(r);
-        if self.locals.contains_key(&var) || self.capture_place(var, &[])?.is_some() {
+        if self.clo.is_none() {
             return Ok(None);
         }
         let derefs = adjs.iter().take_while(|a| matches!(a, Adj::Deref { overloaded: false })).count();
+        if derefs == 0 {
+            return Ok(None);
+        }
+        let Some((var, chain)) = self.chain_of_named(n) else { return Ok(None) };
+        if chain.is_empty() && self.locals.contains_key(&var) {
+            return Ok(None);
+        }
+        if self.capture_place(var, &chain)?.is_some() {
+            return Ok(None);
+        }
         for j in (1..=derefs).rev() {
-            let projs = vec![concorde_check::capture_place::PK::Deref; j];
+            let mut projs = chain.clone();
+            projs.extend(std::iter::repeat_n(concorde_check::capture_place::PK::Deref, j));
             if let Some((pl, t)) = self.capture_place(var, &projs)? {
                 return Ok(Some((pl, t, j)));
             }

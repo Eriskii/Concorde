@@ -76,6 +76,29 @@ impl Chk<'_> {
             self.use_item(bi, g, item, None, last);
             return Fire::Done;
         }
+        // `Self(..)` / `Self` as a value in an impl of a tuple or unit struct: its constructor.
+        if res::class(r) == res::SELF_CTOR && rest == 0 && self.w.kind(res::payload(r)) == dk::IMPL {
+            let imp = res::payload(r);
+            let iargs = self.fresh_args(imp);
+            let st = self.s.tcx.subst(self.w.ty_of[imp as usize], &iargs);
+            let sr = self.resolve(st);
+            if self.kind(sr) == tk::ADT {
+                let e = self.ent(sr);
+                let (d, args) = (e[1], self.list(e[2]));
+                let t = self.ty[g as usize];
+                match self.f.ctor.get(d as usize).copied() {
+                    Some(0) => self.unify(t, sr),
+                    Some(_) => {
+                        let l = self.s.tcx.intern_list(&args);
+                        let ft = self.mk(tk::FN_DEF, d, l);
+                        self.unify(t, ft);
+                        self.callee.insert(g, Callee { def: d, args });
+                    }
+                    None => self.unsupported(bi, "Self constructor of a non-struct"),
+                }
+                return Fire::Done;
+            }
+        }
         if rest != 1 && res::class(r) != res::SELF_CTOR {
             self.unsupported(bi, "type-relative path shape");
             return Fire::Done;

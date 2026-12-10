@@ -33,8 +33,13 @@ impl Fx<'_, '_, '_> {
             match *p {
                 PK::Deref => {
                     let pt = self.cx.pointee(ty).ok_or("capture deref of a non-pointer")?;
-                    let d = self.ld(pl, TY_PTR);
-                    pl = Pl { b: Base::Ptr(d), off: 0, meta: None };
+                    pl = if self.cx.is_unsized(pt) {
+                        let (d, m) = self.load_fat(pl);
+                        Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }
+                    } else {
+                        let d = self.ld(pl, TY_PTR);
+                        Pl { b: Base::Ptr(d), off: 0, meta: None }
+                    };
                     ty = pt;
                 }
                 PK::Field(i, v) => {
@@ -66,8 +71,12 @@ impl Fx<'_, '_, '_> {
                     }
                 }
             } else {
+                // A borrow of an unsized place is a fat pointer.
                 let a = self.addr(src);
-                self.st(fp, TY_PTR, a);
+                match src.meta {
+                    Some(m) => self.store_fat(fp, a, m),
+                    None => self.st(fp, TY_PTR, a),
+                }
             }
         }
         Ok(self.load_v(p, &tl))

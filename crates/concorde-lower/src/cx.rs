@@ -30,12 +30,15 @@ pub struct Cx<'a> {
     /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`.
     pub static_list: Vec<(u32, u32, u32)>,
     pub user_krate: u32,
+    /// Bytes `Fx::new` reserves for narrow slots (a retry of a function with too many slots; 0 normally).
+    pub small_reserve: u32,
     /// The user's root file as named on the command line (for `Location`s).
     pub user_file: String,
     /// The `#[panic_handler]` fn (what `panic_impl` calls).
     pub panic_handler: Option<u32>,
-    /// `#[track_caller]` per fn def.
+    /// `#[track_caller]` per fn def, and the trait of each trait impl (for inherited `#[track_caller]`).
     pub tc: FxMap<u32, bool>,
+    pub impl_trait: FxMap<u32, u32>,
     /// `Location` constants: (file, line, column) -> data offset.
     pub locs: HashMap<(String, u32, u32), u32>,
     /// Line start offsets per file of the corpus.

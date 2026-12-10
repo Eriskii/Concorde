@@ -19,6 +19,8 @@ pub fn build(file: &str, out: &str, timings: bool, dump_ir: bool, t0: Instant) -
     let abs = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
     let name = abs.file_stem().unwrap().to_string_lossy().to_string();
     let mut opts = Options::new(&library);
+    // The whole std graph, `core_arch` included (core calls NEON intrinsics, e.g. in `is_ascii`).
+    opts.lazy = false;
     opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
     let t = Instant::now();
     let front = run(&opts, t0)?;

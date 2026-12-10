@@ -57,7 +57,7 @@ impl Chk<'_> {
         for i in 0..n {
             let a = match given.get(i).copied().flatten() {
                 Some(t) => t,
-                None if self.is_const_arg(def, i) => self.error_const(),
+                None if self.is_const_arg(def, i) => self.fresh_const(),
                 None if given.get(i).is_some() => self.fresh(),
                 None => {
                     let pd = self.f.param_defs.get(&def).and_then(|v| v.get(i)).copied();

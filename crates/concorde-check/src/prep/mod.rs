@@ -242,17 +242,33 @@ fn resolve_bodies(
     bodies: &mut [Body],
 ) -> Result<(), String> {
     let arena = w.corpus.input().arena;
-    // A body with items resolves in its `{block}` module; `self::` and `super::` still start at the enclosing module.
-    let scope_of = |d: u32| facts.scope_of(d);
-    let scope_for = |d: u32, first: u32| {
-        if first == seg::SELF_MOD || first == seg::SUPER { dump.defs[d as usize].module } else { facts.scope_of(d) }
+    // A path inside a block that declares items resolves in that block's module (the innermost one); `self::` and
+    // `super::` still start at the enclosing module.
+    let scope_at = |b: &Body, n: u32, first: u32| {
+        let module = dump.defs[b.def as usize].module;
+        if first == seg::SELF_MOD || first == seg::SUPER || !facts.body_scope.contains_key(&b.def) {
+            return module;
+        }
+        let mut x = n;
+        for _ in 0..4096 {
+            if x == NONE {
+                break;
+            }
+            if b.kind[x as usize] == k::E_BLOCK {
+                if let Some(&c) = facts.block_scope.get(&(b.def, b.tok[x as usize])) {
+                    return c;
+                }
+            }
+            x = b.parent[x as usize];
+        }
+        module
     };
     let mut q1: Vec<Query> = vec![];
     let mut q1_at: Vec<(usize, u32)> = vec![];
     for (bi, b) in bodies.iter().enumerate() {
         for n in 0..b.len() as u32 {
             if b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0 {
-                q1.push(Query { segs: vec![b.payload[n as usize]], scope: scope_of(b.def), def: b.def, ns: NS_VALUE });
+                q1.push(Query { segs: vec![b.payload[n as usize]], scope: scope_at(b, n, NONE), def: b.def, ns: NS_VALUE });
                 q1_at.push((bi, n));
             }
         }
@@ -276,11 +292,13 @@ fn resolve_bodies(
     for (bi, b) in bodies.iter_mut().enumerate() {
         let (def, ip) = (b.def, &is_path[bi]);
         let pi = |n: u32| ip.contains_key(&n);
-        let mut wk = locals::Walker::new(b, &pi);
-        wk.run();
-        let qs = std::mem::take(&mut wk.queries);
+        let qs = {
+            let mut wk = locals::Walker::new(b, &pi);
+            wk.run();
+            std::mem::take(&mut wk.queries)
+        };
         for q in qs {
-            let scope = scope_for(def, q.segs.first().copied().unwrap_or(NONE));
+            let scope = scope_at(b, q.node, q.segs.first().copied().unwrap_or(NONE));
             q2.push(Query { segs: q.segs, scope, def, ns: q.ns });
             q2_at.push((bi, q.node));
         }

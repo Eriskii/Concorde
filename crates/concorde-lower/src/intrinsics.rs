@@ -8,6 +8,11 @@ use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
     pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
+        if let Some(op) = name.strip_prefix("simd::") {
+            if let Some(v) = self.simd_intrinsic(op, &vals, ret)? {
+                return Ok(v);
+            }
+        }
         if let Some(v) = self.intrinsic_bits(name, &vals, ret)? {
             return Ok(v);
         }
@@ -248,6 +253,14 @@ impl Fx<'_, '_, '_> {
                 Ok(V::Zst)
             }
             "caller_location" => Ok(V::Sc(self.caller_arg()?, TY_PTR)),
+            // `slice_get_unchecked::<ItemPtr, SlicePtr, T>(slice, i)`: the address of element `i`.
+            "slice_get_unchecked" => {
+                let et = targs[2];
+                let tl = self.tl(et)?;
+                let (d, _) = self.ptr_parts(vals[0].0, vals[0].1)?;
+                let i = sc(self, 1)?;
+                Ok(V::Sc(self.scaled_ptr(d, i, tl.size), TY_PTR))
+            }
             // A `TypeId` is the interned id of the (monomorphic) type: unique per type in one compilation.
             "type_id" => {
                 let out = self.obj(rtl.size, rtl.align);

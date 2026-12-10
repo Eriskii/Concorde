@@ -22,12 +22,22 @@ const RUST_SRC: &str = env!("CONCORDE_RUST_SRC");
 const RUSTC_COMMIT: &str = env!("CONCORDE_RUSTC_COMMIT");
 
 impl Cx<'_> {
-    /// Whether instances of `def` take the hidden caller location.
+    /// Whether instances of `def` take the hidden caller location: the attribute on the fn, or (inherited, as in
+    /// rustc) on the trait method an impl method implements (`SliceIndex::index`).
     pub fn track_caller(&mut self, def: u32) -> bool {
         if let Some(&b) = self.tc.get(&def) {
             return b;
         }
-        let b = matches!(self.w.kind(def), dk::FN | dk::ASSOC_FN) && self.has_attr(def, "track_caller");
+        let mut b = matches!(self.w.kind(def), dk::FN | dk::ASSOC_FN) && self.has_attr(def, "track_caller");
+        if !b && self.w.kind(def) == dk::ASSOC_FN && self.w.kind(self.w.parent(def)) == dk::IMPL {
+            if self.impl_trait.is_empty() {
+                self.impl_trait = self.w.impls.iter().map(|r| (r.def, r.trait_def)).collect();
+            }
+            let tr = self.impl_trait.get(&self.w.parent(def)).copied();
+            if let Some(m) = tr.filter(|&t| t != NONE).and_then(|t| self.w.assoc_like(t, def)) {
+                b = self.has_attr(m, "track_caller");
+            }
+        }
         self.tc.insert(def, b);
         b
     }
@@ -141,7 +151,9 @@ impl Fx<'_, '_, '_> {
         }
         let n = self.site;
         let body = &self.tb.body;
-        let byte = if n != NONE && (n as usize) < body.len() {
+        let byte = if let Some(t) = self.site_tok {
+            self.cx.site_byte(t)
+        } else if n != NONE && (n as usize) < body.len() {
             match body.tok.get(n as usize).copied() {
                 Some(t) if t != NONE && t != 0 => self.cx.site_byte(t),
                 _ => body.span[n as usize][0],

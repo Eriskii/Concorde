@@ -78,6 +78,8 @@ pub struct Fx<'c, 'a, 'm> {
     pub caller_loc: Option<Slot>,
     /// The body node whose code is being emitted (the site of calls and checks).
     pub site: u32,
+    /// A token that overrides `site` for the next location (an overloaded index call: rustc uses its brackets).
+    pub site_tok: Option<u32>,
     /// The far area: its size and alignment, and the `FrameAddr` ops that address it (patched by `finish`).
     pub far_size: u32,
     pub far_align: u32,
@@ -92,6 +94,9 @@ pub const OUT_ARGS: u32 = 192;
 impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     pub fn new(cx: &'c mut Cx<'a>, m: &'m mut ModuleBuf, fid: FuncId, tb: Rc<TypedBody>, args: Vec<u32>) -> Self {
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
+        if cx.small_reserve > 0 {
+            b.reserve_small(cx.small_reserve);
+        }
         let init_blk = b.new_block();
         let body_blk = b.new_block();
         Fx {
@@ -113,6 +118,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             panics: vec![],
             caller_loc: None,
             site: u32::MAX,
+            site_tok: None,
             far_size: 0,
             far_align: 16,
             far_ops: vec![],
@@ -122,7 +128,28 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
+    /// Lowers instance `key` into function `fid`. A function whose narrow slots end up out of direct reach (more
+    /// than 4 KiB of slots before them) is lowered again with a pool for them reserved first.
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let saved = (m.n_ops, m.n_blocks, m.bound_words);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key.clone(), fid)));
+        match r {
+            Ok(r) => r,
+            Err(p) => {
+                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                if !msg.as_deref().is_some_and(|s| s.contains("out of direct reach")) || cx.small_reserve > 0 {
+                    std::panic::resume_unwind(p);
+                }
+                (m.n_ops, m.n_blocks, m.bound_words) = saved;
+                cx.small_reserve = 3584;
+                let r = Self::lower_key_once(cx, m, key, fid);
+                cx.small_reserve = 0;
+                r
+            }
+        }
+    }
+
+    fn lower_key_once(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         match key.kind {
             kind::ITEM => Fx::lower_item(cx, m, key, fid),
             kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),

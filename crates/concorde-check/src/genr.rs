@@ -360,6 +360,10 @@ impl Chk<'_> {
             }
             k::E_CLOSURE => self.gen_closure(bi, n),
             k::E_INFER => {}
+            // `builtin # offset_of(Type, field)`: a `usize` (its arguments are not expressions).
+            k::E_BUILTIN if self.f.syms.get(b.payload[n as usize] as usize).is_some_and(|s| s == "offset_of") => {
+                self.unify(t, Self::usize_ty())
+            }
             k::ARRAY_LEN
             | k::CONST_INIT
             | k::DISCR
@@ -371,6 +375,7 @@ impl Chk<'_> {
             | k::E_FIELD_INIT
             | k::ATTR
             | k::LIFETIME
+            | k::DELIM
             | k::PATH_SEG => {}
             k::E_MACRO => self.unsupported(bi, "unexpanded macro"),
             _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) || kd == k::TRAIT_BOUND || kd == k::CONST_ARG => {}

@@ -109,7 +109,7 @@ impl<'a> Dump<'a> {
         let def = self.defs[d as usize];
         let p = if let Some(o) = self.path_override.get(&d) {
             o.clone()
-        } else if def.kind == dk::MOD && def.parent != NONE && self.sym(def.name) == "{block}" {
+        } else if def.kind == dk::MOD && def.parent != NONE && self.sym(def.name).starts_with("{block") {
             // The anonymous module that holds the items of a fn body (concorde-expand `block_items`): not in rustc's paths.
             self.path(def.parent)
         } else {

@@ -33,6 +33,7 @@ pub mod pat;
 pub mod pat_bind;
 pub mod place;
 pub mod place_expr;
+pub mod simd;
 pub mod stmt;
 pub mod ty;
 

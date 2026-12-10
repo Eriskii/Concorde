@@ -38,8 +38,11 @@ pub struct Facts {
     pub scope_traits: FxMap<u32, Vec<u32>>,
     /// Per def: the module container it lives in.
     pub module_of: Vec<u32>,
-    /// Fns whose body declares items: the container of their anonymous `{block}` module (the scope of the body's paths).
+    /// Fns whose body declares items: the container of one of their anonymous `{block#k}` modules (its traits in
+    /// scope are the union of all of them), and per `(fn, first token of a block)` the container of that block's
+    /// module (the scope of the paths inside the block).
     pub body_scope: FxMap<u32, u32>,
+    pub block_scope: FxMap<(u32, u32), u32>,
     /// Per def: crate index.
     pub krate: Vec<u32>,
     /// Symbol texts that are printed (type parameter names).

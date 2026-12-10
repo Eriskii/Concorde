@@ -95,7 +95,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The path of a place expression made of a local, fields and builtin dereferences.
-    fn chain_of_named(&mut self, n: u32) -> Option<(u32, Vec<PK>)> {
+    pub fn chain_of_named(&mut self, n: u32) -> Option<(u32, Vec<PK>)> {
         match self.nk(n) {
             k::E_PATH | k::E_FIELD_INIT => {
                 let r = self.tb.body.res[n as usize];
@@ -133,13 +133,36 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// A capture of the enclosing closure that is exactly the place `n`.
+    /// A capture of the enclosing closure that is the place `n`, or a prefix of it (`self.has_fields` when `*self`
+    /// was captured as a whole): the rest of the projections are applied to the captured place.
     fn capture_exact(&mut self, n: u32) -> R<Option<(Pl, u32)>> {
         if self.clo.is_none() {
             return Ok(None);
         }
         let Some((var, projs)) = self.chain_of_named(n) else { return Ok(None) };
-        self.capture_place(var, &projs)
+        for k in (0..=projs.len()).rev() {
+            let Some((mut pl, mut t)) = self.capture_place(var, &projs[..k])? else { continue };
+            for p in &projs[k..] {
+                match *p {
+                    PK::Deref => {
+                        let pt = self.cx.pointee(t).ok_or("capture projection: deref of a non-pointer")?;
+                        let tl = self.tl(t)?;
+                        let v = self.load_v(pl, &tl);
+                        let (d, m) = self.ptr_parts(v, t)?;
+                        pl = Pl { b: Base::Ptr(d), off: 0, meta: m };
+                        t = pt;
+                    }
+                    PK::Field(fi, vi) => {
+                        let ft = *self.field_tys(t, vi as usize)?.get(fi as usize).ok_or("capture projection field")?;
+                        pl = self.field_pl(pl, t, vi as usize, fi as usize)?;
+                        t = ft;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            return Ok(Some((pl, t)));
+        }
+        Ok(None)
     }
 
     /// The place of the capture of `var` with exactly `projs`.
@@ -195,12 +218,15 @@ impl Fx<'_, '_, '_> {
             let p = self.scaled_ptr(base, idx, tl.size);
             return Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, et));
         }
-        // Overloaded: `*Index::index(&base, idx)`.
+        // Overloaded: `*Index::index(&base, idx)`, located at the brackets (the token before the index).
         let (iv, _) = self.expr_t(kids[1])?;
         let et = self.nty(n)?;
         let want_mut = self.is_mut_context(n);
-        let r = self.index_call(bp, bt, iv, it, et, want_mut)?;
-        Ok((r, et))
+        let t = self.tb.body.tok[kids[1] as usize];
+        self.site_tok = (t > 0 && t != concorde_check::ast::NONE).then(|| t - 1);
+        let r = self.index_call(bp, bt, iv, it, et, want_mut);
+        self.site_tok = None;
+        Ok((r?, et))
     }
 
     /// Whether the place expression `n` is being written or mutably borrowed (decides `IndexMut` and `DerefMut`).
@@ -241,6 +267,10 @@ impl Fx<'_, '_, '_> {
             if matches!(self.cx.w.kind(d), dk::CONST | dk::ASSOC_CONST) {
                 let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
                 return self.const_inst(d, args, t);
+            }
+            // A fn item through a type-relative path (`T::lt`): a zero-sized value.
+            if matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN) {
+                return Ok(V::Zst);
             }
         }
         match res::class(r) {

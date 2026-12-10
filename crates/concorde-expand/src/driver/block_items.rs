@@ -188,27 +188,33 @@ fn is_item_kind(kd: u16) -> bool {
 }
 
 impl Expander {
-    /// Makes the items of the parsed body under `leaf` visible to the header stages as an anonymous inline module
-    /// `{block}`: `mod {block} { use super::*; <copies of the items> }`, registered as an expansion of the leaf (no
-    /// macro), so the splice emits it as a child of the fn, as it does for the output of a derive. The items get
-    /// `DefId`s, their headers resolve names among each other, and `super::*` brings in everything the enclosing
-    /// module has (rustc's block scope falls back to the enclosing module the same way). The copies keep their token
-    /// ranges (a def is found by its first token), their `dead` bits and their expansions (derives, item macros).
+    /// Makes the items of the parsed body under `leaf` visible to the header stages: each block that holds items
+    /// becomes an anonymous inline module `mod {block#k} { use super::*; <copies of its items> <inner blocks> }`,
+    /// nested like the blocks, whose token range is the block's (the checker finds a body path's scope by the
+    /// innermost such block). The tree is registered as a macro-less expansion of the leaf, so the splice emits the
+    /// outer modules as children of the fn, as it does for the output of a derive. `super::*` brings in what the
+    /// enclosing scope has (rustc's block scopes fall back the same way). The copies keep their token ranges (a def
+    /// is found by its first token), their `dead` bits and their expansions (derives, item macros).
     fn hoist_block_items(&mut self, leaf: u32) {
         let Some(&root) = self.body_root.get(&leaf) else { return };
         if self.exp_of.contains_key(&leaf) {
             return;
         }
-        let mut items = vec![];
-        let mut stack = vec![root as usize];
-        while let Some(x) = stack.pop() {
+        // Walk the body with the stack of enclosing blocks: items go to their innermost block, blocks with items
+        // remember the nearest enclosing block with items.
+        let mut items: Vec<(usize, usize)> = vec![]; // (item, block)
+        let mut stack: Vec<(usize, Option<usize>)> = vec![(root as usize, None)];
+        while let Some((x, blk)) = stack.pop() {
             if self.dead[x] != 0 {
                 continue;
             }
             if x != root as usize && is_item_kind(self.arena.kind(x)) {
-                items.push(x);
+                if let Some(b) = blk {
+                    items.push((x, b));
+                }
                 continue;
             }
+            let blk = if self.arena.kind(x) == k::E_BLOCK { Some(x) } else { blk };
             let mut kids: Vec<usize> = self.arena.children(x).collect();
             // Statements and expressions that were macro calls: the roots of the expansion.
             if let Some(&e) = self.exp_of.get(&(x as u32)) {
@@ -218,50 +224,96 @@ impl Expander {
                     r += self.arena.size[r as usize];
                 }
             }
-            stack.extend(kids.into_iter().rev());
+            stack.extend(kids.into_iter().rev().map(|c| (c, blk)));
         }
         if items.is_empty() {
             return;
         }
-        let name = self.syms.intern(&mut self.src, b"{block}");
-        let (tlo, thi) = (self.arena.tok_lo[leaf as usize], self.arena.tok_hi[leaf as usize]);
-        let mut seg = Arena::default();
-        let row = |seg: &mut Arena, kd: u16, fl: u32, pay: u32, parent: u32, lo: u32, hi: u32| -> u32 {
-            seg.head.push(kd as u32 | fl << 16);
-            seg.parent.push(parent);
-            seg.size.push(1);
-            seg.tok_lo.push(lo);
-            seg.tok_hi.push(hi);
-            seg.payload.push(pay);
-            seg.head.len() as u32 - 1
-        };
-        let file = row(&mut seg, k::FILE, 0, NONE, NONE, tlo, thi);
-        let md = row(&mut seg, k::MOD, concorde_syntax::ast::F_INLINE, name, file, tlo, thi);
-        let il = row(&mut seg, k::ITEM_LIST, 0, NONE, md, tlo, thi);
-        let us = row(&mut seg, k::USE, 0, NONE, il, tlo, tlo + 1);
-        let ut = row(&mut seg, concorde_syntax::ast::USE_TREE, concorde_syntax::ast::F_GLOB, NONE, us, tlo, tlo + 1);
-        row(&mut seg, k::PATH_SEG, 0, KW_SUPER, ut, tlo, tlo + 1);
-        seg.size[ut as usize] = 2;
-        seg.size[us as usize] = 3;
-        // Copied node -> original, for the dead bits and expansions.
-        let mut orig: Vec<u32> = vec![NONE; seg.head.len()];
-        for it in items {
-            let (a, e) = (it, self.arena.end(it));
-            let off = seg.head.len() as u32 - it as u32;
-            for j in a..e {
-                seg.head.push(self.arena.head[j]);
-                seg.parent.push(if j == a { il } else { self.arena.parent[j].wrapping_add(off) });
-                seg.size.push(self.arena.size[j]);
-                seg.tok_lo.push(self.arena.tok_lo[j]);
-                seg.tok_hi.push(self.arena.tok_hi[j]);
-                seg.payload.push(self.arena.payload[j]);
-                orig.push(j as u32);
+        // The blocks with items, in document order of their first item, and each one's parent block with items
+        // (an ancestor in the arena or through expansion links).
+        let mut blocks: Vec<usize> = vec![];
+        for &(_, b) in &items {
+            if !blocks.contains(&b) {
+                blocks.push(b);
             }
         }
-        let n = seg.head.len() as u32;
-        seg.size[file as usize] = n;
-        seg.size[md as usize] = n - md;
-        seg.size[il as usize] = n - il;
+        let parent_of = |ex: &Expander, b: usize| -> Option<usize> {
+            let mut x = ex.arena.parent[b];
+            for _ in 0..4096 {
+                if x == NONE || x == leaf {
+                    return None;
+                }
+                if blocks.contains(&(x as usize)) {
+                    return Some(x as usize);
+                }
+                x = ex.arena.parent[x as usize];
+            }
+            None
+        };
+        let parents: Vec<Option<usize>> = blocks.iter().map(|&b| parent_of(self, b)).collect();
+        let (tlo, thi) = (self.arena.tok_lo[leaf as usize], self.arena.tok_hi[leaf as usize]);
+        let mut seg = Arena::default();
+        let mut orig: Vec<u32> = vec![];
+        let file = push_row(&mut seg, &mut orig, k::FILE, 0, NONE, NONE, tlo, thi);
+        // Depth-first over the block tree.
+        let mut todo: Vec<(usize, u32)> =
+            (0..blocks.len()).rev().filter(|&i| parents[i].is_none()).map(|i| (i, file)).collect();
+        let mut opened: Vec<(u32, u32, usize)> = vec![]; // (mod row, item list row, block index)
+        while let Some((bi, under)) = todo.pop() {
+            // Close the modules that are not ancestors of this one.
+            while let Some(&(m, il, _)) = opened.last() {
+                if m == under || il == under {
+                    break;
+                }
+                close(&mut seg, m, il);
+                opened.pop();
+            }
+            let b = blocks[bi];
+            let name = self.syms.intern(&mut self.src, format!("{{block#{bi}}}").as_bytes());
+            let (blo, bhi) = (self.arena.tok_lo[b], self.arena.tok_hi[b]);
+            let md = push_row(&mut seg, &mut orig, k::MOD, concorde_syntax::ast::F_INLINE, name, under, blo, bhi);
+            let il = push_row(&mut seg, &mut orig, k::ITEM_LIST, 0, NONE, md, blo, bhi);
+            let us = push_row(&mut seg, &mut orig, k::USE, 0, NONE, il, blo, blo + 1);
+            let ut = push_row(
+                &mut seg,
+                &mut orig,
+                concorde_syntax::ast::USE_TREE,
+                concorde_syntax::ast::F_GLOB,
+                NONE,
+                us,
+                blo,
+                blo + 1,
+            );
+            push_row(&mut seg, &mut orig, k::PATH_SEG, 0, KW_SUPER, ut, blo, blo + 1);
+            seg.size[ut as usize] = 2;
+            seg.size[us as usize] = 3;
+            for &(it, owner) in &items {
+                if owner != b {
+                    continue;
+                }
+                let (a, e) = (it, self.arena.end(it));
+                let off = seg.head.len() as u32 - it as u32;
+                for j in a..e {
+                    seg.head.push(self.arena.head[j]);
+                    seg.parent.push(if j == a { il } else { self.arena.parent[j].wrapping_add(off) });
+                    seg.size.push(self.arena.size[j]);
+                    seg.tok_lo.push(self.arena.tok_lo[j]);
+                    seg.tok_hi.push(self.arena.tok_hi[j]);
+                    seg.payload.push(self.arena.payload[j]);
+                    orig.push(j as u32);
+                }
+            }
+            opened.push((md, il, bi));
+            for ci in (0..blocks.len()).rev() {
+                if parents[ci] == Some(b) {
+                    todo.push((ci, il));
+                }
+            }
+        }
+        while let Some((m, il, _)) = opened.pop() {
+            close(&mut seg, m, il);
+        }
+        seg.size[file as usize] = seg.head.len() as u32;
         let base = self.arena.append(&seg, 0, NONE);
         self.dead.resize(self.arena.len(), 0);
         for (c, &o) in orig.iter().enumerate() {
@@ -286,6 +338,26 @@ impl Expander {
         });
         self.exp_of.insert(leaf, i);
     }
+}
+
+/// Appends a synthetic node (its original is `NONE`).
+#[allow(clippy::too_many_arguments)]
+fn push_row(seg: &mut Arena, orig: &mut Vec<u32>, kd: u16, fl: u32, pay: u32, parent: u32, lo: u32, hi: u32) -> u32 {
+    seg.head.push(kd as u32 | fl << 16);
+    seg.parent.push(parent);
+    seg.size.push(1);
+    seg.tok_lo.push(lo);
+    seg.tok_hi.push(hi);
+    seg.payload.push(pay);
+    orig.push(NONE);
+    seg.head.len() as u32 - 1
+}
+
+/// Sets the subtree sizes of a finished module and its item list.
+fn close(seg: &mut Arena, md: u32, il: u32) {
+    let n = seg.head.len() as u32;
+    seg.size[md as usize] = n - md;
+    seg.size[il as usize] = n - il;
 }
 
 fn is_kw(t: &Toks, j: usize, kw: u32) -> bool {

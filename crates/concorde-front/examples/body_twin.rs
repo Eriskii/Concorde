@@ -239,6 +239,36 @@ fn main() {
             traits,
             globs
         );
+        // `TWIN_UNRESOLVED=N`: the N most common texts of the paths (expression, type, pattern, bound) left unresolved, and
+        // their number.
+        if let Some(top) = std::env::var("TWIN_UNRESOLVED").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let (tok_lo, tok_hi) = (s.tok_lo.as_slice(), s.tok_hi.as_slice());
+            let text = |nd: usize| {
+                let (a, b) = (tok_lo[nd] as usize, tok_hi[nd] as usize);
+                let mut t = String::new();
+                for i in a..b.min(a + 24) {
+                    let (lo, hi) = (f.ex.toks.lo[i], f.ex.toks.hi[i]);
+                    t.push_str(&String::from_utf8_lossy(f.ex.src.text(lo, hi)));
+                }
+                t
+            };
+            let mut hist: std::collections::HashMap<String, usize> = Default::default();
+            for x in &out.recs {
+                let kd = kind(x[0] as usize);
+                // `<T>::name` (no trait) is type-relative: the checker resolves it.
+                let qself_ty = head[x[0] as usize] >> 16 & k::F_QSELF != 0 && s.payload.as_slice()[x[0] as usize] == 0;
+                let path = matches!(kd, k::E_PATH | k::TY_PATH | k::PAT_PATH | k::TRAIT_BOUND) && !qself_ty;
+                if path && (x[1] == 0 || x[2] & concorde_resolve::consts::pf::UNRESOLVED != 0) {
+                    *hist.entry(format!("{:?} {}", kd, text(x[0] as usize))).or_default() += 1;
+                }
+            }
+            let mut v: Vec<_> = hist.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            println!("  unresolved paths: {} ({} texts)", v.iter().map(|x| x.1).sum::<usize>(), v.len());
+            for (t, c) in v.iter().take(top) {
+                println!("  unresolved {c:>5} {t}");
+            }
+        }
         if let Ok(path) = std::env::var("TWIN_DUMP") {
             let txt: Vec<String> = out.recs.iter().map(|x| format!("{} {} {}", x[0], x[1], x[2])).collect();
             std::fs::write(path, txt.join("\n")).unwrap();

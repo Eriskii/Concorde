@@ -29,6 +29,16 @@ impl Chk<'_> {
                 let r = self.ref_(at, false);
                 self.unify(t, r)
             }
+            // `c"..."`: `&'static CStr`.
+            lit::CSTR => {
+                let d = self.f.lookup("core::ffi::c_str::CStr");
+                if d == u32::MAX {
+                    return self.unsupported(bi, "C string literal without core::ffi::CStr");
+                }
+                let cs = self.adt(d, &[]);
+                let r = self.ref_(cs, false);
+                self.unify(t, r)
+            }
             lit::CHAR => self.unify(t, ty::CHAR),
             lit::BYTE => self.unify(t, ty::UINT0),
             lit::BOOL => self.unify(t, ty::BOOL),

@@ -247,6 +247,11 @@ impl Fx<'_, '_, '_> {
                 if self.cx.tkind(t) == tk::ARRAY {
                     return Ok(st);
                 }
+                if self.cx.box_inner(t).is_some() {
+                    let (pl, t) = self.into_place(st)?;
+                    let (p, pt) = self.box_deref(pl, t)?;
+                    return Ok(St::P(p, pt));
+                }
                 let (v, t) = self.state_value(st, None)?;
                 let Some(pt) = self.cx.pointee(t) else { return Err(format!("deref of {}", self.cx.show(t))) };
                 let (d, m) = self.ptr_parts(v, t)?;
@@ -282,13 +287,8 @@ impl Fx<'_, '_, '_> {
                         let Some(target) = target else { return Err("unsize without a target".into()) };
                         let target = self.mono(target)?;
                         let (v, t) = self.state_value(other, None)?;
-                        let (d, _) = self.ptr_parts(v, t)?;
-                        let (from_pt, to_pt) = (self.cx.pointee(t), self.cx.pointee(target));
-                        let (Some(fp), Some(tp)) = (from_pt, to_pt) else {
-                            return Err("unsize of a non-pointer".into());
-                        };
-                        let meta = self.unsize_meta(fp, tp)?;
-                        Ok(St::Vl(self.fat_v(d, meta), target))
+                        let v = self.unsize_value(v, t, target)?;
+                        Ok(St::Vl(v, target))
                     }
                 }
             }

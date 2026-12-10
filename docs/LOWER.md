@@ -171,6 +171,35 @@ type the oracle's mono items use. Add it.
   overflow pairs (`FuncBuilder::reserve_small`); objects over 16 bytes live in a far frame area addressed by
   `FrameAddr`.
 
+### M3 status (2026-12-10, "prog")
+
+- **Entry:** when the user's `main` is a Rust fn and std is linked, the entry is rustc's generated C `main`:
+  `std::rt::lang_start::<T>(main, argc as isize, argv, 0)` (`item.rs`, `build_start`), so std's runtime init, the
+  main thread's name, `cleanup` (stdout flushed) and the exit status are std's. `#![no_main]` programs keep their
+  `extern "C" fn main`.
+- **Panics (phase 1):** `__rust_start_panic` (the panic runtime, after the hook printed its message) calls
+  `std::process::exit(101)`; `__rust_panic_cleanup` traps (`call.rs`, `panic_runtime`). Drops do not run during the
+  "unwind" yet.
+- **Allocator shim:** a `#[global_allocator]` static's `GlobalAlloc` methods (with `Layout::from_size_align_unchecked`),
+  else std's `__rdl_*`; the alloc error handler is std's `rust_oom` when std's bodies exist, else alloc's default.
+- **Done in lowering:** opaque `impl Trait` revealed by position in the return type; closure-to-fn-pointer shims
+  (`inst::kind::REIFY`); builtin `Box` deref everywhere (autoderef, `*b`, captures, callees); `CoerceUnsized` structs
+  (`Box<T>` to `Box<dyn Tr>`, `as` casts too, `NonNull` as a transparent pointer); dyn calls named on a box; field
+  offsets of uninhabited layouts; alloc's `write_box_via_move` (`vec![..]`); `c".."` literals; `#[link_name]`;
+  `core_arch` barriers (`isb` no-op, `dmb`/`dsb` fences); field array lengths that are const expressions; captured
+  callables behind a reference; narrow values out of their type's direct slot reach; identity discriminants.
+- **Debugging aids:** `CONCORDE_STUB_TRACE=1` makes every lowering stub write `concorde stub: <name>` to stderr
+  before it traps; lowering errors name the instance's generic arguments.
+- **std hello (scoreboard):** 31 reachable stubs on this branch, all front gaps except one: types written by macros
+  (`UsizeNoHighBit`, `ErrorData`, `FileDesc`, every `Vec`), block-local names in item headers (`catch_unwind::do_call`,
+  `DisplayBacktrace`), `io::const_error!` unexpanded, and traits imported by a `use` inside a block not in scope for
+  method calls (`default_alloc_error_hook`). With fixed's pending front work applied, 21 remain (front items: `cfg_attr`
+  inside extern blocks, `ValidRawFd::new`, `libc` type aliases in `stack_overflow::init`, ...); hello then reaches
+  `stack_overflow::init` at run time and traps there.
+- **Next:** hello and the `tests/m3` programs (SIZING set: `s01`..`s06`) as soon as the front lands; then `Box<dyn
+  FnOnce>` calls (move the box, free it without dropping the contents), `call_once` shims for `Fn`/`FnMut` closures
+  and fn pointers in vtables, and phase-2 unwinding.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,
@@ -197,8 +226,8 @@ type the oracle's mono items use. Add it.
   - C `main(argc, argv)` -> `std::rt::lang_start(user_main, argc, argv, sigpipe)`
   - the allocator shims `__rust_alloc`/`__rust_dealloc`/`__rust_realloc`/`__rust_alloc_zeroed` -> std's
     `__rdl_*` (or a `#[global_allocator]`'s methods), plus `__rust_alloc_error_handler`. Done as call redirects
-    (`call.rs` `allocator_shim`): the `__rdl_*` fns, alloc's `__rdl_alloc_error_handler`, and nothing for
-    `__rust_no_alloc_shim_is_unstable_v2`; `#[global_allocator]` is not handled yet
+    (`call.rs` `allocator_shim`): the `__rdl_*` fns or the `#[global_allocator]` static's methods, std's `rust_oom`
+    (alloc's `__rdl_alloc_error_handler` without std), and nothing for `__rust_no_alloc_shim_is_unstable_v2`
   - drop glue, vtables, `FnOnce` shims for closures and fn pointers, `Clone` shims for closures and tuples
 
 ## GPU lowering (design, not built)

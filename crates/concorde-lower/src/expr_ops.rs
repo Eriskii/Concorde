@@ -2,7 +2,7 @@
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::Fx;
+use crate::fx::{Fx, Pl};
 use crate::place::tsize;
 use concorde_check::ast::k;
 use concorde_codegen::ir::Slot;
@@ -46,6 +46,11 @@ impl Fx<'_, '_, '_> {
     pub fn int_conv(&mut self, s: Slot, from: u8, to: u8, signed: bool) -> Slot {
         if from == to || (from == TY_I64 && to == TY_I64) {
             return s;
+        }
+        if tsize(to) < tsize(from) && s + tsize(to) > crate::place::reach(to) {
+            // `Trunc` reads its source at the narrow width (its low bytes): out of that width's direct reach, load
+            // them through the slot's address instead.
+            return self.ld(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }, to);
         }
         let d = self.tmp(to);
         if tsize(to) > tsize(from) {

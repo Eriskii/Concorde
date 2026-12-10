@@ -199,9 +199,18 @@ impl Fx<'_, '_, '_> {
                 let f = f64::from_bits(val);
                 Ok(V::Sc(self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }), ty))
             }
-            lit::STR | lit::BYTESTR => {
+            lit::STR | lit::BYTESTR | lit::CSTR => {
                 let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);
-                let bytes = self.tb.body.lits[off..off + len].to_vec();
+                let mut bytes = self.tb.body.lits[off..off + len].to_vec();
+                // `c"..."` is a `&CStr`: the bytes and their NUL, the length counting it.
+                if class == lit::CSTR {
+                    bytes.push(0);
+                    let ro = self.cx.rodata(self.b.m, &bytes);
+                    let p = self.tmp(TY_PTR);
+                    self.b.global_addr(p, true, ro);
+                    let l = self.konst(TY_I64, bytes.len() as u64);
+                    return Ok(self.fat_v(p, l));
+                }
                 let ro = self.cx.rodata(self.b.m, &bytes);
                 let p = self.tmp(TY_PTR);
                 self.b.global_addr(p, true, ro);

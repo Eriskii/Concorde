@@ -10,6 +10,7 @@ use concorde_check::ast::k;
 use concorde_codegen::ir::{FuncId, ModuleBuf};
 use concorde_codegen::opcodes::*;
 use concorde_resolve::consts::dk;
+use concorde_ty::consts::tk;
 
 impl Cx<'_> {
     pub fn static_ty(&mut self, def: u32) -> R<u32> {
@@ -190,7 +191,60 @@ impl Fx<'_, '_, '_> {
     }
 }
 
+impl Cx<'_> {
+    /// `std::rt::lang_start` when the user's `main` is a Rust fn and std is linked (rustc's generated C `main` calls
+    /// it); `None` for an `extern "C" fn main` (`#![no_main]`) or a program without std.
+    pub fn lang_start_for(&mut self, main: u32) -> Option<u32> {
+        let sig = self.w.ty_of[main as usize];
+        if sig == 0 || self.tkind(sig) != tk::FN_PTR {
+            return None;
+        }
+        let sl = self.ent(sig)[1];
+        let l = self.list(sl);
+        if l[0] >> concorde_ty::consts::fnh::ABI_SHIFT != 0 {
+            return None;
+        }
+        self.f.paths.find("std::rt::lang_start").find(|&d| self.w.kind(d) == dk::FN)
+    }
+}
+
 impl Fx<'_, '_, '_> {
+    /// rustc's generated C `main(argc, argv)`: `lang_start::<T>(main, argc as isize, argv, sigpipe::DEFAULT)`, its
+    /// result as the exit status.
+    pub fn build_start(cx: &mut Cx<'_>, m: &mut ModuleBuf, fid: FuncId, main: u32, start: u32) -> R<()> {
+        let sig = cx.w.ty_of[main as usize];
+        let sl = cx.ent(sig)[1];
+        let l = cx.list(sl);
+        let out = cx.mono(l[l.len() - 1], &[])?;
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, vec![]);
+        let ps = fx.b.params(&[TY_I64, TY_I64]);
+        fx.begin_body();
+        let mf = fx.cx.func_id(fx.b.m, Key::item(main, vec![]));
+        let fp = fx.tmp(TY_PTR);
+        fx.b.func_addr(fp, mf);
+        let argc = fx.tmp(TY_I64);
+        fx.b.op(OP_SEXT, TY_I64, TY_I32 as u16, argc, ps[0], 0);
+        let sigpipe = fx.konst(TY_I8, 0);
+        let tcx = fx.cx.tcx();
+        let hdr = tcx.intern_list(&[0, out]);
+        let fn_ty = tcx.mk(tk::FN_PTR, hdr, 0);
+        let u8p = tcx.mk(tk::PTR_CONST, concorde_ty::consts::ty::UINT0, 0);
+        let argv_ty = tcx.mk(tk::PTR_CONST, u8p, 0);
+        let isize_ty = concorde_ty::consts::ty::INT0 + 5;
+        let vals = vec![
+            (V::Sc(fp, TY_PTR), fn_ty),
+            (V::Sc(argc, TY_I64), isize_ty),
+            (V::Sc(ps[1], TY_PTR), argv_ty),
+            (V::Sc(sigpipe, TY_I8), concorde_ty::consts::ty::UINT0),
+        ];
+        let r = fx.call_def(start, vec![out], vals, isize_ty)?;
+        let r = fx.sc(r, TY_I64)?;
+        fx.b.ret_val(TY_I64, r);
+        fx.b.block();
+        fx.finish()
+    }
+
     /// The program entry when there are statics: run their initializers (in discovery order), then the user's `main`.
     pub fn build_entry(cx: &mut Cx<'_>, m: &mut ModuleBuf, fid: FuncId, main: FuncId) -> R<()> {
         let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());

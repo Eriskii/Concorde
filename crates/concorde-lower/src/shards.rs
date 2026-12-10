@@ -142,6 +142,7 @@ fn start_cx<'a>(
         shapes_seen: Default::default(),
         bodies: 0,
         check_ms: 0.0,
+        global_alloc: None,
         owners,
         ext_funcs: vec![],
         ceval: Default::default(),

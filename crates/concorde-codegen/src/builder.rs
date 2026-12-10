@@ -28,8 +28,8 @@ impl<'m> FuncBuilder<'m> {
         FuncBuilder { m, id, frame: (out_args + 15) & !15, prologue, out_args: (out_args + 15) & !15, small: (0, 0) }
     }
 
-    /// Reserves `n` bytes now (low in the frame) from which later 1- and 2-byte slots and overflow pairs are taken,
-    /// so they stay within direct reach in a function with more than 4 KiB of other slots.
+    /// Reserves `n` bytes now (low in the frame) from which later 1-, 2- and 4-byte slots and overflow pairs are
+    /// taken, so they stay within direct reach in a function with more than 4 KiB (16 KiB for words) of other slots.
     pub fn reserve_small(&mut self, n: u32) {
         let base = self.slot_bytes(n.max(32), 16);
         self.small = (base, base + n.max(32));
@@ -52,7 +52,7 @@ impl<'m> FuncBuilder<'m> {
 
     /// Allocate `size` bytes with `align` (a stack object, or a pair like `(value, overflow flag)`).
     pub fn slot_bytes(&mut self, size: u32, align: u32) -> Slot {
-        if size <= 2
+        if size <= 4
             && let Some(o) = self.take_small(size, align)
         {
             return o;
@@ -74,7 +74,13 @@ impl<'m> FuncBuilder<'m> {
     pub fn pair_slot(&mut self, ty: u8) -> Slot {
         match self.take_small(tysize(ty) + 1, tysize(ty)) {
             Some(o) => o,
-            None => self.slot_bytes(tysize(ty) + 1, tysize(ty)),
+            None => {
+                let o = self.slot_bytes(tysize(ty) + 1, tysize(ty));
+                // The flag is read as a byte: it has the byte reach.
+                let end = o + tysize(ty) + 1;
+                assert!(end <= 4096, "frame slot out of direct reach (pair flag at {end} > 4096); see IR.md");
+                o
+            }
         }
     }
 

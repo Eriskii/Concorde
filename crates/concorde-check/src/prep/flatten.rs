@@ -72,7 +72,8 @@ impl<'a> Flattener<'a> {
         let text = self.ex.src.text(t.lo[tok as usize], t.hi[tok as usize]).to_vec();
         match c {
             lit::INT => self.int_value(tok),
-            lit::BOOL => (text == b"true") as u64,
+            // A macro-made `true` (`cfg!(..)`) carries the call's span: its symbol says which it is.
+            lit::BOOL => (t.aux[tok as usize] == concorde_lex::sym::KW_TRUE || text == b"true") as u64,
             lit::FLOAT => {
                 let s = String::from_utf8_lossy(&text).replace('_', "");
                 let end = s

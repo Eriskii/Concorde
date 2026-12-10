@@ -52,6 +52,8 @@ pub struct World {
     pub pred_count: Vec<u32>,
     pub preds: Vec<Pred>,
     pub impls: Vec<ImplRec>,
+    /// Per def: the trait an impl def implements (`NONE` for inherent impls and other defs).
+    pub impl_trait: Vec<u32>,
     /// Sorted trait impls `(trait, simplified self type, impl record)`.
     pub tent: Vec<[u32; 3]>,
     /// Per trait def: `(first, first blanket | NONE, end)` into `tent`.
@@ -97,6 +99,11 @@ impl World {
         } else {
             p
         }
+    }
+
+    /// The trait the impl `d` implements, `NONE` for an inherent impl or another kind of def.
+    pub fn trait_of_impl(&self, d: u32) -> u32 {
+        self.impl_trait.get(d as usize).copied().unwrap_or(NONE)
     }
 
     /// Lang item index + 1 of `d` (`consts::lk`), 0 if none.

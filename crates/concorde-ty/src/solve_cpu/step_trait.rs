@@ -32,7 +32,7 @@ impl Solver<'_> {
     }
 
     /// The answer for a lone candidate when no nested obligation is needed to complete it.
-    fn lone(&mut self, goal: &[u32], c: Cand, env: u32) -> Option<Answer> {
+    fn lone(&mut self, tr: u32, goal: &[u32], c: Cand, env: u32) -> Option<Answer> {
         let ng = self.max_var(goal) as usize;
         let mut a = Answer { status: Status::Ok, cand: c.kind, rec: c.id, ..Default::default() };
         match c.kind {
@@ -52,6 +52,16 @@ impl Solver<'_> {
                 let mut st = UState::new(0);
                 unify_args(&self.tcx, self.tcx.list(args), goal, &mut st, true);
                 a.binds = self.header_binds(&st, ng);
+            }
+            CandKind::Object => {
+                // The object's trait ref binds the goal's variables (`dyn Fn(&[u8]): Fn<(?A,)>` gives `?A = &[u8]`).
+                for (t, args) in self.object_traits(goal[0]) {
+                    let mut st = UState::new(0);
+                    if t == tr && unify_args(&self.tcx, &args, goal, &mut st, true) {
+                        a.binds = self.header_binds(&st, ng);
+                        break;
+                    }
+                }
             }
             CandKind::Builtin if c.id != 0 => a.flags |= af::NESTED,
             _ => {}
@@ -74,7 +84,9 @@ impl Solver<'_> {
                 if self.tcx.kind(me) == tk::ERROR && self.is_poisoned(me) {
                     return Step::Done(Answer::err(Why::Unsupported));
                 }
-                if self.is_auto(tr) {
+                // An auto trait is assumed to hold, except for a type parameter: it holds for one only through a
+                // where-clause (specialization asks whether `T: FreezeMarker` follows from an impl's bounds).
+                if self.is_auto(tr) && self.tcx.kind(me) != tk::PARAM {
                     self.mark(super::probe::rf::AUTO);
                     return Step::Done(Answer {
                         status: Status::Ok,
@@ -89,7 +101,7 @@ impl Solver<'_> {
                 }
                 if asm.cands.len() == 1 {
                     self.tick(super::probe::unit::CAND, 1);
-                    if let Some(a) = self.lone(&goal, asm.cands[0], env) {
+                    if let Some(a) = self.lone(tr, &goal, asm.cands[0], env) {
                         return Step::Done(a);
                     }
                 }
@@ -154,7 +166,7 @@ impl Solver<'_> {
             Some(a) => {
                 Answer { flags: if a.status == Status::Ok { af::EVALUATED } else { 0 }, status: Status::Ok, ..a }
             }
-            None => self.lone(&goal, c, env).unwrap_or(Answer {
+            None => self.lone(tr, &goal, c, env).unwrap_or(Answer {
                 status: Status::Ok,
                 cand: c.kind,
                 rec: c.id,

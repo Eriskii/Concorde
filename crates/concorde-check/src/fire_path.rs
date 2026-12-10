@@ -126,7 +126,19 @@ impl Chk<'_> {
                     dk::TY_ALIAS => {
                         let args = self.complete_args(d, &[], false);
                         let at = self.w.ty_of[d as usize];
-                        self.s.tcx.subst(at, &args)
+                        let at = self.s.tcx.subst(at, &args);
+                        // An alias of a projection (`type ValidRawFd = NotAllOnes<RawFd>`, itself
+                        // `<i32 as NotAllOnesHelper>::Type`) names the type it normalizes to.
+                        if self.kind(at) == tk::ALIAS_PROJ {
+                            let e = self.ent(at);
+                            let pargs = self.list(e[2]);
+                            match self.solve_proj(bi, e[1], &pargs) {
+                                Ok(term) => term,
+                                Err(_) => self.norm_aliases(bi, at),
+                            }
+                        } else {
+                            at
+                        }
                     }
                     _ => {
                         self.unsupported(bi, "type-relative prefix");

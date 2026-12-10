@@ -126,9 +126,26 @@ pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     cx.f.krate.get(def as usize) == Some(&cx.user_krate)
 }
 
-/// `Prologue; Trap` (plus the empty trailing block every function ends with).
-fn stub(m: &mut ModuleBuf, fid: FuncId) {
+/// `Prologue; Trap` (plus the empty trailing block every function ends with). With `CONCORDE_STUB_TRACE=1` (a debugging
+/// aid, off by default) the stub first writes `concorde stub: <name>` to stderr.
+fn stub(m: &mut ModuleBuf, fid: FuncId, name: &str) {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE.get_or_init(|| std::env::var_os("CONCORDE_STUB_TRACE").is_some_and(|v| v == "1"));
+    let msg = format!("concorde stub: {name}\n");
+    let off = if trace { Some(m.add_rodata(msg.as_bytes(), 1)) } else { None };
+    let imp = if trace { Some(m.import("_write")) } else { None };
     let mut b = FuncBuilder::new(m, fid, 0);
+    if let (Some(off), Some(imp)) = (off, imp) {
+        use concorde_codegen::opcodes::*;
+        let fd = b.konst_new(TY_I64, 2);
+        let p = b.slot(TY_PTR);
+        b.global_addr(p, true, off);
+        let n = b.konst_new(TY_I64, msg.len() as u64);
+        b.op(OP_ARG, TY_I64, 0, 0, fd, 0);
+        b.op(OP_ARG, TY_PTR, 1, 0, p, 0);
+        b.op(OP_ARG, TY_I64, 2, 0, n, 0);
+        b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+    }
     b.trap();
     b.block();
     b.finish();
@@ -184,7 +201,7 @@ impl Drain {
                     return Err(format!("lowering {}: {e}", describe(cx, &key)));
                 }
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
-                stub(m, fid);
+                stub(m, fid, &describe(cx, &key));
                 st.spans.push(span(m, true));
                 st.stubbed[c] += 1;
                 st.stubs.push(Stub {
@@ -249,6 +266,7 @@ pub fn lower_all<'a>(
         shapes_seen: Default::default(),
         bodies: 0,
         check_ms: 0.0,
+        global_alloc: None,
         owners: None,
         ext_funcs: vec![],
         ceval: Default::default(),
@@ -273,7 +291,14 @@ pub fn lower_all<'a>(
         cx.panic_handler = Some(p);
         cx.func_id(&mut m, Key::item(p, vec![]));
     }
-    let entry = cx.func_id(&mut m, Key::item(main, vec![]));
+    let entry = match cx.lang_start_for(main) {
+        Some(start) => {
+            let f = m.declare_func();
+            Fx::build_start(&mut cx, &mut m, f, main, start)?;
+            f
+        }
+        None => cx.func_id(&mut m, Key::item(main, vec![])),
+    };
     m.entry_func = entry.0;
     let mut dr = Drain { qi: 0, statics_done: 0, phase_a: true, stencils: StencilCheck::new() };
     let (t_a, shard_names) = match env.ctx {
@@ -343,7 +368,7 @@ pub fn lower_all<'a>(
 pub(crate) fn describe(cx: &Cx, key: &Key) -> String {
     match key.kind {
         kind::DROP => format!("drop glue #{}", key.def),
-        kind::CLOSURE => match cx.sess.closures.get(&key.def) {
+        kind::CLOSURE | kind::REIFY => match cx.sess.closures.get(&key.def) {
             Some(&(owner, _)) => format!("closure #{} in {}", key.def, cx.path(owner)),
             None => format!("closure #{}", key.def),
         },

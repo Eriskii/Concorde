@@ -9,7 +9,7 @@ pub fn tsize(ty: u8) -> u32 {
     1 << TY_LOG2[ty as usize]
 }
 
-fn reach(ty: u8) -> u32 {
+pub fn reach(ty: u8) -> u32 {
     match tsize(ty) {
         1 => 4096,
         2 => 8192,
@@ -155,5 +155,32 @@ impl Fx<'_, '_, '_> {
 
     pub fn ok_unit(&self) -> R<()> {
         Ok(())
+    }
+
+    /// The place `*b` names for a `Box` at `pl` of type `t` (builtin, as in rustc): the box's pointer is its first
+    /// field's first field (`Box(Unique { pointer: NonNull<T> }, alloc)`), and `NonNull` is a transparent raw pointer.
+    pub fn box_deref(&mut self, pl: Pl, t: u32) -> R<(Pl, u32)> {
+        let inner = self.cx.box_inner(t).ok_or("box deref of a non-box")?;
+        let (mut p, mut ty) = (pl, t);
+        for _ in 0..2 {
+            let ft = *self.field_tys(ty, 0)?.first().ok_or("box without a pointer field")?;
+            p = self.field_pl(p, ty, 0, 0)?;
+            ty = ft;
+        }
+        let nonnull = self.cx.tkind(ty) == concorde_ty::consts::tk::ADT && {
+            let d = self.cx.ent(ty)[1];
+            self.cx.path(d) == "core::ptr::non_null::NonNull"
+        };
+        if !nonnull {
+            return Err(format!("box pointer field of type {}", self.cx.show(ty)));
+        }
+        let ptr = if self.cx.is_unsized(inner) {
+            let (d, m) = self.load_fat(p);
+            Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }
+        } else {
+            let d = self.ld(p, TY_PTR);
+            Pl { b: Base::Ptr(d), off: 0, meta: None }
+        };
+        Ok((ptr, inner))
     }
 }

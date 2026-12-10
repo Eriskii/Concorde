@@ -167,7 +167,14 @@ impl Solver<'_> {
                         let p = dyn_parts(&l);
                         let mut args = vec![me];
                         args.extend_from_slice(&l[p.args]);
-                        let mut v = vec![Obl::Trait { def: p.principal, args }];
+                        // The object's projection bounds hold for the source too (`Closure: Unsize<dyn Fn(A) -> R>`
+                        // needs `<Closure as FnOnce<A>>::Output == R`, which gives a closure its return type).
+                        let mut v = vec![];
+                        for pair in l[p.binds.clone()].chunks(2) {
+                            let alias = self.tcx.alias(pair[0], &args);
+                            v.push(Obl::Proj { alias, term: pair[1] });
+                        }
+                        v.insert(0, Obl::Trait { def: p.principal, args });
                         let sized = self.w.lang_def[lk::SIZED as usize - 1];
                         v.push(Obl::Trait { def: sized, args: vec![me] });
                         Some(v)

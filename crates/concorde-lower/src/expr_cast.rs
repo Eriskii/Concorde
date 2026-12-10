@@ -17,7 +17,9 @@ impl Fx<'_, '_, '_> {
         if let Some(adjs) = self.tb.adj.get(&n).cloned() {
             for a in adjs {
                 t = match a {
-                    concorde_check::cx::Adj::Deref { overloaded: false } => self.cx.pointee(t).ok_or("deref type")?,
+                    concorde_check::cx::Adj::Deref { overloaded: false } => {
+                        self.cx.pointee(t).or_else(|| self.cx.box_inner(t)).ok_or("deref type")?
+                    }
                     concorde_check::cx::Adj::Deref { overloaded: true } => self.overloaded_deref_ty(t)?,
                     concorde_check::cx::Adj::Borrow { mutable } => {
                         self.cx.tcx().mk(if mutable { tk::REF_MUT } else { tk::REF }, t, 0)
@@ -69,6 +71,10 @@ impl Fx<'_, '_, '_> {
                 return Ok(V::Sc(d, TY_PTR));
             }
             return Ok(v);
+        }
+        // `Box<[T; N]> as Box<[T]>`: an unsizing cast of a `CoerceUnsized` struct.
+        if sk == tk::ADT && tk_ == tk::ADT {
+            return self.unsize_value(v, st, tt);
         }
         if sk == tk::ADT {
             // Fieldless enum to integer: the discriminant.
@@ -141,6 +147,10 @@ impl Fx<'_, '_, '_> {
         if let Variants::Single { index } = tl.l.variants {
             let d = adt.discrs.get(index).copied().unwrap_or(0);
             return Ok(self.konst(TY_I64, d as u64));
+        }
+        // Discriminants equal to the variant indices (no explicit ones): the index is the value.
+        if adt.discrs.iter().enumerate().all(|(i, &d)| d as i128 == i as i128) {
+            return Ok(vi);
         }
         // Chain over the variants' discriminants.
         let res = self.tmp(TY_I64);

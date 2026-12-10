@@ -84,9 +84,19 @@ impl Chk<'_> {
     /// `f(args)` where `f: Fn*(A..) -> R`: select the trait, project `FnOnce::Output`.
     fn overloaded_call(&mut self, i: usize, callee_ty: u32, args: &[u32]) -> Fire {
         // The callee is autodereferenced to the callable (`f: &mut F` calls through `F`, like rustc's autoderef steps).
+        // A box is too: rustc calls `<Box<F> as Fn*>` there, which forwards to `F`, but whether the impl applies and
+        // what the inputs are is decided by its nested `F: Fn*<Args>`, which a selection does not look at.
         let mut callee_ty = callee_ty;
-        while matches!(self.kind(callee_ty), tk::REF | tk::REF_MUT) {
-            let inner = self.ent(callee_ty)[1];
+        loop {
+            let e = self.ent(callee_ty);
+            let inner = match e[0] {
+                tk::REF | tk::REF_MUT => e[1],
+                tk::ADT if e[1] == self.lang.boxed => match self.list(e[2]).first() {
+                    Some(&x) => x,
+                    None => break,
+                },
+                _ => break,
+            };
             match self.head(inner) {
                 Some(h) => callee_ty = h,
                 None => break,
@@ -107,7 +117,8 @@ impl Chk<'_> {
                 (self.lang.fn_mut, "FnMut::call_mut"),
                 (self.lang.fn_once, "FnOnce::call_once"),
             ] {
-                if self.solve_trait(bi, tr, &[callee_ty, tup], true) == Status::Ok {
+                let st = self.solve_trait(bi, tr, &[callee_ty, tup], true);
+                if st == Status::Ok {
                     chosen = Some(name);
                     break;
                 }

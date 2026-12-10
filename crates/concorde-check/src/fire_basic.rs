@@ -128,9 +128,11 @@ impl Chk<'_> {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
                 let m = tk_ == tk::REF_MUT;
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
-                // `&?X` to `&dyn Trait` / `&[T]`: an unsize needs the source type (a projection still to normalize,
-                // `&metadata(ptr)`); unifying now would make the source `dyn Trait`.
-                if self.is_infer(sa) && matches!(self.kind(sb), tk::DYN | tk::SLICE) && self.phase == 0 {
+                // `&?X` to `&dyn Trait` / `&[T]` / `&CStr`: an unsize or a deref coercion needs the source type (a
+                // projection still to normalize, `&metadata(ptr)`, a binding of a match arm whose scrutinee is not
+                // known yet, `f(&s)` with `s: CString`); unifying now would make the source the target. rustc has
+                // checked the source before it coerces.
+                if self.is_infer(sa) && !self.is_infer(sb) && self.phase == 0 {
                     return Fire::Wait;
                 }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;

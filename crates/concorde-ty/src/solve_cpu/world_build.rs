@@ -81,9 +81,11 @@ impl World {
         });
         let (defs, gen_total, gen_own, mut ty_of, dflags) = pd;
         let (impls, tent, tseg, spec_parent) = ip;
+        let mut impl_trait = vec![NONE; ty_of.len()];
         for im in &impls {
             if im.def != NONE {
                 ty_of[im.def as usize] = im.self_ty;
+                impl_trait[im.def as usize] = im.trait_def;
             }
         }
         let (lang, lang_def, pred_first, pred_count, preds) = lp;
@@ -100,6 +102,7 @@ impl World {
             pred_count,
             preds,
             impls,
+            impl_trait,
             tent,
             tseg,
             spec_parent,

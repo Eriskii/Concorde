@@ -1,7 +1,7 @@
 //! Place expressions: locals, captures, statics, fields, indexing, dereferences.
 
 use crate::R;
-use crate::expr::V;
+use crate::expr::{St, V};
 use crate::fx::{Base, Fx, Pl};
 use concorde_check::ast::k;
 use concorde_check::capture_place::{PK, VALUE};
@@ -52,6 +52,11 @@ impl Fx<'_, '_, '_> {
                 }
                 let op = self.kids(n)[0];
                 let st = self.adjusted(op)?;
+                let (St::P(_, t) | St::Vl(_, t)) = st;
+                if self.cx.box_inner(t).is_some() {
+                    let (pl, t) = self.into_place(st)?;
+                    return self.box_deref(pl, t);
+                }
                 let (v, t) = self.state_value(st, Some(op))?;
                 if let Some(pt) = self.cx.pointee(t) {
                     let (d, m) = self.ptr_parts(v, t)?;
@@ -144,6 +149,7 @@ impl Fx<'_, '_, '_> {
             let Some((mut pl, mut t)) = self.capture_place(var, &projs[..k])? else { continue };
             for p in &projs[k..] {
                 match *p {
+                    PK::Deref if self.cx.box_inner(t).is_some() => (pl, t) = self.box_deref(pl, t)?,
                     PK::Deref => {
                         let pt = self.cx.pointee(t).ok_or("capture projection: deref of a non-pointer")?;
                         let tl = self.tl(t)?;

@@ -27,7 +27,8 @@ impl Fx<'_, '_, '_> {
                 let w = self.b.slot(TY_I64);
                 let z = self.konst(TY_I64, 0);
                 self.b.copy(TY_I64, w, z);
-                self.b.copy(ty, w, s);
+                // Through `st`: a narrow value has a shorter direct reach than the word slot it goes into.
+                self.st(Pl { b: crate::fx::Base::Fr(w), off: 0, meta: None }, ty, s);
                 Ok(w)
             }
             V::Mem(p) => {
@@ -116,6 +117,11 @@ impl Fx<'_, '_, '_> {
             (Abi::Zst, _) => V::Zst,
             (Abi::Ind, _) => V::Mem(rpl.unwrap()),
             (Abi::W8, Some(s)) | (Abi::W16, Some(s)) => match rtl.sc {
+                // The result register's slot is word-sized; a narrower value read from it in place must be within
+                // that narrower type's direct reach, else it moves to a slot of its own.
+                Some(ty) if tsize(ty) < 8 && s + tsize(ty) > crate::place::reach(ty) => {
+                    V::Sc(self.ld(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }, ty), ty)
+                }
                 Some(ty) => V::Sc(s, ty),
                 None => V::Mem(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
             },
@@ -167,19 +173,27 @@ impl Fx<'_, '_, '_> {
 
     /// `f(args)` where `f` is a closure, a reference to one, or a `dyn Fn*` object.
     fn call_callable(&mut self, n: u32, callee: u32, argn: &[u32], ret: u32) -> R<V> {
-        let st = self.adjusted(callee)?;
-        let (mut pl, mut t) = match st {
-            crate::expr::St::P(p, t) => (p, t),
-            other => self.into_place(other)?,
+        let (mut pl, mut t) = match self.callee_capture(callee)? {
+            Some(x) => x,
+            None => match self.adjusted(callee)? {
+                crate::expr::St::P(p, t) => (p, t),
+                other => self.into_place(other)?,
+            },
         };
-        // Peel references (the checker autoderefs the callee).
-        while matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
-            let pt = self.cx.pointee(t).unwrap();
-            let tl = self.tl(t)?;
-            let v = self.load_v(pl, &tl);
-            let (d, m) = self.ptr_parts(v, t)?;
-            pl = Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m };
-            t = pt;
+        // Peel references and boxes (the checker autoderefs the callee).
+        loop {
+            if matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
+                let pt = self.cx.pointee(t).unwrap();
+                let tl = self.tl(t)?;
+                let v = self.load_v(pl, &tl);
+                let (d, m) = self.ptr_parts(v, t)?;
+                pl = Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m };
+                t = pt;
+            } else if self.cx.box_inner(t).is_some() {
+                (pl, t) = self.box_deref(pl, t)?;
+            } else {
+                break;
+            }
         }
         match self.cx.tkind(t) {
             tk::CLOSURE => {
@@ -216,9 +230,22 @@ impl Fx<'_, '_, '_> {
             }
             tk::DYN => {
                 let (def, args) = self.tb.callee.get(&n).cloned().ok_or("dyn call without a callee")?;
-                let args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
-                let Instance::Virtual { slot, .. } = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) else {
-                    return Err("dyn call is not virtual".into());
+                let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
+                // The checker may name the call on a box or reference of the object (`<Box<dyn Fn()> as Fn>::call`),
+                // which forwards to the object's method: call that one directly.
+                if let Some(a0) = args.first_mut() {
+                    *a0 = t;
+                }
+                let slot = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+                    Instance::Virtual { slot, .. } => slot,
+                    other => {
+                        let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
+                        return Err(format!(
+                            "dyn call of {} <{}> is not virtual: {other:?}",
+                            self.cx.path(def),
+                            a.join(", ")
+                        ));
+                    }
                 };
                 let data = self.addr(pl);
                 let meta = pl.meta.ok_or("dyn place without a vtable")?;
@@ -232,6 +259,21 @@ impl Fx<'_, '_, '_> {
             }
             _ => Err(format!("call of a value of type {}", self.cx.show(t))),
         }
+    }
+
+    /// In a closure, a callee `f: &mut F` of the enclosing fn that the closure captured only behind the reference
+    /// (the call reborrows `*f`, so the capture is `*f`): the place of the `F`.
+    fn callee_capture(&mut self, callee: u32) -> R<Option<(Pl, u32)>> {
+        if self.clo.is_none() {
+            return Ok(None);
+        }
+        let Some((var, chain)) = self.chain_of_named(callee) else { return Ok(None) };
+        if self.locals.contains_key(&var) || self.capture_place(var, &chain)?.is_some() {
+            return Ok(None);
+        }
+        let mut projs = chain;
+        projs.push(concorde_check::capture_place::PK::Deref);
+        self.capture_place(var, &projs)
     }
 
     /// The function pointer in slot `slot` of the vtable at `vt`.
@@ -254,10 +296,17 @@ impl Fx<'_, '_, '_> {
             if let Some(v) = self.allocator_shim(def, &vals, ret)? {
                 return Ok(v);
             }
+            if let Some(v) = self.panic_runtime(def, ret)? {
+                return Ok(v);
+            }
+            if let Some(v) = self.llvm_intrinsic(def)? {
+                return Ok(v);
+            }
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
-        if let Some(name) = path.strip_prefix("core::intrinsics::") {
+        if let Some(name) = path.strip_prefix("core::intrinsics::").or_else(|| path.strip_prefix("alloc::intrinsics::"))
+        {
             return self.intrinsic(name, &args, vals, ret);
         }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
@@ -322,31 +371,122 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(p, &tl))
     }
 
-    /// The allocator shim rustc generates when there is no `#[global_allocator]`: `__rust_alloc` and friends are
-    /// std's `__rdl_*`, `__rust_alloc_error_handler` is alloc's default handler (it prints the same message and
-    /// aborts), and `__rust_no_alloc_shim_is_unstable_v2` does nothing.
+    /// The allocator shim rustc generates. `__rust_alloc` and friends call the `#[global_allocator]` static's
+    /// `GlobalAlloc` methods (with a `Layout` made from the size and alignment), or std's `__rdl_*` without one.
+    /// `__rust_alloc_error_handler` is the `#[alloc_error_handler]`, std's `rust_oom` (it prints "memory allocation of N
+    /// bytes failed" and aborts), or alloc's default handler without std; `__rust_no_alloc_shim_is_unstable_v2` does
+    /// nothing.
     fn allocator_shim(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
-        let target = match self.cx.name_of(def).as_str() {
+        let name = self.cx.name_of(def);
+        let (rdl, method) = match name.as_str() {
             "__rust_no_alloc_shim_is_unstable_v2" => return Ok(Some(V::Zst)),
-            "__rust_alloc" => "std::alloc::__default_lib_allocator::__rdl_alloc",
-            "__rust_dealloc" => "std::alloc::__default_lib_allocator::__rdl_dealloc",
-            "__rust_realloc" => "std::alloc::__default_lib_allocator::__rdl_realloc",
-            "__rust_alloc_zeroed" => "std::alloc::__default_lib_allocator::__rdl_alloc_zeroed",
-            "__rust_alloc_error_handler" => "alloc::alloc::__alloc_error_handler::__rdl_alloc_error_handler",
+            "__rust_alloc" => ("std::alloc::__default_lib_allocator::__rdl_alloc", "alloc"),
+            "__rust_dealloc" => ("std::alloc::__default_lib_allocator::__rdl_dealloc", "dealloc"),
+            "__rust_realloc" => ("std::alloc::__default_lib_allocator::__rdl_realloc", "realloc"),
+            "__rust_alloc_zeroed" => ("std::alloc::__default_lib_allocator::__rdl_alloc_zeroed", "alloc_zeroed"),
+            "__rust_alloc_error_handler" => {
+                // std's handler when std is linked (its bodies are checked), else alloc's default.
+                if let Some(oom) = self.cx.f.def("std::alloc::rust_oom").filter(|&d| self.cx.body_of(d).is_ok()) {
+                    let layout = self.layout_value(vals[0].0, vals[1].0)?;
+                    return self.call_def(oom, vec![], vec![layout], ret).map(Some);
+                }
+                ("alloc::alloc::__alloc_error_handler::__rdl_alloc_error_handler", "")
+            }
             _ => return Ok(None),
         };
-        let Some(d) = self.cx.f.def(target) else {
+        if !method.is_empty()
+            && let Some(ga) = self.cx.global_allocator()
+        {
+            let t = self.cx.static_ty(ga)?;
+            let ga_tr = self.cx.f.def("core::alloc::global::GlobalAlloc").ok_or("no GlobalAlloc trait")?;
+            let f = self.cx.trait_fn(ga_tr, method)?;
+            let (sp, _) = self.static_place(ga)?;
+            let sref = self.addr(sp);
+            let rt = self.cx.tcx().mk(tk::REF, t, 0);
+            let mut args = vec![(V::Sc(sref, TY_PTR), rt)];
+            match method {
+                "dealloc" => {
+                    args.push(vals[0]);
+                    args.push(self.layout_value(vals[1].0, vals[2].0)?);
+                }
+                "realloc" => {
+                    args.push(vals[0]);
+                    args.push(self.layout_value(vals[1].0, vals[2].0)?);
+                    args.push(vals[3]);
+                }
+                _ => args.push(self.layout_value(vals[0].0, vals[1].0)?),
+            }
+            return self.call_def(f, vec![t], args, ret).map(Some);
+        }
+        let Some(d) = self.cx.f.def(rdl) else {
             return Err(format!(
-                "allocator shim: `{target}` not found (a program without std needs a `#[global_allocator]`)"
+                "allocator shim: `{rdl}` not found (a program without std needs a `#[global_allocator]`)"
             ));
         };
         let f = self.cx.func_id(self.b.m, Key::item(d, vec![]));
         self.emit_call(Target::Direct(f), vals, ret).map(Some)
     }
 
+    /// The panic runtime's entry points, phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after
+    /// the hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
+    /// cleanup (stdout is flushed), then exit status 101. `__rust_panic_cleanup` (catching a panic) is unreachable.
+    fn panic_runtime(&mut self, def: u32, ret: u32) -> R<Option<V>> {
+        match self.cx.name_of(def).as_str() {
+            "__rust_start_panic" => {
+                let exit = self.cx.f.def("std::process::exit").ok_or("no std::process::exit")?;
+                let code = self.konst(TY_I32, 101);
+                let i32_ty = concorde_ty::consts::ty::INT0 + 2;
+                self.call_def(exit, vec![], vec![(V::Sc(code, TY_I32), i32_ty)], concorde_ty::consts::ty::NEVER)?;
+                self.undef(ret).map(Some)
+            }
+            "__rust_panic_cleanup" => {
+                self.b.trap();
+                self.b.block();
+                self.undef(ret).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// LLVM intrinsics that `core_arch` declares in `extern "unadjusted"` blocks: the barriers. `isb` (the hint of
+    /// `core::hint::spin_loop`) orders nothing a program can observe and is a no-op; `dmb` and `dsb` are full fences.
+    fn llvm_intrinsic(&mut self, def: u32) -> R<Option<V>> {
+        let sig = self.cx.w.ty_of[def as usize];
+        if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
+            return Ok(None);
+        }
+        let hl = self.cx.ent(sig)[1];
+        let hdr = self.cx.list(hl)[0];
+        if concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize)
+            != Some(&"unadjusted")
+        {
+            return Ok(None);
+        }
+        match self.cx.name_of(def).as_str() {
+            "isb" => Ok(Some(V::Zst)),
+            "dmb" | "dsb" => {
+                self.b.fence(ORD_ACQREL);
+                Ok(Some(V::Zst))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `Layout::from_size_align_unchecked(size, align)` (the alignment as a `usize` or an `Alignment`).
+    fn layout_value(&mut self, size: V, align: V) -> R<(V, u32)> {
+        let usize_ty = concorde_ty::consts::ty::UINT0 + 5;
+        let ctor = (0..16)
+            .find_map(|i| self.cx.f.def(&format!("core::alloc::layout::{{impl#{i}}}::from_size_align_unchecked")))
+            .ok_or("no Layout::from_size_align_unchecked")?;
+        let ld = self.cx.f.def("core::alloc::layout::Layout").ok_or("no Layout")?;
+        let lt = self.cx.tcx().adt(ld, &[]);
+        let v = self.call_def(ctor, vec![], vec![(size, usize_ty), (align, usize_ty)], lt)?;
+        Ok((v, lt))
+    }
+
     /// A C call through the GOT (AAPCS64 for scalars and pointers).
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
-        let name = format!("_{}", self.cx.name_of(def));
+        let name = format!("_{}", self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def)));
         let imp = self.b.m.import(&name);
         let mut args: Vec<(u8, Slot)> = vec![];
         let (mut ni, mut nf) = (0u16, 0u16);

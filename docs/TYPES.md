@@ -339,6 +339,29 @@ save at most about 1 ms of wall time. The lead stopped v1 there (no twin, no ker
 whole-build profile and the CPU overhead above. The fuel numbers stay as the starting budgets if T3 moves to the GPU
 later with shapes that pay.
 
+### Next: the approved GPU steps after the CPU cuts (2026-12-10, nothing built yet)
+
+Chosen from the profile above ("Check-stage profile"); both approved by the lead, in this order.
+
+1. **Two command buffers in flight.** The lockstep GPU thread calls `commit_and_wait`, so submissions that arrive
+   while a buffer runs wait for it and then for their own; "wait for records" is now the largest item (188 ms summed
+   on 8 workers). Needs a non-blocking commit plus completion in `concorde_gpu`'s batch API; no new kernel.
+   Conditions: every wait stays under the guard's `WaitWatch`; each buffer still counts against
+   `CONCORDE_GPU_MAX_MS`; the in-flight depth is capped at 2; the cross-process lock and the tripwire behave as
+   before; a test checks that the guard still trips on an over-limit buffer.
+2. **A typed-results resolve kernel, twin first.** At a chunk's end every node type is resolved under the final
+   variable table (`Chk::typed`, 75 ms summed). Measured on the whole build: 1.54M node types, of which only 19.5k
+   (1.3%) resolve to a type the worker's interner does not have yet, and 11k still hold projections (normalized on the
+   CPU). v1: one thread per node type follows the ivar chain and finds the resolved type with read-only lookups in a
+   hash of the base interner plus the worker's delta; a miss or a projection falls back to the CPU. Conditions:
+   read-only, no interner writes on the GPU (the concorde-ty interner audit of rule 6 comes only if the GPU is ever
+   to create the 1.3%); the chain walk's fuel comes from the measured maximum; hash probes are bounded; tiny first
+   runs with `CONCORDE_GPU_MAX_MS=100`; GPU results equal to the twin's; then byte-identical builds; on by default
+   only if the check stage gets faster end to end.
+
+Later: `gen_all` as a kernel; T3 `drive` (107 ms summed) only for goal shapes that pay, starting from the probe's
+budgets above.
+
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 
 The profile's largest item (24%) was `Solver::env_of_def` per body: every fn re-elaborated its parents'

@@ -330,6 +330,34 @@ must be identical to `exec::run`'s, body for body.
   type-relative paths. 0 solver panics on the std build and the selection; oracle 98.61% -> 98.63% exact, semantic
   794 -> 770 (before the merge).
 
+### Rules changed since the lockstep kernels (M3, "prog", 2026-12-10)
+
+Typing-rule changes made on the CPU path after gpucheck's M2 port (346030f), for the kernels to follow. Each names the
+CPU function; "solver" items are `solve_cpu` only (T3 is not on the GPU) and need no kernel port, but they change the
+answers the item rules see.
+
+1. **The implemented trait is in scope inside a trait impl** (rustc's `current_trait_ref`): `Chk::new` adds
+   `World::trait_of_impl(generics_parent(def))` to the body's `scope_traits` (`round.rs`). `kind.fmt(f)` in
+   `impl fmt::Display for io::Error` is `Display::fmt` with only `fmt` imported. If the kernels read the body's trait
+   list from `BodyInfo`, nothing else changes.
+2. **An overloaded call peels boxes like references** (`fire_call.rs`, `overloaded_call`): the callee `Box<F>` is
+   tried as `F` (rustc calls `<Box<F> as Fn*>`, which forwards; whether that impl applies and what the inputs are is
+   decided by its nested `F: Fn*<Args>`, which a selection does not evaluate).
+3. **A coercion `&?X -> &T` waits in phase 0 whenever the target pointee is known** (`fire_basic.rs`, `fire_coerce`;
+   was: only `&dyn Trait` / `&[T]` targets). A match binding coerced before its scrutinee was known became the target
+   type (`f(&s)` with `s: CString` against `&CStr`). Kernel: `rules::fire_coerce`, `check_rules.metal`.
+4. **`c".."` literals are `&'static CStr`** (`genr_ctl.rs`, `gen_lit`; was unsupported).
+5. Solver: **an object candidate binds the goal's variables** (`step_trait.rs`, `lone`): `dyn Fn(&CStr) -> R:
+   Fn<(?A,)>` gives `?A = &CStr`, so the arguments of a call through `&dyn Fn` coerce to the object's inputs.
+6. Solver: **`Unsize` to `dyn` also requires the object's projection bounds** (`builtin.rs`): a closure unsized to
+   `&dyn Fn(A) -> R` gets `R` as its return type through `<C as FnOnce<A>>::Output == R`.
+7. Solver: **an auto trait holds for a type parameter only through a where-clause** (`step_trait.rs`; was assumed
+   for every type). Specialization on `T: FreezeMarker` (blanket over `T: Freeze`) now orders the two
+   `UnstableSmallSortTypeImpl` impls.
+8. Tables: **field types whose array lengths are const expressions** (`TypeId`, `pthread_mutex_t`) carry
+   `[UNEVAL, field, 0, 3 | ARRAY_LEN << 2]` like signature lengths, for fields of non-generic ADTs
+   (`prep/synth.rs`, `anon_array_lens`; the sites are prepared and checked with the signature consts).
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

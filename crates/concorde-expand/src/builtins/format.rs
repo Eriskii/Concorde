@@ -205,7 +205,7 @@ fn parse_template(
 
 pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let (lo, hi) = call.args;
-    let parts = split_commas(&ex.toks, lo, hi);
+    let parts = split_exprs(&ex.toks, lo, hi);
     let first = *parts.first().ok_or("requires at least a format string argument")?;
     let tpl = lit::arg_string(ex, call, first.0, first.1)?;
     let tpl_tok = first.0;

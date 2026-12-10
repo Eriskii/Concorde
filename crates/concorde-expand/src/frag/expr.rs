@@ -124,8 +124,9 @@ pub fn skip_expr(r: &Rec, start: usize) -> u32 {
         {
             i += 1;
         } else if k == kind::PUNCT {
+            // A glued operator is one step: the second `<` of `a << b` does not open a qualified path.
             let c = r.v.aux[i] as u8;
-            i += 1;
+            i += glue_len(&r.v, i, r.end);
             prefix = c != b'?';
         } else {
             i += 1;

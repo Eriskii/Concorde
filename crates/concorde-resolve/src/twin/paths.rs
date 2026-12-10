@@ -317,12 +317,12 @@ pub fn resolve_tail(
         cur = if res::class(r) == res::DEF { t.d1[res::payload(r) as usize][1] } else { NONE };
         i += 1;
     }
-    if out.rest == 0
-        && res::class(r) == res::DEF
-        && def_kind_of(d0[res::payload(r) as usize]) == dk::MOD
-        && sw[0] < seg::SPECIAL
-        && ns_last == NS_TYPE
-    {
+    // rustc's primitive fallback (`resolve_qpath`): a path to a module in type position, or a failed path in type
+    // position or of several segments, whose first segment is a primitive type's name is that primitive (`use
+    // crate::str;` does not hide `str`; `char::is_whitespace` with core's module `char` in scope).
+    let to_mod = out.rest == 0 && res::class(r) == res::DEF && def_kind_of(d0[res::payload(r) as usize]) == dk::MOD;
+    let failed = out.flags & pf::UNRESOLVED != 0;
+    if sw[0] < seg::SPECIAL && ((to_mod && ns_last == NS_TYPE) || (failed && (ns_last == NS_TYPE || n > 1))) {
         let pr = t.prim_of(sw[0]);
         if pr != 0 {
             r = pr;
@@ -433,16 +433,34 @@ pub fn resolve_qself(
 ) -> PathOut {
     let mut out = PathOut { res: 0, rest: n, flags: 0 };
     if nt != 0 && nt <= n {
-        out = resolve_segs(t, a, d0, d, mm, cr, sw, nt, NS_TYPE, ed_idx, o, m);
-        out.rest += n - nt;
-        if out.rest == 1 && res::class(out.res) == res::DEF {
-            let tc = t.d1[res::payload(out.res) as usize][1];
-            if tc != NONE && t.cinfo[tc as usize][2] == dk::TRAIT && nt < n && sw[nt as usize] < seg::SPECIAL {
-                let l = t.look_in(tc, ns_last, sw[nt as usize], NONE, [NONE; 3], mm, o, m);
-                if l.status == LK_FOUND {
-                    out.res = l.res;
-                    out.rest = 0;
-                }
+        let tp = resolve_segs(t, a, d0, d, mm, cr, sw, nt, NS_TYPE, ed_idx, o, m);
+        return qself_finish(t, tp, sw, n, nt, ns_last, mm, o, m);
+    }
+    out.flags |= pf::QSELF;
+    out
+}
+
+/// `qself_finish`: `<T as Trait>::Name` from the resolution `tp` of its trait path (the first `nt` of `n` segments):
+/// the trait's item `Name` when it has one, else the trait with the rest left.
+pub fn qself_finish(
+    t: &Tab<'_>,
+    mut out: PathOut,
+    sw: &[u32],
+    n: u32,
+    nt: u32,
+    ns_last: u32,
+    mm: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    out.rest += n - nt;
+    if out.rest == 1 && res::class(out.res) == res::DEF {
+        let tc = t.d1[res::payload(out.res) as usize][1];
+        if tc != NONE && t.cinfo[tc as usize][2] == dk::TRAIT && nt < n && sw[nt as usize] < seg::SPECIAL {
+            let l = t.look_in(tc, ns_last, sw[nt as usize], NONE, [NONE; 3], mm, o, m);
+            if l.status == LK_FOUND {
+                out.res = l.res;
+                out.rest = 0;
             }
         }
     }

@@ -392,6 +392,7 @@ impl Chk<'_> {
             | k::ARM
             | k::E_FIELD_INIT
             | k::ATTR
+            | k::ABI
             | k::LIFETIME
             | k::DELIM
             | k::PATH_SEG => {}

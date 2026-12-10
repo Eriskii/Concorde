@@ -293,8 +293,9 @@ __attribute__((noinline)) uint skip_expr(thread const Rec& r, uint start) {
         } else if (rkw(r, i, SYM_MOVE) || rkw(r, i, SYM_STATIC) || rkw(r, i, SYM_ASYNC) || rkw(r, i, SYM_CONST) || rkw(r, i, SYM_UNSAFE)) {
             i += 1;
         } else if (k == K_PUNCT) {
+            // A glued operator is one step: the second `<` of `a << b` does not open a qualified path.
             uint c = r.aux[i] & 255u;
-            i += 1;
+            i += glue_len(r, i, r.end);
             prefix = c != '?';
         } else {
             i += 1;

@@ -43,6 +43,9 @@ pub struct Body {
     pub litval: Vec<u64>,
     /// For a binding that repeats the name of an earlier binding of the same or-pattern: that binding.
     pub alias: Vec<u32>,
+    /// The expander arena node each node was made from (`NONE` for the synthetic root, parameter list and initializer
+    /// block): the key to the front's body path records (`prep::bodies`).
+    pub old: Vec<u32>,
     /// For `E_FORMAT_ARGS`: nothing extra yet. Items found in the body and macros that stayed unexpanded.
     pub n_items: u32,
     pub n_unexpanded: u32,
@@ -73,6 +76,7 @@ impl Body {
         self.suffix.push(NONE);
         self.litval.push(0);
         self.alias.push(NONE);
+        self.old.push(NONE);
         n
     }
     pub fn end(&self, n: u32) -> u32 {

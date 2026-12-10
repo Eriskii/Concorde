@@ -15,8 +15,8 @@ struct Params {
     uint has_hyg;
     uint n_defs;        // body resolution: the number of defs
     uint locals_cap;    // body resolution: locals per body
-    uint pad1;
-    uint pad2;
+    uint n_bodies;      // body resolution: the number of bodies
+    uint out_cap;       // body resolution: path records before the status records
 };
 
 // iflags bits of an item.
@@ -38,9 +38,10 @@ struct Arena {
 };
 
 // Nearest ancestor of node `i` that is a def (not FILE) or a FILE; NONE if there is none.
-inline uint def_ancestor(thread const Arena& a, uint i) {
+inline uint def_ancestor(thread const Arena& a, uint i, thread uint& ovf) {
     uint p = a.parent[i];
-    while (p != NONE) {
+    for (uint f = 0u; p != NONE; f++) {
+        if (f >= FUEL_UP) { ovf |= OVF_FUEL; return NONE; }
         uint k = kind_of(a.head[p]);
         if (k == K_FILE || is_def_kind(k)) return p;
         p = a.parent[p];
@@ -49,11 +50,12 @@ inline uint def_ancestor(thread const Arena& a, uint i) {
 }
 
 // Leading ATTR children of node `i` summarised as DA_* bits.
-inline uint attr_bits(thread const Arena& a, uint i, device const uint* wk) {
+inline uint attr_bits(thread const Arena& a, uint i, device const uint* wk, thread uint& ovf) {
     uint end = i + a.size[i];
     uint c = i + 1;
     uint bits = 0;
-    while (c < end && kind_of(a.head[c]) == K_ATTR) {
+    for (uint f = 0u; c < end && kind_of(a.head[c]) == K_ATTR; f++) {
+        if (f >= FUEL_KIDS) { ovf |= OVF_FUEL; break; }
         uint s = a.payload[c];
         if (s != NONE) {
             if (s == wk[WK_MACRO_EXPORT]) bits |= DA_MACRO_EXPORT;
@@ -70,11 +72,12 @@ inline uint attr_bits(thread const Arena& a, uint i, device const uint* wk) {
 
 // First child of `i` with kind `k`: looks at the first 16 children that are not attributes (items can carry dozens
 // of attributes, which come first); NONE if absent.
-inline uint find_child(thread const Arena& a, uint i, uint k) {
+inline uint find_child(thread const Arena& a, uint i, uint k, thread uint& ovf) {
     uint end = i + a.size[i];
     uint c = i + 1;
     uint seen = 0;
-    while (c < end && seen < 16u) {
+    for (uint f = 0u; c < end && seen < 16u; f++) {
+        if (f >= FUEL_KIDS) { ovf |= OVF_FUEL; return NONE; }
         uint ck = kind_of(a.head[c]);
         if (ck == k) return c;
         if (ck != K_ATTR) seen++;
@@ -103,26 +106,27 @@ inline uint crate_of_node(device const uint4* crates, uint n_crates, uint node) 
 // ---- containers and visibility ---------------------------------------------------------------------------------
 
 // cinfo[c] = (def, module parent (NONE for roots and non-modules), kind, crate).
-inline bool is_ancestor_or_self(device const uint4* cinfo, uint anc, uint c) {
-    while (c != NONE) {
+inline bool is_ancestor_or_self(device const uint4* cinfo, uint anc, uint c, thread uint& ovf) {
+    for (uint f = 0u; c != NONE; f++) {
+        if (f >= FUEL_CONTS) { ovf |= OVF_FUEL; return false; }
         if (c == anc) return true;
         c = cinfo[c].y;
     }
     return false;
 }
 
-inline bool vis_accessible(device const uint4* cinfo, uint vis, uint from) {
-    return vis == PUBLIC || is_ancestor_or_self(cinfo, vis, from);
+inline bool vis_accessible(device const uint4* cinfo, uint vis, uint from, thread uint& ovf) {
+    return vis == PUBLIC || is_ancestor_or_self(cinfo, vis, from, ovf);
 }
 
 // `a` is at least as visible as `b`.
-inline bool vis_ge(device const uint4* cinfo, uint a, uint b) {
-    return a == PUBLIC || (b != PUBLIC && is_ancestor_or_self(cinfo, a, b));
+inline bool vis_ge(device const uint4* cinfo, uint a, uint b, thread uint& ovf) {
+    return a == PUBLIC || (b != PUBLIC && is_ancestor_or_self(cinfo, a, b, ovf));
 }
 
 // Visibility of a binding `a` re-exported with visibility `b` (rustc: if a >= b then b else a).
-inline uint vis_min(device const uint4* cinfo, uint a, uint b) {
-    return vis_ge(cinfo, a, b) ? b : a;
+inline uint vis_min(device const uint4* cinfo, uint a, uint b, thread uint& ovf) {
+    return vis_ge(cinfo, a, b, ovf) ? b : a;
 }
 
 inline uint ancestor_module(device const uint4* cinfo, uint m, uint steps) {
@@ -131,7 +135,9 @@ inline uint ancestor_module(device const uint4* cinfo, uint m, uint steps) {
 }
 
 // Visibility written on item node `node`, which is declared in module `module`.
-inline uint node_vis(thread const Arena& a, device const uint4* cinfo, device const uint* croot, uint node, uint module) {
+inline uint node_vis(
+    thread const Arena& a, device const uint4* cinfo, device const uint* croot, uint node, uint module, thread uint& ovf
+) {
     if (module == NONE) return PUBLIC;
     uint v = flags_of(a.head[node]) & A_VIS_MASK;
     switch (v) {
@@ -140,12 +146,15 @@ inline uint node_vis(thread const Arena& a, device const uint4* cinfo, device co
         case A_VIS_SELF: return module;
         case A_VIS_SUPER: { uint p = cinfo[module].y; return (p == NONE) ? module : p; }
         case A_VIS_IN: {
-            uint vp = find_child(a, node, K_VIS_PATH);
+            uint vp = find_child(a, node, K_VIS_PATH, ovf);
             if (vp == NONE) return module;
             uint end = vp + a.size[vp];
             uint root = croot[cinfo[module].w];
             uint nseg = 0;
-            for (uint c = vp + 1; c < end; c += a.size[c]) nseg++;
+            for (uint c = vp + 1; c < end; c += a.size[c]) {
+                if (nseg >= FUEL_KIDS) { ovf |= OVF_FUEL; return module; }
+                nseg++;
+            }
             if (nseg == 0u) return module;
             uint s0 = a.payload[vp + 1];
             uint S = root, skip = 0;
@@ -154,6 +163,7 @@ inline uint node_vis(thread const Arena& a, device const uint4* cinfo, device co
             else if (s0 == SYM_SUPER) {
                 S = module;
                 for (uint c = vp + 1; c < end && a.payload[c] == SYM_SUPER; c += a.size[c]) {
+                    if (skip >= FUEL_KIDS) { ovf |= OVF_FUEL; return module; }
                     uint p = cinfo[S].y;
                     S = (p == NONE) ? S : p;
                     skip++;
@@ -161,7 +171,11 @@ inline uint node_vis(thread const Arena& a, device const uint4* cinfo, device co
             }
             uint k = nseg - skip;
             uint m = 0, c3 = module;
-            while (c3 != NONE && c3 != S) { c3 = cinfo[c3].y; m++; }
+            while (c3 != NONE && c3 != S) {
+                if (m >= FUEL_CONTS) { ovf |= OVF_FUEL; return module; }
+                c3 = cinfo[c3].y;
+                m++;
+            }
             if (c3 != S) return module;
             return ancestor_module(cinfo, module, m >= k ? m - k : 0u);
         }
@@ -180,7 +194,7 @@ inline ulong ent_key(uint cidx, uint ns, uint name, uint sb) {
 inline uint ext_lookup(device const ulong* ext_key, device const uint* ext_val, uint n_ext, uint crate, uint name) {
     ulong key = (ulong(crate) << 32) | ulong(name);
     uint lo = 0, hi = n_ext;
-    while (lo < hi) {
+    for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         uint mid = (lo + hi) >> 1;
         if (ext_key[mid] < key) lo = mid + 1; else hi = mid;
     }
@@ -224,7 +238,7 @@ inline uint seg_word(
 // DefId of the def whose node is `node`, by binary search over the def table itself (when the node list is not at hand).
 inline uint def_of_node0(device const uint4* d0, uint n_defs, uint node) {
     uint lo = 0, hi = n_defs;
-    while (lo < hi) {
+    for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         uint mid = (lo + hi) >> 1;
         if (d0[mid].x < node) lo = mid + 1; else hi = mid;
     }
@@ -233,11 +247,15 @@ inline uint def_of_node0(device const uint4* d0, uint n_defs, uint node) {
 
 // ---- use trees ------------------------------------------------------------------------------------------------
 
-inline uint tree_segs(thread const Arena& a, uint t) {
+inline uint tree_segs(thread const Arena& a, uint t, thread uint& ovf) {
     uint end = t + a.size[t];
     uint c = t + 1;
     uint n = 0;
-    while (c < end && kind_of(a.head[c]) == K_PATH_SEG) { n++; c += a.size[c]; }
+    while (c < end && kind_of(a.head[c]) == K_PATH_SEG) {
+        if (n >= FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        n++;
+        c += a.size[c];
+    }
     return n;
 }
 

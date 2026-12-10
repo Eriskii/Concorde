@@ -1,0 +1,447 @@
+//! Twin of the path helpers (`shaders/paths.metal`: `first_named`, `resolve_tail`, `resolve_segs`, `resolve_qself`)
+//! and of the arena helpers they use (`find_child`, `def_of_node0`, `seg_word` in `tables.metal`).
+
+use super::look::{BIN_STEPS, LK_FOUND, Tab};
+use super::{Meter, class};
+use crate::consts::{NONE, NS_TYPE, NS_VALUE, dk, fuel, ovf, pf, res, seg, wk};
+use concorde_lex::sym;
+use concorde_syntax::ast as k;
+
+pub const PATH_MAX_SEGS: usize = 16;
+
+/// The arena columns (`struct Arena` in `tables.metal`) and the hygiene columns (empty: no hygiene).
+pub struct Arena<'a> {
+    pub head: &'a [u32],
+    pub parent: &'a [u32],
+    pub size: &'a [u32],
+    pub tok_lo: &'a [u32],
+    pub payload: &'a [u32],
+    pub tok_ctx: &'a [u32],
+    pub ctx_crate: &'a [u32],
+}
+
+impl Arena<'_> {
+    #[inline]
+    pub fn kind(&self, i: u32) -> u32 {
+        self.head[i as usize] & 0xFFFF
+    }
+    #[inline]
+    pub fn flags(&self, i: u32) -> u32 {
+        self.head[i as usize] >> 16
+    }
+    #[inline]
+    pub fn size(&self, i: u32) -> u32 {
+        self.size[i as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PathOut {
+    pub res: u32,
+    pub rest: u32,
+    pub flags: u32,
+}
+
+pub fn def_kind_of(d0: [u32; 4]) -> u32 {
+    d0[1] & 0xFF
+}
+
+pub fn def_attrs_of(d0: [u32; 4]) -> u32 {
+    (d0[1] >> 8) & 0xFF
+}
+
+/// `find_child`: first child of `i` of kind `kk`, among its first 16 children that are not attributes.
+pub fn find_child(a: &Arena<'_>, i: u32, kk: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let end = i.wrapping_add(a.size(i));
+    let mut c = i + 1;
+    let (mut seen, mut f) = (0u32, 0u32);
+    let mut r = NONE;
+    while c < end && seen < 16 {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let ck = a.kind(c);
+        if ck == kk {
+            r = c;
+            break;
+        }
+        if ck != k::ATTR as u32 {
+            seen += 1;
+        }
+        c = c.wrapping_add(a.size(c));
+    }
+    m.note(class::KIDS, f);
+    r
+}
+
+/// `def_of_node0`: the DefId whose node is `node`, by binary search over the def table.
+pub fn def_of_node0(d0: &[[u32; 4]], node: u32) -> u32 {
+    let n_defs = d0.len() as u32;
+    let (mut lo, mut hi) = (0u32, n_defs);
+    let mut f = 0;
+    while f < BIN_STEPS && lo < hi {
+        f += 1;
+        let mid = (lo + hi) >> 1;
+        if d0[mid as usize][0] < node {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < n_defs && d0[lo as usize][0] == node { lo } else { NONE }
+}
+
+/// `seg_word`: a path segment node as a segment word (codes for `crate`, `self`, `super`, `Self`, `$crate`).
+pub fn seg_word(a: &Arena<'_>, wkt: &[u32], own_crate: u32, seg_node: u32) -> u32 {
+    let s = a.payload[seg_node as usize];
+    if s == sym::KW_CRATE {
+        return seg::CRATE;
+    }
+    if s == sym::KW_SELF_LOWER {
+        return seg::SELF_MOD;
+    }
+    if s == sym::KW_SUPER {
+        return seg::SUPER;
+    }
+    if s == sym::KW_SELF_UPPER {
+        return seg::SELF_TY;
+    }
+    if s == wkt[wk::DOLLAR_CRATE] {
+        let mut kc = own_crate;
+        if !a.tok_ctx.is_empty() {
+            let cc = a.ctx_crate[a.tok_ctx[a.tok_lo[seg_node as usize] as usize] as usize];
+            if cc != NONE {
+                kc = cc;
+            }
+        }
+        return seg::DOLLAR | kc;
+    }
+    s
+}
+
+/// `generics_lookup`: generic parameter `name` of def `def` in namespace `ns`, as a Res, or 0.
+fn generics_lookup(a: &Arena<'_>, d0: &[[u32; 4]], def: u32, ns: u32, name: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let g = find_child(a, d0[def as usize][0], k::GENERICS as u32, o, m);
+    if g == NONE {
+        return 0;
+    }
+    let end = g.wrapping_add(a.size(g));
+    let mut c = g + 1;
+    let mut f = 0;
+    let mut r = 0;
+    while c < end {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let kk = a.kind(c);
+        if ((kk == k::TYPE_PARAM as u32 && ns == NS_TYPE) || (kk == k::CONST_PARAM as u32 && ns == NS_VALUE))
+            && a.payload[c as usize] == name
+        {
+            let d = def_of_node0(d0, c);
+            if d != NONE {
+                r = res::make(res::DEF, d);
+                break;
+            }
+        }
+        c = c.wrapping_add(a.size(c));
+    }
+    m.note(class::KIDS, f);
+    r
+}
+
+fn has_generics(kd: u32) -> bool {
+    matches!(
+        kd,
+        dk::FN
+            | dk::ASSOC_FN
+            | dk::STRUCT
+            | dk::UNION
+            | dk::ENUM
+            | dk::TRAIT
+            | dk::TRAIT_ALIAS
+            | dk::TY_ALIAS
+            | dk::ASSOC_TY
+            | dk::IMPL
+            | dk::CONST
+            | dk::ASSOC_CONST
+    )
+}
+
+/// `self_res`: `Self` for a path written inside def `d`.
+fn self_res(d0: &[[u32; 4]], d: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let mut x = d;
+    let mut f = 0;
+    let mut r = 0;
+    while x != NONE {
+        f += 1;
+        if f > fuel::DEFS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let kd = def_kind_of(d0[x as usize]);
+        if kd == dk::MOD {
+            break;
+        }
+        if matches!(kd, dk::IMPL | dk::STRUCT | dk::ENUM | dk::UNION) {
+            r = res::make(res::SELF_TY_ALIAS, x);
+            break;
+        }
+        if matches!(kd, dk::TRAIT | dk::TRAIT_ALIAS) {
+            r = res::make(res::SELF_TY_PARAM, x);
+            break;
+        }
+        x = d0[x as usize][3];
+    }
+    m.note(class::DEFS, f);
+    r
+}
+
+/// `first_named`: the first segment `w` of a path written in def `d` (module `mm`, crate `cr`): generic parameters of
+/// the enclosing items, then the module scope; a single-segment type path also tries the value namespace.
+pub fn first_named(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    d: u32,
+    mm: u32,
+    cr: u32,
+    w: u32,
+    ns0: u32,
+    ns_last: u32,
+    n: u32,
+    flags: &mut u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> u32 {
+    let none3 = [NONE; 3];
+    let mut r = 0;
+    let mut x = d;
+    let mut f = 0;
+    while r == 0 && x != NONE {
+        f += 1;
+        if f > fuel::DEFS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let kd = def_kind_of(d0[x as usize]);
+        if kd == dk::MOD {
+            break;
+        }
+        if has_generics(kd) {
+            r = generics_lookup(a, d0, x, ns0, w, o, m);
+            if r == 0 && n == 1 && ns_last == NS_TYPE {
+                r = generics_lookup(a, d0, x, NS_VALUE, w, o, m);
+            }
+        }
+        x = d0[x as usize][3];
+    }
+    m.note(class::DEFS, f);
+    if r == 0 {
+        let l = t.lex_lookup(mm, cr, ns0, w, NONE, none3, o, m);
+        if l.status == LK_FOUND {
+            r = l.res;
+            if l.flags & 1 != 0 {
+                *flags |= pf::AMBIGUOUS;
+            }
+        }
+        if r == 0 && n == 1 && ns_last == NS_TYPE {
+            let l = t.lex_lookup(mm, cr, NS_VALUE, w, NONE, none3, o, m);
+            if l.status == LK_FOUND {
+                r = l.res;
+            }
+        }
+    }
+    r
+}
+
+/// `resolve_tail`: continues a path whose first `i` segments gave `r` (and container `cur`, or `NONE` to take it from
+/// `r`): module / enum / trait lookups, type-relative remainders, the primitive-type rule.
+pub fn resolve_tail(
+    t: &Tab<'_>,
+    d0: &[[u32; 4]],
+    sw: &[u32],
+    n: u32,
+    mut i: u32,
+    mut r: u32,
+    mut cur: u32,
+    mm: u32,
+    ns_last: u32,
+    flags: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    let mut out = PathOut { res: 0, rest: 0, flags };
+    let none3 = [NONE; 3];
+    if cur == NONE && res::class(r) == res::DEF {
+        cur = t.d1[res::payload(r) as usize][1];
+    }
+    while i < n {
+        if cur == NONE {
+            out.rest = n - i;
+            break;
+        }
+        let wi = sw[i as usize];
+        if wi >= seg::SPECIAL {
+            r = res::make(res::ERR, 0);
+            out.flags |= pf::UNRESOLVED;
+            out.rest = n - i;
+            break;
+        }
+        let ns_i = if i == n - 1 { ns_last } else { NS_TYPE };
+        let l = t.look_in(cur, ns_i, wi, NONE, none3, mm, o, m);
+        if l.status != LK_FOUND {
+            if t.cinfo[cur as usize][2] == dk::ENUM {
+                out.rest = n - i;
+                break;
+            }
+            r = res::make(res::ERR, 0);
+            out.flags |= pf::UNRESOLVED;
+            out.rest = n - i;
+            break;
+        }
+        if !t.vis_accessible(l.vis, mm, o, m) {
+            out.flags |= pf::PRIVATE;
+        }
+        if l.flags & 1 != 0 {
+            out.flags |= pf::AMBIGUOUS;
+        }
+        r = l.res;
+        cur = if res::class(r) == res::DEF { t.d1[res::payload(r) as usize][1] } else { NONE };
+        i += 1;
+    }
+    if out.rest == 0
+        && res::class(r) == res::DEF
+        && def_kind_of(d0[res::payload(r) as usize]) == dk::MOD
+        && sw[0] < seg::SPECIAL
+        && ns_last == NS_TYPE
+    {
+        let pr = t.prim_of(sw[0]);
+        if pr != 0 {
+            r = pr;
+            out.rest = n - 1;
+            out.flags &= !pf::UNRESOLVED;
+        }
+    }
+    out.res = r;
+    out
+}
+
+fn err(rest: u32, flags: u32) -> PathOut {
+    PathOut { res: res::make(res::ERR, 0), rest, flags }
+}
+
+/// `resolve_segs`: segments `sw[..n]` of a path written in def `d` (scope module `mm`, crate `cr`), the last one in
+/// namespace `ns_last`.
+pub fn resolve_segs(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    d: u32,
+    mm: u32,
+    cr: u32,
+    sw: &[u32],
+    n: u32,
+    ns_last: u32,
+    ed_idx: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    let mut flags = 0;
+    if n == 0 {
+        return err(0, pf::UNRESOLVED);
+    }
+    let (i, mut r, mut cur);
+    cur = NONE;
+    let w = sw[0];
+    if w == seg::SELF_TY {
+        r = self_res(d0, d, o, m);
+        if n == 1 && ns_last == NS_VALUE && res::class(r) == res::SELF_TY_ALIAS {
+            r = res::make(res::SELF_CTOR, res::payload(r));
+        }
+        i = 1;
+    } else if w == seg::ROOT {
+        if n < 2 {
+            return err(n, pf::UNRESOLVED);
+        }
+        let c2 = if ed_idx == 0 { cr } else { t.ext_find(cr, sw[1]) };
+        if c2 == NONE || sw[1] >= seg::SPECIAL {
+            return err(n - 1, pf::UNRESOLVED);
+        }
+        i = if ed_idx == 0 { 1 } else { 2 };
+        r = res::make(res::DEF, t.croot_def[c2 as usize]);
+        cur = t.croot[c2 as usize];
+    } else if w == seg::CRATE || w & 0xFF00_0000 == seg::DOLLAR {
+        let kc = if w == seg::CRATE { cr } else { w & 0xFF_FFFF };
+        r = res::make(res::DEF, t.croot_def[kc as usize]);
+        cur = t.croot[kc as usize];
+        i = 1;
+    } else if w == seg::SELF_MOD || w == seg::SUPER {
+        cur = mm;
+        let mut kq = 0;
+        while kq < n && (sw[kq as usize] == seg::SELF_MOD || sw[kq as usize] == seg::SUPER) {
+            if sw[kq as usize] == seg::SUPER {
+                let p = t.cinfo[cur as usize][1];
+                if p == NONE {
+                    return err(n - kq, pf::UNRESOLVED);
+                }
+                cur = p;
+            }
+            kq += 1;
+        }
+        i = kq;
+        r = res::make(res::DEF, t.cinfo[cur as usize][0]);
+    } else {
+        if w >= seg::SPECIAL {
+            return err(n, pf::UNRESOLVED);
+        }
+        let ns0 = if n == 1 { ns_last } else { NS_TYPE };
+        r = first_named(t, a, d0, d, mm, cr, w, ns0, ns_last, n, &mut flags, o, m);
+        if r == 0 {
+            return err(n, flags | pf::UNRESOLVED);
+        }
+        i = 1;
+    }
+    if r == 0 {
+        return err(n - i, flags | pf::UNRESOLVED);
+    }
+    resolve_tail(t, d0, sw, n, i, r, cur, mm, ns_last, flags, o, m)
+}
+
+/// `resolve_qself`: `<T as Trait>::Name`, the trait path being the first `nt` segments.
+pub fn resolve_qself(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    d: u32,
+    mm: u32,
+    cr: u32,
+    sw: &[u32],
+    n: u32,
+    nt: u32,
+    ns_last: u32,
+    ed_idx: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    let mut out = PathOut { res: 0, rest: n, flags: 0 };
+    if nt != 0 && nt <= n {
+        out = resolve_segs(t, a, d0, d, mm, cr, sw, nt, NS_TYPE, ed_idx, o, m);
+        out.rest += n - nt;
+        if out.rest == 1 && res::class(out.res) == res::DEF {
+            let tc = t.d1[res::payload(out.res) as usize][1];
+            if tc != NONE && t.cinfo[tc as usize][2] == dk::TRAIT && nt < n && sw[nt as usize] < seg::SPECIAL {
+                let l = t.look_in(tc, ns_last, sw[nt as usize], NONE, [NONE; 3], mm, o, m);
+                if l.status == LK_FOUND {
+                    out.res = l.res;
+                    out.rest = 0;
+                }
+            }
+        }
+    }
+    out.flags |= pf::QSELF;
+    out
+}

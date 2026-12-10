@@ -57,7 +57,8 @@ fn main() {
     if with_bodies {
         let t = std::time::Instant::now();
         let nodes = corpus.body_nodes();
-        let got = r.resolve_bodies(&stack.ctx, &corpus.input().arena, &nodes).unwrap();
+        let got =
+            r.resolve_bodies(&stack.ctx, &corpus.input().arena, corpus.input().hygiene, &nodes, false).unwrap().paths();
         println!(
             "{} bodies, {} body paths resolved in {:.1} ms",
             nodes.len(),

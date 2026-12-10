@@ -47,6 +47,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(3, dead);
         bb.set_buffer(4, &sflag);
         bb.set_bytes(5, &pp);
+        bb.set_buffer(6, &l.status);
     });
     compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {

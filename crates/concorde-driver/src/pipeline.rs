@@ -59,8 +59,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     let name = abs.file_stem().unwrap().to_string_lossy().to_string();
     let mut opts = Options::new(&library);
-    // Everything: `core_arch` and `core_simd` are compiled like the rest.
+    // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
+    // in the front (`Options::bodies`).
     opts.lazy = false;
+    opts.bodies = true;
     opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
     let t = Instant::now();
     let front = run(&opts, t0)?;
@@ -89,7 +91,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
-    let refs = WorldRefs { corpus: &world.corpus, resolved: &world.resolved, ctx: &world.ctx };
+    let refs = WorldRefs {
+        corpus: &world.corpus,
+        resolved: &world.resolved,
+        ctx: &world.ctx,
+        bodies: world.bodies.as_ref(),
+        merged_old: &world.merged_old,
+    };
     // The param envs of every def with a body are elaborated meanwhile, on threads of their own
     // (`concorde_check::gpu::env`; they need only the solver world). The table shifts the interner's ids; the output
     // does not depend on them (docs/TYPES.md). `CONCORDE_ENV_TABLE=0` turns it off.
@@ -128,6 +136,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.expand_failed = batch.expand_failed;
     sc.queries = batch.queries;
     sc.unresolved = batch.unresolved;
+    sc.notes.push(format!(
+        "body paths: {} bodies from the front's GPU resolver, {} resolved on the CPU",
+        batch.gpu_resolved, batch.cpu_resolved
+    ));
     sc.inner_items = batch.inner_items;
     sc.bodies_with_items = batch.bodies_with_items;
     sc.unexpanded = batch.unexpanded;

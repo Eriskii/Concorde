@@ -37,7 +37,9 @@ __attribute__((noinline)) bool process_import(
     if (!glob) for (uint ns = 0; ns < 3u; ns++) own[ns] = epos[ebase + ns];
     uint ovf = 0;
     Walk w = walk_prefix(t, segw, off, plen, m, cr, is2015, gp, own, ovf);
-    if (ovf != 0u) atomic_fetch_add_explicit(&status[ST_DEPTH_OVERFLOW], 1u, memory_order_relaxed);
+    if ((ovf & OVF_DEPTH) != 0u) atomic_fetch_add_explicit(&status[ST_DEPTH_OVERFLOW], 1u, memory_order_relaxed);
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    ovf = 0;
     if (w.status == PW_INDET) {
         if (!lenient) return false;
         w.status = PW_FAIL;
@@ -77,7 +79,7 @@ __attribute__((noinline)) bool process_import(
         }
         uint v = 0u;
         if (r.status == LK_FOUND) {
-            if (w.cont == NONE || vis_accessible(t.cinfo, r.vis, m)) {
+            if (w.cont == NONE || vis_accessible(t.cinfo, r.vis, m, ovf)) {
                 v = r.res;
             } else {
                 v = ABSENT;
@@ -90,7 +92,7 @@ __attribute__((noinline)) bool process_import(
         if (v != 0u) {
             // The binding is visible as far as both the import and the imported item are (rustc: `import`).
             if (r.status == LK_FOUND && v != ABSENT)
-                atomic_store_explicit(&t.evis[own[ns]], vis_min(t.cinfo, r.vis, i0.z), memory_order_relaxed);
+                atomic_store_explicit(&t.evis[own[ns]], vis_min(t.cinfo, r.vis, i0.z, ovf), memory_order_relaxed);
             atomic_store_explicit(&t.eval[own[ns]], v, memory_order_relaxed);
             changed = true;
             if (v != ABSENT) found = true;
@@ -98,6 +100,7 @@ __attribute__((noinline)) bool process_import(
             pending = true;
         }
     }
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
     if (!pending) {
         if (!found) atomic_fetch_add_explicit(&status[ST_UNRESOLVED], 1u, memory_order_relaxed);
         atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);

@@ -125,6 +125,8 @@ pub struct Merged {
     pub cfg_attr: CfgAttrStats,
     /// Some body was emitted (`Cols::flags` marks its nodes).
     pub bodies: bool,
+    /// The leaves (`FN_BODY`, `CONST_INIT`) a body was emitted under, ascending.
+    pub body_leaves: Vec<u32>,
 }
 
 impl Merged {
@@ -163,8 +165,9 @@ struct Cx<'a> {
     dead: usize,
     /// Item nodes emitted so far (`body.rs` tells item-free body subtrees by it).
     items: usize,
-    /// Bodies emitted.
+    /// Bodies emitted, and their leaves (local row numbers).
     bodies: usize,
+    leaves: Vec<u32>,
 }
 
 /// The order rustc creates the defs of expansion outputs in: its queue is FIFO, an expansion's output is integrated
@@ -272,10 +275,13 @@ impl Cx<'_> {
         if matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT)
             && let Some(&root) = ex.body_root.get(&old)
         {
+            // The parsed body replaces whatever the leaf held (an initializer parsed in place).
             self.bodies += 1;
+            self.leaves.push(new);
             self.body(root, new);
+        } else {
+            self.children(a.children(i), new);
         }
-        self.children(a.children(i), new);
         self.rows[new as usize][2] = self.rows.len() as u32 - new;
         // Derives: the impls follow the item, as siblings.
         if exp != NONE && ex.expansions[exp as usize].macro_id == NONE {
@@ -289,7 +295,7 @@ fn emit<'a>(c: &(&'a Expander, &'a [u32], &'a [u32], &'a [u64]), ld: &Loaded, fi
     let (ex, exp_at, rank, want) = *c;
     let mut rows = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
     rows.clear();
-    let mut cx = Cx { ex, exp_at, rank, want, rows, decls: vec![], dead: 0, items: 0, bodies: 0 };
+    let mut cx = Cx { ex, exp_at, rank, want, rows, decls: vec![], dead: 0, items: 0, bodies: 0, leaves: vec![] };
     let root = ld.file_node[fi as usize];
     let i = root as usize;
     let a = &ex.arena;
@@ -370,6 +376,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     // Pass 2: emit and place.
     let mut old = Vec::<u32>::with_capacity(total as usize);
     let decls: Vec<Mutex<Vec<(u32, u32)>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
+    let leaves: Vec<Mutex<Vec<u32>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     {
         let dst: [Dst<u32>; 8] = [
@@ -386,6 +393,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
             .iter()
             .map(|&j| {
                 let (c, fi, b, slot, want_n) = (order[j].0, order[j].1, base[j], &decls[j], &counts[j]);
+                let leaf_slot = &leaves[j];
                 let cfg_attr = &cfg_attr;
                 Box::new(move || {
                     let dst = dst;
@@ -409,6 +417,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
                         }
                     }
                     *slot.lock().unwrap() = cx.decls.iter().map(|&(o, l)| (o, l + b)).collect();
+                    *leaf_slot.lock().unwrap() = cx.leaves.iter().map(|&l| l + b).collect();
                     SCRATCH.with(|s| *s.borrow_mut() = cx.rows);
                 }) as upload::Task
             })
@@ -432,6 +441,8 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     let decl_new: HashMap<u32, u32> = decls.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
     let cfg_attr = cfg_attr.into_inner().unwrap();
     let bodies = n_bodies.into_inner() > 0;
+    // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
+    let body_leaves: Vec<u32> = leaves.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
     let mut m = Merged {
         n,
         old,
@@ -442,6 +453,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         n_dead_dropped: 0,
         cfg_attr,
         bodies,
+        body_leaves,
     };
     // Crate ranges, roots, files, `mod name;` links.
     let (mut pi, mut end) = (0, 0u32);

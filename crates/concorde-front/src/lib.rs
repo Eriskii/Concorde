@@ -29,7 +29,7 @@ pub fn specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
         return vec![];
     }
     let mut v = concorde_gpu::all_specs();
-    v.extend(concorde_resolve::specs(&["concorde-resolve/bodies"]));
+    v.extend(concorde_resolve::specs(&[]));
     v.extend(concorde_ty::specs(&[]));
     v
 }

@@ -134,7 +134,8 @@ fn core_bodies_match_rustc() {
     let corpus = Corpus::build_opts(&stack, stdgraph::std_graph(Some(&["core"])), true).unwrap();
     let r = concorde_resolve::resolve_headers(&stack.ctx, &corpus.input()).unwrap();
     let nodes = corpus.body_nodes();
-    let got = r.resolve_bodies(&stack.ctx, &corpus.input().arena, &nodes).unwrap();
+    let got =
+        r.resolve_bodies(&stack.ctx, &corpus.input().arena, corpus.input().hygiene, &nodes, false).unwrap().paths();
     let cmp = Compare { corpus: &corpus, r: &r, ctx: &stack.ctx, krate: 0 };
     let strip = format!("{}/", stdgraph::library_dir().parent().unwrap().display());
     let d = cmp.bodies(&dump, &got, &strip, 20);

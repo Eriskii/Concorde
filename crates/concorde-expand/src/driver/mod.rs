@@ -8,6 +8,7 @@
 //! (file modules are linked to their `mod` declaration the same way), which is what macro scoping uses.
 
 mod body;
+mod calls;
 mod chain;
 mod defer;
 mod defs;

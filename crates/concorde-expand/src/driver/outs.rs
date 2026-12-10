@@ -82,7 +82,7 @@ impl Expander {
             if jobs.is_empty() {
                 break;
             }
-            let mut planned = self.plan_jobs(&jobs);
+            let mut planned = self.plan_jobs(&jobs, self.opts.defer_bodies);
             let starts = self.write_planned(&planned);
             let first = outs.len();
             for (j, p) in planned.iter_mut().enumerate() {

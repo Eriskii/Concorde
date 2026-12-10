@@ -410,25 +410,38 @@ impl Tcx {
         if self.arg_flags(t) & tf::HAS_INFER == 0 {
             return t;
         }
-        // A variable bound (through a chain) to a type without variables needs no fold: the same answer.
-        if t & CONST_TAG == 0 {
-            let mut x = t;
-            for _ in 0..64 {
-                match self.as_infer(x).and_then(|(v, _)| vt.get(v as usize)) {
-                    Some(&b) if b != UNSET => x = b,
-                    _ => break,
-                }
-            }
-            if x != t && self.arg_flags(x) & tf::HAS_INFER == 0 {
-                return x;
-            }
+        if let Some(x) = self.chain_end(t, vt) {
+            return x;
         }
         self.fold(t, &mut Resolve { vt, consts: false })
     }
 
     /// `resolve` for the body checker: its const variables are bound in the same table.
     pub fn resolve_all(&mut self, t: u32, vt: &[u32]) -> u32 {
-        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt, consts: true }) }
+        if self.arg_flags(t) & tf::HAS_INFER == 0 {
+            return t;
+        }
+        if let Some(x) = self.chain_end(t, vt) {
+            return x;
+        }
+        self.fold(t, &mut Resolve { vt, consts: true })
+    }
+
+    /// The fold's answer for a type variable bound (through a chain of at most 64 links) to a type without variables,
+    /// or to an unbound variable (which has no kids): no fold needed. `None` otherwise.
+    fn chain_end(&self, t: u32, vt: &[u32]) -> Option<u32> {
+        if t & CONST_TAG != 0 {
+            return None;
+        }
+        let mut x = t;
+        for _ in 0..64 {
+            match self.as_infer(x).map(|(v, _)| vt.get(v as usize).copied().unwrap_or(UNSET)) {
+                Some(b) if b != UNSET => x = b,
+                Some(_) => return Some(x),
+                None => break,
+            }
+        }
+        (x != t && self.arg_flags(x) & tf::HAS_INFER == 0).then_some(x)
     }
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).
@@ -480,5 +493,24 @@ mod tests {
         let out = t.subst(arr, &[u, five]);
         assert_eq!(t.ent(out)[2], five & !CONST_TAG);
         assert_eq!(t.subst(CONST_TAG | n, &[u, var]), t.error_const());
+    }
+
+    /// `resolve`'s shortcuts (a chain ending at a type without variables, or at an unbound variable) give the fold's
+    /// answer, and a structural type still folds.
+    #[test]
+    fn resolve_shortcuts_agree_with_the_fold() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let u = t.mk(tk::ADT, 7, 0);
+        let v: Vec<u32> = (0..4).map(|i| t.infer(i, 0)).collect();
+        let r = t.mk(tk::REF, v[3], 0);
+        let ru = t.mk(tk::REF, u, 0);
+        // ?0 -> ?1 -> ?2 (unbound); ?3 -> u.
+        let vt = [v[1], v[2], UNSET, u];
+        for (x, want) in [(v[0], v[2]), (v[2], v[2]), (v[3], u), (r, ru)] {
+            assert_eq!(t.resolve(x, &vt), want);
+            assert_eq!(t.resolve_all(x, &vt), want);
+            assert_eq!(t.fold(x, &mut Resolve { vt: &vt, consts: false }), want);
+            assert_eq!(t.fold(x, &mut Resolve { vt: &vt, consts: true }), want);
+        }
     }
 }

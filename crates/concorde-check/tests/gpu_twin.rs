@@ -61,7 +61,7 @@ fn body(dir: std::path::PathBuf) {
     let mut tc = p.tcx.clone();
     let cpu = exec::run_typed(&p.facts, &p.sworld, &mut tc, p.bodies.clone(), 4, 4000, 64);
     let mut tg = p.tcx.clone();
-    let opts = Opts { window: 4, verify: true };
+    let opts = Opts { window: 4, verify: true, depth: concorde_gpu::MAX_IN_FLIGHT, resolve: 2 };
     let (gpu, rec, gs) = run_typed_gpu(&p.facts, &p.sworld, &mut tg, p.bodies.clone(), 4, 4000, 64, opts)
         .map_err(|e| e.1)
         .expect("lockstep");
@@ -69,6 +69,8 @@ fn body(dir: std::path::PathBuf) {
     assert!(gs.error.is_none(), "GPU error: {:?}", gs.error);
     assert_eq!(rec.verify[1], 0, "{} lockstep item records differ between the GPU and the twin", rec.verify[1]);
     assert!(rec.verify[0] > 10_000, "only {} lockstep item records verified", rec.verify[0]);
+    assert_eq!(rec.resolve[2], 0, "{} node types differ between chk_resolve and the twin", rec.resolve[2]);
+    assert!(rec.resolve[0] > 10_000, "only {} node types resolved on the GPU", rec.resolve[0]);
     let text = |v: &exec::Verdict| no_def_digits(&format!("{v:?}"));
     let d: Vec<usize> = (0..p.bodies.len())
         .filter(|&i| {

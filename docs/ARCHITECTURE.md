@@ -235,6 +235,8 @@ stacking runaway kernels until the machine rebooted. Rules:
    - One process at a time holds the GPU (cross-process lock; others wait).
    - A command buffer over `CONCORDE_GPU_MAX_MS` (default 1000) of GPU time is an error.
    - A wait longer than `CONCORDE_GPU_ABORT_MS` (default 5000) aborts the process.
+   - A batch committed with `commit_notify` (completion callback instead of a blocking wait) is watched from its
+     commit on, still counts against `CONCORDE_GPU_MAX_MS` alone, and at most `MAX_IN_FLIGHT` (2) are pending at once.
    - Never raise these limits to make a test pass. Fix the kernel.
 5. **No concurrency stunts.** Never run dozens of GPU processes at once, and keep stress tests CPU-only or small.
 6. **Never attach debuggers or samplers** (`lldb`, `sample`, `dtrace`, Instruments). They pop a Developer Tools

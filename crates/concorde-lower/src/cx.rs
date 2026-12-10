@@ -52,17 +52,30 @@ pub struct Cx<'a> {
     pub shapes_seen: std::collections::HashSet<u32>,
     pub bodies: usize,
     pub check_ms: f64,
+    /// In a phase-B shard (`shards.rs`): the shard of every root (def -> shard index) and this shard's index. Another
+    /// shard's root is declared here but not lowered (`ext_funcs`); the merge sends its references to the owner's copy.
+    pub owners: Option<(&'a FxMap<u32, u32>, u32)>,
+    /// Functions declared for roots another shard owns, in id order.
+    pub ext_funcs: Vec<FuncId>,
 }
 
 impl<'a> Cx<'a> {
-    /// The function id of instance `key`, declaring it and queueing it for lowering the first time.
+    /// The function id of instance `key`, declaring it and queueing it for lowering the first time (unless it is a
+    /// root another shard owns: see `owners`).
     pub fn func_id(&mut self, m: &mut ModuleBuf, key: Key) -> FuncId {
         if let Some(&f) = self.fids.get(&key) {
             return f;
         }
         let id = m.declare_func();
+        let ext = key.kind == crate::inst::kind::ITEM
+            && key.args.is_empty()
+            && self.owners.is_some_and(|(o, me)| o.get(&key.def).is_some_and(|&s| s != me));
         self.fids.insert(key.clone(), id);
-        self.queue.push(key);
+        if ext {
+            self.ext_funcs.push(id);
+        } else {
+            self.queue.push(key);
+        }
         id
     }
 

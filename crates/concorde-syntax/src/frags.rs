@@ -154,6 +154,127 @@ impl Parser {
     }
 }
 
+/// A deep fragment parse committed to the GPU and not waited for (`Parser::begin_frags`): the calling thread is free
+/// until `finish`, which waits, retries with larger capacities if needed (as `parse_frags` does) and returns the same
+/// result.
+pub struct PendingFrags {
+    kind: GpuBuffer<u8>,
+    flags: GpuBuffer<u8>,
+    lo: GpuBuffer<u32>,
+    aux: GpuBuffer<u32>,
+    file_start: GpuBuffer<u32>,
+    entries: GpuBuffer<u32>,
+    n: usize,
+    n_units: usize,
+    trees: TokenTrees,
+    att: crate::deep::Attempt,
+    pending: concorde_gpu::PendingBatch,
+    st: FragStats,
+    t0: Instant,
+}
+
+/// The token columns of a fragment batch in GPU-visible memory, for a caller that writes them in place
+/// (`Parser::begin_frags_in`) instead of handing slices to be copied.
+pub struct FragTokens {
+    pub kind: GpuBuffer<u8>,
+    pub flags: GpuBuffer<u8>,
+    pub aux: GpuBuffer<u32>,
+}
+
+impl FragTokens {
+    /// Room for `n` tokens (at least one).
+    pub fn alloc(ctx: &MetalContext, n: usize) -> Result<FragTokens, String> {
+        let n = n.max(1);
+        Ok(FragTokens { kind: ctx.alloc_buffer(n)?, flags: ctx.alloc_buffer(n)?, aux: ctx.alloc_buffer(n)? })
+    }
+}
+
+impl Parser {
+    /// The first half of `parse_frags_with` for a deep input: uploads the tokens and commits the batch. `None` when
+    /// there is nothing to parse, the input is not deep or the deep passes are off (`parse_frags_with` does those).
+    pub fn begin_frags(
+        &self,
+        ctx: &MetalContext,
+        inp: &FragInput,
+        scratch: Option<crate::deep::FragScratch>,
+    ) -> Result<Option<PendingFrags>, String> {
+        inp.check()?;
+        if !inp.deep || crate::deep::deep_passes() == 0 || inp.n() == 0 || inp.starts.is_empty() {
+            return Ok(None);
+        }
+        let t = Instant::now();
+        let toks = FragTokens {
+            kind: ctx.upload_slice(inp.kind)?,
+            flags: ctx.upload_slice(inp.flags)?,
+            aux: ctx.upload_slice(inp.aux)?,
+        };
+        let upload_ms = ms(t);
+        let mut p = self.begin_frags_in(ctx, toks, inp.n(), inp.starts, inp.entries, scratch)?;
+        if let Some(p) = p.as_mut() {
+            p.st.upload_ms += upload_ms;
+        }
+        Ok(p)
+    }
+
+    /// `begin_frags` over the first `n` tokens of `toks` (written by the caller), cut at `starts` with `entries`.
+    pub fn begin_frags_in(
+        &self,
+        ctx: &MetalContext,
+        toks: FragTokens,
+        n: usize,
+        starts: &[u32],
+        entries: &[u32],
+        scratch: Option<crate::deep::FragScratch>,
+    ) -> Result<Option<PendingFrags>, String> {
+        let FragTokens { kind, flags, aux } = toks;
+        let inp = FragInput {
+            kind: &kind.as_slice()[..n],
+            flags: &flags.as_slice()[..n],
+            aux: &aux.as_slice()[..n],
+            starts,
+            entries,
+            deep: true,
+        };
+        inp.check()?;
+        if crate::deep::deep_passes() == 0 || n == 0 || starts.is_empty() {
+            return Ok(None);
+        }
+        let file_start = inp.file_start();
+        let n_units = starts.len();
+        let mut st = FragStats::default();
+        let t = Instant::now();
+        let mut lo = ctx.alloc_buffer::<u32>(n)?;
+        for (i, x) in lo.as_mut_slice().iter_mut().enumerate() {
+            *x = i as u32;
+        }
+        let file_start = ctx.upload_slice(&file_start)?;
+        st.upload_ms = ms(t);
+        let t0 = Instant::now();
+        let entries = ctx.upload_slice(entries)?;
+        let tokens =
+            TokenInput { kind: &kind, flags: &flags, lo: &lo, aux: &aux, n, file_start: &file_start, n_files: n_units };
+        let (trees, att, pending) = self.deep_begin(ctx, &tokens, &entries, frag_limits(n, n_units), scratch)?;
+        Ok(Some(PendingFrags { kind, flags, lo, aux, file_start, entries, n, n_units, trees, att, pending, st, t0 }))
+    }
+}
+
+impl PendingFrags {
+    /// Waits for the batch (and its retries, if any) and returns what `parse_frags_with` would have; `units_pass_ms`
+    /// is the wall time since the commit.
+    pub fn finish(self, parser: &Parser, ctx: &MetalContext) -> Result<(ParseResult, FragStats), String> {
+        let PendingFrags { kind, flags, lo, aux, file_start, entries, n, n_units, trees, att, pending, mut st, t0 } =
+            self;
+        let tokens =
+            TokenInput { kind: &kind, flags: &flags, lo: &lo, aux: &aux, n, file_start: &file_start, n_files: n_units };
+        let (res, passes) = parser.deep_end(ctx, &tokens, &entries, &trees, att, pending)?;
+        st.units_pass_ms = ms(t0);
+        st.gpu_ms += res.stats.gpu_ms;
+        st.units = res.stats.units;
+        st.body_passes = passes;
+        Ok((res, st))
+    }
+}
+
 /// The limits of a fragment pass over `n` tokens in `n_units` units.
 pub(crate) fn frag_limits(n: usize, n_units: usize) -> ParseLimits {
     let mut lim = ParseLimits::for_tokens(n, n_units);

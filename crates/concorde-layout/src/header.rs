@@ -41,7 +41,12 @@ impl<'a> HeaderCx<'a> {
 
     /// As `new`, over an interner that already extends the dump's (the checker's, with its closure types).
     pub fn with_tcx(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx) -> Self {
-        let mut table = AdtTable::build(dump, world);
+        Self::with_adts(dump, world, tcx, AdtTable::build(dump, world))
+    }
+
+    /// As `with_tcx`, with the ADT table built ahead (`AdtTable::build(dump, world)`, on another thread say).
+    pub fn with_adts(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx, table: AdtTable) -> Self {
+        let mut table = table;
         let mut tcx = tcx;
         crate::known::apply(&mut table.adts, &mut tcx);
         HeaderCx {

@@ -221,10 +221,10 @@ pub struct Stepper {
     pub finished: bool,
 }
 
-/// Item kinds whose CPU rule changed after the kernels were written (M2: ambiguous bindings, operators with several
-/// impls, waits on a stuck autoderef chain, closure returns, const arguments, `Self` constructors): their records are
-/// ignored and the CPU rule fires, until `rules`, `rules_pat` and the shaders are ported.
-pub const STALE: [u8; 7] = [pk::COERCE, pk::OBLIG, pk::PATHREL, pk::METHOD, pk::INDEX, pk::BINOP, pk::ASSIGN_OP];
+/// Item kinds whose CPU rule changed in a way the kernels do not decide yet: their records are ignored and the CPU rule
+/// fires. Empty since the M2 rules were ported (`docs/TYPES.md`, "Equality after M2"); kept as the switch for the next
+/// time the CPU rules move ahead of the kernels.
+pub const STALE: [u8; 0] = [];
 
 impl Stepper {
     /// After `gen_all`: phase 0, no round begun.

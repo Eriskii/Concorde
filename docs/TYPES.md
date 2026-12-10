@@ -262,8 +262,14 @@ must be identical to `exec::run`'s, body for body.
   changed (`driver::STALE`: coerce, obligation, path-relative, method, index, binary and assignment operators) are
   ignored, the CPU rule fires instead. Check: std hello, the 30 M1 and the 16 building M2 programs byte-identical
   between the CPU and the GPU path; `check --lockstep`, `--sweep` and `--twin` 0 bodies differ; `tests/gpu_twin.rs`
-  passes. Still to do: port the changed rules into `rules`/`rules_pat` and the shaders (and the const cases into the
-  drain twin), then drop `STALE`.
+  passes. Then the port: of the seven kinds only coercions changed where the kernels decide (a never-to-any into an
+  unknown target now records a diverging variable: CPU; an unknown target waits only when the source could coerce:
+  `may_coerce`; `&?X` to `&dyn`/`&[T]` waits in phase 0), now in `rules::fire_coerce` and `check_rules.metal`; the
+  others changed only past the points where the kernels answer (method and obligation `WAIT`s come first, index and
+  operator `DONE`s never reach the new waits and trait paths, path-relative items always go to the CPU). `STALE` is
+  empty again. Twin: `check --twin` 0 bodies differ; GPU at `CONCORDE_GPU_MAX_MS=100` on 2 and 30 bodies, then the
+  selection (316,223 records) and the std build (1,399,429 records), 0 differ from the twin; std hello, M1 and M2
+  byte-identical between the paths. The drain stays `Infer::drain` (its twin `unify::drain` lacks const variables).
 
 - **Workers and slots.** Each CPU worker owns a solver and keeps up to `2 * window` chunks in flight (window 12,
   `CONCORDE_CHECK_GPU_WINDOW`) in two groups; a chunk stays on its worker (its types are in that worker's interner)

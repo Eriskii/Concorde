@@ -60,7 +60,7 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let from = self.shallow(p.a);
-        if std::env::var_os("ECHK_COERCE").is_some() {
+        if crate::dbg::on(crate::dbg::COERCE) {
             let (a, b) = (self.resolve(p.a), self.resolve(p.b));
             let pr = Printer::new(self.s.tcx.view(), self.f);
             eprintln!("coerce node {} phase {} from {} to {}", p.node, self.phase, pr.ty(a), pr.ty(b));

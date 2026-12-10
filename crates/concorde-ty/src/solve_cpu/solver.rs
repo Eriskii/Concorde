@@ -8,6 +8,7 @@
 
 use super::consts::{MAX_DEPTH, STEP_BUDGET};
 use super::goal::*;
+use super::span;
 use super::stats::Stats;
 use super::tcx::{FxMap, Tcx};
 use super::world::World;
@@ -80,6 +81,10 @@ pub struct Solver<'w> {
     pub stats: Stats,
     pub(crate) nodes: Vec<Node>,
     pub(crate) cache: FxMap<Key, u32>,
+    /// Root goals by the arguments as the caller passed them (`raw_key`): the root node and the canonical variables.
+    /// The opaque env and the canonical form are functions of those arguments, and finished root nodes stay cached,
+    /// so a repeated root goal skips both (most root goals are root-cache hits).
+    pub(crate) raw: FxMap<[u32; 7], (u32, Vec<u32>)>,
     pub(crate) envs: Vec<Env>,
     pub(crate) want: Vec<u32>,
     pub(crate) def_envs: FxMap<u32, u32>,
@@ -87,6 +92,8 @@ pub struct Solver<'w> {
     cur_root: u32,
     /// Taint of the last root goal solved.
     pub last_taint: u32,
+    /// Per-root work log (`probe`), off unless set.
+    pub probe: Option<Box<super::probe::Probe>>,
 }
 
 impl<'w> Solver<'w> {
@@ -98,12 +105,14 @@ impl<'w> Solver<'w> {
             stats: Stats::default(),
             nodes: Vec::new(),
             cache: FxMap::default(),
+            raw: FxMap::default(),
             envs: std::iter::once(Env::default()).chain(w.envs.iter().map(|c| Env { clauses: c.clone() })).collect(),
             want: Vec::new(),
             def_envs: w.env_of.iter().map(|(&d, &e)| (d, e + 1)).collect(),
             opaque_envs: FxMap::default(),
             cur_root: 0,
             last_taint: crate::consts::NONE,
+            probe: None,
         }
     }
 
@@ -118,12 +127,14 @@ impl<'w> Solver<'w> {
             stats: Stats::default(),
             nodes: Vec::new(),
             cache: FxMap::default(),
+            raw: FxMap::default(),
             envs: Vec::new(),
             want: Vec::new(),
             def_envs: FxMap::default(),
             opaque_envs: FxMap::default(),
             cur_root: 0,
             last_taint: crate::consts::NONE,
+            probe: None,
         }
     }
 
@@ -141,6 +152,7 @@ impl<'w> Solver<'w> {
     pub fn cache_clear(&mut self) {
         self.nodes.clear();
         self.cache.clear();
+        self.raw.clear();
     }
 
     pub fn n_goals(&self) -> usize {
@@ -173,6 +185,7 @@ impl<'w> Solver<'w> {
     pub(crate) fn child(&mut self, me: u32, key: Key, asked: &mut Option<Key>) -> Option<(u32, Answer)> {
         let first = *asked != Some(key);
         *asked = Some(key);
+        self.tick(super::probe::unit::PROBE, 1);
         let (id, created) = self.node_for(key);
         if first {
             self.stats.lookups += 1;
@@ -198,6 +211,7 @@ impl<'w> Solver<'w> {
             St::Active => {
                 self.nodes[me as usize].cyc = true;
                 self.stats.cycles += 1;
+                self.mark(super::probe::rf::CYCLE);
                 Some((id, self.cycle_answer(key)))
             }
             St::New => {
@@ -239,8 +253,14 @@ impl<'w> Solver<'w> {
         let (root, _) = self.node_for(key);
         if self.nodes[root as usize].st == St::Done {
             self.stats.root_hits += 1;
+            self.probe_hit(key);
             return root;
         }
+        let _s = span::span(span::k::DRIVE);
+        self.probe_begin();
+        self.tick(super::probe::unit::PROBE, 1);
+        self.tick(super::probe::unit::PUSH, 1);
+        let root_trait = if key.op() == op::PROJ { self.w.parent(key.def()) } else { key.def() };
         let (mut steps, mut qmax) = (0u32, 1usize);
         let mut stack = vec![root];
         while let Some(&g) = stack.last() {
@@ -250,6 +270,7 @@ impl<'w> Solver<'w> {
             }
             if steps >= self.cfg.step_budget {
                 self.stats.overflows += 1;
+                self.mark(super::probe::rf::OVER);
                 for &s in &stack {
                     if self.nodes[s as usize].st != St::Done {
                         self.finish(s, Answer::err(Why::Overflow));
@@ -263,6 +284,10 @@ impl<'w> Solver<'w> {
             self.want.clear();
             let op = self.nodes[g as usize].key.op();
             self.stats.ops[op as usize] += 1;
+            if self.probe.is_some() {
+                let gk = self.nodes[g as usize].key;
+                self.mark_op(gk, key, root_trait);
+            }
             match self.step(g) {
                 Step::Done(a) => {
                     self.finish(g, a);
@@ -276,10 +301,12 @@ impl<'w> Solver<'w> {
                         }
                         if stack.len() >= self.cfg.max_depth {
                             self.stats.depth_overflows += 1;
+                            self.mark(super::probe::rf::OVER);
                             self.finish(c, Answer::err(Why::Depth));
                             self.nodes[c as usize].cyc = true;
                         } else {
                             stack.push(c);
+                            self.tick(super::probe::unit::PUSH, 1);
                         }
                     }
                     self.want = want;
@@ -296,6 +323,7 @@ impl<'w> Solver<'w> {
         }
         let n = &self.nodes[root as usize];
         self.stats.record_root(steps, qmax, n.rounds, self.nodes.len() - before, key.op());
+        self.probe_end(key, root, self.nodes.len() - before);
         root
     }
 
@@ -312,11 +340,52 @@ impl<'w> Solver<'w> {
 
     // ---- the public interface -------------------------------------------------------------------------------
 
+    /// The key of a root goal as the caller asked it (at most 4 arguments).
+    fn raw_key(w0: u32, env: u32, elems: &[u32]) -> Option<[u32; 7]> {
+        if elems.len() > 4 {
+            return None;
+        }
+        let mut k = [w0, env, elems.len() as u32, UNSET, UNSET, UNSET, UNSET];
+        k[3..3 + elems.len()].copy_from_slice(elems);
+        Some(k)
+    }
+
+    /// A root goal asked before with the same arguments: its finished root node.
+    fn raw_hit(&mut self, rk: &[u32; 7]) -> Option<Solution> {
+        let (g, vars) = self.raw.get(rk)?.clone();
+        let _s = span::span(span::k::KEY);
+        self.cur_root += 1;
+        self.stats.root_hits += 1;
+        let n = &self.nodes[g as usize];
+        let (key, ans, taint) = (n.key, n.ans, n.taint);
+        self.probe_hit(key);
+        self.last_taint = taint;
+        Some(Solution { ans, vars, taint })
+    }
+
     fn root_goal(&mut self, op: u32, def: u32, elems: &[u32], env: u32) -> Solution {
-        let env = self.env_with_opaques(env, elems);
-        let (canon, vars) = self.tcx.canonicalize(elems);
+        let rk = Self::raw_key(op << 24 | def & 0xFF_FFFF, env, elems);
+        if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
+            return s;
+        }
+        let env0 = env;
+        let env = {
+            let _s = span::span(span::k::OPAQUE_ENV);
+            self.env_with_opaques(env, elems)
+        };
+        if env != env0 {
+            self.mark_next_root(super::probe::rf::OPAQUE);
+        }
+        let (canon, vars) = {
+            let _s = span::span(span::k::CANON);
+            self.tcx.canonicalize(elems)
+        };
+        let _s = span::span(span::k::KEY);
         let list = self.tcx.intern_list(&canon);
         let g = self.drive(Key([op << 24 | def & 0xFF_FFFF, list, env, 0]));
+        if let Some(k) = rk {
+            self.raw.insert(k, (g, vars.clone()));
+        }
         self.last_taint = self.nodes[g as usize].taint;
         Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
     }
@@ -338,9 +407,23 @@ impl<'w> Solver<'w> {
 
     /// Normalizes every alias in `ty`.
     pub fn normalize(&mut self, ty: u32, env: u32) -> Solution {
-        let env = self.env_with_opaques(env, &[ty]);
-        let (canon, vars) = self.tcx.canonicalize(&[ty]);
+        let rk = Self::raw_key(op::NORM << 24, env, &[ty]);
+        if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
+            return s;
+        }
+        let env = {
+            let _s = span::span(span::k::OPAQUE_ENV);
+            self.env_with_opaques(env, &[ty])
+        };
+        let (canon, vars) = {
+            let _s = span::span(span::k::CANON);
+            self.tcx.canonicalize(&[ty])
+        };
+        let _s = span::span(span::k::KEY);
         let g = self.drive(Key([op::NORM << 24, canon[0], env, 0]));
+        if let Some(k) = rk {
+            self.raw.insert(k, (g, vars.clone()));
+        }
         Solution { ans: self.nodes[g as usize].ans, vars, taint: self.nodes[g as usize].taint }
     }
 
@@ -349,6 +432,7 @@ impl<'w> Solver<'w> {
         if s.ans.binds == 0 || s.ans.binds == UNSET || s.vars.is_empty() {
             return Vec::new();
         }
+        let _s = span::span(span::k::UNCANON);
         let b = self.tcx.list(s.ans.binds).to_vec();
         let mut out = Vec::new();
         for (k, &t) in b.iter().enumerate() {
@@ -361,6 +445,7 @@ impl<'w> Solver<'w> {
 
     /// The `term` of a projection or norm solution in the caller's variable numbering.
     pub fn term(&mut self, s: &Solution) -> u32 {
+        let _s = span::span(span::k::UNCANON);
         self.tcx.uncanon(s.ans.term, &s.vars)
     }
 }

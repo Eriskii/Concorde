@@ -123,6 +123,11 @@ fn real_main() {
             p.bodies.len() as f64 / (r.wall_ms / 1e3),
             nodes as f64 / (r.wall_ms / 1e3)
         );
+        if concorde_check::gpu::t3probe::enabled() {
+            let lang = concorde_check::cx::Lang::new(&p.facts);
+            let log = concorde_check::gpu::t3probe::take();
+            eprint!("[check] {threads} threads\n{}", concorde_check::gpu::t3probe::report(&log, lang.deref_target));
+        }
         if concorde_check::gpu::prof::enabled() {
             let pr = concorde_check::gpu::prof::take();
             eprintln!("[check] {threads} threads {}", pr.report());

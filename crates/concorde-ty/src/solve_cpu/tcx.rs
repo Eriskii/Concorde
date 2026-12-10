@@ -71,6 +71,11 @@ pub struct Tcx {
     lmap: FxMap<Vec<u32>, u32>,
     /// Entries added after construction (the GPU made `ents.len() - added`).
     pub added: usize,
+    /// Buffers `fold` reuses.
+    pub(crate) scratch: super::fold::FoldScratch,
+    /// `infer(v, class)` for classes 0..3 by variable (0: not made yet), so the variable of every node of a chunk is
+    /// found without hashing.
+    infer_ids: Vec<[u32; 3]>,
 }
 
 impl Tcx {
@@ -83,6 +88,8 @@ impl Tcx {
             tmap: FxMap::default(),
             lmap: FxMap::default(),
             added: 0,
+            scratch: Default::default(),
+            infer_ids: Vec::new(),
         };
         t.tmap.reserve(n);
         for id in 1..n {
@@ -134,9 +141,12 @@ impl Tcx {
         if elems.is_empty() {
             return EMPTY_LIST;
         }
+        let _s = super::span::span2(super::span::k::INTERN);
         if let Some(&id) = self.lmap.get(elems) {
+            super::span::count_intern(true, false);
             return id;
         }
+        super::span::count_intern(true, true);
         self.pool.push(elems.len() as u32);
         let id = self.pool.len() as u32;
         self.pool.extend_from_slice(elems);
@@ -222,9 +232,12 @@ impl Tcx {
 
     /// Finds or creates the type `(kind, a, b)`.
     pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        let _s = super::span::span2(super::span::k::INTERN);
         if let Some(&id) = self.tmap.get(&(kind, a, b)) {
+            super::span::count_intern(false, false);
             return id;
         }
+        super::span::count_intern(false, true);
         let f = self.flags_for(kind, a, b);
         let id = self.ents.len() as u32;
         self.ents.push([kind, a, b, f]);
@@ -251,6 +264,18 @@ impl Tcx {
     }
 
     pub fn infer(&mut self, var: u32, class: u32) -> u32 {
+        let (v, c) = (var as usize, class as usize);
+        if c < 3 && v < 1 << 20 {
+            if let Some(&id) = self.infer_ids.get(v).map(|r| &r[c]).filter(|&&id| id != 0) {
+                return id;
+            }
+            let id = self.mk(tk::INFER, var, class);
+            if self.infer_ids.len() <= v {
+                self.infer_ids.resize(v + 1, [0; 3]);
+            }
+            self.infer_ids[v][c] = id;
+            return id;
+        }
         self.mk(tk::INFER, var, class)
     }
 

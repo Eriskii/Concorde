@@ -72,6 +72,7 @@ impl Solver<'_> {
                     return Step::Done(Answer::err(Why::Unsupported));
                 }
                 if self.is_auto(tr) {
+                    self.mark(super::probe::rf::AUTO);
                     return Step::Done(Answer {
                         status: Status::Ok,
                         cand: CandKind::Auto,
@@ -84,10 +85,12 @@ impl Solver<'_> {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
                 if asm.cands.len() == 1 {
+                    self.tick(super::probe::unit::CAND, 1);
                     if let Some(a) = self.lone(&goal, asm.cands[0], env) {
                         return Step::Done(a);
                     }
                 }
+                self.mark(super::probe::rf::MULTI);
                 Box::new(TraitWork {
                     last: vec![None; asm.cands.len()],
                     cands: asm.cands,

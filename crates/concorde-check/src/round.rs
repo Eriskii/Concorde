@@ -20,7 +20,7 @@ impl<'w> Chk<'w> {
         let mut n = 0u32;
         for b in &bodies {
             let def = b.def;
-            if std::env::var_os("ECHK_DEBUG").is_some() {
+            if crate::dbg::on(crate::dbg::DEBUG) {
                 eprintln!("new body {}", f.paths[def as usize]);
             }
             let env = {
@@ -257,7 +257,7 @@ impl<'w> Chk<'w> {
                 self.stats.stuck[p.kind as usize] += 1;
             }
         }
-        if std::env::var_os("ECHK_STUCK").is_some() {
+        if crate::dbg::on(crate::dbg::STUCK) {
             for i in 0..self.pend.len() {
                 let p = self.pend[i];
                 if !p.alive

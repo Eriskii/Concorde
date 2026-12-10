@@ -229,7 +229,7 @@ impl Chk<'_> {
             }
             _ => false,
         };
-        if std::env::var_os("ECHK_DEBUG").is_some() {
+        if crate::dbg::on(crate::dbg::DEBUG) {
             eprintln!("binop op={op} sl={sl:?} sr={sr:?} builtin={builtin} phase={}", self.phase);
         }
         if builtin {

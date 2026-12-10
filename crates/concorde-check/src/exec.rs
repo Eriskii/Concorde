@@ -97,6 +97,9 @@ pub fn run(
     pool.run(&|id| {
         let ts = Instant::now();
         let mut solver = Some(Solver::new(w, tcx.clone()));
+        if let Some(s) = solver.as_mut() {
+            crate::gpu::t3probe::attach(s);
+        }
         *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
         // Static assignment (worker `id` takes chunks `id, id + nw, ..`), as in `run_typed`: results must not depend
         // on which worker happened to take a chunk.
@@ -129,8 +132,9 @@ pub fn run(
             }
             out.lock().unwrap().push((c, done, st));
         }
-        if let Some(s) = &solver {
+        if let Some(s) = &mut solver {
             prof::roots(&s.stats.log);
+            crate::gpu::t3probe::collect(s);
         }
         prof::flush();
     });
@@ -198,22 +202,22 @@ fn typed_node(b: &Body, n: u32) -> bool {
     !ctor_path
 }
 
-pub(crate) fn verdict(tcx: &Tcx, tb: &TypedBody) -> Verdict {
+pub(crate) fn verdict(tcx: &Tcx, tb: &TypedBody, body: &Body) -> Verdict {
     use concorde_ty::consts::tf;
     if let Some(u) = &tb.unsupported {
         return Verdict::Unsupported(u.clone());
     }
     let mut infer = None;
     for (n, &t) in tb.ty.iter().enumerate() {
-        if !typed_node(&tb.body, n as u32) {
+        if !typed_node(body, n as u32) {
             continue;
         }
         let fl = tcx.flags(t);
         if fl & tf::HAS_ERROR != 0 {
-            return Verdict::ErrorType(concorde_syntax::ast::kind_name(tb.body.kind[n]));
+            return Verdict::ErrorType(concorde_syntax::ast::kind_name(body.kind[n]));
         }
         if fl & tf::HAS_INFER != 0 && infer.is_none() {
-            infer = Some(concorde_syntax::ast::kind_name(tb.body.kind[n]));
+            infer = Some(concorde_syntax::ast::kind_name(body.kind[n]));
         }
     }
     match infer {
@@ -231,17 +235,26 @@ pub(crate) struct Part {
     pub(crate) typed: Vec<TypedBody>,
     pub(crate) verdicts: Vec<Verdict>,
     pub(crate) delta: Delta,
+    /// The results' `body` fields are empty: `finish_typed` moves the bodies in (no copy per body).
+    pub(crate) body_later: bool,
 }
 
 /// The typed results of a checked chunk, with their verdicts and the delta of new types (`chk.s` holds the types).
 pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base) -> Part {
-    let mut typed = chk.typed();
-    let verdicts: Vec<Verdict> = typed.iter().map(|tb| verdict(&chk.s.tcx, tb)).collect();
+    let mut typed = {
+        let _p = prof::span(sp::TYPED);
+        chk.typed_with(false)
+    };
+    let verdicts: Vec<Verdict> = {
+        let _p = prof::span(sp::VERDICT);
+        typed.iter().zip(&chk.bodies).map(|(tb, b)| verdict(&chk.s.tcx, tb, b)).collect()
+    };
+    let _p = prof::span(sp::EXPORT);
     let mut ex = Export::new(&chk.s.tcx, base);
     for tb in typed.iter_mut() {
         ex.body(tb);
     }
-    Part { idx: idx.to_vec(), typed, verdicts, delta: ex.d }
+    Part { idx: idx.to_vec(), typed, verdicts, delta: ex.d, body_later: true }
 }
 
 /// A body whose solver panicked even when checked alone.
@@ -252,6 +265,7 @@ pub(crate) fn panicked(bodies: &[Body], i: usize) -> Part {
         verdicts: vec![Verdict::Unsupported("solver panic".into())],
         typed: vec![tb],
         delta: Delta::default(),
+        body_later: false,
     }
 }
 
@@ -345,6 +359,9 @@ pub fn run_typed(
                 b.spawn_scoped(sc, move || {
                     let ts = Instant::now();
                     let mut solver = Some(Solver::new(w, shared.clone()));
+                    if let Some(s) = solver.as_mut() {
+                        crate::gpu::t3probe::attach(s);
+                    }
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
                     // Chunks are taken in order by whichever worker is free. A solver's caches carry over between its
                     // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
@@ -357,6 +374,9 @@ pub fn run_typed(
                         let out = check_chunk_cpu(f, w, shared, lang, bodies, &mut solver, &cs[c], panics);
                         slots.lock().unwrap()[c] = Some(out);
                     }
+                    if let Some(s) = solver.as_mut() {
+                        crate::gpu::t3probe::collect(s);
+                    }
                 })
                 .expect("checker thread");
             }
@@ -365,7 +385,7 @@ pub fn run_typed(
     let check_ms = t0.elapsed().as_secs_f64() * 1e3;
     let all: Vec<ChunkOut> = slots.into_inner().unwrap().into_iter().map(|s| s.unwrap()).collect();
     let setup_ms = *setup.lock().unwrap();
-    finish_typed(w, tcx, bodies.len(), all, threads, check_ms, setup_ms, panics.load(Ordering::Relaxed))
+    finish_typed(w, tcx, bodies, all, threads, check_ms, setup_ms, panics.load(Ordering::Relaxed))
 }
 
 /// Moves the chunks' results (in chunk order) into `tcx`: their deltas imported serially, the results rewritten in
@@ -374,7 +394,7 @@ pub fn run_typed(
 pub(crate) fn finish_typed(
     w: &World,
     tcx: &mut Tcx,
-    n: usize,
+    bodies: Vec<Body>,
     all: Vec<ChunkOut>,
     threads: usize,
     check_ms: f64,
@@ -382,6 +402,7 @@ pub(crate) fn finish_typed(
     panics: usize,
 ) -> TypedRun {
     let chunks = all.len();
+    let n = bodies.len();
     let t = Instant::now();
     let n_before = tcx.ents.len() + tcx.pool.len();
     let mut stats = WaveStats::default();
@@ -416,8 +437,12 @@ pub(crate) fn finish_typed(
     }
     let mut typed: Vec<Option<TypedBody>> = (0..n).map(|_| None).collect();
     let mut verdicts: Vec<Verdict> = vec![Verdict::Clean; n];
+    let mut bodies: Vec<Option<Body>> = bodies.into_iter().map(Some).collect();
     for p in parts {
-        for ((i, tb), v) in p.idx.into_iter().zip(p.typed).zip(p.verdicts) {
+        for ((i, mut tb), v) in p.idx.into_iter().zip(p.typed).zip(p.verdicts) {
+            if p.body_later {
+                tb.body = bodies[i].take().unwrap_or_default();
+            }
             typed[i] = Some(tb);
             verdicts[i] = v;
         }

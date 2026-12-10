@@ -116,7 +116,7 @@ impl<'w> Chk<'w> {
     }
 
     fn finish_closure(&mut self, bi: usize, is_move: bool, evs: Vec<(Place, u8)>) -> ClosureInfo {
-        if std::env::var_os("ECHK_CAP").is_some() {
+        if crate::dbg::on(crate::dbg::CAP) {
             for (p, k) in &evs {
                 eprintln!("  cap event {} kind {k}", self.place_text(p));
             }

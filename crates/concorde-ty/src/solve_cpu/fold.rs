@@ -19,11 +19,62 @@ pub trait Folder {
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold;
 }
 
+/// A composite node being folded: its kids sit at `kids[k0..k0 + n]` of the scratch, their folded values at
+/// `out[k0..k0 + done]`.
+#[derive(Clone, Copy)]
 struct Frame {
     orig: u32,
     t: u32,
+    k0: u32,
+    n: u32,
+    done: u32,
+}
+
+/// Memo entries kept in a vector (linear search) before they move into a map.
+const MEMO_LINEAR: usize = 24;
+
+/// Buffers `fold` reuses across calls (taken out of the `Tcx` while a fold runs, so a nested fold gets fresh ones).
+#[derive(Default, Clone)]
+pub struct FoldScratch {
+    frames: Vec<Frame>,
     kids: Vec<u32>,
     out: Vec<u32>,
+    memo_v: Vec<(u32, u32)>,
+    memo_m: FxMap<u32, u32>,
+}
+
+impl FoldScratch {
+    #[inline]
+    fn memo_get(&self, x: u32) -> Option<u32> {
+        if self.memo_m.is_empty() {
+            self.memo_v.iter().find(|e| e.0 == x).map(|e| e.1)
+        } else {
+            self.memo_m.get(&x).copied()
+        }
+    }
+
+    #[inline]
+    fn memo_put(&mut self, x: u32, v: u32) {
+        if self.memo_m.is_empty() {
+            if self.memo_v.len() < MEMO_LINEAR {
+                self.memo_v.push((x, v));
+                return;
+            }
+            self.memo_m.extend(self.memo_v.drain(..));
+        }
+        self.memo_m.insert(x, v);
+    }
+
+    fn reset(&mut self) {
+        self.frames.clear();
+        self.kids.clear();
+        self.out.clear();
+        self.memo_v.clear();
+        if !self.memo_m.is_empty() {
+            // A large map would make every later `clear` slow: drop it.
+            if self.memo_m.capacity() > 4 * MEMO_LINEAR { self.memo_m = FxMap::default() } else { self.memo_m.clear() }
+        }
+    }
 }
 
 impl Tcx {
@@ -107,11 +158,12 @@ impl Tcx {
         t != UNSET && t != 0 && self.ents[t as usize][3] & mask != 0
     }
 
-    /// Folds `root` (a type or a tagged const) with `f`.
+    /// Folds `root` (a type or a tagged const) with `f`. Nodes are visited in pre-order and rebuilt bottom-up, each
+    /// distinct node once (memo).
     pub fn fold<F: Folder>(&mut self, root: u32, f: &mut F) -> u32 {
         let mask = f.mask();
-        let mut memo: FxMap<u32, u32> = FxMap::default();
-        let mut stack: Vec<Frame> = Vec::new();
+        let mut sc = std::mem::take(&mut self.scratch);
+        sc.reset();
         let mut pending = Some(root);
         let mut value = root;
         loop {
@@ -119,7 +171,7 @@ impl Tcx {
                 let mut t = x;
                 let mut fuel = 4096u32;
                 let done = loop {
-                    if let Some(&r) = memo.get(&x) {
+                    if let Some(r) = sc.memo_get(x) {
                         break Some(r);
                     }
                     if t == UNSET || t == 0 {
@@ -140,40 +192,58 @@ impl Tcx {
                         Fold::Keep => break None,
                     }
                 };
-                match done {
-                    Some(v) => {
-                        memo.insert(x, v);
-                        value = v;
-                    }
-                    None if t & CONST_TAG != 0 => {
-                        memo.insert(x, t);
-                        value = t;
-                    }
+                let leaf = match done {
+                    Some(v) => Some(v),
+                    None if t & CONST_TAG != 0 => Some(t),
                     None => {
-                        let mut kids = Vec::new();
-                        self.kids(t, &mut kids);
-                        if kids.is_empty() {
-                            memo.insert(x, t);
-                            value = t;
+                        let k0 = sc.kids.len();
+                        self.kids(t, &mut sc.kids);
+                        let n = sc.kids.len() - k0;
+                        if n == 0 {
+                            Some(t)
                         } else {
-                            let first = kids[0];
-                            stack.push(Frame { orig: x, t, kids, out: Vec::new() });
-                            pending = Some(first);
-                            continue;
+                            sc.out.resize(sc.kids.len(), 0);
+                            sc.frames.push(Frame { orig: x, t, k0: k0 as u32, n: n as u32, done: 0 });
+                            pending = Some(sc.kids[k0]);
+                            None
                         }
                     }
+                };
+                match leaf {
+                    Some(v) => {
+                        // The root's own result is never looked up again.
+                        if !sc.frames.is_empty() {
+                            sc.memo_put(x, v);
+                        }
+                        value = v;
+                    }
+                    None => continue,
                 }
             }
             loop {
-                let Some(fr) = stack.last_mut() else { return value };
-                fr.out.push(value);
-                if fr.out.len() < fr.kids.len() {
-                    pending = Some(fr.kids[fr.out.len()]);
+                let Some(fr) = sc.frames.last_mut() else {
+                    self.scratch = sc;
+                    return value;
+                };
+                let (k0, n) = (fr.k0 as usize, fr.n as usize);
+                sc.out[k0 + fr.done as usize] = value;
+                fr.done += 1;
+                if (fr.done as usize) < n {
+                    pending = Some(sc.kids[k0 + fr.done as usize]);
                     break;
                 }
-                let fr = stack.pop().unwrap();
-                let v = if fr.out == fr.kids { fr.t } else { self.rebuild(fr.t, &fr.out) };
-                memo.insert(fr.orig, v);
+                let fr = sc.frames.pop().unwrap();
+                let v = if sc.out[k0..k0 + n] == sc.kids[k0..k0 + n] {
+                    fr.t
+                } else {
+                    let new = &sc.out[k0..k0 + n];
+                    self.rebuild(fr.t, new)
+                };
+                sc.kids.truncate(k0);
+                sc.out.truncate(k0);
+                if !sc.frames.is_empty() {
+                    sc.memo_put(fr.orig, v);
+                }
                 value = v;
             }
         }
@@ -330,7 +400,23 @@ impl Tcx {
     }
 
     pub fn resolve(&mut self, t: u32, vt: &[u32]) -> u32 {
-        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt }) }
+        if self.arg_flags(t) & tf::HAS_INFER == 0 {
+            return t;
+        }
+        // A variable bound (through a chain) to a type without variables needs no fold: the same answer.
+        if t & CONST_TAG == 0 {
+            let mut x = t;
+            for _ in 0..64 {
+                match self.as_infer(x).and_then(|(v, _)| vt.get(v as usize)) {
+                    Some(&b) if b != UNSET => x = b,
+                    _ => break,
+                }
+            }
+            if x != t && self.arg_flags(x) & tf::HAS_INFER == 0 {
+                return x;
+            }
+        }
+        self.fold(t, &mut Resolve { vt })
     }
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).

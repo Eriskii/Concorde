@@ -20,6 +20,7 @@ use super::driver::{Backend, Record, Stepper, Twin, WaveCx, prepare};
 use super::flat::Statics;
 use super::metal::{ChunkD, FIRE_KERNELS, Glob};
 use super::out::{CPU, OUT_WORDS, Out};
+use super::prof::{self, sp};
 use crate::ast::Body;
 use crate::cx::{Chk, Lang};
 use crate::exec::{ChunkOut, TypedRun, check_chunk_cpu, chunks, finish_typed, part_of};
@@ -281,13 +282,18 @@ impl<'w, 'a> Worker<'w, 'a> {
             self.dry = true;
             return None;
         }
+        let _p = prof::span(sp::ADMIT);
         let refs: Vec<&'w Body> = sh.cs[c].iter().map(|&i| &sh.bodies[i]).collect();
         let s = std::mem::replace(&mut self.solver, Solver::stand_in(sh.w));
-        let mut chk = Chk::new(sh.f, sh.w, s, sh.lang, refs);
+        let mut chk = {
+            let _p = prof::span(sp::SETUP);
+            Chk::new(sh.f, sh.w, s, sh.lang, refs)
+        };
         let ast = prepare(&mut chk);
         std::mem::swap(&mut self.solver, &mut chk.s);
         let wave = WaveCx { id: c as u64, ast, body_ret: chk.bi.iter().map(|b| b.ret).collect(), st: sh.st };
         // The chunk's node tables: written once, read by every later round.
+        let _p = prof::span(sp::UPLOAD);
         let (no, n) = (sh.node_off[c], wave.ast.len());
         let a = &wave.ast;
         // SAFETY: chunk `c`'s node range belongs to this worker; the GPU reads it only in this chunk's rounds.
@@ -316,6 +322,7 @@ impl<'w, 'a> Worker<'w, 'a> {
 
     /// The chunk is done: its results, exported from the worker's interner.
     fn retire(&mut self, mut run: Run<'w, 'a>) {
+        let _p = prof::span(sp::RETIRE);
         let sh = self.sh;
         let base = Base::of(sh.base_tcx);
         let idx = sh.cs[run.c].clone();
@@ -338,7 +345,9 @@ impl<'w, 'a> Worker<'w, 'a> {
         }
         let mut redo: Vec<usize> = self.runs.iter_mut().flat_map(|v| v.drain(..)).map(|r| r.c).collect();
         redo.extend(extra);
+        super::t3probe::collect(&mut self.solver);
         self.solver = Solver::new(sh.w, sh.base_tcx.clone());
+        super::t3probe::attach(&mut self.solver);
         let mut s = None;
         for c in redo {
             let o = check_chunk_cpu(sh.f, sh.w, sh.base_tcx, sh.lang, sh.bodies, &mut s, &sh.cs[c], sh.panics);
@@ -354,6 +363,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         let mut gpu_ok = true;
         if self.slots[g].pending {
             let t = Instant::now();
+            let _p = prof::span(sp::WAIT);
             match self.rx[g].recv().expect("GPU thread gone") {
                 Rep::Done => {}
                 Rep::Failed(_) => gpu_ok = false,
@@ -451,6 +461,7 @@ impl<'w, 'a> Worker<'w, 'a> {
 
     /// Writes group `g`'s live items, variables, binding modes and the worker's new types into slot `g` and submits.
     fn submit(&mut self, g: usize) {
+        let _p = prof::span(sp::SUBMIT);
         let sh = self.sh;
         let runs = &self.runs[g];
         if runs.is_empty() {
@@ -665,6 +676,7 @@ pub fn run_typed_gpu(
     max_bodies: usize,
     opts: Opts,
 ) -> Result<(TypedRun, Record, GpuStats), (Vec<Body>, String)> {
+    let _ = prof::enabled();
     let t0 = Instant::now();
     let lang = Lang::new(f);
     let st = Statics::new(f, w, &lang);
@@ -742,9 +754,15 @@ pub fn run_typed_gpu(
                             cpu_chunks: 0,
                             dry: false,
                         };
+                        super::t3probe::attach(&mut wk.solver);
                         let t = Instant::now();
-                        wk.run();
+                        {
+                            let _p = prof::span(sp::WORKER);
+                            wk.run();
+                        }
                         let busy = t.elapsed().as_secs_f64() * 1e3 - wk.wait_ms;
+                        super::t3probe::collect(&mut wk.solver);
+                        prof::flush();
                         recs.lock().unwrap().push((std::mem::take(&mut wk.rec), wk.wait_ms, busy, wk.cpu_chunks));
                     })
                     .expect("checker thread");
@@ -810,7 +828,13 @@ pub fn run_typed_gpu(
     rec.gpu_ms = gs.gpu_ms;
     rec.batches = gs.cmd_buffers;
     let all: Vec<ChunkOut> = out.into_inner().unwrap().into_iter().map(|s| s.expect("chunk not checked")).collect();
-    let tr = finish_typed(w, tcx, bodies.len(), all, threads, check_ms, gs.setup_ms, panics.load(Ordering::Relaxed));
+    let tr = finish_typed(w, tcx, bodies, all, threads, check_ms, gs.setup_ms, panics.load(Ordering::Relaxed));
+    if super::t3probe::enabled() {
+        eprint!("{}", super::t3probe::report(&super::t3probe::take(), lang.deref_target));
+    }
+    if prof::enabled() {
+        eprint!("[check] lockstep {}", prof::take().report());
+    }
     Ok((tr, rec, gs))
 }
 

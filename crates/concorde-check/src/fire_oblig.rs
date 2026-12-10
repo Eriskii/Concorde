@@ -19,7 +19,7 @@ impl Chk<'_> {
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
-        if std::env::var_os("ECHK_OBL").is_some() {
+        if crate::dbg::on(crate::dbg::OBL) {
             let rs: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
             let pr = Printer::new(self.s.tcx.view(), self.f);
             let t: Vec<String> = rs.iter().map(|&a| pr.ty(a)).collect();
@@ -54,7 +54,7 @@ impl Chk<'_> {
         self.use_eval = fn_like && self.kind(sh) == tk::CLOSURE;
         let st = self.solve_trait(bi, p.a, &args, true);
         self.use_eval = false;
-        if std::env::var_os("ECHK_OBL").is_some() {
+        if crate::dbg::on(crate::dbg::OBL) {
             eprintln!("  -> {st:?}");
         }
         match st {

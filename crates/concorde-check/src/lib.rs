@@ -9,6 +9,7 @@ pub mod closure;
 pub mod compare;
 pub mod compare_closure;
 pub mod cx;
+pub mod dbg;
 pub mod exec;
 pub mod facts;
 pub mod fire;

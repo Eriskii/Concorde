@@ -4,12 +4,15 @@
 //! relaxed load.
 //!
 //! Counters are thread-local and merged into a global total by `flush` (called by each `exec` worker when it ends).
+//! The span stack is `concorde_ty::solve_cpu::span`'s, shared with the solver's own spans (canonicalize, root cache,
+//! drive, interning), which appear in the same profile; this module's kinds are offset by `span::TY` there.
+//! `CONCORDE_CHECK_PROF=2` also times every `Tcx::mk` / `intern_list` call (which roughly doubles their cost).
 
 use crate::cx::pk;
+use concorde_ty::solve_cpu::span::{self as tspan, Totals};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Instant;
 
 /// Span kinds. `FIRE + item kind` covers one `Chk::fire` call of that kind.
 pub mod sp {
@@ -33,7 +36,24 @@ pub mod sp {
     pub const ROUND_LOOP: usize = 17;
     pub const ENV: usize = 18;
     pub const SCOPE: usize = 19;
-    pub const FIRE: usize = 20;
+    /// The lockstep workers: a worker's whole run (its own time is what no other span covers), taking a chunk (flat
+    /// tables, node upload), writing a slot, waiting for records, exporting a finished chunk, `Stepper::begin` and
+    /// `Stepper::end` (their own time: listing live items, applying records).
+    pub const WORKER: usize = 20;
+    pub const ADMIT: usize = 21;
+    pub const SUBMIT: usize = 22;
+    pub const WAIT: usize = 23;
+    pub const RETIRE: usize = 24;
+    pub const BEGIN: usize = 25;
+    pub const END: usize = 26;
+    /// `retire`: building the typed results, their verdicts, exporting their new types; `admit`: the flat AST, the
+    /// node tables' upload.
+    pub const TYPED: usize = 27;
+    pub const VERDICT: usize = 28;
+    pub const EXPORT: usize = 29;
+    pub const FLAT: usize = 30;
+    pub const UPLOAD: usize = 31;
+    pub const FIRE: usize = 32;
     pub const N: usize = FIRE + 21;
     pub const NAMES: [&str; FIRE] = [
         "setup (Chk::new)",
@@ -56,14 +76,25 @@ pub mod sp {
         "round loop",
         "param env",
         "scope/bound traits",
+        "worker (other)",
+        "admit chunk",
+        "submit slot",
+        "wait for records",
+        "retire chunk",
+        "round begin",
+        "round end (apply)",
+        "typed results",
+        "verdicts",
+        "export delta",
+        "flat AST",
+        "node upload",
     ];
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Prof {
-    pub excl_ns: [u64; sp::N],
-    pub incl_ns: [u64; sp::N],
-    pub calls: [u64; sp::N],
+    /// Span times and calls: the solver's kinds, then this module's at `tspan::TY + kind`.
+    pub t: Totals,
     /// Per item kind and phase (0, 1, 2): `fire` attempts and those that returned `Done`.
     pub attempts: [[u64; 3]; 21],
     pub done: [[u64; 3]; 21],
@@ -77,33 +108,9 @@ pub struct Prof {
     pub roots: Vec<[u32; 4]>,
 }
 
-impl Default for Prof {
-    fn default() -> Prof {
-        Prof {
-            excl_ns: [0; sp::N],
-            incl_ns: [0; sp::N],
-            calls: [0; sp::N],
-            attempts: [[0; 3]; 21],
-            done: [[0; 3]; 21],
-            rounds: [0; 3],
-            live_items: [0; 3],
-            chunks: 0,
-            goals: Default::default(),
-            roots: vec![],
-        }
-    }
-}
-
-struct Frame {
-    kind: usize,
-    start: Instant,
-    child_ns: u64,
-}
-
 #[derive(Default)]
 struct Local {
     p: Prof,
-    stack: Vec<Frame>,
 }
 
 thread_local! {
@@ -117,8 +124,10 @@ static ON: AtomicU8 = AtomicU8::new(0);
 pub fn enabled() -> bool {
     match ON.load(Ordering::Relaxed) {
         0 => {
-            let on = std::env::var_os("CONCORDE_CHECK_PROF").is_some_and(|v| v != "0");
+            let v = std::env::var("CONCORDE_CHECK_PROF").unwrap_or_default();
+            let on = !v.is_empty() && v != "0";
             ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            tspan::set_level(if v == "2" { 2 } else { on as u8 });
             on
         }
         v => v == 2,
@@ -126,33 +135,13 @@ pub fn enabled() -> bool {
 }
 
 /// A timed region; ends when dropped.
-pub struct Span(bool);
+pub type Span = tspan::Span;
 
 pub fn span(kind: usize) -> Span {
     if !enabled() {
-        return Span(false);
+        return tspan::span(usize::MAX);
     }
-    LOCAL.with(|l| l.borrow_mut().stack.push(Frame { kind, start: Instant::now(), child_ns: 0 }));
-    Span(true)
-}
-
-impl Drop for Span {
-    fn drop(&mut self) {
-        if !self.0 {
-            return;
-        }
-        LOCAL.with(|l| {
-            let mut l = l.borrow_mut();
-            let f = l.stack.pop().expect("span stack");
-            let ns = f.start.elapsed().as_nanos() as u64;
-            l.p.incl_ns[f.kind] += ns;
-            l.p.excl_ns[f.kind] += ns.saturating_sub(f.child_ns);
-            l.p.calls[f.kind] += 1;
-            if let Some(parent) = l.stack.last_mut() {
-                parent.child_ns += ns;
-            }
-        });
-    }
+    tspan::span(tspan::TY + kind)
 }
 
 /// Records one `fire` attempt of `kind` in `phase` and whether it finished the item.
@@ -206,14 +195,11 @@ pub fn flush() {
     if !enabled() {
         return;
     }
-    let p = LOCAL.with(|l| std::mem::take(&mut l.borrow_mut().p));
+    let mut p = LOCAL.with(|l| std::mem::take(&mut l.borrow_mut().p));
+    p.t.add(&tspan::take_local());
     let mut t = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
     let t = t.get_or_insert_with(Prof::default);
-    for i in 0..sp::N {
-        t.excl_ns[i] += p.excl_ns[i];
-        t.incl_ns[i] += p.incl_ns[i];
-        t.calls[i] += p.calls[i];
-    }
+    t.t.add(&p.t);
     for k in 0..21 {
         for ph in 0..3 {
             t.attempts[k][ph] += p.attempts[k][ph];
@@ -236,7 +222,12 @@ pub fn take() -> Prof {
     TOTAL.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
 }
 
+/// The name of span kind `i` (in `Totals` numbering).
 fn name(i: usize) -> String {
+    if i < tspan::TY {
+        return tspan::k::NAMES.get(i).copied().unwrap_or("?").to_string();
+    }
+    let i = i - tspan::TY;
     if i < sp::FIRE { sp::NAMES[i].to_string() } else { format!("fire {}", pk::NAMES[i - sp::FIRE]) }
 }
 
@@ -284,14 +275,19 @@ impl Prof {
     }
 
     pub fn report(&self) -> String {
-        let total: u64 = self.excl_ns.iter().sum();
+        let t = &self.t;
+        let total: u64 = t.excl_ns.iter().sum();
         let mut out = format!(
-            "profile: {:.1} ms instrumented (summed over threads), {} chunks\n",
+            "profile: {:.1} ms instrumented (summed over threads), {} chunks; interning: {} mk ({} new), {} lists ({} new)\n",
             total as f64 / 1e6,
-            self.chunks
+            self.chunks,
+            t.mk[0],
+            t.mk[1],
+            t.lists[0],
+            t.lists[1]
         );
-        let mut idx: Vec<usize> = (0..sp::N).filter(|&i| self.calls[i] > 0).collect();
-        idx.sort_by_key(|&i| std::cmp::Reverse(self.excl_ns[i]));
+        let mut idx: Vec<usize> = (0..tspan::MAX).filter(|&i| t.calls[i] > 0).collect();
+        idx.sort_by_key(|&i| std::cmp::Reverse(t.excl_ns[i]));
         out += &format!(
             "  {:<22} {:>9} {:>6} {:>9} {:>10} {:>8}\n",
             "span", "excl ms", "%", "incl ms", "calls", "ns/call"
@@ -300,11 +296,11 @@ impl Prof {
             out += &format!(
                 "  {:<22} {:>9.2} {:>5.1}% {:>9.2} {:>10} {:>8.0}\n",
                 name(i),
-                self.excl_ns[i] as f64 / 1e6,
-                100.0 * self.excl_ns[i] as f64 / total.max(1) as f64,
-                self.incl_ns[i] as f64 / 1e6,
-                self.calls[i],
-                self.incl_ns[i] as f64 / self.calls[i].max(1) as f64
+                t.excl_ns[i] as f64 / 1e6,
+                100.0 * t.excl_ns[i] as f64 / total.max(1) as f64,
+                t.incl_ns[i] as f64 / 1e6,
+                t.calls[i],
+                t.incl_ns[i] as f64 / t.calls[i].max(1) as f64
             );
         }
         out += "  fire attempts / done per kind (phase 0 | 1 | 2):\n";

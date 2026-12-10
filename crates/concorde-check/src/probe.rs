@@ -110,7 +110,7 @@ impl Chk<'_> {
             .map(|v| v.iter().copied().filter(|(t, _)| traits.binary_search(t).is_ok()).collect())
             .unwrap_or_default();
         // Methods of the principal trait of a `dyn` receiver count like inherent ones (in scope or not).
-        if std::env::var_os("ECHK_DEBUG").is_some() {
+        if crate::dbg::on(crate::dbg::DEBUG) {
             let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
             for (s, ov) in &steps {
                 eprintln!("  step {} overloaded={ov}", pr.ty(*s));
@@ -175,7 +175,7 @@ impl Chk<'_> {
     }
 
     pub fn record_receiver_adjust(&mut self, node: u32, pick: &Pick) {
-        if std::env::var_os("ECHK_CAP").is_some() {
+        if crate::dbg::on(crate::dbg::CAP) {
             eprintln!(
                 "recv adjust node {node}: item {} step {} mode {} steps {}",
                 self.f.paths[pick.item as usize],

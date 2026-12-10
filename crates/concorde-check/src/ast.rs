@@ -22,6 +22,11 @@ pub mod lit {
 pub struct Body {
     /// The owner (a `FN`/`ASSOC_FN` def).
     pub def: u32,
+    /// An anonymous const of `def`'s signature (`[u8; size_of::<Self>()]`): checked as `fn() -> ret_override` with
+    /// `def`'s generics instead of as `def`'s body (0 = an ordinary body).
+    pub ret_override: u32,
+    /// The `ARRAY_LEN` header node of such a signature const (0 for other bodies).
+    pub sig_len: u32,
     pub kind: Vec<u16>,
     pub flags: Vec<u32>,
     /// Symbol, or the literal's token index for `E_LIT`/`E_TUPLE_FIELD`.

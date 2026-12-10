@@ -30,8 +30,26 @@ pub struct Cx<'a> {
     /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`.
     pub static_list: Vec<(u32, u32, u32)>,
     pub user_krate: u32,
-    pub panic_fn: Option<u32>,
-    pub panic_info: Option<u32>,
+    /// Bytes `Fx::new` reserves for narrow slots (a retry of a function with too many slots; 0 normally).
+    pub small_reserve: u32,
+    /// The user's root file as named on the command line (for `Location`s).
+    pub user_file: String,
+    /// The `#[panic_handler]` fn (what `panic_impl` calls).
+    pub panic_handler: Option<u32>,
+    /// `#[track_caller]` per fn def, and the trait of each trait impl (for inherited `#[track_caller]`).
+    pub tc: FxMap<u32, bool>,
+    pub impl_trait: FxMap<u32, u32>,
+    /// `Location` constants: (file, line, column) -> data offset.
+    pub locs: HashMap<(String, u32, u32), u32>,
+    /// Line start offsets per file of the corpus.
+    pub line_starts: FxMap<u32, Rc<Vec<u32>>>,
+    /// Values of consts evaluated at compile time (`ceval.rs`), and types with their const lengths evaluated.
+    pub const_vals: HashMap<(u32, u32, Vec<u32>), Rc<Vec<u8>>>,
+    /// Consts being evaluated (a cycle is an error, not a stack overflow).
+    pub const_active: Vec<(u32, u32, Vec<u32>)>,
+    pub evald: FxMap<(u32, u32), u32>,
+    /// Types whose ADT shapes `fix_shapes` looked at.
+    pub shapes_seen: std::collections::HashSet<u32>,
     pub bodies: usize,
     pub check_ms: f64,
 }

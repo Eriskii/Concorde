@@ -161,6 +161,10 @@ impl<'a> Flattener<'a> {
     /// Emits the arena node `i` under `parent` (nothing if cfg removed it).
     pub fn emit(&mut self, i: usize, parent: u32) {
         let ex = self.ex;
+        // Stripped by `#[cfg]` (a statement, an arm, a field initializer, ..).
+        if ex.dead.get(i).is_some_and(|&d| d != 0) {
+            return;
+        }
         let a = &ex.arena;
         if ex.dead.get(i).is_some_and(|&d| d != 0) {
             return;

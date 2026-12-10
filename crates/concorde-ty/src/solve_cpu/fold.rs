@@ -324,9 +324,12 @@ impl Folder for Canon {
     }
 }
 
-/// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains.
+/// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains. `consts`: the table is
+/// the body checker's, which binds its const variables too (a solver table binds types only; a const variable in a
+/// goal is the checker's).
 pub struct Resolve<'a> {
     pub vt: &'a [u32],
+    pub consts: bool,
 }
 
 impl Folder for Resolve<'_> {
@@ -335,14 +338,18 @@ impl Folder for Resolve<'_> {
     }
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
-        if let Some((v, _)) = tcx.as_infer(t) {
-            if let Some(&b) = self.vt.get(v as usize) {
-                if b != UNSET {
-                    return Fold::Again(b);
-                }
+        let v = if t & CONST_TAG != 0 {
+            match *tcx.list(t & !CONST_TAG) {
+                [ck::INFER, v, ..] if self.consts => Some(v),
+                _ => None,
             }
+        } else {
+            tcx.as_infer(t).map(|x| x.0)
+        };
+        match v.and_then(|v| self.vt.get(v as usize)) {
+            Some(&b) if b != UNSET => Fold::Again(b),
+            _ => Fold::Keep,
         }
-        Fold::Keep
     }
 }
 
@@ -416,7 +423,12 @@ impl Tcx {
                 return x;
             }
         }
-        self.fold(t, &mut Resolve { vt })
+        self.fold(t, &mut Resolve { vt, consts: false })
+    }
+
+    /// `resolve` for the body checker: its const variables are bound in the same table.
+    pub fn resolve_all(&mut self, t: u32, vt: &[u32]) -> u32 {
+        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt, consts: true }) }
     }
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).

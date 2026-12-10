@@ -36,8 +36,9 @@ struct Phase<'a> {
     statics: &'a FxMap<u32, u32>,
     static_list: &'a [(u32, u32, u32)],
     user_krate: u32,
-    panic_fn: Option<u32>,
-    panic_info: Option<u32>,
+    user_file: &'a str,
+    panic_handler: Option<u32>,
+    locs: &'a HashMap<(String, u32, u32), u32>,
 }
 
 /// Everything one shard starts from.
@@ -107,8 +108,17 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
         statics: ph.statics.clone(),
         static_list: ph.static_list.to_vec(),
         user_krate: ph.user_krate,
-        panic_fn: ph.panic_fn,
-        panic_info: ph.panic_info,
+        small_reserve: 0,
+        user_file: ph.user_file.to_string(),
+        panic_handler: ph.panic_handler,
+        tc: FxMap::default(),
+        impl_trait: FxMap::default(),
+        locs: ph.locs.clone(),
+        line_starts: FxMap::default(),
+        const_vals: HashMap::new(),
+        const_active: vec![],
+        evald: FxMap::default(),
+        shapes_seen: Default::default(),
         bodies: 0,
         check_ms: 0.0,
     };
@@ -193,8 +203,9 @@ pub(crate) fn phase_b<'a>(
         statics: &cx.statics,
         static_list: &cx.static_list,
         user_krate: cx.user_krate,
-        panic_fn: cx.panic_fn,
-        panic_info: cx.panic_info,
+        user_file: &cx.user_file,
+        panic_handler: cx.panic_handler,
+        locs: &cx.locs,
     };
     let mut jobs = vec![];
     for roots in parts {

@@ -21,6 +21,10 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         let rr = self.resolve(rt);
+        // `&_`: the autoderef chain ends in an unknown type (a projection still to normalize): decide later.
+        if self.phase == 0 && self.autoderef(bi, rr).1 {
+            return Fire::Wait;
+        }
         let fp = self.fingerprint(&[rr]);
         if self.pend[i].seen == fp && self.phase == 0 {
             return Fire::Wait;
@@ -42,15 +46,17 @@ impl Chk<'_> {
             return Fire::Wait;
         };
         let item = pick.item;
-        let fargs = self.fresh_args(item);
-        // Turbofish.
+        let mut fargs = self.fresh_args(item);
+        // Turbofish (a const argument replaces the const parameter's placeholder).
         if b.fl(seg) & k::F_ANGLE != 0 {
             let given = self.seg_args(bi, seg).unwrap_or_default();
             let own = self.w.gen_own[item as usize] as usize;
             let off = fargs.len().saturating_sub(own);
             for (j, a) in given.into_iter().enumerate() {
-                if let (Some(a), Some(&v)) = (a, fargs.get(off + j)) {
-                    self.unify(v, a);
+                match (a, fargs.get(off + j).copied()) {
+                    (Some(a), Some(_)) if a & concorde_ty::consts::CONST_TAG != 0 => fargs[off + j] = a,
+                    (Some(a), Some(v)) => self.unify(v, a),
+                    _ => {}
                 }
             }
         }

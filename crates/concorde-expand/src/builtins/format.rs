@@ -130,7 +130,12 @@ fn parse_template(
                     s.remove(0);
                 }
                 let count = |s: &mut Vec<char>, captures: &mut Vec<String>| -> Count {
-                    let word: String = s.iter().take_while(|c| c.is_alphanumeric() || **c == '_').collect();
+                    // A number (`04X` is width 4 then `X`), or a name or number followed by `$`.
+                    let word: String = if s.first().is_some_and(|c| c.is_ascii_digit()) {
+                        s.iter().take_while(|c| c.is_ascii_digit()).collect()
+                    } else {
+                        s.iter().take_while(|c| c.is_alphanumeric() || **c == '_').collect()
+                    };
                     if word.is_empty() {
                         return Count::None;
                     }

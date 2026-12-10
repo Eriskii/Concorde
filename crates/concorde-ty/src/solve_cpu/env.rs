@@ -29,7 +29,7 @@ impl Solver<'_> {
         let mut d = def;
         while d != crate::consts::NONE && chain.len() < 8 {
             chain.push(d);
-            d = self.w.parent(d);
+            d = self.w.generics_parent(d);
         }
         let mut clauses: Vec<Clause> = Vec::new();
         // Set of `clauses`, for de-duplication in insertion order (envs reach hundreds of clauses).

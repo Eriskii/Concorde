@@ -8,8 +8,16 @@ use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
     pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
+        if let Some(op) = name.strip_prefix("simd::")
+            && let Some(v) = self.simd_intrinsic(op, &vals, ret)?
+        {
+            return Ok(v);
+        }
         if let Some(v) = self.intrinsic_bits(name, &vals, ret)? {
             return Ok(v);
+        }
+        if let Some(op) = name.strip_prefix("atomic_") {
+            return self.atomic(op, &vals, ret);
         }
         let rtl = self.tl(ret)?;
         let sc = |s: &mut Self, i: usize| -> R<concorde_codegen::ir::Slot> {
@@ -32,7 +40,15 @@ impl Fx<'_, '_, '_> {
                 self.b.block();
                 Ok(V::Zst)
             }
-            "assume" | "cold_path" => Ok(V::Zst),
+            // Valid programs only instantiate these with types they accept (rustc panics otherwise).
+            "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                Ok(V::Zst)
+            }
+            "disjoint_bitor" => {
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let ty = self.tl(vals[0].1)?.sc.ok_or("int")?;
+                Ok(V::Sc(self.b.bin_new(OP_OR, ty, a, b), ty))
+            }
             "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, 1), TY_I8)),
             "black_box" | "likely" | "unlikely" | "forget" | "ub_checks" => {
                 if name == "ub_checks" {
@@ -118,6 +134,13 @@ impl Fx<'_, '_, '_> {
                 self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
                 Ok(V::Zst)
             }
+            // `memcmp`'s sign: negative, zero or positive.
+            "compare_bytes" => {
+                let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let imp = self.b.m.import("_memcmp");
+                let r = self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap();
+                Ok(V::Sc(r, TY_I32))
+            }
             "write_bytes" => {
                 let tl = self.tl(targs[0])?;
                 let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
@@ -186,7 +209,7 @@ impl Fx<'_, '_, '_> {
                 self.store_v(Pl { b: Base::Ptr(p), off: 0, meta: None }, v, &tl);
                 Ok(V::Zst)
             }
-            "size_of_val" | "min_align_of_val" => {
+            "size_of_val" | "min_align_of_val" | "align_of_val" => {
                 let t = targs[0];
                 if !self.cx.is_unsized(t) {
                     let tl = self.tl(t)?;
@@ -216,6 +239,23 @@ impl Fx<'_, '_, '_> {
                     }
                 }
             }
+            // `ptr & mask`, keeping the pointer's metadata.
+            "ptr_mask" => {
+                let (v, t) = vals[0];
+                let (d, m) = self.ptr_parts(v, t)?;
+                let mask = sc(self, 1)?;
+                let a = self.b.bin_new(OP_AND, TY_I64, d, mask);
+                Ok(match m {
+                    Some(m) => self.fat_v(a, m),
+                    None => V::Sc(a, TY_PTR),
+                })
+            }
+            // Phase-1 panics abort the process, so nothing ever unwinds into this: run `try_fn(data)`, return 0.
+            "catch_unwind" => {
+                let (f, d) = (sc(self, 0)?, sc(self, 1)?);
+                self.b.call_ind(f, &[(TY_PTR, d)], None);
+                Ok(V::Sc(self.konst(TY_I32, 0), TY_I32))
+            }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("ptr_offset_from")?;
                 let tl = self.tl(pt)?;
@@ -238,6 +278,83 @@ impl Fx<'_, '_, '_> {
                 self.copy(xp, yp, tl.size);
                 self.copy(yp, tmp, tl.size);
                 Ok(V::Zst)
+            }
+            "caller_location" => Ok(V::Sc(self.caller_arg()?, TY_PTR)),
+            // `a * b + c + d` at twice the width: `(low as unsigned, high)`.
+            "carrying_mul_add" => {
+                let (ty, signed) = self.tint(vals[0].1).ok_or("carrying_mul_add of a non-integer")?;
+                if ty == TY_I128 {
+                    if signed {
+                        return Err("i128 carrying_mul_add is not supported yet".into());
+                    }
+                    let (a, b, c, d) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?, sc(self, 3)?);
+                    let (lo, hi) = self.carrying_mul_add128(a, b, c, d);
+                    let out = self.obj(rtl.size, rtl.align);
+                    let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
+                    self.st(out.at(o0), ty, lo);
+                    self.st(out.at(o1), ty, hi);
+                    return Ok(self.load_v(out, &rtl));
+                }
+                let wide = if ty == TY_I64 { TY_I128 } else { TY_I64 };
+                let mut acc = None;
+                let xs: Vec<_> = (0..4).map(|i| sc(self, i)).collect::<R<Vec<_>>>()?;
+                let w: Vec<_> = xs.iter().map(|&x| self.int_conv(x, ty, wide, signed)).collect();
+                let p = self.b.bin_new(OP_MUL, wide, w[0], w[1]);
+                for &x in &w[2..] {
+                    let base = acc.unwrap_or(p);
+                    acc = Some(self.b.bin_new(OP_ADD, wide, base, x));
+                }
+                let r = acc.unwrap_or(p);
+                let lo = self.int_conv(r, wide, ty, false);
+                let hi = if wide == TY_I128 {
+                    let h = self.tmp(TY_I64);
+                    self.b.copy(TY_I64, h, r + 8);
+                    h
+                } else {
+                    let sh = self.konst(TY_I64, crate::expr_ops::bits(ty) as u64);
+                    let h = self.b.bin_new(if signed { OP_ASHR } else { OP_LSHR }, TY_I64, r, sh);
+                    self.int_conv(h, TY_I64, ty, false)
+                };
+                let out = self.obj(rtl.size, rtl.align);
+                let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
+                self.st(out.at(o0), ty, lo);
+                self.st(out.at(o1), ty, hi);
+                Ok(self.load_v(out, &rtl))
+            }
+            // `slice_get_unchecked::<ItemPtr, SlicePtr, T>(slice, i)`: the address of element `i`.
+            "slice_get_unchecked" => {
+                let et = targs[2];
+                let tl = self.tl(et)?;
+                let (d, _) = self.ptr_parts(vals[0].0, vals[0].1)?;
+                let i = sc(self, 1)?;
+                Ok(V::Sc(self.scaled_ptr(d, i, tl.size), TY_PTR))
+            }
+            // A `TypeId` is the interned id of the (monomorphic) type: unique per type in one compilation.
+            "type_id" => {
+                let out = self.obj(rtl.size, rtl.align);
+                self.zero(out, rtl.size);
+                let id = self.konst(TY_I64, targs[0] as u64);
+                self.st(out, TY_I64, id);
+                Ok(self.load_v(out, &rtl))
+            }
+            // `TypeId == TypeId`: the 16 bytes compared (only the first word is set by `type_id`).
+            "type_id_eq" => {
+                let (a, b) = (vals[0], vals[1]);
+                let (atl, btl) = (self.tl(a.1)?, self.tl(b.1)?);
+                let (pa, pb) = (self.v_place(a.0, &atl), self.v_place(b.0, &btl));
+                let (x0, y0) = (self.ld(pa, TY_I64), self.ld(pb, TY_I64));
+                let (x1, y1) = (self.ld(pa.at(8), TY_I64), self.ld(pb.at(8), TY_I64));
+                let e0 = self.b.cmp_new(OP_ICMP_EQ, TY_I64, x0, y0);
+                let e1 = self.b.cmp_new(OP_ICMP_EQ, TY_I64, x1, y1);
+                Ok(V::Sc(self.b.bin_new(OP_AND, TY_I8, e0, e1), TY_I8))
+            }
+            "type_name" => {
+                let name = self.cx.show(targs[0]);
+                let off = self.cx.rodata(self.b.m, name.as_bytes());
+                let p = self.tmp(TY_PTR);
+                self.b.global_addr(p, true, off);
+                let n = self.konst(TY_I64, name.len() as u64);
+                Ok(self.fat_v(p, n))
             }
             "is_val_statically_known" => Ok(V::Sc(self.konst(TY_I8, 0), TY_I8)),
             "const_eval_select" => {
@@ -278,6 +395,64 @@ impl Fx<'_, '_, '_> {
                 let _ = tk::BOOL;
                 Err(format!("intrinsic `{name}` is not supported yet"))
             }
+        }
+    }
+
+    /// `core::intrinsics::atomic_*`: every ordering is lowered as sequentially consistent (stronger than asked, the
+    /// same results), on the codegen's LSE atomics.
+    fn atomic(&mut self, op: &str, vals: &[(V, u32)], ret: u32) -> R<V> {
+        let ord = ORD_ACQREL;
+        let sc = |s: &mut Self, i: usize| -> R<(concorde_codegen::ir::Slot, u8)> {
+            let (v, t) = vals[i];
+            let ty = s.tl(t)?.sc.ok_or("atomic operand of a non-scalar type")?;
+            Ok((s.sc(v, ty)?, ty))
+        };
+        match op {
+            "fence" | "singlethreadfence" => {
+                self.b.fence(ord);
+                Ok(V::Zst)
+            }
+            "load" => {
+                let (p, _) = sc(self, 0)?;
+                let ty = self.tl(ret)?.sc.ok_or("atomic load of a non-scalar type")?;
+                Ok(V::Sc(self.b.atomic_load(ty, ord, p), ty))
+            }
+            "store" => {
+                let ((p, _), (v, ty)) = (sc(self, 0)?, sc(self, 1)?);
+                self.b.atomic_store(ty, ord, p, v);
+                Ok(V::Zst)
+            }
+            "xchg" | "xadd" | "xsub" | "and" | "nand" | "or" | "xor" | "max" | "min" | "umax" | "umin" => {
+                let ty = self.tl(ret)?.sc.ok_or("atomic operation on a non-scalar type")?;
+                let ((p, _), (v, vty)) = (sc(self, 0)?, sc(self, 1)?);
+                // `AtomicPtr::fetch_add` passes a `usize` for a pointer: same width.
+                let v = if vty != ty && vty != TY_PTR && ty != TY_PTR { self.int_conv(v, vty, ty, false) } else { v };
+                let code = match op {
+                    "xchg" => OP_ATOMIC_XCHG,
+                    "xadd" => OP_FETCH_ADD,
+                    "xsub" => OP_FETCH_SUB,
+                    "and" => OP_FETCH_AND,
+                    "nand" => OP_FETCH_NAND,
+                    "or" => OP_FETCH_OR,
+                    "xor" => OP_FETCH_XOR,
+                    "max" => OP_FETCH_SMAX,
+                    "min" => OP_FETCH_SMIN,
+                    "umax" => OP_FETCH_UMAX,
+                    _ => OP_FETCH_UMIN,
+                };
+                Ok(V::Sc(self.b.atomic_rmw(code, ty, ord, p, v), ty))
+            }
+            "cxchg" | "cxchgweak" => {
+                let ((p, _), (old, ty), (new, _)) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let (res, ok) = self.b.atomic_cas(ty, ord, p, old, new);
+                let rtl = self.tl(ret)?;
+                let out = self.obj(rtl.size, rtl.align);
+                let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
+                self.st(out.at(o0), ty, res);
+                self.st(out.at(o1), TY_I8, ok);
+                Ok(self.load_v(out, &rtl))
+            }
+            _ => Err(format!("intrinsic `atomic_{op}` is not supported yet")),
         }
     }
 }

@@ -71,7 +71,10 @@ impl Fx<'_, '_, '_> {
             V::Zst => {}
             V::Sc(s, ty) => self.st(dst, ty, s),
             V::Mem(src) => {
-                let same = matches!((dst.b, src.b), (Base::Fr(a), Base::Fr(b)) if a + dst.off == b + src.off);
+                let same = match (dst.b, src.b) {
+                    (Base::Fr(a), Base::Fr(b)) | (Base::Far(a), Base::Far(b)) => a + dst.off == b + src.off,
+                    _ => false,
+                };
                 if !same {
                     self.copy(dst, src, tl.size);
                 }
@@ -156,12 +159,54 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn adjusted(&mut self, n: u32) -> R<St> {
+        // Calls and checks emitted for `n` itself (after its operands) have `n` as their site.
+        let outer = std::mem::replace(&mut self.site, n);
+        let r = self.adjusted_at(n);
+        self.site = outer;
+        r
+    }
+
+    fn adjusted_at(&mut self, n: u32) -> R<St> {
         let adjs = self.tb.adj.get(&n).cloned().unwrap_or_default();
-        let mut st = self.raw_state(n)?;
-        for (i, a) in adjs.iter().enumerate() {
+        // In a closure, a local used through builtin derefs may be captured as the dereferenced place only
+        // (`|f| value.fmt(f)` captures `*value`): start from that place.
+        let (mut st, skip) = match self.captured_deref_base(n, &adjs)? {
+            Some((pl, t, k)) => (St::P(pl, t), k),
+            None => (self.raw_state(n)?, 0),
+        };
+        self.site = n;
+        for (i, a) in adjs.iter().enumerate().skip(skip) {
             st = self.apply_adj(st, *a, n, &adjs[i + 1..])?;
         }
         Ok(st)
+    }
+
+    /// `(place, type, adjustments used)` when the place `n` (a local, or fields and derefs of one) is captured by
+    /// this closure only behind the first `k` builtin derefs of its adjustments (`|f| value.fmt(f)` captures
+    /// `*value`, `self.inner.fmt.write_str(..)` captures `*(*self).inner.fmt`).
+    fn captured_deref_base(&mut self, n: u32, adjs: &[Adj]) -> R<Option<(Pl, u32, usize)>> {
+        if self.clo.is_none() {
+            return Ok(None);
+        }
+        let derefs = adjs.iter().take_while(|a| matches!(a, Adj::Deref { overloaded: false })).count();
+        if derefs == 0 {
+            return Ok(None);
+        }
+        let Some((var, chain)) = self.chain_of_named(n) else { return Ok(None) };
+        if chain.is_empty() && self.locals.contains_key(&var) {
+            return Ok(None);
+        }
+        if self.capture_place(var, &chain)?.is_some() {
+            return Ok(None);
+        }
+        for j in (1..=derefs).rev() {
+            let mut projs = chain.clone();
+            projs.extend(std::iter::repeat_n(concorde_check::capture_place::PK::Deref, j));
+            if let Some((pl, t)) = self.capture_place(var, &projs)? {
+                return Ok(Some((pl, t, j)));
+            }
+        }
+        Ok(None)
     }
 
     /// The place of a state (a temp for a value).
@@ -184,10 +229,10 @@ impl Fx<'_, '_, '_> {
             St::Vl(v, t) => Ok((v, t)),
             St::P(p, t) => {
                 let tl = self.tl(t)?;
-                if self.cx.needs_drop(t) {
-                    if let Some(n) = origin {
-                        self.note_move(n);
-                    }
+                if self.cx.needs_drop(t)
+                    && let Some(n) = origin
+                {
+                    self.note_move(n);
                 }
                 Ok((self.load_v(p, &tl), t))
             }
@@ -198,10 +243,9 @@ impl Fx<'_, '_, '_> {
         match a {
             Adj::Deref { overloaded: false } => {
                 // The pseudo-step of an array receiver towards its slice (the `Unsize` that follows does the work).
-                if let St::P(_, t) | St::Vl(_, t) = st {
-                    if self.cx.tkind(t) == tk::ARRAY {
-                        return Ok(st);
-                    }
+                let (St::P(_, t) | St::Vl(_, t)) = st;
+                if self.cx.tkind(t) == tk::ARRAY {
+                    return Ok(st);
                 }
                 let (v, t) = self.state_value(st, None)?;
                 let Some(pt) = self.cx.pointee(t) else { return Err(format!("deref of {}", self.cx.show(t))) };
@@ -354,11 +398,11 @@ impl Fx<'_, '_, '_> {
             k::E_RANGE => self.range_expr(n),
             k::E_CLOSURE => self.closure_expr(n),
             k::E_TRY => self.try_expr(n),
+            k::E_FORMAT_ARGS => self.format_args(n),
             k::E_LET => Err("`let` outside a condition".into()),
             kd => Err(format!("unsupported expression {}", concorde_check::ast::k::kind_name(kd))),
         }
     }
-
 
     pub fn unit_v(&self) -> V {
         V::Zst

@@ -11,6 +11,8 @@ pub struct FuncBuilder<'m> {
     frame: u32,
     prologue: usize,
     out_args: u32,
+    /// A pool low in the frame for narrow slots and overflow pairs (`reserve_small`): `(next, end)`.
+    small: (u32, u32),
 }
 
 fn tysize(ty: u8) -> u32 {
@@ -23,7 +25,24 @@ impl<'m> FuncBuilder<'m> {
         let prologue = m.n_ops;
         m.func_first_op.as_mut_slice()[id.0 as usize] = prologue as u32;
         m.push(Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 });
-        FuncBuilder { m, id, frame: (out_args + 15) & !15, prologue, out_args: (out_args + 15) & !15 }
+        FuncBuilder { m, id, frame: (out_args + 15) & !15, prologue, out_args: (out_args + 15) & !15, small: (0, 0) }
+    }
+
+    /// Reserves `n` bytes now (low in the frame) from which later 1- and 2-byte slots and overflow pairs are taken,
+    /// so they stay within direct reach in a function with more than 4 KiB of other slots.
+    pub fn reserve_small(&mut self, n: u32) {
+        let base = self.slot_bytes(n.max(32), 16);
+        self.small = (base, base + n.max(32));
+    }
+
+    fn take_small(&mut self, size: u32, align: u32) -> Option<Slot> {
+        let off = (self.small.0 + align - 1) & !(align - 1);
+        if off + size <= self.small.1 {
+            self.small.0 = off + size;
+            Some(off)
+        } else {
+            None
+        }
     }
 
     /// Allocate a slot for a value of type `ty`.
@@ -33,6 +52,11 @@ impl<'m> FuncBuilder<'m> {
 
     /// Allocate `size` bytes with `align` (a stack object, or a pair like `(value, overflow flag)`).
     pub fn slot_bytes(&mut self, size: u32, align: u32) -> Slot {
+        if size <= 2
+            && let Some(o) = self.take_small(size, align)
+        {
+            return o;
+        }
         let off = (self.frame + align - 1) & !(align - 1);
         self.frame = off + size;
         // Unsigned scaled immediates limit direct slot access: bytes < 4 KiB, halves < 8 KiB, words < 16 KiB, else 32 KiB.
@@ -48,7 +72,10 @@ impl<'m> FuncBuilder<'m> {
 
     /// Slot for an overflow-checked result pair `(value: ty, flag: u8)`; the flag lives at `slot + size(ty)`.
     pub fn pair_slot(&mut self, ty: u8) -> Slot {
-        self.slot_bytes(tysize(ty) + 1, tysize(ty))
+        match self.take_small(tysize(ty) + 1, tysize(ty)) {
+            Some(o) => o,
+            None => self.slot_bytes(tysize(ty) + 1, tysize(ty)),
+        }
     }
 
     pub fn op(&mut self, code: u8, ty: u8, flags: u16, d: u32, a: u32, b: u32) {

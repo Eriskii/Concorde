@@ -4,7 +4,7 @@
 use crate::cx::{Adj, Chk};
 use crate::gpu::prof::{self, sp};
 use concorde_resolve::consts::dk;
-use concorde_ty::consts::{UNSET, tk};
+use concorde_ty::consts::{NONE, UNSET, tk};
 use concorde_ty::solve_cpu::Status;
 use concorde_ty::solve_cpu::unify::{UState, unify_args};
 
@@ -102,7 +102,30 @@ impl Chk<'_> {
     pub fn probe(&mut self, bi: usize, recv: u32, name: u32) -> Option<Pick> {
         let _p = prof::span(sp::PROBE);
         let (steps, _stuck) = self.autoderef(bi, recv);
-        let traits = self.traits_for(bi);
+        let mut traits = self.traits_for(bi);
+        // Methods of the principal trait of a `dyn` receiver (and its supertraits) are candidates whether or not
+        // the trait is in scope (rustc's object candidates).
+        for &(s, _) in &steps {
+            let ss = self.shallow(s);
+            if self.kind(ss) != tk::DYN {
+                continue;
+            }
+            let l = self.list(self.ent(ss)[1]);
+            let p = concorde_ty::solve_cpu::tcx::dyn_parts(&l).principal;
+            let mut todo = vec![p];
+            while let Some(t) = todo.pop() {
+                if t == NONE || t == 0 || traits.contains(&t) {
+                    continue;
+                }
+                traits.push(t);
+                for pr in self.w.preds_of(t) {
+                    if pr.kind == concorde_ty::consts::pk::TRAIT && pr.tags & concorde_ty::consts::pk::TAG_SUPER != 0 {
+                        todo.push(pr.b);
+                    }
+                }
+            }
+            traits.sort_unstable();
+        }
         let tcands: Vec<(u32, u32)> = self
             .f
             .methods_by_name
@@ -124,14 +147,25 @@ impl Chk<'_> {
                 self.bi[bi].bound_traits.len()
             );
         }
+        // rustc assembles the inherent candidates of every step's type up front, so a `&self` method of `T` already
+        // matches a `&T` receiver by value at the first step (before an autoref'd trait method there does).
+        let mut inh_all: Vec<(u32, u32)> = vec![];
+        for &(s, _) in &steps {
+            let ss = self.shallow(s);
+            let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
+            for &c in self.f.inherent_methods.get(&(simp, name)).into_iter().flatten() {
+                if !inh_all.contains(&c) {
+                    inh_all.push(c);
+                }
+            }
+        }
         for (si, &(s, _)) in steps.iter().enumerate() {
             let ss = self.shallow(s);
             // An autoderef step whose type is still unknown cannot be probed (rustc has inferred earlier statements by now).
             if self.is_unresolved_var(ss) && self.phase < 2 {
                 return None;
             }
-            let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
-            let inh: Vec<(u32, u32)> = self.f.inherent_methods.get(&(simp, name)).cloned().unwrap_or_default();
+            let inh = inh_all.clone();
             for mode in 0..3u8 {
                 let adj = self.adjusted_ty(s, mode);
                 let mut inh_hits = vec![];

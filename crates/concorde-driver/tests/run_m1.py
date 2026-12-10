@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Differential runner for the M1 programs: rustc 1.99.1 (-C panic=abort) against `concorde build`, stdout + exit status.
+"""Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
-usage: run_m1.py [--out DIR] [--rustc-only] [name-substring ...]
+usage: run_m1.py [--set m1|m2|m3] [--out DIR] [name-substring ...]
+`--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
+`-C panic=abort`; m3 (std) uses rustc's default panic strategy, whose exit status (101) phase-1 panics reproduce.
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end.
 """
 import os, re, subprocess, sys, time
@@ -20,18 +22,22 @@ def run(cmd, timeout=20):
 def main():
     args = sys.argv[1:]
     out = "/tmp/concorde_m1"
+    pset = "m1"
+    if "--set" in args:
+        i = args.index("--set"); pset = args[i + 1]; del args[i:i + 2]
     if "--out" in args:
         i = args.index("--out"); out = args[i + 1]; del args[i:i + 2]
     os.makedirs(out, exist_ok=True)
-    progs = sorted(f for f in os.listdir(os.path.join(HERE, "m1")) if f.endswith(".rs"))
+    progs = sorted(f for f in os.listdir(os.path.join(HERE, pset)) if f.endswith(".rs"))
     if args:
         progs = [p for p in progs if any(a in p for a in args)]
     passed, rows, fails = 0, [], []
     for p in progs:
         name = p[:-3]
-        src = os.path.join(HERE, "m1", p)
+        src = os.path.join(HERE, pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        rc, _, err = run(["rustc", "--edition", "2021", "-C", "panic=abort", "-C", "link-arg=-lSystem", src, "-o", ref], 120)
+        flags = [] if pset == "m3" else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        rc, _, err = run(["rustc", "--edition", "2021"] + flags + [src, "-o", ref], 120)
         if rc != 0:
             fails.append((name, "rustc failed: " + err.decode()[-300:])); continue
         rrc, rout, _ = run([ref])

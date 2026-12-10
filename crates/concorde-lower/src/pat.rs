@@ -80,8 +80,14 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
+    /// The field patterns of a tuple-struct pattern: all children after its path (a field pattern can itself be a
+    /// path, `Some(Align::Left)`).
     pub fn sub_pats(&self, pat: u32) -> Vec<u32> {
-        self.kids(pat).into_iter().filter(|&c| !matches!(self.nk(c), k::PAT_PATH)).collect()
+        let kids = self.kids(pat);
+        match kids.first() {
+            Some(&p) if self.nk(p) == k::PAT_PATH => kids[1..].to_vec(),
+            _ => kids,
+        }
     }
 
     /// `(pattern, field index)` pairs of a positional pattern list with an optional `..` among them.
@@ -213,10 +219,25 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn lit_slot(&mut self, pat: u32, sty: u8) -> Slot {
+    /// The value of a range bound: a literal, or a const (`..MAX_ONE_B`, `..=char::MAX`) evaluated at compile time.
+    fn lit_slot(&mut self, pat: u32, sty: u8) -> R<Slot> {
+        if self.nk(pat) == k::PAT_PATH {
+            let r = self.tb.body.res[pat as usize];
+            let (def, args) = match self.tb.callee.get(&pat).cloned() {
+                Some((d, a)) => (d, a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?),
+                None if concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::DEF => {
+                    (concorde_resolve::consts::res::payload(r), vec![])
+                }
+                None => return Err("range pattern bound path".into()),
+            };
+            let bytes = self.cx.eval_const(def, &args)?;
+            let mut b = [0u8; 8];
+            b[..bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
+            return Ok(self.konst(sty, u64::from_le_bytes(b)));
+        }
         let v = self.tb.body.litval[pat as usize];
         let v = if sty == TY_F32 { (f64::from_bits(v) as f32).to_bits() as u64 } else { v };
-        self.konst(sty, v)
+        Ok(self.konst(sty, v))
     }
 
     fn test_lit(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
@@ -225,7 +246,7 @@ impl Fx<'_, '_, '_> {
         }
         let tl = self.tl(ty)?;
         let sty = tl.sc.ok_or("literal pattern of a non-scalar")?;
-        let c = self.lit_slot(pat, sty);
+        let c = self.lit_slot(pat, sty)?;
         let a = self.ld(pl, sty);
         if sty == TY_F32 || sty == TY_F64 {
             let eq = self.tmp(TY_I8);
@@ -271,7 +292,7 @@ impl Fx<'_, '_, '_> {
         let incl = self.fl(pat) & k::F_RANGE_INCL != 0;
         for c in self.kids(pat) {
             let is_lo = self.tb.body.span[c as usize][0] == my_lo;
-            let cv = self.lit_slot(c, sty);
+            let cv = self.lit_slot(c, sty)?;
             if is_lo {
                 self.b.jmp_cmp(lt, sty, a, cv, fail);
             } else if incl {

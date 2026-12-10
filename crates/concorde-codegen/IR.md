@@ -187,7 +187,7 @@ immediates, a rule evaluated on the op (`RULE_B12`).
 ```
 __PAGEZERO    4 GiB
 __TEXT        file 0, 16 KiB-aligned: header + load commands, __text (all code), __const (rodata)
-__DATA_CONST  one 16 KiB page: __got (one chained-fixup bind per import)
+__DATA_CONST  __got (one chained-fixup bind per import), in whole 16 KiB pages (one chain per page; at least one page)
 __DATA        >= 16 KiB: __data (initialized writable statics), __thread_vars, __thread_data, __thread_bss
 __LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (CodeDirectory v0x20400, SHA-256,
               4 KiB pages, linker-signed flag, no requirements)

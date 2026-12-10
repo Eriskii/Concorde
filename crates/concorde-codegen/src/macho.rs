@@ -20,6 +20,8 @@ pub struct Image {
     pub data_pad: u32,
     pub fixups_len: u32,
     pub hash_off: u32,
+    /// Bytes of the `__DATA_CONST` segment (the GOT, 8 bytes per import, in whole 16 KiB pages; at least one page).
+    pub got_size: u32,
     /// Rebase records for `cg_reloc` (see `macho_fixups`), and the TLV descriptor offset inside `__DATA` (a layout
     /// input written to `L[LF_TVARS_REL]` before the emit stage).
     pub relocs: Vec<[u32; 4]>,
@@ -132,6 +134,14 @@ fn section(
     w.u32(0);
 }
 
+/// 16 KiB pages of the GOT (one at least, so that the layout of small programs does not change).
+fn got_pages(m: &ModuleBuf) -> u32 {
+    ((8 * m.imports.len() as u32).div_ceil(PAGE)).max(1)
+}
+
+/// GOT entries per page: chains of binds end at page boundaries.
+const GOT_PER_PAGE: u64 = PAGE as u64 / 8;
+
 fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan) {
     let ro = !m.rodata.is_empty();
     let n_dsect =
@@ -162,7 +172,12 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan) {
         (got > 0) as u32,
         0x10,
         3,
-        [V::Field(LF_GOT_VM), V::Fixed(0x4000), V::Field(LF_GOT_OFF), V::Fixed(0x4000)],
+        [
+            V::Field(LF_GOT_VM),
+            V::Fixed((got_pages(m) * PAGE) as u64),
+            V::Field(LF_GOT_OFF),
+            V::Fixed((got_pages(m) * PAGE) as u64),
+        ],
     );
     if got > 0 {
         section(w, "__got", "__DATA_CONST", (LF_GOT_VM, 0), Ok(got), Some((LF_GOT_OFF, 0)), 3, 6);
@@ -256,7 +271,8 @@ fn fixups(m: &ModuleBuf, d: &DataPlan, w: &mut W) {
     }
     let starts = 32u32;
     let got_starts = 24u32; // offset of each starts_in_segment from `starts`
-    let got_len = if n > 0 { 24 } else { 0 };
+    let pages = got_pages(m);
+    let got_len = if n > 0 { (22 + 2 * pages + 7) & !7 } else { 0 };
     let data_starts = got_starts + got_len;
     let data_len = if d.n_fixups > 0 { (22 + 2 * d.page_start.len() as u32 + 7) & !7 } else { 0 };
     let imports = starts + data_starts + data_len;
@@ -278,14 +294,17 @@ fn fixups(m: &ModuleBuf, d: &DataPlan, w: &mut W) {
         });
     }
     if n > 0 {
-        // dyld_chained_starts_in_segment for __DATA_CONST
-        w.u32(24);
+        // dyld_chained_starts_in_segment for __DATA_CONST: one chain per page, each starting at the page's start.
+        w.u32(got_len);
         w.u16(PAGE as u16);
         w.u16(2); // DYLD_CHAINED_PTR_64
         w.patch(8, false, LF_GOT_OFF, 0);
         w.u32(0);
-        w.u16(1);
-        w.u16(0);
+        w.u16(pages as u16);
+        for _ in 0..pages {
+            w.u16(0);
+        }
+        w.pad_to(8);
     }
     if d.n_fixups > 0 {
         w.u32(data_len);
@@ -375,7 +394,7 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
         let n = m.imports.len() as u64;
         let mut got = Vec::new();
         for i in 0..n {
-            let next = if i + 1 < n { 2u64 } else { 0 };
+            let next = if i + 1 < n && (i + 1) % GOT_PER_PAGE != 0 { 2u64 } else { 0 };
             got.extend_from_slice(&(i | next << 51 | 1u64 << 63).to_le_bytes());
         }
         add(&mut blob, &mut regions, &got, LF_GOT_OFF, 0);
@@ -391,5 +410,18 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
         add(&mut blob, &mut regions, &plan.bytes, LF_DATA_OFF, 0);
     }
     let tvars_rel = plan.tvars_off;
-    Image { blob, regions, patches, text_off, ro_pad, data_pad, fixups_len, hash_off, relocs: plan.relocs, tvars_rel }
+    let got_size = got_pages(m) * PAGE;
+    Image {
+        blob,
+        regions,
+        patches,
+        text_off,
+        ro_pad,
+        data_pad,
+        fixups_len,
+        hash_off,
+        got_size,
+        relocs: plan.relocs,
+        tvars_rel,
+    }
 }

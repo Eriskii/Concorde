@@ -135,7 +135,7 @@ impl Chk<'_> {
         (0..n)
             .map(|i| match given.get(i).copied().flatten() {
                 Some(t) => t,
-                None if self.is_const_arg(def, i) => self.error_const(),
+                None if self.is_const_arg(def, i) => self.fresh_const(),
                 None => self.fresh(),
             })
             .collect()

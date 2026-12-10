@@ -3,7 +3,7 @@
 //! modes and closure captures. `result.rs` prints the same facts as text for the oracle comparison.
 
 use crate::ast::Body;
-use crate::capture_place::{Place, VALUE, MUT, UNIQUE, PK};
+use crate::capture_place::{MUT, PK, Place, UNIQUE, VALUE};
 use crate::cx::{Adj, Chk};
 use concorde_ty::consts::{CONST_TAG, UNSET, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
@@ -141,7 +141,12 @@ impl Chk<'_> {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
             let body = if clone_bodies { self.bodies[bi].clone() } else { Default::default() };
-            let mut tb = TypedBody { body, def: self.bi[bi].def, unsupported: self.bi[bi].unsupported.clone(), ..Default::default() };
+            let mut tb = TypedBody {
+                body,
+                def: self.bi[bi].def,
+                unsupported: self.bi[bi].unsupported.clone(),
+                ..Default::default()
+            };
             tb.ty = vec![0; len];
             tb.pexp = vec![0; len];
             tb.bm = vec![255; len];
@@ -217,7 +222,15 @@ impl Chk<'_> {
                 (sig[1..sig.len() - 1].to_vec(), sig[sig.len() - 1])
             };
             let kind = info.kind;
-            out[bi].closures.push(ClosT { def, node: l, kind, caps: cl_caps.remove(&g).unwrap_or_default(), ty: ct, params, ret });
+            out[bi].closures.push(ClosT {
+                def,
+                node: l,
+                kind,
+                caps: cl_caps.remove(&g).unwrap_or_default(),
+                ty: ct,
+                params,
+                ret,
+            });
         }
         out
     }

@@ -19,6 +19,8 @@ pub struct Session<'w> {
     pub typed: Arc<FxMap<u32, Arc<TypedBody>>>,
     /// Closure stand-in def -> (owner fn def, `E_CLOSURE` node).
     pub closures: Arc<FxMap<u32, (u32, u32)>>,
+    /// Anonymous consts of fn signatures: (fn, `ARRAY_LEN` header node) -> typed body (`check_sig_consts`).
+    pub sig_consts: Arc<FxMap<(u32, u32), Arc<TypedBody>>>,
     /// Defs whose body could not be prepared (no body, macro-made, extern).
     pub missing: FxMap<u32, ()>,
     pub waves: usize,
@@ -38,12 +40,35 @@ impl<'w> Session<'w> {
             spare: Some(spare),
             typed: Arc::default(),
             closures: Arc::default(),
+            sig_consts: Arc::default(),
             missing: FxMap::default(),
             waves: 0,
             ms: 0.0,
             prep_ms: 0.0,
             closed: false,
         }
+    }
+
+    /// Checks the anonymous consts of signatures (`prep::prepare_sig_consts`) as one wave and keeps them by
+    /// `(fn, header node)`: their `def` is the fn they belong to, so they cannot live in `typed`.
+    pub fn check_sig_consts(&mut self, tcx: &mut Tcx, bodies: Vec<crate::ast::Body>) {
+        if bodies.is_empty() {
+            return;
+        }
+        let keys: Vec<(u32, u32)> = bodies.iter().map(|b| (b.def, b.sig_len)).collect();
+        let t = std::mem::replace(tcx, self.spare.take().expect("spare interner"));
+        let refs: Vec<&crate::ast::Body> = bodies.iter().collect();
+        let solver = Solver::new(self.w, t);
+        let mut chk = Chk::new(self.f, self.w, solver, &self.lang, refs);
+        chk.run();
+        let out = chk.typed();
+        let solver = chk.into_solver();
+        self.spare = Some(std::mem::replace(tcx, solver.tcx));
+        let map = Arc::make_mut(&mut self.sig_consts);
+        for (k, tb) in keys.into_iter().zip(out) {
+            map.insert(k, Arc::new(tb));
+        }
+        self.waves += 1;
     }
 
     /// Takes the results of a batch check (type ids already in the lowering interner) and closes the session.
@@ -65,6 +90,7 @@ impl<'w> Session<'w> {
         let mut s = Session::new(self.f, self.w);
         s.typed = self.typed.clone();
         s.closures = self.closures.clone();
+        s.sig_consts = self.sig_consts.clone();
         s.closed = self.closed;
         s
     }

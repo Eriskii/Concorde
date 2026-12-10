@@ -29,9 +29,16 @@ impl Pl {
 }
 
 impl Fx<'_, '_, '_> {
-    /// A fresh frame object.
+    /// A fresh frame object: a slot for at most 16 bytes, else in the far area.
     pub fn obj(&mut self, size: u32, align: u32) -> Pl {
         let align = align.max(1);
+        if size > 16 {
+            let a = align.max(8);
+            let o = (self.far_size + a - 1) & !(a - 1);
+            self.far_size = o + size;
+            self.far_align = self.far_align.max(a);
+            return Pl { b: Base::Far(o), off: 0, meta: None };
+        }
         let o = self.b.slot_bytes(size.max(1), if size >= 8 { align.max(8) } else { align });
         Pl { b: Base::Fr(o), off: 0, meta: None }
     }
@@ -41,6 +48,10 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn konst(&mut self, ty: u8, v: u64) -> Slot {
+        // The IR's `Const` has no 128-bit form.
+        if ty == TY_I128 {
+            return self.konst128(v as u128);
+        }
         self.b.konst_new(ty, v)
     }
 
@@ -49,6 +60,12 @@ impl Fx<'_, '_, '_> {
         match p.b {
             Base::Fr(o) => {
                 let d = self.tmp(TY_PTR);
+                self.b.frame_addr(d, o + p.off);
+                d
+            }
+            Base::Far(o) => {
+                let d = self.tmp(TY_PTR);
+                self.far_ops.push(self.b.m.n_ops);
                 self.b.frame_addr(d, o + p.off);
                 d
             }
@@ -65,8 +82,10 @@ impl Fx<'_, '_, '_> {
         let sz = tsize(ty);
         let d = self.tmp(ty);
         match p.b {
-            Base::Fr(o) if (o + p.off) % sz == 0 && o + p.off + sz <= reach(ty) => self.b.copy(ty, d, o + p.off),
-            Base::Ptr(s) if p.off % sz == 0 && p.off / sz < 4096 => self.b.load(ty, d, s, p.off),
+            Base::Fr(o) if (o + p.off).is_multiple_of(sz) && o + p.off + sz <= reach(ty) => {
+                self.b.copy(ty, d, o + p.off)
+            }
+            Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.load(ty, d, s, p.off),
             _ => {
                 let a = self.addr(p);
                 self.b.load(ty, d, a, 0);
@@ -78,8 +97,10 @@ impl Fx<'_, '_, '_> {
     pub fn st(&mut self, p: Pl, ty: u8, v: Slot) {
         let sz = tsize(ty);
         match p.b {
-            Base::Fr(o) if (o + p.off) % sz == 0 && o + p.off + sz <= reach(ty) => self.b.copy(ty, o + p.off, v),
-            Base::Ptr(s) if p.off % sz == 0 && p.off / sz < 4096 => self.b.store(ty, s, v, p.off),
+            Base::Fr(o) if (o + p.off).is_multiple_of(sz) && o + p.off + sz <= reach(ty) => {
+                self.b.copy(ty, o + p.off, v)
+            }
+            Base::Ptr(s) if p.off.is_multiple_of(sz) && p.off / sz < 4096 => self.b.store(ty, s, v, p.off),
             _ => {
                 let a = self.addr(p);
                 self.b.store(ty, a, v, 0);

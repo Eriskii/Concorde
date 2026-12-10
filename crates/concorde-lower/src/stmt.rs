@@ -66,19 +66,16 @@ impl Fx<'_, '_, '_> {
         self.extending = false;
         let (pl, t) = self.into_place(st?)?;
         let origin = origin.or_else(|| self.temp_origin(mark));
-        match else_blk {
-            Some(eb) => {
-                let fail = self.b.new_block();
-                let ok = self.b.new_block();
-                self.test_pat(pat, pl, t, fail)?;
-                self.goto(ok);
-                self.b.place(fail);
-                self.expr_into(eb, None)?;
-                self.b.trap();
-                self.b.block();
-                self.b.place(ok);
-            }
-            None => {}
+        if let Some(eb) = else_blk {
+            let fail = self.b.new_block();
+            let ok = self.b.new_block();
+            self.test_pat(pat, pl, t, fail)?;
+            self.goto(ok);
+            self.b.place(fail);
+            self.expr_into(eb, None)?;
+            self.b.trap();
+            self.b.block();
+            self.b.place(ok);
         }
         self.bind_pat(pat, pl, t, origin)
     }
@@ -141,22 +138,24 @@ impl Fx<'_, '_, '_> {
         {
             let ik = self.kids(inner);
             let et = self.ety(ik[0])?;
-            if let Some((ir, signed)) = self.tint(et) {
-                if ir != TY_I128 && self.cx.tkind(et) != tk::CHAR && !self.tb.adj.contains_key(&iter) {
-                    let incl = self.fl(inner) & k::F_RANGE_INCL != 0;
-                    return self.for_range(
-                        n,
-                        label,
-                        (pat, incl),
-                        (ik[0], ik[1]),
-                        body,
-                        (et, ir, signed),
-                        (done, head),
-                        depth,
-                        dst,
-                        tl,
-                    );
-                }
+            if let Some((ir, signed)) = self.tint(et)
+                && ir != TY_I128
+                && self.cx.tkind(et) != tk::CHAR
+                && !self.tb.adj.contains_key(&iter)
+            {
+                let incl = self.fl(inner) & k::F_RANGE_INCL != 0;
+                return self.for_range(
+                    n,
+                    label,
+                    (pat, incl),
+                    (ik[0], ik[1]),
+                    body,
+                    (et, ir, signed),
+                    (done, head),
+                    depth,
+                    dst,
+                    tl,
+                );
             }
         }
         let (iv, it) = self.expr_t(iter)?;

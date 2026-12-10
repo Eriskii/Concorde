@@ -116,8 +116,12 @@ fn main() {
         t0.elapsed().as_secs_f64() * 1e3,
         front_ms
     );
-    for dg in w.ex.diags.iter().take(5) {
-        println!("diag node {}: {}", dg.node, dg.msg);
+    // `CONCORDE_FRONT_DIAGS=1`: every diagnostic with the source position of its node.
+    let all = std::env::var_os("CONCORDE_FRONT_DIAGS").is_some();
+    for dg in w.ex.diags.iter().take(if all { usize::MAX } else { 5 }) {
+        let at = w.ex.arena.tok_lo.get(dg.node as usize).and_then(|&t| w.ex.locate(t as usize));
+        let at = at.map_or(String::new(), |(p, l, c)| format!(" at {}:{l}:{c}", p.display()));
+        println!("diag node {}{at}: {}", dg.node, dg.msg);
     }
 }
 

@@ -10,6 +10,7 @@
 //! `compat`); the stages themselves are unchanged. See `FRONT.md` for what each stage needed from the others.
 
 pub mod adapt;
+pub mod bodies;
 pub mod cfgattr;
 pub mod compat;
 pub mod inputs;

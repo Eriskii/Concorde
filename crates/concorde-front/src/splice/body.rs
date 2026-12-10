@@ -1,0 +1,116 @@
+//! Bodies in the merged arena: a parsed body leaf (`FN_BODY`, `CONST_INIT`) gets its body as its only child, with every
+//! expanded macro node (expression, statement, pattern, type position) replaced in place by the roots of its
+//! expansion, as a parse of the expanded text would give. Items declared inside the body are emitted as in headers
+//! (their macro calls and derives, their own bodies), so the resolver gives them DefIds.
+//!
+//! Every body node whose subtree holds no item is marked `NOT_HEADER`: the type stage lowers item headers only, and
+//! skips such nodes (its `dead` input), while the ancestors of a nested item stay visible so the item is lowered.
+
+use super::{Cx, Queue, flag};
+use concorde_expand::arena::NONE;
+use concorde_syntax::ast as k;
+use std::cmp::Reverse;
+
+fn is_stmt(kind: u16) -> bool {
+    matches!(kind, k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI | k::STMT_MACRO)
+}
+
+fn is_item(kind: u16) -> bool {
+    ((k::MOD..=k::MACRO2).contains(&kind) && kind != k::FILE) || kind == k::MACRO_CALL
+}
+
+impl Cx<'_> {
+    /// The roots of the expansion of macro node `i` (contiguous, each with `i` as its parent), if it was expanded.
+    fn exp_roots(&self, i: u32) -> Option<Vec<u32>> {
+        let e = self.exp_at[i as usize];
+        if e == NONE {
+            return None;
+        }
+        let a = &self.ex.arena;
+        let mut r = self.ex.expansions[e as usize].root;
+        let mut out = vec![];
+        // A root of size 0 (an empty parse of the expansion) would never advance.
+        while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i && a.size[r as usize] != 0 {
+            out.push(r);
+            r += a.size[r as usize];
+        }
+        Some(out)
+    }
+
+    /// Emits what the expansions queued while emitting a body's items: the items they made, under `parent`.
+    fn drain(&mut self, mut queue: Queue, parent: u32) {
+        while let Some(Reverse((_, e))) = queue.pop() {
+            let root = self.ex.expansions[e as usize].root;
+            if root != NONE {
+                for c in self.ex.arena.children(root as usize) {
+                    self.item(c as u32, parent, &mut queue);
+                }
+            }
+        }
+    }
+
+    /// Emits body node `i` (of the expander's arena) under `parent`.
+    pub(super) fn body(&mut self, i: u32, parent: u32) {
+        let ex = self.ex;
+        let a = &ex.arena;
+        let iu = i as usize;
+        if ex.dead[iu] != 0 {
+            self.dead += 1;
+            return;
+        }
+        let kd = a.kind(iu);
+        if is_item(kd) {
+            let mut q = Queue::new();
+            self.item(i, parent, &mut q);
+            self.drain(q, parent);
+            return;
+        }
+        if matches!(kd, k::E_MACRO | k::STMT_MACRO | k::PAT_MACRO | k::TY_MACRO)
+            && let Some(roots) = self.exp_roots(i)
+        {
+            for r in roots {
+                self.body(r, parent);
+            }
+            return;
+        }
+        // `m!(..);` as a statement whose expansion is a list of statements: they replace the statement.
+        if matches!(kd, k::STMT_SEMI | k::STMT_EXPR) {
+            let mut inner = a.children(iu).filter(|&c| a.kind(c) != k::ATTR);
+            if let (Some(m), None) = (inner.next(), inner.next())
+                && a.kind(m) == k::E_MACRO
+                && let Some(roots) = self.exp_roots(m as u32)
+                && roots.iter().all(|&r| is_stmt(a.kind(r as usize)))
+            {
+                let before = self.rows.len();
+                for r in roots {
+                    self.body(r, parent);
+                }
+                // The last statement of a `m!(..);` is a statement with a semicolon.
+                if kd == k::STMT_SEMI {
+                    let mut last = None;
+                    let mut c = before;
+                    while c < self.rows.len() {
+                        last = Some(c);
+                        c += self.rows[c][2].max(1) as usize;
+                    }
+                    if let Some(l) = last
+                        && self.rows[l][0] & 0xFFFF == k::STMT_EXPR as u32
+                    {
+                        self.rows[l][0] = (self.rows[l][0] & !0xFFFF) | k::STMT_SEMI as u32;
+                    }
+                }
+                return;
+            }
+        }
+        let new = self.rows.len() as u32;
+        let items = self.items;
+        self.rows.push([a.head[iu], parent, 0, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, 0]);
+        for c in a.children(iu) {
+            self.body(c as u32, new);
+        }
+        self.rows[new as usize][2] = self.rows.len() as u32 - new;
+        if self.items == items {
+            self.rows[new as usize][7] |= flag::NOT_HEADER;
+        }
+    }
+}

@@ -23,6 +23,9 @@ pub struct Staged {
     pub tok_lo: GpuBuffer<u32>,
     pub tok_hi: GpuBuffer<u32>,
     pub payload: GpuBuffer<u32>,
+    /// `splice::flag::*` per node, and whether any body is in the arena.
+    pub node_flags: GpuBuffer<u32>,
+    pub bodies: bool,
     pub tok_ctx: GpuBuffer<u32>,
     pub ctx_crate: GpuBuffer<u32>,
     pub kind: GpuBuffer<u8>,
@@ -165,6 +168,8 @@ pub fn stage(
         tok_lo: cols.tok_lo,
         tok_hi: cols.tok_hi,
         payload: cols.payload,
+        node_flags: cols.flags,
+        bodies: m.bodies,
         tok_ctx: tb.tok_ctx,
         ctx_crate,
         kind: tb.kind,
@@ -210,7 +215,8 @@ impl Staged {
         TyInput {
             arena: self.arena(),
             n_nodes: self.n_nodes,
-            dead: None,
+            // Body nodes that hold no item are not headers: the type stage skips them.
+            dead: self.bodies.then_some(&self.node_flags),
             res,
             tokens: TokenView { kind: &self.kind, aux: &self.aux, lo: &self.lo, hi: &self.hi, src: &self.src },
             wk: &self.tywk,

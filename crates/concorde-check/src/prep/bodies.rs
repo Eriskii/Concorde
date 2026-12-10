@@ -155,7 +155,7 @@ pub fn prepare_batch(
     // own while the tokens are written.
     let plan = ex.plan_stage(&leaves)?;
     let mut g = src.gpu.as_ref().map(|gp| concorde_expand::syntax_glue::GpuSyn::new(w.ctx, gp));
-    if let (Some(g), Some(gp)) = (g.as_mut(), src.gpu.as_ref()) {
+    if let (Some(g), Some(gp), true) = (g.as_mut(), src.gpu.as_ref(), plan.units() > 0) {
         g.scratch = Some(gp.frag_scratch(w.ctx, plan.tokens(), plan.units())?);
     }
     let staged = ex.write_stage(plan);

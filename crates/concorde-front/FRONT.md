@@ -27,7 +27,9 @@ command buffer touching one element of each (`upload::make_resident`) while the 
 collect 15.2 -> 8.9 ms (interleaved medians under load).
 
 **Bodies** (`Options::bodies`, on in the driver). After the item rounds every body is parsed and expanded (`bodies.rs`;
-the parse call is `Expander::materialize_bodies`, which the "allstd" agent is moving to the GPU), the splice emits each
+a round stages its leaves' tokens on the pool, and one GPU batch parse (`syntax_glue::GpuSyn`, buffers made resident
+while the tokens are written) parses a round of at least 64k tokens; smaller rounds and `CONCORDE_BODY_PARSE=cpu` use
+the CPU twin, with the same result), the splice emits each
 body under its leaf (`splice/body.rs`: macro nodes replaced by their expansion roots, items inside bodies emitted as in
 headers, item-free body subtrees flagged `NOT_HEADER` for the type stage) and records the leaves (`Merged::body_leaves`).
 `resolve_headers` gives the items inside bodies DefIds; then `Resolved::resolve_bodies` resolves every path of every

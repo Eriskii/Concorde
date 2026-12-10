@@ -4,6 +4,7 @@
 
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::{BodyStats, Expander};
+use concorde_expand::parse::FragParser;
 use concorde_expand::syntax_glue::Syn;
 
 /// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
@@ -45,8 +46,39 @@ fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
     out
 }
 
-/// Parses and expands every body; returns the totals of all rounds.
-pub fn expand_all(ex: &mut Expander, syn: &mut Syn) -> Result<BodyStats, String> {
+/// Rounds with at least this many staged tokens are parsed on the GPU (`gpu`); smaller ones on the CPU, where a
+/// round of a thousand nested bodies (~30k tokens) takes less than the GPU call's fixed costs. Both give the same
+/// arena (the CPU parser is the GPU parser's twin).
+const GPU_MIN_TOKENS: usize = 1 << 16;
+
+/// The GPU body parser: the context and the parser (`concorde_syntax::frags`).
+pub type Gpu<'a> = (&'a concorde_gpu::MetalContext, &'a concorde_syntax::parse::Parser);
+
+/// Parses the bodies `leaves` and expands their macro calls (`Expander::expand_bodies`), with the bodies themselves
+/// parsed in one GPU call when there are enough of them: the parser's buffers are allocated and made resident while
+/// the expander writes the tokens (`Parser::frag_scratch`).
+fn expand_round(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>, leaves: &[u32]) -> Result<BodyStats, String> {
+    let first_seg = ex.arena.len();
+    let plan = ex.plan_stage(leaves)?;
+    let gpu = gpu.filter(|_| plan.tokens() >= GPU_MIN_TOKENS);
+    let mut g = gpu.map(|(ctx, parser)| concorde_expand::syntax_glue::GpuSyn::new(ctx, parser));
+    if let (Some(g), Some((ctx, parser))) = (g.as_mut(), gpu) {
+        g.scratch = Some(parser.frag_scratch(ctx, plan.tokens(), plan.units())?);
+    }
+    let st = ex.write_stage(plan);
+    let n = st.order.len();
+    if n > 0 {
+        let parsed = match g.as_mut() {
+            Some(g) => g.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
+            None => syn.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
+        };
+        ex.attach_bodies(&st, &parsed);
+    }
+    ex.expand_in_bodies(first_seg, syn, BodyStats { bodies: n, ..Default::default() })
+}
+
+/// Parses and expands every body; returns the totals of all rounds. With `gpu`, big rounds parse on the GPU.
+pub fn expand_all(ex: &mut Expander, syn: &mut Syn, gpu: Option<Gpu>) -> Result<BodyStats, String> {
     let mut total = BodyStats::default();
     let mut from = 0;
     for _ in 0..MAX_NESTING {
@@ -57,7 +89,7 @@ pub fn expand_all(ex: &mut Expander, syn: &mut Syn) -> Result<BodyStats, String>
         // Leaves found later can only sit in what this round appends.
         from = ex.arena.len();
         let t = std::time::Instant::now();
-        let st = ex.expand_bodies(syn, &leaves)?;
+        let st = expand_round(ex, syn, gpu, &leaves)?;
         if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
             eprintln!(
                 "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms",

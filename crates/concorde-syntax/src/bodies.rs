@@ -87,6 +87,7 @@ impl ParseLimits {
             pool_cap: base_pool_records + nodes_cap_extra + unit_cap * CHUNK as usize,
             nodes_cap: 0,
             stack_words: env("CONCORDE_SYN_BODY_STACK", 192) as usize,
+            max_stack_words: crate::parse::MAX_STACK_WORDS,
             split_min: 256,
             split_big: env("CONCORDE_SYN_BODY_SPLIT_BIG", 16),
             chunk: env("CONCORDE_SYN_BODY_CHUNK", 8),
@@ -179,7 +180,7 @@ impl Parser {
                 grow = true;
             }
             let stack_overflow = pass.uerr.as_slice()[..qtail.min(pass.uerr.len())].iter().any(|e| e[1] == ERR_STACK);
-            if stack_overflow && lim.stack_words < crate::parse::MAX_STACK_WORDS {
+            if stack_overflow && lim.stack_words < lim.max_stack_words {
                 lim.stack_words *= 4;
                 grow = true;
             }

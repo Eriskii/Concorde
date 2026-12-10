@@ -7,10 +7,14 @@ mod cpu_support;
 use concorde_lex::TokenKind as K;
 use concorde_syntax::cpu::{CpuOptions, CpuParser, Pool};
 use concorde_syntax::grammar;
+use concorde_syntax::parse::ParseLimits;
 use concorde_syntax::program::Program;
 use cpu_support::lockstep::{Choice, Config, lockstep};
 use cpu_support::soup::Rng;
 use cpu_support::{Gpu, Host, compare};
+
+/// Stack words the GPU stack-limit test stops growing at (see `stack_limit_matches`).
+const TEST_MAX_STACK: usize = 512;
 
 struct Env {
     gpu: Gpu,
@@ -134,16 +138,43 @@ fn capacity_overflow_reruns_and_matches() {
     compare(&g, &c, true).unwrap();
 }
 
+/// The stack limit on the GPU, lowered to `TEST_MAX_STACK` words so that exceeding it takes shallow nesting and a few
+/// milliseconds of GPU time: both paths report the same error.
 #[test]
 fn stack_limit_matches() {
     let e = env();
-    // Deep enough to overflow the final 8192-word stack, shallow enough to keep the GPU run well under a second.
-    let deep = format!("type T = {}u8{};", "Vec<".repeat(900), ">".repeat(900));
+    let deep = format!("type T = {}u8{};", "Vec<".repeat(120), ">".repeat(120));
     let h = e.gpu.lex_sources(&[deep.as_bytes()]);
-    assert!(matches!(check(&e, &h), Verdict::Same { errors: 1, .. }));
+    let mut lim = ParseLimits::for_tokens(h.n(), h.n_files());
+    lim.max_stack_words = TEST_MAX_STACK;
+    let g = e.gpu.parse(&h, Some(lim));
+    let parser = CpuParser::new(&e.program).unwrap();
+    let opts = CpuOptions { stack_words: TEST_MAX_STACK as u32, ..CpuOptions::exact() };
+    let c = parser.parse(&e.pool, &h.tokens(), &opts).unwrap();
+    compare(&g, &c, true).unwrap();
+    assert_eq!(g.errors.len(), 1, "{:?}", g.errors);
+}
+
+/// Nesting that grows the GPU stack (several retries) but fits: the same arena on both paths.
+#[test]
+fn moderate_nesting_matches() {
+    let e = env();
     let ok = format!("type T = {}u8{};", "Vec<".repeat(100), ">".repeat(100));
     let h = e.gpu.lex_sources(&[ok.as_bytes()]);
     assert!(matches!(check(&e, &h), Verdict::Same { errors: 0, .. }));
+}
+
+/// The real cap (`MAX_STACK_WORDS`, 8192 words, which `CpuOptions::exact` runs with directly) is reported, on the CPU
+/// only: the GPU needs well over 100 ms in one command buffer to get there.
+#[test]
+fn stack_limit_at_the_real_cap_is_reported() {
+    let e = env();
+    let deep = format!("type T = {}u8{};", "Vec<".repeat(900), ">".repeat(900));
+    let h = e.gpu.lex_sources(&[deep.as_bytes()]);
+    let parser = CpuParser::new(&e.program).unwrap();
+    let c = parser.parse(&e.pool, &h.tokens(), &CpuOptions::exact()).unwrap();
+    assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+    assert!(c.errors[0].message.contains("stack limit of 8192 words"), "{}", c.errors[0].message);
 }
 
 /// Random grammar-shaped token streams with and without damage (`CONCORDE_FUZZ_CASES` corpora, default 400).

@@ -63,7 +63,9 @@ dependencies = [
  "concorde-load",
  "concorde-lower",
  "concorde-resolve",
+ "concorde-syntax",
  "concorde-ty",
+ "libc",
 ]
 
 [[package]]

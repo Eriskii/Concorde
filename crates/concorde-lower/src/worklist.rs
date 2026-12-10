@@ -1,0 +1,259 @@
+//! The worklist driver (mono collection). Phase A lowers what the user's `main` (and `#[panic_handler]`) reach,
+//! transitively, including the initializers of the statics they use; those statics are the ones initialized before
+//! `main`. Phase B adds every other root (every non-generic fn, const and static of the program's crates, from the
+//! driver) and keeps going until no new instance appears, so the generic instances all those bodies need are lowered
+//! too.
+//!
+//! A function that fails to lower (an error or a panic of the lowerer) becomes a trap stub: its partial ops are rolled
+//! back and replaced by `Prologue; Trap`, so it aborts if it is ever called. Every stub is recorded with its reason and
+//! whether phase A reached it. A failure in the user crate is an error unless `Opts::keep_going` is set.
+
+use crate::R;
+use crate::cx::Cx;
+use crate::fx::Fx;
+use crate::inst::{Env, Key, kind};
+use concorde_check::session::{Provider, Session};
+use concorde_codegen::builder::FuncBuilder;
+use concorde_codegen::cpu::StencilCheck;
+use concorde_codegen::ir::{FuncId, ModuleBuf};
+use concorde_layout::{HeaderCx, LayoutCx};
+use concorde_resolve::consts::dk;
+use concorde_ty::solve_cpu::tcx::FxMap;
+use std::collections::HashMap;
+use std::time::Instant;
+
+pub struct Opts {
+    /// Defs to lower besides what `main` reaches: non-generic fns, assoc fns, consts and statics, in order.
+    pub roots: Vec<u32>,
+    /// Stub failures in the user crate too, instead of failing (for the scoreboard of a program that can't build yet).
+    pub keep_going: bool,
+}
+
+/// What a lowered function is, for the counts.
+pub mod class {
+    /// A fn or assoc fn without generic arguments.
+    pub const FN: usize = 0;
+    /// The initializer of a const or static.
+    pub const CONST: usize = 1;
+    /// A generic fn instance (non-empty generic arguments).
+    pub const INSTANCE: usize = 2;
+    pub const CLOSURE: usize = 3;
+    pub const DROP: usize = 4;
+    /// Constructors and shims.
+    pub const OTHER: usize = 5;
+    pub const N: usize = 6;
+    pub const NAMES: [&str; N] =
+        ["fns", "const/static initializers", "generic instances", "closures", "drop glue", "ctors/shims"];
+}
+
+#[derive(Clone, Debug)]
+pub struct Stub {
+    pub class: usize,
+    pub reason: String,
+    /// Reached from `main` (phase A): calling it would abort the program.
+    pub reachable: bool,
+    pub user: bool,
+    pub name: String,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub stages: Vec<(&'static str, f64)>,
+    pub bodies: usize,
+    /// Function id -> readable name (for diagnostics), and whether it comes from the user crate.
+    pub names: Vec<String>,
+    pub user: Vec<bool>,
+    pub ok: [usize; class::N],
+    pub stubbed: [usize; class::N],
+    pub stubs: Vec<Stub>,
+    /// Functions phase A found (what `main` reaches: function ids below this), and the statics it initializes before
+    /// `main` (of all statics lowered).
+    pub reach_funcs: usize,
+    pub reach_statics: usize,
+    pub all_statics: usize,
+}
+
+fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
+    (0..cx.w.defs.len() as u32).find(|&d| {
+        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && cx.name_of(d) == name
+    })
+}
+
+fn class_of(cx: &Cx, key: &Key) -> usize {
+    match key.kind {
+        kind::ITEM if !key.args.is_empty() => class::INSTANCE,
+        kind::ITEM if matches!(cx.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) => class::CONST,
+        kind::ITEM => class::FN,
+        kind::CLOSURE => class::CLOSURE,
+        kind::DROP => class::DROP,
+        _ => class::OTHER,
+    }
+}
+
+/// Whether the instance's source is in the user crate (drop glue and shims are compiler-made: never).
+fn is_user(cx: &Cx, key: &Key) -> bool {
+    let def = match key.kind {
+        kind::ITEM | kind::CTOR => key.def,
+        kind::CLOSURE => match cx.sess.closures.get(&key.def) {
+            Some(&(owner, _)) => owner,
+            None => return false,
+        },
+        _ => return false,
+    };
+    cx.f.krate.get(def as usize) == Some(&cx.user_krate)
+}
+
+/// `Prologue; Trap` (plus the empty trailing block every function ends with).
+fn stub(m: &mut ModuleBuf, fid: FuncId) {
+    let mut b = FuncBuilder::new(m, fid, 0);
+    b.trap();
+    b.block();
+    b.finish();
+}
+
+struct Drain {
+    qi: usize,
+    statics_done: usize,
+    phase_a: bool,
+    stencils: StencilCheck,
+}
+
+impl Drain {
+    /// Lowers queued instances (and the initializers of newly referenced statics) until the queue is empty.
+    fn run(&mut self, cx: &mut Cx<'_>, m: &mut ModuleBuf, opts: &Opts, st: &mut Stats) -> R<()> {
+        loop {
+            while self.qi < cx.queue.len() {
+                let key = cx.queue[self.qi].clone();
+                self.qi += 1;
+                let fid = cx.fids[&key];
+                let saved = (m.n_ops, m.n_blocks, m.bound_words);
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
+                let err = match r {
+                    Ok(Ok(())) => self.stencils.first_missing(&m.ops()[saved.0..]).map(|i| {
+                        let op = m.ops()[saved.0 + i];
+                        format!("no stencil for op code {} type {} variant {}", op.code, op.ty, op.flags & 7)
+                    }),
+                    Ok(Err(e)) => Some(e),
+                    Err(p) => {
+                        let msg = p
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                        Some(format!("lowerer panicked: {}", msg.unwrap_or_default()))
+                    }
+                };
+                let c = class_of(cx, &key);
+                let Some(e) = err else {
+                    st.ok[c] += 1;
+                    continue;
+                };
+                let user = is_user(cx, &key);
+                if user && !opts.keep_going {
+                    return Err(format!("lowering {}: {e}", describe(cx, &key)));
+                }
+                (m.n_ops, m.n_blocks, m.bound_words) = saved;
+                stub(m, fid);
+                st.stubbed[c] += 1;
+                st.stubs.push(Stub { class: c, reason: e, reachable: self.phase_a, user, name: describe(cx, &key) });
+            }
+            if self.statics_done == cx.static_list.len() {
+                return Ok(());
+            }
+            for i in self.statics_done..cx.static_list.len() {
+                let def = cx.static_list[i].0;
+                cx.func_id(m, Key::item(def, vec![]));
+            }
+            self.statics_done = cx.static_list.len();
+        }
+    }
+}
+
+pub fn lower_all<'a>(
+    env: Env<'a>,
+    sess: Session<'a>,
+    prov: Provider<'a>,
+    mut m: ModuleBuf,
+    opts: &Opts,
+) -> R<(ModuleBuf, Stats)> {
+    let t_h = Instant::now();
+    let hcx = HeaderCx::with_tcx(env.dump, env.sworld, env.tcx);
+    let hcx_ms = t_h.elapsed().as_secs_f64() * 1e3;
+    let mut cx = Cx {
+        f: env.facts,
+        w: env.sworld,
+        sess,
+        prov,
+        lc: LayoutCx::new(hcx),
+        tls: FxMap::default(),
+        nd: FxMap::default(),
+        fids: FxMap::default(),
+        queue: vec![],
+        strs: HashMap::new(),
+        vtables: FxMap::default(),
+        statics: FxMap::default(),
+        static_list: vec![],
+        user_krate: env.user_krate,
+        panic_fn: None,
+        panic_info: None,
+        bodies: 0,
+        check_ms: 0.0,
+    };
+    let mut st = Stats::default();
+    let t0 = Instant::now();
+    let main = user_fn(&cx, "main").ok_or("no `main` function in the user crate")?;
+    let ph = (0..cx.w.defs.len() as u32).find(|&d| {
+        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && cx.has_attr(d, "panic_handler")
+    });
+    if let Some(p) = ph {
+        let id = cx.func_id(&mut m, Key::item(p, vec![]));
+        cx.panic_fn = Some(id.0);
+    }
+    let entry = cx.func_id(&mut m, Key::item(main, vec![]));
+    m.entry_func = entry.0;
+    let mut dr = Drain { qi: 0, statics_done: 0, phase_a: true, stencils: StencilCheck::new() };
+    dr.run(&mut cx, &mut m, opts, &mut st)?;
+    let t_a = t0.elapsed().as_secs_f64() * 1e3;
+    st.reach_funcs = cx.queue.len();
+    st.reach_statics = cx.static_list.len();
+    dr.phase_a = false;
+    for &d in &opts.roots {
+        cx.func_id(&mut m, Key::item(d, vec![]));
+    }
+    dr.run(&mut cx, &mut m, opts, &mut st)?;
+    st.all_statics = cx.static_list.len();
+    if st.reach_statics > 0 {
+        // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
+        let all = std::mem::take(&mut cx.static_list);
+        cx.static_list = all[..st.reach_statics].to_vec();
+        let wrapper = m.declare_func();
+        Fx::build_entry(&mut cx, &mut m, wrapper, entry)?;
+        m.entry_func = wrapper.0;
+        cx.static_list = all;
+    }
+    let total = t0.elapsed().as_secs_f64() * 1e3;
+    st.stages = vec![
+        ("  of which: layout tables (ADT table)", hcx_ms),
+        ("  of which: phase A (what main reaches)", t_a),
+        ("  of which: phase B (everything else)", total - t_a),
+    ];
+    st.bodies = cx.sess.typed.len();
+    let mut names = vec![String::new(); m.n_funcs];
+    let mut user = vec![false; m.n_funcs];
+    let keys: Vec<(Key, u32)> = cx.fids.iter().map(|(k, f)| (k.clone(), f.0)).collect();
+    for (k, f) in keys {
+        names[f as usize] = describe(&cx, &k);
+        user[f as usize] = is_user(&cx, &k);
+    }
+    st.names = names;
+    st.user = user;
+    Ok((m, st))
+}
+
+fn describe(cx: &Cx, key: &Key) -> String {
+    match key.kind {
+        kind::DROP => format!("drop glue #{}", key.def),
+        kind::CLOSURE => format!("closure #{}", key.def),
+        _ => cx.path(key.def),
+    }
+}

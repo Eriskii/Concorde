@@ -1,33 +1,85 @@
-//! `concorde build file.rs -o out [--timings]`: the front half (std graph plus the user crate), demand-driven checking,
-//! lowering and the CPU code generator, ending in a signed Mach-O executable.
+//! `concorde build file.rs -o out [--timings]`: the whole crate graph the program links, compiled on every run (front
+//! half over the full std graph, every body parsed, resolved and type-checked, every non-generic function and every
+//! generic instance they need lowered, CPU code generator), ending in a signed Mach-O executable.
+//!
+//! `concorde scoreboard [file.rs]` builds `file.rs` (default: a std hello world) without stopping at the first failure
+//! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
+//! top failure reasons and what was emitted.
 
+mod bodies;
+mod codegen;
 mod pipeline;
+mod rss;
+mod score;
 
 concorde_gpu::boot_at_start!(concorde_front::specs);
+
+const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
+
+fn usage() -> ! {
+    eprintln!("usage: concorde build file.rs -o out [--timings] | concorde scoreboard [file.rs] [-o out]");
+    std::process::exit(2);
+}
 
 fn main() {
     let t0 = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) != Some("build") || args.len() < 3 {
-        eprintln!("usage: concorde build file.rs -o out [--timings]");
-        std::process::exit(2);
+    let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
+    let file_arg = args.get(2).filter(|a| !a.starts_with('-')).cloned();
+    let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
+    let mut cfg = pipeline::Cfg {
+        file: String::new(),
+        out: String::new(),
+        timings: args.iter().any(|a| a == "--timings"),
+        dump_ir: args.iter().any(|a| a == "--dump-ir"),
+        keep_going: false,
+        threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+    };
+    match mode {
+        "build" => {
+            cfg.file = file_arg.unwrap_or_else(|| usage());
+            cfg.out = out_arg.unwrap_or_else(|| "a.out".into());
+        }
+        "scoreboard" => {
+            cfg.keep_going = true;
+            cfg.timings = true;
+            match file_arg {
+                Some(f) => {
+                    cfg.out = out_arg.unwrap_or_else(|| format!("{f}.out"));
+                    cfg.file = f;
+                }
+                None => {
+                    let dir = std::env::temp_dir().join(format!("concorde-scoreboard-{}", std::process::id()));
+                    std::fs::create_dir_all(&dir).expect("temp dir");
+                    let f = dir.join("hello.rs");
+                    std::fs::write(&f, STD_HELLO).expect("write hello.rs");
+                    cfg.file = f.to_string_lossy().to_string();
+                    cfg.out = out_arg.unwrap_or_else(|| dir.join("hello").to_string_lossy().to_string());
+                }
+            }
+        }
+        _ => usage(),
     }
-    let file = args[2].clone();
-    let out =
-        args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "a.out".into());
-    let timings = args.iter().any(|a| a == "--timings");
-    let dump = args.iter().any(|a| a == "--dump-ir");
+    // Lowering and checking catch panics per function / chunk and count them; keep their messages off stderr
+    // (`CONCORDE_PANICS=1` prints them). A panic that escapes is reported below from its payload.
+    std::panic::set_hook(Box::new(|info| {
+        if std::env::var_os("CONCORDE_PANICS").is_some() {
+            eprintln!("{info}");
+        }
+    }));
+    rss::watchdog();
     // The expansion and lowering recurse over deep trees: run on a big stack.
-    let h = std::thread::Builder::new()
-        .stack_size(1 << 30)
-        .spawn(move || pipeline::build(&file, &out, timings, dump, t0))
-        .unwrap();
+    let h = std::thread::Builder::new().stack_size(1 << 30).spawn(move || pipeline::build(&cfg, t0)).unwrap();
     match h.join() {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             eprintln!("concorde: error: {e}");
             std::process::exit(1);
         }
-        Err(_) => std::process::exit(101),
+        Err(p) => {
+            let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+            eprintln!("concorde: internal error: {}", msg.unwrap_or_default());
+            std::process::exit(101);
+        }
     }
 }

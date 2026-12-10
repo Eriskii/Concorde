@@ -3,14 +3,14 @@
 //! module is generated again. A function that calls a libSystem symbol that does not exist (dyld would refuse to load
 //! the executable) is stubbed the same way, and the import is bound to `abort` instead. Every such stub is reported.
 
-use concorde_codegen::cpu::CpuBackend;
+use concorde_codegen::cpu::{CompileError, CpuBackend};
 use concorde_codegen::ir::{ModuleBuf, Op};
 use concorde_codegen::opcodes::{OP_CALLEXT, OP_TRAP, TY_I8};
 use concorde_lower::Stats;
 use std::ffi::CString;
 
-/// At most this many rejected functions before giving up (each costs one more code generation run).
-const MAX_RETRIES: usize = 4096;
+/// Code generation runs before giving up (every run stubs all the functions the previous one rejected).
+const MAX_RUNS: usize = 4;
 
 pub struct Rejected {
     pub func: usize,
@@ -84,22 +84,31 @@ pub fn check_imports(m: &mut ModuleBuf, ls: &Stats, keep_going: bool) -> Result<
 pub fn compile(m: &mut ModuleBuf, out: &str, ls: &Stats, keep_going: bool) -> Result<Vec<Rejected>, String> {
     let mut rejected = vec![];
     let be = CpuBackend::new();
-    loop {
+    // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
+    // compile, so a second run normally succeeds (a third covers a function pushed out of range by the first stubs).
+    for _ in 0..MAX_RUNS {
         let _ = std::fs::remove_file(out);
-        let Err(e) = be.compile(m, out) else { return Ok(rejected) };
-        let n = e
-            .split("at op ")
-            .nth(1)
-            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|x| x.parse::<u32>().ok());
-        let Some(n) = n.filter(|&n| (n as usize) < m.n_ops) else { return Err(e) };
-        let (f, end) = func_of(m, n);
-        let name = ls.names.get(f).cloned().unwrap_or_default();
-        if (ls.user.get(f) == Some(&true) && !keep_going) || rejected.len() >= MAX_RETRIES {
-            return Err(format!("{e} (in {name})"));
+        let bad = match be.compile_collect(m, out) {
+            Ok(_) => return Ok(rejected),
+            Err(CompileError::Other(e)) => return Err(e),
+            Err(CompileError::Ops(v)) => v,
+        };
+        let mut done = std::collections::HashSet::new();
+        for &(n, why) in &bad {
+            if n as usize >= m.n_ops {
+                return Err(format!("codegen error at op {n}: {why}"));
+            }
+            let (f, end) = func_of(m, n);
+            if !done.insert(f) {
+                continue;
+            }
+            let name = ls.names.get(f).cloned().unwrap_or_default();
+            if ls.user.get(f) == Some(&true) && !keep_going {
+                return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
+            }
+            stub_in_place(m, f, end);
+            rejected.push(Rejected { func: f, reason: format!("codegen: {why}") });
         }
-        stub_in_place(m, f, end);
-        let why = e.split("): ").nth(1).unwrap_or(&e).to_string();
-        rejected.push(Rejected { func: f, reason: format!("codegen: {why}") });
     }
+    Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))
 }

@@ -4,10 +4,12 @@ A Rust compiler that runs on the GPU. The only metric is wall-clock time from `c
 signed executable, with `core`, `alloc` and `std` compiled from source on every run, on Apple Silicon (Metal,
 Mach-O). Correctness means the compiled program behaves exactly like rustc 1.99.1's build of it.
 
-Status: in development. Lexing, parsing, module loading, macro expansion, name resolution, signature collection,
-trait solving and a type-checker prototype work and are measured against rustc. Lowering, monomorphization and the
-end-to-end driver are not done yet, so it doesn't compile programs yet. The copy-and-patch back end
-(`crates/concorde-codegen`) already turns IR into signed Mach-O executables on the GPU.
+Status: in development. Every build compiles the whole std graph from source (core, alloc, std and their 17
+dependency crates, about 54k function bodies), and a std hello world now builds and runs, matching rustc's output,
+in about 0.4 s on an M5 Pro. The small test programs (`crates/concorde-driver/tests/m1`, `m2`) all match rustc; the
+larger ones (`m3`) are being worked through. Not there yet: about 10% of std's functions still compile to stubs that
+abort if called, panics abort instead of unwinding, there is no borrow checker, no proc macros, and rustc's own test
+suite has not been run. `docs/SPEED.md` measures where the time goes and what it takes to beat rustc's 51 ms.
 
 ## Docs
 

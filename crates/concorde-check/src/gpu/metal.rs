@@ -364,6 +364,10 @@ impl Backend for Metal {
         if chk.inf.eqs.is_empty() {
             return note_drain(chk, &DrainOut::default(), rec);
         }
+        // `chk_drain` and its twin predate const inference variables: a chunk that has any drains on the CPU.
+        if !chk.const_vars.is_empty() {
+            return Twin.drain(chk, rec);
+        }
         let check = self.verify.is_some().then(|| {
             let (mut iv, mut st) = (chk.inf.ivar.clone(), chk.inf.eqs.clone());
             let mut o = DrainOut::default();

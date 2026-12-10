@@ -246,10 +246,24 @@ must be identical to `exec::run`'s, body for body.
   255-267 ms for `exec::run` on one thread. A serial drain on a GPU thread and a round trip per chunk and round are
   both losses; `gpu::lockstep` fixes both.
 
-### The check stage on the GPU (`gpu::lockstep`, default since 2026-12-10)
+### The check stage on the GPU (`gpu::lockstep`; off by default again since the M2 merge, `CONCORDE_CHECK_GPU=1`)
 
-`run_typed_gpu` is `exec::run_typed` with every chunk's rounds split at the GPU; the driver uses it unless
-`CONCORDE_CHECK_GPU=0` (and falls back to `run_typed` when no GPU context can be made).
+`run_typed_gpu` is `exec::run_typed` with every chunk's rounds split at the GPU; the driver uses it with
+`CONCORDE_CHECK_GPU=1` (and falls back to `run_typed` when no GPU context can be made). It was the default from
+2026-12-10 until the M2 typing rules landed on the CPU only (lead's decision, 2026-12-10).
+
+- **Equality after M2 (2026-12-10).** The M2 rules (ambiguous answers' bindings applied, operators with several impls
+  keeping their obligation, waits on a stuck autoderef chain, closure returns, const variables and const arguments,
+  `Self` constructors, diverging-variable fallback) changed `Infer::drain`, `Chk::run`'s phases and the rules of seven
+  item kinds, so the GPU path had drifted (std hello 93.6% clean against 97.5%). Restored, as a first safe step:
+  `Stepper` calls the same `Chk::fallback` and `Chk::settle_consts` as `Chk::run`; the lockstep and twin backends drain
+  with `Infer::drain` itself (the kernel-shaped `unify::drain` / `chk_drain` predate const variables; the one-chunk
+  Metal backend keeps its GPU drain only for chunks without const variables); and the records of the kinds whose rule
+  changed (`driver::STALE`: coerce, obligation, path-relative, method, index, binary and assignment operators) are
+  ignored, the CPU rule fires instead. Check: std hello, the 30 M1 and the 16 building M2 programs byte-identical
+  between the CPU and the GPU path; `check --lockstep`, `--sweep` and `--twin` 0 bodies differ; `tests/gpu_twin.rs`
+  passes. Still to do: port the changed rules into `rules`/`rules_pat` and the shaders (and the const cases into the
+  drain twin), then drop `STALE`.
 
 - **Workers and slots.** Each CPU worker owns a solver and keeps up to `2 * window` chunks in flight (window 12,
   `CONCORDE_CHECK_GPU_WINDOW`) in two groups; a chunk stays on its worker (its types are in that worker's interner)

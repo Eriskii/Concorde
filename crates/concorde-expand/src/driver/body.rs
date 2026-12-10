@@ -28,14 +28,36 @@ pub struct BodyStats {
     pub failed: usize,
 }
 
+/// The token copies of a batch of body leaves, ready for one parser call (`Expander::stage_bodies`): tokens
+/// `lo..hi` of the expander's buffer, cut at `starts` (global token indices), piece `i` with entry `entries[i]`
+/// belonging to leaf `order[i]`.
+#[derive(Clone, Debug, Default)]
+pub struct StagedBodies {
+    pub lo: usize,
+    pub hi: usize,
+    pub starts: Vec<u32>,
+    pub entries: Vec<u32>,
+    pub order: Vec<u32>,
+}
+
 impl Expander {
     /// Parses the body leaves (`FN_BODY`, `CONST_INIT`) that were not parsed yet into segments under them. A leaf
     /// whose tokens were left out of an expansion (`defer`) is transcribed first: this is `materialize_bodies`.
+    /// It is `stage_bodies`, one `parse_fragments` call, then `attach_bodies`.
     pub fn materialize_bodies(&mut self, syn: &mut dyn FragParser, leaves: &[u32]) -> Result<usize, String> {
-        let lo = self.toks.len();
-        let mut starts = vec![];
-        let mut entries = vec![];
-        let mut order = vec![];
+        let st = self.stage_bodies(leaves)?;
+        if st.order.is_empty() {
+            return Ok(0);
+        }
+        let parsed = syn.parse_fragments(&self.toks, st.lo, st.hi, &st.starts, &st.entries)?;
+        self.attach_bodies(&st, &parsed);
+        Ok(st.order.len())
+    }
+
+    /// Appends a copy of the tokens of every leaf that was not parsed yet (transcribing deferred bodies first), one
+    /// piece per leaf: a function body as a block, an initializer as an expression.
+    pub fn stage_bodies(&mut self, leaves: &[u32]) -> Result<StagedBodies, String> {
+        let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
         for &leaf in leaves {
             if self.body_root.contains_key(&leaf) || self.dead[leaf as usize] != 0 {
                 continue;
@@ -47,35 +69,30 @@ impl Expander {
                 91 => crate::parse::ENTRY_EXPR,
                 _ => continue,
             };
-            starts.push(self.toks.len() as u32);
-            entries.push(entry);
+            st.starts.push(self.toks.len() as u32);
+            st.entries.push(entry);
             match self.deferred_at(a).filter(|_| kd == k::FN_BODY) {
                 Some(d) => match self.materialized.get(&(d as u32)).copied() {
                     // Produced before (`body_tokens`): copy it. Otherwise it is written right here.
-                    Some((x, y)) => {
-                        for i in x as usize..y as usize {
-                            self.toks.copy_from(i, self.toks.ctx[i]);
-                        }
-                    }
+                    Some((x, y)) => self.toks.copy_range(x as usize, y as usize),
                     None => {
                         self.transcribe_body(d)?;
                     }
                 },
-                None => {
-                    for i in a as usize..b as usize {
-                        self.toks.copy_from(i, self.toks.ctx[i]);
-                    }
-                }
+                None => self.toks.copy_range(a as usize, b as usize),
             }
-            order.push(leaf);
+            st.order.push(leaf);
         }
-        if order.is_empty() {
-            return Ok(0);
-        }
-        let hi = self.toks.len();
-        let parsed = syn.parse_fragments(&self.toks, lo, hi, &starts, &entries)?;
+        st.hi = self.toks.len();
+        Ok(st)
+    }
+
+    /// Links the parse of staged bodies into the arena: the roots of piece `i` go under leaf `order[i]`; parse
+    /// errors become diagnostics on the leaf.
+    pub fn attach_bodies(&mut self, st: &StagedBodies, parsed: &crate::parse::Parsed) {
+        let lo = st.lo;
         for e in &parsed.errors {
-            let node = order.get(e.file).copied().unwrap_or(NONE);
+            let node = st.order.get(e.file).copied().unwrap_or(NONE);
             self.diags.push(Diag {
                 node,
                 msg: format!("parse error in body: {} (token {})", e.message, e.token + lo as u32),
@@ -88,12 +105,11 @@ impl Expander {
             if self.arena.parent[i] != NONE {
                 continue;
             }
-            let j = starts.partition_point(|&s| s <= self.arena.tok_lo[i]) - 1;
-            self.arena.parent[i] = order[j];
-            self.body_root.entry(order[j]).or_insert(i as u32);
+            let j = st.starts.partition_point(|&s| s <= self.arena.tok_lo[i]) - 1;
+            self.arena.parent[i] = st.order[j];
+            self.body_root.entry(st.order[j]).or_insert(i as u32);
         }
         self.kill_scan(vec![(base, self.arena.len())]);
-        Ok(order.len())
     }
 
     /// Expands the macro invocations `nodes` (found in parsed bodies or in headers): one wrapped pseudo-file each.
@@ -198,9 +214,33 @@ impl Expander {
 
     /// Parses the given body leaves and expands every macro invocation in them, transitively.
     pub fn expand_bodies(&mut self, syn: &mut dyn FragParser, leaves: &[u32]) -> Result<BodyStats, String> {
-        let mut st = BodyStats::default();
+        self.expand_bodies_with(None, syn, leaves)
+    }
+
+    /// `expand_bodies` with the leaves themselves parsed by `bodies` (one batch call, the GPU parser say) instead of
+    /// `syn`, which still parses the macro outputs.
+    pub fn expand_bodies_with(
+        &mut self,
+        bodies: Option<&mut dyn FragParser>,
+        syn: &mut dyn FragParser,
+        leaves: &[u32],
+    ) -> Result<BodyStats, String> {
         let first_seg = self.arena.len();
-        st.bodies = self.materialize_bodies(syn, leaves)?;
+        let n = match bodies {
+            Some(b) => self.materialize_bodies(b, leaves)?,
+            None => self.materialize_bodies(syn, leaves)?,
+        };
+        self.expand_in_bodies(first_seg, syn, BodyStats { bodies: n, ..Default::default() })
+    }
+
+    /// The macro calls of the bodies materialized since the arena had `first_seg` nodes (`stage_bodies` +
+    /// `attach_bodies`, or `materialize_bodies`): expanded in rounds, transitively, with `syn` parsing the outputs.
+    pub fn expand_in_bodies(
+        &mut self,
+        first_seg: usize,
+        syn: &mut dyn FragParser,
+        mut st: BodyStats,
+    ) -> Result<BodyStats, String> {
         let mut stuck = 0;
         loop {
             // Items in blocks and their derives go through the ordinary rounds.

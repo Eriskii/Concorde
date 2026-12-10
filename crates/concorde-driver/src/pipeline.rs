@@ -60,6 +60,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.notes.push(format!("front: {}", front.timings.report()));
     let t = Instant::now();
     let mut world = front.into_world()?;
+    concorde_syntax::register(&mut world.ctx)?;
     sc.stage("world", ms(t));
 
     let t = Instant::now();
@@ -85,6 +86,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.stage("bodies: parse+expand, flatten, resolve", ms(t));
     for (k, v) in &batch.ms {
         sc.stage_sub(k, *v);
+    }
+    if batch.parse_gpu_ms > 0.0 {
+        sc.notes.push(format!("body parse: {:.1} ms of GPU time", batch.parse_gpu_ms));
     }
     sc.with_body = batch.with_body;
     sc.no_body = batch.no_body;

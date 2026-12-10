@@ -101,8 +101,10 @@ per stage:
   `scope_traits` for every module with a fn. `prep::BodySrc` (built once) finds a fn's arena node by token.
 * `prep::prepare_batch(expander, refs, dump, src, facts, sworld, defs, threads)` (`prep/bodies.rs`) prepares the bodies of
   any fns, assoc fns, `const`s, assoc consts and `static`s by `DefId` (a const initializer is wrapped as
-  `fn() -> T { init }`): one `Expander::expand_bodies` call parses and expands all of them, flattening and the locals walk
-  run on worker threads, and paths are resolved by two batched query sets on the GPU (`Resolved::query`, at most
+  `fn() -> T { init }`): the expander stages every body's tokens (`stage_bodies`, transcribing deferred macro-made
+  bodies), one GPU call parses them all (`syntax_glue::GpuSyn` over `concorde_syntax::frags`; `CONCORDE_BODY_PARSE=cpu`
+  uses the byte-identical CPU parser), `attach_bodies` links them in and `expand_in_bodies` expands their macro calls;
+  flattening and the locals walk run on worker threads, and paths are resolved by two batched query sets on the GPU (`Resolved::query`, at most
   `QUERY_CHUNK` queries per command buffer). It returns the bodies plus, per def that has a body but was not prepared,
   the reason (`prep::why`), and counts (parsed, macro calls, failed expansions, queries, unresolved paths, ms per step).
   The oracle path `prep::prepare` and `prepare_defs` are wrappers over it.

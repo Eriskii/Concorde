@@ -86,6 +86,15 @@ impl Toks {
     pub fn copy_from(&mut self, i: usize, ctx: u32) {
         self.push(self.kind[i], self.flags[i], self.lo[i], self.hi[i], self.aux[i], ctx);
     }
+    /// Appends a copy of tokens `a..b` (with their contexts): `copy_from(i, ctx[i])` for each, column by column.
+    pub fn copy_range(&mut self, a: usize, b: usize) {
+        self.kind.extend_from_within(a..b);
+        self.flags.extend_from_within(a..b);
+        self.lo.extend_from_within(a..b);
+        self.hi.extend_from_within(a..b);
+        self.aux.extend_from_within(a..b);
+        self.ctx.extend_from_within(a..b);
+    }
     pub fn view(&self) -> TokView<'_> {
         TokView { kind: &self.kind, flags: &self.flags, aux: &self.aux }
     }

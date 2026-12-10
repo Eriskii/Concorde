@@ -45,6 +45,14 @@ impl Chk<'_> {
     /// Fresh arguments for `def`'s generics. Const parameters get the error type (const generics are not inferred
     /// by this prototype; a body that needs one is reported through `const_seen`).
     /// The error const (a tagged list `[ERROR, 0, 0, 0]`), what const parameters are instantiated with.
+    /// A const inference variable: `[ck::INFER, v]` over a slot of the variable table that holds the bound const.
+    pub fn fresh_const(&mut self) -> u32 {
+        let t = self.fresh();
+        let v = self.s.tcx.as_infer(t).map_or(0, |x| x.0);
+        self.const_vars.push(v);
+        concorde_ty::consts::CONST_TAG | self.s.tcx.intern_list(&[concorde_ty::consts::ck::INFER, v, 0, 0])
+    }
+
     pub fn error_const(&mut self) -> u32 {
         concorde_ty::consts::CONST_TAG | self.s.tcx.intern_list(&[concorde_ty::consts::ck::ERROR, 0, 0, 0])
     }
@@ -55,7 +63,7 @@ impl Chk<'_> {
             .map(|i| {
                 if self.is_const_arg(def, i) {
                     self.const_seen = true;
-                    self.error_const()
+                    self.fresh_const()
                 } else {
                     self.fresh()
                 }

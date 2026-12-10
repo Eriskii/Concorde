@@ -100,25 +100,46 @@ impl Expander {
         })
     }
 
-    /// Names of the (non-builtin) macros whose definition has an item keyword (`fn`, `struct`, `impl`, ...): a call
-    /// of one in a body may put items there (`const_panic!`, `const_eval_select!`, `thread_local!`). By name only,
-    /// so a false positive costs a parse.
+    /// Names of the (non-builtin) macros whose definition has an item keyword (`fn`, `struct`, `impl`, ...), or calls
+    /// such a macro (a fixpoint: `const_assert!` calls `const_panic!`): a call of one in a body may put items there
+    /// (`const_panic!`, `const_eval_select!`, `thread_local!`). By name only, so a false positive costs a parse.
     fn item_macro_names(&self) -> HashSet<u32> {
         let t = &self.toks;
         let mut out = HashSet::new();
+        let mut calls: Vec<(u32, Vec<u32>)> = vec![];
         for m in &self.macros {
-            if m.builtin != 0 || out.contains(&m.name) || m.def_node as usize >= self.arena.len() {
+            if m.builtin != 0 || m.def_node as usize >= self.arena.len() {
                 continue;
             }
             let (a, b) =
                 (self.arena.tok_lo[m.def_node as usize] as usize, self.arena.tok_hi[m.def_node as usize] as usize);
-            let items = (a..b.min(t.len())).any(|j| {
+            let b = b.min(t.len());
+            let items = (a..b).any(|j| {
                 t.kind[j] == kind::IDENT
                     && t.flags[j] & F_RAW == 0
                     && matches!(t.aux[j], KW_FN | KW_STRUCT | KW_ENUM | KW_IMPL | KW_TRAIT | KW_STATIC | KW_MOD | UNION)
             });
             if items {
                 out.insert(m.name);
+            } else {
+                let called: Vec<u32> = (a..b.saturating_sub(1))
+                    .filter(|&j| t.kind[j] == kind::IDENT && is_punct(t, &self.src, j + 1, b"!"))
+                    .map(|j| t.aux[j])
+                    .collect();
+                if !called.is_empty() {
+                    calls.push((m.name, called));
+                }
+            }
+        }
+        for _ in 0..8 {
+            let before = out.len();
+            for (name, called) in &calls {
+                if !out.contains(name) && called.iter().any(|c| out.contains(c)) {
+                    out.insert(*name);
+                }
+            }
+            if out.len() == before {
+                break;
             }
         }
         out
@@ -279,11 +300,12 @@ fn is_punct(t: &Toks, src: &Source, j: usize, c: &[u8]) -> bool {
     t.kind[j] == kind::PUNCT && src.text(t.lo[j], t.hi[j]) == c
 }
 
-/// Whether the token before `j` ends a statement, opens a block or closes an attribute (so `j` starts a statement).
+/// Whether the token before `j` ends a statement, opens a block, closes an attribute or is a doc comment (so `j`
+/// starts a statement).
 fn stmt_start(t: &Toks, src: &Source, j: usize) -> bool {
     let p = j - 1;
     match t.kind[p] {
-        kind::CLOSE_BRACE | kind::OPEN_BRACE | kind::CLOSE_BRACKET => true,
+        kind::CLOSE_BRACE | kind::OPEN_BRACE | kind::CLOSE_BRACKET | kind::DOC => true,
         kind::PUNCT => src.text(t.lo[p], t.hi[p]) == b";",
         _ => false,
     }

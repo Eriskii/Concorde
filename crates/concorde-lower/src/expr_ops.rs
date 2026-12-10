@@ -5,7 +5,7 @@ use crate::expr::V;
 use crate::fx::Fx;
 use crate::place::tsize;
 use concorde_check::ast::k;
-use concorde_codegen::ir::{Block, Slot};
+use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
 
@@ -41,22 +41,6 @@ impl Fx<'_, '_, '_> {
 
     pub fn tfloat(&mut self, t: u32) -> Option<u8> {
         if self.cx.tkind(t) == tk::FLOAT { Some(if self.cx.ent(t)[1] == 1 { TY_F32 } else { TY_F64 }) } else { None }
-    }
-
-    pub fn panic_target(&mut self) -> Block {
-        match self.panic_blk {
-            Some(b) => b,
-            None => {
-                let b = self.b.new_block();
-                self.panic_blk = Some(b);
-                b
-            }
-        }
-    }
-
-    pub fn panic_if(&mut self, flag: Slot) {
-        let pb = self.panic_target();
-        self.b.jmp_nz(flag, pb);
     }
 
     pub fn int_conv(&mut self, s: Slot, from: u8, to: u8, signed: bool) -> Slot {
@@ -95,7 +79,7 @@ impl Fx<'_, '_, '_> {
             let a = self.sc(v, ty)?;
             if ty != TY_I128 {
                 let mn = self.konst(ty, Self::min_value(ty));
-                let pb = self.panic_target();
+                let pb = self.panic_block("panic_const::panic_const_neg_overflow", &[]);
                 self.b.jmp_cmp(OP_JMP_EQ, ty, a, mn, pb);
             }
             let d = self.tmp(ty);
@@ -142,7 +126,13 @@ impl Fx<'_, '_, '_> {
                 };
                 let p = self.b.pair_slot(ty);
                 self.b.bin(code, ty, p, l, r);
-                self.panic_if(p + tsize(ty));
+                let lang = match op {
+                    k::B_ADD => "panic_const::panic_const_add_overflow",
+                    k::B_SUB => "panic_const::panic_const_sub_overflow",
+                    _ => "panic_const::panic_const_mul_overflow",
+                };
+                let pb = self.panic_block(lang, &[]);
+                self.b.jmp_nz(p + tsize(ty), pb);
                 self.b.copy(ty, d, p);
             }
             k::B_ADD => self.b.bin(OP_ADD, ty, d, l, r),
@@ -153,13 +143,22 @@ impl Fx<'_, '_, '_> {
                     return Err("128-bit division is not supported yet".into());
                 }
                 let zero = self.konst(ty, 0);
-                let pb = self.panic_target();
+                let div = op == k::B_DIV;
+                let lang =
+                    if div { "panic_const::panic_const_div_by_zero" } else { "panic_const::panic_const_rem_by_zero" };
+                let pb = self.panic_block(lang, &[]);
                 self.b.jmp_cmp(OP_JMP_EQ, ty, r, zero, pb);
                 if signed {
                     let m1 = self.konst(ty, u64::MAX);
                     let ok = self.b.new_block();
                     self.b.jmp_cmp(OP_JMP_NE, ty, r, m1, ok);
                     let mn = self.konst(ty, Self::min_value(ty));
+                    let lang = if div {
+                        "panic_const::panic_const_div_overflow"
+                    } else {
+                        "panic_const::panic_const_rem_overflow"
+                    };
+                    let pb = self.panic_block(lang, &[]);
                     self.b.jmp_cmp(OP_JMP_EQ, ty, l, mn, pb);
                     self.enter(ok);
                 }
@@ -175,7 +174,12 @@ impl Fx<'_, '_, '_> {
                 let (rty, _) = self.tint(rt).ok_or("shift amount")?;
                 if rty != TY_I128 {
                     let lim = self.konst(rty, (bits(ty) - 1) as u64);
-                    let pb = self.panic_target();
+                    let lang = if op == k::B_SHL {
+                        "panic_const::panic_const_shl_overflow"
+                    } else {
+                        "panic_const::panic_const_shr_overflow"
+                    };
+                    let pb = self.panic_block(lang, &[]);
                     self.b.jmp_cmp(OP_JMP_ULT, rty, lim, r, pb);
                 }
                 let r2 = if rty == TY_I128 {

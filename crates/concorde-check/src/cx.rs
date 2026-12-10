@@ -234,6 +234,8 @@ pub struct Chk<'w> {
     /// 0 normal rounds; 1.. fallback phases (see `round`).
     pub phase: u8,
     pub const_seen: bool,
+    /// Variables of the const inference variables (`fresh_const`); unbound ones fall back to the error const.
+    pub const_vars: Vec<u32>,
     pub closure_count: FxMap<u32, u32>,
     pub closure_path: FxMap<u32, String>,
     pub probe_ambiguous: bool,

@@ -69,7 +69,12 @@ pub struct Fx<'c, 'a, 'm> {
     pub flags: Vec<Slot>,
     pub init_blk: Block,
     pub body_blk: Block,
-    pub panic_blk: Option<Block>,
+    /// Check sites whose panic blocks are emitted at the end (`panic.rs`).
+    pub panics: Vec<crate::panic::PanicSite>,
+    /// The hidden `&'static Location` parameter of a `#[track_caller]` instance.
+    pub caller_loc: Option<Slot>,
+    /// The body node whose code is being emitted (the site of calls and checks).
+    pub site: u32,
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
     pub fid: FuncId,
@@ -98,7 +103,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             flags: vec![],
             init_blk,
             body_blk,
-            panic_blk: None,
+            panics: vec![],
+            caller_loc: None,
+            site: u32::MAX,
             tmemo: FxMap::default(),
             clo: None,
             fid,
@@ -112,6 +119,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::DROP => Fx::lower_drop_glue(cx, m, key, fid),
             kind::CTOR => Fx::lower_ctor(cx, m, key, fid),
             kind::ONCE => Fx::lower_once_shim(cx, m, key, fid),
+            kind::ANON_CONST => Fx::lower_anon_const(cx, m, key, fid),
             k => Err(format!("unknown instance kind {k}")),
         }
     }
@@ -122,16 +130,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.b.place(self.body_blk);
     }
 
-    /// Ends the function: the zeroing of drop flags goes in the init block, which jumps back to the body.
-    pub fn finish(mut self) {
+    /// Ends the function: the panic blocks of checks, then the zeroing of drop flags in the init block, which jumps
+    /// back to the body.
+    pub fn finish(mut self) -> R<()> {
         self.b.trap();
         self.b.block();
-        if let Some(pb) = self.panic_blk {
-            self.b.place(pb);
-            self.emit_panic_call();
-            self.b.trap();
-            self.b.block();
-        }
+        self.emit_panics()?;
         self.b.place(self.init_blk);
         for f in std::mem::take(&mut self.flags) {
             let z = self.b.konst_new(TY_I8, 0);
@@ -140,6 +144,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.b.br(self.body_blk);
         self.b.block();
         self.b.finish();
+        Ok(())
     }
 
     /// Branches to `blk` and continues in a fresh (so far unreachable) block.

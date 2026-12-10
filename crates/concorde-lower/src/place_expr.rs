@@ -152,6 +152,10 @@ impl Fx<'_, '_, '_> {
         let field = Pl { b: Base::Ptr(env), off, meta: None };
         if kind == VALUE {
             Ok(Some((field, pt)))
+        } else if self.cx.is_unsized(pt) {
+            // A borrow of an unsized place is a fat pointer (`&dyn Debug`, `&[T]`).
+            let (d, m) = self.load_fat(field);
+            Ok(Some((Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }, pt)))
         } else {
             let _ = field_ty;
             let p = self.ld(field, TY_PTR);
@@ -184,7 +188,7 @@ impl Fx<'_, '_, '_> {
             } else {
                 bp.meta.ok_or("slice place without a length")?
             };
-            let pb = self.panic_target();
+            let pb = self.panic_block("panic_bounds_check", &[idx, len]);
             self.b.jmp_cmp(OP_JMP_ULE, TY_I64, len, idx, pb);
             let tl = self.tl(et)?;
             let base = self.addr(bp);
@@ -246,6 +250,7 @@ impl Fx<'_, '_, '_> {
                     dk::FN | dk::ASSOC_FN => Ok(V::Zst),
                     dk::CONST | dk::ASSOC_CONST => self.const_value(d, n, t),
                     dk::STRUCT | dk::VARIANT => self.unit_ctor_or_fn(d, t),
+                    dk::CONST_PARAM => self.const_param_value(d, t),
                     kd => Err(format!("path to def kind {kd}")),
                 }
             }
@@ -255,6 +260,24 @@ impl Fx<'_, '_, '_> {
             }
             c => Err(format!("path class {c}")),
         }
+    }
+
+    /// The value of const parameter `d` in this instance (its argument, evaluated by `mono`).
+    fn const_param_value(&mut self, d: u32, t: u32) -> R<V> {
+        let idx = self.cx.f.param_index.get(&d).copied().ok_or("const parameter without an index")? as usize;
+        let c = self.args.get(idx).copied().ok_or("const parameter out of range")?;
+        let c = self.cx.mono(c, &[])?;
+        let l = if c & concorde_ty::consts::CONST_TAG != 0 {
+            self.cx.list(c & !concorde_ty::consts::CONST_TAG)
+        } else {
+            vec![]
+        };
+        if l.len() < 4 || l[0] != concorde_ty::consts::ck::VALUE {
+            return Err(format!("const parameter {} has no value here", self.cx.path(d)));
+        }
+        let tl = self.tl(t)?;
+        let ty = tl.sc.ok_or("const parameter of a non-scalar type")?;
+        Ok(V::Sc(self.konst(ty, l[2] as u64 | (l[3] as u64) << 32), ty))
     }
 
     /// A unit struct / variant value; a tuple constructor used as a fn item is a zero-sized value.

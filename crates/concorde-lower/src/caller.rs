@@ -1,0 +1,158 @@
+//! `#[track_caller]` and source locations (`LOWER.md`, "Panics").
+//!
+//! An instance of a `#[track_caller]` fn takes a hidden last argument, `&'static Location<'static>`. A call passes the
+//! caller's own hidden argument when the caller tracks too, else a `Location` constant for the call site; inside a
+//! tracking fn every location (checks, `Location::caller()`) is the incoming one, as in rustc. A site is rustc's
+//! `caller_location_span`: the outermost macro call that made the node's first token (hygiene marks), else the node.
+//! `Location` constants live in the data image; their file name pointer is a rebase fixup.
+
+use crate::R;
+use crate::cx::Cx;
+use crate::fx::Fx;
+use concorde_check::ast::NONE;
+use concorde_codegen::ir::{ModuleBuf, RelocTarget, Slot};
+use concorde_codegen::opcodes::*;
+use concorde_layout::data::FieldsShape;
+use concorde_resolve::consts::dk;
+use concorde_ty::consts::tk;
+use std::rc::Rc;
+
+/// Where std's sources are (the loader's paths) and what rustc prints for them.
+const RUST_SRC: &str = env!("CONCORDE_RUST_SRC");
+const RUSTC_COMMIT: &str = env!("CONCORDE_RUSTC_COMMIT");
+
+impl Cx<'_> {
+    /// Whether instances of `def` take the hidden caller location.
+    pub fn track_caller(&mut self, def: u32) -> bool {
+        if let Some(&b) = self.tc.get(&def) {
+            return b;
+        }
+        let b = matches!(self.w.kind(def), dk::FN | dk::ASSOC_FN) && self.has_attr(def, "track_caller");
+        self.tc.insert(def, b);
+        b
+    }
+
+    /// `&'static core::panic::Location<'static>`.
+    pub fn loc_ref_ty(&mut self) -> R<u32> {
+        let d = self.f.def("core::panic::location::Location").ok_or("no core::panic::location::Location")?;
+        let t = self.tcx().adt(d, &[]);
+        Ok(self.tcx().mk(tk::REF, t, 0))
+    }
+
+    /// The byte offset a location for token `tok` names: the first token of the outermost macro call whose expansion
+    /// made it (tokens a macro copied from its arguments keep their own place).
+    pub fn site_byte(&self, tok: u32) -> u32 {
+        let ex = &*self.prov.ex;
+        let mut tok = tok;
+        let mut c = ex.toks.ctx.get(tok as usize).copied().unwrap_or(0);
+        for _ in 0..256 {
+            if c == 0 {
+                break;
+            }
+            let Some(x) = ex.hyg.ctx.get(c as usize).and_then(|d| ex.hyg.expn.get(d.expn as usize)) else { break };
+            tok = x.call_tok;
+            c = x.call_ctx;
+        }
+        ex.toks.lo.get(tok as usize).copied().unwrap_or(NONE)
+    }
+
+    /// `(file as rustc prints it, line, column)` of a byte offset: 1-based line, column in chars plus one.
+    pub fn line_col(&mut self, byte: u32) -> Option<(String, u32, u32)> {
+        let parsed = &self.prov.refs.corpus.parsed;
+        let base = &self.prov.ex.src.base;
+        let nf = parsed.paths.len().min(parsed.file_start.len());
+        let f = parsed.file_start[..nf].partition_point(|&s| s <= byte).checked_sub(1)?;
+        let lo = parsed.file_start[f] as usize;
+        let hi = parsed.file_start.get(f + 1).map_or(base.len(), |&h| h as usize).min(base.len());
+        if byte as usize >= hi {
+            return None;
+        }
+        let lines = match self.line_starts.get(&(f as u32)) {
+            Some(l) => l.clone(),
+            None => {
+                let mut v = vec![lo as u32];
+                v.extend(
+                    base[lo..hi].iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| (lo + i + 1) as u32),
+                );
+                let v = Rc::new(v);
+                self.line_starts.insert(f as u32, v.clone());
+                v
+            }
+        };
+        let li = lines.partition_point(|&s| s <= byte) - 1;
+        let start = lines[li] as usize;
+        let col = std::str::from_utf8(&base[start..byte as usize]).map_or(byte as usize - start, |s| s.chars().count());
+        Some((self.display_path(f), li as u32 + 1, col as u32 + 1))
+    }
+
+    /// The path rustc puts in a `Location`: std's sources remapped to `/rustc/<commit>/`, the user's root file as it
+    /// was named on the command line (its directory for the other files of the crate).
+    fn display_path(&self, f: usize) -> String {
+        let p = self.prov.refs.corpus.parsed.paths[f].to_string_lossy().to_string();
+        if let Some(rest) = p.strip_prefix(RUST_SRC) {
+            return format!("/rustc/{RUSTC_COMMIT}/{rest}");
+        }
+        let given = std::path::Path::new(&self.user_file);
+        if let Ok(root) = std::fs::canonicalize(given) {
+            if root.to_string_lossy() == p {
+                return self.user_file.clone();
+            }
+            if let (Some(dir), Some(gdir)) = (root.parent(), given.parent()) {
+                if let Ok(rel) = std::path::Path::new(&p).strip_prefix(dir) {
+                    return gdir.join(rel).to_string_lossy().to_string();
+                }
+            }
+        }
+        p
+    }
+
+    /// The data offset of a `Location` constant (deduplicated); its `filename` is NUL-terminated in rodata.
+    pub fn location_data(&mut self, m: &mut ModuleBuf, file: &str, line: u32, col: u32) -> R<u32> {
+        let key = (file.to_string(), line, col);
+        if let Some(&o) = self.locs.get(&key) {
+            return Ok(o);
+        }
+        let rt = self.loc_ref_ty()?;
+        let lt = self.ent(rt)[1];
+        let tl = self.tl(lt)?;
+        let FieldsShape::Arbitrary { offsets, .. } = &tl.l.fields else { return Err("Location layout".into()) };
+        // Fields in declaration order: `filename`, `line`, `col`, `_filename`.
+        let (fo, lo, co) = (offsets[0] as usize, offsets[1] as usize, offsets[2] as usize);
+        let mut bytes = vec![0u8; tl.size as usize];
+        bytes[fo + 8..fo + 16].copy_from_slice(&(file.len() as u64).to_le_bytes());
+        bytes[lo..lo + 4].copy_from_slice(&line.to_le_bytes());
+        bytes[co..co + 4].copy_from_slice(&col.to_le_bytes());
+        let mut text = file.as_bytes().to_vec();
+        text.push(0);
+        let s = self.rodata(m, &text);
+        let off = m.add_data(&bytes, 8);
+        m.add_reloc(off + fo as u32, RelocTarget::Rodata(s), 0);
+        self.locs.insert(key, off);
+        Ok(off)
+    }
+}
+
+impl Fx<'_, '_, '_> {
+    /// The `&'static Location` to pass for the current site: the incoming one inside a `#[track_caller]` fn, else
+    /// a constant for `self.site`.
+    pub fn caller_arg(&mut self) -> R<Slot> {
+        if let Some(s) = self.caller_loc {
+            return Ok(s);
+        }
+        let n = self.site;
+        let body = &self.tb.body;
+        let byte = if n != NONE && (n as usize) < body.len() {
+            match body.tok.get(n as usize).copied() {
+                Some(t) if t != NONE && t != 0 => self.cx.site_byte(t),
+                _ => body.span[n as usize][0],
+            }
+        } else {
+            NONE
+        };
+        let (file, line, col) = self.cx.line_col(byte).unwrap_or_else(|| ("<unknown>".to_string(), 0, 0));
+        let off = self.cx.location_data(self.b.m, &file, line, col)?;
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        Ok(p)
+    }
+}

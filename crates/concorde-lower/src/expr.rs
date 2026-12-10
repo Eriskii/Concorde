@@ -156,12 +156,50 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn adjusted(&mut self, n: u32) -> R<St> {
+        // Calls and checks emitted for `n` itself (after its operands) have `n` as their site.
+        let outer = std::mem::replace(&mut self.site, n);
+        let r = self.adjusted_at(n);
+        self.site = outer;
+        r
+    }
+
+    fn adjusted_at(&mut self, n: u32) -> R<St> {
         let adjs = self.tb.adj.get(&n).cloned().unwrap_or_default();
-        let mut st = self.raw_state(n)?;
-        for (i, a) in adjs.iter().enumerate() {
+        // In a closure, a local used through builtin derefs may be captured as the dereferenced place only
+        // (`|f| value.fmt(f)` captures `*value`): start from that place.
+        let (mut st, skip) = match self.captured_deref_base(n, &adjs)? {
+            Some((pl, t, k)) => (St::P(pl, t), k),
+            None => (self.raw_state(n)?, 0),
+        };
+        self.site = n;
+        for (i, a) in adjs.iter().enumerate().skip(skip) {
             st = self.apply_adj(st, *a, n, &adjs[i + 1..])?;
         }
         Ok(st)
+    }
+
+    /// `(place, type, adjustments used)` when `n` is a local of the enclosing fn that this closure captured only
+    /// behind the first `k` builtin derefs of its adjustments.
+    fn captured_deref_base(&mut self, n: u32, adjs: &[Adj]) -> R<Option<(Pl, u32, usize)>> {
+        if self.clo.is_none() || !matches!(self.nk(n), k::E_PATH | k::E_FIELD_INIT) {
+            return Ok(None);
+        }
+        let r = self.tb.body.res[n as usize];
+        if res::class(r) != res::LOCAL {
+            return Ok(None);
+        }
+        let var = res::payload(r);
+        if self.locals.contains_key(&var) || self.capture_place(var, &[])?.is_some() {
+            return Ok(None);
+        }
+        let derefs = adjs.iter().take_while(|a| matches!(a, Adj::Deref { overloaded: false })).count();
+        for j in (1..=derefs).rev() {
+            let projs = vec![concorde_check::capture_place::PK::Deref; j];
+            if let Some((pl, t)) = self.capture_place(var, &projs)? {
+                return Ok(Some((pl, t, j)));
+            }
+        }
+        Ok(None)
     }
 
     /// The place of a state (a temp for a value).
@@ -354,11 +392,11 @@ impl Fx<'_, '_, '_> {
             k::E_RANGE => self.range_expr(n),
             k::E_CLOSURE => self.closure_expr(n),
             k::E_TRY => self.try_expr(n),
+            k::E_FORMAT_ARGS => self.format_args(n),
             k::E_LET => Err("`let` outside a condition".into()),
             kd => Err(format!("unsupported expression {}", concorde_check::ast::k::kind_name(kd))),
         }
     }
-
 
     pub fn unit_v(&self) -> V {
         V::Zst

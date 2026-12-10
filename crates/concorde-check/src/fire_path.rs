@@ -195,7 +195,7 @@ impl Chk<'_> {
         trait_given: &[Option<u32>],
     ) {
         let t = self.ty[g as usize];
-        let args = self.fresh_args(item);
+        let mut args = self.fresh_args(item);
         let parent = self.w.parent(item);
         if let Some((imp, sr)) = owner {
             if self.w.kind(parent) == dk::IMPL {
@@ -218,8 +218,10 @@ impl Chk<'_> {
             let own = self.w.gen_own[item as usize] as usize;
             let off = args.len().saturating_sub(own);
             for (i, a) in given.into_iter().enumerate() {
-                if let (Some(a), Some(&v)) = (a, args.get(off + i)) {
-                    self.unify(v, a);
+                match (a, args.get(off + i).copied()) {
+                    (Some(a), Some(_)) if a & concorde_ty::consts::CONST_TAG != 0 => args[off + i] = a,
+                    (Some(a), Some(v)) => self.unify(v, a),
+                    _ => {}
                 }
             }
         }

@@ -50,7 +50,14 @@ pub fn build(file: &str, out: &str, timings: bool, dump_ir: bool, t0: Instant) -
     tm.push(("module alloc", ms(t)));
     let t = Instant::now();
     let user = user_crate(&dump)?;
-    let env = concorde_lower::Env { facts: &p.facts, sworld: &p.sworld, dump: &dump, tcx: p.tcx, user_krate: user };
+    let env = concorde_lower::Env {
+        facts: &p.facts,
+        sworld: &p.sworld,
+        dump: &dump,
+        tcx: p.tcx,
+        user_krate: user,
+        user_file: file.to_string(),
+    };
     let (m, lstats) = concorde_lower::lower_program(env, sess, prov, m)?;
     tm.push(("check+lower (demand-driven)", ms(t)));
     for (k, v) in &lstats.stages {

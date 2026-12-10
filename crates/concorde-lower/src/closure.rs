@@ -155,7 +155,7 @@ impl Fx<'_, '_, '_> {
         let body = *kids.last().unwrap();
         let (v, vt) = fx.expr_t(body)?;
         fx.emit_return(Some((v, vt)))?;
-        fx.finish();
+        fx.finish()?;
         Ok(())
     }
 

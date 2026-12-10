@@ -70,6 +70,17 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 * Method calls and indexing wait (phase 0) while the receiver's autoderef chain ends in an unknown type, as rustc's
   `structurally_resolve_type` would have resolved it first; an operator whose trait has several impls keeps its
   obligation registered with the right operand's type (`&u32 * {integer}` selects `Mul<u32>`).
+* Const generics: a callee's const parameters get const inference variables (`[ck::INFER, var]`, bound through
+  unification like type variables; unbound ones fall back to the error const after the last phase). A const argument
+  written in a path (`as_chunks::<N>()`, a const item, a literal, `{ N }` as an expression) replaces the variable.
+  Array lengths that name a const item are `[UNEVAL, def, 0, 1]`; other repeat counts are anonymous consts of the body
+  (`[UNEVAL, owner, 0, 2 | node << 2]`); both are evaluated by lowering. The solver treats const variables like
+  errors (not canonicalized).
+* `try { value }` blocks: the block has type `R` with `R: Try<Output = value's type>` (a `?` inside one is reported
+  unsupported). Tuples checked against an expected type (`return`, coerced tails through `if`/`match` arms, annotated
+  `let`) make their borrow elements coercion sites (`(s, &[], &[])` against `(&[T], &[U], &[T])`).
+* Paths a `macro` (2.0) wrote resolve at its definition when the body's scope does not have them (def-site hygiene:
+  `const_eval_select(..)` inside `const_eval_select!`). Statements stripped by `#[cfg]` are not flattened.
 * Item bounds: the solver's environment is elaborated with the item bounds of the associated types of every trait clause
   (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`); opaque types get an environment extended with their bounds.
 

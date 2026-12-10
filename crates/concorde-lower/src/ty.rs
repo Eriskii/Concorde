@@ -67,10 +67,11 @@ impl Cx<'_> {
         self.list(e[2])
     }
 
-    /// Substitutes `args` into `t` and normalizes the projections that appear.
+    /// Substitutes `args` into `t`, normalizes the projections that appear and evaluates const lengths.
     pub fn mono(&mut self, t: u32, args: &[u32]) -> R<u32> {
         let s = self.tcx().subst(t, args);
-        self.norm(s)
+        let s = self.norm(s)?;
+        self.eval_consts(s, args)
     }
 
     /// Replaces opaque `impl Trait` types by the hidden type of their defining fn's body (whole-return opaques).

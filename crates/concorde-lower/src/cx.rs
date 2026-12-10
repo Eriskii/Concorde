@@ -30,8 +30,21 @@ pub struct Cx<'a> {
     /// Statics in discovery order: `(def, data offset, type)`; their initializers run before `main`.
     pub static_list: Vec<(u32, u32, u32)>,
     pub user_krate: u32,
-    pub panic_fn: Option<u32>,
-    pub panic_info: Option<u32>,
+    /// The user's root file as named on the command line (for `Location`s).
+    pub user_file: String,
+    /// The `#[panic_handler]` fn (what `panic_impl` calls).
+    pub panic_handler: Option<u32>,
+    /// `#[track_caller]` per fn def.
+    pub tc: FxMap<u32, bool>,
+    /// `Location` constants: (file, line, column) -> data offset.
+    pub locs: HashMap<(String, u32, u32), u32>,
+    /// Line start offsets per file of the corpus.
+    pub line_starts: FxMap<u32, Rc<Vec<u32>>>,
+    /// Values of consts evaluated at compile time (`ceval.rs`), and types with their const lengths evaluated.
+    pub const_vals: HashMap<(u32, u32, Vec<u32>), Rc<Vec<u8>>>,
+    pub evald: FxMap<(u32, u32), u32>,
+    /// Checked anonymous consts of signatures: (fn, header node) -> body.
+    pub sig_consts: FxMap<(u32, u32), Rc<TypedBody>>,
     pub bodies: usize,
     pub check_ms: f64,
 }

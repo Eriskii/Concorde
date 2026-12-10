@@ -32,7 +32,15 @@ impl Fx<'_, '_, '_> {
                 self.b.block();
                 Ok(V::Zst)
             }
-            "assume" | "cold_path" => Ok(V::Zst),
+            // Valid programs only instantiate these with types they accept (rustc panics otherwise).
+            "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
+                Ok(V::Zst)
+            }
+            "disjoint_bitor" => {
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let ty = self.tl(vals[0].1)?.sc.ok_or("int")?;
+                Ok(V::Sc(self.b.bin_new(OP_OR, ty, a, b), ty))
+            }
             "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, 1), TY_I8)),
             "black_box" | "likely" | "unlikely" | "forget" | "ub_checks" => {
                 if name == "ub_checks" {
@@ -239,6 +247,7 @@ impl Fx<'_, '_, '_> {
                 self.copy(yp, tmp, tl.size);
                 Ok(V::Zst)
             }
+            "caller_location" => Ok(V::Sc(self.caller_arg()?, TY_PTR)),
             "is_val_statically_known" => Ok(V::Sc(self.konst(TY_I8, 0), TY_I8)),
             "const_eval_select" => {
                 // The runtime arm: call the third argument (a fn item) with the elements of the argument tuple.

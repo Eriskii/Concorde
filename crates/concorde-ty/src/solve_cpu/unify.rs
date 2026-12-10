@@ -136,7 +136,9 @@ fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
         if (p ^ t) & CONST_TAG != 0 {
             // A const against a type: only an error on either side is tolerated.
             let (c, o) = if p & CONST_TAG != 0 { (p, t) } else { (t, p) };
-            if tcx.list(c & !CONST_TAG).first().is_none_or(|&k| k == ck::ERROR) || tcx.kind(o) == tk::ERROR {
+            if tcx.list(c & !CONST_TAG).first().is_none_or(|&k| k == ck::ERROR || k == ck::INFER)
+                || tcx.kind(o) == tk::ERROR
+            {
                 continue;
             }
             return false;
@@ -163,7 +165,8 @@ fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
                 }
                 continue;
             }
-            if pc[0] == ck::ERROR || tc[0] == ck::ERROR || pc[0] == ck::UNEVAL || tc[0] == ck::UNEVAL {
+            // The checker's const variables are not canonicalized: they match anything here, as errors do.
+            if [pc[0], tc[0]].iter().any(|&k| matches!(k, ck::ERROR | ck::UNEVAL | ck::INFER)) {
                 continue;
             }
             return false;

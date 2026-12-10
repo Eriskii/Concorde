@@ -140,7 +140,7 @@ impl Fx<'_, '_, '_> {
         fx.drop_fields(pl, t)?;
         fx.b.ret();
         fx.b.block();
-        fx.finish();
+        fx.finish()?;
         Ok(())
     }
 

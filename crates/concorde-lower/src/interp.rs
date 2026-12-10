@@ -1,0 +1,570 @@
+//! A CPU interpreter for the codegen IR (`concorde-codegen/IR.md`), for compile-time evaluation of constants
+//! (`ceval.rs`): the same lowering that produces runtime code produces the code that computes a const, so the value
+//! is the one the program would compute.
+//!
+//! Memory is a few byte images at fixed fake addresses: rodata, data (a private copy), the stack (frames as the
+//! arm64 code lays them out: `stp x29, x30` then the frame, so stack arguments are at `x29 + 16 + 8k`), and function
+//! "addresses". Registers `x0..x7`/`d0..d7` carry arguments and results as the internal and C conventions do. Every
+//! run has a step budget; a trap, a bad address or an unsupported import is an error (the constant does not
+//! evaluate).
+
+use crate::R;
+use concorde_codegen::ir::{ModuleBuf, Op};
+use concorde_codegen::opcodes::*;
+
+const RO_BASE: u64 = 0x1_0000_0000;
+const DATA_BASE: u64 = 0x2_0000_0000;
+const STACK_BASE: u64 = 0x3_0000_0000;
+const FUNC_BASE: u64 = 0x5_0000_0000;
+const STACK_SIZE: usize = 8 << 20;
+const STEP_BUDGET: u64 = 50_000_000;
+
+struct Frame {
+    ret_pc: usize,
+    caller_sp: u64,
+}
+
+pub struct Interp<'m> {
+    m: &'m ModuleBuf,
+    ops: &'m [Op],
+    data: Vec<u8>,
+    stack: Vec<u8>,
+    sp: u64,
+    fp: u64,
+    x: [u64; 9],
+    f: [u64; 8],
+    pub steps: u64,
+}
+
+fn size(ty: u8) -> usize {
+    1 << TY_LOG2[ty as usize]
+}
+
+fn mask(ty: u8) -> u128 {
+    match size(ty) {
+        16 => u128::MAX,
+        n => (1u128 << (n * 8)) - 1,
+    }
+}
+
+fn sext(v: u128, ty: u8) -> i128 {
+    let b = size(ty) * 8;
+    ((v << (128 - b)) as i128) >> (128 - b)
+}
+
+impl<'m> Interp<'m> {
+    pub fn new(m: &'m ModuleBuf) -> Interp<'m> {
+        Interp {
+            m,
+            ops: m.ops(),
+            data: m.data.clone(),
+            stack: vec![0; STACK_SIZE],
+            sp: STACK_BASE + STACK_SIZE as u64,
+            fp: 0,
+            x: [0; 9],
+            f: [0; 8],
+            steps: 0,
+        }
+    }
+
+    /// The data image after the run (statics written by the code).
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    fn mem(&mut self, addr: u64, n: usize) -> R<&mut [u8]> {
+        let (img, off): (&mut [u8], u64) = if (STACK_BASE..STACK_BASE + STACK_SIZE as u64).contains(&addr) {
+            (&mut self.stack, addr - STACK_BASE)
+        } else if (DATA_BASE..DATA_BASE + self.data.len() as u64).contains(&addr) {
+            (&mut self.data, addr - DATA_BASE)
+        } else {
+            return Err(format!("const eval: write to or read of a bad address {addr:#x}"));
+        };
+        let off = off as usize;
+        img.get_mut(off..off + n).ok_or_else(|| format!("const eval: access past an image at {addr:#x}"))
+    }
+
+    fn read(&mut self, addr: u64, n: usize) -> R<u128> {
+        let mut b = [0u8; 16];
+        if (RO_BASE..RO_BASE + self.m.rodata.len() as u64).contains(&addr) {
+            let o = (addr - RO_BASE) as usize;
+            let s = self.m.rodata.get(o..o + n).ok_or("const eval: read past rodata")?;
+            b[..n].copy_from_slice(s);
+        } else {
+            b[..n].copy_from_slice(self.mem(addr, n)?);
+        }
+        Ok(u128::from_le_bytes(b))
+    }
+
+    fn write(&mut self, addr: u64, n: usize, v: u128) -> R<()> {
+        let b = v.to_le_bytes();
+        self.mem(addr, n)?.copy_from_slice(&b[..n]);
+        Ok(())
+    }
+
+    fn rd(&mut self, ty: u8, slot: u32) -> R<u128> {
+        self.read(self.sp + slot as u64, size(ty))
+    }
+
+    fn wr(&mut self, ty: u8, slot: u32, v: u128) -> R<()> {
+        self.write(self.sp + slot as u64, size(ty), v & mask(ty))
+    }
+
+    fn copy(&mut self, dst: u64, src: u64, n: usize) -> R<()> {
+        let mut tmp = vec![0u8; n];
+        for (i, b) in tmp.iter_mut().enumerate() {
+            *b = self.read(src + i as u64, 1)? as u8;
+        }
+        if n > 0 {
+            self.mem(dst, n)?.copy_from_slice(&tmp);
+        }
+        Ok(())
+    }
+
+    fn block_pc(&self, b: u32) -> usize {
+        self.m.block_first_op.as_slice()[b as usize] as usize
+    }
+
+    fn func_pc(&self, f: u32) -> R<usize> {
+        if f as usize >= self.m.n_funcs {
+            return Err(format!("const eval: call of an unknown function {f}"));
+        }
+        Ok(self.m.func_first_op.as_slice()[f as usize] as usize)
+    }
+
+    /// Runs function `f` with the integer arguments `args` (already in the internal convention) and returns
+    /// `(x0, x1)`.
+    pub fn call(&mut self, f: u32, args: &[u64]) -> R<(u64, u64)> {
+        for (i, &a) in args.iter().enumerate().take(8) {
+            self.x[i] = a;
+        }
+        let mut stack: Vec<Frame> = vec![];
+        let mut pc = self.func_pc(f)?;
+        loop {
+            self.steps += 1;
+            if self.steps > STEP_BUDGET {
+                return Err("const eval: step budget exhausted".into());
+            }
+            let op = *self.ops.get(pc).ok_or("const eval: ran off the code")?;
+            pc += 1;
+            let (ty, d, a, b, sub) = (op.ty, op.d, op.a, op.b, (op.flags & 7) as u8);
+            match op.code {
+                OP_NOP | OP_FENCE => {}
+                OP_PROLOGUE => {
+                    self.sp -= 16;
+                    self.fp = self.sp;
+                    self.sp -= a as u64;
+                    if self.sp < STACK_BASE {
+                        return Err("const eval: stack overflow".into());
+                    }
+                }
+                OP_CONST => self.wr(ty, d, a as u128 | (b as u128) << 32)?,
+                OP_COPY => {
+                    let v = self.rd(ty, a)?;
+                    self.wr(ty, d, v)?;
+                }
+                OP_COPYN => self.copy(self.sp + d as u64, self.sp + a as u64, b as usize)?,
+                OP_FRAMEADDR => self.wr(TY_PTR, d, (self.sp + a as u64) as u128)?,
+                OP_GLOBALADDR => {
+                    let base = if op.flags & 1 != 0 { RO_BASE } else { DATA_BASE };
+                    self.wr(TY_PTR, d, (base + a as u64) as u128)?;
+                }
+                OP_FUNCADDR => self.wr(TY_PTR, d, (FUNC_BASE + a as u64 * 16) as u128)?,
+                OP_LOAD => {
+                    let p = self.rd(TY_PTR, a)? as u64;
+                    let v = self.read(p + b as u64, size(ty))?;
+                    self.wr(ty, d, v)?;
+                }
+                OP_STORE => {
+                    let p = self.rd(TY_PTR, d)? as u64;
+                    let v = self.rd(ty, a)?;
+                    self.write(p + b as u64, size(ty), v & mask(ty))?;
+                }
+                OP_MEMCPY => {
+                    let (dp, sp) = (self.rd(TY_PTR, d)? as u64, self.rd(TY_PTR, a)? as u64);
+                    self.copy(dp, sp, b as usize)?;
+                }
+                OP_PTRIDX => {
+                    let (p, i) = (self.rd(TY_PTR, a)?, self.rd(TY_I64, b)?);
+                    self.wr(TY_I64, d, p.wrapping_add(i << sub))?;
+                }
+                OP_ADD..=OP_SREM => {
+                    let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
+                    let v = self.arith(op.code, ty, x, y)?;
+                    self.wr(ty, d, v)?;
+                }
+                OP_ADDI..=OP_ASHRI => {
+                    let x = self.rd(ty, a)?;
+                    let code = [OP_ADD, OP_SUB, OP_AND, OP_OR, OP_SHL, OP_LSHR, OP_ASHR][(op.code - OP_ADDI) as usize];
+                    let v = self.arith(code, ty, x, b as u128)?;
+                    self.wr(ty, d, v)?;
+                }
+                OP_NEG => {
+                    let x = self.rd(ty, a)?;
+                    self.wr(ty, d, x.wrapping_neg())?;
+                }
+                OP_NOT => {
+                    let x = self.rd(ty, a)?;
+                    self.wr(ty, d, !x)?;
+                }
+                OP_ZEXT => {
+                    let x = self.rd(sub, a)?;
+                    self.wr(ty, d, x)?;
+                }
+                OP_SEXT => {
+                    let x = self.rd(sub, a)?;
+                    self.wr(ty, d, sext(x, sub) as u128)?;
+                }
+                OP_TRUNC => {
+                    let x = self.rd(TY_I128, a)?;
+                    self.wr(ty, d, x)?;
+                }
+                OP_ADDOVF_U..=OP_MULOVF_S => {
+                    let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
+                    let (v, o) = ovf(op.code, ty, x, y);
+                    self.wr(ty, d, v)?;
+                    self.wr(TY_I8, d + size(ty) as u32, o as u128)?;
+                }
+                OP_ICMP_EQ..=OP_ICMP_SLE => {
+                    let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
+                    self.wr(TY_I8, d, icmp(op.code - OP_ICMP_EQ, ty, x, y) as u128)?;
+                }
+                OP_FADD..=OP_FSQRT | OP_FCMP_EQ..=OP_FPTRUNC => self.float(op)?,
+                OP_BR => pc = self.block_pc(a),
+                OP_JMPNZ | OP_JMPZ => {
+                    let c = self.rd(TY_I8, a)?;
+                    if (c != 0) == (op.code == OP_JMPNZ) {
+                        pc = self.block_pc(b);
+                    }
+                }
+                OP_JMP_EQ..=OP_JMP_SLE => {
+                    let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
+                    if icmp(op.code - OP_JMP_EQ, ty, x, y) {
+                        pc = self.block_pc(d);
+                    }
+                }
+                OP_RET | OP_RETI => {
+                    if op.code == OP_RETI {
+                        let v = self.rd(ty, a)?;
+                        self.x[0] = v as u64;
+                        self.x[1] = (v >> 64) as u64;
+                    }
+                    self.sp = self.fp + 16;
+                    match stack.pop() {
+                        Some(fr) => {
+                            pc = fr.ret_pc;
+                            self.fp = self.read(self.sp - 16, 8)? as u64;
+                            debug_assert_eq!(self.sp, fr.caller_sp);
+                        }
+                        None => return Ok((self.x[0], self.x[1])),
+                    }
+                }
+                OP_TRAP => return Err("const eval: the evaluation panicked or aborted".into()),
+                OP_PARAM => {
+                    let v = self.x[sub as usize] as u128 | (self.x[sub as usize + 1] as u128) << 64;
+                    self.wr(ty, d, v)?;
+                }
+                OP_PARAMF => self.wr(ty, d, self.f[sub as usize] as u128)?,
+                OP_ARG | OP_ARGS => {
+                    let v = self.rd(ty, a)?;
+                    let v = if op.code == OP_ARGS { sext(v, ty) as u128 } else { v };
+                    self.x[sub as usize] = v as u64;
+                    if ty == TY_I128 {
+                        self.x[sub as usize + 1] = (v >> 64) as u64;
+                    }
+                }
+                OP_ARGF => self.f[sub as usize] = self.rd(ty, a)? as u64,
+                OP_CALL | OP_CALLIND => {
+                    let callee = if op.code == OP_CALL {
+                        a
+                    } else {
+                        let p = self.rd(TY_PTR, a)? as u64;
+                        if p < FUNC_BASE || (p - FUNC_BASE) % 16 != 0 {
+                            return Err(format!("const eval: indirect call of {p:#x}"));
+                        }
+                        ((p - FUNC_BASE) / 16) as u32
+                    };
+                    // `stp x29, x30, [sp, -16]!` happens in the callee's prologue; save x29 where it would be.
+                    self.write(self.sp - 16, 8, self.fp as u128)?;
+                    stack.push(Frame { ret_pc: pc, caller_sp: self.sp });
+                    if stack.len() > 10_000 {
+                        return Err("const eval: call depth".into());
+                    }
+                    pc = self.func_pc(callee)?;
+                }
+                OP_CALLEXT => self.ext(a)?,
+                OP_RETVAL => {
+                    let v = self.x[0] as u128 | (self.x[1] as u128) << 64;
+                    self.wr(ty, d, v)?;
+                }
+                OP_RETVALF => self.wr(ty, d, self.f[0] as u128)?,
+                OP_ARGSTK => {
+                    let v = self.rd(ty, a)?;
+                    let n = if ty == TY_I128 { 16 } else { 8 };
+                    self.write(self.sp + b as u64, n, v)?;
+                }
+                OP_PARAMSTK => {
+                    let v = self.read(self.fp + a as u64, size(ty))?;
+                    self.wr(ty, d, v)?;
+                }
+                OP_ATOMIC_LOAD => {
+                    let p = self.rd(TY_PTR, a)? as u64;
+                    let v = self.read(p, size(ty))?;
+                    self.wr(ty, d, v)?;
+                }
+                OP_ATOMIC_STORE => {
+                    let p = self.rd(TY_PTR, d)? as u64;
+                    let v = self.rd(ty, a)?;
+                    self.write(p, size(ty), v)?;
+                }
+                OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => {
+                    let p = self.rd(TY_PTR, a)? as u64;
+                    let (old, x) = (self.read(p, size(ty))?, self.rd(ty, b)?);
+                    let new = match op.code {
+                        OP_ATOMIC_XCHG => x,
+                        OP_FETCH_ADD => old.wrapping_add(x),
+                        OP_FETCH_SUB => old.wrapping_sub(x),
+                        OP_FETCH_AND => old & x,
+                        OP_FETCH_OR => old | x,
+                        OP_FETCH_XOR => old ^ x,
+                        OP_FETCH_NAND => !(old & x),
+                        OP_FETCH_SMAX => {
+                            if sext(old, ty) >= sext(x, ty) {
+                                old
+                            } else {
+                                x
+                            }
+                        }
+                        OP_FETCH_SMIN => {
+                            if sext(old, ty) <= sext(x, ty) {
+                                old
+                            } else {
+                                x
+                            }
+                        }
+                        OP_FETCH_UMAX => old.max(x),
+                        _ => old.min(x),
+                    };
+                    self.write(p, size(ty), new & mask(ty))?;
+                    self.wr(ty, d, old)?;
+                }
+                OP_ATOMIC_CAS => {
+                    let p = self.rd(TY_PTR, a)? as u64;
+                    let (exp, new) = (self.rd(ty, b)?, self.rd(ty, b + size(ty) as u32)?);
+                    let old = self.read(p, size(ty))?;
+                    if old == exp {
+                        self.write(p, size(ty), new)?;
+                    }
+                    self.wr(ty, d, old)?;
+                    self.wr(TY_I8, d + size(ty) as u32, (old == exp) as u128)?;
+                }
+                c => return Err(format!("const eval: opcode {c} is not supported")),
+            }
+        }
+    }
+
+    fn arith(&self, code: u8, ty: u8, x: u128, y: u128) -> R<u128> {
+        let bits = size(ty) as u32 * 8;
+        let m = mask(ty);
+        Ok(match code {
+            OP_ADD => x.wrapping_add(y),
+            OP_SUB => x.wrapping_sub(y),
+            OP_MUL => x.wrapping_mul(y),
+            OP_AND => x & y,
+            OP_OR => x | y,
+            OP_XOR => x ^ y,
+            OP_SHL | OP_LSHR | OP_ASHR => {
+                let s = (y & m) as u32;
+                if s >= bits {
+                    return Err("const eval: shift amount out of range".into());
+                }
+                match code {
+                    OP_SHL => x << s,
+                    OP_LSHR => (x & m) >> s,
+                    _ => (sext(x, ty) >> s) as u128,
+                }
+            }
+            _ => {
+                if y & m == 0 {
+                    return Err("const eval: division by zero".into());
+                }
+                match code {
+                    OP_UDIV => (x & m) / (y & m),
+                    OP_UREM => (x & m) % (y & m),
+                    OP_SDIV => sext(x, ty).wrapping_div(sext(y, ty)) as u128,
+                    _ => sext(x, ty).wrapping_rem(sext(y, ty)) as u128,
+                }
+            }
+        } & m)
+    }
+
+    fn float(&mut self, op: Op) -> R<()> {
+        let (ty, d, a, b, sub) = (op.ty, op.d, op.a, op.b, (op.flags & 7) as u8);
+        let f64_of = |s: &mut Self, t: u8, slot: u32| -> R<f64> {
+            let v = s.rd(t, slot)?;
+            Ok(if t == TY_F32 { f32::from_bits(v as u32) as f64 } else { f64::from_bits(v as u64) })
+        };
+        let bits_of =
+            |t: u8, v: f64| -> u128 { if t == TY_F32 { (v as f32).to_bits() as u128 } else { v.to_bits() as u128 } };
+        match op.code {
+            OP_FADD..=OP_FDIV => {
+                let (x, y) = (f64_of(self, ty, a)?, f64_of(self, ty, b)?);
+                let r = if ty == TY_F32 {
+                    let (x, y) = (x as f32, y as f32);
+                    (match op.code {
+                        OP_FADD => x + y,
+                        OP_FSUB => x - y,
+                        OP_FMUL => x * y,
+                        _ => x / y,
+                    }) as f64
+                } else {
+                    match op.code {
+                        OP_FADD => x + y,
+                        OP_FSUB => x - y,
+                        OP_FMUL => x * y,
+                        _ => x / y,
+                    }
+                };
+                self.wr(ty, d, bits_of(ty, r))?;
+            }
+            OP_FNEG => {
+                let v = self.rd(ty, a)?;
+                self.wr(ty, d, v ^ if ty == TY_F32 { 1 << 31 } else { 1 << 63 })?;
+            }
+            OP_FSQRT => {
+                let x = f64_of(self, ty, a)?;
+                let r = if ty == TY_F32 { (x as f32).sqrt() as f64 } else { x.sqrt() };
+                self.wr(ty, d, bits_of(ty, r))?;
+            }
+            OP_FCMP_EQ..=OP_FCMP_GE => {
+                let (x, y) = (f64_of(self, ty, a)?, f64_of(self, ty, b)?);
+                let r = match op.code {
+                    OP_FCMP_EQ => x == y,
+                    OP_FCMP_NE => x != y,
+                    OP_FCMP_LT => x < y,
+                    OP_FCMP_LE => x <= y,
+                    OP_FCMP_GT => x > y,
+                    _ => x >= y,
+                };
+                self.wr(TY_I8, d, r as u128)?;
+            }
+            OP_SITOFP | OP_UITOFP => {
+                let v = self.rd(sub, a)?;
+                let x = if op.code == OP_SITOFP { sext(v, sub) as f64 } else { v as f64 };
+                let r = if ty == TY_F32 {
+                    (if op.code == OP_SITOFP { sext(v, sub) as f32 } else { v as f32 }).to_bits() as u128
+                } else {
+                    x.to_bits() as u128
+                };
+                self.wr(ty, d, r)?;
+            }
+            OP_FPTOSI | OP_FPTOUI => {
+                let x = f64_of(self, if sub == 0 { TY_F32 } else { TY_F64 }, a)?;
+                let bits = size(ty) as u32 * 8;
+                let r = if op.code == OP_FPTOSI {
+                    let (lo, hi) = (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1) - 1.0);
+                    if x.is_nan() { 0 } else { x.clamp(lo, hi) as i128 as u128 }
+                } else if x.is_nan() {
+                    0
+                } else {
+                    x.clamp(0.0, 2f64.powi(bits as i32) - 1.0) as u128
+                };
+                self.wr(ty, d, r)?;
+            }
+            OP_FPEXT => {
+                let x = f64_of(self, TY_F32, a)?;
+                self.wr(TY_F64, d, x.to_bits() as u128)?;
+            }
+            _ => {
+                let x = f64_of(self, TY_F64, a)?;
+                self.wr(TY_F32, d, (x as f32).to_bits() as u128)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The libSystem calls lowering emits for memory intrinsics.
+    fn ext(&mut self, imp: u32) -> R<()> {
+        let name = self.m.imports.get(imp as usize).cloned().unwrap_or_default();
+        let (a0, a1, a2) = (self.x[0], self.x[1], self.x[2]);
+        match name.as_str() {
+            "_memcpy" | "_memmove" => {
+                self.copy(a0, a1, a2 as usize)?;
+                self.x[0] = a0;
+            }
+            "_memset" => {
+                for i in 0..a2 {
+                    self.write(a0 + i, 1, a1 as u8 as u128)?;
+                }
+                self.x[0] = a0;
+            }
+            "_memcmp" | "_bcmp" => {
+                let mut r = 0i64;
+                for i in 0..a2 {
+                    let (x, y) = (self.read(a0 + i, 1)? as u8, self.read(a1 + i, 1)? as u8);
+                    if x != y {
+                        r = x as i64 - y as i64;
+                        break;
+                    }
+                }
+                self.x[0] = r as u64;
+            }
+            _ => return Err(format!("const eval: call of `{name}`")),
+        }
+        Ok(())
+    }
+
+    /// Reads `n` bytes at a fake address (the result of a const that returns by pointer).
+    pub fn bytes(&mut self, addr: u64, n: usize) -> R<Vec<u8>> {
+        (0..n).map(|i| self.read(addr + i as u64, 1).map(|b| b as u8)).collect()
+    }
+
+    /// A scratch object on the stack below the current frame (for an sret result).
+    pub fn alloc_stack(&mut self, n: usize) -> u64 {
+        self.sp -= (n as u64 + 15) & !15;
+        self.sp
+    }
+}
+
+fn ovf(code: u8, ty: u8, x: u128, y: u128) -> (u128, bool) {
+    let m = mask(ty);
+    let (ux, uy) = (x & m, y & m);
+    let (sx, sy) = (sext(x, ty), sext(y, ty));
+    let bits = size(ty) as u32 * 8;
+    let smin = -(1i128 << (bits - 1));
+    let smax = (1i128 << (bits - 1)) - 1;
+    let (v, o) = match code {
+        OP_ADDOVF_U => (ux + uy, ux + uy > m),
+        OP_SUBOVF_U => (ux.wrapping_sub(uy), uy > ux),
+        OP_MULOVF_U => {
+            let r = ux.checked_mul(uy);
+            (ux.wrapping_mul(uy), r.is_none_or(|r| r > m))
+        }
+        OP_ADDOVF_S => {
+            let r = sx + sy;
+            (r as u128, r < smin || r > smax)
+        }
+        OP_SUBOVF_S => {
+            let r = sx - sy;
+            (r as u128, r < smin || r > smax)
+        }
+        _ => match sx.checked_mul(sy) {
+            Some(r) => (r as u128, r < smin || r > smax),
+            None => (sx.wrapping_mul(sy) as u128, true),
+        },
+    };
+    (v & m, o)
+}
+
+/// `k`: eq, ne, ult, ule, slt, sle.
+fn icmp(k: u8, ty: u8, x: u128, y: u128) -> bool {
+    let m = mask(ty);
+    match k {
+        0 => x & m == y & m,
+        1 => x & m != y & m,
+        2 => x & m < y & m,
+        3 => x & m <= y & m,
+        4 => sext(x, ty) < sext(y, ty),
+        _ => sext(x, ty) <= sext(y, ty),
+    }
+}

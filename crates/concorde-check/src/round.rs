@@ -25,7 +25,9 @@ impl<'w> Chk<'w> {
             let env = s.env_of_def(def);
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
-            if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
+            if b.ret_override != 0 {
+                ret = b.ret_override;
+            } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
                 ret = sig;
                 if s.tcx.flags(sig) & tf::HAS_PROJ != 0 {
                     let sol = s.normalize(sig, env);
@@ -116,6 +118,7 @@ impl<'w> Chk<'w> {
             has_break: vec![false; nn],
             phase: 0,
             const_seen: false,
+            const_vars: vec![],
             closure_count: FxMap::default(),
             closure_path: FxMap::default(),
             probe_ambiguous: false,
@@ -218,6 +221,12 @@ impl<'w> Chk<'w> {
         total += self.rounds();
         self.stats.fallback_phases = 2;
         self.stats.rounds_total = total;
+        // Const variables nothing determined are the error const again (no const inference beyond unification).
+        for v in std::mem::take(&mut self.const_vars) {
+            if self.inf.ivar[v as usize] == concorde_ty::consts::UNSET {
+                self.inf.ivar[v as usize] = self.error_const();
+            }
+        }
         for p in &self.pend {
             if p.alive {
                 self.stats.stuck[p.kind as usize] += 1;

@@ -78,6 +78,19 @@ impl Infer {
         t
     }
 
+    /// Follows the bindings of a const variable.
+    fn shallow_const(&self, tcx: &Tcx, mut c: u32) -> u32 {
+        for _ in 0..64 {
+            match tcx.list(c & !CONST_TAG) {
+                &[ck::INFER, v, ..] if self.ivar.get(v as usize).is_some_and(|&b| b != UNSET) => {
+                    c = self.ivar[v as usize]
+                }
+                _ => break,
+            }
+        }
+        c
+    }
+
     pub fn resolve(&self, tcx: &mut Tcx, t: u32) -> u32 {
         tcx.resolve(t, &self.ivar)
     }
@@ -167,9 +180,32 @@ impl Infer {
         }
         if (p ^ t) & CONST_TAG != 0 {
             let (c, o) = if p & CONST_TAG != 0 { (p, t) } else { (t, p) };
-            return tcx.list(c & !CONST_TAG).first().is_none_or(|&k| k == ck::ERROR) || tcx.kind(o) == tk::ERROR;
+            return tcx.list(c & !CONST_TAG).first().is_none_or(|&k| k == ck::ERROR || k == ck::INFER)
+                || tcx.kind(o) == tk::ERROR;
         }
         if p & CONST_TAG != 0 {
+            // Const variables: follow bindings, bind an unbound one (not to an error const).
+            let (p, t) = (self.shallow_const(tcx, p), self.shallow_const(tcx, t));
+            if p == t {
+                return true;
+            }
+            let var = |c: u32| match tcx.list(c & !CONST_TAG) {
+                &[ck::INFER, v, ..] => Some(v),
+                _ => None,
+            };
+            let is_err = |c: u32| tcx.list(c & !CONST_TAG).first().is_none_or(|&k| k == ck::ERROR);
+            match (var(p), var(t)) {
+                (Some(v), _) if !is_err(t) => {
+                    self.ivar[v as usize] = t;
+                    return true;
+                }
+                (_, Some(v)) if !is_err(p) => {
+                    self.ivar[v as usize] = p;
+                    return true;
+                }
+                (Some(_), _) | (_, Some(_)) => return true,
+                _ => {}
+            }
             let (pc, tc) = (tcx.list(p & !CONST_TAG), tcx.list(t & !CONST_TAG));
             return pc.is_empty()
                 || tc.is_empty()

@@ -105,6 +105,28 @@ type the oracle's mono items use. Add it.
      resume
    - std's `rust_eh_personality`, which we compile anyway
 
+### What is implemented (2026-12-10)
+
+- **Checks call the real `core::panicking` lang items** (`panic_const::panic_const_add_overflow` and the rest of
+  that family, `panic_bounds_check(index, len)`), from one cold block per check site (`panic.rs`), with the site's
+  `Location`. `core::panicking::panic_fmt` is compiled like any code; its `extern "Rust"` `panic_impl` is a call of
+  the program's `#[panic_handler]` fn.
+- **`#[track_caller]`** (`caller.rs`): an instance of a tracking fn takes a hidden last `&'static Location`
+  argument. A call passes the caller's own one when the caller tracks too, else a `Location` constant (data image,
+  file name pointer rebased) for the call site: rustc's `caller_location_span`, i.e. the first token of the outermost
+  macro call that made the node (hygiene marks), else the node itself; method calls start at the method name.
+  Inside a tracking fn every location (checks, `Location::caller()`) is the incoming one. File names are rustc's:
+  std sources as `/rustc/<commit>/library/..`, the user's root file as named on the command line. Reifying or
+  putting a tracking fn in a vtable needs a shim and is reported as unsupported for now.
+- **`format_args!`** (`fmt.rs`) builds 1.99's `fmt::Arguments`: a literal-only template is the `&'static str`
+  representation; otherwise the byte template (pieces, `0xC0` placeholders with flags, width and precision, counts
+  by index) and one `rt::Argument` per placeholder (a borrow plus `<T as Trait>::fmt`), then the `usize` counts.
+- **Compile-time consts for types** (`ceval.rs`, `interp.rs`): array lengths that name a const item, anonymous
+  count expressions (`[x; size_of::<usize>()]`) and array lengths in signatures (`[u8; size_of::<Self>()]`) are
+  evaluated by lowering the initializer (and its callees) into a scratch module and running it with a CPU IR
+  interpreter. `mono` replaces such lengths by their values. Const parameters used as values read the instance's
+  arguments.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,

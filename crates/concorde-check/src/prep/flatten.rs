@@ -78,7 +78,9 @@ impl<'a> Flattener<'a> {
                 let end = s
                     .char_indices()
                     .find(|&(i, ch)| {
-                        ch.is_ascii_alphabetic() && !(matches!(ch, 'e' | 'E') && s[i + 1..].starts_with(|d: char| d.is_ascii_digit() || d == '-' || d == '+'))
+                        ch.is_ascii_alphabetic()
+                            && !(matches!(ch, 'e' | 'E')
+                                && s[i + 1..].starts_with(|d: char| d.is_ascii_digit() || d == '-' || d == '+'))
                     })
                     .map_or(s.len(), |x| x.0);
                 s[..end].parse::<f64>().unwrap_or(f64::NAN).to_bits()
@@ -158,6 +160,10 @@ impl<'a> Flattener<'a> {
     /// Emits the arena node `i` under `parent`; returns whether something was emitted.
     pub fn emit(&mut self, i: usize, parent: u32) {
         let ex = self.ex;
+        // Stripped by `#[cfg]` (a statement, an arm, a field initializer, ..).
+        if ex.dead.get(i).is_some_and(|&d| d != 0) {
+            return;
+        }
         let a = &ex.arena;
         let kd = a.kind(i);
         if kd == xk::STMT_MACRO && self.mentions(i, "assert_unsafe_precondition") {

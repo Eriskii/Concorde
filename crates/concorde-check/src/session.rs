@@ -41,6 +41,20 @@ impl<'w> Session<'w> {
         }
     }
 
+    /// Checks one body as its own wave and returns the result without recording it under its def (an anonymous
+    /// const of a signature, whose `def` is the fn it belongs to).
+    pub fn check_detached(&mut self, tcx: &mut Tcx, body: crate::ast::Body) -> TypedBody {
+        let t = std::mem::replace(tcx, self.spare.take().expect("spare interner"));
+        let solver = Solver::new(self.w, t);
+        let mut chk = Chk::new(self.f, self.w, solver, &self.lang, vec![&body]);
+        chk.run();
+        let mut out = chk.typed();
+        let solver = chk.into_solver();
+        self.spare = Some(std::mem::replace(tcx, solver.tcx));
+        self.waves += 1;
+        out.pop().unwrap_or_default()
+    }
+
     /// Checks `bodies` (prepared) as one wave over `tcx` (the interner all type ids live in) and records the results.
     pub fn check(&mut self, tcx: &mut Tcx, bodies: Vec<crate::ast::Body>) {
         if bodies.is_empty() {

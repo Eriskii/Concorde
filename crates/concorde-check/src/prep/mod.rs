@@ -10,8 +10,7 @@ use crate::ast::{Body, NONE, k};
 use crate::facts::Facts;
 use concorde_expand::syntax_glue::Syn;
 use concorde_front::World;
-use concorde_lex::sym::{KW_SELF_LOWER, KW_SUPER};
-use concorde_resolve::consts::{NS_VALUE, dk, res};
+use concorde_resolve::consts::{NS_VALUE, dk, res, seg};
 use concorde_resolve::query::Query;
 use concorde_ty::dump::{Dump, OracleItems};
 use concorde_ty::solve_cpu::{Tcx, World as SWorld};
@@ -87,6 +86,8 @@ fn ms(t: std::time::Instant) -> f64 {
 /// Everything `prepare_defs` needs to find a fn's arena nodes again and parse more bodies (built once).
 pub struct BodySrc {
     pub fn_by_tok: HashMap<u32, u32>,
+    /// First token of each `macro` (2.0) definition -> its module container (built on first use).
+    pub macro_scope: HashMap<u32, u32>,
     pub syn: Syn,
     pub n_file_toks: u32,
     pub base_len: u32,
@@ -102,7 +103,13 @@ impl BodySrc {
             }
         }
         let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
-        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, n_file_toks, base_len: ex.src.base.len() as u32 })
+        Ok(BodySrc {
+            fn_by_tok,
+            macro_scope: HashMap::new(),
+            syn: Syn::new(8)?,
+            n_file_toks,
+            base_len: ex.src.base.len() as u32,
+        })
     }
 }
 
@@ -117,6 +124,7 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
     let mut facts = facts_build::facts(dump, &sworld, &w.resolved, &w.corpus);
     ctor_sigs(&facts, &mut sworld, &mut tcx);
     synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx);
+    synth::anon_array_lens(dump, &mut sworld, &mut tcx);
     st.ms.push(("tables", ms(t)));
     let t = std::time::Instant::now();
     facts_build::scope_traits_all(&mut facts, &w.resolved, &sworld, dump);
@@ -178,19 +186,53 @@ pub fn prepare_defs(
     let mut bodies = vec![];
     for &(d, fnode, leaf) in &picked {
         let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
-        let b = if is_const { flatten::flatten_const(ex, fnode, leaf, d) } else { flatten::flatten_fn(ex, fnode, leaf, d) };
+        let b =
+            if is_const { flatten::flatten_const(ex, fnode, leaf, d) } else { flatten::flatten_fn(ex, fnode, leaf, d) };
         if let Some(b) = b {
             bodies.push(b);
         }
     }
-    resolve_bodies(w, dump, facts, sworld, &mut bodies)?;
+    resolve_bodies(ex, w, dump, src, facts, sworld, &mut bodies)?;
     Ok(bodies)
+}
+
+/// The anonymous const at the `ARRAY_LEN` node `len` (a node of the header arena) in the signature of fn `owner`,
+/// parsed, expanded, flattened and resolved as `fn() -> usize { expr }` with `owner`'s scope and generics.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_sig_const(
+    ex: &mut concorde_expand::driver::Expander,
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    src: &mut BodySrc,
+    facts: &Facts,
+    sworld: &SWorld,
+    owner: u32,
+    len: u32,
+) -> Result<Option<Body>, String> {
+    let node = sworld.defs[owner as usize].node;
+    let ast = &w.corpus.parsed.ast;
+    let (ftl, ltl) = (ast.tok_lo.as_slice()[node as usize], ast.tok_lo.as_slice()[len as usize]);
+    let Some(&fnode) = src.fn_by_tok.get(&ftl) else { return Ok(None) };
+    let a = &ex.arena;
+    let Some(leaf) = (fnode as usize..a.end(fnode as usize)).find(|&i| a.kind(i) == k::ARRAY_LEN && a.tok_lo[i] == ltl)
+    else {
+        return Ok(None);
+    };
+    ex.expand_bodies(&mut src.syn, &[leaf as u32])?;
+    let Some(mut b) = flatten::flatten_const(ex, fnode, leaf as u32, owner) else { return Ok(None) };
+    b.ret_override = concorde_ty::consts::ty::UINT0 + 5;
+    let mut one = [b];
+    resolve_bodies(ex, w, dump, src, facts, sworld, &mut one)?;
+    let [b] = one;
+    Ok(Some(b))
 }
 
 /// Query batches 1 and 2: identifier patterns that name items, then every other path of the bodies.
 fn resolve_bodies(
+    ex: &concorde_expand::driver::Expander,
     w: &WorldRefs<'_>,
     dump: &Dump<'_>,
+    src: &mut BodySrc,
     facts: &Facts,
     sworld: &SWorld,
     bodies: &mut [Body],
@@ -199,7 +241,7 @@ fn resolve_bodies(
     // A body with items resolves in its `{block}` module; `self::` and `super::` still start at the enclosing module.
     let scope_of = |d: u32| facts.scope_of(d);
     let scope_for = |d: u32, first: u32| {
-        if first == KW_SELF_LOWER || first == KW_SUPER { dump.defs[d as usize].module } else { facts.scope_of(d) }
+        if first == seg::SELF_MOD || first == seg::SUPER { dump.defs[d as usize].module } else { facts.scope_of(d) }
     };
     let mut q1: Vec<Query> = vec![];
     let mut q1_at: Vec<(usize, u32)> = vec![];
@@ -242,7 +284,27 @@ fn resolve_bodies(
             b.res[n as usize] = r;
         }
     }
-    let r2 = w.resolved.query(&w.ctx, &arena, &q2)?;
+    let mut r2 = w.resolved.query(&w.ctx, &arena, &q2)?;
+    // Batch 3: a path a `macro` (2.0) wrote that is not found where the body is resolves at the macro's definition
+    // (def-site hygiene: `const_eval_select(..)` inside `const_eval_select!`).
+    let mut q3: Vec<Query> = vec![];
+    let mut q3_at: Vec<usize> = vec![];
+    for (i, &(bi, n)) in q2_at.iter().enumerate() {
+        if (r2[i].res == 0 || res::class(r2[i].res) == res::ERR) && bodies[bi].res[n as usize] == 0 {
+            if let Some(scope) = def_site_scope(ex, w, dump, src, bodies[bi].tok[n as usize]) {
+                q3.push(Query { scope, ..q2[i].clone() });
+                q3_at.push(i);
+            }
+        }
+    }
+    if !q3.is_empty() {
+        let r3 = w.resolved.query(&w.ctx, &arena, &q3)?;
+        for (j, &i) in q3_at.iter().enumerate() {
+            if r3[j].res != 0 && res::class(r3[j].res) != res::ERR {
+                r2[i] = r3[j];
+            }
+        }
+    }
     for (i, &(bi, n)) in q2_at.iter().enumerate() {
         let b = &mut bodies[bi];
         if b.res[n as usize] == 0 {
@@ -251,6 +313,38 @@ fn resolve_bodies(
         }
     }
     Ok(())
+}
+
+/// The module container of the `macro` (2.0) whose definition made token `tok` (its innermost opaque mark).
+fn def_site_scope(
+    ex: &concorde_expand::driver::Expander,
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    src: &mut BodySrc,
+    tok: u32,
+) -> Option<u32> {
+    let mut c = *ex.toks.ctx.get(tok as usize)?;
+    let mut m = None;
+    for _ in 0..256 {
+        if c == 0 {
+            break;
+        }
+        let d = ex.hyg.ctx[c as usize];
+        if d.transp == concorde_expand::hygiene::TRANSP_OPAQUE {
+            m = ex.hyg.expn.get(d.expn as usize).map(|x| x.macro_id);
+            break;
+        }
+        c = d.parent;
+    }
+    let def_node = ex.macros.get(m? as usize)?.def_node;
+    let key = *ex.arena.tok_lo.get(def_node as usize)?;
+    if src.macro_scope.is_empty() {
+        let tl = w.corpus.parsed.ast.tok_lo.as_slice();
+        for d in dump.defs.iter().filter(|d| d.kind == dk::MACRO && d.node != NONE) {
+            src.macro_scope.insert(tl[d.node as usize], d.module);
+        }
+    }
+    src.macro_scope.get(&key).copied()
 }
 
 /// `items`: `(crate name, oracle items.txt text)` for the impl numbering; `strip`: the rust-src prefix to remove from
@@ -268,7 +362,12 @@ pub fn prepare(
     let mut defs = vec![];
     let mut paths = vec![];
     for pth in want {
-        match p.facts.by_path.get(pth).and_then(|d| d.iter().find(|&&d| matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN))) {
+        match p
+            .facts
+            .by_path
+            .get(pth)
+            .and_then(|d| d.iter().find(|&&d| matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN)))
+        {
             Some(&d) => {
                 defs.push(d);
                 paths.push(pth.clone());

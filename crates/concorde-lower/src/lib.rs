@@ -3,15 +3,16 @@
 //! * `cx`: global state (layouts, instance table, worklist, rodata).
 //! * `ty`: type queries over the solver's interner (substitution, normalization, layout classes, drop needs).
 //! * `fx`: per-function state (frame, places, loads and stores, scopes and drop flags).
-//! * `expr*`, `pat`, `call`, `closure`, `drop`, `dynobj`, `panic`: the lowering of the typed tree.
-//!
-//! Panics (M1 temporary mode): every panic path (overflow, bounds, division, `core::panicking::*`, diverging core fns)
-//! calls the program's `#[panic_handler]` with a zeroed `PanicInfo` and then traps. `LOWER.md` phase 1 replaces this.
+//! * `expr*`, `pat`, `call`, `closure`, `drop`, `dynobj`: the lowering of the typed tree.
+//! * `caller`, `panic`: `#[track_caller]` locations and the panics of checks (real `core::panicking`, into the
+//!   program's `#[panic_handler]`).
 
 pub mod abi;
 pub mod adt;
 pub mod aggr;
 pub mod call;
+pub mod caller;
+pub mod ceval;
 pub mod closure;
 pub mod cx;
 pub mod drop;
@@ -20,8 +21,10 @@ pub mod expr;
 pub mod expr_cast;
 pub mod expr_ctl;
 pub mod expr_ops;
+pub mod fmt;
 pub mod fx;
 pub mod inst;
+pub mod interp;
 pub mod intrinsics;
 pub mod intrinsics_bits;
 pub mod item;

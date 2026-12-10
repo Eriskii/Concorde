@@ -32,6 +32,8 @@ pub mod kind {
     pub const CTOR: u8 = 3;
     /// `FnOnce::call_once` of a fn pointer / fn item / closure by pointer (shims for vtables).
     pub const ONCE: u8 = 4;
+    /// An anonymous const (`[x; size_of::<usize>()]`): `def` = the owner fn, `args` = `[node, owner's args..]`.
+    pub const ANON_CONST: u8 = 5;
 }
 
 impl Key {
@@ -46,6 +48,8 @@ pub struct Env<'a> {
     pub dump: &'a Dump<'a>,
     pub tcx: Tcx,
     pub user_krate: u32,
+    /// The user's root file as named on the command line.
+    pub user_file: String,
 }
 
 #[derive(Default)]
@@ -86,8 +90,14 @@ pub fn lower_program<'a>(
         statics: FxMap::default(),
         static_list: vec![],
         user_krate: env.user_krate,
-        panic_fn: None,
-        panic_info: None,
+        user_file: env.user_file,
+        panic_handler: None,
+        tc: FxMap::default(),
+        locs: HashMap::new(),
+        line_starts: FxMap::default(),
+        const_vals: HashMap::new(),
+        evald: FxMap::default(),
+        sig_consts: FxMap::default(),
         bodies: 0,
         check_ms: 0.0,
     };
@@ -96,10 +106,7 @@ pub fn lower_program<'a>(
     let ph = (0..cx.w.defs.len() as u32).find(|&d| {
         cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && cx.has_attr(d, "panic_handler")
     });
-    if let Some(p) = ph {
-        let id = cx.func_id(&mut m, Key::item(p, vec![]));
-        cx.panic_fn = Some(id.0);
-    }
+    cx.panic_handler = ph;
     let entry = cx.func_id(&mut m, Key::item(main, vec![]));
     m.entry_func = entry.0;
     let mut qi = 0;
@@ -161,7 +168,10 @@ pub fn lower_program<'a>(
 fn describe(cx: &Cx, key: &Key) -> String {
     match key.kind {
         kind::DROP => format!("drop glue #{}", key.def),
-        kind::CLOSURE => format!("closure #{}", key.def),
+        kind::CLOSURE => match cx.sess.closures.get(&key.def) {
+            Some(&(owner, _)) => format!("closure #{} in {}", key.def, cx.path(owner)),
+            None => format!("closure #{}", key.def),
+        },
         _ => cx.path(key.def),
     }
 }

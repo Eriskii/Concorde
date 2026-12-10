@@ -71,6 +71,12 @@ impl Cx<'_> {
                     continue;
                 };
                 let key = match self.lc.tcx.solver.resolve_instance(meth, &cargs, 0) {
+                    Instance::Item { def, .. } if self.track_caller(def) => {
+                        return Err(format!(
+                            "vtable slot for the #[track_caller] fn {} (needs a shim)",
+                            self.path(def)
+                        ));
+                    }
                     Instance::Item { def, args } => Some(self.item_key(def, args)),
                     _ => None,
                 };

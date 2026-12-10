@@ -252,7 +252,15 @@ impl Folder for Resolve<'_> {
     }
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
-        if let Some((v, _)) = tcx.as_infer(t) {
+        let v = if t & CONST_TAG != 0 {
+            match tcx.list(t & !CONST_TAG) {
+                &[ck::INFER, v, ..] => Some(v),
+                _ => None,
+            }
+        } else {
+            tcx.as_infer(t).map(|x| x.0)
+        };
+        if let Some(v) = v {
             if let Some(&b) = self.vt.get(v as usize) {
                 if b != UNSET {
                     return Fold::Again(b);

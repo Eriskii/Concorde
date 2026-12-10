@@ -3,7 +3,7 @@
 
 use crate::ast::{NONE, k, lit};
 use crate::cx::{Chk, Pending, is_pat_kind, pk};
-use concorde_ty::consts::{tk, ty};
+use concorde_ty::consts::{ck, tk, ty};
 
 impl Chk<'_> {
     pub fn g(&self, bi: usize, n: u32) -> u32 {
@@ -122,6 +122,49 @@ impl Chk<'_> {
         }
     }
 
+    /// Whether the tuple expression `n` is checked against an expected type: the operand of `return`, the
+    /// initializer of an annotated `let`, or (through block tails and `if` / `match` arms) the tail of a block whose
+    /// tail is coerced.
+    fn tuple_expected(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        let mut c = n;
+        for _ in 0..64 {
+            let mut p = b.parent[c as usize];
+            while p != NONE && b.kind[p as usize] == k::E_PAREN {
+                c = p;
+                p = b.parent[p as usize];
+            }
+            if p == NONE {
+                return false;
+            }
+            match b.kind[p as usize] {
+                k::E_RETURN => return true,
+                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kids(p).last() == Some(&c),
+                k::STMT_EXPR => {
+                    let blk = b.parent[p as usize];
+                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kids(blk).last() != Some(&p) {
+                        return false;
+                    }
+                    if self.tail_coerce[(self.bi[bi].base + blk) as usize] {
+                        return true;
+                    }
+                    c = blk;
+                }
+                // An arm of an `if` (not its condition) or the body of a `match` arm.
+                k::E_IF if b.kids(p).first() != Some(&c) => c = p,
+                k::ARM if b.kids(p).last() == Some(&c) => {
+                    let m = b.parent[p as usize];
+                    if m == NONE {
+                        return false;
+                    }
+                    c = m;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
         self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
         self.stats.created[pk::COERCE as usize] += 1;
@@ -158,7 +201,22 @@ impl Chk<'_> {
             k::STMT_LET => self.gen_let(bi, n),
             k::STMT_EXPR | k::STMT_SEMI => {}
             k::E_TUPLE => {
-                let es: Vec<u32> = kids.iter().map(|&c| tk_(self, c)).collect();
+                // With an expected type (a `return`, a tail coerced to the return type, an annotated `let`), a borrow
+                // element is a coercion site to the expected element type (`return (s, &[], &[])` against
+                // `(&[T], &[U], &[T])`), as in rustc's `check_expr_tuple`; it waits for that type in the first phase.
+                let expected = self.tuple_expected(bi, n);
+                let mut es = vec![];
+                for &c in &kids {
+                    let ct = tk_(self, c);
+                    if expected && b.kind[c as usize] == k::E_REF {
+                        let e = self.fresh();
+                        self.push(Pending { kind: pk::COERCE, body: bi as u32, node: self.g(bi, c), a: ct, b: e, c: 1, seen: 0, alive: true });
+                        self.stats.created[pk::COERCE as usize] += 1;
+                        es.push(e);
+                    } else {
+                        es.push(ct);
+                    }
+                }
                 let tt = self.tuple(&es);
                 self.unify(t, tt)
             }
@@ -177,7 +235,12 @@ impl Chk<'_> {
             }
             k::E_REPEAT => {
                 let e = tk_(self, kids[0]);
-                let len = self.len_const(bi, kids[1]);
+                let mut len = self.len_const(bi, kids[1]);
+                // Any other count is an anonymous const, evaluated by lowering: `[UNEVAL, owner, 0, 2 | node << 2]`.
+                if self.s.tcx.list(len).first().is_none_or(|&x| x == ck::ERROR) {
+                    let owner = self.bi[bi].def;
+                    len = self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | kids[1] << 2]);
+                }
                 let at = self.mk(tk::ARRAY, e, len);
                 self.unify(t, at);
                 let lt = tk_(self, kids[1]);

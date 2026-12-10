@@ -37,6 +37,9 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn block_expr(&mut self, n: u32) -> R<V> {
+        if self.fl(n) & k::F_TRY != 0 {
+            return self.try_block_expr(n);
+        }
         let t = self.nty(n)?;
         let (dst, tl) = self.result_dst(t)?;
         let kids = self.kids(n);
@@ -68,6 +71,37 @@ impl Fx<'_, '_, '_> {
             self.enter(end);
         }
         Ok(self.finish_result(dst, &tl))
+    }
+
+    /// `try { stmts; value }`: `<R as Try>::from_output(value)` (the checker admits no `?` inside).
+    fn try_block_expr(&mut self, n: u32) -> R<V> {
+        let r = self.nty(n)?;
+        let kids = self.kids(n);
+        self.push_scope();
+        let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+        let mut out = V::Zst;
+        for (i, &c) in stmts.iter().enumerate() {
+            if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
+                let e = self.kids(c)[0];
+                let mark = self.temps.len();
+                let val = self.expr_t(e)?;
+                let tr = self.cx.f.def("core::ops::try_trait::Try").ok_or("no core::ops::try_trait::Try")?;
+                let fns = self.cx.w.trait_fns.get(&tr).cloned().unwrap_or_default();
+                let from =
+                    fns.into_iter().find(|&d| self.cx.name_of(d) == "from_output").ok_or("no Try::from_output")?;
+                self.site = n;
+                let v = self.call_def(from, vec![r], vec![val], r)?;
+                // The result must outlive the temporaries of the tail.
+                let tl = self.tl(r)?;
+                let p = self.v_place(v, &tl);
+                self.flush_temps(mark)?;
+                out = self.load_v(p, &tl);
+            } else {
+                self.stmt(c)?;
+            }
+        }
+        self.pop_scope()?;
+        Ok(out)
     }
 
     /// `cond` jumps to `t` when true and `f` when false; the current block ends and a fresh one starts.

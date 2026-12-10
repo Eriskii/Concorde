@@ -152,3 +152,42 @@ fn canon(r: &BodyResult) -> String {
     }
     out
 }
+
+/// A typed body as text (maps in key order), for comparing two runs whose results were imported into equal interners.
+pub fn typed_text(t: &crate::typed::TypedBody) -> String {
+    fn sorted<V: std::fmt::Debug>(m: &concorde_ty::solve_cpu::tcx::FxMap<u32, V>) -> String {
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by_key(|x| *x.0);
+        format!("{v:?}")
+    }
+    format!(
+        "{} {:?} {:?} {:?} {} {} {} {} {:?} {:?} {} {:?}",
+        t.def,
+        t.ty,
+        t.pexp,
+        t.bm,
+        sorted(&t.callee),
+        sorted(&t.adj),
+        sorted(&t.padj),
+        sorted(&t.coerce_to),
+        t.closures,
+        t.params,
+        t.ret,
+        t.unsupported.as_deref().map(no_def_digits)
+    )
+}
+
+/// `s` without the digits after `def` (closure stand-in defs in messages are numbered by a process-wide counter).
+pub fn no_def_digits(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        out.push(c);
+        if s[..=i].ends_with("def") {
+            while it.peek().is_some_and(|x| x.1.is_ascii_digit()) {
+                it.next();
+            }
+        }
+    }
+    out
+}

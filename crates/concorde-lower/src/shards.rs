@@ -5,9 +5,10 @@
 //! threads take shards as they go. The shard count is fixed, not the thread count, and each shard is sequential, so the
 //! merged module is the same on every run.
 //!
-//! What shards share is read-only during phase B: facts, solver world, dump, expander arena, typed bodies. An instance
-//! two shards both need (a generic instance, or a fn both call) is lowered by both, and the merge keeps the first
-//! shard's copy (by canonical key, `canon.rs`); a static both reference exists once.
+//! What shards share is read-only during phase B: facts, solver world, dump, expander arena, typed bodies. A root is
+//! lowered by the shard that owns it only: another shard that calls it declares it without lowering it, and the merge
+//! sends those references to the owner's copy (by canonical key, `canon.rs`). A generic instance two shards both need
+//! is lowered by both, and the merge keeps the first shard's copy; a static both reference exists once.
 
 use crate::R;
 use crate::canon::{Prefix, canon_key};
@@ -49,6 +50,9 @@ struct Job<'a> {
     sess: Session<'a>,
     prov: Provider<'a>,
     phase: &'a Phase<'a>,
+    /// The shard of every root, and this job's index.
+    owners: &'a FxMap<u32, u32>,
+    index: u32,
     roots: Vec<u32>,
     m: ModuleBuf,
 }
@@ -122,6 +126,8 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
         bodies: 0,
         check_ms: 0.0,
         global_alloc: None,
+        owners: Some((j.owners, j.index)),
+        ext_funcs: vec![],
     };
     let mut st = Stats::default();
     let mut dr =
@@ -133,12 +139,16 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     dr.run(&mut cx, &mut m, opts, &mut st)?;
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
-            "[shard] {} roots from {}, setup {t_setup:.1} ms, lowered {} functions ({} stubs, {} panics) in {:.1} ms",
+            "[shard {}] {} roots from {}, setup {t_setup:.1} ms, lowered {} functions ({} ops, {} stubs, {} panics, {} roots \
+             of other shards called) in {:.1} ms",
+            j.index,
             j.roots.len(),
             j.roots.first().map_or(String::new(), |&d| cx.path(d)),
-            cx.queue.len() - base.funcs,
+            st.spans.len(),
+            m.n_ops - base.ops,
             st.stubs.len(),
             st.stubs.iter().filter(|s| s.reason.starts_with("lowerer panicked")).count(),
+            cx.ext_funcs.len(),
             t0.elapsed().as_secs_f64() * 1e3 - t_setup
         );
     }
@@ -158,19 +168,24 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     }
     let mut spans = std::mem::take(&mut st.spans);
     spans.sort_by_key(|sp| sp.fid);
-    let funcs = spans
-        .iter()
-        .map(|sp| FnRec {
-            fid: sp.fid,
-            ops: sp.ops,
-            blocks: sp.blocks,
-            key: key_of
-                .get(sp.fid as usize - base.funcs)
-                .copied()
-                .flatten()
-                .and_then(|k| canon_key(&cx.lc.tcx.solver.tcx, prefix, k)),
-        })
-        .collect();
+    let canon = |f: u32| {
+        key_of.get(f as usize - base.funcs).copied().flatten().and_then(|k| canon_key(&cx.lc.tcx.solver.tcx, prefix, k))
+    };
+    // The lowered functions and, at their places in id order, the other shards' roots this one only declared (no ops
+    // or blocks: they take the end of the previous function's).
+    let mut funcs = Vec::with_capacity(spans.len() + cx.ext_funcs.len());
+    let (mut ext, mut at) = (cx.ext_funcs.iter().peekable(), (base.ops as u32, base.blocks as u32));
+    for sp in &spans {
+        while let Some(&&e) = ext.peek().filter(|e| e.0 < sp.fid) {
+            funcs.push(FnRec { fid: e.0, ops: (at.0, at.0), blocks: (at.1, at.1), key: canon(e.0), ext: true });
+            ext.next();
+        }
+        funcs.push(FnRec { fid: sp.fid, ops: sp.ops, blocks: sp.blocks, key: canon(sp.fid), ext: false });
+        at = (sp.ops.1, sp.blocks.1);
+    }
+    for e in ext {
+        funcs.push(FnRec { fid: e.0, ops: (at.0, at.0), blocks: (at.1, at.1), key: canon(e.0), ext: true });
+    }
     st.spans = spans;
     let names = keys.into_iter().map(|(k, f)| (f, describe(&cx, &k), is_user(&cx, &k))).collect();
     // The process ends soon: freeing the shard's caches and interner would only cost time.
@@ -192,6 +207,10 @@ pub(crate) fn phase_b<'a>(
     let base = Base::of(m);
     let typed = cx.sess.typed.clone();
     let parts = partition(&opts.roots, |d| typed.get(&d).map_or(1, |tb| tb.body.len().max(1)), opts.shards);
+    let mut owners: FxMap<u32, u32> = FxMap::default();
+    for (i, p) in parts.iter().enumerate() {
+        owners.extend(p.iter().map(|&d| (d, i as u32)));
+    }
     // Each shard's module: the base plus room for its share (the whole program is far below these).
     let caps = Caps { ops: base.ops + (1 << 23), funcs: base.funcs + (1 << 18), blocks: base.blocks + (1 << 21) };
     let phase = Phase {
@@ -209,9 +228,11 @@ pub(crate) fn phase_b<'a>(
         locs: &cx.locs,
     };
     let mut jobs = vec![];
-    for roots in parts {
+    for (i, roots) in parts.into_iter().enumerate() {
         let m = merge::fork(ctx, m, caps)?;
-        jobs.push(Some(Job { f: cx.f, w: cx.w, dump, sess: cx.sess.share(), prov: cx.prov, phase: &phase, roots, m }));
+        let (owners, index) = (&owners, i as u32);
+        let sess = cx.sess.share();
+        jobs.push(Some(Job { f: cx.f, w: cx.w, dump, sess, prov: cx.prov, phase: &phase, owners, index, roots, m }));
     }
     let t_jobs = t0.elapsed().as_secs_f64() * 1e3;
     // Shards are taken by the threads as they go; results are kept by shard index, so the merge order is fixed.
@@ -260,12 +281,15 @@ pub(crate) fn phase_b<'a>(
     std::mem::forget(apps);
     let mut names = vec![];
     let mut dropped = 0;
+    // Left out, by class (a generic instance several shards need, mostly).
+    let mut by_class = [0usize; crate::worklist::class::N];
     for ((s, n), sh) in rest.into_iter().zip(&shifts) {
         // A function left out of the merge (an earlier shard has the same instance) is counted once, there.
         let mut ok = s.ok;
         let mut stubbed = s.stubbed;
         for sp in s.spans.iter().filter(|sp| sh.is_dropped(sp.fid)) {
             let c = sp.class as usize;
+            by_class[c] += 1;
             if sp.stubbed {
                 stubbed[c] -= 1
             } else {
@@ -283,5 +307,8 @@ pub(crate) fn phase_b<'a>(
         names.extend(n.into_iter().filter(|x| !sh.is_dropped(x.0)).map(|(f, name, user)| (sh.func(f), name, user)));
     }
     st.shared = dropped;
+    if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
+        eprintln!("[shards] functions left out of the merge, by class: {by_class:?}");
+    }
     Ok(names)
 }

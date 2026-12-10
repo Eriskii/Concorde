@@ -11,7 +11,7 @@ use super::out::{self, CPU, DONE, Out};
 use super::prof;
 use super::rules;
 use super::tys::{Fuel, Snap, Tys};
-use super::unify::{self, DrainOut};
+use super::unify::DrainOut;
 use crate::cx::{Chk, pk};
 use crate::fire::Fire;
 use crate::round::MAX_ROUNDS;
@@ -63,6 +63,9 @@ pub struct Record {
     pub gpu_fallbacks: u64,
     /// GPU against the twin, when verified: items and drains compared, and how many differed.
     pub verify: [u64; 4],
+    /// Node types of finished chunks resolved on the GPU (`gpu::resolve`), sent to the CPU path, and (verified)
+    /// differing from the twin.
+    pub resolve: [u64; 3],
 }
 
 impl Record {
@@ -86,6 +89,9 @@ impl Record {
         self.batches += o.batches;
         self.gpu_drain_ms += o.gpu_drain_ms;
         self.gpu_drain_steps += o.gpu_drain_steps;
+        for k in 0..3 {
+            self.resolve[k] += o.resolve[k];
+        }
         self.gpu_fallbacks += o.gpu_fallbacks;
         for i in 0..4 {
             self.verify[i] += o.verify[i];
@@ -179,14 +185,11 @@ pub fn note_drain(chk: &mut Chk, o: &DrainOut, rec: &mut Record) {
 }
 
 impl Backend for Twin {
+    /// `Infer::drain` itself: the kernel-shaped drain (`unify::drain`, `chk_drain`) predates const variables.
     fn drain(&mut self, chk: &mut Chk, rec: &mut Record) {
         let _p = prof::span(prof::sp::DRAIN);
-        let mut stack = std::mem::take(&mut chk.inf.eqs);
-        let mut o = DrainOut::default();
-        let tys = Tys { ents: &chk.s.tcx.ents, pool: &chk.s.tcx.pool };
-        unify::drain(&tys, &mut chk.inf.ivar, &mut stack, &mut o);
-        chk.inf.eqs = stack;
-        note_drain(chk, &o, rec);
+        chk.inf.drain(&mut chk.s.tcx);
+        rec.drains += 1;
     }
 
     fn fire(&mut self, chk: &Chk, w: &WaveCx, live: &[u32], rec: &mut Record) -> Vec<Out> {
@@ -218,6 +221,11 @@ pub struct Stepper {
     pub finished: bool,
 }
 
+/// Item kinds whose CPU rule changed in a way the kernels do not decide yet: their records are ignored and the CPU rule
+/// fires. Empty since the M2 rules were ported (`docs/TYPES.md`, "Equality after M2"); kept as the switch for the next
+/// time the CPU rules move ahead of the kernels.
+pub const STALE: [u8; 0] = [];
+
 impl Stepper {
     /// After `gen_all`: phase 0, no round begun.
     pub fn new() -> Stepper {
@@ -248,6 +256,9 @@ impl Stepper {
             let i = i as usize;
             let p = chk.pend[i];
             let mut o = outs[j];
+            if STALE.contains(&p.kind) {
+                o.cpu();
+            }
             if p.kind == pk::PAT && o.verdict() != CPU && chk.bm[p.node as usize] != self.bm0[p.node as usize] {
                 o = rules::fire(&snap(chk, w), &p);
                 rec.redecided += 1;
@@ -286,7 +297,7 @@ impl Stepper {
                 chk.phase = 1;
             }
             1 => {
-                chk.int_fallback();
+                chk.fallback();
                 chk.phase = 2;
             }
             _ => {
@@ -301,6 +312,7 @@ impl Stepper {
         self.finished = true;
         chk.stats.fallback_phases = 2;
         chk.stats.rounds_total = self.total;
+        chk.settle_consts();
         for p in &chk.pend {
             if p.alive {
                 chk.stats.stuck[p.kind as usize] += 1;

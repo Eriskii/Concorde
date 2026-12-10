@@ -122,6 +122,7 @@ pub fn header() -> String {
     d("K_ADJ", K_ADJ as u32);
     d("OUT_WORDS", OUT_WORDS as u32);
     d("FUEL_CHAIN", FUEL_CHAIN);
+    d("RESOLVE_CHAIN", super::resolve::CHAIN);
     d("FUEL_KIDS", FUEL_KIDS);
     d("FUEL_UP", FUEL_UP);
     d("FUEL_PEEL", FUEL_PEEL);

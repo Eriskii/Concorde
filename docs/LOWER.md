@@ -39,11 +39,14 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    phase-A state (instance table, statics, vtables, strings, interner, ADT table) and its own copy of the module, and
    lowers its roots and their instances. `merge.rs` then appends the shards' modules to the base in shard order,
    shifting every function, block, op, rodata, data, import and thread-local reference; a static several shards
-   reference exists once (the first shard's copy). An instance two shards both need (a generic instance, or a fn both
-   call) is lowered by both, and the merge keeps the first shard's copy: shards name their new functions by canonical
-   key (`canon.rs`: interner ids of the prefix every shard shares as they are, what a shard added spelled out field by
-   field), later copies are left out and their references go to the kept one (std hello: 6,857 of 55,393 functions,
-   executable 12.5 -> 10.6 MB). The output depends on the shard count only, never on timing.
+   reference exists once (the first shard's copy). A root is lowered only by the shard that owns it: a shard that calls
+   another shard's root declares it without lowering it, and the merge points those calls at the owner's copy once every
+   shard is laid out. A generic instance two shards both need is lowered by both, and the merge keeps the first shard's
+   copy: shards name their new functions by canonical key (`canon.rs`: interner ids of the prefix every shard shares as
+   they are, what a shard added spelled out field by field), later copies are left out and their references go to the
+   kept one. Std hello: 53,306 functions lowered for 51,251 kept (2,056 duplicate instances; before roots were owned,
+   60,410 were lowered, 5,052 of the duplicates other shards' roots). The output depends on the shard count only, never
+   on timing.
 3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
    rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
 
@@ -188,6 +191,98 @@ type the oracle's mono items use. Add it.
     (`call.rs` `allocator_shim`): the `__rdl_*` fns, alloc's `__rdl_alloc_error_handler`, and nothing for
     `__rust_no_alloc_shim_is_unstable_v2`; `#[global_allocator]` is not handled yet
   - drop glue, vtables, `FnOnce` shims for closures and fn pointers, `Clone` shims for closures and tuples
+
+## GPU lowering (design, not built)
+
+Lowering is the last per-body stage that still runs only on the CPU. Std hello world, 2026-12-10: 51,252 functions
+(1,261,798 ops, 371,826 blocks) from 53,306 instances lowered in 8 phase-B shards; lower stage ~47 ms wall, the shards
+~154 ms of thread time summed (8 threads, loaded machine).
+
+### Where the time goes
+
+Measured with a temporary profiler (exclusive time per activity, summed over the shards; each probe costs ~43 ns,
+subtracted below, so the small items are rough):
+
+| activity | calls | ms | what it is |
+| -------- | ----- | -- | ---------- |
+| calls (`E_CALL`, `E_METHOD`) | 69,579 | ~46 | arguments by ABI class, `func_id` (instance table), result |
+| per function: signature `mono` + `incoming` | 49,068 | ~14 | parameter ABI, sret |
+| per function: rest (parameter patterns, other instance kinds) | 53,310 | ~21 | |
+| `E_BLOCK` | 70,779 | ~19 | scopes, temporaries, scope-exit drops |
+| `resolve_instance` (solver) | 55,196 | ~11.5 | impl selection for calls |
+| per function: return + `finish` | 43,845 | ~6.5 | drop-flag init block, builder |
+| per function: `body_of` + `Fx::new` | 52,382 | ~5.5 | per-function maps and vectors |
+| `E_MATCH` | 4,640 | ~7 | decision chains over patterns |
+| `E_BINARY` | 15,369 | ~5.7 | overflow checks and panic branches |
+| substitute + normalize (uncached) | 203,144 | ~5.6 | `Cx::mono` |
+| `E_LIT`, `E_IF`, `STMT_LET`, `E_PATH`, `PAT_IDENT`, ..., the drain's stencil check | ~180k | ~25 | |
+| layouts (`Cx::tl`), node types (`Fx::nty`), `needs_drop` | 1,625,045 | small | cache hits, ~1 per typed node |
+
+So: no single node kind dominates. Half the time is calls and per-function overhead; type work is spread over
+1.6M cache lookups; the solver's share (instance resolution, normalization) is ~11%.
+
+### Flat lowering: count, scan, emit per typed node
+
+The IR was designed for this (`IR.md`: every op is a pure function of its 16-byte record; block, function and import
+ids are global numbers a scan can hand out). Per instance (body, substitution), in three passes over its typed nodes:
+
+1. **Resolve (per node, per instance).** Every node gets the facts emission needs, as flat columns: its concrete
+   type's *layout record* (size, align, scalar class `sc`, field offsets, variant and niche data: an index into a
+   per-run layout table, built ahead for every concrete type the instance mentions), and for calls the callee's
+   *function id* and the *ABI class* of each argument and of the result. Adjustments (autoderef, autoref, unsize,
+   reborrow, never-to-any) become an explicit chain of pseudo-nodes in this pass, so that emission never consults
+   the checker's side tables. This is the solver-heavy part and stays on the CPU first (below).
+2. **Count.** One thread per node: how many ops, slots and blocks the node itself contributes, as a function of
+   (kind, flags, layout class, ABI class, number of children). Each node contributes in fixed places relative to its
+   children, so the tree is linearized as an Euler tour (an enter and an exit event per node, plus a "between
+   children" event for `if`/`match`/`loop`/`&&`/`||`), each event with its own counts. Positions come from the
+   arena's pre-order and subtree sizes, without a CPU walk.
+3. **Scan, emit.** An exclusive scan over the events gives every event its first op, slot and block, per function;
+   a scan over functions gives the global bases. Then one thread per event writes its ops from a template per
+   (kind, variant): operand slots are the children's result slots (known from the scan), branch targets are block ids
+   the scan assigned (an `if` knows its else and join blocks as `blocks[event] + k`).
+
+**Layouts per instance ahead.** Layout and type substitution are computed for the set of concrete types (deduplicated
+across instances), not per node: substitute each node type once per instance (a gather through the instance's
+argument list), intern the results in a hash table (`TyId` hash-consing, `MIDDLE.md`), compute layouts for the new
+types in dependency order (fields before their containers: levels of a DAG, each level parallel), and look them up
+per node. Today this is 1.4M cache lookups and 203k substitutions on the CPU.
+
+**Drop elaboration as its own pass**, before counting:
+- Classify every local and temporary: no drop glue, dropped unconditionally at its scope's end, or needs a drop flag
+  (moved on some paths: the moves are known per node from the checker's results and binding modes).
+- Number the scopes, and give every scope exit (fallthrough, `break`, `continue`, `return`, `?`, and later unwind
+  edges) the list of drops it runs: the exited scopes' lists in reverse. A per-scope prefix sum gives each exit's op
+  count (a jump out of `k` scopes runs the sum of their drop counts), so drops are ordinary counted events.
+- Drop flags become slots the scan allocates; their zeroing stays in the function's init block, as now.
+
+**Worklist on the GPU** (`MIDDLE.md`, "Mono"): each round emits calls as (callee def, argument `TyId`s); a hash table
+dedups them into function ids, and the new keys are the next round's instances. Rounds are bounded and report
+non-convergence; per-round work is resolve + count + scan + emit of the new instances.
+
+### What stays on the CPU (first)
+
+- `resolve_instance` for trait method calls (impl selection, provided methods, virtual calls, shims) and projection
+  normalization: the solver is CPU code; its results enter the resolve pass as columns. A GPU solver is a later
+  project (`TYPES.md`).
+- Layouts of newly met ADT instances (rustc's algorithm with niche selection) until a kernel-shaped twin of
+  `concorde-layout` exists; type interning of new types likewise.
+- Const evaluation (array lengths, const items read during lowering), rodata construction (string literals,
+  `&'static Location` for `#[track_caller]`, vtables), statics, intrinsics with bespoke lowering, `format_args`.
+- Stubs: an instance whose resolve pass finds an unsupported construct becomes `Prologue; Trap` before counting,
+  so emission kernels only see supported nodes.
+
+### Order of work
+
+1. A kernel-shaped CPU twin of count/scan/emit for the simplest kinds (scalar literals, paths to locals, `E_PAREN`,
+   `STMT_SEMI`/`STMT_EXPR`, scalar `E_BINARY` without overflow checks), fed by the resolve columns, and a test that
+   its ops equal the current lowerer's for functions made only of those kinds. The current lowerer allocates slots
+   and blocks as it walks; the twin must reproduce that numbering exactly (or the lowerer must adopt the twin's) for
+   the equality test to mean anything, so this waits until the expression rules stop changing for M2/M3.
+2. Grow the kinds, then move the twin to a kernel (rule 0: fuel per loop from the twin's measured maxima, tiny
+   inputs at `CONCORDE_GPU_MAX_MS=100`, GPU == twin test).
+3. Move the resolve pass's cheap parts (substitution gathers, layout lookups) to the GPU; keep the solver calls as a
+   CPU batch between rounds.
 
 ## Milestones
 

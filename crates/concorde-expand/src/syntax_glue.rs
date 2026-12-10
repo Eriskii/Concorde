@@ -63,17 +63,28 @@ impl Syn {
         entries: &[u32],
         deep: bool,
     ) -> Result<Parsed, String> {
-        self.iota(hi - lo);
-        let mut fs: Vec<u32> = starts.iter().map(|&s| s - lo as u32).collect();
-        fs.push((hi - lo) as u32);
-        let toks = Tokens {
-            kind: &t.kind[lo..hi],
-            flags: &t.flags[lo..hi],
-            lo: &self.iota[..hi - lo],
-            aux: &t.aux[lo..hi],
-            file_start: &fs,
-        };
-        let pool = if hi - lo <= SMALL_PARSE { &self.small } else { self.pool.get() };
+        let rel: Vec<u32> = starts.iter().map(|&s| s - lo as u32).collect();
+        self.parse_cols(&t.kind[lo..hi], &t.flags[lo..hi], &t.aux[lo..hi], &rel, entries, deep)
+    }
+
+    /// Parses token columns cut at `starts` (relative, ascending), piece `i` with entry `entries[i]` (none: files);
+    /// `deep` also parses every body below. Token indices in the result are relative. The CPU twin of
+    /// `GpuSyn::parse_cols`.
+    pub fn parse_cols(
+        &mut self,
+        kind: &[u8],
+        flags: &[u8],
+        aux: &[u32],
+        starts: &[u32],
+        entries: &[u32],
+        deep: bool,
+    ) -> Result<Parsed, String> {
+        let n = kind.len();
+        self.iota(n);
+        let mut fs = starts.to_vec();
+        fs.push(n as u32);
+        let toks = Tokens { kind, flags, lo: &self.iota[..n], aux, file_start: &fs };
+        let pool = if n <= SMALL_PARSE { &self.small } else { self.pool.get() };
         let mut opts = self.opts.clone();
         opts.file_entry = entries.to_vec();
         let mut out = self.parser.parse(pool, &toks, &opts)?;
@@ -177,29 +188,33 @@ impl<'a> GpuSyn<'a> {
         let scratch = if deep { self.scratch.take() } else { None };
         let (res, st) = self.parser.parse_frags_with(self.ctx, &inp, scratch)?;
         self.stats = st;
-        let a = &res.ast;
-        let n = a.n_nodes;
-        // Six columns out of shared memory, one thread each.
-        let srcs: [&[u32]; 6] = [
-            &a.head.as_slice()[..n],
-            &a.parent.as_slice()[..n],
-            &a.size.as_slice()[..n],
-            &a.tok_lo.as_slice()[..n],
-            &a.tok_hi.as_slice()[..n],
-            &a.payload.as_slice()[..n],
-        ];
-        let cols: Vec<Vec<u32>> = std::thread::scope(|s| {
-            let hs: Vec<_> = srcs.into_iter().map(|c| s.spawn(move || c.to_vec())).collect();
-            hs.into_iter().map(|h| h.join().expect("copy thread")).collect()
-        });
-        let mut it = cols.into_iter();
-        let mut next = || it.next().unwrap_or_default();
-        let arena =
-            Arena { head: next(), parent: next(), size: next(), tok_lo: next(), tok_hi: next(), payload: next() };
-        let errors =
-            res.errors.iter().map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() }).collect();
-        Ok(Parsed { arena, errors })
+        Ok(parsed_of(&res))
     }
+}
+
+/// The arena and errors of a GPU parse result, copied out of shared memory (six columns, one thread each).
+pub fn parsed_of(res: &concorde_syntax::parse::ParseResult) -> Parsed {
+    let a = &res.ast;
+    let n = a.n_nodes;
+    // Six columns out of shared memory, one thread each.
+    let srcs: [&[u32]; 6] = [
+        &a.head.as_slice()[..n],
+        &a.parent.as_slice()[..n],
+        &a.size.as_slice()[..n],
+        &a.tok_lo.as_slice()[..n],
+        &a.tok_hi.as_slice()[..n],
+        &a.payload.as_slice()[..n],
+    ];
+    let cols: Vec<Vec<u32>> = std::thread::scope(|s| {
+        let hs: Vec<_> = srcs.into_iter().map(|c| s.spawn(move || c.to_vec())).collect();
+        hs.into_iter().map(|h| h.join().expect("copy thread")).collect()
+    });
+    let mut it = cols.into_iter();
+    let mut next = || it.next().unwrap_or_default();
+    let arena = Arena { head: next(), parent: next(), size: next(), tok_lo: next(), tok_hi: next(), payload: next() };
+    let errors =
+        res.errors.iter().map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() }).collect();
+    Parsed { arena, errors }
 }
 
 impl FragParser for GpuSyn<'_> {

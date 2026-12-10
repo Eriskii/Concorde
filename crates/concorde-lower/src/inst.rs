@@ -45,4 +45,6 @@ pub struct Env<'a> {
     pub user_file: String,
     /// For the modules of parallel phase-B shards (`Opts::shards`); without it phase B runs on this thread.
     pub ctx: Option<&'a concorde_gpu::MetalContext>,
+    /// `AdtTable::build(dump, sworld)` done ahead (while the bodies are checked, say); `None` builds it here.
+    pub adts: Option<concorde_layout::AdtTable>,
 }

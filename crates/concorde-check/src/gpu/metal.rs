@@ -19,6 +19,7 @@ const RULES: &str = include_str!("../../shaders/check_rules.metal");
 const FIELD: &str = include_str!("../../shaders/check_field.metal");
 const PAT: &str = include_str!("../../shaders/check_pat.metal");
 const UNIFY: &str = include_str!("../../shaders/check_unify.metal");
+const RESOLVE: &str = include_str!("../../shaders/check_resolve.metal");
 
 /// The item kernels, run back to back over one item list (each decides its own kinds), and the drain.
 pub const FIRE_KERNELS: [&str; 3] = ["chk_fire", "chk_fire_field", "chk_fire_pat"];
@@ -37,6 +38,7 @@ pub fn specs(header: &str) -> Vec<LibrarySpec<'static>> {
         lib("concorde-check/field", &[("rx", RX), ("field", FIELD)], &["chk_fire_field"]),
         lib("concorde-check/pat", &[("rx", RX), ("pat", PAT)], &["chk_fire_pat"]),
         lib("concorde-check/unify", &[("unify", UNIFY)], &["chk_drain"]),
+        lib("concorde-check/resolve", &[("resolve", RESOLVE)], &["chk_resolve"]),
     ]
 }
 
@@ -361,6 +363,10 @@ impl Backend for Metal {
     fn drain(&mut self, chk: &mut Chk, rec: &mut Record) {
         if chk.inf.eqs.is_empty() {
             return note_drain(chk, &DrainOut::default(), rec);
+        }
+        // `chk_drain` and its twin predate const inference variables: a chunk that has any drains on the CPU.
+        if !chk.const_vars.is_empty() {
+            return Twin.drain(chk, rec);
         }
         let check = self.verify.is_some().then(|| {
             let (mut iv, mut st) = (chk.inf.ivar.clone(), chk.inf.eqs.clone());

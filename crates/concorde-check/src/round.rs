@@ -244,6 +244,28 @@ impl<'w> Chk<'w> {
         }
     }
 
+    /// Between phases 1 and 2 (`gpu::driver::Stepper` runs it too): integer and float variables, then diverging
+    /// type variables fall back to `()` (rustc's fallback for edition 2021).
+    pub(crate) fn fallback(&mut self) {
+        let _p = prof::span(sp::FALLBACK);
+        self.int_fallback();
+        for v in std::mem::take(&mut self.diverging) {
+            if self.is_unresolved_var(v) {
+                self.unify(v, ty::UNIT);
+            }
+        }
+    }
+
+    /// After the last phase: const variables nothing determined are the error const again (no const inference beyond
+    /// unification).
+    pub(crate) fn settle_consts(&mut self) {
+        for v in std::mem::take(&mut self.const_vars) {
+            if self.inf.ivar[v as usize] == concorde_ty::consts::UNSET {
+                self.inf.ivar[v as usize] = self.error_const();
+            }
+        }
+    }
+
     pub(crate) fn int_fallback(&mut self) {
         for v in 0..self.inf.ivar.len() {
             if self.inf.ivar[v] == UNSET {
@@ -271,26 +293,12 @@ impl<'w> Chk<'w> {
         let mut total = r0;
         self.phase = 1;
         total += self.rounds();
-        {
-            let _p = prof::span(sp::FALLBACK);
-            self.int_fallback();
-            // Diverging type variables fall back to `()` (rustc's fallback for edition 2021).
-            for v in std::mem::take(&mut self.diverging) {
-                if self.is_unresolved_var(v) {
-                    self.unify(v, ty::UNIT);
-                }
-            }
-        }
+        self.fallback();
         self.phase = 2;
         total += self.rounds();
         self.stats.fallback_phases = 2;
         self.stats.rounds_total = total;
-        // Const variables nothing determined are the error const again (no const inference beyond unification).
-        for v in std::mem::take(&mut self.const_vars) {
-            if self.inf.ivar[v as usize] == concorde_ty::consts::UNSET {
-                self.inf.ivar[v as usize] = self.error_const();
-            }
-        }
+        self.settle_consts();
         for p in &self.pend {
             if p.alive {
                 self.stats.stuck[p.kind as usize] += 1;

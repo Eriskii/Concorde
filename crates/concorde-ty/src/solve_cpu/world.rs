@@ -40,6 +40,7 @@ pub struct ImplRec {
     pub reservation: bool,
 }
 
+#[derive(Default)]
 pub struct World {
     pub defs: Vec<DefInfo>,
     pub gen_total: Vec<u32>,

@@ -9,10 +9,15 @@ pub const OBL: usize = 1;
 pub const COERCE: usize = 2;
 pub const CAP: usize = 3;
 pub const STUCK: usize = 4;
-const NAMES: [&str; 5] = ["ECHK_DEBUG", "ECHK_OBL", "ECHK_COERCE", "ECHK_CAP", "ECHK_STUCK"];
+/// Node types resolved by `gpu::resolve` are also resolved by the CPU path and compared (`gpu::resolve::MISMATCH`).
+pub const RESOLVE: usize = 5;
+/// The CPU path (`exec::run_typed`) takes its node types from the resolve twin where it decides.
+pub const RESOLVE_TWIN: usize = 6;
+const NAMES: [&str; 7] =
+    ["ECHK_DEBUG", "ECHK_OBL", "ECHK_COERCE", "ECHK_CAP", "ECHK_STUCK", "ECHK_RESOLVE", "ECHK_RESOLVE_TWIN"];
 
 /// 0 not read yet, 1 off, 2 on.
-static STATE: [AtomicU8; 5] = [const { AtomicU8::new(0) }; 5];
+static STATE: [AtomicU8; 7] = [const { AtomicU8::new(0) }; 7];
 
 /// Whether switch `i` is set.
 #[inline]

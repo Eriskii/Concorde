@@ -188,8 +188,11 @@ __attribute__((noinline)) void node_words(
     wd.nt = a.payload[i];
     if (wd.qself && global) wd.nt += 1u;
     if (k == K_TY_PATH || k == K_TRAIT_BOUND) wd.ns_last = NS_TYPE;
-    uint pk = kind_of(a.head[a.parent[i]]);
-    if ((k == K_E_PATH && pk == K_E_STRUCT) || (k == K_PAT_PATH && pk == K_PAT_STRUCT)) wd.ns_last = NS_TYPE;
+    // A struct literal's or pattern's path (its first child) names a type; a path after it is the `..base` value.
+    uint p = a.parent[i];
+    uint pk = kind_of(a.head[p]);
+    bool first = p + 1u == i;
+    if ((k == K_E_PATH && pk == K_E_STRUCT && first) || (k == K_PAT_PATH && pk == K_PAT_STRUCT)) wd.ns_last = NS_TYPE;
 }
 
 // A body thread's cache of first-segment lookups outside the locals, direct-mapped. The lookup past the locals (block

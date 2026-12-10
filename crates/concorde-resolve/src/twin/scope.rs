@@ -394,8 +394,11 @@ pub(super) fn node_words(t: &Tab<'_>, a: &Arena<'_>, i: u32, x: u32, cr: u32, o:
     if x == kk(k::TY_PATH) || x == kk(k::TRAIT_BOUND) {
         wd.ns_last = NS_TYPE;
     }
-    let pk = a.kind(a.parent[i as usize]);
-    if (x == kk(k::E_PATH) && pk == kk(k::E_STRUCT)) || (x == kk(k::PAT_PATH) && pk == kk(k::PAT_STRUCT)) {
+    // A struct literal's or pattern's path (its first child) names a type; a path after it is the `..base` value.
+    let p = a.parent[i as usize];
+    let pk = a.kind(p);
+    let first = p.wrapping_add(1) == i;
+    if (x == kk(k::E_PATH) && pk == kk(k::E_STRUCT) && first) || (x == kk(k::PAT_PATH) && pk == kk(k::PAT_STRUCT)) {
         wd.ns_last = NS_TYPE;
     }
     wd

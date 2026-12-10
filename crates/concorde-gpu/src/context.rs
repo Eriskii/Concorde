@@ -8,8 +8,10 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::Instant;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
@@ -35,12 +37,18 @@ pub struct StartupReport {
     pub boot: bool,
 }
 
+/// How many batches committed with `CommandBatch::commit_notify` may be in flight at once, per context (a guard: the
+/// GPU never holds more than this many of them queued, and each still counts against `CONCORDE_GPU_MAX_MS` alone).
+pub const MAX_IN_FLIGHT: usize = 2;
+
 pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     libs: Libraries,
     startup: StartupReport,
     pub(crate) pool: SharedPool,
+    /// `commit_notify` batches committed and not yet waited on (or dropped).
+    in_flight: Rc<Cell<usize>>,
 }
 
 /// An open command buffer with one compute encoder. Dispatches run in encode order.
@@ -51,6 +59,7 @@ pub struct CommandBatch {
     pub(crate) leases: RefCell<BatchLeases>,
     dispatches: Cell<u32>,
     committed: Cell<bool>,
+    in_flight: Rc<Cell<usize>>,
 }
 
 impl Drop for CommandBatch {
@@ -70,6 +79,17 @@ pub struct PendingBatch {
     pool: SharedPool,
     leases: BatchLeases,
     dispatches: u32,
+    /// `commit_notify` batches: watched from the commit on, and counted in the context's in-flight depth.
+    watch: Option<guard::WaitWatch>,
+    in_flight: Option<Rc<Cell<usize>>>,
+}
+
+impl Drop for PendingBatch {
+    fn drop(&mut self) {
+        if let Some(n) = self.in_flight.take() {
+            n.set(n.get() - 1);
+        }
+    }
 }
 
 impl CommandBatch {
@@ -156,7 +176,39 @@ impl CommandBatch {
             pool: self.pool.clone(),
             leases: self.leases.take(),
             dispatches: self.dispatches.get(),
+            watch: None,
+            in_flight: None,
         }
+    }
+
+    /// Like `commit`, and calls `done` (on a Metal thread) once the GPU has finished the batch or failed it, so a
+    /// caller can keep several batches queued and sleep on its own channel instead of in `wait`. Guard semantics:
+    ///
+    /// - The batch is watched from the commit on, as if it were waited on all the while: if it is still in flight
+    ///   after `CONCORDE_GPU_ABORT_MS`, the watchdog aborts the process (and sets the tripwire) like any wait.
+    /// - `wait` (immediate once `done` ran, and watched too) still turns more than `CONCORDE_GPU_MAX_MS` of this
+    ///   batch's own GPU time into an error.
+    /// - At most `MAX_IN_FLIGHT` such batches of a context may be pending (committed and not yet waited on or
+    ///   dropped); one more is an error and is not submitted.
+    pub fn commit_notify(self, done: impl FnOnce() + Send + 'static) -> Result<PendingBatch, String> {
+        if self.in_flight.get() >= MAX_IN_FLIGHT {
+            return Err(format!("{MAX_IN_FLIGHT} batches are in flight already (MAX_IN_FLIGHT)"));
+        }
+        let done = Mutex::new(Some(done));
+        let handler = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            if let Some(f) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                f();
+            }
+        });
+        // SAFETY: Metal copies (retains) the block; it only captures `Send` state and is called once.
+        unsafe { self.cmd.addCompletedHandler(RcBlock::as_ptr(&handler)) };
+        let watch = guard::WaitWatch::start();
+        let n = self.in_flight.clone();
+        n.set(n.get() + 1);
+        let mut p = self.commit();
+        p.watch = Some(watch);
+        p.in_flight = Some(n);
+        Ok(p)
     }
 
     /// Commit to GPU, block until completion, and return hardware GPU execution time in milliseconds.
@@ -169,6 +221,11 @@ impl PendingBatch {
     /// Number of dispatches in the batch.
     pub fn dispatch_count(&self) -> u32 {
         self.dispatches
+    }
+
+    /// Whether the GPU has finished the batch (or failed it), without blocking. `wait` is immediate afterwards.
+    pub fn is_complete(&self) -> bool {
+        matches!(self.cmd.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
     }
 
     /// Blocks until the GPU finished. Returns GPU execution time in ms, or the GPU error. Scratch buffers return
@@ -192,6 +249,7 @@ impl PendingBatch {
     }
 
     fn finish(mut self) -> Result<f64, String> {
+        self.watch = None;
         self.pool.borrow_mut().release(self.leases.take_all());
         if self.cmd.status() == MTLCommandBufferStatus::Error {
             let msg = self.cmd.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
@@ -233,7 +291,7 @@ impl MetalContext {
         startup: StartupReport,
     ) -> Self {
         guard::acquire_process_lock();
-        Self { device, queue, libs: Libraries::default(), startup, pool: Rc::default() }
+        Self { device, queue, libs: Libraries::default(), startup, pool: Rc::default(), in_flight: Rc::default() }
     }
 
     pub(crate) fn from_boot(gpu: &BootGpu) -> Self {
@@ -395,6 +453,7 @@ impl MetalContext {
             leases: RefCell::default(),
             dispatches: Cell::new(0),
             committed: Cell::new(false),
+            in_flight: self.in_flight.clone(),
         })
     }
 }

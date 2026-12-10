@@ -48,13 +48,19 @@ void fire_coerce(thread Rx& r, Item p, device uint* o) {
     uint to = shallow(r, p.b);
     uint fk = kind_of(r.c, from), tk = kind_of(r.c, to);
     if (fk == TK_NEVER) {
+        if (is_unresolved_var(r, to)) {
+            o_cpu(o);
+            return;
+        }
         if (nd(r, p.node, N_KIND) == K_E_BLOCK && !is_infer(r, to) && block_has_tail(r, p.node)) o_flag(o, ST_NEVER_TO);
         o_adj(o, p.node, ADJ_NEVER_TO_ANY);
         o_done(o);
         return;
     }
     if (tk == TK_INFER) {
-        if (p.c == 1u && r.phase == 0u) {
+        bool may_coerce = is_ref(fk) || fk == TK_PTR_CONST || fk == TK_PTR_MUT || fk == TK_FN_DEF || fk == TK_CLOSURE ||
+                          (fk == TK_ADT && ent(r.c, from).y == r.boxed);
+        if (p.c == 1u && r.phase == 0u && may_coerce) {
             o_wait(o);
             return;
         }
@@ -66,7 +72,12 @@ void fire_coerce(thread Rx& r, Item p, device uint* o) {
         uint a = ent(r.c, from).y, b = ent(r.c, to).y;
         uint borrow = tk == TK_REF_MUT ? ADJ_BORROW_MUT : ADJ_BORROW;
         uint sa = shallow(r, a), sb = shallow(r, b);
-        bool arr_slice = kind_of(r.c, sa) == TK_ARRAY && kind_of(r.c, sb) == TK_SLICE;
+        uint kb = kind_of(r.c, sb);
+        if (is_infer(r, sa) && (kb == TK_DYN || kb == TK_SLICE) && r.phase == 0u) {
+            o_wait(o);
+            return;
+        }
+        bool arr_slice = kind_of(r.c, sa) == TK_ARRAY && kb == TK_SLICE;
         if (heads_compatible(r, sa, sb) && !arr_slice) {
             o_eq(o, a, b);
             o_adj(o, p.node, ADJ_DEREF);

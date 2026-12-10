@@ -81,6 +81,10 @@ pub fn fire_coerce(s: &Snap, p: &Pending, o: &mut Out, f: &mut Fuel) {
     let to = s.shallow(p.b, f);
     let (fk, tk_) = (s.kind(from), s.kind(to));
     if fk == tk::NEVER {
+        // A target still unknown becomes one of rustc's diverging variables (`Chk::diverging`): the CPU records it.
+        if s.is_unresolved_var(to, f) {
+            return o.cpu();
+        }
         if s.ast.kind[p.node as usize] == k::E_BLOCK as u32 && !s.is_infer(to) && block_has_tail(s, p.node) {
             o.flag(st::NEVER_TO);
         }
@@ -88,7 +92,10 @@ pub fn fire_coerce(s: &Snap, p: &Pending, o: &mut Out, f: &mut Fuel) {
         return o.done();
     }
     if tk_ == tk::INFER {
-        if p.c == 1 && s.phase == 0 {
+        // A waiting site waits only when the source could coerce to something else.
+        let may_coerce = matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
+            || (fk == tk::ADT && s.ent(from)[1] == s.st.boxed);
+        if p.c == 1 && s.phase == 0 && may_coerce {
             return o.set(WAIT);
         }
         o.eq(from, to);
@@ -100,6 +107,10 @@ pub fn fire_coerce(s: &Snap, p: &Pending, o: &mut Out, f: &mut Fuel) {
             let m = tk_ == tk::REF_MUT;
             let borrow = if m { adj::BORROW_MUT } else { adj::BORROW };
             let (sa, sb) = (s.shallow(a, f), s.shallow(b, f));
+            // `&?X` to `&dyn Trait` / `&[T]`: the unsize needs the source type.
+            if s.is_infer(sa) && matches!(s.kind(sb), tk::DYN | tk::SLICE) && s.phase == 0 {
+                return o.set(WAIT);
+            }
             let arr_slice = s.kind(sa) == tk::ARRAY && s.kind(sb) == tk::SLICE;
             if s.heads_compatible(sa, sb) && !arr_slice {
                 o.eq(a, b);

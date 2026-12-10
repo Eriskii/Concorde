@@ -47,10 +47,20 @@ impl Default for PoolConfig {
         Self {
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
             qos: Some(Qos::Utility),
-            spin: Duration::from_millis(20),
+            spin: default_spin(),
             name: "concorde-cpu",
         }
     }
+}
+
+/// How long idle workers spin: 20 ms, or `CONCORDE_POOL_SPIN_US` microseconds (measurements: idle spinning counts as
+/// CPU time in the timeline, `trace`).
+fn default_spin() -> Duration {
+    static SPIN: OnceLock<Duration> = OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let us = std::env::var("CONCORDE_POOL_SPIN_US").ok().and_then(|v| v.parse().ok());
+        us.map_or(Duration::from_millis(20), Duration::from_micros)
+    })
 }
 
 struct Shared {
@@ -191,6 +201,7 @@ pub fn shared_pool() -> &'static Pool {
 }
 
 fn run_one(s: &Shared, f: JobRef<'_>, id: usize) {
+    let _span = crate::trace::span_with(|| format!("pool job ({})", s.cfg.name));
     if let Err(e) = catch_unwind(AssertUnwindSafe(|| f(id))) {
         let msg = e
             .downcast_ref::<String>()

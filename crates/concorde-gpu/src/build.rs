@@ -131,6 +131,8 @@ impl Libraries {
             return Ok(());
         }
         let t = Instant::now();
+        let _span =
+            concorde_cpu::trace::span_with(|| format!("gpu: build or adopt {} kernels ({})", slots.len(), slots[0].0));
         let mut errors = Vec::new();
 
         // Phase 1: take what `boot::prewarm` built (waiting for it if still running) and compile the rest.

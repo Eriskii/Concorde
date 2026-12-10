@@ -5,6 +5,7 @@ use crate::cfgattr::CfgAttrStats;
 use crate::inputs::{self, Staged};
 use crate::splice::{self, Merged};
 use crate::upload;
+use concorde_cpu::trace;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
 use concorde_gpu::{GpuBuffer, MetalContext};
@@ -60,6 +61,8 @@ pub struct Timings {
     /// Resolving the paths of every body and merging those of type paths into the header table (`Options::bodies`).
     pub body_resolve: f64,
     pub collect: f64,
+    /// Waiting for `run_with`'s side job after collect.
+    pub side_wait: f64,
     pub total: f64,
 }
 
@@ -67,7 +70,7 @@ impl Timings {
     pub fn report(&self) -> String {
         format!(
             "load {:.1} | adapt {:.1} | expand {:.1} | bodies {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
-             body paths {:.1} | collect {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
+             body paths {:.1} | collect {:.1} | side-wait {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
             self.load,
             self.adapt,
             self.expand,
@@ -78,6 +81,7 @@ impl Timings {
             self.resolve,
             self.body_resolve,
             self.collect,
+            self.side_wait,
             self.ctx,
             self.wait_helpers,
             self.total
@@ -120,6 +124,16 @@ fn ms(t: Instant) -> f64 {
 
 /// Runs the whole front half. `t0` is the process start (for the total).
 pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
+    run_with(opts, t0, |_| ()).map(|(f, ())| f)
+}
+
+/// `run`, and `side` over the final expander on a thread of its own, from the end of the splice until the end of collect:
+/// resolve, body paths and collect run meanwhile, mostly waiting for the GPU (`side.rs`).
+pub fn run_with<R: Send>(
+    opts: &Options,
+    t0: Instant,
+    side: impl FnOnce(&Expander) -> R + Send,
+) -> Result<(Front, R), String> {
     let mut tm = Timings::default();
     // Keep the GPU clocks climbing during the long CPU stages; `CommandBatch::commit` hands over by itself.
     let pump = std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0");
@@ -132,20 +146,24 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
 
     let t = Instant::now();
+    let span = trace::span("front: load");
     let loader = Loader::new(opts.threads)?;
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
     lo.lazy = opts.lazy;
     let ld = loader.load(lo)?;
     tm.load = ms(t);
+    drop(span);
 
     // The device exists by now (it was created while the loader ran). The splice's destination columns are allocated
     // at an upper bound and their pages faulted in on a helper thread during the expansion.
     let w = Instant::now();
+    let span = trace::span("front: context");
     let mut ctx = MetalContext::empty()?;
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
     tm.ctx = ms(w);
+    drop(span);
     // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
     // the loaded nodes and 0.4x the tokens; bodies another 2.1x the nodes and 0.6x the tokens (the std graph).
     let g = if opts.bodies {
@@ -157,9 +175,11 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let prefault = splice::Cols::alloc(&ctx, est)?.prefault_async(ld.n_nodes * g.nodes.1 / 10);
 
     let t = Instant::now();
+    let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&ld, &map);
     tm.adapt = ms(t);
+    drop(span);
 
     // The token columns and sources the type stages read, faulted in during the expansion (which adds about 0.4x
     // the tokens). Not earlier: the adapter's copies fault pages in on all cores.
@@ -178,7 +198,10 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
 
     let t = Instant::now();
     let w = Instant::now();
+    let span = trace::span("front: wait for the parser grammar");
     let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
+    drop(span);
+    let span = trace::span("front: expander start, early body batch");
     tm.wait_helpers += ms(w);
     let ts = Instant::now();
     ex.start();
@@ -199,7 +222,10 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     };
     // After the first round the prefaulted buffers are taken back and made resident the same way (about 4 ms of
     // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
+    drop(span);
+    let span = trace::span("front: item expansion round 0");
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
+    drop(span);
     let (cols, tb) = (prefault.join(), prefault_toks.join());
     let (tw, tbytes) = tb.columns();
     let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
@@ -208,14 +234,19 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     if pump && early.is_none() {
         concorde_gpu::boot::pump_start();
     }
+    let span = trace::span("front: item expansion rounds 1..");
     let rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
+    drop(span);
+    let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
     let header_types = ex.expand_header_types(&mut syn, 8)?;
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
+    drop(span);
     let mut body_stats = None;
     if opts.bodies {
         let t = Instant::now();
+        let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
         body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early)?);
         tm.bodies = ms(t);
@@ -224,6 +255,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     // The token columns and the sources are final: copy them into Metal buffers on worker threads while this thread
     // splices.
     let t = Instant::now();
+    let span = trace::span("front: names, upload prep");
     let nm = inputs::intern_names(&mut ex);
     warm.wait()?;
     warm_tables.wait()?;
@@ -234,10 +266,12 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         cols = splice::Cols::alloc(&ctx, ex.arena.len())?;
     }
     tm.stage = ms(t);
+    drop(span);
     let seq = std::env::var_os("CONCORDE_FRONT_SEQ").is_some();
     let (early, tasks) = if seq { (tasks, vec![]) } else { (vec![], tasks) };
     let (merged, cols) = upload::overlapped(tasks, || {
         let t = Instant::now();
+        let _span = trace::span("front: splice");
         let r = splice::splice(&ex, &ld, &map, cols);
         tm.splice = ms(t);
         r
@@ -247,7 +281,13 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     upload::par(early);
     tm.overlap_wait = ms(tw) + ms(t) - tm.stage - tm.splice;
     let t = Instant::now();
+    let span = trace::span("front: stage inputs");
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
+    drop(span);
+    // From here on the expander is only read until it moves into `Front`, after the side job is joined; resolve, body
+    // paths and collect mostly wait for the GPU meanwhile. (Started before the splice, the job slowed the splice down
+    // from about 11 to 17-21 ms: both allocate and fault in memory.)
+    let side = crate::side::Side::start(&ex, side);
     tm.stage += ms(t);
 
     if std::env::var_os("CONCORDE_FRONT_CPU_RESOLVE").is_some() {
@@ -257,7 +297,9 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         eprintln!("[front] CPU twin of resolve: {:.1} ms wall, {:?}", ms(t), c.times);
     }
     let t = Instant::now();
+    let span = trace::span("front: resolve");
     let resolved = concorde_resolve::resolve_headers(&ctx, &staged.resolve_input())?;
+    drop(span);
     tm.resolve = ms(t);
     if std::env::var_os("CONCORDE_FRONT_TRACE").is_some() {
         use concorde_resolve::consts::{slot, st};
@@ -281,6 +323,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     // `CONCORDE_FRONT_BODY_PATHS=0` leaves them out (the first runs of a changed body kernel on small inputs).
     if opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0") {
         let t = Instant::now();
+        let _span = trace::span("front: body paths");
         let arena = staged.arena();
         let br = resolved.resolve_bodies(&ctx, &arena, staged.resolve_input().hygiene, &merged.body_leaves, true)?;
         tm.body_resolve = ms(t);
@@ -293,11 +336,18 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         eprintln!("[front] first collect {:.1} ms: {:?}", ms(t), l.stats);
     }
     let t = Instant::now();
+    let _span = trace::span("front: collect");
     let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve)?;
     tm.collect = ms(t);
+    let w = Instant::now();
+    let side = {
+        let _span = trace::span("front: wait for the side job");
+        side.join()?
+    };
+    tm.side_wait = ms(w);
     tm.total = ms(t0);
     let diags = ex.diags.clone();
-    Ok(Front {
+    let front = Front {
         ctx,
         ld,
         map,
@@ -314,7 +364,8 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         unresolved_calls,
         diags,
         timings: tm,
-    })
+    };
+    Ok((front, side))
 }
 
 /// Everything the oracle comparisons and the solver read, with the staged buffers moved into the harness' `Corpus`.

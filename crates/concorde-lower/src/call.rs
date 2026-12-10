@@ -450,6 +450,9 @@ impl Fx<'_, '_, '_> {
 
     /// LLVM intrinsics that `core_arch` declares in `extern "unadjusted"` blocks: the barriers. `isb` (the hint of
     /// `core::hint::spin_loop`) orders nothing a program can observe and is a no-op; `dmb` and `dsb` are full fences.
+    /// Any other is unsupported, so the calling function becomes a stub here: as an import it would name a symbol
+    /// libSystem lacks (the Rust name of an LLVM intrinsic), which the driver looked up only to stub the caller then
+    /// (1,610 functions of std hello, 2,309 imports, 8-13 ms of lookups).
     fn llvm_intrinsic(&mut self, def: u32) -> R<Option<V>> {
         let sig = self.cx.w.ty_of[def as usize];
         if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
@@ -468,7 +471,7 @@ impl Fx<'_, '_, '_> {
                 self.b.fence(ORD_ACQREL);
                 Ok(Some(V::Zst))
             }
-            _ => Ok(None),
+            name => Err(format!("LLVM intrinsic `{name}` (extern \"unadjusted\") is not supported")),
         }
     }
 

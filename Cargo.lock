@@ -149,6 +149,7 @@ version = "0.1.0"
 dependencies = [
  "concorde-check",
  "concorde-codegen",
+ "concorde-cpu",
  "concorde-expand",
  "concorde-gpu",
  "concorde-layout",

@@ -11,9 +11,33 @@ swing by 2x when another process holds or shares the GPU (it shows as front `ctx
 - `CONCORDE_BODY_HASH=1`: hashes of the expander's tokens, source, symbols, arena, body roots, hygiene contexts and
   expansions (printed by prep). Must be identical across runs and across the modes below.
 - Modes that must give the same hashes and the same executable: `CONCORDE_EARLY_PARSE=0` (no early body batch),
-  `CONCORDE_BODY_PARSE=cpu` (CPU twin of the GPU body parser), `CONCORDE_STAGE_SERIAL=1` (serial staging).
+  `CONCORDE_BODY_PARSE=cpu` (CPU twin of the GPU body parser), `CONCORDE_STAGE_SERIAL=1` (serial staging),
+  `CONCORDE_EARLY_FLATTEN=0` (flatten in prep, not beside the front; `=check` flattens again and compares), and any
+  `CONCORDE_THREADS`.
 - Executable bytes: `concorde scoreboard hello.rs -o <same path>` twice, `shasum` (the code signature names the file).
 - M1 30/30 (`tests/run_m1.py`), the oracle (AGENT-RULES.md) when front output changes.
+
+## Third round (2026-12-10, "speed"): the critical path
+
+`docs/SPEED.md` has the measured timeline (`CONCORDE_TRACE=<file>`, `tools/timeline.py`), the plan and the proposals
+for other areas. Done here, each with byte-identical executables run to run and for any thread count, M1 30/30, M2
+18/18, the oracle at baseline (10,527 / 99.11% / 520 semantic):
+
+| step | measured | where |
+| --- | --- | --- |
+| timeline tracing | spans with per-thread CPU, GPU buffers, process CPU / system time / page faults | `concorde-cpu/src/trace.rs`, hooks in concorde-gpu |
+| threads from the machine (cores - 2, at most 16), 16 lowering shards | quiet: total 381 -> 348-352 ms | `main.rs`, `pipeline.rs` |
+| `extern "unadjusted"` LLVM intrinsics stubbed in lowering | codegen + link + sign 16.7 -> 8.6 ms (2,456 -> 147 imports) | `call.rs` (prog's file) |
+| every body flattened beside resolve / body paths / collect | prep's flatten step 22 -> about 12 ms (take + move only); prep now bound by the param envs | `concorde-front/src/side.rs` (`run_with`), `prep/preflat.rs` |
+| the check's chunk deltas imported and rewritten beside the workers | tail after the last worker 13.7 -> about 6 ms | `concorde-check/src/typed_run.rs` |
+| lowering roots dealt to shards in blocks of 256 by weight | largest shard 2.0-2.2x -> 1.4-1.5x the mean | `shards.rs` `partition` |
+| `BodySrc`'s item index built beside the front | tables 5.9 -> 1.8 ms for it | `prep::items_by_tok` |
+
+A/B against main (load 9-11, 7 interleaved runs): total 444.7 -> 367.7 ms, check 100.8 -> 52.1, lower 70.4 -> 46.6,
+codegen 19.9 -> 8.2; front and bodies prep unchanged. Next in this area (SPEED.md items 4, 9, 10): lowering in
+deduplicated rounds without phase A (phase A is now as long as the largest shard, about 30 ms); the front's body step
+(stage 11 ms: deferred template transcription into item expansion); the session fill and the move of bodies into typed
+results (4 + 4 ms); the merge writing each shard as soon as it is planned.
 
 ## Where things stand (2026-12-10, second round)
 
@@ -62,7 +86,8 @@ rules 6.5, builtins 4.2, parsing macro outputs 9.4 (13 dependent rounds: 3.9, 2.
 
 ## Open, with what was measured
 
-1. **The prep "bodies" stage is bounded by the param-env build, not by flatten.** The env table
+1. **The prep "bodies" stage is bounded by the param-env build, not by flatten** (flatten now runs beside the front;
+   still bound by the env build). The env table
    (`concorde_check::gpu::env::build`, gpucheck's) runs on threads alongside `prepare_batch` and takes ~39 ms;
    `prepare_batch` takes ~30 (flatten 22-24 of it). Moving flatten to the GPU saves no wall time until the env build is
    faster or moves. Flatten on the GPU is therefore not started. Its shape (from the previous round): the front's splice
@@ -78,7 +103,8 @@ rules 6.5, builtins 4.2, parsing macro outputs 9.4 (13 dependent rounds: 3.9, 2.
    picked under load from 0/15/25/30/35/40/50% runs; it trades CPU contention against GPU contention.
 3. **Derived bodies in staging (5.5 ms):** derives produce text that is lexed again (`lex_derived`); emitting tokens
    directly would remove the text and the lexer call.
-4. **Shard balance.** Shards are now 1.42-1.47x the mean (the std range is still the largest). Per-root costs are lumpy:
+4. **Shard balance** (superseded by the block dealing of the third round). Shards were then 1.42-1.47x the mean (8
+   shards; the std range is still the largest). Per-root costs are lumpy:
    a root pays for the generic instances it is the first in its shard to need, so no per-root feature predicts them
    well (offline: ideal contiguous cut ~37.6 ms of attributed cost per shard; node counts 69; nodes x per-crate cost
    factor 50; direct generic callee keys did not correlate with shard times at all). More shards cost warm-up rather
@@ -97,7 +123,7 @@ rules 6.5, builtins 4.2, parsing macro outputs 9.4 (13 dependent rounds: 3.9, 2.
    evaluating its fields' array lengths, so the first failure reports the evaluation error and later ones report
    `Unsupported("array length")` from the layout; serial and sharded lowering differ in those texts only (6 stubs).
    Not a codegen difference, but it means a context's cache state can still change messages.
-8. **Imports of core_arch intrinsics** (prog's area): 2,309 of the 2,456 imports are core_arch/SVE `extern "unadjusted"`
+8. **Imports of core_arch intrinsics** (done in the third round: stubbed in lowering): 2,309 of the 2,456 imports are core_arch/SVE `extern "unadjusted"`
    functions imported by their Rust name (`__svclz_s64_m`, `__vmul_p8`; their `link_name` is an LLVM intrinsic), so
    1,610 functions are lowered only to be stubbed by the driver, and the driver spends 8-13 ms looking the names up.
    Recognizing them in lowering (unsupported intrinsics, stubbed there) would remove both.

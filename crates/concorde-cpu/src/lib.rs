@@ -8,6 +8,7 @@
 //!   device creation (0.6 ms instead of 8 ms for 17 busy threads).
 //! - [`UnitQueue`]: a lock-free ticket queue over a table of work-unit records.
 //! - [`RawSlice`], [`Owned`]: unchecked views for data the threads of one job partition among themselves.
+//! - [`trace`]: the whole-process timeline (`CONCORDE_TRACE=<file>`).
 
 mod barrier;
 mod pages;
@@ -15,6 +16,7 @@ mod pool;
 pub mod qos;
 mod queue;
 mod raw;
+pub mod trace;
 
 pub use barrier::{Barrier, idle_spin, spin_or_yield};
 pub use pages::{PageBuf, page_size, prefault, prefaulted_regions, round_up_page};

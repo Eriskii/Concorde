@@ -6,12 +6,13 @@ mod bodies;
 mod facts_build;
 pub mod flatten;
 pub mod locals;
+pub mod preflat;
 pub mod records;
 pub mod synth;
 
 pub use bodies::{
-    BodyBatch, BodySrc, QUERY_CHUNK, par_map, par_map_mut, prepare, prepare_batch, prepare_defs, prepare_sig_consts,
-    why,
+    BodyBatch, BodySrc, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, prepare, prepare_batch, prepare_defs,
+    prepare_sig_consts, why,
 };
 
 use crate::ast::{Body, NONE};
@@ -139,8 +140,13 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
             let dump = dr;
             facts_build::facts(dump.0)
         });
+        let span = concorde_cpu::trace::span("prepare_world: SWorld::build");
         let mut sworld = SWorld::build(dump);
+        drop(span);
+        let span = concorde_cpu::trace::span("prepare_world: wait for facts");
         let mut facts = facts.join().unwrap();
+        drop(span);
+        let _span = concorde_cpu::trace::span("prepare_world: serial tail");
         facts_build::facts_world(&mut facts, &sworld);
         facts.paths = paths.join().unwrap();
         facts.syms = syms.join().unwrap();

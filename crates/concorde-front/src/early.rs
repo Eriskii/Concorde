@@ -46,6 +46,7 @@ impl Early {
             return Ok(None);
         }
         let t0 = std::time::Instant::now();
+        let _span = concorde_cpu::trace::span("early body batch: gather + commit");
         let (mut ranges, mut entries, mut pieces) = (vec![], vec![], HashMap::new());
         for leaf in unparsed_leaves(ex, 0) {
             let Some(entry) = entry_of(ex, leaf) else { continue };
@@ -114,6 +115,7 @@ impl Early {
         let (ctoks, cstarts, cpu_n) = gather(ex, gpu.0, &on_cpu.0)?;
         let mut cpu_at = cstarts.clone();
         cpu_at.push(cpu_n as u32);
+        let span = concorde_cpu::trace::span("late pieces on the CPU twin");
         let late_cpu = if cpu_n > 0 {
             let (kind, flags, aux) =
                 (&ctoks.kind.as_slice()[..cpu_n], &ctoks.flags.as_slice()[..cpu_n], &ctoks.aux.as_slice()[..cpu_n]);
@@ -122,6 +124,8 @@ impl Early {
             None
         };
         es.late_cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        drop(span);
+        let span = concorde_cpu::trace::span("wait: late GPU pieces");
         es.late_cpu_tokens = cpu_n;
         let late_gpu = match pending {
             Some(p) => {
@@ -132,8 +136,12 @@ impl Early {
             None => None,
         };
         es.late_ms = t.elapsed().as_secs_f64() * 1e3;
+        drop(span);
         let t = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("wait: early batch");
         let (early, fs) = self.pending.finish(gpu.1, gpu.0)?;
+        drop(span);
+        let _span = concorde_cpu::trace::span("assemble parsed pieces");
         es.wait_ms = t.elapsed().as_secs_f64() * 1e3;
         es.early_gpu_ms = fs.gpu_ms;
         let t = std::time::Instant::now();

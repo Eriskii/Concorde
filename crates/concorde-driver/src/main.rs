@@ -23,6 +23,14 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     v
 }
 
+/// Worker threads of the type check, the lowering shards and the stages around them: the machine's cores minus two (the
+/// driver thread, which runs phase A of lowering, and the thread that builds the ADT table beside the check), at most
+/// 16. Results do not depend on it (`CONCORDE_THREADS` overrides). On the 18-core M5 Pro, std hello: 381 ms with 8
+/// threads, 348-352 with 16 or 18 (docs/SPEED.md).
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(2).clamp(1, 16)
+}
+
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
 
 fn usage() -> ! {
@@ -32,6 +40,9 @@ fn usage() -> ! {
 
 fn main() {
     let t0 = std::time::Instant::now();
+    // `CONCORDE_TRACE=<file>`: the whole-process timeline (docs/SPEED.md).
+    concorde_cpu::trace::mark("main");
+    concorde_cpu::trace::start_sampler();
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
     let file_arg = args.get(2).filter(|a| !a.starts_with('-')).cloned();
@@ -42,7 +53,7 @@ fn main() {
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
         keep_going: false,
-        threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+        threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
     };
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).
     let mut scratch: Option<std::path::PathBuf> = None;
@@ -86,6 +97,8 @@ fn main() {
     if let Some(d) = &scratch {
         let _ = std::fs::remove_dir_all(d);
     }
+    concorde_cpu::trace::mark("exit");
+    concorde_cpu::trace::finish();
     match r {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {

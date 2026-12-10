@@ -43,41 +43,41 @@ pub fn specs(header: &str) -> Vec<LibrarySpec<'static>> {
 /// Mirrors `struct Chunk` in `check_common.metal`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ChunkD {
-    node_off: u32,
-    n_nodes: u32,
-    var_off: u32,
-    n_vars: u32,
-    body_off: u32,
-    n_bodies: u32,
-    ent_off: u32,
-    n_delta: u32,
-    pool_off: u32,
-    pool_dlen: u32,
-    phase: u32,
-    stack_off: u32,
-    stack_cap: u32,
-    n_eqs: u32,
-    def_off: u32,
-    def_cap: u32,
-    occ_off: u32,
-    occ_cap: u32,
+pub(crate) struct ChunkD {
+    pub(crate) node_off: u32,
+    pub(crate) n_nodes: u32,
+    pub(crate) var_off: u32,
+    pub(crate) n_vars: u32,
+    pub(crate) body_off: u32,
+    pub(crate) n_bodies: u32,
+    pub(crate) ent_off: u32,
+    pub(crate) n_delta: u32,
+    pub(crate) pool_off: u32,
+    pub(crate) pool_dlen: u32,
+    pub(crate) phase: u32,
+    pub(crate) stack_off: u32,
+    pub(crate) stack_cap: u32,
+    pub(crate) n_eqs: u32,
+    pub(crate) def_off: u32,
+    pub(crate) def_cap: u32,
+    pub(crate) occ_off: u32,
+    pub(crate) occ_cap: u32,
 }
 
 /// Mirrors `struct Glob`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Glob {
-    n_items: u32,
-    n_chunks: u32,
-    n_base: u32,
-    pool_blen: u32,
-    n_defs: u32,
-    n_fs: u32,
-    n_fld: u32,
-    option: u32,
-    result: u32,
-    boxed: u32,
+pub(crate) struct Glob {
+    pub(crate) n_items: u32,
+    pub(crate) n_chunks: u32,
+    pub(crate) n_base: u32,
+    pub(crate) pool_blen: u32,
+    pub(crate) n_defs: u32,
+    pub(crate) n_fs: u32,
+    pub(crate) n_fld: u32,
+    pub(crate) option: u32,
+    pub(crate) result: u32,
+    pub(crate) boxed: u32,
 }
 
 const STACK_CAP: usize = 1 << 16;

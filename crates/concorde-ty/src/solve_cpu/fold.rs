@@ -67,6 +67,12 @@ impl Tcx {
         let _ = b;
         match k {
             tk::TUPLE => self.tuple(new),
+            // A type in the length slot (a type variable that stood for a const parameter) would be read as a list
+            // id; it becomes the error const instead.
+            tk::ARRAY if new[1] & CONST_TAG == 0 => {
+                let e = self.error_const();
+                self.mk(k, new[0], e & !CONST_TAG)
+            }
             tk::ARRAY => self.mk(k, new[0], new[1] & !CONST_TAG),
             tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => self.mk(k, new[0], 0),
             tk::FN_DEF
@@ -199,7 +205,14 @@ impl Folder for Subst<'_> {
         if t & CONST_TAG != 0 {
             let l = tcx.list(t & !CONST_TAG);
             return match l[0] {
-                ck::PARAM if (l[1] as usize) < self.args.len() => Fold::Replace(self.args[l[1] as usize]),
+                // A const parameter takes a const argument. Callers instantiate every parameter with a type
+                // variable (consts are not inferred), and a type in a const position would later be read as a list
+                // id (whatever list sits at that offset of this interner): it becomes the error const.
+                ck::PARAM if (l[1] as usize) < self.args.len() => match self.args[l[1] as usize] {
+                    UNSET => Fold::Keep,
+                    a if a & CONST_TAG != 0 => Fold::Replace(a),
+                    _ => Fold::Replace(tcx.error_const()),
+                },
                 _ => Fold::Keep,
             };
         }
@@ -342,5 +355,32 @@ impl Tcx {
             stack.extend_from_slice(&kids);
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interner::TyView;
+
+    /// `[T; N]` with a type variable for `N` (how the solver instantiates impl parameters): the length becomes the
+    /// error const instead of the variable's id read as a list id; a const argument is taken as is.
+    #[test]
+    fn const_params_take_const_args() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let p0 = t.mk(tk::PARAM, 0, 0);
+        let n = t.intern_list(&[ck::PARAM, 1, 0, 0]);
+        let arr = t.mk(tk::ARRAY, p0, n);
+        let u = t.mk(tk::ADT, 7, 0);
+        let var = t.infer(3, 0);
+        let out = t.subst(arr, &[u, var]);
+        let [k, a, b, _] = t.ent(out);
+        assert_eq!((k, a), (tk::ARRAY, u));
+        assert_eq!(t.list(b), &[ck::ERROR, 0, 0, 0]);
+        assert_eq!(t.arg_flags(out), 0);
+        let five = CONST_TAG | t.intern_list(&[ck::VALUE, u, 5, 0]);
+        let out = t.subst(arr, &[u, five]);
+        assert_eq!(t.ent(out)[2], five & !CONST_TAG);
+        assert_eq!(t.subst(CONST_TAG | n, &[u, var]), t.error_const());
     }
 }

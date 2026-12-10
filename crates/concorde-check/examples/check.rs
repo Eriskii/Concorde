@@ -134,8 +134,23 @@ fn real_main() {
         }
         cpu_runs.push((threads, r.results));
     }
+    // History independence: which chunks a worker's solver saw before must not change any result.
+    if args.iter().any(|x| x == "--sweep") {
+        for t in [2, 3, 5, 6, 7, 9, 12, 16, 17, 31] {
+            let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, t, 4000, 64);
+            let d = concorde_check::gpu::run::diff(&cpu_runs[0].1, &r.results);
+            eprintln!(
+                "[sweep] {t} threads vs 1: {} bodies differ {:?}",
+                d.len(),
+                d.iter().take(3).map(|&i| &p.body_paths[i]).collect::<Vec<_>>()
+            );
+        }
+    }
     if args.iter().any(|x| x == "--twin") {
         gpu_twin(&p, &cpu_runs);
+    }
+    if args.iter().any(|x| x == "--lockstep") {
+        lockstep(&p);
     }
     if args.iter().any(|x| x == "--gpu") {
         gpu_metal(&p, &cpu_runs[0].1);
@@ -313,4 +328,66 @@ fn envs_ahead(p: &mut prep::Prepared, cpu_runs: &[(usize, Vec<concorde_check::re
             eprintln!("[envs] {}", prof::take().report());
         }
     }
+}
+
+/// `run_typed` with the item rules on the GPU (`gpu::lockstep`) against `run_typed` on the CPU, both on `--threads`.
+fn lockstep(p: &prep::Prepared) {
+    use concorde_check::gpu::lockstep::{Opts, no_def_digits, run_typed_gpu, typed_text};
+    let threads = arg("--threads", 8);
+    let mut tc = p.tcx.clone();
+    let cpu = exec::run_typed(&p.facts, &p.sworld, &mut tc, p.bodies.clone(), threads, 4000, 64);
+    let mut tg = p.tcx.clone();
+    let opts = Opts::from_env();
+    let (gpu, rec, gs) = run_typed_gpu(&p.facts, &p.sworld, &mut tg, p.bodies.clone(), threads, 4000, 64, opts)
+        .map_err(|e| e.1)
+        .expect("GPU checker");
+    let diff: Vec<usize> = (0..p.bodies.len())
+        .filter(|&i| {
+            typed_text(&cpu.typed[i]) != typed_text(&gpu.typed[i])
+                || no_def_digits(&format!("{:?}", cpu.verdicts[i])) != no_def_digits(&format!("{:?}", gpu.verdicts[i]))
+        })
+        .collect();
+    eprintln!(
+        "[lockstep] {threads} threads, window {}: CPU check {:.1} ms, GPU path check {:.1} ms (setup {:.1} ms); {} bodies \
+         differ; interners equal: {}\n  {:?}\n  {}",
+        opts.window,
+        cpu.check_ms,
+        gpu.check_ms,
+        gs.setup_ms,
+        diff.len(),
+        tc.ents == tg.ents && tc.pool == tg.pool,
+        gs,
+        rec.report()
+    );
+    for &i in diff.iter().take(3) {
+        let (a, b) = (typed_text(&cpu.typed[i]), typed_text(&gpu.typed[i]));
+        let k = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+        let lo = k.saturating_sub(80);
+        eprintln!(
+            "  differs: {} (verdicts {:?} / {:?})\n    cpu ..{}\n    gpu ..{}",
+            p.body_paths[i],
+            cpu.verdicts[i],
+            gpu.verdicts[i],
+            &a[lo..(k + 80).min(a.len())],
+            &b[lo..(k + 80).min(b.len())]
+        );
+    }
+    let fe = (0..tc.ents.len().min(tg.ents.len())).find(|&i| tc.ents[i] != tg.ents[i]);
+    let fp = (0..tc.pool.len().min(tg.pool.len())).find(|&i| tc.pool[i] != tg.pool[i]);
+    eprintln!(
+        "  interners: ents {} / {} (first difference {:?}), pool {} / {} (first difference {:?}), base {} / {}",
+        tc.ents.len(),
+        tg.ents.len(),
+        fe,
+        tc.pool.len(),
+        tg.pool.len(),
+        fp,
+        p.tcx.ents.len(),
+        p.tcx.pool.len()
+    );
+    let d: Vec<_> = (0..tc.ents.len().min(tg.ents.len())).filter(|&i| tc.ents[i] != tg.ents[i]).collect();
+    for &i in d.iter().take(4) {
+        eprintln!("  ent {i}: cpu {:?} gpu {:?}", tc.ents[i], tg.ents[i]);
+    }
+    eprintln!("  {} entries differ", d.len());
 }

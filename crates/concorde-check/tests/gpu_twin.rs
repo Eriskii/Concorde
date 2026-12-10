@@ -1,5 +1,6 @@
 //! The hybrid checker (`gpu::driver`) against `exec::run` on bodies of core: with the kernels' CPU twin, and with the
-//! Metal kernels when `CONCORDE_CHECK_GPU=1`. Every body's result must be identical. Needs `CONCORDE_CHECK_ORACLE`
+//! Metal kernels when `CONCORDE_CHECK_GPU=1` (one chunk at a time, then `gpu::lockstep` against `exec::run_typed` on 4
+//! threads). Every body's result must be identical. Needs `CONCORDE_CHECK_ORACLE`
 //! (see `tests/oracle.rs`, it only selects the bodies). Uses the GPU front half: run with `--test-threads=1`.
 
 use concorde_check::gpu::{driver::Twin, flat::Statics, metal::Metal, run};
@@ -54,4 +55,28 @@ fn body(dir: std::path::PathBuf) {
     assert_eq!(rec.verify[3], 0, "{} drains differ between the GPU and the twin", rec.verify[3]);
     assert!(rec.verify[0] > 10_000, "only {} item records verified", rec.verify[0]);
     assert!(d.is_empty(), "{} bodies differ between the GPU checker and exec::run", d.len());
+
+    use concorde_check::gpu::lockstep::{Opts, no_def_digits, run_typed_gpu, typed_text};
+    let mut tc = p.tcx.clone();
+    let cpu = exec::run_typed(&p.facts, &p.sworld, &mut tc, p.bodies.clone(), 4, 4000, 64);
+    let mut tg = p.tcx.clone();
+    let opts = Opts { window: 4, verify: true };
+    let (gpu, rec, gs) = run_typed_gpu(&p.facts, &p.sworld, &mut tg, p.bodies.clone(), 4, 4000, 64, opts)
+        .map_err(|e| e.1)
+        .expect("lockstep");
+    println!("lockstep: {gs:?}\n  {}", rec.report());
+    assert!(gs.error.is_none(), "GPU error: {:?}", gs.error);
+    assert_eq!(rec.verify[1], 0, "{} lockstep item records differ between the GPU and the twin", rec.verify[1]);
+    assert!(rec.verify[0] > 10_000, "only {} lockstep item records verified", rec.verify[0]);
+    let text = |v: &exec::Verdict| no_def_digits(&format!("{v:?}"));
+    let d: Vec<usize> = (0..p.bodies.len())
+        .filter(|&i| {
+            typed_text(&cpu.typed[i]) != typed_text(&gpu.typed[i]) || text(&cpu.verdicts[i]) != text(&gpu.verdicts[i])
+        })
+        .collect();
+    for &i in d.iter().take(5) {
+        println!("lockstep differs: {}", p.body_paths[i]);
+    }
+    assert!(d.is_empty(), "{} bodies differ between gpu::lockstep and exec::run_typed", d.len());
+    assert!(tc.ents == tg.ents && tc.pool == tg.pool, "the interners differ after the import");
 }

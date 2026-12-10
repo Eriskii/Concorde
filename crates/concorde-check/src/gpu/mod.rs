@@ -15,6 +15,7 @@ pub mod driver;
 pub mod env;
 pub mod flat;
 pub mod import;
+pub mod lockstep;
 pub mod metal;
 pub mod msl;
 pub mod out;

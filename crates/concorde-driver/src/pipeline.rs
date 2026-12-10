@@ -50,6 +50,10 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
 }
 
 fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
+    if std::env::var_os("CONCORDE_CHECK_GPU").is_none_or(|v| v != "0") {
+        // The type checker's kernels compile on the boot threads while the front half runs.
+        concorde_gpu::boot::prewarm(&concorde_check::gpu::lockstep::specs());
+    }
     let library = format!("{}/lib/rustlib/src/rust/library", env!("CONCORDE_SYSROOT"));
     let strip = format!("{}/lib/rustlib/src/rust/", env!("CONCORDE_SYSROOT"));
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
@@ -86,11 +90,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
     let refs = WorldRefs { corpus: &world.corpus, resolved: &world.resolved, ctx: &world.ctx };
-    // With `CONCORDE_ENV_TABLE=1`, the param envs of every def with a body are elaborated meanwhile, on threads of their
-    // own (`concorde_check::gpu::env`; they need only the solver world). Off by default: the table's types shift the
-    // interner's ids, and 3 of the 30 M1 binaries then come out different (same behavior), so something after the
-    // check depends on type id order; and on 8 threads it does not pay (docs/TYPES.md).
-    let env_table = std::env::var_os("CONCORDE_ENV_TABLE").is_some_and(|v| v == "1");
+    // The param envs of every def with a body are elaborated meanwhile, on threads of their own
+    // (`concorde_check::gpu::env`; they need only the solver world). The table shifts the interner's ids; the output
+    // does not depend on them (docs/TYPES.md). `CONCORDE_ENV_TABLE=0` turns it off.
+    let env_table = std::env::var_os("CONCORDE_ENV_TABLE").is_none_or(|v| v != "0");
     let (batch, envs) = {
         let (sw, tcx, facts) = (&p.sworld, &mut p.tcx, &p.facts);
         std::thread::scope(|scope| {
@@ -143,8 +146,59 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Type check: one parallel batch over every prepared body.
     let t = Instant::now();
-    let tr = run_typed(&p.facts, &p.sworld, &mut p.tcx, batch.bodies, cfg.threads, WAVE_NODES, WAVE_BODIES);
-    sc.stage(&format!("type check (T4) [cpu, {} threads]", cfg.threads), ms(t));
+    // The item rules of every round run on the GPU (`concorde_check::gpu::lockstep`, same results as `run_typed`);
+    // `CONCORDE_CHECK_GPU=0` keeps them on the CPU. If the GPU cannot be set up, the CPU checks everything.
+    let mut on_gpu = std::env::var_os("CONCORDE_CHECK_GPU").is_none_or(|v| v != "0");
+    let mut bodies = batch.bodies;
+    let mut tr = None;
+    if on_gpu {
+        let opts = concorde_check::gpu::lockstep::Opts::from_env();
+        let th = cfg.threads;
+        match concorde_check::gpu::lockstep::run_typed_gpu(
+            &p.facts,
+            &p.sworld,
+            &mut p.tcx,
+            bodies,
+            th,
+            WAVE_NODES,
+            WAVE_BODIES,
+            opts,
+        ) {
+            Ok((r, rec, gs)) => {
+                sc.notes.push(format!(
+                    "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items), setup {:.1} ms, \
+                     workers waited {:.1} ms summed, {} chunks redone on the CPU{}",
+                    gs.gpu_ms,
+                    gs.cmd_buffers,
+                    gs.submits,
+                    gs.items,
+                    gs.setup_ms,
+                    gs.wait_ms,
+                    gs.cpu_chunks,
+                    gs.error.map(|e| format!(", GPU error (rest decided on the CPU): {e}")).unwrap_or_default()
+                ));
+                if opts.verify {
+                    sc.notes.push(format!(
+                        "check on the GPU, verified: {} item records, {} differ from the twin",
+                        rec.verify[0], rec.verify[1]
+                    ));
+                }
+                tr = Some(r);
+                bodies = vec![];
+            }
+            Err((b, e)) => {
+                sc.notes.push(format!("check: no GPU ({e}), checked on the CPU"));
+                bodies = b;
+                on_gpu = false;
+            }
+        }
+    }
+    let tr = match tr {
+        Some(r) => r,
+        None => run_typed(&p.facts, &p.sworld, &mut p.tcx, bodies, cfg.threads, WAVE_NODES, WAVE_BODIES),
+    };
+    let mode = if on_gpu { "gpu+cpu" } else { "cpu" };
+    sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), ms(t));
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
     sc.stage_sub("import types [cpu, serial]", tr.import_ms);
     sc.stage_sub("rewrite results [cpu, threads]", tr.fix_ms);

@@ -5,8 +5,8 @@ use super::tcx::FxMap;
 use super::world::{DefInfo, ImplRec, NS_TYPE, NS_VALUE, Pred, World};
 use crate::consts::{NONE, UNSET, attr};
 use crate::dump::Dump;
-use concorde_resolve::output::Def;
 use concorde_resolve::consts::dk;
+use concorde_resolve::output::Def;
 use concorde_syntax::ast;
 
 /// The buffers the passes read, as plain slices (the `Dump` itself is not `Sync`).
@@ -256,11 +256,7 @@ fn maps(i: &In) -> Maps {
             trait_fns.entry(def.parent).or_default().push(def.id);
         }
         // Own generics of the def (zero for a def without a node).
-        let own = if def.node != NONE && (def.node as usize) < i.head.len() {
-            gi[def.node as usize][0]
-        } else {
-            0
-        };
+        let own = if def.node != NONE && (def.node as usize) < i.head.len() { gi[def.node as usize][0] } else { 0 };
         if def.kind == dk::ASSOC_TY && pk_ == dk::TRAIT && own == 0 {
             trait_tys.entry(def.parent).or_default().push(def.id);
         }

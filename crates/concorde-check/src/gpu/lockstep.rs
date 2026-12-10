@@ -11,7 +11,9 @@
 //!   are back, `Stepper::end` applies them in item order with the CPU fires and drains, and the group's next round
 //!   begins.
 //! - **The GPU thread** (the caller's) puts every submission that is ready into one command buffer: the three item
-//!   kernels over each slot's items, slot by slot.
+//!   kernels over each slot's items, slot by slot. Up to two buffers are in flight (`concorde_gpu::MAX_IN_FLIGHT`):
+//!   submissions that arrive while one runs go into the next at once instead of waiting for it, and the buffers'
+//!   completion handlers wake the thread.
 //!
 //! Results do not depend on which worker checks a chunk or on the interleaving of chunks on a worker's solver
 //! (answers are a function of the goal: `check --sweep`), so they equal `run_typed`'s.
@@ -26,8 +28,9 @@ use crate::cx::{Chk, Lang};
 use crate::exec::{ChunkOut, TypedRun, check_chunk_cpu, chunks, finish_typed, part_of};
 use crate::facts::Facts;
 use crate::merge::Base;
-use concorde_gpu::{GpuBuffer, MetalContext};
+use concorde_gpu::{CommandBatch, GpuBuffer, MAX_IN_FLIGHT, MetalContext, PendingBatch};
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -43,13 +46,17 @@ pub struct Opts {
     pub window: usize,
     /// Every record is also computed by the twin and compared (`Record::verify`).
     pub verify: bool,
+    /// Command buffers in flight at most, 1 or 2 (`CONCORDE_CHECK_GPU_DEPTH`, default 2).
+    pub depth: usize,
 }
 
 impl Opts {
     pub fn from_env() -> Opts {
-        let window = std::env::var("CONCORDE_CHECK_GPU_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(WINDOW);
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+        let window = num("CONCORDE_CHECK_GPU_WINDOW").unwrap_or(WINDOW);
         let verify = std::env::var_os("CONCORDE_CHECK_GPU_VERIFY").is_some_and(|v| v == "1");
-        Opts { window: window.max(1), verify }
+        let depth = num("CONCORDE_CHECK_GPU_DEPTH").unwrap_or(MAX_IN_FLIGHT);
+        Opts { window: window.max(1), verify, depth: depth.clamp(1, MAX_IN_FLIGHT) }
     }
 }
 
@@ -189,6 +196,26 @@ enum Req {
     Submit { slot: usize, n_items: usize, n_chunks: usize },
     /// Slot `slot` needs at least these capacities (it is idle), keeping its first `ed`/`pd` delta entries.
     Grow { slot: usize, need: Caps, ed: usize, pd: usize },
+    /// A command buffer finished (from its completion handler).
+    Landed,
+    /// A worker is done (sent when its thread ends, unwinding included): it has no request outstanding.
+    Bye,
+}
+
+/// Sends `Req::Bye` when dropped.
+struct Bye(Sender<Req>);
+
+impl Drop for Bye {
+    fn drop(&mut self) {
+        let _ = self.0.send(Req::Bye);
+    }
+}
+
+/// A command buffer in flight: the submissions `(slot, items, chunks)` it decides.
+struct Flight {
+    pending: PendingBatch,
+    subs: Vec<(usize, usize, usize)>,
+    items: usize,
 }
 
 enum Rep {
@@ -631,8 +658,8 @@ impl Gpu {
         }
     }
 
-    /// One command buffer over the submissions `subs` (`(slot, items, chunks)`).
-    fn decide(&self, subs: &[(usize, usize, usize)]) -> Result<f64, String> {
+    /// One command buffer over the submissions `subs` (`(slot, items, chunks)`), encoded, not committed.
+    fn decide(&self, subs: &[(usize, usize, usize)]) -> Result<CommandBatch, String> {
         let b = self.ctx.begin_batch()?;
         for k in FIRE_KERNELS {
             b.bind_pipeline(self.ctx.pipeline(k));
@@ -659,7 +686,7 @@ impl Gpu {
                 b.dispatch_threads(n_items, 64);
             }
         }
-        b.commit_and_wait()
+        Ok(b)
     }
 }
 
@@ -742,6 +769,7 @@ pub fn run_typed_gpu(
                 std::thread::Builder::new()
                     .stack_size(256 << 20)
                     .spawn_scoped(sc, move || {
+                        let _bye = Bye(req_tx.clone());
                         let mut wk = Worker {
                             sh,
                             solver: Solver::new(sh.w, sh.base_tcx.clone()),
@@ -767,18 +795,18 @@ pub fn run_typed_gpu(
                     })
                     .expect("checker thread");
             }
-            drop(req_tx);
             // The GPU thread: every submission that is ready goes into the next command buffer (several if they
-            // hold more than `MAX_CMD_ITEMS` items). After a GPU error the workers decide on the CPU.
-            while let Ok(first) = req_rx.recv() {
-                let mut reqs = vec![first];
-                while let Ok(r) = req_rx.try_recv() {
-                    reqs.push(r);
-                }
-                let mut subs: Vec<(usize, usize, usize)> = vec![];
-                for r in reqs {
+            // hold more than `MAX_CMD_ITEMS` items) as soon as fewer than `depth` buffers are in flight; buffers retire
+            // in commit order. After a GPU error nothing more is committed and the workers decide on the CPU.
+            let mut queued: Vec<(usize, usize, usize)> = vec![];
+            let mut flights: VecDeque<Flight> = VecDeque::new();
+            let mut byes = 0;
+            while byes < threads || !flights.is_empty() || !queued.is_empty() {
+                let room = !queued.is_empty() && flights.len() < opts.depth;
+                let first = if room { req_rx.try_recv().ok() } else { req_rx.recv().ok() };
+                for r in first.into_iter().chain(std::iter::from_fn(|| req_rx.try_recv().ok())) {
                     match r {
-                        Req::Submit { slot, n_items, n_chunks } => subs.push((slot, n_items, n_chunks)),
+                        Req::Submit { slot, n_items, n_chunks } => queued.push((slot, n_items, n_chunks)),
                         Req::Grow { slot, need, ed, pd } => {
                             let s = &mut gpu.slots[slot];
                             let rep = match s.grow(&gpu.ctx, need, ed, pd) {
@@ -787,31 +815,54 @@ pub fn run_typed_gpu(
                             };
                             let _ = rep_tx[slot].send(rep);
                         }
+                        Req::Landed => {}
+                        Req::Bye => byes += 1,
                     }
                 }
-                let mut i = 0;
-                while i < subs.len() {
-                    let (mut j, mut items) = (i, 0usize);
-                    while j < subs.len() && (j == i || items + subs[j].1 <= MAX_CMD_ITEMS) {
-                        items += subs[j].1;
+                while flights.front().is_some_and(|f| f.pending.is_complete()) {
+                    let f = flights.pop_front().unwrap();
+                    let ok = match f.pending.wait() {
+                        Ok(ms) => {
+                            gs.gpu_ms += ms;
+                            gs.cmd_buffers += 1;
+                            gs.submits += f.subs.len() as u64;
+                            gs.items += f.items as u64;
+                            true
+                        }
+                        Err(e) => {
+                            err.get_or_insert(e);
+                            false
+                        }
+                    };
+                    for &(slot, ..) in &f.subs {
+                        let _ = rep_tx[slot].send(if ok { Rep::Done } else { Rep::Failed(String::new()) });
+                    }
+                }
+                while !queued.is_empty() && (err.is_some() || flights.len() < opts.depth) {
+                    let (mut j, mut items) = (0, 0usize);
+                    while j < queued.len() && (j == 0 || items + queued[j].1 <= MAX_CMD_ITEMS) {
+                        items += queued[j].1;
                         j += 1;
                     }
-                    let part = &subs[i..j];
+                    let subs: Vec<_> = queued.drain(..j).collect();
                     if err.is_none() {
-                        match gpu.decide(part) {
-                            Ok(ms) => {
-                                gs.gpu_ms += ms;
-                                gs.cmd_buffers += 1;
-                                gs.submits += part.len() as u64;
-                                gs.items += items as u64;
+                        let landed = req_tx.clone();
+                        let commit = gpu.decide(&subs).and_then(|b| {
+                            b.commit_notify(move || {
+                                let _ = landed.send(Req::Landed);
+                            })
+                        });
+                        match commit {
+                            Ok(pending) => {
+                                flights.push_back(Flight { pending, subs, items });
+                                continue;
                             }
                             Err(e) => err = Some(e),
                         }
                     }
-                    for &(slot, ..) in part {
-                        let _ = rep_tx[slot].send(if err.is_none() { Rep::Done } else { Rep::Failed(String::new()) });
+                    for &(slot, ..) in &subs {
+                        let _ = rep_tx[slot].send(Rep::Failed(String::new()));
                     }
-                    i = j;
                 }
             }
         });

@@ -1,13 +1,13 @@
 //! The driver: every stage once, in order, with a wall-clock breakdown.
 
 use crate::adapt::{self, CrateMap};
-use crate::cfgattr::{self, CfgAttrStats};
+use crate::cfgattr::CfgAttrStats;
 use crate::inputs::{self, Staged};
 use crate::splice::{self, Merged};
 use crate::upload;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
-use concorde_gpu::MetalContext;
+use concorde_gpu::{GpuBuffer, MetalContext};
 use concorde_load::{LoadOptions, Loaded, Loader, UserCrate};
 use concorde_resolve::Resolved;
 use concorde_ty::Lowered;
@@ -19,16 +19,23 @@ pub struct Options {
     /// `<sysroot>/lib/rustlib/src/rust/library`.
     pub library: PathBuf,
     pub user: Option<UserCrate>,
-    /// Leave `core_arch` / `core_simd` unread (the default of the loader and the metric).
+    /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
+    /// tests only.
     pub lazy: bool,
-    /// Worker threads of the loader and of the expansion parser (0: the loader's default).
+    /// Parse and expand every body here, put the bodies into the resolver's arena (`bodies.rs`), so items declared
+    /// inside bodies get DefIds, and resolve every path of every body on the GPU (`Resolved::resolve_bodies`): the
+    /// records go to `World::bodies`, and those of type paths into the header path table before collect, so the
+    /// headers of items declared inside bodies resolve.
+    pub bodies: bool,
+    /// Worker threads of the loader and of the expansion parser (0: the loader's default, and the parser on the
+    /// process-wide pool the expander uses).
     pub threads: usize,
     pub max_rounds: usize,
 }
 
 impl Options {
     pub fn new(library: impl Into<PathBuf>) -> Options {
-        Options { library: library.into(), user: None, lazy: true, threads: 0, max_rounds: 200 }
+        Options { library: library.into(), user: None, lazy: false, bodies: false, threads: 0, max_rounds: 200 }
     }
 }
 
@@ -42,12 +49,16 @@ pub struct Timings {
     pub load: f64,
     pub adapt: f64,
     pub expand: f64,
+    /// Parsing and expanding every body (`Options::bodies`).
+    pub bodies: f64,
+    /// The splice, `cfg_attr` included.
     pub splice: f64,
-    pub cfg_attr: f64,
     pub stage: f64,
     /// Waiting for the token copies after the splice finished.
     pub overlap_wait: f64,
     pub resolve: f64,
+    /// Resolving the paths of every body and merging those of type paths into the header table (`Options::bodies`).
+    pub body_resolve: f64,
     pub collect: f64,
     pub total: f64,
 }
@@ -55,16 +66,17 @@ pub struct Timings {
 impl Timings {
     pub fn report(&self) -> String {
         format!(
-            "load {:.1} | adapt {:.1} | expand {:.1} | splice {:.1} | cfg_attr {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
-             collect {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
+            "load {:.1} | adapt {:.1} | expand {:.1} | bodies {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
+             body paths {:.1} | collect {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
             self.load,
             self.adapt,
             self.expand,
+            self.bodies,
             self.splice,
-            self.cfg_attr,
             self.stage,
             self.overlap_wait,
             self.resolve,
+            self.body_resolve,
             self.collect,
             self.ctx,
             self.wait_helpers,
@@ -84,10 +96,20 @@ pub struct Front {
     pub lowered: Lowered,
     pub cfg_attr: CfgAttrStats,
     pub rounds: usize,
+    /// What parsing and expanding every body did (`Options::bodies`).
+    pub body_stats: Option<concorde_expand::driver::BodyStats>,
+    /// The resolved paths of every body (`Options::bodies`), keyed by the leaves of `Merged::body_leaves`.
+    pub body_paths: Option<concorde_resolve::bodies::BodyRes>,
     /// Calls the expander could not resolve (nothing found for their macro name).
     pub unresolved_calls: usize,
     pub diags: Vec<Diag>,
     pub timings: Timings,
+}
+
+/// Room for what expansion adds, in tenths of the loaded count: `(allocated, faulted in)`.
+struct Growth {
+    nodes: (usize, usize),
+    toks: (usize, usize),
 }
 
 fn ms(t: Instant) -> f64 {
@@ -98,13 +120,14 @@ fn ms(t: Instant) -> f64 {
 pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     let mut tm = Timings::default();
     // Keep the GPU clocks climbing during the long CPU stages; `CommandBatch::commit` hands over by itself.
-    if std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0") {
+    let pump = std::env::var_os("CONCORDE_FRONT_PUMP").is_none_or(|v| v != "0");
+    if pump {
         concorde_gpu::boot::pump_start();
     }
     // Helper: the expansion parser's grammar (the Metal device is created by `concorde_gpu::boot_at_start!` in a binary
     // that opts in; otherwise `MetalContext::empty` creates it on first use, below).
     let threads = opts.threads;
-    let syn_thread = std::thread::spawn(move || Syn::new(if threads == 0 { 8 } else { threads }));
+    let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
 
     let t = Instant::now();
     let loader = Loader::new(opts.threads)?;
@@ -121,13 +144,35 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
     tm.ctx = ms(w);
-    let est = ld.n_nodes * 2 + (1 << 16);
-    let prefault = splice::Cols::alloc(&ctx, est)?.prefault_async(ld.n_nodes * 9 / 5);
+    // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
+    // the loaded nodes and 0.4x the tokens; bodies another 2.1x the nodes and 0.6x the tokens (the std graph).
+    let g = if opts.bodies {
+        Growth { nodes: (40, 36), toks: (25, 21) }
+    } else {
+        Growth { nodes: (20, 18), toks: (20, 15) }
+    };
+    let est = ld.n_nodes * g.nodes.0 / 10 + (1 << 16);
+    let prefault = splice::Cols::alloc(&ctx, est)?.prefault_async(ld.n_nodes * g.nodes.1 / 10);
 
     let t = Instant::now();
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&ld, &map);
     tm.adapt = ms(t);
+
+    // The token columns and sources the type stages read, faulted in during the expansion (which adds about 0.4x
+    // the tokens). Not earlier: the adapter's copies fault pages in on all cores.
+    let (nt, ns) = (ld.n_tokens, ld.src().len());
+    let prefault_toks = upload::TokBufs::alloc_cap(&ctx, nt * g.toks.0 / 10 + (1 << 16), ns + ns / 4 + (1 << 20))?
+        .prefault_async(nt * g.toks.1 / 10, ns + ns / 8);
+
+    // The type stage's tables, allocated now for an upper bound of the node count (expansion adds about 0.55x the
+    // nodes) and handed to the GPU driver, which makes them resident (wires and maps them; several ms of kernel
+    // work, otherwise paid by the type stage's command buffer) while the CPU expands.
+    let reserve = concorde_ty::Reserve::new(&ctx, ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16))?;
+    let warm_tables = upload::make_resident(&ctx, &[], &[], reserve.buffers())?;
+    if pump {
+        concorde_gpu::boot::pump_start();
+    }
 
     let t = Instant::now();
     let w = Instant::now();
@@ -138,41 +183,51 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    let rounds = ex.run(&mut syn, opts.max_rounds)?;
-    // Bodies with block-level items: parsed now, so their items are in the tree the header stages see.
-    let tb = Instant::now();
-    let block_bodies = ex.expand_block_item_bodies(&mut syn)?;
-    if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
-        eprintln!("[front] bodies with block-level items: {block_bodies} ({:.1} ms)", ms(tb));
+    // After the first round the prefaulted buffers are taken back and made resident the same way (about 4 ms of
+    // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
+    let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
+    let (cols, tb) = (prefault.join(), prefault_toks.join());
+    let (tw, tbytes) = tb.columns();
+    let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
+    let warm = upload::make_resident(&ctx, &words, &tbytes, &[])?;
+    if pump {
+        concorde_gpu::boot::pump_start();
     }
+    let rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
+    let mut body_stats = None;
+    if opts.bodies {
+        let t = Instant::now();
+        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn)?);
+        tm.bodies = ms(t);
+    }
 
     // The token columns and the sources are final: copy them into Metal buffers on worker threads while this thread
     // splices.
     let t = Instant::now();
     let nm = inputs::intern_names(&mut ex);
-    let mut tb = upload::TokBufs::alloc(&ctx, &ex)?;
+    warm.wait()?;
+    warm_tables.wait()?;
+    let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
-    let mut cols = prefault.join();
+    let mut cols = cols;
     if cols.cap() < ex.arena.len() {
         cols = splice::Cols::alloc(&ctx, ex.arena.len())?;
     }
     tm.stage = ms(t);
     let seq = std::env::var_os("CONCORDE_FRONT_SEQ").is_some();
     let (early, tasks) = if seq { (tasks, vec![]) } else { (vec![], tasks) };
-    let (merged, cols, cfg_attr) = upload::overlapped(tasks, || {
+    let (merged, cols) = upload::overlapped(tasks, || {
         let t = Instant::now();
-        let (merged, mut cols) = splice::splice(&ex, &ld, &map, cols);
+        let r = splice::splice(&ex, &ld, &map, cols);
         tm.splice = ms(t);
-        let t = Instant::now();
-        let cfg_attr = cfgattr::apply(&ex, &merged, &mut cols);
-        tm.cfg_attr = ms(t);
-        (merged, cols, cfg_attr)
+        r
     });
+    let cfg_attr = merged.cfg_attr;
     let tw = Instant::now();
     upload::par(early);
-    tm.overlap_wait = ms(tw) + ms(t) - tm.stage - tm.splice - tm.cfg_attr;
+    tm.overlap_wait = ms(tw) + ms(t) - tm.stage - tm.splice;
     let t = Instant::now();
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
     tm.stage += ms(t);
@@ -203,13 +258,24 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         );
     }
 
+    // Every body's paths, and those of type paths into the header table (the headers of items inside bodies).
+    let mut body_paths = None;
+    // `CONCORDE_FRONT_BODY_PATHS=0` leaves them out (the first runs of a changed body kernel on small inputs).
+    if opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0") {
+        let t = Instant::now();
+        let arena = staged.arena();
+        let br = resolved.resolve_bodies(&ctx, &arena, staged.resolve_input().hygiene, &merged.body_leaves, true)?;
+        tm.body_resolve = ms(t);
+        body_paths = Some(br);
+    }
+
     if std::env::var_os("CONCORDE_FRONT_TWICE").is_some() {
         let t = Instant::now();
         let l = concorde_ty::lower_headers(&ctx, &staged.ty_input(&resolved))?;
         eprintln!("[front] first collect {:.1} ms: {:?}", ms(t), l.stats);
     }
     let t = Instant::now();
-    let lowered = concorde_ty::lower_headers(&ctx, &staged.ty_input(&resolved))?;
+    let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve)?;
     tm.collect = ms(t);
     tm.total = ms(t0);
     let diags = ex.diags.clone();
@@ -224,6 +290,8 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         lowered,
         cfg_attr,
         rounds,
+        body_stats,
+        body_paths,
         unresolved_calls,
         diags,
         timings: tm,
@@ -241,6 +309,10 @@ pub struct World {
     pub timings: Timings,
     /// Milliseconds spent moving the buffers into the `Corpus` (`compat`).
     pub compat_ms: f64,
+    /// The resolved paths of every body (`Options::bodies`), and the expander node of every arena node
+    /// (`Merged::old`), which maps the records' arena nodes back to the expander's.
+    pub bodies: Option<concorde_resolve::bodies::BodyRes>,
+    pub merged_old: Vec<u32>,
 }
 
 impl Front {
@@ -256,6 +328,8 @@ impl Front {
             ld: self.ld,
             timings: self.timings,
             compat_ms: ms(t),
+            bodies: self.body_paths,
+            merged_old: self.merged.old,
         })
     }
 }

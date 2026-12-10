@@ -1,0 +1,296 @@
+//! The scoreboard: wall time per stage, how many bodies got through each stage, the most common failure reasons per
+//! stage, and what was emitted. Printed by `--timings` and by `concorde scoreboard`.
+
+use concorde_lower::{Stats, class};
+use std::collections::HashMap;
+
+/// Failure stages, in pipeline order.
+pub const STAGES: [&str; 4] = ["parse", "prepare", "check", "lower"];
+const TOP: usize = 10;
+
+#[derive(Default)]
+pub struct Score {
+    pub crates: Vec<String>,
+    pub threads: usize,
+    pub total_ms: f64,
+    /// `(name, ms, is a sub-stage)`.
+    pub stages: Vec<(String, f64, bool)>,
+    pub notes: Vec<String>,
+    pub with_body: usize,
+    pub with_body_consts: usize,
+    pub no_body: usize,
+    pub parsed: usize,
+    pub prepared: usize,
+    pub invocations: usize,
+    pub expand_failed: usize,
+    pub queries: usize,
+    pub unresolved: usize,
+    pub inner_items: usize,
+    pub bodies_with_items: usize,
+    pub unexpanded: usize,
+    pub checked: usize,
+    pub clean: usize,
+    pub roots: usize,
+    pub roots_consts: usize,
+    /// Function id of each root -> whether it is a const/static initializer.
+    pub root_kind: HashMap<u32, bool>,
+    /// Roots that ended up stubbed (lowering or back end): fns, initializers.
+    pub roots_stubbed: [usize; 2],
+    pub ok: [usize; class::N],
+    pub stubbed: [usize; class::N],
+    pub reach_stubs: usize,
+    /// Functions lowered fine but rejected by the back end (stubbed in place).
+    pub codegen_stubs: usize,
+    pub user_stubs: usize,
+    pub reach_funcs: usize,
+    pub reach_statics: usize,
+    pub all_statics: usize,
+    /// Failure reasons per stage (normalized), with counts.
+    pub fails: [HashMap<String, usize>; 4],
+    pub reach_examples: Vec<String>,
+    pub funcs: usize,
+    pub ops: usize,
+    pub blocks: usize,
+    pub code_bound_words: u64,
+    pub out_bytes: u64,
+}
+
+/// A reason with the specifics that would split one cause into many lines removed: def paths and numbers.
+pub fn reason_key(s: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    for w in s.split_whitespace() {
+        let w = if w.contains("::") && !w.starts_with('`') {
+            "<path>".to_string()
+        } else {
+            let mut o = String::new();
+            let mut digit = false;
+            for c in w.chars() {
+                if c.is_ascii_digit() {
+                    if !digit {
+                        o.push('N');
+                    }
+                    digit = true;
+                } else {
+                    o.push(c);
+                    digit = false;
+                }
+            }
+            o
+        };
+        if out.last() != Some(&w) || w != "<path>" {
+            out.push(w);
+        }
+    }
+    let mut r = out.join(" ");
+    if r.len() > 110 {
+        let mut cut = 107;
+        while !r.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        r.truncate(cut);
+        r.push_str("...");
+    }
+    r
+}
+
+/// The cause a normalized reason belongs to: without the leading def path, the trailing `[in NODE at byte ..]`, the
+/// details after a second `: `, and names in backticks. The histograms are printed by cause (`CONCORDE_SCORE_ALL=1`
+/// prints every reason).
+pub fn cause_key(r: &str) -> String {
+    let mut s = r.trim_start_matches("<path> ").to_string();
+    if let Some(i) = s.find(" [in ") {
+        s.truncate(i);
+    }
+    if let Some(i) = s.find(": ").and_then(|a| s[a + 2..].find(": ").map(|b| a + 2 + b)) {
+        s.truncate(i);
+    }
+    let mut out = String::new();
+    let mut in_tick = false;
+    for c in s.chars() {
+        if c == '`' {
+            if !in_tick {
+                out.push_str("`..");
+            }
+            in_tick = !in_tick;
+        }
+        if !in_tick {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn pct(a: usize, b: usize) -> String {
+    if b == 0 { "-".into() } else { format!("{:.1}%", a as f64 * 100.0 / b as f64) }
+}
+
+impl Score {
+    pub fn stage(&mut self, name: &str, ms: f64) {
+        if std::env::var_os("CONCORDE_PROGRESS").is_some() {
+            eprintln!("[progress] {name}: {ms:.1} ms (rss {} MiB)", crate::rss::max_rss() >> 20);
+        }
+        self.stages.push((name.to_string(), ms, false));
+    }
+
+    pub fn stage_sub(&mut self, name: &str, ms: f64) {
+        self.stages.push((name.to_string(), ms, true));
+    }
+
+    pub fn fail(&mut self, stage: usize, why: String) {
+        *self.fails[stage].entry(reason_key(&why)).or_insert(0) += 1;
+    }
+
+    pub fn take_lower(&mut self, ls: &Stats) {
+        self.ok = ls.ok;
+        self.stubbed = ls.stubbed;
+        self.reach_funcs = ls.reach_funcs;
+        self.reach_statics = ls.reach_statics;
+        self.all_statics = ls.all_statics;
+        for s in &ls.stubs {
+            self.fail(3, s.reason.clone());
+            if let Some(&c) = self.root_kind.get(&s.fid) {
+                self.roots_stubbed[c as usize] += 1;
+            }
+            if s.reachable {
+                self.reach_stubs += 1;
+                if self.reach_examples.len() < 8 {
+                    self.reach_examples.push(format!("{}: {}", s.name, s.reason));
+                }
+            }
+            if s.user {
+                self.user_stubs += 1;
+            }
+        }
+    }
+
+    /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
+    pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats) {
+        for r in rj {
+            self.fail(3, r.reason.clone());
+            if let Some(&c) = self.root_kind.get(&(r.func as u32)) {
+                self.roots_stubbed[c as usize] += 1;
+            }
+            self.codegen_stubs += 1;
+            let reachable = r.func < ls.reach_funcs;
+            if reachable {
+                self.reach_stubs += 1;
+                if self.reach_examples.len() < 8 {
+                    self.reach_examples.push(format!(
+                        "{}: {}",
+                        ls.names.get(r.func).cloned().unwrap_or_default(),
+                        r.reason
+                    ));
+                }
+            }
+            if ls.user.get(r.func) == Some(&true) {
+                self.user_stubs += 1;
+            }
+        }
+    }
+
+    pub fn print(&self, file: &str, err: Option<&String>) {
+        let e = |s: String| eprintln!("{s}");
+        e(format!("concorde build {file}: total {:.1} ms", self.total_ms));
+        e(format!("  crates: {} ({} threads)", self.crates.join(", "), self.threads));
+        for (name, v, sub) in &self.stages {
+            if *sub {
+                e(format!("    {name:<36} {v:8.2} ms"));
+            } else {
+                e(format!("  {name:<38} {v:8.2} ms"));
+            }
+        }
+        for n in &self.notes {
+            e(format!("  {n}"));
+        }
+        let fns = self.with_body - self.with_body_consts;
+        e("  bodies (every def with a body in the linked crates)".into());
+        e(format!(
+            "    total          {:>7}   (fns {fns}, const/static initializers {}; {} more declared without a body)",
+            self.with_body, self.with_body_consts, self.no_body
+        ));
+        e(format!("    parsed         {:>7}   {}", self.parsed, pct(self.parsed, self.with_body)));
+        e(format!(
+            "    prepared       {:>7}   {}   ({} macro calls expanded, {} bodies with a failed expansion; {} path queries, {} unresolved)",
+            self.prepared,
+            pct(self.prepared, self.with_body),
+            self.invocations,
+            self.expand_failed,
+            self.queries,
+            self.unresolved
+        ));
+        e(format!(
+            "    inner items    {:>7}   items declared inside {} bodies (defs of their own: their bodies are counted above); {} macro calls left unexpanded",
+            self.inner_items, self.bodies_with_items, self.unexpanded
+        ));
+        e(format!(
+            "    type-checked   {:>7}   clean {} = {} of all bodies ({} of checked)",
+            self.checked,
+            self.clean,
+            pct(self.clean, self.with_body),
+            pct(self.clean, self.checked)
+        ));
+        let roots_fns = self.roots - self.roots_consts;
+        let ok_fns = roots_fns - self.roots_stubbed[0];
+        let ok_consts = self.roots_consts - self.roots_stubbed[1];
+        e(format!(
+            "    lowered        {:>7}   of {} non-generic ({}): fns {ok_fns}/{roots_fns}, const/static initializers {ok_consts}/{}",
+            ok_fns + ok_consts,
+            self.roots,
+            pct(ok_fns + ok_consts, self.roots),
+            self.roots_consts
+        ));
+        let stubbed: usize = self.stubbed.iter().sum::<usize>() + self.codegen_stubs;
+        e(format!(
+            "    stubbed        {:>7}   functions (all kinds) that trap if called; reachable from main {}, in the user crate {}",
+            stubbed, self.reach_stubs, self.user_stubs
+        ));
+        e("  instances (lowered ok / stubbed)".into());
+        for c in 0..class::N {
+            e(format!("    {:<28} {:>7} / {}", class::NAMES[c], self.ok[c], self.stubbed[c]));
+        }
+        e(format!("    rejected by the back end     {:>7}   (lowered, then stubbed in place)", self.codegen_stubs));
+        e(format!(
+            "    main reaches {} functions; {} of {} statics are initialized before main",
+            self.reach_funcs, self.reach_statics, self.all_statics
+        ));
+        for (i, st) in STAGES.iter().enumerate() {
+            let n: usize = self.fails[i].values().sum();
+            e(format!("  failures: {st} ({n})"));
+            let all = std::env::var_os("CONCORDE_SCORE_ALL").is_some();
+            let mut by: HashMap<String, usize> = HashMap::new();
+            for (r, c) in &self.fails[i] {
+                *by.entry(if all { r.clone() } else { cause_key(r) }).or_insert(0) += c;
+            }
+            let mut v: Vec<(String, usize)> = by.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let top = if all { v.len() } else { TOP };
+            for (r, c) in v.iter().take(top) {
+                e(format!("    {c:>7}  {r}"));
+            }
+            if v.len() > top {
+                let rest: usize = v[top..].iter().map(|x| x.1).sum();
+                e(format!("    {rest:>7}  ({} other causes; CONCORDE_SCORE_ALL=1 lists every reason)", v.len() - top));
+            }
+        }
+        for x in &self.reach_examples {
+            e(format!("  reachable stub: {x}"));
+        }
+        e(format!(
+            "  output: {} functions, {} ops, {} blocks, code bound {} KiB, executable {} bytes",
+            self.funcs,
+            self.ops,
+            self.blocks,
+            self.code_bound_words * 4 / 1024,
+            self.out_bytes
+        ));
+        let runnable = match err {
+            Some(e) => format!("no (build failed: {e})"),
+            None if self.user_stubs > 0 => format!("no ({} user functions are stubs)", self.user_stubs),
+            None if self.reach_stubs > 0 => {
+                format!("not reliably ({} reachable functions are stubs)", self.reach_stubs)
+            }
+            None => "yes".into(),
+        };
+        e(format!("  runnable: {runnable}"));
+    }
+}

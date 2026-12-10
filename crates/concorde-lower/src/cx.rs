@@ -50,8 +50,6 @@ pub struct Cx<'a> {
     pub evald: FxMap<(u32, u32), u32>,
     /// Types whose ADT shapes `fix_shapes` looked at.
     pub shapes_seen: std::collections::HashSet<u32>,
-    /// Checked anonymous consts of signatures: (fn, header node) -> body.
-    pub sig_consts: FxMap<(u32, u32), Rc<TypedBody>>,
     pub bodies: usize,
     pub check_ms: f64,
 }
@@ -69,7 +67,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
-    pub fn body_of(&mut self, def: u32) -> R<Rc<TypedBody>> {
+    pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
         if !self.sess.typed.contains_key(&def) {
             let t = std::time::Instant::now();
             let tcx = &mut self.lc.tcx.solver.tcx;

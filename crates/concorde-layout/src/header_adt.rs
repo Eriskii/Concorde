@@ -35,6 +35,7 @@ pub struct AdtInfo {
     pub path: String,
 }
 
+#[derive(Clone)]
 pub struct AdtTable {
     pub adts: HashMap<u32, AdtInfo>,
 }

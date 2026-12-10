@@ -13,12 +13,14 @@ struct PathOut { uint res; uint rest; uint flags; };
 
 // Generic parameter `name` of def `def` in namespace `ns`, as a Res, or 0.
 inline uint generics_lookup(
-    thread const Arena& a, device const uint4* d0, uint n_defs, uint def, uint ns, uint name
+    thread const Arena& a, device const uint4* d0, uint n_defs, uint def, uint ns, uint name, thread uint& ovf
 ) {
-    uint g = find_child(a, d0[def].x, K_GENERICS);
+    uint g = find_child(a, d0[def].x, K_GENERICS, ovf);
     if (g == NONE) return 0u;
     uint end = g + a.size[g];
+    uint f = 0u;
     for (uint c = g + 1u; c < end; c += a.size[c]) {
+        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
         uint k = kind_of(a.head[c]);
         if (((k == K_TYPE_PARAM && ns == NS_TYPE) || (k == K_CONST_PARAM && ns == NS_VALUE)) && a.payload[c] == name) {
             uint d = def_of_node0(d0, n_defs, c);
@@ -39,9 +41,11 @@ inline bool has_generics(uint dk) {
 }
 
 // `Self` for a path written inside def `d`.
-inline uint self_res(device const uint4* d0, uint d) {
+inline uint self_res(device const uint4* d0, uint d, thread uint& ovf) {
     uint x = d;
+    uint f = 0u;
     while (x != NONE) {
+        if (++f > FUEL_DEFS) { ovf |= OVF_FUEL; return 0u; }
         uint k = def_kind_of(d0[x]);
         if (k == DK_MOD) return 0u;
         if (k == DK_IMPL || k == DK_STRUCT || k == DK_ENUM || k == DK_UNION) return res_make(RC_SELF_TY_ALIAS, x);
@@ -61,12 +65,14 @@ __attribute__((noinline)) uint first_named(
     uint3 none3 = uint3(NONE, NONE, NONE);
     uint res = 0u;
     uint x = d;
+    uint f = 0u;
     while (res == 0u && x != NONE) {
+        if (++f > FUEL_DEFS) { ovf |= OVF_FUEL; break; }
         uint k = def_kind_of(d0[x]);
         if (k == DK_MOD) break;
         if (has_generics(k)) {
-            res = generics_lookup(a, d0, n_defs, x, ns0, w);
-            if (res == 0u && n == 1u && ns_last == NS_TYPE) res = generics_lookup(a, d0, n_defs, x, NS_VALUE, w);
+            res = generics_lookup(a, d0, n_defs, x, ns0, w, ovf);
+            if (res == 0u && n == 1u && ns_last == NS_TYPE) res = generics_lookup(a, d0, n_defs, x, NS_VALUE, w, ovf);
         }
         x = d0[x].w;
     }
@@ -103,7 +109,7 @@ __attribute__((noinline)) PathOut resolve_tail(
             o.rest = n - i;
             break;
         }
-        if (!vis_accessible(t.cinfo, r.vis, m)) o.flags |= PF_PRIVATE;
+        if (!vis_accessible(t.cinfo, r.vis, m, ovf)) o.flags |= PF_PRIVATE;
         if ((r.flags & 1u) != 0u) o.flags |= PF_AMBIGUOUS;
         res = r.res;
         cur = (res_class(res) == RC_DEF) ? t.d1[res_payload(res)].y : NONE;
@@ -131,7 +137,7 @@ __attribute__((noinline)) PathOut resolve_segs(
     uint i = 0, res = 0, cur = NONE;
     uint w = sw[0];
     if (w == SEG_SELF_TY) {
-        res = self_res(d0, d);
+        res = self_res(d0, d, ovf);
         // `Self` as a value (`Self(..)`, `Self`): the constructor of the impl's type.
         if (n == 1u && ns_last == NS_VALUE && res_class(res) == RC_SELF_TY_ALIAS) res = res_make(RC_SELF_CTOR, res_payload(res));
         i = 1;
@@ -191,7 +197,7 @@ __attribute__((noinline)) PathOut resolve_qself(
         o.rest += n - nt;
         if (o.rest == 1u && res_class(o.res) == RC_DEF) {
             uint tc = t.d1[res_payload(o.res)].y;
-            if (tc != NONE && t.cinfo[tc].z == DK_TRAIT && sw[nt] < SEG_SPECIAL) {
+            if (tc != NONE && t.cinfo[tc].z == DK_TRAIT && nt < n && sw[nt] < SEG_SPECIAL) {
                 Look r = look_in(t, tc, ns_last, sw[nt], NONE, uint3(NONE, NONE, NONE), m, ovf);
                 if (r.status == LK_FOUND) { o.res = r.res; o.rest = 0u; }
             }
@@ -225,11 +231,13 @@ kernel void res_paths(
     Tab t = MAKE_TAB(P);
     uint n_defs = cnt[1];
     uint node = pnode[p];
+    uint ovf = 0;
     // The enclosing def (or FILE), and whether the path sits inside a body.
     uint up = parent[node];
     uint dn = NONE;
     bool in_body = false;
-    while (up != NONE) {
+    for (uint f = 0u; up != NONE; f++) {
+        if (f >= FUEL_UP) { ovf |= OVF_FUEL; up = NONE; break; }
         uint k = kind_of(head[up]);
         if (k == K_FN_BODY || k == K_CONST_INIT || k == K_ARRAY_LEN || k == K_DISCR || k == K_CONST_ARG) in_body = true;
         if (k == K_FILE || is_def_kind(k)) { dn = up; break; }
@@ -238,6 +246,7 @@ kernel void res_paths(
     if (in_body || dn == NONE) {
         pres[p] = 0u;
         pflags[p] = in_body ? PF_IN_BODY : PF_UNRESOLVED;
+        if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
         return;
     }
     uint d = (kind_of(head[dn]) == K_FILE) ? NONE : def_of_node0(d0, n_defs, dn);
@@ -255,14 +264,15 @@ kernel void res_paths(
     uint sw[PATH_MAX_SEGS];
     uint ns_ = 0;
     uint end = node + size[node];
+    uint fk = 0u;
     for (uint c = node + 1u; c < end; c += size[c]) {
+        if (++fk > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
         if (kind_of(head[c]) != K_PATH_SEG) continue;
         if (ns_ >= PATH_MAX_SEGS) break;
         sw[ns_++] = seg_word(payload, tok_lo, wk, tok_ctx, ctx_crate, P.has_hyg, cr, c);
     }
     uint hd = head[node];
     bool qself = kind_of(hd) == K_TY_PATH && (flags_of(hd) & A_F_QSELF) != 0u;
-    uint ovf = 0;
     uint ed = crates[cr].w & 3u;
     PathOut o;
     if (qself) {
@@ -273,6 +283,7 @@ kernel void res_paths(
     if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
     pres[p] = o.res;
     pflags[p] = o.flags | o.rest;
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // Path queries: resolve segment words in a given scope. Serves tests, macro paths (`concorde-expand`) and the body
@@ -309,4 +320,5 @@ kernel void res_query(
     PathOut o = resolve_segs(t, a, d0, n_defs, qi.w, m, cr, sw, cnt, qns[q], crates[cr].w & 3u, ovf);
     if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
     qout[q] = uint2(o.res, o.flags | o.rest);
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
 }

@@ -93,17 +93,21 @@ kernel void res_ent_items(
         // The constructor of a tuple or unit struct / variant: its visibility is the least visible of the item's and
         // its fields' (non_exhaustive structs: crate-local).
         uint cv = vis;
+        uint ovf = 0;
         if (kd == DK_STRUCT) {
-            uint fields = find_child(a, node, K_FIELDS);
+            uint fields = find_child(a, node, K_FIELDS, ovf);
             if (fields != NONE) {
                 uint module = d1[d].x;
                 uint end = fields + a.size[fields];
+                uint f = 0u;
                 for (uint c = fields + 1; c < end; c += a.size[c]) {
+                    if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
                     if (kind_of(a.head[c]) != K_FIELD) continue;
                     if (P.has_dead != 0u && dead[c] != 0u) continue;
-                    cv = vis_min(cinfo, cv, node_vis(a, cinfo, croot, c, module));
+                    cv = vis_min(cinfo, cv, node_vis(a, cinfo, croot, c, module, ovf), ovf);
                 }
             }
+            if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
             if ((def_attrs_of(info) & DA_NON_EXHAUSTIVE) != 0u && cv == PUBLIC) cv = croot[crate];
         }
         ekey[e + 1u] = ent_key(cont, NS_VALUE, name, P.sym_bits);

@@ -4,15 +4,17 @@
 // arena order.
 
 // Total segment words of an import and whether its trailing `self` is dropped (`use a::{self}`).
-inline uint imp_seg_count(thread const Arena& a, uint leaf, thread uint& drop_self, thread bool& root_global) {
+inline uint imp_seg_count(
+    thread const Arena& a, uint leaf, thread uint& drop_self, thread bool& root_global, thread uint& ovf
+) {
     uint chain[CHAIN_MAX];
     uint use_node;
     uint depth = tree_chain(a, leaf, chain, use_node);
     uint total = 0;
-    for (uint i = 0; i < depth; i++) total += tree_segs(a, chain[i]);
+    for (uint i = 0; i < depth; i++) total += tree_segs(a, chain[i], ovf);
     root_global = (flags_of(a.head[chain[depth - 1u]]) & A_F_GLOBAL) != 0u;
     drop_self = 0u;
-    uint nl = tree_segs(a, leaf);
+    uint nl = tree_segs(a, leaf, ovf);
     if (nl > 0u && total >= 2u && (flags_of(a.head[leaf]) & A_F_GLOB) == 0u) {
         // Last PATH_SEG child of the leaf.
         uint c = leaf + 1u, last = NONE;
@@ -41,13 +43,16 @@ kernel void res_imp_count(
     device const uint* inode    [[buffer(4)]],
     device const uint* imp_item [[buffer(5)]],
     device uint*       s_seg    [[buffer(6)]],
+    device atomic_uint* status  [[buffer(7)]],
     constant uint&     n        [[buffer(BUF_N)]],
     uint j [[thread_position_in_grid]]
 ) {
     if (j >= n) return;
     Arena a = { head, parent, size, head, payload };
     uint drop; bool rg;
-    s_seg[j] = imp_seg_count(a, inode[imp_item[j]], drop, rg);
+    uint ovf = 0;
+    s_seg[j] = imp_seg_count(a, inode[imp_item[j]], drop, rg, ovf);
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 kernel void res_imp_emit(
@@ -94,17 +99,18 @@ kernel void res_imp_emit(
     uint use_node;
     uint depth = tree_chain(a, leaf, chain, use_node);
     uint drop; bool rg;
-    uint nseg = imp_seg_count(a, leaf, drop, rg);
+    uint ovf = 0;
+    uint nseg = imp_seg_count(a, leaf, drop, rg, ovf);
     uint crate = crate_of_node(crates, P.n_crates, leaf);
     if (crate == NONE) crate = 0u;
     uint sd = scope_def_of(dnode, n_defs, head, crates, P.n_crates, mf_file, mf_decl, P.n_mf, ipar[k]);
     uint module = (sd == NONE) ? NONE : d1[sd].y;
-    uint vis = (module == NONE || use_node == NONE) ? PUBLIC : node_vis(a, cinfo, croot, use_node, module);
+    uint vis = (module == NONE || use_node == NONE) ? PUBLIC : node_vis(a, cinfo, croot, use_node, module, ovf);
     uint lflags = flags_of(head[leaf]);
     bool glob = (lflags & A_F_GLOB) != 0u;
     uint alias = payload[leaf];
     uint flags = (glob ? IMP_GLOB : 0u) | (drop != 0u ? IMP_SELF_IMPORT : 0u);
-    if (glob && use_node != NONE && (attr_bits(a, use_node, wk) & DA_PRELUDE_IMPORT) != 0u) {
+    if (glob && use_node != NONE && (attr_bits(a, use_node, wk, ovf) & DA_PRELUDE_IMPORT) != 0u) {
         flags |= IMP_PRELUDE;
         atomic_fetch_or_explicit(&explicit_pre[crate], 1u, memory_order_relaxed);
     }
@@ -120,7 +126,7 @@ kernel void res_imp_emit(
     if (rg) segw[off + w++] = SEG_ROOT;
     for (uint ci = depth; ci > 0u; ci--) {
         uint t = chain[ci - 1u];
-        uint nsegs = tree_segs(a, t);
+        uint nsegs = tree_segs(a, t, ovf);
         uint c = t + 1u;
         for (uint q = 0; q < nsegs; q++, c += size[c]) {
             if (ci == 1u && q == nsegs - 1u && drop != 0u) continue;
@@ -141,6 +147,8 @@ kernel void res_imp_emit(
         }
         if (gens) name = P.n_syms + ik;
     }
+    // Out of fuel: bit 256 of the overflow word (`res_imp_emit` has no buffer slot left for the status words).
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_or_explicit(&explicit_pre[P.n_crates], 256u, memory_order_relaxed);
     imp0[ik] = uint4(flags, module, vis, name);
     uint ebase = glob ? NONE : s_ent[k];
     imp1[ik] = uint4(off, w, ebase, crate);

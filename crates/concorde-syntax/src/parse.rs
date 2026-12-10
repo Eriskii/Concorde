@@ -21,8 +21,8 @@ use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, ops, scan};
 /// rust-src peaks at 93 words; a higher cap only lets pathological nesting run one GPU thread for over a second.
 pub(crate) const MAX_STACK_WORDS: usize = 8192;
 
-const KERNELS_PARSE: &[&str] = &["syn_parse"];
-const KERNELS_ARENA: &[&str] = &[
+pub(crate) const KERNELS_PARSE: &[&str] = &["syn_parse"];
+pub(crate) const KERNELS_ARENA: &[&str] = &[
     "syn_init_units",
     "syn_body_queue",
     "syn_parse_plan",
@@ -62,7 +62,7 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     )
 }
 
-fn msl_defs() -> String {
+pub(crate) fn msl_defs() -> String {
     format!(
         "{}#define PARSE_TG {PARSE_TG}u\n#define PROG_MAX {PROG_MAX}\n#define SETS_MAX {SETS_MAX}\n#define JT_MAX {JT_MAX}\n",
         crate::isa::msl_defs()
@@ -221,7 +221,20 @@ impl Parser {
         ctx: &MetalContext,
         trees: &TokenTrees,
         tokens: &TokenInput,
+        lim: ParseLimits,
+    ) -> Result<ParseResult, String> {
+        self.parse_seeded(ctx, trees, tokens, lim, None)
+    }
+
+    /// `parse` with the level-0 units given (`seeds`: one `(tok_lo, tok_hi, NONE, entry)` per file) instead of
+    /// derived from the files with entry `ENTRY_FILE` (`frags.rs`).
+    pub(crate) fn parse_seeded(
+        &self,
+        ctx: &MetalContext,
+        trees: &TokenTrees,
+        tokens: &TokenInput,
         mut lim: ParseLimits,
+        seeds: Option<&GpuBuffer<[u32; 4]>>,
     ) -> Result<ParseResult, String> {
         let mut retries = 0;
         loop {
@@ -230,13 +243,26 @@ impl Parser {
             let inp = Inputs { trees, tokens, lim: &lim };
             let nf = tokens.n_files as u32;
             let encode_init = |b: &CommandBatch| -> Result<(), String> {
-                b.bind_pipeline(ctx.pipeline("syn_init_units"));
-                b.set_buffer(0, &trees.file_tok);
-                b.set_buffer(1, &pass.uq);
-                b.set_buffer(2, &pass.ctl);
-                b.set_buffer(3, &pass.lvl);
-                b.set_buffer(4, &trees.file_err);
-                b.set_bytes(5, &nf);
+                match seeds {
+                    Some(units) => {
+                        b.bind_pipeline(ctx.pipeline("syn_body_queue"));
+                        b.set_buffer(0, units);
+                        b.set_buffer(1, units);
+                        b.set_buffer(2, &pass.uq);
+                        b.set_buffer(3, &pass.ctl);
+                        b.set_buffer(4, &pass.lvl);
+                        b.set_bytes(5, &[nf, 0u32]);
+                    }
+                    None => {
+                        b.bind_pipeline(ctx.pipeline("syn_init_units"));
+                        b.set_buffer(0, &trees.file_tok);
+                        b.set_buffer(1, &pass.uq);
+                        b.set_buffer(2, &pass.ctl);
+                        b.set_buffer(3, &pass.lvl);
+                        b.set_buffer(4, &trees.file_err);
+                        b.set_bytes(5, &nf);
+                    }
+                }
                 b.dispatch_threads(tokens.n_files.max(1), 64);
                 Ok(())
             };

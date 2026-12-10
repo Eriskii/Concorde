@@ -7,42 +7,34 @@ use concorde_resolve::consts::{ABSENT, NS_TYPE, dk, imp, res};
 use concorde_resolve::harness::Corpus;
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
-use std::collections::{HashMap, HashSet};
+use concorde_ty::solve_cpu::tcx::FxMap;
+use std::collections::HashSet;
 
-pub fn facts(d: &Dump<'_>, w: &SWorld, _r: &Resolved, c: &Corpus) -> Facts {
+/// `(own, total)` generics counts of def `p` from the collected tables (what `SWorld::build` records).
+fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
+    let node = d.defs[p as usize].node;
+    match d.l.ginfo.as_slice().get(node as usize) {
+        Some(g) if node != NONE => (g[0], g[2]),
+        _ => (0, 0),
+    }
+}
+
+/// Everything the dump alone gives: not the def paths (`DefPaths::build`), the symbol texts (`sym_texts`), the
+/// traits in scope (`scope_traits_all`) and the tables of `facts_world`, which the caller computes on other threads
+/// and after the solver world.
+pub fn facts(d: &Dump<'_>) -> Facts {
     let n = d.defs.len();
     let mut f = Facts::default();
-    f.paths = (0..n as u32).map(|x| d.path(x)).collect();
-    f.gen_total = w.gen_total.clone();
-    f.parents = w.defs.iter().map(|x| x.parent).collect();
-    f.names = w.defs.iter().map(|x| x.name).collect();
+    f.parents = d.defs.iter().map(|x| x.parent).collect();
+    f.names = d.defs.iter().map(|x| x.name).collect();
     f.module_of = d.defs.iter().map(|x| x.module).collect();
     f.krate = d.defs.iter().map(|x| x.krate).collect();
-    // Bodies with items: the containers of the fn's `{block#k}` modules (concorde-expand `block_items`), by the
-    // first token of their block.
-    let tl = c.parsed.ast.tok_lo.as_slice();
-    for x in d.defs.iter().filter(|x| x.kind == dk::MOD && x.cidx != NONE && x.parent != NONE && x.node != NONE) {
-        if !d.sym(x.name).starts_with("{block") {
-            continue;
-        }
-        let mut owner = x.parent;
-        while owner != NONE && w.kind(owner) == dk::MOD && d.sym(d.defs[owner as usize].name).starts_with("{block") {
-            owner = w.parent(owner);
-        }
-        if owner != NONE && matches!(w.kind(owner), dk::FN | dk::ASSOC_FN) {
-            f.body_scope.entry(owner).or_insert(x.cidx);
-            f.block_scope.insert((owner, tl[x.node as usize]), x.cidx);
-        }
-    }
     f.ctor = vec![0; n];
     f.has_self = vec![false; n];
-    let (head, size) = (c.parsed.ast.head.as_slice(), c.parsed.ast.size.as_slice());
-    let mut pos_in: HashMap<u32, u32> = HashMap::new();
+    let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
+    let mut pos_in: FxMap<u32, u32> = FxMap::default();
     for def in &d.defs {
         let id = def.id;
-        if def.kind != dk::MOD && def.node != NONE {
-            f.by_path.entry(f.paths[id as usize].clone()).or_default().push(id);
-        }
         match def.kind {
             dk::STRUCT | dk::VARIANT if def.node != NONE => {
                 let fl = concorde_syntax::ast::flags_of(head[def.node as usize]);
@@ -80,8 +72,9 @@ pub fn facts(d: &Dump<'_>, w: &SWorld, _r: &Resolved, c: &Corpus) -> Facts {
         if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
             let p = def.parent;
             let pos = pos_in.entry(p).or_insert(0);
-            let own_off = w.gen_total[p as usize].saturating_sub(w.gen_own[p as usize]);
-            let self_off = (w.kind(p) == dk::TRAIT) as u32;
+            let (own, total) = generics(d, p);
+            let own_off = total.saturating_sub(own);
+            let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
             f.param_index.insert(id, own_off + self_off + *pos);
             f.param_defs.entry(p).or_default().push(id);
             if def.kind == dk::CONST_PARAM {
@@ -122,13 +115,19 @@ pub fn facts(d: &Dump<'_>, w: &SWorld, _r: &Resolved, c: &Corpus) -> Facts {
             *pos += 1;
         }
     }
+    f
+}
+
+/// The tables that need the solver world: generics counts, inherent impls and the method indices.
+pub fn facts_world(f: &mut Facts, w: &SWorld) {
+    f.gen_total = w.gen_total.clone();
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
             f.inherent.entry(im.simp).or_default().push(i as u32);
         }
     }
     // Method indices.
-    let mut inh_simp: HashMap<u32, u32> = HashMap::new();
+    let mut inh_simp: FxMap<u32, u32> = FxMap::default();
     for im in w.impls.iter() {
         if im.trait_def == NONE && im.simp != u32::MAX && im.def != NONE {
             inh_simp.insert(im.def, im.simp);
@@ -151,54 +150,67 @@ pub fn facts(d: &Dump<'_>, w: &SWorld, _r: &Resolved, c: &Corpus) -> Facts {
     for v in f.inherent_methods.values_mut() {
         v.sort_unstable();
     }
-    let ns = c.sym_text_count();
-    f.syms = (0..ns).map(|s| c.sym_text(s)).collect();
-    f
+}
+
+/// The text of every symbol (`Facts::syms`).
+pub fn sym_texts(c: &Corpus) -> Vec<String> {
+    (0..c.sym_text_count()).map(|s| c.sym_text(s)).collect()
+}
+
+/// The containers of the crate preludes the traits in scope include: `core::prelude::rust_2024` (for `core` and
+/// `alloc`) and `std::prelude::rust_2024`. A module's path is its chain of names (no override names a module), so
+/// the chain is compared name by name and no path is made.
+pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
+    let sym = d.c.sym_bytes_fn();
+    let named = |x: u32, name: &[u8]| d.defs[x as usize].kind == dk::MOD && *sym(d.defs[x as usize].name) == *name;
+    let cidx_of = |root: &[u8]| {
+        d.defs
+            .iter()
+            .find(|x| {
+                x.cidx != NONE && named(x.id, b"rust_2024") && x.parent != NONE && named(x.parent, b"prelude") && {
+                    let r = d.defs[x.parent as usize].parent;
+                    r != NONE && named(r, root) && d.defs[r as usize].parent == NONE
+                }
+            })
+            .map(|x| x.cidx)
+    };
+    [cidx_of(b"core"), cidx_of(b"std")]
 }
 
 /// Traits in scope for the modules of `bodies`: explicit entries, glob targets, the crate prelude.
 #[allow(dead_code)]
-pub fn scope_traits(f: &mut Facts, r: &Resolved, w: &SWorld, bodies: &[Body], d: &Dump<'_>) {
+pub fn scope_traits(r: &Resolved, bodies: &[Body], d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
     let want: HashSet<u32> = bodies.iter().map(|b| d.defs[b.def as usize].module).collect();
-    scope_traits_of(f, r, w, want, d)
+    scope_traits_of(r, want, d, preludes)
 }
 
+/// Module container -> traits in scope there (`Facts::scope_traits`).
+pub type Scopes = FxMap<u32, Vec<u32>>;
+
 /// `scope_traits` for every module that holds a fn (the demand-driven path: any body may be asked for later).
-pub fn scope_traits_all(f: &mut Facts, r: &Resolved, w: &SWorld, d: &Dump<'_>) {
+pub fn scope_traits_all(r: &Resolved, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
     let want: HashSet<u32> = d
         .defs
         .iter()
         .filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE)
         .map(|x| x.module)
-        .chain(f.block_scope.values().copied())
         .collect();
-    scope_traits_of(f, r, w, want, d);
-    // A body's traits in scope: those of all its block modules (method calls are not scoped per block yet).
-    let mut per_fn: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (&(owner, _), &c) in &f.block_scope {
-        per_fn.entry(owner).or_default().extend(f.scope_traits.get(&c).cloned().unwrap_or_default());
-    }
-    for (owner, mut ts) in per_fn {
-        ts.sort_unstable();
-        ts.dedup();
-        if let Some(&c) = f.body_scope.get(&owner) {
-            f.scope_traits.insert(c, ts);
-        }
-    }
+    scope_traits_of(r, want, d, preludes)
 }
 
-fn scope_traits_of(f: &mut Facts, r: &Resolved, w: &SWorld, want: HashSet<u32>, d: &Dump<'_>) {
-    let mut explicit: HashMap<u32, Vec<u32>> = HashMap::new();
+fn scope_traits_of(r: &Resolved, want: HashSet<u32>, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
+    let mut out = Scopes::default();
+    let mut explicit: FxMap<u32, Vec<u32>> = FxMap::default();
     for (c, ns, _name, rs, _vis) in r.entries() {
         if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
             let dd = res::payload(rs);
-            if w.kind(dd) == dk::TRAIT {
+            if d.defs.get(dd as usize).is_some_and(|x| x.kind == dk::TRAIT) {
                 explicit.entry(c).or_default().push(dd);
             }
         }
     }
-    let mut globs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut prelude: HashMap<u32, u32> = HashMap::new();
+    let mut globs: FxMap<u32, Vec<u32>> = FxMap::default();
+    let mut prelude: FxMap<u32, u32> = FxMap::default();
     for im in r.imports() {
         if im.flags & imp::GLOB == 0 || im.res[0] == 0 || im.res[0] == ABSENT {
             continue;
@@ -210,19 +222,15 @@ fn scope_traits_of(f: &mut Facts, r: &Resolved, w: &SWorld, want: HashSet<u32>, 
             globs.entry(im.module).or_default().push(target);
         }
     }
-    let crate_of_module: HashMap<u32, u32> =
+    let crate_of_module: FxMap<u32, u32> =
         d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.krate)).collect();
     // Preludes by path: crates with a `#[prelude_import]` glob apply it to every module.
-    let cidx_of = |path: &str| {
-        d.defs.iter().find(|x| x.kind == dk::MOD && x.cidx != NONE && d.path(x.id) == path).map(|x| x.cidx)
-    };
-    let core_prelude = cidx_of("core::prelude::rust_2024");
-    let std_prelude = cidx_of("std::prelude::rust_2024");
+    let [core_prelude, std_prelude] = preludes;
     // Traits visible in container `c`: its explicit entries and, through glob imports, those of the targets.
     fn visible(
         c: u32,
-        explicit: &HashMap<u32, Vec<u32>>,
-        globs: &HashMap<u32, Vec<u32>>,
+        explicit: &FxMap<u32, Vec<u32>>,
+        globs: &FxMap<u32, Vec<u32>>,
         seen: &mut HashSet<u32>,
         out: &mut Vec<u32>,
     ) {
@@ -249,6 +257,7 @@ fn scope_traits_of(f: &mut Facts, r: &Resolved, w: &SWorld, want: HashSet<u32>, 
         }
         set.sort_unstable();
         set.dedup();
-        f.scope_traits.insert(m, set);
+        out.insert(m, set);
     }
+    out
 }

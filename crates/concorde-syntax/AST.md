@@ -89,6 +89,15 @@ entry that the grammar defines; `CpuOptions::file_entry[f]` gives the entry of f
 entries are `ENTRY_FILE`), so one `CpuParser::parse` call parses a whole round of fragments of different kinds.
 `tests/fragments.rs` covers it.
 
+On the GPU the same is `Parser::parse_frags` (`frags.rs`): token columns cut into units, each a pseudo-file for
+delimiter matching, with the level-0 parser units given by the host (`(first token, end, NONE, entry)`, empty when the
+unit's delimiters do not match, installed by `syn_body_queue`) instead of `syn_init_units`; with `deep`, every body
+below the units is then parsed by `parse_all_bodies`. Its twin is `frags::cpu_parse_frags` (`parse` with
+`file_entry`, then `parse_all_bodies`); `tests/frags.rs` checks that arenas and errors are identical, and
+`concorde-check`'s `examples/body_parse.rs` does it for every body of the std graph (53k bodies, 1.7M tokens, 1.22M
+nodes; deepest unit stack 170 words, largest unit 1,861 instructions, at most 2.2% of its fuel). The expander's
+`materialize_bodies` parses the body leaves of a batch this way (`syntax_glue::GpuSyn`).
+
 Invisible delimiters. The expander wraps an interpolated `expr` in parentheses with the token flag `F_INVIS`
 (`concorde-lex` token contract, bit 4), and the parser makes an ordinary `E_PAREN` / `TY_PAREN` of them: it has no
 terminal class for them, since delimiter matching works on a fixed range of classes. The expander therefore sets bit 0

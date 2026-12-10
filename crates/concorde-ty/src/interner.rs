@@ -59,6 +59,10 @@ fn slots_for(cap: usize) -> usize {
 
 impl Interner {
     pub fn new(ctx: &MetalContext, caps: Caps) -> Result<Self, String> {
+        Interner::new_in(&mut crate::reserve::TyAlloc::Fresh(ctx), caps)
+    }
+
+    pub(crate) fn new_in(al: &mut crate::reserve::TyAlloc<'_>, caps: Caps) -> Result<Self, String> {
         let (ts, ls) = (slots_for(caps.types), slots_for(caps.pool_words / 2));
         let params = IParams {
             ty_mask: ts as u32 - 1,
@@ -68,21 +72,21 @@ impl Interner {
             pool_cap: caps.pool_words as u32,
             pad: [0; 3],
         };
-        let mut ctl = ctx.alloc_zeroed::<u32>(8)?;
+        let mut ctl = al.buf::<u32>(8)?;
         ctl.as_mut_slice()[0] = 1;
         ctl.as_mut_slice()[1] = 1;
-        let mut pool = ctx.alloc_zeroed::<u32>(caps.pool_words)?;
+        let mut pool = al.buf::<u32>(caps.pool_words)?;
         pool.as_mut_slice()[0] = 0;
         Ok(Interner {
             caps,
             params,
-            ents: ctx.alloc_zeroed(caps.types)?,
+            ents: al.buf(caps.types)?,
             pool,
             ctl,
-            ty_tab: ctx.alloc_buffer(ts)?,
-            ty_min: ctx.alloc_buffer(ts)?,
-            l_tab: ctx.alloc_buffer(ls)?,
-            l_min: ctx.alloc_buffer(ls)?,
+            ty_tab: al.buf(ts)?,
+            ty_min: al.buf(ts)?,
+            l_tab: al.buf(ls)?,
+            l_min: al.buf(ls)?,
         })
     }
 

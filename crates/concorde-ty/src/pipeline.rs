@@ -5,7 +5,8 @@
 use crate::consts::NONE;
 use crate::gpu::{Launch, TG};
 use crate::input::TyInput;
-use crate::interner::{Caps, Interner};
+use crate::interner::Caps;
+use crate::reserve::{Reserve, TyAlloc};
 use crate::rounds::encode_rounds;
 use crate::tables::{Limits, Lowered};
 use concorde_gpu::{CommandBatch, Len, MetalContext, compact, ops, scan};
@@ -30,11 +31,33 @@ const INST_ROUNDS: usize = 3;
 
 /// Lowers every header type of `input`. Repeats with larger capacities if one overflowed.
 pub fn lower_headers(ctx: &MetalContext, input: &TyInput) -> Result<Lowered, String> {
+    lower(ctx, input, None)
+}
+
+/// `lower_headers` with its first run's tables taken from `reserve` (made for at least `input.n_nodes` nodes; the
+/// tables it has no room for are allocated as usual).
+pub fn lower_headers_reserved(ctx: &MetalContext, input: &TyInput, reserve: Reserve) -> Result<Lowered, String> {
+    lower(ctx, input, Some(reserve))
+}
+
+fn lower(ctx: &MetalContext, input: &TyInput, mut reserve: Option<Reserve>) -> Result<Lowered, String> {
     let mut lim = Limits::for_nodes(input.n_nodes);
     let mut caps = Caps::for_nodes(input.n_nodes);
     for retry in 0..4 {
-        let mut l = run(ctx, input, lim, caps)?;
+        let mut al = match reserve.take() {
+            Some(r) => r.into_alloc(ctx),
+            None => TyAlloc::Fresh(ctx),
+        };
+        let mut l = run_in(ctx, input, lim, caps, &mut al)?;
+        if let TyAlloc::Reserved { misses, .. } = al {
+            l.stats.reserve_misses = misses;
+        }
         l.stats.retries = retry;
+        // Word 7: walks up the parent chain that ran out of fuel (`node_alive`); not an overflow, so no retry.
+        let fuel = l.status.as_slice()[7];
+        if fuel != 0 {
+            return Err(format!("lowering tables: {fuel} kernel threads ran out of loop fuel"));
+        }
         let st = l.status.as_slice()[0] | l.interner.status();
         if st == 0 {
             return Ok(l);
@@ -65,10 +88,19 @@ pub(crate) fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, 
 
 /// One run with the given capacities (no retry); for diagnostics.
 pub fn run(ctx: &MetalContext, input: &TyInput, lim: Limits, caps: Caps) -> Result<Lowered, String> {
+    run_in(ctx, input, lim, caps, &mut TyAlloc::Fresh(ctx))
+}
+
+fn run_in(
+    ctx: &MetalContext,
+    input: &TyInput,
+    lim: Limits,
+    caps: Caps,
+    al: &mut TyAlloc<'_>,
+) -> Result<Lowered, String> {
     let t_enc = Instant::now();
     let n = input.n_nodes;
-    let interner = Interner::new(ctx, caps)?;
-    let mut l = Lowered::alloc(ctx, n, input.res.limits.defs, lim, interner)?;
+    let mut l = crate::reserve::tables(al, n, input.res.limits.defs, lim, caps)?;
     let alloc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
     l.wk.as_mut_slice().copy_from_slice(&input.wk.attrs);
     let r = input.res;
@@ -130,6 +162,7 @@ pub fn run(ctx: &MetalContext, input: &TyInput, lim: Limits, caps: Caps) -> Resu
             b.set_buffer(5, &pflag);
             b.set_buffer(6, &oflag);
             b.set_bytes(7, &pp);
+            b.set_buffer(8, &l.status);
         });
         compact::encode_select_indices(ctx, &b, &wflag, &l.wlist, &l.cw, n)?;
         compact::encode_select_indices(ctx, &b, &pflag, &l.plist, &l.cp, n)?;

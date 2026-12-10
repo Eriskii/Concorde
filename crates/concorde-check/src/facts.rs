@@ -1,14 +1,15 @@
 //! Owned, GPU-free tables the checker reads besides the solver's `World` (everything the front half computed that
 //! body checking needs: paths, fields, variants, parameter indices, inherent impls, traits in scope).
 
+use concorde_ty::dump::DefPaths;
 use concorde_ty::print::Names;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Facts {
-    /// Def path in the oracle's spelling (impl numbers joined by span).
-    pub paths: Vec<String>,
+    /// Def path in the oracle's spelling (impl numbers joined by span), made on first use; `paths.find` looks defs
+    /// up by path (modules and defs without a node are not listed).
+    pub paths: DefPaths,
     /// `struct`/`union`/`variant` -> field defs in order.
     pub fields: FxMap<u32, Vec<u32>>,
     /// `enum` -> variant defs.
@@ -33,16 +34,10 @@ pub struct Facts {
     pub methods_by_name: FxMap<u32, Vec<(u32, u32)>>,
     /// `(simplified self type, method name)` -> `(impl, fn)` for inherent methods that take `self`.
     pub inherent_methods: FxMap<(u32, u32), Vec<(u32, u32)>>,
-    pub by_path: HashMap<String, Vec<u32>>,
     /// Module container -> traits in scope there (explicit items, glob imports, the crate's prelude).
     pub scope_traits: FxMap<u32, Vec<u32>>,
     /// Per def: the module container it lives in.
     pub module_of: Vec<u32>,
-    /// Fns whose body declares items: the container of one of their anonymous `{block#k}` modules (its traits in
-    /// scope are the union of all of them), and per `(fn, first token of a block)` the container of that block's
-    /// module (the scope of the paths inside the block).
-    pub body_scope: FxMap<u32, u32>,
-    pub block_scope: FxMap<(u32, u32), u32>,
     /// Per def: crate index.
     pub krate: Vec<u32>,
     /// Symbol texts that are printed (type parameter names).
@@ -52,16 +47,15 @@ pub struct Facts {
     pub names: Vec<u32>,
     /// Symbol of the name given to synthetic `impl Trait` parameters.
     pub impl_sym: u32,
+    /// Traits declared inside each fn's body (in scope for the methods of that body and of the items nested in it).
+    pub body_traits: FxMap<u32, Vec<u32>>,
+    /// Anonymous consts of fn signatures (`[u8; size_of::<Self>()]`): `(fn, ARRAY_LEN header node)`.
+    pub sig_consts: Vec<(u32, u32)>,
 }
 
 impl Facts {
-    /// The container in which the paths of `def`'s body are resolved.
-    pub fn scope_of(&self, def: u32) -> u32 {
-        self.body_scope.get(&def).copied().unwrap_or(self.module_of[def as usize])
-    }
-
     pub fn def(&self, path: &str) -> Option<u32> {
-        self.by_path.get(path).and_then(|v| v.first().copied())
+        self.paths.find(path).next()
     }
     pub fn lookup(&self, path: &str) -> u32 {
         self.def(path).unwrap_or(u32::MAX)

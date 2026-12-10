@@ -15,7 +15,8 @@ pub const SMALL_PARSE: usize = 24_000;
 
 pub struct Syn {
     parser: CpuParser<'static>,
-    pool: Pool,
+    /// Big parses run here: a pool of its own, or the process-wide one the expander also uses.
+    pool: PoolRef,
     /// One thread, for small parses.
     small: Pool,
     opts: CpuOptions,
@@ -23,17 +24,23 @@ pub struct Syn {
 }
 
 impl Syn {
+    /// With a pool of `threads` threads of its own.
     pub fn new(threads: usize) -> Result<Syn, String> {
+        Syn::with_pool(PoolRef::Own(Pool::new(threads)))
+    }
+
+    /// On the process-wide pool (`concorde_cpu::shared_pool`) that the expander's own phases use, so parses and
+    /// expansion phases take turns on one set of threads instead of two pools spinning against each other. The pool
+    /// is looked up at the first big parse (starting it earlier would spin its threads against the loader's).
+    pub fn shared() -> Result<Syn, String> {
+        Syn::with_pool(PoolRef::Shared)
+    }
+
+    fn with_pool(pool: PoolRef) -> Result<Syn, String> {
         // The grammar is built once per process and lives as long as it.
         let program: &'static concorde_syntax::program::Program =
             Box::leak(Box::new(concorde_syntax::grammar::build()?));
-        Ok(Syn {
-            parser: CpuParser::new(program)?,
-            pool: Pool::new(threads),
-            small: Pool::new(1),
-            opts: CpuOptions::exact(),
-            iota: vec![],
-        })
+        Ok(Syn { parser: CpuParser::new(program)?, pool, small: Pool::new(1), opts: CpuOptions::exact(), iota: vec![] })
     }
 
     fn iota(&mut self, n: usize) {
@@ -66,7 +73,7 @@ impl Syn {
             aux: &t.aux[lo..hi],
             file_start: &fs,
         };
-        let pool = if hi - lo <= SMALL_PARSE { &self.small } else { &self.pool };
+        let pool = if hi - lo <= SMALL_PARSE { &self.small } else { self.pool.get() };
         let mut opts = self.opts.clone();
         opts.file_entry = entries.to_vec();
         let mut out = self.parser.parse(pool, &toks, &opts)?;
@@ -103,5 +110,109 @@ impl FragParser for Syn {
 
     fn parse_items(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {
         self.parse(t, lo, hi, starts)
+    }
+}
+
+enum PoolRef {
+    Own(Pool),
+    Shared,
+}
+
+impl PoolRef {
+    fn get(&self) -> &Pool {
+        match self {
+            PoolRef::Own(p) => p,
+            PoolRef::Shared => concorde_cpu::shared_pool(),
+        }
+    }
+}
+
+/// The batch parser on the GPU (`concorde_syntax::frags`), for the body leaves of `Expander::materialize_bodies`:
+/// the same results as `Syn` (its CPU twin), from one upload and a few command buffers for any number of units.
+pub struct GpuSyn<'a> {
+    pub ctx: &'a concorde_gpu::MetalContext,
+    pub parser: &'a concorde_syntax::parse::Parser,
+    /// Timings of the last call.
+    pub stats: concorde_syntax::frags::FragStats,
+}
+
+impl<'a> GpuSyn<'a> {
+    pub fn new(ctx: &'a concorde_gpu::MetalContext, parser: &'a concorde_syntax::parse::Parser) -> Self {
+        GpuSyn { ctx, parser, stats: Default::default() }
+    }
+
+    fn run(
+        &mut self,
+        t: &Toks,
+        lo: usize,
+        hi: usize,
+        starts: &[u32],
+        entries: &[u32],
+        deep: bool,
+    ) -> Result<Parsed, String> {
+        let rel: Vec<u32> = starts.iter().map(|&s| s.wrapping_sub(lo as u32)).collect();
+        let hi = hi.max(lo);
+        self.parse_cols(&t.kind[lo..hi], &t.flags[lo..hi], &t.aux[lo..hi], &rel, entries, deep)
+    }
+
+    /// Parses token columns (a copy of a staged range, say) cut at `starts` (relative, the first 0), piece `i` with
+    /// entry `entries[i]`; `deep` also parses every body below. Token indices in the result are relative.
+    pub fn parse_cols(
+        &mut self,
+        kind: &[u8],
+        flags: &[u8],
+        aux: &[u32],
+        starts: &[u32],
+        entries: &[u32],
+        deep: bool,
+    ) -> Result<Parsed, String> {
+        let empty =
+            Arena { head: vec![], parent: vec![], size: vec![], tok_lo: vec![], tok_hi: vec![], payload: vec![] };
+        if kind.is_empty() || starts.is_empty() {
+            return Ok(Parsed { arena: empty, errors: vec![] });
+        }
+        let inp = concorde_syntax::frags::FragInput { kind, flags, aux, starts, entries, deep };
+        let (res, st) = self.parser.parse_frags(self.ctx, &inp)?;
+        self.stats = st;
+        let a = &res.ast;
+        let n = a.n_nodes;
+        // Six columns out of shared memory, one thread each.
+        let srcs: [&[u32]; 6] = [
+            &a.head.as_slice()[..n],
+            &a.parent.as_slice()[..n],
+            &a.size.as_slice()[..n],
+            &a.tok_lo.as_slice()[..n],
+            &a.tok_hi.as_slice()[..n],
+            &a.payload.as_slice()[..n],
+        ];
+        let cols: Vec<Vec<u32>> = std::thread::scope(|s| {
+            let hs: Vec<_> = srcs.into_iter().map(|c| s.spawn(move || c.to_vec())).collect();
+            hs.into_iter().map(|h| h.join().expect("copy thread")).collect()
+        });
+        let mut it = cols.into_iter();
+        let mut next = || it.next().unwrap_or_default();
+        let arena =
+            Arena { head: next(), parent: next(), size: next(), tok_lo: next(), tok_hi: next(), payload: next() };
+        let errors =
+            res.errors.iter().map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() }).collect();
+        Ok(Parsed { arena, errors })
+    }
+}
+
+impl FragParser for GpuSyn<'_> {
+    fn parse_fragments(
+        &mut self,
+        t: &Toks,
+        lo: usize,
+        hi: usize,
+        starts: &[u32],
+        entries: &[u32],
+    ) -> Result<Parsed, String> {
+        self.run(t, lo, hi, starts, entries, true)
+    }
+
+    fn parse_items(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {
+        let entries = vec![crate::parse::ENTRY_FILE; starts.len()];
+        self.run(t, lo, hi, starts, &entries, false)
     }
 }

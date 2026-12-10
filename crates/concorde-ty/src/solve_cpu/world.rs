@@ -64,6 +64,10 @@ pub struct World {
     pub trait_fns: FxMap<u32, Vec<u32>>,
     /// Associated types (without generics of their own) of each trait, in def order.
     pub trait_tys: FxMap<u32, Vec<u32>>,
+    /// Param envs computed ahead of time for many defs at once (empty unless a caller installs them): clause lists,
+    /// and def -> index into `envs`. Every `Solver::new` starts with them, so `env_of_def` only looks them up.
+    pub envs: Vec<Vec<super::goal::Clause>>,
+    pub env_of: FxMap<u32, u32>,
 }
 
 pub const NS_TYPE: u32 = 0;
@@ -79,11 +83,19 @@ impl World {
         self.defs.get(d as usize).map_or(NONE, |x| x.parent)
     }
 
-    /// The parent whose generics and where-clauses `d` inherits: `NONE` at a module. An item declared in a fn body
-    /// sits in the body's anonymous `{block}` module, so it sees nothing of the enclosing fn (as in rustc).
+    /// The parent whose generics and where-clauses `d` inherits: `NONE` at a module, and for an item declared in a
+    /// body (its parent is the fn, const or static that holds it), which sees nothing of the enclosing item (as in
+    /// rustc).
     pub fn generics_parent(&self, d: u32) -> u32 {
+        use concorde_resolve::consts::dk;
         let p = self.parent(d);
-        if p == NONE || self.kind(p) == concorde_resolve::consts::dk::MOD { NONE } else { p }
+        if p == NONE
+            || matches!(self.kind(p), dk::MOD | dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+        {
+            NONE
+        } else {
+            p
+        }
     }
 
     /// Lang item index + 1 of `d` (`consts::lk`), 0 if none.

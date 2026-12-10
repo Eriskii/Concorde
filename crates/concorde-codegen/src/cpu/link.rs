@@ -17,7 +17,7 @@ pub fn layout(total_words: u64, entry_op_off: u32, img: &Image) -> [u64; N_LAYOU
     let text_off = img.text_off as u64;
     let ro_off = align_up(text_off + 4 * nwords, 16);
     let ts = align_up(ro_off + img.ro_pad as u64, PAGE16K);
-    let data_off = ts + PAGE16K;
+    let data_off = ts + (img.got_size as u64).max(PAGE16K);
     let ds = align_up((img.data_pad as u64).max(1), PAGE16K);
     let le_off = data_off + ds;
     let sig_off = le_off + img.fixups_len as u64 + 16;

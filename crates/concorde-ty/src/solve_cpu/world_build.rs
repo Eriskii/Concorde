@@ -5,8 +5,8 @@ use super::tcx::FxMap;
 use super::world::{DefInfo, ImplRec, NS_TYPE, NS_VALUE, Pred, World};
 use crate::consts::{NONE, UNSET, attr};
 use crate::dump::Dump;
-use concorde_resolve::output::Def;
 use concorde_resolve::consts::dk;
+use concorde_resolve::output::Def;
 use concorde_syntax::ast;
 
 /// The buffers the passes read, as plain slices (the `Dump` itself is not `Sync`).
@@ -108,6 +108,8 @@ impl World {
             lang_def,
             trait_fns,
             trait_tys,
+            envs: Vec::new(),
+            env_of: FxMap::default(),
         }
     }
 }
@@ -254,11 +256,7 @@ fn maps(i: &In) -> Maps {
             trait_fns.entry(def.parent).or_default().push(def.id);
         }
         // Own generics of the def (zero for a def without a node).
-        let own = if def.node != NONE && (def.node as usize) < i.head.len() {
-            gi[def.node as usize][0]
-        } else {
-            0
-        };
+        let own = if def.node != NONE && (def.node as usize) < i.head.len() { gi[def.node as usize][0] } else { 0 };
         if def.kind == dk::ASSOC_TY && pk_ == dk::TRAIT && own == 0 {
             trait_tys.entry(def.parent).or_default().push(def.id);
         }
@@ -278,4 +276,76 @@ fn first_child(head: &[u32], size: &[u32], n: u32, want: impl Fn(u16) -> bool) -
         c += size[c as usize].max(1);
     }
     NONE
+}
+
+impl World {
+    /// Impls declared inside a body whose trait is declared in that body too (`impl<I: Iterator + ?Sized>
+    /// SpecAdvanceBy for I` in `Iterator::advance_by`): the header resolver does not see block-local names, so the
+    /// index has them without a trait. The trait is found by name among the traits of the enclosing fns (a path of one
+    /// segment, a trait without parameters of its own), and the trait-impl index is rebuilt (a stable sort by
+    /// `trait << 32 | simp` like the index's radix sort, so the other entries keep their order).
+    pub fn fix_body_impls(&mut self, d: &Dump<'_>, tcx: &mut super::tcx::Tcx) -> usize {
+        use crate::index::iflag;
+        let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
+        let mut fixed = 0;
+        for k in 0..self.impls.len() {
+            let r = self.impls[k];
+            if r.flags & iflag::TRAIT == 0 || r.trait_def != NONE || r.node == NONE || r.self_ty == 0 {
+                continue;
+            }
+            let node = r.node as usize;
+            let (mut c, end) = (node + 1, node + size[node] as usize);
+            let mut t0 = None;
+            while c < end {
+                if (ast::TY_PATH..=ast::TY_TYPEOF).contains(&ast::kind_of(head[c])) {
+                    t0 = Some(c);
+                    break;
+                }
+                c += size[c].max(1) as usize;
+            }
+            let Some(t0) = t0.filter(|&t| ast::kind_of(head[t]) == ast::TY_PATH) else { continue };
+            let segs = d.children(t0 as u32);
+            let [seg] = segs.as_slice() else { continue };
+            if d.kind(*seg) != ast::PATH_SEG || !d.children(*seg).is_empty() {
+                continue;
+            }
+            let name = d.payload(*seg);
+            let mut o = self.parent(r.def);
+            let mut found = None;
+            while o != NONE && matches!(self.kind(o), dk::FN | dk::ASSOC_FN) && found.is_none() {
+                found = d.defs.iter().find(|x| x.kind == dk::TRAIT && x.parent == o && x.name == name).map(|x| x.id);
+                o = self.parent(o);
+            }
+            let Some(tr) = found.filter(|&t| self.gen_total[t as usize] == 1) else { continue };
+            let im = &mut self.impls[k];
+            im.trait_def = tr;
+            im.tref = tcx.intern_list(&[r.self_ty]);
+            fixed += 1;
+        }
+        if fixed > 0 {
+            let mut keyed: Vec<(u64, u32)> = self
+                .impls
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.flags & iflag::TRAIT != 0)
+                .map(|(k, r)| (((r.trait_def as u64) << 32) | r.simp as u64, k as u32))
+                .collect();
+            keyed.sort_by_key(|x| x.0);
+            self.tent = keyed.iter().map(|&(key, k)| [(key >> 32) as u32, key as u32, k]).collect();
+            for s in self.tseg.iter_mut() {
+                *s = [NONE, NONE, NONE];
+            }
+            for (j, e) in self.tent.iter().enumerate() {
+                let Some(s) = self.tseg.get_mut(e[0] as usize) else { continue };
+                if s[0] == NONE {
+                    s[0] = j as u32;
+                }
+                if e[1] == u32::MAX && s[1] == NONE {
+                    s[1] = j as u32;
+                }
+                s[2] = j as u32 + 1;
+            }
+        }
+        fixed
+    }
 }

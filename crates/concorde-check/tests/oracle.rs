@@ -28,6 +28,7 @@ fn body(dir: std::path::PathBuf) {
     let want: Vec<String> = sel.iter().step_by(step).take(1500).map(|x| x.0.clone()).collect();
     let mut opts = Options::new(format!("{sysroot}/lib/rustlib/src/rust/library"));
     opts.lazy = false;
+    opts.bodies = true;
     let mut world = run(&opts, Instant::now()).expect("front").into_world().expect("world");
     let p = prep::prepare(&mut world, &[("core", items, strip.clone())], &[strip], &want).expect("prepare");
     drop(world);

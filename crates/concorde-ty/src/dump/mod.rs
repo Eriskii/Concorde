@@ -3,21 +3,24 @@
 
 mod compare;
 mod fields;
+mod paths;
 mod records;
 mod support;
 
 pub use compare::{Agreement, compare, erase_regions, parse_records};
+pub use paths::DefPaths;
 pub use records::Rec;
 pub use support::OracleItems;
 
 use crate::print::{Names, Printer};
+use crate::solve_cpu::tcx::FxMap;
 use crate::tables::Lowered;
 use concorde_resolve::Resolved;
 use concorde_resolve::consts::{NONE, dk};
 use concorde_resolve::harness::Corpus;
 use concorde_resolve::output::Def;
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Everything the record builders read.
 pub struct Dump<'a> {
@@ -27,8 +30,11 @@ pub struct Dump<'a> {
     pub defs: Vec<Def>,
     /// Def path of defs that the oracle's numbering names (impls, foreign mods): joined by span.
     pub path_override: HashMap<u32, String>,
-    paths: RefCell<HashMap<u32, String>>,
-    def_of_node: HashMap<u32, u32>,
+    paths: Mutex<HashMap<u32, String>>,
+    /// Node -> def, built on first use (`def_of`, for the record dumps).
+    def_of_node: OnceLock<FxMap<u32, u32>>,
+    /// Per impl, foreign mod and field: its ordinal among the earlier defs of its parent with the same kind (the
+    /// path segments `{impl#N}`, `{extern#N}` and tuple field indices); 0 for other defs.
     ordinals: Vec<u32>,
     /// With oracle numbering known (`path_override` filled), impls it does not list get a key no record can match.
     pub strict_join: bool,
@@ -37,18 +43,30 @@ pub struct Dump<'a> {
 impl<'a> Dump<'a> {
     pub fn new(c: &'a Corpus, r: &'a Resolved, l: &'a Lowered, path_override: HashMap<u32, String>) -> Self {
         let defs = r.defs();
-        let def_of_node = defs.iter().map(|d| (d.node, d.id)).collect();
-        // Ordinal of each def among the earlier defs of its parent with the same kind (impls, foreign mods, fields).
-        let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+        // Only the kinds whose path segment is an ordinal are counted.
+        let mut counts: FxMap<(u32, u32), u32> = FxMap::default();
         let ordinals = defs
             .iter()
             .map(|d| {
+                if !matches!(d.kind, dk::IMPL | dk::FOREIGN_MOD | dk::FIELD) {
+                    return 0;
+                }
                 let n = counts.entry((d.parent, d.kind)).or_insert(0);
                 *n += 1;
                 *n - 1
             })
             .collect();
-        Dump { c, r, l, defs, path_override, paths: RefCell::default(), def_of_node, ordinals, strict_join: false }
+        Dump {
+            c,
+            r,
+            l,
+            defs,
+            path_override,
+            paths: Mutex::default(),
+            def_of_node: OnceLock::new(),
+            ordinals,
+            strict_join: false,
+        }
     }
 
     pub fn printer(&self) -> Printer<'_> {
@@ -80,7 +98,12 @@ impl<'a> Dump<'a> {
     }
 
     pub fn def_of(&self, node: u32) -> Option<u32> {
-        self.def_of_node.get(&node).copied()
+        let m = self.def_of_node.get_or_init(|| {
+            let mut m = FxMap::with_capacity_and_hasher(self.defs.len(), Default::default());
+            m.extend(self.defs.iter().map(|d| (d.node, d.id)));
+            m
+        });
+        m.get(&node).copied()
     }
 
     /// W node of an arena node, if it has one.
@@ -103,15 +126,12 @@ impl<'a> Dump<'a> {
     /// The def path in the oracle's spelling: named segments, `{impl#N}` / `{extern#N}` from the span join (or by
     /// our own count when there is none).
     pub fn path(&self, d: u32) -> String {
-        if let Some(p) = self.paths.borrow().get(&d) {
+        if let Some(p) = self.paths.lock().unwrap().get(&d) {
             return p.clone();
         }
         let def = self.defs[d as usize];
         let p = if let Some(o) = self.path_override.get(&d) {
             o.clone()
-        } else if def.kind == dk::MOD && def.parent != NONE && self.sym(def.name).starts_with("{block") {
-            // The anonymous module that holds the items of a fn body (concorde-expand `block_items`): not in rustc's paths.
-            self.path(def.parent)
         } else {
             let label = match def.kind {
                 dk::IMPL | dk::FOREIGN_MOD if self.strict_join => format!("{{unjoined#{d}}}"),
@@ -122,7 +142,7 @@ impl<'a> Dump<'a> {
             };
             if def.parent == NONE { label } else { format!("{}::{}", self.path(def.parent), label) }
         };
-        self.paths.borrow_mut().insert(d, p.clone());
+        self.paths.lock().unwrap().insert(d, p.clone());
         p
     }
 

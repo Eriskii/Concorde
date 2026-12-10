@@ -71,21 +71,17 @@ impl Cx<'_> {
         self.eval_key(Key { kind: crate::inst::kind::ANON_CONST, def: owner, args: a }, t)
     }
 
-    /// The checked body of a signature's anonymous const (`prep::prepare_sig_const`).
-    pub fn sig_const_body(&mut self, owner: u32, len: u32) -> R<Rc<concorde_check::typed::TypedBody>> {
-        if let Some(b) = self.sig_consts.get(&(owner, len)) {
-            return Ok(b.clone());
-        }
-        let p = &mut self.prov;
-        let body =
-            concorde_check::prep::prepare_sig_const(p.ex, &p.refs, p.dump, &mut p.src, self.f, self.w, owner, len)?
-                .ok_or_else(|| format!("no array length expression in the signature of {}", self.path(owner)))?;
-        let tcx = &mut self.lc.tcx.solver.tcx;
-        let tb = Rc::new(self.sess.check_detached(tcx, body));
+    /// The checked body of a signature's anonymous const (checked before lowering: `Session::sig_consts`).
+    pub fn sig_const_body(&mut self, owner: u32, len: u32) -> R<std::sync::Arc<concorde_check::typed::TypedBody>> {
+        let tb = self
+            .sess
+            .sig_consts
+            .get(&(owner, len))
+            .cloned()
+            .ok_or_else(|| format!("no array length expression in the signature of {}", self.path(owner)))?;
         if let Some(u) = &tb.unsupported {
             return Err(format!("array length in the signature of {}: checker: {u}", self.path(owner)));
         }
-        self.sig_consts.insert((owner, len), tb.clone());
         Ok(tb)
     }
 

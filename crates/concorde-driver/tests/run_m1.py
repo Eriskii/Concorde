@@ -52,7 +52,7 @@ def main():
         mrc, mout, _ = run([mine])
         stages = {}
         for l in cerr.splitlines():
-            m = re.match(r"\s{2}(.+?)\s+([\d.]+) ms$", l)
+            m = re.match(r"\s{2}(\S.+?)\s+([\d.]+) ms$", l)  # top-level stages only (sub-stages are indented more)
             if m: stages[m.group(1).strip()] = float(m.group(2))
         tot = re.search(r"total ([\d.]+) ms", cerr)
         ok = (mrc == rrc and mout == rout)
@@ -71,10 +71,13 @@ def main():
     for n, why in fails: print("  FAIL %-22s %s" % (n, why))
     if rows:
         print("\nper-program wall time of a fresh `concorde build` (ms) and stage breakdown:")
-        keys = ["front (load..collect)", "tables (solver world, facts)", "check+lower (demand-driven)", "codegen + link + sign (cpu)"]
-        print("  %-22s %7s | %s" % ("program", "wall", " | ".join(k.split(" ")[0] for k in keys)))
+        # Stage names as `--timings` prints them, matched by prefix (the type check line names its thread count).
+        keys = ["front", "tables", "bodies", "type check", "lower", "codegen"]
+        def get(st, k):
+            return next((v for name, v in st.items() if name.startswith(k)), 0)
+        print("  %-22s %7s | %s" % ("program", "wall", " | ".join("%6s" % k.split(" ")[0][:6] for k in keys)))
         for n, w, st, tot in rows:
-            print("  %-22s %7.0f | %s" % (n, w, " | ".join("%6.1f" % st.get(k, 0) for k in keys)))
+            print("  %-22s %7.0f | %s" % (n, w, " | ".join("%6.1f" % get(st, k) for k in keys)))
         ws = sorted(r[1] for r in rows)
         print("  median %.0f ms, min %.0f ms, max %.0f ms" % (ws[len(ws) // 2], ws[0], ws[-1]))
 

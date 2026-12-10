@@ -51,6 +51,7 @@ impl Resolved {
         let qout = ctx.alloc_buffer::<[u32; 2]>(queries.len())?;
         let n = queries.len() as u32;
         let n_defs = self.n(slot::DEFS) as u32;
+        let fuel0 = self.status.as_slice()[crate::consts::st::FUEL];
         let batch = ctx.begin_batch()?;
         batch.bind_pipeline(ctx.pipeline("res_query"));
         bind_tab(&batch, self);
@@ -70,6 +71,10 @@ impl Resolved {
         batch.set_bytes(30, &n);
         batch.dispatch_threads(queries.len(), 64);
         batch.commit_and_wait()?;
+        let fuel = self.status.as_slice()[crate::consts::st::FUEL] - fuel0;
+        if fuel != 0 {
+            return Err(format!("resolver queries: {fuel} ran out of loop fuel (consts::fuel)"));
+        }
         Ok(qout
             .as_slice()
             .iter()

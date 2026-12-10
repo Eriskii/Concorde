@@ -47,7 +47,8 @@ pub struct LoadOptions {
     pub user: Option<UserCrate>,
     /// Load the std graph (default). Without it only the user crate is read (for tools and tests).
     pub std: bool,
-    /// Record `core_arch` / `core_simd` without reading them (`graph::LAZY_MODULES`).
+    /// Record `core_arch` / `core_simd` without reading them (`graph::LAZY_MODULES`). Off by default: a build compiles
+    /// the whole std graph; for tools and tests that do not need those modules.
     pub lazy: bool,
     /// Also read the Markdown behind `#[doc = include_str!(..)]` (documentation text nothing compiles).
     pub doc_includes: bool,
@@ -69,7 +70,7 @@ impl LoadOptions {
             library: library.into(),
             user: None,
             std: true,
-            lazy: true,
+            lazy: false,
             doc_includes: false,
             proc_macro: false,
             overlap_placement: true,

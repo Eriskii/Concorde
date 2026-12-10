@@ -261,6 +261,37 @@ impl Corpus {
         }
     }
 
+    /// The bytes behind `sym_text` (borrowed for lexer symbols and synthetic names).
+    pub fn sym_bytes(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        let i = id as usize;
+        if i < self.n_lex_symbols {
+            std::borrow::Cow::Borrowed(self.parsed.lex.symbol_text(self.parsed.src(), id))
+        } else {
+            match self.crate_sym_names.get(i - self.n_lex_symbols) {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+                None => std::borrow::Cow::Owned(format!("_gensym{id}").into_bytes()),
+            }
+        }
+    }
+
+    /// `sym_bytes` with the buffers looked up once (each `GpuBuffer::as_slice` is a Metal call), for loops over many
+    /// symbols.
+    pub fn sym_bytes_fn<'a>(&'a self) -> impl Fn(u32) -> std::borrow::Cow<'a, [u8]> + 'a {
+        let (lo, hi, src) = (self.parsed.lex.sym_lo.as_slice(), self.parsed.lex.sym_hi.as_slice(), self.parsed.src());
+        move |id| {
+            let i = id as usize;
+            if i < self.n_lex_symbols {
+                std::borrow::Cow::Borrowed(if lo[i] == u32::MAX {
+                    concorde_lex::sym::PRESEEDED.get(i).map_or(&[][..], |s| s.as_bytes())
+                } else {
+                    &src[lo[i] as usize..hi[i] as usize]
+                })
+            } else {
+                self.sym_bytes(id)
+            }
+        }
+    }
+
     /// Symbol ids by text of the final lex.
     pub fn symbols(&self) -> HashMap<Vec<u8>, u32> {
         self.parsed.symbol_map()

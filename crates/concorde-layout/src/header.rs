@@ -54,6 +54,24 @@ impl<'a> HeaderCx<'a> {
         }
     }
 
+    /// A context over `tcx` with a copy of an already built ADT table (`table()` of a context whose interner `tcx`
+    /// extends): for parallel lowering shards, which would otherwise each build the table again.
+    pub fn with_table(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx, table: AdtTable) -> Self {
+        HeaderCx {
+            solver: Solver::new(world, tcx),
+            dump,
+            table,
+            shapes: FxMap::default(),
+            pats: vec![],
+            stats: Stats::default(),
+        }
+    }
+
+    /// The ADT table (built from the headers, with the well-known layouts applied).
+    pub fn table(&self) -> &AdtTable {
+        &self.table
+    }
+
     /// Forgets the ADT instances and the solver's goals (a cold start; the interner keeps its types).
     pub fn forget(&mut self) {
         self.shapes.clear();

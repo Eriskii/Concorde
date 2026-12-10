@@ -98,7 +98,27 @@ impl<'w> Solver<'w> {
             stats: Stats::default(),
             nodes: Vec::new(),
             cache: FxMap::default(),
-            envs: vec![Env::default()],
+            envs: std::iter::once(Env::default()).chain(w.envs.iter().map(|c| Env { clauses: c.clone() })).collect(),
+            want: Vec::new(),
+            def_envs: w.env_of.iter().map(|(&d, &e)| (d, e + 1)).collect(),
+            opaque_envs: FxMap::default(),
+            cur_root: 0,
+            last_taint: crate::consts::NONE,
+        }
+    }
+
+    /// A solver with an empty interner, no envs and no cache, never asked anything: a cheap stand-in to swap into
+    /// a checker while its real solver (shared by several chunks of one worker) serves another chunk.
+    pub fn stand_in(w: &'w World) -> Solver<'w> {
+        let tcx = Tcx::from_view(crate::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        Solver {
+            tcx,
+            w,
+            cfg: Config::default(),
+            stats: Stats::default(),
+            nodes: Vec::new(),
+            cache: FxMap::default(),
+            envs: Vec::new(),
             want: Vec::new(),
             def_envs: FxMap::default(),
             opaque_envs: FxMap::default(),

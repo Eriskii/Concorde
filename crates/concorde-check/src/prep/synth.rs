@@ -10,17 +10,33 @@ use concorde_resolve::consts::{NS_TYPE, dk, res};
 use concorde_syntax::ast as k;
 use concorde_ty::consts::{err, pk as ppk, tk, ty};
 use concorde_ty::dump::Dump;
-use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::world::Pred;
 use concorde_ty::solve_cpu::{Tcx, World};
 
+/// The outermost `TY_IMPL` nodes strictly inside `n`, in pre-order (one pass over the subtree's node range).
 fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
-    for c in d.children(n) {
-        if d.kind(c) == k::TY_IMPL {
-            out.push(c);
+    let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
+    let (mut i, end) = (n + 1, n + size[n as usize]);
+    while i < end {
+        if k::kind_of(head[i as usize]) == k::TY_IMPL {
+            out.push(i);
+            i += size[i as usize].max(1);
         } else {
-            impl_nodes(d, c, out);
+            i += 1;
         }
+    }
+}
+
+/// Header path table of the resolver, sorted by node: the `Res` of path node `n`.
+struct PathRes<'a> {
+    nodes: &'a [u32],
+    res: &'a [u32],
+}
+
+impl PathRes<'_> {
+    fn get(&self, n: u32) -> Option<u32> {
+        let i = self.nodes.partition_point(|&x| x < n);
+        (self.nodes.get(i) == Some(&n)).then(|| self.res[i])
     }
 }
 
@@ -72,8 +88,10 @@ fn array_types(tcx: &Tcx, t: u32, out: &mut Vec<u32>) {
 /// Array lengths in a fn signature that the header lowering left as `ERROR(const-expr)` (`[u8; size_of::<Self>()]`)
 /// become anonymous consts `[UNEVAL, fn, 0, 3 | ARRAY_LEN node << 2]` that lowering evaluates. Arrays of the
 /// signature type and of its syntax are paired in pre-order; a signature whose counts differ (an alias) is left alone.
-pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) {
-    use concorde_ty::consts::{CONST_TAG, ck};
+/// Returns the `(fn, ARRAY_LEN node)` sites.
+pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) -> Vec<(u32, u32)> {
+    use concorde_ty::consts::ck;
+    let mut sites = vec![];
     for def in &dump.defs {
         if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
             continue;
@@ -105,6 +123,7 @@ pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) {
         for (&t, &n) in tys.iter().zip(&nodes) {
             let Some(len) = dump.children(n).into_iter().find(|&c| dump.kind(c) == k::ARRAY_LEN) else { continue };
             if is_expr(tcx, t) {
+                sites.push((def.id, len));
                 let c = tcx.intern_list(&[ck::UNEVAL, def.id, 0, 3 | len << 2]);
                 let e = tcx.ent(t)[1];
                 map.push((t, tcx.mk(tk::ARRAY, e, c)));
@@ -113,8 +132,8 @@ pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) {
         // Replace in order (equal array types at two places can have different lengths).
         let mut next = 0;
         w.ty_of[def.id as usize] = replace_arrays(tcx, sig, &map, &mut next);
-        let _ = CONST_TAG;
     }
+    sites
 }
 
 fn replace_arrays(tcx: &mut Tcx, t: u32, map: &[(u32, u32)], next: &mut usize) -> u32 {
@@ -157,7 +176,7 @@ fn assoc_item(w: &World, tcx: &mut Tcx, tr: u32, targs: &[u32], name: u32) -> Op
 /// Predicate rows of the bounds of the `impl Trait` node `im` for the type `self_ty`.
 fn bound_rows(
     dump: &Dump<'_>,
-    paths: &FxMap<u32, u32>,
+    paths: &PathRes<'_>,
     w: &World,
     tcx: &mut Tcx,
     im: u32,
@@ -169,7 +188,7 @@ fn bound_rows(
         if dump.kind(b) != k::TRAIT_BOUND || dump.flags(b) & k::F_MAYBE != 0 {
             continue;
         }
-        let (Some(tref), Some(&rs)) = (dump.out_of(b), paths.get(&b)) else { continue };
+        let (Some(tref), Some(rs)) = (dump.out_of(b), paths.get(b)) else { continue };
         if tref == 0 || res::class(rs) != res::DEF || w.kind(res::payload(rs)) != dk::TRAIT {
             continue;
         }
@@ -215,8 +234,7 @@ fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32
     w.pred_first.push(w.preds.len() as u32);
     w.pred_count.push(rows.len() as u32);
     w.preds.extend(rows);
-    let path = format!("{}::{{opaque#{k}}}", f.paths[parent as usize]);
-    f.paths.push(path);
+    f.paths.push_child(parent, &format!("{{opaque#{k}}}"));
     f.gen_total.push(w.gen_total[parent as usize]);
     f.parents.push(parent);
     f.names.push(NONE);
@@ -256,32 +274,55 @@ pub fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> V
     v
 }
 
-pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World, tcx: &mut Tcx) {
-    let paths: FxMap<u32, u32> = r.paths().into_iter().map(|(n, rs, _)| (n, rs)).collect();
+/// A fn with `impl Trait` in its signature: `(def, outermost TY_IMPL nodes of the parameters, of the return type)`.
+pub type Site = (u32, Vec<u32>, Vec<u32>);
+
+/// The fns whose signature has `impl Trait` (a scan of the arena only, so it can run before the tables exist).
+pub fn impl_trait_sites(dump: &Dump<'_>) -> Vec<Site> {
+    let size = dump.c.parsed.ast.size.as_slice();
+    let mut out = vec![];
+    let (mut impls, mut ret_impls) = (vec![], vec![]);
+    for def in &dump.defs {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
+            continue;
+        }
+        // The `PARAMS` child and the one after it (the return type), found by skipping subtrees.
+        let (mut c, end) = (def.node + 1, def.node + size[def.node as usize]);
+        while c < end && dump.kind(c) != k::PARAMS {
+            c += size[c as usize].max(1);
+        }
+        if c >= end {
+            continue;
+        }
+        let pn = c;
+        impl_nodes(dump, pn, &mut impls);
+        let rn = pn + size[pn as usize].max(1);
+        let has_ret = dump.flags(def.node) & k::F_HAS_RET != 0 && rn < end;
+        if has_ret && (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(rn)) {
+            if dump.kind(rn) == k::TY_IMPL {
+                ret_impls.push(rn);
+            } else {
+                impl_nodes(dump, rn, &mut ret_impls);
+            }
+        }
+        if !impls.is_empty() || !ret_impls.is_empty() {
+            out.push((def.id, std::mem::take(&mut impls), std::mem::take(&mut ret_impls)));
+        }
+    }
+    out
+}
+
+/// `sites`: `impl_trait_sites(dump)`.
+pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[Site]) {
+    let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
+    let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let leaf = ty::ERR0 + err::IMPL_TRAIT;
     let impl_sym = f.syms.len() as u32;
     f.syms.push("impl Trait".to_string());
     f.impl_sym = impl_sym;
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
-    for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
-            continue;
-        }
-        let d = def.id;
-        let kids = dump.children(def.node);
-        let Some(pi) = kids.iter().position(|&c| dump.kind(c) == k::PARAMS) else { continue };
-        let mut impls = vec![];
-        impl_nodes(dump, kids[pi], &mut impls);
-        let mut ret_impls = vec![];
-        if dump.flags(def.node) & k::F_HAS_RET != 0 {
-            if let Some(&rn) = kids.get(pi + 1).filter(|&&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(c))) {
-                if dump.kind(rn) == k::TY_IMPL {
-                    ret_impls.push(rn);
-                } else {
-                    impl_nodes(dump, rn, &mut ret_impls);
-                }
-            }
-        }
+    for (d, impls, ret_impls) in sites {
+        let d = *d;
         let sig = w.ty_of[d as usize];
         if (impls.is_empty() && ret_impls.is_empty()) || sig == 0 || tcx.kind(sig) != tk::FN_PTR {
             continue;

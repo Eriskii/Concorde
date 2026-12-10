@@ -14,11 +14,13 @@ kernel void res_classify(
     device uint*        s_imp   [[buffer(10)]],
     device uint*        s_ent   [[buffer(11)]],
     constant Params&    P       [[buffer(12)]],
+    device atomic_uint* status  [[buffer(13)]],
     constant uint&      n       [[buffer(BUF_N)]],
     uint k [[thread_position_in_grid]]
 ) {
     if (k >= n) return;
     Arena a = { head, parent, size, head, payload };
+    uint ovf = 0;
     uint i = inode[k];
     uint h = head[i];
     uint kd = kind_of(h);
@@ -27,11 +29,11 @@ kernel void res_classify(
     if (kd == K_FILE) {
         for (uint c = 0; c < P.n_crates; c++) if (crates[c].x == i) root = true;
     }
-    uint pn = (kd == K_FILE) ? NONE : def_ancestor(a, i);
+    uint pn = (kd == K_FILE) ? NONE : def_ancestor(a, i, ovf);
     uint pk = (pn == NONE) ? 0u : kind_of(head[pn]);
     uint ek = pk;
     if (pk == K_EXTERN_BLOCK && (kd == K_FN || kd == K_STATIC || kd == K_TYPE_ALIAS)) {
-        uint en = def_ancestor(a, pn);
+        uint en = def_ancestor(a, pn, ovf);
         ek = (en == NONE) ? 0u : kind_of(head[en]);
     }
     uint ctx = (ek == K_MOD || ek == K_FILE) ? 1u : (ek == K_TRAIT) ? 2u : (ek == K_ENUM) ? 3u : 0u;
@@ -52,11 +54,11 @@ kernel void res_classify(
         case K_MACRO_RULES:
             // A name in its own module (textual scope, found by `use name;` and `pub(crate) use name;`), and for
             // #[macro_export] one more in the crate root.
-            nent = (ctx == 1u) ? 1u + (((attr_bits(a, i, wk) & DA_MACRO_EXPORT) != 0u) ? 1u : 0u) : 0u;
+            nent = (ctx == 1u) ? 1u + (((attr_bits(a, i, wk, ovf) & DA_MACRO_EXPORT) != 0u) ? 1u : 0u) : 0u;
             break;
         case K_VARIANT: nent = (ctx == 3u) ? (ctor ? 2u : 1u) : 0u; break;
         case K_EXTERN_CRATE: {
-            uint nm = find_child(a, i, K_NAME);
+            uint nm = find_child(a, i, K_NAME, ovf);
             uint alias = (nm == NONE) ? NONE : payload[nm];
             nent = (ctx == 1u && alias != SYM_UNDERSCORE) ? 1u : 0u;
             break;
@@ -70,6 +72,7 @@ kernel void res_classify(
     s_def[k] = is_def ? 1u : 0u;
     s_imp[k] = is_imp ? 1u : 0u;
     s_ent[k] = nent;
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // d -> dnode[d] and the def's kind, attributes and name; the parent comes in the next kernel.
@@ -98,6 +101,7 @@ kernel void res_def_scatter(
     uint d = s_def[k];
     if (d >= P.defs_cap) { atomic_fetch_or_explicit(&status[ST_OVERFLOW], 4u, memory_order_relaxed); return; }
     Arena a = { head, parent, size, head, payload };
+    uint ovf = 0;
     uint i = inode[k];
     uint kd = kind_of(head[i]);
     uint fl = flags_of(head[i]);
@@ -122,7 +126,7 @@ kernel void res_def_scatter(
         case K_MACRO_RULES: case K_MACRO2: dkind = DK_MACRO; break;
         case K_EXTERN_CRATE: {
             dkind = DK_EXTERN_CRATE;
-            uint nm = find_child(a, i, K_NAME);
+            uint nm = find_child(a, i, K_NAME, ovf);
             if (nm != NONE) name = payload[nm];
             break;
         }
@@ -134,11 +138,12 @@ kernel void res_def_scatter(
     }
     uint crate = crate_of_node(crates, P.n_crates, i);
     if (kd == K_FILE && crate != NONE) name = cname[crate];
-    uint attrs = (kd == K_FILE) ? 0u : attr_bits(a, i, wk);
+    uint attrs = (kd == K_FILE) ? 0u : attr_bits(a, i, wk, ovf);
     if ((f & IF_CTOR) != 0u) attrs |= DA_HAS_CTOR;
     if (((f >> IF_CTX_SHIFT) & 3u) != 0u && ((f >> IF_NENT_SHIFT) & 3u) != 0u) attrs |= DA_IN_TABLE;
     dnode[d] = i;
     dinfo[d] = uint4(i, dkind | (attrs << 8), name, crate);
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // Parent def of every def, and the container flag.
@@ -154,6 +159,7 @@ kernel void res_def_parent(
     device uint4*       d0      [[buffer(8)]],    // (node, kind | attrs << 8, name, parent)
     device uint*        s_cont  [[buffer(9)]],
     constant Params&    P       [[buffer(10)]],
+    device atomic_uint* status  [[buffer(11)]],
     constant uint&      n       [[buffer(BUF_N)]],
     uint d [[thread_position_in_grid]]
 ) {
@@ -162,7 +168,9 @@ kernel void res_def_parent(
     uint4 in = dinfo[d];
     uint i = in.x;
     uint kd = kind_of(head[i]);
-    uint pn = (kd == K_FILE) ? NONE : def_ancestor(a, i);
+    uint ovf = 0;
+    uint pn = (kd == K_FILE) ? NONE : def_ancestor(a, i, ovf);
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
     uint par = NONE;
     if (pn != NONE) {
         if (kind_of(head[pn]) == K_FILE) {

@@ -232,7 +232,8 @@ inside another's branch). `diags`: parse errors with file and token (none on std
   in dead code are skipped. `#[doc = include_str!(..)]` is documentation text nothing compiles and is skipped unless
   `LoadOptions::doc_includes` (41 sites in the lazy std graph; they name 16 distinct Markdown files, and 13 more that rustc
   reaches only through `concat!` arguments are never loaded). `include!` inside an inline module resolves its own `mod` declarations against the file's module, not the inline one.
-- **Lazy modules** (`graph::LAZY_MODULES`): `core_arch` (stdarch, 20 MB tree, 7.5 MB loaded by rustc) and `core_simd`
+- **Lazy modules** (`graph::LAZY_MODULES`, only with `LoadOptions::lazy`, which is off by default: a build compiles the
+  whole graph): `core_arch` (stdarch, 20 MB tree, 7.5 MB loaded by rustc) and `core_simd`
   (portable-simd) get a row with `LAZY` and `body_file = NONE`; `Loaded::lazy_modules()` lists them and
   `Loaded::load_lazy(&loader, id)` reads the module and everything below it, **appending** to the columns (indices
   already handed out never change), and sets `LOADED`/`body_file`.

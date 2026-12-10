@@ -207,9 +207,55 @@ pub mod st {
     pub const PRIVATE: usize = 5;
     /// Number of `extern crate` items found in crate roots (rows of the dynamic extern prelude).
     pub const DYN_EXT: usize = 6;
+    /// Threads of the header kernels whose loop ran out of fuel (`fuel`); nonzero fails the resolution.
+    pub const FUEL: usize = 7;
     /// Per round: imports that changed, imports still pending after the round.
     pub const PEND0: usize = 24;
     pub const WORDS: usize = 40;
+}
+
+/// Loop budgets of the kernels (GPU safety rule 0). Every loop that walks the arena or the tables counts its steps and
+/// stops at its budget, reporting through a status word (`ovf::FUEL`, `st::FUEL`, `bst::FUEL`) instead of relying on
+/// the data to end it. The budgets come from the maxima the CPU twin measured on the std graph with every body in the
+/// arena (`FORMAT.md`, "Fuel"), with a wide margin; the twin (`crate::twin`) uses the same constants.
+pub mod fuel {
+    /// Steps up the parent chain of one arena node (measured: 56, the deepest node of the arena).
+    pub const UP: u32 = 1024;
+    /// Children of one node walked with `c += size[c]`, or the nodes of a small subtree (a `use` item, a parameter
+    /// list) (measured: 3,668 children of one node, 128 in one loop of the body walk).
+    pub const KIDS: u32 = 1 << 16;
+    /// Nodes of one body, the body walk (measured: 4,467, the largest body).
+    pub const WALK: u32 = 1 << 20;
+    /// Steps up the def parent chain (measured: 10).
+    pub const DEFS: u32 = 256;
+    /// Steps up the module chain of a container (measured: 7).
+    pub const CONTS: u32 = 256;
+    /// Steps of one name lookup (measured: 135, a name that is nowhere looked up from every container).
+    pub const LOOK: u32 = 1 << 14;
+}
+
+/// Bits of the `ovf` word the lookup and path helpers report through.
+pub mod ovf {
+    /// A glob chain deeper than the lookup's explicit stack.
+    pub const DEPTH: u32 = 1;
+    /// A loop ran out of fuel.
+    pub const FUEL: u32 = 2;
+}
+
+/// Status bits of one body (`Resolved::resolve_bodies`).
+pub mod bst {
+    /// The locals slice overflowed (the call retries with a bigger one).
+    pub const LOCALS: u32 = 1;
+    /// More than `BODY_BLOCKS` nested blocks with items or `use`s.
+    pub const BLOCKS: u32 = 2;
+    /// A glob chain deeper than the lookup's explicit stack.
+    pub const DEPTH: u32 = 4;
+    /// A loop ran out of fuel.
+    pub const FUEL: u32 = 8;
+    /// More path records than the counting pass found.
+    pub const OUT: u32 = 16;
+    /// No def above the body leaf (nothing resolved; the body's records are zero).
+    pub const OWNER: u32 = 32;
 }
 
 /// `#define`s of everything above and of the AST kinds, flags and token classes the shaders test.
@@ -303,9 +349,32 @@ pub fn msl_header() -> String {
         ("DEPTH_OVERFLOW", st::DEPTH_OVERFLOW),
         ("PRIVATE", st::PRIVATE),
         ("DYN_EXT", st::DYN_EXT),
+        ("FUEL", st::FUEL),
         ("PEND0", st::PEND0),
     ] {
         def(&format!("ST_{n}"), v as u64);
+    }
+    for (n, v) in [
+        ("UP", fuel::UP),
+        ("KIDS", fuel::KIDS),
+        ("WALK", fuel::WALK),
+        ("DEFS", fuel::DEFS),
+        ("CONTS", fuel::CONTS),
+        ("LOOK", fuel::LOOK),
+    ] {
+        def(&format!("FUEL_{n}"), v as u64);
+    }
+    def("OVF_DEPTH", ovf::DEPTH as u64);
+    def("OVF_FUEL", ovf::FUEL as u64);
+    for (n, v) in [
+        ("LOCALS", bst::LOCALS),
+        ("BLOCKS", bst::BLOCKS),
+        ("DEPTH", bst::DEPTH),
+        ("FUEL", bst::FUEL),
+        ("OUT", bst::OUT),
+        ("OWNER", bst::OWNER),
+    ] {
+        def(&format!("BST_{n}"), v as u64);
     }
     for (n, v) in [
         ("NODES", slot::NODES),

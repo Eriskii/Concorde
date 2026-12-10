@@ -23,16 +23,32 @@ because the IR is already a stack-slot language. The things MIR exists for are h
 
 ## Monomorphization
 
-A CPU worklist for now, a GPU-driven loop later (`MIDDLE.md`):
+A CPU worklist for now (`concorde-lower/src/worklist.rs`), a GPU-driven loop later (`MIDDLE.md`). Every body is checked
+before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads the typed bodies and never checks on demand.
 
-1. Roots: the user's `main`, wrapped by the compiler-generated C `main` that calls `std::rt::lang_start`, plus the
-   lang items codegen needs, the allocator shims (below), and anything referenced by statics.
-2. Lowering an instance emits calls as (callee def, concrete generic args). Each goes through the solver's
-   `resolve_instance` (impl method, provided default, virtual call or shim), then into a dedup table keyed by
-   (def, interned args), which assigns a function id.
-3. Each new instance is lowered. Vtables are emitted per (concrete type, trait) the first time an unsize to
-   `dyn Trait` is lowered, with slots in rustc's order (`resolve_instance` already numbers them), plus drop, size
-   and align.
+1. **Phase A:** the user's `main` (plus `#[panic_handler]`), and later the compiler-generated C `main` that calls
+   `std::rt::lang_start`, the lang items codegen needs and the allocator shims (below). Lowering an instance emits
+   calls as (callee def, concrete generic args); each goes through the solver's `resolve_instance` (impl method,
+   provided default, virtual call or shim), then into a dedup table keyed by (def, interned args), which assigns a
+   function id. Statics referenced along the way get their initializers lowered too; exactly these statics (the ones
+   `main` reaches) are initialized before `main`.
+2. **Phase B:** every other root, from the driver: every non-generic fn, assoc fn, const and static initializer of every
+   crate the program links. The worklist continues until no new instance appears, so it collects the generic instances
+   all those bodies need. Phase B runs in a fixed number of shards (`Opts::shards`, 8 in the driver) on as many threads
+   (`concorde-lower/src/shards.rs`): the roots are cut into contiguous ranges of about equal size, each shard copies the
+   phase-A state (instance table, statics, vtables, strings, interner, ADT table) and its own copy of the module, and
+   lowers its roots and their instances. `merge.rs` then appends the shards' modules to the base in shard order,
+   shifting every function, block, op, rodata, data, import and thread-local reference; a static several shards
+   reference exists once (the first shard's copy). A generic instance two shards both need is lowered twice (about 14%
+   more functions for a std hello world). The output depends on the shard count only, never on timing.
+3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
+   rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
+
+**Failures are counted, never hidden.** An instance that fails to lower (an error or a panic of the lowerer, or an op
+without a stencil) has its partial ops rolled back and becomes a trap stub (`Prologue; Trap`), recorded with its reason
+and whether phase A reached it. The driver applies the same policy to functions the back end rejects and to functions
+that call a libSystem symbol that does not exist. A failure in the user crate is a build error (except in
+`concorde scoreboard`). `concorde build --timings` prints the counts and the most common reasons per stage.
 
 Generic bodies are type-checked once. Substitution happens at lowering time: every type a node carries is
 substituted and normalized (projections) before layout. Cache layouts and normalizations per concrete type.
@@ -125,7 +141,9 @@ type the oracle's mono items use. Add it.
   count expressions (`[x; size_of::<usize>()]`) and array lengths in signatures (`[u8; size_of::<Self>()]`) are
   evaluated by lowering the initializer (and its callees) into a scratch module and running it with a CPU IR
   interpreter. `mono` replaces such lengths by their values. Const parameters used as values read the instance's
-  arguments.
+  arguments. Signature consts are checked before lowering (`Session::sig_consts`); each lowering shard evaluates
+  what it needs with its own caches (`Cx::const_vals`), and the `Location` constants of phase A are copied into the
+  shards.
 - **128-bit integers** (`wide.rs`): add/subtract/multiply with their overflow checks on 64-bit limbs, division and
   remainder through libSystem's `__udivti3`/`__umodti3`/`__divti3`/`__modti3` (it has no `__muloti4` or 128-bit
   shift helpers), shifts on halves, constants as two words, literals re-read from their tokens (the flat body keeps

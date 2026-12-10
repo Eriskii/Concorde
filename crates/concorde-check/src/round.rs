@@ -4,6 +4,7 @@ use crate::ast::Body;
 use crate::cx::{BodyInfo, Chk, Lang};
 use crate::facts::Facts;
 use crate::fire::Fire;
+use crate::gpu::prof::{self, sp};
 use crate::infer::Infer;
 use crate::stats::WaveStats;
 use concorde_resolve::consts::dk;
@@ -22,7 +23,10 @@ impl<'w> Chk<'w> {
             if std::env::var_os("ECHK_DEBUG").is_some() {
                 eprintln!("new body {}", f.paths[def as usize]);
             }
-            let env = s.env_of_def(def);
+            let env = {
+                let _p = prof::span(sp::ENV);
+                s.env_of_def(def)
+            };
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
             if b.ret_override != 0 {
@@ -30,6 +34,7 @@ impl<'w> Chk<'w> {
             } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
                 ret = sig;
                 if s.tcx.flags(sig) & tf::HAS_PROJ != 0 {
+                    let _p = prof::span(sp::NORMALIZE);
                     let sol = s.normalize(sig, env);
                     if matches!(sol.ans.status, Status::Ok | Status::Rigid)
                         && sol.ans.term != UNSET
@@ -46,6 +51,7 @@ impl<'w> Chk<'w> {
                     if s.tcx.flags(t) & tf::HAS_PROJ == 0 {
                         return t;
                     }
+                    let _p = prof::span(sp::NORMALIZE);
                     let sol = s.normalize(t, env);
                     match sol.ans.status {
                         Status::Ok | Status::Rigid if sol.ans.term != UNSET && sol.ans.term != 0 => s.term(&sol),
@@ -55,7 +61,19 @@ impl<'w> Chk<'w> {
                 params = l[1..l.len() - 1].iter().map(|&t| norm(&mut s, t)).collect();
                 ret = norm(&mut s, l[l.len() - 1]);
             }
-            let scope_traits = f.scope_traits.get(&f.scope_of(def)).cloned().unwrap_or_default();
+            let _ps = prof::span(sp::SCOPE);
+            let mut scope_traits = f.scope_traits.get(&f.module_of[def as usize]).cloned().unwrap_or_default();
+            // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
+            let mut o = def;
+            for _ in 0..16 {
+                if o == NONE || !matches!(w.kind(o), dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT) {
+                    break;
+                }
+                if let Some(ts) = f.body_traits.get(&o) {
+                    scope_traits.extend(ts.iter().copied().filter(|t| !scope_traits.contains(t)).collect::<Vec<_>>());
+                }
+                o = w.parent(o);
+            }
             let mut bound_traits = vec![];
             let mut d = def;
             for _ in 0..4 {
@@ -85,6 +103,7 @@ impl<'w> Chk<'w> {
             }
             bound_traits.sort_unstable();
             bound_traits.dedup();
+            drop(_ps);
             bi.push(BodyInfo {
                 base: n,
                 len: b.len() as u32,
@@ -149,10 +168,12 @@ impl<'w> Chk<'w> {
 
     /// Rounds until nothing fires. Returns the number of rounds run.
     fn rounds(&mut self) -> usize {
+        let _p = prof::span(sp::ROUND_LOOP);
         let mut r = 0;
         while r < MAX_ROUNDS {
-            self.inf.drain(&mut self.s.tcx);
+            self.drain_timed();
             let live = self.live();
+            prof::round(self.phase, live);
             self.stats.max_pending = self.stats.max_pending.max(live);
             let len = self.pend.len();
             let mut fired = 0u32;
@@ -166,7 +187,7 @@ impl<'w> Chk<'w> {
                 }
             }
             let new_items = self.pend.len() > len;
-            self.inf.drain(&mut self.s.tcx);
+            self.drain_timed();
             self.deferred_aliases();
             self.stats.pending_per_round.push(live);
             self.stats.fired_per_round.push(fired);
@@ -184,11 +205,26 @@ impl<'w> Chk<'w> {
         r
     }
 
+    fn drain_timed(&mut self) {
+        let _p = prof::span(sp::DRAIN);
+        self.inf.drain(&mut self.s.tcx);
+    }
+
     fn deferred_aliases(&mut self) {
+        let _p = prof::span(sp::DEFER);
+        self.deferred_unify();
+        self.inf.drain(&mut self.s.tcx);
+    }
+
+    /// Normalizes the alias pairs the drains deferred and queues the equalities (the next drain applies them).
+    pub(crate) fn deferred_unify(&mut self) {
         let d = std::mem::take(&mut self.inf.deferred);
         for (a, b) in d {
             let ra = self.resolve(a);
-            let sol = self.s.normalize(ra, 0);
+            let sol = {
+                let _p = prof::span(sp::NORMALIZE);
+                self.s.normalize(ra, 0)
+            };
             if matches!(sol.ans.status, Status::Ok) && sol.ans.term != UNSET {
                 let t = self.s.term(&sol);
                 if t != ra {
@@ -196,10 +232,9 @@ impl<'w> Chk<'w> {
                 }
             }
         }
-        self.inf.drain(&mut self.s.tcx);
     }
 
-    fn int_fallback(&mut self) {
+    pub(crate) fn int_fallback(&mut self) {
         for v in 0..self.inf.ivar.len() {
             if self.inf.ivar[v] == UNSET {
                 match self.inf.class[v] {
@@ -212,14 +247,24 @@ impl<'w> Chk<'w> {
     }
 
     pub fn run(&mut self) {
-        self.define_opaque_returns();
-        self.gen_all();
+        prof::chunk();
+        {
+            let _p = prof::span(sp::OPAQUE);
+            self.define_opaque_returns();
+        }
+        {
+            let _p = prof::span(sp::GEN);
+            self.gen_all();
+        }
         let r0 = self.rounds();
         self.stats.rounds = r0;
         let mut total = r0;
         self.phase = 1;
         total += self.rounds();
-        self.int_fallback();
+        {
+            let _p = prof::span(sp::FALLBACK);
+            self.int_fallback();
+        }
         self.phase = 2;
         total += self.rounds();
         self.stats.fallback_phases = 2;
@@ -262,7 +307,10 @@ impl<'w> Chk<'w> {
                 );
             }
         }
-        self.analyze_captures();
+        {
+            let _p = prof::span(sp::CAPTURES);
+            self.analyze_captures();
+        }
         let st = &self.inf.st;
         self.stats.unify_steps = st.steps;
         self.stats.unify_passes = st.passes;

@@ -1,4 +1,4 @@
-// Stage 9 (on demand): paths inside bodies. One thread per body walks the nodes of the body in order and keeps
+// Stage 9: paths inside bodies. One thread per body walks the nodes of the body in order and keeps
 //  - the locals in scope: `(name, binding node, visible from node, scope end node)` in a per-body scratch slice;
 //    a local is visible at node `i` if `vis_from <= i < scope_end`, so nothing has to be popped;
 //  - the enclosing blocks that declare items or `use`s (block scopes).
@@ -7,112 +7,104 @@
 //
 // Visibility of bindings: a `let` binds after the whole statement, a match arm from its pattern on (guard and body),
 // closure parameters in the closure, a `for` pattern in the loop body, `if let` / `while let` bindings after the
-// `let` expression until the end of the then block; fn parameters in the whole body.
+// `let` expression until the end of the then block (of the arm for an `if let` guard); the patterns of the fn's
+// parameters in the whole body.
 // Not handled: macro paths, hygiene of locals (all tokens count as one context), glob imports in blocks.
+// The scope lookups (block items and `use`s, segment words, the lookup cache) are in `scope.metal`.
+//
+// The CPU twin (`src/twin/bodies.rs`, `src/twin/scope.rs`) follows these files statement for statement; every loop
+// has fuel (`FUEL_*`), and each body's status word (`BST_*`) follows the path records: `bout[out_cap + t].x`. Thread
+// `tid` takes body `bodies[n + tid]` (the dispatch order), and its records and status go where that body's place in
+// the list says.
 
 #define BODY_BLOCKS 16u
-
-struct BodyPath { uint node; uint res; uint flags; };
 
 inline bool body_path_kind(uint k) {
     return k == K_E_PATH || k == K_TY_PATH || k == K_TRAIT_BOUND || k == K_PAT_PATH || k == K_PAT_IDENT
         || k == K_E_FIELD_INIT || k == K_PAT_FIELD;
 }
 
-// Number of nodes of the body that get a result (shorthand field patterns / initialisers count once).
+// Whether node `i` of kind `k` gets a record (shorthand field patterns and initialisers only).
+inline bool gets_record(device const uint* head, uint i, uint k) {
+    if (!body_path_kind(k)) return false;
+    uint fl = flags_of(head[i]);
+    if (k == K_E_FIELD_INIT && (fl & A_F_FI_SHORTHAND) == 0u) return false;
+    if (k == K_PAT_FIELD && (fl & A_F_SHORTHAND) == 0u) return false;
+    return true;
+}
+
+// The pattern of parameter `pr` (its first child of a pattern kind), or NONE.
+inline uint param_pattern(thread const Arena& a, uint pr, thread uint& ovf) {
+    uint end = pr + a.size[pr];
+    uint f = 0u;
+    for (uint c = pr + 1u; c < end; c += a.size[c]) {
+        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        uint k = kind_of(a.head[c]);
+        if (k >= K_PAT_WILD && k <= K_PAT_CONST) return c;
+    }
+    return NONE;
+}
+
+// Per body: its number of records (nested items' bodies are their own), at `counts[t]`, and a bound on its locals
+// (the identifier and shorthand field patterns of the body and of the owner fn's parameters), at `counts[n + 1 + t]`.
+// One exclusive scan over the `2n + 2` words gives the record offsets and, less `counts[n + 1]`, the locals offsets.
 kernel void res_body_count(
     device const uint*  head   [[buffer(0)]],
-    device const uint*  size   [[buffer(1)]],
-    device const uint*  bodies [[buffer(2)]],   // body leaf nodes
-    device uint*        bcount [[buffer(3)]],
+    device const uint*  parent [[buffer(1)]],
+    device const uint*  size   [[buffer(2)]],
+    device const uint*  bodies [[buffer(3)]],   // body leaf nodes, then the body each thread takes (2n words)
+    device uint*        counts [[buffer(4)]],
+    device atomic_uint* cstat  [[buffer(5)]],   // BST_FUEL if a walk ran out of fuel
     constant uint&      n      [[buffer(BUF_N)]],
-    uint t [[thread_position_in_grid]]
+    uint tid [[thread_position_in_grid]]
 ) {
-    if (t >= n) return;
+    if (tid >= n) return;
+    uint t = bodies[n + tid];
     uint b = bodies[t];
-    uint cnt = 0;
-    for (uint i = b + 1u; i < b + size[b]; i++) {
-        uint h = head[i];
-        uint k = kind_of(h);
-        if (k == K_FN_BODY || k == K_CONST_INIT) { i += size[i] - 1u; continue; }   // a nested item's body: its own
-        if (!body_path_kind(k)) continue;
-        uint fl = flags_of(h);
-        if (k == K_E_FIELD_INIT && (fl & A_F_FI_SHORTHAND) == 0u) continue;
-        if (k == K_PAT_FIELD && (fl & A_F_SHORTHAND) == 0u) continue;
-        cnt++;
-    }
-    bcount[t] = cnt;
-}
-
-inline bool is_type_item(uint k) {
-    return k == K_STRUCT || k == K_UNION || k == K_ENUM || k == K_TRAIT || k == K_TYPE_ALIAS || k == K_MOD;
-}
-
-// Items declared directly in block `blk` named `name`, in namespace `ns`.
-inline uint block_item(
-    thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns
-) {
-    uint end = blk + a.size[blk];
-    for (uint c = blk + 1u; c < end; c += a.size[c]) {
-        uint k = kind_of(a.head[c]);
-        if (a.payload[c] != name) continue;
-        bool ok = false;
-        if (ns == NS_TYPE) ok = is_type_item(k);
-        else if (ns == NS_VALUE) ok = (k == K_FN || k == K_CONST || k == K_STATIC)
-            || ((k == K_STRUCT) && (flags_of(a.head[c]) & A_F_NAMED) == 0u);
-        if (ok) {
-            uint d = def_of_node0(d0, n_defs, c);
-            if (d != NONE) return res_make(RC_DEF, d);
+    uint end = b + size[b];
+    uint cnt = 0, nloc = 0, f = 0, ovf = 0;
+    for (uint i = b + 1u; i < end; i++) {
+        if (++f > FUEL_WALK) { ovf |= OVF_FUEL; break; }
+        uint k = kind_of(head[i]);
+        if (k == K_FN_BODY || k == K_CONST_INIT) { i += size[i] - 1u; continue; }
+        if (gets_record(head, i, k)) {
+            cnt++;
+            if (k == K_PAT_IDENT || k == K_PAT_FIELD) nloc++;
         }
     }
-    return 0u;
-}
-
-inline bool block_has_scope_items(thread const Arena& a, uint blk) {
-    uint end = blk + a.size[blk];
-    uint seen = 0;
-    for (uint c = blk + 1u; c < end; c += a.size[c]) {
-        uint k = kind_of(a.head[c]);
-        if (is_def_kind(k) && k != K_EXTERN_BLOCK && k != K_MACRO_RULES && k != K_IMPL) return true;
-        if (k == K_USE) return true;
-        if (++seen > 64u) break;       // long blocks: only the leading statements are checked for scope items
+    uint up = parent[b];
+    uint fu = 0u;
+    while (up != NONE && !is_def_kind(kind_of(head[up]))) {
+        if (++fu > FUEL_UP) { ovf |= OVF_FUEL; up = NONE; break; }
+        up = parent[up];
     }
-    return false;
-}
-
-// `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none.
-__attribute__((noinline)) uint block_use(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns,
-    uint d, uint m, uint cr, uint ed, device const uint* wk, thread uint& ovf
-) {
-    uint end = blk + a.size[blk];
-    for (uint c = blk + 1u; c < end; c += a.size[c]) {
-        if (kind_of(a.head[c]) != K_USE) continue;
-        uint uend = c + a.size[c];
-        for (uint lf = c + 1u; lf < uend; lf++) {
-            if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != 0u) continue;
-            uint chain[CHAIN_MAX];
-            uint use_node;
-            uint depth = tree_chain(a, lf, chain, use_node);
-            uint sw[16];
-            uint cnt = 0;
-            if ((flags_of(a.head[chain[depth - 1u]]) & A_F_GLOBAL) != 0u) sw[cnt++] = SEG_ROOT;
-            for (uint ci = depth; ci > 0u; ci--) {
-                uint tn = chain[ci - 1u];
-                uint nsg = tree_segs(a, tn);
-                uint s = tn + 1u;
-                for (uint q = 0; q < nsg && cnt < 16u; q++, s += a.size[s]) sw[cnt++] = seg_word(a.payload, a.tok_lo, wk, a.payload, a.payload, 0u, cr, s);
+    if (up != NONE && kind_of(head[up]) == K_FN) {
+        Arena a = { head, parent, size, head, head };
+        uint params = find_child(a, up, K_PARAMS, ovf);
+        if (params != NONE) {
+            uint pend = params + size[params];
+            uint fp = 0u;
+            for (uint pr = params + 1u; pr < pend; pr += size[pr]) {
+                if (++fp > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+                if (kind_of(head[pr]) != K_PARAM) continue;
+                uint pat = param_pattern(a, pr, ovf);
+                if (pat == NONE) continue;
+                uint pe = pat + size[pat];
+                uint fq = 0u;
+                for (uint i = pat; i < pe; i++) {
+                    if (++fq > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+                    uint k = kind_of(head[i]);
+                    if (gets_record(head, i, k)) {
+                        cnt++;
+                        if (k == K_PAT_IDENT || k == K_PAT_FIELD) nloc++;
+                    }
+                }
             }
-            if (cnt >= 2u && sw[cnt - 1u] == SEG_SELF_MOD && (flags_of(a.head[lf]) & A_F_GLOB) == 0u) cnt--;
-            if (cnt == 0u) continue;
-            uint alias = a.payload[lf];
-            uint bound = (alias != NONE) ? alias : sw[cnt - 1u];
-            if (bound != name || alias == SYM_UNDERSCORE) continue;
-            PathOut o = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, ns, ed, ovf);
-            if (o.res != 0u && res_class(o.res) != RC_ERR) return o.res;
         }
     }
-    return 0u;
+    counts[t] = cnt;
+    counts[n + 1u + t] = nloc;
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_or_explicit(cstat, BST_FUEL, memory_order_relaxed);
 }
 
 struct Scope {
@@ -136,74 +128,203 @@ inline bool add_local(device uint4* locals, uint cap, thread Scope& sc, uint nam
     return true;
 }
 
+// Where binding node `i` (inside body `b`, which ends at `end`) becomes visible (`vf`) and where its scope ends (`se`):
+// a `let` binds after the statement until the end of its block, a match arm from its pattern on, closure parameters in
+// the closure, a `for` pattern in the loop body, `if let` / `while let` bindings after the `let` until the end of the
+// then block (the loop block), or until the end of the arm for an `if let` guard.
+__attribute__((noinline)) void binding_scope(
+    thread const Arena& a, uint b, uint i, uint end, thread uint& vf, thread uint& se, thread uint& ovf
+) {
+    uint owner = a.parent[i];
+    uint f = 0u;
+    while (owner != NONE && owner > b) {
+        if (++f > FUEL_UP) { ovf |= OVF_FUEL; owner = NONE; break; }
+        uint ok = kind_of(a.head[owner]);
+        if (ok == K_STMT_LET || ok == K_ARM || ok == K_E_CLOSURE || ok == K_E_FOR || ok == K_E_LET) break;
+        owner = a.parent[owner];
+    }
+    vf = i + 1u;
+    se = end;
+    uint ok = (owner != NONE && owner > b) ? kind_of(a.head[owner]) : 0u;
+    uint oend = (owner != NONE) ? owner + a.size[owner] : 0u;
+    if (ok == K_STMT_LET) {
+        vf = oend;
+        uint blk = a.parent[owner];
+        se = blk + a.size[blk];
+    } else if (ok == K_ARM || ok == K_E_CLOSURE) {
+        // From the pattern on: the same start for every alternative of an or-pattern, so they bind the name once.
+        vf = owner + 1u;
+        se = oend;
+    } else if (ok == K_E_FOR) {
+        uint last = owner + 1u, c = owner + 1u;
+        uint fk = 0u;
+        for (; c < oend; c += a.size[c]) {
+            if (++fk > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+            last = c;
+        }
+        vf = last;
+        se = oend;
+    } else if (ok == K_E_LET) {
+        // After the `let` expression, until the end of the then block (while: the loop block).
+        vf = oend;
+        uint q = a.parent[owner];
+        uint fu = 0u;
+        while (q != NONE && q > b && kind_of(a.head[q]) != K_E_IF && kind_of(a.head[q]) != K_E_WHILE
+               && kind_of(a.head[q]) != K_ARM) {
+            if (++fu > FUEL_UP) { ovf |= OVF_FUEL; q = NONE; break; }
+            q = a.parent[q];
+        }
+        se = vf;
+        if (q != NONE && q > b) {
+            uint qend = q + a.size[q];
+            uint fk = 0u;
+            if (kind_of(a.head[q]) == K_ARM) {
+                se = qend;   // an `if let` guard: its bindings are visible in the arm's body
+            } else if (kind_of(a.head[q]) == K_E_WHILE) {
+                uint lc = q + 1u;
+                for (uint c = q + 1u; c < qend; c += a.size[c]) {
+                    if (++fk > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+                    lc = c;
+                }
+                se = lc + a.size[lc];
+            } else {
+                se = qend;
+                bool in_cond = false;
+                for (uint c = q + 1u; c < qend; c += a.size[c]) {
+                    if (++fk > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+                    if (c <= owner && owner < c + a.size[c]) { in_cond = true; continue; }
+                    if (in_cond && kind_of(a.head[c]) == K_E_BLOCK) { se = c + a.size[c]; break; }
+                }
+            }
+        }
+    }
+}
+
+inline uint status_of(uint ovf) {
+    return (((ovf & OVF_DEPTH) != 0u) ? BST_DEPTH : 0u) | (((ovf & OVF_FUEL) != 0u) ? BST_FUEL : 0u);
+}
+
 kernel void res_body_paths(
     TAB_PARAMS,
-    device const uint*  head    [[buffer(17)]],
-    device const uint*  parent  [[buffer(18)]],
-    device const uint*  size    [[buffer(19)]],
-    device const uint*  tok_lo  [[buffer(20)]],
-    device const uint*  payload [[buffer(21)]],
-    device const uint4* d0      [[buffer(22)]],
-    device const uint4* crates  [[buffer(23)]],
-    device const uint*  bodies  [[buffer(24)]],   // body leaf nodes
-    device const uint*  boff    [[buffer(25)]],   // exclusive scan of the counts: first output record of each body
-    device uint4*       bout    [[buffer(26)]],   // (node, res, flags, 0)
-    constant Params&    P       [[buffer(28)]],
-    device uint4*       locals  [[buffer(29)]],
-    constant uint&      n       [[buffer(BUF_N)]],
+    device const uint*  head      [[buffer(17)]],
+    device const uint*  parent    [[buffer(18)]],
+    device const uint*  size      [[buffer(19)]],
+    device const uint*  tok_lo    [[buffer(20)]],
+    device const uint*  payload   [[buffer(21)]],
+    device const uint4* d0        [[buffer(22)]],
+    device const uint4* crates    [[buffer(23)]],
+    device const uint*  bodies    [[buffer(24)]],   // body leaf nodes, then the body each thread takes (2n words)
+    device const uint*  boff      [[buffer(25)]],   // the scanned counts of `res_body_count` (2n + 2 words)
+    device uint4*       bout      [[buffer(26)]],   // (node, res, flags, 0) records, then a status record per body
+    device const uint*  tok_ctx   [[buffer(27)]],
+    constant Params&    P         [[buffer(28)]],
+    device uint4*       locals    [[buffer(29)]],
+    device const uint*  ctx_crate [[buffer(30)]],
     uint tid [[thread_position_in_grid]]
 ) {
-    if (tid >= n) return;
+    if (tid >= P.n_bodies) return;
+    uint out_cap = P.out_cap;
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);
-    uint b = bodies[tid];
-    uint out = boff[tid];
-    uint first_out = out;
+    uint bi = bodies[P.n_bodies + tid];                 // the body, by its place in the list
+    uint b = bodies[bi];
+    uint out = boff[bi];
+    uint out_end = boff[bi + 1u];
+    uint nb1 = P.n_bodies + 1u;
+    uint loc0 = boff[nb1 + bi] - boff[nb1];             // this body's locals slice
+    uint lcap = boff[nb1 + bi + 1u] - boff[nb1 + bi];
     uint n_defs = P.n_defs;
+    uint hy = P.has_hyg;
     uint ovf = 0;
+    uint st = 0;
     // Owner: the nearest def above the body leaf.
     uint up = parent[b];
-    while (up != NONE && !is_def_kind(kind_of(head[up]))) up = parent[up];
+    uint fu = 0u;
+    while (up != NONE && !is_def_kind(kind_of(head[up]))) {
+        if (++fu > FUEL_UP) { ovf |= OVF_FUEL; up = NONE; break; }
+        up = parent[up];
+    }
     uint d = (up == NONE) ? NONE : def_of_node0(d0, n_defs, up);
     uint end = b + size[b];
-    if (d == NONE) { return; }
+    if (d == NONE) {
+        // Nothing resolves: zero records.
+        for (uint r = out; r < out_end; r++) bout[r] = uint4(0u);
+        bout[out_cap + bi] = uint4(st | BST_OWNER | status_of(ovf), 0u, 0u, 0u);
+        return;
+    }
     uint m = t.d1[d].x;
     uint cr = t.d1[d].z;
     if (m == NONE) m = t.d1[d].y;
     uint ed = crates[cr].w & 3u;
-    device uint4* lcl = locals + tid * P.locals_cap;
+    device uint4* lcl = locals + loc0;
     Scope sc; sc.nb = 0; sc.nl = 0;
     uint nested_until = 0u;   // inside a nested item (its header): no locals of this body, no new bindings
     uint nested_def = NONE;   // ... and that item's generics are the ones in scope there
     bool nested_binds = true; // the nested item's parameters are bindings (a fn with a body)
     uint self_node = NONE;    // the `self` parameter of the owner fn
+    NameCache nc;
+    for (uint q = 0; q < NAME_CACHE; q++) nc.key[q] = uint4(NONE);
 
     // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
     {
         uint anc[BODY_BLOCKS];
         uint na = 0;
-        for (uint q = parent[up]; q != NONE && na < BODY_BLOCKS; q = parent[q])
-            if (kind_of(head[q]) == K_E_BLOCK && block_has_scope_items(a, q)) anc[na++] = q;
+        uint q = parent[up];
+        uint fa = 0u;
+        while (q != NONE && na < BODY_BLOCKS) {
+            if (++fa > FUEL_UP) { ovf |= OVF_FUEL; break; }
+            if (kind_of(head[q]) == K_E_BLOCK && block_has_scope_items(a, q, ovf)) anc[na++] = q;
+            q = parent[q];
+        }
+        if (na == BODY_BLOCKS && q != NONE) st |= BST_BLOCKS;
         for (uint r = na; r > 0u; r--) sc.blocks[sc.nb++] = anc[r - 1u];
     }
 
-    // Parameters of the owner fn: visible in the whole body.
+    // The patterns of the owner fn's parameters: their bindings are visible in the whole body, their paths resolve in
+    // the owner's scope.
     if (kind_of(head[up]) == K_FN) {
-        uint params = find_child(a, up, K_PARAMS);
+        uint params = find_child(a, up, K_PARAMS, ovf);
         if (params != NONE) {
+            uint pend = params + size[params];
             uint sp0 = params + 1u;
-            if (sp0 < params + size[params] && kind_of(head[sp0]) == K_SELF_PARAM) self_node = sp0;
-            for (uint i = params + 1u; i < params + size[params]; i++) {
-                uint k = kind_of(head[i]);
-                uint fl = flags_of(head[i]);
-                bool bind = k == K_PAT_IDENT || (k == K_PAT_FIELD && (fl & A_F_SHORTHAND) != 0u);
-                if (bind && payload[i] != NONE && payload[i] != SYM_UNDERSCORE)
-                    if (!add_local(lcl, P.locals_cap, sc, payload[i], i, 0u, end, 0u)) ovf = 1;
+            if (sp0 < pend && kind_of(head[sp0]) == K_SELF_PARAM) self_node = sp0;
+            uint fp = 0u;
+            for (uint pr = params + 1u; pr < pend; pr += size[pr]) {
+                if (++fp > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+                if (kind_of(head[pr]) != K_PARAM) continue;
+                uint pat = param_pattern(a, pr, ovf);
+                if (pat == NONE) continue;
+                uint pe = pat + size[pat];
+                uint fq = 0u;
+                for (uint i = pat; i < pe; i++) {
+                    if (++fq > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+                    uint k = kind_of(head[i]);
+                    if (!gets_record(head, i, k)) continue;
+                    PathOut o;
+                    if (k == K_PAT_IDENT || k == K_PAT_FIELD) {
+                        uint name = payload[i];
+                        if (name != NONE && name != SYM_UNDERSCORE) {
+                            if (!add_local(lcl, lcap, sc, name, i, 0u, end, 0u)) st |= BST_LOCALS;
+                            o.res = res_make(RC_LOCAL, i); o.rest = 0u; o.flags = 0u;
+                        } else {
+                            o.res = res_make(RC_ERR, 0u); o.rest = 0u; o.flags = PF_UNRESOLVED;
+                        }
+                    } else {
+                        Words wd;
+                        node_words(t, a, i, k, cr, tok_ctx, ctx_crate, hy, wd, ovf);
+                        o = resolve_words(t, a, d0, n_defs, wd, 0u, nc, sc.blocks, sc.nb, d, d, m, cr, ed, tok_ctx,
+                                          ctx_crate, hy, ovf);
+                    }
+                    if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
+                    if (out < out_end) bout[out++] = uint4(i, o.res, o.flags | o.rest, 0u); else st |= BST_OUT;
+                }
             }
         }
     }
 
+    uint fw = 0u;
     for (uint i = b + 1u; i < end; i++) {
+        if (++fw > FUEL_WALK) { ovf |= OVF_FUEL; break; }
         uint h = head[i];
         uint k = kind_of(h);
         uint fl = flags_of(h);
@@ -217,154 +338,91 @@ kernel void res_body_paths(
         bool nested = i < nested_until;
         uint dd = (nested && nested_def != NONE) ? nested_def : d;   // the def whose generics are in scope
         if (k == K_E_BLOCK) {
-            if (block_has_scope_items(a, i)) {
-                if (sc.nb < BODY_BLOCKS) sc.blocks[sc.nb++] = i; else ovf = 1;
+            if (block_has_scope_items(a, i, ovf)) {
+                if (sc.nb < BODY_BLOCKS) sc.blocks[sc.nb++] = i; else st |= BST_BLOCKS;
             }
             continue;
         }
-        if (!body_path_kind(k)) continue;
-        if (k == K_E_FIELD_INIT && (fl & A_F_FI_SHORTHAND) == 0u) continue;
-        if (k == K_PAT_FIELD && (fl & A_F_SHORTHAND) == 0u) continue;
+        if (!gets_record(head, i, k)) continue;
 
-        // Segment words and namespace of this path node.
-        uint sw[PATH_MAX_SEGS];
-        uint cnt = 0;
-        uint ns_last = NS_VALUE;
-        bool qself = false;
-        uint nt = 0;
-        bool pat_binding_candidate = false;
-        if (k == K_PAT_IDENT || k == K_PAT_FIELD || k == K_E_FIELD_INIT) {
-            sw[cnt++] = payload[i];
-            pat_binding_candidate = (k == K_PAT_IDENT) && (fl & (A_F_PAT_REF | A_F_PAT_MUT | A_F_HAS_SUB)) == 0u;
+        // 1. The segment words; locals for the first segment, then the scopes around (`resolve_words`).
+        Words wd;
+        node_words(t, a, i, k, cr, tok_ctx, ctx_crate, hy, wd, ovf);
+        bool pbc = wd.pbc;
+        uint w0 = (wd.cnt > 0u) ? wd.sw[0] : NONE;
+        PathOut o;
+        if (k == K_E_PATH && wd.cnt == 1u && w0 == SEG_SELF_MOD && self_node != NONE && !nested) {
+            o.res = res_make(RC_LOCAL, self_node); o.rest = 0u; o.flags = 0u;
         } else {
-            uint e2 = i + size[i];
-            for (uint c = i + 1u; c < e2; c += size[c]) {
-                if (kind_of(head[c]) == K_PATH_SEG && cnt < PATH_MAX_SEGS)
-                    sw[cnt++] = seg_word(payload, tok_lo, wk, payload, payload, 0u, cr, c);
-            }
-            qself = (k == K_TY_PATH || k == K_E_PATH || k == K_PAT_PATH) && (fl & A_F_QSELF) != 0u;
-            nt = payload[i];
-            if (k == K_TY_PATH || k == K_TRAIT_BOUND) ns_last = NS_TYPE;
-            uint par = parent[i];
-            uint pk = kind_of(head[par]);
-            if (k == K_E_PATH && pk == K_E_STRUCT) ns_last = NS_TYPE;
-            if (k == K_PAT_PATH && pk == K_PAT_STRUCT) ns_last = NS_TYPE;
-        }
-        PathOut o; o.res = 0u; o.rest = 0u; o.flags = 0u;
-        bool done = false;
-        // 1. Locals, block items and block uses for the first segment.
-        uint w0 = (cnt > 0u) ? sw[0] : NONE;
-        if (k == K_E_PATH && cnt == 1u && w0 == SEG_SELF_MOD && self_node != NONE && !nested) {
-            o.res = res_make(RC_LOCAL, self_node);
-            done = true;
-        }
-        if (!done && !qself && cnt > 0u && w0 < SEG_SPECIAL) {
-            uint ns0 = (cnt == 1u) ? ns_last : NS_TYPE;
             uint first = 0u;
-            if (ns0 == NS_VALUE && !nested && !(k == K_PAT_IDENT && !pat_binding_candidate)) {
-                for (uint r = sc.nl; r > 0u && first == 0u; r--) {
-                    uint4 l = lcl[r - 1u];
-                    if (l.x == w0 && l.z <= i && i < l.w) first = res_make(RC_LOCAL, l.y);
-                }
-            }
-            for (uint r = sc.nb; r > 0u && first == 0u; r--) {
-                first = block_item(a, d0, n_defs, sc.blocks[r - 1u], w0, ns0);
-                if (first == 0u) first = block_use(t, a, d0, n_defs, sc.blocks[r - 1u], w0, ns0, d, m, cr, ed, wk, ovf);
-            }
-            if (first == 0u && cnt == 1u && ns_last == NS_TYPE) {
-                // A const item or const parameter used as a generic argument.
-                for (uint r = sc.nb; r > 0u && first == 0u; r--) first = block_item(a, d0, n_defs, sc.blocks[r - 1u], w0, NS_VALUE);
-            }
-            if (first == 0u) first = first_named(t, a, d0, n_defs, dd, m, cr, w0, ns0, ns_last, cnt, o.flags, ovf);
-            if (first != 0u) {
-                o = resolve_tail(t, d0, sw, cnt, 1u, first, NONE, m, ns_last, o.flags, ovf);
-                done = true;
-            }
-        }
-        if (!done) {
-            if (qself) {
-                o = resolve_qself(t, a, d0, n_defs, dd, m, cr, sw, cnt, nt, ns_last, ed, ovf);
-            } else if (cnt > 0u) {
-                o = resolve_segs(t, a, d0, n_defs, dd, m, cr, sw, cnt, ns_last, ed, ovf);
-            } else {
-                o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED;
-            }
-        }
-        // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
-        bool binding = false;
-        if (k == K_PAT_IDENT || k == K_PAT_FIELD) {
-            bool is_const = false;
-            if (res_class(o.res) == RC_DEF && o.rest == 0u && k == K_PAT_IDENT && pat_binding_candidate) {
-                uint dk_ = def_kind_of(d0[res_payload(o.res)]);
-                is_const = (dk_ == DK_CONST || dk_ == DK_CONST_PARAM || dk_ == DK_VARIANT || dk_ == DK_STRUCT)
-                    && (dk_ == DK_CONST || dk_ == DK_CONST_PARAM || (def_attrs_of(d0[res_payload(o.res)]) & DA_HAS_CTOR) != 0u);
-            }
-            if (!is_const && payload[i] != SYM_UNDERSCORE && nested && nested_binds) {
-                // A parameter of a nested fn: a binding of that item (its own body thread sees it as a local).
-                o.res = res_make(RC_LOCAL, i);
-                o.rest = 0u;
-                o.flags = 0u;
-            }
-            if (!is_const && payload[i] != SYM_UNDERSCORE && !nested) {
-                binding = true;
-                o.res = res_make(RC_LOCAL, i);
-                o.rest = 0u;
-                o.flags = 0u;
-                // Where does it become visible, and until when?
-                uint owner = parent[i];
-                while (owner != NONE && owner > b) {
-                    uint ok = kind_of(head[owner]);
-                    if (ok == K_STMT_LET || ok == K_ARM || ok == K_E_CLOSURE || ok == K_E_FOR || ok == K_E_LET) break;
-                    owner = parent[owner];
-                }
-                uint vf = i + 1u, se = end;
-                uint ok = (owner != NONE && owner > b) ? kind_of(head[owner]) : 0u;
-                if (ok == K_STMT_LET) {
-                    vf = owner + size[owner];
-                    uint blk = parent[owner];
-                    se = blk + size[blk];
-                } else if (ok == K_ARM || ok == K_E_CLOSURE) {
-                    se = owner + size[owner];
-                } else if (ok == K_E_FOR) {
-                    uint last = owner + 1u, c = owner + 1u;
-                    for (; c < owner + size[owner]; c += size[c]) last = c;
-                    vf = last;
-                    se = owner + size[owner];
-                } else if (ok == K_E_LET) {
-                    // After the `let` expression, until the end of the then block (while: the loop block).
-                    vf = owner + size[owner];
-                    uint q = parent[owner];
-                    while (q != NONE && q > b && kind_of(head[q]) != K_E_IF && kind_of(head[q]) != K_E_WHILE) q = parent[q];
-                    se = vf;
-                    if (q != NONE && q > b) {
-                        uint qend = q + size[q];
-                        if (kind_of(head[q]) == K_E_WHILE) {
-                            uint lc = q + 1u;
-                            for (uint c = q + 1u; c < qend; c += size[c]) lc = c;
-                            se = lc + size[lc];
-                        } else {
-                            se = qend;
-                            bool in_cond = false;
-                            for (uint c = q + 1u; c < qend; c += size[c]) {
-                                if (c <= owner && owner < c + size[c]) { in_cond = true; continue; }
-                                if (in_cond && kind_of(head[c]) == K_E_BLOCK) { se = c + size[c]; break; }
-                            }
-                        }
+            if (!wd.qself && wd.cnt > 0u && w0 < SEG_SPECIAL) {
+                uint ns0 = (wd.cnt == 1u) ? wd.ns_last : NS_TYPE;
+                if (ns0 == NS_VALUE && !nested && !(k == K_PAT_IDENT && !pbc)) {
+                    for (uint r = sc.nl; r > 0u && first == 0u; r--) {
+                        uint4 l = lcl[r - 1u];
+                        if (l.x == w0 && l.z <= i && i < l.w) first = res_make(RC_LOCAL, l.y);
                     }
                 }
+            }
+            o = resolve_words(t, a, d0, n_defs, wd, first, nc, sc.blocks, sc.nb, d, dd, m, cr, ed, tok_ctx, ctx_crate,
+                              hy, ovf);
+        }
+        // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
+        if (k == K_PAT_IDENT || k == K_PAT_FIELD) {
+            bool is_const = false;
+            if (res_class(o.res) == RC_DEF && o.rest == 0u && k == K_PAT_IDENT && pbc) {
+                uint4 dr = d0[res_payload(o.res)];
+                uint dk_ = def_kind_of(dr);
+                is_const = (dk_ == DK_CONST || dk_ == DK_CONST_PARAM || dk_ == DK_VARIANT || dk_ == DK_STRUCT)
+                    && (dk_ == DK_CONST || dk_ == DK_CONST_PARAM || (def_attrs_of(dr) & DA_HAS_CTOR) != 0u);
+            }
+            uint name = payload[i];
+            if (!is_const && name != SYM_UNDERSCORE && nested && nested_binds) {
+                // A parameter of a nested fn: a binding of that item (its own body thread sees it as a local).
+                o.res = res_make(RC_LOCAL, i); o.rest = 0u; o.flags = 0u;
+            }
+            if (!is_const && name != SYM_UNDERSCORE && !nested) {
+                o.res = res_make(RC_LOCAL, i); o.rest = 0u; o.flags = 0u;
+                uint vf, se;
+                binding_scope(a, b, i, end, vf, se, ovf);
                 // Alternatives of an or-pattern bind the same name once.
                 bool dup = false;
                 for (uint r = sc.nl; r > 0u; r--) {
                     uint4 l = lcl[r - 1u];
-                    if (l.x == payload[i] && l.z == vf && l.w == se) { dup = true; o.res = res_make(RC_LOCAL, l.y); break; }
+                    if (l.x == name && l.z == vf && l.w == se) { dup = true; o.res = res_make(RC_LOCAL, l.y); break; }
                 }
-                if (!dup && !add_local(lcl, P.locals_cap, sc, payload[i], i, vf, se, i)) ovf = 1;
+                if (!dup && !add_local(lcl, lcap, sc, name, i, vf, se, i)) st |= BST_LOCALS;
             }
         }
-        (void)binding;
         if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
-        bout[out++] = uint4(i, o.res, o.flags | o.rest, 0u);
+        if (out < out_end) bout[out++] = uint4(i, o.res, o.flags | o.rest, 0u); else st |= BST_OUT;
     }
-    // A local-stack or block-stack overflow is flagged in the first record of the body (bit 31 of the flags).
-    if (ovf != 0u && out > first_out) bout[first_out].z |= 0x80000000u;
+    // Records the walk did not reach (it ran out of fuel) are zero.
+    for (uint r = out; r < out_end; r++) bout[r] = uint4(0u);
+    bout[out_cap + bi] = uint4(st | status_of(ovf), 0u, 0u, 0u);
+}
+
+// Body path records into the header path table: a record whose node is a type path or a trait bound (paths in the
+// headers of items declared inside bodies, and type paths of the bodies themselves) replaces the `IN_BODY`
+// placeholder `resolve_headers` left for it. `pnode` is in arena order, so a binary search finds the node.
+kernel void res_body_merge(
+    device const uint*  head   [[buffer(0)]],
+    device const uint4* bout   [[buffer(1)]],
+    device const uint*  pnode  [[buffer(2)]],
+    device uint*        pres   [[buffer(3)]],
+    device uint*        pflags [[buffer(4)]],
+    device const uint*  counts [[buffer(5)]],   // counts[SLOT_PATHS]
+    constant uint&      total  [[buffer(6)]],   // number of records
+    uint r [[thread_position_in_grid]]
+) {
+    if (r >= total) return;
+    uint4 rec = bout[r];
+    uint k = kind_of(head[rec.x]);
+    if (k != K_TY_PATH && k != K_TRAIT_BOUND) return;
+    uint np = counts[SLOT_PATHS];
+    uint p = lower_bound_u32(pnode, np, rec.x);
+    if (p < np && pnode[p] == rec.x && (pflags[p] & PF_IN_BODY) != 0u) {
+        pres[p] = rec.y;
+        pflags[p] = rec.z;
+    }
 }

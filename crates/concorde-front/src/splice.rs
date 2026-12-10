@@ -9,9 +9,13 @@
 //!     and the expanded `MACRO_CALL` node is dropped,
 //!   * everything cfg removed is gone (`dead` subtrees are not copied).
 //!
-//! It is what a parse of the fully expanded text would give. Token indices are untouched.
+//! It is what a parse of the fully expanded text would give. Token indices are untouched. Bodies parsed by the
+//! expander (`Expander::body_root`) are emitted under their leaves (`body.rs`).
+
+mod body;
 
 use crate::adapt::CrateMap;
+use crate::cfgattr::{self, CfgAttrStats};
 use crate::upload::{self, Dst};
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
@@ -25,7 +29,14 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-/// The six arena columns, allocated at an upper bound (the expander's arena) and filled by `splice`.
+/// Per-node flags the splice records besides the arena (`Cols::flags`).
+pub mod flag {
+    /// A body node whose subtree holds no item: the type stage skips it (it lowers item headers only).
+    pub const NOT_HEADER: u32 = 1;
+}
+
+/// The six arena columns and the node flags, allocated at an upper bound (the expander's arena) and filled by
+/// `splice`.
 pub struct Cols {
     pub head: GpuBuffer<u32>,
     pub parent: GpuBuffer<u32>,
@@ -33,23 +44,35 @@ pub struct Cols {
     pub tok_lo: GpuBuffer<u32>,
     pub tok_hi: GpuBuffer<u32>,
     pub payload: GpuBuffer<u32>,
+    /// `flag::*` per node.
+    pub flags: GpuBuffer<u32>,
 }
 
 impl Cols {
     pub fn alloc(ctx: &MetalContext, cap: usize) -> Result<Cols, String> {
         let a = || ctx.alloc_buffer::<u32>(cap);
-        Ok(Cols { head: a()?, parent: a()?, size: a()?, tok_lo: a()?, tok_hi: a()?, payload: a()? })
+        Ok(Cols { head: a()?, parent: a()?, size: a()?, tok_lo: a()?, tok_hi: a()?, payload: a()?, flags: a()? })
     }
 
     pub fn cap(&self) -> usize {
         self.head.len()
     }
 
+    pub fn columns(&self) -> Vec<&GpuBuffer<u32>> {
+        vec![&self.head, &self.parent, &self.size, &self.tok_lo, &self.tok_hi, &self.payload, &self.flags]
+    }
+
     /// Touches the first `n` elements of every column, so the page faults happen on the calling thread now.
     pub fn prefault(&mut self, n: usize) {
-        for c in
-            [&mut self.head, &mut self.parent, &mut self.size, &mut self.tok_lo, &mut self.tok_hi, &mut self.payload]
-        {
+        for c in [
+            &mut self.head,
+            &mut self.parent,
+            &mut self.size,
+            &mut self.tok_lo,
+            &mut self.tok_hi,
+            &mut self.payload,
+            &mut self.flags,
+        ] {
             let s = c.as_mut_slice();
             let n = n.min(s.len());
             // One write per 16 KiB page (4096 words).
@@ -98,6 +121,12 @@ pub struct Merged {
     pub files: Vec<(u32, u32)>,
     pub mod_files: Vec<ModFile>,
     pub n_dead_dropped: usize,
+    /// `cfg_attr` applied to the emitted rows (`cfgattr::row`).
+    pub cfg_attr: CfgAttrStats,
+    /// Some body was emitted (`Cols::flags` marks its nodes).
+    pub bodies: bool,
+    /// The leaves (`FN_BODY`, `CONST_INIT`) a body was emitted under, ascending.
+    pub body_leaves: Vec<u32>,
 }
 
 impl Merged {
@@ -111,9 +140,9 @@ impl Merged {
     }
 }
 
-/// `[head, parent, size, tok_lo, tok_hi, payload, old node]` of a node; `parent` and the node numbers are local to
-/// the file's subtree until it is placed.
-type Row = [u32; 7];
+/// `[head, parent, size, tok_lo, tok_hi, payload, old node, flag::*]` of a node; `parent` and the node numbers are
+/// local to the file's subtree until it is placed.
+type Row = [u32; 8];
 
 thread_local! {
     /// Worker-local rows of the subtree being emitted (reused from file to file).
@@ -134,6 +163,11 @@ struct Cx<'a> {
     /// `(old, local)` of the wanted nodes emitted.
     decls: Vec<(u32, u32)>,
     dead: usize,
+    /// Item nodes emitted so far (`body.rs` tells item-free body subtrees by it).
+    items: usize,
+    /// Bodies emitted, and their leaves (local row numbers).
+    bodies: usize,
+    leaves: Vec<u32>,
 }
 
 /// The order rustc creates the defs of expansion outputs in: its queue is FIFO, an expansion's output is integrated
@@ -231,11 +265,23 @@ impl Cx<'_> {
         let new = self.rows.len() as u32;
         let a = &ex.arena;
         let i = old as usize;
-        self.rows.push([a.head[i], parent, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], old]);
+        self.rows.push([a.head[i], parent, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], old, 0]);
         if self.want[i >> 6] >> (i & 63) & 1 != 0 {
             self.decls.push((old, new));
         }
-        self.children(a.children(i), new);
+        if (k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE {
+            self.items += 1;
+        }
+        if matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT)
+            && let Some(&root) = ex.body_root.get(&old)
+        {
+            // The parsed body replaces whatever the leaf held (an initializer parsed in place).
+            self.bodies += 1;
+            self.leaves.push(new);
+            self.body(root, new);
+        } else {
+            self.children(a.children(i), new);
+        }
         self.rows[new as usize][2] = self.rows.len() as u32 - new;
         // Derives: the impls follow the item, as siblings.
         if exp != NONE && ex.expansions[exp as usize].macro_id == NONE {
@@ -249,11 +295,11 @@ fn emit<'a>(c: &(&'a Expander, &'a [u32], &'a [u32], &'a [u64]), ld: &Loaded, fi
     let (ex, exp_at, rank, want) = *c;
     let mut rows = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
     rows.clear();
-    let mut cx = Cx { ex, exp_at, rank, want, rows, decls: vec![], dead: 0 };
+    let mut cx = Cx { ex, exp_at, rank, want, rows, decls: vec![], dead: 0, items: 0, bodies: 0, leaves: vec![] };
     let root = ld.file_node[fi as usize];
     let i = root as usize;
     let a = &ex.arena;
-    cx.rows.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root]);
+    cx.rows.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0]);
     cx.children(a.children(i), 0);
     cx.rows[0][2] = cx.rows.len() as u32;
     cx
@@ -262,7 +308,7 @@ fn emit<'a>(c: &(&'a Expander, &'a [u32], &'a [u32], &'a [u64]), ld: &Loaded, fi
 /// Builds the merged arena of everything `ex` expanded, into `cols` (`cap >= ex.arena.len()`). `ld` gives the
 /// files (their order and crates). Two parallel passes over the files: the first counts the nodes of each file's
 /// subtree, the second emits them again straight into their final place (so no big intermediate arrays are made and
-/// faulted in).
+/// faulted in), applying `cfg_attr` to each row on the way.
 pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Merged, Cols) {
     let n_old = ex.arena.len();
     assert!(cols.cap() >= n_old, "splice: columns smaller than the expander's arena");
@@ -305,15 +351,17 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     // Pass 1: counts.
     let counts: Vec<AtomicU32> = order.iter().map(|_| AtomicU32::new(0)).collect();
     let deads: Vec<AtomicUsize> = order.iter().map(|_| AtomicUsize::new(0)).collect();
+    let n_bodies = AtomicUsize::new(0);
     let tasks: Vec<upload::Task> = by_size
         .iter()
         .map(|&j| {
             let fi = order[j].1;
-            let (count, dead) = (&counts[j], &deads[j]);
+            let (count, dead, bodies) = (&counts[j], &deads[j], &n_bodies);
             Box::new(move || {
                 let cx = emit(&shared, ld, fi);
                 count.store(cx.rows.len() as u32, Ordering::Relaxed);
                 dead.store(cx.dead, Ordering::Relaxed);
+                bodies.fetch_add(cx.bodies, Ordering::Relaxed);
                 SCRATCH.with(|s| *s.borrow_mut() = cx.rows);
             }) as upload::Task
         })
@@ -328,8 +376,10 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     // Pass 2: emit and place.
     let mut old = Vec::<u32>::with_capacity(total as usize);
     let decls: Vec<Mutex<Vec<(u32, u32)>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
+    let leaves: Vec<Mutex<Vec<u32>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
+    let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     {
-        let dst: [Dst<u32>; 7] = [
+        let dst: [Dst<u32>; 8] = [
             Dst(cols.head.as_mut_slice().as_mut_ptr()),
             Dst(cols.parent.as_mut_slice().as_mut_ptr()),
             Dst(cols.size.as_mut_slice().as_mut_ptr()),
@@ -337,27 +387,37 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
             Dst(cols.tok_hi.as_mut_slice().as_mut_ptr()),
             Dst(cols.payload.as_mut_slice().as_mut_ptr()),
             Dst(old.as_mut_ptr()),
+            Dst(cols.flags.as_mut_slice().as_mut_ptr()),
         ];
         let tasks: Vec<upload::Task> = by_size
             .iter()
             .map(|&j| {
-                let (fi, b, slot, want_n) = (order[j].1, base[j], &decls[j], &counts[j]);
+                let (c, fi, b, slot, want_n) = (order[j].0, order[j].1, base[j], &decls[j], &counts[j]);
+                let leaf_slot = &leaves[j];
+                let cfg_attr = &cfg_attr;
                 Box::new(move || {
                     let dst = dst;
-                    let cx = emit(&shared, ld, fi);
+                    let mut cx = emit(&shared, ld, fi);
                     assert_eq!(cx.rows.len() as u32, want_n.load(Ordering::Relaxed), "splice: passes disagree");
+                    let mut st = CfgAttrStats::default();
+                    for r in cx.rows.iter_mut() {
+                        let [head, _, _, tok_lo, tok_hi, payload, _, _] = r;
+                        cfgattr::row(ex, c, *head, *tok_hi, payload, tok_lo, &mut st);
+                    }
+                    cfg_attr.lock().unwrap().add(&st);
                     for (j, r) in cx.rows.iter().enumerate() {
                         let at = b as usize + j;
                         // SAFETY: files cover disjoint ranges `[b, b + rows)` of the columns (sized by pass 1).
                         unsafe {
                             *dst[0].0.add(at) = r[0];
                             *dst[1].0.add(at) = if r[1] == NONE { NONE } else { r[1] + b };
-                            for c in 2..7 {
+                            for c in 2..8 {
                                 *dst[c].0.add(at) = r[c];
                             }
                         }
                     }
                     *slot.lock().unwrap() = cx.decls.iter().map(|&(o, l)| (o, l + b)).collect();
+                    *leaf_slot.lock().unwrap() = cx.leaves.iter().map(|&l| l + b).collect();
                     SCRATCH.with(|s| *s.borrow_mut() = cx.rows);
                 }) as upload::Task
             })
@@ -367,11 +427,34 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         unsafe { old.set_len(total as usize) };
     }
     let n = total as usize;
-    for c in [&mut cols.head, &mut cols.parent, &mut cols.size, &mut cols.tok_lo, &mut cols.tok_hi, &mut cols.payload] {
+    for c in [
+        &mut cols.head,
+        &mut cols.parent,
+        &mut cols.size,
+        &mut cols.tok_lo,
+        &mut cols.tok_hi,
+        &mut cols.payload,
+        &mut cols.flags,
+    ] {
         c.truncate(n);
     }
     let decl_new: HashMap<u32, u32> = decls.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
-    let mut m = Merged { n, old, range: vec![], root: vec![], files: vec![], mod_files: vec![], n_dead_dropped: 0 };
+    let cfg_attr = cfg_attr.into_inner().unwrap();
+    let bodies = n_bodies.into_inner() > 0;
+    // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
+    let body_leaves: Vec<u32> = leaves.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
+    let mut m = Merged {
+        n,
+        old,
+        range: vec![],
+        root: vec![],
+        files: vec![],
+        mod_files: vec![],
+        n_dead_dropped: 0,
+        cfg_attr,
+        bodies,
+        body_leaves,
+    };
     // Crate ranges, roots, files, `mod name;` links.
     let (mut pi, mut end) = (0, 0u32);
     for c in 0..map.to_load.len() {

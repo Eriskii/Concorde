@@ -150,14 +150,15 @@ impl<'a> Flattener<'a> {
         let mut r = self.ex.expansions[e as usize].root;
         let mut out = vec![];
         let a = &self.ex.arena;
-        while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i as u32 {
+        // A root of size 0 (an empty parse of the expansion) would never advance.
+        while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i as u32 && a.size[r as usize] != 0 {
             out.push(r as usize);
             r += a.size[r as usize];
         }
         Some(out)
     }
 
-    /// Emits the arena node `i` under `parent`; returns whether something was emitted.
+    /// Emits the arena node `i` under `parent` (nothing if cfg removed it).
     pub fn emit(&mut self, i: usize, parent: u32) {
         let ex = self.ex;
         // Stripped by `#[cfg]` (a statement, an arm, a field initializer, ..).
@@ -165,6 +166,9 @@ impl<'a> Flattener<'a> {
             return;
         }
         let a = &ex.arena;
+        if ex.dead.get(i).is_some_and(|&d| d != 0) {
+            return;
+        }
         let kd = a.kind(i);
         if kd == xk::STMT_MACRO && self.mentions(i, "assert_unsafe_precondition") {
             return;
@@ -179,7 +183,8 @@ impl<'a> Flattener<'a> {
                 None => {
                     self.b.n_unexpanded += 1;
                     let sp = self.span(i);
-                    self.b.push(kd, a.flags(i), a.payload[i], parent, sp);
+                    let me = self.b.push(kd, a.flags(i), a.payload[i], parent, sp);
+                    self.b.old[me as usize] = i as u32;
                 }
             }
             return;
@@ -233,6 +238,7 @@ impl<'a> Flattener<'a> {
         }
         let me = self.b.push(kd, a.flags(i), pl, parent, sp);
         self.b.tok[me as usize] = a.tok_lo[i];
+        self.b.old[me as usize] = i as u32;
         if kd == k::E_TUPLE_FIELD {
             let tok = a.payload[i];
             let t = &ex.toks;
@@ -265,8 +271,7 @@ impl<'a> Flattener<'a> {
             self.b.suffix[me as usize] = s;
             self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
         }
-        let kids: Vec<usize> = a.children(i).collect();
-        for c in kids {
+        for c in a.children(i) {
             self.emit(c, me);
         }
         self.b.size[me as usize] = self.b.len() as u32 - me;
@@ -287,10 +292,12 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
         for p in params {
             if a.kind(p) == k::SELF_PARAM {
                 let s = f.span(p);
-                f.b.push(k::SELF_PARAM, a.flags(p), a.payload[p], pn, s);
+                let me = f.b.push(k::SELF_PARAM, a.flags(p), a.payload[p], pn, s);
+                f.b.old[me as usize] = p as u32;
             } else {
                 let s = f.span(p);
                 let me = f.b.push(k::PARAM, a.flags(p), NONE, pn, s);
+                f.b.old[me as usize] = p as u32;
                 if let Some(pat) = a.children(p).find(|&c| (k::PAT_WILD..=k::PAT_CONST).contains(&a.kind(c))) {
                     f.emit(pat, me);
                 }

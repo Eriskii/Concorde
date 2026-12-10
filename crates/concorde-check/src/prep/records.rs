@@ -1,0 +1,88 @@
+//! Body paths from the front's GPU body resolver (`concorde_resolve::bodies`, `World::bodies`) onto the flat bodies. A
+//! record names an arena node, `World::merged_old` the expander node the splice made it from, and `Body::old` the flat
+//! node flatten made of that expander node. The checker's conventions are kept:
+//! - a binding (identifier or shorthand field pattern) has no `res`; a repeat of an or-pattern's binding gets `alias`;
+//! - an identifier pattern that names a constant or a unit constructor has its `DEF`;
+//! - a qualified path `<T as Tr>::x` has the resolution of its trait path (the checker finds `x` in the trait).
+
+use crate::ast::{Body, NONE, k};
+use concorde_resolve::bodies::BodyRes;
+use concorde_resolve::consts::{dk, pf, res};
+use concorde_ty::solve_cpu::World as SWorld;
+use std::collections::HashMap;
+
+/// The record index of every body leaf, by its expander node.
+pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> HashMap<u32, u32> {
+    br.bodies.iter().enumerate().map(|(t, &leaf)| (merged_old[leaf as usize], t as u32)).collect()
+}
+
+/// Fills `res`, `rest` and `alias` of `b` from its records; returns the number of paths that resolved to nothing.
+pub fn apply(b: &mut Body, recs: &[[u32; 3]], merged_old: &[u32], sw: &SWorld) -> usize {
+    let mut by_old: Vec<(u32, u32)> =
+        b.old.iter().enumerate().filter(|x| *x.1 != NONE).map(|(i, &o)| (o, i as u32)).collect();
+    by_old.sort_unstable();
+    let flat = |arena_node: u32| -> Option<u32> {
+        let o = *merged_old.get(arena_node as usize)?;
+        by_old.binary_search_by_key(&o, |x| x.0).ok().map(|j| by_old[j].1)
+    };
+    let mut unresolved = 0;
+    for r in recs {
+        // Nodes flatten leaves out (items inside the body and their headers, undefined-behavior checks) have none.
+        let Some(n) = flat(r[0]) else { continue };
+        let nu = n as usize;
+        let mut rv = r[1];
+        let mut rest = r[2] & pf::REST_MASK;
+        if res::class(rv) == res::LOCAL {
+            rv = flat(res::payload(rv)).map_or(0, |x| res::make(res::LOCAL, x));
+        }
+        let kd = b.kind[nu];
+        if kd == k::PAT_IDENT || kd == k::PAT_FIELD {
+            if res::class(rv) == res::LOCAL {
+                let first = res::payload(rv);
+                if first != n {
+                    b.alias[nu] = first;
+                }
+                continue;
+            }
+            if res::class(rv) != res::DEF {
+                continue;
+            }
+        }
+        if b.fl(n) & k::F_QSELF != 0 && matches!(kd, k::E_PATH | k::TY_PATH | k::PAT_PATH) {
+            let nseg = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).count() as u32;
+            let nt = b.payload[nu];
+            let item = res::payload(rv);
+            if nt == 0 {
+                (rv, rest) = (0, 0);
+            } else if rest == 0
+                && res::class(rv) == res::DEF
+                && matches!(sw.kind(item), dk::ASSOC_FN | dk::ASSOC_CONST | dk::ASSOC_TY)
+                && sw.kind(sw.parent(item)) == dk::TRAIT
+            {
+                rv = res::make(res::DEF, sw.parent(item));
+            } else {
+                rest = rest.saturating_sub(nseg.saturating_sub(nt));
+            }
+        }
+        b.res[nu] = rv;
+        b.rest[nu] = rest;
+        if matches!(kd, k::E_PATH | k::TY_PATH | k::PAT_PATH | k::TRAIT_BOUND)
+            && (rv == 0 || res::class(rv) == res::ERR || r[2] & pf::UNRESOLVED != 0)
+        {
+            unresolved += 1;
+        }
+    }
+    unresolved
+}
+
+/// Prints a prepared body node by node with its resolution (`CONCORDE_DUMP_BODY=<def path part>`, debugging).
+pub fn dump(b: &Body, facts: &crate::facts::Facts) {
+    eprintln!("== {}", facts.paths[b.def as usize]);
+    for n in 0..b.len() {
+        let txt = facts.syms.get(b.payload[n] as usize).map_or("", |s| s.as_str());
+        eprintln!(
+            "  {n:>4} parent {:>4} kind {:>3} flags {:>6x} {txt:<14} res {:>8x} rest {} alias {:x}",
+            b.parent[n] as i32, b.kind[n], b.flags[n], b.res[n], b.rest[n], b.alias[n]
+        );
+    }
+}

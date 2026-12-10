@@ -67,6 +67,12 @@ impl Tcx {
         let _ = b;
         match k {
             tk::TUPLE => self.tuple(new),
+            // A type in the length slot (a type variable that stood for a const parameter) would be read as a list
+            // id; it becomes the error const instead.
+            tk::ARRAY if new[1] & CONST_TAG == 0 => {
+                let e = self.error_const();
+                self.mk(k, new[0], e & !CONST_TAG)
+            }
             tk::ARRAY => self.mk(k, new[0], new[1] & !CONST_TAG),
             tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => self.mk(k, new[0], 0),
             tk::FN_DEF
@@ -199,15 +205,13 @@ impl Folder for Subst<'_> {
         if t & CONST_TAG != 0 {
             let l = tcx.list(t & !CONST_TAG);
             return match l[0] {
+                // A const parameter takes a const argument. Callers instantiate every parameter with a type
+                // variable (consts are not inferred), and a type in a const position would later be read as a list
+                // id (whatever list sits at that offset of this interner): it becomes the error const.
                 ck::PARAM if (l[1] as usize) < self.args.len() => match self.args[l[1] as usize] {
                     UNSET => Fold::Keep,
                     a if a & CONST_TAG != 0 => Fold::Replace(a),
-                    // The solver's fresh (type) variable for an impl parameter: in a const position it becomes the
-                    // const variable of the same slot (an array length's list id must stay a const).
-                    a => match tcx.as_infer(a) {
-                        Some((v, _)) => Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, v, ck::LOCAL, 0])),
-                        None => Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::ERROR, ck::UNBOUND_PARAM, 0, 0])),
-                    },
+                    _ => Fold::Replace(tcx.error_const()),
                 },
                 _ => Fold::Keep,
             };
@@ -235,13 +239,6 @@ impl Folder for Canon {
     }
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
-        if t & CONST_TAG != 0 {
-            // A candidate's const variable does not travel into nested goals: it matches anything there.
-            if let [ck::INFER, _, ck::LOCAL, ..] = *tcx.list(t & !CONST_TAG) {
-                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::ERROR, ck::UNBOUND_PARAM, 0, 0]));
-            }
-            return Fold::Keep;
-        }
         if let Some((v, class)) = tcx.as_infer(t) {
             let k = match self.vars.iter().position(|&x| x == v) {
                 Some(k) => k,
@@ -258,8 +255,8 @@ impl Folder for Canon {
 }
 
 /// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains. `consts`: the table is
-/// the body checker's, whose const variables it binds too; otherwise it is a solver candidate's, which binds its
-/// own (`LOCAL`) const variables.
+/// the body checker's, which binds its const variables too (a solver table binds types only; a const variable in a
+/// goal is the checker's).
 pub struct Resolve<'a> {
     pub vt: &'a [u32],
     pub consts: bool,
@@ -273,9 +270,7 @@ impl Folder for Resolve<'_> {
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
         let v = if t & CONST_TAG != 0 {
             match *tcx.list(t & !CONST_TAG) {
-                // The checker's variables for the checker, the candidate's for the solver.
-                [ck::INFER, v, m, ..] if (m == ck::LOCAL) != self.consts => Some(v),
-                [ck::INFER, v] if self.consts => Some(v),
+                [ck::INFER, v, ..] if self.consts => Some(v),
                 _ => None,
             }
         } else {
@@ -372,5 +367,32 @@ impl Tcx {
             stack.extend_from_slice(&kids);
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interner::TyView;
+
+    /// `[T; N]` with a type variable for `N` (how the solver instantiates impl parameters): the length becomes the
+    /// error const instead of the variable's id read as a list id; a const argument is taken as is.
+    #[test]
+    fn const_params_take_const_args() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let p0 = t.mk(tk::PARAM, 0, 0);
+        let n = t.intern_list(&[ck::PARAM, 1, 0, 0]);
+        let arr = t.mk(tk::ARRAY, p0, n);
+        let u = t.mk(tk::ADT, 7, 0);
+        let var = t.infer(3, 0);
+        let out = t.subst(arr, &[u, var]);
+        let [k, a, b, _] = t.ent(out);
+        assert_eq!((k, a), (tk::ARRAY, u));
+        assert_eq!(t.list(b), &[ck::ERROR, 0, 0, 0]);
+        assert_eq!(t.arg_flags(out), 0);
+        let five = CONST_TAG | t.intern_list(&[ck::VALUE, u, 5, 0]);
+        let out = t.subst(arr, &[u, five]);
+        assert_eq!(t.ent(out)[2], five & !CONST_TAG);
+        assert_eq!(t.subst(CONST_TAG | n, &[u, var]), t.error_const());
     }
 }

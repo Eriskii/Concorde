@@ -144,6 +144,12 @@ impl Tcx {
         id
     }
 
+    /// The error const `[ERROR, 0, 0, 0]` (tagged), what a const parameter is instantiated with when its value is
+    /// unknown. Unlike the empty list (a header the lowering could not make) it carries no `HAS_ERROR`.
+    pub fn error_const(&mut self) -> u32 {
+        CONST_TAG | self.intern_list(&[ck::ERROR, 0, 0, 0])
+    }
+
     /// Flags of an argument: a type's flags, or those of a const.
     pub fn arg_flags(&self, e: u32) -> u32 {
         if e == UNSET || e == 0 {
@@ -162,8 +168,6 @@ impl Tcx {
         match kind {
             ck::PARAM => tf::HAS_PARAM,
             ck::INFER => tf::HAS_INFER,
-            // Marked as a variable so that `has_local_var` finds it in answers.
-            ck::ERROR if l.get(1) == Some(&ck::UNBOUND_PARAM) => tf::HAS_INFER,
             ck::UNEVAL => {
                 let mut f = 0;
                 if l[2] != 0 && l[2] != UNSET {

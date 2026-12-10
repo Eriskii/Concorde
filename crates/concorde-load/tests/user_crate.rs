@@ -168,8 +168,8 @@ fn user_crate_on_top_of_std() {
     assert!(u.cfgs.iter().any(|c| c == "debug_assertions") && u.cfgs.iter().any(|c| c == "target_os=macos"));
     let std_row = &ld.crates[concorde_load::graph::STD as usize];
     assert!(!std_row.cfgs.iter().any(|c| c == "debug_assertions"));
-    // 988 files of the std graph without lazy modules, plus the 16 of the user tree.
-    assert_eq!(ld.n_files(), 988 + 16);
+    // 1038 files of the std graph (core_arch and core_simd included), plus the 16 of the user tree.
+    assert_eq!(ld.n_files(), 1038 + 16);
 }
 
 #[test]

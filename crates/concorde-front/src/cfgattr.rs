@@ -3,8 +3,9 @@
 //! other `rustc_*` attributes the later stages look for show up as `ATTR` nodes. A false predicate leaves a nameless
 //! attribute (`payload == NONE`). The second and later attributes of one `cfg_attr` have no node to live in (the
 //! crates are contiguous ranges and nodes cannot be inserted here), they are counted in `CfgAttrStats::extra`.
+//!
+//! The splice applies it to each row it emits (`row`), on the worker that emits the row's file.
 
-use crate::splice::{Cols, Merged};
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::cfg::CfgCx;
 use concorde_expand::driver::Expander;
@@ -17,6 +18,15 @@ pub struct CfgAttrStats {
     pub applied: usize,
     pub dropped: usize,
     pub extra: usize,
+}
+
+impl CfgAttrStats {
+    pub fn add(&mut self, o: &CfgAttrStats) {
+        self.seen += o.seen;
+        self.applied += o.applied;
+        self.dropped += o.dropped;
+        self.extra += o.extra;
+    }
 }
 
 /// Token ranges of the attributes `cfg_attr` content `lo..hi` (`cfg_attr ( pred , attr , .. )`) stands for.
@@ -59,34 +69,33 @@ fn effective(
     }
 }
 
-pub fn apply(ex: &Expander, m: &Merged, cols: &mut Cols) -> CfgAttrStats {
-    let (head, tok_hi) = (cols.head.as_slice(), cols.tok_hi.as_slice());
-    let (payload, tok_lo) = (cols.payload.as_mut_slice(), cols.tok_lo.as_mut_slice());
-    let mut st = CfgAttrStats::default();
-    let cx = CfgCx { t: &ex.toks, src: &ex.src, syms: &ex.syms };
-    let mut c = 0;
-    for i in 0..m.n {
-        if head[i] & 0xFFFF != k::ATTR as u32 || payload[i] != sym::S_CFG_ATTR || (head[i] >> 16) & 1 != 0 {
-            continue;
-        }
-        while c + 1 < m.range.len() && i as u32 >= m.range[c].1 {
-            c += 1;
-        }
-        st.seen += 1;
-        let (lo, hi) = (tok_lo[i] as usize + 2, tok_hi[i] as usize - 1);
-        let mut list = vec![];
-        effective(ex, &cx, &ex.crates[c].cfg, lo, hi, &mut list);
-        let Some(&(a, b)) = list.first() else {
-            payload[i] = NONE;
-            st.dropped += 1;
-            continue;
-        };
-        let name_tok = if ex.toks.aux[a] == sym::KW_UNSAFE && b > a + 2 { a + 2 } else { a };
-        payload[i] = ex.toks.aux[name_tok];
-        tok_lo[i] = a as u32;
-        // `tok_hi` stays (the closing `]` still ends the attribute: readers that skip attributes use it).
-        st.applied += 1;
-        st.extra += list.len() - 1;
+/// Applies `cfg_attr` to one node of crate `c` (`head`, `tok_hi` read; `payload`, `tok_lo` rewritten).
+pub fn row(
+    ex: &Expander,
+    c: usize,
+    head: u32,
+    tok_hi: u32,
+    payload: &mut u32,
+    tok_lo: &mut u32,
+    st: &mut CfgAttrStats,
+) {
+    if head & 0xFFFF != k::ATTR as u32 || *payload != sym::S_CFG_ATTR || (head >> 16) & 1 != 0 {
+        return;
     }
-    st
+    st.seen += 1;
+    let cx = CfgCx { t: &ex.toks, src: &ex.src, syms: &ex.syms };
+    let (lo, hi) = (*tok_lo as usize + 2, tok_hi as usize - 1);
+    let mut list = vec![];
+    effective(ex, &cx, &ex.crates[c].cfg, lo, hi, &mut list);
+    let Some(&(a, b)) = list.first() else {
+        *payload = NONE;
+        st.dropped += 1;
+        return;
+    };
+    let name_tok = if ex.toks.aux[a] == sym::KW_UNSAFE && b > a + 2 { a + 2 } else { a };
+    *payload = ex.toks.aux[name_tok];
+    *tok_lo = a as u32;
+    // `tok_hi` stays (the closing `]` still ends the attribute: readers that skip attributes use it).
+    st.applied += 1;
+    st.extra += list.len() - 1;
 }

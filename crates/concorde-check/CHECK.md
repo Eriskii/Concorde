@@ -1,21 +1,22 @@
 # concorde-check: T4, body type checking in parallel rounds (CPU-first prototype)
 
 `docs/TYPES.md` "T4". Pure Rust, no kernels. The only GPU use is the existing front half (`concorde-front`: load, expand,
-resolve, collect) that produces the world; after `prep::prepare` the Metal context is dropped and everything else is
-CPU. Status: prototype, measured against `concorde-oracle --typeck` on core, alloc, std and some programs (numbers in the
+resolve, collect) that produces the world, and the batched path queries of body preparation; after preparation
+everything else is CPU. Status: prototype, measured against `concorde-oracle --typeck` on core, alloc, std and some programs (numbers in the
 final report of the task that built it; reproduce with the example below).
 
 ## Layout
 
 | module | role |
 | --- | --- |
-| `prep/` | GPU-dependent seam. `flatten` (expander body arena with macro expansions spliced in -> flat `Body`), `locals` (scopes), batched `Resolved::query` for global paths, `facts_build` (fields, variants, params, methods by name, traits in scope), `ctor_sigs`. Produces `Prepared` (owned data). |
+| `prep/` | GPU-dependent seam. `bodies` (the batch: parse+expand, flatten, resolve), `flatten` (expander body arena with macro expansions spliced in -> flat `Body`, cfg-removed nodes left out, `Body::old` = the expander node of each node), `records` (the front's GPU body path records onto the flat bodies), `locals` (scopes) and batched `Resolved::query` (the old CPU path, for bodies without records), `facts_build` (fields, variants, params, methods by name, traits in scope), `ctor_sigs`. Produces `Prepared` (owned data). |
 | `ast`, `facts` | the flat body (`kind/flags/payload/size/parent/span/res/rest/lit`) and the owned tables. |
 | `cx` | `Chk`: one **wave** = flat per-node arrays over all bodies of a chunk (`ty`, `pexp`, `bm`, targets), the variable table, the pending list, the solver. |
 | `infer` | global variable table, union-find by min id, structural decomposition into `eqs` (next pass), counters (steps, passes, max chain). |
 | `genr*`, `gen_pat`, `gen_misc`, `closure` | constraint generation per node (reads the node's children only). |
 | `fire*`, `probe`, `sig` | pending items: calls, methods (autoderef probe: inherent, then traits in scope, evaluated with the CPU solver), fields, index, deref, operators, coercion sites, casts, `?`, patterns, obligations and projections. |
-| `round` | setup, rounds, fallback phases. `exec` runs chunks on `concorde_cpu::Pool`. |
+| `round` | setup, rounds, fallback phases. `exec` runs chunks on worker threads (`run`: printed results for the oracle; `run_typed`: typed bodies for lowering). |
+| `merge` | moves typed results between interner copies (export a chunk's new types as a delta, import deltas in chunk order). |
 | `capture*` | closure capture analysis and kind inference after the rounds (below). `capture_place` (places, printing), `capture_use` / `capture_expr` / `capture_pat` (rustc's `ExprUseVisitor`), `capture` (restriction, minimization, kinds). |
 | `qpath`, `lower_dyn`, `opaque_body` | `<T as Tr>::f` / `T::Assoc` paths, `dyn Trait<..>` types in bodies, the hidden type of `-> impl Trait` inside its defining body. |
 | `prep/synth` | CPU post-pass over the collected tables (the header kernels are untouched): argument-position `impl Trait` becomes synthetic type parameters with predicate rows, return-position `impl Trait` becomes an opaque type (a stand-in def with the bounds as predicate rows). |
@@ -61,13 +62,17 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   records what the visitor needs: reborrows (`deref; borrow`) at reference coercion sites and on by-value reference
   receivers, autoderef steps on the base expression of fields / indexing, never-to-any. Overloaded `Deref` / `Index`
   borrows are decided by the visitor from types and the mutability context.
-* Block-level items: the front hoists the items of each block that declares some into an anonymous `{block#k}` module
-  (nested like the blocks; concorde-expand `block_items.rs`). `Facts::block_scope` maps `(fn, first token of the block)`
-  to that module's container and a body path resolves in the innermost enclosing one (two `const_panic!` expansions in
-  one fn each see their own `do_panic`); `self::`/`super::` start at the module around the fn, block modules not
-  counted. Traits in scope are those of all the fn's block modules (`Facts::body_scope`).
-  Generics and where-clauses are inherited only up to a module (`World::generics_parent`), so a nested fn sees nothing
-  of the enclosing fn.
+* Items declared in bodies get their `DefId`s and paths from the front (`Options::bodies`). Generics and
+  where-clauses are inherited only up to a module or a body owner (`World::generics_parent`), so a nested fn sees
+  nothing of the enclosing fn. What the front leaves open is settled on the CPU: traits declared in a body are in
+  scope for its methods and those of the items nested in it (`Facts::body_traits`); an impl declared in a body whose
+  trait is declared there too gets its trait (the header resolver does not see block-local names; by name, for a
+  one-segment path and a trait without own parameters: `World::fix_body_impls`, e.g. `SpecAdvanceBy` in
+  `Iterator::advance_by`); a value path naming an item of an `extern` block in the body (`panic_impl` in
+  `panic_fmt`) and a path a `macro` (2.0) wrote that resolves only at the macro's definition (`const_eval_select`
+  inside `const_eval_select!`) are resolved in body preparation (`prep::bodies::def_site_paths`).
+* Anonymous consts of fn signatures (`[u8; size_of::<Self>()]`, `Facts::sig_consts`) are prepared and checked as one
+  wave after the bodies (`prep::prepare_sig_consts`, `Session::check_sig_consts`, keyed by `(fn, ARRAY_LEN node)`).
 * Ambiguous evaluations still bind: an `EVAL` answer that is `Ambig` (one candidate selected, a nested obligation
   undecided) carries the bindings of its header and of the nested obligations that held; the checker applies them
   (`solve_trait`), and so does a candidate's nested obligation (`step_cand`, at most 4 passes that progress only that
@@ -98,7 +103,7 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 const generics beyond the above (const expressions are compared unevaluated; generic const expressions), the
 `{unsupported:default-params}` supertrait arguments of T1 (`Try: FromResidual<Self::Residual>`), `T: Trait<Assoc: Bound>`
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
-`async`/`try`/`gen` blocks, `builtin #`, block-level items of `const`/`static` initializers (fn bodies are covered, below), hygiene of locals,
+`async`/`try`/`gen` blocks, `builtin #`, glob imports in blocks, hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
 `impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
 adjustments, dyn upcasting. Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
@@ -122,19 +127,41 @@ CONCORDE_CHECK_ORACLE=DIR_CORE cargo test --release -p concorde-check --test ora
 `ECHK_STUCK` (obligations / projections still pending after the rounds), `ECHK_CAP` (capture events), `ECHK_OBL`,
 `ECHK_COERCE`, `ECHK_EX=N` (examples per mismatch category).
 
-## Demand-driven API for lowering (`typed`, `session`, `prep::prepare_defs`)
+## Batch API for the driver (`prep::prepare_batch`, `exec::run_typed`, `merge`, `session`)
 
-`concorde-lower` checks bodies as its mono worklist reaches them, instead of a pre-selected list:
+The driver compiles every body of every crate the program links (`docs/ARCHITECTURE.md`, "Compile everything"), one batch
+per stage:
 
 * `prep::prepare_world(world, dump, strips)` builds the tables once (facts, solver world, interner) and fills
   `scope_traits` for every module with a fn. `prep::BodySrc` (built once) finds a fn's arena node by token.
-* `prep::prepare_defs(expander, refs, dump, src, facts, sworld, defs)` parses, expands, flattens and resolves the bodies of
-  any fn, assoc fn, `const`, assoc const or `static` by `DefId` (a const initializer is wrapped as `fn() -> T { init }`).
-  The oracle path `prep::prepare` is a wrapper over the same pieces.
-* `session::Session::ensure(tcx, provider, defs)` prepares what is missing and checks it as one wave over the caller's
-  interner (the lowerer's layout engine shares it). `Chk::typed()` returns `typed::TypedBody` per body: final node types as
-  interner ids (projections normalized, closure types completed with their kind and upvar tuple, so closure layouts work),
-  callees with arguments, adjustments plus the coercion target type (`coerce_to`), pattern peels and binding variables,
-  closures with captures (root local, projections, kind, types). `-> impl Trait` bodies report the hidden type as `ret`.
+* `prep::prepare_batch(expander, refs, dump, src, facts, sworld, defs, threads)` (`prep/bodies.rs`) prepares the bodies of
+  any fns, assoc fns, `const`s, assoc consts and `static`s by `DefId` (a const initializer is wrapped as
+  `fn() -> T { init }`): a front run with `Options::bodies` (the driver's default) has parsed and expanded them
+  already; otherwise the expander stages every body's tokens (`stage_bodies`, transcribing deferred macro-made
+  bodies), one GPU call parses them all (`syntax_glue::GpuSyn` over `concorde_syntax::frags`; `CONCORDE_BODY_PARSE=cpu`
+  uses the byte-identical CPU parser), `attach_bodies` links them in and `expand_in_bodies` expands their macro calls.
+  Flattening runs on worker threads, and paths come from the front's GPU body resolver (`World::bodies`;
+  `records::apply` maps each record's arena node through `World::merged_old` and `Body::old` to the flat node:
+  bindings get no `res` and or-pattern repeats an `alias`, constant patterns their `DEF`, qualified paths the
+  resolution of their trait path). A body without records (none on the std graph) goes the old way: the locals walk on
+  worker threads and two batched query sets on the GPU (`Resolved::query`, at most `QUERY_CHUNK` queries per command
+  buffer). `CONCORDE_DUMP_BODY=<def path part>` prints matching bodies with their resolutions. It returns the bodies
+  plus, per def that has a body but was not prepared,
+  the reason (`prep::why`), and counts (parsed, macro calls, failed expansions, queries, unresolved paths, ms per step).
+  The oracle path `prep::prepare` and `prepare_defs` are wrappers over it.
+* `exec::run_typed(facts, world, tcx, bodies, threads, max_nodes, max_bodies)` checks the bodies in chunks on worker
+  threads (worker `w` takes chunks `w, w + threads, ..`: a solver's caches carry over between its chunks, so the
+  assignment must not depend on timing), each worker with its own copy of the interner. After each chunk, `merge::Export`
+  copies the types the results use that the shared prefix lacks into a self-contained delta; the deltas are imported
+  into `tcx` serially in chunk order (`merge::Import`, so ids are deterministic) and the results rewritten in parallel.
+  Closure stand-in defs are renumbered in the same order from `world.defs.len()`. Per body it also returns a `Verdict`:
+  clean, unsupported (reason), error type or inference variable left (first expression or pattern node kind). This is the
+  seam a GPU checker replaces: prepared bodies in, typed bodies in the caller's interner out.
+* `session::Session::fill(typed)` hands the results to lowering and closes the session (a def without a typed body is
+  missing; nothing is prepared on demand). `Session::ensure` (prepare and check one wave on demand) remains for tools.
+  `Chk::typed()` returns `typed::TypedBody` per body: final node types as interner ids (projections normalized, closure
+  types completed with their kind and upvar tuple, so closure layouts work), callees with arguments, adjustments plus the
+  coercion target type (`coerce_to`), pattern peels and binding variables, closures with captures (root local,
+  projections, kind, types). `-> impl Trait` bodies report the hidden type as `ret`.
 * Flattening decodes literals (`Body::lits`, `litval`), drops `assert_unsafe_precondition!` (UB checks are off) and byte
   strings are typed `&[u8; N]`. Array elements wait for an expected element type before unifying with the first element.

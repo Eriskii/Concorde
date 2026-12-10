@@ -7,7 +7,7 @@
 
 use crate::inputs::rebase;
 use concorde_expand::driver::Expander;
-use concorde_gpu::{GpuBuffer, MetalContext};
+use concorde_gpu::{GpuBuffer, MetalContext, PendingBatch, ops};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -89,17 +89,57 @@ pub struct TokBufs {
 }
 
 impl TokBufs {
-    pub fn alloc(ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
-        let n = ex.toks.len();
+    /// Room for `n` tokens and `src` bytes of sources, untouched.
+    pub fn alloc_cap(ctx: &MetalContext, n: usize, src: usize) -> Result<TokBufs, String> {
         Ok(TokBufs {
             kind: ctx.alloc_buffer(n)?,
             aux: ctx.alloc_buffer(n)?,
             lo: ctx.alloc_buffer(n)?,
             hi: ctx.alloc_buffer(n)?,
             tok_ctx: ctx.alloc_buffer(n)?,
-            src: ctx.alloc_buffer(ex.src.base.len() + ex.src.ext.len())?,
-            base_len: ex.src.base.len() as u32,
+            src: ctx.alloc_buffer(src)?,
+            base_len: 0,
         })
+    }
+
+    pub fn alloc(ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
+        TokBufs::alloc_cap(ctx, ex.toks.len(), ex.src.base.len() + ex.src.ext.len())?.fit(ctx, ex)
+    }
+
+    /// The u32 columns and the byte columns, for `make_resident`.
+    pub fn columns(&self) -> (Vec<&GpuBuffer<u32>>, Vec<&GpuBuffer<u8>>) {
+        (vec![&self.aux, &self.lo, &self.hi, &self.tok_ctx], vec![&self.kind, &self.src])
+    }
+
+    /// Exactly the size of `ex`'s tokens and sources: truncated, or allocated again if `ex` outgrew the room.
+    pub fn fit(mut self, ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
+        let (n, src) = (ex.toks.len(), ex.src.base.len() + ex.src.ext.len());
+        if self.kind.len() < n || self.src.len() < src {
+            self = TokBufs::alloc_cap(ctx, n, src)?;
+        }
+        for c in [&mut self.aux, &mut self.lo, &mut self.hi, &mut self.tok_ctx] {
+            c.truncate(n);
+        }
+        self.kind.truncate(n);
+        self.src.truncate(src);
+        self.base_len = ex.src.base.len() as u32;
+        Ok(self)
+    }
+
+    /// Touches the first `n` tokens and `src` source bytes on a helper thread (during the expansion), so the copies
+    /// after it do not fault the pages in.
+    pub fn prefault_async(self, n: usize, src: usize) -> PrefaultToks {
+        let t = SendToks(self);
+        PrefaultToks(std::thread::spawn(move || {
+            let mut t = t;
+            let b = &mut t.0;
+            touch(b.kind.as_mut_slice(), n);
+            for c in [&mut b.aux, &mut b.lo, &mut b.hi, &mut b.tok_ctx] {
+                touch(c.as_mut_slice(), n);
+            }
+            touch(b.src.as_mut_slice(), src);
+            t
+        }))
     }
 
     /// The copies that fill the buffers from `ex` (tokens and sources must not change until they are done).
@@ -116,6 +156,48 @@ impl TokBufs {
         copy_tasks(b, &ex.src.base, plain, &mut t);
         copy_tasks(e, &ex.src.ext, plain, &mut t);
         t
+    }
+}
+
+/// Commits a command buffer that reads (and writes back) one element of every buffer of `words` and `bytes`, so the
+/// driver makes the buffers resident (wires and maps them for the GPU) now rather than in the first real command
+/// buffer that uses them. Wait for it before the CPU writes them.
+pub fn make_resident(
+    ctx: &MetalContext,
+    words: &[&GpuBuffer<u32>],
+    bytes: &[&GpuBuffer<u8>],
+    more: &[GpuBuffer<u8>],
+) -> Result<PendingBatch, String> {
+    let b = ctx.begin_batch()?;
+    for buf in words {
+        ops::encode_copy_u32(ctx, &b, buf, buf, 1usize)?;
+    }
+    for buf in bytes.iter().copied().chain(more) {
+        let w = buf.reinterpret::<u32>();
+        ops::encode_copy_u32(ctx, &b, &w, &w, 1usize)?;
+    }
+    Ok(b.commit())
+}
+
+/// One write per 16 KiB page of the first `n` elements.
+fn touch<T: Copy + Default>(s: &mut [T], n: usize) {
+    let step = (16384 / std::mem::size_of::<T>()).max(1);
+    for i in (0..n.min(s.len())).step_by(step) {
+        // SAFETY: an in-bounds element; volatile so the write is not dropped.
+        unsafe { std::ptr::write_volatile(&mut s[i], T::default()) };
+    }
+}
+
+struct SendToks(TokBufs);
+// SAFETY: Metal buffers are thread-safe objects; the memory is only touched by one thread at a time here.
+unsafe impl Send for SendToks {}
+
+/// `TokBufs::prefault_async` running on a thread of its own.
+pub struct PrefaultToks(std::thread::JoinHandle<SendToks>);
+
+impl PrefaultToks {
+    pub fn join(self) -> TokBufs {
+        self.0.join().expect("prefault thread panicked").0
     }
 }
 

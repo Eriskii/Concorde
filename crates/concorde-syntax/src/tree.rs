@@ -3,7 +3,7 @@
 use crate::shaderdefs::{self, NONE};
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext, scan};
 
-const KERNELS: &[&str] = &[
+pub(crate) const KERNELS: &[&str] = &[
     "syn_classify",
     "syn_tree_delta",
     "syn_files_init",

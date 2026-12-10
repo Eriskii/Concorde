@@ -125,3 +125,36 @@ fn every_placeholder_is_an_opaque_body_leaf_and_bodies_parse() {
     println!("{} bodies parsed, {} new diagnostics", sample.len(), new_diags.len());
     assert!(new_diags.is_empty(), "{:?}", &new_diags[..new_diags.len().min(5)]);
 }
+
+/// Every live body leaf of the arena (expansion outputs included), in arena order.
+fn all_leaves(ex: &Expander) -> Vec<u32> {
+    let a = &ex.arena;
+    (0..a.len())
+        .filter(|&i| matches!(a.kind(i), k::FN_BODY | 91) && a.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect()
+}
+
+#[test]
+fn parallel_staging_equals_serial() {
+    let mut par = expanded(true);
+    let mut ser = expanded(true);
+    let leaves = all_leaves(&par.ex);
+    assert_eq!(leaves, all_leaves(&ser.ex));
+    let p = par.ex.stage_bodies(&leaves).unwrap();
+    let s = ser.ex.stage_bodies_serial(&leaves).unwrap();
+    println!("{} leaves staged, {} tokens", s.order.len(), s.hi - s.lo);
+    assert!(s.order.len() > 10_000);
+    assert_eq!((p.lo, p.hi), (s.lo, s.hi));
+    assert_eq!((&p.starts, &p.entries, &p.order), (&s.starts, &s.entries, &s.order));
+    let (x, y) = (&par.ex.toks, &ser.ex.toks);
+    assert!(x.kind == y.kind && x.flags == y.flags && x.lo == y.lo && x.hi == y.hi);
+    assert!(x.aux == y.aux && x.ctx == y.ctx);
+    assert!(par.ex.src.ext == ser.ex.src.ext);
+    assert!(par.ex.syms.lo == ser.ex.syms.lo && par.ex.syms.hi == ser.ex.syms.hi);
+    // Staged again (nothing was attached), the bodies are copies of what the first call produced.
+    let p2 = par.ex.stage_bodies(&leaves).unwrap();
+    let s2 = ser.ex.stage_bodies_serial(&leaves).unwrap();
+    assert_eq!((p2.lo, p2.hi, &p2.starts), (s2.lo, s2.hi, &s2.starts));
+    assert!(par.ex.toks.aux == ser.ex.toks.aux && par.ex.toks.ctx == ser.ex.toks.ctx);
+}

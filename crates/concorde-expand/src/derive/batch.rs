@@ -134,15 +134,29 @@ impl Expander {
     /// The `{ body }` tokens of the derive `list_idx` of `item`, generated again (appended to the token buffer with
     /// the context of the expansion `ctx`).
     pub(crate) fn derive_body_tokens(&mut self, item: u32, list_idx: u32, ctx: u32) -> Result<(usize, usize), String> {
-        let list = derive_list(self, item as usize);
-        let (name, is_const) = list.get(list_idx as usize).cloned().ok_or("derive list changed")?;
-        let info = item_info(self, item as usize);
-        let has_copy = list.iter().any(|(n, _)| n == "Copy");
-        let mut bd = Bd::new(BodyMode::Only);
-        impls::derive(&info, &name, is_const, has_copy, &mut bd).ok_or("derive disappeared")?;
-        let text = bd.captured.ok_or("derive has no body")?;
+        let text = self.derive_body_text(item, list_idx)?;
         let r = self.add_synth_batch(&[text.as_str()], &[ctx])?[0];
         self.fix_derive_tokens(r.0, r.1);
         Ok(r)
+    }
+
+    /// The text of the `{ body }` of the derive `list_idx` of `item`.
+    pub(crate) fn derive_body_text(&self, item: u32, list_idx: u32) -> Result<String, String> {
+        self.derive_body_texts(item, &[list_idx]).pop().expect("one text")
+    }
+
+    /// The texts of the `{ body }` of the derives `list_idxs` of `item`, which is looked at once for all of them
+    /// (read-only, so many items can be done at once).
+    pub(crate) fn derive_body_texts(&self, item: u32, list_idxs: &[u32]) -> Vec<Result<String, String>> {
+        let list = derive_list(self, item as usize);
+        let info = item_info(self, item as usize);
+        let has_copy = list.iter().any(|(n, _)| n == "Copy");
+        let text = |list_idx: u32| -> Result<String, String> {
+            let (name, is_const) = list.get(list_idx as usize).cloned().ok_or("derive list changed")?;
+            let mut bd = Bd::new(BodyMode::Only);
+            impls::derive(&info, &name, is_const, has_copy, &mut bd).ok_or("derive disappeared")?;
+            Ok(bd.captured.ok_or("derive has no body")?)
+        };
+        list_idxs.iter().map(|&i| text(i)).collect()
     }
 }

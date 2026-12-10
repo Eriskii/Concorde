@@ -160,11 +160,13 @@ pub fn prepare_batch(
     ex.attach_bodies(&staged, &parsed);
     drop(parsed);
     out.ms.push(("attach parsed bodies [cpu]", ms(t)));
+    fingerprint(ex, "parsed");
     let t = Instant::now();
     let st = ex.expand_in_bodies(first_seg, &mut src.syn, Default::default())?;
     out.invocations = st.invocations;
     out.ms.push(("expand macro calls in bodies [cpu]", ms(t)));
     progress(&format!("expand {:.1} ms: {st:?}", ms(t)));
+    fingerprint(ex, "expanded");
 
     // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
     let t = Instant::now();
@@ -218,6 +220,37 @@ pub fn prepare_batch(
     out.queries = q;
     out.unresolved = unresolved;
     Ok(out)
+}
+
+/// Development aid (`CONCORDE_BODY_HASH=1`): hashes of the expander's tokens, source, symbols, arena and body roots,
+/// to check that a change to staging, parsing or expansion leaves them byte-identical.
+fn fingerprint(ex: &Expander, at: &str) {
+    use std::hash::{Hash, Hasher};
+    if std::env::var_os("CONCORDE_BODY_HASH").is_none() {
+        return;
+    }
+    let h = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        f(&mut s);
+        s.finish()
+    };
+    let t = &ex.toks;
+    let toks = h(&|s| (&t.kind, &t.flags, &t.lo, &t.hi, &t.aux, &t.ctx).hash(s));
+    let src = h(&|s| ex.src.ext.hash(s));
+    let syms = h(&|s| (&ex.syms.lo, &ex.syms.hi).hash(s));
+    let a = &ex.arena;
+    let arena = h(&|s| (&a.head, &a.parent, &a.size, &a.tok_lo, &a.tok_hi, &a.payload).hash(s));
+    let mut roots: Vec<(u32, u32)> = ex.body_root.iter().map(|(&k, &v)| (k, v)).collect();
+    roots.sort_unstable();
+    let (n_roots, roots) = (roots.len(), h(&|s| roots.hash(s)));
+    eprintln!(
+        "[hash] {at}: toks {} {toks:016x} src {} {src:016x} syms {} {syms:016x} arena {} {arena:016x} roots {} {roots:016x}",
+        t.len(),
+        ex.src.ext.len(),
+        ex.syms.lo.len(),
+        a.len(),
+        n_roots
+    );
 }
 
 fn progress(msg: &str) {

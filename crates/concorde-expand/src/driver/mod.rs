@@ -17,6 +17,7 @@ mod merge;
 mod outs;
 mod round;
 mod scope;
+mod stage;
 
 use crate::arena::{Arena, NONE, k};
 use crate::cfg::CfgSet;

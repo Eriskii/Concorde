@@ -18,6 +18,29 @@
 // the list says.
 
 #define BODY_BLOCKS 16u
+// Marks of body-local `macro_rules!` a use's context may lose to see a local (twin: `twin::bodies::LOCAL_MARKS`).
+#define LOCAL_MARKS 8u
+
+// Hygiene of locals: a use (node `u`) sees the binding at node `bind` only if their names carry the same syntax
+// context, after the marks of `macro_rules!` declared inside a body come off the use's (`ctx_crate[2 n_ctx + c]`, the
+// parent context, or NONE). The binding's name token follows `ref` and `mut`. Twin: `twin::bodies::same_local_ctx`.
+inline bool same_local_ctx(
+    thread const Arena& a, uint bind, uint u, device const uint* tok_ctx, device const uint* ctx_crate, uint hy,
+    uint n_ctx
+) {
+    if (hy == 0u) return true;
+    uint fl = flags_of(a.head[bind]);
+    uint nt = a.tok_lo[bind] + ((fl & A_F_PAT_REF) != 0u ? 1u : 0u) + ((fl & A_F_PAT_MUT) != 0u ? 1u : 0u);
+    uint b = tok_ctx[nt];
+    uint c = tok_ctx[a.tok_lo[u]];
+    for (uint s = 0u; s < LOCAL_MARKS; s++) {  // fuel: bounded
+        if (c == b) return true;
+        uint p = (n_ctx != 0u) ? ctx_crate[2u * n_ctx + c] : NONE;
+        if (p == NONE) return false;
+        c = p;
+    }
+    return c == b;
+}
 
 inline bool body_path_kind(uint k) {
     return k == K_E_PATH || k == K_TY_PATH || k == K_TRAIT_BOUND || k == K_PAT_PATH || k == K_PAT_IDENT
@@ -360,12 +383,30 @@ kernel void res_body_paths(
                 if (ns0 == NS_VALUE && !nested && !(k == K_PAT_IDENT && !pbc)) {
                     for (uint r = sc.nl; r > 0u && first == 0u; r--) {
                         uint4 l = lcl[r - 1u];
-                        if (l.x == w0 && l.z <= i && i < l.w) first = res_make(RC_LOCAL, l.y);
+                        if (l.x == w0 && l.z <= i && i < l.w && same_local_ctx(a, l.y, i, tok_ctx, ctx_crate, hy, P.n_ctx))
+                            first = res_make(RC_LOCAL, l.y);
                     }
                 }
             }
             o = resolve_words(t, a, d0, n_defs, wd, first, nc, sc.blocks, sc.nb, d, dd, m, cr, ed, tok_ctx, ctx_crate,
                               hy, ovf);
+            // Def-site hygiene of `macro` (2.0): a path such a macro wrote that the call site left unresolved resolves
+            // in the module of the macro's definition, if that is another module (`const_eval_select(..)` of
+            // `const_eval_select!` in a `const_panic!`). Twin: `twin::scope::def_site_retry`.
+            bool unres = o.res == 0u || res_class(o.res) == RC_ERR || (o.flags & PF_UNRESOLVED) != 0u;
+            if (unres && hy != 0u && P.n_ctx != 0u && (k == K_E_PATH || k == K_TY_PATH || k == K_TRAIT_BOUND || k == K_PAT_PATH)) {
+                uint site = ctx_crate[P.n_ctx + tok_ctx[tok_lo[i]]];
+                uint sd = (site == NONE) ? NONE : def_of_node0(d0, n_defs, site);
+                uint sm = (sd == NONE) ? NONE : t.d1[sd].x;
+                if (sm != NONE && sm != m) {
+                    uint scr = t.d1[sd].z;
+                    uint sed = crates[scr].w & 3u;
+                    PathOut q = wd.qself
+                        ? resolve_qself(t, a, d0, n_defs, dd, sm, scr, wd.sw, wd.cnt, wd.nt, wd.ns_last, sed, ovf)
+                        : resolve_segs(t, a, d0, n_defs, dd, sm, scr, wd.sw, wd.cnt, wd.ns_last, sed, ovf);
+                    if (!(q.res == 0u || res_class(q.res) == RC_ERR || (q.flags & PF_UNRESOLVED) != 0u)) o = q;
+                }
+            }
         }
         // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
         if (k == K_PAT_IDENT || k == K_PAT_FIELD) {

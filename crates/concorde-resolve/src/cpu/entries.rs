@@ -218,7 +218,9 @@ pub(super) fn seg_word(a: &Arena, w: &[u32; crate::consts::N_WK], c: u32, own_cr
         return seg::SELF_TY;
     }
     if s == w[wk::DOLLAR_CRATE] {
-        return seg::DOLLAR | own_crate;
+        // The crate of the token's syntax context, when the expander says (`seg_word` in `tables.metal`).
+        let cc = a.hyg.map_or(NONE, |(ctx, crate_of)| crate_of[ctx[a.tok_lo[c as usize] as usize] as usize]);
+        return seg::DOLLAR | if cc != NONE { cc } else { own_crate };
     }
     s
 }

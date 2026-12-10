@@ -21,7 +21,7 @@ fn is_item(kind: u16) -> bool {
 
 impl Cx<'_> {
     /// The roots of the expansion of macro node `i` (contiguous, each with `i` as its parent), if it was expanded.
-    fn exp_roots(&self, i: u32) -> Option<Vec<u32>> {
+    pub(super) fn exp_roots(&self, i: u32) -> Option<Vec<u32>> {
         let e = self.exp_at[i as usize];
         if e == NONE {
             return None;

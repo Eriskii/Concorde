@@ -25,6 +25,8 @@ pub struct Params {
     pub locals_cap: u32,
     pub n_bodies: u32,
     pub out_cap: u32,
+    /// Body resolution: the number of hygiene contexts when `ctx_crate` holds the def-site table too (`Hygiene`).
+    pub n_ctx: u32,
 }
 
 /// Capacities of the work lists (derived from the arena size; an overflow is reported and the run repeated).

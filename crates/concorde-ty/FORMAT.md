@@ -74,6 +74,15 @@ Results: `Lowered { interner, out, wpos, wrec, pout, gident, ginfo, prow0/prow1 
 `type_of` of an item is the `out` of its type child (fields, consts, statics, aliases, assoc types, impl self types), of
 `PARAMS` (fn signatures, as an `FN_PTR` type), the trait ref `out` of an impl's trait path.
 
+**Type macros.** The front expands the type macros of headers and splices their output in place, so a `TY_MACRO`
+left in the arena is either unexpanded (`ERROR(MACRO)`) or a pattern type, `pattern_type!(T is P)`, which has no type
+kind here: the splice keeps its node with the base type `T` as its first child, and it lowers as `T` (op `PAREN`; CPU
+twin `classify::ty_macro_op`, checked against the kernel by `concorde-front/tests/pattern_types.rs`). The valid range,
+which layout needs for niches, is read from the call's tokens by `dump::pattern::valid_range`; the dump prints such a
+field as `{pattern T}`, as the oracle does. In an impl header (`impl Copy for pattern_type!(*const T is !null)`, in
+`core::pat` and `core::marker`) the splice leaves the call unexpanded: as its base type the impl would duplicate the
+base type's own impl, or (`pattern_type!(T is !null)`) become a blanket impl.
+
 ## T2 (`index.rs`, `shaders/index.metal`)
 
 `irec0 = (impl def, trait def | NONE, self type, flags)` (`index::iflag`: negative or reservation, `default impl`, has
@@ -99,7 +108,7 @@ in the arena (`front_timing --bodies`, 2026-12-10):
 
 | class | budget | measured max (site) | what one step is |
 | --- | --- | --- | --- |
-| `Up` | 4,096 | 29 (`ALIVE`) | a step up the parent chain |
+| `Up` | 65,536 | 29 (`ALIVE`) | a step up the parent chain (legal input nests as deep as its longest expression chain: `concorde-front/tests/deep_nesting.rs`) |
 | `Kids` | 65,536 | 176 (`IMPL_ITEMS`; `FIND_CHILD` 132) | a child of one node (`c += size[c]`) |
 | `Nodes` | 65,536 | 128 (`OWN_PARAMS`) | a node of one subtree (a parameter list, an alias body's W range) |
 | `List` | 65,536 | 34 (`LIST_HASH`, `LIST_CMP`, `LIST_COPY`; `READY` 33) | an element of one list or kid row |

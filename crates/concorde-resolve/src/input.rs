@@ -109,11 +109,17 @@ impl WellKnown {
 
 /// Hygiene data: `tok_ctx[t]` is the syntax context of token `t` (0 = root). `ctx_crate[c]` is the crate whose
 /// root `$crate` denotes for tokens of context `c` (`NONE` if the context has no `$crate`). Expansion supplies
-/// both; without them every token is in the root context.
+/// both; without them every token is in the root context. With `n_ctx > 0` (the number of contexts) the same buffer
+/// holds a second table after the first: `ctx_crate[n_ctx + c]` is the arena node of the definition of the innermost
+/// `macro` (2.0, opaque) that context `c` went through, `NONE` if none; the body resolver resolves a path such a
+/// macro wrote, that the call site leaves unresolved, in the module of that definition (def-site hygiene). A third
+/// table follows: `ctx_crate[2 * n_ctx + c]` is the parent of `c` if `c`'s mark is that of a `macro_rules!` declared
+/// inside a body, else `NONE` (hygiene of locals: such a macro's body sees the locals in scope where it is declared).
 #[derive(Clone, Copy)]
 pub struct Hygiene<'a> {
     pub tok_ctx: &'a GpuBuffer<u32>,
     pub ctx_crate: &'a GpuBuffer<u32>,
+    pub n_ctx: u32,
 }
 
 /// Everything `resolve_headers` needs.

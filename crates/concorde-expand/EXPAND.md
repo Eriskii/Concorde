@@ -42,7 +42,8 @@ re-glue); `expr` fragments are wrapped in invisible parens unless atomic; `ty` f
 
 `builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!`, `line!`,
 `column!`, `file!`, `module_path!`, `env!`, `option_env!`, `include_str!`, `include_bytes!`, `concat_idents!`,
-`format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics). `matches!` and `cfg_if!` are ordinary
+`format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics), `pattern_type!(T is P)` (its output is
+the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
@@ -95,6 +96,9 @@ source and symbols come out byte-identical (`tests/defer.rs`); for the std graph
 in them in rounds, parsing each output with the entry point of its position (`driver/body.rs`: expression, statement
 list, pattern, type; see `concorde-syntax/AST.md`, "Fragment units"); `format_args` becomes `E_FORMAT_ARGS`. An
 interpolated `expr` is wrapped in invisible parentheses; the nodes they make carry `F_PAREN_INVISIBLE`.
+`expand_header_types` does the same for the type macros of item headers (`type RawOsError = cfg_select! { .. };`, a
+field of type `pattern_type!(..)`), which the scan queues with the calls of bodies but no body round takes: the front
+calls it after the item rounds.
 
 ## Tests and numbers
 

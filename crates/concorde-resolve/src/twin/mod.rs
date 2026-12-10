@@ -130,6 +130,14 @@ pub fn arena<'a>(a: &'a ArenaView<'a>, hyg: Option<crate::input::Hygiene<'a>>) -
         payload: a.payload.as_slice(),
         tok_ctx: hyg.map_or(&[][..], |h| h.tok_ctx.as_slice()),
         ctx_crate: hyg.map_or(&[][..], |h| h.ctx_crate.as_slice()),
+        ctx_site: hyg.map_or(&[][..], |h| {
+            let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
+            if n > 0 && s.len() >= 2 * n { &s[n..2 * n] } else { &[][..] }
+        }),
+        ctx_strip: hyg.map_or(&[][..], |h| {
+            let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
+            if n > 0 && s.len() >= 3 * n { &s[2 * n..3 * n] } else { &[][..] }
+        }),
     }
 }
 

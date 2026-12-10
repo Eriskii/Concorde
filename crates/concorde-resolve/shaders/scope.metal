@@ -6,7 +6,32 @@ inline bool is_type_item(uint k) {
     return k == K_STRUCT || k == K_UNION || k == K_ENUM || k == K_TRAIT || k == K_TYPE_ALIAS || k == K_MOD;
 }
 
-// Items declared directly in block `blk` named `name`, in namespace `ns`.
+// The item of the `extern` block `eb` named `name`, in namespace `ns` (`fn`s and `static`s are values, `type`s types).
+inline uint foreign_item(
+    thread const Arena& a, device const uint4* d0, uint n_defs, uint eb, uint name, uint ns, thread uint& ovf
+) {
+    uint end = eb + a.size[eb];
+    uint f = 0u;
+    for (uint l = eb + 1u; l < end; l += a.size[l]) {
+        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (kind_of(a.head[l]) != K_ITEM_LIST) continue;
+        uint lend = l + a.size[l];
+        uint fi = 0u;
+        for (uint c = l + 1u; c < lend; c += a.size[c]) {
+            if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+            uint k = kind_of(a.head[c]);
+            bool ok = (ns == NS_VALUE) ? (k == K_FN || k == K_STATIC) : (ns == NS_TYPE && k == K_TYPE_ALIAS);
+            if (ok && a.payload[c] == name) {
+                uint d = def_of_node0(d0, n_defs, c);
+                if (d != NONE) return res_make(RC_DEF, d);
+            }
+        }
+    }
+    return 0u;
+}
+
+// Items declared directly in block `blk` named `name`, in namespace `ns`, or an item of an `extern` block declared
+// there (`extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`). Twin: `twin::scope`.
 inline uint block_item(
     thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns, thread uint& ovf
 ) {
@@ -14,6 +39,11 @@ inline uint block_item(
     uint f = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
         if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (kind_of(a.head[c]) == K_EXTERN_BLOCK) {
+            uint r = foreign_item(a, d0, n_defs, c, name, ns, ovf);
+            if (r != 0u) return r;
+            continue;
+        }
         if (a.payload[c] != name) continue;
         uint k = kind_of(a.head[c]);
         bool ok = false;
@@ -35,18 +65,21 @@ inline bool block_has_scope_items(thread const Arena& a, uint blk, thread uint& 
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
         if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
         uint k = kind_of(a.head[c]);
-        if (is_def_kind(k) && k != K_EXTERN_BLOCK && k != K_MACRO_RULES && k != K_IMPL) return true;
+        if (is_def_kind(k) && k != K_MACRO_RULES && k != K_IMPL) return true;
         if (k == K_USE) return true;
     }
     return false;
 }
 
-// `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none.
+// `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none. With
+// `glob`, the glob leaves instead (`use super::*;` in a body): `name` looked up in the container their path names (a
+// block's explicit names come first, then its globs, then the blocks around). Twin: `twin::scope::block_use`.
 __attribute__((noinline)) uint block_use(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns,
-    uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg,
-    thread uint& ovf
+    bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate,
+    uint has_hyg, thread uint& ovf
 ) {
+    uint want = glob ? A_F_GLOB : 0u;
     uint end = blk + a.size[blk];
     uint fo = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
@@ -56,7 +89,7 @@ __attribute__((noinline)) uint block_use(
         uint fi = 0u;
         for (uint lf = c + 1u; lf < uend; lf++) {
             if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
-            if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != 0u) continue;
+            if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != want) continue;
             uint chain[CHAIN_MAX];
             uint use_node;
             uint depth = tree_chain(a, lf, chain, use_node);
@@ -73,6 +106,15 @@ __attribute__((noinline)) uint block_use(
             }
             if (cnt >= 2u && sw[cnt - 1u] == SEG_SELF_MOD && (flags_of(a.head[lf]) & A_F_GLOB) == 0u) cnt--;
             if (cnt == 0u) continue;
+            if (glob) {
+                PathOut g = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_TYPE, ed, ovf);
+                if (g.rest != 0u || res_class(g.res) != RC_DEF) continue;
+                uint cont = t.d1[res_payload(g.res)].y;
+                if (cont == NONE) continue;
+                Look l = look_in(t, cont, ns, name, NONE, uint3(NONE, NONE, NONE), m, ovf);
+                if (l.status == LK_FOUND && l.res != 0u && l.res != ABSENT && res_class(l.res) != RC_ERR) return l.res;
+                continue;
+            }
             uint alias = a.payload[lf];
             uint bound = (alias != NONE) ? alias : sw[cnt - 1u];
             if (bound != name || alias == SYM_UNDERSCORE) continue;
@@ -155,7 +197,11 @@ __attribute__((noinline)) uint scope_first(
     for (uint r = nb; r > 0u && first == 0u; r--) {
         first = block_item(a, d0, n_defs, blocks[r - 1u], w0, ns0, ovf);
         if (first == 0u)
-            first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
+            first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, false, d, m, cr, ed, tok_ctx, ctx_crate, hy,
+                              ovf);
+        if (first == 0u)
+            first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, true, d, m, cr, ed, tok_ctx, ctx_crate, hy,
+                              ovf);
     }
     if (first == 0u && single_ty) {
         // A const item or const parameter used as a generic argument.

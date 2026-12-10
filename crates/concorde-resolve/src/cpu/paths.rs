@@ -213,16 +213,16 @@ fn resolve_segs(a: &Arena, t: &Tables, d: u32, m: u32, cr: u32, sw: &[u32], ns_l
 pub fn resolve(a: &Arena, t: &Tables, paths: &[u32]) -> Vec<(u32, u32, u32)> {
     let mut out = Vec::with_capacity(paths.len());
     for &node in paths {
-        // Enclosing def or FILE, and whether the path is inside a body.
+        // Enclosing def or FILE, and whether the path is inside a body, or in the header of an item declared inside
+        // one (block-local names are in scope there: the body resolver resolves it, `bodies.rs`).
         let (mut up, mut dn, mut in_body) = (a.parent[node as usize], NONE, false);
-        while up != NONE {
+        while up != NONE && !in_body {
             let kk = a.kind(up);
             if [k::FN_BODY, k::CONST_INIT, k::ARRAY_LEN, k::DISCR, k::CONST_ARG].contains(&(kk as u16)) {
                 in_body = true;
             }
-            if kk == k::FILE as u32 || (kk != k::USE_TREE as u32 && t.def_of[up as usize] != NONE) {
+            if dn == NONE && (kk == k::FILE as u32 || (kk != k::USE_TREE as u32 && t.def_of[up as usize] != NONE)) {
                 dn = up;
-                break;
             }
             up = a.parent[up as usize];
         }

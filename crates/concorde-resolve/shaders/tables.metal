@@ -17,6 +17,7 @@ struct Params {
     uint locals_cap;    // body resolution: locals per body
     uint n_bodies;      // body resolution: the number of bodies
     uint out_cap;       // body resolution: path records before the status records
+    uint n_ctx;         // body resolution: contexts, when ctx_crate[n_ctx + c] is the def-site table (`Hygiene`)
 };
 
 // iflags bits of an item.

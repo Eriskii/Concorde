@@ -4,6 +4,7 @@
 mod compare;
 mod fields;
 mod paths;
+pub mod pattern;
 mod records;
 mod support;
 

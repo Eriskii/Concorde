@@ -209,8 +209,8 @@ fn main() {
         );
         let mut tot_c = [0u64; class::N];
         for m in &out.meters {
-            for c in 0..class::N {
-                tot_c[c] += m.sum[c];
+            for (t, s) in tot_c.iter_mut().zip(&m.sum) {
+                *t += s;
             }
         }
         println!(

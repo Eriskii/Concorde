@@ -8,6 +8,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | --- | --- | --- |
 | `adapt` | load -> expand | `ExpandInput` columns (copied), compact crate ids (unloaded crates left out), `CrateInfo` (cfg set, env, deps), `FileMeta`, and a `ModResolver` that maps a `mod x;` node (in a file or in an expansion) to its loaded file through the loader's `(parent module, name)` table |
 | `splice` | expand -> resolve, ty | resolve finds containers by arena contiguity, not by `parent`; so one contiguous range per crate, expansion outputs spliced under the node the call was a child of (after the written children, in rustc's queue order), expanded calls and cfg-dead subtrees dropped, `FILE` roots separate, `ModFile` pairs |
+| `splice/types` | expand -> resolve, ty | an expanded type macro of a header replaced by its output; a pattern type (`pattern_type!(T is P)`, no syntax of its own) keeps its `TY_MACRO` node with the base type as first child, except in impl headers (left unexpanded) |
 | `cfgattr` | expand -> ty | `#[cfg_attr(p, repr(C))]` becomes the `ATTR` node `repr` (payload = name, `tok_lo` = its first token), applied by the splice to each row it emits |
 | `inputs` | -> resolve, ty | `CrateInfo` (ranges, edition, `no_core`/`no_std`, extern prelude), `WellKnown` and `TyWellKnown` as constants (pre-seeded symbols; `$crate` is `aux == DOLLAR_CRATE`), `Hygiene` (`tok_ctx`, `ctx_crate` from the expander's contexts), token columns for `TokenView` |
 | `macros` | resolve -> expand | path-based macro calls re-resolved with `Resolved::query` in `NS_MACRO`, compared with the expander's own result |
@@ -64,6 +65,26 @@ resident during the CPU bodies stage, which would also allow one command buffer 
 discovery-first scheduling (needs per-file token memory instead of the worker's single bump), hygiene of locals,
 glob imports in blocks (scoreboard: 4,985 unresolved path queries of 386,782; 2,874 bodies "unsupported: unresolved
 path", 2,452 "checker: unresolved path").
+
+**Status (2026-12-10, agent "fixed", third session).** Done, for the std hello (M3) blockers that came from the front:
+type macros of item headers are expanded after the item rounds (`Expander::expand_header_types`; `cfg_select!` in
+`type RawOsError`), `pattern_type!` expands to its base type and keeps its `TY_MACRO` node (`splice/types.rs`), which
+collect lowers as the base (twin `concorde_ty::classify`), with the valid range for layout read from its tokens
+(`concorde_ty::dump::pattern`): layout failures "error type (macro)" 1,005 -> 0 (`ErrorData`, `UsizeNoHighBit`,
+`FileDesc`). Headers of items declared inside bodies are resolved by the body resolver with the blocks' names in scope
+(`World::fix_body_impls` removed); a `macro` (2.0) item of a block wins over others of its name in the expander. The
+body resolver (twin first, GPU equal to it on every body) now covers the items of `extern` blocks in blocks and
+def-site paths of `macro` (2.0) (body preparation's CPU `def_site_paths` removed; the front adds a def-site table to the
+hygiene buffer), hygiene of locals (M2 p16 passes), and glob `use`s in blocks. Parent-chain fuel (resolve `UP`, the type
+stage's `Up`) is 65,536: a 6,000-term `a + b + ...` with an item at its bottom is legal and hit 1,024
+(`tests/deep_nesting.rs`). Body preparation adds the trait of a trait impl to the traits in scope of its items.
+Scoreboard, main 346030f -> this branch: clean bodies 52,655 -> 52,956, check failures 1,343 -> 1,042 ("method not
+found" 293 -> 122), prepare's unresolved paths 2,134 -> 1,897, lowered non-generic 33,719 -> 34,927 (stubs 6,895 ->
+5,585; reachable stubs 38 -> 63, as more of the hello path lowers and then meets codegen's "value does not fit its
+field"). Front stage medians (11 interleaved runs under load) unchanged within noise (total 215 vs 208 ms; body paths
+19.5 vs 20.2 ms). Next: traits imported by `use` in blocks are not in scope for method calls (only the ones declared
+there); def-site resolution is a fallback, not exact hygiene; 108 header paths of items in bodies stay unresolved
+(libc names through `syscall!`'s `$t`, `<T as Pointee>::Metadata`, core_arch types in macro-made bodies).
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

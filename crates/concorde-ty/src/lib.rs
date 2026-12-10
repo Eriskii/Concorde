@@ -3,6 +3,7 @@
 //! See `FORMAT.md` for the representation and the contracts with concorde-resolve and concorde-expand, and
 //! `docs/TYPES.md` for the design.
 
+pub mod classify;
 pub mod consts;
 pub mod dump;
 pub mod fuel;

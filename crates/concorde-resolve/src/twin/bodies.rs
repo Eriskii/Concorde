@@ -2,7 +2,7 @@
 
 use super::look::Tab;
 use super::paths::{PathOut, def_attrs_of, def_kind_of, def_of_node0, find_child};
-use super::scope::{NameCache, block_has_scope_items, node_words, param_pattern, resolve_words};
+use super::scope::{NameCache, block_has_scope_items, def_site_retry, node_words, param_pattern, resolve_words};
 use super::{Meter, class};
 use crate::consts::{NONE, NS_TYPE, NS_VALUE, bst, da, dk, fuel, ovf, pf, res, seg};
 use concorde_lex::sym;
@@ -396,7 +396,7 @@ pub fn body_paths(
                     let mut r = lc.nl;
                     while r > 0 && first == 0 {
                         let l = lc.l[r - 1];
-                        if l[0] == w0 && l[2] <= i && i < l[3] {
+                        if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], i) {
                             first = res::make(res::LOCAL, l[1]);
                         }
                         r -= 1;
@@ -404,6 +404,7 @@ pub fn body_paths(
                 }
             }
             p = resolve_words(t, a, d0, &wd, first, &mut nc, &blocks[..nb], d, dd, mm, cr, ed, &mut o, m);
+            p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mm, p, &mut o, m);
         }
         // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
         if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
@@ -451,6 +452,36 @@ pub fn body_paths(
     // The kernel's output slots of records it did not write stay zero.
     out.resize(first_out + cnt_max as usize, [0; 3]);
     st | status_of(o)
+}
+
+/// Marks of body-local `macro_rules!` a use's context may lose to see a local (`same_local_ctx`).
+pub const LOCAL_MARKS: usize = 8;
+
+/// `same_local_ctx`: hygiene of locals. A use (record node `u`) sees the binding at node `bind` only if their names
+/// carry the same syntax context: a local a `macro_rules!` body introduces (`let mut b` in a macro) is invisible to the
+/// call site's `b`, and the other way round (rustc compares local names with their contexts). The marks of
+/// `macro_rules!` declared inside a body come off the use's context first (`Arena::ctx_strip`, at most `LOCAL_MARKS`):
+/// their bodies see the locals around their declaration. The binding's name token follows `ref` and `mut`. Without
+/// hygiene every token is in the root context.
+pub(super) fn same_local_ctx(a: &Arena<'_>, bind: u32, u: u32) -> bool {
+    if a.tok_ctx.is_empty() {
+        return true;
+    }
+    let fl = a.flags(bind);
+    let name_tok = a.tok_lo[bind as usize] + (fl & k::F_PAT_REF != 0) as u32 + (fl & k::F_PAT_MUT != 0) as u32;
+    let b = a.tok_ctx[name_tok as usize];
+    let mut c = a.tok_ctx[a.tok_lo[u as usize] as usize];
+    for _ in 0..LOCAL_MARKS {
+        if c == b {
+            return true;
+        }
+        let p = a.ctx_strip.get(c as usize).copied().unwrap_or(NONE);
+        if p == NONE {
+            return false;
+        }
+        c = p;
+    }
+    c == b
 }
 
 fn status_of(o: u32) -> u32 {

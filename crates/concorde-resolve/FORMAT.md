@@ -22,7 +22,7 @@ concorde_resolve::twin::resolve_bodies(&Resolved, ..)            the body resolv
 | `CrateInfo[k]` | crate name symbol, root `FILE` node, arena range `[node_lo, node_hi)`, edition, `no_core`, `no_std`, **extern prelude** `(name symbol, crate)` (must include `core`/`std` as rustc's does), `macro_use` crates | concorde-load (hard-coded std graph + user crate) |
 | `ModFile[]` | `(decl MOD node without body, FILE node of its file)`, sorted by `file_node` | concorde-load |
 | `dead` | per arena node, nonzero = stripped by cfg (subtree is dead) | concorde-load |
-| `Hygiene` | `tok_ctx[token]` and `ctx_crate[ctx]` (crate of `$crate`), optional | concorde-expand |
+| `Hygiene` | `tok_ctx[token]` and `ctx_crate[ctx]` (crate of `$crate`), optional; with `n_ctx > 0`, `ctx_crate[n_ctx + ctx]` is the arena node of the definition of the innermost `macro` (2.0) the context went through | concorde-expand (the front) |
 | `WellKnown` | symbol ids of `macro_export`, `macro_use`, `prelude_import`, `non_exhaustive`, `no_implicit_prelude`, `rustc_builtin_macro`, `$crate`, the 19 primitive type names, `std`, `core`, `prelude`, `rust_2015..2024` | concorde-lex pre-seeding (see below) |
 
 Assumptions about the arena: children of a node are contiguous inside `[i, i + size[i])` and `parent` links are right; the
@@ -68,9 +68,11 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   | number of unresolved trailing segments (bits 0..8: type-relative remainder such as `T::Item`, `Self::Output`,
   `Vec::new`). `<T as Trait>::Name` resolves to the trait item when `Name` is an item of the trait (rustc does the same),
   else to the trait with 1 segment left, `pf::QSELF` set. A path to a module that is spelled like a primitive is the primitive.
-  A path inside a body (or an array length, discriminant, const argument) is left unresolved with `pf::IN_BODY`;
-  `merge_body_paths` replaces those placeholders with the body resolver's records (the headers of items declared inside
-  bodies need them before collect).
+  A path inside a body (or an array length, discriminant, const argument), or in the header of an item declared
+  inside one (`impl SpecAdvanceBy for I` in a fn body names a trait of the same block), is left unresolved with
+  `pf::IN_BODY`; `merge_body_paths` replaces those placeholders with the body resolver's records, which see the items
+  and `use`s of the blocks around (collect needs them; on the std graph 26,836 such paths, 113 of which the module
+  scope alone left unresolved).
 * **Body paths** (`bodies.rs`, `BodyRes`): per body leaf (`FN_BODY`, `CONST_INIT`), records `(node, res, flags | rest)`
   for every path-bearing node of the body and of the owner fn's parameter patterns (expression, pattern and type paths,
   trait bounds, identifier patterns, shorthand field patterns and initialisers), in walk order (parameters first);
@@ -96,7 +98,13 @@ root-relative `use` paths and `::a::b`); `core`/`std` preludes per crate and edi
 `#[non_exhaustive]` lowers it to the crate); trait items; `macro_rules` re-exported by `use name;`; cfg-dead items; `file`
 modules with `#[path]`/`cfg_attr(path)`. Body paths: locals (let, params, closure params, match arms, `for`, `if let`,
 `while let`, let chains, `if let` guards) with their scopes and shadowing, or-patterns binding a name once, `self`,
-block-level items and `use`s (also for nested fns; every statement of a block is looked at), paths in parameter patterns,
+block-level items and `use`s (also for nested fns; every statement of a block is looked at), glob `use`s of blocks
+(after the block's explicit names, before the blocks around: `use E::*;` makes `A` in a pattern the variant), the items of `extern`
+blocks in blocks (`panic_impl` in `core::panicking::panic_fmt`, core_arch's LLVM intrinsics), def-site hygiene of
+`macro` (2.0) as a fallback (a path such a macro wrote that the call site leaves unresolved resolves in the module of
+the definition: `const_eval_select(..)` of `const_eval_select!` in a `const_panic!`), hygiene of locals (a use sees a binding only if their names carry the same syntax context, after the marks of
+`macro_rules!` declared inside a body come off the use's: such a macro sees the locals around its declaration),
+paths in parameter patterns,
 constants and unit constructors in patterns, generics of the owner and of nested items, `$crate` through `Hygiene`,
 a leading `::`.
 
@@ -111,15 +119,16 @@ budget in `consts::fuel` and on running out sets `ovf::FUEL`; the header kernels
 (`res_imp_emit`: bit 256 of `explicit_pre[n_crates]`) and `resolve_headers` fails, the body kernels in their status
 words. Binary searches run at most 40 steps. The budgets come from the maxima the twin measured on the std graph with
 every body in the arena (`concorde-front/examples/body_twin.rs`): parent chains 24 in the body walk and 56 for the deepest
-node (`UP` = 1024), 128 children in one loop of the body walk and 3,668 children of one node (`KIDS` = 65,536), the
+node (`UP` = 65,536: a chain is as long as the program nests, and a left-associative `a + b + ...` of N terms nests N deep; 1,024 was hit by such input, `concorde-front/tests/deep_nesting.rs`), 128 children in one loop of the body walk and 3,668 children of one node (`KIDS` = 65,536), the
 largest body 4,467 nodes (`WALK` = 2^20), def chains 10 (`DEFS` = 256), module chains 7 (`CONTS` = 256), and 135 steps for
 the longest lookup there can be, a name that is nowhere looked up from every container (`LOOK` = 16,384). The most loop
 steps of one body thread: 23,489 (p99 1,916, all bodies 10.6M); the twin runs all 54k bodies in 7 ms on 8 threads.
 
 **Not done yet.** Macro name resolution with textual `macro_rules` scope and `#[macro_use]` (the tables have what is needed:
 `query` resolves path-based macro names; textual scope is concorde-expand's), macro 2.0 item hygiene (names are keyed by symbol
-only; `$crate` works through `Hygiene`), glob imports inside blocks, hygiene of locals, lifetimes and labels, relocation of
-tables after bodies are parsed.
+only; `$crate` works through `Hygiene`; def-site resolution in bodies only as a fallback), the declaration-order rule of locals in body-local macros (such a macro sees any local of its declaration's context
+that is in scope at the use, not only those declared before it), lifetimes and labels, relocation of tables after
+bodies are parsed.
 
 ## Requests to the other crates
 

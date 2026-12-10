@@ -312,9 +312,9 @@ impl Expander {
         }
         // One scan of each parent's tree finds all the calls it holds.
         let mut by_parent: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
-        for j in 0..outs.len() {
-            if outs[j].chain_of != NONE {
-                by_parent.entry(starts.partition_point(|&s| s <= outs[j].chain_of) - 1).or_default().push(j);
+        for (j, o) in outs.iter().enumerate() {
+            if o.chain_of != NONE {
+                by_parent.entry(starts.partition_point(|&s| s <= o.chain_of) - 1).or_default().push(j);
             }
         }
         for (pj, js) in by_parent {

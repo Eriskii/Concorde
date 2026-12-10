@@ -98,6 +98,8 @@ pub struct Front {
     pub rounds: usize,
     /// What parsing and expanding every body did (`Options::bodies`).
     pub body_stats: Option<concorde_expand::driver::BodyStats>,
+    /// The type macros of item headers expanded after the item rounds (`Expander::expand_header_types`).
+    pub header_types: concorde_expand::driver::BodyStats,
     /// The resolved paths of every body (`Options::bodies`), keyed by the leaves of `Merged::body_leaves`.
     pub body_paths: Option<concorde_resolve::bodies::BodyRes>,
     /// Calls the expander could not resolve (nothing found for their macro name).
@@ -207,6 +209,8 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         concorde_gpu::boot::pump_start();
     }
     let rounds = if first { 1 + ex.run(&mut syn, opts.max_rounds - 1)? } else { 0 };
+    // The type macros of headers (no item round takes them: they are not items).
+    let header_types = ex.expand_header_types(&mut syn, 8)?;
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
     let mut body_stats = None;
@@ -305,6 +309,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
         cfg_attr,
         rounds,
         body_stats,
+        header_types,
         body_paths,
         unresolved_calls,
         diags,

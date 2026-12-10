@@ -8,12 +8,13 @@ use concorde_resolve::consts::dk;
 use concorde_resolve::harness::cfg::{CfgSet, eval_pred};
 use concorde_syntax::ast;
 use concorde_ty::consts::NONE;
-use concorde_ty::dump::Dump;
+use concorde_ty::dump::{Dump, pattern};
 use concorde_ty::solve_cpu::World;
 use std::collections::HashMap;
 
-/// A field: its generic type, or a pattern type over a generic base (for std types whose field is a
-/// `pattern_type!`, which the header lowering cannot express; see `known.rs`).
+/// A field: its generic type, or a pattern type over a generic base (a field written as `pattern_type!(..)`, whose
+/// base the header lowering gives and whose range `concorde_ty::dump::pattern` reads; and the std types of
+/// `known.rs`).
 #[derive(Copy, Clone, Debug)]
 pub enum Field {
     Ty(u32),
@@ -154,7 +155,16 @@ impl AdtTable {
                 d.children(fs)
                     .into_iter()
                     .filter(|&c| d.kind(c) == ast::FIELD && d.c.dead.as_slice()[c as usize] == 0)
-                    .map(|f| Field::Ty(d.def_of(f).map_or(0, |fd| w.ty_of[fd as usize])))
+                    .map(|f| {
+                        let ty = d.def_of(f).map_or(0, |fd| w.ty_of[fd as usize]);
+                        // A pattern type: the type stage lowered its base; the valid range is in its tokens.
+                        let pat = d.children(f).into_iter().find_map(|c| pattern::base_node(d, c).map(|_| c));
+                        match pat.map(|p| pattern::valid_range(d, p, ty)) {
+                            None => Field::Ty(ty),
+                            Some(Ok(r)) => Field::Pat { base: ty, start: r.start, end: r.end },
+                            Some(Err(_)) => Field::Ty(concorde_ty::consts::ty::ERROR),
+                        }
+                    })
                     .collect()
             };
             let (variants, discrs) = if kind == AdtKind::Enum {

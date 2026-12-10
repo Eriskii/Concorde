@@ -23,8 +23,8 @@ pub struct Params {
     pub has_hyg: u32,
     pub n_defs: u32,
     pub locals_cap: u32,
-    pub pad1: u32,
-    pub pad2: u32,
+    pub n_bodies: u32,
+    pub out_cap: u32,
 }
 
 /// Capacities of the work lists (derived from the arena size; an overflow is reported and the run repeated).

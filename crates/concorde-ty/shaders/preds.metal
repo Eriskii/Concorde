@@ -270,6 +270,7 @@ kernel void ty_pred_flag(
     device const uint* dead   [[buffer(3)]],
     device uint* flag         [[buffer(4)]],
     constant PrepParams& p    [[buffer(5)]],
+    device atomic_uint* status [[buffer(6)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n_nodes) return;
@@ -285,7 +286,9 @@ kernel void ty_pred_flag(
         uint tr = (il == NONE || kind_of(head[il]) != K_ITEM_LIST) ? NONE : parent[il];
         src = tr != NONE && kind_of(head[tr]) == K_TRAIT;
     }
-    flag[i] = (src && node_alive(dead, parent, i, p.has_dead)) ? 1u : 0u;
+    uint ovf = 0;
+    flag[i] = (src && node_alive(dead, parent, i, p.has_dead, ovf)) ? 1u : 0u;
+    if (ovf != 0u) atomic_fetch_add_explicit(&status[TY_ST_FUEL], 1u, memory_order_relaxed);
 }
 
 #define PRED_BINDINGS \

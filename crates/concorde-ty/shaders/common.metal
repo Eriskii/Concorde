@@ -15,11 +15,18 @@ inline bool is_ty_kind(uint k) { return k >= K_TY_PATH && k <= K_TY_TYPEOF; }
 inline uint res_class(uint r) { return r >> RES_SHIFT; }
 inline uint res_payload(uint r) { return r & RES_MASK; }
 
-// True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped).
-inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead) {
+// Steps up the parent chain of one node (GPU safety rule 0: the deepest node of the std graph with every body in
+// the arena is 56 deep; `concorde-resolve` uses the same budget) and the status word that counts walks that ran out.
+#define TY_FUEL_UP 1024u
+#define TY_ST_FUEL 7u
+
+// True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped). A walk that runs
+// out of fuel sets `ovf` and counts as stripped.
+inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead, thread uint& ovf) {
     if (has_dead == 0u) return true;
     uint n = i;
-    while (true) {
+    for (uint f = 0u;; f++) {
+        if (f >= TY_FUEL_UP) { ovf = 1u; return false; }
         if (dead[n] != 0u) return false;
         uint p = parent[n];
         if (p == NONE) return true;

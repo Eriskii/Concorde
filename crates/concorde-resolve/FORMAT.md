@@ -6,10 +6,12 @@ header paths, and an on-demand resolver for paths in bodies. Everything runs as 
 indirect dispatch). Source: `src/` (host), `shaders/` (MSL). Reference tests: `tests/`.
 
 ```
-resolve_headers(ctx, &ResolveInput) -> Resolved          defs, containers, name tables, imports, header paths
-Resolved::query(ctx, arena, &[Query])                    paths given as segment words, in a module scope
-Resolved::resolve_bodies(ctx, arena, &[body leaf nodes]) paths inside parsed bodies
-concorde_resolve::cpu::resolve_cpu(&ResolveInput)            single-threaded Rust version of all of the above (measurement + test oracle)
+resolve_headers(ctx, &ResolveInput) -> Resolved                  defs, containers, name tables, imports, header paths
+Resolved::query(ctx, arena, &[Query])                            paths given as segment words, in a module scope
+Resolved::resolve_bodies(ctx, arena, hygiene, &[leaves]) -> BodyRes  every path inside parsed bodies (one thread per body)
+Resolved::merge_body_paths(ctx, arena, &BodyRes)                 their type paths into the header path table
+concorde_resolve::cpu::resolve_cpu(&ResolveInput)                single-threaded Rust version of the header stages
+concorde_resolve::twin::resolve_bodies(&Resolved, ..)            the body resolver's CPU twin, in kernel shape (rule 0)
 ```
 
 ## Inputs (`input.rs`)
@@ -62,10 +64,27 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   (`::std::prelude::rust_20xx::*`, `core` for `no_std`), inactive when the crate has a `#[prelude_import]`. Globs:
   `glob0[g] = (importer, vis, import index)` sorted by importer, `gseg[c]`, `gtarget[g]` (container + 1, 0 pending, `NONE`
   failed). `cprelude[crate]` is the crate's prelude container + 1. `use a::{self}` imports the type namespace only.
-* **Header paths**: `pnode[p]` (a `TY_PATH` or `TRAIT_BOUND` node outside bodies), `pres[p]` (Res), `pflags[p]` = `pf::*` flags
+* **Header paths**: `pnode[p]` (every `TY_PATH` or `TRAIT_BOUND` node, in arena order), `pres[p]` (Res), `pflags[p]` = `pf::*` flags
   | number of unresolved trailing segments (bits 0..8: type-relative remainder such as `T::Item`, `Self::Output`,
   `Vec::new`). `<T as Trait>::Name` resolves to the trait item when `Name` is an item of the trait (rustc does the same),
   else to the trait with 1 segment left, `pf::QSELF` set. A path to a module that is spelled like a primitive is the primitive.
+  A path inside a body (or an array length, discriminant, const argument) is left unresolved with `pf::IN_BODY`;
+  `merge_body_paths` replaces those placeholders with the body resolver's records (the headers of items declared inside
+  bodies need them before collect).
+* **Body paths** (`bodies.rs`, `BodyRes`): per body leaf (`FN_BODY`, `CONST_INIT`), records `(node, res, flags | rest)`
+  for every path-bearing node of the body and of the owner fn's parameter patterns (expression, pattern and type paths,
+  trait bounds, identifier patterns, shorthand field patterns and initialisers), in walk order (parameters first);
+  `off[t]..off[t + 1]` per body. A binding is `LOCAL(its own node)`; an or-pattern's repeat is `LOCAL(first binding)`;
+  an identifier pattern that names a constant or a constructor with a ctor is its `DEF`; the paths in the headers of
+  items declared inside the body are resolved too (without the body's locals). `status[t]` = `bst::*` bits: `FUEL`
+  (a loop ran out of fuel), `OUT` (more records than counted), `LOCALS` (more locals than bounded) fail the call;
+  `DEPTH` (a glob chain deeper than the lookup's stack of 8; on the std graph 363 bodies, with the same records as a
+  stack of 32), `BLOCKS` (more than 16 nested blocks with items) and `OWNER` (no def above the leaf) are counted.
+  Kernels: `res_body_count` (records and a bound on the locals per body, one exclusive scan over `2n + 2` words), then,
+  in a second command buffer with buffers of exactly the counted sizes, `res_body_paths` (bodies dispatched so that each
+  SIMD group holds one body of every 32nd of the size order: 13.8 ms of GPU time for the std graph, against 20 ms in
+  arena order and 52 ms largest first), and `res_body_merge` (records of type paths into `pres`/`pflags`, by binary
+  search over `pnode`).
 
 ## Rules implemented (all checked against rustc, see Tests)
 
@@ -76,14 +95,26 @@ root-relative `use` paths and `::a::b`); `core`/`std` preludes per crate and edi
 (shadowed by items); enum variants and constructors per namespace (constructor visibility = least visible field,
 `#[non_exhaustive]` lowers it to the crate); trait items; `macro_rules` re-exported by `use name;`; cfg-dead items; `file`
 modules with `#[path]`/`cfg_attr(path)`. Body paths: locals (let, params, closure params, match arms, `for`, `if let`,
-`while let`, let chains) with their scopes and shadowing, `self`, block-level items and `use`s (also for nested fns),
-constants and unit constructors in patterns, generics of the owner and of nested items.
+`while let`, let chains, `if let` guards) with their scopes and shadowing, or-patterns binding a name once, `self`,
+block-level items and `use`s (also for nested fns; every statement of a block is looked at), paths in parameter patterns,
+constants and unit constructors in patterns, generics of the owner and of nested items, `$crate` through `Hygiene`,
+a leading `::`.
 
 **Determinacy.** Imports resolve in place by rounds. A lookup never acts on an undetermined fact: it answers FOUND, ABSENT,
 INDET (an unresolved single import of that name that the asker can see) or WEAK (an unresolved glob), so the fixpoint does not
 depend on the order of the threads. Globs the asker cannot see and the import being resolved never block. After a round with
 no change a sequential lenient pass settles what is left (cycles in invalid programs). Ambiguous inputs (glob vs glob with
 different items, glob vs outer scope) are the only cases where timing could matter; the first is flagged.
+
+**Fuel** (GPU safety rule 0). Every loop of every kernel that walks the arena or the tables counts its steps against a
+budget in `consts::fuel` and on running out sets `ovf::FUEL`; the header kernels report it in `status[st::FUEL]`
+(`res_imp_emit`: bit 256 of `explicit_pre[n_crates]`) and `resolve_headers` fails, the body kernels in their status
+words. Binary searches run at most 40 steps. The budgets come from the maxima the twin measured on the std graph with
+every body in the arena (`concorde-front/examples/body_twin.rs`): parent chains 24 in the body walk and 56 for the deepest
+node (`UP` = 1024), 128 children in one loop of the body walk and 3,668 children of one node (`KIDS` = 65,536), the
+largest body 4,467 nodes (`WALK` = 2^20), def chains 10 (`DEFS` = 256), module chains 7 (`CONTS` = 256), and 135 steps for
+the longest lookup there can be, a name that is nowhere looked up from every container (`LOOK` = 16,384). The most loop
+steps of one body thread: 23,489 (p99 1,916, all bodies 10.6M); the twin runs all 54k bodies in 7 ms on 8 threads.
 
 **Not done yet.** Macro name resolution with textual `macro_rules` scope and `#[macro_use]` (the tables have what is needed:
 `query` resolves path-based macro names; textual scope is concorde-expand's), macro 2.0 item hygiene (names are keyed by symbol
@@ -105,7 +136,8 @@ tables after bodies are parsed.
 ## Tests and numbers
 
 `cargo test --release -p concorde-resolve`: `rules` (one test per rule, small crates), `std_spot` (std re-exports and preludes),
-`cpu_vs_gpu` (exact agreement of defs, entries, imports and all header paths of the std graph), `bodies`,
+`cpu_vs_gpu` (exact agreement of defs, entries, imports and all header paths of the std graph), `bodies`, (in concorde-front)
+`body_twin` (the body kernels' records, status words and merge equal the twin's over every body of the std graph),
 `oracle` (core, and alloc/std with `CONCORDE_ORACLE_DUMPS`, against `concorde-oracle --resolve`), `compile_time` (each library < 1 s
 cold). Examples: `bench` (warm/cold GPU, CPU), `probe`, `ask`, `oracle_diff`. `harness/` is the stand-in for concorde-load (cfg
 evaluator, module discovery, parsing) and goes away when concorde-load lands.

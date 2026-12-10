@@ -53,6 +53,11 @@ fn lower(ctx: &MetalContext, input: &TyInput, mut reserve: Option<Reserve>) -> R
             l.stats.reserve_misses = misses;
         }
         l.stats.retries = retry;
+        // Word 7: walks up the parent chain that ran out of fuel (`node_alive`); not an overflow, so no retry.
+        let fuel = l.status.as_slice()[7];
+        if fuel != 0 {
+            return Err(format!("lowering tables: {fuel} kernel threads ran out of loop fuel"));
+        }
         let st = l.status.as_slice()[0] | l.interner.status();
         if st == 0 {
             return Ok(l);
@@ -157,6 +162,7 @@ fn run_in(
             b.set_buffer(5, &pflag);
             b.set_buffer(6, &oflag);
             b.set_bytes(7, &pp);
+            b.set_buffer(8, &l.status);
         });
         compact::encode_select_indices(ctx, &b, &wflag, &l.wlist, &l.cw, n)?;
         compact::encode_select_indices(ctx, &b, &pflag, &l.plist, &l.cp, n)?;

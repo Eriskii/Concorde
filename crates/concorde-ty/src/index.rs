@@ -119,6 +119,7 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(2, dead);
         bb.set_buffer(3, &iflag_buf);
         bb.set_bytes(4, &pp);
+        bb.set_buffer(5, &l.status);
     });
     compact::encode_select_indices(ctx, b, &iflag_buf, &ix.ilist, &ix.n_impls, n)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {

@@ -56,13 +56,16 @@ kernel void ty_classify(
     device uint* pflag        [[buffer(5)]],
     device uint* oflag        [[buffer(6)]],
     constant PrepParams& p    [[buffer(7)]],
+    device atomic_uint* status [[buffer(8)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n_nodes) return;
     uint k = kind_of(head[i]);
     bool maybe = is_ty_kind(k) || k == K_ARRAY_LEN || k == K_CONST_ARG || k == K_PARAMS || k == K_SELF_PARAM ||
                  k == K_TYPE_PARAM || k == K_CONST_PARAM || is_owner_kind(k) || k == K_TRAIT_BOUND || k == K_PATH_SEG;
-    bool alive = maybe && node_alive(dead, parent, i, p.has_dead);
+    uint ovf = 0;
+    bool alive = maybe && node_alive(dead, parent, i, p.has_dead, ovf);
+    if (ovf != 0u) atomic_fetch_add_explicit(&status[TY_ST_FUEL], 1u, memory_order_relaxed);
     wflag[i] = (alive && w_op(head, parent, size, i) != 0u) ? 1u : 0u;
     pflag[i] = (alive && (k == K_TYPE_PARAM || k == K_CONST_PARAM)) ? 1u : 0u;
     oflag[i] = (alive && is_owner_kind(k)) ? 1u : 0u;

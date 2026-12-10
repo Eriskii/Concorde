@@ -88,11 +88,48 @@ fn array_types(tcx: &Tcx, t: u32, out: &mut Vec<u32>) {
 /// Array lengths in a fn signature that the header lowering left as `ERROR(const-expr)` (`[u8; size_of::<Self>()]`)
 /// become anonymous consts `[UNEVAL, fn, 0, 3 | ARRAY_LEN node << 2]` that lowering evaluates. Arrays of the
 /// signature type and of its syntax are paired in pre-order; a signature whose counts differ (an alias) is left alone.
-/// Returns the `(fn, ARRAY_LEN node)` sites.
+/// Such lengths in the types of fields (`TypeId { data: [u8; 16 / size_of::<u8>()] }`) are sites too. Returns the
+/// `(fn or field, ARRAY_LEN node)` sites.
 pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) -> Vec<(u32, u32)> {
     use concorde_ty::consts::ck;
     let mut sites = vec![];
+    let is_expr = |tcx: &Tcx, t: u32| tcx.list(tcx.ent(t)[2]) == [ck::ERROR, err::CONST_EXPR, 0, 0];
     for def in &dump.defs {
+        // A field's type too (lowering also evaluates them in ADT shapes before a layout, `Cx::fix_shapes`).
+        if def.kind == dk::FIELD && def.node != NONE {
+            let t = w.ty_of[def.id as usize];
+            let mut tys = vec![];
+            array_types(tcx, t, &mut tys);
+            if !tys.iter().any(|&t| is_expr(tcx, t)) {
+                continue;
+            }
+            let mut nodes = vec![];
+            array_nodes(dump, def.node, &mut nodes);
+            if nodes.len() != tys.len() {
+                continue;
+            }
+            let mut map: Vec<(u32, u32)> = vec![];
+            for (&at, &n) in tys.iter().zip(&nodes) {
+                let len = dump.children(n).into_iter().find(|&c| dump.kind(c) == k::ARRAY_LEN);
+                if let (true, Some(len)) = (is_expr(tcx, at), len) {
+                    sites.push((def.id, len));
+                    let c = tcx.intern_list(&[ck::UNEVAL, def.id, 0, 3 | len << 2]);
+                    let e = tcx.ent(at)[1];
+                    map.push((at, tcx.mk(tk::ARRAY, e, c)));
+                }
+            }
+            // The anonymous const is evaluated with the arguments of the instance whose types mention it, which are
+            // the ADT's only when it has none of its own: a generic ADT's field keeps the error length here.
+            let mut adt = w.parent(def.id);
+            if w.kind(adt) == dk::VARIANT {
+                adt = w.parent(adt);
+            }
+            if w.gen_total[adt as usize] == 0 {
+                let mut next = 0;
+                w.ty_of[def.id as usize] = replace_arrays(tcx, t, &map, &mut next);
+            }
+            continue;
+        }
         if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
             continue;
         }
@@ -102,7 +139,6 @@ pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) -> Vec<(u3
         }
         let mut tys = vec![];
         array_types(tcx, sig, &mut tys);
-        let is_expr = |tcx: &Tcx, t: u32| tcx.list(tcx.ent(t)[2]) == [ck::ERROR, err::CONST_EXPR, 0, 0];
         if !tys.iter().any(|&t| is_expr(tcx, t)) {
             continue;
         }

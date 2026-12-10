@@ -273,10 +273,14 @@ impl Fx<'_, '_, '_> {
             if let Some(v) = self.allocator_shim(def, &vals, ret)? {
                 return Ok(v);
             }
+            if let Some(v) = self.panic_runtime(def, ret)? {
+                return Ok(v);
+            }
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
-        if let Some(name) = path.strip_prefix("core::intrinsics::") {
+        if let Some(name) = path.strip_prefix("core::intrinsics::").or_else(|| path.strip_prefix("alloc::intrinsics::"))
+        {
             return self.intrinsic(name, &args, vals, ret);
         }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
@@ -355,7 +359,8 @@ impl Fx<'_, '_, '_> {
             "__rust_realloc" => ("std::alloc::__default_lib_allocator::__rdl_realloc", "realloc"),
             "__rust_alloc_zeroed" => ("std::alloc::__default_lib_allocator::__rdl_alloc_zeroed", "alloc_zeroed"),
             "__rust_alloc_error_handler" => {
-                if let Some(oom) = self.cx.f.def("std::alloc::rust_oom") {
+                // std's handler when std is linked (its bodies are checked), else alloc's default.
+                if let Some(oom) = self.cx.f.def("std::alloc::rust_oom").filter(|&d| self.cx.body_of(d).is_ok()) {
                     let layout = self.layout_value(vals[0].0, vals[1].0)?;
                     return self.call_def(oom, vec![], vec![layout], ret).map(Some);
                 }
@@ -394,6 +399,27 @@ impl Fx<'_, '_, '_> {
         };
         let f = self.cx.func_id(self.b.m, Key::item(d, vec![]));
         self.emit_call(Target::Direct(f), vals, ret).map(Some)
+    }
+
+    /// The panic runtime's entry points, phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after
+    /// the hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
+    /// cleanup (stdout is flushed), then exit status 101. `__rust_panic_cleanup` (catching a panic) is unreachable.
+    fn panic_runtime(&mut self, def: u32, ret: u32) -> R<Option<V>> {
+        match self.cx.name_of(def).as_str() {
+            "__rust_start_panic" => {
+                let exit = self.cx.f.def("std::process::exit").ok_or("no std::process::exit")?;
+                let code = self.konst(TY_I32, 101);
+                let i32_ty = concorde_ty::consts::ty::INT0 + 2;
+                self.call_def(exit, vec![], vec![(V::Sc(code, TY_I32), i32_ty)], concorde_ty::consts::ty::NEVER)?;
+                self.undef(ret).map(Some)
+            }
+            "__rust_panic_cleanup" => {
+                self.b.trap();
+                self.b.block();
+                self.undef(ret).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// `Layout::from_size_align_unchecked(size, align)` (the alignment as a `usize` or an `Alignment`).

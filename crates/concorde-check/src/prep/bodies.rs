@@ -43,7 +43,7 @@ impl BodySrc {
         let ex = &w.ex;
         let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
         for i in 0..ex.arena.len() {
-            if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC) {
+            if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM) {
                 fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
             }
         }
@@ -413,7 +413,14 @@ pub fn prepare_sig_consts(
     let ast = &w.corpus.parsed.ast;
     let mut picked = vec![];
     for &(owner, len) in &facts.sig_consts {
-        let node = sworld.defs[owner as usize].node;
+        // A field's length is found in its struct, union or enum (through the variant).
+        let mut item = owner;
+        for _ in 0..2 {
+            if matches!(sworld.kind(item), dk::FIELD | dk::VARIANT) {
+                item = sworld.parent(item);
+            }
+        }
+        let node = sworld.defs[item as usize].node;
         let (ftl, ltl) = (ast.tok_lo.as_slice()[node as usize], ast.tok_lo.as_slice()[len as usize]);
         let Some(&fnode) = src.fn_by_tok.get(&ftl) else { continue };
         let a = &ex.arena;

@@ -50,6 +50,17 @@ impl Fx<'_, '_, '_> {
                 Ok(V::Sc(self.b.bin_new(OP_OR, ty, a, b), ty))
             }
             "overflow_checks" => Ok(V::Sc(self.konst(TY_I8, 1), TY_I8)),
+            // alloc's `write_box_via_move(b, x)` (`vec![..]`): writes `x` into the box and returns it.
+            "write_box_via_move" => {
+                let (bv, bt) = vals[0];
+                let (xv, xt) = vals[1];
+                let btl = self.tl(bt)?;
+                let bp = self.v_place(bv, &btl);
+                let (dst, _) = self.box_deref(bp, bt)?;
+                let xtl = self.tl(xt)?;
+                self.store_v(dst, xv, &xtl);
+                Ok(self.load_v(bp, &btl))
+            }
             "black_box" | "likely" | "unlikely" | "forget" | "ub_checks" => {
                 if name == "ub_checks" {
                     return Ok(V::Sc(self.konst(TY_I8, 0), TY_I8));

@@ -28,6 +28,8 @@ fixes, in order of size:
 | phase A | 10-12 ms serial before phase B | beside the shards, on the driver's thread (14-20 ms there, off the critical path) | `shards.rs` `phase_b`: phase A and the shards start from the same state; the merge seeds phase A's keys and statics first (3,941 functions lowered twice and kept once, was 1,499) |
 | large-frame retry | a retry that panicked left the 3.5 KiB small-slot reserve on for the rest of the context: later functions' slots did not fit their fields, the back end rejected them, and which ones depended on order (2,096 rejected with 8 shards, 2,687 serially) | 1,647 either way (1,610 call symbols libSystem lacks); serial and sharded lowering now give the same roots, functions and ops | `fx.rs` `lower_key` (prog's file, a small fix); codegen needs fewer passes |
 | shard balance | equal typed-node ranges: the std range took 1.75x the mean | a root also weighs the nodes of the distinct generic fns it calls: 1.42-1.47x | `shards.rs` `partition` (weights on the lowering threads, 1.2-1.9 ms "jobs ready") |
+| codegen stage | 75-110 ms: between back-end runs (~5-7 ms each) every rejected op (1,178) scanned all 54k functions twice for its own (~70 ms); 2,456 libSystem lookups on one thread (19 ms; 2,309 miss, ~8 us each) | 22-29 ms | `driver/codegen.rs`: function starts sorted once per run, binary search; lookups on 8 threads; the scoreboard shows the import check and each back-end run |
+| late body parse | one GPU batch of the 757k late tokens: ~13 ms wall, 9 ms of GPU (depth of the longest units) | the longest pieces (30% of the tokens, `CONCORDE_LATE_CPU` in percent) on the CPU twin while the GPU parses the rest: GPU 4.6 ms, 7.9-9.5 ms wall; the round's parse 22-23 -> 17-19 ms | `concorde-front/src/early.rs` (three parts assembled piece by piece; identical arena and executable at every share) |
 
 Main (ff3b837) against this branch, medians of 5 interleaved runs (min in brackets), load average 7-16:
 
@@ -38,7 +40,7 @@ Main (ff3b837) against this branch, medians of 5 interleaved runs (min in bracke
 | lower: phase B | 132.8 [128.0] | 56.1 [54.7] |
 | largest shard / mean shard | 113-121 / 45-50 ms (2.4-2.6x) | 45-46 / 31 ms (1.42-1.47x) |
 | type check (CPU; fewer solver copies) | 109.2 [107.3] | 98.2 [96.5] |
-| codegen + link + sign | 143.1 [138.2] | 80.7 [79.8] |
+| codegen + link + sign | 143.1 [138.2] | 80.7 [79.8]; 22-29 after the codegen fix (below) |
 | total | 772.8 [657.7] | 483.5 [476.7] |
 
 Outputs: deterministic run to run for a given shard count; serial lowering (`CONCORDE_LOWER_SHARDS=1`) gives the same
@@ -68,11 +70,11 @@ rules 6.5, builtins 4.2, parsing macro outputs 9.4 (13 dependent rounds: 3.9, 2.
    UB-check statements, children of unexpanded macros), a scan for positions, synthetic `FN`/`PARAMS` nodes, and a CPU
    pass for literals, tuple fields and `$crate`. It only pays if the checker takes flat columns instead of 54k `Body`
    values (materializing them costs 11-12 ms on 8 threads): an interface to agree with gpucheck.
-2. **The late part of the body parse.** The early batch hides 55% of the tokens, but the rest (13,480 deferred
-   template bodies, 2,985 derived bodies, 6,675 bodies of files linked by expansion) still takes 14-27 ms of GPU time
-   (latency-bound: depth, not size). Ideas: a second speculative batch during item expansion for the deferred bodies
-   known by then, transcribed into a scratch buffer and reused when the staged piece's tokens are equal; or parse the
-   late pieces' bodies on the CPU twin concurrently with the GPU batch (they are independent units).
+2. **The late part of the body parse.** The early batch hides 55% of the tokens; the rest (13,480 deferred template
+   bodies, 2,985 derived bodies, 6,675 bodies of files linked by expansion) is now split between the GPU and the CPU
+   twin (above), ~8-9 ms wall. Next: a second speculative batch during item expansion for the deferred bodies known by
+   then, transcribed into a scratch buffer and reused when the staged piece's tokens are equal. The share (30%) was
+   picked under load from 0/15/25/30/35/40/50% runs; it trades CPU contention against GPU contention.
 3. **Derived bodies in staging (5.5 ms):** derives produce text that is lexed again (`lex_derived`); emitting tokens
    directly would remove the text and the lexer call.
 4. **Shard balance.** Shards are now 1.42-1.47x the mean (the std range is still the largest). Per-root costs are lumpy:
@@ -92,3 +94,7 @@ rules 6.5, builtins 4.2, parsing macro outputs 9.4 (13 dependent rounds: 3.9, 2.
    evaluating its fields' array lengths, so the first failure reports the evaluation error and later ones report
    `Unsupported("array length")` from the layout; serial and sharded lowering differ in those texts only (6 stubs).
    Not a codegen difference, but it means a context's cache state can still change messages.
+8. **Imports of core_arch intrinsics** (prog's area): 2,309 of the 2,456 imports are core_arch/SVE `extern "unadjusted"`
+   functions imported by their Rust name (`__svclz_s64_m`, `__vmul_p8`; their `link_name` is an LLVM intrinsic), so
+   1,610 functions are lowered only to be stubbed by the driver, and the driver spends 8-13 ms looking the names up.
+   Recognizing them in lowering (unsupported intrinsics, stubbed there) would remove both.

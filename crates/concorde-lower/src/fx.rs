@@ -15,6 +15,9 @@ pub enum Base {
     Fr(u32),
     /// A pointer held in this slot.
     Ptr(Slot),
+    /// An aggregate frame object at this offset into the function's far area, which `finish` puts above every slot
+    /// (so narrow slots stay within the direct reach of their accesses, `IR.md` "Frame"); reached by `FrameAddr`.
+    Far(u32),
 }
 
 /// A place: a base plus a byte offset, with the metadata slot (length or vtable) of an unsized place.
@@ -68,7 +71,18 @@ pub struct Fx<'c, 'a, 'm> {
     pub flags: Vec<Slot>,
     pub init_blk: Block,
     pub body_blk: Block,
-    pub panic_blk: Option<Block>,
+    /// Check sites whose panic blocks are emitted at the end (`panic.rs`).
+    pub panics: Vec<crate::panic::PanicSite>,
+    /// The hidden `&'static Location` parameter of a `#[track_caller]` instance.
+    pub caller_loc: Option<Slot>,
+    /// The body node whose code is being emitted (the site of calls and checks).
+    pub site: u32,
+    /// A token that overrides `site` for the next location (an overloaded index call: rustc uses its brackets).
+    pub site_tok: Option<u32>,
+    /// The far area: its size and alignment, and the `FrameAddr` ops that address it (patched by `finish`).
+    pub far_size: u32,
+    pub far_align: u32,
+    pub far_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
     pub fid: FuncId,
@@ -85,6 +99,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         args: Vec<u32>,
     ) -> Self {
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
+        if cx.small_reserve > 0 {
+            b.reserve_small(cx.small_reserve);
+        }
         let init_blk = b.new_block();
         let body_blk = b.new_block();
         Fx {
@@ -103,20 +120,50 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             flags: vec![],
             init_blk,
             body_blk,
-            panic_blk: None,
+            panics: vec![],
+            caller_loc: None,
+            site: u32::MAX,
+            site_tok: None,
+            far_size: 0,
+            far_align: 16,
+            far_ops: vec![],
             tmemo: FxMap::default(),
             clo: None,
             fid,
         }
     }
 
+    /// Lowers instance `key` into function `fid`. A function whose narrow slots end up out of direct reach (more
+    /// than 4 KiB of slots before them) is lowered again with a pool for them reserved first.
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let saved = (m.n_ops, m.n_blocks, m.bound_words);
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key.clone(), fid)));
+        match r {
+            Ok(r) => r,
+            Err(p) => {
+                let msg =
+                    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                if !msg.as_deref().is_some_and(|s| s.contains("out of direct reach")) || cx.small_reserve > 0 {
+                    std::panic::resume_unwind(p);
+                }
+                (m.n_ops, m.n_blocks, m.bound_words) = saved;
+                cx.small_reserve = 3584;
+                let r = Self::lower_key_once(cx, m, key, fid);
+                cx.small_reserve = 0;
+                r
+            }
+        }
+    }
+
+    fn lower_key_once(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         match key.kind {
             kind::ITEM => Fx::lower_item(cx, m, key, fid),
             kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),
             kind::DROP => Fx::lower_drop_glue(cx, m, key, fid),
             kind::CTOR => Fx::lower_ctor(cx, m, key, fid),
             kind::ONCE => Fx::lower_once_shim(cx, m, key, fid),
+            kind::ANON_CONST => Fx::lower_anon_const(cx, m, key, fid),
             k => Err(format!("unknown instance kind {k}")),
         }
     }
@@ -127,16 +174,12 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.b.place(self.body_blk);
     }
 
-    /// Ends the function: the zeroing of drop flags goes in the init block, which jumps back to the body.
-    pub fn finish(mut self) {
+    /// Ends the function: the panic blocks of checks, then the zeroing of drop flags in the init block, which jumps
+    /// back to the body.
+    pub fn finish(mut self) -> R<()> {
         self.b.trap();
         self.b.block();
-        if let Some(pb) = self.panic_blk {
-            self.b.place(pb);
-            self.emit_panic_call();
-            self.b.trap();
-            self.b.block();
-        }
+        self.emit_panics()?;
         self.b.place(self.init_blk);
         for f in std::mem::take(&mut self.flags) {
             let z = self.b.konst_new(TY_I8, 0);
@@ -144,7 +187,14 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         self.b.br(self.body_blk);
         self.b.block();
+        if self.far_size > 0 {
+            let base = self.b.slot_bytes(self.far_size.max(32), self.far_align);
+            for &i in &self.far_ops {
+                self.b.m.ops.as_mut_slice()[i].a += base;
+            }
+        }
         self.b.finish();
+        Ok(())
     }
 
     /// Branches to `blk` and continues in a fresh (so far unreachable) block.

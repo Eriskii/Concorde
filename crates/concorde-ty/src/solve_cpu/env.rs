@@ -1,4 +1,4 @@
-//! Param envs from predicate rows: the where-clauses of a def and its generics parents (`World::gen_parent`), plus
+//! Param envs from predicate rows: the where-clauses of a def and its generics parents (`World::generics_parent`), plus
 //! `Self: Trait` inside a trait, elaborated with supertraits.
 
 use super::goal::*;
@@ -29,7 +29,7 @@ impl Solver<'_> {
         let mut d = def;
         while d != crate::consts::NONE && chain.len() < 8 {
             chain.push(d);
-            d = self.w.gen_parent(d);
+            d = self.w.generics_parent(d);
         }
         let mut clauses: Vec<Clause> = Vec::new();
         // Set of `clauses`, for de-duplication in insertion order (envs reach hundreds of clauses).
@@ -170,7 +170,7 @@ mod tests {
         };
         let pred = |a, b| Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a, b };
         w.preds = vec![pred(on_p0, 4), pred(on_p1, 5)];
-        assert_eq!((w.gen_parent(2), w.gen_parent(1), w.gen_parent(3)), (1, NONE, NONE));
+        assert_eq!((w.generics_parent(2), w.generics_parent(1), w.generics_parent(3)), (1, NONE, NONE));
         let mut s = Solver::new(&w, tcx);
         assert_eq!(s.env_clauses(2), vec![Clause::Trait { trait_def: 4, args: on_p0 }]);
         assert_eq!(s.env_clauses(3), vec![Clause::Trait { trait_def: 5, args: on_p1 }]);

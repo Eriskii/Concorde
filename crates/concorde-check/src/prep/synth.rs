@@ -60,6 +60,103 @@ fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut u
     tcx.rebuild(t, &new)
 }
 
+fn array_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
+    for c in d.children(n) {
+        if d.kind(c) == k::TY_ARRAY {
+            out.push(c);
+        }
+        if d.kind(c) != k::TY_IMPL {
+            array_nodes(d, c, out);
+        }
+    }
+}
+
+fn array_types(tcx: &Tcx, t: u32, out: &mut Vec<u32>) {
+    if t == 0 || t & concorde_ty::consts::CONST_TAG != 0 {
+        return;
+    }
+    if tcx.kind(t) == tk::ARRAY {
+        out.push(t);
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    for c in kids {
+        array_types(tcx, c, out);
+    }
+}
+
+/// Array lengths in a fn signature that the header lowering left as `ERROR(const-expr)` (`[u8; size_of::<Self>()]`)
+/// become anonymous consts `[UNEVAL, fn, 0, 3 | ARRAY_LEN node << 2]` that lowering evaluates. Arrays of the
+/// signature type and of its syntax are paired in pre-order; a signature whose counts differ (an alias) is left alone.
+/// Returns the `(fn, ARRAY_LEN node)` sites.
+pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) -> Vec<(u32, u32)> {
+    use concorde_ty::consts::ck;
+    let mut sites = vec![];
+    for def in &dump.defs {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
+            continue;
+        }
+        let sig = w.ty_of[def.id as usize];
+        if sig == 0 || tcx.kind(sig) != tk::FN_PTR {
+            continue;
+        }
+        let mut tys = vec![];
+        array_types(tcx, sig, &mut tys);
+        let is_expr = |tcx: &Tcx, t: u32| tcx.list(tcx.ent(t)[2]) == [ck::ERROR, err::CONST_EXPR, 0, 0];
+        if !tys.iter().any(|&t| is_expr(tcx, t)) {
+            continue;
+        }
+        let mut nodes = vec![];
+        let kids = dump.children(def.node);
+        for &c in &kids {
+            if dump.kind(c) == k::PARAMS || (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(c)) {
+                if dump.kind(c) == k::TY_ARRAY {
+                    nodes.push(c);
+                }
+                array_nodes(dump, c, &mut nodes);
+            }
+        }
+        if nodes.len() != tys.len() {
+            continue;
+        }
+        let mut map: Vec<(u32, u32)> = vec![];
+        for (&t, &n) in tys.iter().zip(&nodes) {
+            let Some(len) = dump.children(n).into_iter().find(|&c| dump.kind(c) == k::ARRAY_LEN) else { continue };
+            if is_expr(tcx, t) {
+                sites.push((def.id, len));
+                let c = tcx.intern_list(&[ck::UNEVAL, def.id, 0, 3 | len << 2]);
+                let e = tcx.ent(t)[1];
+                map.push((t, tcx.mk(tk::ARRAY, e, c)));
+            }
+        }
+        // Replace in order (equal array types at two places can have different lengths).
+        let mut next = 0;
+        w.ty_of[def.id as usize] = replace_arrays(tcx, sig, &map, &mut next);
+    }
+    sites
+}
+
+fn replace_arrays(tcx: &mut Tcx, t: u32, map: &[(u32, u32)], next: &mut usize) -> u32 {
+    if t == 0 || t & concorde_ty::consts::CONST_TAG != 0 {
+        return t;
+    }
+    if tcx.kind(t) == tk::ARRAY {
+        if let Some(&(old, new)) = map.get(*next) {
+            if old == t {
+                *next += 1;
+                return new;
+            }
+        }
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    if kids.is_empty() {
+        return t;
+    }
+    let new: Vec<u32> = kids.iter().map(|&c| replace_arrays(tcx, c, map, next)).collect();
+    if new == kids { t } else { tcx.rebuild(t, &new) }
+}
+
 /// The associated type `name` of `tr` or of one of its supertraits, with the args of the trait that owns it.
 fn assoc_item(w: &World, tcx: &mut Tcx, tr: u32, targs: &[u32], name: u32) -> Option<(u32, Vec<u32>)> {
     if let Some(&i) = w.assoc.get(&(tr, NS_TYPE | (name & 0x7FFF_FFFF))) {
@@ -149,7 +246,7 @@ fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32
 }
 
 /// Identity arguments of the fn `d` (its parents' parameters first); synthetic ones are `PARAM(idx, impl_sym)`.
-fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> Vec<u32> {
+pub fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> Vec<u32> {
     let n = w.gen_total[d as usize] as usize;
     let mut v: Vec<u32> = (0..n as u32).map(|i| tcx.mk(tk::PARAM, i, impl_sym)).collect();
     let mut o = d;
@@ -164,13 +261,15 @@ fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> Vec<u
             let i = f.param_index[&p] as usize;
             if i < n {
                 v[i] = if f.const_params.get(&o).is_some_and(|c| c.contains(&(i as u32))) {
-                    concorde_ty::consts::CONST_TAG | tcx.intern_list(&[concorde_ty::consts::ck::ERROR, 0, 0, 0])
+                    let name = w.defs[p as usize].name;
+                    concorde_ty::consts::CONST_TAG
+                        | tcx.intern_list(&[concorde_ty::consts::ck::PARAM, i as u32, name, 0])
                 } else {
                     tcx.mk(tk::PARAM, i as u32, w.defs[p as usize].name)
                 };
             }
         }
-        o = w.gen_parent(o);
+        o = w.generics_parent(o);
     }
     v
 }
@@ -220,6 +319,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     let leaf = ty::ERR0 + err::IMPL_TRAIT;
     let impl_sym = f.syms.len() as u32;
     f.syms.push("impl Trait".to_string());
+    f.impl_sym = impl_sym;
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     for (d, impls, ret_impls) in sites {
         let d = *d;

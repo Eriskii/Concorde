@@ -296,10 +296,11 @@ must be identical to `exec::run`'s, body for body.
   each poisoning its worker: 48-72 chunks redone on the CPU) came from walking a def's *def* parents for its generics
   and where-clauses: an `fn` declared inside a method of `impl<T, const N: usize> Mask<T, N>` took the impl's const
   parameter `N` (index 1) for its own `U` (index 1), so `U: FixEndianness` became a trait goal whose self type was a
-  const. `World::gen_parent` now stops at free items (only associated items, variants and fields extend their parent's
-  generics), and every such walk uses it: the solver's param envs, the envs ahead of time, `is_const_arg`,
-  `register_preds`, closure and synthetic identity arguments, bound traits and type-relative paths. 0 solver panics on
-  the std build and the selection; oracle 98.61% -> 98.63% exact, semantic 794 -> 770.
+  const. Every such walk now goes up `World::generics_parent` (which stops at a module and at a body owner; the
+  "prog" work landed the same rule independently, and the merge kept its function): the solver's param envs, the envs
+  ahead of time, `is_const_arg`, `register_preds`, closure and synthetic identity arguments, bound traits and
+  type-relative paths. 0 solver panics on the std build and the selection; oracle 98.61% -> 98.63% exact, semantic
+  794 -> 770 (before the merge).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

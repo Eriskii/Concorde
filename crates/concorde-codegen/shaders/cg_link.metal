@@ -13,7 +13,7 @@ struct LayoutParams {
     uint data_pad;     // data bytes (padded to 16)
     uint fixups_len;   // chained fixups blob, multiple of 8
     uint hash_off;     // CodeDirectory hashOffset (multiple of 4)
-    uint pad0;
+    uint got_size;     // __DATA_CONST bytes (the GOT in whole pages, at least one)
 };
 
 inline ulong align_up(ulong v, ulong a) { return (v + a - 1ul) & ~(a - 1ul); }
@@ -31,7 +31,7 @@ kernel void cg_layout(
     ulong text_off = P.text_off;
     ulong ro_off = align_up(text_off + 4ul * nwords, 16ul);
     ulong ts = align_up(ro_off + P.ro_pad, PAGE16K);
-    ulong data_off = ts + PAGE16K;
+    ulong data_off = ts + max(ulong(P.got_size), PAGE16K);
     ulong ds = align_up(max(ulong(P.data_pad), 1ul), PAGE16K);
     ulong le_off = data_off + ds;
     ulong sig_off = le_off + P.fixups_len + 16ul;

@@ -53,7 +53,9 @@ inline bool ref_equals(thread const InternCtx& c, uint r, device const uchar* p,
     return true;
 }
 
-// Finds or claims the slot for the text; returns EMPTY if the table is full.
+// Finds or claims the slot for the text; returns EMPTY if the table is full. A failed weak CAS retries the same slot and
+// spends a probe (GPU safety rule 0: at most `mask + 1` steps; a retry storm reads as a full table, which the host
+// handles like one).
 inline uint table_slot(
     thread const InternCtx& c, device atomic_uint* tab_ref, uint mask, device const uchar* p, uint n, uint my_ref
 ) {
@@ -66,10 +68,7 @@ inline uint table_slot(
                     &tab_ref[slot], &expected, my_ref, memory_order_relaxed, memory_order_relaxed)) {
                 return slot | 0x80000000u;  // claimed: top bit marks "new entry" for the caller
             }
-            if (expected == EMPTY) {
-                probes--;
-                continue;
-            }
+            if (expected == EMPTY) continue;
             cur = expected;
         }
         if (ref_equals(c, cur, p, n)) return slot;

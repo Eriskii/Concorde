@@ -233,20 +233,39 @@ pub fn lower_all<'a>(
         statics: FxMap::default(),
         static_list: vec![],
         user_krate: env.user_krate,
-        panic_fn: None,
-        panic_info: None,
+        small_reserve: 0,
+        user_file: env.user_file,
+        panic_handler: None,
+        tc: FxMap::default(),
+        impl_trait: FxMap::default(),
+        locs: HashMap::new(),
+        line_starts: FxMap::default(),
+        const_vals: HashMap::new(),
+        const_active: vec![],
+        evald: FxMap::default(),
+        shapes_seen: Default::default(),
         bodies: 0,
         check_ms: 0.0,
     };
     let mut st = Stats::default();
     let t0 = Instant::now();
     let main = user_fn(&cx, "main").ok_or("no `main` function in the user crate")?;
-    let ph = (0..cx.w.defs.len() as u32).find(|&d| {
-        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && cx.has_attr(d, "panic_handler")
-    });
+    // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
+    let ph = (0..cx.w.defs.len() as u32)
+        .find(|&d| {
+            cx.w.kind(d) == dk::FN
+                && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
+                && cx.has_attr(d, "panic_handler")
+        })
+        .or_else(|| {
+            cx.f.paths
+                .find("std::panicking::panic_handler")
+                .find(|&d| cx.w.kind(d) == dk::FN && cx.has_attr(d, "panic_handler"))
+        });
+    // `panic_impl` (the `extern "Rust"` end of `core::panicking::panic_fmt`) is a call of the program's handler.
     if let Some(p) = ph {
-        let id = cx.func_id(&mut m, Key::item(p, vec![]));
-        cx.panic_fn = Some(id.0);
+        cx.panic_handler = Some(p);
+        cx.func_id(&mut m, Key::item(p, vec![]));
     }
     let entry = cx.func_id(&mut m, Key::item(main, vec![]));
     m.entry_func = entry.0;
@@ -310,7 +329,10 @@ pub fn lower_all<'a>(
 pub(crate) fn describe(cx: &Cx, key: &Key) -> String {
     match key.kind {
         kind::DROP => format!("drop glue #{}", key.def),
-        kind::CLOSURE => format!("closure #{}", key.def),
+        kind::CLOSURE => match cx.sess.closures.get(&key.def) {
+            Some(&(owner, _)) => format!("closure #{} in {}", key.def, cx.path(owner)),
+            None => format!("closure #{}", key.def),
+        },
         _ => cx.path(key.def),
     }
 }

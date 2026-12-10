@@ -3,6 +3,7 @@
 //! only decides capacities and whether to run more rounds.
 
 use crate::consts::NONE;
+use crate::fuel::BUF as FUEL;
 use crate::gpu::{Launch, TG};
 use crate::input::TyInput;
 use crate::interner::Caps;
@@ -53,11 +54,8 @@ fn lower(ctx: &MetalContext, input: &TyInput, mut reserve: Option<Reserve>) -> R
             l.stats.reserve_misses = misses;
         }
         l.stats.retries = retry;
-        // Word 7: walks up the parent chain that ran out of fuel (`node_alive`); not an overflow, so no retry.
-        let fuel = l.status.as_slice()[7];
-        if fuel != 0 {
-            return Err(format!("lowering tables: {fuel} kernel threads ran out of loop fuel"));
-        }
+        // A loop that ran out of fuel is not an overflow: no retry, the stage fails.
+        crate::fuel::check(l.interner.fuel.as_slice())?;
         let st = l.status.as_slice()[0] | l.interner.status();
         if st == 0 {
             return Ok(l);
@@ -108,6 +106,7 @@ fn run_in(
     let dummy = ctx.alloc_zeroed::<u32>(4)?;
     let dead = input.dead.unwrap_or(&dummy);
     let pp = PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] };
+    let fu = &l.interner.fuel;
     let mut b = ctx.begin_batch()?;
     {
         l.interner.encode_init(ctx, &b)?;
@@ -140,6 +139,7 @@ fn run_in(
             b.set_buffer(7, &l.abits);
             b.set_buffer(8, &l.lang_tok);
             b.set_bytes(9, &(n as u32));
+            b.set_buffer(FUEL, fu);
         });
         thr(ctx, &b, "ty_gen_info", n, |b| {
             b.set_buffer(0, a.head);
@@ -148,6 +148,7 @@ fn run_in(
             b.set_buffer(3, &l.ginfo);
             b.set_buffer(4, &l.pidx);
             b.set_bytes(5, &pp);
+            b.set_buffer(FUEL, fu);
         });
         // ---- W nodes, parameter nodes, owner nodes ----
         let wflag = ctx.scratch::<u32>(&b, n)?;
@@ -162,7 +163,7 @@ fn run_in(
             b.set_buffer(5, &pflag);
             b.set_buffer(6, &oflag);
             b.set_bytes(7, &pp);
-            b.set_buffer(8, &l.status);
+            b.set_buffer(FUEL, fu);
         });
         compact::encode_select_indices(ctx, &b, &wflag, &l.wlist, &l.cw, n)?;
         compact::encode_select_indices(ctx, &b, &pflag, &l.plist, &l.cp, n)?;
@@ -183,6 +184,7 @@ fn run_in(
             b.set_buffer(3, a.size);
             b.set_buffer(4, &l.wpos);
             b.set_buffer(5, &l.wrec);
+            b.set_buffer(FUEL, fu);
         });
         // ---- kids ----
         let (kcount, koff) = (&l.kcount, &l.koff);
@@ -203,6 +205,7 @@ fn run_in(
             b.set_buffer(12, &r.d1);
             b.set_buffer(13, &r.d0);
             b.set_bytes(14, &sb);
+            b.set_buffer(FUEL, fu);
         };
         wl.run(ctx, &b, "ty_kids_count", 18, |b| {
             bind_kids(b);
@@ -242,6 +245,7 @@ fn run_in(
             b.set_buffer(11, tk.src);
             b.set_buffer(12, &l.wleaf);
             b.set_buffer(14, &l.abits);
+            b.set_buffer(FUEL, fu);
         });
         // ---- alias instances: copies of alias bodies per use (a few rounds for nested uses) ----
         thr(ctx, &b, "ty_inst_init", 1, |b| {
@@ -269,6 +273,7 @@ fn run_in(
                 b.set_buffer(8, &l.wrec);
                 b.set_buffer(9, &l.winfo);
                 b.set_buffer(10, &l.inst_st);
+                b.set_buffer(FUEL, fu);
             };
             al.run(ctx, &b, "ty_inst_size", 14, |b| {
                 bind_inst(b);
@@ -348,6 +353,7 @@ fn run_in(
                 b.set_buffer(6, &lreq);
                 b.set_buffer(7, &lsc);
                 b.set_buffer(8, &l.status);
+                b.set_buffer(FUEL, fu);
             });
             l.interner.encode_lists(ctx, &b, &lsc, &lreq, &lres, no)?;
             ol.run(ctx, &b, "ty_ident_fin", 3, |b| {

@@ -93,7 +93,9 @@ impl Chk<'_> {
             prof::goal(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT }, trait_def);
             if self.use_eval { self.s.eval(trait_def, &r, env) } else { self.s.select(trait_def, &r, env) }
         };
-        if sol.ans.status == Status::Ok && apply {
+        // An ambiguous evaluation still reports what its one selected candidate determined (the header, and nested
+        // obligations that held): rustc's fulfillment makes that progress too.
+        if matches!(sol.ans.status, Status::Ok | Status::Ambig) && apply {
             for (v, t) in self.s.bindings(&sol) {
                 let vt = self.inf.vty(&mut self.s.tcx, v);
                 self.unify(vt, t);

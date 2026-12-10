@@ -7,9 +7,12 @@ mod facts_build;
 pub mod flatten;
 pub mod locals;
 pub mod records;
-mod synth;
+pub mod synth;
 
-pub use bodies::{BodyBatch, BodySrc, QUERY_CHUNK, par_map, par_map_mut, prepare, prepare_batch, prepare_defs, why};
+pub use bodies::{
+    BodyBatch, BodySrc, QUERY_CHUNK, par_map, par_map_mut, prepare, prepare_batch, prepare_defs, prepare_sig_consts,
+    why,
+};
 
 use crate::ast::{Body, NONE};
 use crate::facts::Facts;
@@ -143,8 +146,11 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
         facts.syms = syms.join().unwrap();
         let mut tcx = tcx.join().unwrap();
         ctor_sigs(&facts, &mut sworld, &mut tcx);
+        sworld.fix_body_impls(dump, &mut tcx);
         let sites = sites.join().unwrap();
         synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
+        facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx);
+        facts.body_traits = body_traits(dump);
         facts.scope_traits = scopes.join().unwrap();
         let fm = fm.join().unwrap();
         (facts, sworld, tcx, fm)
@@ -191,6 +197,18 @@ impl<'a> WorldRefs<'a> {
             merged_old: &w.merged_old,
         }
     }
+}
+
+/// The traits declared inside fn bodies, by the fn whose body (directly) holds them.
+fn body_traits(dump: &Dump<'_>) -> concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> {
+    let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> = Default::default();
+    for d in dump.defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
+        let p = dump.defs[d.parent as usize];
+        if matches!(p.kind, dk::FN | dk::ASSOC_FN) {
+            out.entry(p.id).or_default().push(d.id);
+        }
+    }
+    out
 }
 
 /// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's

@@ -305,7 +305,7 @@ pub fn msl_defs() -> String {
         crate::ast::FN_BODY,
         crate::ast::CONST_ARG
     ));
-    s.push_str("#define CTL_QTAIL 0\n#define CTL_CHUNK 1\n#define CTL_OVERFLOW 2\n#define CTL_PROBE 3\n");
+    s.push_str("#define CTL_QTAIL 0\n#define CTL_CHUNK 1\n#define CTL_OVERFLOW 2\n#define CTL_PROBE 3\n#define CTL_FUEL 4\n");
     s.push_str(&format!("#define JT_RET {JT_RET}u\n"));
     s.push_str(&format!(
         "#define ENTRY_ELSE {ENTRY_ELSE}u\n#define ENTRY_STMTS {ENTRY_STMTS}u\n#define ENTRY_ELEMS {ENTRY_ELEMS}u\n\

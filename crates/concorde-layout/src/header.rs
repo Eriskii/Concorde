@@ -21,7 +21,7 @@ pub struct HeaderCx<'a> {
     pub solver: Solver<'a>,
     pub dump: &'a Dump<'a>,
     table: AdtTable,
-    shapes: FxMap<u32, Rc<Adt<u32>>>,
+    pub shapes: FxMap<u32, Rc<Adt<u32>>>,
     pats: Vec<(u32, Option<u128>, u128)>,
     pub stats: Stats,
 }

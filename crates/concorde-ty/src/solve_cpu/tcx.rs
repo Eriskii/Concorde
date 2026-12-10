@@ -177,6 +177,7 @@ impl Tcx {
         let Some(&kind) = l.first() else { return tf::HAS_ERROR };
         match kind {
             ck::PARAM => tf::HAS_PARAM,
+            ck::INFER => tf::HAS_INFER,
             ck::UNEVAL => {
                 let mut f = 0;
                 if l[2] != 0 && l[2] != UNSET {

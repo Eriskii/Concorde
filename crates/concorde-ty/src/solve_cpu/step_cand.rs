@@ -30,9 +30,14 @@ pub(crate) struct CandWork {
     pub env: u32,
 }
 
+/// Passes of a candidate that may progress only by bindings of ambiguous answers.
+const MAX_BOUND_ONLY: u32 = 4;
+
 enum OblRes {
     Done,
     Stuck,
+    /// Still ambiguous, but its answer bound variables (other stuck obligations may move now).
+    StuckBound,
     Wait,
     Fail(Answer),
 }
@@ -165,8 +170,11 @@ impl Solver<'_> {
     }
 
     pub(crate) fn run_cand(&mut self, g: u32, w: &mut CandWork) -> Option<Answer> {
+        // Passes whose only progress was bindings from ambiguous answers: such bindings can go on forever
+        // (`&?A: PartialEq<?B>` binds `?A = &?C`, then `?C = &?D`, ...), so only a few count.
+        let mut bound_only = 0;
         loop {
-            let (mut progress, mut waiting) = (false, false);
+            let (mut progress, mut waiting, mut bound) = (false, false, false);
             for i in 0..w.obls.len() {
                 if w.done[i] {
                     continue;
@@ -177,6 +185,7 @@ impl Solver<'_> {
                         progress = true;
                     }
                     OblRes::Stuck => {}
+                    OblRes::StuckBound => bound = true,
                     OblRes::Wait => waiting = true,
                     OblRes::Fail(a) => return Some(a),
                 }
@@ -186,6 +195,10 @@ impl Solver<'_> {
             }
             if w.done.iter().all(|&d| d) {
                 return Some(self.cand_answer(w, Status::Ok));
+            }
+            if bound && !progress {
+                bound_only += 1;
+                progress = bound_only <= MAX_BOUND_ONLY;
             }
             if !progress {
                 return Some(self.cand_answer(w, Status::Ambig));
@@ -267,6 +280,15 @@ impl Solver<'_> {
                             } else {
                                 OblRes::Fail(Answer::of(Status::No))
                             }
+                        }
+                        // An ambiguous evaluation of one selected candidate still binds what it determined.
+                        Status::Ambig if a.binds != 0 => {
+                            let before = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
+                            if !self.apply_binds(w, &a, &vars) {
+                                return OblRes::Fail(Answer::of(Status::No));
+                            }
+                            let after = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
+                            if after > before { OblRes::StuckBound } else { OblRes::Stuck }
                         }
                         Status::Ambig | Status::None => OblRes::Stuck,
                         Status::No => OblRes::Fail(Answer::of(Status::No)),

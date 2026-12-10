@@ -34,7 +34,7 @@ struct LayoutParams {
     data_pad: u32,
     fixups_len: u32,
     hash_off: u32,
-    pad0: u32,
+    got_size: u32, // __DATA_CONST bytes (whole pages)
 }
 
 pub struct Backend {
@@ -176,7 +176,7 @@ impl Backend {
             data_pad: img.data_pad,
             fixups_len: img.fixups_len,
             hash_off: img.hash_off,
-            pad0: 0,
+            got_size: img.got_size,
         };
         let bufs = Bufs {
             sizes: &sizes,

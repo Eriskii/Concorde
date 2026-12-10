@@ -124,12 +124,50 @@ type the oracle's mono items use. Add it.
      resume
    - std's `rust_eh_personality`, which we compile anyway
 
+### What is implemented (2026-12-10)
+
+- **Checks call the real `core::panicking` lang items** (`panic_const::panic_const_add_overflow` and the rest of
+  that family, `panic_bounds_check(index, len)`), from one cold block per check site (`panic.rs`), with the site's
+  `Location`. `core::panicking::panic_fmt` is compiled like any code; its `extern "Rust"` `panic_impl` is a call of
+  the program's `#[panic_handler]` fn.
+- **`#[track_caller]`** (`caller.rs`): an instance of a tracking fn takes a hidden last `&'static Location`
+  argument. A call passes the caller's own one when the caller tracks too, else a `Location` constant (data image,
+  file name pointer rebased) for the call site: rustc's `caller_location_span`, i.e. the first token of the outermost
+  macro call that made the node (hygiene marks), else the node itself; method calls start at the method name.
+  Inside a tracking fn every location (checks, `Location::caller()`) is the incoming one. File names are rustc's:
+  std sources as `/rustc/<commit>/library/..`, the user's root file as named on the command line. Reifying or
+  putting a tracking fn in a vtable needs a shim and is reported as unsupported for now.
+- **`format_args!`** (`fmt.rs`) builds 1.99's `fmt::Arguments`: a literal-only template is the `&'static str`
+  representation; otherwise the byte template (pieces, `0xC0` placeholders with flags, width and precision, counts
+  by index) and one `rt::Argument` per placeholder (a borrow plus `<T as Trait>::fmt`), then the `usize` counts.
+- **Compile-time consts for types** (`ceval.rs`, `interp.rs`): array lengths that name a const item, anonymous
+  count expressions (`[x; size_of::<usize>()]`) and array lengths in signatures (`[u8; size_of::<Self>()]`) are
+  evaluated by lowering the initializer (and its callees) into a scratch module and running it with a CPU IR
+  interpreter. `mono` replaces such lengths by their values. Const parameters used as values read the instance's
+  arguments. Signature consts are checked before lowering (`Session::sig_consts`); each lowering shard evaluates
+  what it needs with its own caches (`Cx::const_vals`), and the `Location` constants of phase A are copied into the
+  shards.
+- **128-bit integers** (`wide.rs`): add/subtract/multiply with their overflow checks on 64-bit limbs, division and
+  remainder through libSystem's `__udivti3`/`__umodti3`/`__divti3`/`__modti3` (it has no `__muloti4` or 128-bit
+  shift helpers), shifts on halves, constants as two words, literals re-read from their tokens (the flat body keeps
+  64 bits). The interpreter emulates the four libcalls. `carrying_mul_add` for all widths.
+- **Patterns:** the field patterns of a tuple-struct pattern are all children after its path, so a field pattern that
+  is itself a path (`Some(Align::Left)`) is tested (it was skipped, so every `Some(_)` arm matched).
+- **NEON:** the driver loads `core_arch` (`Options::lazy = false`); `simd.rs` lowers `core::intrinsics::simd`
+  lane by lane (arithmetic, bit ops, compares, reductions).
+- **Large frames:** a function with more than 4 KiB of slots is lowered again with a pool for narrow slots and
+  overflow pairs (`FuncBuilder::reserve_small`); objects over 16 bytes live in a far frame area addressed by
+  `FrameAddr`.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,
   `align_of`, `transmute`, `copy_nonoverlapping`/`copy`/`write_bytes` via `memcpy`/`memmove`/`memset`, `offset`,
   `ctpop`/`ctlz`/`cttz`/`bswap`/`bitreverse`, wrapping/checked/saturating arithmetic, `discriminant_value`,
-  `needs_drop`, `type_id`, `type_name`, `abort`, `unreachable`, `assume`, `likely`, `black_box`, and
+  `needs_drop`, `type_id`, `type_name`, `compare_bytes` (`memcmp`), `slice_get_unchecked`, `ptr_mask`,
+  `align_of_val`, the `atomic_*` family (every ordering as seq_cst on the codegen's LSE atomics), `catch_unwind`
+  (phase 1: the closure is called and 0 returned, since panics abort), `abort`, `unreachable`, `assume`, `likely`,
+  `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
 - **Atomics:** done in concorde-codegen (2026-12-09). LSE load/store/xchg/cas/fetch-ops for I8..I64, PTR and I128
@@ -146,7 +184,9 @@ type the oracle's mono items use. Add it.
 - **Compiler-generated shims:**
   - C `main(argc, argv)` -> `std::rt::lang_start(user_main, argc, argv, sigpipe)`
   - the allocator shims `__rust_alloc`/`__rust_dealloc`/`__rust_realloc`/`__rust_alloc_zeroed` -> std's
-    `__rdl_*` (or a `#[global_allocator]`'s methods), plus `__rust_alloc_error_handler`
+    `__rdl_*` (or a `#[global_allocator]`'s methods), plus `__rust_alloc_error_handler`. Done as call redirects
+    (`call.rs` `allocator_shim`): the `__rdl_*` fns, alloc's `__rdl_alloc_error_handler`, and nothing for
+    `__rust_no_alloc_shim_is_unstable_v2`; `#[global_allocator]` is not handled yet
   - drop glue, vtables, `FnOnce` shims for closures and fn pointers, `Clone` shims for closures and tuples
 
 ## Milestones

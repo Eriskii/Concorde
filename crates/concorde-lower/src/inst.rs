@@ -23,6 +23,8 @@ pub mod kind {
     pub const CTOR: u8 = 3;
     /// `FnOnce::call_once` of a fn pointer / fn item / closure by pointer (shims for vtables).
     pub const ONCE: u8 = 4;
+    /// An anonymous const (`[x; size_of::<usize>()]`): `def` = the owner fn, `args` = `[node, owner's args..]`.
+    pub const ANON_CONST: u8 = 5;
 }
 
 impl Key {
@@ -37,6 +39,8 @@ pub struct Env<'a> {
     pub dump: &'a Dump<'a>,
     pub tcx: Tcx,
     pub user_krate: u32,
+    /// The user's root file as named on the command line.
+    pub user_file: String,
     /// For the modules of parallel phase-B shards (`Opts::shards`); without it phase B runs on this thread.
     pub ctx: Option<&'a concorde_gpu::MetalContext>,
 }

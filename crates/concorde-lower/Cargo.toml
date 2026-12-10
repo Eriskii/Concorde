@@ -10,6 +10,7 @@ publish.workspace = true
 concorde-gpu.workspace = true
 concorde-codegen = { path = "../concorde-codegen" }
 concorde-check = { path = "../concorde-check" }
+concorde-expand = { path = "../concorde-expand" }
 concorde-layout = { path = "../concorde-layout" }
 concorde-ty = { path = "../concorde-ty" }
 concorde-resolve = { path = "../concorde-resolve" }

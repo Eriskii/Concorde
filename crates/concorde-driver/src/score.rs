@@ -153,7 +153,7 @@ impl Score {
             }
             if s.reachable {
                 self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 {
+                if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {
                     self.reach_examples.push(format!("{}: {}", s.name, s.reason));
                 }
             }
@@ -174,7 +174,7 @@ impl Score {
             let reachable = r.func < ls.reach_funcs;
             if reachable {
                 self.reach_stubs += 1;
-                if self.reach_examples.len() < 8 {
+                if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {
                     self.reach_examples.push(format!(
                         "{}: {}",
                         ls.names.get(r.func).cloned().unwrap_or_default(),

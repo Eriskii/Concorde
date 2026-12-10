@@ -96,6 +96,8 @@ impl Solver<'_> {
                     | tk::CLOSURE
                     | tk::ARRAY
                     | tk::ERROR => yes,
+                    // `impl Trait` has an implicit `Sized` item bound (`?Sized` opaques are not in std's signatures).
+                    tk::ALIAS_OPAQUE => yes,
                     tk::STR | tk::SLICE | tk::DYN => unsized_ok.then(Vec::new),
                     tk::TUPLE => {
                         let l = self.tcx.list(e[1]);

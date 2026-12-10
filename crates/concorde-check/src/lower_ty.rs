@@ -3,7 +3,7 @@
 use crate::ast::k;
 use crate::cx::Chk;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{ck, tk, ty};
+use concorde_ty::consts::{CONST_TAG, ck, tk, ty};
 
 pub fn prim_ty(i: u32) -> u32 {
     match i {
@@ -21,17 +21,34 @@ impl Chk<'_> {
         self.s.tcx.intern_list(&[ck::VALUE, Self::usize_ty(), n as u32, (n >> 32) as u32])
     }
 
-    /// The type arguments written in a path segment (`None` for `_`), skipping lifetimes.
+    /// The generic arguments written in a path segment (`None` for `_`), skipping lifetimes. A const argument (a
+    /// literal, a const item or a const parameter, also written like a type path) is a tagged const.
     pub fn seg_args(&mut self, bi: usize, seg: u32) -> Option<Vec<Option<u32>>> {
         let b = self.bodies[bi];
         let mut out = vec![];
         for c in b.children(seg) {
             match b.kind[c as usize] {
                 k::LIFETIME => {}
+                k::TY_PATH if self.is_const_path(bi, c) => {
+                    let r = res::payload(b.res[c as usize]);
+                    out.push(Some(CONST_TAG | self.const_of_def(r)));
+                }
                 kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => {
                     out.push(if kd == k::TY_INFER { None } else { Some(self.lower_ty(bi, c)) });
                 }
-                k::CONST_ARG => out.push(None),
+                k::CONST_ARG => {
+                    let l = self.len_const(bi, c);
+                    let known = self.s.tcx.list(l).first().is_some_and(|&x| x != ck::ERROR);
+                    if known {
+                        out.push(Some(CONST_TAG | l));
+                    } else if let Some(e) = b.children(c).next() {
+                        // `{ N - 16 }`: an anonymous const of this body, evaluated by lowering.
+                        let owner = self.bi[bi].def;
+                        out.push(Some(CONST_TAG | self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | e << 2])));
+                    } else {
+                        out.push(None);
+                    }
+                }
                 k::ASSOC_BINDING => {
                     self.unsupported(bi, "associated binding");
                 }
@@ -48,12 +65,12 @@ impl Chk<'_> {
         for i in 0..n {
             let a = match given.get(i).copied().flatten() {
                 Some(t) => t,
-                None if self.is_const_arg(def, i) => self.error_const(),
+                None if self.is_const_arg(def, i) => self.fresh_const(),
                 None if given.get(i).is_some() => self.fresh(),
                 None => {
                     let pd = self.f.param_defs.get(&def).and_then(|v| v.get(i)).copied();
                     match pd.and_then(|d| self.f.param_default.get(&d).copied()) {
-                        Some(dt) if !infer_missing || given.len() > 0 => self.s.tcx.subst(dt, &args),
+                        Some(dt) if !infer_missing || !given.is_empty() => self.s.tcx.subst(dt, &args),
                         _ => self.fresh(),
                     }
                 }
@@ -124,7 +141,8 @@ impl Chk<'_> {
         }
     }
 
-    /// The const of an array length: a literal, a const parameter, else the error const (no const evaluation here).
+    /// The const of an array length: a literal, a const parameter, a const item (`[UNEVAL, def, args, 1]`, evaluated
+    /// by lowering), else the error const (no const evaluation here).
     pub fn len_const(&mut self, bi: usize, l: u32) -> u32 {
         let b = self.bodies[bi];
         let e = if matches!(b.kind[l as usize], k::ARRAY_LEN | k::CONST_ARG) { b.children(l).next() } else { Some(l) };
@@ -132,17 +150,31 @@ impl Chk<'_> {
             if let Some(n) = self.lit_len(bi, e) {
                 return self.const_usize(n);
             }
-            let r = b.res[e as usize];
-            if b.kind[e as usize] == k::E_PATH
-                && res::class(r) == res::DEF
-                && self.w.kind(res::payload(r)) == dk::CONST_PARAM
-            {
-                let d = res::payload(r);
-                let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
-                return self.s.tcx.intern_list(&[ck::PARAM, idx, self.w.defs[d as usize].name, 0]);
+            if matches!(b.kind[e as usize], k::E_PATH | k::TY_PATH) && self.is_const_path(bi, e) {
+                return self.const_of_def(res::payload(b.res[e as usize]));
             }
         }
         self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0])
+    }
+
+    /// A type path that names a const item or a const parameter (a const generic argument).
+    fn is_const_path(&self, bi: usize, n: u32) -> bool {
+        let b = self.bodies[bi];
+        let r = b.res[n as usize];
+        res::class(r) == res::DEF && b.rest[n as usize] & 0xFF == 0 && {
+            let d = res::payload(r);
+            self.w.kind(d) == dk::CONST_PARAM || (self.w.kind(d) == dk::CONST && self.w.gen_total[d as usize] == 0)
+        }
+    }
+
+    /// The const a const item or const parameter stands for.
+    fn const_of_def(&mut self, d: u32) -> u32 {
+        if self.w.kind(d) == dk::CONST_PARAM {
+            let idx = self.f.param_index.get(&d).copied().unwrap_or(0);
+            self.s.tcx.intern_list(&[ck::PARAM, idx, self.w.defs[d as usize].name, 0])
+        } else {
+            self.s.tcx.intern_list(&[ck::UNEVAL, d, 0, 1])
+        }
     }
 
     fn lit_len(&mut self, bi: usize, l: u32) -> Option<u64> {

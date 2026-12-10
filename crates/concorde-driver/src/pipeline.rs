@@ -5,7 +5,7 @@
 use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::score::Score;
 use concorde_check::exec::{Verdict, run_typed};
-use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_world};
+use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world};
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_front::{Options, run};
@@ -49,8 +49,17 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
     r
 }
 
+/// Whether the type checker's rounds run on the GPU. Off by default until the lockstep kernels implement the typing
+/// rules the CPU checker gained for M2 (const inference variables, bindings from ambiguous answers, operator and probe
+/// changes; docs/TYPES.md): on main they decide items with the old rules, so their results differ from `run_typed`
+/// (std hello 93.6% clean against 97.5%, M2 12/18 against 16/18), and the CPU path is also faster (121 against
+/// 213-296 ms on 8 threads). The GPU path comes back on when it equals the CPU path again.
+fn check_on_gpu() -> bool {
+    std::env::var_os("CONCORDE_CHECK_GPU").is_some_and(|v| v == "1")
+}
+
 fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
-    if std::env::var_os("CONCORDE_CHECK_GPU").is_none_or(|v| v != "0") {
+    if check_on_gpu() {
         // The type checker's kernels compile on the boot threads while the front half runs.
         concorde_gpu::boot::prewarm(&concorde_check::gpu::lockstep::specs());
     }
@@ -158,9 +167,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Type check: one parallel batch over every prepared body.
     let t = Instant::now();
-    // The item rules of every round run on the GPU (`concorde_check::gpu::lockstep`, same results as `run_typed`);
-    // `CONCORDE_CHECK_GPU=0` keeps them on the CPU. If the GPU cannot be set up, the CPU checks everything.
-    let mut on_gpu = std::env::var_os("CONCORDE_CHECK_GPU").is_none_or(|v| v != "0");
+    // With `CONCORDE_CHECK_GPU=1` the item rules of every round run on the GPU (`concorde_check::gpu::lockstep`). If the
+    // GPU cannot be set up, the CPU checks everything.
+    let mut on_gpu = check_on_gpu();
     let mut bodies = batch.bodies;
     let mut tr = None;
     if on_gpu {
@@ -234,6 +243,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         show(&p.facts, &p.tcx, &tr.typed, &tr.verdicts, &pat);
     }
     sess.fill(tr.typed);
+    // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared and checked here, evaluated by lowering.
+    let t = Instant::now();
+    let sig = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld)?;
+    let n_sig = sig.len();
+    sess.check_sig_consts(&mut p.tcx, sig);
+    sc.stage(&format!("signature consts ({n_sig}): prepare + check [cpu]"), ms(t));
 
     let t = Instant::now();
     let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
@@ -246,6 +261,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         dump: &dump,
         tcx: p.tcx,
         user_krate: user,
+        user_file: cfg.file.clone(),
         ctx: Some(&world.ctx),
     };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();

@@ -75,6 +75,35 @@ impl CpuImage {
     }
 }
 
+const NO_STENCIL_MSG: &str = "no stencil for (opcode, type, variant)";
+const NO_FIT_MSG: &str = "value does not fit its field";
+
+/// Why the CPU back end failed.
+#[derive(Debug)]
+pub enum CompileError {
+    /// Every op it could not emit (op index, reason), in op order.
+    Ops(Vec<(u32, &'static str)>),
+    Other(String),
+}
+
+impl CompileError {
+    /// The message `compile` has always given: the last op without a stencil, else the last op whose value does not
+    /// fit (the same op and text as the GPU back end reports).
+    pub fn message(&self, m: &ModuleBuf) -> String {
+        match self {
+            CompileError::Other(e) => e.clone(),
+            CompileError::Ops(v) => {
+                let pick = |why: &str| v.iter().filter(|x| x.1 == why).map(|x| x.0).max();
+                let (i, why) = match pick(NO_STENCIL_MSG) {
+                    Some(i) => (i, NO_STENCIL_MSG),
+                    None => (pick(NO_FIT_MSG).unwrap_or(0), NO_FIT_MSG),
+                };
+                format!("codegen error at op {i} ({:?}): {why}", m.ops()[i as usize])
+            }
+        }
+    }
+}
+
 pub struct CpuBackend {
     tables: Tables,
     pool: &'static Pool,
@@ -126,9 +155,15 @@ impl CpuBackend {
 
     /// Compile `m` into an executable at `path` (identifier in the signature: the file name, as on the GPU path).
     pub fn compile(&self, m: &ModuleBuf, path: &str) -> Result<CpuTimes, String> {
+        self.compile_collect(m, path).map_err(|e| e.message(m))
+    }
+
+    /// `compile`, but a module with ops the back end cannot emit fails with every one of them (`CompileError::Ops`),
+    /// so a caller can deal with all of them before the next run.
+    pub fn compile_collect(&self, m: &ModuleBuf, path: &str) -> Result<CpuTimes, CompileError> {
         let ident = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
         let ident: String = ident.chars().take(40).collect();
-        let (bytes, mut tm) = self.compile_bytes(m, &ident)?;
+        let (bytes, mut tm) = self.compile_bytes_collect(m, &ident)?;
         let t = Instant::now();
         let _ = std::fs::remove_file(path);
         let mut f = std::fs::OpenOptions::new()
@@ -136,8 +171,8 @@ impl CpuBackend {
             .create_new(true)
             .mode(0o755)
             .open(path)
-            .map_err(|e| e.to_string())?;
-        std::io::Write::write_all(&mut f, bytes.bytes()).map_err(|e| e.to_string())?;
+            .map_err(|e| CompileError::Other(e.to_string()))?;
+        std::io::Write::write_all(&mut f, bytes.bytes()).map_err(|e| CompileError::Other(e.to_string()))?;
         drop(f);
         tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
         tm.total_ms += tm.write_ms;
@@ -146,6 +181,10 @@ impl CpuBackend {
 
     /// The executable's bytes for signature identifier `ident`.
     pub fn compile_bytes(&self, m: &ModuleBuf, ident: &str) -> Result<(CpuImage, CpuTimes), String> {
+        self.compile_bytes_collect(m, ident).map_err(|e| e.message(m))
+    }
+
+    fn compile_bytes_collect(&self, m: &ModuleBuf, ident: &str) -> Result<(CpuImage, CpuTimes), CompileError> {
         let t_all = Instant::now();
         let mut tm = CpuTimes::default();
         let pool = self.pool;
@@ -236,6 +275,7 @@ impl CpuBackend {
         // emit
         let t = Instant::now();
         let bad = AtomicU32::new(0);
+        let bad_ops: std::sync::Mutex<Vec<(u32, &'static str)>> = Default::default();
         let text_words = l[LF_TEXT_WORDS as usize] as usize;
         let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
         let ctx = emit::EmitCtx { t: tab, op_off: &op_off, block_first, func_first, layout: &l };
@@ -253,6 +293,10 @@ impl CpuBackend {
                 if st.bad {
                     worst_bad = i as u32 + 1;
                 }
+                if st.no_stencil || st.bad {
+                    let why = if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG };
+                    bad_ops.lock().unwrap().push((i as u32, why));
+                }
             }
             no_stencil.fetch_max(worst_ns, Ordering::Relaxed);
             bad.fetch_max(worst_bad, Ordering::Relaxed);
@@ -263,12 +307,12 @@ impl CpuBackend {
 
         let (st0, st1) = (no_stencil.load(Ordering::Relaxed), bad.load(Ordering::Relaxed));
         if st0 != 0 || st1 != 0 {
-            let (i, why) = if st0 != 0 {
-                (st0 - 1, "no stencil for (opcode, type, variant)")
-            } else {
-                (st1 - 1, "value does not fit its field")
-            };
-            return Err(format!("codegen error at op {i} ({:?}): {why}", ops[i as usize]));
+            let mut v = bad_ops.into_inner().unwrap();
+            if st0 != 0 && !v.iter().any(|&(i, _)| i == st0 - 1) {
+                v.push((st0 - 1, NO_STENCIL_MSG)); // found by the measure pass
+            }
+            v.sort_unstable();
+            return Err(CompileError::Ops(v));
         }
 
         // code signature: one SHA-256 per 4 KiB page of [0, signature offset)

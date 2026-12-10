@@ -16,6 +16,7 @@ struct InstCtx {
     device const uint4* d0;
     device const uint* wlist;
     device const uint* koff;
+    device atomic_uint* fu;
 };
 
 // Template of use site `w`: first W node, number of W nodes, kid entries; false if `w` is not a use site.
@@ -28,8 +29,9 @@ inline bool inst_template(
     uint p = c.ppos[r.x];
     if (p == NONE || res_class(c.pres[p]) != RC_DEF) return false;
     uint dn = c.d0[res_payload(c.pres[p])].x;
-    uint ch = dn + 1u, end = dn + c.size[dn], body = NONE;
+    uint ch = dn + 1u, end = dn + c.size[dn], body = NONE, f = 0u;
     while (ch < end) {
+        FUEL_STEP(c.fu, f, INST_BODY);
         if (is_ty_kind(kind_of(c.head[ch]))) body = ch;
         ch += c.size[ch];
     }
@@ -38,7 +40,9 @@ inline bool inst_template(
     if (wl == NONE) return false;
     uint key = body + c.size[body];
     uint lo = wl, hi = n_static;
+    f = 0u;
     while (lo < hi) {
+        FUEL_STEP(c.fu, f, INST_BIN);
         uint mid = (lo + hi) >> 1;
         if (c.wlist[mid] < key) lo = mid + 1u; else hi = mid;
     }
@@ -53,7 +57,7 @@ inline bool inst_template(
     device const uint* pres [[buffer(4)]], device const uint4* d0 [[buffer(5)]], \
     device const uint* wlist [[buffer(6)]], device const uint* koff [[buffer(7)]], \
     device const uint4* wrec [[buffer(8)]], device const uint4* winfo [[buffer(9)]], \
-    device uint4* stp [[buffer(10)]]
+    device uint4* stp [[buffer(10)]], device atomic_uint* fu [[buffer(30)]]
 
 // (x = static W count, y = static kid entries, z = first W node to examine, w unused)
 kernel void ty_inst_size(
@@ -65,7 +69,7 @@ kernel void ty_inst_size(
 ) {
     if (w >= cw[0]) return;
     uint4 st = stp[0];
-    InstCtx c = {head, size, wpos, ppos, pres, d0, wlist, koff};
+    InstCtx c = {head, size, wpos, ppos, pres, d0, wlist, koff, fu};
     uint wl = 0u, sz = 0u, kk = 0u;
     bool use = (w >= st.z) && inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk);
     isz[w] = use ? sz : 0u;
@@ -92,7 +96,7 @@ kernel void ty_inst_copy(
 ) {
     if (w >= cw[0] || isz[w] == 0u) return;
     uint4 st = stp[0];
-    InstCtx c = {head, size, wpos, ppos, pres, d0, wlist, koff};
+    InstCtx c = {head, size, wpos, ppos, pres, d0, wlist, koff, fu};
     uint wl = 0u, sz = 0u, kk = 0u;
     if (!inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk)) return;
     uint base = cw[0] + ioff_s[w];
@@ -102,7 +106,8 @@ kernel void ty_inst_copy(
         return;
     }
     uint kid_rel0 = wrec_rw[wl].y;
-    for (uint j = 0u; j < sz; j++) {
+    for (uint j = 0u, fj = 0u; j < sz; j++) {
+        FUEL_STEP(fu, fj, INST_COPY);
         uint t = wl + j, nw = base + j;
         uint4 r = wrec_rw[t];
         uint k0 = kb + (r.y - kid_rel0);
@@ -111,7 +116,8 @@ kernel void ty_inst_copy(
         wleaf[nw] = wleaf[t];
         wenv[nw] = w + 1u;
         inst_root[nw] = NONE;
-        for (uint i = 0u; i < r.z; i++) {
+        for (uint i = 0u, fi = 0u; i < r.z; i++) {
+            FUEL_STEP(fu, fi, INST_KIDS);
             int delta = int(wkids[r.y + i]);
             int target = int(t) + delta;
             bool inside = target >= int(wl) && target < int(wl + sz);

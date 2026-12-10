@@ -2,6 +2,7 @@
 //! lowering rounds in the same command buffer. See `shaders/preds.metal` for the row format.
 
 use crate::consts::NONE;
+use crate::fuel::BUF as FUEL;
 use crate::gpu::{Launch, TG};
 use crate::input::TyInput;
 use crate::tables::Lowered;
@@ -47,7 +48,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(3, dead);
         bb.set_buffer(4, &sflag);
         bb.set_bytes(5, &pp);
-        bb.set_buffer(6, &l.status);
+        bb.set_buffer(FUEL, &l.interner.fuel);
     });
     compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {
@@ -75,7 +76,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(10, &r.seg);
         bb.set_buffer(11, &r.d1);
         bb.set_buffer(12, &r.d0);
-        bb.set_bytes(13, &sb);
+        bb.set_bytes(13, &[sb, nr as u32]);
         bb.set_buffer(14, &l.out);
         bb.set_buffer(15, &l.interner.pool);
         bb.set_buffer(16, &l.interner.ents);
@@ -85,6 +86,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(20, &l.gident);
         bb.set_buffer(21, &l.dof);
         bb.set_buffer(22, &l.slist);
+        bb.set_buffer(FUEL, &l.interner.fuel);
     };
     sl.run(ctx, b, "ty_pred_count", 24, |bb| {
         bind_common(bb);
@@ -101,7 +103,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
     let lsc = ctx.scratch::<u32>(b, nr * crate::LK)?;
     let lreq = ctx.scratch::<[u32; 2]>(b, nr)?;
     let treq = ctx.scratch::<[u32; 4]>(b, nr)?;
-    sl.run(ctx, b, "ty_pred_emit", 30, |bb| {
+    sl.run(ctx, b, "ty_pred_emit", 29, |bb| {
         bind_common(bb);
         bb.set_buffer(23, &poff);
         bb.set_buffer(24, &l.prow0);
@@ -109,7 +111,6 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(26, &lreq);
         bb.set_buffer(27, &lsc);
         bb.set_buffer(28, &treq);
-        bb.set_bytes(29, &(nr as u32));
     });
     let rl = Launch::plan(ctx, b, rows)?;
     let (lres, tres) = (ctx.scratch::<u32>(b, nr)?, ctx.scratch::<u32>(b, nr)?);

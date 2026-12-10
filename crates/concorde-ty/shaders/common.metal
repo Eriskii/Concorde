@@ -15,29 +15,28 @@ inline bool is_ty_kind(uint k) { return k >= K_TY_PATH && k <= K_TY_TYPEOF; }
 inline uint res_class(uint r) { return r >> RES_SHIFT; }
 inline uint res_payload(uint r) { return r & RES_MASK; }
 
-// Steps up the parent chain of one node (GPU safety rule 0: the deepest node of the std graph with every body in
-// the arena is 56 deep; `concorde-resolve` uses the same budget) and the status word that counts walks that ran out.
-#define TY_FUEL_UP 1024u
-#define TY_ST_FUEL 7u
-
 // True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped). A walk that runs
-// out of fuel sets `ovf` and counts as stripped.
-inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead, thread uint& ovf) {
+// out of fuel counts as stripped (and fails the stage).
+inline bool node_alive(
+    device const uint* dead, device const uint* parent, uint i, uint has_dead, device atomic_uint* fu
+) {
     if (has_dead == 0u) return true;
     uint n = i;
-    for (uint f = 0u;; f++) {
-        if (f >= TY_FUEL_UP) { ovf = 1u; return false; }
+    for (uint f = 0u;;) {
+        FUEL_STEP(fu, f, ALIVE);
         if (dead[n] != 0u) return false;
         uint p = parent[n];
         if (p == NONE) return true;
         n = p;
     }
+    return false;
 }
 
 // First child of kind `kind` of node n, or NONE.
-inline uint find_child(device const uint* head, device const uint* size, uint n, uint kind) {
-    uint c = n + 1u, end = n + size[n];
+inline uint find_child(device const uint* head, device const uint* size, uint n, uint kind, device atomic_uint* fu) {
+    uint c = n + 1u, end = n + size[n], f = 0u;
     while (c < end) {
+        FUEL_STEP(fu, f, FIND_CHILD);
         if (kind_of(head[c]) == kind) return c;
         c += size[c];
     }
@@ -62,22 +61,24 @@ inline uint parent_owner(device const uint* head, device const uint* parent, uin
 
 // Number of own generic parameters (lifetimes are erased): type and const parameters, `Self` of a trait, and the
 // synthetic parameters of `impl Trait` in argument position.
-inline uint own_count(device const uint* head, device const uint* size, uint n) {
+inline uint own_count(device const uint* head, device const uint* size, uint n, device atomic_uint* fu) {
     uint k = kind_of(head[n]);
     uint cnt = (k == K_TRAIT) ? 1u : 0u;
-    uint g = find_child(head, size, n, K_GENERICS);
+    uint g = find_child(head, size, n, K_GENERICS, fu);
     if (g != NONE) {
-        uint c = g + 1u, end = g + size[g];
+        uint c = g + 1u, end = g + size[g], f = 0u;
         while (c < end) {
+            FUEL_STEP(fu, f, OWN_GENERICS);
             uint ck = kind_of(head[c]);
             if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) cnt++;
             c += size[c];
         }
     }
     if (k == K_FN) {
-        uint pr = find_child(head, size, n, K_PARAMS);
+        uint pr = find_child(head, size, n, K_PARAMS, fu);
         if (pr != NONE) {
-            for (uint i = pr + 1u; i < pr + size[pr]; i++) {
+            for (uint i = pr + 1u, f = 0u; i < pr + size[pr]; i++) {
+                FUEL_STEP(fu, f, OWN_PARAMS);
                 if (kind_of(head[i]) == K_TY_IMPL) cnt++;
             }
         }
@@ -85,26 +86,12 @@ inline uint own_count(device const uint* head, device const uint* size, uint n) 
     return cnt;
 }
 
-// Number of explicit own parameters (without the synthetic ones and `Self`).
-inline uint explicit_count(device const uint* head, device const uint* size, uint n) {
-    uint cnt = 0u;
-    uint g = find_child(head, size, n, K_GENERICS);
-    if (g != NONE) {
-        uint c = g + 1u, end = g + size[g];
-        while (c < end) {
-            uint ck = kind_of(head[c]);
-            if (ck == K_TYPE_PARAM || ck == K_CONST_PARAM) cnt++;
-            c += size[c];
-        }
-    }
-    return cnt;
-}
-
 // The enclosing item that owns the generics `n` sees: the node itself for owner kinds, the ADT for a variant or
 // field, the trait or impl for the associated items' own generics are found through `parent_owner`. NONE if none.
-inline uint enclosing_owner(device const uint* head, device const uint* parent, uint n) {
-    uint cur = n;
+inline uint enclosing_owner(device const uint* head, device const uint* parent, uint n, device atomic_uint* fu) {
+    uint cur = n, f = 0u;
     while (cur != NONE) {
+        FUEL_STEP(fu, f, OWNER_UP);
         uint k = kind_of(head[cur]);
         if (is_owner_kind(k)) return cur;
         if (k == K_FILE || k == K_MOD) return NONE;
@@ -123,8 +110,12 @@ inline uint prim_ty(uint i) {
 
 struct PrepParams { uint has_dead; uint n_nodes; uint pad0; uint pad1; };
 
-inline uint last_child(device const uint* head, device const uint* size, uint n) {
-    uint c = n + 1u, end = n + size[n], last = NONE;
-    while (c < end) { last = c; c += size[c]; }
+inline uint last_child(device const uint* head, device const uint* size, uint n, device atomic_uint* fu) {
+    uint c = n + 1u, end = n + size[n], last = NONE, f = 0u;
+    while (c < end) {
+        FUEL_STEP(fu, f, LAST_CHILD);
+        last = c;
+        c += size[c];
+    }
     return last;
 }

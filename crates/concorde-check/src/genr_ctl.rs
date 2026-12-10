@@ -1,7 +1,7 @@
 //! Generation for literals, blocks, `let`, `if`, `match` and jumps.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Chk, is_pat_kind, pk};
+use crate::cx::{Chk, Pending, is_pat_kind, pk};
 use concorde_ty::consts::ty;
 
 impl Chk<'_> {
@@ -43,12 +43,15 @@ impl Chk<'_> {
 
     pub fn gen_block(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let t = self.ty[self.g(bi, n) as usize];
+        let mut t = self.ty[self.g(bi, n) as usize];
         if b.fl(n) & (k::F_UNSAFE | k::F_CONST) != 0 && b.fl(n) & (k::F_BLOCK_LABEL | k::F_TRY) != 0 {
             self.unsupported(bi, "block form");
         }
-        if b.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_TRY) != 0 {
-            self.unsupported(bi, "async/gen/try block");
+        if b.fl(n) & (k::F_ASYNC | k::F_GEN) != 0 {
+            self.unsupported(bi, "async/gen block");
+        }
+        if b.fl(n) & k::F_TRY != 0 {
+            t = self.gen_try_block(bi, n, t);
         }
         let stmts: Vec<u32> = b
             .kids(n)
@@ -87,6 +90,29 @@ impl Chk<'_> {
                 self.coerce_site(bi, self.g(bi, e), et, ty::UNIT);
             }
         }
+    }
+
+    /// `try { .. }` of type `r`: the block's own value has a fresh type `v` with `r: Try<Output = v>` (only the
+    /// `try { value }` form: a `?` inside, which would target the block, and a block without a tail are not done).
+    fn gen_try_block(&mut self, bi: usize, n: u32, r: u32) -> u32 {
+        let b = self.bodies[bi];
+        let has_q = (n + 1..n + b.size[n as usize]).any(|c| b.kind[c as usize] == k::E_TRY);
+        let tail = b
+            .kids(n)
+            .into_iter()
+            .rev()
+            .find(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI));
+        if has_q || tail.is_none_or(|s| b.kind[s as usize] != k::STMT_EXPR) {
+            self.unsupported(bi, "try block with `?` or without a tail");
+        }
+        let v = self.fresh();
+        let tr = self.f.lookup("core::ops::try_trait::Try");
+        let l = self.s.tcx.intern_list(&[r]);
+        self.push(Pending { kind: pk::OBLIG, body: bi as u32, node: NONE, a: tr, b: l, c: 0, seen: 0, alive: true });
+        self.stats.created[pk::OBLIG as usize] += 1;
+        let alias = self.mk_alias(self.f.lookup("core::ops::try_trait::Try::Output"), &[r]);
+        self.push_proj(bi, alias, v);
+        v
     }
 
     pub fn gen_let(&mut self, bi: usize, n: u32) {

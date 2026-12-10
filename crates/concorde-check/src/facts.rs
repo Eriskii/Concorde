@@ -45,6 +45,12 @@ pub struct Facts {
     pub gen_total: Vec<u32>,
     pub parents: Vec<u32>,
     pub names: Vec<u32>,
+    /// Symbol of the name given to synthetic `impl Trait` parameters.
+    pub impl_sym: u32,
+    /// Traits declared inside each fn's body (in scope for the methods of that body and of the items nested in it).
+    pub body_traits: FxMap<u32, Vec<u32>>,
+    /// Anonymous consts of fn signatures (`[u8; size_of::<Self>()]`): `(fn, ARRAY_LEN header node)`.
+    pub sig_consts: Vec<(u32, u32)>,
 }
 
 impl Facts {

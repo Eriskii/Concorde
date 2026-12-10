@@ -324,9 +324,12 @@ impl Folder for Canon {
     }
 }
 
-/// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains.
+/// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains. `consts`: the table is
+/// the body checker's, which binds its const variables too (a solver table binds types only; a const variable in a
+/// goal is the checker's).
 pub struct Resolve<'a> {
     pub vt: &'a [u32],
+    pub consts: bool,
 }
 
 impl Folder for Resolve<'_> {
@@ -335,14 +338,18 @@ impl Folder for Resolve<'_> {
     }
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
-        if let Some((v, _)) = tcx.as_infer(t) {
-            if let Some(&b) = self.vt.get(v as usize) {
-                if b != UNSET {
-                    return Fold::Again(b);
-                }
+        let v = if t & CONST_TAG != 0 {
+            match *tcx.list(t & !CONST_TAG) {
+                [ck::INFER, v, ..] if self.consts => Some(v),
+                _ => None,
             }
+        } else {
+            tcx.as_infer(t).map(|x| x.0)
+        };
+        match v.and_then(|v| self.vt.get(v as usize)) {
+            Some(&b) if b != UNSET => Fold::Again(b),
+            _ => Fold::Keep,
         }
-        Fold::Keep
     }
 }
 
@@ -403,26 +410,38 @@ impl Tcx {
         if self.arg_flags(t) & tf::HAS_INFER == 0 {
             return t;
         }
-        // A variable bound (through a chain) to a type without variables, or to an unbound variable, needs no fold: the
-        // same answer (the fold stops at an unbound variable, which has no kids).
-        if t & CONST_TAG == 0 {
-            let mut x = t;
-            let mut unbound = false;
-            for _ in 0..64 {
-                match self.as_infer(x).map(|(v, _)| vt.get(v as usize).copied().unwrap_or(UNSET)) {
-                    Some(b) if b != UNSET => x = b,
-                    Some(_) => {
-                        unbound = true;
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            if unbound || (x != t && self.arg_flags(x) & tf::HAS_INFER == 0) {
-                return x;
+        if let Some(x) = self.chain_end(t, vt) {
+            return x;
+        }
+        self.fold(t, &mut Resolve { vt, consts: false })
+    }
+
+    /// `resolve` for the body checker: its const variables are bound in the same table.
+    pub fn resolve_all(&mut self, t: u32, vt: &[u32]) -> u32 {
+        if self.arg_flags(t) & tf::HAS_INFER == 0 {
+            return t;
+        }
+        if let Some(x) = self.chain_end(t, vt) {
+            return x;
+        }
+        self.fold(t, &mut Resolve { vt, consts: true })
+    }
+
+    /// The fold's answer for a type variable bound (through a chain of at most 64 links) to a type without variables,
+    /// or to an unbound variable (which has no kids): no fold needed. `None` otherwise.
+    fn chain_end(&self, t: u32, vt: &[u32]) -> Option<u32> {
+        if t & CONST_TAG != 0 {
+            return None;
+        }
+        let mut x = t;
+        for _ in 0..64 {
+            match self.as_infer(x).map(|(v, _)| vt.get(v as usize).copied().unwrap_or(UNSET)) {
+                Some(b) if b != UNSET => x = b,
+                Some(_) => return Some(x),
+                None => break,
             }
         }
-        self.fold(t, &mut Resolve { vt })
+        (x != t && self.arg_flags(x) & tf::HAS_INFER == 0).then_some(x)
     }
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).
@@ -489,7 +508,9 @@ mod tests {
         let vt = [v[1], v[2], UNSET, u];
         for (x, want) in [(v[0], v[2]), (v[2], v[2]), (v[3], u), (r, ru)] {
             assert_eq!(t.resolve(x, &vt), want);
-            assert_eq!(t.fold(x, &mut Resolve { vt: &vt }), want);
+            assert_eq!(t.resolve_all(x, &vt), want);
+            assert_eq!(t.fold(x, &mut Resolve { vt: &vt, consts: false }), want);
+            assert_eq!(t.fold(x, &mut Resolve { vt: &vt, consts: true }), want);
         }
     }
 }

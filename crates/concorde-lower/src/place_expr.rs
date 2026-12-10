@@ -86,16 +86,16 @@ impl Fx<'_, '_, '_> {
         if let Some(&(p, t)) = self.locals.get(&var) {
             return Ok((p, t));
         }
-        if self.clo.is_some() {
-            if let Some(c) = self.capture_place(var, &[])? {
-                return Ok(c);
-            }
+        if self.clo.is_some()
+            && let Some(c) = self.capture_place(var, &[])?
+        {
+            return Ok(c);
         }
         Err(format!("unbound local (node {var})"))
     }
 
     /// The path of a place expression made of a local, fields and builtin dereferences.
-    fn chain_of_named(&mut self, n: u32) -> Option<(u32, Vec<PK>)> {
+    pub fn chain_of_named(&mut self, n: u32) -> Option<(u32, Vec<PK>)> {
         match self.nk(n) {
             k::E_PATH | k::E_FIELD_INIT => {
                 let r = self.tb.body.res[n as usize];
@@ -133,13 +133,36 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// A capture of the enclosing closure that is exactly the place `n`.
+    /// A capture of the enclosing closure that is the place `n`, or a prefix of it (`self.has_fields` when `*self`
+    /// was captured as a whole): the rest of the projections are applied to the captured place.
     fn capture_exact(&mut self, n: u32) -> R<Option<(Pl, u32)>> {
         if self.clo.is_none() {
             return Ok(None);
         }
         let Some((var, projs)) = self.chain_of_named(n) else { return Ok(None) };
-        self.capture_place(var, &projs)
+        for k in (0..=projs.len()).rev() {
+            let Some((mut pl, mut t)) = self.capture_place(var, &projs[..k])? else { continue };
+            for p in &projs[k..] {
+                match *p {
+                    PK::Deref => {
+                        let pt = self.cx.pointee(t).ok_or("capture projection: deref of a non-pointer")?;
+                        let tl = self.tl(t)?;
+                        let v = self.load_v(pl, &tl);
+                        let (d, m) = self.ptr_parts(v, t)?;
+                        pl = Pl { b: Base::Ptr(d), off: 0, meta: m };
+                        t = pt;
+                    }
+                    PK::Field(fi, vi) => {
+                        let ft = *self.field_tys(t, vi as usize)?.get(fi as usize).ok_or("capture projection field")?;
+                        pl = self.field_pl(pl, t, vi as usize, fi as usize)?;
+                        t = ft;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            return Ok(Some((pl, t)));
+        }
+        Ok(None)
     }
 
     /// The place of the capture of `var` with exactly `projs`.
@@ -152,6 +175,10 @@ impl Fx<'_, '_, '_> {
         let field = Pl { b: Base::Ptr(env), off, meta: None };
         if kind == VALUE {
             Ok(Some((field, pt)))
+        } else if self.cx.is_unsized(pt) {
+            // A borrow of an unsized place is a fat pointer (`&dyn Debug`, `&[T]`).
+            let (d, m) = self.load_fat(field);
+            Ok(Some((Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }, pt)))
         } else {
             let _ = field_ty;
             let p = self.ld(field, TY_PTR);
@@ -184,19 +211,22 @@ impl Fx<'_, '_, '_> {
             } else {
                 bp.meta.ok_or("slice place without a length")?
             };
-            let pb = self.panic_target();
+            let pb = self.panic_block("panic_bounds_check", &[idx, len]);
             self.b.jmp_cmp(OP_JMP_ULE, TY_I64, len, idx, pb);
             let tl = self.tl(et)?;
             let base = self.addr(bp);
             let p = self.scaled_ptr(base, idx, tl.size);
             return Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, et));
         }
-        // Overloaded: `*Index::index(&base, idx)`.
+        // Overloaded: `*Index::index(&base, idx)`, located at the brackets (the token before the index).
         let (iv, _) = self.expr_t(kids[1])?;
         let et = self.nty(n)?;
         let want_mut = self.is_mut_context(n);
-        let r = self.index_call(bp, bt, iv, it, et, want_mut)?;
-        Ok((r, et))
+        let t = self.tb.body.tok[kids[1] as usize];
+        self.site_tok = (t > 0 && t != concorde_check::ast::NONE).then(|| t - 1);
+        let r = self.index_call(bp, bt, iv, it, et, want_mut);
+        self.site_tok = None;
+        Ok((r?, et))
     }
 
     /// Whether the place expression `n` is being written or mutably borrowed (decides `IndexMut` and `DerefMut`).
@@ -238,6 +268,10 @@ impl Fx<'_, '_, '_> {
                 let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
                 return self.const_inst(d, args, t);
             }
+            // A fn item through a type-relative path (`T::lt`): a zero-sized value.
+            if matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN) {
+                return Ok(V::Zst);
+            }
         }
         match res::class(r) {
             res::DEF => {
@@ -246,6 +280,7 @@ impl Fx<'_, '_, '_> {
                     dk::FN | dk::ASSOC_FN => Ok(V::Zst),
                     dk::CONST | dk::ASSOC_CONST => self.const_value(d, n, t),
                     dk::STRUCT | dk::VARIANT => self.unit_ctor_or_fn(d, t),
+                    dk::CONST_PARAM => self.const_param_value(d, t),
                     kd => Err(format!("path to def kind {kd}")),
                 }
             }
@@ -255,6 +290,24 @@ impl Fx<'_, '_, '_> {
             }
             c => Err(format!("path class {c}")),
         }
+    }
+
+    /// The value of const parameter `d` in this instance (its argument, evaluated by `mono`).
+    fn const_param_value(&mut self, d: u32, t: u32) -> R<V> {
+        let idx = self.cx.f.param_index.get(&d).copied().ok_or("const parameter without an index")? as usize;
+        let c = self.args.get(idx).copied().ok_or("const parameter out of range")?;
+        let c = self.cx.mono(c, &[])?;
+        let l = if c & concorde_ty::consts::CONST_TAG != 0 {
+            self.cx.list(c & !concorde_ty::consts::CONST_TAG)
+        } else {
+            vec![]
+        };
+        if l.len() < 4 || l[0] != concorde_ty::consts::ck::VALUE {
+            return Err(format!("const parameter {} has no value here", self.cx.path(d)));
+        }
+        let tl = self.tl(t)?;
+        let ty = tl.sc.ok_or("const parameter of a non-scalar type")?;
+        Ok(V::Sc(self.konst(ty, l[2] as u64 | (l[3] as u64) << 32), ty))
     }
 
     /// A unit struct / variant value; a tuple constructor used as a fn item is a zero-sized value.

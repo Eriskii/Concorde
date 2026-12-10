@@ -50,13 +50,11 @@ kernel void ix_flag(
     device const uint* dead   [[buffer(2)]],
     device uint* flag         [[buffer(3)]],
     constant PrepParams& p    [[buffer(4)]],
-    device atomic_uint* status [[buffer(5)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n_nodes) return;
-    uint ovf = 0;
-    flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead, ovf)) ? 1u : 0u;
-    if (ovf != 0u) atomic_fetch_add_explicit(&status[TY_ST_FUEL], 1u, memory_order_relaxed);
+    flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead, fu)) ? 1u : 0u;
 }
 
 // Records of the impls in `ilist` (arena nodes). tflag / hflag mark trait and inherent impls.
@@ -78,6 +76,7 @@ kernel void ix_rec(
     device uint* hflag        [[buffer(14)]],
     device atomic_uint* trait_special [[buffer(15)]],
     constant uint& n          [[buffer(16)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
@@ -86,14 +85,16 @@ kernel void ix_rec(
     bool is_trait = (fl & A_F_TRAIT) != 0u;
     uint tys[2] = {NONE, NONE};
     uint nt = 0u;
-    uint c = node + 1u, end = node + size[node];
+    uint c = node + 1u, end = node + size[node], f = 0u;
     uint items_default = 0u;
     while (c < end) {
+        FUEL_STEP(fu, f, IMPL_KIDS);
         uint ck = kind_of(head[c]);
         if (is_ty_kind(ck) && nt < 2u) tys[nt++] = c;
         if (ck == K_ITEM_LIST) {
-            uint x = c + 1u, xend = c + size[c];
+            uint x = c + 1u, xend = c + size[c], fx = 0u;
             while (x < xend) {
+                FUEL_STEP(fu, fx, IMPL_ITEMS);
                 if ((flags_of(head[x]) & A_F_DEFAULT) != 0u) items_default = 1u;
                 x += size[x];
             }
@@ -196,15 +197,16 @@ kernel void ix_hbound(
 
 // Does the header (trait ref list) `pat` match every instance... i.e. is `pat` at least as general as `tgt`? Params of
 // `pat` bind consistently to subtrees of `tgt`; everything else must be identical.
-inline bool header_ge(device const uint4* ents, device const uint* pool, uint pat, uint tgt) {
+inline bool header_ge(device const uint4* ents, device const uint* pool, uint pat, uint tgt, device atomic_uint* fu) {
     if (pat == 0u || tgt == 0u || pool[pat - 1u] != pool[tgt - 1u]) return false;
     uint binds[16];
-    for (uint k = 0u; k < 16u; k++) binds[k] = UNSET;
+    for (uint k = 0u; k < 16u; k++) binds[k] = UNSET;  // fuel: bounded
     uint sp[64], st[64];
     uint top = 0u;
     uint len = pool[pat - 1u];
-    for (uint k = 0u; k < len && top < 64u; k++) { sp[top] = pool[pat + k]; st[top] = pool[tgt + k]; top++; }
-    for (uint guard = 0u; guard < 512u && top > 0u; guard++) {
+    for (uint k = 0u; k < len && top < 64u; k++) { sp[top] = pool[pat + k]; st[top] = pool[tgt + k]; top++; }  // fuel: bounded
+    for (uint f = 0u; top > 0u;) {
+        FUEL_STEP(fu, f, MATCH);
         top--;
         uint p = sp[top], t = st[top];
         if (p == t) continue;
@@ -241,7 +243,7 @@ inline bool header_ge(device const uint4* ents, device const uint* pool, uint pa
                 if ((pe.x == TK_ADT || pe.x == TK_ALIAS_PROJ) && pe.y != te.y) return false;
                 uint m = pool[pl - 1u];
                 if (m != pool[tl - 1u] || top + m > 64u) return false;
-                for (uint k = 0u; k < m; k++) { sp[top] = pool[pl + k]; st[top] = pool[tl + k]; top++; }
+                for (uint k = 0u; k < m; k++) { sp[top] = pool[pl + k]; st[top] = pool[tl + k]; top++; }  // fuel: bounded (top + m <= 64)
                 break;
             }
             default: return false;
@@ -265,6 +267,7 @@ kernel void ix_spec(
     device uint* spec_parent  [[buffer(9)]],
     constant uint& n          [[buffer(10)]],
     constant uint& ndefs      [[buffer(11)]],
+    device atomic_uint* fu    [[buffer(30)]],
     uint j [[thread_position_in_grid]]
 ) {
     if (j >= n) return;
@@ -275,19 +278,20 @@ kernel void ix_spec(
     uint lo = trait_lo[tr], hi = trait_hi[tr];
     uint tref_i = irec1[i].y;
     uint best = NONE;
-    for (uint a = lo; a < hi; a++) {
+    for (uint a = lo, f = 0u; a < hi; a++) {
+        FUEL_STEP(fu, f, SPEC_IMPLS);
         uint x = tvals[a];
         if (x == i || (irec0[x].w & IF_NEG) != 0u) continue;
         uint tref_x = irec1[x].y;
-        if (!header_ge(ents, pool, tref_x, tref_i)) continue;
-        bool strict = !header_ge(ents, pool, tref_i, tref_x);
+        if (!header_ge(ents, pool, tref_x, tref_i, fu)) continue;
+        bool strict = !header_ge(ents, pool, tref_i, tref_x, fu);
         // Equivalent headers: the impl with `default` items is the parent of the one without.
         if (!strict && !((irec0[x].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) != 0u &&
                          (irec0[i].w & (IF_DEFAULT_ITEMS | IF_DEFAULT_IMPL)) == 0u)) continue;
         if (best == NONE) { best = x; continue; }
         uint tref_b = irec1[best].y;
         // `x` replaces `best` when it is more specific (best is at least as general as x, not the other way).
-        if (header_ge(ents, pool, tref_b, tref_x) && !header_ge(ents, pool, tref_x, tref_b)) best = x;
+        if (header_ge(ents, pool, tref_b, tref_x, fu) && !header_ge(ents, pool, tref_x, tref_b, fu)) best = x;
     }
     spec_parent[i] = best;
 }

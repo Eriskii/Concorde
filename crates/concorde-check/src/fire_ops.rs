@@ -98,7 +98,12 @@ impl Chk<'_> {
         let rr = self.resolve(bt);
         let is = self.shallow(it);
         let idx_class_int = self.is_infer(is) && self.ent(is)[2] == 1;
-        let (steps, _) = self.autoderef(bi, rr);
+        let (steps, stuck) = self.autoderef(bi, rr);
+        // `&_`: the autoderef chain ends in an unknown type (a projection still to normalize): decide later, as
+        // rustc's `structurally_resolve_type` on the base would have resolved it by now.
+        if stuck && self.phase == 0 {
+            return Fire::Wait;
+        }
         let t = self.ty[p.node as usize];
         for (si, &(s, _)) in steps.iter().enumerate() {
             let s = self.shallow(s);
@@ -265,7 +270,22 @@ impl Chk<'_> {
         let rv = self.fresh();
         let st = self.solve_trait(bi, tr, &[hl, rv], true);
         if st != Status::Ok {
+            // Several impls (`&u32: Mul<u32>` and `Mul<&u32>`): the right operand's type is the argument, and the
+            // obligation stays registered, as in rustc, so `&u32 * {integer}` selects `Mul<u32>` and binds the
+            // integer variable.
             self.unify(rv, r);
+            let l = self.s.tcx.intern_list(&[hl, rv]);
+            self.push(Pending {
+                kind: pk::OBLIG,
+                body: bi as u32,
+                node: NONE,
+                a: tr,
+                b: l,
+                c: 0,
+                seen: 0,
+                alive: true,
+            });
+            self.stats.created[pk::OBLIG as usize] += 1;
         }
         if cmp || assign {
             self.unify(t, if cmp { ty::BOOL } else { ty::UNIT });

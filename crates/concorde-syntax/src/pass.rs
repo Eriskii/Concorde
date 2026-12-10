@@ -101,7 +101,7 @@ impl Parser {
     ) -> Result<Pass, String> {
         Ok(Pass {
             uq: ctx.alloc_buffer::<[u32; 4]>(lim.unit_cap)?,
-            ctl: ctx.alloc_zeroed::<u32>(4)?,
+            ctl: ctx.alloc_zeroed::<u32>(5)?,
             lvl: ctx.alloc_buffer::<u32>(levels + 2)?,
             args: ctx.alloc_buffer::<u32>(3 * (levels + 1))?,
             uerr: ctx.alloc_buffer::<[u32; 2]>(lim.unit_cap)?,
@@ -300,6 +300,7 @@ impl Parser {
                 b.commit_and_wait()?
             };
             eprintln!("[profile] final plan + counts + scan + relocate {rest:.2} ms");
+            Self::check_fuel(pass)?;
             return Ok(init_ms + per_level.iter().sum::<f64>() + rest);
         }
         let b = ctx.begin_batch()?;
@@ -307,7 +308,17 @@ impl Parser {
         self.encode_levels(ctx, &b, pass, pool, inp, 0..=lim.levels);
         self.encode_counts(ctx, &b, pass, pool, prior, first_rec, n)?;
         self.encode_relocate(ctx, &b, pass, pool, &pass.ast, lim.nodes_cap);
-        b.commit_and_wait()
+        let ms = b.commit_and_wait()?;
+        Self::check_fuel(pass)?;
+        Ok(ms)
+    }
+
+    /// `Err` if a kernel loop of the pass ran out of fuel (`ctl[CTL_FUEL]`, GPU safety rule 0).
+    fn check_fuel(pass: &Pass) -> Result<(), String> {
+        match pass.ctl.as_slice()[4] {
+            0 => Ok(()),
+            n => Err(format!("concorde-syntax: {n} record chain walks ran out of fuel (syn_rec_pos)")),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

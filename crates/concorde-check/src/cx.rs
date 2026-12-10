@@ -234,6 +234,8 @@ pub struct Chk<'w> {
     /// 0 normal rounds; 1.. fallback phases (see `round`).
     pub phase: u8,
     pub const_seen: bool,
+    /// Variables of the const inference variables (`fresh_const`); unbound ones fall back to the error const.
+    pub const_vars: Vec<u32>,
     pub closure_count: FxMap<u32, u32>,
     pub closure_path: FxMap<u32, String>,
     pub probe_ambiguous: bool,
@@ -255,6 +257,9 @@ pub struct Chk<'w> {
     pub cl_expected: FxMap<u32, u8>,
     /// Block nodes of type `!` coerced to a known type: rustc records that type for the block (the tail is what diverges).
     pub never_to: FxMap<u32, u32>,
+    /// Targets of never-to-any coercions that were unknown then (rustc's diverging type variables): those still
+    /// unknown at the integer fallback become `()`.
+    pub diverging: Vec<u32>,
     /// Node -> the type a coercion site converts it to (lowering needs the target of an unsize or a never-to-any).
     pub coerce_to: FxMap<u32, u32>,
 }

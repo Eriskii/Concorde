@@ -266,6 +266,7 @@ impl<'a> Printer<'a> {
             }
             ck::PARAM => out.push_str(&self.names.sym(l[2])),
             ck::UNEVAL => out.push_str("{const ..}"),
+            ck::INFER => out.push('_'),
             _ => {
                 if l[1] != 0 {
                     out.push_str(&format!("{{unsupported:{}}}", err::NAMES.get(l[1] as usize).unwrap_or(&"?")));

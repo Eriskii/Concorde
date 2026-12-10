@@ -198,6 +198,8 @@ pub mod ck {
     pub const UNEVAL: u32 = 3;
     /// `[ERROR, reason, 0, 0]`
     pub const ERROR: u32 = 4;
+    /// `[INFER, variable, 0, 0]`: a const inference variable of the body checker (bound in its variable table).
+    pub const INFER: u32 = 5;
 }
 
 pub const INT_NAMES: [&str; 6] = ["i8", "i16", "i32", "i64", "i128", "isize"];

@@ -104,11 +104,19 @@ impl Chk<'_> {
             if self.node_kind(p.node) == k::E_BLOCK && !self.is_infer(to) && self.block_has_tail(p.node) {
                 self.never_to.insert(p.node, p.b);
             }
+            if self.is_unresolved_var(to) {
+                self.diverging.push(p.b);
+            }
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }
         if tk_ == tk::INFER {
-            if p.c == 1 && self.phase == 0 {
+            // A site that waits for its target (a closure body, a borrowed tuple element) waits only when the source
+            // could coerce to something else: a pointer, a fn item or closure (to a fn pointer), a box.
+            let may_coerce =
+                matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
+                    || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
+            if p.c == 1 && self.phase == 0 && may_coerce {
                 return Fire::Wait;
             }
             self.unify(from, to);
@@ -120,6 +128,11 @@ impl Chk<'_> {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
                 let m = tk_ == tk::REF_MUT;
                 let (sa, sb) = (self.shallow(a), self.shallow(b));
+                // `&?X` to `&dyn Trait` / `&[T]`: an unsize needs the source type (a projection still to normalize,
+                // `&metadata(ptr)`); unifying now would make the source `dyn Trait`.
+                if self.is_infer(sa) && matches!(self.kind(sb), tk::DYN | tk::SLICE) && self.phase == 0 {
+                    return Fire::Wait;
+                }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
                 if self.heads_compatible(sa, sb) && !arr_slice {
                     self.unify(a, b);

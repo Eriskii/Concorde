@@ -4,7 +4,7 @@
 
 use super::consts::LANG;
 use super::tcx::FxMap;
-use crate::consts::{NONE, dk};
+use crate::consts::NONE;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefInfo {
@@ -84,14 +84,18 @@ impl World {
         self.defs.get(d as usize).map_or(NONE, |x| x.parent)
     }
 
-    /// The def whose generics and where-clauses `d` extends (their parameters come first in `d`'s arguments): an
-    /// associated item's impl or trait, a variant's enum, a field's struct, union or variant. `NONE` for every other
-    /// def: a free item starts its generics afresh, also when it is declared inside a body (an `fn` inside a method
-    /// sees neither the method's nor the impl's parameters and where-clauses).
-    pub fn gen_parent(&self, d: u32) -> u32 {
-        match self.kind(d) {
-            dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST | dk::VARIANT | dk::FIELD => self.parent(d),
-            _ => NONE,
+    /// The parent whose generics and where-clauses `d` inherits: `NONE` at a module, and for an item declared in a
+    /// body (its parent is the fn, const or static that holds it), which sees nothing of the enclosing item (as in
+    /// rustc).
+    pub fn generics_parent(&self, d: u32) -> u32 {
+        use concorde_resolve::consts::dk;
+        let p = self.parent(d);
+        if p == NONE
+            || matches!(self.kind(p), dk::MOD | dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+        {
+            NONE
+        } else {
+            p
         }
     }
 

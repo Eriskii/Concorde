@@ -40,11 +40,30 @@ preparation (`concorde-check` `prep::records`). Std hello (`concorde scoreboard`
 from the GPU resolver; GPU 14 ms (+0.8 ms counting), the front's "body paths" stage about 20 ms.
 
 **Status (2026-12-10, agent "fixed").** Done: the body resolver under GPU safety rule 0 (twin, fuel and status words in
-every `concorde-resolve` kernel loop and in `concorde-ty`'s `node_alive`, staged first runs, equality test), body
-paths from the front in the driver and in `concorde-check`'s oracle example, the old CPU locals walk and query sets
-kept only for bodies without records (none on the std graph; `BodyBatch::cpu_resolved`). Next: the body resolver's
-GPU time (one thread per body is latency-bound; split the walk from the lookups: per body scopes, then one thread per
-path), fuel for the remaining `concorde-ty` header-kernel loops, hygiene of locals, glob imports in blocks.
+every `concorde-resolve` kernel loop, staged first runs, equality test), body paths from the front in the driver and in
+`concorde-check`'s oracle example, the old CPU locals walk and query sets kept only for bodies without records (none on
+the std graph; `BodyBatch::cpu_resolved`).
+
+**Status (2026-12-10, agent "fixed", second session).** Done: fuel in every loop of every `concorde-ty` kernel (75
+sites, budgets from per-site maxima measured with `CONCORDE_TY_FUEL_STATS=1`, exhaustion fails `lower_headers`;
+`concorde-ty/FORMAT.md` "Fuel", `tests/fuel.rs`), and the three unbounded loops left in the other crates' shaders
+(`syn_rec_pos` chain walk, expand's binding log chain, the lexer interner's CAS retry); the rest of their loops are
+bounded by constants, by monotonic indices to a fixed end, or by existing fuel. Front speed, by measured payoff:
+adapt builds the symbol index during the column copy (8.2 -> 6.3 ms), splice's expansion order uses a flat map and
+overlaps the node table fill (about -1 ms), the body resolver's dispatch order reads each size once (2-3.5 -> 0.7 ms
+before the first command buffer). Where the rest of the non-body front goes (std graph, temporary timers, under load):
+load is the per-level discovery barrier (level 4, the NEON `generated.rs` files, starts at about 16 ms because level
+3 must be sealed, and a worker parses each file right after walking it; 8 threads: 31 ms eager against 17 lazy);
+adapt is the 80 MB copy (5-6 ms, page faults included); item expansion is round 0 (expand 20 ms, parse 12, scan 3.5),
+already parallel; splice's two passes are throughput-bound (the biggest file is 164k of 2.5M nodes, below one
+thread's share), emitting each file once into rows was tried and is no faster (faulting in 80 MB); body paths is
+the GPU kernel (14 ms uncontended, the longest body's thread) plus two round trips. Next: the body resolver's GPU
+time (split the walk from the item lookups; the walk's binding decisions need the lookups of identifier patterns, and
+`nested_def` must be replicated exactly), a `Reserve` for the resolver's tables and the body resolver's output (made
+resident during the CPU bodies stage, which would also allow one command buffer for count and paths), loader
+discovery-first scheduling (needs per-file token memory instead of the worker's single bump), hygiene of locals,
+glob imports in blocks (scoreboard: 4,985 unresolved path queries of 386,782; 2,874 bodies "unsupported: unresolved
+path", 2,452 "checker: unresolved path").
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

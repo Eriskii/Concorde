@@ -29,12 +29,17 @@ impl<'w> Chk<'w> {
             };
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
-            if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
+            if b.ret_override != 0 {
+                ret = b.ret_override;
+            } else if matches!(w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) && sig != 0 {
                 ret = sig;
                 if s.tcx.flags(sig) & tf::HAS_PROJ != 0 {
                     let _p = prof::span(sp::NORMALIZE);
                     let sol = s.normalize(sig, env);
-                    if matches!(sol.ans.status, Status::Ok | Status::Rigid) && sol.ans.term != UNSET && sol.ans.term != 0 {
+                    if matches!(sol.ans.status, Status::Ok | Status::Rigid)
+                        && sol.ans.term != UNSET
+                        && sol.ans.term != 0
+                    {
                         ret = s.term(&sol);
                     }
                 }
@@ -57,7 +62,18 @@ impl<'w> Chk<'w> {
                 ret = norm(&mut s, l[l.len() - 1]);
             }
             let _ps = prof::span(sp::SCOPE);
-            let scope_traits = f.scope_traits.get(&f.module_of[def as usize]).cloned().unwrap_or_default();
+            let mut scope_traits = f.scope_traits.get(&f.module_of[def as usize]).cloned().unwrap_or_default();
+            // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
+            let mut o = def;
+            for _ in 0..16 {
+                if o == NONE || !matches!(w.kind(o), dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT) {
+                    break;
+                }
+                if let Some(ts) = f.body_traits.get(&o) {
+                    scope_traits.extend(ts.iter().copied().filter(|t| !scope_traits.contains(t)).collect::<Vec<_>>());
+                }
+                o = w.parent(o);
+            }
             let mut bound_traits = vec![];
             let mut d = def;
             for _ in 0..4 {
@@ -72,7 +88,7 @@ impl<'w> Chk<'w> {
                         bound_traits.push(pr.b);
                     }
                 }
-                d = w.gen_parent(d);
+                d = w.generics_parent(d);
             }
             // Supertraits.
             let mut i = 0;
@@ -124,6 +140,7 @@ impl<'w> Chk<'w> {
             has_break: vec![false; nn],
             phase: 0,
             const_seen: false,
+            const_vars: vec![],
             closure_count: FxMap::default(),
             closure_path: FxMap::default(),
             probe_ambiguous: false,
@@ -137,6 +154,7 @@ impl<'w> Chk<'w> {
             cap_copy: FxMap::default(),
             cl_expected: FxMap::default(),
             never_to: FxMap::default(),
+            diverging: vec![],
             coerce_to: FxMap::default(),
         }
     }
@@ -247,11 +265,23 @@ impl<'w> Chk<'w> {
         {
             let _p = prof::span(sp::FALLBACK);
             self.int_fallback();
+            // Diverging type variables fall back to `()` (rustc's fallback for edition 2021).
+            for v in std::mem::take(&mut self.diverging) {
+                if self.is_unresolved_var(v) {
+                    self.unify(v, ty::UNIT);
+                }
+            }
         }
         self.phase = 2;
         total += self.rounds();
         self.stats.fallback_phases = 2;
         self.stats.rounds_total = total;
+        // Const variables nothing determined are the error const again (no const inference beyond unification).
+        for v in std::mem::take(&mut self.const_vars) {
+            if self.inf.ivar[v as usize] == concorde_ty::consts::UNSET {
+                self.inf.ivar[v as usize] = self.error_const();
+            }
+        }
         for p in &self.pend {
             if p.alive {
                 self.stats.stuck[p.kind as usize] += 1;

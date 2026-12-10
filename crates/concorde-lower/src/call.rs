@@ -133,6 +133,10 @@ impl Fx<'_, '_, '_> {
             for &a in kids.iter().filter(|&&c| self.nk(c) != k::PATH_SEG).collect::<Vec<_>>() {
                 vals.push(self.expr_t(a)?);
             }
+            // rustc's `fn_span` of a method call starts at the method name.
+            if let Some(&seg) = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG) {
+                self.site = seg;
+            }
             return self.call_def(def, args, vals, ret);
         }
         let callee = kids[0];
@@ -244,23 +248,28 @@ impl Fx<'_, '_, '_> {
             return self.build_ctor(def, ret, &vals);
         }
         if self.cx.is_foreign(def) {
+            if self.cx.name_of(def) == "panic_impl" {
+                return self.panic_impl_call(&vals, ret);
+            }
+            if let Some(v) = self.allocator_shim(def, &vals, ret)? {
+                return Ok(v);
+            }
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
-        if path.starts_with("core::intrinsics::") {
-            return self.intrinsic(&path["core::intrinsics::".len()..], &args, vals, ret);
+        if let Some(name) = path.strip_prefix("core::intrinsics::") {
+            return self.intrinsic(name, &args, vals, ret);
         }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {
             Instance::Item { def: d, args: a } => {
-                if self.cx.f.krate.get(d as usize) != Some(&self.cx.user_krate) && self.cx.tkind(ret) == tk::NEVER {
-                    self.emit_panic_call();
-                    self.b.trap();
-                    self.b.block();
-                    return Ok(V::Zst);
-                }
                 if let Some(v) = self.special_item(d, &a, &vals, ret)? {
                     return Ok(v);
+                }
+                let mut vals = vals;
+                if self.cx.track_caller(d) {
+                    let loc = self.caller_arg()?;
+                    vals.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
                 }
                 let f = self.cx.func_id(self.b.m, Key::item(d, a));
                 self.emit_call(Target::Direct(f), &vals, ret)
@@ -275,7 +284,10 @@ impl Fx<'_, '_, '_> {
                 self.emit_call(Target::Indirect(fp), &v2, ret)
             }
             Instance::Shim { args: a, builtin, method } => self.shim_call(method, &a, builtin, vals, ret),
-            Instance::Unresolved(st, why) => Err(format!("cannot resolve {} ({st:?}, {why:?})", self.cx.path(def))),
+            Instance::Unresolved(st, why) => {
+                let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
+                Err(format!("cannot resolve {} <{}> ({st:?}, {why:?})", self.cx.path(def), a.join(", ")))
+            }
         }
     }
 
@@ -308,6 +320,28 @@ impl Fx<'_, '_, '_> {
             self.store_v(fp, v, &ftl);
         }
         Ok(self.load_v(p, &tl))
+    }
+
+    /// The allocator shim rustc generates when there is no `#[global_allocator]`: `__rust_alloc` and friends are
+    /// std's `__rdl_*`, `__rust_alloc_error_handler` is alloc's default handler (it prints the same message and
+    /// aborts), and `__rust_no_alloc_shim_is_unstable_v2` does nothing.
+    fn allocator_shim(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        let target = match self.cx.name_of(def).as_str() {
+            "__rust_no_alloc_shim_is_unstable_v2" => return Ok(Some(V::Zst)),
+            "__rust_alloc" => "std::alloc::__default_lib_allocator::__rdl_alloc",
+            "__rust_dealloc" => "std::alloc::__default_lib_allocator::__rdl_dealloc",
+            "__rust_realloc" => "std::alloc::__default_lib_allocator::__rdl_realloc",
+            "__rust_alloc_zeroed" => "std::alloc::__default_lib_allocator::__rdl_alloc_zeroed",
+            "__rust_alloc_error_handler" => "alloc::alloc::__alloc_error_handler::__rdl_alloc_error_handler",
+            _ => return Ok(None),
+        };
+        let Some(d) = self.cx.f.def(target) else {
+            return Err(format!(
+                "allocator shim: `{target}` not found (a program without std needs a `#[global_allocator]`)"
+            ));
+        };
+        let f = self.cx.func_id(self.b.m, Key::item(d, vec![]));
+        self.emit_call(Target::Direct(f), vals, ret).map(Some)
     }
 
     /// A C call through the GOT (AAPCS64 for scalars and pointers).
@@ -374,6 +408,12 @@ impl Fx<'_, '_, '_> {
             Key { kind: kind::CTOR, def, args }
         } else {
             match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
+                Instance::Item { def, .. } if self.cx.track_caller(def) => {
+                    return Err(format!(
+                        "fn pointer to the #[track_caller] fn {} (needs a reify shim)",
+                        self.cx.path(def)
+                    ));
+                }
                 Instance::Item { def, args } => Key::item(def, args),
                 other => return Err(format!("fn pointer to {other:?}")),
             }

@@ -2,6 +2,7 @@
 //! start, ending with the CPU solver's world. `cargo run --release -p concorde-front --example front_timing --
 //! [--lazy] [--library DIR] [--digest]` (`--lazy` leaves `core_arch` and `core_simd` out, for comparisons only;
 //! `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical). The Metal device is created by the boot constructor while the loader runs.
+//! With `CONCORDE_TY_FUEL_STATS=1` it also prints the loop maxima of the type stage's kernels (`concorde_ty::fuel`).
 
 use concorde_front::{Options, run};
 use concorde_resolve::consts::{slot, st};
@@ -87,6 +88,13 @@ fn main() {
     );
     if args.iter().any(|a| a == "--digest") {
         digest(&f);
+    }
+    if concorde_ty::FuelOpts::from_env().stats {
+        // `CONCORDE_TY_FUEL_STATS=1`: the most steps one thread took in each loop of the type stage's kernels.
+        println!(
+            "fuel: site, class, most steps, budget, margin\n{}",
+            concorde_ty::fuel::report(f.lowered.interner.fuel.as_slice())
+        );
     }
     let front_ms = f.timings.total;
     // The solver's world: the harness `Corpus` (buffers moved), the decoded defs, the tables.

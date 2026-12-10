@@ -155,7 +155,7 @@ impl Chk<'_> {
         let mut d = self.bi[bi].def;
         while d != NONE && v.len() < 6 {
             v.push(d);
-            d = self.w.gen_parent(d);
+            d = self.w.generics_parent(d);
         }
         v
     }

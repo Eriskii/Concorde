@@ -237,6 +237,8 @@ pub fn lower_all<'a>(
         panic_info: None,
         bodies: 0,
         check_ms: 0.0,
+        owners: None,
+        ext_funcs: vec![],
     };
     let mut st = Stats::default();
     let t0 = Instant::now();

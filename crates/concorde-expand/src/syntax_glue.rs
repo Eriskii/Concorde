@@ -126,3 +126,93 @@ impl PoolRef {
         }
     }
 }
+
+/// The batch parser on the GPU (`concorde_syntax::frags`), for the body leaves of `Expander::materialize_bodies`:
+/// the same results as `Syn` (its CPU twin), from one upload and a few command buffers for any number of units.
+pub struct GpuSyn<'a> {
+    pub ctx: &'a concorde_gpu::MetalContext,
+    pub parser: &'a concorde_syntax::parse::Parser,
+    /// Timings of the last call.
+    pub stats: concorde_syntax::frags::FragStats,
+}
+
+impl<'a> GpuSyn<'a> {
+    pub fn new(ctx: &'a concorde_gpu::MetalContext, parser: &'a concorde_syntax::parse::Parser) -> Self {
+        GpuSyn { ctx, parser, stats: Default::default() }
+    }
+
+    fn run(
+        &mut self,
+        t: &Toks,
+        lo: usize,
+        hi: usize,
+        starts: &[u32],
+        entries: &[u32],
+        deep: bool,
+    ) -> Result<Parsed, String> {
+        let rel: Vec<u32> = starts.iter().map(|&s| s.wrapping_sub(lo as u32)).collect();
+        let hi = hi.max(lo);
+        self.parse_cols(&t.kind[lo..hi], &t.flags[lo..hi], &t.aux[lo..hi], &rel, entries, deep)
+    }
+
+    /// Parses token columns (a copy of a staged range, say) cut at `starts` (relative, the first 0), piece `i` with
+    /// entry `entries[i]`; `deep` also parses every body below. Token indices in the result are relative.
+    pub fn parse_cols(
+        &mut self,
+        kind: &[u8],
+        flags: &[u8],
+        aux: &[u32],
+        starts: &[u32],
+        entries: &[u32],
+        deep: bool,
+    ) -> Result<Parsed, String> {
+        let empty =
+            Arena { head: vec![], parent: vec![], size: vec![], tok_lo: vec![], tok_hi: vec![], payload: vec![] };
+        if kind.is_empty() || starts.is_empty() {
+            return Ok(Parsed { arena: empty, errors: vec![] });
+        }
+        let inp = concorde_syntax::frags::FragInput { kind, flags, aux, starts, entries, deep };
+        let (res, st) = self.parser.parse_frags(self.ctx, &inp)?;
+        self.stats = st;
+        let a = &res.ast;
+        let n = a.n_nodes;
+        // Six columns out of shared memory, one thread each.
+        let srcs: [&[u32]; 6] = [
+            &a.head.as_slice()[..n],
+            &a.parent.as_slice()[..n],
+            &a.size.as_slice()[..n],
+            &a.tok_lo.as_slice()[..n],
+            &a.tok_hi.as_slice()[..n],
+            &a.payload.as_slice()[..n],
+        ];
+        let cols: Vec<Vec<u32>> = std::thread::scope(|s| {
+            let hs: Vec<_> = srcs.into_iter().map(|c| s.spawn(move || c.to_vec())).collect();
+            hs.into_iter().map(|h| h.join().expect("copy thread")).collect()
+        });
+        let mut it = cols.into_iter();
+        let mut next = || it.next().unwrap_or_default();
+        let arena =
+            Arena { head: next(), parent: next(), size: next(), tok_lo: next(), tok_hi: next(), payload: next() };
+        let errors =
+            res.errors.iter().map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() }).collect();
+        Ok(Parsed { arena, errors })
+    }
+}
+
+impl FragParser for GpuSyn<'_> {
+    fn parse_fragments(
+        &mut self,
+        t: &Toks,
+        lo: usize,
+        hi: usize,
+        starts: &[u32],
+        entries: &[u32],
+    ) -> Result<Parsed, String> {
+        self.run(t, lo, hi, starts, entries, true)
+    }
+
+    fn parse_items(&mut self, t: &Toks, lo: usize, hi: usize, starts: &[u32]) -> Result<Parsed, String> {
+        let entries = vec![crate::parse::ENTRY_FILE; starts.len()];
+        self.run(t, lo, hi, starts, &entries, false)
+    }
+}

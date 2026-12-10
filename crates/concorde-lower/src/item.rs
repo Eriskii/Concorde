@@ -112,7 +112,7 @@ impl Fx<'_, '_, '_> {
         let def = key.def;
         let adt = if cx.w.kind(def) == dk::VARIANT { cx.w.parent(def) } else { def };
         let t = cx.tcx().adt(adt, &key.args);
-        let tb = std::rc::Rc::new(concorde_check::typed::TypedBody::default());
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
         let mut fx = Fx::new(cx, m, fid, tb, key.args.clone());
         fx.ret_ty = t;
         let vi = fx.variant_of_def(def);
@@ -164,7 +164,7 @@ impl Fx<'_, '_, '_> {
 impl Fx<'_, '_, '_> {
     /// The program entry when there are statics: run their initializers (in discovery order), then the user's `main`.
     pub fn build_entry(cx: &mut Cx<'_>, m: &mut ModuleBuf, fid: FuncId, main: FuncId) -> R<()> {
-        let tb = std::rc::Rc::new(concorde_check::typed::TypedBody::default());
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let ps = fx.b.params(&[TY_I64, TY_I64]);
         fx.begin_body();

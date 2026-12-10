@@ -7,6 +7,7 @@ pub mod ast;
 pub mod bodies;
 pub mod classes;
 pub mod cpu;
+pub mod frags;
 pub mod grammar;
 pub mod isa;
 pub mod parse;
@@ -22,4 +23,38 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     tree::register(ctx)?;
     parse::register(ctx)?;
     concorde_gpu::compact::register(ctx)
+}
+
+/// The libraries `register` builds, with `'static` sources, for `concorde_gpu::boot_at_start!`: they compile on boot
+/// threads while the front half runs, and `register` then finds them declared. (The scan, ops and compaction
+/// libraries come with `concorde_gpu::all_specs`.)
+pub fn specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let header = leak(shaderdefs::header());
+    let parse_header = leak(format!("{}{}", shaderdefs::header(), parse::msl_defs()));
+    let src = |v: Vec<(&'static str, &'static str)>| -> &'static [(&'static str, &'static str)] {
+        Box::leak(v.into_boxed_slice())
+    };
+    vec![
+        concorde_gpu::LibrarySpec {
+            label: "concorde-syntax/tokens",
+            sources: src(vec![("header", header), ("tokens.metal", include_str!("../shaders/tokens.metal"))]),
+            kernels: tree::KERNELS,
+        },
+        concorde_gpu::LibrarySpec {
+            label: "concorde-syntax/parse",
+            sources: src(vec![
+                ("header", parse_header),
+                ("parse_look.metal", include_str!("../shaders/parse_look.metal")),
+                ("parse_split.metal", include_str!("../shaders/parse_split.metal")),
+                ("parse.metal", include_str!("../shaders/parse.metal")),
+            ]),
+            kernels: parse::KERNELS_PARSE,
+        },
+        concorde_gpu::LibrarySpec {
+            label: "concorde-syntax/arena",
+            sources: src(vec![("header", parse_header), ("arena.metal", include_str!("../shaders/arena.metal"))]),
+            kernels: parse::KERNELS_ARENA,
+        },
+    ]
 }

@@ -8,7 +8,6 @@ use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::ir::{Block, FuncId, ModuleBuf, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Base {
@@ -53,7 +52,7 @@ pub struct CloEnv {
 pub struct Fx<'c, 'a, 'm> {
     pub cx: &'c mut Cx<'a>,
     pub b: FuncBuilder<'m>,
-    pub tb: Rc<TypedBody>,
+    pub tb: std::sync::Arc<TypedBody>,
     pub args: Vec<u32>,
     pub locals: FxMap<u32, (Pl, u32)>,
     /// Binding node -> its drop flag.
@@ -78,7 +77,13 @@ pub struct Fx<'c, 'a, 'm> {
 pub const OUT_ARGS: u32 = 192;
 
 impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
-    pub fn new(cx: &'c mut Cx<'a>, m: &'m mut ModuleBuf, fid: FuncId, tb: Rc<TypedBody>, args: Vec<u32>) -> Self {
+    pub fn new(
+        cx: &'c mut Cx<'a>,
+        m: &'m mut ModuleBuf,
+        fid: FuncId,
+        tb: std::sync::Arc<TypedBody>,
+        args: Vec<u32>,
+    ) -> Self {
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
         let init_blk = b.new_block();
         let body_blk = b.new_block();

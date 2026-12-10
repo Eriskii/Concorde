@@ -1,6 +1,7 @@
 //! Lowering: typed bodies straight to codegen IR per instance (`docs/LOWER.md`), CPU-only, milestone M1.
 //!
-//! * `worklist`: the driver (roots, mono collection, trap stubs for what fails to lower).
+//! * `worklist`: the driver (roots, mono collection, trap stubs for what fails to lower); `shards` runs phase B on
+//!   several threads and `merge` joins their modules.
 //! * `cx`: global state (layouts, instance table, worklist, rodata).
 //! * `ty`: type queries over the solver's interner (substitution, normalization, layout classes, drop needs).
 //! * `fx`: per-function state (frame, places, loads and stores, scopes and drop flags).
@@ -26,11 +27,13 @@ pub mod inst;
 pub mod intrinsics;
 pub mod intrinsics_bits;
 pub mod item;
+pub mod merge;
 pub mod panic;
 pub mod pat;
 pub mod pat_bind;
 pub mod place;
 pub mod place_expr;
+pub mod shards;
 pub mod stmt;
 pub mod ty;
 pub mod worklist;

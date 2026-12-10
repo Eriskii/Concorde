@@ -12,7 +12,16 @@ mod pipeline;
 mod rss;
 mod score;
 
-concorde_gpu::boot_at_start!(concorde_front::specs);
+concorde_gpu::boot_at_start!(boot_specs);
+
+/// The front half's libraries plus the parser's (bodies are parsed on the GPU), built on boot threads.
+fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
+    let mut v = concorde_front::specs();
+    if !v.is_empty() {
+        v.extend(concorde_syntax::specs());
+    }
+    v
+}
 
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
 

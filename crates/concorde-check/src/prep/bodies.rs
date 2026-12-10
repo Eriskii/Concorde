@@ -9,6 +9,7 @@ use super::{PrepStats, Prepared, WorldRefs, dump_with_items, ms, prepare_world};
 use crate::ast::{Body, k};
 use crate::facts::Facts;
 use concorde_expand::driver::Expander;
+use concorde_expand::parse::FragParser;
 use concorde_expand::syntax_glue::Syn;
 use concorde_front::World;
 use concorde_resolve::consts::{NS_VALUE, dk, res};
@@ -25,7 +26,10 @@ pub const QUERY_CHUNK: usize = 1 << 18;
 /// Everything `prepare_batch` needs to find a fn's arena nodes again and parse more bodies (built once).
 pub struct BodySrc {
     pub fn_by_tok: HashMap<u32, u32>,
+    /// The CPU parser: macro outputs, and the bodies themselves when there is no GPU parser.
     pub syn: Syn,
+    /// The GPU parser for the batch of body leaves (`GpuSyn`); `CONCORDE_BODY_PARSE=cpu` leaves it out.
+    pub gpu: Option<concorde_syntax::parse::Parser>,
     pub n_file_toks: u32,
     pub base_len: u32,
 }
@@ -40,7 +44,12 @@ impl BodySrc {
             }
         }
         let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
-        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, n_file_toks, base_len: ex.src.base.len() as u32 })
+        let gpu = if std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
+            None
+        } else {
+            Some(concorde_syntax::parse::Parser::new(&w.ctx)?)
+        };
+        Ok(BodySrc { fn_by_tok, syn: Syn::new(8)?, gpu, n_file_toks, base_len: ex.src.base.len() as u32 })
     }
 }
 
@@ -78,6 +87,8 @@ pub struct BodyBatch {
     pub bodies_with_items: usize,
     /// Macro calls left unexpanded in the prepared bodies.
     pub unexpanded: usize,
+    /// GPU time of the body parse (0 when the CPU parsed).
+    pub parse_gpu_ms: f64,
     pub ms: Vec<(&'static str, f64)>,
 }
 
@@ -123,13 +134,37 @@ pub fn prepare_batch(
     out.ms.push(("pick [cpu]", ms(t)));
     progress(&format!("picked {} bodies of {} defs", picked.len(), defs.len()));
 
+    // Parse: copy (or transcribe) every body's tokens, parse them all in one call (the GPU, or its CPU twin), link
+    // the results under their leaves; then expand the macro calls found in them. (Overlapping the GPU parse of the
+    // plain copies with the transcription of the deferred bodies was measured: no gain, since the second GPU call
+    // pays its fixed costs again.)
     let t = Instant::now();
     let leaves: Vec<u32> = picked.iter().map(|p| p.2).collect();
     let n_diags = ex.diags.len();
-    let st = ex.expand_bodies(&mut src.syn, &leaves)?;
+    let first_seg = ex.arena.len();
+    let staged = ex.stage_bodies(&leaves)?;
+    out.ms.push(("stage tokens (transcribe deferred bodies) [cpu]", ms(t)));
+    let t = Instant::now();
+    let (lo, hi) = (staged.lo, staged.hi);
+    let parsed = match &src.gpu {
+        Some(gp) => {
+            let mut g = concorde_expand::syntax_glue::GpuSyn::new(w.ctx, gp);
+            let r = g.parse_fragments(&ex.toks, lo, hi, &staged.starts, &staged.entries)?;
+            out.parse_gpu_ms = g.stats.gpu_ms;
+            r
+        }
+        None => src.syn.parse_fragments(&ex.toks, lo, hi, &staged.starts, &staged.entries)?,
+    };
+    out.ms.push((if src.gpu.is_some() { "parse bodies [gpu]" } else { "parse bodies [cpu, parser pool]" }, ms(t)));
+    let t = Instant::now();
+    ex.attach_bodies(&staged, &parsed);
+    drop(parsed);
+    out.ms.push(("attach parsed bodies [cpu]", ms(t)));
+    let t = Instant::now();
+    let st = ex.expand_in_bodies(first_seg, &mut src.syn, Default::default())?;
     out.invocations = st.invocations;
-    out.ms.push(("parse+expand [cpu: parser pool, expander]", ms(t)));
-    progress(&format!("parse+expand {:.1} ms: {st:?}", ms(t)));
+    out.ms.push(("expand macro calls in bodies [cpu]", ms(t)));
+    progress(&format!("expand {:.1} ms: {st:?}", ms(t)));
 
     // Attribute the new diagnostics to bodies: parse errors name the leaf, failed expansions a node inside it.
     let t = Instant::now();
@@ -371,6 +406,7 @@ pub fn prepare(
     strips: &[String],
     want: &[String],
 ) -> Result<Prepared, String> {
+    concorde_syntax::register(&mut w.ctx)?;
     let dump = dump_with_items(&w.corpus, &w.resolved, &w.lowered, items);
     let mut p = prepare_world(w, &dump, strips);
     let mut st = PrepStats { wanted: want.len(), ..Default::default() };

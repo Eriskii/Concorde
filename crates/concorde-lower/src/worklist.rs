@@ -27,6 +27,11 @@ pub struct Opts {
     pub roots: Vec<u32>,
     /// Stub failures in the user crate too, instead of failing (for the scoreboard of a program that can't build yet).
     pub keep_going: bool,
+    /// Phase B runs in this many shards on as many threads (`shards`); 1 lowers everything on this thread. The
+    /// output depends on this number, not on timing.
+    pub shards: usize,
+    /// Threads that run the shards.
+    pub threads: usize,
 }
 
 /// What a lowered function is, for the counts.
@@ -83,7 +88,7 @@ fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
     })
 }
 
-fn class_of(cx: &Cx, key: &Key) -> usize {
+pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
     match key.kind {
         kind::ITEM if !key.args.is_empty() => class::INSTANCE,
         kind::ITEM if matches!(cx.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) => class::CONST,
@@ -95,7 +100,7 @@ fn class_of(cx: &Cx, key: &Key) -> usize {
 }
 
 /// Whether the instance's source is in the user crate (drop glue and shims are compiler-made: never).
-fn is_user(cx: &Cx, key: &Key) -> bool {
+pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
         kind::CLOSURE => match cx.sess.closures.get(&key.def) {
@@ -115,16 +120,16 @@ fn stub(m: &mut ModuleBuf, fid: FuncId) {
     b.finish();
 }
 
-struct Drain {
-    qi: usize,
-    statics_done: usize,
-    phase_a: bool,
-    stencils: StencilCheck,
+pub(crate) struct Drain {
+    pub qi: usize,
+    pub statics_done: usize,
+    pub phase_a: bool,
+    pub stencils: StencilCheck,
 }
 
 impl Drain {
     /// Lowers queued instances (and the initializers of newly referenced statics) until the queue is empty.
-    fn run(&mut self, cx: &mut Cx<'_>, m: &mut ModuleBuf, opts: &Opts, st: &mut Stats) -> R<()> {
+    pub(crate) fn run(&mut self, cx: &mut Cx<'_>, m: &mut ModuleBuf, opts: &Opts, st: &mut Stats) -> R<()> {
         loop {
             while self.qi < cx.queue.len() {
                 let key = cx.queue[self.qi].clone();
@@ -228,12 +233,18 @@ pub fn lower_all<'a>(
     st.reach_funcs = cx.queue.len();
     st.reach_statics = cx.static_list.len();
     dr.phase_a = false;
-    for &d in &opts.roots {
-        let f = cx.func_id(&mut m, Key::item(d, vec![]));
-        st.root_fids.push(f.0);
-    }
-    dr.run(&mut cx, &mut m, opts, &mut st)?;
-    st.all_statics = cx.static_list.len();
+    let shard_names = match env.ctx {
+        Some(ctx) if opts.shards > 1 => crate::shards::phase_b(&mut cx, &mut m, env.dump, ctx, opts, &mut st)?,
+        _ => {
+            for &d in &opts.roots {
+                let f = cx.func_id(&mut m, Key::item(d, vec![]));
+                st.root_fids.push(f.0);
+            }
+            dr.run(&mut cx, &mut m, opts, &mut st)?;
+            st.all_statics = cx.static_list.len();
+            vec![]
+        }
+    };
     if st.reach_statics > 0 {
         // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
         let all = std::mem::take(&mut cx.static_list);
@@ -260,6 +271,10 @@ pub fn lower_all<'a>(
         names[f as usize] = describe(&cx, &k);
         user[f as usize] = is_user(&cx, &k);
     }
+    for (f, name, u) in shard_names {
+        names[f as usize] = name;
+        user[f as usize] = u;
+    }
     st.names = names;
     st.user = user;
     st.stages.push(("  of which: names for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
@@ -269,7 +284,7 @@ pub fn lower_all<'a>(
     Ok((m, st))
 }
 
-fn describe(cx: &Cx, key: &Key) -> String {
+pub(crate) fn describe(cx: &Cx, key: &Key) -> String {
     match key.kind {
         kind::DROP => format!("drop glue #{}", key.def),
         kind::CLOSURE => format!("closure #{}", key.def),

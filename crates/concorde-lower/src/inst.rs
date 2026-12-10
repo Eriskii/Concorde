@@ -37,4 +37,6 @@ pub struct Env<'a> {
     pub dump: &'a Dump<'a>,
     pub tcx: Tcx,
     pub user_krate: u32,
+    /// For the modules of parallel phase-B shards (`Opts::shards`); without it phase B runs on this thread.
+    pub ctx: Option<&'a concorde_gpu::MetalContext>,
 }

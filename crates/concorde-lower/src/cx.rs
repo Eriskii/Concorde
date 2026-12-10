@@ -49,7 +49,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
-    pub fn body_of(&mut self, def: u32) -> R<Rc<TypedBody>> {
+    pub fn body_of(&mut self, def: u32) -> R<std::sync::Arc<TypedBody>> {
         if !self.sess.typed.contains_key(&def) {
             let t = std::time::Instant::now();
             let tcx = &mut self.lc.tcx.solver.tcx;

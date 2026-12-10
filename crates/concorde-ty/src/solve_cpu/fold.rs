@@ -403,16 +403,22 @@ impl Tcx {
         if self.arg_flags(t) & tf::HAS_INFER == 0 {
             return t;
         }
-        // A variable bound (through a chain) to a type without variables needs no fold: the same answer.
+        // A variable bound (through a chain) to a type without variables, or to an unbound variable, needs no fold: the
+        // same answer (the fold stops at an unbound variable, which has no kids).
         if t & CONST_TAG == 0 {
             let mut x = t;
+            let mut unbound = false;
             for _ in 0..64 {
-                match self.as_infer(x).and_then(|(v, _)| vt.get(v as usize)) {
-                    Some(&b) if b != UNSET => x = b,
-                    _ => break,
+                match self.as_infer(x).map(|(v, _)| vt.get(v as usize).copied().unwrap_or(UNSET)) {
+                    Some(b) if b != UNSET => x = b,
+                    Some(_) => {
+                        unbound = true;
+                        break;
+                    }
+                    None => break,
                 }
             }
-            if x != t && self.arg_flags(x) & tf::HAS_INFER == 0 {
+            if unbound || (x != t && self.arg_flags(x) & tf::HAS_INFER == 0) {
                 return x;
             }
         }
@@ -468,5 +474,22 @@ mod tests {
         let out = t.subst(arr, &[u, five]);
         assert_eq!(t.ent(out)[2], five & !CONST_TAG);
         assert_eq!(t.subst(CONST_TAG | n, &[u, var]), t.error_const());
+    }
+
+    /// `resolve`'s shortcuts (a chain ending at a type without variables, or at an unbound variable) give the fold's
+    /// answer, and a structural type still folds.
+    #[test]
+    fn resolve_shortcuts_agree_with_the_fold() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let u = t.mk(tk::ADT, 7, 0);
+        let v: Vec<u32> = (0..4).map(|i| t.infer(i, 0)).collect();
+        let r = t.mk(tk::REF, v[3], 0);
+        let ru = t.mk(tk::REF, u, 0);
+        // ?0 -> ?1 -> ?2 (unbound); ?3 -> u.
+        let vt = [v[1], v[2], UNSET, u];
+        for (x, want) in [(v[0], v[2]), (v[2], v[2]), (v[3], u), (r, ru)] {
+            assert_eq!(t.resolve(x, &vt), want);
+            assert_eq!(t.fold(x, &mut Resolve { vt: &vt }), want);
+        }
     }
 }

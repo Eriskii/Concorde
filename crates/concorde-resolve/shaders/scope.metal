@@ -71,12 +71,15 @@ inline bool block_has_scope_items(thread const Arena& a, uint blk, thread uint& 
     return false;
 }
 
-// `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none.
+// `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none. With
+// `glob`, the glob leaves instead (`use super::*;` in a body): `name` looked up in the container their path names (a
+// block's explicit names come first, then its globs, then the blocks around). Twin: `twin::scope::block_use`.
 __attribute__((noinline)) uint block_use(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns,
-    uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg,
-    thread uint& ovf
+    bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate,
+    uint has_hyg, thread uint& ovf
 ) {
+    uint want = glob ? A_F_GLOB : 0u;
     uint end = blk + a.size[blk];
     uint fo = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
@@ -86,7 +89,7 @@ __attribute__((noinline)) uint block_use(
         uint fi = 0u;
         for (uint lf = c + 1u; lf < uend; lf++) {
             if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
-            if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != 0u) continue;
+            if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != want) continue;
             uint chain[CHAIN_MAX];
             uint use_node;
             uint depth = tree_chain(a, lf, chain, use_node);
@@ -103,6 +106,15 @@ __attribute__((noinline)) uint block_use(
             }
             if (cnt >= 2u && sw[cnt - 1u] == SEG_SELF_MOD && (flags_of(a.head[lf]) & A_F_GLOB) == 0u) cnt--;
             if (cnt == 0u) continue;
+            if (glob) {
+                PathOut g = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_TYPE, ed, ovf);
+                if (g.rest != 0u || res_class(g.res) != RC_DEF) continue;
+                uint cont = t.d1[res_payload(g.res)].y;
+                if (cont == NONE) continue;
+                Look l = look_in(t, cont, ns, name, NONE, uint3(NONE, NONE, NONE), m, ovf);
+                if (l.status == LK_FOUND && l.res != 0u && l.res != ABSENT && res_class(l.res) != RC_ERR) return l.res;
+                continue;
+            }
             uint alias = a.payload[lf];
             uint bound = (alias != NONE) ? alias : sw[cnt - 1u];
             if (bound != name || alias == SYM_UNDERSCORE) continue;
@@ -185,7 +197,11 @@ __attribute__((noinline)) uint scope_first(
     for (uint r = nb; r > 0u && first == 0u; r--) {
         first = block_item(a, d0, n_defs, blocks[r - 1u], w0, ns0, ovf);
         if (first == 0u)
-            first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
+            first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, false, d, m, cr, ed, tok_ctx, ctx_crate, hy,
+                              ovf);
+        if (first == 0u)
+            first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, true, d, m, cr, ed, tok_ctx, ctx_crate, hy,
+                              ovf);
     }
     if (first == 0u && single_ty) {
         // A const item or const parameter used as a generic argument.

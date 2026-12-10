@@ -3,12 +3,12 @@
 //! words.
 
 use super::bodies::{is_def_kind, kk};
-use super::look::Tab;
+use super::look::{LK_FOUND, Tab};
 use super::paths::{
     Arena, PATH_MAX_SEGS, PathOut, def_of_node0, first_named, resolve_qself, resolve_segs, resolve_tail, seg_word,
 };
 use super::{Meter, class};
-use crate::consts::{NONE, NS_TYPE, NS_VALUE, fuel, ovf, pf, res, seg};
+use crate::consts::{ABSENT, NONE, NS_TYPE, NS_VALUE, fuel, ovf, pf, res, seg};
 use concorde_lex::sym;
 use concorde_syntax::ast as k;
 
@@ -175,6 +175,8 @@ fn tree_chain(a: &Arena<'_>, leaf: u32, chain: &mut [u32; CHAIN_MAX]) -> usize {
 }
 
 /// `block_use`: the `use` leaf of block `blk` that binds `name`, resolved as a path in the owner's scope; 0 if none.
+/// With `glob`, the glob leaves instead (`use super::*;` in a body): `name` looked up in the container their path names
+/// (a block's explicit names come first, then its globs, then the blocks around).
 fn block_use(
     t: &Tab<'_>,
     a: &Arena<'_>,
@@ -182,6 +184,7 @@ fn block_use(
     blk: u32,
     name: u32,
     ns: u32,
+    glob: bool,
     d: u32,
     mm: u32,
     cr: u32,
@@ -214,7 +217,8 @@ fn block_use(
             }
             let leaf = lf;
             lf += 1;
-            if a.kind(leaf) != kk(k::USE_TREE) || a.flags(leaf) & (k::F_GROUP | k::F_GLOB) != 0 {
+            let want = if glob { k::F_GLOB } else { 0 };
+            if a.kind(leaf) != kk(k::USE_TREE) || a.flags(leaf) & (k::F_GROUP | k::F_GLOB) != want {
                 continue;
             }
             let mut chain = [0u32; CHAIN_MAX];
@@ -241,6 +245,23 @@ fn block_use(
                 cnt -= 1;
             }
             if cnt == 0 {
+                continue;
+            }
+            if glob {
+                let p = resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, NS_TYPE, ed, o, m);
+                if p.rest != 0 || res::class(p.res) != res::DEF {
+                    continue;
+                }
+                let cont = t.d1[res::payload(p.res) as usize][1];
+                if cont == NONE {
+                    continue;
+                }
+                let l = t.look_in(cont, ns, name, NONE, [NONE; 3], mm, o, m);
+                if l.status == LK_FOUND && l.res != 0 && l.res != ABSENT && res::class(l.res) != res::ERR {
+                    r = l.res;
+                    m.note(class::KIDS, fi);
+                    break 'items;
+                }
                 continue;
             }
             let alias = a.payload[leaf as usize];
@@ -393,7 +414,10 @@ fn scope_first(
     while r > 0 && first == 0 {
         first = block_item(a, d0, blocks[r - 1], w0, ns0, o, m);
         if first == 0 {
-            first = block_use(t, a, d0, blocks[r - 1], w0, ns0, d, mm, cr, ed, o, m);
+            first = block_use(t, a, d0, blocks[r - 1], w0, ns0, false, d, mm, cr, ed, o, m);
+        }
+        if first == 0 {
+            first = block_use(t, a, d0, blocks[r - 1], w0, ns0, true, d, mm, cr, ed, o, m);
         }
         r -= 1;
     }

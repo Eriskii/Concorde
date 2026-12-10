@@ -251,3 +251,20 @@ fn items_of_extern_blocks_in_a_block() {
     assert!(b.get("S", 0).ends_with("S"), "{}", b.get("S", 0));
     assert_eq!(b.get("ext", 1), "none", "not outside the block");
 }
+
+#[test]
+fn glob_imports_in_blocks() {
+    let b = bodies(&format!(
+        "{PRELUDE} pub enum E {{ A, B }} pub fn free() {{}}
+        fn f(e: E) -> u8 {{
+            use crate::m::*;
+            free(); let _x: Item;
+            {{ use E::*; match e {{ A => 0, B => 1 }} }}
+        }}
+        fn g() {{ let _y: Item; }}"
+    ));
+    assert_eq!(b.get("free", 0), "fn t::m::free", "the block's glob comes before the module's own `free`");
+    assert_eq!(b.get("Item", 0), "struct t::m::Item");
+    assert_eq!(b.pat("A", 0), "variant t::E::A", "a unit variant through a glob in the block, not a binding");
+    assert_eq!(b.get("Item", 1), "none", "not outside the block");
+}

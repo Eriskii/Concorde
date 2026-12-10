@@ -115,10 +115,12 @@ __attribute__((noinline)) PathOut resolve_tail(
         cur = (res_class(res) == RC_DEF) ? t.d1[res_payload(res)].y : NONE;
         i++;
     }
-    // A path to a module in type position, written with a primitive type's name, is the primitive (`use crate::str;`
-    // does not hide `str`); so is a failed path starting with one.
-    if (o.rest == 0u && res_class(res) == RC_DEF && def_kind_of(d0[res_payload(res)]) == DK_MOD && sw[0] < SEG_SPECIAL
-        && ns_last == NS_TYPE) {
+    // rustc's primitive fallback (`resolve_qpath`): a path to a module in type position, or a failed path in type
+    // position or of several segments, whose first segment is a primitive type's name is that primitive (`use
+    // crate::str;` does not hide `str`; `char::is_whitespace` with core's module `char` in scope).
+    bool to_mod = o.rest == 0u && res_class(res) == RC_DEF && def_kind_of(d0[res_payload(res)]) == DK_MOD;
+    bool failed = (o.flags & PF_UNRESOLVED) != 0u;
+    if (sw[0] < SEG_SPECIAL && ((to_mod && ns_last == NS_TYPE) || (failed && (ns_last == NS_TYPE || n > 1u)))) {
         uint pr = prim_of(t, sw[0]);
         if (pr != 0u) { res = pr; o.rest = n - 1u; o.flags &= ~PF_UNRESOLVED; }
     }

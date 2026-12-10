@@ -337,3 +337,15 @@ fn body_kernels_equal_the_twin_on_a_small_crate() {
     assert_eq!(g.recs, tw.recs);
     assert_eq!(g.status, tw.status);
 }
+
+#[test]
+fn a_failed_path_through_a_module_named_like_a_primitive_is_the_primitive() {
+    // rustc's fallback: core's `mod char` is in scope, `char::is_whitespace` is the inherent fn of the type.
+    let b = bodies(&format!(
+        "{PRELUDE} pub mod char {{ pub fn helper() {{}} }}
+        fn f() {{ char::is_whitespace; char::helper(); let _c: char; }}"
+    ));
+    assert_eq!(b.get("char::is_whitespace", 0), "prim char +1");
+    assert_eq!(b.get("char::helper", 0), "fn t::char::helper", "found in the module: the module's");
+    assert_eq!(b.get("char", 0), "prim char");
+}

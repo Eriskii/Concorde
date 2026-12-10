@@ -317,12 +317,12 @@ pub fn resolve_tail(
         cur = if res::class(r) == res::DEF { t.d1[res::payload(r) as usize][1] } else { NONE };
         i += 1;
     }
-    if out.rest == 0
-        && res::class(r) == res::DEF
-        && def_kind_of(d0[res::payload(r) as usize]) == dk::MOD
-        && sw[0] < seg::SPECIAL
-        && ns_last == NS_TYPE
-    {
+    // rustc's primitive fallback (`resolve_qpath`): a path to a module in type position, or a failed path in type
+    // position or of several segments, whose first segment is a primitive type's name is that primitive (`use
+    // crate::str;` does not hide `str`; `char::is_whitespace` with core's module `char` in scope).
+    let to_mod = out.rest == 0 && res::class(r) == res::DEF && def_kind_of(d0[res::payload(r) as usize]) == dk::MOD;
+    let failed = out.flags & pf::UNRESOLVED != 0;
+    if sw[0] < seg::SPECIAL && ((to_mod && ns_last == NS_TYPE) || (failed && (ns_last == NS_TYPE || n > 1))) {
         let pr = t.prim_of(sw[0]);
         if pr != 0 {
             r = pr;

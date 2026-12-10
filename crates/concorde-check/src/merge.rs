@@ -213,12 +213,13 @@ pub struct Import<'a> {
     pub dst: &'a mut Tcx,
     base: Base,
     next_closure: u32,
+    closure_base: u32,
 }
 
 impl<'a> Import<'a> {
     /// `closure_base`: the first def number renumbered closures get (past every real def).
     pub fn new(dst: &'a mut Tcx, base: Base, closure_base: u32) -> Import<'a> {
-        Import { dst, base, next_closure: closure_base }
+        Import { dst, base, next_closure: closure_base, closure_base }
     }
 
     pub fn chunk(&mut self, d: &Delta) -> Map {
@@ -261,7 +262,17 @@ impl<'a> Import<'a> {
             tk::TUPLE | tk::FN_PTR | tk::DYN => (self.list(d, m, a), b),
             tk::ARRAY => (self.ty(d, m, a), self.list(d, m, b)),
             tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => (self.ty(d, m, a), b),
-            tk::CLOSURE => (m.closures.get(&a).copied().unwrap_or(a), self.list(d, m, b)),
+            // A closure type whose stand-in def the chunk did not list (a closure of a body that gave up) is
+            // renumbered too, on first use: the process-wide numbers depend on thread timing.
+            tk::CLOSURE if a >= self.closure_base => {
+                let next = &mut self.next_closure;
+                let a = *m.closures.entry(a).or_insert_with(|| {
+                    *next += 1;
+                    *next - 1
+                });
+                (a, self.list(d, m, b))
+            }
+            tk::CLOSURE => (a, self.list(d, m, b)),
             tk::FN_DEF | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
                 (a, self.list(d, m, b))
             }

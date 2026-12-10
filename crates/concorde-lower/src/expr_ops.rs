@@ -113,6 +113,9 @@ impl Fx<'_, '_, '_> {
             return Ok(V::Sc(d, fty));
         }
         let (ty, signed) = self.tint(lt).ok_or_else(|| format!("arithmetic on {}", self.cx.show(lt)))?;
+        if ty == TY_I128 && matches!(op, k::B_ADD | k::B_SUB | k::B_MUL | k::B_DIV | k::B_REM) {
+            return self.arith128(op, signed, l, r);
+        }
         let d = self.tmp(ty);
         match op {
             k::B_ADD | k::B_SUB | k::B_MUL if ty != TY_I128 => {
@@ -135,13 +138,7 @@ impl Fx<'_, '_, '_> {
                 self.b.jmp_nz(p + tsize(ty), pb);
                 self.b.copy(ty, d, p);
             }
-            k::B_ADD => self.b.bin(OP_ADD, ty, d, l, r),
-            k::B_SUB => self.b.bin(OP_SUB, ty, d, l, r),
-            k::B_MUL => self.b.bin(OP_MUL, ty, d, l, r),
             k::B_DIV | k::B_REM => {
-                if ty == TY_I128 {
-                    return Err("128-bit division is not supported yet".into());
-                }
                 let zero = self.konst(ty, 0);
                 let div = op == k::B_DIV;
                 let lang =
@@ -181,6 +178,10 @@ impl Fx<'_, '_, '_> {
                     };
                     let pb = self.panic_block(lang, &[]);
                     self.b.jmp_cmp(OP_JMP_ULT, rty, lim, r, pb);
+                }
+                if ty == TY_I128 {
+                    let v = self.shift128(op == k::B_SHL, signed, l, r, rty);
+                    return Ok(V::Sc(v, ty));
                 }
                 let r2 = if rty == TY_I128 {
                     self.int_conv(r, rty, TY_I64, false)

@@ -199,7 +199,16 @@ impl Folder for Subst<'_> {
         if t & CONST_TAG != 0 {
             let l = tcx.list(t & !CONST_TAG);
             return match l[0] {
-                ck::PARAM if (l[1] as usize) < self.args.len() => Fold::Replace(self.args[l[1] as usize]),
+                ck::PARAM if (l[1] as usize) < self.args.len() => match self.args[l[1] as usize] {
+                    UNSET => Fold::Keep,
+                    a if a & CONST_TAG != 0 => Fold::Replace(a),
+                    // The solver's fresh (type) variable for an impl parameter: in a const position it becomes the
+                    // const variable of the same slot (an array length's list id must stay a const).
+                    a => match tcx.as_infer(a) {
+                        Some((v, _)) => Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, v, ck::LOCAL, 0])),
+                        None => Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::ERROR, ck::UNBOUND_PARAM, 0, 0])),
+                    },
+                },
                 _ => Fold::Keep,
             };
         }
@@ -226,6 +235,13 @@ impl Folder for Canon {
     }
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if t & CONST_TAG != 0 {
+            // A candidate's const variable does not travel into nested goals: it matches anything there.
+            if let [ck::INFER, _, ck::LOCAL, ..] = *tcx.list(t & !CONST_TAG) {
+                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::ERROR, ck::UNBOUND_PARAM, 0, 0]));
+            }
+            return Fold::Keep;
+        }
         if let Some((v, class)) = tcx.as_infer(t) {
             let k = match self.vars.iter().position(|&x| x == v) {
                 Some(k) => k,
@@ -241,9 +257,12 @@ impl Folder for Canon {
     }
 }
 
-/// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains.
+/// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains. `consts`: the table is
+/// the body checker's, whose const variables it binds too; otherwise it is a solver candidate's, which binds its
+/// own (`LOCAL`) const variables.
 pub struct Resolve<'a> {
     pub vt: &'a [u32],
+    pub consts: bool,
 }
 
 impl Folder for Resolve<'_> {
@@ -253,21 +272,19 @@ impl Folder for Resolve<'_> {
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
         let v = if t & CONST_TAG != 0 {
-            match tcx.list(t & !CONST_TAG) {
-                &[ck::INFER, v, ..] => Some(v),
+            match *tcx.list(t & !CONST_TAG) {
+                // The checker's variables for the checker, the candidate's for the solver.
+                [ck::INFER, v, m, ..] if (m == ck::LOCAL) != self.consts => Some(v),
+                [ck::INFER, v] if self.consts => Some(v),
                 _ => None,
             }
         } else {
             tcx.as_infer(t).map(|x| x.0)
         };
-        if let Some(v) = v {
-            if let Some(&b) = self.vt.get(v as usize) {
-                if b != UNSET {
-                    return Fold::Again(b);
-                }
-            }
+        match v.and_then(|v| self.vt.get(v as usize)) {
+            Some(&b) if b != UNSET => Fold::Again(b),
+            _ => Fold::Keep,
         }
-        Fold::Keep
     }
 }
 
@@ -325,7 +342,12 @@ impl Tcx {
     }
 
     pub fn resolve(&mut self, t: u32, vt: &[u32]) -> u32 {
-        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt }) }
+        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt, consts: false }) }
+    }
+
+    /// `resolve` for the body checker: its const variables are bound in the same table.
+    pub fn resolve_all(&mut self, t: u32, vt: &[u32]) -> u32 {
+        if self.arg_flags(t) & tf::HAS_INFER == 0 { t } else { self.fold(t, &mut Resolve { vt, consts: true }) }
     }
 
     /// Whether `t` mentions a node satisfying `pred` (iterative walk; descends only where `mask` flags are set).

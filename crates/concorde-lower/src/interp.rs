@@ -566,6 +566,21 @@ impl<'m> Interp<'m> {
                 }
                 self.s.x[0] = r as u64;
             }
+            "___udivti3" | "___umodti3" | "___divti3" | "___modti3" => {
+                let a = self.s.x[0] as u128 | (self.s.x[1] as u128) << 64;
+                let b = self.s.x[2] as u128 | (self.s.x[3] as u128) << 64;
+                let r: u128 = match name.as_str() {
+                    "___udivti3" | "___umodti3" | "___divti3" | "___modti3" if b == 0 => {
+                        return Err("const eval: 128-bit division by zero".into());
+                    }
+                    "___udivti3" => a / b,
+                    "___umodti3" => a % b,
+                    "___divti3" => (a as i128).wrapping_div(b as i128) as u128,
+                    _ => (a as i128).wrapping_rem(b as i128) as u128,
+                };
+                self.s.x[0] = r as u64;
+                self.s.x[1] = (r >> 64) as u64;
+            }
             _ => return Err(format!("const eval: call of `{name}`")),
         }
         Ok(())

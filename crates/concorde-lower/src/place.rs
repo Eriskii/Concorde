@@ -48,6 +48,10 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn konst(&mut self, ty: u8, v: u64) -> Slot {
+        // The IR's `Const` has no 128-bit form.
+        if ty == TY_I128 {
+            return self.konst128(v as u128);
+        }
         self.b.konst_new(ty, v)
     }
 

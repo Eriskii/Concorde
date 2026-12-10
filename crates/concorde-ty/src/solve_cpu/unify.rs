@@ -165,6 +165,20 @@ fn run(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState) -> bool {
                 }
                 continue;
             }
+            // A candidate's const variable: bound in the table like a type variable.
+            let local = |c: &[u32]| match *c {
+                [ck::INFER, v, ck::LOCAL, ..] => Some(v as usize),
+                _ => None,
+            };
+            if let Some(v) = local(pc).or(local(tc)) {
+                let other = if local(pc) == Some(v) { t } else { p };
+                match st.ivar.get(v).copied() {
+                    Some(UNSET) => st.ivar[v] = other,
+                    Some(b) if b != other => stack.push((b, other, Mode::Tgt)),
+                    _ => {}
+                }
+                continue;
+            }
             // The checker's const variables are not canonicalized: they match anything here, as errors do.
             if [pc[0], tc[0]].iter().any(|&k| matches!(k, ck::ERROR | ck::UNEVAL | ck::INFER)) {
                 continue;

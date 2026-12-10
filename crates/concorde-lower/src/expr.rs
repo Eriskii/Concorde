@@ -243,10 +243,9 @@ impl Fx<'_, '_, '_> {
         match a {
             Adj::Deref { overloaded: false } => {
                 // The pseudo-step of an array receiver towards its slice (the `Unsize` that follows does the work).
-                if let St::P(_, t) | St::Vl(_, t) = st {
-                    if self.cx.tkind(t) == tk::ARRAY {
-                        return Ok(st);
-                    }
+                let (St::P(_, t) | St::Vl(_, t)) = st;
+                if self.cx.tkind(t) == tk::ARRAY {
+                    return Ok(st);
                 }
                 let (v, t) = self.state_value(st, None)?;
                 let Some(pt) = self.cx.pointee(t) else { return Err(format!("deref of {}", self.cx.show(t))) };

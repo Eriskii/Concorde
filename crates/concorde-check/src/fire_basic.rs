@@ -108,7 +108,12 @@ impl Chk<'_> {
             return Fire::Done;
         }
         if tk_ == tk::INFER {
-            if p.c == 1 && self.phase == 0 {
+            // A site that waits for its target (a closure body, a borrowed tuple element) waits only when the source
+            // could coerce to something else: a pointer, a fn item or closure (to a fn pointer), a box.
+            let may_coerce =
+                matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
+                    || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
+            if p.c == 1 && self.phase == 0 && may_coerce {
                 return Fire::Wait;
             }
             self.unify(from, to);

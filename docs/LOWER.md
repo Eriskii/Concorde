@@ -126,13 +126,25 @@ type the oracle's mono items use. Add it.
   evaluated by lowering the initializer (and its callees) into a scratch module and running it with a CPU IR
   interpreter. `mono` replaces such lengths by their values. Const parameters used as values read the instance's
   arguments.
+- **128-bit integers** (`wide.rs`): add/subtract/multiply with their overflow checks on 64-bit limbs, division and
+  remainder through libSystem's `__udivti3`/`__umodti3`/`__divti3`/`__modti3` (it has no `__muloti4` or 128-bit
+  shift helpers), shifts on halves, constants as two words, literals re-read from their tokens (the flat body keeps
+  64 bits). The interpreter emulates the four libcalls. `carrying_mul_add` for all widths.
+- **Patterns:** the field patterns of a tuple-struct pattern are all children after its path, so a field pattern that
+  is itself a path (`Some(Align::Left)`) is tested (it was skipped, so every `Some(_)` arm matched).
+- **NEON:** the driver loads `core_arch` (`Options::lazy = false`); `simd.rs` lowers `core::intrinsics::simd`
+  lane by lane (arithmetic, bit ops, compares, reductions).
+- **Large frames:** a function with more than 4 KiB of slots is lowered again with a pool for narrow slots and
+  overflow pairs (`FuncBuilder::reserve_small`); objects over 16 bytes live in a far frame area addressed by
+  `FrameAddr`.
 
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,
   `align_of`, `transmute`, `copy_nonoverlapping`/`copy`/`write_bytes` via `memcpy`/`memmove`/`memset`, `offset`,
   `ctpop`/`ctlz`/`cttz`/`bswap`/`bitreverse`, wrapping/checked/saturating arithmetic, `discriminant_value`,
-  `needs_drop`, `type_id`, `type_name`, `abort`, `unreachable`, `assume`, `likely`, `black_box`, and
+  `needs_drop`, `type_id`, `type_name`, `compare_bytes` (`memcmp`), `slice_get_unchecked`, `abort`, `unreachable`,
+  `assume`, `likely`, `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
 - **Atomics:** done in concorde-codegen (2026-12-09). LSE load/store/xchg/cas/fetch-ops for I8..I64, PTR and I128

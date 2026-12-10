@@ -35,7 +35,7 @@ impl<'m> FuncBuilder<'m> {
         self.small = (base, base + n.max(32));
     }
 
-    fn from_small(&mut self, size: u32, align: u32) -> Option<Slot> {
+    fn take_small(&mut self, size: u32, align: u32) -> Option<Slot> {
         let off = (self.small.0 + align - 1) & !(align - 1);
         if off + size <= self.small.1 {
             self.small.0 = off + size;
@@ -52,10 +52,10 @@ impl<'m> FuncBuilder<'m> {
 
     /// Allocate `size` bytes with `align` (a stack object, or a pair like `(value, overflow flag)`).
     pub fn slot_bytes(&mut self, size: u32, align: u32) -> Slot {
-        if size <= 2 {
-            if let Some(o) = self.from_small(size, align) {
-                return o;
-            }
+        if size <= 2
+            && let Some(o) = self.take_small(size, align)
+        {
+            return o;
         }
         let off = (self.frame + align - 1) & !(align - 1);
         self.frame = off + size;
@@ -72,7 +72,7 @@ impl<'m> FuncBuilder<'m> {
 
     /// Slot for an overflow-checked result pair `(value: ty, flag: u8)`; the flag lives at `slot + size(ty)`.
     pub fn pair_slot(&mut self, ty: u8) -> Slot {
-        match self.from_small(tysize(ty) + 1, tysize(ty)) {
+        match self.take_small(tysize(ty) + 1, tysize(ty)) {
             Some(o) => o,
             None => self.slot_bytes(tysize(ty) + 1, tysize(ty)),
         }

@@ -92,7 +92,7 @@ impl Infer {
     }
 
     pub fn resolve(&self, tcx: &mut Tcx, t: u32) -> u32 {
-        tcx.resolve(t, &self.ivar)
+        tcx.resolve_all(t, &self.ivar)
     }
 
     pub fn is_unbound(&mut self, tcx: &Tcx, t: u32) -> bool {

@@ -244,9 +244,32 @@ fn resolve_bodies(
     let arena = w.corpus.input().arena;
     // A path inside a block that declares items resolves in that block's module (the innermost one); `self::` and
     // `super::` still start at the enclosing module.
+    // `self::` / `super::` in a fn declared in a block (`fn runtime` of `const_eval_select!`) start at the module
+    // around the outermost fn, as in rustc: anonymous block modules do not count.
+    let mut block_mods: HashMap<u32, u32> = HashMap::new();
+    if !facts.block_scope.is_empty() {
+        let blocks: std::collections::HashSet<u32> = facts.block_scope.values().copied().collect();
+        for x in dump.defs.iter().filter(|x| x.kind == dk::MOD && blocks.contains(&x.cidx)) {
+            let mut p = x.parent;
+            for _ in 0..64 {
+                if p == NONE {
+                    break;
+                }
+                let y = dump.defs[p as usize];
+                if y.kind == dk::MOD && y.cidx != NONE && !dump.sym(y.name).starts_with("{block") {
+                    block_mods.insert(x.cidx, y.cidx);
+                    break;
+                }
+                p = y.parent;
+            }
+        }
+    }
     let scope_at = |b: &Body, n: u32, first: u32| {
         let module = dump.defs[b.def as usize].module;
-        if first == seg::SELF_MOD || first == seg::SUPER || !facts.body_scope.contains_key(&b.def) {
+        if first == seg::SELF_MOD || first == seg::SUPER {
+            return block_mods.get(&module).copied().unwrap_or(module);
+        }
+        if !facts.body_scope.contains_key(&b.def) {
             return module;
         }
         let mut x = n;
@@ -268,7 +291,12 @@ fn resolve_bodies(
     for (bi, b) in bodies.iter().enumerate() {
         for n in 0..b.len() as u32 {
             if b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0 {
-                q1.push(Query { segs: vec![b.payload[n as usize]], scope: scope_at(b, n, NONE), def: b.def, ns: NS_VALUE });
+                q1.push(Query {
+                    segs: vec![b.payload[n as usize]],
+                    scope: scope_at(b, n, NONE),
+                    def: b.def,
+                    ns: NS_VALUE,
+                });
                 q1_at.push((bi, n));
             }
         }

@@ -132,11 +132,13 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     /// than 4 KiB of slots before them) is lowered again with a pool for them reserved first.
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let saved = (m.n_ops, m.n_blocks, m.bound_words);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key.clone(), fid)));
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key.clone(), fid)));
         match r {
             Ok(r) => r,
             Err(p) => {
-                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                let msg =
+                    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
                 if !msg.as_deref().is_some_and(|s| s.contains("out of direct reach")) || cx.small_reserve > 0 {
                     std::panic::resume_unwind(p);
                 }

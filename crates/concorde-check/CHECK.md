@@ -49,7 +49,10 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   projections on its type once it meets the parameter that names them (an `Fn*` obligation on a closure is evaluated with
   its nested argument-tuple equality, so the parameters are bound; a closure unsized to `dyn Fn(A) -> R` binds them
   through `closure: Unsize<dyn ..>`). The kind is deduced like rustc does: the most restrictive `Fn*` obligation on the
-  closure's type (`cl_expected`), else inferred from the captures.
+  closure's type (`cl_expected`), else inferred from the captures. The body of a closure without a return annotation
+  is a coercion site to the return variable that waits in phase 0 for that variable when the body's type could
+  coerce (a pointer, a fn item or closure, a box), so `|buf| slot.insert(..)` against `-> &mut dyn Write` unsizes as
+  with rustc's expected signature; other bodies unify at once.
 * Capture analysis (`capture*`, edition 2021+ disjoint fields) runs per closure, inner closures first, on final types:
   the use visitor records `(place, kind)` events (copy and shared borrow = `ref`, mutation / `&mut` = `ref_mut`, move =
   `value`, a `&mut` dereference dropped by truncation turns `ref_mut` into `ref_unique`); events are restricted (raw
@@ -58,14 +61,17 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   records what the visitor needs: reborrows (`deref; borrow`) at reference coercion sites and on by-value reference
   receivers, autoderef steps on the base expression of fields / indexing, never-to-any. Overloaded `Deref` / `Index`
   borrows are decided by the visitor from types and the mutability context.
-* Block-level items: the front hoists the items of fn bodies into an anonymous `{block}` module under the fn
-  (concorde-expand `block_items.rs`); `Facts::body_scope` maps the fn to that module's container, and the body's paths
-  (except `self::`/`super::` ones) and traits in scope are looked up there. Items in nested blocks share one scope.
+* Block-level items: the front hoists the items of each block that declares some into an anonymous `{block#k}` module
+  (nested like the blocks; concorde-expand `block_items.rs`). `Facts::block_scope` maps `(fn, first token of the block)`
+  to that module's container and a body path resolves in the innermost enclosing one (two `const_panic!` expansions in
+  one fn each see their own `do_panic`); `self::`/`super::` start at the module around the fn, block modules not
+  counted. Traits in scope are those of all the fn's block modules (`Facts::body_scope`).
   Generics and where-clauses are inherited only up to a module (`World::generics_parent`), so a nested fn sees nothing
   of the enclosing fn.
 * Ambiguous evaluations still bind: an `EVAL` answer that is `Ambig` (one candidate selected, a nested obligation
   undecided) carries the bindings of its header and of the nested obligations that held; the checker applies them
-  (`solve_trait`), and so does a candidate's nested obligation (`step_cand`). This is rustc's fulfillment making
+  (`solve_trait`), and so does a candidate's nested obligation (`step_cand`, at most 4 passes that progress only that
+  way). This is rustc's fulfillment making
   progress, e.g. `[_; 6]: Index<Range<{integer}>>` binds the integer to `usize` through `Range<usize>: SliceIndex`.
 * Method calls and indexing wait (phase 0) while the receiver's autoderef chain ends in an unknown type, as rustc's
   `structurally_resolve_type` would have resolved it first; an operator whose trait has several impls keeps its
@@ -74,8 +80,11 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   unification like type variables; unbound ones fall back to the error const after the last phase). A const argument
   written in a path (`as_chunks::<N>()`, a const item, a literal, `{ N }` as an expression) replaces the variable.
   Array lengths that name a const item are `[UNEVAL, def, 0, 1]`; other repeat counts are anonymous consts of the body
-  (`[UNEVAL, owner, 0, 2 | node << 2]`); both are evaluated by lowering. The solver treats const variables like
-  errors (not canonicalized).
+  (`[UNEVAL, owner, 0, 2 | node << 2]`), and so is a const argument that is an expression (`enc_16lsd::<{ N - 16 }>`);
+  all are evaluated by lowering. The solver treats the checker's const variables like errors (not canonicalized). Its
+  own fresh variables for an impl's const parameters are const variables `[INFER, v, LOCAL, 0]` bound in the
+  candidate's table (they were type variables placed in const positions before, whose ids were then read as list ids);
+  in nested goals they become `[ERROR, UNBOUND_PARAM]`, and answers mentioning either bind nothing.
 * `try { value }` blocks: the block has type `R` with `R: Try<Output = value's type>` (a `?` inside one is reported
   unsupported). Tuples checked against an expected type (`return`, coerced tails through `if`/`match` arms, annotated
   `let`) make their borrow elements coercion sites (`(s, &[], &[])` against `(&[T], &[U], &[T])`).
@@ -86,8 +95,7 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 
 ## Not done / known gaps
 
-const generics (const parameters of callees are instantiated with the error const, which unifies with anything; array
-lengths are literals, const parameters or the error const; no const evaluation, no const inference variables), the
+const generics beyond the above (const expressions are compared unevaluated; generic const expressions), the
 `{unsupported:default-params}` supertrait arguments of T1 (`Try: FromResidual<Self::Residual>`), `T: Trait<Assoc: Bound>`
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
 `async`/`try`/`gen` blocks, `builtin #`, block-level items of `const`/`static` initializers (fn bodies are covered, below), hygiene of locals,

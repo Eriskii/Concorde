@@ -162,6 +162,8 @@ impl Tcx {
         match kind {
             ck::PARAM => tf::HAS_PARAM,
             ck::INFER => tf::HAS_INFER,
+            // Marked as a variable so that `has_local_var` finds it in answers.
+            ck::ERROR if l.get(1) == Some(&ck::UNBOUND_PARAM) => tf::HAS_INFER,
             ck::UNEVAL => {
                 let mut f = 0;
                 if l[2] != 0 && l[2] != UNSET {

@@ -31,7 +31,10 @@ impl<'w> Chk<'w> {
                 ret = sig;
                 if s.tcx.flags(sig) & tf::HAS_PROJ != 0 {
                     let sol = s.normalize(sig, env);
-                    if matches!(sol.ans.status, Status::Ok | Status::Rigid) && sol.ans.term != UNSET && sol.ans.term != 0 {
+                    if matches!(sol.ans.status, Status::Ok | Status::Rigid)
+                        && sol.ans.term != UNSET
+                        && sol.ans.term != 0
+                    {
                         ret = s.term(&sol);
                     }
                 }

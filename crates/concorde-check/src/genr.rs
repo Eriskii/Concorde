@@ -210,7 +210,16 @@ impl Chk<'_> {
                     let ct = tk_(self, c);
                     if expected && b.kind[c as usize] == k::E_REF {
                         let e = self.fresh();
-                        self.push(Pending { kind: pk::COERCE, body: bi as u32, node: self.g(bi, c), a: ct, b: e, c: 1, seen: 0, alive: true });
+                        self.push(Pending {
+                            kind: pk::COERCE,
+                            body: bi as u32,
+                            node: self.g(bi, c),
+                            a: ct,
+                            b: e,
+                            c: 1,
+                            seen: 0,
+                            alive: true,
+                        });
                         self.stats.created[pk::COERCE as usize] += 1;
                         es.push(e);
                     } else {
@@ -226,7 +235,16 @@ impl Chk<'_> {
                     let ct = tk_(self, c);
                     // Elements wait for an expected element type (`let a: [&dyn T; 2] = [&x, &y]`) before the first one
                     // fixes the element type by unification.
-                    self.push(Pending { kind: pk::COERCE, body: bi as u32, node: self.g(bi, c), a: ct, b: e, c: 1, seen: 0, alive: true });
+                    self.push(Pending {
+                        kind: pk::COERCE,
+                        body: bi as u32,
+                        node: self.g(bi, c),
+                        a: ct,
+                        b: e,
+                        c: 1,
+                        seen: 0,
+                        alive: true,
+                    });
                     self.stats.created[pk::COERCE as usize] += 1;
                 }
                 let len = self.const_usize(kids.len() as u64);

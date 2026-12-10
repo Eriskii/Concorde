@@ -244,7 +244,8 @@ pub fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> V
             if i < n {
                 v[i] = if f.const_params.get(&o).is_some_and(|c| c.contains(&(i as u32))) {
                     let name = w.defs[p as usize].name;
-                    concorde_ty::consts::CONST_TAG | tcx.intern_list(&[concorde_ty::consts::ck::PARAM, i as u32, name, 0])
+                    concorde_ty::consts::CONST_TAG
+                        | tcx.intern_list(&[concorde_ty::consts::ck::PARAM, i as u32, name, 0])
                 } else {
                     tcx.mk(tk::PARAM, i as u32, w.defs[p as usize].name)
                 };

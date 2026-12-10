@@ -39,7 +39,15 @@ impl Chk<'_> {
                 k::CONST_ARG => {
                     let l = self.len_const(bi, c);
                     let known = self.s.tcx.list(l).first().is_some_and(|&x| x != ck::ERROR);
-                    out.push(known.then_some(CONST_TAG | l));
+                    if known {
+                        out.push(Some(CONST_TAG | l));
+                    } else if let Some(e) = b.children(c).next() {
+                        // `{ N - 16 }`: an anonymous const of this body, evaluated by lowering.
+                        let owner = self.bi[bi].def;
+                        out.push(Some(CONST_TAG | self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | e << 2])));
+                    } else {
+                        out.push(None);
+                    }
                 }
                 k::ASSOC_BINDING => {
                     self.unsupported(bi, "associated binding");
@@ -62,7 +70,7 @@ impl Chk<'_> {
                 None => {
                     let pd = self.f.param_defs.get(&def).and_then(|v| v.get(i)).copied();
                     match pd.and_then(|d| self.f.param_default.get(&d).copied()) {
-                        Some(dt) if !infer_missing || given.len() > 0 => self.s.tcx.subst(dt, &args),
+                        Some(dt) if !infer_missing || !given.is_empty() => self.s.tcx.subst(dt, &args),
                         _ => self.fresh(),
                     }
                 }

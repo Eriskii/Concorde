@@ -86,7 +86,8 @@ impl Vis<'_, '_> {
             }
             k::PAT_TUPLE_STRUCT => {
                 let Some(d) = self.b.first_of(pat, k::PAT_PATH).and_then(|p| self.pat_def(p)) else { return };
-                let subs: Vec<u32> = kids.iter().copied().filter(|&c| b.kind[c as usize] != k::PAT_PATH).collect();
+                // Field patterns follow the path (and can be paths themselves: `Some(Align::Left)`).
+                let subs: Vec<u32> = kids.iter().copied().skip(1).collect();
                 let n_fields = self.c.f.fields.get(&d).map_or(0, |v| v.len());
                 let rest = subs.iter().position(|&c| b.kind[c as usize] == k::PAT_REST);
                 for (j, &c) in subs.iter().enumerate() {

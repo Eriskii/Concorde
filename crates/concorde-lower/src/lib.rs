@@ -36,6 +36,7 @@ pub mod place_expr;
 pub mod simd;
 pub mod stmt;
 pub mod ty;
+pub mod wide;
 
 pub use inst::{Env, Stats, lower_program};
 

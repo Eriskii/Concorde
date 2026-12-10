@@ -131,6 +131,13 @@ impl Fx<'_, '_, '_> {
                 self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
                 Ok(V::Zst)
             }
+            // `memcmp`'s sign: negative, zero or positive.
+            "compare_bytes" => {
+                let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let imp = self.b.m.import("_memcmp");
+                let r = self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap();
+                Ok(V::Sc(r, TY_I32))
+            }
             "write_bytes" => {
                 let tl = self.tl(targs[0])?;
                 let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
@@ -253,6 +260,47 @@ impl Fx<'_, '_, '_> {
                 Ok(V::Zst)
             }
             "caller_location" => Ok(V::Sc(self.caller_arg()?, TY_PTR)),
+            // `a * b + c + d` at twice the width: `(low as unsigned, high)`.
+            "carrying_mul_add" => {
+                let (ty, signed) = self.tint(vals[0].1).ok_or("carrying_mul_add of a non-integer")?;
+                if ty == TY_I128 {
+                    if signed {
+                        return Err("i128 carrying_mul_add is not supported yet".into());
+                    }
+                    let (a, b, c, d) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?, sc(self, 3)?);
+                    let (lo, hi) = self.carrying_mul_add128(a, b, c, d);
+                    let out = self.obj(rtl.size, rtl.align);
+                    let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
+                    self.st(out.at(o0), ty, lo);
+                    self.st(out.at(o1), ty, hi);
+                    return Ok(self.load_v(out, &rtl));
+                }
+                let wide = if ty == TY_I64 { TY_I128 } else { TY_I64 };
+                let mut acc = None;
+                let xs: Vec<_> = (0..4).map(|i| sc(self, i)).collect::<R<Vec<_>>>()?;
+                let w: Vec<_> = xs.iter().map(|&x| self.int_conv(x, ty, wide, signed)).collect();
+                let p = self.b.bin_new(OP_MUL, wide, w[0], w[1]);
+                for &x in &w[2..] {
+                    let base = acc.unwrap_or(p);
+                    acc = Some(self.b.bin_new(OP_ADD, wide, base, x));
+                }
+                let r = acc.unwrap_or(p);
+                let lo = self.int_conv(r, wide, ty, false);
+                let hi = if wide == TY_I128 {
+                    let h = self.tmp(TY_I64);
+                    self.b.copy(TY_I64, h, r + 8);
+                    h
+                } else {
+                    let sh = self.konst(TY_I64, crate::expr_ops::bits(ty) as u64);
+                    let h = self.b.bin_new(if signed { OP_ASHR } else { OP_LSHR }, TY_I64, r, sh);
+                    self.int_conv(h, TY_I64, ty, false)
+                };
+                let out = self.obj(rtl.size, rtl.align);
+                let (o0, o1) = (self.field_off(&rtl, 0, 0)?, self.field_off(&rtl, 0, 1)?);
+                self.st(out.at(o0), ty, lo);
+                self.st(out.at(o1), ty, hi);
+                Ok(self.load_v(out, &rtl))
+            }
             // `slice_get_unchecked::<ItemPtr, SlicePtr, T>(slice, i)`: the address of element `i`.
             "slice_get_unchecked" => {
                 let et = targs[2];

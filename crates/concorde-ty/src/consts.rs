@@ -199,7 +199,13 @@ pub mod ck {
     /// `[ERROR, reason, 0, 0]`
     pub const ERROR: u32 = 4;
     /// `[INFER, variable, 0, 0]`: a const inference variable of the body checker (bound in its variable table).
+    /// `[INFER, variable, LOCAL, 0]`: a variable of the solver's candidate table standing for an impl's const
+    /// parameter (bound to the const in `UState::ivar`).
     pub const INFER: u32 = 5;
+    pub const LOCAL: u32 = 1;
+    /// The reason of `[ERROR, UNBOUND_PARAM, 0, 0]`: a candidate's const variable in a nested goal (canonical goals
+    /// carry type variables only). It matches anything like any error const, and answers mentioning it bind nothing.
+    pub const UNBOUND_PARAM: u32 = 0x5C01;
 }
 
 pub const INT_NAMES: [&str; 6] = ["i8", "i16", "i32", "i64", "i128", "isize"];

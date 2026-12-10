@@ -80,8 +80,14 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
+    /// The field patterns of a tuple-struct pattern: all children after its path (a field pattern can itself be a
+    /// path, `Some(Align::Left)`).
     pub fn sub_pats(&self, pat: u32) -> Vec<u32> {
-        self.kids(pat).into_iter().filter(|&c| !matches!(self.nk(c), k::PAT_PATH)).collect()
+        let kids = self.kids(pat);
+        match kids.first() {
+            Some(&p) if self.nk(p) == k::PAT_PATH => kids[1..].to_vec(),
+            _ => kids,
+        }
     }
 
     /// `(pattern, field index)` pairs of a positional pattern list with an optional `..` among them.

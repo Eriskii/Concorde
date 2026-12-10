@@ -157,6 +157,21 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(p, &tl))
     }
 
+    /// The value of the integer literal at node `n`, from its token text (`0x_FFFF_u128`).
+    fn lit128(&self, n: u32) -> Option<u128> {
+        let ex = &*self.cx.prov.ex;
+        let tok = *self.tb.body.tok.get(n as usize)? as usize;
+        let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).replace('_', "");
+        let (digits, radix) = match text.get(..2) {
+            Some("0x") => (&text[2..], 16),
+            Some("0o") => (&text[2..], 8),
+            Some("0b") => (&text[2..], 2),
+            _ => (&text[..], 10),
+        };
+        let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+        u128::from_str_radix(&digits[..end], radix).ok()
+    }
+
     pub fn lit(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
         let body = &self.tb.body;
@@ -171,6 +186,11 @@ impl Fx<'_, '_, '_> {
                         self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }),
                         ty,
                     ));
+                }
+                if ty == TY_I128 && class == lit::INT {
+                    // The flat body keeps 64 bits of a literal: read a 128-bit one again from its token.
+                    let v = self.lit128(n).unwrap_or(val as u128);
+                    return Ok(V::Sc(self.konst128(v), ty));
                 }
                 Ok(V::Sc(self.konst(ty, val), ty))
             }

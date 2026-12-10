@@ -7,7 +7,7 @@ use super::goal::*;
 use super::solver::{Solver, Step, Work};
 use super::tcx::FxMap;
 use super::unify::{UState, unify_tgt};
-use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, pk, tf, tk};
+use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, ck, pk, tf, tk};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Obl {
@@ -29,6 +29,9 @@ pub(crate) struct CandWork {
     pub cand: Cand,
     pub env: u32,
 }
+
+/// Passes of a candidate that may progress only by bindings of ambiguous answers.
+const MAX_BOUND_ONLY: u32 = 4;
 
 enum OblRes {
     Done,
@@ -65,8 +68,38 @@ impl Solver<'_> {
         m
     }
 
+    /// Whether `t` mentions a variable of the candidate (not of the goal), or an impl const parameter it left unbound.
     fn has_local_var(&self, t: u32, ng: u32) -> bool {
-        t != UNSET && self.tcx.any_node(t, tf::HAS_INFER, &|tcx, x| matches!(tcx.as_infer(x), Some((v, _)) if v >= ng))
+        let unbound = |c: u32| {
+            matches!(*self.tcx.list(c & !CONST_TAG), [ck::ERROR, ck::UNBOUND_PARAM, ..] | [ck::INFER, _, ck::LOCAL, ..])
+        };
+        let mut stack = vec![t];
+        let mut kids = Vec::new();
+        let mut seen: FxMap<u32, ()> = FxMap::default();
+        while let Some(x) = stack.pop() {
+            if x == UNSET || x == 0 {
+                continue;
+            }
+            if x & CONST_TAG != 0 {
+                if unbound(x) {
+                    return true;
+                }
+                continue;
+            }
+            if self.tcx.flags(x) & tf::HAS_INFER == 0 || seen.insert(x, ()).is_some() {
+                continue;
+            }
+            if let Some((v, _)) = self.tcx.as_infer(x) {
+                if v >= ng {
+                    return true;
+                }
+                continue;
+            }
+            kids.clear();
+            self.tcx.kids(x, &mut kids);
+            stack.extend_from_slice(&kids);
+        }
+        false
     }
 
     fn init_cand(&mut self, g: u32) -> Result<Box<CandWork>, Answer> {
@@ -155,8 +188,11 @@ impl Solver<'_> {
     }
 
     pub(crate) fn run_cand(&mut self, g: u32, w: &mut CandWork) -> Option<Answer> {
+        // Passes whose only progress was bindings from ambiguous answers: such bindings can go on forever
+        // (`&?A: PartialEq<?B>` binds `?A = &?C`, then `?C = &?D`, ...), so only a few count.
+        let mut bound_only = 0;
         loop {
-            let (mut progress, mut waiting) = (false, false);
+            let (mut progress, mut waiting, mut bound) = (false, false, false);
             for i in 0..w.obls.len() {
                 if w.done[i] {
                     continue;
@@ -167,7 +203,7 @@ impl Solver<'_> {
                         progress = true;
                     }
                     OblRes::Stuck => {}
-                    OblRes::StuckBound => progress = true,
+                    OblRes::StuckBound => bound = true,
                     OblRes::Wait => waiting = true,
                     OblRes::Fail(a) => return Some(a),
                 }
@@ -177,6 +213,10 @@ impl Solver<'_> {
             }
             if w.done.iter().all(|&d| d) {
                 return Some(self.cand_answer(w, Status::Ok));
+            }
+            if bound && !progress {
+                bound_only += 1;
+                progress = bound_only <= MAX_BOUND_ONLY;
             }
             if !progress {
                 return Some(self.cand_answer(w, Status::Ambig));

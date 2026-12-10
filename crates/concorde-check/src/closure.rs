@@ -5,7 +5,7 @@
 //! Not done: capture analysis, so the kind is always `Fn` and the upvar tuple is `()`.
 
 use crate::ast::{NONE, k};
-use crate::cx::Chk;
+use crate::cx::{Chk, Pending, pk};
 use concorde_ty::consts::{tk, ty};
 
 /// Stand-in defs of closures are unique over the process (solver caches are keyed by them).
@@ -45,7 +45,8 @@ impl Chk<'_> {
             self.unify(self.ty[gc as usize], pt);
             ins.push(pt);
         }
-        let ret = if b.fl(n) & k::F_CL_RET != 0 {
+        let annotated = b.fl(n) & k::F_CL_RET != 0;
+        let ret = if annotated {
             let rt = kids
                 .iter()
                 .rev()
@@ -61,7 +62,25 @@ impl Chk<'_> {
         };
         self.closure_ret.insert(g, ret);
         let bt = self.ty[self.g(bi, body) as usize];
-        self.coerce_site(bi, self.g(bi, body), bt, ret);
+        if annotated {
+            self.coerce_site(bi, self.g(bi, body), bt, ret);
+        } else {
+            // The body coerces to the return type the pending `Fn*` bound gives (rustc deduces the expected
+            // signature first: `|buf| slot.insert(..)` against `-> &mut dyn Write` unsizes); in the first phase the
+            // coercion waits for it instead of making the return type the body's.
+            let gb = self.g(bi, body);
+            self.push(Pending {
+                kind: pk::COERCE,
+                body: bi as u32,
+                node: gb,
+                a: bt,
+                b: ret,
+                c: 1,
+                seen: 0,
+                alive: true,
+            });
+            self.stats.created[pk::COERCE as usize] += 1;
+        }
         // The closure type.
         let owner = self.bi[bi].def;
         // Numbering is per enclosing closure (or the fn itself), like rustc's def paths.

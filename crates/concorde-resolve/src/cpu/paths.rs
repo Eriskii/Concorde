@@ -194,12 +194,11 @@ fn resolve_segs(a: &Arena, t: &Tables, d: u32, m: u32, cr: u32, sw: &[u32], ns_l
         cur = if res::class(r) == res::DEF { t.defs[res::payload(r) as usize].cidx } else { NONE };
         i += 1;
     }
-    if rest == 0
-        && res::class(r) == res::DEF
-        && t.defs[res::payload(r) as usize].kind == dk::MOD
-        && sw[0] < seg::SPECIAL
-        && ns_last == NS_TYPE
-    {
+    // rustc's primitive fallback (`resolve_qpath`): a path to a module in type position, or a failed path in type
+    // position or of several segments, whose first segment is a primitive type's name is that primitive.
+    let to_mod = rest == 0 && res::class(r) == res::DEF && t.defs[res::payload(r) as usize].kind == dk::MOD;
+    let failed = flags & pf::UNRESOLVED != 0;
+    if sw[0] < seg::SPECIAL && ((to_mod && ns_last == NS_TYPE) || (failed && (ns_last == NS_TYPE || n > 1))) {
         let pr = t.prim_of(sw[0]);
         if pr != 0 {
             r = pr;

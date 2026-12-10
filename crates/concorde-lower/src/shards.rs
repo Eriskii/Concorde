@@ -1,5 +1,5 @@
-//! Phase B on several threads. The roots are cut into `Opts::shards` contiguous ranges of about equal size (typed body
-//! nodes). Each shard gets its own lowering state, copied (in its thread) from the end of phase A (instance table and
+//! Phase B on several threads. The roots are cut into blocks of consecutive roots, dealt to `Opts::shards` shards by
+//! weight (typed body nodes, `partition`). Each shard gets its own lowering state, copied (in its thread) from the end of phase A (instance table and
 //! worklist, statics, vtables, interned strings, the interner, the ADT table) with fresh layout caches, and its own copy
 //! of the module; it lowers its roots and every instance they need, then hands its module to `merge`. `Opts::threads`
 //! threads take shards as they go. The shard count is fixed, not the thread count, and each shard is sequential, so the
@@ -20,6 +20,7 @@ use concorde_check::facts::Facts;
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::{Caps, FuncId, ModuleBuf};
+use concorde_cpu::trace;
 use concorde_layout::{AdtTable, HeaderCx, LayoutCx};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -79,7 +80,14 @@ struct Out {
 // SAFETY: as for `Job`: the module and everything else in it belong to this shard alone.
 unsafe impl Send for Out {}
 
-/// Contiguous ranges of `roots` with about equal total weight (the weights computed on `threads` threads).
+/// Roots per block of `partition` (`CONCORDE_LOWER_BLOCK` overrides; 0 = one contiguous range per shard).
+const BLOCK: usize = 256;
+
+/// The roots cut into blocks of `BLOCK` consecutive roots, each block dealt to the shard with the least weight so far
+/// (the lowest index on a tie; the weights computed on `threads` threads), so every shard gets a share of every region of
+/// the crate graph. Contiguous ranges of equal weight left one shard with about twice the mean time (std's range: a root
+/// pays for the generic instances it is the first in its shard to need, which no weight predicts); dealt blocks of 256
+/// bring the largest shard to 1.3-1.5x the mean, for more instances lowered by several shards (std hello, 16 shards).
 fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize, threads: usize) -> Vec<Vec<u32>> {
     let chunk = roots.len().div_ceil(threads.max(1)).max(1);
     let weights: Vec<usize> = std::thread::scope(|s| {
@@ -87,8 +95,20 @@ fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize,
             roots.chunks(chunk).map(|c| s.spawn(|| c.iter().map(|&d| weight(d)).collect::<Vec<usize>>())).collect();
         hs.into_iter().flat_map(|h| h.join().expect("weights")).collect()
     });
+    let shards = shards.max(1);
+    let block = std::env::var("CONCORDE_LOWER_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(BLOCK);
+    if block > 0 {
+        let mut out = vec![vec![]; shards];
+        let mut load = vec![0usize; shards];
+        for (c, w) in roots.chunks(block).zip(weights.chunks(block)) {
+            let i = (0..shards).min_by_key(|&i| (load[i], i)).unwrap_or(0);
+            out[i].extend_from_slice(c);
+            load[i] += w.iter().sum::<usize>();
+        }
+        return out;
+    }
     let total: usize = weights.iter().sum();
-    let per = total.div_ceil(shards.max(1)).max(1);
+    let per = total.div_ceil(shards).max(1);
     let mut out = vec![vec![]];
     let mut acc = 0;
     for (&d, &w) in roots.iter().zip(&weights) {
@@ -151,12 +171,15 @@ fn start_cx<'a>(
 
 fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
     let t0 = std::time::Instant::now();
+    let span = trace::span_with(|| format!("lower: shard {} setup", j.index));
     let mut m = merge::fork(j.ctx, j.base, j.caps)?;
     let base = Base::of(&m);
     let base_statics = j.phase.static_list.len();
     let ph = j.phase;
     let mut cx = start_cx(j.f, j.w, j.sess, j.prov, j.dump, ph, Some((j.owners, j.index)));
     let t_setup = t0.elapsed().as_secs_f64() * 1e3;
+    drop(span);
+    let span = trace::span_with(|| format!("lower: shard {} drain", j.index));
     let mut st = Stats::default();
     let mut dr =
         Drain { qi: cx.queue.len(), statics_done: cx.static_list.len(), phase_a: false, stencils: StencilCheck::new() };
@@ -165,6 +188,8 @@ fn run_job(j: Job<'_>, opts: &Opts) -> R<Out> {
         st.root_fids.push(f.0);
     }
     dr.run(&mut cx, &mut m, opts, &mut st)?;
+    drop(span);
+    let _span = trace::span_with(|| format!("lower: shard {} keys", j.index));
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
             "[shard {}] {} roots from {}, setup {t_setup:.1} ms, lowered {} functions ({} ops, {} stubs, {} panics, {} roots \
@@ -251,7 +276,9 @@ pub(crate) fn phase_b<'a>(
         callees.dedup();
         tb.body.len().max(1) + callees.iter().filter_map(|c| typed.get(c)).map(|t| t.body.len()).sum::<usize>()
     };
+    let span = trace::span("lower: partition");
     let parts = partition(&opts.roots, weight, opts.shards, opts.threads);
+    drop(span);
     let mut owners: FxMap<u32, u32> = FxMap::default();
     for (i, p) in parts.iter().enumerate() {
         owners.extend(p.iter().map(|&d| (d, i as u32)));
@@ -309,10 +336,12 @@ pub(crate) fn phase_b<'a>(
                 .expect("lowering shard thread");
         }
         // Phase A, on this thread; its module is `m` itself, laid out before every shard's.
+        let span = trace::span("lower: phase A");
         let mut a = start_cx(cx.f, cx.w, cx.sess.share(), cx.prov, dump, &phase, None);
         if let Err(e) = dr.run(&mut a, m, opts, st) {
             err = Some(e);
         }
+        drop(span);
         (st.reach_funcs, st.reach_statics) = (a.queue.len(), a.static_list.len());
         t_a = t0.elapsed().as_secs_f64() * 1e3;
         let mg = merger.insert(Merger::new(m, base));
@@ -333,6 +362,7 @@ pub(crate) fn phase_b<'a>(
             };
             drop(g);
             t_last = t0.elapsed().as_secs_f64() * 1e3;
+            let _span = trace::span_with(|| format!("lower: merge plan shard {i}"));
             match r {
                 Ok(mut o) if err.is_none() => {
                     if let Err(e) = mg.add(&mut o.app) {
@@ -351,7 +381,9 @@ pub(crate) fn phase_b<'a>(
     type Rest = (Stats, Names);
     let (apps, rest): (Vec<Appendix>, Vec<Rest>) = planned.into_iter().map(|o| (o.app, (o.st, o.names))).unzip();
     let t_run = t0.elapsed().as_secs_f64() * 1e3;
+    let span = trace::span("lower: merge write");
     let shifts = merger.expect("merger").finish(m, &apps)?;
+    drop(span);
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
             "[shards] jobs ready {t_jobs:.1} ms, phase A done {t_a:.1} ms, last shard done {t_last:.1} ms, laid out \

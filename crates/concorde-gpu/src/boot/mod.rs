@@ -130,6 +130,7 @@ fn start_with(specs: Option<SpecsFn>) {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    concorde_cpu::trace::mark("boot: start");
     let t0 = Instant::now();
     threads::spawn(move || device_thread(t0));
     helpers::start(move || {
@@ -164,6 +165,8 @@ impl Drop for PublishOnUnwind {
 
 fn device_thread(t0: Instant) {
     let _guard = PublishOnUnwind;
+    concorde_cpu::trace::name_thread("boot-device");
+    let span = concorde_cpu::trace::span("boot: device + queue");
     let made = (|| {
         let t = Instant::now();
         let device = select_device()?;
@@ -173,6 +176,7 @@ fn device_thread(t0: Instant) {
         let queue_ms = t.elapsed().as_secs_f64() * 1000.0;
         Ok(BootGpu { device, queue, device_ms, queue_ms, ready_ms: t0.elapsed().as_secs_f64() * 1000.0 })
     })();
+    drop(span);
     let published = GPU.get_or_init(|| made);
     match published {
         Ok(gpu) => {

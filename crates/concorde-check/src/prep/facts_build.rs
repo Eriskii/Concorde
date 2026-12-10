@@ -181,24 +181,72 @@ pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
 #[allow(dead_code)]
 pub fn scope_traits(r: &Resolved, bodies: &[Body], d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
     let want: HashSet<u32> = bodies.iter().map(|b| d.defs[b.def as usize].module).collect();
-    scope_traits_of(r, want, d, preludes)
+    scope_traits_of(r, want, d, preludes, &[]).0
 }
 
 /// Module container -> traits in scope there (`Facts::scope_traits`).
 pub type Scopes = FxMap<u32, Vec<u32>>;
 
-/// `scope_traits` for every module that holds a fn (the demand-driven path: any body may be asked for later).
-pub fn scope_traits_all(r: &Resolved, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
+/// `scope_traits` for every module that holds a fn (the demand-driven path: any body may be asked for later), and
+/// the traits a glob import of each container of `globbed` brings (its own names and its globs', no prelude).
+pub fn scope_traits_all(r: &Resolved, d: &Dump<'_>, preludes: [Option<u32>; 2], globbed: &[u32]) -> (Scopes, Scopes) {
     let want: HashSet<u32> = d
         .defs
         .iter()
         .filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE)
         .map(|x| x.module)
         .collect();
-    scope_traits_of(r, want, d, preludes)
+    scope_traits_of(r, want, d, preludes, globbed)
 }
 
-fn scope_traits_of(r: &Resolved, want: HashSet<u32>, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
+/// The traits that the `use`s of blocks bring into scope, by the def whose body holds the block: `(def, trait)` for a
+/// leaf that names a trait (also `as _`), `(def, container)` for a glob. From the body resolver's records of `use`
+/// leaves (`World::bodies`).
+#[derive(Default)]
+pub struct BlockUses {
+    pub traits: Vec<(u32, u32)>,
+    pub globs: Vec<(u32, u32)>,
+}
+
+pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) -> BlockUses {
+    use concorde_resolve::consts::pf;
+    use concorde_syntax::ast::{F_GLOB, USE_TREE, flags_of, kind_of};
+    let mut out = BlockUses::default();
+    let Some(br) = br else { return out };
+    let (head, parent) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.parent.as_slice());
+    // Defs are numbered in arena order: the def of a node by binary search.
+    let def_of = |n: u32| {
+        let i = d.defs.partition_point(|x| x.node < n);
+        d.defs.get(i).filter(|x| x.node == n).map(|x| x.id)
+    };
+    for (t, &leaf) in br.bodies.iter().enumerate() {
+        let mut owner = None;
+        for r in br.of(t) {
+            let h = head[r[0] as usize];
+            if kind_of(h) != USE_TREE || res::class(r[1]) != res::DEF || r[2] & (pf::REST_MASK | pf::UNRESOLVED) != 0 {
+                continue;
+            }
+            let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize])) else { break };
+            let target = &d.defs[res::payload(r[1]) as usize];
+            if flags_of(h) & F_GLOB != 0 {
+                if target.cidx != NONE {
+                    out.globs.push((o, target.cidx));
+                }
+            } else if target.kind == dk::TRAIT {
+                out.traits.push((o, target.id));
+            }
+        }
+    }
+    out
+}
+
+fn scope_traits_of(
+    r: &Resolved,
+    want: HashSet<u32>,
+    d: &Dump<'_>,
+    preludes: [Option<u32>; 2],
+    globbed: &[u32],
+) -> (Scopes, Scopes) {
     let mut out = Scopes::default();
     let mut explicit: FxMap<u32, Vec<u32>> = FxMap::default();
     for (c, ns, _name, rs, _vis) in r.entries() {
@@ -259,5 +307,13 @@ fn scope_traits_of(r: &Resolved, want: HashSet<u32>, d: &Dump<'_>, preludes: [Op
         set.dedup();
         out.insert(m, set);
     }
-    out
+    let mut exported = Scopes::default();
+    for &c in globbed {
+        let mut set: Vec<u32> = vec![];
+        visible(c, &explicit, &globs, &mut HashSet::new(), &mut set);
+        set.sort_unstable();
+        set.dedup();
+        exported.insert(c, set);
+    }
+    (out, exported)
 }

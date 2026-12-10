@@ -2,7 +2,9 @@
 
 use super::look::Tab;
 use super::paths::{PathOut, def_attrs_of, def_kind_of, def_of_node0, find_child};
-use super::scope::{NameCache, block_has_scope_items, def_site_retry, node_words, param_pattern, resolve_words};
+use super::scope::{
+    NameCache, block_has_scope_items, def_site_retry, node_words, param_pattern, resolve_words, use_leaf_res,
+};
 use super::{Meter, class};
 use crate::consts::{NONE, NS_TYPE, NS_VALUE, bst, da, dk, fuel, ovf, pf, res, seg};
 use concorde_lex::sym;
@@ -53,12 +55,16 @@ pub(super) fn is_def_kind(x: u32) -> bool {
     .any(|&d| kk(d) == x)
 }
 
-/// Whether node `i` of kind `x` gets a record (shorthand field patterns and initialisers only).
+/// Whether node `i` of kind `x` gets a record (shorthand field patterns and initialisers only; the leaves of `use`
+/// trees, not their groups).
 fn gets_record(a: &Arena<'_>, i: u32, x: u32) -> bool {
+    let fl = a.flags(i);
+    if x == kk(k::USE_TREE) {
+        return fl & k::F_GROUP == 0;
+    }
     if !body_path_kind(x) {
         return false;
     }
-    let fl = a.flags(i);
     if x == kk(k::E_FIELD_INIT) && fl & k::F_FI_SHORTHAND == 0 {
         return false;
     }
@@ -377,6 +383,26 @@ pub fn body_paths(
             continue;
         }
         if !gets_record(a, i, x) {
+            i += 1;
+            continue;
+        }
+
+        // A `use` leaf of a block: what it imports (body preparation takes the traits it brings into scope). One in a
+        // module declared inside the body would resolve in that module, which this thread does not track.
+        if x == kk(k::USE_TREE) {
+            let mut p = if nested {
+                PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED }
+            } else {
+                use_leaf_res(t, a, d0, i, d, mm, cr, ed, &mut o, m)
+            };
+            if p.rest > pf::REST_MASK {
+                p.rest = pf::REST_MASK;
+            }
+            if out.len() < first_out + cnt_max as usize {
+                out.push([i, p.res, p.flags | p.rest]);
+            } else {
+                st |= bst::OUT;
+            }
             i += 1;
             continue;
         }

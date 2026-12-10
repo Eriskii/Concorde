@@ -8,12 +8,11 @@ publish.workspace = true
 
 [dependencies]
 block2 = "0.6"
+# The timeline (`concorde_cpu::trace`): command buffers' GPU intervals, boot spans.
+concorde-cpu = { path = "../concorde-cpu" }
 libc = "0.2"
 objc2.workspace = true
 # NSArray: `MTLCopyAllDevices` returns one. MTLBlitCommandEncoder: the one-kilobyte fill that wakes the GPU in `boot`.
 objc2-foundation = { workspace = true, features = ["NSArray"] }
 objc2-metal = { workspace = true, features = ["block2", "MTLBlitCommandEncoder"] }
 
-[dev-dependencies]
-# The boot benchmarks run a fake CPU workload on its pool, at utility QoS like the real boot-window workers.
-concorde-cpu = { path = "../concorde-cpu" }

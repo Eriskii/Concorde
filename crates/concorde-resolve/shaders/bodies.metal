@@ -47,10 +47,12 @@ inline bool body_path_kind(uint k) {
         || k == K_E_FIELD_INIT || k == K_PAT_FIELD;
 }
 
-// Whether node `i` of kind `k` gets a record (shorthand field patterns and initialisers only).
+// Whether node `i` of kind `k` gets a record (shorthand field patterns and initialisers only; the leaves of `use`
+// trees, not their groups).
 inline bool gets_record(device const uint* head, uint i, uint k) {
-    if (!body_path_kind(k)) return false;
     uint fl = flags_of(head[i]);
+    if (k == K_USE_TREE) return (fl & A_F_GROUP) == 0u;
+    if (!body_path_kind(k)) return false;
     if (k == K_E_FIELD_INIT && (fl & A_F_FI_SHORTHAND) == 0u) return false;
     if (k == K_PAT_FIELD && (fl & A_F_SHORTHAND) == 0u) return false;
     return true;
@@ -367,6 +369,20 @@ kernel void res_body_paths(
             continue;
         }
         if (!gets_record(head, i, k)) continue;
+
+        // A `use` leaf of a block: what it imports (body preparation takes the traits it brings into scope). One in a
+        // module declared inside the body would resolve in that module, which this thread does not track.
+        if (k == K_USE_TREE) {
+            PathOut o;
+            if (nested) {
+                o.res = res_make(RC_ERR, 0u); o.rest = 0u; o.flags = PF_UNRESOLVED;
+            } else {
+                o = use_leaf_res(t, a, d0, n_defs, i, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
+            }
+            if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
+            if (out < out_end) bout[out++] = uint4(i, o.res, o.flags | o.rest, 0u); else st |= BST_OUT;
+            continue;
+        }
 
         // 1. The segment words; locals for the first segment, then the scopes around (`resolve_words`).
         Words wd;

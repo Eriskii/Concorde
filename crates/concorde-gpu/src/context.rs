@@ -169,6 +169,9 @@ impl CommandBatch {
         // Real work is handed over: a running clock pump must not queue anything behind it.
         boot::pump_handover();
         self.enc.endEncoding();
+        if concorde_cpu::trace::enabled() {
+            trace_on_completion(&self.cmd, concorde_cpu::trace::current());
+        }
         self.cmd.commit();
         self.committed.set(true);
         PendingBatch {
@@ -215,6 +218,19 @@ impl CommandBatch {
     pub fn commit_and_wait(self) -> Result<f64, String> {
         self.commit().wait()
     }
+}
+
+/// Records the command buffer's GPU interval in the timeline (`concorde_cpu::trace`) once it completes, named after
+/// the span that committed it.
+pub(crate) fn trace_on_completion(cmd: &ProtocolObject<dyn MTLCommandBuffer>, name: String) {
+    let committed = concorde_cpu::trace::now();
+    let handler = RcBlock::new(move |c: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        // SAFETY: Metal passes the completed command buffer, alive for the call.
+        let c = unsafe { c.as_ref() };
+        concorde_cpu::trace::gpu_interval(&name, committed, c.GPUStartTime(), c.GPUEndTime());
+    });
+    // SAFETY: Metal copies (retains) the block; it captures only `Send` state.
+    unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&handler)) };
 }
 
 impl PendingBatch {

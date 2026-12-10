@@ -115,10 +115,12 @@ __attribute__((noinline)) PathOut resolve_tail(
         cur = (res_class(res) == RC_DEF) ? t.d1[res_payload(res)].y : NONE;
         i++;
     }
-    // A path to a module in type position, written with a primitive type's name, is the primitive (`use crate::str;`
-    // does not hide `str`); so is a failed path starting with one.
-    if (o.rest == 0u && res_class(res) == RC_DEF && def_kind_of(d0[res_payload(res)]) == DK_MOD && sw[0] < SEG_SPECIAL
-        && ns_last == NS_TYPE) {
+    // rustc's primitive fallback (`resolve_qpath`): a path to a module in type position, or a failed path in type
+    // position or of several segments, whose first segment is a primitive type's name is that primitive (`use
+    // crate::str;` does not hide `str`; `char::is_whitespace` with core's module `char` in scope).
+    bool to_mod = o.rest == 0u && res_class(res) == RC_DEF && def_kind_of(d0[res_payload(res)]) == DK_MOD;
+    bool failed = (o.flags & PF_UNRESOLVED) != 0u;
+    if (sw[0] < SEG_SPECIAL && ((to_mod && ns_last == NS_TYPE) || (failed && (ns_last == NS_TYPE || n > 1u)))) {
         uint pr = prim_of(t, sw[0]);
         if (pr != 0u) { res = pr; o.rest = n - 1u; o.flags &= ~PF_UNRESOLVED; }
     }
@@ -184,6 +186,22 @@ __attribute__((noinline)) PathOut resolve_segs(
     return resolve_tail(t, d0, sw, n, i, res, cur, m, ns_last, o.flags, ovf);
 }
 
+// `<T as Trait>::Name` from the resolution `o` of its trait path (the first `nt` of `n` segments): the trait's item
+// `Name` when it has one, else the trait with the rest left. Twin: `twin::paths::qself_finish`.
+inline PathOut qself_finish(
+    thread const Tab& t, PathOut o, thread const uint* sw, uint n, uint nt, uint ns_last, uint m, thread uint& ovf
+) {
+    o.rest += n - nt;
+    if (o.rest == 1u && res_class(o.res) == RC_DEF) {
+        uint tc = t.d1[res_payload(o.res)].y;
+        if (tc != NONE && t.cinfo[tc].z == DK_TRAIT && nt < n && sw[nt] < SEG_SPECIAL) {
+            Look r = look_in(t, tc, ns_last, sw[nt], NONE, uint3(NONE, NONE, NONE), m, ovf);
+            if (r.status == LK_FOUND) { o.res = r.res; o.rest = 0u; }
+        }
+    }
+    o.flags |= PF_QSELF;
+    return o;
+}
 
 // `<T as Trait>::Name`: the trait path is the first `nt` segments; Name is looked up in the trait when it is an item of
 // the trait itself (rustc then gives the assoc item), else the trait is returned with the segments left over.
@@ -193,15 +211,8 @@ __attribute__((noinline)) PathOut resolve_qself(
 ) {
     PathOut o; o.res = 0u; o.rest = n; o.flags = 0u;
     if (nt != 0u && nt <= n) {
-        o = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, nt, NS_TYPE, ed_idx, ovf);
-        o.rest += n - nt;
-        if (o.rest == 1u && res_class(o.res) == RC_DEF) {
-            uint tc = t.d1[res_payload(o.res)].y;
-            if (tc != NONE && t.cinfo[tc].z == DK_TRAIT && nt < n && sw[nt] < SEG_SPECIAL) {
-                Look r = look_in(t, tc, ns_last, sw[nt], NONE, uint3(NONE, NONE, NONE), m, ovf);
-                if (r.status == LK_FOUND) { o.res = r.res; o.rest = 0u; }
-            }
-        }
+        PathOut tp = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, nt, NS_TYPE, ed_idx, ovf);
+        return qself_finish(t, tp, sw, n, nt, ns_last, m, ovf);
     }
     o.flags |= PF_QSELF;
     return o;

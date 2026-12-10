@@ -28,8 +28,10 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
                 }
                 // The arm is `{ tokens }` or, in expression position, an expression up to a depth-0 `,`.
                 let (body, next) = if t.kind[j + 2] == kind::OPEN_BRACE {
+                    // A `,` may follow the braces (`a => { .. }, _ => { .. }`).
                     let close = group_end(&t.view(), j + 2, hi);
-                    (j + 3..close, close + 1)
+                    let comma = close + 1 < hi && t.kind[close + 1] == kind::PUNCT && t.aux[close + 1] == b',' as u32;
+                    (j + 3..close, close + 1 + comma as usize)
                 } else {
                     let mut e = j + 2;
                     while e < hi && !(t.kind[e] == kind::PUNCT && t.aux[e] == b',' as u32) {

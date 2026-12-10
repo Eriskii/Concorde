@@ -52,7 +52,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             }
         }
         BI_ASSERT => {
-            let parts = split_commas(&ex.toks, lo, hi);
+            let parts = split_exprs(&ex.toks, lo, hi);
             let cond = *parts.first().ok_or("macro requires a boolean expression as an argument")?;
             let text = crate::print::tokens_to_string(&ex.toks, &ex.src, &ex.syms, cond.0, cond.1);
             let mut e = Emit::new(ex, call, m);

@@ -26,6 +26,10 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
+/// Phase B of lowering runs in this many shards, one thread each (`CONCORDE_LOWER_SHARDS` overrides; 1 = serial). The
+/// output depends on it, so it is fixed rather than taken from the machine.
+const LOWER_SHARDS: usize = 8;
+
 /// Chunk sizes of the type checker's waves (nodes, bodies).
 const WAVE_NODES: usize = 4000;
 const WAVE_BODIES: usize = 64;
@@ -145,11 +149,25 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.stage("module alloc", ms(t));
     let t = Instant::now();
     let prov = Provider { ex: &world.ex, refs, dump: &dump, src: &src };
-    let env = concorde_lower::Env { facts: &p.facts, sworld: &p.sworld, dump: &dump, tcx: p.tcx, user_krate: user };
+    let env = concorde_lower::Env {
+        facts: &p.facts,
+        sworld: &p.sworld,
+        dump: &dump,
+        tcx: p.tcx,
+        user_krate: user,
+        ctx: Some(&world.ctx),
+    };
     let root_const: Vec<bool> = roots.iter().map(|&d| is_const(&p.sworld, d)).collect();
-    let lo = concorde_lower::Opts { roots, keep_going: cfg.keep_going };
+    let shards = std::env::var("CONCORDE_LOWER_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOWER_SHARDS);
+    let lo = concorde_lower::Opts { roots, keep_going: cfg.keep_going, shards, threads: cfg.threads };
     let (m, ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
-    sc.stage("lower (all roots + instances) [cpu, 1 thread]", ms(t));
+    sc.stage(&format!("lower (all roots + instances) [cpu, {shards} shards]"), ms(t));
+    if shards > 1 {
+        sc.notes.push(format!(
+            "lowering: phase B in {shards} shards on {} threads; instance counts include generic instances that more than one shard lowered",
+            cfg.threads.min(shards)
+        ));
+    }
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }

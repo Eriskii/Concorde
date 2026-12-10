@@ -34,7 +34,13 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    `main` reaches) are initialized before `main`.
 2. **Phase B:** every other root, from the driver: every non-generic fn, assoc fn, const and static initializer of every
    crate the program links. The worklist continues until no new instance appears, so it collects the generic instances
-   all those bodies need.
+   all those bodies need. Phase B runs in a fixed number of shards (`Opts::shards`, 8 in the driver) on as many threads
+   (`concorde-lower/src/shards.rs`): the roots are cut into contiguous ranges of about equal size, each shard copies the
+   phase-A state (instance table, statics, vtables, strings, interner, ADT table) and its own copy of the module, and
+   lowers its roots and their instances. `merge.rs` then appends the shards' modules to the base in shard order,
+   shifting every function, block, op, rodata, data, import and thread-local reference; a static several shards
+   reference exists once (the first shard's copy). A generic instance two shards both need is lowered twice (about 14%
+   more functions for a std hello world). The output depends on the shard count only, never on timing.
 3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
    rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
 

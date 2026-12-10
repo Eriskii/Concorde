@@ -50,10 +50,13 @@ kernel void ix_flag(
     device const uint* dead   [[buffer(2)]],
     device uint* flag         [[buffer(3)]],
     constant PrepParams& p    [[buffer(4)]],
+    device atomic_uint* status [[buffer(5)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= p.n_nodes) return;
-    flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead)) ? 1u : 0u;
+    uint ovf = 0;
+    flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead, ovf)) ? 1u : 0u;
+    if (ovf != 0u) atomic_fetch_add_explicit(&status[TY_ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // Records of the impls in `ilist` (arena nodes). tflag / hflag mark trait and inherent impls.

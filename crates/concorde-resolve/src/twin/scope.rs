@@ -1,0 +1,400 @@
+//! Twin of the scope lookups of the body kernel (`shaders/scope.metal`): items and `use`s declared in blocks, the
+//! segment words of a path node, the per-thread cache of first-segment lookups, and the resolution of a path from its
+//! words.
+
+use super::bodies::{is_def_kind, kk};
+use super::look::Tab;
+use super::paths::{
+    Arena, PATH_MAX_SEGS, PathOut, def_of_node0, first_named, resolve_qself, resolve_segs, resolve_tail, seg_word,
+};
+use super::{Meter, class};
+use crate::consts::{NONE, NS_TYPE, NS_VALUE, fuel, ovf, pf, res, seg};
+use concorde_lex::sym;
+use concorde_syntax::ast as k;
+
+/// Use trees from a leaf up to the root tree (`CHAIN_MAX` in `tables.metal`).
+const CHAIN_MAX: usize = 16;
+
+fn is_type_item(x: u32) -> bool {
+    [k::STRUCT, k::UNION, k::ENUM, k::TRAIT, k::TYPE_ALIAS, k::MOD].iter().any(|&d| kk(d) == x)
+}
+
+/// `block_item`: the item declared directly in block `blk` named `name`, in namespace `ns`.
+fn block_item(a: &Arena<'_>, d0: &[[u32; 4]], blk: u32, name: u32, ns: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let end = blk.wrapping_add(a.size(blk));
+    let mut c = blk + 1;
+    let (mut f, mut r) = (0u32, 0u32);
+    while c < end {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let cur = c;
+        c = c.wrapping_add(a.size(cur));
+        if a.payload[cur as usize] != name {
+            continue;
+        }
+        let x = a.kind(cur);
+        let ok = if ns == NS_TYPE {
+            is_type_item(x)
+        } else if ns == NS_VALUE {
+            x == kk(k::FN)
+                || x == kk(k::CONST)
+                || x == kk(k::STATIC)
+                || (x == kk(k::STRUCT) && a.flags(cur) & k::F_NAMED == 0)
+        } else {
+            false
+        };
+        if ok {
+            let d = def_of_node0(d0, cur);
+            if d != NONE {
+                r = res::make(res::DEF, d);
+                break;
+            }
+        }
+    }
+    m.note(class::KIDS, f);
+    r
+}
+
+/// `block_has_scope_items`: whether block `blk` declares an item or a `use` (every child is looked at).
+pub(super) fn block_has_scope_items(a: &Arena<'_>, blk: u32, o: &mut u32, m: &mut Meter) -> bool {
+    let end = blk.wrapping_add(a.size(blk));
+    let mut c = blk + 1;
+    let (mut f, mut r) = (0u32, false);
+    while c < end {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let x = a.kind(c);
+        if (is_def_kind(x) && x != kk(k::EXTERN_BLOCK) && x != kk(k::MACRO_RULES) && x != kk(k::IMPL))
+            || x == kk(k::USE)
+        {
+            r = true;
+            break;
+        }
+        c = c.wrapping_add(a.size(c));
+    }
+    m.note(class::KIDS, f);
+    r
+}
+
+/// `tree_segs`: the leading path segments of use tree `t`.
+fn tree_segs(a: &Arena<'_>, t: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let end = t.wrapping_add(a.size(t));
+    let mut c = t + 1;
+    let (mut n, mut f) = (0u32, 0u32);
+    while c < end && a.kind(c) == kk(k::PATH_SEG) {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        n += 1;
+        c = c.wrapping_add(a.size(c));
+    }
+    m.note(class::KIDS, f);
+    n
+}
+
+/// `tree_chain`: the use trees from `leaf` up to the root tree; their number.
+fn tree_chain(a: &Arena<'_>, leaf: u32, chain: &mut [u32; CHAIN_MAX]) -> usize {
+    let mut n = 0;
+    let mut t = leaf;
+    while n < CHAIN_MAX {
+        chain[n] = t;
+        n += 1;
+        let p = a.parent[t as usize];
+        if p == NONE {
+            break;
+        }
+        if a.kind(p) == kk(k::USE_TREE) {
+            t = p;
+            continue;
+        }
+        break;
+    }
+    n
+}
+
+/// `block_use`: the `use` leaf of block `blk` that binds `name`, resolved as a path in the owner's scope; 0 if none.
+fn block_use(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    blk: u32,
+    name: u32,
+    ns: u32,
+    d: u32,
+    mm: u32,
+    cr: u32,
+    ed: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> u32 {
+    let end = blk.wrapping_add(a.size(blk));
+    let mut c = blk + 1;
+    let (mut fo, mut r) = (0u32, 0u32);
+    'items: while c < end {
+        fo += 1;
+        if fo > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let cur = c;
+        c = c.wrapping_add(a.size(cur));
+        if a.kind(cur) != kk(k::USE) {
+            continue;
+        }
+        let uend = cur.wrapping_add(a.size(cur));
+        let mut lf = cur + 1;
+        let mut fi = 0u32;
+        while lf < uend {
+            fi += 1;
+            if fi > fuel::KIDS {
+                *o |= ovf::FUEL;
+                break;
+            }
+            let leaf = lf;
+            lf += 1;
+            if a.kind(leaf) != kk(k::USE_TREE) || a.flags(leaf) & (k::F_GROUP | k::F_GLOB) != 0 {
+                continue;
+            }
+            let mut chain = [0u32; CHAIN_MAX];
+            let depth = tree_chain(a, leaf, &mut chain);
+            let mut sw = [0u32; PATH_MAX_SEGS];
+            let mut cnt = 0usize;
+            if a.flags(chain[depth - 1]) & k::F_GLOBAL != 0 {
+                sw[cnt] = seg::ROOT;
+                cnt += 1;
+            }
+            for ci in (1..=depth).rev() {
+                let tn = chain[ci - 1];
+                let nsg = tree_segs(a, tn, o, m);
+                let mut s = tn + 1;
+                let mut q = 0;
+                while q < nsg && cnt < PATH_MAX_SEGS {
+                    sw[cnt] = seg_word(a, t.wk, cr, s);
+                    cnt += 1;
+                    q += 1;
+                    s = s.wrapping_add(a.size(s));
+                }
+            }
+            if cnt >= 2 && sw[cnt - 1] == seg::SELF_MOD && a.flags(leaf) & k::F_GLOB == 0 {
+                cnt -= 1;
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let alias = a.payload[leaf as usize];
+            let bound = if alias != NONE { alias } else { sw[cnt - 1] };
+            if bound != name || alias == sym::UNDERSCORE {
+                continue;
+            }
+            let p = resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, ns, ed, o, m);
+            if p.res != 0 && res::class(p.res) != res::ERR {
+                r = p.res;
+                m.note(class::KIDS, fi);
+                break 'items;
+            }
+        }
+        m.note(class::KIDS, fi);
+    }
+    m.note(class::KIDS, fo);
+    r
+}
+
+/// `param_pattern`: the pattern of parameter `pr` (its first child of a pattern kind), or `NONE`.
+pub(super) fn param_pattern(a: &Arena<'_>, pr: u32, o: &mut u32, m: &mut Meter) -> u32 {
+    let end = pr.wrapping_add(a.size(pr));
+    let mut c = pr + 1;
+    let (mut f, mut r) = (0u32, NONE);
+    while c < end {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        let x = a.kind(c);
+        if x >= kk(k::PAT_WILD) && x <= kk(k::PAT_CONST) {
+            r = c;
+            break;
+        }
+        c = c.wrapping_add(a.size(c));
+    }
+    m.note(class::KIDS, f);
+    r
+}
+
+/// Segment words and namespace of a path node (`struct Words` in `bodies.metal`).
+pub(super) struct Words {
+    pub sw: [u32; PATH_MAX_SEGS],
+    pub cnt: usize,
+    pub ns_last: u32,
+    pub qself: bool,
+    pub nt: u32,
+    /// An identifier pattern that may name a constant (no `ref`, `mut` or `@`).
+    pub pbc: bool,
+}
+
+/// `node_words`: the segment words of record node `i` (of kind `x`) in crate `cr`.
+pub(super) fn node_words(t: &Tab<'_>, a: &Arena<'_>, i: u32, x: u32, cr: u32, o: &mut u32, m: &mut Meter) -> Words {
+    let mut wd = Words { sw: [0; PATH_MAX_SEGS], cnt: 0, ns_last: NS_VALUE, qself: false, nt: 0, pbc: false };
+    let fl = a.flags(i);
+    if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) || x == kk(k::E_FIELD_INIT) {
+        wd.sw[0] = a.payload[i as usize];
+        wd.cnt = 1;
+        wd.pbc = x == kk(k::PAT_IDENT) && fl & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0;
+        return wd;
+    }
+    let global = fl & k::F_GLOBAL != 0;
+    if global {
+        wd.sw[0] = seg::ROOT;
+        wd.cnt = 1;
+    }
+    let e2 = i.wrapping_add(a.size(i));
+    let mut c = i + 1;
+    let mut f = 0;
+    while c < e2 {
+        f += 1;
+        if f > fuel::KIDS {
+            *o |= ovf::FUEL;
+            break;
+        }
+        if a.kind(c) == kk(k::PATH_SEG) && wd.cnt < PATH_MAX_SEGS {
+            wd.sw[wd.cnt] = seg_word(a, t.wk, cr, c);
+            wd.cnt += 1;
+        }
+        c = c.wrapping_add(a.size(c));
+    }
+    m.note(class::KIDS, f);
+    wd.qself = (x == kk(k::TY_PATH) || x == kk(k::E_PATH) || x == kk(k::PAT_PATH)) && fl & k::F_QSELF != 0;
+    wd.nt = a.payload[i as usize];
+    if wd.qself && global {
+        wd.nt = wd.nt.wrapping_add(1);
+    }
+    if x == kk(k::TY_PATH) || x == kk(k::TRAIT_BOUND) {
+        wd.ns_last = NS_TYPE;
+    }
+    let pk = a.kind(a.parent[i as usize]);
+    if (x == kk(k::E_PATH) && pk == kk(k::E_STRUCT)) || (x == kk(k::PAT_PATH) && pk == kk(k::PAT_STRUCT)) {
+        wd.ns_last = NS_TYPE;
+    }
+    wd
+}
+
+/// Entries of a body thread's cache of first-segment lookups outside the locals.
+pub const NAME_CACHE: usize = 16;
+
+/// `struct NameCache` in `scope.metal`, direct-mapped. The lookup of a first segment past the locals (block items and
+/// `use`s, the generics of the def in scope, the module scope) is a function of the name, the namespaces, that def and
+/// the innermost block with items (whose ancestors with items are the rest of the stack); module and crate are the
+/// body's.
+pub struct NameCache {
+    key: [[u32; 4]; NAME_CACHE],
+    val: [[u32; 2]; NAME_CACHE],
+}
+
+impl NameCache {
+    pub fn new() -> Self {
+        NameCache { key: [[NONE; 4]; NAME_CACHE], val: [[0; 2]; NAME_CACHE] }
+    }
+}
+
+/// `scope_first`: block items and `use`s (innermost first; a const used as a generic argument as a value), then
+/// `first_named`, through the cache.
+fn scope_first(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    nc: &mut NameCache,
+    blocks: &[u32],
+    d: u32,
+    dd: u32,
+    mm: u32,
+    cr: u32,
+    ed: u32,
+    w0: u32,
+    ns0: u32,
+    ns_last: u32,
+    n: u32,
+    flags: &mut u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> u32 {
+    let single_ty = n == 1 && ns_last == NS_TYPE;
+    let x = ns0 | (single_ty as u32) << 2;
+    let top = blocks.last().copied().unwrap_or(NONE);
+    let slot = (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (NAME_CACHE - 1);
+    if nc.key[slot] == [w0, x, dd, top] {
+        *flags |= nc.val[slot][1];
+        return nc.val[slot][0];
+    }
+    let mut first = 0u32;
+    let mut fl = 0u32;
+    let mut r = blocks.len();
+    while r > 0 && first == 0 {
+        first = block_item(a, d0, blocks[r - 1], w0, ns0, o, m);
+        if first == 0 {
+            first = block_use(t, a, d0, blocks[r - 1], w0, ns0, d, mm, cr, ed, o, m);
+        }
+        r -= 1;
+    }
+    if first == 0 && single_ty {
+        // A const item or const parameter used as a generic argument.
+        let mut r = blocks.len();
+        while r > 0 && first == 0 {
+            first = block_item(a, d0, blocks[r - 1], w0, NS_VALUE, o, m);
+            r -= 1;
+        }
+    }
+    if first == 0 {
+        first = first_named(t, a, d0, dd, mm, cr, w0, ns0, ns_last, n, &mut fl, o, m);
+    }
+    nc.key[slot] = [w0, x, dd, top];
+    nc.val[slot] = [first, fl];
+    *flags |= fl;
+    first
+}
+
+/// `resolve_words`: a path from its words; `first` is what the locals gave its first segment (0: nothing). Then the
+/// block items and `use`s (innermost first), the generics of `dd` and the module scope, and the rest of the path.
+pub(super) fn resolve_words(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    wd: &Words,
+    mut first: u32,
+    nc: &mut NameCache,
+    blocks: &[u32],
+    d: u32,
+    dd: u32,
+    mm: u32,
+    cr: u32,
+    ed: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    let mut p = PathOut::default();
+    let n = wd.cnt as u32;
+    let w0 = if wd.cnt > 0 { wd.sw[0] } else { NONE };
+    if !wd.qself && wd.cnt > 0 && w0 < seg::SPECIAL {
+        let ns0 = if wd.cnt == 1 { wd.ns_last } else { NS_TYPE };
+        if first == 0 {
+            first = scope_first(t, a, d0, nc, blocks, d, dd, mm, cr, ed, w0, ns0, wd.ns_last, n, &mut p.flags, o, m);
+        }
+        if first != 0 {
+            return resolve_tail(t, d0, &wd.sw, n, 1, first, NONE, mm, wd.ns_last, p.flags, o, m);
+        }
+    }
+    if wd.qself {
+        resolve_qself(t, a, d0, dd, mm, cr, &wd.sw, n, wd.nt, wd.ns_last, ed, o, m)
+    } else if wd.cnt > 0 {
+        resolve_segs(t, a, d0, dd, mm, cr, &wd.sw, n, wd.ns_last, ed, o, m)
+    } else {
+        PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED }
+    }
+}

@@ -19,7 +19,8 @@ kernel void res_def_module(
     bool cont = (kd == DK_MOD || kd == DK_ENUM || kd == DK_TRAIT);
     uint module = NONE;
     uint p = info.w;
-    while (p != NONE) {
+    for (uint f = 0u; p != NONE; f++) {
+        if (f >= FUEL_DEFS) { atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed); break; }
         uint4 pi = d0[p];
         if (def_kind_of(pi) == DK_MOD) { module = s_cont[p]; break; }
         p = pi.w;

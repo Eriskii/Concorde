@@ -63,6 +63,18 @@ impl Solver<'_> {
         m
     }
 
+    /// The arguments an impl is instantiated with: variable `base + p` for type parameter `p`, and for a const
+    /// parameter the const its header matched (consts are not inferred; one left unmatched becomes the error const
+    /// in `subst`).
+    fn fresh_params(&mut self, np: u32, base: u32, pbind: &[u32]) -> Vec<u32> {
+        (0..np)
+            .map(|p| match pbind.get(p as usize) {
+                Some(&c) if c != UNSET && c & CONST_TAG != 0 => c,
+                _ => self.tcx.infer(base + p, 0),
+            })
+            .collect()
+    }
+
     fn has_local_var(&self, t: u32, ng: u32) -> bool {
         t != UNSET && self.tcx.any_node(t, tf::HAS_INFER, &|tcx, x| matches!(tcx.as_infer(x), Some((v, _)) if v >= ng))
     }
@@ -82,7 +94,7 @@ impl Solver<'_> {
                 let Some(mut st) = self.match_impl(cand.id, &goal) else { return Err(Answer::of(Status::No)) };
                 let im = self.w.impls[cand.id as usize];
                 let np = self.w.gen_total[im.def as usize];
-                let fresh: Vec<u32> = (0..np).map(|p| self.tcx.infer(ng + p, 0)).collect();
+                let fresh = self.fresh_params(np, ng, &st.pbind);
                 st.ivar.resize((ng + np) as usize, UNSET);
                 for k in 0..ng as usize {
                     if st.ivar[k] != UNSET && st.is_pat(k) {
@@ -336,7 +348,7 @@ impl Solver<'_> {
                 if !super::unify::unify_args(&self.tcx, self.tcx.list(b.tref), self.tcx.list(a.tref), &mut st, false) {
                     return Step::Done(Answer::of(Status::No));
                 }
-                let fresh: Vec<u32> = (0..np).map(|p| self.tcx.infer(p, 0)).collect();
+                let fresh = self.fresh_params(np, 0, &st.pbind);
                 st.ivar = st.pbind.clone();
                 let mut obls = Vec::new();
                 for pr in self.w.preds_of(b.def).to_vec() {

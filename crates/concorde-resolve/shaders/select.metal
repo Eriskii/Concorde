@@ -9,12 +9,13 @@
 struct SelParams { uint has_dead; uint items_cap; uint paths_cap; uint pad; };
 
 inline uint2 sel_class(
-    device const uint* head, device const uint* parent, device const uint* dead, uint i, uint has_dead
+    device const uint* head, device const uint* parent, device const uint* dead, uint i, uint has_dead,
+    thread uint& ovf
 ) {
     uint h = head[i];
     bool item = is_item_node(h);
     bool path = is_path_node(h);
-    if ((item || path) && !node_alive(dead, parent, i, has_dead)) return uint2(0u, 0u);
+    if ((item || path) && !node_alive(dead, parent, i, has_dead, ovf)) return uint2(0u, 0u);
     return uint2(item ? 1u : 0u, path ? 1u : 0u);
 }
 
@@ -34,10 +35,11 @@ kernel void res_sel_count(
     threadgroup uint2 sg_sum[8];
     uint a = 0, b = 0;
     uint base = blk * SEL_BLOCK + lid * SEL_PER_THREAD;
+    uint ovf = 0;   // `res_sel_emit` makes the same walks and reports them
     for (uint j = 0; j < SEL_PER_THREAD; j++) {
         uint i = base + j;
         if (i < n_nodes) {
-            uint2 c = sel_class(head, parent, dead, i, p.has_dead);
+            uint2 c = sel_class(head, parent, dead, i, p.has_dead, ovf);
             a += c.x;
             b += c.y;
         }
@@ -74,12 +76,14 @@ kernel void res_sel_emit(
     uint base = blk * SEL_BLOCK + lid * SEL_PER_THREAD;
     uint2 cls[SEL_PER_THREAD];
     uint a = 0, b = 0;
+    uint ovf = 0;
     for (uint j = 0; j < SEL_PER_THREAD; j++) {
         uint i = base + j;
-        cls[j] = (i < n_nodes) ? sel_class(head, parent, dead, i, p.has_dead) : uint2(0u, 0u);
+        cls[j] = (i < n_nodes) ? sel_class(head, parent, dead, i, p.has_dead, ovf) : uint2(0u, 0u);
         a += cls[j].x;
         b += cls[j].y;
     }
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
     // Exclusive prefix over the threads of the block.
     uint pa = simd_prefix_exclusive_sum(a);
     uint pb = simd_prefix_exclusive_sum(b);

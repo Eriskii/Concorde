@@ -1,7 +1,7 @@
 //! Encoding of the import fixpoint rounds and of the header path resolution, plus the shared binding of the lookup
 //! tables (`TAB_PARAMS` in `shaders/lookup.metal`).
 
-use crate::consts::{slot, st};
+use crate::consts::slot;
 use crate::gpu::Gpu;
 use crate::input::ResolveInput;
 use crate::tables::Resolved;
@@ -28,7 +28,7 @@ pub(crate) fn bind_tab(b: &CommandBatch, r: &Resolved) {
     b.set_buffer(13, &r.ext_val);
     b.set_buffer(14, &r.wk);
     b.set_buffer(15, &r.dyn_ext);
-    b.set_buffer_offset(16, &r.status, st::DYN_EXT * 4);
+    b.set_buffer(16, &r.status);
 }
 
 /// Encodes `ROUNDS` rounds numbered from `first`.

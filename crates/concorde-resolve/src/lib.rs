@@ -13,6 +13,7 @@ mod pipeline;
 pub mod query;
 mod rounds;
 pub mod tables;
+pub mod twin;
 
 use concorde_gpu::{LibrarySpec, MetalContext};
 
@@ -95,9 +96,10 @@ pub const LIBS: &[Lib] = &[
             ("tables.metal", TABLES),
             ("lookup.metal", LOOKUP),
             ("paths.metal", include_str!("../shaders/paths.metal")),
+            ("scope.metal", include_str!("../shaders/scope.metal")),
             ("bodies.metal", include_str!("../shaders/bodies.metal")),
         ],
-        kernels: &["res_body_count", "res_body_paths"],
+        kernels: &["res_body_count", "res_body_paths", "res_body_merge"],
     },
 ];
 

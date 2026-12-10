@@ -198,7 +198,7 @@ fn typed_node(b: &Body, n: u32) -> bool {
     !ctor_path
 }
 
-fn verdict(tcx: &Tcx, tb: &TypedBody) -> Verdict {
+pub(crate) fn verdict(tcx: &Tcx, tb: &TypedBody) -> Verdict {
     use concorde_ty::consts::tf;
     if let Some(u) = &tb.unsupported {
         return Verdict::Unsupported(u.clone());
@@ -223,14 +223,67 @@ fn verdict(tcx: &Tcx, tb: &TypedBody) -> Verdict {
 }
 
 /// The pieces of one chunk and its wave statistics.
-type ChunkOut = (Vec<Part>, WaveStats);
+pub(crate) type ChunkOut = (Vec<Part>, WaveStats);
 
 /// One checked piece of a chunk (the whole chunk, or one body of a chunk that panicked): results in virtual ids.
-struct Part {
-    idx: Vec<usize>,
-    typed: Vec<TypedBody>,
-    verdicts: Vec<Verdict>,
-    delta: Delta,
+pub(crate) struct Part {
+    pub(crate) idx: Vec<usize>,
+    pub(crate) typed: Vec<TypedBody>,
+    pub(crate) verdicts: Vec<Verdict>,
+    pub(crate) delta: Delta,
+}
+
+/// The typed results of a checked chunk, with their verdicts and the delta of new types (`chk.s` holds the types).
+pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base) -> Part {
+    let mut typed = chk.typed();
+    let verdicts: Vec<Verdict> = typed.iter().map(|tb| verdict(&chk.s.tcx, tb)).collect();
+    let mut ex = Export::new(&chk.s.tcx, base);
+    for tb in typed.iter_mut() {
+        ex.body(tb);
+    }
+    Part { idx: idx.to_vec(), typed, verdicts, delta: ex.d }
+}
+
+/// A body whose solver panicked even when checked alone.
+pub(crate) fn panicked(bodies: &[Body], i: usize) -> Part {
+    let tb = TypedBody { def: bodies[i].def, unsupported: Some("solver panic".into()), ..Default::default() };
+    Part {
+        idx: vec![i],
+        verdicts: vec![Verdict::Unsupported("solver panic".into())],
+        typed: vec![tb],
+        delta: Delta::default(),
+    }
+}
+
+/// Checks chunk `idx` on the CPU; a chunk whose solver panics is retried body by body (each with a fresh solver).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_chunk_cpu<'w>(
+    f: &'w Facts,
+    w: &'w World,
+    tcx: &Tcx,
+    lang: &'w Lang,
+    bodies: &'w [Body],
+    solver: &mut Option<Solver<'w>>,
+    idx: &[usize],
+    panics: &AtomicUsize,
+) -> ChunkOut {
+    if let Some((p, s)) = attempt_typed(f, w, tcx, lang, bodies, solver, idx) {
+        return (vec![p], s);
+    }
+    let (mut parts, mut st) = (vec![], WaveStats::default());
+    for &i in idx {
+        match attempt_typed(f, w, tcx, lang, bodies, solver, &[i]) {
+            Some((p, s)) => {
+                parts.push(p);
+                st.merge(&s);
+            }
+            None => {
+                panics.fetch_add(1, Ordering::Relaxed);
+                parts.push(panicked(bodies, i));
+            }
+        }
+    }
+    (parts, st)
 }
 
 fn attempt_typed<'w>(
@@ -248,15 +301,9 @@ fn attempt_typed<'w>(
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut chk = Chk::new(f, w, s, lang, refs);
         chk.run();
-        let mut typed = chk.typed();
-        let verdicts: Vec<Verdict> = typed.iter().map(|tb| verdict(&chk.s.tcx, tb)).collect();
-        let mut ex = Export::new(&chk.s.tcx, base);
-        for tb in typed.iter_mut() {
-            ex.body(tb);
-        }
-        let delta = ex.d;
+        let part = part_of(&mut chk, idx, base);
         let st = chk.stats.clone();
-        (Part { idx: idx.to_vec(), typed, verdicts, delta }, st, chk.into_solver())
+        (part, st, chk.into_solver())
     }));
     match r {
         Ok((part, st, s)) => {
@@ -290,51 +337,25 @@ pub fn run_typed(
     {
         let shared: &Tcx = tcx;
         let (bodies, lang, cs) = (&bodies, &lang, &cs);
-        let (slots, setup, panics) = (&slots, &setup, &panics);
+        let next = AtomicUsize::new(0);
+        let (slots, setup, panics, next) = (&slots, &setup, &panics, &next);
         std::thread::scope(|sc| {
-            for wi in 0..threads {
+            for _ in 0..threads {
                 let b = std::thread::Builder::new().stack_size(256 << 20);
                 b.spawn_scoped(sc, move || {
                     let ts = Instant::now();
                     let mut solver = Some(Solver::new(w, shared.clone()));
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
-                    // Worker `wi` takes chunks `wi, wi + threads, ..`: a solver's caches carry over between its chunks
-                    // and can change results, so which worker checks which chunk must not depend on timing. (Measured on
-                    // the std graph: faster than dynamic scheduling with shared caches, and than a fresh solver per chunk.)
-                    for c in (wi..cs.len()).step_by(threads) {
-                        let mut parts = vec![];
-                        let mut st = WaveStats::default();
-                        match attempt_typed(f, w, shared, lang, bodies, &mut solver, &cs[c]) {
-                            Some((p, s)) => {
-                                parts.push(p);
-                                st = s;
-                            }
-                            None => {
-                                for &i in &cs[c] {
-                                    match attempt_typed(f, w, shared, lang, bodies, &mut solver, &[i]) {
-                                        Some((p, s)) => {
-                                            parts.push(p);
-                                            st.merge(&s);
-                                        }
-                                        None => {
-                                            panics.fetch_add(1, Ordering::Relaxed);
-                                            let tb = TypedBody {
-                                                def: bodies[i].def,
-                                                unsupported: Some("solver panic".into()),
-                                                ..Default::default()
-                                            };
-                                            parts.push(Part {
-                                                idx: vec![i],
-                                                verdicts: vec![Verdict::Unsupported("solver panic".into())],
-                                                typed: vec![tb],
-                                                delta: Delta::default(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                    // Chunks are taken in order by whichever worker is free. A solver's caches carry over between its
+                    // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
+                    // results.
+                    loop {
+                        let c = next.fetch_add(1, Ordering::Relaxed);
+                        if c >= cs.len() {
+                            break;
                         }
-                        slots.lock().unwrap()[c] = Some((parts, st));
+                        let out = check_chunk_cpu(f, w, shared, lang, bodies, &mut solver, &cs[c], panics);
+                        slots.lock().unwrap()[c] = Some(out);
                     }
                 })
                 .expect("checker thread");
@@ -342,8 +363,26 @@ pub fn run_typed(
         });
     }
     let check_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
     let all: Vec<ChunkOut> = slots.into_inner().unwrap().into_iter().map(|s| s.unwrap()).collect();
+    let setup_ms = *setup.lock().unwrap();
+    finish_typed(w, tcx, bodies.len(), all, threads, check_ms, setup_ms, panics.load(Ordering::Relaxed))
+}
+
+/// Moves the chunks' results (in chunk order) into `tcx`: their deltas imported serially, the results rewritten in
+/// parallel on `threads` threads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_typed(
+    w: &World,
+    tcx: &mut Tcx,
+    n: usize,
+    all: Vec<ChunkOut>,
+    threads: usize,
+    check_ms: f64,
+    setup_ms: f64,
+    panics: usize,
+) -> TypedRun {
+    let chunks = all.len();
+    let t = Instant::now();
     let n_before = tcx.ents.len() + tcx.pool.len();
     let mut stats = WaveStats::default();
     let mut maps = vec![];
@@ -375,7 +414,6 @@ pub fn run_typed(
             }
         });
     }
-    let n = bodies.len();
     let mut typed: Vec<Option<TypedBody>> = (0..n).map(|_| None).collect();
     let mut verdicts: Vec<Verdict> = vec![Verdict::Clean; n];
     for p in parts {
@@ -385,7 +423,6 @@ pub fn run_typed(
         }
     }
     let fix_ms = t.elapsed().as_secs_f64() * 1e3;
-    let setup_ms = *setup.lock().unwrap();
     TypedRun {
         typed: typed.into_iter().map(|t| t.unwrap_or_default()).collect(),
         verdicts,
@@ -394,8 +431,8 @@ pub fn run_typed(
         import_ms,
         fix_ms,
         setup_ms,
-        panics: panics.load(Ordering::Relaxed),
-        chunks: cs.len(),
+        panics,
+        chunks,
         new_types,
     }
 }

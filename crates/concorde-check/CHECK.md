@@ -9,7 +9,7 @@ final report of the task that built it; reproduce with the example below).
 
 | module | role |
 | --- | --- |
-| `prep/` | GPU-dependent seam. `bodies` (the batch: parse+expand, flatten, resolve), `flatten` (expander body arena with macro expansions spliced in -> flat `Body`), `locals` (scopes), batched `Resolved::query` for global paths, `facts_build` (fields, variants, params, methods by name, traits in scope), `ctor_sigs`. Produces `Prepared` (owned data). |
+| `prep/` | GPU-dependent seam. `bodies` (the batch: parse+expand, flatten, resolve), `flatten` (expander body arena with macro expansions spliced in -> flat `Body`, cfg-removed nodes left out, `Body::old` = the expander node of each node), `records` (the front's GPU body path records onto the flat bodies), `locals` (scopes) and batched `Resolved::query` (the old CPU path, for bodies without records), `facts_build` (fields, variants, params, methods by name, traits in scope), `ctor_sigs`. Produces `Prepared` (owned data). |
 | `ast`, `facts` | the flat body (`kind/flags/payload/size/parent/span/res/rest/lit`) and the owned tables. |
 | `cx` | `Chk`: one **wave** = flat per-node arrays over all bodies of a chunk (`ty`, `pexp`, `bm`, targets), the variable table, the pending list, the solver. |
 | `infer` | global variable table, union-find by min id, structural decomposition into `eqs` (next pass), counters (steps, passes, max chain). |
@@ -68,7 +68,7 @@ const generics (const parameters of callees are instantiated with the error cons
 lengths are literals, const parameters or the error const; no const evaluation, no const inference variables), the
 `{unsupported:default-params}` supertrait arguments of T1 (`Try: FromResidual<Self::Residual>`), `T: Trait<Assoc: Bound>`
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
-`async`/`try`/`gen` blocks, `builtin #`, block-level items in bodies (no DefIds: unresolved paths), hygiene of locals,
+`async`/`try`/`gen` blocks, `builtin #`, glob imports in blocks, hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
 `impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
 adjustments, dyn upcasting. Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the
@@ -101,11 +101,17 @@ per stage:
   `scope_traits` for every module with a fn. `prep::BodySrc` (built once) finds a fn's arena node by token.
 * `prep::prepare_batch(expander, refs, dump, src, facts, sworld, defs, threads)` (`prep/bodies.rs`) prepares the bodies of
   any fns, assoc fns, `const`s, assoc consts and `static`s by `DefId` (a const initializer is wrapped as
-  `fn() -> T { init }`): the expander stages every body's tokens (`stage_bodies`, transcribing deferred macro-made
+  `fn() -> T { init }`): a front run with `Options::bodies` (the driver's default) has parsed and expanded them
+  already; otherwise the expander stages every body's tokens (`stage_bodies`, transcribing deferred macro-made
   bodies on the pool), one GPU call parses them all (`syntax_glue::GpuSyn` over `concorde_syntax::frags`; `CONCORDE_BODY_PARSE=cpu`
-  uses the byte-identical CPU parser), `attach_bodies` links them in and `expand_in_bodies` expands their macro calls;
-  flattening and the locals walk run on worker threads, and paths are resolved by two batched query sets on the GPU (`Resolved::query`, at most
-  `QUERY_CHUNK` queries per command buffer). It returns the bodies plus, per def that has a body but was not prepared,
+  uses the byte-identical CPU parser), `attach_bodies` links them in and `expand_in_bodies` expands their macro calls.
+  Flattening runs on worker threads, and paths come from the front's GPU body resolver (`World::bodies`;
+  `records::apply` maps each record's arena node through `World::merged_old` and `Body::old` to the flat node:
+  bindings get no `res` and or-pattern repeats an `alias`, constant patterns their `DEF`, qualified paths the
+  resolution of their trait path). A body without records (none on the std graph) goes the old way: the locals walk on
+  worker threads and two batched query sets on the GPU (`Resolved::query`, at most `QUERY_CHUNK` queries per command
+  buffer). `CONCORDE_DUMP_BODY=<def path part>` prints matching bodies with their resolutions. It returns the bodies
+  plus, per def that has a body but was not prepared,
   the reason (`prep::why`), and counts (parsed, macro calls, failed expansions, queries, unresolved paths, ms per step).
   The oracle path `prep::prepare` and `prepare_defs` are wrappers over it.
 * `exec::run_typed(facts, world, tcx, bodies, threads, max_nodes, max_bodies)` checks the bodies in chunks on worker

@@ -31,7 +31,7 @@ struct Tab {
     device const uint*  ext_val;
     device const uint*  wk;
     device const uint4* dyn_ext;  // extern crate items of crate roots: (crate, name, target crate, 0)
-    device const uint*  dyn_n;    // their number
+    device atomic_uint* status;   // the resolution's status words (ST_DYN_EXT: the number of dyn_ext rows; ST_FUEL)
     uint sb;
     uint n_ext;
 };
@@ -40,7 +40,7 @@ struct Tab {
 inline uint ext_find(thread const Tab& t, uint crate, uint name) {
     uint r = ext_lookup(t.ext_key, t.ext_val, t.n_ext, crate, name);
     if (r != NONE) return r;
-    uint n = t.dyn_n[0];
+    uint n = load_u32(&t.status[ST_DYN_EXT]);
     for (uint i = 0; i < n && i < 32u; i++) {
         uint4 row = t.dyn_ext[i];
         if (row.x == crate && row.y == name) return row.z;
@@ -54,22 +54,20 @@ inline Look look_make(uint status, uint res, uint vis, uint flags) {
     Look l; l.status = status; l.res = res; l.vis = vis; l.flags = flags; return l;
 }
 
-inline uint load_u32(device atomic_uint* p) { return atomic_load_explicit(p, memory_order_relaxed); }
-
 // First entry of (container c, ns, name), or NONE.
 inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name) {
     uint2 s = t.seg[c];
     ulong key = ent_key(c, ns, name, t.sb);
     uint lo = s.x, hi = s.y;
-    while (lo < hi) {
+    for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         uint mid = (lo + hi) >> 1;
         if (t.ekey[mid] < key) lo = mid + 1u; else hi = mid;
     }
     return (lo < s.y && t.ekey[lo] == key) ? lo : NONE;
 }
 
-// Looks `name` up in container c0: explicit entries first, then the globs (recursively). `ovf` is set if the
-// glob chain is deeper than the explicit stack.
+// Looks `name` up in container c0: explicit entries first, then the globs (recursively). `ovf` gets OVF_DEPTH if the
+// glob chain is deeper than the explicit stack, OVF_FUEL (and the answer is INDET) if the lookup runs out of fuel.
 __attribute__((noinline)) Look look_in(
     thread const Tab& t, uint c0, uint ns, uint name, uint ignore_gp, uint3 own, uint from0, thread uint& ovf
 ) {
@@ -78,7 +76,9 @@ __attribute__((noinline)) Look look_in(
     fc[0] = c0; fg[0] = NONE; fvia[0] = NONE; ares[0] = 0u; avis[0] = 0u; ast[0] = 0u;
     bool have = false;
     Look ret = look_make(LK_ABSENT, 0u, 0u, 0u);
+    uint f = 0u;
     while (true) {
+        if (++f > FUEL_LOOK) { ovf |= OVF_FUEL; return look_make(LK_INDET, 0u, 0u, 0u); }
         uint c = fc[sp];
         uint fromlvl = (sp == 0u) ? from0 : fc[sp - 1u];
         if (!have) {
@@ -93,9 +93,10 @@ __attribute__((noinline)) Look look_in(
                     bool pend = false;
                     Look any = look_make(LK_ABSENT, 0u, 0u, 0u);
                     for (uint j = e; j < end && t.ekey[j] == key; j++) {
+                        if (++f > FUEL_LOOK) { ovf |= OVF_FUEL; return look_make(LK_INDET, 0u, 0u, 0u); }
                         if (j == own.x || j == own.y || j == own.z) continue;
                         uint v = load_u32(&t.eval[j]);
-                        bool acc = vis_accessible(t.cinfo, load_u32(&t.evis[j]), fromlvl);
+                        bool acc = vis_accessible(t.cinfo, load_u32(&t.evis[j]), fromlvl, ovf);
                         if (v == 0u) {
                             if (acc) pend = true;
                         } else if (v != ABSENT) {
@@ -111,11 +112,12 @@ __attribute__((noinline)) Look look_in(
                 uint hi = t.gseg[c].y;
                 bool pushed = false;
                 while (fg[sp] < hi) {
+                    if (++f > FUEL_LOOK) { ovf |= OVF_FUEL; return look_make(LK_INDET, 0u, 0u, 0u); }
                     uint gp = fg[sp];
                     fg[sp] = gp + 1u;
                     if (gp == ignore_gp) continue;
                     uint4 g = t.glob0[gp];
-                    if (!vis_accessible(t.cinfo, g.y, fromlvl)) continue;
+                    if (!vis_accessible(t.cinfo, g.y, fromlvl, ovf)) continue;
                     uint tg = load_u32(&t.gtarget[gp]);
                     if (tg == 0u) { ast[sp] |= 2u; continue; }
                     if (tg == NONE) continue;
@@ -123,7 +125,7 @@ __attribute__((noinline)) Look look_in(
                     bool cyc = false;
                     for (uint i = 0; i <= sp; i++) if (fc[i] == T) cyc = true;
                     if (cyc) continue;
-                    if (sp + 1u >= LK_DEPTH) { ovf = 1u; continue; }
+                    if (sp + 1u >= LK_DEPTH) { ovf |= OVF_DEPTH; continue; }
                     sp++;
                     fc[sp] = T; fg[sp] = NONE; fvia[sp] = gp; ares[sp] = 0u; avis[sp] = 0u; ast[sp] = 0u;
                     pushed = true;
@@ -133,7 +135,6 @@ __attribute__((noinline)) Look look_in(
                 if ((ast[sp] & 1u) != 0u) ret = look_make(LK_FOUND, ares[sp], avis[sp], (ast[sp] & 4u) != 0u ? 1u : 0u);
                 else if ((ast[sp] & 2u) != 0u) ret = look_make(LK_WEAK, 0u, 0u, 0u);
                 else ret = look_make(LK_ABSENT, 0u, 0u, 0u);
-                have = true;
             }
         }
         if (sp == 0u) return ret;
@@ -143,11 +144,11 @@ __attribute__((noinline)) Look look_in(
         if (ret.status == LK_INDET) return ret;
         if (ret.status == LK_WEAK) {
             ast[sp] |= 2u;
-        } else if (ret.status == LK_FOUND && vis_accessible(t.cinfo, ret.vis, fc[sp])) {
-            uint v = vis_min(t.cinfo, ret.vis, t.glob0[gp].y);
+        } else if (ret.status == LK_FOUND && vis_accessible(t.cinfo, ret.vis, fc[sp], ovf)) {
+            uint v = vis_min(t.cinfo, ret.vis, t.glob0[gp].y, ovf);
             if ((ast[sp] & 1u) == 0u) { ast[sp] |= 1u; ares[sp] = ret.res; avis[sp] = v; }
             else if (ares[sp] != ret.res) ast[sp] |= 4u;
-            else if (vis_ge(t.cinfo, v, avis[sp])) avis[sp] = v;
+            else if (vis_ge(t.cinfo, v, avis[sp], ovf)) avis[sp] = v;
             if ((ret.flags & 1u) != 0u) ast[sp] |= 4u;
         }
     }
@@ -177,7 +178,7 @@ __attribute__((noinline)) Look lex_lookup(
     if (pre == 0u) return look_make(LK_INDET, 0u, 0u, 0u);
     if (pre != NONE) {
         Look p = look_in(t, pre - 1u, ns, name, ignore_gp, own, m, ovf);
-        if (p.status == LK_FOUND && vis_accessible(t.cinfo, p.vis, m)) return p;
+        if (p.status == LK_FOUND && vis_accessible(t.cinfo, p.vis, m, ovf)) return p;
         if (p.status == LK_INDET || p.status == LK_WEAK) return look_make(LK_INDET, 0u, 0u, 0u);
     }
     if (ns == NS_TYPE) {
@@ -245,7 +246,7 @@ inline Walk walk_prefix(
             }
         } else {
             r = look_in(t, cur, NS_TYPE, w, ignore_gp, own, m, ovf);
-            if (r.status == LK_FOUND && !vis_accessible(t.cinfo, r.vis, m)) r = look_make(LK_ABSENT, 0u, 0u, 0u);
+            if (r.status == LK_FOUND && !vis_accessible(t.cinfo, r.vis, m, ovf)) r = look_make(LK_ABSENT, 0u, 0u, 0u);
         }
         if (r.status == LK_INDET || r.status == LK_WEAK) return walk_make(PW_INDET, NONE, 0u, 0u, 0u);
         if (r.status == LK_ABSENT) return walk_make(PW_FAIL, NONE, 0u, 0u, 0u);
@@ -275,8 +276,8 @@ inline Walk walk_prefix(
     device const uint*  ext_val   [[buffer(13)]], \
     device const uint*  wk        [[buffer(14)]], \
     device const uint4* dyn_ext   [[buffer(15)]], \
-    device const uint*  dyn_n     [[buffer(16)]]
+    device atomic_uint* tstatus   [[buffer(16)]]
 
 #define MAKE_TAB(P) { d1, cinfo, ekey, eval, evis, seg, glob0, gtarget, gseg, cprelude, croot, croot_def, ext_key, \
-                      ext_val, wk, dyn_ext, dyn_n, P.sym_bits, P.n_ext }
+                      ext_val, wk, dyn_ext, tstatus, P.sym_bits, P.n_ext }
 

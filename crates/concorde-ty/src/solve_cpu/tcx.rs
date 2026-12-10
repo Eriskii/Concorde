@@ -144,6 +144,12 @@ impl Tcx {
         id
     }
 
+    /// The error const `[ERROR, 0, 0, 0]` (tagged), what a const parameter is instantiated with when its value is
+    /// unknown. Unlike the empty list (a header the lowering could not make) it carries no `HAS_ERROR`.
+    pub fn error_const(&mut self) -> u32 {
+        CONST_TAG | self.intern_list(&[ck::ERROR, 0, 0, 0])
+    }
+
     /// Flags of an argument: a type's flags, or those of a const.
     pub fn arg_flags(&self, e: u32) -> u32 {
         if e == UNSET || e == 0 {

@@ -223,18 +223,89 @@ must be identical to `exec::run`'s, body for body.
   none was. Over the 10,724-body selection the GPU checker's results equal `exec::run`'s for every body, and with
   verification on, all 334,161 item records and 1,784 drains equal the twin's (`check --gpu`; `tests/gpu_twin.rs`
   with `CONCORDE_CHECK_GPU=1` on core). First runs: 2 bodies, then 29, then all, with `CONCORDE_GPU_MAX_MS=100`.
-- **Measured (under load, one worker, one chunk per dispatch):** 4,029 command buffers, 467-783 ms of GPU time, of
-  which 401-669 ms are drains (346k unify steps: 1.2-1.9 us per step on one GPU thread, against about 16 ns on a
-  CPU core) and 66-114 ms the item kernels (2,268 dispatches of 30-50 us, mostly launch cost); 1.4-1.8 s wall
-  against 255-267 ms for `exec::run` on one thread. So, as built: the item rules are cheap on the GPU, but a
-  serial drain on a GPU thread is a loss, and a round trip per chunk and round is a loss. A drain belongs on the
-  CPU (or becomes a parallel union-find that gives up the CPU's exact binding order), and the rounds have to be
-  batched over all chunks in lockstep, one command buffer per round, before this can compete; even then it removes
-  at most the ~12% the profile above allows.
-- **Two findings on the CPU checker.** Its results can depend on solver history: with 8 threads, which chunks a
-  worker's solver saw first changes `core::iter::adapters::map_windows::{impl#6}::next` (a projection normalized or
-  not), so 8-thread runs differ from each other by that body. And some chunks panic in `Tcx::const_flags`
-  (`tcx.rs:166`), which ones depending on chunking and solver history; `exec::run` retries them body by body.
+- **Measured, one chunk at a time (`gpu::run`, the first version):** 4,029 command buffers, 467-783 ms of GPU time,
+  of which 401-669 ms are drains (346k unify steps: 1.2-1.9 us per step on one GPU thread, against about 16 ns on a
+  CPU core) and 66-114 ms the item kernels (2,268 dispatches of 30-50 us, mostly launch cost); 1.4-1.8 s wall against
+  255-267 ms for `exec::run` on one thread. A serial drain on a GPU thread and a round trip per chunk and round are
+  both losses; `gpu::lockstep` fixes both.
+
+### The check stage on the GPU (`gpu::lockstep`, default since 2026-12-10)
+
+`run_typed_gpu` is `exec::run_typed` with every chunk's rounds split at the GPU; the driver uses it unless
+`CONCORDE_CHECK_GPU=0` (and falls back to `run_typed` when no GPU context can be made).
+
+- **Workers and slots.** Each CPU worker owns a solver and keeps up to `2 * window` chunks in flight (window 12,
+  `CONCORDE_CHECK_GPU_WINDOW`) in two groups; a chunk stays on its worker (its types are in that worker's interner)
+  and new chunks go to whichever worker has room. `driver::Stepper` is `Chk::run`'s rounds and fallback phases as a
+  state machine: `begin` drains (on the CPU) and lists the live items, `end` applies the records in item order with
+  the CPU fires and drains. A group's round: `begin` for each of its chunks, then the items, variables and binding
+  modes go into the worker's slot for that group (plus the worker's new types since the slot's last submission),
+  which is submitted; the worker serves its other group meanwhile, then `end`s this one. The solver is swapped into
+  a chunk's checker while the worker serves it (`Solver::stand_in` holds the place).
+- **The GPU thread** (the caller's) puts every submission that is ready into one command buffer (at most 2^20
+  items): the three item kernels, per slot. Node tables (flat AST, node types, pattern types) are written once per
+  chunk into whole-build buffers at the chunk's node offset; binding modes are rewritten each round.
+- **Drains stay on the CPU** (not built on the GPU per body, deliberately). Every drain sits on a round's dependency
+  chain (before the items are decided, and after the CPU fires), so a GPU drain adds a round trip per drain, 2-3 per
+  round, against a CPU cost of about 16 ns per unify step: 346k steps on the selection, roughly 5x that over the
+  whole build, so about 27 ms of CPU time, 3-4 ms of wall on 8 threads, is all a GPU drain could save. Whether
+  inference variables ever cross bodies of a chunk (the precondition for one GPU thread per body) is unverified.
+- **Equality.** Answers do not depend on solver history (`check --sweep`), so checking a chunk on any worker, in any
+  interleaving, gives `run_typed`'s results. On the 10,724-body selection the typed results, the verdicts and the
+  merged interner equal `run_typed`'s (`check --lockstep`; `tests/gpu_twin.rs` on core); over the whole std build,
+  all 1,433,004 item records equal the twin's (`CONCORDE_CHECK_GPU_VERIFY=1`), and the std hello binary and the 30 M1
+  binaries are byte-identical to the CPU path's.
+- **Measured** (std hello scoreboard, all 52,988 bodies, medians of 5, under load from other agents): check stage
+  188 ms against 224 for the CPU path on 8 threads, 168 against 233 on 18 (another set, heavier load: 202 / 266 and
+  171 / 265). About 30-85 ms of GPU time in 130-450 command buffers (1.43M item records); workers wait for records
+  50-200 ms summed on 8 threads. GPU setup 2-3 ms with the libraries built (they are prewarmed on the boot threads
+  from the driver's start; a cold build takes about 140 ms).
+- **Faults.** A solver panic poisons the worker's interner, which its other chunks share: all its chunks in flight
+  are checked again on the CPU path and the worker starts over. A GPU error moves every later round to the twin
+  (complete results, `GpuStats::error`).
+
+- **Solver history (fixed 2026-12-10).** Results used to depend on which chunks a worker's solver saw first
+  (`core::iter::adapters::map_windows::{impl#6}::next` on 2, 6, 7, 9, 17 or 31 threads), and some chunks panicked in
+  `Tcx::const_flags`. One cause: the solver instantiates an impl's parameters with type variables, const parameters
+  included, and `subst` put that variable's type id into an array's length slot, where it was read as a const list id
+  (whatever list sat at that pool offset of the worker's interner, so the outcome depended on the interner's history).
+  Now a const parameter takes the const its impl header matched, and a type in a const position becomes the error
+  const (`Tcx::error_const`). `check --sweep` compares `exec::run` on 2..31 threads against 1 thread: 0 bodies differ.
+
+### Next: T3 on the GPU (plan approved 2026-12-10, nothing built yet)
+
+Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified
+by their whole goal subtree: 88.4% use only TRAIT/EVAL/CANDEVAL/PROJ nodes with impl/env/builtin candidates, no
+cycle, at most 32 steps / 32 goals / queue 16; 9.9% contain NORM, 0.65% exceed that fuel, 0.4% have a cycle, 0.3%
+overflow/depth/unsupported, 0.3% object or auto candidates. `project Deref::Target` is 54% of the non-cached roots,
+99.4% of them in that class.
+
+Integration: after the item kernels of a lockstep round, a pass emits the root goals CPU-verdict items are about to
+ask (deduplicated by canonical key), the GPU answers them, and the worker puts the answers into its solver's root
+cache before its CPU fires (safe because answers are a function of the goal and env; the tests check equality).
+The lead's conditions, all required before any of it runs on the GPU:
+
+1. v1 scope: `Deref::Target` projections plus the TRAIT/EVAL subgoals they spawn, impl/env/builtin candidates only.
+   Other shapes only after v1 is merged, measured, and pays.
+2. One total fuel counter per thread, decremented by every inner iteration (unify steps, candidate checks, env clause
+   scans, cache probes, stack pushes), FALLBACK at zero; set from the measured maximum total work of any v1 root over
+   the whole build, times 2. Per-loop caps stay too.
+3. State the per-thread worst case (fuel x cost per unit) and the per-command-buffer worst case with every thread
+   out of fuel; size goals per buffer so that stays under 50 ms (start at 4k goals per buffer).
+4. No shared mutable cache inside a dispatch: each thread writes only its own output slot; answers are merged on the
+   CPU or before the next dispatch.
+5. Cycles: a new goal equal to one on the thread's stack is a FALLBACK.
+6. Audit every loop of the concorde-ty interner kernels before feeding them solver-made inputs (`node_alive` in
+   `common.metal` has a fuel-less `while (true)`); add fuel and status words, prove with a twin. If that is large,
+   start with the Deref goals whose answer needs no new type, and report that rate.
+7. A fuel-exhaustion test with tiny fuel on tiny inputs (`CONCORDE_GPU_MAX_MS=100`) exercising FALLBACK and the
+   status words on the GPU.
+8. On by default only if the check stage gets faster end to end with byte-identical outputs.
+
+Tests as for the item kernels: a kernel-shaped twin (`solve_twin`) whose answer is FALLBACK or exactly the CPU
+solver's (status, candidate, canonical term, binds) on every root goal of the selection and the std build, GPU equal
+to the twin bit for bit, byte-identical builds. First step: instrument the CPU solver to measure each v1 root's total
+work in those units, and the share of Deref roots whose answer needs no new type.
 
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 
@@ -257,19 +328,17 @@ std graph 8,087 envs (474,631 clauses, 11,149 contributing defs, 6,266 new types
 thread (197 ms before the de-duplication fix), 45 ms on 8 threads, 35 ms on 18; the bodies' 3,960 envs take
 15-18 ms. With the table, `exec::run` takes 179-180 ms on 1 thread (245-251 without), 50.6 ms on 8 (62.8), 55.7 ms
 on 18 (65.9): more than the env time itself, because bodies that share an env now share solver cache entries.
-Results equal `exec::run`'s except two bodies: `map_windows::{impl#6}::next` (the history dependence above) and
-`core_simd::vector::{impl#5}::partial_cmp`, whose array-length const printed as `{unsupported:?}` before, a const
-list id read in the wrong interner (a pre-existing bug), and prints `{const ..}` with the table. Still on the CPU:
+Results equal `exec::run`'s for every body (`check --envs`; before the const-parameter fix above, two bodies differed: `map_windows::{impl#6}::next` and `core_simd::vector::{impl#5}::partial_cmp`, both reading a type id as a const list id). Still on the CPU:
 per-thread interner clones (about 1.2 ms each) and the serial import bound the scaling; the GPU version of step 2
 needs the GPU interner (the next step).
 
-In the driver (`concorde scoreboard`, std hello, all 52,988 bodies, under load) the table for every def with a body
-is built during body preparation, on threads of its own (40-52 ms, overlapped). Type check: 8 threads 238-277 ms
-(median 257) against 267-271 (269) without, but preparation slows by about 25 ms; 18 threads 247-255 ms (253) against
-266-280 (268), preparation unchanged. Verdicts are identical (46,755 clean). It is **off by default**
-(`CONCORDE_ENV_TABLE=1`): the table's types shift interner ids, and 3 of the 30 M1 binaries (p05, p07, p11) then
-differ byte-wise while behaving the same, so code after the check depends on type id order. Builds without it are
-byte-identical run to run.
+In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table for every def with a body is built
+during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
+(`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,
+preparation 213 against 201; 18 threads, check 237 against 246, preparation unchanged. Verdicts are identical. The
+table shifts interner ids; the 30 M1 binaries and the std hello binary are byte-identical with and without it. (Before
+the const-parameter fix, 3 M1 binaries changed with the table: the shifted ids changed which list a dangling const id
+read, not any id order in lowering.)
 
 ## T5: const eval
 

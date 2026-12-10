@@ -28,7 +28,13 @@ pub fn resolve_headers(ctx: &MetalContext, input: &ResolveInput) -> Result<Resol
     for retry in 0..4 {
         let mut r = run(ctx, input, lim)?;
         r.stats.retries = retry;
-        let ovf = r.status.as_slice()[st::OVERFLOW] | (r.explicit_pre.as_slice()[r.n_crates] != 0) as u32;
+        // Bit 256 of the import overflow word is `res_imp_emit` running out of fuel.
+        let xp = r.explicit_pre.as_slice()[r.n_crates];
+        let fuel = r.status.as_slice()[st::FUEL] + (xp & 256 != 0) as u32;
+        if fuel != 0 {
+            return Err(format!("resolver: {fuel} kernel threads ran out of loop fuel (consts::fuel)"));
+        }
+        let ovf = r.status.as_slice()[st::OVERFLOW] | (xp != 0) as u32;
         if ovf == 0 {
             return Ok(r);
         }
@@ -134,6 +140,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         b.set_buffer(10, &r.s_imp);
         b.set_buffer(11, &r.s_ent);
         b.set_bytes(12, &params);
+        b.set_buffer(13, &r.status);
     });
     let items = Len::device_at(&r.counts, slot::ITEMS, lim.items);
     let (t_def, t_imp, t_ent) = (total_buf(ctx)?, total_buf(ctx)?, total_buf(ctx)?);
@@ -183,6 +190,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         b.set_buffer(8, &r.d0);
         b.set_buffer(9, &r.s_cont);
         b.set_bytes(10, &params);
+        b.set_buffer(11, &r.status);
     });
     let defs = Len::device_at(&r.counts, slot::DEFS, lim.defs);
     let t_cont = total_buf(ctx)?;
@@ -218,6 +226,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         b.set_buffer(6, &r.cinfo);
         b.set_buffer(7, &r.croot);
         b.set_buffer(8, &r.dvis);
+        b.set_buffer(9, &r.status);
     });
 
     if stop == 3 {
@@ -270,6 +279,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         b.set_buffer(4, &r.inode);
         b.set_buffer(5, &r.imp_item);
         b.set_buffer(6, &r.s_seg);
+        b.set_buffer(7, &r.status);
     });
     let imps = Len::device_at(&r.counts, slot::IMP_REAL, lim.imports);
     let t_seg = total_buf(ctx)?;

@@ -158,10 +158,13 @@ impl<'a> Flattener<'a> {
         Some(out)
     }
 
-    /// Emits the arena node `i` under `parent`; returns whether something was emitted.
+    /// Emits the arena node `i` under `parent` (nothing if cfg removed it).
     pub fn emit(&mut self, i: usize, parent: u32) {
         let ex = self.ex;
         let a = &ex.arena;
+        if ex.dead.get(i).is_some_and(|&d| d != 0) {
+            return;
+        }
         let kd = a.kind(i);
         if kd == xk::STMT_MACRO && self.mentions(i, "assert_unsafe_precondition") {
             return;
@@ -176,7 +179,8 @@ impl<'a> Flattener<'a> {
                 None => {
                     self.b.n_unexpanded += 1;
                     let sp = self.span(i);
-                    self.b.push(kd, a.flags(i), a.payload[i], parent, sp);
+                    let me = self.b.push(kd, a.flags(i), a.payload[i], parent, sp);
+                    self.b.old[me as usize] = i as u32;
                 }
             }
             return;
@@ -230,6 +234,7 @@ impl<'a> Flattener<'a> {
         }
         let me = self.b.push(kd, a.flags(i), pl, parent, sp);
         self.b.tok[me as usize] = a.tok_lo[i];
+        self.b.old[me as usize] = i as u32;
         if kd == k::E_TUPLE_FIELD {
             let tok = a.payload[i];
             let t = &ex.toks;
@@ -283,10 +288,12 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
         for p in params {
             if a.kind(p) == k::SELF_PARAM {
                 let s = f.span(p);
-                f.b.push(k::SELF_PARAM, a.flags(p), a.payload[p], pn, s);
+                let me = f.b.push(k::SELF_PARAM, a.flags(p), a.payload[p], pn, s);
+                f.b.old[me as usize] = p as u32;
             } else {
                 let s = f.span(p);
                 let me = f.b.push(k::PARAM, a.flags(p), NONE, pn, s);
+                f.b.old[me as usize] = p as u32;
                 if let Some(pat) = a.children(p).find(|&c| (k::PAT_WILD..=k::PAT_CONST).contains(&a.kind(c))) {
                     f.emit(pat, me);
                 }

@@ -1,0 +1,167 @@
+//! The CPU twin of the body resolver (`res_body_count` and `res_body_paths` in `shaders/bodies.metal`, with every
+//! helper they call from `scope.metal`, `paths.metal`, `lookup.metal` and `tables.metal`), written in kernel shape for GPU safety
+//! rule 0: flat arrays, one "thread" per body, every loop counting its steps against the budgets in `consts::fuel` and
+//! reporting through the same status words as the kernels. It reads the tables of a finished `resolve_headers` from
+//! their (shared-storage) buffers, so the kernels and the twin see the same input, and it must give byte-identical
+//! records (`concorde-front/tests/body_twin.rs`).
+//!
+//! Each thread also keeps a `Meter`: the most steps any single loop of each class took, and the steps of all its
+//! loops together. Those maxima, over every body of the std graph, are where the budgets come from (`FORMAT.md`,
+//! "Fuel").
+
+#![allow(clippy::too_many_arguments)]
+
+mod bodies;
+mod look;
+mod paths;
+mod scope;
+
+use crate::input::ArenaView;
+use crate::tables::Resolved;
+
+pub use bodies::{Arena, body_count, body_paths};
+pub use look::Tab;
+
+/// Loop classes (indices of `Meter::max`), one per budget in `consts::fuel`.
+pub mod class {
+    pub const UP: usize = 0;
+    pub const KIDS: usize = 1;
+    pub const WALK: usize = 2;
+    pub const DEFS: usize = 3;
+    pub const CONTS: usize = 4;
+    pub const LOOK: usize = 5;
+    pub const N: usize = 6;
+    pub const NAMES: [&str; N] = ["up", "kids", "walk", "defs", "conts", "look"];
+}
+
+/// Step counts of one thread: the longest single loop of each class, and all steps together.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meter {
+    pub max: [u32; class::N],
+    pub total: u64,
+    /// Steps of each class together.
+    pub sum: [u64; class::N],
+}
+
+impl Meter {
+    /// A loop of class `c` ended after `steps` steps.
+    #[inline]
+    pub fn note(&mut self, c: usize, steps: u32) {
+        if steps > self.max[c] {
+            self.max[c] = steps;
+        }
+        self.total += steps as u64;
+        self.sum[c] += steps as u64;
+    }
+
+    pub fn merge(&mut self, o: &Meter) {
+        for c in 0..class::N {
+            self.max[c] = self.max[c].max(o.max[c]);
+        }
+        self.total = self.total.max(o.total);
+    }
+}
+
+/// What the twin produced for a list of bodies, in the layout of the kernels' output.
+#[derive(Clone, Debug, Default)]
+pub struct TwinOut {
+    /// `(node, res, flags | rest)` per path node, the records of body `t` at `off[t]..off[t + 1]`.
+    pub recs: Vec<[u32; 3]>,
+    pub off: Vec<u32>,
+    /// `consts::bst` bits per body (the path pass), and those of the counting pass for all bodies together.
+    pub status: Vec<u32>,
+    pub count_status: u32,
+    /// Per body: its meter (count pass and path pass together).
+    pub meters: Vec<Meter>,
+}
+
+/// Runs the twin over `bodies` (arena nodes of body leaves) on `threads` threads, each body with the locals slice
+/// the counting pass bounds.
+pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
+    let tab = Tab::of(r);
+    let n_defs = r.n(crate::consts::slot::DEFS) as u32;
+    let d0 = &r.d0.as_slice()[..n_defs as usize];
+    let crates = r.crates.as_slice();
+    let one = |&b: &u32| {
+        let mut m = Meter::default();
+        let mut o = 0u32;
+        let (cnt, nloc) = body_count(arena, b, &mut m, &mut o);
+        let mut recs = Vec::with_capacity(cnt as usize);
+        let st = body_paths(&tab, arena, d0, crates, b, cnt, nloc as usize, &mut recs, &mut m);
+        (recs, st, o, m)
+    };
+    let parts: Vec<(Vec<[u32; 3]>, u32, u32, Meter)> = par_map(bodies, threads, one);
+    let mut out = TwinOut { off: Vec::with_capacity(bodies.len() + 1), ..Default::default() };
+    for (recs, st, o, m) in parts {
+        out.off.push(out.recs.len() as u32);
+        out.recs.extend(recs);
+        out.status.push(st);
+        out.count_status |= if o & crate::consts::ovf::FUEL != 0 { crate::consts::bst::FUEL } else { 0 };
+        out.meters.push(m);
+    }
+    out.off.push(out.recs.len() as u32);
+    out
+}
+
+/// Twin of `res_body_merge`: the records of type paths and trait bounds replace the `IN_BODY` placeholders of the
+/// header path table (`pnode` sorted, `pres`, `pflags`).
+pub fn merge(head: &[u32], recs: &[[u32; 3]], pnode: &[u32], pres: &mut [u32], pflags: &mut [u32]) {
+    use concorde_syntax::ast as k;
+    for r in recs {
+        let kd = head[r[0] as usize] & 0xFFFF;
+        if kd != k::TY_PATH as u32 && kd != k::TRAIT_BOUND as u32 {
+            continue;
+        }
+        let p = pnode.partition_point(|&x| x < r[0]);
+        if p < pnode.len() && pnode[p] == r[0] && pflags[p] & crate::consts::pf::IN_BODY != 0 {
+            pres[p] = r[1];
+            pflags[p] = r[2];
+        }
+    }
+}
+
+/// A view of the arena columns (and hygiene) for the twin.
+pub fn arena<'a>(a: &'a ArenaView<'a>, hyg: Option<crate::input::Hygiene<'a>>) -> Arena<'a> {
+    Arena {
+        head: a.head.as_slice(),
+        parent: a.parent.as_slice(),
+        size: a.size.as_slice(),
+        tok_lo: a.tok_lo.as_slice(),
+        payload: a.payload.as_slice(),
+        tok_ctx: hyg.map_or(&[][..], |h| h.tok_ctx.as_slice()),
+        ctx_crate: hyg.map_or(&[][..], |h| h.ctx_crate.as_slice()),
+    }
+}
+
+/// `f` over `items` on up to `threads` scoped threads (blocks of 64 taken as workers go), results in order.
+fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const BLOCK: usize = 64;
+    let n_blocks = items.len().div_ceil(BLOCK);
+    let threads = threads.max(1).min(n_blocks.max(1));
+    if threads == 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (f, next) = (&f, &next);
+    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut done = vec![];
+                    loop {
+                        let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if b >= n_blocks {
+                            break;
+                        }
+                        let hi = ((b + 1) * BLOCK).min(items.len());
+                        done.push((b, items[b * BLOCK..hi].iter().map(f).collect::<Vec<R>>()));
+                    }
+                    done
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().expect("twin worker panicked")).collect()
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().flat_map(|p| p.1).collect()
+}

@@ -10,6 +10,7 @@ kernel void res_def_vis(
     device const uint4* cinfo   [[buffer(6)]],
     device const uint*  croot   [[buffer(7)]],
     device uint*        dvis    [[buffer(8)]],
+    device atomic_uint* status  [[buffer(9)]],
     constant uint&      n       [[buffer(BUF_N)]],
     uint d [[thread_position_in_grid]]
 ) {
@@ -20,22 +21,24 @@ kernel void res_def_vis(
     uint module = d1[d].x;
     uint par = info.w;
     uint v;
+    uint ovf = 0;
     if (module == NONE) {
         v = PUBLIC;
     } else if (kd == DK_TY_PARAM || kd == DK_CONST_PARAM || kd == DK_IMPL || kd == DK_FOREIGN_MOD) {
         v = module;
     } else if (kd == DK_VARIANT && par != NONE) {
-        v = node_vis(a, cinfo, croot, d0[par].x, d1[par].x);
+        v = node_vis(a, cinfo, croot, d0[par].x, d1[par].x, ovf);
     } else if (kd == DK_FIELD && par != NONE && def_kind_of(d0[par]) == DK_VARIANT) {
         uint en = d0[par].w;
-        v = (en == NONE) ? module : node_vis(a, cinfo, croot, d0[en].x, d1[en].x);
+        v = (en == NONE) ? module : node_vis(a, cinfo, croot, d0[en].x, d1[en].x, ovf);
     } else if ((kd == DK_ASSOC_FN || kd == DK_ASSOC_CONST || kd == DK_ASSOC_TY) && par != NONE
                && def_kind_of(d0[par]) == DK_TRAIT) {
-        v = node_vis(a, cinfo, croot, d0[par].x, d1[par].x);
+        v = node_vis(a, cinfo, croot, d0[par].x, d1[par].x, ovf);
     } else if (kd == DK_MACRO && (def_attrs_of(info) & DA_MACRO_EXPORT) != 0u) {
         v = PUBLIC;
     } else {
-        v = node_vis(a, cinfo, croot, info.x, module);
+        v = node_vis(a, cinfo, croot, info.x, module, ovf);
     }
     dvis[d] = v;
+    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }

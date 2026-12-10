@@ -30,11 +30,17 @@ inline bool is_path_node(uint head) {
     return k == K_TY_PATH || k == K_TRAIT_BOUND;
 }
 
+// Fuel: every loop that walks the arena or the tables counts its steps against a budget (`FUEL_*`, from
+// `consts::fuel`) and, when it runs out, sets OVF_FUEL in the thread's `ovf` word; the kernel reports it in a status
+// word. Binary searches run at most 40 steps (more than any 32-bit range needs).
+#define BIN_STEPS 40u
+
 // True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped).
-inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead) {
+inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead, thread uint& ovf) {
     if (has_dead == 0u) return true;
     uint n = i;
-    while (true) {
+    for (uint f = 0u;; f++) {
+        if (f >= FUEL_UP) { ovf |= OVF_FUEL; return false; }
         if (dead[n] != 0u) return false;
         uint p = parent[n];
         if (p == NONE) return true;
@@ -57,7 +63,7 @@ inline bool is_def_kind(uint k) {
 // Index of `key` in the sorted array `a[0..n)`: the first element >= key.
 inline uint lower_bound_u32(device const uint* a, uint n, uint key) {
     uint lo = 0, hi = n;
-    while (lo < hi) {
+    for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         uint mid = (lo + hi) >> 1;
         if (a[mid] < key) lo = mid + 1; else hi = mid;
     }
@@ -67,12 +73,14 @@ inline uint lower_bound_u32(device const uint* a, uint n, uint key) {
 // Number of elements of the ascending `a[0..n)` that are <= key.
 inline uint upper_bound_u32(device const uint* a, uint n, uint key) {
     uint lo = 0, hi = n;
-    while (lo < hi) {
+    for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
         uint mid = (lo + hi) >> 1;
         if (a[mid] <= key) lo = mid + 1; else hi = mid;
     }
     return lo;
 }
+
+inline uint load_u32(device atomic_uint* p) { return atomic_load_explicit(p, memory_order_relaxed); }
 
 inline uint res_make(uint cls, uint payload) { return (cls << RES_SHIFT) | payload; }
 inline uint res_class(uint r) { return r >> RES_SHIFT; }

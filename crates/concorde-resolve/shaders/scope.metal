@@ -1,0 +1,194 @@
+// Stage 9, the scope lookups of the body kernel (`bodies.metal`): items and `use`s declared in blocks, the segment
+// words of a path node, the per-thread cache of first-segment lookups, and the resolution of a path from its words.
+// Twin: `src/twin/scope.rs`.
+
+inline bool is_type_item(uint k) {
+    return k == K_STRUCT || k == K_UNION || k == K_ENUM || k == K_TRAIT || k == K_TYPE_ALIAS || k == K_MOD;
+}
+
+// Items declared directly in block `blk` named `name`, in namespace `ns`.
+inline uint block_item(
+    thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns, thread uint& ovf
+) {
+    uint end = blk + a.size[blk];
+    uint f = 0u;
+    for (uint c = blk + 1u; c < end; c += a.size[c]) {
+        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (a.payload[c] != name) continue;
+        uint k = kind_of(a.head[c]);
+        bool ok = false;
+        if (ns == NS_TYPE) ok = is_type_item(k);
+        else if (ns == NS_VALUE) ok = (k == K_FN || k == K_CONST || k == K_STATIC)
+            || ((k == K_STRUCT) && (flags_of(a.head[c]) & A_F_NAMED) == 0u);
+        if (ok) {
+            uint d = def_of_node0(d0, n_defs, c);
+            if (d != NONE) return res_make(RC_DEF, d);
+        }
+    }
+    return 0u;
+}
+
+// Whether block `blk` declares an item or a `use` (every child is looked at).
+inline bool block_has_scope_items(thread const Arena& a, uint blk, thread uint& ovf) {
+    uint end = blk + a.size[blk];
+    uint f = 0u;
+    for (uint c = blk + 1u; c < end; c += a.size[c]) {
+        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        uint k = kind_of(a.head[c]);
+        if (is_def_kind(k) && k != K_EXTERN_BLOCK && k != K_MACRO_RULES && k != K_IMPL) return true;
+        if (k == K_USE) return true;
+    }
+    return false;
+}
+
+// `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none.
+__attribute__((noinline)) uint block_use(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns,
+    uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg,
+    thread uint& ovf
+) {
+    uint end = blk + a.size[blk];
+    uint fo = 0u;
+    for (uint c = blk + 1u; c < end; c += a.size[c]) {
+        if (++fo > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (kind_of(a.head[c]) != K_USE) continue;
+        uint uend = c + a.size[c];
+        uint fi = 0u;
+        for (uint lf = c + 1u; lf < uend; lf++) {
+            if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+            if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != 0u) continue;
+            uint chain[CHAIN_MAX];
+            uint use_node;
+            uint depth = tree_chain(a, lf, chain, use_node);
+            uint sw[PATH_MAX_SEGS];
+            for (uint q = 0; q < PATH_MAX_SEGS; q++) sw[q] = 0u;
+            uint cnt = 0;
+            if ((flags_of(a.head[chain[depth - 1u]]) & A_F_GLOBAL) != 0u) sw[cnt++] = SEG_ROOT;
+            for (uint ci = depth; ci > 0u; ci--) {
+                uint tn = chain[ci - 1u];
+                uint nsg = tree_segs(a, tn, ovf);
+                uint s = tn + 1u;
+                for (uint q = 0; q < nsg && cnt < PATH_MAX_SEGS; q++, s += a.size[s])
+                    sw[cnt++] = seg_word(a.payload, a.tok_lo, t.wk, tok_ctx, ctx_crate, has_hyg, cr, s);
+            }
+            if (cnt >= 2u && sw[cnt - 1u] == SEG_SELF_MOD && (flags_of(a.head[lf]) & A_F_GLOB) == 0u) cnt--;
+            if (cnt == 0u) continue;
+            uint alias = a.payload[lf];
+            uint bound = (alias != NONE) ? alias : sw[cnt - 1u];
+            if (bound != name || alias == SYM_UNDERSCORE) continue;
+            PathOut o = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, ns, ed, ovf);
+            if (o.res != 0u && res_class(o.res) != RC_ERR) return o.res;
+        }
+    }
+    return 0u;
+}
+
+// Segment words and namespace of a path node.
+struct Words {
+    uint sw[PATH_MAX_SEGS];
+    uint cnt;
+    uint ns_last;
+    bool qself;
+    uint nt;
+    bool pbc;   // an identifier pattern that may name a constant (no `ref`, `mut` or `@`)
+};
+
+// The segment words of record node `i` (of kind `k`) in crate `cr`.
+__attribute__((noinline)) void node_words(
+    thread const Tab& t, thread const Arena& a, uint i, uint k, uint cr, device const uint* tok_ctx,
+    device const uint* ctx_crate, uint hy, thread Words& wd, thread uint& ovf
+) {
+    for (uint q = 0; q < PATH_MAX_SEGS; q++) wd.sw[q] = 0u;
+    wd.cnt = 0; wd.ns_last = NS_VALUE; wd.qself = false; wd.nt = 0; wd.pbc = false;
+    uint fl = flags_of(a.head[i]);
+    if (k == K_PAT_IDENT || k == K_PAT_FIELD || k == K_E_FIELD_INIT) {
+        wd.sw[0] = a.payload[i];
+        wd.cnt = 1;
+        wd.pbc = (k == K_PAT_IDENT) && (fl & (A_F_PAT_REF | A_F_PAT_MUT | A_F_HAS_SUB)) == 0u;
+        return;
+    }
+    bool global = (fl & A_F_GLOBAL) != 0u;
+    if (global) { wd.sw[0] = SEG_ROOT; wd.cnt = 1; }
+    uint e2 = i + a.size[i];
+    uint f = 0u;
+    for (uint c = i + 1u; c < e2; c += a.size[c]) {
+        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (kind_of(a.head[c]) == K_PATH_SEG && wd.cnt < PATH_MAX_SEGS)
+            wd.sw[wd.cnt++] = seg_word(a.payload, a.tok_lo, t.wk, tok_ctx, ctx_crate, hy, cr, c);
+    }
+    wd.qself = (k == K_TY_PATH || k == K_E_PATH || k == K_PAT_PATH) && (fl & A_F_QSELF) != 0u;
+    wd.nt = a.payload[i];
+    if (wd.qself && global) wd.nt += 1u;
+    if (k == K_TY_PATH || k == K_TRAIT_BOUND) wd.ns_last = NS_TYPE;
+    uint pk = kind_of(a.head[a.parent[i]]);
+    if ((k == K_E_PATH && pk == K_E_STRUCT) || (k == K_PAT_PATH && pk == K_PAT_STRUCT)) wd.ns_last = NS_TYPE;
+}
+
+// A body thread's cache of first-segment lookups outside the locals, direct-mapped. The lookup past the locals (block
+// items and `use`s, the generics of the def in scope, the module scope) is a function of the name, the namespaces, that
+// def and the innermost block with items (whose ancestors with items are the rest of the stack); module and crate are
+// the body's.
+#define NAME_CACHE 16u
+struct NameCache {
+    uint4 key[NAME_CACHE];
+    uint2 val[NAME_CACHE];
+};
+
+// Block items and `use`s (innermost first; a const used as a generic argument as a value), then `first_named`, through
+// the cache.
+__attribute__((noinline)) uint scope_first(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread NameCache& nc,
+    thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
+    device const uint* ctx_crate, uint hy, uint w0, uint ns0, uint ns_last, uint n, thread uint& flags,
+    thread uint& ovf
+) {
+    bool single_ty = n == 1u && ns_last == NS_TYPE;
+    uint x = ns0 | (single_ty ? 4u : 0u);
+    uint top = (nb > 0u) ? blocks[nb - 1u] : NONE;
+    uint slot = (w0 ^ (dd * 7u) ^ (top * 13u)) & (NAME_CACHE - 1u);
+    if (all(nc.key[slot] == uint4(w0, x, dd, top))) {
+        flags |= nc.val[slot].y;
+        return nc.val[slot].x;
+    }
+    uint first = 0u;
+    uint fl = 0u;
+    for (uint r = nb; r > 0u && first == 0u; r--) {
+        first = block_item(a, d0, n_defs, blocks[r - 1u], w0, ns0, ovf);
+        if (first == 0u)
+            first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
+    }
+    if (first == 0u && single_ty) {
+        // A const item or const parameter used as a generic argument.
+        for (uint r = nb; r > 0u && first == 0u; r--)
+            first = block_item(a, d0, n_defs, blocks[r - 1u], w0, NS_VALUE, ovf);
+    }
+    if (first == 0u) first = first_named(t, a, d0, n_defs, dd, m, cr, w0, ns0, ns_last, n, fl, ovf);
+    nc.key[slot] = uint4(w0, x, dd, top);
+    nc.val[slot] = uint2(first, fl);
+    flags |= fl;
+    return first;
+}
+
+// A path from its words; `first` is what the locals gave its first segment (0: nothing). Then the block items and
+// `use`s (innermost first), the generics of `dd` and the module scope, and the rest of the path.
+__attribute__((noinline)) PathOut resolve_words(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const Words& wd,
+    uint first, thread NameCache& nc, thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed,
+    device const uint* tok_ctx, device const uint* ctx_crate, uint hy, thread uint& ovf
+) {
+    PathOut o; o.res = 0u; o.rest = 0u; o.flags = 0u;
+    uint n = wd.cnt;
+    uint w0 = (wd.cnt > 0u) ? wd.sw[0] : NONE;
+    if (!wd.qself && wd.cnt > 0u && w0 < SEG_SPECIAL) {
+        uint ns0 = (wd.cnt == 1u) ? wd.ns_last : NS_TYPE;
+        if (first == 0u)
+            first = scope_first(t, a, d0, n_defs, nc, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, ns0,
+                                wd.ns_last, n, o.flags, ovf);
+        if (first != 0u) return resolve_tail(t, d0, wd.sw, n, 1u, first, NONE, m, wd.ns_last, o.flags, ovf);
+    }
+    if (wd.qself) return resolve_qself(t, a, d0, n_defs, dd, m, cr, wd.sw, n, wd.nt, wd.ns_last, ed, ovf);
+    if (wd.cnt > 0u) return resolve_segs(t, a, d0, n_defs, dd, m, cr, wd.sw, n, wd.ns_last, ed, ovf);
+    o.res = res_make(RC_ERR, 0u);
+    o.flags = PF_UNRESOLVED;
+    return o;
+}

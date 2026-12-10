@@ -19,7 +19,8 @@ fn bodies(src: &str) -> Bodies {
     let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
     let syms = corpus.symbols();
     let nodes = corpus.body_nodes();
-    let paths = r.resolve_bodies(&stack.ctx, &corpus.input().arena, &nodes).unwrap();
+    let paths =
+        r.resolve_bodies(&stack.ctx, &corpus.input().arena, corpus.input().hygiene, &nodes, false).unwrap().paths();
     Bodies { w: World { stack, corpus, r, syms }, paths }
 }
 

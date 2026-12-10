@@ -119,15 +119,12 @@ pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) -> Vec<(u3
                 }
             }
             // The anonymous const is evaluated with the arguments of the instance whose types mention it, which are
-            // the ADT's only when it has none of its own: a generic ADT's field keeps the error length here.
-            let mut adt = w.parent(def.id);
-            if w.kind(adt) == dk::VARIANT {
-                adt = w.parent(adt);
-            }
-            if w.gen_total[adt as usize] == 0 {
-                let mut next = 0;
-                w.ty_of[def.id as usize] = replace_arrays(tcx, t, &map, &mut next);
-            }
+            // not the ADT's when it has its own. That is right all the same: an array length in a field may not use
+            // the ADT's generic parameters unless it is a bare const parameter (min_const_generics; the header lowering
+            // made that one a `PARAM`), so lowering finds the const independent of them and drops the arguments
+            // (`eval_anon`). `LeafNode<K, V>`'s `[MaybeUninit<K>; CAPACITY]` is one.
+            let mut next = 0;
+            w.ty_of[def.id as usize] = replace_arrays(tcx, t, &map, &mut next);
             continue;
         }
         if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {

@@ -129,18 +129,19 @@ fn parse_template(
                     p.flags |= 8;
                     s.remove(0);
                 }
+                // `count := integer | argument '$'`, `argument := integer | identifier`: `{:02x}` is width 2 then `x`.
                 let count = |s: &mut Vec<char>, captures: &mut Vec<String>| -> Count {
+                    let digits: String = s.iter().take_while(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() {
+                        let dollar = s.get(digits.len()) == Some(&'$');
+                        s.drain(..digits.len() + dollar as usize);
+                        let n = digits.parse().unwrap_or(u32::MAX);
+                        return if dollar { Count::Arg(n) } else { Count::Lit(n) };
+                    }
                     let word: String = s.iter().take_while(|c| c.is_alphanumeric() || **c == '_').collect();
-                    if word.is_empty() {
-                        return Count::None;
-                    }
-                    if s.get(word.len()) == Some(&'$') {
+                    if !word.is_empty() && s.get(word.len()) == Some(&'$') {
                         s.drain(..word.len() + 1);
-                        return Count::Arg(word.parse().unwrap_or_else(|_| by_name(&word, captures)));
-                    }
-                    if word.chars().all(|c| c.is_ascii_digit()) {
-                        s.drain(..word.len());
-                        return Count::Lit(word.parse().unwrap());
+                        return Count::Arg(by_name(&word, captures));
                     }
                     Count::None
                 };
@@ -282,5 +283,23 @@ mod tests {
             _ => panic!(),
         }
         assert!(parse_template("{", 0, &[], &mut caps).is_err());
+    }
+
+    #[test]
+    fn widths_before_the_trait() {
+        let mut caps = vec![];
+        let p = parse_template("{:02x}{:4X}{:#010b}{:1$}{:w$.2e}", 2, &[("w".into(), 1)], &mut caps).unwrap();
+        let args: Vec<(u32, Count, Count, FmtTrait)> = p
+            .iter()
+            .map(|x| match x {
+                Piece::Arg(a) => (a.flags, a.width, a.precision, a.trait_),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(args[0], (8, Count::Lit(2), Count::None, FmtTrait::LowerHex));
+        assert_eq!(args[1], (0, Count::Lit(4), Count::None, FmtTrait::UpperHex));
+        assert_eq!(args[2], (4 | 8, Count::Lit(10), Count::None, FmtTrait::Binary));
+        assert_eq!(args[3], (0, Count::Arg(1), Count::None, FmtTrait::Display));
+        assert_eq!(args[4], (0, Count::Arg(1), Count::Lit(2), FmtTrait::LowerExp));
     }
 }

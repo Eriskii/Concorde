@@ -86,6 +86,28 @@ field"). Front stage medians (11 interleaved runs under load) unchanged within n
 there); def-site resolution is a fallback, not exact hygiene; 108 header paths of items in bodies stay unresolved
 (libc names through `syscall!`'s `$t`, `<T as Pointee>::Metadata`, core_arch types in macro-made bodies).
 
+**Status (2026-12-10, agent "fixed", fourth session).** Done, the front gaps behind std hello. The libc type paths
+came from macro matching, not from resolution: `$v:vis` could begin anywhere, so every `s!` struct with an attribute
+was an ambiguous match (rustc's `nonterminal_may_begin_with` now), `extern "C" { .. }` was no `item` (libc's `cfg_if!`
+dropped its extern blocks), and `a << b` in an `expr` read the second `<` as a qualified path; with `assert!` and
+`format_args!` split at expression ends and `cfg_select!` arms that end with a comma, the expander's diagnostics on the
+std graph went 33 -> 0. `io::const_error!` (a macro path through modules to core's `macro`) falls back to the
+dependencies' exported macros. Lowering reads `link_name` from the spliced arena, where `cfg_attr` is applied (errno
+imports `__error`). The body resolver records the leaves of block `use`s (twin first, GPU equal on every body) and
+prep puts the traits they import into `Facts::body_traits` (per body, not per block); the trait path of
+`<T as Trait>::Name` sees block `use`s; a failed path starting with a primitive's name is the primitive (rustc's
+fallback: `char::is_whitespace` with core's `mod char`). Prep's field array lengths of generic ADTs become
+anonymous consts (btree's `[MaybeUninit<K>; CAPACITY]`). Scoreboard, main 730843d -> this branch: header paths left
+unresolved 108 -> 0, body paths left unresolved (not counting type-relative `<T>::name`) 1; check failures 1,017 ->
+785 (the causes "unresolved path", "type-relative or unresolved type path" and "unexpanded macro", 126 bodies, are
+gone), clean 98.1% -> 98.6%, lowered non-generic 88.8% -> 89.6% (stubs 4,959 -> 4,576); reachable stubs 19 -> 53
+because main now reaches 5,270 functions instead of 3,084 (backtrace, gimli, object, core_simd). Oracle 10,527 ->
+10,636 compared, 99.11% both, semantic 520 -> 531 (every new mismatch is in a newly compared body). Hello no longer
+traps in the front's stubs: it runs into the btree code of `stack_overflow::thread_info` and crashes there (a no_std
+`BTreeMap` panics at node.rs:694 after 11 inserts: lowering). Next: `{unsupported:default-params}` (collect gives up
+on an ADT default that mentions other parameters: gimli's `UnitHeader<R, Offset = <R as Reader>::Offset>`, 49 check
+failures), extern-block numbering (`{extern#11}` against rustc's `#12` in libc::unix), per-block traits in scope.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 
@@ -93,6 +115,8 @@ Not done: `include!` of a loaded file is read again by the expander, a second `c
 breakdown (the whole std graph; `--lazy` leaves `core_arch` and `core_simd` out, for comparisons only).
 `--example body_twin [-- --gpu N]` runs the body resolver's twin over every body and prints the loop maxima the fuel
 budgets come from (`--gpu N`: the kernels on N bodies, compared with the twin; with `CONCORDE_FRONT_BODY_PATHS=0` the
-front leaves its own run out, for the first runs of a changed kernel). Tests (need
+front leaves its own run out, for the first runs of a changed kernel; `TWIN_UNRESOLVED=N` lists the most common
+unresolved body paths). front_timing's `CONCORDE_FRONT_DIAGS=1` lists every expander diagnostic with its position,
+`CONCORDE_FRONT_UNRESOLVED=N` the unresolved header paths. Tests (need
 `CONCORDE_ORACLE_DUMPS`, a directory with `{core,alloc,std}/{resolve,sigs,items}.txt` from `concorde-oracle`, and
 `target/oracle/{core,alloc,std,inst}`): `--test-threads=1`.

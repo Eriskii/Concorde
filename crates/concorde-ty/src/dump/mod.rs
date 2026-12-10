@@ -20,7 +20,7 @@ use concorde_resolve::consts::{NONE, dk};
 use concorde_resolve::harness::Corpus;
 use concorde_resolve::output::Def;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Everything the record builders read.
 pub struct Dump<'a> {
@@ -31,7 +31,8 @@ pub struct Dump<'a> {
     /// Def path of defs that the oracle's numbering names (impls, foreign mods): joined by span.
     pub path_override: HashMap<u32, String>,
     paths: Mutex<HashMap<u32, String>>,
-    def_of_node: FxMap<u32, u32>,
+    /// Node -> def, built on first use (`def_of`, for the record dumps).
+    def_of_node: OnceLock<FxMap<u32, u32>>,
     /// Per impl, foreign mod and field: its ordinal among the earlier defs of its parent with the same kind (the
     /// path segments `{impl#N}`, `{extern#N}` and tuple field indices); 0 for other defs.
     ordinals: Vec<u32>,
@@ -42,8 +43,6 @@ pub struct Dump<'a> {
 impl<'a> Dump<'a> {
     pub fn new(c: &'a Corpus, r: &'a Resolved, l: &'a Lowered, path_override: HashMap<u32, String>) -> Self {
         let defs = r.defs();
-        let mut def_of_node = FxMap::with_capacity_and_hasher(defs.len(), Default::default());
-        def_of_node.extend(defs.iter().map(|d| (d.node, d.id)));
         // Only the kinds whose path segment is an ordinal are counted.
         let mut counts: FxMap<(u32, u32), u32> = FxMap::default();
         let ordinals = defs
@@ -57,7 +56,17 @@ impl<'a> Dump<'a> {
                 *n - 1
             })
             .collect();
-        Dump { c, r, l, defs, path_override, paths: Mutex::default(), def_of_node, ordinals, strict_join: false }
+        Dump {
+            c,
+            r,
+            l,
+            defs,
+            path_override,
+            paths: Mutex::default(),
+            def_of_node: OnceLock::new(),
+            ordinals,
+            strict_join: false,
+        }
     }
 
     pub fn printer(&self) -> Printer<'_> {
@@ -89,7 +98,12 @@ impl<'a> Dump<'a> {
     }
 
     pub fn def_of(&self, node: u32) -> Option<u32> {
-        self.def_of_node.get(&node).copied()
+        let m = self.def_of_node.get_or_init(|| {
+            let mut m = FxMap::with_capacity_and_hasher(self.defs.len(), Default::default());
+            m.extend(self.defs.iter().map(|d| (d.node, d.id)));
+            m
+        });
+        m.get(&node).copied()
     }
 
     /// W node of an arena node, if it has one.

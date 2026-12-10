@@ -100,9 +100,9 @@ impl<T: ?Sized> Clone for Ro<'_, T> {
 }
 impl<T: ?Sized> Copy for Ro<'_, T> {}
 
-/// The tables only (no bodies): facts, solver world, interner, with the traits in scope of every module. The
-/// independent parts run on scoped threads: def paths, the interner copy, symbol texts and the file map next to the
-/// solver world and the facts that need it; the traits in scope next to the constructor signatures and `synth`.
+/// The tables only (no bodies): facts, solver world, interner, with the traits in scope of every module. Everything
+/// that does not need the solver world runs on scoped threads next to `SWorld::build`: def paths, the traits in
+/// scope, the interner copy, symbol texts, the file map, the impl-Trait scan and the facts the dump alone gives.
 pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared {
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
@@ -112,9 +112,11 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
     let (facts, sworld, tcx, fm) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
-            let paths = DefPaths::build(dump.0);
-            let preludes = facts_build::preludes(dump.0, &paths);
-            (paths, preludes)
+            DefPaths::build(dump.0)
+        });
+        let scopes = sc.spawn(move || {
+            let (w, dump) = (wr, dr);
+            facts_build::scope_traits_all(&w.0.resolved, dump.0, facts_build::preludes(dump.0))
         });
         let tcx = sc.spawn(move || Tcx::from_view(view, pool_words));
         let syms = sc.spawn(move || {
@@ -129,21 +131,22 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
             let dump = dr;
             synth::impl_trait_sites(dump.0)
         });
-        let mut sworld = SWorld::build(dump);
-        let mut facts = facts_build::facts(dump, &sworld);
-        let (paths, preludes) = paths.join().unwrap();
-        facts.paths = paths;
-        let scopes = sc.spawn(move || {
-            let (w, dump) = (wr, dr);
-            facts_build::scope_traits_all(&w.0.resolved, dump.0, preludes)
+        let facts = sc.spawn(move || {
+            let dump = dr;
+            facts_build::facts(dump.0)
         });
+        let mut sworld = SWorld::build(dump);
+        let mut facts = facts.join().unwrap();
+        facts_build::facts_world(&mut facts, &sworld);
+        facts.paths = paths.join().unwrap();
         facts.syms = syms.join().unwrap();
         let mut tcx = tcx.join().unwrap();
         ctor_sigs(&facts, &mut sworld, &mut tcx);
         let sites = sites.join().unwrap();
         synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
         facts.scope_traits = scopes.join().unwrap();
-        (facts, sworld, tcx, fm.join().unwrap())
+        let fm = fm.join().unwrap();
+        (facts, sworld, tcx, fm)
     });
     st.ms.push(("tables", ms(t)));
     Prepared { facts, sworld, tcx, bodies: vec![], body_paths: vec![], file_of: fm, stats: st }

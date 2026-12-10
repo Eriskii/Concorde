@@ -1,0 +1,67 @@
+//! Every body, parsed and macro-expanded in the front, ahead of resolve: the bodies of all fns, consts and statics
+//! the crates define (also those of items declared inside bodies, which appear as their enclosing bodies are parsed),
+//! so the splice can put them into the resolver's arena and items inside bodies get DefIds.
+
+use concorde_expand::arena::{NONE, k};
+use concorde_expand::driver::{BodyStats, Expander};
+use concorde_expand::syntax_glue::Syn;
+
+/// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
+const MAX_NESTING: usize = 32;
+
+/// The body leaves (`FN_BODY`, `CONST_INIT` of a fn, const or static) that are not parsed yet, in arena order: live
+/// (no dead node up the ancestor chain) and part of a crate (the chain ends at a crate root, not at a file no
+/// `mod` declaration linked).
+fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
+    let a = &ex.arena;
+    let roots: std::collections::HashSet<u32> = ex.crates.iter().map(|c| c.root).collect();
+    let mut out = vec![];
+    for i in from..a.len() {
+        let kd = a.kind(i);
+        if !matches!(kd, k::FN_BODY | concorde_syntax::ast::CONST_INIT)
+            || a.size[i] != 1
+            || ex.body_root.contains_key(&(i as u32))
+        {
+            continue;
+        }
+        let owner = a.parent[i];
+        if owner == NONE || !matches!(a.kind(owner as usize), k::FN | k::CONST | k::STATIC) {
+            continue;
+        }
+        // Up to the root: no dead node, and a crate root at the end. Bounded by the arena size (parent links of a
+        // valid arena form a forest).
+        let (mut n, mut live, mut steps) = (i as u32, true, 0usize);
+        while a.parent[n as usize] != NONE && steps <= a.len() {
+            if ex.dead[n as usize] != 0 {
+                live = false;
+                break;
+            }
+            n = a.parent[n as usize];
+            steps += 1;
+        }
+        if live && ex.dead[n as usize] == 0 && roots.contains(&n) {
+            out.push(i as u32);
+        }
+    }
+    out
+}
+
+/// Parses and expands every body; returns the totals of all rounds.
+pub fn expand_all(ex: &mut Expander, syn: &mut Syn) -> Result<BodyStats, String> {
+    let mut total = BodyStats::default();
+    let mut from = 0;
+    for _ in 0..MAX_NESTING {
+        let leaves = unparsed_leaves(ex, from);
+        if leaves.is_empty() {
+            break;
+        }
+        // Leaves found later can only sit in what this round appends.
+        from = ex.arena.len();
+        let st = ex.expand_bodies(syn, &leaves)?;
+        total.bodies += st.bodies;
+        total.invocations += st.invocations;
+        total.rounds += st.rounds;
+        total.failed += st.failed;
+    }
+    Ok(total)
+}

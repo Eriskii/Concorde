@@ -28,6 +28,21 @@ impl Def {
     }
 }
 
+fn decode_def(d: u32, i0: [u32; 4], i1: [u32; 4], vis: u32) -> Def {
+    Def {
+        id: d,
+        node: i0[0],
+        kind: i0[1] & 0xFF,
+        attrs: (i0[1] >> 8) & 0xFF,
+        name: i0[2],
+        parent: i0[3],
+        module: i1[0],
+        cidx: i1[1],
+        krate: i1[2],
+        vis,
+    }
+}
+
 /// One import record, decoded.
 #[derive(Clone, Debug)]
 pub struct Import {
@@ -50,23 +65,14 @@ impl Resolved {
     }
 
     pub fn def(&self, d: u32) -> Def {
-        let (i0, i1) = (self.d0.as_slice()[d as usize], self.d1.as_slice()[d as usize]);
-        Def {
-            id: d,
-            node: i0[0],
-            kind: i0[1] & 0xFF,
-            attrs: (i0[1] >> 8) & 0xFF,
-            name: i0[2],
-            parent: i0[3],
-            module: i1[0],
-            cidx: i1[1],
-            krate: i1[2],
-            vis: self.dvis.as_slice()[d as usize],
-        }
+        let i = d as usize;
+        decode_def(d, self.d0.as_slice()[i], self.d1.as_slice()[i], self.dvis.as_slice()[i])
     }
 
     pub fn defs(&self) -> Vec<Def> {
-        (0..self.n(slot::DEFS) as u32).map(|d| self.def(d)).collect()
+        // The buffers are looked up once (each `as_slice` is a Metal call).
+        let (d0, d1, vis) = (self.d0.as_slice(), self.d1.as_slice(), self.dvis.as_slice());
+        (0..self.n(slot::DEFS)).map(|i| decode_def(i as u32, d0[i], d1[i], vis[i])).collect()
     }
 
     /// DefId of container `c`.

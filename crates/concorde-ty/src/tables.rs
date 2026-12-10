@@ -2,7 +2,8 @@
 //! `FORMAT.md`; arrays indexed by arena node are `N` long, those indexed by W node `nw` long.
 
 use crate::interner::Interner;
-use concorde_gpu::{GpuBuffer, MetalContext};
+use crate::reserve::TyAlloc;
+use concorde_gpu::GpuBuffer;
 
 /// Capacities of the lowering tables (derived from the arena size; overflow is reported and the run repeated).
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +69,8 @@ pub struct LowerStats {
     pub alloc_ms: f64,
     /// Encoding time of each rounds batch.
     pub rounds_encode_ms: Vec<f64>,
+    /// Tables of a `Reserve` run that did not fit their reserved buffer (allocated as usual).
+    pub reserve_misses: usize,
 }
 
 pub struct Lowered {
@@ -125,62 +128,58 @@ pub struct Lowered {
     pub stats: LowerStats,
 }
 
-fn a<T: Copy>(ctx: &MetalContext, n: usize) -> Result<GpuBuffer<T>, String> {
-    ctx.alloc_buffer::<T>(n.max(1))
-}
-
 impl Lowered {
     pub(crate) fn alloc(
-        ctx: &MetalContext,
+        al: &mut TyAlloc<'_>,
         n: usize,
         ndefs: usize,
         lim: Limits,
         interner: Interner,
     ) -> Result<Lowered, String> {
-        let mut wk = ctx.alloc_zeroed::<u32>(crate::consts::attr::N_SYMS)?;
+        let mut wk = al.buf::<u32>(crate::consts::attr::N_SYMS)?;
         Ok(Lowered {
             interner,
             n_nodes: n,
             lim,
-            cw: ctx.alloc_zeroed(1)?,
-            cp: ctx.alloc_zeroed(1)?,
-            co: ctx.alloc_zeroed(1)?,
-            ck: ctx.alloc_zeroed(1)?,
-            slist: a(ctx, n)?,
-            cs: ctx.alloc_zeroed(1)?,
-            crows: ctx.alloc_zeroed(1)?,
-            prow0: ctx.alloc_zeroed(lim.nr.max(1))?,
-            prow1: ctx.alloc_zeroed(lim.nr.max(1))?,
-            lang: ctx.alloc_zeroed(4)?,
-            index: crate::index::ImplIndex::alloc(ctx, n, ndefs)?,
+            cw: al.buf(1)?,
+            cp: al.buf(1)?,
+            co: al.buf(1)?,
+            ck: al.buf(1)?,
+            slist: al.buf(n.max(1))?,
+            cs: al.buf(1)?,
+            crows: al.buf(1)?,
+            prow0: al.buf(lim.nr.max(1))?,
+            prow1: al.buf(lim.nr.max(1))?,
+            lang: al.buf(4)?,
+            index: crate::index::ImplIndex::alloc(al, n, ndefs)?,
             wk: {
                 wk.zero();
                 wk
             },
-            status: ctx.alloc_zeroed(8)?,
-            wlist: a(ctx, n)?,
-            wpos: a(ctx, n)?,
-            wrec: ctx.alloc_zeroed(lim.nwt())?,
-            winfo: ctx.alloc_zeroed(lim.nwt())?,
-            wkids: ctx.alloc_zeroed(lim.kt())?,
-            wkaux: ctx.alloc_zeroed(lim.kt())?,
-            wenv: ctx.alloc_zeroed(lim.nwt())?,
-            inst_root: a(ctx, lim.nwt())?,
-            inst_st: ctx.alloc_zeroed(1)?,
-            kcount: a(ctx, lim.nw)?,
-            koff: a(ctx, lim.nw)?,
-            wleaf: ctx.alloc_zeroed(lim.nwt())?,
-            plist: a(ctx, n)?,
-            olist: a(ctx, n)?,
-            ppos: a(ctx, n)?,
-            ginfo: a(ctx, n)?,
-            pidx: a(ctx, n)?,
-            pout: a(ctx, n)?,
-            gident: a(ctx, n)?,
-            dof: a(ctx, n)?,
-            abits: ctx.alloc_zeroed(n.max(1))?,
-            lang_tok: a(ctx, n)?,
-            out: a(ctx, lim.nwt())?,
+            status: al.buf(8)?,
+            wlist: al.buf(n.max(1))?,
+            wpos: al.buf(n.max(1))?,
+            wrec: al.buf(lim.nwt())?,
+            winfo: al.buf(lim.nwt())?,
+            wkids: al.buf(lim.kt())?,
+            wkaux: al.buf(lim.kt())?,
+            wenv: al.buf(lim.nwt())?,
+            inst_root: al.buf(lim.nwt().max(1))?,
+            inst_st: al.buf(1)?,
+            kcount: al.buf(lim.nw.max(1))?,
+            koff: al.buf(lim.nw.max(1))?,
+            wleaf: al.buf(lim.nwt())?,
+            plist: al.buf(n.max(1))?,
+            olist: al.buf(n.max(1))?,
+            ppos: al.buf(n.max(1))?,
+            ginfo: al.buf(n.max(1))?,
+            pidx: al.buf(n.max(1))?,
+            pout: al.buf(n.max(1))?,
+            gident: al.buf(n.max(1))?,
+            dof: al.buf(n.max(1))?,
+            abits: al.buf(n.max(1))?,
+            lang_tok: al.buf(n.max(1))?,
+            out: al.buf(lim.nwt().max(1))?,
             stats: LowerStats::default(),
         })
     }

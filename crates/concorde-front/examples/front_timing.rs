@@ -23,6 +23,7 @@ fn main() {
     let t0 = Instant::now();
     let mut o = Options::new(lib);
     o.lazy = args.iter().any(|a| a == "--lazy");
+    o.bodies = args.iter().any(|a| a == "--bodies");
     let f = run(&o, t0).unwrap_or_else(|e| panic!("front failed: {e}"));
     println!("{}", f.timings.report());
     let r = &f.resolved;

@@ -4,7 +4,6 @@
 
 use super::Dump;
 use concorde_resolve::consts::{NONE, dk};
-use std::io::Write;
 use std::sync::OnceLock;
 
 const FNV_INIT: u64 = 0xcbf2_9ce4_8422_2325;
@@ -16,6 +15,23 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
         h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// Appends `pre`, `n` in decimal, `post` (`write!` costs more than the rest of a label).
+fn numbered(text: &mut Vec<u8>, pre: &[u8], n: u32, post: &[u8]) {
+    text.extend_from_slice(pre);
+    let mut digits = [0u8; 10];
+    let (mut i, mut n) = (digits.len(), n);
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    text.extend_from_slice(&digits[i..]);
+    text.extend_from_slice(post);
 }
 
 /// Every def's path in the spelling of `Dump::path`, made lazily.
@@ -43,26 +59,20 @@ impl DefPaths {
         let mut parent = Vec::with_capacity(n);
         let mut seg = Vec::with_capacity(n);
         let mut text: Vec<u8> = Vec::with_capacity(n * 12);
+        let sym = d.c.sym_bytes_fn();
+        let overrides = (!d.path_override.is_empty()).then_some(&d.path_override);
         for def in &d.defs {
             let lo = text.len() as u32;
-            if let Some(o) = d.path_override.get(&def.id) {
+            if let Some(o) = overrides.and_then(|m| m.get(&def.id)) {
                 text.extend_from_slice(o.as_bytes());
                 parent.push(NONE);
             } else {
                 match def.kind {
-                    dk::IMPL | dk::FOREIGN_MOD if d.strict_join => {
-                        let _ = write!(text, "{{unjoined#{}}}", def.id);
-                    }
-                    dk::IMPL => {
-                        let _ = write!(text, "{{impl#{}}}", d.ordinal(def.id));
-                    }
-                    dk::FOREIGN_MOD => {
-                        let _ = write!(text, "{{extern#{}}}", d.ordinal(def.id));
-                    }
-                    dk::FIELD if def.name == NONE => {
-                        let _ = write!(text, "{}", d.ordinal(def.id));
-                    }
-                    _ => text.extend_from_slice(&d.c.sym_bytes(def.name)),
+                    dk::IMPL | dk::FOREIGN_MOD if d.strict_join => numbered(&mut text, b"{unjoined#", def.id, b"}"),
+                    dk::IMPL => numbered(&mut text, b"{impl#", d.ordinal(def.id) as u32, b"}"),
+                    dk::FOREIGN_MOD => numbered(&mut text, b"{extern#", d.ordinal(def.id) as u32, b"}"),
+                    dk::FIELD if def.name == NONE => numbered(&mut text, b"", d.ordinal(def.id) as u32, b""),
+                    _ => text.extend_from_slice(&sym(def.name)),
                 }
                 parent.push(def.parent);
             }

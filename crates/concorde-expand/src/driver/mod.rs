@@ -26,6 +26,7 @@ use crate::program::Program;
 use crate::tok::*;
 use std::collections::HashMap;
 
+pub use body::BodyStats;
 pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
 pub(crate) use outs::{LastExpand, Out};

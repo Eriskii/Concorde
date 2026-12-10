@@ -4,6 +4,7 @@
 use crate::consts::NONE;
 use crate::gpu::{Launch, TG};
 use crate::input::TyInput;
+use crate::reserve::TyAlloc;
 use crate::tables::Lowered;
 use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, compact, ops, radix};
 
@@ -63,31 +64,30 @@ pub struct ImplIndex {
 }
 
 impl ImplIndex {
-    pub(crate) fn alloc(ctx: &MetalContext, n_nodes: usize, ndefs: usize) -> Result<Self, String> {
+    pub(crate) fn alloc(al: &mut TyAlloc<'_>, n_nodes: usize, ndefs: usize) -> Result<Self, String> {
         let cap = n_nodes / 24 + 1024;
-        let a = |n: usize| ctx.alloc_zeroed::<u32>(n.max(1));
         Ok(ImplIndex {
-            ilist: a(cap)?,
-            n_impls: a(1)?,
-            irec0: ctx.alloc_zeroed(cap)?,
-            irec1: ctx.alloc_zeroed(cap)?,
-            tlist: a(cap)?,
-            n_trait: a(1)?,
-            tkeys: ctx.alloc_zeroed(cap)?,
-            tvals: a(cap)?,
-            hlist: a(cap)?,
-            n_inherent: a(1)?,
-            hkeys: a(cap)?,
-            hvals: a(cap)?,
-            trait_lo: a(ndefs + 1)?,
-            trait_bl: a(ndefs + 1)?,
-            trait_hi: a(ndefs + 1)?,
-            trait_special: a(ndefs + 1)?,
-            spec_parent: a(cap)?,
-            tseg: a(cap)?,
-            n_tseg: a(1)?,
-            hseg: a(cap)?,
-            n_hseg: a(1)?,
+            ilist: al.buf(cap)?,
+            n_impls: al.buf(1)?,
+            irec0: al.buf(cap)?,
+            irec1: al.buf(cap)?,
+            tlist: al.buf(cap)?,
+            n_trait: al.buf(1)?,
+            tkeys: al.buf(cap)?,
+            tvals: al.buf(cap)?,
+            hlist: al.buf(cap)?,
+            n_inherent: al.buf(1)?,
+            hkeys: al.buf(cap)?,
+            hvals: al.buf(cap)?,
+            trait_lo: al.buf(ndefs + 1)?,
+            trait_bl: al.buf(ndefs + 1)?,
+            trait_hi: al.buf(ndefs + 1)?,
+            trait_special: al.buf(ndefs + 1)?,
+            spec_parent: al.buf(cap)?,
+            tseg: al.buf(cap)?,
+            n_tseg: al.buf(1)?,
+            hseg: al.buf(cap)?,
+            n_hseg: al.buf(1)?,
             cap,
         })
     }

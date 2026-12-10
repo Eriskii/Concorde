@@ -5,19 +5,28 @@ use crate::facts::Facts;
 use concorde_resolve::Resolved;
 use concorde_resolve::consts::{ABSENT, NS_TYPE, dk, imp, res};
 use concorde_resolve::harness::Corpus;
-use concorde_ty::dump::{DefPaths, Dump};
+use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashSet;
 
-/// Everything but the def paths (`DefPaths::build`), the symbol texts (`sym_texts`) and the traits in scope
-/// (`scope_traits_all`), which the caller computes on other threads.
-pub fn facts(d: &Dump<'_>, w: &SWorld) -> Facts {
+/// `(own, total)` generics counts of def `p` from the collected tables (what `SWorld::build` records).
+fn generics(d: &Dump<'_>, p: u32) -> (u32, u32) {
+    let node = d.defs[p as usize].node;
+    match d.l.ginfo.as_slice().get(node as usize) {
+        Some(g) if node != NONE => (g[0], g[2]),
+        _ => (0, 0),
+    }
+}
+
+/// Everything the dump alone gives: not the def paths (`DefPaths::build`), the symbol texts (`sym_texts`), the
+/// traits in scope (`scope_traits_all`) and the tables of `facts_world`, which the caller computes on other threads
+/// and after the solver world.
+pub fn facts(d: &Dump<'_>) -> Facts {
     let n = d.defs.len();
     let mut f = Facts::default();
-    f.gen_total = w.gen_total.clone();
-    f.parents = w.defs.iter().map(|x| x.parent).collect();
-    f.names = w.defs.iter().map(|x| x.name).collect();
+    f.parents = d.defs.iter().map(|x| x.parent).collect();
+    f.names = d.defs.iter().map(|x| x.name).collect();
     f.module_of = d.defs.iter().map(|x| x.module).collect();
     f.krate = d.defs.iter().map(|x| x.krate).collect();
     f.ctor = vec![0; n];
@@ -63,8 +72,9 @@ pub fn facts(d: &Dump<'_>, w: &SWorld) -> Facts {
         if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
             let p = def.parent;
             let pos = pos_in.entry(p).or_insert(0);
-            let own_off = w.gen_total[p as usize].saturating_sub(w.gen_own[p as usize]);
-            let self_off = (w.kind(p) == dk::TRAIT) as u32;
+            let (own, total) = generics(d, p);
+            let own_off = total.saturating_sub(own);
+            let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
             f.param_index.insert(id, own_off + self_off + *pos);
             f.param_defs.entry(p).or_default().push(id);
             if def.kind == dk::CONST_PARAM {
@@ -105,6 +115,12 @@ pub fn facts(d: &Dump<'_>, w: &SWorld) -> Facts {
             *pos += 1;
         }
     }
+    f
+}
+
+/// The tables that need the solver world: generics counts, inherent impls and the method indices.
+pub fn facts_world(f: &mut Facts, w: &SWorld) {
+    f.gen_total = w.gen_total.clone();
     for (i, im) in w.impls.iter().enumerate() {
         if im.trait_def == NONE && im.simp != u32::MAX {
             f.inherent.entry(im.simp).or_default().push(i as u32);
@@ -134,7 +150,6 @@ pub fn facts(d: &Dump<'_>, w: &SWorld) -> Facts {
     for v in f.inherent_methods.values_mut() {
         v.sort_unstable();
     }
-    f
 }
 
 /// The text of every symbol (`Facts::syms`).
@@ -143,12 +158,23 @@ pub fn sym_texts(c: &Corpus) -> Vec<String> {
 }
 
 /// The containers of the crate preludes the traits in scope include: `core::prelude::rust_2024` (for `core` and
-/// `alloc`) and `std::prelude::rust_2024`.
-pub fn preludes(d: &Dump<'_>, paths: &DefPaths) -> [Option<u32>; 2] {
-    let cidx_of = |path: &str| {
-        d.defs.iter().find(|x| x.kind == dk::MOD && x.cidx != NONE && paths.is(x.id as usize, path)).map(|x| x.cidx)
+/// `alloc`) and `std::prelude::rust_2024`. A module's path is its chain of names (no override names a module), so
+/// the chain is compared name by name and no path is made.
+pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
+    let sym = d.c.sym_bytes_fn();
+    let named = |x: u32, name: &[u8]| d.defs[x as usize].kind == dk::MOD && *sym(d.defs[x as usize].name) == *name;
+    let cidx_of = |root: &[u8]| {
+        d.defs
+            .iter()
+            .find(|x| {
+                x.cidx != NONE && named(x.id, b"rust_2024") && x.parent != NONE && named(x.parent, b"prelude") && {
+                    let r = d.defs[x.parent as usize].parent;
+                    r != NONE && named(r, root) && d.defs[r as usize].parent == NONE
+                }
+            })
+            .map(|x| x.cidx)
     };
-    [cidx_of("core::prelude::rust_2024"), cidx_of("std::prelude::rust_2024")]
+    [cidx_of(b"core"), cidx_of(b"std")]
 }
 
 /// Traits in scope for the modules of `bodies`: explicit entries, glob targets, the crate prelude.

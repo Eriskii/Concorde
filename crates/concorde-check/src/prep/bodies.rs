@@ -42,13 +42,13 @@ pub struct BodySrc {
 
 impl BodySrc {
     pub fn new(w: &World) -> Result<BodySrc, String> {
+        BodySrc::with_items(w, None)
+    }
+
+    /// `new`, with the item nodes by first token (`items_by_tok`) made already (beside the front, `preflat`).
+    pub fn with_items(w: &World, fn_by_tok: Option<HashMap<u32, u32>>) -> Result<BodySrc, String> {
         let ex = &w.ex;
-        let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
-        for i in 0..ex.arena.len() {
-            if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM) {
-                fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
-            }
-        }
+        let fn_by_tok = fn_by_tok.unwrap_or_else(|| items_by_tok(ex));
         let n_file_toks = w.corpus.parsed.file_tok[w.corpus.parsed.file_tok.len() - 2];
         let gpu = if std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu") {
             None
@@ -66,6 +66,18 @@ impl BodySrc {
             pre: None,
         })
     }
+}
+
+/// The fn, const, static, struct, union and enum nodes of the expander's arena by their first token (the last such node
+/// for a token): how a def's header node finds its arena node. 4 ms over the std graph's 5M nodes.
+pub fn items_by_tok(ex: &Expander) -> HashMap<u32, u32> {
+    let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
+    for i in 0..ex.arena.len() {
+        if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM) {
+            fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
+        }
+    }
+    fn_by_tok
 }
 
 /// Why a def with a body was not prepared.

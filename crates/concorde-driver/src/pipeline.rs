@@ -80,9 +80,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
     let threads = cfg.threads;
-    let (front, pre) = run_with(&opts, t0, |ex| {
+    let (front, (pre, items)) = run_with(&opts, t0, |ex| {
+        let s = trace::span("item nodes by token (beside the front)");
+        let items = concorde_check::prep::items_by_tok(ex);
+        drop(s);
         let _s = trace::span("flatten ahead (beside the front)");
-        concorde_check::prep::preflat::enabled().then(|| concorde_check::prep::preflat::PreFlat::build(ex, threads))
+        let pre = concorde_check::prep::preflat::enabled()
+            .then(|| concorde_check::prep::preflat::PreFlat::build(ex, threads));
+        (pre, items)
     })?;
     drop(span);
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
@@ -104,7 +109,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let mut p = prepare_world(&world, &dump, &strips);
     drop(span_w);
     let span_s = trace::span("tables: BodySrc");
-    let mut src = BodySrc::new(&world)?;
+    let mut src = BodySrc::with_items(&world, Some(items))?;
     drop(span_s);
     if let Some(pre) = &pre {
         sc.notes.push(format!(

@@ -11,8 +11,8 @@ pub mod records;
 pub mod synth;
 
 pub use bodies::{
-    BodyBatch, BodySrc, QUERY_CHUNK, par_map, par_map_mut, prepare, prepare_batch, prepare_defs, prepare_sig_consts,
-    why,
+    BodyBatch, BodySrc, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, prepare, prepare_batch, prepare_defs,
+    prepare_sig_consts, why,
 };
 
 use crate::ast::{Body, NONE};

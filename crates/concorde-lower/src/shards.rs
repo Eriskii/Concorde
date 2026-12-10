@@ -1,5 +1,5 @@
-//! Phase B on several threads. The roots are cut into `Opts::shards` contiguous ranges of about equal size (typed body
-//! nodes). Each shard gets its own lowering state, copied (in its thread) from the end of phase A (instance table and
+//! Phase B on several threads. The roots are cut into blocks of consecutive roots, dealt to `Opts::shards` shards by
+//! weight (typed body nodes, `partition`). Each shard gets its own lowering state, copied (in its thread) from the end of phase A (instance table and
 //! worklist, statics, vtables, interned strings, the interner, the ADT table) with fresh layout caches, and its own copy
 //! of the module; it lowers its roots and every instance they need, then hands its module to `merge`. `Opts::threads`
 //! threads take shards as they go. The shard count is fixed, not the thread count, and each shard is sequential, so the
@@ -80,7 +80,14 @@ struct Out {
 // SAFETY: as for `Job`: the module and everything else in it belong to this shard alone.
 unsafe impl Send for Out {}
 
-/// Contiguous ranges of `roots` with about equal total weight (the weights computed on `threads` threads).
+/// Roots per block of `partition` (`CONCORDE_LOWER_BLOCK` overrides; 0 = one contiguous range per shard).
+const BLOCK: usize = 256;
+
+/// The roots cut into blocks of `BLOCK` consecutive roots, each block dealt to the shard with the least weight so far
+/// (the lowest index on a tie; the weights computed on `threads` threads), so every shard gets a share of every region of
+/// the crate graph. Contiguous ranges of equal weight left one shard with about twice the mean time (std's range: a root
+/// pays for the generic instances it is the first in its shard to need, which no weight predicts); dealt blocks of 256
+/// bring the largest shard to 1.3-1.5x the mean, for more instances lowered by several shards (std hello, 16 shards).
 fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize, threads: usize) -> Vec<Vec<u32>> {
     let chunk = roots.len().div_ceil(threads.max(1)).max(1);
     let weights: Vec<usize> = std::thread::scope(|s| {
@@ -88,8 +95,20 @@ fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize,
             roots.chunks(chunk).map(|c| s.spawn(|| c.iter().map(|&d| weight(d)).collect::<Vec<usize>>())).collect();
         hs.into_iter().flat_map(|h| h.join().expect("weights")).collect()
     });
+    let shards = shards.max(1);
+    let block = std::env::var("CONCORDE_LOWER_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(BLOCK);
+    if block > 0 {
+        let mut out = vec![vec![]; shards];
+        let mut load = vec![0usize; shards];
+        for (c, w) in roots.chunks(block).zip(weights.chunks(block)) {
+            let i = (0..shards).min_by_key(|&i| (load[i], i)).unwrap_or(0);
+            out[i].extend_from_slice(c);
+            load[i] += w.iter().sum::<usize>();
+        }
+        return out;
+    }
     let total: usize = weights.iter().sum();
-    let per = total.div_ceil(shards.max(1)).max(1);
+    let per = total.div_ceil(shards).max(1);
     let mut out = vec![vec![]];
     let mut acc = 0;
     for (&d, &w) in roots.iter().zip(&weights) {

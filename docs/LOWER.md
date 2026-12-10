@@ -34,9 +34,11 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    `main` reaches) are initialized before `main`.
 2. **Phase B:** every other root, from the driver: every non-generic fn, assoc fn, const and static initializer of every
    crate the program links. The worklist continues until no new instance appears, so it collects the generic instances
-   all those bodies need. Phase B runs in a fixed number of shards (`Opts::shards`, 8 in the driver) on as many threads
-   (`concorde-lower/src/shards.rs`), and phase A runs beside them, on the driver's thread: the roots are cut into
-   contiguous ranges of about equal size, and each shard, like phase A, copies the starting state (`main` and the
+   all those bodies need. Phase B runs in a fixed number of shards (`Opts::shards`, 16 in the driver) taken by the
+   worker threads as they go (`concorde-lower/src/shards.rs`), and phase A runs beside them, on the driver's thread: the
+   roots are cut into blocks of 256 consecutive roots, each dealt to the shard with the least weight so far (contiguous
+   ranges of equal weight left one shard at about twice the mean time), and each shard, like phase A, copies the
+   starting state (`main` and the
    `#[panic_handler]` declared, nothing lowered: instance table, interner, ADT table) and the module in its own thread,
    and lowers its roots and their instances. Phase A writes into the module itself; `merge.rs` then appends the shards'
    modules after it in shard order (laying out each shard as soon as it and every earlier one are done, while later

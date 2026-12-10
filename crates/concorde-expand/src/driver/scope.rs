@@ -1,8 +1,8 @@
 //! Macro name resolution as far as expansion needs it: textual `macro_rules!` scoping, `macro` (2.0) items of the
 //! blocks around a call, `#[macro_use]`, `#[macro_export]` by crate and name, `$crate` paths through hygiene, builtins
-//! by definition. Paths through
-//! modules (`a::b::m!` after `pub(crate) use m;`) are approximated by the last segment within the crate. The
-//! interface is one function so `concorde-resolve` can replace it.
+//! by definition. Paths through modules (`a::b::m!` after `pub(crate) use m;`) are approximated by the last segment
+//! within the crate, then among the exported macros of its dependencies. The interface is one function so
+//! `concorde-resolve` can replace it.
 
 use super::*;
 use crate::arena::k;
@@ -161,7 +161,9 @@ impl Expander {
         };
         match target {
             Some(c) => self.exported(c, last, 4).or_else(|| self.any_in_crate(c, last)),
-            None => self.any_in_crate(own, last),
+            // A module path: the macro is this crate's, or one of its dependencies' that a `use` brought in
+            // (`io::const_error!` in std is core's `macro const_error`, re-exported through alloc's and std's `io`).
+            None => self.any_in_crate(own, last).or_else(|| self.exported(own, last, 4)),
         }
     }
 }

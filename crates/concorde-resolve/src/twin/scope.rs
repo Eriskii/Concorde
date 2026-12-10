@@ -174,6 +174,67 @@ fn tree_chain(a: &Arena<'_>, leaf: u32, chain: &mut [u32; CHAIN_MAX]) -> usize {
     n
 }
 
+/// `use_words`: the segment words of use-tree leaf `leaf` (the trees from the root down to it; a trailing `self` of a
+/// non-glob leaf dropped) and their number.
+pub(super) fn use_words(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    leaf: u32,
+    cr: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> ([u32; PATH_MAX_SEGS], usize) {
+    let mut chain = [0u32; CHAIN_MAX];
+    let depth = tree_chain(a, leaf, &mut chain);
+    let mut sw = [0u32; PATH_MAX_SEGS];
+    let mut cnt = 0usize;
+    if a.flags(chain[depth - 1]) & k::F_GLOBAL != 0 {
+        sw[cnt] = seg::ROOT;
+        cnt += 1;
+    }
+    for ci in (1..=depth).rev() {
+        let tn = chain[ci - 1];
+        let nsg = tree_segs(a, tn, o, m);
+        let mut s = tn + 1;
+        let mut q = 0;
+        while q < nsg && cnt < PATH_MAX_SEGS {
+            sw[cnt] = seg_word(a, t.wk, cr, s);
+            cnt += 1;
+            q += 1;
+            s = s.wrapping_add(a.size(s));
+        }
+    }
+    if cnt >= 2 && sw[cnt - 1] == seg::SELF_MOD && a.flags(leaf) & k::F_GLOB == 0 {
+        cnt -= 1;
+    }
+    (sw, cnt)
+}
+
+/// `use_leaf_res`: what use-tree leaf `leaf` of a block imports, resolved in the owner's scope like `block_use` does:
+/// a glob's container, else the type namespace (traits brought into scope, also as `_`), else the value namespace.
+pub(super) fn use_leaf_res(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    leaf: u32,
+    d: u32,
+    mm: u32,
+    cr: u32,
+    ed: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> PathOut {
+    let (sw, cnt) = use_words(t, a, leaf, cr, o, m);
+    if cnt == 0 {
+        return PathOut { res: 0, rest: 0, flags: pf::UNRESOLVED };
+    }
+    let p = resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, NS_TYPE, ed, o, m);
+    if a.flags(leaf) & k::F_GLOB != 0 || (p.res != 0 && res::class(p.res) != res::ERR) {
+        return p;
+    }
+    resolve_segs(t, a, d0, d, mm, cr, &sw, cnt as u32, NS_VALUE, ed, o, m)
+}
+
 /// `block_use`: the `use` leaf of block `blk` that binds `name`, resolved as a path in the owner's scope; 0 if none.
 /// With `glob`, the glob leaves instead (`use super::*;` in a body): `name` looked up in the container their path names
 /// (a block's explicit names come first, then its globs, then the blocks around).
@@ -221,29 +282,7 @@ fn block_use(
             if a.kind(leaf) != kk(k::USE_TREE) || a.flags(leaf) & (k::F_GROUP | k::F_GLOB) != want {
                 continue;
             }
-            let mut chain = [0u32; CHAIN_MAX];
-            let depth = tree_chain(a, leaf, &mut chain);
-            let mut sw = [0u32; PATH_MAX_SEGS];
-            let mut cnt = 0usize;
-            if a.flags(chain[depth - 1]) & k::F_GLOBAL != 0 {
-                sw[cnt] = seg::ROOT;
-                cnt += 1;
-            }
-            for ci in (1..=depth).rev() {
-                let tn = chain[ci - 1];
-                let nsg = tree_segs(a, tn, o, m);
-                let mut s = tn + 1;
-                let mut q = 0;
-                while q < nsg && cnt < PATH_MAX_SEGS {
-                    sw[cnt] = seg_word(a, t.wk, cr, s);
-                    cnt += 1;
-                    q += 1;
-                    s = s.wrapping_add(a.size(s));
-                }
-            }
-            if cnt >= 2 && sw[cnt - 1] == seg::SELF_MOD && a.flags(leaf) & k::F_GLOB == 0 {
-                cnt -= 1;
-            }
+            let (sw, cnt) = use_words(t, a, leaf, cr, o, m);
             if cnt == 0 {
                 continue;
             }

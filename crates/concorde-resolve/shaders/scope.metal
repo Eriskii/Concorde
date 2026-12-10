@@ -71,6 +71,45 @@ inline bool block_has_scope_items(thread const Arena& a, uint blk, thread uint& 
     return false;
 }
 
+// The segment words of use-tree leaf `lf` into `sw` (the trees from the root down to it; a trailing `self` of a
+// non-glob leaf dropped); returns their number. Twin: `twin::scope::use_words`.
+inline uint use_words(
+    thread const Tab& t, thread const Arena& a, uint lf, uint cr, device const uint* tok_ctx,
+    device const uint* ctx_crate, uint has_hyg, thread uint* sw, thread uint& ovf
+) {
+    uint chain[CHAIN_MAX];
+    uint use_node;
+    uint depth = tree_chain(a, lf, chain, use_node);
+    for (uint q = 0; q < PATH_MAX_SEGS; q++) sw[q] = 0u;
+    uint cnt = 0;
+    if ((flags_of(a.head[chain[depth - 1u]]) & A_F_GLOBAL) != 0u) sw[cnt++] = SEG_ROOT;
+    for (uint ci = depth; ci > 0u; ci--) {
+        uint tn = chain[ci - 1u];
+        uint nsg = tree_segs(a, tn, ovf);
+        uint s = tn + 1u;
+        for (uint q = 0; q < nsg && cnt < PATH_MAX_SEGS; q++, s += a.size[s])
+            sw[cnt++] = seg_word(a.payload, a.tok_lo, t.wk, tok_ctx, ctx_crate, has_hyg, cr, s);
+    }
+    if (cnt >= 2u && sw[cnt - 1u] == SEG_SELF_MOD && (flags_of(a.head[lf]) & A_F_GLOB) == 0u) cnt--;
+    return cnt;
+}
+
+// What use-tree leaf `lf` of a block imports, resolved in the owner's scope as `block_use` does: a glob's container,
+// else the type namespace (traits brought into scope, also as `_`), else the value namespace. Twin:
+// `twin::scope::use_leaf_res`.
+__attribute__((noinline)) PathOut use_leaf_res(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, uint d, uint m, uint cr,
+    uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, thread uint& ovf
+) {
+    uint sw[PATH_MAX_SEGS];
+    uint cnt = use_words(t, a, lf, cr, tok_ctx, ctx_crate, has_hyg, sw, ovf);
+    PathOut p;
+    if (cnt == 0u) { p.res = 0u; p.rest = 0u; p.flags = PF_UNRESOLVED; return p; }
+    p = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_TYPE, ed, ovf);
+    if ((flags_of(a.head[lf]) & A_F_GLOB) != 0u || (p.res != 0u && res_class(p.res) != RC_ERR)) return p;
+    return resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_VALUE, ed, ovf);
+}
+
 // `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none. With
 // `glob`, the glob leaves instead (`use super::*;` in a body): `name` looked up in the container their path names (a
 // block's explicit names come first, then its globs, then the blocks around). Twin: `twin::scope::block_use`.
@@ -90,21 +129,8 @@ __attribute__((noinline)) uint block_use(
         for (uint lf = c + 1u; lf < uend; lf++) {
             if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
             if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != want) continue;
-            uint chain[CHAIN_MAX];
-            uint use_node;
-            uint depth = tree_chain(a, lf, chain, use_node);
             uint sw[PATH_MAX_SEGS];
-            for (uint q = 0; q < PATH_MAX_SEGS; q++) sw[q] = 0u;
-            uint cnt = 0;
-            if ((flags_of(a.head[chain[depth - 1u]]) & A_F_GLOBAL) != 0u) sw[cnt++] = SEG_ROOT;
-            for (uint ci = depth; ci > 0u; ci--) {
-                uint tn = chain[ci - 1u];
-                uint nsg = tree_segs(a, tn, ovf);
-                uint s = tn + 1u;
-                for (uint q = 0; q < nsg && cnt < PATH_MAX_SEGS; q++, s += a.size[s])
-                    sw[cnt++] = seg_word(a.payload, a.tok_lo, t.wk, tok_ctx, ctx_crate, has_hyg, cr, s);
-            }
-            if (cnt >= 2u && sw[cnt - 1u] == SEG_SELF_MOD && (flags_of(a.head[lf]) & A_F_GLOB) == 0u) cnt--;
+            uint cnt = use_words(t, a, lf, cr, tok_ctx, ctx_crate, has_hyg, sw, ovf);
             if (cnt == 0u) continue;
             if (glob) {
                 PathOut g = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_TYPE, ed, ovf);

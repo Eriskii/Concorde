@@ -220,6 +220,25 @@ fn main() {
         let unresolved =
             out.recs.iter().filter(|x| x[1] == 0 || x[2] & concorde_resolve::consts::pf::UNRESOLVED != 0).count();
         println!("  records: {} unresolved or error of {}", unresolved, out.recs.len());
+        // The leaves of block `use`s: what they import (traits are what body preparation takes from them).
+        let uses: Vec<&[u32; 3]> = out.recs.iter().filter(|x| kind(x[0] as usize) == k::USE_TREE).collect();
+        let res_def = |x: &[u32; 3]| {
+            use concorde_resolve::consts::res;
+            (res::class(x[1]) == res::DEF && x[2] & concorde_resolve::consts::pf::REST_MASK == 0)
+                .then(|| res::payload(x[1]) as usize)
+        };
+        let traits = uses
+            .iter()
+            .filter(|x| res_def(x).is_some_and(|d| d0[d][1] & 0xFF == concorde_resolve::consts::dk::TRAIT))
+            .count();
+        let globs = uses.iter().filter(|x| head[x[0] as usize] >> 16 & k::F_GLOB != 0).count();
+        println!(
+            "  use leaves: {} records, {} resolved to an item, {} to a trait, {} globs",
+            uses.len(),
+            uses.iter().filter(|x| res_def(x).is_some()).count(),
+            traits,
+            globs
+        );
         if let Ok(path) = std::env::var("TWIN_DUMP") {
             let txt: Vec<String> = out.recs.iter().map(|x| format!("{} {} {}", x[0], x[1], x[2])).collect();
             std::fs::write(path, txt.join("\n")).unwrap();

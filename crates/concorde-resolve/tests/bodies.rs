@@ -268,3 +268,72 @@ fn glob_imports_in_blocks() {
     assert_eq!(b.pat("A", 0), "variant t::E::A", "a unit variant through a glob in the block, not a binding");
     assert_eq!(b.get("Item", 1), "none", "not outside the block");
 }
+
+#[test]
+fn use_leaves_of_blocks_get_records() {
+    let src = format!(
+        "{PRELUDE} pub mod u {{ pub trait W {{ fn w(&self) {{}} }} impl W for u8 {{}} pub mod inner {{ pub trait Z {{}} }} }}
+        fn f() {{
+            use crate::u::W;
+            use crate::u::inner::*;
+            use crate::u::W as _;
+            use crate::u::{{self as uu, inner::Z}};
+            use crate::m::free;
+            1u8.w();
+        }}"
+    );
+    let b = bodies(&src);
+    let leaf = |text: &str| {
+        let p = b
+            .paths
+            .iter()
+            .find(|p| {
+                b.w.corpus.parsed.kind(p.node as usize) == concorde_syntax::ast::USE_TREE && b.text(p.node) == text
+            })
+            .unwrap_or_else(|| panic!("no record for the use leaf `{text}`"));
+        b.show(p)
+    };
+    assert_eq!(leaf("crate::u::W"), "trait t::u::W");
+    assert_eq!(leaf("crate::u::inner::*"), "mod t::u::inner", "a glob: the container");
+    assert_eq!(leaf("crate::u::Was_"), "trait t::u::W", "imported as `_`: still the trait");
+    assert_eq!(leaf("selfasuu"), "mod t::u", "a leaf of a group");
+    assert_eq!(leaf("inner::Z"), "trait t::u::inner::Z");
+    assert_eq!(leaf("crate::m::free"), "fn t::m::free", "the value namespace when the type namespace has nothing");
+    let groups = b.paths.iter().filter(|p| b.text(p.node) == "crate::u::{selfasuu,inner::Z}").count();
+    assert_eq!(groups, 0, "a group has no record of its own");
+}
+
+/// The kernels and the CPU twin agree on a small crate with block `use`s, globs and nested items (the first, tiny
+/// GPU run of a changed body kernel, GPU safety rule 0).
+#[test]
+fn body_kernels_equal_the_twin_on_a_small_crate() {
+    let src = format!(
+        "{PRELUDE} pub mod u {{ pub trait W {{ fn w(&self) {{}} }} impl W for u8 {{}} pub mod inner {{ pub trait Z {{}} }} }}
+        pub enum E {{ A, B }}
+        fn f(e: E) -> u8 {{
+            use crate::u::{{self, W, inner::*}};
+            use crate::u::W as _;
+            fn g() {{ use crate::m::free; free(); }}
+            mod nested {{ use super::u::W; }}
+            1u8.w();
+            {{ use E::*; match e {{ A => 0, B => 1 }} }}
+        }}"
+    );
+    let stack = Stack::new().unwrap();
+    let dir = tmp_dir("bodies_twin");
+    let corpus =
+        Corpus::build_opts(&stack, vec![write_crate(&dir, "t", &[("lib.rs", &src)], 2021, &[])], true).unwrap();
+    let r = resolve_headers(&stack.ctx, &corpus.input()).unwrap();
+    let nodes = corpus.body_nodes();
+    let input = corpus.input();
+    let g = r.resolve_bodies(&stack.ctx, &input.arena, input.hygiene, &nodes, false).unwrap();
+    let tw = concorde_resolve::twin::resolve_bodies(
+        &r,
+        &concorde_resolve::twin::arena(&input.arena, input.hygiene),
+        &nodes,
+        1,
+    );
+    assert_eq!(g.off, tw.off);
+    assert_eq!(g.recs, tw.recs);
+    assert_eq!(g.status, tw.status);
+}

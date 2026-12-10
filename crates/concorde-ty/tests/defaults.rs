@@ -1,0 +1,85 @@
+//! Defaults of generic parameters that mention other parameters (`struct UnitHeader<R, Offset = <R as
+//! Reader>::Offset>`): a use that leaves the argument out gets a copy of the default reading its arguments
+//! (`shaders/inst.metal`), for structs and for aliases, chained defaults included. On a tiny crate, so it is also the
+//! first GPU run of a changed instance kernel; the kernels' tables equal the twin's (`concorde_ty::inst`). Run with
+//! `CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-ty --test defaults -- --test-threads=1`.
+
+use concorde_resolve::harness::write_crate;
+use concorde_ty::dump::Dump;
+use concorde_ty::harness::World;
+
+const SRC: &str = r#"
+pub trait Rd { type Off; }
+pub struct E;
+impl Rd for E { type Off = u32; }
+pub struct H<R: Rd, O = <R as Rd>::Off> { r: R, o: O }
+pub struct P<T>(T);
+pub struct C<T, U = P<T>, V = P<U>>(T, U, V);
+pub type A<R, O = <R as Rd>::Off> = (R, O);
+pub fn f(h: H<E>) {}
+pub fn g<R: Rd>(h: H<R>) {}
+pub fn k(a: A<E>) {}
+pub fn c(x: C<u8>) {}
+pub fn d(x: C<u8, u16>) {}
+pub fn e(x: H<E, i8>) {}
+pub trait Lp<R: Rd, O = <R as Rd>::Off> {}
+pub fn t<R: Rd, L: Lp<R>>(l: L) {}
+pub fn u<R: Rd, L>(l: L) where L: Lp<R> {}
+pub trait Fr<Q = <Self as Rd>::Off> {}
+pub trait Sup: Rd + Fr {}
+impl Fr for E {}
+"#;
+
+#[test]
+fn defaults_read_the_use_sites_arguments() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("concorde-ty-defaults");
+    let w = World::new(vec![write_crate(&dir, "defaults", &[("lib.rs", SRC)], 2021, &[])]).unwrap();
+    let l = w.lower().unwrap();
+    let a = &w.corpus.parsed.ast;
+    let (head, size) = (&a.head.as_slice()[..a.n_nodes], &a.size.as_slice()[..a.n_nodes]);
+    let parent = &a.parent.as_slice()[..a.n_nodes];
+    let (steps, t) =
+        concorde_ty::inst::compare(&l, head, size, parent, w.r.pres.as_slice(), w.r.d0.as_slice()).unwrap();
+    let dflt = t.winst[..t.cw as usize].iter().filter(|x| x[1] != u32::MAX).count();
+    eprintln!("{} W nodes, {dflt} use sites with default instances, INST_SCAN max {}", t.cw, steps.at("INST_SCAN"));
+    let d = Dump::new(&w.corpus, &w.r, &l, Default::default());
+    let sig = |name: &str| {
+        let key = format!("defaults::{name}");
+        let r = d.records().into_iter().find(|r| r.tag == "fn" && r.key == key).expect(name);
+        r.line()
+    };
+    let want = [
+        ("f", "fn(defaults::H<defaults::E, <defaults::E as defaults::Rd>::Off>)"),
+        ("g", "fn(defaults::H<R, <R as defaults::Rd>::Off>)"),
+        ("k", "fn((defaults::E, <defaults::E as defaults::Rd>::Off))"),
+        ("c", "fn(defaults::C<u8, defaults::P<u8>, defaults::P<defaults::P<u8>>>)"),
+        ("d", "fn(defaults::C<u8, u16, defaults::P<u16>>)"),
+        ("e", "fn(defaults::H<defaults::E, i8>)"),
+    ];
+    for (name, ty) in want {
+        let line = sig(name);
+        assert!(line.contains(ty), "{name}: {line}\n  want {ty}");
+    }
+    // Trait clauses (`Dump::pred_records` needs the `Sized` lang item, which this `no_core` crate lacks): the trait
+    // refs `[Self, args..]` of the clauses with a trait, by owner.
+    let p = d.printer();
+    let mut clauses = vec![];
+    for i in 0..l.crows.as_slice()[0] as usize {
+        let r0 = l.prow0.as_slice()[i];
+        if r0[1] & 0xFF != 1 || r0[3] == u32::MAX {
+            continue;
+        }
+        let owner = d.def_of(r0[0]).map(|o| d.path(o)).unwrap_or_default();
+        clauses.push(format!("{owner}: {}", p.args(r0[2])));
+    }
+    let impl_ref = d.records().into_iter().map(|r| r.line()).find(|l| l.contains("trait=defaults::Fr"));
+    let impl_ref = impl_ref.expect("impl Fr for E");
+    for want in [
+        "defaults::t: L, R, <R as defaults::Rd>::Off",
+        "defaults::u: L, R, <R as defaults::Rd>::Off",
+        "defaults::Sup: Self, <Self as defaults::Rd>::Off",
+    ] {
+        assert!(clauses.iter().any(|c| c == want), "no clause {want}:\n{}", clauses.join("\n"));
+    }
+    assert!(impl_ref.contains("trait=defaults::Fr<<defaults::E as defaults::Rd>::Off>"), "{impl_ref}");
+}

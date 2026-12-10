@@ -28,7 +28,7 @@ pub const ROUNDS: usize = 16;
 /// Maximum command buffers of lowering rounds (each `ROUNDS` long) before giving up.
 const MAX_BATCHES: usize = 4;
 /// Rounds of alias instantiation (uses of aliases with parameters inside alias bodies nest this deep).
-const INST_ROUNDS: usize = 3;
+pub const INST_ROUNDS: usize = 3;
 
 /// Lowers every header type of `input`. Repeats with larger capacities if one overflowed.
 pub fn lower_headers(ctx: &MetalContext, input: &TyInput) -> Result<Lowered, String> {
@@ -247,13 +247,14 @@ fn run_in(
             b.set_buffer(14, &l.abits);
             b.set_buffer(FUEL, fu);
         });
-        // ---- alias instances: copies of alias bodies per use (a few rounds for nested uses) ----
+        // ---- instances: copies of alias bodies and of defaults per use (a few rounds for nested uses) ----
         thr(ctx, &b, "ty_inst_init", 1, |b| {
             b.set_buffer(0, &l.cw);
             b.set_buffer(1, &l.ck);
             b.set_buffer(2, &l.inst_st);
         });
-        ops::encode_fill_u32(ctx, &b, &l.inst_root, lim.nwt(), NONE)?;
+        ops::encode_fill_u32(ctx, &b, &l.wenv, lim.nwt(), 0)?;
+        ops::encode_fill_u32(ctx, &b, &l.winst.reinterpret::<u32>(), 2 * lim.nwt(), NONE)?;
         let nwt = lim.nwt();
         for _ in 0..INST_ROUNDS {
             let all = Len::device(&l.cw, nwt);
@@ -273,6 +274,7 @@ fn run_in(
                 b.set_buffer(8, &l.wrec);
                 b.set_buffer(9, &l.winfo);
                 b.set_buffer(10, &l.inst_st);
+                b.set_buffer(25, a.parent);
                 b.set_buffer(FUEL, fu);
             };
             al.run(ctx, &b, "ty_inst_size", 14, |b| {
@@ -294,7 +296,7 @@ fn run_in(
                 b.set_buffer(17, &l.wleaf);
                 b.set_buffer(18, &l.wkids);
                 b.set_buffer(19, &l.wenv);
-                b.set_buffer(20, &l.inst_root);
+                b.set_buffer(20, &l.winst);
                 b.set_buffer(21, &isz);
                 b.set_bytes(22, &[nwt as u32, lim.kt() as u32, 0, 0]);
                 b.set_buffer(23, &l.status);

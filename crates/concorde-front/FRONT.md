@@ -109,6 +109,17 @@ traps in the front's stubs: it runs into the btree code of `stack_overflow::thre
 on an ADT default that mentions other parameters: gimli's `UnitHeader<R, Offset = <R as Reader>::Offset>`, 49 check
 failures), extern-block numbering (`{extern#11}` against rustc's `#12` in libc::unix), per-block traits in scope.
 
+**Status (2026-12-10, agent "fixed", fifth session).** Defaults that mention other parameters: a struct, union or
+enum path, a trait bound or an impl's trait ref that leaves out arguments whose defaults mention a parameter or `Self`
+gets a copy of those defaults reading its arguments (the alias-instance stage generalized, `concorde-ty/FORMAT.md`
+"Instances"; twin `concorde_ty::inst` first, kernels equal on the std graph with bodies, `tests/inst_twin.rs`, and on
+a tiny crate, `concorde-ty/tests/defaults.rs`). gimli's `UnitHeader<R>` is `UnitHeader<R, <R as Reader>::Offset>`,
+`Program: LineProgram<R>` and `Try: FromResidual` get their defaults: 153 use sites on the std graph, no
+`{unsupported:default-params}` left in the scoreboard. Scoreboard: check failures 785 -> 583 (clean 98.6% -> 98.9%),
+main reaches 5,270 -> 8,794 functions, reachable stubs 53 -> 61 (more of backtrace lowers and meets the next gaps).
+Oracle 10,636 compared, 99.11% -> 99.12%, semantic 531. Front stages unchanged (collect 11.8 vs 11.9 ms, medians of
+7 interleaved runs, load 6-7).
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

@@ -1,14 +1,16 @@
-// Instances: a path to a type alias with parameters (`io::Result<T>`) gets a private copy of the alias body's W nodes,
-// whose parameter paths read the arguments of the use site instead of the identity parameters. Sizes are static (the
-// body's W range), so the copies are allocated by a scan and a copy kernel; a copy can contain further such uses, which
-// the next round instantiates (a few rounds, then nothing is left).
+// Instances: a use site gets a private copy of a template range of static W nodes, whose parameter paths read the
+// arguments of the use site instead of the identity parameters (CPU twin `src/inst.rs`, which says which paths are use
+// sites). Sizes are static (the template's W range), so the copies are allocated by a scan and a copy kernel; a copy
+// can contain further use sites, which the next round instantiates (a few rounds, then nothing is left).
 //
-// `wenv[w']` = use site + 1 for a copy (0 for static nodes), `inst_root[u]` = the copy of the body root made for use
-// site `u` (NONE if none). The kids of a copy are the template's (relative distances are kept inside the range and
-// rebased outside it).
+// `wenv[w']` = use site + 1 for a copy (0 for static nodes). `winst[u]` = (the copy of the alias body made for use site
+// `u` | NONE, offset | NONE): with an offset, the use site's missing arguments are the copies of their defaults
+// (`kid + offset`), which read the use site's arguments, instead of the static defaults. The kids of a copy are the
+// template's (relative distances are kept inside the range and rebased outside it).
 
 struct InstCtx {
     device const uint* head;
+    device const uint* parent;
     device const uint* size;
     device const uint* wpos;
     device const uint* ppos;
@@ -19,35 +21,121 @@ struct InstCtx {
     device atomic_uint* fu;
 };
 
-// Template of use site `w`: first W node, number of W nodes, kid entries; false if `w` is not a use site.
-inline bool inst_template(
-    thread const InstCtx& c, device const uint4* wrec, device const uint4* winfo, uint w, uint n_static,
-    uint static_kids, thread uint& wl, thread uint& sz, thread uint& kk
-) {
-    uint4 r = wrec[w];
-    if (r.w != OP_PATH || winfo[w].z != 7u) return false;
-    uint p = c.ppos[r.x];
-    if (p == NONE || res_class(c.pres[p]) != RC_DEF) return false;
-    uint dn = c.d0[res_payload(c.pres[p])].x;
-    uint ch = dn + 1u, end = dn + c.size[dn], body = NONE, f = 0u;
-    while (ch < end) {
-        FUEL_STEP(c.fu, f, INST_BODY);
-        if (is_ty_kind(kind_of(c.head[ch]))) body = ch;
-        ch += c.size[ch];
-    }
-    if (body == NONE) return false;
-    wl = c.wpos[body];
-    if (wl == NONE) return false;
-    uint key = body + c.size[body];
-    uint lo = wl, hi = n_static;
-    f = 0u;
+// First static W node at or after `lo` whose arena node is at or after `key` (the end of a subtree).
+inline uint inst_w_end(thread const InstCtx& c, uint lo, uint n_static, uint key) {
+    uint hi = n_static, f = 0u;
     while (lo < hi) {
         FUEL_STEP(c.fu, f, INST_BIN);
         uint mid = (lo + hi) >> 1;
         if (c.wlist[mid] < key) lo = mid + 1u; else hi = mid;
     }
-    sz = lo - wl;
-    kk = ((lo < n_static) ? c.koff[lo] : static_kids) - c.koff[wl];
+    return lo;
+}
+
+// Kid entries of the static W nodes `wl..end`.
+inline uint inst_kids(thread const InstCtx& c, uint wl, uint end, uint n_static, uint static_kids) {
+    return ((end < n_static) ? c.koff[end] : static_kids) - c.koff[wl];
+}
+
+// The W node of the default of parameter `an` of owner `dn` (`Self` not counted) and the end of the generics' W nodes,
+// if `dn` has such a parameter (one the use site leaves out) and the defaults from it on mention a parameter or `Self`
+// (not as a whole default: the lowering gives that the bound's self type) and no const expression (a const argument or
+// array length reads the item's own const parameters, not the use site's).
+inline bool inst_defaults(
+    thread const InstCtx& c, device const uint4* wrec, uint dn, uint an, uint n_static, thread uint& wl, thread uint& we
+) {
+    uint g = find_child(c.head, c.size, dn, K_GENERICS, c.fu);
+    if (g == NONE) return false;
+    uint ch = g + 1u, end = g + c.size[g], rank = 0u, dflt = NONE, f = 0u;
+    while (ch < end) {
+        FUEL_STEP(c.fu, f, INST_PARAMS);
+        uint k = kind_of(c.head[ch]);
+        if (k == K_TYPE_PARAM || k == K_CONST_PARAM) {
+            if (rank == an) {
+                if ((flags_of(c.head[ch]) & A_F_HAS_DEFAULT) != 0u) dflt = last_child(c.head, c.size, ch, c.fu);
+                break;
+            }
+            rank++;
+        }
+        ch += c.size[ch];
+    }
+    if (dflt == NONE || c.wpos[dflt] == NONE) return false;
+    wl = c.wpos[dflt];
+    we = inst_w_end(c, wl, n_static, end);
+    bool mention = false;
+    f = 0u;
+    for (uint x = wl; x < we; x++) {
+        FUEL_STEP(c.fu, f, INST_SCAN);
+        uint4 r = wrec[x];
+        if (r.w == OP_ARRAY_LEN || r.w == OP_CONST_ARG) return false;
+        if (r.w != OP_PATH) continue;
+        uint p = c.ppos[r.x];
+        if (p == NONE) continue;
+        uint re = c.pres[p];
+        if (res_class(re) == RC_SELF_TY_PARAM) {
+            uint up = c.parent[r.x];
+            if (up == NONE || kind_of(c.head[up]) != K_TYPE_PARAM) mention = true;
+        } else if (res_class(re) == RC_DEF) {
+            uint kind = c.d0[res_payload(re)].y & 0xFFu;
+            if (kind == DK_TY_PARAM || kind == DK_CONST_PARAM) mention = true;
+        }
+    }
+    return mention;
+}
+
+// Template of use site `w`: first W node, number of W nodes, kid entries, the alias body's W node (NONE for an ADT),
+// whether it starts at a default; false if `w` is not a use site.
+inline bool inst_template(
+    thread const InstCtx& c, device const uint4* wrec, device const uint4* winfo, uint w, uint n_static,
+    uint static_kids, thread uint& wl, thread uint& sz, thread uint& kk, thread uint& root, thread bool& ext
+) {
+    uint4 r = wrec[w];
+    uint4 info = winfo[w];
+    uint dl = 0u, de = 0u;
+    if (r.w == OP_BOUND || r.w == OP_TRAITREF) {
+        // info = (first explicit arg in kids, explicit count, error, self code); the path resolves to the trait.
+        uint p = c.ppos[r.x];
+        if (info.z != 0u || p == NONE || res_class(c.pres[p]) != RC_DEF) return false;
+        if (!inst_defaults(c, wrec, c.d0[res_payload(c.pres[p])].x, info.y, n_static, dl, de)) return false;
+        wl = dl;
+        sz = de - dl;
+        kk = inst_kids(c, dl, de, n_static, static_kids);
+        root = NONE;
+        ext = true;
+        return true;
+    }
+    if (r.w != OP_PATH) return false;
+    bool alias = info.z == 7u;
+    // A plain path (no qualified self, no unresolved tail) without an error has info (explicit args, 0, 0, 0).
+    if (!alias && (info.z != 0u || (info.x >> 28) != 0u)) return false;
+    uint p = c.ppos[r.x];
+    if (p == NONE || res_class(c.pres[p]) != RC_DEF) return false;
+    uint4 d = c.d0[res_payload(c.pres[p])];
+    uint dn = d.x, kind = d.y & 0xFFu, an = info.x;
+    if (alias) {
+        uint ch = dn + 1u, end = dn + c.size[dn], body = NONE, f = 0u;
+        while (ch < end) {
+            FUEL_STEP(c.fu, f, INST_BODY);
+            if (is_ty_kind(kind_of(c.head[ch]))) body = ch;
+            ch += c.size[ch];
+        }
+        if (body == NONE || c.wpos[body] == NONE) return false;
+        uint bw = c.wpos[body];
+        uint be = inst_w_end(c, bw, n_static, body + c.size[body]);
+        wl = inst_defaults(c, wrec, dn, an, n_static, dl, de) ? dl : bw;
+        sz = be - wl;
+        kk = inst_kids(c, wl, be, n_static, static_kids);
+        root = bw;
+        ext = wl != bw;
+        return true;
+    }
+    if (kind != DK_STRUCT && kind != DK_UNION && kind != DK_ENUM) return false;
+    if (!inst_defaults(c, wrec, dn, an, n_static, dl, de)) return false;
+    wl = dl;
+    sz = de - dl;
+    kk = inst_kids(c, dl, de, n_static, static_kids);
+    root = NONE;
+    ext = true;
     return true;
 }
 
@@ -57,7 +145,7 @@ inline bool inst_template(
     device const uint* pres [[buffer(4)]], device const uint4* d0 [[buffer(5)]], \
     device const uint* wlist [[buffer(6)]], device const uint* koff [[buffer(7)]], \
     device const uint4* wrec [[buffer(8)]], device const uint4* winfo [[buffer(9)]], \
-    device uint4* stp [[buffer(10)]], device atomic_uint* fu [[buffer(30)]]
+    device uint4* stp [[buffer(10)]], device const uint* parent [[buffer(25)]], device atomic_uint* fu [[buffer(30)]]
 
 // (x = static W count, y = static kid entries, z = first W node to examine, w unused)
 kernel void ty_inst_size(
@@ -69,9 +157,10 @@ kernel void ty_inst_size(
 ) {
     if (w >= cw[0]) return;
     uint4 st = stp[0];
-    InstCtx c = {head, size, wpos, ppos, pres, d0, wlist, koff, fu};
-    uint wl = 0u, sz = 0u, kk = 0u;
-    bool use = (w >= st.z) && inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk);
+    InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, fu};
+    uint wl = 0u, sz = 0u, kk = 0u, root = NONE;
+    bool ext = false;
+    bool use = (w >= st.z) && inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk, root, ext);
     isz[w] = use ? sz : 0u;
     ik[w] = use ? kk : 0u;
 }
@@ -87,7 +176,7 @@ kernel void ty_inst_copy(
     device uint4* wleaf       [[buffer(17)]],
     device uint* wkids        [[buffer(18)]],
     device uint* wenv         [[buffer(19)]],
-    device uint* inst_root    [[buffer(20)]],
+    device uint2* winst       [[buffer(20)]],
     device const uint* isz    [[buffer(21)]],
     constant uint4& caps      [[buffer(22)]],   // (W capacity, kid capacity, unused, unused)
     device atomic_uint* status [[buffer(23)]],
@@ -96,9 +185,10 @@ kernel void ty_inst_copy(
 ) {
     if (w >= cw[0] || isz[w] == 0u) return;
     uint4 st = stp[0];
-    InstCtx c = {head, size, wpos, ppos, pres, d0, wlist, koff, fu};
-    uint wl = 0u, sz = 0u, kk = 0u;
-    if (!inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk)) return;
+    InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, fu};
+    uint wl = 0u, sz = 0u, kk = 0u, root = NONE;
+    bool ext = false;
+    if (!inst_template(c, wrec, winfo, w, st.x, st.y, wl, sz, kk, root, ext)) return;
     uint base = cw[0] + ioff_s[w];
     uint kb = ck[0] + ioff_k[w];
     if (base + sz > caps.x || kb + kk > caps.y) {
@@ -115,7 +205,7 @@ kernel void ty_inst_copy(
         winfo_rw[nw] = winfo_rw[t];
         wleaf[nw] = wleaf[t];
         wenv[nw] = w + 1u;
-        inst_root[nw] = NONE;
+        winst[nw] = uint2(NONE, NONE);
         for (uint i = 0u, fi = 0u; i < r.z; i++) {
             FUEL_STEP(fu, fi, INST_KIDS);
             int delta = int(wkids[r.y + i]);
@@ -125,7 +215,7 @@ kernel void ty_inst_copy(
             wkaux[k0 + i] = wkaux[r.y + i];
         }
     }
-    inst_root[w] = base;
+    winst[w] = uint2(root == NONE ? NONE : base + (root - wl), ext ? base - wl : NONE);
 }
 
 // st = (static W count, static kid entries, first W node of the next round, 0).

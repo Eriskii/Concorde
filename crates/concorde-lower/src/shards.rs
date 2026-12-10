@@ -79,18 +79,24 @@ struct Out {
 // SAFETY: as for `Job`: the module and everything else in it belong to this shard alone.
 unsafe impl Send for Out {}
 
-/// Contiguous ranges of `roots` with about equal total weight.
-fn partition(roots: &[u32], weight: impl Fn(u32) -> usize, shards: usize) -> Vec<Vec<u32>> {
-    let total: usize = roots.iter().map(|&d| weight(d)).sum();
+/// Contiguous ranges of `roots` with about equal total weight (the weights computed on `threads` threads).
+fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize, threads: usize) -> Vec<Vec<u32>> {
+    let chunk = roots.len().div_ceil(threads.max(1)).max(1);
+    let weights: Vec<usize> = std::thread::scope(|s| {
+        let hs: Vec<_> =
+            roots.chunks(chunk).map(|c| s.spawn(|| c.iter().map(|&d| weight(d)).collect::<Vec<usize>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().expect("weights")).collect()
+    });
+    let total: usize = weights.iter().sum();
     let per = total.div_ceil(shards.max(1)).max(1);
     let mut out = vec![vec![]];
     let mut acc = 0;
-    for &d in roots {
+    for (&d, &w) in roots.iter().zip(&weights) {
         if acc >= per && out.len() < shards {
             out.push(vec![]);
             acc = 0;
         }
-        acc += weight(d);
+        acc += w;
         out.last_mut().unwrap().push(d);
     }
     out
@@ -234,7 +240,17 @@ pub(crate) fn phase_b<'a>(
     // What the shards copy, apart from `m`, which phase A writes meanwhile.
     let bm = merge::fork(ctx, m, Caps { ops: base.ops.max(1), funcs: base.funcs.max(1), blocks: base.blocks.max(1) })?;
     let typed = cx.sess.typed.clone();
-    let parts = partition(&opts.roots, |d| typed.get(&d).map_or(1, |tb| tb.body.len().max(1)), opts.shards);
+    // A root's weight: its typed nodes plus those of the generic fns it calls (once each). Generic instances are most
+    // of what makes a shard slow (std's range: 38 of its 61 ms), and the plain node count put 2-3x more work in it than
+    // in others; this roughly halves that excess.
+    let weight = |d: u32| -> usize {
+        let Some(tb) = typed.get(&d) else { return 1 };
+        let mut callees: Vec<u32> = tb.callee.values().filter(|(_, a)| !a.is_empty()).map(|(c, _)| *c).collect();
+        callees.sort_unstable();
+        callees.dedup();
+        tb.body.len().max(1) + callees.iter().filter_map(|c| typed.get(c)).map(|t| t.body.len()).sum::<usize>()
+    };
+    let parts = partition(&opts.roots, weight, opts.shards, opts.threads);
     let mut owners: FxMap<u32, u32> = FxMap::default();
     for (i, p) in parts.iter().enumerate() {
         owners.extend(p.iter().map(|&d| (d, i as u32)));

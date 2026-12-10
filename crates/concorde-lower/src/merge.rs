@@ -366,6 +366,21 @@ impl Merger {
         }
     }
 
+    /// Instances and statics already in the merged module beyond the base (phase A's, laid out in place), by canonical
+    /// key and def with their merged function id and data offset: later copies go to them.
+    pub fn seed(
+        &mut self,
+        keys: impl IntoIterator<Item = (Vec<u32>, u32)>,
+        statics: impl IntoIterator<Item = (u32, u32)>,
+    ) {
+        for (k, f) in keys {
+            self.fn_canon.entry(k).or_insert(f);
+        }
+        for (def, off) in statics {
+            self.statics.entry(def).or_insert(off);
+        }
+    }
+
     /// Lays out the next shard's appendix (shards are added in shard order). Takes the keys of its kept functions.
     pub fn add(&mut self, sh: &mut Appendix) -> Result<(), String> {
         let base = self.base;

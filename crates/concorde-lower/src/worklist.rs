@@ -276,21 +276,25 @@ pub fn lower_all<'a>(
     let entry = cx.func_id(&mut m, Key::item(main, vec![]));
     m.entry_func = entry.0;
     let mut dr = Drain { qi: 0, statics_done: 0, phase_a: true, stencils: StencilCheck::new() };
-    dr.run(&mut cx, &mut m, opts, &mut st)?;
-    let t_a = t0.elapsed().as_secs_f64() * 1e3;
-    st.reach_funcs = cx.queue.len();
-    st.reach_statics = cx.static_list.len();
-    dr.phase_a = false;
-    let shard_names = match env.ctx {
-        Some(ctx) if opts.shards > 1 => crate::shards::phase_b(&mut cx, &mut m, env.dump, ctx, opts, &mut st)?,
+    let (t_a, shard_names) = match env.ctx {
+        // Phase A runs beside the phase-B shards (`shards::phase_b`).
+        Some(ctx) if opts.shards > 1 => {
+            let (names, t_a) = crate::shards::phase_b(&mut cx, &mut m, env.dump, ctx, opts, &mut st, &mut dr)?;
+            (t_a, names)
+        }
         _ => {
+            dr.run(&mut cx, &mut m, opts, &mut st)?;
+            let t_a = t0.elapsed().as_secs_f64() * 1e3;
+            st.reach_funcs = cx.queue.len();
+            st.reach_statics = cx.static_list.len();
+            dr.phase_a = false;
             for &d in &opts.roots {
                 let f = cx.func_id(&mut m, Key::item(d, vec![]));
                 st.root_fids.push(f.0);
             }
             dr.run(&mut cx, &mut m, opts, &mut st)?;
             st.all_statics = cx.static_list.len();
-            vec![]
+            (t_a, vec![])
         }
     };
     if st.reach_statics > 0 {
@@ -303,10 +307,14 @@ pub fn lower_all<'a>(
         cx.static_list = all;
     }
     let total = t0.elapsed().as_secs_f64() * 1e3;
+    let beside = opts.shards > 1 && env.ctx.is_some();
     st.stages = vec![
         ("  of which: layout tables (ADT table)", hcx_ms),
-        ("  of which: phase A (what main reaches)", t_a),
-        ("  of which: phase B (everything else)", total - t_a),
+        match beside {
+            true => ("  of which: phase A (what main reaches), beside phase B", t_a),
+            false => ("  of which: phase A (what main reaches)", t_a),
+        },
+        ("  of which: phase B (everything else)", if beside { total } else { total - t_a }),
     ];
     st.bodies = cx.sess.typed.len();
     let roots: std::collections::HashSet<u32> = st.root_fids.iter().copied().collect();

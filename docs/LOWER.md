@@ -35,19 +35,23 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
 2. **Phase B:** every other root, from the driver: every non-generic fn, assoc fn, const and static initializer of every
    crate the program links. The worklist continues until no new instance appears, so it collects the generic instances
    all those bodies need. Phase B runs in a fixed number of shards (`Opts::shards`, 8 in the driver) on as many threads
-   (`concorde-lower/src/shards.rs`): the roots are cut into contiguous ranges of about equal size, each shard copies the
-   phase-A state (instance table, statics, vtables, strings, interner, ADT table) and its own copy of the module (in its
-   own thread), and lowers its roots and their instances. `merge.rs` then appends the shards' modules to the base in
-   shard order (laying out each shard as soon as it and every earlier one are done, while later ones still run),
+   (`concorde-lower/src/shards.rs`), and phase A runs beside them, on the driver's thread: the roots are cut into
+   contiguous ranges of about equal size, and each shard, like phase A, copies the starting state (`main` and the
+   `#[panic_handler]` declared, nothing lowered: instance table, interner, ADT table) and the module in its own thread,
+   and lowers its roots and their instances. Phase A writes into the module itself; `merge.rs` then appends the shards'
+   modules after it in shard order (laying out each shard as soon as it and every earlier one are done, while later
+   ones still run),
    shifting every function, block, op, rodata, data, import and thread-local reference; a static several shards
    reference exists once (the first shard's copy). A root is lowered only by the shard that owns it: a shard that calls
    another shard's root declares it without lowering it, and the merge points those calls at the owner's copy once every
    shard is laid out. A generic instance two shards both need is lowered by both, and the merge keeps the first shard's
    copy: shards name their new functions by canonical key (`canon.rs`: interner ids of the prefix every shard shares as
    they are, what a shard added spelled out field by field), later copies are left out and their references go to the
-   kept one. Std hello: 53,306 functions lowered for 51,251 kept (2,056 duplicate instances; before roots were owned,
-   60,410 were lowered, 5,052 of the duplicates other shards' roots). The output depends on the shard count only, never
-   on timing.
+   kept one. Phase A's functions and statics come first (`Merger::seed`), so a root phase A lowered is also lowered by
+   its owner and that copy is left out. Std hello: 3,820 functions lowered twice and kept once (380 fns and 82
+   initializers phase A also lowered, 3,197 generic instances); before phase A ran beside the shards it was 1,499, but
+   phase A (10-12 ms) was serial. Before roots were owned, 9,160 were. The output depends on the shard count only,
+   never on timing.
 3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
    rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
 

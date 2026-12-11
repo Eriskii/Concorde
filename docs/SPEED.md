@@ -342,7 +342,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    the overlap can remove is the serial tail between the last check worker and lowering's round 0, 11.6 ms in a trace
    (the rest would be two CPU-bound phases sharing the same 16 cores); a pipelined tail without the new interner gets
    most of it. Design and estimate in "Check and lower overlapped: design" below: -7 to -8 ms for the pipelined tail,
-   -10 to -12 ms for the full overlap.
+   -10 to -12 ms for the full overlap. The pipelined tail is done (seventh round, `6753af6`): the tail 13.8 -> 3.9 ms
+   in a trace, total -11.2 ms at load 3 (below).
 7. **A cheaper checker per node.** The profile (`TYPES.md`) has no dominant category: solver `drive` 107 ms, typed
    results 75, `gen_all` 64, interning 1.6M calls about 50 ms, all summed. An allocation-free arena layout (node
    variables in a flat array, types built in a bump arena and interned once at chunk end, no `HashMap` per body)
@@ -633,6 +634,26 @@ of their generic callees, known from the typed bodies) and shard setup can begin
 the critical path: the last chunk's import (about 0.5 ms), the signature-const check, the shard setup: about 4 ms.
 Estimate -7 to -8 ms; files: `typed_run.rs`, `session.rs` (fill per chunk), the driver, `shards.rs` (start). All in
 the driver / check scheduling / lowering top level areas.
+
+**A, as built (seventh round, `6753af6`).** The import thread only imports (`typed_run.rs`); each imported chunk goes
+to a queue (`Finish`) that the check workers take from before their next chunk (and drain after their last, with
+the import thread after the last import): the results rewritten into the destination's ids, the bodies moved in (each
+worker reads its chunk's bodies through a slice of its own, so the finishing can empty them once the chunk is handed
+over), each result put in an `Arc`, and the chunks added in chunk order to the maps the session takes
+(`Shared`, `Session::fill_shared`; the same insertion order as `fill_on`). The signature consts are prepared on the
+driver thread during the check (which runs on a thread of its own, so the Metal context stays on the driver thread).
+Partition and shard setup were left as they are (0.3 and 0.7-1.1 ms). Byte-identical (hashes, a new `signature consts`
+hash, the executable) for `CONCORDE_ENV_TABLE` unset / `first` / `0`, `CONCORDE_DEFER_BODY_PATHS=0`, 1-16 threads.
+
+A trace (load 3), from the last check chunk's end: before, import + rewrite to +5.0 ms (the import thread, alone,
+was busy from a 6 ms stall on one slow chunk to the end), the bodies moved in to +8.1, the session filled to +11.5,
+the signature consts' check to +12.0, round 0 at +13.8; after, the last import and finish at +0.8, the check's
+threads joined at +1.3, the signature consts' check +1.6 to +2.1, lowering's start and partition +2.3 to +2.8, round 0
+at +3.9. A/B, 15 interleaved runs, load 2.5-2.9: total 263.2 -> 252.0 ms, everything after the front 131.4 -> 121.6,
+type check 40.4 -> 34.6, session + signature consts 3.7 -> 0.6. Left: the roots' list and the env install after the
+check (0.3 ms; could move into the check's window), the signature consts' check (0.5 ms; could run on the import
+thread right after the last import), partition (0.35 ms; the weights are known from the prepared bodies) and the shard
+threads' start and setup (1.1 ms).
 
 **B. The full overlap (lowering's round 0 during the check).**
 

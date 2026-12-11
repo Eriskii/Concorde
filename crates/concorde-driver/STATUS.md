@@ -38,6 +38,11 @@ In a trace the env table now runs 143.9-155.8 ms, inside the body-path window (1
 the table at their first chunk. The exit (`exitprobe.py`, 11 runs, load 4.7): the kernel's teardown 20.6 ms without the
 trim, 17.3 with both, 17.6 with the large-block trim alone, 19.7 with both off; external-minus-total 25.0 -> 21.9 ms.
 
+**SPEED item 6, design A: the check's serial tail pipelined** (`6753af6`; SPEED.md "A, as built"). Byte-identical
+(the same modes and thread counts as above, plus a new `signature consts` hash under `CONCORDE_BODY_HASH=1`); M1 30/30,
+M2 18/18, M3 9/9, the oracle 10,664 / 99.18% / 428. The tail from the last check chunk to lowering's round 0: 13.8 ->
+3.9 ms in a trace. A/B (15 runs, load 2.5-2.9): total 263.2 -> 252.0 ms, after the front 131.4 -> 121.6.
+
 ## Sixth round (2026-12-10 late night, "speed"): the exit measured; four changes written (verified and committed in the seventh)
 
 Stopped early by a GPU tripwire set at 23:26 by another agent's process (not cleared by 00:40); nothing of this round

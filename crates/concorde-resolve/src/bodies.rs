@@ -14,7 +14,7 @@ use crate::consts::{bst, slot};
 use crate::input::{ArenaView, Hygiene};
 use crate::rounds::bind_tab;
 use crate::tables::Resolved;
-use concorde_gpu::{MetalContext, scan};
+use concorde_gpu::{GpuBuffer, MetalContext, scan};
 use std::time::Instant;
 
 /// One resolved node: `res` as in `consts::res` (`LOCAL` payload = the binding's node), `flags`/`rest` as `pf`.
@@ -103,7 +103,7 @@ impl Resolved {
         let mut out = BodyRes { bodies: bodies.to_vec(), off: vec![0], ..Default::default() };
         let mut count_fuel = 0;
         for part in bodies.chunks(chunk) {
-            let (recs, off, status, cf) = self.run_bodies(ctx, arena, hyg, part, merge, &mut out)?;
+            let (recs, off, status, cf) = self.run_bodies(ctx, arena, hyg, part, merge, None, &mut out)?;
             count_fuel |= cf;
             let base = out.recs.len() as u32;
             // One part on the std graph: its records are moved, not copied.
@@ -130,9 +130,41 @@ impl Resolved {
         Ok(out)
     }
 
+    /// The header pass (`res_head_count`, `res_head_paths`, then the merge): for every body in `bodies`, the records of
+    /// the type paths and trait bounds outside its item-free subtrees (`flags`, the splice's node flags, bit 0
+    /// `NOT_HEADER`): the paths in the headers of items declared inside bodies, merged into the header path table as
+    /// `resolve_bodies` with `merge` would, so collect can run before every body's paths are resolved. Those records
+    /// are the full pass's for the same nodes (twin `twin::resolve_heads`, `concorde-front/tests/head_pass.rs`).
+    pub fn resolve_body_heads(
+        &self,
+        ctx: &MetalContext,
+        arena: &ArenaView,
+        hyg: Option<Hygiene>,
+        flags: &GpuBuffer<u32>,
+        bodies: &[u32],
+    ) -> Result<BodyRes, String> {
+        let t0 = Instant::now();
+        let mut out = BodyRes { bodies: bodies.to_vec(), ..Default::default() };
+        let (recs, off, status, cf) = self.run_bodies(ctx, arena, hyg, bodies, true, Some(flags), &mut out)?;
+        (out.recs, out.off, out.status) = (recs, off, status);
+        out.wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let fatal = out.count(bst::FUEL | bst::OUT);
+        if fatal != 0 || cf != 0 {
+            return Err(format!(
+                "body resolver, header pass: {} bodies ran out of loop fuel (counting pass: {}), {} wrote more \
+                 records than counted",
+                out.count(bst::FUEL),
+                cf != 0,
+                out.count(bst::OUT)
+            ));
+        }
+        Ok(out)
+    }
+
     /// Two command buffers: count and scan, then resolve (and merge) into buffers of the counted sizes. Returns the
     /// records, their offsets (`n + 1`), the status words (all in the order of `bodies`) and the counting pass's status.
-    #[allow(clippy::type_complexity)]
+    /// With `heads` (the node flags), the header pass's kernels.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn run_bodies(
         &self,
         ctx: &MetalContext,
@@ -140,6 +172,7 @@ impl Resolved {
         hyg: Option<Hygiene>,
         bodies: &[u32],
         merge: bool,
+        heads: Option<&GpuBuffer<u32>>,
         out: &mut BodyRes,
     ) -> Result<(Vec<[u32; 3]>, Vec<u32>, Vec<u32>, u32), String> {
         let nb = bodies.len();
@@ -157,13 +190,16 @@ impl Resolved {
         let cstat = ctx.alloc_zeroed::<u32>(1)?;
         let n = nb as u32;
         let batch = ctx.begin_batch()?;
-        batch.bind_pipeline(ctx.pipeline("res_body_count"));
+        batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_count" } else { "res_body_count" }));
         batch.set_buffer(0, arena.head);
         batch.set_buffer(1, arena.parent);
         batch.set_buffer(2, arena.size);
         batch.set_buffer(3, &leaves);
         batch.set_buffer(4, &counts);
         batch.set_buffer(5, &cstat);
+        if let Some(fl) = heads {
+            batch.set_buffer(6, fl);
+        }
         batch.set_bytes(30, &n);
         batch.dispatch_threads(nb, 64);
         scan::encode_scan_u32_total(ctx, &batch, &counts, &counts, &total, 2 * nb + 2)?;
@@ -186,7 +222,7 @@ impl Resolved {
         params.has_hyg = hyg.is_some() as u32;
         params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
         let batch = ctx.begin_batch()?;
-        batch.bind_pipeline(ctx.pipeline("res_body_paths"));
+        batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_paths" } else { "res_body_paths" }));
         bind_tab(&batch, self);
         batch.set_buffer(17, arena.head);
         batch.set_buffer(18, arena.parent);
@@ -200,7 +236,10 @@ impl Resolved {
         batch.set_buffer(26, &bout);
         batch.set_buffer(27, tok_ctx);
         batch.set_bytes(28, &params);
-        batch.set_buffer(29, &locals);
+        match heads {
+            Some(fl) => batch.set_buffer(29, fl),
+            None => batch.set_buffer(29, &locals),
+        }
         batch.set_buffer(30, ctx_crate);
         batch.dispatch_threads(nb, 32);
         if merge && n_recs > 0 {

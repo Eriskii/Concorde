@@ -10,8 +10,10 @@ resolve_headers(ctx, &ResolveInput) -> Resolved                  defs, container
 Resolved::query(ctx, arena, &[Query])                            paths given as segment words, in a module scope
 Resolved::resolve_bodies(ctx, arena, hygiene, &[leaves]) -> BodyRes  every path inside parsed bodies (one thread per body)
 Resolved::merge_body_paths(ctx, arena, &BodyRes)                 their type paths into the header path table
+Resolved::resolve_body_heads(ctx, arena, hygiene, flags, &[leaves])  the header pass: what collect reads, merged
 concorde_resolve::cpu::resolve_cpu(&ResolveInput)                single-threaded Rust version of the header stages
 concorde_resolve::twin::resolve_bodies(&Resolved, ..)            the body resolver's CPU twin, in kernel shape (rule 0)
+concorde_resolve::twin::resolve_heads(&Resolved, ..)             the header pass's twin
 ```
 
 ## Inputs (`input.rs`)
@@ -89,6 +91,16 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   SIMD group holds one body of every 32nd of the size order: 13.8 ms of GPU time for the std graph, against 20 ms in
   arena order and 52 ms largest first), and `res_body_merge` (records of type paths into `pres`/`pflags`, by binary
   search over `pnode`).
+* **Header pass** (`resolve_body_heads`, kernels `res_head_count` and `res_head_paths` in `shaders/heads.metal`, then
+  `res_body_merge`; twin `twin::resolve_heads`): the records collect needs from the bodies, before every body's paths.
+  The walk of `res_body_paths`, but it skips every body subtree the splice flagged item-free (`flags[node] & 1`,
+  `NOT_HEADER`: such a subtree declares no item and no `use`, so the scopes at the nodes it visits are the full walk's)
+  and writes records only for `TY_PATH` and `TRAIT_BOUND` (which never read locals): the paths in the headers of items
+  declared inside bodies. Each record equals the full pass's record of its node, and its merge equals the full pass's
+  on every header path collect reads (`concorde-front/tests/head_pass.rs`, which also checks the kernels against the
+  twin on the std graph). Std graph: 12,593 records against 387,594, the longest walk 363 nodes against 4,467, 9 ms of
+  GPU time cold in a test (5-6 ms wall in the front under load). The front runs it before collect and the full pass
+  after; the full pass's merge then gives only the type paths of item-free subtrees their records (collect skips them).
 
 ## Rules implemented (all checked against rustc, see Tests)
 

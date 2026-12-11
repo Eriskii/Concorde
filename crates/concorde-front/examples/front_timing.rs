@@ -159,7 +159,8 @@ fn h<T: Copy>(v: &[T]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// Hashes of the merged arena, the token columns and sources, the resolver's outputs and the type interner.
+/// Hashes of the merged arena, the token columns and sources, the resolver's outputs, the type interner and (with
+/// `--bodies`) the body resolver's records.
 fn digest(f: &concorde_front::Front) {
     let s = &f.staged;
     let (n, nt) = (s.n_nodes, f.ex.toks.len());
@@ -182,4 +183,8 @@ fn digest(f: &concorde_front::Front) {
     println!("digest tokens {toks:016x?} {toks2:016x?}");
     println!("digest resolve defs {:016x} paths {:016x} entries {:016x}", h(&defs), h(&paths), h(&entries));
     println!("digest collect types {tys:016x?} nodes {lw:016x?} ({} types)", v.n_types);
+    if let Some(b) = &f.body_paths {
+        let bs = [h(&b.bodies), h(&b.recs), h(&b.off), h(&b.status)];
+        println!("digest body paths {bs:016x?} ({} records)", b.recs.len());
+    }
 }

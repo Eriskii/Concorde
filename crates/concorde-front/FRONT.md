@@ -13,7 +13,7 @@ solver's world. The stages are unchanged except where noted; every seam is a sma
 | `inputs` | -> resolve, ty | `CrateInfo` (ranges, edition, `no_core`/`no_std`, extern prelude), `WellKnown` and `TyWellKnown` as constants (pre-seeded symbols; `$crate` is `aux == DOLLAR_CRATE`), `Hygiene` (`tok_ctx`, `ctx_crate` from the expander's contexts), token columns for `TokenView` |
 | `macros` | resolve -> expand | path-based macro calls re-resolved with `Resolved::query` in `NS_MACRO`, compared with the expander's own result |
 | `compat` | -> solver, oracles | the harness `Corpus` that `concorde-ty::dump` and `World::build` read, made by moving the uploaded buffers |
-| `side` | front -> caller | `run_with(opts, t0, job)`: the caller's job over the final expander on a thread of its own from the end of the splice to the end of collect (the driver flattens every body there, `concorde_check::prep::preflat`) |
+| `side` | front -> caller | `run_with(opts, t0, job)`: the caller's job over the final expander on a thread of its own from the end of the splice to the end of the front (the driver flattens every body there, `concorde_check::prep::preflat`) |
 | `bodies` | expand -> splice | with `Options::bodies`: every body leaf (`FN_BODY`, `CONST_INIT` of a fn, const or static, also one the header parser or a macro filled in place) parsed and expanded, round by round for the bodies of items declared inside bodies |
 
 Changes outside this crate: `concorde-lex` pre-seeds the names (`sym::S_*`, ids 60..135, `N_KEYWORD_SYMS` stays 60 for the
@@ -34,10 +34,12 @@ while the tokens are written) parses a round of at least 64k tokens; smaller rou
 the CPU twin, with the same result), the splice emits each
 body under its leaf (`splice/body.rs`: macro nodes replaced by their expansion roots, items inside bodies emitted as in
 headers, item-free body subtrees flagged `NOT_HEADER` for the type stage) and records the leaves (`Merged::body_leaves`).
-`resolve_headers` gives the items inside bodies DefIds; then `Resolved::resolve_bodies` resolves every path of every
-body on the GPU (one thread per body; CPU twin `concorde_resolve::twin`, equality test `tests/body_twin.rs`) and
-`merge_body_paths` writes the records of type paths into `pres`/`pflags` before collect, so the headers of items inside
-bodies resolve. `World::bodies` (the records) and `World::merged_old` (expander node of every arena node) go to body
+`resolve_headers` gives the items inside bodies DefIds; then the body resolver's header pass
+(`Resolved::resolve_body_heads`, twin `twin::resolve_heads`, tests `tests/head_pass.rs`) resolves the type paths and
+trait bounds outside item-free body subtrees and merges them into `pres`/`pflags`, so the headers of items inside bodies
+resolve in collect; after collect `Resolved::resolve_bodies` resolves every path of every body on the GPU (one thread
+per body; CPU twin `concorde_resolve::twin`, equality test `tests/body_twin.rs`) and merges the type paths left (those
+of item-free subtrees, which collect skips). `World::bodies` (the records) and `World::merged_old` (expander node of every arena node) go to body
 preparation (`concorde-check` `prep::records`). Std hello (`concorde scoreboard`): 53,998 bodies, 386,781 records, all
 from the GPU resolver; GPU 14 ms (+0.8 ms counting), the front's "body paths" stage about 20 ms.
 
@@ -147,6 +149,17 @@ final and `SWorld::build`, the facts and the param-env table need nothing more; 
 planned `Options::defer_body_paths` leaves the full pass (about 20 ms of GPU, CPU idle) to the caller, which can run
 it on the thread that owns the context while other threads build the solver world and the env table (it only reads
 `Resolved` and the arena).
+
+**Status (2026-12-10, agent "fixed", sixth session).** The header pass on the GPU: the kernels (`res_head_count`,
+`res_head_paths` in `concorde-resolve/shaders/heads.metal`, with the full kernel's def-site retry factored into the
+helper `def_site` both call) ran first on a tiny crate at `CONCORDE_GPU_MAX_MS=100` (`concorde-resolve/tests/heads.rs`),
+then on the std graph, where `tests/head_pass.rs` now also checks that their records, offsets, status words and merge
+equal the twin's (12,593 records; 0.2 + 9.2 ms of GPU time cold in the test). `run` is now resolve -> header pass
+(merged) -> collect -> every body's paths (merged: only the type paths of item-free subtrees are still `IN_BODY`
+then); `front_timing --bodies --digest` (which now also hashes the body records) is byte-identical to main's. The
+`Timings` gain `head_resolve` ("header paths" in the report). Cost without deferring the full pass (one traced
+scoreboard, load 22): header paths 10.7 ms wall on the driver thread (3.0 ms GPU busy in two command buffers, 4.5 ms
+queued, 1.4 ms CPU), collect 27.3, body paths 18.9.
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

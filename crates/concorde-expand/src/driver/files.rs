@@ -34,7 +34,9 @@ impl Expander {
 
     /// Lexes `bytes` as a new file and appends its tokens (and the bytes) to the buffers. Returns the token range.
     pub fn add_source(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<(usize, usize), String> {
-        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(1));
+        // Four threads: round 0 of the std graph lexes about 1,200 derived items at once (1 thread: 2.0 ms for its
+        // derives, 4: 1.4 ms); the numbering does not depend on the thread count.
+        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(4));
         let out = lexer.lex_blocking(&bytes, &[0, bytes.len() as u32])?;
         let base = self.src.base.len() as u32;
         // Local symbol ids (>= the pre-seeded ones) are mapped to global ones by text.
@@ -74,7 +76,9 @@ impl Expander {
             bytes.extend_from_slice(t.as_bytes());
             fs.push(bytes.len() as u32);
         }
-        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(1));
+        // Four threads: round 0 of the std graph lexes about 1,200 derived items at once (1 thread: 2.0 ms for its
+        // derives, 4: 1.4 ms); the numbering does not depend on the thread count.
+        let lexer = self.lexer.get_or_insert_with(|| CpuLexer::new(4));
         let out = lexer.lex_blocking(&bytes, &fs)?;
         let (base, _) = self.src.add(&bytes);
         let mut map: Vec<u32> = (0..out.symbol_count() as u32).collect();

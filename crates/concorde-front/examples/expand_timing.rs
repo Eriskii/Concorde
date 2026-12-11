@@ -74,9 +74,19 @@ fn once(lib: std::path::PathBuf) {
     let types = ms(t);
     drop(span);
     let r = &ex.stats[0];
+    // A digest of what the rounds made (the token kinds and symbols, the arena's kinds and payloads), to check that a
+    // change leaves it the same (as a number below 2^50, which the medians below read like any other).
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01b3);
+    ex.toks.kind.iter().for_each(|&k| mix(k as u64));
+    ex.toks.aux.iter().for_each(|&a| mix(a as u64));
+    ex.arena.head.iter().for_each(|&x| mix(x as u64));
+    ex.arena.payload.iter().for_each(|&x| mix(x as u64));
+    let digest = h >> 14;
     println!(
         "RESULT load={load:.2} adapt={adapt:.2} start={start:.2} round0={round0:.2} rest={rest:.2} types={types:.2} \
-         rules={:.2} builtin={:.2} derive={:.2} parse={:.2} scan={:.2} rounds={} expansions={} tokens={} nodes={}",
+         rules={:.2} builtin={:.2} derive={:.2} parse={:.2} scan={:.2} rounds={} expansions={} tokens={} nodes={} \
+         digest={digest}",
         r.rules_ms,
         r.builtin_ms,
         r.derive_ms,

@@ -353,21 +353,30 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         }
     }
     fingerprint("type check", &p.tcx, &p.sworld, &tr.typed);
-    let mut sess = Session::new(&p.facts, &p.sworld);
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, &tr.typed, &tr.verdicts, &pat);
     }
-    {
-        let _span = trace::span("session fill");
-        sess.fill_on(tr.typed, cfg.threads);
-    }
-    // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared and checked here, evaluated by lowering.
+    // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared here while another thread fills the session
+    // with the check's results, then checked, and evaluated by lowering.
     let t = Instant::now();
-    let span = trace::span("signature consts");
-    let sig = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld)?;
+    let (f, w, threads) = (&p.facts, &p.sworld, cfg.threads);
+    let (mut sess, sig) = std::thread::scope(|scope| {
+        let h = scope.spawn(move || {
+            let _span = trace::span("session fill");
+            let mut sess = Session::new(f, w);
+            sess.fill_on(tr.typed, threads);
+            sess
+        });
+        let span = trace::span("signature consts: prepare");
+        let sig = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, f, w);
+        drop(span);
+        (h.join().expect("session fill thread"), sig)
+    });
+    let span = trace::span("signature consts: check");
+    let sig = sig?;
     let n_sig = sig.len();
     sess.check_sig_consts(&mut p.tcx, sig);
-    sc.stage(&format!("signature consts ({n_sig}): prepare + check [cpu]"), ms(t));
+    sc.stage(&format!("session fill beside the signature consts' preparation, their check ({n_sig}) [cpu]"), ms(t));
     drop(span);
 
     let t = Instant::now();

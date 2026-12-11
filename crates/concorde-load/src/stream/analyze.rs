@@ -4,7 +4,7 @@
 use super::StreamError;
 use super::check::{Shape, atomic_u8};
 use super::file::Work;
-use super::worker::FileResult;
+use super::worker::{FileResult, LoadWorker};
 use crate::arena::ArenaView;
 use crate::found::Found;
 use crate::passes::{self, PassCx};
@@ -13,12 +13,16 @@ use crate::walk::{FileCx as WalkFile, Level};
 use concorde_syntax::cpu::{FileParse, FileTrees};
 use std::sync::atomic::Ordering;
 
+/// Nodes per piece of a big file's dead pass.
+const DEAD_NODES: usize = 16 << 10;
+
 impl Work<'_> {
     /// The passes over the header arena (cfg stripping, marks) and the check of the walk on tokens against the
     /// arena's; returns what the tables need.
     #[inline(never)]
     pub(super) fn analyze(
         &self,
+        lw: &mut LoadWorker,
         sig: &Shape,
         candidates: &[u32],
         clean: bool,
@@ -49,7 +53,23 @@ impl Work<'_> {
             sets: &[self.set],
             cfg_errors: &self.cfg_errors,
         };
-        passes::dead_pass(&cx, 0, m);
+        // The `cfg` attributes of a big file on several workers (each node is looked at on its own; marks are
+        // atomic).
+        let split = sh.opts.split_bytes;
+        let parts =
+            if split > 0 && job.size as usize >= split { m.div_ceil(DEAD_NODES).min(sh.pool.threads()) } else { 1 };
+        if parts > 1 {
+            let cx = &cx;
+            let tasks = (1..parts)
+                .map(|i| {
+                    Box::new(move |_: &mut LoadWorker| passes::dead_pass(cx, m * i / parts, m * (i + 1) / parts))
+                        as super::split::Help<'_>
+                })
+                .collect();
+            super::split::fork_join(sh, lw, tasks, |_| passes::dead_pass(cx, 0, m / parts));
+        } else {
+            passes::dead_pass(&cx, 0, m);
+        }
         let lv = Level { a, ..self.level() };
         let wf = WalkFile { lv: &lv, crate_id: job.crate_id, set: self.set };
         let mut found2 = Found::default();

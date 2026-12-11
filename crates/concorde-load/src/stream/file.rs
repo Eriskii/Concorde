@@ -56,10 +56,15 @@ fn lex(sh: &Shared, lw: &mut LoadWorker, job: &Job) -> Result<(FileBuf, Waiting)
         unreachable!("nothing is allocated");
     }
     let mut buf = FileBuf::tokens(&mut lw.tok, cap).expect("reserved");
+    let mut out = TokenOut { kind: buf.kind, flags: buf.flags, lo: buf.lo, hi: buf.hi, aux: buf.aux, n: 0 };
+    let split = super::split::chunk_cuts(sh.src_all(), off, off + size, sh.pool.threads(), sh.opts.split_bytes)
+        .and_then(|cuts| super::split::lex_split(sh, lw, &cuts, &mut out));
     // SAFETY: only this worker uses its lexer state until the barrier after the loop.
     let lexw = unsafe { sh.lexw[lw.id].get() };
-    let mut out = TokenOut { kind: buf.kind, flags: buf.flags, lo: buf.lo, hi: buf.hi, aux: buf.aux, n: 0 };
-    buf.n = lex_file_into(lexw, sh.src_all(), off, off + size, &mut out);
+    buf.n = match split {
+        Some(n) => n,
+        None => lex_file_into(lexw, sh.src_all(), off, off + size, &mut out),
+    };
     // The token count is known: later files can learn their token place.
     let tw = sh.tchain.publish(job.idx as usize, buf.n as u32);
     Ok((buf, tw))
@@ -207,9 +212,10 @@ impl<'a> Work<'a> {
     #[inline(never)]
     fn parse(
         &mut self,
-        lw_nodes: &mut super::buf::Bump,
+        lw: &mut LoadWorker,
         fp: &mut FileParser,
         trees: &FileTrees,
+        stitched: Option<super::split::Stitched>,
     ) -> Result<FileParse, String> {
         let parser = super::parser()?;
         // SAFETY: the arrays hold `n` entries and are not written during the parse.
@@ -217,8 +223,25 @@ impl<'a> Work<'a> {
         let toks = unsafe {
             FileTokens { kind: self.buf.kind(), flags: self.buf.flags(), lo: self.buf.lo(), aux: self.buf.aux() }
         };
+        if let Some(st) = stitched {
+            let m = st.head.len();
+            let lw_nodes = &mut lw.nodes;
+            lw_nodes.reset();
+            lw_nodes.reserve((m * 28 + 256).max(4 << 20))?;
+            self.buf.alloc_arena(lw_nodes, m).expect("reserved");
+            // SAFETY: freshly allocated, `m` entries each, nothing else uses them.
+            let s = |p: *mut u32| unsafe { std::slice::from_raw_parts_mut(p, m) };
+            s(self.buf.head).copy_from_slice(&st.head);
+            s(self.buf.parent).copy_from_slice(&st.parent);
+            s(self.buf.size).copy_from_slice(&st.size);
+            s(self.buf.tok_lo).copy_from_slice(&st.tok_lo);
+            s(self.buf.tok_hi).copy_from_slice(&st.tok_hi);
+            s(self.buf.payload).copy_from_slice(&st.payload);
+            return Ok(FileParse { n_nodes: m, error: None });
+        }
         let parsed = fp.parse(parser, &toks, class, tm, trees)?;
         let m = parsed.n_nodes;
+        let lw_nodes = &mut lw.nodes;
         lw_nodes.reset();
         lw_nodes.reserve((m * 28 + 256).max(4 << 20))?;
         self.buf.alloc_arena(lw_nodes, m).expect("reserved");
@@ -286,28 +309,61 @@ pub fn process(sh: &Shared, lw: &mut LoadWorker, job: Job) -> Result<(), ()> {
     let t2 = Tick::now();
     lw.busy.trees += t2.since(t1);
 
-    let d = w.discover(trees.perfect && trees.err == NONE);
-    let t3 = Tick::now();
-    lw.busy.walk += t3.since(t2);
-
-    let (kids, includes) = w.children(&d);
-    let t4 = Tick::now();
-    lw.busy.kids += t4.since(t3);
-
-    // The shape of the walk on tokens stays for the check after parsing; the walk's result goes to the graph.
-    let (clean, sig, candidates) = (d.clean, Shape::of(&d.found, w.used(&d.sites)), d.candidates.clone());
-    if let Err(e) = w.hand_over(d, kids, includes) {
-        // More files than the table holds: the level-by-level loader has no such limit.
-        if e.starts_with("too many files") {
-            sh.fail(StreamError::Mismatch(e));
+    // The walk on tokens and the hand-over to the graph; for a big file its parse pieces start on other workers
+    // first (`split`), so they run while this worker walks it.
+    let clean_trees = trees.perfect && trees.err == NONE;
+    let walk = |lw: &mut LoadWorker| -> Result<(bool, Shape, Vec<u32>), StreamError> {
+        let t2 = Tick::now();
+        let d = w.discover(clean_trees);
+        let t3 = Tick::now();
+        lw.busy.walk += t3.since(t2);
+        let (kids, includes) = w.children(&d);
+        let t4 = Tick::now();
+        lw.busy.kids += t4.since(t3);
+        // The shape of the walk on tokens stays for the check after parsing; the walk's result goes to the graph.
+        let (clean, sig, candidates) = (d.clean, Shape::of(&d.found, w.used(&d.sites)), d.candidates.clone());
+        w.hand_over(d, kids, includes).map_err(|e| {
+            // More files than the table holds: the level-by-level loader has no such limit.
+            if e.starts_with("too many files") { StreamError::Mismatch(e) } else { StreamError::Fail(e) }
+        })?;
+        lw.busy.graph += Tick::now().since(t4);
+        Ok((clean, sig, candidates))
+    };
+    // SAFETY: the arrays hold `n` entries and are not written any more.
+    let st = unsafe {
+        super::split::Toks {
+            kind: buf.kind(),
+            flags: buf.flags(),
+            lo: buf.lo(),
+            aux: buf.aux(),
+            class: buf.class(),
+            tm: buf.tm(),
+        }
+    };
+    let cuts = if clean_trees {
+        super::split::piece_cuts(&st, job.size as usize, sh.pool.threads(), sh.opts.split_bytes)
+    } else {
+        vec![]
+    };
+    let (walked, stitched) = if cuts.is_empty() {
+        (walk(lw), None)
+    } else {
+        let (walked, r) = super::split::parse_split(sh, lw, &mut fp, st, &cuts, &sh.ptable, walk);
+        (walked, Some(r))
+    };
+    let (clean, sig, candidates) = match walked {
+        Ok(x) => x,
+        Err(e) => {
+            sh.fail(e);
             return Err(());
         }
-        return fail(e);
-    }
+    };
     let t5 = Tick::now();
-    lw.busy.graph += t5.since(t4);
-
-    let parsed = match w.parse(&mut lw.nodes, &mut fp, &trees) {
+    let stitched = match stitched.transpose() {
+        Ok(s) => s.flatten(),
+        Err(e) => return fail(e),
+    };
+    let parsed = match w.parse(lw, &mut fp, &trees, stitched) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -317,7 +373,7 @@ pub fn process(sh: &Shared, lw: &mut LoadWorker, job: Job) -> Result<(), ()> {
     let t6 = Tick::now();
     lw.busy.parse += t6.since(t5);
 
-    let res = match w.analyze(&sig, &candidates, clean, &trees, parsed) {
+    let res = match w.analyze(lw, &sig, &candidates, clean, &trees, parsed) {
         Ok(r) => r,
         Err(e) => {
             sh.fail(e);
@@ -342,5 +398,26 @@ pub fn process(sh: &Shared, lw: &mut LoadWorker, job: Job) -> Result<(), ()> {
         Err(()) => return Err(()),
     }
     lw.busy.place += Tick::now().since(t7);
+    if super::FILE_LOG.load(Ordering::Relaxed) {
+        // When each phase ended, ms from the start of the job (`handed`: the walk and the hand-over, and for a file
+        // parsed in pieces its first piece too).
+        let f = |t: Tick| super::clock::ms(t.since(sh.tick0));
+        let line = format!(
+            "FILE {} lvl {} w {} toks {n} nodes {m} start {:.2} lexed {:.2} trees {:.2} handed {:.2} parsed {:.2} \
+             analyzed {:.2} end {:.2} {}",
+            job.idx,
+            job.level,
+            lw.id,
+            f(t0),
+            f(t1),
+            f(t2),
+            f(t5),
+            f(t6),
+            f(t7),
+            f(Tick::now()),
+            job.path.display()
+        );
+        super::FILE_LINES.lock().unwrap().push(line);
+    }
     Ok(())
 }

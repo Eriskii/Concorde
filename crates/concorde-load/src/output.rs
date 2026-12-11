@@ -61,6 +61,9 @@ pub struct LoadOptions {
     /// are found. `false` loads level by level (the slower, exact reference; also what the streaming loader falls
     /// back to when its discovery on tokens disagrees with the arena's).
     pub stream: bool,
+    /// Streaming loader: a file of at least this many bytes is lexed and parsed in pieces on several workers
+    /// (`stream/split.rs`); 0 never splits. Default 512 KiB (`CONCORDE_LOAD_SPLIT` overrides it, for measuring).
+    pub split_bytes: usize,
     pub capacity: Capacity,
 }
 
@@ -75,6 +78,7 @@ impl LoadOptions {
             proc_macro: false,
             overlap_placement: true,
             stream: true,
+            split_bytes: std::env::var("CONCORDE_LOAD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(512 << 10),
             capacity: Capacity::default(),
         }
     }

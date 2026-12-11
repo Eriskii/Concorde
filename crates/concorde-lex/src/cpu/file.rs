@@ -42,9 +42,17 @@ fn tag(id: u32) -> u32 {
 
 /// Lexes the file `src.b[a..src.fe]`, appending its tokens to `out` and interning names in `tab`.
 pub fn lex_file(src: Src, a: usize, out: &mut Out, tab: &mut SymTab) {
+    lex_units(src, src.file_prologue(a), src.fe, out, tab);
+}
+
+/// Lexes the units (tokens, whitespace runs, comments) of the file `src` that start in `p..stop`, from `p`, which
+/// must be a unit boundary; the last one may end after `stop`. Returns where it ended: `stop` exactly when `stop`
+/// is a unit boundary too, so lexing from there gives the file's own tokens (lexing is context-free from a
+/// boundary).
+pub fn lex_units(src: Src, mut p: usize, stop: usize, out: &mut Out, tab: &mut SymTab) -> usize {
     let (b, fe) = (src.b, src.fe);
-    let mut p = src.file_prologue(a);
-    while p < fe {
+    debug_assert!(stop <= fe);
+    while p < stop {
         let c = src.at(p);
         match CLASS[c as usize] {
             C_WS => p = skip_ws(b, p + 1, fe),
@@ -91,6 +99,7 @@ pub fn lex_file(src: Src, a: usize, out: &mut Out, tab: &mut SymTab) {
             }
         }
     }
+    p
 }
 
 /// Whether the `r`, `b` or `c` at `p` begins a raw identifier, a raw/byte/c string or a byte char, which

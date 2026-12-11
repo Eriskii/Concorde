@@ -185,6 +185,43 @@ impl SymTab {
 }
 
 impl SymTab {
+    /// Takes in the symbols of `other` (a table of the same reserved names whose texts are in `b`, offsets global):
+    /// every text that occurred there gets the id it has here (added if new; the smaller first occurrence kept).
+    /// Returns the id here of every id there, `NONE` for the ones that never occurred.
+    pub fn absorb(&mut self, b: &[u8], other: &SymTab) -> Vec<u32> {
+        other.keys.iter().map(|k| if k.lo == NONE { NONE } else { self.intern_key(b, k) }).collect()
+    }
+
+    /// `intern` of the text `b[k.lo..k.lo + k.len]` whose key is `k`.
+    fn intern_key(&mut self, b: &[u8], k: &Key) -> u32 {
+        let (lo, len) = (k.lo as usize, k.len as usize);
+        let mut i = k.hash as usize & self.mask;
+        loop {
+            let s = self.slots[i];
+            if s == 0 {
+                break;
+            }
+            if (s >> 32) as u32 == k.hash {
+                let id = (s as u32 - 1) as usize;
+                let h = &self.keys[id];
+                if h.w0 == k.w0 && h.w1 == k.w1 && h.len == k.len && (len <= 16 || self.same_long(id, b, lo, len)) {
+                    if k.lo < h.lo {
+                        self.keys[id].lo = k.lo;
+                    }
+                    return id as u32;
+                }
+            }
+            i = (i + 1) & self.mask;
+        }
+        let id = self.keys.len() as u32;
+        self.keys.push(*k);
+        self.slots[i] = (k.hash as u64) << 32 | (id as u64 + 1);
+        if self.keys.len() * 2 > self.slots.len() {
+            self.grow();
+        }
+        id
+    }
+
     /// Whether the long text `b[lo..lo + len]` is the one of symbol `id` (whose first 16 and last 8 bytes matched).
     #[cold]
     fn same_long(&self, id: usize, b: &[u8], lo: usize, len: usize) -> bool {

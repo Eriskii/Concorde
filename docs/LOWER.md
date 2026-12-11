@@ -279,6 +279,93 @@ type the oracle's mono items use. Add it.
   (`run_m1.py` now makes its own) and treat a lone crash under load as suspect. M1 `p18` hid a real bug (or-patterns)
   behind a test that panicked in rustc's build too; the runner now fails a program whose reference times out.
 
+### M4 status (2026-12-10 night, "prog"): the tests/ui run-pass sweep
+
+- **The sweep** (`concorde-testkit sweep`, `crates/concorde-testkit/src/concorde.rs`): every case of the first target
+  set (3,413 run-pass cases of rustc 1.99.1's `tests/ui`: applicable on macOS aarch64, no aux crates, not `known-bug`;
+  rustc passes 3,411) is built with `concorde build <case> -o <exe> --edition E [--cfg REV]..` from the corpus root (so
+  `file!()` and panic locations match rustc's), one build at a time, while 6 workers run the built programs and
+  compare them with the cached rustc results: exit status and signal, stdout, and the panic lines on stderr
+  (nondeterministic cases: the status only). Builds set `CONCORDE_STUB_TRACE=1`, so a stub reached at run time is
+  named. Results: `corpus/results/<name>.concorde.jsonl` (per case: outcome, group, detail, build and run ms),
+  `<name>.summary.txt`; `sweep-report --name N` prints a saved one, `--ids FILE --update` reruns a subset into it. The
+  driver got `--edition` and `--cfg`: 3,208 of the cases are edition 2015 (compiletest's default).
+- **Skipped and counted, not attempted:** needs-unwind 95 and `catch_unwind` 8 (phase-2 unwinding), optimized builds
+  49 (`-O` or `-C opt-level` > 0 turn debug assertions and overflow checks off; the driver has no such mode), C
+  libraries 47 (`rust_test_helpers` 37), `--test` 29 (libtest harness), flags the driver has no option for 10
+  (`-Zfmt-debug`, `--env-set`, `--crate-name`, `--extern`, `-Zon-broken-pipe`, `-Zsanitizer`, `-Zstrict-init-checks`),
+  and the case that set off the GPU watchdog (below). Flags that change nothing for a correct program are ignored (MIR
+  optimization levels, codegen units, LTO, debug info, lints, `-Znext-solver`, contract checks, ...).
+- **Baseline** (main 1d7468a plus the driver flags, 2026-12-10 23:07-23:26, the machine shared with three agents):
+
+  | outcome | cases |
+  | ------- | ----- |
+  | pass | 1,576 |
+  | build error | 452 |
+  | wrong exit status (panicked where rustc's build exits 0) | 79 |
+  | stub reached | 67 |
+  | crash (signal) | 20 |
+  | wrong stdout | 7 |
+  | run timeout / build timeout | 2 / 1 |
+  | skipped | 239 |
+  | not run (GPU tripwire) | 968 |
+  | excluded (rustc fails the header) | 2 |
+
+  1,576 of the 3,411 counted cases pass (46.2%), 71.5% of the 2,204 attempted. (Two build outcomes of the run are
+  counted as skips by rules added after it: a `rust_test_helpers` function declared without `#[link]`, and the case
+  that set off the watchdog.) Build wall time per case: median 379
+  ms (std hello's M3 build was 329 ms median at the start of the session, front 160-168 ms, check 46-50, lower 42-45).
+- **The sweep stopped at case 2,445 (GPU tripwire):** the build of
+  `tests/ui/pattern/match-struct-var-having-boxed-field.rs` waited on the GPU for more than `CONCORDE_GPU_ABORT_MS`
+  (5 s) 0.25 s into the build, where the front's GPU work normally takes ~150 ms; the watchdog aborted it and wrote
+  the tripwire (`pid 64509 .. at unix time 1796963197`). It is the only case of the set with `box` patterns in struct field shorthand (`E::StructVar { box
+  boxed }`, `{ box ref mut boxed }`), so the GPU body parser on that form is the prime suspect; contention is not ruled
+  out (two other agents' GPU processes were queued on the lock). No GPU work of this agent since. The sweep skips the
+  case (`GPU_TRIPPED`) until the cause is found; the 968 cases after it have not run.
+- **The 628 failures by root cause** (grouped from each case's first build error, panic message or stub, and its test
+  directory; owner in brackets where it is not lowering):
+  - 109 [checker] constructs it does not type: `extern crate test` and `extern crate libc` paths (libtest is not in
+    the crate graph [load], 16), box and deref patterns 11, method probe gaps 11, `for<'a>` binders 8, `cfg_version!`
+    / `env!` forms left unexpanded [expand] 8, `dyn Tr + 'a` 7, associated bindings of `dyn` 6, ...
+  - 87 [checker, lowering] coroutines and async: `yield`, `async` blocks, closures and fns, `.await`, `gen` blocks.
+  - 71 other build errors, mostly one or two cases each (`..` in tuple/array assignees, `let` without initializer
+    binding an or-pattern, 128-bit `ctpop`, frame slots out of direct reach (4), lowerer index panics (5), ...).
+  - 44 wrong results without a common cause found yet (assertions failing; several in `const-generics`, `consts`,
+    `macros/metavar-expressions`, `hygiene`, `overloaded` autoderef counts).
+  - 38 [front] items lost, so no `main`: fn delegation `reuse` 22, contracts' internal machinery 8,
+    `min_generic_const_args`; `use foo::bar as main` 1 (lowering: `user_fn` does not follow imports).
+  - 32 drop order and temporary lifetimes: `RefCell already borrowed` (a guard temporary outlives its statement),
+    `drop/` order tests, `let else`, if-let rescoping, `super let`, edition-2024 tail expressions.
+  - 67 stubs reached: `<*mut T>::cast` on the process-spawning path 16 (every `Command` test), `PartialEq` of slices,
+    arrays and fn pointers 12, thread spawn 9, `try_as_dyn` 9, `ThinBox` 4, `SizedTypeProperties::SIZE` 2, others.
+  - 28 consts in bodies: array lengths and const generic arguments that are expressions (`{const-error}`, const
+    parameters "out of range").
+  - 21 const patterns of aggregate and reference types, byte string patterns, a `match` on `!` (patch below).
+  - 20 [checker] inference variables left at lowering: empty arrays, unconstrained `for` elements, `Option<_>`, casts.
+  - 17 [front, expand] a `$e:expr` fragment loses its grouping: `assert_eq!(X as u64, ..)` becomes `&X as u64`.
+  - 14 [layout] enum discriminants given by const expressions ("discriminant needs const evaluation").
+  - 13 [codegen] missing stencils (op codes 71/72 with types 6/7) and one field overflow.
+  - 12 explicit tail calls (`become`).
+  - 10 crashes: field offsets of `dyn` tails and `size_of_val` of unsized structs (patch below); 4 const heap
+    allocation; 6 others.
+  - 10 `builtin # offset_of`; 9 unsizing of user structs and `RcInner`/`ArcInner`; 7 wrong stdout (closure capture
+    precision, `stringify!` spacing [front], never-type fallback of edition 2024, temporary lifetime extension); 3
+    float `%`, 3 `-<literal>` overflow checks (patch below); 3 timeouts.
+- **Written, not verified** (no GPU after the tripwire, so no build ran them; uncommitted in this worktree and saved
+  as `scratchpad/prog-m4-unverified.patch`; regression programs `tests/m4/f01`-`f05`, outputs checked against rustc
+  only):
+  - `-<integer literal>` folded to one constant without an overflow check (rustc's THIR `Literal { neg: true }`).
+  - Float `%` as `fmod`/`fmodf`; the float intrinsics without fallback bodies (`sqrt`, `powi`, `fma`, `floor`, `ceil`,
+    `trunc`, `round`, `round_ties_even`) as libSystem calls.
+  - `volatile_copy_memory` / `volatile_copy_nonoverlapping_memory` take `(dst, src, n)` (they were lowered as
+    `copy`'s `(src, dst, n)`: a copy the wrong way), `volatile_set_memory`.
+  - Unsized structs: `size_of_val` / `align_of_val` follow rustc's `size_and_align_of_dst` (a struct with a slice
+    tail read its length as a vtable pointer), and a `dyn` tail field's offset is rounded up to the vtable's
+    alignment (`field_pl`; field expressions now go through it).
+  - Const patterns of aggregate and reference types call `PartialEq::eq` (structural-match types derive it, so it
+    is the value comparison rustc's const-to-pattern makes); float consts compare with `==`; byte string literal
+    patterns against `&[u8; N]` / `&[u8]`; a scrutinee of type `!` tests nothing.
+
 ## Intrinsics, shims and runtime pieces
 
 - **Intrinsics** (`core::intrinsics`, `#[rustc_intrinsic]`): lowered inline where trivial (`size_of`,
@@ -411,7 +498,7 @@ non-convergence; per-round work is resolve + count + scan + emit of the new inst
 3. **M3 (std hello world):** `println!`, `lang_start`, stdout, `fmt`, allocator shims, atomics, thread-locals,
    statics with pointers, phase-1 panics. Compare stdout and exit status with rustc's build.
 4. **M4 (`tests/ui` run-pass sweep):** through concorde-testkit, by category. Then phase-2 unwinding, and grow
-   until everything passes.
+   until everything passes. Status and baseline: "M4 status" above.
 
 Each milestone is measured against rustc by running the program (concorde-testkit's differential runner), and
 timed end to end.

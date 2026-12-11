@@ -136,12 +136,15 @@ impl Fx<'_, '_, '_> {
                 self.st(out.at(off1), TY_I8, f);
                 Ok(V::Mem(out))
             }
-            "copy_nonoverlapping" | "copy" | "volatile_copy_memory" => {
+            // `copy_nonoverlapping(src, dst, n)` and `copy` (may overlap); the volatile pair takes `(dst, src, n)`.
+            "copy_nonoverlapping" | "copy" | "volatile_copy_memory" | "volatile_copy_nonoverlapping_memory" => {
                 let tl = self.tl(targs[0])?;
-                let (s, d, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                let (s, d) = if name.starts_with("volatile") { (b, a) } else { (a, b) };
                 let sz = self.konst(TY_I64, tl.size as u64);
                 let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);
-                let imp = self.b.m.import(if name == "copy" { "_memmove" } else { "_memcpy" });
+                let overlap = matches!(name, "copy" | "volatile_copy_memory");
+                let imp = self.b.m.import(if overlap { "_memmove" } else { "_memcpy" });
                 self.b.op(OP_ARG, TY_PTR, 0, 0, d, 0);
                 self.b.op(OP_ARG, TY_PTR, 1, 0, s, 0);
                 self.b.op(OP_ARG, TY_I64, 2, 0, bytes, 0);
@@ -170,7 +173,7 @@ impl Fx<'_, '_, '_> {
                 self.b.bin(OP_ICMP_EQ, TY_I32, d, r, z);
                 Ok(V::Sc(d, TY_I8))
             }
-            "write_bytes" => {
+            "write_bytes" | "volatile_set_memory" => {
                 let tl = self.tl(targs[0])?;
                 let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let sz = self.konst(TY_I64, tl.size as u64);

@@ -147,7 +147,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
     let (view, pool_words) = (il.view(), il.pool_words());
     // The body records are in `World::bodies` already (else `later` makes them).
     let ready = later.is_none();
-    let globbed = |u: &facts_build::BlockUses| u.globs.iter().map(|g| g.1).collect::<Vec<u32>>();
+    let globbed = |u: &facts_build::BlockUses| u.globs.iter().map(|g| g.2).collect::<Vec<u32>>();
     let (facts, sworld, tcx, fm, made) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
@@ -241,7 +241,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
                 (u, e)
             }
         };
-        facts.body_traits = body_traits(dump, &sworld, &uses, &exported);
+        (facts.body_traits, facts.block_traits) = body_traits(dump, &sworld, &uses, &exported);
         facts.scope_traits = scopes;
         let fm = fm.join().unwrap();
         (facts, sworld, tcx, fm, made)
@@ -291,38 +291,55 @@ impl<'a> WorldRefs<'a> {
 }
 
 /// Traits in scope beyond the module's, by def (the checker adds those of a body's def and of its parents): the traits
-/// declared inside fn bodies, by the fn whose body (directly) holds them; the traits the `use`s of a body's blocks
-/// bring (`use core::fmt::Write;` in rustc_demangle's `print_quoted_escaped_chars`; per body, not per block: a block
-/// `use` is in scope in the whole body here, which only matters where two such traits have a method of one name); and
-/// the trait of a trait impl, by the impl, which is in scope in the impl's items (rustc's `current_trait_ref`:
-/// `self.0.fmt(f)` in `impl Display for WrappedIndex` calls `Display::fmt` without a `use`).
+/// declared inside fn bodies, by the fn whose body (directly) holds them; the trait of a trait impl, by the impl, which
+/// is in scope in the impl's items (rustc's `current_trait_ref`: `self.0.fmt(f)` in `impl Display for WrappedIndex`
+/// calls `Display::fmt` without a `use`). And the traits the `use`s of a body's blocks bring (`use core::fmt::Write;`
+/// in rustc_demangle's `print_quoted_escaped_chars`), in scope in that block only: by the body's def and the block
+/// (`Facts::block_traits`, onto the flat body by `records::apply`), and by every def declared inside the block (an item
+/// of a block sees the block's `use`s), with its own items through the checker's walk up the parents.
+#[allow(clippy::type_complexity)]
 fn body_traits(
     dump: &Dump<'_>,
     w: &SWorld,
     uses: &facts_build::BlockUses,
     exported: &facts_build::Scopes,
-) -> concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> {
+) -> (concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>>) {
     let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> = Default::default();
+    let mut blocks: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>> = Default::default();
+    let push = |out: &mut concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, d: u32, t: u32| {
+        let v = out.entry(d).or_default();
+        if !v.contains(&t) {
+            v.push(t);
+        }
+    };
     for d in dump.defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
         let p = dump.defs[d.parent as usize];
         if matches!(p.kind, dk::FN | dk::ASSOC_FN) {
             out.entry(p.id).or_default().push(d.id);
         }
     }
-    let globbed = uses.globs.iter().flat_map(|&(o, c)| exported.get(&c).into_iter().flatten().map(move |&t| (o, t)));
-    for (o, t) in uses.traits.iter().copied().chain(globbed) {
-        let v = out.entry(o).or_default();
-        if !v.contains(&t) {
-            v.push(t);
+    let size = dump.c.parsed.ast.size.as_slice();
+    let globbed =
+        uses.globs.iter().flat_map(|&(o, b, c)| exported.get(&c).into_iter().flatten().map(move |&t| (o, b, t)));
+    for (o, blk, t) in uses.traits.iter().copied().chain(globbed) {
+        let v = blocks.entry(o).or_default();
+        if !v.contains(&(blk, t)) {
+            v.push((blk, t));
+        }
+        // The defs declared inside the block (defs are numbered in arena order) whose bodies the checker walks from.
+        let end = blk + size[blk as usize];
+        let (lo, hi) = (dump.defs.partition_point(|x| x.node <= blk), dump.defs.partition_point(|x| x.node < end));
+        for d in &dump.defs[lo..hi.max(lo)] {
+            if matches!(d.kind, dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+            {
+                push(&mut out, d.id, t);
+            }
         }
     }
     for im in w.impls.iter().filter(|im| im.trait_def != NONE && im.def != NONE) {
-        let v = out.entry(im.def).or_default();
-        if !v.contains(&im.trait_def) {
-            v.push(im.trait_def);
-        }
+        push(&mut out, im.def, im.trait_def);
     }
-    out
+    (out, blocks)
 }
 
 /// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's

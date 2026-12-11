@@ -57,6 +57,8 @@ pub struct Body {
     /// Decoded bytes of string-like literals; `litval` of those nodes is `offset << 32 | len`. Floats: `litval` is the
     /// `f64` bit pattern; chars and bytes: the value; negative integer literal patterns: the wrapped negation.
     pub lits: Vec<u8>,
+    /// Traits in scope in part of the body only (block `use`s): `[first node, end node, trait]`.
+    pub block_traits: Vec<[u32; 3]>,
 }
 
 impl Body {

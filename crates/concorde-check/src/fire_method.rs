@@ -30,7 +30,7 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         let name = b.payload[seg as usize];
-        let Some(pick) = self.probe(bi, rr, name) else {
+        let Some(pick) = self.probe(bi, g, rr, name) else {
             self.pend[i].seen = fp;
             if self.phase >= 2 {
                 let rs = self.resolve(rt);

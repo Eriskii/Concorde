@@ -184,6 +184,17 @@ from the end of collect to the start of bodies prep 31.3 -> 23.9 ms. In a traced
 done 11 ms before the records (310 vs 321 ms): the param-env table could start there (it needs no records), but it is
 spawned inside the driver's check scope, which is the "speed" role's restructuring.
 
+Block `use`s bring their traits into scope in their block only (they applied to the whole body): `block_uses` keeps
+the innermost block of each `use` leaf, prep puts `(block, trait)` into `Facts::block_traits` by the body's def (and
+the trait into `Facts::body_traits` of every item declared inside the block, since a block's items see its `use`s),
+`records::apply` turns the block into a flat node range (`Body::block_traits`), and the checker's `traits_for` takes
+the node (`probe` and `pathrel_on` pass it). The checker's walk over the body traits of a def and its parents now also
+starts at consts and statics (`round.rs`, one condition). `concorde-driver/tests/probe/q6_block_use_traits.rs`: two
+traits with a method of one name in sibling blocks, an item using its block's `use`, a glob `use` in a block and
+`u8::VAL` through a block `use` in a const and a static initializer (failed before: "associated item not found";
+probe set 5/5 -> 6/6). The std graph's typed results are unchanged (same `CONCORDE_BODY_HASH` hashes): its 27 block
+`use`s of traits never meet a second trait of the same method name.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

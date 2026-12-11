@@ -282,18 +282,18 @@ impl ScopeIndex {
     }
 }
 
-/// The traits that the `use`s of blocks bring into scope, by the def whose body holds the block: `(def, trait)` for a
-/// leaf that names a trait (also `as _`), `(def, container)` for a glob. From the body resolver's records of `use`
-/// leaves (`World::bodies`).
+/// The traits that the `use`s of blocks bring into scope, by the def whose body holds the block and the block (its
+/// arena node, the innermost `E_BLOCK` around the `use`): `(def, block, trait)` for a leaf that names a trait (also `as
+/// _`), `(def, block, container)` for a glob. From the body resolver's records of `use` leaves (`World::bodies`).
 #[derive(Default)]
 pub struct BlockUses {
-    pub traits: Vec<(u32, u32)>,
-    pub globs: Vec<(u32, u32)>,
+    pub traits: Vec<(u32, u32, u32)>,
+    pub globs: Vec<(u32, u32, u32)>,
 }
 
 pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) -> BlockUses {
     use concorde_resolve::consts::pf;
-    use concorde_syntax::ast::{F_GLOB, USE_TREE, flags_of, kind_of};
+    use concorde_syntax::ast::{E_BLOCK, F_GLOB, USE_TREE, flags_of, kind_of};
     let mut out = BlockUses::default();
     let Some(br) = br else { return out };
     let (head, parent) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.parent.as_slice());
@@ -301,6 +301,21 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
     let def_of = |n: u32| {
         let i = d.defs.partition_point(|x| x.node < n);
         d.defs.get(i).filter(|x| x.node == n).map(|x| x.id)
+    };
+    // The block of body `leaf` a `use` leaf is a statement of (a `use` tree is a few nodes deep: the leaf, its
+    // groups, the item).
+    let block_of = |n: u32, leaf: u32| {
+        let mut q = n;
+        for _ in 0..64 {
+            q = parent[q as usize];
+            if q == NONE || q <= leaf {
+                return None;
+            }
+            if kind_of(head[q as usize]) == E_BLOCK {
+                return Some(q);
+            }
+        }
+        None
     };
     for (t, &leaf) in br.bodies.iter().enumerate() {
         let mut owner = None;
@@ -310,13 +325,14 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
                 continue;
             }
             let Some(o) = *owner.get_or_insert_with(|| def_of(parent[leaf as usize])) else { break };
+            let Some(blk) = block_of(r[0], leaf) else { continue };
             let target = &d.defs[res::payload(r[1]) as usize];
             if flags_of(h) & F_GLOB != 0 {
                 if target.cidx != NONE {
-                    out.globs.push((o, target.cidx));
+                    out.globs.push((o, blk, target.cidx));
                 }
             } else if target.kind == dk::TRAIT {
-                out.traits.push((o, target.id));
+                out.traits.push((o, blk, target.id));
             }
         }
     }

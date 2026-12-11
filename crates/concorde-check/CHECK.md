@@ -66,9 +66,11 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   borrows are decided by the visitor from types and the mutability context.
 * Items declared in bodies get their `DefId`s and paths from the front (`Options::bodies`). Generics and
   where-clauses are inherited only up to a module or a body owner (`World::generics_parent`), so a nested fn sees
-  nothing of the enclosing fn. What the front leaves open is settled on the CPU: traits declared in a body, and those
-  the `use`s of its blocks import (the body resolver's records of `use` leaves; per body, not per block), are in
-  scope for its methods and those of the items nested in it (`Facts::body_traits`); an impl declared in a body whose
+  nothing of the enclosing fn. What the front leaves open is settled on the CPU: traits declared in a body are in
+  scope for its methods and those of the items nested in it (`Facts::body_traits`); those the `use`s of a block import
+  (the body resolver's records of `use` leaves, globs through the traits the module exports) only in that block
+  (`Facts::block_traits`, `Body::block_traits` as flat node ranges, read by `traits_for(body, node)`) and in the items
+  declared in it (`Facts::body_traits` of each), also in const and static bodies; an impl declared in a body whose
   trait is declared there too gets its trait (the header resolver does not see block-local names; by name, for a
   one-segment path and a trait without own parameters: `World::fix_body_impls`, e.g. `SpecAdvanceBy` in
   `Iterator::advance_by`); a value path naming an item of an `extern` block in the body (`panic_impl` in

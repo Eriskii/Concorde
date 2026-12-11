@@ -47,8 +47,13 @@ pub struct Facts {
     pub names: Vec<u32>,
     /// Symbol of the name given to synthetic `impl Trait` parameters.
     pub impl_sym: u32,
-    /// Traits declared inside each fn's body (in scope for the methods of that body and of the items nested in it).
+    /// Traits in scope in a def beyond its module's (the checker adds those of the def and of its parents): traits
+    /// declared inside each fn's body (for that body and the items nested in it), the trait of a trait impl (for its
+    /// items), and the traits of the block `use`s around an item declared inside a block.
     pub body_traits: FxMap<u32, Vec<u32>>,
+    /// The traits block `use`s (and glob `use`s of blocks) bring into scope in that block only: `(block, trait)` by the
+    /// def whose body holds the block, the block an arena node (`Body::block_traits` once flattened).
+    pub block_traits: FxMap<u32, Vec<(u32, u32)>>,
     /// Anonymous consts of fn signatures (`[u8; size_of::<Self>()]`): `(fn, ARRAY_LEN header node)`.
     pub sig_consts: Vec<(u32, u32)>,
 }

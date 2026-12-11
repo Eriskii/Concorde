@@ -9,7 +9,7 @@ use concorde_codegen::ir::{Block, FuncId, ModuleBuf, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Base {
     /// A frame object at this offset from `sp`.
     Fr(u32),
@@ -86,6 +86,12 @@ pub struct Fx<'c, 'a, 'm> {
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
     pub fid: FuncId,
+    /// A const or static initializer: `&rvalue` points into the data image, not the frame (rustc evaluates the
+    /// initializer at compile time, so the referent outlives it; the frame of a run initializer does not).
+    pub promote: bool,
+    /// Parts moved out of a temporary (by its drop flag): byte ranges (offset into the temporary, size). Its drop
+    /// then drops the other fields only.
+    pub temp_moved: FxMap<Slot, Vec<(u32, u32)>>,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -130,6 +136,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             tmemo: FxMap::default(),
             clo: None,
             fid,
+            promote: false,
+            temp_moved: FxMap::default(),
         }
     }
 

@@ -1,13 +1,15 @@
 //! Casts, references, adjusted types and enum discriminants.
 
 use crate::R;
-use crate::expr::V;
+use crate::expr::{St, V};
 use crate::expr_ops::bits;
 use crate::fx::{Fx, Pl};
+use concorde_check::ast::k;
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
 use concorde_layout::data::Variants;
 use concorde_layout::tycx::Kind;
+use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
@@ -37,7 +39,19 @@ impl Fx<'_, '_, '_> {
     pub fn ref_expr(&mut self, n: u32) -> R<V> {
         let op = self.kids(n)[0];
         let saved = self.extending;
-        let (pl, t) = self.place_adj(op)?;
+        let promoted = self.fl(n) & k::F_REF_MUT == 0 && self.promotable(op)?;
+        let (pl, t) = match self.adjusted(op)? {
+            // The referent of `&rvalue` in an initializer, or of `&<constant expression>` anywhere (rustc's promotion),
+            // lives in the data image: it outlives the frame and is never dropped. (It is stored on every run; the
+            // bytes are the same each time.)
+            St::Vl(v, t) if self.promote || promoted => (self.promoted_place(v, t)?, t),
+            St::P(pl, t) if promoted => {
+                let tl = self.tl(t)?;
+                let v = self.load_v(pl, &tl);
+                (self.promoted_place(v, t)?, t)
+            }
+            st => self.into_place(st)?,
+        };
         self.extending = saved;
         let a = self.addr(pl);
         let _ = t;
@@ -45,6 +59,73 @@ impl Fx<'_, '_, '_> {
             Some(m) => self.fat_v(a, m),
             None => V::Sc(a, TY_PTR),
         })
+    }
+
+    fn promoted_place(&mut self, v: V, t: u32) -> R<Pl> {
+        let tl = self.tl(t)?;
+        let off = self.b.m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(1) as usize);
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        let pl = Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None };
+        self.store_v(pl, v, &tl);
+        Ok(pl)
+    }
+
+    /// Whether `&n` is promoted to a static (rustc's promotion of constant expressions): literals, consts, unit and
+    /// tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those, of a type that
+    /// needs no drop and has no interior mutability.
+    fn promotable(&mut self, n: u32) -> R<bool> {
+        if !self.promotable_expr(n) {
+            return Ok(false);
+        }
+        let t = self.nty(n)?;
+        Ok(!self.cx.needs_drop(t) && self.freeze(t))
+    }
+
+    fn promotable_expr(&self, n: u32) -> bool {
+        if self.tb.adj.get(&n).is_some_and(|a| !a.is_empty()) {
+            return false;
+        }
+        let kids = self.kids(n);
+        match self.nk(n) {
+            k::E_LIT => true,
+            k::E_PATH => {
+                let def = match self.tb.callee.get(&n) {
+                    Some(&(d, _)) => d,
+                    None => {
+                        let r = self.tb.body.res[n as usize];
+                        if res::class(r) != res::DEF {
+                            return false;
+                        }
+                        res::payload(r)
+                    }
+                };
+                matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STRUCT | dk::VARIANT)
+            }
+            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0]),
+            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0]),
+            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c)),
+            k::E_REPEAT => self.promotable_expr(kids[0]),
+            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c)),
+            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c)),
+            k::E_CALL => {
+                let r = self.tb.body.res[kids[0] as usize];
+                res::class(r) == res::DEF
+                    && matches!(self.cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT)
+                    && kids[1..].iter().all(|&c| self.promotable_expr(c))
+            }
+            _ => false,
+        }
+    }
+
+    /// No `UnsafeCell` inside (rustc's `Freeze`), as far as the layout's fields show.
+    fn freeze(&mut self, t: u32) -> bool {
+        match self.cx.kind_of(t) {
+            Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
+            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze(f)),
+            Kind::Array(e, _) => self.freeze(e),
+            _ => true,
+        }
     }
 
     pub fn cast(&mut self, n: u32) -> R<V> {

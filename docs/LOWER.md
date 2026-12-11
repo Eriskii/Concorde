@@ -214,11 +214,29 @@ type the oracle's mono items use. Add it.
   (`pat_bind.rs`); a call of a struct with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`) calls the
   impl's `extern "rust-call"` method with the arguments as one tuple (`call.rs`); `iter::zip` items behind a tuple
   pattern are normalized (TYPES.md rules 14 and 15).
-- **M3 still failing:** `s02` (stable sort panics "comparison does not implement a total order"), `s03` (non-ASCII
-  `to_uppercase` keeps `ö`), `s04` (NEON `splat` of hashbrown's group: "fields of u8"), `s05`. `s03` and `s05` also
-  reach the closure of `Iterator::cmp`, left with inference variables: with `I: IntoIterator<Item = Self::Item>`,
-  `cmp_by`'s bound `F: FnMut(Self::Item, I::Item)` does not give the closure its parameter types (with
-  `I: Iterator<Item = ..>` it does).
+- **Drop flags were never zeroed** (fixed): the entry ran straight into the body and the init block that zeroes them
+  (`finish`) was unreachable, so a local declared without a value (`let heap_buf;` in `driftsort_main`) or a
+  temporary created on one path only was dropped with whatever its flag slot held. `begin_body` now jumps to the init
+  block, which jumps to the body. This was the stable sort's "total order" panic (`s02`).
+- **Destructuring assignment** (`expr_ops.rs`, `destructure_assign`): `(a, b) = rhs`, `[x, _] = ..`, `S { f, .. } =
+  ..` and `T(a, b) = ..` evaluate the right side into a temporary and assign each target from its part, left to right
+  (rustc's `{ let (lhs0, lhs1) = rhs; a = lhs0; b = lhs1; }`); parts that `_` or `..` leave are dropped after. The
+  left side was evaluated as a tuple temporary and the assignment went into it (smallsort's
+  `(left, right, dst) = merge_up(..)`).
+- **Promotion** (`expr_cast.rs`, `ref_expr`): `&rvalue` in a const or static initializer, and `&<constant
+  expression>` anywhere (literals, consts, unit and tuple constructors, and tuples, arrays, struct literals, fields,
+  casts and negations of those; no drop, no `UnsafeCell`), puts the referent in the data image instead of the frame.
+  Initializers run at startup (statics) or at each use (consts), so a referent in their frame dangled: the Unicode
+  case tables (`s03`'s `ö`), and hashbrown's `Group::static_empty()` (`&ALIGNED_TAGS.tags`), whose empty table never
+  matched an empty slot. The bytes are stored on every run (the same each time); evaluating them at compile time into
+  rodata is the better form.
+- **NEON:** `simd_splat`, `simd_extract`/`_dyn`, `simd_insert`/`_dyn`, `simd_neg`, `simd_select`, `simd_shuffle` and
+  integer `simd_cast`/`simd_as` (`simd.rs`).
+- **A part moved out of a temporary** (`drop.rs`, `note_move_at`): the temporary's drop drops the other fields only
+  (`self.remove(bucket).0` in hashbrown dropped the returned `String` along with the tuple).
+- **M3 still failing:** `s03` and `s05` reach the closure of `Iterator::cmp`, left with inference variables: with
+  `I: IntoIterator<Item = Self::Item>`, `cmp_by`'s bound `F: FnMut(Self::Item, I::Item)` does not give the closure its
+  parameter types (with `I: Iterator<Item = ..>` it does).
 - **Not done:** `Box<dyn FnOnce>` calls (move out of the box, free it without dropping the contents), `call_once`
   vtable shims, partial moves (a struct partly moved, by a field or a struct update, is not dropped at all: the fields
   left in it leak instead of being dropped), phase-2 unwinding.

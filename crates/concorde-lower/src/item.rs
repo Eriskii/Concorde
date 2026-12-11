@@ -83,6 +83,7 @@ impl Fx<'_, '_, '_> {
         let def = key.def;
         let tb = cx.body_of(def)?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        fx.promote = matches!(fx.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
         let ret = fx.mono(tb.ret)?;
         fx.ret_ty = ret;
         let mut pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
@@ -156,6 +157,7 @@ impl Fx<'_, '_, '_> {
             (cx.body_of(key.def)?, key.args[0])
         };
         let mut fx = Fx::new(cx, m, fid, tb, key.args[1..].to_vec());
+        fx.promote = true;
         let ret = fx.nty(node)?;
         fx.ret_ty = ret;
         fx.incoming(&[], ret)?;

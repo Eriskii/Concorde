@@ -59,6 +59,71 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// A value was moved out of the place `p` that expression `n` names: out of a local (`note_move`), or out of a
+    /// temporary, whose drop then leaves that part out (`self.remove(bucket).0`).
+    pub fn note_move_at(&mut self, n: u32, p: Pl, size: u32) {
+        if self.root_local(n).is_some() {
+            self.note_move(n);
+        } else {
+            self.note_temp_move(p, size);
+        }
+    }
+
+    fn note_temp_move(&mut self, p: Pl, size: u32) {
+        let cands: Vec<DropEnt> = self
+            .temps
+            .iter()
+            .chain(self.scopes.iter().flatten())
+            .rev()
+            .filter(|e| e.pl.b == p.b && e.pl.off <= p.off && e.pl.meta.is_none())
+            .copied()
+            .collect();
+        let mut hit = None;
+        for e in cands {
+            let Ok(tl) = self.tl(e.ty) else { continue };
+            if p.off + size <= e.pl.off + tl.size {
+                hit = Some((e, tl.size));
+                break;
+            }
+        }
+        if let Some((e, esize)) = hit {
+            let (flag, rel) = (e.flag, p.off - e.pl.off);
+            if rel == 0 && size == esize {
+                // All of it: the temporary is moved.
+                let z = self.konst(TY_I8, 0);
+                self.b.copy(TY_I8, flag, z);
+            } else {
+                self.temp_moved.entry(flag).or_default().push((rel, size));
+            }
+        }
+    }
+
+    /// Drops the fields of the value at `pl` (of type `t`, at offset `rel` of the dropped value) that no range of
+    /// `moved` covers; a field a range lies inside is split in turn.
+    fn drop_unmoved(&mut self, pl: Pl, t: u32, rel: u32, moved: &[(u32, u32)]) -> R<()> {
+        let tl = self.tl(t)?;
+        if moved.iter().any(|&(o, n)| o <= rel && rel + tl.size <= o + n) {
+            return Ok(());
+        }
+        if !moved.iter().any(|&(o, n)| rel <= o && o + n <= rel + tl.size) {
+            return self.drop_value(pl, t);
+        }
+        // A part of this value was moved: it is a struct or tuple without a `Drop` impl (rustc forbids the move
+        // otherwise); drop its other fields.
+        let fs = match self.cx.kind_of(t) {
+            Kind::Adt(a) if a.variants.len() == 1 && !self.cx.has_drop_impl(t) => a.variants[0].clone(),
+            Kind::Tuple(v) | Kind::Closure(v) => v,
+            _ => return Ok(()),
+        };
+        for (fi, ft) in fs.into_iter().enumerate() {
+            if self.cx.needs_drop(ft) {
+                let off = self.field_off(&tl, 0, fi)?;
+                self.drop_unmoved(pl.at(off), ft, rel + off, moved)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_flag_for(&mut self, lhs: u32) {
         if self.nk(lhs) == k::E_PATH
             && let Some(v) = self.root_local(lhs)
@@ -104,7 +169,10 @@ impl Fx<'_, '_, '_> {
         self.b.jmp_z(e.flag, skip);
         let z = self.konst(TY_I8, 0);
         self.b.copy(TY_I8, e.flag, z);
-        self.drop_value(e.pl, e.ty)?;
+        match self.temp_moved.get(&e.flag).cloned() {
+            Some(moved) => self.drop_unmoved(e.pl, e.ty, 0, &moved)?,
+            None => self.drop_value(e.pl, e.ty)?,
+        }
         self.enter(skip);
         Ok(())
     }

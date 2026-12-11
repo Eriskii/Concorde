@@ -80,6 +80,10 @@ pub struct Big {
     pub span: String,
     /// Return addresses, innermost first (0 ends the list).
     pub frames: [usize; FRAMES],
+    /// The block's address (0 for mappings and Metal buffers), and for a growth that moved, the old one (so a trace
+    /// reader can tell which blocks are still live at the end).
+    pub addr: usize,
+    pub old_addr: usize,
 }
 
 pub const FRAMES: usize = 20;
@@ -180,7 +184,7 @@ fn add_live(delta: i64) {
 
 /// Records a large event (unless this thread is already recording one).
 #[inline(never)]
-fn record(kind: BigKind, bytes: usize, old: usize) {
+fn record(kind: BigKind, bytes: usize, old: usize, addr: usize, old_addr: usize) {
     if BUSY.try_with(|b| b.replace(true)).unwrap_or(true) {
         return;
     }
@@ -194,6 +198,8 @@ fn record(kind: BigKind, bytes: usize, old: usize) {
         old,
         span: crate::trace::current_quiet(),
         frames,
+        addr,
+        old_addr,
     };
     BIGS.lock().unwrap_or_else(|e| e.into_inner()).push(big);
     let _ = BUSY.try_with(|b| b.set(false));
@@ -232,7 +238,7 @@ fn walk_frames(out: &mut [usize; FRAMES]) {
 /// Records memory that does not come from the allocator (a mapping, a Metal buffer) when accounting is on.
 pub fn note_map(kind: BigKind, bytes: usize) {
     if enabled() && bytes >= BIG.load(Ordering::Relaxed) {
-        record(kind, bytes, 0);
+        record(kind, bytes, 0, 0, 0);
     }
 }
 
@@ -335,7 +341,7 @@ unsafe impl GlobalAlloc for Counting {
         let q = unsafe { realloc_routed(p, l, new) };
         let h = hooks();
         if h != READY {
-            on_realloc(h, q, l, new, q != p);
+            on_realloc(h, q, p, l, new);
         }
         q
     }
@@ -395,7 +401,7 @@ fn on_alloc(h: u8, p: *mut u8, l: Layout) {
     count(bytes, 0);
     add_live(bytes as i64);
     if bytes >= BIG.load(Ordering::Relaxed) {
-        record(BigKind::Alloc, bytes, 0);
+        record(BigKind::Alloc, bytes, 0, p as usize, 0);
     }
 }
 
@@ -411,13 +417,13 @@ fn on_free(h: u8, p: *mut u8, l: Layout) {
     let bytes = l.size();
     add_live(-(bytes as i64));
     if bytes >= BIG.load(Ordering::Relaxed) {
-        record(BigKind::Free, bytes, 0);
+        record(BigKind::Free, bytes, 0, p as usize, 0);
     }
 }
 
 #[cold]
-fn on_realloc(h: u8, q: *mut u8, l: Layout, new: usize, moved: bool) {
-    let old = l.size();
+fn on_realloc(h: u8, q: *mut u8, p: *mut u8, l: Layout, new: usize) {
+    let (old, moved) = (l.size(), q != p);
     if h & POISON != 0 && !q.is_null() && new > old {
         // SAFETY: as in `Layout::from_size_align` for the new size; `realloc` already checked it.
         let nl = unsafe { Layout::from_size_align_unchecked(new, l.align()) };
@@ -432,7 +438,7 @@ fn on_realloc(h: u8, q: *mut u8, l: Layout, new: usize, moved: bool) {
     count(new, if moved { old.min(new) } else { 0 });
     add_live(new as i64 - old as i64);
     if new > old && new >= BIG.load(Ordering::Relaxed) {
-        record(BigKind::Grow { moved }, new, old);
+        record(BigKind::Grow { moved }, new, old, q as usize, p as usize);
     }
 }
 
@@ -511,6 +517,63 @@ pub fn vm_resident() -> Vec<(u32, u64)> {
     }
     by_tag.sort_unstable();
     by_tag
+}
+
+/// A VM region of the process (`vm_region_list`).
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub start: u64,
+    pub end: u64,
+    /// The VM tag (`vm_resident`).
+    pub tag: u32,
+    pub resident: u64,
+    /// Anonymous memory private to this process (no pager behind it, not shared): what an allocator maps.
+    pub private_anon: bool,
+    /// `share_mode` and `external_pager` of `vm_region_extended_info`.
+    pub share_mode: u8,
+    pub pager: bool,
+}
+
+/// Every VM region of the process. Walks every region.
+pub fn vm_region_list() -> Vec<Region> {
+    let page = crate::page_size() as u64;
+    let mut out = vec![];
+    let mut addr = 0u64;
+    #[allow(deprecated)]
+    let task = unsafe { libc::mach_task_self() };
+    for _ in 0..1 << 20 {
+        let mut size: u64 = 0;
+        let mut info = RegionInfo::default();
+        let mut count = (std::mem::size_of::<RegionInfo>() / 4) as u32;
+        let mut obj: libc::mach_port_t = 0;
+        // SAFETY: plain Mach call on our own task.
+        let r = unsafe {
+            mach_vm_region(
+                task,
+                &mut addr,
+                &mut size,
+                VM_REGION_EXTENDED_INFO,
+                (&raw mut info).cast(),
+                &mut count,
+                &mut obj,
+            )
+        };
+        if r != 0 {
+            break;
+        }
+        out.push(Region {
+            start: addr,
+            end: addr + size,
+            tag: info.user_tag,
+            resident: info.pages_resident as u64 * page,
+            // SM_PRIVATE (2) or SM_EMPTY (3, nothing touched yet).
+            private_anon: info.external_pager == 0 && matches!(info.share_mode, 2 | 3),
+            share_mode: info.share_mode,
+            pager: info.external_pager != 0,
+        });
+        addr += size;
+    }
+    out
 }
 
 /// How many VM map entries the process has (each costs 8-20 us at exit, `docs/SPEED.md`). Walks every region.

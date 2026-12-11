@@ -37,10 +37,14 @@ const LOWER_SHARDS: usize = 16;
 const WAVE_NODES: usize = 4000;
 const WAVE_BODIES: usize = 64;
 
+/// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
+pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
     sc.total_ms = ms(t0);
+    TOTAL_NS.store(trace::uptime_ns(), Relaxed);
     if cfg.timings || (cfg.keep_going && r.is_err()) {
         sc.print(&cfg.file, r.as_ref().err());
     } else if sc.reach_stubs > 0 {

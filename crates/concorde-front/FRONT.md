@@ -195,6 +195,23 @@ traits with a method of one name in sibling blocks, an item using its block's `u
 probe set 5/5 -> 6/6). The std graph's typed results are unchanged (same `CONCORDE_BODY_HASH` hashes): its 27 block
 `use`s of traits never meet a second trait of the same method name.
 
+Front speed, measured but not changed (load average 4-9):
+- Load (eager, 12 threads; `bench_load run --eager`, temporary per-file timers): 20.5-23 ms. The end is one file:
+  core_arch's largest NEON file (562k tokens, 69k nodes) starts at 9.3-10.8 ms (level 4: core -> core_arch -> the
+  arch module -> neon -> the file) and takes 10.2 ms on one worker (lex 3.8, trees 0.7, token walk 1.3, parse 2.7,
+  analyze 1.4, place 0.3); the next three big files (373k, 275k, 197k tokens) end 2.7-5 ms earlier, then the symbol
+  merge and tables take about 1.5 ms. So load is the discovery chain (about 9.5 ms) plus one worker's serial pass
+  over that file. What would shorten it: cut the file's lex and parse into units on several workers (per-unit symbol
+  tables merged in file order, the arena stitched as the level-by-level loader's unit cuts already do for valid input),
+  or overlap its token walk with its parse (1.3 ms).
+- Item expansion (`CONCORDE_FRONT_ROUNDS=1`): round 0 about 20 ms (macro_rules 7-8 on the pool, builtins 1 serial,
+  derives 3.5 = parallel generation and a serial lex of the synthesized text, parse 6.5 on the pool, append and scan
+  1.7 serial), rounds 1.. about 5 ms, the expander start 2.2 ms. In a trace the driver thread spent 21 ms of user CPU
+  inside round 0's 28.8 ms with only 4-7 pool threads busy: the serial parts of each round are what remains.
+- The header pass on the critical path (about 6 ms wall: 2.2 ms queued before the GPU starts, 2.5-2.9 ms GPU, 1 ms on
+  the host): running it only on the 3,593 bodies its walk enters (of 54,142) left both its GPU time (the longest
+  threads, about 8k loop steps, dominate) and its wall time unchanged (7 interleaved runs), so it was not kept.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

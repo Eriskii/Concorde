@@ -249,27 +249,9 @@ impl Fx<'_, '_, '_> {
                     return Ok(V::Sc(self.konst(TY_I64, v as u64), TY_I64));
                 }
                 let (_, m) = self.ptr_parts(vals[0].0, vals[0].1)?;
-                let m = m.unwrap();
-                match self.cx.kind_of(t) {
-                    concorde_layout::tycx::Kind::Slice(e) => {
-                        let etl = self.tl(e)?;
-                        if name == "size_of_val" {
-                            let sz = self.konst(TY_I64, etl.size as u64);
-                            Ok(V::Sc(self.b.bin_new(OP_MUL, TY_I64, m, sz), TY_I64))
-                        } else {
-                            Ok(V::Sc(self.konst(TY_I64, etl.align as u64), TY_I64))
-                        }
-                    }
-                    concorde_layout::tycx::Kind::Str => {
-                        Ok(V::Sc(if name == "size_of_val" { m } else { self.konst(TY_I64, 1) }, TY_I64))
-                    }
-                    _ => {
-                        let slot = if name == "size_of_val" { 1 } else { 2 };
-                        let d = self.tmp(TY_I64);
-                        self.b.load(TY_I64, d, m, slot * 8);
-                        Ok(V::Sc(d, TY_I64))
-                    }
-                }
+                let m = m.ok_or("size_of_val of an unsized type through a thin pointer")?;
+                let (sz, al) = self.size_align_of_val(t, m)?;
+                Ok(V::Sc(if name == "size_of_val" { sz } else { al }, TY_I64))
             }
             // `ptr & mask`, keeping the pointer's metadata.
             "ptr_mask" => {

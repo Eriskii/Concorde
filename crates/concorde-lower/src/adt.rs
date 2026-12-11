@@ -140,6 +140,115 @@ impl Fx<'_, '_, '_> {
     pub fn field_pl(&mut self, pl: Pl, t: u32, vi: usize, fi: usize) -> R<Pl> {
         let tl = self.tl(t)?;
         let off = self.field_off(&tl, vi, fi)?;
+        // The unsized last field of a value behind a fat pointer: its offset is static unless its alignment comes from
+        // a vtable (a `dyn` tail, possibly inside nested structs). Then the layout's offset is the unadjusted one
+        // (`dyn` has alignment 1 there), rounded up at run time to the field's dynamic alignment, as rustc's
+        // `project_field` does.
+        if let Some(m) = pl.meta
+            && !tl.l.is_sized()
+            && let Ok(tys) = self.field_tys(t, vi)
+            && fi + 1 == tys.len()
+            && self.dyn_tail(tys[fi])
+        {
+            let (_, mut a) = self.size_align_of_val(tys[fi], m)?;
+            if let Some(p) = self.pack_of(t) {
+                a = self.umin(a, p);
+            }
+            let base = self.addr(pl);
+            let o = self.konst(TY_I64, off as u64);
+            let o = self.align_up(o, a);
+            let p = self.b.bin_new(OP_ADD, TY_I64, base, o);
+            return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None });
+        }
         Ok(pl.at(off))
+    }
+
+    /// Whether the unsized tail of `t` is a trait object (its alignment is known only from the vtable).
+    pub fn dyn_tail(&mut self, t: u32) -> bool {
+        let mut t = t;
+        for _ in 0..64 {
+            match self.cx.kind_of(t) {
+                Kind::Dyn => return true,
+                Kind::Adt(a) if a.variants.len() == 1 && !a.variants[0].is_empty() => {
+                    t = *a.variants[0].last().unwrap()
+                }
+                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// `repr(packed(N))` of an ADT type.
+    fn pack_of(&mut self, t: u32) -> Option<u64> {
+        match self.cx.kind_of(t) {
+            Kind::Adt(a) => a.repr.pack,
+            _ => None,
+        }
+    }
+
+    /// `min(a, n)` of an `I64` slot and a constant.
+    fn umin(&mut self, a: Slot, n: u64) -> Slot {
+        let d = self.b.slot(TY_I64);
+        self.b.copy(TY_I64, d, a);
+        let c = self.konst(TY_I64, n);
+        let done = self.b.new_block();
+        self.b.jmp_cmp(OP_JMP_ULT, TY_I64, a, c, done);
+        self.b.copy(TY_I64, d, c);
+        self.enter(done);
+        d
+    }
+
+    /// `(v + a - 1) & !(a - 1)` for a power of two `a` (`I64` slots).
+    fn align_up(&mut self, v: Slot, a: Slot) -> Slot {
+        let one = self.konst(TY_I64, 1);
+        let am1 = self.b.bin_new(OP_SUB, TY_I64, a, one);
+        let s = self.b.bin_new(OP_ADD, TY_I64, v, am1);
+        let mask = self.b.slot(TY_I64);
+        self.b.op(OP_NOT, TY_I64, 0, mask, am1, 0);
+        self.b.bin_new(OP_AND, TY_I64, s, mask)
+    }
+
+    /// rustc's `size_and_align_of_dst`: the size and alignment (`I64` slots) of a value of the unsized type `t` whose
+    /// pointer metadata is `meta` (a length or a vtable: drop, size, align). A struct or tuple with an unsized last
+    /// field is the field's unadjusted offset plus the field's own size, rounded up to the larger of the two
+    /// alignments (the field's capped by `repr(packed)`).
+    pub fn size_align_of_val(&mut self, t: u32, meta: Slot) -> R<(Slot, Slot)> {
+        match self.cx.kind_of(t) {
+            Kind::Slice(e) => {
+                let etl = self.tl(e)?;
+                let sz = self.konst(TY_I64, etl.size as u64);
+                Ok((self.b.bin_new(OP_MUL, TY_I64, meta, sz), self.konst(TY_I64, etl.align as u64)))
+            }
+            Kind::Str => Ok((meta, self.konst(TY_I64, 1))),
+            Kind::Dyn => {
+                let (s, a) = (self.tmp(TY_I64), self.tmp(TY_I64));
+                self.b.load(TY_I64, s, meta, 8);
+                self.b.load(TY_I64, a, meta, 16);
+                Ok((s, a))
+            }
+            Kind::Adt(_) | Kind::Tuple(_) => {
+                let tys = self.field_tys(t, 0)?;
+                let last = tys.len().checked_sub(1).ok_or("size_of_val of an unsized type without fields")?;
+                let tl = self.tl(t)?;
+                let off = self.field_off(&tl, 0, last)?;
+                let (us, mut ua) = self.size_align_of_val(tys[last], meta)?;
+                if let Some(p) = self.pack_of(t) {
+                    ua = self.umin(ua, p);
+                }
+                // max(the struct's static alignment, the field's)
+                let fa = self.b.slot(TY_I64);
+                let sa = self.konst(TY_I64, tl.align as u64);
+                self.b.copy(TY_I64, fa, sa);
+                let done = self.b.new_block();
+                self.b.jmp_cmp(OP_JMP_ULT, TY_I64, ua, sa, done);
+                self.b.copy(TY_I64, fa, ua);
+                self.enter(done);
+                let o = self.konst(TY_I64, off as u64);
+                let s = self.b.bin_new(OP_ADD, TY_I64, o, us);
+                Ok((self.align_up(s, fa), fa))
+            }
+            _ => Err(format!("size_of_val of {}", self.cx.show(t))),
+        }
     }
 }

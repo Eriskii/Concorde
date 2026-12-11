@@ -21,6 +21,9 @@ pub struct Cfg {
     pub dump_ir: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
+    /// The user crate's edition and extra `--cfg`s.
+    pub edition: u16,
+    pub cfgs: Vec<String>,
     pub threads: usize,
 }
 
@@ -75,7 +78,14 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // in the front (`Options::bodies`).
     opts.lazy = false;
     opts.bodies = true;
-    opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
+    opts.user = Some(UserCrate {
+        name,
+        root: abs.clone(),
+        edition: cfg.edition,
+        debug: true,
+        features: vec![],
+        cfgs: cfg.cfgs.clone(),
+    });
     let t = Instant::now();
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).

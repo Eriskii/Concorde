@@ -1,6 +1,7 @@
-//! `concorde build file.rs -o out [--timings]`: the whole crate graph the program links, compiled on every run (front
-//! half over the full std graph, every body parsed, resolved and type-checked, every non-generic function and every
-//! generic instance they need lowered, CPU code generator), ending in a signed Mach-O executable.
+//! `concorde build file.rs -o out [--timings] [--edition N] [--cfg NAME[="VALUE"]]...`: the whole crate graph the
+//! program links, compiled on every run (front half over the full std graph, every body parsed, resolved and
+//! type-checked, every non-generic function and every generic instance they need lowered, CPU code generator), ending
+//! in a signed Mach-O executable.
 //!
 //! `concorde scoreboard [file.rs]` builds `file.rs` (default: a std hello world) without stopping at the first failure
 //! and prints the scoreboard (`--timings` output): per-stage wall time, how many bodies got through each stage, the
@@ -34,7 +35,9 @@ fn default_threads() -> usize {
 const STD_HELLO: &str = "fn main() {\n    println!(\"hi\");\n}\n";
 
 fn usage() -> ! {
-    eprintln!("usage: concorde build file.rs -o out [--timings] | concorde scoreboard [file.rs] [-o out]");
+    eprintln!(
+        "usage: concorde build file.rs -o out [--timings] [--edition N] [--cfg SPEC]... | concorde scoreboard [file.rs] [-o out]"
+    );
     std::process::exit(2);
 }
 
@@ -47,12 +50,27 @@ fn main() {
     let mode = args.get(1).map(String::as_str).unwrap_or_else(|| usage());
     let file_arg = args.get(2).filter(|a| !a.starts_with('-')).cloned();
     let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
+    // The user crate's edition (rustc's `--edition`, default 2021 here) and extra `--cfg`s (`name` or `name="value"`).
+    let edition = match args.iter().position(|a| a == "--edition").and_then(|i| args.get(i + 1)) {
+        Some(e) => e.parse().unwrap_or_else(|_| usage()),
+        None => 2021,
+    };
+    let cfgs: Vec<String> = args
+        .windows(2)
+        .filter(|w| w[0] == "--cfg")
+        .map(|w| match w[1].split_once('=') {
+            Some((k, v)) => format!("{k}={}", v.trim_matches('"')),
+            None => w[1].clone(),
+        })
+        .collect();
     let mut cfg = pipeline::Cfg {
         file: String::new(),
         out: String::new(),
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
         keep_going: false,
+        edition,
+        cfgs,
         threads: std::env::var("CONCORDE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(default_threads),
     };
     // The directory `concorde scoreboard` writes its hello world to (removed at the end).

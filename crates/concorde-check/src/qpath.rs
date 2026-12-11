@@ -82,6 +82,29 @@ impl Chk<'_> {
     }
 
     /// `<T as Trait<A>>::Assoc` and `T::Assoc` as types.
+    /// `base::Name` for an associated type `Name` of a bound of `base` (or of the impl's trait): the projection,
+    /// normalized.
+    pub fn assoc_ty_on(&mut self, bi: usize, base: u32, name: u32) -> Option<u32> {
+        let owner = self.bi_def_chain(bi);
+        let (tr, targs) = self.find_bound_trait(bi, base, name, &owner)?;
+        let (item, iargs) = self.trait_item(tr, &targs, name, NS_TYPE, 0)?;
+        Some(self.assoc_alias(bi, item, &iargs))
+    }
+
+    /// The type an associated type path names: with known arguments, the projection normalized now (one on a type
+    /// parameter is rigid and stays itself, as rustc's lowering gives it, instead of a variable that an impl selection
+    /// could bind before its projection is solved: `<Self as SpecFromIter<T, I::IntoIter>>` took the specializing
+    /// impl's `IntoIter<T>`); else a variable with the projection queued (`norm_aliases`).
+    fn assoc_alias(&mut self, bi: usize, item: u32, iargs: &[u32]) -> u32 {
+        let al = self.s.tcx.alias(item, iargs);
+        if self.s.tcx.arg_flags(al) & concorde_ty::consts::tf::HAS_INFER == 0
+            && let Ok(t) = self.solve_proj(bi, item, iargs)
+        {
+            return t;
+        }
+        self.norm_aliases(bi, al)
+    }
+
     pub fn lower_assoc_path(&mut self, bi: usize, n: u32) -> u32 {
         let b = self.bodies[bi];
         let (base, name, tr_given): (u32, u32, Option<(u32, Vec<Option<u32>>)>) = if b.fl(n) & k::F_QSELF != 0 {
@@ -141,8 +164,7 @@ impl Chk<'_> {
             },
         };
         let Some((item, iargs)) = self.trait_item(tr, &targs, name, NS_TYPE, 0) else { return self.fail_ty(bi) };
-        let al = self.s.tcx.alias(item, &iargs);
-        self.norm_aliases(bi, al)
+        self.assoc_alias(bi, item, &iargs)
     }
 
     fn fail_ty(&mut self, bi: usize) -> u32 {

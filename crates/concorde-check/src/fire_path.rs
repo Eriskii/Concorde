@@ -48,23 +48,29 @@ impl Chk<'_> {
 
     pub fn fire_pathrel(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
-        let bi = p.body as usize;
+        self.pathrel(p.body as usize, p.node, (p.b == 1).then_some(p.a))
+    }
+
+    /// A type-relative path at global node `g` (an expression, or a pattern's associated const); `qself` is the
+    /// prefix type of `<T>::name`, lowered when the path was generated.
+    pub fn pathrel(&mut self, bi: usize, g: u32, qself: Option<u32>) -> Fire {
         let b = self.bodies[bi];
-        let g = p.node;
         let n = g - self.bi[bi].base;
         let (r, rest) = (b.res[n as usize], b.rest[n as usize] & 0xFF);
         let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
         let last = *segs.last().unwrap();
         let name = b.payload[last as usize];
-        if p.b == 1 {
-            // `<T>::name`: the prefix type was lowered when the path was generated.
-            return self.pathrel_on(bi, g, p.a, name, last);
+        if let Some(q) = qself {
+            return self.pathrel_on(bi, g, q, name, last);
         }
-        if rest > 1 {
+        if rest > 2 {
             self.unsupported(bi, "path with several type-relative segments");
             return Fire::Done;
         }
-        let prefix_seg = if rest == 1 && segs.len() >= 2 { Some(segs[segs.len() - 2]) } else { None };
+        // The segment of the resolved prefix (its generic arguments); with two type-relative segments the first is an
+        // associated type of the prefix (`Self::Int::ZERO`).
+        let prefix_seg =
+            if rest >= 1 && segs.len() > rest as usize { Some(segs[segs.len() - 1 - rest as usize]) } else { None };
         // Trait path: `Trait::method`.
         if res::class(r) == res::DEF && self.w.kind(res::payload(r)) == dk::TRAIT && rest == 1 {
             let tr = res::payload(r);
@@ -99,7 +105,7 @@ impl Chk<'_> {
                 return Fire::Done;
             }
         }
-        if rest != 1 && res::class(r) != res::SELF_CTOR {
+        if rest == 0 && res::class(r) != res::SELF_CTOR {
             self.unsupported(bi, "type-relative path shape");
             return Fire::Done;
         }
@@ -150,6 +156,18 @@ impl Chk<'_> {
                 self.unsupported(bi, "type-relative prefix");
                 return Fire::Done;
             }
+        };
+        let s = if rest == 2 {
+            let mid = b.payload[segs[segs.len() - 2] as usize];
+            match self.assoc_ty_on(bi, s, mid) {
+                Some(t) => t,
+                None => {
+                    self.unsupported(bi, "associated type in a type-relative path");
+                    return Fire::Done;
+                }
+            }
+        } else {
+            s
         };
         self.pathrel_on(bi, g, s, name, last)
     }

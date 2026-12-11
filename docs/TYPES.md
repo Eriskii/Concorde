@@ -367,6 +367,19 @@ answers the item rules see.
    `gen_struct`; capture analysis `capture_expr.rs`, `struct_expr`): the base's type unifies with the literal's. Every
    `E_PATH` child was taken for the struct's path, so `S { left: root, ..split }` left `split` out (the lowering copied
    nothing from it either: BTreeMap's root split pushed an edge of height 0). Kernel: `rules::gen` for `E_STRUCT`.
+11. **A value path with two type-relative segments** (`Self::Int::ZERO`, `fire_path.rs`, `pathrel`): the first is an
+   associated type of the prefix (`qpath.rs`, `assoc_ty_on`: the bound providing it, as for `T::Assoc` in types), the
+   second is looked up on that type like a one-segment path (was unsupported).
+12. **A type-relative path in a pattern** (`Self::EXPONENT_MASK` in `f64::classify`, `fire_pat.rs`): typed and recorded
+   in `callee` by the same `pathrel` as the expression, its type unified with the matched type (was unsupported; the
+   lowering takes the def from `callee` when the path has type-relative segments).
+13. **An associated type path whose arguments are known is normalized when it is lowered** (`qpath.rs`,
+   `assoc_alias`; was always a variable plus a queued projection): one on a type parameter stays the rigid alias. The
+   variable of `<Self as SpecFromIter<T, I::IntoIter>>::from_iter` was bound by the trait selection first, through the
+   specializing `impl SpecFromIter<T, IntoIter<T>>`, so every `collect()` into a `Vec` took the `vec::IntoIter` path.
+   Oracle: `vec::{impl#17}::from_iter` now matches; `FloatExt::integer_decode` (unsupported before rule 11) is now
+   compared and shows 13 semantic mismatches of an older gap: `<<Self as Float>::Int as BitAnd>::Output` is not
+   normalized through the associated type's own bounds (`type Int: Integer`), which rustc does.
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

@@ -322,9 +322,16 @@ impl Fx<'_, '_, '_> {
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
+        // (Methods of the traits in `core::intrinsics`, `bounds::FloatPrimitive::to_bits`, are not intrinsics.)
         if let Some(name) = path.strip_prefix("core::intrinsics::").or_else(|| path.strip_prefix("alloc::intrinsics::"))
+            && !matches!(w.kind(w.parent(def)), dk::TRAIT | dk::IMPL)
         {
-            return self.intrinsic(name, &args, vals, ret);
+            // An intrinsic without bespoke lowering that has a fallback body (`fabs`: `from_bits(to_bits() & !SIGN)`) is
+            // that body, called like any fn.
+            match self.intrinsic(name, &args, vals.clone(), ret) {
+                Err(e) if e.ends_with("is not supported yet") && self.cx.body_of(def).is_ok() => {}
+                r => return r,
+            }
         }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {

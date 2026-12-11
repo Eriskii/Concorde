@@ -142,6 +142,16 @@ impl Chk<'_> {
             k::PAT_TUPLE_STRUCT | k::PAT_STRUCT | k::PAT_PATH | k::PAT_IDENT => {
                 let d = match path_def.or_else(|| path_def_of(b, &kids, n)) {
                     Some(d) => d,
+                    // A type-relative path: an associated const (`Self::EXPONENT_MASK`) or a unit variant through an
+                    // alias, typed and recorded (`callee`) like the expression.
+                    None if kd == k::PAT_PATH && b.rest[n as usize] & 0xFF != 0 => {
+                        let f = self.pathrel(bi, g, None);
+                        if matches!(f, Fire::Done) {
+                            let tg = self.ty[g as usize];
+                            self.unify(pt, tg);
+                        }
+                        return f;
+                    }
                     None => {
                         self.unsupported(bi, "pattern path");
                         return Fire::Done;

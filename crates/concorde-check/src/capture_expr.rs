@@ -91,19 +91,14 @@ impl Vis<'_, '_> {
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
         let base = if b.fl(n) & k::F_HAS_BASE != 0 { kids.last().copied() } else { None };
         for &c in kids {
-            if Some(c) == base {
+            if Some(c) == base || b.kind[c as usize] != k::E_FIELD_INIT {
                 continue;
             }
-            match b.kind[c as usize] {
-                k::E_FIELD_INIT => {
-                    named.push(b.payload[c as usize]);
-                    if b.fl(c) & k::F_FI_SHORTHAND != 0 {
-                        self.consume(c);
-                    } else if let Some(&v) = b.kids(c).first() {
-                        self.consume(v);
-                    }
-                }
-                _ => {}
+            named.push(b.payload[c as usize]);
+            if b.fl(c) & k::F_FI_SHORTHAND != 0 {
+                self.consume(c);
+            } else if let Some(&v) = b.kids(c).first() {
+                self.consume(v);
             }
         }
         let Some(base) = base else { return };

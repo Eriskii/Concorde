@@ -276,6 +276,14 @@ impl Fx<'_, '_, '_> {
             }
             Adj::Unsize => {
                 let target = self.tb.coerce_to.get(&n).copied();
+                // An array value (`[1, 2].iter()`) is unsized in a temporary.
+                let st = match st {
+                    St::Vl(_, t) if self.cx.tkind(t) == tk::ARRAY => {
+                        let (pl, t) = self.into_place(st)?;
+                        St::P(pl, t)
+                    }
+                    s => s,
+                };
                 match st {
                     St::P(pl, t) if self.cx.tkind(t) == tk::ARRAY => {
                         let (et, len) = self.array_parts(t)?;

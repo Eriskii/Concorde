@@ -33,8 +33,12 @@ jobs, a soak test, swap full at times), so wall numbers are noisy; the lowering 
 - Lowering rounds as tasks taken by any free thread, the merge planned as shards finish, the merged module's pages
   faulted in during the rounds, the ADT table shared, functions named on demand (`Stats::what`, `Stats::name`), root
   blocks of 64 (`8b6e6b0`).
-- The check's results moved in and the session filled on threads (`typed_run.rs` `move_bodies_in`,
+- The check's results moved in and the session filled on threads (`3b2f621`, `typed_run.rs` `move_bodies_in`,
   `Session::fill_on`).
+- The merge takes a block's merged id from its run of kept functions (`64981c3`; no per-block table on the driver).
+
+A/B against main at load 13-18 (9 interleaved runs, medians): total 489.5 -> 465.5 ms, bodies prep 47.2 -> 24.4, check
+71.0 -> 83.9 (it starts earlier), lower 79.0 -> 73.5; three more A/Bs at higher load in SPEED.md.
 
 M1 30/30, M2 18/18, M3 5/9 after each (lone failures with no stderr under load, `rustc` failing or a 4 ms SIGBUS
 before `main`, passed on rerun). Lower at or below 30 ms was not reached: the shard CPU critical path is 42-45 ms at

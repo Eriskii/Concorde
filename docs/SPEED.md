@@ -237,6 +237,20 @@ system inside each span, which load inflates but does not reorder) and checked w
 - Std hello now takes 9 rounds (5,140 3,497 2,547 1,867 1,508 1,181 990 instances, then the free round with 959 asks)
   since prog's last merge.
 
+Interleaved A/B runs against main (5c5a5ba), whole fifth round, medians (bodies prep / type check / lower, ms):
+
+| load | runs | main | this branch |
+| --- | ---: | --- | --- |
+| about 60 | 7 | 58.9 / 87.3 / 105.1 | 41.0 / 108.0 / 96.6 |
+| 30-65 | 9 | 56.6 / 82.2 / 96.0 | 33.2 / 96.3 / 90.5 |
+| 13-18 | 9 | 47.2 / 71.0 / 79.0 (total 489.5) | 24.4 / 83.9 / 73.5 (total 465.5) |
+| 18-24 | 11 | 54.2 / 82.6 / 87.1 | 31.6 / 88.4 / 81.2 |
+
+Prep + check gains 9-17 ms when some core is idle (none at load 60); lower 6-9%. One traced run at a calmer moment
+(load 15; front 179 ms, total 351.5): bodies prep 20.2, check 63.5, lower 52.2 = start and partition 0.6, setup
+(beside round 0), round 0 19.7 (busiest shard 19.6 against a 16.6 mean), rounds 1-7 19.1 with their deals, the free
+round 5.5 (5.5 against 2.1), keys 0.3, merge plan 3.1, merge write 1.8, replay and the rest 2.
+
 Where lower stands (CPU, from the traces): round 0 is about 260-290 ms of shard CPU at load (16-18 ms a shard), the
 rounds 1-7 about 230 ms summed with 1-4.5 ms per shard each, the free round 2.5-3 ms mean against 6-12 ms for the
 busiest shard. Lower at or below 30 ms wall was not reached or verifiable at this load: the critical path of shard CPU

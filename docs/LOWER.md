@@ -322,8 +322,8 @@ type the oracle's mono items use. Add it.
   boxed }`, `{ box ref mut boxed }`), so the GPU body parser on that form is the prime suspect; contention is not ruled
   out (two other agents' GPU processes were queued on the lock). No GPU work of this agent since. The sweep skips the
   case (`GPU_TRIPPED`) until the cause is found; the 968 cases after it have not run.
-- **The 628 failures by root cause** (grouped from each case's first build error, panic message or stub, and its test
-  directory; owner in brackets where it is not lowering):
+- **The 628 failures of the baseline by root cause** (grouped from each case's first build error, panic message or
+  stub, and its test directory; owner in brackets where it is not lowering; round 2 below):
   - 109 [checker] constructs it does not type: `extern crate test` and `extern crate libc` paths (libtest is not in
     the crate graph [load], 16), box and deref patterns 11, method probe gaps 11, `for<'a>` binders 8, `cfg_version!`
     / `env!` forms left unexpanded [expand] 8, `dyn Tr + 'a` 7, associated bindings of `dyn` 6, ...
@@ -351,20 +351,40 @@ type the oracle's mono items use. Add it.
   - 10 `builtin # offset_of`; 9 unsizing of user structs and `RcInner`/`ArcInner`; 7 wrong stdout (closure capture
     precision, `stringify!` spacing [front], never-type fallback of edition 2024, temporary lifetime extension); 3
     float `%`, 3 `-<literal>` overflow checks (patch below); 3 timeouts.
-- **Written, not verified** (no GPU after the tripwire, so no build ran them; uncommitted in this worktree and saved
-  as `scratchpad/prog-m4-unverified.patch`; regression programs `tests/m4/f01`-`f05`, outputs checked against rustc
-  only):
-  - `-<integer literal>` folded to one constant without an overflow check (rustc's THIR `Literal { neg: true }`).
-  - Float `%` as `fmod`/`fmodf`; the float intrinsics without fallback bodies (`sqrt`, `powi`, `fma`, `floor`, `ceil`,
-    `trunc`, `round`, `round_ties_even`) as libSystem calls.
-  - `volatile_copy_memory` / `volatile_copy_nonoverlapping_memory` take `(dst, src, n)` (they were lowered as
-    `copy`'s `(src, dst, n)`: a copy the wrong way), `volatile_set_memory`.
-  - Unsized structs: `size_of_val` / `align_of_val` follow rustc's `size_and_align_of_dst` (a struct with a slice
-    tail read its length as a vtable pointer), and a `dyn` tail field's offset is rounded up to the vtable's
-    alignment (`field_pl`; field expressions now go through it).
-  - Const patterns of aggregate and reference types call `PartialEq::eq` (structural-match types derive it, so it
-    is the value comparison rustc's const-to-pattern makes); float consts compare with `==`; byte string literal
-    patterns against `&[u8; N]` / `&[u8]`; a scrutinee of type `!` tests nothing.
+- **Round 2 (2026-12-11, "prog"): the patch verified and committed, more root causes fixed.** Regression programs
+  `crates/concorde-driver/tests/m4/f01`-`f09` (`run_m4.py`, rustc against `concorde build`), 9/9.
+  - The patch (f01-f05): `-<integer literal>` folded to one constant without an overflow check (rustc's THIR
+    `Literal { neg: true }`); float `%` as `fmod`/`fmodf` and the float intrinsics without fallback bodies (`sqrt`,
+    `powi`, `fma`, `floor`, `ceil`, `trunc`, `round`, `round_ties_even`) as libSystem calls; `volatile_copy_memory` /
+    `volatile_copy_nonoverlapping_memory` take `(dst, src, n)` (they copied the wrong way), `volatile_set_memory`;
+    `size_of_val` / `align_of_val` follow rustc's `size_and_align_of_dst` (a struct with a slice tail read its length
+    as a vtable pointer) and a `dyn` tail field's offset is rounded up to the vtable's alignment (`field_pl`); const
+    patterns of aggregate and reference types call `PartialEq::eq`, float consts compare with `==`, byte string
+    patterns against `&[u8; N]` / `&[u8]`, a scrutinee of type `!` tests nothing. Rerun of the 65 cases these
+    touch: 31 pass (were 0): 15 const patterns, 4 byte-string / literal patterns, 5 `dyn`-tail and packed crashes, 3
+    `-<literal>`, 2 float `%`, 2 volatile.
+  - Unsizing of user structs (f03, f06; `TYPES.md` rules 22-24): the checker records `&S<A16>` to `&S<dyn Tr>`
+    (and behind `Box`/`Rc`) as an unsizing, `unsize_meta` takes the metadata of the struct tails (`RcInner<[T; N]>`
+    to `RcInner<[T]>`), a source with inference variables gets the object's trait as an obligation, and `dyn Send`
+    (no principal) has a vtable and no object candidates. The 10 cases: 5 pass; `rc-trait-object-double-drop` and
+    `coerce-trait-object-removes-send-bound` built by hand pass after the later fixes (not rerun in the sweep).
+  - Found on the `Command` path (every process test stubbed `ProgramKind::new` or `<*mut T>::cast`) and fixed, each
+    with a regression program (f07-f09; `TYPES.md` rules 25-30): `Self::A` as a value and `Self::B(n)`,
+    `Self { .. }`, `Self(..)` patterns; field access skips fields not visible at the site and `.0` names only
+    tuple-struct fields (`g.1` on a `DropGuard` took its closure field: `read_to_string` was a stub); a closure
+    calling a slice method on a captured array borrows it (`read_output`'s `poll` wrote a copy and spun); shorthand
+    field inits naming items (`io::Error::from_raw_os_error`); tuple elements coerce to an expected tuple's
+    (`env::args`' `argv.cast()`); C-variadic calls pass the variadic part on the stack (`fcntl(fd, F_SETFL, flags)`
+    got garbage, so `set_nonblocking` failed). `Command::new(..).output()` now matches rustc.
+  - **Count: 1,614 pass of 3,411 counted (47.3%; was 1,576), 73.3% of the 2,203 attempted.** Measured from reruns of
+    the cases each fix touches; the passing cases were not rerun (M1-M4 and the oracle were the regression gates).
+- **Second GPU trip (2026-12-11 06:58):** a rerun of the 590 attempted failures stopped at case 91,
+  `tests/ui/binding/pat-ranges.rs` (build 5.2 s: a GPU wait over `CONCORDE_GPU_ABORT_MS`; pid 27464, unix time
+  1796990292). Range patterns with `...` and path bounds (`NUM1 ... m::NUM2`, `::NUM1 ... ::m::NUM2`), edition 2015;
+  in the baseline its build had failed after 199 ms without an error line, which should have kept it out of the
+  rerun. Skipped as `GPU_TRIPPED`. The 91 decided outcomes are merged into `m4-base`; the other 499 keep their
+  earlier outcomes, so the fixes of rules 25-30 are not yet reflected in the count (13 `<*mut T>::cast` stubs in
+  the summary are such stale outcomes).
 
 ## Intrinsics, shims and runtime pieces
 

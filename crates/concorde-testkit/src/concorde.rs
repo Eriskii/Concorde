@@ -190,6 +190,10 @@ const GPU_TRIPPED: &[&str] = &[
     // 2026-12-10 23:26:37, build 5.2 s: a GPU wait over CONCORDE_GPU_ABORT_MS. The file's novelty is `box` field
     // patterns in shorthand form (`E::StructVar { box boxed }`).
     "tests/ui/pattern/match-struct-var-having-boxed-field.rs",
+    // 2026-12-11 06:58, build 5.2 s (a rerun of the failing cases): a GPU wait over CONCORDE_GPU_ABORT_MS. Range
+    // patterns with `...` and paths as bounds (`NUM1 ... m::NUM2`, `::NUM1 ... ::m::NUM2`, edition 2015); in the
+    // baseline its build failed after 199 ms without an error line.
+    "tests/ui/binding/pat-ranges.rs",
 ];
 
 /// C libraries every Concorde executable links anyway (libSystem holds them).

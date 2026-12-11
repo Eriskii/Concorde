@@ -18,7 +18,8 @@ agents, so every number says what the load was.
   summed wall, longest, user and system ms); GPU buffers per committing span.
 - Spans exist for every driver stage, the front's stages and body step, the boot thread (device, library compiles,
   pipelines), pool jobs, check workers and chunks, the import, lowering shards (setup, drain, keys), phase A, the
-  merge, codegen. `CONCORDE_POOL_SPIN_US` sets how long idle pool workers spin (default 20 ms; spinning counts as CPU).
+  merge, codegen. `CONCORDE_POOL_SPIN_US` sets how long idle pool workers spin before they park (default 0, park at
+  once; before 2026-12-10 night 20 ms of yielding; spinning counts as CPU).
 - `CONCORDE_MEM=1` with `CONCORDE_TRACE` adds memory accounting (`concorde_cpu::mem`): allocation calls, bytes and
   bytes moved by `realloc` per span, every allocation, growth, free, mapping and Metal buffer of at least
   `CONCORDE_MEM_BIG` bytes (1 MiB) with its span and return addresses, resident memory by VM tag at the end (with
@@ -347,7 +348,7 @@ Metal buffers 565 MB.
 
 | step | what | effect |
 | --- | --- | --- |
-| process allocator, large blocks | `concorde_cpu::mem::Counting` is the driver's global allocator. Blocks of at least 256 KiB get their own mapping reserved 8x larger (`concorde_cpu::big`): `realloc` within it records the size; freed blocks (up to 1 GiB) are reused; reused or regrown blocks read as zero until written, like fresh mappings | 0 bytes moved by `realloc` (was 0.49 GiB); splice 12.5 -> 9.4 ms; total 388 -> 357 ms (load 8) |
+| process allocator, large blocks | `concorde_cpu::mem::Counting` is the driver's global allocator. Blocks of at least 256 KiB get their own mapping reserved 8x larger (`concorde_cpu::big`): `realloc` within it records the size; freed blocks (up to 1 GiB) are reused (cleared only for `alloc_zeroed`, since 2026-12-10 night) | 0 bytes moved by `realloc` (was 0.49 GiB); splice 12.5 -> 9.4 ms; total 388 -> 357 ms (load 8) |
 | adapt without the copy | `Loaded::take_columns` hands each loader column's mapping to the allocator (`Col::into_vec`, `big::adopt`); the expander appends in place | adapt 4.8-5.5 -> 2.3 ms, 10.3k -> 2.4k faults |
 | small blocks | at most 32 KiB: per-thread free lists in 40 size classes over 1 MiB chunks (`concorde_cpu::small`), 3-5 ns per allocation and free against 17-28 ns for the system allocator; a thread that ends hands its lists to a depot | user time 2.9 -> 2.2 s; check 66 -> 57, lower 56 -> 50, bodies prep 40 -> 30 ms |
 | flat interner copies | `Tcx::lmap` maps a list's 64-bit hash to its pool id (chain on collision) instead of a `Vec<u32>` key per list | copies of the interner are two flat tables; part of the bodies prep and check gains above |
@@ -404,6 +405,35 @@ the previous memory agent had seen one in 490. They come from outside the proces
   does), from a shell (`scratchpad/m2/soak.sh`), or with a Python that is not an app bundle (uv's standalone CPython,
   which the daemon leaves alone); or have ErisMacShell leave Python out (the user's call: their app, root to reinstall).
 
+### Idle workers and zeroing (2026-12-10 night)
+
+- **Idle pool workers park right after a job** (`concorde_cpu::Pool`; `PoolConfig::spin` defaults to zero, and the
+  loader's pool no longer asks for 500 us). They used to spin 20 ms, yielding after 256 pauses: the yields were the
+  system calls behind 40-50% of the process's system time. Spinning without yields is worse, not better: several pools
+  are idle at any time and their spinners take cores from the threads at work. Same binary, `CONCORDE_POOL_SPIN_US`,
+  interleaved, medians of 7, load 20 (ms; user and system in s):
+
+  | | old pool (20 ms, yields) | spin 0 | 50 us | 300 us | 2 ms |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | scoreboard total | 367.8 | 366.0 | 379.9 | 420.9 | 689.0 |
+  | external wall | 404.5 | 406.7 | 425.4 | 461.8 | 728.1 |
+  | front | 193.0 | 194.6 | 202.9 | 244.2 | 514.2 |
+  | user | 1.82 | 1.68 | 1.81 | 2.31 | 5.36 |
+  | system | 1.12 | 0.61 | 0.59 | 0.65 | 0.65 |
+
+  In a trace, idle workers' system time went from 531 to 16 ms; waits at barriers inside jobs grew from 69 to 149 ms
+  (the first barrier of a job now waits for parked workers to wake).
+- **Reused large blocks are cleared only for `alloc_zeroed`** (`concorde_cpu::big::alloc`), and growth in place
+  clears nothing: that was 405-422 MB of memset per std build. With `CONCORDE_ALLOC_POISON=2` (every fresh byte of
+  every block 0xA5, freed blocks 0x5A) std hello and all 48 M1 and M2 programs build byte-identical to the plain
+  build, so nothing relies on fresh memory reading as zero.
+- **Small-block chunks are 8 MiB** (347 mappings at the end of a build instead of 650; 1,109 VM regions in all).
+
+The three together, against the binary before them (fb68e0d), interleaved, medians of 11, load 18: scoreboard total
+339.7 -> 341.4 ms, external wall 379.4 -> 377.0 (both within noise), user 1.75 -> 1.59 s, system 1.27 -> 0.58 s.
+Note that the front's time includes waiting for the cross-process GPU lock, so A/B runs while other agents use the GPU
+are noise (one set of 9 at load 19 had every front near 670 ms).
+
 ### Measured facts for the next steps
 
 - **Exit costs about 7.5 ms per GB of resident anonymous memory plus 8-20 us per VM map entry** (a C program that maps,
@@ -433,11 +463,12 @@ the previous memory agent had seen one in 490. They come from outside the proces
 3. **One shared interner.** Every checker worker, lowering shard and env builder copies the interner (now flat). A
    read-only base shared by all, with per-thread overflow ids (SPEED item 6), removes the copies and lets check and
    lower overlap.
-4. **Exit.** Cap the large-block cache at 256 MB or release it after lowering; bigger small-block chunks (8 MiB: 80
-   mappings instead of 656); release the front's dead memory on a helper thread while lowering runs.
-5. **Idle workers** (not memory, but 40-50% of the system time): the pools spin 20 ms with `yield` after every job;
-   parking after a few hundred microseconds would free those cores for the other agents' processes and for our own
-   threads on a loaded machine.
+4. **Exit.** Bigger small-block chunks are done (8 MiB: 347 mappings instead of 650; each new thread still maps one,
+   and scoped threads are many). The large-block cache is nearly empty when lowering ends (releasing it then unmapped
+   23 blocks and changed nothing measurable), so capping or releasing it is not worth doing: the 490 MB of large
+   blocks resident at the end are live (the forgotten world and module). What remains is releasing the front's dead
+   memory on a helper thread while lowering runs (it needs owners outside this area to drop or hand over their data).
+5. **Idle workers**: done (park at once, "Idle workers and zeroing" below).
 
 ## Pending (written, not verified: the GPU tripwire was set at 19:05 by another agent's process)
 
@@ -466,5 +497,4 @@ std hello bytes identical to the rounds commit over several runs, M1/M2 not reru
   copy (5 ms of page faults); the loader's level barrier (23 ms).
 - **prog / lowering internals:** the `extern "unadjusted"` stub (done, one match arm in `call.rs`); phase A's static
   order as a property of the merged module, so phase A can go.
-- **concorde-cpu pools:** idle spinning (20 ms, three pools) burns 13-17 cores in the front's serial sections; no wall
-  change measured, but it is power and noise for everything else.
+- **concorde-cpu pools:** idle workers park at once now (system time halved, no wall change).

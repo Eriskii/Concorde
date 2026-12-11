@@ -1,5 +1,5 @@
 //! Small blocks of the process allocator (`crate::mem::Counting`): allocations of at most [`MAX`] bytes (alignment at
-//! most 16) come from per-thread free lists by size class, refilled from 1 MiB chunks of fresh memory carved by a
+//! most 16) come from per-thread free lists by size class, refilled from 8 MiB chunks of fresh memory carved by a
 //! per-thread bump pointer. Freeing pushes the block onto the freeing thread's list of its class (the class follows
 //! from the size, which Rust passes to `dealloc`, so blocks need no header).
 //!
@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 pub const MAX: usize = 32 << 10;
 /// Size classes: 16-byte steps up to 128, then four per power of two up to `MAX`.
 const CLASSES: usize = 40;
-/// Fresh memory comes in chunks of this size, one mapping each (so that threads fault them in in parallel).
-const CHUNK: usize = 1 << 20;
+/// Fresh memory comes in chunks of this size, one mapping each (so that threads fault them in in parallel). Untouched
+/// pages cost nothing, but every mapping costs 8-20 us when the process is torn down (`docs/SPEED.md`): 1 MiB chunks
+/// were about 650 mappings per std build.
+const CHUNK: usize = 8 << 20;
 /// The VM tag of the chunks (`VM_MEMORY_APPLICATION_SPECIFIC_3`).
 pub const TAG: i32 = 242;
 

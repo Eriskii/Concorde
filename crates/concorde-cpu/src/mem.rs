@@ -117,7 +117,7 @@ fn init() -> u8 {
     let on = !v.is_null() && unsafe { !libc::getenv(c"CONCORDE_TRACE".as_ptr()).is_null() };
     // `CONCORDE_ALLOC_POISON=1`: fresh small and medium allocations hold `POISON_FRESH` instead of what was there,
     // freed ones `POISON_FREED` (a debugging aid for code that reads memory it never wrote, or after freeing it);
-    // `=2` also large blocks (which otherwise read as zero until written, see `crate::big::alloc`).
+    // `=2` also large blocks (fresh ones are fresh mappings, reused ones hold their last owner's bytes).
     let p = unsafe { libc::getenv(c"CONCORDE_ALLOC_POISON".as_ptr()) };
     let poison = if p.is_null() {
         0
@@ -502,6 +502,20 @@ pub fn vm_resident() -> Vec<(u32, u64)> {
     }
     by_tag.sort_unstable();
     by_tag
+}
+
+/// How many VM map entries the process has (each costs 8-20 us at exit, `docs/SPEED.md`). Walks every region.
+pub fn vm_regions() -> usize {
+    let mut n = 0;
+    let mut addr = 0u64;
+    while let Some((_, end, _, _)) = region_at(addr) {
+        n += 1;
+        addr = end;
+        if n > 1 << 20 {
+            break;
+        }
+    }
+    n
 }
 
 /// The VM region at or above `addr`: `(start, end, protection, VM tag)` (a crash report's description of an address).

@@ -2,7 +2,7 @@
 //!
 //! One job runs on all threads at once (the caller is worker 0), with phases separated by barriers, so the cost of
 //! waking threads is paid once per job. Spawn the pool at process start (it overlaps file I/O) and keep it: idle
-//! workers spin for [`PoolConfig::spin`] after a job (back-to-back stages see no wake-up latency), then park.
+//! workers spin for [`PoolConfig::spin`] after a job (by default barely at all), then park until the next one.
 //!
 //! - Threads start in a tree (each starts two more), so a fresh process gets all its workers in a few spawn
 //!   latencies and the calling thread pays for two spawns, not seventeen (`std::thread::scope` would spawn them per
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use crate::barrier::{Barrier, idle_spin, spin_or_yield};
+use crate::barrier::{Barrier, spin_or_yield};
 use crate::qos::Qos;
 
 type Job = dyn Fn(usize) + Sync;
@@ -53,13 +53,15 @@ impl Default for PoolConfig {
     }
 }
 
-/// How long idle workers spin: 20 ms, or `CONCORDE_POOL_SPIN_US` microseconds (measurements: idle spinning counts as
-/// CPU time in the timeline, `trace`).
+/// How long idle workers spin before they park: not at all (about 64 pauses), or `CONCORDE_POOL_SPIN_US`
+/// microseconds. Measured on std hello (`docs/SPEED.md`, "Memory"): parking at once costs no wall time against the old
+/// 20 ms of yielding and halves the process's system time; spinning longer only takes cores from the threads at work
+/// (several pools are idle at any time): 2 ms of spinning made the front 2.6 times slower.
 fn default_spin() -> Duration {
     static SPIN: OnceLock<Duration> = OnceLock::new();
     *SPIN.get_or_init(|| {
         let us = std::env::var("CONCORDE_POOL_SPIN_US").ok().and_then(|v| v.parse().ok());
-        us.map_or(Duration::from_millis(20), Duration::from_micros)
+        us.map_or(Duration::ZERO, Duration::from_micros)
     })
 }
 
@@ -256,8 +258,11 @@ fn worker(s: Arc<Shared>, id: usize) {
         if s.shutdown.load(Ordering::Relaxed) {
             return;
         }
-        if spins < 4096 || idle_since.elapsed() < s.cfg.spin {
-            idle_spin(&mut spins);
+        // Spin (CPU pauses only: a yield is a system call, and yielding idle workers were 40-50% of the process's
+        // system time) for `spin`, reading the clock every 64 pauses, then park.
+        spins = spins.wrapping_add(1);
+        if !spins.is_multiple_of(64) || idle_since.elapsed() < s.cfg.spin {
+            std::hint::spin_loop();
         } else {
             // Dekker-style handshake with `broadcast`: announce parking, then re-check before sleeping. The
             // timeout is only a safety net.

@@ -7,7 +7,7 @@
 //!   one, copying it and faulting in the new pages: 0.5 GB moved per std build);
 //! - **freed blocks are reused within the build**: up to [`CACHE_BYTES`] of freed blocks keep their resident pages
 //!   for the next allocation that fits, instead of going back to the kernel and being zero-filled again (their dirty
-//!   part is cleared: large blocks read as zero until written, like fresh mappings, see [`alloc`]);
+//!   part is cleared only for `alloc_zeroed`, see [`alloc`]);
 //! - the blocks carry their own VM tag (241), so `crate::mem::vm_resident` tells them apart.
 //!
 //! The table of live blocks and the cache are fixed arrays behind one lock (`crate::lock`: no allocation inside the
@@ -215,13 +215,14 @@ fn unmap(b: Block) {
     unsafe { libc::munmap(b.addr as *mut libc::c_void, b.reserved) };
 }
 
-/// A block of at least `size` bytes, zero-filled, or null (the caller asks the system allocator).
+/// A block of at least `size` bytes (zero-filled if `zeroed`), or null (the caller asks the system allocator).
 ///
-/// Every byte of a large block reads as zero until written, as in a fresh mapping, also when the block is reused or
-/// grows in place: code that reserves a large `Vec`, sets its length and fills it in parallel may rely on the gaps
-/// being zero (it does with the system allocator, whose large blocks are fresh mappings), so a reused block's dirty
-/// part is cleared (a memset is far cheaper than the page faults it saves).
-pub fn alloc(size: usize, _zeroed: bool) -> *mut u8 {
+/// A fresh block is a fresh mapping and reads as zero; a reused one holds what its last owner wrote up to its
+/// high-water mark, which is cleared only when `zeroed` asks for it (a memset is far cheaper than the page faults
+/// reuse saves). Plain allocations and growth in place leave old bytes, as `GlobalAlloc` allows: with
+/// `CONCORDE_ALLOC_POISON=2` (every fresh byte 0xA5) std hello and all M1 and M2 programs build byte-identical, so no
+/// code relies on large blocks reading as zero, and clearing them cost about 400 MB of memset per std build.
+pub fn alloc(size: usize, zeroed: bool) -> *mut u8 {
     let mut st = lock();
     if let Some(mut c) = st.take_cached(size) {
         let dirty = c.hwm.min(size);
@@ -229,9 +230,11 @@ pub fn alloc(size: usize, _zeroed: bool) -> *mut u8 {
         if st.insert(c) {
             drop(st);
             stat(1, 1);
-            // SAFETY: inside the block, which is now ours alone.
-            unsafe { std::ptr::write_bytes(c.addr as *mut u8, 0, dirty) };
-            stat(5, dirty as u64);
+            if zeroed {
+                // SAFETY: inside the block, which is now ours alone.
+                unsafe { std::ptr::write_bytes(c.addr as *mut u8, 0, dirty) };
+                stat(5, dirty as u64);
+            }
             return c.addr as *mut u8;
         }
         drop(st);
@@ -304,15 +307,9 @@ pub unsafe fn realloc(p: *mut u8, old: usize, new: usize) -> Realloc {
     let Some(i) = st.find(p as usize) else { return Realloc::NotOurs };
     let b = &mut st.table[i];
     if new <= b.reserved {
-        // Bytes `old..` were written before (up to the high-water mark) and must read as zero again.
-        let dirty = b.hwm.min(new).saturating_sub(old);
+        // The bytes past `old` are the caller's, uninitialized (they may hold what the block held before).
         b.hwm = b.hwm.max(new);
         drop(st);
-        if dirty > 0 {
-            // SAFETY: inside the block, which the caller owns.
-            unsafe { std::ptr::write_bytes(p.add(old), 0, dirty) };
-            stat(5, dirty as u64);
-        }
         if new > old {
             stat(2, 1);
         }
@@ -345,25 +342,22 @@ mod tests {
         let Realloc::Done(b) = (unsafe { realloc(a, MIN, 4 * MIN) }) else { panic!("not ours") };
         assert_eq!(a, b);
         assert_eq!(unsafe { *b.add(MIN - 1) }, 7);
-        assert_eq!(unsafe { *b.add(MIN) }, 0);
-        // Shrunk and grown again in place, the part it held before reads as zero, like fresh memory.
+        // Shrunk and grown again in place, it keeps what it held below the smaller size.
         unsafe { std::ptr::write_bytes(b, 7, 4 * MIN) };
         let Realloc::Done(b) = (unsafe { realloc(b, 4 * MIN, MIN) }) else { panic!("not ours") };
         let Realloc::Done(b) = (unsafe { realloc(b, MIN, 4 * MIN) }) else { panic!("not ours") };
         assert_eq!(unsafe { *b.add(MIN - 1) }, 7);
-        assert_eq!(unsafe { *b.add(MIN) }, 0);
-        assert_eq!(unsafe { *b.add(4 * MIN - 1) }, 0);
         // Growing past it moves and copies.
         let big = reservation(MIN) + 1;
         let Realloc::Done(c) = (unsafe { realloc(b, 4 * MIN, big) }) else { panic!("not ours") };
         assert_ne!(c, b);
         assert_eq!(unsafe { *c.add(MIN - 1) }, 7);
         assert!(free(c, big));
-        // An allocation that reuses a freed block reads zero where the old one wrote.
+        // A zeroed allocation that reuses a freed block reads zero where the old one wrote.
         let d = alloc(MIN, false);
         unsafe { std::ptr::write_bytes(d, 9, MIN) };
         assert!(free(d, MIN));
-        let e = alloc(MIN, false);
+        let e = alloc(MIN, true);
         assert!(unsafe { std::slice::from_raw_parts(e, MIN) }.iter().all(|&x| x == 0));
         assert!(free(e, MIN));
         // Not ours.

@@ -44,8 +44,8 @@ fn fresh_and_freed_blocks_are_poisoned() {
             for size in [16, 100, 1000, 32 << 10, 100 << 10] {
                 probe(size, Some(POISON_FRESH));
             }
-            // Large blocks read as zero until written, poisoning or not, at level 1.
-            probe(1 << 20, Some(0));
+            // Large blocks are left alone at level 1 (only `alloc_zeroed` is checked).
+            probe(1 << 20, None);
             return;
         }
         Ok("2") => {

@@ -421,6 +421,7 @@ fn write_mem<'a>(out: &mut Vec<u8>, name_of: &dyn Fn(u32) -> &'a str) {
     let slide = unsafe { libc::_dyld_get_image_vmaddr_slide(0) };
     let _ = writeln!(out, "meta\t-\t-\texe\t0\t0\t{exe}");
     let _ = writeln!(out, "meta\t-\t-\tslide\t0\t0\t{slide:x}");
+    let _ = writeln!(out, "meta\t-\t-\tvm-regions\t0\t0\t{}", crate::mem::vm_regions());
     for (name, v) in crate::big::STAT_NAMES.iter().zip(&crate::big::STATS) {
         let _ = writeln!(out, "meta\t-\t-\tbig-{name}\t0\t0\t{}", v.load(Ordering::Relaxed));
     }

@@ -393,7 +393,8 @@ def main():
           f"peak footprint {max(v for _, v in d['fp']) / 2**30:.2f} GiB; live heap at the end "
           f"{d['live'][-1][1] / 2**30:.2f} GiB, peak {max(v for _, v in d['live']) / 2**30:.2f} GiB")
     last = vm_at(d["vm"], times, end)
-    print("resident at the end: " + ", ".join(f"{k} {last.get(k, 0) / 2**20:.0f} MB" for k in KINDS))
+    print("resident at the end: " + ", ".join(f"{k} {last.get(k, 0) / 2**20:.0f} MB" for k in KINDS)
+          + (f"; {meta['vm-regions']} VM regions" if "vm-regions" in meta else ""))
     outer = outermost(d["spans"])
     tot_alloc = sum(s[6][1] for s in outer)
     tot_moved = sum(s[6][2] for s in outer)

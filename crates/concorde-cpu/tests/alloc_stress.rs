@@ -102,8 +102,7 @@ fn threads_allocate_grow_and_free_each_others_blocks() {
 }
 
 /// `alloc_zeroed` gives zeroed memory in every size class and range, also when the block it reuses was dirtied (by
-/// another thread, or by a thread that ended), and large blocks read as zero past what was written, after a reuse or
-/// a shrink and regrow.
+/// another thread, or by a thread that ended), and after a large block was shrunk and regrown in place.
 #[test]
 fn zeroed_blocks_read_zero_after_reuse() {
     use std::alloc::{GlobalAlloc, Layout};
@@ -145,15 +144,16 @@ fn zeroed_blocks_read_zero_after_reuse() {
             }
         });
     }
-    // Large blocks: the bytes past the old size read as zero after a shrink and regrow in place.
+    // A large block dirtied, shrunk and regrown in place, freed, then reused by `alloc_zeroed`.
     let mut v = vec![0u8; 1 << 20];
     v.fill(7);
     v.truncate(300 << 10);
     v.shrink_to_fit();
     v.reserve_exact(1 << 20);
-    // SAFETY: inside the capacity; large blocks read as zero until written (`concorde_cpu::big::alloc`).
-    let tail = unsafe { std::slice::from_raw_parts(v.as_ptr().add(v.len()), v.capacity() - v.len()) };
-    assert!(tail.iter().all(|&b| b == 0));
+    v.resize(1 << 20, 7);
+    drop(v);
+    let w = vec![0u8; 1 << 20];
+    assert!(w.iter().all(|&b| b == 0));
 }
 
 /// Alignments above 16 for every size range, kept through growth and shrinking.

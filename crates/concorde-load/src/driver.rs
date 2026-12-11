@@ -61,12 +61,9 @@ impl Loader {
             let _ = cell.set(p);
         }
         Loader {
-            // The streaming loader runs one job on the pool: workers that spin on after it (20 ms by default) would
-            // only take cores from the stages that follow the load.
-            pool: Pool::with_config(PoolConfig {
-                spin: std::time::Duration::from_micros(500),
-                ..PoolConfig::new(lex_threads)
-            }),
+            // The streaming loader runs one job on the pool; its workers park right after it (the pool's default),
+            // so they take no cores from the stages that follow the load.
+            pool: Pool::with_config(PoolConfig::new(lex_threads)),
             lex_threads,
             parse_threads,
             lexer: OnceLock::new(),

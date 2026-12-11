@@ -17,7 +17,28 @@ swing by 2x when another process holds or shares the GPU (it shows as front `ctx
 - Executable bytes: `concorde scoreboard hello.rs -o <same path>` twice, `shasum` (the code signature names the file).
 - M1 30/30 (`tests/run_m1.py`), the oracle (AGENT-RULES.md) when front output changes.
 
-## Sixth round (2026-12-10 late night, "speed"): the exit measured; four changes written, not yet run
+## Seventh round (2026-12-11, "speed")
+
+Machine: load 2-6 from other agents, the GPU's "Device Utilization" at 100% throughout (`ioreg`; the user's GPU jobs),
+so GPU stages wait behind other work. Main is 7b5e809.
+
+**The sixth round's four changes, verified and committed** (byte-identical: `CONCORDE_BODY_HASH=1` hashes and the
+executable equal main's for `CONCORDE_ENV_TABLE` unset / `first` / `0` (`0` has its own hashes, the same as main's
+`0`), `CONCORDE_DEFER_BODY_PATHS=0`, `CONCORDE_TRIM=0` + `CONCORDE_SMALL_TRIM=0`, and 1, 3, 4, 7, 16 threads; M1 30/30,
+M2 18/18, M3 9/9; the oracle 10,664 / 99.18% / 428; concorde-cpu's tests pass):
+
+| commit | change | A/B (11 interleaved runs, load 4.6-5.7, medians) |
+| --- | --- | --- |
+| `3dcc605` | param env table started in the deferred body-path window (`prepare_world_early`) | total 261.8 -> 258.4 ms, bodies 14.5 -> 13.1 |
+| `1d6a8fa` | session fill beside the signature consts' preparation | 258.4 -> 258.0 (noise) |
+| `b522284` | lowering's stub accounting beside codegen | 258.0 -> 255.4 |
+| `819532d` | trimmed large-block reservations, small chunks given back at thread exit | total 255.4 -> 254.2, external wall 284.9 -> 277.3 |
+
+In a trace the env table now runs 143.9-155.8 ms, inside the body-path window (137.7-156.3): the check's workers take
+the table at their first chunk. The exit (`exitprobe.py`, 11 runs, load 4.7): the kernel's teardown 20.6 ms without the
+trim, 17.3 with both, 17.6 with the large-block trim alone, 19.7 with both off; external-minus-total 25.0 -> 21.9 ms.
+
+## Sixth round (2026-12-10 late night, "speed"): the exit measured; four changes written (verified and committed in the seventh)
 
 Stopped early by a GPU tripwire set at 23:26 by another agent's process (not cleared by 00:40); nothing of this round
 ran on the GPU after that. Done before it (committed):

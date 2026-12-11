@@ -311,8 +311,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 2. **Fill the GPU windows** (done for flatten). Also build `BodySrc` (5 ms: `fn_by_tok` over 2.5M nodes, a second CPU
    parser pool) in the side job; start the env table there too once resolve/collect produce the solver world earlier
    (collect before body paths: done, `concorde_front::Options::defer_body_paths`; the tables are built beside every
-   body's paths, `prepare_world_beside`, and the env table could start there too: FRONT.md, sixth session).
-   Speculative -20 ms.
+   body's paths, `prepare_world_beside`; the env table starts there too since the seventh round, `prepare_world_early`:
+   it runs entirely inside the body-path window, and the check's workers take it at their first chunk; bodies prep
+   -1.4 ms, total -3.4 ms at load 5). Speculative -20 ms.
 3. **Check overlapped with the env table** (done in the fifth round, byte-identical; no gain measurable at load 55-60,
    where no core is idle). Bodies prep is bound by the env
    table by about 15 ms after item 1 (prep's own steps end at 213-219 ms, the table at 229-238). The design keeps the
@@ -606,6 +607,12 @@ run was stopped by the GPU tripwire). The large-block layer's 8x reservations ad
 against 4.7 ms quiet: about 1.4 ms for its 514 MB). Detaching the teardown into a process that outlives
 `concorde build` would remove all of it; that is the user's decision and is not proposed while the helper-thread route
 is untried.
+
+**Trimmed reservations (seventh round, `819532d`).** `concorde_cpu::big::trim` gives back the untouched end of every
+large block's reservation (beyond 1.25x its high-water mark) and the cached free blocks, on a helper thread while
+codegen runs (3.4 ms of system time on that thread); a thread that ends unmaps the untouched rest of its small-block
+chunk. `exitprobe.py`, 11 interleaved runs, load 4.7: teardown 20.6 ms before, 17.3 after (17.6 with the large-block
+trim alone; `CONCORDE_TRIM=0` / `CONCORDE_SMALL_TRIM=0` turn them off), external wall minus the total 25.0 -> 21.9.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

@@ -7,6 +7,10 @@
 //! so a type a shard added is never equal to a prefix type, and two shards' keys are the same instance exactly when
 //! their canonical forms are equal. A key whose form cannot be written (an unknown kind, a form longer than `MAX_WORDS`)
 //! has none, and is never shared.
+//!
+//! `decanon` reads a form back into another shard's interner (whose first `Prefix` entries are the same): prefix ids as
+//! they are, the rest built with `mk` / `intern_list`. The rounds of `shards.rs` deal an instance one shard asked for to
+//! another this way.
 
 use crate::inst::{Key, kind};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tk};
@@ -228,4 +232,236 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
         w.arg(e, 0)?;
     }
     Some(w.out)
+}
+
+/// Reads canonical forms (`canon_key`) back.
+struct Rd<'a, 'f> {
+    tcx: &'a mut Tcx,
+    f: &'f [u32],
+    i: usize,
+}
+
+impl Rd<'_, '_> {
+    fn word(&mut self) -> Option<u32> {
+        let w = *self.f.get(self.i)?;
+        self.i += 1;
+        Some(w)
+    }
+
+    fn peek(&self) -> Option<u32> {
+        self.f.get(self.i).copied()
+    }
+
+    fn arg(&mut self, d: u32) -> Option<u32> {
+        match self.peek()? {
+            tag::OLD_POOL | tag::CONST => Some(CONST_TAG | self.konst(d)?),
+            _ => self.ty(d),
+        }
+    }
+
+    fn ty(&mut self, d: u32) -> Option<u32> {
+        if d > MAX_DEPTH + 1 {
+            return None;
+        }
+        match self.word()? {
+            tag::OLD_TY => self.word(),
+            tag::TY => {
+                let k = self.word()?;
+                let (a, b) = match k {
+                    tk::BOOL..=tk::FLOAT | tk::FOREIGN | tk::PARAM | tk::INFER | tk::ERROR => {
+                        (self.word()?, self.word()?)
+                    }
+                    tk::TUPLE => (self.list(d)?, self.word()?),
+                    tk::ARRAY => {
+                        let e = self.arg(d + 1)?;
+                        let c = if self.peek()? == 0 {
+                            self.i += 1;
+                            0
+                        } else {
+                            self.konst(d + 1)?
+                        };
+                        (e, c)
+                    }
+                    tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => (self.arg(d + 1)?, self.word()?),
+                    tk::FN_DEF
+                    | tk::CLOSURE
+                    | tk::ADT
+                    | tk::ALIAS_PROJ
+                    | tk::ALIAS_OPAQUE
+                    | tk::ALIAS_INHERENT
+                    | tk::ALIAS_FREE => {
+                        let a = self.word()?;
+                        (a, self.list(d)?)
+                    }
+                    tk::FN_PTR => (self.fn_sig(d)?, self.word()?),
+                    tk::DYN => (self.dyn_list(d)?, self.word()?),
+                    _ => return None,
+                };
+                Some(self.tcx.mk(k, a, b))
+            }
+            _ => None,
+        }
+    }
+
+    fn list(&mut self, d: u32) -> Option<u32> {
+        match self.word()? {
+            tag::OLD_POOL => self.word(),
+            tag::LIST => {
+                let n = self.word()? as usize;
+                let mut e = Vec::with_capacity(n.min(MAX_WORDS));
+                for _ in 0..n {
+                    e.push(self.arg(d + 1)?);
+                }
+                Some(self.tcx.intern_list(&e))
+            }
+            _ => None,
+        }
+    }
+
+    fn fn_sig(&mut self, d: u32) -> Option<u32> {
+        match self.word()? {
+            tag::OLD_POOL => self.word(),
+            tag::FN_SIG => {
+                let n = self.word()? as usize;
+                let mut e = vec![self.word()?];
+                for _ in 1..n {
+                    e.push(self.arg(d + 1)?);
+                }
+                Some(self.tcx.intern_list(&e))
+            }
+            _ => None,
+        }
+    }
+
+    /// `[principal, n, autos.., n, args.., n, (assoc item, arg)..]`.
+    fn dyn_list(&mut self, d: u32) -> Option<u32> {
+        match self.word()? {
+            tag::OLD_POOL => self.word(),
+            tag::DYN => {
+                let n = self.word()? as usize;
+                let mut e = vec![self.word()?];
+                let autos = self.word()?;
+                e.push(autos);
+                for _ in 0..autos {
+                    e.push(self.word()?);
+                }
+                let nargs = self.word()?;
+                e.push(nargs);
+                for _ in 0..nargs {
+                    e.push(self.arg(d + 1)?);
+                }
+                let nb = self.word()?;
+                e.push(nb);
+                for _ in 0..nb {
+                    e.push(self.word()?);
+                    e.push(self.arg(d + 1)?);
+                }
+                (e.len() == n).then(|| self.tcx.intern_list(&e))
+            }
+            _ => None,
+        }
+    }
+
+    fn konst(&mut self, d: u32) -> Option<u32> {
+        match self.word()? {
+            tag::OLD_POOL => self.word(),
+            tag::CONST => {
+                let n = self.word()? as usize;
+                let k = self.word()?;
+                let mut l = vec![k];
+                match k {
+                    ck::VALUE => {
+                        l.push(self.ty(d + 1)?);
+                        for _ in 2..n {
+                            l.push(self.word()?);
+                        }
+                    }
+                    ck::UNEVAL => {
+                        l.push(self.word()?);
+                        let args = match self.peek()? {
+                            tag::OLD_POOL | tag::LIST => self.list(d)?,
+                            _ => self.word()?,
+                        };
+                        l.push(args);
+                        for _ in 3..n {
+                            l.push(self.word()?);
+                        }
+                    }
+                    ck::PARAM | ck::ERROR => {
+                        for _ in 1..n {
+                            l.push(self.word()?);
+                        }
+                    }
+                    _ => return None,
+                }
+                (l.len() == n).then(|| self.tcx.intern_list(&l))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The key whose canonical form is `form`, interned into `tcx` (whose first `Prefix` entries are those `form` was
+/// written against). `None` if the form is malformed.
+pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
+    let mut r = Rd { tcx, f: form, i: 0 };
+    let kind = u8::try_from(r.word()?).ok()?;
+    let def = match kind {
+        kind::ITEM | kind::CLOSURE | kind::CTOR | kind::REIFY => r.word()?,
+        kind::DROP => r.ty(0)?,
+        _ => return None,
+    };
+    let n = r.word()? as usize;
+    let mut args = Vec::with_capacity(n.min(MAX_WORDS));
+    for _ in 0..n {
+        args.push(r.arg(0)?);
+    }
+    (r.i == form.len()).then_some(Key { kind, def, args })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_ty::interner::TyView;
+
+    /// A base interner with `bool`, `u8` and `usize`.
+    fn base() -> Tcx {
+        let ents = [[0; 4], [tk::BOOL, 0, 0, 0], [tk::UINT, 0, 0, 0], [tk::UINT, 5, 0, 0]];
+        Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1)
+    }
+
+    /// Keys over types one shard added (ADT, references, a const-length array, a fn pointer, a tuple, a dyn type, an
+    /// unevaluated const) are read back into another shard's interner as the same instance.
+    #[test]
+    fn decanon_reads_back_what_canon_writes() {
+        let b = base();
+        let p = Prefix::of(&b);
+        let (mut x, mut y) = (b.clone(), b.clone());
+        // Something only `y` has, so its new ids differ from `x`'s.
+        let _ = y.mk(tk::SLICE, 1, 0);
+        let r = x.mk(tk::REF, 2, 0);
+        let len = x.intern_list(&[ck::VALUE, 3, 16, 0]);
+        let arr = x.mk(tk::ARRAY, r, len);
+        let adt = x.adt(700, &[arr, 1]);
+        let unev = x.intern_list(&[ck::UNEVAL, 41, 0, 7]);
+        let tup = x.tuple(&[adt, CONST_TAG | unev]);
+        let sig = x.intern_list(&[0, tup, 3]);
+        let fp = x.mk(tk::FN_PTR, sig, 0);
+        let dl = x.intern_list(&[90, 1, 91, 1, adt, 1, 92, fp]);
+        let dy = x.mk(tk::DYN, dl, 0);
+        let keys = [
+            Key::item(12, vec![fp, dy, 3]),
+            Key { kind: kind::DROP, def: dy, args: vec![] },
+            Key { kind: kind::CLOSURE, def: 5, args: vec![tup, CONST_TAG | len] },
+            Key::item(13, vec![]),
+        ];
+        for k in &keys {
+            let f = canon_key(&x, p, k).expect("form");
+            let back = decanon(&mut x, &f).expect("read back");
+            assert_eq!(&back, k, "the same interner gives the same key");
+            let other = decanon(&mut y, &f).expect("read into another shard");
+            assert_eq!(canon_key(&y, p, &other).as_ref(), Some(&f), "the same instance in another shard");
+        }
+        assert!(decanon(&mut y, &[kind::ITEM as u32, 12, 1]).is_none(), "a truncated form");
+    }
 }

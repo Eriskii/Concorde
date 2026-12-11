@@ -182,13 +182,16 @@ impl Cx<'_> {
         };
         let mut st = ModState::default();
         self.swap_state(&mut st);
-        // The scratch module lowers everything the run calls itself: no other shard's copy exists in it.
+        // The scratch module lowers everything the run calls itself: no other shard's copy exists in it, and its
+        // references are not the program's (`refs.rs`).
         let owners = self.owners.take();
+        let refs = self.refs.take();
         self.const_active.push(ckey.clone());
         // A panic of the lowerer (caught per function by the worklist) must not leave the scratch state in place.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_in(&mut m, key, &tl)));
         self.const_active.pop();
         self.owners = owners;
+        self.refs = refs;
         self.swap_state(&mut st);
         self.ceval.modules.push(recycle(m));
         let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p));

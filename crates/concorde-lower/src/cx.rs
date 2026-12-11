@@ -59,6 +59,11 @@ pub struct Cx<'a> {
     pub owners: Option<(&'a FxMap<u32, u32>, u32)>,
     /// Functions declared for roots another shard owns, in id order.
     pub ext_funcs: Vec<FuncId>,
+    /// In a shard of the rounds (`shards.rs`): instances first referenced here, declared but not queued; the next round
+    /// deals each to one shard.
+    pub deferred: Option<Vec<(FuncId, Key)>>,
+    /// The references each lowered function makes, logged for `refs::replay` (sharded lowering only).
+    pub refs: Option<Box<crate::refs::Refs>>,
     /// Scratch modules and stacks for const evaluation, and which anonymous consts are generic (`ceval.rs`).
     pub ceval: crate::ceval::Scratch,
 }
@@ -68,18 +73,21 @@ impl<'a> Cx<'a> {
     /// root another shard owns: see `owners`).
     pub fn func_id(&mut self, m: &mut ModuleBuf, key: Key) -> FuncId {
         if let Some(&f) = self.fids.get(&key) {
+            self.log_func(f);
             return f;
         }
         let id = m.declare_func();
-        let ext = key.kind == crate::inst::kind::ITEM
-            && key.args.is_empty()
-            && self.owners.is_some_and(|(o, me)| o.get(&key.def).is_some_and(|&s| s != me));
+        let root = key.kind == crate::inst::kind::ITEM && key.args.is_empty();
+        let owner = self.owners.and_then(|(o, me)| Some((*o.get(&key.def).filter(|_| root)?, me)));
         self.fids.insert(key.clone(), id);
-        if ext {
-            self.ext_funcs.push(id);
-        } else {
-            self.queue.push(key);
+        match (owner, self.deferred.as_mut()) {
+            (Some((s, me)), _) if s != me => self.ext_funcs.push(id),
+            // Not a root: in a shard of the rounds, the next round deals it (`owners` is set aside meanwhile during
+            // const evaluation, which lowers what it runs itself).
+            (None, Some(d)) if self.owners.is_some() => d.push((id, key)),
+            _ => self.queue.push(key),
         }
+        self.log_func(id);
         id
     }
 

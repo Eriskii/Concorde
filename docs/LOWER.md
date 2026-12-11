@@ -26,40 +26,47 @@ because the IR is already a stack-slot language. The things MIR exists for are h
 A CPU worklist for now (`concorde-lower/src/worklist.rs`), a GPU-driven loop later (`MIDDLE.md`). Every body is checked
 before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads the typed bodies and never checks on demand.
 
-1. **Phase A:** the user's `main` (plus `#[panic_handler]`), and later the compiler-generated C `main` that calls
+1. **What `main` reaches:** the user's `main` (plus `#[panic_handler]`), the compiler-generated C `main` that calls
    `std::rt::lang_start`, the lang items codegen needs and the allocator shims (below). Lowering an instance emits
    calls as (callee def, concrete generic args); each goes through the solver's `resolve_instance` (impl method,
    provided default, virtual call or shim), then into a dedup table keyed by (def, interned args), which assigns a
    function id. Statics referenced along the way get their initializers lowered too; exactly these statics (the ones
-   `main` reaches) are initialized before `main`.
-2. **Phase B:** every other root, from the driver: every non-generic fn, assoc fn, const and static initializer of every
-   crate the program links. The worklist continues until no new instance appears, so it collects the generic instances
-   all those bodies need. Phase B runs in a fixed number of shards (`Opts::shards`, 16 in the driver) taken by the
-   worker threads as they go (`concorde-lower/src/shards.rs`), and phase A runs beside them, on the driver's thread: the
-   roots are cut into blocks of 256 consecutive roots, each dealt to the shard with the least weight so far (contiguous
-   ranges of equal weight left one shard at about twice the mean time), and each shard, like phase A, copies the
-   starting state (`main` and the
-   `#[panic_handler]` declared, nothing lowered: instance table, interner, ADT table) and the module in its own thread,
-   and lowers its roots and their instances. Phase A writes into the module itself; `merge.rs` then appends the shards'
-   modules after it in shard order (laying out each shard as soon as it and every earlier one are done, while later
-   ones still run),
-   shifting every function, block, op, rodata, data, import and thread-local reference; a static several shards
-   reference exists once (the first shard's copy). A root is lowered only by the shard that owns it: a shard that calls
-   another shard's root declares it without lowering it, and the merge points those calls at the owner's copy once every
-   shard is laid out. A generic instance two shards both need is lowered by both, and the merge keeps the first shard's
-   copy: shards name their new functions by canonical key (`canon.rs`: interner ids of the prefix every shard shares as
-   they are, what a shard added spelled out field by field), later copies are left out and their references go to the
-   kept one. Phase A's functions and statics come first (`Merger::seed`), so a root phase A lowered is also lowered by
-   its owner and that copy is left out. Std hello: 3,820 functions lowered twice and kept once (380 fns and 82
-   initializers phase A also lowered, 3,197 generic instances); before phase A ran beside the shards it was 1,499, but
-   phase A (10-12 ms) was serial. Before roots were owned, 9,160 were. The output depends on the shard count only,
-   never on timing.
+   `main` reaches) are initialized before `main`, in the order they were first referenced. Serially
+   (`CONCORDE_LOWER_SHARDS=1`) this is phase A, a worklist walk from the entry, before phase B lowers every other root
+   and the instances they need.
+2. **Everything, once, in rounds** (`concorde-lower/src/shards.rs`, `Opts::shards` = 16 in the driver): every
+   non-generic fn, assoc fn, const and static initializer of every crate the program links is a root, and the
+   generic instances, closures, drop glue and shims they need are lowered too, each function exactly once. Each shard
+   copies the starting state (`main` and the `#[panic_handler]` declared, nothing lowered: instance table, interner,
+   ADT table) and the module in its own thread. Round 0: the roots, cut into blocks of 256 consecutive roots dealt to
+   the shards by typed-node weight, and the starting worklist (shard 0). A root another shard owns is only declared;
+   so is every instance a shard is the first in its shard to need: it asks for it (`Cx::deferred`). Between rounds the
+   driver's thread collects every shard's asks by canonical key (`canon.rs`: interner ids of the shared prefix as they
+   are, what a shard added spelled out field by field, hashed in the shard), keeps the instances no earlier round
+   dealt, and deals them largest first, each to the least loaded shard that asked for it unless that one is 25% of
+   the round's mean load above the least loaded shard (`SLACK`; a shard that asked lowered the caller, so its caches
+   are warm). A shard dealt an instance another shard asked for reads the key back into its own interner
+   (`canon::decanon`). Once a round has fewer than 1,000 new asks (`FREE_BELOW`), it is the last, free one: each shard
+   lowers its new asks and everything they need itself, except what the ledger says an earlier round dealt, and the
+   merge keeps one copy of an instance two shards lowered there (by canonical key; 585 for std hello). An instance
+   without a canonical form (rare kinds) is lowered by the shard that asked, at once. Std hello: round 0 (39.7k roots),
+   then 4,840, 3,253, 2,341, 1,651, 1,258 instances, then the free round. `merge.rs` lays the shards' modules out after
+   the base in shard order, each function in the order its ops are (a function of the base a shard lowered keeps its
+   id), and sends every reference to a function a shard only declared to the copy of the shard that lowered it (the
+   driver's ledger of dealt instances, and the roots' owners). The output depends on the shard count only, never on
+   timing or the thread count.
+
+   What `main` reaches then comes from replaying the shards' logs (`refs.rs`): each shard records, per function it
+   lowers, every `func_id` call (hit or miss), every static it addresses and every vtable it uses (a vtable's functions
+   are recorded once, with the vtable); the replay walks those logs from the entry over the merged ids exactly as phase
+   A's worklist walked the program, so the reached functions (and the stubs among them) and the statics initialized
+   before `main`, in order, are phase A's (std hello: 3,084 functions, the same 31 of 78 statics in the same order).
 3. Vtables are emitted per (concrete type, trait) the first time an unsize to `dyn Trait` is lowered, with slots in
    rustc's order (`resolve_instance` already numbers them), plus drop, size and align.
 
 **Failures are counted, never hidden.** An instance that fails to lower (an error or a panic of the lowerer, or an op
 without a stencil) has its partial ops rolled back and becomes a trap stub (`Prologue; Trap`), recorded with its reason
-and whether phase A reached it. The driver applies the same policy to functions the back end rejects and to functions
+and whether `main` reaches it. The driver applies the same policy to functions the back end rejects and to functions
 that call a libSystem symbol that does not exist. A failure in the user crate is a build error (except in
 `concorde scoreboard`). `concorde build --timings` prints the counts and the most common reasons per stage.
 
@@ -155,8 +162,7 @@ type the oracle's mono items use. Add it.
   evaluated by lowering the initializer (and its callees) into a scratch module and running it with a CPU IR
   interpreter. `mono` replaces such lengths by their values. Const parameters used as values read the instance's
   arguments. Signature consts are checked before lowering (`Session::sig_consts`); each lowering shard evaluates
-  what it needs with its own caches (`Cx::const_vals`), and the `Location` constants of phase A are copied into the
-  shards. Scratch modules and interpreter stacks are reused from one evaluation to the next (allocating them per
+  what it needs with its own caches (`Cx::const_vals`). Scratch modules and interpreter stacks are reused from one evaluation to the next (allocating them per
   evaluation cost ~45 us each, contended between shards), and an anonymous const whose subtree mentions no generic
   parameter (`{ AO::Relaxed }` in `atomic_compare_exchange::<T>`) is keyed without the owner's arguments, so it is
   evaluated once instead of once per instance: std hello went from 1,853 evaluations (105 ms of thread time serially,

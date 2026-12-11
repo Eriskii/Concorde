@@ -88,7 +88,9 @@ pub struct Appendix {
     pub funcs: Vec<FnRec>,
 }
 
-/// A function a shard added: its id, its ops and blocks (`lo..hi` each) and its canonical key (`None`: never shared).
+/// A function a shard added or lowered: its id, its ops and blocks (`lo..hi` each) and its canonical key (`None`:
+/// never shared). A function of the base (declared before the shards started, below `Base::funcs`) that the shard lowered
+/// keeps its id.
 pub struct FnRec {
     pub fid: u32,
     pub ops: (u32, u32),
@@ -156,6 +158,8 @@ struct Plan {
     block_map: Vec<u32>,
     /// Merged first op of each new function that is kept (`u32::MAX` for the others).
     fn_first: Vec<u32>,
+    /// Functions of the base this shard lowered, with their merged first op.
+    base_first: Vec<(u32, u32)>,
     segs: Vec<Seg>,
     /// Kept functions, blocks and ops.
     n_funcs: usize,
@@ -215,18 +219,25 @@ fn split_mut<'v, T>(mut v: &'v mut [T], lens: &[usize]) -> Vec<&'v mut [T]> {
     out
 }
 
-/// Whether the shard's function records cover its new functions, ops and blocks exactly, in order (then left-out
-/// functions can be cut out); otherwise nothing of this shard is left out.
+/// Whether the shard's function records, in their order, cover its new ops and blocks exactly, name each new function
+/// once and each base function at most once (lowered, not declared): then left-out functions can be cut out. Otherwise
+/// nothing of this shard is left out.
 fn tiles(base: Base, sh: &Appendix) -> bool {
     let m = &sh.m;
-    let (mut f, mut o, mut b) = (base.funcs as u32, base.ops as u32, base.blocks as u32);
+    let (mut o, mut b) = (base.ops as u32, base.blocks as u32);
+    let mut named = vec![false; m.n_funcs];
     for r in &sh.funcs {
-        if r.fid != f || r.ops.0 != o || r.blocks.0 != b || r.ops.1 < r.ops.0 || r.blocks.1 < r.blocks.0 {
+        let f = r.fid as usize;
+        if r.ops.0 != o || r.blocks.0 != b || r.ops.1 < r.ops.0 || r.blocks.1 < r.blocks.0 {
             return false;
         }
-        (f, o, b) = (f + 1, r.ops.1, r.blocks.1);
+        if f >= m.n_funcs || named[f] || (f < base.funcs && r.ext) {
+            return false;
+        }
+        named[f] = true;
+        (o, b) = (r.ops.1, r.blocks.1);
     }
-    (f as usize, o as usize, b as usize) == (m.n_funcs, m.n_ops, m.n_blocks)
+    (o as usize, b as usize) == (m.n_ops, m.n_blocks) && named[base.funcs..].iter().all(|&n| n)
 }
 
 /// Decides which of the shard's functions are kept (their merged ids from `next`) and which go to an earlier copy
@@ -249,7 +260,7 @@ fn plan_funcs(
     *dropped = vec![false; new_funcs];
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     if !shape_ok {
-        if funcs.iter().any(|r| r.ext) {
+        if funcs.iter().any(|r| r.ext || (r.fid as usize) < base.funcs) {
             return Err("lowering shard: its function records do not tile its module, and it calls other shards' \
                         roots"
                 .into());
@@ -277,6 +288,26 @@ fn plan_funcs(
     }
     let (mut f, mut o, mut b) = (next_f, next_o, next_b);
     for r in funcs.iter_mut() {
+        if (r.fid as usize) < base.funcs {
+            // A base function this shard lowered (the only copy): it keeps its id.
+            plan.base_first.push((r.fid, ffo[r.fid as usize].wrapping_sub(r.ops.0).wrapping_add(o)));
+            if let Some(k) = r.key.take() {
+                canon.entry(k).or_insert(r.fid);
+            }
+            for blk in r.blocks.0..r.blocks.1 {
+                plan.block_map[blk as usize - base.blocks] = b + (blk - r.blocks.0);
+            }
+            match plan.segs.last_mut() {
+                Some(sg) if sg.ops.1 == r.ops.0 && sg.blocks.1 == r.blocks.0 => {
+                    sg.ops.1 = r.ops.1;
+                    sg.blocks.1 = r.blocks.1;
+                }
+                _ => plan.segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o }),
+            }
+            o += r.ops.1 - r.ops.0;
+            b += r.blocks.1 - r.blocks.0;
+            continue;
+        }
         let i = r.fid as usize - base.funcs;
         if r.ext {
             dropped[i] = true;
@@ -366,21 +397,6 @@ impl Merger {
         }
     }
 
-    /// Instances and statics already in the merged module beyond the base (phase A's, laid out in place), by canonical
-    /// key and def with their merged function id and data offset: later copies go to them.
-    pub fn seed(
-        &mut self,
-        keys: impl IntoIterator<Item = (Vec<u32>, u32)>,
-        statics: impl IntoIterator<Item = (u32, u32)>,
-    ) {
-        for (k, f) in keys {
-            self.fn_canon.entry(k).or_insert(f);
-        }
-        for (def, off) in statics {
-            self.statics.entry(def).or_insert(off);
-        }
-    }
-
     /// Lays out the next shard's appendix (shards are added in shard order). Takes the keys of its kept functions.
     pub fn add(&mut self, sh: &mut Appendix) -> Result<(), String> {
         let base = self.base;
@@ -400,6 +416,7 @@ impl Merger {
             func_map: vec![],
             block_map: vec![],
             fn_first: vec![],
+            base_first: vec![],
             segs: vec![],
             n_funcs: 0,
             n_blocks: 0,
@@ -453,10 +470,17 @@ impl Merger {
         Ok(())
     }
 
-    /// Writes the shards added (`shards`, the same appendices in the same order) into `out`. Returns where each
-    /// shard's functions went.
-    pub fn finish(self, out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Shift>, String> {
-        let Merger { base, mut plans, drops, fn_canon, .. } = self;
+    /// Writes the shards added (`shards`, the same appendices in the same order) into `out`. A function a shard only
+    /// declared (`FnRec::ext`) goes to the copy `resolve(shard, id)` names (a shard and its id for the function; that
+    /// shard lowered it), else to the copy with its canonical key. Returns where each shard's functions went, and the
+    /// merged data offset of each static first laid out by a shard.
+    pub fn finish(
+        self,
+        out: &mut ModuleBuf,
+        shards: &[Appendix],
+        resolve: &dyn Fn(usize, u32) -> Option<(usize, u32)>,
+    ) -> Result<(Vec<Shift>, FxMap<u32, u32>), String> {
+        let Merger { base, mut plans, drops, fn_canon, statics, .. } = self;
         for (sh, plan) in shards.iter().zip(&plans) {
             let m = &sh.m;
             out.data.resize(plan.data as usize, 0);
@@ -471,13 +495,25 @@ impl Merger {
         out.tbss_len = self.tbss;
         (out.n_ops, out.n_funcs, out.n_blocks, out.bound_words) =
             (self.n_ops, self.n_funcs, self.n_blocks, self.bound_words);
-        // Calls of other shards' roots go to the owners' copies.
-        for (sh, plan) in shards.iter().zip(&mut plans) {
+        // Calls of functions other shards lowered go to their copies.
+        let mut ext = vec![];
+        for (s, sh) in shards.iter().enumerate() {
             for r in sh.funcs.iter().filter(|r| r.ext) {
-                let c = r.key.as_ref().and_then(|k| fn_canon.get(k));
-                plan.func_map[r.fid as usize - base.funcs] =
-                    *c.ok_or("lowering shards: a root a shard called was not lowered by the shard that owns it")?;
+                let c = match resolve(s, r.fid) {
+                    Some((_, f2)) if (f2 as usize) < base.funcs => Some(f2),
+                    Some((s2, f2)) => plans.get(s2).and_then(|p| p.func_map.get(f2 as usize - base.funcs)).copied(),
+                    None => r.key.as_ref().and_then(|k| fn_canon.get(k)).copied(),
+                };
+                let c = c.filter(|&c| c != u32::MAX);
+                ext.push((
+                    s,
+                    r.fid,
+                    c.ok_or("lowering shards: a function a shard called was not lowered by any shard")?,
+                ));
             }
+        }
+        for (s, f, c) in ext {
+            plans[s].func_map[f as usize - base.funcs] = c;
         }
         let shifts: Vec<Shift> = plans
             .iter()
@@ -485,6 +521,11 @@ impl Merger {
             .map(|(p, dropped)| Shift { base_funcs: base.funcs as u32, map: p.func_map.clone(), dropped })
             .collect();
         copy_ops(out, base, shards, &plans);
+        for plan in &plans {
+            for &(f, first) in &plan.base_first {
+                out.func_first_op.as_mut_slice()[f as usize] = first;
+            }
+        }
         for (sh, plan) in shards.iter().zip(&plans) {
             for r in &sh.m.relocs[base.relocs..] {
                 if (r.at as usize) >= base.data && plan.dup(r.at).is_some() {
@@ -498,7 +539,7 @@ impl Merger {
                 out.relocs.push(concorde_codegen::ir::Reloc { at: plan.data(r.at), target, addend: r.addend });
             }
         }
-        Ok(shifts)
+        Ok((shifts, statics))
     }
 }
 

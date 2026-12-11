@@ -190,17 +190,40 @@ type the oracle's mono items use. Add it.
   offsets of uninhabited layouts; alloc's `write_box_via_move` (`vec![..]`); `c".."` literals; `#[link_name]`;
   `core_arch` barriers (`isb` no-op, `dmb`/`dsb` fences); field array lengths that are const expressions; captured
   callables behind a reference; narrow values out of their type's direct slot reach; identity discriminants.
-- **Debugging aids:** `CONCORDE_STUB_TRACE=1` makes every lowering stub write `concorde stub: <name>` to stderr
-  before it traps; lowering errors name the instance's generic arguments.
-- **std hello (scoreboard):** 31 reachable stubs on this branch, all front gaps except one: types written by macros
-  (`UsizeNoHighBit`, `ErrorData`, `FileDesc`, every `Vec`), block-local names in item headers (`catch_unwind::do_call`,
-  `DisplayBacktrace`), `io::const_error!` unexpanded, and traits imported by a `use` inside a block not in scope for
-  method calls (`default_alloc_error_hook`). With fixed's pending front work applied, 21 remain (front items: `cfg_attr`
-  inside extern blocks, `ValidRawFd::new`, `libc` type aliases in `stack_overflow::init`, ...); hello then reaches
-  `stack_overflow::init` at run time and traps there.
-- **Next:** hello and the `tests/m3` programs (SIZING set: `s01`..`s06`) as soon as the front lands; then `Box<dyn
-  FnOnce>` calls (move the box, free it without dropping the contents), `call_once` shims for `Fn`/`FnMut` closures
-  and fn pointers in vtables, and phase-2 unwinding.
+- **Debugging aids** (all off by default): `CONCORDE_STUB_TRACE=1` makes every lowering stub write
+  `concorde stub: <name>` to stderr before it traps; `CONCORDE_CALL_TRACE=1` makes every lowered function write
+  `> <name>` on entry (not in const evaluation), so the last lines before a crash say where it was;
+  `CONCORDE_POISON_STACK=<hex byte>` fills the 1 MiB of stack below the entry frame with that byte before anything
+  runs, so reads of frame slots nothing wrote show up when two bytes give different results (M1 and M2 are clean).
+  Lowering errors name the instance's generic arguments.
+- **std hello world runs and matches rustc** (2026-12-10, after fixed's front work): M3 5 of 9 (`h01`, `h02`, `h03`,
+  `s01`, `s06`). What it took on this side: struct update syntax with a path base (the base was dropped by the
+  lowering, the checker and the body resolver: BTreeMap's root split pushed a garbage edge), shorthand field inits
+  clearing the moved local's drop flag (std freed the thread name it had stored), calls through `&dyn Fn` named
+  `FnOnce::call_once` going through the object's `call`/`call_mut` slot (the `call_once` slot is null), or-pattern
+  bindings sharing one local, `let (a, b);`, fallback bodies of intrinsics (`fabs`), array values unsized as
+  receivers, value and pattern paths with type-relative segments (`Self::Int::ZERO`, `Self::EXPONENT_MASK`), and
+  associated type paths normalized when known (`collect()` into a `Vec` took the `vec::IntoIter` specialization).
+- **M3 still failing:** `s02` (stable sort panics "comparison does not implement a total order"), `s03` (`rest @ ..`
+  in slice patterns is not bound; then a call of `IsWhitespace`, a struct with its own `Fn*` impls), `s04` (NEON
+  `splat` of hashbrown's group: "fields of u8"), `s05` (`bignum` add: `(*a).carrying_add(..)` on an item of
+  `iter::zip`, whose projection `(A::Item, B::Item)` is not normalized inside). Fixes for `s03`'s two and `s05`'s are
+  written but not gated (the GPU tripwire stopped all builds; see the session report); with them `s03` then shows
+  non-ASCII `to_uppercase` keeping `ö`, and `s03`/`s05` reach the closure of `Iterator::cmp`, left with inference
+  variables: with `I: IntoIterator<Item = Self::Item>`, `cmp_by`'s bound `F: FnMut(Self::Item, I::Item)` does not give
+  the closure its parameter types (with `I: Iterator<Item = ..>` it does).
+- **Not done:** `Box<dyn FnOnce>` calls (move out of the box, free it without dropping the contents), `call_once`
+  vtable shims, partial moves (a struct partly moved, by a field or a struct update, is not dropped at all: the fields
+  left in it leak instead of being dropped), phase-2 unwinding.
+- **Flaky crashes (investigated):** builds are byte-identical run to run (100 builds of M1 `p24` under load), and
+  M1/M2 binaries read no uninitialized stack (`CONCORDE_POISON_STACK`). Launching a binary while the machine is busy
+  crashes it now and then before `main` (SIGSEGV, SIGBUS, SIGILL, SIGTRAP; the program's own signal handler never
+  runs; once with `objc: task_restartable_ranges_register failed`): our 9 MiB images about 0.1-0.3% of launches under
+  8 busy CPU threads, never in about 8,000 launches of a 16 KiB concorde image or without load, and rustc/ld64 binaries
+  too (0.03% for a 7.5 MiB executable segment, once for a small one). Dead-stripping p24 to 1.2 MiB did not change the
+  rate. The cause is outside the generated code; what we can do is not share output directories between test runs
+  (`run_m1.py` now makes its own) and treat a lone crash under load as suspect. M1 `p18` hid a real bug (or-patterns)
+  behind a test that panicked in rustc's build too; the runner now fails a program whose reference times out.
 
 ## Intrinsics, shims and runtime pieces
 

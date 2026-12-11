@@ -8,8 +8,10 @@
 //!   device creation (0.6 ms instead of 8 ms for 17 busy threads).
 //! - [`UnitQueue`]: a lock-free ticket queue over a table of work-unit records.
 //! - [`RawSlice`], [`Owned`]: unchecked views for data the threads of one job partition among themselves.
-//! - [`trace`]: the whole-process timeline (`CONCORDE_TRACE=<file>`), and [`mem`]: memory accounting for it
-//!   (`CONCORDE_MEM=1`).
+//! - [`mem::Counting`]: the process allocator the driver installs: small blocks from per-thread free lists
+//!   ([`small`]), large blocks that grow in place and are reused within the build ([`big`]), the rest from the
+//!   system allocator; with memory accounting for the trace (`CONCORDE_MEM=1`).
+//! - [`trace`]: the whole-process timeline (`CONCORDE_TRACE=<file>`).
 
 mod barrier;
 pub mod big;

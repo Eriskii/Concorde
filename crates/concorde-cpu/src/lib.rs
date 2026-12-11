@@ -12,9 +12,11 @@
 //!   ([`small`]), large blocks that grow in place and are reused within the build ([`big`]), the rest from the
 //!   system allocator; with memory accounting for the trace (`CONCORDE_MEM=1`).
 //! - [`trace`]: the whole-process timeline (`CONCORDE_TRACE=<file>`).
+//! - [`crash`]: a crash report on stderr for fatal signals (fault address, thread, frames).
 
 mod barrier;
 pub mod big;
+pub mod crash;
 mod lock;
 pub mod mem;
 mod pages;

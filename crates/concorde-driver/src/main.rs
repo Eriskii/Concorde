@@ -44,6 +44,8 @@ fn usage() -> ! {
 
 fn main() {
     let t0 = std::time::Instant::now();
+    // A report on stderr if the process dies of a fault (`CONCORDE_CRASH_TRACE=1` names the frames).
+    concorde_cpu::crash::install();
     // `CONCORDE_TRACE=<file>`: the whole-process timeline (docs/SPEED.md).
     concorde_cpu::trace::mark("main");
     concorde_cpu::trace::start_sampler();

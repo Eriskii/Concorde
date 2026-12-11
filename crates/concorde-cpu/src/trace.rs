@@ -20,8 +20,9 @@
 //!
 //! With `CONCORDE_MEM=1` as well (`crate::mem`): spans carry three more fields, the thread's allocation calls, bytes
 //! allocated and bytes moved by `realloc` inside the span; the sampler adds `fp - - - <t_us> <footprint bytes>`,
-//! `live - - - <t_us> <bytes allocated and not freed>` and, every 4 ms, `vm - - <tag> <t_us> <resident bytes>` per
-//! VM tag (plus 1000 for memory shared with other tasks, such as the GPU driver's); large allocations are written as
+//! `live - - - <t_us> <bytes allocated and not freed>` and `vm - - <tag> <t_us> <resident bytes>` per VM tag (at the
+//! end of the process; with `CONCORDE_MEM=vm` also every 16 ms: the walk over every VM region takes the VM map's
+//! locks, and one run that walked every 4 ms coincided with a GPU watchdog trip) (plus 1000 for memory shared with other tasks, such as the GPU driver's); large allocations are written as
 //! `big <tid> <thread> <span> <t_us> <bytes> <kind> <old bytes> <return addresses, hex, comma-separated>`; and
 //! `meta - - <key> 0 0 <value>` gives the executable and its slide (to symbolize the addresses).
 
@@ -315,11 +316,12 @@ pub fn start_sampler() {
     let _ = std::thread::Builder::new().name("trace-sampler".into()).spawn(|| {
         let me = tid();
         let mem = crate::mem::enabled();
+        let walk = mem && std::env::var_os("CONCORDE_MEM").is_some_and(|v| v == "vm");
         let mut n = 0u32;
         while SAMPLING.load(Ordering::Acquire) {
             sample(me);
             if mem {
-                sample_mem(me, n.is_multiple_of(8));
+                sample_mem(me, walk && n.is_multiple_of(32));
                 n += 1;
             }
             let (u, s) = thread_times();

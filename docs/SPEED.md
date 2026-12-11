@@ -21,11 +21,13 @@ agents, so every number says what the load was.
   merge, codegen. `CONCORDE_POOL_SPIN_US` sets how long idle pool workers spin (default 20 ms; spinning counts as CPU).
 - `CONCORDE_MEM=1` with `CONCORDE_TRACE` adds memory accounting (`concorde_cpu::mem`): allocation calls, bytes and
   bytes moved by `realloc` per span, every allocation, growth, free, mapping and Metal buffer of at least
-  `CONCORDE_MEM_BIG` bytes (1 MiB) with its span and return addresses, resident memory by VM tag every 4 ms, footprint
+  `CONCORDE_MEM_BIG` bytes (1 MiB) with its span and return addresses, resident memory by VM tag at the end (with
+  `CONCORDE_MEM=vm` also every 16 ms, for the per-stage resident columns), footprint
   and live heap; idle pool workers and barrier waits are traced as such. `python3 crates/concorde-driver/tools/memory.py
   <file>` prints faults, system time (inside spans, idle workers, the rest), resident memory by kind and allocations per
   stage, and the large allocations by code site ("Memory" below). It slows the build by 10-20%. One such run tripped
-  the GPU watchdog (2026-12-10, cause not known: the sampler's region walk takes VM locks every 4 ms); use it sparingly.
+  the GPU watchdog (2026-12-10, cause not known: the sampler's region walk took VM locks every 4 ms; the walk is now
+  opt-in, `CONCORDE_MEM=vm`, and every 16 ms); use it sparingly.
 - Wall from outside (`python3`, `time.perf_counter` around the process) is about 28 ms more than the scoreboard's total:
   3.5 ms before `main` and about 24 ms after it (printing, then process teardown of a 1.5 GB resident, 2.2 GB peak
   footprint).
@@ -373,6 +375,34 @@ after each step. `CONCORDE_BIG_ALLOC=0` and `CONCORDE_SMALL_ALLOC=0` turn the tw
 
 After (the small-block binary before the last two fixes; trace under load): 136k faults, resident at the end small
 blocks 423 MB, large blocks 522 MB, Metal 911 MB, the adopted loader columns 274 MB; live heap 0.79 GiB (was 1.05).
+
+### The soak crashes are not the compiler's (2026-12-10 night)
+
+The lead's interleaved soak (`soak.py`, 400 builds per binary) had main 400/400 and this branch 398 with two SIGSEGVs;
+the previous memory agent had seen one in 490. They come from outside the process:
+
+- **What crashes:** in soaks run from Python, both binaries die at about the same rate in the same hours (a busy
+  stretch, load 70-110: main 7 compiler deaths and 3 deaths of the program it built, this branch 10, in 46 interleaved
+  pairs of p01 builds), with SIGSEGV, SIGILL, SIGBUS, SIGABRT (`objc: task_restartable_ranges_register failed`) or
+  SIGKILL, 21-800 ms after `exec`, and no signal handler of ours ever runs. Launched from zsh right after (the same
+  binaries and program, `scratchpad/m2/soak.sh`, 21:56-22:06, load 56-103): main 150/150, this branch 150/150, every
+  program run and its output checked.
+- **Where:** `concorde_cpu::crash`'s Mach exception port (`CONCORDE_CRASH_TRACE=1`) catches them: the faulting thread is
+  not a pthread, has `lr` and `fp` zero, and its `pc` and `sp` are the same absolute addresses in every process
+  whatever the image's slide (`pc 0x1029047c0 sp 0x10293bf00` twice, inside `__eh_frame` in one process, unmapped in
+  the other): a thread created from outside with another process's addresses.
+- **Who:** ErisMacShell's root daemon (`/Library/Application Support/ErisMacShell/erismacshell daemon`, the user's
+  own app in the monorepo) maps its payload into every new process of an app bundle and starts a thread in it.
+  Homebrew's and Apple's `python3` run from `Python.app`, so the test runners and every child they fork are targets;
+  when the child `exec`s the compiler while the daemon is injecting, the daemon's thread starts in the compiler with
+  the Python image's addresses. `/Library/Logs/erismacshell.log` has an entry `loading into org.python.python (pid N)`
+  at the second each of these crashes happened, for main's binary as for ours (37,817 Python entries since
+  2026-11-04; 20 during the lead's soak, 20:56-21:04, whose two crashes left no pids to match). The macho agent's
+  `childprobe.py` found the payload's strings (`liberismacshell.dylib`) in a forked Python child. This is also the "flaky crash before `main`" of `LOWER.md` (`run_m1.py` is Python).
+- **What to do:** launch with `subprocess.run(..., close_fds=False)` (posix_spawn, no forked Python child; the macho
+  agent measured 70k+ launches without the race, codegen `IR.md`, "Launch reliability"; `scratchpad/soak/soak.py` now
+  does), from a shell (`scratchpad/m2/soak.sh`), or with a Python that is not an app bundle (uv's standalone CPython,
+  which the daemon leaves alone); or have ErisMacShell leave Python out (the user's call: their app, root to reinstall).
 
 ### Measured facts for the next steps
 

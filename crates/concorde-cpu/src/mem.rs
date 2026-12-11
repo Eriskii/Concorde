@@ -9,7 +9,9 @@
 //!   more.
 //! - [`note_map`]: the same record for memory that does not come from `malloc` (`PageBuf` mappings, Metal buffers).
 //! - [`vm_resident`]: the process's resident memory by VM tag (malloc's tiny, small, medium and large regions,
-//!   `PageBuf` mappings, Metal's IOAccelerator memory (tag 100, shared with the GPU driver), stacks), which the trace sampler records every few ms.
+//!   `PageBuf` mappings, Metal's IOAccelerator memory (tag 100, shared with the GPU driver), stacks), which the trace
+//!   records at the end (and every 16 ms with `CONCORDE_MEM=vm`).
+//! - `CONCORDE_ALLOC_POISON=1` (or `2`): fresh and freed blocks hold a pattern instead of old contents (see `init`).
 //! - [`footprint`]: the physical footprint (what `time -l` calls the peak memory footprint, now).
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -17,8 +19,16 @@ use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};
 
-/// 0 unknown, 1 off, 2 on.
+/// 0 unknown; otherwise `READY` plus the hooks that are on (`ACCOUNT`, `POISON`, `POISON_BIG`).
 static STATE: AtomicU8 = AtomicU8::new(0);
+const READY: u8 = 1;
+const ACCOUNT: u8 = 2;
+const POISON: u8 = 4;
+const POISON_BIG: u8 = 8;
+/// What poisoned memory holds: never-written bytes of a fresh allocation, and the bytes of a freed block. As
+/// pointers both are far outside the address space, so code that follows one faults at a recognizable address.
+pub const POISON_FRESH: u8 = 0xA5;
+pub const POISON_FREED: u8 = 0x5A;
 static BIG: AtomicUsize = AtomicUsize::new(1 << 20);
 /// Bytes allocated and not freed, in stripes (one per thread, round robin) so that threads do not contend on one
 /// cache line; the sampler sums them.
@@ -88,18 +98,36 @@ thread_local! {
 /// Whether memory accounting is on (`CONCORDE_MEM` set, and tracing on). Safe before `main` and inside the allocator.
 #[inline]
 pub fn enabled() -> bool {
+    hooks() & ACCOUNT != 0
+}
+
+/// The allocator's hooks: `READY` alone when none is on (the common case, one relaxed load).
+#[inline(always)]
+fn hooks() -> u8 {
     match STATE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init(),
+        0 => init(),
+        s => s,
     }
 }
 
 #[cold]
-fn init() -> bool {
+fn init() -> u8 {
     // `getenv` does not allocate.
     let v = unsafe { libc::getenv(c"CONCORDE_MEM".as_ptr()) };
     let on = !v.is_null() && unsafe { !libc::getenv(c"CONCORDE_TRACE".as_ptr()).is_null() };
+    // `CONCORDE_ALLOC_POISON=1`: fresh small and medium allocations hold `POISON_FRESH` instead of what was there,
+    // freed ones `POISON_FREED` (a debugging aid for code that reads memory it never wrote, or after freeing it);
+    // `=2` also large blocks (which otherwise read as zero until written, see `crate::big::alloc`).
+    let p = unsafe { libc::getenv(c"CONCORDE_ALLOC_POISON".as_ptr()) };
+    let poison = if p.is_null() {
+        0
+    } else {
+        match unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes() {
+            b"" | b"0" => 0,
+            b"2" => POISON | POISON_BIG,
+            _ => POISON,
+        }
+    };
     if on {
         let b = unsafe { libc::getenv(c"CONCORDE_MEM_BIG".as_ptr()) };
         if !b.is_null()
@@ -109,8 +137,9 @@ fn init() -> bool {
             BIG.store(n.max(4096), Ordering::Relaxed);
         }
     }
-    STATE.store(if on { 2 } else { 1 }, Ordering::Release);
-    on
+    let s = READY | if on { ACCOUNT } else { 0 } | poison;
+    STATE.store(s, Ordering::Release);
+    s
 }
 
 /// The calling thread's allocation counters so far: `(calls, bytes, bytes moved by realloc)`.
@@ -274,8 +303,9 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         crate::big::note_installed();
         let p = unsafe { raw_alloc(l, false) };
-        if enabled() {
-            on_alloc(l.size());
+        let h = hooks();
+        if h != READY {
+            on_alloc(h, p, l);
         }
         p
     }
@@ -284,16 +314,18 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         crate::big::note_installed();
         let p = unsafe { raw_alloc(l, true) };
-        if enabled() {
-            on_alloc(l.size());
+        let h = hooks();
+        if h & ACCOUNT != 0 {
+            on_alloc(ACCOUNT, p, l);
         }
         p
     }
 
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if enabled() {
-            on_free(l.size());
+        let h = hooks();
+        if h != READY {
+            on_free(h, p, l);
         }
         unsafe { raw_dealloc(p, l) }
     }
@@ -301,8 +333,9 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let q = unsafe { realloc_routed(p, l, new) };
-        if enabled() {
-            on_realloc(l.size(), new, q != p);
+        let h = hooks();
+        if h != READY {
+            on_realloc(h, q, l, new, q != p);
         }
         q
     }
@@ -335,8 +368,21 @@ unsafe fn realloc_routed(p: *mut u8, l: Layout, new: usize) -> *mut u8 {
     q
 }
 
+/// Whether `CONCORDE_ALLOC_POISON` applies to blocks of this layout (large blocks only at level 2).
+fn poisoned(h: u8, l: Layout) -> bool {
+    h & POISON != 0 && (h & POISON_BIG != 0 || route(l.size(), l.align()) != Route::Big)
+}
+
 #[cold]
-fn on_alloc(bytes: usize) {
+fn on_alloc(h: u8, p: *mut u8, l: Layout) {
+    if h & POISON != 0 && !p.is_null() && poisoned(h, l) {
+        // SAFETY: the block holds at least `l.size()` bytes and is the caller's alone.
+        unsafe { std::ptr::write_bytes(p, POISON_FRESH, l.size()) };
+    }
+    if h & ACCOUNT == 0 {
+        return;
+    }
+    let bytes = l.size();
     count(bytes, 0);
     add_live(bytes as i64);
     if bytes >= BIG.load(Ordering::Relaxed) {
@@ -345,7 +391,15 @@ fn on_alloc(bytes: usize) {
 }
 
 #[cold]
-fn on_free(bytes: usize) {
+fn on_free(h: u8, p: *mut u8, l: Layout) {
+    if h & POISON != 0 && poisoned(h, l) {
+        // SAFETY: the block is being freed; nothing may read it any more.
+        unsafe { std::ptr::write_bytes(p, POISON_FREED, l.size()) };
+    }
+    if h & ACCOUNT == 0 {
+        return;
+    }
+    let bytes = l.size();
     add_live(-(bytes as i64));
     if bytes >= BIG.load(Ordering::Relaxed) {
         record(BigKind::Free, bytes, 0);
@@ -353,7 +407,19 @@ fn on_free(bytes: usize) {
 }
 
 #[cold]
-fn on_realloc(old: usize, new: usize, moved: bool) {
+fn on_realloc(h: u8, q: *mut u8, l: Layout, new: usize, moved: bool) {
+    let old = l.size();
+    if h & POISON != 0 && !q.is_null() && new > old {
+        // SAFETY: as in `Layout::from_size_align` for the new size; `realloc` already checked it.
+        let nl = unsafe { Layout::from_size_align_unchecked(new, l.align()) };
+        if poisoned(h, nl) {
+            // SAFETY: the bytes past the old size are the caller's and not yet written.
+            unsafe { std::ptr::write_bytes(q.add(old), POISON_FRESH, new - old) };
+        }
+    }
+    if h & ACCOUNT == 0 {
+        return;
+    }
     count(new, if moved { old.min(new) } else { 0 });
     add_live(new as i64 - old as i64);
     if new > old && new >= BIG.load(Ordering::Relaxed) {
@@ -436,6 +502,28 @@ pub fn vm_resident() -> Vec<(u32, u64)> {
     }
     by_tag.sort_unstable();
     by_tag
+}
+
+/// The VM region at or above `addr`: `(start, end, protection, VM tag)` (a crash report's description of an address).
+pub(crate) fn region_at(addr: u64) -> Option<(u64, u64, i32, u32)> {
+    let (mut a, mut size) = (addr, 0u64);
+    let mut info = RegionInfo::default();
+    let mut count = (std::mem::size_of::<RegionInfo>() / 4) as u32;
+    let mut obj: libc::mach_port_t = 0;
+    // SAFETY: plain Mach call on our own task.
+    #[allow(deprecated)]
+    let r = unsafe {
+        mach_vm_region(
+            libc::mach_task_self(),
+            &mut a,
+            &mut size,
+            VM_REGION_EXTENDED_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+            &mut obj,
+        )
+    };
+    (r == 0).then_some((a, a + size, info.protection, info.user_tag))
 }
 
 /// The process's physical footprint now, and its lifetime maximum (bytes).

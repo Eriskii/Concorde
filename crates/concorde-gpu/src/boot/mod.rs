@@ -116,6 +116,7 @@ pub fn start() {
 /// The constructor entry point of `boot_at_start!`.
 #[doc(hidden)]
 pub fn __ctor(specs: Option<SpecsFn>) {
+    concorde_cpu::crash::install_early();
     if !env_is_zero() {
         start_with(specs);
     }

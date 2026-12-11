@@ -1,0 +1,168 @@
+//! Unsizing coercions of user structs (rustc's builtin `Unsize` for structs): `S<.., T, ..>: Unsize<S<.., U, ..>>`
+//! when only the last field involves `T` and that field's type unsizes (`T: Unsize<U>`, a slice from an array, or a
+//! nested struct with such a tail): `&S<A16>` to `&S<dyn Tr>`, `Box<S<[u8; 3]>>` to `Box<S<[u8]>>`, `Rc<[T; N]>`'s
+//! `RcInner` behind them.
+
+use crate::ast::NONE;
+use crate::cx::{Chk, Pending, pk};
+use concorde_resolve::consts::dk;
+use concorde_ty::consts::{CONST_TAG, UNSET, tk};
+use concorde_ty::solve_cpu::tcx::dyn_parts;
+
+/// How deep nested struct tails are followed (`S<S<S<dyn Tr>>>`); deeper ones are not unsizings here.
+const DEPTH: u32 = 8;
+
+impl Chk<'_> {
+    /// The type of the last field of the struct type `t` (shallow-resolved), if `t` is a struct with fields.
+    fn last_field_ty(&mut self, t: u32) -> Option<u32> {
+        let e = self.ent(t);
+        if e[0] != tk::ADT || self.w.kind(e[1]) != dk::STRUCT {
+            return None;
+        }
+        let &f = self.f.fields.get(&e[1])?.last()?;
+        let args = self.list(e[2]);
+        let ft = self.s.tcx.subst(self.w.ty_of[f as usize], &args);
+        Some(self.shallow(ft))
+    }
+
+    /// The type at the end of `t`'s chain of last struct fields (rustc's `struct_tail`), shallow-resolved.
+    pub fn struct_tail(&mut self, t: u32) -> u32 {
+        let mut t = self.shallow(t);
+        for _ in 0..DEPTH {
+            match self.last_field_ty(t) {
+                Some(n) => t = n,
+                None => break,
+            }
+        }
+        t
+    }
+
+    /// Is `t` dynamically sized through its tail (a slice, `str`, `dyn`)?
+    pub fn unsized_tail(&mut self, t: u32) -> bool {
+        let tail = self.struct_tail(t);
+        matches!(self.kind(tail), tk::SLICE | tk::STR | tk::DYN)
+    }
+
+    /// The same struct on both sides, the target unsized, and the source's tail still an inference variable: the
+    /// coercion may be a struct unsizing (`&S { a, b: x }` as `&S<dyn Tr>` before `x` is typed), so it waits.
+    pub fn struct_unsize_waits(&mut self, from: u32, to: u32) -> bool {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        if ef[0] != tk::ADT || ef[1] != et[1] || !self.unsized_tail(to) {
+            return false;
+        }
+        let tail = self.struct_tail(from);
+        self.is_unresolved_var(tail)
+    }
+
+    /// `from: Unsize<to>` for two structs of the same def: their last fields' types unsize (recursively), so the
+    /// pointer gets the metadata of the tails.
+    pub fn is_struct_unsize(&mut self, from: u32, to: u32) -> bool {
+        let (mut a, mut b) = (self.shallow(from), self.shallow(to));
+        for _ in 0..DEPTH {
+            let (ea, eb) = (self.ent(a), self.ent(b));
+            if ea[0] != tk::ADT || ea[1] != eb[1] {
+                return false;
+            }
+            let (Some(fa), Some(fb)) = (self.last_field_ty(a), self.last_field_ty(b)) else { return false };
+            match (self.kind(fa), self.kind(fb)) {
+                (tk::ARRAY, tk::SLICE) => return true,
+                (ka, tk::DYN) => return ka != tk::DYN && ka != tk::INFER,
+                (tk::ADT, tk::ADT) => (a, b) = (fa, fb),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Records the parts of a struct unsizing that must agree: the arguments the tail does not unsize unify, an
+    /// array tail's element type unifies with the slice's, and a closure unsized to `dyn Fn*` takes its signature.
+    pub fn struct_unsize_unify(&mut self, bi: usize, from: u32, to: u32) {
+        let (mut a, mut b) = (self.shallow(from), self.shallow(to));
+        for _ in 0..DEPTH {
+            let (ea, eb) = (self.ent(a), self.ent(b));
+            let (la, lb) = (self.list(ea[2]), self.list(eb[2]));
+            let (Some(fa), Some(fb)) = (self.last_field_ty(a), self.last_field_ty(b)) else { return };
+            // Arguments equal on both sides, or not part of the tail, unify; the ones the tail unsizes stay apart.
+            for (&x, &y) in la.iter().zip(lb.iter()) {
+                let (sx, sy) = (self.shallow(x), self.shallow(y));
+                let tail_arg = (sx == fa && sy == fb) || (self.unsized_tail(sy) && !self.unsized_tail(sx));
+                if !tail_arg {
+                    self.unify(x, y);
+                }
+            }
+            match (self.kind(fa), self.kind(fb)) {
+                (tk::ARRAY, tk::SLICE) => {
+                    let (x, y) = (self.ent(fa)[1], self.ent(fb)[1]);
+                    self.unify(x, y);
+                    return;
+                }
+                (tk::ADT, tk::ADT) => (a, b) = (fa, fb),
+                _ => {
+                    self.unsize_hint(bi, fa, fb);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Chk<'_> {
+    /// A source unsized to a `dyn` decides what the object needs of it. A closure unsized to `dyn Fn*(A) -> R`: the
+    /// object type is the closure's expected signature (rustc deduces it from the expected type), so selecting
+    /// `closure: Unsize<dyn ..>` binds the parameter and return types. Any other source that still has inference
+    /// variables (`[{integer}; 2]` as `dyn Foo`) gets the object's principal trait as an obligation, as rustc's
+    /// `Unsize` selection registers it, so the impl decides the variables (`impl Foo for [u8; 2]`).
+    pub fn unsize_hint(&mut self, bi: usize, from: u32, to: u32) {
+        if self.kind(from) == tk::CLOSURE {
+            let tr = self.f.lookup("core::marker::Unsize");
+            if tr != u32::MAX {
+                self.use_eval = true;
+                let _ = self.solve_trait(bi, tr, &[from, to], true);
+                self.use_eval = false;
+            }
+            return;
+        }
+        if self.kind(to) != tk::DYN || !self.has_vars(from) {
+            return;
+        }
+        let l = self.list(self.ent(to)[1]);
+        let parts = dyn_parts(&l);
+        if parts.principal == NONE || parts.principal == 0 {
+            return;
+        }
+        let mut args = vec![from];
+        args.extend_from_slice(&l[parts.args]);
+        let li = self.s.tcx.intern_list(&args);
+        self.push(Pending {
+            kind: pk::OBLIG,
+            body: bi as u32,
+            node: NONE,
+            a: parts.principal,
+            b: li,
+            c: 0,
+            seen: 0,
+            alive: true,
+        });
+        self.stats.created[pk::OBLIG as usize] += 1;
+    }
+
+    /// Does `t` (resolved) still contain an inference variable? A walk of at most 256 type nodes; a larger type
+    /// counts as having one.
+    fn has_vars(&mut self, t: u32) -> bool {
+        let mut todo = vec![self.resolve(t)];
+        let mut kids = vec![];
+        for _ in 0..256 {
+            let Some(x) = todo.pop() else { return false };
+            if x == 0 || x == UNSET || x & CONST_TAG != 0 {
+                continue;
+            }
+            if self.kind(x) == tk::INFER {
+                return true;
+            }
+            kids.clear();
+            self.s.tcx.kids(x, &mut kids);
+            todo.extend_from_slice(&kids);
+        }
+        true
+    }
+}

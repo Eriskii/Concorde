@@ -41,3 +41,4 @@ pub mod sig;
 pub mod stats;
 pub mod typed;
 mod typed_run;
+pub mod unsize;

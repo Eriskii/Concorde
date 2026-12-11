@@ -174,7 +174,9 @@ impl Solver<'_> {
                             let alias = self.tcx.alias(pair[0], &args);
                             v.push(Obl::Proj { alias, term: pair[1] });
                         }
-                        v.insert(0, Obl::Trait { def: p.principal, args });
+                        if p.principal != u32::MAX {
+                            v.insert(0, Obl::Trait { def: p.principal, args });
+                        }
                         let sized = self.w.lang_def[lk::SIZED as usize - 1];
                         v.push(Obl::Trait { def: sized, args: vec![me] });
                         Some(v)

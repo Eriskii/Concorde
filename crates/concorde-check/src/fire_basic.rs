@@ -141,6 +141,18 @@ impl Chk<'_> {
                 if p.c == 2 && self.is_infer(sb) && self.phase == 0 && self.deref_step(bi, sa).is_some() {
                     return Fire::Wait;
                 }
+                // A struct unsizing (`&S<A16>` to `&S<dyn Tr>`): it waits for the source's tail (a struct literal's
+                // fields are typed after the borrow meets its target), then only the parts outside the tail unify.
+                if self.phase == 0 && self.struct_unsize_waits(sa, sb) {
+                    return Fire::Wait;
+                }
+                if self.is_struct_unsize(sa, sb) {
+                    self.struct_unsize_unify(bi, sa, sb);
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: m });
+                    self.record_adj(p.node, Adj::Unsize);
+                    return Fire::Done;
+                }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
                 if self.heads_compatible(sa, sb) && !arr_slice {
                     if self.is_infer(sb) {
@@ -255,26 +267,18 @@ impl Chk<'_> {
                 if self.is_infer(sx) && self.phase == 0 {
                     return Fire::Wait;
                 }
-                self.unsize_hint(bi, sx, sy);
+                if self.kind(sy) == tk::DYN {
+                    self.unsize_hint(bi, sx, sy);
+                } else {
+                    // `Box<S<A16>>` to `Box<S<dyn Tr>>`: a struct unsizing behind the pointer.
+                    self.struct_unsize_unify(bi, sx, sy);
+                }
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
             }
             _ => {
                 self.unify(from, to);
                 Fire::Done
-            }
-        }
-    }
-
-    /// A closure unsized to `dyn Fn*(A) -> R`: the object type is the closure's expected signature (rustc deduces it
-    /// from the expected type), so selecting `closure: Unsize<dyn ..>` binds the parameter and return types.
-    fn unsize_hint(&mut self, bi: usize, from: u32, to: u32) {
-        if self.kind(from) == tk::CLOSURE {
-            let tr = self.f.lookup("core::marker::Unsize");
-            if tr != u32::MAX {
-                self.use_eval = true;
-                let _ = self.solve_trait(bi, tr, &[from, to], true);
-                self.use_eval = false;
             }
         }
     }
@@ -289,14 +293,15 @@ impl Chk<'_> {
         match (af.first(), at.first()) {
             (Some(&x), Some(&y)) => {
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
-                self.kind(sy) == tk::DYN && self.kind(sx) != tk::DYN
+                (self.kind(sy) == tk::DYN && self.kind(sx) != tk::DYN) || self.is_struct_unsize(sx, sy)
             }
             _ => false,
         }
     }
 
-    /// The same ADT whose first argument is still a variable on the source side and unsized (a slice, `str`, `dyn`) on
-    /// the target side: the coercion may be an unsizing (`Box<[T; N]>` to `Box<[T]>`), so it waits for the source.
+    /// The same ADT whose first argument's tail is still a variable on the source side and unsized (a slice, `str`,
+    /// `dyn`, a struct ending in one) on the target side: the coercion may be an unsizing (`Box<[T; N]>` to
+    /// `Box<[T]>`, `Box<S<A16>>` to `Box<S<dyn Tr>>`), so it waits for the source.
     fn waits_for_unsize_source(&mut self, from: u32, to: u32) -> bool {
         let (ef, et) = (self.ent(from), self.ent(to));
         if ef[1] != et[1] {
@@ -305,8 +310,8 @@ impl Chk<'_> {
         let (af, at) = (self.list(ef[2]), self.list(et[2]));
         match (af.first(), at.first()) {
             (Some(&x), Some(&y)) => {
-                let (sx, sy) = (self.shallow(x), self.shallow(y));
-                self.is_unresolved_var(sx) && matches!(self.kind(sy), tk::SLICE | tk::STR | tk::DYN)
+                let tail = self.struct_tail(x);
+                self.is_unresolved_var(tail) && self.unsized_tail(y)
             }
             _ => false,
         }

@@ -63,6 +63,10 @@ impl Solver<'_> {
     pub(crate) fn object_traits(&mut self, dyn_ty: u32) -> Vec<(u32, Vec<u32>)> {
         let l = self.tcx.list(self.tcx.ent(dyn_ty)[1]).to_vec();
         let p = dyn_parts(&l);
+        // `dyn Send` (auto traits only) has no principal.
+        if p.principal == u32::MAX {
+            return vec![];
+        }
         let mut args = vec![dyn_ty];
         args.extend_from_slice(&l[p.args]);
         self.elaborate(p.principal, &args)

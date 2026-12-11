@@ -50,7 +50,8 @@ impl Cx<'_> {
         let parts = dyn_parts(&l);
         let principal = parts.principal;
         let targs: Vec<u32> = l[parts.args.clone()].to_vec();
-        let mut traits = vec![principal];
+        // `dyn Send` (auto traits only) has no principal: drop, size and align.
+        let mut traits = if principal == u32::MAX || principal == 0 { vec![] } else { vec![principal] };
         let mut i = 0;
         while i < traits.len() {
             for s in self.supers(traits[i]) {
@@ -124,6 +125,15 @@ impl Fx<'_, '_, '_> {
                 let p = self.tmp(TY_PTR);
                 self.b.global_addr(p, false, off);
                 Ok(p)
+            }
+            // A struct whose last field unsizes (`S<A16>` to `S<dyn Tr>`, `RcInner<[T; N]>` to `RcInner<[T]>`): the
+            // metadata of the tails (rustc's `struct_lockstep_tails`).
+            tk::ADT | tk::TUPLE if self.cx.tkind(from) == self.cx.tkind(to) => {
+                let (ff, tf) = (self.field_tys(from, 0)?, self.field_tys(to, 0)?);
+                match (ff.last(), tf.last()) {
+                    (Some(&a), Some(&b)) if a != b => self.unsize_meta(a, b),
+                    _ => Err(format!("unsize {} to {}", self.cx.show(from), self.cx.show(to))),
+                }
             }
             _ => Err(format!("unsize {} to {}", self.cx.show(from), self.cx.show(to))),
         }

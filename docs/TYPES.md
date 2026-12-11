@@ -428,6 +428,23 @@ answers the item rules see.
    `pathrel_on`; was: a type variable): `Self::spec_eq(a, b)` in `impl<T, U, const N: usize> SpecArrayEq<U, N> for T`
    found no item (`[u8; N] != [u8; N]` called a stub).
 
+Since the M4 sweep ("prog", 2026-12-11):
+
+22. **Unsizing coercions of user structs** (`fire_basic.rs`, `fire_coerce`, through `unsize.rs`): `&S<A16>` to
+   `&S<dyn Tr>`, `Box<S<[T; N]>>` to `Box<S<[T]>>`, nested (`S<S<dyn Tr>>`): the same struct on both sides whose last
+   fields' types unsize (a `dyn` from a non-`dyn`, a slice from an array, or again such a struct). The arguments outside
+   the tail unify, an array tail's element type unifies with the slice's; the adjustments are deref, borrow, unsize
+   (behind a box: unsize). The coercion waits in phase 0 while the source's struct tail is a variable and the target's
+   is unsized (a struct literal's fields are typed after its borrow meets the target). Was: heads compatible, so the
+   two unified, `S<?T>` became `S<dyn Tr>`, the field's own coercion failed silently, and the lowering read a thin
+   pointer as a fat one.
+23. **A source with inference variables unsized to `dyn Trait` gets `source: Trait` as an obligation** (`unsize.rs`,
+   `unsize_hint`; rustc's `Unsize` selection registers it): `&Bar([1, 2])` as `&Bar<dyn Foo>` with only
+   `impl Foo for [u8; 2]` makes the literals `u8` (was the fallback `i32`, whose vtable had no methods).
+24. Solver: **`dyn Send` (auto traits only, no principal) has no object candidates, and `T: Unsize<dyn Send>` no
+   principal obligation** (`assemble.rs`, `object_traits`; `builtin.rs`): both read the predicates of def `u32::MAX`
+   (the drop glue of `RcInner<dyn Send>` panicked the lowerer).
+
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
 Measured on the selection (1 thread): 57,828 root solver calls, 33% root-cache hits. Of the other roots, classified

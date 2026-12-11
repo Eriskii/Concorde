@@ -10,9 +10,11 @@
 //! assert!(report.pass_rate() > 90.0);
 //! ```
 //!
-//! Setup, once per machine: `concorde-testkit fetch && concorde-testkit index`.
+//! Setup, once per machine: `concorde-testkit fetch && concorde-testkit index`. Concorde itself is swept with
+//! `concorde-testkit sweep` ([`concorde`]).
 
 pub mod case;
+pub mod concorde;
 pub mod cond;
 pub mod crates;
 pub mod differential;

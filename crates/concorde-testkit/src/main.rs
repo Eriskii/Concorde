@@ -2,7 +2,7 @@ mod cli;
 
 use concorde_testkit::differential::{self, Filter};
 use concorde_testkit::report::{Report, results_path};
-use concorde_testkit::{crates, fetch, index, oracle, paths, rustc};
+use concorde_testkit::{concorde, crates, fetch, index, oracle, paths, rustc};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -54,6 +54,14 @@ fn run(cmd: &str, rest: &[String]) -> Result<(), String> {
         "diff" => cmd_diff(rest),
         "report" => cmd_report(rest),
         "crates" => crates::fetch_crates(),
+        "sweep" => cmd_sweep(rest),
+        "sweep-report" => {
+            let (_, extras) = cli::parse(rest)?;
+            let name = extras.name.unwrap_or_else(|| "m4".to_string());
+            let outs = concorde::load(&concorde::results_path(&name))?;
+            print!("{}", concorde::render(&outs, if extras.all_rows { usize::MAX } else { 30 }));
+            Ok(())
+        }
         other => Err(format!("unknown command `{other}`\n\n{}", cli::USAGE)),
     }
 }
@@ -108,6 +116,51 @@ fn cmd_diff(rest: &[String]) -> Result<(), String> {
     report.save(&results_path(&name))?;
     report.print(if extras.all_rows { usize::MAX } else { 25 });
     println!("\nwall time {:.1}s; saved {}", report.wall_secs, results_path(&name).display());
+    Ok(())
+}
+
+fn cmd_sweep(rest: &[String]) -> Result<(), String> {
+    let jobs_given = rest.iter().any(|a| a == "--jobs" || a == "-j");
+    let (filter, extras) = cli::parse(rest)?;
+    let name = extras.name.clone().unwrap_or_else(|| "m4".to_string());
+    let cases = index::load_index()?;
+    let mut selected = differential::select(&cases, &filter);
+    if let Some(f) = &extras.ids {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+        let ids: std::collections::HashSet<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        selected.retain(|c| ids.contains(c.id().as_str()));
+    }
+    let mut cfg = concorde::SweepCfg::new(extras.concorde.map_or_else(concorde::default_binary, PathBuf::from));
+    if jobs_given {
+        cfg.jobs = filter.jobs;
+    }
+    if let Some(s) = extras.build_timeout {
+        cfg.build_timeout = std::time::Duration::from_secs(s);
+    }
+    cfg.run_timeout = filter.run_timeout;
+    cfg.partial = Some(paths::results_dir().join(format!("{name}.partial.jsonl")));
+    if !cfg.concorde.is_file() {
+        return Err(format!("{} not found (cargo build --release -p concorde-driver)", cfg.concorde.display()));
+    }
+    println!(
+        "{} cases selected; concorde {}; {} workers, one build at a time",
+        selected.len(),
+        cfg.concorde.display(),
+        cfg.jobs
+    );
+    let t = std::time::Instant::now();
+    let mut outs = concorde::sweep(&selected, &cfg);
+    let path = concorde::results_path(&name);
+    if extras.update {
+        let mut base = concorde::load(&path)?;
+        concorde::merge(&mut base, outs);
+        outs = base;
+    }
+    concorde::save(&path, &outs)?;
+    let text = concorde::render(&outs, if extras.all_rows { usize::MAX } else { 30 });
+    std::fs::write(paths::results_dir().join(format!("{name}.summary.txt")), &text).map_err(|e| e.to_string())?;
+    print!("{text}");
+    println!("\nwall time {:.0} s; saved {}", t.elapsed().as_secs_f64(), path.display());
     Ok(())
 }
 

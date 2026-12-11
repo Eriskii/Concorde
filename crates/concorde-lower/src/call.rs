@@ -607,13 +607,54 @@ impl Fx<'_, '_, '_> {
     }
 
     /// A C call through the GOT (AAPCS64 for scalars and pointers).
+    /// The number of fixed parameters of a C-variadic foreign fn, `None` for others.
+    fn variadic_fixed(&mut self, def: u32) -> Option<usize> {
+        let t = self.cx.w.ty_of[def as usize];
+        if t == 0 || self.cx.tkind(t) != tk::FN_PTR {
+            return None;
+        }
+        let e = self.cx.ent(t);
+        let l = self.cx.list(e[1]);
+        (l[0] & concorde_ty::consts::fnh::VARIADIC != 0).then(|| l.len() - 2)
+    }
+
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
         let name = format!("_{}", self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def)));
         let imp = self.b.m.import(&name);
         let mut args: Vec<(u8, Slot)> = vec![];
         let (mut ni, mut nf) = (0u16, 0u16);
-        for &(v, t) in vals {
+        // A C-variadic fn (`printf(fmt, ...)`): Apple arm64 passes the variadic part on the stack, 8 bytes per
+        // argument after C's default promotions (`f32` to `f64`, narrow integers to `int`).
+        let fixed = self.variadic_fixed(def);
+        let mut stk = 0u32;
+        for (i, &(v, t)) in vals.iter().enumerate() {
             let tl = self.tl(t)?;
+            if fixed.is_some_and(|n| i >= n) {
+                let ty = tl.sc.ok_or("C-variadic argument of an aggregate type")?;
+                let s = self.sc(v, ty)?;
+                let (ty, s) = match ty {
+                    TY_F32 => {
+                        let d = self.tmp(TY_F64);
+                        self.b.op(OP_FPEXT, TY_F64, 0, d, s, 0);
+                        (TY_F64, d)
+                    }
+                    TY_I8 | TY_I16 => {
+                        let signed = self.cx.tkind(t) == tk::INT;
+                        (TY_I32, self.int_conv(s, ty, TY_I32, signed))
+                    }
+                    _ => (ty, s),
+                };
+                if ty == TY_I128 {
+                    stk = (stk + 15) & !15;
+                }
+                let size = if ty == TY_I128 { 16 } else { 8 };
+                if stk + size > crate::fx::OUT_ARGS {
+                    return Err("C-variadic call with more stack arguments than reserved".into());
+                }
+                self.b.op(OP_ARGSTK, ty, 0, 0, s, stk);
+                stk += size;
+                continue;
+            }
             let Some(ty) = tl.sc else {
                 if tl.size == 0 {
                     continue;

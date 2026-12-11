@@ -79,6 +79,8 @@ const BODIES: &[(&str, u32)] = &[
     ("let a = b; foo(a);", ENTRY_STMTS),
     ("Some(x) | None", ENTRY_PAT),
     ("&'a mut [u8; 4]", ENTRY_TYPE),
+    // Box patterns in struct-field shorthand (`box_patterns`): read as `name: box [ref] [mut] name`.
+    ("E::S { box a, box ref b, box mut c, box ref mut d, ref e, f: box g, .. }", ENTRY_PAT),
 ];
 
 #[test]

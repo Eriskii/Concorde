@@ -5,9 +5,9 @@ signed executable, with `core`, `alloc` and `std` compiled from source on every 
 Mach-O). Correctness means the compiled program behaves exactly like rustc 1.99.1's build of it.
 
 Status: in development. Every build compiles the whole std graph from source (core, alloc, std and their 17
-dependency crates, about 54k function bodies), and a std hello world now builds and runs, matching rustc's output,
-in about 0.4 s on an M5 Pro. The small test programs (`crates/concorde-driver/tests/m1`, `m2`) all match rustc; the
-larger ones (`m3`) are being worked through. Not there yet: about 10% of std's functions still compile to stubs that
+dependency crates, about 54k function bodies), and std programs now build and run, matching rustc's output: hello world in about 0.3 s on an M5 Pro. All test
+programs (`crates/concorde-driver/tests/m1`, `m2`, `m3`: 57 programs, including vec+sort, strings, hashmap, trait
+objects and generics) match rustc. Not there yet: about 10% of std's functions still compile to stubs that
 abort if called, panics abort instead of unwinding, there is no borrow checker, no proc macros, and rustc's own test
 suite has not been run. `docs/SPEED.md` measures where the time goes and what it takes to beat rustc's 51 ms.
 

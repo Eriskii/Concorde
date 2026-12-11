@@ -198,6 +198,12 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
+    // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
+    // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
+    // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.
+    let room = std::env::var_os("CONCORDE_FRONT_ROOM")
+        .is_none_or(|v| v != "0")
+        .then(|| adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10));
     tm.adapt = ms(t);
     drop(span);
 
@@ -250,6 +256,9 @@ pub fn run_with<R: Send>(
     if std::env::var_os("CONCORDE_FRONT_PREFAULT_PARSE").is_none_or(|v| v != "0") {
         let tokens = nt * 2 / 5;
         drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    }
+    if let Some(r) = room {
+        r.join();
     }
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
     drop(span);

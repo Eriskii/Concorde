@@ -38,6 +38,10 @@ fn once(lib: std::path::PathBuf) {
     let adapt = ms(t);
     drop(sp);
     let mut syn = syn_thread.join().unwrap().expect("parser");
+    // As `run` does (`CONCORDE_FRONT_ROOM=0` leaves it out).
+    let room = std::env::var_os("CONCORDE_FRONT_ROOM")
+        .is_none_or(|v| v != "0")
+        .then(|| adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10));
     let t = Instant::now();
     let sp = trace::span("front: expander start");
     ex.start();
@@ -49,6 +53,9 @@ fn once(lib: std::path::PathBuf) {
     if std::env::var_os("CONCORDE_FRONT_PREFAULT_PARSE").is_none_or(|v| v != "0") {
         let tokens = ld.n_tokens * 2 / 5;
         drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    }
+    if let Some(r) = room {
+        r.join();
     }
     ex.round(&mut syn).expect("round 0");
     let round0 = ms(t);

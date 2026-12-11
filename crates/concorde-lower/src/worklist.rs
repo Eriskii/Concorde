@@ -418,12 +418,57 @@ pub fn lower_all<'a>(
         }
         let _ = std::fs::write(path, out);
     }
+    // Development aid: every function of the module in id order (name, ops, hashes of its ops' shape and of the ops
+    // themselves) and the images, to find what differs between two builds that should give the same bytes.
+    if let Ok(path) = std::env::var("CONCORDE_LOWER_FUNCS") {
+        let _ = std::fs::write(path, funcs_listing(&m, &st.names));
+    }
     st.stages.push(("  of which: names for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
     drop(span);
     // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens
     // of ms (39 ms measured for a std hello world) for nothing.
     std::mem::forget(cx);
     Ok((m, st))
+}
+
+/// `CONCORDE_LOWER_FUNCS`: one line per function (id, name, op count, hash of the ops' codes, types and flags, hash of
+/// the whole ops), then the sizes and hashes of the images.
+fn funcs_listing(m: &ModuleBuf, names: &[String]) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let mut starts: Vec<u32> = ffo.to_vec();
+    starts.sort_unstable();
+    let ops = &m.ops.as_slice()[..m.n_ops];
+    let mut out = String::new();
+    for (f, &lo) in ffo.iter().enumerate() {
+        let hi = starts.get(starts.partition_point(|&s| s <= lo)).map_or(m.n_ops, |&s| s as usize);
+        let (mut shape, mut all) = (DefaultHasher::new(), DefaultHasher::new());
+        for o in &ops[(lo as usize).min(hi)..hi] {
+            (o.code, o.ty, o.flags).hash(&mut shape);
+            (o.code, o.ty, o.flags, o.d, o.a, o.b).hash(&mut all);
+        }
+        let name = names.get(f).map_or("?", |s| s.as_str());
+        let n = hi.saturating_sub(lo as usize);
+        out.push_str(&format!("{f}\t{name}\t{n}\t{:016x}\t{:016x}\n", shape.finish(), all.finish()));
+    }
+    let h = |b: &[u8]| {
+        let mut x = DefaultHasher::new();
+        b.hash(&mut x);
+        x.finish()
+    };
+    out.push_str(&format!(
+        "rodata {} {:016x} data {} {:016x} tdata {} {:016x} imports {} relocs {} tlvs {}\n",
+        m.rodata.len(),
+        h(&m.rodata),
+        m.data.len(),
+        h(&m.data),
+        m.tdata.len(),
+        h(&m.tdata),
+        m.imports.len(),
+        m.relocs.len(),
+        m.tlvs.len()
+    ));
+    out
 }
 
 pub(crate) fn describe(cx: &Cx, key: &Key) -> String {

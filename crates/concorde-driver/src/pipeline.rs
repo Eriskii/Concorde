@@ -6,13 +6,14 @@ use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::score::Score;
 use concorde_check::exec::{EnvLater, Verdict, run_typed_beside};
 use concorde_check::prep::{
-    BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world_beside,
+    BodySrc, Early, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world_early,
 };
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
 use concorde_front::{Options, run_with};
 use concorde_load::UserCrate;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -126,7 +127,40 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     drop(span_d);
     let span_w = trace::span("tables: prepare_world");
-    let (mut p, bodies) = prepare_world_beside(&world, &dump, &strips, cfg.threads, || world.body_paths());
+    // The param envs of every def with a body are elaborated on threads of their own (`concorde_check::gpu::env`; they
+    // need only the solver world and the interner) into a copy of the interner, from the moment the tables' thread
+    // puts those into `early` (with the crates the program links and the defs with a body, from the facts), while this
+    // thread still makes every body's paths on the GPU (`World::body_paths`), then beside the body preparation and the
+    // check. The CPU type check starts as soon as the bodies are prepared, before the table is done: its workers take
+    // the table at their next chunk once it is, and the results and the interner are those of building the table
+    // first (`concorde_check::typed_run`). `CONCORDE_ENV_TABLE=0` turns the table off; `=first` builds it before the
+    // check.
+    let env_mode = std::env::var("CONCORDE_ENV_TABLE").unwrap_or_default();
+    let env_table = env_mode != "0";
+    let user = user_crate(&dump)?;
+    let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
+    let later = Arc::new(EnvLater::new());
+    let env_thread = env_table.then(|| {
+        let (early, later, threads) = (early.clone(), later.clone(), cfg.threads);
+        std::thread::spawn(move || {
+            let (sw, tcx, (_, defs)) = early.wait();
+            let t = Instant::now();
+            let _s = trace::span("param envs");
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                concorde_check::gpu::env::build_beside(sw, tcx, defs, threads)
+            }));
+            let _ = later.set(r.ok());
+            ms(t)
+        })
+    });
+    let specs = &world.corpus.specs;
+    let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
+        let linked = linked_crates(specs, f, sw, user);
+        let defs = body_defs(f, sw, &linked);
+        (linked, defs)
+    };
+    let (tables, bodies) =
+        prepare_world_early(&world, &dump, &strips, cfg.threads, || world.body_paths(), &early, pick);
     if let Some(b) = bodies? {
         world.bodies = Some(b);
     }
@@ -144,15 +178,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     src.pre = pre;
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
     drop(span);
-    for (k, v) in &p.stats.ms {
+    for (k, v) in &tables.stats.ms {
         sc.stage_sub(k, *v);
     }
 
-    // Which crates, which bodies.
-    let user = user_crate(&dump)?;
-    let linked = linked_crates(&world.corpus.specs, &p.facts, &p.sworld, user);
-    sc.crates = world.corpus.specs.iter().zip(&linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
-    let defs = body_defs(&p.facts, &p.sworld, &linked);
+    // Which crates, which bodies (picked by the tables' thread).
+    let (sw, tcx, (linked, defs)) = early.get().expect("the tables put the solver world");
+    sc.crates = world.corpus.specs.iter().zip(linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
@@ -163,31 +195,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         bodies: world.bodies.as_ref(),
         merged_old: &world.merged_old,
     };
-    // The param envs of every def with a body are elaborated meanwhile, on threads of their own
-    // (`concorde_check::gpu::env`; they need only the solver world), into a copy of the interner. The CPU type check
-    // starts as soon as the bodies are prepared, before the table is done: its workers take the table at their next
-    // chunk once it is, and the results and the interner are those of building the table first
-    // (`concorde_check::typed_run`). `CONCORDE_ENV_TABLE=0` turns the table off; `=first` builds it before the check.
-    let env_mode = std::env::var("CONCORDE_ENV_TABLE").unwrap_or_default();
-    let env_table = env_mode != "0";
+    // The param env table (started above) runs beside.
     let mut on_gpu = check_on_gpu();
     let overlap = env_table && !on_gpu && env_mode != "first";
-    let later = EnvLater::new();
-    let (sw, facts) = (&p.sworld, &p.facts);
+    let facts = &tables.facts;
     let mut t_check = None;
-    let (batch, checked, env_ms) = std::thread::scope(|scope| {
-        let (tcx, defs, later) = (&p.tcx, &defs, &later);
-        let h = env_table.then(|| {
-            scope.spawn(move || {
-                let t = Instant::now();
-                let _s = trace::span("param envs");
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    concorde_check::gpu::env::build_beside(sw, tcx, defs, cfg.threads)
-                }));
-                let _ = later.set(r.ok());
-                ms(t)
-            })
-        });
+    let (batch, checked, env_ms) = {
         let span = trace::span("bodies prep");
         let mut batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, facts, sw, defs, cfg.threads);
         drop(span);
@@ -202,15 +215,19 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             let span = trace::span("type check");
             let bodies = std::mem::take(&mut b.bodies);
             let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
-            let (tr, adts) = check_cpu(&p.facts, sw, &dump, tcx, bodies, cfg.threads, overlap.then_some(later));
+            let (tr, adts) = check_cpu(facts, sw, &dump, tcx, bodies, cfg.threads, overlap.then_some(&*later));
             drop(span);
             t_check = Some((prep_ms, ms(tc)));
             checked = Some((tr, adts, defs));
         }
-        let env_ms = h.map(|h| h.join().expect("param env thread"));
+        let env_ms = env_thread.map(|h| h.join().expect("param env thread"));
         (batch, checked, env_ms)
-    });
+    };
+    // The env thread is done: the solver world and the interner come back.
+    let (sworld, tcx, _) = Arc::into_inner(early).and_then(|e| e.into_inner()).expect("the solver world");
+    let mut p = tables.with(Some((sworld, tcx)));
     let mut batch = batch?;
+    let later = Arc::into_inner(later).expect("the env table");
     let (env_tcx, mut env_tab) = match later.into_inner().flatten() {
         Some((t, e)) => (Some(t), Some(e)),
         None => (None, None),

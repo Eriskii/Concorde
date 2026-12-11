@@ -87,7 +87,8 @@ fn init() -> bool {
     on
 }
 
-fn uptime_ns() -> u64 {
+/// `CLOCK_UPTIME_RAW` nanoseconds (the clock of `mach_absolute_time`), whether tracing is on or not.
+pub fn uptime_ns() -> u64 {
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 }
 
@@ -443,6 +444,6 @@ fn write_mem<'a>(out: &mut Vec<u8>, name_of: &dyn Fn(u32) -> &'a str) {
         for (i, f) in b.frames.iter().take_while(|&&f| f != 0).enumerate() {
             let _ = write!(out, "{}{f:x}", if i > 0 { "," } else { "" });
         }
-        let _ = writeln!(out);
+        let _ = writeln!(out, "\t{:x}\t{:x}", b.addr, b.old_addr);
     }
 }

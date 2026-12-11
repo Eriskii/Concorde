@@ -43,7 +43,8 @@ def load(path):
             d["vm"][int(f[4])][int(f[3])] = int(f[5])
         elif k == "big":
             frames = [int(x, 16) for x in f[8].split(",")] if len(f) > 8 and f[8] else []
-            d["big"].append((int(f[1]), f[2], f[3], int(f[4]), int(f[5]), f[6], int(f[7]), frames))
+            addr = (int(f[9], 16), int(f[10], 16)) if len(f) > 10 else (0, 0)
+            d["big"].append((int(f[1]), f[2], f[3], int(f[4]), int(f[5]), f[6], int(f[7]), frames, addr))
         elif k == "meta":
             d["meta"][f[3]] = f[6]
     for k in ("flt", "sys", "fp", "live"):
@@ -443,7 +444,7 @@ def main():
     print()
     # Large allocations by site.
     agg = defaultdict(lambda: [0, 0, 0, 0, set(), defaultdict(int)])
-    for tid, th, span, t, nbytes, kind, old, frames in d["big"]:
+    for tid, th, span, t, nbytes, kind, old, frames, _ in d["big"]:
         k = (kind if kind in ("map", "metal") else "heap", site(sym, frames))
         e = agg[k]
         if kind == "free":
@@ -466,6 +467,32 @@ def main():
     for (kind, _), e in agg.items():
         tot[kind] += e[1]
     print("  totals: " + ", ".join(f"{k} {v / 2**20:.0f} MB" for k, v in tot.items()))
+    # Large heap blocks still live at the end (matched by address: what exit tears down), by the site that made or last
+    # grew them.
+    if not any(b[8][0] for b in d["big"]):
+        return
+    live = {}
+    for tid, th, span, t, nbytes, kind, old, frames, (addr, old_addr) in sorted(d["big"], key=lambda b: b[3]):
+        if kind == "free":
+            live.pop(addr, None)
+        elif kind in ("alloc", "grow", "grow-move"):
+            if kind == "grow-move":
+                live.pop(old_addr, None)
+            prev = live.get(addr)
+            first = prev[2] if prev else span
+            live[addr] = (nbytes, site(sym, frames) if prev is None else prev[1], first)
+    by = defaultdict(lambda: [0, 0, set()])
+    for nbytes, st, span in live.values():
+        e = by[st]
+        e[0] += 1
+        e[1] += nbytes
+        e[2].add(span.replace("front: ", "")[:28])
+    print()
+    print(f"large heap blocks live at the end: {len(live)} blocks, {sum(v[0] for v in live.values()) / 2**20:.0f} MB "
+          "(by the site that allocated them)")
+    for st, (n, b, spans) in sorted(by.items(), key=lambda kv: -kv[1][1])[:nsites]:
+        print(f"  {b / 2**20:7.0f} MB {n:5d}x  {st}")
+        print(f"            in {','.join(sorted(spans))[:90]}")
 
 
 if __name__ == "__main__":

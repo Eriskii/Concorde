@@ -17,6 +17,47 @@ swing by 2x when another process holds or shares the GPU (it shows as front `ctx
 - Executable bytes: `concorde scoreboard hello.rs -o <same path>` twice, `shasum` (the code signature names the file).
 - M1 30/30 (`tests/run_m1.py`), the oracle (AGENT-RULES.md) when front output changes.
 
+## Sixth round (2026-12-10 late night, "speed"): the exit measured; four changes written, not yet run
+
+Stopped early by a GPU tripwire set at 23:26 by another agent's process (not cleared by 00:40); nothing of this round
+ran on the GPU after that. Done before it (committed):
+
+- Exit measurement aids (`6567694`): `CONCORDE_EXIT_STAMP=1` (the uptime clock at `main`, at the end of the stages
+  and before `exit`; `scratchpad/sp6/exitprobe.py` reads the same clock around `posix_spawn` / `wait4`),
+  `CONCORDE_EXIT_PROBE=<tags>` (unmaps every private region of the listed VM tags before an `_exit`),
+  `concorde-gpu/examples/bench_exit.rs` (teardown per kind of memory), block addresses in the memory trace and
+  `memory.py`'s list of the large heap blocks live at the end.
+- The findings (SPEED.md "Exit"): the external-minus-total gap is 26-34 ms at load 15-19 (not 45-50), of it 21-26 ms
+  the kernel's teardown; the heap is 14 of 21 ms of that (large blocks 514 MB 8 ms, small chunks 389 MB 4.6, the
+  adopted loader columns 186 MB 2.5), Metal's 970 MB and the rest 7 ms; the large-block layer's 64 MB reservations
+  make its pages cost about twice what tightly mapped pages cost; unmapping on a helper thread does not hold up
+  threads that fault meanwhile.
+- SPEED item 6 designed with estimates (SPEED.md "Check and lower overlapped: design"): the overlap can remove the
+  11.6 ms serial tail between the last check worker and lowering's round 0; a pipelined tail without a new interner
+  gets -7 to -8 ms of it.
+
+Written after the tripwire, built, clippy clean, concorde-cpu's unit tests pass, but not run end to end (no M1-M3,
+no hashes, no timing): `scratchpad/sp6/pending-all.patch`, uncommitted in the worktree.
+
+1. **The param-env table in the deferred body-path window** (the lead's request): `prep::prepare_world_early` puts
+   the solver world, the interner and the driver's pick (linked crates, defs with a body) into an `Early` cell the
+   moment the tables' thread has them; the driver's env thread waits on it and starts while the driver thread still
+   makes the body paths on the GPU (about 11 ms earlier than now, by fixed's trace). The results must be the same
+   (same inputs to `build_beside`); to verify with `CONCORDE_BODY_HASH=1` and the executable's bytes against main,
+   for `CONCORDE_ENV_TABLE` unset / `first` / `0`, `CONCORDE_DEFER_BODY_PATHS=0` and several thread counts.
+2. **Trimmed reservations**: `concorde_cpu::big::trim()` (the untouched end of every large block's reservation beyond
+   1.25x its high-water mark, and the cached free blocks, unmapped; run on a helper thread while codegen runs;
+   `CONCORDE_TRIM=0` turns it off), and a thread that ends unmaps the untouched rest of its small-block chunk
+   (`CONCORDE_SMALL_TRIM=0`). Expected: teardown -2.5 to -4 ms (measured on the same layout outside the compiler).
+3. **The scoreboard's account of lowering's stubs beside codegen** (`Score::of_lowering`, `take_lowering`): about
+   2.5 ms on the driver thread between lowering and codegen in a trace.
+4. **The session filled beside the signature consts' preparation** (about 1 ms).
+
+Next, in order: verify and measure these four; the "live at the end" memory trace (`memory.py`) to find dead heap
+for a helper thread to unmap during lowering; design A of item 6 (the pipelined tail); the front's body step
+(`CONCORDE_FRONT_ROUNDS=1` for its parts: in an old trace, macro expansion 22.5 of 55.7 ms, plan + stage 9.2, parse
+16.3, link 3.0).
+
 ## Fifth round (2026-12-10 night, "speed"): the pending patches, interner-id independence, lowering rounds
 
 Taken over from the fourth round (cut short by a GPU tripwire). The machine was at load 55-120 throughout (the user's

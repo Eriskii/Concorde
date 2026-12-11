@@ -659,6 +659,15 @@ round's parse while the round commits, `Syn::prefault_job`, would cut that), the
 and plan writes in node order; the parse of the first committed half could run while the second half commits), the
 late pieces' CPU parse (4 ms, two thirds system time), staging's derived bodies (4 ms) and write (2 ms, faults).
 
+Recycling the parser's buffers (written, `scratchpad/sp7/pagebuf-recycle.patch`, not verified: a GPU tripwire set by
+another agent stopped the round): a dropped `PageBuf` zeroed in place with `madvise(MADV_ZERO)` on a thread of its own
+and put back into the prefault cache. A first version cut the body step's page faults by a third (20.5k -> 13.9k) and
+front bodies by 2-3 ms, but held up to 1 GiB resident until codegen, and with the machine short of free pages (the
+user's GPU jobs wire 21 GB) lowering's page faults got slower (+5 to +7 ms); the patch caps it at 384 MB and unmaps it
+after the front. The CPU twin's share of the late body pieces (`CONCORDE_LATE_CPU`, 30%) measured 1.7 ms better at
+40% with the GPU busy with the user's jobs (13 runs, load 4); not changed, since the best share depends on how busy
+the GPU is.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

@@ -54,6 +54,23 @@ A/B (15 runs, load 3-4): front bodies 50.3 -> 41.7 ms, total 245.4 -> 237.4.
 and modules freed on a background thread after the merge. Teardown 20.8 -> 15.0 ms (13 runs, load 6); codegen +0.7 ms
 at load 6-8. Byte-identical; M1-M3 30/18/9.
 
+**Stopped by a GPU tripwire** set at 06:58 by another agent's process (pid 27464, `wt/prog/target/release/concorde`);
+nothing of this round ran on the GPU after that (the last run of mine ended at 06:57). Written, CPU-checked, not
+committed (needs GPU runs to verify and measure): **PageBuf recycling**, `scratchpad/sp7/pagebuf-recycle.patch`, left
+applied in the worktree. A dropped `PageBuf` of 1 MiB or more is zeroed in place on a thread of its own with
+`madvise(MADV_ZERO)` (measured outside the compiler: 96 MB of resident pages zeroed in 1.2 ms, the pages stay
+resident, untouched ones stay untouched; first touch of the same 96 MB took 48 ms on this machine) and put into the
+prefault cache, so the CPU parser's next call finds resident zeroed buffers instead of faulting fresh ones;
+`concorde_cpu::trim_cache` unmaps the cache after the front; `CONCORDE_PAGEBUF_RECYCLE=0` turns it off; two unit tests
+(concorde-cpu's tests pass). Its first version (cap 1 GiB, the cache unmapped only at codegen) was run: byte-identical
+(hashes and executable, also with the recycling off and 3 threads); the body step's page faults 20.5k -> 13.9k
+(the macro rounds' parses 2632 / 1658 / 1662 -> 389 / 763 / 590 faults, their system time 30 -> 12 ms for the first),
+front bodies -1.8 and -3.5 ms in two A/Bs (17 runs, load 7), but lowering +5.5 and +7.5 ms: the machine had about
+470 MB of free pages (21 GB wired by the user's GPU jobs, swap 13.4 of 14.3 GB used), and the recycled regions held
+resident through the check and lowering made their page faults slower. The patch's version caps the recycled
+mappings at 384 MB and unmaps them right after the front (no big parse follows); not run. To do: verify (hashes,
+executable, M1-M3) and A/B it with `CONCORDE_PAGEBUF_RECYCLE=0` as the other arm, watching lowering.
+
 ## Sixth round (2026-12-10 late night, "speed"): the exit measured; four changes written (verified and committed in the seventh)
 
 Stopped early by a GPU tripwire set at 23:26 by another agent's process (not cleared by 00:40); nothing of this round

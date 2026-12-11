@@ -241,6 +241,12 @@ tripwire at 23:26 (`wt/prog`), so everything after that was CPU only; what needs
   three hold 3,770 of 4,640 calls; the rest are chained calls of recursive macros, 0.1-0.3 ms each), builtins 0.9
   (serial), derives 4, parse 4 (was 6.5), append, link and scan 2.1; the round is mostly parallel work, much of it
   page faults (system time about half of its CPU time).
+- **Item expansion: the rounds' room in the expander's columns faulted in before round 0** (`adapt::room`: the next
+  0.5x loaded tokens and 0.7x nodes of the token and arena columns, touched on a thread of its own from the end of
+  adapt until round 0; nothing appends before it): round 0 18.0 -> 16.6 ms, its macro_rules 7.2 -> 5.5 ms
+  (`expand_timing`, medians of 9 interleaved runs, load 1.5). With the parse prefault, round 0 on the CPU went from
+  21.2 to 16.6 ms; expansions, tokens and nodes are the same. `CONCORDE_FRONT_ROOM=0` and
+  `CONCORDE_FRONT_PREFAULT_PARSE=0` turn the two off.
 - **Resolve -> header pass -> collect as one GPU chain** (written, not run: `scratchpad/fx2/pipeline-chain.patch`,
   also `git stash` "pipeline chain"): `resolve_headers_begin` commits the resolver's first command buffer without
   waiting, the header pass becomes one command buffer (count, scan, paths, merge; room for records from the splice's

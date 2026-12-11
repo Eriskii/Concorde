@@ -416,8 +416,6 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }
-    sc.root_kind = ls.root_fids.iter().copied().zip(root_const).collect();
-    sc.take_lower(&ls);
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
     sc.blocks = m.n_blocks;
@@ -430,10 +428,24 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let t = Instant::now();
     let span = trace::span("codegen");
     let paths = &p.facts.paths;
-    let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going)?;
-    let t_imports = ms(t);
-    let mut runs = vec![];
-    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, paths, cfg.keep_going, &mut runs)?);
+    // The scoreboard's account of lowering's stubs (about 2 ms for std hello's 3.7k: their reasons normalized, the roots
+    // by function) is made on a thread of its own while codegen runs.
+    let (cg, lowered) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            let _s = trace::span("scoreboard: lowering's stubs");
+            Score::of_lowering(&ls, root_const)
+        });
+        let mut cg = || {
+            let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going)?;
+            let t_imports = ms(t);
+            let mut runs = vec![];
+            rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, paths, cfg.keep_going, &mut runs)?);
+            Ok::<_, String>((rejected, t_imports, runs))
+        };
+        (cg(), h.join().expect("scoreboard thread"))
+    });
+    sc.take_lowering(lowered);
+    let (rejected, t_imports, runs) = cg?;
     sc.take_rejected(&rejected, &ls, paths);
     sc.stage("codegen + link + sign (cpu)", ms(t));
     drop(span);

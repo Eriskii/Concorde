@@ -441,6 +441,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // `CONCORDE_TRIM=0` leaves them.
     if std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0") {
         std::thread::spawn(|| {
+            // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
+            concorde_cpu::Qos::Background.set_current();
             let _s = trace::span("trim the large blocks' reservations");
             concorde_cpu::big::trim()
         });

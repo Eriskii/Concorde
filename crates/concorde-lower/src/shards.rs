@@ -157,7 +157,27 @@ struct Out {
     /// Instances the shard declared in the free round that an earlier round dealt: function id, ledger index.
     free_ext: Vec<(u32, u32)>,
     ms: f64,
+    /// What of the shard's context is dead once it finished and big enough to free (`Grave`).
+    grave: Grave,
 }
+
+/// The large owned parts of a finished shard's context, freed on a thread of their own after the merge
+/// (`rounds`): its interner copy and its const evaluator's scratch (8 MiB interpreter stacks, scratch modules). The
+/// rest of the context is left to the process's end. Freeing these before the exit takes them out of the kernel's
+/// teardown (docs/SPEED.md, "Exit"). Held only to be freed.
+#[allow(dead_code)]
+struct Grave {
+    tcx: Tcx,
+    ceval: crate::ceval::Scratch,
+}
+
+/// The shards' graves and modules once merged, sent to the thread that frees them.
+#[allow(dead_code)]
+struct Dead(Vec<Grave>, Vec<Appendix>);
+
+// SAFETY: plain memory and Metal buffers (whose release is thread-safe) that nothing references any more: the merge
+// copied what it needed from the modules, and the graves were taken out of contexts that are never used again.
+unsafe impl Send for Dead {}
 
 // SAFETY: as for `Job`: the module and everything else in it belong to this shard alone.
 unsafe impl Send for Out {}
@@ -450,10 +470,13 @@ impl<'a> Shard<'a> {
         let refs = self.cx.refs.take().map(|r| *r).unwrap_or_default();
         st.stages.clear();
         let ms = self.ms;
-        let Shard { cx, m, free_ext, .. } = self;
-        // The process ends soon: freeing the shard's caches and interner would only cost time.
+        let Shard { mut cx, m, free_ext, .. } = self;
+        let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let grave =
+            Grave { tcx: std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare), ceval: std::mem::take(&mut cx.ceval) };
+        // The process ends soon: freeing the rest of the shard's caches would only cost time.
         std::mem::forget(cx);
-        Out { app: Appendix { m, statics, funcs }, st, names, refs, inits, ext_roots, free_ext, ms }
+        Out { app: Appendix { m, statics, funcs }, st, names, refs, inits, ext_roots, free_ext, ms, grave }
     }
 }
 
@@ -731,6 +754,7 @@ pub(crate) fn rounds<'a>(
     // The merge plans each shard as soon as it and every earlier one have finished (`Merger::add`).
     let mut mg = Merger::new(m, base);
     let mut apps = vec![];
+    let mut graves = vec![];
     let mut rest = vec![];
     // Where each root and each instance was lowered: a root by its owner (`partition`), an instance by the shard the
     // ledger names.
@@ -892,6 +916,7 @@ pub(crate) fn rounds<'a>(
             ext_roots.push(o.ext_roots.iter().copied().collect());
             free_ext.push(o.free_ext.iter().copied().collect::<FxMap<u32, u32>>());
             apps.push(o.app);
+            graves.push(o.grave);
             rest.push((o.st, o.names, o.refs, o.inits, o.ms));
         }
         drop(span);
@@ -991,8 +1016,19 @@ pub(crate) fn rounds<'a>(
         ("  of which: merge", t_merge - t_rounds),
         ("  of which: what main reaches (replayed)", t_reach - t_merge),
     ];
-    // The shards' modules are merged: their Metal buffers are no longer needed, but freeing them is not worth the time.
-    std::mem::forget(apps);
+    // The shards' modules are merged and their contexts done: what is big of them is freed on a thread of its own
+    // (`CONCORDE_LOWER_FREE_DEAD=0` leaves it to the exit).
+    let dead = Dead(graves, apps);
+    if std::env::var_os("CONCORDE_LOWER_FREE_DEAD").is_none_or(|v| v != "0") {
+        std::thread::spawn(move || {
+            // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
+            concorde_cpu::Qos::Background.set_current();
+            let _s = trace::span("lower: free the shards' graves and modules");
+            drop(dead)
+        });
+    } else {
+        std::mem::forget(dead);
+    }
     Ok(Lowered { names, inits })
 }
 

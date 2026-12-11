@@ -29,9 +29,9 @@ agents, so every number says what the load was.
   stage, and the large allocations by code site ("Memory" below). It slows the build by 10-20%. One such run tripped
   the GPU watchdog (2026-12-10, cause not known: the sampler's region walk took VM locks every 4 ms; the walk is now
   opt-in, `CONCORDE_MEM=vm`, and every 16 ms); use it sparingly.
-- Wall from outside (`python3`, `time.perf_counter` around the process) is about 28 ms more than the scoreboard's total:
-  3.5 ms before `main` and about 24 ms after it (printing, then process teardown of a 1.5 GB resident, 2.2 GB peak
-  footprint).
+- Wall from outside (`python3`, `time.perf_counter` around the process) is 26-34 ms more than the scoreboard's total
+  at load 15-19: 3.6-4.3 ms before `main`, 1.6-2.1 ms of printing after the stages, and 21-26 ms of process teardown
+  (2.2 GB resident). `CONCORDE_EXIT_STAMP=1` splits it exactly ("Exit" below).
 
 ## Headline numbers
 
@@ -337,7 +337,11 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    stage removes most of it. Proven cost, speculative gain: front -30 to -50 ms, exit -15 ms.
 6. **Check and lower overlapped.** Needs an interner both can append to while the other reads: a concurrent
    append-only interner with per-thread overflow ids (the design change; today every worker and shard copies the whole
-   interner and the copies' ids collide). Then lowering starts on the chunks already imported. Speculative -25 ms.
+   interner and the copies' ids collide). Then lowering starts on the chunks already imported. Measured since: what
+   the overlap can remove is the serial tail between the last check worker and lowering's round 0, 11.6 ms in a trace
+   (the rest would be two CPU-bound phases sharing the same 16 cores); a pipelined tail without the new interner gets
+   most of it. Design and estimate in "Check and lower overlapped: design" below: -7 to -8 ms for the pipelined tail,
+   -10 to -12 ms for the full overlap.
 7. **A cheaper checker per node.** The profile (`TYPES.md`) has no dominant category: solver `drive` 107 ms, typed
    results 75, `gen_all` 64, interning 1.6M calls about 50 ms, all summed. An allocation-free arena layout (node
    variables in a flat array, types built in a bump arena and interned once at chunk end, no `HashMap` per body)
@@ -359,7 +363,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 - The front cannot go below about 60 ms while it is a chain of whole-graph rounds that copy everything into fresh
   memory: item 5 and a GPU-resident world are the design change.
 - Lowering cannot go below about 20 ms on the CPU (300 ms of shard work); GPU lowering (`LOWER.md`) is the design change.
-- Exit cannot go below about 20 ms with a 2 GB footprint.
+- Exit costs 4.7 ms per GB of resident memory on a quiet machine (10 ms at load 17), more for the large-block layer's
+  sparse reservations; releasing dead memory on a helper thread before the end is the only way around it without
+  detaching the teardown ("Exit").
 
 ## Memory (2026-12-10)
 
@@ -548,6 +554,106 @@ are noise (one set of 9 at load 19 had every front near 670 ms).
    memory on a helper thread while lowering runs (it needs owners outside this area to drop or hand over their data).
 5. **Idle workers**: done (park at once, "Idle workers and zeroing" below).
 
+
+## Exit (2026-12-10 night, sixth round)
+
+`CONCORDE_EXIT_STAMP=1` makes the process print the uptime clock (`CLOCK_UPTIME_RAW`, which Python reads as
+`time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)`) at `main`, at the end of the stages and right before `exit`; a parent
+that reads the same clock around `posix_spawn` and `wait4` (`scratchpad/sp6/exitprobe.py`) splits the external wall.
+Std hello, main 28f832e, load 15-19 (other agents; the front includes waits for the GPU lock), medians of 5:
+
+| part | ms |
+| --- | ---: |
+| `posix_spawn` .. `main` | 3.6-4.3 |
+| end of the stages .. `exit` (the scoreboard printed, the build thread joined, the temp dir removed) | 1.6-2.1 |
+| `exit` .. the parent wakes: the kernel's teardown | 21.1-25.8 |
+| external wall minus the scoreboard total | 26.5-32.0 |
+
+`ab.py` (which launches through `/usr/bin/time -l`) gave 33.8 ms at the same load as 32.0 here: the 45-50 ms quoted at
+the start of this round were not reproduced (an older binary or a busier machine).
+
+**The teardown by kind of memory.** `CONCORDE_EXIT_PROBE=<tags>` unmaps every private region of the listed VM tags
+right before an `_exit` (timed inside), and the teardown left is timed from outside (medians of 5, load 15):
+
+| unmapped before the exit | resident | `munmap` inside | teardown left |
+| --- | ---: | ---: | ---: |
+| nothing | 2,220 MB | - | 21.2 ms |
+| large blocks (tag 241, 239 regions) | 514 MB | 7.8 | 13.0 |
+| small-block chunks (242, 312 regions) | 389 MB | 4.6 | 16.5 |
+| the adopted loader columns (untagged, regions of 1 MiB and more) | 186 MB | 2.3 | 18.4 |
+| all of the heap (241, 242, untagged, 240 `PageBuf`, malloc's) | about 1,160 MB | 14.2 | 6.8 |
+
+So the heap is 14.4 ms of the 21.2; Metal's 970 MB (302 regions of tag 100: the type tables of `concorde_ty::Reserve`,
+the front's columns, the base and shard modules) and the process's fixed cost are the other 6.8. Sizing `Reserve` and
+the splice and token bounds from counts would shrink Metal's resident by a few hundred MB: at most 2-3 ms at this load,
+so it was not done. Threads alive at the exit: 23-24 (the pools park their workers).
+
+Measured outside the compiler (`concorde-gpu/examples/bench_exit.rs`, with a Metal device; every page touched by the
+CPU; load 17, medians of 7): 1 GB as wired Metal buffers (made resident by a command buffer) 8.6 ms of teardown, as
+CPU-only Metal buffers 10.2, as anonymous memory 10.2 (16 or 1,024 mappings: +0.7 ms); 64 GB of untouched reservations
+1.2 ms (reservations are free). Without Metal (`scratchpad/sp6/cpuexit`, load 1, medians of 9): 1 GB in 16 or 239
+mappings 4.7 ms; the same touched as 239 mappings each reserved 8x larger (the large-block layer's layout) 7.4;
+`MADV_FREE` or `MADV_FREE_REUSABLE` before the exit change nothing (the pages stay resident); `munmap` before the
+exit removes it all from the teardown and costs about 9 ms for 1 GB inside the process (twice the teardown). A thread
+faulting 512 MB in took 17.3-18.1 ms alone and 18.2-19.1 ms while another thread unmapped 1 GB (in pieces of 1 MB to
+1 GB; in 64 KB pieces 22 ms): unmapping on a helper thread does not hold up threads that fault meanwhile.
+
+What follows for the next step: the heap's teardown can move off the critical path only by unmapping what is dead on a
+helper thread while lowering and codegen run (with lowering at 10 of 18 cores, a core is free), at about twice its exit
+cost in CPU. That needs to know which large blocks and small chunks are dead by then: the memory trace now records
+block addresses and `memory.py` lists the large heap blocks live at the end by the site that made them (its first
+run was stopped by the GPU tripwire). The large-block layer's 8x reservations add about 60% per GB at the exit (7.4
+against 4.7 ms quiet: about 1.4 ms for its 514 MB). Detaching the teardown into a process that outlives
+`concorde build` would remove all of it; that is the user's decision and is not proposed while the helper-thread route
+is untried.
+
+## Check and lower overlapped: design (SPEED item 6)
+
+**What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending
+within 0.7 ms of each other (706.8-707.5 ms), then on one thread: the import of the last chunks to 709.7, moving the
+bodies into the results to 712.7, the session fill to 715.8, the signature consts to 717.2, lowering's start and
+partition to 717.8 and the shard setup to 719.1, when round 0 starts. That is 11.6 ms with 1-4 cores busy. The check and
+round 0 are both CPU-bound on the same 16 threads, so running them at once gains only the idle core time of that tail
+and of the start: about 10-12 ms, not the 25 ms estimated before.
+
+**A. The pipelined tail (no new interner; the next step).** The import thread spends most of the check waiting for
+the next chunk (878 waits). It can do per chunk, as it imports: move the chunk's bodies into its results (today a
+parallel pass after the last chunk, 3 ms), and fill the session with the chunk's results (2.8 ms after the check
+today; `Session` keyed by def, so a fill per chunk gives the same maps). The signature consts can be prepared beside
+the check (they need the expander and the facts only); only their check, which interns into the final interner after
+the chunks' types, stays after the import (1.4 ms). Lowering's start, partition weights (node counts of the roots and
+of their generic callees, known from the typed bodies) and shard setup can begin as the last chunks import. Left on
+the critical path: the last chunk's import (about 0.5 ms), the signature-const check, the shard setup: about 4 ms.
+Estimate -7 to -8 ms; files: `typed_run.rs`, `session.rs` (fill per chunk), the driver, `shards.rs` (start). All in
+the driver / check scheduling / lowering top level areas.
+
+**B. The full overlap (lowering's round 0 during the check).**
+
+1. One interner for everyone: `ents` and `pool` as segmented append-only arrays (segments of 64 Ki entries allocated
+   on demand, never moved), a published length (an atomic stored with release after each append), the type and list
+   lookup tables as open-addressing tables with atomic slots. One writer: the import thread, in chunk order, so the ids
+   are what they are today (deterministic, the same for any thread count).
+2. Every reader (check worker, env worker, lowering shard) works on a snapshot length `n` (where it started): reads
+   below `n` go to the shared segments without a lock or a copy, lookups ignore ids at or above `n`, and what the
+   reader adds goes into its own overlay with ids in a disjoint range (types and pool offsets with the top bit set),
+   so a type the import appends later never collides with one a reader made. That replaces the 16 + 16 + 16 interner
+   copies of today (1.2-2.4 ms each) and keeps "equal types have equal ids" inside each reader (base first below `n`,
+   then the overlay).
+3. Lowering's roots are dealt before the check ends (deterministically, by weight as today); a shard lowers its roots
+   in order and waits for a root's chunk to be imported. The deal of every later round waits for the check's end, so
+   the rounds' contents do not depend on timing.
+4. Canonical keys against the final interner: at the merge (after the check), a spelled-out type of a key that the
+   final interner holds is written as its id, so two shards with different snapshots give one instance one key.
+5. The executable must not depend on whether a type was a base or an overlay id in a shard: true since the fifth
+   round for the env table's id shifts (`CONCORDE_ENV_TABLE=0` gives the same bytes); it would be checked with M1-M3
+   byte-identical for several thread counts and with the overlap off.
+
+Cost: every access to `Tcx::ents` / `Tcx::pool` goes through a branch (base segment or overlay): 108 direct field
+uses in 22 files of concorde-ty, concorde-check, concorde-lower and the driver, the hot `mk` / `intern_list` / `list`
+included (interning is about 50 ms of the check's CPU). Owners: concorde-ty (typing), the check, lowering internals.
+Estimate -10 to -12 ms, of which A gives -7 to -8: B only after A, and only together with item 7 (a cheaper checker
+per node), which rewrites the same interner paths. Neither was implemented this round (A needs GPU runs to verify, and
+the GPU tripwire was set from 23:26).
 
 ## Pending (from the fourth round): verified and committed in the fifth
 

@@ -237,6 +237,10 @@ impl Chk<'_> {
             (_, tk::DYN) | (tk::ADT, tk::ADT) if self.is_unsize_adt(from, to) => {
                 let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
+                // `Box<?T>` to `Box<dyn Fn(A) -> R>`: once `?T` is known (a closure gets its signature from the object).
+                if self.is_infer(sx) && self.phase == 0 {
+                    return Fire::Wait;
+                }
                 self.unsize_hint(bi, sx, sy);
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done

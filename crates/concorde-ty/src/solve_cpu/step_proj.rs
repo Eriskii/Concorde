@@ -6,7 +6,7 @@ use super::fold::Replace;
 use super::goal::*;
 use super::solver::{Solver, Step, Work};
 use super::tcx::{FxMap, dyn_parts};
-use super::unify::{UState, unify_args};
+use super::unify::{UState, clause_matches, unify_args};
 use crate::consts::{CONST_TAG, UNSET, tf, tk};
 
 pub(crate) struct ProjWork {
@@ -117,11 +117,12 @@ impl Solver<'_> {
                     self.tick(super::probe::unit::ENV, n_env);
                     let mut found = None;
                     for c in super::solver::env_clauses(self.w, &self.envs, env).to_vec() {
-                        if let Clause::Proj { item: it, args: a, term } = c {
-                            if it == item && unify_args(&self.tcx, self.tcx.list(a), &args, &mut UState::new(0), true) {
-                                found = Some(term);
-                                break;
-                            }
+                        if let Clause::Proj { item: it, args: a, term } = c
+                            && it == item
+                            && clause_matches(&self.tcx, self.tcx.list(a), &args, &mut UState::new(0))
+                        {
+                            found = Some(term);
+                            break;
                         }
                     }
                     match found {

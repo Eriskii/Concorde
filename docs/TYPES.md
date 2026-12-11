@@ -408,6 +408,18 @@ answers the item rules see.
    checker does not propagate). Oracle: semantic mismatches 512 to 477; `CStr::clone_into` turns from a mismatch
    into unsupported (`mem::replace(&mut target.inner, Box::new([0]))`: the second argument decides `?T` first, where
    rustc's first argument does).
+18. Solver: **a where-clause does not match a goal through a projection against a type parameter, or two
+   projections of different items on type parameters** (`unify.rs`, `clause_matches`, used by `assemble` for trait
+   candidates and `step_proj` for projection clauses; was: every alias pair the unification left counted as equal).
+   The clause `<<I as IntoIterator>::IntoIter as Iterator>::Item == <I as IntoIterator>::Item`, elaborated from
+   `I: IntoIterator`, answered `<Self as Iterator>::Item` with `I::Item` (`Iterator::cmp`'s closure kept variables,
+   `cmp_by` and `eq` typed `X` as `I::Item`), and `<I as IntoIterator>::IntoIter: Iterator` made `Self::Item: Iterator`
+   hold (`x.cmp(&y)` on items picked `Iterator::cmp`). A projection against any other type still matches, since the
+   clauses are not normalized (`<Iter<'a, T> as Iterator>::Item` in an impl's where-clause is `&'a T`). Oracle:
+   semantic mismatches 477 to 430.
+19. **`Box<?T>` to `Box<dyn ..>` waits for `?T` in phase 0** (`fire_basic.rs`, `fire_coerce`): the unsizing used to be
+   recorded at once and the object never gave the closure behind `?T` its signature
+   (`Box::new(move |x| n + x)` as `Box<dyn FnOnce(i32) -> i32>` left `x` unknown).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

@@ -13,12 +13,14 @@
 
 mod barrier;
 pub mod big;
+mod lock;
 pub mod mem;
 mod pages;
 mod pool;
 pub mod qos;
 mod queue;
 mod raw;
+pub mod small;
 pub mod trace;
 
 pub use barrier::{Barrier, idle_spin, spin_or_yield};

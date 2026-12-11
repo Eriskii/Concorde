@@ -6,15 +6,16 @@
 //!   keeps its address and the pages it already touched (the system allocator moves a large block to a fresh
 //!   one, copying it and faulting in the new pages: 0.5 GB moved per std build);
 //! - **freed blocks are reused within the build**: up to [`CACHE_BYTES`] of freed blocks keep their resident pages
-//!   for the next allocation that fits, instead of going back to the kernel and being zero-filled again;
+//!   for the next allocation that fits, instead of going back to the kernel and being zero-filled again (their dirty
+//!   part is cleared: large blocks read as zero until written, like fresh mappings, see [`alloc`]);
 //! - the blocks carry their own VM tag (241), so `crate::mem::vm_resident` tells them apart.
 //!
-//! The table of live blocks and the cache are fixed arrays behind one lock (no allocation inside the allocator); the
+//! The table of live blocks and the cache are fixed arrays behind one lock (`crate::lock`: no allocation inside the
+//! allocator); the
 //! lock is taken only for allocations of at least `MIN` bytes, a few thousand per build. When a mapping fails or the
 //! table is full, the allocation goes to the system allocator, and frees find their way back by a table lookup.
 //! `CONCORDE_BIG_ALLOC=0` turns the whole layer off.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// Allocations of at least this many bytes are large blocks.
@@ -50,8 +51,13 @@ struct State {
     cache_bytes: usize,
 }
 
-static STATE: Mutex<State> =
-    Mutex::new(State { table: [EMPTY; SLOTS], live: 0, cache: [EMPTY; CACHED], n_cache: 0, cache_bytes: 0 });
+static STATE: crate::lock::RawLock<State> = crate::lock::RawLock::new(State {
+    table: [EMPTY; SLOTS],
+    live: 0,
+    cache: [EMPTY; CACHED],
+    n_cache: 0,
+    cache_bytes: 0,
+});
 
 /// 0 unknown, 1 off, 2 on.
 static MODE: AtomicU8 = AtomicU8::new(0);
@@ -101,8 +107,8 @@ pub fn wants(size: usize, align: usize) -> bool {
     size >= MIN && align <= 16384 && on()
 }
 
-fn lock() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn lock() -> crate::lock::RawGuard<'static, State> {
+    STATE.lock()
 }
 
 fn slot(addr: usize) -> usize {
@@ -209,8 +215,13 @@ fn unmap(b: Block) {
     unsafe { libc::munmap(b.addr as *mut libc::c_void, b.reserved) };
 }
 
-/// A block of at least `size` bytes (zero-filled if `zeroed`), or null (the caller asks the system allocator).
-pub fn alloc(size: usize, zeroed: bool) -> *mut u8 {
+/// A block of at least `size` bytes, zero-filled, or null (the caller asks the system allocator).
+///
+/// Every byte of a large block reads as zero until written, as in a fresh mapping, also when the block is reused or
+/// grows in place: code that reserves a large `Vec`, sets its length and fills it in parallel may rely on the gaps
+/// being zero (it does with the system allocator, whose large blocks are fresh mappings), so a reused block's dirty
+/// part is cleared (a memset is far cheaper than the page faults it saves).
+pub fn alloc(size: usize, _zeroed: bool) -> *mut u8 {
     let mut st = lock();
     if let Some(mut c) = st.take_cached(size) {
         let dirty = c.hwm.min(size);
@@ -218,11 +229,9 @@ pub fn alloc(size: usize, zeroed: bool) -> *mut u8 {
         if st.insert(c) {
             drop(st);
             stat(1, 1);
-            if zeroed {
-                // SAFETY: inside the block, which is now ours alone.
-                unsafe { std::ptr::write_bytes(c.addr as *mut u8, 0, dirty) };
-                stat(5, dirty as u64);
-            }
+            // SAFETY: inside the block, which is now ours alone.
+            unsafe { std::ptr::write_bytes(c.addr as *mut u8, 0, dirty) };
+            stat(5, dirty as u64);
             return c.addr as *mut u8;
         }
         drop(st);
@@ -295,8 +304,15 @@ pub unsafe fn realloc(p: *mut u8, old: usize, new: usize) -> Realloc {
     let Some(i) = st.find(p as usize) else { return Realloc::NotOurs };
     let b = &mut st.table[i];
     if new <= b.reserved {
+        // Bytes `old..` were written before (up to the high-water mark) and must read as zero again.
+        let dirty = b.hwm.min(new).saturating_sub(old);
         b.hwm = b.hwm.max(new);
         drop(st);
+        if dirty > 0 {
+            // SAFETY: inside the block, which the caller owns.
+            unsafe { std::ptr::write_bytes(p.add(old), 0, dirty) };
+            stat(5, dirty as u64);
+        }
         if new > old {
             stat(2, 1);
         }
@@ -330,17 +346,24 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(unsafe { *b.add(MIN - 1) }, 7);
         assert_eq!(unsafe { *b.add(MIN) }, 0);
+        // Shrunk and grown again in place, the part it held before reads as zero, like fresh memory.
+        unsafe { std::ptr::write_bytes(b, 7, 4 * MIN) };
+        let Realloc::Done(b) = (unsafe { realloc(b, 4 * MIN, MIN) }) else { panic!("not ours") };
+        let Realloc::Done(b) = (unsafe { realloc(b, MIN, 4 * MIN) }) else { panic!("not ours") };
+        assert_eq!(unsafe { *b.add(MIN - 1) }, 7);
+        assert_eq!(unsafe { *b.add(MIN) }, 0);
+        assert_eq!(unsafe { *b.add(4 * MIN - 1) }, 0);
         // Growing past it moves and copies.
         let big = reservation(MIN) + 1;
         let Realloc::Done(c) = (unsafe { realloc(b, 4 * MIN, big) }) else { panic!("not ours") };
         assert_ne!(c, b);
         assert_eq!(unsafe { *c.add(MIN - 1) }, 7);
         assert!(free(c, big));
-        // A zeroed allocation that reuses a freed block reads zero where the old one wrote.
+        // An allocation that reuses a freed block reads zero where the old one wrote.
         let d = alloc(MIN, false);
         unsafe { std::ptr::write_bytes(d, 9, MIN) };
         assert!(free(d, MIN));
-        let e = alloc(MIN, true);
+        let e = alloc(MIN, false);
         assert!(unsafe { std::slice::from_raw_parts(e, MIN) }.iter().all(|&x| x == 0));
         assert!(free(e, MIN));
         // Not ours.

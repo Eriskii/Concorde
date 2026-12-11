@@ -16,7 +16,7 @@
 //! (cumulative CPU time of the process, user + system), `sys - - - <t_us> <sys_us>` (system time alone),
 //! `flt - - - <t_us> <page reclaims>`, `idle <tid> <thread> <pool> <start_us> <end_us> <user_us> <sys_us>` (an idle
 //! pool worker: spinning, yielding, parked; [`Idle`]) and `meta - - barrier-wait-cpu 0 0 <user_us> <sys_us>` (threads
-//! waiting at barriers inside jobs, summed).
+//! waiting at barriers inside jobs, summed), `meta - - sampler-cpu 0 0 <user_us> <sys_us>` (the sampler's own).
 //!
 //! With `CONCORDE_MEM=1` as well (`crate::mem`): spans carry three more fields, the thread's allocation calls, bytes
 //! allocated and bytes moved by `realloc` inside the span; the sampler adds `fp - - - <t_us> <footprint bytes>`,
@@ -232,6 +232,8 @@ pub(crate) fn current_quiet() -> String {
 
 /// System and user time of threads waiting for each other inside jobs (barriers), in microseconds.
 static WAIT_CPU: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The sampler thread's own user and system time so far (microseconds).
+static SAMPLER_CPU: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// A stretch of a thread waiting rather than working (an idle pool worker spinning, yielding and parking; a barrier),
 /// whose user and system time the trace accounts separately from the spans' (`docs/SPEED.md`, "Memory": most of the
@@ -320,6 +322,9 @@ pub fn start_sampler() {
                 sample_mem(me, n.is_multiple_of(8));
                 n += 1;
             }
+            let (u, s) = thread_times();
+            SAMPLER_CPU[0].store(u, Ordering::Relaxed);
+            SAMPLER_CPU[1].store(s, Ordering::Relaxed);
             std::thread::sleep(Duration::from_micros(500));
         }
     });
@@ -397,6 +402,8 @@ pub fn finish() {
     }
     let (wu, ws) = (WAIT_CPU[0].load(Ordering::Relaxed), WAIT_CPU[1].load(Ordering::Relaxed));
     let _ = writeln!(out, "meta\t-\t-\tbarrier-wait-cpu\t0\t0\t{wu} {ws}");
+    let (su, ss) = (SAMPLER_CPU[0].load(Ordering::Relaxed), SAMPLER_CPU[1].load(Ordering::Relaxed));
+    let _ = writeln!(out, "meta\t-\t-\tsampler-cpu\t0\t0\t{su} {ss}");
     if crate::mem::enabled() {
         write_mem(&mut out, &name_of);
     }
@@ -414,6 +421,9 @@ fn write_mem<'a>(out: &mut Vec<u8>, name_of: &dyn Fn(u32) -> &'a str) {
     let _ = writeln!(out, "meta\t-\t-\tslide\t0\t0\t{slide:x}");
     for (name, v) in crate::big::STAT_NAMES.iter().zip(&crate::big::STATS) {
         let _ = writeln!(out, "meta\t-\t-\tbig-{name}\t0\t0\t{}", v.load(Ordering::Relaxed));
+    }
+    for (name, v) in crate::small::STAT_NAMES.iter().zip(&crate::small::STATS) {
+        let _ = writeln!(out, "meta\t-\t-\tsmall-{name}\t0\t0\t{}", v.load(Ordering::Relaxed));
     }
     for b in crate::mem::take_bigs() {
         let span = if b.span.is_empty() { "-" } else { b.span.as_str() };

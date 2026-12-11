@@ -14,8 +14,8 @@ from collections import defaultdict
 
 PAGE = 16384
 TAGS = {0: "untagged", 1: "malloc", 2: "m.small", 3: "m.large", 7: "m.tiny", 11: "m.nano", 12: "m.medium",
-        30: "stack", 100: "metal", 240: "pagebuf", 241: "big"}
-KINDS = ["m.small", "m.large", "big", "metal", "pagebuf", "untagged", "other"]
+        30: "stack", 100: "metal", 240: "pagebuf", 241: "big", 242: "small"}
+KINDS = ["m.small", "m.large", "small", "big", "metal", "pagebuf", "untagged", "other"]
 
 
 def tag_kind(tag):
@@ -405,9 +405,10 @@ def main():
     idle_sys = sum(i[3] for i in d["idle"]) / 1e3
     bw = d["meta"].get("barrier-wait-cpu", "0 0").split()
     bar_sys = int(bw[1]) / 1e3
+    smp = int(d["meta"].get("sampler-cpu", "0 0").split()[1]) / 1e3
     print(f"system time {d['sys'][-1][1] / 1e3:.0f} ms: inside spans {span_sys:.0f} (of which waiting at barriers "
-          f"{bar_sys:.0f}), idle pool workers (spinning, yielding, parked) {idle_sys:.0f}, the rest (untraced threads, "
-          f"the sampler) {d['sys'][-1][1] / 1e3 - span_sys - idle_sys:.0f}")
+          f"{bar_sys:.0f}), idle pool workers (spinning, yielding, parked) {idle_sys:.0f}, the trace sampler {smp:.0f}, "
+          f"the rest (untraced threads: copy helpers, Metal's) {d['sys'][-1][1] / 1e3 - span_sys - idle_sys - smp:.0f}")
     hdr = f"{'stage':44s} {'wall':>6s} {'faults':>7s} {'MB':>6s} {'sys ms':>7s} {'(work)':>6s} {'(idle)':>6s} | " + " ".join(
         f"{k:>8s}" for k in KINDS) + f" | {'live':>6s} {'alloc':>7s} {'moved':>6s}"
     print("per stage: page faults (and MB of 16 KiB pages), system time (all of it, inside spans, of idle pool workers),")

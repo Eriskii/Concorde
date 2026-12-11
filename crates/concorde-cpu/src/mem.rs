@@ -1,7 +1,8 @@
 //! Memory accounting (`CONCORDE_MEM=1`, written into the `CONCORDE_TRACE` file; `docs/SPEED.md`, "Memory"):
 //!
-//! - [`Counting`], the process allocator (binaries opt in with `#[global_allocator]`): large blocks from
-//!   `crate::big` (they grow in place and are reused within the build), the rest from the system allocator. With
+//! - [`Counting`], the process allocator (binaries opt in with `#[global_allocator]`): small blocks from
+//!   `crate::small` (per-thread free lists), large blocks from `crate::big` (they grow in place and are reused within
+//!   the build), the rest from the system allocator. With
 //!   accounting on it counts, per thread, what is allocated (calls, bytes, and the bytes `realloc` had to move),
 //!   and records every allocation, growth and free of at least `CONCORDE_MEM_BIG` bytes (default 1 MiB) with the
 //!   thread's innermost span and its return addresses (frame pointers). Off, an allocation costs one relaxed load
@@ -206,21 +207,73 @@ pub fn note_map(kind: BigKind, bytes: usize) {
     }
 }
 
-/// The process allocator: large blocks (at least `big::MIN` bytes) from `crate::big`, everything else from the
-/// system allocator, all of it counted when accounting is on (see the module docs).
+/// The process allocator: small blocks (at most `small::MAX` bytes) from `crate::small`, large ones (at least
+/// `big::MIN`) from `crate::big`, the rest from the system allocator, all of it counted when accounting is on (see
+/// the module docs).
 pub struct Counting;
+
+/// Which allocator serves a layout. Small blocks are routed by size alone (they have no header and no table), so a
+/// block is always freed by the allocator that made it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Small,
+    Big,
+    System,
+}
+
+#[inline(always)]
+fn route(size: usize, align: usize) -> Route {
+    if crate::small::wants(size, align) {
+        Route::Small
+    } else if crate::big::wants(size, align) {
+        Route::Big
+    } else {
+        Route::System
+    }
+}
+
+#[inline(always)]
+unsafe fn raw_alloc(l: Layout, zeroed: bool) -> *mut u8 {
+    match route(l.size(), l.align()) {
+        Route::Small => {
+            // No fallback: a small-sized block from elsewhere would be freed into the free lists.
+            let p = crate::small::alloc(l.size());
+            if zeroed && !p.is_null() {
+                // SAFETY: the block holds at least `l.size()` bytes.
+                unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+            }
+            p
+        }
+        Route::Big => {
+            let p = crate::big::alloc(l.size(), zeroed);
+            if !p.is_null() {
+                return p;
+            }
+            // The system allocator's large-sized blocks are found by `big::free`'s table lookup failing.
+            unsafe { if zeroed { System.alloc_zeroed(l) } else { System.alloc(l) } }
+        }
+        Route::System => unsafe { if zeroed { System.alloc_zeroed(l) } else { System.alloc(l) } },
+    }
+}
+
+#[inline(always)]
+unsafe fn raw_dealloc(p: *mut u8, l: Layout) {
+    match route(l.size(), l.align()) {
+        Route::Small => unsafe { crate::small::free(p, l.size()) },
+        Route::Big => {
+            if !crate::big::free(p, l.size()) {
+                unsafe { System.dealloc(p, l) }
+            }
+        }
+        Route::System => unsafe { System.dealloc(p, l) },
+    }
+}
 
 unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         crate::big::note_installed();
-        let mut p = std::ptr::null_mut();
-        if crate::big::wants(l.size(), l.align()) {
-            p = crate::big::alloc(l.size(), false);
-        }
-        if p.is_null() {
-            p = unsafe { System.alloc(l) };
-        }
+        let p = unsafe { raw_alloc(l, false) };
         if enabled() {
             on_alloc(l.size());
         }
@@ -230,13 +283,7 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         crate::big::note_installed();
-        let mut p = std::ptr::null_mut();
-        if crate::big::wants(l.size(), l.align()) {
-            p = crate::big::alloc(l.size(), true);
-        }
-        if p.is_null() {
-            p = unsafe { System.alloc_zeroed(l) };
-        }
+        let p = unsafe { raw_alloc(l, true) };
         if enabled() {
             on_alloc(l.size());
         }
@@ -248,9 +295,7 @@ unsafe impl GlobalAlloc for Counting {
         if enabled() {
             on_free(l.size());
         }
-        if !(crate::big::wants(l.size(), l.align()) && crate::big::free(p, l.size())) {
-            unsafe { System.dealloc(p, l) }
-        }
+        unsafe { raw_dealloc(p, l) }
     }
 
     #[inline]
@@ -263,40 +308,31 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-/// `realloc` across the two allocators: a large block stays one (in place if it can), a block that becomes large
-/// or small moves to the allocator of its new size, and a large-sized block the system allocator made stays there.
+/// `realloc` across the three allocators: a small block that stays in its class stays where it is, a large block
+/// stays one (in place if it can), the system allocator resizes its own; anything else moves to the allocator of the
+/// new size.
 unsafe fn realloc_routed(p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-    use crate::big::{self, Realloc};
     let (old, align) = (l.size(), l.align());
-    match (big::wants(old, align), big::wants(new, align)) {
-        (true, true) => match unsafe { big::realloc(p, old, new) } {
-            Realloc::Done(q) => q,
-            Realloc::NotOurs => unsafe { System.realloc(p, l, new) },
-        },
-        (true, false) => {
-            // Shrinking below `big::MIN`: into the system allocator, so that the free finds it there.
-            let q = unsafe { System.alloc(Layout::from_size_align_unchecked(new, align)) };
-            if !q.is_null() {
-                // SAFETY: `new < old` bytes of two distinct blocks.
-                unsafe { std::ptr::copy_nonoverlapping(p, q, new) };
-                if !big::free(p, old) {
-                    unsafe { System.dealloc(p, l) };
-                }
+    let (from, to) = (route(old, align), route(new, align));
+    match (from, to) {
+        (Route::Small, Route::Small) if crate::small::same_class(old, new) => return p,
+        (Route::Big, Route::Big) => {
+            if let crate::big::Realloc::Done(q) = unsafe { crate::big::realloc(p, old, new) } {
+                return q;
             }
-            q
+            return unsafe { System.realloc(p, l, new) };
         }
-        (false, true) => {
-            let q = big::alloc(new, false);
-            if q.is_null() {
-                return unsafe { System.realloc(p, l, new) };
-            }
-            // SAFETY: `old < new` bytes of two distinct blocks.
-            unsafe { std::ptr::copy_nonoverlapping(p, q, old) };
-            unsafe { System.dealloc(p, l) };
-            q
-        }
-        (false, false) => unsafe { System.realloc(p, l, new) },
+        (Route::System, Route::System) => return unsafe { System.realloc(p, l, new) },
+        _ => {}
     }
+    // SAFETY: `new` is non-zero and the alignment is the old one's.
+    let q = unsafe { raw_alloc(Layout::from_size_align_unchecked(new, align), false) };
+    if !q.is_null() {
+        // SAFETY: two distinct blocks holding at least `min(old, new)` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(p, q, old.min(new)) };
+        unsafe { raw_dealloc(p, l) };
+    }
+    q
 }
 
 #[cold]
@@ -360,7 +396,7 @@ unsafe extern "C" {
 
 /// The process's resident memory by VM tag, in bytes, as `(tag, resident bytes)` sorted by tag (tag 0 is untagged
 /// anonymous memory; see `mach/vm_statistics.h`: 2 malloc small, 3 large, 7 tiny, 11 nano, 12 medium, 30 stack,
-/// 100 IOAccelerator (Metal), 240 `PageBuf`, 241 `crate::big` blocks), plus 1000 for memory shared with other tasks. Walks every region: about a
+/// 100 IOAccelerator (Metal), 240 `PageBuf`, 241 `crate::big` blocks, 242 `crate::small` chunks), plus 1000 for memory shared with other tasks. Walks every region: about a
 /// millisecond.
 pub fn vm_resident() -> Vec<(u32, u64)> {
     let page = crate::page_size() as u64;

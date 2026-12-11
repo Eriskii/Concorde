@@ -244,7 +244,9 @@ tripwire at 23:26 (`wt/prog`), so everything after that was CPU only; what needs
   being copied (`Loaded::take_src`, like `take_columns`; `Loaded::src` panics afterwards). Medians of 11 interleaved
   runs, load 2: round 0 16.7 ms with neither prefault, 14.3 with the parse's, 14.8 with the room's, 12.8 with both
   (its parse 6.6 -> 4.2, its macro_rules 5.2 -> 3.5); adapt 2.0 -> 1.2 ms. `CONCORDE_FRONT_PREFAULT_PARSE=0` and
-  `CONCORDE_FRONT_ROOM=0` turn the prefaults off. Round 0's breakdown before: macro_rules in 35 waves (the first
+  `CONCORDE_FRONT_ROOM=0` turn the prefaults off. The text of round 0's derived items (about 1,200) is lexed on four
+  threads instead of one (its derives 2.0 -> 1.4 ms; round 0 12.4 ms). `expand_timing` prints a digest of the rounds'
+  tokens and arena: the same with the loader split, the prefaults or the derive lexer's threads on or off. Round 0's breakdown before: macro_rules in 35 waves (the first
   three hold 3,770 of 4,640 calls, the rest are chained calls of recursive macros at 0.1-0.3 ms each), builtins 0.9
   ms (serial), derives 2-4, parse, then append, link and scan 2.1.
 - **Resolve -> header pass -> collect as one GPU chain** (written, not run: `scratchpad/fx2/pipeline-chain.patch`,

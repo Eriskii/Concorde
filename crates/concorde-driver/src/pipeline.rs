@@ -424,6 +424,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
+    // The large blocks' reservations are trimmed to what they hold on a thread of its own while codegen runs: the
+    // kernel's teardown at exit walks the whole range of every mapping with touched pages (docs/SPEED.md, "Exit").
+    // `CONCORDE_TRIM=0` leaves them.
+    if std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0") {
+        std::thread::spawn(|| {
+            let _s = trace::span("trim the large blocks' reservations");
+            concorde_cpu::big::trim()
+        });
+    }
     let mut m = m;
     let t = Instant::now();
     let span = trace::span("codegen");

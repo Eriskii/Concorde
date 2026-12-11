@@ -424,6 +424,9 @@ answers the item rules see.
    (`fire_basic.rs`, `fire_coerce`, `is_array_unsize_adt` and `waits_for_unsize_source`; was: only `dyn` targets
    counted, so `let c: Box<[D]> = Box::new([a, b])` unified `Box::new`'s `T` with `[D]` or recorded no unsizing, and
    the box's length was whatever the second word held). The element types unify, the other arguments too.
+21. **A type-relative path's trait candidates get const variables for const parameters** (`fire_path.rs`,
+   `pathrel_on`; was: a type variable): `Self::spec_eq(a, b)` in `impl<T, U, const N: usize> SpecArrayEq<U, N> for T`
+   found no item (`[u8; N] != [u8; N]` called a stub).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

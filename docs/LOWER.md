@@ -258,6 +258,15 @@ type the oracle's mono items use. Add it.
   pattern bindings out of a local still clear its whole flag (the rest leaks), and a part moved out of a temporary
   through a box.
 - **Not done:** phase-2 unwinding; by-value pattern bindings out of a local (the rest of it leaks).
+- **Open, found 2026-12-10 night:**
+  - `if c { &mut arr } else { &mut arr[..3] }` against `&mut [u8]` gives the slice the array's length: the `if`'s
+    type becomes the first branch's `&mut [u8; 64]` and the whole `if` is unsized afterwards (the branches should
+    each coerce to the expected type; a checker rule).
+  - gimli's `Lru<(usize, Mapping), MAPPINGS_CACHE_SIZE>`: the header lowering leaves a const argument that names a
+    const item as `{error}` (array lengths that are expressions get anonymous-const sites, `prep/synth.rs`; const
+    arguments do not), so `gimli::Cache` has no layout and backtrace symbolization is a stub.
+  - `Box<dyn FnOnce>` called as a temporary through a box (`make()()`) frees nothing; a part moved out of a temporary
+    through a box is not tracked.
 - **Flaky crashes (investigated):** builds are byte-identical run to run (100 builds of M1 `p24` under load), and
   M1/M2 binaries read no uninitialized stack (`CONCORDE_POISON_STACK`). Launching a binary while the machine is busy
   crashes it now and then before `main` (SIGSEGV, SIGBUS, SIGILL, SIGTRAP; the program's own signal handler never

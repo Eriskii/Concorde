@@ -99,11 +99,11 @@ impl Solver<'_> {
 
     pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
         let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
-        let n_env = super::solver::env_clauses(self.w, &self.envs, env).len() as u32;
+        let n_env = super::solver::env_clauses(self.table.envs, &self.envs, env).len() as u32;
         self.tick(super::probe::unit::ENV, n_env);
         let mut n_checks = 0u32;
         // where-clauses
-        for (i, c) in super::solver::env_clauses(self.w, &self.envs, env).iter().enumerate() {
+        for (i, c) in super::solver::env_clauses(self.table.envs, &self.envs, env).iter().enumerate() {
             if let Clause::Trait { trait_def, args } = *c {
                 // A clause about a projection says nothing about a concrete type (it would have been normalized).
                 let (c0, g0) = (self.tcx.list(args)[0], self.tcx.kind(goal[0]));

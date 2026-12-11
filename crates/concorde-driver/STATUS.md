@@ -17,6 +17,37 @@ swing by 2x when another process holds or shares the GPU (it shows as front `ctx
 - Executable bytes: `concorde scoreboard hello.rs -o <same path>` twice, `shasum` (the code signature names the file).
 - M1 30/30 (`tests/run_m1.py`), the oracle (AGENT-RULES.md) when front output changes.
 
+## Fifth round (2026-12-10 night, "speed"): the pending patches, interner-id independence, lowering rounds
+
+Taken over from the fourth round (cut short by a GPU tripwire). The machine was at load 55-120 throughout (the user's
+jobs, a soak test, swap full at times), so wall numbers are noisy; the lowering choices were made on per-span CPU time
+(SPEED.md "Lowering rounds, fifth round"). Committed, each byte-identical run to run and for any thread count:
+
+- The check started beside the param env table (`4f5cc11`): `type check` hashes equal main's for
+  `CONCORDE_ENV_TABLE` unset / `=first` and 1-16 threads; the oracle 10,653 / 99.13% / 515.
+- Lowering refinements (`11c30a3`, the fourth round's patch A).
+- `TypeId` as a 128-bit structural hash (`0a100a8`): the executable no longer depends on interner id order
+  (`CONCORDE_ENV_TABLE=0` gives the same bytes). Found with `CONCORDE_LOWER_FUNCS=<file>` (every function's name, op
+  count and op hashes, then the images' hashes): diff two listings to find what differs.
+- Interner list map keyed by hash (`938d8b5`, concorde-ty `tcx.rs`): copies of the interner allocate nothing per list.
+- Lowering rounds as tasks taken by any free thread, the merge planned as shards finish, the merged module's pages
+  faulted in during the rounds, the ADT table shared, functions named on demand (`Stats::what`, `Stats::name`), root
+  blocks of 64 (`8b6e6b0`).
+- The check's results moved in and the session filled on threads (`3b2f621`, `typed_run.rs` `move_bodies_in`,
+  `Session::fill_on`).
+- The merge takes a block's merged id from its run of kept functions (`64981c3`; no per-block table on the driver).
+
+A/B against main at load 13-18 (9 interleaved runs, medians): total 489.5 -> 465.5 ms, bodies prep 47.2 -> 24.4, check
+71.0 -> 83.9 (it starts earlier), lower 79.0 -> 73.5; three more A/Bs at higher load in SPEED.md.
+
+M1 30/30, M2 18/18, M3 5/9 after each (lone failures with no stderr under load, `rustc` failing or a 4 ms SIGBUS
+before `main`, passed on rerun). Lower at or below 30 ms was not reached: the shard CPU critical path is 42-45 ms at
+this load (31-34 estimated quiet); the free round's imbalance and the 9 barriers are what is left (SPEED.md).
+
+Dev aids added: `CONCORDE_LOWER_FUNCS=<file>`; spans `session fill`, `lower: shard setup: interner`, `lower: fault in
+the merged module's pages`. `CONCORDE_LOWER_SHARDS` now also allows more shards than threads (the output depends on
+the shard count only).
+
 ## Fourth round (2026-12-10 evening, "speed"): SPEED.md items 1, 3, 4
 
 Committed, each byte-identical run to run and for any thread count (16, 4, 1), M1 30/30, M2 18/18, the oracle at this

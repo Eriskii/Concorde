@@ -235,7 +235,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         super::t3probe::attach(&mut self.solver);
         let mut s = None;
         for c in redo {
-            let o = check_chunk_cpu(sh.f, sh.w, sh.base_tcx, sh.lang, sh.bodies, &mut s, &sh.cs[c], sh.panics);
+            let o = check_chunk_cpu(sh.f, sh.w, sh.base_tcx, None, sh.lang, sh.bodies, &mut s, &sh.cs[c], sh.panics);
             sh.out.lock().unwrap()[c] = Some(o);
             self.cpu_chunks += 1;
         }

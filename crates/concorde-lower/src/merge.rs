@@ -121,12 +121,14 @@ impl Shift {
     }
 }
 
-/// A run of consecutive kept functions of a shard: its ops and blocks there, and where its ops go.
+/// A run of consecutive kept functions of a shard: its ops and blocks there, and where its ops and blocks go (both stay
+/// consecutive).
 #[derive(Clone, Copy, Debug)]
 struct Seg {
     ops: (u32, u32),
     blocks: (u32, u32),
     new_op: u32,
+    new_block: u32,
 }
 
 /// Offset `cur` rounded up so that it is congruent to `base_len` modulo 4096.
@@ -153,9 +155,8 @@ struct Plan {
     dups: Vec<(u32, u32, u32)>,
     /// Shard import id -> merged import id.
     imports: Vec<u32>,
-    /// Merged id of each new function and block of the shard (blocks of left-out functions: `u32::MAX`).
+    /// Merged id of each new function of the shard (a block's comes from its `Seg`).
     func_map: Vec<u32>,
-    block_map: Vec<u32>,
     /// Merged first op of each new function that is kept (`u32::MAX` for the others).
     fn_first: Vec<u32>,
     /// Functions of the base this shard lowered, with their merged first op.
@@ -187,18 +188,29 @@ impl Plan {
     fn func(&self, f: u32) -> u32 {
         if (f as usize) < self.base.funcs { f } else { self.func_map[f as usize - self.base.funcs] }
     }
-    fn block(&self, b: u32) -> u32 {
-        if (b as usize) < self.base.blocks { b } else { self.block_map[b as usize - self.base.blocks] }
+    /// The merged id of block `b`; `sg` is the run being copied, which holds nearly every block its ops name.
+    fn block(&self, sg: &Seg, b: u32) -> u32 {
+        if (b as usize) < self.base.blocks {
+            return b;
+        }
+        if (sg.blocks.0..sg.blocks.1).contains(&b) {
+            return sg.new_block + (b - sg.blocks.0);
+        }
+        let i = self.segs.partition_point(|s| s.blocks.1 <= b);
+        match self.segs.get(i) {
+            Some(s) if s.blocks.0 <= b => s.new_block + (b - s.blocks.0),
+            _ => u32::MAX,
+        }
     }
     fn tlv(&self, i: u32) -> u32 {
         if (i as usize) < self.base.tlvs { i } else { self.tlvs + (i - self.base.tlvs as u32) }
     }
-    fn op(&self, mut op: Op) -> Op {
+    fn op(&self, sg: &Seg, mut op: Op) -> Op {
         match op.code {
             OP_CALL | OP_FUNCADDR => op.a = self.func(op.a),
-            OP_BR => op.a = self.block(op.a),
-            OP_JMPNZ | OP_JMPZ => op.b = self.block(op.b),
-            OP_JMP_EQ..=OP_JMP_SLE => op.d = self.block(op.d),
+            OP_BR => op.a = self.block(sg, op.a),
+            OP_JMPNZ | OP_JMPZ => op.b = self.block(sg, op.b),
+            OP_JMP_EQ..=OP_JMP_SLE => op.d = self.block(sg, op.d),
             OP_GLOBALADDR => op.a = if op.flags & 1 != 0 { self.rodata(op.a) } else { self.data(op.a) },
             OP_CALLEXT => op.a = self.imports[op.a as usize],
             OP_TLSADDR => op.a = self.tlv(op.a),
@@ -255,7 +267,6 @@ fn plan_funcs(
     let (m, funcs) = (&sh.m, &mut sh.funcs);
     let new_funcs = m.n_funcs - base.funcs;
     plan.func_map = vec![u32::MAX; new_funcs];
-    plan.block_map = vec![u32::MAX; m.n_blocks - base.blocks];
     plan.fn_first = vec![u32::MAX; new_funcs];
     *dropped = vec![false; new_funcs];
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
@@ -270,9 +281,6 @@ fn plan_funcs(
             *x = next_f + i as u32;
             plan.fn_first[i] = ffo[base.funcs + i].wrapping_sub(base.ops as u32).wrapping_add(next_o);
         }
-        for (i, x) in plan.block_map.iter_mut().enumerate() {
-            *x = next_b + i as u32;
-        }
         for r in funcs.iter_mut() {
             if let Some(k) = r.key.take() {
                 canon.entry(k).or_insert(plan.func_map[r.fid as usize - base.funcs]);
@@ -282,6 +290,7 @@ fn plan_funcs(
             ops: (base.ops as u32, m.n_ops as u32),
             blocks: (base.blocks as u32, m.n_blocks as u32),
             new_op: next_o,
+            new_block: next_b,
         }];
         (plan.n_funcs, plan.n_blocks, plan.n_ops) = (new_funcs, m.n_blocks - base.blocks, m.n_ops - base.ops);
         return Ok(());
@@ -294,15 +303,12 @@ fn plan_funcs(
             if let Some(k) = r.key.take() {
                 canon.entry(k).or_insert(r.fid);
             }
-            for blk in r.blocks.0..r.blocks.1 {
-                plan.block_map[blk as usize - base.blocks] = b + (blk - r.blocks.0);
-            }
             match plan.segs.last_mut() {
                 Some(sg) if sg.ops.1 == r.ops.0 && sg.blocks.1 == r.blocks.0 => {
                     sg.ops.1 = r.ops.1;
                     sg.blocks.1 = r.blocks.1;
                 }
-                _ => plan.segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o }),
+                _ => plan.segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o, new_block: b }),
             }
             o += r.ops.1 - r.ops.0;
             b += r.blocks.1 - r.blocks.0;
@@ -324,15 +330,12 @@ fn plan_funcs(
             canon.insert(k, f);
         }
         f += 1;
-        for blk in r.blocks.0..r.blocks.1 {
-            plan.block_map[blk as usize - base.blocks] = b + (blk - r.blocks.0);
-        }
         match plan.segs.last_mut() {
             Some(sg) if sg.ops.1 == r.ops.0 && sg.blocks.1 == r.blocks.0 => {
                 sg.ops.1 = r.ops.1;
                 sg.blocks.1 = r.blocks.1;
             }
-            _ => plan.segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o }),
+            _ => plan.segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o, new_block: b }),
         }
         o += r.ops.1 - r.ops.0;
         b += r.blocks.1 - r.blocks.0;
@@ -414,7 +417,6 @@ impl Merger {
             dups: vec![],
             imports: (0..base.imports as u32).collect(),
             func_map: vec![],
-            block_map: vec![],
             fn_first: vec![],
             base_first: vec![],
             segs: vec![],
@@ -481,6 +483,7 @@ impl Merger {
         resolve: &dyn Fn(usize, u32) -> Option<(usize, u32)>,
     ) -> Result<(Vec<Shift>, FxMap<u32, u32>), String> {
         let Merger { base, mut plans, drops, fn_canon, statics, .. } = self;
+        let span = concorde_cpu::trace::span("merge: images");
         for (sh, plan) in shards.iter().zip(&plans) {
             let m = &sh.m;
             out.data.resize(plan.data as usize, 0);
@@ -495,6 +498,8 @@ impl Merger {
         out.tbss_len = self.tbss;
         (out.n_ops, out.n_funcs, out.n_blocks, out.bound_words) =
             (self.n_ops, self.n_funcs, self.n_blocks, self.bound_words);
+        drop(span);
+        let span = concorde_cpu::trace::span("merge: declared-only functions");
         // Calls of functions other shards lowered go to their copies.
         let mut ext = vec![];
         for (s, sh) in shards.iter().enumerate() {
@@ -520,7 +525,11 @@ impl Merger {
             .zip(drops)
             .map(|(p, dropped)| Shift { base_funcs: base.funcs as u32, map: p.func_map.clone(), dropped })
             .collect();
+        drop(span);
+        let span = concorde_cpu::trace::span("merge: ops");
         copy_ops(out, base, shards, &plans);
+        drop(span);
+        let _span = concorde_cpu::trace::span("merge: relocations");
         for plan in &plans {
             for &(f, first) in &plan.base_first {
                 out.func_first_op.as_mut_slice()[f as usize] = first;
@@ -571,10 +580,10 @@ fn copy_ops(out: &mut ModuleBuf, base: Base, shards: &[Appendix], plans: &[Plan]
                     let shift = |p: u32| p.wrapping_sub(sg.ops.0).wrapping_add(sg.new_op);
                     let d = (sg.new_op - ops0) as usize;
                     for (k, s) in src.0[sg.ops.0 as usize..sg.ops.1 as usize].iter().enumerate() {
-                        ops[d + k] = plan.op(*s);
+                        ops[d + k] = plan.op(sg, *s);
                     }
                     for blk in sg.blocks.0..sg.blocks.1 {
-                        let mb = plan.block_map[blk as usize - plan.base.blocks];
+                        let mb = sg.new_block + (blk - sg.blocks.0);
                         bls[(mb - bls0) as usize] = shift(src.1[blk as usize]);
                     }
                 }

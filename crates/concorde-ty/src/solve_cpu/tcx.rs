@@ -43,6 +43,17 @@ impl Hasher for Fx {
 
 pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
+/// The key of a list in the interner's list map: its length and elements, a word at a time.
+#[inline]
+fn list_hash(elems: &[u32]) -> u64 {
+    let mut h = Fx::default();
+    h.write_usize(elems.len());
+    for &e in elems {
+        h.write_u32(e);
+    }
+    h.finish()
+}
+
 /// Where the parts of a `DYN` list are: `[principal, #autos, autos.., #args, args.., #binds, (item, term)..]`.
 #[derive(Clone, Debug)]
 pub struct DynParts {
@@ -68,7 +79,11 @@ pub struct Tcx {
     pub ents: Vec<[u32; 4]>,
     pub pool: Vec<u32>,
     tmap: FxMap<(u32, u32, u32), u32>,
-    lmap: FxMap<Vec<u32>, u32>,
+    /// Lists by the hash of their elements (`list_hash`): the first list with each hash, and in `lmore` the others with
+    /// an equal hash (rare). The keys own no memory, so copying the interner (every check worker, env worker and
+    /// lowering shard does) copies a few flat tables instead of allocating every list again.
+    lmap: FxMap<u64, u32>,
+    lmore: FxMap<u64, Vec<u32>>,
     /// Entries added after construction (the GPU made `ents.len() - added`).
     pub added: usize,
     /// Buffers `fold` reuses.
@@ -87,6 +102,7 @@ impl Tcx {
             pool: v.pool[..pool_words.max(1)].to_vec(),
             tmap: FxMap::default(),
             lmap: FxMap::default(),
+            lmore: FxMap::default(),
             added: 0,
             scratch: Default::default(),
             infer_ids: Vec::new(),
@@ -102,7 +118,11 @@ impl Tcx {
             if p + 1 + len > t.pool.len() {
                 break;
             }
-            t.lmap.entry(t.pool[p + 1..p + 1 + len].to_vec()).or_insert(p as u32 + 1);
+            let elems = &t.pool[p + 1..p + 1 + len];
+            let h = list_hash(elems);
+            if t.find_list(h, elems).is_none() {
+                t.add_list(h, p as u32 + 1);
+            }
             p += len + 1;
         }
         for id in 1..n {
@@ -142,7 +162,8 @@ impl Tcx {
             return EMPTY_LIST;
         }
         let _s = super::span::span2(super::span::k::INTERN);
-        if let Some(&id) = self.lmap.get(elems) {
+        let h = list_hash(elems);
+        if let Some(id) = self.find_list(h, elems) {
             super::span::count_intern(true, false);
             return id;
         }
@@ -150,8 +171,28 @@ impl Tcx {
         self.pool.push(elems.len() as u32);
         let id = self.pool.len() as u32;
         self.pool.extend_from_slice(elems);
-        self.lmap.insert(elems.to_vec(), id);
+        self.add_list(h, id);
         id
+    }
+
+    /// The list equal to `elems` (whose `list_hash` is `h`), if interned.
+    #[inline]
+    fn find_list(&self, h: u64, elems: &[u32]) -> Option<u32> {
+        let &id = self.lmap.get(&h)?;
+        if self.list(id) == elems {
+            return Some(id);
+        }
+        self.lmore.get(&h)?.iter().copied().find(|&id| self.list(id) == elems)
+    }
+
+    /// Records list `id` (not interned before) under its hash `h`.
+    fn add_list(&mut self, h: u64, id: u32) {
+        match self.lmap.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(id);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => self.lmore.entry(h).or_default().push(id),
+        }
     }
 
     /// The error const `[ERROR, 0, 0, 0]` (tagged), what a const parameter is instantiated with when its value is

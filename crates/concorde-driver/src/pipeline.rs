@@ -4,7 +4,7 @@
 
 use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::score::Score;
-use concorde_check::exec::{Verdict, run_typed};
+use concorde_check::exec::{EnvLater, Verdict, run_typed_beside};
 use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world};
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
@@ -133,7 +133,6 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
-    let span = trace::span("bodies prep");
     let refs = WorldRefs {
         corpus: &world.corpus,
         resolved: &world.resolved,
@@ -142,36 +141,73 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         merged_old: &world.merged_old,
     };
     // The param envs of every def with a body are elaborated meanwhile, on threads of their own
-    // (`concorde_check::gpu::env`; they need only the solver world). The table shifts the interner's ids; the output
-    // does not depend on them (docs/TYPES.md). `CONCORDE_ENV_TABLE=0` turns it off.
-    let env_table = std::env::var_os("CONCORDE_ENV_TABLE").is_none_or(|v| v != "0");
-    let (batch, envs) = {
-        let (sw, tcx, facts) = (&p.sworld, &mut p.tcx, &p.facts);
-        std::thread::scope(|scope| {
-            let h = env_table.then(|| {
-                scope.spawn(|| {
-                    let t = Instant::now();
-                    let _s = trace::span("param envs");
-                    (concorde_check::gpu::env::build(sw, tcx, &defs, cfg.threads), ms(t))
-                })
-            });
-            let batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, facts, sw, &defs, cfg.threads);
-            (batch, h.map(|h| h.join().expect("param env thread")))
-        })
+    // (`concorde_check::gpu::env`; they need only the solver world), into a copy of the interner. The CPU type check
+    // starts as soon as the bodies are prepared, before the table is done: its workers take the table at their next
+    // chunk once it is, and the results and the interner are those of building the table first
+    // (`concorde_check::typed_run`). `CONCORDE_ENV_TABLE=0` turns the table off; `=first` builds it before the check.
+    let env_mode = std::env::var("CONCORDE_ENV_TABLE").unwrap_or_default();
+    let env_table = env_mode != "0";
+    let mut on_gpu = check_on_gpu();
+    let overlap = env_table && !on_gpu && env_mode != "first";
+    let later = EnvLater::new();
+    let (sw, facts) = (&p.sworld, &p.facts);
+    let mut t_check = None;
+    let (batch, checked, env_ms) = std::thread::scope(|scope| {
+        let (tcx, defs, later) = (&p.tcx, &defs, &later);
+        let h = env_table.then(|| {
+            scope.spawn(move || {
+                let t = Instant::now();
+                let _s = trace::span("param envs");
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    concorde_check::gpu::env::build_beside(sw, tcx, defs, cfg.threads)
+                }));
+                let _ = later.set(r.ok());
+                ms(t)
+            })
+        });
+        let span = trace::span("bodies prep");
+        let mut batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, facts, sw, defs, cfg.threads);
+        drop(span);
+        let mut checked = None;
+        // The bodies are prepared: the CPU check starts here, unless the table must go in first.
+        if let Ok(b) = batch.as_mut()
+            && (overlap || !env_table)
+            && !on_gpu
+        {
+            let prep_ms = ms(t);
+            let tc = Instant::now();
+            let span = trace::span("type check");
+            let bodies = std::mem::take(&mut b.bodies);
+            let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
+            let (tr, adts) = check_cpu(&p.facts, sw, &dump, tcx, bodies, cfg.threads, overlap.then_some(later));
+            drop(span);
+            t_check = Some((prep_ms, ms(tc)));
+            checked = Some((tr, adts, defs));
+        }
+        let env_ms = h.map(|h| h.join().expect("param env thread"));
+        (batch, checked, env_ms)
+    });
+    let mut batch = batch?;
+    let (env_tcx, mut env_tab) = match later.into_inner().flatten() {
+        Some((t, e)) => (Some(t), Some(e)),
+        None => (None, None),
     };
-    let batch = batch?;
+    // Without the overlap (the GPU check, `CONCORDE_ENV_TABLE=first`), the table goes in before the check.
+    if checked.is_none()
+        && let Some(t) = env_tcx
+    {
+        p.tcx = t;
+    }
     if let Some(pre) = &src.pre {
         let (taken, missed) = (pre.taken.load(Relaxed), pre.missed.load(Relaxed));
         sc.notes.push(format!("bodies flattened ahead: {taken} taken, {missed} flattened during preparation"));
     }
-    sc.stage("bodies: parse+expand, flatten, resolve", ms(t));
-    drop(span);
-    if let Some((et, env_ms)) = envs {
-        sc.stage_sub("param envs of all defs, overlapped [cpu, threads]", env_ms);
-        let st = concorde_check::gpu::env::install(&mut p.sworld, et);
-        sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
+    let prep_ms = t_check.map_or_else(|| ms(t), |x| x.0);
+    sc.stage("bodies: parse+expand, flatten, resolve", prep_ms);
+    if let Some(env_ms) = env_ms {
+        let how = if checked.is_some() && overlap { "overlapped with preparation and the check" } else { "overlapped" };
+        sc.stage_sub(&format!("param envs of all defs, {how} [cpu, threads]"), env_ms);
     }
-    fingerprint("param envs", &p.tcx, &p.sworld, &[]);
     for (k, v) in &batch.ms {
         sc.stage_sub(k, *v);
     }
@@ -181,7 +217,6 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.with_body = batch.with_body;
     sc.no_body = batch.no_body;
     sc.parsed = batch.parsed;
-    sc.prepared = batch.bodies.len();
     sc.invocations = batch.invocations;
     sc.expand_failed = batch.expand_failed;
     sc.queries = batch.queries;
@@ -193,7 +228,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.inner_items = batch.inner_items;
     sc.bodies_with_items = batch.bodies_with_items;
     sc.unexpanded = batch.unexpanded;
-    let mut body_kind: Vec<(u32, bool)> = batch.bodies.iter().map(|b| (b.def, is_const(&p.sworld, b.def))).collect();
+    let body_defs: Vec<u32> = match &checked {
+        Some((_, _, defs)) => defs.clone(),
+        None => batch.bodies.iter().map(|b| b.def).collect(),
+    };
+    sc.prepared = body_defs.len();
+    let mut body_kind: Vec<(u32, bool)> = body_defs.iter().map(|&d| (d, is_const(&p.sworld, d))).collect();
     body_kind.extend(batch.fails.iter().map(|&(d, _)| (d, is_const(&p.sworld, d))));
     sc.with_body_consts = body_kind.iter().filter(|x| x.1).count();
     for &(_, why) in &batch.fails {
@@ -206,75 +246,55 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.roots = roots.len();
     sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
 
-    // Type check: one parallel batch over every prepared body.
-    let t = Instant::now();
-    let span = trace::span("type check");
-    // With `CONCORDE_CHECK_GPU=1` the item rules of every round run on the GPU (`concorde_check::gpu::lockstep`). If the
-    // GPU cannot be set up, the CPU checks everything.
-    // The lowerer's ADT table needs only the dump and the solver world: it is built meanwhile, on a thread of its own.
-    let (tr, on_gpu, adts) = std::thread::scope(|scope| {
-        let inputs = AdtInputs(&dump, &p.sworld);
-        let adts = scope.spawn(move || {
-            let t = Instant::now();
-            let _s = trace::span("ADT table");
-            (inputs.build(), ms(t))
-        });
-        let mut on_gpu = check_on_gpu();
-        let mut bodies = batch.bodies;
-        let mut tr = None;
-        if on_gpu {
-            let opts = concorde_check::gpu::lockstep::Opts::from_env();
-            let th = cfg.threads;
-            match concorde_check::gpu::lockstep::run_typed_gpu(
-                &p.facts,
-                &p.sworld,
-                &mut p.tcx,
-                bodies,
-                th,
-                WAVE_NODES,
-                WAVE_BODIES,
-                opts,
-            ) {
-                Ok((r, rec, gs)) => {
-                    sc.notes.push(format!(
-                        "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \
-                         setup {:.1} ms, workers busy {:.1} ms and waiting {:.1} ms summed, {} chunks redone on the CPU{}",
-                        gs.gpu_ms,
-                        gs.cmd_buffers,
-                        gs.submits,
-                        gs.items,
-                        rec.rounds,
-                        gs.setup_ms,
-                        gs.cpu_ms,
-                        gs.wait_ms,
-                        gs.cpu_chunks,
-                        gs.error.map(|e| format!(", GPU error (rest decided on the CPU): {e}")).unwrap_or_default()
-                    ));
-                    if opts.verify {
-                        sc.notes.push(format!(
-                            "check on the GPU, verified: {} item records, {} differ from the twin",
-                            rec.verify[0], rec.verify[1]
-                        ));
-                    }
-                    tr = Some(r);
-                    bodies = vec![];
-                }
-                Err((b, e)) => {
-                    sc.notes.push(format!("check: no GPU ({e}), checked on the CPU"));
-                    bodies = b;
-                    on_gpu = false;
-                }
-            }
+    // Type check: one parallel batch over every prepared body (done above, beside the env table, unless the GPU check
+    // or `CONCORDE_ENV_TABLE=first` asked for the table first).
+    let (tr, adts, check_ms) = match checked {
+        Some(((tr, new), adts, _)) => {
+            // The interner the workers read is replaced by the one the chunks were imported into (which holds the env
+            // table's types); freeing it is left to a thread of its own.
+            let old = std::mem::replace(&mut p.tcx, new);
+            std::thread::spawn(move || drop(old));
+            (tr, adts, t_check.map_or(0.0, |x| x.1))
         }
-        let tr = match tr {
-            Some(r) => r,
-            None => run_typed(&p.facts, &p.sworld, &mut p.tcx, bodies, cfg.threads, WAVE_NODES, WAVE_BODIES),
-        };
-        (tr, on_gpu, adts.join().expect("ADT table thread"))
-    });
-    drop(span);
+        None => {
+            let t = Instant::now();
+            let span = trace::span("type check");
+            if let Some(et) = env_tab.take() {
+                let st = concorde_check::gpu::env::install(&mut p.sworld, et);
+                sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
+            }
+            let mut bodies = std::mem::take(&mut batch.bodies);
+            let mut out = None;
+            if on_gpu {
+                // With `CONCORDE_CHECK_GPU=1` the item rules of every round run on the GPU
+                // (`concorde_check::gpu::lockstep`). If the GPU cannot be set up, the CPU checks everything.
+                let (r, b) = check_gpu(&p.facts, &p.sworld, &mut p.tcx, bodies, cfg.threads, sc);
+                on_gpu = r.is_some();
+                (out, bodies) = (r, b);
+            }
+            let (tr, adts) = match out {
+                Some(tr) => {
+                    let t_adt = Instant::now();
+                    (tr, (AdtInputs(&dump, &p.sworld).build(), ms(t_adt)))
+                }
+                None => {
+                    let ((tr, new), adts) = check_cpu(&p.facts, &p.sworld, &dump, &p.tcx, bodies, cfg.threads, None);
+                    let old = std::mem::replace(&mut p.tcx, new);
+                    std::thread::spawn(move || drop(old));
+                    (tr, adts)
+                }
+            };
+            drop(span);
+            (tr, adts, ms(t))
+        }
+    };
+    // The table of the overlapped check goes in now (the check's interner already holds its types).
+    if let Some(et) = env_tab.take() {
+        let st = concorde_check::gpu::env::install(&mut p.sworld, et);
+        sc.notes.push(format!("param envs: {} for {} defs, {} clauses", st.envs, st.defs, st.clauses));
+    }
     let mode = if on_gpu { "gpu+cpu" } else { "cpu" };
-    sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), ms(t));
+    sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), check_ms);
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
     sc.stage_sub("import types, chunk by chunk beside the workers [cpu, 1 thread]", tr.import_ms);
     sc.stage_sub("rewrite results, the same [cpu, 1 thread]", tr.fix_ms);
@@ -297,7 +317,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, &tr.typed, &tr.verdicts, &pat);
     }
-    sess.fill(tr.typed);
+    {
+        let _span = trace::span("session fill");
+        sess.fill_on(tr.typed, cfg.threads);
+    }
     // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared and checked here, evaluated by lowering.
     let t = Instant::now();
     let span = trace::span("signature consts");
@@ -357,11 +380,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let mut m = m;
     let t = Instant::now();
     let span = trace::span("codegen");
-    let mut rejected = crate::codegen::check_imports(&mut m, &ls, cfg.keep_going)?;
+    let paths = &p.facts.paths;
+    let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going)?;
     let t_imports = ms(t);
     let mut runs = vec![];
-    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, cfg.keep_going, &mut runs)?);
-    sc.take_rejected(&rejected, &ls);
+    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, paths, cfg.keep_going, &mut runs)?);
+    sc.take_rejected(&rejected, &ls, paths);
     sc.stage("codegen + link + sign (cpu)", ms(t));
     drop(span);
     sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
@@ -417,6 +441,72 @@ fn fingerprint(
         w.envs.len(),
         typed.len()
     );
+}
+
+/// The CPU type check (`run_typed_beside`, the env table taken from `later` when given), with lowering's ADT table built
+/// meanwhile on a thread of its own (it needs only the dump and the solver world). Returns the check's results and
+/// interner, and the ADT table with the time it took.
+fn check_cpu(
+    f: &concorde_check::facts::Facts,
+    w: &concorde_ty::solve_cpu::World,
+    dump: &concorde_ty::dump::Dump<'_>,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    bodies: Vec<concorde_check::ast::Body>,
+    threads: usize,
+    later: Option<&EnvLater>,
+) -> ((concorde_check::exec::TypedRun, concorde_ty::solve_cpu::Tcx), (concorde_layout::AdtTable, f64)) {
+    std::thread::scope(|scope| {
+        let inputs = AdtInputs(dump, w);
+        let adts = scope.spawn(move || {
+            let t = Instant::now();
+            let _s = trace::span("ADT table");
+            (inputs.build(), ms(t))
+        });
+        let r = run_typed_beside(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later);
+        (r, adts.join().expect("ADT table thread"))
+    })
+}
+
+/// The type check with the item rules of every round on the GPU (`concorde_check::gpu::lockstep`): the results, or
+/// the bodies back if the GPU cannot be set up (the CPU then checks everything).
+fn check_gpu(
+    f: &concorde_check::facts::Facts,
+    w: &concorde_ty::solve_cpu::World,
+    tcx: &mut concorde_ty::solve_cpu::Tcx,
+    bodies: Vec<concorde_check::ast::Body>,
+    threads: usize,
+    sc: &mut Score,
+) -> (Option<concorde_check::exec::TypedRun>, Vec<concorde_check::ast::Body>) {
+    let opts = concorde_check::gpu::lockstep::Opts::from_env();
+    match concorde_check::gpu::lockstep::run_typed_gpu(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, opts) {
+        Ok((r, rec, gs)) => {
+            sc.notes.push(format!(
+                "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \
+                 setup {:.1} ms, workers busy {:.1} ms and waiting {:.1} ms summed, {} chunks redone on the CPU{}",
+                gs.gpu_ms,
+                gs.cmd_buffers,
+                gs.submits,
+                gs.items,
+                rec.rounds,
+                gs.setup_ms,
+                gs.cpu_ms,
+                gs.wait_ms,
+                gs.cpu_chunks,
+                gs.error.map(|e| format!(", GPU error (rest decided on the CPU): {e}")).unwrap_or_default()
+            ));
+            if opts.verify {
+                sc.notes.push(format!(
+                    "check on the GPU, verified: {} item records, {} differ from the twin",
+                    rec.verify[0], rec.verify[1]
+                ));
+            }
+            (Some(r), vec![])
+        }
+        Err((b, e)) => {
+            sc.notes.push(format!("check: no GPU ({e}), checked on the CPU"));
+            (None, b)
+        }
+    }
 }
 
 /// What the ADT table is built from, sent to the thread that builds it.

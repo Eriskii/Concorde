@@ -529,9 +529,12 @@ In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table fo
 during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
 (`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,
 preparation 213 against 201; 18 threads, check 237 against 246, preparation unchanged. Verdicts are identical. The
-table shifts interner ids; the 30 M1 binaries and the std hello binary were byte-identical with and without it (no
-longer, 2026-12-10: std hello's bytes differ with `CONCORDE_ENV_TABLE=0`, both deterministic, so some output now
-depends on interner ids). (Before
+table shifts interner ids; the 30 M1 binaries and the std hello binary are byte-identical with and without it. (For a
+while on 2026-12-10 std hello's bytes differed: `TypeId::of` was lowered as the type's interner id; it is now a 128-bit
+hash of the type's structure, `concorde-lower` `canon::type_hash`. `CONCORDE_LOWER_FUNCS=<file>` lists every function's
+op hashes to find such a difference.) Since 2026-12-10 the CPU check also starts before the table is done (workers build
+the envs they need until it is ready, then switch to it; `CONCORDE_ENV_TABLE=first` builds it first): the results and
+the interner are those of building the table first (`concorde-check` `typed_run.rs`). (Before
 the const-parameter fix, 3 M1 binaries changed with the table: the shifted ids changed which list a dangling const id
 read, not any id order in lowering.)
 

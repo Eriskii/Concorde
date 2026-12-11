@@ -11,14 +11,19 @@
 //! `decanon` reads a form back into another shard's interner (whose first `Prefix` entries are the same): prefix ids as
 //! they are, the rest built with `mk` / `intern_list`. The rounds of `shards.rs` deal an instance one shard asked for to
 //! another this way.
+//!
+//! `type_hash` is the same walk with no prefix at all: a hash of a type's whole structure, which no interner id enters
+//! (`TypeId`s).
 
 use crate::inst::{Key, kind};
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tk};
 use concorde_ty::solve_cpu::Tcx;
-use concorde_ty::solve_cpu::tcx::dyn_parts;
+use concorde_ty::solve_cpu::tcx::{FxMap, dyn_parts};
 
 /// Longest canonical form written (words); longer keys are not shared.
 const MAX_WORDS: usize = 4096;
+/// Longest form `type_hash` writes for one type (its nested types take four words each).
+const MAX_HASHED_WORDS: usize = 1 << 20;
 /// Deepest nesting of added types followed.
 const MAX_DEPTH: u32 = 256;
 
@@ -31,6 +36,8 @@ mod tag {
     pub const LIST: u32 = 4;
     pub const FN_SIG: u32 = 5;
     pub const DYN: u32 = 6;
+    /// `type_hash` only: a nested type by its hash (four words).
+    pub const HASHED: u32 = 7;
 }
 
 /// The size of the shared prefix of the shards' interners.
@@ -46,15 +53,20 @@ impl Prefix {
     }
 }
 
-struct W<'a> {
+struct W<'a, 'm> {
     tcx: &'a Tcx,
     p: Prefix,
     out: Vec<u32>,
+    /// `type_hash`: the hashes of the types seen so far. Every type below the one being written (the first `ty` call,
+    /// while `top` is set) goes in by its hash.
+    hashes: Option<&'m mut FxMap<u32, u128>>,
+    top: bool,
 }
 
-impl W<'_> {
+impl W<'_, '_> {
     fn push(&mut self, w: u32) -> Option<()> {
-        (self.out.len() < MAX_WORDS).then(|| self.out.push(w))
+        let max = if self.hashes.is_some() { MAX_HASHED_WORDS } else { MAX_WORDS };
+        (self.out.len() < max).then(|| self.out.push(w))
     }
 
     fn arg(&mut self, e: u32, d: u32) -> Option<()> {
@@ -68,6 +80,16 @@ impl W<'_> {
         }
         if d > MAX_DEPTH || t as usize >= self.tcx.ents.len() {
             return None;
+        }
+        if !std::mem::replace(&mut self.top, false)
+            && let Some(hs) = self.hashes.as_deref_mut()
+        {
+            let h = hash_at(self.tcx, t, d, hs)?;
+            self.push(tag::HASHED)?;
+            for i in 0..4 {
+                self.push((h >> (32 * i)) as u32)?;
+            }
+            return Some(());
         }
         let [k, a, b, _] = self.tcx.ent(t);
         self.push(tag::TY)?;
@@ -220,7 +242,7 @@ impl W<'_> {
 
 /// The canonical form of `key` (named in `tcx`, whose first `p` entries every shard shares), or `None` if it has none.
 pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
-    let mut w = W { tcx, p, out: Vec::with_capacity(4 + key.args.len() * 2) };
+    let mut w = W { tcx, p, out: Vec::with_capacity(4 + key.args.len() * 2), hashes: None, top: false };
     w.push(key.kind as u32)?;
     match key.kind {
         kind::ITEM | kind::CLOSURE | kind::CTOR | kind::REIFY => w.push(key.def)?,
@@ -232,6 +254,42 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
         w.arg(e, 0)?;
     }
     Some(w.out)
+}
+
+/// A hash of type `t`'s structure: its kind and payload with every nested type, list and const spelled out (each
+/// nested type by its own hash), so no interner id enters it. Equal types (one id in an interner, which hash-conses)
+/// hash equally whatever ids the interner gave them and in every shard; distinct ones collide with negligible
+/// probability (128 bits). A `TypeId`: unique per type, the same on every run and in every shard. A type with no form (an
+/// unknown kind, nested deeper than `MAX_DEPTH`) hashes its id instead, with the top bit set.
+pub fn type_hash(tcx: &Tcx, t: u32) -> u128 {
+    let mut hs = FxMap::default();
+    hash_at(tcx, t, 0, &mut hs).unwrap_or(1 << 127 | t as u128)
+}
+
+fn hash_at(tcx: &Tcx, t: u32, d: u32, hs: &mut FxMap<u32, u128>) -> Option<u128> {
+    if let Some(&h) = hs.get(&t) {
+        return Some(h);
+    }
+    let mut w = W { tcx, p: Prefix { types: 0, pool: 0 }, out: vec![], hashes: Some(&mut *hs), top: true };
+    w.ty(t, d)?;
+    let h = words_hash(&w.out);
+    hs.insert(t, h);
+    Some(h)
+}
+
+/// 128 bits of hash over `words`: two SipHash runs with fixed, different keys.
+fn words_hash(words: &[u32]) -> u128 {
+    use std::hash::Hasher;
+    let half = |seed: u64| {
+        #[allow(deprecated)]
+        let mut h = std::hash::SipHasher::new_with_keys(seed, !seed);
+        for &w in words {
+            h.write_u32(w);
+        }
+        h.write_usize(words.len());
+        h.finish()
+    };
+    (half(0x9e37_79b9_7f4a_7c15) as u128) << 64 | half(0x6a09_e667_f3bc_c909) as u128
 }
 
 /// Reads canonical forms (`canon_key`) back.
@@ -463,5 +521,33 @@ mod tests {
             assert_eq!(canon_key(&y, p, &other).as_ref(), Some(&f), "the same instance in another shard");
         }
         assert!(decanon(&mut y, &[kind::ITEM as u32, 12, 1]).is_none(), "a truncated form");
+    }
+
+    /// The same types interned in another order (other ids, in the prefix or not) hash the same; distinct types do
+    /// not.
+    #[test]
+    fn type_hash_ignores_ids() {
+        let build = |t: &mut Tcx, flip: bool| {
+            if flip {
+                let _ = t.mk(tk::PTR_MUT, 2, 0);
+                let _ = t.tuple(&[3, 1]);
+            }
+            let r = t.mk(tk::REF, 2, 0);
+            let len = t.intern_list(&[ck::VALUE, 3, 16, 0]);
+            let arr = t.mk(tk::ARRAY, r, len);
+            let adt = t.adt(700, &[arr, 1]);
+            let tup = t.tuple(&[adt, adt, r]);
+            let sig = t.intern_list(&[0, tup, 3]);
+            let fp = t.mk(tk::FN_PTR, sig, 0);
+            vec![1, 2, r, arr, adt, tup, fp, t.adt(700, &[arr, 2]), t.adt(701, &[arr, 1])]
+        };
+        let (mut x, mut y) = (base(), base());
+        let (a, b) = (build(&mut x, false), build(&mut y, true));
+        assert_ne!(a, b, "other ids");
+        let ha: Vec<u128> = a.iter().map(|&t| type_hash(&x, t)).collect();
+        let hb: Vec<u128> = b.iter().map(|&t| type_hash(&y, t)).collect();
+        assert_eq!(ha, hb);
+        let distinct: std::collections::HashSet<u128> = ha.iter().copied().collect();
+        assert_eq!(distinct.len(), ha.len(), "distinct types, distinct hashes");
     }
 }

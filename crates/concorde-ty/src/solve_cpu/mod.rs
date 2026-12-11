@@ -32,7 +32,7 @@ mod world_build;
 pub use assemble::simp_of;
 pub use goal::{Answer, CandKind, Clause, Status, Why};
 pub use resolve::Instance;
-pub use solver::{Config, Solution, Solver};
+pub use solver::{Config, EnvTable, Solution, Solver};
 pub use stats::Stats;
 pub use tcx::Tcx;
 pub use world::World;

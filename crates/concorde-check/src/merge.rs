@@ -38,9 +38,11 @@ impl Base {
     }
 }
 
-/// New types and lists of one chunk, in virtual ids.
+/// New types and lists of one chunk, in virtual ids numbered after `base` (the prefix of the interner the chunk's
+/// solver started from).
 #[derive(Default)]
 pub struct Delta {
+    pub base: Option<Base>,
     tys: Vec<[u32; 3]>,
     lists: Vec<(Lk, Vec<u32>)>,
     /// Closure stand-in defs of the chunk, in body order.
@@ -57,7 +59,8 @@ pub struct Export<'a> {
 
 impl<'a> Export<'a> {
     pub fn new(tcx: &'a Tcx, base: Base) -> Export<'a> {
-        Export { tcx, base, tmap: FxMap::default(), lmap: FxMap::default(), d: Delta::default() }
+        let d = Delta { base: Some(base), ..Default::default() };
+        Export { tcx, base, tmap: FxMap::default(), lmap: FxMap::default(), d }
     }
 
     /// A type or tagged const of the worker's interner, as a virtual id.
@@ -208,7 +211,9 @@ impl Map {
     }
 }
 
-/// Interns deltas into `dst`, one chunk at a time.
+/// Interns deltas into `dst`, one chunk at a time. A delta's prefix (`Delta::base`, else `Import::new`'s) must be a
+/// prefix of `dst`: chunks checked on an interner the destination extends (a solver started before the param env
+/// table was imported) map onto the same ids as chunks checked on the destination's own prefix.
 pub struct Import<'a> {
     pub dst: &'a mut Tcx,
     base: Base,
@@ -223,6 +228,14 @@ impl<'a> Import<'a> {
     }
 
     pub fn chunk(&mut self, d: &Delta) -> Map {
+        let own = d.base.unwrap_or(self.base);
+        let base = std::mem::replace(&mut self.base, own);
+        let m = self.chunk_at(d);
+        self.base = base;
+        m
+    }
+
+    fn chunk_at(&mut self, d: &Delta) -> Map {
         let mut m = Map {
             base: self.base,
             tys: vec![UNSET; d.tys.len()],
@@ -324,5 +337,58 @@ impl<'a> Import<'a> {
         let r = self.dst.intern_list(&out);
         m.lists[i] = r;
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_ty::interner::TyView;
+
+    /// The types of one checked "chunk": `(&Adt<u8>, u8)`, a slice of it and a fn pointer over both, interned into
+    /// `t` (the reference to the ADT is the type a param env would have added).
+    fn chunk(t: &mut Tcx) -> TypedBody {
+        let adt = t.adt(700, &[2]);
+        let r = t.mk(tk::REF, adt, 0);
+        let tup = t.tuple(&[r, 2]);
+        let sl = t.mk(tk::SLICE, tup, 0);
+        let sig = t.intern_list(&[0, sl, tup]);
+        let fp = t.mk(tk::FN_PTR, sig, 0);
+        TypedBody { ty: vec![fp, sl, r, 1], ret: tup, ..Default::default() }
+    }
+
+    /// A chunk checked on an interner the destination extends (a solver started before the param env table) imports
+    /// to the same ids, and leaves the same destination, as the chunk checked on the destination's own prefix.
+    #[test]
+    fn a_delta_of_a_shorter_prefix_imports_to_the_same_ids() {
+        let ents = [[0; 4], [tk::BOOL, 0, 0, 0], [tk::UINT, 0, 0, 0]];
+        let pre = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        // The env table's interner: the prefix plus `&Adt<u8>` (and a type no chunk uses).
+        let mut post = pre.clone();
+        let adt = post.adt(700, &[2]);
+        post.mk(tk::REF, adt, 0);
+        post.mk(tk::PTR_MUT, 1, 0);
+        let (mut a, mut b) = (pre.clone(), post.clone());
+        let (mut ta, mut tb) = (chunk(&mut a), chunk(&mut b));
+        let mut ea = Export::new(&a, Base::of(&pre));
+        ea.body(&mut ta);
+        let mut eb = Export::new(&b, Base::of(&post));
+        eb.body(&mut tb);
+        let (da, db) = (ea.d, eb.d);
+        assert!(da.tys.len() > db.tys.len(), "the shorter prefix's delta holds the env types too");
+        let run = |d: &Delta, tb: &TypedBody| {
+            let mut dst = post.clone();
+            let mut tb2 = TypedBody { ty: tb.ty.clone(), ret: tb.ret, ..Default::default() };
+            // A later chunk on the destination's prefix, imported after it.
+            let mut c = post.clone();
+            let mut tc = TypedBody { ty: vec![c.mk(tk::SLICE, 1, 0)], ..Default::default() };
+            let mut ec = Export::new(&c, Base::of(&post));
+            ec.body(&mut tc);
+            let mut imp = Import::new(&mut dst, Base::of(&post), 1000);
+            imp.chunk(d).body(&mut tb2);
+            imp.chunk(&ec.d).body(&mut tc);
+            (dst.ents.clone(), dst.pool.clone(), tb2.ty, tb2.ret, tc.ty)
+        };
+        assert_eq!(run(&da, &ta), run(&db, &tb));
     }
 }

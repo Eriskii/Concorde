@@ -45,7 +45,8 @@ impl Solver<'_> {
                 a.binds = self.header_binds(&st, ng);
             }
             CandKind::Env => {
-                let Clause::Trait { args, .. } = super::solver::env_clauses(self.w, &self.envs, env)[c.id as usize]
+                let Clause::Trait { args, .. } =
+                    super::solver::env_clauses(self.table.envs, &self.envs, env)[c.id as usize]
                 else {
                     return Some(a);
                 };

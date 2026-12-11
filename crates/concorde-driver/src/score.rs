@@ -2,6 +2,7 @@
 //! stage, and what was emitted. Printed by `--timings` and by `concorde scoreboard`.
 
 use concorde_lower::{Stats, class};
+use concorde_ty::dump::DefPaths;
 use std::collections::HashMap;
 
 /// Failure stages, in pipeline order.
@@ -164,7 +165,7 @@ impl Score {
     }
 
     /// Functions the back end rejected (stubbed in place): counted as lowering failures of their class.
-    pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats) {
+    pub fn take_rejected(&mut self, rj: &[crate::codegen::Rejected], ls: &Stats, paths: &DefPaths) {
         for r in rj {
             self.fail(3, r.reason.clone());
             if let Some(&c) = self.root_kind.get(&(r.func as u32)) {
@@ -175,11 +176,7 @@ impl Score {
             if reachable {
                 self.reach_stubs += 1;
                 if self.reach_examples.len() < 8 || std::env::var_os("CONCORDE_SCORE_ALL").is_some() {
-                    self.reach_examples.push(format!(
-                        "{}: {}",
-                        ls.names.get(r.func).cloned().unwrap_or_default(),
-                        r.reason
-                    ));
+                    self.reach_examples.push(format!("{}: {}", ls.name(r.func, paths), r.reason));
                 }
             }
             if ls.user.get(r.func) == Some(&true) {

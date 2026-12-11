@@ -340,15 +340,19 @@ impl Fx<'_, '_, '_> {
                 let i = sc(self, 1)?;
                 Ok(V::Sc(self.scaled_ptr(d, i, tl.size), TY_PTR))
             }
-            // A `TypeId` is the interned id of the (monomorphic) type: unique per type in one compilation.
+            // A `TypeId` is a 128-bit hash of the (monomorphic) type's structure (`canon::type_hash`): unique per type,
+            // and independent of interner ids (which differ between shards and with the order types were interned).
             "type_id" => {
                 let out = self.obj(rtl.size, rtl.align);
                 self.zero(out, rtl.size);
-                let id = self.konst(TY_I64, targs[0] as u64);
-                self.st(out, TY_I64, id);
+                let h = crate::canon::type_hash(&self.cx.lc.tcx.solver.tcx, targs[0]);
+                for (i, at) in (0..rtl.size.min(16)).step_by(8).enumerate() {
+                    let w = self.konst(TY_I64, (h >> (64 * i)) as u64);
+                    self.st(out.at(at), TY_I64, w);
+                }
                 Ok(self.load_v(out, &rtl))
             }
-            // `TypeId == TypeId`: the 16 bytes compared (only the first word is set by `type_id`).
+            // `TypeId == TypeId`: the 16 bytes compared.
             "type_id_eq" => {
                 let (a, b) = (vals[0], vals[1]);
                 let (atl, btl) = (self.tl(a.1)?, self.tl(b.1)?);

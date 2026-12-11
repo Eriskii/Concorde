@@ -18,8 +18,8 @@ pub mod ty;
 pub mod tycx;
 
 pub use data::{L, Layout};
-pub use header_adt::AdtTable;
 pub use header::HeaderCx;
+pub use header_adt::AdtTable;
 pub use repr::{LayoutError, Repr};
 pub use ty::LayoutCx;
 pub use tycx::{Adt, AdtKind, Kind, TyCx};

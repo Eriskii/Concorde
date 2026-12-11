@@ -13,6 +13,7 @@ use concorde_ty::solve_cpu::goal::Status;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Synthetic type ids (pattern types) start here; real ids are far below and tagged consts have bit 31.
 const PAT_BASE: u32 = 0x4000_0000;
@@ -20,7 +21,8 @@ const PAT_BASE: u32 = 0x4000_0000;
 pub struct HeaderCx<'a> {
     pub solver: Solver<'a>,
     pub dump: &'a Dump<'a>,
-    table: AdtTable,
+    /// Read only once built: shared by the contexts of parallel lowering shards (`with_table`).
+    table: Arc<AdtTable>,
     pub shapes: FxMap<u32, Rc<Adt<u32>>>,
     pats: Vec<(u32, Option<u128>, u128)>,
     pub stats: Stats,
@@ -52,16 +54,16 @@ impl<'a> HeaderCx<'a> {
         HeaderCx {
             solver: Solver::new(world, tcx),
             dump,
-            table,
+            table: Arc::new(table),
             shapes: FxMap::default(),
             pats: vec![],
             stats: Stats::default(),
         }
     }
 
-    /// A context over `tcx` with a copy of an already built ADT table (`table()` of a context whose interner `tcx`
-    /// extends): for parallel lowering shards, which would otherwise each build the table again.
-    pub fn with_table(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx, table: AdtTable) -> Self {
+    /// A context over `tcx` sharing an already built ADT table (`table()` of a context whose interner `tcx` extends):
+    /// for parallel lowering shards, which would otherwise each build the table again.
+    pub fn with_table(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx, table: Arc<AdtTable>) -> Self {
         HeaderCx {
             solver: Solver::new(world, tcx),
             dump,
@@ -73,7 +75,7 @@ impl<'a> HeaderCx<'a> {
     }
 
     /// The ADT table (built from the headers, with the well-known layouts applied).
-    pub fn table(&self) -> &AdtTable {
+    pub fn table(&self) -> &Arc<AdtTable> {
         &self.table
     }
 

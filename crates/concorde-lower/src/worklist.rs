@@ -18,6 +18,7 @@ use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::{FuncId, ModuleBuf};
 use concorde_layout::{HeaderCx, LayoutCx};
 use concorde_resolve::consts::dk;
+use concorde_ty::dump::DefPaths;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -62,12 +63,41 @@ pub struct Stub {
     pub fid: u32,
 }
 
+/// What a function is, enough to name it (`What::name`): its instance kind and def, and a closure's owner. Functions are
+/// named only when a diagnostic needs it: naming all of them (60k for std hello, each path built and copied) cost
+/// about 2 ms on the shards and the driver.
+#[derive(Clone, Copy, Debug)]
+pub struct What {
+    pub kind: u8,
+    pub def: u32,
+    pub owner: u32,
+}
+
+impl What {
+    /// A function lowering made itself (the entry wrapper): no name.
+    pub const NONE: What = What { kind: u8::MAX, def: 0, owner: u32::MAX };
+
+    pub fn name(&self, paths: &DefPaths) -> String {
+        let path = |d: u32| paths.get(d as usize).cloned().unwrap_or_else(|| format!("def{d}"));
+        match self.kind {
+            u8::MAX => String::new(),
+            kind::DROP => format!("drop glue #{}", self.def),
+            kind::CLOSURE | kind::REIFY if self.owner != u32::MAX => {
+                format!("closure #{} in {}", self.def, path(self.owner))
+            }
+            kind::CLOSURE | kind::REIFY => format!("closure #{}", self.def),
+            _ => path(self.def),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     pub stages: Vec<(&'static str, f64)>,
     pub bodies: usize,
-    /// Function id -> readable name (for diagnostics), and whether it comes from the user crate.
-    pub names: Vec<String>,
+    /// Function id -> what it is (named on demand for diagnostics, `Stats::name`), and whether it comes from the user
+    /// crate.
+    pub what: Vec<What>,
     pub user: Vec<bool>,
     pub ok: [usize; class::N],
     pub stubbed: [usize; class::N],
@@ -258,6 +288,7 @@ pub fn lower_all<'a>(
     opts: &Opts,
 ) -> R<(ModuleBuf, Stats)> {
     let t_h = Instant::now();
+    let span = concorde_cpu::trace::span("lower: start (layout tables, main, entry)");
     let hcx = match env.adts {
         Some(t) => HeaderCx::with_adts(env.dump, env.sworld, env.tcx, t),
         None => HeaderCx::with_tcx(env.dump, env.sworld, env.tcx),
@@ -327,6 +358,7 @@ pub fn lower_all<'a>(
         None => cx.func_id(&mut m, Key::item(main, vec![])),
     };
     m.entry_func = entry.0;
+    drop(span);
     let (shard_names, inits) = match env.ctx {
         // Every function lowered once, in rounds over the shards (`shards::rounds`).
         Some(ctx) if opts.shards > 1 => {
@@ -372,6 +404,7 @@ pub fn lower_all<'a>(
             (vec![], inits)
         }
     };
+    let span = concorde_cpu::trace::span("lower: entry, names");
     if !inits.is_empty() {
         // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
         let wrapper = m.declare_func();
@@ -387,48 +420,103 @@ pub fn lower_all<'a>(
     let roots: std::collections::HashSet<u32> = st.root_fids.iter().copied().collect();
     st.roots_stubbed = st.stubs.iter().filter(|s| roots.contains(&s.fid)).count();
     let tn = Instant::now();
-    let mut names = vec![String::new(); m.n_funcs];
+    let mut what = vec![What::NONE; m.n_funcs];
     let mut user = vec![false; m.n_funcs];
-    let keys: Vec<(Key, u32)> = cx.fids.iter().map(|(k, f)| (k.clone(), f.0)).collect();
-    for (k, f) in keys {
-        names[f as usize] = describe(&cx, &k);
-        user[f as usize] = is_user(&cx, &k);
+    for (k, f) in cx.fids.iter() {
+        what[f.0 as usize] = what_of(&cx, k);
+        user[f.0 as usize] = is_user(&cx, k);
     }
-    for (f, name, u) in shard_names {
-        names[f as usize] = name;
+    for (f, w, u) in shard_names {
+        what[f as usize] = w;
         user[f as usize] = u;
     }
-    st.names = names;
+    st.what = what;
     st.user = user;
+    let paths = &cx.f.paths;
     // Development aid: what `main` reaches and the statics initialized before it, by name (to compare phase A with the
     // replay of sharded lowering, `refs.rs`).
     if let Ok(path) = std::env::var("CONCORDE_LOWER_REACH") {
         let mut out = String::new();
         for (f, _, _) in &inits {
-            out.push_str(&format!("static init {}\n", st.names.get(f.0 as usize).map_or("?", |s| s.as_str())));
+            out.push_str(&format!("static init {}\n", st.name(f.0 as usize, paths)));
         }
-        let mut reached: Vec<&str> =
-            (0..st.names.len()).filter(|&f| st.reachable.get(f) == Some(&true)).map(|f| st.names[f].as_str()).collect();
+        let mut reached: Vec<String> =
+            (0..st.what.len()).filter(|&f| st.reachable.get(f) == Some(&true)).map(|f| st.name(f, paths)).collect();
         reached.sort_unstable();
         for r in reached {
             out.push_str(&format!("reached {r}\n"));
         }
         let _ = std::fs::write(path, out);
     }
-    st.stages.push(("  of which: names for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
+    // Development aid: every function of the module in id order (name, ops, hashes of its ops' shape and of the ops
+    // themselves) and the images, to find what differs between two builds that should give the same bytes.
+    if let Ok(path) = std::env::var("CONCORDE_LOWER_FUNCS") {
+        let _ = std::fs::write(path, funcs_listing(&m, &st, paths));
+    }
+    st.stages.push(("  of which: function records for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
+    drop(span);
     // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens
     // of ms (39 ms measured for a std hello world) for nothing.
     std::mem::forget(cx);
     Ok((m, st))
 }
 
-pub(crate) fn describe(cx: &Cx, key: &Key) -> String {
-    match key.kind {
-        kind::DROP => format!("drop glue #{}", key.def),
-        kind::CLOSURE | kind::REIFY => match cx.sess.closures.get(&key.def) {
-            Some(&(owner, _)) => format!("closure #{} in {}", key.def, cx.path(owner)),
-            None => format!("closure #{}", key.def),
-        },
-        _ => cx.path(key.def),
+/// `CONCORDE_LOWER_FUNCS`: one line per function (id, name, op count, hash of the ops' codes, types and flags, hash of
+/// the whole ops), then the sizes and hashes of the images.
+fn funcs_listing(m: &ModuleBuf, st: &Stats, paths: &DefPaths) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let mut starts: Vec<u32> = ffo.to_vec();
+    starts.sort_unstable();
+    let ops = &m.ops.as_slice()[..m.n_ops];
+    let mut out = String::new();
+    for (f, &lo) in ffo.iter().enumerate() {
+        let hi = starts.get(starts.partition_point(|&s| s <= lo)).map_or(m.n_ops, |&s| s as usize);
+        let (mut shape, mut all) = (DefaultHasher::new(), DefaultHasher::new());
+        for o in &ops[(lo as usize).min(hi)..hi] {
+            (o.code, o.ty, o.flags).hash(&mut shape);
+            (o.code, o.ty, o.flags, o.d, o.a, o.b).hash(&mut all);
+        }
+        let name = st.name(f, paths);
+        let n = hi.saturating_sub(lo as usize);
+        out.push_str(&format!("{f}\t{name}\t{n}\t{:016x}\t{:016x}\n", shape.finish(), all.finish()));
     }
+    let h = |b: &[u8]| {
+        let mut x = DefaultHasher::new();
+        b.hash(&mut x);
+        x.finish()
+    };
+    out.push_str(&format!(
+        "rodata {} {:016x} data {} {:016x} tdata {} {:016x} imports {} relocs {} tlvs {}\n",
+        m.rodata.len(),
+        h(&m.rodata),
+        m.data.len(),
+        h(&m.data),
+        m.tdata.len(),
+        h(&m.tdata),
+        m.imports.len(),
+        m.relocs.len(),
+        m.tlvs.len()
+    ));
+    out
+}
+
+impl Stats {
+    /// The readable name of function `f`, for diagnostics.
+    pub fn name(&self, f: usize, paths: &DefPaths) -> String {
+        self.what.get(f).map_or_else(String::new, |w| w.name(paths))
+    }
+}
+
+/// What the instance `key` is (`What`).
+pub(crate) fn what_of(cx: &Cx, key: &Key) -> What {
+    let owner = match key.kind {
+        kind::CLOSURE | kind::REIFY => cx.sess.closures.get(&key.def).map_or(u32::MAX, |&(owner, _)| owner),
+        _ => u32::MAX,
+    };
+    What { kind: key.kind, def: key.def, owner }
+}
+
+pub(crate) fn describe(cx: &Cx, key: &Key) -> String {
+    what_of(cx, key).name(&cx.f.paths)
 }

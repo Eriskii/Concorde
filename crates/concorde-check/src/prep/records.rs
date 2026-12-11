@@ -16,8 +16,9 @@ pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> HashMap<u32, u32> {
     br.bodies.iter().enumerate().map(|(t, &leaf)| (merged_old[leaf as usize], t as u32)).collect()
 }
 
-/// Fills `res`, `rest` and `alias` of `b` from its records; returns the number of paths that resolved to nothing.
-pub fn apply(b: &mut Body, recs: &[[u32; 3]], merged_old: &[u32], sw: &SWorld) -> usize {
+/// Fills `res`, `rest` and `alias` of `b` from its records, and `block_traits` from `blocks` (`Facts::block_traits` of
+/// its def: arena block nodes); returns the number of paths that resolved to nothing.
+pub fn apply(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old: &[u32], sw: &SWorld) -> usize {
     let mut by_old: Vec<(u32, u32)> =
         b.old.iter().enumerate().filter(|x| *x.1 != NONE).map(|(i, &o)| (o, i as u32)).collect();
     by_old.sort_unstable();
@@ -25,6 +26,11 @@ pub fn apply(b: &mut Body, recs: &[[u32; 3]], merged_old: &[u32], sw: &SWorld) -
         let o = *merged_old.get(arena_node as usize)?;
         by_old.binary_search_by_key(&o, |x| x.0).ok().map(|j| by_old[j].1)
     };
+    for &(blk, t) in blocks {
+        if let Some(n) = flat(blk) {
+            b.block_traits.push([n, n + b.size[n as usize], t]);
+        }
+    }
     let mut unresolved = 0;
     for r in recs {
         // Nodes flatten leaves out (items inside the body and their headers, undefined-behavior checks) have none.

@@ -28,6 +28,11 @@ pub struct Options {
     /// records go to `World::bodies`, and those of type paths into the header path table before collect, so the
     /// headers of items declared inside bodies resolve.
     pub bodies: bool,
+    /// With `bodies`: leave every body's paths to the caller (`World::body_paths`, on the thread that owns the Metal
+    /// context, about 20 ms of GPU time with the CPU idle), which can build the solver world and its tables on other
+    /// threads meanwhile (`concorde_check::prep::prepare_world_beside`). The front still runs the header pass, so
+    /// collect's tables are final; `Front::body_paths` and `World::bodies` stay `None` until the caller fills them.
+    pub defer_body_paths: bool,
     /// Worker threads of the loader and of the expansion parser (0: the loader's default, and the parser on the
     /// process-wide pool the expander uses).
     pub threads: usize,
@@ -36,7 +41,15 @@ pub struct Options {
 
 impl Options {
     pub fn new(library: impl Into<PathBuf>) -> Options {
-        Options { library: library.into(), user: None, lazy: false, bodies: false, threads: 0, max_rounds: 200 }
+        Options {
+            library: library.into(),
+            user: None,
+            lazy: false,
+            bodies: false,
+            defer_body_paths: false,
+            threads: 0,
+            max_rounds: 200,
+        }
     }
 }
 
@@ -58,7 +71,10 @@ pub struct Timings {
     /// Waiting for the token copies after the splice finished.
     pub overlap_wait: f64,
     pub resolve: f64,
-    /// Resolving the paths of every body and merging those of type paths into the header table (`Options::bodies`).
+    /// The body resolver's header pass and its merge into the header path table (`Options::defer_body_paths`).
+    pub head_resolve: f64,
+    /// Resolving the paths of every body and merging those of type paths into the header table (`Options::bodies`
+    /// without the deferral).
     pub body_resolve: f64,
     pub collect: f64,
     /// Waiting for `run_with`'s side job after collect.
@@ -70,7 +86,7 @@ impl Timings {
     pub fn report(&self) -> String {
         format!(
             "load {:.1} | adapt {:.1} | expand {:.1} | bodies {:.1} | splice {:.1} | upload {:.1} (+{:.1} wait) | resolve {:.1} | \
-             body paths {:.1} | collect {:.1} | side-wait {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
+             header paths {:.1} | body paths {:.1} | collect {:.1} | side-wait {:.1} | ctx {:.1} | grammar-wait {:.1} | total {:.1} ms",
             self.load,
             self.adapt,
             self.expand,
@@ -79,6 +95,7 @@ impl Timings {
             self.stage,
             self.overlap_wait,
             self.resolve,
+            self.head_resolve,
             self.body_resolve,
             self.collect,
             self.side_wait,
@@ -104,8 +121,11 @@ pub struct Front {
     pub body_stats: Option<concorde_expand::driver::BodyStats>,
     /// The type macros of item headers expanded after the item rounds (`Expander::expand_header_types`).
     pub header_types: concorde_expand::driver::BodyStats,
-    /// The resolved paths of every body (`Options::bodies`), keyed by the leaves of `Merged::body_leaves`.
+    /// The resolved paths of every body (`Options::bodies`), keyed by the leaves of `Merged::body_leaves`. `None` with
+    /// `Options::defer_body_paths` (`World::body_paths` makes them).
     pub body_paths: Option<concorde_resolve::bodies::BodyRes>,
+    /// `Options::defer_body_paths` left every body's paths to the caller.
+    pub body_paths_deferred: bool,
     /// Calls the expander could not resolve (nothing found for their macro name).
     pub unresolved_calls: usize,
     pub diags: Vec<Diag>,
@@ -128,7 +148,7 @@ pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
 }
 
 /// `run`, and `side` over the final expander on a thread of its own, from the end of the splice until the end of collect:
-/// resolve, body paths and collect run meanwhile, mostly waiting for the GPU (`side.rs`).
+/// resolve, body paths (or the header pass) and collect run meanwhile, mostly waiting for the GPU (`side.rs`).
 pub fn run_with<R: Send>(
     opts: &Options,
     t0: Instant,
@@ -318,10 +338,23 @@ pub fn run_with<R: Send>(
         );
     }
 
-    // Every body's paths, and those of type paths into the header table (the headers of items inside bodies).
+    // Every body's paths, and the records of type paths merged into the header path table, so the headers of items
+    // declared inside bodies resolve in collect. With `Options::defer_body_paths` the caller makes them after collect
+    // (`World::body_paths`), and the front runs only the header pass here: the records of the type paths and trait
+    // bounds outside item-free body subtrees (all collect reads of the bodies), merged. Without the deferral the
+    // header pass would only add its own time, so the full pass runs here, before collect. `CONCORDE_FRONT_BODY_PATHS=0`
+    // leaves both out (the first runs of a changed body kernel on small inputs).
+    let body_on = opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0");
+    let body_paths_deferred = body_on && opts.defer_body_paths;
     let mut body_paths = None;
-    // `CONCORDE_FRONT_BODY_PATHS=0` leaves them out (the first runs of a changed body kernel on small inputs).
-    if opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0") {
+    if body_paths_deferred {
+        let t = Instant::now();
+        let _span = trace::span("front: header paths");
+        let arena = staged.arena();
+        let hyg = staged.resolve_input().hygiene;
+        resolved.resolve_body_heads(&ctx, &arena, hyg, &staged.node_flags, &merged.body_leaves)?;
+        tm.head_resolve = ms(t);
+    } else if body_on {
         let t = Instant::now();
         let _span = trace::span("front: body paths");
         let arena = staged.arena();
@@ -336,9 +369,10 @@ pub fn run_with<R: Send>(
         eprintln!("[front] first collect {:.1} ms: {:?}", ms(t), l.stats);
     }
     let t = Instant::now();
-    let _span = trace::span("front: collect");
+    let span = trace::span("front: collect");
     let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve)?;
     tm.collect = ms(t);
+    drop(span);
     let w = Instant::now();
     let side = {
         let _span = trace::span("front: wait for the side job");
@@ -361,6 +395,7 @@ pub fn run_with<R: Send>(
         body_stats,
         header_types,
         body_paths,
+        body_paths_deferred,
         unresolved_calls,
         diags,
         timings: tm,
@@ -383,12 +418,15 @@ pub struct World {
     /// (`Merged::old`), which maps the records' arena nodes back to the expander's.
     pub bodies: Option<concorde_resolve::bodies::BodyRes>,
     pub merged_old: Vec<u32>,
+    /// What `body_paths` reads with `Options::defer_body_paths`: the body leaves and the hygiene columns.
+    deferred: Option<(Vec<u32>, crate::compat::HygieneCols)>,
 }
 
 impl Front {
     pub fn into_world(self) -> Result<World, String> {
         let t = Instant::now();
-        let corpus = crate::compat::corpus(&self.ctx, &self.ex, &self.ld, self.staged)?;
+        let (corpus, hyg) = crate::compat::corpus(&self.ctx, &self.ex, &self.ld, self.staged)?;
+        let deferred = self.body_paths_deferred.then_some((self.merged.body_leaves, hyg));
         Ok(World {
             ctx: self.ctx,
             corpus,
@@ -400,6 +438,22 @@ impl Front {
             compat_ms: ms(t),
             bodies: self.body_paths,
             merged_old: self.merged.old,
+            deferred,
         })
+    }
+}
+
+impl World {
+    /// With `Options::defer_body_paths`: every body's paths (`Resolved::resolve_bodies`, about 20 ms of GPU time), for
+    /// `World::bodies`; `None` otherwise. Call it on the thread that owns the Metal context. It only reads the arena,
+    /// the hygiene columns and the resolver's tables (no merge: the header path table keeps its `IN_BODY`
+    /// placeholders for the type paths of item-free body subtrees, which collect skipped and nothing after the front
+    /// reads), so other threads may read the world meanwhile (`concorde_check::prep::prepare_world_beside`).
+    pub fn body_paths(&self) -> Result<Option<concorde_resolve::bodies::BodyRes>, String> {
+        let Some((leaves, h)) = &self.deferred else { return Ok(None) };
+        let _span = trace::span("front: body paths (deferred)");
+        let hyg = concorde_resolve::Hygiene { tok_ctx: &h.tok_ctx, ctx_crate: &h.ctx_crate, n_ctx: h.n_ctx };
+        let arena = self.corpus.input().arena;
+        self.resolved.resolve_bodies(&self.ctx, &arena, Some(hyg), leaves, false).map(Some)
     }
 }

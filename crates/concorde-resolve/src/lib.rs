@@ -98,8 +98,9 @@ pub const LIBS: &[Lib] = &[
             ("paths.metal", include_str!("../shaders/paths.metal")),
             ("scope.metal", include_str!("../shaders/scope.metal")),
             ("bodies.metal", include_str!("../shaders/bodies.metal")),
+            ("heads.metal", include_str!("../shaders/heads.metal")),
         ],
-        kernels: &["res_body_count", "res_body_paths", "res_body_merge"],
+        kernels: &["res_body_count", "res_body_paths", "res_body_merge", "res_head_count", "res_head_paths"],
     },
 ];
 

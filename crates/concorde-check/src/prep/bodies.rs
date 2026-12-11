@@ -316,7 +316,8 @@ pub fn prepare_batch(
         let mut work: Vec<Work<'_>> = out.bodies.iter_mut().zip(leaf_of.iter().copied()).collect();
         let got: Vec<Option<(usize, usize)>> = par_map_mut(&mut work, threads, |(b, leaf)| {
             let t = *src.leaf_rec.get(leaf)? as usize;
-            Some((br.of(t).len(), super::records::apply(b, br.of(t), w.merged_old, sworld)))
+            let blocks = facts.block_traits.get(&b.def).map_or(&[][..], Vec::as_slice);
+            Some((br.of(t).len(), super::records::apply(b, br.of(t), blocks, w.merged_old, sworld)))
         });
         cpu = got.iter().enumerate().filter(|x| x.1.is_none()).map(|x| x.0).collect();
         for (n, u) in got.into_iter().flatten() {

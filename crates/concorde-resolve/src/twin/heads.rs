@@ -1,4 +1,4 @@
-//! Twin of `res_head_count` and `res_head_paths` (`shaders/bodies.metal`): the header pass of a body. Collect needs
+//! Twin of `res_head_count` and `res_head_paths` (`shaders/heads.metal`): the header pass of a body. Collect needs
 //! the body resolver's records only for the type paths and trait bounds in the headers of items declared inside
 //! bodies; this pass gives exactly the records `body_paths` gives those nodes, with a fraction of its walk. It skips
 //! every item-free body subtree (the splice's `NOT_HEADER` flag, `flags[node] & 1`): such a subtree declares no item

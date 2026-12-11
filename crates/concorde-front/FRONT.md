@@ -161,6 +161,29 @@ then); `front_timing --bodies --digest` (which now also hashes the body records)
 scoreboard, load 22): header paths 10.7 ms wall on the driver thread (3.0 ms GPU busy in two command buffers, 4.5 ms
 queued, 1.4 ms CPU), collect 27.3, body paths 18.9.
 
+`Options::defer_body_paths` (on in the driver; `CONCORDE_DEFER_BODY_PATHS=0` turns it off) leaves every body's paths
+to the caller. What is final when:
+
+| when | what |
+| --- | --- |
+| after the splice and staging | the arena (`Staged`, then `Corpus`), tokens, `Merged` (body leaves, `old`), the final expander (the side job starts) |
+| after resolve | defs, containers, name tables, imports, entries; the header path table except the paths of items inside bodies (`IN_BODY`) |
+| after the header pass | the header path table for every path collect reads (the headers of items inside bodies merged); the type paths of item-free body subtrees stay `IN_BODY` with the deferral (nothing after the front reads them) |
+| after collect (`run` returns) | `Lowered` (types, interner, impl index, signatures): everything `Dump`, `SWorld::build`, the facts, def paths, the traits in scope of every module, `synth_params`, `anon_array_lens`, `ctor_sigs` and the interner copy read; also all the param-env table needs (the solver world, the interner, `linked_crates` and `body_defs`) |
+| after `World::body_paths()` (about 20 ms of GPU time, on the context's thread; no merge) | the body records (`World::bodies`), byte-identical to the front's own pass: needed by `Facts::body_traits` (block `use`s -> traits, globbed modules -> the traits they export), `BodySrc` (`leaf_rec`) and `prepare_batch` (records onto the flat bodies) |
+
+`concorde_check::prep::prepare_world_beside` takes a closure that makes the records and runs it on its own thread
+while its other threads build the tables (the solver world and the serial tail now on a thread of their own); the
+traits in scope of every module are an index built first (`facts_build::ScopeIndex`), and only the block uses, the
+traits the globbed modules export and `body_traits` come after the records. Driver (`pipeline.rs`, minimal): the
+option, and `prepare_world_beside(.., || world.body_paths())` in place of `prepare_world`, then `world.bodies =
+records`. Same `CONCORDE_BODY_HASH=1` hashes (types 84191 / 0ce087bf0ec54327, typed 54143 / e4421c2c36040a47, main's)
+and a byte-identical executable with and without the deferral. Interleaved A/B (7 runs each, load 10-12, which also
+stretched the GPU stages: collect 25 ms of GPU): front 438.7 -> 415.5 ms (body paths 18.9 -> 0), tables 10.7 -> 22.4,
+from the end of collect to the start of bodies prep 31.3 -> 23.9 ms. In a traced deferred run the tables' threads are
+done 11 ms before the records (310 vs 321 ms): the param-env table could start there (it needs no records), but it is
+spawned inside the driver's check scope, which is the "speed" role's restructuring.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

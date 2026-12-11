@@ -300,7 +300,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    and key pass (2 ms, one thread), `synth_params` (1.3-1.9 ms, serial by nature), `BodySrc` (1.5 ms).
 2. **Fill the GPU windows** (done for flatten). Also build `BodySrc` (5 ms: `fn_by_tok` over 2.5M nodes, a second CPU
    parser pool) in the side job; start the env table there too once resolve/collect produce the solver world earlier
-   (needs collect before body paths for everything but items inside bodies: fixed's area). Speculative -20 ms.
+   (collect before body paths: done, `concorde_front::Options::defer_body_paths`; the tables are built beside every
+   body's paths, `prepare_world_beside`, and the env table could start there too: FRONT.md, sixth session).
+   Speculative -20 ms.
 3. **Check overlapped with the env table** (done in the fifth round, byte-identical; no gain measurable at load 55-60,
    where no core is idle). Bodies prep is bound by the env
    table by about 15 ms after item 1 (prep's own steps end at 213-219 ms, the table at 229-238). The design keeps the

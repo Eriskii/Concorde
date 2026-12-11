@@ -181,22 +181,105 @@ pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
 #[allow(dead_code)]
 pub fn scope_traits(r: &Resolved, bodies: &[Body], d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
     let want: HashSet<u32> = bodies.iter().map(|b| d.defs[b.def as usize].module).collect();
-    scope_traits_of(r, want, d, preludes, &[]).0
+    ScopeIndex::new(r, d).modules(want, d, preludes)
 }
 
 /// Module container -> traits in scope there (`Facts::scope_traits`).
 pub type Scopes = FxMap<u32, Vec<u32>>;
 
-/// `scope_traits` for every module that holds a fn (the demand-driven path: any body may be asked for later), and
-/// the traits a glob import of each container of `globbed` brings (its own names and its globs', no prelude).
-pub fn scope_traits_all(r: &Resolved, d: &Dump<'_>, preludes: [Option<u32>; 2], globbed: &[u32]) -> (Scopes, Scopes) {
-    let want: HashSet<u32> = d
-        .defs
-        .iter()
-        .filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE)
-        .map(|x| x.module)
-        .collect();
-    scope_traits_of(r, want, d, preludes, globbed)
+/// Every module that holds a fn: the modules `Facts::scope_traits` covers (the demand-driven path: any body may be
+/// asked for later).
+pub fn fn_modules(d: &Dump<'_>) -> HashSet<u32> {
+    d.defs.iter().filter(|x| matches!(x.kind, dk::FN | dk::ASSOC_FN) && x.module != NONE).map(|x| x.module).collect()
+}
+
+/// What the traits in scope are made of, from the resolver's tables: each container's explicit trait entries and glob
+/// targets, each crate's `#[prelude_import]` target, each module's crate. Built before the body records exist; the
+/// traits that the glob `use`s of blocks bring (`exported`) are read from it once they do.
+pub struct ScopeIndex {
+    explicit: FxMap<u32, Vec<u32>>,
+    globs: FxMap<u32, Vec<u32>>,
+    prelude: FxMap<u32, u32>,
+    crate_of_module: FxMap<u32, u32>,
+}
+
+impl ScopeIndex {
+    pub fn new(r: &Resolved, d: &Dump<'_>) -> ScopeIndex {
+        let mut explicit: FxMap<u32, Vec<u32>> = FxMap::default();
+        for (c, ns, _name, rs, _vis) in r.entries() {
+            if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
+                let dd = res::payload(rs);
+                if d.defs.get(dd as usize).is_some_and(|x| x.kind == dk::TRAIT) {
+                    explicit.entry(c).or_default().push(dd);
+                }
+            }
+        }
+        let mut globs: FxMap<u32, Vec<u32>> = FxMap::default();
+        let mut prelude: FxMap<u32, u32> = FxMap::default();
+        for im in r.imports() {
+            if im.flags & imp::GLOB == 0 || im.res[0] == 0 || im.res[0] == ABSENT {
+                continue;
+            }
+            let target = im.res[0] - 1;
+            if im.flags & imp::PRELUDE != 0 {
+                prelude.insert(im.krate, target);
+            } else {
+                globs.entry(im.module).or_default().push(target);
+            }
+        }
+        let crate_of_module: FxMap<u32, u32> =
+            d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.krate)).collect();
+        ScopeIndex { explicit, globs, prelude, crate_of_module }
+    }
+
+    /// Traits visible in container `c`: its explicit entries and, through glob imports, those of the targets.
+    fn visible(&self, c: u32, seen: &mut HashSet<u32>, out: &mut Vec<u32>) {
+        if !seen.insert(c) {
+            return;
+        }
+        out.extend(self.explicit.get(&c).into_iter().flatten().copied());
+        for &g in self.globs.get(&c).into_iter().flatten() {
+            self.visible(g, seen, out);
+        }
+    }
+
+    /// Traits in scope in each module of `want`: explicit entries, glob targets, the crate prelude (crates with a
+    /// `#[prelude_import]` glob apply it to every module; `preludes` are found by path).
+    pub fn modules(&self, want: HashSet<u32>, d: &Dump<'_>, preludes: [Option<u32>; 2]) -> Scopes {
+        let [core_prelude, std_prelude] = preludes;
+        let mut out = Scopes::default();
+        for m in want {
+            let mut set: Vec<u32> = vec![];
+            self.visible(m, &mut HashSet::new(), &mut set);
+            if let Some(&kr) = self.crate_of_module.get(&m) {
+                if let Some(p) = self.prelude.get(&kr) {
+                    self.visible(*p, &mut HashSet::new(), &mut set);
+                }
+                let name = d.c.specs.get(kr as usize).map_or("", |c| c.name.as_str());
+                let pre = if name == "core" || name == "alloc" { core_prelude } else { std_prelude };
+                if let Some(p) = pre {
+                    self.visible(p, &mut HashSet::new(), &mut set);
+                }
+            }
+            set.sort_unstable();
+            set.dedup();
+            out.insert(m, set);
+        }
+        out
+    }
+
+    /// The traits a glob import of each container of `globbed` brings (its own names and its globs', no prelude).
+    pub fn exported(&self, globbed: &[u32]) -> Scopes {
+        let mut exported = Scopes::default();
+        for &c in globbed {
+            let mut set: Vec<u32> = vec![];
+            self.visible(c, &mut HashSet::new(), &mut set);
+            set.sort_unstable();
+            set.dedup();
+            exported.insert(c, set);
+        }
+        exported
+    }
 }
 
 /// The traits that the `use`s of blocks bring into scope, by the def whose body holds the block: `(def, trait)` for a
@@ -238,82 +321,4 @@ pub fn block_uses(br: Option<&concorde_resolve::bodies::BodyRes>, d: &Dump<'_>) 
         }
     }
     out
-}
-
-fn scope_traits_of(
-    r: &Resolved,
-    want: HashSet<u32>,
-    d: &Dump<'_>,
-    preludes: [Option<u32>; 2],
-    globbed: &[u32],
-) -> (Scopes, Scopes) {
-    let mut out = Scopes::default();
-    let mut explicit: FxMap<u32, Vec<u32>> = FxMap::default();
-    for (c, ns, _name, rs, _vis) in r.entries() {
-        if ns == NS_TYPE && rs != 0 && rs != ABSENT && res::class(rs) == res::DEF {
-            let dd = res::payload(rs);
-            if d.defs.get(dd as usize).is_some_and(|x| x.kind == dk::TRAIT) {
-                explicit.entry(c).or_default().push(dd);
-            }
-        }
-    }
-    let mut globs: FxMap<u32, Vec<u32>> = FxMap::default();
-    let mut prelude: FxMap<u32, u32> = FxMap::default();
-    for im in r.imports() {
-        if im.flags & imp::GLOB == 0 || im.res[0] == 0 || im.res[0] == ABSENT {
-            continue;
-        }
-        let target = im.res[0] - 1;
-        if im.flags & imp::PRELUDE != 0 {
-            prelude.insert(im.krate, target);
-        } else {
-            globs.entry(im.module).or_default().push(target);
-        }
-    }
-    let crate_of_module: FxMap<u32, u32> =
-        d.defs.iter().filter(|x| x.cidx != NONE).map(|x| (x.cidx, x.krate)).collect();
-    // Preludes by path: crates with a `#[prelude_import]` glob apply it to every module.
-    let [core_prelude, std_prelude] = preludes;
-    // Traits visible in container `c`: its explicit entries and, through glob imports, those of the targets.
-    fn visible(
-        c: u32,
-        explicit: &FxMap<u32, Vec<u32>>,
-        globs: &FxMap<u32, Vec<u32>>,
-        seen: &mut HashSet<u32>,
-        out: &mut Vec<u32>,
-    ) {
-        if !seen.insert(c) {
-            return;
-        }
-        out.extend(explicit.get(&c).into_iter().flatten().copied());
-        for &g in globs.get(&c).into_iter().flatten() {
-            visible(g, explicit, globs, seen, out);
-        }
-    }
-    for m in want {
-        let mut set: Vec<u32> = vec![];
-        visible(m, &explicit, &globs, &mut HashSet::new(), &mut set);
-        if let Some(&kr) = crate_of_module.get(&m) {
-            if let Some(p) = prelude.get(&kr) {
-                visible(*p, &explicit, &globs, &mut HashSet::new(), &mut set);
-            }
-            let name = d.c.specs.get(kr as usize).map_or("", |c| c.name.as_str());
-            let pre = if name == "core" || name == "alloc" { core_prelude } else { std_prelude };
-            if let Some(p) = pre {
-                visible(p, &explicit, &globs, &mut HashSet::new(), &mut set);
-            }
-        }
-        set.sort_unstable();
-        set.dedup();
-        out.insert(m, set);
-    }
-    let mut exported = Scopes::default();
-    for &c in globbed {
-        let mut set: Vec<u32> = vec![];
-        visible(c, &explicit, &globs, &mut HashSet::new(), &mut set);
-        set.sort_unstable();
-        set.dedup();
-        exported.insert(c, set);
-    }
-    (out, exported)
 }

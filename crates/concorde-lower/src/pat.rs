@@ -62,8 +62,10 @@ impl Fx<'_, '_, '_> {
     /// The variant a constructor-like pattern node names (its path child's resolution, or the node's own).
     pub fn pat_def(&self, pat: u32) -> Option<u32> {
         let path = if matches!(self.nk(pat), k::PAT_PATH | k::PAT_IDENT) { pat } else { self.kids(pat)[0] };
-        // A type-relative path (`Self::CONST`) names what the checker resolved it to.
-        if self.tb.body.rest[path as usize] & 0xFF != 0 {
+        // A type-relative path (`Self::CONST`) or `Self { .. }` names what the checker resolved it to.
+        let r = self.tb.body.res[path as usize];
+        if self.tb.body.rest[path as usize] & 0xFF != 0 || matches!(res::class(r), res::SELF_TY_ALIAS | res::SELF_CTOR)
+        {
             return self.tb.callee.get(&path).map(|c| c.0);
         }
         let r = self.tb.body.res[path as usize];

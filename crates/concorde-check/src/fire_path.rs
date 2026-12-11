@@ -192,9 +192,10 @@ impl Chk<'_> {
                         let l = self.s.tcx.intern_list(&args);
                         let ft = self.mk(tk::FN_DEF, v, l);
                         self.unify(t, ft);
-                        self.callee.insert(g, Callee { def: v, args });
                     }
                 }
+                // (A unit variant too: the lowering finds the variant of `Self::A` here.)
+                self.callee.insert(g, Callee { def: v, args });
                 return Fire::Done;
             }
         }

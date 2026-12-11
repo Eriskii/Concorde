@@ -444,6 +444,15 @@ Since the M4 sweep ("prog", 2026-12-11):
 24. Solver: **`dyn Send` (auto traits only, no principal) has no object candidates, and `T: Unsize<dyn Send>` no
    principal obligation** (`assemble.rs`, `object_traits`; `builtin.rs`): both read the predicates of def `u32::MAX`
    (the drop glue of `RcInner<dyn Send>` panicked the lowerer).
+25. **A unit variant through a type-relative path is recorded in `callee` like a tuple variant** (`fire_path.rs`,
+   `pathrel_on`): the lowering finds the variant of `Self::Absolute` / `Alias::A` there (it stubbed `ProgramKind::new`,
+   so every `Command::new`).
+26. **Patterns through `Self` and aliases** (`fire_pat.rs`): `Self::B(n)` and `Alias::S { .. }` (a type-relative path
+   in a tuple-struct or struct pattern) resolve the variant with `pathrel` on the path child, record it there in
+   `callee`, and unify the matched type with the prefix's ADT (`AlwaysBreak::Break(b)` with
+   `type AlwaysBreak<B> = ControlFlow<B, Infallible>`); `Self { x, .. }` and `Self(a, _)` in an impl of a struct
+   (`SELF_TY_ALIAS` / `SELF_CTOR`, no segments after) name the impl's struct with fresh arguments, also recorded in
+   `callee`. All were unsupported ("pattern path"). Oracle: 5 bodies more compared.
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

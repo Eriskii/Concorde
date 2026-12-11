@@ -274,6 +274,10 @@ impl Fx<'_, '_, '_> {
             if matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN) {
                 return Ok(V::Zst);
             }
+            // A variant through a type-relative path (`Self::A`, `Alias::B`): a unit value or a constructor fn item.
+            if matches!(self.cx.w.kind(d), dk::VARIANT | dk::STRUCT) {
+                return self.unit_ctor_or_fn(d, t);
+            }
         }
         match res::class(r) {
             res::DEF => {

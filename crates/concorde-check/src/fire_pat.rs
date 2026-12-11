@@ -1,7 +1,7 @@
 //! Patterns: wait for the matched type, peel references (default binding modes), relate the sub-patterns.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::Chk;
+use crate::cx::{Callee, Chk};
 use crate::fire::Fire;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
@@ -152,6 +152,53 @@ impl Chk<'_> {
                         }
                         return f;
                     }
+                    // `Self::B(n)`, `Alias::S { x }`: the variant through a type-relative path, recorded (`callee`) on
+                    // the path child, where the lowering looks for it.
+                    None if matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT)
+                        && kids
+                            .first()
+                            .is_some_and(|&c| b.kind[c as usize] == k::PAT_PATH && b.rest[c as usize] & 0xFF != 0) =>
+                    {
+                        let gc = self.g(bi, kids[0]);
+                        match self.pathrel(bi, gc, None) {
+                            Fire::Done => match self.callee.get(&gc).cloned() {
+                                // The prefix's arguments hold for the matched type (`AlwaysBreak::Break(b)` with
+                                // `type AlwaysBreak<B> = ControlFlow<B, Infallible>`).
+                                Some(c) => {
+                                    let at = self.adt(self.adt_of(c.def), &c.args);
+                                    self.unify(pt, at);
+                                    c.def
+                                }
+                                None => {
+                                    self.unsupported(bi, "pattern path");
+                                    return Fire::Done;
+                                }
+                            },
+                            f => return f,
+                        }
+                    }
+                    // `Self { iter, predicate }` / `Self(a, b)` in an impl of a struct.
+                    None if matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT)
+                        && kids.first().is_some_and(|&c| {
+                            b.kind[c as usize] == k::PAT_PATH
+                                && b.rest[c as usize] & 0xFF == 0
+                                && matches!(res::class(b.res[c as usize]), res::SELF_TY_ALIAS | res::SELF_CTOR)
+                        }) =>
+                    {
+                        let gc = self.g(bi, kids[0]);
+                        match self.self_struct(res::payload(b.res[kids[0] as usize])) {
+                            Some((d, args)) => {
+                                let at = self.adt(d, &args);
+                                self.unify(pt, at);
+                                self.callee.insert(gc, Callee { def: d, args });
+                                d
+                            }
+                            None => {
+                                self.unsupported(bi, "pattern path");
+                                return Fire::Done;
+                            }
+                        }
+                    }
                     None => {
                         self.unsupported(bi, "pattern path");
                         return Fire::Done;
@@ -288,6 +335,27 @@ impl Chk<'_> {
 }
 
 /// The def a `PAT_PATH` (own, or the first child of a tuple-struct / struct pattern) resolved to.
+impl Chk<'_> {
+    /// The struct `Self` names in the impl `imp` (or the ADT `imp` itself), with fresh arguments for the impl's
+    /// parameters: `(struct def, its arguments)`.
+    fn self_struct(&mut self, imp: u32) -> Option<(u32, Vec<u32>)> {
+        let st = match self.w.kind(imp) {
+            dk::IMPL => {
+                let iargs = self.fresh_args(imp);
+                self.s.tcx.subst(self.w.ty_of[imp as usize], &iargs)
+            }
+            dk::STRUCT => {
+                let args = self.fresh_args(imp);
+                self.adt(imp, &args)
+            }
+            _ => return None,
+        };
+        let sr = self.resolve(st);
+        let e = self.ent(sr);
+        (e[0] == tk::ADT && self.w.kind(e[1]) == dk::STRUCT).then(|| (e[1], self.list(e[2])))
+    }
+}
+
 fn path_def_of(b: &crate::ast::Body, kids: &[u32], n: u32) -> Option<u32> {
     let pn = if b.kind[n as usize] == k::PAT_PATH {
         n

@@ -43,6 +43,19 @@ impl Hasher for Fx {
 
 pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
+/// The hash a list is interned by (its length and elements).
+#[inline]
+fn list_hash(elems: &[u32]) -> u64 {
+    let mut f = Fx::default();
+    f.add(elems.len() as u64);
+    for &e in elems {
+        f.add(e as u64);
+    }
+    // One more round, so that the low bits the table uses depend on every element.
+    f.add(0x9e37_79b9);
+    f.0
+}
+
 /// Where the parts of a `DYN` list are: `[principal, #autos, autos.., #args, args.., #binds, (item, term)..]`.
 #[derive(Clone, Debug)]
 pub struct DynParts {
@@ -68,7 +81,11 @@ pub struct Tcx {
     pub ents: Vec<[u32; 4]>,
     pub pool: Vec<u32>,
     tmap: FxMap<(u32, u32, u32), u32>,
-    lmap: FxMap<Vec<u32>, u32>,
+    /// Lists by the hash of their elements: the first list (its pool id) with that hash; `lnext` chains the later
+    /// ones (64-bit collisions: practically never). Keys are words, not `Vec`s, so a copy of the interner (one per
+    /// checker worker and lowering shard) is two flat tables instead of one allocation per list.
+    lmap: FxMap<u64, u32>,
+    lnext: FxMap<u32, u32>,
     /// Entries added after construction (the GPU made `ents.len() - added`).
     pub added: usize,
     /// Buffers `fold` reuses.
@@ -87,6 +104,7 @@ impl Tcx {
             pool: v.pool[..pool_words.max(1)].to_vec(),
             tmap: FxMap::default(),
             lmap: FxMap::default(),
+            lnext: FxMap::default(),
             added: 0,
             scratch: Default::default(),
             infer_ids: Vec::new(),
@@ -102,7 +120,10 @@ impl Tcx {
             if p + 1 + len > t.pool.len() {
                 break;
             }
-            t.lmap.entry(t.pool[p + 1..p + 1 + len].to_vec()).or_insert(p as u32 + 1);
+            let h = list_hash(&t.pool[p + 1..p + 1 + len]);
+            if t.find_list(h, p + 1, len).is_none() {
+                t.link_list(h, p as u32 + 1);
+            }
             p += len + 1;
         }
         for id in 1..n {
@@ -142,16 +163,46 @@ impl Tcx {
             return EMPTY_LIST;
         }
         let _s = super::span::span2(super::span::k::INTERN);
-        if let Some(&id) = self.lmap.get(elems) {
-            super::span::count_intern(true, false);
-            return id;
+        let h = list_hash(elems);
+        let mut at = self.lmap.get(&h).copied();
+        while let Some(id) = at {
+            if self.list(id) == elems {
+                super::span::count_intern(true, false);
+                return id;
+            }
+            at = self.lnext.get(&id).copied();
         }
         super::span::count_intern(true, true);
         self.pool.push(elems.len() as u32);
         let id = self.pool.len() as u32;
         self.pool.extend_from_slice(elems);
-        self.lmap.insert(elems.to_vec(), id);
+        self.link_list(h, id);
         id
+    }
+
+    /// The first list with hash `h` equal to the `len` pool words at `start`, among those before `start`.
+    fn find_list(&self, h: u64, start: usize, len: usize) -> Option<u32> {
+        let mut at = self.lmap.get(&h).copied();
+        while let Some(id) = at {
+            if self.list(id) == &self.pool[start..start + len] {
+                return Some(id);
+            }
+            at = self.lnext.get(&id).copied();
+        }
+        None
+    }
+
+    /// Records list `id` (hash `h`) after the lists of the same hash recorded before it.
+    fn link_list(&mut self, h: u64, id: u32) {
+        let Some(&first) = self.lmap.get(&h) else {
+            self.lmap.insert(h, id);
+            return;
+        };
+        let mut last = first;
+        while let Some(&n) = self.lnext.get(&last) {
+            last = n;
+        }
+        self.lnext.insert(last, id);
     }
 
     /// The error const `[ERROR, 0, 0, 0]` (tagged), what a const parameter is instantiated with when its value is

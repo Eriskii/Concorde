@@ -229,24 +229,24 @@ tripwire at 23:26 (`wt/prog`), so everything after that was CPU only; what needs
   new files; its dead pass is split too. Columns identical (`tests/merge.rs`, `tests/stream.rs`, determinism with 1
   to 17 threads; a new test covers chunks, a cut inside a comment and raw string, and pieces). `bench_load ab`, eager
   std graph, 12 threads (the front's loader), medians of 25 interleaved fresh processes, load average 1-7: 23.4 ->
-  18.8 ms (8 threads: 43.5 -> 36.2 under more load; lazy unchanged). Per file (`CONCORDE_LOAD_FILES=1`): the NEON
+  18.8 ms (8 threads: 43.5 -> 36.2 under more load; lazy unchanged); with the driver's allocator in both binaries
+  21.3 -> 16.6 ms (21 runs). Per file (`CONCORDE_LOAD_FILES=1`): the NEON
   file 11.8 -> about 6 ms of its own; the load's end is now throughput-bound (four big files and level 5 at once on
   12 workers), and its start is the discovery chain: level 4 starts at about 9 ms because a file gets its place only
   after every earlier file of its level is walked (core_arch's chain waits 0.9, 2.7, 2.3 and 1.8 ms at levels 1-4).
-- **Item expansion: round 0's parse buffers faulted in beside the round** (`Syn::prefault_job`, `run`): round 0
-  parses about 0.4x the loaded tokens of macro output, and its parse was page-fault bound (14 cores, 9 of them system
-  time). `examples/expand_timing` (load and item rounds without a Metal context, `--runs N`, trace spans for the
-  phases of a round and each macro_rules wave): round 0 21.2 -> 18.7 ms, its parse 6.5 -> 4.0 ms (medians of 9
-  interleaved runs, load 2). Round 0's breakdown (CPU only, load 2): macro_rules 7.6-8.9 ms in 35 waves (the first
-  three hold 3,770 of 4,640 calls; the rest are chained calls of recursive macros, 0.1-0.3 ms each), builtins 0.9
-  (serial), derives 4, parse 4 (was 6.5), append, link and scan 2.1; the round is mostly parallel work, much of it
-  page faults (system time about half of its CPU time).
-- **Item expansion: the rounds' room in the expander's columns faulted in before round 0** (`adapt::room`: the next
-  0.5x loaded tokens and 0.7x nodes of the token and arena columns, touched on a thread of its own from the end of
-  adapt until round 0; nothing appends before it): round 0 18.0 -> 16.6 ms, its macro_rules 7.2 -> 5.5 ms
-  (`expand_timing`, medians of 9 interleaved runs, load 1.5). With the parse prefault, round 0 on the CPU went from
-  21.2 to 16.6 ms; expansions, tokens and nodes are the same. `CONCORDE_FRONT_ROOM=0` and
-  `CONCORDE_FRONT_PREFAULT_PARSE=0` turn the two off.
+- **Item expansion, page faults.** Round 0 was mostly parallel work, about half of its CPU time page faults
+  (`examples/expand_timing`: the load and the item rounds without a Metal context, on the driver's allocator, `--runs
+  N`; trace spans now mark the phases of a round and each wave of macro_rules calls). Three changes, all keeping the
+  expansions, tokens and nodes the same: round 0's parse of macro output (about 0.4x the loaded tokens) takes its
+  buffers from regions faulted in on a thread of its own while the round expands (`Syn::prefault_job`); the next
+  0.5x loaded tokens and 0.7x nodes of the expander's columns are faulted in from the end of adapt until round 0
+  (`adapt::room`; nothing appends before it); and the loader's 25 MB source buffer moves into the expander instead of
+  being copied (`Loaded::take_src`, like `take_columns`; `Loaded::src` panics afterwards). Medians of 11 interleaved
+  runs, load 2: round 0 16.7 ms with neither prefault, 14.3 with the parse's, 14.8 with the room's, 12.8 with both
+  (its parse 6.6 -> 4.2, its macro_rules 5.2 -> 3.5); adapt 2.0 -> 1.2 ms. `CONCORDE_FRONT_PREFAULT_PARSE=0` and
+  `CONCORDE_FRONT_ROOM=0` turn the prefaults off. Round 0's breakdown before: macro_rules in 35 waves (the first
+  three hold 3,770 of 4,640 calls, the rest are chained calls of recursive macros at 0.1-0.3 ms each), builtins 0.9
+  ms (serial), derives 2-4, parse, then append, link and scan 2.1.
 - **Resolve -> header pass -> collect as one GPU chain** (written, not run: `scratchpad/fx2/pipeline-chain.patch`,
   also `git stash` "pipeline chain"): `resolve_headers_begin` commits the resolver's first command buffer without
   waiting, the header pass becomes one command buffer (count, scan, paths, merge; room for records from the splice's

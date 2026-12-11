@@ -99,6 +99,17 @@ impl<'w> Session<'w> {
         self.closed = true;
     }
 
+    /// `fill` with results already shared and mapped (`exec::run_typed_shared`, `Shared::of`).
+    pub fn fill_shared(&mut self, by_def: FxMap<u32, Arc<TypedBody>>, closures: FxMap<u32, (u32, u32)>) {
+        if self.typed.is_empty() && self.closures.is_empty() {
+            (self.typed, self.closures) = (Arc::new(by_def), Arc::new(closures));
+        } else {
+            Arc::make_mut(&mut self.typed).extend(by_def);
+            Arc::make_mut(&mut self.closures).extend(closures);
+        }
+        self.closed = true;
+    }
+
     /// Another session over the same typed bodies (for a lowering shard on another thread): shares the bodies, has
     /// its own `missing` set and counters.
     pub fn share(&self) -> Session<'w> {

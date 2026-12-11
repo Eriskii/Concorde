@@ -349,12 +349,21 @@ unsafe fn realloc_routed(p: *mut u8, l: Layout, new: usize) -> *mut u8 {
     let (from, to) = (route(old, align), route(new, align));
     match (from, to) {
         (Route::Small, Route::Small) if crate::small::same_class(old, new) => return p,
-        (Route::Big, Route::Big) => {
-            if let crate::big::Realloc::Done(q) = unsafe { crate::big::realloc(p, old, new) } {
+        (Route::Big, Route::Big) => match unsafe { crate::big::realloc(p, old, new) } {
+            crate::big::Realloc::Done(q) => return q,
+            crate::big::Realloc::NotOurs => return unsafe { System.realloc(p, l, new) },
+            crate::big::Realloc::Full => {
+                // SAFETY: `new` is non-zero and the alignment is the old one's; the system allocator's large blocks
+                // are freed through `big::free`'s failed lookup.
+                let q = unsafe { System.alloc(Layout::from_size_align_unchecked(new, align)) };
+                if !q.is_null() {
+                    // SAFETY: two distinct blocks holding at least `min(old, new)` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(p, q, old.min(new)) };
+                    crate::big::free(p, old);
+                }
                 return q;
             }
-            return unsafe { System.realloc(p, l, new) };
-        }
+        },
         (Route::System, Route::System) => return unsafe { System.realloc(p, l, new) },
         _ => {}
     }

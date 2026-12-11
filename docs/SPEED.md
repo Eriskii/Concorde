@@ -405,6 +405,18 @@ the previous memory agent had seen one in 490. They come from outside the proces
   does), from a shell (`scratchpad/m2/soak.sh`), or with a Python that is not an app bundle (uv's standalone CPython,
   which the daemon leaves alone); or have ErisMacShell leave Python out (the user's call: their app, root to reinstall).
 
+With the soak's launches fixed (`close_fds=False`), on 7cb5a9a: the lead's `soak.py`, 1,500 rounds alternating std
+hello and p01, main's binary and this branch's interleaved (22:14-22:41, load 15-25): main 1500/1500, this branch
+1499/1500 with one SIGSEGV (round 917, p01; build wall medians 361 against 314 ms). That process died 3 ms after
+`exec` by the kernel log, before its first log lines (which the boot helper threads write about 3 ms after `exec`),
+and the daemon has no entry for it; `soak.py` keeps no stderr, so nothing more is known. Then 3,000 p01 builds of the
+same binary launched the same way with `CONCORDE_CRASH_TRACE=1` and every crash's stderr kept
+(`scratchpad/m2/soak_cap.py`, 22:41-23:01): 2,999 correct, no crash, and one process that stopped at start: 7
+threads (main, the device thread, the four boot helpers, the exception port's), none with a millisecond of CPU time
+after two minutes, no log line of its own, and three signals sent to it neither reported nor killed it (pending: a
+suspended task, or threads that could not run); it was then killed. Neither incident shows code of ours at work, but
+neither is explained.
+
 ### Idle workers and zeroing (2026-12-10 night)
 
 - **Idle pool workers park right after a job** (`concorde_cpu::Pool`; `PoolConfig::spin` defaults to zero, and the
@@ -440,12 +452,21 @@ are noise (one set of 9 at load 19 had every front near 670 ms).
   touches and `_exit`s, timed from outside: 1 GB in one mapping 18 ms, in 1024 mappings 26 ms; 4000 mappings of 64 MB
   with 256 KB touched each 88 ms). `_exit` instead of returning from `main` saves nothing measurable (atexit handlers
   are not the cost). The gap between external wall and scoreboard total grew from 41 to 50 ms with the large-block
-  layer: its cache keeps up to 1 GiB of freed blocks resident until exit (435 kept, 414 reused, none unmapped).
+  layer; its cache is not the reason: when lowering ends it holds 20-40 blocks (459 kept, 420 reused), and unmapping
+  them then on a helper thread left the gap where it was (47.1 against 47.2 ms, medians of 9).
 - **No superpages and no kernel prefault on arm64 macOS**: `mmap` with `VM_FLAGS_SUPERPAGE_SIZE_ANY` fails (EINVAL),
   `MADV_WILLNEED` on anonymous memory takes 13 ms for 64 MB and the pages still fault afterwards. Prefaulting means
   touching on another thread, as the front does.
 - **First-touch faults on one mapping serialize** (`pages.rs`); the large blocks and small chunks are one mapping each,
   so threads fault them in parallel.
+- **Every thread maps a small-block chunk of its own** (347 of the 1,109 VM regions at exit), however little it
+  allocates: scoped threads are many. A thread that ends could hand its chunk's untouched rest to the depot with its
+  free lists, for the next thread to carve.
+- **Metal buffers the CPU alone uses cost what plain memory costs**: lowering's shard modules are 48
+  `newBufferWithLength` buffers, 2.2 GB requested per std build (`merge::fork`), the base module 558 MB more. Measured
+  with `concorde-gpu/examples/bench_buffers.rs` (48 buffers of 46 MB, 16 MB of each touched, 3 runs each): allocation
+  0.15-0.22 ms against 0.02 ms for `mmap`, first touch 28-29 ms both, process wall 30-40 ms both. Backing them with plain
+  memory would save nothing measurable.
 
 ### Design: one world, no copies (not implemented beyond the first steps)
 

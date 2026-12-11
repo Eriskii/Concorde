@@ -293,8 +293,11 @@ pub fn adopt(addr: *mut u8, len: usize) -> bool {
 pub enum Realloc {
     /// `p` is not a large block.
     NotOurs,
-    /// The block now holds the new size, at this address (null: out of memory, the old block is untouched).
+    /// The block now holds the new size, at this address.
     Done(*mut u8),
+    /// `p` is a large block that has to move, and no other large block can be made (the table is full or the mapping
+    /// failed): `p` is untouched, and the caller moves it into another allocator and frees it with [`free`].
+    Full,
 }
 
 /// Resizes the large block `p` from `old` to `new` bytes (both at least `MIN`): in place when the reservation
@@ -318,7 +321,7 @@ pub unsafe fn realloc(p: *mut u8, old: usize, new: usize) -> Realloc {
     drop(st);
     let q = alloc(new, false);
     if q.is_null() {
-        return Realloc::Done(q);
+        return Realloc::Full;
     }
     let n = old.min(new);
     // SAFETY: two distinct blocks, each at least `n` bytes.
@@ -333,8 +336,12 @@ pub unsafe fn realloc(p: *mut u8, old: usize, new: usize) -> Realloc {
 mod tests {
     use super::*;
 
+    /// The tests share the process-wide table: one at a time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn grows_in_place_reuses_and_zeroes() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let a = alloc(MIN, false);
         assert!(!a.is_null());
         unsafe { std::ptr::write_bytes(a, 7, MIN) };
@@ -365,8 +372,38 @@ mod tests {
         assert!(!free(v.as_mut_ptr(), 16));
     }
 
+    /// A block that has to move while the table is full is left as it was, for the caller to move elsewhere (it used
+    /// to come back as an out-of-memory null).
+    #[test]
+    fn a_move_with_the_table_full_is_left_to_the_caller() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let a = alloc(MIN, false);
+        assert!(!a.is_null());
+        unsafe { std::ptr::write_bytes(a, 5, MIN) };
+        let base = 1usize << 41;
+        let mut fake = 0;
+        while lock().insert(Block { addr: base + fake * (1 << 20), reserved: 1, hwm: 0 }) {
+            fake += 1;
+        }
+        // No free cached block may serve it either.
+        let cached = std::mem::take(&mut lock().n_cache);
+        let big = reservation(MIN) + 1;
+        assert!(matches!(unsafe { realloc(a, MIN, big) }, Realloc::Full));
+        assert_eq!(unsafe { *a.add(MIN - 1) }, 5);
+        {
+            let mut st = lock();
+            st.n_cache = cached;
+            for k in 0..fake {
+                let i = st.find(base + k * (1 << 20)).unwrap();
+                st.remove(i);
+            }
+        }
+        assert!(free(a, MIN));
+    }
+
     #[test]
     fn table_insert_find_remove() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = lock();
         let base = 1usize << 40;
         let addrs: Vec<usize> = (0..1000).map(|i| base + i * (1 << 20)).collect();

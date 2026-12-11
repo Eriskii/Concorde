@@ -35,6 +35,9 @@ fn check(v: &[u8], tag: u8) {
     }
 }
 
+/// Blocks handed between threads at most at once (about 0.5 GB at the mean block size).
+const SHARED_MAX: usize = 20_000;
+
 #[test]
 fn threads_allocate_grow_and_free_each_others_blocks() {
     let shared: Mutex<Vec<(Vec<u8>, u8)>> = Mutex::new(Vec::new());
@@ -70,7 +73,14 @@ fn threads_allocate_grow_and_free_each_others_blocks() {
                             7 if !mine.is_empty() => {
                                 let k = (rng(&mut x) as usize) % mine.len();
                                 let item = mine.swap_remove(k);
-                                shared.lock().unwrap().push(item);
+                                let mut sh = shared.lock().unwrap();
+                                sh.push(item);
+                                // Bounded, so that more rounds and threads (XR, XT) do not mean unbounded memory:
+                                // the oldest blocks are checked and freed here, by whichever thread comes by.
+                                if sh.len() > SHARED_MAX {
+                                    let (v, tag) = sh.swap_remove(0);
+                                    check(&v, tag);
+                                }
                             }
                             8 => {
                                 let item = shared.lock().unwrap().pop();
@@ -91,7 +101,12 @@ fn threads_allocate_grow_and_free_each_others_blocks() {
                     }
                     // Half of what is left outlives this thread.
                     let keep = mine.split_off(mine.len() / 2);
-                    shared.lock().unwrap().extend(keep);
+                    let mut sh = shared.lock().unwrap();
+                    sh.extend(keep);
+                    while sh.len() > SHARED_MAX {
+                        let (v, tag) = sh.swap_remove(0);
+                        check(&v, tag);
+                    }
                 });
             }
         });

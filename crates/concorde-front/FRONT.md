@@ -34,12 +34,13 @@ while the tokens are written) parses a round of at least 64k tokens; smaller rou
 the CPU twin, with the same result), the splice emits each
 body under its leaf (`splice/body.rs`: macro nodes replaced by their expansion roots, items inside bodies emitted as in
 headers, item-free body subtrees flagged `NOT_HEADER` for the type stage) and records the leaves (`Merged::body_leaves`).
-`resolve_headers` gives the items inside bodies DefIds; then the body resolver's header pass
-(`Resolved::resolve_body_heads`, twin `twin::resolve_heads`, tests `tests/head_pass.rs`) resolves the type paths and
-trait bounds outside item-free body subtrees and merges them into `pres`/`pflags`, so the headers of items inside bodies
-resolve in collect; after collect `Resolved::resolve_bodies` resolves every path of every body on the GPU (one thread
-per body; CPU twin `concorde_resolve::twin`, equality test `tests/body_twin.rs`) and merges the type paths left (those
-of item-free subtrees, which collect skips). `World::bodies` (the records) and `World::merged_old` (expander node of every arena node) go to body
+`resolve_headers` gives the items inside bodies DefIds; then `Resolved::resolve_bodies` resolves every path of every
+body on the GPU (one thread per body; CPU twin `concorde_resolve::twin`, equality test `tests/body_twin.rs`) and
+`merge_body_paths` writes the records of type paths into `pres`/`pflags` before collect, so the headers of items inside
+bodies resolve. With `Options::defer_body_paths` (the driver) the front runs only the body resolver's header pass
+before collect (`Resolved::resolve_body_heads`, twin `twin::resolve_heads`, tests `tests/head_pass.rs`: the type paths
+and trait bounds outside item-free body subtrees, merged) and the caller makes every body's paths after it
+(`World::body_paths`, sixth session below). `World::bodies` (the records) and `World::merged_old` (expander node of every arena node) go to body
 preparation (`concorde-check` `prep::records`). Std hello (`concorde scoreboard`): 53,998 bodies, 386,781 records, all
 from the GPU resolver; GPU 14 ms (+0.8 ms counting), the front's "body paths" stage about 20 ms.
 
@@ -154,12 +155,13 @@ it on the thread that owns the context while other threads build the solver worl
 `res_head_paths` in `concorde-resolve/shaders/heads.metal`, with the full kernel's def-site retry factored into the
 helper `def_site` both call) ran first on a tiny crate at `CONCORDE_GPU_MAX_MS=100` (`concorde-resolve/tests/heads.rs`),
 then on the std graph, where `tests/head_pass.rs` now also checks that their records, offsets, status words and merge
-equal the twin's (12,593 records; 0.2 + 9.2 ms of GPU time cold in the test). `run` is now resolve -> header pass
+equal the twin's (12,593 records; 0.2 + 9.2 ms of GPU time cold in the test). With the order resolve -> header pass
 (merged) -> collect -> every body's paths (merged: only the type paths of item-free subtrees are still `IN_BODY`
-then); `front_timing --bodies --digest` (which now also hashes the body records) is byte-identical to main's. The
-`Timings` gain `head_resolve` ("header paths" in the report). Cost without deferring the full pass (one traced
-scoreboard, load 22): header paths 10.7 ms wall on the driver thread (3.0 ms GPU busy in two command buffers, 4.5 ms
-queued, 1.4 ms CPU), collect 27.3, body paths 18.9.
+then), `front_timing --bodies --digest` (which now also hashes the body records) was byte-identical to main's. But
+without deferring the full pass the header pass only adds its own time (one traced scoreboard, load 22: header paths
+10.7 ms wall on the driver thread, 3.0 ms GPU busy in two command buffers, 4.5 ms queued, 1.4 ms CPU), so `run` keeps
+main's order (body paths, then collect) and runs the header pass only with `Options::defer_body_paths` (below). The
+`Timings` gain `head_resolve` ("header paths" in the report).
 
 `Options::defer_body_paths` (on in the driver; `CONCORDE_DEFER_BODY_PATHS=0` turns it off) leaves every body's paths
 to the caller. What is final when:
@@ -178,11 +180,17 @@ traits in scope of every module are an index built first (`facts_build::ScopeInd
 traits the globbed modules export and `body_traits` come after the records. Driver (`pipeline.rs`, minimal): the
 option, and `prepare_world_beside(.., || world.body_paths())` in place of `prepare_world`, then `world.bodies =
 records`. Same `CONCORDE_BODY_HASH=1` hashes (types 84191 / 0ce087bf0ec54327, typed 54143 / e4421c2c36040a47, main's)
-and a byte-identical executable with and without the deferral. Interleaved A/B (7 runs each, load 10-12, which also
-stretched the GPU stages: collect 25 ms of GPU): front 438.7 -> 415.5 ms (body paths 18.9 -> 0), tables 10.7 -> 22.4,
-from the end of collect to the start of bodies prep 31.3 -> 23.9 ms. In a traced deferred run the tables' threads are
-done 11 ms before the records (310 vs 321 ms): the param-env table could start there (it needs no records), but it is
-spawned inside the driver's check scope, which is the "speed" role's restructuring.
+and a byte-identical executable with and without the deferral; `front_timing --bodies --defer --digest` equals main's
+digest except the header path table's hash (the `IN_BODY` placeholders of item-free subtrees, by design).
+Interleaved A/B with the header pass in both arms (7 runs each, load 10-12, which also stretched the GPU stages:
+collect 25 ms of GPU): front 438.7 -> 415.5 ms (body paths 18.9 -> 0), tables 10.7 -> 22.4, from the end of collect
+to the start of bodies prep 31.3 -> 23.9 ms. Against main (374123a) at load 5-6 (9 interleaved runs, twice), the
+whole change is about neutral: the start of bodies prep 185.3 -> 183.1 and 189.0 -> 192.5 ms (medians), totals within
+noise (316.3 -> 320.1, 328.1 -> 334.0), because the header pass (6.5 ms wall, of it 2.5 ms GPU and 2.2 queued) and a
+colder collect (+1 ms: it no longer follows 16 ms of GPU work) eat most of the 9-10 ms of tables now hidden. In a
+traced deferred run the tables' threads are done 11 ms before the records (310 vs 321 ms): the param-env table could
+start there (it needs no records), but it is spawned inside the driver's check scope, which is the "speed" role's
+restructuring; that, and a cheaper header pass, are what make the deferral pay.
 
 Block `use`s bring their traits into scope in their block only (they applied to the whole body): `block_uses` keeps
 the innermost block of each `use` leaf, prep puts `(block, trait)` into `Facts::block_traits` by the body's def (and

@@ -1,6 +1,7 @@
 //! Runs the whole front half on the std graph in a fresh process and prints the per-stage wall time since process
 //! start, ending with the CPU solver's world. `cargo run --release -p concorde-front --example front_timing --
-//! [--lazy] [--library DIR] [--digest]` (`--lazy` leaves `core_arch` and `core_simd` out, for comparisons only;
+//! [--lazy] [--library DIR] [--bodies [--defer]] [--digest]` (`--lazy` leaves `core_arch` and `core_simd` out, for
+//! comparisons only; `--defer` makes every body's paths after the front, `Options::defer_body_paths`;
 //! `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical). The Metal device is created by the boot constructor while the loader runs.
 //! With `CONCORDE_TY_FUEL_STATS=1` it also prints the loop maxima of the type stage's kernels (`concorde_ty::fuel`).
 
@@ -25,6 +26,7 @@ fn main() {
     let mut o = Options::new(lib);
     o.lazy = args.iter().any(|a| a == "--lazy");
     o.bodies = args.iter().any(|a| a == "--bodies");
+    o.defer_body_paths = args.iter().any(|a| a == "--defer");
     let f = run(&o, t0).unwrap_or_else(|e| panic!("front failed: {e}"));
     println!("{}", f.timings.report());
     let r = &f.resolved;
@@ -126,6 +128,13 @@ fn main() {
     let front_ms = f.timings.total;
     // The solver's world: the harness `Corpus` (buffers moved), the decoded defs, the tables.
     let w = f.into_world().unwrap();
+    if let Some(b) = w.body_paths().unwrap_or_else(|e| panic!("body paths failed: {e}")) {
+        // `--defer`: every body's paths after the front (`World::body_paths`).
+        if args.iter().any(|a| a == "--digest") {
+            let bs = [h(&b.bodies), h(&b.recs), h(&b.off), h(&b.status)];
+            println!("digest body paths {bs:016x?} ({} records)", b.recs.len());
+        }
+    }
     let t = Instant::now();
     let d = Dump::new(&w.corpus, &w.resolved, &w.lowered, Default::default());
     let decode_ms = t.elapsed().as_secs_f64() * 1e3;

@@ -98,9 +98,10 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   and writes records only for `TY_PATH` and `TRAIT_BOUND` (which never read locals): the paths in the headers of items
   declared inside bodies. Each record equals the full pass's record of its node, and its merge equals the full pass's
   on every header path collect reads (`concorde-front/tests/head_pass.rs`, which also checks the kernels against the
-  twin on the std graph). Std graph: 12,593 records against 387,594, the longest walk 363 nodes against 4,467, 9 ms of
-  GPU time cold in a test (5-6 ms wall in the front under load). The front runs it before collect and the full pass
-  after; the full pass's merge then gives only the type paths of item-free subtrees their records (collect skips them).
+  twin on the std graph). Std graph: 12,593 records against 387,594, the longest walk 363 nodes against 4,467, 2.5 ms
+  of GPU time warm (5-6.5 ms wall in the front). The front runs it before collect when the caller makes every body's
+  paths after the front (`concorde_front::Options::defer_body_paths`, without a merge: the type paths of item-free
+  subtrees, which collect skips, keep their `IN_BODY` placeholders).
 
 ## Rules implemented (all checked against rustc, see Tests)
 

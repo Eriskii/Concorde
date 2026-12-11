@@ -178,11 +178,11 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(dst, &ttl))
     }
 
-    fn ref_ty(&mut self, t: u32, m: bool) -> u32 {
+    pub fn ref_ty(&mut self, t: u32, m: bool) -> u32 {
         self.cx.tcx().mk(if m { tk::REF_MUT } else { tk::REF }, t, 0)
     }
 
-    fn ptr_v(&mut self, pl: Pl) -> V {
+    pub fn ptr_v(&mut self, pl: Pl) -> V {
         let a = self.addr(pl);
         match pl.meta {
             Some(m) => self.fat_v(a, m),

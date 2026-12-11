@@ -124,6 +124,10 @@ impl Fx<'_, '_, '_> {
 
     pub fn test_pat(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         let (pl, ty) = self.peel(pat, pl, ty)?;
+        // A scrutinee of type `!` (`match return 1 { 2 => .. }`) is never reached.
+        if self.cx.tkind(ty) == tk::NEVER {
+            return Ok(());
+        }
         match self.nk(pat) {
             k::PAT_WILD | k::PAT_REST => Ok(()),
             k::PAT_PAREN => self.test_pat(self.kids(pat)[0], pl, ty, fail),
@@ -212,12 +216,26 @@ impl Fx<'_, '_, '_> {
             }
             dk::CONST | dk::ASSOC_CONST => {
                 let tl = self.tl(ty)?;
-                let sty = tl.sc.ok_or("const pattern of a non-scalar type")?;
                 let v = self.const_value(def, pat, ty)?;
-                let c = self.sc(v, sty)?;
-                let a = self.ld(pl, sty);
-                self.b.jmp_cmp(OP_JMP_NE, sty, a, c, fail);
-                Ok(())
+                match tl.sc {
+                    // Integers, `char`, `bool`, raw and fn pointers: the bits; floats: `==`.
+                    Some(sty) if !matches!(self.cx.tkind(ty), tk::REF | tk::REF_MUT) => {
+                        let c = self.sc(v, sty)?;
+                        let a = self.ld(pl, sty);
+                        if sty == TY_F32 || sty == TY_F64 {
+                            let eq = self.tmp(TY_I8);
+                            self.b.bin(OP_FCMP_EQ, sty, eq, a, c);
+                            self.b.jmp_z(eq, fail);
+                        } else {
+                            self.b.jmp_cmp(OP_JMP_NE, sty, a, c, fail);
+                        }
+                        Ok(())
+                    }
+                    // Aggregates and references: rustc turns a structural-match constant into a pattern of its value
+                    // (references compared by what they point to, `&str` and slices by contents), which for such
+                    // types (derived `PartialEq`) is what `PartialEq::eq` computes.
+                    _ => self.test_eq_value(pl, ty, v, fail),
+                }
             }
             kd => Err(format!("path pattern of def kind {kd}")),
         }
@@ -244,9 +262,26 @@ impl Fx<'_, '_, '_> {
         Ok(self.konst(sty, v))
     }
 
+    /// `PartialEq::eq(&place, &value)`, to `fail` when false.
+    fn test_eq_value(&mut self, pl: Pl, ty: u32, v: crate::expr::V, fail: Block) -> R<()> {
+        let tr = self.cx.sess.lang.ops[k::B_EQ as usize];
+        let f = self.cx.trait_fn(tr, "eq")?;
+        let tl = self.tl(ty)?;
+        let cpl = self.v_place(v, &tl);
+        let rt = self.ref_ty(ty, false);
+        let (a, b) = (self.ptr_v(pl), self.ptr_v(cpl));
+        let r = self.call_def(f, vec![ty, ty], vec![(a, rt), (b, rt)], concorde_ty::consts::ty::BOOL)?;
+        let r = self.sc(r, TY_I8)?;
+        self.b.jmp_z(r, fail);
+        Ok(())
+    }
+
     fn test_lit(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
         if self.cx.tkind(ty) == tk::REF && self.tb.body.lit[pat as usize] == concorde_check::ast::lit::STR {
             return self.test_str_lit(pat, pl, fail);
+        }
+        if self.tb.body.lit[pat as usize] == concorde_check::ast::lit::BYTESTR {
+            return self.test_bytes_lit(pat, pl, ty, fail);
         }
         let tl = self.tl(ty)?;
         let sty = tl.sc.ok_or("literal pattern of a non-scalar")?;
@@ -262,13 +297,42 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
+    /// A byte string literal pattern (`b"abc"`) against `[u8; N]`, `&[u8; N]`, `[u8]` or `&[u8]`: the length (for
+    /// slices), then the bytes.
+    fn test_bytes_lit(&mut self, pat: u32, pl: Pl, ty: u32, fail: Block) -> R<()> {
+        let (place, t) = match self.cx.tkind(ty) {
+            tk::REF | tk::REF_MUT => {
+                let pt = self.cx.pointee(ty).ok_or("byte string pattern")?;
+                let tl = self.tl(ty)?;
+                let v = self.load_v(pl, &tl);
+                let (d, m) = self.ptr_parts(v, ty)?;
+                (Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt)
+            }
+            _ => (pl, ty),
+        };
+        let len = match self.cx.tkind(t) {
+            tk::ARRAY => None,
+            tk::SLICE => Some(place.meta.ok_or("byte string pattern against a slice without a length")?),
+            _ => return Err(format!("byte string pattern against {}", self.cx.show(t))),
+        };
+        let d = self.addr(place);
+        self.compare_bytes(pat, d, len, fail)
+    }
+
     fn test_str_lit(&mut self, pat: u32, pl: Pl, fail: Block) -> R<()> {
+        let (d, m) = self.load_fat(pl);
+        self.compare_bytes(pat, d, Some(m), fail)
+    }
+
+    /// The bytes at `d` (`len` of them, when not known statically) equal the string literal `pat`'s, else to `fail`.
+    fn compare_bytes(&mut self, pat: u32, d: Slot, len_slot: Option<Slot>, fail: Block) -> R<()> {
         let val = self.tb.body.litval[pat as usize];
         let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);
         let bytes = self.tb.body.lits[off..off + len].to_vec();
-        let (d, m) = self.load_fat(pl);
         let l = self.konst(TY_I64, len as u64);
-        self.b.jmp_cmp(OP_JMP_NE, TY_I64, m, l, fail);
+        if let Some(m) = len_slot {
+            self.b.jmp_cmp(OP_JMP_NE, TY_I64, m, l, fail);
+        }
         if len > 0 {
             let ro = self.cx.rodata(self.b.m, &bytes);
             let p = self.tmp(TY_PTR);

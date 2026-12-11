@@ -82,11 +82,18 @@ pub struct Stats {
     pub roots_stubbed: usize,
     /// Every function lowered, in order, with the ops and blocks it occupies (for the merge of phase-B shards).
     pub spans: Vec<Span>,
-    /// Functions phase-B shards lowered that an earlier shard also lowered (left out of the merged module).
+    /// Functions shards lowered that an earlier shard also lowered (left out of the merged module).
     pub shared: usize,
+    /// Whether `main` reaches each function (merged ids): phase A's functions, or the replay of the shards' logs.
+    pub reachable: Vec<bool>,
+    /// Sharded lowering: the instances each round dealt and the round's wall time (round 0: the roots, count 0).
+    pub rounds: Vec<(usize, f64)>,
+    /// Sharded lowering: each shard's time in its rounds.
+    pub shard_ms: Vec<f64>,
 }
 
-/// One lowered function: its id, its ops and blocks (`lo..hi` each), its class and whether it was stubbed.
+/// One lowered function: its id, its ops and blocks (`lo..hi` each), its class, whether it was stubbed, and the
+/// references its lowering made (`lo..hi` in the shard's `refs` log; empty when not logging).
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
     pub fid: u32,
@@ -94,6 +101,7 @@ pub struct Span {
     pub blocks: (u32, u32),
     pub class: u8,
     pub stubbed: bool,
+    pub log: (u32, u32),
 }
 
 fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
@@ -152,6 +160,8 @@ fn stub(m: &mut ModuleBuf, fid: FuncId, name: &str) {
 }
 
 pub(crate) struct Drain {
+    /// The slowest function lowered so far (ms, name), with `CONCORDE_LOWER_TRACE` set.
+    pub slow: (f64, String),
     pub qi: usize,
     pub statics_done: usize,
     pub phase_a: bool,
@@ -167,8 +177,15 @@ impl Drain {
                 self.qi += 1;
                 let fid = cx.fids[&key];
                 let saved = (m.n_ops, m.n_blocks, m.bound_words);
+                let log_at = |cx: &Cx| cx.refs.as_ref().map_or(0, |r| r.log.len() as u32);
+                let log0 = log_at(cx);
+                let t_fn = Instant::now();
                 let r =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Fx::lower_key(cx, m, key.clone(), fid)));
+                let fn_ms = t_fn.elapsed().as_secs_f64() * 1e3;
+                if fn_ms > self.slow.0 && trace_on() {
+                    self.slow = (fn_ms, describe(cx, &key));
+                }
                 let err = match r {
                     Ok(Ok(())) => self.stencils.first_missing(&m.ops()[saved.0..]).map(|i| {
                         let op = m.ops()[saved.0 + i];
@@ -184,12 +201,14 @@ impl Drain {
                     }
                 };
                 let c = class_of(cx, &key);
+                let log = (log0, log_at(cx));
                 let span = |m: &ModuleBuf, stubbed| Span {
                     fid: fid.0,
                     ops: (saved.0 as u32, m.n_ops as u32),
                     blocks: (saved.1 as u32, m.n_blocks as u32),
                     class: c as u8,
                     stubbed,
+                    log,
                 };
                 let Some(e) = err else {
                     st.ok[c] += 1;
@@ -223,6 +242,12 @@ impl Drain {
             self.statics_done = cx.static_list.len();
         }
     }
+}
+
+/// `CONCORDE_LOWER_TRACE` is set.
+pub(crate) fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CONCORDE_LOWER_TRACE").is_some())
 }
 
 pub fn lower_all<'a>(
@@ -269,6 +294,8 @@ pub fn lower_all<'a>(
         global_alloc: None,
         owners: None,
         ext_funcs: vec![],
+        deferred: None,
+        refs: None,
         ceval: Default::default(),
     };
     let mut st = Stats::default();
@@ -300,14 +327,25 @@ pub fn lower_all<'a>(
         None => cx.func_id(&mut m, Key::item(main, vec![])),
     };
     m.entry_func = entry.0;
-    let mut dr = Drain { qi: 0, statics_done: 0, phase_a: true, stencils: StencilCheck::new() };
-    let (t_a, shard_names) = match env.ctx {
-        // Phase A runs beside the phase-B shards (`shards::phase_b`).
+    let (shard_names, inits) = match env.ctx {
+        // Every function lowered once, in rounds over the shards (`shards::rounds`).
         Some(ctx) if opts.shards > 1 => {
-            let (names, t_a) = crate::shards::phase_b(&mut cx, &mut m, env.dump, ctx, opts, &mut st, &mut dr)?;
-            (t_a, names)
+            let lw = crate::shards::rounds(&mut cx, &mut m, env.dump, ctx, opts, &mut st)?;
+            let mut inits = vec![];
+            for (f, off, def) in lw.inits {
+                inits.push((f, off, cx.static_ty(def)?));
+            }
+            st.stages.insert(0, ("  of which: layout tables (ADT table)", hcx_ms));
+            (lw.names, inits)
         }
         _ => {
+            let mut dr = Drain {
+                slow: Default::default(),
+                qi: 0,
+                statics_done: 0,
+                phase_a: true,
+                stencils: StencilCheck::new(),
+            };
             dr.run(&mut cx, &mut m, opts, &mut st)?;
             let t_a = t0.elapsed().as_secs_f64() * 1e3;
             st.reach_funcs = cx.queue.len();
@@ -319,28 +357,32 @@ pub fn lower_all<'a>(
             }
             dr.run(&mut cx, &mut m, opts, &mut st)?;
             st.all_statics = cx.static_list.len();
-            (t_a, vec![])
+            st.reachable = (0..m.n_funcs).map(|f| f < st.reach_funcs).collect();
+            let total = t0.elapsed().as_secs_f64() * 1e3;
+            st.stages = vec![
+                ("  of which: layout tables (ADT table)", hcx_ms),
+                ("  of which: phase A (what main reaches)", t_a),
+                ("  of which: phase B (everything else)", total - t_a),
+            ];
+            let mut inits = vec![];
+            for i in 0..st.reach_statics {
+                let (def, off, t) = cx.static_list[i];
+                inits.push((cx.func_id(&mut m, Key::item(def, vec![])), off, t));
+            }
+            (vec![], inits)
         }
     };
-    if st.reach_statics > 0 {
+    if !inits.is_empty() {
         // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
-        let all = std::mem::take(&mut cx.static_list);
-        cx.static_list = all[..st.reach_statics].to_vec();
         let wrapper = m.declare_func();
-        Fx::build_entry(&mut cx, &mut m, wrapper, entry)?;
+        Fx::build_entry(&mut cx, &mut m, wrapper, entry, &inits)?;
         m.entry_func = wrapper.0;
-        cx.static_list = all;
     }
-    let total = t0.elapsed().as_secs_f64() * 1e3;
-    let beside = opts.shards > 1 && env.ctx.is_some();
-    st.stages = vec![
-        ("  of which: layout tables (ADT table)", hcx_ms),
-        match beside {
-            true => ("  of which: phase A (what main reaches), beside phase B", t_a),
-            false => ("  of which: phase A (what main reaches)", t_a),
-        },
-        ("  of which: phase B (everything else)", if beside { total } else { total - t_a }),
-    ];
+    if let Some(byte) = crate::item::poison_byte() {
+        let (entry, w) = (FuncId(m.entry_func), m.declare_func());
+        crate::item::build_poison(&mut m, w, entry, byte);
+        m.entry_func = w.0;
+    }
     st.bodies = cx.sess.typed.len();
     let roots: std::collections::HashSet<u32> = st.root_fids.iter().copied().collect();
     st.roots_stubbed = st.stubs.iter().filter(|s| roots.contains(&s.fid)).count();
@@ -358,6 +400,21 @@ pub fn lower_all<'a>(
     }
     st.names = names;
     st.user = user;
+    // Development aid: what `main` reaches and the statics initialized before it, by name (to compare phase A with the
+    // replay of sharded lowering, `refs.rs`).
+    if let Ok(path) = std::env::var("CONCORDE_LOWER_REACH") {
+        let mut out = String::new();
+        for (f, _, _) in &inits {
+            out.push_str(&format!("static init {}\n", st.names.get(f.0 as usize).map_or("?", |s| s.as_str())));
+        }
+        let mut reached: Vec<&str> =
+            (0..st.names.len()).filter(|&f| st.reachable.get(f) == Some(&true)).map(|f| st.names[f].as_str()).collect();
+        reached.sort_unstable();
+        for r in reached {
+            out.push_str(&format!("reached {r}\n"));
+        }
+        let _ = std::fs::write(path, out);
+    }
     st.stages.push(("  of which: names for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
     // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens
     // of ms (39 ms measured for a std hello world) for nothing.

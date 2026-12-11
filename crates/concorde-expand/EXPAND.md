@@ -27,9 +27,11 @@ Instructions are `[w0, a, b, c]`. Matcher ops are a Thompson NFA over *glued tok
 token as in rustc) run in lockstep like rustc's macro parser: `M_TOKI/TOKL/TOKLT/TOKP/OPEN/CLOSE`, `M_FRAG`
 (binding, fragment kind), `M_SPLIT/JMP`, `M_ITER` (logs an iteration), `M_END`. Threads share a persistent capture
 log (`[prev, tag|id, lo, hi]`), so forking costs one word. A fragment is parsed only when it is the single pending
-thread (ambiguity is a failed arm). Fragment recognizers (`frag/`, `shaders/frag*.metal`) find extents using the
-follow-set rules (an `expr` ends at a depth-0 `,` `;` `=>`) with turbofish, `as`, closure and qualified-path
-handling; they never recurse (types are one loop). Transcriber ops: `T_COPY` (runs of definition tokens per context
+thread (ambiguity is a failed arm). Whether a fragment may begin at a token follows rustc's
+`nonterminal_may_begin_with` (`vis`: `,`, an identifier or a type, so `$(#[$m:meta])* $v:vis` is not ambiguous at
+`#`). Fragment recognizers (`frag/`, `shaders/frag*.metal`) find extents using the follow-set rules (an `expr` ends
+at a depth-0 `,` `;` `=>`) with turbofish, `as`, closure and qualified-path handling, glued operators taken whole
+(`a << b`); they never recurse (types are one loop). `extern "C" { .. }` is an `item`. Transcriber ops: `T_COPY` (runs of definition tokens per context
 class), `T_VAR`, `T_REP`/`T_RV`/`T_REPEND` (relative offsets), `T_CRATE`, `T_IDX/LEN/COUNT`, `T_CONCAT`. After a
 match, `bindings.rs` turns the log into tables (iteration ranges per repetition, one value per iteration per binding)
 and `plan.rs` runs the transcriber to a **plan**: 8-word ops (copy a range with a context, or emit one token). The
@@ -42,7 +44,8 @@ re-glue); `expr` fragments are wrapped in invisible parens unless atomic; `ty` f
 
 `builtins/`: `cfg_select!`, `include!`, `compile_error!`, asm (recorded), `stringify!`, `concat!`, `cfg!`, `line!`,
 `column!`, `file!`, `module_path!`, `env!`, `option_env!`, `include_str!`, `include_bytes!`, `concat_idents!`,
-`format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics), `pattern_type!(T is P)` (its output is
+`format_args!` family, `panic!`/`unreachable!`/`assert!` (2021 semantics; their arguments end where the expression
+starting there ends, `emit::split_exprs`), `pattern_type!(T is P)` (its output is
 the base type `T`; the pattern stays in the call's tokens, see `concorde-front` splice/types.rs). `matches!` and `cfg_if!` are ordinary
 `macro_rules!` in core and cfg_if. A builtin is found by the `#[rustc_builtin_macro]` attribute on its declaration.
 `${concat(..)}` needs a new symbol and runs on the CPU (the GPU kernels report `PS_NEEDS_HOST`).
@@ -56,7 +59,8 @@ ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed, parse
 chunks of nodes evaluate `#[cfg]` (stripped subtrees are collected), then classify (macro definitions, invocations,
 derives, `mod` declarations); the events are applied in node order, and macro definitions compile in parallel into
 programs of their own that `Program::append` relocates. `round` resolves each queued call (textual `macro_rules!`
-scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene; `resolve_path` is the one function
+scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene, a module path by its last segment in the
+crate and then among the dependencies' exported macros (`io::const_error!`); `resolve_path` is the one function
 `concorde-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges
 (`append_parsed`, parallel) and scans. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
 rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there).

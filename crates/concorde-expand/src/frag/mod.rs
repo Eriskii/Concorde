@@ -79,7 +79,9 @@ pub fn may_begin(fk: u32, r: &Rec, i: usize) -> bool {
                 || k == kind::IDENT && (a == KW_TRUE || a == KW_FALSE)
                 || k == kind::OPEN_PAREN && r.v.flags[i] & F_INVIS != 0
         }
-        FK_VIS => true,
+        // rustc's `nonterminal_may_begin_with`: the follow set of `vis` (`,`, an identifier, which covers `priv` and
+        // keywords) or a type. A repetition before `$v:vis` (`$(#[$m:meta])* $v:vis`) must not be ambiguous at `#`.
+        FK_VIS => k == kind::IDENT || r.p(i, b',') || ty::can_begin_type(r, i),
         FK_META => k == kind::IDENT || r.p2(i, b':', b':'),
         FK_PATH => k == kind::IDENT || r.p2(i, b':', b':') || r.p(i, b'<'),
         FK_TY => ty::can_begin_type(r, i),

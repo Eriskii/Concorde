@@ -75,7 +75,9 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   scope alone left unresolved).
 * **Body paths** (`bodies.rs`, `BodyRes`): per body leaf (`FN_BODY`, `CONST_INIT`), records `(node, res, flags | rest)`
   for every path-bearing node of the body and of the owner fn's parameter patterns (expression, pattern and type paths,
-  trait bounds, identifier patterns, shorthand field patterns and initialisers), in walk order (parameters first);
+  trait bounds, identifier patterns, shorthand field patterns and initialisers, and the leaves of `use` trees in
+  blocks: what the leaf imports, resolved in the owner's scope, a glob's container, else the type namespace, else the
+  value namespace; body preparation takes the traits they bring into scope), in walk order (parameters first);
   `off[t]..off[t + 1]` per body. A binding is `LOCAL(its own node)`; an or-pattern's repeat is `LOCAL(first binding)`;
   an identifier pattern that names a constant or a constructor with a ctor is its `DEF`; the paths in the headers of
   items declared inside the body are resolved too (without the body's locals). `status[t]` = `bst::*` bits: `FUEL`
@@ -123,6 +125,8 @@ node (`UP` = 65,536: a chain is as long as the program nests, and a left-associa
 largest body 4,467 nodes (`WALK` = 2^20), def chains 10 (`DEFS` = 256), module chains 7 (`CONTS` = 256), and 135 steps for
 the longest lookup there can be, a name that is nowhere looked up from every container (`LOOK` = 16,384). The most loop
 steps of one body thread: 23,489 (p99 1,916, all bodies 10.6M); the twin runs all 54k bodies in 7 ms on 8 threads.
+With the records of `use` leaves (320 on the std graph, 27 of them traits, 23 globs) the longest single loop of each
+class is unchanged except `LOOK` (136).
 
 **Not done yet.** Macro name resolution with textual `macro_rules` scope and `#[macro_use]` (the tables have what is needed:
 `query` resolves path-based macro names; textual scope is concorde-expand's), macro 2.0 item hygiene (names are keyed by symbol

@@ -56,7 +56,7 @@ pub(crate) fn encode_rounds(
             b.set_buffer(25, &imm);
             b.set_buffer(26, &l.pidx);
             b.set_buffer(27, &l.wenv);
-            b.set_buffer(28, &l.inst_root);
+            b.set_buffer(28, &l.winst);
             b.set_buffer(29, &l.wkaux);
             b.set_buffer(crate::fuel::BUF, &l.interner.fuel);
         });

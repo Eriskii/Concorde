@@ -12,6 +12,7 @@ pub mod harness;
 mod header;
 pub mod index;
 pub mod input;
+pub mod inst;
 pub mod interner;
 mod pipeline;
 mod preds;
@@ -26,7 +27,7 @@ use concorde_gpu::{LibrarySpec, MetalContext};
 pub use fuel::FuelOpts;
 pub use input::{TokenView, TyInput, TyWellKnown};
 pub use interner::{Caps, Interner, TyEntry, TyView};
-pub use pipeline::{lower_headers, lower_headers_reserved, run as lower_once};
+pub use pipeline::{INST_ROUNDS, lower_headers, lower_headers_reserved, run as lower_once};
 pub use reserve::Reserve;
 pub use tables::{Limits, Lowered};
 

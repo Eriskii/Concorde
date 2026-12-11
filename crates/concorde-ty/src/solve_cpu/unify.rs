@@ -202,8 +202,11 @@ fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel:
                 if lo[2] != 0 && hi[2] != 0 && lo[2] != hi[2] {
                     return false;
                 }
-                // Bind the more general variable to the more specific one.
-                st.set_var(if pe[2] <= te[2] { pe[1] } else { te[1] }, if pe[2] <= te[2] { t } else { p }, false);
+                // Bind the more general variable to the more specific one; of two of the same class, the younger one
+                // (a candidate's own parameters are numbered after the goal's variables, so they bind to those and
+                // the answer can report them).
+                let bind_p = if pe[2] != te[2] { pe[2] < te[2] } else { pe[1] > te[1] };
+                st.set_var(if bind_p { pe[1] } else { te[1] }, if bind_p { t } else { p }, false);
                 continue;
             }
             (true, false) | (false, true) => {
@@ -261,4 +264,31 @@ fn run_fuel(tcx: &Tcx, stack: &mut Vec<(u32, u32, Mode)>, st: &mut UState, fuel:
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interner::TyView;
+
+    /// Two variables of one class: the younger binds to the older, whichever side it is on. A candidate's own
+    /// parameters are numbered after the goal's variables, so an impl parameter only a where-clause determines
+    /// (`B` of `impl<B, I, F: FnMut(I::Item) -> B> Iterator for Map<I, F>`, against a closure whose return type is
+    /// still a goal variable) binds to that variable, and the answer can report it.
+    #[test]
+    fn younger_variable_binds_to_older() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let (goal, local) = (t.infer(1, 0), t.infer(5, 0));
+        for (a, b) in [(goal, local), (local, goal)] {
+            let mut st = UState::new(0);
+            assert!(unify_tgt(&t, a, b, &mut st));
+            assert_eq!(st.var(5), goal);
+            assert_eq!(st.var(1), UNSET);
+        }
+        // Of different classes, the more general one still binds to the more specific one.
+        let int = t.infer(5, 1);
+        let mut st = UState::new(0);
+        assert!(unify_tgt(&t, int, goal, &mut st));
+        assert_eq!((st.var(1), st.var(5)), (int, UNSET));
+    }
 }

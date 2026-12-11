@@ -56,8 +56,18 @@ other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`
 2. **Generics.** `ginfo[node] = (own count, parent owner, total, trait?)` (lifetimes are erased; `Self` is index 0 of a
    trait; synthetic `impl Trait` parameters are counted), `pidx[param node]`, `pout[param node]` (the parameter's type or
    const), `gident[owner]` (identity argument list).
-3. **Instances.** A path to an alias with parameters gets a copy of the alias body's W range whose parameter paths read
-   the use site's arguments (`wenv`, `inst_root`); sizes are static, allocated by scan, three rounds for nesting.
+3. **Instances** (`inst.metal`, CPU twin `inst.rs`, equal on the std graph: `concorde-front/tests/inst_twin.rs`). A use
+   site gets a copy of a template range of static W nodes whose parameter paths read the use site's arguments
+   (`wenv`); sizes are static, allocated by scan, three rounds for nesting. Use sites: a path to an alias with
+   parameters (template: the body); a struct, union or enum path, a trait bound or an impl's trait ref whose missing
+   arguments' defaults mention a parameter or `Self` (template: those defaults; for an alias, from the first such
+   default to the end of the body). `winst[u] = (copy of the alias body | NONE, offset | NONE)`: with an offset the use
+   site's default kids are read from the copies (`kid + offset`), so `UnitHeader<R>` (`Offset = <R as
+   Reader>::Offset`) lowers to `UnitHeader<R, <R as Reader>::Offset>`, `Try: FromResidual` to `Try:
+   FromResidual<<Self as Try>::Residual>`, and a default that names an earlier defaulted parameter reads that
+   parameter's copy. In a copy made for a trait ref, `Self` is the ref's self type and the trait's parameter `k` its
+   argument `k`. Templates with a const argument or array length are not copied (they read the owner's const
+   parameters through `find_const_param`); such a use keeps `{unsupported:default-params}`.
 4. **Rounds** (12 per command buffer): every W node whose kids are done computes its result: type requests, list
    requests (rows of `lsc`, `kids + 8` elements per node), results applied in a separate dispatch. `out[w]` is a type
    id, a tagged const, or (trait refs) a list `[Self, args..]` (0 = error). Defaults of missing generic arguments are the
@@ -97,14 +107,15 @@ consistently), predicates are not compared, equal headers are ordered by "has `d
 
 ## Fuel (GPU safety rule 0; `fuel.rs`, `shaders/fuel.metal`, `tests/fuel.rs`)
 
-Every loop of every kernel is a *site* (`fuel::SITES`, 75 of them) that counts its steps (`FUEL_STEP`) against the
+Every loop of every kernel is a *site* (`fuel::SITES`, 77 of them) that counts its steps (`FUEL_STEP`) against the
 budget of its class and leaves the loop when the budget is spent; loops bounded by a compile-time constant (or by a
 thread-local count that is) are marked `// fuel: bounded` instead, and `tests/fuel.rs` checks that every loop is one or
 the other. The fuel buffer (`Interner::fuel`, bound at buffer 30 of every kernel that loops) counts the loop exits that
 ran out (word 0) and names the largest site that did (word 1); `lower_headers` then fails with that site, never
 retries, and its tables are never used. `CONCORDE_TY_FUEL_STATS=1` builds the shaders with a per-site maximum (words
 `8 + site`), which `front_timing` prints. The budgets, against the maxima measured on the std graph with every body
-in the arena (`front_timing --bodies`, 2026-12-10):
+in the arena (`front_timing --bodies`, 2026-12-10; the instance sites by the twin, `inst_twin.rs`: `INST_PARAMS` 7,
+`INST_SCAN` 3, `INST_COPY` 7):
 
 | class | budget | measured max (site) | what one step is |
 | --- | --- | --- | --- |
@@ -115,7 +126,7 @@ in the arena (`front_timing --bodies`, 2026-12-10):
 | `Toks` | 65,536 | 10 (`ATTR_TOKS`) | a token of one attribute |
 | `Bytes` | 65,536 | 4 (`LIT_BYTES`) | a byte of one integer literal |
 | `Probe` | 4,096 | 3 (`TY_PROBE`) | a probe of one interner insert, failed weak CAS retries included (tables are at most half full) |
-| `Bin` | 40 | 18 (`INST_BIN`) | a binary search step (a 32-bit range needs 33) |
+| `Bin` | 40 | 19 (`INST_BIN`) | a binary search step (a 32-bit range needs 33) |
 | `Assoc` | 1,024 | 39 (`ASSOC_SEARCH`; was a silent cap of 96) | a supertrait bound visited by one associated type search |
 | `Supers` | 1,024 | 41 (`SUPERS`; was a silent cap of 64) | a supertrait bound of one trait |
 | `Match` | 4,096 | 5 (`MATCH`; was a silent cap of 512) | a step of one impl header comparison |
@@ -142,7 +153,9 @@ bounds) are `ERROR(reason)` leaves; return-position `impl Trait` (opaque types) 
 (array lengths and const arguments that are not literals or parameters; enum discriminants are literals only, others
 print `{unsupported:const-expr}`); `where` clauses on lifetimes, `T: 'a` (regions are erased); `{host-effect}` clauses;
 associated bounds `Name: Bound` inside a bound; `#[cfg_attr(.., repr(..))]`; instances of alias bodies with nested
-parameter uses other than bare parameters (they map to an unsupported error). Specialization parents ignore
+parameter uses other than bare parameters (they map to an unsupported error); in a qualified path `<T as Tr>::X` the
+defaults of missing trait arguments are not instantiated (a default that mentions a parameter other than as plain
+`Self` keeps the trait's own parameter). Specialization parents ignore
 predicates. Items inside bodies are not seen (bodies are not parsed in the header-only arena).
 
 ## Requests to the other crates

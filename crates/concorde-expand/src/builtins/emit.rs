@@ -132,6 +132,27 @@ pub fn split_commas(t: &Toks, lo: usize, hi: usize) -> Vec<(usize, usize)> {
     v
 }
 
+/// Splits `lo..hi` into comma-separated expressions, as rustc's parser does for `assert!` and `format_args!`: a part
+/// ends where the expression starting there ends (`frag::expr::skip_expr`), so the comma of `f::<A, B>()` stays
+/// inside it. A part that is no expression, or does not end at a comma, ends at the next depth-0 comma instead.
+pub fn split_exprs(t: &Toks, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    let rec = crate::frag::Rec { v: t.view(), end: hi };
+    let comma = |i: usize| t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32;
+    let mut v = vec![];
+    let mut i = lo;
+    while i < hi {
+        let e = crate::frag::expr::skip_expr(&rec, i) as usize;
+        let end = if e != NONE as usize && e > i && (e == hi || comma(e)) {
+            e
+        } else {
+            split_commas(t, i, hi).first().map_or(hi, |p| p.1)
+        };
+        v.push((i, end));
+        i = end + 1;
+    }
+    v
+}
+
 /// Value of a string literal token (escapes resolved, raw strings unwrapped).
 pub fn unquote(text: &[u8], kind_: u8) -> Option<String> {
     let s = std::str::from_utf8(text).ok()?;

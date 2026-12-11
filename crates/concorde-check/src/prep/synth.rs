@@ -90,11 +90,28 @@ fn array_types(tcx: &Tcx, t: u32, out: &mut Vec<u32>) {
 /// signature type and of its syntax are paired in pre-order; a signature whose counts differ (an alias) is left alone.
 /// Such lengths in the types of fields (`TypeId { data: [u8; 16 / size_of::<u8>()] }`) are sites too. Returns the
 /// `(fn or field, ARRAY_LEN node)` sites.
-pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) -> Vec<(u32, u32)> {
+///
+/// Which defs have such a length is a read-only scan of every field and fn type, on `threads` threads (a def's own
+/// rewrite reads only its own type, so the scan sees what the loop would); the rewrite then visits those, in def order.
+pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx, threads: usize) -> Vec<(u32, u32)> {
     use concorde_ty::consts::ck;
     let mut sites = vec![];
     let is_expr = |tcx: &Tcx, t: u32| tcx.list(tcx.ent(t)[2]) == [ck::ERROR, err::CONST_EXPR, 0, 0];
-    for def in &dump.defs {
+    let (wr, tr) = (&*w, &*tcx);
+    let has = super::par_map(&dump.defs, threads, |def| {
+        let t = match def.kind {
+            dk::FIELD if def.node != NONE => wr.ty_of[def.id as usize],
+            dk::FN | dk::ASSOC_FN if def.node != NONE => wr.ty_of[def.id as usize],
+            _ => return false,
+        };
+        if t == 0 || (def.kind != dk::FIELD && tr.kind(t) != tk::FN_PTR) {
+            return false;
+        }
+        let mut tys = vec![];
+        array_types(tr, t, &mut tys);
+        tys.iter().any(|&t| is_expr(tr, t))
+    });
+    for (def, _) in dump.defs.iter().zip(has).filter(|(_, h)| *h) {
         // A field's type too (lowering also evaluates them in ADT shapes before a layout, `Cx::fix_shapes`).
         if def.kind == dk::FIELD && def.node != NONE {
             let t = w.ty_of[def.id as usize];
@@ -119,15 +136,12 @@ pub fn anon_array_lens(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx) -> Vec<(u3
                 }
             }
             // The anonymous const is evaluated with the arguments of the instance whose types mention it, which are
-            // the ADT's only when it has none of its own: a generic ADT's field keeps the error length here.
-            let mut adt = w.parent(def.id);
-            if w.kind(adt) == dk::VARIANT {
-                adt = w.parent(adt);
-            }
-            if w.gen_total[adt as usize] == 0 {
-                let mut next = 0;
-                w.ty_of[def.id as usize] = replace_arrays(tcx, t, &map, &mut next);
-            }
+            // not the ADT's when it has its own. That is right all the same: an array length in a field may not use
+            // the ADT's generic parameters unless it is a bare const parameter (min_const_generics; the header lowering
+            // made that one a `PARAM`), so lowering finds the const independent of them and drops the arguments
+            // (`eval_anon`). `LeafNode<K, V>`'s `[MaybeUninit<K>; CAPACITY]` is one.
+            let mut next = 0;
+            w.ty_of[def.id as usize] = replace_arrays(tcx, t, &map, &mut next);
             continue;
         }
         if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {

@@ -357,6 +357,29 @@ answers the item rules see.
 8. Tables: **field types whose array lengths are const expressions** (`TypeId`, `pthread_mutex_t`) carry
    `[UNEVAL, field, 0, 3 | ARRAY_LEN << 2]` like signature lengths, for fields of non-generic ADTs
    (`prep/synth.rs`, `anon_array_lens`; the sites are prepared and checked with the signature consts).
+9. Solver: **of two unified variables of one class, the younger binds to the older** (`unify.rs`, `run_fuel`; was:
+   the left one). A candidate's parameters are numbered after the goal's variables, so an impl parameter only a
+   where-clause determines binds to the goal's variable instead of the other way round, and the answer reports it:
+   `B` of `impl<B, I, F: FnMut(I::Item) -> B> Iterator for Map<I, F>` against a closure whose return type is still
+   unknown (`.map(|p| p.parse().unwrap()).collect()`) was left unbound, the evaluation `Err(Unbound)` and the method
+   probe found no `collect`.
+10. **A struct literal's `..base` is its last child whenever `F_HAS_BASE` is set, a path too** (`gen_misc.rs`,
+   `gen_struct`; capture analysis `capture_expr.rs`, `struct_expr`): the base's type unifies with the literal's. Every
+   `E_PATH` child was taken for the struct's path, so `S { left: root, ..split }` left `split` out (the lowering copied
+   nothing from it either: BTreeMap's root split pushed an edge of height 0). Kernel: `rules::gen` for `E_STRUCT`.
+11. **A value path with two type-relative segments** (`Self::Int::ZERO`, `fire_path.rs`, `pathrel`): the first is an
+   associated type of the prefix (`qpath.rs`, `assoc_ty_on`: the bound providing it, as for `T::Assoc` in types), the
+   second is looked up on that type like a one-segment path (was unsupported).
+12. **A type-relative path in a pattern** (`Self::EXPONENT_MASK` in `f64::classify`, `fire_pat.rs`): typed and recorded
+   in `callee` by the same `pathrel` as the expression, its type unified with the matched type (was unsupported; the
+   lowering takes the def from `callee` when the path has type-relative segments).
+13. **An associated type path whose arguments are known is normalized when it is lowered** (`qpath.rs`,
+   `assoc_alias`; was always a variable plus a queued projection): one on a type parameter stays the rigid alias. The
+   variable of `<Self as SpecFromIter<T, I::IntoIter>>::from_iter` was bound by the trait selection first, through the
+   specializing `impl SpecFromIter<T, IntoIter<T>>`, so every `collect()` into a `Vec` took the `vec::IntoIter` path.
+   Oracle: `vec::{impl#17}::from_iter` now matches; `FloatExt::integer_decode` (unsupported before rule 11) is now
+   compared and shows 13 semantic mismatches of an older gap: `<<Self as Float>::Int as BitAnd>::Output` is not
+   normalized through the associated type's own bounds (`type Int: Integer`), which rustc does.
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 
@@ -481,7 +504,11 @@ list, clause for clause. So:
 1. One table pass over all defs: contributes or not; per def its contributor list (bounded walk, 8 steps).
 2. One `Solver::env_clauses` call per distinct list, on scoped threads (env `i` on thread `i % T`, each thread
    interning into its own clone of the base interner), then `gpu::import` copies the new types into the base
-   interner in env order (deterministic whatever the timing).
+   interner in env order (deterministic whatever the timing). The import makes the same interner calls as importing
+   every clause in env order, split in three (2026-12-10): each worker marks its clauses with a top-level type or list
+   it had not met before (`fresh_clauses`), the serial import takes only those (15 -> 5 ms for std hello's 483k
+   clauses), and each worker then rewrites all its clauses by memo lookups (`imported_clause`). One thread goes through
+   the same path, so the ids do not depend on the thread count.
 3. `install` puts the table on `World` (`envs`, `env_of`); every solver reads it in place (env ids `1..=envs.len()`
    are the world's, a solver's own additions come after them), so `Chk::new`'s `env_of_def` is a lookup and
    `Solver::new` copies nothing (copying the 8.3k envs, 488k clauses, cost ~3.6 ms per solver: per checker worker and
@@ -502,7 +529,9 @@ In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table fo
 during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
 (`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,
 preparation 213 against 201; 18 threads, check 237 against 246, preparation unchanged. Verdicts are identical. The
-table shifts interner ids; the 30 M1 binaries and the std hello binary are byte-identical with and without it. (Before
+table shifts interner ids; the 30 M1 binaries and the std hello binary were byte-identical with and without it (no
+longer, 2026-12-10: std hello's bytes differ with `CONCORDE_ENV_TABLE=0`, both deterministic, so some output now
+depends on interner ids). (Before
 the const-parameter fix, 3 M1 binaries changed with the table: the shifted ids changed which list a dangling const id
 read, not any id order in lowering.)
 

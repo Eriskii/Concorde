@@ -58,7 +58,10 @@ impl Fx<'_, '_, '_> {
             }
             return Ok(());
         }
-        let e = init.ok_or("`let` with a pattern needs an initializer")?;
+        let Some(e) = init else {
+            // `let (a, b);`: the bindings are declared, each assigned later.
+            return self.declare_uninit(pat);
+        };
         let origin = self.scrutinee_origin(e);
         let mark = self.temps.len();
         self.extending = true;
@@ -78,6 +81,19 @@ impl Fx<'_, '_, '_> {
             self.b.place(ok);
         }
         self.bind_pat(pat, pl, t, origin)
+    }
+
+    /// Declares the bindings of a `let` pattern without an initializer (identifiers inside tuples and parentheses).
+    fn declare_uninit(&mut self, pat: u32) -> R<()> {
+        match self.nk(pat) {
+            k::PAT_IDENT if self.tb.body.res[pat as usize] == 0 && self.fl(pat) & k::F_HAS_SUB == 0 => {
+                let t = self.nty(pat)?;
+                self.declare_local(pat, t).map(|_| ())
+            }
+            k::PAT_TUPLE | k::PAT_PAREN => self.kids(pat).into_iter().try_for_each(|p| self.declare_uninit(p)),
+            k::PAT_WILD => Ok(()),
+            kd => Err(format!("`let` without an initializer binds a {} pattern", k::kind_name(kd))),
+        }
     }
 
     pub fn match_expr(&mut self, n: u32) -> R<V> {

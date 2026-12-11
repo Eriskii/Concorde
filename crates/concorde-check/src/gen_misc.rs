@@ -167,7 +167,14 @@ impl Chk<'_> {
         self.unify(t, at);
         let args = self.list(self.ent(at)[2]);
         let fields = self.f.fields.get(&def).cloned().unwrap_or_default();
+        // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
+        let base = if b.fl(n) & k::F_HAS_BASE != 0 { b.kids(n).last().copied() } else { None };
         for c in b.children(n).collect::<Vec<_>>() {
+            if Some(c) == base {
+                let bt = self.ty[self.g(bi, c) as usize];
+                self.unify(bt, at);
+                continue;
+            }
             match b.kind[c as usize] {
                 k::E_FIELD_INIT => {
                     let name = b.payload[c as usize];

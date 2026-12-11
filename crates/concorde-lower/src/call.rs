@@ -236,6 +236,7 @@ impl Fx<'_, '_, '_> {
                 if let Some(a0) = args.first_mut() {
                     *a0 = t;
                 }
+                let def = self.dyn_call_method(t, def)?;
                 let slot = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
                     Instance::Virtual { slot, .. } => slot,
                     other => {
@@ -276,6 +277,22 @@ impl Fx<'_, '_, '_> {
         self.capture_place(var, &projs)
     }
 
+    /// The method a call of the object `t` (`dyn Fn*`) goes through: its own trait's (`call` of `dyn Fn`, `call_mut`
+    /// of `dyn FnMut`), as rustc's overloaded call picks it by autoderef, whatever trait the checker named for the
+    /// callee (`F: FnOnce` with `F = &dyn Fn()` in `catch_unwind::do_call` names `FnOnce::call_once`, whose vtable
+    /// slot holds a by-value shim).
+    fn dyn_call_method(&mut self, t: u32, def: u32) -> R<u32> {
+        use concorde_ty::solve_cpu::consts::lk;
+        let lid = self.cx.ent(t)[1];
+        let l = self.cx.list(lid);
+        let principal = concorde_ty::solve_cpu::tcx::dyn_parts(&l).principal;
+        match self.cx.w.lk(principal) {
+            lk::FN => self.cx.trait_fn(principal, "call"),
+            lk::FN_MUT => self.cx.trait_fn(principal, "call_mut"),
+            _ => Ok(def),
+        }
+    }
+
     /// The function pointer in slot `slot` of the vtable at `vt`.
     pub fn vtable_fn(&mut self, vt: Slot, slot: u32) -> Slot {
         let d = self.tmp(TY_PTR);
@@ -305,9 +322,16 @@ impl Fx<'_, '_, '_> {
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path(def);
+        // (Methods of the traits in `core::intrinsics`, `bounds::FloatPrimitive::to_bits`, are not intrinsics.)
         if let Some(name) = path.strip_prefix("core::intrinsics::").or_else(|| path.strip_prefix("alloc::intrinsics::"))
+            && !matches!(w.kind(w.parent(def)), dk::TRAIT | dk::IMPL)
         {
-            return self.intrinsic(name, &args, vals, ret);
+            // An intrinsic without bespoke lowering that has a fallback body (`fabs`: `from_bits(to_bits() & !SIGN)`) is
+            // that body, called like any fn.
+            match self.intrinsic(name, &args, vals.clone(), ret) {
+                Err(e) if e.ends_with("is not supported yet") && self.cx.body_of(def).is_ok() => {}
+                r => return r,
+            }
         }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {

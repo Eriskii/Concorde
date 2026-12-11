@@ -112,6 +112,8 @@ pub const SITES: &[(&str, Class)] = &[
     ("INST_BIN", Bin),
     ("INST_COPY", Nodes),
     ("INST_KIDS", List),
+    ("INST_PARAMS", Kids),
+    ("INST_SCAN", Nodes),
     ("LIT_BYTES", Bytes),
     ("SIG_VARIADIC", Kids),
     // lower.metal
@@ -142,6 +144,11 @@ pub const SITES: &[(&str, Class)] = &[
     ("MATCH", Match),
     ("SPEC_IMPLS", Impls),
 ];
+
+/// The id of the site named `name` (panics if there is none).
+pub fn site(name: &str) -> usize {
+    SITES.iter().position(|s| s.0 == name).unwrap_or_else(|| panic!("no fuel site {name}"))
+}
 
 /// Buffer index of the fuel buffer in every kernel that loops.
 pub const BUF: usize = 30;

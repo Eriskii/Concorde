@@ -66,7 +66,8 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
   borrows are decided by the visitor from types and the mutability context.
 * Items declared in bodies get their `DefId`s and paths from the front (`Options::bodies`). Generics and
   where-clauses are inherited only up to a module or a body owner (`World::generics_parent`), so a nested fn sees
-  nothing of the enclosing fn. What the front leaves open is settled on the CPU: traits declared in a body are in
+  nothing of the enclosing fn. What the front leaves open is settled on the CPU: traits declared in a body, and those
+  the `use`s of its blocks import (the body resolver's records of `use` leaves; per body, not per block), are in
   scope for its methods and those of the items nested in it (`Facts::body_traits`); an impl declared in a body whose
   trait is declared there too gets its trait (the header resolver does not see block-local names; by name, for a
   one-segment path and a trait without own parameters: `World::fix_body_impls`, e.g. `SpecAdvanceBy` in
@@ -102,8 +103,7 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 
 ## Not done / known gaps
 
-const generics beyond the above (const expressions are compared unevaluated; generic const expressions), the
-`{unsupported:default-params}` supertrait arguments of T1 (`Try: FromResidual<Self::Residual>`), `T: Trait<Assoc: Bound>`
+const generics beyond the above (const expressions are compared unevaluated; generic const expressions), `T: Trait<Assoc: Bound>`
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
 `async`/`try`/`gen` blocks, `builtin #`, glob imports in blocks, hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,

@@ -17,6 +17,28 @@ swing by 2x when another process holds or shares the GPU (it shows as front `ctx
 - Executable bytes: `concorde scoreboard hello.rs -o <same path>` twice, `shasum` (the code signature names the file).
 - M1 30/30 (`tests/run_m1.py`), the oracle (AGENT-RULES.md) when front output changes.
 
+## Fourth round (2026-12-10 evening, "speed"): SPEED.md items 1, 3, 4
+
+Committed, each byte-identical run to run and for any thread count (16, 4, 1), M1 30/30, M2 18/18, the oracle at this
+branch's baseline (10,527 / 99.11% / 520 semantic; touched check):
+
+- Param envs: the serial import cut to the clauses with a new top-level item; the rest rewritten on the workers
+  (import 15 -> 5 ms at one core, bodies prep 35.9 -> 32.1 ms). Interner, envs and typed results byte-identical
+  (`CONCORDE_BODY_HASH=1` prints their hashes from the driver now). One worker also goes through the import (one thread
+  used to give other bytes).
+- Tables: the anonymous-array-length scan on threads (serial tail 7 -> 4.3 ms, tables 11.6 -> 9.5 ms).
+- Lowering in rounds (`shards.rs`, `refs.rs`, `docs/LOWER.md`): every function once (10,103 -> 585 lowered more than
+  once), phase A replaced by a replay of per-function reference logs that gives phase A's reached functions and static
+  order exactly. Lower stage about equal so far (SPEED.md "Lowering in rounds" has the breakdown and what is left).
+
+Written, not verified (the GPU tripwire was set by another agent's process at 19:05; no GPU run since): the check
+started beside the env table (SPEED.md item 3, "Pending"), and small lowering refinements. Both are uncommitted in the
+worktree and saved as patches in `scratchpad/sp2/`.
+
+Dev aids added: `CONCORDE_LOWER_REACH=<file>` (reached functions and static inits by name), `CONCORDE_LOWER_TRACE=1`
+per-round, per-shard times with the slowest function, `CONCORDE_LOWER_SLACK` / `CONCORDE_LOWER_FREE` (dealing
+knobs), `CONCORDE_ENV_TABLE=first` (with the pending patch).
+
 ## Third round (2026-12-10, "speed"): the critical path
 
 `docs/SPEED.md` has the measured timeline (`CONCORDE_TRACE=<file>`, `tools/timeline.py`), the plan and the proposals

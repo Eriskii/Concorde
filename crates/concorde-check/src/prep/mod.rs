@@ -107,8 +107,9 @@ impl<T: ?Sized> Copy for Ro<'_, T> {}
 
 /// The tables only (no bodies): facts, solver world, interner, with the traits in scope of every module. Everything
 /// that does not need the solver world runs on scoped threads next to `SWorld::build`: def paths, the traits in
-/// scope, the interner copy, symbol texts, the file map, the impl-Trait scan and the facts the dump alone gives.
-pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared {
+/// scope, the interner copy, symbol texts, the file map, the impl-Trait scan and the facts the dump alone gives. The
+/// serial tail's scans use `threads` threads.
+pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usize) -> Prepared {
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
     let (wr, dr) = (Ro(w), Ro(dump));
@@ -121,7 +122,11 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
         });
         let scopes = sc.spawn(move || {
             let (w, dump) = (wr, dr);
-            facts_build::scope_traits_all(&w.0.resolved, dump.0, facts_build::preludes(dump.0))
+            let uses = facts_build::block_uses(w.0.bodies.as_ref(), dump.0);
+            let globbed: Vec<u32> = uses.globs.iter().map(|g| g.1).collect();
+            let (scopes, exported) =
+                facts_build::scope_traits_all(&w.0.resolved, dump.0, facts_build::preludes(dump.0), &globbed);
+            (scopes, exported, uses)
         });
         let tcx = sc.spawn(move || Tcx::from_view(view, pool_words));
         let syms = sc.spawn(move || {
@@ -147,17 +152,32 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String]) -> Prepared 
         let mut facts = facts.join().unwrap();
         drop(span);
         let _span = concorde_cpu::trace::span("prepare_world: serial tail");
+        let sp = concorde_cpu::trace::span("prepare_world tail: facts_world");
         facts_build::facts_world(&mut facts, &sworld);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: join paths, syms, tcx");
         facts.paths = paths.join().unwrap();
         facts.syms = syms.join().unwrap();
         let mut tcx = tcx.join().unwrap();
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: ctor_sigs");
         ctor_sigs(&facts, &mut sworld, &mut tcx);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: join sites");
         let sites = sites.join().unwrap();
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: synth_params");
         synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
-        facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx);
-        facts.body_traits = body_traits(dump, &sworld);
-        facts.scope_traits = scopes.join().unwrap();
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: anon_array_lens");
+        facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx, threads);
+        drop(sp);
+        let sp = concorde_cpu::trace::span("prepare_world tail: join scopes, body_traits");
+        let (scopes, exported, uses) = scopes.join().unwrap();
+        facts.body_traits = body_traits(dump, &sworld, &uses, &exported);
+        facts.scope_traits = scopes;
         let fm = fm.join().unwrap();
+        drop(sp);
         (facts, sworld, tcx, fm)
     });
     st.ms.push(("tables", ms(t)));
@@ -205,15 +225,29 @@ impl<'a> WorldRefs<'a> {
 }
 
 /// Traits in scope beyond the module's, by def (the checker adds those of a body's def and of its parents): the traits
-/// declared inside fn bodies, by the fn whose body (directly) holds them, and the trait of a trait impl, by the impl,
-/// which is in scope in the impl's items (rustc's `current_trait_ref`: `self.0.fmt(f)` in `impl Display for
-/// WrappedIndex` calls `Display::fmt` without a `use`).
-fn body_traits(dump: &Dump<'_>, w: &SWorld) -> concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> {
+/// declared inside fn bodies, by the fn whose body (directly) holds them; the traits the `use`s of a body's blocks
+/// bring (`use core::fmt::Write;` in rustc_demangle's `print_quoted_escaped_chars`; per body, not per block: a block
+/// `use` is in scope in the whole body here, which only matters where two such traits have a method of one name); and
+/// the trait of a trait impl, by the impl, which is in scope in the impl's items (rustc's `current_trait_ref`:
+/// `self.0.fmt(f)` in `impl Display for WrappedIndex` calls `Display::fmt` without a `use`).
+fn body_traits(
+    dump: &Dump<'_>,
+    w: &SWorld,
+    uses: &facts_build::BlockUses,
+    exported: &facts_build::Scopes,
+) -> concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> {
     let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> = Default::default();
     for d in dump.defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
         let p = dump.defs[d.parent as usize];
         if matches!(p.kind, dk::FN | dk::ASSOC_FN) {
             out.entry(p.id).or_default().push(d.id);
+        }
+    }
+    let globbed = uses.globs.iter().flat_map(|&(o, c)| exported.get(&c).into_iter().flatten().map(move |&t| (o, t)));
+    for (o, t) in uses.traits.iter().copied().chain(globbed) {
+        let v = out.entry(o).or_default();
+        if !v.contains(&t) {
+            v.push(t);
         }
     }
     for im in w.impls.iter().filter(|im| im.trait_def != NONE && im.def != NONE) {

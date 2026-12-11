@@ -135,6 +135,7 @@ __attribute__((noinline)) uint skip_item(thread const Rec& r, uint start) {
         } else if (a == SYM_EXTERN && (rk(r, k + 1) == K_LIT_STR || rkw(r, k + 1, SYM_FN) || rkw(r, k + 1, SYM_UNSAFE))) {
             k += 1;
             if (rk(r, k) == K_LIT_STR) k += 1;
+            if (rk(r, k) == K_OPEN_BRACE) break;  // `extern "C" { .. }`: an extern block
         } else {
             break;
         }
@@ -194,7 +195,7 @@ inline bool may_begin(uint fk, thread const Rec& r, uint i) {
         case FK_LITERAL:
             return rlit(r, i) || (rp(r, i, '-') && rlit(r, i + 1)) || (k == K_IDENT && (a == SYM_TRUE || a == SYM_FALSE)) ||
                    (k == K_OPEN_PAREN && (r.flags[i] & F_INVIS) != 0);
-        case FK_VIS: return true;
+        case FK_VIS: return k == K_IDENT || rp(r, i, ',') || can_begin_type(r, i);
         case FK_META: return k == K_IDENT || rp2(r, i, ':', ':');
         case FK_PATH: return k == K_IDENT || rp2(r, i, ':', ':') || rp(r, i, '<');
         case FK_TY: return can_begin_type(r, i);

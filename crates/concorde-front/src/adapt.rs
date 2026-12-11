@@ -58,6 +58,8 @@ impl<T> Column<T> {
 pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     let (n, na) = (ld.n_tokens, ld.n_nodes);
     let taken = ld.take_columns();
+    // The source moves too (25 MB on the std graph); `ld.src()` is gone from here on.
+    let taken_src = ld.take_src();
     let ld = &*ld;
     // The columns that did not move (about 80 MB in all), copied by all cores into `Vec`s with room for what expansion
     // appends (about 0.65x the tokens and 0.9x the nodes; a `Vec` that outgrows its allocation moves everything).
@@ -75,7 +77,10 @@ pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     let lo = cp!(taken.lo, Loaded::lo, n * 2);
     let hi = cp!(taken.hi, Loaded::hi, n * 2);
     let aux = cp!(taken.aux, Loaded::aux, n * 2);
-    let src_base = upload::pending(ld.src(), 0, &mut tasks);
+    let src_base = match taken_src {
+        Some(v) => Column::Taken(v),
+        None => Column::Copy(upload::pending(ld.src(), 0, &mut tasks)),
+    };
     let arena_cols = [
         cp!(taken.head, Loaded::head, na * 2),
         cp!(taken.parent, Loaded::parent, na * 2),
@@ -89,8 +94,12 @@ pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     ctx.reserve(n);
     // The symbols' text index (about 2 ms, serial) is built from the loaded source meanwhile.
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
+    let text = match &src_base {
+        Column::Taken(v) => &v[..],
+        Column::Copy(_) => ld.src(),
+    };
     std::thread::scope(|s| {
-        s.spawn(|| syms.prepare_over(ld.src()));
+        s.spawn(|| syms.prepare_over(text));
         upload::par(tasks);
     });
     let toks =

@@ -209,7 +209,7 @@ pub fn run_with<R: Send>(
 
     // The token columns and sources the type stages read, faulted in during the expansion (which adds about 0.4x
     // the tokens). Not earlier: the adapter's copies fault pages in on all cores.
-    let (nt, ns) = (ld.n_tokens, ld.src().len());
+    let (nt, ns) = (ld.n_tokens, ld.src_len);
     let prefault_toks = upload::TokBufs::alloc_cap(&ctx, nt * g.toks.0 / 10 + (1 << 16), ns + ns / 4 + (1 << 20))?
         .prefault_async(nt * g.toks.1 / 10, ns + ns / 8);
 

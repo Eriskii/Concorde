@@ -9,6 +9,10 @@ use concorde_front::adapt::{self, CrateMap};
 use concorde_load::{LoadOptions, Loader};
 use std::time::Instant;
 
+/// The driver's allocator (large blocks grown in place, adopted loader columns), so the stages behave as in a build.
+#[global_allocator]
+static ALLOC: concorde_cpu::mem::Counting = concorde_cpu::mem::Counting;
+
 fn library() -> std::path::PathBuf {
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("lib/rustlib/src/rust/library")

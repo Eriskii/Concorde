@@ -220,6 +220,62 @@ Front speed, measured but not changed (load average 4-9):
   the host): running it only on the 3,593 bodies its walk enters (of 54,142) left both its GPU time (the longest
   threads, about 8k loop steps, dominate) and its wall time unchanged (7 interleaved runs), so it was not kept.
 
+**Status (2026-12-11, agent "fixed", seventh session).** Goal: a faster front. Another agent's process set the GPU
+tripwire at 23:26 (`wt/prog`), so everything after that was CPU only; what needs the GPU is written but not run.
+
+- **Load: big files on several workers** (`concorde-load/src/stream/split.rs`, FORMAT.md "Big files"). A file of at
+  least 512 KiB is lexed in chunks (own symbol tables, absorbed by the owner; every cut checked to be a unit
+  boundary) and parsed in pieces cut at items (stitched under one `FILE` root), its pieces taken by any worker before
+  new files; its dead pass is split too. Columns identical (`tests/merge.rs`, `tests/stream.rs`, determinism with 1
+  to 17 threads; a new test covers chunks, a cut inside a comment and raw string, and pieces). `bench_load ab`, eager
+  std graph, 12 threads (the front's loader), medians of 25 interleaved fresh processes, load average 1-7: 23.4 ->
+  18.8 ms (8 threads: 43.5 -> 36.2 under more load; lazy unchanged); with the driver's allocator in both binaries
+  21.3 -> 16.6 ms (21 runs). Per file (`CONCORDE_LOAD_FILES=1`): the NEON
+  file 11.8 -> about 6 ms of its own; the load's end is now throughput-bound (four big files and level 5 at once on
+  12 workers), and its start is the discovery chain: level 4 starts at about 9 ms because a file gets its place only
+  after every earlier file of its level is walked (core_arch's chain waits 0.9, 2.7, 2.3 and 1.8 ms at levels 1-4).
+- **Item expansion, page faults.** Round 0 was mostly parallel work, about half of its CPU time page faults
+  (`examples/expand_timing`: the load and the item rounds without a Metal context, on the driver's allocator, `--runs
+  N`; trace spans now mark the phases of a round and each wave of macro_rules calls). Three changes, all keeping the
+  expansions, tokens and nodes the same: round 0's parse of macro output (about 0.4x the loaded tokens) takes its
+  buffers from regions faulted in on a thread of its own while the round expands (`Syn::prefault_job`); the next
+  0.5x loaded tokens and 0.7x nodes of the expander's columns are faulted in from the end of adapt until round 0
+  (`adapt::room`; nothing appends before it); and the loader's 25 MB source buffer moves into the expander instead of
+  being copied (`Loaded::take_src`, like `take_columns`; `Loaded::src` panics afterwards). Medians of 11 interleaved
+  runs, load 2: round 0 16.7 ms with neither prefault, 14.3 with the parse's, 14.8 with the room's, 12.8 with both
+  (its parse 6.6 -> 4.2, its macro_rules 5.2 -> 3.5); adapt 2.0 -> 1.2 ms. `CONCORDE_FRONT_PREFAULT_PARSE=0` and
+  `CONCORDE_FRONT_ROOM=0` turn the prefaults off. The text of round 0's derived items (about 1,200) is lexed on four
+  threads instead of one (its derives 2.0 -> 1.4 ms; round 0 12.4 ms). `expand_timing` prints a digest of the rounds'
+  tokens and arena: the same with the loader split, the prefaults or the derive lexer's threads on or off. Round 0's breakdown before: macro_rules in 35 waves (the first
+  three hold 3,770 of 4,640 calls, the rest are chained calls of recursive macros at 0.1-0.3 ms each), builtins 0.9
+  ms (serial), derives 2-4, parse, then append, link and scan 2.1.
+- **Resolve -> header pass -> collect as one GPU chain** (written, not run: `scratchpad/fx2/pipeline-chain.patch`,
+  which applies to this branch): `resolve_headers_begin` commits the resolver's first command buffer without
+  waiting, the header pass becomes one command buffer (count, scan, paths, merge; room for records from the splice's
+  count of `TY_PATH`/`TRAIT_BOUND` nodes outside `NOT_HEADER`, `Merged::head_cap`, a strict bound; the number of
+  defs copied on the GPU into the parameter block with `ops_copy_u32`; the merge reads the record count from the
+  scanned counts), and collect's first command buffer (`lower_headers_begin`) is committed right behind them. The
+  driver then makes the later command buffers resident while the GPU runs the earlier ones, and no CPU gap or
+  readback separates them; if the resolver needs more than its first command buffer, both results are dropped and
+  rerun on its final tables (`res_paths` rewrites every header path, so a stale merge cannot survive); on an error
+  the front waits for what it committed before failing. No kernel changes. In the baseline trace (load 20) the three took 33.7 ms of wall for 25.8 ms of GPU time (queued 1.3, 1.5
+  and 2.8 ms before the first buffer of each). Next: the tiny GPU run of `concorde-resolve/tests/heads.rs` at
+  `CONCORDE_GPU_MAX_MS=100`, `tests/head_pass.rs` on the std graph, `front_timing --bodies --defer --digest`, then the
+  gates.
+- **Measured, not changed.** GPU stages were 2.4x slower than in earlier sessions in most runs (collect 19.9 vs 8.4
+  ms of GPU time; resolve 3.1 vs 2.0): `ioreg` showed 50-70% GPU device utilization with no concorde process holding
+  the lock, so something outside the agents shared the GPU; GPU-bound A/B runs need that checked first. Restarting the
+  clock pump before the splice changed nothing (3 interleaved pairs). The "queued" time of a stage's first command
+  buffer is residency of fresh buffers: collect without its `Reserve` took 8.6 ms of wall over its GPU time, with it
+  3.4 (204 MB of fresh scratch), run a second time 0.3. Tried and dropped (patches in `scratchpad/fx2`): discovery
+  first in the loader (a walked file's parse deferred while files wait to be lexed: levels finish 0.5-1 ms sooner,
+  load 17.6 vs 18.1 ms, no gain), the big file's walk as one more piece (no gain), running macro_rules waves of few
+  tokens on the calling thread (0.2 ms).
+- **Found, not fixed:** the streaming loader panics (`passes.rs:71`, index out of bounds) on a file with a grammar
+  error after many items (300 items, then `pub fn bad() -> { 1 }`); clamping the index there makes it spin instead.
+  The error path of `FileParser` leaves an arena whose root does not cover it. A user crate with such an error would
+  crash the compiler instead of getting a diagnostic (the small case in `tests/stream.rs` passes).
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

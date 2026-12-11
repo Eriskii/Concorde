@@ -58,6 +58,8 @@ impl<T> Column<T> {
 pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     let (n, na) = (ld.n_tokens, ld.n_nodes);
     let taken = ld.take_columns();
+    // The source moves too (25 MB on the std graph); `ld.src()` is gone from here on.
+    let taken_src = ld.take_src();
     let ld = &*ld;
     // The columns that did not move (about 80 MB in all), copied by all cores into `Vec`s with room for what expansion
     // appends (about 0.65x the tokens and 0.9x the nodes; a `Vec` that outgrows its allocation moves everything).
@@ -75,7 +77,10 @@ pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     let lo = cp!(taken.lo, Loaded::lo, n * 2);
     let hi = cp!(taken.hi, Loaded::hi, n * 2);
     let aux = cp!(taken.aux, Loaded::aux, n * 2);
-    let src_base = upload::pending(ld.src(), 0, &mut tasks);
+    let src_base = match taken_src {
+        Some(v) => Column::Taken(v),
+        None => Column::Copy(upload::pending(ld.src(), 0, &mut tasks)),
+    };
     let arena_cols = [
         cp!(taken.head, Loaded::head, na * 2),
         cp!(taken.parent, Loaded::parent, na * 2),
@@ -89,8 +94,12 @@ pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     ctx.reserve(n);
     // The symbols' text index (about 2 ms, serial) is built from the loaded source meanwhile.
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
+    let text = match &src_base {
+        Column::Taken(v) => &v[..],
+        Column::Copy(_) => ld.src(),
+    };
     std::thread::scope(|s| {
-        s.spawn(|| syms.prepare_over(ld.src()));
+        s.spawn(|| syms.prepare_over(text));
         upload::par(tasks);
     });
     let toks =
@@ -175,4 +184,66 @@ fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<u32> + Send
         let (bf, is_file) = body[target as usize];
         (is_file && file_node[bf as usize] != NONE).then(|| file_node[bf as usize])
     }
+}
+
+/// Pages of the room after the expander's token and arena columns, faulted in on a thread of its own (`room`).
+pub struct Room(Option<std::thread::JoinHandle<()>>);
+
+impl Room {
+    /// Waits until the pages are in; call it before the expander appends anything.
+    pub fn join(mut self) {
+        if let Some(h) = self.0.take() {
+            h.join().expect("prefault thread panicked");
+        }
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Faults in, on a thread of its own, the pages of the next `toks` tokens and `nodes` nodes of the expander's columns
+/// (reserving them first), which round 0 would otherwise fault in on every core at once while it writes its output
+/// (first-touch faults on one mapping serialize). Nothing may append to the columns until `Room::join`.
+pub fn room(ex: &mut Expander, toks: usize, nodes: usize) -> Room {
+    fn spare<T>(v: &mut Vec<T>, extra: usize) -> (usize, usize) {
+        v.reserve(extra);
+        let len = v.len();
+        // SAFETY: inside the allocation (reserved above).
+        (unsafe { v.as_mut_ptr().add(len) } as usize, extra * std::mem::size_of::<T>())
+    }
+    let t = &mut ex.toks;
+    let a = &mut ex.arena;
+    let regions = [
+        spare(&mut t.kind, toks),
+        spare(&mut t.flags, toks),
+        spare(&mut t.lo, toks),
+        spare(&mut t.hi, toks),
+        spare(&mut t.aux, toks),
+        spare(&mut t.ctx, toks),
+        spare(&mut a.head, nodes),
+        spare(&mut a.parent, nodes),
+        spare(&mut a.size, nodes),
+        spare(&mut a.tok_lo, nodes),
+        spare(&mut a.tok_hi, nodes),
+        spare(&mut a.payload, nodes),
+    ];
+    Room(Some(std::thread::spawn(move || {
+        let page = concorde_cpu::page_size();
+        for (addr, bytes) in regions {
+            // The first byte of each page from the first page boundary on (the page holding the last elements is in
+            // already).
+            let mut p = addr.next_multiple_of(page);
+            while p < addr + bytes {
+                // SAFETY: spare capacity of a column nobody writes until `Room::join` (the caller's contract); any
+                // value may stand in spare capacity.
+                unsafe { std::ptr::write_volatile(p as *mut u8, 0) };
+                p += page;
+            }
+        }
+    })))
 }

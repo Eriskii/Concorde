@@ -198,12 +198,18 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
+    // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
+    // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
+    // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.
+    let room = std::env::var_os("CONCORDE_FRONT_ROOM")
+        .is_none_or(|v| v != "0")
+        .then(|| adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10));
     tm.adapt = ms(t);
     drop(span);
 
     // The token columns and sources the type stages read, faulted in during the expansion (which adds about 0.4x
     // the tokens). Not earlier: the adapter's copies fault pages in on all cores.
-    let (nt, ns) = (ld.n_tokens, ld.src().len());
+    let (nt, ns) = (ld.n_tokens, ld.src_len);
     let prefault_toks = upload::TokBufs::alloc_cap(&ctx, nt * g.toks.0 / 10 + (1 << 16), ns + ns / 4 + (1 << 20))?
         .prefault_async(nt * g.toks.1 / 10, ns + ns / 8);
 
@@ -244,6 +250,16 @@ pub fn run_with<R: Send>(
     // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
     drop(span);
     let span = trace::span("front: item expansion round 0");
+    // Round 0 parses about 0.4x the loaded tokens of macro output (the std graph: 1.4M tokens, 5,800 pieces): the
+    // parser's buffers are faulted in on a thread of their own while the round expands (its parse 6.2 -> 3.9 ms on
+    // the CPU, `examples/expand_timing.rs`). `CONCORDE_FRONT_PREFAULT_PARSE=0` leaves it out.
+    if std::env::var_os("CONCORDE_FRONT_PREFAULT_PARSE").is_none_or(|v| v != "0") {
+        let tokens = nt * 2 / 5;
+        drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    }
+    if let Some(r) = room {
+        r.join();
+    }
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
     drop(span);
     let (cols, tb) = (prefault.join(), prefault_toks.join());

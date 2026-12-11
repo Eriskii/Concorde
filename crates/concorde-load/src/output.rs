@@ -61,6 +61,9 @@ pub struct LoadOptions {
     /// are found. `false` loads level by level (the slower, exact reference; also what the streaming loader falls
     /// back to when its discovery on tokens disagrees with the arena's).
     pub stream: bool,
+    /// Streaming loader: a file of at least this many bytes is lexed and parsed in pieces on several workers
+    /// (`stream/split.rs`); 0 never splits. Default 512 KiB (`CONCORDE_LOAD_SPLIT` overrides it, for measuring).
+    pub split_bytes: usize,
     pub capacity: Capacity,
 }
 
@@ -75,6 +78,7 @@ impl LoadOptions {
             proc_macro: false,
             overlap_placement: true,
             stream: true,
+            split_bytes: std::env::var("CONCORDE_LOAD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(512 << 10),
             capacity: Capacity::default(),
         }
     }
@@ -391,8 +395,35 @@ impl Loaded {
         self.syms.sym_hi.head(self.syms.count())
     }
     /// The bytes of all loaded source files.
+    /// The source bytes; not after `take_src`.
     pub fn src(&self) -> &[u8] {
+        assert!(self.src.len() >= self.src_len, "the source buffer was taken (Loaded::take_src)");
         &self.src.bytes()[..self.src_len]
+    }
+
+    /// The source bytes as a `Vec` whose capacity is the whole mapping, handed to the process allocator
+    /// (`concorde_cpu::big::adopt`, as `take_columns` does with the columns), so the next stage owns them without a
+    /// copy. Afterwards `src` panics. `None`, and nothing changes, when the region is shared or the allocator cannot
+    /// take the mapping.
+    pub fn take_src(&mut self) -> Option<Vec<u8>> {
+        let empty = concorde_lex::cpu::SrcRegion::alloc(0).ok()?;
+        let region = match std::mem::replace(&mut self.src, empty).into_region() {
+            Ok(r) => r,
+            Err(shared) => {
+                self.src = shared;
+                return None;
+            }
+        };
+        let (p, map_len) = region.into_raw_parts();
+        if !concorde_cpu::big::adopt(p.as_ptr(), map_len) {
+            // Not taken: a copy, and the mapping goes.
+            // SAFETY: the mapping holds `map_len >= src_len` bytes written by the loader; it is ours to unmap.
+            let v = unsafe { std::slice::from_raw_parts(p.as_ptr(), self.src_len) }.to_vec();
+            unsafe { libc::munmap(p.as_ptr().cast(), map_len) };
+            return Some(v);
+        }
+        // SAFETY: the allocator owns the mapping now; its first `src_len` bytes are the source.
+        Some(unsafe { Vec::from_raw_parts(p.as_ptr(), self.src_len, map_len) })
     }
     pub fn n_files(&self) -> usize {
         self.files.len()

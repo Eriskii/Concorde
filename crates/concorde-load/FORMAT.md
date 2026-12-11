@@ -46,6 +46,21 @@ barrier between levels:
    the arena pass. A candidate inside an item that `cfg` removes at file or inline-module level is filtered on
    tokens (`dead_item_ranges`: `#[cfg(test)] mod tests { include_str!(..) }`); one nested deeper (an impl member) is
    what the check catches (`tests/stream.rs::nested_dead_include_falls_back`).
+   **Big files** (`split.rs`, at least `LoadOptions::split_bytes`, default 512 KiB: core_arch's four generated
+   intrinsics files, 0.8 to 2.7 MB) are worked on by several workers: the one that takes the file queues pieces of
+   it that any worker takes before its next file (`fork_join`; the owner does the first piece and then helps with
+   whatever is queued until its pieces are done). Lexing goes in chunks cut at line starts that begin with a
+   non-blank byte, each interning into a table of its own whose symbols the owner then takes into its table
+   (`SymTab::absorb`, keeping the smallest first occurrence) while renaming the chunk's ids (`rename_ids`): lexing
+   is context-free from a unit boundary, so this is the file's own lex if every chunk ended exactly where the next
+   one starts, which is checked (a cut inside a comment or string makes the owner lex the file in one piece).
+   Parsing goes in pieces cut before an outer attribute that follows a `}` at depth 0; each piece is parsed as a
+   file and the pieces are stitched under the first one's `FILE` root (nodes and token indices shifted, token
+   payloads too); a piece with a parse error makes the owner parse the whole file. The pieces are queued before the
+   walk on tokens, so they are parsed while the owner walks. The dead pass of such a file is split by node ranges.
+   On the std graph (eager, 12 threads) the NEON file's own time went from about 11.8 to about 6 ms and the load
+   from 23.4 to 18.8 ms (medians of 25 interleaved fresh processes, load average 2-7). `tests/stream.rs`
+   (`big_files_split_into_pieces_load_the_same`) covers the fallbacks.
 6. **place** (`place.rs`): a file's first token and first node are sums over all earlier files, resolved by two
    decoupled look-backs (token counts are published right after lexing, node counts after parsing). The token
    columns (80% of the bytes) are copied to their final place as soon as the token place is known, the arena and the
@@ -57,9 +72,11 @@ barrier between levels:
 
 A background thread pair faults in the columns and the source buffer ahead of the workers (`prefault.rs`; about 8000
 page faults of 1 to 2 us each otherwise), and the workers' memory is released on a detached thread after the run.
-`CONCORDE_LOAD_TRACE=1` reports a dropped streaming run; `CONCORDE_LOAD_IO`, `CONCORDE_LOAD_PREFAULT`, `CONCORDE_LOAD_SYMS` and
-`CONCORDE_LOAD_WINDOW` tune the read permits, the prefault threads, the symbol table size and how many queued files the
-reader looks at to take the biggest, for measuring.
+`CONCORDE_LOAD_TRACE=1` reports a dropped streaming run; `CONCORDE_LOAD_IO`, `CONCORDE_LOAD_PREFAULT`, `CONCORDE_LOAD_SYMS`,
+`CONCORDE_LOAD_WINDOW` and `CONCORDE_LOAD_SPLIT` tune the read permits, the prefault threads, the symbol table size, how
+many queued files the reader looks at to take the biggest and the size from which a file is split, for measuring.
+`CONCORDE_LOAD_FILES=1` prints one line per file after the load: its level, worker, tokens, nodes and when each of its
+phases ended (ms from the start of the job), which shows the discovery chain (`bench_load run --library DIR`).
 
 ## Level-by-level loader (reference)
 

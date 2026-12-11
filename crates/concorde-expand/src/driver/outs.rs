@@ -67,6 +67,7 @@ impl Expander {
     /// match + transcribe in parallel, then one parallel write of all outputs (see `jobs.rs`). The calls that
     /// the outputs end with are expanded in further waves of the same round (see `chain.rs`).
     pub(super) fn rules_on_cpu(&mut self, rules: &[(u32, u32, Call)], outs: &mut Vec<Out>, st: &mut RoundStats) {
+        let span = concorde_cpu::trace::span("rules: hygiene contexts");
         let mut jobs: Vec<RuleJob> = rules
             .iter()
             .map(|&(node, m, call)| RuleJob {
@@ -78,12 +79,18 @@ impl Expander {
                 ctx_base: self.begin_rules(m, &call),
             })
             .collect();
+        drop(span);
         for _wave in 0..MAX_CHAIN {
             if jobs.is_empty() {
                 break;
             }
+            let span = concorde_cpu::trace::span_with(|| format!("rules: match and transcribe {}", jobs.len()));
             let mut planned = self.plan_jobs(&jobs, self.opts.defer_bodies);
+            drop(span);
+            let span = concorde_cpu::trace::span("rules: write");
             let starts = self.write_planned(&planned);
+            drop(span);
+            let span = concorde_cpu::trace::span("rules: records");
             let first = outs.len();
             for (j, p) in planned.iter_mut().enumerate() {
                 let job = &jobs[j];
@@ -126,7 +133,9 @@ impl Expander {
                     }
                 }
             }
+            drop(span);
             // The next wave: calls at the top level of the outputs just written.
+            let _span = concorde_cpu::trace::span("rules: chained calls");
             jobs = vec![];
             if !self.opts.chain_calls {
                 continue;

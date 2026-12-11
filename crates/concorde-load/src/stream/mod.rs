@@ -23,6 +23,7 @@ mod graph;
 mod place;
 mod prefault;
 mod queue;
+mod split;
 mod types;
 mod worker;
 
@@ -43,6 +44,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use types::{Child, Roots};
 use worker::FileResult;
+
+/// `CONCORDE_LOAD_FILES=1`: one line per file with the end of each of its phases, printed after the load.
+static FILE_LOG: AtomicBool = AtomicBool::new(false);
+static FILE_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Files a load can hold (`LoadOptions::capacity` bounds bytes, tokens and nodes; this bounds the file table).
 pub const MAX_FILES: usize = 1 << 15;
@@ -89,6 +94,8 @@ pub struct Shared<'a> {
     /// Set by worker 0 once the symbols are merged (the remap step follows).
     pub merged: AtomicBool,
     pub new_symbols: AtomicUsize,
+    /// Pieces of big files for any worker (`split`).
+    pub helpers: split::Helpers,
 }
 
 // SAFETY: the raw pointers are the source region (disjoint ranges are written by one worker each) and the worker
@@ -273,6 +280,7 @@ impl Loaded {
             tick0: clock::Tick::now(),
             merged: AtomicBool::new(false),
             new_symbols: AtomicUsize::new(0),
+            helpers: split::Helpers::default(),
         };
         // Assign level 0 (the roots) and queue them.
         {
@@ -284,6 +292,7 @@ impl Loaded {
             sh.finished.store(g.done, Ordering::Release);
             sh.queue.push_all(jobs);
         }
+        FILE_LOG.store(std::env::var_os("CONCORDE_LOAD_FILES").is_some(), Ordering::Relaxed);
         let stats = Mutex::new(StreamStats { threads, ..Default::default() });
         let pre = self.start_prefault();
         let qos_before = concorde_cpu::Qos::Utility.set_current();
@@ -314,6 +323,9 @@ impl Loaded {
             .map_err(|e| format!("spawn: {e}"))?;
         stats.tables_ms = t_tables.elapsed().as_secs_f64() * 1e3;
         stats.job_ms = t0.elapsed().as_secs_f64() * 1e3;
+        for l in FILE_LINES.lock().unwrap().drain(..) {
+            eprintln!("{l}");
+        }
         Ok(stats)
     }
 }

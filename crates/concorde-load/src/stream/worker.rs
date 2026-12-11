@@ -72,6 +72,9 @@ pub struct LoadWorker {
     pub(super) nodes: Bump,
     keep: Bump,
     pub(super) fp: Option<FileParser>,
+    /// The parser and lexer state for pieces of other workers' files (`split`).
+    pub(super) task_fp: Option<FileParser>,
+    pub(super) chunk_lex: concorde_lex::cpu::stream::Worker,
     waiting: Vec<(Entry, FileBuf)>,
     /// `(first node, count)` of every file this worker placed.
     pub placed_nodes: Vec<(u32, u32)>,
@@ -92,6 +95,8 @@ impl LoadWorker {
             nodes: Bump::new(),
             keep: Bump::new(),
             fp: None,
+            task_fp: None,
+            chunk_lex: concorde_lex::cpu::stream::Worker::new(),
             waiting: Vec::new(),
             placed_nodes: Vec::new(),
             busy: Busy::default(),
@@ -117,7 +122,9 @@ pub fn run(sh: &Shared, id: usize, stats: &Mutex<StreamStats>) {
             break;
         }
         let mut worked = true;
-        if let Some(job) = sh.queue.start_read() {
+        if sh.helpers.try_run(lw) {
+            // A piece of a big file another worker waits for.
+        } else if let Some(job) = sh.queue.start_read() {
             let t = Tick::now();
             let r = read_job(sh, &job);
             lw.busy.read += Tick::now().since(t);

@@ -15,6 +15,7 @@ pub const SMALL_PARSE: usize = 24_000;
 
 pub struct Syn {
     parser: CpuParser<'static>,
+    program: &'static concorde_syntax::program::Program,
     /// Big parses run here: a pool of its own, or the process-wide one the expander also uses.
     pool: PoolRef,
     /// One thread, for small parses.
@@ -40,7 +41,27 @@ impl Syn {
         // The grammar is built once per process and lives as long as it.
         let program: &'static concorde_syntax::program::Program =
             Box::leak(Box::new(concorde_syntax::grammar::build()?));
-        Ok(Syn { parser: CpuParser::new(program)?, pool, small: Pool::new(1), opts: CpuOptions::exact(), iota: vec![] })
+        Ok(Syn {
+            parser: CpuParser::new(program)?,
+            program,
+            pool,
+            small: Pool::new(1),
+            opts: CpuOptions::exact(),
+            iota: vec![],
+        })
+    }
+
+    /// A job that faults in, on `threads` threads of a pool of its own, the memory a parse of about `tokens` tokens in
+    /// `pieces` pieces takes (`CpuParser::prefault`: the parse's buffers then come from those pages), to run on
+    /// another thread while the expansion before that parse runs. An estimate that is too small leaves the rest to
+    /// fault during the parse, as without it.
+    pub fn prefault_job(&self, tokens: usize, pieces: usize, threads: usize) -> impl FnOnce() + Send + 'static {
+        let (program, opts) = (self.program, self.opts.clone());
+        move || {
+            if let Ok(p) = CpuParser::new(program) {
+                let _ = p.prefault(&Pool::new(threads), tokens, pieces, &opts);
+            }
+        }
     }
 
     fn iota(&mut self, n: usize) {

@@ -222,3 +222,55 @@ fn exceeding_a_capacity_is_an_error_that_names_it() {
         assert!(err.contains(what), "{what}: {err}");
     }
 }
+
+/// `n` items, each with outer attributes after the `}` of the one before (where a big file's parse is cut), and
+/// names that repeat across items (each chunk's names go through its own table).
+fn items(prefix: &str, n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s += &format!(
+            "#[inline]\n#[cfg_attr(unix, doc = \"item {i}\")]\npub fn {prefix}{i}(x: u32) -> u32 {{\n    let s = \"str \
+             {i}\";\n    x + {i} + s.len() as u32 + shared_{}\n}}\n",
+            i % 7
+        );
+    }
+    s
+}
+
+#[test]
+fn big_files_split_into_pieces_load_the_same() {
+    crash_report();
+    let r = scratch("stream_split");
+    write(&r, "main.rs", "mod plain;\nmod commented;\nfn main() {}\n");
+    // Cut into chunks and pieces that all work.
+    write(&r, "plain.rs", &format!("#![allow(dead_code)]\n{}", items("p", 400)));
+    // A block comment and a raw string over line starts in the middle: some lexing cut falls inside one of them, so
+    // the file is lexed in one piece (and still parsed in pieces).
+    let mut comment = String::from("/* a comment over many lines,\n");
+    for i in 0..600 {
+        comment += &format!("fn not_code_{i}() {{ \"\n");
+    }
+    comment += "*/\npub const R: &str = r#\"\n";
+    for i in 0..300 {
+        comment += &format!("#[inline] fn not_code_either_{i}() {{}}\n");
+    }
+    comment += "\"#;\n";
+    write(&r, "commented.rs", &format!("{}{comment}{}", items("a", 150), items("b", 150)));
+    for threads in [1, 3, 8] {
+        let mk = |stream: bool| {
+            let mut o = user(&r, false, stream);
+            o.split_bytes = 4096;
+            o
+        };
+        let s = loader(threads).load(mk(true)).unwrap();
+        let l = loader(threads).load(mk(false)).unwrap();
+        assert!(s.stats.stream.is_some(), "threads={threads}: the streaming load fell back");
+        assert_eq!(first_difference(&s, &l), None, "threads={threads}");
+        assert_eq!(digest(&s), digest(&l), "threads={threads}");
+        // Without splitting: the same load.
+        let mut o = mk(true);
+        o.split_bytes = 0;
+        let u = loader(threads).load(o).unwrap();
+        assert_eq!(first_difference(&s, &u), None, "threads={threads}, unsplit");
+    }
+}

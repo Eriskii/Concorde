@@ -15,7 +15,15 @@ use concorde_resolve::harness::{Corpus, CrateSpec, Parsed};
 use concorde_syntax::parse::Ast;
 use std::path::PathBuf;
 
-pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Result<Corpus, String> {
+/// The hygiene columns of `Staged`, which the `Corpus` does not hold (the body resolver reads them:
+/// `World::body_paths`).
+pub struct HygieneCols {
+    pub tok_ctx: GpuBuffer<u32>,
+    pub ctx_crate: GpuBuffer<u32>,
+    pub n_ctx: u32,
+}
+
+pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Result<(Corpus, HygieneCols), String> {
     let n_tokens = ex.toks.len();
     let n_syms = ex.syms.len();
     let flags = ctx.upload_slice(&ex.toks.flags)?;
@@ -68,7 +76,8 @@ pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Res
         .collect();
     let dead: GpuBuffer<u32> = ctx.alloc_zeroed::<u32>(st.n_nodes.max(1))?;
     let wk: WellKnown = st.wk.clone();
-    Ok(Corpus {
+    let hyg = HygieneCols { tok_ctx: st.tok_ctx, ctx_crate: st.ctx_crate, n_ctx: st.n_ctx };
+    let corpus = Corpus {
         specs,
         parsed,
         crate_files: vec![0, ld.files.len()],
@@ -79,5 +88,6 @@ pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Res
         wk,
         crate_sym_names: vec![],
         n_lex_symbols: n_syms,
-    })
+    };
+    Ok((corpus, hyg))
 }

@@ -5,7 +5,9 @@
 use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::score::Score;
 use concorde_check::exec::{EnvLater, Verdict, run_typed_beside};
-use concorde_check::prep::{BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world};
+use concorde_check::prep::{
+    BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world_beside,
+};
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
@@ -75,6 +77,9 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // in the front (`Options::bodies`).
     opts.lazy = false;
     opts.bodies = true;
+    // Every body's paths are made on this thread beside the tables (`prepare_world_beside`), not in the front, which
+    // still resolves what collect needs (its header pass). `CONCORDE_DEFER_BODY_PATHS=0` makes them in the front.
+    opts.defer_body_paths = std::env::var_os("CONCORDE_DEFER_BODY_PATHS").is_none_or(|v| v != "0");
     opts.user = Some(UserCrate { name, root: abs.clone(), edition: 2021, debug: true, features: vec![], cfgs: vec![] });
     let t = Instant::now();
     let span = trace::span("front");
@@ -106,7 +111,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     drop(span_d);
     let span_w = trace::span("tables: prepare_world");
-    let mut p = prepare_world(&world, &dump, &strips, cfg.threads);
+    let (mut p, bodies) = prepare_world_beside(&world, &dump, &strips, cfg.threads, || world.body_paths());
+    if let Some(b) = bodies? {
+        world.bodies = Some(b);
+    }
     drop(span_w);
     let span_s = trace::span("tables: BodySrc");
     let mut src = BodySrc::with_items(&world, Some(items))?;

@@ -99,10 +99,10 @@ impl Chk<'_> {
         matches!(st, Status::Ok | Status::Ambig)
     }
 
-    pub fn probe(&mut self, bi: usize, recv: u32, name: u32) -> Option<Pick> {
+    pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32) -> Option<Pick> {
         let _p = prof::span(sp::PROBE);
         let (steps, _stuck) = self.autoderef(bi, recv);
-        let mut traits = self.traits_for(bi);
+        let mut traits = self.traits_for(bi, g);
         // Methods of the principal trait of a `dyn` receiver (and its supertraits) are candidates whether or not
         // the trait is in scope (rustc's object candidates).
         for &(s, _) in &steps {

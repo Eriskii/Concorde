@@ -1,6 +1,7 @@
 //! Runs the whole front half on the std graph in a fresh process and prints the per-stage wall time since process
 //! start, ending with the CPU solver's world. `cargo run --release -p concorde-front --example front_timing --
-//! [--lazy] [--library DIR] [--digest]` (`--lazy` leaves `core_arch` and `core_simd` out, for comparisons only;
+//! [--lazy] [--library DIR] [--bodies [--defer]] [--digest]` (`--lazy` leaves `core_arch` and `core_simd` out, for
+//! comparisons only; `--defer` makes every body's paths after the front, `Options::defer_body_paths`;
 //! `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical). The Metal device is created by the boot constructor while the loader runs.
 //! With `CONCORDE_TY_FUEL_STATS=1` it also prints the loop maxima of the type stage's kernels (`concorde_ty::fuel`).
 
@@ -25,6 +26,7 @@ fn main() {
     let mut o = Options::new(lib);
     o.lazy = args.iter().any(|a| a == "--lazy");
     o.bodies = args.iter().any(|a| a == "--bodies");
+    o.defer_body_paths = args.iter().any(|a| a == "--defer");
     let f = run(&o, t0).unwrap_or_else(|e| panic!("front failed: {e}"));
     println!("{}", f.timings.report());
     let r = &f.resolved;
@@ -126,6 +128,13 @@ fn main() {
     let front_ms = f.timings.total;
     // The solver's world: the harness `Corpus` (buffers moved), the decoded defs, the tables.
     let w = f.into_world().unwrap();
+    if let Some(b) = w.body_paths().unwrap_or_else(|e| panic!("body paths failed: {e}")) {
+        // `--defer`: every body's paths after the front (`World::body_paths`).
+        if args.iter().any(|a| a == "--digest") {
+            let bs = [h(&b.bodies), h(&b.recs), h(&b.off), h(&b.status)];
+            println!("digest body paths {bs:016x?} ({} records)", b.recs.len());
+        }
+    }
     let t = Instant::now();
     let d = Dump::new(&w.corpus, &w.resolved, &w.lowered, Default::default());
     let decode_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -159,7 +168,8 @@ fn h<T: Copy>(v: &[T]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// Hashes of the merged arena, the token columns and sources, the resolver's outputs and the type interner.
+/// Hashes of the merged arena, the token columns and sources, the resolver's outputs, the type interner and (with
+/// `--bodies`) the body resolver's records.
 fn digest(f: &concorde_front::Front) {
     let s = &f.staged;
     let (n, nt) = (s.n_nodes, f.ex.toks.len());
@@ -182,4 +192,8 @@ fn digest(f: &concorde_front::Front) {
     println!("digest tokens {toks:016x?} {toks2:016x?}");
     println!("digest resolve defs {:016x} paths {:016x} entries {:016x}", h(&defs), h(&paths), h(&entries));
     println!("digest collect types {tys:016x?} nodes {lw:016x?} ({} types)", v.n_types);
+    if let Some(b) = &f.body_paths {
+        let bs = [h(&b.bodies), h(&b.recs), h(&b.off), h(&b.status)];
+        println!("digest body paths {bs:016x?} ({} records)", b.recs.len());
+    }
 }

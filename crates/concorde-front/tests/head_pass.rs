@@ -68,4 +68,17 @@ fn header_pass_equals_the_full_pass_where_collect_looks() {
     let left = pflags.iter().zip(pnode).filter(|(x, n)| *x & pf::IN_BODY != 0 && flags[**n as usize] & 1 == 0).count();
     eprintln!("header paths collect sees: {seen}, left IN_BODY after the header merge: {left}");
     assert_eq!(left, 0);
+
+    // GPU safety rule 0: the kernels (`res_head_count`, `res_head_paths`, then `res_body_merge`) give the twin's
+    // records, offsets and status words, and their merge into a fresh header path table is the twin's.
+    let g = fresh
+        .resolve_body_heads(&f.ctx, &arena, s.resolve_input().hygiene, &s.node_flags, leaves)
+        .expect("header pass on the GPU");
+    eprintln!("header pass on the GPU: {} records, {:?} ms GPU, {:.1} ms wall", g.recs.len(), g.gpu_ms, g.wall_ms);
+    assert_eq!(g.off, hp.off, "record offsets");
+    assert_eq!(g.status, hp.status, "status words");
+    let differ = g.recs.iter().zip(&hp.recs).filter(|(a, b)| a != b).count();
+    assert_eq!((g.recs.len(), differ), (hp.recs.len(), 0), "GPU records against the twin's");
+    assert_eq!(&fresh.pres.as_slice()[..np], &pres[..], "merged pres");
+    assert_eq!(&fresh.pflags.as_slice()[..np], &pflags[..], "merged pflags");
 }

@@ -37,10 +37,13 @@ impl Chk<'_> {
         None
     }
 
-    /// The traits whose items a path or method call can name from body `bi`: in scope, plus the bounds of the owner.
-    pub fn traits_for(&self, bi: usize) -> Vec<u32> {
+    /// The traits whose items a path or method call at global node `g` of body `bi` can name: in scope (with those of
+    /// the block `use`s around `g`), plus the bounds of the owner.
+    pub fn traits_for(&self, bi: usize, g: u32) -> Vec<u32> {
         let mut v = self.bi[bi].scope_traits.clone();
         v.extend(self.bi[bi].bound_traits.iter().copied());
+        let n = g.wrapping_sub(self.bi[bi].base);
+        v.extend(self.bodies[bi].block_traits.iter().filter(|x| x[0] <= n && n < x[1]).map(|x| x[2]));
         v.sort_unstable();
         v.dedup();
         v
@@ -201,7 +204,7 @@ impl Chk<'_> {
             return Fire::Done;
         }
         // Then traits.
-        let traits = self.traits_for(bi);
+        let traits = self.traits_for(bi, g);
         let mut hits = vec![];
         for tr in traits {
             if let Some(&item) = self.w.assoc.get(&(tr, concorde_ty::solve_cpu::world::NS_VALUE | (name & 0x7FFF_FFFF)))

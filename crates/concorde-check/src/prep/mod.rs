@@ -18,6 +18,7 @@ pub use bodies::{
 use crate::ast::{Body, NONE};
 use crate::facts::Facts;
 use concorde_front::World;
+use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::dk;
 use concorde_ty::dump::{DefPaths, Dump, OracleItems};
 use concorde_ty::solve_cpu::{Tcx, World as SWorld};
@@ -108,25 +109,57 @@ impl<T: ?Sized> Copy for Ro<'_, T> {}
 /// The tables only (no bodies): facts, solver world, interner, with the traits in scope of every module. Everything
 /// that does not need the solver world runs on scoped threads next to `SWorld::build`: def paths, the traits in
 /// scope, the interner copy, symbol texts, the file map, the impl-Trait scan and the facts the dump alone gives. The
-/// serial tail's scans use `threads` threads.
+/// serial tail's scans use `threads` threads. The traits that block `use`s bring into scope come from the body
+/// records in `World::bodies`.
 pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usize) -> Prepared {
+    tables(w, dump, strips, threads, None::<fn() -> Result<Option<BodyRes>, ()>>).0
+}
+
+/// `prepare_world` beside the full body path pass (`concorde_front::Options::defer_body_paths`): `bodies` runs on this
+/// thread, the one that owns the Metal context (`concorde_front::World::body_paths`), while other threads build all of
+/// the tables, none of which needs the body records except the traits that block `use`s bring into scope
+/// (`Facts::body_traits`): those this thread adds from the records `bodies` returns (if it returns none, from those
+/// in `World::bodies`). Returns them, for `World::bodies`.
+pub fn prepare_world_beside<E>(
+    w: &World,
+    dump: &Dump<'_>,
+    strips: &[String],
+    threads: usize,
+    bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
+) -> (Prepared, Result<Option<BodyRes>, E>) {
+    let (p, r) = tables(w, dump, strips, threads, Some(bodies));
+    (p, r.expect("the body records were made"))
+}
+
+/// `prepare_world`, or with `later`, `prepare_world_beside`.
+fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
+    w: &World,
+    dump: &Dump<'_>,
+    strips: &[String],
+    threads: usize,
+    later: Option<F>,
+) -> (Prepared, Option<Result<Option<BodyRes>, E>>) {
+    use concorde_cpu::trace::span;
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
     let (wr, dr) = (Ro(w), Ro(dump));
     let il = &w.lowered.interner;
     let (view, pool_words) = (il.view(), il.pool_words());
-    let (facts, sworld, tcx, fm) = std::thread::scope(|sc| {
+    // The body records are in `World::bodies` already (else `later` makes them).
+    let ready = later.is_none();
+    let globbed = |u: &facts_build::BlockUses| u.globs.iter().map(|g| g.2).collect::<Vec<u32>>();
+    let (facts, sworld, tcx, fm, made) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
             DefPaths::build(dump.0)
         });
         let scopes = sc.spawn(move || {
             let (w, dump) = (wr, dr);
-            let uses = facts_build::block_uses(w.0.bodies.as_ref(), dump.0);
-            let globbed: Vec<u32> = uses.globs.iter().map(|g| g.1).collect();
-            let (scopes, exported) =
-                facts_build::scope_traits_all(&w.0.resolved, dump.0, facts_build::preludes(dump.0), &globbed);
-            (scopes, exported, uses)
+            let ix = facts_build::ScopeIndex::new(&w.0.resolved, dump.0);
+            let scopes = ix.modules(facts_build::fn_modules(dump.0), dump.0, facts_build::preludes(dump.0));
+            let uses = ready.then(|| facts_build::block_uses(w.0.bodies.as_ref(), dump.0));
+            let exported = uses.as_ref().map(|u| ix.exported(&globbed(u)));
+            (scopes, ix, uses, exported)
         });
         let tcx = sc.spawn(move || Tcx::from_view(view, pool_words));
         let syms = sc.spawn(move || {
@@ -145,43 +178,76 @@ pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usi
             let dump = dr;
             facts_build::facts(dump.0)
         });
-        let span = concorde_cpu::trace::span("prepare_world: SWorld::build");
-        let mut sworld = SWorld::build(dump);
-        drop(span);
-        let span = concorde_cpu::trace::span("prepare_world: wait for facts");
-        let mut facts = facts.join().unwrap();
-        drop(span);
-        let _span = concorde_cpu::trace::span("prepare_world: serial tail");
-        let sp = concorde_cpu::trace::span("prepare_world tail: facts_world");
-        facts_build::facts_world(&mut facts, &sworld);
-        drop(sp);
-        let sp = concorde_cpu::trace::span("prepare_world tail: join paths, syms, tcx");
-        facts.paths = paths.join().unwrap();
-        facts.syms = syms.join().unwrap();
-        let mut tcx = tcx.join().unwrap();
-        drop(sp);
-        let sp = concorde_cpu::trace::span("prepare_world tail: ctor_sigs");
-        ctor_sigs(&facts, &mut sworld, &mut tcx);
-        drop(sp);
-        let sp = concorde_cpu::trace::span("prepare_world tail: join sites");
-        let sites = sites.join().unwrap();
-        drop(sp);
-        let sp = concorde_cpu::trace::span("prepare_world tail: synth_params");
-        synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
-        drop(sp);
-        let sp = concorde_cpu::trace::span("prepare_world tail: anon_array_lens");
-        facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx, threads);
-        drop(sp);
-        let sp = concorde_cpu::trace::span("prepare_world tail: join scopes, body_traits");
-        let (scopes, exported, uses) = scopes.join().unwrap();
-        facts.body_traits = body_traits(dump, &sworld, &uses, &exported);
+        // The solver world and the serial tail, on this thread, or beside `later`.
+        let world = move || {
+            // The whole wrappers move in (a closure would capture only the fields it names).
+            let (w, dump) = (wr, dr);
+            let (w, dump) = (w.0, dump.0);
+            let span_b = span("prepare_world: SWorld::build");
+            let mut sworld = SWorld::build(dump);
+            drop(span_b);
+            let span_f = span("prepare_world: wait for facts");
+            let mut facts = facts.join().unwrap();
+            drop(span_f);
+            let _span = span("prepare_world: serial tail");
+            let sp = span("prepare_world tail: facts_world");
+            facts_build::facts_world(&mut facts, &sworld);
+            drop(sp);
+            let sp = span("prepare_world tail: join paths, syms, tcx");
+            facts.paths = paths.join().unwrap();
+            facts.syms = syms.join().unwrap();
+            let mut tcx = tcx.join().unwrap();
+            drop(sp);
+            let sp = span("prepare_world tail: ctor_sigs");
+            ctor_sigs(&facts, &mut sworld, &mut tcx);
+            drop(sp);
+            let sp = span("prepare_world tail: join sites");
+            let sites = sites.join().unwrap();
+            drop(sp);
+            let sp = span("prepare_world tail: synth_params");
+            synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
+            drop(sp);
+            let sp = span("prepare_world tail: anon_array_lens");
+            facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx, threads);
+            drop(sp);
+            (facts, sworld, tcx)
+        };
+        let (mut facts, sworld, tcx, made) = match later {
+            None => {
+                let (f, s, t) = world();
+                (f, s, t, None)
+            }
+            Some(make) => {
+                let h = sc.spawn(world);
+                let sp = span("prepare_world: body paths on this thread");
+                let made = make();
+                drop(sp);
+                let sp = span("prepare_world: wait for the tables");
+                let (f, s, t) = h.join().unwrap();
+                drop(sp);
+                (f, s, t, Some(made))
+            }
+        };
+        let _sp = span("prepare_world tail: join scopes, body_traits");
+        let (scopes, ix, uses, exported) = scopes.join().unwrap();
+        let (uses, exported) = match (uses, exported) {
+            (Some(u), Some(e)) => (u, e),
+            _ => {
+                // The records `later` made, else those the world has (the front made them).
+                let made_br = made.as_ref().and_then(|m| m.as_ref().ok()).and_then(|b| b.as_ref());
+                let br = made_br.or(w.bodies.as_ref());
+                let u = facts_build::block_uses(br, dump);
+                let e = ix.exported(&globbed(&u));
+                (u, e)
+            }
+        };
+        (facts.body_traits, facts.block_traits) = body_traits(dump, &sworld, &uses, &exported);
         facts.scope_traits = scopes;
         let fm = fm.join().unwrap();
-        drop(sp);
-        (facts, sworld, tcx, fm)
+        (facts, sworld, tcx, fm, made)
     });
     st.ms.push(("tables", ms(t)));
-    Prepared { facts, sworld, tcx, bodies: vec![], body_paths: vec![], file_of: fm, stats: st }
+    (Prepared { facts, sworld, tcx, bodies: vec![], body_paths: vec![], file_of: fm, stats: st }, made)
 }
 
 fn file_map(w: &World, strips: &[String]) -> FileMap {
@@ -225,38 +291,55 @@ impl<'a> WorldRefs<'a> {
 }
 
 /// Traits in scope beyond the module's, by def (the checker adds those of a body's def and of its parents): the traits
-/// declared inside fn bodies, by the fn whose body (directly) holds them; the traits the `use`s of a body's blocks
-/// bring (`use core::fmt::Write;` in rustc_demangle's `print_quoted_escaped_chars`; per body, not per block: a block
-/// `use` is in scope in the whole body here, which only matters where two such traits have a method of one name); and
-/// the trait of a trait impl, by the impl, which is in scope in the impl's items (rustc's `current_trait_ref`:
-/// `self.0.fmt(f)` in `impl Display for WrappedIndex` calls `Display::fmt` without a `use`).
+/// declared inside fn bodies, by the fn whose body (directly) holds them; the trait of a trait impl, by the impl, which
+/// is in scope in the impl's items (rustc's `current_trait_ref`: `self.0.fmt(f)` in `impl Display for WrappedIndex`
+/// calls `Display::fmt` without a `use`). And the traits the `use`s of a body's blocks bring (`use core::fmt::Write;`
+/// in rustc_demangle's `print_quoted_escaped_chars`), in scope in that block only: by the body's def and the block
+/// (`Facts::block_traits`, onto the flat body by `records::apply`), and by every def declared inside the block (an item
+/// of a block sees the block's `use`s), with its own items through the checker's walk up the parents.
+#[allow(clippy::type_complexity)]
 fn body_traits(
     dump: &Dump<'_>,
     w: &SWorld,
     uses: &facts_build::BlockUses,
     exported: &facts_build::Scopes,
-) -> concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> {
+) -> (concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>>) {
     let mut out: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>> = Default::default();
+    let mut blocks: concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<(u32, u32)>> = Default::default();
+    let push = |out: &mut concorde_ty::solve_cpu::tcx::FxMap<u32, Vec<u32>>, d: u32, t: u32| {
+        let v = out.entry(d).or_default();
+        if !v.contains(&t) {
+            v.push(t);
+        }
+    };
     for d in dump.defs.iter().filter(|d| d.kind == dk::TRAIT && d.parent != NONE) {
         let p = dump.defs[d.parent as usize];
         if matches!(p.kind, dk::FN | dk::ASSOC_FN) {
             out.entry(p.id).or_default().push(d.id);
         }
     }
-    let globbed = uses.globs.iter().flat_map(|&(o, c)| exported.get(&c).into_iter().flatten().map(move |&t| (o, t)));
-    for (o, t) in uses.traits.iter().copied().chain(globbed) {
-        let v = out.entry(o).or_default();
-        if !v.contains(&t) {
-            v.push(t);
+    let size = dump.c.parsed.ast.size.as_slice();
+    let globbed =
+        uses.globs.iter().flat_map(|&(o, b, c)| exported.get(&c).into_iter().flatten().map(move |&t| (o, b, t)));
+    for (o, blk, t) in uses.traits.iter().copied().chain(globbed) {
+        let v = blocks.entry(o).or_default();
+        if !v.contains(&(blk, t)) {
+            v.push((blk, t));
+        }
+        // The defs declared inside the block (defs are numbered in arena order) whose bodies the checker walks from.
+        let end = blk + size[blk as usize];
+        let (lo, hi) = (dump.defs.partition_point(|x| x.node <= blk), dump.defs.partition_point(|x| x.node < end));
+        for d in &dump.defs[lo..hi.max(lo)] {
+            if matches!(d.kind, dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC)
+            {
+                push(&mut out, d.id, t);
+            }
         }
     }
     for im in w.impls.iter().filter(|im| im.trait_def != NONE && im.def != NONE) {
-        let v = out.entry(im.def).or_default();
-        if !v.contains(&im.trait_def) {
-            v.push(im.trait_def);
-        }
+        push(&mut out, im.def, im.trait_def);
     }
-    out
+    (out, blocks)
 }
 
 /// Tuple-struct and tuple-variant constructors are functions: give their defs a fn-pointer type (the solver's

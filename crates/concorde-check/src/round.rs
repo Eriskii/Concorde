@@ -66,7 +66,12 @@ impl<'w> Chk<'w> {
             // Traits declared in this body or in the bodies around it (`trait SpecAdvanceBy` in `advance_by`).
             let mut o = def;
             for _ in 0..16 {
-                if o == NONE || !matches!(w.kind(o), dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT) {
+                if o == NONE
+                    || !matches!(
+                        w.kind(o),
+                        dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC
+                    )
+                {
                     break;
                 }
                 if let Some(ts) = f.body_traits.get(&o) {

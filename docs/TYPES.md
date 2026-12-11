@@ -420,6 +420,10 @@ answers the item rules see.
 19. **`Box<?T>` to `Box<dyn ..>` waits for `?T` in phase 0** (`fire_basic.rs`, `fire_coerce`): the unsizing used to be
    recorded at once and the object never gave the closure behind `?T` its signature
    (`Box::new(move |x| n + x)` as `Box<dyn FnOnce(i32) -> i32>` left `x` unknown).
+20. **`Box<[T; N]>` to `Box<[T]>` is an unsizing coercion, and `Box<?T>` to `Box<[U]>` / `Box<str>` waits for `?T`**
+   (`fire_basic.rs`, `fire_coerce`, `is_array_unsize_adt` and `waits_for_unsize_source`; was: only `dyn` targets
+   counted, so `let c: Box<[D]> = Box::new([a, b])` unified `Box::new`'s `T` with `[D]` or recorded no unsizing, and
+   the box's length was whatever the second word held). The element types unify, the other arguments too.
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

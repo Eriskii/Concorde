@@ -65,15 +65,22 @@ pub struct Env {
     pub clauses: Vec<Clause>,
 }
 
-/// The clauses of env `id` (see `Solver::envs`): a free function over the two tables, so callers keep their other
-/// fields borrowable.
+/// The clauses of env `id` (see `Solver::envs`): a free function over the two tables (the solver's `table`, its
+/// own additions), so callers keep their other fields borrowable.
 #[inline]
-pub(crate) fn env_clauses<'a>(w: &'a World, own: &'a [Env], id: u32) -> &'a [Clause] {
+pub(crate) fn env_clauses<'a>(table: &'a [Vec<Clause>], own: &'a [Env], id: u32) -> &'a [Clause] {
     match (id as usize).checked_sub(1) {
         None => &[],
-        Some(i) if i < w.envs.len() => &w.envs[i],
-        Some(i) => &own[i - w.envs.len()].clauses,
+        Some(i) if i < table.len() => &table[i],
+        Some(i) => &own[i - table.len()].clauses,
     }
+}
+
+/// Param envs computed ahead of time (`World::envs`, `World::env_of`): clause lists, and def -> index into them.
+#[derive(Clone, Copy)]
+pub struct EnvTable<'w> {
+    pub envs: &'w [Vec<Clause>],
+    pub env_of: &'w FxMap<u32, u32>,
 }
 
 /// The result of a root goal. `vars[k]` is the caller's variable that canonical variable `k` stands for.
@@ -88,6 +95,8 @@ pub struct Solution {
 pub struct Solver<'w> {
     pub tcx: Tcx,
     pub w: &'w World,
+    /// The envs computed ahead of time this solver reads (the world's, unless made `with_envs`).
+    pub(crate) table: EnvTable<'w>,
     pub cfg: Config,
     pub stats: Stats,
     pub(crate) nodes: Vec<Node>,
@@ -112,9 +121,16 @@ pub struct Solver<'w> {
 
 impl<'w> Solver<'w> {
     pub fn new(w: &'w World, tcx: Tcx) -> Solver<'w> {
+        Solver::with_envs(w, tcx, EnvTable { envs: &w.envs, env_of: &w.env_of })
+    }
+
+    /// A solver that reads `table` as the envs computed ahead of time instead of the world's (`tcx` must hold their
+    /// types): a table built while solvers without it already run.
+    pub fn with_envs(w: &'w World, tcx: Tcx, table: EnvTable<'w>) -> Solver<'w> {
         Solver {
             tcx,
             w,
+            table,
             cfg: Config::default(),
             stats: Stats::default(),
             nodes: Vec::new(),
@@ -137,6 +153,7 @@ impl<'w> Solver<'w> {
         Solver {
             tcx,
             w,
+            table: EnvTable { envs: &w.envs, env_of: &w.env_of },
             cfg: Config::default(),
             stats: Stats::default(),
             nodes: Vec::new(),
@@ -154,7 +171,7 @@ impl<'w> Solver<'w> {
 
     pub fn add_env(&mut self, clauses: Vec<Clause>) -> u32 {
         self.envs.push(Env { clauses });
-        (self.w.envs.len() + self.envs.len()) as u32
+        (self.table.envs.len() + self.envs.len()) as u32
     }
 
     /// Every goal created so far with its answer (debugging).

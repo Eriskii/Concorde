@@ -5,6 +5,14 @@
 //! `exec::finish_typed` (same order of imports; a chunk's map does not change once made), so the results are identical.
 //! Std hello on 16 threads: the import (about 7 ms) and the rewrite (about 7 ms) after the last chunk shrink to the
 //! last chunk's.
+//!
+//! The param env table can be built beside the check (`run_typed_beside` with an `EnvLater`, filled by
+//! `gpu::env::build_beside`): workers start on the caller's interner and build the envs they need themselves; at its
+//! next chunk, each worker that sees the table filled starts a solver on the table's interner (the caller's plus the
+//! envs' types) that reads the table. The import waits for the table and imports into a copy of the table's interner.
+//! A chunk's delta names its own prefix (`merge::Delta::base`), and the delta of a chunk checked before the table holds
+//! the env types it uses as new types, which the import finds in the destination: the same ids as if every chunk had
+//! been checked with the table, so the results and the interner are those of building the table first.
 
 use crate::ast::Body;
 use crate::cx::Lang;
@@ -15,8 +23,12 @@ use crate::stats::WaveStats;
 use crate::typed::TypedBody;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
+
+/// A param env table built beside the check: its interner (the caller's plus the envs' types) and the table, or
+/// `None` if building it failed.
+pub type EnvLater = OnceLock<Option<(Tcx, crate::gpu::env::EnvTable)>>;
 
 /// Checks `bodies` on `threads` workers (chunks of at most `max_nodes` nodes / `max_bodies` bodies, each worker with its
 /// own copy of `tcx`) and moves every result into `tcx`: chunk deltas are imported in chunk order (so the ids do not
@@ -31,6 +43,28 @@ pub fn run_typed(
     max_nodes: usize,
     max_bodies: usize,
 ) -> TypedRun {
+    let (r, new) = run_typed_beside(f, w, tcx, bodies, threads, max_nodes, max_bodies, None);
+    // The interner the workers read is replaced by the one the chunks were imported into; freeing it is left to a
+    // thread of its own.
+    let old = std::mem::replace(tcx, new);
+    std::thread::spawn(move || drop(old));
+    r
+}
+
+/// `run_typed` leaving `tcx` as it is: returns the interner the results are in (a copy of `tcx`, or of the env table's
+/// interner when `later` is given, with the chunks' types). With `later`, the table is filled meanwhile by another
+/// thread (see the module comment); it must be filled eventually, the import waits for it.
+#[allow(clippy::too_many_arguments)]
+pub fn run_typed_beside<'w>(
+    f: &'w Facts,
+    w: &'w World,
+    tcx: &'w Tcx,
+    bodies: Vec<Body>,
+    threads: usize,
+    max_nodes: usize,
+    max_bodies: usize,
+    later: Option<&'w EnvLater>,
+) -> (TypedRun, Tcx) {
     let lang = Lang::new(f);
     let cs = chunks(&bodies, max_nodes, max_bodies);
     let threads = threads.clamp(1, cs.len().max(1));
@@ -63,6 +97,8 @@ pub fn run_typed(
                         crate::gpu::t3probe::attach(s);
                     }
                     *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
+                    // The interner this worker's solver started from, and the env table it reads, if any.
+                    let mut on: (&Tcx, Option<concorde_ty::solve_cpu::EnvTable>) = (shared, None);
                     // Chunks are taken in order by whichever worker is free. A solver's caches carry over between its
                     // chunks, but its answers do not depend on what it saw before (`check --sweep`), so neither do the
                     // results.
@@ -71,8 +107,22 @@ pub fn run_typed(
                         if c >= cs.len() {
                             break;
                         }
+                        if on.1.is_none()
+                            && let Some(Some((t, table))) = later.and_then(|l| l.get())
+                        {
+                            let ts = Instant::now();
+                            let _span = concorde_cpu::trace::span("check: a solver with the env table");
+                            if let Some(s) = solver.as_mut() {
+                                crate::gpu::t3probe::collect(s);
+                            }
+                            let mut s = Solver::with_envs(w, t.clone(), table.view());
+                            crate::gpu::t3probe::attach(&mut s);
+                            solver = Some(s);
+                            on = (t, Some(table.view()));
+                            *setup.lock().unwrap() += ts.elapsed().as_secs_f64() * 1e3;
+                        }
                         let span = concorde_cpu::trace::span("check chunk");
-                        let out = check_chunk_cpu(f, w, shared, lang, bodies, &mut solver, &cs[c], panics);
+                        let out = check_chunk_cpu(f, w, on.0, on.1, lang, bodies, &mut solver, &cs[c], panics);
                         drop(span);
                         slots.lock().unwrap()[c] = Some(out);
                         ready.notify_all();
@@ -85,10 +135,18 @@ pub fn run_typed(
                 })
                 .expect("checker thread");
             }
-            // This thread: the import, chunk by chunk in order, into a copy of the interner the workers read.
+            // This thread: the import, chunk by chunk in order, into a copy of the interner the workers read (of the
+            // env table's, once it is filled).
+            let from = match later {
+                Some(l) => {
+                    let _span = concorde_cpu::trace::span("check: wait for the env table");
+                    l.wait().as_ref().map_or(shared, |(t, _)| t)
+                }
+                None => shared,
+            };
             let mut dst = {
                 let _span = concorde_cpu::trace::span("check: copy the interner for the import");
-                shared.clone()
+                from.clone()
             };
             let n_before = dst.ents.len() + dst.pool.len();
             let mut imp = Import::new(&mut dst, base, w.defs.len() as u32);
@@ -131,10 +189,6 @@ pub fn run_typed(
     };
     let t = Instant::now();
     let _span = concorde_cpu::trace::span("check: move the bodies in");
-    // The interner the workers read is replaced by the one the chunks were imported into; freeing it is left to a
-    // thread of its own.
-    let old = std::mem::replace(tcx, dst);
-    std::thread::spawn(move || drop(old));
     let typed: Vec<TypedBody> = typed
         .into_iter()
         .zip(bodies)
@@ -149,7 +203,7 @@ pub fn run_typed(
         .collect();
     fix_ms += t.elapsed().as_secs_f64() * 1e3;
     let setup_ms = *setup.lock().unwrap();
-    TypedRun {
+    let run = TypedRun {
         typed,
         verdicts,
         stats,
@@ -160,5 +214,6 @@ pub fn run_typed(
         panics: panics.load(Ordering::Relaxed),
         chunks: cs.len(),
         new_types,
-    }
+    };
+    (run, dst)
 }

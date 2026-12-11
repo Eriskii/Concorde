@@ -271,23 +271,26 @@ pub(crate) fn panicked(bodies: &[Body], i: usize) -> Part {
 }
 
 /// Checks chunk `idx` on the CPU; a chunk whose solver panics is retried body by body (each with a fresh solver).
+/// `tcx` is the interner `solver` started from (fresh solvers too: with `table` as their envs computed ahead of time
+/// when given, `Solver::with_envs`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_chunk_cpu<'w>(
     f: &'w Facts,
     w: &'w World,
     tcx: &Tcx,
+    table: Option<concorde_ty::solve_cpu::EnvTable<'w>>,
     lang: &'w Lang,
     bodies: &'w [Body],
     solver: &mut Option<Solver<'w>>,
     idx: &[usize],
     panics: &AtomicUsize,
 ) -> ChunkOut {
-    if let Some((p, s)) = attempt_typed(f, w, tcx, lang, bodies, solver, idx) {
+    if let Some((p, s)) = attempt_typed(f, w, tcx, table, lang, bodies, solver, idx) {
         return (vec![p], s);
     }
     let (mut parts, mut st) = (vec![], WaveStats::default());
     for &i in idx {
-        match attempt_typed(f, w, tcx, lang, bodies, solver, &[i]) {
+        match attempt_typed(f, w, tcx, table, lang, bodies, solver, &[i]) {
             Some((p, s)) => {
                 parts.push(p);
                 st.merge(&s);
@@ -301,17 +304,22 @@ pub(crate) fn check_chunk_cpu<'w>(
     (parts, st)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attempt_typed<'w>(
     f: &'w Facts,
     w: &'w World,
     tcx: &Tcx,
+    table: Option<concorde_ty::solve_cpu::EnvTable<'w>>,
     lang: &'w Lang,
     bodies: &'w [Body],
     solver: &mut Option<Solver<'w>>,
     idx: &[usize],
 ) -> Option<(Part, WaveStats)> {
     let refs: Vec<&Body> = idx.iter().map(|&i| &bodies[i]).collect();
-    let s = solver.take().unwrap_or_else(|| Solver::new(w, tcx.clone()));
+    let s = solver.take().unwrap_or_else(|| match table {
+        Some(t) => Solver::with_envs(w, tcx.clone(), t),
+        None => Solver::new(w, tcx.clone()),
+    });
     let base = Base::of(tcx);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut chk = Chk::new(f, w, s, lang, refs);
@@ -334,7 +342,7 @@ fn attempt_typed<'w>(
 
 /// `run_typed` imports each chunk beside the workers (`typed_run.rs`); `finish_typed` below is the import after the
 /// fact, for the GPU path.
-pub use crate::typed_run::run_typed;
+pub use crate::typed_run::{EnvLater, run_typed, run_typed_beside};
 
 /// Moves the chunks' results (in chunk order) into `tcx`: their deltas imported serially, the results rewritten in
 /// parallel on `threads` threads.

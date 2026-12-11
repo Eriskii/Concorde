@@ -139,7 +139,7 @@ pub struct Expander {
     pub crates: Vec<CrateInfo>,
     pub names: Names,
     pub expansions: Vec<Exp>,
-    pub exp_of: HashMap<u32, u32>,
+    pub exp_of: concorde_cpu::FxMap<u32, u32>,
     pub diags: Vec<Diag>,
     pub stats: Vec<RoundStats>,
     /// `format_args!` records; `E_FORMAT_ARGS` nodes index into it.
@@ -154,9 +154,9 @@ pub struct Expander {
     /// Repetition indices and counts of the deferred regions (`DeferKind::Rules::stack` points here).
     pub(crate) defer_stack: Vec<u32>,
     /// Deferred body -> token range of its materialized tokens (`{ .. }`).
-    pub(crate) materialized: HashMap<u32, (u32, u32)>,
+    pub(crate) materialized: concorde_cpu::FxMap<u32, (u32, u32)>,
     /// Body leaf -> root `FILE` of its parsed copy, and the macro invocations found inside parsed bodies.
-    pub body_root: HashMap<u32, u32>,
+    pub body_root: concorde_cpu::FxMap<u32, u32>,
     pub(crate) body_pending: Vec<u32>,
     /// Loaded files by start offset (for positions and `include!`).
     pub files: Vec<FileMeta>,
@@ -212,7 +212,7 @@ impl Expander {
             crates,
             names,
             expansions: vec![],
-            exp_of: HashMap::new(),
+            exp_of: Default::default(),
             diags: vec![],
             stats: vec![],
             formats: vec![],
@@ -222,8 +222,8 @@ impl Expander {
             last: LastExpand::default(),
             deferred: vec![],
             defer_stack: vec![],
-            materialized: HashMap::new(),
-            body_root: HashMap::new(),
+            materialized: Default::default(),
+            body_root: Default::default(),
             body_pending: vec![],
             files: vec![],
             root_crate,

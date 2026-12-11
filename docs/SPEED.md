@@ -354,7 +354,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    12 ms for the check. Speculative, very large.
 9. **The front's body step** (55 ms, mine): stage 11 ms (move the transcription of the 13,480 deferred template bodies
    into item expansion, where the GPU is busy and the CPU half idle), macro-output parse 8.6 ms in 13 dependent rounds,
-   builtins 4 ms serial. Speculative -15 ms.
+   builtins 4 ms serial. Speculative -15 ms. Seventh round: its serial parts cut, 50.3 -> 41.7 ms ("The front's body
+   step" below).
 10. **Small, mine:** session fill as `Arc`s made by the importer (4 ms), moving bodies into typed results (4 ms), the
     merge writing each shard's ops as soon as it is planned (3 ms), codegen of each shard as it is merged (5 ms).
 
@@ -614,6 +615,49 @@ large block's reservation (beyond 1.25x its high-water mark) and the cached free
 codegen runs (3.4 ms of system time on that thread); a thread that ends unmaps the untouched rest of its small-block
 chunk. `exitprobe.py`, 11 interleaved runs, load 4.7: teardown 20.6 ms before, 17.3 after (17.6 with the large-block
 trim alone; `CONCORDE_TRIM=0` / `CONCORDE_SMALL_TRIM=0` turn them off), external wall minus the total 25.0 -> 21.9.
+
+**Dead lowering state freed before the exit (seventh round, `cf735ae`).** A memory trace (`CONCORDE_MEM=1`,
+`memory.py`) had 369 MB of large heap blocks live at the end, 191 MB of them the lowering shards' (each shard's
+interner copy, 43 blocks, and its const evaluator's 8 MiB interpreter stacks, 13 blocks), and the shards' modules
+(Metal) left to the teardown too. A finished shard now hands its interner and const-eval scratch out of its context
+(`Grave`, `shards.rs`); after the merge they and the shards' modules are freed on a thread of its own at background
+QoS (`CONCORDE_LOWER_FREE_DEAD=0` leaves them), 1.6 ms of that thread beside codegen; the trim thread then also unmaps
+the freed blocks the large-block cache took (5.8 ms on its thread instead of 3.4). Live large blocks at the end 369 ->
+118 MB, `big` resident 431 -> 210 MB. `exitprobe.py`, 13 interleaved runs, load 6: teardown 20.8 -> 15.0 ms,
+external wall minus total 25.0 -> 19.0. The cost: codegen +0.7 ms at load 6-8 (both helper threads unmapping while
+codegen faults pages in; either alone +0.1-0.2), within the noise of the total (254.9 vs 254.3 ms, 15 runs).
+
+What is left at the end (resident): Metal 931 MB (the merged module, 558 MB mapped, in use until codegen ends; the
+front's and the tables' columns, which lowering reads), small-block chunks 399 MB, untagged 300 MB (the loader's
+columns the expander adopted), large blocks 210 MB.
+
+## The front's body step (seventh round)
+
+`CONCORDE_FRONT_ROUNDS=1` and trace spans (now inside staging, the early batch's assembly, the link and each macro
+round: `bodies: resolve / plan / commit / parse macro outputs / link macro outputs`). Std hello, load 3, before:
+
+| part | ms | of it |
+| --- | ---: | --- |
+| plan + stage | 8.5-9.5 | pieces 1.9 (serial), plan deferred 0.9, derived bodies 3.9 (generate, lex on 8 threads, serial intern), write 2.1 (25 of its 30 ms of CPU system time: page faults), record 0.4 |
+| parse (early batch + late pieces) | 13.6-14.5 | late pieces on the CPU twin 3.9-4.3 (56 ms CPU, 38 of it system), wait for the late GPU pieces 2.5-2.9, early batch 0.5, assemble 4.0-4.5 (piece ranges 1.5 serial, an error map of 53k entries built with nothing in it 1.8) |
+| link | 2.9-3.0 | roots 2.5 (serial scan of every new node, a binary search and a SipHash map insert per root), kill and scan 0.5 |
+| macro calls | 21.6-21.9 | 14 rounds; the first three 8.4, 5.8, 4.2: resolve 1.2 / 0.8 / 0.2 (serial), plan 0.9 / 0.5 / 0.1, commit 1.7 / 1.5 / 0.8 (serial), parse outputs 3.6 / 2.6 / 2.8 (262k / 131k / 84k tokens; about half of their CPU time is page faults), link 0.7 / 0.5 / 0.3 |
+| nested bodies (rounds 2-4) | 4.0 | |
+
+Changed (`6b1e21b`, byte-identical: every `CONCORDE_BODY_HASH` hash, the executable, with `CONCORDE_EARLY_PARSE=0`,
+`CONCORDE_STAGE_SERIAL=1`, `CONCORDE_BODY_PARSE=cpu` and 1 or 3 threads): the expander's per-node maps (`body_root`,
+`exp_of`, `materialized`) on an Fx hasher (`concorde_cpu::FxMap`; their users sort before iterating); the early
+batch's piece ranges found on the pool; the error map built only when there are errors; the roots of a body round and
+of a macro round's outputs found on the pool and given their piece by a cursor (`Piece`, a search only for a root out
+of order); the macro calls of a round resolved on the pool (`Found`). Pieces 1.9 -> 1.1 ms, assemble 4.5 -> 2.0,
+link roots 2.5 -> 1.0, resolve 1.2 -> 0.4. A/B (15 runs, load 3-4): front bodies 50.3 -> 41.7 ms, front 128.9 ->
+118.9, total 245.4 -> 237.4.
+
+Left, by size: the macro rounds' parses (about 10 ms, half of their CPU in page faults: the CPU parser maps fresh
+`PageBuf`s for every call and unmaps them after; recycling them, zeroed on a helper thread, or prefaulting each
+round's parse while the round commits, `Syn::prefault_job`, would cut that), the serial commits (about 5 ms: builtins
+and plan writes in node order; the parse of the first committed half could run while the second half commits), the
+late pieces' CPU parse (4 ms, two thirds system time), staging's derived bodies (4 ms) and write (2 ms, faults).
 
 ## Check and lower overlapped: design (SPEED item 6)
 

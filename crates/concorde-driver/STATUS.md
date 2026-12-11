@@ -43,6 +43,17 @@ trim, 17.3 with both, 17.6 with the large-block trim alone, 19.7 with both off; 
 M2 18/18, M3 9/9, the oracle 10,664 / 99.18% / 428. The tail from the last check chunk to lowering's round 0: 13.8 ->
 3.9 ms in a trace. A/B (15 runs, load 2.5-2.9): total 263.2 -> 252.0 ms, after the front 131.4 -> 121.6.
 
+**The front's body step** (`6b1e21b`; SPEED.md "The front's body step"): its serial parts cut (Fx maps for the
+expander's per-node maps, piece ranges and round roots found on the pool, macro calls resolved on the pool, no empty
+error map). Byte-identical (hashes and executable, also with `CONCORDE_EARLY_PARSE=0`, `CONCORDE_STAGE_SERIAL=1`,
+`CONCORDE_BODY_PARSE=cpu`, 1 and 3 threads); M1-M3 30/18/9; the oracle at baseline; concorde-expand's tests pass but
+`oracle_expansions` (it needs a `concorde-oracle` binary this machine does not have; the same without the change).
+A/B (15 runs, load 3-4): front bodies 50.3 -> 41.7 ms, total 245.4 -> 237.4.
+
+**Exit** (`cf735ae`; SPEED.md "Dead lowering state freed before the exit"): the shards' interners, const-eval scratch
+and modules freed on a background thread after the merge. Teardown 20.8 -> 15.0 ms (13 runs, load 6); codegen +0.7 ms
+at load 6-8. Byte-identical; M1-M3 30/18/9.
+
 ## Sixth round (2026-12-10 late night, "speed"): the exit measured; four changes written (verified and committed in the seventh)
 
 Stopped early by a GPU tripwire set at 23:26 by another agent's process (not cleared by 00:40); nothing of this round

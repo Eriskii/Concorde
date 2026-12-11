@@ -215,3 +215,41 @@ fn variadic_and_stack_args_cpu() {
     assert!(ok);
     assert_eq!(out, concorde_codegen::demos_call::expected());
 }
+
+/// `imports_count` of the chained-fixups header in a Mach-O file.
+fn chained_imports_count(file: &[u8]) -> u32 {
+    let rd = |o: usize| u32::from_le_bytes(file[o..o + 4].try_into().unwrap());
+    let mut off = 32;
+    for _ in 0..rd(16) {
+        if rd(off) == 0x8000_0034 {
+            return rd(rd(off + 8) as usize + 16);
+        }
+        off += rd(off + 4) as usize;
+    }
+    panic!("no LC_DYLD_CHAINED_FIXUPS");
+}
+
+/// Imports renamed after the fact to the same symbol (the driver binds every symbol libSystem lacks to `_abort`)
+/// share one import-table entry: dyld looks up each entry at launch, so thousands of copies cost milliseconds of
+/// startup. The GOT keeps one slot per import (two pages here) and the call through a renamed slot still works.
+#[test]
+fn duplicate_import_names_bound_once() {
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let mut m = demos::hello(&ctx).unwrap();
+    assert_eq!(m.imports, ["_write"]);
+    m.imports[0] = "_abort".into();
+    for i in 0..3000 {
+        m.imports.push(if i == 2500 { "_write".into() } else { "_abort".into() });
+    }
+    // The call goes through slot 2501, the second name of the table.
+    let call = m.ops().iter().position(|op| op.code == concorde_codegen::opcodes::OP_CALLEXT).unwrap();
+    m.ops.as_mut_slice()[call].a = 2501;
+    let (path, bytes) = both(&ctx, &be, &cpu, &m, "dup_imports").expect("compiles");
+    assert_eq!(chained_imports_count(&bytes), 2);
+    assert!(codesign_ok(&path));
+    let (ok, out) = run(&path);
+    assert!(ok, "dup_imports: exit");
+    assert_eq!(out, "Hello, world!\n");
+}

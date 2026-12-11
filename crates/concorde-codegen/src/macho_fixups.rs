@@ -10,6 +10,32 @@ use crate::ir::{ModuleBuf, RelocTarget};
 pub const PAGE: u32 = 0x4000;
 pub const TLV_DESC: u32 = 24;
 
+/// The chained-fixup import table: each distinct symbol once, in order of first use, and the table entry (bind
+/// ordinal) of every import. `ModuleBuf::import` already returns one id per name, but a caller may rename imports
+/// afterwards (the driver binds every symbol libSystem lacks to `_abort`, often thousands of them); dyld looks up
+/// every table entry at launch, so the table must not repeat a name.
+pub struct ImportTable<'a> {
+    pub names: Vec<&'a str>,
+    /// Bind ordinal of each import (indexed like `ModuleBuf::imports`, which is also the GOT slot).
+    pub ordinal: Vec<u32>,
+}
+
+pub fn import_table(m: &ModuleBuf) -> ImportTable<'_> {
+    let mut first: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut names = Vec::new();
+    let ordinal = m
+        .imports
+        .iter()
+        .map(|s| {
+            *first.entry(s.as_str()).or_insert_with(|| {
+                names.push(s.as_str());
+                names.len() as u32 - 1
+            })
+        })
+        .collect();
+    ImportTable { names, ordinal }
+}
+
 pub struct DataPlan {
     /// The data image (including zeroed bss), `total` bytes; bind entries are final, rebase slots are zero.
     pub bytes: Vec<u8>,
@@ -49,7 +75,8 @@ pub fn plan_data(m: &ModuleBuf) -> DataPlan {
     fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));
     fx.sort();
     assert!(fx.windows(2).all(|w| w[1].0 >= w[0].0 + 8), "overlapping fixups in the data image");
-    let tlv_import = m.imports.iter().position(|s| s == "__tlv_bootstrap").unwrap_or(0) as u64;
+    let tlv_import =
+        m.imports.iter().position(|s| s == "__tlv_bootstrap").map_or(0, |i| import_table(m).ordinal[i]) as u64;
     let tls_base = if m.tdata.is_empty() { tbss_off } else { tdata_off };
     let pages = total.max(1).div_ceil(PAGE) as usize;
     let mut page_start = vec![0xFFFFu16; pages];

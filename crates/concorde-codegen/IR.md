@@ -187,7 +187,8 @@ immediates, a rule evaluated on the op (`RULE_B12`).
 ```
 __PAGEZERO    4 GiB
 __TEXT        file 0, 16 KiB-aligned: header + load commands, __text (all code), __const (rodata)
-__DATA_CONST  __got (one chained-fixup bind per import), in whole 16 KiB pages (one chain per page; at least one page)
+__DATA_CONST  __got (one chained-fixup bind per import), in whole 16 KiB pages (one chain per page; at least one page);
+              the binds name entries of a deduplicated import table (each symbol once, see "Launch reliability")
 __DATA        >= 16 KiB: __data (initialized writable statics), __thread_vars, __thread_data, __thread_bss
 __LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (CodeDirectory v0x20400, SHA-256,
               4 KiB pages, linker-signed flag, no requirements)
@@ -201,6 +202,75 @@ __LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (Co
 
 Everything that depends on the code size is computed on the GPU (`cg_layout`) and patched into a
 position-independent template (`cg_image_patch`, `cg_image_copy`); see `src/macho.rs`.
+
+## Launch reliability
+
+**Import table.** dyld resolves every entry of the chained-fixup import table at launch (one symbol lookup through
+libSystem and its re-exports, about 1 us each), not every GOT slot. `macho_fixups::import_table` lists each
+distinct name once; GOT slot `i` (import id `i`, which `CallExt` addresses) binds `ordinal[i]`. Names repeat when
+a caller renames imports after lowering: the driver binds every symbol libSystem lacks to `_abort`. Builds from
+early December had 2282 such slots out of 2311 (today: 8 of 38 in an M1 program, 30 of 279 in the std hello). 3,000 duplicate entries cost 3.0 ms of
+user CPU per launch: 3.7-3.8 ms against 0.72-0.78 ms with the table deduplicated, and 0.7 ms for a rustc no-op
+(`cpu_twin::duplicate_import_names_bound_once` builds that module).
+
+**Crashes under load (investigated 2026-12-10).** Executables, ours and rustc's alike, sometimes died at start-up
+with SIGSEGV, SIGBUS or SIGABRT (SIGILL/SIGTRAP when the stray `pc` happens to be mapped), and their own signal
+handlers never ran. The cause is not in the Mach-O. The ErisMacShell daemon (root; `apps/ErisMacShell`, injector
+in `libs/ErisMacInjectLib`) injects its payload into every process that looks like an AppKit app, and Command Line
+Tools' Python is one (`com.apple.python3`, `Python.app`); other framework Pythons are `org.python.python`.
+`subprocess.run` forks a `Python.app` child, which then execs the program. The daemon maps the payload into the
+child (`inject::load`), then starts a separate helper process (`eris-inject-thread`) that calls `task_for_pid`
+again and `thread_create_running` at the payload's entry, with the stack it allocated. When the exec happens in
+between, that thread starts in the new image at an address that is no longer mapped, with every register zero but
+`pc` and `sp` (`sp` ends in `0xff00`: the helper's stack top). Its fault kills the process, and no handler can run
+because `sp` is invalid as well. If libSystem's initializer runs first, `_objc_init` sees the extra thread and calls
+`_objc_fatal` (SIGABRT). The daemon logs `loading into com.apple.python3 (pid N) failed: starting the thread
+failed: eris-inject-thread: read thread state: (ipc/send) invalid destination port` in
+`/Library/Logs/erismacshell.log` for each crashed pid. Launches that never create a `Python.app` process never
+crashed: shell loops, a C `posix_spawn` loop, a C `fork`/`execve` loop, Rust's `Command`.
+
+Our binaries crashed more often only because they lived longer in dyld: the thread has to land while the new image
+is alive. Measured with Python's `subprocess.run(capture_output=True)`, the binaries interleaved, 20 minutes,
+14,914 launches each, on a busy machine (8 `yes` loops, other agents, memory pressure level 2); crashes are
+SIGSEGV + SIGBUS + SIGABRT + SIGTRAP, SIGKILLs (3, unexplained) left out:
+
+| executables | import table | crashes | rate |
+|---|---|---|---|
+| ours, before: the 3,000-duplicate test module, a `no_std` no-op and an M1-style program built at 17:30 | 2,311-3,001 entries | 73 of 44,742 | 0.163% |
+| ours, after: the same three built with the fix | 2-33 entries | 26 of 44,742 | 0.058% |
+| rustc/ld64 builds of the no-op and the M1-style program | | 17 of 29,828 | 0.057% |
+
+Before against after: p = 1e-6 (one-sided binomial on the 99 crashes); the test module alone, where only the table
+differs: 23 against 11 (p = 0.03); after against rustc: no difference. (The other two "before" builds also predate
+today's lowering, which leaves far fewer symbols unresolved.) Other launchers, same day: 41,500 `posix_spawn` launches (34,000 of ours, many with 2311 entries), 3,000 C
+`fork`/`execve`, 4,000 from zsh and bash: no crash. A second Python run (7 minutes) launched each program both
+ways in turn: with the default fork, 24, 24 and 4 crashes in 8,523 launches (the 2311- and 3001-entry builds, a
+rustc no-op); with `close_fds=False`, which makes `subprocess` use `posix_spawn`, none in 3 x 8,523.
+
+How it was found, without a debugger: a launcher that registers itself as the child's exception handler
+(`posix_spawnattr_setexceptionports_np`, or `task_set_exception_ports` on itself, which children inherit across
+fork and exec) and logs per crash the registers, `far`/`esr`, the region map (`mach_vm_region` +
+`proc_regionfilename`), every thread's `pc`/`sp` and the code bytes against the file; and a `preexec_fn` in the
+forked Python child that waits 30 ms before exec and dumps any thread other than its own with the strings of the
+region it runs in (they named `liberismacshell.dylib`). `~/Library/Logs/DiagnosticReports` had no reports for
+these crashes: ReportCrash wrote nothing on this machine after 04:42 that day.
+
+Consequences: any Python harness (`run_m1.py`, the agents' scripts) can see a signal from any process it starts,
+`rustc` and `concorde` included. The fix belongs in the injector: suspend the task and check that the payload is
+still mapped at the thread's `pc` before `thread_create_running`, or skip `Python.app`. A harness can avoid it by
+spawning with `posix_spawn` (`subprocess.run(..., close_fds=False)` takes that path on macOS), which never creates
+a `Python.app` child.
+
+**Header audit against ld64** (std hello, both linkers): segments 16 KiB-aligned in file and memory, protections
+equal (`__TEXT` r-x, `__DATA_CONST` rw with `SG_READ_ONLY`, `__DATA` rw, `__LINKEDIT` r), no segment's file size
+past the end of the file, `vmsize == filesize` for the data segments (no zero fill), chained fixups parse
+(`dyld_info -fixups`), chains end at page boundaries, every 4 KiB page up to the signature hashed and verified
+(`codesign --verify`), CodeDirectory fields the same as ld64's linker signature (v0x20400, flags adhoc|linker-signed,
+SHA-256, exec segment flags `MAIN_BINARY`; ld64 puts the `__text` size in `execSegLimit`, we put the `__TEXT` size),
+`LC_MAIN` stack size 0 (default 8 MiB), entry 4-aligned, the file written with `write` by the CPU back end (no
+mmap in the driver's path, nothing written after hashing). Still different from ld64 and not involved: one fixed
+`LC_UUID` for every executable (`ConcordeCodegen0`), no `LC_SOURCE_VERSION`, `LC_FUNCTION_STARTS`,
+`LC_DATA_IN_CODE` or export trie, and `minos`/`sdk` 14.0.
 
 ## What the full language still needs
 

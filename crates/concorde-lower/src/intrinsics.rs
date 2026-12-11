@@ -152,6 +152,21 @@ impl Fx<'_, '_, '_> {
                 let r = self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap();
                 Ok(V::Sc(r, TY_I32))
             }
+            // `raw_eq::<T>(a, b)`: the bytes of two values compared (`[u8; N] == [u8; N]`).
+            "raw_eq" => {
+                let tl = self.tl(targs[0])?;
+                if tl.size == 0 {
+                    return Ok(V::Sc(self.konst(TY_I8, 1), TY_I8));
+                }
+                let (a, b) = (sc(self, 0)?, sc(self, 1)?);
+                let n = self.konst(TY_I64, tl.size as u64);
+                let imp = self.b.m.import("_memcmp");
+                let r = self.b.call_ext(imp, &[(TY_PTR, a), (TY_PTR, b), (TY_I64, n)], Some(TY_I32)).unwrap();
+                let z = self.konst(TY_I32, 0);
+                let d = self.tmp(TY_I8);
+                self.b.bin(OP_ICMP_EQ, TY_I32, d, r, z);
+                Ok(V::Sc(d, TY_I8))
+            }
             "write_bytes" => {
                 let tl = self.tl(targs[0])?;
                 let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);

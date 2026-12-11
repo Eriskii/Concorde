@@ -231,7 +231,7 @@ type the oracle's mono items use. Add it.
   matched an empty slot. The bytes are stored on every run (the same each time); evaluating them at compile time into
   rodata is the better form.
 - **NEON:** `simd_splat`, `simd_extract`/`_dyn`, `simd_insert`/`_dyn`, `simd_neg`, `simd_select`, `simd_shuffle` and
-  integer `simd_cast`/`simd_as` (`simd.rs`).
+  integer `simd_cast`/`simd_as` (`simd.rs`). The `raw_eq` intrinsic (`memcmp` of the two values) for array equality.
 - **A part moved out of a temporary** (`drop.rs`, `note_move_at`): the temporary's drop drops the other fields only
   (`self.remove(bucket).0` in hashbrown dropped the returned `String` along with the tuple).
 - **Builtin `Fn*` impls in vtables and direct calls** (`item.rs`, `lower_once_shim`, instance kind `ONCE`; `call.rs`,

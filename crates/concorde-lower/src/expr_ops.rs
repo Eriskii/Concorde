@@ -7,6 +7,7 @@ use crate::place::tsize;
 use concorde_check::ast::k;
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
+use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 
 /// `(IR type, signed)` of an integer-like Rust type; bool, char and pointers count as unsigned.
@@ -291,6 +292,9 @@ impl Fx<'_, '_, '_> {
 
     pub fn assign(&mut self, n: u32) -> R<V> {
         let kids = self.kids(n);
+        if self.is_assignee_pattern(kids[0]) {
+            return self.destructure_assign(kids[0], kids[1]);
+        }
         let (v, t) = self.expr_t(kids[1])?;
         let tl = self.tl(t)?;
         let (pl, pt) = self.place_adj(kids[0])?;
@@ -300,6 +304,124 @@ impl Fx<'_, '_, '_> {
         self.store_v(pl, v, &tl);
         self.set_flag_for(kids[0]);
         Ok(V::Zst)
+    }
+
+    /// Whether an assignment target destructures (`(a, b) = ..`, `[x, _] = ..`, `S { f, .. } = ..`, `T(a, b) = ..`).
+    fn is_assignee_pattern(&self, lhs: u32) -> bool {
+        match self.nk(lhs) {
+            k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER => true,
+            k::E_PAREN => self.is_assignee_pattern(self.kids(lhs)[0]),
+            _ => false,
+        }
+    }
+
+    /// A destructuring assignment, rustc's desugaring `{ let (lhs0, lhs1) = rhs; a = lhs0; b = lhs1; }`: the right
+    /// side into a temporary, then each target assigned (old value dropped) from its part, left to right; parts that
+    /// `_` leaves are dropped after the assignments.
+    fn destructure_assign(&mut self, lhs: u32, rhs: u32) -> R<V> {
+        let (v, t) = self.expr_t(rhs)?;
+        let tl = self.tl(t)?;
+        let tp = self.obj(tl.size, tl.align);
+        self.store_v(tp, v, &tl);
+        let mut left = vec![];
+        self.destructure(lhs, tp, t, &mut left)?;
+        for (pl, ty) in left {
+            self.drop_value(pl, ty)?;
+        }
+        Ok(V::Zst)
+    }
+
+    fn destructure(&mut self, lhs: u32, pl: Pl, t: u32, left: &mut Vec<(Pl, u32)>) -> R<()> {
+        match self.nk(lhs) {
+            k::E_PAREN => self.destructure(self.kids(lhs)[0], pl, t, left),
+            k::E_INFER => {
+                if self.cx.needs_drop(t) {
+                    left.push((pl, t));
+                }
+                Ok(())
+            }
+            k::E_TUPLE => {
+                let ftys = self.field_tys(t, 0)?;
+                let kids = self.kids(lhs);
+                if kids.len() != ftys.len() {
+                    return Err("`..` in a tuple assignee".into());
+                }
+                for (i, c) in kids.into_iter().enumerate() {
+                    let fp = self.field_pl(pl, t, 0, i)?;
+                    self.destructure(c, fp, ftys[i], left)?;
+                }
+                Ok(())
+            }
+            k::E_ARRAY => {
+                let (et, len) = self.array_parts(t)?;
+                let kids = self.kids(lhs);
+                if kids.len() as u64 != len {
+                    return Err("`..` in an array assignee".into());
+                }
+                let es = self.tl(et)?.size;
+                for (i, c) in kids.into_iter().enumerate() {
+                    self.destructure(c, pl.at(i as u32 * es), et, left)?;
+                }
+                Ok(())
+            }
+            k::E_CALL | k::E_STRUCT => {
+                let kids = self.kids(lhs);
+                let r = self.tb.body.res[kids[0] as usize];
+                let def = match res::class(r) {
+                    res::DEF if matches!(self.cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT) => res::payload(r),
+                    _ => self.cx.ent(t)[1],
+                };
+                let vi = self.variant_of_def(def);
+                let ftys = self.field_tys(t, vi)?;
+                let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+                let mut given = vec![false; ftys.len()];
+                for (j, &c) in kids[1..].iter().enumerate() {
+                    let (fi, target) = if self.nk(lhs) == k::E_CALL {
+                        (j, c)
+                    } else if self.nk(c) == k::E_FIELD_INIT {
+                        let name = self.tb.body.payload[c as usize];
+                        let fi = fields
+                            .iter()
+                            .position(|&f| self.cx.w.defs[f as usize].name == name)
+                            .ok_or("unknown field in a struct assignee")?;
+                        // A shorthand field (`S { x } = ..`) assigns the place `x` itself.
+                        let target = self.kids(c).first().copied().unwrap_or(c);
+                        (fi, target)
+                    } else {
+                        // `S { .., }`'s rest: the fields not named stay in the temporary.
+                        continue;
+                    };
+                    let fp = self.field_pl(pl, t, vi, fi)?;
+                    *given.get_mut(fi).ok_or("field out of range in an assignee")? = true;
+                    if target == c && self.nk(c) == k::E_FIELD_INIT {
+                        self.assign_part(c, fp, ftys[fi])?;
+                    } else {
+                        self.destructure(target, fp, ftys[fi], left)?;
+                    }
+                }
+                for (fi, g) in given.into_iter().enumerate() {
+                    if !g && self.cx.needs_drop(ftys[fi]) {
+                        let fp = self.field_pl(pl, t, vi, fi)?;
+                        left.push((fp, ftys[fi]));
+                    }
+                }
+                Ok(())
+            }
+            _ => self.assign_part(lhs, pl, t),
+        }
+    }
+
+    /// `target = <the part at pl>`: moves the part out of the temporary into the place `target` names.
+    fn assign_part(&mut self, target: u32, pl: Pl, t: u32) -> R<()> {
+        let tl = self.tl(t)?;
+        let v = self.load_v(pl, &tl);
+        let (dpl, dt) = self.place_adj(target)?;
+        if self.cx.needs_drop(dt) {
+            self.drop_assigned(target, dpl, dt)?;
+        }
+        self.store_v(dpl, v, &tl);
+        self.set_flag_for(target);
+        Ok(())
     }
 
     pub fn assign_op(&mut self, n: u32) -> R<V> {

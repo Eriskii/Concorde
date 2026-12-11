@@ -19,6 +19,9 @@ impl Fx<'_, '_, '_> {
         if let Some(op) = name.strip_prefix("atomic_") {
             return self.atomic(op, &vals, ret);
         }
+        if let Some(v) = self.float_libcall(name, &vals)? {
+            return Ok(v);
+        }
         let rtl = self.tl(ret)?;
         let sc = |s: &mut Self, i: usize| -> R<concorde_codegen::ir::Slot> {
             let (v, t) = vals[i];
@@ -426,6 +429,50 @@ impl Fx<'_, '_, '_> {
                 Err(format!("intrinsic `{name}` is not supported yet"))
             }
         }
+    }
+
+    /// The `f32`/`f64` intrinsics without a fallback body, as the libSystem calls LLVM makes of them on this target:
+    /// libm's `sqrt`, `fma`, `floor`, `ceil`, `trunc`, `round`, `rint` (ties to even, the default rounding mode) and
+    /// compiler-rt's `__powidf2`/`__powisf2` (in libSystem).
+    fn float_libcall(&mut self, name: &str, vals: &[(V, u32)]) -> R<Option<V>> {
+        let (base, fty) = match name.strip_suffix("f64") {
+            Some(b) => (b, TY_F64),
+            None => match name.strip_suffix("f32") {
+                Some(b) => (b, TY_F32),
+                None => return Ok(None),
+            },
+        };
+        let c = match base.trim_end_matches('_') {
+            "sqrt" => "sqrt",
+            "fma" => "fma",
+            "floor" => "floor",
+            "ceil" => "ceil",
+            "trunc" => "trunc",
+            "round" => "round",
+            "round_ties_even" => "rint",
+            "powi" => {
+                let imp = self.b.m.import(if fty == TY_F64 { "___powidf2" } else { "___powisf2" });
+                let x = self.sc(vals[0].0, fty)?;
+                let n = self.sc(vals[1].0, TY_I32)?;
+                self.b.op(OP_ARGF, fty, 0, 0, x, 0);
+                self.b.op(OP_ARG, TY_I32, 0, 0, n, 0);
+                self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                let d = self.tmp(fty);
+                self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
+                return Ok(Some(V::Sc(d, fty)));
+            }
+            _ => return Ok(None),
+        };
+        let sym = format!("_{c}{}", if fty == TY_F32 { "f" } else { "" });
+        let imp = self.b.m.import(&sym);
+        for (i, &(v, _)) in vals.iter().enumerate() {
+            let s = self.sc(v, fty)?;
+            self.b.op(OP_ARGF, fty, i as u16, 0, s, 0);
+        }
+        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        let d = self.tmp(fty);
+        self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
+        Ok(Some(V::Sc(d, fty)))
     }
 
     /// `core::intrinsics::atomic_*`: every ordering is lowered as sequentially consistent (stronger than asked, the

@@ -138,7 +138,17 @@ impl Fx<'_, '_, '_> {
                 k::B_SUB => OP_FSUB,
                 k::B_MUL => OP_FMUL,
                 k::B_DIV => OP_FDIV,
-                _ => return Err("float remainder is not supported yet".into()),
+                // `%` is C's `fmod` (LLVM's `frem`).
+                k::B_REM => {
+                    let imp = self.b.m.import(if fty == TY_F32 { "_fmodf" } else { "_fmod" });
+                    self.b.op(OP_ARGF, fty, 0, 0, l, 0);
+                    self.b.op(OP_ARGF, fty, 1, 0, r, 0);
+                    self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+                    let d = self.tmp(fty);
+                    self.b.op(OP_RETVALF, fty, 0, d, 0, 0);
+                    return Ok(V::Sc(d, fty));
+                }
+                _ => return Err("float operator".into()),
             };
             let d = self.tmp(fty);
             self.b.bin(code, fty, d, l, r);

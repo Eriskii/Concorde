@@ -1,24 +1,28 @@
 //! Lowering on several threads, in rounds. Every function is lowered once, by one of `Opts::shards` shards, and the
 //! output is the same on every run and for any thread count (it depends on the shard count).
 //!
-//! Each shard has its own lowering state, copied (in its thread) from the starting state (`main` and the
-//! `#[panic_handler]` declared, nothing lowered: instance table, worklist, interner, ADT table) with fresh caches, and
-//! its own copy of the module. Round 0: the roots are cut into blocks of consecutive roots, dealt to the shards by
-//! weight (`partition`), and shard 0 also takes the starting worklist (what the entry calls). A shard lowers what it is
-//! dealt; a root another shard owns is only declared (the merge sends its references to the owner's copy), and so is
-//! every instance it is the first in its shard to need (a generic instance, closure, drop glue, shim): it asks for it.
-//! After each round the driver's thread collects the asks of every shard in shard order, keeps the instances no
-//! earlier round dealt (one per canonical key, `canon.rs`), and deals them by weight, largest first, each to the least
-//! loaded shard: the next round. A shard dealt an instance it asked for lowers its own declaration; another reads the
-//! key back from its canonical form into its own interner (`canon::decanon`). An instance without a canonical form
-//! (rare kinds) is lowered by the shard that asked, at once. Rounds go on until no shard asks for anything new.
+//! Each shard has its own lowering state, copied from the starting state (`main` and the `#[panic_handler]` declared,
+//! nothing lowered: instance table, worklist, interner; the ADT table is shared) with fresh caches, and its own copy of
+//! the module. Round 0: the roots are cut into blocks of consecutive roots, dealt to the shards by weight
+//! (`partition`), and shard 0 also takes the starting worklist (what the entry calls). A shard lowers what it is dealt;
+//! a root another shard owns is only declared (the merge sends its references to the owner's copy), and so is every
+//! instance it is the first in its shard to need (a generic instance, closure, drop glue, shim): it asks for it. After
+//! each round the driver's thread collects the asks of every shard in shard order, keeps the instances no earlier round
+//! dealt (one per canonical key, `canon.rs`), and deals them by weight, largest first, each to the least loaded shard:
+//! the next round. A shard dealt an instance it asked for lowers its own declaration; another reads the key back from
+//! its canonical form into its own interner (`canon::decanon`). An instance without a canonical form (rare kinds) is
+//! lowered by the shard that asked, at once. Rounds go on until no shard asks for anything new.
 //!
-//! `merge.rs` then lays the shards' modules out after the base in shard order; every reference to a function a shard
-//! only declared goes to the copy of the shard that lowered it. What `main` reaches (the stubs among it, and the
-//! statics initialized before `main`, in phase A's order) comes from replaying the shards' reference logs from the entry
-//! (`refs.rs`).
+//! A shard is not tied to a thread: each round is one task per shard, taken by whichever of `Opts::threads` threads is
+//! free, the shards expected to take longest first, and the shard's state moves to that thread. There may be more shards
+//! than threads, which evens out the rounds without changing the output.
 //!
-//! What shards share is read-only during the rounds: facts, solver world, dump, expander arena, typed bodies.
+//! `merge.rs` then lays the shards' modules out after the base in shard order (each planned as soon as it and every
+//! earlier one have finished); every reference to a function a shard only declared goes to the copy of the shard that
+//! lowered it. What `main` reaches (the stubs among it, and the statics initialized before `main`, in phase A's order)
+//! comes from replaying the shards' reference logs from the entry (`refs.rs`).
+//!
+//! What shards share is read-only during the rounds: facts, solver world, dump, expander arena, typed bodies, ADT table.
 
 use crate::R;
 use crate::canon::{Prefix, canon_key, decanon};
@@ -26,24 +30,25 @@ use crate::cx::Cx;
 use crate::inst::{Key, kind};
 use crate::merge::{self, Appendix, Base, FnRec, Merger, Shift};
 use crate::refs::{Refs, ShardLog};
-use crate::worklist::{Drain, Opts, Stats, Stub, describe, is_user};
+use crate::worklist::{Drain, Opts, Stats, Stub, What, is_user, what_of};
 use concorde_check::facts::Facts;
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::cpu::StencilCheck;
-use concorde_codegen::ir::{Caps, FuncId, ModuleBuf};
+use concorde_codegen::ir::{Caps, FuncId, ModuleBuf, Op};
 use concorde_cpu::trace;
 use concorde_layout::{AdtTable, HeaderCx, LayoutCx};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Tcx, World};
-use std::collections::HashMap;
-use std::sync::{Condvar, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 /// The starting state, which every shard copies (in its own thread).
 struct Phase<'a> {
     tcx: &'a Tcx,
-    table: &'a AdtTable,
+    table: &'a Arc<AdtTable>,
     fids: &'a FxMap<Key, FuncId>,
     queue: &'a [Key],
     strs: &'a HashMap<Vec<u8>, u32>,
@@ -80,8 +85,8 @@ struct Job<'a> {
 // the device allocates from any thread).
 unsafe impl Send for Job<'_> {}
 
-/// Names and user flags of functions, by function id.
-type Names = Vec<(u32, String, bool)>;
+/// What functions are (to name them) and their user flags, by function id.
+type Names = Vec<(u32, What, bool)>;
 
 /// What a shard is dealt for a round: one of its own asks of the last round (by index), or an instance another shard
 /// asked for (its canonical form).
@@ -97,10 +102,14 @@ struct Ask {
     form: Vec<u32>,
 }
 
-/// A shard's answer to a round: its asks, and the function ids it declared for the round's `Deal::Form`s, in order.
+/// A shard's answer to a round: its asks, the function ids it declared for the round's `Deal::Form`s, in order, and
+/// the ops and blocks its module has past the base so far.
+#[derive(Default)]
 struct Asks {
     asks: Vec<Ask>,
     declared: Vec<u32>,
+    ops: usize,
+    blocks: usize,
 }
 
 fn form_hash(f: &[u32]) -> u64 {
@@ -113,7 +122,7 @@ fn form_hash(f: &[u32]) -> u64 {
     h.finish()
 }
 
-/// One shard's state across the rounds; it stays in the thread that made it.
+/// One shard's state across the rounds (moved between threads only as a whole, `Parked`).
 struct Shard<'a> {
     index: u32,
     cx: Cx<'a>,
@@ -154,7 +163,7 @@ struct Out {
 unsafe impl Send for Out {}
 
 /// Roots per block of `partition` (`CONCORDE_LOWER_BLOCK` overrides; 0 = one contiguous range per shard).
-const BLOCK: usize = 256;
+const BLOCK: usize = 64;
 
 /// The roots cut into blocks of `BLOCK` consecutive roots, each block dealt to the shard with the least weight so far
 /// (the lowest index on a tie; the weights computed on `threads` threads), so every shard gets a share of every region of
@@ -193,8 +202,8 @@ fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize,
     out
 }
 
-/// A lowering context started from the state `ph`: copies of the instance table, worklist, statics, vtables, strings,
-/// interner and ADT table, with fresh caches.
+/// A lowering context started from the state `ph`: copies of the instance table, worklist, statics, vtables, strings and
+/// interner, the ADT table shared, with fresh caches.
 fn start_cx<'a>(
     f: &'a Facts,
     w: &'a World,
@@ -204,7 +213,11 @@ fn start_cx<'a>(
     ph: &Phase<'_>,
     owners: Option<(&'a FxMap<u32, u32>, u32)>,
 ) -> Cx<'a> {
-    let hcx = HeaderCx::with_table(dump, w, ph.tcx.clone(), ph.table.clone());
+    let tcx = {
+        let _s = trace::span("lower: shard setup: interner");
+        ph.tcx.clone()
+    };
+    let hcx = HeaderCx::with_table(dump, w, tcx, ph.table.clone());
     Cx {
         f,
         w,
@@ -365,7 +378,12 @@ impl<'a> Shard<'a> {
         self.ms += ms;
         let slow = std::mem::take(&mut self.dr.slow);
         self.trace.push((ms, self.st.spans.len() - n0, slow.0, slow.1));
-        Ok(Asks { asks: forms, declared })
+        Ok(Asks {
+            asks: forms,
+            declared,
+            ops: self.m.n_ops - self.base.ops,
+            blocks: self.m.n_blocks - self.base.blocks,
+        })
     }
 
     /// The shard's module and what the merge and the replay need: its functions in the order it lowered them (then
@@ -397,7 +415,7 @@ impl<'a> Shard<'a> {
         let tcx = &cx.lc.tcx.solver.tcx;
         for (k, f) in cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
             if lowered[f.0 as usize] {
-                names.push((f.0, describe(cx, k), is_user(cx, k)));
+                names.push((f.0, what_of(cx, k), is_user(cx, k)));
                 if self.free_fns.contains_key(&f.0) {
                     free_keys.insert(f.0, canon_key(tcx, self.prefix, k));
                 }
@@ -505,7 +523,7 @@ fn deal(
     led: &mut Ledger,
     free_below: usize,
     weight: impl Fn(&[u32]) -> usize,
-) -> (Vec<Vec<Deal>>, bool) {
+) -> (Vec<Vec<Deal>>, bool, Vec<usize>) {
     let n = asks.len();
     if led.of.len() < n {
         led.of.resize_with(n, FxMap::default);
@@ -521,17 +539,21 @@ fn deal(
     let new = asks.iter().flat_map(|a| &a.asks).filter(|a| led.find(a.hash, &a.form).is_none()).count();
     if new < free_below {
         let mut out: Vec<Vec<Deal>> = (0..n).map(|_| vec![]).collect();
+        let mut load = vec![0usize; n];
         for (s, a) in asks.iter().enumerate() {
             for (i, ask) in a.asks.iter().enumerate() {
                 match led.find(ask.hash, &ask.form) {
                     Some(g) => {
                         led.of[s].insert(ask.fid, g);
                     }
-                    None => out[s].push(Deal::Own(i as u32)),
+                    None => {
+                        out[s].push(Deal::Own(i as u32));
+                        load[s] += weight(&ask.form);
+                    }
                 }
             }
         }
-        return (out, true);
+        return (out, true, load);
     }
     struct Item {
         g: u32,
@@ -592,17 +614,39 @@ fn deal(
             }
         }
     }
-    (out, false)
+    (out, false, load)
 }
 
-/// The message board between the driver's thread and the shard threads: the deals of the next round, each shard's
-/// asks of the last one, and the end of the rounds.
+/// What a shard thread does with a shard next: a round (its deals, and whether it is the free round), or `Shard::finish`.
+enum Task {
+    Round(Vec<Deal>, bool),
+    Finish,
+}
+
+/// The message board between the driver's thread and the shard threads: the tasks not yet taken (each for one shard,
+/// in the order to take them: the largest expected first), each shard's asks of the last round, and the end.
 struct Board {
-    deals: Vec<Option<Vec<Deal>>>,
+    tasks: VecDeque<(usize, Task)>,
     asks: Vec<Option<R<Asks>>>,
-    /// The deals posted are the free round's (`deal`).
-    free: bool,
-    done: bool,
+    /// No more tasks will come: threads leave once `tasks` is empty.
+    closed: bool,
+}
+
+/// A shard parked between its tasks. Shards are not `Send` (their caches hold `Rc`s), but every part of one shard
+/// moves together and only one thread uses it at a time (its slot's lock hands it over), so it may change threads
+/// between tasks; nothing in it is shared with another shard.
+struct Parked<'a>(Shard<'a>);
+
+// SAFETY: see `Parked`: the shard's own `Rc`s are never used from two threads at once, and what it shares with other
+// shards is read-only during the rounds (as for `Job`).
+unsafe impl Send for Parked<'_> {}
+
+/// Shard indices by `load`, the largest first (the lowest index on ties): the order its tasks are taken in, so the
+/// threads finish together (longest processing time first).
+fn by_load(load: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..load.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(load[i]), i));
+    order
 }
 
 /// What the rounds produce beside the merged module: the names of the shards' new functions (merged ids), the statics
@@ -667,76 +711,97 @@ pub(crate) fn rounds<'a>(
         jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, roots, base: bm, ctx, caps }));
     }
     let jobs = Mutex::new(jobs);
+    // Round 0's order: shard 0 also lowers the starting worklist.
+    let load0: Vec<usize> = shard_roots.iter().map(|r| r.iter().map(|&d| weight(d)).sum()).collect();
     let board = Mutex::new(Board {
-        deals: (0..n).map(|_| None).collect(),
+        tasks: by_load(&load0).into_iter().map(|i| (i, Task::Round(vec![], false))).collect(),
         asks: (0..n).map(|_| None).collect(),
-        free: false,
-        done: false,
+        closed: false,
     });
+    let slots: Vec<Mutex<Option<Parked>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let (to_shards, to_driver) = (Condvar::new(), Condvar::new());
-    let outs: Mutex<Vec<Option<R<Out>>>> = Mutex::new((0..n).map(|_| None).collect());
+    let (outs, outs_ready): (Mutex<Vec<Option<R<Out>>>>, _) =
+        (Mutex::new((0..n).map(|_| None).collect()), Condvar::new());
     let mut err: Option<String> = None;
     let mut round_stats: Vec<(usize, f64)> = vec![];
     let ledger = std::sync::RwLock::new(Ledger::default());
     let free_below =
         std::env::var("CONCORDE_LOWER_FREE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(FREE_BELOW);
+    let fault = Fault::default();
+    // The merge plans each shard as soon as it and every earlier one have finished (`Merger::add`).
+    let mut mg = Merger::new(m, base);
+    let mut apps = vec![];
+    let mut rest = vec![];
+    // Where each root and each instance was lowered: a root by its owner (`partition`), an instance by the shard the
+    // ledger names.
+    let mut root_of: FxMap<u32, (usize, u32)> = FxMap::default();
+    let mut ext_roots: Vec<FxMap<u32, u32>> = vec![];
+    let mut free_ext: Vec<FxMap<u32, u32>> = vec![];
+    let mut t_rounds = 0.0;
     std::thread::scope(|s| {
-        for t in 0..threads {
-            let (jobs, board, outs, to_shards, to_driver) = (&jobs, &board, &outs, &to_shards, &to_driver);
+        // The merge writes `m`'s ops and blocks past the base after the rounds; their pages (fresh memory) are faulted in
+        // meanwhile, on a thread of its own, up to what the shards hold so far (the merge keeps at most that).
+        let pf = {
+            let (ops, blocks) =
+                (&mut m.ops.as_mut_slice()[base.ops..], &mut m.block_first_op.as_mut_slice()[base.blocks..]);
+            let fault = &fault;
+            s.spawn(move || fault.run(ops, blocks))
+        };
+        for _ in 0..threads {
+            let (jobs, board, slots, outs, to_shards, to_driver) =
+                (&jobs, &board, &slots, &outs, &to_shards, &to_driver);
+            let outs_ready = &outs_ready;
             let ledger = &ledger;
             std::thread::Builder::new()
                 .stack_size(512 << 20)
                 .spawn_scoped(s, move || {
-                    // Shards `t`, `t + threads`, ... live on this thread for all the rounds.
-                    let mine: Vec<usize> = (t..n).step_by(threads).collect();
-                    let mut shards: Vec<Option<Shard>> = mine.iter().map(|_| None).collect();
-                    let catch = |f: &mut dyn FnMut() -> R<Asks>| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-                            .unwrap_or_else(|_| Err("lowering shard panicked".into()))
-                    };
-                    let mut first = true;
-                    'rounds: loop {
-                        for (k, &i) in mine.iter().enumerate() {
-                            let (deals, free) = if first {
-                                (vec![], false)
-                            } else {
-                                let mut g = board.lock().unwrap();
-                                loop {
-                                    if g.done {
-                                        break 'rounds;
-                                    }
-                                    if let Some(d) = g.deals[i].take() {
-                                        break (d, g.free);
-                                    }
-                                    g = to_shards.wait(g).unwrap();
+                    // Tasks are taken in order by whichever thread is free; a shard's state moves to the thread that
+                    // takes its task. Which thread runs a shard does not change what the shard does.
+                    loop {
+                        let (i, task) = {
+                            let mut g = board.lock().unwrap();
+                            loop {
+                                if let Some(t) = g.tasks.pop_front() {
+                                    break t;
                                 }
-                            };
-                            let mut deals = Some(deals);
-                            let r = catch(&mut || {
-                                let sh = match shards[k].as_mut() {
-                                    Some(sh) => sh,
-                                    None => {
-                                        let j = jobs.lock().unwrap()[i].take().expect("shard job");
-                                        shards[k].insert(Shard::new(j)?)
-                                    }
-                                };
-                                let _span = trace::span_with(|| format!("lower: shard {i} round"));
-                                let led = free.then(|| ledger.read().unwrap());
-                                sh.round(deals.take().unwrap_or_default(), led.as_deref(), opts)
-                            });
-                            board.lock().unwrap().asks[i] = Some(r);
-                            to_driver.notify_all();
-                        }
-                        first = false;
-                    }
-                    for (k, &i) in mine.iter().enumerate() {
-                        let r = match shards[k].take() {
-                            Some(sh) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sh.finish()))
-                                .map_err(|_| "lowering shard panicked".to_string()),
-                            None => Err("lowering shard was not started".into()),
+                                if g.closed {
+                                    return;
+                                }
+                                g = to_shards.wait(g).unwrap();
+                            }
                         };
-                        outs.lock().unwrap()[i] = Some(r);
-                        to_driver.notify_all();
+                        let mut slot = slots[i].lock().unwrap();
+                        match task {
+                            Task::Round(deals, free) => {
+                                let mut deals = Some(deals);
+                                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let sh = match slot.as_mut() {
+                                        Some(p) => &mut p.0,
+                                        None => {
+                                            let j = jobs.lock().unwrap()[i].take().expect("shard job");
+                                            &mut slot.insert(Parked(Shard::new(j)?)).0
+                                        }
+                                    };
+                                    let _span = trace::span_with(|| format!("lower: shard {i} round"));
+                                    let led = free.then(|| ledger.read().unwrap());
+                                    sh.round(deals.take().unwrap_or_default(), led.as_deref(), opts)
+                                }))
+                                .unwrap_or_else(|_| Err("lowering shard panicked".into()));
+                                drop(slot);
+                                board.lock().unwrap().asks[i] = Some(r);
+                                to_driver.notify_all();
+                            }
+                            Task::Finish => {
+                                let r = match slot.take() {
+                                    Some(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.0.finish()))
+                                        .map_err(|_| "lowering shard panicked".to_string()),
+                                    None => Err("lowering shard was not started".into()),
+                                };
+                                drop(slot);
+                                outs.lock().unwrap()[i] = Some(r);
+                                outs_ready.notify_all();
+                            }
+                        }
                     }
                 })
                 .expect("lowering shard thread");
@@ -756,55 +821,83 @@ pub(crate) fn rounds<'a>(
                         Ok(a) => asks.push(a),
                         Err(e) => {
                             err = err.take().or(Some(e));
-                            asks.push(Asks { asks: vec![], declared: vec![] });
+                            asks.push(Asks::default());
                         }
                     }
                 }
                 asks
             };
+            fault.ops.store(asks.iter().map(|a| a.ops).sum(), Ordering::Release);
+            fault.blocks.store(asks.iter().map(|a| a.blocks).sum(), Ordering::Release);
+            pf.thread().unpark();
             let span = trace::span("lower: deal a round");
-            let (deals, free) = deal(&mut asks, &mut ledger.write().unwrap(), free_below, |f| form_weight(&sess, f));
+            let (deals, free, load) =
+                deal(&mut asks, &mut ledger.write().unwrap(), free_below, |f| form_weight(&sess, f));
             drop(span);
             let count: usize = deals.iter().map(|d| d.len()).sum();
             let now = Instant::now();
             round_stats.push((count, (now - tr).as_secs_f64() * 1e3));
             tr = now;
             let mut g = board.lock().unwrap();
-            if count == 0 || err.is_some() {
-                g.done = true;
-            } else {
-                for (slot, d) in g.deals.iter_mut().zip(deals) {
-                    *slot = Some(d);
+            let last = count == 0 || err.is_some();
+            if last {
+                if err.is_none() {
+                    g.tasks.extend((0..n).map(|i| (i, Task::Finish)));
                 }
-                g.free = free;
+                g.closed = true;
+            } else {
+                let mut deals: Vec<Option<Vec<Deal>>> = deals.into_iter().map(Some).collect();
+                for i in by_load(&load) {
+                    g.tasks.push_back((i, Task::Round(deals[i].take().unwrap_or_default(), free)));
+                }
             }
             drop(g);
             to_shards.notify_all();
-            if count == 0 || err.is_some() {
+            if last {
                 break;
             }
         }
+        fault.done.store(true, Ordering::Release);
+        pf.thread().unpark();
+        t_rounds = t0.elapsed().as_secs_f64() * 1e3;
+        if err.is_some() {
+            return;
+        }
+        // Each shard as it finishes, in shard order: planned for the merge while later shards still name theirs.
+        let span = trace::span("lower: merge plan");
+        for i in 0..n {
+            let o = {
+                let mut g = outs.lock().unwrap();
+                loop {
+                    if let Some(o) = g[i].take() {
+                        break o;
+                    }
+                    g = outs_ready.wait(g).unwrap();
+                }
+            };
+            let mut o = match o {
+                Ok(o) => o,
+                Err(e) => {
+                    err = Some(e);
+                    return;
+                }
+            };
+            if let Err(e) = mg.add(&mut o.app) {
+                err = Some(e);
+                return;
+            }
+            for (&d, &f) in shard_roots[i].iter().zip(&o.st.root_fids) {
+                root_of.insert(d, (i, f));
+            }
+            ext_roots.push(o.ext_roots.iter().copied().collect());
+            free_ext.push(o.free_ext.iter().copied().collect::<FxMap<u32, u32>>());
+            apps.push(o.app);
+            rest.push((o.st, o.names, o.refs, o.inits, o.ms));
+        }
+        drop(span);
     });
     if let Some(e) = err {
         return Err(e);
-    }
-    let t_rounds = t0.elapsed().as_secs_f64() * 1e3;
-    let mut apps = vec![];
-    let mut rest = vec![];
-    // Where each root and each instance was lowered: a root by its owner (`partition`), an instance by the shard the
-    // ledger names.
-    let mut root_of: FxMap<u32, (usize, u32)> = FxMap::default();
-    let mut ext_roots: Vec<FxMap<u32, u32>> = vec![];
-    let mut free_ext: Vec<FxMap<u32, u32>> = vec![];
-    for (s, o) in outs_into(outs).into_iter().enumerate() {
-        let o = o?;
-        for (&d, &f) in shard_roots[s].iter().zip(&o.st.root_fids) {
-            root_of.insert(d, (s, f));
-        }
-        ext_roots.push(o.ext_roots.iter().copied().collect());
-        free_ext.push(o.free_ext.iter().copied().collect::<FxMap<u32, u32>>());
-        apps.push(o.app);
-        rest.push((o.st, o.names, o.refs, o.inits, o.ms));
     }
     let led = ledger.into_inner().unwrap();
     let resolve = |s: usize, f: u32| {
@@ -816,12 +909,6 @@ pub(crate) fn rounds<'a>(
             })
             .or_else(|| ext_roots.get(s)?.get(&f).and_then(|d| root_of.get(d)).copied())
     };
-    let span = trace::span("lower: merge plan");
-    let mut mg = Merger::new(m, base);
-    for a in apps.iter_mut() {
-        mg.add(a)?;
-    }
-    drop(span);
     let span = trace::span("lower: merge write");
     let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = mg.finish(m, &apps, &resolve)?;
     drop(span);
@@ -894,7 +981,7 @@ pub(crate) fn rounds<'a>(
             Stub { fid, reachable: reached[fid as usize], ..x }
         }));
         st.root_fids.extend(s.root_fids.iter().map(|&f| sh.func(f)));
-        names.extend(n.into_iter().filter(|x| !sh.is_dropped(x.0)).map(|(f, name, user)| (sh.func(f), name, user)));
+        names.extend(n.into_iter().filter(|x| !sh.is_dropped(x.0)).map(|(f, what, user)| (sh.func(f), what, user)));
     }
     st.shared = dropped;
     st.reachable = reached;
@@ -909,10 +996,37 @@ pub(crate) fn rounds<'a>(
     Ok(Lowered { names, inits })
 }
 
-fn outs_into(outs: Mutex<Vec<Option<R<Out>>>>) -> Vec<R<Out>> {
-    outs.into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|o| o.unwrap_or_else(|| Err("lowering shard gave no result".into())))
-        .collect()
+/// Targets of the merged module's page faulting (`Fault::run`): ops and blocks past the base, and the end of the rounds.
+#[derive(Default)]
+struct Fault {
+    ops: AtomicUsize,
+    blocks: AtomicUsize,
+    done: AtomicBool,
+}
+
+impl Fault {
+    /// Faults in the pages of `ops` and `blocks` (fresh, zero-filled memory nothing reads before the merge writes it) up
+    /// to the targets as they grow, until `done`: one zero written per page.
+    fn run(&self, ops: &mut [Op], blocks: &mut [u32]) {
+        let _span = trace::span("lower: fault in the merged module's pages");
+        const PAGE: usize = 16384;
+        let (mut o, mut b) = (0, 0);
+        loop {
+            let done = self.done.load(Ordering::Acquire);
+            let to = self.ops.load(Ordering::Acquire).min(ops.len());
+            while o < to {
+                ops[o] = Op::default();
+                o += PAGE / std::mem::size_of::<Op>();
+            }
+            let to = self.blocks.load(Ordering::Acquire).min(blocks.len());
+            while b < to {
+                blocks[b] = 0;
+                b += PAGE / std::mem::size_of::<u32>();
+            }
+            if done {
+                return;
+            }
+            std::thread::park();
+        }
+    }
 }

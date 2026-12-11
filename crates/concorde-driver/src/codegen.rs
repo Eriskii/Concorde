@@ -7,6 +7,7 @@ use concorde_codegen::cpu::{CompileError, CpuBackend};
 use concorde_codegen::ir::{ModuleBuf, Op};
 use concorde_codegen::opcodes::{OP_CALLEXT, OP_TRAP, TY_I8};
 use concorde_lower::Stats;
+use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
 
 /// Threads that look the imports up in libSystem.
@@ -75,7 +76,12 @@ fn missing_imports(m: &ModuleBuf) -> Vec<bool> {
 }
 
 /// Stubs every function that calls an import libSystem lacks, and binds those imports to `abort`.
-pub fn check_imports(m: &mut ModuleBuf, ls: &Stats, keep_going: bool) -> Result<Vec<Rejected>, String> {
+pub fn check_imports(
+    m: &mut ModuleBuf,
+    ls: &Stats,
+    paths: &DefPaths,
+    keep_going: bool,
+) -> Result<Vec<Rejected>, String> {
     let _span = concorde_cpu::trace::span("codegen: imports libSystem lacks");
     let miss = missing_imports(m);
     if !miss.iter().any(|&x| x) {
@@ -92,7 +98,7 @@ pub fn check_imports(m: &mut ModuleBuf, ls: &Stats, keep_going: bool) -> Result<
         if let Some(op) = bad {
             let name = m.imports[op.a as usize].clone();
             if ls.user.get(f) == Some(&true) && !keep_going {
-                return Err(format!("{} calls `{name}`, which libSystem does not define", ls.names[f]));
+                return Err(format!("{} calls `{name}`, which libSystem does not define", ls.name(f, paths)));
             }
             stub_in_place(m, f, end);
             out.push(Rejected { func: f, reason: format!("calls `{name}`, which libSystem does not define") });
@@ -112,6 +118,7 @@ pub fn compile(
     m: &mut ModuleBuf,
     out: &str,
     ls: &Stats,
+    paths: &DefPaths,
     keep_going: bool,
     runs: &mut Vec<f64>,
 ) -> Result<Vec<Rejected>, String> {
@@ -141,7 +148,7 @@ pub fn compile(
             if !done.insert(f) {
                 continue;
             }
-            let name = ls.names.get(f).cloned().unwrap_or_default();
+            let name = ls.name(f, paths);
             if ls.user.get(f) == Some(&true) && !keep_going {
                 return Err(format!("codegen error at op {n} ({:?}): {why} (in {name})", m.ops()[n as usize]));
             }

@@ -377,11 +377,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let mut m = m;
     let t = Instant::now();
     let span = trace::span("codegen");
-    let mut rejected = crate::codegen::check_imports(&mut m, &ls, cfg.keep_going)?;
+    let paths = &p.facts.paths;
+    let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going)?;
     let t_imports = ms(t);
     let mut runs = vec![];
-    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, cfg.keep_going, &mut runs)?);
-    sc.take_rejected(&rejected, &ls);
+    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, paths, cfg.keep_going, &mut runs)?);
+    sc.take_rejected(&rejected, &ls, paths);
     sc.stage("codegen + link + sign (cpu)", ms(t));
     drop(span);
     sc.stage_sub("imports libSystem lacks (stubs)", t_imports);

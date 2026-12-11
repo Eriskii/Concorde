@@ -37,9 +37,11 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
 2. **Everything, once, in rounds** (`concorde-lower/src/shards.rs`, `Opts::shards` = 16 in the driver): every
    non-generic fn, assoc fn, const and static initializer of every crate the program links is a root, and the
    generic instances, closures, drop glue and shims they need are lowered too, each function exactly once. Each shard
-   copies the starting state (`main` and the `#[panic_handler]` declared, nothing lowered: instance table, interner,
-   ADT table) and the module in its own thread. Round 0: the roots, cut into blocks of 256 consecutive roots dealt to
-   the shards by typed-node weight, and the starting worklist (shard 0). A root another shard owns is only declared;
+   copies the starting state (`main` and the `#[panic_handler]` declared, nothing lowered: instance table, interner;
+   the ADT table is shared) and the module. A round is one task per shard, taken by whichever thread is free (the
+   largest expected first); a shard's state moves with its task, so the thread count changes nothing but timing.
+   Round 0: the roots, cut into blocks of 64 consecutive roots dealt to the shards by typed-node weight, and the
+   starting worklist (shard 0). A root another shard owns is only declared;
    so is every instance a shard is the first in its shard to need: it asks for it (`Cx::deferred`). Between rounds the
    driver's thread collects every shard's asks by canonical key (`canon.rs`: interner ids of the shared prefix as they
    are, what a shard added spelled out field by field, hashed in the shard), keeps the instances no earlier round
@@ -50,7 +52,7 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    lowers its new asks and everything they need itself, except what the ledger says an earlier round dealt, and the
    merge keeps one copy of an instance two shards lowered there (by canonical key; 585 for std hello). An instance
    without a canonical form (rare kinds) is lowered by the shard that asked, at once. Std hello: round 0 (39.7k roots),
-   then 4,840, 3,253, 2,341, 1,651, 1,258 instances, then the free round. `merge.rs` lays the shards' modules out after
+   then 5,140, 3,497, 2,547, 1,867, 1,508, 1,181, 990 instances, then the free round (959 asks). `merge.rs` lays the shards' modules out after
    the base in shard order, each function in the order its ops are (a function of the base a shard lowered keeps its
    id), and sends every reference to a function a shard only declared to the copy of the shard that lowered it (the
    driver's ledger of dealt instances, and the roots' owners). The output depends on the shard count only, never on

@@ -248,15 +248,15 @@ tripwire at 23:26 (`wt/prog`), so everything after that was CPU only; what needs
   three hold 3,770 of 4,640 calls, the rest are chained calls of recursive macros at 0.1-0.3 ms each), builtins 0.9
   ms (serial), derives 2-4, parse, then append, link and scan 2.1.
 - **Resolve -> header pass -> collect as one GPU chain** (written, not run: `scratchpad/fx2/pipeline-chain.patch`,
-  also `git stash` "pipeline chain"): `resolve_headers_begin` commits the resolver's first command buffer without
+  which applies to this branch): `resolve_headers_begin` commits the resolver's first command buffer without
   waiting, the header pass becomes one command buffer (count, scan, paths, merge; room for records from the splice's
   count of `TY_PATH`/`TRAIT_BOUND` nodes outside `NOT_HEADER`, `Merged::head_cap`, a strict bound; the number of
   defs copied on the GPU into the parameter block with `ops_copy_u32`; the merge reads the record count from the
   scanned counts), and collect's first command buffer (`lower_headers_begin`) is committed right behind them. The
   driver then makes the later command buffers resident while the GPU runs the earlier ones, and no CPU gap or
   readback separates them; if the resolver needs more than its first command buffer, both results are dropped and
-  rerun on its final tables (`res_paths` rewrites every header path, so a stale merge cannot survive). No kernel
-  changes. In the baseline trace (load 20) the three took 33.7 ms of wall for 25.8 ms of GPU time (queued 1.3, 1.5
+  rerun on its final tables (`res_paths` rewrites every header path, so a stale merge cannot survive); on an error
+  the front waits for what it committed before failing. No kernel changes. In the baseline trace (load 20) the three took 33.7 ms of wall for 25.8 ms of GPU time (queued 1.3, 1.5
   and 2.8 ms before the first buffer of each). Next: the tiny GPU run of `concorde-resolve/tests/heads.rs` at
   `CONCORDE_GPU_MAX_MS=100`, `tests/head_pass.rs` on the std graph, `front_timing --bodies --defer --digest`, then the
   gates.

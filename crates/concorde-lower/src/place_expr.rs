@@ -71,7 +71,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn field_index(&mut self, n: u32, bt: u32) -> R<usize> {
+    pub fn field_index(&mut self, n: u32, bt: u32) -> R<usize> {
         if self.nk(n) == k::E_TUPLE_FIELD {
             return Ok(self.tb.body.litval[n as usize] as usize);
         }

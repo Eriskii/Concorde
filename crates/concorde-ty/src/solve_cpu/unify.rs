@@ -110,6 +110,27 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
     run(tcx, &mut stack, st)
 }
 
+/// A where-clause against a goal (`unify_args`, rigid). Of the alias pairs the unification left (assumed equal), a
+/// projection against a type parameter, or two projections of different items on type parameters, are not a match:
+/// `<<I as IntoIterator>::IntoIter as Iterator>::Item == I::Item` (elaborated from `I: IntoIterator`) answered
+/// `<Self as Iterator>::Item` with `I::Item`, and made `Self::Item: Iterator` hold. (A projection against another type
+/// still matches: the clauses are not normalized, `<Iter<'a, T> as Iterator>::Item` is `&'a T`.)
+pub fn clause_matches(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState) -> bool {
+    unify_args(tcx, clause, goal, st, true)
+        && st.deferred.iter().all(|&(a, b, _)| {
+            let (ea, eb) = (tcx.ent(a), tcx.ent(b));
+            match (ea[0], eb[0]) {
+                (tk::PARAM, tk::ALIAS_PROJ) | (tk::ALIAS_PROJ, tk::PARAM) => false,
+                // Two projections of different items on type parameters are different rigid types.
+                (tk::ALIAS_PROJ, tk::ALIAS_PROJ) => {
+                    let on_param = |e: [u32; 4]| tcx.list(e[2]).first().is_some_and(|&s| tcx.kind(s) == tk::PARAM);
+                    ea[1] == eb[1] || !(on_param(ea) && on_param(eb))
+                }
+                _ => true,
+            }
+        })
+}
+
 /// Unifies two goal types (inference variables bind, parameters are rigid).
 pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
     let mut stack = vec![(a, b, Mode::Tgt)];

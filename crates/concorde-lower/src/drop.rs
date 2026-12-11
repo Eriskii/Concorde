@@ -21,15 +21,18 @@ impl Fx<'_, '_, '_> {
         if self.cx.needs_drop(ty) {
             let flag = self.flag_slot();
             self.lflag.insert(node, flag);
+            self.declare_parts(node, flag);
             self.scopes.last_mut().unwrap().push(DropEnt { pl, ty, flag });
         }
         Ok(pl)
     }
 
+    /// The local is (re)initialized whole: its flag is set and no part of it is moved out.
     pub fn set_local_flag(&mut self, node: u32) {
         if let Some(&f) = self.lflag.get(&node) {
             let one = self.konst(TY_I8, 1);
             self.b.copy(TY_I8, f, one);
+            self.clear_parts(f, &[]);
         }
     }
 
@@ -59,6 +62,77 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// A value was moved out of the place `p` that expression `n` names: out of a local (`note_move`), or out of a
+    /// temporary, whose drop then leaves that part out (`self.remove(bucket).0`).
+    pub fn note_move_at(&mut self, n: u32, p: Pl, size: u32) {
+        if self.note_part_move(n) {
+            return;
+        }
+        if self.root_local(n).is_some() {
+            self.note_move(n);
+        } else {
+            self.note_temp_move(p, size);
+        }
+    }
+
+    fn note_temp_move(&mut self, p: Pl, size: u32) {
+        let cands: Vec<DropEnt> = self
+            .temps
+            .iter()
+            .chain(self.scopes.iter().flatten())
+            .rev()
+            .filter(|e| e.pl.b == p.b && e.pl.off <= p.off && e.pl.meta.is_none())
+            .copied()
+            .collect();
+        let mut hit = None;
+        for e in cands {
+            let Ok(tl) = self.tl(e.ty) else { continue };
+            if p.off + size <= e.pl.off + tl.size {
+                hit = Some((e, tl.size));
+                break;
+            }
+        }
+        if let Some((e, esize)) = hit {
+            let (flag, rel) = (e.flag, p.off - e.pl.off);
+            if rel == 0 && size == esize {
+                // All of it: the temporary is moved.
+                let z = self.konst(TY_I8, 0);
+                self.b.copy(TY_I8, flag, z);
+            } else {
+                self.temp_moved.entry(flag).or_default().push((rel, size));
+            }
+        }
+    }
+
+    /// Drops the fields of the value at `pl` (of type `t`, at offset `rel` of the dropped value) that no range of
+    /// `moved` covers; a field a range lies inside is split in turn.
+    fn drop_unmoved(&mut self, pl: Pl, t: u32, rel: u32, moved: &[(u32, u32)]) -> R<()> {
+        if rel == 0 && moved.contains(&(u32::MAX, 0)) && self.cx.box_inner(t).is_some() {
+            return self.drop_impl(pl, t);
+        }
+        let tl = self.tl(t)?;
+        if moved.iter().any(|&(o, n)| o <= rel && rel + tl.size <= o + n) {
+            return Ok(());
+        }
+        if !moved.iter().any(|&(o, n)| rel <= o && o + n <= rel + tl.size) {
+            return self.drop_value(pl, t);
+        }
+        // A part of this value was moved: it is a struct or tuple without a `Drop` impl (rustc forbids the move
+        // otherwise); drop its other fields.
+        let fs = match self.cx.kind_of(t) {
+            Kind::Adt(a) if a.variants.len() == 1 && !self.cx.has_drop_impl(t) => a.variants[0].clone(),
+            Kind::Tuple(v) | Kind::Closure(v) => v,
+            _ => return Ok(()),
+        };
+        for (fi, ft) in fs.into_iter().enumerate() {
+            if self.cx.needs_drop(ft) {
+                let off = self.field_off(&tl, 0, fi)?;
+                self.drop_unmoved(pl.at(off), ft, rel + off, moved)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_flag_for(&mut self, lhs: u32) {
         if self.nk(lhs) == k::E_PATH
             && let Some(v) = self.root_local(lhs)
@@ -67,13 +141,24 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// Drops the old value of an assignment target (only if initialized, for a local with a flag).
+    /// Drops the old value of an assignment target (only if initialized, for a local with a flag; for a part of a
+    /// local, only the parts not moved out, which are initialized again).
     pub fn drop_assigned(&mut self, lhs: u32, pl: Pl, ty: u32) -> R<()> {
         if self.nk(lhs) == k::E_PATH
             && let Some(v) = self.root_local(lhs)
             && let Some(&flag) = self.lflag.get(&v)
         {
             return self.drop_ent(DropEnt { pl, ty, flag });
+        }
+        if let Some((v, mut path)) = self.move_path(lhs)
+            && !path.is_empty()
+            && let Some(&whole) = self.lflag.get(&v)
+            && let Some(parts) = self.part_flags.get(&whole).cloned()
+            && parts.iter().any(|(p, _)| p.starts_with(&path))
+        {
+            self.drop_parts(pl, ty, &mut path, &parts)?;
+            self.clear_parts(whole, &path);
+            return Ok(());
         }
         self.drop_value(pl, ty)
     }
@@ -104,9 +189,28 @@ impl Fx<'_, '_, '_> {
         self.b.jmp_z(e.flag, skip);
         let z = self.konst(TY_I8, 0);
         self.b.copy(TY_I8, e.flag, z);
-        self.drop_value(e.pl, e.ty)?;
+        if let Some(parts) = self.part_flags.get(&e.flag).cloned() {
+            self.drop_parts(e.pl, e.ty, &mut vec![], &parts)?;
+            self.clear_parts(e.flag, &[]);
+        } else {
+            match self.temp_moved.get(&e.flag).cloned() {
+                Some(moved) => self.drop_unmoved(e.pl, e.ty, 0, &moved)?,
+                None => self.drop_value(e.pl, e.ty)?,
+            }
+        }
         self.enter(skip);
         Ok(())
+    }
+
+    /// A temporary box whose contents were moved out (`make_boxed_fn()()` through `call_once`): its drop only frees
+    /// it.
+    pub fn note_temp_box_move(&mut self, p: Pl) {
+        let hit =
+            self.temps.iter().chain(self.scopes.iter().flatten()).rev().find(|e| e.pl.b == p.b && e.pl.off == p.off);
+        if let Some(e) = hit {
+            let flag = e.flag;
+            self.temp_moved.entry(flag).or_default().push((u32::MAX, 0));
+        }
     }
 
     /// Runs the drop glue of the value at `pl`.
@@ -146,6 +250,20 @@ impl Fx<'_, '_, '_> {
 
     /// `Drop::drop` (if implemented) and then the fields.
     fn drop_fields(&mut self, pl: Pl, t: u32) -> R<()> {
+        // A box's contents first: std's `Drop for Box` only frees the allocation ("the T in the Box is dropped by the
+        // compiler before the destructor is run").
+        if let Some(inner) = self.cx.box_inner(t)
+            && self.cx.needs_drop(inner)
+        {
+            let (ip, it) = self.box_deref(pl, t)?;
+            self.drop_value(ip, it)?;
+        }
+        self.drop_impl(pl, t)?;
+        self.drop_field_values(pl, t)
+    }
+
+    /// Calls `<t as Drop>::drop` on the value at `pl`, if `t` implements `Drop`.
+    pub fn drop_impl(&mut self, pl: Pl, t: u32) -> R<()> {
         if self.cx.has_drop_impl(t) {
             let drop_tr = self.cx.w.lang_def[concorde_ty::solve_cpu::consts::lk::DROP as usize - 1];
             let m = self.cx.w.trait_fns.get(&drop_tr).and_then(|v| v.first().copied()).ok_or("Drop::drop")?;
@@ -159,6 +277,10 @@ impl Fx<'_, '_, '_> {
                 None => self.b.call(f, &[(TY_PTR, a)], None),
             };
         }
+        Ok(())
+    }
+
+    fn drop_field_values(&mut self, pl: Pl, t: u32) -> R<()> {
         match self.cx.kind_of(t) {
             Kind::Adt(a) => {
                 let tl = self.tl(t)?;

@@ -83,6 +83,7 @@ impl Fx<'_, '_, '_> {
         let def = key.def;
         let tb = cx.body_of(def)?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        fx.promote = matches!(fx.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
         let ret = fx.mono(tb.ret)?;
         fx.ret_ty = ret;
         let mut pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
@@ -156,6 +157,7 @@ impl Fx<'_, '_, '_> {
             (cx.body_of(key.def)?, key.args[0])
         };
         let mut fx = Fx::new(cx, m, fid, tb, key.args[1..].to_vec());
+        fx.promote = true;
         let ret = fx.nty(node)?;
         fx.ret_ty = ret;
         fx.incoming(&[], ret)?;
@@ -165,8 +167,77 @@ impl Fx<'_, '_, '_> {
         fx.finish()
     }
 
-    pub fn lower_once_shim(_cx: &mut Cx<'_>, _m: &mut ModuleBuf, key: Key, _fid: FuncId) -> R<()> {
-        Err(format!("call_once shim for #{} is not supported yet", key.def))
+    /// The vtable entry of a builtin `Fn*` impl (`key.def` = `call` / `call_mut` / `call_once`, `key.args` = the
+    /// self type and the argument tuple), in the convention of a dyn call: a pointer to the value, then the arguments
+    /// one by one. A fn pointer is loaded and called, a fn item called, a closure's body called with the pointer as
+    /// its environment (and the closure dropped after a `call_once`, which consumes it).
+    pub fn lower_once_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let (st, tup) = match key.args.as_slice() {
+            [st, tup, ..] => (*st, *tup),
+            _ => return Err("Fn* shim without its arguments".into()),
+        };
+        let (sk, se) = (cx.tkind(st), cx.ent(st));
+        // A closure's own record has its return type (the signature in its type may keep a variable the body decided).
+        let (tb, cret, fargs) = if sk == tk::CLOSURE {
+            let (owner, node) = *cx.sess.closures.get(&se[1]).ok_or("unknown closure")?;
+            let tb = cx.body_of(owner)?;
+            let ret = tb.closures.iter().find(|c| c.node == node).map(|c| c.ret).ok_or("closure info")?;
+            let cl = cx.list(se[2]);
+            (tb, Some(ret), cl[..cl.len() - 3].to_vec())
+        } else {
+            (std::sync::Arc::new(concorde_check::typed::TypedBody::default()), None, vec![])
+        };
+        let mut fx = Fx::new(cx, m, fid, tb, fargs);
+        let ins = fx.field_tys(tup, 0)?;
+        let sig = match sk {
+            tk::FN_PTR => fx.cx.list(se[1]),
+            tk::CLOSURE => vec![fx.mono(cret.unwrap())?],
+            tk::FN_DEF => {
+                let t = fx.cx.w.ty_of[se[1] as usize];
+                let a = fx.cx.list(se[2]);
+                let t = fx.cx.mono(t, &a)?;
+                let l = fx.cx.ent(t)[1];
+                fx.cx.list(l)
+            }
+            _ => return Err(format!("Fn* shim for {}", fx.cx.show(st))),
+        };
+        let ret = fx.cx.mono(sig[sig.len() - 1], &[])?;
+        fx.ret_ty = ret;
+        let ptr_t = fx.cx.tcx().mk(tk::PTR_MUT, st, 0);
+        let mut pts = vec![ptr_t];
+        pts.extend_from_slice(&ins);
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let data = fx.ld(pls[0], TY_PTR);
+        let mut vals = vec![];
+        for (pl, &t) in pls[1..].iter().zip(&ins) {
+            let tl = fx.tl(t)?;
+            vals.push((fx.load_v(*pl, &tl), t));
+        }
+        let v = match sk {
+            tk::FN_PTR => {
+                let p = Pl { b: Base::Ptr(data), off: 0, meta: None };
+                let f = fx.ld(p, TY_PTR);
+                fx.emit_call(crate::call::Target::Indirect(f), &vals, ret)?
+            }
+            tk::FN_DEF => {
+                let a = fx.cx.list(se[2]);
+                fx.call_def(se[1], a, vals, ret)?
+            }
+            _ => {
+                let cl = fx.cx.list(se[2]);
+                let ck = Key { kind: crate::inst::kind::CLOSURE, def: se[1], args: cl[..cl.len() - 3].to_vec() };
+                let f = fx.cx.func_id(fx.b.m, ck);
+                vals.insert(0, (V::Sc(data, TY_PTR), ptr_t));
+                let v = fx.emit_call(crate::call::Target::Direct(f), &vals, ret)?;
+                if fx.cx.name_of(key.def) == "call_once" {
+                    fx.drop_value(Pl { b: Base::Ptr(data), off: 0, meta: None }, st)?;
+                }
+                v
+            }
+        };
+        fx.emit_return(Some((v, ret)))?;
+        fx.finish()
     }
 
     pub fn const_value(&mut self, def: u32, n: u32, t: u32) -> R<V> {

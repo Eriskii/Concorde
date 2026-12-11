@@ -232,7 +232,7 @@ impl Fx<'_, '_, '_> {
                 if self.cx.needs_drop(t)
                     && let Some(n) = origin
                 {
-                    self.note_move(n);
+                    self.note_move_at(n, p, tl.size);
                 }
                 Ok((self.load_v(p, &tl), t))
             }

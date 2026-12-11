@@ -135,9 +135,21 @@ impl Chk<'_> {
                 if self.is_infer(sa) && !self.is_infer(sb) && self.phase == 0 {
                     return Fire::Wait;
                 }
+                // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
+                // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then
+                // this is a deref coercion; unifying now would make `?T` the guard.
+                if p.c == 2 && self.is_infer(sb) && self.phase == 0 && self.deref_step(bi, sa).is_some() {
+                    return Fire::Wait;
+                }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
                 if self.heads_compatible(sa, sb) && !arr_slice {
-                    self.unify(a, b);
+                    if self.is_infer(sb) {
+                        // The target pointee is decided here: the next sites of this round see it, as rustc checks
+                        // arguments in order.
+                        self.unify_now(a, b);
+                    } else {
+                        self.unify(a, b);
+                    }
                     self.record_adj(p.node, Adj::Deref { overloaded: false });
                     self.record_adj(p.node, Adj::Borrow { mutable: m });
                     return Fire::Done;
@@ -222,9 +234,27 @@ impl Chk<'_> {
                 self.closure_to_fn_ptr(i, from, to);
                 Fire::Done
             }
+            // `Box<?T>` to `Box<[U]>`: decided once `?T` is known (`Box::new([a, b])` is `Box<[U; 2]>`, then unsized).
+            (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => Fire::Wait,
+            (tk::ADT, tk::ADT) if self.is_array_unsize_adt(from, to) => {
+                let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
+                let (sx, sy) = (self.shallow(x), self.shallow(y));
+                let (ex, ey) = (self.ent(sx)[1], self.ent(sy)[1]);
+                self.unify(ex, ey);
+                let (ax, ay) = (self.list(self.ent(from)[2]), self.list(self.ent(to)[2]));
+                for (&a, &b) in ax.iter().zip(ay.iter()).skip(1) {
+                    self.unify(a, b);
+                }
+                self.record_adj(p.node, Adj::Unsize);
+                Fire::Done
+            }
             (_, tk::DYN) | (tk::ADT, tk::ADT) if self.is_unsize_adt(from, to) => {
                 let (x, y) = (self.list(self.ent(from)[2])[0], self.list(self.ent(to)[2])[0]);
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
+                // `Box<?T>` to `Box<dyn Fn(A) -> R>`: once `?T` is known (a closure gets its signature from the object).
+                if self.is_infer(sx) && self.phase == 0 {
+                    return Fire::Wait;
+                }
                 self.unsize_hint(bi, sx, sy);
                 self.record_adj(p.node, Adj::Unsize);
                 Fire::Done
@@ -265,6 +295,39 @@ impl Chk<'_> {
         }
     }
 
+    /// The same ADT whose first argument is still a variable on the source side and unsized (a slice, `str`, `dyn`) on
+    /// the target side: the coercion may be an unsizing (`Box<[T; N]>` to `Box<[T]>`), so it waits for the source.
+    fn waits_for_unsize_source(&mut self, from: u32, to: u32) -> bool {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        if ef[1] != et[1] {
+            return false;
+        }
+        let (af, at) = (self.list(ef[2]), self.list(et[2]));
+        match (af.first(), at.first()) {
+            (Some(&x), Some(&y)) => {
+                let (sx, sy) = (self.shallow(x), self.shallow(y));
+                self.is_unresolved_var(sx) && matches!(self.kind(sy), tk::SLICE | tk::STR | tk::DYN)
+            }
+            _ => false,
+        }
+    }
+
+    /// `Box<[T; N]>` to `Box<[T]>` (a smart pointer of an array to the same of a slice).
+    fn is_array_unsize_adt(&mut self, from: u32, to: u32) -> bool {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        if ef[1] != et[1] {
+            return false;
+        }
+        let (af, at) = (self.list(ef[2]), self.list(et[2]));
+        match (af.first(), at.first()) {
+            (Some(&x), Some(&y)) => {
+                let (sx, sy) = (self.shallow(x), self.shallow(y));
+                self.kind(sx) == tk::ARRAY && self.kind(sy) == tk::SLICE
+            }
+            _ => false,
+        }
+    }
+
     /// Input types and output of a tuple-struct / tuple-variant constructor with `args` (the ADT's arguments).
     pub fn ctor_sig(&mut self, bi: usize, d: u32, args: &[u32]) -> Option<(Vec<u32>, u32)> {
         let adt = self.adt_of(d);
@@ -292,6 +355,10 @@ impl Chk<'_> {
         }
         match self.solve_proj(bi, e[1], &args) {
             Ok(term) => {
+                // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
+                // rigid one (the alias itself) is the answer.
+                let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1];
+                let term = if rigid { term } else { self.norm_aliases(bi, term) };
                 self.unify(p.b, term);
                 Fire::Done
             }

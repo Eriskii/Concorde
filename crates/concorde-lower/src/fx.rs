@@ -9,7 +9,7 @@ use concorde_codegen::ir::{Block, FuncId, ModuleBuf, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Base {
     /// A frame object at this offset from `sp`.
     Fr(u32),
@@ -86,6 +86,16 @@ pub struct Fx<'c, 'a, 'm> {
     pub tmemo: FxMap<u32, u32>,
     pub clo: Option<CloEnv>,
     pub fid: FuncId,
+    /// A const or static initializer: `&rvalue` points into the data image, not the frame (rustc evaluates the
+    /// initializer at compile time, so the referent outlives it; the frame of a run initializer does not).
+    pub promote: bool,
+    /// Parts moved out of a temporary (by its drop flag): byte ranges (offset into the temporary, size). Its drop
+    /// then drops the other fields only.
+    pub temp_moved: FxMap<Slot, Vec<(u32, u32)>>,
+    /// Per local, the paths the body may move out of (`moves.rs`, computed at the first declaration).
+    pub move_cands: Option<FxMap<u32, Vec<Vec<u32>>>>,
+    /// The part flags of a local, by its drop flag: (path, flag set when that part is moved out).
+    pub part_flags: FxMap<Slot, Vec<(Vec<u32>, Slot)>>,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -130,6 +140,10 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             tmemo: FxMap::default(),
             clo: None,
             fid,
+            promote: false,
+            temp_moved: FxMap::default(),
+            move_cands: None,
+            part_flags: FxMap::default(),
         }
     }
 
@@ -187,7 +201,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
-    /// Starts the real body: `Br body` ends the entry run (prologue and parameters), then the body block begins.
+    /// Starts the real body: `Br init` ends the entry run (prologue and parameters; the init block, emitted by
+    /// `finish`, zeroes the drop flags and jumps to the body), then the body block begins.
     pub fn begin_body(&mut self) {
         if let Some(name) = TRACE_NAME.take() {
             let msg = format!("> {name}\n");
@@ -199,7 +214,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             let n = self.b.konst_new(TY_I64, msg.len() as u64);
             self.b.call_ext(imp, &[(TY_I64, fd), (TY_PTR, p), (TY_I64, n)], Some(TY_I64));
         }
-        self.b.br(self.body_blk);
+        self.b.br(self.init_blk);
         self.b.place(self.body_blk);
     }
 

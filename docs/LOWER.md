@@ -212,17 +212,63 @@ type the oracle's mono items use. Add it.
   bindings sharing one local, `let (a, b);`, fallback bodies of intrinsics (`fabs`), array values unsized as
   receivers, value and pattern paths with type-relative segments (`Self::Int::ZERO`, `Self::EXPONENT_MASK`), and
   associated type paths normalized when known (`collect()` into a `Vec` took the `vec::IntoIter` specialization).
-- **M3 still failing:** `s02` (stable sort panics "comparison does not implement a total order"), `s03` (`rest @ ..`
-  in slice patterns is not bound; then a call of `IsWhitespace`, a struct with its own `Fn*` impls), `s04` (NEON
-  `splat` of hashbrown's group: "fields of u8"), `s05` (`bignum` add: `(*a).carrying_add(..)` on an item of
-  `iter::zip`, whose projection `(A::Item, B::Item)` is not normalized inside). Fixes for `s03`'s two and `s05`'s are
-  written but not gated (the GPU tripwire stopped all builds; see the session report); with them `s03` then shows
-  non-ASCII `to_uppercase` keeping `ö`, and `s03`/`s05` reach the closure of `Iterator::cmp`, left with inference
-  variables: with `I: IntoIterator<Item = Self::Item>`, `cmp_by`'s bound `F: FnMut(Self::Item, I::Item)` does not give
-  the closure its parameter types (with `I: Iterator<Item = ..>` it does).
-- **Not done:** `Box<dyn FnOnce>` calls (move out of the box, free it without dropping the contents), `call_once`
-  vtable shims, partial moves (a struct partly moved, by a field or a struct update, is not dropped at all: the fields
-  left in it leak instead of being dropped), phase-2 unwinding.
+- **Since then:** `rest @ ..` in slice patterns binds the subslice (or shorter array) the other elements leave
+  (`pat_bind.rs`); a call of a struct with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`) calls the
+  impl's `extern "rust-call"` method with the arguments as one tuple (`call.rs`); `iter::zip` items behind a tuple
+  pattern are normalized (TYPES.md rules 14 and 15).
+- **Drop flags were never zeroed** (fixed): the entry ran straight into the body and the init block that zeroes them
+  (`finish`) was unreachable, so a local declared without a value (`let heap_buf;` in `driftsort_main`) or a
+  temporary created on one path only was dropped with whatever its flag slot held. `begin_body` now jumps to the init
+  block, which jumps to the body. This was the stable sort's "total order" panic (`s02`).
+- **Destructuring assignment** (`expr_ops.rs`, `destructure_assign`): `(a, b) = rhs`, `[x, _] = ..`, `S { f, .. } =
+  ..` and `T(a, b) = ..` evaluate the right side into a temporary and assign each target from its part, left to right
+  (rustc's `{ let (lhs0, lhs1) = rhs; a = lhs0; b = lhs1; }`); parts that `_` or `..` leave are dropped after. The
+  left side was evaluated as a tuple temporary and the assignment went into it (smallsort's
+  `(left, right, dst) = merge_up(..)`).
+- **Promotion** (`expr_cast.rs`, `ref_expr`): `&rvalue` in a const or static initializer, and `&<constant
+  expression>` anywhere (literals, consts, unit and tuple constructors, and tuples, arrays, struct literals, fields,
+  casts and negations of those; no drop, no `UnsafeCell`), puts the referent in the data image instead of the frame.
+  Initializers run at startup (statics) or at each use (consts), so a referent in their frame dangled: the Unicode
+  case tables (`s03`'s `ö`), and hashbrown's `Group::static_empty()` (`&ALIGNED_TAGS.tags`), whose empty table never
+  matched an empty slot. The bytes are stored on every run (the same each time); evaluating them at compile time into
+  rodata is the better form.
+- **NEON:** `simd_splat`, `simd_extract`/`_dyn`, `simd_insert`/`_dyn`, `simd_neg`, `simd_select`, `simd_shuffle` and
+  integer `simd_cast`/`simd_as` (`simd.rs`). The `raw_eq` intrinsic (`memcmp` of the two values) for array equality.
+- **A part moved out of a temporary** (`drop.rs`, `note_move_at`): the temporary's drop drops the other fields only
+  (`self.remove(bucket).0` in hashbrown dropped the returned `String` along with the tuple).
+- **Builtin `Fn*` impls in vtables and direct calls** (`item.rs`, `lower_once_shim`, instance kind `ONCE`; `call.rs`,
+  `shim_call`): a vtable slot whose method resolves to a builtin impl (a fn pointer or fn item behind `&dyn Fn`, the
+  `call_once` of a closure behind `Box<dyn FnOnce>`) gets a shim in the dyn-call convention (a pointer to the value,
+  then the arguments one by one) that loads and calls the fn pointer, calls the fn item, or calls the closure's body
+  with the pointer as its environment (and drops the closure after `call_once`). The slot was null: `apply(&fp, 5)`
+  with `fp: fn(i32) -> i32` jumped to 0. A direct `Fn*::call*` of a fn pointer, fn item or closure by value untuples
+  the argument tuple the same way. A `Box<dyn FnOnce>` call moves the contents out of the box, which is then freed
+  without dropping them (`moves.rs`).
+- **M3: 9 of 9** (2026-12-10 night). The `Iterator::cmp` closure was a solver bug (TYPES.md rule 18).
+- **`ptr::drop_in_place` dropped nothing and box contents were never dropped** (fixed): `drop_in_place` calls the
+  lang item `drop_glue`, whose body is empty because rustc substitutes the type's drop glue; the call now lowers to
+  the glue (`call.rs`), so `Vec`, `VecDeque`, `Rc` and the hash tables drop their elements. The glue of `Box<T>`
+  drops the contents before std's `Drop for Box`, which only frees ("the T in the Box is dropped by the compiler
+  before the destructor is run").
+- **Partial moves** (`moves.rs`): a part moved out of a local (`take(p.a)`, `let x = p.c.1`, `let v = *boxed`,
+  `boxed.field`, a `call_once` through a `Box<dyn FnOnce>`) sets a flag of its path (fields of structs and tuples,
+  `BOX_STEP` for box contents) instead of clearing the local's flag; the local's drop then drops the parts whose flags
+  are clear and frees a box whose contents moved out. The paths come from a scan of the body before lowering (value
+  uses of field and box-deref chains rooted at a local, of a type that needs drop); `declare_local` gives each a flag
+  in the init block. Whole reinitialization clears them, an assignment to a part drops its old value only if it was
+  not moved out. Before, a partial move cleared the whole local's flag and the rest leaked. Not covered: by-value
+  pattern bindings out of a local still clear its whole flag (the rest leaks), and a part moved out of a temporary
+  through a box.
+- **Not done:** phase-2 unwinding; by-value pattern bindings out of a local (the rest of it leaks).
+- **Open, found 2026-12-10 night:**
+  - `if c { &mut arr } else { &mut arr[..3] }` against `&mut [u8]` gives the slice the array's length: the `if`'s
+    type becomes the first branch's `&mut [u8; 64]` and the whole `if` is unsized afterwards (the branches should
+    each coerce to the expected type; a checker rule).
+  - gimli's `Lru<(usize, Mapping), MAPPINGS_CACHE_SIZE>`: the header lowering leaves a const argument that names a
+    const item as `{error}` (array lengths that are expressions get anonymous-const sites, `prep/synth.rs`; const
+    arguments do not), so `gimli::Cache` has no layout and backtrace symbolization is a stub.
+  - `Box<dyn FnOnce>` called as a temporary through a box (`make()()`) frees nothing; a part moved out of a temporary
+    through a box is not tracked.
 - **Flaky crashes (investigated):** builds are byte-identical run to run (100 builds of M1 `p24` under load), and
   M1/M2 binaries read no uninitialized stack (`CONCORDE_POISON_STACK`). Launching a binary while the machine is busy
   crashes it now and then before `main` (SIGSEGV, SIGBUS, SIGILL, SIGTRAP; the program's own signal handler never

@@ -74,10 +74,31 @@ impl Fx<'_, '_, '_> {
         let (et, n, len) = self.slice_parts(pl, ty)?;
         let pats = self.kids(pat);
         let etl = self.tl(et)?;
-        let rest = pats.iter().position(|&p| self.nk(p) == k::PAT_REST);
+        let is_rest = |s: &Self, p: u32| {
+            s.nk(p) == k::PAT_REST
+                || (s.nk(p) == k::PAT_IDENT && s.kids(p).first().is_some_and(|&c| s.nk(c) == k::PAT_REST))
+        };
+        let rest = pats.iter().position(|&p| is_rest(self, p));
         let base = self.addr(pl);
         for (i, &p) in pats.iter().enumerate() {
             if Some(i) == rest {
+                // `rest @ ..`: the elements the others leave, a subslice (or a shorter array) from element `i`.
+                if self.nk(p) == k::PAT_IDENT {
+                    let bt = self.nty(p)?;
+                    let sub = match self.cx.pointee(bt) {
+                        Some(pt) if matches!(self.cx.tkind(pt), tk::SLICE | tk::ARRAY) => pt,
+                        _ => bt,
+                    };
+                    let meta = match len {
+                        Some(l) if self.cx.tkind(sub) == tk::SLICE => {
+                            let c = self.konst(TY_I64, pats.len() as u64 - 1);
+                            Some(self.b.bin_new(OP_SUB, TY_I64, l, c))
+                        }
+                        _ => None,
+                    };
+                    let start = Pl { b: Base::Ptr(base), off: i as u32 * etl.size, meta };
+                    self.bind_var(p, start, sub, origin)?;
+                }
                 continue;
             }
             let ep = self.slice_elem(base, len, n, rest, i, pats.len(), etl.size);

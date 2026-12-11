@@ -180,6 +180,8 @@ impl Fx<'_, '_, '_> {
                 other => self.into_place(other)?,
             },
         };
+        // An owned box callee (`Box<dyn FnOnce()>`): a `call_once` moves its contents out.
+        let owned_box = self.cx.box_inner(t).is_some().then_some(pl);
         // Peel references and boxes (the checker autoderefs the callee).
         loop {
             if matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
@@ -237,6 +239,11 @@ impl Fx<'_, '_, '_> {
                     *a0 = t;
                 }
                 let def = self.dyn_call_method(t, def)?;
+                if let Some(bp) = owned_box
+                    && self.cx.name_of(def) == "call_once"
+                {
+                    self.note_box_contents_moved(callee, bp);
+                }
                 let slot = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
                     Instance::Virtual { slot, .. } => slot,
                     other => {
@@ -257,6 +264,37 @@ impl Fx<'_, '_, '_> {
                 }
                 let fp = self.vtable_fn(meta, slot);
                 self.emit_call(Target::Indirect(fp), &vals, ret)
+            }
+            // A type with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`): the impl's `extern "rust-call"`
+            // method, the arguments as one tuple.
+            tk::ADT => {
+                let (def, args) = self.tb.callee.get(&n).cloned().ok_or("call of a struct without a callee")?;
+                let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
+                if let Some(a0) = args.first_mut() {
+                    *a0 = t;
+                }
+                let tup_t = *args.get(1).ok_or("Fn* call without an argument tuple")?;
+                let recv = match self.cx.name_of(def).as_str() {
+                    "call_once" => {
+                        let tl = self.tl(t)?;
+                        self.note_move(callee);
+                        (self.load_v(pl, &tl), t)
+                    }
+                    name => {
+                        let rt = self.cx.tcx().mk(if name == "call_mut" { tk::REF_MUT } else { tk::REF }, t, 0);
+                        (V::Sc(self.addr(pl), TY_PTR), rt)
+                    }
+                };
+                let ttl = self.tl(tup_t)?;
+                let tp = self.obj(ttl.size, ttl.align);
+                for (i, &a) in argn.iter().enumerate() {
+                    let (v, at) = self.expr_t(a)?;
+                    let fp = self.field_pl(tp, tup_t, 0, i)?;
+                    let atl = self.tl(at)?;
+                    self.store_v(fp, v, &atl);
+                }
+                let tv = self.load_v(tp, &ttl);
+                self.call_def(def, args, vec![recv, (tv, tup_t)], ret)
             }
             _ => Err(format!("call of a value of type {}", self.cx.show(t))),
         }
@@ -333,6 +371,15 @@ impl Fx<'_, '_, '_> {
                 r => return r,
             }
         }
+        // `ptr::drop_in_place`'s helper (lang item `drop_glue`): its body is empty, the compiler puts the type's drop
+        // glue in its place.
+        if path == "core::ptr::drop_glue" {
+            let (v, t) = *vals.first().ok_or("drop_glue without an argument")?;
+            let pt = self.cx.pointee(t).ok_or("drop_glue of a non-reference")?;
+            let (d, m) = self.ptr_parts(v, t)?;
+            self.drop_value(Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt)?;
+            return Ok(V::Zst);
+        }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {
             Instance::Item { def: d, args: a } => {
@@ -376,6 +423,54 @@ impl Fx<'_, '_, '_> {
                 let dst = self.obj(tl.size, tl.align);
                 self.copy(dst, p, tl.size);
                 Ok(self.load_v(dst, &tl))
+            }
+            // `Fn*::call*` of a fn pointer / fn item (`f.call((x,))`, `FnOnce::call_once(f, args)`), or `call_once` of a
+            // closure by value: the arguments tuple untupled.
+            "fn_ptr" | "closure_once" if vals.len() == 2 => {
+                let (sv, sty) = vals[0];
+                let (tv, tt) = vals[1];
+                let st = args[0];
+                let ttl = self.tl(tt)?;
+                let tp = self.v_place(tv, &ttl);
+                let mut avals = vec![];
+                for (i, ft) in self.field_tys(tt, 0)?.into_iter().enumerate() {
+                    let fp = self.field_pl(tp, tt, 0, i)?;
+                    let ftl = self.tl(ft)?;
+                    avals.push((self.load_v(fp, &ftl), ft));
+                }
+                // The value itself, in memory (`call`/`call_mut` take it by reference).
+                let by_ref = sty != st;
+                let spl = if by_ref {
+                    let (d, _) = self.ptr_parts(sv, sty)?;
+                    Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: None }
+                } else {
+                    let stl = self.tl(st)?;
+                    self.v_place(sv, &stl)
+                };
+                let e = self.cx.ent(st);
+                match self.cx.tkind(st) {
+                    tk::FN_PTR => {
+                        let f = self.ld(spl, TY_PTR);
+                        self.emit_call(Target::Indirect(f), &avals, ret)
+                    }
+                    tk::FN_DEF => {
+                        let a = self.cx.list(e[2]);
+                        self.call_def(e[1], a, avals, ret)
+                    }
+                    tk::CLOSURE => {
+                        let cl = self.cx.list(e[2]);
+                        let key = Key { kind: kind::CLOSURE, def: e[1], args: cl[..cl.len() - 3].to_vec() };
+                        let f = self.cx.func_id(self.b.m, key);
+                        let env = self.addr(spl);
+                        avals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
+                        let v = self.emit_call(Target::Direct(f), &avals, ret)?;
+                        if !by_ref {
+                            self.drop_value(spl, st)?;
+                        }
+                        Ok(v)
+                    }
+                    _ => Err(format!("shim {builtin} for {}", self.cx.show(st))),
+                }
             }
             _ => Err(format!("shim {builtin} for {} ({} args)", self.cx.path(method), args.len())),
         }

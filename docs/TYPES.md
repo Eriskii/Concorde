@@ -380,6 +380,53 @@ answers the item rules see.
    Oracle: `vec::{impl#17}::from_iter` now matches; `FloatExt::integer_decode` (unsupported before rule 11) is now
    compared and shows 13 semantic mismatches of an older gap: `<<Self as Float>::Int as BitAnd>::Output` is not
    normalized through the associated type's own bounds (`type Int: Integer`), which rustc does.
+14. **A projection's answer is normalized in turn** (`fire_basic.rs`, `fire_proj`): the projections inside the term
+   become variables with pending projections (`<Zip<A, B> as Iterator>::Item` is `(A::Item, B::Item)`, each
+   normalized once its iterator is known); a rigid answer (the alias itself) is kept. Items of `iter::zip` behind a
+   tuple pattern got the unnormalized `A::Item` (bignum's `(*a).carrying_add(*b, c)` found no method).
+15. **A variable is never bound to a projection that has inference variables** (`fire.rs`, `solve_trait`, through
+   `sig.rs`, `norm_open_aliases`): the bindings a selection or evaluation reports get such projections replaced by
+   variables with pending projections, like a signature's. Evaluating `Map<Zip<?A, ?B>, F>: Iterator` bound the
+   closure's parameter to `(<?A as Iterator>::Item, ..)`; a method probe on that type took it for a rigid alias and
+   picked `<<?A as Iterator>::Item as Clone>::clone` by autoref (`Vec::spec_extend_from_within`'s `src.clone()` gave
+   `&T` instead of `T`).
+16. **A closure with an unannotated parameter given to a constructor waits for the field type** (`fire_call.rs`,
+   `fire_call`: the argument's coercion gets `c = 1`, like a closure body's): `Some(|ptr| drop_in_place(ptr.cast::<T>()))`
+   against `Option<unsafe fn(*mut u8)>` becomes a fn pointer with known inputs (rustc's expectation through the
+   constructor's output). It unified at once, making the field type the closure, and `ptr.cast` found no method
+   (hashbrown's `reserve_rehash`). Only constructors, only closures with a parameter to deduce: a generic fn's closure
+   argument still unifies at once, so its `F: Fn*` bounds deduce the signature, and `AssertUnwindSafe(|| ..)` keeps
+   its return type from `catch_unwind`'s bound.
+17. **Reference coercions to `&?T`: the first decides `?T` at once, one with a source that derefs may wait**
+   (`fire_basic.rs`, `fire_coerce`; `fire_call.rs`, `shared_pointee`). A coercion whose target pointee is still a
+   variable unifies with `unify_now` instead of a queued equality, so the next sites of the round see `?T`, as rustc
+   checks arguments in order (the queue drains last-in first, so the last argument used to win). When the input is
+   `&?T` / `&mut ?T` with `?T` in another input too (`c = 2`), and the source pointee derefs (a reference, a box, a
+   `Deref` impl), it waits in phase 0 for the others: in `mem::swap(this, &mut guard)` the table decides `?T` and the
+   guard derefs to it (`T` was the guard: `swap` wrote 48 bytes over a 32-byte table), and in
+   `mem::replace(&mut self.borrow_mut(), t)` `t` decides it (rustc gets it from the expected output, which this
+   checker does not propagate). Oracle: semantic mismatches 512 to 477; `CStr::clone_into` turns from a mismatch
+   into unsupported (`mem::replace(&mut target.inner, Box::new([0]))`: the second argument decides `?T` first, where
+   rustc's first argument does).
+18. Solver: **a where-clause does not match a goal through a projection against a type parameter, or two
+   projections of different items on type parameters** (`unify.rs`, `clause_matches`, used by `assemble` for trait
+   candidates and `step_proj` for projection clauses; was: every alias pair the unification left counted as equal).
+   The clause `<<I as IntoIterator>::IntoIter as Iterator>::Item == <I as IntoIterator>::Item`, elaborated from
+   `I: IntoIterator`, answered `<Self as Iterator>::Item` with `I::Item` (`Iterator::cmp`'s closure kept variables,
+   `cmp_by` and `eq` typed `X` as `I::Item`), and `<I as IntoIterator>::IntoIter: Iterator` made `Self::Item: Iterator`
+   hold (`x.cmp(&y)` on items picked `Iterator::cmp`). A projection against any other type still matches, since the
+   clauses are not normalized (`<Iter<'a, T> as Iterator>::Item` in an impl's where-clause is `&'a T`). Oracle:
+   semantic mismatches 477 to 430.
+19. **`Box<?T>` to `Box<dyn ..>` waits for `?T` in phase 0** (`fire_basic.rs`, `fire_coerce`): the unsizing used to be
+   recorded at once and the object never gave the closure behind `?T` its signature
+   (`Box::new(move |x| n + x)` as `Box<dyn FnOnce(i32) -> i32>` left `x` unknown).
+20. **`Box<[T; N]>` to `Box<[T]>` is an unsizing coercion, and `Box<?T>` to `Box<[U]>` / `Box<str>` waits for `?T`**
+   (`fire_basic.rs`, `fire_coerce`, `is_array_unsize_adt` and `waits_for_unsize_source`; was: only `dyn` targets
+   counted, so `let c: Box<[D]> = Box::new([a, b])` unified `Box::new`'s `T` with `[D]` or recorded no unsizing, and
+   the box's length was whatever the second word held). The element types unify, the other arguments too.
+21. **A type-relative path's trait candidates get const variables for const parameters** (`fire_path.rs`,
+   `pathrel_on`; was: a type variable): `Self::spec_eq(a, b)` in `impl<T, U, const N: usize> SpecArrayEq<U, N> for T`
+   found no item (`[u8; N] != [u8; N]` called a stub).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

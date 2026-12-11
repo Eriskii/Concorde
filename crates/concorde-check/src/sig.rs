@@ -11,6 +11,8 @@ use concorde_ty::solve_cpu::fold::{Fold, Folder};
 struct AliasToVar<'a> {
     inf: &'a mut crate::infer::Infer,
     found: Vec<(u32, u32)>,
+    /// Only projections that mention inference variables (the others are rigid or normalize the same later).
+    open_only: bool,
 }
 
 impl Folder for AliasToVar<'_> {
@@ -18,7 +20,10 @@ impl Folder for AliasToVar<'_> {
         tf::HAS_PROJ
     }
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
-        if t & concorde_ty::consts::CONST_TAG == 0 && tcx.kind(t) == tk::ALIAS_PROJ {
+        if t & concorde_ty::consts::CONST_TAG == 0
+            && tcx.kind(t) == tk::ALIAS_PROJ
+            && (!self.open_only || tcx.flags(t) & tf::HAS_INFER != 0)
+        {
             let v = self.inf.fresh(tcx, CLASS_ANY);
             self.found.push((t, v));
             return Fold::Replace(v);
@@ -74,11 +79,25 @@ impl Chk<'_> {
 
     /// Replaces every projection in `t` by a fresh variable and queues the projection to be solved for it.
     pub fn norm_aliases(&mut self, bi: usize, t: u32) -> u32 {
+        self.alias_vars(bi, t, false)
+    }
+
+    /// Like `norm_aliases`, for the projections whose arguments still have inference variables: a solver answer
+    /// (`(<?A as Iterator>::Item, ..)` for `Zip<?A, ?B>`) never binds a variable to one, which would make it look
+    /// rigid (a method probe on it took `<Self as Clone>::clone` with `Self` the alias).
+    pub fn norm_open_aliases(&mut self, bi: usize, t: u32) -> u32 {
+        if self.s.tcx.arg_flags(t) & tf::HAS_INFER == 0 {
+            return t;
+        }
+        self.alias_vars(bi, t, true)
+    }
+
+    fn alias_vars(&mut self, bi: usize, t: u32, open_only: bool) -> u32 {
         if self.s.tcx.arg_flags(t) & tf::HAS_PROJ == 0 {
             return t;
         }
         let _p = prof::span(sp::NORM_ALIASES);
-        let mut f = AliasToVar { inf: &mut self.inf, found: vec![] };
+        let mut f = AliasToVar { inf: &mut self.inf, found: vec![], open_only };
         let out = self.s.tcx.fold(t, &mut f);
         let found = std::mem::take(&mut f.found);
         for (alias, v) in found {

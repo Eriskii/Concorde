@@ -87,5 +87,18 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let last = v.iter().last();
     let nth = v.iter().nth(4);
     outln!("{:?} {:?} {:?}", last, nth, v.first());
+    // `iter::zip` items behind a pattern (their types come from a projection inside a projection), and `rest @ ..`.
+    let mut acc = [1u32, 2, 3];
+    for (a, b) in core::iter::zip(&mut acc, &v) {
+        let (s, _) = (*a).overflowing_add(*b);
+        *a = s;
+    }
+    outln!("{:?}", acc);
+    if let [first, rest @ ..] = &v[..] {
+        outln!("{} {:?} {}", first, rest, rest.len());
+    }
+    if let [.., pen, _] = v {
+        outln!("{}", pen);
+    }
     0
 }

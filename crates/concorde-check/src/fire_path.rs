@@ -208,8 +208,10 @@ impl Chk<'_> {
             {
                 let ng = self.w.gen_total[tr as usize] as usize;
                 let mut args = vec![sr];
-                for _ in 1..ng {
-                    args.push(self.fresh());
+                for j in 1..ng {
+                    // A const parameter of the trait (`SpecArrayEq<U, const N: usize>`) gets a const variable.
+                    let a = if self.is_const_arg(tr, j) { self.fresh_const() } else { self.fresh() };
+                    args.push(a);
                 }
                 self.use_eval = true;
                 let st = self.solve_trait(bi, tr, &args, false);

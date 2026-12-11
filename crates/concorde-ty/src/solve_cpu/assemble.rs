@@ -5,7 +5,7 @@ use super::consts::dyf;
 use super::goal::*;
 use super::solver::Solver;
 use super::tcx::dyn_parts;
-use super::unify::{UState, unify_args};
+use super::unify::{UState, clause_matches, unify_args};
 use crate::consts::{UNSET, pk, tf, tk};
 use crate::index::iflag;
 use std::collections::HashSet;
@@ -111,7 +111,7 @@ impl Solver<'_> {
                     continue;
                 }
                 n_checks += (trait_def == tr) as u32;
-                if trait_def == tr && unify_args(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0), true) {
+                if trait_def == tr && clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
             }

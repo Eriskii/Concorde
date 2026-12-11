@@ -98,6 +98,7 @@ impl Chk<'_> {
         if matches!(sol.ans.status, Status::Ok | Status::Ambig) && apply {
             for (v, t) in self.s.bindings(&sol) {
                 let vt = self.inf.vty(&mut self.s.tcx, v);
+                let t = self.norm_open_aliases(bi, t);
                 self.unify(vt, t);
             }
         }

@@ -1,11 +1,16 @@
 //! Calls: fn items, constructors, fn pointers, closures, and overloaded calls through `Fn*` bounds.
 
 use crate::ast::{NONE, k};
-use crate::cx::{Callee, Chk};
+use crate::cx::{Callee, Chk, pk};
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::Status;
+
+/// Whether closure `n` has a parameter without a type annotation (whose type the expected signature gives).
+fn untyped_params(b: &crate::ast::Body, n: u32) -> bool {
+    b.kids(n).into_iter().any(|c| b.kind[c as usize] == k::PARAM && b.fl(c) & k::F_HAS_TY == 0)
+}
 
 impl Chk<'_> {
     /// Arguments are coercion sites to the formal inputs; the call's type is the output.
@@ -17,13 +22,36 @@ impl Chk<'_> {
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
             let at = self.ty[ga as usize];
-            match ins.get(j) {
-                Some(&inp) => self.coerce_site(bi, ga, at, inp),
-                None => {}
+            if let Some(&inp) = ins.get(j) {
+                self.coerce_site(bi, ga, at, inp);
+                if self.shared_pointee(ins, j) {
+                    self.pend.last_mut().unwrap().c = 2;
+                }
             }
         }
         let t = self.ty[g as usize];
         self.unify(t, out);
+    }
+
+    /// Whether input `j` is `&?T` / `&mut ?T` with `?T` also in another input (`mem::swap(x: &mut T, y: &mut T)`,
+    /// `mem::replace(dest: &mut T, src: T)`): the argument's coercion may wait for the others to decide `?T`
+    /// (`fire_coerce`), as rustc checks them in order.
+    fn shared_pointee(&mut self, ins: &[u32], j: usize) -> bool {
+        let t = self.shallow(ins[j]);
+        if !matches!(self.kind(t), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let pt = self.shallow(self.ent(t)[1]);
+        let Some((v, _)) = self.s.tcx.as_infer(pt) else { return false };
+        if !self.is_unresolved_var(pt) {
+            return false;
+        }
+        ins.iter().enumerate().any(|(k, &x)| {
+            k != j
+                && self.s.tcx.any_node(x, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| {
+                    tcx.as_infer(y).is_some_and(|(w, _)| w == v)
+                })
+        })
     }
 
     pub fn fire_call(&mut self, i: usize) -> Fire {
@@ -44,7 +72,20 @@ impl Chk<'_> {
                 let sig = if ctor { self.ctor_sig(bi, e[1], &fargs) } else { self.inst_sig(bi, e[1], &fargs) };
                 let Some((ins, out)) = sig else { return Fire::Done };
                 let variadic = !ctor && self.is_variadic(e[1]);
+                let n0 = self.pend.len();
                 self.call_args(bi, g, args, &ins, out, variadic);
+                if ctor {
+                    // A closure given to a constructor (`Some(|p| ..)`) is checked against the expected field type
+                    // (rustc's expectation through the constructor's output): its coercion waits for the field type,
+                    // so `Option<unsafe fn(*mut u8)>` makes it a fn pointer with known inputs instead of the field
+                    // type becoming the closure.
+                    for q in &mut self.pend[n0..] {
+                        let n = q.node - base;
+                        if q.kind == pk::COERCE && b.kind[n as usize] == k::E_CLOSURE && untyped_params(b, n) {
+                            q.c = 1;
+                        }
+                    }
+                }
                 Fire::Done
             }
             tk::FN_PTR => {

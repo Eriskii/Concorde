@@ -4,7 +4,7 @@
 //! `layout[field] + addend` by `cg_image_copy`. See `IR.md` for the layout.
 
 use crate::ir::ModuleBuf;
-use crate::macho_fixups::{DataPlan, PAGE, plan_data};
+use crate::macho_fixups::{DataPlan, ImportTable, PAGE, import_table, plan_data};
 use crate::opcodes::*;
 
 pub const IDENT_MAX: usize = 48;
@@ -258,13 +258,14 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan) {
     assert_eq!(w.buf.len() - lc_start, size_cmds as usize);
 }
 
-/// Chained fixups blob: `__DATA_CONST` holds the GOT (one bind per import); `__DATA` holds the chains over the
-/// data image (rebases, TLV thunk binds).
-fn fixups(m: &ModuleBuf, d: &DataPlan, w: &mut W) {
+/// Chained fixups blob: `__DATA_CONST` holds the GOT (one bind per import, binding its entry of the deduplicated
+/// import table `it`); `__DATA` holds the chains over the data image (rebases, TLV thunk binds).
+fn fixups(m: &ModuleBuf, d: &DataPlan, it: &ImportTable, w: &mut W) {
     let n = m.imports.len() as u32;
+    let n_names = it.names.len() as u32;
     let mut syms = Vec::new();
     let mut offs = Vec::new();
-    for s in &m.imports {
+    for s in &it.names {
         offs.push(syms.len() as u32);
         syms.extend_from_slice(s.as_bytes());
         syms.push(0);
@@ -276,12 +277,12 @@ fn fixups(m: &ModuleBuf, d: &DataPlan, w: &mut W) {
     let data_starts = got_starts + got_len;
     let data_len = if d.n_fixups > 0 { (22 + 2 * d.page_start.len() as u32 + 7) & !7 } else { 0 };
     let imports = starts + data_starts + data_len;
-    let symbols = imports + 4 * n;
+    let symbols = imports + 4 * n_names;
     w.u32(0); // fixups_version
     w.u32(starts);
     w.u32(imports);
     w.u32(symbols);
-    w.u32(n);
+    w.u32(n_names);
     w.u32(1); // DYLD_CHAINED_IMPORT
     w.u32(0); // uncompressed symbols
     w.u32(0); // pad to 32
@@ -365,7 +366,8 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
     // Fixups first: its length is needed by the header.
     let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
     let plan = plan_data(m);
-    fixups(m, &plan, &mut wf);
+    let it = import_table(m);
+    fixups(m, &plan, &it, &mut wf);
     let fixups_len = wf.buf.len() as u32;
     wf.buf.resize(wf.buf.len() + 16, 0); // empty string table
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
@@ -395,7 +397,7 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
         let mut got = Vec::new();
         for i in 0..n {
             let next = if i + 1 < n && (i + 1) % GOT_PER_PAGE != 0 { 2u64 } else { 0 };
-            got.extend_from_slice(&(i | next << 51 | 1u64 << 63).to_le_bytes());
+            got.extend_from_slice(&(it.ordinal[i as usize] as u64 | next << 51 | 1u64 << 63).to_le_bytes());
         }
         add(&mut blob, &mut regions, &got, LF_GOT_OFF, 0);
     }

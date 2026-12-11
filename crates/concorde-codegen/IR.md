@@ -187,7 +187,8 @@ immediates, a rule evaluated on the op (`RULE_B12`).
 ```
 __PAGEZERO    4 GiB
 __TEXT        file 0, 16 KiB-aligned: header + load commands, __text (all code), __const (rodata)
-__DATA_CONST  __got (one chained-fixup bind per import), in whole 16 KiB pages (one chain per page; at least one page)
+__DATA_CONST  __got (one chained-fixup bind per import), in whole 16 KiB pages (one chain per page; at least one page);
+              the binds name entries of a deduplicated import table (each symbol once, see "Launch reliability")
 __DATA        >= 16 KiB: __data (initialized writable statics), __thread_vars, __thread_data, __thread_bss
 __LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (CodeDirectory v0x20400, SHA-256,
               4 KiB pages, linker-signed flag, no requirements)
@@ -201,6 +202,16 @@ __LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (Co
 
 Everything that depends on the code size is computed on the GPU (`cg_layout`) and patched into a
 position-independent template (`cg_image_patch`, `cg_image_copy`); see `src/macho.rs`.
+
+## Launch reliability
+
+**Import table.** dyld resolves every entry of the chained-fixup import table at launch (one symbol lookup through
+libSystem and its re-exports, about 1 us each), not every GOT slot. `macho_fixups::import_table` lists each
+distinct name once; GOT slot `i` (import id `i`, which `CallExt` addresses) binds `ordinal[i]`. Names repeat when
+a caller renames imports after lowering: the driver binds every symbol libSystem lacks to `_abort`. Builds from
+early December had 2282 such slots out of 2311 (today: 8 of 38 in an M1 program, 30 of 279 in the std hello). 3,000 duplicate entries cost 3.0 ms of
+user CPU per launch: 3.7-3.8 ms against 0.72-0.78 ms with the table deduplicated, and 0.7 ms for a rustc no-op
+(`cpu_twin::duplicate_import_names_bound_once` builds that module).
 
 ## What the full language still needs
 

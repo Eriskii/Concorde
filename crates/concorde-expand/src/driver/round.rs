@@ -6,6 +6,7 @@ use crate::expand::{ExpandError, expand_rules_full};
 use crate::parse::FragParser;
 use crate::program::MF_OPAQUE;
 use crate::program::Program;
+use concorde_cpu::trace;
 
 /// Expands a batch of `macro_rules!` invocations (see `gpu::GpuBackend`).
 pub trait RuleBackend {
@@ -190,6 +191,7 @@ impl Expander {
         let mut still = vec![];
         let mut rules: Vec<(u32, u32, Call)> = vec![];
         let mut cpu_jobs: Vec<(u32, u32, Call)> = vec![];
+        let span = trace::span("expand: resolve calls");
         for node in calls {
             if self.dead[node as usize] != 0 {
                 continue;
@@ -205,7 +207,9 @@ impl Expander {
                 cpu_jobs.push((node, m, call));
             }
         }
+        drop(span);
         let tr = std::time::Instant::now();
+        let span = trace::span("expand: macro_rules");
         if let Some(b) = backend.as_mut() {
             let bases: Vec<u32> = rules.iter().map(|(_, m, call)| self.begin_rules(*m, call)).collect();
             let jobs: Vec<(u32, (u32, u32))> =
@@ -242,6 +246,8 @@ impl Expander {
         }
         let rules_end = std::time::Instant::now();
         st.rules_ms += (rules_end - tr).as_secs_f64() * 1e3;
+        drop(span);
+        let span = trace::span("expand: builtins");
         for (node, m, call) in cpu_jobs {
             let start = self.toks.len();
             match self.expand_call(m, &call, None, true) {
@@ -258,6 +264,8 @@ impl Expander {
         }
         let td = std::time::Instant::now();
         st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
+        drop(span);
+        let span = trace::span("expand: derives");
         let derives: Vec<u32> = derives.into_iter().filter(|&n| self.dead[n as usize] == 0).collect();
         if !derives.is_empty() {
             let before = outs.len();
@@ -265,6 +273,7 @@ impl Expander {
             st.derives += outs.len() - before;
         }
         st.derive_ms = td.elapsed().as_secs_f64() * 1e3;
+        drop(span);
         st.unresolved = still.len();
         self.pending = still;
         if outs.is_empty() {
@@ -279,8 +288,10 @@ impl Expander {
         st.expand_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let t1 = std::time::Instant::now();
+        let span = trace::span("expand: parse outputs");
         let parsed = syn.parse_items(&self.toks, round_lo, round_hi, &starts)?;
         st.parse_ms = t1.elapsed().as_secs_f64() * 1e3;
+        drop(span);
         st.parse_errors = parsed.errors.len();
         for e in &parsed.errors {
             let node = jobs.get(e.file).map_or(NONE, |j| j.0);
@@ -291,7 +302,10 @@ impl Expander {
         }
 
         let t2 = std::time::Instant::now();
+        let span = trace::span("expand: append");
         let base = self.append_parsed(&parsed.arena, round_lo as u32, NONE);
+        drop(span);
+        let span = trace::span("expand: link outputs");
         st.nodes = parsed.arena.len();
         let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
         let mut i = base;
@@ -371,6 +385,8 @@ impl Expander {
         for (j, root) in exp_roots {
             self.expansions[first_exp + j].root = root as u32;
         }
+        drop(span);
+        let _span = trace::span("expand: cfg and scan");
         self.kill_scan(vec![(base, self.arena.len())]);
         st.scan_ms = t2.elapsed().as_secs_f64() * 1e3;
         self.stats.push(st.clone());

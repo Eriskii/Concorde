@@ -244,6 +244,13 @@ pub fn run_with<R: Send>(
     // driver work for 150 MB, otherwise paid by the resolver's first command buffer) while the remaining rounds run.
     drop(span);
     let span = trace::span("front: item expansion round 0");
+    // Round 0 parses about 0.4x the loaded tokens of macro output (the std graph: 1.4M tokens, 5,800 pieces): the
+    // parser's buffers are faulted in on a thread of their own while the round expands (its parse 6.2 -> 3.9 ms on
+    // the CPU, `examples/expand_timing.rs`). `CONCORDE_FRONT_PREFAULT_PARSE=0` leaves it out.
+    if std::env::var_os("CONCORDE_FRONT_PREFAULT_PARSE").is_none_or(|v| v != "0") {
+        let tokens = nt * 2 / 5;
+        drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    }
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
     drop(span);
     let (cols, tb) = (prefault.join(), prefault_toks.join());

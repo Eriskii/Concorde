@@ -32,6 +32,7 @@ pub mod intrinsics;
 pub mod intrinsics_bits;
 pub mod item;
 pub mod merge;
+pub mod moves;
 pub mod panic;
 pub mod pat;
 pub mod pat_bind;

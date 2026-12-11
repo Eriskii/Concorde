@@ -92,6 +92,10 @@ pub struct Fx<'c, 'a, 'm> {
     /// Parts moved out of a temporary (by its drop flag): byte ranges (offset into the temporary, size). Its drop
     /// then drops the other fields only.
     pub temp_moved: FxMap<Slot, Vec<(u32, u32)>>,
+    /// Per local, the paths the body may move out of (`moves.rs`, computed at the first declaration).
+    pub move_cands: Option<FxMap<u32, Vec<Vec<u32>>>>,
+    /// The part flags of a local, by its drop flag: (path, flag set when that part is moved out).
+    pub part_flags: FxMap<Slot, Vec<(Vec<u32>, Slot)>>,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -138,6 +142,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             fid,
             promote: false,
             temp_moved: FxMap::default(),
+            move_cands: None,
+            part_flags: FxMap::default(),
         }
     }
 

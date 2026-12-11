@@ -221,6 +221,7 @@ impl Fx<'_, '_, '_> {
                 let one = self.konst(TY_I8, 1);
                 self.b.copy(TY_I8, flag, one);
                 self.lflag.insert(pat, flag);
+                self.declare_parts(pat, flag);
                 self.scopes[0].push(DropEnt { pl, ty: t, flag });
             }
             return Ok(());

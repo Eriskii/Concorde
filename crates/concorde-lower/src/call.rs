@@ -180,6 +180,8 @@ impl Fx<'_, '_, '_> {
                 other => self.into_place(other)?,
             },
         };
+        // An owned box callee (`Box<dyn FnOnce()>`): a `call_once` moves its contents out.
+        let owned_box = self.cx.box_inner(t).is_some().then_some(pl);
         // Peel references and boxes (the checker autoderefs the callee).
         loop {
             if matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
@@ -237,6 +239,11 @@ impl Fx<'_, '_, '_> {
                     *a0 = t;
                 }
                 let def = self.dyn_call_method(t, def)?;
+                if let Some(bp) = owned_box
+                    && self.cx.name_of(def) == "call_once"
+                {
+                    self.note_box_contents_moved(callee, bp);
+                }
                 let slot = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
                     Instance::Virtual { slot, .. } => slot,
                     other => {
@@ -363,6 +370,15 @@ impl Fx<'_, '_, '_> {
                 Err(e) if e.ends_with("is not supported yet") && self.cx.body_of(def).is_ok() => {}
                 r => return r,
             }
+        }
+        // `ptr::drop_in_place`'s helper (lang item `drop_glue`): its body is empty, the compiler puts the type's drop
+        // glue in its place.
+        if path == "core::ptr::drop_glue" {
+            let (v, t) = *vals.first().ok_or("drop_glue without an argument")?;
+            let pt = self.cx.pointee(t).ok_or("drop_glue of a non-reference")?;
+            let (d, m) = self.ptr_parts(v, t)?;
+            self.drop_value(Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt)?;
+            return Ok(V::Zst);
         }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {

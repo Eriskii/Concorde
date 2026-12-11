@@ -240,15 +240,24 @@ type the oracle's mono items use. Add it.
   then the arguments one by one) that loads and calls the fn pointer, calls the fn item, or calls the closure's body
   with the pointer as its environment (and drops the closure after `call_once`). The slot was null: `apply(&fp, 5)`
   with `fp: fn(i32) -> i32` jumped to 0. A direct `Fn*::call*` of a fn pointer, fn item or closure by value untuples
-  the argument tuple the same way. `Box<dyn FnOnce>` calls work through it; the box itself is not freed yet.
+  the argument tuple the same way. A `Box<dyn FnOnce>` call moves the contents out of the box, which is then freed
+  without dropping them (`moves.rs`).
 - **M3: 9 of 9** (2026-12-10 night). The `Iterator::cmp` closure was a solver bug (TYPES.md rule 18).
-- **Box contents are not dropped** (found 2026-12-10, open): the drop glue of `Box<T>` calls std's `Drop for Box`,
-  which only frees the allocation ("the T in the Box is dropped by the compiler before the destructor is run"), so a
-  boxed value's own drop never runs (`drop(Box::new(D))` prints nothing). Fixing it needs moves out of `*b` tracked
-  first (a moved-out box is freed without dropping its contents), the same machinery partial moves need.
-- **Not done:** `Box<dyn FnOnce>` calls (move out of the box, free it without dropping the contents), `call_once`
-  vtable shims, partial moves (a struct partly moved, by a field or a struct update, is not dropped at all: the fields
-  left in it leak instead of being dropped), phase-2 unwinding.
+- **`ptr::drop_in_place` dropped nothing and box contents were never dropped** (fixed): `drop_in_place` calls the
+  lang item `drop_glue`, whose body is empty because rustc substitutes the type's drop glue; the call now lowers to
+  the glue (`call.rs`), so `Vec`, `VecDeque`, `Rc` and the hash tables drop their elements. The glue of `Box<T>`
+  drops the contents before std's `Drop for Box`, which only frees ("the T in the Box is dropped by the compiler
+  before the destructor is run").
+- **Partial moves** (`moves.rs`): a part moved out of a local (`take(p.a)`, `let x = p.c.1`, `let v = *boxed`,
+  `boxed.field`, a `call_once` through a `Box<dyn FnOnce>`) sets a flag of its path (fields of structs and tuples,
+  `BOX_STEP` for box contents) instead of clearing the local's flag; the local's drop then drops the parts whose flags
+  are clear and frees a box whose contents moved out. The paths come from a scan of the body before lowering (value
+  uses of field and box-deref chains rooted at a local, of a type that needs drop); `declare_local` gives each a flag
+  in the init block. Whole reinitialization clears them, an assignment to a part drops its old value only if it was
+  not moved out. Before, a partial move cleared the whole local's flag and the rest leaked. Not covered: by-value
+  pattern bindings out of a local still clear its whole flag (the rest leaks), and a part moved out of a temporary
+  through a box.
+- **Not done:** phase-2 unwinding; by-value pattern bindings out of a local (the rest of it leaks).
 - **Flaky crashes (investigated):** builds are byte-identical run to run (100 builds of M1 `p24` under load), and
   M1/M2 binaries read no uninitialized stack (`CONCORDE_POISON_STACK`). Launching a binary while the machine is busy
   crashes it now and then before `main` (SIGSEGV, SIGBUS, SIGILL, SIGTRAP; the program's own signal handler never

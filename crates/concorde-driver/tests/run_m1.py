@@ -15,8 +15,11 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 CONCORDE = os.path.join(ROOT, "target", "release", "concorde")
 
 def run(cmd, timeout=20):
+    # `close_fds=False` makes subprocess use posix_spawn instead of fork + exec: a forked Python child can be hit by a
+    # thread an external injector starts in it just as it execs (crashes before `main`; codegen IR.md, "Launch
+    # reliability").
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, close_fds=False)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""

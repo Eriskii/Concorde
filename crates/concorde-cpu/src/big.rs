@@ -289,6 +289,77 @@ pub fn adopt(addr: *mut u8, len: usize) -> bool {
     ok && lock().insert(Block { addr: addr as usize, reserved: len, hwm: len })
 }
 
+/// Gives back the untouched end of every large block's reservation (beyond its high-water mark plus a quarter, when
+/// that end is at least `TRIM_MIN`), and unmaps the cached free blocks. Untouched pages cost nothing while the process
+/// runs, but the kernel's teardown at exit walks the whole range of every mapping with touched pages: about 500 MB of
+/// blocks in 64 MB reservations took 5.2 ms of teardown against 2.4 ms for the same pages mapped tightly (quiet
+/// machine; `docs/SPEED.md`, "Exit"). Meant for a helper thread late in the build, when few blocks still grow: a block
+/// that grows past its trimmed reservation moves, as any block that outgrows its reservation does. Returns the blocks
+/// trimmed or unmapped and the bytes of address space given back. Allocates nothing.
+pub fn trim() -> (usize, usize) {
+    if !on() {
+        return (0, 0);
+    }
+    let page = crate::page_size();
+    let (mut blocks, mut bytes) = (0, 0);
+    // In batches: the tails are unmapped outside the lock. The table may change between batches (a removal shifts
+    // entries back), so an entry can be met twice (already trimmed: nothing to do) or missed (left as it is).
+    let mut from = 0;
+    while from < SLOTS {
+        let mut tails = [(0usize, 0usize); 256];
+        let mut n = 0;
+        {
+            let mut st = lock();
+            while from < SLOTS && n < tails.len() {
+                let b = &mut st.table[from];
+                from += 1;
+                if b.addr == 0 {
+                    continue;
+                }
+                let keep = (b.hwm + b.hwm / 4).div_ceil(page) * page;
+                if keep < b.reserved && b.reserved - keep >= TRIM_MIN {
+                    // Shrunk first, so that no `realloc` grows into the tail once the lock is released.
+                    tails[n] = (b.addr + keep, b.reserved - keep);
+                    b.reserved = keep;
+                    n += 1;
+                }
+            }
+        }
+        for &(a, len) in &tails[..n] {
+            // SAFETY: the end of a block's reservation that no block covers any more (its block was shrunk above,
+            // and a block freed meanwhile unmaps only its shrunk reservation).
+            unsafe { libc::munmap(a as *mut libc::c_void, len) };
+            bytes += len;
+        }
+        blocks += n;
+    }
+    loop {
+        let mut cached = [EMPTY; 64];
+        let n = {
+            let mut st = lock();
+            let n = st.n_cache.min(cached.len());
+            for c in cached.iter_mut().take(n) {
+                st.n_cache -= 1;
+                *c = st.cache[st.n_cache];
+                st.cache_bytes -= c.hwm;
+            }
+            n
+        };
+        if n == 0 {
+            break;
+        }
+        for &c in &cached[..n] {
+            unmap(c);
+            bytes += c.reserved;
+        }
+        blocks += n;
+    }
+    (blocks, bytes)
+}
+
+/// The least untouched end of a reservation that `trim` gives back.
+const TRIM_MIN: usize = 1 << 20;
+
 /// What [`realloc`] did.
 pub enum Realloc {
     /// `p` is not a large block.
@@ -399,6 +470,42 @@ mod tests {
             }
         }
         assert!(free(a, MIN));
+    }
+
+    /// A trimmed block keeps what it holds, grows in place within what is left of its reservation, and moves (with its
+    /// contents) past it.
+    #[test]
+    fn trim_shrinks_reservations_and_blocks_still_grow() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // No cached block of another test (with a higher high-water mark) serves the allocation.
+        trim();
+        let a = alloc(MIN, false);
+        assert!(!a.is_null());
+        unsafe { std::ptr::write_bytes(a, 3, MIN) };
+        let reserved = |p: *mut u8| {
+            let st = lock();
+            st.table[st.find(p as usize).unwrap()].reserved
+        };
+        assert_eq!(reserved(a), reservation(MIN));
+        let (blocks, bytes) = trim();
+        assert!(blocks >= 1 && bytes >= reservation(MIN) - 2 * MIN);
+        let keep = reserved(a);
+        assert!((MIN + MIN / 4..2 * MIN).contains(&keep), "{keep}");
+        assert_eq!(unsafe { *a.add(MIN - 1) }, 3);
+        // In place up to the trimmed reservation.
+        let Realloc::Done(b) = (unsafe { realloc(a, MIN, keep) }) else { panic!("not ours") };
+        assert_eq!(a, b);
+        unsafe { std::ptr::write_bytes(b.add(MIN), 4, keep - MIN) };
+        // Past it: moved and copied.
+        let Realloc::Done(c) = (unsafe { realloc(b, keep, 4 * MIN) }) else { panic!("not ours") };
+        assert_ne!(b, c);
+        assert_eq!(unsafe { *c.add(MIN - 1) }, 3);
+        assert_eq!(unsafe { *c.add(keep - 1) }, 4);
+        assert!(free(c, 4 * MIN));
+        // The freed block went to the cache; a second trim unmaps it.
+        assert!(lock().n_cache > 0);
+        trim();
+        assert_eq!(lock().n_cache, 0);
     }
 
     #[test]

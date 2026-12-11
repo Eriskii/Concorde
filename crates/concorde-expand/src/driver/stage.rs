@@ -105,9 +105,10 @@ impl Expander {
             let st = self.stage_bodies_serial(leaves)?;
             return Ok(StagePlan { st, pieces: vec![], plans: vec![], rows: Rows::default(), at: vec![], done: true });
         }
+        let span = concorde_cpu::trace::span("stage: pieces");
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
         let mut pieces: Vec<Piece> = vec![];
-        let mut seen: std::collections::HashSet<usize> = Default::default();
+        let mut seen: concorde_cpu::FxSet<usize> = Default::default();
         for &leaf in leaves {
             if self.body_root.contains_key(&leaf) || self.dead[leaf as usize] != 0 {
                 continue;
@@ -143,8 +144,13 @@ impl Expander {
             st.order.push(leaf);
             pieces.push(piece);
         }
+        drop(span);
+        let span = concorde_cpu::trace::span("stage: plan deferred bodies");
         let plans = self.plan_deferred(&pieces)?;
+        drop(span);
+        let span = concorde_cpu::trace::span("stage: derived bodies");
         let rows = self.lex_derived(&mut pieces)?;
+        drop(span);
         // Layout: piece sizes, scanned.
         let mut at: Vec<usize> = Vec::with_capacity(pieces.len() + 1);
         let mut end = st.lo;
@@ -169,7 +175,10 @@ impl Expander {
         }
         assert_eq!(self.toks.len(), st.lo, "the token buffer changed between plan_stage and write_stage");
         let total = at[pieces.len()] - st.lo;
+        let span = concorde_cpu::trace::span("stage: write");
         self.write_pieces(&pieces, &plans, &rows, &at, total);
+        drop(span);
+        let _span = concorde_cpu::trace::span("stage: record");
         for (i, p) in pieces.iter().enumerate() {
             st.starts.push(at[i] as u32);
             if let Piece::Plan(d) | Piece::Lexed(d, _, _) = *p {

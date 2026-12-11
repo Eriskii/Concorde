@@ -296,16 +296,44 @@ impl<'a> Part<'a> {
     }
 
     /// The node range of each piece: from its first root (a node without parent; a root's piece is the last one
-    /// starting at or before its first token) to the next piece's first root.
-    fn blocks(&self) -> Vec<(u32, u32)> {
+    /// starting at or before its first token) to the next piece's first root. The roots are found on `pool` (a scan of
+    /// every node: 1.5 ms on one thread for the std graph's bodies).
+    fn blocks(&self, pool: &concorde_cpu::Pool) -> Vec<(u32, u32)> {
         let (parent, tok_lo) = (self.cols[1], self.cols[3]);
         let pieces = self.at.len() - 1;
+        let n = parent.len();
+        let piece_of = |i: usize| self.at.partition_point(|&s| s <= tok_lo[i]).saturating_sub(1).min(pieces - 1);
+        // Per range of nodes, the first root of each piece met in it (pieces come in node order).
+        let ranges = n.div_ceil(BLOCKS_RANGE);
+        let firsts: Vec<std::sync::Mutex<Vec<(usize, u32)>>> = (0..ranges).map(|_| Default::default()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = |_id: usize| {
+            loop {
+                let r = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if r >= ranges {
+                    break;
+                }
+                let mut out = vec![];
+                let lo = r * BLOCKS_RANGE;
+                for (i, _) in parent[lo..(lo + BLOCKS_RANGE).min(n)].iter().enumerate().filter(|x| *x.1 == NONE) {
+                    let p = piece_of(lo + i);
+                    if out.last().is_none_or(|&(q, _)| q != p) {
+                        out.push((p, (lo + i) as u32));
+                    }
+                }
+                *firsts[r].lock().unwrap() = out;
+            }
+        };
+        if ranges > 1 && pool.threads() > 1 {
+            pool.run(&work);
+        } else {
+            work(0);
+        }
         let mut first = vec![u32::MAX; pieces];
-        for i in 0..parent.len() {
-            if parent[i] == NONE {
-                let p = self.at.partition_point(|&s| s <= tok_lo[i]).saturating_sub(1).min(pieces - 1);
+        for f in firsts {
+            for (p, i) in f.into_inner().unwrap() {
                 if first[p] == u32::MAX {
-                    first[p] = i as u32;
+                    first[p] = i;
                 }
             }
         }
@@ -324,10 +352,16 @@ impl<'a> Part<'a> {
     }
 }
 
+/// Nodes per unit of work of `Part::blocks`.
+const BLOCKS_RANGE: usize = 1 << 16;
+
 /// Appends the staged pieces' nodes to the arena in staged order (`src[i]`: which part and which of its pieces), with
 /// token indices moved to the staged range and parents to the new positions; returns the first new index.
 fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> usize {
-    let blk: Vec<Vec<(u32, u32)>> = parts.iter().map(|p| p.blocks()).collect();
+    let span = concorde_cpu::trace::span("assemble: blocks");
+    let blk: Vec<Vec<(u32, u32)>> = parts.iter().map(|p| p.blocks(ex.pool)).collect();
+    drop(span);
+    let span = concorde_cpu::trace::span("assemble: reserve");
     // Where each piece's nodes go.
     let mut dst = Vec::with_capacity(src.len());
     let mut total = 0usize;
@@ -344,6 +378,8 @@ fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts:
         // SAFETY: `total` elements of spare capacity were just reserved past `base`.
         ptrs[c] = unsafe { v.as_mut_ptr().add(base) };
     }
+    drop(span);
+    let _span = concorde_cpu::trace::span("assemble: write");
     let out = SendCols(ptrs);
     let next = std::sync::atomic::AtomicUsize::new(0);
     const BLOCK: usize = 256;
@@ -395,6 +431,9 @@ fn assemble(ex: &mut Expander, st: &StagedBodies, src: &[(usize, usize)], parts:
 /// The parse errors of the staged pieces, relative to `st.lo` and named by staged piece, sorted as one parse sorts
 /// them.
 fn errors(st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> Vec<SynError> {
+    if parts.iter().all(|p| p.errors.is_empty()) {
+        return vec![];
+    }
     let mut back = vec![HashMap::new(); parts.len()];
     for (i, &(w, p)) in src.iter().enumerate() {
         back[w].insert(p, i);

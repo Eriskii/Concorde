@@ -112,7 +112,7 @@ impl<T: ?Sized> Copy for Ro<'_, T> {}
 /// serial tail's scans use `threads` threads. The traits that block `use`s bring into scope come from the body
 /// records in `World::bodies`.
 pub fn prepare_world(w: &World, dump: &Dump<'_>, strips: &[String], threads: usize) -> Prepared {
-    tables(w, dump, strips, threads, None::<fn() -> Result<Option<BodyRes>, ()>>).0
+    tables(w, dump, strips, threads, None::<fn() -> Result<Option<BodyRes>, ()>>, NO_EARLY).0.with(None)
 }
 
 /// `prepare_world` beside the full body path pass (`concorde_front::Options::defer_body_paths`): `bodies` runs on this
@@ -127,18 +127,70 @@ pub fn prepare_world_beside<E>(
     threads: usize,
     bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
 ) -> (Prepared, Result<Option<BodyRes>, E>) {
-    let (p, r) = tables(w, dump, strips, threads, Some(bodies));
+    let (p, r) = tables(w, dump, strips, threads, Some(bodies), NO_EARLY);
+    (p.with(None), r.expect("the body records were made"))
+}
+
+/// Where `prepare_world_early` puts the solver world and the interner as soon as they are final (with what its `pick`
+/// made of them and the facts), for threads of the caller that need nothing else, while the body paths are still being
+/// made: the param env table (`gpu::env::build_beside`).
+pub type Early<T> = std::sync::OnceLock<(SWorld, Tcx, T)>;
+
+/// What `tables` gets for `early` when the caller keeps the solver world and the interner in the result.
+type Keep = Option<(&'static Early<()>, fn(&Facts, &SWorld))>;
+const NO_EARLY: Keep = None;
+
+/// `prepare_world_beside`, with the solver world and the interner put into `early` (by the thread that built them, the
+/// moment they are final, with `pick`'s result) instead of the result: `Tables::with` makes the `Prepared` once the
+/// caller takes them back.
+pub fn prepare_world_early<E, T: Send + Sync>(
+    w: &World,
+    dump: &Dump<'_>,
+    strips: &[String],
+    threads: usize,
+    bodies: impl FnOnce() -> Result<Option<BodyRes>, E>,
+    early: &Early<T>,
+    pick: impl FnOnce(&Facts, &SWorld) -> T + Send,
+) -> (Tables, Result<Option<BodyRes>, E>) {
+    let (p, r) = tables(w, dump, strips, threads, Some(bodies), Some((early, pick)));
     (p, r.expect("the body records were made"))
 }
 
-/// `prepare_world`, or with `later`, `prepare_world_beside`.
-fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
+/// What `prepare_world_early` returns: `Prepared` without the solver world and the interner.
+pub struct Tables {
+    pub facts: Facts,
+    pub file_of: FileMap,
+    pub stats: PrepStats,
+    own: Option<(SWorld, Tcx)>,
+}
+
+impl Tables {
+    /// The `Prepared` of these tables, with the solver world and the interner given back (those `tables` kept when
+    /// `world` is `None`).
+    pub fn with(self, world: Option<(SWorld, Tcx)>) -> Prepared {
+        let (sworld, tcx) = world.or(self.own).expect("the solver world and the interner");
+        Prepared {
+            facts: self.facts,
+            sworld,
+            tcx,
+            bodies: vec![],
+            body_paths: vec![],
+            file_of: self.file_of,
+            stats: self.stats,
+        }
+    }
+}
+
+/// `prepare_world`, or with `later`, `prepare_world_beside`; with `early`, the solver world and the interner go there.
+#[allow(clippy::type_complexity)]
+fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnce(&Facts, &SWorld) -> T + Send>(
     w: &World,
     dump: &Dump<'_>,
     strips: &[String],
     threads: usize,
     later: Option<F>,
-) -> (Prepared, Option<Result<Option<BodyRes>, E>>) {
+    early: Option<(&Early<T>, P)>,
+) -> (Tables, Option<Result<Option<BodyRes>, E>>) {
     use concorde_cpu::trace::span;
     let mut st = PrepStats::default();
     let t = std::time::Instant::now();
@@ -148,7 +200,8 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
     // The body records are in `World::bodies` already (else `later` makes them).
     let ready = later.is_none();
     let globbed = |u: &facts_build::BlockUses| u.globs.iter().map(|g| g.2).collect::<Vec<u32>>();
-    let (facts, sworld, tcx, fm, made) = std::thread::scope(|sc| {
+    let cell = early.as_ref().map(|e| e.0);
+    let (facts, own, fm, made) = std::thread::scope(|sc| {
         let paths = sc.spawn(move || {
             let dump = dr;
             DefPaths::build(dump.0)
@@ -210,12 +263,19 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
             let sp = span("prepare_world tail: anon_array_lens");
             facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx, threads);
             drop(sp);
-            (facts, sworld, tcx)
+            match early {
+                Some((cell, pick)) => {
+                    let t = pick(&facts, &sworld);
+                    let _ = cell.set((sworld, tcx, t));
+                    (facts, None)
+                }
+                None => (facts, Some((sworld, tcx))),
+            }
         };
-        let (mut facts, sworld, tcx, made) = match later {
+        let (mut facts, own, made) = match later {
             None => {
-                let (f, s, t) = world();
-                (f, s, t, None)
+                let (f, o) = world();
+                (f, o, None)
             }
             Some(make) => {
                 let h = sc.spawn(world);
@@ -223,10 +283,15 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
                 let made = make();
                 drop(sp);
                 let sp = span("prepare_world: wait for the tables");
-                let (f, s, t) = h.join().unwrap();
+                let (f, o) = h.join().unwrap();
                 drop(sp);
-                (f, s, t, Some(made))
+                (f, o, Some(made))
             }
+        };
+        let sworld = match (&own, cell) {
+            (Some((s, _)), _) => s,
+            (None, Some(c)) => &c.get().expect("the tables put the solver world").0,
+            (None, None) => unreachable!("the solver world is kept or put"),
         };
         let _sp = span("prepare_world tail: join scopes, body_traits");
         let (scopes, ix, uses, exported) = scopes.join().unwrap();
@@ -241,13 +306,13 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>>(
                 (u, e)
             }
         };
-        (facts.body_traits, facts.block_traits) = body_traits(dump, &sworld, &uses, &exported);
+        (facts.body_traits, facts.block_traits) = body_traits(dump, sworld, &uses, &exported);
         facts.scope_traits = scopes;
         let fm = fm.join().unwrap();
-        (facts, sworld, tcx, fm, made)
+        (facts, own, fm, made)
     });
     st.ms.push(("tables", ms(t)));
-    (Prepared { facts, sworld, tcx, bodies: vec![], body_paths: vec![], file_of: fm, stats: st }, made)
+    (Tables { facts, file_of: fm, stats: st, own }, made)
 }
 
 fn file_map(w: &World, strips: &[String]) -> FileMap {

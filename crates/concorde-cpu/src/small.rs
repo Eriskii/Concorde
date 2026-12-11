@@ -89,6 +89,18 @@ impl Drop for Hook {
                     WAITING[c].store(d.n[c], Ordering::Relaxed);
                 }
             }
+            drop(d);
+            // The untouched rest of the thread's chunk goes back: most threads touch a fraction of their 8 MiB, and
+            // the kernel's teardown at exit walks the whole range of every mapping with touched pages (`docs/SPEED.md`,
+            // "Exit"). Nothing below the bump pointer's page is touched.
+            let page = crate::page_size();
+            let (lo, hi) = (l.bump.get().div_ceil(page) * page, l.end.get());
+            l.bump.set(0);
+            l.end.set(0);
+            if hi > lo && trim_on() {
+                // SAFETY: the end of this thread's chunk, never handed out (the bump pointer had not reached it).
+                unsafe { libc::munmap(lo as *mut libc::c_void, hi - lo) };
+            }
         });
     }
 }
@@ -117,6 +129,21 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 /// Counters for the trace: chunks mapped, lists taken from the depot.
 pub static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub const STAT_NAMES: [&str; 2] = ["chunks", "depot-lists"];
+
+/// Whether a thread that ends unmaps the rest of its chunk (`CONCORDE_SMALL_TRIM` is not `0`; for measurements).
+fn trim_on() -> bool {
+    static TRIM: AtomicU8 = AtomicU8::new(0);
+    match TRIM.load(Ordering::Relaxed) {
+        0 => {
+            // `getenv` does not allocate.
+            let v = unsafe { libc::getenv(c"CONCORDE_SMALL_TRIM".as_ptr()) };
+            let off = !v.is_null() && unsafe { std::ffi::CStr::from_ptr(v) }.to_bytes() == b"0";
+            TRIM.store(if off { 1 } else { 2 }, Ordering::Relaxed);
+            !off
+        }
+        t => t == 2,
+    }
+}
 
 /// Whether the layer is on (`CONCORDE_SMALL_ALLOC` is not `0`).
 #[inline(always)]
@@ -253,6 +280,26 @@ mod tests {
         assert_eq!(unsafe { *b.add(39) }, 2);
         unsafe { free(b, 40) };
         unsafe { free(c, 33) };
+    }
+
+    /// A thread that ends unmaps the untouched rest of its chunk; what it handed out stays readable.
+    #[test]
+    fn a_thread_gives_back_the_rest_of_its_chunk() {
+        let (p, end) = std::thread::spawn(|| {
+            let p = alloc(48);
+            unsafe { std::ptr::write_bytes(p, 6, 48) };
+            (p as usize, LOCAL.with(|l| l.end.get()))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(unsafe { *((p + 47) as *const u8) }, 6);
+        // The last page of the chunk is no longer mapped (`msync` fails with ENOMEM; macOS's `mincore` does not
+        // tell), the first still is.
+        let page = crate::page_size();
+        let mapped =
+            |a: usize| unsafe { libc::msync((a & !(page - 1)) as *mut libc::c_void, page, libc::MS_ASYNC) == 0 };
+        assert!(!mapped(end - page));
+        assert!(mapped(p));
     }
 
     #[test]

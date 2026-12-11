@@ -20,6 +20,30 @@
 use super::*;
 use crate::parse::FragParser;
 
+/// Nodes per unit of work of `roots_from`.
+const ROOTS_RANGE: usize = 1 << 16;
+
+/// Enough jobs for `Expander::par` to use the pool.
+pub(super) const PAR_ALWAYS: usize = usize::MAX;
+
+/// The piece a root belongs to: the last one starting at or before its first token. Roots come in token order, so
+/// a cursor finds it; a root before the cursor (none in a valid parse) is looked up.
+#[derive(Default)]
+pub(super) struct Piece(usize);
+
+impl Piece {
+    pub(super) fn of(&mut self, starts: &[u32], tok: u32) -> usize {
+        if starts[self.0] <= tok {
+            while self.0 + 1 < starts.len() && starts[self.0 + 1] <= tok {
+                self.0 += 1;
+            }
+        } else {
+            self.0 = starts.partition_point(|&s| s <= tok) - 1;
+        }
+        self.0
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BodyStats {
     pub bodies: usize,
@@ -161,15 +185,42 @@ impl Expander {
         }
         // The roots are the nodes the parser gave no parent. (Stepping from root to root by `size` would go wrong
         // after a unit with a parse error, whose sizes need not be consistent, and lose the roots of later units.)
-        for i in base..self.arena.len() {
-            if self.arena.parent[i] != NONE {
-                continue;
-            }
-            let j = st.starts.partition_point(|&s| s <= self.arena.tok_lo[i]) - 1;
-            self.arena.parent[i] = st.order[j];
-            self.body_root.entry(st.order[j]).or_insert(i as u32);
+        let span = concorde_cpu::trace::span("link: roots");
+        let mut piece = Piece::default();
+        for i in self.roots_from(base) {
+            let j = piece.of(&st.starts, self.arena.tok_lo[i as usize]);
+            self.arena.parent[i as usize] = st.order[j];
+            self.body_root.entry(st.order[j]).or_insert(i);
         }
+        drop(span);
+        let _span = concorde_cpu::trace::span("link: kill and scan");
         self.kill_scan(vec![(base, self.arena.len())]);
+    }
+
+    /// The nodes from `base` on that have no parent (the roots of a parse appended there), in order: found on the pool
+    /// (a scan of millions of nodes after a body round).
+    pub(super) fn roots_from(&self, base: usize) -> Vec<u32> {
+        let parent = &self.arena.parent;
+        let n = parent.len().saturating_sub(base);
+        let ranges = n.div_ceil(ROOTS_RANGE);
+        let found: Vec<std::sync::Mutex<Vec<u32>>> = (0..ranges).map(|_| Default::default()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = |_id: usize| {
+            loop {
+                let r = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if r >= ranges {
+                    break;
+                }
+                let (lo, hi) = (base + r * ROOTS_RANGE, (base + (r + 1) * ROOTS_RANGE).min(parent.len()));
+                *found[r].lock().unwrap() = (lo..hi).filter(|&i| parent[i] == NONE).map(|i| i as u32).collect();
+            }
+        };
+        if ranges > 1 {
+            self.par(PAR_ALWAYS, &work);
+        } else {
+            work(0);
+        }
+        found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
     }
 
     /// Parses the given body leaves and expands every macro invocation in them, transitively.
@@ -205,7 +256,9 @@ impl Expander {
         loop {
             // Items in blocks and their derives go through the ordinary rounds.
             let t = std::time::Instant::now();
+            let span = concorde_cpu::trace::span("bodies: item rounds of blocks");
             self.run(syn, 64)?;
+            drop(span);
             st.items_ms += t.elapsed().as_secs_f64() * 1e3;
             let (todo, keep): (Vec<u32>, Vec<u32>) =
                 std::mem::take(&mut self.body_pending).into_iter().partition(|&n| n as usize >= first_seg);

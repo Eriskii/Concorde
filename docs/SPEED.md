@@ -311,8 +311,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 2. **Fill the GPU windows** (done for flatten). Also build `BodySrc` (5 ms: `fn_by_tok` over 2.5M nodes, a second CPU
    parser pool) in the side job; start the env table there too once resolve/collect produce the solver world earlier
    (collect before body paths: done, `concorde_front::Options::defer_body_paths`; the tables are built beside every
-   body's paths, `prepare_world_beside`, and the env table could start there too: FRONT.md, sixth session).
-   Speculative -20 ms.
+   body's paths, `prepare_world_beside`; the env table starts there too since the seventh round, `prepare_world_early`:
+   it runs entirely inside the body-path window, and the check's workers take it at their first chunk; bodies prep
+   -1.4 ms, total -3.4 ms at load 5). Speculative -20 ms.
 3. **Check overlapped with the env table** (done in the fifth round, byte-identical; no gain measurable at load 55-60,
    where no core is idle). Bodies prep is bound by the env
    table by about 15 ms after item 1 (prep's own steps end at 213-219 ms, the table at 229-238). The design keeps the
@@ -341,7 +342,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    the overlap can remove is the serial tail between the last check worker and lowering's round 0, 11.6 ms in a trace
    (the rest would be two CPU-bound phases sharing the same 16 cores); a pipelined tail without the new interner gets
    most of it. Design and estimate in "Check and lower overlapped: design" below: -7 to -8 ms for the pipelined tail,
-   -10 to -12 ms for the full overlap.
+   -10 to -12 ms for the full overlap. The pipelined tail is done (seventh round, `6753af6`): the tail 13.8 -> 3.9 ms
+   in a trace, total -11.2 ms at load 3 (below).
 7. **A cheaper checker per node.** The profile (`TYPES.md`) has no dominant category: solver `drive` 107 ms, typed
    results 75, `gen_all` 64, interning 1.6M calls about 50 ms, all summed. An allocation-free arena layout (node
    variables in a flat array, types built in a bump arena and interned once at chunk end, no `HashMap` per body)
@@ -352,7 +354,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    12 ms for the check. Speculative, very large.
 9. **The front's body step** (55 ms, mine): stage 11 ms (move the transcription of the 13,480 deferred template bodies
    into item expansion, where the GPU is busy and the CPU half idle), macro-output parse 8.6 ms in 13 dependent rounds,
-   builtins 4 ms serial. Speculative -15 ms.
+   builtins 4 ms serial. Speculative -15 ms. Seventh round: its serial parts cut, 50.3 -> 41.7 ms ("The front's body
+   step" below).
 10. **Small, mine:** session fill as `Arc`s made by the importer (4 ms), moving bodies into typed results (4 ms), the
     merge writing each shard's ops as soon as it is planned (3 ms), codegen of each shard as it is merged (5 ms).
 
@@ -607,6 +610,64 @@ against 4.7 ms quiet: about 1.4 ms for its 514 MB). Detaching the teardown into 
 `concorde build` would remove all of it; that is the user's decision and is not proposed while the helper-thread route
 is untried.
 
+**Trimmed reservations (seventh round, `819532d`).** `concorde_cpu::big::trim` gives back the untouched end of every
+large block's reservation (beyond 1.25x its high-water mark) and the cached free blocks, on a helper thread while
+codegen runs (3.4 ms of system time on that thread); a thread that ends unmaps the untouched rest of its small-block
+chunk. `exitprobe.py`, 11 interleaved runs, load 4.7: teardown 20.6 ms before, 17.3 after (17.6 with the large-block
+trim alone; `CONCORDE_TRIM=0` / `CONCORDE_SMALL_TRIM=0` turn them off), external wall minus the total 25.0 -> 21.9.
+
+**Dead lowering state freed before the exit (seventh round, `cf735ae`).** A memory trace (`CONCORDE_MEM=1`,
+`memory.py`) had 369 MB of large heap blocks live at the end, 191 MB of them the lowering shards' (each shard's
+interner copy, 43 blocks, and its const evaluator's 8 MiB interpreter stacks, 13 blocks), and the shards' modules
+(Metal) left to the teardown too. A finished shard now hands its interner and const-eval scratch out of its context
+(`Grave`, `shards.rs`); after the merge they and the shards' modules are freed on a thread of its own at background
+QoS (`CONCORDE_LOWER_FREE_DEAD=0` leaves them), 1.6 ms of that thread beside codegen; the trim thread then also unmaps
+the freed blocks the large-block cache took (5.8 ms on its thread instead of 3.4). Live large blocks at the end 369 ->
+118 MB, `big` resident 431 -> 210 MB. `exitprobe.py`, 13 interleaved runs, load 6: teardown 20.8 -> 15.0 ms,
+external wall minus total 25.0 -> 19.0. The cost: codegen +0.7 ms at load 6-8 (both helper threads unmapping while
+codegen faults pages in; either alone +0.1-0.2), within the noise of the total (254.9 vs 254.3 ms, 15 runs).
+
+What is left at the end (resident): Metal 931 MB (the merged module, 558 MB mapped, in use until codegen ends; the
+front's and the tables' columns, which lowering reads), small-block chunks 399 MB, untagged 300 MB (the loader's
+columns the expander adopted), large blocks 210 MB.
+
+## The front's body step (seventh round)
+
+`CONCORDE_FRONT_ROUNDS=1` and trace spans (now inside staging, the early batch's assembly, the link and each macro
+round: `bodies: resolve / plan / commit / parse macro outputs / link macro outputs`). Std hello, load 3, before:
+
+| part | ms | of it |
+| --- | ---: | --- |
+| plan + stage | 8.5-9.5 | pieces 1.9 (serial), plan deferred 0.9, derived bodies 3.9 (generate, lex on 8 threads, serial intern), write 2.1 (25 of its 30 ms of CPU system time: page faults), record 0.4 |
+| parse (early batch + late pieces) | 13.6-14.5 | late pieces on the CPU twin 3.9-4.3 (56 ms CPU, 38 of it system), wait for the late GPU pieces 2.5-2.9, early batch 0.5, assemble 4.0-4.5 (piece ranges 1.5 serial, an error map of 53k entries built with nothing in it 1.8) |
+| link | 2.9-3.0 | roots 2.5 (serial scan of every new node, a binary search and a SipHash map insert per root), kill and scan 0.5 |
+| macro calls | 21.6-21.9 | 14 rounds; the first three 8.4, 5.8, 4.2: resolve 1.2 / 0.8 / 0.2 (serial), plan 0.9 / 0.5 / 0.1, commit 1.7 / 1.5 / 0.8 (serial), parse outputs 3.6 / 2.6 / 2.8 (262k / 131k / 84k tokens; about half of their CPU time is page faults), link 0.7 / 0.5 / 0.3 |
+| nested bodies (rounds 2-4) | 4.0 | |
+
+Changed (`6b1e21b`, byte-identical: every `CONCORDE_BODY_HASH` hash, the executable, with `CONCORDE_EARLY_PARSE=0`,
+`CONCORDE_STAGE_SERIAL=1`, `CONCORDE_BODY_PARSE=cpu` and 1 or 3 threads): the expander's per-node maps (`body_root`,
+`exp_of`, `materialized`) on an Fx hasher (`concorde_cpu::FxMap`; their users sort before iterating); the early
+batch's piece ranges found on the pool; the error map built only when there are errors; the roots of a body round and
+of a macro round's outputs found on the pool and given their piece by a cursor (`Piece`, a search only for a root out
+of order); the macro calls of a round resolved on the pool (`Found`). Pieces 1.9 -> 1.1 ms, assemble 4.5 -> 2.0,
+link roots 2.5 -> 1.0, resolve 1.2 -> 0.4. A/B (15 runs, load 3-4): front bodies 50.3 -> 41.7 ms, front 128.9 ->
+118.9, total 245.4 -> 237.4.
+
+Left, by size: the macro rounds' parses (about 10 ms, half of their CPU in page faults: the CPU parser maps fresh
+`PageBuf`s for every call and unmaps them after; recycling them, zeroed on a helper thread, or prefaulting each
+round's parse while the round commits, `Syn::prefault_job`, would cut that), the serial commits (about 5 ms: builtins
+and plan writes in node order; the parse of the first committed half could run while the second half commits), the
+late pieces' CPU parse (4 ms, two thirds system time), staging's derived bodies (4 ms) and write (2 ms, faults).
+
+Recycling the parser's buffers (written, `scratchpad/sp7/pagebuf-recycle.patch`, not verified: a GPU tripwire set by
+another agent stopped the round): a dropped `PageBuf` zeroed in place with `madvise(MADV_ZERO)` on a thread of its own
+and put back into the prefault cache. A first version cut the body step's page faults by a third (20.5k -> 13.9k) and
+front bodies by 2-3 ms, but held up to 1 GiB resident until codegen, and with the machine short of free pages (the
+user's GPU jobs wire 21 GB) lowering's page faults got slower (+5 to +7 ms); the patch caps it at 384 MB and unmaps it
+after the front. The CPU twin's share of the late body pieces (`CONCORDE_LATE_CPU`, 30%) measured 1.7 ms better at
+40% with the GPU busy with the user's jobs (13 runs, load 4); not changed, since the best share depends on how busy
+the GPU is.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending
@@ -626,6 +687,26 @@ of their generic callees, known from the typed bodies) and shard setup can begin
 the critical path: the last chunk's import (about 0.5 ms), the signature-const check, the shard setup: about 4 ms.
 Estimate -7 to -8 ms; files: `typed_run.rs`, `session.rs` (fill per chunk), the driver, `shards.rs` (start). All in
 the driver / check scheduling / lowering top level areas.
+
+**A, as built (seventh round, `6753af6`).** The import thread only imports (`typed_run.rs`); each imported chunk goes
+to a queue (`Finish`) that the check workers take from before their next chunk (and drain after their last, with
+the import thread after the last import): the results rewritten into the destination's ids, the bodies moved in (each
+worker reads its chunk's bodies through a slice of its own, so the finishing can empty them once the chunk is handed
+over), each result put in an `Arc`, and the chunks added in chunk order to the maps the session takes
+(`Shared`, `Session::fill_shared`; the same insertion order as `fill_on`). The signature consts are prepared on the
+driver thread during the check (which runs on a thread of its own, so the Metal context stays on the driver thread).
+Partition and shard setup were left as they are (0.3 and 0.7-1.1 ms). Byte-identical (hashes, a new `signature consts`
+hash, the executable) for `CONCORDE_ENV_TABLE` unset / `first` / `0`, `CONCORDE_DEFER_BODY_PATHS=0`, 1-16 threads.
+
+A trace (load 3), from the last check chunk's end: before, import + rewrite to +5.0 ms (the import thread, alone,
+was busy from a 6 ms stall on one slow chunk to the end), the bodies moved in to +8.1, the session filled to +11.5,
+the signature consts' check to +12.0, round 0 at +13.8; after, the last import and finish at +0.8, the check's
+threads joined at +1.3, the signature consts' check +1.6 to +2.1, lowering's start and partition +2.3 to +2.8, round 0
+at +3.9. A/B, 15 interleaved runs, load 2.5-2.9: total 263.2 -> 252.0 ms, everything after the front 131.4 -> 121.6,
+type check 40.4 -> 34.6, session + signature consts 3.7 -> 0.6. Left: the roots' list and the env install after the
+check (0.3 ms; could move into the check's window), the signature consts' check (0.5 ms; could run on the import
+thread right after the last import), partition (0.35 ms; the weights are known from the prepared bodies) and the shard
+threads' start and setup (1.1 ms).
 
 **B. The full overlap (lowering's round 0 during the check).**
 

@@ -4,15 +4,16 @@
 
 use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::score::Score;
-use concorde_check::exec::{EnvLater, Verdict, run_typed_beside};
+use concorde_check::exec::{EnvLater, Shared, Verdict, run_typed_shared};
 use concorde_check::prep::{
-    BodySrc, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world_beside,
+    BodySrc, Early, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world_early,
 };
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
 use concorde_cpu::trace;
 use concorde_front::{Options, run_with};
 use concorde_load::UserCrate;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -126,7 +127,40 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let dump = dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
     drop(span_d);
     let span_w = trace::span("tables: prepare_world");
-    let (mut p, bodies) = prepare_world_beside(&world, &dump, &strips, cfg.threads, || world.body_paths());
+    // The param envs of every def with a body are elaborated on threads of their own (`concorde_check::gpu::env`; they
+    // need only the solver world and the interner) into a copy of the interner, from the moment the tables' thread
+    // puts those into `early` (with the crates the program links and the defs with a body, from the facts), while this
+    // thread still makes every body's paths on the GPU (`World::body_paths`), then beside the body preparation and the
+    // check. The CPU type check starts as soon as the bodies are prepared, before the table is done: its workers take
+    // the table at their next chunk once it is, and the results and the interner are those of building the table
+    // first (`concorde_check::typed_run`). `CONCORDE_ENV_TABLE=0` turns the table off; `=first` builds it before the
+    // check.
+    let env_mode = std::env::var("CONCORDE_ENV_TABLE").unwrap_or_default();
+    let env_table = env_mode != "0";
+    let user = user_crate(&dump)?;
+    let early: Arc<Early<(Vec<bool>, Vec<u32>)>> = Arc::new(Early::new());
+    let later = Arc::new(EnvLater::new());
+    let env_thread = env_table.then(|| {
+        let (early, later, threads) = (early.clone(), later.clone(), cfg.threads);
+        std::thread::spawn(move || {
+            let (sw, tcx, (_, defs)) = early.wait();
+            let t = Instant::now();
+            let _s = trace::span("param envs");
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                concorde_check::gpu::env::build_beside(sw, tcx, defs, threads)
+            }));
+            let _ = later.set(r.ok());
+            ms(t)
+        })
+    });
+    let specs = &world.corpus.specs;
+    let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
+        let linked = linked_crates(specs, f, sw, user);
+        let defs = body_defs(f, sw, &linked);
+        (linked, defs)
+    };
+    let (tables, bodies) =
+        prepare_world_early(&world, &dump, &strips, cfg.threads, || world.body_paths(), &early, pick);
     if let Some(b) = bodies? {
         world.bodies = Some(b);
     }
@@ -144,15 +178,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     src.pre = pre;
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
     drop(span);
-    for (k, v) in &p.stats.ms {
+    for (k, v) in &tables.stats.ms {
         sc.stage_sub(k, *v);
     }
 
-    // Which crates, which bodies.
-    let user = user_crate(&dump)?;
-    let linked = linked_crates(&world.corpus.specs, &p.facts, &p.sworld, user);
-    sc.crates = world.corpus.specs.iter().zip(&linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
-    let defs = body_defs(&p.facts, &p.sworld, &linked);
+    // Which crates, which bodies (picked by the tables' thread).
+    let (sw, tcx, (linked, defs)) = early.get().expect("the tables put the solver world");
+    sc.crates = world.corpus.specs.iter().zip(linked).filter(|(_, l)| **l).map(|(s, _)| s.name.clone()).collect();
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
@@ -163,31 +195,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         bodies: world.bodies.as_ref(),
         merged_old: &world.merged_old,
     };
-    // The param envs of every def with a body are elaborated meanwhile, on threads of their own
-    // (`concorde_check::gpu::env`; they need only the solver world), into a copy of the interner. The CPU type check
-    // starts as soon as the bodies are prepared, before the table is done: its workers take the table at their next
-    // chunk once it is, and the results and the interner are those of building the table first
-    // (`concorde_check::typed_run`). `CONCORDE_ENV_TABLE=0` turns the table off; `=first` builds it before the check.
-    let env_mode = std::env::var("CONCORDE_ENV_TABLE").unwrap_or_default();
-    let env_table = env_mode != "0";
+    // The param env table (started above) runs beside.
     let mut on_gpu = check_on_gpu();
     let overlap = env_table && !on_gpu && env_mode != "first";
-    let later = EnvLater::new();
-    let (sw, facts) = (&p.sworld, &p.facts);
+    let facts = &tables.facts;
     let mut t_check = None;
-    let (batch, checked, env_ms) = std::thread::scope(|scope| {
-        let (tcx, defs, later) = (&p.tcx, &defs, &later);
-        let h = env_table.then(|| {
-            scope.spawn(move || {
-                let t = Instant::now();
-                let _s = trace::span("param envs");
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    concorde_check::gpu::env::build_beside(sw, tcx, defs, cfg.threads)
-                }));
-                let _ = later.set(r.ok());
-                ms(t)
-            })
-        });
+    // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared beside the check (they need the expander and
+    // the facts only), checked after it, evaluated by lowering.
+    let mut sig = None;
+    let (batch, checked, env_ms) = {
         let span = trace::span("bodies prep");
         let mut batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, facts, sw, defs, cfg.threads);
         drop(span);
@@ -202,15 +218,28 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             let span = trace::span("type check");
             let bodies = std::mem::take(&mut b.bodies);
             let defs: Vec<u32> = bodies.iter().map(|b| b.def).collect();
-            let (tr, adts) = check_cpu(&p.facts, sw, &dump, tcx, bodies, cfg.threads, overlap.then_some(later));
+            // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
+            // the GPU, stays on this thread with the Metal context.
+            let (later, inputs, threads) = (overlap.then_some(&*later), AdtInputs(&dump, sw), cfg.threads);
+            let (tr, adts) = std::thread::scope(|scope| {
+                let h = scope.spawn(move || check_cpu(facts, inputs, tcx, bodies, threads, later));
+                let span = trace::span("signature consts: prepare (beside the check)");
+                sig = Some(prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw));
+                drop(span);
+                h.join().expect("type check thread")
+            });
             drop(span);
             t_check = Some((prep_ms, ms(tc)));
             checked = Some((tr, adts, defs));
         }
-        let env_ms = h.map(|h| h.join().expect("param env thread"));
+        let env_ms = env_thread.map(|h| h.join().expect("param env thread"));
         (batch, checked, env_ms)
-    });
+    };
+    // The env thread is done: the solver world and the interner come back.
+    let (sworld, tcx, _) = Arc::into_inner(early).and_then(|e| e.into_inner()).expect("the solver world");
+    let mut p = tables.with(Some((sworld, tcx)));
     let mut batch = batch?;
+    let later = Arc::into_inner(later).expect("the env table");
     let (env_tcx, mut env_tab) = match later.into_inner().flatten() {
         Some((t, e)) => (Some(t), Some(e)),
         None => (None, None),
@@ -271,13 +300,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Type check: one parallel batch over every prepared body (done above, beside the env table, unless the GPU check
     // or `CONCORDE_ENV_TABLE=first` asked for the table first).
-    let (tr, adts, check_ms) = match checked {
-        Some(((tr, new), adts, _)) => {
+    let (tr, shared, adts, check_ms) = match checked {
+        Some(((tr, shared, new), adts, _)) => {
             // The interner the workers read is replaced by the one the chunks were imported into (which holds the env
             // table's types); freeing it is left to a thread of its own.
             let old = std::mem::replace(&mut p.tcx, new);
             std::thread::spawn(move || drop(old));
-            (tr, adts, t_check.map_or(0.0, |x| x.1))
+            (tr, shared, adts, t_check.map_or(0.0, |x| x.1))
         }
         None => {
             let t = Instant::now();
@@ -295,20 +324,22 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                 on_gpu = r.is_some();
                 (out, bodies) = (r, b);
             }
-            let (tr, adts) = match out {
-                Some(tr) => {
+            let (tr, shared, adts) = match out {
+                Some(mut tr) => {
                     let t_adt = Instant::now();
-                    (tr, (AdtInputs(&dump, &p.sworld).build(), ms(t_adt)))
+                    let shared = Shared::of(std::mem::take(&mut tr.typed), cfg.threads);
+                    (tr, shared, (AdtInputs(&dump, &p.sworld).build(), ms(t_adt)))
                 }
                 None => {
-                    let ((tr, new), adts) = check_cpu(&p.facts, &p.sworld, &dump, &p.tcx, bodies, cfg.threads, None);
+                    let ((tr, shared, new), adts) =
+                        check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None);
                     let old = std::mem::replace(&mut p.tcx, new);
                     std::thread::spawn(move || drop(old));
-                    (tr, adts)
+                    (tr, shared, adts)
                 }
             };
             drop(span);
-            (tr, adts, ms(t))
+            (tr, shared, adts, ms(t))
         }
     };
     // The table of the overlapped check goes in now (the check's interner already holds its types).
@@ -320,13 +351,13 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.stage(&format!("type check (T4) [{mode}, {} threads]", cfg.threads), check_ms);
     sc.stage_sub("check + export deltas [cpu, threads]", tr.check_ms);
     sc.stage_sub("import types, chunk by chunk beside the workers [cpu, 1 thread]", tr.import_ms);
-    sc.stage_sub("rewrite results, the same [cpu, 1 thread]", tr.fix_ms);
+    sc.stage_sub("finish results (rewrite, bodies in, Arcs), chunk by chunk beside [cpu, summed]", tr.fix_ms);
     sc.stage_sub("lowering's ADT table, overlapped [cpu, 1 thread]", adts.1);
     sc.notes.push(format!(
         "check: {} chunks, solver copies {:.1} ms summed, {} new types/list words imported, {} solver panics, rounds max {}",
         tr.chunks, tr.setup_ms, tr.new_types, tr.panics, tr.stats.rounds_total
     ));
-    sc.checked = tr.typed.len();
+    sc.checked = shared.ordered.len();
     for v in &tr.verdicts {
         match v {
             Verdict::Clean => sc.clean += 1,
@@ -335,22 +366,29 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             Verdict::InferLeft(k) => sc.fail(2, format!("inference variable left at {k}")),
         }
     }
-    fingerprint("type check", &p.tcx, &p.sworld, &tr.typed);
-    let mut sess = Session::new(&p.facts, &p.sworld);
+    let Shared { ordered, by_def, closures } = shared;
+    fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
-        show(&p.facts, &p.tcx, &tr.typed, &tr.verdicts, &pat);
+        show(&p.facts, &p.tcx, ordered.iter().map(|tb| &**tb), &tr.verdicts, &pat);
     }
-    {
-        let _span = trace::span("session fill");
-        sess.fill_on(tr.typed, cfg.threads);
-    }
-    // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared and checked here, evaluated by lowering.
+    std::thread::spawn(move || drop(ordered));
+    // The session takes the check's results as the check left them (in `Arc`s, by def); the signature consts were
+    // prepared beside the check (else they are here) and are checked now, into the interner after the chunks' types.
     let t = Instant::now();
-    let span = trace::span("signature consts");
-    let sig = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld)?;
+    let mut sess = Session::new(&p.facts, &p.sworld);
+    sess.fill_shared(by_def, closures);
+    let sig = match sig {
+        Some(s) => s,
+        None => {
+            let _span = trace::span("signature consts: prepare");
+            prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld)
+        }
+    }?;
+    let span = trace::span("signature consts: check");
     let n_sig = sig.len();
     sess.check_sig_consts(&mut p.tcx, sig);
-    sc.stage(&format!("signature consts ({n_sig}): prepare + check [cpu]"), ms(t));
+    fingerprint("signature consts", &p.tcx, &p.sworld, std::iter::empty());
+    sc.stage(&format!("session, signature consts' check ({n_sig}; prepared beside the check) [cpu]"), ms(t));
     drop(span);
 
     let t = Instant::now();
@@ -390,8 +428,6 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }
-    sc.root_kind = ls.root_fids.iter().copied().zip(root_const).collect();
-    sc.take_lower(&ls);
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
     sc.blocks = m.n_blocks;
@@ -400,14 +436,39 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
+    // The large blocks' reservations are trimmed to what they hold on a thread of its own while codegen runs: the
+    // kernel's teardown at exit walks the whole range of every mapping with touched pages (docs/SPEED.md, "Exit").
+    // `CONCORDE_TRIM=0` leaves them.
+    if std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0") {
+        std::thread::spawn(|| {
+            // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
+            concorde_cpu::Qos::Background.set_current();
+            let _s = trace::span("trim the large blocks' reservations");
+            concorde_cpu::big::trim()
+        });
+    }
     let mut m = m;
     let t = Instant::now();
     let span = trace::span("codegen");
     let paths = &p.facts.paths;
-    let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going)?;
-    let t_imports = ms(t);
-    let mut runs = vec![];
-    rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, paths, cfg.keep_going, &mut runs)?);
+    // The scoreboard's account of lowering's stubs (about 2 ms for std hello's 3.7k: their reasons normalized, the roots
+    // by function) is made on a thread of its own while codegen runs.
+    let (cg, lowered) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            let _s = trace::span("scoreboard: lowering's stubs");
+            Score::of_lowering(&ls, root_const)
+        });
+        let mut cg = || {
+            let mut rejected = crate::codegen::check_imports(&mut m, &ls, paths, cfg.keep_going)?;
+            let t_imports = ms(t);
+            let mut runs = vec![];
+            rejected.extend(crate::codegen::compile(&mut m, &cfg.out, &ls, paths, cfg.keep_going, &mut runs)?);
+            Ok::<_, String>((rejected, t_imports, runs))
+        };
+        (cg(), h.join().expect("scoreboard thread"))
+    });
+    sc.take_lowering(lowered);
+    let (rejected, t_imports, runs) = cg?;
     sc.take_rejected(&rejected, &ls, paths);
     sc.stage("codegen + link + sign (cpu)", ms(t));
     drop(span);
@@ -425,11 +486,11 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 /// Development aid (`CONCORDE_BODY_HASH=1`, beside prep's hashes of the bodies): hashes of the interner, the installed
 /// param envs and the typed results, to check that a change to the scheduling of the env table or the check leaves
 /// them byte-identical.
-fn fingerprint(
+fn fingerprint<'a>(
     at: &str,
     tcx: &concorde_ty::solve_cpu::Tcx,
     w: &concorde_ty::solve_cpu::World,
-    typed: &[concorde_check::typed::TypedBody],
+    typed: impl Iterator<Item = &'a concorde_check::typed::TypedBody>,
 ) {
     use std::hash::{Hash, Hasher};
     if std::env::var_os("CONCORDE_BODY_HASH").is_none() {
@@ -445,47 +506,47 @@ fn fingerprint(
     let mut env_of: Vec<(u32, u32)> = w.env_of.iter().map(|(&k, &v)| (k, v)).collect();
     env_of.sort_unstable();
     let envs = h(&|s| (&w.envs, &env_of).hash(s));
-    let res = h(&|s| {
-        for tb in typed {
-            // Messages name closure stand-in defs by a process-wide counter (timing-dependent): only their presence.
-            (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(s);
-            let mut c: Vec<_> = tb.callee.iter().collect();
-            c.sort_unstable();
-            c.hash(s);
-            let mut c: Vec<_> = tb.coerce_to.iter().collect();
-            c.sort_unstable();
-            c.hash(s);
-        }
-    });
+    let (mut n, mut s) = (0, std::collections::hash_map::DefaultHasher::new());
+    for tb in typed {
+        n += 1;
+        // Messages name closure stand-in defs by a process-wide counter (timing-dependent): only their presence.
+        (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(&mut s);
+        let mut c: Vec<_> = tb.callee.iter().collect();
+        c.sort_unstable();
+        c.hash(&mut s);
+        let mut c: Vec<_> = tb.coerce_to.iter().collect();
+        c.sort_unstable();
+        c.hash(&mut s);
+    }
+    let res = s.finish();
     eprintln!(
         "[hash] {at}: types {} {ents:016x} pool {} {pool:016x} envs {} {envs:016x} typed {} {res:016x}",
         tcx.ents.len(),
         tcx.pool.len(),
         w.envs.len(),
-        typed.len()
+        n
     );
 }
 
-/// The CPU type check (`run_typed_beside`, the env table taken from `later` when given), with lowering's ADT table built
-/// meanwhile on a thread of its own (it needs only the dump and the solver world). Returns the check's results and
-/// interner, and the ADT table with the time it took.
+/// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table built
+/// meanwhile on a thread of its own (from `inputs`: it needs only the dump and the solver world). Returns the check's results (shared,
+/// as the session takes them) and interner, and the ADT table with the time it took.
 fn check_cpu(
     f: &concorde_check::facts::Facts,
-    w: &concorde_ty::solve_cpu::World,
-    dump: &concorde_ty::dump::Dump<'_>,
+    inputs: AdtInputs<'_>,
     tcx: &concorde_ty::solve_cpu::Tcx,
     bodies: Vec<concorde_check::ast::Body>,
     threads: usize,
     later: Option<&EnvLater>,
-) -> ((concorde_check::exec::TypedRun, concorde_ty::solve_cpu::Tcx), (concorde_layout::AdtTable, f64)) {
+) -> ((concorde_check::exec::TypedRun, Shared, concorde_ty::solve_cpu::Tcx), (concorde_layout::AdtTable, f64)) {
+    let w = inputs.1;
     std::thread::scope(|scope| {
-        let inputs = AdtInputs(dump, w);
         let adts = scope.spawn(move || {
             let t = Instant::now();
             let _s = trace::span("ADT table");
             (inputs.build(), ms(t))
         });
-        let r = run_typed_beside(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later);
+        let r = run_typed_shared(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later);
         (r, adts.join().expect("ADT table thread"))
     })
 }
@@ -532,11 +593,14 @@ fn check_gpu(
     }
 }
 
-/// What the ADT table is built from, sent to the thread that builds it.
+/// What the ADT table is built from, sent to the thread that builds it (and with the type check to the thread that runs
+/// it beside the signature consts' preparation).
+#[derive(Clone, Copy)]
 struct AdtInputs<'a>(&'a concorde_ty::dump::Dump<'a>, &'a concorde_ty::solve_cpu::World);
 
 // SAFETY: the dump views Metal buffers (not `Sync`), but nothing writes them or the solver world while the type check
-// runs; both threads only read them (as the lowering shards do, `concorde-lower/src/shards.rs`).
+// runs; the ADT table's thread and the signature consts' preparation only read them (as the lowering shards do,
+// `concorde-lower/src/shards.rs`), and the Metal context stays with the driver thread.
 unsafe impl Send for AdtInputs<'_> {}
 
 impl AdtInputs<'_> {
@@ -556,15 +620,15 @@ fn user_crate(dump: &concorde_ty::dump::Dump<'_>) -> Result<u32, String> {
 
 /// Development aid (`CONCORDE_SHOW=path-substring`): the typed bodies whose def path contains the pattern, node by
 /// node with their types.
-fn show(
+fn show<'a>(
     f: &concorde_check::facts::Facts,
     tcx: &concorde_ty::solve_cpu::Tcx,
-    typed: &[concorde_check::typed::TypedBody],
+    typed: impl Iterator<Item = &'a concorde_check::typed::TypedBody>,
     verdicts: &[Verdict],
     pat: &str,
 ) {
     let pr = concorde_ty::print::Printer::new(tcx.view(), f);
-    for (tb, v) in typed.iter().zip(verdicts) {
+    for (tb, v) in typed.zip(verdicts) {
         let path = f.paths.get(tb.def as usize).map_or("", |s| s.as_str());
         if !path.contains(pat) {
             continue;

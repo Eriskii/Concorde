@@ -141,6 +141,34 @@ impl Score {
         *self.fails[stage].entry(reason_key(&why)).or_insert(0) += 1;
     }
 
+    /// What `take_lower` records, with the roots' kinds (`root_const`, by root in `Stats::root_fids` order), in a score
+    /// of its own (to be made beside codegen and taken with `take_lowering`).
+    pub fn of_lowering(ls: &Stats, root_const: Vec<bool>) -> Score {
+        let mut s = Score { root_kind: ls.root_fids.iter().copied().zip(root_const).collect(), ..Default::default() };
+        s.take_lower(ls);
+        s
+    }
+
+    /// Takes what `of_lowering` recorded (before `take_rejected`, as `take_lower` would have been called).
+    pub fn take_lowering(&mut self, l: Score) {
+        self.root_kind = l.root_kind;
+        self.ok = l.ok;
+        self.stubbed = l.stubbed;
+        self.reach_funcs = l.reach_funcs;
+        self.reach_statics = l.reach_statics;
+        self.all_statics = l.all_statics;
+        let [.., lf] = l.fails;
+        for (k, v) in lf {
+            *self.fails[3].entry(k).or_insert(0) += v;
+        }
+        for i in 0..2 {
+            self.roots_stubbed[i] += l.roots_stubbed[i];
+        }
+        self.reach_stubs += l.reach_stubs;
+        self.reach_examples.extend(l.reach_examples);
+        self.user_stubs += l.user_stubs;
+    }
+
     pub fn take_lower(&mut self, ls: &Stats) {
         self.ok = ls.ok;
         self.stubbed = ls.stubbed;

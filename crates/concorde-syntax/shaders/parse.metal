@@ -78,10 +78,16 @@ kernel void syn_parse(
     ulong win = 0; uint wbase = 0xFFFFFFF8u;
     uint fail = 0, fail_pos = 0;
     bool halt = false;
-    uint fuel0 = 4096u + 400u * (end - pos);
+    // Fuel (docs/GPU-SAFETY.md): the unit's own budget, as the CPU twin's (`isa::unit_fuel`), and beyond its free
+    // steps the command buffer's pool; a unit that runs out empties the pool, and a unit that starts after that stops
+    // at once. Either fails the parse.
+    uint fuel0 = UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * min(end - pos, (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN);
     uint fuel = fuel0;
+    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], 0xFFFFFFFFu, UNIT_FUEL_FREE);
+    if (!fuel_alive(&ctl[CTL_POOL])) { fail = ERR_FUEL | pc; fail_pos = pos; halt = true; }
     while (!halt) {
-        if (fuel-- == 0) { fail = ERR_FUEL | pc; fail_pos = pos; break; }
+        if (fuel-- == 0) { fail = ERR_FUEL | pc; fail_pos = pos; fuel_drain(gf); break; }
+        if (!fuel_take(gf)) { fail = ERR_FUEL | pc; fail_pos = pos; break; }
         uint2 ins = tg_prog[pc];
         uint op = ins.x & 0xFFu, a = (ins.x >> 8) & 0xFFFu, b = ins.x >> 20, t = ins.y & 0xFFFFFu, c3 = ins.y >> 20;
         switch (op) {

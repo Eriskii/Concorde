@@ -21,6 +21,7 @@ pub mod ops;
 pub mod radix;
 pub mod reduce;
 mod registry;
+pub mod safety;
 pub mod scan;
 mod scratch;
 pub mod segscan;

@@ -46,7 +46,7 @@ pub const JT_MAX: usize = 40;
 pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     scan::register(ctx)?;
     ops::register(ctx)?;
-    let header = format!("{}{}", shaderdefs::header(), msl_defs());
+    let header = format!("{}{}{}", shaderdefs::header(), msl_defs(), concorde_gpu::safety::FUEL_MSL);
     ctx.add_library(
         "concorde-syntax/parse",
         &[
@@ -204,7 +204,11 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(ctx: &MetalContext) -> Result<Parser, String> {
-        let program = grammar::build()?;
+        Self::with_program(ctx, grammar::build()?)
+    }
+
+    /// A parser running `program` instead of the grammar (tests: `tests/fuel_bound.rs` runs one that never ends).
+    pub fn with_program(ctx: &MetalContext, program: Program) -> Result<Parser, String> {
         if program.len() > PROG_MAX || program.sets.len() > SETS_MAX * 4 || program.jump_tables.len() > JT_MAX * 128 {
             return Err(format!(
                 "grammar exceeds the threadgroup-resident program limits (instructions {}/{PROG_MAX}, sets {}/{SETS_MAX}, jump tables {}/{JT_MAX})",

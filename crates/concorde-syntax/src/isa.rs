@@ -267,8 +267,44 @@ pub const ERR_ENTER: u32 = 0xFFFF_FF08;
 pub const ERR_EXIT: u32 = 0xFFFF_FF09;
 pub const ERR_SKIPX: u32 = 0xFFFF_FF0A;
 pub const ERR_WRAP: u32 = 0xFFFF_FF0B;
-/// Instruction budget exhausted (a grammar bug): `ERR_FUEL | pc`.
+/// Instruction budget exhausted (a grammar bug), or the command buffer's pool emptied: `ERR_FUEL | pc`. Fails the
+/// parse (`Parser::check_fuel`), never a syntax error.
 pub const ERR_FUEL: u32 = 0xFFF0_0000;
+
+/// A unit's instruction budget (its fuel, GPU and CPU alike): `UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * tokens of its
+/// range`, at most `UNIT_FUEL_MAX` (docs/GPU-SAFETY.md). The cap is new: a unit's budget used to grow without limit
+/// with its range (a 100k-token unit could run 40M instructions, 9 s at 220 ns each); the rate is unchanged, so every
+/// unit of fewer than 317 tokens gets the budget it had. The rate does not bound the command buffer (the pool does):
+/// damaged input costs up to 369 instructions per token (the token soup of `tests/cpu_errors.rs`), real code at most
+/// 27 (`concorde_front::replay` on the std bodies: 1,702 in one unit); the 6,000-term expression of
+/// `concorde-front/tests/deep_nesting.rs` takes 54,269 in one unit.
+pub const UNIT_FUEL_BASE: u32 = 4096;
+pub const UNIT_FUEL_PER_TOKEN: u32 = 400;
+pub const UNIT_FUEL_MAX: u32 = 1 << 17;
+/// Instructions a unit takes before it prepays the rest from the command buffer's pool (`ctl[CTL_POOL]`).
+pub const UNIT_FUEL_FREE: u32 = 1024;
+/// The pool of one command buffer: `POOL_PER_TOKEN` steps per input token plus `POOL_BASE` (the std bodies' early
+/// batch: 6.2M instructions in all for 942k tokens, almost all of them inside the units' free steps; the record chain
+/// walks of the 6,000-term expression: 18M).
+pub const POOL_PER_TOKEN: u64 = 32;
+pub const POOL_BASE: u64 = 1 << 26;
+/// Links one record chain walk (`syn_rec_pos`, `syn_deep_queue`) takes before it prepays from the pool.
+pub const WALK_FREE: u32 = 16;
+
+/// `UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * range`, at most `UNIT_FUEL_MAX` (`range` wraps like the shader's `end - pos`).
+pub const fn unit_fuel(range: u32) -> u32 {
+    let r = if range > (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN {
+        (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN
+    } else {
+        range
+    };
+    UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * r
+}
+
+/// The pool of a command buffer over `n_tokens` tokens.
+pub fn pool_for(n_tokens: usize) -> u32 {
+    (POOL_BASE + POOL_PER_TOKEN * n_tokens as u64).min(concorde_gpu::safety::POOL_MAX - 1) as u32
+}
 pub const ERR_USER: u32 = 0xFFFF_0000;
 
 /// Records per pool chunk.
@@ -305,7 +341,11 @@ pub fn msl_defs() -> String {
         crate::ast::FN_BODY,
         crate::ast::CONST_ARG
     ));
-    s.push_str("#define CTL_QTAIL 0\n#define CTL_CHUNK 1\n#define CTL_OVERFLOW 2\n#define CTL_PROBE 3\n#define CTL_FUEL 4\n");
+    s.push_str("#define CTL_QTAIL 0\n#define CTL_CHUNK 1\n#define CTL_OVERFLOW 2\n#define CTL_PROBE 3\n#define CTL_FUEL 4\n#define CTL_POOL 5\n");
+    s.push_str(&format!(
+        "#define UNIT_FUEL_BASE {UNIT_FUEL_BASE}u\n#define UNIT_FUEL_PER_TOKEN {UNIT_FUEL_PER_TOKEN}u\n\
+         #define UNIT_FUEL_MAX {UNIT_FUEL_MAX}u\n#define UNIT_FUEL_FREE {UNIT_FUEL_FREE}u\n#define WALK_FREE {WALK_FREE}u\n"
+    ));
     s.push_str(&format!("#define JT_RET {JT_RET}u\n"));
     s.push_str(&format!(
         "#define ENTRY_ELSE {ENTRY_ELSE}u\n#define ENTRY_STMTS {ENTRY_STMTS}u\n#define ENTRY_ELEMS {ENTRY_ELEMS}u\n\

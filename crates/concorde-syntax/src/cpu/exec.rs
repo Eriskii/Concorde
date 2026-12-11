@@ -37,7 +37,7 @@ pub fn run_unit<const PROF: bool>(env: &Env, w: &mut Worker, desc: [u32; 4]) -> 
     let (mut lastrec, mut lasttok, mut ctx, mut blkpos) = (NONE, 0u32, 0u32, NONE);
     let (mut cbase, mut cleft) = (w.cur.next, w.cur.left);
     let (mut fail, mut fail_pos) = (0u32, 0u32);
-    let fuel0 = 4096u32.wrapping_add(400u32.wrapping_mul(end.wrapping_sub(pos)));
+    let fuel0 = crate::isa::unit_fuel(end.wrapping_sub(pos));
     let mut fuel = fuel0;
     // Record accesses: a worker writes only records of blocks it allocated, plus words of its unit's owner record
     // (atomically); nothing reads records before the relocation barrier.

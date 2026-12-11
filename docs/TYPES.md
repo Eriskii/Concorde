@@ -453,6 +453,16 @@ Since the M4 sweep ("prog", 2026-12-11):
    `type AlwaysBreak<B> = ControlFlow<B, Infallible>`); `Self { x, .. }` and `Self(a, _)` in an impl of a struct
    (`SELF_TY_ALIAS` / `SELF_CTOR`, no segments after) name the impl's struct with fresh arguments, also recorded in
    `callee`. All were unsupported ("pattern path"). Oracle: 5 bodies more compared.
+27. **A field access skips fields not visible at the site, and `.0` names only fields of tuple structs**
+   (`fire_ops.rs`, `fire_field`; `Facts::field_vis`, the module each non-public field is restricted to, from the
+   resolver's visibilities): the autoderef goes on past them, as rustc's does. `g.1` on a `DropGuard<(usize, &mut
+   Vec<u8>), F>` (named private fields `inner`, `f`) took the guard's second field (`alloc::io::append_to_string`,
+   so every `read_to_string`, was a stub), and `boxed.0` on a `Box<Tuple>` took the box's `Unique`. Kernel:
+   `chk_fire_field` (it needs the visibility table).
+28. **Captures: an array receiver's deref pseudo-step and unsize keep the place** (`capture_use.rs`, `cat`,
+   `walk_adjust`): `fds.as_mut_ptr()` in a closure (adjustments deref, unsize, borrow mut) borrows `fds` mutably. The
+   deref ended the place (nothing captured: "unbound local" in the lowering), then the unsize consumed it (a copy of
+   a non-`Copy` array moved into the closure: `read_output`'s `poll` wrote the copy and the loop never ended).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

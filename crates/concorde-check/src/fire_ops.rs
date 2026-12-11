@@ -54,11 +54,14 @@ impl Chk<'_> {
                 tk::TUPLE if tuple => self.list(e[1]).get(idx).copied(),
                 tk::ADT => {
                     let fields = self.f.fields.get(&e[1]).cloned().unwrap_or_default();
+                    // `.0` names a field of a tuple struct only; a field not visible here is skipped, and the
+                    // autoderef goes on (`boxed.0` on a `Box<Tuple>` is the tuple's, not the box's private field).
                     let fd = if tuple {
-                        fields.get(idx).copied()
+                        if self.f.ctor.get(e[1] as usize) == Some(&1) { fields.get(idx).copied() } else { None }
                     } else {
                         fields.iter().copied().find(|&f| self.w.defs[f as usize].name == name)
                     };
+                    let fd = fd.filter(|&f| self.field_visible(bi, f));
                     fd.map(|f| {
                         let args = self.list(e[2]);
                         let t = self.s.tcx.subst(self.w.ty_of[f as usize], &args);
@@ -81,6 +84,22 @@ impl Chk<'_> {
             return Fire::Done;
         }
         Fire::Wait
+    }
+
+    /// Is the field def `f` visible in body `bi` (its module restriction is an ancestor of the body's def)?
+    pub fn field_visible(&self, bi: usize, f: u32) -> bool {
+        let Some(&m) = self.f.field_vis.get(&f) else { return true };
+        let mut d = self.bi[bi].def;
+        for _ in 0..256 {
+            if d == m {
+                return true;
+            }
+            match self.f.parents.get(d as usize) {
+                Some(&p) if p != NONE => d = p,
+                _ => return false,
+            }
+        }
+        false
     }
 
     pub fn fire_index(&mut self, i: usize) -> Fire {

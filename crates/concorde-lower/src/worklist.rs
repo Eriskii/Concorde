@@ -258,6 +258,7 @@ pub fn lower_all<'a>(
     opts: &Opts,
 ) -> R<(ModuleBuf, Stats)> {
     let t_h = Instant::now();
+    let span = concorde_cpu::trace::span("lower: start (layout tables, main, entry)");
     let hcx = match env.adts {
         Some(t) => HeaderCx::with_adts(env.dump, env.sworld, env.tcx, t),
         None => HeaderCx::with_tcx(env.dump, env.sworld, env.tcx),
@@ -327,6 +328,7 @@ pub fn lower_all<'a>(
         None => cx.func_id(&mut m, Key::item(main, vec![])),
     };
     m.entry_func = entry.0;
+    drop(span);
     let (shard_names, inits) = match env.ctx {
         // Every function lowered once, in rounds over the shards (`shards::rounds`).
         Some(ctx) if opts.shards > 1 => {
@@ -372,6 +374,7 @@ pub fn lower_all<'a>(
             (vec![], inits)
         }
     };
+    let span = concorde_cpu::trace::span("lower: entry, names");
     if !inits.is_empty() {
         // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
         let wrapper = m.declare_func();
@@ -416,6 +419,7 @@ pub fn lower_all<'a>(
         let _ = std::fs::write(path, out);
     }
     st.stages.push(("  of which: names for diagnostics", tn.elapsed().as_secs_f64() * 1e3));
+    drop(span);
     // The driver exits right after code generation: freeing the typed bodies and layout caches here would cost tens
     // of ms (39 ms measured for a std hello world) for nothing.
     std::mem::forget(cx);

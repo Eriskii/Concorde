@@ -481,6 +481,7 @@ impl Merger {
         resolve: &dyn Fn(usize, u32) -> Option<(usize, u32)>,
     ) -> Result<(Vec<Shift>, FxMap<u32, u32>), String> {
         let Merger { base, mut plans, drops, fn_canon, statics, .. } = self;
+        let span = concorde_cpu::trace::span("merge: images");
         for (sh, plan) in shards.iter().zip(&plans) {
             let m = &sh.m;
             out.data.resize(plan.data as usize, 0);
@@ -495,6 +496,8 @@ impl Merger {
         out.tbss_len = self.tbss;
         (out.n_ops, out.n_funcs, out.n_blocks, out.bound_words) =
             (self.n_ops, self.n_funcs, self.n_blocks, self.bound_words);
+        drop(span);
+        let span = concorde_cpu::trace::span("merge: declared-only functions");
         // Calls of functions other shards lowered go to their copies.
         let mut ext = vec![];
         for (s, sh) in shards.iter().enumerate() {
@@ -520,7 +523,11 @@ impl Merger {
             .zip(drops)
             .map(|(p, dropped)| Shift { base_funcs: base.funcs as u32, map: p.func_map.clone(), dropped })
             .collect();
+        drop(span);
+        let span = concorde_cpu::trace::span("merge: ops");
         copy_ops(out, base, shards, &plans);
+        drop(span);
+        let _span = concorde_cpu::trace::span("merge: relocations");
         for plan in &plans {
             for &(f, first) in &plan.base_first {
                 out.func_first_op.as_mut_slice()[f as usize] = first;

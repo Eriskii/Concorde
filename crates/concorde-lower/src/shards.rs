@@ -248,10 +248,14 @@ impl<'a> Shard<'a> {
     fn new(j: Job<'a>) -> R<Shard<'a>> {
         let t0 = Instant::now();
         let _span = trace::span_with(|| format!("lower: shard {} setup", j.index));
+        let sp = trace::span("lower: shard setup: module");
         let mut m = merge::fork(j.ctx, j.base, j.caps)?;
+        drop(sp);
         let base = Base::of(&m);
         let ph = j.phase;
+        let sp = trace::span("lower: shard setup: context");
         let mut cx = start_cx(j.f, j.w, j.sess, j.prov, j.dump, ph, Some((j.owners, j.index)));
+        drop(sp);
         cx.deferred = Some(vec![]);
         cx.refs = Some(Box::default());
         let qi = if j.index == 0 { 0 } else { cx.queue.len() };
@@ -381,34 +385,36 @@ impl<'a> Shard<'a> {
             .iter()
             .filter_map(|&(def, _, _)| Some((def, cx.fids.get(&Key::item(def, vec![]))?.0)))
             .collect();
-        let keys: Vec<(Key, u32)> =
-            cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs).map(|(k, f)| (k.clone(), f.0)).collect();
-        let keys_of: FxMap<u32, &Key> =
-            keys.iter().filter(|(_, f)| self.free_fns.contains_key(f)).map(|(k, f)| (*f, k)).collect();
         // Lowered functions in the order of their ops, then the declared-only ones (other shards' roots, instances
         // dealt elsewhere): no ops or blocks, at the end. The driver resolves the latter (`Merger::finish`).
         let mut lowered = vec![false; m.n_funcs];
-        let mut funcs = Vec::with_capacity(m.n_funcs - base.funcs + 1);
-        let tcx = &cx.lc.tcx.solver.tcx;
-        let free_key = |f: u32| {
-            let k = self.free_fns.contains_key(&f).then(|| keys_of.get(&f).copied()).flatten()?;
-            canon_key(tcx, self.prefix, k)
-        };
         for sp in &st.spans {
             lowered[sp.fid as usize] = true;
-            funcs.push(FnRec { fid: sp.fid, ops: sp.ops, blocks: sp.blocks, key: free_key(sp.fid), ext: false });
+        }
+        // Names of the functions the shard lowered (the others are named where they are lowered), canonical keys of
+        // those it lowered in the free round, and the other shards' roots it declared.
+        let (mut names, mut free_keys, mut ext_roots) = (vec![], FxMap::default(), vec![]);
+        let tcx = &cx.lc.tcx.solver.tcx;
+        for (k, f) in cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
+            if lowered[f.0 as usize] {
+                names.push((f.0, describe(cx, k), is_user(cx, k)));
+                if self.free_fns.contains_key(&f.0) {
+                    free_keys.insert(f.0, canon_key(tcx, self.prefix, k));
+                }
+            } else if k.kind == kind::ITEM && k.args.is_empty() {
+                ext_roots.push((f.0, k.def));
+            }
+        }
+        let mut funcs = Vec::with_capacity(m.n_funcs - base.funcs + 1);
+        for sp in &st.spans {
+            let key = free_keys.remove(&sp.fid).flatten();
+            funcs.push(FnRec { fid: sp.fid, ops: sp.ops, blocks: sp.blocks, key, ext: false });
         }
         let end = (m.n_ops as u32, m.n_blocks as u32);
         for (f, _) in lowered.iter().enumerate().skip(base.funcs).filter(|(_, l)| !**l) {
             let f = f as u32;
             funcs.push(FnRec { fid: f, ops: (end.0, end.0), blocks: (end.1, end.1), key: None, ext: true });
         }
-        let ext_roots: Vec<(u32, u32)> = keys
-            .iter()
-            .filter(|(k, f)| !lowered[*f as usize] && k.kind == kind::ITEM && k.args.is_empty())
-            .map(|(k, f)| (*f, k.def))
-            .collect();
-        let names = keys.into_iter().map(|(k, f)| (f, describe(cx, &k), is_user(cx, &k))).collect();
         if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
             for (r, (ms, n, sms, sname)) in self.trace.iter().enumerate() {
                 eprintln!("[shard {} round {r}] {ms:.2} ms, {n} functions, slowest {sms:.2} ms {sname}", self.index);
@@ -620,7 +626,9 @@ pub(crate) fn rounds<'a>(
     let t0 = Instant::now();
     let base = Base::of(m);
     // What the shards copy: `m` itself receives the merge.
+    let span = trace::span("lower: copy the base");
     let bm = merge::fork(ctx, m, Caps { ops: base.ops.max(1), funcs: base.funcs.max(1), blocks: base.blocks.max(1) })?;
+    drop(span);
     let typed = cx.sess.typed.clone();
     // Round 0 lowers roots only: a root weighs its typed nodes.
     let weight = |d: u32| -> usize { typed.get(&d).map_or(1, |tb| tb.body.len().max(1)) };
@@ -798,8 +806,8 @@ pub(crate) fn rounds<'a>(
         apps.push(o.app);
         rest.push((o.st, o.names, o.refs, o.inits, o.ms));
     }
+    let led = ledger.into_inner().unwrap();
     let resolve = |s: usize, f: u32| {
-        let led = ledger.read().unwrap();
         led.resolve(s, f)
             .or_else(|| {
                 let &g = free_ext.get(s)?.get(&f)?;

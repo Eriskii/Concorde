@@ -73,6 +73,11 @@ impl Fx<'_, '_, '_> {
 
     pub fn unary(&mut self, n: u32) -> R<V> {
         let op = self.fl(n) & 3;
+        if op == k::U_NEG
+            && let Some(v) = self.neg_lit(self.kids(n)[0])?
+        {
+            return Ok(v);
+        }
         let (v, t) = self.expr_t(self.kids(n)[0])?;
         if op == k::U_NEG {
             if let Some(fty) = self.tfloat(t) {
@@ -102,6 +107,27 @@ impl Fx<'_, '_, '_> {
             self.b.op(OP_NOT, ty, 0, d, a, 0);
         }
         Ok(V::Sc(d, ty))
+    }
+
+    /// `-<integer literal>` (through parentheses) is one negative constant, as rustc folds it (THIR's `Literal { neg:
+    /// true }`): no overflow check, so `-2147483648i32` and `-128i8` are their type's minimum.
+    fn neg_lit(&mut self, op: u32) -> R<Option<V>> {
+        let mut c = op;
+        while self.nk(c) == k::E_PAREN {
+            c = self.kids(c)[0];
+        }
+        if self.nk(c) != k::E_LIT || self.tb.body.lit[c as usize] != concorde_check::ast::lit::INT {
+            return Ok(None);
+        }
+        let t = self.nty(c)?;
+        let Some((ty, _)) = self.tint(t) else { return Ok(None) };
+        let val = self.tb.body.litval[c as usize];
+        if ty == TY_I128 {
+            let v = self.lit128(c).unwrap_or(val as u128);
+            return Ok(Some(V::Sc(self.konst128(v.wrapping_neg()), ty)));
+        }
+        let mask = if bits(ty) >= 64 { u64::MAX } else { (1u64 << bits(ty)) - 1 };
+        Ok(Some(V::Sc(self.konst(ty, val.wrapping_neg() & mask), ty)))
     }
 
     /// `l op r` on two scalars of the same type (the shift's right operand has its own type).

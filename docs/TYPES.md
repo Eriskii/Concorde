@@ -481,7 +481,11 @@ list, clause for clause. So:
 1. One table pass over all defs: contributes or not; per def its contributor list (bounded walk, 8 steps).
 2. One `Solver::env_clauses` call per distinct list, on scoped threads (env `i` on thread `i % T`, each thread
    interning into its own clone of the base interner), then `gpu::import` copies the new types into the base
-   interner in env order (deterministic whatever the timing).
+   interner in env order (deterministic whatever the timing). The import makes the same interner calls as importing
+   every clause in env order, split in three (2026-12-10): each worker marks its clauses with a top-level type or list
+   it had not met before (`fresh_clauses`), the serial import takes only those (15 -> 5 ms for std hello's 483k
+   clauses), and each worker then rewrites all its clauses by memo lookups (`imported_clause`). One thread goes through
+   the same path, so the ids do not depend on the thread count.
 3. `install` puts the table on `World` (`envs`, `env_of`); every solver reads it in place (env ids `1..=envs.len()`
    are the world's, a solver's own additions come after them), so `Chk::new`'s `env_of_def` is a lookup and
    `Solver::new` copies nothing (copying the 8.3k envs, 488k clauses, cost ~3.6 ms per solver: per checker worker and
@@ -502,7 +506,9 @@ In the driver (`concorde scoreboard`, std hello, all 52,988 bodies) the table fo
 during body preparation, on threads of its own (40-52 ms, overlapped). It is **on by default** since 2026-12-10
 (`CONCORDE_ENV_TABLE=0` turns it off). Medians of 5 runs under load: 8 threads, check 225 ms against 245 without,
 preparation 213 against 201; 18 threads, check 237 against 246, preparation unchanged. Verdicts are identical. The
-table shifts interner ids; the 30 M1 binaries and the std hello binary are byte-identical with and without it. (Before
+table shifts interner ids; the 30 M1 binaries and the std hello binary were byte-identical with and without it (no
+longer, 2026-12-10: std hello's bytes differ with `CONCORDE_ENV_TABLE=0`, both deterministic, so some output now
+depends on interner ids). (Before
 the const-parameter fix, 3 M1 binaries changed with the table: the shifted ids changed which list a dangling const id
 read, not any id order in lowering.)
 

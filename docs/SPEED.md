@@ -164,10 +164,43 @@ the critical path; the loader is (23 ms, 12 threads, 5 of them in the kernel).
 | lowering blocks dealt by weight | largest shard 2.0-2.2x -> 1.4-1.5x the mean; lower 54 -> 46 ms (load 15) | `shards.rs` `partition` |
 | param envs: the serial import cut to the clauses with a new top-level item, the rest rewritten on the workers | import 15 -> 4.8-5.6 ms at one core, rewrite 0.7 ms on 16 threads; bodies prep 35.9 -> 32.1 ms (7 interleaved runs, load 6-8) | `gpu/env.rs` (`fresh_clauses`), `gpu/import.rs` (`imported_*`) |
 | tables: the anonymous-array-length scan on threads | serial tail 6.5-7.4 -> 4.2-4.4 ms; tables 11.6 -> 9.5 ms (same runs) | `prep/synth.rs` `anon_array_lens` |
+| param envs: one worker also goes through the import | `CONCORDE_THREADS=1` gave other bytes than every other thread count (one more type, other ids); now the same | `gpu/env.rs` |
+| lowering in rounds, every function once; phase A replaced by a replay of reference logs | functions lowered more than once 10,103 -> 585; phase A (about 30 ms of one core) gone; lower about equal under the load available (see below) | `shards.rs`, `refs.rs`, `merge.rs`, `canon.rs` (`decanon`) |
 
 All of them give byte-identical executables run to run and for any thread count; the thread, flatten and import
 changes give the same bytes as before them, the shard count and the dealing change the layout (same functions, ops,
-stubs and reachable stubs). M1 30/30 and M2 18/18 after each.
+stubs and reachable stubs). M1 30/30 and M2 18/18 after each. The env import and the tables scan leave the interner,
+the envs and the typed results byte-identical (`CONCORDE_BODY_HASH=1` now also prints hashes of those, from the
+driver).
+
+### Lowering in rounds (measured, 2026-12-10 evening, load 5-19 with swap full most of the time)
+
+Std hello, 16 shards: round 0 lowers the 39.7k roots (and the starting worklist), then rounds deal 4,840, 3,253, 2,341,
+1,651 and 1,258 new instances, then the free round (883 asks lowered where asked, with what they need: 3,784
+functions). The reached set and the static list equal phase A's (3,084 functions, the same 31 of 78 statics in the
+same order; `CONCORDE_LOWER_REACH=<file>` writes both, to compare with `CONCORDE_LOWER_SHARDS=1`). One traced run at a
+calmer moment (16 threads, `CONCORDE_LOWER_TRACE=1`, lower 54.5 ms; the trace's per-function timing adds about 10%):
+
+| part | wall ms |
+| --- | ---: |
+| start, partition, jobs | 1.2 |
+| shard setup (`start_cx`: interner and ADT table copies; the module copy is 0.2) | 3.0 |
+| round 0: roots (largest shard 15.4, mean 12.3) | 18.7 |
+| rounds 1-5 (largest shard 3.3, 1.8, 1.4, 1.0, 0.8; deal 0.5-1.2 each on the driver) | 12 |
+| free round (largest 5.2, mean 2.2) | 5.3 |
+| shard keys and names (`Shard::finish`, parallel) | 1.5 |
+| merge plan / write (16 shards, 1.8M ops copied on 16 threads) | 1.7 / 3.4 |
+| replay (what `main` reaches) | 0.3 |
+
+Interleaved A/B against the commit before, lower stage medians (5 runs each): 50.7 vs 61.9 ms at load 3-4 for an
+early version (requester preference, canonical keys in the merge, no ledger, no free round); 49.9 vs 54.5 ms (min 47.8
+vs 48.8) at load 18 with swap full (totals 1-1.5 s) for the committed version; single untraced runs of the ledger
+version before the free round: 46.8-47.4 ms at load 6. Summed shard work is 330-390 ms, about what the 16 shards plus phase A did before (300 + 30 + 40 setup) with
+10k fewer functions: instances dealt to a shard that did not lower the caller find its caches cold (`SLACK` 25 ->
+10000, always an asker: rounds 1+ 93 -> 42 ms summed, worse balance). What would make it faster: round 0's balance
+(blocks of 256 by node count; smaller blocks or better weights), the free round's balance, the merge write (in place
+instead of a copy), the shard contexts' interner copies (2.4 ms each), and tuning `SLACK` / `FREE_BELOW` /
+`CONCORDE_LOWER_BLOCK` on a quiet machine (the runs above were too noisy to choose).
 
 ## The plan: under 51 ms
 
@@ -206,22 +239,28 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 
 "Proven" means measured on this machine; "speculative" means estimated.
 
-1. **Use the whole machine** (done: -30 ms quiet, proven). Next in the same vein: the env build's serial import
-   (15 ms at one core, `gpu/env.rs`, gpucheck's) and the tables' serial tail (7 ms, `prep/mod.rs`) on threads.
-   Speculative -15 ms.
+1. **Use the whole machine** (done: -30 ms quiet, proven). The env build's serial import (15 -> 5 ms) and the
+   tables' anonymous-array scan (serial tail 7 -> 4.3 ms) are on threads (done, above: bodies prep -3.8 ms, tables
+   -2.1 ms). Left there: the env workers (16 x 15-19 ms, each starting with a 1.2 ms interner copy), the contributor
+   and key pass (2 ms, one thread), `synth_params` (1.3-1.9 ms, serial by nature), `BodySrc` (1.5 ms).
 2. **Fill the GPU windows** (done for flatten). Also build `BodySrc` (5 ms: `fn_by_tok` over 2.5M nodes, a second CPU
    parser pool) in the side job; start the env table there too once resolve/collect produce the solver world earlier
    (needs collect before body paths for everything but items inside bodies: fixed's area). Speculative -20 ms.
-3. **Check overlapped with the env table**: today either the env table is built first (prep 42 + check 55) or not at
-   all (prep 23 + check 80): measured both, same sum. Start the check with lazy envs and install the table when it is
-   done (env ids do not change outputs, `TYPES.md`). Speculative -20 ms. gpucheck's area.
-4. **Lowering in deduplicated rounds and without phase A** (my area, next). Shards lower their roots, then the generic
-   instances all of them asked for, deduplicated by canonical key and dealt by weight, round by round; a key is
-   re-interned into the receiving shard's interner from its canonical spelling (`canon.rs` spells what a shard added
-   field by field). Removes the 7.2k functions lowered more than once and the imbalance: proven bound sum/16 = 19 ms
-   against 47 today. Phase A's reachable set and static order then come from the merged call graph; the static
-   initialization order is phase A's discovery order today, which a traversal of ops does not reproduce exactly, so it
-   needs care. Speculative lower 47 -> 25 ms.
+3. **Check overlapped with the env table** (written, not yet run: see "Pending" below). Bodies prep is bound by the env
+   table by about 15 ms after item 1 (prep's own steps end at 213-219 ms, the table at 229-238). The design keeps the
+   results and the interner byte-identical: the table is built into a copy of the interner
+   (`gpu::env::build_beside`); the check starts when the bodies are ready, its workers on the old interner building the
+   envs they need, and each switches at its next chunk to a solver on the table's interner that reads the table
+   (`Solver::with_envs`, a two-field change in concorde-ty); a chunk's delta names its own prefix (`Delta::base`), and
+   the import (into a copy of the table's interner, after waiting for it) maps the env types a pre-table chunk carries
+   onto the table's ids, so every id is what building the table first gives (unit test
+   `merge::tests::a_delta_of_a_shorter_prefix_imports_to_the_same_ids`). Speculative -10 to -15 ms (the env workers
+   then compete with the check workers for cores).
+4. **Lowering in deduplicated rounds and without phase A** (done, above: every function once, phase A replaced by a
+   replay of per-function reference logs that reproduces phase A's reached set and static order exactly). The wall
+   time did not drop yet: the round barriers cost the imbalance of each round (round 0 alone is 15-22 ms against a
+   12-16 ms mean), and dealt instances find cold caches. The bound sum/16 is 21-24 ms; the parts listed above are
+   what stands between.
 5. **Memory: one arena, no copies, no upper bounds.** 160k page faults, 1.0-1.5 s of system time, 24 ms of teardown.
    The loader's columns, the expander's, the splice's, the corpus and the Metal buffers are copies of each other; a
    world allocated once (prefaulted on the boot threads while dyld and device creation run) and appended to by every
@@ -251,6 +290,23 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
   memory: item 5 and a GPU-resident world are the design change.
 - Lowering cannot go below about 20 ms on the CPU (300 ms of shard work); GPU lowering (`LOWER.md`) is the design change.
 - Exit cannot go below about 20 ms with a 2 GB footprint.
+
+## Pending (written, not verified: the GPU tripwire was set at 19:05 by another agent's process)
+
+`scratchpad/sp2/B-check-beside-env-table.patch` (also in the worktree, uncommitted): item 3 above. Compiles, clippy
+clean, the import's unit test passes; never run end to end. To verify: `CONCORDE_BODY_HASH=1` must print the `type
+check` hashes of the commit before it (interner 651502e873a14126, envs c8ef5f49f9540059, typed 5f9aa3ba8baccd7b on
+std hello) for `CONCORDE_ENV_TABLE` unset, `=first` and any `CONCORDE_THREADS`; then M1, M2, the oracle and an A/B of
+`bodies:` + `type check`. `scratchpad/sp2/A-lowering-refinements.patch` (worktree too): the shard keys step names only
+the functions it lowered, the ledger's lock taken once for the merge, spans for the merge's parts and the shard setup;
+std hello bytes identical to the rounds commit over several runs, M1/M2 not rerun.
+
+## Findings on the side
+
+- The executable depends on interner ids somewhere downstream of the check: with `CONCORDE_ENV_TABLE=0` std hello's
+  bytes differ from those with the table (both deterministic). `TYPES.md` says they were identical; no longer.
+- The checker's `unsupported` messages name closure stand-in defs by a process-wide counter, so their text (and the
+  lowering stub reasons quoting them) varies run to run; the typed results do not (the import renumbers closures).
 
 ## Proposals for other areas
 

@@ -463,6 +463,15 @@ Since the M4 sweep ("prog", 2026-12-11):
    `walk_adjust`): `fds.as_mut_ptr()` in a closure (adjustments deref, unsize, borrow mut) borrows `fds` mutably. The
    deref ended the place (nothing captured: "unbound local" in the lowering), then the unsize consumed it (a copy of
    a non-`Copy` array moved into the closure: `read_output`'s `poll` wrote the copy and the loop never ended).
+29. **A struct literal's shorthand field may name an item** (`gen_misc.rs`, `gen_struct`): `Ops { decode_error_kind,
+   .. }` with a fn item (or a const or static) is typed like the path (`gen_path` on the field node, whose type is
+   then the item's) and coerced to the field type at the node (a fn item reifies). Was unsupported, which stubbed
+   `io::Error::from_raw_os_error`'s `FUNCTIONS` (every OS error).
+30. **With an expected tuple type, every element is a coercion site** (`genr.rs`, `E_TUPLE`; was: borrow elements
+   only), literals excepted: `(argc as isize, argv.cast())` against `(isize, *const *const c_char)` coerces
+   `*mut ?U` to `*const *const c_char`, so `?U` is decided (it was left unbound: `<*mut T>::cast` stubbed in
+   `env::args`, every program that reads its arguments). An element that may coerce waits for its target in phase 0;
+   others unify at once.
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

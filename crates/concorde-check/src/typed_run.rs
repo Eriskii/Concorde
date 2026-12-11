@@ -30,6 +30,42 @@ use std::time::Instant;
 /// `None` if building it failed.
 pub type EnvLater = OnceLock<Option<(Tcx, crate::gpu::env::EnvTable)>>;
 
+/// The results in body order, each with its body moved in where the checker left it out (`body_later`), on `threads`
+/// threads: a serial pass moved 54k results (about 700 bytes each) for 3.3 ms on std hello.
+fn move_bodies_in(
+    mut typed: Vec<Option<TypedBody>>,
+    mut bodies: Vec<Body>,
+    later: &[bool],
+    threads: usize,
+) -> Vec<TypedBody> {
+    let n = typed.len();
+    let mut out: Vec<TypedBody> = Vec::with_capacity(n);
+    let per = n.div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|sc| {
+        let parts = out.spare_capacity_mut()[..n]
+            .chunks_mut(per)
+            .zip(typed.chunks_mut(per))
+            .zip(bodies.chunks_mut(per))
+            .zip(later.chunks(per));
+        for (((dst, tbs), bs), ls) in parts {
+            sc.spawn(move || {
+                for (((d, tb), b), &l) in dst.iter_mut().zip(tbs).zip(bs).zip(ls) {
+                    let mut tb = tb.take().unwrap_or_default();
+                    // A body the result already holds a copy of is freed here, on this thread.
+                    let b = std::mem::take(b);
+                    if l {
+                        tb.body = b;
+                    }
+                    d.write(tb);
+                }
+            });
+        }
+    });
+    // SAFETY: the chunks of the first `n` slots cover them all, and each thread wrote every slot of its chunk.
+    unsafe { out.set_len(n) };
+    out
+}
+
 /// Checks `bodies` on `threads` workers (chunks of at most `max_nodes` nodes / `max_bodies` bodies, each worker with its
 /// own copy of `tcx`) and moves every result into `tcx`: chunk deltas are imported in chunk order (so the ids do not
 /// depend on thread timing), beside the workers. Closure stand-in defs are renumbered from `w.defs.len()` in the same
@@ -189,18 +225,7 @@ pub fn run_typed_beside<'w>(
     };
     let t = Instant::now();
     let _span = concorde_cpu::trace::span("check: move the bodies in");
-    let typed: Vec<TypedBody> = typed
-        .into_iter()
-        .zip(bodies)
-        .zip(body_later)
-        .map(|((tb, b), later)| {
-            let mut tb = tb.unwrap_or_default();
-            if later {
-                tb.body = b;
-            }
-            tb
-        })
-        .collect();
+    let typed = move_bodies_in(typed, bodies, &body_later, threads);
     fix_ms += t.elapsed().as_secs_f64() * 1e3;
     let setup_ms = *setup.lock().unwrap();
     let run = TypedRun {

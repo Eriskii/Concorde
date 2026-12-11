@@ -73,13 +73,28 @@ impl<'w> Session<'w> {
 
     /// Takes the results of a batch check (type ids already in the lowering interner) and closes the session.
     pub fn fill(&mut self, typed: Vec<TypedBody>) {
+        self.fill_on(typed, 1);
+    }
+
+    /// `fill`, with the results moved into their `Arc`s on `threads` threads (a serial pass took about 3 ms of the
+    /// 4 for std hello's 54k results).
+    pub fn fill_on(&mut self, mut typed: Vec<TypedBody>, threads: usize) {
+        let per = typed.len().div_ceil(threads.max(1)).max(1);
+        let arcs: Vec<Arc<TypedBody>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = typed
+                .chunks_mut(per)
+                .map(|c| sc.spawn(move || c.iter_mut().map(|tb| Arc::new(std::mem::take(tb))).collect::<Vec<_>>()))
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().expect("session fill thread")).collect()
+        });
+        drop(typed);
         let (map, clos) = (Arc::make_mut(&mut self.typed), Arc::make_mut(&mut self.closures));
-        map.reserve(typed.len());
-        for tb in typed {
+        map.reserve(arcs.len());
+        for tb in arcs {
             for c in &tb.closures {
                 clos.insert(c.def, (tb.def, c.node));
             }
-            map.insert(tb.def, Arc::new(tb));
+            map.insert(tb.def, tb);
         }
         self.closed = true;
     }

@@ -317,7 +317,10 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, &tr.typed, &tr.verdicts, &pat);
     }
-    sess.fill(tr.typed);
+    {
+        let _span = trace::span("session fill");
+        sess.fill_on(tr.typed, cfg.threads);
+    }
     // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared and checked here, evaluated by lowering.
     let t = Instant::now();
     let span = trace::span("signature consts");

@@ -199,7 +199,7 @@ fn refill(l: &Local, c: usize) -> *mut u8 {
 /// Frees the small block `p` of `size` bytes.
 ///
 /// # Safety
-/// `p` came from [`alloc`] (or [`realloc`]) with a size of the same class, and is not used any more.
+/// `p` came from [`alloc`] with a size of the same class (or was resized within it), and is not used any more.
 #[inline]
 pub unsafe fn free(p: *mut u8, size: usize) {
     let c = class(size);

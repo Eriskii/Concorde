@@ -79,6 +79,10 @@ impl Cx<'_> {
                         ));
                     }
                     Instance::Item { def, args } => Some(self.item_key(def, args)),
+                    // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.
+                    Instance::Shim { method, args, builtin: "fn_ptr" | "closure_once" } => {
+                        Some(Key { kind: kind::ONCE, def: method, args })
+                    }
                     _ => None,
                 };
                 entries.push((slot, key));

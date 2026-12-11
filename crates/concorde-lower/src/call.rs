@@ -408,6 +408,54 @@ impl Fx<'_, '_, '_> {
                 self.copy(dst, p, tl.size);
                 Ok(self.load_v(dst, &tl))
             }
+            // `Fn*::call*` of a fn pointer / fn item (`f.call((x,))`, `FnOnce::call_once(f, args)`), or `call_once` of a
+            // closure by value: the arguments tuple untupled.
+            "fn_ptr" | "closure_once" if vals.len() == 2 => {
+                let (sv, sty) = vals[0];
+                let (tv, tt) = vals[1];
+                let st = args[0];
+                let ttl = self.tl(tt)?;
+                let tp = self.v_place(tv, &ttl);
+                let mut avals = vec![];
+                for (i, ft) in self.field_tys(tt, 0)?.into_iter().enumerate() {
+                    let fp = self.field_pl(tp, tt, 0, i)?;
+                    let ftl = self.tl(ft)?;
+                    avals.push((self.load_v(fp, &ftl), ft));
+                }
+                // The value itself, in memory (`call`/`call_mut` take it by reference).
+                let by_ref = sty != st;
+                let spl = if by_ref {
+                    let (d, _) = self.ptr_parts(sv, sty)?;
+                    Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: None }
+                } else {
+                    let stl = self.tl(st)?;
+                    self.v_place(sv, &stl)
+                };
+                let e = self.cx.ent(st);
+                match self.cx.tkind(st) {
+                    tk::FN_PTR => {
+                        let f = self.ld(spl, TY_PTR);
+                        self.emit_call(Target::Indirect(f), &avals, ret)
+                    }
+                    tk::FN_DEF => {
+                        let a = self.cx.list(e[2]);
+                        self.call_def(e[1], a, avals, ret)
+                    }
+                    tk::CLOSURE => {
+                        let cl = self.cx.list(e[2]);
+                        let key = Key { kind: kind::CLOSURE, def: e[1], args: cl[..cl.len() - 3].to_vec() };
+                        let f = self.cx.func_id(self.b.m, key);
+                        let env = self.addr(spl);
+                        avals.insert(0, (V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, st, 0)));
+                        let v = self.emit_call(Target::Direct(f), &avals, ret)?;
+                        if !by_ref {
+                            self.drop_value(spl, st)?;
+                        }
+                        Ok(v)
+                    }
+                    _ => Err(format!("shim {builtin} for {}", self.cx.show(st))),
+                }
+            }
             _ => Err(format!("shim {builtin} for {} ({} args)", self.cx.path(method), args.len())),
         }
     }

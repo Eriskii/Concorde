@@ -234,9 +234,18 @@ type the oracle's mono items use. Add it.
   integer `simd_cast`/`simd_as` (`simd.rs`).
 - **A part moved out of a temporary** (`drop.rs`, `note_move_at`): the temporary's drop drops the other fields only
   (`self.remove(bucket).0` in hashbrown dropped the returned `String` along with the tuple).
-- **M3 still failing:** `s03` and `s05` reach the closure of `Iterator::cmp`, left with inference variables: with
-  `I: IntoIterator<Item = Self::Item>`, `cmp_by`'s bound `F: FnMut(Self::Item, I::Item)` does not give the closure its
-  parameter types (with `I: Iterator<Item = ..>` it does).
+- **Builtin `Fn*` impls in vtables and direct calls** (`item.rs`, `lower_once_shim`, instance kind `ONCE`; `call.rs`,
+  `shim_call`): a vtable slot whose method resolves to a builtin impl (a fn pointer or fn item behind `&dyn Fn`, the
+  `call_once` of a closure behind `Box<dyn FnOnce>`) gets a shim in the dyn-call convention (a pointer to the value,
+  then the arguments one by one) that loads and calls the fn pointer, calls the fn item, or calls the closure's body
+  with the pointer as its environment (and drops the closure after `call_once`). The slot was null: `apply(&fp, 5)`
+  with `fp: fn(i32) -> i32` jumped to 0. A direct `Fn*::call*` of a fn pointer, fn item or closure by value untuples
+  the argument tuple the same way. `Box<dyn FnOnce>` calls work through it; the box itself is not freed yet.
+- **M3: 9 of 9** (2026-12-10 night). The `Iterator::cmp` closure was a solver bug (TYPES.md rule 18).
+- **Box contents are not dropped** (found 2026-12-10, open): the drop glue of `Box<T>` calls std's `Drop for Box`,
+  which only frees the allocation ("the T in the Box is dropped by the compiler before the destructor is run"), so a
+  boxed value's own drop never runs (`drop(Box::new(D))` prints nothing). Fixing it needs moves out of `*b` tracked
+  first (a moved-out box is freed without dropping its contents), the same machinery partial moves need.
 - **Not done:** `Box<dyn FnOnce>` calls (move out of the box, free it without dropping the contents), `call_once`
   vtable shims, partial moves (a struct partly moved, by a field or a struct update, is not dropped at all: the fields
   left in it leak instead of being dropped), phase-2 unwinding.

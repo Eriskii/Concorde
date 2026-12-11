@@ -187,7 +187,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
-    /// Starts the real body: `Br body` ends the entry run (prologue and parameters), then the body block begins.
+    /// Starts the real body: `Br init` ends the entry run (prologue and parameters; the init block, emitted by
+    /// `finish`, zeroes the drop flags and jumps to the body), then the body block begins.
     pub fn begin_body(&mut self) {
         if let Some(name) = TRACE_NAME.take() {
             let msg = format!("> {name}\n");
@@ -199,7 +200,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             let n = self.b.konst_new(TY_I64, msg.len() as u64);
             self.b.call_ext(imp, &[(TY_I64, fd), (TY_PTR, p), (TY_I64, n)], Some(TY_I64));
         }
-        self.b.br(self.body_blk);
+        self.b.br(self.init_blk);
         self.b.place(self.body_blk);
     }
 

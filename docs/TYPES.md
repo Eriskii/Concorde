@@ -380,6 +380,16 @@ answers the item rules see.
    Oracle: `vec::{impl#17}::from_iter` now matches; `FloatExt::integer_decode` (unsupported before rule 11) is now
    compared and shows 13 semantic mismatches of an older gap: `<<Self as Float>::Int as BitAnd>::Output` is not
    normalized through the associated type's own bounds (`type Int: Integer`), which rustc does.
+14. **A projection's answer is normalized in turn** (`fire_basic.rs`, `fire_proj`): the projections inside the term
+   become variables with pending projections (`<Zip<A, B> as Iterator>::Item` is `(A::Item, B::Item)`, each
+   normalized once its iterator is known); a rigid answer (the alias itself) is kept. Items of `iter::zip` behind a
+   tuple pattern got the unnormalized `A::Item` (bignum's `(*a).carrying_add(*b, c)` found no method).
+15. **A variable is never bound to a projection that has inference variables** (`fire.rs`, `solve_trait`, through
+   `sig.rs`, `norm_open_aliases`): the bindings a selection or evaluation reports get such projections replaced by
+   variables with pending projections, like a signature's. Evaluating `Map<Zip<?A, ?B>, F>: Iterator` bound the
+   closure's parameter to `(<?A as Iterator>::Item, ..)`; a method probe on that type took it for a rigid alias and
+   picked `<<?A as Iterator>::Item as Clone>::clone` by autoref (`Vec::spec_extend_from_within`'s `src.clone()` gave
+   `&T` instead of `T`).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

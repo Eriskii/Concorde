@@ -210,14 +210,15 @@ type the oracle's mono items use. Add it.
   bindings sharing one local, `let (a, b);`, fallback bodies of intrinsics (`fabs`), array values unsized as
   receivers, value and pattern paths with type-relative segments (`Self::Int::ZERO`, `Self::EXPONENT_MASK`), and
   associated type paths normalized when known (`collect()` into a `Vec` took the `vec::IntoIter` specialization).
-- **M3 still failing:** `s02` (stable sort panics "comparison does not implement a total order"), `s03` (`rest @ ..`
-  in slice patterns is not bound; then a call of `IsWhitespace`, a struct with its own `Fn*` impls), `s04` (NEON
-  `splat` of hashbrown's group: "fields of u8"), `s05` (`bignum` add: `(*a).carrying_add(..)` on an item of
-  `iter::zip`, whose projection `(A::Item, B::Item)` is not normalized inside). Fixes for `s03`'s two and `s05`'s are
-  written but not gated (the GPU tripwire stopped all builds; see the session report); with them `s03` then shows
-  non-ASCII `to_uppercase` keeping `ö`, and `s03`/`s05` reach the closure of `Iterator::cmp`, left with inference
-  variables: with `I: IntoIterator<Item = Self::Item>`, `cmp_by`'s bound `F: FnMut(Self::Item, I::Item)` does not give
-  the closure its parameter types (with `I: Iterator<Item = ..>` it does).
+- **Since then:** `rest @ ..` in slice patterns binds the subslice (or shorter array) the other elements leave
+  (`pat_bind.rs`); a call of a struct with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`) calls the
+  impl's `extern "rust-call"` method with the arguments as one tuple (`call.rs`); `iter::zip` items behind a tuple
+  pattern are normalized (TYPES.md rules 14 and 15).
+- **M3 still failing:** `s02` (stable sort panics "comparison does not implement a total order"), `s03` (non-ASCII
+  `to_uppercase` keeps `ö`), `s04` (NEON `splat` of hashbrown's group: "fields of u8"), `s05`. `s03` and `s05` also
+  reach the closure of `Iterator::cmp`, left with inference variables: with `I: IntoIterator<Item = Self::Item>`,
+  `cmp_by`'s bound `F: FnMut(Self::Item, I::Item)` does not give the closure its parameter types (with
+  `I: Iterator<Item = ..>` it does).
 - **Not done:** `Box<dyn FnOnce>` calls (move out of the box, free it without dropping the contents), `call_once`
   vtable shims, partial moves (a struct partly moved, by a field or a struct update, is not dropped at all: the fields
   left in it leak instead of being dropped), phase-2 unwinding.

@@ -258,6 +258,37 @@ impl Fx<'_, '_, '_> {
                 let fp = self.vtable_fn(meta, slot);
                 self.emit_call(Target::Indirect(fp), &vals, ret)
             }
+            // A type with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`): the impl's `extern "rust-call"`
+            // method, the arguments as one tuple.
+            tk::ADT => {
+                let (def, args) = self.tb.callee.get(&n).cloned().ok_or("call of a struct without a callee")?;
+                let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
+                if let Some(a0) = args.first_mut() {
+                    *a0 = t;
+                }
+                let tup_t = *args.get(1).ok_or("Fn* call without an argument tuple")?;
+                let recv = match self.cx.name_of(def).as_str() {
+                    "call_once" => {
+                        let tl = self.tl(t)?;
+                        self.note_move(callee);
+                        (self.load_v(pl, &tl), t)
+                    }
+                    name => {
+                        let rt = self.cx.tcx().mk(if name == "call_mut" { tk::REF_MUT } else { tk::REF }, t, 0);
+                        (V::Sc(self.addr(pl), TY_PTR), rt)
+                    }
+                };
+                let ttl = self.tl(tup_t)?;
+                let tp = self.obj(ttl.size, ttl.align);
+                for (i, &a) in argn.iter().enumerate() {
+                    let (v, at) = self.expr_t(a)?;
+                    let fp = self.field_pl(tp, tup_t, 0, i)?;
+                    let atl = self.tl(at)?;
+                    self.store_v(fp, v, &atl);
+                }
+                let tv = self.load_v(tp, &ttl);
+                self.call_def(def, args, vec![recv, (tv, tup_t)], ret)
+            }
             _ => Err(format!("call of a value of type {}", self.cx.show(t))),
         }
     }

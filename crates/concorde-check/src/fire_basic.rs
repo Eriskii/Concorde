@@ -292,6 +292,10 @@ impl Chk<'_> {
         }
         match self.solve_proj(bi, e[1], &args) {
             Ok(term) => {
+                // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
+                // rigid one (the alias itself) is the answer.
+                let rigid = self.kind(term) == tk::ALIAS_PROJ && self.ent(term)[1] == e[1];
+                let term = if rigid { term } else { self.norm_aliases(bi, term) };
                 self.unify(p.b, term);
                 Fire::Done
             }

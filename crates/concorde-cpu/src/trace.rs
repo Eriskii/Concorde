@@ -13,8 +13,18 @@
 //! (the thread's CPU time inside the span),
 //! `gpu - - <name> <start_us> <end_us>` (named after the span that committed it), `commit - - <name> <commit_us>
 //! <gpu_start_us>` (time queued), `mark <tid> <thread> <name> <t_us> <t_us>`, `cpu - - - <t_us> <cpu_us>`
-//! (cumulative CPU time of the process, user + system), `sys - - - <t_us> <sys_us>` (system time alone) and
-//! `flt - - - <t_us> <page reclaims>`.
+//! (cumulative CPU time of the process, user + system), `sys - - - <t_us> <sys_us>` (system time alone),
+//! `flt - - - <t_us> <page reclaims>`, `idle <tid> <thread> <pool> <start_us> <end_us> <user_us> <sys_us>` (an idle
+//! pool worker: spinning, yielding, parked; [`Idle`]) and `meta - - barrier-wait-cpu 0 0 <user_us> <sys_us>` (threads
+//! waiting at barriers inside jobs, summed), `meta - - sampler-cpu 0 0 <user_us> <sys_us>` (the sampler's own).
+//!
+//! With `CONCORDE_MEM=1` as well (`crate::mem`): spans carry three more fields, the thread's allocation calls, bytes
+//! allocated and bytes moved by `realloc` inside the span; the sampler adds `fp - - - <t_us> <footprint bytes>`,
+//! `live - - - <t_us> <bytes allocated and not freed>` and `vm - - <tag> <t_us> <resident bytes>` per VM tag (at the
+//! end of the process; with `CONCORDE_MEM=vm` also every 16 ms: the walk over every VM region takes the VM map's
+//! locks, and one run that walked every 4 ms coincided with a GPU watchdog trip) (plus 1000 for memory shared with other tasks, such as the GPU driver's); large allocations are written as
+//! `big <tid> <thread> <span> <t_us> <bytes> <kind> <old bytes> <return addresses, hex, comma-separated>`; and
+//! `meta - - <key> 0 0 <value>` gives the executable and its slide (to symbolize the addresses).
 
 use std::cell::Cell;
 use std::io::Write;
@@ -44,6 +54,8 @@ struct Event {
     end: u64,
     /// Spans: the thread's user and system time during the span (microseconds).
     cpu: (u64, u64),
+    /// Spans, with `CONCORDE_MEM`: the thread's allocation calls, bytes and bytes moved by realloc during the span.
+    alloc: (u64, u64, u64),
 }
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
@@ -120,12 +132,17 @@ fn tid() -> u32 {
     })
 }
 
-fn push(kind: &'static str, tid: u32, name: String, start: u64, end: u64) {
-    push_cpu(kind, tid, name, start, end, (0, 0));
+/// The calling thread's id in the trace if it has one already (0 otherwise); safe inside the allocator.
+pub(crate) fn thread_id_quiet() -> u32 {
+    TID.try_with(Cell::get).unwrap_or(0)
 }
 
-fn push_cpu(kind: &'static str, tid: u32, name: String, start: u64, end: u64, cpu: (u64, u64)) {
-    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Event { kind, tid, name, start, end, cpu });
+fn push(kind: &'static str, tid: u32, name: String, start: u64, end: u64) {
+    push_cpu(kind, tid, name, start, end, (0, 0), (0, 0, 0));
+}
+
+fn push_cpu(kind: &'static str, tid: u32, name: String, start: u64, end: u64, cpu: (u64, u64), alloc: (u64, u64, u64)) {
+    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Event { kind, tid, name, start, end, cpu, alloc });
 }
 
 /// The calling thread's user and system time so far, in microseconds.
@@ -161,6 +178,7 @@ pub struct Span {
     name: Option<String>,
     start: u64,
     cpu: (u64, u64),
+    alloc: (u64, u64, u64),
 }
 
 impl Drop for Span {
@@ -169,21 +187,23 @@ impl Drop for Span {
             OPEN.with(|o| o.borrow_mut().pop());
             let (u, s) = thread_times();
             let cpu = (u.saturating_sub(self.cpu.0), s.saturating_sub(self.cpu.1));
-            push_cpu("span", tid(), name, self.start, now(), cpu);
+            let (c, b, m) = crate::mem::thread_counts();
+            let alloc = (c - self.alloc.0, b - self.alloc.1, m - self.alloc.2);
+            push_cpu("span", tid(), name, self.start, now(), cpu, alloc);
         }
     }
 }
 
 fn open(name: String) -> Span {
     OPEN.with(|o| o.borrow_mut().push(name.clone()));
-    Span { name: Some(name), start: now(), cpu: thread_times() }
+    Span { name: Some(name), start: now(), cpu: thread_times(), alloc: crate::mem::thread_counts() }
 }
 
 /// Starts a span named `name` on the calling thread.
 #[inline]
 pub fn span(name: &str) -> Span {
     if !enabled() {
-        return Span { name: None, start: 0, cpu: (0, 0) };
+        return Span { name: None, start: 0, cpu: (0, 0), alloc: (0, 0, 0) };
     }
     open(name.to_string())
 }
@@ -192,7 +212,7 @@ pub fn span(name: &str) -> Span {
 #[inline]
 pub fn span_with(name: impl FnOnce() -> String) -> Span {
     if !enabled() {
-        return Span { name: None, start: 0, cpu: (0, 0) };
+        return Span { name: None, start: 0, cpu: (0, 0), alloc: (0, 0, 0) };
     }
     open(name())
 }
@@ -203,6 +223,60 @@ pub fn current() -> String {
         return String::new();
     }
     OPEN.with(|o| o.borrow().last().cloned()).unwrap_or_else(|| "-".to_string())
+}
+
+/// Like [`current`], but usable anywhere, the allocator included: "-" when the thread's span stack is being
+/// changed or already gone (thread exit).
+pub(crate) fn current_quiet() -> String {
+    OPEN.try_with(|o| o.try_borrow().ok().and_then(|o| o.last().cloned())).ok().flatten().unwrap_or_else(|| "-".into())
+}
+
+/// System and user time of threads waiting for each other inside jobs (barriers), in microseconds.
+static WAIT_CPU: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The sampler thread's own user and system time so far (microseconds).
+static SAMPLER_CPU: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// A stretch of a thread waiting rather than working (an idle pool worker spinning, yielding and parking; a barrier),
+/// whose user and system time the trace accounts separately from the spans' (`docs/SPEED.md`, "Memory": most of the
+/// kernel time of the front is idle workers yielding). Off, it costs one relaxed load.
+pub struct Idle {
+    pool: Option<&'static str>,
+    start: u64,
+    cpu: (u64, u64),
+}
+
+impl Idle {
+    /// An idle period of a worker of `pool`, written as an `idle` event.
+    #[inline]
+    pub fn pool(pool: &'static str) -> Idle {
+        if !enabled() {
+            return Idle { pool: None, start: 0, cpu: (0, 0) };
+        }
+        Idle { pool: Some(pool), start: now(), cpu: thread_times() }
+    }
+
+    /// A wait inside a job (a barrier), added to the totals only.
+    #[inline]
+    pub fn wait() -> Idle {
+        if !enabled() {
+            return Idle { pool: None, start: 0, cpu: (0, 0) };
+        }
+        Idle { pool: Some(""), start: 0, cpu: thread_times() }
+    }
+}
+
+impl Drop for Idle {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool else { return };
+        let (u, s) = thread_times();
+        let cpu = (u.saturating_sub(self.cpu.0), s.saturating_sub(self.cpu.1));
+        if pool.is_empty() {
+            WAIT_CPU[0].fetch_add(cpu.0, Ordering::Relaxed);
+            WAIT_CPU[1].fetch_add(cpu.1, Ordering::Relaxed);
+        } else {
+            push_cpu("idle", tid(), pool.to_string(), self.start, now(), cpu, (0, 0, 0));
+        }
+    }
 }
 
 /// A span that already happened, from `start` (a value of [`now`]) until now.
@@ -241,8 +315,18 @@ pub fn start_sampler() {
     }
     let _ = std::thread::Builder::new().name("trace-sampler".into()).spawn(|| {
         let me = tid();
+        let mem = crate::mem::enabled();
+        let walk = mem && std::env::var_os("CONCORDE_MEM").is_some_and(|v| v == "vm");
+        let mut n = 0u32;
         while SAMPLING.load(Ordering::Acquire) {
             sample(me);
+            if mem {
+                sample_mem(me, walk && n.is_multiple_of(32));
+                n += 1;
+            }
+            let (u, s) = thread_times();
+            SAMPLER_CPU[0].store(u, Ordering::Relaxed);
+            SAMPLER_CPU[1].store(s, Ordering::Relaxed);
             std::thread::sleep(Duration::from_micros(500));
         }
     });
@@ -273,6 +357,18 @@ fn sample(me: u32) {
     push("flt", me, String::new(), t, flt * 1000);
 }
 
+/// With `CONCORDE_MEM`: the footprint, and every `vm`-th call the resident memory by VM tag.
+fn sample_mem(me: u32, vm: bool) {
+    let t = now();
+    push("fp", me, String::new(), t, crate::mem::footprint().0);
+    push("live", me, String::new(), t, crate::mem::live().max(0) as u64);
+    if vm {
+        for (tag, bytes) in crate::mem::vm_resident() {
+            push("vm", me, tag.to_string(), t, bytes);
+        }
+    }
+}
+
 /// Writes the trace to the file `CONCORDE_TRACE` names. Call once, at the end of the process.
 pub fn finish() {
     if !enabled() {
@@ -280,22 +376,73 @@ pub fn finish() {
     }
     SAMPLING.store(false, Ordering::Release);
     sample(0);
+    if crate::mem::enabled() {
+        sample_mem(0, true);
+    }
     let Some(path) = std::env::var_os("CONCORDE_TRACE") else { return };
     let threads = std::mem::take(&mut *THREADS.lock().unwrap_or_else(|e| e.into_inner()));
     let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
     let name_of = |id: u32| threads.iter().find(|t| t.0 == id).map_or("-", |t| t.1.as_str());
     let mut out = Vec::with_capacity(events.len() * 48);
     for e in &events {
-        let (tid, thread) = if matches!(e.kind, "gpu" | "cpu" | "sys" | "flt" | "commit") {
+        let (tid, thread) = if matches!(e.kind, "gpu" | "cpu" | "sys" | "flt" | "commit" | "fp" | "live" | "vm") {
             ("-".to_string(), "-")
         } else {
             (e.tid.to_string(), name_of(e.tid))
         };
         let name = if e.name.is_empty() { "-" } else { e.name.as_str() };
-        let _ = write!(out, "{}\t{tid}\t{thread}\t{name}\t{}\t{}", e.kind, e.start / 1000, e.end / 1000);
-        let _ = if e.kind == "span" { writeln!(out, "\t{}\t{}", e.cpu.0, e.cpu.1) } else { writeln!(out) };
+        // `fp` and `vm` carry bytes, not nanoseconds.
+        let end = if matches!(e.kind, "fp" | "live" | "vm") { e.end } else { e.end / 1000 };
+        let _ = write!(out, "{}\t{tid}\t{thread}\t{name}\t{}\t{end}", e.kind, e.start / 1000);
+        let _ = match e.kind {
+            "span" if crate::mem::enabled() => {
+                writeln!(out, "\t{}\t{}\t{}\t{}\t{}", e.cpu.0, e.cpu.1, e.alloc.0, e.alloc.1, e.alloc.2)
+            }
+            "span" | "idle" => writeln!(out, "\t{}\t{}", e.cpu.0, e.cpu.1),
+            _ => writeln!(out),
+        };
+    }
+    let (wu, ws) = (WAIT_CPU[0].load(Ordering::Relaxed), WAIT_CPU[1].load(Ordering::Relaxed));
+    let _ = writeln!(out, "meta\t-\t-\tbarrier-wait-cpu\t0\t0\t{wu} {ws}");
+    let (su, ss) = (SAMPLER_CPU[0].load(Ordering::Relaxed), SAMPLER_CPU[1].load(Ordering::Relaxed));
+    let _ = writeln!(out, "meta\t-\t-\tsampler-cpu\t0\t0\t{su} {ss}");
+    if crate::mem::enabled() {
+        write_mem(&mut out, &name_of);
     }
     if let Err(e) = std::fs::write(&path, out) {
         eprintln!("concorde: trace: {}: {e}", path.to_string_lossy());
+    }
+}
+
+/// The large allocations and what symbolizing their addresses needs (`CONCORDE_MEM`).
+fn write_mem<'a>(out: &mut Vec<u8>, name_of: &dyn Fn(u32) -> &'a str) {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    #[allow(deprecated)] // as `thread_times`: not worth the `mach2` dependency.
+    let slide = unsafe { libc::_dyld_get_image_vmaddr_slide(0) };
+    let _ = writeln!(out, "meta\t-\t-\texe\t0\t0\t{exe}");
+    let _ = writeln!(out, "meta\t-\t-\tslide\t0\t0\t{slide:x}");
+    let _ = writeln!(out, "meta\t-\t-\tvm-regions\t0\t0\t{}", crate::mem::vm_regions());
+    for (name, v) in crate::big::STAT_NAMES.iter().zip(&crate::big::STATS) {
+        let _ = writeln!(out, "meta\t-\t-\tbig-{name}\t0\t0\t{}", v.load(Ordering::Relaxed));
+    }
+    for (name, v) in crate::small::STAT_NAMES.iter().zip(&crate::small::STATS) {
+        let _ = writeln!(out, "meta\t-\t-\tsmall-{name}\t0\t0\t{}", v.load(Ordering::Relaxed));
+    }
+    for b in crate::mem::take_bigs() {
+        let span = if b.span.is_empty() { "-" } else { b.span.as_str() };
+        let _ = write!(
+            out,
+            "big\t{}\t{}\t{span}\t{}\t{}\t{}\t{}\t",
+            b.tid,
+            name_of(b.tid),
+            b.t_ns / 1000,
+            b.bytes,
+            b.kind.name(),
+            b.old
+        );
+        for (i, f) in b.frames.iter().take_while(|&&f| f != 0).enumerate() {
+            let _ = write!(out, "{}{f:x}", if i > 0 { "," } else { "" });
+        }
+        let _ = writeln!(out);
     }
 }

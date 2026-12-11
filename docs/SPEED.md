@@ -18,7 +18,17 @@ agents, so every number says what the load was.
   summed wall, longest, user and system ms); GPU buffers per committing span.
 - Spans exist for every driver stage, the front's stages and body step, the boot thread (device, library compiles,
   pipelines), pool jobs, check workers and chunks, the import, lowering shards (setup, drain, keys), phase A, the
-  merge, codegen. `CONCORDE_POOL_SPIN_US` sets how long idle pool workers spin (default 20 ms; spinning counts as CPU).
+  merge, codegen. `CONCORDE_POOL_SPIN_US` sets how long idle pool workers spin before they park (default 0, park at
+  once; before 2026-12-10 night 20 ms of yielding; spinning counts as CPU).
+- `CONCORDE_MEM=1` with `CONCORDE_TRACE` adds memory accounting (`concorde_cpu::mem`): allocation calls, bytes and
+  bytes moved by `realloc` per span, every allocation, growth, free, mapping and Metal buffer of at least
+  `CONCORDE_MEM_BIG` bytes (1 MiB) with its span and return addresses, resident memory by VM tag at the end (with
+  `CONCORDE_MEM=vm` also every 16 ms, for the per-stage resident columns), footprint
+  and live heap; idle pool workers and barrier waits are traced as such. `python3 crates/concorde-driver/tools/memory.py
+  <file>` prints faults, system time (inside spans, idle workers, the rest), resident memory by kind and allocations per
+  stage, and the large allocations by code site ("Memory" below). It slows the build by 10-20%. One such run tripped
+  the GPU watchdog (2026-12-10, cause not known: the sampler's region walk took VM locks every 4 ms; the walk is now
+  opt-in, `CONCORDE_MEM=vm`, and every 16 ms); use it sparingly.
 - Wall from outside (`python3`, `time.perf_counter` around the process) is about 28 ms more than the scoreboard's total:
   3.5 ms before `main` and about 24 ms after it (printing, then process teardown of a 1.5 GB resident, 2.2 GB peak
   footprint).
@@ -317,7 +327,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    time did not drop yet: the round barriers cost the imbalance of each round (round 0 alone is 15-22 ms against a
    12-16 ms mean), and dealt instances find cold caches. The bound sum/16 is 21-24 ms; the parts listed above are
    what stands between.
-5. **Memory: one arena, no copies, no upper bounds.** 160k page faults, 1.0-1.5 s of system time, 24 ms of teardown.
+5. **Memory: one arena, no copies, no upper bounds.** (Partly done, see "Memory": the process allocator, adapt without
+   the copy, flat interner copies: std hello 430 -> 329 ms under load 5.) 160k page faults, 1.0-1.5 s of system time,
+   24 ms of teardown.
    The loader's columns, the expander's, the splice's, the corpus and the Metal buffers are copies of each other; a
    world allocated once (prefaulted on the boot threads while dyld and device creation run) and appended to by every
    stage removes most of it. Proven cost, speculative gain: front -30 to -50 ms, exit -15 ms.
@@ -347,6 +359,194 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 - Lowering cannot go below about 20 ms on the CPU (300 ms of shard work); GPU lowering (`LOWER.md`) is the design change.
 - Exit cannot go below about 20 ms with a 2 GB footprint.
 
+## Memory (2026-12-10)
+
+Measured with `CONCORDE_MEM=1` (std hello, M5 Pro, three other agents running: load 5-9, so the wall columns are
+inflated; faults, bytes and resident memory are not). "Before" is main (7138716) with the accounting added
+(348b211 without its allocator), "after" is this branch.
+
+### Where the faults and the system time came from (before)
+
+152k page reclaims (2.33 GiB of 16 KiB pages), 1.4-1.9 s of system time, 2.15 GiB peak footprint. At the end of the
+build the resident memory was malloc's small regions 561 MB, malloc's large blocks 538 MB, Metal buffers 911 MB (tag
+100, wired for the GPU), the loader's columns 257 MB (untagged mappings), `PageBuf`s 25 MB.
+
+**System time is mostly not page faults.** With idle pool workers traced (`trace::Idle`), of 1.7-1.9 s: threads at
+work (inside spans) 450-570 ms, of which 40-70 ms waiting at barriers; idle pool workers spinning, yielding and parking
+700-950 ms (40-50%); the rest (untraced threads: the front's copy helpers, Metal's) 540-890 ms. In the front's parallel
+stages the "sys" cores of the timeline are mostly idle workers: in the bodies stage 350-870 ms of system time, 86-204
+of it in spans. The faults themselves cost about 3 us each under load (450 ms of span system time for 150k).
+
+Faults by stage (before; the stage table of the timeline, 16 KiB pages):
+
+| stage | faults | MB | what faulted |
+| --- | ---: | ---: | --- |
+| front: load | 19.8k | 310 | the loader's columns (untagged, 13 reservations of 256 MB) and per-file buffers |
+| front: adapt | 10.3k | 161 | the 80 MB copy of the loader's columns into the expander's `Vec`s (with 2x room) |
+| front: expander start, early batch | 10.3k | 160 | early body batch; Metal +685 MB resident: `concorde_ty::Reserve` (365 MB of upper-bound tables) wired by `make_resident` |
+| front: item expansion round 0 | 10.1k | 158 | the splice columns (78 MB) and token columns (180 MB) prefaulted on helper threads |
+| front: bodies | 17.7k | 277 | the expander's arena and token `Vec`s outgrowing their 2x room: 6 grow-moves of 21 -> 43 MB each (`write_planned`), the early parse's 67 MB |
+| front: splice | 11.7k | 182 | `splice::Cx` output `Vec`s growing (90 MB of grow-moves) |
+| front: resolve, body paths, collect | 21.1k | 330 | the flatten-ahead side job (110 MB of flat bodies), resolver and collect buffers |
+| tables, bodies prep | 15.0k | 235 | solver world, facts, flat bodies, the env table's 16 interner copies |
+| type check | 16.7k | 261 | 16 workers' interner copies and their growth (Tcx `mk`/`intern_list`: 250 MB of grow-moves), typed bodies |
+| lower | 11.1k | 174 | 16 shards' interner copies, const-eval scratch (96 MB), Metal module copies |
+| codegen | 1.1k | 17 | |
+
+Allocations (before): 16.3M calls, 2.9 GiB inside spans; `realloc` moved 0.49 GiB. The type checker's workers made
+9.35M of the calls (one per 68 ns of their CPU time), the lowering shards 4.6M (1M of them copying the interner's
+`Vec<u32>` list keys). Large allocations by site: the loader 3.1 GB of reservations (touched only in part), lowering's
+shard modules 2.2 GB of Metal buffers (`merge::fork`, CPU-only use, touched in part), the module 558 MB, the front's
+Metal buffers 565 MB.
+
+### What changed (measured)
+
+| step | what | effect |
+| --- | --- | --- |
+| process allocator, large blocks | `concorde_cpu::mem::Counting` is the driver's global allocator. Blocks of at least 256 KiB get their own mapping reserved 8x larger (`concorde_cpu::big`): `realloc` within it records the size; freed blocks (up to 1 GiB) are reused (cleared only for `alloc_zeroed`, since 2026-12-10 night) | 0 bytes moved by `realloc` (was 0.49 GiB); splice 12.5 -> 9.4 ms; total 388 -> 357 ms (load 8) |
+| adapt without the copy | `Loaded::take_columns` hands each loader column's mapping to the allocator (`Col::into_vec`, `big::adopt`); the expander appends in place | adapt 4.8-5.5 -> 2.3 ms, 10.3k -> 2.4k faults |
+| small blocks | at most 32 KiB: per-thread free lists in 40 size classes over 1 MiB chunks (`concorde_cpu::small`), 3-5 ns per allocation and free against 17-28 ns for the system allocator; a thread that ends hands its lists to a depot | user time 2.9 -> 2.2 s; check 66 -> 57, lower 56 -> 50, bodies prep 40 -> 30 ms |
+| flat interner copies | `Tcx::lmap` maps a list's 64-bit hash to its pool id (chain on collision) instead of a `Vec<u32>` key per list | copies of the interner are two flat tables; part of the bodies prep and check gains above |
+
+Interleaved A/B, `concorde scoreboard`, medians of 7, load 5.4 (main = 7138716, then each step's binary):
+
+| | main | large blocks + adapt | all four |
+| --- | ---: | ---: | ---: |
+| scoreboard total | 429.9 ms | 407.6 | 328.9 |
+| external wall | 470.9 | 458.0 | 379.4 |
+| user | 2.36 s | 2.37 | 1.69 |
+| system | 1.71 s | 1.71 | 1.60 |
+| page reclaims | 165.5k | 141.8k | 128.5k |
+| peak footprint | 2.14 GiB | 2.16 | 2.18 |
+| front | 213.1 | 207.2 | 187.4 |
+| tables | 13.0 | 12.7 | 12.4 |
+| bodies prep | 40.3 | 35.2 | 21.2 |
+| type check | 60.3 | 59.1 | 45.7 |
+| lower | 57.7 | 52.6 | 45.0 |
+| codegen + link + sign | 9.8 | 9.9 | 8.4 |
+
+The final binary gives byte-identical executables against main for hello and all 48 M1 and M2 programs; each earlier
+step was checked on hello and three M1 programs. M1 30/30, M2 18/18, the oracle at 10,527 / 99.11% / 520 semantic
+after each step. `CONCORDE_BIG_ALLOC=0` and `CONCORDE_SMALL_ALLOC=0` turn the two layers off.
+
+After (the small-block binary before the last two fixes; trace under load): 136k faults, resident at the end small
+blocks 423 MB, large blocks 522 MB, Metal 911 MB, the adopted loader columns 274 MB; live heap 0.79 GiB (was 1.05).
+
+### The soak crashes are not the compiler's (2026-12-10 night)
+
+The lead's interleaved soak (`soak.py`, 400 builds per binary) had main 400/400 and this branch 398 with two SIGSEGVs;
+the previous memory agent had seen one in 490. They come from outside the process:
+
+- **What crashes:** in soaks run from Python, both binaries die at about the same rate in the same hours (a busy
+  stretch, load 70-110: main 7 compiler deaths and 3 deaths of the program it built, this branch 10, in 46 interleaved
+  pairs of p01 builds), with SIGSEGV, SIGILL, SIGBUS, SIGABRT (`objc: task_restartable_ranges_register failed`) or
+  SIGKILL, 21-800 ms after `exec`, and no signal handler of ours ever runs. Launched from zsh right after (the same
+  binaries and program, `scratchpad/m2/soak.sh`, 21:56-22:06, load 56-103): main 150/150, this branch 150/150, every
+  program run and its output checked.
+- **Where:** `concorde_cpu::crash`'s Mach exception port (`CONCORDE_CRASH_TRACE=1`) catches them: the faulting thread is
+  not a pthread, has `lr` and `fp` zero, and its `pc` and `sp` are the same absolute addresses in every process
+  whatever the image's slide (`pc 0x1029047c0 sp 0x10293bf00` twice, inside `__eh_frame` in one process, unmapped in
+  the other): a thread created from outside with another process's addresses.
+- **Who:** ErisMacShell's root daemon (`/Library/Application Support/ErisMacShell/erismacshell daemon`, the user's
+  own app in the monorepo) maps its payload into every new process of an app bundle and starts a thread in it.
+  Homebrew's and Apple's `python3` run from `Python.app`, so the test runners and every child they fork are targets;
+  when the child `exec`s the compiler while the daemon is injecting, the daemon's thread starts in the compiler with
+  the Python image's addresses. `/Library/Logs/erismacshell.log` has an entry `loading into org.python.python (pid N)`
+  at the second each of these crashes happened, for main's binary as for ours (37,817 Python entries since
+  2026-11-04; 20 during the lead's soak, 20:56-21:04, whose two crashes left no pids to match). The macho agent's
+  `childprobe.py` found the payload's strings (`liberismacshell.dylib`) in a forked Python child. This is also the "flaky crash before `main`" of `LOWER.md` (`run_m1.py` is Python).
+- **What to do:** launch with `subprocess.run(..., close_fds=False)` (posix_spawn, no forked Python child; the macho
+  agent measured 70k+ launches without the race, codegen `IR.md`, "Launch reliability"; `scratchpad/soak/soak.py` now
+  does), from a shell (`scratchpad/m2/soak.sh`), or with a Python that is not an app bundle (uv's standalone CPython,
+  which the daemon leaves alone); or have ErisMacShell leave Python out (the user's call: their app, root to reinstall).
+
+With the soak's launches fixed (`close_fds=False`), on 7cb5a9a: the lead's `soak.py`, 1,500 rounds alternating std
+hello and p01, main's binary and this branch's interleaved (22:14-22:41, load 15-25): main 1500/1500, this branch
+1499/1500 with one SIGSEGV (round 917, p01; build wall medians 361 against 314 ms). That process died 3 ms after
+`exec` by the kernel log, before its first log lines (which the boot helper threads write about 3 ms after `exec`),
+and the daemon has no entry for it; `soak.py` keeps no stderr, so nothing more is known. Then 3,000 p01 builds of the
+same binary launched the same way with `CONCORDE_CRASH_TRACE=1` and every crash's stderr kept
+(`scratchpad/m2/soak_cap.py`, 22:41-23:01): 2,999 correct, no crash, and one process that stopped at start: 7
+threads (main, the device thread, the four boot helpers, the exception port's), none with a millisecond of CPU time
+after two minutes, no log line of its own, and three signals sent to it neither reported nor killed it (pending: a
+suspended task, or threads that could not run); it was then killed. Neither incident shows code of ours at work, but
+neither is explained.
+
+### Idle workers and zeroing (2026-12-10 night)
+
+- **Idle pool workers park right after a job** (`concorde_cpu::Pool`; `PoolConfig::spin` defaults to zero, and the
+  loader's pool no longer asks for 500 us). They used to spin 20 ms, yielding after 256 pauses: the yields were the
+  system calls behind 40-50% of the process's system time. Spinning without yields is worse, not better: several pools
+  are idle at any time and their spinners take cores from the threads at work. Same binary, `CONCORDE_POOL_SPIN_US`,
+  interleaved, medians of 7, load 20 (ms; user and system in s):
+
+  | | old pool (20 ms, yields) | spin 0 | 50 us | 300 us | 2 ms |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | scoreboard total | 367.8 | 366.0 | 379.9 | 420.9 | 689.0 |
+  | external wall | 404.5 | 406.7 | 425.4 | 461.8 | 728.1 |
+  | front | 193.0 | 194.6 | 202.9 | 244.2 | 514.2 |
+  | user | 1.82 | 1.68 | 1.81 | 2.31 | 5.36 |
+  | system | 1.12 | 0.61 | 0.59 | 0.65 | 0.65 |
+
+  In a trace, idle workers' system time went from 531 to 16 ms; waits at barriers inside jobs grew from 69 to 149 ms
+  (the first barrier of a job now waits for parked workers to wake).
+- **Reused large blocks are cleared only for `alloc_zeroed`** (`concorde_cpu::big::alloc`), and growth in place
+  clears nothing: that was 405-422 MB of memset per std build. With `CONCORDE_ALLOC_POISON=2` (every fresh byte of
+  every block 0xA5, freed blocks 0x5A) std hello and all 48 M1 and M2 programs build byte-identical to the plain
+  build, so nothing relies on fresh memory reading as zero.
+- **Small-block chunks are 8 MiB** (347 mappings at the end of a build instead of 650; 1,109 VM regions in all).
+
+The three together, against the binary before them (fb68e0d), interleaved, medians of 11, load 18: scoreboard total
+339.7 -> 341.4 ms, external wall 379.4 -> 377.0 (both within noise), user 1.75 -> 1.59 s, system 1.27 -> 0.58 s.
+Note that the front's time includes waiting for the cross-process GPU lock, so A/B runs while other agents use the GPU
+are noise (one set of 9 at load 19 had every front near 670 ms).
+
+### Measured facts for the next steps
+
+- **Exit costs about 7.5 ms per GB of resident anonymous memory plus 8-20 us per VM map entry** (a C program that maps,
+  touches and `_exit`s, timed from outside: 1 GB in one mapping 18 ms, in 1024 mappings 26 ms; 4000 mappings of 64 MB
+  with 256 KB touched each 88 ms). `_exit` instead of returning from `main` saves nothing measurable (atexit handlers
+  are not the cost). The gap between external wall and scoreboard total grew from 41 to 50 ms with the large-block
+  layer; its cache is not the reason: when lowering ends it holds 20-40 blocks (459 kept, 420 reused), and unmapping
+  them then on a helper thread left the gap where it was (47.1 against 47.2 ms, medians of 9).
+- **No superpages and no kernel prefault on arm64 macOS**: `mmap` with `VM_FLAGS_SUPERPAGE_SIZE_ANY` fails (EINVAL),
+  `MADV_WILLNEED` on anonymous memory takes 13 ms for 64 MB and the pages still fault afterwards. Prefaulting means
+  touching on another thread, as the front does.
+- **First-touch faults on one mapping serialize** (`pages.rs`); the large blocks and small chunks are one mapping each,
+  so threads fault them in parallel.
+- **Every thread maps a small-block chunk of its own** (347 of the 1,109 VM regions at exit), however little it
+  allocates: scoped threads are many. A thread that ends could hand its chunk's untouched rest to the depot with its
+  free lists, for the next thread to carve.
+- **Metal buffers the CPU alone uses cost what plain memory costs**: lowering's shard modules are 48
+  `newBufferWithLength` buffers, 2.2 GB requested per std build (`merge::fork`), the base module 558 MB more. Measured
+  with `concorde-gpu/examples/bench_buffers.rs` (48 buffers of 46 MB, 16 MB of each touched, 3 runs each): allocation
+  0.15-0.22 ms against 0.02 ms for `mmap`, first touch 28-29 ms both, process wall 30-40 ms both. Backing them with plain
+  memory would save nothing measurable.
+
+### Design: one world, no copies (not implemented beyond the first steps)
+
+1. **The front's columns end to end.** Step 1 is done: the loader's columns become the expander's `Vec`s. Next, the
+   type stages' token buffers (`upload::TokBufs`, 180 MB copied and prefaulted during the splice) become no-copy Metal
+   wraps (`newBufferWithBytesNoCopy`) of the expander's columns, which are now page-aligned mappings with whole pages
+   (adopted columns and large blocks both are): that needs a point after which the expander no longer changes its
+   token prefix (appending is fine), and the allocator must keep a wrapped block's mapping alive if the `Vec` moves
+   (a pin count in `big::Block`). Then the splice writes the merged arena into large blocks wrapped the same way, and
+   `compat::corpus` moves them. Saves about 15k faults and 250 MB of footprint (2 ms of exit).
+2. **Upper bounds sized from counts.** `concorde_ty::Reserve` (365 MB) is wired by `make_resident` before the counts are
+   known; the splice and token columns too. Sizing them after the item rounds (the counts of the bodies stage are
+   predictable from the loaded counts within a few percent) or wiring only the used prefix cuts Metal's resident
+   911 MB, which is torn down at exit with the rest.
+3. **One shared interner.** Every checker worker, lowering shard and env builder copies the interner (now flat). A
+   read-only base shared by all, with per-thread overflow ids (SPEED item 6), removes the copies and lets check and
+   lower overlap.
+4. **Exit.** Bigger small-block chunks are done (8 MiB: 347 mappings instead of 650; each new thread still maps one,
+   and scoped threads are many). The large-block cache is nearly empty when lowering ends (releasing it then unmapped
+   23 blocks and changed nothing measurable), so capping or releasing it is not worth doing: the 490 MB of large
+   blocks resident at the end are live (the forgotten world and module). What remains is releasing the front's dead
+   memory on a helper thread while lowering runs (it needs owners outside this area to drop or hand over their data).
+5. **Idle workers**: done (park at once, "Idle workers and zeroing" below).
+
+
 ## Pending (from the fourth round): verified and committed in the fifth
 
 The check beside the env table and the lowering refinements, saved as patches when the GPU tripwire stopped the fourth
@@ -375,5 +575,4 @@ itself failing, or a 4 ms SIGBUS before `main`, at load 30-60 with swap full), t
   copy (5 ms of page faults); the loader's level barrier (23 ms).
 - **prog / lowering internals:** the `extern "unadjusted"` stub (done, one match arm in `call.rs`); phase A's static
   order as a property of the merged module, so phase A can go.
-- **concorde-cpu pools:** idle spinning (20 ms, three pools) burns 13-17 cores in the front's serial sections; no wall
-  change measured, but it is power and noise for everything else.
+- **concorde-cpu pools:** idle workers park at once now (system time halved, no wall change).

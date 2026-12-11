@@ -1,13 +1,15 @@
 //! Seam 1: `concorde-load` output to `concorde-expand` input.
 //!
-//! The expander owns `Vec` copies of the token, source and arena columns (it appends to all of them), so this is a
-//! copy of the loader's columns (about 5 ms for the std graph, measured by `front_timing`); the symbols' text index is
-//! built from the loaded source on another thread meanwhile. Crates that were not
+//! The expander owns `Vec`s of the token, source and arena columns (it appends to all of them). The loader's token
+//! and arena columns become those `Vec`s without a copy when the process allocator can adopt their mappings
+//! (`Loaded::take_columns`, `concorde_cpu::big::adopt`; the binary's allocator can); otherwise, and for the sources,
+//! they are copied (about 80 MB, 5 ms of page faults for the std graph). The symbols' text index is built from the
+//! loaded source on another thread meanwhile. Crates that were not
 //! loaded (`proc_macro` and its dependency unless asked for) are left out and the crate ids are compacted
 //! (`CrateMap`). `mod name;` declarations, in the arena or made by expansion, find their file through the loader's
 //! `(parent module, name)` table (`ModResolver`).
 
-use crate::upload;
+use crate::upload::{self, Pending};
 use concorde_expand::arena::{Arena, NONE, k};
 use concorde_expand::cfg::CfgSet;
 use concorde_expand::driver::{CrateInfo, ExpandInput, Expander, FileMeta, ModResolver};
@@ -36,37 +38,63 @@ impl CrateMap {
     }
 }
 
-/// The expander for everything `ld` loaded, with its `mod name;` resolver installed (not started).
-pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
+/// A column the expander starts from: handed over by the loader, or a copy being made.
+enum Column<T> {
+    Taken(Vec<T>),
+    Copy(Pending<T>),
+}
+
+impl<T> Column<T> {
+    fn finish(self) -> Vec<T> {
+        match self {
+            Column::Taken(v) => v,
+            Column::Copy(p) => p.finish(),
+        }
+    }
+}
+
+/// The expander for everything `ld` loaded, with its `mod name;` resolver installed (not started). The token and
+/// arena columns move from `ld` into the expander when they can (`Loaded::take_columns`).
+pub fn expander(ld: &mut Loaded, map: &CrateMap) -> Expander {
     let (n, na) = (ld.n_tokens, ld.n_nodes);
-    // About 80 MB of columns, copied by all cores into `Vec`s with room for what expansion appends (about 0.65x the
-    // tokens and 0.9x the nodes; a `Vec` that outgrows its allocation moves everything).
+    let taken = ld.take_columns();
+    let ld = &*ld;
+    // The columns that did not move (about 80 MB in all), copied by all cores into `Vec`s with room for what expansion
+    // appends (about 0.65x the tokens and 0.9x the nodes; a `Vec` that outgrows its allocation moves everything).
     let mut tasks = vec![];
     macro_rules! cp {
-        ($s:expr, $room:expr) => {
-            upload::pending($s, $room, &mut tasks)
+        ($taken:expr, $s:expr, $room:expr) => {
+            match $taken {
+                Some(v) => Column::Taken(v),
+                None => Column::Copy(upload::pending($s(ld), $room, &mut tasks)),
+            }
         };
     }
-    let (kind, flags) = (cp!(ld.kind(), n * 2), cp!(ld.flags(), n * 2));
-    let (lo, hi, aux) = (cp!(ld.lo(), n * 2), cp!(ld.hi(), n * 2), cp!(ld.aux(), n * 2));
-    let src_base = cp!(ld.src(), 0);
-    let arena_cols =
-        [ld.head(), ld.parent(), ld.size(), ld.tok_lo(), ld.tok_hi(), ld.payload()].map(|c| cp!(c, na * 2));
-    let ctx = upload::pending_zero::<u32>(n, n * 2, &mut tasks);
+    let kind = cp!(taken.kind, Loaded::kind, n * 2);
+    let flags = cp!(taken.flags, Loaded::flags, n * 2);
+    let lo = cp!(taken.lo, Loaded::lo, n * 2);
+    let hi = cp!(taken.hi, Loaded::hi, n * 2);
+    let aux = cp!(taken.aux, Loaded::aux, n * 2);
+    let src_base = upload::pending(ld.src(), 0, &mut tasks);
+    let arena_cols = [
+        cp!(taken.head, Loaded::head, na * 2),
+        cp!(taken.parent, Loaded::parent, na * 2),
+        cp!(taken.size, Loaded::size, na * 2),
+        cp!(taken.tok_lo, Loaded::tok_lo, na * 2),
+        cp!(taken.tok_hi, Loaded::tok_hi, na * 2),
+        cp!(taken.payload, Loaded::payload, na * 2),
+    ];
+    // Zero-filled by the allocator (fresh pages are zero; nothing is touched until used), with the same room.
+    let mut ctx = vec![0u32; n];
+    ctx.reserve(n);
     // The symbols' text index (about 2 ms, serial) is built from the loaded source meanwhile.
     let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
     std::thread::scope(|s| {
         s.spawn(|| syms.prepare_over(ld.src()));
         upload::par(tasks);
     });
-    let toks = Toks {
-        kind: kind.finish(),
-        flags: flags.finish(),
-        lo: lo.finish(),
-        hi: hi.finish(),
-        aux: aux.finish(),
-        ctx: ctx.finish(),
-    };
+    let toks =
+        Toks { kind: kind.finish(), flags: flags.finish(), lo: lo.finish(), hi: hi.finish(), aux: aux.finish(), ctx };
     let mut src = Source::new(Vec::new());
     src.base = src_base.finish();
     let [head, parent, size, tok_lo, tok_hi, payload] = arena_cols.map(|c| c.finish());

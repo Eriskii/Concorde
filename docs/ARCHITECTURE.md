@@ -104,7 +104,8 @@ above codegen.
 crates/
   concorde-gpu       Metal context, buffers, batches; primitives: scan, compaction, radix sort, segmented ops;
                  boot (`boot_at_start!` constructor, fast device, helpers, wake, clock pump)
-  concorde-cpu       CPU-side shared pieces: page-aligned PageBuf with prefault, utility-QoS thread pool
+  concorde-cpu       CPU-side shared pieces: page-aligned PageBuf with prefault, utility-QoS thread pool, the process
+                 allocator (per-thread small blocks, large blocks that grow in place), the timeline tracer
   concorde-lex       source files -> token stream + symbol table (GPU)
   concorde-syntax    token trees, AST arena, parser (GPU)
   concorde-testkit   corpora (rust-src, tests/ui, crates), rustc differential runner, reports

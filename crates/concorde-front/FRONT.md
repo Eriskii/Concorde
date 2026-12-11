@@ -108,6 +108,45 @@ traps in the front's stubs: it runs into the btree code of `stack_overflow::thre
 `BTreeMap` panics at node.rs:694 after 11 inserts: lowering). Next: `{unsupported:default-params}` (collect gives up
 on an ADT default that mentions other parameters: gimli's `UnitHeader<R, Offset = <R as Reader>::Offset>`, 49 check
 failures), extern-block numbering (`{extern#11}` against rustc's `#12` in libc::unix), per-block traits in scope.
+(Both done in the fifth session.)
+
+**Status (2026-12-10, agent "fixed", fifth session).** Defaults that mention other parameters: a struct, union or
+enum path, a trait bound or an impl's trait ref that leaves out arguments whose defaults mention a parameter or `Self`
+gets a copy of those defaults reading its arguments (the alias-instance stage generalized, `concorde-ty/FORMAT.md`
+"Instances"; twin `concorde_ty::inst` first, kernels equal on the std graph with bodies, `tests/inst_twin.rs`, and on
+a tiny crate, `concorde-ty/tests/defaults.rs`). gimli's `UnitHeader<R>` is `UnitHeader<R, <R as Reader>::Offset>`,
+`Program: LineProgram<R>` and `Try: FromResidual` get their defaults: 153 use sites on the std graph, no
+`{unsupported:default-params}` left in the scoreboard. Scoreboard: check failures 785 -> 583 (clean 98.6% -> 98.9%),
+main reaches 5,270 -> 8,794 functions, reachable stubs 53 -> 61 (more of backtrace lowers and meets the next gaps).
+Oracle 10,636 compared, 99.11% -> 99.12%, semantic 531. Front stages unchanged (collect 11.8 vs 11.9 ms, medians of
+7 interleaved runs, load 6-7).
+Expansion order: rustc expands depth first (`fully_expand_fragment` pops its invocations from a stack, an output's
+calls pushed in reverse), not first in, first out as `splice::ranks` assumed; the ranks are now a pre-order walk of the
+expansion tree in document order. libc's `cfg_if!` recurses once per arm, so the empty `extern "C" {}` of its macOS
+arm is `libc::unix::{extern#4}`, and `define_valid_range_type!`'s derived impls in `core::num::niche_types` follow
+each call: the check oracle's names that differed only in `{extern#N}` / `{impl#N}` 24 -> 0, semantic 531 -> 507,
+fully exact bodies 9,979 -> 10,019.
+Collect before body paths (SPEED.md item 2), measured: collect reads the body resolver's records only for the type
+paths and trait bounds in the headers of items declared inside bodies, but resolving just the 3,593 bodies that hold
+items costs as much GPU time as all 54,142 (24 against 20 ms: the longest threads are among them), so splitting the
+bodies does not help. A *header pass* does: the same walk skipping every item-free body subtree (`NOT_HEADER`; such a
+subtree declares no item and no `use`, so the scopes at the nodes it visits are the full walk's) and writing records
+only for `TY_PATH` and `TRAIT_BOUND` (which never read locals): longest walk 363 nodes against 4,466, 12,593 records
+against 387,594. Its twin (`concorde_resolve::twin::{head_count, head_paths, resolve_heads}`) is in, and
+`tests/head_pass.rs` shows on the std graph that every record it gives is the full pass's, that it covers every type
+path collect sees, and that its merge equals the full pass's on all 245,629 header paths collect sees (0 left
+`IN_BODY`). Its kernels (`res_head_count`, `res_head_paths` in a new `heads.metal`, `Resolved::resolve_body_heads`,
+a tiny-crate test `concorde-resolve/tests/heads.rs`) are written but have never run: the GPU tripwire was set by
+another agent's process (19:05) before their first tiny run, so they are kept out of the branch (the patch is in the
+session's scratchpad, `fx/header-pass-kernels.patch`, and applies to this branch). Next, in order: the tiny GPU run
+with `CONCORDE_GPU_MAX_MS=100`, the kernel-equality check on the std graph (add it to `tests/head_pass.rs`), then in
+`run`: resolve -> header pass (merge) -> collect -> full body paths (no merge needed), with collect's digest
+(`front_timing --digest`) unchanged. The interface for the driver ("speed"): after collect the `Lowered` tables are
+final and `SWorld::build`, the facts and the param-env table need nothing more; only `prepare_world`'s scope thread
+(block `use`s -> globbed modules -> `scope_traits_all`, `body_traits`) and `prepare_batch` need the body records. A
+planned `Options::defer_body_paths` leaves the full pass (about 20 ms of GPU, CPU idle) to the caller, which can run
+it on the thread that owns the context while other threads build the solver world and the env table (it only reads
+`Resolved` and the arena).
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

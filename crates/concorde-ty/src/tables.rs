@@ -104,10 +104,11 @@ pub struct Lowered {
     pub wkids: GpuBuffer<u32>,
     /// Per kid entry an extra word (see `kids.metal`, dyn types).
     pub wkaux: GpuBuffer<u32>,
-    /// Alias instances: the use site + 1 of each copied W node, the copy of the body made for each use site, and
-    /// `(static W count, static kid entries, next round start)`.
+    /// Instances (`shaders/inst.metal`, twin `inst.rs`): the use site + 1 of each copied W node (0 for static ones),
+    /// per use site `(copy of the alias body | NONE, offset of the copies of its missing arguments' defaults | NONE)`,
+    /// and `(static W count, static kid entries, next round start)`.
     pub wenv: GpuBuffer<u32>,
-    pub inst_root: GpuBuffer<u32>,
+    pub winst: GpuBuffer<[u32; 2]>,
     pub inst_st: GpuBuffer<[u32; 4]>,
     pub kcount: GpuBuffer<u32>,
     pub koff: GpuBuffer<u32>,
@@ -164,7 +165,7 @@ impl Lowered {
             wkids: al.buf(lim.kt())?,
             wkaux: al.buf(lim.kt())?,
             wenv: al.buf(lim.nwt())?,
-            inst_root: al.buf(lim.nwt().max(1))?,
+            winst: al.buf(lim.nwt().max(1))?,
             inst_st: al.buf(1)?,
             kcount: al.buf(lim.nw.max(1))?,
             koff: al.buf(lim.nw.max(1))?,

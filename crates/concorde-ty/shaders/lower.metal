@@ -57,6 +57,41 @@ inline uint find_const_param(
     return UNSET;
 }
 
+// The W node of kid `i` of node `w`. A use site whose missing arguments have instances (`winst[w].y`, an offset; see
+// `inst.metal`) reads them from the copies of their defaults, its kids from `dfirst` on.
+inline uint kid_node(device const uint* wkids, device const uint2* winst, uint w, uint kid0, uint i, uint dfirst) {
+    uint t = w + wkids[kid0 + i];
+    uint d = winst[w].y;
+    return (d != NONE && i >= dfirst) ? t + d : t;
+}
+
+// The first kid of a use site that is a missing argument's default: a plain path's kids are [explicit.., defaults..]
+// (`winfo.x` explicit), a trait ref's [self?, explicit.., defaults..] (`winfo.x` start, `winfo.y` explicit).
+inline uint first_default(uint op, uint4 info) {
+    return (op == OP_BOUND || op == OP_TRAITREF) ? info.x + info.y : info.x;
+}
+
+// Inside a copy made for use site `u`: the argument for the template owner's parameter with index `k` (UNSET while it
+// is not done). A plain path's kids are the arguments in order. For a trait ref, index 0 is `Self`, the bound's self
+// type (self code `winfo.w`: 0 the first kid, 1 the parent type parameter, 2 the trait's `Self`), and parameter `k`
+// is its kid `start + k - 1`.
+inline uint env_arg(
+    device const uint4* wrec, device const uint4* winfo, device const uint* wkids, device const uint2* winst,
+    device const uint* out, device const uint* parent, device const uint* pout, uint u, uint k
+) {
+    uint4 ru = wrec[u], iu = winfo[u];
+    if (ru.w == OP_BOUND || ru.w == OP_TRAITREF) {
+        if (k == 0u) {
+            if (iu.w == 0u) return out[u + wkids[ru.y]];
+            if (iu.w == 1u) return pout[parent[ru.x]];
+            return iu.w == 2u ? TY_SELF_PARAM : TY_ERROR;
+        }
+        k = iu.x + k - 1u;
+    }
+    if (k >= ru.z) return TY_ERROR;
+    return out[kid_node(wkids, winst, u, ru.y, k, first_default(ru.w, iu))];
+}
+
 kernel void ty_step_a(
     device const uint* head    [[buffer(0)]],
     device const uint* parent  [[buffer(1)]],
@@ -85,7 +120,7 @@ kernel void ty_step_a(
     device uint* imm           [[buffer(25)]],
     device const uint* pidx    [[buffer(26)]],
     device const uint* wenv    [[buffer(27)]],
-    device const uint* inst_root [[buffer(28)]],
+    device const uint2* winst  [[buffer(28)]],
     device const uint* wkaux   [[buffer(29)]],
     constant uint& n           [[buffer(24)]],
     device atomic_uint* fu     [[buffer(30)]],
@@ -99,10 +134,11 @@ kernel void ty_step_a(
     uint4 r = wrec[w];
     uint node = r.x, kid0 = r.y, nk = r.z, op = r.w;
     uint4 info = winfo[w];
+    uint dfirst = first_default(op, info);
     uint kf = 0u;
     for (uint i = 0u, f = 0u; i < nk; i++) {
         FUEL_STEP(fu, f, READY);
-        uint o = out[w + wkids[kid0 + i]];
+        uint o = out[kid_node(wkids, winst, w, kid0, i, dfirst)];
         if (o == UNSET) return;
         kf |= elem_flags(ents, pool, o);
     }
@@ -267,13 +303,15 @@ kernel void ty_step_a(
             else if (info.w == 1u) self_ty = pout[parent[node]];
             else if (info.w == 2u) self_ty = TY_SELF_PARAM;
             uint total = 1u + (nk - first);
+            bool copies = winst[w].y != NONE;
             row[0] = self_ty;
             for (uint i = first, f = 0u; i < nk; i++) {
                 FUEL_STEP(fu, f, TRAIT_ARGS);
-                uint v = out[w + wkids[kid0 + i]];
-                // A default that is exactly `Self` (`Rhs = Self`) takes the self type.
-                if (i >= first + info.y && v == TY_SELF_PARAM) v = self_ty;
-                else if (i >= first + info.y && (elem_flags(ents, pool, v) & TF_HAS_PARAM) != 0u) v = TY_ERR0 + ERR_DEFAULT_PARAMS;
+                uint v = out[kid_node(wkids, winst, w, kid0, i, dfirst)];
+                // Without instances of the defaults, a default that is exactly `Self` (`Rhs = Self`) takes the self
+                // type and one that mentions a parameter speaks of the trait's own parameters.
+                if (!copies && i >= dfirst && v == TY_SELF_PARAM) v = self_ty;
+                else if (!copies && i >= dfirst && (elem_flags(ents, pool, v) & TF_HAS_PARAM) != 0u) v = TY_ERR0 + ERR_DEFAULT_PARAMS;
                 row[1u + i - first] = v;
             }
             req_list(s, total, 5u);
@@ -290,7 +328,7 @@ kernel void ty_step_a(
             uint mode = info.x >> 28;
             if (info.z == 7u) {
                 // An alias with parameters: the result of the copy of its body made for this use.
-                uint ir = inst_root[w];
+                uint ir = winst[w].x;
                 if (ir == NONE) { set_out(s, TY_ERR0 + ERR_ALIAS_PARAMS); break; }
                 uint o = out[ir];
                 if (o == UNSET) break;
@@ -337,10 +375,11 @@ kernel void ty_step_a(
                     // Inside a copy of an alias body: the bound's trait ref speaks of the alias's parameters, which
                     // stand for the arguments of the use site.
                     uint u = e - 1u, nu = wrec[u].z;
+                    if (wrec[u].w == OP_BOUND || wrec[u].w == OP_TRAITREF) nu = 1u + nu - winfo[u].x;
                     uint env[16];
                     bool waiting = false;
                     for (uint i = 0u; i < nu && i < 16u; i++) {  // fuel: bounded
-                        uint v = out[u + wkids[wrec[u].y + i]];
+                        uint v = env_arg(wrec, winfo, wkids, winst, out, parent, pout, u, i);
                         if (v == UNSET) { waiting = true; break; }
                         env[i] = v;
                     }
@@ -382,7 +421,17 @@ kernel void ty_step_a(
             }
             if (rest != 0u || (fl & A_F_QSELF) != 0u) { set_out(s, TY_ERR0 + ERR_ASSOC_SHORTHAND); break; }
             if (cls == RC_PRIM) { set_out(s, prim_ty(pay)); break; }
-            if (cls == RC_SELF_TY_PARAM) { set_out(s, TY_SELF_PARAM); break; }
+            if (cls == RC_SELF_TY_PARAM) {
+                // Inside a copy of a trait's defaults made for a bound: the bound's self type.
+                uint e = wenv[w];
+                uint so = TY_SELF_PARAM;
+                if (e != 0u && (wrec[e - 1u].w == OP_BOUND || wrec[e - 1u].w == OP_TRAITREF)) {
+                    so = env_arg(wrec, winfo, wkids, winst, out, parent, pout, e - 1u, 0u);
+                    if (so == UNSET) break;
+                }
+                set_out(s, so);
+                break;
+            }
             if (cls == RC_SELF_TY_ALIAS) {
                 uint4 di = d0[pay];
                 if ((di.y & 0xFFu) == DK_IMPL) { set_out(s, out[w + wkids[kid0 + nk - 1u]]); break; }
@@ -398,16 +447,20 @@ kernel void ty_step_a(
                 uint own = ginfo[di.x].x;
                 uint an = info.x;
                 if (an > own || nk != own) { set_out(s, TY_ERROR); break; }
+                // Defaults that mention a parameter speak of the ADT's own parameters unless they have instances.
                 uint df = 0u;
                 for (uint i = an, f = 0u; i < nk; i++) {
                     FUEL_STEP(fu, f, ADT_DEFAULTS);
-                    df |= elem_flags(ents, pool, out[w + wkids[kid0 + i]]);
+                    df |= elem_flags(ents, pool, out[kid_node(wkids, winst, w, kid0, i, dfirst)]);
                 }
-                if ((df & TF_HAS_PARAM) != 0u) { set_out(s, TY_ERR0 + ERR_DEFAULT_PARAMS); break; }
+                if ((df & TF_HAS_PARAM) != 0u && winst[w].y == NONE) {
+                    set_out(s, TY_ERR0 + ERR_DEFAULT_PARAMS);
+                    break;
+                }
                 if (nk == 0u) { req_type(s, TK_ADT, pay, EMPTY_LIST, 0u); break; }
                 for (uint i = 0u, f = 0u; i < nk; i++) {
                     FUEL_STEP(fu, f, ADT_ARGS);
-                    row[i] = out[w + wkids[kid0 + i]];
+                    row[i] = out[kid_node(wkids, winst, w, kid0, i, dfirst)];
                 }
                 treq[w] = uint4(TK_ADT, pay, 0u, kf);
                 req_list(s, nk, 3u);
@@ -416,11 +469,8 @@ kernel void ty_step_a(
             } else if (dk == DK_TY_PARAM || dk == DK_CONST_PARAM) {
                 uint e = wenv[w];
                 if (e == 0u) { set_out(s, pout[di.x]); break; }
-                // Inside a copy of an alias body: the argument of the use site that created it.
-                uint u = e - 1u;
-                uint k = pidx[di.x];
-                if (k >= wrec[u].z) { set_out(s, TY_ERROR); break; }
-                uint ao = out[u + wkids[wrec[u].y + k]];
+                // Inside a copy: the argument of the use site that created it.
+                uint ao = env_arg(wrec, winfo, wkids, winst, out, parent, pout, e - 1u, pidx[di.x]);
                 if (ao == UNSET) break;
                 set_out(s, ao);
             } else if (dk == DK_FOREIGN_TY) {

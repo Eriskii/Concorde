@@ -103,8 +103,7 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 
 ## Not done / known gaps
 
-const generics beyond the above (const expressions are compared unevaluated; generic const expressions), the
-`{unsupported:default-params}` supertrait arguments of T1 (`Try: FromResidual<Self::Residual>`), `T: Trait<Assoc: Bound>`
+const generics beyond the above (const expressions are compared unevaluated; generic const expressions), `T: Trait<Assoc: Bound>`
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
 `async`/`try`/`gen` blocks, `builtin #`, glob imports in blocks, hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,

@@ -510,7 +510,7 @@ pub(super) fn same_local_ctx(a: &Arena<'_>, bind: u32, u: u32) -> bool {
     c == b
 }
 
-fn status_of(o: u32) -> u32 {
+pub(super) fn status_of(o: u32) -> u32 {
     (if o & ovf::DEPTH != 0 { bst::DEPTH } else { 0 }) | (if o & ovf::FUEL != 0 { bst::FUEL } else { 0 })
 }
 

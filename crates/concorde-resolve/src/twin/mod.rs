@@ -3,7 +3,8 @@
 //! rule 0: flat arrays, one "thread" per body, every loop counting its steps against the budgets in `consts::fuel` and
 //! reporting through the same status words as the kernels. It reads the tables of a finished `resolve_headers` from
 //! their (shared-storage) buffers, so the kernels and the twin see the same input, and it must give byte-identical
-//! records (`concorde-front/tests/body_twin.rs`).
+//! records (`concorde-front/tests/body_twin.rs`). `heads.rs` is the twin of the header pass (the records collect needs,
+//! with a fraction of the walk; `concorde-front/tests/head_pass.rs`).
 //!
 //! Each thread also keeps a `Meter`: the most steps any single loop of each class took, and the steps of all its
 //! loops together. Those maxima, over every body of the std graph, are where the budgets come from (`FORMAT.md`,
@@ -12,6 +13,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod bodies;
+mod heads;
 mod look;
 mod paths;
 mod scope;
@@ -20,6 +22,7 @@ use crate::input::ArenaView;
 use crate::tables::Resolved;
 
 pub use bodies::{Arena, body_count, body_paths};
+pub use heads::{NOT_HEADER, head_count, head_paths};
 pub use look::Tab;
 
 /// Loop classes (indices of `Meter::max`), one per budget in `consts::fuel`.
@@ -88,6 +91,34 @@ pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: 
         let (cnt, nloc) = body_count(arena, b, &mut m, &mut o);
         let mut recs = Vec::with_capacity(cnt as usize);
         let st = body_paths(&tab, arena, d0, crates, b, cnt, nloc as usize, &mut recs, &mut m);
+        (recs, st, o, m)
+    };
+    let parts: Vec<(Vec<[u32; 3]>, u32, u32, Meter)> = par_map(bodies, threads, one);
+    let mut out = TwinOut { off: Vec::with_capacity(bodies.len() + 1), ..Default::default() };
+    for (recs, st, o, m) in parts {
+        out.off.push(out.recs.len() as u32);
+        out.recs.extend(recs);
+        out.status.push(st);
+        out.count_status |= if o & crate::consts::ovf::FUEL != 0 { crate::consts::bst::FUEL } else { 0 };
+        out.meters.push(m);
+    }
+    out.off.push(out.recs.len() as u32);
+    out
+}
+
+/// Runs the twin of the header pass (`res_head_count`, `res_head_paths`) over `bodies`; `flags` are the splice's node
+/// flags (`NOT_HEADER`). The layout of the output is `resolve_bodies`'s.
+pub fn resolve_heads(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
+    let tab = Tab::of(r);
+    let n_defs = r.n(crate::consts::slot::DEFS) as u32;
+    let d0 = &r.d0.as_slice()[..n_defs as usize];
+    let crates = r.crates.as_slice();
+    let one = |&b: &u32| {
+        let mut m = Meter::default();
+        let mut o = 0u32;
+        let cnt = head_count(arena, flags, b, &mut m, &mut o);
+        let mut recs = Vec::with_capacity(cnt as usize);
+        let st = head_paths(&tab, arena, flags, d0, crates, b, cnt, &mut recs, &mut m);
         (recs, st, o, m)
     };
     let parts: Vec<(Vec<[u32; 3]>, u32, u32, Meter)> = par_map(bodies, threads, one);

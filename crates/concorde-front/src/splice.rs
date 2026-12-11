@@ -5,7 +5,8 @@
 //!   * each crate is one contiguous range (files of a crate in load order; `FILE` roots stay separate roots, linked to
 //!     their `mod name;` by `ModFile`, as in the layout the resolver was proven on),
 //!   * the items an expansion made are children of the node the call was a child of, after the written ones, in the
-//!     order rustc's expansion queue makes them (see `ranks`; this is what numbers `{impl#N}` the way rustc does),
+//!     order rustc's expansion makes them (see `ranks`; this is what numbers `{impl#N}` and `{extern#N}` the way rustc
+//!     does),
 //!     and the expanded `MACRO_CALL` node is dropped,
 //!   * everything cfg removed is gone (`dead` subtrees are not copied).
 //!
@@ -173,14 +174,18 @@ struct Cx<'a> {
     leaves: Vec<u32>,
 }
 
-/// The order rustc creates the defs of expansion outputs in: its queue is FIFO, an expansion's output is integrated
-/// (and its defs numbered) when it is expanded, and the calls found in an output go to the back. So: all calls of
-/// the source in document order, then the calls those outputs made (in the order of the outputs), and so on.
+/// The order rustc creates the defs of expansion outputs in. `fully_expand_fragment` keeps its invocations on a stack
+/// (the collected ones pushed in reverse, the next one popped from the end), and an expansion's output is integrated
+/// (its defs numbered) when it is expanded: a depth-first walk in document order. So: the first call of the source,
+/// then the calls its output made (each with its own, recursively), then the next call of the source, and so on;
+/// derives follow the item they are on like any call there. (libc's `cfg_if!` recurses once per arm, so an extern
+/// block of a late arm is numbered before the blocks of the next `cfg_if!`, and a macro's derived impls before the
+/// next call's impls.)
 fn ranks(ex: &Expander) -> Vec<u32> {
     let n = ex.expansions.len();
     let roots = ex.expansions.iter().enumerate().filter(|(_, e)| e.root != NONE).map(|(i, e)| (e.root, i as u32));
     let root_exp = RootMap::new(roots);
-    // Parent expansion (the one whose output holds the call) and depth.
+    // Parent expansion (the one whose output holds the call); NONE for a call in a source file.
     let parent: Vec<u32> = ex
         .expansions
         .iter()
@@ -198,31 +203,42 @@ fn ranks(ex: &Expander) -> Vec<u32> {
             NONE
         })
         .collect();
-    let mut depth = vec![0u32; n];
-    let mut order: Vec<u32> = (0..n as u32).collect();
-    // Parents were made before their children (a child is found in the output), so one pass in index order works.
+    // Children of each expansion (slot n: the calls in source files), in document order, as one CSR table.
+    let slot = |i: usize| if parent[i] == NONE { n } else { parent[i] as usize };
+    let mut start = vec![0u32; n + 3];
     for i in 0..n {
-        depth[i] = if parent[i] == NONE { 0 } else { depth[parent[i] as usize] + 1 };
+        start[slot(i) + 2] += 1;
     }
-    let mut rank = vec![0u32; n];
-    order.sort_by_key(|&i| depth[i as usize]);
-    let (mut start, mut next) = (0, 0u32);
-    while start < n {
-        let d = depth[order[start] as usize];
-        let end = start + order[start..].iter().take_while(|&&i| depth[i as usize] == d).count();
-        let level = &mut order[start..end];
-        level.sort_by_key(|&i| {
-            (
-                if parent[i as usize] == NONE { 0 } else { rank[parent[i as usize] as usize] },
-                ex.expansions[i as usize].node,
-            )
-        });
-        for &i in level.iter() {
-            rank[i as usize] = next;
-            next += 1;
+    for i in 2..n + 3 {
+        start[i] += start[i - 1];
+    }
+    let mut kids = vec![0u32; n];
+    for i in 0..n {
+        let c = &mut start[slot(i) + 1];
+        kids[*c as usize] = i as u32;
+        *c += 1;
+    }
+    for p in 0..=n {
+        kids[start[p] as usize..start[p + 1] as usize].sort_by_key(|&i| ex.expansions[i as usize].node);
+    }
+    // Pre-order walk with an explicit stack of (parent slot, next child position).
+    let mut rank = vec![NONE; n];
+    let mut next = 0u32;
+    let mut stack = vec![(n, start[n])];
+    while let Some(top) = stack.last_mut() {
+        let (p, at) = *top;
+        if at == start[p + 1] {
+            stack.pop();
+            continue;
         }
-        start = end;
+        top.1 += 1;
+        let c = kids[at as usize] as usize;
+        rank[c] = next;
+        next += 1;
+        stack.push((c, start[c]));
     }
+    // Every expansion is reached: parents were made before their children, so the parent links form a forest.
+    debug_assert!(rank.iter().all(|&r| r != NONE));
     rank
 }
 

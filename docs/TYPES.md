@@ -390,6 +390,24 @@ answers the item rules see.
    closure's parameter to `(<?A as Iterator>::Item, ..)`; a method probe on that type took it for a rigid alias and
    picked `<<?A as Iterator>::Item as Clone>::clone` by autoref (`Vec::spec_extend_from_within`'s `src.clone()` gave
    `&T` instead of `T`).
+16. **A closure with an unannotated parameter given to a constructor waits for the field type** (`fire_call.rs`,
+   `fire_call`: the argument's coercion gets `c = 1`, like a closure body's): `Some(|ptr| drop_in_place(ptr.cast::<T>()))`
+   against `Option<unsafe fn(*mut u8)>` becomes a fn pointer with known inputs (rustc's expectation through the
+   constructor's output). It unified at once, making the field type the closure, and `ptr.cast` found no method
+   (hashbrown's `reserve_rehash`). Only constructors, only closures with a parameter to deduce: a generic fn's closure
+   argument still unifies at once, so its `F: Fn*` bounds deduce the signature, and `AssertUnwindSafe(|| ..)` keeps
+   its return type from `catch_unwind`'s bound.
+17. **Reference coercions to `&?T`: the first decides `?T` at once, one with a source that derefs may wait**
+   (`fire_basic.rs`, `fire_coerce`; `fire_call.rs`, `shared_pointee`). A coercion whose target pointee is still a
+   variable unifies with `unify_now` instead of a queued equality, so the next sites of the round see `?T`, as rustc
+   checks arguments in order (the queue drains last-in first, so the last argument used to win). When the input is
+   `&?T` / `&mut ?T` with `?T` in another input too (`c = 2`), and the source pointee derefs (a reference, a box, a
+   `Deref` impl), it waits in phase 0 for the others: in `mem::swap(this, &mut guard)` the table decides `?T` and the
+   guard derefs to it (`T` was the guard: `swap` wrote 48 bytes over a 32-byte table), and in
+   `mem::replace(&mut self.borrow_mut(), t)` `t` decides it (rustc gets it from the expected output, which this
+   checker does not propagate). Oracle: semantic mismatches 512 to 477; `CStr::clone_into` turns from a mismatch
+   into unsupported (`mem::replace(&mut target.inner, Box::new([0]))`: the second argument decides `?T` first, where
+   rustc's first argument does).
 
 ### Next: T3 on the GPU (plan approved 2026-12-10; v1 measured, then not built: see "Status")
 

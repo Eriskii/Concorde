@@ -135,9 +135,21 @@ impl Chk<'_> {
                 if self.is_infer(sa) && !self.is_infer(sb) && self.phase == 0 {
                     return Fire::Wait;
                 }
+                // `&Guard` to `&?T` with a source that derefs, `?T` in another input too: the other argument may
+                // decide `?T` (`mem::swap(this, &mut guard)`, `mem::replace(&mut self.borrow_mut(), t)`), and then
+                // this is a deref coercion; unifying now would make `?T` the guard.
+                if p.c == 2 && self.is_infer(sb) && self.phase == 0 && self.deref_step(bi, sa).is_some() {
+                    return Fire::Wait;
+                }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
                 if self.heads_compatible(sa, sb) && !arr_slice {
-                    self.unify(a, b);
+                    if self.is_infer(sb) {
+                        // The target pointee is decided here: the next sites of this round see it, as rustc checks
+                        // arguments in order.
+                        self.unify_now(a, b);
+                    } else {
+                        self.unify(a, b);
+                    }
                     self.record_adj(p.node, Adj::Deref { overloaded: false });
                     self.record_adj(p.node, Adj::Borrow { mutable: m });
                     return Fire::Done;

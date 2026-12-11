@@ -166,10 +166,15 @@ the critical path; the loader is (23 ms, 12 threads, 5 of them in the kernel).
 | tables: the anonymous-array-length scan on threads | serial tail 6.5-7.4 -> 4.2-4.4 ms; tables 11.6 -> 9.5 ms (same runs) | `prep/synth.rs` `anon_array_lens` |
 | param envs: one worker also goes through the import | `CONCORDE_THREADS=1` gave other bytes than every other thread count (one more type, other ids); now the same | `gpu/env.rs` |
 | lowering in rounds, every function once; phase A replaced by a replay of reference logs | functions lowered more than once 10,103 -> 585; phase A (about 30 ms of one core) gone; lower about equal under the load available (see below) | `shards.rs`, `refs.rs`, `merge.rs`, `canon.rs` (`decanon`) |
+| the type check started beside the param env table (fifth round) | bodies prep 58.9 -> 41.0 ms, type check 87.3 -> 108.0 (it now starts earlier); their sum unchanged at load 55-60, where no core is idle to overlap into (7 interleaved runs); interner, envs and typed results byte-identical for `CONCORDE_ENV_TABLE` unset, `=first` and any thread count | `typed_run.rs` (`run_typed_beside`), `gpu/env.rs` (`build_beside`), `merge.rs` (`Delta::base`), concorde-ty `Solver::with_envs` |
+| `TypeId` as a structural hash, not an interner id (fifth round) | std hello's bytes no longer depend on interner id order (`CONCORDE_ENV_TABLE=0` gives the same executable); shards could give two types one `TypeId` | `canon.rs` `type_hash`, one arm of `intrinsics.rs` |
+| interner lists keyed by hash, no allocation per list (fifth round) | a copy of the interner: lowering shard setup 16.3 -> 2.5 ms of CPU summed over 16 shards, the check workers' solvers on the env table's interner 23.9 -> 2.8 (load 70-100) | concorde-ty `tcx.rs` (`lmap`, `lmore`) |
+| lowering rounds as tasks; merged module's pages faulted during the rounds; ADT table shared; names on demand; blocks of 64 (fifth round) | shard setup 2.8 -> 0.4 ms each; merge op copy 1,811 -> 56 page faults; shard keys 12.5 -> 3.3 ms CPU summed; round 0's busiest shard 1.28 -> 1.14x the mean CPU; lower 105.1 -> 96.6 ms median (min 95.9 -> 78.5) at load about 60 | `shards.rs`, `merge.rs`, `worklist.rs` (`What`), concorde-layout `HeaderCx::with_table` |
+| the check's results moved in and the session filled on threads (fifth round) | the driver's serial part: move 3.8 -> 0.6 ms CPU, fill about 4 -> 2 (the map inserts) | `typed_run.rs` `move_bodies_in`, `Session::fill_on` |
 
 All of them give byte-identical executables run to run and for any thread count; the thread, flatten and import
-changes give the same bytes as before them, the shard count and the dealing change the layout (same functions, ops,
-stubs and reachable stubs). M1 30/30 and M2 18/18 after each. The env import and the tables scan leave the interner,
+changes give the same bytes as before them, the shard count, the dealing and the block size change the layout (same
+functions, ops, stubs and reachable stubs); the `TypeId` change changes the 3 `TypeId::of` instances of std hello. M1 30/30 and M2 18/18 after each. The env import and the tables scan leave the interner,
 the envs and the typed results byte-identical (`CONCORDE_BODY_HASH=1` now also prints hashes of those, from the
 driver).
 
@@ -201,6 +206,42 @@ version before the free round: 46.8-47.4 ms at load 6. Summed shard work is 330-
 (blocks of 256 by node count; smaller blocks or better weights), the free round's balance, the merge write (in place
 instead of a copy), the shard contexts' interner copies (2.4 ms each), and tuning `SLACK` / `FREE_BELOW` /
 `CONCORDE_LOWER_BLOCK` on a quiet machine (the runs above were too noisy to choose).
+
+### Lowering rounds, fifth round (2026-12-10 night, load 55-120: the user's jobs and a soak test)
+
+No quiet machine was available, so the choices below were made on CPU time per shard and round from traces (user +
+system inside each span, which load inflates but does not reorder) and checked with interleaved wall runs.
+
+- **Shard setup**: was 2.5-3 ms per shard (16 at once), almost all copying the interner (its list map held a heap
+  `Vec` per list: about 50k allocations a copy) and the ADT table (a deep copy of every ADT's fields, paths and
+  discriminants). The list map is now keyed by hash (`tcx.rs`), the table is shared (`Arc`): 0.4 ms per shard.
+- **Merge op copy**: was 2.7-3.4 ms, nearly all system time: 1,811 first-touch page faults on the merged module's
+  fresh buffer from 16 threads at once. A thread faults those pages in during the rounds, as far as the shards' op
+  counts (reported with their asks) say the merge will write (`Fault`): 56 faults left, 0.3-0.5 ms of copying.
+- **Merge plan**: done shard by shard as each finishes its keys, while later shards still run (was 1.7 ms after the
+  last one).
+- **Names**: every lowered function was named (path built and copied) by its shard and by the driver, 60k strings for
+  a build that names a handful (diagnostics only). Now a `What` (kind, def, closure owner) per function, named on
+  demand: keys 12.5 -> 3.3 ms CPU summed.
+- **Tasks instead of pinned shards**: each round is one task per shard, taken by any free thread, largest expected
+  first (`by_load`); a shard's state moves with its task (`Parked`). With 16 shards on 16 threads this changes little;
+  it allows more shards than threads. Measured (CPU critical path = per round, the shards' CPU dealt largest first to
+  16 threads; medians of 3-5 traced runs): 16 shards 45.5-45.6 ms, 24 shards 41.4-43.2, 32 shards 39.6-41.3, 48 and
+  64 no better; but summed CPU grows: 16 shards 490-502 ms, 32 shards 511-535, 48 587, 64 606. Blocks of 64 roots
+  (instead of 256) with 16 shards: 42.1-44.1 ms at the same summed CPU (round 0's busiest shard 1.14x the mean instead
+  of 1.28x): the default now. 16 shards stay (24 or 32 may win on a quiet machine: `CONCORDE_LOWER_SHARDS`).
+- **`FREE_BELOW`**: 200 / 400 / 600 / 1,000 (default) / 2,500: 41.0 / 43.6 / 45.3 / 43.5 / 50.8 ms critical path with
+  17 / 12 / 11 / 9 / 5 rounds; each round adds a barrier and a deal (0.3-0.8 ms quiet), so 1,000 stays. The free round
+  is the worst balanced (busiest shard 2.9-3.5x the mean: one shard's asks pull in a long chain of instances, 1,070
+  functions against 200-600 elsewhere).
+- Std hello now takes 9 rounds (5,140 3,497 2,547 1,867 1,508 1,181 990 instances, then the free round with 959 asks)
+  since prog's last merge.
+
+Where lower stands (CPU, from the traces): round 0 is about 260-290 ms of shard CPU at load (16-18 ms a shard), the
+rounds 1-7 about 230 ms summed with 1-4.5 ms per shard each, the free round 2.5-3 ms mean against 6-12 ms for the
+busiest shard. Lower at or below 30 ms wall was not reached or verifiable at this load: the critical path of shard CPU
+alone is 42-45 ms here (an estimate for a quiet machine, scaling by t9's round 0, 13.8 ms mean against 16-18 now: 31-34).
+What is left: the free round's imbalance (5-9 ms), the work itself (round 0: 12-14 ms a shard quiet), and 9 barriers.
 
 ## The plan: under 51 ms
 
@@ -246,7 +287,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 2. **Fill the GPU windows** (done for flatten). Also build `BodySrc` (5 ms: `fn_by_tok` over 2.5M nodes, a second CPU
    parser pool) in the side job; start the env table there too once resolve/collect produce the solver world earlier
    (needs collect before body paths for everything but items inside bodies: fixed's area). Speculative -20 ms.
-3. **Check overlapped with the env table** (written, not yet run: see "Pending" below). Bodies prep is bound by the env
+3. **Check overlapped with the env table** (done in the fifth round, byte-identical; no gain measurable at load 55-60,
+   where no core is idle). Bodies prep is bound by the env
    table by about 15 ms after item 1 (prep's own steps end at 213-219 ms, the table at 229-238). The design keeps the
    results and the interner byte-identical: the table is built into a copy of the interner
    (`gpu::env::build_beside`); the check starts when the bodies are ready, its workers on the old interner building the
@@ -291,20 +333,21 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 - Lowering cannot go below about 20 ms on the CPU (300 ms of shard work); GPU lowering (`LOWER.md`) is the design change.
 - Exit cannot go below about 20 ms with a 2 GB footprint.
 
-## Pending (written, not verified: the GPU tripwire was set at 19:05 by another agent's process)
+## Pending (from the fourth round): verified and committed in the fifth
 
-`scratchpad/sp2/B-check-beside-env-table.patch` (also in the worktree, uncommitted): item 3 above. Compiles, clippy
-clean, the import's unit test passes; never run end to end. To verify: `CONCORDE_BODY_HASH=1` must print the `type
-check` hashes of the commit before it (interner 651502e873a14126, envs c8ef5f49f9540059, typed 5f9aa3ba8baccd7b on
-std hello) for `CONCORDE_ENV_TABLE` unset, `=first` and any `CONCORDE_THREADS`; then M1, M2, the oracle and an A/B of
-`bodies:` + `type check`. `scratchpad/sp2/A-lowering-refinements.patch` (worktree too): the shard keys step names only
-the functions it lowered, the ledger's lock taken once for the merge, spans for the merge's parts and the shard setup;
-std hello bytes identical to the rounds commit over several runs, M1/M2 not rerun.
+The check beside the env table and the lowering refinements, saved as patches when the GPU tripwire stopped the fourth
+round, are committed (`4f5cc11`, `11c30a3`). With the check beside the table, `CONCORDE_BODY_HASH=1` prints the same
+`type check` hashes as main (types 84191 / 0ce087bf0ec54327, pool 207496 / 1e52193d1b632e27, envs 8294 /
+83ab558dd91be941, typed 54143 / e4421c2c36040a47) for `CONCORDE_ENV_TABLE` unset and `=first` and for 1, 3, 4, 7 and 16
+threads, and the same executable; M1 30/30, M2 18/18 (each after rerunning lone failures that left no stderr: `rustc`
+itself failing, or a 4 ms SIGBUS before `main`, at load 30-60 with swap full), the oracle 10,653 / 99.13% / 515.
 
 ## Findings on the side
 
-- The executable depends on interner ids somewhere downstream of the check: with `CONCORDE_ENV_TABLE=0` std hello's
-  bytes differ from those with the table (both deterministic). `TYPES.md` says they were identical; no longer.
+- (Fixed) The executable depended on interner ids: with `CONCORDE_ENV_TABLE=0` std hello's bytes differed. A listing
+  of every function's op hashes (`CONCORDE_LOWER_FUNCS=<file>`) showed one function differing of 60,473:
+  `core::any::TypeId::of`, whose `type_id` intrinsic was the type's interner id (also shard-local: two shards could
+  give two types one `TypeId`). It is now a 128-bit hash of the type's structure (`canon::type_hash`).
 - The checker's `unsupported` messages name closure stand-in defs by a process-wide counter, so their text (and the
   lowering stub reasons quoting them) varies run to run; the typed results do not (the import renumbers closures).
 

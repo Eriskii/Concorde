@@ -784,6 +784,25 @@ From agent "complete3" (2026-12-12):
    Oracle after 72-75: 10,724 compared, 99.41% exact, 190 semantic (from 10,722 / 99.39% / 193 after merging main).
    Std hello: check failures 31 -> 13, lowering failures 30 -> 11. M4 `f24_tait_array_map`.
 
+From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
+
+84. Solver: **a trait's env names its own parameters** (`env.rs`, `env_clauses`; `World::trait_params`, filled by
+   `world_build.rs`): `Self: Trait<identity args>` had every parameter as `PARAM(i, 0)`, whose name symbol (0, printed
+   `as`) is not the one the signatures and where-clauses carry, and the solver tells `PARAM`s apart by interned id (the
+   checker's unification compares indexes only). So in a default method `self.get()` returned a `T` for which `T:
+   Clone` did not hold (`.clone on as`: tests/ui `traits/with-bounds-default`; four of gimli's eight check failures,
+   `.skip on &as`). A const parameter is a const there now, as `synth::identity` makes it. Oracle 99.41% / 190
+   semantic -> 99.44% / 139.
+85. **`dyn Trait<Assoc = T>` and `for<'a>` in a body's types** (`genr.rs`, `lower_ty.rs` `seg_args_with`,
+   `unsize.rs` `unsize_hint`): a `dyn` trait segment's bindings are read by `lower_dyn` (the segment's arguments
+   reported "associated binding", 15 tests/ui cases), and `BINDER` / `LIFETIME_PARAM` / `ASSOC_BINDING` nodes say
+   nothing to the generator (regions are erased; 14 cases reported `BINDER`). A binding that still holds a variable
+   (`Box<dyn Iterator<Item = _>>`) is decided by the source's projection when the source unsizes to the object
+   (`<IntoIter<char> as Iterator>::Item == _`, as rustc's `Unsize` selection registers it), also for an item of a
+   supertrait without parameters (`dyn DoubleEndedIterator<Item = _>`). Higher-ranked types stay erased:
+   `for<'a> fn(&'a u8)` and `fn(&'static u8)` are one type here (`codegen/subtyping-impacts-selection-1`,
+   `higher-ranked/leak-check`, `type-id-higher-rank` need them apart). M4 `f26_dyn_bindings_binders`.
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

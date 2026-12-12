@@ -48,7 +48,7 @@ impl Chk<'_> {
                 let rt = ret.map_or(ty::UNIT, |c| self.lower_ty(bi, c));
                 binds.push((self.lang.fn_once_output, rt));
             } else {
-                let given = self.seg_args(bi, seg).unwrap_or_default();
+                let given = self.seg_args_with(bi, seg, true).unwrap_or_default();
                 let all = self.complete_args(
                     tr,
                     &[Some(me)].iter().copied().chain(given.iter().copied()).collect::<Vec<_>>(),

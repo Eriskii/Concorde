@@ -416,6 +416,12 @@ impl Chk<'_> {
             | k::LIFETIME
             // `dyn FnOnce() + Send + '_` in a body (`thread::spawn_unchecked`'s transmute): the type lowering skips it.
             | k::LIFETIME_BOUND
+            // `for<'a>` in a body's type (`for<'a> fn(&'a T)`, `dyn for<'r> FnMut(&'r usize)`) or on a closure: regions
+            // are erased, so the binder and its lifetime parameters say nothing about types.
+            | k::BINDER
+            | k::LIFETIME_PARAM
+            // `Item = T` of `dyn Iterator<Item = T>`: read by the type lowering (`lower_dyn`; elsewhere unsupported there).
+            | k::ASSOC_BINDING
             | k::DELIM
             | k::PATH_SEG => {}
             k::E_MACRO => self.unsupported(bi, "unexpanded macro"),

@@ -90,7 +90,7 @@ impl World {
             }
         }
         let (lang, lang_def, pred_first, pred_count, preds) = lp;
-        let ((assoc, fields, trait_fns, trait_tys), discr_ty) = mp;
+        let ((assoc, fields, trait_fns, trait_tys, trait_params), discr_ty) = mp;
         let _ = n_defs;
         World {
             defs,
@@ -112,6 +112,7 @@ impl World {
             lang_def,
             trait_fns,
             trait_tys,
+            trait_params,
             envs: Vec::new(),
             env_of: FxMap::default(),
             discr_ty,
@@ -250,15 +251,17 @@ fn lang_and_preds(i: &In) -> LangPart {
     (lang, lang_def, pred_first, pred_count, preds)
 }
 
-type Maps = (FxMap<(u32, u32), u32>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>);
+type Maps =
+    (FxMap<(u32, u32), u32>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>, FxMap<u32, Vec<u32>>);
 
-/// Associated items, struct fields, trait fns and types by parent.
+/// Associated items, struct fields, trait fns, types and parameters by parent.
 fn maps(i: &In) -> Maps {
     let gi = i.gi;
     let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
     let mut fields: FxMap<u32, Vec<u32>> = FxMap::default();
     let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::default();
     let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::default();
+    let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::default();
     for def in i.defs {
         if def.parent == NONE {
             continue;
@@ -279,8 +282,11 @@ fn maps(i: &In) -> Maps {
         if def.kind == dk::FIELD && matches!(pk_, dk::STRUCT | dk::UNION) {
             fields.entry(def.parent).or_default().push(def.id);
         }
+        if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && pk_ == dk::TRAIT {
+            trait_params.entry(def.parent).or_default().push(def.id);
+        }
     }
-    (assoc, fields, trait_fns, trait_tys)
+    (assoc, fields, trait_fns, trait_tys, trait_params)
 }
 
 fn first_child(head: &[u32], size: &[u32], n: u32, want: impl Fn(u16) -> bool) -> u32 {

@@ -67,6 +67,9 @@ pub struct World {
     pub trait_fns: FxMap<u32, Vec<u32>>,
     /// Associated types (without generics of their own) of each trait, in def order.
     pub trait_tys: FxMap<u32, Vec<u32>>,
+    /// Type and const parameters of each trait, in def order: the one at position `k` has index `1 + k` (after
+    /// `Self`). Their names make `Self: Trait<identity args>` in a trait's env the types its signatures use.
+    pub trait_params: FxMap<u32, Vec<u32>>,
     /// Param envs computed ahead of time for many defs at once (empty unless a caller installs them): clause lists,
     /// and def -> index into `envs`. Every `Solver::new` starts with them, so `env_of_def` only looks them up.
     pub envs: Vec<Vec<super::goal::Clause>>,

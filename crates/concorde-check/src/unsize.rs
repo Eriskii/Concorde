@@ -122,12 +122,34 @@ impl Chk<'_> {
             }
             return;
         }
-        if self.kind(to) != tk::DYN || !self.has_vars(from) {
+        if self.kind(to) != tk::DYN {
             return;
         }
         let l = self.list(self.ent(to)[1]);
         let parts = dyn_parts(&l);
         if parts.principal == NONE || parts.principal == 0 {
+            return;
+        }
+        // A binding of the object that still holds a variable (`Box<dyn Iterator<Item = _>>`) is decided by the
+        // source's projection (rustc's `Unsize` selection registers `<Src as Trait>::Item == _`). The item may belong
+        // to a supertrait without parameters of its own (`dyn DoubleEndedIterator<Item = _>`).
+        for i in parts.binds.clone().step_by(2) {
+            let (item, term) = (l[i], l[i + 1]);
+            if !self.has_vars(term) {
+                continue;
+            }
+            let owner = self.w.parent(item);
+            let alias_args = if owner == parts.principal {
+                std::iter::once(from).chain(l[parts.args.clone()].iter().copied()).collect::<Vec<_>>()
+            } else if self.w.gen_total[owner as usize] == 1 {
+                vec![from]
+            } else {
+                continue;
+            };
+            let alias = self.s.tcx.alias(item, &alias_args);
+            self.push_proj(bi, alias, term);
+        }
+        if !self.has_vars(from) {
             return;
         }
         let mut args = vec![from];

@@ -96,6 +96,17 @@ impl<'m> Fx<'_, '_, 'm> {
         Ok(vals)
     }
 
+    /// A part of an aggregate being built (a field of a struct literal or tuple, an array element), stored at `pl`:
+    /// when the program unwinds and it needs drop, it is a drop entry while the later parts are evaluated (rustc drops
+    /// the parts built when a later one panics). The caller truncates `arg_ents` when the aggregate is done.
+    pub fn hold_part(&mut self, pl: Pl, t: u32, last: bool) {
+        if self.unwinds && !last && self.cx.needs_drop(t) {
+            let one = self.konst(TY_I8, 1);
+            let e = self.new_ent(pl, t, one);
+            self.arg_ents.push(e);
+        }
+    }
+
     /// Runs `f` (which emits one call) with the landing pad of a call emitted now.
     pub fn with_pad<T>(&mut self, f: impl FnOnce(&mut FuncBuilder<'m>) -> T) -> T {
         self.b.unwind = self.unwind_pad();

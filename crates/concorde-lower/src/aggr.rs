@@ -13,12 +13,15 @@ impl Fx<'_, '_, '_> {
         let t = self.nty(n)?;
         let tl = self.tl(t)?;
         let p = self.obj(tl.size, tl.align);
-        for (i, c) in self.kids(n).into_iter().enumerate() {
+        let (kids, mark) = (self.kids(n), self.arg_ents.len());
+        for (i, &c) in kids.iter().enumerate() {
             let (v, ft) = self.expr_t(c)?;
             let fp = self.field_pl(p, t, 0, i)?;
             let ftl = self.tl(ft)?;
             self.store_v(fp, v, &ftl);
+            self.hold_part(fp, ft, i + 1 == kids.len());
         }
+        self.arg_ents.truncate(mark);
         Ok(self.load_v(p, &tl))
     }
 
@@ -33,10 +36,13 @@ impl Fx<'_, '_, '_> {
         let (et, _) = self.array_parts(t)?;
         let etl = self.tl(et)?;
         let p = self.obj(tl.size, tl.align);
-        for (i, c) in self.kids(n).into_iter().enumerate() {
+        let (kids, mark) = (self.kids(n), self.arg_ents.len());
+        for (i, &c) in kids.iter().enumerate() {
             let (v, _) = self.expr_t(c)?;
             self.store_v(p.at(i as u32 * etl.size), v, &etl);
+            self.hold_part(p.at(i as u32 * etl.size), et, i + 1 == kids.len());
         }
+        self.arg_ents.truncate(mark);
         Ok(self.load_v(p, &tl))
     }
 
@@ -99,20 +105,23 @@ impl Fx<'_, '_, '_> {
         let mut given = vec![false; fields.len()];
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
         let base = if self.fl(n) & k::F_HAS_BASE != 0 { kids.last().copied() } else { None };
-        for &c in &kids[1..] {
-            if Some(c) != base && self.nk(c) == k::E_FIELD_INIT {
-                let name = self.tb.body.payload[c as usize];
-                let fi = fields
-                    .iter()
-                    .position(|&f| self.cx.w.defs[f as usize].name == name)
-                    .ok_or("unknown field in a struct literal")?;
-                let (v, _) = self.expr_t(c)?;
-                let fp = self.field_pl(p, t, vi, fi)?;
-                let ftl = self.tl(ftys[fi])?;
-                self.store_v(fp, v, &ftl);
-                given[fi] = true;
-            }
+        let inits: Vec<u32> =
+            kids[1..].iter().copied().filter(|&c| Some(c) != base && self.nk(c) == k::E_FIELD_INIT).collect();
+        let mark = self.arg_ents.len();
+        for (ii, &c) in inits.iter().enumerate() {
+            let name = self.tb.body.payload[c as usize];
+            let fi = fields
+                .iter()
+                .position(|&f| self.cx.w.defs[f as usize].name == name)
+                .ok_or("unknown field in a struct literal")?;
+            let (v, _) = self.expr_t(c)?;
+            let fp = self.field_pl(p, t, vi, fi)?;
+            let ftl = self.tl(ftys[fi])?;
+            self.store_v(fp, v, &ftl);
+            self.hold_part(fp, ftys[fi], ii + 1 == inits.len());
+            given[fi] = true;
         }
+        self.arg_ents.truncate(mark);
         if let Some(b) = base {
             let (bp, _) = self.place_adj(b)?;
             let mut moved = false;

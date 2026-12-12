@@ -156,6 +156,7 @@ impl Cx<'_> {
             return Ok(x.clone());
         }
         self.fix_shapes(t)?;
+        self.measure_coros(t)?;
         // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
         // pointer suits any element the slice is used as.
         if self.tkind(t) == tk::ARRAY {
@@ -233,6 +234,8 @@ impl Cx<'_> {
             Kind::Array(e, n) => n != Some(0) && self.needs_drop(e),
             Kind::Slice(e) => self.needs_drop(e),
             Kind::Tuple(v) | Kind::Closure(v) => v.into_iter().any(|x| self.needs_drop(x)),
+            // A coroutine's drop runs its body's drop path (`coro.rs`).
+            Kind::Coroutine(..) => true,
             Kind::Adt(a) => {
                 let e = self.ent(t);
                 if self.f.paths.get(e[1] as usize).is_some_and(|p| p == "core::mem::manually_drop::ManuallyDrop") {

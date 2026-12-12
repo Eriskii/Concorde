@@ -474,6 +474,12 @@ impl Fx<'_, '_, '_> {
                     _ => Err(format!("shim {builtin} for {}", self.cx.show(st))),
                 }
             }
+            // `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine: its shim (`coro.rs`).
+            "coroutine" => {
+                let key = self.cx.coro_key(args[0], kind::CORO_SHIM);
+                let f = self.cx.func_id(self.b.m, key);
+                self.emit_call(Target::Direct(f), &vals, ret)
+            }
             _ => Err(format!("shim {builtin} for {} ({} args)", self.cx.path(method), args.len())),
         }
     }

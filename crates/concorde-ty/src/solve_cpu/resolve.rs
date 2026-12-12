@@ -145,6 +145,13 @@ impl Solver<'_> {
             CandKind::Builtin => {
                 let me = self.tcx.kind(args[0]);
                 let l = self.w.lk(parent);
+                // `Coroutine::resume`, `Future::poll`, `Iterator::next`, `AsyncIterator::poll_next` of a coroutine: its
+                // body (the lowerer's `coroutine` shim).
+                if self.tcx.coro_of(args[0]).is_some()
+                    && matches!(l, lk::COROUTINE | lk::FUTURE | lk::ITERATOR | lk::ASYNC_ITERATOR)
+                {
+                    return Instance::Shim { method: item, args: args.to_vec(), builtin: "coroutine" };
+                }
                 if matches!(l, lk::FN | lk::FN_MUT | lk::FN_ONCE) && me == tk::CLOSURE {
                     let e = self.tcx.ent(args[0]);
                     let cl = self.tcx.list(e[2]).to_vec();

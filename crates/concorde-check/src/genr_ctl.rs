@@ -57,8 +57,10 @@ impl Chk<'_> {
         if b.fl(n) & (k::F_UNSAFE | k::F_CONST) != 0 && b.fl(n) & (k::F_BLOCK_LABEL | k::F_TRY) != 0 {
             self.unsupported(bi, "block form");
         }
-        if b.fl(n) & (k::F_ASYNC | k::F_GEN) != 0 {
-            self.unsupported(bi, "async/gen block");
+        let coro = Self::coro_block_flavor(b, n);
+        if let Some(fl) = coro {
+            // The node is the coroutine; `t` is the block's own value, its return type.
+            t = self.gen_coro_block(bi, n, fl);
         }
         if b.fl(n) & k::F_TRY != 0 {
             t = self.gen_try_block(bi, n, t);
@@ -75,7 +77,11 @@ impl Chk<'_> {
                 let e = b.kids(s)[0];
                 let et = self.ty[self.g(bi, e) as usize];
                 let tail_kind = b.kind[e as usize];
-                if self.tail_coerce[self.g(bi, n) as usize] && matches!(tail_kind, k::E_BLOCK | k::E_IF | k::E_MATCH) {
+                if coro.is_some() {
+                    self.coro_block_tail(bi, e, t);
+                } else if self.tail_coerce[self.g(bi, n) as usize]
+                    && matches!(tail_kind, k::E_BLOCK | k::E_IF | k::E_MATCH)
+                {
                     // The expected type reaches a nested block / `if` / `match` tail: its arms coerce to that type.
                     self.unify(t, et);
                     if tail_kind == k::E_BLOCK {
@@ -90,6 +96,9 @@ impl Chk<'_> {
             }
             None => {
                 self.item(pk::BLOCK, bi, self.g(bi, n));
+                if coro.is_some() {
+                    self.pend.last_mut().unwrap().a = t;
+                }
             }
         }
         // Non-tail expression statements without `;` must be `()`.
@@ -247,7 +256,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let mut p = b.parent[n as usize];
         while p != NONE {
-            if b.kind[p as usize] == k::E_CLOSURE {
+            if crate::coroutine::is_closure_like(b, p) {
                 return self.closure_ret_var(bi, p);
             }
             if b.kind[p as usize] == k::E_BLOCK && b.fl(p) & k::F_TRY != 0 {
@@ -262,7 +271,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let mut p = b.parent[n as usize];
         while p != NONE {
-            if b.kind[p as usize] == k::E_CLOSURE {
+            if crate::coroutine::is_closure_like(b, p) {
                 return self.closure_ret_var(bi, p);
             }
             p = b.parent[p as usize];

@@ -27,6 +27,12 @@ pub mod kind {
     pub const ANON_CONST: u8 = 5;
     /// A non-capturing closure coerced to a fn pointer (`def`, `args` as for `CLOSURE`): calls the closure body.
     pub const REIFY: u8 = 6;
+    /// A coroutine's body (`def`, `args` as for `CLOSURE`): `(self, resume argument, mode)`, mode 0 resumes it, 1
+    /// drops it (`coro.rs`).
+    pub const CORO: u8 = 7;
+    /// `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine (`def`, `args` as for `CLOSURE`): its body
+    /// in mode 0.
+    pub const CORO_SHIM: u8 = 8;
 }
 
 impl Key {

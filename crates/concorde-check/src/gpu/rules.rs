@@ -164,6 +164,10 @@ fn is_unsize_adt(s: &Snap, from: u32, to: u32, f: &mut Fuel) -> bool {
 }
 
 pub fn fire_block(s: &Snap, p: &Pending, o: &mut Out, f: &mut Fuel) {
+    // A coroutine block's value (`a`) is not the node's type: the CPU rule.
+    if p.a != NONE {
+        return o.cpu();
+    }
     let (mut unknown, mut diverges) = (false, false);
     let mut kids = vec![];
     if !s.ast.kids(p.node, &mut kids) {

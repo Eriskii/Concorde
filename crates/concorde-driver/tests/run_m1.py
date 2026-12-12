@@ -8,7 +8,8 @@ whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD progra
 intrinsics and core::simd. m6 (std) holds the unwinding programs (destructors during a panic, `catch_unwind`, thread
 panics through `join`, `resume_unwind`, aborts); for them stderr is compared too, with thread ids taken out of the
 panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace frames left out. m7 (std) holds the
-drop-order programs (stderr compared as for m6). A program names its edition with `//@ edition: N` (default 2021), or
+drop-order programs (stderr compared as for m6). m8 (std) holds the coroutine and async programs (stderr compared as
+for m6). A program names its edition with `//@ edition: N` (default 2021), or
 several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`.
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end.
 `--out` defaults to a new directory per run: runs sharing one delete and rebuild each other's binaries while they
@@ -66,7 +67,7 @@ def main():
         name = p[:-3] + ("@" + edition if several else "")
         src = os.path.join(HERE, pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        flags = [] if pset in ("m3", "m4", "m5", "m6", "m7") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        flags = [] if pset in ("m3", "m4", "m5", "m6", "m7", "m8") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
@@ -94,7 +95,7 @@ def main():
             m = re.match(r"\s{2}(\S.+?)\s+([\d.]+) ms$", l)  # top-level stages only (sub-stages are indented more)
             if m: stages[m.group(1).strip()] = float(m.group(2))
         tot = re.search(r"total ([\d.]+) ms", cerr)
-        same_err = pset not in ("m6", "m7") or norm_err(merr) == norm_err(rerr)
+        same_err = pset not in ("m6", "m7", "m8") or norm_err(merr) == norm_err(rerr)
         ok = (mrc == rrc and mout == rout and same_err)
         if ok:
             passed += 1; rows.append((name, wall, stages, float(tot.group(1)) if tot else 0))

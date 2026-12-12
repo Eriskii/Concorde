@@ -84,6 +84,8 @@ impl Cx<'_> {
                     Instance::Shim { method, args, builtin: "fn_ptr" | "closure_once" } => {
                         Some(Key { kind: kind::ONCE, def: method, args })
                     }
+                    // A coroutine's `poll` / `next` / `resume`: its shim takes the value by pointer already.
+                    Instance::Shim { args, builtin: "coroutine", .. } => Some(self.coro_key(args[0], kind::CORO_SHIM)),
                     _ => None,
                 };
                 entries.push((slot, key));

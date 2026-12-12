@@ -59,7 +59,7 @@ impl<'w> Chk<'w> {
                 continue;
             }
             let b = self.bodies[bi];
-            let mut cls: Vec<u32> = (0..b.len() as u32).filter(|&n| b.kind[n as usize] == k::E_CLOSURE).collect();
+            let mut cls: Vec<u32> = (0..b.len() as u32).filter(|&n| crate::coroutine::is_closure_like(b, n)).collect();
             cls.sort_by_key(|&n| (n + b.size[n as usize], std::cmp::Reverse(n)));
             for n in cls {
                 self.analyze_closure(bi, n);
@@ -70,11 +70,20 @@ impl<'w> Chk<'w> {
     fn analyze_closure(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
         let kids = b.kids(n);
-        let Some(&body) = kids.last() else { return };
+        let body = match kids.last() {
+            Some(&x) => x,
+            None if b.kind[n as usize] == k::E_BLOCK => n,
+            None => return,
+        };
         let (lo, hi) = (n, n + b.size[n as usize]);
         let evs = {
             let mut v = Vis { c: self, bi, b, lo, hi, evs: vec![] };
-            v.consume(body);
+            if b.kind[n as usize] == k::E_BLOCK {
+                // An `async` / `gen` block: its statements and tail are the body.
+                v.block(n);
+            } else {
+                v.consume(body);
+            }
             v.evs
         };
         let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs);

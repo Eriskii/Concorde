@@ -285,9 +285,11 @@ impl PendingBatch {
         let (start, end) = (self.cmd.GPUStartTime(), self.cmd.GPUEndTime());
         let gpu_ms = if end > start { (end - start) * 1000.0 } else { 0.0 };
         if gpu_ms > guard::max_gpu_ms() {
+            // The completed handler may still be recording it: the kernels are in the flight record either way.
+            let kernels = flight::kernels_of(self.flight).unwrap_or_else(|| "unknown".to_string());
             return Err(format!(
                 "command buffer ran {gpu_ms:.0} ms on the GPU, over CONCORDE_GPU_MAX_MS ({:.0} ms); split the work or \
-                 bound the kernel's loops",
+                 bound the kernel's loops (kernels: {kernels})",
                 guard::max_gpu_ms()
             ));
         }

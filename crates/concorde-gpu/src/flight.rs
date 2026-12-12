@@ -198,6 +198,12 @@ pub(crate) fn register(
     id
 }
 
+/// The kernels of command buffer `id` (`a x3, b`), if it is in flight or among the last that completed.
+pub(crate) fn kernels_of(id: u64) -> Option<String> {
+    let r = FLIGHTS.try_lock().ok()?;
+    r.live.iter().chain(r.recent.iter()).find(|f| f.id == id).map(|f| f.kernel_names())
+}
+
 fn retire(id: u64) {
     let mut r = lock(&FLIGHTS);
     if let Some(i) = r.live.iter().position(|f| f.id == id) {

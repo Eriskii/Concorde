@@ -538,6 +538,15 @@ impl Front {
 }
 
 impl World {
+    /// Drops everything but the Metal context, which is returned (it outlives every buffer made on it). The caller
+    /// may do this on a thread of its own once nothing reads the world any more: the expander's columns, the staged
+    /// corpus and the resolver's and the type stage's tables are about 1 GB, which the kernel's teardown at exit would
+    /// otherwise walk.
+    pub fn into_ctx(self) -> MetalContext {
+        let World { ctx, .. } = self;
+        ctx
+    }
+
     /// With `Options::defer_body_paths`: every body's paths (`Resolved::resolve_bodies`, about 20 ms of GPU time), for
     /// `World::bodies`; `None` otherwise. Call it on the thread that owns the Metal context. It only reads the arena,
     /// the hygiene columns and the resolver's tables (no merge: the header path table keeps its `IN_BODY`

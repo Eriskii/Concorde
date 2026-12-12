@@ -46,10 +46,20 @@ impl Chk<'_> {
     /// The fn pointer type the arms of arm `i`'s `if` / `match` coerce to: when every arm is known, none is a
     /// non-fn type, and they are not all the same fn item (fn items of different defs or arguments, fn pointers;
     /// `!` arms coerce to anything). The first fn item's or fn pointer's signature, as rustc's least upper bound.
+    /// Closures that mention no variable of an enclosing scope count too (rustc's `upvars_mentioned`: std's
+    /// `thread_local!` const initializer is `if needs_drop::<T>() { |_| .. } else { |_| .. }`); the fn pointer then
+    /// has the first closure's signature.
     fn arm_lub(&mut self, i: usize) -> Option<u32> {
         let bi = self.pend[i].body as usize;
         let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
-        if srcs.iter().any(|&s| !matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR)) {
+        if srcs.iter().any(|&s| !matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR | tk::CLOSURE)) {
+            return None;
+        }
+        // Coroutines (`async` blocks..) never become fn pointers.
+        if srcs.iter().any(|&s| {
+            self.kind(s) == tk::CLOSURE
+                && (self.cl_upvars.get(&self.ent(s)[1]) != Some(&false) || self.s.tcx.coro_of(s).is_some())
+        }) {
             return None;
         }
         let first = *srcs.first()?;
@@ -59,6 +69,11 @@ impl Chk<'_> {
         }
         if let Some(&fp) = srcs.iter().find(|&&s| self.kind(s) == tk::FN_PTR) {
             return Some(fp);
+        }
+        if self.kind(first) == tk::CLOSURE {
+            // The closure's signature, `[0, inputs.., output]` as a safe Rust fn pointer.
+            let a = self.list(self.ent(first)[2]);
+            return Some(a[a.len() - 2]);
         }
         let e = self.ent(first);
         let args = self.list(e[2]);
@@ -170,7 +185,7 @@ impl Chk<'_> {
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }
-        if tk_ == tk::INFER && p.c == 4 && fk == tk::FN_DEF {
+        if tk_ == tk::INFER && p.c == 4 && matches!(fk, tk::FN_DEF | tk::CLOSURE) {
             // An arm that is a fn item, the arms' type still unknown: rustc's least upper bound of two different fn
             // items (or a fn item and a fn pointer) is a fn pointer (`if c { yes } else { no }`, in-place collect's
             // `const { if .. { from_iter_in_place } else { SpecFromIterNested::from_iter } }`), so the arms' type is
@@ -447,6 +462,19 @@ impl Chk<'_> {
                     self.struct_unsize_unify(bi, sx, sy);
                 }
                 self.record_adj(p.node, Adj::Unsize);
+                Fire::Done
+            }
+            // A safe fn pointer to an unsafe one of the same ABI (rustc's `UnsafeFnPointer`; the pointer is the same):
+            // the arms' fn pointer of two closures passed as `LocalKey::new`'s `unsafe fn(..)`.
+            (tk::FN_PTR, tk::FN_PTR) => {
+                let (lf, lt) = (self.list(self.ent(from)[1]), self.list(self.ent(to)[1]));
+                if lf.len() == lt.len() && lf[0] & 1 == 0 && lf[0] | 1 == lt[0] {
+                    for (&x, &y) in lf[1..].iter().zip(lt[1..].iter()) {
+                        self.unify(x, y);
+                    }
+                } else {
+                    self.unify(from, to);
+                }
                 Fire::Done
             }
             _ => {

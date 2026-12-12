@@ -803,6 +803,20 @@ From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
    supertrait without parameters (`dyn DoubleEndedIterator<Item = _>`). Higher-ranked types stay erased:
    `for<'a> fn(&'a u8)` and `fn(&'static u8)` are one type here (`codegen/subtyping-impacts-selection-1`,
    `higher-ranked/leak-check`, `type-id-higher-rank` need them apart). M4 `f26_dyn_bindings_binders`.
+86. **Closures as `if` / `match` arms coerce to a fn pointer** (`fire_basic.rs`, `arm_lub`; `closure.rs`,
+   `mentions_upvars`; `Chk::cl_upvars`): rule 49's least upper bound takes closures that name no local of an enclosing
+   scope (rustc's `upvars_mentioned`, read off the resolutions; coroutines never), the fn pointer having the first
+   closure's signature; and a safe fn pointer coerces to an unsafe one of the same ABI (`UnsafeFnPointer`, no
+   adjustment: the pointer is the same). std's `thread_local!` const initializer is `LocalKey::new(const { if
+   needs_drop::<T>() { |_| .. } else { |_| .. } })`, so `LOCAL_PANIC_COUNT`, `OUTPUT_CAPTURE`, `SPAWN_HOOKS` and
+   mpmc's `DUMMY` left a variable (the second closure's parameter); they check and lower now.
+87. **Method receivers past the deref chain** (`probe.rs`, `receiver_steps`; with `arbitrary_self_types` or
+   `arbitrary_self_types_pointers` on in the body's crate): candidates are assembled also from a raw pointer's
+   pointee and from `<T as Receiver>::Target` of a type that is a `Receiver` but no `Deref` (rustc's receiver
+   steps), and matched against the receiver's own steps, so `fn f(self: SmartPtr<Self>)` / `fn g(self: *const
+   Self)` / `fn h(self: Rc<*const Self>)` are found. A `*mut T` step also tries `*const T` after the autorefs (mode 3,
+   rustc's `ToConstPtr`, recorded as `MutToConst`). 5 of the 6 tests/ui `self/arbitrary_self_types_*` cases pass (the
+   sixth needs `pin_ergonomics`' `Pin<&mut T>` to `Pin<&T>` reborrow). M4 `f27_closure_lub_receivers`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

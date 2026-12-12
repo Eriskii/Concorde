@@ -31,6 +31,7 @@ pub struct Lang {
     pub fn_once_output: u32,
     pub iter_item: u32,
     pub deref_target: u32,
+    pub receiver_target: u32,
     pub into_iter_into_iter: u32,
     pub into_iter_item: u32,
     pub option: u32,
@@ -96,6 +97,7 @@ impl Lang {
             fn_once_output: item("core::ops::function::FnOnce", "Output"),
             iter_item: item("core::iter::traits::iterator::Iterator", "Item"),
             deref_target: item("core::ops::deref::Deref", "Target"),
+            receiver_target: item("core::ops::deref::Receiver", "Target"),
             into_iter_into_iter: item("core::iter::traits::collect::IntoIterator", "IntoIter"),
             into_iter_item: item("core::iter::traits::collect::IntoIterator", "Item"),
             option: l("core::option::Option"),
@@ -260,6 +262,9 @@ pub struct Chk<'w> {
     pub cl_expected: FxMap<u32, u8>,
     /// Coroutine node (global) -> its flavor, resume and yield types (`coroutine.rs`).
     pub coro: FxMap<u32, crate::coroutine::CoroCk>,
+    /// Closure def -> whether its body mentions a variable of an enclosing scope (rustc's `upvars_mentioned`): one
+    /// that does not coerces to a fn pointer as an `if` / `match` arm (`arm_lub`).
+    pub cl_upvars: FxMap<u32, bool>,
     /// Block nodes of type `!` coerced to a known type: rustc records that type for the block (the tail is what diverges).
     pub never_to: FxMap<u32, u32>,
     /// Targets of never-to-any coercions that were unknown then (rustc's diverging type variables): those still

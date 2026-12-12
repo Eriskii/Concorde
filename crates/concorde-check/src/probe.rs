@@ -13,7 +13,7 @@ pub struct Pick {
     pub item: u32,
     /// Index of the autoderef step the method is found at.
     pub step: usize,
-    /// 0 by value, 1 `&`, 2 `&mut`.
+    /// 0 by value, 1 `&`, 2 `&mut`, 3 `*mut T` as `*const T` (rustc's `ToConstPtr`).
     pub mode: u8,
     pub adjusted: u32,
     pub trait_: Option<u32>,
@@ -56,7 +56,12 @@ impl Chk<'_> {
         match mode {
             0 => s,
             1 => self.ref_(s, false),
-            _ => self.ref_(s, true),
+            2 => self.ref_(s, true),
+            _ => {
+                let ss = self.shallow(s);
+                let pointee = self.ent(ss)[1];
+                self.mk(tk::PTR_CONST, pointee, 0)
+            }
         }
     }
 
@@ -163,7 +168,9 @@ impl Chk<'_> {
         // rustc assembles the inherent candidates of every step's type up front, so a `&self` method of `T` already
         // matches a `&T` receiver by value at the first step (before an autoref'd trait method there does).
         let mut inh_all: Vec<(u32, u32)> = vec![];
-        for &(s, _) in &steps {
+        let mut assembly: Vec<u32> = steps.iter().map(|&(s, _)| s).collect();
+        assembly.extend(self.receiver_steps(bi, &steps));
+        for s in assembly {
             let ss = self.shallow(s);
             let simp = concorde_ty::solve_cpu::simp_of(&self.s.tcx, ss);
             for &c in self.f.inherent_methods.get(&(simp, name)).into_iter().flatten() {
@@ -179,7 +186,11 @@ impl Chk<'_> {
                 return None;
             }
             let inh = inh_all.clone();
-            for mode in 0..3u8 {
+            for mode in 0..4u8 {
+                // A `*mut T` receiver also tries `*const T` (`fn f(self: *const Self)`), after the autorefs.
+                if mode == 3 && self.kind(ss) != tk::PTR_MUT {
+                    break;
+                }
                 let adj = self.adjusted_ty(s, mode);
                 let mut inh_hits = vec![];
                 // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
@@ -246,6 +257,44 @@ impl Chk<'_> {
         None
     }
 
+    /// With `arbitrary_self_types(_pointers)`, rustc assembles method candidates past the end of the deref chain: a
+    /// raw pointer's pointee and `<T as Receiver>::Target` of a type that is a `Receiver` but no `Deref`
+    /// (`impl Receiver for SmartPtr<T>`), so `fn f(self: SmartPtr<Self>)` of `T` and `fn g(self: *const Self)` are
+    /// found on a `SmartPtr<T>` / `*const T` receiver. These steps are not picked at (no adjustment reaches them);
+    /// the methods found there are matched against the receiver's own steps (`xform_matches`).
+    fn receiver_steps(&mut self, bi: usize, steps: &[(u32, bool)]) -> Vec<u32> {
+        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+        let on =
+            self.f.crate_features.get(kr as usize).is_some_and(|fs| {
+                fs.iter().any(|x| x == "arbitrary_self_types" || x == "arbitrary_self_types_pointers")
+            });
+        let mut out = vec![];
+        if !on || self.lang.receiver_target == u32::MAX {
+            return out;
+        }
+        let mut cur = self.shallow(steps.last().unwrap().0);
+        for _ in 0..6 {
+            let next = match self.kind(cur) {
+                tk::PTR_CONST | tk::PTR_MUT => self.ent(cur)[1],
+                tk::REF | tk::REF_MUT => self.ent(cur)[1],
+                tk::ADT => match self.deref_step(bi, cur) {
+                    Some((t, _)) => t,
+                    None => match self.solve_proj(bi, self.lang.receiver_target, &[cur]) {
+                        Ok(t) => t,
+                        Err(_) => break,
+                    },
+                },
+                _ => break,
+            };
+            cur = self.shallow(next);
+            if self.is_infer(cur) {
+                break;
+            }
+            out.push(cur);
+        }
+        out
+    }
+
     /// The edition of the crate whose body `bi` is.
     pub fn edition(&self, bi: usize) -> u16 {
         let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
@@ -295,7 +344,9 @@ impl Chk<'_> {
         if from_array {
             self.record_adj(node, Adj::Unsize);
         }
-        if pick.mode > 0 {
+        if pick.mode == 3 {
+            self.record_adj(node, Adj::MutToConst);
+        } else if pick.mode > 0 {
             self.record_adj(node, Adj::Borrow { mutable: pick.mode == 2 });
         } else if matches!(self.kind(last), tk::REF | tk::REF_MUT) {
             // A by-value pick on a reference receiver gets a `&*` / `&mut *` reborrow.

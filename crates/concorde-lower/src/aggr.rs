@@ -202,6 +202,9 @@ impl Fx<'_, '_, '_> {
             lit::FLOAT => {
                 let ty = tl.sc.ok_or("float literal type")?;
                 let f = f64::from_bits(val);
+                if self.is_f16(t) {
+                    return Ok(V::Sc(self.konst(TY_I16, crate::half::f16_bits(f) as u64), TY_I16));
+                }
                 Ok(V::Sc(self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }), ty))
             }
             lit::STR | lit::BYTESTR | lit::CSTR => {

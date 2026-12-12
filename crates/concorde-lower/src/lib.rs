@@ -28,6 +28,7 @@ pub mod expr_ctl;
 pub mod expr_ops;
 pub mod fmt;
 pub mod fx;
+pub mod half;
 pub mod inst;
 pub mod interp;
 pub mod intrinsics;

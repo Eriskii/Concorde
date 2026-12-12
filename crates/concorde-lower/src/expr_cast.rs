@@ -169,6 +169,17 @@ impl Fx<'_, '_, '_> {
             let p = self.fn_item_ptr(st)?;
             return Ok(V::Sc(p, TY_PTR));
         }
+        if self.is_f16(st) || self.is_f16(tt) {
+            return self.cast_f16(v, st, tt);
+        }
+        self.num_cast(v, st, tt)
+    }
+
+    /// `v as tt` between integers and floats (`f32`, `f64`).
+    pub fn num_cast(&mut self, v: V, st: u32, tt: u32) -> R<V> {
+        if st == tt {
+            return Ok(v);
+        }
         let (sfl, tfl) = (self.tfloat(st), self.tfloat(tt));
         let sint = self.tint(st);
         let tint = self.tint(tt);

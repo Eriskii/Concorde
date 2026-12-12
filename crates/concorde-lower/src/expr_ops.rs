@@ -40,8 +40,16 @@ impl Fx<'_, '_, '_> {
         int_info(kd, e)
     }
 
+    /// The IR type of `f32` and `f64` (`f16` is `half.rs`'s; `f128` has no arithmetic here).
     pub fn tfloat(&mut self, t: u32) -> Option<u8> {
-        if self.cx.tkind(t) == tk::FLOAT { Some(if self.cx.ent(t)[1] == 1 { TY_F32 } else { TY_F64 }) } else { None }
+        if self.cx.tkind(t) != tk::FLOAT {
+            return None;
+        }
+        match self.cx.ent(t)[1] {
+            1 => Some(TY_F32),
+            2 => Some(TY_F64),
+            _ => None,
+        }
     }
 
     pub fn int_conv(&mut self, s: Slot, from: u8, to: u8, signed: bool) -> Slot {
@@ -80,6 +88,9 @@ impl Fx<'_, '_, '_> {
         }
         let (v, t) = self.expr_t(self.kids(n)[0])?;
         if op == k::U_NEG {
+            if self.is_f16(t) {
+                return self.neg_f16(v);
+            }
             if let Some(fty) = self.tfloat(t) {
                 let a = self.sc(v, fty)?;
                 let d = self.tmp(fty);
@@ -132,6 +143,9 @@ impl Fx<'_, '_, '_> {
 
     /// `l op r` on two scalars of the same type (the shift's right operand has its own type).
     pub fn arith(&mut self, op: u32, lt: u32, l: Slot, rt: u32, r: Slot) -> R<V> {
+        if self.is_f16(lt) {
+            return self.arith_f16(op, l, r);
+        }
         if let Some(fty) = self.tfloat(lt) {
             let code = match op {
                 k::B_ADD => OP_FADD,
@@ -248,6 +262,10 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn compare(&mut self, op: u32, t: u32, l: Slot, r: Slot) -> R<V> {
+        if self.is_f16(t) {
+            let (a, b) = (self.half_to(l, TY_F32), self.half_to(r, TY_F32));
+            return self.compare(op, concorde_ty::consts::ty::FLOAT0 + 1, a, b);
+        }
         let d = self.tmp(TY_I8);
         if let Some(fty) = self.tfloat(t) {
             let code = match op {

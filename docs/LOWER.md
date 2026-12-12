@@ -180,7 +180,10 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   `catch_fn(data, exception)`; the result is 1 there, else 0. `std::panic::catch_unwind`, `lang_start`'s catch of `main`
   (exit status 101) and spawned threads (`join` returns `Err`) go through it.
 - **The panic runtime**: `__rust_start_panic` and `__rust_panic_cleanup` (declared `extern` by std) call `panic_unwind`'s
-  definitions, `__rust_drop_panic` and `__rust_foreign_exception` std's (`internal_symbol`).
+  definitions, `__rust_drop_panic` and `__rust_foreign_exception` std's (`internal_symbol`). With `-C panic=abort`
+  (`Env::panic_abort`; the user crate then has `cfg(panic = "abort")`) they call `panic_abort`'s, whose
+  `__rust_start_panic` calls std's `__rust_abort`: the hook prints the message, then the process aborts (SIGABRT)
+  without unwinding.
 - **Evaluated arguments** (`eval_args`): while a call's later arguments are evaluated, each earlier one that is a
   value with drop glue is a drop entry (always initialized: a constant 1 is its flag), so `take(D(1), fail())` drops
   `D(1)` and `x.with(fail())` the moved `x`, as rustc drops evaluated operands; the call takes them. Fn, method, closure,
@@ -539,6 +542,73 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   rerun. Skipped as `GPU_TRIPPED`. The 91 decided outcomes are merged into `m4-base`; the other 499 keep their
   earlier outcomes, so the fixes of rules 25-30 are not yet reflected in the count (13 `<*mut T>::cast` stubs in
   the summary are such stale outcomes).
+
+### M4 sweep of 2026-12-12 ("sweep")
+
+- **The two `GPU_TRIPPED` cases** were built alone, the tripwire checked before and after each (no trip):
+  `pattern/match-struct-var-having-boxed-field.rs` failed in the checker after 0.39 s (box field patterns, fixed
+  below); `binding/pat-ranges.rs` crashed the compiler after 0.09 s with SIGSEGV in `concorde_front::splice`. The
+  splice wrote 4,285,536 rows into columns of 2,947,420 (the arena's subtree sizes of that file overlap, so a run copies
+  nodes twice): heap corruption, which explains the earlier "build failed without an error line" and plausibly the
+  5 s GPU wait. The splice now stops with an internal error at that check (the cause in the front is open). The skip
+  list is empty; the three full sweeps below ran without a watchdog trip (wait-abort 60 s).
+- **Sweep changes** (`concorde-testkit`): unwinding cases are attempted (`needs-unwind`, `catch_unwind`: 104 cases, 87
+  attempted, 44 passed in round 1); `-C panic=abort` goes to the driver (it has the flag now); the standard
+  library's source directory is masked in compared output (`/rustc/<commit>/library/` and the `rust-src` copy are
+  both `$STD/`: which one rustc prints depends on the machine and on where rustc generated the code).
+- **Round 1** (main 8e4bb56, 15:46-16:10, three other agents on the machine): 2,495 pass of 3,411 counted (73.15%),
+  155 skipped, 3,256 attempted (76.63%). Build errors 519, stubs reached 58, crashes 49, wrong exit 115, wrong stdout
+  8, wrong panic lines 8, run timeouts 4. Build wall time median 307 ms.
+- **Fixed in round 1** (regression programs `tests/m4/f17`-`f23`, rules 63-66 in `TYPES.md`):
+  - the user crate's name is rustc's (`-` as `_`: `type_name`, `module_path!`), `file!` names the user's files as
+    given on the command line (was the canonical path; `#[track_caller]` tests compare it with `Location::file`);
+  - virtual calls: a smart-pointer receiver (`self: Box<Self>`, `Rc<Self>`) passes the data pointer
+    (`dyn_receiver`); `&22` unsizes to `&dyn Tr` (rule 63: the class variable was unified with the object type, no
+    `Unsize` was recorded, a thin pointer was stored as a fat one: a garbage vtable); vtable segments by trait ref
+    (rule 64: `trait A: PartialEq<Foo> + PartialEq<Bar>`, and a generic supertrait's impls were resolved without
+    their arguments: null slots);
+  - nested obligations (rule 65): `Vec<usize> == [0, 1, 2]` decided the literals as `i32` (25 stubs of
+    `SlicePartialEq` / `SpecArrayEq` for mismatched element types);
+  - box patterns (rule 66, and `BOX_STEP` move paths), `FnPtr::addr`, `variant_count`, `discriminant_value` of a
+    non-enum.
+- **Round 2** (with drops' merge, 16:38-17:15): 2,616 pass (76.69%), 80.34% of 3,256 attempted.
+- **Fixed in round 2**: `extern crate test` (libtest, getopts and `rustc_std_workspace_std` are loaded when the program
+  names it: `LoadOptions::test`) and `extern crate libc` (the std graph's), 22 of 28 cases pass; `-C panic=abort`
+  (`cfg(panic = "abort")`, `panic_abort::__rust_start_panic`, which calls std's `__rust_abort`), 3 of 4; discriminant
+  expressions with casts, `!`, integer limits and other variants (`concorde_ty::const_expr`, `module_const`), 4 cases.
+  The reruns of the touched cases made it 2,646.
+- **Round 3** (with complete2's and resfix's merge, eb37745 + the fixes above, 17:20-17:58): **2,684 pass of 3,411
+  counted (78.69%)**, 152 skipped, 3,259 attempted (82.36%). Build errors 440, wrong exit 78, stubs reached 26,
+  crashes 22, wrong stdout 7, run timeouts 2. Build wall time median 268 ms (3,260 builds, 1,152 s summed). Results:
+  `corpus/results/m4-2026-12-12-r3.*` (round 1: `m4-2026-12-12`, round 2: `m4-2026-12-12-r2`).
+- **The 727 failures of round 3 by root cause** (owner in brackets):
+
+  | cases | root cause |
+  | ----- | ---------- |
+  | 127 | [checker/solver: complete] constructs it does not type and inference leftovers: method probe gaps 27, associated bindings of `dyn` 15, `for<'a>` binders 14, unresolved paths 12, `layout of _` (an inference variable left) 11, solver panics 5, `yeet` 4, ... |
+  | 96 | [checker + lowering, unowned] coroutines and async: `yield` 39, `async` blocks, fns and closures, `.await`, `gen` |
+  | 63 | wrong results without a common cause (one or two each: `type_name` of nested items, float literal rounding, CRLF in string literals, `ub_checks`, deref counts of overloaded autoderef, ...) |
+  | 59 | [lowering] other unsupported constructs, one or two each (zero-sized scalars, unbound locals, `..` in assignees, missing stencils, ...) |
+  | 47 | [lowering/ceval] consts: promotion of references, statics by value, const heap allocation, generic const expressions, array lengths over 32 bits (`[u8; 1 << 32]` sized 0) |
+  | 32 | [expand: complete] unexpanded macros and `STMT_MACRO`, `${count}` / `${len}` metavariable expressions, hygiene, `stringify!` spacing |
+  | 21 | [front + checker] fn delegation (`reuse`): no `main` |
+  | 14 | [lowering] crashes: `dyn`/slice tails in DSTs (`dst/`), SIMD, `ThinBox` (`<_ as Pointee>::Metadata` rigid) |
+  | 14 | [front] items lost so no `main` (min_generic_const_args, associated const bindings, `use .. as main`) |
+  | 13 | [codegen: strip] frame slot out of direct reach |
+  | 13 | [checker + lowering] `builtin # offset_of` (its arguments are an unparsed token tree) |
+  | 13 | [checker] `splat` (tuple splatting) |
+  | 12 | [drops] drop order and temporaries (`drop/` let chains, if-let guards, `super let` tails, or-patterns, `let else`) |
+  | 12 | [checker + lowering] explicit tail calls (`become`) |
+  | 10 | [front] contracts' internal machinery: no `main` |
+  | 9 | [lowering] `try_as_dyn`: the intrinsics `type_id_vtable`, `type_of`, `size_of_type_id` |
+  | 8 | [lowering + merge] trait upcasting (`&dyn Sub` to `&dyn Super`): the vtable of a `dyn` type as another `dyn` has null slots; a fix needs a vtable that points at its supertraits' vtables, and the shard merge refuses a data item that points at another new one |
+  | 7 | [front] externally implementable items (`eii`) |
+  | 5 | inline `asm!` (unowned) |
+
+  Drop-order cases for "drops": `drop/drop-order-comparisons-let-chains`, `drop/drop-trait-enum` (timeout),
+  `drop/if-let-guards#e2021`, `#e2024`, `drop/issue-23338-ensure-param-drop-order`, `drop/issue-23611-enum-swap-in-drop`
+  (crash), `drop/issue-90752-raw-ptr-shenanigans`, `drop/move-closure-drop-on-unwind`, `drop/or-pattern-drop-order`,
+  `drop/super-let-tail-expr-drop-order#e2021`, `#e2024`, `let-else/let-else-drop-order`.
 
 ## Intrinsics, shims and runtime pieces
 

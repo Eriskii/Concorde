@@ -8,7 +8,7 @@ use crate::inst::{Key, kind};
 use concorde_check::ast::k;
 use concorde_codegen::ir::{ModuleBuf, RelocTarget, Slot};
 use concorde_codegen::opcodes::*;
-use concorde_ty::consts::{pk, tk};
+use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::Instance;
 use concorde_ty::solve_cpu::tcx::dyn_parts;
 
@@ -29,16 +29,6 @@ impl Cx<'_> {
         if def as usize >= self.w.defs.len() { Key { kind: kind::CLOSURE, def, args } } else { Key::item(def, args) }
     }
 
-    fn supers(&self, t: u32) -> Vec<u32> {
-        self.w
-            .preds_of(t)
-            .iter()
-            .filter(|p| p.kind == pk::TRAIT && !p.neg && p.tags & pk::TAG_SUPER != 0)
-            .map(|p| p.b)
-            .filter(|&s| !matches!(self.w.lk(s), 1..=3))
-            .collect()
-    }
-
     /// The vtable of `t` as `dynty` (drop glue, size, align, methods in rustc's slot order), in the data image.
     pub fn vtable(&mut self, m: &mut ModuleBuf, t: u32, dynty: u32) -> R<u32> {
         if let Some(&o) = self.vtables.get(&(t, dynty)) {
@@ -49,12 +39,15 @@ impl Cx<'_> {
         let l = self.list(dl);
         let parts = dyn_parts(&l);
         let principal = parts.principal;
-        let targs: Vec<u32> = l[parts.args.clone()].to_vec();
-        // `dyn Send` (auto traits only) has no principal: drop, size and align.
-        let mut traits = if principal == u32::MAX || principal == 0 { vec![] } else { vec![principal] };
+        let mut pargs = vec![dynty];
+        pargs.extend_from_slice(&l[parts.args.clone()]);
+        // The principal and its supertraits as trait refs, `Self` first (`trait A: PartialEq<Foo> + PartialEq<Bar>`
+        // has a segment for each); `dyn Send` (auto traits only) has no principal: drop, size and align.
+        let mut traits = if principal == u32::MAX || principal == 0 { vec![] } else { vec![(principal, pargs)] };
         let mut i = 0;
         while i < traits.len() {
-            for s in self.supers(traits[i]) {
+            let (tr, args) = traits[i].clone();
+            for s in self.lc.tcx.solver.super_refs(tr, &args) {
                 if !traits.contains(&s) {
                     traits.push(s);
                 }
@@ -62,12 +55,9 @@ impl Cx<'_> {
             i += 1;
         }
         let mut entries: Vec<(u32, Option<Key>)> = vec![];
-        for (ti, &tr) in traits.iter().enumerate() {
-            let extra: &[u32] = if ti == 0 { &targs } else { &[] };
-            let mut dargs = vec![dynty];
-            dargs.extend_from_slice(extra);
-            let mut cargs = vec![t];
-            cargs.extend_from_slice(extra);
+        for (tr, dargs) in traits {
+            let mut cargs = dargs.clone();
+            cargs[0] = t;
             for &meth in self.w.trait_fns.get(&tr).cloned().unwrap_or_default().iter() {
                 let Instance::Virtual { slot, .. } = self.lc.tcx.solver.resolve_instance(meth, &dargs, 0) else {
                     continue;

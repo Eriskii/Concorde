@@ -106,7 +106,14 @@ impl Loader {
         for (i, spec) in STD_GRAPH.iter().enumerate() {
             crates.push(std_crate_row(spec));
             crate_cfg.push(CfgSet::for_std_crate(spec));
-            if opts.std && (spec.default || opts.proc_macro) {
+            let wanted = if graph::PROC_MACRO_CRATES.contains(&spec.name) {
+                opts.proc_macro
+            } else if graph::TEST_CRATES.contains(&spec.name) {
+                opts.test
+            } else {
+                spec.default
+            };
+            if opts.std && wanted {
                 roots.push((i as u16, opts.library.join(spec.root)));
             }
         }
@@ -117,7 +124,9 @@ impl Loader {
                 user: true,
                 root_file: NONE,
                 root_module: NONE,
-                deps: ["alloc", "compiler_builtins", "core", "panic_unwind", "proc_macro", "std"]
+                // The sysroot crates an `extern crate` may name (`libc` and `test` with `rustc_private` / `test`); a
+                // crate that is not loaded is left out.
+                deps: ["alloc", "compiler_builtins", "core", "libc", "panic_unwind", "proc_macro", "std", "test"]
                     .iter()
                     .map(|n| (n.to_string(), graph::crate_id(n).unwrap()))
                     .collect(),

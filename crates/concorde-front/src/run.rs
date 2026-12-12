@@ -20,6 +20,10 @@ pub struct Options {
     /// `<sysroot>/lib/rustlib/src/rust/library`.
     pub library: PathBuf,
     pub user: Option<UserCrate>,
+    /// The user crate's root file as named on the command line (`file!`), when it differs from `user`'s `root`.
+    pub user_given: Option<String>,
+    /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`.
+    pub test: bool,
     /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
     /// tests only.
     pub lazy: bool,
@@ -44,6 +48,8 @@ impl Options {
         Options {
             library: library.into(),
             user: None,
+            user_given: None,
+            test: false,
             lazy: false,
             bodies: false,
             defer_body_paths: false,
@@ -192,6 +198,7 @@ pub fn run_with<R: Send>(
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
     lo.lazy = opts.lazy;
+    lo.test = opts.test;
     let mut ld = loader.load(lo)?;
     tm.load = ms(t);
     drop(span);
@@ -219,6 +226,7 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: adapt");
     let map = CrateMap::new(&ld);
     let mut ex = adapt::expander(&mut ld, &map);
+    ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
     // the columns before it). `CONCORDE_FRONT_ROOM=0` leaves it out.

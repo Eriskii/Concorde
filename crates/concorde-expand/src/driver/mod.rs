@@ -160,6 +160,9 @@ pub struct Expander {
     pub(crate) body_pending: Vec<u32>,
     /// Loaded files by start offset (for positions and `include!`).
     pub files: Vec<FileMeta>,
+    /// The user crate's root file as loaded (canonical) and as named on the command line: `file!` shows the user's
+    /// files the way rustc does, by the name given (`display_path`).
+    pub user_root: Option<(std::path::PathBuf, String)>,
     root_crate: HashMap<u32, u16>,
     by_name: HashMap<u32, Vec<u32>>,
     exports: HashMap<(u16, u32), u32>,
@@ -226,6 +229,7 @@ impl Expander {
             body_root: Default::default(),
             body_pending: vec![],
             files: vec![],
+            user_root: None,
             root_crate,
             by_name: HashMap::new(),
             exports: HashMap::new(),

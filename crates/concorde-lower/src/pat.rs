@@ -261,6 +261,10 @@ impl Fx<'_, '_, '_> {
                 Ok(())
             }
             k::PAT_SLICE => self.test_slice(pat, pl, ty, fail),
+            k::PAT_BOX => {
+                let (bp, inner) = self.box_deref(pl, ty)?;
+                self.test_pat(self.kids(pat)[0], bp, inner, fail)
+            }
             k::PAT_OR => {
                 // Which alternative matched, for `bind_pat` (only when one binds something).
                 let sel = self.pat_binds(pat).then(|| self.b.slot(TY_I64));

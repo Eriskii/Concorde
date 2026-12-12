@@ -551,7 +551,6 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    candidate without nested obligations: `<T as DiscriminantKind>::Discriminant: Hash`); a projection selected that
    way takes the bound's binding or a supertrait's (`type D: DInt<H = Self>`, `Int: BitAnd<Output = Self>`), else it
    is rigid.
-
 Since complete's third round ("complete2", 2026-12-12):
 
 45. Solver: **an enum's `DiscriminantKind::Discriminant` is its `repr` integer** (`builtin.rs`, `builtin_proj`;
@@ -646,6 +645,31 @@ From agent drops' reports (tests/ui sweep):
    `tuple_expected`; rustc's `check_expr_array` hint): in `[("a", f as fn()), ("b", g)]` the tuple's `g` is a
    coercion site and reifies (it stayed a zero-sized fn item, and calling it crashed).
    M4 `f15_fnref_rest_tuples`.
+
+Since the tests/ui sweep's fixes ("sweep", 2026-12-12; M4 `f18`-`f20`):
+
+63. **A literal unsizes to `dyn`** (`fire_basic.rs`, `fire_coerce`, `is_lit_var`; 2026-12-12, "sweep"): `&22` (or
+   `*const {float}`) against `&dyn Tr` is an unsizing coercion: a literal's class variable is never an object type,
+   so the reference coercion no longer unifies it with the target (`heads_compatible` lets a variable through), and
+   the object's trait goes in as the obligation (`unsize_hint`). The unification had failed silently, so no `Unsize`
+   was recorded and the thin pointer was stored as a fat one (a garbage vtable: `let a: &dyn Foo = &22` crashed).
+64. **Solver: vtable slots by trait ref** (`solve_cpu/resolve.rs`, `vtable_slot`, `super_refs`): a supertrait named
+   with other arguments is another segment (`trait A: PartialEq<Foo> + PartialEq<Bar>`, rustc's segments are trait
+   refs), and the slot of `<dyn A as PartialEq<Bar>>::eq` is in the segment whose arguments match. The lowerer builds
+   the vtable over the same refs (`dynobj.rs`, `vtable`): each impl is resolved with the segment's arguments (they
+   were left out, so a generic supertrait's slots were null).
+65. **Nested obligations** (`fire.rs`, `nested_obligations`; `fire_oblig.rs` sets `register_nested`): when a registered
+   obligation selects an impl, the impl's where-clauses with the impl's arguments become obligations of the body if
+   they still hold inference variables, as rustc's fulfillment registers them. `Vec<?T>: PartialEq<&[usize]>` selects
+   `impl PartialEq<&[U]> for Vec<T, A> where T: PartialEq<U>`; `?T: PartialEq<usize>` then waits and decides a
+   literal's variable (`{integer}` against `usize`), which fell back to `i32` (`assert_eq!(v, [0, 1, 2])` with a
+   `Vec<usize>` reached `SlicePartialEq<i32> for usize`, which no impl provides: a stub). Oracle 99.31% / 328 semantic
+   -> 99.33% / 303 (10,706 compared).
+66. **Box patterns** (`gen_pat.rs`, `fire_pat.rs`; `box_patterns`): `box p` peels references like the other
+   non-reference patterns (rustc's `AdjustMode::Peel`), waits for the matched type, which must be a `Box<T>`, and
+   relates `p` to `T` in the same binding mode (was unsupported). The lowerer tests and binds `p` in the box's
+   contents (`box_deref`); a by-value binding moves out of them and clears the scrutinee's flag like any partial move
+   by a pattern.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

@@ -19,7 +19,7 @@ impl Chk<'_> {
                 self.unify(t, pe);
             }
             k::PAT_REST => {}
-            k::PAT_MACRO | k::PAT_BOX | k::PAT_CONST => self.unsupported(bi, "pattern kind"),
+            k::PAT_MACRO | k::PAT_CONST => self.unsupported(bi, "pattern kind"),
             _ => self.item(pk::PAT, bi, g),
         }
     }

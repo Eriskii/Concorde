@@ -283,6 +283,13 @@ impl Fx<'_, '_, '_> {
                     self.scan_pat(a, ty, path, out);
                 }
             }
+            k::PAT_BOX => {
+                if let Some(inner) = self.cx.box_inner(ty) {
+                    path.push(BOX_STEP);
+                    self.scan_pat(self.kids(pat)[0], inner, path, out);
+                    path.pop();
+                }
+            }
             k::PAT_IDENT if self.tb.body.res[pat as usize] == 0 => {
                 if self.binding_mode(pat, ty).is_ok_and(|m| m == 0) && self.cx.needs_drop(ty) {
                     out.push(path.clone());

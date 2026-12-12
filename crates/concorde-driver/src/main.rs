@@ -184,6 +184,9 @@ fn main() {
         out: String::new(),
         timings: args.iter().any(|a| a == "--timings"),
         dump_ir: args.iter().any(|a| a == "--dump-ir"),
+        // rustc's `-C panic=abort` (`-Cpanic=abort`).
+        panic_abort: args.iter().any(|a| a == "-Cpanic=abort")
+            || args.windows(2).any(|w| w[0] == "-C" && w[1] == "panic=abort"),
         keep_going: false,
         edition,
         cfgs,

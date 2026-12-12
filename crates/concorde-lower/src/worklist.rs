@@ -343,6 +343,7 @@ pub fn lower_all<'a>(
         user_krate: env.user_krate,
         small_reserve: 0,
         user_file: env.user_file,
+        panic_abort: env.panic_abort,
         panic_handler: None,
         tc: FxMap::default(),
         impl_trait: FxMap::default(),

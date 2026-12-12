@@ -226,7 +226,7 @@ impl Fx<'_, '_, '_> {
         fx.begin_body();
         // A `FnOnce` closure owns its by-value captures.
         if cl.kind == 2 {
-            fx.own_captures(&cl, env_ptr, &offs)?;
+            fx.own_captures(&cl, env_ptr, &offs, false)?;
         }
         let kids = fx.kids(node);
         let params: Vec<u32> = kids.iter().copied().filter(|&c| fx.nk(c) == k::PARAM).collect();
@@ -253,9 +253,18 @@ impl Fx<'_, '_, '_> {
     /// The by-value captures that need drop become drop entries of the body's outermost scope, their flags set (a
     /// `FnOnce` closure's body, a coroutine's): the body drops them at its end unless it moves them out. Returns the
     /// entries.
-    pub fn own_captures(&mut self, cl: &concorde_check::typed::ClosT, env_ptr: Slot, offs: &[u32]) -> R<Vec<DropEnt>> {
+    /// `rev`: the entries are made last capture first, so they are dropped in capture order (a coroutine's upvars).
+    pub fn own_captures(
+        &mut self,
+        cl: &concorde_check::typed::ClosT,
+        env_ptr: Slot,
+        offs: &[u32],
+        rev: bool,
+    ) -> R<Vec<DropEnt>> {
         let mut ents = vec![];
-        for (i, cap) in cl.caps.iter().enumerate() {
+        let order: Vec<usize> = if rev { (0..cl.caps.len()).rev().collect() } else { (0..cl.caps.len()).collect() };
+        for i in order {
+            let cap = &cl.caps[i];
             if cap.kind != VALUE {
                 continue;
             }

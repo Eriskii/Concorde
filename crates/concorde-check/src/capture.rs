@@ -4,11 +4,11 @@
 //! read off them (by value: `FnOnce`, mutable: `FnMut`), `move` / by-value / `Drop` adjustments are applied, and the
 //! places are reduced to the minimal set (ancestors absorb descendants, kinds merge by maximum).
 
-use crate::ast::k;
+use crate::ast::{NONE, k};
 use crate::capture_place::*;
 use crate::capture_use::Vis;
 use crate::cx::Chk;
-use concorde_ty::consts::tk;
+use concorde_ty::consts::{UNSET, tk, ty};
 use concorde_ty::solve_cpu::Status;
 
 #[derive(Clone, Debug)]
@@ -86,12 +86,35 @@ impl<'w> Chk<'w> {
             }
             v.evs
         };
+        let mut evs = evs;
+        // The body of an `async fn` / `gen fn` moves every parameter in, used or not (rustc's `let p = p;`).
+        if b.kind[n as usize] == k::E_BLOCK && b.parent[n as usize] == 0 && b.kind[0] == k::FN {
+            evs.extend(self.param_moves(bi));
+        }
         let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs);
         let g = self.bi[bi].base + n;
         if let Some(&e) = self.cl_expected.get(&g) {
             info.kind = e;
         }
         self.cl_info.insert(g, info);
+    }
+
+    /// A by-value use of every binding of the fn's parameters.
+    fn param_moves(&mut self, bi: usize) -> Vec<(Place, u8)> {
+        let b = self.bodies[bi];
+        let Some(ps) = b.first_of(0, k::PARAMS) else { return vec![] };
+        let mut out = vec![];
+        for n in ps + 1..b.end(ps) {
+            let kd = b.kind[n as usize];
+            if kd != k::SELF_PARAM && (kd != k::PAT_IDENT || b.alias[n as usize] != NONE) {
+                continue;
+            }
+            let name = if kd == k::SELF_PARAM { concorde_lex::sym::KW_SELF_LOWER } else { b.payload[n as usize] };
+            let t = self.ty[(self.bi[bi].base + n) as usize];
+            let t = if t == UNSET { ty::ERROR } else { self.resolve(t) };
+            out.push((Place { var: n, name, base_ty: t, projs: vec![] }, VALUE));
+        }
+        out
     }
 
     fn truncate_place(&self, p: &mut Place, kd: &mut u8, len: usize) {

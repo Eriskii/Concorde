@@ -223,8 +223,14 @@ impl Fx<'_, '_, '_> {
         fx.b.imm(OP_ADDI, TY_I64, stor, env, stor_off);
         fx.b.br(dispatch);
         fx.b.place(start);
-        // The body owns its by-value captures: it drops them at its end, or a drop of the coroutine does.
-        let ents = fx.own_captures(&cl, env, &offs)?;
+        // The body owns its by-value captures: it drops them at its end (after its locals, in capture order), or a
+        // drop of the coroutine does. An `async fn`'s parameters are locals of its body (`let p = p;`): dropped last
+        // first; unresumed, a coroutine drops its captures in order.
+        let fn_body = fx.nk(node) == k::E_BLOCK && fx.tb.body.parent[node as usize] == 0;
+        let mut ents = fx.own_captures(&cl, env, &offs, !fn_body)?;
+        if !fn_body {
+            ents.reverse();
+        }
         fx.cf_mut().start_ents = ents;
         let body = if fx.nk(node) == k::E_CLOSURE {
             // The first resume argument binds the parameter (a copy: the parameter is the next resume's).
@@ -524,9 +530,7 @@ impl Fx<'_, '_, '_> {
         for e in &ents {
             self.b.copy(TY_I8, e.flag, one);
         }
-        let mut start_live = ents;
-        start_live.reverse();
-        self.coro_drop_path(start_live)?;
+        self.coro_drop_path(ents)?;
         for (i, &d) in drops.iter().enumerate() {
             self.b.place(d);
             self.coro_snapshot(false);

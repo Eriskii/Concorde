@@ -423,7 +423,10 @@ impl Chk<'_> {
             | k::DELIM
             | k::PATH_SEG => {}
             k::E_MACRO => self.unsupported(bi, "unexpanded macro"),
-            _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) || kd == k::TRAIT_BOUND || kd == k::CONST_ARG => {}
+            _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd)
+                || kd == k::TRAIT_BOUND
+                || kd == k::CONST_ARG
+                || kd == k::ASSOC_BINDING => {}
             _ => self.unsupported(bi, k::kind_name(kd)),
         }
     }

@@ -393,6 +393,8 @@ impl Fx<'_, '_, '_> {
             }
             Instance::Virtual { slot, .. } => {
                 let (recv, rt) = *vals.first().ok_or("virtual call without a receiver")?;
+                // `self: Pin<&mut Self>` (a struct around the pointer): the pointer.
+                let (recv, rt) = self.unwrap_newtype(recv, rt)?;
                 let (d, m) = self.ptr_parts(recv, rt)?;
                 let vt = m.ok_or("virtual call on a thin pointer")?;
                 let fp = self.vtable_fn(vt, slot);
@@ -406,6 +408,35 @@ impl Fx<'_, '_, '_> {
                 Err(format!("cannot resolve {} <{}> ({st:?}, {why:?})", self.cx.path(def), a.join(", ")))
             }
         }
+    }
+
+    /// The field of a struct with one field that is not zero-sized (`Pin<P>`), repeatedly; other values as they are.
+    pub fn unwrap_newtype(&mut self, v: V, t: u32) -> R<(V, u32)> {
+        let (mut v, mut t) = (v, t);
+        for _ in 0..4 {
+            if self.cx.tkind(t) != tk::ADT || self.cx.box_inner(t).is_some() || self.cx.is_fat(t) {
+                break;
+            }
+            let concorde_layout::tycx::Kind::Adt(a) = self.cx.kind_of(t) else { break };
+            if a.kind != concorde_layout::tycx::AdtKind::Struct || a.variants.len() != 1 {
+                break;
+            }
+            let fs = self.field_tys(t, 0)?;
+            let mut nz = vec![];
+            for (i, &f) in fs.iter().enumerate() {
+                if self.tl(f)?.size != 0 {
+                    nz.push(i);
+                }
+            }
+            let [i] = nz[..] else { break };
+            let tl = self.tl(t)?;
+            let p = self.v_place(v, &tl);
+            let fp = self.field_pl(p, t, 0, i)?;
+            let ftl = self.tl(fs[i])?;
+            v = self.load_v(fp, &ftl);
+            t = fs[i];
+        }
+        Ok((v, t))
     }
 
     fn shim_call(&mut self, method: u32, args: &[u32], builtin: &str, vals: Vec<(V, u32)>, ret: u32) -> R<V> {

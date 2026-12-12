@@ -97,7 +97,28 @@ impl Chk<'_> {
             None => {
                 self.item(pk::BLOCK, bi, self.g(bi, n));
                 if coro.is_some() {
-                    self.pend.last_mut().unwrap().a = t;
+                    // The block's own `()` or `!` coerces to the return type (a `return` may have decided it), at
+                    // its last statement.
+                    let last = stmts.iter().rev().find(|&&s| b.kind[s as usize] != k::STMT_LET).map(|&s| b.kids(s)[0]);
+                    match last {
+                        Some(e) => {
+                            let bv = self.fresh();
+                            self.pend.last_mut().unwrap().a = bv;
+                            let ge = self.g(bi, e);
+                            self.push(Pending {
+                                kind: pk::COERCE,
+                                body: bi as u32,
+                                node: ge,
+                                a: bv,
+                                b: t,
+                                c: 1,
+                                seen: 0,
+                                alive: true,
+                            });
+                            self.stats.created[pk::COERCE as usize] += 1;
+                        }
+                        None => self.pend.last_mut().unwrap().a = t,
+                    }
                 }
             }
         }

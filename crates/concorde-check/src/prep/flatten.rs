@@ -333,8 +333,15 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
         }
         f.b.size[pn as usize] = f.b.len() as u32 - pn;
     }
+    let body = f.b.len() as u32;
     f.emit(root as usize, 0);
     f.b.size[0] = f.b.len() as u32;
+    // The body of an `async fn` (a `gen fn`) is an `async move` (`gen move`) block: it moves the parameters in
+    // (`coroutine.rs`).
+    let fl = a.flags(fnode as usize) & (k::F_ASYNC | k::F_GEN);
+    if fl != 0 && (body as usize) < f.b.len() && f.b.kind[body as usize] == k::E_BLOCK {
+        f.b.flags[body as usize] |= fl | k::F_MOVE;
+    }
     Some(f.b)
 }
 

@@ -13,7 +13,10 @@ added to one side only (`tests/isa_sync.rs` also checks that the shader's `switc
 The same machine runs on the CPU (`src/cpu/`, for the device-boot window): header passes and body passes
 (`CpuParser::parse` / `parse_bodies`) produce the GPU's arena byte for byte, enforced by `tests/cpu_exact.rs`,
 `cpu_bodies.rs` and `cpu_errors.rs`. The one thing that differs is the owner record in a body table entry (`units[2]`),
-which names a record of the producing path's own pool.
+which names a record of the producing path's own pool. A CPU call relocates once, at its end, however many passes it
+runs (`parse_deep` = `parse` + `parse_all_bodies`): between passes the unparsed body leaves are found on the record pool
+the way `syn_deep_queue` finds them (a body record whose subtree by the relocation's formula, `S[tok_hi] - (S[tok_lo] +
+j)`, is 1), among the pass's own records and its seeds; `tests/cpu_deep.rs` checks every such table against the arena.
 
 ## Arena
 

@@ -159,6 +159,14 @@ type the oracle's mono items use. Add it.
 - **`format_args!`** (`fmt.rs`) builds 1.99's `fmt::Arguments`: a literal-only template is the `&'static str`
   representation; otherwise the byte template (pieces, `0xC0` placeholders with flags, width and precision, counts
   by index) and one `rt::Argument` per placeholder (a borrow plus `<T as Trait>::fmt`), then the `usize` counts.
+- **Anonymous consts in item types** (`concorde-check` `prep/anon.rs`, 2026-12-12): an array length or a const generic
+  argument that is an expression (`Simd<u8, { $size * $elems }>`, `[u64; TBLSIZE * 2]`, `Lru<T, MAPPINGS_CACHE_SIZE>`)
+  in a fn signature, field, type alias, associated type, const or static is made an anonymous const of the def (the
+  header lowering leaves `ERROR(const-expr)`): the type is walked in step with its syntax, each such const becomes
+  `[UNEVAL, def, 0, SIG_ANON | node << 2]` (a bare const item `[UNEVAL, item, 0, CONST_ITEM]`), its `CONST_ARG` /
+  `ARRAY_LEN` leaf is parsed and checked like a signature const and lowering evaluates it (`eval_consts`,
+  `fix_shapes`). 492 of them in std hello; they made core_simd's conversions and `to_bytes` and every `Simd` with a
+  computed length lowerable (about 600 functions). The value's type is always `usize` (every such const in std is).
 - **Compile-time consts for types** (`ceval.rs`, `interp.rs`): array lengths that name a const item, anonymous
   count expressions (`[x; size_of::<usize>()]`) and array lengths in signatures (`[u8; size_of::<Self>()]`) are
   evaluated by lowering the initializer (and its callees) into a scratch module and running it with a CPU IR
@@ -416,7 +424,25 @@ type the oracle's mono items use. Add it.
 - **SVE values** (`concorde-layout`, `scalable_type`): `#[rustc_scalable_vector]` types have no size in rustc; here a
   vector is 256 bytes (2048 bits, the largest vector length) and a predicate 32, a tuple of vectors its parts at
   multiples of 256, so a register stored and reloaded with `ZSt`/`ZLd` round-trips on any implementation. This machine
-  (M5 Pro) has SVE only in streaming mode, so an SVE intrinsic traps with SIGILL there, as rustc's build does.
+  (M5 Pro) has SVE only in streaming mode, so an SVE intrinsic traps with SIGILL there, as rustc's build does. The
+  generic intrinsics on them (`sve.rs`): `sve_tuple_create2..4`/`get`/`set` copy 256-byte parts; `simd_cast` between
+  vectors of one lane count extends inside the lanes' containers (`sxtb`/`uxtb`.. under `ptrue`; narrowing keeps the
+  low bits a truncating store reads, a copy); `simd_select` is `sel` on z or p registers. The lane count per 128 bits
+  comes from `#[rustc_scalable_vector(N)]` (`Repr::scalable_lanes`).
+- **Generic SIMD intrinsics lane by lane** (`simd.rs`, `simd_lanes.rs`): besides arithmetic, compares, shuffles and
+  reductions, the byte swaps and bit counts and saturating arithmetic go through the scalar lowering of each lane, the
+  float roundings, `sqrt`, `fma`, `fmax`/`fmin` through the same libm calls as the scalar intrinsics (f16 lanes widened
+  exactly, `half.rs`), `fabs` clears the sign bit, casts with float lanes are Rust's `as` per lane, `simd_bitmask`
+  packs the lanes' top bits. Float `reduce_max`/`min` use `fmax`/`fmin` (they compared float bits as integers).
+- **`f16`** (`half.rs`): values are their 16 bits (`prim_ir` maps `f16` to `I16`, not `F64`, which silently computed
+  garbage). Arithmetic and comparisons widen to `f32` and round back (correctly rounded for `+ - * / %`), casts use
+  `fcvt` through machine instructions (one rounding from `f64`), literals are rounded from the flat body's `f64`
+  (a decimal that needs more than `f64` to round to `f16` correctly would be double-rounded). `f128` has no float type
+  in lowering (it computed garbage as `F64`); its arithmetic is unsupported and named so.
+- **`i128`/`u128` intrinsics** (`wide_ops.rs`): with-overflow pairs and saturation from the wrapped result and an
+  overflow flag (as `wide.rs` checks them), shifts and rotations on halves, divisions through `__udivti3` & co, bit
+  counts and byte swaps from the halves; `i128 as f64` and back through compiler-rt's `__floattidf`/`__fixdfti` with
+  Rust's saturation (they read only the low 64 bits before).
 - **Atomics:** done in concorde-codegen (2026-12-09). LSE load/store/xchg/cas/fetch-ops for I8..I64, PTR and I128
   via `casp`, plus fences, with the memory ordering in `sub`. See `IR.md`.
 - **Thread-locals** (`thread_local!`, used by std for output capture, thread info and panic counts) need Mach-O

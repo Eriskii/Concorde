@@ -12,6 +12,7 @@
 pub mod adapt;
 pub mod bodies;
 pub mod cfgattr;
+mod chain;
 pub mod compat;
 pub mod early;
 pub mod inputs;

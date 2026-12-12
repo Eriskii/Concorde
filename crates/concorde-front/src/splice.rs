@@ -129,6 +129,9 @@ pub struct Merged {
     pub bodies: bool,
     /// The leaves (`FN_BODY`, `CONST_INIT`) a body was emitted under, ascending.
     pub body_leaves: Vec<u32>,
+    /// Type paths and trait bounds under those leaves and outside every item-free body subtree: a bound on the
+    /// records of the body resolver's header pass (`Resolved::body_heads_begin`).
+    pub head_cap: usize,
     /// New node of the definition of every `macro` (2.0, opaque) macro that was emitted (`inputs::ctx_tables`).
     pub opaque_defs: HashMap<u32, u32>,
 }
@@ -462,6 +465,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     let decls: Vec<Mutex<Vec<(u32, u32)>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
     let leaves: Vec<Mutex<Vec<u32>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
+    let head_cap = AtomicUsize::new(0);
     {
         let dst: [Dst<u32>; 8] = [
             Dst(cols.head.as_mut_slice().as_mut_ptr()),
@@ -478,7 +482,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
             .map(|&j| {
                 let (c, fi, b, slot, want_n) = (order[j].0, order[j].1, base[j], &decls[j], &counts[j]);
                 let leaf_slot = &leaves[j];
-                let cfg_attr = &cfg_attr;
+                let (cfg_attr, head_cap) = (&cfg_attr, &head_cap);
                 Box::new(move || {
                     let dst = dst;
                     let mut cx = emit(&shared, ld, fi);
@@ -489,6 +493,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
                         cfgattr::row(ex, c, *head, *tok_hi, payload, tok_lo, &mut st);
                     }
                     cfg_attr.lock().unwrap().add(&st);
+                    head_cap.fetch_add(head_paths(&cx.rows, &cx.leaves), Ordering::Relaxed);
                     for (j, r) in cx.rows.iter().enumerate() {
                         let at = b as usize + j;
                         // SAFETY: files cover disjoint ranges `[b, b + rows)` of the columns (sized by pass 1).
@@ -539,6 +544,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         cfg_attr,
         bodies,
         body_leaves,
+        head_cap: head_cap.into_inner(),
         opaque_defs,
     };
     // Crate ranges, roots, files, `mod name;` links.
@@ -560,6 +566,26 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         m.range.push((lo, end));
     }
     (m, cols)
+}
+
+/// The type paths and trait bounds of one file's rows that lie under one of its body `leaves` (ascending row numbers)
+/// and are not flagged `NOT_HEADER`: every record the header pass can write for the file's bodies is one of them (its
+/// walk visits the nodes of each body once and counts such nodes only).
+fn head_paths(rows: &[Row], leaves: &[u32]) -> usize {
+    use concorde_syntax::ast::{TRAIT_BOUND, TY_PATH};
+    let (mut n, mut next, mut end) = (0, 0, 0);
+    for (j, r) in rows.iter().enumerate() {
+        while next < leaves.len() && leaves[next] as usize <= j {
+            let l = leaves[next] as usize;
+            end = end.max(l + rows[l][2] as usize);
+            next += 1;
+        }
+        let kd = (r[0] & 0xFFFF) as u16;
+        if j < end && r[7] & flag::NOT_HEADER == 0 && (kd == TY_PATH || kd == TRAIT_BOUND) {
+            n += 1;
+        }
+    }
+    n
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {

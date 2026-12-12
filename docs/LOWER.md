@@ -599,8 +599,10 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
   below); `binding/pat-ranges.rs` crashed the compiler after 0.09 s with SIGSEGV in `concorde_front::splice`. The
   splice wrote 4,285,536 rows into columns of 2,947,420 (the arena's subtree sizes of that file overlap, so a run copies
   nodes twice): heap corruption, which explains the earlier "build failed without an error line" and plausibly the
-  5 s GPU wait. The splice now stops with an internal error at that check (the cause in the front is open). The skip
-  list is empty; the three full sweeps below ran without a watchdog trip (wait-abort 60 s).
+  5 s GPU wait. The splice now stops with an internal error at that check. The cause (agent "front3"): a parse error
+  the front never reported (`::NUM1 ... ::m::NUM2`, a range pattern with a global bound), whose unclosed nodes have
+  sizes 0 and -1; fixed in the grammar, every parse error now fails the build, and the splice checks that its rows
+  nest (`concorde-front/FRONT.md`, "front3"). The skip list is empty; the three full sweeps below ran without a watchdog trip (wait-abort 60 s).
 - **Sweep changes** (`concorde-testkit`): unwinding cases are attempted (`needs-unwind`, `catch_unwind`: 104 cases, 87
   attempted, 44 passed in round 1); `-C panic=abort` goes to the driver (it has the flag now); the standard
   library's source directory is masked in compared output (`/rustc/<commit>/library/` and the `rust-src` copy are
@@ -642,16 +644,16 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
   | 32 | [expand: complete] unexpanded macros and `STMT_MACRO`, `${count}` / `${len}` metavariable expressions, hygiene, `stringify!` spacing |
   | 21 | [front + checker] fn delegation (`reuse`): no `main` |
   | 14 | [lowering] crashes: `dyn`/slice tails in DSTs (`dst/`), SIMD, `ThinBox` (`<_ as Pointee>::Metadata` rigid) |
-  | 14 | [front] items lost so no `main` (min_generic_const_args, associated const bindings, `use .. as main`) |
+  | 14 | [front] items lost so no `main` (min_generic_const_args, associated const bindings, `use .. as main`) (front3: `type const` parses, 3 pass; the rest fail in the checker, see FRONT.md) |
   | 13 | [codegen: strip] frame slot out of direct reach |
   | 13 | [checker + lowering] `builtin # offset_of` (its arguments are an unparsed token tree) |
   | 13 | [checker] `splat` (tuple splatting) |
   | 12 | [drops] drop order and temporaries (`drop/` let chains, if-let guards, `super let` tails, or-patterns, `let else`) |
   | 12 | [checker + lowering] explicit tail calls (`become`) |
-  | 10 | [front] contracts' internal machinery: no `main` |
+  | 10 | [front] contracts' internal machinery: no `main` (front3: the clauses are skipped, 10 pass) |
   | 9 | [lowering] `try_as_dyn`: the intrinsics `type_id_vtable`, `type_of`, `size_of_type_id` |
   | 8 | [lowering + merge] trait upcasting (`&dyn Sub` to `&dyn Super`): the vtable of a `dyn` type as another `dyn` has null slots; a fix needs a vtable that points at its supertraits' vtables, and the shard merge refuses a data item that points at another new one |
-  | 7 | [front] externally implementable items (`eii`) |
+  | 7 | [front] externally implementable items (`eii`) (front3: `concorde-lower` `eii.rs`, 7 pass) |
   | 5 | inline `asm!` (unowned) |
 
   Drop-order cases for "drops": `drop/drop-order-comparisons-let-chains`, `drop/drop-trait-enum` (timeout),

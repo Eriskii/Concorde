@@ -202,6 +202,7 @@ pub fn run_with<R: Send>(
     let mut ld = loader.load(lo)?;
     tm.load = ms(t);
     drop(span);
+    load_syntax_errors(&ld)?;
 
     // The device exists by now (it was created while the loader ran). The splice's destination columns are allocated
     // at an upper bound and their pages faulted in on a helper thread during the expansion.
@@ -310,6 +311,7 @@ pub fn run_with<R: Send>(
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
     let header_types = ex.expand_header_types(&mut syn, 8)?;
+    syntax_errors(&ex)?;
     let unresolved_calls = ex.pending_calls();
     tm.expand = ms(t);
     drop(span);
@@ -323,6 +325,7 @@ pub fn run_with<R: Send>(
             .then_some((ld.n_tokens / 2, ld.n_nodes * 2));
         body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?);
         tm.bodies = ms(t);
+        syntax_errors(&ex)?;
     }
     drop(recycling);
 
@@ -359,7 +362,7 @@ pub fn run_with<R: Send>(
         let r = splice::splice(&ex, &ld, &map, cols);
         tm.splice = ms(t);
         r
-    });
+    })?;
     let cfg_attr = merged.cfg_attr;
     let tw = Instant::now();
     upload::par(early);
@@ -500,6 +503,47 @@ pub fn run_with<R: Send>(
         timings: tm,
     };
     Ok((front, side))
+}
+
+/// A parse error in a loaded file (`Loaded::diags`, none on the std graph) fails the build, as rustc's does: the file's
+/// arena would be spliced without what the error cut off.
+fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {
+    let Some(d) = ld.diags.first() else { return Ok(()) };
+    let f = d.file as usize;
+    let path = ld.files.get(f).map_or_else(|| "<unknown file>".into(), |r| r.path.display().to_string());
+    let at = match (ld.lo().get(d.token as usize), ld.file_start.get(f)) {
+        (Some(&lo), Some(&start)) if start <= lo => {
+            let text = &ld.src()[start as usize..lo as usize];
+            let line = 1 + text.iter().filter(|&&b| b == b'\n').count();
+            let col = 1 + text.iter().rev().take_while(|&&b| b != b'\n').count();
+            format!("{path}:{line}:{col}")
+        }
+        _ => path,
+    };
+    Err(more(format!("parse error: {} at {at}", d.message), ld.diags.len()))
+}
+
+/// A unit that fails to parse (an expansion's output or a body) leaves nodes whose subtree sizes are not consistent:
+/// splicing them would copy nodes twice or drop them (`binding/pat-ranges.rs` wrote 4.29M rows into columns of 2.95M,
+/// a body parsed as nothing ran an empty `main`), so any parse error fails the build, as rustc's does.
+fn syntax_errors(ex: &Expander) -> Result<(), String> {
+    let Some(e) = ex.syntax_errors.first() else { return Ok(()) };
+    let at = |tok: usize| match ex.locate(tok) {
+        Some((path, line, col)) => format!(" at {}:{line}:{col}", path.display()),
+        None => String::new(),
+    };
+    let first = match e.call {
+        // An output's tokens are the macro's: name the call.
+        c if c != concorde_expand::arena::NONE => {
+            format!("parse error in a macro's output: {}{}", e.message, at(ex.arena.tok_lo[c as usize] as usize))
+        }
+        _ => format!("parse error: {}{}", e.message, at(e.token as usize)),
+    };
+    Err(more(first, ex.syntax_errors.len()))
+}
+
+fn more(first: String, n: usize) -> String {
+    if n > 1 { format!("{first} (and {} more)", n - 1) } else { first }
 }
 
 /// The world but its Metal context (`World::into_parts`): held only to be freed.

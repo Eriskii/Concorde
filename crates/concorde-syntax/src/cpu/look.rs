@@ -202,7 +202,8 @@ impl<'a> View<'a> {
                 }
                 if cl >= c::LIT_INT as u32 && cl <= c::LIT_OTHER as u32 {
                     p += 1;
-                } else if cl == c::LT as u32 || self.in_set(SET_PATHSEG, cl) {
+                } else if cl == c::LT as u32 || cl == c::COLONCOLON as u32 || self.in_set(SET_PATHSEG, cl) {
+                    // A path bound, also a global one (`::NUM1 ..= ::m::NUM2`).
                     let q = self.path_end(p, end);
                     if q == p {
                         return false;

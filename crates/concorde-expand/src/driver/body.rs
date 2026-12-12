@@ -179,6 +179,7 @@ impl Expander {
         let lo = st.lo;
         for e in errors {
             let node = st.order.get(e.file).copied().unwrap_or(NONE);
+            self.syntax_errors.push(SyntaxError { token: e.token + lo as u32, call: NONE, message: e.message.clone() });
             self.diags.push(Diag {
                 node,
                 msg: format!("parse error in body: {} (token {})", e.message, e.token + lo as u32),

@@ -63,3 +63,76 @@ fn a_fragment_must_consume_all_its_tokens() {
     let (_, errors) = parse(&[("a + b c", ENTRY_EXPR), ("u8 u8", ENTRY_TYPE)]);
     assert!(errors > 0);
 }
+
+/// A range pattern whose bounds are paths, also global (`::A`) and qualified ones: one `PAT_RANGE` (tests/ui
+/// `binding/pat-ranges.rs`; a global lower bound was taken for a lone path, and the `...` after it was a parse error
+/// that left the body's arena inconsistent).
+#[test]
+fn range_patterns_with_path_bounds() {
+    let (roots, errors) = parse(&[
+        ("NUM1 ... m::NUM2", ENTRY_PAT),
+        ("::NUM1 ... ::m::NUM2", ENTRY_PAT),
+        ("::NUM1 ..= ::m::NUM2", ENTRY_PAT),
+        ("::NUM1 ..", ENTRY_PAT),
+        ("<T>::MIN ..= <T as Tr>::MAX", ENTRY_PAT),
+        ("-13 ... -10", ENTRY_PAT),
+        ("::A | ::B", ENTRY_PAT),
+    ]);
+    assert_eq!(errors, 0);
+    for r in &roots[..6] {
+        assert_eq!(r, &vec![PAT_RANGE]);
+    }
+    assert_eq!(roots[6], vec![PAT_OR]);
+}
+
+/// `type const NAME: T [= v];` (min_generic_const_args) is a `CONST` item flagged `F_TYPE_CONST`, at module level and
+/// in traits and impls.
+#[test]
+fn type_const_items() {
+    let src = "trait T { type const N: usize; type X; } impl T for S { type const N: usize = 3; type X = u8; } \
+               type const M: u8 = 1; type A = u8;";
+    let out = CpuLexer::new(1).lex_blocking(src.as_bytes(), &[0, src.len() as u32]).unwrap();
+    let n = out.token_count();
+    let iota: Vec<u32> = (0..n as u32).collect();
+    let toks =
+        Tokens { kind: out.kind(), flags: out.flags(), lo: &iota, aux: out.aux(), file_start: &out.file_token_start };
+    let program = grammar::build().unwrap();
+    let parser = CpuParser::new(&program).unwrap();
+    let r = parser.parse(&Pool::new(1), &toks, &CpuOptions::exact()).unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let a = &r.ast;
+    let items: Vec<(u16, bool)> = (0..a.n_nodes)
+        .map(|i| a.head.as_slice()[i])
+        .filter(|&h| matches!((h & 0xFFFF) as u16, CONST | TYPE_ALIAS))
+        .map(|h| ((h & 0xFFFF) as u16, (h >> 16) & F_TYPE_CONST != 0))
+        .collect();
+    let want =
+        [(CONST, true), (TYPE_ALIAS, false), (CONST, true), (TYPE_ALIAS, false), (CONST, true), (TYPE_ALIAS, false)];
+    assert_eq!(items, want);
+}
+
+/// Contract clauses between a fn's signature and its body (contracts_internals) are skipped: no node, no error.
+#[test]
+fn contract_clauses_are_skipped() {
+    let (roots, errors) = parse(&[
+        ("fn f(x: u8) -> u8 contract_requires { x > 0 } contract_ensures { |r| *r > 1 } { x + 1 }", ENTRY_FILE),
+        ("fn g<T>() where T: Copy contract_requires { true } {}", ENTRY_FILE),
+        ("fn h() contract_ensures { |_| true } {}", ENTRY_FILE),
+    ]);
+    assert_eq!(errors, 0);
+    assert!(roots.iter().all(|r| r == &vec![FILE]));
+}
+
+/// `x.match { arms }` (postfix_match) is the `E_MATCH` of `match x { arms }`, also chained.
+#[test]
+fn postfix_match() {
+    let (roots, errors) = parse(&[
+        ("1.match { 2 => Some(0), _ => None }", ENTRY_EXPR),
+        ("a.b.match { _ => 1 }.match { _ => 2 }", ENTRY_EXPR),
+        ("x.match { _ => 0 } + 1", ENTRY_EXPR),
+    ]);
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0], vec![E_MATCH]);
+    assert_eq!(roots[1], vec![E_MATCH]);
+    assert_eq!(roots[2], vec![E_BINARY]);
+}

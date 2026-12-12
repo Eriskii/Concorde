@@ -245,6 +245,7 @@ impl Expander {
         let _span = concorde_cpu::trace::span("bodies: link macro outputs");
         for e in &parsed.errors {
             let node = jobs.get(e.file).map_or(NONE, |j| j.0);
+            self.syntax_errors.push(SyntaxError { token: e.token + lo as u32, call: node, message: e.message.clone() });
             self.diags.push(Diag {
                 node,
                 msg: format!("parse error in expansion: {} (token {})", e.message, e.token + lo as u32),

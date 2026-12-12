@@ -1,0 +1,141 @@
+//! Externally implementable items (`extern_item_impls`). `#[eii]` or `#[eii(name)]` on a fn or static of the user
+//! crate declares one (its name: the attribute's argument, else the item's own); `#[name]`, or a path to it
+//! (`#[a::foo]`), on another fn or static implements it. Every use of the declaration is a use of the implementation:
+//! calls and fn pointers (`Cx::func_id`), the static's place (`static_data`: one address for both, as rustc's alias),
+//! and the hidden caller location of a `#[track_caller]` declaration, which its implementation takes. A declaration
+//! nothing implements is its own default (its body).
+
+use crate::cx::Cx;
+use concorde_cpu::FxMap;
+use concorde_resolve::consts::dk;
+
+/// Declaration to implementation, and the reverse.
+#[derive(Default)]
+pub struct Eii {
+    pub imp: FxMap<u32, u32>,
+    pub decl: FxMap<u32, u32>,
+}
+
+impl Cx<'_> {
+    /// The implementation of `def` when `def` is an implemented EII declaration.
+    pub fn eii_impl(&mut self, def: u32) -> Option<u32> {
+        self.eii_table().imp.get(&def).copied()
+    }
+
+    /// The declaration `def` implements, when it is an EII implementation.
+    pub fn eii_decl(&mut self, def: u32) -> Option<u32> {
+        self.eii_table().decl.get(&def).copied()
+    }
+
+    fn eii_table(&mut self) -> &Eii {
+        if self.eii.is_none() {
+            self.eii = Some(Box::new(self.eii_build()));
+        }
+        self.eii.as_deref().unwrap()
+    }
+
+    fn eii_build(&self) -> Eii {
+        let mut t = Eii::default();
+        let items: Vec<u32> = (0..self.w.defs.len() as u32)
+            .filter(|&d| {
+                matches!(self.w.kind(d), dk::FN | dk::STATIC) && self.f.krate.get(d as usize) == Some(&self.user_krate)
+            })
+            .collect();
+        // `(name, module path, decl)`.
+        let mut decls: Vec<(String, Vec<String>, u32)> = vec![];
+        for &d in &items {
+            for words in self.attr_words(d) {
+                if words.first().map(String::as_str) != Some("eii") {
+                    continue;
+                }
+                // `eii` alone, or `eii ( name )`.
+                let name = match words.get(1).map(String::as_str) {
+                    Some("(") => words.get(2).cloned(),
+                    _ => Some(self.name_of(d)),
+                };
+                if let Some(n) = name {
+                    decls.push((n, module_of(&self.path(d)), d));
+                }
+            }
+        }
+        if decls.is_empty() {
+            return t;
+        }
+        for &i in &items {
+            for words in self.attr_words(i) {
+                // The attribute's path: words alternating with `::`.
+                let mut segs: Vec<&str> = vec![];
+                for (k, w) in words.iter().enumerate() {
+                    match (k % 2, w.as_str()) {
+                        (0, w) if w != "::" && w != "(" && w != "=" => segs.push(w),
+                        (1, "::") => {}
+                        _ => break,
+                    }
+                }
+                let Some((&last, prefix)) = segs.split_last() else { continue };
+                let prefix: Vec<&str> = prefix.iter().copied().filter(|s| !matches!(*s, "crate" | "self")).collect();
+                let here = module_of(&self.path(i));
+                let cands: Vec<&(String, Vec<String>, u32)> = decls
+                    .iter()
+                    .filter(|(n, m, d)| {
+                        *n == last && *d != i && m.ends_with(&prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    })
+                    .collect();
+                let pick = match cands.len() {
+                    0 => None,
+                    1 => Some(cands[0].2),
+                    _ => cands.iter().find(|c| prefix.is_empty() && c.1 == here).map(|c| c.2),
+                };
+                if let Some(d) = pick {
+                    t.imp.entry(d).or_insert(i);
+                    t.decl.entry(i).or_insert(d);
+                }
+            }
+        }
+        t
+    }
+
+    /// The words of each outer attribute of the item `def` in the header AST (identifiers, `::` and the other
+    /// punctuation as written, without `#[` and `]`).
+    fn attr_words(&self, def: u32) -> Vec<Vec<String>> {
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let node = self.w.defs[def as usize].node as usize;
+        let (head, size) = (ast.head.as_slice(), ast.size.as_slice());
+        let (tl, th) = (ast.tok_lo.as_slice(), ast.tok_hi.as_slice());
+        let ex = self.prov.ex;
+        let mut out = vec![];
+        if node >= ast.n_nodes {
+            return out;
+        }
+        let end = node + size[node] as usize;
+        let mut c = node + 1;
+        while c < end {
+            if concorde_syntax::ast::kind_of(head[c]) == concorde_syntax::ast::ATTR {
+                let mut words: Vec<String> = vec![];
+                for t in tl[c] as usize..th[c] as usize {
+                    let (Some(&lo), Some(&hi)) = (ex.toks.lo.get(t), ex.toks.hi.get(t)) else { break };
+                    let w = String::from_utf8_lossy(ex.src.text(lo, hi)).into_owned();
+                    // `::` is two `:` tokens.
+                    if w == ":" && words.last().is_some_and(|l| l == ":") {
+                        *words.last_mut().unwrap() = "::".into();
+                    } else {
+                        words.push(w);
+                    }
+                }
+                // Without `#`, `[` (or `#![`) and the closing `]`.
+                let lo = words.iter().position(|w| w == "[").map_or(0, |p| p + 1);
+                let hi = if words.last().is_some_and(|w| w == "]") { words.len() - 1 } else { words.len() };
+                out.push(words[lo.min(hi)..hi].to_vec());
+            }
+            c += size[c].max(1) as usize;
+        }
+        out
+    }
+}
+
+/// The module part of a def path (`krate::a::foo` -> `[krate, a]`).
+fn module_of(path: &str) -> Vec<String> {
+    let mut v: Vec<String> = path.split("::").map(str::to_string).collect();
+    v.pop();
+    v
+}

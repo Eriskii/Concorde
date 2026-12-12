@@ -205,7 +205,9 @@ impl Expander {
         let mut i = lo;
         while i < hi {
             if self.dead[i] != 0 {
-                i += self.arena.size[i] as usize;
+                // At least one node: a unit that failed to parse leaves nodes of size 0 (the front stops at its
+                // error after the round, which must end first).
+                i += (self.arena.size[i] as usize).max(1);
                 continue;
             }
             match self.arena.kind(i) {

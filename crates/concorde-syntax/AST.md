@@ -144,7 +144,7 @@ nodes owning an `ITEM_LIST`, the inner attributes are children of that list). "n
 | `TRAIT` 11 | `ATTR*`, [`VIS_PATH`], [`IMPL_RESTRICT`], [`GENERICS`], bound*, [`WHERE`], [`ITEM_LIST`] | vis, `UNSAFE`, `CONST`, `AUTO` (10), `ALIAS` (11, then no `ITEM_LIST`); name |
 | `IMPL` 12 | `ATTR*`, [`GENERICS`], [trait `TY_PATH`] if `TRAIT`, self type, [`WHERE`], `ITEM_LIST` | `UNSAFE`, `CONST`, `DEFAULT`, `NEG` (10), `TRAIT` (11) |
 | `TYPE_ALIAS` 13 | `ATTR*`, [`VIS_PATH`], [`GENERICS`], bound*, [`WHERE`], [type], [`WHERE`] | vis, `DEFAULT`, `HAS_TYPE` (10); name |
-| `CONST` 14 | `ATTR*`, [`VIS_PATH`], [`GENERICS`], type, [`CONST_INIT`], [`WHERE`] | vis, `DEFAULT`, `HAS_INIT` (11); name (`_` = `UNDERSCORE`) |
+| `CONST` 14 | `ATTR*`, [`VIS_PATH`], [`GENERICS`], type, [`CONST_INIT`], [`WHERE`] | vis, `DEFAULT`, `HAS_INIT` (11), `TYPE_CONST` (12: written `type const`, min_generic_const_args); name (`_` = `UNDERSCORE`) |
 | `STATIC` 15 | `ATTR*`, [`VIS_PATH`], type, [`CONST_INIT`] | vis, `SAFE`/`UNSAFE`, `MUT` (10), `HAS_INIT` (11); name |
 | `EXTERN_BLOCK` 16 | `ATTR*`, [`ABI`], `ITEM_LIST` | `UNSAFE`, `EXTERN` |
 | `MACRO_CALL` 17 | `ATTR*`, `PATH_SEG+`, `DELIM` | `GLOBAL`; item-position invocation |

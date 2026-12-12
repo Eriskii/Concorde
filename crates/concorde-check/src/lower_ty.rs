@@ -68,7 +68,13 @@ impl Chk<'_> {
                 None if self.is_const_arg(def, i) => self.fresh_const(),
                 None if given.get(i).is_some() => self.fresh(),
                 None => {
-                    let pd = self.f.param_defs.get(&def).and_then(|v| v.get(i)).copied();
+                    // The parameter of index `i` (a trait's own parameters come after `Self`).
+                    let pd = self
+                        .f
+                        .param_defs
+                        .get(&def)
+                        .and_then(|v| v.iter().find(|&&d| self.f.param_index.get(&d) == Some(&(i as u32))))
+                        .copied();
                     match pd.and_then(|d| self.f.param_default.get(&d).copied()) {
                         Some(dt) if !infer_missing || !given.is_empty() => self.s.tcx.subst(dt, &args),
                         _ => self.fresh(),

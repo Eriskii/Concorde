@@ -489,6 +489,15 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
+- **`FnPtr::addr`** (`call.rs`, `shim_call`, builtin `fn_ptr_addr`; 2026-12-12, "complete2"): the solver's builtin
+  `FnPtr` candidate of a fn pointer resolves `addr` to a shim, which is the pointer itself as `*const ()` (fn pointer
+  `==`, `Ord`, `Hash`, `Debug` through `impl<F: FnPtr> PartialEq for F`).
+- **`try` blocks** (`expr_ctl.rs`, `try_block_expr`; "complete2"): the block is on `loops` under `TRY_LABEL`, and a
+  `?` inside (`try_expr`) stores `<R as FromResidual<_>>::from_residual(residual)` of the block's type into the
+  block's result, drops to the block's scope and jumps to its end, like a labeled `break`; outside one it returns as
+  before. A block without a tail is `from_output(())`. (It used to resolve `from_residual` against the function's
+  return type: `FlattenCompat::size_hint`'s `try { fhi?.checked_add(bhi?)? .. }` was a stub, so `flatten().rev()`
+  and friends trapped.)
 - **core_arch's LLVM intrinsics** (`llvm.rs`, `arch_table.rs`; 2026-12-12): every fn of an `extern "unadjusted"`
   block (NEON, SVE and SVE2, CRC32, AES/SHA/SM, `rndr`, MTE, `llvm.prefetch`, `llvm.vector.insert`) is the machine code
   rustc 1.99.1 emits for it. `tools/archgen.py` parses core_arch's declarations (link name, types; `archgen_parse.py`),

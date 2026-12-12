@@ -569,6 +569,53 @@ Since complete's third round ("complete2", 2026-12-12):
    `String::from_utf16le_lossy`'s `&str + &str` and two `collect` instances). Oracle: semantic 328 -> 310, exact
    99.31% -> 99.32%. M5 `q02_op_outputs`.
 
+47. **Associated-type bounds** (`prep/synth.rs`, `assoc_bound_sites` beside the tables, `assoc_bounds` in the serial
+   tail after `synth_params`): the predicate kernel skips `Name: Bounds` bindings (`preds.metal`, `A_F_ASSOC_BOUND`),
+   so a CPU pass adds their rows to the owner's range (relocated to the end of the table, as `synth_params` does), with
+   the tags of the bound they are written in: `P: Pattern<Searcher<'a>: Clone>` adds `<P as Pattern>::Searcher: Clone`,
+   `I: Iterator<Item: IntoIterator<IntoIter = U, Item = U::Item>>` adds `<I as Iterator>::Item: IntoIterator` and the
+   two projections on it, nested bounds recursively (to 4 levels); a GAT with lifetime arguments only is the plain
+   projection (regions are erased), one with type arguments is skipped. Defaults that are `Self` (`Rhs = Self`) take
+   the projection (`bound_args`; the header lowering gives a bound without a self type the error type there, also in
+   `impl Trait`). Flatten, FlatMap, str's pattern iterators, `try_process` (`Option`/`Result` `collect` and `sum`),
+   in-place collection (`SourceIter<Source: AsVecIntoIter>`) and `Pin`'s `cmp`/`hash` are written with them.
+48. Solver: **an impl's nested obligations are normalized** (`step_cand.rs`, `norm_in_obl`): a trait obligation's
+   arguments and a projection obligation's arguments and term go through a `NORM` child first, as rustc normalizes the
+   predicates it instantiates. `<char as Pattern>::Searcher: DoubleEndedSearcher` was asked of the alias itself (no
+   impl matches an alias: `Lines::next_back` and every `rev()` over a str pattern iterator failed once rule 47 gave
+   the impl that bound), and `<<Map<I, F> as Iterator>::Item as IntoIterator>::Item == <<U as IntoIterator>::IntoIter
+   as Iterator>::Item` compared unnormalized sides.
+49. **An `if` / `match` whose arms are different fn items is a fn pointer** (`fire_basic.rs`, `arm_lub`; arms are
+   `coerce_arm` sites, `c = 4`): an arm coercion from a fn item into the still unknown arms' type waits in phase 0 until
+   every arm's type is known; if they are fn items of different defs or arguments (or fn pointers), the arms' type is
+   the fn pointer of the first one's signature, and each arm reifies (rustc's least upper bound). It used to take the
+   first arm's fn item type, so `let f: fn(I) -> Vec<T> = const { if c { from_iter_in_place } else { .. } }` always
+   called the first (in-place collection of `Vec<Vec<i32>>` into `Vec<i32>` panicked "in_place_collectible() prevents
+   this" once rule 47 made that impl apply).
+50. **A constructor argument that is a reference to an array waits for the field type** (`fire_call.rs`, `c = 1`, as
+   rule 16 for closures): `before == Some(b"")` with `before: Option<&[u8]>` types `Some(b"")` against
+   `Option<&[u8]>` (rustc's expectation through the comparison's right side), so the literal unsizes. It was
+   `Option<&[u8; 0]>` and `PartialEq` did not resolve: `std::path::rsplit_file_at_dot` (so `Path::extension`,
+   `file_stem`, `with_extension`) was a stub.
+51. **A method's obligations are registered before its arguments coerce, and a reference coercion drains its body's
+   queue before deciding the target pointee** (`fire_method.rs`; `fire_basic.rs`, as rule 32): rustc selects pending
+   obligations before each argument (`resolve_vars_with_obligations`), so in `set.contains(&x)` with `x: &T` the
+   bound `T: Borrow<?Q>` makes `?Q = T` and `&&T` derefs to `&T`; the coercion used to unify first and make `?Q`
+   `&T` (`BTreeSet` intersection and difference called a stub `find_key_index::<&i32>`; `CStr::partial_cmp` picked
+   `PartialOrd<&[u8]>`).
+52. **A selected obligation whose arguments hold an integer or float variable is also evaluated** (`fire_oblig.rs`):
+   the selected impl's nested obligations may decide the literal (`Result<i64, E>: Product<Result<{integer}, E>>`
+   needs `i64: Product<{integer}>`, which only `i64` satisfies); rustc registers them. The literal was the fallback
+   `i32`, and `product` resolved `i64: Product<i32>` to nothing.
+53. Solver: **`FnPtr` is a builtin trait of fn pointers** (`builtin.rs`, lang item `fn_ptr_trait`), and its `addr` a
+   shim (`resolve.rs` `fn_ptr_addr`, lowered in `call.rs` to the pointer itself): `==`, `Ord`, `Hash` and `Debug` of
+   fn pointers (`impl<F: FnPtr> PartialEq for F`) were stubs.
+
+   Oracle after 47-53: 10,712 compared, 99.36% exact, 252 semantic (from 10,705 / 99.32% / 310). Std hello: 54,098
+   bodies clean (54,074), stubs 104 -> 84 (rules 45-53, with the lowering's `try` blocks and `FnPtr::addr`, LOWER.md).
+   M4 `f11_assoc_bounds`, `f12_lub_try_fnptr`. Kernels: the lockstep path (`CONCORDE_CHECK_GPU=1`, off by default)
+   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites).
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

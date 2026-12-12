@@ -133,7 +133,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
         }
         "Clone" => {
             let body = || -> String {
-                if i.is_union {
+                // A union, or an item that also derives `Copy` and has no type parameters: a copy (rustc's
+                // `is_simple`; a 64-variant `AlignmentEnum` matched every variant and overflowed the frame's reach).
+                if i.is_union || (has_copy && i.type_params.is_empty()) {
                     "*self".to_string()
                 } else if i.variants.is_empty() {
                     "match *self {}".to_string()

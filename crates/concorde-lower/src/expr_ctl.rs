@@ -3,7 +3,7 @@
 use crate::R;
 use crate::abi::Abi;
 use crate::expr::V;
-use crate::fx::{Fx, Pl};
+use crate::fx::{Fx, Pl, TRY_LABEL};
 use crate::ty::TL;
 use concorde_check::ast::{NONE, k};
 use concorde_codegen::ir::Block;
@@ -137,35 +137,43 @@ impl Fx<'_, '_, '_> {
         r
     }
 
-    /// `try { stmts; value }`: `<R as Try>::from_output(value)` (the checker admits no `?` inside).
+    /// `try { stmts; value }`: `<R as Try>::from_output(value)` (a block without a tail: of `()`). A `?` inside
+    /// breaks out of it with `<R as FromResidual<_>>::from_residual(residual)` (`try_expr`; the block is on `loops`
+    /// with the label `TRY_LABEL`).
     fn try_block_expr(&mut self, n: u32) -> R<V> {
         let r = self.nty(n)?;
+        let (dst, rtl) = self.result_dst(r)?;
+        let end = self.b.new_block();
+        let l = self.loop_cx(TRY_LABEL, end, None, dst, self.scopes.len(), n);
+        self.loops.push(l);
         let kids = self.kids(n);
         self.push_scope();
         let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
-        let mut out = V::Zst;
-        for (i, &c) in stmts.iter().enumerate() {
-            if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
-                let e = self.kids(c)[0];
-                let mark = self.temps.len();
-                let val = self.expr_t(e)?;
-                let tr = self.cx.f.def("core::ops::try_trait::Try").ok_or("no core::ops::try_trait::Try")?;
-                let fns = self.cx.w.trait_fns.get(&tr).cloned().unwrap_or_default();
-                let from =
-                    fns.into_iter().find(|&d| self.cx.name_of(d) == "from_output").ok_or("no Try::from_output")?;
-                self.site = n;
-                let v = self.call_def(from, vec![r], vec![val], r)?;
-                // The result must outlive the temporaries of the tail.
-                let tl = self.tl(r)?;
-                let p = self.v_place(v, &tl);
-                self.flush_temps(mark)?;
-                out = self.load_v(p, &tl);
-            } else {
+        let tail = stmts.last().copied().filter(|&c| self.nk(c) == k::STMT_EXPR);
+        for &c in &stmts {
+            if Some(c) != tail {
                 self.stmt(c)?;
             }
         }
+        let mark = self.temps.len();
+        let val = match tail {
+            Some(c) => self.expr_t(self.kids(c)[0])?,
+            None => (V::Zst, concorde_ty::consts::ty::UNIT),
+        };
+        let tr = self.cx.f.def("core::ops::try_trait::Try").ok_or("no core::ops::try_trait::Try")?;
+        let fns = self.cx.w.trait_fns.get(&tr).cloned().unwrap_or_default();
+        let from = fns.into_iter().find(|&d| self.cx.name_of(d) == "from_output").ok_or("no Try::from_output")?;
+        self.site = n;
+        let v = self.call_def(from, vec![r], vec![val], r)?;
+        // The result must outlive the temporaries of the tail.
+        if let Some(d) = dst {
+            self.store_v(d, v, &rtl);
+        }
+        self.flush_temps(mark)?;
         self.pop_scope()?;
-        Ok(out)
+        self.loops.pop();
+        self.enter(end);
+        Ok(self.finish_result(dst, &rtl))
     }
 
     /// `cond` jumps to `t` when true and `f` when false; the current block ends and a fresh one starts.
@@ -460,9 +468,31 @@ impl Fx<'_, '_, '_> {
         let rtl = self.tl(res_t)?;
         let rv = self.load_v(rp, &rtl);
         let from = self.cx.trait_fn(lang.from_residual, "from_residual")?;
-        let ret = self.ret_ty;
-        let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret)?;
-        self.emit_return(Some((rr, ret)))?;
+        // Inside a `try` block the residual goes to the block's value, else to the function's.
+        match self.loops.iter().rposition(|l| l.label == TRY_LABEL) {
+            Some(li) => {
+                let (node, res, depth, brk, marks) = (
+                    self.loops[li].node,
+                    self.loops[li].res,
+                    self.loops[li].depth,
+                    self.loops[li].brk,
+                    self.loops[li].marks,
+                );
+                let bt = self.nty(node)?;
+                let rr = self.call_def(from, vec![bt, res_t], vec![(rv, res_t)], bt)?;
+                if let Some(d) = res {
+                    let btl = self.tl(bt)?;
+                    self.store_v(d, rr, &btl);
+                }
+                self.drop_exit(depth, marks)?;
+                self.goto(brk);
+            }
+            None => {
+                let ret = self.ret_ty;
+                let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret)?;
+                self.emit_return(Some((rr, ret)))?;
+            }
+        }
         self.b.place(cont);
         let op = self.field_pl(cp, cf_t, 0, 0)?;
         let otl = self.tl(out_t)?;

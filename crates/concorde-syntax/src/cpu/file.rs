@@ -8,6 +8,7 @@
 //!
 //! The file runs as one unit (no spawned or split units: the cuts are `u32::MAX`), which gives the same arena as
 //! any other cut for valid input and keeps the whole parse on one thread, so files are the unit of parallelism.
+//! Its instruction budget is the per-token rate without the GPU's per-unit cap (`isa::unit_fuel_uncapped`).
 //! The arena is the pre-order one of `AST.md`, local to the file; the caller relocates it into its global columns.
 
 use super::classify::{Tokens, classify_range};
@@ -137,6 +138,7 @@ impl FileParser {
                 split_big: u32::MAX,
                 chunk: u32::MAX,
                 stack_cap: STACK_WORDS,
+                uncapped_fuel: true,
             };
             let end = if trees.perfect && trees.err == NONE { n as u32 } else { 0 };
             let r = run_unit::<false>(&env, &mut self.w, [0, end, NONE, ENTRY_FILE]);

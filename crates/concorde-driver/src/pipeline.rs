@@ -370,8 +370,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let stage = if why.starts_with("parse") { 0 } else { 1 };
         sc.fail(stage, why.to_string());
     }
-    // Non-generic bodies are the lowering roots (failed ones too: they become counted stubs).
-    let mut roots: Vec<u32> = body_kind.iter().map(|x| x.0).filter(|&d| non_generic(&p.sworld, &p.tcx, d)).collect();
+    // Non-generic bodies are the lowering roots (failed ones too: they become counted stubs). A `#[rustc_comptime]`
+    // fn runs only in const evaluation: rustc emits no code for it (its intrinsics have none), and neither do we.
+    let abits = dump.l.abits.as_slice();
+    let comptime = |d: u32| {
+        let n = p.sworld.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+        abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
+    };
+    let mut roots: Vec<u32> =
+        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(&p.sworld, &p.tcx, d) && !comptime(d)).collect();
     roots.sort_unstable();
     sc.roots = roots.len();
     sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();

@@ -253,7 +253,11 @@ impl<'m> Fx<'_, '_, 'm> {
     /// The panic runtime's `extern` entry points std and `panic_unwind` declare, when the program unwinds: the
     /// definitions of `#[rustc_std_internal_symbol]` fns in the crate that has them (`panic_unwind` starts and
     /// catches panics, std handles a dropped or foreign exception).
+    /// `__rust_abort` (panic_abort's `__rust_start_panic` calls it) is std's, unwinding or not.
     pub fn internal_symbol(&self, name: &str) -> Option<u32> {
+        if name == "__rust_abort" {
+            return self.cx.f.def("std::rt::__rust_abort");
+        }
         if !self.unwinds {
             return None;
         }

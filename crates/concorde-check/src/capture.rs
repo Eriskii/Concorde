@@ -123,6 +123,9 @@ impl<'w> Chk<'w> {
         }
         let mut kind = 0u8;
         let mut processed: Vec<(Place, u8)> = vec![];
+        // Before 2021 a closure captures whole variables (rustc's `enable_precise_capture`): every place is
+        // truncated to its variable, after the adjustments below.
+        let precise = self.edition(bi) >= 2021;
         for (mut pl, mut kd) in evs {
             self.restrict(&mut pl, &mut kd);
             self.optimize(&mut pl, &mut kd);
@@ -148,6 +151,9 @@ impl<'w> Chk<'w> {
                         break;
                     }
                 }
+            }
+            if !precise {
+                self.truncate_place(&mut pl, &mut kd, 0);
             }
             match processed.iter_mut().find(|e| e.0.same(&pl)) {
                 Some(e) => e.1 = e.1.max(kd),

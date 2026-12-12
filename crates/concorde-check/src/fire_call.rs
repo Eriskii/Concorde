@@ -56,6 +56,16 @@ impl Chk<'_> {
         })
     }
 
+    /// Whether `t` is a reference to an array (`&[u8; 0]`, the type of `b""`), which may unsize to a slice.
+    fn is_array_ref(&mut self, t: u32) -> bool {
+        let s = self.shallow(t);
+        if !matches!(self.kind(s), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let pt = self.shallow(self.ent(s)[1]);
+        self.kind(pt) == tk::ARRAY
+    }
+
     /// Whether input `j` is an unresolved variable `?T` that an earlier input also holds (`mem::replace(dest: &mut T,
     /// src: T)`): rustc checks the arguments in order, so the earlier one decides `?T` and this one coerces to it.
     fn decided_earlier(&mut self, ins: &[u32], j: usize) -> bool {
@@ -96,10 +106,18 @@ impl Chk<'_> {
                     // (rustc's expectation through the constructor's output): its coercion waits for the field type,
                     // so `Option<unsafe fn(*mut u8)>` makes it a fn pointer with known inputs instead of the field
                     // type becoming the closure.
-                    for q in &mut self.pend[n0..] {
+                    // A reference to an array likewise (`before == Some(b"")` with `before: Option<&[u8]>`: the
+                    // comparison's right side is checked against `Option<&[u8]>`, so the literal unsizes; rustc's
+                    // expectation again).
+                    for j in n0..self.pend.len() {
+                        let q = self.pend[j];
+                        if q.kind != pk::COERCE {
+                            continue;
+                        }
                         let n = q.node - base;
-                        if q.kind == pk::COERCE && b.kind[n as usize] == k::E_CLOSURE && untyped_params(b, n) {
-                            q.c = 1;
+                        let closure = b.kind[n as usize] == k::E_CLOSURE && untyped_params(b, n);
+                        if closure || self.is_array_ref(q.a) {
+                            self.pend[j].c = 1;
                         }
                     }
                 }
@@ -130,6 +148,33 @@ impl Chk<'_> {
 
     fn callable_through_ref(&mut self, _t: u32) -> bool {
         false
+    }
+
+    /// The inputs of a fn pointer, a fn item or a closure whose signature is known (`None` for other callees).
+    fn callable_inputs(&mut self, bi: usize, t: u32) -> Option<Vec<u32>> {
+        let e = self.ent(t);
+        match e[0] {
+            tk::FN_PTR => {
+                let l = self.list(e[1]);
+                Some(l[1..l.len() - 1].to_vec())
+            }
+            tk::FN_DEF => {
+                let fargs = self.list(e[2]);
+                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
+                let sig = if ctor { self.ctor_sig(bi, e[1], &fargs) } else { self.inst_sig(bi, e[1], &fargs) };
+                sig.map(|(ins, _)| ins)
+            }
+            tk::CLOSURE => {
+                let a = self.list(e[2]);
+                let sig = self.shallow(a[a.len() - 2]);
+                if self.kind(sig) != tk::FN_PTR {
+                    return None;
+                }
+                let sl = self.list(self.ent(sig)[1]);
+                Some(sl[1..sl.len() - 1].to_vec())
+            }
+            _ => None,
+        }
     }
 
     fn is_variadic(&self, def: u32) -> bool {
@@ -165,7 +210,14 @@ impl Chk<'_> {
         let base = self.bi[bi].base;
         let ats: Vec<u32> = args.iter().map(|&a| self.ty[(base + a) as usize]).collect();
         // The formal inputs come from the bound (`F: Fn(&T, &T) -> bool`), the arguments are coercion sites to them.
-        let formals: Vec<u32> = ats.iter().map(|_| self.fresh()).collect();
+        // A fn pointer, fn item or closure reached through references or boxes (`(&f)(&s)` with `f: fn(&str)`) has
+        // them in its type: the builtin `Fn*` selection does not report them, so an argument would unify with a fresh
+        // input and skip its coercion (`&String` passed where `&str` was expected).
+        let known = self.callable_inputs(bi, callee_ty).filter(|ins| ins.len() == ats.len());
+        let formals: Vec<u32> = match known {
+            Some(ins) => ins,
+            None => ats.iter().map(|_| self.fresh()).collect(),
+        };
         let mut tup = self.tuple(&formals);
         let mut chosen = None;
         let mut bound_formals = true;

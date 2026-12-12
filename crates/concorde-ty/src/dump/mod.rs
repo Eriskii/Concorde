@@ -6,6 +6,7 @@ mod fields;
 mod paths;
 pub mod pattern;
 mod records;
+pub mod repr;
 mod support;
 
 pub use compare::{Agreement, compare, erase_regions, parse_records};

@@ -235,6 +235,12 @@ impl Fx<'_, '_, '_> {
                 let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
                 Ok(V::Sc(self.int_conv(s, sty, ty, false), ty))
             }
+            // A vtable's words 1 and 2 (after the drop glue): the size and the alignment of the type behind it.
+            "vtable_size" | "vtable_align" => {
+                let p = sc(self, 0)?;
+                let off = if name == "vtable_size" { 8 } else { 16 };
+                Ok(V::Sc(self.ld(Pl { b: Base::Ptr(p), off, meta: None }, TY_I64), TY_I64))
+            }
             "ptr_metadata" => {
                 if rtl.size == 0 {
                     return Ok(V::Zst);

@@ -87,6 +87,14 @@ impl Fx<'_, '_, '_> {
             return Ok(v);
         }
         let (v, t) = self.expr_t(self.kids(n)[0])?;
+        // An overloaded `-` / `!`: `Neg::neg`, `Not::not` of a struct or enum or a reference (`!ip`, `-vector`, `-&x`).
+        if matches!(self.cx.tkind(t), tk::ADT | tk::REF | tk::REF_MUT) {
+            let (tr, name) =
+                if op == k::U_NEG { (self.cx.sess.lang.neg, "neg") } else { (self.cx.sess.lang.not, "not") };
+            let f = self.cx.trait_fn(tr, name)?;
+            let ret = self.nty(n)?;
+            return self.call_def(f, vec![t], vec![(v, t)], ret);
+        }
         if op == k::U_NEG {
             if self.is_f16(t) {
                 return self.neg_f16(v);

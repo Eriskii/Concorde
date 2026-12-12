@@ -11,8 +11,8 @@
 //! (`crate::twin`) that gives the same records; every kernel loop has fuel and each body a status word (`consts::bst`).
 //! Every command buffer has a worst case by construction in the conservative class (`crate::bound`): the counting pass
 //! over all bodies (in parts, each a command buffer, only for inputs several times the std graph), then the paths in as
-//! many parts of the dispatch order as their pool share needs (`crate::gpu::Gpu::threads_parts`: four on the std
-//! graph), each part's pool armed from the one before. A pass whose threads run out of fuel is resolved by the twin
+//! many parts of the dispatch order as their pool share needs (`crate::gpu::Gpu::threads_parts`: two on the std
+//! graph, with half the other passes' margin: `PATHS_MARGIN`), each part's pool armed from the one before. A pass whose threads run out of fuel is resolved by the twin
 //! instead (`BodyRes::redone`): the same records, or, if a twin loop runs out of its budget too, the fuel error.
 //! `chained.rs` commits the same passes without waiting, for a caller that queues them behind other work.
 
@@ -124,6 +124,9 @@ pub(crate) fn body_nodes(bodies: &[u32], sizes: &[u32]) -> u64 {
 pub(crate) fn body_share(steps: u64, nodes: u64) -> u64 {
     (pool::MARGIN * steps).saturating_mul(nodes.max(1)).div_ceil(pool::BODY_NODES).max(pool::MIN)
 }
+
+/// The margin of the paths pass's pools over what the std graph's bodies took (the other passes: `pool::MARGIN`).
+const PATHS_MARGIN: u64 = 2;
 
 /// Threads of the CPU twin.
 fn twin_threads() -> usize {
@@ -294,30 +297,51 @@ impl Resolved {
         params.out_cap = n_recs as u32;
         params.has_hyg = hyg.is_some() as u32;
         params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
-        let stat = ctx.upload_slice(self.status.as_slice())?;
-        let g = Gpu::over(ctx, self, stat.reinterpret::<u32>(), bufs.nodes)?;
-        g.arm_from(&stat, st::ONE);
-        if let Some(a) = after {
-            let word = ctx.alloc_buffer::<u32>(1)?;
-            concorde_gpu::ops::encode_copy_u32(ctx, &g.batch(), a, &word, 1usize)?;
-        }
+        params.n_defs = self.n(crate::consts::slot::DEFS) as u32;
+        params.pool = st::POOL0 as u32;
         let (kernel, capv, steps) = match heads {
             Some(_) => ("res_head_paths", cap::HEAD_PATHS, pool::HEAD_PATHS),
             None => ("res_body_paths", cap::BODY_PATHS, pool::BODY_PATHS),
         };
-        let share = body_share(steps, bufs.nodes);
-        g.threads_parts(kernel, nb, 32, capv, share, |b, part, parts| {
-            let mut p = params;
-            (p.pool, p.part, p.parts) = (g.pool_word() as u32, part, parts);
-            p.n_defs = self.n(crate::consts::slot::DEFS) as u32;
-            bind_paths(b, self, &stat, arena, &bufs, &bout, tok_ctx, ctx_crate, &p);
-            match heads {
-                Some(fl) => b.set_buffer(29, fl),
-                None => b.set_buffer(29, &locals),
+        // Parts of the dispatch order, each a command buffer of its own with its own pool (a copy of the status words).
+        // Metal runs them one after the other (they bind the same arena and tables), and each takes about as long as
+        // the longest body in it (the dispatch order gives every part a body of every size class), so the paths take
+        // half the margin of the other passes (`PATHS_MARGIN`: two parts on the std graph, 14.4 and 7.2 ms; four were
+        // 31 ms); a pass that runs out goes to the CPU twin, which resolves the std graph's bodies in 7 ms.
+        let share = body_share(steps, bufs.nodes) * PATHS_MARGIN / pool::MARGIN;
+        let parts = Gpu::parts_for(capv, share);
+        let value = pool_of(share.div_ceil(parts as u64), self.limits.pool_max).max(1);
+        let mut sent: Vec<(Sent, GpuBuffer<u32>)> = Vec::with_capacity(parts as usize);
+        for part in 0..parts {
+            let mut words = self.status.as_slice().to_vec();
+            words[st::POOL0] = value;
+            let stat = ctx.upload_slice(&words)?;
+            let mut b = Bound::new(kernel);
+            b.cap(capv);
+            b.pool(value as u64);
+            if let Err(e) = b.check() {
+                for (x, _) in sent {
+                    x.abandon();
+                }
+                return Err(e);
             }
-        })?;
-        let sent = g.finish()?;
-        Ok(PathsBegun { nb, out_cap: n_recs, bufs, bout, gpu_ms, fuel, stat, sent })
+            let batch = ctx.begin_batch()?;
+            if let Some(a) = after {
+                let word = ctx.alloc_buffer::<u32>(1)?;
+                concorde_gpu::ops::encode_copy_u32(ctx, &batch, a, &word, 1usize)?;
+            }
+            let mut p = params;
+            (p.part, p.parts) = (part, parts);
+            batch.bind_pipeline(ctx.pipeline(kernel));
+            bind_paths(&batch, self, &stat, arena, &bufs, &bout, tok_ctx, ctx_crate, &p);
+            match heads {
+                Some(fl) => batch.set_buffer(29, fl),
+                None => batch.set_buffer(29, &locals),
+            }
+            batch.dispatch_threads(nb.div_ceil(parts as usize).max(1), 32);
+            sent.push((Sent::new(b, vec![(At::Status(st::POOL0), value)], batch.commit()), stat));
+        }
+        Ok(PathsBegun { nb, out_cap: n_recs, bufs, bout, gpu_ms, fuel, sent })
     }
 
     /// `res_body_merge` and its buffers but the record count (buffer 6), on the pool at word `pool.1` of `pool.0`.
@@ -528,20 +552,19 @@ pub(crate) struct PathsBegun {
     pub(crate) bufs: CountBufs,
     pub(crate) bout: GpuBuffer<[u32; 4]>,
     pub(crate) gpu_ms: Vec<f64>,
-    /// The counting pass's fuel rows, then those of the chain's command buffers.
+    /// The counting pass's fuel rows, then those of the command buffers.
     pub(crate) fuel: Vec<FuelRow>,
-    /// The copy of the status words the chain's pools live in.
-    pub(crate) stat: GpuBuffer<u32>,
-    pub(crate) sent: Vec<Sent>,
+    /// The committed command buffers, each with the copy of the status words its pool lives in.
+    pub(crate) sent: Vec<(Sent, GpuBuffer<u32>)>,
 }
 
 impl PathsBegun {
     /// Waits; the records of `bodies` as the kernels wrote them, or a fuel error if a pool was emptied or a body's
     /// loop ran out (`BodyRes::check`).
     pub(crate) fn wait(self, bodies: &[u32]) -> Result<BodyRes, String> {
-        let PathsBegun { nb, out_cap, bufs, bout, mut gpu_ms, mut fuel, stat, sent } = self;
+        let PathsBegun { nb, out_cap, bufs, bout, mut gpu_ms, mut fuel, sent } = self;
         let mut err = None;
-        for mut s in sent {
+        for (mut s, stat) in sent {
             if let Err(e) = s.settle(stat.as_slice()) {
                 err = err.or(Some(e));
                 continue;
@@ -590,7 +613,7 @@ impl PathsBegun {
 
     /// Waits for what was committed, for a caller that drops the results.
     pub(crate) fn abandon(self) {
-        for s in self.sent {
+        for (s, _) in self.sent {
             s.abandon();
         }
     }

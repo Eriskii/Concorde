@@ -10,9 +10,10 @@
 //! fit ends it (committed at once, so the GPU starts on it) and starts the next. A dispatch whose share does not fit
 //! beside its own cap is cut into parts (`dispatch_parts`, `Params::part`), each a share that does. Command buffer `k`
 //! of the chain charges the pool word `st::POOL0 + k % st::POOLS`; its first dispatch arms it (`res_arm`) with the
-//! value the host wrote before the commit (`st::POOLV0 + ...`) if the word of the buffer before it is still alive, so
-//! a thread that runs out of fuel stops the rest of the chain, and the host reads each word after completion
-//! (`submit::wait_all`).
+//! value the host wrote before the commit (word `k % st::POOLS` of a small buffer of the chain's own, which the GPU only
+//! reads) if the word of the buffer before it is still alive, so a thread that runs out of fuel stops the rest of the
+//! chain, and the host reads each word after completion (`submit::wait_all`). The host writes the status words only
+//! before the chain's first commit (the GPU writes their neighbours while the chain runs).
 
 use crate::bound::{Bound, pool_of};
 use crate::consts::{slot, st};
@@ -45,8 +46,10 @@ pub struct Gpu<'a> {
     pub ctx: &'a MetalContext,
     pub counts: &'a GpuBuffer<u32>,
     pub args: &'a GpuBuffer<u32>,
-    /// The status words, written by the host through a handle of their own (the pool values).
+    /// The status words (the pool words are zeroed before the first commit), and the pool values the host writes before
+    /// each commit, which the GPU only reads.
     status: GpuBuffer<u32>,
+    values: GpuBuffer<u32>,
     /// The arena size the shares scale with, every pool's limit (`Limits::pool_max`), and whether the caps are wide.
     nodes: u64,
     pool_max: u64,
@@ -70,13 +73,17 @@ impl<'a> Gpu<'a> {
     /// (`arm_from`).
     pub fn over(ctx: &'a MetalContext, r: &'a Resolved, status: GpuBuffer<u32>, nodes: u64) -> Result<Gpu<'a>, String> {
         let mut status = status;
+        // Nothing of the chain is committed yet, and whatever wrote these words before it is complete.
         status.as_mut_slice()[st::ONE] = 1;
+        status.as_mut_slice()[st::POOL0..st::POOL0 + st::POOLS].fill(0);
+        let values = ctx.alloc_zeroed::<u32>(st::POOLS)?;
         let batch = ctx.begin_batch()?;
         Ok(Gpu {
             ctx,
             counts: &r.counts,
             args: &r.args,
             status,
+            values,
             nodes,
             pool_max: r.limits.pool_max,
             wide: r.limits.wide,
@@ -157,10 +164,14 @@ impl<'a> Gpu<'a> {
         let from = self.commit_current()?;
         let mut s = self.st.borrow_mut();
         s.k += 1;
-        // The word the next buffer takes was the pool of the one `POOLS` before it: wait for that one first.
+        // The word the next buffer takes was the pool of the one `POOLS` before it: wait for every buffer so far (the
+        // host writes the status words only while none of the chain runs), then empty it.
         if s.k >= st::POOLS {
-            let old = s.k - st::POOLS;
-            s.sent[old].settle(self.status.as_slice())?;
+            for x in s.sent.iter_mut() {
+                x.settle(self.status.as_slice())?;
+            }
+            let w = st::POOL0 + s.k % st::POOLS;
+            self.status.reinterpret::<u32>().as_mut_slice()[w] = 0;
         }
         s.batch = Some(self.ctx.begin_batch()?);
         s.bound = Bound::new(UNNAMED);
@@ -184,10 +195,9 @@ impl<'a> Gpu<'a> {
             }
             return Err(e);
         }
-        let mut status = self.status.reinterpret::<u32>();
-        let words = status.as_mut_slice();
-        words[st::POOLV0 + w] = value;
-        words[st::POOL0 + w] = 0;
+        // A word of a buffer the GPU only reads (and that no command buffer committed yet has read): the value the
+        // first dispatch of this one arms its pool with.
+        self.values.reinterpret::<u32>().as_mut_slice()[w] = value;
         let batch = s.batch.take().expect("a command buffer being encoded");
         let mut pools = vec![(At::Status(st::POOL0 + w), value)];
         pools.extend(extra);
@@ -208,7 +218,7 @@ impl<'a> Gpu<'a> {
         b.bind_pipeline(self.ctx.pipeline("res_arm"));
         b.set_buffer_offset(0, buf, from * 4);
         b.set_buffer_offset(1, &self.status, (st::POOL0 + w) * 4);
-        b.set_buffer_offset(2, &self.status, (st::POOLV0 + w) * 4);
+        b.set_buffer_offset(2, &self.values, w * 4);
         b.dispatch_threads(1, 1);
     }
 

@@ -50,8 +50,12 @@ impl Resolved {
         params.has_hyg = hyg.is_some() as u32;
         params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
         let (bufs, k, value) = count_bufs(ctx, arena, bodies, Some(flags), self.limits.pool_max)?;
-        let stat = ctx.upload_slice(self.status.as_slice())?;
+        // The status words the lookups read (`st::DYN_EXT`) are the resolver's, which its command buffers are still
+        // writing: copied on the GPU, after them (a host copy now could hold some of their writes and not others).
+        // The pool words (from `st::POOL0`) are this pass's own.
+        let stat = ctx.alloc_zeroed::<u32>(st::WORDS)?;
         let g = Gpu::over(ctx, self, stat.reinterpret::<u32>(), bufs.nodes)?;
+        concorde_gpu::ops::encode_copy_u32(ctx, &g.batch(), &self.status, &stat, st::POOL0)?;
         for j in 0..k {
             g.need_own("res_head_count", bufs.cap, At::Count, value)?;
             encode_count(ctx, &g.batch(), arena, &bufs, Some(flags), j, k)?;
@@ -101,8 +105,8 @@ impl Resolved {
             self.bind_merge(ctx, b, arena, &bout, (&stat, g.pool_word()));
             b.set_buffer_offset(6, &bufs.counts, nb * 4);
         })?;
-        let sent = g.finish()?;
-        let paths = PathsBegun { nb, out_cap: cap, bufs, bout, gpu_ms: vec![], fuel: vec![], stat, sent };
+        let sent = g.finish()?.into_iter().map(|s| (s, stat.reinterpret::<u32>())).collect();
+        let paths = PathsBegun { nb, out_cap: cap, bufs, bout, gpu_ms: vec![], fuel: vec![], sent };
         Ok(HeadsBegun { paths: Some(paths), bodies: bodies.to_vec(), t0 })
     }
 
@@ -205,6 +209,7 @@ impl BodiesBegun {
         out.wall_ms = self.t0.elapsed().as_secs_f64() * 1e3;
         if bound::stats_on() {
             bound::print(&out.fuel);
+            eprintln!("resolver: body paths, GPU ms of each command buffer {:.2?}", out.gpu_ms);
         }
         Ok(out)
     }

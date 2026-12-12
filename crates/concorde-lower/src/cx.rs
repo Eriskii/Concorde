@@ -165,6 +165,23 @@ impl<'a> Cx<'a> {
         Some(text[q0 + 1..q1].to_string())
     }
 
+    /// The argument positions of `#[rustc_legacy_const_generics(i, ..)]` on the fn `def` (core_arch's intrinsics
+    /// called as `vshrn_n_u16(x, 4)`: the argument at each position is the fn's next const generic argument).
+    pub fn legacy_const_generics(&self, def: u32) -> Option<Vec<usize>> {
+        let c = self.item_attr_node(def, "rustc_legacy_const_generics")?;
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
+        let ex = self.prov.ex;
+        let mut v = vec![];
+        for t in lo..hi {
+            let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(t)?, *ex.toks.hi.get(t)?)).into_owned();
+            if let Ok(i) = text.parse::<usize>() {
+                v.push(i);
+            }
+        }
+        (!v.is_empty()).then_some(v)
+    }
+
     /// Does the item `def` carry the outer attribute `name` (in the header AST, before expansion)?
     pub fn item_attr(&self, def: u32, name: &str) -> bool {
         self.item_attr_node(def, name).is_some()

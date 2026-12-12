@@ -175,6 +175,32 @@ impl Fx<'_, '_, '_> {
         Ok(if signed && sh > 0 { ((v << sh) as i64) >> sh } else { v as i64 })
     }
 
+    /// `#[rustc_legacy_const_generics]`: the arguments at `pos` are the callee's const generic arguments, which the
+    /// checker left without a value (`args`): each is evaluated and takes the next such place, in order.
+    pub fn legacy_const_args(&mut self, pos: &[usize], argn: &[u32], args: &mut [u32]) -> R<()> {
+        let mut open = vec![];
+        for (i, &c) in args.iter().enumerate() {
+            if c & concorde_ty::consts::CONST_TAG != 0
+                && self.cx.list(c & !concorde_ty::consts::CONST_TAG).first() != Some(&concorde_ty::consts::ck::VALUE)
+            {
+                open.push(i);
+            }
+        }
+        let mut picks = vec![];
+        for (k, &p) in pos.iter().enumerate() {
+            let n = *argn.get(p).ok_or("legacy const generic argument missing")?;
+            let t = self.nty(n)?;
+            let v = self.arch_imm(n, t)?;
+            let slot = *open.get(k).ok_or("no const generic for a legacy const argument")?;
+            picks.push((slot, t, v));
+        }
+        for (slot, t, v) in picks {
+            let l = [concorde_ty::consts::ck::VALUE, t, v as u32, (v as u64 >> 32) as u32];
+            args[slot] = concorde_ty::consts::CONST_TAG | self.cx.tcx().intern_list(&l);
+        }
+        Ok(())
+    }
+
     /// A call of the `extern "unadjusted"` fn `def` with the argument nodes `argn`: the intrinsic's code from the
     /// table. `None` when `def` is not such a fn, or is a barrier (`call.rs`, `llvm_intrinsic`).
     pub fn arch_call(&mut self, def: u32, argn: &[u32], _ret: u32) -> R<Option<V>> {

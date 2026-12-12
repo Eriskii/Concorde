@@ -155,10 +155,20 @@ impl Fx<'_, '_, '_> {
                 if let Some(v) = self.arch_call(e[1], argn, ret)? {
                     return Ok(v);
                 }
-                let args = self.cx.list(e[2]);
+                let mut args = self.cx.list(e[2]);
+                // Only a call in the legacy form passes them as arguments (`f::<N>(x)` has its turbofish).
+                let mut legacy = self.cx.legacy_const_generics(e[1]).unwrap_or_default();
+                if legacy.iter().any(|&p| p >= argn.len()) {
+                    legacy.clear();
+                }
+                if !legacy.is_empty() {
+                    self.legacy_const_args(&legacy, argn, &mut args)?;
+                }
                 let mut vals = vec![];
-                for &a in argn {
-                    vals.push(self.expr_t(a)?);
+                for (i, &a) in argn.iter().enumerate() {
+                    if !legacy.contains(&i) {
+                        vals.push(self.expr_t(a)?);
+                    }
                 }
                 self.call_def(e[1], args, vals, ret)
             }

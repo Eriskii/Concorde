@@ -18,12 +18,19 @@ inline Look first_seg_lookup(
     return lex_lookup(t, m, cr, ns, name, ignore_gp, own, ovf);
 }
 
+// Whether an import changed something, and the thread's fuel after it (`process_import_ool`).
+struct ImportF { bool changed; RFuel f; };
+
+inline ImportF importf(bool changed, RFuel f) {
+    ImportF r; r.changed = changed; r.f = f; return r;
+}
+
 // Runs one import as far as the facts allow, on the thread's fuel. Returns true if something changed. `lenient`:
 // undetermined lookups count as absent (final pass only).
-__attribute__((noinline)) bool process_import(
+__attribute__((noinline)) ImportF process_import_ool(
     thread const Tab& t, device const uint4* imp0, device const uint4* imp1, device const uint* segw,
     device atomic_uint* istate, device const uint* epos, device const uint* gp_of_imp, device atomic_uint* status,
-    uint ik, bool lenient, thread RFuel& ovf
+    uint ik, bool lenient, RFuel ovf
 ) {
     uint4 i0 = imp0[ik];
     uint4 i1 = imp1[ik];
@@ -41,7 +48,7 @@ __attribute__((noinline)) bool process_import(
     if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
     ovf.bits = 0u;
     if (w.status == PW_INDET) {
-        if (!lenient) return false;
+        if (!lenient) return importf(false, ovf);
         w.status = PW_FAIL;
     }
     if (glob) {
@@ -50,11 +57,11 @@ __attribute__((noinline)) bool process_import(
         if ((fl & IMP_PRELUDE) != 0u) atomic_store_explicit(&t.cprelude[cr], target, memory_order_relaxed);
         else atomic_store_explicit(&t.gtarget[gp], target, memory_order_relaxed);
         atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);
-        return true;
+        return importf(true, ovf);
     }
     if (nseg == 0u) {
         atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);
-        return true;
+        return importf(true, ovf);
     }
     if (w.status == PW_FAIL) {
         for (uint ns = 0; ns < 3u; ns++) {
@@ -62,7 +69,7 @@ __attribute__((noinline)) bool process_import(
         }
         atomic_fetch_add_explicit(&status[ST_UNRESOLVED], 1u, memory_order_relaxed);
         atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);
-        return true;
+        return importf(true, ovf);
     }
     uint nm = segw[off + nseg - 1u];
     bool pending = false, found = false, changed = false;
@@ -106,7 +113,18 @@ __attribute__((noinline)) bool process_import(
         atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);
         changed = true;
     }
-    return changed;
+    return importf(changed, ovf);
+}
+
+// `process_import_ool` with the thread's fuel in and out.
+inline bool process_import(
+    thread const Tab& t, device const uint4* imp0, device const uint4* imp1, device const uint* segw,
+    device atomic_uint* istate, device const uint* epos, device const uint* gp_of_imp, device atomic_uint* status,
+    uint ik, bool lenient, thread RFuel& ovf
+) {
+    ImportF r = process_import_ool(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, lenient, ovf);
+    ovf = r.f;
+    return r.changed;
 }
 
 kernel void res_import_round(

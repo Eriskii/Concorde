@@ -54,6 +54,13 @@ inline Look look_make(uint status, uint res, uint vis, uint flags) {
     Look l; l.status = status; l.res = res; l.vis = vis; l.flags = flags; return l;
 }
 
+// A lookup's answer and the thread's fuel after it: what the out-of-line lookups return (`common.metal`).
+struct LookF { Look l; RFuel f; };
+
+inline LookF lookf(Look l, RFuel f) {
+    LookF r; r.l = l; r.f = f; return r;
+}
+
 // First entry of (container c, ns, name), or NONE.
 inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name, thread RFuel& ovf) {
     uint2 s = t.seg[c];
@@ -69,8 +76,8 @@ inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name, thread R
 
 // Looks `name` up in container c0: explicit entries first, then the globs (recursively). `ovf` gets OVF_DEPTH if the
 // glob chain is deeper than the explicit stack, OVF_FUEL (and the answer is INDET) if the lookup runs out of fuel.
-__attribute__((noinline)) Look look_in(
-    thread const Tab& t, uint c0, uint ns, uint name, uint ignore_gp, uint3 own, uint from0, thread RFuel& ovf
+__attribute__((noinline)) LookF look_in_ool(
+    thread const Tab& t, uint c0, uint ns, uint name, uint ignore_gp, uint3 own, uint from0, RFuel ovf
 ) {
     uint fc[LK_DEPTH], fg[LK_DEPTH], fvia[LK_DEPTH], ares[LK_DEPTH], avis[LK_DEPTH], ast[LK_DEPTH];
     uint sp = 0;
@@ -79,7 +86,7 @@ __attribute__((noinline)) Look look_in(
     Look ret = look_make(LK_ABSENT, 0u, 0u, 0u);
     uint f = 0u;
     while (true) {
-        if (!rtake(ovf, ++f > FUEL_LOOK)) return look_make(LK_INDET, 0u, 0u, 0u);
+        if (!rtake(ovf, ++f > FUEL_LOOK)) return lookf(look_make(LK_INDET, 0u, 0u, 0u), ovf);
         uint c = fc[sp];
         uint fromlvl = (sp == 0u) ? from0 : fc[sp - 1u];
         if (!have) {
@@ -94,7 +101,7 @@ __attribute__((noinline)) Look look_in(
                     bool pend = false;
                     Look any = look_make(LK_ABSENT, 0u, 0u, 0u);
                     for (uint j = e; j < end && t.ekey[j] == key; j++) {
-                        if (!rtake(ovf, ++f > FUEL_LOOK)) return look_make(LK_INDET, 0u, 0u, 0u);
+                        if (!rtake(ovf, ++f > FUEL_LOOK)) return lookf(look_make(LK_INDET, 0u, 0u, 0u), ovf);
                         if (j == own.x || j == own.y || j == own.z) continue;
                         uint v = load_u32(&t.eval[j]);
                         bool acc = vis_accessible(t.cinfo, load_u32(&t.evis[j]), fromlvl, ovf);
@@ -105,7 +112,7 @@ __attribute__((noinline)) Look look_in(
                             else if (any.status == LK_ABSENT) any = look_make(LK_FOUND, v, load_u32(&t.evis[j]), 0u);
                         }
                     }
-                    if (!have && pend) return look_make(LK_INDET, 0u, 0u, 0u);
+                    if (!have && pend) return lookf(look_make(LK_INDET, 0u, 0u, 0u), ovf);
                     if (!have && any.status == LK_FOUND) { ret = any; have = true; }
                 }
             }
@@ -113,7 +120,7 @@ __attribute__((noinline)) Look look_in(
                 uint hi = t.gseg[c].y;
                 bool pushed = false;
                 while (fg[sp] < hi) {
-                    if (!rtake(ovf, ++f > FUEL_LOOK)) return look_make(LK_INDET, 0u, 0u, 0u);
+                    if (!rtake(ovf, ++f > FUEL_LOOK)) return lookf(look_make(LK_INDET, 0u, 0u, 0u), ovf);
                     uint gp = fg[sp];
                     fg[sp] = gp + 1u;
                     if (gp == ignore_gp) continue;
@@ -138,11 +145,11 @@ __attribute__((noinline)) Look look_in(
                 else ret = look_make(LK_ABSENT, 0u, 0u, 0u);
             }
         }
-        if (sp == 0u) return ret;
+        if (sp == 0u) return lookf(ret, ovf);
         uint gp = fvia[sp];
         sp--;
         have = false;
-        if (ret.status == LK_INDET) return ret;
+        if (ret.status == LK_INDET) return lookf(ret, ovf);
         if (ret.status == LK_WEAK) {
             ast[sp] |= 2u;
         } else if (ret.status == LK_FOUND && vis_accessible(t.cinfo, ret.vis, fc[sp], ovf)) {
@@ -155,6 +162,15 @@ __attribute__((noinline)) Look look_in(
     }
 }
 
+// `look_in_ool` with the thread's fuel in and out.
+inline Look look_in(
+    thread const Tab& t, uint c0, uint ns, uint name, uint ignore_gp, uint3 own, uint from0, thread RFuel& ovf
+) {
+    LookF r = look_in_ool(t, c0, ns, name, ignore_gp, own, from0, ovf);
+    ovf = r.f;
+    return r.l;
+}
+
 // The primitive type named `name`, as a Res, or 0.
 inline uint prim_of(thread const Tab& t, uint name) {
     if (name == NONE) return 0u;
@@ -165,28 +181,37 @@ inline uint prim_of(thread const Tab& t, uint name) {
 // Lexical lookup of the first segment of a path in module scope `m` of crate `cr`: the module's own names (with
 // globs), the extern prelude, the std prelude and the primitive types, in this order. `weak_ok`: an unresolved
 // glob does not stop the search (import paths; see the determinacy note).
-__attribute__((noinline)) Look lex_lookup(
-    thread const Tab& t, uint m, uint cr, uint ns, uint name, uint ignore_gp, uint3 own, thread RFuel& ovf
+__attribute__((noinline)) LookF lex_lookup_ool(
+    thread const Tab& t, uint m, uint cr, uint ns, uint name, uint ignore_gp, uint3 own, RFuel ovf
 ) {
     Look r = look_in(t, m, ns, name, ignore_gp, own, m, ovf);
-    if (r.status == LK_FOUND || r.status == LK_INDET) return r;
+    if (r.status == LK_FOUND || r.status == LK_INDET) return lookf(r, ovf);
     bool weak = (r.status == LK_WEAK);
     if (ns == NS_TYPE) {
         uint c2 = ext_find(t, cr, name, ovf);
-        if (c2 != NONE) return look_make(LK_FOUND, res_make(RC_DEF, t.croot_def[c2]), PUBLIC, 0u);
+        if (c2 != NONE) return lookf(look_make(LK_FOUND, res_make(RC_DEF, t.croot_def[c2]), PUBLIC, 0u), ovf);
     }
     uint pre = load_u32(&t.cprelude[cr]);
-    if (pre == 0u) return look_make(LK_INDET, 0u, 0u, 0u);
+    if (pre == 0u) return lookf(look_make(LK_INDET, 0u, 0u, 0u), ovf);
     if (pre != NONE) {
         Look p = look_in(t, pre - 1u, ns, name, ignore_gp, own, m, ovf);
-        if (p.status == LK_FOUND && vis_accessible(t.cinfo, p.vis, m, ovf)) return p;
-        if (p.status == LK_INDET || p.status == LK_WEAK) return look_make(LK_INDET, 0u, 0u, 0u);
+        if (p.status == LK_FOUND && vis_accessible(t.cinfo, p.vis, m, ovf)) return lookf(p, ovf);
+        if (p.status == LK_INDET || p.status == LK_WEAK) return lookf(look_make(LK_INDET, 0u, 0u, 0u), ovf);
     }
     if (ns == NS_TYPE) {
         uint pr = prim_of(t, name);
-        if (pr != 0u) return look_make(LK_FOUND, pr, PUBLIC, 0u);
+        if (pr != 0u) return lookf(look_make(LK_FOUND, pr, PUBLIC, 0u), ovf);
     }
-    return weak ? look_make(LK_WEAK, 0u, 0u, 0u) : look_make(LK_ABSENT, 0u, 0u, 0u);
+    return lookf(weak ? look_make(LK_WEAK, 0u, 0u, 0u) : look_make(LK_ABSENT, 0u, 0u, 0u), ovf);
+}
+
+// `lex_lookup_ool` with the thread's fuel in and out.
+inline Look lex_lookup(
+    thread const Tab& t, uint m, uint cr, uint ns, uint name, uint ignore_gp, uint3 own, thread RFuel& ovf
+) {
+    LookF r = lex_lookup_ool(t, m, cr, ns, name, ignore_gp, own, ovf);
+    ovf = r.f;
+    return r.l;
 }
 
 // Result of walking the first `plen` segments of a path.

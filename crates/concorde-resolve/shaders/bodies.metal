@@ -165,10 +165,12 @@ inline bool add_local(
 // Where binding node `i` (inside body `b`, which ends at `end`) becomes visible (`vf`) and where its scope ends (`se`):
 // a `let` binds after the statement until the end of its block, a match arm from its pattern on, closure parameters in
 // the closure, a `for` pattern in the loop body, `if let` / `while let` bindings after the `let` until the end of the
-// then block (the loop block), or until the end of the arm for an `if let` guard.
-__attribute__((noinline)) void binding_scope(
-    thread const Arena& a, uint b, uint i, uint end, thread uint& vf, thread uint& se, thread RFuel& ovf
-) {
+// then block (the loop block), or until the end of the arm for an `if let` guard. Out of line: `vf` and `se`, and the
+// thread's fuel after it, come back in the value it returns (`common.metal`).
+struct ScopeF { uint vf; uint se; RFuel f; };
+
+__attribute__((noinline)) ScopeF binding_scope_ool(thread const Arena& a, uint b, uint i, uint end, RFuel ovf) {
+    uint vf, se;
     uint owner = a.parent[i];
     uint f = 0u;
     while (owner != NONE && owner > b) {
@@ -232,6 +234,18 @@ __attribute__((noinline)) void binding_scope(
             }
         }
     }
+    ScopeF r; r.vf = vf; r.se = se; r.f = ovf;
+    return r;
+}
+
+// `binding_scope_ool` with the thread's fuel in and out.
+inline void binding_scope(
+    thread const Arena& a, uint b, uint i, uint end, thread uint& vf, thread uint& se, thread RFuel& ovf
+) {
+    ScopeF r = binding_scope_ool(a, b, i, end, ovf);
+    vf = r.vf;
+    se = r.se;
+    ovf = r.f;
 }
 
 // Def-site hygiene of `macro` (2.0): a path such a macro wrote that the call site left unresolved resolves in the

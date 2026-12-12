@@ -108,6 +108,8 @@ pub struct Fx<'c, 'a, 'm> {
     /// The landing pad every call gets meanwhile (`Op::b` form), instead of the live entries': the terminate pad in
     /// cleanup code, a check site's pad in its panic block.
     pub unwind_override: Option<u32>,
+    /// Call arguments evaluated while the later ones are (`eval_args`): drop entries for the landing pads only.
+    pub arg_ents: Vec<DropEnt>,
     /// The fn's ABI cannot unwind (`Cx::nounwind_abi`): its landing pads end in `panic_cannot_unwind` instead of
     /// `_Unwind_Resume`, and a call without one gets that abort as its pad.
     pub nounwind: bool,
@@ -168,6 +170,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             pads: FxMap::default(),
             pending_pads: vec![],
             unwind_override: None,
+            arg_ents: vec![],
             nounwind: false,
             terminate: [None; 2],
         }

@@ -33,10 +33,11 @@ impl<'m> Fx<'_, '_, 'm> {
         if let Some(u) = self.unwind_override {
             return u;
         }
-        if self.temps.is_empty() && self.scopes.iter().all(|s| s.is_empty()) {
+        if self.temps.is_empty() && self.arg_ents.is_empty() && self.scopes.iter().all(|s| s.is_empty()) {
             return if self.nounwind { self.terminate_pad(true) } else { 0 };
         }
-        let mut live: Vec<DropEnt> = self.temps.iter().chain(self.scopes.iter().flatten()).copied().collect();
+        let mut live: Vec<DropEnt> =
+            self.temps.iter().chain(&self.arg_ents).chain(self.scopes.iter().flatten()).copied().collect();
         live.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
         let key: Vec<u32> = live.iter().map(|e| e.seq).collect();
         if let Some(&blk) = self.pads.get(&key) {
@@ -46,6 +47,35 @@ impl<'m> Fx<'_, '_, 'm> {
         self.pads.insert(key, blk);
         self.pending_pads.push((blk, live));
         blk.0 + 1
+    }
+
+    /// Evaluates call arguments in order. When the program unwinds, each one but the last that is a value with drop
+    /// glue is a drop entry while the later ones are evaluated (rustc drops evaluated operands when a later one panics:
+    /// `take(D(1), fail())` drops `D(1)`, `x.with(fail())` the moved `x`); the call takes them, so they are gone again
+    /// when this returns.
+    pub fn eval_args(&mut self, nodes: &[u32]) -> R<Vec<(crate::expr::V, u32)>> {
+        use crate::expr::V;
+        let mark = self.arg_ents.len();
+        let mut vals = Vec::with_capacity(nodes.len());
+        for (i, &a) in nodes.iter().enumerate() {
+            let (v, t) = self.expr_t(a)?;
+            if self.unwinds && i + 1 < nodes.len() && self.cx.needs_drop(t) {
+                let pl = match v {
+                    V::Mem(p) => Some(p),
+                    V::Sc(s, _) => Some(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
+                    V::Zst => None,
+                };
+                if let Some(pl) = pl {
+                    // Always initialized: a constant 1 is its flag.
+                    let one = self.konst(TY_I8, 1);
+                    let e = self.new_ent(pl, t, one);
+                    self.arg_ents.push(e);
+                }
+            }
+            vals.push((v, t));
+        }
+        self.arg_ents.truncate(mark);
+        Ok(vals)
     }
 
     /// Runs `f` (which emits one call) with the landing pad of a call emitted now.

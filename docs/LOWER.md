@@ -164,6 +164,10 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   (exit status 101) and spawned threads (`join` returns `Err`) go through it.
 - **The panic runtime**: `__rust_start_panic` and `__rust_panic_cleanup` (declared `extern` by std) call `panic_unwind`'s
   definitions, `__rust_drop_panic` and `__rust_foreign_exception` std's (`internal_symbol`).
+- **Evaluated arguments** (`eval_args`): while a call's later arguments are evaluated, each earlier one that is a
+  value with drop glue is a drop entry (always initialized: a constant 1 is its flag), so `take(D(1), fail())` drops
+  `D(1)` and `x.with(fail())` the moved `x`, as rustc drops evaluated operands; the call takes them. Fn, method, closure,
+  fn-pointer and virtual calls; not yet the fields of a struct literal, tuple or array being built.
 - **Drop glue** of a struct, tuple or closure: while its fields are dropped in order after `Drop::drop`, each is a drop
   entry behind a flag, so a panic in `Drop::drop` or in a field's drop still drops the fields after it; an array or
   slice's element loop keeps the rest (a slice behind a flag) as an entry, so a panic in an element's drop drops the
@@ -176,9 +180,10 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   so `set_hook` after a caught panic deadlocked); `[x; _]` takes its length from the type it coerces to (panic_unwind's
   `private: [ptr::null(); _]`); three checker rules (`TYPES.md` 36-38: raw pointer unsizing, lifetime bounds in body
   types, aliases of projections).
-- **The flat walk** stops at fns whose ABI cannot unwind (their calls all get pads); the functions it covers have no
-  drop entries, so no pads (`flat check` stays at 0 different).
-- **Tests**: `tests/m6` (`run_m6.py`: stdout, stderr without thread ids and backtrace frames, exit status), 9 of 11.
+- **The flat walk** stops at fns whose ABI cannot unwind (their calls all get pads) and at calls with an argument but
+  the last that needs drop (`eval_args`); the functions it covers have no drop entries, so no pads (`flat check` stays
+  at 0 different).
+- **Tests**: `tests/m6` (`run_m6.py`: stdout, stderr without thread ids and backtrace frames, exit status), 10 of 12.
   The two others (a panic in a destructor during unwinding, a panic out of an `extern "C"` fn) print the right lines up
   to `stack backtrace:` and then trap: a second panic makes std print a full backtrace, and its symbolization (std's
   `backtrace` with gimli, object and addr2line) still has checker and lowering failures (`object`'s `object_map`: a
@@ -186,8 +191,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
 - **Cost** (std hello, interleaved medians of 9, load 9-11): lower 43.5 -> 43.7 ms, codegen 12.5 -> 14.3 ms, total
   243.7 -> 246.0 ms; 2,325,002 -> 2,391,673 ops (+2.9%), executable 23,567,288 -> 24,211,320 bytes (`__unwind_info`
   59 KB, LSDAs 82 KB).
-- **Not done**: `#[rustc_nounwind]` and nounwind callees (rustc drops their pads); arguments already evaluated when a
-  later argument panics are not dropped (they are not entries); temporaries of a block's tail follow the lowerer's
+- **Not done**: `#[rustc_nounwind]` and nounwind callees (rustc drops their pads); fields of an aggregate being built
+  when a later field panics are not dropped (they are not entries); temporaries of a block's tail follow the lowerer's
   edition-2024 order (dropped before the block's locals), unwinding or not; foreign exceptions are untested.
 
 ### What is implemented (2026-12-10)

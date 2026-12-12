@@ -2,6 +2,11 @@
 //! over lexer token texts. Anything else (paths, calls, casts of non-literals) is `None`: that needs const eval.
 
 pub fn eval(toks: &[String]) -> Option<i128> {
+    eval_with(toks, &|_: &str| None)
+}
+
+/// `eval` with `name` giving the value of a bare identifier (a const item of the enum's module).
+pub fn eval_with(toks: &[String], name: &dyn Fn(&str) -> Option<i128>) -> Option<i128> {
     // `<<` and `>>` may arrive as two tokens.
     let mut t: Vec<String> = Vec::new();
     for s in toks {
@@ -11,7 +16,7 @@ pub fn eval(toks: &[String]) -> Option<i128> {
             _ => t.push(s.clone()),
         }
     }
-    let mut p = P { t: &t, i: 0 };
+    let mut p = P { t: &t, i: 0, name };
     let v = p.expr(0)?;
     (p.i == t.len()).then_some(v)
 }
@@ -19,6 +24,7 @@ pub fn eval(toks: &[String]) -> Option<i128> {
 struct P<'a> {
     t: &'a [String],
     i: usize,
+    name: &'a dyn Fn(&str) -> Option<i128>,
 }
 
 fn prec(op: &str) -> Option<u8> {
@@ -80,8 +86,12 @@ impl P<'_> {
                 self.i += 1;
                 Some(v)
             }
-            _ => {
-                let v = literal(&self.t[self.i])?;
+            s => {
+                let v = match literal(s) {
+                    Some(v) => v,
+                    None if s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => (self.name)(s)?,
+                    None => return None,
+                };
                 self.i += 1;
                 Some(v)
             }

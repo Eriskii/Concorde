@@ -398,8 +398,8 @@ runs); now codegen ends first and the kernel tears down what they had not freed 
 same for both, 43 ms). The driver's two of them now run at `Utility`: two rounds, wall 266.3 -> 264.4 and 257.5 ->
 251.1 (main: 266.0 and 259.3), teardown 23.3 -> 20.1 and 23.2 -> 18.6. The rest belongs to the exit's design: free
 earlier (the world's parts lowering does not read, during lowering) or less. (Done since: the allocator's memory is
-unmapped on 8 threads before `_exit` and the GPU scratch freed during lowering, wall - stages 20.8 -> 12.4 ms; "Exit",
-2026-12-12.)
+unmapped on 8 threads before `_exit` and the GPU scratch freed during lowering: external wall 231.4 -> 222.4 ms, the
+exit 15.9 -> 8.7 ms; "Exit", 2026-12-12.)
 
 With `CONCORDE_STRIP=0` the same binary writes every function and needs two runs again (stage 21.4 ms). The merge's
 measure costs 0.4 ms (its copy threads, 3-4 ms more CPU in all, now end after the data layout); the shards could record
@@ -854,16 +854,17 @@ buffers, 242,905,088 bytes). The module (its 512 MB ops buffer, 38 MB touched) i
 own main..end of stages, so the GPU-lock waits inside the build drop out: `exec .. main`, the printing, the release
 and the teardown):
 
-21 runs, load 7.4-8.4, no run waited for the GPU lock:
+21 runs each, no run waited for the GPU lock but one of main's (two sets: load 7.4-8.4 against `0b726a7`, load
+8.3-8.9 against `10d53b0`):
 
-| | main | this branch (`0b726a7`) |
-| --- | ---: | ---: |
-| external wall | 238.1 (229.5) | 229.8 (222.6) |
-| main .. end of stages | 218.3 (209.7) | 217.4 (209.9) |
-| release inside the process | - | 3.7 (3.4) |
-| teardown | 17.4 (15.6) | 5.1 (3.3) |
-| wall - stages | 20.8 (19.1) | 12.4 (10.4) |
-| codegen + link + sign | 6.05 (5.21) | 6.25 (5.29) |
+| | main | `0b726a7` | main | `10d53b0` |
+| --- | ---: | ---: | ---: | ---: |
+| external wall | 238.1 (229.5) | 229.8 (222.6) | 231.4 (225.6) | 222.4 (219.3) |
+| main .. end of stages | 218.3 (209.7) | 217.4 (209.9) | 211.1 (205.8) | 211.4 (206.5) |
+| release inside the process | - | 3.7 (3.4) | - | 3.65 (3.30) |
+| teardown | 17.4 (15.6) | 5.1 (3.3) | 15.9 (14.1) | 4.9 (3.4) |
+| wall - stages | 20.8 (19.1) | 12.4 (10.4) | 19.2 (17.2) | 11.9 (10.4) |
+| codegen + link + sign | 6.05 (5.21) | 6.25 (5.29) | 5.72 (5.29) | 5.72 (5.18) |
 
 15 runs, load 13-16, every run waited for the GPU lock (so only what follows lowering is compared):
 

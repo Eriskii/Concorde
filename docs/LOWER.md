@@ -189,8 +189,9 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   `backtrace` with gimli, object and addr2line) still has checker and lowering failures (`object`'s `object_map`: a
   closure's return type with `?`; gimli's `read_u8_array`: `Default` for arrays; an addr2line closure capture).
 - **Cost** (std hello, interleaved medians of 9, load 9-11): lower 43.5 -> 43.7 ms, codegen 12.5 -> 14.3 ms, total
-  243.7 -> 246.0 ms; 2,325,002 -> 2,391,673 ops (+2.9%), executable 23,567,288 -> 24,211,320 bytes (`__unwind_info`
-  59 KB, LSDAs 82 KB).
+  243.7 -> 246.0 ms (load 13, with the argument entries: lower 62.3 -> 63.8, codegen 14.8 -> 16.7, total 308.3 ->
+  307.7); 2,325,002 -> 2,392,315 ops (+2.9%), executable 23,567,288 -> 24,194,808 bytes (`__unwind_info` 59 KB, LSDAs
+  82 KB).
 - **Not done**: `#[rustc_nounwind]` and nounwind callees (rustc drops their pads); fields of an aggregate being built
   when a later field panics are not dropped (they are not entries); temporaries of a block's tail follow the lowerer's
   edition-2024 order (dropped before the block's locals), unwinding or not; foreign exceptions are untested.

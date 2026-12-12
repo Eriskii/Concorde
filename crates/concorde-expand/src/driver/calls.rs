@@ -20,6 +20,7 @@
 //! serial order.
 
 use super::jobs::{Planned, RuleJob};
+use super::outs::Out;
 use super::*;
 use crate::builtins::{self, BuiltinPlan, Call};
 use crate::parse::FragParser;
@@ -62,7 +63,7 @@ enum CallPlan {
 
 /// An output placed at the end of the token buffer, to be written by `flush`: its first token and what it is (a
 /// builtin's plan with what its texts became).
-enum Placed {
+pub(super) enum Placed {
     Rules(PlanOut),
     Builtin(Box<BuiltinPlan>, Vec<(u32, u32)>),
 }
@@ -249,7 +250,7 @@ impl Expander {
                 msg: format!("parse error in expansion: {} (token {})", e.message, e.token + lo as u32),
             });
         }
-        let base = self.append_parsed(&parsed.arena, lo as u32, NONE);
+        let base = self.append_parsed(parsed.arena.seg(), lo as u32, NONE);
         let first_exp = self.expansions.len();
         for &(node, m, arm, _) in &jobs {
             let idx = self.expansions.len() as u32;
@@ -302,16 +303,12 @@ impl Expander {
             which.push(i);
             next += self.prog.macro_classes(c.m).len() as u32;
         }
-        let mut plans: Vec<Option<CallPlan>> = (0..calls.len()).map(|_| None).collect();
-        for (p, i) in self.plan_jobs(&jobs, false).into_iter().zip(which) {
-            plans[i] = Some(CallPlan::Rules(p));
-        }
-        // The builtins on the pool too, blocks of them claimed as workers go.
+        // The builtins in the same pool job, blocks of them claimed as workers go.
         const BLOCK: usize = 64;
         let slots: Vec<std::sync::Mutex<Vec<CallPlan>>> =
             (0..built.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
         let claim = AtomicUsize::new(0);
-        let work = |_id: usize| {
+        let work = || {
             loop {
                 let b = claim.fetch_add(1, Ordering::Relaxed);
                 if b >= slots.len() {
@@ -329,16 +326,97 @@ impl Expander {
                 *slots[b].lock().unwrap() = out;
             }
         };
-        self.par(built.len(), &work);
+        let mut plans: Vec<Option<CallPlan>> = (0..calls.len()).map(|_| None).collect();
+        for (p, i) in self.plan_jobs_and(&jobs, false, built.len(), &work).into_iter().zip(which) {
+            plans[i] = Some(CallPlan::Rules(p));
+        }
         for (p, &i) in slots.into_iter().flat_map(|m| m.into_inner().unwrap()).zip(&built) {
             plans[i] = Some(p);
         }
         (plans, bases)
     }
 
+    /// The builtin calls `calls` (`(node, macro, call)`) of an item round, expanded in order as `expand_call` would
+    /// (contexts, symbols, source, tokens), but planned on the pool first and their outputs written together; an
+    /// output record each is pushed to `outs`.
+    pub(super) fn builtins_planned(&mut self, calls: &[(u32, u32, Call)], outs: &mut Vec<Out>, st: &mut RoundStats) {
+        // Plans for context bases predicted from the calls before (as `plan_calls` does).
+        let mut next = self.hyg.ctx.len() as u32;
+        let mut bases = Vec::with_capacity(calls.len());
+        for &(_, m, _) in calls {
+            bases.push(next);
+            next += builtin_ctxs(self.macros[m as usize].builtin);
+        }
+        self.syms.prepare(&self.src);
+        const BLOCK: usize = 64;
+        let slots: Vec<std::sync::Mutex<Vec<Option<CallPlan>>>> =
+            (0..calls.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
+        let claim = AtomicUsize::new(0);
+        let work = |_id: usize| {
+            loop {
+                let b = claim.fetch_add(1, Ordering::Relaxed);
+                if b >= slots.len() {
+                    break;
+                }
+                let out = (b * BLOCK..((b + 1) * BLOCK).min(calls.len()))
+                    .map(|i| {
+                        let (_, m, call) = calls[i];
+                        let id = self.macros[m as usize].builtin;
+                        (!builtins::is_item(id)).then(|| {
+                            let mut p = Box::new(BuiltinPlan::new(bases[i]));
+                            let r = builtins::plan_builtin(self, m, id, &call, &mut p);
+                            CallPlan::Builtin(p, r)
+                        })
+                    })
+                    .collect();
+                *slots[b].lock().unwrap() = out;
+            }
+        };
+        self.par(calls.len(), &work);
+        let plans = slots.into_iter().flat_map(|m| m.into_inner().unwrap());
+        let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(calls.len());
+        let mut end = self.toks.len();
+        for (&(node, m, call), plan) in calls.iter().zip(plans) {
+            let start = end;
+            let r = match plan {
+                Some(CallPlan::Builtin(mut p, r)) if p.begin.is_none() || p.base == self.hyg.ctx.len() as u32 => {
+                    let res = self.apply_effects(&mut p);
+                    r.map(|()| {
+                        end += p.n_tok as usize;
+                        placed.push((start, Placed::Builtin(p, res)));
+                        0
+                    })
+                }
+                _ => {
+                    // Not planned (the item-position builtins) or planned for another context base: in place.
+                    self.flush(&mut placed, end);
+                    let r = self.expand_call(m, &call, None, true);
+                    end = self.toks.len();
+                    r
+                }
+            };
+            match r {
+                Ok(arm) => {
+                    // What `out_of` records for a builtin (it leaves `last` at its default).
+                    outs.push(Out::new(start as u32, end as u32, node, m, arm, 0, (0, 0)));
+                    st.invocations += 1;
+                }
+                Err(msg) => {
+                    if self.toks.len() > start {
+                        self.truncate_toks(start);
+                    }
+                    end = start;
+                    self.diags.push(Diag { node, msg });
+                    st.failed += 1;
+                }
+            }
+        }
+        self.flush(&mut placed, end);
+    }
+
     /// Writes the outputs `placed` (each at its first token; together the buffer's tokens up to `end`) in parallel,
     /// and empties it.
-    fn flush(&mut self, placed: &mut Vec<(usize, Placed)>, end: usize) {
+    pub(super) fn flush(&mut self, placed: &mut Vec<(usize, Placed)>, end: usize) {
         if placed.is_empty() {
             return;
         }

@@ -168,7 +168,7 @@ impl Expander {
     /// Links the parse of staged bodies into the arena: the roots of piece `i` go under leaf `order[i]`; parse
     /// errors become diagnostics on the leaf.
     pub fn attach_bodies(&mut self, st: &StagedBodies, parsed: &crate::parse::Parsed) {
-        let base = self.append_parsed(&parsed.arena, st.lo as u32, NONE);
+        let base = self.append_parsed(parsed.arena.seg(), st.lo as u32, NONE);
         self.link_bodies(st, base, &parsed.errors);
     }
 

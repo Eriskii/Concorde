@@ -13,8 +13,10 @@ use concorde_cpu::RawSlice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Fewer jobs than this run on the calling thread (waking the pool costs more than they take).
-const PAR_MIN: usize = 24;
+/// Fewer jobs than this run on the calling thread (waking the pool costs more than they take). The item rounds'
+/// waves of chained calls have dozens of jobs each: 24 -> 64 made round 0 and the rounds after it about 0.8 ms faster
+/// (`examples/expand_timing`, 11 interleaved runs, load 4-5; 48 to 128 alike).
+const PAR_MIN: usize = 64;
 
 pub(crate) struct RuleJob {
     pub node: u32,
@@ -56,6 +58,18 @@ impl Expander {
 
     /// Matches and transcribes every job (no token is written); `defer` leaves template bodies out (`ExpandOptions`).
     pub(crate) fn plan_jobs(&self, jobs: &[RuleJob], defer: bool) -> Vec<Planned> {
+        self.plan_jobs_and(jobs, defer, 0, &|| ())
+    }
+
+    /// `plan_jobs`, with `also` run by every worker of the same pool job once the jobs are all claimed (it claims
+    /// work of its own; `also_n` is how many items it has, for the decision to wake the pool).
+    pub(crate) fn plan_jobs_and(
+        &self,
+        jobs: &[RuleJob],
+        defer: bool,
+        also_n: usize,
+        also: &(dyn Fn() + Sync),
+    ) -> Vec<Planned> {
         let n = jobs.len();
         let slots: Vec<Mutex<Option<Planned>>> = (0..n).map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
@@ -81,8 +95,9 @@ impl Expander {
                 };
                 *slots[j].lock().unwrap() = Some(p);
             }
+            also();
         };
-        self.par(n, &work);
+        self.par(n + also_n, &work);
         slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
     }
 

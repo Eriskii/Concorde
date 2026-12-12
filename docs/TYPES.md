@@ -1159,29 +1159,29 @@ read, not any id order in lowering.)
 
 ### Coroutines and async (agent "async", 2026-12-12)
 
-63. **Coroutine types** (`concorde_ty::consts::coro`, `Tcx::coro_of`): `CLOSURE(def, [parent args.., (UINT0 + flavor,
+76. **Coroutine types** (`concorde_ty::consts::coro`, `Tcx::coro_of`): `CLOSURE(def, [parent args.., (UINT0 + flavor,
    yield), fn(resume) -> return, upvars])`; flavor 0 a `#[coroutine]` closure (`Coroutine<R>`), 1 `async` (`Future`,
    resume `ResumeTy`, yield `()`), 2 `gen` (`Iterator`, resume `()`, return `()`), 3 `async gen` (not supported yet).
    Everything that handles closures (renumbering, merge, captures, canonical forms) handles them as closures; where
    they differ, `coro_of` says so. Completion (`typed.rs`) keeps the marker in the kind slot, its yield type resolved.
-64. Solver (`builtin.rs`): **the builtin impl of the flavor's trait** (`Coroutine<R>` with `R == resume` as its nested
+77. Solver (`builtin.rs`): **the builtin impl of the flavor's trait** (`Coroutine<R>` with `R == resume` as its nested
    equality, `Future`, `Iterator`, `AsyncIterator`), `Sized` and the marker traits; **no `Fn*`, `Copy` or `Clone`**
    (`fn_sig` is `None`); projections `Yield`, `Return`, `Output`, `Item`, and `DiscriminantKind::Discriminant` `u32`.
    `resume` / `poll` / `next` resolve to `Instance::Shim { builtin: "coroutine" }`. Lang items `coroutine`,
    `coroutine_yield`, `coroutine_return`, `future_output`, `async_iterator` (`World::lang_def` is a `LangDefs` now:
    more than 32 entries).
-65. **A closure with a `yield` of its own is a coroutine** (`closure.rs`, `coroutine.rs`, `has_own_yield`): its one
+78. **A closure with a `yield` of its own is a coroutine** (`closure.rs`, `coroutine.rs`, `has_own_yield`): its one
    parameter is the resume type (none: `()`). `yield v` coerces `v` to the yield type and has the resume type
    (`gen_yield`); `return` and the body's value go to the return type (`closure_ret_of` stops at closures and
    `async` / `gen` blocks; so do `break` and `continue` targets).
-66. **`async` and `gen` blocks are closure-like** (`gen_coro_block`): the node has the coroutine type, the block's
+79. **`async` and `gen` blocks are closure-like** (`gen_coro_block`): the node has the coroutine type, the block's
    value coerces to the return type (a tail with `c = 1` like a closure body; without a tail, the `BLOCK` item decides
    `()` / `!` into a variable that coerces at the last statement: `return` may have decided the type). Captures are
    analyzed as for closures (`capture.rs`, `capture_use.rs`: an inner block's captures are uses of the outer one's).
    The lockstep kernels send such `BLOCK` items (`a` set) to the CPU.
-67. **`e.await`** (`gen_await`): `<<E as IntoFuture>::IntoFuture as Future>::Output`, two queued projections; only
+80. **`e.await`** (`gen_await`): `<<E as IntoFuture>::IntoFuture as Future>::Output`, two queued projections; only
    inside an `async` block.
-68. **`async fn` / `gen fn`** (`prep/synth.rs`, `synth_async`; `prep/flatten.rs`): the signature's output (an error
+81. **`async fn` / `gen fn`** (`prep/synth.rs`, `synth_async`; `prep/flatten.rs`): the signature's output (an error
    for `async fn` from the header kernel, whose return type node's type is read back with `Dump::out_of`) becomes an
    opaque `impl Future<Output = T>` (`impl Iterator<Item = T>`); the body's root block is an `async move` (`gen move`)
    block whose captures are every parameter by value, first and in order, used or not (`capture.rs`, `param_moves`):
@@ -1190,9 +1190,9 @@ read, not any id order in lowering.)
    __arg; let <pat> = __arg;`). **`async` closures** (`prep::flatten::mark_async_closures`): a closure whose body is a
    block returns it as an `async` block that is not `move` (the future borrows the closure's captures, as an
    `AsyncFn` call does) and moves the closure's parameters in the same way. `AsyncFn*` bounds are not supported yet.
-69. **A `Coroutine<R>` obligation on a coroutine is evaluated** (`fire_oblig.rs`, like the `Fn*` ones on closures): its
+82. **A `Coroutine<R>` obligation on a coroutine is evaluated** (`fire_oblig.rs`, like the `Fn*` ones on closures): its
    nested equality binds the resume type (`|a| { .. }` resumed with `resume(5u8)`).
-70. **Bodies**: a trait bound's associated bindings in a body type (`Box<dyn Future<Output = u32>>`) are `lower_dyn`'s,
+83. **Bodies**: a trait bound's associated bindings in a body type (`Box<dyn Future<Output = u32>>`) are `lower_dyn`'s,
    not unsupported (`lower_ty.rs`, `genr.rs`); `Pin<Box<?T>>` to `Pin<Box<dyn ..>>` is an unsizing that waits for `?T`
    in phase 0 (`fire_basic.rs`, `pin_unsize`; `Box::pin(fut)` into a pinned object). The oracle comparison counts an
    `async` / `gen` block's type as non-semantic ("coroutine block": rustc types the desugared body's block by its

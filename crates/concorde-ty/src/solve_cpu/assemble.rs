@@ -125,6 +125,51 @@ impl Solver<'_> {
         false
     }
 
+    /// The term of `<args[0] as Tr>::item` from the bounds of the associated type `args[0]` projects: a binding in
+    /// one (`type D: DInt<H = Self>`), or a supertrait's (`Int: BitAnd<Output = Self>`). `None`: rigid.
+    pub(crate) fn alias_bound_proj(&mut self, item: u32, args: &[u32]) -> Option<u32> {
+        let g0 = args[0];
+        if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
+            return None;
+        }
+        let e = self.tcx.ent(g0);
+        let (aitem, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
+        let mut clauses = vec![];
+        for pr in self.w.preds_of(aitem).iter().take(64).copied().collect::<Vec<_>>() {
+            if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
+                continue;
+            }
+            match pr.kind {
+                pk::TRAIT => {
+                    let elems = self.tcx.list(pr.a).to_vec();
+                    let sub = self.tcx.subst_all(&elems, &pargs);
+                    for (t, a2) in self.elaborate(pr.b, &sub) {
+                        clauses.extend(self.super_projs(t, &a2));
+                    }
+                }
+                pk::PROJ => {
+                    let pe = self.tcx.ent(pr.a);
+                    if pe[0] == tk::ALIAS_PROJ {
+                        let al = self.tcx.list(pe[2]).to_vec();
+                        let sub = self.tcx.subst_all(&al, &pargs);
+                        let l = self.tcx.intern_list(&sub);
+                        let term = self.tcx.subst(pr.b, &pargs);
+                        clauses.push(Clause::Proj { item: pe[1], args: l, term });
+                    }
+                }
+                _ => {}
+            }
+        }
+        clauses.into_iter().find_map(|c| match c {
+            Clause::Proj { item: it, args: a, term }
+                if it == item && clause_matches(&self.tcx, self.tcx.list(a), args, &mut UState::new(0)) =>
+            {
+                Some(term)
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
         let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
         let n_env = super::solver::env_clauses(self.table.envs, &self.envs, env).len() as u32;

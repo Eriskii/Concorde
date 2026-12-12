@@ -100,8 +100,8 @@ non-negotiable.
   - **Front outputs**, when you touch the front: `cargo run --release -p concorde-front --example front_timing --
     --bodies --digest` prints the same hashes before and after unless the change is meant to alter them (say so).
   - **Flat lowering** (`CONCORDE_FLAT=check`, gates.sh's `flat:` line), when you touch concorde-lower: every function
-    the flat path walks must equal the lowerer's ("0 different"; after the merges of 2026-12-12, 179 differ until agent
-    gpulower fixes them).
+    the flat path walks must equal the lowerer's ("0 different"). The walk (`concorde-lower/src/flat/build/`) mirrors
+    the lowerer's paths it covers: a change there either goes into the walk too or makes the walk stop at it.
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

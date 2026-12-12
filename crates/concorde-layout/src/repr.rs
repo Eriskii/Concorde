@@ -14,6 +14,8 @@ pub struct Repr {
     pub linear: bool,
     /// `#[rustc_scalable_vector]` (SVE): a vector of the largest vector length, or a tuple of them (`scalable_type`).
     pub scalable: bool,
+    /// `#[rustc_scalable_vector(N)]`: the lanes per 128 bits (0 for a tuple). A lane's container is `128 / N` bits.
+    pub scalable_lanes: u8,
 }
 
 impl Repr {

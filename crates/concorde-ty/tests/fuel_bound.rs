@@ -31,6 +31,8 @@ fn tiny(opts: &FuelOpts) -> World {
 fn out_of_fuel(w: &World, what: &str) -> (String, Vec<f64>, f64) {
     let input = w.input();
     let (lim, caps) = (Limits::for_nodes(input.n_nodes), Caps::for_nodes(input.n_nodes));
+    // The wall time is the GPU's and the host's, not the build of the kernels (new fuel options are new sources).
+    w.stack.ctx.prewarm(&concorde_ty::kernel_names()).unwrap();
     let t = Instant::now();
     let run = concorde_ty::lower_once(&w.stack.ctx, &input, lim, caps);
     let ms = t.elapsed().as_secs_f64() * 1e3;

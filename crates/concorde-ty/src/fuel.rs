@@ -209,8 +209,11 @@ pub const WALK: u32 = 1 << 16;
 /// STEPS_PER_US` of GPU time at the GPU's throughput. A thread prepays `CHUNK` at a time, so a looping thread takes at
 /// least `CHUNK` of it.
 pub const POOL: u32 = 1 << 26;
-/// Steps a thread prepays from the pool at a time (`TY_CHUNK`; it wastes at most `CHUNK - 1`).
-pub const CHUNK: u32 = 16;
+/// Steps a thread prepays from the pool at a time (`TY_CHUNK`; it wastes at most `CHUNK - 1`). Measured on the std graph
+/// with every body (`CONCORDE_TY_FUEL_STATS=1`, 2026-12-12): with 16 the preparation buffer took 33.6M of its pool,
+/// almost all of it prepaid and not taken (millions of threads take a step or two); with 4, 12.1M, and the other
+/// buffers at most 4.1M. The GPU time does not change (6 buffers, 10.2 ms).
+pub const CHUNK: u32 = 4;
 /// Worst-case nanoseconds of one step of one thread (`safety::STEP_NS`: a dependent load that misses the caches).
 pub const STEP_NS: f64 = safety::STEP_NS;
 /// The looping kernels of one lowering round (`rounds.rs`), for `rounds_per_buffer`.

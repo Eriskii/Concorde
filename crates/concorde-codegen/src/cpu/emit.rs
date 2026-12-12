@@ -164,13 +164,15 @@ pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
             out[0] = 0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9;
             out[1] = 0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10;
         }
+        // As the kernel: the copy stops at the first offset past the field (which fails the compile).
         let (mut k, mut o) = (2usize, 0u32);
-        for s in (0..=3u32).rev() {
+        'copy: for s in (0..=3u32).rev() {
             let cnt = if s == 3 { n >> 3 } else { (n >> s) & 1 };
             for _ in 0..cnt {
                 let imm = (o >> s) & 0xFFF;
                 if (o >> s) >= 4096 {
                     bad = true;
+                    break 'copy;
                 }
                 out[k] = (0x3940_0000 | (s << 30)) | (imm << 10) | (10 << 5);
                 out[k + 1] = (0x3900_0000 | (s << 30)) | (imm << 10) | (9 << 5);

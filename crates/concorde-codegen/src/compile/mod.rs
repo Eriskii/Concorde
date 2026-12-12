@@ -39,6 +39,8 @@ struct LayoutParams {
 
 pub struct Backend {
     stencils: GpuBuffer<u8>,
+    /// The most steps one `cg_emit` thread takes for a stencil (`stages::stencil_steps`).
+    stencil_steps: u64,
     /// Profiling: run every stage in its own command buffer and time it.
     pub split_stages: bool,
 }
@@ -54,6 +56,8 @@ pub struct SetupTimes {
 
 #[derive(Default, Debug, Clone)]
 pub struct CompileTimes {
+    /// The command buffer's worst case by construction (`stages::worst_ms`), not a measurement.
+    pub worst_ms: f64,
     pub image_ms: f64,
     pub file_ms: f64,
     pub buffers_ms: f64,
@@ -123,7 +127,7 @@ impl Backend {
         b.dispatch_threadgroups(1, 32);
         drop(b.commit());
         Ok((
-            Backend { stencils, split_stages: false },
+            Backend { stencils, stencil_steps: stages::stencil_steps(STENCILS), split_stages: false },
             SetupTimes { shaders_ms, stencil_upload_ms, report: ctx.report() },
         ))
     }
@@ -196,6 +200,18 @@ impl Backend {
             out: out.buffer(),
             out_pages: out.buffer().len().div_ceil(4096),
         };
+        // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
+        // for that is an error naming the limit.
+        let worst = stages::worst_ms(&bufs, n, self.stencil_steps, bound);
+        if worst > concorde_gpu::safety::TARGET_MS {
+            let _ = std::fs::remove_file(path);
+            return Err(format!(
+                "codegen: the module ({n} ops, {bound} bytes) could take {worst:.0} ms of GPU time in one command buffer, \
+                 over the {} ms limit (docs/GPU-SAFETY.md)",
+                concorde_gpu::safety::TARGET_MS
+            ));
+        }
+        tm.worst_ms = worst;
         if self.split_stages {
             // Profiling mode: every stage in its own command buffer, timed on the GPU.
             for st in Stage::ALL {

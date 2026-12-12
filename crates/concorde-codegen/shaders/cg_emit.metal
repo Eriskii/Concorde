@@ -118,12 +118,18 @@ kernel void cg_emit(
             out[0] = 0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u;   // ldr x9, [sp, #d]
             out[1] = 0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u;  // ldr x10, [sp, #a]
         }
+        // Bounded (docs/GPU-SAFETY.md): an offset past the field's 4,096 steps fails the compile, so the copy stops
+        // there instead of running on for every byte of `op.b` (at most 4,096 + 3 iterations).
         uint k = 2u, o = 0u;
         for (uint s = 3; s != 0xFFFFFFFFu; s--) {
             uint cnt = (s == 3u) ? (n >> 3) : ((n >> s) & 1u);
             for (uint i = 0; i < cnt; i++) {
                 uint imm = (o >> s) & 0xFFFu;
-                if ((o >> s) >= 4096u) bad = true;
+                if ((o >> s) >= 4096u) {
+                    bad = true;
+                    s = 0u;
+                    break;
+                }
                 out[k++] = (0x39400000u | (s << 30)) | (imm << 10) | (10u << 5);  // ldr{b,h,w,x} x0, [x10, #o]
                 out[k++] = (0x39000000u | (s << 30)) | (imm << 10) | (9u << 5);   // str  x0, [x9, #o]
                 o += 1u << s;

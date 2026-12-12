@@ -200,8 +200,18 @@ impl Chk<'_> {
                     }
                     return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps });
                 }
+                // `IntoIterator` (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is not a by-value
+                // candidate of an array before 2021, nor of a boxed slice before 2024: `array.into_iter()` iterates by
+                // reference there (the autoref'd `&[T; N]` impl).
+                let skip_into_iter = mode == 0 && {
+                    let ed = self.edition(bi);
+                    (ed < 2021 && self.kind(ss) == tk::ARRAY) || (ed < 2024 && self.is_boxed_slice(ss))
+                };
                 let mut hits: Vec<(u32, u32)> = vec![];
                 for &(tr, item) in &tcands {
+                    if skip_into_iter && tr == self.lang.into_iterator {
+                        continue;
+                    }
                     if let Some(pb) = self.xform_matches(item, adj)
                         && self.trait_applicable(bi, tr, &pb)
                     {
@@ -221,6 +231,22 @@ impl Chk<'_> {
             }
         }
         None
+    }
+
+    /// The edition of the crate whose body `bi` is.
+    pub fn edition(&self, bi: usize) -> u16 {
+        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+        self.f.crate_edition.get(kr as usize).copied().unwrap_or(2024)
+    }
+
+    /// Whether `t` (shallow-resolved) is `Box<[T]>`.
+    fn is_boxed_slice(&mut self, t: u32) -> bool {
+        if self.kind(t) != tk::ADT || self.ent(t)[1] != self.lang.boxed {
+            return false;
+        }
+        let Some(&inner) = self.list(self.ent(t)[2]).first() else { return false };
+        let inner = self.shallow(inner);
+        self.kind(inner) == tk::SLICE
     }
 
     /// Whether `item` is unstable (`Facts::unstable`) under a feature the crate of body `bi` does not enable, and from

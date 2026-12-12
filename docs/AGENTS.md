@@ -50,17 +50,16 @@ non-negotiable.
    - Finish only CPU-side work, then report exactly what ran.
 2. **Keep each command buffer's worst case well under 100 ms of GPU time,** by construction (fuel x step cost x
    threads / parallelism), not only on the inputs you tried. Split work across several buffers.
-3. **Never loosen the guard.** Never raise `CONCORDE_GPU_MAX_MS` or `CONCORDE_GPU_ABORT_MS`, never loosen guard code
+3. **Never loosen the guard.** Never raise `CONCORDE_GPU_MAX_MS` or `CONCORDE_GPU_ABORT_MS` (60 s since 2026-12-12), never loosen guard code
    to make something pass, and never set `CONCORDE_GPU_LOCK=0`. (The lead changes the wait-abort, only after every
    kernel is time-bounded.)
 4. **Run GPU tests serially** (`cargo test ... -- --test-threads=1`), one GPU process of yours at a time. Other agents
    and the user's own jobs share the GPU, so waiting for it is normal.
-5. **New inputs on the GPU** (2026-12-12): every default-path kernel has a finite time bound per command buffer
-   (`docs/GPU-SAFETY.md`; at most about 190 ms in the conservative model). Small new test programs (the `tests/m*`
-   sets) may go through `concorde`. The tests/ui sweep waits until the lead raises `CONCORDE_GPU_ABORT_MS` to 60 s
-   (after every buffer is well under 100 ms in the conservative model): a queue wait of over 5 s behind the user's own
-   GPU jobs still trips the wire. Kernels gated behind `CONCORDE_GPU_UNBOUNDED=1` (GPU lexer, expander, checker) stay
-   off except on known small inputs.
+5. **Inputs on the GPU** (2026-12-12): every default-path command buffer has a worst case within 50 ms in the
+   conservative model (`docs/GPU-SAFETY.md`), and the wait-abort is 60 s, so any input may go through `concorde`,
+   including the tests/ui sweep. Opt-in paths over that bound stay off except on known small inputs: the flat lowering
+   on the GPU (`CONCORDE_FLAT=gpu|gpucheck`, 123 ms at its batch limit), the parser's `run_pass` test harness, and the
+   kernels gated behind `CONCORDE_GPU_UNBOUNDED=1` (GPU lexer, expander, checker).
 6. **Never attach debuggers or samplers** (lldb, gdb, sample, dtrace, Instruments, xctrace, spindump, leaks, vmmap).
    They pop a dialog on the user's screen. Never open apps or windows. Debug with logging, counters and status words.
 7. **Keep Metal libraries small.** If one takes more than ~2 s to compile, stop and shrink it (use small kernels; check

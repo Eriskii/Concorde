@@ -239,7 +239,10 @@ stacking runaway kernels until the machine rebooted. Rules:
 4. **`concorde_gpu::guard` is always on:**
    - One process at a time holds the GPU (cross-process lock; others wait).
    - A command buffer over `CONCORDE_GPU_MAX_MS` (default 1000) of GPU time is an error.
-   - A wait longer than `CONCORDE_GPU_ABORT_MS` (default 5000) aborts the process.
+   - A wait longer than `CONCORDE_GPU_ABORT_MS` (default 60000) aborts the process. It was 5000 until 2026-12-12,
+     when every default-path command buffer got a worst case within 50 ms in the conservative model
+     (`docs/GPU-SAFETY.md`): a long wait is then other processes' GPU work, not ours (the user: "gpu can take longer
+     as long it doesn't break the system again").
    - A batch committed with `commit_notify` (completion callback instead of a blocking wait) is watched from its
      commit on, still counts against `CONCORDE_GPU_MAX_MS` alone, and at most `MAX_IN_FLIGHT` (2) are pending at once.
    - On an abort, the tripwire note and stderr say for every command buffer in flight whether it was queued or

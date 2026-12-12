@@ -132,16 +132,63 @@ type the oracle's mono items use. Add it.
 
 ## Panics
 
-1. **Phase 1, abort semantics:** a panic runs std's normal panic machinery (`rust_begin_unwind` -> hook -> prints
-   "thread 'main' panicked at ..."), then the unwind step aborts and the process exits with 101 the way std does
-   under `panic=abort`. That matches rustc's behavior except when `Drop` impls print during unwinding or
-   `catch_unwind` is used.
-2. **Phase 2, real unwinding:** std's `panic_unwind` calls libunwind's `_Unwind_RaiseException` (in libSystem).
-   That needs:
-   - `__unwind_info`, the same frame encoding for every function, built by a scan in codegen
-   - an LSDA per function with cleanups: call-site ranges to landing-pad blocks that run the scope's drops and
-     resume
-   - std's `rust_eh_personality`, which we compile anyway
+1. **Phase 1, abort semantics** (no_std programs, and std programs before 2026-12-12): a panic runs std's normal panic
+   machinery (`rust_begin_unwind` -> hook -> prints "thread 'main' panicked at ..."), then the unwind step exits with
+   101. That matches rustc's behavior except when `Drop` impls print during unwinding or `catch_unwind` is used.
+2. **Phase 2, real unwinding** (built 2026-12-12, below): std's `panic_unwind` calls libunwind's
+   `_Unwind_RaiseException` (in libSystem). That needs `__unwind_info` (the same frame encoding for every function,
+   built by a scan in codegen), an LSDA per function with landing pads (call-site ranges to landing-pad blocks that run
+   the scope's drops and resume), and std's `rust_eh_personality`, which we compile anyway.
+
+### Phase 2: unwinding (2026-12-12, "unwind")
+
+A program that links std unwinds: `lower_all` makes std's `rust_eh_personality` the module's personality
+(`ModuleBuf::set_personality`: a rebased pointer to it in `__DATA`, the unwind table's personality 1). Without one (no_std
+programs, M1/M2) nothing below emits anything and the output is unchanged. Codegen: `IR.md`, "Unwinding".
+
+- **Landing pads** (`unwind.rs`): a call that may unwind (`emit_call`, drop glue and `Drop::drop` calls, check panics)
+  while drop entries are live (locals, temporaries, parameters, a `FnOnce` closure's captures: `scopes` and `temps`)
+  gets a landing pad in `Op::b`. The pads are emitted at the end of the function, cold: save the exception (`RetVal`),
+  drop every live entry newest first (each behind its drop flag, as a scope exit does: an entry not initialized yet or
+  moved out is skipped), call `_Unwind_Resume`. Newest first is the lowerer's own scope-exit order (a temporary is
+  flushed by its statement, a scope's locals at its end); entries carry a creation number (`DropEnt::seq`). Pads with
+  the same live entries are one pad, and the drop of an entry followed by the same rest is one block shared by every
+  pad that ends that way. A check's panic block keeps the pad of its site.
+- **Aborts**: a call inside cleanup code gets the terminate pad, `core::panicking::panic_in_cleanup` ("panic in a
+  destructor during cleanup", then std aborts). In a fn whose ABI cannot unwind (`extern "C"` and the other foreign
+  ABIs without `-unwind`, `Cx::nounwind_abi`), the pads end in `panic_cannot_unwind` instead of resuming (rustc 1.99 runs
+  the frame's drops first), and a call without live entries gets that abort as its pad. `#[rustc_nounwind]` fns are not
+  treated so (std aborts before unwinding out of its own).
+- **`catch_unwind`** (the intrinsic): `try_fn(data)` with a catching pad (`LPAD_CATCH`) that calls
+  `catch_fn(data, exception)`; the result is 1 there, else 0. `std::panic::catch_unwind`, `lang_start`'s catch of `main`
+  (exit status 101) and spawned threads (`join` returns `Err`) go through it.
+- **The panic runtime**: `__rust_start_panic` and `__rust_panic_cleanup` (declared `extern` by std) call `panic_unwind`'s
+  definitions, `__rust_drop_panic` and `__rust_foreign_exception` std's (`internal_symbol`).
+- **Drop glue** of a struct, tuple or closure: while its fields are dropped in order after `Drop::drop`, each is a drop
+  entry behind a flag, so a panic in `Drop::drop` or in a field's drop still drops the fields after it; an array or
+  slice's element loop keeps the rest (a slice behind a flag) as an entry, so a panic in an element's drop drops the
+  elements after it (a second panic there aborts, as in rustc).
+- **Thread-locals** (`item.rs`, `thread_locals`): `#[thread_local]` statics were plain statics, so every thread shared
+  one copy (a spawned thread aborted with "current thread handle already set"). Before the shards start, each gets a
+  TLV whose template is its initializer evaluated at compile time (19 in std hello, all evaluated), and its places are
+  `TlsAddr`.
+- **Fixed on the way**: an overloaded deref of a value (`match *LOCK.read().unwrap()`) leaked the value (the read guard,
+  so `set_hook` after a caught panic deadlocked); `[x; _]` takes its length from the type it coerces to (panic_unwind's
+  `private: [ptr::null(); _]`); three checker rules (`TYPES.md` 36-38: raw pointer unsizing, lifetime bounds in body
+  types, aliases of projections).
+- **The flat walk** stops at fns whose ABI cannot unwind (their calls all get pads); the functions it covers have no
+  drop entries, so no pads (`flat check` stays at 0 different).
+- **Tests**: `tests/m6` (`run_m6.py`: stdout, stderr without thread ids and backtrace frames, exit status), 9 of 11.
+  The two others (a panic in a destructor during unwinding, a panic out of an `extern "C"` fn) print the right lines up
+  to `stack backtrace:` and then trap: a second panic makes std print a full backtrace, and its symbolization (std's
+  `backtrace` with gimli, object and addr2line) still has checker and lowering failures (`object`'s `object_map`: a
+  closure's return type with `?`; gimli's `read_u8_array`: `Default` for arrays; an addr2line closure capture).
+- **Cost** (std hello, interleaved medians of 9, load 9-11): lower 43.5 -> 43.7 ms, codegen 12.5 -> 14.3 ms, total
+  243.7 -> 246.0 ms; 2,325,002 -> 2,391,673 ops (+2.9%), executable 23,567,288 -> 24,211,320 bytes (`__unwind_info`
+  59 KB, LSDAs 82 KB).
+- **Not done**: `#[rustc_nounwind]` and nounwind callees (rustc drops their pads); arguments already evaluated when a
+  later argument panics are not dropped (they are not entries); temporaries of a block's tail follow the lowerer's
+  edition-2024 order (dropped before the block's locals), unwinding or not; foreign exceptions are untested.
 
 ### What is implemented (2026-12-10)
 
@@ -197,7 +244,7 @@ type the oracle's mono items use. Add it.
   `extern "C" fn main`.
 - **Panics (phase 1):** `__rust_start_panic` (the panic runtime, after the hook printed its message) calls
   `std::process::exit(101)`; `__rust_panic_cleanup` traps (`call.rs`, `panic_runtime`). Drops do not run during the
-  "unwind" yet.
+  "unwind" yet. (Superseded for std programs by phase 2, "Panics" above.)
 - **Allocator shim:** a `#[global_allocator]` static's `GlobalAlloc` methods (with `Layout::from_size_align_unchecked`),
   else std's `__rdl_*`; the alloc error handler is std's `rust_oom` when std's bodies exist, else alloc's default.
 - **Done in lowering:** opaque `impl Trait` revealed by position in the return type; closure-to-fn-pointer shims
@@ -267,7 +314,8 @@ type the oracle's mono items use. Add it.
   not moved out. Before, a partial move cleared the whole local's flag and the rest leaked. Not covered: by-value
   pattern bindings out of a local still clear its whole flag (the rest leaks), and a part moved out of a temporary
   through a box.
-- **Not done:** phase-2 unwinding; by-value pattern bindings out of a local (the rest of it leaks).
+- **Not done:** by-value pattern bindings out of a local (the rest of it leaks). (Phase-2 unwinding: built
+  2026-12-12, "Panics" above.)
 - **Open, found 2026-12-10 night:**
   - `if c { &mut arr } else { &mut arr[..3] }` against `&mut [u8]` gives the slice the array's length: the `if`'s
     type becomes the first branch's `&mut [u8; 64]` and the whole `if` is unsized afterwards (the branches should
@@ -298,7 +346,8 @@ type the oracle's mono items use. Add it.
   named. Results: `corpus/results/<name>.concorde.jsonl` (per case: outcome, group, detail, build and run ms),
   `<name>.summary.txt`; `sweep-report --name N` prints a saved one, `--ids FILE --update` reruns a subset into it. The
   driver got `--edition` and `--cfg`: 3,208 of the cases are edition 2015 (compiletest's default).
-- **Skipped and counted, not attempted:** needs-unwind 95 and `catch_unwind` 8 (phase-2 unwinding), optimized builds
+- **Skipped and counted, not attempted:** needs-unwind 95 and `catch_unwind` 8 (phase-2 unwinding; built since, so they
+  can be attempted when the sweep resumes), optimized builds
   49 (`-O` or `-C opt-level` > 0 turn debug assertions and overflow checks off; the driver has no such mode), C
   libraries 47 (`rust_test_helpers` 37), `--test` 29 (libtest harness), flags the driver has no option for 10
   (`-Zfmt-debug`, `--env-set`, `--crate-name`, `--extern`, `-Zon-broken-pipe`, `-Zsanitizer`, `-Zstrict-init-checks`),
@@ -401,7 +450,7 @@ type the oracle's mono items use. Add it.
   `ctpop`/`ctlz`/`cttz`/`bswap`/`bitreverse`, wrapping/checked/saturating arithmetic, `discriminant_value`,
   `needs_drop`, `type_id`, `type_name`, `compare_bytes` (`memcmp`), `slice_get_unchecked`, `ptr_mask`,
   `align_of_val`, the `atomic_*` family (every ordering as seq_cst on the codegen's LSE atomics), `catch_unwind`
-  (phase 1: the closure is called and 0 returned, since panics abort), `abort`, `unreachable`, `assume`, `likely`,
+  (`unwind.rs`: a catching landing pad), `abort`, `unreachable`, `assume`, `likely`,
   `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
@@ -457,7 +506,8 @@ type the oracle's mono items use. Add it.
   via `casp`, plus fences, with the memory ordering in `sub`. See `IR.md`.
 - **Thread-locals** (`thread_local!`, used by std for output capture, thread info and panic counts) need Mach-O
   `__thread_vars`/`__thread_data`/`__thread_bss` plus `_tlv_bootstrap` from libSystem, and access via the TLV
-  descriptor's thunk. Done in concorde-codegen: `add_tlv` and the `TlsAddr` op.
+  descriptor's thunk. Done in concorde-codegen: `add_tlv` and the `TlsAddr` op; lowering gives every `#[thread_local]`
+  static a TLV with its evaluated initializer (`Cx::thread_locals`, 2026-12-12).
 - **Statics holding pointers** (vtables, `&'static str` in statics, function pointers in tables) need rebase
   fixups in `__DATA` as chained `DYLD_CHAINED_PTR_64` entries. Done in concorde-codegen: `ModuleBuf::add_reloc`.
 - **Variadic C calls and >8-word internal arguments** are done (`call_ext_variadic`, `ArgStk`/`ParamStk`).
@@ -646,7 +696,7 @@ make it win:
    combinators, iterators over slices, `core::fmt` into a fixed buffer written with `write`.
 3. **M3 (std hello world):** `println!`, `lang_start`, stdout, `fmt`, allocator shims, atomics, thread-locals,
    statics with pointers, phase-1 panics. Compare stdout and exit status with rustc's build.
-4. **M4 (`tests/ui` run-pass sweep):** through concorde-testkit, by category. Then phase-2 unwinding, and grow
+4. **M4 (`tests/ui` run-pass sweep):** through concorde-testkit, by category. Then phase-2 unwinding (built: `tests/m6`), and grow
    until everything passes. Status and baseline: "M4 status" above.
 
 Each milestone is measured against rustc by running the program (concorde-testkit's differential runner), and

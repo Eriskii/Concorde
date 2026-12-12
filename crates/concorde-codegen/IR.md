@@ -150,9 +150,9 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `Trap` | - | - | - | - | `brk #1` (abort, unreachable) |
 | `Param` / `ParamF` | any / F32,F64 | s | - | - | store incoming `x_sub` / `d_sub` to a slot |
 | `Arg` / `ArgS` / `ArgF` | any / I8,I16 / F32,F64 | - | s | - | load `x_sub` (zero-ext) / sign-ext / `d_sub` |
-| `Call` | - | - | F | - | `bl` |
-| `CallInd` | - | - | s(ptr) | - | `blr` |
-| `CallExt` | - | - | I | - | call through the GOT |
+| `Call` | - | - | F | pad | `bl` |
+| `CallInd` | - | - | s(ptr) | pad | `blr` |
+| `CallExt` | - | - | I | pad | call through the GOT |
 | `RetVal` / `RetValF` | any / F32,F64 | s | - | - | store `x0` (`x0,x1`) / `d0` after a call |
 | `ArgStk` | any | - | s | byte off | store `a` (zero-extended to 8 bytes; `I128` two words) at `[sp, #b]`, `b` multiple of 8 < 32 KiB |
 | `ParamStk` | any | s | byte off | - | load `[x29, #a]` (`a >= 16`, multiple of 8) into slot `d` |
@@ -183,6 +183,9 @@ only their own register (and `x9`). The words may use `x0..x15`, `v0..v7` and `v
 `vld`, `vst`, `zld`, `zst`, `insn` (`builder_ext.rs`); stencils in `stencil_gen/ops_vec.rs`; `opcheck/vec.rs` runs
 every register class and register, and instruction words fed by `VLd` and `Arg`.
 
+The `b` of a call op is its landing pad ("Unwinding"): block id + 1, 0 for none, `LPAD_CATCH` (bit 31) for a catching
+one; it changes nothing in the call's code.
+
 Jump-target encoding: `Br`: block in `a`; `JmpNz/JmpZ`: block in `b`; `Jmp<cmp>`: block in `d`.
 Branches are always long form (`b.<inverse cond> +8; b target`), so function size is unbounded for branch reach
 purposes. `bl` reaches +-128 MiB; a program with more code needs call veneers (error reported, not silent).
@@ -202,7 +205,8 @@ immediates, a rule evaluated on the op (`RULE_B12`).
 
 ```
 __PAGEZERO    4 GiB
-__TEXT        file 0, 16 KiB-aligned: header + load commands, __text (all code), __const (rodata)
+__TEXT        file 0, 16 KiB-aligned: header + load commands, __text (all code), __const (rodata), then with a
+              personality __unwind_info and __gcc_except_tab (16-aligned after the rodata, in its region)
 __DATA_CONST  __got (one chained-fixup bind per import), in whole 16 KiB pages (one chain per page; at least one page);
               the binds name entries of a deduplicated import table (each symbol once, see "Launch reliability")
 __DATA        >= 16 KiB: __data (initialized writable statics), __thread_vars, __thread_data, __thread_bss
@@ -218,6 +222,33 @@ __LINKEDIT    chained fixups blob, empty string table, ad-hoc code signature (Co
 
 Everything that depends on the code size is computed on the GPU (`cg_layout`) and patched into a
 position-independent template (`cg_image_patch`, `cg_image_copy`); see `src/macho.rs`.
+
+## Unwinding
+
+A module with a personality (`ModuleBuf::set_personality(f)`: an 8-byte pointer to `f` in the data image with a rebase,
+std's `rust_eh_personality` for Rust programs) gets the tables libunwind and the personality read (`src/unwind.rs`):
+
+- **`__unwind_info`**: version 1, no common encodings, one personality (the image offset of that pointer, an image patch
+  `LF_DATA_OFF + at`), regular second-level pages of at most 511 entries (absolute function offsets, so no 24-bit limit
+  and nothing that depends on the code size), the first-level index with its sentinel at the end of the code, and the
+  LSDA index. Every function's encoding is `UNWIND_ARM64_MODE_FRAME` (0x04000000: x29/x30 at x29, nothing else saved);
+  one with landing pads adds `UNWIND_HAS_LSDA` and personality 1 (0x54000000) and has its own entry, and a run of
+  functions without pads shares one. Functions are the runs of ops from each `Prologue`.
+- **LSDAs** (`__gcc_except_tab`, GCC format as std's `find_eh_action` parses it): `lpstart` and the type table omitted,
+  call sites in `uleb128` padded to a width that holds any offset of the function (from its size bound, so the length
+  is known before layout), then one action record (type index 1: catch) when a pad catches. The call sites partition
+  the function from its first call op: a new one starts at each call op whose `b` differs from the previous call op's
+  and runs to the next start (the last to the function's end); every call is covered, those without a pad (the
+  `_Unwind_Resume` of a pad, say) by an entry with none, so the personality continues unwinding instead of terminating.
+  A landing pad is the address of its block's first op, which must store `x0` (the exception: `RetVal`).
+- **Layout**: both follow the rodata in its region, so `cg_layout` is unchanged (`ro_pad` grows); section offsets are
+  image patches, code offsets are records `{pos, kind | width << 8, x, y}` (`R_ABS`: `u32` = `L[LF_TEXT_OFF]` + 4 *
+  `off(x)`; `R_DIFF`: `4 * (off(x) - off(y))` as a `uleb128` of `width` bytes; `off(n_ops)` is the total) that
+  `cg_unwind` (twin `unwind::apply`) writes after the emit. The plan's scans run on the pool. rustc keeps the
+  personality pointer in `__got` and uses compressed pages; neither matters to libunwind.
+
+Std hello: 59 KB of `__unwind_info`, 82 KB of LSDAs. `tests/unwind.rs` reads the tables back the way libunwind and
+the personality do; `cpu_twin.rs`'s `unwind_tables_identical` compares the GPU path with the twin.
 
 ## Launch reliability
 
@@ -290,11 +321,7 @@ mmap in the driver's path, nothing written after hashing). Still different from 
 
 ## What the full language still needs
 
-- **Unwinding.** Frames are standard (x29 chain, no callee-saved registers), so `__unwind_info` can describe every
-  function with the same `UNWIND_ARM64_MODE_FRAME` encoding: one compressed page table, writable by a scan.
-  Landing pads need a personality routine, an LSDA per function (call-site table from `Call*` op ranges to cleanup
-  blocks) and `__eh_frame`-free `__unwind_info` entries; panics as aborts need none of it.
-- **Statics with pointers, thread-locals, atomics, variadic C calls, argument overflow**: done, see above.
+- **Unwinding, statics with pointers, thread-locals, atomics, variadic C calls, argument overflow**: done, see above.
 - **Aggregate ABI.** Lowering, not codegen: Rust ABI is ours (internal convention, by-pointer/sret for > 2 words);
   `extern "C"` structs follow AAPCS64 (HFA in `d` registers, <= 16 bytes in `x` pairs, larger by reference), which
   only needs more `Arg`/`ParamF` placement by the frontend.
@@ -317,7 +344,8 @@ The CPU twin (`src/cpu/`, `CpuBackend`) runs the same stages in Rust on `concord
 GPU stages, all in one command buffer, one wait (`src/compile/`, kernels in `shaders/`):
 `cg_measure` (words per op) -> concorde-gpu `encode_scan_u32_total` (offsets and total) -> `cg_layout` (one thread: file
 layout from the total) -> `cg_image_patch` + `cg_image_copy` (headers, chained fixups, CodeDirectory header, GOT,
-rodata, data copied into the output) -> `cg_emit` (stencil copy + hole patching, one thread per op) -> `cg_reloc` (rebase entries, one thread per relocation, skipped when there are none) -> `cg_sha_pages` (one thread per 4 KiB page; hashes written into the CodeDirectory). The output file is mmapped
+rodata, data copied into the output) -> `cg_emit` (stencil copy + hole patching, one thread per op) -> `cg_reloc` (rebase entries, one thread per relocation, skipped when there are none) -> `cg_unwind` (the unwind tables'
+code offsets, one thread per record, skipped without a personality) -> `cg_sha_pages` (one thread per 4 KiB page; hashes written into the CodeDirectory). The output file is mmapped
 (`create_output_file`) and wrapped as the GPU buffer; its size is a worst-case bound from the per-opcode maxima
 tracked while the IR is pushed, trimmed after completion. Errors (no stencil, value does not fit a field) are
 reported through a status buffer with the op index and the file is deleted.

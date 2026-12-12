@@ -4,7 +4,7 @@ use crate::R;
 use crate::abi::Abi;
 use crate::cx::Cx;
 use crate::expr::V;
-use crate::fx::{Base, CloEnv, DropEnt, Fx, Pl};
+use crate::fx::{Base, CloEnv, Fx, Pl};
 use crate::inst::{Key, kind};
 use concorde_check::ast::k;
 use concorde_check::capture_place::{PK, VALUE};
@@ -178,7 +178,8 @@ impl Fx<'_, '_, '_> {
                         let one = fx.konst(TY_I8, 1);
                         fx.b.copy(TY_I8, flag, one);
                         let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
-                        fx.scopes[0].push(DropEnt { pl, ty: pt, flag });
+                        let e = fx.new_ent(pl, pt, flag);
+                        fx.scopes[0].push(e);
                         if cap.projs.is_empty() {
                             fx.lflag.insert(cap.var, flag);
                         }
@@ -222,7 +223,8 @@ impl Fx<'_, '_, '_> {
                 self.b.copy(TY_I8, flag, one);
                 self.lflag.insert(pat, flag);
                 self.declare_parts(pat, flag);
-                self.scopes[0].push(DropEnt { pl, ty: t, flag });
+                let e = self.new_ent(pl, t, flag);
+                self.scopes[0].push(e);
             }
             return Ok(());
         }

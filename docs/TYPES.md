@@ -501,6 +501,18 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    import goes body by body (a body's lists that no type holds went in at the chunk's end). Std hello: the type-check
    hashes (interner, pool, typed results) and the executable are identical for 64, 16 and 1 bodies per chunk, a
    1,000-node cap, and the lockstep path (`CONCORDE_CHECK_CHUNK=nodes,bodies`).
+36. **A raw pointer unsizing waits for its source** (`fire_basic.rs`, `fire_coerce`, agent unwind 2026-12-12): `*mut T`
+   to `*mut dyn Trait` and `*const [T; N]` to `*const [T]` are unsize coercions (they were unified), and in phase 0 one
+   with an unknown source waits for it, as the reference-to-reference case does. `Box::into_raw(Box::new(s))` against
+   `*mut (dyn Any + Send)` (std's `FormatStringPayload::take_box`, every formatted panic payload) made `Box::new`'s `T`
+   the object type.
+37. **Lifetime bounds in body types are skipped** (`genr.rs`): `dyn FnOnce() + Send + '_` in a turbofish
+   (`thread::spawn_unchecked`'s transmute) made the body unsupported, and thread spawning a stub.
+38. **A type alias of a concrete projection is normalized** (`lower_ty.rs`): `type MachNlist = <Mach as
+   MachHeader>::Nlist` as a closure parameter's type left the projection, and a method call on the parameter found
+   nothing (backtrace's Mach-O reader). One on a type parameter stays rigid.
+
+   Oracle after 36-38: 10,694 compared (10 more: fewer unsupported), 99.27% exact, 401 semantic.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

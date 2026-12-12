@@ -105,8 +105,8 @@ impl Fx<'_, '_, '_> {
             _ => None,
         };
         let r = match target {
-            Target::Direct(f) => self.b.call(f, &args, rty),
-            Target::Indirect(p) => self.b.call_ind(p, &args, rty),
+            Target::Direct(f) => self.with_pad(|b| b.call(f, &args, rty)),
+            Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, rty)),
         };
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();
@@ -135,10 +135,8 @@ impl Fx<'_, '_, '_> {
         if self.nk(n) == k::E_METHOD {
             let (def, args) = self.tb.callee.get(&n).cloned().ok_or("method call without a callee")?;
             let args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
-            let mut vals = vec![];
-            for &a in kids.iter().filter(|&&c| self.nk(c) != k::PATH_SEG).collect::<Vec<_>>() {
-                vals.push(self.expr_t(a)?);
-            }
+            let argn: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::PATH_SEG).collect();
+            let vals = self.eval_args(&argn)?;
             // rustc's `fn_span` of a method call starts at the method name.
             if let Some(&seg) = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG) {
                 self.site = seg;
@@ -164,21 +162,15 @@ impl Fx<'_, '_, '_> {
                 if !legacy.is_empty() {
                     self.legacy_const_args(&legacy, argn, &mut args)?;
                 }
-                let mut vals = vec![];
-                for (i, &a) in argn.iter().enumerate() {
-                    if !legacy.contains(&i) {
-                        vals.push(self.expr_t(a)?);
-                    }
-                }
+                let rest: Vec<u32> =
+                    argn.iter().enumerate().filter(|(i, _)| !legacy.contains(i)).map(|(_, &a)| a).collect();
+                let vals = self.eval_args(&rest)?;
                 self.call_def(e[1], args, vals, ret)
             }
             tk::FN_PTR => {
                 let (cv, _) = self.expr_t(callee)?;
                 let p = self.sc(cv, TY_PTR)?;
-                let mut vals = vec![];
-                for &a in argn {
-                    vals.push(self.expr_t(a)?);
-                }
+                let vals = self.eval_args(argn)?;
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             _ => self.call_callable(n, callee, argn, ret),
@@ -219,9 +211,7 @@ impl Fx<'_, '_, '_> {
                 let f = self.cx.func_id(self.b.m, key);
                 let env = self.addr(pl);
                 let mut vals = vec![(V::Sc(env, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, t, 0))];
-                for &a in argn {
-                    vals.push(self.expr_t(a)?);
-                }
+                vals.extend(self.eval_args(argn)?);
                 if cargs[cargs.len() - 3] == concorde_ty::consts::ty::INT0 + 2 {
                     self.note_move(callee);
                 }
@@ -230,18 +220,12 @@ impl Fx<'_, '_, '_> {
             tk::FN_DEF => {
                 let e = self.cx.ent(t);
                 let args = self.cx.list(e[2]);
-                let mut vals = vec![];
-                for &a in argn {
-                    vals.push(self.expr_t(a)?);
-                }
+                let vals = self.eval_args(argn)?;
                 self.call_def(e[1], args, vals, ret)
             }
             tk::FN_PTR => {
                 let p = self.ld(pl, TY_PTR);
-                let mut vals = vec![];
-                for &a in argn {
-                    vals.push(self.expr_t(a)?);
-                }
+                let vals = self.eval_args(argn)?;
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             tk::DYN => {
@@ -273,9 +257,7 @@ impl Fx<'_, '_, '_> {
                 let meta = pl.meta.ok_or("dyn place without a vtable")?;
                 let mut vals = vec![(V::Sc(data, TY_PTR), 0)];
                 vals[0].1 = self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0);
-                for &a in argn {
-                    vals.push(self.expr_t(a)?);
-                }
+                vals.extend(self.eval_args(argn)?);
                 let fp = self.vtable_fn(meta, slot);
                 self.emit_call(Target::Indirect(fp), &vals, ret)
             }
@@ -365,7 +347,7 @@ impl Fx<'_, '_, '_> {
             if let Some(v) = self.allocator_shim(def, &vals, ret)? {
                 return Ok(v);
             }
-            if let Some(v) = self.panic_runtime(def, ret)? {
+            if let Some(v) = self.panic_runtime(def, &vals, ret)? {
                 return Ok(v);
             }
             if let Some(v) = self.llvm_intrinsic(def)? {
@@ -560,11 +542,16 @@ impl Fx<'_, '_, '_> {
         self.emit_call(Target::Direct(f), vals, ret).map(Some)
     }
 
-    /// The panic runtime's entry points, phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after
-    /// the hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
+    /// The panic runtime's entry points. A program that unwinds calls the definitions in `panic_unwind` and std
+    /// (`internal_symbol`). Otherwise phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after the
+    /// hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
     /// cleanup (stdout is flushed), then exit status 101. `__rust_panic_cleanup` (catching a panic) is unreachable.
-    fn panic_runtime(&mut self, def: u32, ret: u32) -> R<Option<V>> {
-        match self.cx.name_of(def).as_str() {
+    fn panic_runtime(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        let name = self.cx.name_of(def);
+        if let Some(d) = self.internal_symbol(&name) {
+            return self.call_def(d, vec![], vals.to_vec(), ret).map(Some);
+        }
+        match name.as_str() {
             "__rust_start_panic" => {
                 let exit = self.cx.f.def("std::process::exit").ok_or("no std::process::exit")?;
                 let code = self.konst(TY_I32, 101);

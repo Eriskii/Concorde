@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
-usage: run_m1.py [--set m1|m2|m3|m4|m5] [--out DIR] [name-substring ...]
+usage: run_m1.py [--set m1|m2|m3|m4|m5|m6] [--out DIR] [name-substring ...]
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
 whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
-intrinsics and core::simd.
+intrinsics and core::simd. m6 (std) holds the unwinding programs (destructors during a panic, `catch_unwind`, thread
+panics through `join`, `resume_unwind`, aborts); for them stderr is compared too, with thread ids taken out of the
+panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace frames left out.
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end.
 `--out` defaults to a new directory per run: runs sharing one delete and rebuild each other's binaries while they
 execute. A reference that times out fails the program instead of comparing two timeouts.
@@ -26,6 +28,12 @@ def run(cmd, timeout=20, env=None):
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""
 
+def norm_err(b):
+    """stderr without the OS thread ids of panic messages and without the frames of a backtrace (a panic during a panic
+    prints one; addresses and symbol names are the build's own)."""
+    s = re.sub(r"(thread '[^']*') \(\d+\)", r"\1", b.decode(errors="replace"))
+    return "\n".join(l for l in s.split("\n") if not re.match(r"^\s+(\d+:\s+0x|at )", l))
+
 def main():
     args = sys.argv[1:]
     out = None
@@ -45,7 +53,7 @@ def main():
         name = p[:-3]
         src = os.path.join(HERE, pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        flags = [] if pset in ("m3", "m4", "m5") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        flags = [] if pset in ("m3", "m4", "m5", "m6") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
@@ -55,7 +63,7 @@ def main():
                 break
         if rc != 0:
             fails.append((name, "rustc failed (%s): " % rc + err.decode()[-300:])); continue
-        rrc, rout, _ = run([ref])
+        rrc, rout, rerr = run([ref])
         if rrc == "timeout":
             # A reference that never ends (a panic into a `loop {}` handler) tests nothing.
             fails.append((name, "rustc's build timed out")); continue
@@ -67,17 +75,24 @@ def main():
         if crc != 0 or not os.path.exists(mine):
             first = [l for l in cerr.splitlines() if "error" in l]
             fails.append((name, "BUILD: " + (first[0] if first else cerr[-300:]))); continue
-        mrc, mout, _ = run([mine])
+        mrc, mout, merr = run([mine])
         stages = {}
         for l in cerr.splitlines():
             m = re.match(r"\s{2}(\S.+?)\s+([\d.]+) ms$", l)  # top-level stages only (sub-stages are indented more)
             if m: stages[m.group(1).strip()] = float(m.group(2))
         tot = re.search(r"total ([\d.]+) ms", cerr)
-        ok = (mrc == rrc and mout == rout)
+        same_err = pset != "m6" or norm_err(merr) == norm_err(rerr)
+        ok = (mrc == rrc and mout == rout and same_err)
         if ok:
             passed += 1; rows.append((name, wall, stages, float(tot.group(1)) if tot else 0))
         else:
-            why = "exit %s vs %s" % (mrc, rrc) if mrc != rrc else "stdout differs"
+            why = "exit %s vs %s" % (mrc, rrc) if mrc != rrc else "stdout differs" if mout != rout else "stderr differs"
+            if mout == rout and not same_err:
+                a, b = norm_err(merr).splitlines(), norm_err(rerr).splitlines()
+                for i in range(max(len(a), len(b))):
+                    x = a[i] if i < len(a) else "<none>"; y = b[i] if i < len(b) else "<none>"
+                    if x != y:
+                        why += " | line %d: got %r want %r" % (i + 1, x, y); break
             if mout != rout:
                 a, b = mout.decode(errors="replace").splitlines(), rout.decode(errors="replace").splitlines()
                 for i in range(max(len(a), len(b))):

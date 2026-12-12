@@ -266,6 +266,11 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         if key.kind != kind::ITEM || cx.small_reserve > 0 || call_trace() {
             return Err(bail!());
         }
+        // A fn whose ABI cannot unwind gives every call the terminate landing pad (`Fx::lower_item`), when the program
+        // unwinds.
+        if m.personality.is_some() && cx.nounwind_abi(key.def) {
+            return Err(bail!());
+        }
         // The body as `Cx::body_of` gives it, without its checks on demand (the lowerer takes such a body) or a reference
         // count of the shared body.
         let tb: &TypedBody = match cx.sess.typed.get(&key.def) {

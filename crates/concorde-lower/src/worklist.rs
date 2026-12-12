@@ -120,6 +120,8 @@ pub struct Stats {
     pub shard_ms: Vec<f64>,
     /// Functions and ops the flat path lowered (`flat`; kept and left-out copies both), and its mode.
     pub flat: (usize, usize, &'static str),
+    /// Thread-local statics whose initializer could not be evaluated (each thread starts with zeros): why.
+    pub tls_zeroed: Vec<String>,
 }
 
 /// One lowered function: its id, its ops and blocks (`lo..hi` each), its class, whether it was stubbed, and the
@@ -371,6 +373,16 @@ pub fn lower_all<'a>(
     if let Some(p) = ph {
         cx.panic_handler = Some(p);
         cx.func_id(&mut m, Key::item(p, vec![]));
+    }
+    // A program that links std unwinds (`unwind.rs`): std's `rust_eh_personality` is the personality of its landing
+    // pads.
+    if let Some(p) = cx.f.def("std::sys::personality::gcc::rust_eh_personality") {
+        let f = cx.func_id(&mut m, Key::item(p, vec![]));
+        m.set_personality(f);
+    }
+    // Thread-locals, with their initial bytes, before anything addresses them.
+    for (d, e) in cx.thread_locals(&mut m) {
+        st.tls_zeroed.push(format!("{}: {e}", cx.path(d)));
     }
     let entry = match cx.lang_start_for(main) {
         Some(start) => {

@@ -1,0 +1,199 @@
+//! Unwinding (`LOWER.md`, "Panics", phase 2): landing pads for calls, `catch_unwind`, and the panic runtime.
+//!
+//! Only a module with a personality unwinds (`ModuleBuf::set_personality`: std's `rust_eh_personality`, so programs
+//! that link std); without one nothing here emits anything. A call that may unwind while drop entries are live
+//! (locals and temporaries with drop glue, whatever their drop flags say) gets a landing pad (`Op::b`): at the end of
+//! the function (cold code), the pad saves the exception, drops every live entry newest first (each behind its flag,
+//! as a scope exit does), and calls `_Unwind_Resume`. Pads with the same live entries are one pad, and the drop of an
+//! entry followed by the same rest is one block shared by every pad that ends that way. A call inside such cleanup
+//! code gets the terminate pad: a panic out of a destructor during unwinding aborts through `panic_in_cleanup`, as
+//! rustc's `UnwindAction::Terminate(InCleanup)` does. In a fn whose ABI cannot unwind (`extern "C"`), the pads end in
+//! `panic_cannot_unwind` instead of `_Unwind_Resume` (rustc 1.99 runs the frame's drops first, then aborts).
+
+use crate::R;
+use crate::fx::{DropEnt, Fx, Pl};
+use crate::inst::Key;
+use concorde_codegen::builder::FuncBuilder;
+use concorde_codegen::ir::{Block, LPAD_CATCH, Slot};
+use concorde_codegen::opcodes::*;
+use concorde_ty::solve_cpu::tcx::FxMap;
+
+impl<'m> Fx<'_, '_, 'm> {
+    /// A drop entry for the value at `pl` of type `ty` behind `flag`, newer than every entry made before.
+    pub fn new_ent(&mut self, pl: Pl, ty: u32, flag: Slot) -> DropEnt {
+        self.ent_seq += 1;
+        DropEnt { pl, ty, flag, seq: self.ent_seq }
+    }
+
+    /// The landing pad of a call emitted now, in the form of `Op::b` (0: none).
+    pub fn unwind_pad(&mut self) -> u32 {
+        if !self.unwinds {
+            return 0;
+        }
+        if let Some(u) = self.unwind_override {
+            return u;
+        }
+        if self.temps.is_empty() && self.arg_ents.is_empty() && self.scopes.iter().all(|s| s.is_empty()) {
+            return if self.nounwind { self.terminate_pad(true) } else { 0 };
+        }
+        let mut live: Vec<DropEnt> =
+            self.temps.iter().chain(&self.arg_ents).chain(self.scopes.iter().flatten()).copied().collect();
+        live.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
+        let key: Vec<u32> = live.iter().map(|e| e.seq).collect();
+        if let Some(&blk) = self.pads.get(&key) {
+            return blk.0 + 1;
+        }
+        let blk = self.b.new_block();
+        self.pads.insert(key, blk);
+        self.pending_pads.push((blk, live));
+        blk.0 + 1
+    }
+
+    /// Evaluates call arguments in order. When the program unwinds, each one but the last that is a value with drop
+    /// glue is a drop entry while the later ones are evaluated (rustc drops evaluated operands when a later one panics:
+    /// `take(D(1), fail())` drops `D(1)`, `x.with(fail())` the moved `x`); the call takes them, so they are gone again
+    /// when this returns.
+    pub fn eval_args(&mut self, nodes: &[u32]) -> R<Vec<(crate::expr::V, u32)>> {
+        use crate::expr::V;
+        let mark = self.arg_ents.len();
+        let mut vals = Vec::with_capacity(nodes.len());
+        for (i, &a) in nodes.iter().enumerate() {
+            let (v, t) = self.expr_t(a)?;
+            if self.unwinds && i + 1 < nodes.len() && self.cx.needs_drop(t) {
+                let pl = match v {
+                    V::Mem(p) => Some(p),
+                    V::Sc(s, _) => Some(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
+                    V::Zst => None,
+                };
+                if let Some(pl) = pl {
+                    // Always initialized: a constant 1 is its flag.
+                    let one = self.konst(TY_I8, 1);
+                    let e = self.new_ent(pl, t, one);
+                    self.arg_ents.push(e);
+                }
+            }
+            vals.push((v, t));
+        }
+        self.arg_ents.truncate(mark);
+        Ok(vals)
+    }
+
+    /// Runs `f` (which emits one call) with the landing pad of a call emitted now.
+    pub fn with_pad<T>(&mut self, f: impl FnOnce(&mut FuncBuilder<'m>) -> T) -> T {
+        self.b.unwind = self.unwind_pad();
+        let r = f(&mut self.b);
+        self.b.unwind = 0;
+        r
+    }
+
+    /// A terminate pad (`Op::b` form): `core::panicking::panic_in_cleanup()` (`abi` false) or `panic_cannot_unwind()`,
+    /// which abort.
+    pub fn terminate_pad(&mut self, abi: bool) -> u32 {
+        let blk = *self.terminate[abi as usize].get_or_insert_with(|| self.b.m.new_block());
+        blk.0 + 1
+    }
+
+    /// Emits the landing pads the calls asked for, and the blocks they share.
+    pub fn emit_pads(&mut self) -> R<()> {
+        if !self.pending_pads.is_empty() {
+            self.emit_cleanups()?;
+        }
+        for (abi, lang) in [(false, "panic_in_cleanup"), (true, "panic_cannot_unwind")] {
+            if let Some(t) = self.terminate[abi as usize] {
+                self.b.place(t);
+                let path = format!("core::panicking::{lang}");
+                let def = self.cx.f.def(&path).ok_or_else(|| format!("no {path}"))?;
+                let f = self.cx.func_id(self.b.m, Key::item(def, vec![]));
+                self.b.call(f, &[], None);
+                self.b.trap();
+                self.b.block();
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_cleanups(&mut self) -> R<()> {
+        let exc = self.b.slot(TY_PTR);
+        let resume = self.b.new_block();
+        // The drop of an entry, then the block of the rest: (entry, rest) -> block.
+        let mut chain: FxMap<(u32, u32), Block> = FxMap::default();
+        let mut drops: Vec<(Block, DropEnt, Block)> = vec![];
+        for (blk, live) in std::mem::take(&mut self.pending_pads) {
+            let mut next = resume;
+            for e in live.iter().rev() {
+                next = *chain.entry((e.seq, next.0)).or_insert_with(|| {
+                    let c = self.b.m.new_block();
+                    drops.push((c, *e, next));
+                    c
+                });
+            }
+            self.b.place(blk);
+            self.b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+            self.b.br(next);
+        }
+        // Calls in cleanup code abort when they unwind.
+        let t = self.terminate_pad(false);
+        let saved = self.unwind_override.replace(t);
+        for (c, e, next) in drops {
+            self.b.place(c);
+            self.drop_ent(e)?;
+            self.b.br(next);
+        }
+        self.unwind_override = saved;
+        self.b.place(resume);
+        if self.nounwind {
+            let t = self.terminate_pad(true);
+            self.b.br(Block(t - 1));
+            self.b.block();
+            return Ok(());
+        }
+        let imp = self.b.m.import("__Unwind_Resume");
+        self.b.call_ext(imp, &[(TY_PTR, exc)], None);
+        self.b.trap();
+        self.b.block();
+        Ok(())
+    }
+
+    /// `catch_unwind(try_fn, data, catch_fn)`: calls `try_fn(data)` with a catching landing pad; there it calls
+    /// `catch_fn(data, exception)` and the result is 1, else 0.
+    pub fn catch_unwind(&mut self, try_fn: Slot, data: Slot, catch_fn: Slot) -> Slot {
+        let r = self.b.slot(TY_I32);
+        if !self.unwinds {
+            // No unwinding: nothing can reach the catch.
+            self.with_pad(|b| b.call_ind(try_fn, &[(TY_PTR, data)], None));
+            self.b.konst(TY_I32, r, 0);
+            return r;
+        }
+        let (catch, done) = (self.b.new_block(), self.b.new_block());
+        self.b.unwind = (catch.0 + 1) | LPAD_CATCH;
+        self.b.call_ind(try_fn, &[(TY_PTR, data)], None);
+        self.b.unwind = 0;
+        self.b.konst(TY_I32, r, 0);
+        self.b.br(done);
+        self.b.place(catch);
+        let exc = self.b.slot(TY_PTR);
+        self.b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+        self.with_pad(|b| b.call_ind(catch_fn, &[(TY_PTR, data), (TY_PTR, exc)], None));
+        self.b.konst(TY_I32, r, 1);
+        self.b.br(done);
+        self.b.place(done);
+        r
+    }
+
+    /// The panic runtime's `extern` entry points std and `panic_unwind` declare, when the program unwinds: the
+    /// definitions of `#[rustc_std_internal_symbol]` fns in the crate that has them (`panic_unwind` starts and
+    /// catches panics, std handles a dropped or foreign exception).
+    pub fn internal_symbol(&self, name: &str) -> Option<u32> {
+        if !self.unwinds {
+            return None;
+        }
+        let path = match name {
+            "__rust_start_panic" => "panic_unwind::__rust_start_panic",
+            "__rust_panic_cleanup" => "panic_unwind::__rust_panic_cleanup",
+            "__rust_drop_panic" => "std::panicking::__rust_drop_panic",
+            "__rust_foreign_exception" => "std::panicking::__rust_foreign_exception",
+            _ => return None,
+        };
+        self.cx.f.def(path)
+    }
+}

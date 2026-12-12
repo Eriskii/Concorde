@@ -14,7 +14,7 @@
 //! module; its record says so (`FnRec::flat`).
 
 use crate::merge_data::Maps;
-use concorde_codegen::ir::{ModuleBuf, Op};
+use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::sync::OnceLock;
@@ -77,6 +77,7 @@ pub fn fork(
     n.tlvs = m.tlvs.clone();
     n.tdata = m.tdata.clone();
     n.tbss_len = m.tbss_len;
+    n.personality = m.personality;
     Ok(n)
 }
 
@@ -342,6 +343,10 @@ fn copy_ops(
         let shift = |p: u32| p.wrapping_sub(rec.ops.0).wrapping_add(new_op);
         for (k, s) in ops[rec.ops.0 as usize..rec.ops.1 as usize].iter().enumerate() {
             let mut op = *s;
+            // A call's landing pad (block + 1, `LPAD_CATCH`).
+            if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
+                op.b = (block((op.b & !LPAD_CATCH) - 1) + 1) | (op.b & LPAD_CATCH);
+            }
             match op.code {
                 OP_CALL | OP_FUNCADDR => op.a = sf.func(op.a),
                 OP_BR => op.a = block(op.a),

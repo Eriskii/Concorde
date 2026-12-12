@@ -127,7 +127,7 @@ impl Shared {
 }
 
 /// Run `f(lo, hi)` over `0..n` in chunks of `chunk`, distributed dynamically over the pool.
-fn par_chunks(pool: &Pool, n: usize, chunk: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+pub(crate) fn par_chunks(pool: &Pool, n: usize, chunk: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     if n <= chunk || pool.threads() == 1 {
         f(0, n);
         return;
@@ -303,6 +303,7 @@ impl CpuBackend {
         });
         let bytes_ptr = Shared(op.p());
         reloc::apply(&img.relocs, &op_off, func_first, &l, bytes_ptr.p() as *mut u8);
+        crate::unwind::apply(&img.unwind_recs, &op_off, total, &l, bytes_ptr.p() as *mut u8);
         tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let (st0, st1) = (no_stencil.load(Ordering::Relaxed), bad.load(Ordering::Relaxed));

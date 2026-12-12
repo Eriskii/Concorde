@@ -122,13 +122,26 @@ impl<'a> Cx<'a> {
 
     /// Is `def` a fn of an `extern "unadjusted"` block (an LLVM intrinsic core_arch declares)?
     pub fn is_unadjusted(&mut self, def: u32) -> bool {
+        self.abi_name(def) == Some("unadjusted")
+    }
+
+    /// The ABI of fn `def`'s signature (`"Rust"`, `"C"`, ..).
+    pub fn abi_name(&mut self, def: u32) -> Option<&'static str> {
         let sig = self.w.ty_of[def as usize];
         if sig == 0 || self.tkind(sig) != concorde_ty::consts::tk::FN_PTR {
-            return false;
+            return None;
         }
         let hl = self.ent(sig)[1];
         let hdr = self.list(hl)[0];
-        concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize) == Some(&"unadjusted")
+        concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied()
+    }
+
+    /// A fn whose ABI cannot unwind (`extern "C"` and the other foreign ABIs without `-unwind`): a panic that reaches
+    /// its frame aborts (rustc's `UnwindAction::Terminate(Abi)` on every call of its body).
+    pub fn nounwind_abi(&mut self, def: u32) -> bool {
+        self.abi_name(def).is_some_and(|a| {
+            !matches!(a, "Rust" | "rust-call" | "rust-cold" | "rust-intrinsic" | "C-unwind" | "system-unwind")
+        })
     }
 
     /// Does the fn `def` carry the attribute `name` (looked up in the expander's arena)?

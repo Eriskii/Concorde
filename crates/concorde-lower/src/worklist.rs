@@ -372,6 +372,12 @@ pub fn lower_all<'a>(
         cx.panic_handler = Some(p);
         cx.func_id(&mut m, Key::item(p, vec![]));
     }
+    // A program that links std unwinds (`unwind.rs`): std's `rust_eh_personality` is the personality of its landing
+    // pads.
+    if let Some(p) = cx.f.def("std::sys::personality::gcc::rust_eh_personality") {
+        let f = cx.func_id(&mut m, Key::item(p, vec![]));
+        m.set_personality(f);
+    }
     // Thread-locals, with their initial bytes, before anything addresses them.
     for (d, e) in cx.thread_locals(&mut m) {
         st.tls_zeroed.push(format!("{}: {e}", cx.path(d)));

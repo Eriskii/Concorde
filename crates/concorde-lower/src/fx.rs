@@ -33,6 +33,8 @@ pub struct DropEnt {
     pub pl: Pl,
     pub ty: u32,
     pub flag: Slot,
+    /// Creation order (`Fx::new_ent`): unwinding drops the live entries newest first.
+    pub seq: u32,
 }
 
 pub struct LoopCx {
@@ -96,6 +98,22 @@ pub struct Fx<'c, 'a, 'm> {
     pub move_cands: Option<FxMap<u32, Vec<Vec<u32>>>>,
     /// The part flags of a local, by its drop flag: (path, flag set when that part is moved out).
     pub part_flags: FxMap<Slot, Vec<(Vec<u32>, Slot)>>,
+    /// Unwinding (`unwind.rs`): the module has a personality, so calls get landing pads.
+    pub unwinds: bool,
+    /// The last `DropEnt::seq` handed out.
+    pub ent_seq: u32,
+    /// Landing pads by the live entries they drop (their `seq`s, newest first), and those not emitted yet.
+    pub pads: FxMap<Vec<u32>, Block>,
+    pub pending_pads: Vec<(Block, Vec<DropEnt>)>,
+    /// The landing pad every call gets meanwhile (`Op::b` form), instead of the live entries': the terminate pad in
+    /// cleanup code, a check site's pad in its panic block.
+    pub unwind_override: Option<u32>,
+    /// The fn's ABI cannot unwind (`Cx::nounwind_abi`): its landing pads end in `panic_cannot_unwind` instead of
+    /// `_Unwind_Resume`, and a call without one gets that abort as its pad.
+    pub nounwind: bool,
+    /// The blocks that abort a panic out of cleanup code (`panic_in_cleanup`) and out of a fn whose ABI cannot unwind
+    /// (`panic_cannot_unwind`), once needed.
+    pub terminate: [Option<Block>; 2],
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -114,6 +132,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         let init_blk = b.new_block();
         let body_blk = b.new_block();
+        let unwinds = b.m.personality.is_some();
         Fx {
             cx,
             b,
@@ -144,6 +163,13 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             temp_moved: FxMap::default(),
             move_cands: None,
             part_flags: FxMap::default(),
+            unwinds,
+            ent_seq: 0,
+            pads: FxMap::default(),
+            pending_pads: vec![],
+            unwind_override: None,
+            nounwind: false,
+            terminate: [None; 2],
         }
     }
 
@@ -218,12 +244,13 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.b.place(self.body_blk);
     }
 
-    /// Ends the function: the panic blocks of checks, then the zeroing of drop flags in the init block, which jumps
-    /// back to the body.
+    /// Ends the function: the panic blocks of checks, the landing pads, then the zeroing of drop flags in the init
+    /// block, which jumps back to the body.
     pub fn finish(mut self) -> R<()> {
         self.b.trap();
         self.b.block();
         self.emit_panics()?;
+        self.emit_pads()?;
         self.b.place(self.init_blk);
         for f in std::mem::take(&mut self.flags) {
             let z = self.b.konst_new(TY_I8, 0);

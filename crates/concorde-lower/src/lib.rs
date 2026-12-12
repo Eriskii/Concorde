@@ -51,6 +51,7 @@ pub mod simd_lanes;
 pub mod stmt;
 pub mod sve;
 pub mod ty;
+pub mod unwind;
 pub mod wide;
 pub mod wide_ops;
 pub mod worklist;

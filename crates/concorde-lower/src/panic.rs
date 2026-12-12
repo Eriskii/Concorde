@@ -16,6 +16,8 @@ pub struct PanicSite {
     pub lang: &'static str,
     pub args: Vec<Slot>,
     pub site: u32,
+    /// The landing pad of the call (the live drop entries at the check).
+    pub unwind: u32,
 }
 
 impl Fx<'_, '_, '_> {
@@ -23,7 +25,8 @@ impl Fx<'_, '_, '_> {
     /// branches to it. The blocks are emitted at the end of the function.
     pub fn panic_block(&mut self, lang: &'static str, args: &[Slot]) -> Block {
         let blk = self.b.new_block();
-        self.panics.push(PanicSite { blk, lang, args: args.to_vec(), site: self.site });
+        let unwind = self.unwind_pad();
+        self.panics.push(PanicSite { blk, lang, args: args.to_vec(), site: self.site, unwind });
         blk
     }
 
@@ -35,7 +38,9 @@ impl Fx<'_, '_, '_> {
             let def = self.cx.f.def(&path).ok_or_else(|| format!("no lang item fn {path}"))?;
             let usize_ty = ty::UINT0 + 5;
             let vals: Vec<(V, u32)> = p.args.iter().map(|&s| (V::Sc(s, TY_I64), usize_ty)).collect();
+            let saved = self.unwind_override.replace(p.unwind);
             self.call_def(def, vec![], vals, ty::NEVER)?;
+            self.unwind_override = saved;
         }
         Ok(())
     }

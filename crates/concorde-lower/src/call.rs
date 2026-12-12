@@ -105,8 +105,8 @@ impl Fx<'_, '_, '_> {
             _ => None,
         };
         let r = match target {
-            Target::Direct(f) => self.b.call(f, &args, rty),
-            Target::Indirect(p) => self.b.call_ind(p, &args, rty),
+            Target::Direct(f) => self.with_pad(|b| b.call(f, &args, rty)),
+            Target::Indirect(p) => self.with_pad(|b| b.call_ind(p, &args, rty)),
         };
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();
@@ -365,7 +365,7 @@ impl Fx<'_, '_, '_> {
             if let Some(v) = self.allocator_shim(def, &vals, ret)? {
                 return Ok(v);
             }
-            if let Some(v) = self.panic_runtime(def, ret)? {
+            if let Some(v) = self.panic_runtime(def, &vals, ret)? {
                 return Ok(v);
             }
             if let Some(v) = self.llvm_intrinsic(def)? {
@@ -560,11 +560,16 @@ impl Fx<'_, '_, '_> {
         self.emit_call(Target::Direct(f), vals, ret).map(Some)
     }
 
-    /// The panic runtime's entry points, phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after
-    /// the hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
+    /// The panic runtime's entry points. A program that unwinds calls the definitions in `panic_unwind` and std
+    /// (`internal_symbol`). Otherwise phase 1 (`LOWER.md`, "Panics"): nothing unwinds, so starting a panic (after the
+    /// hook printed its message) ends the process the way an uncaught panic in `main` does under unwinding: std's
     /// cleanup (stdout is flushed), then exit status 101. `__rust_panic_cleanup` (catching a panic) is unreachable.
-    fn panic_runtime(&mut self, def: u32, ret: u32) -> R<Option<V>> {
-        match self.cx.name_of(def).as_str() {
+    fn panic_runtime(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<Option<V>> {
+        let name = self.cx.name_of(def);
+        if let Some(d) = self.internal_symbol(&name) {
+            return self.call_def(d, vec![], vals.to_vec(), ret).map(Some);
+        }
+        match name.as_str() {
             "__rust_start_panic" => {
                 let exit = self.cx.f.def("std::process::exit").ok_or("no std::process::exit")?;
                 let code = self.konst(TY_I32, 101);

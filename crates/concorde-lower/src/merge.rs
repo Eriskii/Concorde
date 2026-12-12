@@ -19,7 +19,7 @@
 //! each shard as soon as it and every earlier one have finished, while later shards still run; `Merger::finish` then
 //! writes the merged module.
 
-use concorde_codegen::ir::{ModuleBuf, Op, RelocTarget, Tlv};
+use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op, RelocTarget, Tlv};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
@@ -79,6 +79,7 @@ pub fn fork(
     n.tlvs = m.tlvs.clone();
     n.tdata = m.tdata.clone();
     n.tbss_len = m.tbss_len;
+    n.personality = m.personality;
     Ok(n)
 }
 
@@ -211,6 +212,10 @@ impl Plan {
         if (i as usize) < self.base.tlvs { i } else { self.tlvs + (i - self.base.tlvs as u32) }
     }
     fn op(&self, sg: &Seg, mut op: Op) -> Op {
+        // A call's landing pad (block + 1, `LPAD_CATCH`).
+        if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
+            op.b = (self.block(sg, (op.b & !LPAD_CATCH) - 1) + 1) | (op.b & LPAD_CATCH);
+        }
         match op.code {
             OP_CALL | OP_FUNCADDR => op.a = self.func(op.a),
             OP_BR => op.a = self.block(sg, op.a),

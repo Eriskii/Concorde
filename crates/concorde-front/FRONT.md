@@ -301,6 +301,8 @@ and CPU work.
   buffers, 5.9 ms as one; a second queue changes nothing). One that binds a buffer non-`const` that the other binds
   (read then write, write then read, write then write) runs after it. So a later command buffer of the chain waits for
   exactly the earlier ones it depends on through its bindings, and work with no such binding overlaps.
+- **The splice and the token copies on the cores but two** (`upload::workers`, at most 16 instead of 8): splice 8.3
+  -> 6.7 ms (5 interleaved runs, load 2-4).
 
 Same outputs: `front_timing --bodies --digest` (b2edfc6552e09ce2) and `--bodies --defer --digest` equal main's, the
 std hello executable is byte-identical, `tests/chain.rs` checks on the std graph that the chain's resolver tables,

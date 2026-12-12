@@ -63,7 +63,11 @@ scope, `#[macro_use]`, `#[macro_export]` by crate, `$crate` through hygiene, a m
 crate and then among the dependencies' exported macros (`io::const_error!`); `resolve_path` is the one function
 `concorde-resolve` replaces), expands, parses all outputs of the round as pseudo-files in one parser call, merges
 (`append_parsed`, parallel) and scans. `run_with(.., Some(&mut GpuBackend))` sends the `macro_rules!` invocations of
-rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there).
+rounds with at least `min_jobs` jobs through Metal (always eager: `T_BODY` is a no-op there). No build path does: the
+kernels are not time-bounded (`GpuExpander::new` needs `CONCORDE_GPU_UNBOUNDED=1`), and measured on the CPU the work
+they would take is 13,624 invocations in 99 dependent waves of a std build, 3.9 ms of wall in all, most waves under
+0.1 ms, against a command buffer round trip per wave and a one-thread-per-job interpreter about 100 times slower per
+step than a core (`docs/SPEED.md`, "The front, ninth round").
 
 On the CPU (`jobs.rs`, `outs.rs`) the `macro_rules!` invocations of a round run on `Expander::pool` (an
 `concorde_cpu::Pool`; default the shared one, tests and benches pass their own): hygiene contexts are allocated in job

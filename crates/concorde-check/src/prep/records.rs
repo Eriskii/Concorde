@@ -9,10 +9,9 @@ use crate::ast::{Body, NONE, k};
 use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::{dk, pf, res};
 use concorde_ty::solve_cpu::World as SWorld;
-use std::collections::HashMap;
 
 /// The record index of every body leaf, by its expander node.
-pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> HashMap<u32, u32> {
+pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> concorde_cpu::FxMap<u32, u32> {
     br.bodies.iter().enumerate().map(|(t, &leaf)| (merged_old[leaf as usize], t as u32)).collect()
 }
 

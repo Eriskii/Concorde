@@ -74,8 +74,18 @@ pub struct ResolveBegun {
 /// Allocates the tables of a resolution, encodes its first command buffers (selection to header paths, with the first
 /// rounds of the import fixpoint) and commits them back to back. The tables are valid after `ResolveBegun::finish`.
 pub fn resolve_headers_begin(ctx: &MetalContext, input: &ResolveInput) -> Result<(Resolved, ResolveBegun), String> {
+    resolve_headers_begin_reserved(ctx, input, None)
+}
+
+/// `resolve_headers_begin` with the limit-sized tables taken from `reserve` where they fit (`crate::reserve`: made
+/// ahead and made resident while the CPU still works, so the first command buffer does not wait for them).
+pub fn resolve_headers_begin_reserved(
+    ctx: &MetalContext,
+    input: &ResolveInput,
+    reserve: Option<crate::reserve::Reserve>,
+) -> Result<(Resolved, ResolveBegun), String> {
     let lim = Limits::for_nodes(input.arena.head.len());
-    let (r, begun) = begin(ctx, input, lim)?;
+    let (r, begun) = begin(ctx, input, lim, reserve)?;
     Ok((r, ResolveBegun { begun, lim }))
 }
 
@@ -118,15 +128,21 @@ struct Begun {
 }
 
 fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved, String> {
-    let (r, begun) = begin(ctx, input, lim)?;
+    let (r, begun) = begin(ctx, input, lim, None)?;
     finish(ctx, input, r, begun).map(|(r, _)| r)
 }
 
-/// Allocates the tables and commits the first four command buffers back to back. With `CONCORDE_RESOLVE_STOP`, waits
-/// for what it encoded and returns nothing to wait for.
-fn begin(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<(Resolved, Begun), String> {
+/// Allocates the tables (the limit-sized ones from `reserve` where they fit, `crate::reserve`) and commits the first
+/// four command buffers back to back. With `CONCORDE_RESOLVE_STOP`, waits for what it encoded and returns nothing to
+/// wait for.
+fn begin(
+    ctx: &MetalContext,
+    input: &ResolveInput,
+    lim: Limits,
+    reserve: Option<crate::reserve::Reserve>,
+) -> Result<(Resolved, Begun), String> {
     let t_alloc = Instant::now();
-    let mut r = Resolved::alloc(ctx, input, lim)?;
+    let mut r = Resolved::alloc_from(ctx, input, lim, reserve)?;
     r.stats.alloc_ms = t_alloc.elapsed().as_secs_f64() * 1e3;
     let stop = stop_stage();
     let a = input.arena;

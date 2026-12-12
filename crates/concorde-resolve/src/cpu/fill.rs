@@ -21,7 +21,7 @@ impl CpuResult {
         lim.entries = need(lim.entries, t.ekey.len());
         lim.imports = need(lim.imports, t.imports.len());
         lim.paths = need(lim.paths, self.paths.len());
-        let mut r = Resolved::alloc(ctx, input, lim)?;
+        let mut r = Resolved::alloc_from(ctx, input, lim, None)?;
         r.params.sym_bits = t.sym_bits;
         let nd = t.defs.len();
         for (d, x) in t.defs.iter().enumerate() {

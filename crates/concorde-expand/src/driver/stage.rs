@@ -47,8 +47,16 @@ struct Rows {
 /// Pieces per unit of work in the parallel write.
 const WRITE_BLOCK: usize = 64;
 
-/// Threads of the lexer of the derived bodies (1.2 MB for the std graph: 4.8 ms on one thread, 2.0-2.5 on 4-8).
-const LEX_THREADS: usize = 8;
+/// Derived texts per unit of work when their symbols are listed (`lex_derived`).
+const FIRSTS_BLOCK: usize = 16;
+
+/// A derived text's symbols (lexer ids) in order of first occurrence, each with the id the symbol table has for its
+/// text already, if any.
+type Firsts = Vec<(u32, Option<u32>)>;
+
+/// Threads of the lexer of the derived bodies (1.2 MB for the std graph: 4.8 ms on one thread, 2.0-2.5 on 4-8, about
+/// 0.25 ms less on 16).
+const LEX_THREADS: usize = 16;
 
 fn deferred_err(e: ExpandError) -> String {
     format!("deferred body: {e:?}")
@@ -354,17 +362,52 @@ impl Expander {
         rows.hi.reserve(n);
         rows.aux.reserve(n);
         rows.ctx.reserve(n);
+        // Each text's symbols in order of first occurrence in it, with the id of a symbol of that text the table has
+        // already, found on the pool: the serial pass below adds each text and then interns just those the earlier
+        // texts have not, as the serial path does token by token (`intern` gives an existing symbol's id and adds no
+        // text, so taking it from the lookup is the same).
+        let tok_range = |j: usize| (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
+        let firsts: Vec<Mutex<Firsts>> = (0..texts.len()).map(|_| Mutex::new(vec![])).collect();
+        let next = AtomicUsize::new(0);
+        self.syms.ensure_index(&self.src);
+        let (syms, src) = (&self.syms, &self.src);
+        let work = |_id: usize| {
+            loop {
+                let j0 = next.fetch_add(FIRSTS_BLOCK, Ordering::Relaxed);
+                if j0 >= texts.len() {
+                    break;
+                }
+                for (j, slot) in firsts.iter().enumerate().take((j0 + FIRSTS_BLOCK).min(texts.len())).skip(j0) {
+                    let (t0, t1) = tok_range(j);
+                    let mut seen: concorde_cpu::FxSet<u32> = Default::default();
+                    let mut f = vec![];
+                    for q in t0..t1 {
+                        let (kd, a) = (out.kind()[q], out.aux()[q]);
+                        if is_sym(kd, a) && a >= first_dyn && seen.insert(a) {
+                            let text = &bytes[out.sym_lo()[a as usize] as usize..out.sym_hi()[a as usize] as usize];
+                            f.push((a, syms.peek(src, text)));
+                        }
+                    }
+                    *slot.lock().unwrap() = f;
+                }
+            }
+        };
+        self.par(texts.len() / FIRSTS_BLOCK, &work);
         for (j, text) in texts.iter().enumerate() {
             // The serial path adds the text, then interns the text's symbols by rank of first occurrence in it
             // (those seen in earlier texts are already there).
             let (base, _) = self.src.add(text.as_bytes());
-            let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
-            for q in t0..t1 {
-                let (kd, a) = (out.kind()[q], out.aux()[q]);
-                if is_sym(kd, a) && a >= first_dyn && !interned[a as usize] {
+            let (t0, t1) = tok_range(j);
+            for &(a, known) in firsts[j].lock().unwrap().iter() {
+                if !interned[a as usize] {
                     interned[a as usize] = true;
-                    let s = &bytes[out.sym_lo()[a as usize] as usize..out.sym_hi()[a as usize] as usize];
-                    map[a as usize] = self.syms.intern(&mut self.src, s);
+                    map[a as usize] = match known {
+                        Some(id) => id,
+                        None => {
+                            let s = &bytes[out.sym_lo()[a as usize] as usize..out.sym_hi()[a as usize] as usize];
+                            self.syms.intern(&mut self.src, s)
+                        }
+                    };
                 }
             }
             let shift = base - fs[j];

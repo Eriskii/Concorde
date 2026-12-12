@@ -14,6 +14,7 @@ Resolved::merge_body_paths(ctx, arena, &BodyRes)                 their type path
 Resolved::resolve_body_heads(ctx, arena, hygiene, flags, &[leaves])  the header pass: what collect reads, merged
 resolve_headers_begin(ctx, &ResolveInput) -> (Resolved, ResolveBegun)  the first command buffer committed, not waited
   for; ResolveBegun::finish(ctx, input, r) -> (Resolved, chain valid)    the rest of resolve_headers
+resolve_headers_begin_reserved(.., Option<reserve::Reserve>)     its limit-sized tables made (and made resident) ahead
 Resolved::body_heads_begin(.., cap) -> HeadsBegun                the header pass in one command buffer, behind it
 Resolved::body_count_begin / body_paths_begin -> BodiesBegun     resolve_bodies (no merge) in two committed passes
 concorde_resolve::cpu::resolve_cpu(&ResolveInput)                single-threaded Rust version of the header stages

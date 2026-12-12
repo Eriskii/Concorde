@@ -421,6 +421,11 @@ impl Fx<'_, '_, '_> {
                 self.copy(dst, p, tl.size);
                 Ok(self.load_v(dst, &tl))
             }
+            // `FnPtr::addr` of a fn pointer (by value): the pointer itself, as `*const ()`.
+            "fn_ptr_addr" if name == "addr" => {
+                let v = self.sc(vals[0].0, TY_PTR)?;
+                Ok(V::Sc(v, TY_PTR))
+            }
             // `Fn*::call*` of a fn pointer / fn item (`f.call((x,))`, `FnOnce::call_once(f, args)`), or `call_once` of a
             // closure by value: the arguments tuple untupled.
             "fn_ptr" | "closure_once" if vals.len() == 2 => {

@@ -78,6 +78,8 @@ impl Solver<'_> {
         let yes = Some(Vec::new());
         match lkind {
             lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT => yes,
+            // `FnPtr` (its `addr` is a compiler-made body): fn pointers only, not fn items.
+            lk::FN_PTR_TRAIT => (kind == tk::FN_PTR).then(Vec::new),
             lk::META_SIZED | lk::SIZED => {
                 let unsized_ok = lkind == lk::META_SIZED;
                 match kind {

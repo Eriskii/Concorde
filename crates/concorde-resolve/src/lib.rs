@@ -12,6 +12,7 @@ pub mod input;
 pub mod output;
 mod pipeline;
 pub mod query;
+pub mod reserve;
 mod rounds;
 pub mod tables;
 pub mod twin;
@@ -19,7 +20,7 @@ pub mod twin;
 use concorde_gpu::{LibrarySpec, MetalContext};
 
 pub use input::{ArenaView, CrateInfo, Hygiene, ModFile, ResolveInput, WellKnown};
-pub use pipeline::{ResolveBegun, resolve_headers, resolve_headers_begin};
+pub use pipeline::{ResolveBegun, resolve_headers, resolve_headers_begin, resolve_headers_begin_reserved};
 pub use tables::{Limits, Params, ResolveStats, Resolved};
 
 const COMMON: &str = include_str!("../shaders/common.metal");

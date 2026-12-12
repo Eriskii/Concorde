@@ -325,6 +325,16 @@ pub fn run_with<R: Send>(
     let nm = inputs::intern_names(&mut ex);
     warm.wait()?;
     warm_tables.wait()?;
+    // The resolver's limit-sized tables, for an upper bound of the spliced arena (the splice's columns' room), made
+    // resident while the CPU splices (the GPU is idle then): otherwise the resolver's first command buffer waits for
+    // them. `CONCORDE_FRONT_RESOLVE_RESERVE=0` leaves them to the resolver.
+    let resolve_reserve = if std::env::var_os("CONCORDE_FRONT_RESOLVE_RESERVE").is_none_or(|v| v != "0") {
+        let r = concorde_resolve::reserve::Reserve::new(&ctx, est.max(ex.arena.len()), ex.crates.len() + 1)?;
+        let warm = upload::make_resident(&ctx, &[], &[], r.buffers())?;
+        Some((r, warm))
+    } else {
+        None
+    };
     let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
     let mut cols = cols;
@@ -349,6 +359,13 @@ pub fn run_with<R: Send>(
     let t = Instant::now();
     let span = trace::span("front: stage inputs");
     let staged = inputs::stage(&ctx, &ex, &nm, &merged, cols, tb)?;
+    let resolve_reserve = match resolve_reserve {
+        Some((r, warm)) => {
+            warm.wait()?;
+            Some(r)
+        }
+        None => None,
+    };
     drop(span);
     // From here on the expander is only read until it moves into `Front`, after the side job is joined; resolve, body
     // paths and collect mostly wait for the GPU meanwhile. (Started before the splice, the job slowed the splice down
@@ -374,7 +391,8 @@ pub fn run_with<R: Send>(
     let twice = std::env::var_os("CONCORDE_FRONT_TWICE").is_some();
     let (mut chained, mut body_paths_pending) = (None, None);
     let resolved = if body_paths_deferred && !twice && crate::chain::enabled() {
-        let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, reserve.take().unwrap(), &mut tm)?;
+        let reserves = (resolve_reserve, reserve.take().unwrap());
+        let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, reserves, &mut tm)?;
         chained = Some(c.lowered);
         body_paths_pending = c.bodies;
         c.resolved

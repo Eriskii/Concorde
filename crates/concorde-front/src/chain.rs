@@ -79,16 +79,18 @@ impl Drop for InFlight {
     }
 }
 
-/// Resolve, then the header pass over `merged.body_leaves` (merged into the header path table), then collect, as one
-/// chain, with every body's paths queued behind; fills `tm.resolve`, `tm.head_resolve` and `tm.collect` with the time
+/// Resolve (its tables from `reserves.0` where they fit), then the header pass over `merged.body_leaves` (merged into
+/// the header path table), then collect (its tables from `reserves.1`), as one chain, with every body's paths queued
+/// behind; fills `tm.resolve`, `tm.head_resolve` and `tm.collect` with the time
 /// from the start (or the previous stage's end) until each stage's results were in.
 pub fn resolve_and_collect(
     ctx: &MetalContext,
     staged: &Staged,
     merged: &Merged,
-    reserve: Reserve,
+    reserves: (Option<concorde_resolve::reserve::Reserve>, Reserve),
     tm: &mut Timings,
 ) -> Result<Chained, String> {
+    let (resolve_reserve, reserve) = reserves;
     let t = Instant::now();
     let (rin, arena, flags, leaves) = (staged.resolve_input(), staged.arena(), &staged.node_flags, &merged.body_leaves);
     let mut f = InFlight::default();
@@ -98,7 +100,7 @@ pub fn resolve_and_collect(
         f.count = Resolved::body_count_begin(ctx, &arena, leaves)?;
     }
     let span = trace::span("front: chain: commit resolve");
-    let (resolved, begun) = concorde_resolve::resolve_headers_begin(ctx, &rin)?;
+    let (resolved, begun) = concorde_resolve::resolve_headers_begin_reserved(ctx, &rin, resolve_reserve)?;
     f.resolve = Some(begun);
     drop(span);
     let span = trace::span("front: chain: commit header paths");

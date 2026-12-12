@@ -936,6 +936,23 @@ The front's part of the estimate (-30 to -50 ms) is not there to take; its exit 
    filled on the pool after the serial pass that adds their texts and interns their symbols, and the body root and
    expansion maps reserved instead of grown. Staging 9.1 -> 8.4 ms (11 runs, load 9), link roots 0.9 -> 0.55 ms.
 
+**Altogether** (std hello, the round's base 2f9ccf7 against 479e261, 21 interleaved runs, load 10-12, other processes'
+GPU use 60-70%; medians, minimums in brackets; ms):
+
+| | before | after |
+| --- | ---: | ---: |
+| external wall | 288.4 (258.5) | 276.6 (252.8) |
+| build total | 256.4 (230.7) | 252.3 (230.3) |
+| front | 122.9 (111.4) | 117.5 (104.7) |
+| item expansion | 27.5 | 25.0 |
+| bodies | 41.3 | 37.7 |
+| bodies prep (flatten/take) | 18.0 (10.5) | 15.9 (7.4) |
+| codegen | 13.0 (11.1) | 14.4 (9.8) |
+| external wall minus total (exit) | 32.0 | 24.3 |
+
+Load, adapt, splice, resolve, header paths, collect, tables, check and lower are unchanged within the noise. Codegen's
+median grew under this load (the world is freed beside it at background QoS; +0.4 ms at load 6-8).
+
 **Tried and dropped** (measured, not kept):
 
 - The load on 14 or 16 workers instead of 12: no change (`expand_timing`, 11 runs, load 9).

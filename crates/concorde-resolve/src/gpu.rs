@@ -110,7 +110,7 @@ impl<'a> Gpu<'a> {
     }
 
     /// The most pool a command buffer may hold beside a dispatch of `cap` steps (and nothing else).
-    fn room(cap: u32) -> u64 {
+    pub(crate) fn room(cap: u32) -> u64 {
         let ms = safety::TARGET_MS - safety::branchy_buffer_ms(&[cap as u64], 0, 0);
         (ms.max(0.0) * 1e3 * safety::STEPS_PER_US / safety::BRANCHY_DERATE) as u64
     }

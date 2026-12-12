@@ -423,8 +423,9 @@ pub mod pool {
     /// One command buffer of the lenient pass (one thread: twice its cap, so a thread that takes its whole cap does
     /// not empty it).
     pub const FINAL: u64 = 2 * super::cap::FINAL as u64;
-    /// Provisional: 512 steps a query (`query::PART` of them at most in a command buffer: 2^25).
-    pub const QUERY: u64 = 512;
+    /// Provisional: 2,048 steps a query (std hello's took 235 on average), at most what fits beside the cap in one
+    /// command buffer (`query::PART` queries at most: 613 each).
+    pub const QUERY: u64 = 2048;
 }
 
 /// Bits of the `ovf` word the lookup and path helpers report through.

@@ -38,8 +38,9 @@ kernel void ty_clamp1(
 }
 
 // Starts the fuel of a command buffer (`Interner::begin_buffer`) in its region of the fuel buffer, `at.x` words in:
-// its pool gets TY_POOL steps, or none when the pool of the command buffer before it (region at `at.y`, NONE for the
-// first) ran out, so a run stops at the first buffer that ran out (word TY_FUEL_W_STOPPED says so).
+// its pool gets the steps the host wrote (`W_POOLV`, at most TY_POOL), or none when the pool of the command buffer
+// before it (region at `at.y`, NONE for the first) ran out, so a run stops at the first buffer that ran out (word
+// TY_FUEL_W_STOPPED says so).
 kernel void ty_fuel_init(
     device uint* fuel [[buffer(0)]],
     constant uint2& at [[buffer(1)]],
@@ -47,7 +48,8 @@ kernel void ty_fuel_init(
 ) {
     if (i != 0u) return;
     bool stop = at.y != NONE && fuel[at.y + TY_FUEL_W_POOL] == 0u;
-    fuel[at.x + TY_FUEL_W_POOL] = stop ? 0u : TY_POOL;
-    fuel[at.x + TY_FUEL_W_POOL0] = TY_POOL;
+    uint pool = min(fuel[at.x + TY_FUEL_W_POOLV], TY_POOL);
+    fuel[at.x + TY_FUEL_W_POOL] = stop ? 0u : pool;
+    fuel[at.x + TY_FUEL_W_POOL0] = pool;
     fuel[at.x + TY_FUEL_W_STOPPED] = stop ? 1u : 0u;
 }

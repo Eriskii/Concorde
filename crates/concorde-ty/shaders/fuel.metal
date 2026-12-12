@@ -1,12 +1,13 @@
 // Fuel (GPU safety rule 0; `src/fuel.rs`), in steps and in time. After `FUEL_MSL` (concorde-gpu's `GpuFuel`).
 //
-// Every looping kernel starts one `TyFuel` per thread (`ty_fuel_begin`, its cap `TY_CAP_<kernel>`) and passes it to
+// Every looping kernel starts one `TyFuel` per thread (`ty_fuel_begin`, its cap in this run) and passes it to
 // its helpers as `thread TyFuel* fu`; every loop step of every loop the thread runs charges it (`FUEL_STEP`), so the
 // steps of nested loops and helper calls add up to at most the cap. There are no free steps: every step is prepaid in
-// chunks of TY_CHUNK from the pool of the command buffer, so all the threads of one command buffer together take at
-// most TY_POOL steps, however many there are. A thread that runs out empties the pool: every later step of the buffer
-// fails, every thread that starts later returns at once (`ty_fuel_alive`), and the next command buffer of the run
-// starts with an empty pool too (`ty_fuel_init`).
+// runs doubling up to TY_CHUNK from the pool of the command buffer, so all the threads of one command buffer together
+// take at most its pool (the host's value, `W_POOLV`, at most TY_POOL), however many there are. A thread that runs out
+// empties the pool: every later step of the buffer fails, so every loop of the threads that run after it ends at its
+// first step, as if its site's budget were spent (they still write their outputs, in range: no later kernel reads a
+// slot nobody wrote), and the next command buffer of the run starts with an empty pool too (`ty_fuel_init`).
 //
 // A loop also leaves when the budget of its site is spent (`FB_<SITE>`, from the site's class; `f` counts the site's
 // steps). Either way the exit is counted in the command buffer's region of the fuel buffer (bound at buffer(30) with
@@ -25,11 +26,10 @@ struct TyFuel {
     uint kix;  // the kernel's index in `fuel::KERNELS` (TY_K_<kernel>)
 };
 
-// Whether the command buffer's pool still has fuel; a kernel returns at once when it has not.
-inline bool ty_fuel_alive(device atomic_uint* buf) { return fuel_alive(&buf[TY_FUEL_W_POOL]); }
-
-// The fuel of one thread of the kernel with index `kix` (`TY_K_<kernel>`) and cap `cap` (`TY_CAP_<kernel>`).
+// The fuel of one thread of the kernel with index `kix` (`TY_K_<kernel>`): the run's cap of the kernel, which the host
+// wrote into the command buffer's region (`W_CAPS`, tight or wide), and at most `cap` (`TY_CAP_<kernel>`).
 inline TyFuel ty_fuel_begin(device atomic_uint* buf, uint kix, uint cap) {
+    cap = min(cap, atomic_load_explicit(&buf[TY_FUEL_W_CAPS + kix], memory_order_relaxed));
     TyFuel t;
     t.g = fuel_begin_chunk(&buf[TY_FUEL_W_POOL], cap, 0u, TY_CHUNK);
     t.buf = buf;

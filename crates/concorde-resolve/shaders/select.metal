@@ -7,7 +7,7 @@
 #define SEL_PER_THREAD 4u
 #define SEL_BLOCK (TG * SEL_PER_THREAD)
 
-struct SelParams { uint has_dead; uint items_cap; uint paths_cap; uint pad; };
+struct SelParams { uint has_dead; uint items_cap; uint paths_cap; uint wide; };
 
 inline uint2 sel_class(
     device const uint* head, device const uint* parent, device const uint* dead, uint i, uint has_dead,
@@ -38,7 +38,7 @@ kernel void res_sel_count(
     uint a = 0, b = 0;
     uint base = blk * SEL_BLOCK + lid * SEL_PER_THREAD;
     bool alive = fuel_alive(pool);
-    RFuel ovf = rfuel(pool, RES_CAP_SEL);   // `res_sel_emit` makes the same walks and reports them
+    RFuel ovf = rfuel(pool, p.wide != 0u ? RES_WIDE_SEL : RES_CAP_SEL);   // `res_sel_emit` makes the same walks
     for (uint j = 0; j < SEL_PER_THREAD; j++) {
         uint i = base + j;
         if (i < n_nodes && alive) {
@@ -81,7 +81,7 @@ kernel void res_sel_emit(
     uint2 cls[SEL_PER_THREAD];
     uint a = 0, b = 0;
     bool alive = fuel_alive(pool);
-    RFuel ovf = rfuel(pool, RES_CAP_SEL);
+    RFuel ovf = rfuel(pool, p.wide != 0u ? RES_WIDE_SEL : RES_CAP_SEL);
     for (uint j = 0; j < SEL_PER_THREAD; j++) {
         uint i = base + j;
         cls[j] = (i < n_nodes && alive) ? sel_class(head, parent, dead, i, p.has_dead, ovf) : uint2(0u, 0u);

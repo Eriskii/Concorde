@@ -17,11 +17,13 @@ kernel void res_classify(
     device atomic_uint* status  [[buffer(13)]],
     device atomic_uint* pool    [[buffer(14)]],
     constant uint&      n       [[buffer(BUF_N)]],
-    uint k [[thread_position_in_grid]]
+    uint kt [[thread_position_in_grid]]
 ) {
-    if (k >= n) return;
-    if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_CLASSIFY);
+    // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
+    uint2 pr = part_range(n, P.part, P.parts);
+    uint k = pr.x + kt;
+    if (k >= pr.y) return;
+    RFuel ovf = rfuel(pool, RCAP(P, CLASSIFY));
     Arena a = { head, parent, size, head, payload };
     uint i = inode[k];
     uint h = head[i];
@@ -99,15 +101,17 @@ kernel void res_def_scatter(
     device atomic_uint* status  [[buffer(14)]],
     device atomic_uint* pool    [[buffer(15)]],
     constant uint&      n       [[buffer(BUF_N)]],
-    uint k [[thread_position_in_grid]]
+    uint kt [[thread_position_in_grid]]
 ) {
-    if (k >= n) return;
+    // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
+    uint2 pr = part_range(n, P.part, P.parts);
+    uint k = pr.x + kt;
+    if (k >= pr.y) return;
     uint f = iflags[k];
     if ((f & IF_DEF) == 0u) return;
     uint d = s_def[k];
     if (d >= P.defs_cap) { atomic_fetch_or_explicit(&status[ST_OVERFLOW], 4u, memory_order_relaxed); return; }
-    if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_DEF_SCATTER);
+    RFuel ovf = rfuel(pool, RCAP(P, DEF_SCATTER));
     Arena a = { head, parent, size, head, payload };
     uint i = inode[k];
     uint kd = kind_of(head[i]);
@@ -169,11 +173,13 @@ kernel void res_def_parent(
     device atomic_uint* status  [[buffer(11)]],
     device atomic_uint* pool    [[buffer(12)]],
     constant uint&      n       [[buffer(BUF_N)]],
-    uint d [[thread_position_in_grid]]
+    uint dt [[thread_position_in_grid]]
 ) {
-    if (d >= n) return;
-    if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_DEF_PARENT);
+    // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
+    uint2 pr = part_range(n, P.part, P.parts);
+    uint d = pr.x + dt;
+    if (d >= pr.y) return;
+    RFuel ovf = rfuel(pool, RCAP(P, DEF_PARENT));
     Arena a = { head, parent, size, head, head };
     uint4 in = dinfo[d];
     uint i = in.x;

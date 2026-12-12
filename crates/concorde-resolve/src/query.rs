@@ -62,7 +62,8 @@ impl Resolved {
         for lo in (0..queries.len()).step_by(PART) {
             let n = (queries.len() - lo).min(PART) as u32;
             // The tables' status words with this command buffer's pool (and its count of threads out of fuel).
-            let (stat, p) = self.status_with_pool(ctx, pool::QUERY)?;
+            let share = (pool::QUERY * n as u64).clamp(pool::MIN, crate::gpu::Gpu::room(cap::QUERY));
+            let (stat, p) = self.status_with_pool(ctx, share)?;
             let mut b = Bound::new("queries");
             b.cap(cap::QUERY);
             b.pool(p as u64);

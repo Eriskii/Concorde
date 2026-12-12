@@ -99,7 +99,12 @@ fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, bind: impl 
     b.dispatch_threads(n, TG);
 }
 
-pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput, l: &Lowered) -> Result<(), String> {
+pub(crate) fn encode_impl_flags(
+    ctx: &MetalContext,
+    b: &CommandBatch,
+    input: &TyInput,
+    l: &Lowered,
+) -> Result<(), String> {
     let (r, a, n) = (input.res, input.arena, l.n_nodes);
     let ix = &l.index;
     let cap = ix.cap;
@@ -128,6 +133,15 @@ pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_bytes(2, &(cap as u32));
         bb.set_bytes(3, &256u32);
     });
+    Ok(())
+}
+
+/// The impl index of the flagged impls (`fuel::INDEX`, after `encode_impl_flags`).
+pub(crate) fn encode_index(ctx: &MetalContext, b: &CommandBatch, input: &TyInput, l: &Lowered) -> Result<(), String> {
+    let (r, a) = (input.res, input.arena);
+    let ix = &l.index;
+    let cap = ix.cap;
+    let ndefs = r.limits.defs;
     let ni = Len::device(&ix.n_impls, cap);
     let il = Launch::plan(ctx, b, ni)?;
     let (tflag, hflag) = (ctx.scratch::<u32>(b, cap)?, ctx.scratch::<u32>(b, cap)?);

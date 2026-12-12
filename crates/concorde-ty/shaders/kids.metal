@@ -479,7 +479,7 @@ kernel void ty_kids_count(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    if (w >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_kids_count, TY_CAP_ty_kids_count);
     thread TyFuel* fu = &tf;
     KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb, fu}};
@@ -503,7 +503,7 @@ kernel void ty_kids_emit(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    if (w >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_kids_emit, TY_CAP_ty_kids_emit);
     thread TyFuel* fu = &tf;
     KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb, fu}};

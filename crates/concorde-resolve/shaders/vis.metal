@@ -16,7 +16,6 @@ kernel void res_def_vis(
     uint d [[thread_position_in_grid]]
 ) {
     if (d >= n) return;
-    if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RES_CAP_DEF_VIS);
     Arena a = { head, parent, size, head, payload };
     uint4 info = d0[d];

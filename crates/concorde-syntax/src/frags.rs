@@ -167,8 +167,8 @@ pub struct PendingFrags {
     n: usize,
     n_units: usize,
     trees: TokenTrees,
-    att: crate::deep::Attempt,
-    pending: concorde_gpu::PendingBatch,
+    att: Option<crate::deep::Attempt>,
+    pending: Vec<concorde_gpu::PendingBatch>,
     st: FragStats,
     t0: Instant,
 }

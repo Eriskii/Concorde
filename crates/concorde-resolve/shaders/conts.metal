@@ -12,11 +12,13 @@ kernel void res_def_module(
     device atomic_uint* status   [[buffer(7)]],
     device atomic_uint* pool     [[buffer(8)]],
     constant uint&      n        [[buffer(BUF_N)]],
-    uint d [[thread_position_in_grid]]
+    uint dt [[thread_position_in_grid]]
 ) {
-    if (d >= n) return;
-    if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_DEF_MODULE);
+    // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
+    uint2 pr = part_range(n, P.part, P.parts);
+    uint d = pr.x + dt;
+    if (d >= pr.y) return;
+    RFuel ovf = rfuel(pool, RCAP(P, DEF_MODULE));
     uint4 info = d0[d];
     uint kd = def_kind_of(info);
     bool cont = (kd == DK_MOD || kd == DK_ENUM || kd == DK_TRAIT);
@@ -54,8 +56,7 @@ kernel void res_croot(
     uint c [[thread_position_in_grid]]
 ) {
     if (c >= P.n_crates) return;
-    if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_CROOT);
+    RFuel ovf = rfuel(pool, RCAP(P, CROOT));
     uint d = def_of_node(dnode, n_defs, crates[c].x, ovf);
     croot_def[c] = d;
     croot[c] = (d == NONE) ? NONE : d1[d].y;

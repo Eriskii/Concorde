@@ -78,6 +78,27 @@ kernel void syn_parse_plan(
     args[3 * p.x + 1] = 1; args[3 * p.x + 2] = 1;
 }
 
+// Starts the fuel of the next command buffer of a deep batch (`deep.rs`): keeps what the buffer before took of its path
+// budget and pool (`ctl[CTL_USED0 + 2k]`, `ctl[CTL_USED0 + 2k + 1]`, k = p.z, for `check_fuel`), then gives this one
+// its pool (p.x) unless the one before emptied it (a drained pool stays drained) and a fresh path budget (p.y).
+kernel void syn_fuel_arm(
+    device atomic_uint* ctl [[buffer(0)]],
+    constant uint4&     p   [[buffer(1)]],   // (pool, path budget, the buffer before's slot, 0)
+    uint i [[thread_position_in_grid]]
+) {
+    if (i != 0u) return;
+    uint path = atomic_load_explicit(&ctl[CTL_PATH], memory_order_relaxed);
+    uint open = atomic_load_explicit(&ctl[CTL_LVLMAX], memory_order_relaxed);
+    uint pool = atomic_load_explicit(&ctl[CTL_POOL], memory_order_relaxed);
+    if (p.z < CTL_SLOTS) {
+        atomic_store_explicit(&ctl[CTL_USED0 + 2u * p.z], min(path, PATH_MAX) + min(open, PATH_MAX), memory_order_relaxed);
+        atomic_store_explicit(&ctl[CTL_USED0 + 2u * p.z + 1u], pool, memory_order_relaxed);
+    }
+    if (pool != 0u) atomic_store_explicit(&ctl[CTL_POOL], p.x, memory_order_relaxed);
+    atomic_store_explicit(&ctl[CTL_PATH], PATH_MAX - min(p.y, PATH_MAX), memory_order_relaxed);
+    atomic_store_explicit(&ctl[CTL_LVLMAX], 0u, memory_order_relaxed);
+}
+
 // Dispatch arguments for the relocation passes: one thread per pool record.
 kernel void syn_arena_plan(
     device atomic_uint* ctl  [[buffer(0)]],
@@ -129,7 +150,7 @@ kernel void syn_rec_pos(
         if (!fuel_take(gf)) { atomic_fetch_add_explicit(&ctl[CTL_FUEL], 1u, memory_order_relaxed); break; }
         j++;
     }
-    if (j > WALK_FREE) atomic_fetch_max_explicit(&ctl[CTL_CHAIN], j, memory_order_relaxed);
+    if (j > 2u) atomic_fetch_max_explicit(&ctl[CTL_CHAIN], j, memory_order_relaxed);
     p_at[r] = S[t] + j;
 }
 

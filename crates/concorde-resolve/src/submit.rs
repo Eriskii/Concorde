@@ -1,86 +1,89 @@
-//! The header resolution's command buffers as they are sent: each one's worst case is checked before its commit
-//! (`crate::bound`), and after they completed, what they took of their pools (`pipeline.rs`).
+//! The header resolution's command buffers as they are sent (`crate::gpu::Gpu` commits them): each one's worst case is
+//! checked before its commit (`crate::bound`), and after they completed, what they took of their pools.
 
-use crate::bound::{self, Bound, pool_of};
-use crate::gpu::Gpu;
+use crate::bound::{self, Bound};
 use crate::tables::Resolved;
 use concorde_gpu::PendingBatch;
 use std::time::Instant;
 
 /// Where a command buffer's pool lives: a word of `status`, or `res_imp_emit`'s after the overflow word of
 /// `explicit_pre`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum At {
     Status(usize),
     ImpEmit,
+    /// The pool of the body resolver's counting pass (its `cstat[1]`, armed again by each part).
+    Count,
 }
 
-/// A committed command buffer: its worst case and its pools.
+/// A committed command buffer: its worst case, its pools, and once it completed its GPU time and what was left of its
+/// status-word pools (read then, since a later command buffer of the chain may charge the same word).
 pub(crate) struct Sent {
-    bound: Bound,
-    pools: Vec<(At, u32)>,
-    pub(crate) batch: PendingBatch,
+    pub(crate) bound: Bound,
+    pub(crate) pools: Vec<(At, u32)>,
+    batch: Option<PendingBatch>,
+    pub(crate) done: Option<(f64, Vec<u32>)>,
 }
 
-/// Commits `g` with its `pools` (already written), unless its worst case is over the target: then it waits for the
-/// buffers sent before it and fails.
-pub(crate) fn send(sent: &mut Vec<Sent>, g: Gpu, pools: &[(At, u32)]) -> Result<(), String> {
-    let mut bound = g.bound.into_inner();
-    for &(_, p) in pools {
-        bound.pool(p as u64);
+impl Sent {
+    pub(crate) fn new(bound: Bound, pools: Vec<(At, u32)>, batch: PendingBatch) -> Sent {
+        Sent { bound, pools, batch: Some(batch), done: None }
     }
-    if let Err(e) = bound.check() {
-        for s in sent.drain(..) {
-            let _ = s.batch.wait();
+
+    /// Waits for it and reads what is left of its status-word pools from `status`.
+    pub(crate) fn settle(&mut self, status: &[u32]) -> Result<(), String> {
+        if let Some(b) = self.batch.take() {
+            let ms = b.wait()?;
+            let left = self.pools.iter().filter_map(|p| if let At::Status(w) = p.0 { Some(status[w]) } else { None });
+            self.done = Some((ms, left.collect()));
         }
-        return Err(e);
+        Ok(())
     }
-    sent.push(Sent { bound, pools: pools.to_vec(), batch: g.batch.commit() });
-    Ok(())
+
+    /// Waits for it, for a caller that fails.
+    pub(crate) fn abandon(self) {
+        if let Some(b) = self.batch {
+            let _ = b.wait();
+        }
+    }
 }
 
-/// Waits for the sent command buffers in order, keeps their times and what they took of their pools, and fails if a
-/// pool was emptied (a thread ran out of fuel).
+/// Waits for the sent command buffers in order, keeps their times and what they took of their pools, and fails with a
+/// fuel error (`bound::FUEL_ERR`) if a pool was emptied (a thread ran out of fuel).
 pub(crate) fn wait_all(r: &mut Resolved, sent: Vec<Sent>, t0: Instant) -> Result<(), String> {
     let mut err = None;
     let mut done = Vec::with_capacity(sent.len());
-    for s in sent {
-        match s.batch.wait() {
-            Ok(ms) => {
-                r.stats.gpu_ms.push(ms);
-                r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    for mut s in sent {
+        match s.settle(r.status.as_slice()) {
+            Ok(()) => {
+                if let Some((ms, _)) = &s.done {
+                    r.stats.gpu_ms.push(*ms);
+                    r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
             }
             Err(e) => err = err.or(Some(e)),
         }
-        done.push((s.bound, s.pools));
+        done.push(s);
     }
     if let Some(e) = err {
         return Err(e);
     }
-    for (b, pools) in done {
+    let mut fuel = None;
+    for s in done {
         let mut used = 0;
-        for (at, p) in pools {
-            let (what, left) = match at {
-                At::Status(w) => ("status", r.status.as_slice()[w]),
+        let mut left = s.done.as_ref().map(|d| d.1.clone()).unwrap_or_default().into_iter();
+        for &(at, p) in &s.pools {
+            let (what, l) = match at {
+                At::Status(_) => ("status", left.next().unwrap_or(0)),
                 At::ImpEmit => ("res_imp_emit", r.explicit_pre.as_slice()[r.n_crates + 1]),
+                At::Count => unreachable!("the header chain has no counting pass"),
             };
-            used += bound::spent(b.name, what, p, left)?;
+            match bound::spent(s.bound.name, what, p, l) {
+                Ok(u) => used += u,
+                Err(e) => fuel = fuel.or(Some(e)),
+            }
         }
-        r.stats.fuel.push((b.name, used, b.pool, b.ms()));
+        r.stats.fuel.push((s.bound.name, used, s.bound.pool, s.bound.ms()));
     }
-    Ok(())
-}
-
-/// Writes the pool of status word `w` (`st::POOL0..`) for the next command buffer that uses it.
-pub(crate) fn put_pool(r: &mut Resolved, w: usize, steps: u64) -> (At, u32) {
-    let p = pool_of(steps, r.limits.pool_max);
-    r.status.as_mut_slice()[w] = p;
-    (At::Status(w), p)
-}
-
-/// The pool of status word `w` for a command buffer committed right after another, which arms it (`Gpu::arm`): empty
-/// until then.
-pub(crate) fn armed_pool(r: &mut Resolved, w: usize, steps: u64) -> (At, u32) {
-    r.status.as_mut_slice()[w] = 0;
-    (At::Status(w), pool_of(steps, r.limits.pool_max))
+    fuel.map_or(Ok(()), Err)
 }

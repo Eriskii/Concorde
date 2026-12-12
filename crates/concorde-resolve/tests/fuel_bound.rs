@@ -1,8 +1,11 @@
 //! The resolver's fuel bound in time (docs/GPU-SAFETY.md, `consts::cap`, `consts::pool`, `src/bound.rs`): every command
-//! buffer has a worst case by construction, and a thread that runs out of fuel, or a pool that runs dry, fails the
-//! stage with the pool error (never a retry). Tiny inputs: a crate whose kernels get pools of one step (headers, body
-//! resolver, header pass, merge, queries), and arenas whose parent links loop, as a corrupt arena's would: every walk
-//! up through them runs until its thread's cap. Each must fail, and fast. Tiny case first.
+//! buffer has a worst case by construction, and a thread that runs out of fuel, or a pool that runs dry, either has the
+//! stage redone (the header resolution with the wide caps, the body resolver and the header pass on their CPU twin,
+//! with the same results) or, for a runaway, fails it with the fuel error. Tiny inputs: a crate whose kernels get pools
+//! of one step (headers, body resolver, header pass, merge, queries) with the redo off, which must fail, and with it
+//! on, which must give the default run's results; and arenas whose parent links loop, as a corrupt arena's would:
+//! every walk up through them runs until its thread's cap, the wide run's too. Each must fail, and fast. Tiny case
+//! first.
 //! GPU test: `CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-resolve --test fuel_bound -- --test-threads=1`.
 
 mod common;
@@ -65,7 +68,16 @@ fn pools_of_one_step_fail_fast() {
     lim.pool_max = 1;
     let (e, ms) = fails("headers", || resolve_headers_with(&stack.ctx, &input, lim));
     check("headers", &e, ms);
+    // Valid input on starved pools: the body resolver and the header pass are redone by their twin, with the same
+    // records.
     r.limits.pool_max = 1;
+    let tw = r.resolve_bodies(&stack.ctx, &input.arena, None, &nodes, false).unwrap();
+    assert!(tw.redone, "the bodies were redone");
+    assert_eq!((&tw.recs, &tw.off, &tw.status), (&br.recs, &br.off, &br.status), "the twin's body records");
+    let hw = r.resolve_body_heads(&stack.ctx, &input.arena, None, &flags, &nodes).unwrap();
+    assert!(hw.redone, "the header pass was redone");
+    // Without the redo, a runaway's error.
+    r.limits.redo = false;
     let (e, ms) = fails("bodies", || r.resolve_bodies(&stack.ctx, &input.arena, None, &nodes, false));
     check("bodies", &e, ms);
     let (e, ms) = fails("header pass", || r.resolve_body_heads(&stack.ctx, &input.arena, None, &flags, &nodes));

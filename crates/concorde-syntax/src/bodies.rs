@@ -190,6 +190,7 @@ impl Parser {
                 let mut pass = pass;
                 pass.ast = Ast::alloc(ctx, lim.nodes_cap)?;
                 let b = ctx.begin_batch()?;
+                pass.arm_fuel();
                 self.encode_relocate(ctx, &b, &pass, &state.pool, &pass.ast, lim.nodes_cap);
                 b.commit_and_wait()?;
                 return self.finish(pass, state.pool, trees, qtail, chunks, gpu_ms, retries + 1, lim);

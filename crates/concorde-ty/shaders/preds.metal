@@ -294,7 +294,7 @@ kernel void ty_pred_flag(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    if (i >= p.n_nodes) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_pred_flag, TY_CAP_ty_pred_flag);
     thread TyFuel* fu = &tf;
     uint k = kind_of(head[i]);
@@ -332,7 +332,7 @@ kernel void ty_pred_count(
     constant uint& n    [[buffer(24)]],
     uint q [[thread_position_in_grid]]
 ) {
-    if (q >= n || !ty_fuel_alive(fu_buf)) return;
+    if (q >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_pred_count, TY_CAP_ty_pred_count);
     thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
@@ -353,7 +353,7 @@ kernel void ty_pred_emit(
     constant uint& n        [[buffer(29)]],
     uint q [[thread_position_in_grid]]
 ) {
-    if (q >= n || !ty_fuel_alive(fu_buf)) return;
+    if (q >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_pred_emit, TY_CAP_ty_pred_emit);
     thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,

@@ -81,12 +81,12 @@ kernel void syn_parse(
     // Fuel (docs/GPU-SAFETY.md): the unit's own budget, as the CPU twin's (`isa::unit_fuel`), and the command
     // buffer's `gf`, charged by every instruction and every step of the scans an instruction makes. Its cap is what is
     // left of the buffer's path budget (PATH_MAX steps for the longest unit of each level in a row; `syn_parse_plan`
-    // adds them up), its steps beyond UNIT_FUEL_FREE come from the pool. Running out of either empties the pool, which
-    // fails the parse, and a unit that starts after that stops at once.
+    // adds them up), its steps beyond UNIT_FUEL_FREE come from the pool, in runs doubling up to UNIT_FUEL_CHUNK. Running
+    // out of either empties the pool, which fails the parse, and a unit that starts after that stops at once.
     uint fuel0 = UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * min(end - pos, (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN);
     uint fuel = fuel0;
     uint path_cap = PATH_MAX - min(atomic_load_explicit(&ctl[CTL_PATH], memory_order_relaxed), PATH_MAX);
-    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], path_cap, UNIT_FUEL_FREE);
+    GpuFuel gf = fuel_begin_chunk(&ctl[CTL_POOL], path_cap, UNIT_FUEL_FREE, UNIT_FUEL_CHUNK);
     if (!fuel_alive(&ctl[CTL_POOL])) { fail = ERR_FUEL | pc; fail_pos = pos; halt = true; }
     while (!halt) {
         if (fuel-- == 0) { fail = ERR_FUEL | pc; fail_pos = pos; fuel_drain(gf); break; }

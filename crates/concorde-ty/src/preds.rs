@@ -22,9 +22,13 @@ fn thr(ctx: &MetalContext, b: &CommandBatch, kernel: &str, n: usize, bind: impl 
     b.dispatch_threads(n, TG);
 }
 
-pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput, l: &Lowered) -> Result<(), String> {
-    let (r, a, n, lim) = (input.res, input.arena, l.n_nodes, l.lim);
-    let (ns, nr) = (lim.ns, lim.nr);
+pub(crate) fn encode_pred_flags(
+    ctx: &MetalContext,
+    b: &CommandBatch,
+    input: &TyInput,
+    l: &Lowered,
+) -> Result<(), String> {
+    let (a, n, ns) = (input.arena, l.n_nodes, l.lim.ns);
     let dummy = ctx.alloc_zeroed::<u32>(4)?;
     let dead = input.dead.unwrap_or(&dummy);
     let pp = PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] };
@@ -56,6 +60,13 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_bytes(2, &(ns as u32));
         bb.set_bytes(3, &64u32);
     });
+    Ok(())
+}
+
+/// The predicates of the flagged sources (`fuel::PREDS`, after `encode_pred_flags`).
+pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput, l: &Lowered) -> Result<(), String> {
+    let (r, a, lim) = (input.res, input.arena, l.lim);
+    let (ns, nr) = (lim.ns, lim.nr);
     let srcs = Len::device(&l.cs, ns);
     let sl = Launch::plan(ctx, b, srcs)?;
     let pcount = ctx.scratch::<u32>(b, ns)?;

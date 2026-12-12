@@ -142,7 +142,7 @@ fn the_chained_header_pass_equals_the_two_buffer_one() {
     let hb = r1.body_heads_begin(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes, cap).unwrap();
     let (r1, valid) = begun.finish(&stack.ctx, &input, r1).unwrap();
     assert!(valid, "the small crate needs one resolver command buffer");
-    let g1 = hb.finish().unwrap();
+    let g1 = hb.finish(&r1, &input.arena, input.hygiene, &fbuf).unwrap();
 
     let r2 = resolve_headers(&stack.ctx, &input).unwrap();
     let g2 = r2.resolve_body_heads(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes).unwrap();
@@ -157,7 +157,7 @@ fn the_chained_header_pass_equals_the_two_buffer_one() {
     // A bound of exactly the record count is enough.
     let (r3, begun) = resolve_headers_begin(&stack.ctx, &input).unwrap();
     let hb = r3.body_heads_begin(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes, g2.recs.len()).unwrap();
-    let (_, valid) = begun.finish(&stack.ctx, &input, r3).unwrap();
+    let (r3, valid) = begun.finish(&stack.ctx, &input, r3).unwrap();
     assert!(valid);
-    assert_eq!(hb.finish().unwrap().recs, g2.recs);
+    assert_eq!(hb.finish(&r3, &input.arena, input.hygiene, &fbuf).unwrap().recs, g2.recs);
 }

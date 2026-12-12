@@ -11,11 +11,24 @@
 /// The shader helper (`GpuFuel`, `fuel_begin`, `fuel_begin_chunk`, `fuel_take`, `fuel_alive`, `fuel_drain`).
 pub const FUEL_MSL: &str = include_str!("../shaders/fuel.metal");
 
-/// Steps a thread prepays from the pool at a time (`GPU_FUEL_CHUNK`).
+/// The largest run of steps a thread prepays from the pool at a time (`GPU_FUEL_CHUNK`; runs double from 1 up to it).
 pub const CHUNK: u32 = 256;
 
 /// Pools stay below this (the shader reads a larger old value as a drained pool).
 pub const POOL_MAX: u64 = 1 << 31;
+
+/// What a thread that takes `steps` steps beyond its free ones prepays from its pool (`fuel_refill`: runs that double
+/// from 1 up to `chunk`, the last one cut to what its cap leaves): fewer than `2 * steps`, and `steps` for 1 or 2.
+pub fn prepaid(steps: u64, chunk: u32, cap: u64) -> u64 {
+    let steps = steps.min(cap);
+    let (mut paid, mut run) = (0u64, 1u64);
+    // At most log2(chunk) doubling runs, then one run per `chunk` steps.
+    while paid < steps {
+        paid += run.min(cap - paid);
+        run = (run * 2).min(chunk.max(1) as u64);
+    }
+    paid
+}
 
 /// Nanoseconds of one dependent, cache-missing load (one thread).
 pub const STEP_NS: f64 = 233.0;

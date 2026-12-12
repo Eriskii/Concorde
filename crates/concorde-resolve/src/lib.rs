@@ -30,6 +30,9 @@ pub use tables::{Limits, Params, ResolveStats, Resolved};
 const COMMON: &str = include_str!("../shaders/common.metal");
 /// `GpuFuel` (fuel in time, `docs/GPU-SAFETY.md`), after the generated header and before `common.metal`.
 const FUEL: &str = concorde_gpu::safety::FUEL_MSL;
+/// Before `FUEL`: whole runs of `consts::cap::CHUNK`, not doubling ones (that comment says why). A source of the
+/// resolver's libraries, not of `consts::msl_header`, which the type stage's header starts with.
+const FIXED_RUNS: &str = "#define FUEL_FIXED_RUNS 1\n";
 const TABLES: &str = include_str!("../shaders/tables.metal");
 const LOOKUP: &str = include_str!("../shaders/lookup.metal");
 
@@ -117,7 +120,8 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     concorde_gpu::register_all(ctx)?;
     let header = consts::msl_header();
     for lib in LIBS {
-        let mut sources: Vec<(&str, &str)> = vec![("header", &header), ("fuel.metal", FUEL), ("common.metal", COMMON)];
+        let mut sources: Vec<(&str, &str)> =
+            vec![("header", &header), ("fixed_runs", FIXED_RUNS), ("fuel.metal", FUEL), ("common.metal", COMMON)];
         sources.extend_from_slice(lib.shaders);
         ctx.declare_libraries(&[LibrarySpec { label: lib.label, sources: &sources, kernels: lib.kernels }])?;
     }
@@ -133,7 +137,7 @@ pub fn specs(skip: &[&str]) -> Vec<LibrarySpec<'static>> {
         .filter(|l| !skip.contains(&l.label))
         .map(|lib| {
             let mut sources: Vec<(&'static str, &'static str)> =
-                vec![("header", h), ("fuel.metal", FUEL), ("common.metal", COMMON)];
+                vec![("header", h), ("fixed_runs", FIXED_RUNS), ("fuel.metal", FUEL), ("common.metal", COMMON)];
             sources.extend_from_slice(lib.shaders);
             LibrarySpec { label: lib.label, sources: Box::leak(sources.into_boxed_slice()), kernels: lib.kernels }
         })

@@ -282,16 +282,22 @@ pub const UNIT_FUEL_BASE: u32 = 4096;
 pub const UNIT_FUEL_PER_TOKEN: u32 = 400;
 pub const UNIT_FUEL_MAX: u32 = 1 << 17;
 /// Steps (instructions and the steps of their scans) a unit takes before it prepays the rest from the command buffer's
-/// pool (`ctl[CTL_POOL]`). Was 1,024: the free steps of every unit queue of a buffer alone could take 18 ms.
-pub const UNIT_FUEL_FREE: u32 = 256;
+/// pool (`ctl[CTL_POOL]`). None: every step comes from the pool (in runs that double, so a short unit prepays little),
+/// so the pool alone bounds the buffer's throughput, however many units it runs (256 free steps a unit were 17.6M steps
+/// for the 68.8k units of std's early batch, 18 ms in the load class, 73 in the conservative one).
+pub const UNIT_FUEL_FREE: u32 = 0;
+/// The largest run of steps a unit prepays at a time (runs double from 1 up to it): std's units pass took 9.0M of its
+/// pool with runs up to `safety::CHUNK` (256), 7.5M up to 64.
+pub const UNIT_FUEL_CHUNK: u32 = 64;
 /// The pool of one command buffer, whatever its size (it grew with the input: 2^26 plus 32 per token, up to 2^31, 558 ms
 /// at that limit). Measured (`CONCORDE_SYN_FUEL=1`, 2026-12-12): the std graph's two body batches take 3.8M and 1.7M,
 /// the body passes over all of rust-src in one buffer (`tests/body_split.rs`) at most 19.8M, the 6,000-term expression
 /// of `concorde-front/tests/deep_nesting.rs` 21.9M (its record chains: every record walks up to 6,000 links).
 pub const POOL: u32 = 1 << 26;
-/// Links one record chain walk (`syn_rec_pos`, `syn_deep_queue`) takes before it prepays from the pool, and the links
-/// it prepays at a time (real chains are short; every record of a buffer is a thread of five walks).
-pub const WALK_FREE: u32 = 2;
+/// Links one record chain walk (`syn_rec_pos`, `syn_deep_queue`) takes before it prepays from the pool (none: every
+/// record of a buffer is a thread of five walks, and the pool alone bounds them), and the largest run it prepays at a
+/// time (real chains are short).
+pub const WALK_FREE: u32 = 0;
 pub const WALK_CHUNK: u32 = 16;
 /// The most links of one `syn_rec_pos` walk (it was the pool's record count: 2.3M links, 542 ms for one thread).
 /// Measured: 15 on the std graph, 59 over all of rust-src; the 6,000-term expression of
@@ -303,9 +309,22 @@ pub const REC_WALK_MAX: u32 = 1 << 13;
 /// (`CONCORDE_SYN_FUEL=1`, 2026-12-12): the std graph's body batches 22,059 and 3,858; the header parse of all of
 /// rust-src in one buffer 105,294, its body passes up to 132,051 (one unit's scan of a whole file is one step per token).
 pub const PATH_MAX: u32 = 1 << 18;
-/// The path budget of a deep batch (`Parser::deep_attempt`: the front's body batches), whose buffer also holds the
-/// token trees, every body pass and the relocation: half of `PATH_MAX` (std's batches take 22,059 and 3,858).
-pub const DEEP_PATH: u32 = 1 << 17;
+/// The path budget of each command buffer of a deep batch (`Parser::deep_attempt`: the front's body batches), which
+/// holds its units pass or some of its body passes (`deep::Layout::buffers`): std's early batch takes 15,086 in its
+/// units pass and 6,973 in its body passes. 16.4 ms in the conservative class. A batch that needs more is parsed by the
+/// CPU twin (`deep.rs`).
+pub const DEEP_PATH: u32 = 1 << 15;
+/// The pool of the command buffer of a deep batch's units pass (31.2 ms in the conservative class; std's early batch
+/// takes 9.0M, 3.3x less) and of each command buffer of its body passes (8.7 ms; std's take 0.8M), armed again on the
+/// GPU at the start of each (`syn_fuel_arm`, which keeps a drained one drained).
+pub const DEEP_UNITS_POOL: u32 = 30 << 20;
+pub const DEEP_POOL: u32 = 1 << 23;
+
+/// Control words of a pass (`ctl`): 9 words (`CTL_QTAIL` .. `CTL_CHAIN`), then per command buffer of a deep batch but
+/// the last what it took of its path budget and what was left of its pool (`syn_fuel_arm`), `CTL_SLOTS` of them.
+pub const CTL_USED0: u32 = 9;
+pub const CTL_SLOTS: u32 = 8;
+pub const CTL_WORDS: usize = (CTL_USED0 + 2 * CTL_SLOTS) as usize;
 
 /// `UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * range`, at most `UNIT_FUEL_MAX` (`range` wraps like the shader's `end - pos`).
 pub const fn unit_fuel(range: u32) -> u32 {
@@ -355,9 +374,11 @@ pub fn msl_defs() -> String {
     ));
     s.push_str("#define CTL_QTAIL 0\n#define CTL_CHUNK 1\n#define CTL_OVERFLOW 2\n#define CTL_PROBE 3\n#define CTL_FUEL 4\n#define CTL_POOL 5\n");
     s.push_str("#define CTL_LVLMAX 6\n#define CTL_PATH 7\n#define CTL_CHAIN 8\n");
+    s.push_str(&format!("#define CTL_USED0 {CTL_USED0}u\n#define CTL_SLOTS {CTL_SLOTS}u\n"));
     s.push_str(&format!(
         "#define UNIT_FUEL_BASE {UNIT_FUEL_BASE}u\n#define UNIT_FUEL_PER_TOKEN {UNIT_FUEL_PER_TOKEN}u\n\
          #define UNIT_FUEL_MAX {UNIT_FUEL_MAX}u\n#define UNIT_FUEL_FREE {UNIT_FUEL_FREE}u\n#define WALK_FREE {WALK_FREE}u\n\
+         #define UNIT_FUEL_CHUNK {UNIT_FUEL_CHUNK}u\n\
          #define WALK_CHUNK {WALK_CHUNK}u\n#define REC_WALK_MAX {REC_WALK_MAX}u\n#define PATH_MAX {PATH_MAX}u\n"
     ));
     s.push_str(&format!("#define JT_RET {JT_RET}u\n"));

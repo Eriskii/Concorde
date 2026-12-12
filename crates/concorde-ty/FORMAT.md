@@ -120,42 +120,45 @@ is one or the other.
 
 **Time.** A site budget ends one loop, but loops nest and call helpers that loop, so alone the budgets bound a thread
 only by their product (up to 2^92 steps). So every thread of the 20 kernels that loop (`fuel::KERNELS`) starts one
-`TyFuel` (`ty_fuel_begin`: concorde-gpu's `GpuFuel` with the kernel's cap `TY_CAP_<kernel>`, no free steps, chunks of
-`TY_CHUNK` = 16) and hands it to its helpers as `thread TyFuel* fu`; every `FUEL_STEP` of every loop the thread runs
+`TyFuel` (`ty_fuel_begin`: concorde-gpu's `GpuFuel` with the kernel's cap in this run, no free steps, runs doubling up
+to `TY_CHUNK` = 4) and hands it to its helpers as `thread TyFuel* fu`; every `FUEL_STEP` of every loop the thread runs
 also takes a step from it (`fuel_take`), so a thread takes at most its kernel's cap in all its loops together. Every
-step is prepaid from the pool of the command buffer (`TY_POOL` = 2^26 steps), so all the threads of one command buffer
-together take at most the pool, whatever the thread counts. A thread that runs out empties the pool: every later step
-of the buffer fails, every thread that starts later returns at once (`ty_fuel_alive`, after the kernel's bounds check
-and the "no request" defaults it writes), and the command buffers after it start with an empty pool (`ty_fuel_init`).
-A command buffer's worst case is then its looping dispatches' caps in a row at `safety::STEP_NS` plus its pool at the
-GPU's throughput (`fuel::buffer_ms` = `safety::buffer_ms(caps, 0, POOL, STEP_NS)`); `Interner::end_buffer` refuses to
-commit one over `safety::TARGET_MS` (50 ms). Non-looping kernels (scans, sorts, fills) are not in the bound.
+step is prepaid from the pool of the command buffer, so all the threads of one command buffer together take at most the
+pool, whatever the thread counts. A thread that runs out empties the pool: every later step of the buffer fails, so
+the loops of the threads after it end at their first step (they still write their outputs: no later kernel reads a slot
+nobody wrote), and the command buffers after it start with an empty pool (`ty_fuel_init`). A command buffer's worst case
+is its looping dispatches' caps in a row plus its pool, in the conservative class (`fuel::buffer_ms` =
+`safety::branchy_buffer_ms`); `Interner::end_buffer` refuses to commit one over `safety::TARGET_MS` (50 ms).
+Non-looping kernels (scans, sorts, fills) are not in the bound.
 
-| cap | steps | kernels |
-| --- | --- | --- |
-| `FLAT` | 4,096 | `ty_insert`, `ls_insert`, `ls_assign`, `ty_attrs`, `ty_gen_info`, `ty_wscatter`, `ty_leaf_info`, `ty_inst_size`, `ty_ident_req`, `ty_step_a` |
-| `NESTED` | 16,384 | `ty_kids_count`, `ty_kids_emit`, `ty_inst_copy`, `ty_pred_count`, `ty_pred_emit`, `ix_rec`, `ix_spec` |
-| `WALK` | 65,536 | `ty_pred_flag`, `ix_flag` (`node_alive` walks to the root: as deep as legal input nests, `deep_nesting.rs`); `ty_classify` has `WALK + FLAT` |
+**Caps** (`fuel::KERNELS`, 2026-12-12): tight ones, about 4x the most steps one thread of each kernel took on the std
+graph with every body (`CONCORDE_TY_FUEL_STATS=1`, `fuel::report`; from 64 for `ty_insert` to 4,096 for the predicate
+kernels and `ix_spec`), which the host writes into each command buffer's region (`W_CAPS`); and wide ones (`FLAT` 4,096,
+`NESTED` 16,384, `WALK` 65,536 for the walks to the root of `ty_classify`, `ty_pred_flag` and `ix_flag`), the shader's
+`TY_CAP_<kernel>`, for a run after one that ran out (`Limits::wide`).
 
-The caps and the pool are PROVISIONAL (2026-12-12): set from the sites' maxima and their nesting, not yet measured
-per kernel; `CONCORDE_TY_FUEL_STATS=1` records the most steps one thread of each kernel took and the steps each command
-buffer took from its pool (`fuel::report`, printed by `front_timing`), from which they are to be tuned. A looping
-thread takes at least one chunk (16) of the pool.
+**Pools.** The dispatches come in groups (`fuel::GROUPS`, cut where no scratch buffer is alive): the preparation, the W
+nodes and kids, each instance round, the generics stage, four lowering rounds, the predicate sources, the predicates,
+the impls, the impl index. Each adds its share to its command buffer's pool: 4x what it took on the std graph (measured
+with `CONCORDE_TY_SPLIT=1`, every group a command buffer of its own), scaled by the arena's nodes; a wide run's shares
+are 4x more. The host writes the pool into the region (`W_POOLV`) before the commit.
 
-**Command buffers** (`pipeline.rs`, `submit.rs`), with their worst cases at these constants (`tests/fuel.rs` checks
-them without a GPU): the preparation (8 looping dispatches, 46.1 ms); the instances and the generics stage (12, 37.5
-ms); the lowering rounds, `fuel::rounds_per_buffer()` = 8 per buffer (32, 48.0 ms); the predicates (6, 43.2 ms); the
-impl index and the count of W nodes without a result (3, 40.3 ms). A batch of `ROUNDS` = 16 rounds is 4 buffers, the
-first batch 6; `CONCORDE_TY_ROUNDS` is clamped to 64. Each buffer is committed while the one before it may still run (at
-most two in flight; they share tracked buffers, so the GPU runs them in order); the host waits for all of them after
-each batch, to decide whether the rounds have converged. Retries with doubled tables (`lower`) change only thread
-counts, which the bounds do not depend on.
+**Command buffers** (`pipeline.rs`, `submit.rs`): `Submit::fit` starts a new one when the next group would take the
+current one over the target. On the std graph two: the preparation, the W nodes and the instance rounds (49.5 ms,
+10.7M of 43.6M taken), then the generics, the lowering rounds, the predicates and the impl index (43.3 ms, 4.1M of
+22.6M); `CONCORDE_TY_BUFFERS=1` prints them. A further batch of rounds (if the first 16 did not converge) packs the same
+way. Each buffer is committed while the ones before it may still run (they share tracked buffers, so the GPU runs them
+in order); the host waits for all of them after each batch, to decide whether the rounds have converged. Retries with
+doubled tables (`lower`) change only thread counts, which the bounds do not depend on. A run whose threads run out of
+fuel (`fuel::FUEL_ERR`) runs again with the wide caps and pools (the 6,000-term chain of
+`concorde-front/tests/deep_nesting.rs`: 12 command buffers); only a wide run that runs out fails.
 
 **The fuel buffer** (`Interner::fuel`) has a region of `fuel::REGION` words per command buffer (`fuel::REGIONS` = 64,
 command buffer `k` of a run uses region `k % 64`), bound at buffer 30 of every looping kernel at the region's offset
 (`Interner::bind_fuel`, which also counts the kernel's cap toward the buffer's bound): loop exits that ran out (word
-0), the largest site + 1 that did (1), the pool (2), the pool it started with (3), whether it started empty (4), and
-with stats the per-site maxima (from 8) and per-kernel maxima (from `fuel::W_KSTATS`). Every command buffer that runs a
+0), the largest site + 1 that did (1), the pool (2), the pool it started with (3), whether it started empty (4), the
+pool the host gave it (5), with stats the per-site maxima (from 8) and per-kernel maxima (from `fuel::W_KSTATS`), and
+the run's caps (from `fuel::W_CAPS`). Every command buffer that runs a
 looping kernel of this crate, the interning rounds of a later stage included, begins with `Interner::begin_buffer`.
 `lower_headers` fails (`fuel::check`) when any loop ran out or any started pool is empty, naming the last site and the
 first command buffer whose pool ran out; it never retries, and its tables are never used. A GPU error after running out

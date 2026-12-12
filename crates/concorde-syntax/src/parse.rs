@@ -34,6 +34,7 @@ pub(crate) const KERNELS_ARENA: &[&str] = &[
     "syn_body_units",
     "syn_deep_queue",
     "syn_frag_seeds",
+    "syn_fuel_arm",
 ];
 pub(crate) const PARSE_TG: usize = 256;
 
@@ -147,6 +148,25 @@ pub struct Ast {
 }
 
 impl Ast {
+    /// The CPU twin's arena in GPU-visible columns (a deep batch the GPU does not finish, `Parser::deep_end`).
+    pub(crate) fn upload(ctx: &MetalContext, a: &crate::cpu::CpuAst) -> Result<Ast, String> {
+        let n = a.n_nodes;
+        let up = |c: &crate::cpu::PageBuf<u32>| {
+            let s = &c.as_slice()[..n];
+            ctx.upload_slice(if s.is_empty() { &[0u32][..] } else { s })
+        };
+        Ok(Ast {
+            n_nodes: n,
+            head: up(&a.head)?,
+            parent: up(&a.parent)?,
+            size: up(&a.size)?,
+            tok_lo: up(&a.tok_lo)?,
+            tok_hi: up(&a.tok_hi)?,
+            payload: up(&a.payload)?,
+            rec: up(&a.rec)?,
+        })
+    }
+
     pub(crate) fn alloc(ctx: &MetalContext, cap: usize) -> Result<Ast, String> {
         let mk = || ctx.alloc_buffer::<u32>(cap);
         Ok(Ast {
@@ -184,6 +204,8 @@ pub struct ParseStats {
     pub pool_used: usize,
     pub retries: usize,
     pub limits: Option<ParseLimits>,
+    /// The CPU twin made this result: a deep batch the GPU does not finish (`deep::MAX_DEEP_TOKENS`, out of fuel).
+    pub on_cpu: bool,
 }
 
 pub struct ParseResult {
@@ -306,6 +328,7 @@ impl Parser {
                 let mut pass = pass;
                 pass.ast = Ast::alloc(ctx, lim.nodes_cap)?;
                 let b = ctx.begin_batch()?;
+                pass.arm_fuel();
                 self.encode_relocate(ctx, &b, &pass, &pool, &pass.ast, lim.nodes_cap);
                 b.commit_and_wait()?;
                 return self.finish(pass, pool, trees, qtail, chunks, gpu_ms, retries + 1, lim);

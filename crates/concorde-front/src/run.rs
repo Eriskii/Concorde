@@ -566,11 +566,11 @@ impl World {
     pub fn body_paths(&self) -> Result<Option<concorde_resolve::bodies::BodyRes>, String> {
         let Some((leaves, h)) = &self.deferred else { return Ok(None) };
         let _span = trace::span("front: body paths (deferred)");
-        if let Some(b) = self.pending.borrow_mut().take() {
-            return b.finish(leaves).map(Some);
-        }
         let hyg = concorde_resolve::Hygiene { tok_ctx: &h.tok_ctx, ctx_crate: &h.ctx_crate, n_ctx: h.n_ctx };
         let arena = self.corpus.input().arena;
+        if let Some(b) = self.pending.borrow_mut().take() {
+            return b.finish(&self.resolved, &arena, Some(hyg), leaves).map(Some);
+        }
         self.resolved.resolve_bodies(&self.ctx, &arena, Some(hyg), leaves, false).map(Some)
     }
 }

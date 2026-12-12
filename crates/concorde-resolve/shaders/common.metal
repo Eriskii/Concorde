@@ -36,13 +36,15 @@ inline bool is_path_node(uint head) {
 #define BIN_STEPS 40u
 
 // Fuel in time (docs/GPU-SAFETY.md, `GpuFuel` of FUEL_MSL, `consts::cap`): every looping kernel gives each thread one
-// `GpuFuel` with its cap (`RES_CAP_*`, the steps it may take in all its loops together) and the command buffer's pool,
-// from which it prepays RES_CHUNK steps at a time (no free steps: all threads of the buffer take at most the pool).
+// `GpuFuel` with its cap (`RCAP`, the steps it may take in all its loops together) and the command buffer's pool, from
+// which it prepays RES_CHUNK steps at a time (no free steps: all threads of the buffer take at most the pool).
 // Every step of every loop the thread runs, in the kernel or a helper, binary searches included, takes one on top of
 // the loop's own budget (`rtake`); loops with a small constant bound (a path's 16 segment words, the lookup's glob
 // stack of 8, the 19 primitive names, ...) are part of the step that runs them. `RFuel` carries it with the OVF_*
-// bits the helpers report through. A thread that runs out empties the pool, the threads that start after that stop
-// at once (`fuel_alive`), and the host fails the stage.
+// bits the helpers report through. A thread that runs out empties the pool; the threads that run after that still run,
+// with no fuel: every loop ends at its first step as if its budget were spent, so every thread writes its outputs (in
+// range, as a spent budget leaves them) and no later kernel reads a slot nobody wrote. The host redoes or fails the
+// stage.
 struct RFuel {
     uint bits;
     GpuFuel g;

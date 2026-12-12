@@ -53,7 +53,7 @@ kernel void ix_flag(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    if (i >= p.n_nodes) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_flag, TY_CAP_ix_flag);
     thread TyFuel* fu = &tf;
     flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead, fu)) ? 1u : 0u;
@@ -81,7 +81,7 @@ kernel void ix_rec(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= n || !ty_fuel_alive(fu_buf)) return;
+    if (i >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_rec, TY_CAP_ix_rec);
     thread TyFuel* fu = &tf;
     uint node = ilist[i];
@@ -278,7 +278,7 @@ kernel void ix_spec(
     uint i = tvals[j];
     spec_parent[i] = NONE;
     uint tr = uint(tkeys[j] >> 32);
-    if (tr >= ndefs || trait_special[tr] == 0u || !ty_fuel_alive(fu_buf)) return;
+    if (tr >= ndefs || trait_special[tr] == 0u) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_spec, TY_CAP_ix_spec);
     thread TyFuel* fu = &tf;
     uint lo = trait_lo[tr], hi = trait_hi[tr];

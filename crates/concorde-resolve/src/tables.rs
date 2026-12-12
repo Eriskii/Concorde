@@ -30,6 +30,13 @@ pub struct Params {
     /// The word of the status buffer bound with the lookup tables that holds the command buffer's pool
     /// (`consts::st::POOL0..`), for the kernels with no buffer slot left for it.
     pub pool: u32,
+    /// 1 in a wide run (`Limits::wide`): the kernels that have one take their wide cap (`consts::cap::WIDE_*`).
+    pub wide: u32,
+    /// A dispatch cut into `parts` parts (0 or 1: one) takes part `part` of its threads (`res_paths`, the body
+    /// resolver's paths and header pass): `crate::gpu::part_range`.
+    pub part: u32,
+    pub parts: u32,
+    pub pad: u32,
 }
 
 /// Capacities of the work lists (derived from the arena size; an overflow is reported and the run repeated).
@@ -44,6 +51,11 @@ pub struct Limits {
     /// Every command buffer's pool at most this many steps (`consts::pool`); `u64::MAX` but in tests of the fuel
     /// bound (`tests/fuel_bound.rs`). `Resolved::limits` keeps it for the body resolver and the queries.
     pub pool_max: u64,
+    /// The wide caps (`consts::cap::WIDE_*`): the run after one whose threads ran out of fuel (`pipeline.rs`).
+    pub wide: bool,
+    /// Whether a stage that runs out of fuel is redone (the header resolution wide, the body resolver and the header
+    /// pass on their CPU twin) instead of failing; off only in tests of the fuel bound.
+    pub redo: bool,
 }
 
 impl Limits {
@@ -61,7 +73,14 @@ impl Limits {
             imports: f(1, 60, 64),
             entries: f(1, 11, 256),
             pool_max: u64::MAX,
+            wide: false,
+            redo: true,
         }
+    }
+
+    /// These limits with the wide caps (`consts::cap::WIDE_*`).
+    pub fn widened(self) -> Self {
+        Limits { wide: true, ..self }
     }
 
     pub fn doubled(self) -> Self {
@@ -72,7 +91,7 @@ impl Limits {
             conts: self.conts * 2,
             imports: self.imports * 2,
             entries: self.entries * 2,
-            pool_max: self.pool_max,
+            ..self
         }
     }
 }
@@ -238,6 +257,7 @@ impl Resolved {
             entries_cap: lim.entries as u32,
             conts_cap: lim.conts as u32,
             has_hyg: input.hygiene.is_some() as u32,
+            wide: lim.wide as u32,
             ..Default::default()
         };
         let key_bits = bits(lim.conts) + 2 + params.sym_bits;

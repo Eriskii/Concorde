@@ -17,6 +17,8 @@ pub struct Limits {
     pub np: usize,
     pub no: usize,
     pub kids: usize,
+    /// The wide caps and pools (`fuel.rs`): the run after one whose threads ran out of fuel.
+    pub wide: bool,
 }
 
 impl Limits {
@@ -30,7 +32,13 @@ impl Limits {
             np: n / 24 + 256,
             no: n / 8 + 256,
             kids: n / 3 + 2048,
+            wide: false,
         }
+    }
+
+    /// These limits with the wide caps and pools.
+    pub fn widened(self) -> Self {
+        Limits { wide: true, ..self }
     }
 
     /// W capacity including instances.
@@ -53,6 +61,7 @@ impl Limits {
             np: self.np * 2,
             no: self.no * 2,
             kids: self.kids * 2,
+            wide: self.wide,
         }
     }
 }

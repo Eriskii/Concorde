@@ -54,8 +54,9 @@ fn every_loop_has_fuel() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Every kernel that takes the fuel buffer (`[[buffer(30)]]`) is in `fuel::KERNELS`, returns at once when its command
-/// buffer's pool is empty, and starts its threads' fuel with its own cap; every kernel of `KERNELS` is one of them, and
+/// Every kernel that takes the fuel buffer (`[[buffer(30)]]`) is in `fuel::KERNELS`, runs on when its command buffer's
+/// pool is empty (its loops end at once and its threads still write their outputs), and starts its threads' fuel with
+/// its own cap; every kernel of `KERNELS` is one of them, and
 /// the host binds the fuel buffer only for those.
 #[test]
 fn every_looping_kernel_has_a_cap() {
@@ -90,8 +91,11 @@ fn every_looping_kernel_has_a_cap() {
                 if !known.contains(name) {
                     bad.push(format!("{file}: kernel {name} takes the fuel buffer but is not in fuel::KERNELS"));
                 }
-                if !body.contains("!ty_fuel_alive(fu_buf)) return;") {
-                    bad.push(format!("{file}: kernel {name} does not return when its pool is empty"));
+                // A drained pool ends every loop at its first step; no thread returns before it writes its outputs.
+                if body.contains("fuel_alive") {
+                    bad.push(format!(
+                        "{file}: kernel {name} returns before writing its outputs when its pool is empty"
+                    ));
                 }
                 if !body.contains(&format!("ty_fuel_begin(fu_buf, TY_K_{name}, TY_CAP_{name})")) {
                     bad.push(format!("{file}: kernel {name} does not start its fuel with its own cap"));
@@ -123,50 +127,31 @@ fn every_looping_kernel_has_a_cap() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// The looping kernels of each command buffer `pipeline.rs` encodes (a mirror: `Interner::end_buffer` checks the real
-/// ones as they are encoded and refuses to commit one over its time).
-fn buffers() -> Vec<(String, Vec<&'static str>)> {
-    let inst = ["ty_inst_size", "ty_inst_copy"].repeat(concorde_ty::INST_ROUNDS);
-    let generics = ["ls_insert", "ls_assign", "ty_insert", "ty_ident_req", "ls_insert", "ls_assign"];
-    let per = fuel::rounds_per_buffer();
-    vec![
-        (
-            "preparation".into(),
-            vec![
-                "ty_insert",
-                "ty_attrs",
-                "ty_gen_info",
-                "ty_classify",
-                "ty_wscatter",
-                "ty_kids_count",
-                "ty_kids_emit",
-                "ty_leaf_info",
-            ],
-        ),
-        ("instances and generics".into(), [inst, generics.to_vec()].concat()),
-        (format!("{per} lowering rounds"), fuel::ROUND.repeat(per)),
-        (
-            "predicates".into(),
-            vec!["ty_pred_flag", "ty_pred_count", "ty_pred_emit", "ls_insert", "ls_assign", "ty_insert"],
-        ),
-        ("impl index".into(), vec!["ix_flag", "ix_rec", "ix_spec"]),
-    ]
-}
-
-/// Every command buffer's worst case (`fuel::buffer_ms`: its dispatches' caps in a row and its pool) is within
-/// `safety::TARGET_MS`, with the caps and the pool of `fuel.rs`.
+/// Every group of dispatches (`fuel::Group`: what `Submit::fit` packs into command buffers) fits a command buffer of
+/// its own, with its caps and its share of the pool on the std graph and on an arena eight times its size, in tight and
+/// in wide runs (`Interner::end_buffer` checks every real command buffer as it is encoded and refuses to commit one
+/// over its time).
 #[test]
-fn every_command_buffer_fits_its_time() {
-    assert!(fuel::POOL as u64 <= safety::POOL_MAX);
-    for (name, kernels) in buffers() {
-        let caps: Vec<u64> = kernels.iter().map(|k| fuel::cap(k) as u64).collect();
-        let ms = fuel::buffer_ms(&caps);
-        println!(
-            "{name:<24} {:>2} looping dispatches, {:>7} steps of caps: {ms:5.1} ms",
-            caps.len(),
-            caps.iter().sum::<u64>()
-        );
-        assert!(ms <= safety::TARGET_MS, "{name}: {ms:.1} ms");
+fn every_group_fits_a_command_buffer() {
+    for wide in [false, true] {
+        for nodes in [fuel::STD_NODES, 8 * fuel::STD_NODES] {
+            for g in fuel::GROUPS {
+                let caps = g.caps(wide);
+                let pool = g.share(nodes, wide).min(fuel::room(&caps));
+                let ms = fuel::buffer_ms(&caps, pool);
+                println!(
+                    "{:<24} wide {wide:<5} nodes {nodes:>9} {:>2} looping dispatches, {:>7} steps of caps, pool {pool:>10}: \
+                     {ms:5.1} ms",
+                    g.name,
+                    caps.len(),
+                    caps.iter().sum::<u64>()
+                );
+                // A share too big for one command buffer is cut to what fits (its threads may run out, and the run
+                // is redone wide); the caps alone leave room for a pool.
+                assert!(ms <= safety::TARGET_MS, "{}: {ms:.1} ms", g.name);
+                assert!(fuel::room(&caps) >= 1 << 22, "{}: room for a pool of {}", g.name, fuel::room(&caps));
+            }
+        }
     }
 }
 

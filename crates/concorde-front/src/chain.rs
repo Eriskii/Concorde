@@ -136,8 +136,22 @@ pub fn resolve_and_collect(
         f.bodies = Some(resolved.body_paths_begin(ctx, &arena, rin.hygiene, c, after)?);
     }
     let span = trace::span("front: header paths");
-    f.heads.take().unwrap().finish()?;
+    let heads = f.heads.take().unwrap().finish(&resolved, &arena, rin.hygiene, flags)?;
     drop(span);
+    if heads.redone {
+        // The header pass's kernels ran out of fuel and its CPU twin made the records: collect read the header path
+        // table before they were merged, so it runs again after the merge.
+        if let Some(l) = f.lowering.take() {
+            l.abandon();
+        }
+        resolved.merge_body_paths(ctx, &arena, &heads)?;
+        tm.head_resolve = ms(t);
+        let t = Instant::now();
+        let _span = trace::span("front: collect (again)");
+        let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
+        tm.collect = ms(t);
+        return Ok(Chained { resolved, lowered, bodies: f.bodies.take() });
+    }
     tm.head_resolve = ms(t);
     let t = Instant::now();
     let span = trace::span("front: collect");

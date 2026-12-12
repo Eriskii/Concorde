@@ -164,49 +164,49 @@ node (`KIDS` = 65,536), the largest body 4,467 nodes (`WALK` = 2^20), def chains
 (`LOOK` = 16,384), import path segments (`SEGS` = 4,096, `walk_prefix`) and one scan of a body's locals (`LOCALS` =
 65,536: the first segment's lookup, the or-pattern check, `add_local`'s compaction, the pop of expired locals).
 
-*In time, per thread and per command buffer* (`consts::cap`, `consts::pool`, `src/bound.rs`). Each thread of a looping
-kernel has a cap (`RES_CAP_*`) on the steps of all its loops together: every step of every loop it runs, in the kernel
-or a helper, binary searches included, takes one (`rtake` in `common.metal`, over `GpuFuel` of
+*In time, per thread and per command buffer* (`consts::cap`, `consts::pool`, `src/bound.rs`, `src/gpu.rs`; 2026-12-12).
+Each thread of a looping kernel has a cap on the steps of all its loops together (`RCAP`: tight, about 4x the most one
+thread took on the std graph; the wide `RES_WIDE_*` in a run with `Params::wide`): every step of every loop it runs, in
+the kernel or a helper, binary searches included, takes one (`rtake` in `common.metal`, over `GpuFuel` of
 `concorde_gpu::safety::FUEL_MSL`); loops with a small constant bound (a path's 16 segment words, the lookup's glob stack
-of 8, the 19 primitive names, the 16 block scopes) are part of the step that runs them. Threads prepay their steps 16 at
-a time from their command buffer's pool, with no free steps, so all threads of a buffer take at most the pool, however
-many there are. A thread that runs out sets `ovf::FUEL` as a budget does and empties the pool; every looping kernel
-checks `fuel_alive` first and returns at once (the select kernels, which reach a barrier, select nothing). Before
-committing a command buffer the host computes its worst case, `safety::buffer_ms` over the caps of its looping
-dispatches in a row (233 ns a step) and its pools (3,850 steps a microsecond), and refuses one over `safety::TARGET_MS`
-(50 ms); after completion an emptied pool fails the stage with an error naming the buffer and the pool, never a retry.
-`CONCORDE_RESOLVE_FUEL_STATS=1` prints what every buffer took; `Limits::pool_max` caps every pool (`tests/fuel_bound.rs`).
+of 8, the 19 primitive names, the 16 block scopes) are part of the step that runs them. Threads prepay their steps 16
+at a time from their command buffer's pool (whole runs, `FUEL_FIXED_RUNS`: with the doubling runs of the other stages
+`res_paths` was not deterministic, `consts::cap::CHUNK`), with no free steps, so all threads of a buffer take at most
+the pool, however many there are. A thread that runs out sets `ovf::FUEL` as a budget does and empties the pool; the
+threads after it run with no fuel (their loops end at the first step; they still write their outputs), but for the
+merge and the lenient pass, which return at once.
 
-| command buffer | holds | pool | worst case |
-| --- | --- | --- | --- |
-| defs | `res_init`, select, classify, defs, containers, visibility (8 looping dispatches) | `status[POOL0]`, 2^26 | 37.3 ms |
-| entries | entries, import records, `res_synth_entries`, sort, globs (4) | `status[POOL0 + 1]`, 2^23, and `res_imp_emit`'s at `explicit_pre[n_crates + 1]`, 2^23 | 7.7 ms |
-| rounds | 8 rounds of the import fixpoint | `status[POOL0 + 2]`, 2^25 | 39.3 ms |
-| paths | `res_paths` | `status[POOL0 + 3]`, 3 x 2^25 | 33.8 ms |
-| lenient | `res_import_final`, one thread | `status[POOL0 + 2]`, 2^18 | 30.6 ms |
-| body / header pass count | `res_body_count` or `res_head_count`, the scan | `cstat[1]`, 2^24 | 19.6 ms |
-| body / header pass paths | `res_body_paths` or `res_head_paths`, `res_body_merge` | a copy of `status`, `[POOL0]`, 2^26 | 48.0 / 32.8 ms |
-| queries | `res_query`, at most 2^16 queries | a copy of `status`, `[POOL0]`, 2^25 | 12.5 ms |
-| merge | `res_body_merge` | a word of its own, 2^24 | 4.4 ms |
+The header resolution is one chain of command buffers (`gpu::Gpu`): each looping dispatch adds its share of a pool (4x
+what its threads took on the std graph, scaled by the arena: `consts::pool`), and the next dispatch that would take the
+current buffer over `safety::TARGET_MS` in the conservative class (`safety::branchy_buffer_ms`) starts a new one, which
+is committed at once; a dispatch whose share does not fit beside its own cap is cut into parts (`Params::part`,
+`part_range` in `tables.metal`). Buffer k charges status word `st::POOL0 + k % st::POOLS`, which its first dispatch
+arms (`res_arm`) with the value the host wrote before the commit (in a buffer of the chain's own), if the buffer before it is still
+alive: a drained pool stays drained down the chain. On the std graph: select to the entries (48.2 ms), the import
+records to the import rounds (29.1), the header paths in two parts (41.3 each). Continuations (more rounds, the lenient pass, the paths
+again) are chains of their own. After completion an emptied pool is a fuel error (`bound::FUEL_ERR`): the run is done
+again from the start with the wide caps and 4x shares, and only a wide run that runs out fails.
+`CONCORDE_RESOLVE_FUEL_STATS=1` prints what every buffer took; `Limits::pool_max` caps every pool and `Limits::redo`
+turns the redo off (`tests/fuel_bound.rs`).
 
-The four header buffers are committed back to back, each with its own pool word, and each arms the next one's
-(`res_arm`) only if its own is still alive, so a runaway stops the rest of the group. Continuations are a rounds buffer
-and a paths buffer (the rounds clamped to the 16 that have status words, also under `CONCORDE_RESOLVE_ROUNDS`). The
-lenient pass is resumable: its pass, next import and change flag live in `status[st::FIN_*]`, its thread stops when fewer
-than `cap::ROUND` steps are left (so one import never takes more than in a round) and the host commits buffers until
-`FIN_DONE`, then the paths. The kernels with no buffer slot left for a pool read its word in `Params::pool`. The body
-resolver cuts its bodies into parts of at most `bodies::PART_NODES` (1.5M) body nodes, a pair of buffers each.
+The body resolver counts all bodies in one command buffer (in parts only for several times the std graph's bodies,
+each re-arming the count's pool) and resolves their paths in parts of the dispatch order (`threads_parts`: two on the
+std graph, 48.0 ms each) over a copy of the status words; the header pass in the front's chain is one buffer on std
+(34.9 ms: count, scan, paths armed from the count's pool, merge). A pass that runs out of fuel is resolved by the CPU
+twin instead (`twin::resolve_bodies`, `twin::resolve_heads`; `BodyRes::redone`), whose records the kernels' equal.
+Queries: 2,048 steps of pool a query, at most what fits beside their cap (2^16 per buffer: 43.1 ms).
 
 Measured with no GPU work (`twin::steps` over the CPU version's tables, `CpuResult::to_resolved`;
 `cargo run --release -p concorde-front --example resolve_fuel -- [file.rs]`, 0.8 s, 0.95 GB): the most steps one thread
-takes on the std graph with every body, and on the 6,000-term chain of `deep_nesting.rs` where larger, against its cap:
-classify 23 / 6,006 (cap 2^15), def parents 49 / 6,023 (2^15), header paths 394 / 6,008 (2^15), import round 1,042
-(2^14, an import's resolution on the final tables), body count 4,466 / 12,030 (2^16), body paths 31,896 / 33,673 (2^17,
-3.9x: as much as `TARGET_MS` allows with its pool), header pass count 363 / 12,020 (2^16), header pass paths 8,823 /
-12,253 (2^16), the others 12 to 127 (caps 15x to 340x). Select has no steps in the front (no dead nodes); its cap
-(2^13) and the queries' (2^14) are provisional. What the threads take of their pools on the std graph: defs 11.0M
-(6.1x), entries 0.14M, `res_imp_emit` 0.57M, rounds at most 6.3M (every import in every round, 5.3x), paths 19.4M
-(5.2x), body count 2.2M, body paths and merge 15.5M for 1.46M body nodes (4.3x), header pass 0.9M and 4.1M. The body
+takes on the std graph with every body, and on the 6,000-term chain of `deep_nesting.rs` where larger, against its
+tight cap: classify 23 / 6,006 (2^7), def parents 49 / 6,023 (2^8), header paths 394 / 6,008 (2^11), import round 1,042
+(2^12, an import's resolution on the final tables), body count 4,466 / 12,030 (2^14), body paths 31,896 / 33,673 (2^16,
+2.1x), header pass count 363 / 12,020 (2^11), header pass paths 8,823 / 12,253 (2^15), the others 12 to 127 (caps 4x to
+73x). Select has no steps in the front (no dead nodes: it is not counted then); the queries' cap (2^14) is provisional.
+What the threads take of their pools on the std graph (prepaid 16 at a time): classify 2.1M, def scatter 1.9M, def
+parents 5.2M, def modules 1.9M, entries 0.01M, `res_imp_emit` 0.57M, a round with every import pending 0.79M, header
+paths 19.4M, body count 2.2M, body paths 14.6M and the merge 0.86M for 1.46M body nodes and 388k records, header pass
+0.92M and 3.2M: `consts::pool` holds them, and the shares are 4x these, scaled. The body
 walk pops locals whose scope ended before it scans them (no record changes: the twin's records and status words of
 every body and header pass hash the same); without that the longest std body took 72,780 steps, 48,284 of them in
 locals scans. (Counting only the loops with budgets, as the twin's meter did before binary searches and locals scans

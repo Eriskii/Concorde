@@ -66,7 +66,7 @@ kernel void ty_classify(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    if (i >= p.n_nodes) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_classify, TY_CAP_ty_classify);
     thread TyFuel* fu = &tf;
     uint k = kind_of(head[i]);
@@ -90,7 +90,7 @@ kernel void ty_wscatter(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    if (w >= n) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_wscatter, TY_CAP_ty_wscatter);
     thread TyFuel* fu = &tf;
     uint node = wlist[w];
@@ -123,7 +123,7 @@ kernel void ty_gen_info(
     device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    if (i >= p.n_nodes) return;
     TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_gen_info, TY_CAP_ty_gen_info);
     thread TyFuel* fu = &tf;
     uint k = kind_of(head[i]);

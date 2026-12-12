@@ -173,6 +173,13 @@ impl Chk<'_> {
         self.stats.created[pk::COERCE as usize] += 1;
     }
 
+    /// `coerce_site` of an arm of an `if` / `match` into the expression's type (`c = 4`): the arms' least upper bound
+    /// (`fire_basic.rs`, `arm_lub`).
+    pub fn coerce_arm(&mut self, bi: usize, node: u32, from: u32, to: u32) {
+        self.coerce_site(bi, node, from, to);
+        self.pend.last_mut().unwrap().c = 4;
+    }
+
     pub fn item(&mut self, kind: u8, bi: usize, node: u32) {
         self.push(Pending { kind, body: bi as u32, node, a: NONE, b: NONE, c: NONE, seen: 0, alive: true });
         self.stats.created[kind as usize] += 1;

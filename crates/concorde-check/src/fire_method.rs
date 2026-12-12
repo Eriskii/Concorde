@@ -65,8 +65,11 @@ impl Chk<'_> {
         self.unify(ins[0], pick.adjusted);
         let recv_g = base + recv;
         self.record_receiver_adjust(recv_g, &pick);
-        self.call_args(bi, g, args, &ins[1..], out, false);
+        // The method's obligations go first, so they are selected before the arguments coerce (rustc's
+        // `resolve_vars_with_obligations` at each argument): `T: Borrow<?Q>` decides `?Q = T` before `&small_next`
+        // (`&&T`) meets `&?Q` in `large_set.contains(&small_next)`, which would make `?Q` the reference.
         self.register_preds(bi, item, &fargs);
+        self.call_args(bi, g, args, &ins[1..], out, false);
         let _ = tk::INFER;
         self.callee.insert(g, Callee { def: item, args: fargs });
         Fire::Done

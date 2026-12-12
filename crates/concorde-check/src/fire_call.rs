@@ -56,6 +56,16 @@ impl Chk<'_> {
         })
     }
 
+    /// Whether `t` is a reference to an array (`&[u8; 0]`, the type of `b""`), which may unsize to a slice.
+    fn is_array_ref(&mut self, t: u32) -> bool {
+        let s = self.shallow(t);
+        if !matches!(self.kind(s), tk::REF | tk::REF_MUT) {
+            return false;
+        }
+        let pt = self.shallow(self.ent(s)[1]);
+        self.kind(pt) == tk::ARRAY
+    }
+
     /// Whether input `j` is an unresolved variable `?T` that an earlier input also holds (`mem::replace(dest: &mut T,
     /// src: T)`): rustc checks the arguments in order, so the earlier one decides `?T` and this one coerces to it.
     fn decided_earlier(&mut self, ins: &[u32], j: usize) -> bool {
@@ -96,10 +106,18 @@ impl Chk<'_> {
                     // (rustc's expectation through the constructor's output): its coercion waits for the field type,
                     // so `Option<unsafe fn(*mut u8)>` makes it a fn pointer with known inputs instead of the field
                     // type becoming the closure.
-                    for q in &mut self.pend[n0..] {
+                    // A reference to an array likewise (`before == Some(b"")` with `before: Option<&[u8]>`: the
+                    // comparison's right side is checked against `Option<&[u8]>`, so the literal unsizes; rustc's
+                    // expectation again).
+                    for j in n0..self.pend.len() {
+                        let q = self.pend[j];
+                        if q.kind != pk::COERCE {
+                            continue;
+                        }
                         let n = q.node - base;
-                        if q.kind == pk::COERCE && b.kind[n as usize] == k::E_CLOSURE && untyped_params(b, n) {
-                            q.c = 1;
+                        let closure = b.kind[n as usize] == k::E_CLOSURE && untyped_params(b, n);
+                        if closure || self.is_array_ref(q.a) {
+                            self.pend[j].c = 1;
                         }
                     }
                 }

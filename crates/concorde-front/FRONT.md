@@ -334,6 +334,12 @@ staging's derived bodies intern on the pool, the deferred template bodies are pa
 bodies' generation (`deferred.rs`, with the CPU twin taking half the late tokens), and the splice takes clean subtrees
 as runs of old nodes (`splice/place.rs`). Measurements in `docs/SPEED.md` ("The front, ninth round", "tenth round").
 
+**Status (2026-12-12, agent "front2", twelfth round).** Profiled again (`docs/SPEED.md`, "The front, twelfth round");
+the body rounds' builtins are planned on the pool and applied in order (`concorde-expand`'s `BuiltinPlan`), the CPU
+parser's results are read in place, the bodies flattened ahead are taken on threads (`concorde-check` prep), and
+`World::into_ctx` lets the driver free the front's world beside codegen (exit 27 -> 20 ms). Measured and dropped: more
+loader workers, the big files' walk split across workers, the body counting pass committed after collect.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

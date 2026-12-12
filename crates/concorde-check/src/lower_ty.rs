@@ -253,7 +253,16 @@ impl Chk<'_> {
                         let given = self.seg_args(bi, last).unwrap_or_default();
                         let args = self.complete_args(d, &given, false);
                         let t = self.w.ty_of[d as usize];
-                        self.s.tcx.subst(t, &args)
+                        let t = self.s.tcx.subst(t, &args);
+                        // An alias of a concrete projection (`type MachNlist = <Mach as MachHeader>::Nlist` as a
+                        // closure parameter's type in backtrace's Mach-O reader) is normalized like one written out;
+                        // a method call on it found nothing. (One on a type parameter stays rigid.)
+                        let fl = self.s.tcx.arg_flags(t);
+                        if fl & concorde_ty::consts::tf::HAS_PROJ != 0 && fl & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                            self.norm_aliases(bi, t)
+                        } else {
+                            t
+                        }
                     }
                     _ => {
                         self.unsupported(bi, "type path to a non-type");

@@ -203,7 +203,7 @@ fn parse_template(
     Ok(pieces)
 }
 
-pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
+pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let (lo, hi) = call.args;
     let parts = split_exprs(&ex.toks, lo, hi);
     let first = *parts.first().ok_or("requires at least a format string argument")?;
@@ -235,7 +235,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
     let mut captures = vec![];
     let pieces = parse_template(&tpl_text, positional.len(), &names, &mut captures)?;
     let call_ctx = ex.toks.ctx[tpl_tok];
-    let mut e = Emit::new(ex, call, m);
+    let mut e = Emit::new(ex, p, call, m);
     e.open('[');
     let mut n = 0;
     for &(a, b) in positional.iter().chain(named.iter().map(|(_, r)| r)) {
@@ -249,14 +249,11 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
         if n > 0 {
             e.punct(',', false);
         }
-        let sym = e.ex.syms.intern(&mut e.ex.src, c.as_bytes());
-        e.raw(kind::IDENT, 0, e.span.0, e.span.1, sym, call_ctx);
+        e.ident_in(c, call_ctx);
         n += 1;
     }
     e.close(']');
-    let idx = ex.formats.len() as u32;
-    ex.formats.push(FormatArgs { pieces, n_args: n, newline, is_const: id == BI_CONST_FORMAT_ARGS });
-    ex.last_format = Some(idx);
+    e.plan.format = Some(FormatArgs { pieces, n_args: n, newline, is_const: id == BI_CONST_FORMAT_ARGS });
     Ok(())
 }
 

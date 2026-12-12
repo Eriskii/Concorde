@@ -252,51 +252,36 @@ pub fn prepare_flat(
     out.expand_failed = exp_failed.iter().filter(|&&b| b).count();
     drop(span);
     let span = concorde_cpu::trace::span("prep: flatten (or take)");
-    // Flatten on worker threads (the expander is read-only from here on), or take the body flattened ahead.
+    // Flatten on worker threads (the expander is read-only from here on), or take the body flattened ahead: a lookup
+    // and a move, on the same threads (serially, taking 54k bodies and moving them twice took 9 ms of the critical
+    // path, much of it the page faults of the vectors they went through).
     let exr: &Expander = ex;
     let pre = src.pre.as_ref();
-    let flat: Vec<Option<Body>> = match pre.filter(|p| !p.check) {
-        // Taking is a lookup and a move: serially, and only what is missing is flattened on threads (which would
-        // otherwise wait for cores behind the param-env threads).
-        Some(p) => {
-            let mut v: Vec<Option<Body>> = Vec::with_capacity(picked.len());
-            let mut miss: Vec<usize> = vec![];
-            for (i, &(d, fnode, leaf)) in picked.iter().enumerate() {
-                match p.take(fnode, leaf, d) {
-                    Some(b) => v.push(b),
-                    None => {
-                        v.push(None);
-                        miss.push(i);
-                    }
-                }
-            }
-            let fresh = par_map(&miss, threads, |&i| {
-                let (d, fnode, leaf) = picked[i];
-                let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
-                if is_const {
-                    flatten::flatten_const(exr, fnode, leaf, d)
-                } else {
-                    flatten::flatten_fn(exr, fnode, leaf, d)
-                }
-            });
-            for (&i, b) in miss.iter().zip(fresh) {
-                v[i] = b;
-            }
-            v
+    let fresh = |&(d, fnode, leaf): &(u32, u32, u32)| {
+        if matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
+            flatten::flatten_const(exr, fnode, leaf, d)
+        } else {
+            flatten::flatten_fn(exr, fnode, leaf, d)
         }
-        None => par_map(&picked, threads, |&(d, fnode, leaf)| {
-            let fresh = || {
-                let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
-                if is_const {
-                    flatten::flatten_const(exr, fnode, leaf, d)
-                } else {
-                    flatten::flatten_fn(exr, fnode, leaf, d)
-                }
-            };
+    };
+    // The batch's vector, at most one body per pick, faulted in on a thread of its own meanwhile.
+    let mut bodies: Vec<Body> = Vec::with_capacity(picked.len());
+    let flat: Vec<Vec<Option<Body>>> = std::thread::scope(|s| {
+        let spare = SendPtr(bodies.as_mut_ptr().cast::<u8>());
+        let bytes = picked.len() * std::mem::size_of::<Body>();
+        s.spawn(move || {
+            // SAFETY: spare capacity of `bodies`, which nothing else touches until the scope ends; any byte may stand
+            // there.
+            for off in (0..bytes).step_by(concorde_cpu::page_size()) {
+                unsafe { std::ptr::write_volatile(spare.get().add(off), 0) };
+            }
+        });
+        par_blocks(&picked, threads, TAKE_BLOCK, |pk| {
+            let &(d, fnode, leaf) = pk;
             match pre.and_then(|p| p.take(fnode, leaf, d)) {
                 Some(b) => {
                     if pre.is_some_and(|p| p.check) {
-                        let f = fresh();
+                        let f = fresh(pk);
                         let same = match (&b, &f) {
                             (Some(x), Some(y)) => super::preflat::same(x, y),
                             (None, None) => true,
@@ -306,28 +291,39 @@ pub fn prepare_flat(
                     }
                     b
                 }
-                None => fresh(),
+                None => fresh(pk),
             }
-        }),
-    };
+        })
+    });
     drop(span);
     let span = concorde_cpu::trace::span("prep: collect flat bodies");
+    // Which picks keep their body and where it goes (no body moves here), then one move of each into the batch.
     let mut flat_leaves = vec![];
-    for (i, b) in flat.into_iter().enumerate() {
-        let d = picked[i].0;
-        if !exr.body_root.contains_key(&picked[i].2) {
-            out.fails.push((d, why::NOT_PARSED));
-        } else if bad[i] {
-            out.fails.push((d, why::PARSE_ERROR));
-        } else if let Some(b) = b {
-            out.parsed += 1;
-            out.bodies.push(b);
-            flat_leaves.push(picked[i].2);
-        } else {
-            out.parsed += 1;
-            out.fails.push((d, why::FLATTEN));
+    let mut dst: Vec<Vec<u32>> = Vec::with_capacity(flat.len());
+    for (bi, blk) in flat.iter().enumerate() {
+        let mut to = Vec::with_capacity(blk.len());
+        for (j, b) in blk.iter().enumerate() {
+            let i = bi * TAKE_BLOCK + j;
+            let d = picked[i].0;
+            let mut at = crate::ast::NONE;
+            if !exr.body_root.contains_key(&picked[i].2) {
+                out.fails.push((d, why::NOT_PARSED));
+            } else if bad[i] {
+                out.fails.push((d, why::PARSE_ERROR));
+            } else if b.is_some() {
+                out.parsed += 1;
+                at = flat_leaves.len() as u32;
+                flat_leaves.push(picked[i].2);
+            } else {
+                out.parsed += 1;
+                out.fails.push((d, why::FLATTEN));
+            }
+            to.push(at);
         }
+        dst.push(to);
     }
+    move_kept(flat, &dst, &mut bodies, flat_leaves.len(), threads);
+    out.bodies = bodies;
     let leaf_of: Vec<u32> = flat_leaves;
     drop(span);
     out.ms.push(("attribute diagnostics, flatten [cpu, threads]", ms(t)));
@@ -564,6 +560,94 @@ pub fn par_map_mut<T: Send, R: Send>(items: &mut [T], threads: usize, f: impl Fn
     });
     parts.sort_unstable_by_key(|p| p.0);
     parts.into_iter().flat_map(|p| p.1).collect()
+}
+
+/// Picks per unit of work of the take (`prepare_flat`): a take is a lookup and a move, so blocks are larger than
+/// `BLOCK`.
+const TAKE_BLOCK: usize = 512;
+
+/// A raw pointer handed to a scoped thread.
+struct SendPtr<T>(*mut T);
+
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendPtr<T> {}
+// SAFETY: used only for memory that one thread at a time writes (see the users).
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+impl<T> SendPtr<T> {
+    /// The pointer (a method, so that a closure captures the whole `SendPtr`, not its field).
+    fn get(self) -> *mut T {
+        self.0
+    }
+}
+
+/// `f` over `items` on up to `threads` scoped threads, in blocks of `block` taken as workers go; the results of each
+/// block in order, block by block.
+fn par_blocks<T: Sync, R: Send>(items: &[T], threads: usize, block: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Vec<R>> {
+    let n_blocks = items.len().div_ceil(block);
+    let threads = threads.max(1).min(n_blocks.max(1));
+    let run = |b: usize| items[b * block..((b + 1) * block).min(items.len())].iter().map(&f).collect::<Vec<R>>();
+    if threads == 1 {
+        return (0..n_blocks).map(run).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (run, next) = (&run, &next);
+    let mut parts: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut done = vec![];
+                    loop {
+                        let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if b >= n_blocks {
+                            break;
+                        }
+                        done.push((b, run(b)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().map(|p| p.1).collect()
+}
+
+/// Moves the bodies of `flat` whose `dst` is not `NONE` to that index of `out`, which is empty with room for `n`
+/// (the `dst` indices are `0..n`, each once), on up to `threads` scoped threads; `out` holds `n` bodies after.
+fn move_kept(mut flat: Vec<Vec<Option<Body>>>, dst: &[Vec<u32>], out: &mut Vec<Body>, n: usize, threads: usize) {
+    assert!(out.is_empty() && out.capacity() >= n);
+    let base = SendPtr(out.as_mut_ptr());
+    let n_blocks = flat.len();
+    let blocks = std::sync::Mutex::new(flat.iter_mut().zip(dst));
+    let blocks = &blocks;
+    // Copies of one closure (it holds a pointer and a reference) run on every thread.
+    let work = move || {
+        loop {
+            let Some((blk, to)) = blocks.lock().unwrap().next() else { break };
+            for (b, &at) in blk.iter_mut().zip(to) {
+                if at != crate::ast::NONE {
+                    let body = b.take().expect("a kept pick has its body");
+                    // SAFETY: `at < n <= capacity`, and every index is written exactly once (the caller's `dst`).
+                    unsafe { base.get().add(at as usize).write(body) };
+                }
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads.max(1).min(n_blocks) {
+            s.spawn(work);
+        }
+        work();
+    });
+    // SAFETY: all `n` slots were written above (a panic in a worker propagates before this point).
+    unsafe { out.set_len(n) };
 }
 
 fn query_chunked(w: &WorldRefs<'_>, qs: &[Query]) -> Result<Vec<QueryResult>, String> {

@@ -344,8 +344,8 @@ impl<'a> Part<'a> {
     }
 
     fn cpu(p: &'a Parsed, at: &'a [u32]) -> Part<'a> {
-        let a = &p.arena;
-        let cols = [&a.head[..], &a.parent[..], &a.size[..], &a.tok_lo[..], &a.tok_hi[..], &a.payload[..]];
+        let a = p.arena.seg();
+        let cols = [a.head, a.parent, a.size, a.tok_lo, a.tok_hi, a.payload];
         let errors = p.errors.iter().map(|e| (e.file, e.token, e.message.as_str())).collect();
         Part { cols, errors, at }
     }

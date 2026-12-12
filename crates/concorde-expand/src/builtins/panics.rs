@@ -5,11 +5,11 @@
 use super::emit::*;
 use super::*;
 
-pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
+pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let (lo, hi) = call.args;
     match id {
         BI_STD_PANIC => {
-            let mut e = Emit::new(ex, call, m);
+            let mut e = Emit::new(ex, p, call, m);
             if lo == hi {
                 e.crate_path(&["rt", "panic_fmt"]);
                 e.open('(');
@@ -30,7 +30,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             }
         }
         BI_CORE_PANIC => {
-            let mut e = Emit::new(ex, call, m);
+            let mut e = Emit::new(ex, p, call, m);
             if lo == hi {
                 e.crate_path(&["panicking", "panic"]);
                 e.open('(');
@@ -41,7 +41,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             }
         }
         BI_UNREACHABLE => {
-            let mut e = Emit::new(ex, call, m);
+            let mut e = Emit::new(ex, p, call, m);
             if lo == hi {
                 e.crate_path(&["panicking", "panic"]);
                 e.open('(');
@@ -55,7 +55,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             let parts = split_exprs(&ex.toks, lo, hi);
             let cond = *parts.first().ok_or("macro requires a boolean expression as an argument")?;
             let text = crate::print::tokens_to_string(&ex.toks, &ex.src, &ex.syms, cond.0, cond.1);
-            let mut e = Emit::new(ex, call, m);
+            let mut e = Emit::new(ex, p, call, m);
             e.ident("if");
             e.punct('!', false);
             e.open('(');

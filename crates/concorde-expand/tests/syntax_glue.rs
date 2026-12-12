@@ -9,7 +9,7 @@ fn macro_nodes_have_the_documented_shape() {
     let mut syn = Syn::new(2).unwrap();
     let p = syn.parse(&t, 0, t.len(), &[0]).unwrap();
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let a = &p.arena;
+    let a = &p.arena.into_arena();
     let kinds: Vec<u16> = (0..a.len()).map(|i| a.kind(i)).collect();
     println!("{kinds:?}");
     let file = 0;

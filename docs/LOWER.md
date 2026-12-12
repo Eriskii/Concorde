@@ -34,29 +34,37 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    `main` reaches) are initialized before `main`, in the order they were first referenced. Serially
    (`CONCORDE_LOWER_SHARDS=1`) this is phase A, a worklist walk from the entry, before phase B lowers every other root
    and the instances they need.
-2. **Everything, once, in rounds** (`concorde-lower/src/shards.rs`, `Opts::shards` = 16 in the driver): every
-   non-generic fn, assoc fn, const and static initializer of every crate the program links is a root, and the
-   generic instances, closures, drop glue and shims they need are lowered too, each function exactly once. Each shard
-   copies the starting state (`main` and the `#[panic_handler]` declared, nothing lowered: instance table, interner;
-   the ADT table is shared) and the module. A round is one task per shard, taken by whichever thread is free (the
-   largest expected first); a shard's state moves with its task, so the thread count changes nothing but timing.
-   Round 0: the roots, cut into blocks of 64 consecutive roots dealt to the shards by typed-node weight, and the
-   starting worklist (shard 0). A root another shard owns is only declared;
-   so is every instance a shard is the first in its shard to need: it asks for it (`Cx::deferred`). Between rounds the
-   driver's thread collects every shard's asks by canonical key (`canon.rs`: interner ids of the shared prefix as they
-   are, what a shard added spelled out field by field, hashed in the shard), keeps the instances no earlier round
-   dealt, and deals them largest first, each to the least loaded shard that asked for it unless that one is 25% of
-   the round's mean load above the least loaded shard (`SLACK`; a shard that asked lowered the caller, so its caches
-   are warm). A shard dealt an instance another shard asked for reads the key back into its own interner
-   (`canon::decanon`). Once a round has fewer than 1,000 new asks (`FREE_BELOW`), it is the last, free one: each shard
-   lowers its new asks and everything they need itself, except what the ledger says an earlier round dealt, and the
-   merge keeps one copy of an instance two shards lowered there (by canonical key; 585 for std hello). An instance
-   without a canonical form (rare kinds) is lowered by the shard that asked, at once. Std hello: round 0 (39.7k roots),
-   then 5,140, 3,497, 2,547, 1,867, 1,508, 1,181, 990 instances, then the free round (959 asks). `merge.rs` lays the shards' modules out after
-   the base in shard order, each function in the order its ops are (a function of the base a shard lowered keeps its
-   id), and sends every reference to a function a shard only declared to the copy of the shard that lowered it (the
-   driver's ledger of dealt instances, and the roots' owners). The output depends on the shard count only, never on
-   timing or the thread count.
+2. **Everything, once, without rounds** (`concorde-lower/src/shards.rs`, `shards/claim.rs`, `Opts::shards` = 16 in
+   the driver, at most one per thread): every non-generic fn, assoc fn, const and static initializer of every crate the
+   program links is a root, and the generic instances, closures, drop glue and shims they need are lowered too, each
+   function exactly once. Each shard copies the starting state (`main` and the `#[panic_handler]` declared, nothing
+   lowered: instance table, interner; the ADT table is shared) and the module, and runs on a thread of its own until
+   no work is left anywhere. The roots are cut into blocks of 64 consecutive roots dealt to the shards by typed-node
+   weight, queued on each shard in blocks of 16 (shard 0 also takes the starting worklist). A root is only declared
+   where it is referenced; it is lowered from its block. An instance is claimed by the first shard to need it, in a
+   set all shards share, keyed by canonical form (`canon.rs`: interner ids of the shared prefix as they are, what a
+   shard added spelled out field by field); the claiming shard queues it on its own deque and every other shard only
+   declares it. A shard takes its own claims last first (it lowered their callers last: its caches are warm), then its
+   next root block; with none left it takes another shard's last root block, else another's oldest claim, reading the
+   key back into its own interner (`canon::decanon`). Nothing waits for a round to end: an idle shard sleeps until work
+   is queued, and the work ends when no shard works and nothing is queued (a count of tokens, `claim.rs`). Std hello:
+   21.7k instances claimed, about 700 claims and 300 root blocks taken from another shard, no function lowered twice
+   (the rounds before lowered 730 twice). An instance without a canonical form is lowered by each shard that needs it
+   (none in std since `FnOnce` shims have forms).
+
+   Which shard lowered what depends on timing, so `merge.rs` places everything by what it is: the base's functions
+   keep their ids, then the roots the shards lowered in the roots' order, then the claimed instances in the order of
+   their canonical forms (kind and def first; ordered beside the work by the thread that waits for it,
+   `ClaimOrder`), each function's ops and blocks in that order, copied and rewritten on one thread per shard. Every
+   shard logs the data items it makes (`Cx::items`, `merge_data.rs`): rodata strings and immutable data items
+   (`Location`s, vtables) are kept once per content (relocation targets in merged terms) and laid out by a hash of
+   their content, statics once per def in def order, promoted constants by the function that made them and their
+   place in it; imports by name. The data is laid out while the ops are copied; then each copy thread points its
+   functions' data addresses at it. The output is the same for any shard count above one and any thread count, on
+   every run (std hello's executable is identical for 2, 3, 5, 7, 16 and 32 shards and 4, 9 and 16 threads); against
+   the rounds it replaces, every function's ops are the same (61,538 functions, op codes, types and flags compared by
+   name), in a different order, and the images are smaller (rodata 285 -> 168 KB, data 349 -> 247 KB, 11,803 -> 8,721
+   relocations: the shards' copies are merged).
 
    What `main` reaches then comes from replaying the shards' logs (`refs.rs`): each shard records, per function it
    lowers, every `func_id` call (hit or miss), every static it addresses and every vtable it uses (a vtable's functions
@@ -132,16 +140,69 @@ type the oracle's mono items use. Add it.
 
 ## Panics
 
-1. **Phase 1, abort semantics:** a panic runs std's normal panic machinery (`rust_begin_unwind` -> hook -> prints
-   "thread 'main' panicked at ..."), then the unwind step aborts and the process exits with 101 the way std does
-   under `panic=abort`. That matches rustc's behavior except when `Drop` impls print during unwinding or
-   `catch_unwind` is used.
-2. **Phase 2, real unwinding:** std's `panic_unwind` calls libunwind's `_Unwind_RaiseException` (in libSystem).
-   That needs:
-   - `__unwind_info`, the same frame encoding for every function, built by a scan in codegen
-   - an LSDA per function with cleanups: call-site ranges to landing-pad blocks that run the scope's drops and
-     resume
-   - std's `rust_eh_personality`, which we compile anyway
+1. **Phase 1, abort semantics** (no_std programs, and std programs before 2026-12-12): a panic runs std's normal panic
+   machinery (`rust_begin_unwind` -> hook -> prints "thread 'main' panicked at ..."), then the unwind step exits with
+   101. That matches rustc's behavior except when `Drop` impls print during unwinding or `catch_unwind` is used.
+2. **Phase 2, real unwinding** (built 2026-12-12, below): std's `panic_unwind` calls libunwind's
+   `_Unwind_RaiseException` (in libSystem). That needs `__unwind_info` (the same frame encoding for every function,
+   built by a scan in codegen), an LSDA per function with landing pads (call-site ranges to landing-pad blocks that run
+   the scope's drops and resume), and std's `rust_eh_personality`, which we compile anyway.
+
+### Phase 2: unwinding (2026-12-12, "unwind")
+
+A program that links std unwinds: `lower_all` makes std's `rust_eh_personality` the module's personality
+(`ModuleBuf::set_personality`: a rebased pointer to it in `__DATA`, the unwind table's personality 1). Without one (no_std
+programs, M1/M2) nothing below emits anything and the output is unchanged. Codegen: `IR.md`, "Unwinding".
+
+- **Landing pads** (`unwind.rs`): a call that may unwind (`emit_call`, drop glue and `Drop::drop` calls, check panics)
+  while drop entries are live (locals, temporaries, parameters, a `FnOnce` closure's captures: `scopes` and `temps`)
+  gets a landing pad in `Op::b`. The pads are emitted at the end of the function, cold: save the exception (`RetVal`),
+  drop every live entry newest first (each behind its drop flag, as a scope exit does: an entry not initialized yet or
+  moved out is skipped), call `_Unwind_Resume`. Newest first is the lowerer's own scope-exit order (a temporary is
+  flushed by its statement, a scope's locals at its end); entries carry a creation number (`DropEnt::seq`). Pads with
+  the same live entries are one pad, and the drop of an entry followed by the same rest is one block shared by every
+  pad that ends that way. A check's panic block keeps the pad of its site.
+- **Aborts**: a call inside cleanup code gets the terminate pad, `core::panicking::panic_in_cleanup` ("panic in a
+  destructor during cleanup", then std aborts). In a fn whose ABI cannot unwind (`extern "C"` and the other foreign
+  ABIs without `-unwind`, `Cx::nounwind_abi`), the pads end in `panic_cannot_unwind` instead of resuming (rustc 1.99 runs
+  the frame's drops first), and a call without live entries gets that abort as its pad. `#[rustc_nounwind]` fns are not
+  treated so (std aborts before unwinding out of its own).
+- **`catch_unwind`** (the intrinsic): `try_fn(data)` with a catching pad (`LPAD_CATCH`) that calls
+  `catch_fn(data, exception)`; the result is 1 there, else 0. `std::panic::catch_unwind`, `lang_start`'s catch of `main`
+  (exit status 101) and spawned threads (`join` returns `Err`) go through it.
+- **The panic runtime**: `__rust_start_panic` and `__rust_panic_cleanup` (declared `extern` by std) call `panic_unwind`'s
+  definitions, `__rust_drop_panic` and `__rust_foreign_exception` std's (`internal_symbol`).
+- **Evaluated arguments** (`eval_args`): while a call's later arguments are evaluated, each earlier one that is a
+  value with drop glue is a drop entry (always initialized: a constant 1 is its flag), so `take(D(1), fail())` drops
+  `D(1)` and `x.with(fail())` the moved `x`, as rustc drops evaluated operands; the call takes them. Fn, method, closure,
+  fn-pointer and virtual calls; not yet the fields of a struct literal, tuple or array being built.
+- **Drop glue** of a struct, tuple or closure: while its fields are dropped in order after `Drop::drop`, each is a drop
+  entry behind a flag, so a panic in `Drop::drop` or in a field's drop still drops the fields after it; an array or
+  slice's element loop keeps the rest (a slice behind a flag) as an entry, so a panic in an element's drop drops the
+  elements after it (a second panic there aborts, as in rustc).
+- **Thread-locals** (`item.rs`, `thread_locals`): `#[thread_local]` statics were plain statics, so every thread shared
+  one copy (a spawned thread aborted with "current thread handle already set"). Before the shards start, each gets a
+  TLV whose template is its initializer evaluated at compile time (19 in std hello, all evaluated), and its places are
+  `TlsAddr`.
+- **Fixed on the way**: an overloaded deref of a value (`match *LOCK.read().unwrap()`) leaked the value (the read guard,
+  so `set_hook` after a caught panic deadlocked); `[x; _]` takes its length from the type it coerces to (panic_unwind's
+  `private: [ptr::null(); _]`); three checker rules (`TYPES.md` 36-38: raw pointer unsizing, lifetime bounds in body
+  types, aliases of projections).
+- **The flat walk** stops at fns whose ABI cannot unwind (their calls all get pads) and at calls with an argument but
+  the last that needs drop (`eval_args`); the functions it covers have no drop entries, so no pads (`flat check` stays
+  at 0 different).
+- **Tests**: `tests/m6` (`run_m6.py`: stdout, stderr without thread ids and backtrace frames, exit status), 10 of 12.
+  The two others (a panic in a destructor during unwinding, a panic out of an `extern "C"` fn) print the right lines up
+  to `stack backtrace:` and then trap: a second panic makes std print a full backtrace, and its symbolization (std's
+  `backtrace` with gimli, object and addr2line) still has checker and lowering failures (`object`'s `object_map`: a
+  closure's return type with `?`; gimli's `read_u8_array`: `Default` for arrays; an addr2line closure capture).
+- **Cost** (std hello, interleaved medians of 9, load 9-11): lower 43.5 -> 43.7 ms, codegen 12.5 -> 14.3 ms, total
+  243.7 -> 246.0 ms (load 13, with the argument entries: lower 62.3 -> 63.8, codegen 14.8 -> 16.7, total 308.3 ->
+  307.7); 2,325,002 -> 2,392,315 ops (+2.9%), executable 23,567,288 -> 24,194,808 bytes (`__unwind_info` 59 KB, LSDAs
+  82 KB).
+- **Not done**: `#[rustc_nounwind]` and nounwind callees (rustc drops their pads); fields of an aggregate being built
+  when a later field panics are not dropped (they are not entries); temporaries of a block's tail follow the lowerer's
+  edition-2024 order (dropped before the block's locals), unwinding or not; foreign exceptions are untested.
 
 ### What is implemented (2026-12-10)
 
@@ -197,7 +258,7 @@ type the oracle's mono items use. Add it.
   `extern "C" fn main`.
 - **Panics (phase 1):** `__rust_start_panic` (the panic runtime, after the hook printed its message) calls
   `std::process::exit(101)`; `__rust_panic_cleanup` traps (`call.rs`, `panic_runtime`). Drops do not run during the
-  "unwind" yet.
+  "unwind" yet. (Superseded for std programs by phase 2, "Panics" above.)
 - **Allocator shim:** a `#[global_allocator]` static's `GlobalAlloc` methods (with `Layout::from_size_align_unchecked`),
   else std's `__rdl_*`; the alloc error handler is std's `rust_oom` when std's bodies exist, else alloc's default.
 - **Done in lowering:** opaque `impl Trait` revealed by position in the return type; closure-to-fn-pointer shims
@@ -267,7 +328,8 @@ type the oracle's mono items use. Add it.
   not moved out. Before, a partial move cleared the whole local's flag and the rest leaked. Not covered: by-value
   pattern bindings out of a local still clear its whole flag (the rest leaks), and a part moved out of a temporary
   through a box.
-- **Not done:** phase-2 unwinding; by-value pattern bindings out of a local (the rest of it leaks).
+- **Not done:** by-value pattern bindings out of a local (the rest of it leaks). (Phase-2 unwinding: built
+  2026-12-12, "Panics" above.)
 - **Open, found 2026-12-10 night:**
   - `if c { &mut arr } else { &mut arr[..3] }` against `&mut [u8]` gives the slice the array's length: the `if`'s
     type becomes the first branch's `&mut [u8; 64]` and the whole `if` is unsized afterwards (the branches should
@@ -298,7 +360,8 @@ type the oracle's mono items use. Add it.
   named. Results: `corpus/results/<name>.concorde.jsonl` (per case: outcome, group, detail, build and run ms),
   `<name>.summary.txt`; `sweep-report --name N` prints a saved one, `--ids FILE --update` reruns a subset into it. The
   driver got `--edition` and `--cfg`: 3,208 of the cases are edition 2015 (compiletest's default).
-- **Skipped and counted, not attempted:** needs-unwind 95 and `catch_unwind` 8 (phase-2 unwinding), optimized builds
+- **Skipped and counted, not attempted:** needs-unwind 95 and `catch_unwind` 8 (phase-2 unwinding; built since, so they
+  can be attempted when the sweep resumes), optimized builds
   49 (`-O` or `-C opt-level` > 0 turn debug assertions and overflow checks off; the driver has no such mode), C
   libraries 47 (`rust_test_helpers` 37), `--test` 29 (libtest harness), flags the driver has no option for 10
   (`-Zfmt-debug`, `--env-set`, `--crate-name`, `--extern`, `-Zon-broken-pipe`, `-Zsanitizer`, `-Zstrict-init-checks`),
@@ -401,7 +464,7 @@ type the oracle's mono items use. Add it.
   `ctpop`/`ctlz`/`cttz`/`bswap`/`bitreverse`, wrapping/checked/saturating arithmetic, `discriminant_value`,
   `needs_drop`, `type_id`, `type_name`, `compare_bytes` (`memcmp`), `slice_get_unchecked`, `ptr_mask`,
   `align_of_val`, the `atomic_*` family (every ordering as seq_cst on the codegen's LSE atomics), `catch_unwind`
-  (phase 1: the closure is called and 0 returned, since panics abort), `abort`, `unreachable`, `assume`, `likely`,
+  (`unwind.rs`: a catching landing pad), `abort`, `unreachable`, `assume`, `likely`,
   `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
@@ -468,7 +531,8 @@ type the oracle's mono items use. Add it.
   via `casp`, plus fences, with the memory ordering in `sub`. See `IR.md`.
 - **Thread-locals** (`thread_local!`, used by std for output capture, thread info and panic counts) need Mach-O
   `__thread_vars`/`__thread_data`/`__thread_bss` plus `_tlv_bootstrap` from libSystem, and access via the TLV
-  descriptor's thunk. Done in concorde-codegen: `add_tlv` and the `TlsAddr` op.
+  descriptor's thunk. Done in concorde-codegen: `add_tlv` and the `TlsAddr` op; lowering gives every `#[thread_local]`
+  static a TLV with its evaluated initializer (`Cx::thread_locals`, 2026-12-12).
 - **Statics holding pointers** (vtables, `&'static str` in statics, function pointers in tables) need rebase
   fixups in `__DATA` as chained `DYLD_CHAINED_PTR_64` entries. Done in concorde-codegen: `ModuleBuf::add_reloc`.
 - **Variadic C calls and >8-word internal arguments** are done (`call_ext_variadic`, `ArgStk`/`ParamStk`).
@@ -602,11 +666,12 @@ Steps 1 and 2 of the order of work, in this form (`concorde-lower/src/flat/`):
   largest: 209; 206 instructions, 810 words), and a batch is cut so its worst case (`safety::worst_ms`, 1.4 us a step)
   stays under 25 ms. Measured: 1,024 threads of 8,192 instructions in 14.5-20 ms wall, an empty pool stops them in
   8.5-12.6 ms. One kernel (`fl_run`) does both passes; the library compiles cold in 0.40 s.
-- **The rounds** (`emit.rs`): each shard seals what it walked at the end of a round; a thread of its own emits it while
-  the next round runs, into one output for the build whose op indices and block ids continue from batch to batch; the
-  merge copies a flat function from there (`FnRec::flat`) where the lowerer would have put it. For the GPU, rounds are
-  gathered into batches of at least 4,096 functions (a command buffer's round trips cost 1-3 ms under contention) and
-  what is left at the end goes through the twin.
+- **Emission** (`emit.rs`): each shard seals what it walked once its work is done (until 2026-12-12: at the end of
+  each round, emitted while the next ran); a thread of its own emits it into one output for the build whose op indices
+  and block ids continue from batch to batch; the merge copies a flat function from there (`FnRec::flat`) to the place
+  the lowerer's copy would have. For the GPU, shards are gathered into batches of at least 4,096 functions (a command
+  buffer's round trips cost 1-3 ms under contention) and what is left at the end goes through the twin. `twin` gives
+  the same executable as the lowerer alone.
 - **Modes**: `check` lowers everything with the lowerer and compares the twin's ops for each function the walk covers
   (`CONCORDE_FLAT_CHECK_LOG`); `twin`; `gpu`; `gpucheck` (both, compared batch by batch). `CONCORDE_FLAT_TIME=1` prints
   the walk's and the lowerer's time, the maxima, the batches and where walks stopped.
@@ -634,6 +699,15 @@ make it win:
    mono worklist): today `resolve_instance` runs ~95k times.
 3. Then the per-node decisions on the GPU (count/scan/emit per node, as designed above), the CPU writing per-node facts
    only.
+   Measured since (2026-12-12, std hello, summed over the 16 shards, probes on): the repeats within a shard are already
+   cheap. Memoizing `mono` across a shard's functions cut its calls 295k -> 122k and trait-method `resolve_instance`
+   26k -> 14.4k, and neither time moved (mono 58-60 -> 54-56 ms, resolve 18-19 -> 20-21; mean shard time 20.9 ms
+   either way, medians of 7): the cost is each shard's first computation of a type or call. Across shards that first
+   work is duplicated only modestly, counting inputs made of the shared interner prefix: layouts 17,416 computed for
+   6,752 distinct types (2.6x, about 11 ms to save), `mono` 33,740 / 22,160 without generic arguments and 59,026 /
+   47,882 with them (1.2-1.5x, about 12 ms), trait resolutions 10,474 / 6,370 (1.6x, about 6 ms). So items 1 and 2
+   are worth at most about 30 ms summed, about 2 ms of wall, to the CPU lowerer; their value is as the tables a GPU
+   pass reads (item 3), not as a CPU speedup.
 4. No copies: the shards write their programs into shared Metal buffers and the merge reads the GPU's output in place
    (today ~4 of the emitter's 5-10 ms on round 0 are copies).
 5. Coverage: drops (flags, scope exits, temporaries), `match` and patterns, loops, closures, aggregates, strings and
@@ -648,7 +722,7 @@ make it win:
    combinators, iterators over slices, `core::fmt` into a fixed buffer written with `write`.
 3. **M3 (std hello world):** `println!`, `lang_start`, stdout, `fmt`, allocator shims, atomics, thread-locals,
    statics with pointers, phase-1 panics. Compare stdout and exit status with rustc's build.
-4. **M4 (`tests/ui` run-pass sweep):** through concorde-testkit, by category. Then phase-2 unwinding, and grow
+4. **M4 (`tests/ui` run-pass sweep):** through concorde-testkit, by category. Then phase-2 unwinding (built: `tests/m6`), and grow
    until everything passes. Status and baseline: "M4 status" above.
 
 Each milestone is measured against rustc by running the program (concorde-testkit's differential runner), and

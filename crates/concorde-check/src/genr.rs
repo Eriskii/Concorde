@@ -402,6 +402,7 @@ impl Chk<'_> {
             | k::ATTR
             | k::ABI
             | k::LIFETIME
+            // `dyn FnOnce() + Send + '_` in a body (`thread::spawn_unchecked`'s transmute): the type lowering skips it.
             | k::LIFETIME_BOUND
             | k::DELIM
             | k::PATH_SEG => {}

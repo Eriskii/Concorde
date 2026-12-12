@@ -74,6 +74,7 @@ struct ModState {
     static_list: Vec<(u32, u32, u32)>,
     locs: HashMap<(String, u32, u32), u32>,
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
+    items: Vec<crate::merge::Item>,
 }
 
 impl Cx<'_> {
@@ -86,6 +87,7 @@ impl Cx<'_> {
         std::mem::swap(&mut self.static_list, &mut st.static_list);
         std::mem::swap(&mut self.locs, &mut st.locs);
         std::mem::swap(&mut self.ext_funcs, &mut st.ext_funcs);
+        std::mem::swap(&mut self.items, &mut st.items);
     }
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).
@@ -102,6 +104,11 @@ impl Cx<'_> {
     /// The bytes of the anonymous const at `node` of `owner`'s body, of type `t`, with the owner's `args` (dropped
     /// when the const does not use them, so that every instance of the owner shares one evaluation).
     pub fn eval_anon(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<Vec<u8>>> {
+        if node & SIG_BIT == 0
+            && let Some(n) = self.inferred_len(owner, node, args)?
+        {
+            return Ok(Rc::new(n.to_le_bytes().to_vec()));
+        }
         let mut a = vec![node];
         if !args.is_empty() {
             let generic = match self.ceval.generic.get(&(owner, node)) {
@@ -117,6 +124,37 @@ impl Cx<'_> {
             }
         }
         self.eval_key(Key { kind: crate::inst::kind::ANON_CONST, def: owner, args: a }, t)
+    }
+
+    /// The count `_` of an array repeat `[x; _]` (panic_unwind's `private: [ptr::null(); _]`), which the checker leaves
+    /// an anonymous const of the `_`: the length of the array type the repeat coerces to.
+    fn inferred_len(&mut self, owner: u32, node: u32, args: &[u32]) -> R<Option<u64>> {
+        let Ok(tb) = self.body_of(owner) else { return Ok(None) };
+        let b = &tb.body;
+        if b.kind.get(node as usize) != Some(&k::E_INFER) {
+            return Ok(None);
+        }
+        let Some(rep) =
+            (0..b.kind.len() as u32).find(|&n| b.kind[n as usize] == k::E_REPEAT && b.kids(n).get(1) == Some(&node))
+        else {
+            return Ok(None);
+        };
+        // Its coercion target, else the field it initializes (a struct literal's fields are unified with theirs).
+        let parent = || (0..b.kind.len() as u32).find(|&n| b.kids(n).contains(&rep));
+        let ct = match tb.coerce_to.get(&rep) {
+            Some(&ct) => ct,
+            None => match parent() {
+                Some(p) if b.kind[p as usize] == k::E_FIELD_INIT => tb.ty[p as usize],
+                _ => return Ok(None),
+            },
+        };
+        let ct = self.eval_consts(ct, args)?;
+        if self.tkind(ct) != concorde_ty::consts::tk::ARRAY {
+            return Ok(None);
+        }
+        let len = self.ent(ct)[2];
+        let c = self.list(len);
+        Ok((c.len() >= 4 && c[0] == ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32))
     }
 
     /// Whether the anonymous const at `node` of `owner` (a body node, or `SIG_BIT |` a signature's `ARRAY_LEN` node)
@@ -166,7 +204,7 @@ impl Cx<'_> {
         Ok(tb)
     }
 
-    fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<Vec<u8>>> {
+    pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<Vec<u8>>> {
         let ckey = (key.kind as u32, key.def, key.args.clone());
         if let Some(v) = self.const_vals.get(&ckey) {
             return Ok(v.clone());

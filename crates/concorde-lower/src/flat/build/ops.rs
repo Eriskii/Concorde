@@ -23,8 +23,21 @@ impl Fb<'_, '_, '_> {
         int_info(kd, e)
     }
 
+    /// `f32` and `f64` (`Fx::tfloat`; `f16` and `f128` have their own lowering, which stops the walk).
     fn tfloat(&mut self, t: u32) -> Option<u8> {
-        if self.cx.tkind(t) == tk::FLOAT { Some(if self.cx.ent(t)[1] == 1 { TY_F32 } else { TY_F64 }) } else { None }
+        if self.cx.tkind(t) != tk::FLOAT {
+            return None;
+        }
+        match self.cx.ent(t)[1] {
+            1 => Some(TY_F32),
+            2 => Some(TY_F64),
+            _ => None,
+        }
+    }
+
+    /// `f16` or `f128` (`Fx::is_f16`, `Fx::is_f128`): their arithmetic, comparisons and casts stop the walk.
+    pub(super) fn is_half_or_quad(&mut self, t: u32) -> bool {
+        self.cx.tkind(t) == tk::FLOAT && matches!(self.cx.ent(t)[1], 0 | 3)
     }
 
     fn sc_of(&mut self, v: u32, ty: u8) -> B<u32> {
@@ -46,6 +59,9 @@ impl Fb<'_, '_, '_> {
         let v = self.expr_t(c)?;
         let t = v.t;
         if opr == k::U_NEG {
+            if self.is_half_or_quad(t) {
+                return Err(bail!());
+            }
             if let Some(fty) = self.tfloat(t) {
                 let a = self.sc_of(v.i, fty)?;
                 let d = self.tmp(fty)?;
@@ -127,6 +143,9 @@ impl Fb<'_, '_, '_> {
     }
 
     fn compare(&mut self, opr: u32, t: u32, l: u32, r: u32) -> B<u32> {
+        if self.is_half_or_quad(t) {
+            return Err(bail!());
+        }
         let d = self.tmp(TY_I8)?;
         if let Some(fty) = self.tfloat(t) {
             let code = match opr {
@@ -160,6 +179,9 @@ impl Fb<'_, '_, '_> {
 
     /// `Fx::arith` on two scalars (the shift's right operand has its own type `rt`).
     fn arith(&mut self, opr: u32, lt: u32, l: u32, rt: u32, r: u32) -> B<u32> {
+        if self.is_half_or_quad(lt) {
+            return Err(bail!());
+        }
         if let Some(fty) = self.tfloat(lt) {
             let code = match opr {
                 k::B_ADD => OP_FADD,
@@ -343,6 +365,10 @@ impl Fb<'_, '_, '_> {
         if sk == tk::ADT || sk == tk::FN_DEF {
             return Err(bail!());
         }
+        // `Fx::scalar_cast`: `f128`, then `f16`, have their own casts.
+        if self.is_half_or_quad(st) || self.is_half_or_quad(tt) {
+            return Err(bail!());
+        }
         let (sfl, tfl) = (self.tfloat(st), self.tfloat(tt));
         let sint = self.tint(st);
         let tint = self.tint(tt);
@@ -353,6 +379,8 @@ impl Fb<'_, '_, '_> {
         let s = self.sc(v.i, src)?;
         match (sint, sfl, tint, tfl) {
             (Some((a, sg)), _, Some((b, _)), _) => self.int_conv(s, a, b, sg),
+            // `i128` to and from floats: through compiler-rt (`wide_ops.rs`).
+            (Some((TY_I128, _)), _, _, Some(_)) | (_, Some(_), Some((TY_I128, _)), _) => Err(bail!()),
             (Some((a, sg)), _, _, Some(f)) => {
                 let d = self.tmp(f)?;
                 let s2 = if a == TY_I8 || a == TY_I16 || a == TY_I32 { self.int_conv(s, a, TY_I64, sg)? } else { s };

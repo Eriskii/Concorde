@@ -277,6 +277,30 @@ impl Chk<'_> {
                 }
                 Fire::Done
             }
+            // A raw pointer unsizing (`*mut String` to `*mut dyn Any`, `*const [T; N]` to `*const [T]`). It needs the
+            // source, which rustc has checked before it coerces: `Box::into_raw(Box::new(s))` against `*mut dyn Any`
+            // would otherwise make `Box::new`'s `T` the object type.
+            (tk::PTR_MUT, tk::PTR_MUT) | (tk::PTR_CONST, tk::PTR_CONST) => {
+                let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
+                let (sa, sb) = (self.shallow(a), self.shallow(b));
+                let unsized_target = !self.is_infer(sb) && matches!(self.kind(sb), tk::DYN | tk::SLICE);
+                if self.is_infer(sa) && unsized_target && self.phase == 0 {
+                    return Fire::Wait;
+                }
+                if !self.is_infer(sa) && self.kind(sa) != tk::DYN && self.kind(sb) == tk::DYN {
+                    self.unsize_hint(bi, sa, sb);
+                    self.record_adj(p.node, Adj::Unsize);
+                    return Fire::Done;
+                }
+                if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
+                    let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
+                    self.unify(ea, eb);
+                    self.record_adj(p.node, Adj::Unsize);
+                    return Fire::Done;
+                }
+                self.unify(from, to);
+                Fire::Done
+            }
             (tk::FN_DEF, tk::FN_PTR) => {
                 let e = self.ent(from);
                 let args = self.list(e[2]);

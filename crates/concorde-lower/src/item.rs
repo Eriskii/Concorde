@@ -18,18 +18,60 @@ impl Cx<'_> {
         self.mono(t, &[])
     }
 
-    /// The data-image offset of static `def` (zero-initialized; its initializer is not evaluated yet).
+    /// The data-image offset of static `def` (zero-initialized; its initializer is not evaluated yet), or `TLV | i`
+    /// for a thread-local static (`thread_locals`: TLV `i`).
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
         if let Some(&o) = self.statics.get(&def) {
-            self.log_static(def);
+            if o & TLV == 0 {
+                self.log_static(def);
+            }
             return Ok(o);
         }
         let tl = self.tl(t)?;
         let o = m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(8) as usize);
+        self.log_item(o, tl.size.max(1) as usize, tl.align.max(8) as usize, crate::merge::ik::STATIC, def);
         self.statics.insert(def, o);
         self.static_list.push((def, o, t));
         self.log_static(def);
         Ok(o)
+    }
+}
+
+/// The tag of a thread-local static's `Cx::statics` entry (the rest is its TLV index).
+pub const TLV: u32 = 1 << 31;
+
+impl Cx<'_> {
+    /// Gives every `#[thread_local]` static of the program a thread-local variable (`ModuleBuf::add_tlv`), before the
+    /// shards start, so that every function of every shard addresses the same one. Its initial bytes are the value of
+    /// its initializer, evaluated now (`ceval.rs`): each thread starts from them (a static's initializer otherwise runs
+    /// before `main`, which would set the main thread's copy only). Returns the statics whose initializer could not be
+    /// evaluated (they start zeroed), with the reason.
+    pub fn thread_locals(&mut self, m: &mut ModuleBuf) -> Vec<(u32, String)> {
+        let mut failed = vec![];
+        for d in 0..self.w.defs.len() as u32 {
+            if self.w.kind(d) != dk::STATIC || self.statics.contains_key(&d) || !self.item_attr(d, "thread_local") {
+                continue;
+            }
+            let tl = match self.static_ty(d).and_then(|t| Ok((t, self.tl(t)?))) {
+                Ok(x) => x,
+                Err(e) => {
+                    failed.push((d, e));
+                    continue;
+                }
+            };
+            let (t, tl) = tl;
+            let init = match self.eval_key(Key::item(d, vec![]), t) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    failed.push((d, e));
+                    None
+                }
+            };
+            let init = init.filter(|b| b.iter().any(|&x| x != 0));
+            let i = m.add_tlv(init.as_ref().map(|b| &b[..]), tl.size, tl.align.min(16));
+            self.statics.insert(d, TLV | i);
+        }
+        failed
     }
 }
 
@@ -84,6 +126,8 @@ impl Fx<'_, '_, '_> {
         let tb = cx.body_of(def)?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
         fx.promote = matches!(fx.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
+        // A panic must not unwind out of an `extern "C"` fn: its landing pads abort instead of resuming.
+        fx.nounwind = fx.unwinds && key.kind == crate::inst::kind::ITEM && fx.cx.nounwind_abi(def);
         let ret = fx.mono(tb.ret)?;
         fx.ret_ty = ret;
         let mut pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;

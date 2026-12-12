@@ -122,9 +122,14 @@ fn expand_round(
     if let Some(r) = toks_room {
         r.join();
     }
+    // The macro calls' outputs follow the staged tokens (about a third of the staged room on the std graph): their
+    // pages are faulted in on a thread of its own while the bodies parse, since the outputs of a macro round are
+    // written by all threads at once (nothing appends tokens before the macro rounds).
+    let outs_room = |ex: &mut Expander| room.map(|(t, _)| crate::adapt::room(ex, t / 3, 0));
     if let (Some(early), Some(gpu)) = (early, gpu) {
         let copies = plan.copies();
         let st = ex.write_stage(plan);
+        let outs = outs_room(ex);
         drop(span);
         let mut bs = BodyStats { bodies: st.order.len(), stage_ms: ms(t), ..Default::default() };
         let t = std::time::Instant::now();
@@ -141,6 +146,9 @@ fn expand_round(
         bs.attach_ms = ms(t);
         drop(span);
         let _span = concorde_cpu::trace::span("bodies: expand macro calls");
+        if let Some(r) = outs {
+            r.join();
+        }
         return ex.expand_in_bodies(first_seg, syn, bs);
     }
     let gpu = gpu.filter(|_| plan.tokens() >= GPU_MIN_TOKENS);
@@ -149,6 +157,7 @@ fn expand_round(
         g.scratch = Some(parser.frag_scratch(ctx, plan.tokens(), plan.units())?);
     }
     let st = ex.write_stage(plan);
+    let outs = outs_room(ex);
     drop(span);
     let n = st.order.len();
     let mut bs = BodyStats { bodies: n, stage_ms: ms(t), ..Default::default() };
@@ -173,6 +182,9 @@ fn expand_round(
         bs.attach_ms = ms(t);
     }
     let _span = concorde_cpu::trace::span("bodies: expand macro calls");
+    if let Some(r) = outs {
+        r.join();
+    }
     ex.expand_in_bodies(first_seg, syn, bs)
 }
 

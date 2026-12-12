@@ -314,6 +314,12 @@ impl Fb<'_, '_, '_> {
     fn array_expr(&mut self, n: u32) -> B<u32> {
         let t = self.nty(n)?;
         let l = self.tl(t)?;
+        let tb = self.tb;
+        if !tb.body.children(n).any(|c| tb.body.kind[c as usize] != k::ATTR) {
+            // `[]`: nothing to store (its element type may be one the checker left open).
+            let p = self.ins(op::OBJ, &[0, l.align], 32)?;
+            return self.ins(op::LOAD_V, &[p, l.size, l.sc], 32);
+        }
         let e = self.cx.ent(t);
         let c = self.cx.list(e[2]);
         if c.len() < 4 || c[0] != concorde_ty::consts::ck::VALUE {
@@ -349,7 +355,8 @@ impl Fb<'_, '_, '_> {
                 }
             }
             lit::FLOAT => {
-                if sc == NO_SC || sc == TY_I128 as u32 {
+                // `f16` and `f128` literals are read from their text (`Fx::lit`).
+                if sc == NO_SC || sc == TY_I128 as u32 || self.is_half_or_quad(t) {
                     return Err(bail!());
                 }
                 let f = f64::from_bits(val);
@@ -438,6 +445,8 @@ impl Fb<'_, '_, '_> {
     fn promoted_place(&mut self, v: Sv) -> B<Sv> {
         let l = self.tl(v.t)?;
         let off = self.m.add_data(&vec![0u8; l.size.max(1) as usize], l.align.max(1) as usize);
+        let f = self.cx.cur_fn;
+        self.cx.log_item(off, l.size.max(1) as usize, l.align.max(1) as usize, crate::merge::ik::OWNED, f);
         let p = self.ins(op::GADDR, &[off, 0], 16)?;
         let pl = self.ins(op::DEREF, &[p, 0], 0)?;
         self.ins(op::STORE_V, &[pl, v.i, l.size], 32)?;

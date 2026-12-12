@@ -32,6 +32,7 @@ impl Fb<'_, '_, '_> {
                     vals.push(self.expr_t(c)?);
                 }
             }
+            self.args_covered(&vals)?;
             // rustc's `fn_span` of a method call starts at the method name.
             if let Some(seg) = tb.body.children(n).find(|&c| self.nk(c) == k::PATH_SEG) {
                 self.site = seg;
@@ -46,11 +47,29 @@ impl Fb<'_, '_, '_> {
         let e = self.cx.ent(ct);
         let args = self.cx.list(e[2]);
         self.callee_covered(e[1])?;
+        // `#[rustc_legacy_const_generics]` arguments (`Fx::call`: evaluated into const generic arguments).
+        let nargs = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).count() - 1;
+        if self.cx.legacy_const_generics(e[1]).is_some_and(|l| l.iter().all(|&p| p < nargs)) {
+            return Err(bail!());
+        }
         let mut vals = Vec::with_capacity(4);
         for c in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).skip(1) {
             vals.push(self.expr_t(c)?);
         }
+        self.args_covered(&vals)?;
         self.call_def(e[1], args, vals, ret)
+    }
+
+    /// `Fx::eval_args` makes an argument but the last a drop entry when it needs drop and the program unwinds: the walk
+    /// stops there.
+    fn args_covered(&mut self, vals: &[Sv]) -> B<()> {
+        if self.m.personality.is_some()
+            && vals.len() > 1
+            && vals[..vals.len() - 1].iter().any(|v| self.cx.needs_drop(v.t))
+        {
+            return Err(bail!());
+        }
+        Ok(())
     }
 
     /// Whether `call_def` of `def` takes a path the walk covers, as far as `def` alone tells (foreign fns, intrinsics

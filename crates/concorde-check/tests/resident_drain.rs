@@ -1,7 +1,8 @@
 //! The resident drain (`gpu::resident::drain_lane`, `chk_drain_lanes`): the twin against `Infer::drain`, and the GPU
 //! against the twin, on a hand-made type table that has every case of `Infer::step` (variables of each class, chains,
 //! const variables, the occurs check, aliases, `dyn`, fn pointers), on a lane that runs out of fuel, and on every drain
-//! of core's oracle selection. GPU tests run with `CONCORDE_CHECK_GPU=1` (first runs: `CONCORDE_GPU_MAX_MS=100`),
+//! of core's oracle selection. Parallel unification (`gpu::punify`, `chk_punify`): a drain it does not mark resolves
+//! every variable as `Infer::drain` does, on the same table and on every drain of core's selection. GPU tests run with `CONCORDE_CHECK_GPU=1` (first runs: `CONCORDE_GPU_MAX_MS=100`),
 //! serially (`--test-threads=1`); the selection needs `CONCORDE_CHECK_ORACLE` (see `tests/oracle.rs`).
 
 use concorde_check::gpu::census;
@@ -317,5 +318,164 @@ fn core_body(dir: std::path::PathBuf) {
         assert_eq!(t.gpu_drains, t.twin_drains);
         assert_eq!(t.gpu_differ, 0, "lanes where the GPU differs from the twin");
         assert!(t.gpu_done > 10_000, "only {} lanes finished on the GPU", t.gpu_done);
+    }
+}
+
+/// Every variable of `a` and `b` resolves to the same type.
+fn equivalent(tcx: &mut Tcx, a: &[u32], b: &[u32]) -> bool {
+    (0..a.len() as u32).all(|v| {
+        let x = tcx.infer(v, 0);
+        tcx.resolve_all(x, a) == tcx.resolve_all(x, b)
+    })
+}
+
+#[test]
+fn parallel_unification_matches_infer_drain() {
+    use concorde_check::gpu::punify::{PCaps, drain_par};
+    let (t, ivar, a, b) = sample();
+    let mut tcx = t.tcx();
+    // Body B alone has no mismatch: accepted, and equivalent to the sequential drain.
+    let pairs_b: Vec<(u32, u32, u32)> = b.iter().map(|&(x, y)| (x, y, 1)).collect();
+    let (seq_b, ..) = cpu_drain(&t, &ivar, &b);
+    let mut iv = ivar.clone();
+    let o = drain_par(&Tys { ents: &tcx.ents, pool: &tcx.pool }, &mut iv, &pairs_b, PCaps::DEFAULT);
+    assert!(o.marked.is_empty() || o.marked == vec![1], "{:?}", o.marked);
+    if o.marked.is_empty() {
+        assert!(equivalent(&mut tcx, &iv, &seq_b));
+    }
+    // Body A has mismatches of every kind: marked (its drain is redone on the CPU).
+    let pairs_a: Vec<(u32, u32, u32)> = a.iter().map(|&(x, y)| (x, y, 0)).collect();
+    let mut iv = ivar.clone();
+    let o = drain_par(&Tys { ents: &tcx.ents, pool: &tcx.pool }, &mut iv, &pairs_a, PCaps::DEFAULT);
+    assert_eq!(o.marked, vec![0]);
+    // A chain and a variable meeting two types: no mismatch, accepted.
+    let mut t2 = Table::new();
+    let v: Vec<u32> = (0..8).map(|i| t2.infer(i, 0)).collect();
+    let tup = t2.tuple(&[v[3], ty::BOOL]);
+    let tup2 = t2.tuple(&[ty::CHAR, v[4]]);
+    let mut ivar2 = vec![UNSET; 8];
+    ivar2[1] = v[2];
+    ivar2[2] = v[5];
+    let pairs = vec![(v[0], tup), (v[0], tup2), (v[1], v[6]), (v[7], v[1]), (v[6], ty::STR)];
+    let (seq, ..) = cpu_drain(&t2, &ivar2, &pairs);
+    let mut tcx2 = t2.tcx();
+    let mut iv = ivar2.clone();
+    let p: Vec<(u32, u32, u32)> = pairs.iter().map(|&(x, y)| (x, y, 0)).collect();
+    let o = drain_par(&Tys { ents: &tcx2.ents, pool: &tcx2.pool }, &mut iv, &p, PCaps::DEFAULT);
+    assert!(o.marked.is_empty(), "{:?}", o.marked);
+    assert!(equivalent(&mut tcx2, &iv, &seq));
+}
+
+#[test]
+fn gpu_parallel_unification_matches_infer_drain() {
+    use concorde_check::gpu::punify_metal::{PIn, PunifyGpu};
+    if !gpu_on() {
+        return;
+    }
+    let mut t2 = Table::new();
+    let v: Vec<u32> = (0..8).map(|i| t2.infer(i, 0)).collect();
+    let tup = t2.tuple(&[v[3], ty::BOOL]);
+    let tup2 = t2.tuple(&[ty::CHAR, v[4]]);
+    let mut ivar2 = vec![UNSET; 8];
+    ivar2[1] = v[2];
+    ivar2[2] = v[5];
+    let pairs = vec![(v[0], tup), (v[0], tup2), (v[1], v[6]), (v[7], v[1]), (v[6], ty::STR)];
+    let (seq, ..) = cpu_drain(&t2, &ivar2, &pairs);
+    let (t, ivar, a, b) = sample();
+    let mut tcx = t.tcx();
+    let mut g = PunifyGpu::new().expect("Metal");
+    g.set_types(&tcx.ents, &tcx.pool).unwrap();
+    // Variables 0..20 are body A's, 20..40 body B's.
+    let owner: Vec<u32> = (0..40).map(|v| (v >= 20) as u32).collect();
+    let ins = vec![
+        PIn {
+            ivar: ivar.clone(),
+            pairs: a.iter().map(|&(x, y)| (x, y, 0)).collect(),
+            owner: owner.clone(),
+            n_bodies: 2,
+        },
+        PIn {
+            ivar: ivar.clone(),
+            pairs: b.iter().map(|&(x, y)| (x, y, 1)).collect(),
+            owner: owner.clone(),
+            n_bodies: 2,
+        },
+    ];
+    let (res, ms, _, _) = g.run(&ins).unwrap();
+    println!("GPU {ms:.3} ms, redone {:?}", res.iter().map(|r| (r.redone, r.cpu)).collect::<Vec<_>>());
+    // Both bodies meet a mismatch: drained again sequentially on the GPU, so equal to the CPU's drain.
+    assert_eq!((res[0].redone, res[0].cpu), (1, false));
+    assert_eq!((res[1].redone, res[1].cpu), (1, false));
+    let (seq_a, ..) = cpu_drain(&t, &ivar, &a);
+    let (seq_b, ..) = cpu_drain(&t, &ivar, &b);
+    assert!(equivalent(&mut tcx, &res[0].ivar, &seq_a));
+    assert!(equivalent(&mut tcx, &res[1].ivar, &seq_b));
+    let mut tcx2 = t2.tcx();
+    g.set_types(&tcx2.ents, &tcx2.pool).unwrap();
+    let ins = vec![PIn {
+        ivar: ivar2.clone(),
+        pairs: pairs.iter().map(|&(x, y)| (x, y, 0)).collect(),
+        owner: vec![0; 8],
+        n_bodies: 1,
+    }];
+    let (res, ..) = g.run(&ins).unwrap();
+    assert_eq!((res[0].redone, res[0].cpu), (0, false));
+    assert!(equivalent(&mut tcx2, &res[0].ivar, &seq));
+}
+
+/// Every drain of core's oracle selection as parallel unification: every one it does not mark is equivalent to the
+/// sequential drain, and the typed results equal those of the sequential drains; with the GPU on, every drain also
+/// runs on the GPU and is compared the same way.
+#[test]
+fn parallel_drains_of_core_match() {
+    let Some(dir) = std::env::var_os("CONCORDE_CHECK_ORACLE").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: set CONCORDE_CHECK_ORACLE to a directory with core's typeck.txt and items.txt");
+        return;
+    };
+    if std::env::var_os("ECHK_PAR_DRAIN").is_none() {
+        eprintln!("skipping: the parallel drain is switched per process (run this test alone with ECHK_PAR_DRAIN=1)");
+        return;
+    }
+    // SAFETY: before any thread of this test reads the environment (the switches are read once, on first use).
+    unsafe {
+        std::env::set_var("ECHK_PAR_CHECK", "1");
+        if gpu_on() {
+            std::env::set_var("ECHK_PUNIFY_GPU", "all");
+        }
+    }
+    std::thread::Builder::new().stack_size(512 << 20).spawn(move || par_core_body(dir)).unwrap().join().unwrap();
+}
+
+fn par_core_body(dir: std::path::PathBuf) {
+    use concorde_check::gpu::{punify, punify_metal};
+    use concorde_check::{exec, oracle, prep};
+    use concorde_front::{Options, run as front};
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let strip = format!("{sysroot}/lib/rustlib/src/rust/");
+    let typeck = std::fs::read_to_string(dir.join("typeck.txt")).unwrap();
+    let items = std::fs::read_to_string(dir.join("items.txt")).unwrap().replace("library/core/src/../../", "library/");
+    let mut sel = oracle::select(&typeck, 400);
+    sel.retain(|x| !x.0.starts_with("core::core_arch::") && !x.0.starts_with("core::simd::"));
+    sel.sort();
+    let want: Vec<String> = sel.iter().map(|x| x.0.clone()).collect();
+    let mut opts = Options::new(format!("{sysroot}/lib/rustlib/src/rust/library"));
+    opts.lazy = false;
+    opts.bodies = true;
+    let mut world = front(&opts, std::time::Instant::now()).expect("front").into_world().expect("world");
+    let p = prep::prepare(&mut world, &[("core", items, strip.clone())], &[strip], &want).expect("prepare");
+    drop(world);
+    exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, 2, 4000, 64);
+    let t = punify::last();
+    println!("{} bodies: {t:?}", p.bodies.len());
+    assert!(t.drains > 1000, "only {} parallel drains", t.drains);
+    assert_eq!(t.differ, 0, "parallel drains that resolve a variable differently from the sequential drain");
+    assert!(t.checked + t.redone >= t.drains);
+    if std::env::var_os("ECHK_PUNIFY_GPU").is_some() {
+        let g = punify_metal::last();
+        println!("GPU: {g:?}");
+        assert_eq!(g.errors, 0);
+        assert_eq!(g.differ, 0, "drains where the GPU resolves a variable differently from the sequential drain");
+        assert!(g.compared > 1000, "only {} drains compared", g.compared);
     }
 }

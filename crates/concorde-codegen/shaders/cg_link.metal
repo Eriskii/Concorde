@@ -207,3 +207,36 @@ kernel void cg_reloc(
     file[dest] = uint(v & 0xFFFFFFFFul);
     file[dest + 1ul] = uint(v >> 32);
 }
+
+// Code offsets of the unwind tables (twin: `unwind::apply`): one thread per record {pos, kind | width << 8, x, y},
+// written at `L[LF_RO_OFF] + pos` after the image copy. `off(i)` is op i's word offset, the code's total for i == n_ops.
+// Kind 0: little-endian u32 = L[LF_TEXT_OFF] + 4 * off(x); kind 1: 4 * (off(x) - off(y)) as a uleb128 of exactly
+// `width` bytes. Byte stores (records are byte-aligned; no two write the same byte). Loops bounded by 4 and 8.
+kernel void cg_unwind(
+    device const uint4* rec    [[buffer(0)]],
+    device const uint*  op_off [[buffer(1)]],
+    device const uint*  total  [[buffer(2)]],
+    device const ulong* L      [[buffer(3)]],
+    device uchar*       file   [[buffer(4)]],
+    constant uint2&     n      [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n.x) return;
+    uint4 r = rec[gid];
+    ulong ox = (r.z < n.y) ? ulong(op_off[r.z]) : ulong(total[0]);
+    ulong dest = L[LF_RO_OFF] + ulong(r.x);
+    if ((r.y & 0xFFu) == 0u) {
+        uint v = uint(L[LF_TEXT_OFF] + 4ul * ox);
+        for (uint i = 0u; i < 4u; i++) {
+            file[dest + i] = uchar((v >> (8u * i)) & 0xFFu);
+        }
+    } else {
+        ulong oy = (r.w < n.y) ? ulong(op_off[r.w]) : ulong(total[0]);
+        ulong v = 4ul * (ox - oy);
+        uint w = min(r.y >> 8, 8u);
+        for (uint i = 0u; i < w; i++) {
+            uint b = uint((v >> (7ul * i)) & 0x7Ful);
+            file[dest + i] = uchar((i + 1u < w) ? (b | 0x80u) : b);
+        }
+    }
+}

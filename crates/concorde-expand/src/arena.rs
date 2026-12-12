@@ -91,9 +91,6 @@ impl Arena {
         Children { a: self, c: i + 1, end: self.end(i).min(self.len()) }
     }
     /// Does the node's payload hold a token index (rebased when a segment is merged)?
-    fn payload_is_token(&self, i: usize) -> bool {
-        Self::payload_is_token_of(self.head[i], self.payload[i])
-    }
     pub fn payload_is_token_of(head: u32, payload: u32) -> bool {
         match (head & 0xFFFF) as u16 {
             k::ABI | k::E_LIT | k::E_TUPLE_FIELD => payload != NONE,
@@ -103,17 +100,63 @@ impl Arena {
     }
     /// Appends `seg` (parsed from a token slice that starts at global token `tok_base`) and returns the index of
     /// its first node. Roots get `root_parent`.
-    pub fn append(&mut self, seg: &Arena, tok_base: u32, root_parent: u32) -> usize {
+    pub fn append(&mut self, seg: Seg<'_>, tok_base: u32, root_parent: u32) -> usize {
         let base = self.len() as u32;
         for i in 0..seg.len() {
+            let is_tok = Arena::payload_is_token_of(seg.head[i], seg.payload[i]);
             self.head.push(seg.head[i]);
             self.parent.push(if seg.parent[i] == NONE { root_parent } else { seg.parent[i] + base });
             self.size.push(seg.size[i]);
             self.tok_lo.push(seg.tok_lo[i] + tok_base);
             self.tok_hi.push(seg.tok_hi[i] + tok_base);
-            self.payload.push(if seg.payload_is_token(i) { seg.payload[i] + tok_base } else { seg.payload[i] });
+            self.payload.push(if is_tok { seg.payload[i] + tok_base } else { seg.payload[i] });
         }
         base as usize
+    }
+
+    /// The columns, borrowed.
+    pub fn seg(&self) -> Seg<'_> {
+        Seg {
+            head: &self.head,
+            parent: &self.parent,
+            size: &self.size,
+            tok_lo: &self.tok_lo,
+            tok_hi: &self.tok_hi,
+            payload: &self.payload,
+        }
+    }
+}
+
+/// The six columns of a run of nodes, borrowed from wherever they are (an `Arena`, a parser's own buffers).
+#[derive(Clone, Copy)]
+pub struct Seg<'a> {
+    pub head: &'a [u32],
+    pub parent: &'a [u32],
+    pub size: &'a [u32],
+    pub tok_lo: &'a [u32],
+    pub tok_hi: &'a [u32],
+    pub payload: &'a [u32],
+}
+
+impl Seg<'_> {
+    pub fn len(&self) -> usize {
+        self.head.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.head.is_empty()
+    }
+
+    /// A copy as an `Arena`.
+    pub fn to_arena(&self) -> Arena {
+        Arena {
+            head: self.head.to_vec(),
+            parent: self.parent.to_vec(),
+            size: self.size.to_vec(),
+            tok_lo: self.tok_lo.to_vec(),
+            tok_hi: self.tok_hi.to_vec(),
+            payload: self.payload.to_vec(),
+        }
     }
 }
 

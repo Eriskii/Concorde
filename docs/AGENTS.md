@@ -86,26 +86,32 @@ non-negotiable.
 
 - **Style:** match the surrounding code (naming, comment density, idiom). Run `cargo fmt` (repo `rustfmt.toml`) and
   keep clippy clean for the crates you touch.
+- **Functionality, not bytes (the user, 2026-12-12).** What must be preserved is behavior: the programs Concorde
+  builds behave like rustc's builds, and the test sets and the oracle do not get worse. Byte-identity with the
+  previous version is NOT a requirement: arenas, hashes, digests, layouts and executables may change when a change
+  needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
+  same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, hello identical,
-  oracle 10684 / 99.27% / semantic 401, digest b2edfc6552e09ce2):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, M4 9/9, M6 10/12 (unwinding; u05 and u11 need backtrace symbolization), hello identical,
+  oracle 10694 / 99.27% / semantic 401, digest b2edfc6552e09ce2):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,
-    and two builds are byte-identical.
+    and two builds of it by the same compiler are byte-identical (determinism).
   - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12, after body-local
-    check results): 10,684 compared, 99.27% exact, 401 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
-    checkout (`crates/concorde-oracle/mkstd.sh --check` rebuilds them in seconds):
+    check results): 10,684 compared, 99.27% exact, 401 semantic. These must not get worse. The dumps live in
+    `target/oracle/check-*` of the main checkout (`crates/concorde-oracle/mkstd.sh --check` rebuilds them in seconds):
     ```
     O=/Users/eris/Documents/Programming/Projects/Concorde/target/oracle
     cargo run --release -p concorde-check --example check -- --max-nodes 400 --limit 100000 --threads 8 \
       --oracle core=$O/check-core --oracle alloc=$O/check-alloc --oracle std=$O/check-std
     ```
   - **Front outputs**, when you touch the front: `cargo run --release -p concorde-front --example front_timing --
-    --bodies --digest` prints the same hashes before and after unless the change is meant to alter them (say so).
+    --bodies --digest` prints the same hashes before and after unless the change is meant to alter them. A changed
+    digest is fine when the change needs it: say why, and show the behavior is unchanged (gates, M4, oracle).
   - **Flat lowering** (`CONCORDE_FLAT=check`, gates.sh's `flat:` line), when you touch concorde-lower: every function
-    the flat path walks must equal the lowerer's ("0 different"; after the merges of 2026-12-12, 179 differ until agent
-    gpulower fixes them).
+    the flat path walks must equal the lowerer's ("0 different"). The walk (`concorde-lower/src/flat/build/`) mirrors
+    the lowerer's paths it covers: a change there either goes into the walk too or makes the walk stop at it.
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

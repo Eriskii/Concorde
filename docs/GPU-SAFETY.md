@@ -188,12 +188,13 @@ error instead of parsing (principle 6: an error naming the limit).
 ### concorde-codegen (GPU back end: opt-in)
 
 Not on the build path (the driver uses `CpuBackend`); tests and examples only. One command buffer per module:
-`cg_measure`, a scan, `cg_layout`, `cg_image_patch`, `cg_image_copy`, `cg_emit`, `cg_reloc`, `cg_sha_pages`. Every loop
-is bounded by a constant (at most 4, 6, 16, 64) or by the stencil table's largest stencil, except `cg_emit`'s
+`cg_measure`, a scan, `cg_layout`, `cg_image_patch`, `cg_image_copy`, `cg_emit`, `cg_reloc`, `cg_unwind` (2026-12-12: the
+unwind tables' code offsets, one thread per record, at most 4 or 8 byte stores, 12 steps each in the worst case),
+`cg_sha_pages`. Every loop is bounded by a constant (at most 4, 6, 8, 16, 64) or by the stencil table's largest stencil, except `cg_emit`'s
 `COPYN`/`MEMCPY` copy, which ran once per 8 bytes of `op.b` even after the offset left its field: it now stops there
 (at most 4,099 iterations, the twin too). `Backend::compile` computes the buffer's worst case from the module (per op
-the largest stencil's steps, the copies bounded by the file's size bound, image words, pages, relocations, the longest
-thread per stage) and fails, naming the limit, above `TARGET_MS` instead of submitting.
+the largest stencil's steps, the copies bounded by the file's size bound, image words, pages, relocations, unwind
+records, the longest thread per stage) and fails, naming the limit, above `TARGET_MS` instead of submitting.
 
 ### concorde-expand (GPU expander: opt-in, gated)
 

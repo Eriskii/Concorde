@@ -2,7 +2,10 @@
 //! in the attribute: `core_panic`, `std_panic`, `unreachable`).
 //!
 //! Handlers append their result tokens to the token buffer, like a transcriber. Builtins whose result is not
-//! tokens (`format_args!`) produce a dedicated node in the body pass instead; see `FORMAT.md`.
+//! tokens (`format_args!`) produce a dedicated node in the body pass instead; see `FORMAT.md`. All but the
+//! item-position ones (`items.rs`) only read the expander and record what they do in a `BuiltinPlan`
+//! (`plan_builtin`), which `Expander::apply_builtin` applies: so the calls of a round can be planned on the pool and
+//! applied in call order (`driver/calls.rs`).
 
 use crate::driver::Expander;
 use crate::tok::*;
@@ -13,7 +16,7 @@ mod items;
 mod lit;
 mod panics;
 pub mod types;
-pub use emit::{Emit, split_commas, unquote};
+pub use emit::{BuiltinPlan, Emit, PTok, split_commas, unquote};
 pub use format::FormatArgs;
 
 macro_rules! builtins {
@@ -68,13 +71,29 @@ pub struct Call {
 
 /// Expands a bang builtin of macro `m`: appends the result tokens to `ex.toks`.
 pub fn expand_builtin(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
+    if is_item(id) {
+        return items::expand(ex, m, id, call);
+    }
+    let mut p = BuiltinPlan::new(ex.hyg.ctx.len() as u32);
+    let r = plan_builtin(ex, m, id, call, &mut p);
+    ex.apply_builtin(&mut p);
+    r
+}
+
+/// The item-position builtins (`items.rs`): expanded in place, never planned.
+pub fn is_item(id: u32) -> bool {
+    matches!(id, BI_CFG_SELECT | BI_INCLUDE | BI_GLOBAL_ASM | BI_ASM | BI_NAKED_ASM)
+}
+
+/// Plans a bang builtin of macro `m` that is not an item-position one, for the context base `p.base`. On an error,
+/// `p` holds what the call did before it (applied all the same, as an expansion in place would have done it).
+pub fn plan_builtin(ex: &Expander, m: u32, id: u32, call: &Call, p: &mut BuiltinPlan) -> Result<(), String> {
     match id {
-        BI_CFG_SELECT | BI_INCLUDE | BI_GLOBAL_ASM | BI_ASM | BI_NAKED_ASM => items::expand(ex, m, id, call),
         BI_STRINGIFY | BI_CONCAT | BI_CFG | BI_LINE | BI_COLUMN | BI_FILE | BI_MODULE_PATH | BI_ENV | BI_OPTION_ENV
-        | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR => lit::expand(ex, m, id, call),
-        BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => format::expand(ex, m, id, call),
-        BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, m, id, call),
-        BI_PATTERN_TYPE => types::expand(ex, m, id, call),
+        | BI_INCLUDE_STR | BI_INCLUDE_BYTES | BI_CONCAT_IDENTS | BI_COMPILE_ERROR => lit::expand(ex, p, m, id, call),
+        BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => format::expand(ex, p, m, id, call),
+        BI_CORE_PANIC | BI_STD_PANIC | BI_UNREACHABLE | BI_ASSERT => panics::expand(ex, p, m, id, call),
+        BI_PATTERN_TYPE => types::expand(ex, p, m, id, call),
         _ => Err(format!("builtin macro `{}` is not implemented yet", builtin_name(id))),
     }
 }

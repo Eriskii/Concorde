@@ -64,6 +64,8 @@ impl Fx<'_, '_, '_> {
     fn promoted_place(&mut self, v: V, t: u32) -> R<Pl> {
         let tl = self.tl(t)?;
         let off = self.b.m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(1) as usize);
+        let f = self.cx.cur_fn;
+        self.cx.log_item(off, tl.size.max(1) as usize, tl.align.max(1) as usize, crate::merge::ik::OWNED, f);
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
         let pl = Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None };

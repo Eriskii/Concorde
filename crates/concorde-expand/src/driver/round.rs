@@ -248,20 +248,7 @@ impl Expander {
         st.rules_ms += (rules_end - tr).as_secs_f64() * 1e3;
         drop(span);
         let span = trace::span("expand: builtins");
-        for (node, m, call) in cpu_jobs {
-            let start = self.toks.len();
-            match self.expand_call(m, &call, None, true) {
-                Ok(arm) => {
-                    outs.push(self.out_of(start, node, m, arm));
-                    st.invocations += 1;
-                }
-                Err(msg) => {
-                    self.truncate_toks(start);
-                    self.diags.push(Diag { node, msg });
-                    st.failed += 1;
-                }
-            }
-        }
+        self.builtins_planned(&cpu_jobs, &mut outs, &mut st);
         let td = std::time::Instant::now();
         st.builtin_ms = (td - rules_end).as_secs_f64() * 1e3;
         drop(span);
@@ -303,7 +290,7 @@ impl Expander {
 
         let t2 = std::time::Instant::now();
         let span = trace::span("expand: append");
-        let base = self.append_parsed(&parsed.arena, round_lo as u32, NONE);
+        let base = self.append_parsed(parsed.arena.seg(), round_lo as u32, NONE);
         drop(span);
         let span = trace::span("expand: link outputs");
         st.nodes = parsed.arena.len();

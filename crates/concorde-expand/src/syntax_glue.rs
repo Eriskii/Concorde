@@ -5,7 +5,7 @@
 //! uses it to find unit boundaries).
 
 use crate::arena::Arena;
-use crate::parse::{FragParser, Parsed, SynError};
+use crate::parse::{FragParser, Parsed, ParsedArena, SynError};
 use crate::tok::Toks;
 use concorde_syntax::cpu::{CpuOptions, CpuParser, Pool, Tokens};
 
@@ -112,19 +112,10 @@ impl Syn {
         if deep {
             out = self.parser.parse_all_bodies(pool, &toks, out, &opts)?.0;
         }
-        let a = &out.ast;
-        let n = a.n_nodes;
-        let arena = Arena {
-            head: a.head.as_slice()[..n].to_vec(),
-            parent: a.parent.as_slice()[..n].to_vec(),
-            size: a.size.as_slice()[..n].to_vec(),
-            tok_lo: a.tok_lo.as_slice()[..n].to_vec(),
-            tok_hi: a.tok_hi.as_slice()[..n].to_vec(),
-            payload: a.payload.as_slice()[..n].to_vec(),
-        };
         let errors =
             out.errors.iter().map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() }).collect();
-        Ok(Parsed { arena, errors })
+        // The nodes stay in the parser's buffers: the caller copies them once, into the expander's arena.
+        Ok(Parsed { arena: ParsedArena::Cpu(Box::new(out)), errors })
     }
 }
 
@@ -203,7 +194,7 @@ impl<'a> GpuSyn<'a> {
         let empty =
             Arena { head: vec![], parent: vec![], size: vec![], tok_lo: vec![], tok_hi: vec![], payload: vec![] };
         if kind.is_empty() || starts.is_empty() {
-            return Ok(Parsed { arena: empty, errors: vec![] });
+            return Ok(Parsed { arena: ParsedArena::Vecs(empty), errors: vec![] });
         }
         let inp = concorde_syntax::frags::FragInput { kind, flags, aux, starts, entries, deep };
         let scratch = if deep { self.scratch.take() } else { None };
@@ -235,7 +226,7 @@ pub fn parsed_of(res: &concorde_syntax::parse::ParseResult) -> Parsed {
     let arena = Arena { head: next(), parent: next(), size: next(), tok_lo: next(), tok_hi: next(), payload: next() };
     let errors =
         res.errors.iter().map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() }).collect();
-    Parsed { arena, errors }
+    Parsed { arena: ParsedArena::Vecs(arena), errors }
 }
 
 impl FragParser for GpuSyn<'_> {

@@ -291,11 +291,9 @@ impl Fx<'_, '_, '_> {
                     None => V::Sc(a, TY_PTR),
                 })
             }
-            // Phase-1 panics abort the process, so nothing ever unwinds into this: run `try_fn(data)`, return 0.
             "catch_unwind" => {
-                let (f, d) = (sc(self, 0)?, sc(self, 1)?);
-                self.b.call_ind(f, &[(TY_PTR, d)], None);
-                Ok(V::Sc(self.konst(TY_I32, 0), TY_I32))
+                let (f, d, c) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
+                Ok(V::Sc(self.catch_unwind(f, d, c), TY_I32))
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("ptr_offset_from")?;

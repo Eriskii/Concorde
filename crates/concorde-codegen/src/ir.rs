@@ -8,6 +8,10 @@ use crate::opcodes::*;
 
 include!(concat!(env!("OUT_DIR"), "/stencil_meta.rs"));
 
+/// The landing pad of a call op (`Call`, `CallInd`, `CallExt`) is in its `b`: block id + 1, 0 for none; this bit marks a
+/// catching landing pad (`catch_unwind`) rather than a cleanup (`IR.md`, "Unwinding").
+pub const LPAD_CATCH: u32 = 1 << 31;
+
 /// One IR operation, 16 bytes. `d`, `a`, `b` meanings per opcode are documented in `IR.md`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -77,6 +81,9 @@ pub struct ModuleBuf {
     pub tlvs: Vec<Tlv>,
     pub tdata: Vec<u8>,
     pub tbss_len: u32,
+    /// The personality routine of the landing pads (`set_personality`) and the data offset of the pointer to it; a
+    /// module with one gets `__unwind_info` and LSDAs.
+    pub personality: Option<(FuncId, u32)>,
 }
 
 impl ModuleBuf {
@@ -97,18 +104,14 @@ impl ModuleBuf {
             tlvs: Vec::new(),
             tdata: Vec::new(),
             tbss_len: 0,
+            personality: None,
         })
     }
 
     #[inline]
     pub fn push(&mut self, op: Op) {
         assert!(self.n_ops < self.ops.len(), "IR op capacity ({}) exceeded", self.ops.len());
-        let bound = match op.code {
-            OP_CONST => 5,
-            OP_COPYN | OP_MEMCPY => 2 + 2 * copy_chunks(op.b),
-            c => MAX_WORDS[c as usize] as u32,
-        };
-        self.bound_words += bound as u64;
+        self.bound_words += op_bound(&op) as u64;
         self.ops.as_mut_slice()[self.n_ops] = op;
         self.n_ops += 1;
     }
@@ -196,6 +199,24 @@ impl ModuleBuf {
 
     pub fn ops(&self) -> &[Op] {
         &self.ops.as_slice()[..self.n_ops]
+    }
+
+    /// Makes `f` (a C-ABI function of this module: std's `rust_eh_personality`) the personality routine of every
+    /// landing pad: the executable gets `__unwind_info` and an LSDA per function with landing pads, and a pointer to `f`
+    /// in `__DATA` for the unwind table's personality array.
+    pub fn set_personality(&mut self, f: FuncId) {
+        let at = self.add_data(&[0; 8], 8);
+        self.add_reloc(at, RelocTarget::Func(f), 0);
+        self.personality = Some((f, at));
+    }
+}
+
+/// Upper bound on the words op `op` emits (`bound_words`).
+pub fn op_bound(op: &Op) -> u32 {
+    match op.code {
+        OP_CONST => 5,
+        OP_COPYN | OP_MEMCPY => 2 + 2 * copy_chunks(op.b),
+        c => MAX_WORDS[c as usize] as u32,
     }
 }
 

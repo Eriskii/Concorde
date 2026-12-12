@@ -22,7 +22,8 @@ impl Fx<'_, '_, '_> {
             let flag = self.flag_slot();
             self.lflag.insert(node, flag);
             self.declare_parts(node, flag);
-            self.scopes.last_mut().unwrap().push(DropEnt { pl, ty, flag });
+            let e = self.new_ent(pl, ty, flag);
+            self.scopes.last_mut().unwrap().push(e);
         }
         Ok(pl)
     }
@@ -148,7 +149,7 @@ impl Fx<'_, '_, '_> {
             && let Some(v) = self.root_local(lhs)
             && let Some(&flag) = self.lflag.get(&v)
         {
-            return self.drop_ent(DropEnt { pl, ty, flag });
+            return self.drop_ent(DropEnt { pl, ty, flag, seq: 0 });
         }
         if let Some((v, mut path)) = self.move_path(lhs)
             && !path.is_empty()
@@ -167,7 +168,7 @@ impl Fx<'_, '_, '_> {
         let flag = self.flag_slot();
         let one = self.konst(TY_I8, 1);
         self.b.copy(TY_I8, flag, one);
-        let e = DropEnt { pl, ty, flag };
+        let e = self.new_ent(pl, ty, flag);
         if self.extending {
             self.scopes.last_mut().unwrap().push(e);
         } else {
@@ -221,8 +222,8 @@ impl Fx<'_, '_, '_> {
         let f = self.cx.func_id(self.b.m, Key { kind: kind::DROP, def: ty, args: vec![] });
         let a = self.addr(pl);
         match pl.meta {
-            Some(m) => self.b.call(f, &[(TY_PTR, a), (TY_I64, m)], None),
-            None => self.b.call(f, &[(TY_PTR, a)], None),
+            Some(m) => self.with_pad(|b| b.call(f, &[(TY_PTR, a), (TY_I64, m)], None)),
+            None => self.with_pad(|b| b.call(f, &[(TY_PTR, a)], None)),
         };
         Ok(())
     }
@@ -258,8 +259,53 @@ impl Fx<'_, '_, '_> {
             let (ip, it) = self.box_deref(pl, t)?;
             self.drop_value(ip, it)?;
         }
+        // When the program unwinds, a panic in `Drop::drop` or in a field's drop still drops the fields after it
+        // (rustc's drop elaboration): while they are dropped in order, each is a drop entry behind a flag.
+        if self.unwinds
+            && let Some(fields) = self.fields_to_drop(pl, t)?
+            && (fields.len() > 1 || (!fields.is_empty() && self.cx.has_drop_impl(t)))
+        {
+            self.push_scope();
+            for &(fp, ft) in fields.iter().rev() {
+                let flag = self.flag_slot();
+                let one = self.konst(TY_I8, 1);
+                self.b.copy(TY_I8, flag, one);
+                let e = self.new_ent(fp, ft, flag);
+                self.scopes.last_mut().unwrap().push(e);
+            }
+            self.drop_impl(pl, t)?;
+            let ents = self.scopes.last().unwrap().clone();
+            for e in ents.iter().rev() {
+                self.drop_ent(*e)?;
+            }
+            self.scopes.pop();
+            return Ok(());
+        }
         self.drop_impl(pl, t)?;
         self.drop_field_values(pl, t)
+    }
+
+    /// The fields of a struct (one variant), tuple or closure value at `pl` that need drop, in declaration order.
+    fn fields_to_drop(&mut self, pl: Pl, t: u32) -> R<Option<Vec<(Pl, u32)>>> {
+        let fs = match self.cx.kind_of(t) {
+            Kind::Adt(a) if a.variants.len() == 1 => {
+                if matches!(self.tl(t)?.l.variants, Variants::Multiple { .. }) {
+                    return Ok(None);
+                }
+                a.variants[0].clone()
+            }
+            Kind::Tuple(v) | Kind::Closure(v) => v,
+            _ => return Ok(None),
+        };
+        let mut out = vec![];
+        for (fi, ft) in fs.into_iter().enumerate() {
+            if self.cx.needs_drop(ft) {
+                let fp = self.field_pl(pl, t, 0, fi)?;
+                let fp = if self.cx.is_unsized(ft) { Pl { meta: pl.meta, ..fp } } else { fp };
+                out.push((fp, ft));
+            }
+        }
+        Ok(Some(out))
     }
 
     /// Calls `<t as Drop>::drop` on the value at `pl`, if `t` implements `Drop`.
@@ -273,8 +319,8 @@ impl Fx<'_, '_, '_> {
             let f = self.cx.func_id(self.b.m, Key::item(def, args));
             let a = self.addr(pl);
             match pl.meta {
-                Some(mm) => self.b.call(f, &[(TY_PTR, a), (TY_I64, mm)], None),
-                None => self.b.call(f, &[(TY_PTR, a)], None),
+                Some(mm) => self.with_pad(|b| b.call(f, &[(TY_PTR, a), (TY_I64, mm)], None)),
+                None => self.with_pad(|b| b.call(f, &[(TY_PTR, a)], None)),
             };
         }
         Ok(())
@@ -331,7 +377,7 @@ impl Fx<'_, '_, '_> {
                 let skip = self.b.new_block();
                 self.b.jmp_cmp(OP_JMP_EQ, TY_I64, f, z, skip);
                 let a = self.addr(pl);
-                self.b.call_ind(f, &[(TY_PTR, a)], None);
+                self.with_pad(|b| b.call_ind(f, &[(TY_PTR, a)], None));
                 self.enter(skip);
             }
             _ => {}
@@ -349,16 +395,39 @@ impl Fx<'_, '_, '_> {
         let z = self.konst(TY_I64, 0);
         self.b.copy(TY_I64, i, z);
         let one = self.konst(TY_I64, 1);
+        // When the program unwinds, a panic in an element's drop still drops the elements after it: the rest (a slice
+        // behind a flag) is a drop entry while the loop runs.
+        let rest = if self.unwinds {
+            let (rp, rn) = (self.b.slot(TY_PTR), self.b.slot(TY_I64));
+            let flag = self.flag_slot();
+            let on = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, flag, on);
+            let st = self.cx.tcx().mk(concorde_ty::consts::tk::SLICE, e, 0);
+            self.push_scope();
+            let ent = self.new_ent(Pl { b: crate::fx::Base::Ptr(rp), off: 0, meta: Some(rn) }, st, flag);
+            self.scopes.last_mut().unwrap().push(ent);
+            Some((rp, rn))
+        } else {
+            None
+        };
         let (head, body, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
         self.enter(head);
         self.b.jmp_cmp(OP_JMP_ULT, TY_I64, i, len, body);
         self.goto(done);
         self.b.place(body);
         let p = self.scaled_ptr(base, i, size);
+        if let Some((rp, rn)) = rest {
+            self.b.imm(OP_ADDI, TY_I64, rp, p, size);
+            self.b.bin(OP_SUB, TY_I64, rn, len, i);
+            self.b.bin(OP_SUB, TY_I64, rn, rn, one);
+        }
         self.drop_value(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }, e)?;
         self.b.bin(OP_ADD, TY_I64, i, i, one);
         self.goto(head);
         self.b.place(done);
+        if rest.is_some() {
+            self.scopes.pop();
+        }
         Ok(())
     }
 }

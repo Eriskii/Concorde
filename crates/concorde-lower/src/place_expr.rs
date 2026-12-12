@@ -52,13 +52,15 @@ impl Fx<'_, '_, '_> {
                     let (pl, t) = self.into_place(st)?;
                     return self.box_deref(pl, t);
                 }
-                let (v, t) = self.state_value(st, Some(op))?;
                 if let Some(pt) = self.cx.pointee(t) {
+                    let (v, t) = self.state_value(st, Some(op))?;
                     let (d, m) = self.ptr_parts(v, t)?;
                     return Ok((Pl { b: Base::Ptr(d), off: 0, meta: m }, pt));
                 }
-                let tl = self.tl(t)?;
-                let pl = self.v_place(v, &tl);
+                // `Deref::deref(&op)`: a place is borrowed where it is (`*guard` leaves the guard in its local), a value
+                // becomes a temporary that is dropped with the statement's (`match *LOCK.read().unwrap()` releases the
+                // lock: it leaked, and std's `set_hook` after a caught panic waited for it forever).
+                let (pl, t) = self.into_place(st)?;
                 let (target, p2) = self.overloaded_deref(pl, t, false)?;
                 Ok((p2, target))
             }
@@ -191,8 +193,13 @@ impl Fx<'_, '_, '_> {
     pub fn static_place(&mut self, def: u32) -> R<(Pl, u32)> {
         let t = self.cx.static_ty(def)?;
         let off = self.cx.static_data(self.b.m, def, t)?;
-        let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, false, off);
+        let p = if off & crate::item::TLV != 0 {
+            self.b.tls_addr(off & !crate::item::TLV)
+        } else {
+            let p = self.tmp(TY_PTR);
+            self.b.global_addr(p, false, off);
+            p
+        };
         Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, t))
     }
 

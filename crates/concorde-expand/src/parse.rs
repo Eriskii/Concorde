@@ -1,6 +1,6 @@
 //! What the driver needs from a parser: token ranges in, an arena out. `syntax_glue` implements it with concorde-syntax.
 
-use crate::arena::Arena;
+use crate::arena::{Arena, Seg};
 use crate::tok::Toks;
 
 #[derive(Clone, Debug)]
@@ -13,8 +13,51 @@ pub struct SynError {
 }
 
 pub struct Parsed {
-    pub arena: Arena,
+    pub arena: ParsedArena,
     pub errors: Vec<SynError>,
+}
+
+/// A parse's nodes: in vectors, or where the CPU parser left them (read in place; its buffers go back to the
+/// parser's recycling when this is dropped).
+pub enum ParsedArena {
+    Vecs(Arena),
+    Cpu(Box<concorde_syntax::cpu::CpuSyntax>),
+}
+
+impl ParsedArena {
+    /// The nodes' columns.
+    pub fn seg(&self) -> Seg<'_> {
+        match self {
+            ParsedArena::Vecs(a) => a.seg(),
+            ParsedArena::Cpu(c) => {
+                let (a, n) = (&c.ast, c.ast.n_nodes);
+                Seg {
+                    head: &a.head.as_slice()[..n],
+                    parent: &a.parent.as_slice()[..n],
+                    size: &a.size.as_slice()[..n],
+                    tok_lo: &a.tok_lo.as_slice()[..n],
+                    tok_hi: &a.tok_hi.as_slice()[..n],
+                    payload: &a.payload.as_slice()[..n],
+                }
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.seg().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The nodes as an `Arena` (a copy unless they are in vectors already).
+    pub fn into_arena(self) -> Arena {
+        match self {
+            ParsedArena::Vecs(a) => a,
+            ParsedArena::Cpu(_) => self.seg().to_arena(),
+        }
+    }
 }
 
 /// Entry points of `FragParser::parse_fragments`: the numbers of `concorde_syntax::isa::ENTRY_*` (checked against them

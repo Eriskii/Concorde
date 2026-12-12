@@ -7,6 +7,9 @@ use super::tcx::FxMap;
 use crate::consts::{pk, ty};
 use concorde_resolve::consts::dk;
 
+/// The deepest self type (in projections) whose item bounds `add_item_bounds_seen` elaborates.
+const MAX_BOUND_DEPTH: u32 = 4;
+
 impl Solver<'_> {
     /// The param env of `def`: its own and its generics parents' where-clauses and bounds, elaborated.
     pub fn env_of_def(&mut self, def: u32) -> u32 {
@@ -88,6 +91,17 @@ impl Solver<'_> {
         clauses
     }
 
+    /// How many projections nest in `t`'s self-type chain (`<<F as Float>::Int as DInt>::H`: 2), at most 64.
+    fn proj_depth(&self, t: u32) -> u32 {
+        let (mut s, mut d) = (t, 0);
+        while d < 64 && s != 0 && s & crate::consts::CONST_TAG == 0 && self.tcx.kind(s) == crate::consts::tk::ALIAS_PROJ
+        {
+            d += 1;
+            s = self.tcx.list(self.tcx.ent(s)[2]).first().copied().unwrap_or(0);
+        }
+        d
+    }
+
     /// Whether `t` is a type parameter or a projection whose self type is (transitively) one.
     fn rooted_at_param(&self, t: u32) -> bool {
         let mut s = t;
@@ -142,6 +156,14 @@ impl Solver<'_> {
             };
             i += 1;
             let targs = self.tcx.list(args).to_vec();
+            // Item bounds nest without end (`<X as DInt>::H: HInt<D = X>` gives `<<X as DInt>::H as HInt>::D: DInt`,
+            // whose `H` is again `HInt`, ...; `Try::Residual` and `Residual::TryType` likewise). rustc reads an
+            // alias's item bounds when a goal is about that alias; here they are elaborated ahead, to a nesting of
+            // `MAX_BOUND_DEPTH` projections in the self type. (Deeper ones made envs of 600 clauses whose deepest
+            // self types the rooted-at-parameter test no longer saw through, so they matched any projection.)
+            if self.proj_depth(targs.first().copied().unwrap_or(0)) >= MAX_BOUND_DEPTH {
+                continue;
+            }
             for a in self.w.trait_tys.get(&trait_def).cloned().unwrap_or_default() {
                 for pr in self.w.preds_of(a).to_vec() {
                     if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {

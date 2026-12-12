@@ -222,6 +222,10 @@ impl Chk<'_> {
                 let d = res::payload(r);
                 if self.w.kind(d) == dk::IMPL {
                     self.w.ty_of[d as usize]
+                } else if matches!(self.w.kind(d), dk::STRUCT | dk::ENUM | dk::UNION) {
+                    // `Self` in the type's own definition: the type over its own parameters.
+                    let args = self.identity_args(d);
+                    self.adt(d, &args)
                 } else {
                     self.unsupported(bi, "Self of an ADT definition");
                     ty::ERROR

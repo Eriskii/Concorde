@@ -117,6 +117,13 @@ impl Chk<'_> {
             res::PRIM => crate::lower_ty::prim_ty(res::payload(r)),
             res::SELF_TY_PARAM => ty::SELF_PARAM,
             res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => self.w.ty_of[res::payload(r) as usize],
+            // `Self` in a struct, enum or union definition (`[u8; Self::MAX_DIGITS]` in a field type): the type
+            // itself over its own parameters.
+            res::SELF_TY_ALIAS if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
+                let d = res::payload(r);
+                let args = self.identity_args(d);
+                self.adt(d, &args)
+            }
             res::DEF => {
                 let d = res::payload(r);
                 match self.w.kind(d) {

@@ -215,6 +215,10 @@ impl Lexer {
         file_start: &[u32],
         limits: LexLimits,
     ) -> Result<Run<'a>, String> {
+        // Not bounded in GPU time (docs/GPU-SAFETY.md: per-thread work grows with a file's length and an identifier's;
+        // one 300 KB line took 151 ms in one command buffer): runs only with CONCORDE_GPU_UNBOUNDED=1. The loader and
+        // the test harnesses lex on the CPU (`cpu::CpuLexer`, the twin).
+        concorde_gpu::safety::unbounded("the GPU lexer (lex_main, lex_intern_insert)")?;
         if file_start.is_empty() || file_start.windows(2).any(|w| w[0] > w[1]) {
             return Err("file_start must be non-empty and non-decreasing".into());
         }

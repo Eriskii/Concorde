@@ -264,6 +264,8 @@ pub struct Chk<'w> {
     pub coerce_to: FxMap<u32, u32>,
     /// The round census of this chunk (`gpu::census`, `ECHK_CENSUS=1`).
     pub census: Option<Box<crate::gpu::census::ChunkCensus>>,
+    /// The interner's length when the chunk started: the types the chunk made have ids from here on.
+    pub ents0: u32,
 }
 
 impl<'w> Chk<'w> {

@@ -197,7 +197,7 @@ pub struct TypedRun {
 
 /// Expressions and patterns (the nodes the oracle comparison reads), except the path naming the struct or variant of
 /// a struct expression or a tuple-struct / struct pattern, which has no type of its own (rustc records none).
-fn typed_node(b: &Body, n: u32) -> bool {
+pub(crate) fn typed_node(b: &Body, n: u32) -> bool {
     use crate::ast::k;
     if !crate::compare::comparable(b, n) {
         return false;
@@ -250,14 +250,15 @@ pub(crate) struct Part {
 /// The typed results of a checked chunk, with their verdicts and the delta of new types (`chk.s` holds the types).
 /// `pre`: the chunk's node types as `gpu::resolve` resolved them.
 pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base, pre: Option<&crate::gpu::resolve::Pre>) -> Part {
-    let mut typed = {
+    let (mut typed, verdicts) = {
         let _p = prof::span(sp::TYPED);
-        chk.typed_with(false, pre)
+        chk.typed_with_verdicts(false, pre)
     };
-    let verdicts: Vec<Verdict> = {
-        let _p = prof::span(sp::VERDICT);
-        typed.iter().zip(&chk.bodies).map(|(tb, b)| verdict(&chk.s.tcx, tb, b)).collect()
-    };
+    if cfg!(debug_assertions) {
+        for ((tb, b), v) in typed.iter().zip(&chk.bodies).zip(&verdicts) {
+            debug_assert_eq!(&verdict(&chk.s.tcx, tb, b), v);
+        }
+    }
     let _p = prof::span(sp::EXPORT);
     let mut ex = Export::new(&chk.s.tcx, base);
     ex.closure_min = chk.w.defs.len() as u32;

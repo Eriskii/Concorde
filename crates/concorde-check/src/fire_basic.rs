@@ -430,11 +430,12 @@ impl Chk<'_> {
         if self.head(args[0]).is_none() {
             return Fire::Wait;
         }
-        let fp = self.fingerprint(&args);
+        let ra = self.resolved(&args);
+        let fp = Self::hash_resolved(&ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
-        match self.solve_proj(bi, e[1], &args) {
+        match self.solve_proj_resolved(bi, e[1], &ra) {
             Ok(term) => {
                 // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
                 // rigid one (the alias itself) is the answer.

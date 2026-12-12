@@ -15,7 +15,9 @@ impl Chk<'_> {
         if self.is_unresolved_var(args[0]) {
             return Fire::Wait;
         }
-        let fp = self.fingerprint(&args);
+        // The resolved arguments are those the solver gets below (nothing in between binds a variable).
+        let ra = self.resolved(&args);
+        let fp = Self::hash_resolved(&ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
@@ -52,7 +54,7 @@ impl Chk<'_> {
         let sh = self.shallow(args[0]);
         let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].contains(&p.a);
         self.use_eval = fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF);
-        let st = self.solve_trait(bi, p.a, &args, true);
+        let st = self.solve_trait_resolved(bi, p.a, &ra, true);
         self.use_eval = false;
         if crate::dbg::on(crate::dbg::OBL) {
             eprintln!("  -> {st:?}");

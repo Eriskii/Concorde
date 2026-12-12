@@ -128,6 +128,12 @@ impl Fx<'_, '_, '_> {
             }
             k::E_UNARY if self.fl(n) & 3 == k::U_DEREF => {
                 let c = self.kids(n)[0];
+                // An overloaded deref (`*ctx.sections` of an `Arc`) is a call on the place below it, not a projection
+                // a capture can hold: the chain ends there.
+                let ct = self.ety(c).ok()?;
+                if self.cx.pointee(ct).is_none() && self.cx.box_inner(ct).is_none() {
+                    return None;
+                }
                 let (v, mut p) = self.chain_of_named(c)?;
                 p.push(PK::Deref);
                 Some((v, p))

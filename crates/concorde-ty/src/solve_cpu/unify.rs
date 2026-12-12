@@ -116,15 +116,36 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
 /// `<Self as Iterator>::Item` with `I::Item`, and made `Self::Item: Iterator` hold. (A projection against another type
 /// still matches: the clauses are not normalized, `<Iter<'a, T> as Iterator>::Item` is `&'a T`.)
 pub fn clause_matches(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState) -> bool {
+    clause_matches_at(tcx, clause, goal, st, 0)
+}
+
+/// `clause_matches`, at a nesting `depth` of projection arguments compared (bounded: past 8 the pair is assumed equal).
+fn clause_matches_at(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState, depth: u32) -> bool {
     unify_args(tcx, clause, goal, st, true)
         && st.deferred.iter().all(|&(a, b, _)| {
             let (ea, eb) = (tcx.ent(a), tcx.ent(b));
             match (ea[0], eb[0]) {
                 (tk::PARAM, tk::ALIAS_PROJ) | (tk::ALIAS_PROJ, tk::PARAM) => false,
-                // Two projections of different items on type parameters are different rigid types.
+                // Two projections of different items rooted at type parameters (`<F as Float>::Int`,
+                // `<<F as HFloat>::D as DFloat>::H`) are different rigid types; of one item, they are equal when
+                // their arguments are (`<F::Int as HInt>::D` is not `<<<F::Int as HInt>::D as DInt>::H as HInt>::D`).
                 (tk::ALIAS_PROJ, tk::ALIAS_PROJ) => {
-                    let on_param = |e: [u32; 4]| tcx.list(e[2]).first().is_some_and(|&s| tcx.kind(s) == tk::PARAM);
-                    ea[1] == eb[1] || !(on_param(ea) && on_param(eb))
+                    let on_param = |e: [u32; 4]| {
+                        let mut s = tcx.list(e[2]).first().copied().unwrap_or(0);
+                        for _ in 0..16 {
+                            if s == 0 || s & crate::consts::CONST_TAG != 0 || tcx.kind(s) != tk::ALIAS_PROJ {
+                                break;
+                            }
+                            s = tcx.list(tcx.ent(s)[2]).first().copied().unwrap_or(0);
+                        }
+                        s != 0 && s & crate::consts::CONST_TAG == 0 && tcx.kind(s) == tk::PARAM
+                    };
+                    if !(on_param(ea) && on_param(eb)) {
+                        return true;
+                    }
+                    ea[1] == eb[1]
+                        && (depth >= 8
+                            || clause_matches_at(tcx, tcx.list(ea[2]), tcx.list(eb[2]), &mut UState::new(0), depth + 1))
                 }
                 _ => true,
             }

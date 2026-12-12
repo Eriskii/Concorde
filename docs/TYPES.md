@@ -514,6 +514,38 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
 
    Oracle after 36-38: 10,694 compared (10 more: fewer unsupported), 99.27% exact, 401 semantic.
 
+36. **Type-relative items** (`fire_path.rs`, `pathrel_on`): a trait the type is proven to implement wins over one it
+   may implement (`F::Int::ONE`); an alias prefix keeps its written arguments and stays rigid when its projection
+   does not normalize; on a type parameter, the trait's arguments are those of its where-clause
+   (`env_trait_args`: `Self::INDEX` in `trait Swizzle<const N: usize>`); `Self` in a struct, enum or union definition
+   is the type over its own parameters (`[u8; Self::MAX_DIGITS]`). A trait's const named through the trait
+   (`MinInt::ZERO`, `gen_misc.rs`) is a trait item with `Self` inferred; `Self::CONST` inside the trait keeps its own
+   parameters.
+37. **A selection binds const variables** (`fire.rs`, `bind_consts`): the solver matches const variables without
+   binding them, so an `Ok` selection unifies the goal arguments that hold one with the selected impl's (or clause's)
+   trait ref (`R: Sw<?N>` with `impl Sw<3> for R`; `Simd<i16, N>: Shr<Simd<i16, ?M>>`).
+38. **Qualified paths take defaults** (`qpath.rs`; `complete_args` finds a default by the parameter's index):
+   `<Path as PartialEq>::eq` is `PartialEq<Path>`.
+39. **Casts that are coercions** (`fire_basic.rs`, `fire_cast`): `&mut x as *mut _` gives `_` the pointee.
+   **Reference to raw slice pointer** (`fire_coerce`): `&mut []` to `*mut [T]` unsizes; raw pointers unsize to
+   `dyn` and slices and wait for their source (`Box::into_raw(Box::new(s))` as `*mut dyn Any` had made `Box::new`'s
+   `T` the `dyn`). **An assignment's value waits for its place's type** (`genr.rs`, `E_ASSIGN`, coercion code 1).
+40. **Try blocks** (`genr_ctl.rs`): a `?` inside returns its residual into the block (`try_target_of`), a block
+   without a tail has the value `()`. Lifetime bounds in body types are not expressions (`genr.rs`).
+41. **Body array lengths** (`lower_ty.rs`): `[i16; { 4 * 3 }]` in a body type is an anonymous const of the body, a
+   `usize`, as a repeat count is. In item types and impl headers (`prep/anon.rs`), a length that is an integer
+   expression of literals is its value (`concorde_ty::const_expr`): `array_impl_default!`'s `(32 - 1) - 1`.
+42. **Solver** (`solve_cpu`): param envs elaborate the associated-type bindings of supertraits (`trait Int:
+   BitAnd<Output = Self>`), and of item bounds rooted at a type parameter; item bounds are elaborated to a self type
+   of 4 nested projections (`env.rs`, `MAX_BOUND_DEPTH`; the `DInt`/`HInt` and `Try`/`Residual` chains filled envs
+   to 600 clauses); two projections rooted at type parameters are equal only for one item and equal arguments
+   (`unify.rs`, `clause_matches`).
+
+43. **Unstable methods lose to stable ones** (`probe.rs`, `unstable_here`; `Facts::unstable`, `crate_features` from
+   the tokens: the stability attributes are inert, not in the arena): a method of another crate marked
+   `#[unstable(feature = ..)]` that the calling crate's `#![feature(..)]` lists do not enable is taken only when no
+   stable candidate fits (core's `u32::widen` against libm's `HInt::widen`).
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

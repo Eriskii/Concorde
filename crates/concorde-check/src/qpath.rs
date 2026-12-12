@@ -68,13 +68,12 @@ impl Chk<'_> {
         let tr = res::payload(r);
         let given = self.seg_args(bi, segs[nt - 1]).unwrap_or_default();
         let name = b.payload[last as usize];
-        let targs = {
-            let mut a = vec![self_ty];
-            for x in given.iter() {
-                a.push(x.unwrap_or(concorde_ty::consts::ty::ERROR));
-            }
-            a
-        };
+        // The trait is written as a type: a parameter left out takes its default (`<Path as PartialEq>` is
+        // `PartialEq<Path>`), as rustc lowers it.
+        let mut full = vec![Some(self_ty)];
+        full.extend(given.iter().copied());
+        let targs = self.complete_args(tr, &full, false);
+        let given: Vec<Option<u32>> = targs[1..].iter().map(|&a| Some(a)).collect();
         let Some((item, _)) = self.trait_item(tr, &targs, name, NS_VALUE, 0) else {
             return self.unsupported(bi, "qualified path: item not found");
         };

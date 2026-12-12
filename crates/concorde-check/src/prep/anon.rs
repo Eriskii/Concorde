@@ -48,6 +48,24 @@ struct Rw<'a, 'b> {
     w: &'a World,
     def: u32,
     sites: Vec<(u32, u32)>,
+    /// Only lengths that evaluate here are rewritten (an impl header: it has no body for an anonymous const).
+    values_only: bool,
+}
+
+/// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1`
+/// through `array_impl_default!`'s invisible groups, `{ 4 * 3 }`), from its tokens.
+fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
+    let p = &d.c.parsed;
+    let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
+    if t1 <= t0 || t1 - t0 > 256 {
+        return None;
+    }
+    let mut toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+    if toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
+        toks = toks[1..toks.len() - 1].to_vec();
+    }
+    let v = concorde_ty::const_expr::eval(&toks)?;
+    u64::try_from(v).ok()
 }
 
 impl Rw<'_, '_> {
@@ -69,6 +87,14 @@ impl Rw<'_, '_> {
             return None;
         }
         match self.d.kind(n) {
+            k::ARRAY_LEN | k::CONST_ARG if self.d.kind(n) == k::ARRAY_LEN && literal_len(self.d, n).is_some() => {
+                let v = literal_len(self.d, n).unwrap_or(0);
+                Some(
+                    CONST_TAG
+                        | tcx.intern_list(&[ck::VALUE, concorde_ty::consts::ty::UINT0 + 5, v as u32, (v >> 32) as u32]),
+                )
+            }
+            _ if self.values_only => None,
             k::ARRAY_LEN | k::CONST_ARG => {
                 self.sites.push((self.def, n));
                 Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, 0, 3 | n << 2]))
@@ -136,6 +162,10 @@ fn components(d: &Dump<'_>, tcx: &Tcx, kind: u32, node: u32, t: u32) -> Vec<(u32
         v.push((ret, kids.iter().copied().find(|&c| is_type(d.kind(c)))));
         return v;
     }
+    // An impl's type is its self type, its last type child (after the trait's path).
+    if kind == dk::IMPL {
+        return vec![(t, kids.iter().copied().rev().find(|&c| is_type(d.kind(c))))];
+    }
     vec![(t, kids.iter().copied().find(|&c| is_type(d.kind(c))))]
 }
 
@@ -143,7 +173,8 @@ fn components(d: &Dump<'_>, tcx: &Tcx, kind: u32, node: u32, t: u32) -> Vec<(u32
 pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, threads: usize) -> Vec<(u32, u32)> {
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
-    let kinds = [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC];
+    let kinds =
+        [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
     let (wr, tr) = (&*w, &*tcx);
     let has = super::par_map(&dump.defs, threads, |def| {
         if !kinds.contains(&def.kind) || def.node == u32::MAX {
@@ -160,7 +191,7 @@ pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, 
         let t = w.ty_of[def.id as usize];
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
         let comps = components(dump, tcx, def.kind, def.node, t);
-        let mut rw = Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![] };
+        let mut rw = Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![], values_only: def.kind == dk::IMPL };
         let mut new_parts = vec![];
         for (ct, node) in comps {
             new_parts.push(match node {
@@ -173,6 +204,25 @@ pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, 
         let nt = if fnlike { tcx.rebuild(t, &new_parts) } else { new_parts[0] };
         if nt != t {
             w.ty_of[def.id as usize] = nt;
+            // An impl's self type is also its record's, and the first argument of its trait ref.
+            if def.kind == dk::IMPL {
+                for rec in w.impls.iter_mut().filter(|r| r.def == def.id) {
+                    if rec.self_ty == t {
+                        rec.self_ty = nt;
+                    }
+                    if rec.tref != 0 && rec.tref != u32::MAX {
+                        let mut l = tcx.list(rec.tref).to_vec();
+                        if l.first() == Some(&t) {
+                            l[0] = nt;
+                            rec.tref = tcx.intern_list(&l);
+                        }
+                        // A header without errors now takes part in selection.
+                        if l.iter().all(|&x| x & CONST_TAG != 0 || !has_candidate(tcx, x)) {
+                            rec.flags &= !concorde_ty::index::iflag::ERROR;
+                        }
+                    }
+                }
+            }
         }
     }
     sites

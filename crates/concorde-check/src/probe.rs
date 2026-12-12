@@ -169,9 +169,24 @@ impl Chk<'_> {
             for mode in 0..3u8 {
                 let adj = self.adjusted_ty(s, mode);
                 let mut inh_hits = vec![];
+                // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
+                // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
+                let mut unstable_hits = vec![];
                 for &(_imp, item) in &inh {
                     if self.xform_matches(item, adj).is_some() {
-                        inh_hits.push(item);
+                        if self.unstable_here(bi, item) {
+                            unstable_hits.push(item);
+                        } else {
+                            inh_hits.push(item);
+                        }
+                    }
+                }
+                if inh_hits.is_empty() && !unstable_hits.is_empty() {
+                    let any_trait = tcands.iter().any(|&(tr, item)| {
+                        self.xform_matches(item, adj).is_some_and(|pb| self.trait_applicable(bi, tr, &pb))
+                    });
+                    if !any_trait {
+                        inh_hits = unstable_hits;
                     }
                 }
                 if let Some(&item) = inh_hits.first() {
@@ -206,6 +221,17 @@ impl Chk<'_> {
             }
         }
         None
+    }
+
+    /// Whether `item` is unstable (`Facts::unstable`) under a feature the crate of body `bi` does not enable, and from
+    /// another crate (a crate uses its own unstable items freely).
+    fn unstable_here(&self, bi: usize, item: u32) -> bool {
+        let Some(feat) = self.f.unstable.get(&item) else { return false };
+        let kr = self.f.krate.get(self.bi[bi].def as usize).copied().unwrap_or(u32::MAX);
+        if self.f.krate.get(item as usize).copied() == Some(kr) {
+            return false;
+        }
+        !self.f.crate_features.get(kr as usize).is_some_and(|fs| fs.iter().any(|x| x == feat))
     }
 
     pub fn record_receiver_adjust(&mut self, node: u32, pick: &Pick) {

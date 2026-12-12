@@ -102,19 +102,9 @@ impl Chk<'_> {
         }
     }
 
-    /// `try { .. }` of type `r`: the block's own value has a fresh type `v` with `r: Try<Output = v>` (only the
-    /// `try { value }` form: a `?` inside, which would target the block, and a block without a tail are not done).
-    fn gen_try_block(&mut self, bi: usize, n: u32, r: u32) -> u32 {
-        let b = self.bodies[bi];
-        let has_q = (n + 1..n + b.size[n as usize]).any(|c| b.kind[c as usize] == k::E_TRY);
-        let tail = b
-            .kids(n)
-            .into_iter()
-            .rev()
-            .find(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI));
-        if has_q || tail.is_none_or(|s| b.kind[s as usize] != k::STMT_EXPR) {
-            self.unsupported(bi, "try block with `?` or without a tail");
-        }
+    /// `try { .. }` of type `r`: the block's own value (its tail, or `()`) has a fresh type `v` with
+    /// `r: Try<Output = v>`; a `?` inside returns its residual into `r` (`try_target_of`).
+    fn gen_try_block(&mut self, bi: usize, _n: u32, r: u32) -> u32 {
         let v = self.fresh();
         let tr = self.f.lookup("core::ops::try_trait::Try");
         let l = self.s.tcx.intern_list(&[r]);
@@ -252,6 +242,22 @@ impl Chk<'_> {
     }
 
     /// The return type `return`/`?` in node `n` targets: the enclosing closure's, else the fn's.
+    /// The type a `?` at `n` returns its residual into: the innermost `try` block's, else the closure's or fn's.
+    pub fn try_target_of(&mut self, bi: usize, n: u32) -> u32 {
+        let b = self.bodies[bi];
+        let mut p = b.parent[n as usize];
+        while p != NONE {
+            if b.kind[p as usize] == k::E_CLOSURE {
+                return self.closure_ret_var(bi, p);
+            }
+            if b.kind[p as usize] == k::E_BLOCK && b.fl(p) & k::F_TRY != 0 {
+                return self.ty[self.g(bi, p) as usize];
+            }
+            p = b.parent[p as usize];
+        }
+        self.bi[bi].ret
+    }
+
     pub fn closure_ret_of(&mut self, bi: usize, n: u32) -> u32 {
         let b = self.bodies[bi];
         let mut p = b.parent[n as usize];

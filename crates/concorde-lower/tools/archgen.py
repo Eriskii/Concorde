@@ -152,12 +152,13 @@ def compile_unit(work, tag, items):
                        capture_output=True, text=True, env=env, close_fds=False)
     if r.returncode != 0:
         return None, r.stderr
+    # Wrappers with the same code may share an address (merged functions): every name at an address gets its code.
     syms = {}
     nm = subprocess.run(["nm", "-n", obj], capture_output=True, text=True, close_fds=False).stdout
     for line in nm.splitlines():
         p = line.split()
         if len(p) == 3 and p[1] == "T":
-            syms[int(p[0], 16)] = p[2].lstrip("_")
+            syms.setdefault(int(p[0], 16), []).append(p[2].lstrip("_"))
     dis = subprocess.run(["objdump", "-d", "--no-print-imm-hex", obj], capture_output=True, text=True,
                          close_fds=False).stdout
     out, cur = {}, None
@@ -168,9 +169,11 @@ def compile_unit(work, tag, items):
         addr, word, text = int(m.group(1), 16), int(m.group(2), 16), m.group(3).strip()
         if addr in syms:
             cur = syms[addr]
-            out[cur] = []
+            for name in cur:
+                out[name] = []
         if cur is not None:
-            out[cur].append((word, re.sub(r'\s+', ' ', text)))
+            for name in cur:
+                out[name].append((word, re.sub(r'\s+', ' ', text)))
     return out, None
 
 
@@ -249,7 +252,7 @@ def compile_all(work, uniq, infos, items, jobs, chunk=300):
     cache = json.load(open(cache_path)) if os.path.exists(cache_path) else {}
 
     def text_of(key, i, vals):
-        imms = {} if vals is None else {k: str(v) for k, v in zip(infos[i][0], vals)}
+        imms = {} if vals is None else {k: archgen_parse.imm_literal(uniq[i]["link"], k, v) for k, v in zip(infos[i][0], vals)}
         decl, body = wrapper(i, uniq[i], imms)
         return decl + "\n" + body
 
@@ -266,7 +269,7 @@ def compile_all(work, uniq, infos, items, jobs, chunk=300):
     def run(tag, part):
         src = []
         for key, i, vals in part:
-            imms = {} if vals is None else {k: str(v) for k, v in zip(infos[i][0], vals)}
+            imms = {} if vals is None else {k: archgen_parse.imm_literal(uniq[i]["link"], k, v) for k, v in zip(infos[i][0], vals)}
             decl, body = wrapper(i, uniq[i], imms)
             decl = decl.replace(f" fn f{i}(", f" fn f{key}(")
             body = body.replace(f"fn w{i}(", f"fn {key}(").replace(f"f{i}(", f"f{key}(")

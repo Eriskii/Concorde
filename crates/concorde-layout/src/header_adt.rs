@@ -193,6 +193,22 @@ impl AdtTable {
     }
 }
 
+/// The value of the const item `name` declared in the module of the item at node `item`, evaluated from its
+/// initializer's tokens (`depth` bounds the chain of consts naming consts).
+fn module_const(d: &Dump, item: u32, name: &str, depth: u32) -> Option<i128> {
+    let p = &d.c.parsed;
+    let def = d.def_of(item)?;
+    let module = d.defs.get(def as usize)?.parent;
+    let c = d.defs.iter().find(|x| x.kind == dk::CONST && x.parent == module && d.sym(x.name) == name)?;
+    let init = d.children(c.node).into_iter().find(|&k| d.kind(k) == ast::CONST_INIT)?;
+    let (t0, t1) = (p.ast.tok_lo.as_slice()[init as usize] as usize, p.ast.tok_hi.as_slice()[init as usize] as usize);
+    let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+    if depth == 0 {
+        return crate::const_expr::eval(&toks);
+    }
+    crate::const_expr::eval_with(&toks, &|nm| module_const(d, c.node, nm, depth - 1))
+}
+
 /// Discriminant bits of each variant: the written literal or the previous plus one, truncated to the discriminant
 /// type (`repr(int)`, else `isize`).
 fn enum_discrs(d: &Dump, e: u32, vars: &[u32]) -> Result<Vec<u128>, String> {
@@ -206,7 +222,9 @@ fn enum_discrs(d: &Dump, e: u32, vars: &[u32]) -> Result<Vec<u128>, String> {
             let (t0, t1) =
                 (p.ast.tok_lo.as_slice()[dn as usize] as usize, p.ast.tok_hi.as_slice()[dn as usize] as usize);
             let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
-            next = crate::const_expr::eval(&toks);
+            // A bare name is a const item of the enum's module whose initializer evaluates the same way (miniz's
+            // `FailedCannotMakeProgress = TINFL_STATUS_FAILED_CANNOT_MAKE_PROGRESS as i8`).
+            next = crate::const_expr::eval_with(&toks, &|nm| module_const(d, e, nm, 4));
         }
         match next {
             Some(x) => out.push(truncate(x as u128, bytes)),

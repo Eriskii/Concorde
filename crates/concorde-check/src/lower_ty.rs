@@ -68,7 +68,13 @@ impl Chk<'_> {
                 None if self.is_const_arg(def, i) => self.fresh_const(),
                 None if given.get(i).is_some() => self.fresh(),
                 None => {
-                    let pd = self.f.param_defs.get(&def).and_then(|v| v.get(i)).copied();
+                    // The parameter of index `i` (a trait's own parameters come after `Self`).
+                    let pd = self
+                        .f
+                        .param_defs
+                        .get(&def)
+                        .and_then(|v| v.iter().find(|&&d| self.f.param_index.get(&d) == Some(&(i as u32))))
+                        .copied();
                     match pd.and_then(|d| self.f.param_default.get(&d).copied()) {
                         Some(dt) if !infer_missing || !given.is_empty() => self.s.tcx.subst(dt, &args),
                         _ => self.fresh(),
@@ -111,7 +117,23 @@ impl Chk<'_> {
                 let kids: Vec<u32> = b.children(n).collect();
                 let t = self.lower_ty(bi, kids[0]);
                 let c = match kids.get(1) {
-                    Some(&l) => self.len_const(bi, l),
+                    Some(&l) => {
+                        let c = self.len_const(bi, l);
+                        let expr = (b.kind[l as usize] == k::ARRAY_LEN).then(|| b.children(l).next()).flatten();
+                        match expr {
+                            // `[i16; { 4 * 3 }]` in a body: an anonymous const of this body, evaluated by lowering
+                            // (as an `E_REPEAT` count is); the expression is a `usize`.
+                            Some(e) if self.s.tcx.list(c).first().is_none_or(|&x| x == ck::ERROR) => {
+                                let g = (self.bi[bi].base + e) as usize;
+                                if let Some(&et) = self.ty.get(g) {
+                                    self.unify(et, Self::usize_ty());
+                                }
+                                let owner = self.bi[bi].def;
+                                self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | e << 2])
+                            }
+                            _ => c,
+                        }
+                    }
                     None => self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0]),
                 };
                 self.mk(tk::ARRAY, t, c)
@@ -206,6 +228,10 @@ impl Chk<'_> {
                 let d = res::payload(r);
                 if self.w.kind(d) == dk::IMPL {
                     self.w.ty_of[d as usize]
+                } else if matches!(self.w.kind(d), dk::STRUCT | dk::ENUM | dk::UNION) {
+                    // `Self` in the type's own definition: the type over its own parameters.
+                    let args = self.identity_args(d);
+                    self.adt(d, &args)
                 } else {
                     self.unsupported(bi, "Self of an ADT definition");
                     ty::ERROR

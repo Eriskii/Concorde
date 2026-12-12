@@ -155,6 +155,9 @@ pub fn compile(
             let op = m.ops()[n as usize];
             stub_in_place(m, f, end);
             let at = format!("op code {} type {} variant {}", op.code, op.ty, op.flags & 7);
+            if std::env::var_os("CONCORDE_REJECT_OPS").is_some() {
+                eprintln!("rejected {name}: {op:?}");
+            }
             rejected.push(Rejected { func: f, reason: format!("codegen: {why} ({at})") });
         }
     }

@@ -117,6 +117,13 @@ impl Chk<'_> {
             res::PRIM => crate::lower_ty::prim_ty(res::payload(r)),
             res::SELF_TY_PARAM => ty::SELF_PARAM,
             res::SELF_TY_ALIAS if self.w.kind(res::payload(r)) == dk::IMPL => self.w.ty_of[res::payload(r) as usize],
+            // `Self` in a struct, enum or union definition (`[u8; Self::MAX_DIGITS]` in a field type): the type
+            // itself over its own parameters.
+            res::SELF_TY_ALIAS if matches!(self.w.kind(res::payload(r)), dk::STRUCT | dk::ENUM | dk::UNION) => {
+                let d = res::payload(r);
+                let args = self.identity_args(d);
+                self.adt(d, &args)
+            }
             res::DEF => {
                 let d = res::payload(r);
                 match self.w.kind(d) {
@@ -133,7 +140,12 @@ impl Chk<'_> {
                         self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
                     }
                     dk::TY_ALIAS => {
-                        let args = self.complete_args(d, &[], false);
+                        // `HalfRep::<F>::ONE`: the alias's own arguments as written.
+                        let given = match prefix_seg {
+                            Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),
+                            _ => vec![],
+                        };
+                        let args = self.complete_args(d, &given, false);
                         let at = self.w.ty_of[d as usize];
                         let at = self.s.tcx.subst(at, &args);
                         // An alias of a projection (`type ValidRawFd = NotAllOnes<RawFd>`, itself
@@ -142,7 +154,12 @@ impl Chk<'_> {
                             let e = self.ent(at);
                             let pargs = self.list(e[2]);
                             match self.solve_proj(bi, e[1], &pargs) {
-                                Ok(term) => term,
+                                // A projection that does not normalize (`<<F as Float>::Int as DInt>::H`) is the
+                                // rigid type itself.
+                                Ok(term) => {
+                                    let r = self.resolve(term);
+                                    if self.is_infer(r) { at } else { term }
+                                }
                                 Err(_) => self.norm_aliases(bi, at),
                             }
                         } else {
@@ -221,13 +238,20 @@ impl Chk<'_> {
                 let st = self.solve_trait(bi, tr, &args, false);
                 self.use_eval = false;
                 if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
-                    hits.push(item);
+                    hits.push((st == concorde_ty::solve_cpu::Status::Ok, item));
                 }
             }
         }
+        // A trait the type is proven to implement wins over one it may implement (`F::Int::ONE` with `F: Float`:
+        // `<F as Float>::Int: MinInt` holds, `<F as Float>::Int: Float` is only ambiguous).
+        let hits: Vec<u32> = hits.iter().filter(|h| h.0).chain(hits.iter().filter(|h| !h.0)).map(|h| h.1).collect();
         match hits.first() {
             Some(&item) => {
-                self.use_item(bi, g, item, Some((NONE, sr)), last);
+                // On a type parameter, the trait's arguments are those of its where-clause (`Self::INDEX` in
+                // `trait Swizzle<const N: usize>` is `<Self as Swizzle<N>>::INDEX`): the solver matches const
+                // variables without binding them.
+                let given = self.env_trait_args(bi, self.w.parent(item), sr);
+                self.use_item_with(bi, g, item, Some((NONE, sr)), last, &given);
                 Fire::Done
             }
             None if self.phase == 0 && self.is_infer(sr) => Fire::Wait,
@@ -236,6 +260,54 @@ impl Chk<'_> {
                 Fire::Done
             }
         }
+    }
+
+    /// The arguments after `Self` of the one where-clause `sr: tr<..>` of the body's env, for `sr` a type parameter
+    /// (none when there is no such clause or several).
+    fn env_trait_args(&mut self, bi: usize, tr: u32, sr: u32) -> Vec<Option<u32>> {
+        if self.w.kind(tr) != dk::TRAIT || sr & concorde_ty::consts::CONST_TAG != 0 || self.kind(sr) != tk::PARAM {
+            return vec![];
+        }
+        let env = self.bi[bi].env;
+        let mut found: Option<u32> = None;
+        for c in self.s.env_list(env) {
+            if let concorde_ty::solve_cpu::goal::Clause::Trait { trait_def, args } = *c
+                && trait_def == tr
+                && self.s.tcx.list(args).first() == Some(&sr)
+            {
+                if found.is_some_and(|f| f != args) {
+                    return vec![];
+                }
+                found = Some(args);
+            }
+        }
+        let Some(l) = found else { return vec![] };
+        let xs = self.s.tcx.list(l)[1..].to_vec();
+        let mut out = Vec::with_capacity(xs.len());
+        for (i, a) in xs.into_iter().enumerate() {
+            // The env's `Self: Trait<..>` of the trait itself writes a const parameter as the type parameter of its
+            // index: the checker's form is the const parameter.
+            let a = if self.is_const_arg(tr, i + 1) && a & concorde_ty::consts::CONST_TAG == 0 {
+                if self.kind(a) != tk::PARAM {
+                    out.push(None);
+                    continue;
+                }
+                let idx = self.ent(a)[1];
+                let name = (0..self.w.defs.len() as u32)
+                    .find(|&d| {
+                        self.w.kind(d) == dk::CONST_PARAM
+                            && self.w.parent(d) == tr
+                            && self.f.param_index.get(&d) == Some(&idx)
+                    })
+                    .map_or(0, |d| self.w.defs[d as usize].name);
+                let c = self.s.tcx.intern_list(&[concorde_ty::consts::ck::PARAM, idx, name, 0]);
+                concorde_ty::consts::CONST_TAG | c
+            } else {
+                a
+            };
+            out.push(Some(a));
+        }
+        out
     }
 
     /// Types path node `g` as the item `item` (fn or const) with `Self`/impl bound to `sr`.

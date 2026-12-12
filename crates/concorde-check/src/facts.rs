@@ -59,6 +59,10 @@ pub struct Facts {
     pub block_traits: FxMap<u32, Vec<(u32, u32)>>,
     /// Anonymous consts of fn signatures (`[u8; size_of::<Self>()]`): `(fn, ARRAY_LEN header node)`.
     pub sig_consts: Vec<(u32, u32)>,
+    /// Inherent methods marked `#[unstable(feature = "..")]` -> the feature (`u32::widen`).
+    pub unstable: FxMap<u32, String>,
+    /// Per crate: the features its root enables (`#![feature(..)]`, also inside `cfg_attr`).
+    pub crate_features: Vec<Vec<String>>,
 }
 
 impl Facts {

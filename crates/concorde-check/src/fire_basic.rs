@@ -235,14 +235,46 @@ impl Chk<'_> {
             }
             (tk::REF | tk::REF_MUT, tk::PTR_CONST | tk::PTR_MUT) => {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
-                self.unify(a, b);
+                let (sa, sb) = (self.shallow(a), self.shallow(b));
+                // `&mut []` to `*mut [T]`: the reborrow unsized from array to slice (as `&[T; N]` to `&[T]`), then the
+                // reference to raw pointer.
+                if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
+                    let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
+                    self.unify(ea, eb);
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
+                    self.record_adj(p.node, Adj::Unsize);
+                } else {
+                    self.unify(a, b);
+                }
                 self.record_adj(p.node, Adj::MutToConst);
                 Fire::Done
             }
-            (tk::PTR_MUT, tk::PTR_CONST) => {
+            // Raw pointers: `*mut T` to `*mut dyn Tr` and `*const [T; N]` to `*const [T]` unsize (the source decides
+            // first: `Box::into_raw(Box::new(s))` returned as `*mut dyn Any` is `*mut String`, then unsized), `*mut`
+            // to `*const` drops the mutability.
+            (tk::PTR_MUT | tk::PTR_CONST, tk::PTR_MUT | tk::PTR_CONST)
+                if !(fk == tk::PTR_CONST && tk_ == tk::PTR_MUT) =>
+            {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
-                self.unify(a, b);
-                self.record_adj(p.node, Adj::MutToConst);
+                let (sa, sb) = (self.shallow(a), self.shallow(b));
+                let unsizing = matches!(self.kind(sb), tk::DYN | tk::SLICE);
+                if unsizing && self.is_unresolved_var(sa) && self.phase == 0 {
+                    return Fire::Wait;
+                }
+                if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && !self.is_infer(sa) {
+                    self.unsize_hint(bi, sa, sb);
+                    self.record_adj(p.node, Adj::Unsize);
+                } else if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
+                    let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
+                    self.unify(ea, eb);
+                    self.record_adj(p.node, Adj::Unsize);
+                } else {
+                    self.unify(a, b);
+                }
+                if fk != tk_ {
+                    self.record_adj(p.node, Adj::MutToConst);
+                }
                 Fire::Done
             }
             // A raw pointer unsizing (`*mut String` to `*mut dyn Any`, `*const [T; N]` to `*const [T]`). It needs the
@@ -437,6 +469,25 @@ impl Chk<'_> {
             }
         }
         let target = self.shallow(p.a);
+        // `&x as *const _`, `&mut data as *mut _`, `p as *const _`: a cast that is a coercion (reference to raw
+        // pointer, `*mut` to `*const`) gives the target's pointee the source's, as rustc's cast check coerces first.
+        if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
+            let tp = self.shallow(self.ent(target)[1]);
+            if self.is_unresolved_var(tp) {
+                let from = self.shallow(self.ty[(base + b.kids(n)[0]) as usize]);
+                if self.is_unresolved_var(from) && self.phase == 0 {
+                    return Fire::Wait;
+                }
+                let coerces = matches!(
+                    (self.kind(from), self.kind(target)),
+                    (tk::REF_MUT | tk::PTR_MUT, _) | (tk::REF | tk::PTR_CONST, tk::PTR_CONST)
+                );
+                if coerces {
+                    let fp = self.ent(from)[1];
+                    self.unify(tp, fp);
+                }
+            }
+        }
         if b.kind[x as usize] == k::E_LIT {
             let from = self.ty[(base + x) as usize];
             let sf = self.shallow(from);
@@ -475,7 +526,7 @@ impl Chk<'_> {
         let t = self.ty[p.node as usize];
         self.unify(t, args[0]);
         if e[1] == self.lang.result {
-            let ret = self.closure_ret_of(bi, n);
+            let ret = self.try_target_of(bi, n);
             let r = self.shallow(ret);
             let re = self.ent(r);
             if re[0] == tk::ADT && re[1] == self.lang.result {

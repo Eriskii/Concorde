@@ -3,7 +3,7 @@
 use crate::ast::NONE;
 use crate::cx::{Chk, pk};
 use crate::gpu::prof::{self, sp};
-use concorde_ty::consts::{UNSET, tk};
+use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk};
 use concorde_ty::solve_cpu::Status;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,7 +104,75 @@ impl Chk<'_> {
                 self.unify(vt, t);
             }
         }
+        if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
+            self.bind_consts(&sol, &r, env);
+        }
         sol.ans.status
+    }
+
+    /// Whether `a` is or holds a const inference variable (`a` resolved: `resolve` follows the bound ones). The walk
+    /// is bounded (a type sharing subterms is a DAG): past 1024 nodes the answer is no.
+    fn open_const(&self, a: u32) -> bool {
+        let tcx = &self.s.tcx;
+        if tcx.arg_flags(a) & tf::HAS_INFER == 0 {
+            return false;
+        }
+        let (mut stack, mut kids, mut n) = (vec![a], Vec::new(), 0);
+        while let Some(x) = stack.pop() {
+            n += 1;
+            if n > 1024 {
+                return false;
+            }
+            if x & CONST_TAG != 0 {
+                if tcx.list(x & !CONST_TAG).first() == Some(&ck::INFER) {
+                    return true;
+                }
+                continue;
+            }
+            if x == UNSET || x == 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
+                continue;
+            }
+            kids.clear();
+            tcx.kids(x, &mut kids);
+            stack.extend_from_slice(&kids);
+        }
+        false
+    }
+
+    /// The solver matches const variables without binding them: the selected candidate's trait ref binds the goal's
+    /// (`R: Sw<?N>` selecting `impl Sw<3> for R` makes `?N` 3; the where-clause `Self: Sw<N>`, `N`;
+    /// `Simd<i16, N>: Shr<Simd<i16, ?M>>` selecting `impl Shr<Simd<i16, N>> for Simd<i16, N>`, `?M` N). rustc unifies
+    /// the goal with the candidate's header the same way.
+    fn bind_consts(&mut self, sol: &concorde_ty::solve_cpu::Solution, goal: &[u32], env: u32) {
+        use concorde_ty::solve_cpu::CandKind;
+        let tref: Vec<u32> = match sol.ans.cand {
+            CandKind::Impl => {
+                let Some(rec) = self.s.w.impls.get(sol.ans.rec as usize) else { return };
+                let tl = rec.tref;
+                if sol.ans.args == 0 || sol.ans.args == UNSET {
+                    return;
+                }
+                let ia = self.s.tcx.list(sol.ans.args).to_vec();
+                let ia: Vec<u32> = ia.into_iter().map(|a| self.s.tcx.uncanon(a, &sol.vars)).collect();
+                let tl = self.s.tcx.list(tl).to_vec();
+                tl.into_iter().map(|e| self.s.tcx.subst(e, &ia)).collect()
+            }
+            CandKind::Env => match self.s.env_list(env).get(sol.ans.rec as usize) {
+                Some(&concorde_ty::solve_cpu::goal::Clause::Trait { args, .. }) => self.s.tcx.list(args).to_vec(),
+                _ => return,
+            },
+            _ => return,
+        };
+        // An impl parameter the selection left unbound stays a parameter in `tref`: then only a header free of
+        // parameters is used (otherwise its parameters are the body's own).
+        let unbound = sol.ans.cand == CandKind::Impl && self.s.tcx.list(sol.ans.args).contains(&UNSET);
+        let bad = if unbound { tf::HAS_PARAM | tf::HAS_INFER } else { tf::HAS_INFER };
+        for (j, &a) in goal.iter().enumerate() {
+            let Some(&c) = tref.get(j) else { continue };
+            if self.open_const(a) && self.s.tcx.arg_flags(c) & bad == 0 {
+                self.unify(a, c);
+            }
+        }
     }
 
     pub fn fire_block(&mut self, i: usize) -> Fire {

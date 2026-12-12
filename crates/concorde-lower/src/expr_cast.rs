@@ -248,9 +248,14 @@ impl Fx<'_, '_, '_> {
         let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("discriminant of a non-ADT".into()) };
         let vi = self.variant_index(pl, t)?;
         let tl = self.tl(t)?;
+        // The table keeps each discriminant truncated to the discriminant type (`Ordering::Less` of `repr(i8)` is
+        // 0xff): a signed type's value is sign-extended to 64 bits (`discriminant_value` is -1, `Less as i32` -1).
+        let dt = adt.repr.discr_type();
+        let sh = 128 - 8 * dt.integer().size() as u32;
+        let val = |d: u128| -> u64 { if dt.is_signed() { (((d << sh) as i128) >> sh) as u64 } else { d as u64 } };
         if let Variants::Single { index } = tl.l.variants {
             let d = adt.discrs.get(index).copied().unwrap_or(0);
-            return Ok(self.konst(TY_I64, d as u64));
+            return Ok(self.konst(TY_I64, val(d)));
         }
         // Discriminants equal to the variant indices (no explicit ones): the index is the value.
         if adt.discrs.iter().enumerate().all(|(i, &d)| d as i128 == i as i128) {
@@ -263,7 +268,7 @@ impl Fx<'_, '_, '_> {
             let next = self.b.new_block();
             let ci = self.konst(TY_I64, i as u64);
             self.b.jmp_cmp(OP_JMP_NE, TY_I64, vi, ci, next);
-            let cd = self.konst(TY_I64, d as u64);
+            let cd = self.konst(TY_I64, val(d));
             self.b.copy(TY_I64, res, cd);
             self.goto(done);
             self.b.place(next);

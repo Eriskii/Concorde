@@ -135,7 +135,7 @@ impl<'w> Chk<'w> {
         let nn = n as usize;
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
         let mut inf = Infer::new(nn);
-        if crate::gpu::census::enabled() {
+        if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
             let mut owner = Vec::with_capacity(nn);
             for (i, b) in bi.iter().enumerate() {
                 owner.extend(std::iter::repeat_n(i as u32, b.len as usize));
@@ -312,7 +312,7 @@ impl<'w> Chk<'w> {
             let _p = prof::span(sp::GEN);
             self.gen_all();
         }
-        if self.inf.census.is_some() {
+        if crate::gpu::census::enabled() {
             self.census_begin();
         }
         let r0 = self.rounds();

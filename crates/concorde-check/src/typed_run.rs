@@ -440,7 +440,7 @@ pub fn run_typed_shared<'w>(
     };
     // Every body was moved into its result or freed (only empty ones are left).
     drop(bodies);
-    if crate::gpu::census::enabled() {
+    if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
         eprint!("[check] {}", crate::gpu::census::report());
     }
     if crate::gpu::prof::enabled() {

@@ -586,6 +586,120 @@ resolved yet. Re-measure on a quiet machine before relying on any number here.
    makes, minus a round trip per admitted chunk; on the measurements of item 2 the GPU time it adds lands on the
    round trips' critical path. Not recommended before the GPU is the less contended resource.
 
+### The GPU-resident check (2026-12-12, agent "gpucheck"): measurements, design, first piece
+
+**Where the time goes now.** Std hello, 54,143 bodies in 878 chunks, 16 threads, load 2-3, the GPU 35-70% busy with
+other processes (`Device Utilization %`), medians of 7 alternating runs: the CPU check (`run_typed`) 31.4 ms of a
+228.5 ms build; the lockstep GPU path (`CONCORDE_CHECK_GPU=1`) 83.6 ms of 281.8 (33.8 ms of GPU time in 266 command
+buffers; workers busy 694 ms and waiting 177 ms summed). The CPU path's profile (`CONCORDE_CHECK_PROF=1`, now printed
+for `run_typed` too; about 10% profile overhead) is 498 ms summed over the workers:
+
+| span (excl ms) | | span (excl ms) | |
+| --- | ---: | --- | ---: |
+| typed results | 71.5 | fire coerce | 20.1 |
+| solver `drive` | 70.4 | method probe (incl. 39.9) | 18.6 |
+| `gen_all` | 61.2 | export delta | 18.4 |
+| round loop (own: scanning items) | 33.6 | solver key + root cache | 17.8 |
+| unify drain | 26.1 | `register_preds` | 12.1 |
+| `inst_sig` | 22.3 | the rest (fires, solver entry points, setup) | ~120 |
+
+The solver's spans together are about 121 ms (24%); interning 899k `mk` (429k new) and 842k lists (198k new). Root
+goals: 223,747 calls over 824 (entry point, def) pairs, `project Deref::Target` 33.4%, then `select Clone` 2.4%; 68,846
+reach `drive` (69% hit a worker's root cache). No category dominates: a GPU check has to take nearly all of them.
+
+**What a resident round must reproduce** (`ECHK_CENSUS=1`, `gpu::census`, on the same build):
+
+- Rounds per chunk p50 9, p90 15, p99 22, max 29 (phase 0 max 26, phase 1 max 8, phase 2 max 4); 8,230 chunk-rounds.
+  The phase-0 round in which a body's last item finishes: 20% round 0, 30% round 1, 26% round 2, 16% round 3, then a
+  tail to 24.
+- Item attempts 1,385,489, as the kernels' twin rule decides them: 44% `WAIT`, 30% `DONE`, 26% `CPU` (oblig 143k, call
+  68k, proj 50k, method 45k, pathrel 21k, pat 15k, coerce 5.6k, field 5.3k, binop 2.3k, index 1.3k). 41.4% of
+  chunk-rounds have no `CPU` item; the others mostly have 16-127.
+- **Variables never cross bodies:** 0 of 1,138,572 bindings hold a variable of another body (fresh variables belong to
+  the body whose item made them).
+- Drains: 33,209 with 1.44M steps (130k on pairs without variables); per body and drain 79% take at most 7 steps and
+  99.6% at most 127; the longest 4,467. Fresh variables 305k (at most 1,533 per chunk, 5,474 variables per chunk), new
+  interner entries 229k.
+- Bodies whose items never need the CPU: 22.5% (7.3% of the nodes). Porting the `CPU` cases kind by kind (greedy by
+  nodes): call 45.1% of bodies (25.1% of nodes), + method 51.5 (30.6), + oblig 61.0 (38.8), + pathrel 69.8 (49.5), +
+  proj 84.0 (64.2), + pat 87.1 (71.0), + coerce 90.4 (82.3), + field 95.2 (88.9). Per chunk (every body of the chunk):
+  10.7% of chunks (2.3% of nodes) today, 65.4% (53.6%) after eight kinds.
+
+**Bodies are independent in their variables, not in their results.** Every body checked as a chunk of its own
+(`check --per-body`) gives different results for 74 of the selection's 10,724 bodies: `unify_now` (rule 17,
+`fire_basic.rs`) drains the whole chunk's equality stack, so a body's queued equalities are applied early when another
+body's coercion fires. Results depend on which bodies share a chunk. Oracle (exact / semantic): 64-body chunks (today)
+99.19% / 420; one body per chunk 99.18% / 430; `unify_now` draining only its own pair (bodies independent) 99.18% / 440;
+an eager drain after every fire (bodies independent, closer to rustc's immediate unification) semantic 398 but 98.82%
+exact (never-vs-unit 205 -> 806). None passes the gate, so the rule stays and the unit of exact equality is the
+chunk. Making results body-local is a typing-rule decision for the checker's owners; it would let a body, not a whole
+chunk, leave the GPU when one of its items cannot be decided there (body-level routing: 22.5% of bodies today against
+10.7% of chunks).
+
+**Design.** Start fresh (`gpu::resident`, `shaders/check_resident.metal`) and reuse the item rules (`gpu::rules`,
+`rules_pat` and their kernels). The lockstep path is the host applying records every round; 59% of rounds have a `CPU`
+item, and its per-round CPU overhead (flat AST 25, node upload 24, submit 19, apply 44, begin 12 ms summed) is what
+lost, so extending it does not lead to a resident round.
+
+- *Unit and schedule:* chunks as today (exact equality), all of a wave's chunks resident at once; each chunk runs its
+  own rounds (no global lockstep: a chunk's round count, at most 29, is its own critical path).
+- *Inside a round:* (1) the drain, one lane per body (done, below); (2) every live item decided against the snapshot
+  (the existing rules); (3) the records applied in item order by prefix scans over their counts per chunk
+  (equalities, binding modes, adjustments, new items, fresh variables), which gives the CPU's stack order, item order
+  and variable numbering; the one cross-item effect inside a round (a pattern's binding modes) is re-decided as
+  `Stepper::end` does, and an item that would `unify_now` splits the round there; (4) the deferred alias pairs
+  normalized by the solver; (5) drain.
+- *Equality:* the merged interner depends only on the typed results, not on the order a worker interned in (`Export`
+  walks the results and the import interns in chunk order), so the GPU's own type ids never have to match a worker's:
+  typed results equal structurally give the same interner. Variable numbers matter only in bodies whose results keep
+  variables (the `InferLeft` verdicts); the prefix sums in item order give the CPU's numbers.
+- *Interning:* the base interner (after the env table) uploaded once, read-only, with a hash table; each chunk's new
+  types in a delta hash-consed on the GPU with `concorde-ty`'s interner rule (the id of a new type is the rank of its
+  first request, in item order).
+- *Solver:* a global GPU table from canonical goal to answer; answers come from a GPU solver for the v1 class
+  ("Next: T3 on the GPU": 88.4% of the selection's non-cached roots, 99.3% of solved `Deref` roots, at most 655 work
+  units) and from the CPU for the rest. A goal outside the class parks its item (a `WAIT` marked for the host); between
+  resident command buffers the host solves every parked goal of every chunk on all threads and inserts the answers.
+  A parked goal delays only its own chunk, never a round of every chunk.
+- *Fuel:* every kernel thread one `GpuFuel` (`concorde_gpu::safety`) with a cap from the twin's measured maxima, a pool
+  per command buffer, a bounded number of threads per buffer; running out sends the body (today: the chunk) to the CPU.
+- *Order of work*, each step verified twin = `exec::run` on the selection and the std build and GPU = twin: (1) the
+  drain per body (done); (2) the apply in item order and the item kernels on resident state; (3) the interner; (4)
+  `gen_all`; (5) calls (`inst_sig`, `register_preds`); (6) the method probe; (7) the GPU solver and its table; (8) the
+  remaining kinds in the census's order; (9) typed results. Nothing gets faster before (6)-(7): until then every chunk
+  still needs the host in most rounds.
+
+**First piece: the drain, one lane per body** (`gpu::resident::drain_lane`, kernel `chk_drain_lanes`). A chunk's
+equality stack splits into one stack per body (that body's pairs in the CPU's order; pairs without variables form
+one more lane), and every lane drains on its own thread. Since no pair of one body touches another body's variables,
+the variable table ends up exactly as `Infer::drain` leaves it, binding for binding, and each body's deferred alias
+pairs come out in the CPU's order. The twin is `Infer::step` in kernel shape, const variables included (the old
+`unify::drain` lacks them), over buffers of fixed capacity, with one fuel counter per lane that every loop step takes
+from (pairs, chain links, const links, occurs pops).
+
+- *Twin = CPU:* `ECHK_DRAIN_TWIN=1` runs every drain of a run also per body on a copy and compares the variable table,
+  each body's deferred pairs, steps and mismatches: std hello, 33,209 drains (203,001 lanes), 0 differ; the selection,
+  7,799 drains, 0 differ. Lane maxima on the std build: 4,467 steps, stack growth 11, occurs stack 12, chain 1,519,
+  deferred 240; fuel per lane p99.99 under 16,384, but 15 lanes need more, up to 1.16M (variable chains of up to 1,519
+  links walked again by every pair).
+- *Fuel:* `LANE_FUEL` 16,384 steps, the first 1,024 free (52 lanes of the std build need more), the rest from a pool of
+  2^20 per command buffer, at most 8,192 lanes per buffer: worst case `safety::worst_ms` 15.3 ms at 0.93 us per step
+  (four dependent loads); measured 0.29-0.58 us per step on a lane that runs out (4.8-9.5 ms, GPU shared).
+- *GPU = twin:* `ECHK_DRAIN_GPU=N` (first N drains per worker, 0 all) sends drains to a GPU thread in batches of 256
+  and compares every lane with the twin. First runs 2 and 64 drains at `CONCORDE_GPU_MAX_MS=100`, then the selection
+  (49,546 lanes) and std hello (203,001 lanes): 0 differ; on std hello 202,981 lanes finished and 20 stopped by fuel
+  (the long chains, and lanes past their free steps in the same buffer after the pool was emptied), 136.7 ms in 883
+  buffers. `tests/resident_drain.rs`: the twin against `Infer::drain` on a hand-made table with every case of the
+  step, the GPU against the twin there, a lane that runs out of fuel (same status, steps, fuel and table on both), and
+  every drain of core's selection (22,295 lanes, 0 differ).
+- *What it is for:* nothing calls it on the build path yet. A drain on the GPU is a round trip per drain for the CPU
+  checker (26 ms summed of CPU work, 2-3 drains per round); it pays only inside a resident round.
+
+**The lockstep path is not equal to the CPU path any more.** `tests/gpu_twin.rs` fails on main (e44ddbd) as on this
+branch: 90 of core's 4,963 selected bodies differ between the hybrid twin and `exec::run` (the item rules lag "Rules
+changed since the lockstep kernels", 22-30). `CONCORDE_CHECK_GPU=1` therefore gives other results than the default
+path; the lockstep timing above is of that path as it is.
+
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 
 The profile's largest item (24%) was `Solver::env_of_def` per body: every fn re-elaborated its parents'

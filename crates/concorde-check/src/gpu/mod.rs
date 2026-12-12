@@ -15,6 +15,8 @@
 //! | `lockstep` | `exec::run_typed` with the item rules on the GPU for the whole build (the driver's default) |
 //! | `slots` | lockstep's GPU side: node tables, per-worker slots, requests, the GPU thread (up to 2 buffers in flight) |
 //! | `metal`, `msl` | the Metal backend (`shaders/check_*.metal`) and the constants header it is compiled with |
+//! | `resident` | the GPU-resident round's pieces in kernel shape (first: the drain, one lane per body) |
+//! | `resident_metal` | their Metal side (`shaders/check_resident.metal`) and the GPU check of the twin |
 //! | `resolve` | typed results: a finished chunk's node types resolved on the GPU where no type has to be made |
 pub mod census;
 pub mod driver;
@@ -26,6 +28,8 @@ pub mod metal;
 pub mod msl;
 pub mod out;
 pub mod prof;
+pub mod resident;
+pub mod resident_metal;
 pub mod resolve;
 pub mod rules;
 pub mod rules_pat;

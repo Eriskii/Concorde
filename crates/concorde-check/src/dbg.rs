@@ -15,7 +15,9 @@ pub const RESOLVE: usize = 5;
 pub const RESOLVE_TWIN: usize = 6;
 /// The round census (`gpu::census`).
 pub const CENSUS: usize = 7;
-const NAMES: [&str; 8] = [
+/// Every drain is also run per body by the resident drain's twin (`gpu::resident::drain_lane`) and compared.
+pub const DRAIN_TWIN: usize = 8;
+const NAMES: [&str; 9] = [
     "ECHK_DEBUG",
     "ECHK_OBL",
     "ECHK_COERCE",
@@ -24,10 +26,11 @@ const NAMES: [&str; 8] = [
     "ECHK_RESOLVE",
     "ECHK_RESOLVE_TWIN",
     "ECHK_CENSUS",
+    "ECHK_DRAIN_TWIN",
 ];
 
 /// 0 not read yet, 1 off, 2 on.
-static STATE: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
+static STATE: [AtomicU8; 9] = [const { AtomicU8::new(0) }; 9];
 
 /// Whether switch `i` is set.
 #[inline]

@@ -17,6 +17,7 @@
 use super::flat::{FlatAst, Statics};
 use super::out::CPU;
 use super::tys::Fuel;
+use super::{resident, resident_metal};
 use crate::cx::{Chk, Pending, pk};
 use crate::dbg;
 use crate::infer::Infer;
@@ -27,6 +28,97 @@ use std::sync::{Mutex, OnceLock};
 
 pub fn enabled() -> bool {
     dbg::on(dbg::CENSUS)
+}
+
+/// `ECHK_DRAIN_TWIN=1`: every drain is also run per body by `resident::drain_lane` on a copy and compared.
+pub fn twin_enabled() -> bool {
+    dbg::on(dbg::DRAIN_TWIN) || gpu_drains() > 0
+}
+
+/// `ECHK_DRAIN_GPU=N`: the first N drains of each worker (0: all) also run on the GPU (`chk_drain_lanes`) and are
+/// compared with the twin lane by lane. 0 when unset.
+pub fn gpu_drains() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| match std::env::var("ECHK_DRAIN_GPU") {
+        Ok(v) => v.parse::<usize>().map_or(usize::MAX, |n| if n == 0 { usize::MAX } else { n }),
+        Err(_) => 0,
+    })
+}
+
+thread_local! {
+    /// Drains waiting for the GPU, and how many this worker has sent.
+    static PENDING: RefCell<(Vec<resident_metal::DrainIn>, usize)> = RefCell::default();
+}
+
+/// Queues a drain for the GPU check (`ECHK_DRAIN_GPU`); runs the queue when it is full.
+fn queue_gpu(tcx: &Tcx, d: resident_metal::DrainIn) {
+    let full = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.1 >= gpu_drains() {
+            return false;
+        }
+        p.1 += 1;
+        p.0.push(d);
+        p.0.len() >= 256
+    });
+    if full {
+        flush_gpu(tcx);
+    }
+}
+
+/// Runs the queued drains on the GPU and compares every lane with the twin.
+pub(crate) fn flush_gpu(tcx: &Tcx) {
+    let drains = PENDING.with(|p| std::mem::take(&mut p.borrow_mut().0));
+    if drains.is_empty() {
+        return;
+    }
+    let (res, ms, max_ms) = match resident_metal::verify_drains(tcx.ents.clone(), tcx.pool.clone(), drains.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("census: GPU drains failed: {e}");
+            LOCAL.with(|l| l.borrow_mut().gpu_errors += 1);
+            return;
+        }
+    };
+    let tys = super::tys::Tys { ents: &tcx.ents, pool: &tcx.pool };
+    let (mut lanes, mut differ, mut stops, mut done) = (0u64, 0u64, 0u64, 0u64);
+    for (d, r) in drains.iter().zip(&res) {
+        let mut iv = d.ivar.clone();
+        let mut all = true;
+        for (k, lane) in d.lanes.iter().enumerate() {
+            let (mut stack, mut occ, mut defer) = (lane.clone(), vec![], vec![]);
+            let mut l = resident::Lane { stack: &mut stack, occ: &mut occ, defer: &mut defer };
+            let t = resident::drain_lane(&tys, &mut iv, &mut l, resident_metal::lane_caps(lane.len()));
+            let g = &r.lanes[k];
+            lanes += 1;
+            all &= g.out.status == 0 && t.status == 0;
+            if g.out.status == resident::st::FUEL && t.fuel > resident_metal::LANE_FREE {
+                // It prepaid from a pool another lane emptied: drained on the CPU instead.
+                stops += 1;
+                continue;
+            }
+            let same = g.out == t && g.defer == defer;
+            if !same && dbg::on(dbg::DEBUG) {
+                eprintln!("census: GPU lane differs:\n  gpu  {:?} {:?}\n  twin {t:?} {defer:?}", g.out, g.defer);
+            }
+            differ += !same as u64;
+            done += (g.out.status == 0) as u64;
+        }
+        if all && r.ivar != iv {
+            differ += 1;
+        }
+    }
+    LOCAL.with(|l| {
+        let mut l = l.borrow_mut();
+        l.gpu_drains += drains.len() as u64;
+        l.gpu_lanes += lanes;
+        l.gpu_done += done;
+        l.gpu_differ += differ;
+        l.gpu_stops += stops;
+        l.gpu_ms += ms;
+        l.gpu_max_ms = l.gpu_max_ms.max(max_ms);
+        l.gpu_batches += 1;
+    });
 }
 
 /// The per-chunk state the census keeps beside a checker.
@@ -84,6 +176,28 @@ pub struct Totals {
     /// Per body: (kinds with a `CPU` verdict as a bit set, nodes, item attempts); the same per chunk.
     pub body_kinds: Vec<(u32, u32, u32)>,
     pub chunk_kinds: Vec<(u32, u32, u32)>,
+    /// The per-body drain against `Infer::drain` (`ECHK_DRAIN_TWIN=1`): drains and lanes compared, drains that
+    /// differ (variable table, deferred pairs of a body, steps or mismatches), and the lanes' maxima.
+    pub twin_drains: u64,
+    pub twin_lanes: u64,
+    pub twin_differ: u64,
+    pub twin_max: resident::LaneOut,
+    pub twin_max_defer: u32,
+    /// Lanes by fuel used: 0, 1, 2-3, 4-7, ..
+    pub twin_fuel_hist: [u64; 24],
+    /// Stack growth beyond a lane's own pairs, at most.
+    pub twin_max_grow: u32,
+    /// `ECHK_DRAIN_GPU`: drains and lanes run on the GPU, lanes it finished, lanes (or tables) that differ from the
+    /// twin, lanes stopped by an emptied pool, GPU time, command buffers, errors.
+    pub gpu_drains: u64,
+    pub gpu_lanes: u64,
+    pub gpu_done: u64,
+    pub gpu_differ: u64,
+    pub gpu_stops: u64,
+    pub gpu_ms: f64,
+    pub gpu_max_ms: f64,
+    pub gpu_batches: u64,
+    pub gpu_errors: u64,
 }
 
 thread_local! {
@@ -171,6 +285,9 @@ impl Chk<'_> {
 
     /// At the chunk's end (after the last phase): ownership of every binding, the chunk's counters.
     pub(crate) fn census_end(&mut self) {
+        if gpu_drains() > 0 {
+            flush_gpu(&self.s.tcx);
+        }
         let Some(c) = self.census.take() else { return };
         let ic = self.inf.census.as_ref().expect("census in Infer");
         let (mut bound, mut cross, mut ownerless) = (0u64, 0u64, 0u64);
@@ -273,6 +390,15 @@ impl Infer {
     pub(crate) fn drain_census(&mut self, tcx: &mut Tcx) -> bool {
         let c = self.census.take().expect("census");
         let mut own: Vec<u32> = self.eqs.iter().map(|&(a, b)| c.pair_owner(tcx, a, b)).collect();
+        // The twin's input: the stack split into lanes by body, in order, and the variable table before the drain.
+        let twin = twin_enabled().then(|| {
+            let mut lanes: std::collections::BTreeMap<u32, Vec<(u32, u32)>> = Default::default();
+            for (k, &e) in self.eqs.iter().enumerate() {
+                lanes.entry(own[k]).or_default().push(e);
+            }
+            (self.ivar.clone(), lanes, self.deferred.len(), self.st.mismatches)
+        });
+        let mut def_owner: Vec<u32> = vec![];
         let mut per: concorde_ty::solve_cpu::tcx::FxMap<u32, u64> = Default::default();
         self.st.passes += 1;
         let mut ok = true;
@@ -296,6 +422,7 @@ impl Infer {
                 *per.entry(o).or_insert(0) += 1;
             }
             let before = self.eqs.len();
+            let dbefore = self.deferred.len();
             if !self.step(tcx, p, t, &mut kp, &mut kt) {
                 ok = false;
                 self.st.mismatches += 1;
@@ -304,9 +431,71 @@ impl Infer {
             for _ in before..self.eqs.len() {
                 own.push(o);
             }
+            for _ in dbefore..self.deferred.len() {
+                def_owner.push(o);
+            }
         }
         self.st.max_pass_len = self.st.max_pass_len.max(n);
         self.census = Some(c);
+        if let Some((mut iv, lanes, d0, m0)) = twin {
+            let tys = super::tys::Tys { ents: &tcx.ents, pool: &tcx.pool };
+            let (mut steps, mut mism, mut same) = (0u64, 0u64, true);
+            let mut mx = resident::LaneOut::default();
+            let mut max_defer = 0u32;
+            let n_lanes = lanes.len() as u64;
+            let mut hist = [0u64; 24];
+            let mut max_grow = 0u32;
+            if gpu_drains() > 0 {
+                queue_gpu(tcx, resident_metal::DrainIn { ivar: iv.clone(), lanes: lanes.values().cloned().collect() });
+            }
+            for (o, mut stack) in lanes {
+                let n0 = stack.len() as u32;
+                let (mut occ, mut defer) = (vec![], vec![]);
+                let mut lane = resident::Lane { stack: &mut stack, occ: &mut occ, defer: &mut defer };
+                let r = resident::drain_lane(&tys, &mut iv, &mut lane, resident::Caps::UNBOUNDED);
+                steps += r.steps as u64;
+                mism += r.mismatches as u64;
+                same &= r.status == 0;
+                let real: Vec<(u32, u32)> =
+                    (d0..self.deferred.len()).filter(|&k| def_owner[k - d0] == o).map(|k| self.deferred[k]).collect();
+                same &= real == defer;
+                max_defer = max_defer.max(defer.len() as u32);
+                max_grow = max_grow.max(r.max_stack.saturating_sub(n0));
+                hist[log2_bucket(r.fuel as u64, 24)] += 1;
+                if r.fuel > 1 << 16 && dbg::on(dbg::DEBUG) {
+                    eprintln!(
+                        "drain twin: lane of body {o} took {} fuel ({} steps, chain {})",
+                        r.fuel, r.steps, r.max_chain
+                    );
+                }
+                mx.steps = mx.steps.max(r.steps);
+                mx.fuel = mx.fuel.max(r.fuel);
+                mx.max_stack = mx.max_stack.max(r.max_stack);
+                mx.max_occurs = mx.max_occurs.max(r.max_occurs);
+                mx.max_chain = mx.max_chain.max(r.max_chain);
+            }
+            same &= iv == self.ivar && steps == n && mism == self.st.mismatches - m0;
+            if !same && dbg::on(dbg::DEBUG) {
+                eprintln!("drain twin differs: steps {steps} / {n}, mismatches {mism} / {}", self.st.mismatches - m0);
+            }
+            LOCAL.with(|l| {
+                let mut l = l.borrow_mut();
+                l.twin_drains += 1;
+                l.twin_lanes += n_lanes;
+                l.twin_differ += !same as u64;
+                let m = &mut l.twin_max;
+                m.steps = m.steps.max(mx.steps);
+                m.fuel = m.fuel.max(mx.fuel);
+                m.max_stack = m.max_stack.max(mx.max_stack);
+                m.max_occurs = m.max_occurs.max(mx.max_occurs);
+                m.max_chain = m.max_chain.max(mx.max_chain);
+                l.twin_max_defer = l.twin_max_defer.max(max_defer);
+                for (a, b) in l.twin_fuel_hist.iter_mut().zip(hist) {
+                    *a += b;
+                }
+                l.twin_max_grow = l.twin_max_grow.max(max_grow);
+            });
+        }
         LOCAL.with(|l| {
             let mut l = l.borrow_mut();
             l.drains += 1;
@@ -324,7 +513,7 @@ impl Infer {
 
 /// Moves this thread's counters into the global total.
 pub fn flush() {
-    if !enabled() {
+    if !enabled() && !twin_enabled() {
         return;
     }
     let p = LOCAL.with(|l| std::mem::take(&mut *l.borrow_mut()));
@@ -366,11 +555,93 @@ pub fn flush() {
     t.max_vars_chunk = t.max_vars_chunk.max(p.max_vars_chunk);
     t.body_kinds.extend_from_slice(&p.body_kinds);
     t.chunk_kinds.extend_from_slice(&p.chunk_kinds);
+    t.twin_drains += p.twin_drains;
+    t.twin_lanes += p.twin_lanes;
+    t.twin_differ += p.twin_differ;
+    let (m, o) = (&mut t.twin_max, &p.twin_max);
+    m.steps = m.steps.max(o.steps);
+    m.fuel = m.fuel.max(o.fuel);
+    m.max_stack = m.max_stack.max(o.max_stack);
+    m.max_occurs = m.max_occurs.max(o.max_occurs);
+    m.max_chain = m.max_chain.max(o.max_chain);
+    t.twin_max_defer = t.twin_max_defer.max(p.twin_max_defer);
+    for i in 0..24 {
+        t.twin_fuel_hist[i] += p.twin_fuel_hist[i];
+    }
+    t.twin_max_grow = t.twin_max_grow.max(p.twin_max_grow);
+    t.gpu_drains += p.gpu_drains;
+    t.gpu_lanes += p.gpu_lanes;
+    t.gpu_done += p.gpu_done;
+    t.gpu_differ += p.gpu_differ;
+    t.gpu_stops += p.gpu_stops;
+    t.gpu_ms += p.gpu_ms;
+    t.gpu_max_ms = t.gpu_max_ms.max(p.gpu_max_ms);
+    t.gpu_batches += p.gpu_batches;
+    t.gpu_errors += p.gpu_errors;
+}
+
+/// Takes the global total (and resets it).
+pub fn take() -> Totals {
+    TOTAL.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
+}
+
+static LAST: Mutex<Option<Totals>> = Mutex::new(None);
+
+/// The totals `report` printed last (`exec::run` and `run_typed` print them when the census or the drain check is on).
+pub fn last() -> Totals {
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
 /// Takes the global total (and resets it) as a printable report.
 pub fn report() -> String {
-    let t = TOTAL.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let t = take();
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+    if t.twin_drains > 0 {
+        let m = &t.twin_max;
+        let s = format!(
+            "drain twin (per body): {} drains, {} lanes, {} drains differ from Infer::drain; lane maxima: steps {}, \
+             fuel {}, stack {} (growth {}), occurs stack {}, chain {}, deferred {}\n  lanes by fuel (0, 1, 2-3, 4-7, \
+             ..): {:?}\n",
+            t.twin_drains,
+            t.twin_lanes,
+            t.twin_differ,
+            m.steps,
+            m.fuel,
+            m.max_stack,
+            t.twin_max_grow,
+            m.max_occurs,
+            m.max_chain,
+            t.twin_max_defer,
+            t.twin_fuel_hist
+        );
+        let s = if t.gpu_drains + t.gpu_errors > 0 {
+            s + &format!(
+                "  GPU (chk_drain_lanes): {} drains, {} lanes ({} finished), {} differ from the twin, {} stopped by an \
+                 emptied pool; {:.2} ms in {} command buffers (the slowest {:.2} ms; at most {:.1} by construction), {} \
+                 errors\n",
+                t.gpu_drains,
+                t.gpu_lanes,
+                t.gpu_done,
+                t.gpu_differ,
+                t.gpu_stops,
+                t.gpu_ms,
+                t.gpu_batches,
+                t.gpu_max_ms,
+                resident_metal::worst_case_ms(),
+                t.gpu_errors
+            )
+        } else {
+            s
+        };
+        if !enabled() {
+            return s;
+        }
+        return s + &report_census(t);
+    }
+    report_census(t)
+}
+
+fn report_census(t: Totals) -> String {
     let mut tot: Vec<u32> = t.chunk_rounds.iter().map(|r| r[0] + r[1] + r[2]).collect();
     tot.sort_unstable();
     let q = |v: &[u32], p: f64| if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * p) as usize] };

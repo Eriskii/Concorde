@@ -140,7 +140,7 @@ pub fn run(
         crate::gpu::census::flush();
     });
     let wall = t0.elapsed().as_secs_f64() * 1e3;
-    if crate::gpu::census::enabled() {
+    if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
         eprint!("[check] {threads} threads {}", crate::gpu::census::report());
     }
     let mut all = out.into_inner().unwrap();

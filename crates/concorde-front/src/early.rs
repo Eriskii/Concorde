@@ -73,6 +73,7 @@ impl Early {
     /// now (on the GPU if there are enough). The nodes are what `append_parsed` of one `parse_fragments` over the staged
     /// range gives; returns their first index and the parse errors (relative to `st.lo`), for `Expander::link_bodies`.
     /// `room` (faulting in the arena's next pages) is joined before the nodes are appended.
+    #[allow(clippy::too_many_arguments)]
     pub fn parse_staged(
         self,
         ex: &mut Expander,
@@ -81,15 +82,19 @@ impl Early {
         st: &StagedBodies,
         copies: &[(u32, Option<(u32, u32)>)],
         room: Option<crate::adapt::Room>,
+        deferred: Option<crate::deferred::Deferred>,
     ) -> Result<(usize, Vec<SynError>, EarlyStats), String> {
         let n = st.order.len();
         let end = |i: usize| if i + 1 < n { st.starts[i + 1] } else { st.hi as u32 };
-        // Which piece comes from where: `(0, early piece)`, `(1, late piece on the GPU)` or `(2, late piece on the CPU)`.
+        // Which piece comes from where: `(0, early piece)`, `(1, late piece on the GPU)`, `(2, late piece on the CPU)` or
+        // `(3, piece of the deferred bodies' batch)`.
         let mut src: Vec<(usize, usize)> = Vec::with_capacity(n);
         let mut late = vec![];
         // The batch's leaves and the staged ones both come in arena order: a cursor finds them, a search the others.
         let ep = &self.pieces;
         let mut cur = 0;
+        // The deferred bodies' batch holds pieces in staged order: a cursor.
+        let mut dcur = 0;
         for (i, &(leaf, copy)) in copies.iter().enumerate() {
             while cur < ep.len() && ep[cur].0 < leaf {
                 cur += 1;
@@ -99,18 +104,32 @@ impl Early {
             } else {
                 ep.binary_search_by_key(&leaf, |p| p.0).ok()
             };
-            match hit.map(|h| ep[h]) {
-                Some((_, p, range)) if copy == Some(range) && st.order[i] == leaf => src.push((0, p as usize)),
-                _ => {
-                    src.push((1, late.len()));
-                    late.push(i);
+            if let Some((_, p, range)) = hit.map(|h| ep[h])
+                && copy == Some(range)
+                && st.order[i] == leaf
+            {
+                src.push((0, p as usize));
+                continue;
+            }
+            if let Some(dfr) = deferred.as_ref()
+                && dcur < dfr.leaves.len()
+                && dfr.leaves[dcur] == leaf
+                && st.order[i] == leaf
+            {
+                dcur += 1;
+                if dfr.same(ex, dcur - 1, st.starts[i] as usize, end(i) as usize) {
+                    src.push((3, dcur - 1));
+                    continue;
                 }
             }
+            src.push((1, late.len()));
+            late.push(i);
         }
         let late_n: usize = late.iter().map(|&i| (end(i) - st.starts[i]) as usize).sum();
         // The CPU twin parses the longest late pieces while the GPU parses the others: the GPU parse is bound by the
         // depth of its longest units, which the CPU runs at native speed.
-        let to_cpu = cpu_share(&late, |i| (end(i) - st.starts[i]) as usize, late_n);
+        let share = if dcur > 0 { CPU_SHARE_DEFERRED } else { CPU_SHARE };
+        let to_cpu = cpu_share(&late, |i| (end(i) - st.starts[i]) as usize, late_n, share);
         let (mut on_gpu, mut on_cpu) = ((vec![], vec![]), (vec![], vec![]));
         for (k, &i) in late.iter().enumerate() {
             let (side, part) = if to_cpu[k] { (&mut on_cpu, 2) } else { (&mut on_gpu, 1) };
@@ -158,13 +177,24 @@ impl Early {
         let span = concorde_cpu::trace::span("wait: early batch");
         let (early, fs) = self.pending.finish(gpu.1, gpu.0)?;
         drop(span);
+        let span = concorde_cpu::trace::span("wait: deferred bodies' batch");
+        let dparsed = match deferred {
+            Some(d) => {
+                let (r, _) = d.pending.finish(gpu.1, gpu.0)?;
+                Some((r, d.at))
+            }
+            None => None,
+        };
+        drop(span);
         let _span = concorde_cpu::trace::span("assemble parsed pieces");
         es.wait_ms = t.elapsed().as_secs_f64() * 1e3;
         es.early_gpu_ms = fs.gpu_ms;
         let t = std::time::Instant::now();
         let lg = late_gpu.as_ref().map_or_else(|| Part::empty(&gpu_at), |r| Part::gpu(r, &gpu_at));
         let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
-        let parts = [Part::gpu(&early, &self.at), lg, lc];
+        let no_at = [0u32];
+        let ld = dparsed.as_ref().map_or_else(|| Part::empty(&no_at), |(r, at)| Part::gpu(r, at));
+        let parts = [Part::gpu(&early, &self.at), lg, lc, ld];
         if let Some(r) = room {
             r.join();
         }
@@ -175,9 +205,9 @@ impl Early {
 }
 
 /// Which of the late pieces `late` (lengths `len`, `total` tokens in all) the CPU twin parses: the longest ones, up to
-/// `CPU_SHARE` of the tokens (`CONCORDE_LATE_CPU` overrides, in percent); none when the GPU would not be used.
-fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize) -> Vec<bool> {
-    let pct = std::env::var("CONCORDE_LATE_CPU").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(CPU_SHARE);
+/// `share` percent of the tokens (`CONCORDE_LATE_CPU` overrides); none when the GPU would not be used.
+fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize, share: usize) -> Vec<bool> {
+    let pct = std::env::var("CONCORDE_LATE_CPU").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(share);
     if total < GPU_MIN_TOKENS {
         return vec![true; late.len()];
     }
@@ -199,6 +229,12 @@ fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize) -> Vec<
 
 /// Percent of the late tokens the CPU twin takes (the longest pieces).
 const CPU_SHARE: usize = 30;
+
+/// The same once the deferred bodies' batch took its pieces (`deferred.rs`): what is left is about 437k tokens of the
+/// std graph's 758k, and the GPU's part is bound by its longest units, so the CPU takes more of them. Late parse (CPU
+/// twin and the wait for the GPU) with the batch: 7.7 ms at 30%, 3.8 at 50, 4.3-4.6 at 70; without it 7.8-10.2 at 30,
+/// 5.6-7.3 at 40, 6.6-6.8 at 50 (single runs, load 8-11, the user's GPU jobs running).
+const CPU_SHARE_DEFERRED: usize = 50;
 
 /// The tokens `ranges` of the expander's buffer one after another in GPU-visible columns (copied on the pool), where
 /// each range starts there, and how many tokens there are.

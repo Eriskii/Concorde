@@ -14,6 +14,7 @@ pub mod bodies;
 pub mod cfgattr;
 mod chain;
 pub mod compat;
+mod deferred;
 pub mod early;
 pub mod inputs;
 pub mod macros;

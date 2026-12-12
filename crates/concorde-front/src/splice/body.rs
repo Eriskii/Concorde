@@ -58,6 +58,11 @@ impl Cx<'_> {
             self.dead += 1;
             return;
         }
+        if !self.is_dirty(i) {
+            // No item, macro or body below: every node is item-free.
+            self.run(i, parent, flag::NOT_HEADER);
+            return;
+        }
         let kd = a.kind(iu);
         if is_item(kd) {
             let mut q = Queue::new();
@@ -85,32 +90,25 @@ impl Cx<'_> {
                 for r in roots {
                     self.body(r, parent);
                 }
-                // The last statement of a `m!(..);` is a statement with a semicolon.
-                if kd == k::STMT_SEMI {
-                    let mut last = None;
-                    let mut c = before;
-                    while c < self.rows.len() {
-                        last = Some(c);
-                        c += self.rows[c][2].max(1) as usize;
-                    }
-                    if let Some(l) = last
-                        && self.rows[l][0] & 0xFFFF == k::STMT_EXPR as u32
-                    {
-                        self.rows[l][0] = (self.rows[l][0] & !0xFFFF) | k::STMT_SEMI as u32;
-                    }
+                // The last statement of a `m!(..);` is a statement with a semicolon: the last row (a node or a run)
+                // emitted at this level.
+                if kd == k::STMT_SEMI
+                    && let Some(l) = (before..self.rows.len()).rev().find(|&c| self.rows[c][1] == parent)
+                    && self.rows[l][0] & 0xFFFF == k::STMT_EXPR as u32
+                {
+                    self.rows[l][0] = (self.rows[l][0] & !0xFFFF) | k::STMT_SEMI as u32;
                 }
                 return;
             }
         }
-        let new = self.rows.len() as u32;
         let items = self.items;
-        self.rows.push([a.head[iu], parent, 0, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, 0]);
+        let (ri, new) = self.push([a.head[iu], parent, 0, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, 0, 1]);
         for c in a.children(iu) {
             self.body(c as u32, new);
         }
-        self.rows[new as usize][2] = self.rows.len() as u32 - new;
+        self.rows[ri][2] = self.n - new;
         if self.items == items {
-            self.rows[new as usize][7] |= flag::NOT_HEADER;
+            self.rows[ri][7] |= flag::NOT_HEADER;
         }
     }
 }

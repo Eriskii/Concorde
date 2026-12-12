@@ -12,8 +12,10 @@ inline bool queue_chunk(device uint4* uq, device atomic_uint* ctl, uint unit_cap
 }
 
 // Skips the type after `as` starting at p (only as much as can hide a comma: `Vec<A, B>`, `fn(A, B)`), returns its end.
-inline uint skip_cast_type(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end) {
+inline uint skip_cast_type(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end,
+                           thread GpuFuel& gf) {
     for (;;) {
+        if (!fuel_take(gf)) return p;
         uint c = cls_at(cls, p, end);
         if (c == C_AMP || c == C_STAR || c == C_KW_MUT || c == C_KW_CONST || c == C_LIFETIME || c == C_KW_DYN) { p++; continue; }
         break;
@@ -22,18 +24,19 @@ inline uint skip_cast_type(device const uchar* cls, device const uint* tm, threa
     if (c == C_KW_FN) {
         p++;
         if (cls_at(cls, p, end) == C_LPAREN) p = tm[p] + 1;
-        if (cls_at(cls, p, end) == C_ARROW) p = skip_cast_type(cls, tm, sets, p + 2, end);
+        if (cls_at(cls, p, end) == C_ARROW) p = skip_cast_type(cls, tm, sets, p + 2, end, gf);
         return p;
     }
     if (c == C_LPAREN || c == C_LBRACK) return tm[p] + 1;
     if (!in_set(sets, SETID_PATHSEG, c)) return p;
     p++;
     for (;;) {
+        if (!fuel_take(gf)) return p;
         uint n = cls_at(cls, p, end);
-        if (n == C_LT) { p = skip_angles(cls, tm, p, end); continue; }
+        if (n == C_LT) { p = skip_angles(cls, tm, p, end, gf); continue; }
         if (n == C_COLONCOLON) {
             uint c2 = cls_at(cls, p + 2, end);
-            if (c2 == C_LT) { p = skip_angles(cls, tm, p + 2, end); continue; }
+            if (c2 == C_LT) { p = skip_angles(cls, tm, p + 2, end, gf); continue; }
             if (in_set(sets, SETID_PATHSEG, c2)) { p += 3; continue; }
         }
         return p;
@@ -54,28 +57,29 @@ inline bool ends_operand(uint c) {
 // separator. `prev_op`: the previous item ended an operand. Returns the new position; stops without consuming
 // when it sees a depth-0 COMMA.
 inline uint scan_expr_item(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p,
-                           uint end, thread bool& prev_op) {
+                           uint end, thread bool& prev_op, thread GpuFuel& gf) {
     uint c = cls[p];
     if (is_open_c(c)) { prev_op = true; return tm[p] + 1; }
     if (c == C_HASH && cls_at(cls, p + 1, end) == C_LBRACK) { prev_op = false; return tm[p + 1] + 1; }
-    if (c == C_COLONCOLON && cls_at(cls, p + 2, end) == C_LT) { prev_op = true; return skip_angles(cls, tm, p + 2, end); }
-    if (c == C_KW_AS) { prev_op = true; return skip_cast_type(cls, tm, sets, p + 1, end); }
+    if (c == C_COLONCOLON && cls_at(cls, p + 2, end) == C_LT) { prev_op = true; return skip_angles(cls, tm, p + 2, end, gf); }
+    if (c == C_KW_AS) { prev_op = true; return skip_cast_type(cls, tm, sets, p + 1, end, gf); }
     if (c == C_PIPE && !prev_op) {
         // closure parameters: skip to the closing `|`, then a return type (`-> Result<A, B>` hides a comma)
         uint q = p + 1;
         if (cls_at(cls, q, end) != C_PIPE) {
             while (q < end) {
+                if (!fuel_take(gf)) break;
                 uint d = cls[q];
                 if (d == C_PIPE) break;
                 q = is_open_c(d) ? tm[q] + 1 : q + glue(d);
             }
         }
         q++;
-        if (cls_at(cls, q, end) == C_ARROW) q = skip_cast_type(cls, tm, sets, q + 2, end);
+        if (cls_at(cls, q, end) == C_ARROW) q = skip_cast_type(cls, tm, sets, q + 2, end, gf);
         prev_op = false;
         return q;
     }
-    if (c == C_LT && !prev_op) { prev_op = false; return skip_angles(cls, tm, p, end); }
+    if (c == C_LT && !prev_op) { prev_op = false; return skip_angles(cls, tm, p, end, gf); }
     prev_op = ends_operand(c);
     return p + glue(c);
 }
@@ -85,11 +89,12 @@ inline uint scan_expr_item(device const uchar* cls, device const uint* tm, threa
 // Returns the number of cuts, or SPLIT_ABORT. With `emit`, queues the chunks (and sets `overflow` on queue overflow).
 inline uint scan_cuts(uint kind, device const uchar* cls, device const uint* tm, threadgroup const uint* sets,
                       uint pos, uint end, uint par, uint chunk, device uint4* uq, device atomic_uint* ctl,
-                      uint unit_cap, bool emit, thread bool& overflow) {
+                      uint unit_cap, bool emit, thread bool& overflow, thread GpuFuel& gf) {
     uint entry = ENTRY_STMTS + kind;
     uint cs = pos, p = pos, cuts = 0;
     bool prev_op = false, in_pattern = true;
     while (p < end) {
+        if (!fuel_take(gf)) return cuts;
         uint c = cls[p];
         uint pn;
         bool cut = false;
@@ -119,7 +124,7 @@ inline uint scan_cuts(uint kind, device const uchar* cls, device const uint* tm,
         } else {
             if (c == C_COMMA) { pn = p + 1; cut = true; prev_op = false; if (kind == 2) in_pattern = true; }
             else if (kind == 2 && c == C_FATARROW) return SPLIT_ABORT;   // previous body had no comma
-            else pn = scan_expr_item(cls, tm, sets, p, end, prev_op);
+            else pn = scan_expr_item(cls, tm, sets, p, end, prev_op, gf);
         }
         p = pn;
         if (cut && p < end && p - cs >= chunk) {
@@ -137,15 +142,17 @@ inline uint scan_cuts(uint kind, device const uchar* cls, device const uint* tm,
 // branches (each starts at `else`) as chunks of about `chunk` tokens.
 inline uint scan_else_chain(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos,
                             uint end, uint par, uint chunk, device uint4* uq, device atomic_uint* ctl, uint unit_cap,
-                            bool emit, thread bool& overflow, thread uint& cuts) {
+                            bool emit, thread bool& overflow, thread uint& cuts, thread GpuFuel& gf) {
     uint p = pos, cs = pos;
     cuts = 0;
     while (cls_at(cls, p, end) == C_KW_ELSE) {
+        if (!fuel_take(gf)) return pos;
         uint q = p + 1;
         if (cls_at(cls, q, end) == C_KW_IF) {
             q++;
             // condition: up to the first depth-0 `{`
             for (;;) {
+                if (!fuel_take(gf)) return pos;
                 uint c = cls_at(cls, q, end);
                 if (c == C_LBRACE) break;
                 if (c == C_EOF || c == C_SEMI || is_close_c(c) || c == C_KW_UNSAFE || c == C_KW_CONST || c == C_KW_ASYNC ||

@@ -84,16 +84,15 @@ pub(crate) struct Pass {
     pub total: GpuBuffer<u32>,
     pub arena_args: GpuBuffer<u32>,
     pub ast: Ast,
-    /// Tokens the pass was sized for (the command buffer's pool, `isa::pool_for`).
-    pub n_tokens: usize,
 }
 
 impl Pass {
-    /// Fills the command buffer's pool (`ctl[CTL_POOL]`, docs/GPU-SAFETY.md). Called while encoding the first level
-    /// and the relocation: the value written before the commit is the one the command buffer starts with.
+    /// Fills the command buffer's pool (`ctl[CTL_POOL]`) and empties its path budget (`CTL_LVLMAX`, `CTL_PATH`;
+    /// docs/GPU-SAFETY.md). Called while encoding the first level and the relocation: the values written before the
+    /// commit are the ones the command buffer starts with.
     fn arm_fuel(&self) {
         let mut c = self.ctl.reinterpret::<u32>();
-        c.as_mut_slice()[5] = crate::isa::pool_for(self.n_tokens);
+        c.as_mut_slice()[5..9].copy_from_slice(&[crate::isa::POOL, 0, 0, 0]);
     }
 }
 
@@ -112,7 +111,7 @@ impl Parser {
     ) -> Result<Pass, String> {
         Ok(Pass {
             uq: ctx.alloc_buffer::<[u32; 4]>(lim.unit_cap)?,
-            ctl: ctx.alloc_zeroed::<u32>(6)?,
+            ctl: ctx.alloc_zeroed::<u32>(9)?,
             lvl: ctx.alloc_buffer::<u32>(levels + 2)?,
             args: ctx.alloc_buffer::<u32>(3 * (levels + 1))?,
             uerr: ctx.alloc_buffer::<[u32; 2]>(lim.unit_cap)?,
@@ -123,7 +122,6 @@ impl Parser {
             total: ctx.alloc_buffer::<u32>(1)?,
             arena_args: ctx.alloc_buffer::<u32>(3)?,
             ast: Ast::alloc(ctx, lim.nodes_cap)?,
-            n_tokens,
         })
     }
 
@@ -330,10 +328,23 @@ impl Parser {
     }
 
     /// `Err` if a kernel loop of the pass ran out of fuel (GPU safety, docs/GPU-SAFETY.md): a record chain walk
-    /// (`ctl[CTL_FUEL]`), a unit's budget (`ERR_FUEL`) or the command buffer's pool (`ctl[CTL_POOL]` emptied). Running
-    /// out is never a syntax error.
+    /// (`ctl[CTL_FUEL]`), a unit's budget (`ERR_FUEL`) or the command buffer's pool (`ctl[CTL_POOL]` emptied, also when
+    /// a unit ran out of the path budget). Running out is never a syntax error. `CONCORDE_SYN_FUEL=1` prints what the
+    /// command buffer took of both.
     pub(crate) fn check_fuel(pass: &Pass) -> Result<(), String> {
         let ctl = pass.ctl.as_slice();
+        if std::env::var_os("CONCORDE_SYN_FUEL").is_some() {
+            let path = ctl[7] as u64 + ctl[6] as u64;
+            eprintln!(
+                "[syntax fuel] path {path} of {} steps (the longest unit of each level, added up), pool {} of {} steps \
+                 taken, longest record chain {} of {} links",
+                crate::isa::PATH_MAX,
+                crate::isa::POOL - ctl[5].min(crate::isa::POOL),
+                crate::isa::POOL,
+                ctl[8],
+                crate::isa::REC_WALK_MAX
+            );
+        }
         if ctl[4] != 0 {
             return Err(format!(
                 "concorde-syntax: {} record chain walks ran out of fuel (syn_rec_pos, syn_deep_queue)",
@@ -345,10 +356,12 @@ impl Parser {
         if out != 0 || ctl[5] == 0 {
             return Err(format!(
                 "concorde-syntax: the parser ran out of fuel ({out} units out of their budget of at most {} \
-                 instructions; command buffer pool {} of {} steps left)",
+                 instructions; command buffer pool {} of {} steps left; path budget {} of {} steps used)",
                 crate::isa::UNIT_FUEL_MAX,
                 ctl[5],
-                crate::isa::pool_for(pass.n_tokens)
+                crate::isa::POOL,
+                ctl[7],
+                crate::isa::PATH_MAX
             ));
         }
         Ok(())

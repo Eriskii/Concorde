@@ -68,6 +68,10 @@ kernel void syn_parse_plan(
     constant uint2&     p     [[buffer(3)]]   // (level, unit_cap)
 ) {
     uint end = min(atomic_load_explicit(&ctl[CTL_QTAIL], memory_order_relaxed), p.y);
+    // The path budget (docs/GPU-SAFETY.md): the longest unit of the level before is added to what the command buffer's
+    // levels have taken in a row; the units of the next level may take only what is left (`syn_parse`).
+    uint lvl_max = atomic_exchange_explicit(&ctl[CTL_LVLMAX], 0u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ctl[CTL_PATH], min(lvl_max, PATH_MAX), memory_order_relaxed);
     uint start = lvl[p.x];
     lvl[p.x + 1] = end;
     args[3 * p.x] = (end - start + PARSE_TG - 1u) / PARSE_TG;
@@ -117,13 +121,15 @@ kernel void syn_rec_pos(
     uint t = p_tok[r];
     uint j = 0;
     // Fuel (docs/GPU-SAFETY.md): an acyclic chain has fewer links than there are records, and legal input makes long
-    // ones (the 6,000 terms of `a + b + ...` start at one token); beyond WALK_FREE links a walk prepays from the command
-    // buffer's pool. Running out sets ctl[CTL_FUEL] and empties the pool, which fails the pass (`check_fuel`).
-    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], used, WALK_FREE);
+    // ones (the 6,000 terms of `a + b + ...` start at one token), at most REC_WALK_MAX; beyond WALK_FREE links a walk
+    // prepays WALK_CHUNK at a time from the command buffer's pool. Running out sets ctl[CTL_FUEL] and empties the pool,
+    // which fails the pass (`check_fuel`).
+    GpuFuel gf = fuel_begin_chunk(&ctl[CTL_POOL], min(used, REC_WALK_MAX), WALK_FREE, WALK_CHUNK);
     for (uint q = p_pref[r]; q != NONE && p_tok[q] == t; q = p_pref[q]) {
         if (!fuel_take(gf)) { atomic_fetch_add_explicit(&ctl[CTL_FUEL], 1u, memory_order_relaxed); break; }
         j++;
     }
+    if (j > WALK_FREE) atomic_fetch_max_explicit(&ctl[CTL_CHAIN], j, memory_order_relaxed);
     p_at[r] = S[t] + j;
 }
 
@@ -218,7 +224,7 @@ kernel void syn_deep_queue(
     uint t = p_tok[r];
     uint j = 0u;
     uint q = p_pref[r];
-    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], 0xFFFFFFFFu, WALK_FREE);
+    GpuFuel gf = fuel_begin_chunk(&ctl[CTL_POOL], 0xFFFFFFFFu, WALK_FREE, WALK_CHUNK);
     for (uint fuel = p.w; q != NONE && p_tok[q] == t; fuel--) {
         if (fuel == 0u) { atomic_store_explicit(&ctl[CTL_OVERFLOW], 1u, memory_order_relaxed); return; }
         if (!fuel_take(gf)) { atomic_fetch_add_explicit(&ctl[CTL_FUEL], 1u, memory_order_relaxed); return; }

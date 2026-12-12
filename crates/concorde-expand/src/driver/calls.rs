@@ -252,6 +252,8 @@ impl Expander {
         }
         let base = self.append_parsed(parsed.arena.seg(), lo as u32, NONE);
         let first_exp = self.expansions.len();
+        self.exp_of.reserve(jobs.len());
+        self.expansions.reserve(jobs.len());
         for &(node, m, arm, _) in &jobs {
             let idx = self.expansions.len() as u32;
             self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: NONE, arm, ctx_base: 0, args: (0, 0) });

@@ -188,6 +188,8 @@ impl Expander {
         // after a unit with a parse error, whose sizes need not be consistent, and lose the roots of later units.)
         let span = concorde_cpu::trace::span("link: roots");
         let mut piece = Piece::default();
+        // One entry per staged leaf at most: reserved at once rather than grown (and rehashed) as the roots come.
+        self.body_root.reserve(st.order.len());
         for i in self.roots_from(base) {
             let j = piece.of(&st.starts, self.arena.tok_lo[i as usize]);
             self.arena.parent[i as usize] = st.order[j];

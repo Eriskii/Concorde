@@ -893,6 +893,9 @@ pub(crate) fn rounds<'a>(
                         err = em.run(round).err();
                     }
                 }
+                if err.is_none() {
+                    err = em.finish().err();
+                }
                 err.map_or(Ok(em.done()), Err)
             })
         });
@@ -939,7 +942,12 @@ pub(crate) fn rounds<'a>(
             let (mut placed, mut bound) = (vec![vec![]; n], vec![0; n]);
             if last {
                 drop(flat_tx.take());
-                match flat_h.take().map(|h| h.join()) {
+                let tj = Instant::now();
+                let joined = flat_h.take().map(|h| h.join());
+                if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+                    eprintln!("flat: the rounds waited {:.2} ms for the emitter", tj.elapsed().as_secs_f64() * 1e3);
+                }
+                match joined {
                     Some(Ok(Ok(d))) => {
                         (placed, bound) = (d.placed, d.bound);
                         flat_done = Some((d.out, d.batches, d.gpu_ms, d.ms, d.mismatches));

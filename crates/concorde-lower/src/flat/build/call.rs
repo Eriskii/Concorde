@@ -55,7 +55,7 @@ impl Fb<'_, '_, '_> {
 
     /// Whether `call_def` of `def` takes a path the walk covers, as far as `def` alone tells (foreign fns, intrinsics
     /// other than `intr.rs`'s and drop glue do not): checked before the arguments, it stops the walk early.
-    fn callee_covered(&self, def: u32) -> B<()> {
+    pub(super) fn callee_covered(&self, def: u32) -> B<()> {
         if matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT) {
             return Ok(());
         }

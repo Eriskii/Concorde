@@ -13,7 +13,10 @@ mod call;
 mod ctl;
 mod expr;
 mod intr;
+mod micro;
 mod ops;
+
+use micro::vk;
 
 use super::prog::{NO_SC, NONE, Prog, op};
 use super::twin;
@@ -22,9 +25,9 @@ use crate::inst::{Key, kind};
 use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::cpu::StencilCheck;
-use concorde_codegen::ir::{ModuleBuf, Op};
+use concorde_codegen::ir::ModuleBuf;
 use concorde_codegen::opcodes::*;
-use concorde_resolve::consts::dk;
+use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
@@ -91,15 +94,8 @@ pub struct Scratch {
     pub mono0: FxMap<u32, u32>,
     /// The data offset of the `Location` of each source byte asked for (`Cx::location_data` of its line and column).
     pub locs: FxMap<u32, u32>,
-}
-
-/// Kinds of values (what emission's descriptors will be): nothing, zero-sized, a scalar, a place (with its metadata).
-mod vk {
-    pub const EMPTY: u8 = 0;
-    pub const ZST: u8 = 1;
-    pub const SC: u8 = 2;
-    pub const PL: u8 = 3;
-    pub const META: u8 = 4;
+    /// What the walk reads of `Cx::tl`, by type (a cache of the cache, without its reference counts).
+    pub tls: FxMap<u32, Tl>,
 }
 
 pub struct Fb<'w, 'c, 'a> {
@@ -214,74 +210,6 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         Ok(self.p.ins(opc, w))
     }
 
-    /// The kind of value instruction `opc` makes (`vk`), as emission derives it from its operands' kinds; where the
-    /// lowerer fails on its operands' values (a fat pointer not in memory, a scalar wanted from a zero-sized value),
-    /// the walk stops, and the lowerer makes the function the stub it makes.
-    fn value_kind(&self, opc: u32, w: &[u32]) -> B<u8> {
-        let k = |i: usize| self.sc.kinds.get(w[i] as usize).copied().unwrap_or(vk::EMPTY);
-        Ok(match opc {
-            op::PARAM_PL | op::OBJ | op::V_PLACE | op::FAT => vk::PL,
-            op::CONST | op::TMP | op::LD | op::GADDR | op::PAIR | op::FLAG | op::INT_CONV => vk::SC,
-            op::SC => {
-                if k(0) == vk::ZST {
-                    return Err(bail!());
-                }
-                vk::SC
-            }
-            op::LOAD_V | op::UNDEF => {
-                let (size, sc) = if opc == op::LOAD_V { (w[1], w[2]) } else { (w[0], w[2]) };
-                if size == 0 {
-                    vk::ZST
-                } else if sc != NO_SC {
-                    vk::SC
-                } else if opc == op::LOAD_V {
-                    k(0)
-                } else {
-                    vk::PL
-                }
-            }
-            op::BORROW => {
-                if k(0) & vk::META != 0 {
-                    vk::PL
-                } else {
-                    vk::SC
-                }
-            }
-            op::DEREF => {
-                let x = k(0);
-                if w[1] != 0 {
-                    if x & 3 != vk::PL {
-                        return Err(bail!());
-                    }
-                    vk::PL | vk::META
-                } else {
-                    if x == vk::ZST {
-                        return Err(bail!());
-                    }
-                    vk::PL
-                }
-            }
-            op::FIELD => vk::PL | if w[2] != 0 { k(0) & vk::META } else { 0 },
-            op::META => vk::SC,
-            op::CALL | op::CALL_IND => {
-                let n = w[5] as usize;
-                for j in 0..n {
-                    if matches!(Self::abi(w[7 + 3 * j]), 1 | 2) && k(6 + 3 * j) == vk::ZST {
-                        return Err(bail!());
-                    }
-                }
-                match (w[4] != 0, Self::abi(w[1])) {
-                    (true, _) | (_, 0) => vk::ZST,
-                    (_, 3) => vk::PL,
-                    _ if w[3] != NO_SC => vk::SC,
-                    _ => vk::PL,
-                }
-            }
-            op::ZST => vk::ZST,
-            _ => vk::EMPTY,
-        })
-    }
-
     fn mono(&mut self, t: u32) -> B<u32> {
         let memo = if self.args.is_empty() { &mut self.sc.mono0 } else { &mut self.sc.tmemo };
         if let Some(&r) = memo.get(&t) {
@@ -302,8 +230,13 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
     }
 
     fn tl(&mut self, t: u32) -> B<Tl> {
+        if let Some(&l) = self.sc.tls.get(&t) {
+            return Ok(l);
+        }
         let l = self.cx.tl(t).map_err(|_| bail!())?;
-        Ok(Tl { size: l.size, align: l.align, sc: l.sc.map_or(NO_SC, |s| s as u32) })
+        let l = Tl { size: l.size, align: l.align, sc: l.sc.map_or(NO_SC, |s| s as u32) };
+        self.sc.tls.insert(t, l);
+        Ok(l)
     }
 
     fn abi(size: u32) -> u32 {
@@ -315,103 +248,6 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         }
     }
 
-    // `FuncBuilder` and the `Fx` helpers over it, as micro-instructions.
-
-    /// `Fx::konst` (not 128-bit).
-    fn konst(&mut self, ty: u8, v: u64) -> B<u32> {
-        if ty == TY_I128 {
-            return Err(bail!());
-        }
-        self.ins(op::CONST, &[ty as u32, v as u32, (v >> 32) as u32], 16)
-    }
-
-    fn tmp(&mut self, ty: u8) -> B<u32> {
-        self.ins(op::TMP, &[ty as u32], 16)
-    }
-
-    /// `FuncBuilder::op`; an op without a stencil stops the walk (the lowerer makes that function a stub).
-    fn op(&mut self, code: u8, ty: u8, flags: u16, d: O, a: O, b: O) -> B<()> {
-        let lit = |o: O| if let O::L(x) = o { x } else { 0 };
-        let probe = Op { code, ty, flags, d: lit(d), a: lit(a), b: lit(b) };
-        if !matches!(code, OP_CONST | OP_COPYN | OP_MEMCPY)
-            && self.sc.stencils.get_or_insert_with(StencilCheck::new).first_missing(&[probe]).is_some()
-        {
-            return Err(bail!());
-        }
-        let (mut w, mut mask) = ([code as u32, ty as u32, flags as u32, 0, 0, 0, 0], 0);
-        for (j, o) in [d, a, b].into_iter().enumerate() {
-            w[3 + j] = match o {
-                O::I(i) => {
-                    mask |= 1 << j;
-                    i
-                }
-                O::L(x) => x,
-            };
-        }
-        w[6] = mask;
-        self.ins(op::OP, &w, 0)?;
-        Ok(())
-    }
-
-    /// `d = a <code> b` into a fresh slot of `ty` (`bin_new`).
-    fn bin_new(&mut self, code: u8, ty: u8, a: u32, b: u32) -> B<u32> {
-        let d = self.tmp(ty)?;
-        self.op(code, ty, 0, O::I(d), O::I(a), O::I(b))?;
-        Ok(d)
-    }
-
-    fn copy(&mut self, ty: u8, d: u32, a: u32) -> B<()> {
-        self.op(OP_COPY, ty, 0, O::I(d), O::I(a), O::L(0))
-    }
-
-    fn new_block(&mut self) -> B<u32> {
-        self.ins(op::BLK, &[], 0)
-    }
-
-    fn place(&mut self, b: u32) -> B<()> {
-        self.ins(op::PLACE, &[b], 0).map(|_| ())
-    }
-
-    fn goto(&mut self, b: u32) -> B<()> {
-        self.ins(op::GOTO, &[b], 0).map(|_| ())
-    }
-
-    fn enter(&mut self, b: u32) -> B<()> {
-        self.ins(op::ENTER, &[b], 0).map(|_| ())
-    }
-
-    fn jmp_cmp(&mut self, code: u8, ty: u8, a: u32, b: u32, target: u32) -> B<()> {
-        self.op(code, ty, 0, O::I(target), O::I(a), O::I(b))
-    }
-
-    fn jmp_nz(&mut self, c: u32, target: u32) -> B<()> {
-        self.op(OP_JMPNZ, TY_I8, 0, O::L(0), O::I(c), O::I(target))
-    }
-
-    fn jmp_z(&mut self, c: u32, target: u32) -> B<()> {
-        self.op(OP_JMPZ, TY_I8, 0, O::L(0), O::I(c), O::I(target))
-    }
-
-    /// `if c goto t else goto f`, then a fresh block (`Fx::branch`).
-    fn branch(&mut self, c: u32, t: u32, f: u32) -> B<()> {
-        self.jmp_nz(c, t)?;
-        self.op(OP_BR, TY_I8, 0, O::L(0), O::I(f), O::L(0))?;
-        self.ins(op::BLOCK, &[], 0).map(|_| ())
-    }
-
-    fn ld(&mut self, p: u32, ty: u8) -> B<u32> {
-        self.ins(op::LD, &[p, ty as u32], 32)
-    }
-
-    fn st(&mut self, p: u32, ty: u8, v: u32) -> B<()> {
-        self.ins(op::ST, &[p, ty as u32, v], 16).map(|_| ())
-    }
-
-    /// `Fx::sc`: the scalar slot of a value of IR type `ty`.
-    fn sc(&mut self, v: u32, ty: u32) -> B<u32> {
-        self.ins(op::SC, &[v, ty], 32)
-    }
-
     // Functions.
 
     /// `Fx::lower_item` for an instance of kind `ITEM`.
@@ -419,7 +255,15 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         if key.kind != kind::ITEM || cx.small_reserve > 0 || call_trace() {
             return Err(bail!());
         }
-        let tb = cx.body_of(key.def).map_err(|_| bail!())?;
+        // The body as `Cx::body_of` gives it, without its checks on demand (the lowerer takes such a body) or a reference
+        // count of the shared body.
+        let tb: &TypedBody = match cx.sess.typed.get(&key.def) {
+            Some(tb) if tb.unsupported.is_none() => tb,
+            _ => return Err(bail!()),
+        };
+        // SAFETY: the session holds every typed body behind an `Arc` for as long as lowering runs and never drops one
+        // (a check on demand adds bodies, which moves the map's slots but not the bodies); the walk only reads it.
+        let tb: &TypedBody = unsafe { &*(tb as *const TypedBody) };
         if !covers_kinds(&tb.body.kind) {
             return Err(bail!());
         }
@@ -429,7 +273,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         let mut fb = Fb {
             cx,
             m,
-            tb: &tb,
+            tb,
             args: &key.args,
             p,
             sc,
@@ -440,7 +284,31 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             caller_loc: None,
             promote: false,
         };
+        fb.callees_covered()?;
         fb.lower_item(key.def)
+    }
+
+    /// Every call's callee the walk would stop at (`callee_covered`), found before the walk starts: calls of fns named
+    /// by a plain path, and method calls.
+    fn callees_covered(&self) -> B<()> {
+        let body = &self.tb.body;
+        for n in 0..body.len() as u32 {
+            let def = match body.kind[n as usize] {
+                k::E_METHOD => match self.tb.callee.get(&n) {
+                    Some(&(d, _)) => d,
+                    None => continue,
+                },
+                k::E_CALL => match self.kid(n, 0) {
+                    Ok(c) if self.nk(c) == k::E_PATH && res::class(body.res[c as usize]) == res::DEF => {
+                        res::payload(body.res[c as usize])
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            self.callee_covered(def)?;
+        }
+        Ok(())
     }
 
     fn lower_item(&mut self, def: u32) -> B<()> {

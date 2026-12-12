@@ -623,6 +623,15 @@ make it win:
    mono worklist): today `resolve_instance` runs ~95k times.
 3. Then the per-node decisions on the GPU (count/scan/emit per node, as designed above), the CPU writing per-node facts
    only.
+   Measured since (2026-12-12, std hello, summed over the 16 shards, probes on): the repeats within a shard are already
+   cheap. Memoizing `mono` across a shard's functions cut its calls 295k -> 122k and trait-method `resolve_instance`
+   26k -> 14.4k, and neither time moved (mono 58-60 -> 54-56 ms, resolve 18-19 -> 20-21; mean shard time 20.9 ms
+   either way, medians of 7): the cost is each shard's first computation of a type or call. Across shards that first
+   work is duplicated only modestly, counting inputs made of the shared interner prefix: layouts 17,416 computed for
+   6,752 distinct types (2.6x, about 11 ms to save), `mono` 33,740 / 22,160 without generic arguments and 59,026 /
+   47,882 with them (1.2-1.5x, about 12 ms), trait resolutions 10,474 / 6,370 (1.6x, about 6 ms). So items 1 and 2
+   are worth at most about 30 ms summed, about 2 ms of wall, to the CPU lowerer; their value is as the tables a GPU
+   pass reads (item 3), not as a CPU speedup.
 4. No copies: the shards write their programs into shared Metal buffers and the merge reads the GPU's output in place
    (today ~4 of the emitter's 5-10 ms on round 0 are copies).
 5. Coverage: drops (flags, scope exits, temporaries), `match` and patterns, loops, closures, aggregates, strings and

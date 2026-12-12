@@ -46,6 +46,11 @@ impl Fb<'_, '_, '_> {
         let e = self.cx.ent(ct);
         let args = self.cx.list(e[2]);
         self.callee_covered(e[1])?;
+        // `#[rustc_legacy_const_generics]` arguments (`Fx::call`: evaluated into const generic arguments).
+        let nargs = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).count() - 1;
+        if self.cx.legacy_const_generics(e[1]).is_some_and(|l| l.iter().all(|&p| p < nargs)) {
+            return Err(bail!());
+        }
         let mut vals = Vec::with_capacity(4);
         for c in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).skip(1) {
             vals.push(self.expr_t(c)?);

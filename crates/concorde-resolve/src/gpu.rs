@@ -1,26 +1,42 @@
 //! Dispatch helpers: counts that live on the GPU and indirect dispatch sized from them.
 //!
 //! Every list length of the resolver is a slot of one `counts` buffer. `plan` turns all slots into indirect
-//! dispatch records (`args`), `dispatch` binds a slot's count at buffer 30 and launches a kernel over it.
+//! dispatch records (`args`), `dispatch` binds a slot's count at buffer 30 and launches a kernel over it. Every
+//! launch names the per-thread cap of its kernel (`consts::cap`, 0 for a kernel without loops), which the command
+//! buffer's worst case is computed from (`crate::bound`).
 
+use crate::bound::Bound;
 use crate::consts::slot;
 use concorde_gpu::{CommandBatch, GpuBuffer, MetalContext};
+use std::cell::RefCell;
 
 pub const TG: usize = 256;
 /// Buffer index of the dispatch count in every kernel that has one.
 pub const BUF_N: usize = 30;
 
+/// One command buffer being encoded.
 pub struct Gpu<'a> {
     pub ctx: &'a MetalContext,
-    pub batch: &'a CommandBatch,
+    pub batch: CommandBatch,
     pub counts: &'a GpuBuffer<u32>,
     pub args: &'a GpuBuffer<u32>,
+    pub bound: RefCell<Bound>,
 }
 
 impl<'a> Gpu<'a> {
+    /// A new command buffer named `name` (in errors and fuel reports).
+    pub fn begin(
+        ctx: &'a MetalContext,
+        counts: &'a GpuBuffer<u32>,
+        args: &'a GpuBuffer<u32>,
+        name: &'static str,
+    ) -> Result<Gpu<'a>, String> {
+        Ok(Gpu { ctx, batch: ctx.begin_batch()?, counts, args, bound: RefCell::new(Bound::new(name)) })
+    }
+
     /// Computes the indirect dispatch records of every slot from the counts written so far.
     pub fn plan(&self) {
-        let b = self.batch;
+        let b = &self.batch;
         b.bind_pipeline(self.ctx.pipeline("res_plan"));
         b.set_buffer(0, self.counts);
         b.set_buffer(1, self.args);
@@ -28,34 +44,37 @@ impl<'a> Gpu<'a> {
         b.dispatch_threads(slot::N, 32);
     }
 
-    /// Launches `kernel` over the items of `slot` (threads = count, or threadgroups = count for `slot::BLOCKS`).
-    /// `bind` sets the kernel's buffers; the count is bound at buffer 30.
-    pub fn dispatch(&self, kernel: &str, slot: usize, bind: impl FnOnce(&CommandBatch)) {
-        let b = self.batch;
+    /// Launches `kernel` over the items of `slot` (threads = count, or threadgroups = count for `slot::BLOCKS`), each
+    /// thread with at most `cap` steps. `bind` sets the kernel's buffers; the count is bound at buffer 30.
+    pub fn dispatch(&self, kernel: &str, slot: usize, cap: u32, bind: impl FnOnce(&CommandBatch)) {
+        let b = &self.batch;
+        self.bound.borrow_mut().cap(cap);
         b.bind_pipeline(self.ctx.pipeline(kernel));
         bind(b);
         b.set_buffer_offset(BUF_N, self.counts, slot * 4);
         b.dispatch_threadgroups_indirect(self.args, slot * 4, TG);
     }
 
-    /// One thread, no count.
-    pub fn single(&self, kernel: &str, bind: impl FnOnce(&CommandBatch)) {
+    /// One thread with at most `cap` steps, no count.
+    pub fn single(&self, kernel: &str, cap: u32, bind: impl FnOnce(&CommandBatch)) {
+        self.bound.borrow_mut().cap(cap);
         self.batch.bind_pipeline(self.ctx.pipeline(kernel));
-        bind(self.batch);
+        bind(&self.batch);
         self.batch.dispatch_threads(1, 1);
     }
 
-    /// `threads` threads with a host-known count.
-    pub fn threads(&self, kernel: &str, threads: usize, bind: impl FnOnce(&CommandBatch)) {
+    /// `threads` threads with a host-known count, each with at most `cap` steps.
+    pub fn threads(&self, kernel: &str, threads: usize, cap: u32, bind: impl FnOnce(&CommandBatch)) {
+        self.bound.borrow_mut().cap(cap);
         self.batch.bind_pipeline(self.ctx.pipeline(kernel));
-        bind(self.batch);
+        bind(&self.batch);
         self.batch.dispatch_threads(threads, TG);
     }
 
     /// Copies up to four 1-element totals (scan totals) into count slots, adding a constant to each.
     pub fn collect(&self, items: &[(usize, &GpuBuffer<u32>, u32)]) {
         assert!(items.len() <= 4);
-        let b = self.batch;
+        let b = &self.batch;
         b.bind_pipeline(self.ctx.pipeline("res_collect"));
         b.set_buffer(0, self.counts);
         let (mut slots, mut adds) = ([u32::MAX; 4], [0u32; 4]);

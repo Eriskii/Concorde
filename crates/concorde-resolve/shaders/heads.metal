@@ -16,25 +16,27 @@ kernel void res_head_count(
     device const uint*  size   [[buffer(2)]],
     device const uint*  bodies [[buffer(3)]],   // body leaf nodes, then the body each thread takes (2n words)
     device uint*        counts [[buffer(4)]],
-    device atomic_uint* cstat  [[buffer(5)]],   // BST_FUEL if a walk ran out of fuel
+    device atomic_uint* cstat  [[buffer(5)]],   // BST_FUEL if a walk ran out of fuel, then the command buffer's pool
     device const uint*  flags  [[buffer(6)]],   // the splice's node flags (bit 0: NOT_HEADER)
     constant uint&      n      [[buffer(BUF_N)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= n) return;
+    if (!fuel_alive(&cstat[1])) return;
+    RFuel ovf = rfuel(&cstat[1], RES_CAP_HEAD_COUNT);
     uint t = bodies[n + tid];
     uint b = bodies[t];
     uint end = b + size[b];
-    uint cnt = 0, f = 0, ovf = 0;
+    uint cnt = 0, f = 0;
     for (uint i = b + 1u; i < end; i++) {
-        if (++f > FUEL_WALK) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++f > FUEL_WALK)) break;
         uint k = kind_of(head[i]);
         if (k == K_FN_BODY || k == K_CONST_INIT || (flags[i] & 1u) != 0u) { i += size[i] - 1u; continue; }
         if (is_head_path(k)) cnt++;
     }
     counts[t] = cnt;
     counts[n + 1u + t] = 0u;
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_or_explicit(cstat, BST_FUEL, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_or_explicit(cstat, BST_FUEL, memory_order_relaxed);
 }
 
 // The bindings of `res_body_paths`, with the node flags in place of the locals slice.
@@ -57,6 +59,9 @@ kernel void res_head_paths(
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= P.n_bodies) return;
+    device atomic_uint* pool = &tstatus[P.pool];
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_HEAD_PATHS);
     uint out_cap = P.out_cap;
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);
@@ -66,18 +71,20 @@ kernel void res_head_paths(
     uint out_end = boff[bi + 1u];
     uint n_defs = P.n_defs;
     uint hy = P.has_hyg;
-    uint ovf = 0;
     uint st = 0;
     uint up = parent[b];
     uint fu = 0u;
     while (up != NONE && !is_def_kind(kind_of(head[up]))) {
-        if (++fu > FUEL_UP) { ovf |= OVF_FUEL; up = NONE; break; }
+        if (!rtake(ovf, ++fu > FUEL_UP)) { up = NONE; break; }
         up = parent[up];
     }
-    uint d = (up == NONE) ? NONE : def_of_node0(d0, n_defs, up);
+    uint d = (up == NONE) ? NONE : def_of_node0(d0, n_defs, up, ovf);
     uint end = b + size[b];
     if (d == NONE) {
-        for (uint r = out; r < out_end; r++) bout[r] = uint4(0u);
+        for (uint r = out; r < out_end; r++) {
+            if (!rtake(ovf, false)) break;
+            bout[r] = uint4(0u);
+        }
         bout[out_cap + bi] = uint4(st | BST_OWNER | status_of(ovf), 0u, 0u, 0u);
         return;
     }
@@ -99,7 +106,7 @@ kernel void res_head_paths(
         uint q = parent[up];
         uint fa = 0u;
         while (q != NONE && na < BODY_BLOCKS) {
-            if (++fa > FUEL_UP) { ovf |= OVF_FUEL; break; }
+            if (!rtake(ovf, ++fa > FUEL_UP)) break;
             if (kind_of(head[q]) == K_E_BLOCK && block_has_scope_items(a, q, ovf)) anc[na++] = q;
             q = parent[q];
         }
@@ -109,13 +116,13 @@ kernel void res_head_paths(
 
     uint fw = 0u;
     for (uint i = b + 1u; i < end; i++) {
-        if (++fw > FUEL_WALK) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++fw > FUEL_WALK)) break;
         uint k = kind_of(head[i]);
         if (k == K_FN_BODY || k == K_CONST_INIT || (flags[i] & 1u) != 0u) { i += size[i] - 1u; continue; }
         while (nb > 0u && i >= blocks[nb - 1u] + size[blocks[nb - 1u]]) nb--;
         if (is_def_kind(k) && k != K_TYPE_PARAM && k != K_CONST_PARAM && k != K_FIELD && k != K_VARIANT && k != K_MACRO_RULES) {
             nested_until = max(nested_until, i + size[i]);
-            nested_def = def_of_node0(d0, n_defs, i);
+            nested_def = def_of_node0(d0, n_defs, i, ovf);
         }
         bool nested = i < nested_until;
         uint dd = (nested && nested_def != NONE) ? nested_def : d;
@@ -134,6 +141,9 @@ kernel void res_head_paths(
         if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
         if (out < out_end) bout[out++] = uint4(i, o.res, o.flags | o.rest, 0u); else st |= BST_OUT;
     }
-    for (uint r = out; r < out_end; r++) bout[r] = uint4(0u);
+    for (uint r = out; r < out_end; r++) {
+        if (!rtake(ovf, false)) break;
+        bout[r] = uint4(0u);
+    }
     bout[out_cap + bi] = uint4(st | status_of(ovf), 0u, 0u, 0u);
 }

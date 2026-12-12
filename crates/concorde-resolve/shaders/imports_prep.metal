@@ -5,7 +5,7 @@
 
 // Total segment words of an import and whether its trailing `self` is dropped (`use a::{self}`).
 inline uint imp_seg_count(
-    thread const Arena& a, uint leaf, thread uint& drop_self, thread bool& root_global, thread uint& ovf
+    thread const Arena& a, uint leaf, thread uint& drop_self, thread bool& root_global, thread RFuel& ovf
 ) {
     uint chain[CHAIN_MAX];
     uint use_node;
@@ -18,8 +18,12 @@ inline uint imp_seg_count(
     if (nl > 0u && total >= 2u && (flags_of(a.head[leaf]) & A_F_GLOB) == 0u) {
         // Last PATH_SEG child of the leaf.
         uint c = leaf + 1u, last = NONE;
-        for (uint i = 0; i < nl; i++) { last = c; c += a.size[c]; }
-        if (a.payload[last] == SYM_SELF_LOWER) drop_self = 1u;
+        for (uint i = 0; i < nl; i++) {
+            if (!rtake(ovf, false)) break;
+            last = c;
+            c += a.size[c];
+        }
+        if (last != NONE && a.payload[last] == SYM_SELF_LOWER) drop_self = 1u;
     }
     return total - drop_self + (root_global ? 1u : 0u);
 }
@@ -44,15 +48,17 @@ kernel void res_imp_count(
     device const uint* imp_item [[buffer(5)]],
     device uint*       s_seg    [[buffer(6)]],
     device atomic_uint* status  [[buffer(7)]],
+    device atomic_uint* pool    [[buffer(8)]],
     constant uint&     n        [[buffer(BUF_N)]],
     uint j [[thread_position_in_grid]]
 ) {
     if (j >= n) return;
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_IMP_COUNT);
     Arena a = { head, parent, size, head, payload };
     uint drop; bool rg;
-    uint ovf = 0;
     s_seg[j] = imp_seg_count(a, inode[imp_item[j]], drop, rg, ovf);
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 kernel void res_imp_emit(
@@ -83,13 +89,17 @@ kernel void res_imp_emit(
     device ulong*       ekey     [[buffer(24)]],
     device uint*        eval     [[buffer(25)]],
     device uint*        evis     [[buffer(26)]],
-    device atomic_uint* explicit_pre [[buffer(27)]],
+    device atomic_uint* explicit_pre [[buffer(27)]],   // per crate, then the overflow word, then this kernel's pool
     constant Params&    P        [[buffer(28)]],
     device const uint*  counts   [[buffer(29)]],
     constant uint&      n        [[buffer(BUF_N)]],
     uint j [[thread_position_in_grid]]
 ) {
     if (j >= n) return;
+    // Its own pool (it has no buffer slot left for the status words): explicit_pre[n_crates + 1].
+    device atomic_uint* pool = &explicit_pre[P.n_crates + 1u];
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_IMP_EMIT);
     Arena a = { head, parent, size, tok_lo, payload };
     uint k = imp_item[j];
     uint leaf = inode[k];
@@ -99,11 +109,10 @@ kernel void res_imp_emit(
     uint use_node;
     uint depth = tree_chain(a, leaf, chain, use_node);
     uint drop; bool rg;
-    uint ovf = 0;
     uint nseg = imp_seg_count(a, leaf, drop, rg, ovf);
-    uint crate = crate_of_node(crates, P.n_crates, leaf);
+    uint crate = crate_of_node(crates, P.n_crates, leaf, ovf);
     if (crate == NONE) crate = 0u;
-    uint sd = scope_def_of(dnode, n_defs, head, crates, P.n_crates, mf_file, mf_decl, P.n_mf, ipar[k]);
+    uint sd = scope_def_of(dnode, n_defs, head, crates, P.n_crates, mf_file, mf_decl, P.n_mf, ipar[k], ovf);
     uint module = (sd == NONE) ? NONE : d1[sd].y;
     uint vis = (module == NONE || use_node == NONE) ? PUBLIC : node_vis(a, cinfo, croot, use_node, module, ovf);
     uint lflags = flags_of(head[leaf]);
@@ -129,6 +138,7 @@ kernel void res_imp_emit(
         uint nsegs = tree_segs(a, t, ovf);
         uint c = t + 1u;
         for (uint q = 0; q < nsegs; q++, c += size[c]) {
+            if (!rtake(ovf, false)) break;
             if (ci == 1u && q == nsegs - 1u && drop != 0u) continue;
             segw[off + w++] = seg_word(payload, tok_lo, wk, tok_ctx, ctx_crate, P.has_hyg, crate, c);
             last_sym = payload[c];
@@ -148,7 +158,7 @@ kernel void res_imp_emit(
         if (gens) name = P.n_syms + ik;
     }
     // Out of fuel: bit 256 of the overflow word (`res_imp_emit` has no buffer slot left for the status words).
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_or_explicit(&explicit_pre[P.n_crates], 256u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_or_explicit(&explicit_pre[P.n_crates], 256u, memory_order_relaxed);
     imp0[ik] = uint4(flags, module, vis, name);
     uint ebase = glob ? NONE : s_ent[k];
     imp1[ik] = uint4(off, w, ebase, crate);

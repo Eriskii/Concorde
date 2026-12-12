@@ -36,9 +36,9 @@ struct Tab {
     uint n_ext;
 };
 
-// Extern prelude lookup: the dependencies given by the host, then the `extern crate` items of crate roots.
-inline uint ext_find(thread const Tab& t, uint crate, uint name) {
-    uint r = ext_lookup(t.ext_key, t.ext_val, t.n_ext, crate, name);
+// Extern prelude lookup: the dependencies given by the host, then the `extern crate` items of crate roots (at most 32).
+inline uint ext_find(thread const Tab& t, uint crate, uint name, thread RFuel& ovf) {
+    uint r = ext_lookup(t.ext_key, t.ext_val, t.n_ext, crate, name, ovf);
     if (r != NONE) return r;
     uint n = load_u32(&t.status[ST_DYN_EXT]);
     for (uint i = 0; i < n && i < 32u; i++) {
@@ -55,11 +55,12 @@ inline Look look_make(uint status, uint res, uint vis, uint flags) {
 }
 
 // First entry of (container c, ns, name), or NONE.
-inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name) {
+inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name, thread RFuel& ovf) {
     uint2 s = t.seg[c];
     ulong key = ent_key(c, ns, name, t.sb);
     uint lo = s.x, hi = s.y;
     for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
+        if (!rtake(ovf, false)) break;
         uint mid = (lo + hi) >> 1;
         if (t.ekey[mid] < key) lo = mid + 1u; else hi = mid;
     }
@@ -69,7 +70,7 @@ inline uint find_entry(thread const Tab& t, uint c, uint ns, uint name) {
 // Looks `name` up in container c0: explicit entries first, then the globs (recursively). `ovf` gets OVF_DEPTH if the
 // glob chain is deeper than the explicit stack, OVF_FUEL (and the answer is INDET) if the lookup runs out of fuel.
 __attribute__((noinline)) Look look_in(
-    thread const Tab& t, uint c0, uint ns, uint name, uint ignore_gp, uint3 own, uint from0, thread uint& ovf
+    thread const Tab& t, uint c0, uint ns, uint name, uint ignore_gp, uint3 own, uint from0, thread RFuel& ovf
 ) {
     uint fc[LK_DEPTH], fg[LK_DEPTH], fvia[LK_DEPTH], ares[LK_DEPTH], avis[LK_DEPTH], ast[LK_DEPTH];
     uint sp = 0;
@@ -78,13 +79,13 @@ __attribute__((noinline)) Look look_in(
     Look ret = look_make(LK_ABSENT, 0u, 0u, 0u);
     uint f = 0u;
     while (true) {
-        if (++f > FUEL_LOOK) { ovf |= OVF_FUEL; return look_make(LK_INDET, 0u, 0u, 0u); }
+        if (!rtake(ovf, ++f > FUEL_LOOK)) return look_make(LK_INDET, 0u, 0u, 0u);
         uint c = fc[sp];
         uint fromlvl = (sp == 0u) ? from0 : fc[sp - 1u];
         if (!have) {
             if (fg[sp] == NONE) {
                 fg[sp] = t.gseg[c].x;
-                uint e = find_entry(t, c, ns, name);
+                uint e = find_entry(t, c, ns, name, ovf);
                 if (e != NONE) {
                     // All entries of this key (duplicates are rare). An accessible resolved one wins, then any resolved
                     // one (privacy is checked by the caller), and an unresolved one the asker could see blocks.
@@ -93,7 +94,7 @@ __attribute__((noinline)) Look look_in(
                     bool pend = false;
                     Look any = look_make(LK_ABSENT, 0u, 0u, 0u);
                     for (uint j = e; j < end && t.ekey[j] == key; j++) {
-                        if (++f > FUEL_LOOK) { ovf |= OVF_FUEL; return look_make(LK_INDET, 0u, 0u, 0u); }
+                        if (!rtake(ovf, ++f > FUEL_LOOK)) return look_make(LK_INDET, 0u, 0u, 0u);
                         if (j == own.x || j == own.y || j == own.z) continue;
                         uint v = load_u32(&t.eval[j]);
                         bool acc = vis_accessible(t.cinfo, load_u32(&t.evis[j]), fromlvl, ovf);
@@ -112,7 +113,7 @@ __attribute__((noinline)) Look look_in(
                 uint hi = t.gseg[c].y;
                 bool pushed = false;
                 while (fg[sp] < hi) {
-                    if (++f > FUEL_LOOK) { ovf |= OVF_FUEL; return look_make(LK_INDET, 0u, 0u, 0u); }
+                    if (!rtake(ovf, ++f > FUEL_LOOK)) return look_make(LK_INDET, 0u, 0u, 0u);
                     uint gp = fg[sp];
                     fg[sp] = gp + 1u;
                     if (gp == ignore_gp) continue;
@@ -123,9 +124,9 @@ __attribute__((noinline)) Look look_in(
                     if (tg == NONE) continue;
                     uint T = tg - 1u;
                     bool cyc = false;
-                    for (uint i = 0; i <= sp; i++) if (fc[i] == T) cyc = true;
+                    for (uint i = 0; i <= sp; i++) if (fc[i] == T) cyc = true;   // at most LK_DEPTH
                     if (cyc) continue;
-                    if (sp + 1u >= LK_DEPTH) { ovf |= OVF_DEPTH; continue; }
+                    if (sp + 1u >= LK_DEPTH) { ovf.bits |= OVF_DEPTH; continue; }
                     sp++;
                     fc[sp] = T; fg[sp] = NONE; fvia[sp] = gp; ares[sp] = 0u; avis[sp] = 0u; ast[sp] = 0u;
                     pushed = true;
@@ -165,13 +166,13 @@ inline uint prim_of(thread const Tab& t, uint name) {
 // globs), the extern prelude, the std prelude and the primitive types, in this order. `weak_ok`: an unresolved
 // glob does not stop the search (import paths; see the determinacy note).
 __attribute__((noinline)) Look lex_lookup(
-    thread const Tab& t, uint m, uint cr, uint ns, uint name, uint ignore_gp, uint3 own, thread uint& ovf
+    thread const Tab& t, uint m, uint cr, uint ns, uint name, uint ignore_gp, uint3 own, thread RFuel& ovf
 ) {
     Look r = look_in(t, m, ns, name, ignore_gp, own, m, ovf);
     if (r.status == LK_FOUND || r.status == LK_INDET) return r;
     bool weak = (r.status == LK_WEAK);
     if (ns == NS_TYPE) {
-        uint c2 = ext_find(t, cr, name);
+        uint c2 = ext_find(t, cr, name, ovf);
         if (c2 != NONE) return look_make(LK_FOUND, res_make(RC_DEF, t.croot_def[c2]), PUBLIC, 0u);
     }
     uint pre = load_u32(&t.cprelude[cr]);
@@ -200,15 +201,16 @@ inline Walk walk_make(uint status, uint cont, uint res, uint rest, uint flags) {
 
 // Walks segments segw[off .. off + plen) as module-like prefixes. `m` is the scope module of the path, `cr` its
 // crate, `is2015` marks root-relative import paths. Returns the container the prefix leads to (NONE when the
-// prefix is empty).
+// prefix is empty). Out of fuel: PW_INDET.
 inline Walk walk_prefix(
     thread const Tab& t, device const uint* segw, uint off, uint plen, uint m, uint cr, bool is2015, uint ignore_gp,
-    uint3 own, thread uint& ovf
+    uint3 own, thread RFuel& ovf
 ) {
     uint cur = NONE;
     bool ext_only = false;
     bool roots = true;       // still at the start: `self` and `super` may chain
     for (uint i = 0; i < plen; i++) {
+        if (!rtake(ovf, i >= FUEL_SEGS)) return walk_make(PW_INDET, NONE, 0u, 0u, 0u);
         uint w = segw[off + i];
         if (roots) {
             if (i == 0u && w == SEG_ROOT) {
@@ -232,13 +234,13 @@ inline Walk walk_prefix(
         Look r;
         if (cur == NONE) {
             if (ext_only) {
-                uint c2 = ext_find(t, cr, w);
+                uint c2 = ext_find(t, cr, w, ovf);
                 r = (c2 == NONE) ? look_make(LK_ABSENT, 0u, 0u, 0u)
                                  : look_make(LK_FOUND, res_make(RC_DEF, t.croot_def[c2]), PUBLIC, 0u);
             } else if (is2015) {
                 r = look_in(t, t.croot[cr], NS_TYPE, w, ignore_gp, own, t.croot[cr], ovf);
                 if (r.status == LK_ABSENT) {
-                    uint c2 = ext_find(t, cr, w);
+                    uint c2 = ext_find(t, cr, w, ovf);
                     if (c2 != NONE) r = look_make(LK_FOUND, res_make(RC_DEF, t.croot_def[c2]), PUBLIC, 0u);
                 }
             } else {

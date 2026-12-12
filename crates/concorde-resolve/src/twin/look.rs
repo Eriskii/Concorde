@@ -79,7 +79,7 @@ impl<'a> Tab<'a> {
     }
 
     /// `ext_lookup`: `(crate << 32 | name)` in the ascending extern prelude table.
-    pub fn ext_lookup(&self, krate: u32, name: u32) -> u32 {
+    pub fn ext_lookup(&self, krate: u32, name: u32, m: &mut Meter) -> u32 {
         let key = (krate as u64) << 32 | name as u64;
         let (mut lo, mut hi) = (0u32, self.n_ext);
         let mut f = 0;
@@ -92,12 +92,13 @@ impl<'a> Tab<'a> {
                 hi = mid;
             }
         }
+        m.note(class::BIN, f);
         if lo < self.n_ext && self.ext_key[lo as usize] == key { self.ext_val[lo as usize] } else { NONE }
     }
 
     /// `ext_find`: the dependencies given by the host, then the `extern crate` items of crate roots.
-    pub fn ext_find(&self, krate: u32, name: u32) -> u32 {
-        let r = self.ext_lookup(krate, name);
+    pub fn ext_find(&self, krate: u32, name: u32, m: &mut Meter) -> u32 {
+        let r = self.ext_lookup(krate, name, m);
         if r != NONE {
             return r;
         }
@@ -147,7 +148,7 @@ impl<'a> Tab<'a> {
     }
 
     /// `find_entry`: first entry of `(c, ns, name)`, or `NONE`.
-    fn find_entry(&self, c: u32, ns: u32, name: u32) -> u32 {
+    fn find_entry(&self, c: u32, ns: u32, name: u32, m: &mut Meter) -> u32 {
         let s = self.seg[c as usize];
         let key = self.ent_key(c, ns, name);
         let (mut lo, mut hi) = (s[0], s[1]);
@@ -161,6 +162,7 @@ impl<'a> Tab<'a> {
                 hi = mid;
             }
         }
+        m.note(class::BIN, f);
         if lo < s[1] && self.ekey[lo as usize] == key { lo } else { NONE }
     }
 
@@ -215,7 +217,7 @@ impl<'a> Tab<'a> {
             if !have {
                 if fg[sp] == NONE {
                     fg[sp] = self.gseg[c as usize][0];
-                    let e = self.find_entry(c, ns, name);
+                    let e = self.find_entry(c, ns, name, m);
                     if e != NONE {
                         // All entries of this key: an accessible resolved one wins, then any resolved one, and an
                         // unresolved one the asker could see blocks.
@@ -376,7 +378,7 @@ impl<'a> Tab<'a> {
         }
         let weak = r.status == LK_WEAK;
         if ns == NS_TYPE {
-            let c2 = self.ext_find(cr, name);
+            let c2 = self.ext_find(cr, name, m);
             if c2 != NONE {
                 return look(LK_FOUND, res::make(res::DEF, self.croot_def[c2 as usize]), PUBLIC, 0);
             }

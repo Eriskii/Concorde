@@ -13,17 +13,17 @@ struct PathOut { uint res; uint rest; uint flags; };
 
 // Generic parameter `name` of def `def` in namespace `ns`, as a Res, or 0.
 inline uint generics_lookup(
-    thread const Arena& a, device const uint4* d0, uint n_defs, uint def, uint ns, uint name, thread uint& ovf
+    thread const Arena& a, device const uint4* d0, uint n_defs, uint def, uint ns, uint name, thread RFuel& ovf
 ) {
     uint g = find_child(a, d0[def].x, K_GENERICS, ovf);
     if (g == NONE) return 0u;
     uint end = g + a.size[g];
     uint f = 0u;
     for (uint c = g + 1u; c < end; c += a.size[c]) {
-        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++f > FUEL_KIDS)) break;
         uint k = kind_of(a.head[c]);
         if (((k == K_TYPE_PARAM && ns == NS_TYPE) || (k == K_CONST_PARAM && ns == NS_VALUE)) && a.payload[c] == name) {
-            uint d = def_of_node0(d0, n_defs, c);
+            uint d = def_of_node0(d0, n_defs, c, ovf);
             if (d != NONE) return res_make(RC_DEF, d);
         }
     }
@@ -41,11 +41,11 @@ inline bool has_generics(uint dk) {
 }
 
 // `Self` for a path written inside def `d`.
-inline uint self_res(device const uint4* d0, uint d, thread uint& ovf) {
+inline uint self_res(device const uint4* d0, uint d, thread RFuel& ovf) {
     uint x = d;
     uint f = 0u;
     while (x != NONE) {
-        if (++f > FUEL_DEFS) { ovf |= OVF_FUEL; return 0u; }
+        if (!rtake(ovf, ++f > FUEL_DEFS)) return 0u;
         uint k = def_kind_of(d0[x]);
         if (k == DK_MOD) return 0u;
         if (k == DK_IMPL || k == DK_STRUCT || k == DK_ENUM || k == DK_UNION) return res_make(RC_SELF_TY_ALIAS, x);
@@ -60,14 +60,14 @@ inline uint self_res(device const uint4* d0, uint d, thread uint& ovf) {
 // parameter or const item as a generic argument).
 __attribute__((noinline)) uint first_named(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr, uint w,
-    uint ns0, uint ns_last, uint n, thread uint& flags, thread uint& ovf
+    uint ns0, uint ns_last, uint n, thread uint& flags, thread RFuel& ovf
 ) {
     uint3 none3 = uint3(NONE, NONE, NONE);
     uint res = 0u;
     uint x = d;
     uint f = 0u;
     while (res == 0u && x != NONE) {
-        if (++f > FUEL_DEFS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++f > FUEL_DEFS)) break;
         uint k = def_kind_of(d0[x]);
         if (k == DK_MOD) break;
         if (has_generics(k)) {
@@ -88,10 +88,11 @@ __attribute__((noinline)) uint first_named(
 }
 
 // Continues a path whose first `i` segments gave `res` (and the container `cur`, or NONE to take it from `res`):
-// module / enum / trait lookups for the rest, type-relative remainders, the primitive-type rule.
+// module / enum / trait lookups for the rest (at most PATH_MAX_SEGS), type-relative remainders, the primitive-type
+// rule.
 __attribute__((noinline)) PathOut resolve_tail(
     thread const Tab& t, device const uint4* d0, thread const uint* sw, uint n, uint i, uint res, uint cur, uint m,
-    uint ns_last, uint flags, thread uint& ovf
+    uint ns_last, uint flags, thread RFuel& ovf
 ) {
     PathOut o; o.res = 0u; o.rest = 0u; o.flags = flags;
     uint3 none3 = uint3(NONE, NONE, NONE);
@@ -131,7 +132,7 @@ __attribute__((noinline)) PathOut resolve_tail(
 // Resolves segments sw[0..n) of a path written in def `d` (scope module m, crate cr); the last segment in `ns_last`.
 __attribute__((noinline)) PathOut resolve_segs(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
-    thread const uint* sw, uint n, uint ns_last, uint ed_idx, thread uint& ovf
+    thread const uint* sw, uint n, uint ns_last, uint ed_idx, thread RFuel& ovf
 ) {
     PathOut o; o.res = 0u; o.rest = 0u; o.flags = 0u;
     if (n == 0u) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; return o; }
@@ -146,7 +147,7 @@ __attribute__((noinline)) PathOut resolve_segs(
     } else if (w == SEG_ROOT) {
         if (n < 2u) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n; return o; }
         uint c2;
-        if (ed_idx == 0u) c2 = cr; else c2 = ext_find(t, cr, sw[1]);
+        if (ed_idx == 0u) c2 = cr; else c2 = ext_find(t, cr, sw[1], ovf);
         if (c2 == NONE || sw[1] >= SEG_SPECIAL) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n - 1u; return o; }
         if (ed_idx == 0u) {
             i = 1;
@@ -189,7 +190,7 @@ __attribute__((noinline)) PathOut resolve_segs(
 // `<T as Trait>::Name` from the resolution `o` of its trait path (the first `nt` of `n` segments): the trait's item
 // `Name` when it has one, else the trait with the rest left. Twin: `twin::paths::qself_finish`.
 inline PathOut qself_finish(
-    thread const Tab& t, PathOut o, thread const uint* sw, uint n, uint nt, uint ns_last, uint m, thread uint& ovf
+    thread const Tab& t, PathOut o, thread const uint* sw, uint n, uint nt, uint ns_last, uint m, thread RFuel& ovf
 ) {
     o.rest += n - nt;
     if (o.rest == 1u && res_class(o.res) == RC_DEF) {
@@ -207,7 +208,7 @@ inline PathOut qself_finish(
 // the trait itself (rustc then gives the assoc item), else the trait is returned with the segments left over.
 __attribute__((noinline)) PathOut resolve_qself(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
-    thread const uint* sw, uint n, uint nt, uint ns_last, uint ed_idx, thread uint& ovf
+    thread const uint* sw, uint n, uint nt, uint ns_last, uint ed_idx, thread RFuel& ovf
 ) {
     PathOut o; o.res = 0u; o.rest = n; o.flags = 0u;
     if (nt != 0u && nt <= n) {
@@ -238,11 +239,13 @@ kernel void res_paths(
 ) {
     uint n = cnt[0];
     if (p >= n) return;
+    device atomic_uint* pool = &tstatus[P.pool];
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_PATHS);
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);
     uint n_defs = cnt[1];
     uint node = pnode[p];
-    uint ovf = 0;
     // The enclosing def (or FILE), and whether the path sits inside a body or in the header of an item declared inside
     // one (block-local names are in scope there: the body resolver resolves it, `res_body_paths`). CPU twin:
     // `cpu::paths::resolve`.
@@ -250,7 +253,7 @@ kernel void res_paths(
     uint dn = NONE;
     bool in_body = false;
     for (uint f = 0u; up != NONE && !in_body; f++) {
-        if (f >= FUEL_UP) { ovf |= OVF_FUEL; up = NONE; break; }
+        if (!rtake(ovf, f >= FUEL_UP)) { up = NONE; break; }
         uint k = kind_of(head[up]);
         if (k == K_FN_BODY || k == K_CONST_INIT || k == K_ARRAY_LEN || k == K_DISCR || k == K_CONST_ARG) in_body = true;
         if (dn == NONE && (k == K_FILE || is_def_kind(k))) dn = up;
@@ -259,10 +262,10 @@ kernel void res_paths(
     if (in_body || dn == NONE) {
         pres[p] = 0u;
         pflags[p] = in_body ? PF_IN_BODY : PF_UNRESOLVED;
-        if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
+        if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
         return;
     }
-    uint d = (kind_of(head[dn]) == K_FILE) ? NONE : def_of_node0(d0, n_defs, dn);
+    uint d = (kind_of(head[dn]) == K_FILE) ? NONE : def_of_node0(d0, n_defs, dn, ovf);
     uint m, cr;
     if (d != NONE) {
         m = t.d1[d].x;
@@ -279,7 +282,7 @@ kernel void res_paths(
     uint end = node + size[node];
     uint fk = 0u;
     for (uint c = node + 1u; c < end; c += size[c]) {
-        if (++fk > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++fk > FUEL_KIDS)) break;
         if (kind_of(head[c]) != K_PATH_SEG) continue;
         if (ns_ >= PATH_MAX_SEGS) break;
         sw[ns_++] = seg_word(payload, tok_lo, wk, tok_ctx, ctx_crate, P.has_hyg, cr, c);
@@ -296,7 +299,7 @@ kernel void res_paths(
     if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
     pres[p] = o.res;
     pflags[p] = o.flags | o.rest;
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // Path queries: resolve segment words in a given scope. Serves tests, macro paths (`concorde-expand`) and the body
@@ -321,6 +324,9 @@ kernel void res_query(
     uint q [[thread_position_in_grid]]
 ) {
     if (q >= n) return;
+    device atomic_uint* pool = &tstatus[P.pool];
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_QUERY);
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);
     uint4 qi = qinfo[q];
@@ -329,9 +335,8 @@ kernel void res_query(
     for (uint i = 0; i < cnt; i++) sw[i] = qseg[qi.x + i];
     uint m = qi.z;
     uint cr = t.cinfo[m].w;
-    uint ovf = 0;
     PathOut o = resolve_segs(t, a, d0, n_defs, qi.w, m, cr, sw, cnt, qns[q], crates[cr].w & 3u, ovf);
     if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
     qout[q] = uint2(o.res, o.flags | o.rest);
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);
 }

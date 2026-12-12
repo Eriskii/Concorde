@@ -1,7 +1,7 @@
 //! Encoding of the import fixpoint rounds and of the header path resolution, plus the shared binding of the lookup
 //! tables (`TAB_PARAMS` in `shaders/lookup.metal`).
 
-use crate::consts::slot;
+use crate::consts::{cap, slot, st};
 use crate::gpu::Gpu;
 use crate::input::ResolveInput;
 use crate::tables::Resolved;
@@ -31,11 +31,15 @@ pub(crate) fn bind_tab(b: &CommandBatch, r: &Resolved) {
     b.set_buffer(16, &r.status);
 }
 
-/// Encodes `ROUNDS` rounds numbered from `first`.
-pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) {
+/// Encodes `ROUNDS` rounds numbered from `first` (`CONCORDE_RESOLVE_ROUNDS` for benchmarks, never past
+/// `st::ROUNDS_MAX`: each round has its status words) on the pool in status word `pool`; returns how many.
+pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize, pool: usize) -> usize {
     let n = std::env::var("CONCORDE_RESOLVE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS);
+    let n = n.max(1).min(st::ROUNDS_MAX.saturating_sub(first));
+    let mut params = r.params;
+    params.pool = pool as u32;
     for round in first..first + n {
-        g.dispatch("res_import_round", slot::IMPORTS, |b| {
+        g.dispatch("res_import_round", slot::IMPORTS, cap::ROUND, |b| {
             bind_tab(b, r);
             b.set_buffer(17, &r.imp0);
             b.set_buffer(18, &r.imp1);
@@ -44,22 +48,45 @@ pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) {
             b.set_buffer(21, &r.epos);
             b.set_buffer(22, &r.gp_of_imp);
             b.set_buffer(23, &r.status);
-            b.set_bytes(24, &r.params);
+            b.set_bytes(24, &params);
             b.set_bytes(25, &(round as u32));
         });
     }
+    n
+}
+
+/// Encodes one command buffer's share of the lenient pass (`res_import_final`, resumable: `st::FIN_*`) on the pool in
+/// status word `pool`.
+pub(crate) fn encode_final(g: &Gpu, r: &Resolved, pool: usize) {
+    let mut params = r.params;
+    params.pool = pool as u32;
+    g.single("res_import_final", cap::FINAL, |b| {
+        bind_tab(b, r);
+        b.set_buffer(17, &r.imp0);
+        b.set_buffer(18, &r.imp1);
+        b.set_buffer(19, &r.segw);
+        b.set_buffer(20, &r.istate);
+        b.set_buffer(21, &r.epos);
+        b.set_buffer(22, &r.gp_of_imp);
+        b.set_buffer(23, &r.status);
+        b.set_bytes(24, &params);
+        b.set_buffer(26, &r.counts);
+    });
 }
 
 const _: () = assert!(slot::DEFS == slot::PATHS + 1, "res_paths reads the path and def counts from adjacent slots");
 
-/// Encodes the header path resolution (reads the final tables, so it must follow the last round of its batch).
-pub(crate) fn encode_paths(g: &Gpu, r: &Resolved, input: &ResolveInput) {
+/// Encodes the header path resolution (reads the final tables, so it must follow the last round) on the pool in status
+/// word `pool`.
+pub(crate) fn encode_paths(g: &Gpu, r: &Resolved, input: &ResolveInput, pool: usize) {
     let a = input.arena;
     let (tok_ctx, ctx_crate) = match input.hygiene {
         Some(h) => (h.tok_ctx, h.ctx_crate),
         None => (&r.dummy, &r.dummy2),
     };
-    g.dispatch("res_paths", slot::PATHS, |b| {
+    let mut params = r.params;
+    params.pool = pool as u32;
+    g.dispatch("res_paths", slot::PATHS, cap::PATHS, |b| {
         bind_tab(b, r);
         b.set_buffer(17, a.head);
         b.set_buffer(18, a.parent);
@@ -72,7 +99,7 @@ pub(crate) fn encode_paths(g: &Gpu, r: &Resolved, input: &ResolveInput) {
         b.set_buffer(25, &r.pnode);
         b.set_buffer(26, &r.pres);
         b.set_buffer(27, &r.pflags);
-        b.set_bytes(28, &r.params);
+        b.set_bytes(28, &params);
         b.set_buffer(29, &r.crates);
     });
 }

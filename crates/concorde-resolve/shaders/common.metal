@@ -31,16 +31,42 @@ inline bool is_path_node(uint head) {
 }
 
 // Fuel: every loop that walks the arena or the tables counts its steps against a budget (`FUEL_*`, from
-// `consts::fuel`) and, when it runs out, sets OVF_FUEL in the thread's `ovf` word; the kernel reports it in a status
+// `consts::fuel`) and, when it runs out, sets OVF_FUEL in the thread's `ovf` bits; the kernel reports it in a status
 // word. Binary searches run at most 40 steps (more than any 32-bit range needs).
 #define BIN_STEPS 40u
 
+// Fuel in time (docs/GPU-SAFETY.md, `GpuFuel` of FUEL_MSL, `consts::cap`): every looping kernel gives each thread one
+// `GpuFuel` with its cap (`RES_CAP_*`, the steps it may take in all its loops together) and the command buffer's pool,
+// from which it prepays RES_CHUNK steps at a time (no free steps: all threads of the buffer take at most the pool).
+// Every step of every loop the thread runs, in the kernel or a helper, binary searches included, takes one on top of
+// the loop's own budget (`rtake`); loops with a small constant bound (a path's 16 segment words, the lookup's glob
+// stack of 8, the 19 primitive names, ...) are part of the step that runs them. `RFuel` carries it with the OVF_*
+// bits the helpers report through. A thread that runs out empties the pool, the threads that start after that stop
+// at once (`fuel_alive`), and the host fails the stage.
+struct RFuel {
+    uint bits;
+    GpuFuel g;
+};
+
+inline RFuel rfuel(device atomic_uint* pool, uint cap) {
+    RFuel f;
+    f.bits = 0u;
+    f.g = fuel_begin_chunk(pool, cap, 0u, RES_CHUNK);
+    return f;
+}
+
+// One more loop step: false, with OVF_FUEL, when the loop's own budget is spent (`spent`) or the thread's fuel is.
+inline bool rtake(thread RFuel& o, bool spent) {
+    if (spent || !fuel_take(o.g)) { o.bits |= OVF_FUEL; return false; }
+    return true;
+}
+
 // True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped).
-inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead, thread uint& ovf) {
+inline bool node_alive(device const uint* dead, device const uint* parent, uint i, uint has_dead, thread RFuel& ovf) {
     if (has_dead == 0u) return true;
     uint n = i;
     for (uint f = 0u;; f++) {
-        if (f >= FUEL_UP) { ovf |= OVF_FUEL; return false; }
+        if (!rtake(ovf, f >= FUEL_UP)) return false;
         if (dead[n] != 0u) return false;
         uint p = parent[n];
         if (p == NONE) return true;
@@ -61,9 +87,10 @@ inline bool is_def_kind(uint k) {
 }
 
 // Index of `key` in the sorted array `a[0..n)`: the first element >= key.
-inline uint lower_bound_u32(device const uint* a, uint n, uint key) {
+inline uint lower_bound_u32(device const uint* a, uint n, uint key, thread RFuel& ovf) {
     uint lo = 0, hi = n;
     for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
+        if (!rtake(ovf, false)) break;
         uint mid = (lo + hi) >> 1;
         if (a[mid] < key) lo = mid + 1; else hi = mid;
     }
@@ -71,9 +98,10 @@ inline uint lower_bound_u32(device const uint* a, uint n, uint key) {
 }
 
 // Number of elements of the ascending `a[0..n)` that are <= key.
-inline uint upper_bound_u32(device const uint* a, uint n, uint key) {
+inline uint upper_bound_u32(device const uint* a, uint n, uint key, thread RFuel& ovf) {
     uint lo = 0, hi = n;
     for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
+        if (!rtake(ovf, false)) break;
         uint mid = (lo + hi) >> 1;
         if (a[mid] <= key) lo = mid + 1; else hi = mid;
     }

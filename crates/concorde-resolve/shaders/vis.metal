@@ -11,17 +11,19 @@ kernel void res_def_vis(
     device const uint*  croot   [[buffer(7)]],
     device uint*        dvis    [[buffer(8)]],
     device atomic_uint* status  [[buffer(9)]],
+    device atomic_uint* pool    [[buffer(10)]],
     constant uint&      n       [[buffer(BUF_N)]],
     uint d [[thread_position_in_grid]]
 ) {
     if (d >= n) return;
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_DEF_VIS);
     Arena a = { head, parent, size, head, payload };
     uint4 info = d0[d];
     uint kd = def_kind_of(info);
     uint module = d1[d].x;
     uint par = info.w;
     uint v;
-    uint ovf = 0;
     if (module == NONE) {
         v = PUBLIC;
     } else if (kd == DK_TY_PARAM || kd == DK_CONST_PARAM || kd == DK_IMPL || kd == DK_FOREIGN_MOD) {
@@ -40,5 +42,5 @@ kernel void res_def_vis(
         v = node_vis(a, cinfo, croot, info.x, module, ovf);
     }
     dvis[d] = v;
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }

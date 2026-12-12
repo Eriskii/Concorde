@@ -15,19 +15,24 @@ kernel void res_classify(
     device uint*        s_ent   [[buffer(11)]],
     constant Params&    P       [[buffer(12)]],
     device atomic_uint* status  [[buffer(13)]],
+    device atomic_uint* pool    [[buffer(14)]],
     constant uint&      n       [[buffer(BUF_N)]],
     uint k [[thread_position_in_grid]]
 ) {
     if (k >= n) return;
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_CLASSIFY);
     Arena a = { head, parent, size, head, payload };
-    uint ovf = 0;
     uint i = inode[k];
     uint h = head[i];
     uint kd = kind_of(h);
     uint fl = flags_of(h);
     bool root = false;
     if (kd == K_FILE) {
-        for (uint c = 0; c < P.n_crates; c++) if (crates[c].x == i) root = true;
+        for (uint c = 0; c < P.n_crates; c++) {
+            if (!rtake(ovf, false)) break;
+            if (crates[c].x == i) root = true;
+        }
     }
     uint pn = (kd == K_FILE) ? NONE : def_ancestor(a, i, ovf);
     uint pk = (pn == NONE) ? 0u : kind_of(head[pn]);
@@ -72,7 +77,7 @@ kernel void res_classify(
     s_def[k] = is_def ? 1u : 0u;
     s_imp[k] = is_imp ? 1u : 0u;
     s_ent[k] = nent;
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // d -> dnode[d] and the def's kind, attributes and name; the parent comes in the next kernel.
@@ -92,6 +97,7 @@ kernel void res_def_scatter(
     device uint4*       dinfo   [[buffer(12)]],   // (node, kind | attrs << 8, name, crate) until the parent is known
     constant Params&    P       [[buffer(13)]],
     device atomic_uint* status  [[buffer(14)]],
+    device atomic_uint* pool    [[buffer(15)]],
     constant uint&      n       [[buffer(BUF_N)]],
     uint k [[thread_position_in_grid]]
 ) {
@@ -100,8 +106,9 @@ kernel void res_def_scatter(
     if ((f & IF_DEF) == 0u) return;
     uint d = s_def[k];
     if (d >= P.defs_cap) { atomic_fetch_or_explicit(&status[ST_OVERFLOW], 4u, memory_order_relaxed); return; }
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_DEF_SCATTER);
     Arena a = { head, parent, size, head, payload };
-    uint ovf = 0;
     uint i = inode[k];
     uint kd = kind_of(head[i]);
     uint fl = flags_of(head[i]);
@@ -136,14 +143,14 @@ kernel void res_def_scatter(
         case K_CONST_PARAM: dkind = DK_CONST_PARAM; break;
         default: break;
     }
-    uint crate = crate_of_node(crates, P.n_crates, i);
+    uint crate = crate_of_node(crates, P.n_crates, i, ovf);
     if (kd == K_FILE && crate != NONE) name = cname[crate];
     uint attrs = (kd == K_FILE) ? 0u : attr_bits(a, i, wk, ovf);
     if ((f & IF_CTOR) != 0u) attrs |= DA_HAS_CTOR;
     if (((f >> IF_CTX_SHIFT) & 3u) != 0u && ((f >> IF_NENT_SHIFT) & 3u) != 0u) attrs |= DA_IN_TABLE;
     dnode[d] = i;
     dinfo[d] = uint4(i, dkind | (attrs << 8), name, crate);
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // Parent def of every def, and the container flag.
@@ -160,30 +167,35 @@ kernel void res_def_parent(
     device uint*        s_cont  [[buffer(9)]],
     constant Params&    P       [[buffer(10)]],
     device atomic_uint* status  [[buffer(11)]],
+    device atomic_uint* pool    [[buffer(12)]],
     constant uint&      n       [[buffer(BUF_N)]],
     uint d [[thread_position_in_grid]]
 ) {
     if (d >= n) return;
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_DEF_PARENT);
     Arena a = { head, parent, size, head, head };
     uint4 in = dinfo[d];
     uint i = in.x;
     uint kd = kind_of(head[i]);
-    uint ovf = 0;
     uint pn = (kd == K_FILE) ? NONE : def_ancestor(a, i, ovf);
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
     uint par = NONE;
     if (pn != NONE) {
         if (kind_of(head[pn]) == K_FILE) {
             bool root = false;
-            for (uint c = 0; c < P.n_crates; c++) if (crates[c].x == pn) root = true;
+            for (uint c = 0; c < P.n_crates; c++) {
+                if (!rtake(ovf, false)) break;
+                if (crates[c].x == pn) root = true;
+            }
             if (root) {
-                par = def_of_node(dnode, n, pn);
+                par = def_of_node(dnode, n, pn, ovf);
             } else {
-                uint j = lower_bound_u32(mf_file, P.n_mf, pn);
-                if (j < P.n_mf && mf_file[j] == pn) par = def_of_node(dnode, n, mf_decl[j]);
+                uint j = lower_bound_u32(mf_file, P.n_mf, pn, ovf);
+                if (j < P.n_mf && mf_file[j] == pn) par = def_of_node(dnode, n, mf_decl[j], ovf);
             }
         } else {
-            par = def_of_node(dnode, n, pn);
+            par = def_of_node(dnode, n, pn, ovf);
         }
     }
     d0[d] = uint4(i, in.y, in.z, par);

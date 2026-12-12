@@ -14,6 +14,7 @@
 
 mod bodies;
 mod heads;
+mod locals;
 mod look;
 mod paths;
 mod scope;
@@ -25,7 +26,8 @@ pub use bodies::{Arena, body_count, body_paths};
 pub use heads::{NOT_HEADER, head_count, head_paths};
 pub use look::Tab;
 
-/// Loop classes (indices of `Meter::max`), one per budget in `consts::fuel`.
+/// Loop classes (indices of `Meter::max`), one per budget in `consts::fuel`, and the binary searches (at most
+/// `BIN_STEPS` each).
 pub mod class {
     pub const UP: usize = 0;
     pub const KIDS: usize = 1;
@@ -33,11 +35,14 @@ pub mod class {
     pub const DEFS: usize = 3;
     pub const CONTS: usize = 4;
     pub const LOOK: usize = 5;
-    pub const N: usize = 6;
-    pub const NAMES: [&str; N] = ["up", "kids", "walk", "defs", "conts", "look"];
+    pub const LOCALS: usize = 6;
+    pub const BIN: usize = 7;
+    pub const N: usize = 8;
+    pub const NAMES: [&str; N] = ["up", "kids", "walk", "defs", "conts", "look", "locals", "bin"];
 }
 
-/// Step counts of one thread: the longest single loop of each class, and all steps together.
+/// Step counts of one thread: the longest single loop of each class, and all steps together (`total`: what the
+/// thread charges its fuel in time, `consts::cap`, but for the loops with a small constant bound).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Meter {
     pub max: [u32; class::N],

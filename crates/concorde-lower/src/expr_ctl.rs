@@ -95,10 +95,16 @@ impl Fx<'_, '_, '_> {
         self.extending = ext;
         self.super_ext = saved_super.0;
         self.pop_scope()?;
-        // `super let` bindings outlive the block as temporaries of the statement around it.
-        for mut e in std::mem::replace(&mut self.super_pending, saved_super.1) {
-            e.depth = self.tail_level.unwrap_or(self.scopes.len().saturating_sub(1) as u32);
-            self.temps.push(e);
+        // `super let` bindings outlive the block: as temporaries of the statement around it, or, when the block is
+        // extended into an outer `super let`, with that one's binding.
+        let mine = std::mem::replace(&mut self.super_pending, saved_super.1);
+        if ext && self.ext_super {
+            self.super_pending.extend(mine);
+        } else {
+            for mut e in mine {
+                e.depth = self.tail_level.unwrap_or(self.scopes.len().saturating_sub(1) as u32);
+                self.temps.push(e);
+            }
         }
         // Before 2024 the tail's temporaries are the enclosing statement's, dropped with its other ones in creation
         // order; a terminating scope (`term_into`) drops them here.
@@ -233,22 +239,31 @@ impl Fx<'_, '_, '_> {
             self.tail_level = None;
             r?;
             let ents = self.temps[mark..].to_vec();
+            // What the lets of a chain bound before a later condition failed is dropped on the way to `else`.
+            let binds = self.scopes.last().unwrap().clone();
             self.b.place(then);
             if !is_let {
                 self.temps.truncate(mark);
                 self.drop_ents(&ents)?;
             }
             self.term_into(blk, dst)?;
-            self.pop_scope()?;
             let late = is_let && self.node_edition(n) < 2024;
             if is_let && !late {
-                self.drop_ents(&ents)?;
+                // 2024: each `let` of a chain is a scope of its own: its bindings, then its scrutinee's temporaries,
+                // the last `let`'s first (creation order, newest first).
+                let s = self.scopes.last().unwrap().clone();
+                self.drop_ents(&by_seq(&s, &ents))?;
+                self.pop_scope_quiet();
+            } else {
+                self.pop_scope()?;
             }
             self.goto(end);
             self.b.place(next);
-            if !late {
+            if late {
+                self.drop_ents(&binds)?;
+            } else {
                 self.temps.truncate(mark);
-                self.drop_ents(&ents)?;
+                self.drop_ents(&by_seq(&binds, &ents))?;
             }
         }
         if has_else {
@@ -291,20 +306,32 @@ impl Fx<'_, '_, '_> {
                 if is_let {
                     self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
                 }
-                let r = self.cond_jump(kids[0], body, done);
+                // A let chain's failure first drops what its earlier lets bound.
+                let fail = if is_let { self.b.new_block() } else { done };
+                let r = self.cond_jump(kids[0], body, fail);
                 self.tail_level = None;
                 r?;
                 let ents = self.temps[mark..].to_vec();
+                let binds = self.scopes.last().unwrap().clone();
+                if is_let {
+                    self.b.place(fail);
+                    self.drop_ents(&by_seq(&binds, &ents))?;
+                    self.goto(done);
+                }
                 self.b.place(body);
                 if !is_let {
                     self.temps.truncate(mark);
                     self.drop_ents(&ents)?;
                 }
                 self.term_into(kids[1], None)?;
-                self.pop_scope()?;
                 if is_let {
+                    // The bindings and scrutinee temporaries of each `let`, the last `let`'s first.
+                    let s = self.scopes.last().unwrap().clone();
+                    self.drop_ents(&by_seq(&s, &ents))?;
+                    self.pop_scope_quiet();
                     self.temps.truncate(mark);
-                    self.drop_ents(&ents)?;
+                } else {
+                    self.pop_scope()?;
                 }
                 self.goto(head);
                 exit_ents = ents;
@@ -441,4 +468,11 @@ impl Fx<'_, '_, '_> {
         let otl = self.tl(out_t)?;
         Ok(self.load_v(op, &otl))
     }
+}
+
+/// The entries of `a` and `b` in creation order (`drop_ents` drops them newest first).
+fn by_seq(a: &[crate::fx::DropEnt], b: &[crate::fx::DropEnt]) -> Vec<crate::fx::DropEnt> {
+    let mut v: Vec<_> = a.iter().chain(b).copied().collect();
+    v.sort_by_key(|e| e.seq);
+    v
 }

@@ -283,9 +283,21 @@ impl Fx<'_, '_, '_> {
             }
             return Ok(());
         }
+        // A pattern parameter is a hidden local holding the argument (`let pat = arg;`): its bindings move parts out
+        // of it, and what they leave is dropped after them (rustc declares it before the bindings).
+        let origin = if self.cx.needs_drop(t) {
+            let flag = self.flag_slot();
+            let one = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, flag, one);
+            let e = self.new_ent(pl, t, flag);
+            self.scopes[0].push(e);
+            Some(crate::pat::Origin::Temp(flag, Some(vec![])))
+        } else {
+            None
+        };
         let fail = self.b.new_block();
         self.test_pat(pat, pl, t, fail)?;
-        self.bind_pat(pat, pl, t, None)?;
+        self.bind_pat(pat, pl, t, origin)?;
         let cont = self.b.new_block();
         self.goto(cont);
         self.b.place(fail);

@@ -425,7 +425,9 @@ impl Fx<'_, '_, '_> {
             prefix.pop();
             r?;
             let _ = inner;
+            // `Drop for Box` frees it; its fields (a custom allocator) are dropped after, as the box's glue does.
             self.drop_impl(pl, t)?;
+            self.drop_field_values(pl, t)?;
         } else {
             match self.cx.kind_of(t) {
                 Kind::Adt(a) if a.variants.len() > 1 => {
@@ -453,10 +455,20 @@ impl Fx<'_, '_, '_> {
                 }
                 Kind::Tuple(v) => self.drop_part_fields(pl, t, 0, &v, prefix, parts)?,
                 Kind::Array(e, Some(n)) => {
-                    // rustc's `open_drop_for_array`: the runs of elements nothing moves out of and the elements with
-                    // paths, in index order, are dropped last first (a run's elements in order).
+                    // rustc's `open_drop_for_array` when some element may be moved out: the runs of elements nothing
+                    // moves out of and the elements with paths, in index order, are dropped last first (a run's
+                    // elements in order). When none is (rustc decides that statically, here it is the flags), the
+                    // array's own glue drops them in order.
                     let size = self.tl(e)?.size;
                     let d = prefix.len();
+                    let open = self.b.new_block();
+                    let end = self.b.new_block();
+                    for (_, f) in parts.iter().filter(|(p, _)| p.len() > d && p.starts_with(prefix)) {
+                        self.b.jmp_nz(*f, open);
+                    }
+                    self.drop_value(pl, t)?;
+                    self.goto(end);
+                    self.b.place(open);
                     let has = |i: u32| parts.iter().any(|(p, _)| p.len() > d && p.starts_with(prefix) && p[d] == i);
                     let mut items: Vec<(u32, u32, bool)> = vec![];
                     let mut start = 0;
@@ -480,6 +492,7 @@ impl Fx<'_, '_, '_> {
                             }
                         }
                     }
+                    self.enter(end);
                 }
                 _ => {}
             }
@@ -498,8 +511,13 @@ impl Fx<'_, '_, '_> {
         prefix: &mut Vec<u32>,
         parts: &[(Vec<u32>, Slot)],
     ) -> R<()> {
+        let pack = match self.cx.kind_of(t) {
+            Kind::Adt(a) => a.repr.pack,
+            _ => None,
+        };
         for (fi, &ft) in fs.iter().enumerate() {
             let fp = self.field_pl(pl, t, vi, fi)?;
+            let fp = if self.cx.needs_drop(ft) { self.aligned_field(fp, ft, pack)? } else { fp };
             prefix.push(fi as u32);
             let r = self.drop_parts(fp, ft, prefix, parts);
             prefix.pop();

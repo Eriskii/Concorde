@@ -120,7 +120,7 @@ impl<'m> Fx<'_, '_, 'm> {
                 let pl = match v {
                     V::Mem(p) => Some(p),
                     V::Sc(s, _) => Some(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
-                    V::Zst => None,
+                    V::Zst => Some(self.obj(0, 1)),
                 };
                 if let Some(pl) = pl {
                     // Always initialized: a constant 1 is its flag.

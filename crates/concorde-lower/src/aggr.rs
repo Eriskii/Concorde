@@ -52,8 +52,15 @@ impl Fx<'_, '_, '_> {
         let (et, len) = self.array_parts(t)?;
         let etl = self.tl(et)?;
         let p = self.obj(tl.size, tl.align);
-        let (v, _) = self.expr_t(self.kids(n)[0])?;
+        let op = self.kids(n)[0];
+        let (v, _) = self.expr_t(op)?;
         if len == 0 {
+            // `[x; 0]` takes `x` and holds none of it: it is dropped here (a constant is not: rustc's operand is the
+            // constant itself, never materialized).
+            if self.cx.needs_drop(et) && !self.is_const_path(op) {
+                let vp = self.v_place(v, &etl);
+                self.drop_value(vp, et)?;
+            }
             return Ok(self.load_v(p, &tl));
         }
         self.store_v(p, v, &etl);
@@ -83,6 +90,27 @@ impl Fx<'_, '_, '_> {
             self.b.place(done);
         }
         Ok(self.load_v(p, &tl))
+    }
+
+    /// Whether `n` names a const item (possibly in parentheses).
+    fn is_const_path(&self, n: u32) -> bool {
+        match self.nk(n) {
+            k::E_PAREN => self.is_const_path(self.kids(n)[0]),
+            k::E_PATH => {
+                let def = match self.tb.callee.get(&n) {
+                    Some(&(d, _)) => d,
+                    None => {
+                        let r = self.tb.body.res[n as usize];
+                        if res::class(r) != res::DEF {
+                            return false;
+                        }
+                        res::payload(r)
+                    }
+                };
+                matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST)
+            }
+            _ => false,
+        }
     }
 
     pub fn struct_expr(&mut self, n: u32) -> R<V> {

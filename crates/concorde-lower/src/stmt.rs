@@ -16,7 +16,8 @@ impl Fx<'_, '_, '_> {
             k::STMT_EXPR | k::STMT_SEMI => {
                 let e = self.kids(c)[0];
                 let (v, t) = self.expr_t(e)?;
-                if self.cx.needs_drop(t) && !matches!(v, V::Zst) {
+                // (A zero-sized value with drop glue, `B;` for a unit struct with a `Drop` impl, is dropped too.)
+                if self.cx.needs_drop(t) {
                     let tl = self.tl(t)?;
                     let p = self.v_place(v, &tl);
                     self.reg_temp(p, t);
@@ -28,6 +29,14 @@ impl Fx<'_, '_, '_> {
     }
 
     fn let_stmt(&mut self, c: u32) -> R<()> {
+        // A `let` inside a `super let`'s initializer extends into its own scope.
+        let es = std::mem::replace(&mut self.ext_super, false);
+        let r = self.let_stmt_in(c);
+        self.ext_super = es;
+        r
+    }
+
+    fn let_stmt_in(&mut self, c: u32) -> R<()> {
         let kids = self.kids(c);
         let fl = self.fl(c);
         let pat = kids[0];
@@ -68,6 +77,7 @@ impl Fx<'_, '_, '_> {
             return self.declare_uninit(pat);
         };
         let mark = self.temps.len();
+        let ext_mark = self.scopes[si].len();
         self.extending = self.extending_expr(e)?;
         (self.extend_to, self.ext_at) = (si, None);
         // The initializer's value is a temporary of the statement, or of the scope when the pattern binds by `ref`
@@ -81,8 +91,9 @@ impl Fx<'_, '_, '_> {
             self.test_pat(pat, pl, t, fail)?;
             self.goto(ok);
             self.b.place(fail);
-            // The initializer's temporaries are dropped before the `else` block runs.
-            let ents = self.temps[mark..].to_vec();
+            // The initializer's temporaries, extended ones too, are dropped before the `else` block runs.
+            let mut ents: Vec<_> = self.temps[mark..].iter().chain(&self.scopes[si][ext_mark..]).copied().collect();
+            ents.sort_by_key(|e| e.seq);
             self.drop_ents(&ents)?;
             self.expr_into(eb, None)?;
             self.b.trap();
@@ -101,24 +112,25 @@ impl Fx<'_, '_, '_> {
         let at = self.scopes[si].len();
         let pl = self.declare_local(pat, ty)?;
         let ent = (self.scopes[si].len() > at).then(|| self.scopes[si].remove(at));
-        let outer = self.super_ext && self.ext_at.is_some();
-        if let Some(mut e) = ent {
+        let outer = self.super_ext && !self.ext_super && self.ext_at.is_some();
+        // The initializer's extended temporaries go where the binding goes, before it (dropped after it).
+        if let Some(e) = init {
+            let saved = (self.extending, self.ext_super);
+            self.extending = self.extending_expr(e)?;
+            self.ext_super = !outer;
+            let r = self.expr_to(e, pl);
+            (self.extending, self.ext_super) = saved;
+            r?;
+            self.set_local_flag(pat);
+        }
+        if let Some(e) = ent {
             if outer {
                 let (s, ref mut i) = *self.ext_at.as_mut().unwrap();
                 self.scopes[s].insert(*i, e);
                 *i += 1;
             } else {
-                e.depth = 0;
                 self.super_pending.push(e);
             }
-        }
-        if let Some(e) = init {
-            let saved = (self.extending, self.extend_to, self.ext_at);
-            self.extending = outer && self.extending_expr(e)?;
-            let r = self.expr_to(e, pl);
-            (self.extending, self.extend_to, self.ext_at) = saved;
-            r?;
-            self.set_local_flag(pat);
         }
         Ok(())
     }
@@ -171,10 +183,18 @@ impl Fx<'_, '_, '_> {
             let next = self.b.new_block();
             self.test_pat(pat, pl, sty, next)?;
             self.push_scope();
+            let g0 = self.scopes.last().unwrap().len();
             if self.fl(arm) & k::F_HAS_GUARD != 0 {
                 self.guard(pat, pl, sty, ak[1], next)?;
             }
+            let c0 = self.scopes.last().unwrap().len();
             self.bind_pat(pat, pl, sty, origin.clone())?;
+            // The arm's bindings come before what an `if let` guard bound and kept (dropped after them).
+            if c0 > g0 {
+                let s = self.scopes.last_mut().unwrap();
+                let arm: Vec<_> = s.drain(c0..).collect();
+                s.splice(g0..g0, arm);
+            }
             self.term_into(body, dst)?;
             self.pop_scope()?;
             self.goto(end);
@@ -188,13 +208,15 @@ impl Fx<'_, '_, '_> {
 
     /// A match arm's guard `g` (to `next` when false). As in rustc, the arm's by-value bindings name the matched place
     /// while it runs (`guard_bind`: nothing is moved before the guard succeeds), and it is a terminating scope: its
-    /// temporaries are dropped on both outcomes.
+    /// temporaries are dropped on both outcomes. An `if let` guard's bindings and scrutinee temporaries live to the end
+    /// of the arm when it succeeds (in the arm's scope, before its bindings), and are dropped when it fails.
     fn guard(&mut self, pat: u32, pl: crate::fx::Pl, ty: u32, g: u32, next: Block) -> R<()> {
         self.guard_bind = true;
         let r = self.bind_pat(pat, pl, ty, None);
         self.guard_bind = false;
         r?;
         let mark = self.temps.len();
+        let g0 = self.scopes.last().unwrap().len();
         let (ok, no) = (self.b.new_block(), self.b.new_block());
         let ext = std::mem::replace(&mut self.extending, false);
         let r = self.cond_jump(g, ok, no);
@@ -205,11 +227,19 @@ impl Fx<'_, '_, '_> {
         for root in std::mem::take(&mut self.guard_aliased) {
             self.locals.remove(&root);
         }
+        let mut bound: Vec<_> = self.scopes.last().unwrap()[g0..].iter().chain(&ents).copied().collect();
+        bound.sort_by_key(|e| e.seq);
         self.b.place(no);
-        self.drop_ents(&ents)?;
+        self.drop_ents(&bound)?;
         self.goto(next);
         self.b.place(ok);
-        self.drop_ents(&ents)
+        if self.has_let(g) {
+            let s = self.scopes.last_mut().unwrap();
+            s.splice(g0..g0, ents);
+            Ok(())
+        } else {
+            self.drop_ents(&ents)
+        }
     }
 
     /// `for pat in iter { body }`: a counter loop for integer ranges, `IntoIterator` / `Iterator::next` otherwise.

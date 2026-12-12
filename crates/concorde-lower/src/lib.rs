@@ -22,6 +22,7 @@ pub mod closure;
 pub mod cx;
 pub mod drop;
 pub mod dynobj;
+pub mod eii;
 pub mod expr;
 pub mod expr_cast;
 pub mod expr_ctl;

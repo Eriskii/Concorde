@@ -363,6 +363,18 @@ the grammar earlier) was the same class. Now:
   11 interleaved std hello builds at load 9-10, the check on in the first). The expander's `scan` steps at least one
   node past a dead one and its cfg kills are clamped, so a broken arena cannot spin it before the front's check.
 
+Front-side sweep groups, same session (`docs/LOWER.md`, "M4 sweep of 2026-12-12"; m4 `f25_items_new_syntax`):
+- `type const NAME: T [= v];` (min_generic_const_args) parses as a `CONST` item flagged `F_TYPE_CONST` (AST.md), in
+  traits, impls and modules: 3 of its 12 cases pass; the rest fail later (the checker's associated const bindings
+  `Foo<N = 3>` and `supertrait_item_shadowing`'s choice of the subtrait's item; lowering of an ADT const parameter).
+- Contract clauses (`contract_requires { .. }`, `contract_ensures { .. }`) between a fn's signature and its body are
+  skipped by the grammar: no node. Exact with contract checks off (rustc's default, and the sweep drops
+  `-Zcontract-checks`); with checks on, a contract that fails does not abort here. 10 of 10.
+- Externally implementable items: lowering's `eii.rs` (agent "front3"): 7 of 7.
+- The entry point is the root module's `main` (`concorde-lower` `worklist::user_fn`): a `main` of a nested module or
+  impl that came first in def order was taken (`mod a { pub fn main() {} } fn main() {}` ran `a::main`). Not done:
+  `use foo::bar as main` (an import as the entry point: the lowering has no name lookup in the root module).
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

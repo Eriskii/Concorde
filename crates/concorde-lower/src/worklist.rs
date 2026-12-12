@@ -147,9 +147,18 @@ pub struct Span {
     pub flat: bool,
 }
 
+/// The fn `name` declared at the user crate's root (rustc's entry point is the root module's `main`, not one of a
+/// nested module or an impl that happens to come first).
 fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
+    let at_root = |d: u32| {
+        let p = cx.w.parent(d);
+        cx.w.kind(p) == dk::MOD && cx.w.parent(p) == u32::MAX
+    };
     (0..cx.w.defs.len() as u32).find(|&d| {
-        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && cx.name_of(d) == name
+        cx.w.kind(d) == dk::FN
+            && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
+            && cx.name_of(d) == name
+            && at_root(d)
     })
 }
 
@@ -347,6 +356,7 @@ pub fn lower_all<'a>(
         panic_handler: None,
         tc: FxMap::default(),
         impl_trait: FxMap::default(),
+        eii: None,
         locs: HashMap::new(),
         line_starts: FxMap::default(),
         const_vals: HashMap::new(),

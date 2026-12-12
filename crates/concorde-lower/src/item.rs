@@ -21,6 +21,8 @@ impl Cx<'_> {
     /// The data-image offset of static `def` (zero-initialized; its initializer is not evaluated yet), or `TLV | i`
     /// for a thread-local static (`thread_locals`: TLV `i`).
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
+        // An implemented EII declaration is its implementation (one address).
+        let def = self.eii_impl(def).unwrap_or(def);
         if let Some(&o) = self.statics.get(&def) {
             if o & TLV == 0 {
                 self.log_static(def);

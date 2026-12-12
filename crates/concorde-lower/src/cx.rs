@@ -41,6 +41,8 @@ pub struct Cx<'a> {
     /// `#[track_caller]` per fn def, and the trait of each trait impl (for inherited `#[track_caller]`).
     pub tc: FxMap<u32, bool>,
     pub impl_trait: FxMap<u32, u32>,
+    /// Externally implementable items of the user crate, once looked up (`eii.rs`).
+    pub eii: Option<Box<crate::eii::Eii>>,
     /// `Location` constants: (file, line, column) -> data offset.
     pub locs: HashMap<(String, u32, u32), u32>,
     /// Line start offsets per file of the corpus.
@@ -99,7 +101,14 @@ impl RootIndex {
 impl<'a> Cx<'a> {
     /// The function id of instance `key`, declaring it and queueing it for lowering the first time (in a shard: unless
     /// it is a root, see `owners`).
-    pub fn func_id(&mut self, m: &mut ModuleBuf, key: Key) -> FuncId {
+    pub fn func_id(&mut self, m: &mut ModuleBuf, mut key: Key) -> FuncId {
+        // A use of an implemented EII declaration is a use of its implementation.
+        if key.kind == crate::inst::kind::ITEM
+            && key.args.is_empty()
+            && let Some(i) = self.eii_impl(key.def)
+        {
+            key.def = i;
+        }
         if let Some(&f) = self.fids.get(&key) {
             self.log_func(f);
             return f;

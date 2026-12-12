@@ -84,6 +84,7 @@ pub const F_TRAIT: u32 = 1 << 11; // IMPL: first type child is the implemented t
 pub const F_INLINE: u32 = 1 << 10; // MOD with a body
 pub const F_MUT: u32 = 1 << 10; // STATIC
 pub const F_HAS_INIT: u32 = 1 << 11; // CONST, STATIC
+pub const F_TYPE_CONST: u32 = 1 << 12; // CONST written `type const` (min_generic_const_args)
 pub const F_HAS_TYPE: u32 = 1 << 10; // TYPE_ALIAS
 pub const F_INNER: u32 = 1 << 0; // ATTR
 pub const F_ANGLE: u32 = 1 << 0; // PATH_SEG

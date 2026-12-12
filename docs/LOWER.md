@@ -529,8 +529,13 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   converted exactly from their decimal text (`quad.rs`, `float_bits`).
 - **`f128`** (`quad.rs`): values are their 128 bits (`I128`, they were `F64` and computed garbage). Arithmetic,
   comparisons (`__lttf2 < 0` and so on, false for NaN) and conversions are calls of compiler_builtins' soft-float
-  functions, which the program compiles anyway (rustc's LLVM calls the same names); `%` is libm's `fmodf128` (rustc
-  1.99.1 calls `fmodl` there, the `f64` function on this target, and gets garbage: we do not reproduce that);
+  functions, which the program compiles anyway (rustc's LLVM calls the same names); `%` is libm's `fmodf128`, and
+  `sqrt`, `floor`, `ceil`, `trunc`, `round`, `round_ties_even` and `mul_add` are libm's `*f128`. **A deliberate
+  difference from rustc:** rustc 1.99.1 lowers these to libSystem's long-double functions (`fmodl`, `sqrtl`,
+  `floorl`, `ceill`, `truncl`, `roundl`, `rintl`, `fmal`), which on this target take `f64`: it passes the `f128`
+  values in `q` registers, the callee reads their low halves, and the result is whatever the callee leaves in `q0`
+  (`sqrt(2.25)` is 0, `3.25 % -0.1` is 3.25 when `fmodl` returns its operand untouched). That output depends on
+  register contents and `f128` is unstable, so there is no behavior to match: we keep the correct results;
   negation flips bit 127; literals are converted exactly from their decimal text (a small bignum, round to nearest
   even, subnormals and overflow included). The libm functions std's `f128` methods call through `cmath`
   (`tanf128`, ...) are not in libSystem: those 29 functions are stubbed by the driver, and a rustc build that used

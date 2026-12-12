@@ -300,7 +300,7 @@ impl Symbols {
             }
         }));
     }
-    fn ensure_index(&mut self, src: &Source) {
+    pub(crate) fn ensure_index(&mut self, src: &Source) {
         if self.index.is_none() {
             self.index = Some(self.build(src));
         }

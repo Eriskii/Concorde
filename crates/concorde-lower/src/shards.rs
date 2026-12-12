@@ -177,6 +177,7 @@ fn start_cx<'a>(
         ceval: Default::default(),
         items: vec![],
         cur_fn: u32::MAX,
+        static_refs: vec![],
     }
 }
 

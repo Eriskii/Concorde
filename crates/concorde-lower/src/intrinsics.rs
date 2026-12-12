@@ -89,8 +89,9 @@ impl Fx<'_, '_, '_> {
         match name {
             "size_of" | "align_of" | "min_align_of" | "pref_align_of" => {
                 let tl = self.tl(targs[0])?;
-                let v = if name == "size_of" { tl.size } else { tl.align };
-                Ok(V::Sc(self.konst(TY_I64, v as u64), TY_I64))
+                // The layout's own size: an array of 4 GiB or more is past `TL::size` (`[u8; 1 << 47]`).
+                let v = if name == "size_of" { tl.l.size } else { tl.align as u64 };
+                Ok(V::Sc(self.konst(TY_I64, v), TY_I64))
             }
             "needs_drop" => {
                 let nd = self.cx.needs_drop(targs[0]);

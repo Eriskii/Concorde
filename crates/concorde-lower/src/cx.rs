@@ -75,6 +75,9 @@ pub struct Cx<'a> {
     /// none), which owns the promoted constants made meanwhile.
     pub items: Vec<crate::merge::Item>,
     pub cur_fn: u32,
+    /// Phase A (unsharded): the statics each function addresses, `(function, static def)` in order, for the order of
+    /// the static initializers (`refs::init_order`).
+    pub static_refs: Vec<(u32, u32)>,
     /// Coroutine layouts (`coro.rs`): types scanned for coroutines, coroutines being measured, the body area the last
     /// lowered coroutine body measured.
     pub coro: crate::coro::CoroCx,

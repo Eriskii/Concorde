@@ -189,6 +189,8 @@ pub struct Fx<'c, 'a, 'm> {
     /// that call makes it a tail call.
     pub become_call: Option<u32>,
     pub cur_call: Option<u32>,
+    /// `&CONST[i]`: the next `index_place` promotes its array base (`ref_expr`).
+    pub promote_base: bool,
     /// The edition of the crate whose body is lowered: a block's tail temporaries are dropped before its locals in
     /// 2024, after them before (`block_expr`).
     pub edition: u16,
@@ -280,6 +282,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             arg_ents: vec![],
             become_call: None,
             cur_call: None,
+            promote_base: false,
             callee_nounwind: false,
             edition: 2024,
             tail_level: None,

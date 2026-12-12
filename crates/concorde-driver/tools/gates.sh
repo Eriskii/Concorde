@@ -36,7 +36,8 @@ fail=0
 for set in m1 m2 m3 m4 m6; do
     tripped
     python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
-    line=$(grep -E '^[0-9]+/[0-9]+ ' "$OUT/$set.log" | tail -1)
+    line=$(grep -E '^passed [0-9]+ / [0-9]+' "$OUT/$set.log" | tail -1)
+    [ -n "$line" ] || line=$(grep -E '^[0-9]+/[0-9]+ ' "$OUT/$set.log" | tail -1)
     [ -n "$line" ] || line=$(grep -iE 'pass|ok' "$OUT/$set.log" | tail -1)
     echo "$set: $line"
 done

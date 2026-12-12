@@ -125,6 +125,7 @@ impl Fx<'_, '_, '_> {
         let def = key.def;
         let tb = cx.body_of(def)?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        fx.edition = fx.cx.edition_of(def);
         fx.promote = matches!(fx.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
         // A panic must not unwind out of an `extern "C"` fn: its landing pads abort instead of resuming.
         fx.nounwind = fx.unwinds && key.kind == crate::inst::kind::ITEM && fx.cx.nounwind_abi(def);

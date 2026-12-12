@@ -129,6 +129,12 @@ impl<'a> Cx<'a> {
         self.abi_name(def) == Some("unadjusted")
     }
 
+    /// The edition of the crate that defines `def` (2024 when unknown).
+    pub fn edition_of(&self, def: u32) -> u16 {
+        let k = self.f.krate.get(def as usize).copied().unwrap_or(u32::MAX);
+        self.prov.refs.corpus.specs.get(k as usize).map_or(2024, |s| s.edition as u16)
+    }
+
     /// The ABI of fn `def`'s signature (`"Rust"`, `"C"`, ..).
     pub fn abi_name(&mut self, def: u32) -> Option<&'static str> {
         let sig = self.w.ty_of[def as usize];

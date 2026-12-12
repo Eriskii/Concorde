@@ -56,21 +56,39 @@ impl Fx<'_, '_, '_> {
         }
         self.push_scope();
         let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+        // Edition 2024 drops the tail's temporaries before the block's locals; older editions after them (they belong
+        // to the enclosing statement or terminating scope).
+        let mut tail = None;
         for (i, &c) in stmts.iter().enumerate() {
             if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
                 let e = self.kids(c)[0];
                 let mark = self.temps.len();
-                let (v, vt) = self.expr_t(e)?;
+                let late = self.edition < 2024;
+                if late {
+                    self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
+                }
+                let r = self.expr_t(e);
+                if late {
+                    self.tail_level = None;
+                }
+                let (v, vt) = r?;
                 if let Some(d) = dst {
                     let vtl = self.tl(vt)?;
                     self.store_v(d, v, &vtl);
                 }
-                self.flush_temps(mark)?;
+                if late {
+                    tail = Some(mark);
+                } else {
+                    self.flush_temps(mark)?;
+                }
             } else {
                 self.stmt(c)?;
             }
         }
         self.pop_scope()?;
+        if let Some(mark) = tail {
+            self.flush_temps(mark)?;
+        }
         if labeled {
             self.loops.pop();
             self.enter(end);
@@ -299,7 +317,7 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
-        self.drop_to(0)?;
+        self.drop_live()?;
         match staged {
             Some((ty, s)) => self.b.ret_val(ty, s),
             None => self.b.ret(),

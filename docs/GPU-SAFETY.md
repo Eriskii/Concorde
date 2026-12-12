@@ -270,7 +270,7 @@ is resumable across command buffers (a cursor in status words). Every buffer's w
 | entries (entries, import records, globs) | 7.7 ms | 0.7M of 16.8M |
 | 8 import rounds | 39.3 ms | 1.0M of 33.6M |
 | header paths (`res_paths`) | 33.8 ms | 19.4M of 100.7M |
-| lenient pass (one thread, resumable) | about 61 ms latency in the branchy class, 31 ms in the load class | - |
+| lenient pass (one thread, resumable) | 30.5 ms (load), 65.5 ms (branchy): one thread of 2^17 steps | - |
 | header pass count / paths | 19.6 / 32.8 ms | 0.9M |
 | body count / body paths and merge | 19.6 / 48.0 ms | 2.2M / 15.5M of 67.1M |
 | queries (2^16 per buffer) | provisional | - |

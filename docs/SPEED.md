@@ -929,7 +929,12 @@ The front's part of the estimate (-30 to -50 ms) is not there to take; its exit 
    down with the process (the expander's columns, the corpus, the resolver's and the type stage's tables). Now a
    background thread drops all of it but the Metal context while codegen runs and trims what it put into the
    large-block cache. Resident Metal memory at the end 1,168 -> 595 MB; external wall minus the build total 27.2 ->
-   20.0 ms, external wall 244.5 -> 237.4 (15 runs, load 6-8), codegen +0.4 ms.
+   20.0 ms, external wall 244.5 -> 237.4 (15 runs, load 6-8), codegen +0.4 ms. Split exactly (uptime clock around
+   `posix_spawn` and the wait, `CONCORDE_EXIT_STAMP=1`, 13 interleaved runs, load 8): the kernel's teardown 24.4 ->
+   16.4 ms; spawn to `main` 3.3 ms and the end of the stages to `exit` 0.05 ms unchanged.
+5. **Staging's serial parts** (479e261): the staged leaves classified on the pool, the derived bodies' 320k token rows
+   filled on the pool after the serial pass that adds their texts and interns their symbols, and the body root and
+   expansion maps reserved instead of grown. Staging 9.1 -> 8.4 ms (11 runs, load 9), link roots 0.9 -> 0.55 ms.
 
 **Tried and dropped** (measured, not kept):
 
@@ -938,6 +943,11 @@ The front's part of the estimate (-30 to -50 ms) is not there to take; its exit 
   the whole walk if a later piece found anything): used for all four big files, but the load did not end sooner
   (`bench_load ab`, 25 runs: 20.76 against 20.98 ms): helpers take pieces only between files, and at the load's end
   all 12 workers are busy, so the tail is throughput-bound, as `FORMAT.md` says.
+- Unmapping the parser's recycled buffers after the splice instead of right after the bodies (where it runs beside the
+  splice): splice 7.5 against 7.6 ms, no change.
+- The token copies into the type stages' buffers moved out of the splice's window: they cost the splice about 1 ms
+  (`CONCORDE_FRONT_SEQ=1`: splice 7.0 -> 6.0, but 2.2 ms of copies after it), so copying the 5.3M tokens that exist
+  after item expansion during the bodies instead would gain under 1 ms; not done.
 - Committing every body's counting pass after collect instead of first (its CPU preparation, 0.9 ms, delays the
   resolver's command buffer): resolve + header paths + collect 20.4 against 20.6 ms, no gain (the counting pass
   competes with the chain on the GPU either way).
@@ -948,10 +958,12 @@ The front's part of the estimate (-30 to -50 ms) is not there to take; its exit 
   side job, and nothing after the front can run before collect's results.
 - Parsing (about 18 ms of the critical path) is the CPU interpreter; a faster interpreter, or a native CPU parser with
   the same arena, is the lever there (and for the load's 23 ms of parse CPU).
-- The body rounds: staging's serial parts (pieces 1.1 ms, the derived bodies' rows 1.7), the link's roots (0.9), the
-  small macro waves' fixed costs (about 0.3 ms each, 10 of them), the nested body rounds (4.5 ms).
+- The body rounds: the derived bodies' serial pass (texts and new symbols, about 1 ms), the small macro waves' fixed
+  costs (about 0.3 ms each, 10 of them), the nested body rounds (4.5 ms), and the deferred bodies' GPU batch, which the
+  parse step waits for 1-1.5 ms when the user's jobs share the GPU.
 - The load (18-19 ms): the discovery chain to level 4 (11.6-11.9 ms) and then throughput-bound.
-- The exit: 20 ms; small-block chunks (411 MB) and lowering's module (558 MB) are most of what is resident at the end.
+- The exit: teardown 16.4 ms; small-block chunks (411 MB) and lowering's module (558 MB, read by codegen to the end)
+  are most of what is resident at the end.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

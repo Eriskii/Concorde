@@ -2,10 +2,14 @@
 //! after `resolve_headers`. This is the API macro-name resolution (`concorde-expand`) and the tests use; the body
 //! resolver uses the same kernel for the paths it cannot answer from its own scopes.
 
-use crate::consts::slot;
+use crate::bound::{self, Bound};
+use crate::consts::{cap, pool, slot, st};
 use crate::rounds::bind_tab;
 use crate::tables::Resolved;
 use concorde_gpu::MetalContext;
+
+/// Queries per command buffer: its pool (`consts::pool::QUERY`) holds a fixed number of steps.
+const PART: usize = 1 << 16;
 
 /// One path to resolve.
 #[derive(Clone, Debug)]
@@ -29,7 +33,8 @@ pub struct QueryResult {
 }
 
 impl Resolved {
-    /// Resolves `queries` against the final tables, in one command buffer of its own.
+    /// Resolves `queries` against the final tables, in command buffers of their own (at most `PART` queries each,
+    /// committed back to back).
     pub fn query(
         &self,
         ctx: &MetalContext,
@@ -49,29 +54,64 @@ impl Resolved {
         let qinfo = ctx.upload_slice(&info)?;
         let qns = ctx.upload_slice(&queries.iter().map(|q| q.ns).collect::<Vec<_>>())?;
         let qout = ctx.alloc_buffer::<[u32; 2]>(queries.len())?;
-        let n = queries.len() as u32;
         let n_defs = self.n(slot::DEFS) as u32;
-        let fuel0 = self.status.as_slice()[crate::consts::st::FUEL];
-        let batch = ctx.begin_batch()?;
-        batch.bind_pipeline(ctx.pipeline("res_query"));
-        bind_tab(&batch, self);
-        batch.set_buffer(17, arena.head);
-        batch.set_buffer(18, arena.parent);
-        batch.set_buffer(19, arena.size);
-        batch.set_buffer(20, arena.tok_lo);
-        batch.set_buffer(21, arena.payload);
-        batch.set_buffer(22, &self.d0);
-        batch.set_buffer(23, &self.crates);
-        batch.set_buffer(24, &qseg);
-        batch.set_buffer(25, &qinfo);
-        batch.set_buffer(26, &qout);
-        batch.set_buffer(27, &qns);
-        batch.set_bytes(28, &self.params);
-        batch.set_bytes(29, &n_defs);
-        batch.set_bytes(30, &n);
-        batch.dispatch_threads(queries.len(), 64);
-        batch.commit_and_wait()?;
-        let fuel = self.status.as_slice()[crate::consts::st::FUEL] - fuel0;
+        let fuel0 = self.status.as_slice()[st::FUEL];
+        let mut params = self.params;
+        params.pool = st::POOL0 as u32;
+        let mut sent = Vec::new();
+        for lo in (0..queries.len()).step_by(PART) {
+            let n = (queries.len() - lo).min(PART) as u32;
+            // The tables' status words with this command buffer's pool (and its count of threads out of fuel).
+            let (stat, p) = self.status_with_pool(ctx, pool::QUERY)?;
+            let mut b = Bound::new("queries");
+            b.cap(cap::QUERY);
+            b.pool(p as u64);
+            if let Err(e) = b.check() {
+                for (_, _, _, s) in sent {
+                    let _ = concorde_gpu::PendingBatch::wait(s);
+                }
+                return Err(e);
+            }
+            let batch = ctx.begin_batch()?;
+            batch.bind_pipeline(ctx.pipeline("res_query"));
+            bind_tab(&batch, self);
+            batch.set_buffer(16, &stat);
+            batch.set_buffer(17, arena.head);
+            batch.set_buffer(18, arena.parent);
+            batch.set_buffer(19, arena.size);
+            batch.set_buffer(20, arena.tok_lo);
+            batch.set_buffer(21, arena.payload);
+            batch.set_buffer(22, &self.d0);
+            batch.set_buffer(23, &self.crates);
+            batch.set_buffer(24, &qseg);
+            batch.set_buffer_offset(25, &qinfo, lo * 16);
+            batch.set_buffer_offset(26, &qout, lo * 8);
+            batch.set_buffer_offset(27, &qns, lo * 4);
+            batch.set_bytes(28, &params);
+            batch.set_bytes(29, &n_defs);
+            batch.set_bytes(30, &n);
+            batch.dispatch_threads(n as usize, 64);
+            sent.push((b, stat, p, batch.commit()));
+        }
+        let mut err = None;
+        let mut fuel = 0;
+        for (b, stat, p, s) in sent {
+            if let Err(e) = s.wait() {
+                err = err.or(Some(e));
+                continue;
+            }
+            let w = stat.as_slice();
+            if let Err(e) = bound::spent(b.name, "status", p, w[st::POOL0]) {
+                err = err.or(Some(e));
+            }
+            fuel += w[st::FUEL] - fuel0;
+            if bound::stats_on() {
+                bound::print(&[(b.name, p.saturating_sub(w[st::POOL0]) as u64, b.pool, b.ms())]);
+            }
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
         if fuel != 0 {
             return Err(format!("resolver queries: {fuel} ran out of loop fuel (consts::fuel)"));
         }

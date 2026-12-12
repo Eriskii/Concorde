@@ -218,7 +218,7 @@ impl Parser {
         if let Some(r) = ahead.as_mut().and_then(|s| s.resident.take()) {
             r.wait()?;
         }
-        let (pass, pool, lay) = match ahead.filter(|s| s.fits(n, tokens.n_files, lb)) {
+        let (mut pass, pool, lay) = match ahead.filter(|s| s.fits(n, tokens.n_files, lb)) {
             Some(s) => {
                 lim = s.lim.clone();
                 (s.pass, s.pool, Layout { l0: lim.levels, lb, passes })
@@ -228,6 +228,7 @@ impl Parser {
                 (self.alloc_pass_levels(ctx, n, &lim, lay.total())?, Pool::new(ctx, lim.pool_cap)?, lay)
             }
         };
+        pass.path_budget = crate::isa::DEEP_PATH;
         let inp = Inputs { trees, tokens, lim: &lim };
         b.bind_pipeline(ctx.pipeline("syn_frag_seeds"));
         b.set_buffer(0, &trees.file_tok);

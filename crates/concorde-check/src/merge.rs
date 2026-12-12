@@ -47,6 +47,9 @@ pub struct Delta {
     lists: Vec<(Lk, Vec<u32>)>,
     /// Closure stand-in defs of the chunk, in body order.
     pub closures: Vec<u32>,
+    /// After each body: how many types and lists the delta held. The import goes body by body (a body's lists that
+    /// no type of it holds, const arguments, go in at its end), so the ids do not depend on where chunks end.
+    pub body_ends: Vec<(u32, u32)>,
 }
 
 pub struct Export<'a> {
@@ -55,12 +58,28 @@ pub struct Export<'a> {
     tmap: FxMap<u32, u32>,
     lmap: FxMap<u32, u32>,
     pub d: Delta,
+    /// Closure stand-in defs (those from this number on) met in the exported types, in order: a body's closures that
+    /// its result does not list (it gave up before capture analysis) are numbered right after its listed ones.
+    pub closure_min: u32,
+    seen: Vec<u32>,
+    /// The current body's inference variables, numbered by their first appearance in its results: variables left in
+    /// a result are the body's own (they never cross bodies), and their numbers must not depend on the chunk.
+    vars: FxMap<u32, u32>,
 }
 
 impl<'a> Export<'a> {
     pub fn new(tcx: &'a Tcx, base: Base) -> Export<'a> {
         let d = Delta { base: Some(base), ..Default::default() };
-        Export { tcx, base, tmap: FxMap::default(), lmap: FxMap::default(), d }
+        Export {
+            tcx,
+            base,
+            tmap: FxMap::default(),
+            lmap: FxMap::default(),
+            d,
+            closure_min: u32::MAX,
+            seen: vec![],
+            vars: FxMap::default(),
+        }
     }
 
     /// A type or tagged const of the worker's interner, as a virtual id.
@@ -91,8 +110,15 @@ impl<'a> Export<'a> {
             | tk::ALIAS_FREE => (a, self.list(b, Lk::Args)),
             tk::FN_PTR => (self.list(a, Lk::FnPtr), b),
             tk::DYN => (self.list(a, Lk::Dyn), b),
+            tk::INFER => {
+                let n = self.vars.len() as u32;
+                (*self.vars.entry(a).or_insert(n), b)
+            }
             _ => (a, b),
         };
+        if k == tk::CLOSURE && a >= self.closure_min {
+            self.seen.push(a);
+        }
         let v = self.base.n_types + self.d.tys.len() as u32;
         self.d.tys.push([k, a, b]);
         self.tmap.insert(t, v);
@@ -143,8 +169,17 @@ impl<'a> Export<'a> {
 
     /// Rewrites every type id of `tb` into virtual ids (and records its closures).
     pub fn body(&mut self, tb: &mut TypedBody) {
+        self.vars.clear();
+        let s0 = self.seen.len();
         rewrite(tb, &mut |t| self.ty(t));
         self.d.closures.extend(tb.closures.iter().map(|c| c.def));
+        for i in s0..self.seen.len() {
+            let c = self.seen[i];
+            if !self.d.closures.contains(&c) {
+                self.d.closures.push(c);
+            }
+        }
+        self.d.body_ends.push((self.d.tys.len() as u32, self.d.lists.len() as u32));
     }
 }
 
@@ -246,12 +281,18 @@ impl<'a> Import<'a> {
             m.closures.insert(c, self.next_closure);
             self.next_closure += 1;
         }
-        // Every entry is mapped on first use (memoized), so the order of these passes does not matter.
-        for i in 0..d.tys.len() {
-            self.ty(d, &mut m, self.base.n_types + i as u32);
-        }
-        for i in 0..d.lists.len() {
-            self.list(d, &mut m, self.base.pool + 1 + i as u32);
+        // Every entry is mapped on first use (memoized), body by body: a body's types in order, then its lists no type
+        // pulled in.
+        let (mut t0, mut l0) = (0usize, 0usize);
+        let ends = d.body_ends.iter().copied().chain([(d.tys.len() as u32, d.lists.len() as u32)]);
+        for (te, le) in ends {
+            for i in t0..te as usize {
+                self.ty(d, &mut m, self.base.n_types + i as u32);
+            }
+            for i in l0..le as usize {
+                self.list(d, &mut m, self.base.pool + 1 + i as u32);
+            }
+            (t0, l0) = (t0.max(te as usize), l0.max(le as usize));
         }
         m
     }

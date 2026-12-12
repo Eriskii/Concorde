@@ -53,8 +53,12 @@ non-negotiable.
    kernel is time-bounded.)
 4. **Run GPU tests serially** (`cargo test ... -- --test-threads=1`), one GPU process of yours at a time. Other agents
    and the user's own jobs share the GPU, so waiting for it is normal.
-5. **Known inputs only on the GPU** until every kernel's caps are time-bounded and merged: std builds, M1-M3, the
-   oracle check, crate tests. No tests/ui sweeps or new programs through the GPU stages before then.
+5. **New inputs on the GPU** (2026-12-12): every default-path kernel has a finite time bound per command buffer
+   (`docs/GPU-SAFETY.md`; at most about 190 ms in the conservative model). Small new test programs (the `tests/m*`
+   sets) may go through `concorde`. The tests/ui sweep waits until the lead raises `CONCORDE_GPU_ABORT_MS` to 60 s
+   (after every buffer is well under 100 ms in the conservative model): a queue wait of over 5 s behind the user's own
+   GPU jobs still trips the wire. Kernels gated behind `CONCORDE_GPU_UNBOUNDED=1` (GPU lexer, expander, checker) stay
+   off except on known small inputs.
 6. **Never attach debuggers or samplers** (lldb, gdb, sample, dtrace, Instruments, xctrace, spindump, leaks, vmmap).
    They pop a dialog on the user's screen. Never open apps or windows. Debug with logging, counters and status words.
 7. **Keep Metal libraries small.** If one takes more than ~2 s to compile, stop and shrink it (use small kernels; check
@@ -84,13 +88,13 @@ non-negotiable.
   keep clippy clean for the crates you touch.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
   [OUT]` builds and runs all of these and prints one line each (2026-12-12: M1 30/30, M2 18/18, M3 9/9, hello identical,
-  oracle 10664 / 99.18% / semantic 428, digest b2edfc6552e09ce2):
+  oracle 10684 / 99.27% / semantic 401, digest b2edfc6552e09ce2):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,
     and two builds are byte-identical.
-  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12): 10,664 compared,
-    99.18% exact, 428 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
+  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12, after body-local
+    check results): 10,684 compared, 99.27% exact, 401 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
     checkout (`crates/concorde-oracle/mkstd.sh --check` rebuilds them in seconds):
     ```
     O=/Users/eris/Documents/Programming/Projects/Concorde/target/oracle
@@ -99,6 +103,9 @@ non-negotiable.
     ```
   - **Front outputs**, when you touch the front: `cargo run --release -p concorde-front --example front_timing --
     --bodies --digest` prints the same hashes before and after unless the change is meant to alter them (say so).
+  - **Flat lowering** (`CONCORDE_FLAT=check`, gates.sh's `flat:` line), when you touch concorde-lower: every function
+    the flat path walks must equal the lowerer's ("0 different"; after the merges of 2026-12-12, 179 differ until agent
+    gpulower fixes them).
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

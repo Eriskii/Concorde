@@ -2,9 +2,10 @@
 //! twin), and `Chk::fire` for everything else. Within a round every item is decided against the round's snapshot, and
 //! the host applies the records in item order, interleaved with the CPU fires, so the outcome is the CPU checker's.
 //!
-//! One CPU effect crosses items inside a round: a pattern item sets its sub-patterns' binding modes immediately, and
-//! a later sub-pattern item sees them in the same round. A kernel decided that sub-pattern with the old mode, so the
-//! host decides it again (with the twin rule) when its mode changed during the round.
+//! Two CPU effects cross items inside a round: a pattern item sets its sub-patterns' binding modes immediately, and
+//! a later sub-pattern item sees them in the same round; and a CPU fire may drain its body's queued pairs
+//! (`Infer::drain_own`: a coercion meeting an unknown target), which later items of that body see. A kernel decided
+//! those items against the old state, so the host decides them again (with the twin rule).
 
 use super::flat::{FlatAst, Statics};
 use super::out::{self, CPU, DONE, Out};
@@ -253,6 +254,9 @@ impl Stepper {
     pub fn end(&mut self, chk: &mut Chk, w: &WaveCx, outs: &[Out], be: &mut dyn Backend, rec: &mut Record) {
         let _p = prof::span(prof::sp::END);
         let mut fired = 0u32;
+        // Bodies whose queued pairs a CPU fire drained in this round (`Infer::drain_own`): their later items were
+        // decided against a state that no longer holds.
+        let mut drained: Vec<u32> = vec![];
         for (j, &i) in self.live.iter().enumerate() {
             let i = i as usize;
             let p = chk.pend[i];
@@ -260,13 +264,21 @@ impl Stepper {
             if STALE.contains(&p.kind) {
                 o.cpu();
             }
-            if p.kind == pk::PAT && o.verdict() != CPU && chk.bm[p.node as usize] != self.bm0[p.node as usize] {
+            if o.verdict() != CPU
+                && (p.kind == pk::PAT && chk.bm[p.node as usize] != self.bm0[p.node as usize]
+                    || drained.contains(&p.body))
+            {
                 o = rules::fire(&snap(chk, w), &p);
                 rec.redecided += 1;
             }
             rec.verdicts[p.kind as usize][o.verdict() as usize] += 1;
             let done = if o.verdict() == CPU {
-                chk.fire(i) == Fire::Done
+                let n = chk.inf.own_drains;
+                let d = chk.fire(i) == Fire::Done;
+                if chk.inf.own_drains != n && !drained.contains(&p.body) {
+                    drained.push(p.body);
+                }
+                d
             } else {
                 out::apply(chk, i, &o);
                 o.verdict() == DONE

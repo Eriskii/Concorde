@@ -17,9 +17,9 @@ impl Chk<'_> {
     pub fn fire(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
         let _p = prof::span(sp::FIRE + p.kind as usize);
-        self.inf.census_body(p.body);
+        self.inf.set_body(p.body);
         let r = self.fire_kind(i);
-        self.inf.census_body(NONE);
+        self.inf.set_body(NONE);
         prof::attempt(p.kind, self.phase, r == Fire::Done);
         r
     }

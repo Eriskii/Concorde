@@ -232,13 +232,19 @@ stacking runaway kernels until the machine rebooted. Rules:
 2. **Every loop in a kernel has an iteration budget** (fuel) that ends the loop and reports overflow through a
    status word. No `while` that relies on convergence alone. Fixpoint drivers cap rounds and report
    non-convergence.
-3. **Keep command buffers short.** Each one should do well under 100 ms of GPU work; split big work into several.
+3. **Keep command buffers short.** Each one should do well under 100 ms of GPU work by construction (fuel x step cost
+   x threads, `concorde_gpu::safety`); split big work into several. `docs/GPU-SAFETY.md` has the cost model, the fuel
+   model every kernel converts to (`FUEL_MSL`: a cap per thread, a pool per command buffer) and the inventory of every
+   kernel's worst case. Paths not bounded yet run only with `CONCORDE_GPU_UNBOUNDED=1`.
 4. **`concorde_gpu::guard` is always on:**
    - One process at a time holds the GPU (cross-process lock; others wait).
    - A command buffer over `CONCORDE_GPU_MAX_MS` (default 1000) of GPU time is an error.
    - A wait longer than `CONCORDE_GPU_ABORT_MS` (default 5000) aborts the process.
    - A batch committed with `commit_notify` (completion callback instead of a blocking wait) is watched from its
      commit on, still counts against `CONCORDE_GPU_MAX_MS` alone, and at most `MAX_IN_FLIGHT` (2) are pending at once.
+   - On an abort, the tripwire note and stderr say for every command buffer in flight whether it was queued or
+     running, for how long and with which kernels, and how long the process waited for the lock
+     (`crates/concorde-gpu/src/flight.rs`; docs/GPU-SAFETY.md, "Queued or running").
    - Never raise these limits to make a test pass. Fix the kernel.
 5. **No concurrency stunts.** Never run dozens of GPU processes at once, and keep stress tests CPU-only or small.
 6. **Never attach debuggers or samplers** (`lldb`, `sample`, `dtrace`, Instruments). They pop a Developer Tools

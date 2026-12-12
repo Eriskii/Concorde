@@ -1,5 +1,6 @@
 //! The lowering rounds: `ty_step_a`, the list and type interning rounds, `ty_step_b`, `ty_finish` (see
-//! `shaders/lower.metal`), repeated, and a final count of the W nodes still without a result.
+//! `shaders/lower.metal`), repeated, and a final count of the W nodes still without a result. A command buffer holds
+//! at most `fuel::rounds_per_buffer()` rounds (`pipeline.rs`).
 
 use crate::gpu::Launch;
 use crate::input::TyInput;
@@ -7,7 +8,7 @@ use crate::pipeline::thr;
 use crate::tables::Lowered;
 use concorde_gpu::{CommandBatch, Len, MetalContext};
 
-/// Encodes `rounds` lowering rounds and a final count of the W nodes still without a result.
+/// Encodes `rounds` lowering rounds.
 pub(crate) fn encode_rounds(
     ctx: &MetalContext,
     b: &CommandBatch,
@@ -58,7 +59,7 @@ pub(crate) fn encode_rounds(
             b.set_buffer(27, &l.wenv);
             b.set_buffer(28, &l.winst);
             b.set_buffer(29, &l.wkaux);
-            b.set_buffer(crate::fuel::BUF, &l.interner.fuel);
+            l.interner.bind_fuel(b, "ty_step_a");
         });
         l.interner.encode_lists(ctx, b, &lsc, &lreq, &lres, nw)?;
         wl.run(ctx, b, "ty_step_b", 3, |b| {
@@ -75,8 +76,12 @@ pub(crate) fn encode_rounds(
             b.set_buffer(5, &imm);
         });
     }
-    crate::preds::encode_preds(ctx, b, input, l)?;
-    crate::index::encode_index(ctx, b, input, l)?;
+    Ok(())
+}
+
+/// Encodes the count of the W nodes still without a result (`status[1]`).
+pub(crate) fn encode_unset(ctx: &MetalContext, b: &CommandBatch, l: &Lowered) -> Result<(), String> {
+    let wl = Launch::plan(ctx, b, Len::device(&l.cw, l.lim.nwt()))?;
     thr(ctx, b, "ty_zero1", 1, |b| {
         b.set_buffer(0, &l.status);
         b.set_bytes(1, &1u32);

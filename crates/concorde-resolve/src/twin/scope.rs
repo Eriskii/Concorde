@@ -55,7 +55,7 @@ fn foreign_item(a: &Arena<'_>, d0: &[[u32; 4]], eb: u32, name: u32, ns: u32, o: 
                 ns == NS_TYPE && x == kk(k::TYPE_ALIAS)
             };
             if ok && a.payload[cur as usize] == name {
-                let d = def_of_node0(d0, cur);
+                let d = def_of_node0(d0, cur, m);
                 if d != NONE {
                     r = res::make(res::DEF, d);
                     break;
@@ -104,7 +104,7 @@ fn block_item(a: &Arena<'_>, d0: &[[u32; 4]], blk: u32, name: u32, ns: u32, o: &
             false
         };
         if ok {
-            let d = def_of_node0(d0, cur);
+            let d = def_of_node0(d0, cur, m);
             if d != NONE {
                 r = res::make(res::DEF, d);
                 break;
@@ -559,7 +559,7 @@ pub(super) fn def_site_retry(
         return p;
     }
     let site = a.ctx_site[a.tok_ctx[a.tok_lo[i as usize] as usize] as usize];
-    let sd = if site == NONE { NONE } else { def_of_node0(d0, site) };
+    let sd = if site == NONE { NONE } else { def_of_node0(d0, site, m) };
     if sd == NONE {
         return p;
     }

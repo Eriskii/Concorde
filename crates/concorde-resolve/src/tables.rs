@@ -27,6 +27,9 @@ pub struct Params {
     pub out_cap: u32,
     /// Body resolution: the number of hygiene contexts when `ctx_crate` holds the def-site table too (`Hygiene`).
     pub n_ctx: u32,
+    /// The word of the status buffer bound with the lookup tables that holds the command buffer's pool
+    /// (`consts::st::POOL0..`), for the kernels with no buffer slot left for it.
+    pub pool: u32,
 }
 
 /// Capacities of the work lists (derived from the arena size; an overflow is reported and the run repeated).
@@ -38,6 +41,9 @@ pub struct Limits {
     pub conts: usize,
     pub imports: usize,
     pub entries: usize,
+    /// Every command buffer's pool at most this many steps (`consts::pool`); `u64::MAX` but in tests of the fuel
+    /// bound (`tests/fuel_bound.rs`). `Resolved::limits` keeps it for the body resolver and the queries.
+    pub pool_max: u64,
 }
 
 impl Limits {
@@ -54,6 +60,7 @@ impl Limits {
             conts: f(1, 64, 64),
             imports: f(1, 60, 64),
             entries: f(1, 11, 256),
+            pool_max: u64::MAX,
         }
     }
 
@@ -65,6 +72,7 @@ impl Limits {
             conts: self.conts * 2,
             imports: self.imports * 2,
             entries: self.entries * 2,
+            pool_max: self.pool_max,
         }
     }
 }
@@ -165,6 +173,8 @@ pub struct ResolveStats {
     /// Host time from the start of the first batch to its commit (encoding and scratch allocation).
     pub encode_ms: f64,
     pub retries: usize,
+    /// Per command buffer (`crate::bound`): its name, the steps its threads took, its pools, its worst case in ms.
+    pub fuel: Vec<(&'static str, u64, u64, f64)>,
 }
 
 fn a<T: Copy>(ctx: &MetalContext, n: usize) -> Result<GpuBuffer<T>, String> {
@@ -301,7 +311,8 @@ impl Resolved {
             imp1: t.imp1,
             imp2: t.imp2,
             istate: t.istate,
-            explicit_pre: ctx.alloc_zeroed(nc + 1)?,
+            // Per crate, the overflow word of `res_imp_emit`, then its pool.
+            explicit_pre: ctx.alloc_zeroed(nc + 2)?,
             dyn_ext: ctx.alloc_zeroed(32)?,
             inject: ctx.upload_slice(&[w.core, w.std])?,
             pres: t.pres,

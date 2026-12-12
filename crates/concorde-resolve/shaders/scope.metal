@@ -8,21 +8,21 @@ inline bool is_type_item(uint k) {
 
 // The item of the `extern` block `eb` named `name`, in namespace `ns` (`fn`s and `static`s are values, `type`s types).
 inline uint foreign_item(
-    thread const Arena& a, device const uint4* d0, uint n_defs, uint eb, uint name, uint ns, thread uint& ovf
+    thread const Arena& a, device const uint4* d0, uint n_defs, uint eb, uint name, uint ns, thread RFuel& ovf
 ) {
     uint end = eb + a.size[eb];
     uint f = 0u;
     for (uint l = eb + 1u; l < end; l += a.size[l]) {
-        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++f > FUEL_KIDS)) break;
         if (kind_of(a.head[l]) != K_ITEM_LIST) continue;
         uint lend = l + a.size[l];
         uint fi = 0u;
         for (uint c = l + 1u; c < lend; c += a.size[c]) {
-            if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+            if (!rtake(ovf, ++fi > FUEL_KIDS)) break;
             uint k = kind_of(a.head[c]);
             bool ok = (ns == NS_VALUE) ? (k == K_FN || k == K_STATIC) : (ns == NS_TYPE && k == K_TYPE_ALIAS);
             if (ok && a.payload[c] == name) {
-                uint d = def_of_node0(d0, n_defs, c);
+                uint d = def_of_node0(d0, n_defs, c, ovf);
                 if (d != NONE) return res_make(RC_DEF, d);
             }
         }
@@ -33,12 +33,12 @@ inline uint foreign_item(
 // Items declared directly in block `blk` named `name`, in namespace `ns`, or an item of an `extern` block declared
 // there (`extern "Rust" { fn panic_impl(..) -> !; }` in `core::panicking::panic_fmt`). Twin: `twin::scope`.
 inline uint block_item(
-    thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns, thread uint& ovf
+    thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns, thread RFuel& ovf
 ) {
     uint end = blk + a.size[blk];
     uint f = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
-        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++f > FUEL_KIDS)) break;
         if (kind_of(a.head[c]) == K_EXTERN_BLOCK) {
             uint r = foreign_item(a, d0, n_defs, c, name, ns, ovf);
             if (r != 0u) return r;
@@ -51,7 +51,7 @@ inline uint block_item(
         else if (ns == NS_VALUE) ok = (k == K_FN || k == K_CONST || k == K_STATIC)
             || ((k == K_STRUCT) && (flags_of(a.head[c]) & A_F_NAMED) == 0u);
         if (ok) {
-            uint d = def_of_node0(d0, n_defs, c);
+            uint d = def_of_node0(d0, n_defs, c, ovf);
             if (d != NONE) return res_make(RC_DEF, d);
         }
     }
@@ -59,11 +59,11 @@ inline uint block_item(
 }
 
 // Whether block `blk` declares an item or a `use` (every child is looked at).
-inline bool block_has_scope_items(thread const Arena& a, uint blk, thread uint& ovf) {
+inline bool block_has_scope_items(thread const Arena& a, uint blk, thread RFuel& ovf) {
     uint end = blk + a.size[blk];
     uint f = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
-        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++f > FUEL_KIDS)) break;
         uint k = kind_of(a.head[c]);
         if (is_def_kind(k) && k != K_MACRO_RULES && k != K_IMPL) return true;
         if (k == K_USE) return true;
@@ -75,7 +75,7 @@ inline bool block_has_scope_items(thread const Arena& a, uint blk, thread uint& 
 // non-glob leaf dropped); returns their number. Twin: `twin::scope::use_words`.
 inline uint use_words(
     thread const Tab& t, thread const Arena& a, uint lf, uint cr, device const uint* tok_ctx,
-    device const uint* ctx_crate, uint has_hyg, thread uint* sw, thread uint& ovf
+    device const uint* ctx_crate, uint has_hyg, thread uint* sw, thread RFuel& ovf
 ) {
     uint chain[CHAIN_MAX];
     uint use_node;
@@ -83,6 +83,7 @@ inline uint use_words(
     for (uint q = 0; q < PATH_MAX_SEGS; q++) sw[q] = 0u;
     uint cnt = 0;
     if ((flags_of(a.head[chain[depth - 1u]]) & A_F_GLOBAL) != 0u) sw[cnt++] = SEG_ROOT;
+    // At most CHAIN_MAX trees and PATH_MAX_SEGS words.
     for (uint ci = depth; ci > 0u; ci--) {
         uint tn = chain[ci - 1u];
         uint nsg = tree_segs(a, tn, ovf);
@@ -99,7 +100,7 @@ inline uint use_words(
 // `twin::scope::use_leaf_res`.
 __attribute__((noinline)) PathOut use_leaf_res(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, uint d, uint m, uint cr,
-    uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, thread uint& ovf
+    uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, thread RFuel& ovf
 ) {
     uint sw[PATH_MAX_SEGS];
     uint cnt = use_words(t, a, lf, cr, tok_ctx, ctx_crate, has_hyg, sw, ovf);
@@ -116,18 +117,18 @@ __attribute__((noinline)) PathOut use_leaf_res(
 __attribute__((noinline)) uint block_use(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns,
     bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate,
-    uint has_hyg, thread uint& ovf
+    uint has_hyg, thread RFuel& ovf
 ) {
     uint want = glob ? A_F_GLOB : 0u;
     uint end = blk + a.size[blk];
     uint fo = 0u;
     for (uint c = blk + 1u; c < end; c += a.size[c]) {
-        if (++fo > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++fo > FUEL_KIDS)) break;
         if (kind_of(a.head[c]) != K_USE) continue;
         uint uend = c + a.size[c];
         uint fi = 0u;
         for (uint lf = c + 1u; lf < uend; lf++) {
-            if (++fi > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+            if (!rtake(ovf, ++fi > FUEL_KIDS)) break;
             if (kind_of(a.head[lf]) != K_USE_TREE || (flags_of(a.head[lf]) & (A_F_GROUP | A_F_GLOB)) != want) continue;
             uint sw[PATH_MAX_SEGS];
             uint cnt = use_words(t, a, lf, cr, tok_ctx, ctx_crate, has_hyg, sw, ovf);
@@ -164,7 +165,7 @@ struct Words {
 // The segment words of record node `i` (of kind `k`) in crate `cr`.
 __attribute__((noinline)) void node_words(
     thread const Tab& t, thread const Arena& a, uint i, uint k, uint cr, device const uint* tok_ctx,
-    device const uint* ctx_crate, uint hy, thread Words& wd, thread uint& ovf
+    device const uint* ctx_crate, uint hy, thread Words& wd, thread RFuel& ovf
 ) {
     for (uint q = 0; q < PATH_MAX_SEGS; q++) wd.sw[q] = 0u;
     wd.cnt = 0; wd.ns_last = NS_VALUE; wd.qself = false; wd.nt = 0; wd.pbc = false;
@@ -180,7 +181,7 @@ __attribute__((noinline)) void node_words(
     uint e2 = i + a.size[i];
     uint f = 0u;
     for (uint c = i + 1u; c < e2; c += a.size[c]) {
-        if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, ++f > FUEL_KIDS)) break;
         if (kind_of(a.head[c]) == K_PATH_SEG && wd.cnt < PATH_MAX_SEGS)
             wd.sw[wd.cnt++] = seg_word(a.payload, a.tok_lo, t.wk, tok_ctx, ctx_crate, hy, cr, c);
     }
@@ -211,7 +212,7 @@ __attribute__((noinline)) uint scope_first(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread NameCache& nc,
     thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
     device const uint* ctx_crate, uint hy, uint w0, uint ns0, uint ns_last, uint n, thread uint& flags,
-    thread uint& ovf
+    thread RFuel& ovf
 ) {
     bool single_ty = n == 1u && ns_last == NS_TYPE;
     uint x = ns0 | (single_ty ? 4u : 0u);
@@ -223,7 +224,7 @@ __attribute__((noinline)) uint scope_first(
     }
     uint first = 0u;
     uint fl = 0u;
-    for (uint r = nb; r > 0u && first == 0u; r--) {
+    for (uint r = nb; r > 0u && first == 0u; r--) {   // at most BODY_BLOCKS
         first = block_item(a, d0, n_defs, blocks[r - 1u], w0, ns0, ovf);
         if (first == 0u)
             first = block_use(t, a, d0, n_defs, blocks[r - 1u], w0, ns0, false, d, m, cr, ed, tok_ctx, ctx_crate, hy,
@@ -249,7 +250,7 @@ __attribute__((noinline)) uint scope_first(
 __attribute__((noinline)) PathOut resolve_words(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const Words& wd,
     uint first, thread NameCache& nc, thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed,
-    device const uint* tok_ctx, device const uint* ctx_crate, uint hy, thread uint& ovf
+    device const uint* tok_ctx, device const uint* ctx_crate, uint hy, thread RFuel& ovf
 ) {
     PathOut o; o.res = 0u; o.rest = 0u; o.flags = 0u;
     uint n = wd.cnt;

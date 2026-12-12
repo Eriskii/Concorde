@@ -327,6 +327,13 @@ merged header paths, collect's types and node tables and every body's records eq
 one, and `concorde-resolve/tests/heads.rs` checks the one-buffer header pass against the two-buffer one on a small
 crate (first run at `CONCORDE_GPU_MAX_MS=100`). No kernel changed.
 
+**Status (2026-12-12, agent "front", ninth and tenth rounds).** The driver waits for every body's paths only where body
+preparation puts them onto the flat bodies (`concorde_check::prep::prepare_world_tables`, `prepare_flat` /
+`resolve_flat`), the resolver's limit-sized tables are made resident before the splice (`concorde_resolve::reserve`),
+staging's derived bodies intern on the pool, the deferred template bodies are parsed on the GPU beside the derived
+bodies' generation (`deferred.rs`, with the CPU twin taking half the late tokens), and the splice takes clean subtrees
+as runs of old nodes (`splice/place.rs`). Measurements in `docs/SPEED.md` ("The front, ninth round", "tenth round").
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

@@ -13,6 +13,7 @@ mod build;
 pub mod compact;
 mod context;
 pub mod device;
+mod flight;
 mod guard;
 pub mod len;
 pub mod load;

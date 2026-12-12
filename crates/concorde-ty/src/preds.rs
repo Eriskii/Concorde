@@ -1,8 +1,7 @@
 //! The predicate stage: one row per clause of every item (`predicates_of`, supertraits, item bounds), built after the
-//! lowering rounds in the same command buffer. See `shaders/preds.metal` for the row format.
+//! lowering rounds in a command buffer of its own. See `shaders/preds.metal` for the row format.
 
 use crate::consts::NONE;
-use crate::fuel::BUF as FUEL;
 use crate::gpu::{Launch, TG};
 use crate::input::TyInput;
 use crate::tables::Lowered;
@@ -48,7 +47,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(3, dead);
         bb.set_buffer(4, &sflag);
         bb.set_bytes(5, &pp);
-        bb.set_buffer(FUEL, &l.interner.fuel);
+        l.interner.bind_fuel(bb, "ty_pred_flag");
     });
     compact::encode_select_indices(ctx, b, &sflag, &l.slist, &l.cs, n)?;
     thr(ctx, b, "ty_clamp1", 1, |bb| {
@@ -86,10 +85,10 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
         bb.set_buffer(20, &l.gident);
         bb.set_buffer(21, &l.dof);
         bb.set_buffer(22, &l.slist);
-        bb.set_buffer(FUEL, &l.interner.fuel);
     };
     sl.run(ctx, b, "ty_pred_count", 24, |bb| {
         bind_common(bb);
+        l.interner.bind_fuel(bb, "ty_pred_count");
         bb.set_buffer(23, &pcount);
     });
     scan::encode_scan_u32_total(ctx, b, &pcount, &poff, &l.crows, srcs)?;
@@ -105,6 +104,7 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
     let treq = ctx.scratch::<[u32; 4]>(b, nr)?;
     sl.run(ctx, b, "ty_pred_emit", 29, |bb| {
         bind_common(bb);
+        l.interner.bind_fuel(bb, "ty_pred_emit");
         bb.set_buffer(23, &poff);
         bb.set_buffer(24, &l.prow0);
         bb.set_buffer(25, &l.prow1);

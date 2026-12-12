@@ -3,6 +3,7 @@
 //! See `FORMAT.md` for the input and output contracts and `docs/MIDDLE.md` ("concorde-resolve") for the design.
 
 pub mod bodies;
+pub mod bound;
 pub mod chained;
 pub mod consts;
 pub mod cpu;
@@ -14,20 +15,25 @@ mod pipeline;
 pub mod query;
 pub mod reserve;
 mod rounds;
+mod submit;
 pub mod tables;
 pub mod twin;
 
 use concorde_gpu::{LibrarySpec, MetalContext};
 
 pub use input::{ArenaView, CrateInfo, Hygiene, ModFile, ResolveInput, WellKnown};
-pub use pipeline::{ResolveBegun, resolve_headers, resolve_headers_begin, resolve_headers_begin_reserved};
+pub use pipeline::{
+    ResolveBegun, resolve_headers, resolve_headers_begin, resolve_headers_begin_reserved, resolve_headers_with,
+};
 pub use tables::{Limits, Params, ResolveStats, Resolved};
 
 const COMMON: &str = include_str!("../shaders/common.metal");
+/// `GpuFuel` (fuel in time, `docs/GPU-SAFETY.md`), after the generated header and before `common.metal`.
+const FUEL: &str = concorde_gpu::safety::FUEL_MSL;
 const TABLES: &str = include_str!("../shaders/tables.metal");
 const LOOKUP: &str = include_str!("../shaders/lookup.metal");
 
-/// A shader library: its sources (after the generated header and `common.metal`) and kernels.
+/// A shader library: its sources (after the generated header, `FUEL_MSL` and `common.metal`) and kernels.
 pub struct Lib {
     pub label: &'static str,
     pub shaders: &'static [(&'static str, &'static str)],
@@ -42,7 +48,7 @@ pub const LIBS: &[Lib] = &[
             ("control.metal", include_str!("../shaders/control.metal")),
             ("select.metal", include_str!("../shaders/select.metal")),
         ],
-        kernels: &["res_plan", "res_collect", "res_init", "res_sel_count", "res_sel_emit"],
+        kernels: &["res_plan", "res_collect", "res_init", "res_arm", "res_sel_count", "res_sel_emit"],
     },
     Lib {
         label: "concorde-resolve/defs",
@@ -111,7 +117,7 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     concorde_gpu::register_all(ctx)?;
     let header = consts::msl_header();
     for lib in LIBS {
-        let mut sources: Vec<(&str, &str)> = vec![("header", &header), ("common.metal", COMMON)];
+        let mut sources: Vec<(&str, &str)> = vec![("header", &header), ("fuel.metal", FUEL), ("common.metal", COMMON)];
         sources.extend_from_slice(lib.shaders);
         ctx.declare_libraries(&[LibrarySpec { label: lib.label, sources: &sources, kernels: lib.kernels }])?;
     }
@@ -126,7 +132,8 @@ pub fn specs(skip: &[&str]) -> Vec<LibrarySpec<'static>> {
     LIBS.iter()
         .filter(|l| !skip.contains(&l.label))
         .map(|lib| {
-            let mut sources: Vec<(&'static str, &'static str)> = vec![("header", h), ("common.metal", COMMON)];
+            let mut sources: Vec<(&'static str, &'static str)> =
+                vec![("header", h), ("fuel.metal", FUEL), ("common.metal", COMMON)];
             sources.extend_from_slice(lib.shaders);
             LibrarySpec { label: lib.label, sources: Box::leak(sources.into_boxed_slice()), kernels: lib.kernels }
         })

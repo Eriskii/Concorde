@@ -5,9 +5,9 @@
 //! - `Len::Host(n)` (or a plain `usize`): `n` is known when encoding. Grids are sized exactly.
 //! - `Len::Device { count, at, capacity }`: the count is `count[at]`, written by an earlier dispatch of the same
 //!   batch (e.g. a compaction's `count`). `capacity` is a host-side upper bound used to size buffers and the
-//!   number of scan/reduce levels; the real count must be `<= capacity` (not checked on the GPU). Grids are sized
-//!   on the GPU by a one-thread planning dispatch and launched with indirect dispatch, so no CPU round trip is
-//!   needed between stages.
+//!   number of scan/reduce levels; the real count must be `<= capacity`. Grids are sized on the GPU by a one-thread
+//!   planning dispatch (which clamps the count to `capacity`, so no grid outgrows the buffers or the time planned for
+//!   them) and launched with indirect dispatch, so no CPU round trip is needed between stages.
 //!
 //! Lengths are at most 2^31 - 1 items. A count buffer must not be written by the operation that reads it (nor alias
 //! any buffer that operation writes); it is read when the dispatch starts, so it may be written by earlier
@@ -145,7 +145,7 @@ pub(crate) fn plan_chain<'a, 'b>(
         let buf = ctx.scratch::<u32>(batch, levels * 4)?;
         batch.bind_pipeline(ctx.pipeline("ops_plan_chain"));
         len.bind(batch, 0);
-        batch.set_bytes(1, &[per_group as u32, levels as u32, mult as u32, 0u32]);
+        batch.set_bytes(1, &[per_group as u32, levels as u32, mult as u32, caps[0] as u32]);
         batch.set_buffer(2, &buf);
         batch.dispatch_threadgroups(1, 1);
         args = Some(buf);

@@ -7,14 +7,16 @@ using namespace metal;
 // Writes, for each level l < levels, a record { groups, 1, 1, groups * mult } at args[4 * l] where
 // groups = ceil(m / per_group), m = n for level 0 and m = groups of level l - 1 afterwards.
 // Records are valid MTLDispatchThreadgroupsIndirectArguments; the fourth word is a derived count.
+// `n` is clamped to the capacity the host sized the buffers for (`p.w`): a count written past it on the GPU can never
+// size a grid beyond the buffers, or beyond the time the caller planned for (docs/GPU-SAFETY.md).
 kernel void ops_plan_chain(
     constant uint&  n    [[buffer(0)]],
-    constant uint4& p    [[buffer(1)]],   // x = per_group, y = levels, z = mult
+    constant uint4& p    [[buffer(1)]],   // x = per_group, y = levels, z = mult, w = capacity
     device uint*    args [[buffer(2)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid != 0) return;
-    uint m = n;
+    uint m = min(n, p.w);
     for (uint l = 0; l < p.y; l++) {
         uint g = m / p.x + ((m % p.x) != 0u ? 1u : 0u);
         args[l * 4 + 0] = g;

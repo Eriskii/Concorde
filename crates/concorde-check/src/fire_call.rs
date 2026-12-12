@@ -26,6 +26,8 @@ impl Chk<'_> {
                 self.coerce_site(bi, ga, at, inp);
                 if self.shared_pointee(ins, j) {
                     self.pend.last_mut().unwrap().c = 2;
+                } else if self.decided_earlier(ins, j) {
+                    self.pend.last_mut().unwrap().c = 3;
                 }
             }
         }
@@ -51,6 +53,21 @@ impl Chk<'_> {
                 && self.s.tcx.any_node(x, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| {
                     tcx.as_infer(y).is_some_and(|(w, _)| w == v)
                 })
+        })
+    }
+
+    /// Whether input `j` is an unresolved variable `?T` that an earlier input also holds (`mem::replace(dest: &mut T,
+    /// src: T)`): rustc checks the arguments in order, so the earlier one decides `?T` and this one coerces to it.
+    fn decided_earlier(&mut self, ins: &[u32], j: usize) -> bool {
+        let t = self.shallow(ins[j]);
+        let Some((v, _)) = self.s.tcx.as_infer(t) else { return false };
+        if !self.is_unresolved_var(t) {
+            return false;
+        }
+        ins[..j].iter().any(|&x| {
+            self.s
+                .tcx
+                .any_node(x, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| tcx.as_infer(y).is_some_and(|(w, _)| w == v))
         })
     }
 

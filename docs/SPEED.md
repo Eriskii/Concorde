@@ -373,6 +373,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 - The front cannot go below about 60 ms while it is a chain of whole-graph rounds that copy everything into fresh
   memory: item 5 and a GPU-resident world are the design change.
 - Lowering cannot go below about 20 ms on the CPU (300 ms of shard work); GPU lowering (`LOWER.md`) is the design change.
+  Its first part (emission on the GPU, `LOWER.md` "Flat lowering") is built and does not win: emission is 10-15% of
+  lowering; the world queries the CPU walk still makes are the rest.
 - Exit costs 4.7 ms per GB of resident memory on a quiet machine (10 ms at load 17), more for the large-block layer's
   sparse reservations; releasing dead memory on a helper thread before the end is the only way around it without
   detaching the teardown ("Exit").
@@ -814,6 +816,36 @@ rest of item expansion (parse of the outputs, derives, builtins, the serial merg
 does round 0's 1.4M output tokens in 4.5 ms on 12 cores, where the GPU parser, bound by its longest units, took 16 ms
 for the early batch's bodies. What could fill the idle GPU in the front's CPU time is wide, wave-free work: the splice
 (a tree re-numbering, 7-9 ms on 16 threads) and the bodies' late parse, not the expander's interpreters.
+
+## The front, tenth round (2026-12-12)
+
+**The deferred template bodies parsed beside staging** (`concorde-front/src/deferred.rs`, item 4 of the ninth round's
+list). Staging is split (`Expander::plan_stage_part`, `plan_stage_rest`): the deferred bodies' plans exist before the
+derived bodies are generated and lexed (3-4 ms of CPU), so the front writes their tokens from those plans into GPU
+columns and commits their parse right then; `parse_staged` takes a piece's nodes from that batch when the staged tokens
+are equal (kind, flags and symbols compared token by token) and parses the others with the late pieces. The plans are
+made once (no second planning); the derived bodies cannot move this way (their lexing interns new symbols and adds text
+in order, so doing it earlier would renumber them). What was learned: the late GPU parse is bound by its longest
+units, not its tokens (5.8 ms for the 307k tokens left against 4.8 ms for all 531k), so the batch alone gained nothing;
+with it the CPU twin takes the longest half of what is left (50%, was 30%) and the CPU twin plus the wait for the GPU
+went 7.7 -> 3.8 ms. Front bodies 43.4 -> 41.5 ms (15 runs, load 9-10); another set: 39.9 (30%, no batch), 37.9 (40%, no
+batch), 36.8 (batch, 50%) at load 8. The best share depends on how busy the GPU is (the user's jobs ran throughout).
+
+**The splice in runs** (`splice/place.rs`): the old nodes whose subtree holds nothing the walk changes are marked
+(`dirty`: dead, expanded, a body leaf with a body, an item, size 0, and their ancestors: 319k of 2.68M), the walk emits a
+clean subtree as one run of old nodes and each file is walked once (656k rows, 230k of them runs standing for 2.08M of
+the 2.51M nodes), then a pass writes the rows and runs in place. splice 8.3 -> 7.3 ms (15 runs, load 5-6): the walk 2.2 ->
+1.7-2.0 ms, the writes 2.9 -> 2.6, the marking 0.5; ranks and the expansion table 1.3-1.6 ms before them.
+
+**The splice on the GPU** (item 2), not built: this split is what it needs. The writes are now one pass over the nodes
+reading their row (a node's row is a scan of row-start flags) and the old arena, with `cfg_attr`'s result for the 24k
+`cfg_attr` attributes precomputed on the CPU: a wide kernel, about 80 MB written, which could be the first command
+buffer of the resolve chain. Measured cost to remove: 2.6 ms of CPU writes, against about 1 ms of copying the rows
+(23 MB) into a Metal buffer and well under 1 ms of GPU; the walk (1.7-2.0 ms) and the ranks (1.3-1.6) stay on the CPU.
+The header pass's bound would then come from the walk (the type paths in runs under body leaves). Estimate -1.5 ms;
+rule 0 applies (a CPU twin of the per-node pass in kernel shape, the branchy cost model, a GPU == twin test).
+
+Gates green on this round's HEAD; same front digests, executable and CONCORDE_BODY_HASH hashes throughout.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

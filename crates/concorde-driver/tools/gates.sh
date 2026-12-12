@@ -53,6 +53,11 @@ printf 'hello: builds %s, runs: %s, %s\n' "$same" "$(python3 -c "import subproce
     "$(grep -E '^total|total ' "$OUT/hello.log" | head -1)"
 
 tripped
+# The flat lowering path (off by default) against the lowerer, function by function: it must stay equal.
+flat=$(CONCORDE_FLAT=check target/release/concorde build "$hello" -o "$OUT/flat-hello" 2>&1 | grep -E '^flat check:')
+echo "flat: ${flat:-no flat check line}"
+
+tripped
 target/release/examples/check --max-nodes 400 --limit 100000 --threads 8 --oracle "core=$ORACLE/check-core" \
     --oracle "alloc=$ORACLE/check-alloc" --oracle "std=$ORACLE/check-std" >"$OUT/check.log" 2>&1
 printf 'oracle: %s | %s | semantic %s\n' "$(grep -E '^bodies:' "$OUT/check.log")" \

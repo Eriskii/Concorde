@@ -20,14 +20,15 @@ impl Cx<'_> {
     /// one of its items.
     pub(super) fn in_impl_header(&self, mut parent: u32) -> bool {
         while parent != NONE {
-            let kd = (self.rows[parent as usize][0] & 0xFFFF) as u16;
+            let r = self.row_at(parent);
+            let kd = (self.rows[r][0] & 0xFFFF) as u16;
             if kd == k::IMPL {
                 return true;
             }
             if (k::MOD..=k::MACRO2).contains(&kd) || kd == k::ITEM_LIST || (k::FN_BODY..=94).contains(&kd) {
                 return false;
             }
-            parent = self.rows[parent as usize][1];
+            parent = self.rows[r][1];
         }
         false
     }

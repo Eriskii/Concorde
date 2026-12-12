@@ -26,7 +26,7 @@ struct KidCtx {
 };
 
 // The i-th explicit type/const parameter of an owner.
-inline uint param_node(device const uint* head, device const uint* size, uint owner, uint i, device atomic_uint* fu) {
+inline uint param_node(device const uint* head, device const uint* size, uint owner, uint i, thread TyFuel* fu) {
     uint g = find_child(head, size, owner, K_GENERICS, fu);
     if (g == NONE) return NONE;
     uint c = g + 1u, end = g + size[g], r = 0u, f = 0u;
@@ -43,7 +43,7 @@ inline uint param_node(device const uint* head, device const uint* size, uint ow
 }
 
 // The default type or const of a parameter node, or NONE.
-inline uint default_node(device const uint* head, device const uint* size, uint param, device atomic_uint* fu) {
+inline uint default_node(device const uint* head, device const uint* size, uint param, thread TyFuel* fu) {
     if ((flags_of(head[param]) & A_F_HAS_DEFAULT) == 0u) return NONE;
     return last_child(head, size, param, fu);
 }
@@ -68,7 +68,7 @@ inline void push_kid_aux(thread Kids& k, uint w, uint kw, uint aux) {
 inline void push_kid(thread Kids& k, uint w, uint kw) { push_kid_aux(k, w, kw, 0u); }
 
 // The self type node of an impl: the type child after the trait path (or the first one for inherent impls).
-inline uint impl_self_node(device const uint* head, device const uint* size, uint impl_, device atomic_uint* fu) {
+inline uint impl_self_node(device const uint* head, device const uint* size, uint impl_, thread TyFuel* fu) {
     uint c = impl_ + 1u, end = impl_ + size[impl_];
     uint want = ((flags_of(head[impl_]) & A_F_TRAIT) != 0u) ? 1u : 0u, nty = 0u, f = 0u;
     while (c < end) {
@@ -476,10 +476,12 @@ kernel void ty_kids_count(
     device uint* kcount [[buffer(17)]],
     constant uint& n    [[buffer(18)]],
     constant uint& sym_output [[buffer(21)]],
-    device atomic_uint* fu   [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n) return;
+    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_kids_count, TY_CAP_ty_kids_count);
+    thread TyFuel* fu = &tf;
     KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb, fu}};
     uint4 r = wrec[w];
     Kids k = {nullptr, 0u, 0u, false, 0u, nullptr};
@@ -498,10 +500,12 @@ kernel void ty_kids_emit(
     device uint* wkaux       [[buffer(20)]],
     constant uint& sym_output [[buffer(21)]],
     constant uint& n         [[buffer(18)]],
-    device atomic_uint* fu   [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n) return;
+    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_kids_emit, TY_CAP_ty_kids_emit);
+    thread TyFuel* fu = &tf;
     KidCtx c = {sym_output, head, parent, size, payload, wpos, ppos, pres, pflags, ginfo, {ekey, eval, seg, d1, d0, sb, fu}};
     uint4 r = wrec[w];
     Kids k = {wkids, koff[w], 0u, true, kcap, wkaux};

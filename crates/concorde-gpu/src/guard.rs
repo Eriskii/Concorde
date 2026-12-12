@@ -14,6 +14,9 @@
 //!   runaway work (that rebooted the machine a second time). Before aborting, the watchdog writes
 //!   `$TMPDIR/concorde-gpu.tripped`; while that file exists, every new context refuses to start. Only the lead removes
 //!   it, after the kernel has been fixed and reviewed.
+//! - **Queued or running.** The note and stderr say, for every command buffer in flight, whether it was still queued
+//!   (committed or scheduled, not started) or running, for how long, and which kernels it holds (`flight`), and how
+//!   long the process waited for the lock: a wait can be long because other GPU work runs ahead of it.
 //!
 //! None of this replaces bounded kernels: every loop in a kernel needs an iteration budget that reports overflow.
 
@@ -34,10 +37,10 @@ fn refuse_if_tripped() {
     let path = tripwire_path();
     if let Ok(note) = std::fs::read_to_string(&path) {
         panic!(
-            "GPU use is disabled: a previous process tripped the GPU watchdog ({}). A runaway kernel may still be \
-             occupying the GPU, and retrying stacks more of them. Fix and review the kernel; only the lead deletes \
-             {} to re-enable the GPU.",
-            note.trim(),
+            "GPU use is disabled: a previous process tripped the GPU watchdog ({}; the file has the details). A \
+             runaway kernel may still be occupying the GPU, and retrying stacks more of them. Fix and review the \
+             kernel; only the lead deletes {} to re-enable the GPU.",
+            note.lines().next().unwrap_or_default().trim(),
             path.display()
         );
     }
@@ -57,11 +60,23 @@ pub(crate) fn acquire_process_lock() {
         // SAFETY: `fd` is a valid open descriptor owned by `file`, which lives for the rest of the process.
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             eprintln!("[concorde-gpu] another process holds the GPU lock ({}); waiting", path.display());
+            let _span = concorde_cpu::trace::span("gpu: waiting for the GPU lock (another process holds it)");
+            let t = Instant::now();
             // SAFETY: as above.
             unsafe { libc::flock(fd, libc::LOCK_EX) };
+            LOCK_WAIT_NS.store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         Some(file)
     });
+    start_watchdog();
+}
+
+/// How long this process waited for the cross-process lock (0 if it did not).
+static LOCK_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds this process waited for the GPU lock before its first GPU use (0 if it did not wait).
+pub(crate) fn lock_wait_ns() -> u64 {
+    LOCK_WAIT_NS.load(Ordering::Relaxed)
 }
 
 fn env_ms(name: &str, default: u64) -> u64 {
@@ -76,29 +91,36 @@ pub(crate) fn max_gpu_ms() -> f64 {
 
 struct Watch {
     id: u64,
+    /// The command buffer waited on (`flight` id; 0 for none).
+    flight: u64,
     deadline: Instant,
 }
 
 static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+fn start_watchdog() {
+    static WATCHDOG: OnceLock<()> = OnceLock::new();
+    WATCHDOG.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("concorde-gpu-watchdog".into())
+            .spawn(watchdog)
+            .expect("spawn GPU watchdog thread");
+    });
+}
+
 /// Registers a wait with the watchdog; dropping the returned token ends the watch.
 pub(crate) struct WaitWatch(u64);
 
 impl WaitWatch {
-    pub(crate) fn start() -> Self {
-        static WATCHDOG: OnceLock<()> = OnceLock::new();
+    /// Watches a wait on the command buffer `flight` (its `flight::register` id).
+    pub(crate) fn start(flight: u64) -> Self {
         static ABORT_MS: OnceLock<u64> = OnceLock::new();
         let abort_ms = *ABORT_MS.get_or_init(|| env_ms("CONCORDE_GPU_ABORT_MS", 5000));
-        WATCHDOG.get_or_init(|| {
-            std::thread::Builder::new()
-                .name("concorde-gpu-watchdog".into())
-                .spawn(watchdog)
-                .expect("spawn GPU watchdog thread");
-        });
+        start_watchdog();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_millis(abort_ms);
-        WATCHES.lock().unwrap_or_else(|e| e.into_inner()).push(Watch { id, deadline });
+        WATCHES.lock().unwrap_or_else(|e| e.into_inner()).push(Watch { id, flight, deadline });
         WaitWatch(id)
     }
 }
@@ -113,20 +135,38 @@ fn watchdog() {
     loop {
         std::thread::sleep(Duration::from_millis(100));
         let now = Instant::now();
-        let overdue = WATCHES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| w.deadline <= now);
-        if overdue {
-            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-            let when = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or_default();
-            let note = format!("pid {} ({exe}) at unix time {when}", std::process::id());
-            let _ = std::fs::write(tripwire_path(), note);
-            eprintln!(
-                "[concorde-gpu] a GPU wait exceeded CONCORDE_GPU_ABORT_MS; aborting the process to stop a runaway kernel \
-                 before it starves the display. Bound every loop in your kernels."
-            );
-            std::process::abort();
+        let overdue: Vec<u64> = WATCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|w| w.deadline <= now)
+            .map(|w| w.flight)
+            .collect();
+        if !overdue.is_empty() {
+            trip(&overdue);
         }
     }
+}
+
+/// Writes the tripwire and aborts. The short note is written first; the report on the command buffers in flight
+/// (`flight::report`) is made on a thread of its own and added if it is ready within a second, so nothing it waits on
+/// can delay the abort.
+fn trip(overdue: &[u64]) -> ! {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let when =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+    let note = format!("pid {} ({exe}) at unix time {when}", std::process::id());
+    let _ = std::fs::write(tripwire_path(), &note);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ids = overdue.to_vec();
+    let _ = std::thread::Builder::new()
+        .name("concorde-gpu-report".into())
+        .spawn(move || tx.send(crate::flight::report(&ids, lock_wait_ns())));
+    let report = rx.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| "(no report: it took too long)".into());
+    let _ = std::fs::write(tripwire_path(), format!("{note}\n{report}"));
+    eprintln!(
+        "[concorde-gpu] a GPU wait exceeded CONCORDE_GPU_ABORT_MS; aborting the process to stop a runaway kernel \
+         before it starves the display. Bound every loop in your kernels.\n{report}"
+    );
+    std::process::abort();
 }

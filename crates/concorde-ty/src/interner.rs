@@ -5,8 +5,10 @@
 //! position; ids depend only on the content and the positions, never on thread timing.
 
 use crate::consts::{self, EMPTY_LIST, UNSET, tf, tk};
+use crate::fuel;
 use crate::gpu::{Launch, bind_len};
-use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, scan};
+use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, safety, scan};
+use std::sync::Mutex;
 
 /// Mirrors `struct IParams` in `shaders/intern.metal`.
 #[repr(C)]
@@ -47,13 +49,24 @@ pub struct Interner {
     pub pool: GpuBuffer<u32>,
     /// `[next type id, next pool word, status (1 type table full, 2 pool full, 4 probe overflow)]`.
     pub ctl: GpuBuffer<u32>,
-    /// The fuel buffer of the run (`fuel.rs`): every kernel of the run that loops, the interner's included, counts
-    /// the loops that ran out of fuel here.
+    /// The fuel buffer of the run (`fuel.rs`), one region per command buffer: its pool, and the loops of every kernel
+    /// of the run that loops (the interner's included) that ran out of fuel.
     pub fuel: GpuBuffer<u32>,
+    /// The command buffers begun so far, and the caps of the looping dispatches of the current one.
+    meter: Mutex<Meter>,
     ty_tab: GpuBuffer<u32>,
     ty_min: GpuBuffer<u32>,
     l_tab: GpuBuffer<u32>,
     l_min: GpuBuffer<u32>,
+}
+
+/// The command buffers of a run as they are encoded (`Interner::begin_buffer`).
+#[derive(Debug, Default)]
+struct Meter {
+    /// Command buffers begun; the current one uses region `(buffers - 1) % fuel::REGIONS` of the fuel buffer.
+    buffers: usize,
+    /// Per-thread caps of the looping dispatches of the current one.
+    caps: Vec<u64>,
 }
 
 fn slots_for(cap: usize) -> usize {
@@ -89,11 +102,60 @@ impl Interner {
             pool,
             ctl,
             fuel,
+            meter: Mutex::default(),
             ty_tab: al.buf(ts)?,
             ty_min: al.buf(ts)?,
             l_tab: al.buf(ls)?,
             l_min: al.buf(ls)?,
         })
+    }
+
+    /// Starts the fuel of command buffer `b` in the next region of the fuel buffer: one dispatch fills its pool on the
+    /// GPU (`ty_fuel_init`; it stays empty when the buffer before it ran out). Every command buffer that runs a kernel
+    /// of this crate that loops, the interning rounds included, begins with this, and is checked with `end_buffer`
+    /// before it is committed.
+    pub fn begin_buffer(&self, ctx: &MetalContext, b: &CommandBatch) {
+        let mut m = self.meter();
+        let k = m.buffers;
+        m.buffers += 1;
+        m.caps.clear();
+        let prev = if k == 0 { u32::MAX } else { ((k - 1) % fuel::REGIONS * fuel::REGION) as u32 };
+        b.bind_pipeline(ctx.pipeline("ty_fuel_init"));
+        b.set_buffer(0, &self.fuel);
+        b.set_bytes(1, &[(k % fuel::REGIONS * fuel::REGION) as u32, prev]);
+        b.dispatch_threads(1, 1);
+    }
+
+    /// Binds the current command buffer's region of the fuel buffer at `fuel::BUF` for a dispatch of `kernel`, a kernel
+    /// that loops (`fuel::KERNELS`), and counts its cap toward the command buffer's worst case.
+    pub fn bind_fuel(&self, b: &CommandBatch, kernel: &str) {
+        let mut m = self.meter();
+        m.caps.push(fuel::cap(kernel) as u64);
+        let region = m.buffers.saturating_sub(1) % fuel::REGIONS;
+        b.set_buffer_offset(fuel::BUF, &self.fuel, region * fuel::REGION * 4);
+    }
+
+    /// The worst case in ms of the command buffer begun last (`fuel::buffer_ms` of its looping dispatches); `Err` if it
+    /// is over `safety::TARGET_MS` (GPU safety rule 2): the buffer must not be committed.
+    pub fn end_buffer(&self) -> Result<f64, String> {
+        let m = self.meter();
+        let ms = fuel::buffer_ms(&m.caps);
+        if ms > safety::TARGET_MS {
+            return Err(format!(
+                "concorde-ty: command buffer {} could take {ms:.1} ms of GPU time ({} looping dispatches, caps \
+                 {:?}, pool {}), over safety::TARGET_MS ({} ms): split it",
+                m.buffers.saturating_sub(1),
+                m.caps.len(),
+                m.caps,
+                fuel::POOL,
+                safety::TARGET_MS
+            ));
+        }
+        Ok(ms)
+    }
+
+    fn meter(&self) -> std::sync::MutexGuard<'_, Meter> {
+        self.meter.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Encodes the table initialisation and the interning of the preseeded types (ids `1..ty::N_PRESEEDED`).
@@ -140,7 +202,7 @@ impl Interner {
             b.set_buffer(4, &self.ents);
             b.set_bytes(5, &self.params);
             b.set_buffer(6, &self.ctl);
-            b.set_buffer(crate::fuel::BUF, &self.fuel);
+            self.bind_fuel(b, "ty_insert");
         });
         launch.run(ctx, batch, "ty_flag", 4, |b| {
             b.set_buffer(0, &rslot);
@@ -203,7 +265,7 @@ impl Interner {
             b.set_buffer(5, &self.pool);
             b.set_bytes(6, &self.params);
             b.set_buffer(7, &self.ctl);
-            b.set_buffer(crate::fuel::BUF, &self.fuel);
+            self.bind_fuel(b, "ls_insert");
         });
         launch.run(ctx, batch, "ls_flag", 5, |b| {
             b.set_buffer(0, lreq);
@@ -223,7 +285,7 @@ impl Interner {
             b.set_buffer(6, &self.pool);
             b.set_buffer(7, &self.ctl);
             b.set_bytes(8, &self.params);
-            b.set_buffer(crate::fuel::BUF, &self.fuel);
+            self.bind_fuel(b, "ls_assign");
         });
         batch.bind_pipeline(ctx.pipeline("ls_commit"));
         batch.set_buffer(0, &self.ctl);

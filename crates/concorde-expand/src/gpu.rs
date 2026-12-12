@@ -150,6 +150,8 @@ fn up<T: Copy>(ctx: &MetalContext, v: &[T]) -> Result<GpuBuffer<T>, String> {
 
 impl<'c> GpuExpander<'c> {
     pub fn new(ctx: &'c MetalContext, caps: GpuCaps, token_capacity: usize) -> Result<Self, String> {
+        // Not bounded in GPU time yet (docs/GPU-SAFETY.md, "Unbounded paths"): runs only with CONCORDE_GPU_UNBOUNDED=1.
+        concorde_gpu::safety::unbounded("the GPU macro expander (exp_match, exp_plan)")?;
         let z = |n: usize| ctx.alloc_zeroed::<u32>(n.max(4));
         let zb = |n: usize| ctx.alloc_zeroed::<u8>(n.max(16));
         Ok(GpuExpander {

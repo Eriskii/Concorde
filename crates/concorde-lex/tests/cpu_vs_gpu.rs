@@ -40,6 +40,9 @@ fn same(label: &str, files: &[&[u8]], limits: Option<LexLimits>) {
 
 #[test]
 fn rust_src_every_file_identical() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let root = library_dir();
     let mut paths = Vec::new();
     collect(&root, &mut paths);
@@ -78,6 +81,9 @@ fn rust_src_every_file_identical() {
 
 #[test]
 fn fuzz_corpus_identical() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let batches: u64 = std::env::var("FUZZ_BATCHES").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let chunk_sizes = [1u32, 2, 3, 5, 13, 100, 256];
@@ -100,6 +106,9 @@ fn fuzz_corpus_identical() {
 /// answers are the reference.
 #[test]
 fn malformed_utf8_identical() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     let pieces: &[&[u8]] = &[
         b"\xC0\x80",
@@ -139,6 +148,9 @@ fn malformed_utf8_identical() {
 
 #[test]
 fn degenerate_inputs_identical() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     same("no files", &[], None);
     same("one empty file", &[b""], None);
     same("three empty files", &[b"", b"", b""], None);
@@ -158,6 +170,9 @@ fn degenerate_inputs_identical() {
 
 #[test]
 fn token_overflow_identical() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     // Dense input: one token per byte; cut at several capacities, including inside and between files.
     let a = ";".repeat(3000);
     let b = "ident1 ident2 'x' 5u8 r#fn ".repeat(300);
@@ -180,6 +195,9 @@ fn token_overflow_identical() {
 
 #[test]
 fn symbol_overflow_status_identical() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     // More distinct symbols than three quarters of the smallest table (1024 slots). Which symbols get slots when
     // the GPU's table overflows depends on thread timing, so only the status words and the token arrays other
     // than `aux` are compared.
@@ -212,6 +230,9 @@ fn symbol_overflow_status_identical() {
 
 #[test]
 fn lex_paths_matches_lex_of_the_loaded_bytes() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let root = library_dir().join("core/src/num");
     let mut paths = Vec::new();
     collect(&root, &mut paths);
@@ -252,6 +273,9 @@ fn wrap_without_copy_shares_the_memory() {
 
 #[test]
 fn a_panic_in_a_reader_ends_the_lex_instead_of_hanging_it() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let lexer = CpuLexer::new(6);

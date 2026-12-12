@@ -81,7 +81,7 @@ pub fn find_child(a: &Arena<'_>, i: u32, kk: u32, o: &mut u32, m: &mut Meter) ->
 }
 
 /// `def_of_node0`: the DefId whose node is `node`, by binary search over the def table.
-pub fn def_of_node0(d0: &[[u32; 4]], node: u32) -> u32 {
+pub fn def_of_node0(d0: &[[u32; 4]], node: u32, m: &mut Meter) -> u32 {
     let n_defs = d0.len() as u32;
     let (mut lo, mut hi) = (0u32, n_defs);
     let mut f = 0;
@@ -94,6 +94,7 @@ pub fn def_of_node0(d0: &[[u32; 4]], node: u32) -> u32 {
             hi = mid;
         }
     }
+    m.note(class::BIN, f);
     if lo < n_defs && d0[lo as usize][0] == node { lo } else { NONE }
 }
 
@@ -145,7 +146,7 @@ fn generics_lookup(a: &Arena<'_>, d0: &[[u32; 4]], def: u32, ns: u32, name: u32,
         if ((kk == k::TYPE_PARAM as u32 && ns == NS_TYPE) || (kk == k::CONST_PARAM as u32 && ns == NS_VALUE))
             && a.payload[c as usize] == name
         {
-            let d = def_of_node0(d0, c);
+            let d = def_of_node0(d0, c, m);
             if d != NONE {
                 r = res::make(res::DEF, d);
                 break;
@@ -371,7 +372,7 @@ pub fn resolve_segs(
         if n < 2 {
             return err(n, pf::UNRESOLVED);
         }
-        let c2 = if ed_idx == 0 { cr } else { t.ext_find(cr, sw[1]) };
+        let c2 = if ed_idx == 0 { cr } else { t.ext_find(cr, sw[1], m) };
         if c2 == NONE || sw[1] >= seg::SPECIAL {
             return err(n - 1, pf::UNRESOLVED);
         }

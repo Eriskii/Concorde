@@ -472,7 +472,7 @@ type the oracle's mono items use. Add it.
     (alloc's `__rdl_alloc_error_handler` without std), and nothing for `__rust_no_alloc_shim_is_unstable_v2`
   - drop glue, vtables, `FnOnce` shims for closures and fn pointers, `Clone` shims for closures and tuples
 
-## GPU lowering (design, not built)
+## GPU lowering (design; its first part is built: "Flat lowering" below)
 
 Lowering is the last per-body stage that still runs only on the CPU. Std hello world, 2026-12-10: 51,252 functions
 (1,261,798 ops, 371,826 blocks) from 53,306 instances lowered in 8 phase-B shards; lower stage ~47 ms wall, the shards
@@ -563,6 +563,70 @@ non-convergence; per-round work is resolve + count + scan + emit of the new inst
    inputs at `CONCORDE_GPU_MAX_MS=100`, GPU == twin test).
 3. Move the resolve pass's cheap parts (substitution gathers, layout lookups) to the GPU; keep the solver calls as a
    CPU batch between rounds.
+
+### Flat lowering (built 2026-12-12, `CONCORDE_FLAT`, off by default)
+
+Steps 1 and 2 of the order of work, in this form (`concorde-lower/src/flat/`):
+
+- **The walk** (`build/`, CPU, in the shard, where `Drain::run` would call `Fx::lower_key`): an `ITEM` instance's
+  typed body walked exactly as the lowerer walks it, making every query of the world the lowerer makes, in the same
+  order (types, layouts, drop needs, instances, function ids, promoted data, `Location`s), and writing a flat program
+  (`prog.rs`) instead of ops: the lowerer's helper calls (`obj`, `ld`, `st`, `load_v`, `store_v`, `emit_call`,
+  `emit_return`, ...) and `FuncBuilder` calls as instructions over a value table, layouts reduced to size, alignment and
+  scalar class. Where the lowerer would take a path the walk does not cover, the walk stops before anything the lowerer
+  would not do, so what it did is a prefix of what the lowerer then does; the one effect that is not idempotent (data
+  the walk added: promoted constants, `Location`s) is undone. A pass over the node kinds and the callees stops most such
+  walks before the first query. The walk tracks what kind of value each instruction makes (zero-sized, scalar, place,
+  metadata), so it stops where the lowerer fails on a value and the function stays the lowerer's stub. Covered: literals,
+  locals, fn items and consts, direct, method and virtual calls, constructors and unit variants, the `Clone` shim, the
+  common intrinsics (`intr.rs`), `#[track_caller]` (both sides), unary and binary operators with their checks and panic
+  blocks, `&&`/`||`, numeric and pointer casts, fields, `&` with promotion, `if`, `loop`/`while` with `break` and
+  `continue`, `return`, assignments to plain places, tuples, arrays, string literals, blocks, `let` of a plain binding,
+  without drops.
+- **Emission** (`twin/`, `shaders/flat*.metal`): one thread per function runs its program twice, a count pass (ops,
+  blocks, code-size bound, far-area base) and, after a scan of the counts, an emit pass; it allocates slots and blocks
+  as `FuncBuilder` does and makes the helpers' choices on the actual descriptors, so the ops are the lowerer's. The
+  Metal kernels are the twin line by line. Fuel: one step per loop iteration (instructions, parameters, arguments), at
+  most two per program word; the walk keeps a program under 8,192 words, so a thread's cap is 16,384 steps (std hello's
+  largest: 209; 206 instructions, 810 words), and a batch is cut so its worst case (`safety::worst_ms`, 1.4 us a step)
+  stays under 25 ms. Measured: 1,024 threads of 8,192 instructions in 14.5-20 ms wall, an empty pool stops them in
+  8.5-12.6 ms. One kernel (`fl_run`) does both passes; the library compiles cold in 0.40 s.
+- **The rounds** (`emit.rs`): each shard seals what it walked at the end of a round; a thread of its own emits it while
+  the next round runs, into one output for the build whose op indices and block ids continue from batch to batch; the
+  merge copies a flat function from there (`FnRec::flat`) where the lowerer would have put it. For the GPU, rounds are
+  gathered into batches of at least 4,096 functions (a command buffer's round trips cost 1-3 ms under contention) and
+  what is left at the end goes through the twin.
+- **Modes**: `check` lowers everything with the lowerer and compares the twin's ops for each function the walk covers
+  (`CONCORDE_FLAT_CHECK_LOG`); `twin`; `gpu`; `gpucheck` (both, compared batch by batch). `CONCORDE_FLAT_TIME=1` prints
+  the walk's and the lowerer's time, the maxima, the batches and where walks stopped.
+
+Std hello (2026-12-12): 38,986 of 60,892 functions (64%) and 832,173 of 2,167,316 ops (38%) through the flat path; in
+`gpu` mode 33,482 functions and 715,496 ops are emitted on the GPU (2 batches, 1.5 ms of GPU time), the last 5,504
+functions by the twin. Check mode: 38,986 of 38,986 equal; the executable is byte-identical in `twin`, `gpu` and
+`gpucheck` modes (`gpucheck` with `CONCORDE_FLAT_GPU_ALL=1`: GPU == twin on all 832,173 ops); M1-M4 pass with `gpu`;
+`tests/flat_gpu.rs` compares the GPU and the twin on hand-made programs using every instruction.
+
+**It does not win yet.** Interleaved runs, medians of 7, lower stage and total for off / `twin` / `gpu`: 40.1 / 42.6 /
+42.5 ms and 255.3 / 257.6 / 264.5 ms at the final coverage (load 8-10); 39.6 / 39.1 / 39.7 ms and 253.6 / 251.1 /
+258.0 ms at 61% (load 7-12). Why: on the functions the walk covers, the lowerer spends ~122 ms (summed over the shards,
+median of 3 interleaved) and the walk ~101 ms, plus ~18 ms in walks that stop, so the shards come out even and the
+emitter's thread and its last batch (the rounds wait ~1.5 ms for it) are on top. The walk must make every world query
+the lowerer makes, and those (layouts met for the first time in a shard, substitution and normalization, instance
+resolution, `Location`s, cache misses on the bodies and maps) are most of lowering's time; emission, the part the GPU
+took, is 10-15% (the twin emits round 0's 27,894 functions in 6 ms on one thread, the GPU in under 1.5 ms). What would
+make it win:
+
+1. The per-node type work on the GPU: the node types of non-generic bodies are already concrete, so a layout table
+   built once per build (type id to size, alignment, scalar class; today every shard computes the layouts it meets) can
+   be read by the kernel, with substitution as a gather for generic instances. Then the walk reduces to the calls.
+2. Each `(callee, generic args)` resolved once per build, between rounds, not once per call per shard (`MIDDLE.md`'s
+   mono worklist): today `resolve_instance` runs ~95k times.
+3. Then the per-node decisions on the GPU (count/scan/emit per node, as designed above), the CPU writing per-node facts
+   only.
+4. No copies: the shards write their programs into shared Metal buffers and the merge reads the GPU's output in place
+   (today ~4 of the emitter's 5-10 ms on round 0 are copies).
+5. Coverage: drops (flags, scope exits, temporaries), `match` and patterns, loops, closures, aggregates, strings and
+   `format_args!`, indexing, 128-bit values, unsizing, the other intrinsics, and the other instance kinds.
 
 ## Milestones
 

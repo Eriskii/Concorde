@@ -12,7 +12,8 @@
 //! Format, one event per line, tab-separated: `span <tid> <thread> <name> <start_us> <end_us> <user_us> <sys_us>`
 //! (the thread's CPU time inside the span),
 //! `gpu - - <name> <start_us> <end_us>` (named after the span that committed it), `commit - - <name> <commit_us>
-//! <gpu_start_us>` (time queued), `mark <tid> <thread> <name> <t_us> <t_us>`, `cpu - - - <t_us> <cpu_us>`
+//! <gpu_start_us>` (time queued), `cb - - <kernels> <commit_us> <gpu_end_us> <scheduled_us> <gpu_start_us>` (the same
+//! command buffer with the kernels encoded in it and when Metal scheduled it), `mark <tid> <thread> <name> <t_us> <t_us>`, `cpu - - - <t_us> <cpu_us>`
 //! (cumulative CPU time of the process, user + system), `sys - - - <t_us> <sys_us>` (system time alone),
 //! `flt - - - <t_us> <page reclaims>`, `idle <tid> <thread> <pool> <start_us> <end_us> <user_us> <sys_us>` (an idle
 //! pool worker: spinning, yielding, parked; [`Idle`]) and `meta - - barrier-wait-cpu 0 0 <user_us> <sys_us>` (threads
@@ -309,6 +310,19 @@ pub fn gpu_interval(name: &str, committed: u64, start_s: f64, end_s: f64) {
     push("gpu", 0, name.to_string(), at(start_s), at(end_s));
 }
 
+/// A command buffer as the GPU guard sees it (`concorde_gpu`'s flight record): the kernels encoded in it, when it was
+/// committed and scheduled (values of [`now`]), and its `GPUStartTime` / `GPUEndTime`. Written as a `cb` event from the
+/// commit to the GPU end, with the scheduled time and the GPU start as two more fields.
+pub fn command_buffer(kernels: &str, committed: u64, scheduled: u64, start_s: f64, end_s: f64) {
+    if !enabled() || end_s <= start_s {
+        return;
+    }
+    let epoch = EPOCH.load(Ordering::Relaxed);
+    let at = |s: f64| ((s * 1e9) as u64).saturating_sub(epoch);
+    let fields = (scheduled / 1000, at(start_s) / 1000);
+    push_cpu("cb", 0, kernels.to_string(), committed, at(end_s), fields, (0, 0, 0));
+}
+
 /// Samples the process's CPU time every 500 us on a thread of its own, until [`finish`].
 pub fn start_sampler() {
     if !enabled() || SAMPLING.swap(true, Ordering::AcqRel) {
@@ -386,7 +400,8 @@ pub fn finish() {
     let name_of = |id: u32| threads.iter().find(|t| t.0 == id).map_or("-", |t| t.1.as_str());
     let mut out = Vec::with_capacity(events.len() * 48);
     for e in &events {
-        let (tid, thread) = if matches!(e.kind, "gpu" | "cpu" | "sys" | "flt" | "commit" | "fp" | "live" | "vm") {
+        let (tid, thread) = if matches!(e.kind, "gpu" | "cpu" | "sys" | "flt" | "commit" | "cb" | "fp" | "live" | "vm")
+        {
             ("-".to_string(), "-")
         } else {
             (e.tid.to_string(), name_of(e.tid))
@@ -399,7 +414,7 @@ pub fn finish() {
             "span" if crate::mem::enabled() => {
                 writeln!(out, "\t{}\t{}\t{}\t{}\t{}", e.cpu.0, e.cpu.1, e.alloc.0, e.alloc.1, e.alloc.2)
             }
-            "span" | "idle" => writeln!(out, "\t{}\t{}", e.cpu.0, e.cpu.1),
+            "span" | "idle" | "cb" => writeln!(out, "\t{}\t{}", e.cpu.0, e.cpu.1),
             _ => writeln!(out),
         };
     }

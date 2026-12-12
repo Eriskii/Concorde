@@ -108,11 +108,17 @@ fn expand_round(
         Some((t, n)) => (Some(crate::adapt::room(ex, t, 0)), Some(crate::adapt::room(ex, 0, n))),
         None => (None, None),
     };
-    let plan = ex.plan_stage_settled(leaves, &mut || {
+    let part = ex.plan_stage_part(leaves, &mut || {
         if let Some(r) = toks_room.take() {
             r.join();
         }
     })?;
+    // With the early batch on the GPU, the deferred bodies' parse is committed now, beside the derived bodies.
+    let deferred = match (&early, gpu) {
+        (Some(_), Some(g)) => crate::deferred::Deferred::start(ex, g, &part)?,
+        _ => None,
+    };
+    let plan = ex.plan_stage_rest(part)?;
     if let Some(r) = toks_room {
         r.join();
     }
@@ -123,7 +129,7 @@ fn expand_round(
         let mut bs = BodyStats { bodies: st.order.len(), stage_ms: ms(t), ..Default::default() };
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("bodies: parse (early batch + late pieces)");
-        let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies, nodes_room)?;
+        let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies, nodes_room, deferred)?;
         drop(span);
         bs.parse_ms = ms(t);
         if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {

@@ -24,6 +24,13 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     let mut v = concorde_front::specs();
     if !v.is_empty() {
         v.extend(concorde_syntax::specs());
+        // Lowering's kernels, when the flat path runs on the GPU (`CONCORDE_FLAT=gpu`).
+        if matches!(
+            concorde_lower::flat::Mode::from_env(),
+            concorde_lower::flat::Mode::Gpu | concorde_lower::flat::Mode::GpuCheck
+        ) {
+            v.push(concorde_lower::flat::gpu::spec());
+        }
     }
     v
 }

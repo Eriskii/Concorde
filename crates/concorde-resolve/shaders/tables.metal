@@ -18,6 +18,7 @@ struct Params {
     uint n_bodies;      // body resolution: the number of bodies
     uint out_cap;       // body resolution: path records before the status records
     uint n_ctx;         // body resolution: contexts, when ctx_crate[n_ctx + c] is the def-site table (`Hygiene`)
+    uint pool;          // the word of the tables' status buffer that holds the command buffer's pool (ST_POOL0..)
 };
 
 // iflags bits of an item.
@@ -39,10 +40,10 @@ struct Arena {
 };
 
 // Nearest ancestor of node `i` that is a def (not FILE) or a FILE; NONE if there is none.
-inline uint def_ancestor(thread const Arena& a, uint i, thread uint& ovf) {
+inline uint def_ancestor(thread const Arena& a, uint i, thread RFuel& ovf) {
     uint p = a.parent[i];
     for (uint f = 0u; p != NONE; f++) {
-        if (f >= FUEL_UP) { ovf |= OVF_FUEL; return NONE; }
+        if (!rtake(ovf, f >= FUEL_UP)) return NONE;
         uint k = kind_of(a.head[p]);
         if (k == K_FILE || is_def_kind(k)) return p;
         p = a.parent[p];
@@ -51,12 +52,12 @@ inline uint def_ancestor(thread const Arena& a, uint i, thread uint& ovf) {
 }
 
 // Leading ATTR children of node `i` summarised as DA_* bits.
-inline uint attr_bits(thread const Arena& a, uint i, device const uint* wk, thread uint& ovf) {
+inline uint attr_bits(thread const Arena& a, uint i, device const uint* wk, thread RFuel& ovf) {
     uint end = i + a.size[i];
     uint c = i + 1;
     uint bits = 0;
     for (uint f = 0u; c < end && kind_of(a.head[c]) == K_ATTR; f++) {
-        if (f >= FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, f >= FUEL_KIDS)) break;
         uint s = a.payload[c];
         if (s != NONE) {
             if (s == wk[WK_MACRO_EXPORT]) bits |= DA_MACRO_EXPORT;
@@ -73,12 +74,12 @@ inline uint attr_bits(thread const Arena& a, uint i, device const uint* wk, thre
 
 // First child of `i` with kind `k`: looks at the first 16 children that are not attributes (items can carry dozens
 // of attributes, which come first); NONE if absent.
-inline uint find_child(thread const Arena& a, uint i, uint k, thread uint& ovf) {
+inline uint find_child(thread const Arena& a, uint i, uint k, thread RFuel& ovf) {
     uint end = i + a.size[i];
     uint c = i + 1;
     uint seen = 0;
     for (uint f = 0u; c < end && seen < 16u; f++) {
-        if (f >= FUEL_KIDS) { ovf |= OVF_FUEL; return NONE; }
+        if (!rtake(ovf, f >= FUEL_KIDS)) return NONE;
         uint ck = kind_of(a.head[c]);
         if (ck == k) return c;
         if (ck != K_ATTR) seen++;
@@ -94,50 +95,58 @@ inline uint def_kind_of(uint4 d0) { return d0.y & 0xFFu; }
 inline uint def_attrs_of(uint4 d0) { return (d0.y >> 8) & 0xFFu; }
 
 // DefId of the def whose node is `node` (node must be a def node), by binary search over the def nodes.
-inline uint def_of_node(device const uint* dnode, uint n_defs, uint node) {
-    uint j = lower_bound_u32(dnode, n_defs, node);
+inline uint def_of_node(device const uint* dnode, uint n_defs, uint node, thread RFuel& ovf) {
+    uint j = lower_bound_u32(dnode, n_defs, node, ovf);
     return (j < n_defs && dnode[j] == node) ? j : NONE;
 }
 
-inline uint crate_of_node(device const uint4* crates, uint n_crates, uint node) {
-    for (uint c = 0; c < n_crates; c++) if (node >= crates[c].y && node < crates[c].z) return c;
+inline uint crate_of_node(device const uint4* crates, uint n_crates, uint node, thread RFuel& ovf) {
+    for (uint c = 0; c < n_crates; c++) {
+        if (!rtake(ovf, false)) break;
+        if (node >= crates[c].y && node < crates[c].z) return c;
+    }
     return NONE;
 }
 
 // ---- containers and visibility ---------------------------------------------------------------------------------
 
 // cinfo[c] = (def, module parent (NONE for roots and non-modules), kind, crate).
-inline bool is_ancestor_or_self(device const uint4* cinfo, uint anc, uint c, thread uint& ovf) {
+inline bool is_ancestor_or_self(device const uint4* cinfo, uint anc, uint c, thread RFuel& ovf) {
     for (uint f = 0u; c != NONE; f++) {
-        if (f >= FUEL_CONTS) { ovf |= OVF_FUEL; return false; }
+        if (!rtake(ovf, f >= FUEL_CONTS)) return false;
         if (c == anc) return true;
         c = cinfo[c].y;
     }
     return false;
 }
 
-inline bool vis_accessible(device const uint4* cinfo, uint vis, uint from, thread uint& ovf) {
+inline bool vis_accessible(device const uint4* cinfo, uint vis, uint from, thread RFuel& ovf) {
     return vis == PUBLIC || is_ancestor_or_self(cinfo, vis, from, ovf);
 }
 
 // `a` is at least as visible as `b`.
-inline bool vis_ge(device const uint4* cinfo, uint a, uint b, thread uint& ovf) {
+inline bool vis_ge(device const uint4* cinfo, uint a, uint b, thread RFuel& ovf) {
     return a == PUBLIC || (b != PUBLIC && is_ancestor_or_self(cinfo, a, b, ovf));
 }
 
 // Visibility of a binding `a` re-exported with visibility `b` (rustc: if a >= b then b else a).
-inline uint vis_min(device const uint4* cinfo, uint a, uint b, thread uint& ovf) {
+inline uint vis_min(device const uint4* cinfo, uint a, uint b, thread RFuel& ovf) {
     return vis_ge(cinfo, a, b, ovf) ? b : a;
 }
 
-inline uint ancestor_module(device const uint4* cinfo, uint m, uint steps) {
-    while (steps > 0u && m != NONE) { m = cinfo[m].y; steps--; }
+inline uint ancestor_module(device const uint4* cinfo, uint m, uint steps, thread RFuel& ovf) {
+    while (steps > 0u && m != NONE) {
+        if (!rtake(ovf, false)) break;
+        m = cinfo[m].y;
+        steps--;
+    }
     return m;
 }
 
 // Visibility written on item node `node`, which is declared in module `module`.
 inline uint node_vis(
-    thread const Arena& a, device const uint4* cinfo, device const uint* croot, uint node, uint module, thread uint& ovf
+    thread const Arena& a, device const uint4* cinfo, device const uint* croot, uint node, uint module,
+    thread RFuel& ovf
 ) {
     if (module == NONE) return PUBLIC;
     uint v = flags_of(a.head[node]) & A_VIS_MASK;
@@ -153,7 +162,7 @@ inline uint node_vis(
             uint root = croot[cinfo[module].w];
             uint nseg = 0;
             for (uint c = vp + 1; c < end; c += a.size[c]) {
-                if (nseg >= FUEL_KIDS) { ovf |= OVF_FUEL; return module; }
+                if (!rtake(ovf, nseg >= FUEL_KIDS)) return module;
                 nseg++;
             }
             if (nseg == 0u) return module;
@@ -164,7 +173,7 @@ inline uint node_vis(
             else if (s0 == SYM_SUPER) {
                 S = module;
                 for (uint c = vp + 1; c < end && a.payload[c] == SYM_SUPER; c += a.size[c]) {
-                    if (skip >= FUEL_KIDS) { ovf |= OVF_FUEL; return module; }
+                    if (!rtake(ovf, skip >= FUEL_KIDS)) return module;
                     uint p = cinfo[S].y;
                     S = (p == NONE) ? S : p;
                     skip++;
@@ -173,12 +182,12 @@ inline uint node_vis(
             uint k = nseg - skip;
             uint m = 0, c3 = module;
             while (c3 != NONE && c3 != S) {
-                if (m >= FUEL_CONTS) { ovf |= OVF_FUEL; return module; }
+                if (!rtake(ovf, m >= FUEL_CONTS)) return module;
                 c3 = cinfo[c3].y;
                 m++;
             }
             if (c3 != S) return module;
-            return ancestor_module(cinfo, module, m >= k ? m - k : 0u);
+            return ancestor_module(cinfo, module, m >= k ? m - k : 0u, ovf);
         }
         default: return module;
     }
@@ -192,10 +201,13 @@ inline ulong ent_key(uint cidx, uint ns, uint name, uint sb) {
 }
 
 // extern prelude lookup: (crate << 32 | name) in the ascending table.
-inline uint ext_lookup(device const ulong* ext_key, device const uint* ext_val, uint n_ext, uint crate, uint name) {
+inline uint ext_lookup(
+    device const ulong* ext_key, device const uint* ext_val, uint n_ext, uint crate, uint name, thread RFuel& ovf
+) {
     ulong key = (ulong(crate) << 32) | ulong(name);
     uint lo = 0, hi = n_ext;
     for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
+        if (!rtake(ovf, false)) break;
         uint mid = (lo + hi) >> 1;
         if (ext_key[mid] < key) lo = mid + 1; else hi = mid;
     }
@@ -206,15 +218,18 @@ inline uint ext_lookup(device const ulong* ext_key, device const uint* ext_val, 
 // DefId of the module whose items contain item node `pn` (a FILE or MOD node found by `def_ancestor`).
 inline uint scope_def_of(
     device const uint* dnode, uint n_defs, device const uint* head, device const uint4* crates, uint n_crates,
-    device const uint* mf_file, device const uint* mf_decl, uint n_mf, uint pn
+    device const uint* mf_file, device const uint* mf_decl, uint n_mf, uint pn, thread RFuel& ovf
 ) {
     if (pn == NONE) return NONE;
     if (kind_of(head[pn]) == K_FILE) {
-        for (uint c = 0; c < n_crates; c++) if (crates[c].x == pn) return def_of_node(dnode, n_defs, pn);
-        uint j = lower_bound_u32(mf_file, n_mf, pn);
-        return (j < n_mf && mf_file[j] == pn) ? def_of_node(dnode, n_defs, mf_decl[j]) : NONE;
+        for (uint c = 0; c < n_crates; c++) {
+            if (!rtake(ovf, false)) return NONE;
+            if (crates[c].x == pn) return def_of_node(dnode, n_defs, pn, ovf);
+        }
+        uint j = lower_bound_u32(mf_file, n_mf, pn, ovf);
+        return (j < n_mf && mf_file[j] == pn) ? def_of_node(dnode, n_defs, mf_decl[j], ovf) : NONE;
     }
-    return def_of_node(dnode, n_defs, pn);
+    return def_of_node(dnode, n_defs, pn, ovf);
 }
 
 // A path segment node as a segment word (specials for crate, self, super, Self and `$crate`).
@@ -237,9 +252,10 @@ inline uint seg_word(
 
 
 // DefId of the def whose node is `node`, by binary search over the def table itself (when the node list is not at hand).
-inline uint def_of_node0(device const uint4* d0, uint n_defs, uint node) {
+inline uint def_of_node0(device const uint4* d0, uint n_defs, uint node, thread RFuel& ovf) {
     uint lo = 0, hi = n_defs;
     for (uint f = 0u; f < BIN_STEPS && lo < hi; f++) {
+        if (!rtake(ovf, false)) break;
         uint mid = (lo + hi) >> 1;
         if (d0[mid].x < node) lo = mid + 1; else hi = mid;
     }
@@ -248,12 +264,12 @@ inline uint def_of_node0(device const uint4* d0, uint n_defs, uint node) {
 
 // ---- use trees ------------------------------------------------------------------------------------------------
 
-inline uint tree_segs(thread const Arena& a, uint t, thread uint& ovf) {
+inline uint tree_segs(thread const Arena& a, uint t, thread RFuel& ovf) {
     uint end = t + a.size[t];
     uint c = t + 1;
     uint n = 0;
     while (c < end && kind_of(a.head[c]) == K_PATH_SEG) {
-        if (n >= FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+        if (!rtake(ovf, n >= FUEL_KIDS)) break;
         n++;
         c += a.size[c];
     }
@@ -262,7 +278,8 @@ inline uint tree_segs(thread const Arena& a, uint t, thread uint& ovf) {
 
 #define CHAIN_MAX 16u
 
-// The use trees from `leaf` up to the root tree; returns their number. `use_node` receives the USE item.
+// The use trees from `leaf` up to the root tree (at most CHAIN_MAX); returns their number. `use_node` receives the USE
+// item.
 inline uint tree_chain(thread const Arena& a, uint leaf, thread uint* chain, thread uint& use_node) {
     uint n = 0;
     uint t = leaf;

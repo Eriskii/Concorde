@@ -10,22 +10,28 @@ kernel void res_def_module(
     device uint4*       cinfo    [[buffer(5)]],
     constant Params&    P        [[buffer(6)]],
     device atomic_uint* status   [[buffer(7)]],
+    device atomic_uint* pool     [[buffer(8)]],
     constant uint&      n        [[buffer(BUF_N)]],
     uint d [[thread_position_in_grid]]
 ) {
     if (d >= n) return;
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_DEF_MODULE);
     uint4 info = d0[d];
     uint kd = def_kind_of(info);
     bool cont = (kd == DK_MOD || kd == DK_ENUM || kd == DK_TRAIT);
     uint module = NONE;
     uint p = info.w;
     for (uint f = 0u; p != NONE; f++) {
-        if (f >= FUEL_DEFS) { atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed); break; }
+        if (!rtake(ovf, f >= FUEL_DEFS)) {
+            atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+            break;
+        }
         uint4 pi = d0[p];
         if (def_kind_of(pi) == DK_MOD) { module = s_cont[p]; break; }
         p = pi.w;
     }
-    uint crate = crate_of_node(crates, P.n_crates, info.x);
+    uint crate = crate_of_node(crates, P.n_crates, info.x, ovf);
     uint c = cont ? s_cont[d] : NONE;
     d1[d] = uint4(module, c, crate, 0u);
     if (cont) {
@@ -43,11 +49,14 @@ kernel void res_croot(
     device uint*        croot     [[buffer(3)]],
     device uint*        croot_def [[buffer(4)]],
     constant Params&    P         [[buffer(5)]],
+    device atomic_uint* pool      [[buffer(6)]],
     constant uint&      n_defs    [[buffer(BUF_N)]],
     uint c [[thread_position_in_grid]]
 ) {
     if (c >= P.n_crates) return;
-    uint d = def_of_node(dnode, n_defs, crates[c].x);
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_CROOT);
+    uint d = def_of_node(dnode, n_defs, crates[c].x, ovf);
     croot_def[c] = d;
     croot[c] = (d == NONE) ? NONE : d1[d].y;
 }

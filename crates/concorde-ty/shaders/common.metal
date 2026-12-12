@@ -18,7 +18,7 @@ inline uint res_payload(uint r) { return r & RES_MASK; }
 // True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped). A walk that runs
 // out of fuel counts as stripped (and fails the stage).
 inline bool node_alive(
-    device const uint* dead, device const uint* parent, uint i, uint has_dead, device atomic_uint* fu
+    device const uint* dead, device const uint* parent, uint i, uint has_dead, thread TyFuel* fu
 ) {
     if (has_dead == 0u) return true;
     uint n = i;
@@ -33,7 +33,7 @@ inline bool node_alive(
 }
 
 // First child of kind `kind` of node n, or NONE.
-inline uint find_child(device const uint* head, device const uint* size, uint n, uint kind, device atomic_uint* fu) {
+inline uint find_child(device const uint* head, device const uint* size, uint n, uint kind, thread TyFuel* fu) {
     uint c = n + 1u, end = n + size[n], f = 0u;
     while (c < end) {
         FUEL_STEP(fu, f, FIND_CHILD);
@@ -61,7 +61,7 @@ inline uint parent_owner(device const uint* head, device const uint* parent, uin
 
 // Number of own generic parameters (lifetimes are erased): type and const parameters, `Self` of a trait, and the
 // synthetic parameters of `impl Trait` in argument position.
-inline uint own_count(device const uint* head, device const uint* size, uint n, device atomic_uint* fu) {
+inline uint own_count(device const uint* head, device const uint* size, uint n, thread TyFuel* fu) {
     uint k = kind_of(head[n]);
     uint cnt = (k == K_TRAIT) ? 1u : 0u;
     uint g = find_child(head, size, n, K_GENERICS, fu);
@@ -88,7 +88,7 @@ inline uint own_count(device const uint* head, device const uint* size, uint n, 
 
 // The enclosing item that owns the generics `n` sees: the node itself for owner kinds, the ADT for a variant or
 // field, the trait or impl for the associated items' own generics are found through `parent_owner`. NONE if none.
-inline uint enclosing_owner(device const uint* head, device const uint* parent, uint n, device atomic_uint* fu) {
+inline uint enclosing_owner(device const uint* head, device const uint* parent, uint n, thread TyFuel* fu) {
     uint cur = n, f = 0u;
     while (cur != NONE) {
         FUEL_STEP(fu, f, OWNER_UP);
@@ -110,7 +110,7 @@ inline uint prim_ty(uint i) {
 
 struct PrepParams { uint has_dead; uint n_nodes; uint pad0; uint pad1; };
 
-inline uint last_child(device const uint* head, device const uint* size, uint n, device atomic_uint* fu) {
+inline uint last_child(device const uint* head, device const uint* size, uint n, thread TyFuel* fu) {
     uint c = n + 1u, end = n + size[n], last = NONE, f = 0u;
     while (c < end) {
         FUEL_STEP(fu, f, LAST_CHILD);

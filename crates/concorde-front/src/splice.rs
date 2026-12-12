@@ -14,10 +14,15 @@
 //! expander (`Expander::body_root`) are emitted under their leaves (`body.rs`).
 
 mod body;
+mod order;
+mod place;
 mod types;
 
+use order::ranks;
+use place::{dirty, head_paths, place};
+
 use crate::adapt::CrateMap;
-use crate::cfgattr::{self, CfgAttrStats};
+use crate::cfgattr::CfgAttrStats;
 use crate::upload::{self, Dst};
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::Expander;
@@ -29,7 +34,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Per-node flags the splice records besides the arena (`Cols::flags`).
 pub mod flag {
@@ -147,14 +152,12 @@ impl Merged {
     }
 }
 
-/// `[head, parent, size, tok_lo, tok_hi, payload, old node, flag::*]` of a node; `parent` and the node numbers are
-/// local to the file's subtree until it is placed.
-type Row = [u32; 8];
-
-thread_local! {
-    /// Worker-local rows of the subtree being emitted (reused from file to file).
-    static SCRATCH: std::cell::RefCell<Vec<Row>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+/// `[head, parent, size, tok_lo, tok_hi, payload, old node, flag::*, len]` of what a file's walk emits: a node (`len`
+/// 1), or a run of `len` old nodes copied as they are (`old..old + len`, the subtree of `old`, which holds no node the
+/// walk would change: `dirty`), described by its first node (`head` may differ from the old node's: `body.rs`); the
+/// others keep their old fields with their parents moved by the run's offset and the run's flags. `parent` and the node
+/// numbers are local to the file's subtree until it is placed.
+type Row = [u32; 9];
 
 /// One file's subtree, emitted on its own (files are independent: an expansion output lands under the node its call
 /// was a child of, in the same file).
@@ -166,7 +169,12 @@ struct Cx<'a> {
     rank: &'a [u32],
     /// Bit per old node: a `mod name;` declaration some loaded file stands for (its new number is wanted).
     want: &'a [u64],
+    /// Per old node, whether its subtree must be walked (`dirty`); a clean one is emitted as one run.
+    dirty: &'a [AtomicU8],
     rows: Vec<Row>,
+    /// Nodes emitted so far (the next local node number), and the local number of each row.
+    n: u32,
+    locals: Vec<u32>,
     /// `(old, local)` of the wanted nodes emitted.
     decls: Vec<(u32, u32)>,
     dead: usize,
@@ -177,118 +185,37 @@ struct Cx<'a> {
     leaves: Vec<u32>,
 }
 
-/// The order rustc creates the defs of expansion outputs in. `fully_expand_fragment` keeps its invocations on a stack
-/// (the collected ones pushed in reverse, the next one popped from the end), and an expansion's output is integrated
-/// (its defs numbered) when it is expanded: a depth-first walk in document order. So: the first call of the source,
-/// then the calls its output made (each with its own, recursively), then the next call of the source, and so on;
-/// derives follow the item they are on like any call there. (libc's `cfg_if!` recurses once per arm, so an extern
-/// block of a late arm is numbered before the blocks of the next `cfg_if!`, and a macro's derived impls before the
-/// next call's impls.)
-fn ranks(ex: &Expander) -> Vec<u32> {
-    let n = ex.expansions.len();
-    let roots = ex.expansions.iter().enumerate().filter(|(_, e)| e.root != NONE).map(|(i, e)| (e.root, i as u32));
-    let root_exp = RootMap::new(roots);
-    // Parent expansion (the one whose output holds the call); NONE for a call in a source file.
-    let parent: Vec<u32> = ex
-        .expansions
-        .iter()
-        .map(|e| {
-            let mut x = e.node;
-            while x != NONE {
-                let p = ex.arena.parent[x as usize];
-                if p != NONE
-                    && let Some(pe) = root_exp.get(x)
-                {
-                    return pe;
-                }
-                x = p;
-            }
-            NONE
-        })
-        .collect();
-    // Children of each expansion (slot n: the calls in source files), in document order, as one CSR table.
-    let slot = |i: usize| if parent[i] == NONE { n } else { parent[i] as usize };
-    let mut start = vec![0u32; n + 3];
-    for i in 0..n {
-        start[slot(i) + 2] += 1;
-    }
-    for i in 2..n + 3 {
-        start[i] += start[i - 1];
-    }
-    let mut kids = vec![0u32; n];
-    for i in 0..n {
-        let c = &mut start[slot(i) + 1];
-        kids[*c as usize] = i as u32;
-        *c += 1;
-    }
-    for p in 0..=n {
-        kids[start[p] as usize..start[p + 1] as usize].sort_by_key(|&i| ex.expansions[i as usize].node);
-    }
-    // Pre-order walk with an explicit stack of (parent slot, next child position).
-    let mut rank = vec![NONE; n];
-    let mut next = 0u32;
-    let mut stack = vec![(n, start[n])];
-    while let Some(top) = stack.last_mut() {
-        let (p, at) = *top;
-        if at == start[p + 1] {
-            stack.pop();
-            continue;
-        }
-        top.1 += 1;
-        let c = kids[at as usize] as usize;
-        rank[c] = next;
-        next += 1;
-        stack.push((c, start[c]));
-    }
-    // Every expansion is reached: parents were made before their children, so the parent links form a forest.
-    debug_assert!(rank.iter().all(|&r| r != NONE));
-    rank
-}
-
-/// Expansion root node -> expansion: open addressing with a multiplicative hash (the walks of `ranks` look up about
-/// 150,000 nodes of the std graph; a `HashMap` costs 0.6 ms more there).
-struct RootMap {
-    keys: Vec<u32>,
-    vals: Vec<u32>,
-    mask: usize,
-}
-
-impl RootMap {
-    fn new(items: impl Iterator<Item = (u32, u32)>) -> RootMap {
-        let items: Vec<(u32, u32)> = items.collect();
-        let cap = (items.len() * 2).next_power_of_two().max(16);
-        let mut m = RootMap { keys: vec![NONE; cap], vals: vec![NONE; cap], mask: cap - 1 };
-        for (k, v) in items {
-            let mut s = m.slot(k);
-            while m.keys[s] != NONE && m.keys[s] != k {
-                s = (s + 1) & m.mask;
-            }
-            // A later expansion with the same root wins, as with `HashMap::insert`.
-            (m.keys[s], m.vals[s]) = (k, v);
-        }
-        m
-    }
-
-    fn slot(&self, k: u32) -> usize {
-        (k.wrapping_mul(0x9E37_79B1) >> 7) as usize & self.mask
-    }
-
-    fn get(&self, k: u32) -> Option<u32> {
-        let mut s = self.slot(k);
-        while self.keys[s] != NONE {
-            if self.keys[s] == k {
-                return Some(self.vals[s]);
-            }
-            s = (s + 1) & self.mask;
-        }
-        None
-    }
-}
-
 /// `(rank, expansion)`: rustc's expansion queue order (see `ranks`).
 type Queue = BinaryHeap<Reverse<(u32, u32)>>;
 
 impl Cx<'_> {
+    /// Appends a row; returns its index and its local node number.
+    fn push(&mut self, row: Row) -> (usize, u32) {
+        let (ri, local) = (self.rows.len(), self.n);
+        self.n += row[8];
+        self.locals.push(local);
+        self.rows.push(row);
+        (ri, local)
+    }
+
+    /// Whether old node `i`'s subtree must be walked (else it is emitted as one run, `run`).
+    fn is_dirty(&self, i: u32) -> bool {
+        self.dirty[i as usize].load(Ordering::Relaxed) != 0
+    }
+
+    /// Emits the clean subtree of old node `i` under `parent` as one run, its nodes flagged `flags`.
+    fn run(&mut self, i: u32, parent: u32, flags: u32) {
+        let a = &self.ex.arena;
+        let iu = i as usize;
+        let len = a.size[iu];
+        self.push([a.head[iu], parent, len, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, flags, len]);
+    }
+
+    /// The row of local node `local` (a node the walk emitted on its own: every parent is one).
+    pub(super) fn row_at(&self, local: u32) -> usize {
+        self.locals.partition_point(|&l| l < local)
+    }
+
     /// Emits the children of `old_parent` under `new_parent`: the written ones in place, then what expansions made, in
     /// the order the expansions were made (rustc numbers `{impl#N}` and the other disambiguated defs in that order:
     /// hand-written items first, then each expansion's items in the order of its queue).
@@ -314,6 +241,10 @@ impl Cx<'_> {
             self.dead += 1;
             return;
         }
+        if !self.is_dirty(old) {
+            self.run(old, parent, 0);
+            return;
+        }
         let kd = ex.arena.kind(old as usize);
         let exp = self.exp_at[old as usize];
         if kd == k::MACRO_CALL && exp != NONE {
@@ -337,8 +268,7 @@ impl Cx<'_> {
                 base = roots.first().copied();
             }
         }
-        let new = self.rows.len() as u32;
-        self.rows.push([a.head[i], parent, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], old, 0]);
+        let (ri, new) = self.push([a.head[i], parent, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], old, 0, 1]);
         if let Some(b) = base {
             self.item(b, new, queue);
         }
@@ -358,7 +288,7 @@ impl Cx<'_> {
         } else {
             self.children(a.children(i), new);
         }
-        self.rows[new as usize][2] = self.rows.len() as u32 - new;
+        self.rows[ri][2] = self.n - new;
         // Derives: the impls follow the item, as siblings.
         if exp != NONE && ex.expansions[exp as usize].macro_id == NONE {
             queue.push(Reverse((self.rank[exp as usize], exp)));
@@ -366,19 +296,31 @@ impl Cx<'_> {
     }
 }
 
-/// Emits one file's subtree on the calling worker, into its reused scratch rows.
-fn emit<'a>(c: &(&'a Expander, &'a [u32], &'a [u32], &'a [u64]), ld: &Loaded, fi: u32) -> Cx<'a> {
-    let (ex, exp_at, rank, want) = *c;
-    let mut rows = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    rows.clear();
-    let mut cx = Cx { ex, exp_at, rank, want, rows, decls: vec![], dead: 0, items: 0, bodies: 0, leaves: vec![] };
+/// What the walk of one file gives: its rows, and what it found on the way.
+struct Walked {
+    rows: Vec<Row>,
+    /// Nodes in all.
+    n: u32,
+    decls: Vec<(u32, u32)>,
+    leaves: Vec<u32>,
+    dead: usize,
+    bodies: usize,
+}
+
+type Shared<'a> = (&'a Expander, &'a [u32], &'a [u32], &'a [u64], &'a [AtomicU8]);
+
+/// Walks one file's subtree on the calling worker.
+fn emit(c: &Shared<'_>, ld: &Loaded, fi: u32) -> Walked {
+    let (ex, exp_at, rank, want, dirty) = *c;
+    let (rows, locals, decls, leaves) = (vec![], vec![], vec![], vec![]);
+    let mut cx = Cx { ex, exp_at, rank, want, dirty, rows, n: 0, locals, decls, dead: 0, items: 0, bodies: 0, leaves };
     let root = ld.file_node[fi as usize];
     let i = root as usize;
     let a = &ex.arena;
-    cx.rows.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0]);
+    cx.push([a.head[i], NONE, 0, a.tok_lo[i], a.tok_hi[i], a.payload[i], root, 0, 1]);
     cx.children(a.children(i), 0);
-    cx.rows[0][2] = cx.rows.len() as u32;
-    cx
+    cx.rows[0][2] = cx.n;
+    Walked { rows: cx.rows, n: cx.n, decls: cx.decls, leaves: cx.leaves, dead: cx.dead, bodies: cx.bodies }
 }
 
 /// Builds the merged arena of everything `ex` expanded, into `cols` (`cap >= ex.arena.len()`). `ld` gives the
@@ -431,39 +373,34 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
             want[d >> 6] |= 1 << (d & 63);
         }
     }
-    let shared = (ex, &exp_at[..], &rank[..], &want[..]);
+    let dirty = {
+        let _span = concorde_cpu::trace::span("splice: dirty");
+        dirty(ex, &exp_at)
+    };
+    let shared = (ex, &exp_at[..], &rank[..], &want[..], &dirty[..]);
     // Biggest files first (by the loaded size; expansions only add to it).
     let mut by_size: Vec<usize> = (0..order.len()).collect();
     by_size.sort_by_key(|&j| Reverse(ex.arena.size[ld.file_node[order[j].1 as usize] as usize]));
-    // Pass 1: counts.
-    let counts: Vec<AtomicU32> = order.iter().map(|_| AtomicU32::new(0)).collect();
-    let deads: Vec<AtomicUsize> = order.iter().map(|_| AtomicUsize::new(0)).collect();
-    let n_bodies = AtomicUsize::new(0);
+    // Pass 1: every file walked (clean subtrees taken as runs, `dirty`), its rows kept.
+    let walked: Vec<Mutex<Option<Walked>>> = order.iter().map(|_| Mutex::new(None)).collect();
     let tasks: Vec<upload::Task> = by_size
         .iter()
         .map(|&j| {
-            let fi = order[j].1;
-            let (count, dead, bodies) = (&counts[j], &deads[j], &n_bodies);
-            Box::new(move || {
-                let cx = emit(&shared, ld, fi);
-                count.store(cx.rows.len() as u32, Ordering::Relaxed);
-                dead.store(cx.dead, Ordering::Relaxed);
-                bodies.fetch_add(cx.bodies, Ordering::Relaxed);
-                SCRATCH.with(|s| *s.borrow_mut() = cx.rows);
-            }) as upload::Task
+            let (fi, slot) = (order[j].1, &walked[j]);
+            Box::new(move || *slot.lock().unwrap() = Some(emit(&shared, ld, fi))) as upload::Task
         })
         .collect();
     upload::par(tasks);
+    let walked: Vec<Walked> = walked.into_iter().map(|m| m.into_inner().unwrap().expect("every file walked")).collect();
+    let n_bodies: usize = walked.iter().map(|w| w.bodies).sum();
     let mut base = Vec::with_capacity(order.len());
     let mut total = 0u32;
-    for c in &counts {
+    for w in &walked {
         base.push(total);
-        total += c.load(Ordering::Relaxed);
+        total += w.n;
     }
-    // Pass 2: emit and place.
+    // Pass 2: every file's rows and runs written in place.
     let mut old = Vec::<u32>::with_capacity(total as usize);
-    let decls: Vec<Mutex<Vec<(u32, u32)>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
-    let leaves: Vec<Mutex<Vec<u32>>> = order.iter().map(|_| Mutex::new(vec![])).collect();
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     let head_cap = AtomicUsize::new(0);
     {
@@ -480,34 +417,19 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         let tasks: Vec<upload::Task> = by_size
             .iter()
             .map(|&j| {
-                let (c, fi, b, slot, want_n) = (order[j].0, order[j].1, base[j], &decls[j], &counts[j]);
-                let leaf_slot = &leaves[j];
+                let (c, b, w) = (order[j].0, base[j], &walked[j]);
                 let (cfg_attr, head_cap) = (&cfg_attr, &head_cap);
                 Box::new(move || {
                     let dst = dst;
-                    let mut cx = emit(&shared, ld, fi);
-                    assert_eq!(cx.rows.len() as u32, want_n.load(Ordering::Relaxed), "splice: passes disagree");
-                    let mut st = CfgAttrStats::default();
-                    for r in cx.rows.iter_mut() {
-                        let [head, _, _, tok_lo, tok_hi, payload, _, _] = r;
-                        cfgattr::row(ex, c, *head, *tok_hi, payload, tok_lo, &mut st);
-                    }
+                    // SAFETY: files cover disjoint ranges `[b, b + w.n)` of the columns (sized by pass 1).
+                    let st = unsafe { place(ex, c, w, b, &dst) };
                     cfg_attr.lock().unwrap().add(&st);
-                    head_cap.fetch_add(head_paths(&cx.rows, &cx.leaves), Ordering::Relaxed);
-                    for (j, r) in cx.rows.iter().enumerate() {
-                        let at = b as usize + j;
-                        // SAFETY: files cover disjoint ranges `[b, b + rows)` of the columns (sized by pass 1).
-                        unsafe {
-                            *dst[0].0.add(at) = r[0];
-                            *dst[1].0.add(at) = if r[1] == NONE { NONE } else { r[1] + b };
-                            for c in 2..8 {
-                                *dst[c].0.add(at) = r[c];
-                            }
-                        }
-                    }
-                    *slot.lock().unwrap() = cx.decls.iter().map(|&(o, l)| (o, l + b)).collect();
-                    *leaf_slot.lock().unwrap() = cx.leaves.iter().map(|&l| l + b).collect();
-                    SCRATCH.with(|s| *s.borrow_mut() = cx.rows);
+                    // SAFETY: as above; the range was just written.
+                    let (head, size, flags) = unsafe {
+                        let at = |c: usize| std::slice::from_raw_parts(dst[c].0.add(b as usize), w.n as usize);
+                        (at(0), at(2), at(7))
+                    };
+                    head_cap.fetch_add(head_paths(head, size, flags, &w.leaves), Ordering::Relaxed);
                 }) as upload::Task
             })
             .collect();
@@ -515,6 +437,12 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         // SAFETY: every element below `total` was written (`par` returned).
         unsafe { old.set_len(total as usize) };
     }
+    let deads: Vec<usize> = walked.iter().map(|w| w.dead).collect();
+    let decls: Vec<Vec<(u32, u32)>> =
+        walked.iter().zip(&base).map(|(w, &b)| w.decls.iter().map(|&(o, l)| (o, l + b)).collect()).collect();
+    let leaves: Vec<Vec<u32>> =
+        walked.iter().zip(&base).map(|(w, &b)| w.leaves.iter().map(|&l| l + b).collect()).collect();
+    drop(walked);
     let n = total as usize;
     for c in [
         &mut cols.head,
@@ -527,12 +455,12 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
     ] {
         c.truncate(n);
     }
-    let decl_new: HashMap<u32, u32> = decls.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
+    let decl_new: HashMap<u32, u32> = decls.into_iter().flatten().collect();
     let opaque_defs: HashMap<u32, u32> = opaque.iter().filter_map(|o| decl_new.get(o).map(|&n| (*o, n))).collect();
     let cfg_attr = cfg_attr.into_inner().unwrap();
-    let bodies = n_bodies.into_inner() > 0;
+    let bodies = n_bodies > 0;
     // Files are placed in `order`, and the leaves of one file are in row order: the list is sorted.
-    let body_leaves: Vec<u32> = leaves.into_iter().flat_map(|m| m.into_inner().unwrap()).collect();
+    let body_leaves: Vec<u32> = leaves.into_iter().flatten().collect();
     let mut m = Merged {
         n,
         old,
@@ -554,7 +482,7 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         while pi < order.len() && order[pi].0 == c {
             let (fi, b) = (order[pi].1, base[pi]);
             end = if pi + 1 < order.len() { base[pi + 1] } else { total };
-            m.n_dead_dropped += deads[pi].load(Ordering::Relaxed);
+            m.n_dead_dropped += deads[pi];
             m.files.push((b, fi));
             if f_is_root(ld, fi) {
                 m.root.push(b);
@@ -566,26 +494,6 @@ pub fn splice(ex: &Expander, ld: &Loaded, map: &CrateMap, mut cols: Cols) -> (Me
         m.range.push((lo, end));
     }
     (m, cols)
-}
-
-/// The type paths and trait bounds of one file's rows that lie under one of its body `leaves` (ascending row numbers)
-/// and are not flagged `NOT_HEADER`: every record the header pass can write for the file's bodies is one of them (its
-/// walk visits the nodes of each body once and counts such nodes only).
-fn head_paths(rows: &[Row], leaves: &[u32]) -> usize {
-    use concorde_syntax::ast::{TRAIT_BOUND, TY_PATH};
-    let (mut n, mut next, mut end) = (0, 0, 0);
-    for (j, r) in rows.iter().enumerate() {
-        while next < leaves.len() && leaves[next] as usize <= j {
-            let l = leaves[next] as usize;
-            end = end.max(l + rows[l][2] as usize);
-            next += 1;
-        }
-        let kd = (r[0] & 0xFFFF) as u16;
-        if j < end && r[7] & flag::NOT_HEADER == 0 && (kd == TY_PATH || kd == TRAIT_BOUND) {
-            n += 1;
-        }
-    }
-    n
 }
 
 fn f_is_root(ld: &Loaded, fi: u32) -> bool {

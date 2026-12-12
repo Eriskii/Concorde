@@ -47,6 +47,9 @@ impl Fx<'_, '_, '_> {
         // expressions live to the end of the `let`'s scope, dropped after its bindings.
         let si = self.scopes.len() - 1;
         let saved = (self.extending, self.extend_to, self.ext_at);
+        if fl & k::F_SUPER != 0 && simple {
+            return self.super_let(pat, ty, init);
+        }
         if simple {
             let at = self.scopes[si].len();
             let pl = self.declare_local(pat, ty)?;
@@ -87,6 +90,37 @@ impl Fx<'_, '_, '_> {
             self.b.place(ok);
         }
         self.bind_pat(pat, pl, t, origin)
+    }
+
+    /// `super let x = init;` (std's `pin!`): the binding lives as long as a temporary of the block's value would. In a
+    /// block that a `let` initializer extends, to the end of that `let`'s scope (dropped after its bindings, with its
+    /// initializer's temporaries extended there too); elsewhere to the end of the statement around the block
+    /// (`block_expr` hands it over when the block ends).
+    fn super_let(&mut self, pat: u32, ty: u32, init: Option<u32>) -> R<()> {
+        let si = self.scopes.len() - 1;
+        let at = self.scopes[si].len();
+        let pl = self.declare_local(pat, ty)?;
+        let ent = (self.scopes[si].len() > at).then(|| self.scopes[si].remove(at));
+        let outer = self.super_ext && self.ext_at.is_some();
+        if let Some(mut e) = ent {
+            if outer {
+                let (s, ref mut i) = *self.ext_at.as_mut().unwrap();
+                self.scopes[s].insert(*i, e);
+                *i += 1;
+            } else {
+                e.depth = 0;
+                self.super_pending.push(e);
+            }
+        }
+        if let Some(e) = init {
+            let saved = (self.extending, self.extend_to, self.ext_at);
+            self.extending = outer && self.extending_expr(e)?;
+            let r = self.expr_to(e, pl);
+            (self.extending, self.extend_to, self.ext_at) = saved;
+            r?;
+            self.set_local_flag(pat);
+        }
+        Ok(())
     }
 
     /// rustc's `is_binding_pat`: the pattern binds by explicit `ref` somewhere (not below a by-value `x @`).

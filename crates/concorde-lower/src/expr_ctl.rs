@@ -61,8 +61,9 @@ impl Fx<'_, '_, '_> {
         // Edition 2024 drops the tail's temporaries before the block's locals; older editions after them (they belong
         // to the enclosing statement or terminating scope).
         let mut tail = None;
-        // A `let` initializer's extension reaches through the tail, not into the statements.
+        // A `let` initializer's extension reaches through the tail, not into the statements (but `super let`s).
         let ext = std::mem::replace(&mut self.extending, false);
+        let saved_super = (std::mem::replace(&mut self.super_ext, ext), std::mem::take(&mut self.super_pending));
         for (i, &c) in stmts.iter().enumerate() {
             if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
                 let e = self.kids(c)[0];
@@ -92,7 +93,13 @@ impl Fx<'_, '_, '_> {
             }
         }
         self.extending = ext;
+        self.super_ext = saved_super.0;
         self.pop_scope()?;
+        // `super let` bindings outlive the block as temporaries of the statement around it.
+        for mut e in std::mem::replace(&mut self.super_pending, saved_super.1) {
+            e.depth = self.tail_level.unwrap_or(self.scopes.len().saturating_sub(1) as u32);
+            self.temps.push(e);
+        }
         // Before 2024 the tail's temporaries are the enclosing statement's, dropped with its other ones in creation
         // order; a terminating scope (`term_into`) drops them here.
         if let Some(mark) = tail

@@ -65,11 +65,8 @@ impl Fx<'_, '_, '_> {
             if cap.kind == VALUE {
                 let stl = self.tl(sty)?;
                 self.copy(fp, src, stl.size);
-                if self.cx.needs_drop(sty)
-                    && let Some(&f) = self.lflag.get(&cap.var)
-                {
-                    let z = self.konst(TY_I8, 0);
-                    self.b.copy(TY_I8, f, z);
+                if self.cx.needs_drop(sty) {
+                    self.note_cap_move(cap.var, &cap.projs);
                 }
             } else {
                 // A borrow of an unsized place is a fat pointer.
@@ -81,6 +78,58 @@ impl Fx<'_, '_, '_> {
             }
         }
         Ok(self.load_v(p, &tl))
+    }
+
+    /// The path (`moves.rs`) of the place a closure captures, `var` and `projs`: fields of structs and tuples and box
+    /// contents (2021's disjoint captures); `None` through anything else (such a capture by value is a copy).
+    pub fn cap_path(&mut self, var: u32, projs: &[PK]) -> Option<Vec<u32>> {
+        let mut ty = self.nty(self.binding_root(var)).ok()?;
+        let mut path = vec![];
+        for p in projs {
+            match *p {
+                PK::Field(i, v) if !self.is_enum(ty) => {
+                    ty = *self.field_tys(ty, v as usize).ok()?.get(i as usize)?;
+                    path.push(i);
+                }
+                PK::Deref => {
+                    ty = self.cx.box_inner(ty)?;
+                    path.push(crate::moves::BOX_STEP);
+                }
+                _ => return None,
+            }
+        }
+        Some(path)
+    }
+
+    /// A closure captured the place `var`.`projs` by value: the local (or a part of it) is moved.
+    fn note_cap_move(&mut self, var: u32, projs: &[PK]) {
+        let v = self.binding_root(var);
+        if self.note_cap_ent_move(v, projs) {
+            return;
+        }
+        let Some(&whole) = self.lflag.get(&v) else { return };
+        let (flag, set) = match self.cap_path(var, projs) {
+            Some(p) if !p.is_empty() => match self.part_flag(v, &p) {
+                Some(f) => (f, 1),
+                None => (whole, 0),
+            },
+            _ => (whole, 0),
+        };
+        let c = self.konst(TY_I8, set);
+        self.b.copy(TY_I8, flag, c);
+    }
+
+    /// In a `FnOnce` closure body, a move out of the place `v`.`projs`, which is (a part of) one of its by-value
+    /// captures (`cap_ents`): the capture, or that part of it, is not dropped at the end. Returns whether it was.
+    pub fn note_cap_ent_move(&mut self, v: u32, projs: &[PK]) -> bool {
+        let Some(path) = self.cap_path(v, projs) else { return false };
+        let hit = self.cap_ents.iter().find(|(cv, cp, _)| *cv == v && path.starts_with(cp)).cloned();
+        let Some((_, cp, flag)) = hit else { return false };
+        let (f, set) =
+            if path.len() == cp.len() { (flag, 0) } else { (self.temp_part_flag(flag, &path[cp.len()..]), 1) };
+        let c = self.konst(TY_I8, set);
+        self.b.copy(TY_I8, f, c);
+        true
     }
 
     /// The address of the fn-pointer version of a non-capturing closure of type `t` (a `REIFY` shim).
@@ -183,6 +232,11 @@ impl Fx<'_, '_, '_> {
                         fx.scopes[0].push(e);
                         if cap.projs.is_empty() {
                             fx.lflag.insert(cap.var, flag);
+                            fx.declare_parts(cap.var, flag);
+                        } else if let Some(p) = fx.cap_path(cap.var, &cap.projs) {
+                            // Moves out of it (`let x = s.a;` with `s.a` captured) clear its flag (`note_move_at`).
+                            let v = fx.binding_root(cap.var);
+                            fx.cap_ents.push((v, p, flag));
                         }
                     }
                 }

@@ -37,7 +37,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn root_local(&self, n: u32) -> Option<u32> {
+    pub fn root_local(&self, n: u32) -> Option<u32> {
         let mut c = n;
         loop {
             match self.nk(c) {
@@ -66,6 +66,12 @@ impl Fx<'_, '_, '_> {
     /// A value was moved out of the place `p` that expression `n` names: out of a local (`note_move`), or out of a
     /// temporary, whose drop then leaves that part out (`self.remove(bucket).0`).
     pub fn note_move_at(&mut self, n: u32, p: Pl, size: u32) {
+        if !self.cap_ents.is_empty()
+            && let Some((v, projs)) = self.chain_of_named(n)
+            && self.note_cap_ent_move(self.binding_root(v), &projs)
+        {
+            return;
+        }
         if self.note_part_move(n) {
             return;
         }
@@ -76,7 +82,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn note_temp_move(&mut self, p: Pl, size: u32) {
+    pub fn note_temp_move(&mut self, p: Pl, size: u32) {
         let cands: Vec<DropEnt> = self
             .temps
             .iter()

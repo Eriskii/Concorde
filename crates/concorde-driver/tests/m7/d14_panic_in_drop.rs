@@ -53,7 +53,10 @@ fn main() {
         let msg = info.payload().downcast_ref::<String>().cloned().unwrap_or_default();
         eprintln!("hook: {}", msg);
     }));
-    for (name, f) in [("locals", locals as fn()), ("fields", fields), ("temp", temp), ("in_vec", in_vec)] {
+    // (Each `as fn()`: a fn item coerced inside a tuple of an array literal from the first element's type is left
+    // a zero-sized value, a checker gap found here.)
+    let fns = [("locals", locals as fn()), ("fields", fields as fn()), ("temp", temp as fn()), ("in_vec", in_vec as fn())];
+    for (name, f) in fns {
         println!("== {}", name);
         let r = panic::catch_unwind(f);
         println!("caught {}", r.is_err());

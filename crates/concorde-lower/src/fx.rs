@@ -85,6 +85,12 @@ pub struct Fx<'c, 'a, 'm> {
     pub guard_bind: bool,
     pub guard_ptrs: FxMap<u32, Slot>,
     pub guard_aliased: Vec<u32>,
+    /// In a `FnOnce` closure body, its by-value captures of parts of variables: (variable, path, drop flag).
+    pub cap_ents: Vec<(u32, Vec<u32>, Slot)>,
+    /// The statements of a block being lowered are in a block a `let` initializer extends (`super let`).
+    pub super_ext: bool,
+    /// `super let` bindings of the block being lowered that outlive it as temporaries of the enclosing statement.
+    pub super_pending: Vec<DropEnt>,
     pub scopes: Vec<Vec<DropEnt>>,
     pub loops: Vec<LoopCx>,
     pub ret_ty: u32,
@@ -182,6 +188,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             guard_bind: false,
             guard_ptrs: FxMap::default(),
             guard_aliased: vec![],
+            cap_ents: vec![],
+            super_ext: false,
+            super_pending: vec![],
             scopes: vec![vec![]],
             loops: vec![],
             ret_ty: 0,

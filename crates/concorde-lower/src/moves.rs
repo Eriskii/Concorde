@@ -145,6 +145,56 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
+        // Struct update syntax: the fields a literal takes from a base that is a place of a local (`S { a, ..s }`).
+        for n in 0..n_nodes {
+            if self.nk(n) != k::E_STRUCT || self.fl(n) & k::F_HAS_BASE == 0 {
+                continue;
+            }
+            let kids = self.kids(n);
+            let b = *kids.last().unwrap();
+            let Some((v, prefix)) = self.move_path(b) else { continue };
+            let Ok(t) = self.nty(n) else { continue };
+            let Kind::Adt(a) = self.cx.kind_of(t) else { continue };
+            if a.variants.len() != 1 {
+                continue;
+            }
+            let def = self.cx.ent(t)[1];
+            let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+            let given: Vec<u32> = kids[1..]
+                .iter()
+                .filter(|&&c| c != b && self.nk(c) == k::E_FIELD_INIT)
+                .map(|&c| self.tb.body.payload[c as usize])
+                .collect();
+            for (fi, &fd) in fields.iter().enumerate() {
+                let ft = a.variants[0].get(fi).copied().unwrap_or(0);
+                if given.contains(&self.cx.w.defs[fd as usize].name) || ft == 0 || !self.cx.needs_drop(ft) {
+                    continue;
+                }
+                let mut p = prefix.clone();
+                p.push(fi as u32);
+                let e = out.entry(v).or_default();
+                if !e.contains(&p) {
+                    e.push(p);
+                }
+            }
+        }
+        // Captures by value of parts of a local (2021's disjoint captures: `move || s.a`).
+        let tb = self.tb.clone();
+        for cl in &tb.closures {
+            for cap in cl.caps.iter().filter(|c| c.kind == concorde_check::capture_place::VALUE && !c.projs.is_empty())
+            {
+                let Ok(pt) = self.mono(cap.place_ty) else { continue };
+                if !self.cx.needs_drop(pt) {
+                    continue;
+                }
+                if let Some(p) = self.cap_path(cap.var, &cap.projs) {
+                    let e = out.entry(self.binding_root(cap.var)).or_default();
+                    if !p.is_empty() && !e.contains(&p) {
+                        e.push(p);
+                    }
+                }
+            }
+        }
         // Pattern bindings by value out of a place of a local (`let (a, _) = t;`, `match x.f { Some(v) => .. }`).
         for n in 0..n_nodes {
             let kids = self.kids(n);
@@ -403,12 +453,32 @@ impl Fx<'_, '_, '_> {
                 }
                 Kind::Tuple(v) => self.drop_part_fields(pl, t, 0, &v, prefix, parts)?,
                 Kind::Array(e, Some(n)) => {
+                    // rustc's `open_drop_for_array`: the runs of elements nothing moves out of and the elements with
+                    // paths, in index order, are dropped last first (a run's elements in order).
                     let size = self.tl(e)?.size;
+                    let d = prefix.len();
+                    let has = |i: u32| parts.iter().any(|(p, _)| p.len() > d && p.starts_with(prefix) && p[d] == i);
+                    let mut items: Vec<(u32, u32, bool)> = vec![];
+                    let mut start = 0;
                     for i in 0..n as u32 {
-                        prefix.push(i);
-                        let r = self.drop_parts(pl.at(i * size), e, prefix, parts);
-                        prefix.pop();
-                        r?;
+                        if has(i) {
+                            items.push((start, i, false));
+                            items.push((i, i + 1, true));
+                            start = i + 1;
+                        }
+                    }
+                    items.push((start, n as u32, false));
+                    for (lo, hi, keep) in items.into_iter().rev() {
+                        for i in lo..hi {
+                            if keep {
+                                prefix.push(i);
+                                let r = self.drop_parts(pl.at(i * size), e, prefix, parts);
+                                prefix.pop();
+                                r?;
+                            } else {
+                                self.drop_value(pl.at(i * size), e)?;
+                            }
+                        }
                     }
                 }
                 _ => {}

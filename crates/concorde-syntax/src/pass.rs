@@ -70,6 +70,8 @@ pub(crate) struct Inputs<'a> {
 
 /// Buffers of one parse attempt.
 pub(crate) struct Pass {
+    /// The command buffer's path budget (at most `isa::PATH_MAX`; `isa::DEEP_PATH` for a deep batch).
+    pub path_budget: u32,
     pub uq: GpuBuffer<[u32; 4]>,
     pub ctl: GpuBuffer<u32>,
     pub lvl: GpuBuffer<u32>,
@@ -87,12 +89,13 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
-    /// Fills the command buffer's pool (`ctl[CTL_POOL]`) and empties its path budget (`CTL_LVLMAX`, `CTL_PATH`;
-    /// docs/GPU-SAFETY.md). Called while encoding the first level and the relocation: the values written before the
-    /// commit are the ones the command buffer starts with.
+    /// Fills the command buffer's pool (`ctl[CTL_POOL]`) and its path budget (`CTL_LVLMAX`, `CTL_PATH`, which starts
+    /// at what the budget leaves of `PATH_MAX`; docs/GPU-SAFETY.md). Called while encoding the first level and the
+    /// relocation: the values written before the commit are the ones the command buffer starts with.
     fn arm_fuel(&self) {
         let mut c = self.ctl.reinterpret::<u32>();
-        c.as_mut_slice()[5..9].copy_from_slice(&[crate::isa::POOL, 0, 0, 0]);
+        let path0 = crate::isa::PATH_MAX - self.path_budget.min(crate::isa::PATH_MAX);
+        c.as_mut_slice()[5..9].copy_from_slice(&[crate::isa::POOL, 0, path0, 0]);
     }
 }
 
@@ -110,6 +113,7 @@ impl Parser {
         levels: usize,
     ) -> Result<Pass, String> {
         Ok(Pass {
+            path_budget: crate::isa::PATH_MAX,
             uq: ctx.alloc_buffer::<[u32; 4]>(lim.unit_cap)?,
             ctl: ctx.alloc_zeroed::<u32>(9)?,
             lvl: ctx.alloc_buffer::<u32>(levels + 2)?,
@@ -333,12 +337,12 @@ impl Parser {
     /// command buffer took of both.
     pub(crate) fn check_fuel(pass: &Pass) -> Result<(), String> {
         let ctl = pass.ctl.as_slice();
+        let budget = pass.path_budget.min(crate::isa::PATH_MAX);
+        let path = (ctl[7] as u64 + ctl[6] as u64).saturating_sub((crate::isa::PATH_MAX - budget) as u64);
         if std::env::var_os("CONCORDE_SYN_FUEL").is_some() {
-            let path = ctl[7] as u64 + ctl[6] as u64;
             eprintln!(
-                "[syntax fuel] path {path} of {} steps (the longest unit of each level, added up), pool {} of {} steps \
-                 taken, longest record chain {} of {} links",
-                crate::isa::PATH_MAX,
+                "[syntax fuel] path {path} of {budget} steps (the longest unit of each level, added up), pool {} of {} \
+                 steps taken, longest record chain {} of {} links",
                 crate::isa::POOL - ctl[5].min(crate::isa::POOL),
                 crate::isa::POOL,
                 ctl[8],
@@ -356,12 +360,10 @@ impl Parser {
         if out != 0 || ctl[5] == 0 {
             return Err(format!(
                 "concorde-syntax: the parser ran out of fuel ({out} units out of their budget of at most {} \
-                 instructions; command buffer pool {} of {} steps left; path budget {} of {} steps used)",
+                 instructions; command buffer pool {} of {} steps left; path budget {path} of {budget} steps used)",
                 crate::isa::UNIT_FUEL_MAX,
                 ctl[5],
                 crate::isa::POOL,
-                ctl[7],
-                crate::isa::PATH_MAX
             ));
         }
         Ok(())

@@ -303,6 +303,9 @@ pub const REC_WALK_MAX: u32 = 1 << 13;
 /// (`CONCORDE_SYN_FUEL=1`, 2026-12-12): the std graph's body batches 22,059 and 3,858; the header parse of all of
 /// rust-src in one buffer 105,294, its body passes up to 132,051 (one unit's scan of a whole file is one step per token).
 pub const PATH_MAX: u32 = 1 << 18;
+/// The path budget of a deep batch (`Parser::deep_attempt`: the front's body batches), whose buffer also holds the
+/// token trees, every body pass and the relocation: half of `PATH_MAX` (std's batches take 22,059 and 3,858).
+pub const DEEP_PATH: u32 = 1 << 17;
 
 /// `UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * range`, at most `UNIT_FUEL_MAX` (`range` wraps like the shader's `end - pos`).
 pub const fn unit_fuel(range: u32) -> u32 {

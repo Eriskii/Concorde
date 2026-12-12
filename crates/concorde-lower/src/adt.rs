@@ -30,7 +30,12 @@ impl Fx<'_, '_, '_> {
     /// Types of the fields of variant `vi` of the ADT / tuple / closure type `t`.
     pub fn field_tys(&mut self, t: u32, vi: usize) -> R<Vec<u32>> {
         match self.cx.kind_of(t) {
-            Kind::Adt(a) => a.variants.get(vi).cloned().ok_or_else(|| "variant out of range".into()),
+            // A pattern-typed field (`NonZeroU8Inner(u8 is 1..)`, `Duration`'s nanoseconds) holds a value of its base
+            // type: bindings, borrows and copies of it are of the base type (the layout keeps the niche).
+            Kind::Adt(a) => match a.variants.get(vi) {
+                Some(v) => Ok(v.iter().map(|&f| self.cx.lc.tcx.unpat(f)).collect()),
+                None => Err("variant out of range".into()),
+            },
             Kind::Tuple(v) | Kind::Closure(v) => Ok(v),
             _ => Err(format!("fields of {}", self.cx.show(t))),
         }

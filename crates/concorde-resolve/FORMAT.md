@@ -1,9 +1,10 @@
 # concorde-resolve: formats
 
 Name resolution for the middle (`docs/MIDDLE.md`, "concorde-resolve"): DefIds, module name tables, the import fixpoint,
-header paths, and an on-demand resolver for paths in bodies. Everything runs as Metal kernels in one command buffer
-(plus a continuation only if the import chains need more than 8 rounds); counts live on the GPU (`counts` slots +
-indirect dispatch). Source: `src/` (host), `shaders/` (MSL). Reference tests: `tests/`.
+header paths, and an on-demand resolver for paths in bodies. Everything runs as Metal kernels in four command buffers
+committed back to back (plus continuations only if the import chains need more than 8 rounds), each bounded in time
+(see "Fuel"); counts live on the GPU (`counts` slots + indirect dispatch). Source: `src/` (host), `shaders/` (MSL).
+Reference tests: `tests/`.
 
 ```
 resolve_headers(ctx, &ResolveInput) -> Resolved                  defs, containers, name tables, imports, header paths
@@ -149,17 +150,69 @@ depend on the order of the threads. Globs the asker cannot see and the import be
 no change a sequential lenient pass settles what is left (cycles in invalid programs). Ambiguous inputs (glob vs glob with
 different items, glob vs outer scope) are the only cases where timing could matter; the first is flagged.
 
-**Fuel** (GPU safety rule 0). Every loop of every kernel that walks the arena or the tables counts its steps against a
-budget in `consts::fuel` and on running out sets `ovf::FUEL`; the header kernels report it in `status[st::FUEL]`
-(`res_imp_emit`: bit 256 of `explicit_pre[n_crates]`) and `resolve_headers` fails, the body kernels in their status
-words. Binary searches run at most 40 steps. The budgets come from the maxima the twin measured on the std graph with
-every body in the arena (`concorde-front/examples/body_twin.rs`): parent chains 24 in the body walk and 56 for the deepest
-node (`UP` = 65,536: a chain is as long as the program nests, and a left-associative `a + b + ...` of N terms nests N deep; 1,024 was hit by such input, `concorde-front/tests/deep_nesting.rs`), 128 children in one loop of the body walk and 3,668 children of one node (`KIDS` = 65,536), the
-largest body 4,467 nodes (`WALK` = 2^20), def chains 10 (`DEFS` = 256), module chains 7 (`CONTS` = 256), and 135 steps for
-the longest lookup there can be, a name that is nowhere looked up from every container (`LOOK` = 16,384). The most loop
-steps of one body thread: 23,489 (p99 1,916, all bodies 10.6M); the twin runs all 54k bodies in 7 ms on 8 threads.
-With the records of `use` leaves (320 on the std graph, 27 of them traits, 23 globs) the longest single loop of each
-class is unchanged except `LOOK` (136).
+**Fuel** (GPU safety rules 0 and 2, `docs/GPU-SAFETY.md`). Two bounds on every loop of every kernel.
+
+*Per loop.* Every loop that walks the arena or the tables counts its steps against a budget in `consts::fuel` and on
+running out sets `ovf::FUEL`; the header kernels report it in `status[st::FUEL]` (`res_imp_emit`: bit 256 of
+`explicit_pre[n_crates]`) and `resolve_headers` fails, the body kernels in their status words. Binary searches run at
+most 40 steps. The budgets come from the maxima the twin measured on the std graph with every body in the arena
+(`concorde-front/examples/body_twin.rs`): parent chains 24 in the body walk and 56 for the deepest node (`UP` = 65,536:
+a chain is as long as the program nests, and a left-associative `a + b + ...` of N terms nests N deep; 1,024 was hit by
+such input, `concorde-front/tests/deep_nesting.rs`), 128 children in one loop of the body walk and 3,668 children of one
+node (`KIDS` = 65,536), the largest body 4,467 nodes (`WALK` = 2^20), def chains 10 (`DEFS` = 256), module chains 7
+(`CONTS` = 256), 136 steps for the longest lookup there can be, a name that is nowhere looked up from every container
+(`LOOK` = 16,384), import path segments (`SEGS` = 4,096, `walk_prefix`) and one scan of a body's locals (`LOCALS` =
+65,536: the first segment's lookup, the or-pattern check, `add_local`'s compaction, the pop of expired locals).
+
+*In time, per thread and per command buffer* (`consts::cap`, `consts::pool`, `src/bound.rs`). Each thread of a looping
+kernel has a cap (`RES_CAP_*`) on the steps of all its loops together: every step of every loop it runs, in the kernel
+or a helper, binary searches included, takes one (`rtake` in `common.metal`, over `GpuFuel` of
+`concorde_gpu::safety::FUEL_MSL`); loops with a small constant bound (a path's 16 segment words, the lookup's glob stack
+of 8, the 19 primitive names, the 16 block scopes) are part of the step that runs them. Threads prepay their steps 16 at
+a time from their command buffer's pool, with no free steps, so all threads of a buffer take at most the pool, however
+many there are. A thread that runs out sets `ovf::FUEL` as a budget does and empties the pool; every looping kernel
+checks `fuel_alive` first and returns at once (the select kernels, which reach a barrier, select nothing). Before
+committing a command buffer the host computes its worst case, `safety::buffer_ms` over the caps of its looping
+dispatches in a row (233 ns a step) and its pools (3,850 steps a microsecond), and refuses one over `safety::TARGET_MS`
+(50 ms); after completion an emptied pool fails the stage with an error naming the buffer and the pool, never a retry.
+`CONCORDE_RESOLVE_FUEL_STATS=1` prints what every buffer took; `Limits::pool_max` caps every pool (`tests/fuel_bound.rs`).
+
+| command buffer | holds | pool | worst case |
+| --- | --- | --- | --- |
+| defs | `res_init`, select, classify, defs, containers, visibility (8 looping dispatches) | `status[POOL0]`, 2^26 | 37.3 ms |
+| entries | entries, import records, `res_synth_entries`, sort, globs (4) | `status[POOL0 + 1]`, 2^23, and `res_imp_emit`'s at `explicit_pre[n_crates + 1]`, 2^23 | 7.7 ms |
+| rounds | 8 rounds of the import fixpoint | `status[POOL0 + 2]`, 2^25 | 39.3 ms |
+| paths | `res_paths` | `status[POOL0 + 3]`, 3 x 2^25 | 33.8 ms |
+| lenient | `res_import_final`, one thread | `status[POOL0 + 2]`, 2^18 | 30.6 ms |
+| body / header pass count | `res_body_count` or `res_head_count`, the scan | `cstat[1]`, 2^24 | 19.6 ms |
+| body / header pass paths | `res_body_paths` or `res_head_paths`, `res_body_merge` | a copy of `status`, `[POOL0]`, 2^26 | 48.0 / 32.8 ms |
+| queries | `res_query`, at most 2^16 queries | a copy of `status`, `[POOL0]`, 2^25 | 12.5 ms |
+| merge | `res_body_merge` | a word of its own, 2^24 | 4.4 ms |
+
+The four header buffers are committed back to back, each with its own pool word, and each arms the next one's
+(`res_arm`) only if its own is still alive, so a runaway stops the rest of the group. Continuations are a rounds buffer
+and a paths buffer (the rounds clamped to the 16 that have status words, also under `CONCORDE_RESOLVE_ROUNDS`). The
+lenient pass is resumable: its pass, next import and change flag live in `status[st::FIN_*]`, its thread stops when fewer
+than `cap::ROUND` steps are left (so one import never takes more than in a round) and the host commits buffers until
+`FIN_DONE`, then the paths. The kernels with no buffer slot left for a pool read its word in `Params::pool`. The body
+resolver cuts its bodies into parts of at most `bodies::PART_NODES` (1.5M) body nodes, a pair of buffers each.
+
+Measured with no GPU work (`twin::steps` over the CPU version's tables, `CpuResult::to_resolved`;
+`cargo run --release -p concorde-front --example resolve_fuel -- [file.rs]`, 0.8 s, 0.95 GB): the most steps one thread
+takes on the std graph with every body, and on the 6,000-term chain of `deep_nesting.rs` where larger, against its cap:
+classify 23 / 6,006 (cap 2^15), def parents 49 / 6,023 (2^15), header paths 394 / 6,008 (2^15), import round 1,042
+(2^14, an import's resolution on the final tables), body count 4,466 / 12,030 (2^16), body paths 31,896 / 33,673 (2^17,
+3.9x: as much as `TARGET_MS` allows with its pool), header pass count 363 / 12,020 (2^16), header pass paths 8,823 /
+12,253 (2^16), the others 12 to 127 (caps 15x to 340x). Select has no steps in the front (no dead nodes); its cap
+(2^13) and the queries' (2^14) are provisional. What the threads take of their pools on the std graph: defs 11.0M
+(6.1x), entries 0.14M, `res_imp_emit` 0.57M, rounds at most 6.3M (every import in every round, 5.3x), paths 19.4M
+(5.2x), body count 2.2M, body paths and merge 15.5M for 1.46M body nodes (4.3x), header pass 0.9M and 4.1M. The body
+walk pops locals whose scope ended before it scans them (no record changes: the twin's records and status words of
+every body and header pass hash the same); without that the longest std body took 72,780 steps, 48,284 of them in
+locals scans. (Counting only the loops with budgets, as the twin's meter did before binary searches and locals scans
+were metered: 23,489 steps for the longest body, p99 1,916, 10.6M in all; the twin runs all 54k bodies in 7 ms on 8
+threads. The records of `use` leaves, 320 on the std graph, leave the longest loop of each class unchanged but
+`LOOK`, 136.)
 
 **Not done yet.** Macro name resolution with textual `macro_rules` scope and `#[macro_use]` (the tables have what is needed:
 `query` resolves path-based macro names; textual scope is concorde-expand's), macro 2.0 item hygiene (names are keyed by symbol
@@ -185,5 +238,5 @@ bodies are parsed.
 `cpu_vs_gpu` (exact agreement of defs, entries, imports and all header paths of the std graph), `bodies`, (in concorde-front)
 `body_twin` (the body kernels' records, status words and merge equal the twin's over every body of the std graph),
 `oracle` (core, and alloc/std with `CONCORDE_ORACLE_DUMPS`, against `concorde-oracle --resolve`), `compile_time` (each library < 1 s
-cold). Examples: `bench` (warm/cold GPU, CPU), `probe`, `ask`, `oracle_diff`. `harness/` is the stand-in for concorde-load (cfg
+cold), `fuel_bound` (pools of one step and parent loops fail with the pool error in under 100 ms). Examples: `bench` (warm/cold GPU, CPU), `probe`, `ask`, `oracle_diff`. `harness/` is the stand-in for concorde-load (cfg
 evaluator, module discovery, parsing) and goes away when concorde-load lands.

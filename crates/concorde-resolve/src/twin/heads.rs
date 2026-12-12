@@ -7,8 +7,9 @@
 //! namespace), so it keeps none, and it leaves the owner fn's parameters out (patterns, no type paths).
 
 use super::Meter;
-use super::bodies::{Arena, is_def_kind, kk, status_of};
+use super::bodies::{Arena, is_def_kind, kk};
 use super::class;
+use super::locals::status_of;
 use super::look::Tab;
 use super::paths::def_of_node0;
 use super::scope::{NameCache, block_has_scope_items, def_site_retry, node_words, resolve_words};
@@ -75,7 +76,7 @@ pub fn head_paths(
         up = a.parent[up as usize];
     }
     m.note(class::UP, f);
-    let d = if up == NONE { NONE } else { def_of_node0(d0, up) };
+    let d = if up == NONE { NONE } else { def_of_node0(d0, up, m) };
     let end = b.wrapping_add(a.size(b));
     if d == NONE {
         out.resize(first_out + cnt_max as usize, [0; 3]);
@@ -145,7 +146,7 @@ pub fn head_paths(
             && x != kk(k::MACRO_RULES)
         {
             nested_until = nested_until.max(i.wrapping_add(a.size(i)));
-            nested_def = def_of_node0(d0, i);
+            nested_def = def_of_node0(d0, i, m);
         }
         let nested = i < nested_until;
         let dd = if nested && nested_def != NONE { nested_def } else { d };

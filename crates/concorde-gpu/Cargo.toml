@@ -13,6 +13,7 @@ concorde-cpu = { path = "../concorde-cpu" }
 libc = "0.2"
 objc2.workspace = true
 # NSArray: `MTLCopyAllDevices` returns one. MTLBlitCommandEncoder: the one-kilobyte fill that wakes the GPU in `boot`.
+# MTLEvent: the event a command buffer signals when the GPU starts it (`flight`: queued or running).
 objc2-foundation = { workspace = true, features = ["NSArray"] }
-objc2-metal = { workspace = true, features = ["block2", "MTLBlitCommandEncoder"] }
+objc2-metal = { workspace = true, features = ["block2", "MTLBlitCommandEncoder", "MTLEvent"] }
 

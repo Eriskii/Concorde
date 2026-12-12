@@ -226,6 +226,8 @@ impl Gpu {
         n_slots: usize,
         c: Caps,
     ) -> Result<Gpu, String> {
+        // Not bounded in GPU time yet (docs/GPU-SAFETY.md, "Unbounded paths"): runs only with CONCORDE_GPU_UNBOUNDED=1.
+        concorde_gpu::safety::unbounded("the GPU type check (chk_fire, chk_fire_pat, chk_fire_field, chk_resolve)")?;
         let t = Instant::now();
         let mut ctx = MetalContext::empty()?;
         let t_ctx = t.elapsed().as_secs_f64() * 1e3;

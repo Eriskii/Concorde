@@ -50,10 +50,12 @@ kernel void ix_flag(
     device const uint* dead   [[buffer(2)]],
     device uint* flag         [[buffer(3)]],
     constant PrepParams& p    [[buffer(4)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes) return;
+    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_flag, TY_CAP_ix_flag);
+    thread TyFuel* fu = &tf;
     flag[i] = (kind_of(head[i]) == K_IMPL && node_alive(dead, parent, i, p.has_dead, fu)) ? 1u : 0u;
 }
 
@@ -76,10 +78,12 @@ kernel void ix_rec(
     device uint* hflag        [[buffer(14)]],
     device atomic_uint* trait_special [[buffer(15)]],
     constant uint& n          [[buffer(16)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= n) return;
+    if (i >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_rec, TY_CAP_ix_rec);
+    thread TyFuel* fu = &tf;
     uint node = ilist[i];
     uint fl = flags_of(head[node]);
     bool is_trait = (fl & A_F_TRAIT) != 0u;
@@ -197,7 +201,7 @@ kernel void ix_hbound(
 
 // Does the header (trait ref list) `pat` match every instance... i.e. is `pat` at least as general as `tgt`? Params of
 // `pat` bind consistently to subtrees of `tgt`; everything else must be identical.
-inline bool header_ge(device const uint4* ents, device const uint* pool, uint pat, uint tgt, device atomic_uint* fu) {
+inline bool header_ge(device const uint4* ents, device const uint* pool, uint pat, uint tgt, thread TyFuel* fu) {
     if (pat == 0u || tgt == 0u || pool[pat - 1u] != pool[tgt - 1u]) return false;
     uint binds[16];
     for (uint k = 0u; k < 16u; k++) binds[k] = UNSET;  // fuel: bounded
@@ -267,14 +271,16 @@ kernel void ix_spec(
     device uint* spec_parent  [[buffer(9)]],
     constant uint& n          [[buffer(10)]],
     constant uint& ndefs      [[buffer(11)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint j [[thread_position_in_grid]]
 ) {
     if (j >= n) return;
     uint i = tvals[j];
     spec_parent[i] = NONE;
     uint tr = uint(tkeys[j] >> 32);
-    if (tr >= ndefs || trait_special[tr] == 0u) return;
+    if (tr >= ndefs || trait_special[tr] == 0u || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ix_spec, TY_CAP_ix_spec);
+    thread TyFuel* fu = &tf;
     uint lo = trait_lo[tr], hi = trait_hi[tr];
     uint tref_i = irec1[i].y;
     uint best = NONE;

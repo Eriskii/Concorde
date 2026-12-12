@@ -3,7 +3,8 @@
 //! [--lazy] [--library DIR] [--bodies [--defer]] [--digest]` (`--lazy` leaves `core_arch` and `core_simd` out, for
 //! comparisons only; `--defer` makes every body's paths after the front, `Options::defer_body_paths`;
 //! `--digest` prints a hash of every output the later stages read, to check that a change leaves them identical). The Metal device is created by the boot constructor while the loader runs.
-//! With `CONCORDE_TY_FUEL_STATS=1` it also prints the loop maxima of the type stage's kernels (`concorde_ty::fuel`).
+//! With `CONCORDE_TY_FUEL_STATS=1` it also prints the loop maxima of the type stage's kernels, the most steps one
+//! thread of each kernel took, and the steps each command buffer took from its pool (`concorde_ty::fuel::report`).
 
 use concorde_front::{Options, run};
 use concorde_resolve::consts::{slot, st};
@@ -119,7 +120,8 @@ fn main() {
         digest(&f);
     }
     if concorde_ty::FuelOpts::from_env().stats {
-        // `CONCORDE_TY_FUEL_STATS=1`: the most steps one thread took in each loop of the type stage's kernels.
+        // `CONCORDE_TY_FUEL_STATS=1`: the most steps one thread took in each loop and in each kernel of the type
+        // stage, and each command buffer's pool (its worst case is in `collect stats`, `bound_ms`).
         println!(
             "fuel: site, class, most steps, budget, margin\n{}",
             concorde_ty::fuel::report(f.lowered.interner.fuel.as_slice())

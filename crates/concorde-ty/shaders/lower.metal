@@ -39,7 +39,7 @@ inline void req_list(thread Lw& s, uint n, uint mode) {
 // Const parameter named `sym` visible from `node`: the generics of the enclosing owner and of its parent owner.
 inline uint find_const_param(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* payload,
-    device const uint* pout, uint node, uint sym, device atomic_uint* fu
+    device const uint* pout, uint node, uint sym, thread TyFuel* fu
 ) {
     uint owner = enclosing_owner(head, parent, node, fu);
     for (uint level = 0u; level < 2u && owner != NONE; level++) {  // fuel: bounded
@@ -123,14 +123,16 @@ kernel void ty_step_a(
     device const uint2* winst  [[buffer(28)]],
     device const uint* wkaux   [[buffer(29)]],
     constant uint& n           [[buffer(24)]],
-    device atomic_uint* fu     [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
     if (w >= n) return;
     tmode[w] = 0u;
     treq[w] = uint4(0u, 0u, 0u, 0u);
     lreq[w] = uint2(0u, NO_REQ);
-    if (out[w] != UNSET) return;
+    if (out[w] != UNSET || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_step_a, TY_CAP_ty_step_a);
+    thread TyFuel* fu = &tf;
     uint4 r = wrec[w];
     uint node = r.x, kid0 = r.y, nk = r.z, op = r.w;
     uint4 info = winfo[w];

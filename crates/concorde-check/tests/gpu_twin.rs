@@ -49,6 +49,10 @@ fn body(dir: std::path::PathBuf) {
         eprintln!("skipping the Metal backend: set CONCORDE_CHECK_GPU=1 (and CONCORDE_GPU_MAX_MS=100 for first runs)");
         return;
     }
+    if let Err(e) = concorde_gpu::safety::unbounded("the GPU type check") {
+        eprintln!("skipping the Metal backend: {e}");
+        return;
+    }
     let (gpu, rec) = run::run(&e, 1, 4000, 64, &|| Metal::new(&p.tcx, &st, true).expect("Metal backend"));
     println!("metal: {}", rec.report());
     let d = run::diff(&cpu.results, &gpu.results);

@@ -9,9 +9,12 @@ inline bool is_close_c(uint c) { return c == C_RPAREN || c == C_RBRACK || c == C
 
 // Position after the matching `>` of the `<` at p (generic argument lists contain no unbalanced `>` apart from the
 // `>` of `->`, which the classifier folded into a glued terminal). Returns p of the stopper on failure.
-inline uint skip_angles(device const uchar* cls, device const uint* tm, uint p, uint end) {
+// The scans here and in parse_split.metal charge every step to the unit's fuel `gf` (docs/GPU-SAFETY.md) and stop when
+// it is out: the pool is then empty, which fails the parse, so what they return no longer matters.
+inline uint skip_angles(device const uchar* cls, device const uint* tm, uint p, uint end, thread GpuFuel& gf) {
     uint depth = 0;
     for (;;) {
+        if (!fuel_take(gf)) return p;
         uint c = cls_at(cls, p, end);
         if (c == C_EOF || c == C_SEMI || is_close_c(c)) return p;
         if (c == C_LT) depth++;
@@ -22,17 +25,19 @@ inline uint skip_angles(device const uchar* cls, device const uint* tm, uint p, 
 }
 
 // End of a path starting at p: [`::`] seg (`::` seg | `::<..>`)* or a qualified `<..>::seg...`.
-inline uint path_end(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end) {
+inline uint path_end(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint p, uint end,
+                     thread GpuFuel& gf) {
     uint c = cls_at(cls, p, end);
-    if (c == C_LT) { p = skip_angles(cls, tm, p, end); if (cls_at(cls, p, end) != C_COLONCOLON) return p; p += 2; }
+    if (c == C_LT) { p = skip_angles(cls, tm, p, end, gf); if (cls_at(cls, p, end) != C_COLONCOLON) return p; p += 2; }
     else if (c == C_COLONCOLON) p += 2;
     for (;;) {
+        if (!fuel_take(gf)) return p;
         if (!in_set(sets, SETID_PATHSEG, cls_at(cls, p, end))) return p;
         p++;
         if (cls_at(cls, p, end) != C_COLONCOLON) return p;
         uint c2 = cls_at(cls, p + 2, end);
         if (c2 == C_LT) {
-            p = skip_angles(cls, tm, p + 2, end);
+            p = skip_angles(cls, tm, p + 2, end, gf);
             if (cls_at(cls, p, end) == C_COLONCOLON) { p += 2; continue; }
             return p;
         }
@@ -69,9 +74,11 @@ inline bool item_at(device const uchar* cls, threadgroup const uint* sets, uint 
 }
 
 // Statement classification (see X_STMT_KIND).
-inline uint stmt_kind(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos, uint end) {
+inline uint stmt_kind(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos, uint end,
+                      thread GpuFuel& gf) {
     uint p = pos;
     for (;;) {
+        if (!fuel_take(gf)) return 0;
         uint c = cls_at(cls, p, end);
         if (c == C_DOC_OUTER) { p++; continue; }
         if (c == C_HASH && cls_at(cls, p + 1, end) == C_LBRACK) { p = tm[p + 1] + 1; continue; }
@@ -85,7 +92,7 @@ inline uint stmt_kind(device const uchar* cls, device const uint* tm, threadgrou
     if (in_set(sets, SETID_PATHSEG, c0) || c0 == C_COLONCOLON) {
         uint c1 = cls_at(cls, p + 1, end);
         if (c1 == C_BANG || c1 == C_COLONCOLON || c0 == C_COLONCOLON) {
-            uint q = path_end(cls, tm, sets, p, end);
+            uint q = path_end(cls, tm, sets, p, end, gf);
             if (cls_at(cls, q, end) == C_BANG) {
                 uint d = cls_at(cls, q + 1, end);
                 if (in_set(sets, SETID_PATHSEG, d) || d == C_KW_TRY) return 2;   // `name! ident`: item macro
@@ -103,10 +110,10 @@ inline uint stmt_kind(device const uchar* cls, device const uint* tm, threadgrou
 
 // Path expression classification (see X_PATH_KIND).
 inline uint path_kind(device const uchar* cls, device const uint* tm, threadgroup const uint* sets, uint pos, uint end,
-                      uint ctx) {
+                      uint ctx, thread GpuFuel& gf) {
     uint c0 = cls_at(cls, pos, end), c1 = cls_at(cls, pos + 1, end);
     if (in_set(sets, SETID_PATHSEG, c0) && c1 != C_COLONCOLON && c1 != C_BANG && c1 != C_LBRACE) return 0;
-    uint q = path_end(cls, tm, sets, pos, end);
+    uint q = path_end(cls, tm, sets, pos, end, gf);
     uint c = cls_at(cls, q, end);
     if (c == C_BANG && is_open_c(cls_at(cls, q + 1, end))) return 1;
     if (c == C_LBRACE && (ctx & CTX_NOSTRUCT) == 0u) return 2;
@@ -114,17 +121,17 @@ inline uint path_kind(device const uchar* cls, device const uint* tm, threadgrou
 }
 
 inline bool lookahead(uint sub, uint setid, device const uchar* cls, device const uint* tm, threadgroup const uint* sets,
-                      uint pos, uint end, uint ctx, uint blkpos) {
+                      uint pos, uint end, uint ctx, uint blkpos, thread GpuFuel& gf) {
     uint c0 = cls_at(cls, pos, end);
     switch (sub) {
-        case X_AFTER_PATH: return in_set(sets, setid, cls_at(cls, path_end(cls, tm, sets, pos, end), end));
+        case X_AFTER_PATH: return in_set(sets, setid, cls_at(cls, path_end(cls, tm, sets, pos, end, gf), end));
         case X_RANGE: {
             uint p = pos;
             uint c = c0;
             if (c == C_MINUS) { p++; c = cls_at(cls, p, end); }
             if (c >= C_LIT_INT && c <= C_LIT_OTHER) p++;
             else if (c == C_LT || in_set(sets, SETID_PATHSEG, c)) {
-                uint q = path_end(cls, tm, sets, p, end);
+                uint q = path_end(cls, tm, sets, p, end, gf);
                 if (q == p) return false;
                 p = q;
             } else return false;
@@ -132,6 +139,7 @@ inline bool lookahead(uint sub, uint setid, device const uchar* cls, device cons
         }
         case X_PIPE: {
             for (uint p = pos; p < end;) {
+                if (!fuel_take(gf)) return false;
                 uint c = cls[p];
                 if (c == C_PIPE) return true;
                 if (c == C_COMMA || c == C_EQ || c == C_FATARROW || c == C_KW_IF || c == C_COLON || c == C_SEMI ||
@@ -144,7 +152,7 @@ inline bool lookahead(uint sub, uint setid, device const uchar* cls, device cons
         case X_ASSOC: {
             uint p = pos + 1;
             uint c = cls_at(cls, p, end);
-            if (c == C_LT) { p = skip_angles(cls, tm, p, end); c = cls_at(cls, p, end); }
+            if (c == C_LT) { p = skip_angles(cls, tm, p, end, gf); c = cls_at(cls, p, end); }
             return c == C_EQ || c == C_COLON;
         }
         case X_SELF_PARAM: {
@@ -167,12 +175,12 @@ inline bool lookahead(uint sub, uint setid, device const uchar* cls, device cons
         }
         case X_AFTER_FOR: {
             if (cls_at(cls, pos + 1, end) != C_LT) return false;
-            return in_set(sets, setid, cls_at(cls, skip_angles(cls, tm, pos + 1, end), end));
+            return in_set(sets, setid, cls_at(cls, skip_angles(cls, tm, pos + 1, end, gf), end));
         }
         case X_RANGE_RHS: return in_set(sets, setid, c0) && !((ctx & CTX_NOSTRUCT) != 0u && c0 == C_LBRACE);
         case X_BLKDONE: return pos == blkpos;
         case X_MACRO_PATH: {
-            uint q = path_end(cls, tm, sets, pos, end);
+            uint q = path_end(cls, tm, sets, pos, end, gf);
             return cls_at(cls, q, end) == C_BANG && is_open_c(cls_at(cls, q + 1, end));
         }
         case X_INLINE: return (ctx & CTX_INLINE) != 0u;

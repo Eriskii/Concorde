@@ -8,7 +8,7 @@
 //! steps per microsecond. A loop step of a kernel reads a few words near each other, which is at most one such load
 //! on the throughput side; on the latency side each crate states its own measured cost per step.
 
-/// The shader helper (`GpuFuel`, `fuel_begin`, `fuel_take`, `fuel_alive`, `fuel_drain`).
+/// The shader helper (`GpuFuel`, `fuel_begin`, `fuel_begin_chunk`, `fuel_take`, `fuel_alive`, `fuel_drain`).
 pub const FUEL_MSL: &str = include_str!("../shaders/fuel.metal");
 
 /// Steps a thread prepays from the pool at a time (`GPU_FUEL_CHUNK`).
@@ -27,6 +27,21 @@ pub const STEPS_PER_US: f64 = 3850.0;
 /// under, and the guard's error is at `CONCORDE_GPU_MAX_MS` (1,000 ms).
 pub const TARGET_MS: f64 = 50.0;
 
+/// The switch that lets kernels without a time bound run: `CONCORDE_GPU_UNBOUNDED=1`.
+pub const UNBOUNDED_ENV: &str = "CONCORDE_GPU_UNBOUNDED";
+
+/// `Ok` only with `CONCORDE_GPU_UNBOUNDED=1`. A GPU path whose kernels are not bounded in time yet (docs/GPU-SAFETY.md,
+/// "Unbounded paths") calls this before it builds a context, on top of its own switch, so nothing reaches those kernels
+/// without an opt-in that says what it is. `what` names the path in the error.
+pub fn unbounded(what: &str) -> Result<(), String> {
+    if std::env::var_os(UNBOUNDED_ENV).is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    Err(format!(
+        "{what}: its kernels are not bounded in GPU time (docs/GPU-SAFETY.md); set {UNBOUNDED_ENV}=1 to run them anyway"
+    ))
+}
+
 /// One dispatch's worst case in milliseconds: `threads` threads, each with `free` steps of its own and a cap of `cap`
 /// steps at `step_ns` each, sharing a pool of `pool` steps. The latency side is the longest thread; the throughput side
 /// every step the dispatch may take.
@@ -35,4 +50,29 @@ pub fn worst_ms(threads: u64, free: u64, cap: u64, pool: u64, step_ns: f64) -> f
     let throughput = steps as f64 / STEPS_PER_US / 1e3;
     let latency = cap as f64 * step_ns / 1e6;
     throughput.max(latency)
+}
+
+/// A command buffer's worst case in milliseconds when its dispatches run one after another: the longest thread of every
+/// dispatch in a row (`caps`: each dispatch's per-thread cap, in steps of `step_ns`), plus every step the buffer may
+/// take at the GPU's throughput: the free steps of all its threads together (`free`) and its pool (`pool`). With no free
+/// steps (`fuel_begin_chunk(pool, cap, 0, chunk)`), the pool alone bounds the throughput side, however many threads run.
+pub fn buffer_ms(caps: &[u64], free: u64, pool: u64, step_ns: f64) -> f64 {
+    let latency: f64 = caps.iter().map(|&c| c as f64 * step_ns / 1e6).sum();
+    latency + (free + pool) as f64 / STEPS_PER_US / 1e3
+}
+
+/// A second cost class, for branchy loops: an interpreter or a rule dispatcher whose threads take different paths
+/// through a large switch (`syn_parse`, the checker's rule and drain kernels, `exp_match`). Measured 2026-12-12: the
+/// parser's critical path on real input costs up to 461 ns per step (the header parse of all of rust-src, one unit
+/// scanning a whole file), `examples/branch_cost.rs` 360 ns per step of a switch over a dependent load, the checker's
+/// drain lanes 1.5 us per (heavier) step. Its throughput is `BRANCHY_DERATE` times below `STEPS_PER_US`: the parser's
+/// body passes over rust-src took 1.2k-1.5k steps per microsecond (2.6-3.2x below), the drain lanes 1.9x.
+pub const BRANCHY_STEP_NS: f64 = 500.0;
+pub const BRANCHY_DERATE: f64 = 4.0;
+
+/// `buffer_ms` for a command buffer of branchy loops: `BRANCHY_STEP_NS` per step of the longest threads, and the
+/// throughput side `BRANCHY_DERATE` times slower.
+pub fn branchy_buffer_ms(caps: &[u64], free: u64, pool: u64) -> f64 {
+    let latency: f64 = caps.iter().map(|&c| c as f64 * BRANCHY_STEP_NS / 1e6).sum();
+    latency + (free + pool) as f64 * BRANCHY_DERATE / STEPS_PER_US / 1e3
 }

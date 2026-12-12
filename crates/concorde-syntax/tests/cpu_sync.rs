@@ -2,9 +2,10 @@
 //! fails when one of them changes, as a reminder to port the change before the CPU path silently diverges (the
 //! exactness tests in `cpu_exact`, `cpu_bodies` and `cpu_errors` then confirm the port).
 //!
-//! After porting, update the hashes below with the ones the failure message prints. The command buffer's fuel pool
-//! (`ctl[CTL_POOL]`, `fuel_take` in `parse.metal` and `arena.metal`) has no CPU port: it only ends runaway work, which
-//! fails the parse, so it never changes a result the CPU must match; the unit budget (`isa::unit_fuel`) is ported.
+//! After porting, update the hashes below with the ones the failure message prints. The command buffer's fuel (the pool
+//! `ctl[CTL_POOL]` and the path budget `ctl[CTL_PATH]`: `fuel_take` in `parse.metal`, `parse_look.metal`,
+//! `parse_split.metal` and `arena.metal`) has no CPU port: it only ends runaway work, which fails the parse, so it never
+//! changes a result the CPU must match; the unit budget (`isa::unit_fuel`) is ported.
 //!
 //! | shader               | ported in |
 //! | -------------------- | --------- |
@@ -20,10 +21,10 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 const SHADERS: [(&str, &str, u64); 5] = [
-    ("parse.metal", include_str!("../shaders/parse.metal"), 0x8ddff6e2ea5e8f67),
-    ("parse_look.metal", include_str!("../shaders/parse_look.metal"), 0x08f8e6bf6acdbcc8),
-    ("parse_split.metal", include_str!("../shaders/parse_split.metal"), 0xc883b05478799d62),
-    ("arena.metal", include_str!("../shaders/arena.metal"), 0xe4d885b24782f33c),
+    ("parse.metal", include_str!("../shaders/parse.metal"), 0xc2197c7580bb5a66),
+    ("parse_look.metal", include_str!("../shaders/parse_look.metal"), 0x27e8b9f1f925fdfb),
+    ("parse_split.metal", include_str!("../shaders/parse_split.metal"), 0x38b65523573ed84c),
+    ("arena.metal", include_str!("../shaders/arena.metal"), 0x7f81f73effbc3345),
     ("tokens.metal", include_str!("../shaders/tokens.metal"), 0xab8e7c42339ca97a),
 ];
 

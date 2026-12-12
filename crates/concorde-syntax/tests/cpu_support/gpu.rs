@@ -61,16 +61,31 @@ impl Gpu {
             src.extend_from_slice(f);
             file_start.push(src.len() as u32);
         }
-        let buf = self.ctx.upload_slice(&src).unwrap();
-        let (out, _) = self.lexer.lex_blocking(&self.ctx, &buf, &file_start).unwrap();
-        self.read_back(&out, file_start)
+        self.lex_bytes(&src, file_start)
     }
 
     /// Lexes files from disk (one shared buffer, as the driver does).
     pub fn lex_paths(&self, paths: &[PathBuf]) -> Host {
         let loaded = self.ctx.load_files(paths, 4).unwrap();
-        let (out, _) = self.lexer.lex_blocking(&self.ctx, &loaded.bytes, &loaded.file_start).unwrap();
-        self.read_back(&out, loaded.file_start)
+        self.lex_bytes(loaded.bytes.as_slice(), loaded.file_start)
+    }
+
+    /// The GPU lexer with `CONCORDE_GPU_UNBOUNDED=1` (it is not bounded in time, docs/GPU-SAFETY.md), else the CPU
+    /// lexer, its twin (the same tokens and symbol ids).
+    fn lex_bytes(&self, src: &[u8], file_start: Vec<u32>) -> Host {
+        if concorde_gpu::safety::unbounded("the GPU lexer").is_ok() {
+            let buf = self.ctx.upload_slice(src).unwrap();
+            let (out, _) = self.lexer.lex_blocking(&self.ctx, &buf, &file_start).unwrap();
+            return self.read_back(&out, file_start);
+        }
+        let out = concorde_lex::cpu::CpuLexer::new(8).lex_blocking(src, &file_start).unwrap();
+        Host {
+            kind: out.kind().to_vec(),
+            flags: out.flags().to_vec(),
+            lo: out.lo().to_vec(),
+            aux: out.aux().to_vec(),
+            file_start,
+        }
     }
 
     /// Uploads `h` and runs the token-tree stage; header and body passes run on the session.

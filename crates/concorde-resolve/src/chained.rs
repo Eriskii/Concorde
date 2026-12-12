@@ -5,7 +5,8 @@
 //! paths pass. Each returns a handle to `finish` (wait and check, as the synchronous versions do) or `abandon`.
 
 use crate::bodies::{BodyCount, BodyRes, CountBufs, PathsBegun, chunk, encode_count};
-use crate::consts::{bst, slot};
+use crate::bound::{self, Bound};
+use crate::consts::{bst, cap, pool, slot, st};
 use crate::input::{ArenaView, Hygiene};
 use crate::rounds::bind_tab;
 use crate::tables::Resolved;
@@ -33,7 +34,7 @@ impl Resolved {
         let bout = ctx.alloc_buffer::<[u32; 4]>((cap + nb).max(1))?;
         if nb == 0 {
             let (counts, cstat) = (ctx.alloc_zeroed::<u32>(2)?, ctx.alloc_zeroed::<u32>(1)?);
-            return Ok(HeadsBegun { pending: None, bodies: vec![], counts, bout, cstat, cap, t0 });
+            return Ok(HeadsBegun { pending: None, bodies: vec![], counts, bout, cstat, cap, t0, pools: None });
         }
         let (tok_ctx, ctx_crate) = match hyg {
             Some(h) => (h.tok_ctx, h.ctx_crate),
@@ -44,9 +45,20 @@ impl Resolved {
         params.out_cap = cap as u32;
         params.has_hyg = hyg.is_some() as u32;
         params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
+        // The status words the tables are bound with, copied, with the paths' and the merge's pool.
+        let (stat, path_pool) = self.status_with_pool(ctx, pool::HEAD_PATHS)?;
+        params.pool = st::POOL0 as u32;
         let pbuf = ctx.upload_slice(std::slice::from_ref(&params))?;
         let batch = ctx.begin_batch()?;
-        let CountBufs { leaves, counts, cstat } = encode_count(ctx, &batch, arena, bodies, Some(flags))?;
+        let CountBufs { leaves, counts, cstat, bound: count_bound, pool: count_pool } =
+            encode_count(ctx, &batch, arena, bodies, Some(flags), self.limits.pool_max)?;
+        // One command buffer: the counting pass, the paths and the merge in a row, and both pools.
+        let mut b = count_bound;
+        b.name = "header pass";
+        b.cap(cap::HEAD_PATHS);
+        b.cap(cap::MERGE);
+        b.pool(path_pool as u64);
+        b.check()?;
         // `Params::n_defs`: the resolver's def count, known on the GPU only.
         batch.bind_pipeline(ctx.pipeline("ops_copy_u32"));
         batch.set_buffer_offset(0, &self.counts, slot::DEFS * 4);
@@ -55,6 +67,7 @@ impl Resolved {
         batch.dispatch_threads(1, 1);
         batch.bind_pipeline(ctx.pipeline("res_head_paths"));
         bind_tab(&batch, self);
+        batch.set_buffer(16, &stat);
         batch.set_buffer(17, arena.head);
         batch.set_buffer(18, arena.parent);
         batch.set_buffer(19, arena.size);
@@ -71,11 +84,12 @@ impl Resolved {
         batch.set_buffer(30, ctx_crate);
         batch.dispatch_threads(nb, 32);
         // The record count is the scanned total at `counts[nb]`.
-        self.bind_merge(ctx, &batch, arena, &bout);
+        self.bind_merge(ctx, &batch, arena, &bout, (&stat, st::POOL0));
         batch.set_buffer_offset(6, &counts, nb * 4);
         batch.dispatch_threads(cap, 64);
         let pending = Some(batch.commit());
-        Ok(HeadsBegun { pending, bodies: bodies.to_vec(), counts, bout, cstat, cap, t0 })
+        let pools = Some((b, count_pool, path_pool, stat));
+        Ok(HeadsBegun { pending, bodies: bodies.to_vec(), counts, bout, cstat, cap, t0, pools })
     }
 
     /// Every body's paths (`resolve_bodies` without the merge), for a caller that waits later (`BodiesBegun::finish`):
@@ -110,7 +124,11 @@ impl Resolved {
         if bodies.is_empty() || bodies.len() > chunk() {
             return Ok(None);
         }
-        Resolved::count_begin(ctx, arena, bodies, None).map(Some)
+        // One part (`bodies::parts`): more nodes than that go through `resolve_bodies`.
+        if crate::bodies::parts(bodies, arena.size.as_slice(), usize::MAX).len() > 1 {
+            return Ok(None);
+        }
+        Resolved::count_begin(ctx, arena, bodies, None, u64::MAX).map(Some)
     }
 }
 
@@ -126,6 +144,8 @@ pub struct HeadsBegun {
     cstat: GpuBuffer<u32>,
     cap: usize,
     t0: Instant,
+    /// The command buffer's worst case, its two pools (`cstat[1]`, `st::POOL0` of the status copy) and that copy.
+    pools: Option<(Bound, u32, u32, GpuBuffer<u32>)>,
 }
 
 impl HeadsBegun {
@@ -135,6 +155,14 @@ impl HeadsBegun {
         let mut out = BodyRes { bodies: self.bodies, off: vec![0], ..Default::default() };
         let Some(p) = self.pending else { return Ok(out) };
         out.gpu_ms.push(p.wait()?);
+        if let Some((b, count_pool, path_pool, stat)) = &self.pools {
+            let used = bound::spent(b.name, "cstat", *count_pool, self.cstat.as_slice()[1])?
+                + bound::spent(b.name, "status", *path_pool, stat.as_slice()[st::POOL0])?;
+            out.fuel.push((b.name, used, b.pool, b.ms()));
+            if bound::stats_on() {
+                bound::print(&out.fuel);
+            }
+        }
         let c = self.counts.as_slice();
         let n_recs = c[nb] as usize;
         if n_recs > self.cap {
@@ -182,7 +210,7 @@ impl BodiesBegun {
     /// `body_count_begin`, or its errors.
     pub fn finish(self, bodies: &[u32]) -> Result<BodyRes, String> {
         assert_eq!(bodies.len(), self.paths.nb, "body_paths_begin: other bodies");
-        let ((recs, off, status, cf), gpu_ms) = self.paths.wait()?;
+        let ((recs, off, status, cf), gpu_ms, fuel) = self.paths.wait()?;
         let out = BodyRes {
             bodies: bodies.to_vec(),
             recs,
@@ -190,6 +218,7 @@ impl BodiesBegun {
             status,
             gpu_ms,
             wall_ms: self.t0.elapsed().as_secs_f64() * 1e3,
+            fuel,
         };
         out.check(cf)?;
         Ok(out)

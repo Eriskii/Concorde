@@ -44,7 +44,7 @@ kernel void ty_param_fin(
 
 inline uint push_params(
     device const uint* head, device const uint* size, device const uint* pout, device uint* row,
-    uint owner, uint count, device atomic_uint* fu
+    uint owner, uint count, thread TyFuel* fu
 ) {
     uint g = find_child(head, size, owner, K_GENERICS, fu);
     if (g == NONE) return count;
@@ -74,10 +74,12 @@ kernel void ty_ident_req(
     device uint* lsc         [[buffer(7)]],
     device atomic_uint* status [[buffer(8)]],
     constant uint& n         [[buffer(9)]],
-    device atomic_uint* fu   [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint o [[thread_position_in_grid]]
 ) {
-    if (o >= n) return;
+    if (o >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_ident_req, TY_CAP_ty_ident_req);
+    thread TyFuel* fu = &tf;
     uint node = olist[o];
     device uint* row = lsc + o * LK;
     uint4 gi = ginfo[node];

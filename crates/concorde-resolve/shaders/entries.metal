@@ -25,6 +25,7 @@ kernel void res_ent_items(
     constant Params&    P        [[buffer(19)]],
     device atomic_uint* status   [[buffer(20)]],
     device uint4*       dyn_ext  [[buffer(21)]],
+    device atomic_uint* pool     [[buffer(22)]],
     constant uint&      n        [[buffer(BUF_N)]],
     uint k [[thread_position_in_grid]]
 ) {
@@ -32,6 +33,8 @@ kernel void res_ent_items(
     uint f = iflags[k];
     uint nent = (f >> IF_NENT_SHIFT) & 3u;
     if ((f & IF_DEF) == 0u || nent == 0u) return;
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_ENT_ITEMS);
     Arena a = { head, parent, size, head, payload };
     uint d = s_def[k];
     uint e = s_ent[k];
@@ -55,7 +58,7 @@ kernel void res_ent_items(
         case DK_MACRO: ns0 = NS_MACRO; break;
         case DK_EXTERN_CRATE: {
             uint src = payload[node];                 // the crate's own name (the alias is the binding name)
-            uint target = (src == SYM_SELF_LOWER) ? crate : ext_lookup(ext_key, ext_val, P.n_ext, crate, src);
+            uint target = (src == SYM_SELF_LOWER) ? crate : ext_lookup(ext_key, ext_val, P.n_ext, crate, src, ovf);
             uint rd = (target == NONE) ? NONE : croot_def[target];
             if (target != NONE && d0[par].w == NONE) {
                 // An `extern crate` in the crate root also joins the extern prelude.
@@ -93,7 +96,6 @@ kernel void res_ent_items(
         // The constructor of a tuple or unit struct / variant: its visibility is the least visible of the item's and
         // its fields' (non_exhaustive structs: crate-local).
         uint cv = vis;
-        uint ovf = 0;
         if (kd == DK_STRUCT) {
             uint fields = find_child(a, node, K_FIELDS, ovf);
             if (fields != NONE) {
@@ -101,19 +103,19 @@ kernel void res_ent_items(
                 uint end = fields + a.size[fields];
                 uint f = 0u;
                 for (uint c = fields + 1; c < end; c += a.size[c]) {
-                    if (++f > FUEL_KIDS) { ovf |= OVF_FUEL; break; }
+                    if (!rtake(ovf, ++f > FUEL_KIDS)) break;
                     if (kind_of(a.head[c]) != K_FIELD) continue;
                     if (P.has_dead != 0u && dead[c] != 0u) continue;
                     cv = vis_min(cinfo, cv, node_vis(a, cinfo, croot, c, module, ovf), ovf);
                 }
             }
-            if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
             if ((def_attrs_of(info) & DA_NON_EXHAUSTIVE) != 0u && cv == PUBLIC) cv = croot[crate];
         }
         ekey[e + 1u] = ent_key(cont, NS_VALUE, name, P.sym_bits);
         eval[e + 1u] = res0;
         evis[e + 1u] = cv;
     }
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
 }
 
 // After the sort: entries in sorted order (value, visibility), the sorted position of every original entry, the
@@ -159,17 +161,21 @@ kernel void res_synth_entries(
     device uint*        evis       [[buffer(8)]],
     device uint*        counts     [[buffer(9)]],
     constant Params&    P          [[buffer(10)]],
+    device atomic_uint* pool       [[buffer(11)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid != 0u) return;
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_SYNTH);
     uint e = counts[SLOT_ENTRIES];
     for (uint c = 0; c < P.n_crates; c++) {
+        if (!rtake(ovf, false)) break;
         uint flags = crates[c].w;
         bool no_core = (flags & 256u) != 0u, no_std = (flags & 512u) != 0u;
         if (no_core) continue;
         uint name = no_std ? wk_inject[0] : wk_inject[1];
         if (name == NONE) continue;
-        uint target = ext_lookup(ext_key, ext_val, P.n_ext, c, name);
+        uint target = ext_lookup(ext_key, ext_val, P.n_ext, c, name, ovf);
         if (target == NONE || e >= P.entries_cap) continue;
         ekey[e] = ent_key(croot[c], NS_TYPE, name, P.sym_bits);
         eval[e] = res_make(RC_DEF, croot_def[target]);

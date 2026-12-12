@@ -11,6 +11,9 @@ fn summary(l: &Lexed) -> Vec<(TokenKind, u8, u32, u32, u32)> {
 
 #[test]
 fn symbol_ids_follow_first_occurrence() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let l = lex_files(&[b"zeta fn alpha zeta 'beta beta 1u8 2u8 3zz alpha r#fn self"]);
     let aux: Vec<u32> = l.toks.iter().map(|t| t.aux).collect();
     let f = sym::FIRST_DYNAMIC;
@@ -41,6 +44,9 @@ fn same_output_for_every_chunk_size() {
 
 #[test]
 fn degenerate_inputs() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let l = lex_files(&[]);
     assert_eq!(l.toks.len(), 0);
     let l = lex_files(&[b""]);
@@ -71,6 +77,9 @@ fn many_chunks_cross_a_long_line() {
 
 #[test]
 fn symbol_table_overflow_is_reported() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     let src: String = (0..3600).map(|i| format!("a{i} ")).collect();
     let l = {
         // `lex_files` unwraps `check()`; do the lexing by hand here.
@@ -88,6 +97,9 @@ fn symbol_table_overflow_is_reported() {
 
 #[test]
 fn token_overflow_is_reported_and_blocking_lex_retries() {
+    if common::gpu_lexer_gated() {
+        return;
+    }
     // Dense input: one token per byte, far over the default capacity of one token per four bytes.
     let src = ";".repeat(50_000);
     let err = common::with_gpu(2048, |ctx, lexer| {

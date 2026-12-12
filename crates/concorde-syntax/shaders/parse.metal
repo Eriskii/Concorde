@@ -78,12 +78,15 @@ kernel void syn_parse(
     ulong win = 0; uint wbase = 0xFFFFFFF8u;
     uint fail = 0, fail_pos = 0;
     bool halt = false;
-    // Fuel (docs/GPU-SAFETY.md): the unit's own budget, as the CPU twin's (`isa::unit_fuel`), and beyond its free
-    // steps the command buffer's pool; a unit that runs out empties the pool, and a unit that starts after that stops
-    // at once. Either fails the parse.
+    // Fuel (docs/GPU-SAFETY.md): the unit's own budget, as the CPU twin's (`isa::unit_fuel`), and the command
+    // buffer's `gf`, charged by every instruction and every step of the scans an instruction makes. Its cap is what is
+    // left of the buffer's path budget (PATH_MAX steps for the longest unit of each level in a row; `syn_parse_plan`
+    // adds them up), its steps beyond UNIT_FUEL_FREE come from the pool. Running out of either empties the pool, which
+    // fails the parse, and a unit that starts after that stops at once.
     uint fuel0 = UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * min(end - pos, (UNIT_FUEL_MAX - UNIT_FUEL_BASE) / UNIT_FUEL_PER_TOKEN);
     uint fuel = fuel0;
-    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], 0xFFFFFFFFu, UNIT_FUEL_FREE);
+    uint path_cap = PATH_MAX - min(atomic_load_explicit(&ctl[CTL_PATH], memory_order_relaxed), PATH_MAX);
+    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], path_cap, UNIT_FUEL_FREE);
     if (!fuel_alive(&ctl[CTL_POOL])) { fail = ERR_FUEL | pc; fail_pos = pos; halt = true; }
     while (!halt) {
         if (fuel-- == 0) { fail = ERR_FUEL | pc; fail_pos = pos; fuel_drain(gf); break; }
@@ -180,6 +183,7 @@ kernel void syn_parse(
             case OP_SKIPX: {
                 uint p = pos, ang = 0;
                 while (p < end) {
+                    if (!fuel_take(gf)) break;
                     uint c = cls[p];
                     if (is_open_c(c)) { p = tm[p] + 1; continue; }
                     if (is_close_c(c)) break;
@@ -195,6 +199,7 @@ kernel void syn_parse(
             }
             case OP_SKIPSET: {
                 while (pos < end) {
+                    if (!fuel_take(gf)) break;
                     uint c = cls[pos];
                     if (!in_set(sets, a, c)) break;
                     pos += glue(c);
@@ -224,7 +229,7 @@ kernel void syn_parse(
             }
             case OP_ERR: FAIL(pc)
             case OP_IFX: {
-                bool ok = lookahead(a, b, cls, tm, sets, pos, end, ctx, blkpos);
+                bool ok = lookahead(a, b, cls, tm, sets, pos, end, ctx, blkpos, gf);
                 pc = (ok != ((c3 & 1u) != 0)) ? t : pc + 1;
                 break;
             }
@@ -233,6 +238,7 @@ kernel void syn_parse(
                 uint cs = pos, p = pos;
                 bool any = false, prev_sep = false;
                 while (p < end) {
+                    if (!fuel_take(gf)) break;
                     uint c = cls[p];
                     if (prev_sep && p - cs >= P.chunk && in_set(sets, SETID_ITEM_START, c)) {
                         uint q = atomic_fetch_add_explicit(&ctl[CTL_QTAIL], 1u, memory_order_relaxed);
@@ -254,15 +260,15 @@ kernel void syn_parse(
                 if (a == 4u) {
                     bool ovf = false;
                     uint cuts = 0;
-                    uint chain_end = scan_else_chain(cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, false, ovf, cuts);
+                    uint chain_end = scan_else_chain(cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, false, ovf, cuts, gf);
                     if (chain_end - pos < P.split_big || cuts == 0u) { pc++; break; }
-                    scan_else_chain(cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, true, ovf, cuts);
+                    scan_else_chain(cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, true, ovf, cuts, gf);
                     if (ovf) FAIL(ERR_QUEUE)
                     pos = chain_end; pc = t; break;
                 }
                 if (end - pos < P.split_big) { pc++; break; }
                 bool ovf = false;
-                uint n = scan_cuts(a, cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, false, ovf);
+                uint n = scan_cuts(a, cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, false, ovf, gf);
                 if (n == 0u || n == SPLIT_ABORT) {
                     // A nested block without safe cuts still becomes a unit of its own (the unit's own block does not).
                     if (a == 0u && (ctx & CTX_TOP) == 0u) {
@@ -271,14 +277,14 @@ kernel void syn_parse(
                     }
                     pc++; break;
                 }
-                scan_cuts(a, cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, true, ovf);
+                scan_cuts(a, cls, tm, sets, pos, end, par, P.chunk, uq, ctl, P.unit_cap, true, ovf, gf);
                 if (ovf) FAIL(ERR_QUEUE)
                 pos = end; pc = t; break;
             }
             case OP_SWITCH: case OP_SWITCHX: {
                 uint v = op == OP_SWITCH ? cls_w(cls, win, wbase, pos, end)
-                         : (b == X_STMT_KIND ? stmt_kind(cls, tm, sets, pos, end)
-                            : (b == X_PATH_KIND ? path_kind(cls, tm, sets, pos, end, ctx) : 0u));
+                         : (b == X_STMT_KIND ? stmt_kind(cls, tm, sets, pos, end, gf)
+                            : (b == X_PATH_KIND ? path_kind(cls, tm, sets, pos, end, ctx, gf) : 0u));
                 uint np = tg_jt[(a << 7) + v];
                 if (np == JT_RET) {
                     if (sp == 0) { halt = true; break; }
@@ -296,6 +302,7 @@ kernel void syn_parse(
                 if (ok) {
                     nseg = 1; p++;
                     while (cls_at(cls, p, end) == C_COLONCOLON) {
+                        if (!fuel_take(gf)) { ok = false; break; }
                         if (!in_set(sets, SETID_PATHSEG, cls_at(cls, p + 2, end))) { ok = false; break; }
                         nseg++; p += 3;
                     }
@@ -355,6 +362,8 @@ kernel void syn_parse(
         }
     }
     for (uint k = 0; k < cleft; k++) p_head[cbase + k] = 0;
+    // The steps this unit took against the path budget (the longest unit of the level counts).
+    atomic_fetch_max_explicit(&ctl[CTL_LVLMAX], path_cap - (gf.left + gf.run), memory_order_relaxed);
     uerr[idx] = uint2(fail != 0 ? fail_pos : NONE, fail);
     ustat[idx] = uint2(fuel0 - fuel, maxsp);
 }

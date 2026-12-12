@@ -1,16 +1,24 @@
 //! The T1 pipeline: preparation (W nodes, generics, kids), the generics stage (parameter types and identity argument
 //! lists), and the lowering rounds. Everything is encoded into command buffers with GPU-resident counts; the host
 //! only decides capacities and whether to run more rounds.
+//!
+//! The command buffers are cut so that each one's worst case stays within `safety::TARGET_MS` (`fuel.rs`): the
+//! preparation; the instances and the generics stage; the lowering rounds, `fuel::rounds_per_buffer()` per buffer;
+//! the predicates; the impl index and the count of W nodes without a result. They are committed one behind the other
+//! (`submit.rs`); the host waits for all of them only to decide whether the rounds have converged.
+//! `lower_headers_begin` commits the first batch of them and returns, for a caller that queues more work behind them
+//! (`concorde-front`'s chain).
 
 use crate::consts::NONE;
-use crate::fuel::BUF as FUEL;
+use crate::fuel;
 use crate::gpu::{Launch, TG};
 use crate::input::TyInput;
 use crate::interner::Caps;
 use crate::reserve::{Reserve, TyAlloc};
-use crate::rounds::encode_rounds;
+use crate::rounds::{encode_rounds, encode_unset};
+use crate::submit::Submit;
 use crate::tables::{Limits, Lowered};
-use concorde_gpu::{CommandBatch, Len, MetalContext, PendingBatch, compact, ops, scan};
+use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, compact, ops, scan};
 use concorde_resolve::consts::slot;
 use std::time::Instant;
 
@@ -23,9 +31,11 @@ struct PrepParams {
     pad: [u32; 2],
 }
 
-/// Rounds of the lowering fixpoint per command buffer (std's graph needs 14 to 16; a second buffer costs ~3 ms).
+/// Rounds of the lowering fixpoint per batch (std's graph needs 14 to 16; a second batch costs ~3 ms), followed by the
+/// predicates and the impl index; `CONCORDE_TY_ROUNDS` sets another count, at most `MAX_ROUNDS`.
 pub const ROUNDS: usize = 16;
-/// Maximum command buffers of lowering rounds (each `ROUNDS` long) before giving up.
+const MAX_ROUNDS: usize = 64;
+/// Maximum batches of lowering rounds (each `ROUNDS` long) before giving up.
 const MAX_BATCHES: usize = 4;
 /// Rounds of alias instantiation (uses of aliases with parameters inside alias bodies nest this deep).
 pub const INST_ROUNDS: usize = 3;
@@ -73,8 +83,9 @@ fn lower_from(
     Err("lowering tables still overflow after 4 retries".into())
 }
 
-/// Whether a finished run fits its tables (`false`: run again with larger ones); an error if a loop ran out of fuel
-/// (not an overflow: no retry, the stage fails).
+/// Whether a finished run fits its tables (`false`: run again with larger ones); an error if a loop or a command
+/// buffer ran out of fuel (not an overflow: no retry, the stage fails; a retry's bigger tables change only thread
+/// counts, which the per-buffer bounds do not depend on).
 fn verdict(l: &Lowered, lim: Limits) -> Result<bool, String> {
     crate::fuel::check(l.interner.fuel.as_slice())?;
     let st = l.status.as_slice()[0] | l.interner.status();
@@ -93,39 +104,35 @@ fn verdict(l: &Lowered, lim: Limits) -> Result<bool, String> {
     Ok(st == 0)
 }
 
-/// `lower_headers_reserved` with its first command buffer committed and not waited for, for a caller that commits it
-/// right behind the resolver's (`concorde-front`): nothing in it is read back on the host before it runs, the
-/// resolver's counts are read on the GPU.
+/// `lower_headers_reserved` with its first batch of command buffers (the preparation, the instances, the first
+/// lowering rounds, the predicates and the impl index) committed and not waited for, for a caller that commits more
+/// right behind them (`concorde-front`): nothing in them is read back on the host before they run, the resolver's
+/// counts are read on the GPU.
 #[must_use = "a begun lowering must be finished (or abandoned) before its tables are read"]
 pub struct LowerBegun {
     l: Lowered,
-    pending: PendingBatch,
-    t0: Instant,
+    run: Run,
     lim: Limits,
     caps: Caps,
 }
 
-/// Allocates the tables from `reserve`, encodes the preparation and the first lowering rounds and commits them.
+/// Allocates the tables from `reserve`, encodes the first batch of command buffers and commits them.
 pub fn lower_headers_begin(ctx: &MetalContext, input: &TyInput, reserve: Reserve) -> Result<LowerBegun, String> {
     let (lim, caps) = (Limits::for_nodes(input.n_nodes), Caps::for_nodes(input.n_nodes));
     let mut al = reserve.into_alloc(ctx);
-    let (mut l, batch) = encode_first(ctx, input, lim, caps, &mut al)?;
+    let (mut l, run) = begin_run(ctx, input, lim, caps, &mut al)?;
     if let TyAlloc::Reserved { misses, .. } = al {
         l.stats.reserve_misses = misses;
     }
-    let t0 = Instant::now();
-    let pending = encode_more(ctx, batch, input, &mut l)?.commit();
-    Ok(LowerBegun { l, pending, t0, lim, caps })
+    Ok(LowerBegun { l, run, lim, caps })
 }
 
 impl LowerBegun {
-    /// Waits for the first command buffer and does the rest of `lower_headers` (more rounds, a retry with larger
-    /// tables) on `input`, which must read the same buffers as the one `lower_headers_begin` was given.
+    /// Waits for the first batch and does the rest of `lower_headers` (more rounds, a retry with larger tables) on
+    /// `input`, which must read the same buffers as the one `lower_headers_begin` was given.
     pub fn finish(self, ctx: &MetalContext, input: &TyInput) -> Result<Lowered, String> {
-        let LowerBegun { mut l, pending, t0, lim, caps } = self;
-        l.stats.gpu_ms.push(pending.wait()?);
-        l.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        let l = run_more(ctx, input, l, t0)?;
+        let LowerBegun { l, run, lim, caps } = self;
+        let l = finish_run(ctx, input, l, run)?;
         if verdict(&l, lim)? {
             return Ok(l);
         }
@@ -134,12 +141,12 @@ impl LowerBegun {
 
     /// Waits for what was committed, for a caller that fails or drops the results.
     pub fn abandon(self) {
-        let _ = self.pending.wait();
+        drop(self.run);
     }
 
-    /// The status words, which the last dispatch of the command buffer writes (`ty_unset_count`): a later command
-    /// buffer that reads them starts after this one.
-    pub fn status(&self) -> &concorde_gpu::GpuBuffer<u32> {
+    /// The status words, which the last dispatch of the batch writes (`ty_unset_count`): a later command buffer that
+    /// reads them starts after the batch.
+    pub fn status(&self) -> &GpuBuffer<u32> {
         &self.l.status
     }
 }
@@ -162,22 +169,30 @@ fn run_in(
     caps: Caps,
     al: &mut TyAlloc<'_>,
 ) -> Result<Lowered, String> {
-    let (mut l, batch) = encode_first(ctx, input, lim, caps, al)?;
-    let t0 = Instant::now();
-    let batch = encode_more(ctx, batch, input, &mut l)?;
-    l.stats.gpu_ms.push(batch.commit_and_wait()?);
-    l.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-    run_more(ctx, input, l, t0)
+    let (l, run) = begin_run(ctx, input, lim, caps, al)?;
+    finish_run(ctx, input, l, run)
 }
 
-/// The tables and the first command buffer, with the preparation encoded (and, with `CONCORDE_TY_DEBUG`, run).
-fn encode_first(
+/// A run's command buffers in flight and what `finish_run` needs to go on.
+struct Run {
+    sub: Submit,
+    t0: Instant,
+    alloc_ms: f64,
+    encode_ms: f64,
+    rounds: usize,
+    batches: usize,
+    rounds_encode_ms: Vec<f64>,
+}
+
+/// The tables, then the first batch of command buffers committed back to back: the preparation, the instances and
+/// the generics stage, `rounds` lowering rounds, the predicates and the impl index.
+fn begin_run(
     ctx: &MetalContext,
     input: &TyInput,
     lim: Limits,
     caps: Caps,
     al: &mut TyAlloc<'_>,
-) -> Result<(Lowered, CommandBatch), String> {
+) -> Result<(Lowered, Run), String> {
     let t_enc = Instant::now();
     let n = input.n_nodes;
     let mut l = crate::reserve::tables(al, n, input.res.limits.defs, lim, caps)?;
@@ -188,8 +203,10 @@ fn encode_first(
     let dummy = ctx.alloc_zeroed::<u32>(4)?;
     let dead = input.dead.unwrap_or(&dummy);
     let pp = PrepParams { has_dead: input.dead.is_some() as u32, n_nodes: n as u32, pad: [0; 2] };
-    let fu = &l.interner.fuel;
-    let mut b = ctx.begin_batch()?;
+    let mut sub = Submit::new();
+    let it = &l.interner;
+    // ---- command buffer 1: preparation ----
+    let b = sub.begin(ctx, it)?;
     {
         l.interner.encode_init(ctx, &b)?;
         ops::encode_fill_u32(ctx, &b, &l.wpos, n, NONE)?;
@@ -221,7 +238,7 @@ fn encode_first(
             b.set_buffer(7, &l.abits);
             b.set_buffer(8, &l.lang_tok);
             b.set_bytes(9, &(n as u32));
-            b.set_buffer(FUEL, fu);
+            it.bind_fuel(b, "ty_attrs");
         });
         thr(ctx, &b, "ty_gen_info", n, |b| {
             b.set_buffer(0, a.head);
@@ -230,7 +247,7 @@ fn encode_first(
             b.set_buffer(3, &l.ginfo);
             b.set_buffer(4, &l.pidx);
             b.set_bytes(5, &pp);
-            b.set_buffer(FUEL, fu);
+            it.bind_fuel(b, "ty_gen_info");
         });
         // ---- W nodes, parameter nodes, owner nodes ----
         let wflag = ctx.scratch::<u32>(&b, n)?;
@@ -245,7 +262,7 @@ fn encode_first(
             b.set_buffer(5, &pflag);
             b.set_buffer(6, &oflag);
             b.set_bytes(7, &pp);
-            b.set_buffer(FUEL, fu);
+            it.bind_fuel(b, "ty_classify");
         });
         compact::encode_select_indices(ctx, &b, &wflag, &l.wlist, &l.cw, n)?;
         compact::encode_select_indices(ctx, &b, &pflag, &l.plist, &l.cp, n)?;
@@ -266,7 +283,7 @@ fn encode_first(
             b.set_buffer(3, a.size);
             b.set_buffer(4, &l.wpos);
             b.set_buffer(5, &l.wrec);
-            b.set_buffer(FUEL, fu);
+            it.bind_fuel(b, "ty_wscatter");
         });
         // ---- kids ----
         let (kcount, koff) = (&l.kcount, &l.koff);
@@ -287,10 +304,10 @@ fn encode_first(
             b.set_buffer(12, &r.d1);
             b.set_buffer(13, &r.d0);
             b.set_bytes(14, &sb);
-            b.set_buffer(FUEL, fu);
         };
         wl.run(ctx, &b, "ty_kids_count", 18, |b| {
             bind_kids(b);
+            it.bind_fuel(b, "ty_kids_count");
             b.set_buffer(15, &l.wrec);
             b.set_buffer(16, &l.winfo);
             b.set_buffer(17, kcount);
@@ -304,6 +321,7 @@ fn encode_first(
         });
         wl.run(ctx, &b, "ty_kids_emit", 18, |b| {
             bind_kids(b);
+            it.bind_fuel(b, "ty_kids_emit");
             b.set_buffer(15, &l.wrec);
             b.set_buffer(16, koff);
             b.set_buffer(17, &l.wkids);
@@ -327,8 +345,13 @@ fn encode_first(
             b.set_buffer(11, tk.src);
             b.set_buffer(12, &l.wleaf);
             b.set_buffer(14, &l.abits);
-            b.set_buffer(FUEL, fu);
+            it.bind_fuel(b, "ty_leaf_info");
         });
+    }
+    sub.commit(it, b)?;
+    // ---- command buffer 2: instances and the generics stage ----
+    let b = sub.begin(ctx, it)?;
+    {
         // ---- instances: copies of alias bodies and of defaults per use (a few rounds for nested uses) ----
         thr(ctx, &b, "ty_inst_init", 1, |b| {
             b.set_buffer(0, &l.cw);
@@ -357,10 +380,10 @@ fn encode_first(
                 b.set_buffer(9, &l.winfo);
                 b.set_buffer(10, &l.inst_st);
                 b.set_buffer(25, a.parent);
-                b.set_buffer(FUEL, fu);
             };
             al.run(ctx, &b, "ty_inst_size", 14, |b| {
                 bind_inst(b);
+                it.bind_fuel(b, "ty_inst_size");
                 b.set_buffer(11, &isz);
                 b.set_buffer(12, &ik);
                 b.set_buffer(13, &l.cw);
@@ -369,6 +392,7 @@ fn encode_first(
             scan::encode_scan_u32_total(ctx, &b, &ik, &ioff_k, &tk_, all)?;
             al.run(ctx, &b, "ty_inst_copy", 25, |b| {
                 bind_inst(b);
+                it.bind_fuel(b, "ty_inst_copy");
                 b.set_buffer(11, &ioff_s);
                 b.set_buffer(12, &ioff_k);
                 b.set_buffer(13, &l.cw);
@@ -437,7 +461,7 @@ fn encode_first(
                 b.set_buffer(6, &lreq);
                 b.set_buffer(7, &lsc);
                 b.set_buffer(8, &l.status);
-                b.set_buffer(FUEL, fu);
+                it.bind_fuel(b, "ty_ident_req");
             });
             l.interner.encode_lists(ctx, &b, &lsc, &lreq, &lres, no)?;
             ol.run(ctx, &b, "ty_ident_fin", 3, |b| {
@@ -448,47 +472,79 @@ fn encode_first(
         }
         ops::encode_fill_u32(ctx, &b, &l.out, lim.nwt(), NONE)?;
     }
-    l.stats.alloc_ms = alloc_ms;
-    l.stats.encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+    let encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+    let t0 = Instant::now();
+    sub.commit(it, b)?;
     if std::env::var_os("CONCORDE_TY_DEBUG").is_some() {
-        let g = b.commit_and_wait()?;
+        sub.wait(it)?;
         eprintln!(
-            "prep done: gpu {g:.2} ms, nw {} np {} no {} kids {}",
+            "prep done: gpu {:.2?} ms, nw {} np {} no {} kids {}",
+            sub.gpu_ms,
             l.cw.as_slice()[0],
             l.cp.as_slice()[0],
             l.co.as_slice()[0],
             l.ck.as_slice()[0]
         );
-        b = ctx.begin_batch()?;
     }
-    Ok((l, b))
+    // ---- the first batch of lowering rounds, followed by the predicates and the impl index ----
+    let rounds =
+        std::env::var("CONCORDE_TY_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS).min(MAX_ROUNDS);
+    let mut run = Run { sub, t0, alloc_ms, encode_ms, rounds, batches: 0, rounds_encode_ms: vec![] };
+    encode_batch(ctx, input, &l, &mut run)?;
+    Ok((l, run))
 }
 
-/// Encodes one command buffer's lowering rounds into `batch` (the first one also carries the preparation).
-fn encode_more(
-    ctx: &MetalContext,
-    batch: CommandBatch,
-    input: &TyInput,
-    l: &mut Lowered,
-) -> Result<CommandBatch, String> {
-    let rounds = std::env::var("CONCORDE_TY_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(ROUNDS);
-    let te = Instant::now();
-    encode_rounds(ctx, &batch, input, l, rounds)?;
-    l.stats.rounds_encode_ms.push(te.elapsed().as_secs_f64() * 1e3);
-    l.stats.rounds += rounds;
-    Ok(batch)
+/// One batch of command buffers: `run.rounds` lowering rounds (`fuel::rounds_per_buffer()` per buffer), the predicates,
+/// the impl index and the count of W nodes left without a result, committed back to back.
+fn encode_batch(ctx: &MetalContext, input: &TyInput, l: &Lowered, run: &mut Run) -> Result<(), String> {
+    let (it, sub, rounds) = (&l.interner, &mut run.sub, run.rounds);
+    let per = fuel::rounds_per_buffer();
+    run.batches += 1;
+    let mut enc_ms = 0.0;
+    for first in (0..rounds).step_by(per) {
+        let b = sub.begin(ctx, it)?;
+        let te = Instant::now();
+        encode_rounds(ctx, &b, input, l, per.min(rounds - first))?;
+        enc_ms += te.elapsed().as_secs_f64() * 1e3;
+        sub.commit(it, b)?;
+    }
+    run.rounds_encode_ms.push(enc_ms);
+    let b = sub.begin(ctx, it)?;
+    crate::preds::encode_preds(ctx, &b, input, l)?;
+    sub.commit(it, b)?;
+    let b = sub.begin(ctx, it)?;
+    crate::index::encode_index(ctx, &b, input, l)?;
+    encode_unset(ctx, &b, l)?;
+    sub.commit(it, b)
 }
 
-/// After a command buffer of rounds: more of them while W nodes are left without a result and nothing overflowed,
-/// up to `MAX_BATCHES` in all.
-fn run_more(ctx: &MetalContext, input: &TyInput, mut l: Lowered, t0: Instant) -> Result<Lowered, String> {
-    for _ in 1..MAX_BATCHES {
-        if l.status.as_slice()[1] == 0 || l.status.as_slice()[0] != 0 || l.interner.status() != 0 {
+/// Waits for the committed batch, then runs more batches while W nodes are left without a result and nothing
+/// overflowed or ran out of fuel, up to `MAX_BATCHES` in all.
+fn finish_run(ctx: &MetalContext, input: &TyInput, mut l: Lowered, mut run: Run) -> Result<Lowered, String> {
+    let mut wall_ms = vec![];
+    loop {
+        run.sub.wait(&l.interner)?;
+        wall_ms.push(run.t0.elapsed().as_secs_f64() * 1e3);
+        let (st, it) = (l.status.as_slice(), &l.interner);
+        if st[1] == 0 || st[0] != 0 || it.status() != 0 || fuel::check(it.fuel.as_slice()).is_err() {
             break;
         }
-        let batch = encode_more(ctx, ctx.begin_batch()?, input, &mut l)?;
-        l.stats.gpu_ms.push(batch.commit_and_wait()?);
-        l.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        if run.batches >= MAX_BATCHES {
+            break;
+        }
+        encode_batch(ctx, input, &l, &mut run)?;
     }
+    let (gpu_ms, bound_ms) = (std::mem::take(&mut run.sub.gpu_ms), std::mem::take(&mut run.sub.bound_ms));
+    let Run { alloc_ms, encode_ms, rounds, batches, rounds_encode_ms, .. } = run;
+    if std::env::var_os("CONCORDE_TY_DEBUG").is_some() {
+        eprintln!("command buffers: gpu {gpu_ms:.2?} ms, worst cases {bound_ms:.1?} ms");
+        for (k, taken, pool, stopped) in fuel::pools(l.interner.fuel.as_slice()) {
+            eprintln!("  buffer {k}: {taken} of its pool of {pool} steps{}", if stopped { " (stopped)" } else { "" });
+        }
+    }
+    let st = &mut l.stats;
+    (st.alloc_ms, st.encode_ms, st.rounds, st.rounds_encode_ms) =
+        (alloc_ms, encode_ms, rounds * batches, rounds_encode_ms);
+    (st.gpu_ms, st.wall_ms, st.bound_ms) = (gpu_ms, wall_ms, bound_ms);
     Ok(l)
 }

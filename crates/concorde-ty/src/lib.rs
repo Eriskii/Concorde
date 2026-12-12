@@ -20,6 +20,7 @@ pub mod print;
 mod reserve;
 mod rounds;
 pub mod solve_cpu;
+mod submit;
 pub mod tables;
 
 use concorde_gpu::{LibrarySpec, MetalContext};
@@ -59,6 +60,7 @@ pub const LIBS: &[Lib] = &[
         ],
         kernels: &[
             "ty_plan",
+            "ty_fuel_init",
             "ty_zero1",
             "ty_clamp1",
             "ty_tab_init",

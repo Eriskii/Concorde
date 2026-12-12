@@ -1,15 +1,19 @@
-//! The header resolution pipeline: one command buffer (plus continuations for long import chains).
+//! The header resolution pipeline: four command buffers committed back to back (plus continuations for long import
+//! chains), each with a worst case by construction (`crate::bound`): defs (stages 1-3), entries (4-6), the first rounds
+//! of the fixpoint (7) and the header paths (8).
 //!
 //! 1. select item and path nodes from the arena, 2. classify items and number defs / imports / entries (scans),
 //! 3. def table, containers, visibilities, 4. name table entries, 5. import records and globs, 6. sort and segment,
 //! 7. the import fixpoint in unrolled rounds, 8. header paths (`paths.rs`).
 
-use crate::consts::{slot, st};
+use crate::bound::{self, pool_of};
+use crate::consts::{cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::ResolveInput;
-use crate::rounds::{ROUNDS, bind_tab, encode_paths, encode_rounds};
+use crate::rounds::{ROUNDS, encode_final, encode_paths, encode_rounds};
+use crate::submit::{At, Sent, armed_pool, put_pool, send, wait_all};
 use crate::tables::{Limits, Resolved, bits};
-use concorde_gpu::{GpuBuffer, Len, MetalContext, PendingBatch, ops, radix, scan};
+use concorde_gpu::{GpuBuffer, Len, MetalContext, ops, radix, scan};
 use std::time::Instant;
 
 #[repr(C)]
@@ -25,6 +29,12 @@ struct SelParams {
 /// work-list capacities if one overflowed.
 pub fn resolve_headers(ctx: &MetalContext, input: &ResolveInput) -> Result<Resolved, String> {
     resolve_from(ctx, input, Limits::for_nodes(input.arena.head.len()), 0)
+}
+
+/// `resolve_headers` from the capacities (and pools, `Limits::pool_max`) of `lim`. A thread out of fuel, or an
+/// emptied pool, fails it: never a retry.
+pub fn resolve_headers_with(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved, String> {
+    resolve_from(ctx, input, lim, 0)
 }
 
 /// The retries of `resolve_headers` from `retry` on, with capacities `lim`.
@@ -52,18 +62,17 @@ fn verdict(r: &Resolved) -> Result<bool, String> {
     Ok(r.status.as_slice()[st::OVERFLOW] | (xp != 0) as u32 == 0)
 }
 
-/// `resolve_headers` with its first command buffer committed and not waited for (`resolve_headers_begin`), so the
-/// caller can commit work that reads the resolver's tables right behind it on the queue (the header pass and
-/// collect, `concorde-front`), with no CPU gap between them.
+/// `resolve_headers` with its first command buffers (defs, entries, the first rounds, the header paths) committed and
+/// not waited for (`resolve_headers_begin`), so the caller can commit work that reads the resolver's tables right
+/// behind them on the queue (the header pass and collect, `concorde-front`), with no CPU gap between them.
 #[must_use = "a begun resolution must be finished before its tables are read"]
 pub struct ResolveBegun {
-    pending: Option<PendingBatch>,
+    begun: Begun,
     lim: Limits,
-    t0: Instant,
 }
 
-/// Allocates the tables of a resolution, encodes its first command buffer (selection to header paths, with the first
-/// rounds of the import fixpoint) and commits it. The tables are valid after `ResolveBegun::finish`.
+/// Allocates the tables of a resolution, encodes its first command buffers (selection to header paths, with the first
+/// rounds of the import fixpoint) and commits them back to back. The tables are valid after `ResolveBegun::finish`.
 pub fn resolve_headers_begin(ctx: &MetalContext, input: &ResolveInput) -> Result<(Resolved, ResolveBegun), String> {
     resolve_headers_begin_reserved(ctx, input, None)
 }
@@ -76,17 +85,17 @@ pub fn resolve_headers_begin_reserved(
     reserve: Option<crate::reserve::Reserve>,
 ) -> Result<(Resolved, ResolveBegun), String> {
     let lim = Limits::for_nodes(input.arena.head.len());
-    let (r, pending, t0) = begin(ctx, input, lim, reserve)?;
-    Ok((r, ResolveBegun { pending, lim, t0 }))
+    let (r, begun) = begin(ctx, input, lim, reserve)?;
+    Ok((r, ResolveBegun { begun, lim }))
 }
 
 impl ResolveBegun {
-    /// Waits for the first command buffer and does the rest of `resolve_headers` (more import rounds, the lenient
-    /// pass, a retry with larger work lists). Returns the final tables and whether they are the first command
-    /// buffer's: only then is work committed behind it valid (otherwise later buffers rewrote the header path table,
-    /// or a retry made new tables, and that work must be done again).
+    /// Waits for the first command buffers and does the rest of `resolve_headers` (more import rounds, the lenient
+    /// pass, a retry with larger work lists). Returns the final tables and whether they are the first command buffers':
+    /// only then is work committed behind them valid (otherwise later buffers rewrote the header path table, or a retry
+    /// made new tables, and that work must be done again).
     pub fn finish(self, ctx: &MetalContext, input: &ResolveInput, r: Resolved) -> Result<(Resolved, bool), String> {
-        let (r, more) = finish(ctx, input, r, self.pending, self.t0)?;
+        let (r, more) = finish(ctx, input, r, self.begun)?;
         if verdict(&r)? {
             return Ok((r, !more));
         }
@@ -95,8 +104,8 @@ impl ResolveBegun {
 
     /// Waits for what was committed, for a caller that fails before `finish`.
     pub fn abandon(self) {
-        if let Some(p) = self.pending {
-            let _ = p.wait();
+        for s in self.begun.sent {
+            let _ = s.batch.wait();
         }
     }
 }
@@ -110,19 +119,28 @@ fn stop_stage() -> usize {
     std::env::var("CONCORDE_RESOLVE_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
-fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved, String> {
-    let (r, pending, t0) = begin(ctx, input, lim, None)?;
-    finish(ctx, input, r, pending, t0).map(|(r, _)| r)
+/// The first command buffers of a run, committed: what `finish` waits for.
+struct Begun {
+    sent: Vec<Sent>,
+    /// Import rounds encoded so far.
+    done_rounds: usize,
+    t0: Instant,
 }
 
-/// Allocates and encodes the first command buffer and commits it; `None` if `CONCORDE_RESOLVE_STOP` ended the run
-/// (already waited for).
+fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved, String> {
+    let (r, begun) = begin(ctx, input, lim, None)?;
+    finish(ctx, input, r, begun).map(|(r, _)| r)
+}
+
+/// Allocates the tables (the limit-sized ones from `reserve` where they fit, `crate::reserve`) and commits the first
+/// four command buffers back to back. With `CONCORDE_RESOLVE_STOP`, waits for what it encoded and returns nothing to
+/// wait for.
 fn begin(
     ctx: &MetalContext,
     input: &ResolveInput,
     lim: Limits,
     reserve: Option<crate::reserve::Reserve>,
-) -> Result<(Resolved, Option<PendingBatch>, Instant), String> {
+) -> Result<(Resolved, Begun), String> {
     let t_alloc = Instant::now();
     let mut r = Resolved::alloc_from(ctx, input, lim, reserve)?;
     r.stats.alloc_ms = t_alloc.elapsed().as_secs_f64() * 1e3;
@@ -133,9 +151,17 @@ fn begin(
     if let Len::Host(n) = a.n_nodes {
         r.counts.as_mut_slice()[slot::NODES] = n as u32;
     }
+    // The pools of the first four command buffers, one status word each, and `res_imp_emit`'s; each buffer arms the
+    // next one's.
+    let p_defs = put_pool(&mut r, st::POOL0, pool::DEFS);
+    let p_ent = armed_pool(&mut r, st::POOL0 + 1, pool::ENTRIES);
+    let p_rounds = armed_pool(&mut r, st::POOL0 + 2, pool::ROUNDS);
+    let p_paths = armed_pool(&mut r, st::POOL0 + 3, pool::PATHS);
+    let p_imp = (At::ImpEmit, pool_of(pool::IMP_EMIT, lim.pool_max));
+    r.explicit_pre.as_mut_slice()[nc + 1] = 0;
     let t0 = Instant::now();
-    let batch = ctx.begin_batch()?;
-    let g = Gpu { ctx, batch: &batch, counts: &r.counts, args: &r.args };
+    let mut sent = Vec::new();
+    let g = Gpu::begin(ctx, &r.counts, &r.args, "defs")?;
     let dead = input.dead.unwrap_or(&r.dummy);
     let (tok_ctx, ctx_crate) = match input.hygiene {
         Some(h) => (h.tok_ctx, h.ctx_crate),
@@ -148,7 +174,7 @@ fn begin(
     let bc_items = ctx.alloc_buffer::<u32>(n_blocks_cap)?;
     let bc_paths = ctx.alloc_buffer::<u32>(n_blocks_cap)?;
     let (t_items, t_paths) = (total_buf(ctx)?, total_buf(ctx)?);
-    g.single("res_init", |b| {
+    g.single("res_init", 0, |b| {
         b.set_buffer(0, &r.counts);
         match a.n_nodes {
             Len::Device { count, at, .. } => {
@@ -163,21 +189,22 @@ fn begin(
     });
     g.plan();
     let sel = SelParams { has_dead: params.has_dead, items_cap: lim.items as u32, paths_cap: lim.paths as u32, pad: 0 };
-    g.dispatch("res_sel_count", slot::BLOCKS, |b| {
+    g.dispatch("res_sel_count", slot::BLOCKS, cap::SEL, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, dead);
         b.set_buffer(3, &bc_items);
         b.set_buffer(4, &bc_paths);
         b.set_bytes(5, &sel);
+        b.set_buffer_offset(6, &r.status, st::POOL0 * 4);
         b.set_buffer_offset(29, &r.counts, slot::NODES * 4);
     });
     let blocks = Len::device_at(&r.counts, slot::BLOCKS, n_blocks_cap);
-    scan::encode_scan_u32_total(ctx, &batch, &bc_items, &bc_items, &t_items, blocks)?;
-    scan::encode_scan_u32_total(ctx, &batch, &bc_paths, &bc_paths, &t_paths, blocks)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &bc_items, &bc_items, &t_items, blocks)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &bc_paths, &bc_paths, &t_paths, blocks)?;
     g.collect(&[(slot::ITEMS, &t_items, 0), (slot::PATHS, &t_paths, 0)]);
     g.plan();
-    g.dispatch("res_sel_emit", slot::BLOCKS, |b| {
+    g.dispatch("res_sel_emit", slot::BLOCKS, cap::SEL, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, dead);
@@ -187,16 +214,16 @@ fn begin(
         b.set_buffer(6, &r.pnode);
         b.set_bytes(7, &sel);
         b.set_buffer(8, &r.status);
+        b.set_buffer_offset(9, &r.status, st::POOL0 * 4);
         b.set_buffer_offset(29, &r.counts, slot::NODES * 4);
     });
 
     if stop == 1 {
-        r.stats.gpu_ms.push(batch.commit_and_wait()?);
-        r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok((r, None, t0));
+        send(&mut sent, g, &[p_defs])?;
+        return stop_here(r, sent, t0);
     }
     // ---- 2. classify and number ---------------------------------------------------------------------------------
-    g.dispatch("res_classify", slot::ITEMS, |b| {
+    g.dispatch("res_classify", slot::ITEMS, cap::CLASSIFY, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -211,12 +238,13 @@ fn begin(
         b.set_buffer(11, &r.s_ent);
         b.set_bytes(12, &params);
         b.set_buffer(13, &r.status);
+        b.set_buffer_offset(14, &r.status, st::POOL0 * 4);
     });
     let items = Len::device_at(&r.counts, slot::ITEMS, lim.items);
     let (t_def, t_imp, t_ent) = (total_buf(ctx)?, total_buf(ctx)?, total_buf(ctx)?);
-    scan::encode_scan_u32_total(ctx, &batch, &r.s_def, &r.s_def, &t_def, items)?;
-    scan::encode_scan_u32_total(ctx, &batch, &r.s_imp, &r.s_imp, &t_imp, items)?;
-    scan::encode_scan_u32_total(ctx, &batch, &r.s_ent, &r.s_ent, &t_ent, items)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &r.s_def, &r.s_def, &t_def, items)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &r.s_imp, &r.s_imp, &t_imp, items)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &r.s_ent, &r.s_ent, &t_ent, items)?;
     g.collect(&[
         (slot::DEFS, &t_def, 0),
         (slot::IMP_REAL, &t_imp, 0),
@@ -226,12 +254,11 @@ fn begin(
     g.plan();
 
     if stop == 2 {
-        r.stats.gpu_ms.push(batch.commit_and_wait()?);
-        r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok((r, None, t0));
+        send(&mut sent, g, &[p_defs])?;
+        return stop_here(r, sent, t0);
     }
     // ---- 3. defs, containers, visibility ---------------------------------------------------------------------
-    g.dispatch("res_def_scatter", slot::ITEMS, |b| {
+    g.dispatch("res_def_scatter", slot::ITEMS, cap::DEF_SCATTER, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -247,8 +274,9 @@ fn begin(
         b.set_buffer(12, &r.dinfo);
         b.set_bytes(13, &params);
         b.set_buffer(14, &r.status);
+        b.set_buffer_offset(15, &r.status, st::POOL0 * 4);
     });
-    g.dispatch("res_def_parent", slot::DEFS, |b| {
+    g.dispatch("res_def_parent", slot::DEFS, cap::DEF_PARENT, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -261,13 +289,14 @@ fn begin(
         b.set_buffer(9, &r.s_cont);
         b.set_bytes(10, &params);
         b.set_buffer(11, &r.status);
+        b.set_buffer_offset(12, &r.status, st::POOL0 * 4);
     });
     let defs = Len::device_at(&r.counts, slot::DEFS, lim.defs);
     let t_cont = total_buf(ctx)?;
-    scan::encode_scan_u32_total(ctx, &batch, &r.s_cont, &r.s_cont, &t_cont, defs)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &r.s_cont, &r.s_cont, &t_cont, defs)?;
     g.collect(&[(slot::CONTS, &t_cont, 0)]);
     g.plan();
-    g.dispatch("res_def_module", slot::DEFS, |b| {
+    g.dispatch("res_def_module", slot::DEFS, cap::DEF_MODULE, |b| {
         b.set_buffer(0, &r.d0);
         b.set_buffer(1, &r.s_cont);
         b.set_buffer(2, &r.crates);
@@ -276,17 +305,19 @@ fn begin(
         b.set_buffer(5, &r.cinfo);
         b.set_bytes(6, &params);
         b.set_buffer(7, &r.status);
+        b.set_buffer_offset(8, &r.status, st::POOL0 * 4);
     });
-    g.threads("res_croot", nc, |b| {
+    g.threads("res_croot", nc, cap::CROOT, |b| {
         b.set_buffer(0, &r.dnode);
         b.set_buffer(1, &r.d1);
         b.set_buffer(2, &r.crates);
         b.set_buffer(3, &r.croot);
         b.set_buffer(4, &r.croot_def);
         b.set_bytes(5, &params);
+        b.set_buffer_offset(6, &r.status, st::POOL0 * 4);
         b.set_buffer_offset(30, &r.counts, slot::DEFS * 4);
     });
-    g.dispatch("res_def_vis", slot::DEFS, |b| {
+    g.dispatch("res_def_vis", slot::DEFS, cap::DEF_VIS, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -297,15 +328,19 @@ fn begin(
         b.set_buffer(7, &r.croot);
         b.set_buffer(8, &r.dvis);
         b.set_buffer(9, &r.status);
+        b.set_buffer_offset(10, &r.status, st::POOL0 * 4);
     });
 
     if stop == 3 {
-        r.stats.gpu_ms.push(batch.commit_and_wait()?);
-        r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok((r, None, t0));
+        send(&mut sent, g, &[p_defs])?;
+        return stop_here(r, sent, t0);
     }
+    g.arm((&r.status, st::POOL0), (&r.status, st::POOL0 + 1), p_ent.1);
+    g.arm((&r.status, st::POOL0), (&r.explicit_pre, nc + 1), p_imp.1);
+    send(&mut sent, g, &[p_defs])?;
+    let g = Gpu::begin(ctx, &r.counts, &r.args, "entries")?;
     // ---- 4. entries of items -------------------------------------------------------------------------------------
-    g.dispatch("res_ent_items", slot::ITEMS, |b| {
+    g.dispatch("res_ent_items", slot::ITEMS, cap::ENT_ITEMS, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -328,20 +363,20 @@ fn begin(
         b.set_bytes(19, &params);
         b.set_buffer(20, &r.status);
         b.set_buffer(21, &r.dyn_ext);
+        b.set_buffer_offset(22, &r.status, (st::POOL0 + 1) * 4);
     });
 
     if stop == 4 {
-        r.stats.gpu_ms.push(batch.commit_and_wait()?);
-        r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok((r, None, t0));
+        send(&mut sent, g, &[p_ent])?;
+        return stop_here(r, sent, t0);
     }
     // ---- 5. imports ------------------------------------------------------------------------------------------------
-    g.dispatch("res_imp_scatter", slot::ITEMS, |b| {
+    g.dispatch("res_imp_scatter", slot::ITEMS, 0, |b| {
         b.set_buffer(0, &r.iflags);
         b.set_buffer(1, &r.s_imp);
         b.set_buffer(2, &r.imp_item);
     });
-    g.dispatch("res_imp_count", slot::IMP_REAL, |b| {
+    g.dispatch("res_imp_count", slot::IMP_REAL, cap::IMP_COUNT, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -350,12 +385,13 @@ fn begin(
         b.set_buffer(5, &r.imp_item);
         b.set_buffer(6, &r.s_seg);
         b.set_buffer(7, &r.status);
+        b.set_buffer_offset(8, &r.status, (st::POOL0 + 1) * 4);
     });
     let imps = Len::device_at(&r.counts, slot::IMP_REAL, lim.imports);
     let t_seg = total_buf(ctx)?;
-    scan::encode_scan_u32_total(ctx, &batch, &r.s_seg, &r.s_seg, &t_seg, imps)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &r.s_seg, &r.s_seg, &t_seg, imps)?;
     g.collect(&[(slot::SEGS, &t_seg, 0)]);
-    g.dispatch("res_imp_emit", slot::IMP_REAL, |b| {
+    g.dispatch("res_imp_emit", slot::IMP_REAL, cap::IMP_EMIT, |b| {
         b.set_buffer(0, a.head);
         b.set_buffer(1, a.parent);
         b.set_buffer(2, a.size);
@@ -387,7 +423,7 @@ fn begin(
         b.set_bytes(28, &params);
         b.set_buffer(29, &r.counts);
     });
-    g.threads("res_prelude_init", nc, |b| {
+    g.threads("res_prelude_init", nc, 0, |b| {
         b.set_buffer(0, &r.croot);
         b.set_buffer(1, &r.synth);
         b.set_buffer(2, &r.crates);
@@ -399,11 +435,10 @@ fn begin(
     });
 
     if stop == 5 {
-        r.stats.gpu_ms.push(batch.commit_and_wait()?);
-        r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok((r, None, t0));
+        send(&mut sent, g, &[p_ent, p_imp])?;
+        return stop_here(r, sent, t0);
     }
-    g.single("res_synth_entries", |b| {
+    g.single("res_synth_entries", cap::SYNTH, |b| {
         b.set_buffer(0, &r.croot);
         b.set_buffer(1, &r.croot_def);
         b.set_buffer(2, &r.crates);
@@ -415,19 +450,20 @@ fn begin(
         b.set_buffer(8, &r.pre_vis);
         b.set_buffer(9, &r.counts);
         b.set_bytes(10, &params);
+        b.set_buffer_offset(11, &r.status, (st::POOL0 + 1) * 4);
     });
     g.plan();
 
     // ---- 6. sort the entries and the globs --------------------------------------------------------------------------
     let key_bits = bits(lim.conts) + 2 + params.sym_bits;
     let ents = Len::device_at(&r.counts, slot::ENTRIES, lim.entries);
-    ops::encode_iota_u32(ctx, &batch, &r.eperm, ents, 0)?;
-    radix::encode_radix_sort_u64(ctx, &batch, &r.ekey, &r.eperm, ents, key_bits)?;
-    g.dispatch("res_zero_u2", slot::CONTS, |b| {
+    ops::encode_iota_u32(ctx, &g.batch, &r.eperm, ents, 0)?;
+    radix::encode_radix_sort_u64(ctx, &g.batch, &r.ekey, &r.eperm, ents, key_bits)?;
+    g.dispatch("res_zero_u2", slot::CONTS, 0, |b| {
         b.set_buffer(0, &r.seg);
         b.set_buffer(1, &r.gseg);
     });
-    g.dispatch("res_ent_post", slot::ENTRIES, |b| {
+    g.dispatch("res_ent_post", slot::ENTRIES, 0, |b| {
         b.set_buffer(0, &r.ekey);
         b.set_buffer(1, &r.eperm);
         b.set_buffer(2, &r.pre_val);
@@ -439,16 +475,16 @@ fn begin(
         b.set_bytes(8, &params);
         b.set_buffer(9, &r.status);
     });
-    g.dispatch("res_glob_flag", slot::IMP_REAL, |b| {
+    g.dispatch("res_glob_flag", slot::IMP_REAL, 0, |b| {
         b.set_buffer(0, &r.imp0);
         b.set_buffer(1, &r.s_glob);
         b.set_bytes(2, &params);
     });
     let t_glob = total_buf(ctx)?;
-    scan::encode_scan_u32_total(ctx, &batch, &r.s_glob, &r.s_glob, &t_glob, imps)?;
+    scan::encode_scan_u32_total(ctx, &g.batch, &r.s_glob, &r.s_glob, &t_glob, imps)?;
     g.collect(&[(slot::GLOBS, &t_glob, 0)]);
     g.plan();
-    g.dispatch("res_glob_emit", slot::IMP_REAL, |b| {
+    g.dispatch("res_glob_emit", slot::IMP_REAL, 0, |b| {
         b.set_buffer(0, &r.imp0);
         b.set_buffer(1, &r.s_glob);
         b.set_buffer(2, &r.gkey);
@@ -456,8 +492,8 @@ fn begin(
         b.set_bytes(4, &params);
     });
     let globs = Len::device_at(&r.counts, slot::GLOBS, lim.imports);
-    radix::encode_radix_sort_u64(ctx, &batch, &r.gkey, &r.gval, globs, bits(lim.conts))?;
-    g.dispatch("res_glob_seg", slot::GLOBS, |b| {
+    radix::encode_radix_sort_u64(ctx, &g.batch, &r.gkey, &r.gval, globs, bits(lim.conts))?;
+    g.dispatch("res_glob_seg", slot::GLOBS, 0, |b| {
         b.set_buffer(0, &r.gkey);
         b.set_buffer(1, &r.gval);
         b.set_buffer(2, &r.imp0);
@@ -467,39 +503,38 @@ fn begin(
     });
 
     if stop == 6 {
-        r.stats.gpu_ms.push(batch.commit_and_wait()?);
-        r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok((r, None, t0));
+        send(&mut sent, g, &[p_ent, p_imp])?;
+        return stop_here(r, sent, t0);
     }
+    g.arm((&r.status, st::POOL0 + 1), (&r.status, st::POOL0 + 2), p_rounds.1);
+    send(&mut sent, g, &[p_ent, p_imp])?;
     // ---- 7. the import fixpoint --------------------------------------------------------------------------------------
-    encode_rounds(&g, &r, 0);
+    let g = Gpu::begin(ctx, &r.counts, &r.args, "rounds")?;
+    let done_rounds = encode_rounds(&g, &r, 0, st::POOL0 + 2);
     if stop == 7 {
-        r.stats.gpu_ms.push(batch.commit_and_wait()?);
-        r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok((r, None, t0));
+        send(&mut sent, g, &[p_rounds])?;
+        return stop_here(r, sent, t0);
     }
-    encode_paths(&g, &r, input);
+    g.arm((&r.status, st::POOL0 + 2), (&r.status, st::POOL0 + 3), p_paths.1);
+    send(&mut sent, g, &[p_rounds])?;
+    let g = Gpu::begin(ctx, &r.counts, &r.args, "paths")?;
+    encode_paths(&g, &r, input, st::POOL0 + 3);
+    send(&mut sent, g, &[p_paths])?;
     r.stats.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
-    Ok((r, Some(batch.commit()), t0))
+    Ok((r, Begun { sent, done_rounds, t0 }))
 }
 
-/// Waits for the first command buffer, then continues the import fixpoint until a round changes nothing and resolves
-/// what is blocked leniently. Returns the tables and whether any command buffer followed the first.
-fn finish(
-    ctx: &MetalContext,
-    input: &ResolveInput,
-    mut r: Resolved,
-    pending: Option<PendingBatch>,
-    t0: Instant,
-) -> Result<(Resolved, bool), String> {
-    let Some(pending) = pending else { return Ok((r, false)) };
-    let gpu_ms = pending.wait()?;
-    r.stats.gpu_ms.push(gpu_ms);
-    r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-    let params = r.params;
-
-    let mut done_rounds = ROUNDS;
+/// Waits for the first command buffers, then continues the import fixpoint until a round changes nothing and resolves
+/// what is blocked leniently. Returns the tables and whether any command buffer followed the first ones.
+fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begun) -> Result<(Resolved, bool), String> {
+    let Begun { sent, mut done_rounds, t0 } = begun;
+    wait_all(&mut r, sent, t0)?;
+    if done_rounds == 0 {
+        // `CONCORDE_RESOLVE_STOP` ended the run before the rounds.
+        return Ok((r, false));
+    }
     let mut more = false;
+    // Continue until a round changes nothing; then resolve what is blocked leniently.
     loop {
         let (changed, pending) = {
             let s = r.status.as_slice();
@@ -511,37 +546,56 @@ fn finish(
         }
         more = true;
         let t1 = Instant::now();
-        let batch = ctx.begin_batch()?;
-        let g = Gpu { ctx, batch: &batch, counts: &r.counts, args: &r.args };
+        let mut sent = Vec::new();
         if changed != 0 && done_rounds + ROUNDS <= st::ROUNDS_MAX {
-            encode_rounds(&g, &r, done_rounds);
-            encode_paths(&g, &r, input);
-            done_rounds += ROUNDS;
+            let p = put_pool(&mut r, st::POOL0 + 2, pool::ROUNDS);
+            let pp = armed_pool(&mut r, st::POOL0 + 3, pool::PATHS);
+            let g = Gpu::begin(ctx, &r.counts, &r.args, "rounds")?;
+            let n = encode_rounds(&g, &r, done_rounds, st::POOL0 + 2);
+            g.arm((&r.status, st::POOL0 + 2), (&r.status, st::POOL0 + 3), pp.1);
+            send(&mut sent, g, &[p])?;
+            let p = pp;
+            let g = Gpu::begin(ctx, &r.counts, &r.args, "paths")?;
+            encode_paths(&g, &r, input, st::POOL0 + 3);
+            send(&mut sent, g, &[p])?;
+            wait_all(&mut r, sent, t1)?;
+            done_rounds += n;
         } else {
-            g.single("res_import_final", |b| {
-                bind_tab(b, &r);
-                b.set_buffer(17, &r.imp0);
-                b.set_buffer(18, &r.imp1);
-                b.set_buffer(19, &r.segw);
-                b.set_buffer(20, &r.istate);
-                b.set_buffer(21, &r.epos);
-                b.set_buffer(22, &r.gp_of_imp);
-                b.set_buffer(23, &r.status);
-                b.set_bytes(24, &params);
-                b.set_buffer(26, &r.counts);
-            });
-            encode_paths(&g, &r, input);
+            // The lenient pass, one thread, a command buffer at a time until it is done: each one takes at least one
+            // import (or fails), so there are at most 64 passes of every import.
+            let most = 64 * (r.n(slot::IMPORTS) + 2);
+            for k in 0.. {
+                if r.status.as_slice()[st::FIN_DONE] != 0 {
+                    break;
+                }
+                if k > most {
+                    return Err(format!("resolver: the lenient pass did not end after {most} command buffers"));
+                }
+                let p = put_pool(&mut r, st::POOL0 + 2, pool::FINAL);
+                let g = Gpu::begin(ctx, &r.counts, &r.args, "lenient")?;
+                encode_final(&g, &r, st::POOL0 + 2);
+                send(&mut sent, g, &[p])?;
+                wait_all(&mut r, std::mem::take(&mut sent), t1)?;
+            }
+            let p = put_pool(&mut r, st::POOL0 + 3, pool::PATHS);
+            let g = Gpu::begin(ctx, &r.counts, &r.args, "paths")?;
+            encode_paths(&g, &r, input, st::POOL0 + 3);
+            send(&mut sent, g, &[p])?;
+            wait_all(&mut r, sent, t1)?;
             r.stats.lenient_pass = true;
-            let ms = batch.commit_and_wait()?;
-            r.stats.gpu_ms.push(ms);
-            r.stats.wall_ms.push(t1.elapsed().as_secs_f64() * 1e3);
             break;
         }
-        let ms = batch.commit_and_wait()?;
-        r.stats.gpu_ms.push(ms);
-        r.stats.wall_ms.push(t1.elapsed().as_secs_f64() * 1e3);
     }
     let s = r.status.as_slice();
     r.stats.rounds = (0..done_rounds).filter(|&i| s[st::CHANGED0 + i] != 0).count();
+    if bound::stats_on() {
+        bound::print(&r.stats.fuel);
+    }
     Ok((r, more))
+}
+
+/// `CONCORDE_RESOLVE_STOP`: waits for what was sent; `finish` then returns what is there.
+fn stop_here(mut r: Resolved, sent: Vec<Sent>, t0: Instant) -> Result<(Resolved, Begun), String> {
+    wait_all(&mut r, sent, t0)?;
+    Ok((r, Begun { sent: Vec::new(), done_rounds: 0, t0 }))
 }

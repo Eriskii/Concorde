@@ -9,6 +9,7 @@ fn setup() -> (MetalContext, Interner) {
     concorde_ty::register(&mut ctx).unwrap();
     let it = Interner::new(&ctx, Caps { types: 1 << 14, pool_words: 1 << 16 }).unwrap();
     let b = ctx.begin_batch().unwrap();
+    it.begin_buffer(&ctx, &b);
     it.encode_init(&ctx, &b).unwrap();
     b.commit_and_wait().unwrap();
     (ctx, it)
@@ -33,6 +34,7 @@ fn run_round(ctx: &MetalContext, it: &Interner, reqs: &[[u32; 4]]) -> Vec<u32> {
     let req = ctx.upload_slice(reqs).unwrap();
     let res = ctx.alloc_zeroed::<u32>(reqs.len()).unwrap();
     let b = ctx.begin_batch().unwrap();
+    it.begin_buffer(ctx, &b);
     it.encode_types(ctx, &b, &req, &res, reqs.len()).unwrap();
     b.commit_and_wait().unwrap();
     assert_eq!(it.status(), 0);
@@ -62,6 +64,7 @@ fn lists_dedupe_and_share_the_pool() {
     let lreq = ctx.upload_slice(&[[0u32, 3], [3, 3], [6, 1], [7, 2], [0, 0], [0, u32::MAX]]).unwrap();
     let res = ctx.alloc_zeroed::<u32>(6).unwrap();
     let b = ctx.begin_batch().unwrap();
+    it.begin_buffer(&ctx, &b);
     it.encode_lists(&ctx, &b, &lsc, &lreq, &res, 6usize).unwrap();
     b.commit_and_wait().unwrap();
     let r = res.as_slice().to_vec();

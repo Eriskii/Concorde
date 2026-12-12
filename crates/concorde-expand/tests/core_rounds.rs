@@ -68,6 +68,10 @@ fn std_item_expansion_is_complete_and_deterministic() {
 
 #[test]
 fn metal_interpreters_give_the_same_expansions() {
+    if let Err(e) = concorde_gpu::safety::unbounded("the GPU macro expander") {
+        eprintln!("skipping: {e}");
+        return;
+    }
     let mut cpu = corpus::load(&specs());
     cpu.ex.start();
     cpu.ex.run(&mut cpu.syn, 64).unwrap();

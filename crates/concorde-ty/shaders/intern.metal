@@ -57,13 +57,15 @@ kernel void ty_insert(
     constant IParams& p [[buffer(5)]],
     device atomic_uint* ctl [[buffer(6)]],
     constant uint& n [[buffer(7)]],
-    device atomic_uint* fu [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
     uint4 r = req[i];
     rslot[i] = EMPTY_REF;
-    if (r.x == 0u) return;
+    if (r.x == 0u || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_insert, TY_CAP_ty_insert);
+    thread TyFuel* fu = &tf;
     uint s = hash_ty(r) & p.ty_mask;
     for (uint probe = 0u, f = 0u; probe <= p.ty_mask; probe++) {
         FUEL_STEP(fu, f, TY_PROBE);
@@ -150,7 +152,7 @@ kernel void ty_resolve(
 // ---- lists -------------------------------------------------------------------------------------------------------
 // A request is (offset into `lsc`, length); length NO_REQ means no request, 0 the empty list (no table access).
 
-inline uint hash_list(device const uint* e, uint n, device atomic_uint* fu) {
+inline uint hash_list(device const uint* e, uint n, thread TyFuel* fu) {
     uint h = mix1(0x7654321u, n);
     for (uint k = 0u, f = 0u; k < n; k++) {
         FUEL_STEP(fu, f, LIST_HASH);
@@ -169,13 +171,15 @@ kernel void ls_insert(
     constant IParams& p [[buffer(6)]],
     device atomic_uint* ctl [[buffer(7)]],
     constant uint& n [[buffer(8)]],
-    device atomic_uint* fu [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n) return;
     uint2 r = lreq[i];
     rslot[i] = EMPTY_REF;
-    if (r.y == NO_REQ || r.y == 0u) return;
+    if (r.y == NO_REQ || r.y == 0u || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ls_insert, TY_CAP_ls_insert);
+    thread TyFuel* fu = &tf;
     device const uint* mine = lsc + r.x;
     uint s = hash_list(mine, r.y, fu) & p.l_mask;
     for (uint probe = 0u, f = 0u; probe <= p.l_mask; probe++) {
@@ -245,10 +249,12 @@ kernel void ls_assign(
     device const uint* ctl [[buffer(7)]],
     constant IParams& p [[buffer(8)]],
     constant uint& n [[buffer(9)]],
-    device atomic_uint* fu [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= n || size[i] == 0u) return;
+    if (i >= n || size[i] == 0u || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ls_assign, TY_CAP_ls_assign);
+    thread TyFuel* fu = &tf;
     uint at = ctl[1] + offs[i];
     uint len = size[i] - 1u;
     if (at + len + 1u > p.pool_cap) return;

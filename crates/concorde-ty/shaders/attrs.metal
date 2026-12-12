@@ -14,10 +14,13 @@ kernel void ty_attrs(
     device atomic_uint* abits [[buffer(7)]],
     device uint* lang_tok     [[buffer(8)]],
     constant uint& n          [[buffer(9)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
     if (i >= n || kind_of(head[i]) != K_ATTR || (flags_of(head[i]) & 1u) != 0u) return;
+    if (!ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_attrs, TY_CAP_ty_attrs);
+    thread TyFuel* fu = &tf;
     uint sym = payload[i];
     uint p = parent[i];
     if (p == NONE || sym == NONE) return;

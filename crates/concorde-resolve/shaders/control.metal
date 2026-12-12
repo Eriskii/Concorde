@@ -47,3 +47,15 @@ kernel void res_init(
     if (use_src != 0u) counts[0] = src[0];
     counts[1] = (counts[0] + 1023u) / 1024u;
 }
+
+// Arms the pool of the next command buffer (`to` = `value`) if this one's (`from`) is still alive: a buffer committed
+// right after one whose thread ran out of fuel stops at once too (`fuel_alive`), instead of running on partial tables.
+kernel void res_arm(
+    device atomic_uint* from  [[buffer(0)]],
+    device atomic_uint* to    [[buffer(1)]],
+    constant uint&      value [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i != 0u) return;
+    if (atomic_load_explicit(from, memory_order_relaxed) != 0u) atomic_store_explicit(to, value, memory_order_relaxed);
+}

@@ -1,16 +1,16 @@
 // Stage 6: the import fixpoint. One thread per import and round; results are written in place (relaxed atomics),
 // which is safe because a lookup only acts on determined facts (see lookup.metal). Rounds are unrolled by the host;
-// a lenient final pass resolves what is still blocked (cycles of invalid programs).
+// a lenient final pass resolves what is still blocked (cycles of invalid programs), resumable across command buffers.
 
 // Looks the first segment of a single-segment path or import up in the scope of module m.
 inline Look first_seg_lookup(
-    thread const Tab& t, uint m, uint cr, bool is2015, uint ns, uint name, uint ignore_gp, uint3 own, thread uint& ovf
+    thread const Tab& t, uint m, uint cr, bool is2015, uint ns, uint name, uint ignore_gp, uint3 own, thread RFuel& ovf
 ) {
     if (is2015) {
         uint root = t.croot[cr];
         Look r = look_in(t, root, ns, name, ignore_gp, own, root, ovf);
         if (r.status == LK_ABSENT && ns == NS_TYPE) {
-            uint c2 = ext_find(t, cr, name);
+            uint c2 = ext_find(t, cr, name, ovf);
             if (c2 != NONE) return look_make(LK_FOUND, res_make(RC_DEF, t.croot_def[c2]), PUBLIC, 0u);
         }
         return r;
@@ -18,12 +18,12 @@ inline Look first_seg_lookup(
     return lex_lookup(t, m, cr, ns, name, ignore_gp, own, ovf);
 }
 
-// Runs one import as far as the facts allow. Returns true if something changed. `lenient`: undetermined lookups count
-// as absent (final pass only).
+// Runs one import as far as the facts allow, on the thread's fuel. Returns true if something changed. `lenient`:
+// undetermined lookups count as absent (final pass only).
 __attribute__((noinline)) bool process_import(
     thread const Tab& t, device const uint4* imp0, device const uint4* imp1, device const uint* segw,
     device atomic_uint* istate, device const uint* epos, device const uint* gp_of_imp, device atomic_uint* status,
-    uint ik, bool lenient
+    uint ik, bool lenient, thread RFuel& ovf
 ) {
     uint4 i0 = imp0[ik];
     uint4 i1 = imp1[ik];
@@ -35,11 +35,11 @@ __attribute__((noinline)) bool process_import(
     uint gp = (glob && (fl & IMP_PRELUDE) == 0u) ? gp_of_imp[ik] : NONE;
     uint3 own = uint3(NONE, NONE, NONE);
     if (!glob) for (uint ns = 0; ns < 3u; ns++) own[ns] = epos[ebase + ns];
-    uint ovf = 0;
+    ovf.bits = 0u;
     Walk w = walk_prefix(t, segw, off, plen, m, cr, is2015, gp, own, ovf);
-    if ((ovf & OVF_DEPTH) != 0u) atomic_fetch_add_explicit(&status[ST_DEPTH_OVERFLOW], 1u, memory_order_relaxed);
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
-    ovf = 0;
+    if ((ovf.bits & OVF_DEPTH) != 0u) atomic_fetch_add_explicit(&status[ST_DEPTH_OVERFLOW], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    ovf.bits = 0u;
     if (w.status == PW_INDET) {
         if (!lenient) return false;
         w.status = PW_FAIL;
@@ -100,7 +100,7 @@ __attribute__((noinline)) bool process_import(
             pending = true;
         }
     }
-    if ((ovf & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
+    if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&status[ST_FUEL], 1u, memory_order_relaxed);
     if (!pending) {
         if (!found) atomic_fetch_add_explicit(&status[ST_UNRESOLVED], 1u, memory_order_relaxed);
         atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);
@@ -126,13 +126,20 @@ kernel void res_import_round(
     if (ik >= n) return;
     if (load_u32(&istate[ik]) != 0u) return;
     if ((imp0[ik].x & IMP_INACTIVE) != 0u) { atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed); return; }
+    device atomic_uint* pool = &status[P.pool];
+    if (!fuel_alive(pool)) return;
+    RFuel ovf = rfuel(pool, RES_CAP_ROUND);
     Tab t = MAKE_TAB(P);
-    if (process_import(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, false))
+    if (process_import(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, false, ovf))
         atomic_fetch_add_explicit(&status[ST_CHANGED0 + round], 1u, memory_order_relaxed);
     if (load_u32(&istate[ik]) == 0u) atomic_fetch_add_explicit(&status[ST_PEND0 + round], 1u, memory_order_relaxed);
 }
 
-// Sequential lenient pass: what is still pending is blocked on itself (an invalid program); resolve it in index order.
+// Sequential lenient pass: what is still pending is blocked on itself (an invalid program); resolve it in index order,
+// at most 64 passes over the imports, until a pass changes nothing. One thread, resumable: the pass, the next import and
+// whether the pass changed something live in status words (ST_FIN_*), and the thread stops to resume in the next
+// command buffer when fewer than RES_CAP_ROUND steps of its cap are left, so one import never takes more than it may in
+// a round; ST_FIN_DONE = 1 once the pass is over.
 kernel void res_import_final(
     TAB_PARAMS,
     device const uint4* imp0      [[buffer(17)]],
@@ -147,17 +154,36 @@ kernel void res_import_final(
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid != 0u) return;
+    device atomic_uint* pool = &status[P.pool];
+    if (!fuel_alive(pool) || load_u32(&status[ST_FIN_DONE]) != 0u) return;
+    RFuel ovf = rfuel(pool, RES_CAP_FINAL);
     Tab t = MAKE_TAB(P);
     uint n = counts[SLOT_IMPORTS];
-    for (uint pass = 0; pass < 64u; pass++) {
-        bool any = false;
-        for (uint ik = 0; ik < n; ik++) {
-            if (load_u32(&istate[ik]) != 0u) continue;
-            if ((imp0[ik].x & IMP_INACTIVE) != 0u) { atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed); continue; }
-            any |= process_import(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, true);
+    uint pass = load_u32(&status[ST_FIN_PASS]);
+    uint ik = load_u32(&status[ST_FIN_NEXT]);
+    bool any = load_u32(&status[ST_FIN_ANY]) != 0u;
+    bool done = false;
+    while (pass < 64u) {
+        if (ik >= n) {
+            if (!any) { done = true; break; }
+            pass++;
+            ik = 0u;
+            any = false;
+            continue;
         }
-        if (!any) break;
+        if (ovf.g.left + ovf.g.run < RES_CAP_ROUND) break;   // resume in the next command buffer
+        if (!rtake(ovf, false)) break;
+        if (load_u32(&istate[ik]) == 0u) {
+            if ((imp0[ik].x & IMP_INACTIVE) != 0u) atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);
+            else any |= process_import(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, true, ovf);
+        }
+        ik++;
     }
+    if (pass >= 64u) done = true;
+    atomic_store_explicit(&status[ST_FIN_PASS], pass, memory_order_relaxed);
+    atomic_store_explicit(&status[ST_FIN_NEXT], ik, memory_order_relaxed);
+    atomic_store_explicit(&status[ST_FIN_ANY], any ? 1u : 0u, memory_order_relaxed);
+    if (done) atomic_store_explicit(&status[ST_FIN_DONE], 1u, memory_order_relaxed);
 }
 
 // Synthetic prelude imports and the initial prelude state of every crate.

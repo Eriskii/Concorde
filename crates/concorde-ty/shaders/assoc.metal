@@ -8,7 +8,7 @@ struct NameTab {
     device const uint4* d1;
     device const uint4* d0;
     uint sb;  // symbol bits of the name table keys
-    device atomic_uint* fu;  // the fuel buffer (fuel.metal)
+    thread TyFuel* fu;  // the thread's fuel (fuel.metal)
 };
 
 // The assoc type named `name` of trait `tdef`, or NONE.
@@ -46,7 +46,7 @@ inline uint bound_trait(
 // The k-th supertrait bound node of a trait: its direct bounds, then the bounds of `where Self: ..` clauses.
 inline uint nth_super_bound(
     device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
-    uint trait_node, uint k, device atomic_uint* fu
+    uint trait_node, uint k, thread TyFuel* fu
 ) {
     uint n = 0u, f = 0u;
     uint c = trait_node + 1u, end = trait_node + size[trait_node];

@@ -210,7 +210,10 @@ fn create_pipeline(gpu: &BootGpu, b: &Arc<LibBuild>, lib: &Library, kernel: &str
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let mut st = b.lock();
     match made {
-        Ok(pso) => st.psos.push((kernel.to_string(), Shared(pso), ms)),
+        Ok(pso) => {
+            crate::flight::name_pipeline(&pso, kernel);
+            st.psos.push((kernel.to_string(), Shared(pso), ms))
+        }
         Err(e) => {
             st.error.get_or_insert(e);
         }

@@ -18,7 +18,7 @@ struct InstCtx {
     device const uint4* d0;
     device const uint* wlist;
     device const uint* koff;
-    device atomic_uint* fu;
+    thread TyFuel* fu;
 };
 
 // First static W node at or after `lo` whose arena node is at or after `key` (the end of a subtree).
@@ -145,7 +145,8 @@ inline bool inst_template(
     device const uint* pres [[buffer(4)]], device const uint4* d0 [[buffer(5)]], \
     device const uint* wlist [[buffer(6)]], device const uint* koff [[buffer(7)]], \
     device const uint4* wrec [[buffer(8)]], device const uint4* winfo [[buffer(9)]], \
-    device uint4* stp [[buffer(10)]], device const uint* parent [[buffer(25)]], device atomic_uint* fu [[buffer(30)]]
+    device uint4* stp [[buffer(10)]], device const uint* parent [[buffer(25)]], \
+    device atomic_uint* fu_buf [[buffer(30)]]
 
 // (x = static W count, y = static kid entries, z = first W node to examine, w unused)
 kernel void ty_inst_size(
@@ -155,7 +156,9 @@ kernel void ty_inst_size(
     device const uint* cw [[buffer(13)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= cw[0]) return;
+    if (w >= cw[0] || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_size, TY_CAP_ty_inst_size);
+    thread TyFuel* fu = &tf;
     uint4 st = stp[0];
     InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, fu};
     uint wl = 0u, sz = 0u, kk = 0u, root = NONE;
@@ -183,7 +186,9 @@ kernel void ty_inst_copy(
     device uint* wkaux        [[buffer(24)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= cw[0] || isz[w] == 0u) return;
+    if (w >= cw[0] || isz[w] == 0u || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_inst_copy, TY_CAP_ty_inst_copy);
+    thread TyFuel* fu = &tf;
     uint4 st = stp[0];
     InstCtx c = {head, parent, size, wpos, ppos, pres, d0, wlist, koff, fu};
     uint wl = 0u, sz = 0u, kk = 0u, root = NONE;

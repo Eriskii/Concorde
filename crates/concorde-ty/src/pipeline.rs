@@ -617,7 +617,8 @@ fn finish_run(ctx: &MetalContext, input: &TyInput, mut l: Lowered, mut run: Run)
     }
     let (gpu_ms, bound_ms) = (std::mem::take(&mut run.sub.gpu_ms), std::mem::take(&mut run.sub.bound_ms));
     let Run { alloc_ms, encode_ms, rounds, batches, rounds_encode_ms, .. } = run;
-    if std::env::var_os("CONCORDE_TY_DEBUG").is_some() {
+    // `CONCORDE_TY_BUFFERS=1`: the command buffers, their worst cases and pools (without the debug run's extra wait).
+    if std::env::var_os("CONCORDE_TY_DEBUG").is_some() || std::env::var_os("CONCORDE_TY_BUFFERS").is_some() {
         eprintln!("command buffers: gpu {gpu_ms:.2?} ms, worst cases {bound_ms:.1?} ms");
         for (k, taken, pool, stopped) in fuel::pools(l.interner.fuel.as_slice()) {
             eprintln!("  buffer {k}: {taken} of its pool of {pool} steps{}", if stopped { " (stopped)" } else { "" });

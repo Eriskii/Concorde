@@ -250,6 +250,44 @@ std's `rust_eh_personality` for Rust programs) gets the tables libunwind and the
 Std hello: 59 KB of `__unwind_info`, 82 KB of LSDAs. `tests/unwind.rs` reads the tables back the way libunwind and
 the personality do; `cpu_twin.rs`'s `unwind_tables_identical` compares the GPU path with the twin.
 
+## Dead-stripping
+
+The CPU back end leaves out of the written image every function nothing in it refers to, as `ld -dead_strip` does
+(`src/strip.rs`, `CpuBackend::dead_strip`; on in the driver, `CONCORDE_STRIP=0` turns it off). Everything is still
+compiled: every function is measured and emitted, its words checked like any other's. An op the back end cannot emit in
+a left-out function is reported (`CpuTimes::dead_rejects`) but does not stop the image, which does not need it; the
+driver stubs that function and reports it like any rejected one, without another back-end run.
+
+- **What is kept:** the entry function, the personality, every function a relocation outside the listed data items
+  points at, and, transitively, every function a kept one calls or takes the address of (`Call`, `FuncAddr`) and every
+  function a relocation in a data item it addresses (`GlobalAddr`) points at. The frontend lists the data items
+  (`ModuleBuf::data_items`; lowering's merge lists those it places: statics, vtables, `Location`s, promoted constants,
+  each addressed at its start); without a list, every relocation counts. The data image, the GOT and the TLV templates
+  are written whole.
+- **Layout:** a left-out function takes no room; the kept functions' ops follow each other as if the others were not
+  there. Each function is emitted on its own, its ops' offsets worked out as it is emitted (calls and relocations find a
+  function's first word in a table by function id): a kept one into the image, a left-out one into scratch memory at
+  the places its ops would have with every function kept, so its branches and the values its holes check are those of
+  the full image.
+- **What was measured:** where the frontend measured the functions as it wrote them (`ModuleBuf::measured`: lowering's
+  merge records every function's words, landing pads and references), the back end reads no op before it emits it:
+  the functions' first words come from those words, what the image keeps from those references. It reads the ops of
+  the others first (the base's functions, the entry wrapper, a function stubbed after the merge: `Measured::forget`).
+  Each op is measured once more where it is emitted, and a function whose words differ from the frontend's fails the
+  build (an internal error).
+- **Blocks:** a block belongs to the function whose ops contain it. When stripping, an op that names a block of another
+  function is rejected ("names a block of another function"); lowering makes none (std hello: none of 91k block
+  references leaves its function).
+- **Unwind tables:** entries and LSDAs for kept functions only; a function's last call site ends where the next kept
+  function starts.
+- **The GPU back end** (`CONCORDE_CG=gpu`) writes every function, byte-identical to the twin without stripping (which
+  is what `tests/cpu_twin.rs` compares). `tests/strip.rs` checks the rules above and runs every demo stripped and whole.
+
+Std hello (2026-12-12): 10,786 of 62,391 functions kept (509k of 2.47M ops; 2,598 of 9,713 data items reached), text
+23.9 -> 4.7 MB, executable 24.7 -> 5.3 MB, the back end 11-12 -> about 6.5 ms per run (docs/SPEED.md, "Dead-stripping"). That is what `main` reaches now that it unwinds and prints backtraces
+(lowering's replay finds 10,784 functions); with every data relocation a root, 14,215 functions would be kept, with none,
+2,957. std's backtraces print `<unknown>` frames as before (the string table is empty), the same frames before and after.
+
 ## Launch reliability
 
 **Import table.** dyld resolves every entry of the chained-fixup import table at launch (one symbol lookup through

@@ -58,7 +58,10 @@ applies those in call order and `write_raw` writes the tokens; `expand_builtin` 
 and the planned one are the same code. A round plans its builtins on the pool and applies them in node order
 (`driver/calls.rs`, `Expander::builtins_planned`).
 `derive/`: Clone, Copy, Debug, PartialEq (+ `StructuralPartialEq`), Eq, PartialOrd, Ord, Hash, Default,
-ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed, parsed like any output.
+ConstParamTy, `derive_const`, `TrivialClone`; written as Rust text, lexed, parsed like any output. The attribute may
+be written as a path (`#[::core::prelude::v1::derive(..)]`, libc's `s!`: `derive_head`). `Clone` of an item that also
+derives `Copy` (in any of its derive attributes) and has no type parameters is `*self`, as rustc's `is_simple` (a
+field's own `Clone` does not run; a 64-variant enum no longer matches every variant).
 
 ## Driver (`driver/`)
 

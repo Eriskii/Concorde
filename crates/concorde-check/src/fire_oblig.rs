@@ -7,6 +7,16 @@ use concorde_ty::print::Printer;
 use concorde_ty::solve_cpu::Status;
 
 impl Chk<'_> {
+    /// Whether `t` (resolved) holds an integer or float variable still undecided.
+    fn has_class_var(&mut self, t: u32) -> bool {
+        let r = self.resolve(t);
+        r & concorde_ty::consts::CONST_TAG == 0
+            && self
+                .s
+                .tcx
+                .any_node(r, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| matches!(tcx.as_infer(y), Some((_, 1 | 2))))
+    }
+
     pub fn fire_oblig(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
@@ -55,6 +65,13 @@ impl Chk<'_> {
         self.register_nested = true;
         let st = self.solve_trait(bi, p.a, &args, true);
         self.register_nested = false;
+        // A selected impl whose nested obligations decide an integer or float literal's type: rustc registers them
+        // (`Result<i64, E>: Product<Result<{integer}, E>>` needs `i64: Product<{integer}>`, which only `i64`
+        // satisfies); the evaluation reports what they bound.
+        if st == Status::Ok && !self.use_eval && args.iter().any(|&a| self.has_class_var(a)) {
+            self.use_eval = true;
+            let _ = self.solve_trait(bi, p.a, &args, true);
+        }
         self.use_eval = false;
         if crate::dbg::on(crate::dbg::OBL) {
             eprintln!("  -> {st:?}");

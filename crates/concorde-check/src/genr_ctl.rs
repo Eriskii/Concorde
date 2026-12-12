@@ -160,7 +160,7 @@ impl Chk<'_> {
             self.unify(ct, ty::BOOL);
             let bt = self.ty[self.g(bi, cs[2 * i + 1]) as usize];
             if has_else {
-                self.coerce_site(bi, self.g(bi, cs[2 * i + 1]), bt, t);
+                self.coerce_arm(bi, self.g(bi, cs[2 * i + 1]), bt, t);
             } else {
                 self.coerce_site(bi, self.g(bi, cs[2 * i + 1]), bt, ty::UNIT);
             }
@@ -168,7 +168,7 @@ impl Chk<'_> {
         if has_else {
             let e = *cs.last().unwrap();
             let et = self.ty[self.g(bi, e) as usize];
-            self.coerce_site(bi, self.g(bi, e), et, t);
+            self.coerce_arm(bi, self.g(bi, e), et, t);
         } else {
             self.unify(t, ty::UNIT);
         }
@@ -194,7 +194,7 @@ impl Chk<'_> {
                 self.unify(gt, ty::BOOL);
             }
             let bt = self.ty[self.g(bi, body) as usize];
-            self.coerce_site(bi, self.g(bi, body), bt, t);
+            self.coerce_arm(bi, self.g(bi, body), bt, t);
         }
         if kids.len() == 1 {
             self.unify(t, ty::NEVER);

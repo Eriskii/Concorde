@@ -47,7 +47,10 @@ mkdir -p "$OUT/a" "$OUT/b"
 a="$OUT/a/hello" b="$OUT/b/hello"
 target/release/concorde build "$hello" -o "$a" --timings >"$OUT/hello.log" 2>&1 &&
     target/release/concorde build "$hello" -o "$b" >>"$OUT/hello.log" 2>&1 || fail=1
-if [ "$fail" = 0 ] && cmp -s "$a" "$b"; then same=identical; else same=DIFFERENT; fail=1; fi
+# A third build on 4 threads (the same path: the root file's name is part of the panic locations, as in rustc).
+mkdir -p "$OUT/t4"
+CONCORDE_THREADS=4 target/release/concorde build "$hello" -o "$OUT/t4/hello" >>"$OUT/hello.log" 2>&1 || fail=1
+if [ "$fail" = 0 ] && cmp -s "$a" "$b" && cmp -s "$a" "$OUT/t4/hello"; then same="identical (also on 4 threads)"; else same=DIFFERENT; fail=1; fi
 printf 'hello: builds %s, runs: %s, %s\n' "$same" "$(python3 -c "import subprocess,sys;p=subprocess.run([sys.argv[1]],capture_output=True,close_fds=False);print(repr(p.stdout.decode()), 'exit', p.returncode)" "$a")" \
     "$(grep -E '^total|total ' "$OUT/hello.log" | head -1)"
 
@@ -62,6 +65,16 @@ target/release/examples/check --max-nodes 400 --limit 100000 --threads 8 --oracl
 printf 'oracle: %s | %s | semantic %s\n' "$(grep -E '^bodies:' "$OUT/check.log")" \
     "$(grep -E '^  TOTAL' "$OUT/check.log" | awk '{print $(NF-3), $(NF-2)}')" \
     "$(grep SEMANTIC "$OUT/check.log" | awk -F: '{s+=$NF} END {print s+0}')"
+
+tripped
+# GPU kernels: no out-of-line call writes through a thread reference (a platform fault, docs/GPU-SAFETY.md), and the
+# resolver gives the same results over 60 std runs.
+gpu_tests=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-gpu --test call_conv -- --test-threads=1 2>&1 |
+    grep -E '^test result' | tr '\n' ' ')
+det=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-resolve --test determinism -- --test-threads=1 2>&1 |
+    grep -E '^test result' | tr '\n' ' ')
+echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN}"
+case "$gpu_tests$det" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
 
 tripped
 target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1

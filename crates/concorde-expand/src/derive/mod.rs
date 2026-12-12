@@ -206,14 +206,9 @@ fn derive_list(ex: &Expander, item: usize) -> Vec<(String, bool)> {
     let mut out = vec![];
     for (lo, hi) in ex.effective_attrs(item) {
         let t = &ex.toks;
-        if t.kind[lo] != kind::IDENT
-            || (t.aux[lo] != ex.names.derive && t.aux[lo] != ex.names.derive_const)
-            || lo + 1 >= hi
-        {
-            continue;
-        }
-        let is_const = t.aux[lo] == ex.names.derive_const;
-        for (a, b) in split_commas(t, lo + 2, hi - 1) {
+        let Some(name) = ex.derive_head(lo, hi) else { continue };
+        let is_const = t.aux[name] == ex.names.derive_const;
+        for (a, b) in split_commas(t, name + 2, hi - 1) {
             if let Some(last) = (a..b).rev().find(|&i| t.kind[i] == kind::IDENT) {
                 out.push((ex.sym_text(t.aux[last]), is_const));
             }

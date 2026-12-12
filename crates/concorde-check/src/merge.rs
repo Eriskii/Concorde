@@ -249,6 +249,14 @@ impl Map {
 /// Interns deltas into `dst`, one chunk at a time. A delta's prefix (`Delta::base`, else `Import::new`'s) must be a
 /// prefix of `dst`: chunks checked on an interner the destination extends (a solver started before the param env
 /// table was imported) map onto the same ids as chunks checked on the destination's own prefix.
+/// Where an `Import` is (`Import::state`, `Import::resume`).
+#[derive(Clone, Copy)]
+pub struct ImportState {
+    base: Base,
+    next_closure: u32,
+    closure_base: u32,
+}
+
 pub struct Import<'a> {
     pub dst: &'a mut Tcx,
     base: Base,
@@ -260,6 +268,16 @@ impl<'a> Import<'a> {
     /// `closure_base`: the first def number renumbered closures get (past every real def).
     pub fn new(dst: &'a mut Tcx, base: Base, closure_base: u32) -> Import<'a> {
         Import { dst, base, next_closure: closure_base, closure_base }
+    }
+
+    /// An import into `dst` that goes on where an earlier one over the same destination stopped (`state`).
+    pub fn resume(dst: &'a mut Tcx, state: ImportState) -> Import<'a> {
+        Import { dst, base: state.base, next_closure: state.next_closure, closure_base: state.closure_base }
+    }
+
+    /// Where this import is, to `resume` it.
+    pub fn state(&self) -> ImportState {
+        ImportState { base: self.base, next_closure: self.next_closure, closure_base: self.closure_base }
     }
 
     pub fn chunk(&mut self, d: &Delta) -> Map {

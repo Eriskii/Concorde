@@ -5,10 +5,9 @@ use crate::abi::*;
 use crate::repr::Repr;
 use crate::tycx::AdtKind;
 use concorde_resolve::consts::dk;
-use concorde_resolve::harness::cfg::{CfgSet, eval_pred};
 use concorde_syntax::ast;
 use concorde_ty::consts::NONE;
-use concorde_ty::dump::{Dump, pattern};
+use concorde_ty::dump::{Dump, pattern, repr};
 use concorde_ty::solve_cpu::World;
 use std::collections::HashMap;
 
@@ -75,66 +74,19 @@ fn apply_repr(toks: &[String], r: &mut Repr) {
     }
 }
 
-/// The `repr` of an item: `#[repr(..)]` attributes, and `#[cfg_attr(PRED, repr(..))]` whose predicate holds on
-/// aarch64-apple-darwin (the header arena is not expanded, so `cfg_attr` is still there).
+/// The `repr` of an item: its `repr(..)` lists (`concorde_ty::dump::repr::repr_lists`, `cfg_attr` included) and
+/// `#[rustc_scalable_vector]`.
 fn parse_repr(d: &Dump, n: u32) -> Repr {
-    let p = &d.c.parsed;
-    let cfg = CfgSet::darwin_aarch64(&[]);
     let mut r = Repr::default();
-    for a in d.children(n) {
-        if d.kind(a) != ast::ATTR {
-            continue;
+    let lists = repr::repr_lists(d, n, |name, toks| {
+        // SVE vectors and tuples of them (`core_arch::aarch64::sve`): see `scalable_type`.
+        if name == "rustc_scalable_vector" {
+            r.scalable = true;
+            r.scalable_lanes = toks.iter().find_map(|t| t.parse::<u8>().ok()).unwrap_or(0);
         }
-        let name = d.sym(d.payload(a));
-        let (t0, t1) = (p.ast.tok_lo.as_slice()[a as usize] as usize, p.ast.tok_hi.as_slice()[a as usize] as usize);
-        let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
-        match name.as_str() {
-            "repr" => apply_repr(&toks, &mut r),
-            // SVE vectors and tuples of them (`core_arch::aarch64::sve`): see `scalable_type`.
-            "rustc_scalable_vector" => {
-                r.scalable = true;
-                r.scalable_lanes = toks.iter().find_map(|t| t.parse::<u8>().ok()).unwrap_or(0);
-            }
-            "cfg_attr" => {
-                // `# [ cfg_attr ( PRED , attr , .. ) ]`: find `(` after cfg_attr, evaluate PRED, then the `repr(..)` lists.
-                let Some(open) = toks.iter().position(|t| t == "cfg_attr").map(|i| i + 1) else { continue };
-                let (holds, after) = eval_pred(p, t0 + open + 1, &cfg);
-                if !holds {
-                    continue;
-                }
-                let rest: Vec<&String> = toks[after - t0..].iter().collect();
-                let mut i = 0;
-                while i < rest.len() {
-                    if rest[i] == "repr" && rest.get(i + 1).is_some_and(|t| *t == "(") {
-                        let (mut depth, mut j) = (0, i + 1);
-                        let mut inner: Vec<String> = Vec::new();
-                        while j < rest.len() {
-                            match rest[j].as_str() {
-                                "(" => depth += 1,
-                                ")" => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            if depth > 0 && j > i + 1 {
-                                inner.push(rest[j].clone());
-                            }
-                            j += 1;
-                        }
-                        // `inner` has no leading `(`: pad so the `packed ( N )` / `align ( N )` offsets line up.
-                        let mut padded = vec![String::from("repr"), String::from("(")];
-                        padded.extend(inner);
-                        apply_repr(&padded[2..], &mut r);
-                        i = j;
-                    }
-                    i += 1;
-                }
-            }
-            _ => {}
-        }
+    });
+    for list in &lists {
+        apply_repr(list, &mut r);
     }
     r
 }

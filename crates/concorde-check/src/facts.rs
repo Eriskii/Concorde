@@ -63,6 +63,8 @@ pub struct Facts {
     pub unstable: FxMap<u32, String>,
     /// Per crate: the features its root enables (`#![feature(..)]`, also inside `cfg_attr`).
     pub crate_features: Vec<Vec<String>>,
+    /// Per crate: its edition (2015, 2018, 2021, 2024).
+    pub crate_edition: Vec<u16>,
 }
 
 impl Facts {

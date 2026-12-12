@@ -1,4 +1,4 @@
-// The crate name rustc derives from a file name with `-` in it (`f10_crate_name_paths`), as `module_path!` and
+// The crate name rustc derives from a file name with `-` in it (`f17_crate_name_paths`), as `module_path!` and
 // `type_name` show it, and `file!` as the file was named on the command line, the same as a `#[track_caller]`
 // location's file.
 mod inner {

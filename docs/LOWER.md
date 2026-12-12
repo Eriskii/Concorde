@@ -62,8 +62,12 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    (`Location`s, vtables) are kept once per content (relocation targets in merged terms) and laid out by a hash of
    their content, statics once per def in def order, promoted constants by the function that made them and their
    place in it; imports by name. The data is laid out while the ops are copied; then each copy thread points its
-   functions' data addresses at it. The output is the same for any shard count above one and any thread count, on
-   every run (std hello's executable is identical for 2, 3, 5, 7, 16 and 32 shards and 4, 9 and 16 threads); against
+   functions' data addresses at it. For code generation the merge also lists the data items it places
+   (`ModuleBuf::data_items`) and, as it copies them, measures the functions: each one's instruction words, whether it
+   has landing pads, and the functions and data items it refers to (`ModuleBuf::measured`), so the back end dead-strips
+   and places them without reading their ops first (codegen `IR.md`, "Dead-stripping"). The output is the same for any
+   shard count above one and any thread count, on every run (std hello's executable is identical for 2, 3, 5, 7, 16 and
+   32 shards and 4, 9 and 16 threads); against
    the rounds it replaces, every function's ops are the same (61,538 functions, op codes, types and flags compared by
    name), in a different order, and the images are smaller (rodata 285 -> 168 KB, data 349 -> 247 KB, 11,803 -> 8,721
    relocations: the shards' copies are merged).
@@ -547,6 +551,21 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
+- **`FnPtr::addr`** (`call.rs`, `shim_call`, builtin `fn_ptr_addr`; 2026-12-12, "complete2"): the solver's builtin
+  `FnPtr` candidate of a fn pointer resolves `addr` to a shim, which is the pointer itself as `*const ()` (fn pointer
+  `==`, `Ord`, `Hash`, `Debug` through `impl<F: FnPtr> PartialEq for F`).
+- **`try` blocks** (`expr_ctl.rs`, `try_block_expr`; "complete2"): the block is on `loops` under `TRY_LABEL`, and a
+  `?` inside (`try_expr`) stores `<R as FromResidual<_>>::from_residual(residual)` of the block's type into the
+  block's result, drops to the block's scope and jumps to its end, like a labeled `break`; outside one it returns as
+  before. A block without a tail is `from_output(())`. (It used to resolve `from_residual` against the function's
+  return type: `FlattenCompat::size_hint`'s `try { fhi?.checked_add(bhi?)? .. }` was a stub, so `flatten().rev()`
+  and friends trapped.)
+- **Overloaded `-` and `!`** (`expr_ops.rs`, `unary`; "complete2"): an operand that is a struct, an enum or a
+  reference calls `Neg::neg` / `Not::not` (`-vector`, `!ip`, `-&x`); they were "neg of a non-number".
+- **`vtable_size`, `vtable_align`** (`intrinsics.rs`): words 1 and 2 of the vtable (`DynMetadata::size_of`).
+- **`#[rustc_comptime]` fns are not lowering roots** (driver `pipeline.rs`): they run only in const evaluation, and
+  rustc emits no code for them (the `type_info` reflection intrinsics have none). **`__rust_abort`** (declared by
+  panic_abort) is std's `rt::__rust_abort`, unwinding or not (`unwind.rs`, `internal_symbol`).
 - **core_arch's LLVM intrinsics** (`llvm.rs`, `arch_table.rs`; 2026-12-12): every fn of an `extern "unadjusted"`
   block (NEON, SVE and SVE2, CRC32, AES/SHA/SM, `rndr`, MTE, `llvm.prefetch`, `llvm.vector.insert`) is the machine code
   rustc 1.99.1 emits for it. `tools/archgen.py` parses core_arch's declarations (link name, types; `archgen_parse.py`),

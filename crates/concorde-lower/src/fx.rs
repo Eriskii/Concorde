@@ -40,6 +40,9 @@ pub struct DropEnt {
     pub depth: u32,
 }
 
+/// The label of a `try` block on `Fx::loops` (a `?` inside breaks to it; no break or continue names it).
+pub const TRY_LABEL: u32 = u32::MAX - 1;
+
 pub struct LoopCx {
     pub label: u32,
     pub brk: Block,

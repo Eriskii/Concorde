@@ -272,7 +272,10 @@ impl Chk<'_> {
         }
         let Some(hl) = self.head(l) else {
             // A class variable on the left with a reference on the right is the `i32 + &i32` case: wait for fallback.
-            if self.phase < 1 {
+            // A general variable on the left (another operator's output, its projection still pending) waits for the
+            // last phase: rustc has its type by now (`(A ^ (B >> 1)) >> 1` on `F::Int`, where unifying took the
+            // literal's `i32` for the `^`).
+            if self.phase < 1 || (self.phase < 2 && self.is_unresolved_var(l)) {
                 return Fire::Wait;
             }
             self.unify(l, r);

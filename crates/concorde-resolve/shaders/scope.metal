@@ -98,26 +98,44 @@ inline uint use_words(
 // What use-tree leaf `lf` of a block imports, resolved in the owner's scope as `block_use` does: a glob's container,
 // else the type namespace (traits brought into scope, also as `_`), else the value namespace. Twin:
 // `twin::scope::use_leaf_res`.
-__attribute__((noinline)) PathOut use_leaf_res(
+__attribute__((noinline)) PathOutF use_leaf_res_ool(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, uint d, uint m, uint cr,
-    uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, thread RFuel& ovf
+    uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, RFuel ovf
 ) {
     uint sw[PATH_MAX_SEGS];
     uint cnt = use_words(t, a, lf, cr, tok_ctx, ctx_crate, has_hyg, sw, ovf);
     PathOut p;
-    if (cnt == 0u) { p.res = 0u; p.rest = 0u; p.flags = PF_UNRESOLVED; return p; }
+    if (cnt == 0u) { p.res = 0u; p.rest = 0u; p.flags = PF_UNRESOLVED; return pathf(p, ovf); }
     p = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_TYPE, ed, ovf);
-    if ((flags_of(a.head[lf]) & A_F_GLOB) != 0u || (p.res != 0u && res_class(p.res) != RC_ERR)) return p;
-    return resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_VALUE, ed, ovf);
+    if ((flags_of(a.head[lf]) & A_F_GLOB) != 0u || (p.res != 0u && res_class(p.res) != RC_ERR)) return pathf(p, ovf);
+    p = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, NS_VALUE, ed, ovf);
+    return pathf(p, ovf);
+}
+
+// `use_leaf_res_ool` with the thread's fuel in and out.
+inline PathOut use_leaf_res(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint lf, uint d, uint m, uint cr,
+    uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint has_hyg, thread RFuel& ovf
+) {
+    PathOutF r = use_leaf_res_ool(t, a, d0, n_defs, lf, d, m, cr, ed, tok_ctx, ctx_crate, has_hyg, ovf);
+    ovf = r.f;
+    return r.o;
+}
+
+// A resolution and the thread's fuel after it (`block_use_ool`).
+struct ResF { uint res; RFuel f; };
+
+inline ResF resf(uint res, RFuel f) {
+    ResF r; r.res = res; r.f = f; return r;
 }
 
 // `use` items of block `blk`: the leaf that binds `name`, resolved as a path in the owner's scope. 0 if none. With
 // `glob`, the glob leaves instead (`use super::*;` in a body): `name` looked up in the container their path names (a
 // block's explicit names come first, then its globs, then the blocks around). Twin: `twin::scope::block_use`.
-__attribute__((noinline)) uint block_use(
+__attribute__((noinline)) ResF block_use_ool(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns,
     bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate,
-    uint has_hyg, thread RFuel& ovf
+    uint has_hyg, RFuel ovf
 ) {
     uint want = glob ? A_F_GLOB : 0u;
     uint end = blk + a.size[blk];
@@ -139,17 +157,29 @@ __attribute__((noinline)) uint block_use(
                 uint cont = t.d1[res_payload(g.res)].y;
                 if (cont == NONE) continue;
                 Look l = look_in(t, cont, ns, name, NONE, uint3(NONE, NONE, NONE), m, ovf);
-                if (l.status == LK_FOUND && l.res != 0u && l.res != ABSENT && res_class(l.res) != RC_ERR) return l.res;
+                if (l.status == LK_FOUND && l.res != 0u && l.res != ABSENT && res_class(l.res) != RC_ERR)
+                    return resf(l.res, ovf);
                 continue;
             }
             uint alias = a.payload[lf];
             uint bound = (alias != NONE) ? alias : sw[cnt - 1u];
             if (bound != name || alias == SYM_UNDERSCORE) continue;
             PathOut o = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, ns, ed, ovf);
-            if (o.res != 0u && res_class(o.res) != RC_ERR) return o.res;
+            if (o.res != 0u && res_class(o.res) != RC_ERR) return resf(o.res, ovf);
         }
     }
-    return 0u;
+    return resf(0u, ovf);
+}
+
+// `block_use_ool` with the thread's fuel in and out.
+inline uint block_use(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint blk, uint name, uint ns,
+    bool glob, uint d, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate,
+    uint has_hyg, thread RFuel& ovf
+) {
+    ResF r = block_use_ool(t, a, d0, n_defs, blk, name, ns, glob, d, m, cr, ed, tok_ctx, ctx_crate, has_hyg, ovf);
+    ovf = r.f;
+    return r.res;
 }
 
 // Segment words and namespace of a path node.
@@ -162,8 +192,8 @@ struct Words {
     bool pbc;   // an identifier pattern that may name a constant (no `ref`, `mut` or `@`)
 };
 
-// The segment words of record node `i` (of kind `k`) in crate `cr`.
-__attribute__((noinline)) void node_words(
+// The segment words of record node `i` (of kind `k`) in crate `cr`. Inline: it writes the caller's `Words`.
+inline void node_words(
     thread const Tab& t, thread const Arena& a, uint i, uint k, uint cr, device const uint* tok_ctx,
     device const uint* ctx_crate, uint hy, thread Words& wd, thread RFuel& ovf
 ) {
@@ -206,22 +236,14 @@ struct NameCache {
     uint2 val[NAME_CACHE];
 };
 
-// Block items and `use`s (innermost first; a const used as a generic argument as a value), then `first_named`, through
-// the cache.
-__attribute__((noinline)) uint scope_first(
-    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread NameCache& nc,
-    thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
-    device const uint* ctx_crate, uint hy, uint w0, uint ns0, uint ns_last, uint n, thread uint& flags,
-    thread RFuel& ovf
+// Block items and `use`s (innermost first; a const used as a generic argument as a value), then `first_named`: the
+// lookup of `scope_first` past its cache, out of line. Returns what it found and the flags it adds.
+__attribute__((noinline)) FirstF scope_first_ool(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint* blocks, uint nb,
+    uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint hy,
+    uint w0, uint ns0, uint ns_last, uint n, RFuel ovf
 ) {
     bool single_ty = n == 1u && ns_last == NS_TYPE;
-    uint x = ns0 | (single_ty ? 4u : 0u);
-    uint top = (nb > 0u) ? blocks[nb - 1u] : NONE;
-    uint slot = (w0 ^ (dd * 7u) ^ (top * 13u)) & (NAME_CACHE - 1u);
-    if (all(nc.key[slot] == uint4(w0, x, dd, top))) {
-        flags |= nc.val[slot].y;
-        return nc.val[slot].x;
-    }
     uint first = 0u;
     uint fl = 0u;
     for (uint r = nb; r > 0u && first == 0u; r--) {   // at most BODY_BLOCKS
@@ -239,15 +261,37 @@ __attribute__((noinline)) uint scope_first(
             first = block_item(a, d0, n_defs, blocks[r - 1u], w0, NS_VALUE, ovf);
     }
     if (first == 0u) first = first_named(t, a, d0, n_defs, dd, m, cr, w0, ns0, ns_last, n, fl, ovf);
+    return firstf(first, fl, ovf);
+}
+
+// `scope_first_ool` through the cache. Inline: it writes the caller's cache.
+inline uint scope_first(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread NameCache& nc,
+    thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
+    device const uint* ctx_crate, uint hy, uint w0, uint ns0, uint ns_last, uint n, thread uint& flags,
+    thread RFuel& ovf
+) {
+    bool single_ty = n == 1u && ns_last == NS_TYPE;
+    uint x = ns0 | (single_ty ? 4u : 0u);
+    uint top = (nb > 0u) ? blocks[nb - 1u] : NONE;
+    uint slot = (w0 ^ (dd * 7u) ^ (top * 13u)) & (NAME_CACHE - 1u);
+    if (all(nc.key[slot] == uint4(w0, x, dd, top))) {
+        flags |= nc.val[slot].y;
+        return nc.val[slot].x;
+    }
+    FirstF r = scope_first_ool(t, a, d0, n_defs, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, ns0,
+                               ns_last, n, ovf);
+    ovf = r.f;
     nc.key[slot] = uint4(w0, x, dd, top);
-    nc.val[slot] = uint2(first, fl);
-    flags |= fl;
-    return first;
+    nc.val[slot] = uint2(r.res, r.flags);
+    flags |= r.flags;
+    return r.res;
 }
 
 // A path from its words; `first` is what the locals gave its first segment (0: nothing). Then the block items and
-// `use`s (innermost first), the generics of `dd` and the module scope, and the rest of the path.
-__attribute__((noinline)) PathOut resolve_words(
+// `use`s (innermost first), the generics of `dd` and the module scope, and the rest of the path. Inline: it writes the
+// caller's cache (`scope_first`).
+inline PathOut resolve_words(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const Words& wd,
     uint first, thread NameCache& nc, thread const uint* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed,
     device const uint* tok_ctx, device const uint* ctx_crate, uint hy, thread RFuel& ovf

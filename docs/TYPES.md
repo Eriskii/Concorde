@@ -551,24 +551,121 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    candidate without nested obligations: `<T as DiscriminantKind>::Discriminant: Hash`); a projection selected that
    way takes the bound's binding or a supertrait's (`type D: DInt<H = Self>`, `Int: BitAnd<Output = Self>`), else it
    is rigid.
-45. **A literal unsizes to `dyn`** (`fire_basic.rs`, `fire_coerce`, `is_lit_var`; 2026-12-12, "sweep"): `&22` (or
+Since complete's third round ("complete2", 2026-12-12):
+
+45. Solver: **an enum's `DiscriminantKind::Discriminant` is its `repr` integer** (`builtin.rs`, `builtin_proj`;
+   `World::discr_ty`, filled by `world_build.rs` from the `repr(..)` lists that `concorde_ty::dump::repr` reads, the
+   same walk the layout's ADT table uses): `isize` only without a `repr(int)` (rustc's `ReprOptions::discr_type`; a
+   `repr(C)` enum too). It was `isize` for every enum, so `mem::discriminant(&Ordering::Less).hash(..)` and
+   `#[derive(Hash)]` on a `repr(u8)` / `repr(i16)` enum hashed 8 bytes where rustc hashes 1 or 2: different hash values
+   and a different iteration order of hash maps keyed by such enums. M4 `f10_discriminant_hash`.
+
+46. **An operator whose left operand is a general variable waits for the last phase** (`fire_ops.rs`, `fire_binop`):
+   in phase 1 it unified the operand with the right one, which is right for an integer variable (`i32 + &i32`) but not
+   for another operator's output whose projection is still pending: in `(F::EXP_MASK ^ (F::SIGN_MASK >> 1)) >> 1` on
+   `F::Int` (with `Shr<i32>` and `Shr<u32>` both bounds, the inner shift's output waits for the literal's fallback)
+   the outer `>>` made the `^` an `{integer}`, so `i32` (compiler_builtins' `sqrt_round`: two back-end rejects; also
+   `String::from_utf16le_lossy`'s `&str + &str` and two `collect` instances). Oracle: semantic 328 -> 310, exact
+   99.31% -> 99.32%. M5 `q02_op_outputs`.
+
+47. **Associated-type bounds** (`prep/synth.rs`, `assoc_bound_sites` beside the tables, `assoc_bounds` in the serial
+   tail after `synth_params`): the predicate kernel skips `Name: Bounds` bindings (`preds.metal`, `A_F_ASSOC_BOUND`),
+   so a CPU pass adds their rows to the owner's range (relocated to the end of the table, as `synth_params` does), with
+   the tags of the bound they are written in: `P: Pattern<Searcher<'a>: Clone>` adds `<P as Pattern>::Searcher: Clone`,
+   `I: Iterator<Item: IntoIterator<IntoIter = U, Item = U::Item>>` adds `<I as Iterator>::Item: IntoIterator` and the
+   two projections on it, nested bounds recursively (to 4 levels); a GAT with lifetime arguments only is the plain
+   projection (regions are erased), one with type arguments is skipped. Defaults that are `Self` (`Rhs = Self`) take
+   the projection (`bound_args`; the header lowering gives a bound without a self type the error type there, also in
+   `impl Trait`). Flatten, FlatMap, str's pattern iterators, `try_process` (`Option`/`Result` `collect` and `sum`),
+   in-place collection (`SourceIter<Source: AsVecIntoIter>`) and `Pin`'s `cmp`/`hash` are written with them.
+48. Solver: **an impl's nested obligations are normalized** (`step_cand.rs`, `norm_in_obl`): a trait obligation's
+   arguments and a projection obligation's arguments and term go through a `NORM` child first, as rustc normalizes the
+   predicates it instantiates. `<char as Pattern>::Searcher: DoubleEndedSearcher` was asked of the alias itself (no
+   impl matches an alias: `Lines::next_back` and every `rev()` over a str pattern iterator failed once rule 47 gave
+   the impl that bound), and `<<Map<I, F> as Iterator>::Item as IntoIterator>::Item == <<U as IntoIterator>::IntoIter
+   as Iterator>::Item` compared unnormalized sides.
+49. **An `if` / `match` whose arms are different fn items is a fn pointer** (`fire_basic.rs`, `arm_lub`; arms are
+   `coerce_arm` sites, `c = 4`): an arm coercion from a fn item into the still unknown arms' type waits in phase 0 until
+   every arm's type is known; if they are fn items of different defs or arguments (or fn pointers), the arms' type is
+   the fn pointer of the first one's signature, and each arm reifies (rustc's least upper bound). It used to take the
+   first arm's fn item type, so `let f: fn(I) -> Vec<T> = const { if c { from_iter_in_place } else { .. } }` always
+   called the first (in-place collection of `Vec<Vec<i32>>` into `Vec<i32>` panicked "in_place_collectible() prevents
+   this" once rule 47 made that impl apply).
+50. **A constructor argument that is a reference to an array waits for the field type** (`fire_call.rs`, `c = 1`, as
+   rule 16 for closures): `before == Some(b"")` with `before: Option<&[u8]>` types `Some(b"")` against
+   `Option<&[u8]>` (rustc's expectation through the comparison's right side), so the literal unsizes. It was
+   `Option<&[u8; 0]>` and `PartialEq` did not resolve: `std::path::rsplit_file_at_dot` (so `Path::extension`,
+   `file_stem`, `with_extension`) was a stub.
+51. **A method's obligations are registered before its arguments coerce, and a reference coercion drains its body's
+   queue before deciding the target pointee** (`fire_method.rs`; `fire_basic.rs`, as rule 32): rustc selects pending
+   obligations before each argument (`resolve_vars_with_obligations`), so in `set.contains(&x)` with `x: &T` the
+   bound `T: Borrow<?Q>` makes `?Q = T` and `&&T` derefs to `&T`; the coercion used to unify first and make `?Q`
+   `&T` (`BTreeSet` intersection and difference called a stub `find_key_index::<&i32>`; `CStr::partial_cmp` picked
+   `PartialOrd<&[u8]>`).
+52. **A selected obligation whose arguments hold an integer or float variable is also evaluated** (`fire_oblig.rs`):
+   the selected impl's nested obligations may decide the literal (`Result<i64, E>: Product<Result<{integer}, E>>`
+   needs `i64: Product<{integer}>`, which only `i64` satisfies); rustc registers them. The literal was the fallback
+   `i32`, and `product` resolved `i64: Product<i32>` to nothing.
+53. Solver: **`FnPtr` is a builtin trait of fn pointers** (`builtin.rs`, lang item `fn_ptr_trait`), and its `addr` a
+   shim (`resolve.rs` `fn_ptr_addr`, lowered in `call.rs` to the pointer itself): `==`, `Ord`, `Hash` and `Debug` of
+   fn pointers (`impl<F: FnPtr> PartialEq for F`) were stubs.
+
+   Oracle after 47-53: 10,712 compared, 99.36% exact, 252 semantic (from 10,705 / 99.32% / 310). Std hello: 54,098
+   bodies clean (54,074), stubs 104 -> 84 (rules 45-53, with the lowering's `try` blocks and `FnPtr::addr`, LOWER.md).
+   M4 `f11_assoc_bounds`, `f12_lub_try_fnptr`. Kernels: the lockstep path (`CONCORDE_CHECK_GPU=1`, off by default)
+   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites).
+
+54. **A struct literal through a type alias** (`gen_misc.rs`, `gen_struct`): `os_unfair_lock { .. }` with `type
+   os_unfair_lock = os_unfair_lock_s` is the aliased struct with the alias's arguments (was "struct literal path").
+55. **An `extern` type in a body's type** (`lower_ty.rs`): `*const VTable` is the foreign type, as the header lowering
+   makes it (`DynMetadata`'s `vtable_ptr`, `eq`, `cmp`, `hash` were "type path to a non-type").
+56. **A qualified path with an associated type, then an item** (`qpath.rs`, `gen_qself_assoc_item`):
+   `<B as ToOwned>::Owned::default()` is a type-relative path on the (normalized) projection (`Cow`'s `Default`).
+57. Solver: **an obligation on a projection that cannot normalize yet is undecided** (`step_cand.rs`, `open_alias`):
+   `<?B as ToOwned>::Owned: Default` (rule 47's bound of `Cow`'s `Default` impl, while `?B` is unknown) is ambiguous,
+   as in rustc, not false (`Cow::default()` found no item).
+
+From agent drops' reports (tests/ui sweep):
+
+58. **Captures follow the edition** (`capture.rs`, `finish_closure`; `Facts::crate_edition`, `Chk::edition`): before
+   2021 a closure captures whole variables (rustc's `enable_precise_capture`): every place is truncated to its
+   variable after the `move` / by-value / `Drop` adjustments (a `&mut` dereference cut off turns a mutable borrow
+   unique). 94% of the tests/ui cases are 2015. The edition is the body's crate's (a closure written by a macro of
+   another edition takes the body's). M7 `d04` under 2015-2024.
+59. **`into_iter()` on an array or a boxed slice follows the edition** (`probe.rs`): `IntoIterator`
+   (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is no by-value candidate of an array before 2021 nor
+   of a boxed slice before 2024, so the autoref'd impl iterates references. M7 `d18` under 2018-2024.
+60. **A call through references or a box to a fn pointer, fn item or closure takes its inputs from the type**
+   (`fire_call.rs`, `overloaded_call`, `callable_inputs`): `(&f)(&s)` with `f: fn(&str)` coerces `&String` to `&str`;
+   the builtin `Fn*` selection reports no inputs, so the arguments unified with fresh ones and the callee got a thin
+   pointer for a fat one (`drop/issue-23611-enum-swap-in-drop` crashed).
+61. **A by-value `rest @ ..` of an array is an array** (`fire_pat.rs`): `let [first, rest @ ..] = [D; 4]` binds
+   `[D; 3]` (was a slice: an unsized local, garbage drops).
+62. **Elements of an array literal after the first are checked against the element type** (`genr.rs`,
+   `tuple_expected`; rustc's `check_expr_array` hint): in `[("a", f as fn()), ("b", g)]` the tuple's `g` is a
+   coercion site and reifies (it stayed a zero-sized fn item, and calling it crashed).
+   M4 `f15_fnref_rest_tuples`.
+
+Since the tests/ui sweep's fixes ("sweep", 2026-12-12; M4 `f18`-`f20`):
+
+63. **A literal unsizes to `dyn`** (`fire_basic.rs`, `fire_coerce`, `is_lit_var`; 2026-12-12, "sweep"): `&22` (or
    `*const {float}`) against `&dyn Tr` is an unsizing coercion: a literal's class variable is never an object type,
    so the reference coercion no longer unifies it with the target (`heads_compatible` lets a variable through), and
    the object's trait goes in as the obligation (`unsize_hint`). The unification had failed silently, so no `Unsize`
    was recorded and the thin pointer was stored as a fat one (a garbage vtable: `let a: &dyn Foo = &22` crashed).
-46. **Solver: vtable slots by trait ref** (`solve_cpu/resolve.rs`, `vtable_slot`, `super_refs`): a supertrait named
+64. **Solver: vtable slots by trait ref** (`solve_cpu/resolve.rs`, `vtable_slot`, `super_refs`): a supertrait named
    with other arguments is another segment (`trait A: PartialEq<Foo> + PartialEq<Bar>`, rustc's segments are trait
    refs), and the slot of `<dyn A as PartialEq<Bar>>::eq` is in the segment whose arguments match. The lowerer builds
    the vtable over the same refs (`dynobj.rs`, `vtable`): each impl is resolved with the segment's arguments (they
    were left out, so a generic supertrait's slots were null).
-47. **Nested obligations** (`fire.rs`, `nested_obligations`; `fire_oblig.rs` sets `register_nested`): when a registered
+65. **Nested obligations** (`fire.rs`, `nested_obligations`; `fire_oblig.rs` sets `register_nested`): when a registered
    obligation selects an impl, the impl's where-clauses with the impl's arguments become obligations of the body if
    they still hold inference variables, as rustc's fulfillment registers them. `Vec<?T>: PartialEq<&[usize]>` selects
    `impl PartialEq<&[U]> for Vec<T, A> where T: PartialEq<U>`; `?T: PartialEq<usize>` then waits and decides a
    literal's variable (`{integer}` against `usize`), which fell back to `i32` (`assert_eq!(v, [0, 1, 2])` with a
    `Vec<usize>` reached `SlicePartialEq<i32> for usize`, which no impl provides: a stub). Oracle 99.31% / 328 semantic
    -> 99.33% / 303 (10,706 compared).
-48. **Box patterns** (`gen_pat.rs`, `fire_pat.rs`; `box_patterns`): `box p` peels references like the other
+66. **Box patterns** (`gen_pat.rs`, `fire_pat.rs`; `box_patterns`): `box p` peels references like the other
    non-reference patterns (rustc's `AdjustMode::Peel`), waits for the matched type, which must be a `Box<T>`, and
    relates `p` to `T` in the same binding mode (was unsupported). The lowerer tests and binds `p` in the box's
    contents (`box_deref`); a by-value binding moves out of them and clears the scrutinee's flag like any partial move

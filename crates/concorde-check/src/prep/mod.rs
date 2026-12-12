@@ -259,7 +259,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
         });
         let sites = sc.spawn(move || {
             let dump = dr;
-            synth::impl_trait_sites(dump.0)
+            (synth::impl_trait_sites(dump.0), synth::assoc_bound_sites(dump.0))
         });
         let facts = sc.spawn(move || {
             let dump = dr;
@@ -292,7 +292,10 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let sites = sites.join().unwrap();
             drop(sp);
             let sp = span("prepare_world tail: synth_params");
-            synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
+            synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.0);
+            drop(sp);
+            let sp = span("prepare_world tail: assoc_bounds");
+            synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
             facts.sig_consts = anon::anon_consts(dump, &w.resolved, &mut sworld, &mut tcx, threads);

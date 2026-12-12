@@ -376,8 +376,15 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let stage = if why.starts_with("parse") { 0 } else { 1 };
         sc.fail(stage, why.to_string());
     }
-    // Non-generic bodies are the lowering roots (failed ones too: they become counted stubs).
-    let mut roots: Vec<u32> = body_kind.iter().map(|x| x.0).filter(|&d| non_generic(&p.sworld, &p.tcx, d)).collect();
+    // Non-generic bodies are the lowering roots (failed ones too: they become counted stubs). A `#[rustc_comptime]`
+    // fn runs only in const evaluation: rustc emits no code for it (its intrinsics have none), and neither do we.
+    let abits = dump.l.abits.as_slice();
+    let comptime = |d: u32| {
+        let n = p.sworld.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+        abits.get(n as usize).is_some_and(|&b| b & (1 << concorde_ty::consts::attr::COMPTIME) != 0)
+    };
+    let mut roots: Vec<u32> =
+        body_kind.iter().map(|x| x.0).filter(|&d| non_generic(&p.sworld, &p.tcx, d) && !comptime(d)).collect();
     roots.sort_unstable();
     sc.roots = roots.len();
     sc.roots_consts = roots.iter().filter(|&&d| is_const(&p.sworld, d)).count();
@@ -568,15 +575,17 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let trim = std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0");
     if trim {
         std::thread::spawn(|| {
-            // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
-            concorde_cpu::Qos::Background.set_current();
+            // At the pool workers' class (`Utility`): codegen is short (about 6 ms for std hello since dead-stripping),
+            // and what this and the world's freeing have not done by the exit is left to the kernel's teardown (at
+            // `Background` they ended after codegen and the teardown grew by 7 ms; docs/SPEED.md, "Dead-stripping").
+            concorde_cpu::Qos::Utility.set_current();
             let _s = trace::span("trim the large blocks' reservations");
             concorde_cpu::big::trim()
         });
     }
     if let Some(w) = world {
         std::thread::spawn(move || {
-            concorde_cpu::Qos::Background.set_current();
+            concorde_cpu::Qos::Utility.set_current();
             let s = trace::span("free the front's world");
             w.free();
             drop(s);

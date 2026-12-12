@@ -261,11 +261,49 @@ impl Solver<'_> {
         self.tcx.resolve(t, &w.st.ivar)
     }
 
+    /// `t` with the aliases inside it normalized (a `NORM` child, in slot 1 of the obligation), as rustc normalizes
+    /// the predicates it instantiates: `t` itself when it has none or the normalization gives no type. `None`: the
+    /// child is not done yet.
+    fn norm_in_obl(&mut self, g: u32, w: &mut CandWork, i: usize, t: u32) -> Option<u32> {
+        if t == UNSET || t & CONST_TAG != 0 || self.tcx.flags(t) & tf::HAS_PROJ == 0 {
+            return Some(t);
+        }
+        let (canon, vars) = self.tcx.canonicalize(&[t]);
+        let key = Key([op::NORM << 24, canon[0], w.env, 0]);
+        match self.child(g, key, &mut w.last[i][1])? {
+            (_, a) if matches!(a.status, Status::Ok | Status::Rigid) => Some(self.tcx.uncanon(a.term, &vars)),
+            _ => Some(t),
+        }
+    }
+
+    /// Whether `t` is a projection whose arguments still hold inference variables (it may normalize once they are known).
+    fn open_alias(&self, t: u32) -> bool {
+        t != UNSET && t & CONST_TAG == 0 && self.tcx.kind(t) == tk::ALIAS_PROJ && self.tcx.flags(t) & tf::HAS_INFER != 0
+    }
+
+    /// `norm_in_obl` of each of `elems`; `None` while one is not done.
+    fn norm_all_in_obl(&mut self, g: u32, w: &mut CandWork, i: usize, elems: &mut [u32]) -> Option<()> {
+        for e in elems.iter_mut() {
+            *e = self.norm_in_obl(g, w, i, *e)?;
+        }
+        Some(())
+    }
+
     fn obl_step(&mut self, g: u32, w: &mut CandWork, i: usize) -> OblRes {
         match w.obls[i].clone() {
             Obl::Trait { def, args } => {
-                let elems: Vec<u32> = args.iter().map(|&a| self.resolved(w, a)).collect();
+                let mut elems: Vec<u32> = args.iter().map(|&a| self.resolved(w, a)).collect();
                 if self.tcx.as_infer(elems[0]).is_some() {
+                    return OblRes::Stuck;
+                }
+                // `<char as Pattern>::Searcher: DoubleEndedSearcher` (an impl's associated-type bound) is about
+                // `CharSearcher`.
+                if self.norm_all_in_obl(g, w, i, &mut elems).is_none() {
+                    return OblRes::Wait;
+                }
+                // A projection that cannot normalize yet (`<?B as ToOwned>::Owned: Default`) is undecided, as rustc's
+                // ambiguous projection, not false.
+                if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
                     return OblRes::Stuck;
                 }
                 let (canon, vars) = self.tcx.canonicalize(&elems);
@@ -307,8 +345,21 @@ impl Solver<'_> {
                         OblRes::Fail(Answer::of(Status::No))
                     };
                 }
-                let elems = self.tcx.list(e[2]).to_vec();
+                let mut elems = self.tcx.list(e[2]).to_vec();
                 if self.tcx.as_infer(elems[0]).is_some() {
+                    return OblRes::Stuck;
+                }
+                // The projection's own arguments and the term are normalized too: `<<Map<I, F> as Iterator>::Item
+                // as IntoIterator>::Item == <<U as IntoIterator>::IntoIter as Iterator>::Item` holds through
+                // `<U as IntoIterator>::Item` on both sides.
+                let want = self.resolved(w, term);
+                let mut want = [want];
+                if self.norm_all_in_obl(g, w, i, &mut elems).is_none()
+                    || self.norm_all_in_obl(g, w, i, &mut want).is_none()
+                {
+                    return OblRes::Wait;
+                }
+                if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
                     return OblRes::Stuck;
                 }
                 let (canon, vars) = self.tcx.canonicalize(&elems);
@@ -320,7 +371,7 @@ impl Solver<'_> {
                         Status::Ok | Status::Rigid => {
                             let got = self.tcx.uncanon(a.term, &vars);
                             let got = self.resolved(w, got);
-                            let want = self.resolved(w, term);
+                            let want = self.resolved(w, want[0]);
                             if unify_tgt(&self.tcx, got, want, &mut w.st) {
                                 OblRes::Done
                             } else {

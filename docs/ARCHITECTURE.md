@@ -88,8 +88,10 @@ above codegen.
    order we expose must not depend on the race (e.g. intern symbols by rank of first occurrence).
 8. **Small kernels.** Metal has no offline compiler here (no Xcode), so shaders compile at runtime. v1's giant
    libraries took 7+ minutes and 18 GB in `MTLCompilerService`. Rules: one stage = several small libraries; no
-   `noinline` mega-functions; no recursion (Metal forbids it anyway); large per-thread state lives in device
-   memory, not `thread` arrays. Each library must compile in under 1 s cold, built in isolation with
+   `noinline` mega-functions; an out-of-line function takes its inputs by value or `thread const` reference and
+   returns its outputs in a small struct, never writing its caller's memory through a `thread` reference (that makes
+   results wrong now and then on this GPU: docs/GPU-SAFETY.md, "Out-of-line calls"); no recursion (Metal forbids it
+   anyway); large per-thread state lives in device memory, not `thread` arrays. Each library must compile in under 1 s cold, built in isolation with
    `set_source_salt` (Metal's on-disk cache otherwise hides compile cost); every crate has a test that asserts it.
    Libraries are declared lazily and built in parallel with `prewarm`. Benchmarks state whether the shader cache
    was warm.

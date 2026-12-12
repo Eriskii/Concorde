@@ -19,6 +19,8 @@ pub struct Env<'a> {
     pub chunk: u32,
     /// Words of explicit stack per unit (`ERR_STACK` beyond that).
     pub stack_cap: u32,
+    /// A unit's budget is `isa::unit_fuel_uncapped` (a whole file on the CPU) instead of the GPU's capped one.
+    pub uncapped_fuel: bool,
 }
 
 /// The per-unit status words (`uerr` and `ustat` on the GPU).

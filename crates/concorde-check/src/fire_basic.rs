@@ -1,7 +1,7 @@
 //! Coercion sites, projections, obligations, casts, `?`.
 
 use crate::ast::{NONE, k, lit};
-use crate::cx::{Adj, Chk};
+use crate::cx::{Adj, Chk, pk};
 use crate::fire::Fire;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{tk, ty};
@@ -21,6 +21,61 @@ impl Chk<'_> {
         if node != NONE {
             self.adj.entry(node).or_default().push(a);
         }
+    }
+
+    /// The other arms of the `if` / `match` whose arm `i` is (`c = 4` coercions of the same body into the same type).
+    fn arm_sources(&mut self, i: usize) -> Vec<u32> {
+        let p = self.pend[i];
+        let to = self.shallow(p.b);
+        let mut v = vec![];
+        for j in 0..self.pend.len() {
+            let q = self.pend[j];
+            if q.kind == pk::COERCE && q.c == 4 && q.body == p.body && self.shallow(q.b) == to {
+                v.push(self.shallow(q.a));
+            }
+        }
+        v
+    }
+
+    /// Whether an arm's type is still unknown (`arm_lub` cannot decide yet).
+    fn arm_sources_pending(&mut self, i: usize) -> bool {
+        let srcs = self.arm_sources(i);
+        srcs.iter().any(|&s| self.is_infer(s))
+    }
+
+    /// The fn pointer type the arms of arm `i`'s `if` / `match` coerce to: when every arm is known, none is a
+    /// non-fn type, and they are not all the same fn item (fn items of different defs or arguments, fn pointers;
+    /// `!` arms coerce to anything). The first fn item's or fn pointer's signature, as rustc's least upper bound.
+    fn arm_lub(&mut self, i: usize) -> Option<u32> {
+        let bi = self.pend[i].body as usize;
+        let srcs: Vec<u32> = self.arm_sources(i).into_iter().filter(|&s| self.kind(s) != tk::NEVER).collect();
+        if srcs.iter().any(|&s| !matches!(self.kind(s), tk::FN_DEF | tk::FN_PTR)) {
+            return None;
+        }
+        let first = *srcs.first()?;
+        let first_r = self.resolve(first);
+        if srcs.iter().all(|&s| self.resolve(s) == first_r) {
+            return None;
+        }
+        if let Some(&fp) = srcs.iter().find(|&&s| self.kind(s) == tk::FN_PTR) {
+            return Some(fp);
+        }
+        let e = self.ent(first);
+        let args = self.list(e[2]);
+        let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
+        let (ins, out) = if ctor { self.ctor_sig(bi, e[1], &args) } else { self.inst_sig(bi, e[1], &args) }?;
+        // The header word (safety, ABI) is the def's own: a constructor's is a safe Rust fn's.
+        let sig = self.w.ty_of[e[1] as usize];
+        let head = if !ctor && sig != 0 && self.s.tcx.kind(sig) == tk::FN_PTR {
+            self.s.tcx.list(self.s.tcx.ent(sig)[1])[0]
+        } else {
+            0
+        };
+        let mut l = vec![head];
+        l.extend(ins);
+        l.push(out);
+        let lid = self.s.tcx.intern_list(&l);
+        Some(self.mk(tk::FN_PTR, lid, 0))
     }
 
     /// Can `x` and `y` (shallow-resolved heads) possibly unify at the top?
@@ -115,6 +170,23 @@ impl Chk<'_> {
             self.record_adj(p.node, Adj::NeverToAny);
             return Fire::Done;
         }
+        if tk_ == tk::INFER && p.c == 4 && fk == tk::FN_DEF {
+            // An arm that is a fn item, the arms' type still unknown: rustc's least upper bound of two different fn
+            // items (or a fn item and a fn pointer) is a fn pointer (`if c { yes } else { no }`, in-place collect's
+            // `const { if .. { from_iter_in_place } else { SpecFromIterNested::from_iter } }`), so the arms' type is
+            // decided once every arm's type is known; unifying with the first made the second arm the first.
+            match self.arm_lub(i) {
+                Some(fp) => {
+                    self.unify_now(to, fp);
+                    let now = self.shallow(p.b);
+                    if !self.is_infer(now) {
+                        return self.fire_coerce(i);
+                    }
+                }
+                None if self.phase == 0 && self.arm_sources_pending(i) => return Fire::Wait,
+                None => {}
+            }
+        }
         if tk_ == tk::INFER {
             // A site that waits for its target (a closure body, a borrowed tuple element) waits only when the source
             // could coerce to something else: a pointer, a fn item or closure (to a fn pointer), a box.
@@ -172,6 +244,17 @@ impl Chk<'_> {
                     self.record_adj(p.node, Adj::Borrow { mutable: m });
                     self.record_adj(p.node, Adj::Unsize);
                     return Fire::Done;
+                }
+                // About to decide the target pointee from the source's: what this body's obligations bound before
+                // this argument goes in first (`T: Borrow<?Q>` selected `?Q = T`, so `&&T` derefs to `&T` in
+                // `set.contains(&small_next)`), as rule 32 drains before taking the source's type.
+                if self.is_infer(sb) && self.phase == 0 {
+                    let n = self.inf.own_drains;
+                    self.inf.drain_own(&mut self.s.tcx);
+                    let nb = self.shallow(b);
+                    if self.inf.own_drains != n && !self.is_infer(nb) {
+                        return self.fire_coerce(i);
+                    }
                 }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
                 // A literal's class variable (`&22` as `&dyn Foo`) is never an object type: it unsizes (below), and

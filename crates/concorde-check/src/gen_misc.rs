@@ -177,6 +177,20 @@ impl Chk<'_> {
                 }
                 (self.ent(st)[1], st)
             }
+            // A type alias of a struct (`os_unfair_lock { .. }` with `type os_unfair_lock = os_unfair_lock_s`): the
+            // aliased type, with the alias's arguments (the lowering takes the struct from the literal's type).
+            res::DEF if rest == 0 && self.w.kind(res::payload(r)) == dk::TY_ALIAS => {
+                let al = res::payload(r);
+                let given = self.path_args(bi, pn, false);
+                let args = self.complete_args_infer(al, &given);
+                let at = self.s.tcx.subst(self.w.ty_of[al as usize], &args);
+                let at = self.norm_aliases(bi, at);
+                let at = self.shallow(at);
+                if self.kind(at) != tk::ADT || self.w.kind(self.ent(at)[1]) != dk::STRUCT {
+                    return self.unsupported(bi, "struct literal through an alias");
+                }
+                (self.ent(at)[1], at)
+            }
             _ => return self.unsupported(bi, "struct literal path"),
         };
         self.unify(t, at);

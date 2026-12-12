@@ -16,4 +16,5 @@ pub mod opcheck;
 pub mod opcodes;
 pub mod randir;
 pub mod stencil_gen;
+pub mod strip;
 pub mod unwind;

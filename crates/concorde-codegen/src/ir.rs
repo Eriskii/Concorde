@@ -84,6 +84,65 @@ pub struct ModuleBuf {
     /// The personality routine of the landing pads (`set_personality`) and the data offset of the pointer to it; a
     /// module with one gets `__unwind_info` and LSDAs.
     pub personality: Option<(FuncId, u32)>,
+    /// Items of the data image as `(offset, length)`, in offset order, where a frontend lists them (lowering's merge
+    /// does). A dead-stripping back end (`strip.rs`) then keeps a function a relocation points at only when kept code
+    /// addresses that relocation's item; relocations outside every listed item always count.
+    pub data_items: Vec<(u32, u32)>,
+    /// What a frontend measured of the functions while it wrote their ops (lowering's merge does), so the back end
+    /// need not read those ops before it emits them (`Measured`).
+    pub measured: Option<Box<Measured>>,
+}
+
+/// The functions whose ops fill `ops[lo..hi]` (one after the other, each from its `Prologue`), measured by the frontend
+/// that wrote them: per function its instruction words (the sum of `StencilCheck::op_words` over its ops), whether a
+/// call in it has a landing pad, and what it refers to. A change to a function's ops after that is announced with
+/// `forget`.
+#[derive(Default)]
+pub struct Measured {
+    pub lo: u32,
+    pub hi: u32,
+    /// The functions, in op order.
+    pub funcs: Vec<MeasuredFn>,
+    /// Their references, in pieces (`MeasuredFn::refs`): a function id (`Call`, `FuncAddr`), or a data offset with
+    /// `REF_DATA` set (`GlobalAddr` of the data image).
+    pub refs: Vec<Vec<u32>>,
+}
+
+/// Marks a data offset among `Measured::refs`.
+pub const REF_DATA: u32 = 1 << 31;
+
+/// One function of `Measured`.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct MeasuredFn {
+    pub first: u32,
+    pub id: u32,
+    /// Words of all its ops; `u32::MAX` once forgotten (the back end measures it again).
+    pub words: u32,
+    pub pads: bool,
+    /// `refs[piece][lo..hi]`.
+    pub refs: (u32, u32, u32),
+}
+
+impl Measured {
+    /// The function whose ops start at `first`, if measured.
+    pub fn func_at(&self, first: u32) -> Option<&MeasuredFn> {
+        let i = self.funcs.partition_point(|f| f.first < first);
+        self.funcs.get(i).filter(|f| f.first == first && f.words != u32::MAX)
+    }
+
+    /// The id of the function whose ops start at `first`, if listed (forgotten or not).
+    pub fn id_at(&self, first: u32) -> Option<u32> {
+        let i = self.funcs.partition_point(|f| f.first < first);
+        self.funcs.get(i).filter(|f| f.first == first).map(|f| f.id)
+    }
+
+    /// Announces that the ops of the function starting at op `first` changed: it is measured again.
+    pub fn forget(&mut self, first: u32) {
+        let i = self.funcs.partition_point(|f| f.first < first);
+        if let Some(f) = self.funcs.get_mut(i).filter(|f| f.first == first) {
+            f.words = u32::MAX;
+        }
+    }
 }
 
 impl ModuleBuf {
@@ -105,6 +164,8 @@ impl ModuleBuf {
             tdata: Vec::new(),
             tbss_len: 0,
             personality: None,
+            data_items: Vec::new(),
+            measured: None,
         })
     }
 

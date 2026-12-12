@@ -226,10 +226,24 @@ impl Expander {
     }
 
     pub(super) fn has_derive(&self, n: usize) -> bool {
+        self.effective_attrs(n).iter().any(|&(lo, hi)| self.derive_head(lo, hi).is_some())
+    }
+
+    /// The name token of a `derive` / `derive_const` attribute's content `lo..hi`: `derive(..)`, or a path to it as
+    /// libc's `s!` writes it (`::core::prelude::v1::derive(::core::clone::Clone, ..)`). `None` for other attributes.
+    pub(crate) fn derive_head(&self, lo: usize, hi: usize) -> Option<usize> {
+        let t = &self.toks;
         let (d, dc) = (self.names.derive, self.names.derive_const);
-        self.effective_attrs(n)
-            .iter()
-            .any(|&(lo, _)| self.toks.kind[lo] == kind::IDENT && (self.toks.aux[lo] == d || self.toks.aux[lo] == dc))
+        let mut i = lo;
+        while i < hi && (t.kind[i] == kind::IDENT || (t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32)) {
+            i += 1;
+        }
+        // `i` is the opening group; the token before it names the attribute.
+        if i == lo || i >= hi || !kind::is_open(t.kind[i]) {
+            return None;
+        }
+        let name = i - 1;
+        (t.kind[name] == kind::IDENT && (t.aux[name] == d || t.aux[name] == dc)).then_some(name)
     }
 
     pub(super) fn link_mod(&mut self, node: usize) {

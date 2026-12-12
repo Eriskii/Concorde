@@ -77,7 +77,8 @@ impl World {
             let b = sc.spawn(|| impl_tables(i));
             let c = sc.spawn(|| lang_and_preds(i));
             let m = maps(i);
-            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), m)
+            let r = discr_tys(d);
+            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), (m, r))
         });
         let (defs, gen_total, gen_own, mut ty_of, dflags) = pd;
         let (impls, tent, tseg, spec_parent) = ip;
@@ -89,7 +90,7 @@ impl World {
             }
         }
         let (lang, lang_def, pred_first, pred_count, preds) = lp;
-        let (assoc, fields, trait_fns, trait_tys) = mp;
+        let ((assoc, fields, trait_fns, trait_tys), discr_ty) = mp;
         let _ = n_defs;
         World {
             defs,
@@ -113,8 +114,20 @@ impl World {
             trait_tys,
             envs: Vec::new(),
             env_of: FxMap::default(),
+            discr_ty,
         }
     }
+}
+
+/// The discriminant types of the enums with a `repr(int)` (`World::discr_ty`).
+fn discr_tys(d: &Dump<'_>) -> FxMap<u32, u32> {
+    let mut m = FxMap::default();
+    for def in d.defs.iter().filter(|x| x.kind == dk::ENUM && x.node != NONE) {
+        if let Some(t) = crate::dump::repr::repr_discr_ty(d, def.node) {
+            m.insert(def.id, t);
+        }
+    }
+    m
 }
 
 type PerDef = (Vec<DefInfo>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);

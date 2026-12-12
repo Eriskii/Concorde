@@ -78,6 +78,8 @@ impl Solver<'_> {
         let yes = Some(Vec::new());
         match lkind {
             lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT => yes,
+            // `FnPtr` (its `addr` is a compiler-made body): fn pointers only, not fn items.
+            lk::FN_PTR_TRAIT => (kind == tk::FN_PTR).then(Vec::new),
             lk::META_SIZED | lk::SIZED => {
                 let unsized_ok = lkind == lk::META_SIZED;
                 match kind {
@@ -201,7 +203,10 @@ impl Solver<'_> {
             },
             lk::DISCRIMINANT_TYPE => match e[0] {
                 tk::PARAM | tk::ALIAS_PROJ | tk::INFER => BiProj::Rigid,
-                tk::ADT if self.w.kind(e[1]) == dk::ENUM => BiProj::Term(ty::INT0 + 5),
+                // `repr(int)`'s type, else `isize` (rustc's `ReprOptions::discr_type`).
+                tk::ADT if self.w.kind(e[1]) == dk::ENUM => {
+                    BiProj::Term(self.w.discr_ty.get(&e[1]).copied().unwrap_or(ty::INT0 + 5))
+                }
                 _ => BiProj::Term(ty::UINT0),
             },
             lk::METADATA_TYPE => match e[0] {

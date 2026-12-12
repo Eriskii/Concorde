@@ -181,6 +181,7 @@ impl Solver<'_> {
                     (lk::FN | lk::FN_MUT | lk::FN_ONCE, tk::FN_PTR | tk::FN_DEF) => "fn_ptr",
                     (lk::FN | lk::FN_MUT | lk::FN_ONCE, tk::CLOSURE) => "closure",
                     (lk::CLONE, _) => "clone",
+                    (lk::FN_PTR_TRAIT, tk::FN_PTR) => "fn_ptr_addr",
                     _ => "other",
                 };
                 Instance::Shim { method: item, args: args.to_vec(), builtin }

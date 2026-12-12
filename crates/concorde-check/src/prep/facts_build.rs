@@ -243,6 +243,7 @@ fn stability(d: &Dump<'_>, f: &mut Facts) {
     // Crate roots: the top modules (no parent); their node starts at the root file's first token.
     let n_crates = d.defs.iter().map(|x| x.krate as usize + 1).max().unwrap_or(0);
     f.crate_features = vec![vec![]; n_crates];
+    f.crate_edition = (0..n_crates).map(|k| d.c.specs.get(k).map_or(2024, |s| s.edition as u16)).collect();
     for root in d.defs.iter().filter(|x| x.parent == NONE && x.kind == dk::MOD && x.node != NONE) {
         if root.node as usize >= n_nodes || root.krate as usize >= n_crates {
             continue;

@@ -153,6 +153,11 @@ impl Chk<'_> {
                     }
                     c = blk;
                 }
+                // An element of an array literal after the first is checked against the element type the ones
+                // before it decided (rustc's `check_expr_array`: `[("a", f as fn()), ("b", g)]` reifies `g`); the first
+                // has the array's expectation.
+                k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
+                k::E_ARRAY => c = p,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
                 k::E_IF if b.kids(p).first() != Some(&c) => c = p,
                 k::ARM if b.kids(p).last() == Some(&c) => {
@@ -171,6 +176,13 @@ impl Chk<'_> {
     pub fn coerce_site(&mut self, bi: usize, node: u32, from: u32, to: u32) {
         self.push(Pending { kind: pk::COERCE, body: bi as u32, node, a: from, b: to, c: 0, seen: 0, alive: true });
         self.stats.created[pk::COERCE as usize] += 1;
+    }
+
+    /// `coerce_site` of an arm of an `if` / `match` into the expression's type (`c = 4`): the arms' least upper bound
+    /// (`fire_basic.rs`, `arm_lub`).
+    pub fn coerce_arm(&mut self, bi: usize, node: u32, from: u32, to: u32) {
+        self.coerce_site(bi, node, from, to);
+        self.pend.last_mut().unwrap().c = 4;
     }
 
     pub fn item(&mut self, kind: u8, bi: usize, node: u32) {

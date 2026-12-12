@@ -1,6 +1,5 @@
-//@ editions: 2021 2024
+//@ editions: 2015 2018 2021 2024
 // Closures: captures by move and by reference; 2021 captures disjoint fields, older editions whole variables.
-// (2015 and 2018 differ: the checker's capture analysis has no edition and always captures disjoint fields.)
 struct D(&'static str);
 impl Drop for D {
     fn drop(&mut self) {

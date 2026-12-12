@@ -417,11 +417,6 @@ impl Fx<'_, '_, '_> {
             self.drop_value(Pl { b: crate::fx::Base::Ptr(d), off: 0, meta: m }, pt)?;
             return Ok(V::Zst);
         }
-        // `FnPtr::addr` (lang item `fn_ptr_addr`), the compiler's impl for every fn pointer type: the pointer itself.
-        if path == "core::marker::FnPtr::addr" && args.first().is_some_and(|&a| self.cx.tkind(a) == tk::FN_PTR) {
-            let (v, _) = *vals.first().ok_or("FnPtr::addr without a receiver")?;
-            return Ok(V::Sc(self.sc(v, TY_PTR)?, TY_PTR));
-        }
         let inst = self.cx.lc.tcx.solver.resolve_instance(def, &args, 0);
         match inst {
             Instance::Item { def: d, args: a } => {
@@ -465,6 +460,11 @@ impl Fx<'_, '_, '_> {
                 let dst = self.obj(tl.size, tl.align);
                 self.copy(dst, p, tl.size);
                 Ok(self.load_v(dst, &tl))
+            }
+            // `FnPtr::addr` of a fn pointer (by value): the pointer itself, as `*const ()`.
+            "fn_ptr_addr" if name == "addr" => {
+                let v = self.sc(vals[0].0, TY_PTR)?;
+                Ok(V::Sc(v, TY_PTR))
             }
             // `Fn*::call*` of a fn pointer / fn item (`f.call((x,))`, `FnOnce::call_once(f, args)`), or `call_once` of a
             // closure by value: the arguments tuple untupled.

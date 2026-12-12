@@ -124,7 +124,8 @@ pub struct BodyBatch {
 }
 
 /// Parses, expands, flattens and name-resolves the bodies of the defs `defs` (fns, assoc fns, consts, assoc consts and
-/// statics that have one; a const initializer is wrapped as `fn() -> T { init }`), in one batch.
+/// statics that have one; a const initializer is wrapped as `fn() -> T { init }`), in one batch: `prepare_flat`, then
+/// `resolve_flat`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_batch(
     ex: &mut Expander,
@@ -136,6 +137,27 @@ pub fn prepare_batch(
     defs: &[u32],
     threads: usize,
 ) -> Result<BodyBatch, String> {
+    let flat = prepare_flat(ex, w, src, sworld, defs, threads)?;
+    resolve_flat(flat, w, dump, src, facts, sworld, threads)
+}
+
+/// The bodies of a batch parsed, expanded and flattened, before their paths are resolved (`resolve_flat`).
+pub struct Flat {
+    out: BodyBatch,
+    /// The body leaf of each prepared body.
+    leaf_of: Vec<u32>,
+}
+
+/// The first half of `prepare_batch`: every body parsed, expanded and flattened. It needs neither the front's body path
+/// records nor the facts' traits, so a caller can run it while the records are still being made.
+pub fn prepare_flat(
+    ex: &mut Expander,
+    w: &WorldRefs<'_>,
+    src: &mut BodySrc,
+    sworld: &SWorld,
+    defs: &[u32],
+    threads: usize,
+) -> Result<Flat, String> {
     let mut out = BodyBatch::default();
     let t = Instant::now();
     let mut picked: Vec<(u32, u32, u32)> = vec![];
@@ -237,9 +259,17 @@ pub fn prepare_batch(
         // Taking is a lookup and a move: serially, and only what is missing is flattened on threads (which would
         // otherwise wait for cores behind the param-env threads).
         Some(p) => {
-            let mut v: Vec<Option<Option<Body>>> =
-                picked.iter().map(|&(d, fnode, leaf)| p.take(fnode, leaf, d)).collect();
-            let miss: Vec<usize> = (0..v.len()).filter(|&i| v[i].is_none()).collect();
+            let mut v: Vec<Option<Body>> = Vec::with_capacity(picked.len());
+            let mut miss: Vec<usize> = vec![];
+            for (i, &(d, fnode, leaf)) in picked.iter().enumerate() {
+                match p.take(fnode, leaf, d) {
+                    Some(b) => v.push(b),
+                    None => {
+                        v.push(None);
+                        miss.push(i);
+                    }
+                }
+            }
             let fresh = par_map(&miss, threads, |&i| {
                 let (d, fnode, leaf) = picked[i];
                 let is_const = matches!(sworld.kind(d), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
@@ -250,9 +280,9 @@ pub fn prepare_batch(
                 }
             });
             for (&i, b) in miss.iter().zip(fresh) {
-                v[i] = Some(b);
+                v[i] = b;
             }
-            v.into_iter().map(|b| b.unwrap_or_default()).collect()
+            v
         }
         None => par_map(&picked, threads, |&(d, fnode, leaf)| {
             let fresh = || {
@@ -302,7 +332,21 @@ pub fn prepare_batch(
     drop(span);
     out.ms.push(("attribute diagnostics, flatten [cpu, threads]", ms(t)));
     progress(&format!("flatten {:.1} ms", ms(t)));
+    Ok(Flat { out, leaf_of })
+}
 
+/// The second half of `prepare_batch`: the paths of the flattened bodies, from the front's records (`w.bodies`, found
+/// by `src.leaf_rec`, with the blocks' traits of `facts.block_traits`) where it has them, else resolved here.
+pub fn resolve_flat(
+    flat: Flat,
+    w: &WorldRefs<'_>,
+    dump: &Dump<'_>,
+    src: &BodySrc,
+    facts: &Facts,
+    sworld: &SWorld,
+    threads: usize,
+) -> Result<BodyBatch, String> {
+    let Flat { mut out, leaf_of } = flat;
     out.inner_items = out.bodies.iter().map(|b| b.n_items as usize).sum();
     out.bodies_with_items = out.bodies.iter().filter(|b| b.n_items > 0).count();
     out.unexpanded = out.bodies.iter().map(|b| b.n_unexpanded as usize).sum();
@@ -314,8 +358,9 @@ pub fn prepare_batch(
     if let Some(br) = w.bodies {
         type Work<'a> = (&'a mut Body, u32);
         let mut work: Vec<Work<'_>> = out.bodies.iter_mut().zip(leaf_of.iter().copied()).collect();
+        let leaf_rec = &src.leaf_rec;
         let got: Vec<Option<(usize, usize)>> = par_map_mut(&mut work, threads, |(b, leaf)| {
-            let t = *src.leaf_rec.get(leaf)? as usize;
+            let t = *leaf_rec.get(leaf)? as usize;
             let blocks = facts.block_traits.get(&b.def).map_or(&[][..], Vec::as_slice);
             Some((br.of(t).len(), super::records::apply(b, br.of(t), blocks, w.merged_old, sworld)))
         });

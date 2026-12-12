@@ -1,4 +1,4 @@
-//! Builder helpers for atomics (see `IR.md`, "Atomics").
+//! Builder helpers for atomics (see `IR.md`, "Atomics") and machine instructions.
 
 use crate::builder::FuncBuilder;
 use crate::ir::Slot;
@@ -80,5 +80,38 @@ impl FuncBuilder<'_> {
     /// `fence(ord)`: relaxed emits nothing, acquire `dmb ishld`, release/acqrel `dmb ish`.
     pub fn fence(&mut self, ord: u8) {
         self.op(OP_FENCE, TY_I8, ord as u16, 0, 0, 0);
+    }
+}
+
+/// Machine instructions (`IR.md`, "Machine instructions"): registers loaded and stored around raw instruction words.
+impl FuncBuilder<'_> {
+    /// SIMD&FP register `v<reg>` (b/h/s/d/q by `ty`'s size) = `*(ptr + off)`.
+    pub fn vld(&mut self, ty: u8, reg: u8, ptr: Slot, off: u32) {
+        assert!(reg < 8 && ty != TY_PTR);
+        self.op(OP_VLD, ty, reg as u16, 0, ptr, off);
+    }
+
+    /// `*(ptr + off)` = SIMD&FP register `v<reg>` (b/h/s/d/q by `ty`'s size).
+    pub fn vst(&mut self, ty: u8, reg: u8, ptr: Slot, off: u32) {
+        assert!(reg < 8 && ty != TY_PTR);
+        self.op(OP_VST, ty, reg as u16, ptr, 0, off);
+    }
+
+    /// SVE register `z<reg>` (or `p<reg>` when `pred`) = the bytes at `ptr + off` (`off` < 4096).
+    pub fn zld(&mut self, pred: bool, reg: u8, ptr: Slot, off: u32) {
+        assert!(reg < 8 && off < 4096);
+        self.op(OP_ZLD, if pred { TY_I8 } else { TY_I128 }, reg as u16, 0, ptr, off);
+    }
+
+    /// The bytes at `ptr + off` (`off` < 4096) = SVE register `z<reg>` (or `p<reg>` when `pred`).
+    pub fn zst(&mut self, pred: bool, reg: u8, ptr: Slot, off: u32) {
+        assert!(reg < 8 && off < 4096);
+        self.op(OP_ZST, if pred { TY_I8 } else { TY_I128 }, reg as u16, ptr, 0, off);
+    }
+
+    /// One raw instruction word. It may use v0-v7, z0-z7, p0-p7 and x0-x15 freely (nothing lives in registers between
+    /// ops), and nothing else.
+    pub fn insn(&mut self, word: u32) {
+        self.op(OP_INSN, TY_I32, 0, 0, word, 0);
     }
 }

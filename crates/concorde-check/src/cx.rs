@@ -277,10 +277,11 @@ impl<'w> Chk<'w> {
         &mut self.s.tcx
     }
     pub fn unify(&mut self, a: u32, b: u32) {
-        self.inf.eqs.push((a, b));
+        self.inf.push(a, b);
     }
+    /// Unifies now, draining the current body's queued pairs (never another body's).
     pub fn unify_now(&mut self, a: u32, b: u32) -> bool {
-        self.inf.unify(&mut self.s.tcx, a, b)
+        self.inf.unify_in(&mut self.s.tcx, a, b)
     }
     pub fn fresh(&mut self) -> u32 {
         self.inf.fresh(&mut self.s.tcx, CLASS_ANY)

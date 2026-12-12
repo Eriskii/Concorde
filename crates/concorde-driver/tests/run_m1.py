@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
-usage: run_m1.py [--set m1|m2|m3|m4] [--out DIR] [name-substring ...]
+usage: run_m1.py [--set m1|m2|m3|m4|m5] [--out DIR] [name-substring ...]
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
-whose exit status (101) phase-1 panics reproduce.
+whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
+intrinsics and core::simd.
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end.
 `--out` defaults to a new directory per run: runs sharing one delete and rebuild each other's binaries while they
 execute. A reference that times out fails the program instead of comparing two timeouts.
@@ -44,12 +45,16 @@ def main():
         name = p[:-3]
         src = os.path.join(HERE, pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        flags = [] if pset in ("m3", "m4") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        flags = [] if pset in ("m3", "m4", "m5") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
-        rc, _, err = run(["rustc", "--edition", "2021"] + flags + [src, "-o", ref], 120,
-                         dict(os.environ, RUSTC_BOOTSTRAP="1"))
+        # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
+        for _ in range(3):
+            rc, _, err = run(["rustc", "--edition", "2021"] + flags + [src, "-o", ref], 120,
+                             dict(os.environ, RUSTC_BOOTSTRAP="1"))
+            if rc == 0 or err.strip():
+                break
         if rc != 0:
-            fails.append((name, "rustc failed: " + err.decode()[-300:])); continue
+            fails.append((name, "rustc failed (%s): " % rc + err.decode()[-300:])); continue
         rrc, rout, _ = run([ref])
         if rrc == "timeout":
             # A reference that never ends (a panic into a `loop {}` handler) tests nothing.

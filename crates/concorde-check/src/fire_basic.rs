@@ -85,6 +85,11 @@ impl Chk<'_> {
                 self.unify(p.a, p.b);
                 return Fire::Done;
             }
+            // A block without a tail is `!` or `()` by its own item, which decides it this round: a `!` coerces to
+            // anything (never-to-any), so the block must not take the target's type first.
+            if self.node_kind(p.node) == k::E_BLOCK && !self.block_has_tail(p.node) {
+                return Fire::Wait;
+            }
             // Target known and not a pointer-like type: nothing but unification can happen.
             if !self.is_infer(to)
                 && matches!(
@@ -116,8 +121,23 @@ impl Chk<'_> {
             let may_coerce =
                 matches!(fk, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::FN_DEF | tk::CLOSURE)
                     || (fk == tk::ADT && self.ent(from)[1] == self.lang.boxed);
-            if p.c == 1 && self.phase == 0 && may_coerce {
+            // `c = 3`: an argument whose target an earlier argument decides (`mem::replace(dest, src)`).
+            if (p.c == 1 || p.c == 3) && self.phase == 0 && may_coerce {
                 return Fire::Wait;
+            }
+            // About to take the source's type for an unknown target: rustc has unified everything checked before
+            // this site, so this body's queued equalities go in first, and the target may be known after all (the
+            // expected type of `Ok(&[])`, `Some(&self)` into a field, `LazyCell::new(T::default)`). Only this body's:
+            // a chunk-mate's queue must not change the outcome.
+            if self.phase == 0 {
+                let n = self.inf.own_drains;
+                self.inf.drain_own(&mut self.s.tcx);
+                if self.inf.own_drains != n {
+                    let to = self.shallow(p.b);
+                    if !self.is_infer(to) {
+                        return self.fire_coerce(i);
+                    }
+                }
             }
             self.unify(from, to);
             return Fire::Done;

@@ -120,6 +120,17 @@ impl<'a> Cx<'a> {
         self.w.kind(self.w.parent(def)) == dk::FOREIGN_MOD
     }
 
+    /// Is `def` a fn of an `extern "unadjusted"` block (an LLVM intrinsic core_arch declares)?
+    pub fn is_unadjusted(&mut self, def: u32) -> bool {
+        let sig = self.w.ty_of[def as usize];
+        if sig == 0 || self.tkind(sig) != concorde_ty::consts::tk::FN_PTR {
+            return false;
+        }
+        let hl = self.ent(sig)[1];
+        let hdr = self.list(hl)[0];
+        concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize) == Some(&"unadjusted")
+    }
+
     /// Does the fn `def` carry the attribute `name` (looked up in the expander's arena)?
     pub fn has_attr(&self, def: u32, name: &str) -> bool {
         let node = self.w.defs[def as usize].node;
@@ -137,11 +148,38 @@ impl<'a> Cx<'a> {
         let ast = &self.prov.refs.corpus.parsed.ast;
         let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
         let ex = self.prov.ex;
-        let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(lo)?, *ex.toks.hi.get(hi.checked_sub(1)?)?))
-            .into_owned();
+        // Token by token: a macro's transcription (`concat!("..nxv", $elt, "i1")`) has tokens from several places.
+        let mut text = String::new();
+        for t in lo..hi {
+            text.push_str(&String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(t)?, *ex.toks.hi.get(t)?)));
+            text.push(' ');
+        }
+        // `link_name = concat!("llvm..nxv", 2, "i1")` (core_arch's SVE predicate conversions, made by a macro).
+        if let Some(i) = text.find("concat") {
+            let inner = text[i + 6..].trim_start().strip_prefix('!')?.trim_start().strip_prefix('(')?;
+            let inner = &inner[..inner.find(')')?];
+            return Some(inner.split(',').map(|p| p.trim().trim_matches('"')).collect());
+        }
         let q0 = text.find('"')?;
         let q1 = q0 + 1 + text[q0 + 1..].find('"')?;
         Some(text[q0 + 1..q1].to_string())
+    }
+
+    /// The argument positions of `#[rustc_legacy_const_generics(i, ..)]` on the fn `def` (core_arch's intrinsics
+    /// called as `vshrn_n_u16(x, 4)`: the argument at each position is the fn's next const generic argument).
+    pub fn legacy_const_generics(&self, def: u32) -> Option<Vec<usize>> {
+        let c = self.item_attr_node(def, "rustc_legacy_const_generics")?;
+        let ast = &self.prov.refs.corpus.parsed.ast;
+        let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
+        let ex = self.prov.ex;
+        let mut v = vec![];
+        for t in lo..hi {
+            let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(t)?, *ex.toks.hi.get(t)?)).into_owned();
+            if let Ok(i) = text.parse::<usize>() {
+                v.push(i);
+            }
+        }
+        (!v.is_empty()).then_some(v)
     }
 
     /// Does the item `def` carry the outer attribute `name` (in the header AST, before expansion)?

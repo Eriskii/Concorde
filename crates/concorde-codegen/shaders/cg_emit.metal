@@ -55,6 +55,7 @@ inline uint patch_word(uint w, uint kind, ulong v, ulong pc, thread bool& bad) {
         }
         case K_PAGEOFF0: return w | uint(v & 0xFFFul) << 10;
         case K_PAGEOFF3: return w | uint((v & 0xFFFul) >> 3) << 10;
+        case K_WORD: return w | uint(v);
         default: return w;
     }
 }
@@ -118,18 +119,17 @@ kernel void cg_emit(
             out[0] = 0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u;   // ldr x9, [sp, #d]
             out[1] = 0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u;  // ldr x10, [sp, #a]
         }
-        // Bounded (docs/GPU-SAFETY.md): an offset past the field's 4,096 steps fails the compile, so the copy stops
-        // there instead of running on for every byte of `op.b` (at most 4,096 + 3 iterations).
         uint k = 2u, o = 0u;
+        // 32 bytes at a time: ldp q0, q1, [x10], #32; stp q0, q1, [x9], #32 (at most 1024 for 32 KiB).
+        for (uint i = 0; i < (n >> 5); i++) {
+            out[k++] = 0xACC10540u;
+            out[k++] = 0xAC810520u;
+        }
         for (uint s = 3; s != 0xFFFFFFFFu; s--) {
-            uint cnt = (s == 3u) ? (n >> 3) : ((n >> s) & 1u);
+            uint cnt = (s == 3u) ? ((n >> 3) & 3u) : ((n >> s) & 1u);
             for (uint i = 0; i < cnt; i++) {
                 uint imm = (o >> s) & 0xFFFu;
-                if ((o >> s) >= 4096u) {
-                    bad = true;
-                    s = 0u;
-                    break;
-                }
+                if ((o >> s) >= 4096u) bad = true;
                 out[k++] = (0x39400000u | (s << 30)) | (imm << 10) | (10u << 5);  // ldr{b,h,w,x} x0, [x10, #o]
                 out[k++] = (0x39000000u | (s << 30)) | (imm << 10) | (9u << 5);   // str  x0, [x9, #o]
                 o += 1u << s;

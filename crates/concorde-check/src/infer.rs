@@ -5,6 +5,10 @@
 //! id at the smaller one, so the result does not depend on the order equalities are processed in. Unifying two
 //! composite types pushes the child pairs onto `eqs`, which the next `drain` pass processes: this is the
 //! "emit child equalities into the next pass" step of the design.
+//!
+//! Variables never cross bodies, and a body's results must not depend on the other bodies of its wave (rustc checks
+//! every body on its own): every queued pair carries the body that queued it (`eq_body`, `cur_body` at the time), and
+//! `unify_in` drains only its own body's pairs, as if the body were alone. A full `drain` processes every pair.
 
 use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk};
 use concorde_ty::solve_cpu::Tcx;
@@ -28,6 +32,16 @@ pub struct Infer {
     pub ivar: Vec<u32>,
     pub class: Vec<u8>,
     pub eqs: Vec<(u32, u32)>,
+    /// The body that queued each pair of `eqs` (between drains; the pairs a drain pushes are its own), and per body
+    /// how many of the queued pairs are its.
+    pub eq_body: Vec<u32>,
+    eq_count: Vec<u32>,
+    /// The body whose generation or item is running (`NONE` outside any): queued pairs and fresh variables are its.
+    pub cur_body: u32,
+    /// Drains of one body's queued pairs in the middle of a round (`drain_own`, `unify_in`), counted.
+    pub own_drains: u64,
+    /// The kids of the two sides of a step (reused by every drain).
+    kids: (Vec<u32>, Vec<u32>),
     /// Alias pairs whose equality waits for normalization (`(a, b)`).
     pub deferred: Vec<(u32, u32)>,
     pub st: InferStats,
@@ -44,6 +58,11 @@ impl Infer {
             ivar: vec![UNSET; n_vars],
             class: vec![CLASS_ANY; n_vars],
             eqs: vec![],
+            eq_body: vec![],
+            eq_count: vec![],
+            cur_body: UNSET,
+            own_drains: 0,
+            kids: (vec![], vec![]),
             deferred: vec![],
             st: InferStats::default(),
             last_fail: None,
@@ -57,7 +76,7 @@ impl Infer {
         self.ivar.push(UNSET);
         self.class.push(class);
         if let Some(c) = self.census.as_mut() {
-            c.owner.push(c.cur_body);
+            c.owner.push(self.cur_body);
         }
         tcx.infer(v, class as u32)
     }
@@ -101,11 +120,33 @@ impl Infer {
         tcx.resolve_all(t, &self.ivar)
     }
 
-    /// The body the census attributes new variables to (`gpu::census`).
-    pub fn census_body(&mut self, b: u32) {
-        if let Some(c) = self.census.as_mut() {
-            c.cur_body = b;
+    /// The body whose generation or item runs from now on (`NONE`: none).
+    pub fn set_body(&mut self, b: u32) {
+        self.cur_body = b;
+    }
+
+    /// Queues `a = b` for the next drain, as a pair of the current body.
+    pub fn push(&mut self, a: u32, b: u32) {
+        self.push_for(a, b, self.cur_body);
+    }
+
+    /// Queues `a = b` as a pair of body `body`.
+    pub fn push_for(&mut self, a: u32, b: u32, body: u32) {
+        self.eqs.push((a, b));
+        self.eq_body.push(body);
+        if body != UNSET {
+            let b = body as usize;
+            if self.eq_count.len() <= b {
+                self.eq_count.resize(b + 1, 0);
+            }
+            self.eq_count[b] += 1;
         }
+    }
+
+    /// The queue is empty: no body has pairs in it.
+    pub(crate) fn queue_drained(&mut self) {
+        self.eq_body.clear();
+        self.eq_count.iter_mut().for_each(|c| *c = 0);
     }
 
     pub fn is_unbound(&mut self, tcx: &Tcx, t: u32) -> bool {
@@ -115,8 +156,66 @@ impl Infer {
 
     /// Unifies and drains. Returns whether it succeeded.
     pub fn unify(&mut self, tcx: &mut Tcx, a: u32, b: u32) -> bool {
-        self.eqs.push((a, b));
+        self.push(a, b);
         self.drain(tcx)
+    }
+
+    /// Unifies and drains the current body's queued pairs only: the pairs other bodies queued stay queued, so the
+    /// outcome is what the body would get alone. Outside any body, a full drain.
+    pub fn unify_in(&mut self, tcx: &mut Tcx, a: u32, b: u32) -> bool {
+        let body = self.cur_body;
+        if body == UNSET {
+            return self.unify(tcx, a, b);
+        }
+        self.push(a, b);
+        self.drain_own(tcx)
+    }
+
+    /// Drains the current body's queued pairs (in their order), leaving every other body's queued.
+    pub fn drain_own(&mut self, tcx: &mut Tcx) -> bool {
+        let body = self.cur_body;
+        if body == UNSET {
+            return self.drain(tcx);
+        }
+        debug_assert_eq!(self.eqs.len(), self.eq_body.len());
+        let own = self.eq_count.get(body as usize).copied().unwrap_or(0) as usize;
+        if own == 0 {
+            return true;
+        }
+        self.own_drains += 1;
+        if own == self.eqs.len() {
+            return self.drain(tcx);
+        }
+        // The body's pairs are mostly on top of the stack (its items fire one after another): only the part from its
+        // lowest pair up is scanned, the other bodies' pairs in it moved down in order.
+        let mut lo = self.eqs.len();
+        let mut seen = 0;
+        while seen < own {
+            lo -= 1;
+            seen += (self.eq_body[lo] == body) as usize;
+        }
+        let mut mine = Vec::with_capacity(own);
+        let mut w = lo;
+        for k in lo..self.eqs.len() {
+            if self.eq_body[k] == body {
+                mine.push(self.eqs[k]);
+            } else {
+                self.eqs[w] = self.eqs[k];
+                self.eq_body[w] = self.eq_body[k];
+                w += 1;
+            }
+        }
+        self.eqs.truncate(w);
+        self.eq_body.truncate(w);
+        let keep = std::mem::replace(&mut self.eqs, mine);
+        let keep_b = std::mem::take(&mut self.eq_body);
+        let counts = std::mem::take(&mut self.eq_count);
+        let ok = self.drain(tcx);
+        self.eqs = keep;
+        self.eq_body = keep_b;
+        self.eq_count = counts;
+        self.eq_count[body as usize] = 0;
+        ok
     }
 
     fn class_ok(tcx: &Tcx, class: u32, t: u32) -> bool {
@@ -166,8 +265,7 @@ impl Infer {
         }
         self.st.passes += 1;
         let mut ok = true;
-        let mut kp = vec![];
-        let mut kt = vec![];
+        let (mut kp, mut kt) = std::mem::take(&mut self.kids);
         let mut n = 0u64;
         while let Some((p, t)) = self.eqs.pop() {
             n += 1;
@@ -175,6 +273,8 @@ impl Infer {
             if n > self.step_budget {
                 self.st.budget_hits += 1;
                 self.eqs.clear();
+                self.queue_drained();
+                self.kids = (kp, kt);
                 return false;
             }
             if !self.step(tcx, p, t, &mut kp, &mut kt) {
@@ -183,6 +283,8 @@ impl Infer {
                 self.last_fail = Some((p, t));
             }
         }
+        self.queue_drained();
+        self.kids = (kp, kt);
         self.st.max_pass_len = self.st.max_pass_len.max(n);
         ok
     }

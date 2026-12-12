@@ -32,7 +32,8 @@ fn clang_words(text: &str, tag: &str) -> Vec<u32> {
 #[test]
 fn every_stencil_matches_clang_assembly() {
     let t = generate();
-    let mut text = String::from(".text\n");
+    // The SVE loads and stores of `ops_vec` need the extension enabled.
+    let mut text = String::from(".text\n.arch_extension sve\n");
     let mut expect = Vec::new();
     for s in &t.stencils {
         for (w, line) in s.words.iter().zip(&s.text) {

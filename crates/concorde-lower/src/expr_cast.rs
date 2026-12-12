@@ -169,6 +169,25 @@ impl Fx<'_, '_, '_> {
             let p = self.fn_item_ptr(st)?;
             return Ok(V::Sc(p, TY_PTR));
         }
+        self.scalar_cast(v, st, tt)
+    }
+
+    /// `v as tt` between integers and floats of any width.
+    pub fn scalar_cast(&mut self, v: V, st: u32, tt: u32) -> R<V> {
+        if self.is_f128(st) || self.is_f128(tt) {
+            return self.cast_f128(v, st, tt);
+        }
+        if self.is_f16(st) || self.is_f16(tt) {
+            return self.cast_f16(v, st, tt);
+        }
+        self.num_cast(v, st, tt)
+    }
+
+    /// `v as tt` between integers and floats (`f32`, `f64`).
+    pub fn num_cast(&mut self, v: V, st: u32, tt: u32) -> R<V> {
+        if st == tt {
+            return Ok(v);
+        }
         let (sfl, tfl) = (self.tfloat(st), self.tfloat(tt));
         let sint = self.tint(st);
         let tint = self.tint(tt);
@@ -176,6 +195,8 @@ impl Fx<'_, '_, '_> {
         let s = self.sc(v, src)?;
         match (sint, sfl, tint, tfl) {
             (Some((a, sg)), _, Some((b, _)), _) => Ok(V::Sc(self.int_conv(s, a, b, sg), b)),
+            (Some((TY_I128, sg)), _, _, Some(f)) => Ok(V::Sc(self.wide_to_float(s, sg, f), f)),
+            (_, Some(f), Some((TY_I128, sg)), _) => Ok(V::Sc(self.float_to_wide(s, f, sg), TY_I128)),
             (Some((a, sg)), _, _, Some(f)) => {
                 let d = self.tmp(f);
                 let s2 = if a == TY_I8 || a == TY_I16 || a == TY_I32 { self.int_conv(s, a, TY_I64, sg) } else { s };

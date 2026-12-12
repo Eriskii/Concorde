@@ -351,6 +351,7 @@ impl Metal {
         let nv = chk.inf.ivar.len();
         chk.inf.ivar.copy_from_slice(&self.ivar.as_slice()[..nv]);
         chk.inf.eqs.clear();
+        chk.inf.queue_drained();
         let d = self.defer.as_slice();
         let deferred = (0..s[4] as usize).map(|j| (d[2 * j], d[2 * j + 1])).collect();
         Ok(Some(DrainOut {

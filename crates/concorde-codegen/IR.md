@@ -117,7 +117,7 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `Prologue` | - | - | frame bytes | - | function entry |
 | `Const` | I8..I64, F32, F64, PTR | s | imm lo | imm hi | `d = imm64` (float bit pattern); 1-4 move-wide words, `movn` when shorter |
 | `Copy` | any | s | s | - | `d = a` |
-| `CopyN` | - | s | s | n | frame-to-frame copy of `n` bytes (offsets < 4096, n <= 32 KiB), inline |
+| `CopyN` | - | s | s | n | frame-to-frame copy of `n` bytes (offsets < 4096, n <= 32 KiB), inline: 32 bytes per `ldp`/`stp` of `q0, q1` (post-indexed), then 8/4/2/1 |
 | `Memcpy` | - | s(ptr) | s(ptr) | n | `*d = *a` for `n` bytes through pointers held in slots, inline; larger: call `memcpy` |
 | `FrameAddr` | PTR | s | frame off | - | `d = sp + a` |
 | `GlobalAddr` | PTR | s | data off | - | `flags` 0: address in `__DATA`, 1: in `__TEXT,__const` (rodata); adrp+add |
@@ -163,9 +163,25 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `AtomicCas` | I8..I64, PTR, I128 | s(pair) | s(ptr) | s(2 values) | `cas`: expected at `b`, desired at `b + size` (adjacent); result pair: old value at `d`, success flag (I8) at `d + size`; `I128`: `casp`, needs `b`, `d` < 4096 |
 | `FetchAdd FetchSub FetchAnd FetchOr FetchXor FetchSMax FetchSMin FetchUMax FetchUMin FetchNand` | I8..I64, PTR, I128 | s(old) | s(ptr) | s | `d = old; *a = old <op> b` (`ldadd`; sub = negate + `ldadd`; and = `ldclr` of the complement; or/xor/max/min = `ldset`/`ldeor`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`; nand = `cas` loop); `I128`: `casp` loop |
 | `Fence` | - | - | - | - | `dmb ish` (`sub` release/acqrel), `dmb ishld` (acquire), nothing (relaxed, compiler-only) |
+| `VLd` | I8..I128, F32, F64 | - | s(ptr) | byte off | SIMD&FP register `v<sub>` (`b/h/s/d/q` by the type's size) = `*(a + b)`; `b` a multiple of the size |
+| `VSt` | I8..I128, F32, F64 | s(ptr) | - | byte off | `*(d + b)` = SIMD&FP register `v<sub>` |
+| `ZLd` | I128 (z), I8 (p) | - | s(ptr) | byte off < 4096 | SVE register `z<sub>` / `p<sub>` = the bytes at `a + b` (the current vector length's worth) |
+| `ZSt` | I128 (z), I8 (p) | s(ptr) | - | byte off < 4096 | the bytes at `d + b` = SVE register `z<sub>` / `p<sub>` |
+| `Insn` | - | - | word | - | one raw instruction word (hole kind `K_WORD`) |
 
 Atomics: `sub` is the memory ordering: `ORD_RELAXED` 0, `ORD_ACQUIRE` 1, `ORD_RELEASE` 2, `ORD_ACQREL` 3 (use 3 for both AcqRel and SeqCst: on arm64 `ldar`/`stlr`/`...al` are sequentially consistent). Orderings invalid for an op (acquire store, release load) have no stencil and are reported as errors. For `AtomicCas` pass the success ordering with acquire added when the failure ordering is Acquire/SeqCst (`cas` has one ordering); weak and strong are the same instruction. Addresses must be naturally aligned (the frontend guarantees it). Builder helpers: `atomic_load`, `atomic_store`, `atomic_rmw`, `atomic_cas`, `fence`.
 
+
+### Machine instructions
+
+`VLd`, `VSt`, `ZLd`, `ZSt` and `Insn` run instructions the IR has no op for (core_arch's NEON, SVE, CRC32 and crypto
+intrinsics, `concorde-lower`'s `llvm.rs`). A frontend loads the operands into registers (`Arg`/`ArgS` for general
+registers, `ArgF`, `VLd`, `ZLd`), emits the instruction words with `Insn`, and stores the result (`RetVal`, `RetValF`,
+`VSt`, `ZSt`), all in one run with no other op in between: those may use any register as a temporary, these touch
+only their own register (and `x9`). The words may use `x0..x15`, `v0..v7` and `v16..v31`, `z0..z7` and
+`z16..z31`, and every predicate register; never `v8..v15` (callee-saved in AAPCS64), `x16..x30` or `sp`. Builder:
+`vld`, `vst`, `zld`, `zst`, `insn` (`builder_ext.rs`); stencils in `stencil_gen/ops_vec.rs`; `opcheck/vec.rs` runs
+every register class and register, and instruction words fed by `VLd` and `Arg`.
 
 Jump-target encoding: `Br`: block in `a`; `JmpNz/JmpZ`: block in `b`; `Jmp<cmp>`: block in `d`.
 Branches are always long form (`b.<inverse cond> +8; b target`), so function size is unbounded for branch reach
@@ -307,5 +323,5 @@ tracked while the IR is pushed, trimmed after completion. Errors (no stencil, va
 reported through a status buffer with the op index and the file is deleted.
 
 Hole kinds (`src/opcodes.rs`): scaled load/store offset, add/sub immediate (low/high 12 bits), move-wide chunks,
-`b`/`bl` 26-bit, `adrp`, page offset. Sources: `d`, `a`, `b`, `imm64`, block/function address, data/rodata/GOT
+`b`/`bl` 26-bit, `adrp`, page offset, a whole word (`Insn`). Sources: `d`, `a`, `b`, `imm64`, block/function address, data/rodata/GOT
 address (all derived from the GPU-computed layout).

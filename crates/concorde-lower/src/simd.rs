@@ -223,7 +223,7 @@ impl Fx<'_, '_, '_> {
                 let rl = self.tl(rt)?;
                 let (rsz, rty) = (rl.size, rl.sc.ok_or("simd lane of a non-scalar")?);
                 if float || matches!(rty, TY_F32 | TY_F64) {
-                    return Err(format!("simd_{op} with float lanes is not supported yet"));
+                    return self.simd_lanes(op, vals, ret);
                 }
                 let out = self.obj(rtl.size, rtl.align);
                 for i in 0..n {
@@ -265,6 +265,11 @@ impl Fx<'_, '_, '_> {
                         };
                         self.b.bin(code, ety, acc, acc, x);
                     }
+                    "max" | "min" if float => {
+                        // `f32::max`'s rule (a NaN lane is ignored), as LLVM's `fmaxnm` reduction.
+                        let r = self.lane_fmax(red == "max", ety, acc, x);
+                        self.b.copy(ety, acc, r);
+                    }
                     "max" | "min" => {
                         let keep = self.b.new_block();
                         let code = match (red, signed) {
@@ -293,6 +298,9 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(V::Sc(d, TY_I8)));
             }
             return Ok(Some(V::Sc(acc, ety)));
+        }
+        if let Some(v) = self.simd_lanes(op, vals, ret)? {
+            return Ok(Some(v));
         }
         Err(format!("simd intrinsic `simd_{op}` is not supported yet"))
     }

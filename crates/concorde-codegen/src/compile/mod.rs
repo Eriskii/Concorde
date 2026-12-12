@@ -202,7 +202,14 @@ impl Backend {
         };
         // One command buffer stays well under 100 ms of GPU time by construction (docs/GPU-SAFETY.md); a module too big
         // for that is an error naming the limit.
-        let worst = stages::worst_ms(&bufs, n, self.stencil_steps, bound);
+        let max_copy = m
+            .ops()
+            .iter()
+            .filter(|o| o.code == crate::opcodes::OP_COPYN || o.code == crate::opcodes::OP_MEMCPY)
+            .map(|o| o.b)
+            .max()
+            .unwrap_or(0);
+        let worst = stages::worst_ms(&bufs, n, self.stencil_steps, bound, max_copy);
         if worst > concorde_gpu::safety::TARGET_MS {
             let _ = std::fs::remove_file(path);
             return Err(format!(

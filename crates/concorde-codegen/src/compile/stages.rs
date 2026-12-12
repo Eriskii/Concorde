@@ -201,15 +201,15 @@ pub(super) fn stencil_steps(blob: &[u8]) -> u64 {
 /// The command buffer's worst case in milliseconds by construction (docs/GPU-SAFETY.md): per op `cg_measure` (5 steps),
 /// the scan (3) and `cg_emit` (4 plus the largest stencil's steps); the copies of `COPYN` and `MEMCPY` write at most the
 /// words of the file (`file_bytes`, its bound); 6 steps per image word, 66 per page hashed, 3 per relocation. The longest
-/// threads, one per stage in a row: a copy of at most 4,099 iterations (it stops at the first offset past its field) or
-/// the largest stencil in `cg_emit`, a page in `cg_sha_pages`, a few steps in the rest.
-pub(super) fn worst_ms(x: &Bufs, n_ops: usize, stencil_steps: u64, file_bytes: u64) -> f64 {
+/// threads, one per stage in a row: the module's largest copy (`max_copy` bytes: 32 at a time, then at most 7 smaller
+/// moves) or the largest stencil in `cg_emit`, a page in `cg_sha_pages`, a few steps in the rest.
+pub(super) fn worst_ms(x: &Bufs, n_ops: usize, stencil_steps: u64, file_bytes: u64, max_copy: u32) -> f64 {
     use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
     let steps = n_ops as u64 * (5 + 3 + 4 + stencil_steps)
         + file_bytes / 8
         + (x.blob_len / 4) as u64 * 6
         + x.out_pages as u64 * 66
         + x.n_relocs as u64 * 3;
-    let longest = 4099.max(4 + stencil_steps) + 66 + 6 * 8;
+    let longest = ((max_copy >> 5) as u64 + 7).max(4 + stencil_steps) + 66 + 6 * 8;
     steps as f64 / STEPS_PER_US / 1e3 + longest as f64 * STEP_NS / 1e6
 }

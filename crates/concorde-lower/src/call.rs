@@ -151,10 +151,24 @@ impl Fx<'_, '_, '_> {
         match self.cx.tkind(ct) {
             tk::FN_DEF => {
                 let e = self.cx.ent(ct);
-                let args = self.cx.list(e[2]);
+                // An LLVM intrinsic of core_arch: its immediates are read from the argument nodes (`llvm.rs`).
+                if let Some(v) = self.arch_call(e[1], argn, ret)? {
+                    return Ok(v);
+                }
+                let mut args = self.cx.list(e[2]);
+                // Only a call in the legacy form passes them as arguments (`f::<N>(x)` has its turbofish).
+                let mut legacy = self.cx.legacy_const_generics(e[1]).unwrap_or_default();
+                if legacy.iter().any(|&p| p >= argn.len()) {
+                    legacy.clear();
+                }
+                if !legacy.is_empty() {
+                    self.legacy_const_args(&legacy, argn, &mut args)?;
+                }
                 let mut vals = vec![];
-                for &a in argn {
-                    vals.push(self.expr_t(a)?);
+                for (i, &a) in argn.iter().enumerate() {
+                    if !legacy.contains(&i) {
+                        vals.push(self.expr_t(a)?);
+                    }
                 }
                 self.call_def(e[1], args, vals, ret)
             }
@@ -573,15 +587,7 @@ impl Fx<'_, '_, '_> {
     /// libSystem lacks (the Rust name of an LLVM intrinsic), which the driver looked up only to stub the caller then
     /// (1,610 functions of std hello, 2,309 imports, 8-13 ms of lookups).
     fn llvm_intrinsic(&mut self, def: u32) -> R<Option<V>> {
-        let sig = self.cx.w.ty_of[def as usize];
-        if sig == 0 || self.cx.tkind(sig) != tk::FN_PTR {
-            return Ok(None);
-        }
-        let hl = self.cx.ent(sig)[1];
-        let hdr = self.cx.list(hl)[0];
-        if concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize)
-            != Some(&"unadjusted")
-        {
+        if !self.cx.is_unadjusted(def) {
             return Ok(None);
         }
         match self.cx.name_of(def).as_str() {
@@ -590,7 +596,10 @@ impl Fx<'_, '_, '_> {
                 self.b.fence(ORD_ACQREL);
                 Ok(Some(V::Zst))
             }
-            name => Err(format!("LLVM intrinsic `{name}` (extern \"unadjusted\") is not supported")),
+            name => Err(format!(
+                "LLVM intrinsic `{name}` (`{}`, extern \"unadjusted\") called other than directly",
+                self.cx.link_name(def).unwrap_or_default()
+            )),
         }
     }
 

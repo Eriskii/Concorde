@@ -93,3 +93,36 @@ pub fn simd_type(element: &Layout, count: u64, repr_packed: bool) -> R<Layout> {
         unadjusted_abi_align: element.align,
     })
 }
+
+/// Bytes of an SVE vector register at the largest vector length (2048 bits), and of a predicate register.
+pub const SVE_VECTOR_BYTES: u64 = 256;
+pub const SVE_PREDICATE_BYTES: u64 = 32;
+
+/// `#[rustc_scalable_vector]` (SVE): a vector (`svint8_t(i8)`; a predicate when the element is `bool`) or a tuple of
+/// vectors (`svint8x2_t(svint8_t, svint8_t)`). rustc gives them no size (`<vscale x N x T>`); here a value is the
+/// register's bytes at the largest vector length, so a register stored and reloaded (`ZSt`/`ZLd`, which move the
+/// current length) round-trips on any implementation, and a tuple's parts sit at multiples of that size.
+pub fn scalable_type(fields: &[L]) -> R<Layout> {
+    let (offsets, size) = match fields {
+        [f] if matches!(f.backend_repr, BackendRepr::Scalar(_)) => {
+            let pred = matches!(f.backend_repr, BackendRepr::Scalar(s) if s.size() == 1 && f.largest_niche.is_some());
+            (vec![0], if pred { SVE_PREDICATE_BYTES } else { SVE_VECTOR_BYTES })
+        }
+        fs if !fs.is_empty() && fs.iter().all(|f| f.size == SVE_VECTOR_BYTES) => {
+            ((0..fs.len() as u64).map(|i| i * SVE_VECTOR_BYTES).collect(), fs.len() as u64 * SVE_VECTOR_BYTES)
+        }
+        _ => return Err(LayoutError::InvalidSimd("scalable vector of an unexpected shape")),
+    };
+    let n = offsets.len() as u32;
+    Ok(Layout {
+        variants: Variants::Single { index: 0 },
+        fields: FieldsShape::Arbitrary { offsets, in_memory_order: (0..n).collect() },
+        backend_repr: BackendRepr::Memory { sized: true },
+        largest_niche: None,
+        uninhabited: false,
+        size,
+        align: 16,
+        max_repr_align: None,
+        unadjusted_abi_align: 16,
+    })
+}

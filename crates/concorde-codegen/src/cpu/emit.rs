@@ -5,12 +5,19 @@ use crate::ir::Op;
 use crate::opcodes::*;
 
 /// What `emit_op` needs from the layout, op offsets and block/function tables.
+#[derive(Clone, Copy)]
 pub struct EmitCtx<'a> {
     pub t: &'a Tables,
     pub op_off: &'a [u32],
     pub block_first: &'a [u32],
     pub func_first: &'a [u32],
     pub layout: &'a [u64],
+    /// The first word of each function by id, where it is kept apart (a stripped image's `op_off` holds the kept
+    /// functions' ops only, `strip.rs`); else `op_off[func_first[f]]`.
+    pub func_off: Option<&'a [u32]>,
+    /// One function's ops emitted on their own: its first op and their offsets. Its blocks are found there; a block
+    /// outside it (which lowering never names) at the op itself.
+    pub local: Option<(usize, &'a [u32])>,
 }
 
 /// Outcome of one op; the driver turns these into the two status words (highest failing op + 1).
@@ -31,7 +38,16 @@ fn plus_addend(p: u32) -> u64 {
 }
 
 impl EmitCtx<'_> {
-    fn src_value(&self, src: u32, op: &Op) -> u64 {
+    /// The address of block `b`'s first op, for an op at `pc`.
+    fn block(&self, b: u32, text_vm: u64, pc: u64) -> u64 {
+        let o = self.block_first[b as usize] as usize;
+        match self.local {
+            Some((s, offs)) => offs.get(o.wrapping_sub(s)).map_or(pc, |&w| text_vm + 4 * w as u64),
+            None => text_vm + 4 * self.op_off[o] as u64,
+        }
+    }
+
+    fn src_value(&self, src: u32, op: &Op, pc: u64) -> u64 {
         let l = self.layout;
         let text_vm = l[LF_TEXT_VM as usize];
         let v = match (src & 15) as u8 {
@@ -39,10 +55,13 @@ impl EmitCtx<'_> {
             S_A => op.a as u64,
             S_B => op.b as u64,
             S_IMM64 => op.a as u64 | (op.b as u64) << 32,
-            S_BLOCK_A => text_vm + 4 * self.op_off[self.block_first[op.a as usize] as usize] as u64,
-            S_BLOCK_B => text_vm + 4 * self.op_off[self.block_first[op.b as usize] as usize] as u64,
-            S_BLOCK_D => text_vm + 4 * self.op_off[self.block_first[op.d as usize] as usize] as u64,
-            S_FUNC_A => text_vm + 4 * self.op_off[self.func_first[op.a as usize] as usize] as u64,
+            S_BLOCK_A => self.block(op.a, text_vm, pc),
+            S_BLOCK_B => self.block(op.b, text_vm, pc),
+            S_BLOCK_D => self.block(op.d, text_vm, pc),
+            S_FUNC_A => {
+                let f = op.a as usize;
+                text_vm + 4 * self.func_off.map_or_else(|| self.op_off[self.func_first[f] as usize], |fo| fo[f]) as u64
+            }
             S_DATA_A => l[LF_DATA_VM as usize] + op.a as u64,
             S_RODATA_A => l[LF_RODATA_VM as usize] + op.a as u64,
             S_GOT_A => l[LF_GOT_VM as usize] + 8 * op.a as u64,
@@ -203,7 +222,7 @@ pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
             let wi = (h & 0xFF) as usize;
             let kind = (h >> 8) & 0xFF;
             let src = (h >> 16) & 0xFF;
-            let v = x.src_value(src, op);
+            let v = x.src_value(src, op, pc0);
             out[wi] = patch_word(out[wi], kind, v, pc0 + 4 * wi as u64, &mut bad);
         }
     }

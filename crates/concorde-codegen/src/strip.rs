@@ -37,6 +37,8 @@ pub struct Funcs {
     pub words: Vec<u32>,
     /// Per function: its references where the frontend recorded them (`Measured::refs`), else its ops are read.
     refs: Vec<Option<(u32, u32, u32)>>,
+    /// Per function id: its function (index into `starts`; `u32::MAX` for none). Left empty by `all`.
+    pub of_id: Vec<u32>,
 }
 
 impl Funcs {
@@ -45,6 +47,7 @@ impl Funcs {
         let t = std::time::Instant::now();
         let mut f = Funcs::of(m);
         let t1 = t.elapsed().as_secs_f64() * 1e3;
+        f.of_id = functions_of_ids(m, &f);
         f.live = walk(m, &f);
         if std::env::var_os("CONCORDE_STRIP_TRACE").is_some() {
             eprintln!("[strip] functions {t1:.2} ms, walk {:.2} ms", t.elapsed().as_secs_f64() * 1e3 - t1);
@@ -65,9 +68,16 @@ impl Funcs {
         let Some(ms) = m.measured.as_deref().filter(|ms| usable(ms, ops.len())) else {
             let (starts, pads) = crate::unwind::functions(ops);
             let n = starts.len();
-            return Funcs { starts, pads, words: vec![u32::MAX; n], refs: vec![None; n], live: vec![] };
+            return Funcs { starts, pads, words: vec![u32::MAX; n], refs: vec![None; n], ..Default::default() };
         };
-        let mut f = Funcs::default();
+        let cap = ms.funcs.len() + 64;
+        let mut f = Funcs {
+            starts: Vec::with_capacity(cap),
+            pads: Vec::with_capacity(cap),
+            words: Vec::with_capacity(cap),
+            refs: Vec::with_capacity(cap),
+            ..Default::default()
+        };
         f.scan(ops, 0, ms.lo);
         // Ops after the measured ones before the next `Prologue` belong to the last measured function.
         let joined = ops.get(ms.hi as usize).is_some_and(|op| op.code != OP_PROLOGUE);
@@ -149,7 +159,8 @@ impl Out {
     }
 }
 
-/// The worklists of `walk`: functions (indices into `starts`) and data items (indices into `data_items`) kept.
+/// The worklists of `walk`: functions (indices into `starts`, in the order they were found) and data items (indices into
+/// `data_items`) kept.
 struct Marks {
     live: Vec<bool>,
     funcs: Vec<u32>,
@@ -158,17 +169,15 @@ struct Marks {
 }
 
 impl Marks {
-    /// Keeps function `i` (if any), queueing it the first time; when its ops will be read, their first cache lines are
-    /// asked for now (they were written by other cores).
-    fn func(&mut self, i: Option<usize>, f: &Funcs, ops: &[Op]) {
+    /// Keeps function `i` (if any), queueing it the first time. The walk takes functions in the order they were found,
+    /// a while after this: what it will read of the function is asked for now (`prefetch`; other cores wrote it).
+    fn func(&mut self, i: Option<usize>, f: &Funcs) {
         if let Some(i) = i
             && !self.live[i]
         {
             self.live[i] = true;
             self.funcs.push(i as u32);
-            if f.refs[i].is_none() {
-                prefetch(ops, f.starts[i] as usize);
-            }
+            prefetch(&f.refs[i]);
         }
     }
 
@@ -182,19 +191,20 @@ impl Marks {
     }
 }
 
-/// Asks for the cache lines of `ops[at..]` (the first 512 bytes) ahead of their use.
+/// Asks for the cache line of `*x` ahead of its use.
 #[inline]
-fn prefetch(ops: &[Op], at: usize) {
+fn prefetch<T>(x: &T) {
     #[cfg(target_arch = "aarch64")]
-    for k in (0..32).step_by(8) {
-        if let Some(op) = ops.get(at + k) {
-            // SAFETY: a prefetch of a valid address; it reads nothing.
-            unsafe { std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) op as *const Op, options(nostack, readonly)) };
-        }
-    }
+    // SAFETY: a prefetch of a valid address; it reads nothing.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) x as *const T, options(nostack, readonly))
+    };
     #[cfg(not(target_arch = "aarch64"))]
-    let _ = (ops, at);
+    let _ = x;
 }
+
+/// How far ahead (in functions) the walk asks for a function's references.
+const AHEAD: usize = 8;
 
 /// Each function id's function (index into `f.starts`; `u32::MAX` for none): from `m.measured` where it says, else
 /// looked up by its first op.
@@ -230,9 +240,7 @@ fn functions_of_ids(m: &ModuleBuf, f: &Funcs) -> Vec<u32> {
 fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
     let ops = m.ops();
     let n = ops.len() as u32;
-    let t = std::time::Instant::now();
-    let of_id = functions_of_ids(m, f);
-    let t_ids = t.elapsed().as_secs_f64() * 1e3;
+    let of_id = &f.of_id;
     let id = |x: u32| of_id.get(x as usize).filter(|&&i| i != u32::MAX).map(|&i| i as usize);
     // The data items and their relocations (by place).
     let items = &m.data_items;
@@ -248,13 +256,13 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
     let mut w =
         Marks { live: vec![false; f.starts.len()], funcs: vec![], item_live: vec![false; items.len()], items: vec![] };
     let follow = |w: &mut Marks, t: RelocTarget| match t {
-        RelocTarget::Func(x) => w.func(id(x.0), f, ops),
+        RelocTarget::Func(x) => w.func(id(x.0), f),
         RelocTarget::Data(o) => w.item(item_of(o)),
         RelocTarget::Rodata(_) => {}
     };
-    w.func(id(m.entry_func), f, ops);
+    w.func(id(m.entry_func), f);
     if let Some((x, _)) = m.personality {
-        w.func(id(x.0), f, ops);
+        w.func(id(x.0), f);
     }
     // Relocations outside every listed item.
     let mut k = 0;
@@ -268,6 +276,8 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
     for r in &rels[k..] {
         follow(&mut w, r.1);
     }
+    // Functions are taken in the order they were found (the prefetches then have time to arrive).
+    let mut next = 0;
     loop {
         if let Some(i) = w.items.pop() {
             let (at, len) = items[i as usize];
@@ -277,13 +287,25 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
             }
             continue;
         }
-        let Some(i) = w.funcs.pop() else { break };
+        let Some(&i) = w.funcs.get(next) else { break };
+        next += 1;
+        // The references (or the first ops) of a function the walk takes soon.
+        if let Some(&j) = w.funcs.get(next + AHEAD) {
+            match f.refs[j as usize] {
+                Some((p, lo, _)) => {
+                    if let Some(x) = refs[p as usize].get(lo as usize) {
+                        prefetch(x)
+                    }
+                }
+                None => prefetch(&ops[f.starts[j as usize] as usize]),
+            }
+        }
         if let Some((p, lo, hi)) = f.refs[i as usize] {
             for &x in &refs[p as usize][lo as usize..hi as usize] {
                 if x & REF_DATA != 0 {
                     w.item(item_of(x & !REF_DATA));
                 } else {
-                    w.func(id(x), f, ops);
+                    w.func(id(x), f);
                 }
             }
             continue;
@@ -291,7 +313,7 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
         let (s, e) = (f.starts[i as usize], f.starts.get(i as usize + 1).copied().unwrap_or(n));
         for op in &ops[s as usize..e as usize] {
             match op.code {
-                OP_CALL | OP_FUNCADDR => w.func(id(op.a), f, ops),
+                OP_CALL | OP_FUNCADDR => w.func(id(op.a), f),
                 OP_GLOBALADDR if op.flags & 1 == 0 => w.item(item_of(op.a)),
                 _ => {}
             }
@@ -303,7 +325,7 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> Vec<bool> {
             .map(|i| f.starts.get(i + 1).copied().unwrap_or(n) as usize - f.starts[i] as usize)
             .sum();
         eprintln!(
-            "[strip] ids {t_ids:.2} ms; {} of {} functions kept ({kept_ops} of {n} ops), {} of {} data items reached; {} \
+            "[strip] {} of {} functions kept ({kept_ops} of {n} ops), {} of {} data items reached; {} \
              functions measured by the frontend",
             w.live.iter().filter(|&&l| l).count(),
             f.starts.len(),

@@ -147,21 +147,33 @@ fn keeps_what_code_and_its_data_refer_to() {
     assert!(matches!(r, Err(concorde_codegen::cpu::CompileError::Ops(ref v)) if v.len() == 2), "{:?}", r.err());
 }
 
-/// A kept function whose op names a block of a function the image leaves out is rejected (lowering never makes one).
+/// An op that names a block of another function is rejected when stripping (lowering never makes one), whether that
+/// function is kept or not.
 #[test]
-fn a_branch_into_a_function_left_out_is_rejected() {
+fn a_block_of_another_function_is_rejected() {
     let ctx = MetalContext::empty().unwrap();
-    let (mut m, [main, ..], orphan_block) = module(&ctx, false);
-    // main returns through a branch into `orphan` instead.
-    let first = m.func_first_op.as_slice()[main.0 as usize] as usize;
-    let k = (first..m.n_ops).find(|&i| m.ops()[i].code == OP_RETI).unwrap();
-    m.ops.as_mut_slice()[k] = concorde_codegen::ir::Op { code: OP_BR, ty: 0, flags: 0, d: 0, a: orphan_block, b: 0 };
-    let r = CpuBackend::new().dead_strip(true).compile_collect(&m, &format!("{}/branch", dir()));
-    match r {
-        Err(concorde_codegen::cpu::CompileError::Ops(v)) => {
-            assert!(v.iter().any(|&(i, why)| i as usize == k && why.contains("leaves out")), "{v:?}")
+    for into_kept in [false, true] {
+        let (mut m, [main, a, ..], orphan_block) = module(&ctx, false);
+        // A kept function's block: give `a` one.
+        let target = if into_kept {
+            let b = m.new_block();
+            let first = m.func_first_op.as_slice()[a.0 as usize];
+            m.block_first_op.as_mut_slice()[b.0 as usize] = first + 1;
+            b.0
+        } else {
+            orphan_block
+        };
+        // main returns through a branch into the other function instead.
+        let first = m.func_first_op.as_slice()[main.0 as usize] as usize;
+        let k = (first..m.n_ops).find(|&i| m.ops()[i].code == OP_RETI).unwrap();
+        m.ops.as_mut_slice()[k] = concorde_codegen::ir::Op { code: OP_BR, ty: 0, flags: 0, d: 0, a: target, b: 0 };
+        let r = CpuBackend::new().dead_strip(true).compile_collect(&m, &format!("{}/branch", dir()));
+        match r {
+            Err(concorde_codegen::cpu::CompileError::Ops(v)) => {
+                assert!(v.iter().any(|&(i, why)| i as usize == k && why.contains("another function")), "{v:?}")
+            }
+            r => panic!("into_kept {into_kept}: expected a rejection, got ok={}", r.is_ok()),
         }
-        r => panic!("expected a rejection, got ok={}", r.is_ok()),
     }
 }
 

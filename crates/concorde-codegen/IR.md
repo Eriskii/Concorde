@@ -265,11 +265,17 @@ driver stubs that function and reports it like any rejected one, without another
   each addressed at its start); without a list, every relocation counts. The data image, the GOT and the TLV templates
   are written whole.
 - **Layout:** a left-out function takes no room; the kept functions' ops follow each other as if the others were not
-  there. A left-out function's ops are emitted into scratch memory at the places they would have with every function
-  kept, so its branches and the values its holes check are those of the full image.
-- **Blocks:** a block belongs to the function whose ops contain it. An op of a kept function that names a block of a
-  left-out one is rejected ("names a block of a function the image leaves out"); lowering makes none (std hello: none of
-  91k block references leaves its function).
+  there. Each function is emitted on its own, its ops' offsets worked out as it is emitted (calls and relocations find a
+  function's first word in a table by function id): a kept one into the image, a left-out one into scratch memory at
+  the places its ops would have with every function kept, so its branches and the values its holes check are those of
+  the full image.
+- **What was measured:** where the frontend measured the ops as it wrote them (`ModuleBuf::measured`: lowering's merge
+  records every op's words and every function's words, landing pads and references), the back end neither measures nor
+  reads those ops before it emits them; it measures only the others (the base's functions, the entry wrapper, a function
+  stubbed after the merge: `Measured::forget`).
+- **Blocks:** a block belongs to the function whose ops contain it. When stripping, an op that names a block of another
+  function is rejected ("names a block of another function"); lowering makes none (std hello: none of 91k block
+  references leaves its function).
 - **Unwind tables:** entries and LSDAs for kept functions only; a function's last call site ends where the next kept
   function starts.
 - **The GPU back end** (`CONCORDE_CG=gpu`) writes every function, byte-identical to the twin without stripping (which

@@ -130,7 +130,7 @@ unsafe impl Sync for ModRef<'_> {}
 
 const NO_STENCIL_MSG: &str = "no stencil for (opcode, type, variant)";
 const NO_FIT_MSG: &str = "value does not fit its field";
-const OUT_MSG: &str = "names a block of a function the image leaves out";
+const OUT_MSG: &str = "names a block of another function";
 
 /// Why the CPU back end failed.
 #[derive(Debug)]
@@ -170,6 +170,17 @@ impl Default for CpuBackend {
     }
 }
 
+/// `kept_off` for the emit's threads (each writes its own functions' ops).
+#[derive(Clone, Copy)]
+struct KeptOff(*mut std::mem::MaybeUninit<u32>);
+unsafe impl Send for KeptOff {}
+unsafe impl Sync for KeptOff {}
+impl KeptOff {
+    fn p(self) -> *mut std::mem::MaybeUninit<u32> {
+        self.0
+    }
+}
+
 /// Raw pointer shared by the workers of one job; each writes a disjoint range.
 #[derive(Clone, Copy)]
 struct Shared(*mut u32);
@@ -199,103 +210,101 @@ pub(crate) fn par_chunks(pool: &Pool, n: usize, chunk: usize, f: &(dyn Fn(usize,
     });
 }
 
-/// Whether the block `op` names (a branch target or a landing pad), if any, is in a function the image keeps.
+/// The block `op` names (a branch target or a landing pad), if any.
 #[inline]
-fn block_kept(fs: &Funcs, op: &crate::ir::Op, block_first: &[u32]) -> bool {
-    let b = match op.code {
-        OP_BR => op.a,
-        OP_JMPNZ | OP_JMPZ => op.b,
-        OP_JMP_EQ..=OP_JMP_SLE => op.d,
-        OP_CALL | OP_CALLIND | OP_CALLEXT if op.b & !crate::ir::LPAD_CATCH != 0 => (op.b & !crate::ir::LPAD_CATCH) - 1,
-        _ => return true,
-    };
-    block_first.get(b as usize).is_none_or(|&o| fs.keeps_op(o))
+fn named_block(op: &crate::ir::Op) -> Option<u32> {
+    match op.code {
+        OP_BR => Some(op.a),
+        OP_JMPNZ | OP_JMPZ => Some(op.b),
+        OP_JMP_EQ..=OP_JMP_SLE => Some(op.d),
+        OP_CALL | OP_CALLIND | OP_CALLEXT if op.b & !crate::ir::LPAD_CATCH != 0 => {
+            Some((op.b & !crate::ir::LPAD_CATCH) - 1)
+        }
+        _ => None,
+    }
 }
 
-/// Which ops belong to functions the image keeps (`strip.rs`); every op when `funcs` is `None`.
+/// The ops of a module and what its frontend measured of them (`ModuleBuf::measured`), for the pool's threads.
 #[derive(Clone, Copy)]
-struct Kept<'a> {
-    funcs: Option<&'a Funcs>,
+struct OpsRef<'a> {
+    ops: &'a [crate::ir::Op],
+    measured: Option<&'a crate::ir::Measured>,
 }
 
-impl Kept<'_> {
-    /// Calls `f(i, kept)` for the ops `lo..hi` in order.
+impl OpsRef<'_> {
+    fn of(m: &ModuleBuf) -> OpsRef<'_> {
+        OpsRef { ops: m.ops(), measured: m.measured.as_deref() }
+    }
+
+    /// Words of op `i` of function `r` (`None`: before the first function): as the frontend measured it, or measured
+    /// now.
     #[inline]
-    fn each(&self, lo: usize, hi: usize, mut f: impl FnMut(usize, bool)) {
-        let Some(fs) = self.funcs else {
-            (lo..hi).for_each(|i| f(i, true));
-            return;
-        };
-        // The next function to start after `lo`; ops before the first function are kept.
-        let mut k = fs.starts.partition_point(|&s| s as usize <= lo);
-        let mut live = k == 0 || fs.live[k - 1];
-        let mut next = fs.starts.get(k).map_or(usize::MAX, |&s| s as usize);
-        for i in lo..hi {
-            if i == next {
-                live = fs.live[k];
-                k += 1;
-                next = fs.starts.get(k).map_or(usize::MAX, |&s| s as usize);
-            }
-            f(i, live);
+    fn words(&self, fs: &Funcs, tab: &Tables, r: Option<usize>, i: usize) -> u32 {
+        match (r, self.measured) {
+            (Some(r), Some(ms)) if fs.words[r] != u32::MAX => ms.words[i - ms.lo as usize],
+            _ => tab.op_words(&self.ops[i]),
         }
     }
 }
 
+/// Where `place_by_function` put the functions of a stripped image: each function's first word (kept ones one after
+/// the other in the image, the others where they would be with every function kept), the first word of each function
+/// id (`EmitCtx::func_off`), and the ops before the first function.
+struct Placed {
+    base: Vec<u32>,
+    func_off: Vec<u32>,
+    pre: usize,
+}
+
 impl CpuBackend {
-    /// Words and offset of every op, and the image's code words: every op measured here, in pieces of the ops.
-    fn place(&self, m: &ModuleBuf, kept: Kept<'_>) -> (Vec<u32>, Vec<u32>, u32) {
+    /// Words and offset of every op, and the image's code words (every function kept).
+    fn place(&self, m: &ModuleBuf) -> (Vec<u32>, Vec<u32>, u32) {
         let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
         let n = ops.len();
         let mut sizes = vec![0u32; n];
         const CH: usize = 8192;
         let nch = n.div_ceil(CH).max(1);
-        // Per piece: words of all its ops, of its kept ops.
-        let sums: Vec<(AtomicU32, AtomicU32)> = (0..nch).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect();
+        let sums: Vec<AtomicU32> = (0..nch).map(|_| AtomicU32::new(0)).collect();
         {
             let sp = Shared(sizes.as_mut_ptr());
             par_chunks(pool, n, CH, &|lo, hi| {
-                let (mut all, mut sum) = (0u32, 0u32);
-                kept.each(lo, hi, |i, live| {
-                    let w = tab.op_words(&ops[i]);
-                    unsafe { *sp.p().add(i) = w };
-                    all += w;
-                    sum += if live { w } else { 0 };
-                });
-                sums[lo / CH].0.store(all, Ordering::Relaxed);
-                sums[lo / CH].1.store(sum, Ordering::Relaxed);
+                let mut sum = 0u32;
+                for (i, op) in ops[lo..hi].iter().enumerate() {
+                    let w = tab.op_words(op);
+                    unsafe { *sp.p().add(lo + i) = w };
+                    sum += w;
+                }
+                sums[lo / CH].store(sum, Ordering::Relaxed);
             });
         }
         let mut base = Vec::with_capacity(nch);
-        let (mut acc_all, mut acc) = (0u32, 0u32);
-        for (all, sum) in &sums {
-            base.push((acc_all, acc));
-            acc_all = acc_all.wrapping_add(all.load(Ordering::Relaxed));
-            acc = acc.wrapping_add(sum.load(Ordering::Relaxed));
+        let mut acc = 0u32;
+        for s in &sums {
+            base.push(acc);
+            acc = acc.wrapping_add(s.load(Ordering::Relaxed));
         }
         let mut op_off = vec![0u32; n];
         {
             let sp = Shared(op_off.as_mut_ptr());
             let sizes = &sizes;
             par_chunks(pool, n, CH, &|lo, hi| {
-                let (mut all, mut a) = base[lo / CH];
-                kept.each(lo, hi, |i, live| {
-                    unsafe { *sp.p().add(i) = if live { a } else { all } };
-                    all = all.wrapping_add(sizes[i]);
-                    a = a.wrapping_add(if live { sizes[i] } else { 0 });
-                });
+                let mut a = base[lo / CH];
+                #[allow(clippy::needless_range_loop)]
+                for i in lo..hi {
+                    unsafe { *sp.p().add(i) = a };
+                    a = a.wrapping_add(sizes[i]);
+                }
             });
         }
         (sizes, op_off, acc)
     }
 
-    /// `place`, by function, with the words the frontend measured (`Funcs::words`, `ModuleBuf::measured`): only the
-    /// other functions' ops are measured here.
-    fn place_by_function(&self, m: &ModuleBuf, fs: &Funcs) -> (Vec<u32>, Vec<u32>, u32) {
+    /// `place` for a stripped image, by function: each function's first word, from the words the frontend measured
+    /// where it did (`Funcs::words`, `ModuleBuf::measured`); its ops' places are worked out where they are emitted.
+    /// Returns the image's code words.
+    fn place_by_function(&self, m: &ModuleBuf, fs: &Funcs) -> (u32, Placed) {
         let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
         let n = ops.len();
-        let ms = m.measured.as_deref();
-        let measured = |i: usize| ms.map_or(&[][..], |ms| &ms.words[..])[i - ms.map_or(0, |ms| ms.lo as usize)];
-        // Ops before the first function, then each function.
         let nf = fs.starts.len();
         let pre = fs.starts.first().map_or(n, |&s| s as usize);
         let range = |r: usize| (fs.starts[r] as usize, fs.end(r, n) as usize);
@@ -311,37 +320,27 @@ impl CpuBackend {
                 }
             });
         }
-        // Each function's first word: kept ones one after the other, left-out ones where they would be with all kept.
         let pre_words: u32 = ops[..pre].iter().map(|op| tab.op_words(op)).sum();
         let mut base = Vec::with_capacity(nf);
         let (mut all, mut acc) = (pre_words, pre_words);
-        for r in 0..nf {
-            base.push(if fs.live[r] { acc } else { all });
-            all = all.wrapping_add(words[r]);
-            acc = acc.wrapping_add(if fs.live[r] { words[r] } else { 0 });
+        for (&w, &live) in words.iter().zip(&fs.live) {
+            base.push(if live { acc } else { all });
+            all = all.wrapping_add(w);
+            acc = acc.wrapping_add(if live { w } else { 0 });
         }
-        let mut sizes = vec![0u32; n];
-        let mut op_off = vec![0u32; n];
-        let (sp, op) = (Shared(sizes.as_mut_ptr()), Shared(op_off.as_mut_ptr()));
-        let fill = |r: Option<usize>, s: usize, e: usize, mut b: u32| {
-            let by_frontend = r.is_some_and(|r| fs.words[r] != u32::MAX);
-            for i in s..e {
-                let w = if by_frontend { measured(i) } else { tab.op_words(&ops[i]) };
-                unsafe {
-                    *sp.p().add(i) = w;
-                    *op.p().add(i) = b;
-                }
-                b = b.wrapping_add(w);
-            }
-        };
-        fill(None, 0, pre, 0);
-        par_chunks(pool, nf, 64, &|lo, hi| {
-            for r in lo..hi {
-                let (s, e) = range(r);
-                fill(Some(r), s, e, base[r]);
-            }
-        });
-        (sizes, op_off, acc)
+        // Each function id's first word: its function's (or, for an id that starts inside one, that op's).
+        let or = OpsRef::of(m);
+        let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+        let func_off: Vec<u32> = ffo
+            .iter()
+            .zip(&fs.of_id)
+            .map(|(&o, &r)| match r as usize {
+                r if r == u32::MAX as usize => (0..(o as usize).min(pre)).map(|i| tab.op_words(&ops[i])).sum(),
+                r => (fs.starts[r] as usize..o as usize)
+                    .fold(base[r], |b, i| b.wrapping_add(or.words(fs, tab, Some(r), i))),
+            })
+            .collect();
+        (acc, Placed { base, func_off, pre })
     }
 
     pub fn new() -> Self {
@@ -440,18 +439,22 @@ impl CpuBackend {
         let t_all = Instant::now();
         let mut tm = CpuTimes::default();
         let pool = self.pool;
-        let kept = Kept { funcs };
 
-        // measure + exclusive scan. Every op is measured. An op of a function the image keeps is placed after the kept
-        // ops before it; an op of one it leaves out where it would be with every function kept (only its own emit, into
-        // scratch, uses that place).
+        // measure + exclusive scan. Every op is measured. Stripping (`funcs`), only the kept functions' ops get places
+        // here: one after the other in the image.
         let t = Instant::now();
         let ops = m.ops();
         let n = ops.len();
         let tab = &self.tables;
-        let (sizes, op_off, total) = match funcs {
-            Some(fs) if fs.words.iter().any(|&w| w != u32::MAX) => self.place_by_function(m, fs),
-            _ => self.place(m, kept),
+        let (sizes, op_off, total, placed) = match funcs {
+            Some(fs) => {
+                let (total, p) = self.place_by_function(m, fs);
+                (vec![], vec![], total, Some(p))
+            }
+            None => {
+                let (sizes, op_off, total) = self.place(m);
+                (sizes, op_off, total, None)
+            }
         };
         tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
         let (mut img, image_ms) = image.join().map_err(|_| CompileError::Other("image template panicked".into()))?;
@@ -461,7 +464,18 @@ impl CpuBackend {
         let t = Instant::now();
         let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
         let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
-        let entry_off = op_off.get(*func_first.get(m.entry_func as usize).unwrap_or(&0) as usize).copied().unwrap_or(0);
+        let func_off = placed.as_ref().map(|p| &p.func_off[..]);
+        let entry_off = match func_off {
+            Some(fo) => fo.get(m.entry_func as usize).copied().unwrap_or(0),
+            None => op_off.get(*func_first.get(m.entry_func as usize).unwrap_or(&0) as usize).copied().unwrap_or(0),
+        };
+        // Stripping: the kept ops' places, written where they are emitted, for the unwind tables.
+        let mut kept_off: Vec<std::mem::MaybeUninit<u32>> = Vec::new();
+        if funcs.is_some() {
+            kept_off.reserve_exact(n);
+            // SAFETY: `MaybeUninit` needs no initialization.
+            unsafe { kept_off.set_len(n) };
+        }
         let l = link::layout(total as u64, entry_off, &img);
         let file_size = l[LF_FILE_SIZE as usize] as usize;
         let mut out = vec![0u32; file_size.div_ceil(4)];
@@ -487,41 +501,87 @@ impl CpuBackend {
         }
         tm.layout_image_ms = t.elapsed().as_secs_f64() * 1e3;
 
-        // emit: the ops of kept functions into the image, the others into scratch.
+        // emit
         let t = Instant::now();
         // Every op it could not emit, and whether its function is kept.
         let bad_ops: std::sync::Mutex<Vec<(u32, &'static str, bool)>> = Default::default();
         let text_words = l[LF_TEXT_WORDS as usize] as usize;
         let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
-        let ctx = emit::EmitCtx { t: tab, op_off: &op_off, block_first, func_first, layout: &l };
-        par_chunks(pool, n, 4096, &|lo, hi| {
-            let mut scratch: Vec<u32> = Vec::new();
-            kept.each(lo, hi, |i, live| {
-                let w0 = op_off[i] as usize;
-                let nw = sizes[i] as usize;
-                let words = if live {
-                    debug_assert!(w0 + nw <= text_words);
-                    unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) }
-                } else {
-                    scratch.resize(nw.max(scratch.len()), 0);
-                    &mut scratch[..nw]
-                };
-                let st = emit::emit_op(&ctx, &ops[i], words, l[LF_TEXT_VM as usize] + 4 * w0 as u64);
+        let text_vm = l[LF_TEXT_VM as usize];
+        let ctx = emit::EmitCtx { t: tab, op_off: &op_off, block_first, func_first, layout: &l, func_off, local: None };
+        // The ops `s..e` into the image, their words and places from `sizes` and `op_off`.
+        let emit_all = |s: usize, e: usize, bad: &mut Vec<(u32, &'static str, bool)>| {
+            for i in s..e {
+                let (w0, nw) = (op_off[i] as usize, sizes[i] as usize);
+                debug_assert!(w0 + nw <= text_words);
+                let words = unsafe { std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0), nw) };
+                let st = emit::emit_op(&ctx, &ops[i], words, text_vm + 4 * w0 as u64);
                 if st.no_stencil || st.bad {
-                    let why = if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG };
-                    bad_ops.lock().unwrap().push((i as u32, why, live));
-                } else if live
-                    && let Some(fs) = funcs
-                    && !block_kept(fs, &ops[i], block_first)
-                {
-                    bad_ops.lock().unwrap().push((i as u32, OUT_MSG, live));
+                    bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, true));
                 }
-            });
-        });
-        let bytes_ptr = Shared(op.p());
-        reloc::apply(&img.relocs, &op_off, func_first, &l, bytes_ptr.p() as *mut u8);
-        crate::unwind::apply(&img.unwind_recs, &op_off, total, &l, bytes_ptr.p() as *mut u8);
-        tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
+        };
+        match (funcs, &placed) {
+            (Some(fs), Some(p)) => {
+                // Each function on its own, its ops' places worked out here (`EmitCtx::local`): a kept one into the image
+                // (and its places into `kept_off`), the others into scratch, each at the place it would have with every
+                // function kept. An op may name only blocks of its own function.
+                let or = OpsRef::of(m);
+                let ko = KeptOff(kept_off.as_mut_ptr());
+                par_chunks(pool, fs.starts.len() + 1, 32, &|lo, hi| {
+                    let (mut bad, mut scratch, mut offs) = (vec![], Vec::<u32>::new(), Vec::<u32>::new());
+                    for u in lo..hi {
+                        // Unit 0: the ops before the first function.
+                        let (s, e, r, live, b0) = match u.checked_sub(1) {
+                            None => (0, p.pre, None, true, 0),
+                            Some(r) => (fs.starts[r] as usize, fs.end(r, n) as usize, Some(r), fs.live[r], p.base[r]),
+                        };
+                        offs.clear();
+                        let mut b = b0;
+                        for i in s..e {
+                            offs.push(b);
+                            b = b.wrapping_add(or.words(fs, tab, r, i));
+                        }
+                        offs.push(b);
+                        let lctx = emit::EmitCtx { local: Some((s, &offs[..e - s])), ..ctx };
+                        for i in s..e {
+                            let (w0, nw) = (offs[i - s], (offs[i - s + 1] - offs[i - s]) as usize);
+                            if let Some(&o) = named_block(&ops[i]).and_then(|b| block_first.get(b as usize))
+                                && !(s..e).contains(&(o as usize))
+                            {
+                                bad.push((i as u32, OUT_MSG, live));
+                                continue;
+                            }
+                            let words = if live {
+                                debug_assert!(w0 as usize + nw <= text_words);
+                                // SAFETY: op `i`'s own slot and words, written by this thread only.
+                                unsafe {
+                                    (*ko.p().add(i)).write(w0);
+                                    std::slice::from_raw_parts_mut(op.p().add(text_w0 + w0 as usize), nw)
+                                }
+                            } else {
+                                scratch.resize(nw.max(scratch.len()), 0);
+                                &mut scratch[..nw]
+                            };
+                            let st = emit::emit_op(&lctx, &ops[i], words, text_vm + 4 * w0 as u64);
+                            if st.no_stencil || st.bad {
+                                bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, live));
+                            }
+                        }
+                    }
+                    if !bad.is_empty() {
+                        bad_ops.lock().unwrap().extend(bad);
+                    }
+                });
+            }
+            _ => par_chunks(pool, n, 4096, &|lo, hi| {
+                let mut bad = vec![];
+                emit_all(lo, hi, &mut bad);
+                if !bad.is_empty() {
+                    bad_ops.lock().unwrap().extend(bad);
+                }
+            }),
+        }
 
         let mut bad = bad_ops.into_inner().unwrap();
         bad.sort_unstable();
@@ -531,6 +591,18 @@ impl CpuBackend {
         }
         // Only functions the image leaves out failed: the image is complete without them.
         tm.dead_rejects = rejects;
+
+        let bytes_ptr = Shared(op.p());
+        reloc::apply(&img.relocs, &op_off, func_first, func_off, &l, bytes_ptr.p() as *mut u8);
+        // The unwind tables name kept ops only (and `n`, the end of the code).
+        let off = |i: u32| match (funcs, i as usize) {
+            (_, i) if i >= n => total,
+            // SAFETY: a kept op's place, written by its emit (every kept op was emitted: none failed).
+            (Some(_), i) => unsafe { kept_off[i].assume_init() },
+            (None, i) => op_off[i],
+        };
+        crate::unwind::apply(&img.unwind_recs, off, &l, bytes_ptr.p() as *mut u8);
+        tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
 
         // code signature: one SHA-256 per 4 KiB page of [0, signature offset)
         let t = Instant::now();

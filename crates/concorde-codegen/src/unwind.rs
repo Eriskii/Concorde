@@ -266,9 +266,10 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs) -> Plan {
     Plan { bytes: b, info_len, patches, recs }
 }
 
-/// Twin of `cg_unwind`: fills in the code offsets of `recs` in the output (`out`, the file), after layout and the scan.
-pub(crate) fn apply(recs: &[[u32; 4]], op_off: &[u32], total: u32, l: &[u64], out: *mut u8) {
-    let off = |i: u32| if (i as usize) < op_off.len() { op_off[i as usize] } else { total } as u64;
+/// Twin of `cg_unwind`: fills in the code offsets of `recs` in the output (`out`, the file), after layout and the emit;
+/// `off(i)` is op `i`'s word offset (the code's total for `i == n_ops`).
+pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32, l: &[u64], out: *mut u8) {
+    let off = |i: u32| off(i) as u64;
     let ro = l[LF_RO_OFF as usize];
     for r in recs {
         let dest = (ro + r[0] as u64) as usize;

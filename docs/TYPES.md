@@ -1047,8 +1047,12 @@ read, not any id order in lowering.)
 68. **`async fn` / `gen fn`** (`prep/synth.rs`, `synth_async`; `prep/flatten.rs`): the signature's output (an error
    for `async fn` from the header kernel, whose return type node's type is read back with `Dump::out_of`) becomes an
    opaque `impl Future<Output = T>` (`impl Iterator<Item = T>`); the body's root block is an `async move` (`gen move`)
-   block whose captures include every parameter binding by value, used or not (`capture.rs`, `param_moves`: rustc's
-   `let p = p;`; a `_` parameter binds nothing and is not moved in yet).
+   block whose captures are every parameter by value, first and in order, used or not (`capture.rs`, `param_moves`):
+   a plain binding as itself (rustc's `let p = p;`), any other pattern (`_`, `ref x`, tuples) as the whole parameter
+   (the `PARAM` node; `coroutine::async_param_whole`), whose bindings are then the future's own (rustc's `let __arg =
+   __arg; let <pat> = __arg;`). **`async` closures** (`prep::flatten::mark_async_closures`): a closure whose body is a
+   block returns it as an `async` block that is not `move` (the future borrows the closure's captures, as an
+   `AsyncFn` call does) and moves the closure's parameters in the same way. `AsyncFn*` bounds are not supported yet.
 69. **A `Coroutine<R>` obligation on a coroutine is evaluated** (`fire_oblig.rs`, like the `Fn*` ones on closures): its
    nested equality binds the resume type (`|a| { .. }` resumed with `resume(5u8)`).
 70. **Bodies**: a trait bound's associated bindings in a body type (`Box<dyn Future<Output = u32>>`) are `lower_dyn`'s,

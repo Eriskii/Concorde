@@ -88,8 +88,11 @@ impl<'w> Chk<'w> {
         };
         let mut evs = evs;
         // The body of an `async fn` / `gen fn` moves every parameter in, used or not (rustc's `let p = p;`).
-        if b.kind[n as usize] == k::E_BLOCK && b.parent[n as usize] == 0 && b.kind[0] == k::FN {
-            evs.extend(self.param_moves(bi));
+        if let Some(owner) = crate::coroutine::params_owner(b, n) {
+            // First: the captures are the parameters, in order.
+            let (moves, inner) = self.param_moves(bi, owner);
+            evs.retain(|(p, _)| !inner.contains(&p.var));
+            evs.splice(0..0, moves);
         }
         let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs);
         let g = self.bi[bi].base + n;
@@ -99,22 +102,36 @@ impl<'w> Chk<'w> {
         self.cl_info.insert(g, info);
     }
 
-    /// A by-value use of every binding of the fn's parameters.
-    fn param_moves(&mut self, bi: usize) -> Vec<(Place, u8)> {
+    /// A by-value use of every parameter of the fn (`coroutine::async_param_whole`: the parameter itself, else its
+    /// binding), and the bindings of the parameters moved in whole (bound inside the future: not captures).
+    fn param_moves(&mut self, bi: usize, owner: u32) -> (Vec<(Place, u8)>, Vec<u32>) {
         let b = self.bodies[bi];
-        let Some(ps) = b.first_of(0, k::PARAMS) else { return vec![] };
-        let mut out = vec![];
-        for n in ps + 1..b.end(ps) {
-            let kd = b.kind[n as usize];
-            if kd != k::SELF_PARAM && (kd != k::PAT_IDENT || b.alias[n as usize] != NONE) {
-                continue;
-            }
-            let name = if kd == k::SELF_PARAM { concorde_lex::sym::KW_SELF_LOWER } else { b.payload[n as usize] };
-            let t = self.ty[(self.bi[bi].base + n) as usize];
-            let t = if t == UNSET { ty::ERROR } else { self.resolve(t) };
-            out.push((Place { var: n, name, base_ty: t, projs: vec![] }, VALUE));
+        let params: Vec<u32> = if owner == 0 {
+            b.first_of(0, k::PARAMS).map(|ps| b.kids(ps)).unwrap_or_default()
+        } else {
+            b.kids(owner).into_iter().filter(|&c| b.kind[c as usize] == k::PARAM).collect()
+        };
+        let (mut out, mut inner) = (vec![], vec![]);
+        for c in params {
+            let ty_of = |s: &mut Self, n: u32| {
+                let t = s.ty[(s.bi[bi].base + n) as usize];
+                if t == UNSET { ty::ERROR } else { s.resolve(t) }
+            };
+            let (var, name) = if b.kind[c as usize] == k::SELF_PARAM {
+                (c, concorde_lex::sym::KW_SELF_LOWER)
+            } else if crate::coroutine::async_param_whole(b, c) {
+                inner.extend((c + 1..b.end(c)).filter(|&x| b.kind[x as usize] == k::PAT_IDENT));
+                (c, NONE)
+            } else {
+                match b.children(c).find(|&x| b.kind[x as usize] == k::PAT_IDENT) {
+                    Some(p) => (p, b.payload[p as usize]),
+                    None => continue,
+                }
+            };
+            let t = ty_of(self, var);
+            out.push((Place { var, name, base_ty: t, projs: vec![] }, VALUE));
         }
-        out
+        (out, inner)
     }
 
     fn truncate_place(&self, p: &mut Place, kd: &mut u8, len: usize) {

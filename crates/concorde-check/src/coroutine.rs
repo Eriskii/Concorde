@@ -42,6 +42,31 @@ pub fn has_own_yield(b: &Body, n: u32) -> bool {
     (n + 1..b.end(n)).any(|x| b.kind[x as usize] == k::E_YIELD && closure_like_of(b, x) == Some(n))
 }
 
+/// The node whose parameters coroutine block `n` moves in: 0 for the body of an `async fn` (`gen fn`), the closure for
+/// the body of an `async` closure; `None` for another block.
+pub fn params_owner(b: &Body, n: u32) -> Option<u32> {
+    if b.kind[n as usize] != k::E_BLOCK || !is_closure_like(b, n) {
+        return None;
+    }
+    let p = b.parent[n as usize];
+    match p {
+        0 if b.kind[0] == k::FN => Some(0),
+        NONE => None,
+        _ if b.kind[p as usize] == k::E_CLOSURE && b.fl(p) & k::F_ASYNC != 0 => Some(p),
+        _ => None,
+    }
+}
+
+/// Whether parameter `param` (a `PARAM` node) of an `async fn` is moved into the future whole and its pattern bound
+/// there (rustc's `let __arg = __arg; let <pat> = __arg;`): any pattern but a plain by-value binding (`_`, `ref x`,
+/// tuples, `x @ ..`). A plain binding is captured as itself (`let x = x;`).
+pub fn async_param_whole(b: &Body, param: u32) -> bool {
+    let Some(pat) = b.children(param).find(|&c| crate::cx::is_pat_kind(b.kind[c as usize])) else { return false };
+    !(b.kind[pat as usize] == k::PAT_IDENT
+        && b.fl(pat) & (k::F_PAT_REF | k::F_HAS_SUB) == 0
+        && b.res[pat as usize] == 0)
+}
+
 impl Chk<'_> {
     /// Records coroutine node `g` (global) and returns its marker kind argument `(UINT0 + flavor, yield)`; the yield
     /// type is a fresh variable, `()` for `async`.

@@ -150,6 +150,10 @@ impl Solver<'_> {
                 if self.tcx.coro_of(args[0]).is_some()
                     && matches!(l, lk::COROUTINE | lk::FUTURE | lk::ITERATOR | lk::ASYNC_ITERATOR)
                 {
+                    // The trait's provided methods (`size_hint`, `collect`, ..) are its defaults.
+                    if self.w.flags(item) & super::consts::dyf::HAS_VALUE != 0 {
+                        return Instance::Item { def: item, args: args.to_vec() };
+                    }
                     return Instance::Shim { method: item, args: args.to_vec(), builtin: "coroutine" };
                 }
                 if matches!(l, lk::FN | lk::FN_MUT | lk::FN_ONCE) && me == tk::CLOSURE {

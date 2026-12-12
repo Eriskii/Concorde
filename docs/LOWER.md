@@ -329,8 +329,11 @@ drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
 - **Also**: `&RawWakerVTable::new(clone::<W>, ..)` is promoted (a `#[rustc_promotable]` const fn of constant
   arguments; fn items reified to pointers are constants): `Waker::from(Arc<impl Wake>)` handed out a dangling vtable.
   The flat walk mirrors the rule and stops at `async` / `gen` blocks.
-- **Not done**: `async gen` blocks, async closures, async drop (`async_drop_in_place`), sizes as rustc's
-  (`size_of` of a future), a `_` parameter of an `async fn` (it is dropped when the fn returns, not with the future).
+- **Parameters**: an `async fn` (or `async` closure) binds a parameter with a pattern inside the future: the outer fn
+  keeps the whole argument as a local of its `PARAM` node (`bind_whole`), the future captures it, and its body binds
+  the pattern from the capture (`own_captures`) before anything else.
+- **Not done**: `async gen` blocks, `AsyncFn*` bounds and calls through them, async closures with a body that is not a
+  block, async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future).
 - **Tests**: `tests/m8` (`run_m1.py --set m8`; stderr compared as for m6).
 
 ### What is implemented (2026-12-10)

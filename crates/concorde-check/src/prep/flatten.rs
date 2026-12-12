@@ -342,7 +342,21 @@ pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body
     if fl != 0 && (body as usize) < f.b.len() && f.b.kind[body as usize] == k::E_BLOCK {
         f.b.flags[body as usize] |= fl | k::F_MOVE;
     }
+    mark_async_closures(&mut f.b);
     Some(f.b)
+}
+
+/// The block body of an `async` closure is an `async` block (not `move`: the future borrows the closure's captures,
+/// as an `AsyncFn` call does; the closure's parameters are moved in, `coroutine::async_param_whole`).
+pub fn mark_async_closures(b: &mut Body) {
+    for n in 0..b.len() as u32 {
+        if b.kind[n as usize] == k::E_CLOSURE && b.flags[n as usize] & k::F_ASYNC != 0 {
+            let last = b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR).last();
+            if let Some(body) = last.filter(|&c| b.kind[c as usize] == k::E_BLOCK) {
+                b.flags[body as usize] |= k::F_ASYNC;
+            }
+        }
+    }
 }
 
 /// One (possibly escaped) character at the start of `b`: its code point (or byte for `\x` escapes) and bytes consumed.

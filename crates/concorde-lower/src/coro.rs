@@ -226,7 +226,7 @@ impl Fx<'_, '_, '_> {
         // The body owns its by-value captures: it drops them at its end (after its locals, in capture order), or a
         // drop of the coroutine does. An `async fn`'s parameters are locals of its body (`let p = p;`): dropped last
         // first; unresumed, a coroutine drops its captures in order.
-        let fn_body = fx.nk(node) == k::E_BLOCK && fx.tb.body.parent[node as usize] == 0;
+        let fn_body = concorde_check::coroutine::params_owner(&fx.tb.body, node).is_some();
         let mut ents = fx.own_captures(&cl, env, &offs, !fn_body)?;
         if !fn_body {
             ents.reverse();

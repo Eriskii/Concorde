@@ -162,6 +162,56 @@ fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
     })
 }
 
+/// The fn a `use` at the user crate's root brings in as `main` (`use foo::bar as main;`): a path from the crate root
+/// (`crate::`, `self::` or, at the root, none), found by its def path. Globs and re-exports are not followed.
+fn imported_main(cx: &Cx) -> Option<u32> {
+    use concorde_syntax::ast as k;
+    let user = |d: u32| cx.f.krate.get(d as usize) == Some(&cx.user_krate);
+    let root =
+        (0..cx.w.defs.len() as u32).find(|&d| cx.w.kind(d) == dk::MOD && cx.w.parent(d) == u32::MAX && user(d))?;
+    let krate = cx.path(root);
+    let ast = &cx.prov.refs.corpus.parsed.ast;
+    let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
+    let kind = |i: usize| k::kind_of(head[i]);
+    let children = |i: usize| {
+        let mut out = vec![];
+        let mut c = i + 1;
+        while c < i + size[i] as usize && c < ast.n_nodes {
+            out.push(c);
+            c += size[c].max(1) as usize;
+        }
+        out
+    };
+    let sym = |s: u32| cx.f.syms.get(s as usize).cloned().unwrap_or_default();
+    let node = cx.w.defs[root as usize].node as usize;
+    if node >= ast.n_nodes {
+        return None;
+    }
+    // Use trees, depth first with their prefixes: `(path, name)` of every leaf.
+    let mut leaves: Vec<(Vec<String>, String)> = vec![];
+    let mut stack: Vec<(usize, Vec<String>)> = vec![];
+    for u in children(node).into_iter().filter(|&c| kind(c) == k::USE) {
+        stack.extend(children(u).into_iter().filter(|&c| kind(c) == k::USE_TREE).map(|t| (t, vec![])));
+    }
+    while let Some((t, mut prefix)) = stack.pop() {
+        let flags = head[t] >> 16;
+        let kids = children(t);
+        prefix.extend(kids.iter().filter(|&&c| kind(c) == k::PATH_SEG).map(|&c| sym(payload[c])));
+        if flags & k::F_GROUP != 0 {
+            stack.extend(kids.into_iter().filter(|&c| kind(c) == k::USE_TREE).map(|c| (c, prefix.clone())));
+        } else if flags & k::F_GLOB == 0 && !prefix.is_empty() {
+            let name =
+                if payload[t] != u32::MAX { sym(payload[t]) } else { prefix.last().cloned().unwrap_or_default() };
+            leaves.push((prefix, name));
+        }
+    }
+    leaves.into_iter().filter(|l| l.1 == "main").find_map(|(path, _)| {
+        let segs: Vec<&str> = path.iter().map(String::as_str).skip_while(|s| matches!(*s, "crate" | "self")).collect();
+        let full = format!("{krate}::{}", segs.join("::"));
+        cx.f.paths.find(&full).find(|&d| cx.w.kind(d) == dk::FN && user(d))
+    })
+}
+
 pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
     match key.kind {
         kind::ITEM if !key.args.is_empty() => class::INSTANCE,
@@ -379,7 +429,7 @@ pub fn lower_all<'a>(
     cx.reveal_field_opaques()?;
     let mut st = Stats::default();
     let t0 = Instant::now();
-    let main = user_fn(&cx, "main").ok_or("no `main` function in the user crate")?;
+    let main = user_fn(&cx, "main").or_else(|| imported_main(&cx)).ok_or("no `main` function in the user crate")?;
     // The user crate's `#[panic_handler]`, else std's (`std::panicking::panic_handler`, when std is linked).
     let ph = (0..cx.w.defs.len() as u32)
         .find(|&d| {

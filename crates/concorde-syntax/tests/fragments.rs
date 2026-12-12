@@ -122,3 +122,17 @@ fn contract_clauses_are_skipped() {
     assert_eq!(errors, 0);
     assert!(roots.iter().all(|r| r == &vec![FILE]));
 }
+
+/// `x.match { arms }` (postfix_match) is the `E_MATCH` of `match x { arms }`, also chained.
+#[test]
+fn postfix_match() {
+    let (roots, errors) = parse(&[
+        ("1.match { 2 => Some(0), _ => None }", ENTRY_EXPR),
+        ("a.b.match { _ => 1 }.match { _ => 2 }", ENTRY_EXPR),
+        ("x.match { _ => 0 } + 1", ENTRY_EXPR),
+    ]);
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0], vec![E_MATCH]);
+    assert_eq!(roots[1], vec![E_MATCH]);
+    assert_eq!(roots[2], vec![E_BINARY]);
+}

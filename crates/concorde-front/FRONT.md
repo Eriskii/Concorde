@@ -349,7 +349,7 @@ and -1; the splice took a node of size -1 as a run. With one such statement the 
 ran empty and "passed". The other GPU trip of the sweep (`pattern/match-struct-var-having-boxed-field.rs`, fixed in
 the grammar earlier) was the same class. Now:
 - `Look::Range` accepts `::` (GPU equal to the twin on a snippet with global, qualified and half-open bounds,
-  `concorde-syntax/tests/cpu_bodies.rs`; `fragments.rs`, m4 `f24_range_patterns`, `tests/replay.rs`).
+  `concorde-syntax/tests/cpu_bodies.rs`; `fragments.rs`, m4 `f26_range_patterns`, `tests/replay.rs`).
 - **Any parse error fails the front** (`run.rs`): the loader's (`Loaded::diags`, right after the load) and the
   expander's (`Expander::syntax_errors`: bodies, and the outputs of item and body macros, after the item rounds and
   after the bodies), with `file:line:col` (an output's error names the macro call). Before, the driver never looked at
@@ -363,7 +363,7 @@ the grammar earlier) was the same class. Now:
   11 interleaved std hello builds at load 9-10, the check on in the first). The expander's `scan` steps at least one
   node past a dead one and its cfg kills are clamped, so a broken arena cannot spin it before the front's check.
 
-Front-side sweep groups, same session (`docs/LOWER.md`, "M4 sweep of 2026-12-12"; m4 `f25_items_new_syntax`):
+Front-side sweep groups, same session (`docs/LOWER.md`, "M4 sweep of 2026-12-12"; m4 `f27_items_new_syntax`):
 - `type const NAME: T [= v];` (min_generic_const_args) parses as a `CONST` item flagged `F_TYPE_CONST` (AST.md), in
   traits, impls and modules: 3 of its 12 cases pass; the rest fail later (the checker's associated const bindings
   `Foo<N = 3>` and `supertrait_item_shadowing`'s choice of the subtrait's item; lowering of an ADT const parameter).
@@ -372,8 +372,20 @@ Front-side sweep groups, same session (`docs/LOWER.md`, "M4 sweep of 2026-12-12"
   `-Zcontract-checks`); with checks on, a contract that fails does not abort here. 10 of 10.
 - Externally implementable items: lowering's `eii.rs` (agent "front3"): 7 of 7.
 - The entry point is the root module's `main` (`concorde-lower` `worklist::user_fn`): a `main` of a nested module or
-  impl that came first in def order was taken (`mod a { pub fn main() {} } fn main() {}` ran `a::main`). Not done:
-  `use foo::bar as main` (an import as the entry point: the lowering has no name lookup in the root module).
+  impl that came first in def order was taken (`mod a { pub fn main() {} } fn main() {}` ran `a::main`); without one,
+  a `use` at the root that names `main` (`use self::app::{start::run as main};`, `worklist::imported_main`: the
+  path's def path from the crate root; globs and re-exports are not followed). m4 `f28_imported_main`.
+- `x.match { arms }` (postfix_match) parses as the `E_MATCH` of `match x { arms }` (`primary.rs`; GPU equal to the
+  twin on a chained snippet, `cpu_bodies.rs`; `fragments.rs`).
+
+Full tests/ui run-pass sweep with all of the above (`corpus/results/front3-full.*`, 18:20-18:43, other agents on the
+machine) against round 3: 2,684 -> 2,699 pass of 3,411 counted (78.69% -> 79.13%), 22 gained (contracts 10, eii 7,
+`type const` 3, `binding/pat-ranges.rs`, `entry-point/imported_main_from_inner_mod.rs`), 7 lost. Six of the lost
+"passed" with a body the parser had failed on: the error was dropped and the function ran without the code it
+could not parse, so nothing it asserted ran. They now fail with the parse error: `x.match` (now parsed), `use ||`
+closures (ergonomic_clones, 2), `&pin mut self` (pin_ergonomics), `reuse` in a body (fn delegation), `try` as an
+identifier in edition 2015 (the parser has no editions). The seventh, `threads-sendsync/comm.rs`, prints from two
+threads in an order the OS picks.
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

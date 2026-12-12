@@ -38,8 +38,11 @@ fn check_table(c: &CpuSyntax, what: &str) {
     }
 }
 
-/// What must be equal between two results.
-fn shape(c: &CpuSyntax) -> (Vec<Vec<u32>>, Vec<[u32; 4]>, Vec<(usize, u32, (u32, u32), String)>, Vec<[u32; 7]>) {
+/// What must be equal between two results: the arena columns and positions, the body table, the errors and the
+/// units as a multiset.
+type Shape = (Vec<Vec<u32>>, Vec<[u32; 4]>, Vec<(usize, u32, (u32, u32), String)>, Vec<[u32; 7]>);
+
+fn shape(c: &CpuSyntax) -> Shape {
     let (a, n) = (&c.ast, c.ast.n_nodes);
     let mut cols: Vec<Vec<u32>> = [&a.head, &a.parent, &a.size, &a.tok_lo, &a.tok_hi, &a.payload]
         .iter()

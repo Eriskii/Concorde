@@ -182,35 +182,43 @@ pub(super) struct Final {
     pub s: PageBuf<u32>,
     pub block_sums: PageBuf<u32>,
     pub arena: OnceLock<CpuAst>,
-    /// The leaves after the last pass, as runs each sorted into arena order, which the workers merge range by range
-    /// into `sorted` and the body table.
+    pub table: OnceLock<Table>,
+}
+
+/// The leaves after the last pass, as runs each sorted into arena order, which the workers merge range by range into
+/// `sorted` and the body table.
+pub(super) struct Table {
     pub runs: Vec<Vec<Leaf>>,
     pub sorted: Vec<Leaf>,
     pub bodies: CpuBodies,
 }
 
-impl Final {
-    pub fn new(n: usize, threads: usize, runs: Vec<Vec<Leaf>>) -> Result<Final, String> {
+impl Table {
+    pub fn new(runs: Vec<Vec<Leaf>>) -> Result<Table, String> {
         let k: usize = runs.iter().map(Vec::len).sum();
+        let bodies = CpuBodies { count: k, nodes: PageBuf::zeroed(k)?, units: PageBuf::zeroed(k)? };
+        Ok(Table { runs, sorted: Vec::with_capacity(k), bodies })
+    }
+
+    /// The sorted leaves and the body table, once the job is done.
+    pub fn into_parts(self) -> (Vec<Leaf>, CpuBodies) {
+        let mut v = self.sorted;
+        // SAFETY: `phases::table` wrote every one of the `count` entries (the capacity) during the job.
+        unsafe { v.set_len(self.bodies.count) };
+        (v, self.bodies)
+    }
+}
+
+impl Final {
+    pub fn new(n: usize, threads: usize) -> Result<Final, String> {
         Ok(Final {
             barrier: Barrier::new(threads),
             counters: Default::default(),
             s: PageBuf::zeroed(n + 1)?,
             block_sums: PageBuf::zeroed(phases::n_scan_blocks(n))?,
             arena: OnceLock::new(),
-            runs,
-            sorted: Vec::with_capacity(k),
-            bodies: CpuBodies { count: k, nodes: PageBuf::zeroed(k)?, units: PageBuf::zeroed(k)? },
+            table: OnceLock::new(),
         })
-    }
-
-    /// The sorted leaves, once the job is done.
-    pub fn take_sorted(&mut self) -> Vec<Leaf> {
-        let k = self.bodies.count;
-        let mut v = std::mem::take(&mut self.sorted);
-        // SAFETY: `phases::table` wrote every one of the `k` entries (the capacity) during the job.
-        unsafe { v.set_len(k) };
-        v
     }
 }
 
@@ -230,7 +238,10 @@ macro_rules! sync {
 /// The header pass, on every worker: classification, delimiter matching and the interpreter, file by file, then the
 /// body leaves. All early returns depend only on state fixed before a barrier, so all workers leave at the
 /// same point. A job ends without a barrier: the pool's `broadcast` returns when every worker is done.
-pub(super) fn header_job(run: &Run, pass: &Pass, id: usize, abort: &AtomicBool) {
+///
+/// With `fin`, the job goes on to make the arena (`arena_job`) when the call ends after this pass: always, or with
+/// `deep` when no worker found a body leaf.
+pub(super) fn header_job(run: &Run, pass: &Pass, fin: Option<&Final>, deep: bool, id: usize, abort: &AtomicBool) {
     let mut w = worker(run, pass);
     phases::parse_phase(run, pass, &mut w, abort);
     profile_done(run, &w);
@@ -248,6 +259,12 @@ pub(super) fn header_job(run: &Run, pass: &Pass, id: usize, abort: &AtomicBool) 
         }
     }
     phases::leaves(run, pass, id);
+    let Some(fin) = fin else { return };
+    sync!(run, pass.barrier, id, abort, "leaves");
+    if deep && pass.leaves.iter().any(|l| !l.lock().unwrap().is_empty()) {
+        return;
+    }
+    arena_job(run, fin, Some(pass), id, abort);
 }
 
 /// A body pass, on every worker: the interpreter over the seeds and what they spawn, then the body leaves.
@@ -262,8 +279,9 @@ pub(super) fn body_job(run: &Run, pass: &Pass, id: usize, abort: &AtomicBool) {
     phases::leaves(run, pass, id);
 }
 
-/// The arena of the call, on every worker: the scan of the node counts, then the relocation of every record.
-pub(super) fn arena_job(run: &Run, fin: &Final, id: usize, abort: &AtomicBool) {
+/// The arena of the call, on every worker: the scan of the node counts, then the relocation of every record and the
+/// body table. Its leaves are in `fin.table`, or, from inside the header pass's job, still in `from`'s workers' lists.
+pub(super) fn arena_job(run: &Run, fin: &Final, from: Option<&Pass>, id: usize, abort: &AtomicBool) {
     phases::scan_sums(run, fin);
     sync!(run, fin.barrier, id, abort, "scan sums");
     if id == 0 {
@@ -282,6 +300,10 @@ pub(super) fn arena_job(run: &Run, fin: &Final, id: usize, abort: &AtomicBool) {
             })
         })();
         fin.arena.set(ast.expect("arena allocation")).ok();
+        if let Some(pass) = from {
+            let runs = pass.leaves.iter().map(|l| std::mem::take(&mut *l.lock().unwrap())).collect();
+            fin.table.set(Table::new(runs).expect("body table allocation")).ok();
+        }
     }
     phases::scan_write(run, fin);
     sync!(run, fin.barrier, id, abort, "scan");

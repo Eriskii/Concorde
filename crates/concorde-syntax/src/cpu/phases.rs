@@ -239,21 +239,22 @@ const TABLE_BLK: usize = 512;
 /// The body table and the sorted leaves, from the sorted runs of the last pass: the leaves are cut into ranges of
 /// tokens, and each range is merged on its own, at the place the leaves before it end (no leaf is in two runs).
 pub fn table(run: &Run, fin: &Final) {
-    let k = fin.bodies.count;
+    let t = fin.table.get().expect("body table");
+    let k = t.bodies.count;
     if k == 0 {
         return;
     }
     let ranges = k.div_ceil(TABLE_BLK);
     let s = fin.s.as_slice();
-    let out = RawSlice::new(fin.sorted.as_ptr().cast_mut(), k);
-    let (nodes, units) = (fin.bodies.nodes.raw(), fin.bodies.units.raw());
+    let out = RawSlice::new(t.sorted.as_ptr().cast_mut(), k);
+    let (nodes, units) = (t.bodies.nodes.raw(), t.bodies.units.raw());
     let mut buf = Vec::new();
     tasks(&fin.counters[3], ranges, |r| {
         let bound = |r: usize| if r == ranges { u64::MAX } else { ((r * (run.n + 1) / ranges) as u64) << 32 };
         let (lo, hi) = (bound(r), bound(r + 1));
         let mut at = 0;
         buf.clear();
-        for v in &fin.runs {
+        for v in &t.runs {
             let a = v.partition_point(|l| l.key() < lo);
             at += a;
             buf.extend_from_slice(&v[a..a + v[a..].partition_point(|l| l.key() < hi)]);

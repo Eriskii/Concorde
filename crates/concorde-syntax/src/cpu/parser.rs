@@ -8,7 +8,7 @@ use super::errors::collect_errors;
 use super::pages::PageBuf;
 use super::program::CpuProgram;
 use super::records::{BLK, Records};
-use super::run::{Final, Leaf, Pass, Run, arena_job, body_job, header_job, merge_runs};
+use super::run::{Final, Leaf, Pass, Run, Table, arena_job, body_job, header_job, merge_runs};
 use super::threads::Pool;
 use super::{CpuAst, CpuBodies, CpuOptions, CpuPositions, CpuStats, CpuTrees, CpuUnits, PhaseTimes, phases};
 use crate::bodies::Select;
@@ -110,9 +110,12 @@ impl<'p> CpuParser<'p> {
         super::capture::call(toks, &opts.file_entry, pool.threads());
         let trees = CpuTrees::alloc(toks.n(), toks.n_files())?;
         let mut tally = Tally::default();
-        let (run, done) = self.header(pool, toks, &trees, opts, &mut tally)?;
+        // The header pass's job goes on to make the arena.
+        let fin = Final::new(toks.n(), pool.threads())?;
+        let (run, done) = self.header(pool, toks, &trees, opts, &mut tally, Some(&fin), false)?;
         let Done { units, errors, leaves, cuts } = done;
-        self.finish(pool, run, &mut tally, (units, errors, leaves, cuts, 0), t_call).map(|p| p.into(trees))
+        let out = (units, errors, leaves, cuts, 0);
+        self.finish(pool, run, &mut tally, out, t_call, Some(fin)).map(|p| p.into(trees))
     }
 
     /// `parse`, then every body and the bodies of items found inside them until none is left (at most 8 body
@@ -125,10 +128,12 @@ impl<'p> CpuParser<'p> {
         super::capture::deep();
         let trees = CpuTrees::alloc(toks.n(), toks.n_files())?;
         let mut tally = Tally::default();
-        let (mut run, done) = self.header(pool, toks, &trees, opts, &mut tally)?;
+        // The header pass's job goes on to make the arena when it found no body to parse.
+        let fin = Final::new(toks.n(), pool.threads())?;
+        let (mut run, done) = self.header(pool, toks, &trees, opts, &mut tally, Some(&fin), true)?;
         let out = self.all_bodies(pool, &mut run, done, opts, &mut tally)?;
         let passes = out.4;
-        let p = self.finish(pool, run, &mut tally, out, t_call)?;
+        let p = self.finish(pool, run, &mut tally, out, t_call, Some(fin))?;
         Ok((p.into(trees), passes))
     }
 
@@ -164,7 +169,7 @@ impl<'p> CpuParser<'p> {
         let Done { units, errors, mut leaves, cuts } = self.body_pass(pool, &mut run, &seeds, opts, &mut tally)?;
         // Leaves that were not selected stay leaves (nothing can be added inside a leaf but by parsing it).
         leaves.push(carried);
-        let p = self.finish(pool, run, &mut tally, (units, errors, leaves, cuts, 1), t_call)?;
+        let p = self.finish(pool, run, &mut tally, (units, errors, leaves, cuts, 1), t_call, None)?;
         Ok(p.into(trees))
     }
 
@@ -192,7 +197,7 @@ impl<'p> CpuParser<'p> {
         let done = Done { units, errors, leaves: vec![leaves], cuts: stats.cuts };
         let out = self.all_bodies(pool, &mut run, done, opts, &mut tally)?;
         let passes = out.4;
-        let p = self.finish(pool, run, &mut tally, out, t_call)?;
+        let p = self.finish(pool, run, &mut tally, out, t_call, None)?;
         Ok((p.into(trees), passes))
     }
 
@@ -204,7 +209,9 @@ impl<'p> CpuParser<'p> {
         Ok(())
     }
 
-    /// The header pass, rerun from scratch with larger capacities until it fits: the call's state and the pass.
+    /// The header pass, rerun from scratch with larger capacities until it fits: the call's state and the pass. With
+    /// `fin`, its job also makes the arena if the call ends after it (`run::header_job`).
+    #[allow(clippy::too_many_arguments)]
     fn header<'a>(
         &'a self,
         pool: &Pool,
@@ -212,6 +219,8 @@ impl<'p> CpuParser<'p> {
         trees: &'a CpuTrees,
         opts: &CpuOptions,
         tally: &mut Tally,
+        fin: Option<&Final>,
+        deep: bool,
     ) -> Result<(Run<'a>, Done), String> {
         let (n, n_files) = (toks.n(), toks.n_files());
         let cuts = opts.resolve(n, n_files);
@@ -238,8 +247,8 @@ impl<'p> CpuParser<'p> {
             let pass = Pass::new(true, cuts, opts.stack_words, threads, Vec::new(), n_files, unit_cap, 0)?;
             phases::plan_seeds(&pass, &sizes);
             run.mark("setup");
-            pool.broadcast(&|id| header_job(&run, &pass, id, pool.abort_flag()))?;
-            run.mark("leaves");
+            pool.broadcast(&|id| header_job(&run, &pass, fin, deep, id, pool.abort_flag()))?;
+            run.mark(if fin.is_some_and(|f| f.arena.get().is_some()) { "relocate" } else { "leaves" });
             if run.recs.overflow.load(Ordering::Relaxed) {
                 pool_cap *= 2;
                 tally.reruns += 1;
@@ -353,23 +362,41 @@ impl<'p> CpuParser<'p> {
         Done { units, errors, leaves, cuts: pass.cuts }
     }
 
-    /// Makes the arena of the call (on the calling thread when it is small) and the body table.
-    fn finish(&self, pool: &Pool, run: Run, tally: &mut Tally, out: Outcome, t_call: Instant) -> Result<Parts, String> {
+    /// Makes the arena of the call (on the calling thread when it is small) and the body table, unless the job of
+    /// the last pass made it already (`made`, the `Final` the header pass was given).
+    fn finish(
+        &self,
+        pool: &Pool,
+        run: Run,
+        tally: &mut Tally,
+        out: Outcome,
+        t_call: Instant,
+        made: Option<Final>,
+    ) -> Result<Parts, String> {
         let (units, errors, leaves, cuts, passes) = out;
-        let records = run.recs.blocks() as usize * BLK as usize;
-        let threads = if pool.threads() == 1 || records < INLINE_ARENA_RECORDS { 1 } else { pool.threads() };
-        let fin = Final::new(run.n, threads, leaves)?;
-        run.mark("setup");
-        if threads > 1 {
-            pool.broadcast(&|id| arena_job(&run, &fin, id, pool.abort_flag()))?;
-        } else {
-            arena_job(&run, &fin, 0, &AtomicBool::new(false));
-        }
-        run.mark("relocate");
+        let fin = match made {
+            Some(fin) if fin.arena.get().is_some() => fin,
+            made => {
+                let records = run.recs.blocks() as usize * BLK as usize;
+                let threads = if pool.threads() == 1 || records < INLINE_ARENA_RECORDS { 1 } else { pool.threads() };
+                let fin = match made {
+                    Some(fin) if threads == pool.threads() => fin,
+                    _ => Final::new(run.n, threads)?,
+                };
+                fin.table.set(Table::new(leaves)?).ok();
+                run.mark("setup");
+                if threads > 1 {
+                    pool.broadcast(&|id| arena_job(&run, &fin, None, id, pool.abort_flag()))?;
+                } else {
+                    arena_job(&run, &fin, None, 0, &AtomicBool::new(false));
+                }
+                run.mark("relocate");
+                fin
+            }
+        };
         let t_finish = Instant::now();
-        let mut fin = fin;
-        let leaves = fin.take_sorted();
-        let Final { s, arena, bodies, .. } = fin;
+        let Final { s, arena, table, .. } = fin;
+        let (leaves, bodies) = table.into_inner().expect("body table").into_parts();
         let ast = arena.into_inner().expect("arena");
         let marks = run.marks.into_inner().unwrap();
         let mut ph = PhaseTimes::default();

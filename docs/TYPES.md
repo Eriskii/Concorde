@@ -759,10 +759,52 @@ from (pairs, chain links, const links, occurs pops).
   equal but variable tables only equivalent; long chains gone) and fewer dependent steps per chunk, before any of the
   other pieces (items, calls, methods, solver) are worth moving.
 
-**The lockstep path is not equal to the CPU path any more.** `tests/gpu_twin.rs` fails on main (e44ddbd) as on this
-branch: 90 of core's 4,963 selected bodies differ between the hybrid twin and `exec::run` (the item rules lag "Rules
-changed since the lockstep kernels", 22-30). `CONCORDE_CHECK_GPU=1` therefore gives other results than the default
-path; the lockstep timing above is of that path as it is.
+(Fixed since: `driver::STALE` sends coercions and tuple fields to the CPU rule, and the lockstep path equals the CPU
+path again, std hello byte-identical.)
+
+**Second piece: the drain as parallel unification** (step b, 2026-12-12; `gpu::punify`, `shaders/check_punify.metal`,
+`gpu::punify_metal`; the lead's decision: variable tables may be only equivalent, typed results, verdicts and binaries
+must stay identical). One thread per queued pair of a whole round (every chunk at once), each unifying its pair to the
+end on a stack of its own (32 pairs; kids in place, not in later passes): a variable is bound by compare-and-swap of
+its root from `UNSET` (the loser goes on with the winner's binding), two unbound roots link the larger key to the
+smaller (class first, then id: the root `Infer::step` keeps), and walking a chain points each link at the root. What
+does not fit, or is left when the thread's 256 steps run out, goes to the next pass; a command buffer runs four passes
+(the later ones dispatched from a count on the GPU) and a cycle check of the bindings made, 27.2 ms at worst by
+construction (1.5 us per step, throughput derated 8 times, at most 65,536 pairs per buffer).
+
+- *What is order-dependent, and goes to the CPU.* Whether two types unify does not depend on the order; three things
+  do, and each marks the pair's drain (the host drains it again sequentially, from its state before): a mismatch
+  (which side the variable keeps), a loose equality reached through a variable (two parameters of one index with
+  different ids, two error types, loose consts: the variable keeps whichever came first; this made
+  `IntoBounds::intersect`'s `T` print as another parameter of the same index), and an alias pair reached through a
+  variable (the variable keeps the projection or what it normalizes to). A pair reached without any variable is
+  order-independent and not marked.
+- *Twin = CPU, on typed results* (`ECHK_PAR_DRAIN=1`, the checker drains this way; `ECHK_PAR_CHECK=1` also runs the
+  sequential drain on a copy of every accepted drain and compares every variable's resolved type): the selection,
+  9,373 drains, 282 redone, the 9,091 others 0 differ, the oracle report and every node's type identical; std hello,
+  38,007 drains, 916 redone (679 met a mismatch, 194 an alias through a variable, 43 a loose equality, 0 a cycle), the
+  37,091 others 0 differ, and the type-check hashes and the executable identical with and without the switch. Every
+  drain finishes in the first pass: at most 24 steps per thread, chains of at most 16 links (the sequential drain walks
+  up to 1,519).
+- *GPU = CPU* (`ECHK_PUNIFY_GPU=all|k`: drains also run on a GPU thread, each one the GPU did not mark compared with
+  the sequential drain variable by variable): the selection, all 9,373 drains, the 9,091 unmarked 0 differ (the GPU
+  marks the same 282); `tests/resident_drain.rs` on a hand-made table and on core's selection.
+- **A whole-build drain round on the GPU** (`ECHK_PUNIFY_GPU=k`: the k-th drain of every chunk of std hello in one
+  batch, one worker, the GPU 54-84% busy with other processes; 0 drains differ in every round): the first drain
+  (generation's equalities, 626,869 pairs) 1.93 ms in 10 command buffers of 65,536 pairs (the slowest 0.21 ms); the
+  second 148,179 pairs, 0.30 ms in 3 buffers; then 29,109 pairs 0.054 ms, 18,237 pairs 0.092 ms, 55,192 pairs 0.052 ms,
+  22,734 pairs 0.053 ms, one buffer each. **So yes, about 0.05-0.1 ms per round after the first,** against 3-6 ms for
+  the sequential lanes of step one: every pair completes inline in a few steps, so a round costs one thread's few
+  steps plus the dispatches (eight per buffer, most of them empty passes). The first drain is 1.9 ms because of its
+  size and the per-buffer cap the bound sets; it happens once per check.
+- *What stands in the way of the resident round now:* the redone drains. Over the whole build 2.4%, but 14-19% of the
+  drains in the rounds right after the first (most chunks have one body with a real mismatch). Redone per drain they
+  would be a host round trip in most rounds; per body, on the GPU, they could use the sequential lanes of step one
+  (exact) for only the marked bodies' pairs, from a copy of those bodies' variables (marks per body instead of per
+  drain, a per-variable body table). Then items, calls, methods and the solver (step c).
+
+**Rules touched:** none. `Infer::drain` counts its drains and takes the parallel path only with `ECHK_PAR_DRAIN=1`
+(off by default); the sequential drain is unchanged (`drain_seq`).
 
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 

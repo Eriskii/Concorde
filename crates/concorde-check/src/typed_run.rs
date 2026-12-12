@@ -443,6 +443,10 @@ pub fn run_typed_shared<'w>(
     if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
         eprint!("[check] {}", crate::gpu::census::report());
     }
+    if crate::dbg::on(crate::dbg::PAR_DRAIN) {
+        eprint!("[check] {}", crate::gpu::punify::report());
+        eprint!("{}", crate::gpu::punify_metal::report());
+    }
     if crate::gpu::prof::enabled() {
         let pr = crate::gpu::prof::take();
         eprint!("[check] cpu {}", pr.report());

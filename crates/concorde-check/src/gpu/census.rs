@@ -296,6 +296,7 @@ impl Chk<'_> {
 
     /// At the chunk's end (after the last phase): ownership of every binding, the chunk's counters.
     pub(crate) fn census_end(&mut self) {
+        super::punify_metal::chunk_end(&self.s.tcx.ents, &self.s.tcx.pool);
         if gpu_drains() > 0 {
             if gpu_round().is_some() {
                 LAST_TYS.with(|l| *l.borrow_mut() = (self.s.tcx.ents.clone(), self.s.tcx.pool.clone()));
@@ -532,6 +533,7 @@ impl Infer {
 
 /// Moves this thread's counters into the global total.
 pub fn flush() {
+    super::punify_metal::flush();
     if !enabled() && !twin_enabled() {
         return;
     }

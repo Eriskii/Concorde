@@ -17,7 +17,9 @@ pub const RESOLVE_TWIN: usize = 6;
 pub const CENSUS: usize = 7;
 /// Every drain is also run per body by the resident drain's twin (`gpu::resident::drain_lane`) and compared.
 pub const DRAIN_TWIN: usize = 8;
-const NAMES: [&str; 9] = [
+/// Drains run as parallel unification (`gpu::punify`), the sequential drain only where a body met a mismatch.
+pub const PAR_DRAIN: usize = 9;
+const NAMES: [&str; 10] = [
     "ECHK_DEBUG",
     "ECHK_OBL",
     "ECHK_COERCE",
@@ -27,10 +29,11 @@ const NAMES: [&str; 9] = [
     "ECHK_RESOLVE_TWIN",
     "ECHK_CENSUS",
     "ECHK_DRAIN_TWIN",
+    "ECHK_PAR_DRAIN",
 ];
 
 /// 0 not read yet, 1 off, 2 on.
-static STATE: [AtomicU8; 9] = [const { AtomicU8::new(0) }; 9];
+static STATE: [AtomicU8; 10] = [const { AtomicU8::new(0) }; 10];
 
 /// Whether switch `i` is set.
 #[inline]

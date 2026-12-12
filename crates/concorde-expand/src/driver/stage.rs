@@ -98,6 +98,28 @@ impl StagePlan {
     }
 }
 
+/// A batch of leaves half planned (`Expander::plan_stage_part`): the pieces and the deferred template bodies' plans.
+pub struct StagePart {
+    st: StagedBodies,
+    pieces: Vec<Piece>,
+    plans: Vec<Option<PlanOut>>,
+    /// The serial path staged everything already.
+    done: Option<StagePlan>,
+}
+
+impl StagePart {
+    /// The deferred template bodies, in piece order: their leaf and plan (the tokens `write_stage` will write for
+    /// them, `plan::write_plan_raw`).
+    pub fn deferred(&self) -> Vec<(u32, &PlanOut)> {
+        self.pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p, Piece::Plan(_)))
+            .filter_map(|(i, _)| self.plans[i].as_ref().map(|plan| (self.st.order[i], plan)))
+            .collect()
+    }
+}
+
 impl Expander {
     /// Appends a copy of the tokens of every leaf that was not parsed yet (transcribing deferred bodies first), one
     /// piece per leaf: a function body as a block, an initializer as an expression. See the module comment.
@@ -116,10 +138,21 @@ impl Expander {
     /// path (`CONCORDE_STAGE_SERIAL=1`, or a deferred body listed twice), which stages everything at once. A caller
     /// that has another thread fault in the buffer's spare capacity meanwhile (`concorde-front`'s rooms) stops it there.
     pub fn plan_stage_settled(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePlan, String> {
+        let part = self.plan_stage_part(leaves, settle)?;
+        self.plan_stage_rest(part)
+    }
+
+    /// The first half of `plan_stage_settled`: the pieces, and the plans of the deferred template bodies
+    /// (`StagePart::deferred`), before the derived bodies are generated and lexed (`plan_stage_rest`). Nothing is
+    /// written to the token buffer unless the serial path stages everything (then `StagePart::deferred` is empty).
+    pub fn plan_stage_part(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePart, String> {
+        let serial = |st: StagedBodies| {
+            let plan = StagePlan { st, pieces: vec![], plans: vec![], rows: Rows::default(), at: vec![], done: true };
+            StagePart { st: StagedBodies::default(), pieces: vec![], plans: vec![], done: Some(plan) }
+        };
         if std::env::var_os("CONCORDE_STAGE_SERIAL").is_some_and(|v| v == "1") {
             settle();
-            let st = self.stage_bodies_serial(leaves)?;
-            return Ok(StagePlan { st, pieces: vec![], plans: vec![], rows: Rows::default(), at: vec![], done: true });
+            return Ok(serial(self.stage_bodies_serial(leaves)?));
         }
         let span = concorde_cpu::trace::span("stage: pieces");
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
@@ -145,9 +178,7 @@ impl Expander {
                         // from the first.
                         if !seen.insert(d) {
                             settle();
-                            let st = self.stage_bodies_serial(leaves)?;
-                            let rows = Rows::default();
-                            return Ok(StagePlan { st, pieces: vec![], plans: vec![], rows, at: vec![], done: true });
+                            return Ok(serial(self.stage_bodies_serial(leaves)?));
                         }
                         match self.deferred[d].kind {
                             DeferKind::Rules { .. } => Piece::Plan(d),
@@ -165,6 +196,15 @@ impl Expander {
         let span = concorde_cpu::trace::span("stage: plan deferred bodies");
         let plans = self.plan_deferred(&pieces)?;
         drop(span);
+        Ok(StagePart { st, pieces, plans, done: None })
+    }
+
+    /// The second half of `plan_stage_settled`: the derived bodies generated and lexed, and the layout.
+    pub fn plan_stage_rest(&mut self, part: StagePart) -> Result<StagePlan, String> {
+        let StagePart { st, mut pieces, plans, done } = part;
+        if let Some(plan) = done {
+            return Ok(plan);
+        }
         let span = concorde_cpu::trace::span("stage: derived bodies");
         let rows = self.lex_derived(&mut pieces)?;
         drop(span);

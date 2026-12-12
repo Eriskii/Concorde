@@ -98,6 +98,7 @@ fn patch_word(w: u32, kind: u32, v: u64, pc: u64, bad: &mut bool) -> u32 {
         }
         K_PAGEOFF0 => w | ((v & 0xFFF) as u32) << 10,
         K_PAGEOFF3 => w | (((v & 0xFFF) >> 3) as u32) << 10,
+        K_WORD => w | v as u32,
         _ => w,
     }
 }

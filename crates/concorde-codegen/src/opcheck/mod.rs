@@ -14,6 +14,7 @@ mod atomic;
 mod conv;
 mod int;
 mod mem;
+mod vec;
 
 type TestGroup = fn(&mut Ck);
 
@@ -172,8 +173,8 @@ pub fn build(ctx: &MetalContext) -> Result<(ModuleBuf, Vec<String>), String> {
 
     let mut names = Vec::new();
     let mut fns = Vec::new();
-    let groups: [TestGroup; 5] =
-        [int::int_tests, conv::conv_tests, conv::float_tests, mem::mem_tests, mem::const_tests];
+    let groups: [TestGroup; 6] =
+        [int::int_tests, conv::conv_tests, conv::float_tests, mem::mem_tests, mem::const_tests, vec::vec_tests];
     for g in groups {
         let f = m.declare_func();
         fns.push(f);

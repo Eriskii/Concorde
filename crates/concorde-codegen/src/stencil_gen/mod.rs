@@ -11,6 +11,7 @@ mod ops_ctl;
 mod ops_fp;
 mod ops_int;
 mod ops_mem;
+mod ops_vec;
 mod table;
 
 use std::collections::HashMap;
@@ -111,6 +112,7 @@ pub fn generate() -> Table {
     ops_mem::define(&mut g);
     ops_ctl::define(&mut g);
     ops_atomic::define(&mut g);
+    ops_vec::define(&mut g);
     g.t.rules[OP_ADDI as usize] = RULE_B12;
     g.t.rules[OP_SUBI as usize] = RULE_B12;
     g.t

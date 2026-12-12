@@ -41,6 +41,11 @@ numbered! {
     // Stack-passed arguments: `ArgStk` stores slot `a` as 8-byte word(s) at `[sp, #b]` (outgoing area), `ParamStk` loads
     // slot `d` from `[x29, #a]` (incoming, a >= 16). Both use x16/x17 only.
     OP_ARGSTK = 105, OP_PARAMSTK = 106,
+    // Machine instructions (`IR.md`, "Machine instructions"): SIMD&FP register `sub` loaded from / stored to memory
+    // through a pointer slot (`VLd`: `a` = pointer, `b` = byte offset; `VSt`: `d` = pointer; `ty` I8..I128 picks
+    // b/h/s/d/q, F32/F64 s/d), the same for SVE (`ZLd`/`ZSt`: `ty` I128 = z register, I8 = p register), and one raw
+    // instruction word (`Insn`: the word in `a`).
+    OP_VLD = 107, OP_VST = 108, OP_INSN = 109, OP_ZLD = 110, OP_ZST = 111,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.
@@ -62,6 +67,7 @@ numbered! {
     K_ADRP = 14,      // v absolute: imm21 = (v >> 12) - (pc >> 12)
     K_PAGEOFF0 = 15, K_PAGEOFF3 = 16, // imm12 = (v & 0xfff) >> s
     K_MOVW0_CHK = 17, // imm16 = v, must be < 65536 (checked)
+    K_WORD = 18,      // the whole word: w | v (the stencil word is 0)
 }
 
 // Hole value sources (low 4 bits).

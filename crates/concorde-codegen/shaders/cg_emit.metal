@@ -55,6 +55,7 @@ inline uint patch_word(uint w, uint kind, ulong v, ulong pc, thread bool& bad) {
         }
         case K_PAGEOFF0: return w | uint(v & 0xFFFul) << 10;
         case K_PAGEOFF3: return w | uint((v & 0xFFFul) >> 3) << 10;
+        case K_WORD: return w | uint(v);
         default: return w;
     }
 }

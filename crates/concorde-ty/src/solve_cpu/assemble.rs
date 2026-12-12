@@ -101,6 +101,30 @@ impl Solver<'_> {
         unify_args(&self.tcx, self.tcx.list(im.tref), goal, &mut st, false).then_some(st)
     }
 
+    /// Whether a declared bound of the associated type that `goal[0]` projects (elaborated with its supertraits) is
+    /// `goal[0]: tr<goal[1..]>`. At most 64 bounds of one item are read.
+    fn alias_bound_holds(&mut self, tr: u32, goal: &[u32]) -> bool {
+        let g0 = goal[0];
+        if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
+            return false;
+        }
+        let e = self.tcx.ent(g0);
+        let (item, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
+        for pr in self.w.preds_of(item).iter().take(64).copied().collect::<Vec<_>>() {
+            if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 || pr.kind != pk::TRAIT {
+                continue;
+            }
+            let elems = self.tcx.list(pr.a).to_vec();
+            let sub = self.tcx.subst_all(&elems, &pargs);
+            for (t, a2) in self.elaborate(pr.b, &sub) {
+                if t == tr && clause_matches(&self.tcx, &a2, goal, &mut UState::new(0)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
         let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
         let n_env = super::solver::env_clauses(self.table.envs, &self.envs, env).len() as u32;
@@ -119,6 +143,12 @@ impl Solver<'_> {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
             }
+        }
+        // Alias bounds: a goal on a projection `<X as Tr>::A` holds by the bounds `A` is declared with (`type
+        // Discriminant: Hash + ..` makes `<T as DiscriminantKind>::Discriminant: Hash`), as rustc's alias-bound
+        // candidates; taken when no where-clause applies, as a candidate without nested obligations.
+        if !a.cands.iter().any(|c| c.kind == CandKind::Env) && self.alias_bound_holds(tr, goal) {
+            a.cands.push(Cand { kind: CandKind::Builtin, id: 0 });
         }
         // builtin
         let lkind = self.w.lk(tr);

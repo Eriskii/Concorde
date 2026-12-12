@@ -82,6 +82,7 @@ pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
+    crate::codegen::join_unlinks();
     sc.total_ms = ms(t0);
     TOTAL_NS.store(trace::uptime_ns(), Relaxed);
     if cfg.timings || (cfg.keep_going && r.is_err()) {

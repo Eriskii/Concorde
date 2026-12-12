@@ -133,6 +133,17 @@ pub fn check_imports(
     Ok(out)
 }
 
+/// The threads unlinking previous outputs (`compile`).
+static UNLINKS: std::sync::Mutex<Vec<std::thread::JoinHandle<std::io::Result<()>>>> = std::sync::Mutex::new(Vec::new());
+
+/// Waits for the previous outputs' unlinking (long done by the end of code generation): the process ends with every
+/// other thread stopped (`concorde_cpu::exit`), which would leave a file behind.
+pub fn join_unlinks() {
+    for h in std::mem::take(&mut *UNLINKS.lock().unwrap_or_else(|e| e.into_inner())) {
+        let _ = h.join();
+    }
+}
+
 /// Compiles `m` to `out`, stubbing rejected functions (user functions only when `keep_going`). Pushes the wall ms of
 /// each back-end run to `runs`.
 pub fn compile(
@@ -145,10 +156,12 @@ pub fn compile(
     gpu: &mut concorde_gpu::MetalContext,
 ) -> Result<Vec<Rejected>, String> {
     // A new file every time (the kernel caches code-signature state per vnode): an old one is renamed out of the way
-    // and unlinked on a thread of its own (removing std hello's 24 MB took about 2 ms).
+    // and unlinked on a thread of its own (removing std hello's 24 MB took about 2 ms), joined before the end
+    // (`join_unlinks`).
     let old = format!("{out}.old-{}", std::process::id());
     if std::fs::rename(out, &old).is_ok() {
-        std::thread::spawn(move || std::fs::remove_file(old));
+        let h = std::thread::spawn(move || std::fs::remove_file(old));
+        UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
     }
     // On the GPU first (`on_gpu`): one command buffer, its worst case checked against the limit before it is
     // submitted. Anything it cannot do (a module over the limit, an op it rejects) goes to the CPU twin below, which

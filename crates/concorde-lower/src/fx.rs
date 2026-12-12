@@ -223,6 +223,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     ) -> Self {
         let mut b = FuncBuilder::new(m, fid, OUT_ARGS);
         if cx.small_reserve > 0 {
+            // The retry of a function with slots out of direct reach: what does not fit the pool is far
+            // (`far::legalize`); the scratch area for that comes first, in reach.
+            b.allow_far();
             b.reserve_small(cx.small_reserve);
         }
         let init_blk = b.new_block();
@@ -288,12 +291,21 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
-    /// Lowers instance `key` into function `fid`. A function whose narrow slots end up out of direct reach (more
-    /// than 4 KiB of slots before them) is lowered again with a pool for them reserved first.
+    /// Lowers instance `key` into function `fid` (`with_far_retry`).
     pub fn lower_key(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key.clone(), fid))
+    }
+
+    /// Runs `f`, which lowers one function into `m`. A function whose slots end up out of direct reach (more than
+    /// 4 KiB of narrow slots before them, more than 32 KiB of words) is lowered again with a pool for narrow slots
+    /// reserved first and the rest made reachable when it is finished (`FuncBuilder::allow_far`).
+    pub fn with_far_retry(
+        cx: &mut Cx<'a>,
+        m: &mut ModuleBuf,
+        mut f: impl FnMut(&mut Cx<'a>, &mut ModuleBuf) -> R<()>,
+    ) -> R<()> {
         let saved = (m.n_ops, m.n_blocks, m.bound_words);
-        let r =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key.clone(), fid)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m)));
         match r {
             Ok(r) => r,
             Err(p) => {
@@ -305,9 +317,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 // The reserve is for this function only: it must not outlive the retry, even when the retry panics (a
                 // reserve left behind put every later function of the shard's slots out of reach).
-                cx.small_reserve = 3584;
-                let r =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_key_once(cx, m, key, fid)));
+                cx.small_reserve = 3584 - concorde_codegen::far::SCRATCH;
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m)));
                 cx.small_reserve = 0;
                 r.unwrap_or_else(|p| std::panic::resume_unwind(p))
             }

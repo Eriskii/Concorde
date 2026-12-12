@@ -15,6 +15,10 @@ pub struct FuncBuilder<'m> {
     small: (u32, u32),
     /// The landing pad `call` and `call_ind` give their op (`Op::b`: block + 1, `LPAD_CATCH`; 0 for none).
     pub unwind: u32,
+    /// Slots out of direct reach are allowed (`allow_far`): the scratch area, whether any was handed out, and the
+    /// function's first block.
+    far: Option<(u32, bool)>,
+    first_block: usize,
 }
 
 fn tysize(ty: u8) -> u32 {
@@ -25,6 +29,7 @@ impl<'m> FuncBuilder<'m> {
     /// Start function `id`; `out_args` bytes at the bottom of the frame are reserved for stack-passed call args.
     pub fn new(m: &'m mut ModuleBuf, id: FuncId, out_args: u32) -> Self {
         let prologue = m.n_ops;
+        let m_blocks = m.n_blocks;
         m.func_first_op.as_mut_slice()[id.0 as usize] = prologue as u32;
         m.push(Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 });
         FuncBuilder {
@@ -35,7 +40,17 @@ impl<'m> FuncBuilder<'m> {
             out_args: (out_args + 15) & !15,
             small: (0, 0),
             unwind: 0,
+            far: None,
+            first_block: m_blocks,
         }
+    }
+
+    /// Lets slots fall out of direct reach (a function with more than 4 KiB of narrow slots, or 32 KiB of words):
+    /// `finish` then rewrites the ops that use them through a scratch area reserved now, low in the frame
+    /// (`far::legalize`).
+    pub fn allow_far(&mut self) {
+        let s = self.slot_bytes(crate::far::SCRATCH, 16);
+        self.far = Some((s, false));
     }
 
     /// Reserves `n` bytes now (low in the frame) from which later 1-, 2- and 4-byte slots and overflow pairs are
@@ -86,7 +101,12 @@ impl<'m> FuncBuilder<'m> {
             4 => 16384,
             _ => 32768,
         };
-        assert!(size > 16 || off + size <= reach, "frame slot out of direct reach ({off}+{size} > {reach}); see IR.md");
+        if size <= 16 && off + size > reach {
+            match &mut self.far {
+                Some(f) => f.1 = true,
+                None => panic!("frame slot out of direct reach ({off}+{size} > {reach}); see IR.md"),
+            }
+        }
         off
     }
 
@@ -98,7 +118,12 @@ impl<'m> FuncBuilder<'m> {
                 let o = self.slot_bytes(tysize(ty) + 1, tysize(ty));
                 // The flag is read as a byte: it has the byte reach.
                 let end = o + tysize(ty) + 1;
-                assert!(end <= 4096, "frame slot out of direct reach (pair flag at {end} > 4096); see IR.md");
+                if end > 4096 {
+                    match &mut self.far {
+                        Some(f) => f.1 = true,
+                        None => panic!("frame slot out of direct reach (pair flag at {end} > 4096); see IR.md"),
+                    }
+                }
                 o
             }
         }
@@ -328,8 +353,13 @@ impl<'m> FuncBuilder<'m> {
         self.op(OP_TAILCALLIND, TY_I64, 0, 0, fptr, 0);
     }
 
-    /// Finish the function: patch the prologue with the final frame size.
+    /// Finish the function: make far slot accesses direct (`allow_far`), patch the prologue with the final frame size.
     pub fn finish(self) {
+        if let Some((scratch, true)) = self.far
+            && let Err(e) = crate::far::legalize(self.m, self.prologue, self.first_block, scratch)
+        {
+            panic!("{e}");
+        }
         let size = (self.frame + 15) & !15;
         self.m.ops.as_mut_slice()[self.prologue].a = size;
     }

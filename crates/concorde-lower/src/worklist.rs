@@ -457,7 +457,7 @@ pub fn lower_all<'a>(
     if !inits.is_empty() {
         // Only the statics `main` reaches are initialized before it; the others are read only by code it can't reach.
         let wrapper = m.declare_func();
-        Fx::build_entry(&mut cx, &mut m, wrapper, entry, &inits)?;
+        Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_entry(cx, m, wrapper, entry, &inits))?;
         m.entry_func = wrapper.0;
     }
     if let Some(byte) = crate::item::poison_byte() {

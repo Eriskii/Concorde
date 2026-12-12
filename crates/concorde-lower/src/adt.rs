@@ -85,14 +85,21 @@ impl Fx<'_, '_, '_> {
                 Ok(res)
             }
             TagEncoding::Niche { untagged_variant, niche_variants: (lo, hi), niche_start } => {
-                let nstart = self.konst(ir, niche_start as u64);
+                // At the tag's width: a 128-bit niche (`Option<NonZero<u128>>`) compared on its low 64 bits took
+                // `1 << 64` for `None` (and made `u128::ilog2` panic there).
+                let wide = ir == TY_I128;
+                let nstart = if wide { self.konst128(niche_start) } else { self.konst(ir, niche_start as u64) };
                 let rel = self.tmp(ir);
                 self.b.bin(OP_SUB, ir, rel, raw, nstart);
                 let rel64 = self.zext64(rel, ir);
-                let span = self.konst(TY_I64, (hi - lo) as u64);
+                let span = if wide { self.konst128((hi - lo) as u128) } else { self.konst(TY_I64, (hi - lo) as u64) };
                 let res = self.tmp(TY_I64);
                 let (is_niche, other, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-                self.b.jmp_cmp(OP_JMP_ULE, TY_I64, rel64, span, is_niche);
+                if wide {
+                    self.b.jmp_cmp(OP_JMP_ULE, TY_I128, rel, span, is_niche);
+                } else {
+                    self.b.jmp_cmp(OP_JMP_ULE, TY_I64, rel64, span, is_niche);
+                }
                 self.goto(other);
                 self.b.place(is_niche);
                 let lo_c = self.konst(TY_I64, lo as u64);
@@ -133,7 +140,13 @@ impl Fx<'_, '_, '_> {
                 if vi == untagged_variant {
                     return Ok(());
                 }
-                niche_start.wrapping_add((vi - lo) as u128) as u64
+                let v = niche_start.wrapping_add((vi - lo) as u128);
+                if ir == TY_I128 {
+                    let c = self.konst128(v);
+                    self.st(pl.at(toff), ir, c);
+                    return Ok(());
+                }
+                v as u64
             }
         };
         let c = self.konst(ir, val);

@@ -84,6 +84,17 @@ pub(crate) struct Pass {
     pub total: GpuBuffer<u32>,
     pub arena_args: GpuBuffer<u32>,
     pub ast: Ast,
+    /// Tokens the pass was sized for (the command buffer's pool, `isa::pool_for`).
+    pub n_tokens: usize,
+}
+
+impl Pass {
+    /// Fills the command buffer's pool (`ctl[CTL_POOL]`, docs/GPU-SAFETY.md). Called while encoding the first level
+    /// and the relocation: the value written before the commit is the one the command buffer starts with.
+    fn arm_fuel(&self) {
+        let mut c = self.ctl.reinterpret::<u32>();
+        c.as_mut_slice()[5] = crate::isa::pool_for(self.n_tokens);
+    }
 }
 
 impl Parser {
@@ -101,7 +112,7 @@ impl Parser {
     ) -> Result<Pass, String> {
         Ok(Pass {
             uq: ctx.alloc_buffer::<[u32; 4]>(lim.unit_cap)?,
-            ctl: ctx.alloc_zeroed::<u32>(5)?,
+            ctl: ctx.alloc_zeroed::<u32>(6)?,
             lvl: ctx.alloc_buffer::<u32>(levels + 2)?,
             args: ctx.alloc_buffer::<u32>(3 * (levels + 1))?,
             uerr: ctx.alloc_buffer::<[u32; 2]>(lim.unit_cap)?,
@@ -112,6 +123,7 @@ impl Parser {
             total: ctx.alloc_buffer::<u32>(1)?,
             arena_args: ctx.alloc_buffer::<u32>(3)?,
             ast: Ast::alloc(ctx, lim.nodes_cap)?,
+            n_tokens,
         })
     }
 
@@ -169,6 +181,9 @@ impl Parser {
         params: Option<&ParseParams>,
     ) {
         let (trees, tokens) = (inp.trees, inp.tokens);
+        if level == 0 {
+            p.arm_fuel();
+        }
         batch.bind_pipeline(ctx.pipeline("syn_parse_plan"));
         batch.set_buffer(0, &p.lvl);
         batch.set_buffer(1, &p.ctl);
@@ -238,6 +253,7 @@ impl Parser {
         ast: &Ast,
         nodes_cap: usize,
     ) {
+        p.arm_fuel();
         let pcap = pool.cap as u32;
         let caps = [pcap, nodes_cap as u32];
         batch.bind_pipeline(ctx.pipeline("syn_rec_pos"));
@@ -313,12 +329,29 @@ impl Parser {
         Ok(ms)
     }
 
-    /// `Err` if a kernel loop of the pass ran out of fuel (`ctl[CTL_FUEL]`, GPU safety rule 0).
-    fn check_fuel(pass: &Pass) -> Result<(), String> {
-        match pass.ctl.as_slice()[4] {
-            0 => Ok(()),
-            n => Err(format!("concorde-syntax: {n} record chain walks ran out of fuel (syn_rec_pos)")),
+    /// `Err` if a kernel loop of the pass ran out of fuel (GPU safety, docs/GPU-SAFETY.md): a record chain walk
+    /// (`ctl[CTL_FUEL]`), a unit's budget (`ERR_FUEL`) or the command buffer's pool (`ctl[CTL_POOL]` emptied). Running
+    /// out is never a syntax error.
+    pub(crate) fn check_fuel(pass: &Pass) -> Result<(), String> {
+        let ctl = pass.ctl.as_slice();
+        if ctl[4] != 0 {
+            return Err(format!(
+                "concorde-syntax: {} record chain walks ran out of fuel (syn_rec_pos, syn_deep_queue)",
+                ctl[4]
+            ));
         }
+        let units = (ctl[0] as usize).min(pass.uerr.len());
+        let out = pass.uerr.as_slice()[..units].iter().filter(|e| e[0] != NONE && e[1] & !0xFFF == ERR_FUEL).count();
+        if out != 0 || ctl[5] == 0 {
+            return Err(format!(
+                "concorde-syntax: the parser ran out of fuel ({out} units out of their budget of at most {} \
+                 instructions; command buffer pool {} of {} steps left)",
+                crate::isa::UNIT_FUEL_MAX,
+                ctl[5],
+                crate::isa::pool_for(pass.n_tokens)
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -333,6 +366,7 @@ impl Parser {
         retries: usize,
         lim: ParseLimits,
     ) -> Result<ParseResult, String> {
+        Self::check_fuel(&pass)?;
         let lvl = pass.lvl.as_slice();
         let units = qtail;
         let errors = self.collect_errors(&pass, trees, units, &lim);

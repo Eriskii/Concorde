@@ -32,7 +32,7 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
 pub fn specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let header = leak(shaderdefs::header());
-    let parse_header = leak(format!("{}{}", shaderdefs::header(), parse::msl_defs()));
+    let parse_header = leak(format!("{}{}{}", shaderdefs::header(), parse::msl_defs(), concorde_gpu::safety::FUEL_MSL));
     let src = |v: Vec<(&'static str, &'static str)>| -> &'static [(&'static str, &'static str)] {
         Box::leak(v.into_boxed_slice())
     };

@@ -20,7 +20,7 @@ const MAX_NESTING: usize = 32;
 /// no `mod` declaration linked). A leaf that already has children (an initializer the header parser parsed in place,
 /// a body a macro's output came with) is parsed again as a body like the others, as body preparation always did: its
 /// macros are expanded and the splice emits the body in place of those children.
-pub(crate) fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
+pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
     let roots: std::collections::HashSet<u32> = ex.crates.iter().map(|c| c.root).collect();
     let n = ex.arena.len().max(from);
     let chunks = (n - from).div_ceil(LEAF_CHUNK);

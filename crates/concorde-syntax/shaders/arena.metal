@@ -116,10 +116,12 @@ kernel void syn_rec_pos(
     if (p_head[r] == 0) { p_at[r] = NONE; return; }
     uint t = p_tok[r];
     uint j = 0;
-    // Fuel (GPU safety rule 0): an acyclic chain has fewer links than there are records; a longer walk sets
-    // ctl[CTL_FUEL], which fails the pass (`Parser::run_pass`).
+    // Fuel (docs/GPU-SAFETY.md): an acyclic chain has fewer links than there are records, and legal input makes long
+    // ones (the 6,000 terms of `a + b + ...` start at one token); beyond WALK_FREE links a walk prepays from the command
+    // buffer's pool. Running out sets ctl[CTL_FUEL] and empties the pool, which fails the pass (`check_fuel`).
+    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], used, WALK_FREE);
     for (uint q = p_pref[r]; q != NONE && p_tok[q] == t; q = p_pref[q]) {
-        if (j >= used) { atomic_fetch_add_explicit(&ctl[CTL_FUEL], 1u, memory_order_relaxed); break; }
+        if (!fuel_take(gf)) { atomic_fetch_add_explicit(&ctl[CTL_FUEL], 1u, memory_order_relaxed); break; }
         j++;
     }
     p_at[r] = S[t] + j;
@@ -216,8 +218,10 @@ kernel void syn_deep_queue(
     uint t = p_tok[r];
     uint j = 0u;
     uint q = p_pref[r];
+    GpuFuel gf = fuel_begin(&ctl[CTL_POOL], 0xFFFFFFFFu, WALK_FREE);
     for (uint fuel = p.w; q != NONE && p_tok[q] == t; fuel--) {
         if (fuel == 0u) { atomic_store_explicit(&ctl[CTL_OVERFLOW], 1u, memory_order_relaxed); return; }
+        if (!fuel_take(gf)) { atomic_fetch_add_explicit(&ctl[CTL_FUEL], 1u, memory_order_relaxed); return; }
         j++;
         q = p_pref[q];
     }

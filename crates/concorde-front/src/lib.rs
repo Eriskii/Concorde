@@ -16,6 +16,7 @@ pub mod compat;
 pub mod early;
 pub mod inputs;
 pub mod macros;
+pub mod replay;
 pub mod run;
 mod side;
 pub mod splice;

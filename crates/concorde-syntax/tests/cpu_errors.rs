@@ -207,13 +207,20 @@ fn random_token_soup_matches() {
 #[test]
 fn random_body_soup_matches() {
     let e = env();
-    let (mut same, mut unsupported, mut with_errors, mut passes, mut nodes) = (0, 0, 0, 0, 0);
+    let (mut same, mut unsupported, mut with_errors, mut passes, mut nodes, mut fuel) = (0, 0, 0, 0, 0, 0);
     let mut seeds = Rng(0xE215_0000_0B0D);
     let cases = std::env::var("CONCORDE_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
     for case in 0..cases {
         let damage = [0, 0, 0, 30, 100][case % 5];
         let h = cpu_support::corpus(seeds.next(), 1 + seeds.below(5), damage);
         let seed_info = format!("case {case}, {} files, {} tokens", h.n_files(), h.n());
+        // Damaged input on which the grammar makes no progress: the CPU twin's unit runs out of its budget, and the
+        // GPU parse fails with the fuel error (docs/GPU-SAFETY.md) instead of reporting a syntax error.
+        if cpu_runs_out_of_fuel(&e, &h) {
+            println!("{seed_info}: the grammar runs out of fuel");
+            fuel += 1;
+            continue;
+        }
         match check_with_bodies(&e, &h).unwrap_or_else(|m| panic!("{seed_info}: {m}")) {
             Verdict::Same { errors, passes: p, nodes: n } => {
                 same += 1;
@@ -225,9 +232,33 @@ fn random_body_soup_matches() {
         }
     }
     println!(
-        "{same} corpora identical ({with_errors} with errors), {unsupported} unsupported, {passes} body passes, {nodes} nodes"
+        "{same} corpora identical ({with_errors} with errors), {unsupported} unsupported, {fuel} out of fuel, {passes} \
+         body passes, {nodes} nodes"
     );
-    assert!(unsupported * 50 <= cases && with_errors * 10 > cases && with_errors < same);
+    assert!(unsupported * 50 <= cases && fuel * 50 <= cases && with_errors * 10 > cases && with_errors < same);
+}
+
+/// Whether the CPU twin's header pass or one of its body passes has a unit that ran out of its budget.
+fn cpu_runs_out_of_fuel(e: &Env, h: &Host) -> bool {
+    let parser = CpuParser::new(&e.program).unwrap();
+    let (toks, opts) = (h.tokens(), CpuOptions::exact());
+    let out = |c: &concorde_syntax::cpu::CpuSyntax| {
+        c.units.iter().any(|u| u.result.err_code & !0xFFF == concorde_syntax::isa::ERR_FUEL)
+    };
+    let Ok(mut cpu) = parser.parse(&e.pool, &toks, &opts) else { return false };
+    for _ in 0..8 {
+        if out(&cpu) {
+            return true;
+        }
+        if cpu.bodies.count == 0 {
+            return false;
+        }
+        match parser.parse_bodies(&e.pool, &toks, cpu, concorde_syntax::bodies::Select::All, &opts) {
+            Ok(c) => cpu = c,
+            Err(_) => return false,
+        }
+    }
+    out(&cpu)
 }
 
 /// A token as the debugging aids print it.

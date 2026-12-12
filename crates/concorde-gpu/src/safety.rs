@@ -1,0 +1,38 @@
+//! Fuel in time (docs/GPU-SAFETY.md): the shared shader helper every crate's kernels count their loop steps with
+//! (`FUEL_MSL`, prepended to a library's sources), and the cost model the per-crate tables are checked against.
+//!
+//! A command buffer's worst case, if every thread runs out of fuel, is bounded by two numbers: the steps one thread may
+//! take (its cap, at the latency of one step) and the steps all threads may take together (their free steps plus the
+//! pool, at the GPU's throughput). `examples/step_cost.rs` measured both on this machine (Apple M5 Pro, 20 GPU cores):
+//! a dependent load that misses the caches takes 233 ns, and from about 4k threads on the GPU completes 3,850 such
+//! steps per microsecond. A loop step of a kernel reads a few words near each other, which is at most one such load
+//! on the throughput side; on the latency side each crate states its own measured cost per step.
+
+/// The shader helper (`GpuFuel`, `fuel_begin`, `fuel_take`, `fuel_alive`, `fuel_drain`).
+pub const FUEL_MSL: &str = include_str!("../shaders/fuel.metal");
+
+/// Steps a thread prepays from the pool at a time (`GPU_FUEL_CHUNK`).
+pub const CHUNK: u32 = 256;
+
+/// Pools stay below this (the shader reads a larger old value as a drained pool).
+pub const POOL_MAX: u64 = 1 << 31;
+
+/// Nanoseconds of one dependent, cache-missing load (one thread).
+pub const STEP_NS: f64 = 233.0;
+
+/// Such loads the whole GPU completes per microsecond once enough threads run.
+pub const STEPS_PER_US: f64 = 3850.0;
+
+/// What a command buffer's worst case must stay under (milliseconds of GPU time); 100 ms is the line to stay well
+/// under, and the guard's error is at `CONCORDE_GPU_MAX_MS` (1,000 ms).
+pub const TARGET_MS: f64 = 50.0;
+
+/// One dispatch's worst case in milliseconds: `threads` threads, each with `free` steps of its own and a cap of `cap`
+/// steps at `step_ns` each, sharing a pool of `pool` steps. The latency side is the longest thread; the throughput side
+/// every step the dispatch may take.
+pub fn worst_ms(threads: u64, free: u64, cap: u64, pool: u64, step_ns: f64) -> f64 {
+    let steps = (threads * free.min(cap) + pool).min(threads * cap);
+    let throughput = steps as f64 / STEPS_PER_US / 1e3;
+    let latency = cap as f64 * step_ns / 1e6;
+    throughput.max(latency)
+}

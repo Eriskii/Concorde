@@ -8,7 +8,7 @@
 //! steps per microsecond. A loop step of a kernel reads a few words near each other, which is at most one such load
 //! on the throughput side; on the latency side each crate states its own measured cost per step.
 
-/// The shader helper (`GpuFuel`, `fuel_begin`, `fuel_take`, `fuel_alive`, `fuel_drain`).
+/// The shader helper (`GpuFuel`, `fuel_begin`, `fuel_begin_chunk`, `fuel_take`, `fuel_alive`, `fuel_drain`).
 pub const FUEL_MSL: &str = include_str!("../shaders/fuel.metal");
 
 /// Steps a thread prepays from the pool at a time (`GPU_FUEL_CHUNK`).
@@ -50,4 +50,13 @@ pub fn worst_ms(threads: u64, free: u64, cap: u64, pool: u64, step_ns: f64) -> f
     let throughput = steps as f64 / STEPS_PER_US / 1e3;
     let latency = cap as f64 * step_ns / 1e6;
     throughput.max(latency)
+}
+
+/// A command buffer's worst case in milliseconds when its dispatches run one after another: the longest thread of every
+/// dispatch in a row (`caps`: each dispatch's per-thread cap, in steps of `step_ns`), plus every step the buffer may
+/// take at the GPU's throughput: the free steps of all its threads together (`free`) and its pool (`pool`). With no free
+/// steps (`fuel_begin_chunk(pool, cap, 0, chunk)`), the pool alone bounds the throughput side, however many threads run.
+pub fn buffer_ms(caps: &[u64], free: u64, pool: u64, step_ns: f64) -> f64 {
+    let latency: f64 = caps.iter().map(|&c| c as f64 * step_ns / 1e6).sum();
+    latency + (free + pool) as f64 / STEPS_PER_US / 1e3
 }

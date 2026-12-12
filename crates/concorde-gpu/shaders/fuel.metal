@@ -1,8 +1,11 @@
 // Fuel in time, not just in steps (docs/GPU-SAFETY.md). Every loop step of a kernel thread goes through one
 // `GpuFuel` that lives in the thread, so the steps of nested loops add up instead of multiplying:
 // - `left`: the steps the thread may still take in all its loops together (its cap: the latency of one thread);
-// - its first `free` steps are its own; after that it prepays GPU_FUEL_CHUNK steps at a time from `pool`, a word of
-//   device memory shared by the command buffer (the steps all threads take beyond their free ones: the throughput);
+// - its first `free` steps are its own; after that it prepays a chunk of steps at a time (GPU_FUEL_CHUNK, or its own
+//   with `fuel_begin_chunk`) from `pool`, a word of device memory shared by the command buffer (the steps all threads
+//   take beyond their free ones: the throughput). With no free steps every step is prepaid, so all the threads of a
+//   command buffer together take at most the pool, however many there are; a small chunk then keeps the steps a thread
+//   prepays and does not take small;
 // - a thread that runs out empties the pool, so every later charge stops at once, and so does every thread that
 //   checks `fuel_alive` when it starts: one command buffer holds at most one dispatch of runaway threads.
 // Running out always fails the stage (the host reads the pool and the stage's status words).
@@ -15,14 +18,20 @@ struct GpuFuel {
     // the common step is one decrement and one test.
     uint left;
     uint run;
+    uint chunk;
 };
 
-inline GpuFuel fuel_begin(device atomic_uint* pool, uint cap, uint free_steps) {
+inline GpuFuel fuel_begin_chunk(device atomic_uint* pool, uint cap, uint free_steps, uint chunk) {
     GpuFuel f;
     f.pool = pool;
     f.run = min(cap, free_steps);
     f.left = cap - f.run;
+    f.chunk = max(chunk, 1u);
     return f;
+}
+
+inline GpuFuel fuel_begin(device atomic_uint* pool, uint cap, uint free_steps) {
+    return fuel_begin_chunk(pool, cap, free_steps, GPU_FUEL_CHUNK);
 }
 
 // Whether the command buffer's pool still has fuel (an emptied pool means some thread ran out).
@@ -40,7 +49,7 @@ inline void fuel_drain(thread GpuFuel& f) {
 // The current run is spent: prepay the next chunk from the pool (at most what the cap leaves). Pools stay below 2^31,
 // so an old value above that is a pool that some thread drained below zero just before it was emptied.
 inline bool fuel_refill(thread GpuFuel& f) {
-    uint c = min(f.left, GPU_FUEL_CHUNK);
+    uint c = min(f.left, f.chunk);
     if (c == 0u) {
         fuel_drain(f);
         return false;

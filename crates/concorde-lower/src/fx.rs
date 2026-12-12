@@ -119,6 +119,9 @@ pub struct Fx<'c, 'a, 'm> {
     /// While a block's tail is evaluated under edition 2021 and older, the depth its temporaries get (the enclosing
     /// scope's); `push_scope` saves and clears it, `pop_scope` restores it.
     pub tail_level: Option<u32>,
+    /// The next block is a terminating scope (a branch, a loop body, a match arm: `term_into`): before 2024 its tail's
+    /// temporaries are dropped at its end; elsewhere they are left to the enclosing statement.
+    pub term_block: bool,
     pub level_stack: Vec<Option<u32>>,
     /// The next call's callee cannot unwind (`Cx::cannot_unwind`): it gets no landing pad (`with_pad` clears it).
     pub callee_nounwind: bool,
@@ -186,6 +189,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             callee_nounwind: false,
             edition: 2024,
             tail_level: None,
+            term_block: false,
             level_stack: vec![],
             nounwind: false,
             terminate: [None; 2],

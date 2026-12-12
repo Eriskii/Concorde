@@ -37,6 +37,25 @@ impl<'m> Fx<'_, '_, 'm> {
         live.into_iter().map(|x| x.1).collect()
     }
 
+    /// Drops `ents` (newest first) on the current path, without removing them from anywhere.
+    pub fn drop_ents(&mut self, ents: &[DropEnt]) -> R<()> {
+        for e in ents.iter().rev() {
+            self.drop_ent(*e)?;
+        }
+        Ok(())
+    }
+
+    /// Whether condition `c` binds a pattern (`if let`, `while let`, a let chain).
+    pub fn has_let(&self, c: u32) -> bool {
+        use concorde_check::ast::k;
+        match self.nk(c) {
+            k::E_LET => true,
+            k::E_PAREN => self.has_let(self.kids(c)[0]),
+            k::E_BINARY if self.fl(c) & k::F_OP_MASK == k::B_AND => self.kids(c).iter().any(|&x| self.has_let(x)),
+            _ => false,
+        }
+    }
+
     /// Drops every live entry (`live_ents` order) without removing any: a `return`.
     pub fn drop_live(&mut self) -> R<()> {
         for e in self.live_ents() {

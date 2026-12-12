@@ -214,10 +214,16 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   243.7 -> 246.0 ms (load 13, with the argument entries: lower 62.3 -> 63.8, codegen 14.8 -> 16.7, total 308.3 ->
   307.7); 2,325,002 -> 2,392,315 ops (+2.9%), executable 23,567,288 -> 24,194,808 bytes (`__unwind_info` 59 KB, LSDAs
   82 KB).
-- **Not done**: `if let` scrutinee temporaries follow the 2024 rescoping for every edition (2021 keeps them to the end
-  of the `if`/`else`); a tail's temporaries are dropped right after the block, before temporaries of the enclosing
-  statement made earlier than the block (rustc drops them with the statement's, in creation order); the edition is the
-  defining crate's, not the edition of the macro a tail came from.
+- **Conditions and statements** (round 3): a plain `if`/`while` condition is a terminating scope (its temporaries were
+  dropped on the then path only and leaked on the else and exit paths); an `if let`'s scrutinee temporaries live to
+  the end of the then-block and are dropped before the `else` in 2024, to the end of the whole `if`/`else` before; a
+  `while let`'s at the end of each iteration and when the loop ends. Before 2024 a block tail's temporaries are the
+  enclosing statement's, dropped with its other ones in creation order, unless the block is a terminating scope (a
+  branch, a loop body, a match arm: `term_into`). Lifetime extension in a `let` initializer reaches only through
+  extending expressions (`&`, tuples, arrays, struct literals, casts, block tails, `if`/`match`): a method receiver
+  inside one was kept to the end of the scope. Tests e03-e06 (2021 and 2024).
+- **Not done**: the edition is the defining crate's, not the edition of the macro a tail came from; `continue`/`break`
+  out of a `while let` body do not drop the scrutinee temporaries.
 
 ### What is implemented (2026-12-10)
 

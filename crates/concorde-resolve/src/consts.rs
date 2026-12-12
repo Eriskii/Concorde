@@ -353,8 +353,12 @@ pub mod pool {
     /// The body resolver's counting pass: 2.2M (7.6x); the header pass's: 0.9M.
     pub const BODY_COUNT: u64 = 1 << 24;
     /// Its paths and the merge: 15.5M for the 1.46M body nodes of the std graph (4.3x); a part of the bodies has at
-    /// most `bodies::PART_NODES` nodes. The header pass's: 4.1M.
+    /// most `bodies::PART_NODES` nodes.
     pub const BODY_PATHS: u64 = 1 << 26;
+    /// The header pass's counting pass (0.9M, 4.7x) and its paths and merge (4.1M, 4.1x), one command buffer in the
+    /// front's chain (`chained.rs`).
+    pub const HEAD_COUNT: u64 = 1 << 22;
+    pub const HEAD_PATHS: u64 = 1 << 24;
     /// A merge alone: 0.9M (19x).
     pub const MERGE: u64 = 1 << 24;
 }

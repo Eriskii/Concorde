@@ -4,6 +4,7 @@
 
 pub mod bodies;
 pub mod bound;
+pub mod chained;
 pub mod consts;
 pub mod cpu;
 mod gpu;
@@ -13,13 +14,14 @@ pub mod output;
 mod pipeline;
 pub mod query;
 mod rounds;
+mod submit;
 pub mod tables;
 pub mod twin;
 
 use concorde_gpu::{LibrarySpec, MetalContext};
 
 pub use input::{ArenaView, CrateInfo, Hygiene, ModFile, ResolveInput, WellKnown};
-pub use pipeline::{resolve_headers, resolve_headers_with};
+pub use pipeline::{ResolveBegun, resolve_headers, resolve_headers_begin, resolve_headers_with};
 pub use tables::{Limits, Params, ResolveStats, Resolved};
 
 const COMMON: &str = include_str!("../shaders/common.metal");

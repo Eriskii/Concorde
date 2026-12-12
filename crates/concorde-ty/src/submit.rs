@@ -1,53 +1,56 @@
-//! The command buffers of a lowering run. Each begins its own fuel (`Interner::begin_buffer`), is refused before it is
-//! committed if its worst case is over `safety::TARGET_MS` (`Interner::end_buffer`), and is committed while the one
-//! before it may still run, so the GPU does not wait for the host between them: at most two are in flight, and since
-//! they share tracked buffers the GPU runs them in order.
+//! The command buffers of a lowering run. Each begins its own fuel (`Interner::begin_buffer`) and is refused before it
+//! is committed if its worst case is over `safety::TARGET_MS` (`Interner::end_buffer`). They are committed back to
+//! back, so the GPU does not wait for the host between them (since they share tracked buffers the GPU runs them in
+//! order; concorde-gpu caps how many of the process's command buffers are in flight); the host waits for all of them
+//! only to decide whether the rounds have converged.
 
 use crate::interner::Interner;
 use concorde_gpu::{CommandBatch, MetalContext, PendingBatch};
 
-pub(crate) struct Submit<'a> {
-    ctx: &'a MetalContext,
-    pending: Option<PendingBatch>,
+#[derive(Default)]
+pub(crate) struct Submit {
+    pending: Vec<PendingBatch>,
     /// GPU time and worst case (`fuel::buffer_ms`) of each command buffer, in commit order.
     pub gpu_ms: Vec<f64>,
     pub bound_ms: Vec<f64>,
 }
 
-impl<'a> Submit<'a> {
-    pub fn new(ctx: &'a MetalContext) -> Self {
-        Submit { ctx, pending: None, gpu_ms: vec![], bound_ms: vec![] }
+impl Submit {
+    pub fn new() -> Self {
+        Submit::default()
     }
 
     /// A new command buffer, its fuel begun.
-    pub fn begin(&self, it: &Interner) -> Result<CommandBatch, String> {
-        let b = self.ctx.begin_batch()?;
-        it.begin_buffer(self.ctx, &b);
+    pub fn begin(&self, ctx: &MetalContext, it: &Interner) -> Result<CommandBatch, String> {
+        let b = ctx.begin_batch()?;
+        it.begin_buffer(ctx, &b);
         Ok(b)
     }
 
-    /// Checks `b`'s worst case, commits it, and waits for the command buffer before it.
+    /// Checks `b`'s worst case and commits it.
     pub fn commit(&mut self, it: &Interner, b: CommandBatch) -> Result<(), String> {
         self.bound_ms.push(it.end_buffer()?);
-        if let Some(p) = self.pending.replace(b.commit()) {
-            self.gpu_ms.push(finish(it, p)?);
-        }
+        self.pending.push(b.commit());
         Ok(())
     }
 
-    /// Waits for every committed command buffer.
+    /// Waits for every committed command buffer, in order.
     pub fn wait(&mut self, it: &Interner) -> Result<(), String> {
-        if let Some(p) = self.pending.take() {
-            self.gpu_ms.push(finish(it, p)?);
+        let mut err = None;
+        for p in std::mem::take(&mut self.pending) {
+            match finish(it, p) {
+                Ok(ms) => self.gpu_ms.push(ms),
+                Err(e) => err = err.or(Some(e)),
+            }
         }
-        Ok(())
+        err.map_or(Ok(()), Err)
     }
 }
 
-impl Drop for Submit<'_> {
-    /// An error left a command buffer in flight: it finishes before its tables go away.
+impl Drop for Submit {
+    /// An error left command buffers in flight: they finish before their tables go away.
     fn drop(&mut self) {
-        if let Some(p) = self.pending.take() {
+        for p in self.pending.drain(..) {
             let _ = p.wait();
         }
     }

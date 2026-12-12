@@ -371,6 +371,8 @@ pub fn run_typed_shared<'w>(
                     if let Some(s) = solver.as_mut() {
                         crate::gpu::t3probe::collect(s);
                     }
+                    crate::gpu::prof::flush();
+                    crate::gpu::census::flush();
                     left.fetch_sub(1, Ordering::Release);
                     ready.notify_all();
                     drop(span);
@@ -438,6 +440,14 @@ pub fn run_typed_shared<'w>(
     };
     // Every body was moved into its result or freed (only empty ones are left).
     drop(bodies);
+    if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
+        eprint!("[check] {}", crate::gpu::census::report());
+    }
+    if crate::gpu::prof::enabled() {
+        let pr = crate::gpu::prof::take();
+        eprint!("[check] cpu {}", pr.report());
+        eprint!("[check] {}", pr.goal_report(12, &|d| f.paths.get(d as usize).cloned().unwrap_or_default()));
+    }
     let setup_ms = *setup.lock().unwrap();
     let run = TypedRun {
         typed: vec![],

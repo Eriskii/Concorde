@@ -8,6 +8,10 @@ GPU-resident counts. Regions are erased everywhere. Source: `src/` (host), `shad
 lower_headers(ctx, &TyInput) -> Lowered       T1 + predicates + T2 in 6 command buffers of at most 50 ms each (plus 4
                                               more per batch if the lowering rounds have not converged; "Fuel");
                                               retries with doubled capacities
+lower_headers_begin(ctx, &TyInput, Reserve)   its first batch of command buffers committed back to back, not waited
+  -> LowerBegun; LowerBegun::finish           for (nothing in them is read back first: the resolver's counts are read
+                                              on the GPU), so it can be queued behind the resolver's; finish does the
+                                              rest
 Interner::{encode_types, encode_lists}        one interning round over request positions (usable by later stages, in
                                               a command buffer begun with `Interner::begin_buffer`)
 Interner::view() -> TyView                    host reader of entries and lists;  print::Printer: canonical syntax

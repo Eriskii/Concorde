@@ -8,7 +8,8 @@
 //! kernel zero-fills pages on first touch, so a large reservation costs nothing until it is used.
 //!
 //! [`prefault`] maps and touches regions ahead of time (the device-boot window is the place to pay for it);
-//! `PageBuf::zeroed` then takes a matching region from that cache.
+//! `PageBuf::zeroed` then takes a matching region from that cache. While recycling is on (`crate::recycle`), a
+//! dropped `PageBuf` goes back to that cache, zeroed, instead of being unmapped.
 
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -75,16 +76,34 @@ fn split_pieces(base: *mut u8, from: usize, to: usize, len: usize) -> Result<(),
     Ok(())
 }
 
-/// Regions that `prefault` mapped and touched ahead of time, waiting for the `PageBuf` that needs them.
-static CACHE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Regions that `prefault` mapped and touched ahead of time, or that `crate::recycle` zeroed after a `PageBuf` let go
+/// of them, waiting for the `PageBuf` that needs them: `(address, length, recycled)`.
+static CACHE: std::sync::Mutex<Vec<(usize, usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
 /// The smallest cached region of at least `need` bytes (and at most 4x as much), as `(address, length)`.
 fn take_cached(need: usize) -> Option<(*mut u8, usize)> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let best =
         (0..cache.len()).filter(|&i| cache[i].1 >= need && cache[i].1 <= 4 * need).min_by_key(|&i| cache[i].1)?;
-    let (addr, len) = cache.swap_remove(best);
+    let (addr, len, recycled) = cache.swap_remove(best);
+    drop(cache);
+    if recycled {
+        crate::recycle::taken(len);
+    }
     Some((addr as *mut u8, len))
+}
+
+/// Puts a zero-filled mapping into the cache.
+pub(crate) fn cache_put(addr: usize, len: usize, recycled: bool) {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).push((addr, len, recycled));
+}
+
+/// Takes every recycled region out of the cache.
+pub(crate) fn cache_take_recycled() -> Vec<(usize, usize)> {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (out, keep): (Vec<_>, Vec<_>) = cache.drain(..).partition(|e| e.2);
+    *cache = keep;
+    out.into_iter().map(|(a, l, _)| (a, l)).collect()
 }
 
 /// Number of prefaulted regions nobody has taken yet.
@@ -104,7 +123,7 @@ pub fn prefault(pool: &Pool, specs: &[(usize, usize)]) -> Result<(), String> {
         regions.push((reserve(map_len, map_len)? as usize, map_len, touch.min(map_len).div_ceil(page)));
     }
     touch_pages(pool, &regions);
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).extend(regions.iter().map(|&(addr, len, _)| (addr, len)));
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).extend(regions.iter().map(|&(addr, len, _)| (addr, len, false)));
     Ok(())
 }
 
@@ -237,7 +256,10 @@ impl<T: Copy> PageBuf<T> {
 
 impl<T: Copy> Drop for PageBuf<T> {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.map_len) };
+        // While recycling is on, the mapping goes back to the cache, zeroed (`crate::recycle`).
+        if !crate::recycle::give(self.ptr.as_ptr() as usize, self.map_len) {
+            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.map_len) };
+        }
     }
 }
 
@@ -256,6 +278,10 @@ impl PageBuf<u8> {
     }
 }
 
+/// Tests that use the cache (it is global) take this first.
+#[cfg(test)]
+pub(crate) static TEST_CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +297,7 @@ mod tests {
 
     #[test]
     fn prefault_makes_pages_resident_and_zeroed_takes_the_region() {
+        let _g = TEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let pool = Pool::new(4);
         let bytes = 6 << 20;
         let cold = PageBuf::<u8>::zeroed(bytes).unwrap();

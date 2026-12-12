@@ -113,7 +113,7 @@ fn real_main() {
 
     let mut cpu_runs = vec![];
     for threads in [1, threads] {
-        let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, 64);
+        let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, arg("--bodies-per-chunk", 64));
         let nodes: usize = p.bodies.iter().map(|b| b.len()).sum();
         eprintln!(
             "[check] {threads} threads: {:.1} ms wall ({:.1} ms solver setup summed), {} bodies, {:.0} bodies/s, {:.0} nodes/s",
@@ -151,6 +151,21 @@ fn real_main() {
                 d.len(),
                 d.iter().take(3).map(|&i| &p.body_paths[i]).collect::<Vec<_>>()
             );
+        }
+    }
+    // Body independence (docs/TYPES.md, "The GPU-resident round"): every body checked as a chunk of its own must give
+    // the results of the 64-body chunks.
+    if args.iter().any(|x| x == "--per-body") {
+        let r = exec::run(&p.facts, &p.sworld, &p.tcx, &p.bodies, threads, 4000, 1);
+        let base = &cpu_runs[cpu_runs.len() - 1].1;
+        let d = concorde_check::gpu::run::diff(base, &r.results);
+        eprintln!(
+            "[per-body] {threads} threads, one body per chunk vs 64: {} bodies differ ({:.1} ms)",
+            d.len(),
+            r.wall_ms
+        );
+        for &i in d.iter().take(5) {
+            eprintln!("  differs: {}\n    chunked  {:?}\n    per body {:?}", p.body_paths[i], base[i], r.results[i]);
         }
     }
     if args.iter().any(|x| x == "--twin") {

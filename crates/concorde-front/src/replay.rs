@@ -75,7 +75,7 @@ pub fn run(root: &Path) -> Result<Replay, String> {
     ex.round(&mut syn)?;
     ex.run(&mut syn, 199)?;
     ex.expand_header_types(&mut syn, 8)?;
-    crate::bodies::expand_all(&mut ex, &mut syn, None, None)?;
+    crate::bodies::expand_all(&mut ex, &mut syn, None, None, None)?;
     out.parse_errors = ex.diags.iter().filter(|d| d.msg.contains("parse error")).map(|d| d.msg.clone()).collect();
 
     // Buffers only: creating the device and allocating submit nothing.

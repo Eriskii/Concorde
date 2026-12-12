@@ -134,11 +134,19 @@ impl<'w> Chk<'w> {
         }
         let nn = n as usize;
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
+        let mut inf = Infer::new(nn);
+        if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
+            let mut owner = Vec::with_capacity(nn);
+            for (i, b) in bi.iter().enumerate() {
+                owner.extend(std::iter::repeat_n(i as u32, b.len as usize));
+            }
+            inf.census = Some(Box::new(crate::gpu::census::InferCensus { owner, cur_body: NONE, drains: 0 }));
+        }
         Chk {
             f,
             w,
             s,
-            inf: Infer::new(nn),
+            inf,
             lang,
             bodies,
             bi,
@@ -170,6 +178,7 @@ impl<'w> Chk<'w> {
             never_to: FxMap::default(),
             diverging: vec![],
             coerce_to: FxMap::default(),
+            census: None,
         }
     }
 
@@ -196,7 +205,14 @@ impl<'w> Chk<'w> {
                 if !self.pend[i].alive {
                     continue;
                 }
-                if self.fire(i) == Fire::Done {
+                if self.census.is_some() {
+                    self.census_item(i);
+                }
+                let done = self.fire(i) == Fire::Done;
+                if self.census.is_some() {
+                    self.census_fired(i, done);
+                }
+                if done {
                     self.pend[i].alive = false;
                     fired += 1;
                 }
@@ -206,6 +222,9 @@ impl<'w> Chk<'w> {
             self.deferred_aliases();
             self.stats.pending_per_round.push(live);
             self.stats.fired_per_round.push(fired);
+            if self.census.is_some() {
+                self.census_round_end();
+            }
             r += 1;
             if fired == 0 && !new_items {
                 break;
@@ -293,6 +312,9 @@ impl<'w> Chk<'w> {
             let _p = prof::span(sp::GEN);
             self.gen_all();
         }
+        if crate::gpu::census::enabled() {
+            self.census_begin();
+        }
         let r0 = self.rounds();
         self.stats.rounds = r0;
         let mut total = r0;
@@ -304,6 +326,7 @@ impl<'w> Chk<'w> {
         self.stats.fallback_phases = 2;
         self.stats.rounds_total = total;
         self.settle_consts();
+        self.census_end();
         for p in &self.pend {
             if p.alive {
                 self.stats.stuck[p.kind as usize] += 1;

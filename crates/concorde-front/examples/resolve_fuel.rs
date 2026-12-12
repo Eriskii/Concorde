@@ -48,7 +48,7 @@ fn main() -> Result<(), String> {
     ex.round(&mut syn)?;
     ex.run(&mut syn, 199)?;
     ex.expand_header_types(&mut syn, 8)?;
-    concorde_front::bodies::expand_all(&mut ex, &mut syn, None, None)?;
+    concorde_front::bodies::expand_all(&mut ex, &mut syn, None, None, None)?;
     // Buffers only: creating the device and allocating submit nothing.
     let ctx = MetalContext::empty()?;
     let nm = inputs::intern_names(&mut ex);

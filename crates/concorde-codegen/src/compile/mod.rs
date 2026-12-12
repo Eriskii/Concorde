@@ -74,8 +74,8 @@ pub struct CompileTimes {
     pub stage_ms: Vec<(&'static str, f64)>,
 }
 
-const MY_KERNELS: [&str; 7] =
-    ["cg_measure", "cg_emit", "cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc"];
+const MY_KERNELS: [&str; 8] =
+    ["cg_measure", "cg_emit", "cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc", "cg_unwind"];
 
 fn tg(p: &ProtocolObject<dyn MTLComputePipelineState>) -> usize {
     p.maxTotalThreadsPerThreadgroup().min(256)
@@ -104,7 +104,7 @@ impl Backend {
             LibrarySpec {
                 label: "concorde-codegen/link",
                 sources: &[("cg_consts", CONSTS), ("cg_link", LINK)],
-                kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc"],
+                kernels: &["cg_layout", "cg_image_patch", "cg_image_copy", "cg_sha_pages", "cg_reloc", "cg_unwind"],
             },
         ])?;
         concorde_gpu::scan::register(ctx)?;
@@ -142,12 +142,6 @@ impl Backend {
         let t = Instant::now();
         let img = build_image(m, &ident);
         tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
-        if !img.unwind_recs.is_empty() {
-            return Err(
-                "codegen: unwind tables (a module with a personality) are built by the CPU back end only".into()
-            );
-        }
-
         // Worst-case file size: text bound + every segment/alignment slack + a signature for that many pages.
         let pre = img.text_off as u64
             + 4 * m.bound_words
@@ -171,7 +165,7 @@ impl Backend {
         let total = ctx.alloc_zeroed::<u32>(1)?;
         let mut layout = ctx.alloc_zeroed::<u64>(N_LAYOUT)?;
         let status = ctx.alloc_zeroed::<u32>(4)?;
-        let (blob_len, regions_off, patches_off, relocs_off, packed) = pack_image(&img);
+        let (blob_len, regions_off, patches_off, relocs_off, unwind_off, packed) = pack_image(&img);
         layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
         let imgbuf = ctx.upload_slice(&packed)?;
         tm.buffers_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -199,6 +193,8 @@ impl Backend {
             patches_off,
             relocs_off,
             n_relocs: img.relocs.len(),
+            unwind_off,
+            n_unwind: img.unwind_recs.len(),
             n_patches: img.patches.len(),
             n_regions: img.regions.len(),
             params,

@@ -179,3 +179,43 @@ pub fn tree_expected(n: usize) -> String {
     }
     format!("{}\n", f(1, 12345, n))
 }
+
+/// Landing pads (`IR.md`, "Unwinding"): `main` makes a call with a cleanup pad, one with a catching pad and one with
+/// none; each pad saves the exception and calls `_Unwind_Resume`. Functions without pads come before and after it, and
+/// the personality is a function that returns (the tables are what is tested, nothing unwinds).
+pub fn landing_pads(ctx: &MetalContext) -> Result<ModuleBuf, String> {
+    let mut m = ModuleBuf::new(ctx, Caps { ops: 1024, funcs: 16, blocks: 64 })?;
+    let (pers, leaf, main, plain) = (m.declare_func(), m.declare_func(), m.declare_func(), m.declare_func());
+    let resume = m.import("__Unwind_Resume");
+    let empty = |m: &mut ModuleBuf, f| {
+        let mut b = FuncBuilder::new(m, f, 0);
+        b.ret();
+        b.block();
+        b.finish();
+    };
+    empty(&mut m, pers);
+    empty(&mut m, leaf);
+    // main: a call with a cleanup pad, one with a catching pad, one with none; the pads save x0 and resume.
+    let mut b = FuncBuilder::new(&mut m, main, 0);
+    let (cleanup, catch) = (b.new_block(), b.new_block());
+    b.unwind = cleanup.0 + 1;
+    b.call(leaf, &[], None);
+    b.unwind = (catch.0 + 1) | LPAD_CATCH;
+    b.call(leaf, &[], None);
+    b.unwind = 0;
+    b.call(leaf, &[], None);
+    b.ret();
+    for pad in [cleanup, catch] {
+        b.place(pad);
+        let exc = b.slot(TY_PTR);
+        b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+        b.call_ext(resume, &[(TY_PTR, exc)], None);
+        b.trap();
+    }
+    b.block();
+    b.finish();
+    empty(&mut m, plain);
+    m.entry_func = main.0;
+    m.set_personality(pers);
+    Ok(m)
+}

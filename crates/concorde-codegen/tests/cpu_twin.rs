@@ -102,6 +102,43 @@ fn random_ir_identical() {
     assert!(errors > 0, "wild mode should provoke some errors");
 }
 
+/// The unwind tables (`cg_unwind`): the landing-pad demo, then random modules given a personality and landing pads on
+/// their calls (cleanup, catching or none).
+#[test]
+fn unwind_tables_identical() {
+    let mut ctx = MetalContext::empty().unwrap();
+    let (be, _) = Backend::new(&mut ctx, None).unwrap();
+    let cpu = CpuBackend::new();
+    let m = demos::landing_pads(&ctx).unwrap();
+    assert!(both(&ctx, &be, &cpu, &m, "landing_pads").is_some());
+    for seed in 0..12u64 {
+        let p = Params {
+            funcs: 3 + (seed as usize % 5) * 12,
+            ops_per_func: 60 + (seed as usize % 4) * 90,
+            blocks_per_func: 6,
+            wild_one_in: 0,
+        };
+        let mut m = random_module(&ctx, seed, &p).unwrap();
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let n_blocks = m.n_blocks as u64;
+        for op in &mut m.ops.as_mut_slice()[..m.n_ops] {
+            use concorde_codegen::opcodes::{OP_CALL, OP_CALLEXT, OP_CALLIND};
+            if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                op.b = match x % 4 {
+                    0 | 1 => 0,
+                    2 => (x >> 8) as u32 % n_blocks as u32 + 1,
+                    _ => ((x >> 8) as u32 % n_blocks as u32 + 1) | concorde_codegen::ir::LPAD_CATCH,
+                };
+            }
+        }
+        m.set_personality(concorde_codegen::ir::FuncId(0));
+        assert!(both(&ctx, &be, &cpu, &m, &format!("unwind{seed}")).is_some(), "seed {seed} should compile");
+    }
+}
+
 #[test]
 fn cpu_output_is_independent_of_thread_count() {
     let ctx = MetalContext::empty().unwrap();

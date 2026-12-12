@@ -15,11 +15,12 @@ pub(super) enum Stage {
     ImageCopy,
     Emit,
     Reloc,
+    Unwind,
     Sha,
 }
 
 impl Stage {
-    pub(super) const ALL: [Stage; 8] = [
+    pub(super) const ALL: [Stage; 9] = [
         Stage::Measure,
         Stage::Scan,
         Stage::Layout,
@@ -27,6 +28,7 @@ impl Stage {
         Stage::ImageCopy,
         Stage::Emit,
         Stage::Reloc,
+        Stage::Unwind,
         Stage::Sha,
     ];
 
@@ -39,6 +41,7 @@ impl Stage {
             Stage::ImageCopy => "image_copy",
             Stage::Emit => "emit",
             Stage::Reloc => "reloc",
+            Stage::Unwind => "unwind",
             Stage::Sha => "sha256_pages",
         }
     }
@@ -57,6 +60,9 @@ pub(super) struct Bufs<'a> {
     pub(super) patches_off: usize,
     pub(super) relocs_off: usize,
     pub(super) n_relocs: usize,
+    /// The unwind tables' code-offset records (`Image::unwind_recs`) in the upload.
+    pub(super) unwind_off: usize,
+    pub(super) n_unwind: usize,
     pub(super) n_patches: usize,
     pub(super) n_regions: usize,
     pub(super) params: LayoutParams,
@@ -145,6 +151,20 @@ impl Backend {
                     b.dispatch_threads(x.n_relocs, tg(p));
                 }
             }
+            // The unwind tables' code offsets: one thread per record, after the emit (op offsets) and the image copy.
+            Stage::Unwind => {
+                if x.n_unwind > 0 {
+                    let p = ctx.pipeline("cg_unwind");
+                    b.bind_pipeline(p);
+                    b.set_buffer_offset(0, x.imgbuf, x.unwind_off);
+                    b.set_buffer(1, x.op_off);
+                    b.set_buffer(2, x.total);
+                    b.set_buffer(3, x.layout);
+                    b.set_buffer(4, x.out);
+                    b.set_bytes(5, &[x.n_unwind as u32, n as u32]);
+                    b.dispatch_threads(x.n_unwind, tg(p));
+                }
+            }
             // One thread per 4 KiB page, sized for the worst case; threads past the real page count exit.
             Stage::Sha => {
                 let p = ctx.pipeline("cg_sha_pages");
@@ -159,8 +179,9 @@ impl Backend {
 }
 
 /// Pack blob | regions | patches (each 16-aligned) into one upload. The patch kernel patches the blob in place
-/// before the copy kernel moves it; rebase records follow. Returns (blob length, regions, patches and relocs offsets, bytes).
-pub(super) fn pack_image(img: &Image) -> (usize, usize, usize, usize, Vec<u8>) {
+/// before the copy kernel moves it; rebase records follow, then the unwind tables' records. Returns (blob length, regions,
+/// patches, relocs and unwind records offsets, bytes).
+pub(super) fn pack_image(img: &Image) -> (usize, usize, usize, usize, usize, Vec<u8>) {
     let mut v = Vec::new();
     let blob_len = img.blob.len().next_multiple_of(16);
     v.extend_from_slice(&img.blob);
@@ -185,8 +206,15 @@ pub(super) fn pack_image(img: &Image) -> (usize, usize, usize, usize, Vec<u8>) {
             v.extend_from_slice(&w.to_le_bytes());
         }
     }
+    v.resize(v.len().next_multiple_of(16), 0);
+    let unwind_off = v.len();
+    for r in &img.unwind_recs {
+        for w in r {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+    }
     v.resize(v.len() + 16, 0);
-    (img.blob.len(), regions_off, patches_off, relocs_off, v)
+    (img.blob.len(), regions_off, patches_off, relocs_off, unwind_off, v)
 }
 
 /// The most loop steps one `cg_emit` thread takes for a stencil op: its words plus two dependent loads per hole, the
@@ -200,7 +228,8 @@ pub(super) fn stencil_steps(blob: &[u8]) -> u64 {
 
 /// The command buffer's worst case in milliseconds by construction (docs/GPU-SAFETY.md): per op `cg_measure` (5 steps),
 /// the scan (3) and `cg_emit` (4 plus the largest stencil's steps); the copies of `COPYN` and `MEMCPY` write at most the
-/// words of the file (`file_bytes`, its bound); 6 steps per image word, 66 per page hashed, 3 per relocation. The longest
+/// words of the file (`file_bytes`, its bound); 6 steps per image word, 66 per page hashed, 3 per relocation, 12 per
+/// unwind record (two loads, at most 8 byte stores). The longest
 /// threads, one per stage in a row: the module's largest copy (`max_copy` bytes: 32 at a time, then at most 7 smaller
 /// moves) or the largest stencil in `cg_emit`, a page in `cg_sha_pages`, a few steps in the rest.
 pub(super) fn worst_ms(x: &Bufs, n_ops: usize, stencil_steps: u64, file_bytes: u64, max_copy: u32) -> f64 {
@@ -209,7 +238,8 @@ pub(super) fn worst_ms(x: &Bufs, n_ops: usize, stencil_steps: u64, file_bytes: u
         + file_bytes / 8
         + (x.blob_len / 4) as u64 * 6
         + x.out_pages as u64 * 66
-        + x.n_relocs as u64 * 3;
-    let longest = ((max_copy >> 5) as u64 + 7).max(4 + stencil_steps) + 66 + 6 * 8;
+        + x.n_relocs as u64 * 3
+        + x.n_unwind as u64 * 12;
+    let longest = ((max_copy >> 5) as u64 + 7).max(4 + stencil_steps) + 66 + 6 * 8 + 12;
     steps as f64 / STEPS_PER_US / 1e3 + longest as f64 * STEP_NS / 1e6
 }

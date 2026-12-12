@@ -1,10 +1,7 @@
 //! Unwind tables (`IR.md`, "Unwinding") read back the way libunwind and std's personality read them: the compact
 //! entry of each function, the LSDA of the one with landing pads, and its call sites. CPU back end only.
 
-use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::cpu::CpuBackend;
-use concorde_codegen::ir::{Caps, LPAD_CATCH, ModuleBuf};
-use concorde_codegen::opcodes::*;
 use concorde_gpu::MetalContext;
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
@@ -46,8 +43,11 @@ fn uleb(b: &[u8], p: &mut usize) -> u64 {
     }
 }
 
+/// Pairs of `u32`s of a table.
+type Pairs = Vec<(u32, u32)>;
+
 /// The second-level entries `(function offset, encoding)` and the LSDA index `(function offset, LSDA offset)`.
-fn entries(b: &[u8]) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+fn entries(b: &[u8]) -> (Pairs, Pairs) {
     let (ui, _) = section(b, "__unwind_info").expect("no __unwind_info");
     let (idx, n) = (u32_at(b, ui + 20) as usize, u32_at(b, ui + 24) as usize);
     let (mut ents, mut lsda) = (vec![], vec![]);
@@ -84,40 +84,7 @@ fn call_sites(b: &[u8], mut p: usize) -> Vec<(u64, u64, u64, u64)> {
 #[test]
 fn landing_pads_in_the_tables() {
     let ctx = MetalContext::empty().unwrap();
-    let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 16, blocks: 64 }).unwrap();
-    let (pers, leaf, main, plain) = (m.declare_func(), m.declare_func(), m.declare_func(), m.declare_func());
-    let resume = m.import("__Unwind_Resume");
-    let empty = |m: &mut ModuleBuf, f| {
-        let mut b = FuncBuilder::new(m, f, 0);
-        b.ret();
-        b.block();
-        b.finish();
-    };
-    empty(&mut m, pers);
-    empty(&mut m, leaf);
-    // main: a call with a cleanup pad, one with a catching pad, one with none; the pads save x0 and resume.
-    let mut b = FuncBuilder::new(&mut m, main, 0);
-    let (cleanup, catch) = (b.new_block(), b.new_block());
-    b.unwind = cleanup.0 + 1;
-    b.call(leaf, &[], None);
-    b.unwind = (catch.0 + 1) | LPAD_CATCH;
-    b.call(leaf, &[], None);
-    b.unwind = 0;
-    b.call(leaf, &[], None);
-    b.ret();
-    for pad in [cleanup, catch] {
-        b.place(pad);
-        let exc = b.slot(TY_PTR);
-        b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
-        b.call_ext(resume, &[(TY_PTR, exc)], None);
-        b.trap();
-    }
-    b.block();
-    b.finish();
-    empty(&mut m, plain);
-    m.entry_func = main.0;
-    m.set_personality(pers);
-
+    let m = concorde_codegen::demos::landing_pads(&ctx).unwrap();
     let (img, _) = CpuBackend::new().compile_bytes(&m, "unwind").unwrap();
     let b = img.bytes();
     let (text, text_len) = section(b, "__text").unwrap();

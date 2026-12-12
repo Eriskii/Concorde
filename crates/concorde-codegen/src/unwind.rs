@@ -79,14 +79,18 @@ fn is_call(code: u8) -> bool {
 /// Ops per piece of the parallel scans.
 const CHUNK: usize = 1 << 15;
 
+/// A piece's function starts, their landing-pad flags, and whether a landing pad comes before its first start.
+type Piece = (Vec<u32>, Vec<bool>, bool);
+/// One function's LSDA bytes and records.
+type Lsda = (Vec<u8>, Vec<[u32; 4]>);
+
 /// The function starts (op indices of `Prologue`s, in order) and, per function, whether a call in it has a landing pad:
 /// pieces of the ops scanned in parallel, then joined in order.
 fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
     let pieces = ops.len().div_ceil(CHUNK);
-    // Per piece: its starts, their flags, and whether a landing pad comes before its first start.
-    let out: Vec<Mutex<(Vec<u32>, Vec<bool>, bool)>> = (0..pieces).map(|_| Mutex::default()).collect();
+    let out: Vec<Mutex<Piece>> = (0..pieces).map(|_| Mutex::default()).collect();
     par_chunks(shared_pool(), pieces, 1, &|lo, hi| {
-        for c in lo..hi {
+        for (c, slot) in out.iter().enumerate().take(hi).skip(lo) {
             let (mut st, mut fl, mut lead) = (Vec::new(), Vec::new(), false);
             let first = c * CHUNK;
             for (i, op) in ops[first..(first + CHUNK).min(ops.len())].iter().enumerate() {
@@ -100,7 +104,7 @@ fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
                     }
                 }
             }
-            *out[c].lock().unwrap() = (st, fl, lead);
+            *slot.lock().unwrap() = (st, fl, lead);
         }
     });
     let (mut starts, mut lsda) = (Vec::new(), Vec::<bool>::new());
@@ -116,7 +120,7 @@ fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
 }
 
 /// One function's LSDA, at offset 0 (record positions relative to it).
-fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32) -> (Vec<u8>, Vec<[u32; 4]>) {
+fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32) -> Lsda {
     // Call sites: (first op, landing pad word of `Op::b`).
     let mut sites: Vec<(u32, u32)> = Vec::new();
     let mut bound = 0u64;
@@ -188,11 +192,10 @@ pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32) -> Plan {
     }
 
     // The LSDAs, after the info: built in parallel, then laid out in order.
-    let built: Vec<Mutex<(Vec<u8>, Vec<[u32; 4]>)>> = lsda_funcs.iter().map(|_| Mutex::default()).collect();
+    let built: Vec<Mutex<Lsda>> = lsda_funcs.iter().map(|_| Mutex::default()).collect();
     par_chunks(shared_pool(), lsda_funcs.len(), 64, &|lo, hi| {
-        for k in lo..hi {
-            let fi = lsda_funcs[k];
-            *built[k].lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi));
+        for (slot, &fi) in built[lo..hi].iter().zip(&lsda_funcs[lo..hi]) {
+            *slot.lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi));
         }
     });
     let mut lsda = Vec::new();

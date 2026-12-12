@@ -229,10 +229,13 @@ impl Cx<'_> {
         let refs = self.refs.take();
         let deferred = self.deferred.take();
         let cur_fn = self.cur_fn;
+        // A function being lowered again with a narrow-slot pool (`Fx::lower_key`) must not give the measured one a pool.
+        let reserve = std::mem::take(&mut self.small_reserve);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let f = self.func_id(&mut m, key.clone());
             Fx::lower_key(self, &mut m, key, f)
         }));
+        self.small_reserve = reserve;
         self.cur_fn = cur_fn;
         self.deferred = deferred;
         self.owners = owners;

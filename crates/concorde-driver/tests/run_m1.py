@@ -47,10 +47,14 @@ def main():
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
         flags = [] if pset in ("m3", "m4", "m5") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
-        rc, _, err = run(["rustc", "--edition", "2021"] + flags + [src, "-o", ref], 120,
-                         dict(os.environ, RUSTC_BOOTSTRAP="1"))
+        # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
+        for _ in range(3):
+            rc, _, err = run(["rustc", "--edition", "2021"] + flags + [src, "-o", ref], 120,
+                             dict(os.environ, RUSTC_BOOTSTRAP="1"))
+            if rc == 0 or err.strip():
+                break
         if rc != 0:
-            fails.append((name, "rustc failed: " + err.decode()[-300:])); continue
+            fails.append((name, "rustc failed (%s): " % rc + err.decode()[-300:])); continue
         rrc, rout, _ = run([ref])
         if rrc == "timeout":
             # A reference that never ends (a panic into a `loop {}` handler) tests nothing.

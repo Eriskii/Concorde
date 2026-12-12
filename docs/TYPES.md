@@ -626,6 +626,27 @@ Since complete's third round ("complete2", 2026-12-12):
    `<?B as ToOwned>::Owned: Default` (rule 47's bound of `Cow`'s `Default` impl, while `?B` is unknown) is ambiguous,
    as in rustc, not false (`Cow::default()` found no item).
 
+From agent drops' reports (tests/ui sweep):
+
+58. **Captures follow the edition** (`capture.rs`, `finish_closure`; `Facts::crate_edition`, `Chk::edition`): before
+   2021 a closure captures whole variables (rustc's `enable_precise_capture`): every place is truncated to its
+   variable after the `move` / by-value / `Drop` adjustments (a `&mut` dereference cut off turns a mutable borrow
+   unique). 94% of the tests/ui cases are 2015. The edition is the body's crate's (a closure written by a macro of
+   another edition takes the body's). M7 `d04` under 2015-2024.
+59. **`into_iter()` on an array or a boxed slice follows the edition** (`probe.rs`): `IntoIterator`
+   (`#[rustc_skip_during_method_dispatch(array, boxed_slice)]`) is no by-value candidate of an array before 2021 nor
+   of a boxed slice before 2024, so the autoref'd impl iterates references. M7 `d18` under 2018-2024.
+60. **A call through references or a box to a fn pointer, fn item or closure takes its inputs from the type**
+   (`fire_call.rs`, `overloaded_call`, `callable_inputs`): `(&f)(&s)` with `f: fn(&str)` coerces `&String` to `&str`;
+   the builtin `Fn*` selection reports no inputs, so the arguments unified with fresh ones and the callee got a thin
+   pointer for a fat one (`drop/issue-23611-enum-swap-in-drop` crashed).
+61. **A by-value `rest @ ..` of an array is an array** (`fire_pat.rs`): `let [first, rest @ ..] = [D; 4]` binds
+   `[D; 3]` (was a slice: an unsized local, garbage drops).
+62. **Elements of an array literal after the first are checked against the element type** (`genr.rs`,
+   `tuple_expected`; rustc's `check_expr_array` hint): in `[("a", f as fn()), ("b", g)]` the tuple's `g` is a
+   coercion site and reifies (it stayed a zero-sized fn item, and calling it crashed).
+   M4 `f15_fnref_rest_tuples`.
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

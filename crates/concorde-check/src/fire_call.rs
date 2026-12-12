@@ -150,6 +150,33 @@ impl Chk<'_> {
         false
     }
 
+    /// The inputs of a fn pointer, a fn item or a closure whose signature is known (`None` for other callees).
+    fn callable_inputs(&mut self, bi: usize, t: u32) -> Option<Vec<u32>> {
+        let e = self.ent(t);
+        match e[0] {
+            tk::FN_PTR => {
+                let l = self.list(e[1]);
+                Some(l[1..l.len() - 1].to_vec())
+            }
+            tk::FN_DEF => {
+                let fargs = self.list(e[2]);
+                let ctor = matches!(self.w.kind(e[1]), dk::STRUCT | dk::VARIANT);
+                let sig = if ctor { self.ctor_sig(bi, e[1], &fargs) } else { self.inst_sig(bi, e[1], &fargs) };
+                sig.map(|(ins, _)| ins)
+            }
+            tk::CLOSURE => {
+                let a = self.list(e[2]);
+                let sig = self.shallow(a[a.len() - 2]);
+                if self.kind(sig) != tk::FN_PTR {
+                    return None;
+                }
+                let sl = self.list(self.ent(sig)[1]);
+                Some(sl[1..sl.len() - 1].to_vec())
+            }
+            _ => None,
+        }
+    }
+
     fn is_variadic(&self, def: u32) -> bool {
         let t = self.w.ty_of[def as usize];
         t != 0
@@ -183,7 +210,14 @@ impl Chk<'_> {
         let base = self.bi[bi].base;
         let ats: Vec<u32> = args.iter().map(|&a| self.ty[(base + a) as usize]).collect();
         // The formal inputs come from the bound (`F: Fn(&T, &T) -> bool`), the arguments are coercion sites to them.
-        let formals: Vec<u32> = ats.iter().map(|_| self.fresh()).collect();
+        // A fn pointer, fn item or closure reached through references or boxes (`(&f)(&s)` with `f: fn(&str)`) has
+        // them in its type: the builtin `Fn*` selection does not report them, so an argument would unify with a fresh
+        // input and skip its coercion (`&String` passed where `&str` was expected).
+        let known = self.callable_inputs(bi, callee_ty).filter(|ins| ins.len() == ats.len());
+        let formals: Vec<u32> = match known {
+            Some(ins) => ins,
+            None => ats.iter().map(|_| self.fresh()).collect(),
+        };
         let mut tup = self.tuple(&formals);
         let mut chosen = None;
         let mut bound_formals = true;

@@ -293,8 +293,16 @@ impl Chk<'_> {
                     if b.kind[c as usize] == k::PAT_IDENT
                         && b.kids(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
                     {
-                        // `rest @ ..` binds a sub-slice (arrays: the remaining length, approximated by a slice).
-                        let sl = self.mk(tk::SLICE, e, 0);
+                        // `rest @ ..` binds a sub-slice; of an array, an array of the remaining length (by value it
+                        // owns those elements: `let [first, rest @ ..] = a` moves `[D; 3]`).
+                        let sl = match self.array_len_value(pt) {
+                            Some(len) => {
+                                let fixed = kids.iter().filter(|&&x| x != c).count() as u64;
+                                let l = self.const_usize(len.saturating_sub(fixed));
+                                self.mk(tk::ARRAY, e, l)
+                            }
+                            None => self.mk(tk::SLICE, e, 0),
+                        };
                         let gc = self.g(bi, c);
                         let pe = self.pexp[gc as usize];
                         let _ = pe;
@@ -313,6 +321,16 @@ impl Chk<'_> {
     }
 
     fn rest_binding(&mut self, _bi: usize, _g: u32, _x: u32, _mode: u8) {}
+
+    /// The length of an array type whose length is a known value.
+    fn array_len_value(&self, t: u32) -> Option<u64> {
+        if self.kind(t) != tk::ARRAY {
+            return None;
+        }
+        let l = self.ent(t)[2];
+        let c = self.s.tcx.list(l & !concorde_ty::consts::CONST_TAG);
+        (c.len() == 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
+    }
 
     /// Relates positional sub-patterns to element types, honouring a `..` at index `rest`.
     fn relate_seq(&mut self, bi: usize, kids: &[u32], elems: &[u32], rest: Option<usize>, mode: u8) {

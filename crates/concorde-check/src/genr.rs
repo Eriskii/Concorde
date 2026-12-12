@@ -153,6 +153,11 @@ impl Chk<'_> {
                     }
                     c = blk;
                 }
+                // An element of an array literal after the first is checked against the element type the ones
+                // before it decided (rustc's `check_expr_array`: `[("a", f as fn()), ("b", g)]` reifies `g`); the first
+                // has the array's expectation.
+                k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
+                k::E_ARRAY => c = p,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
                 k::E_IF if b.kids(p).first() != Some(&c) => c = p,
                 k::ARM if b.kids(p).last() == Some(&c) => {

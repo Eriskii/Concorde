@@ -199,5 +199,6 @@ fn wake(gpu: &BootGpu) {
     let Some(enc) = cmd.blitCommandEncoder() else { return };
     enc.fillBuffer_range_value(&buf, NSRange { location: 0, length: BYTES }, 1);
     enc.endEncoding();
+    crate::flight::register(&cmd, Vec::new(), "boot wake (1 KiB blit)", None);
     cmd.commit();
 }

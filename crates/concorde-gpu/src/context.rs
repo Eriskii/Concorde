@@ -23,6 +23,7 @@ use crate::boot::{self, BootGpu};
 pub use crate::buffer::GpuBuffer;
 use crate::build::{Libraries, LibrarySpec};
 use crate::device::select_device;
+use crate::flight::{self, MarkPool, StartMark};
 use crate::guard;
 use crate::registry::{LibraryReport, format_report};
 use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
@@ -49,6 +50,8 @@ pub struct MetalContext {
     pub(crate) pool: SharedPool,
     /// `commit_notify` batches committed and not yet waited on (or dropped).
     in_flight: Rc<Cell<usize>>,
+    /// Start events no batch uses (`flight`).
+    marks: MarkPool,
 }
 
 /// An open command buffer with one compute encoder. Dispatches run in encode order.
@@ -60,6 +63,11 @@ pub struct CommandBatch {
     dispatches: Cell<u32>,
     committed: Cell<bool>,
     in_flight: Rc<Cell<usize>>,
+    /// The pipelines bound so far, by address (`flight`: the watchdog's report names them).
+    kernels: RefCell<Vec<usize>>,
+    /// The event this command buffer signals when the GPU starts it, and the pool it goes back to.
+    mark: RefCell<Option<StartMark>>,
+    marks: MarkPool,
 }
 
 impl Drop for CommandBatch {
@@ -68,6 +76,9 @@ impl Drop for CommandBatch {
     fn drop(&mut self) {
         if !self.committed.get() {
             self.enc.endEncoding();
+        }
+        if let Some(m) = self.mark.take() {
+            flight::return_mark(&self.marks, m);
         }
     }
 }
@@ -82,12 +93,19 @@ pub struct PendingBatch {
     /// `commit_notify` batches: watched from the commit on, and counted in the context's in-flight depth.
     watch: Option<guard::WaitWatch>,
     in_flight: Option<Rc<Cell<usize>>>,
+    /// Its record in `flight` (what the watchdog names), and its start event (back to the pool when dropped).
+    pub(crate) flight: u64,
+    mark: Option<StartMark>,
+    marks: MarkPool,
 }
 
 impl Drop for PendingBatch {
     fn drop(&mut self) {
         if let Some(n) = self.in_flight.take() {
             n.set(n.get() - 1);
+        }
+        if let Some(m) = self.mark.take() {
+            flight::return_mark(&self.marks, m);
         }
     }
 }
@@ -96,6 +114,11 @@ impl CommandBatch {
     /// Makes `pso` the pipeline of the following dispatches (get it from `MetalContext::pipeline`).
     pub fn bind_pipeline(&self, pso: &ProtocolObject<dyn MTLComputePipelineState>) {
         self.enc.setComputePipelineState(pso);
+        let addr = flight::pipeline_addr(pso);
+        let mut k = self.kernels.borrow_mut();
+        if k.last() != Some(&addr) {
+            k.push(addr);
+        }
     }
 
     /// Binds `buf` at buffer slot `index` for the following dispatches. The command buffer retains it.
@@ -169,9 +192,8 @@ impl CommandBatch {
         // Real work is handed over: a running clock pump must not queue anything behind it.
         boot::pump_handover();
         self.enc.endEncoding();
-        if concorde_cpu::trace::enabled() {
-            trace_on_completion(&self.cmd, concorde_cpu::trace::current());
-        }
+        let mark = self.mark.take();
+        let flight = flight::register(&self.cmd, self.kernels.take(), "", mark.as_ref());
         self.cmd.commit();
         self.committed.set(true);
         PendingBatch {
@@ -181,6 +203,9 @@ impl CommandBatch {
             dispatches: self.dispatches.get(),
             watch: None,
             in_flight: None,
+            flight,
+            mark,
+            marks: self.marks.clone(),
         }
     }
 
@@ -205,11 +230,10 @@ impl CommandBatch {
         });
         // SAFETY: Metal copies (retains) the block; it only captures `Send` state and is called once.
         unsafe { self.cmd.addCompletedHandler(RcBlock::as_ptr(&handler)) };
-        let watch = guard::WaitWatch::start();
         let n = self.in_flight.clone();
         n.set(n.get() + 1);
         let mut p = self.commit();
-        p.watch = Some(watch);
+        p.watch = Some(guard::WaitWatch::start(p.flight));
         p.in_flight = Some(n);
         Ok(p)
     }
@@ -218,19 +242,6 @@ impl CommandBatch {
     pub fn commit_and_wait(self) -> Result<f64, String> {
         self.commit().wait()
     }
-}
-
-/// Records the command buffer's GPU interval in the timeline (`concorde_cpu::trace`) once it completes, named after
-/// the span that committed it.
-pub(crate) fn trace_on_completion(cmd: &ProtocolObject<dyn MTLCommandBuffer>, name: String) {
-    let committed = concorde_cpu::trace::now();
-    let handler = RcBlock::new(move |c: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-        // SAFETY: Metal passes the completed command buffer, alive for the call.
-        let c = unsafe { c.as_ref() };
-        concorde_cpu::trace::gpu_interval(&name, committed, c.GPUStartTime(), c.GPUEndTime());
-    });
-    // SAFETY: Metal copies (retains) the block; it captures only `Send` state.
-    unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&handler)) };
 }
 
 impl PendingBatch {
@@ -247,7 +258,7 @@ impl PendingBatch {
     /// Blocks until the GPU finished. Returns GPU execution time in ms, or the GPU error. Scratch buffers return
     /// to the pool here, even on error.
     pub fn wait(self) -> Result<f64, String> {
-        let watch = guard::WaitWatch::start();
+        let watch = guard::WaitWatch::start(self.flight);
         self.cmd.waitUntilCompleted();
         drop(watch);
         self.finish()
@@ -256,7 +267,7 @@ impl PendingBatch {
     /// Like `wait`, but polls the command buffer status in a busy loop instead of sleeping in the kernel. Burns
     /// one CPU core while waiting; useful when the GPU work is short and wake-up latency matters.
     pub fn wait_spin(self) -> Result<f64, String> {
-        let watch = guard::WaitWatch::start();
+        let watch = guard::WaitWatch::start(self.flight);
         while !matches!(self.cmd.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error) {
             std::hint::spin_loop();
         }
@@ -307,7 +318,15 @@ impl MetalContext {
         startup: StartupReport,
     ) -> Self {
         guard::acquire_process_lock();
-        Self { device, queue, libs: Libraries::default(), startup, pool: Rc::default(), in_flight: Rc::default() }
+        Self {
+            device,
+            queue,
+            libs: Libraries::default(),
+            startup,
+            pool: Rc::default(),
+            in_flight: Rc::default(),
+            marks: Rc::default(),
+        }
     }
 
     pub(crate) fn from_boot(gpu: &BootGpu) -> Self {
@@ -416,6 +435,11 @@ impl MetalContext {
         &self.device
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
+        &self.queue
+    }
+
     /// Whether a kernel of this name is registered (it may not be built yet).
     pub fn has_pipeline(&self, name: &str) -> bool {
         self.libs.has_kernel(name)
@@ -462,6 +486,11 @@ impl MetalContext {
 
     pub fn begin_batch(&self) -> Result<CommandBatch, String> {
         let cmd = self.queue.commandBuffer().ok_or_else(|| "Failed to allocate Metal command buffer".to_string())?;
+        // Signaled when the GPU starts the command buffer: queued or running, as the watchdog reports (`flight`).
+        let mark = flight::take_mark(&self.marks, &self.device);
+        if let Some(m) = &mark {
+            cmd.encodeSignalEvent_value(ProtocolObject::from_ref(&*m.event), m.value);
+        }
         let enc =
             cmd.computeCommandEncoder().ok_or_else(|| "Failed to create Metal compute command encoder".to_string())?;
         Ok(CommandBatch {
@@ -472,6 +501,9 @@ impl MetalContext {
             dispatches: Cell::new(0),
             committed: Cell::new(false),
             in_flight: self.in_flight.clone(),
+            kernels: RefCell::default(),
+            mark: RefCell::new(mark),
+            marks: self.marks.clone(),
         })
     }
 }

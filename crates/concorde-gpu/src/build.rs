@@ -279,6 +279,7 @@ fn create_parallel(device: &Device, jobs: &[(&Library, String, &str)]) -> Vec<Re
                         .0
                         .newComputePipelineStateWithFunction_error(&func)
                         .map_err(|e| e.localizedDescription().to_string())?;
+                    crate::flight::name_pipeline(&pso, function);
                     Ok((Shared(pso), t.elapsed().as_secs_f64() * 1000.0))
                 })
             })

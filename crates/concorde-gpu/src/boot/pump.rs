@@ -200,29 +200,31 @@ fn encode(gpu: &BootGpu, kit: &Kit, iters: u32) -> Option<Retained<ProtocolObjec
 fn run(epoch: u64, started: Instant, cfg: PumpConfig, build: Arc<LibBuild>) {
     let Ok(gpu) = super::device() else { return };
     let Some(kit) = kit(gpu, &build) else { return };
+    // No GPU work without the cross-process lock (and the tripwire check), the pump's included.
+    crate::guard::acquire_process_lock();
     let deadline = started + Duration::from_millis(cfg.max_ms);
-    let mut queued: VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = VecDeque::new();
+    let mut queued: VecDeque<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, u64)> = VecDeque::new();
     while Instant::now() < deadline {
         let Some(cmd) = encode(gpu, &kit.0, cfg.iters) else { break };
-        {
+        let flight = {
             // The commit happens under the lock `pump_stop` takes, so after a stop returns nothing more follows.
             let mut c = ctl();
             if !c.running || c.epoch != epoch {
                 break;
             }
-            if concorde_cpu::trace::enabled() {
-                crate::context::trace_on_completion(&cmd, "pump".to_string());
-            }
+            let kernels = vec![crate::flight::pipeline_addr(&kit.0.pso)];
+            let flight = crate::flight::register(&cmd, kernels, "pump", None);
             cmd.commit();
             if c.stats.command_buffers == 0 {
                 c.stats.first_commit_ms = started.elapsed().as_secs_f64() * 1000.0;
             }
             c.stats.command_buffers += 1;
-        }
-        queued.push_back(cmd);
+            flight
+        };
+        queued.push_back((cmd, flight));
         while queued.len() > cfg.inflight.max(1) {
-            if let Some(oldest) = queued.pop_front() {
-                let _watch = crate::guard::WaitWatch::start();
+            if let Some((oldest, flight)) = queued.pop_front() {
+                let _watch = crate::guard::WaitWatch::start(flight);
                 oldest.waitUntilCompleted();
             }
         }
@@ -235,8 +237,8 @@ fn run(epoch: u64, started: Instant, cfg: PumpConfig, build: Arc<LibBuild>) {
             finish_stats(&mut c);
         }
     }
-    for cmd in queued {
-        let _watch = crate::guard::WaitWatch::start();
+    for (cmd, flight) in queued {
+        let _watch = crate::guard::WaitWatch::start(flight);
         cmd.waitUntilCompleted();
     }
 }

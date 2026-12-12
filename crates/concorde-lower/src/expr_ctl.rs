@@ -405,8 +405,33 @@ impl Fx<'_, '_, '_> {
         Ok(V::Zst)
     }
 
+    /// `become f(..)`: an explicit tail call (`emit_call`, `tail_call`). A callee that is no call the lowerer emits
+    /// as one (an intrinsic, say) is called, then its result returned.
+    pub fn become_expr(&mut self, n: u32) -> R<V> {
+        let mut c = self.kids(n)[0];
+        while self.nk(c) == k::E_PAREN {
+            c = self.kids(c)[0];
+        }
+        if !matches!(self.nk(c), k::E_CALL | k::E_METHOD) {
+            return Err("`become` of something other than a call".into());
+        }
+        self.become_call = Some(c);
+        let r = self.expr_t(c);
+        let pending = self.become_call.take().is_some();
+        let (v, t) = r?;
+        if pending {
+            self.emit_return(Some((v, t)))?;
+        }
+        Ok(V::Zst)
+    }
+
     /// Stages the result, runs the drops of every open scope, and returns.
     pub fn emit_return(&mut self, v: Option<(V, u32)>) -> R<()> {
+        self.stage_return(v, true)
+    }
+
+    /// Stages the result, runs the drops of every open scope if `drops`, and returns.
+    pub fn stage_return(&mut self, v: Option<(V, u32)>, drops: bool) -> R<()> {
         let rt = self.ret_ty;
         let rtl = self.tl(rt)?;
         let abi = Abi::of(&rtl);
@@ -433,7 +458,9 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
-        self.drop_live()?;
+        if drops {
+            self.drop_live()?;
+        }
         match staged {
             Some((ty, s)) => self.b.ret_val(ty, s),
             None => self.b.ret(),

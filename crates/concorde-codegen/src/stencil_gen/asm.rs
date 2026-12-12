@@ -348,6 +348,10 @@ impl Asm {
         self.raw(0xD63F_0000 | (r << 5), format!("blr x{r}"))
     }
 
+    pub fn br(&mut self, r: u32) -> &mut Self {
+        self.raw(0xD61F_0000 | (r << 5), format!("br x{r}"))
+    }
+
     pub fn ret(&mut self) -> &mut Self {
         self.raw(0xD65F_03C0, "ret")
     }

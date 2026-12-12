@@ -306,6 +306,18 @@ impl<'m> FuncBuilder<'m> {
         })
     }
 
+    /// Tail call (`become`): args in x0.. (registers only: stack arguments live in this frame), then the epilogue and a
+    /// jump to `f`, which returns to this function's caller. Ends the block.
+    pub fn tail_call(&mut self, f: FuncId, args: &[(u8, Slot)]) {
+        self.args(args);
+        self.op(OP_TAILCALL, TY_I64, 0, 0, f.0, 0);
+    }
+
+    pub fn tail_call_ind(&mut self, fptr: Slot, args: &[(u8, Slot)]) {
+        self.args(args);
+        self.op(OP_TAILCALLIND, TY_I64, 0, 0, fptr, 0);
+    }
+
     /// Finish the function: patch the prologue with the final frame size.
     pub fn finish(self) {
         let size = (self.frame + 15) & !15;

@@ -128,6 +128,25 @@ impl Cx<'_> {
         tcx.mk(tk::DYN, lid, 0)
     }
 
+    /// Whether `t` implements the traits of the object type `dynty` (its principal with its arguments, and its auto
+    /// traits), so that it unsizes to it.
+    pub fn implements_dyn(&mut self, t: u32, dynty: u32) -> bool {
+        use concorde_ty::solve_cpu::goal::Status;
+        let lid = self.ent(dynty)[1];
+        let l = self.list(lid);
+        let parts = dyn_parts(&l);
+        let mut goals = vec![];
+        if parts.principal != 0 && parts.principal != u32::MAX {
+            let mut args = vec![t];
+            args.extend_from_slice(&l[parts.args.clone()]);
+            goals.push((parts.principal, args));
+        }
+        for &a in &l[parts.autos.clone()] {
+            goals.push((a, vec![t]));
+        }
+        goals.into_iter().all(|(tr, args)| self.lc.tcx.solver.eval(tr, &args, 0).ans.status == Status::Ok)
+    }
+
     /// Whether a pointer to `from` as a pointer to `to` is trait upcasting (`dyn Sub` to `dyn Super`): a new vtable,
     /// not the same metadata.
     pub fn is_upcast(&mut self, from: u32, to: u32) -> bool {

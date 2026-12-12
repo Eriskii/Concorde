@@ -3,10 +3,59 @@
 use crate::R;
 use crate::expr::V;
 use crate::fx::{Base, Fx, Pl};
+use concorde_check::ast::k;
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
+    /// `type_id::<T>().trait_info_of::<U>()`, the const block of `any::try_as_dyn`: rustc evaluates it at compile time
+    /// through the `#[rustc_comptime]` `trait_info_of_trait_type_id` (reflection intrinsics, never code). The receiver
+    /// names `T`: `None` for an unsized `T` or one that does not implement `U`'s trait, else `Some` of the vtable of `T`
+    /// as `U` (`Option<TraitImpl<U>>` is the vtable pointer, null for `None`). Lifetimes are not compared: an impl for a
+    /// higher-ranked fn pointer type also matches a fn pointer with `'static` arguments (rustc says `None`).
+    pub fn trait_info_of(&mut self, def: u32, args: &[u32], argn: &[u32], ret: u32) -> R<Option<V>> {
+        if self.cx.name_of(def) != "trait_info_of" || !self.cx.path(def).starts_with("core::any::") {
+            return Ok(None);
+        }
+        let mut r = *argn.first().ok_or("trait_info_of without a receiver")?;
+        while self.nk(r) == k::E_PAREN {
+            r = self.kids(r)[0];
+        }
+        let not_const = || "trait_info_of of a TypeId not made by type_id::<T>()".to_string();
+        if self.nk(r) != k::E_CALL {
+            return Err(not_const());
+        }
+        let ct = self.nty(self.kids(r)[0])?;
+        if self.cx.tkind(ct) != tk::FN_DEF {
+            return Err(not_const());
+        }
+        let e = self.cx.ent(ct);
+        if !matches!(self.cx.name_of(e[1]).as_str(), "type_id" | "of") {
+            return Err(not_const());
+        }
+        let t0 = *self.cx.list(e[2]).first().ok_or_else(not_const)?;
+        let t = self.mono(t0)?;
+        let u = args.iter().rev().copied().find(|&a| self.cx.tkind(a) == tk::DYN).ok_or("trait_info_of of no dyn")?;
+        let rtl = self.tl(ret)?;
+        if rtl.size != 8 {
+            return Err(format!("trait_info_of: {} is not a pointer", self.cx.show(ret)));
+        }
+        let out = self.obj(8, 8);
+        let p = self.tmp(TY_PTR);
+        // rustc proves `U`'s predicates in `TypingMode::Reflection`, where auto traits do not hold (`dyn Tr + Send` is
+        // always `None`).
+        let lid = self.cx.ent(u)[1];
+        let autos = !self.cx.list(lid)[concorde_ty::solve_cpu::tcx::dyn_parts(&self.cx.list(lid)).autos].is_empty();
+        if !self.cx.is_unsized(t) && !autos && self.cx.implements_dyn(t, u) {
+            let off = self.cx.vtable(self.b.m, t, u)?;
+            self.b.global_addr(p, false, off);
+        } else {
+            self.b.konst(TY_PTR, p, 0);
+        }
+        self.st(out, TY_PTR, p);
+        Ok(Some(self.load_v(out, &rtl)))
+    }
+
     pub fn intrinsic(&mut self, name: &str, targs: &[u32], vals: Vec<(V, u32)>, ret: u32) -> R<V> {
         if let Some(v) = self.sve_intrinsic(name, targs, &vals, ret)? {
             return Ok(v);

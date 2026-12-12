@@ -140,6 +140,10 @@ pub struct Fx<'c, 'a, 'm> {
     pub unwind_override: Option<u32>,
     /// Call arguments evaluated while the later ones are (`eval_args`): drop entries for the landing pads only.
     pub arg_ents: Vec<DropEnt>,
+    /// The call node of a `become` being lowered (`become_expr`), and the call node `call` is lowering: `emit_call` of
+    /// that call makes it a tail call.
+    pub become_call: Option<u32>,
+    pub cur_call: Option<u32>,
     /// The edition of the crate whose body is lowered: a block's tail temporaries are dropped before its locals in
     /// 2024, after them before (`block_expr`).
     pub edition: u16,
@@ -224,6 +228,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             pending_pads: vec![],
             unwind_override: None,
             arg_ents: vec![],
+            become_call: None,
+            cur_call: None,
             callee_nounwind: false,
             edition: 2024,
             tail_level: None,

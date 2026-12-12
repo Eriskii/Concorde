@@ -440,6 +440,7 @@ impl Fx<'_, '_, '_> {
             k::E_MATCH => self.match_expr(n),
             k::E_LOOP | k::E_WHILE | k::E_FOR => self.loop_expr(n),
             k::E_RETURN => self.return_expr(n),
+            k::E_BECOME => self.become_expr(n),
             k::E_BREAK => self.break_expr(n),
             k::E_CONTINUE => self.continue_expr(n),
             k::E_TUPLE => self.tuple_expr(n),

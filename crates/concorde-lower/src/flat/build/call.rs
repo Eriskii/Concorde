@@ -86,7 +86,9 @@ impl Fb<'_, '_, '_> {
             Some(_) => return Ok(()),
             None => {}
         }
-        if self.cx.f.paths.get(def as usize).is_some_and(|p| p == "core::ptr::drop_glue") {
+        if self.cx.f.paths.get(def as usize).is_some_and(|p| {
+            p == "core::ptr::drop_glue" || (p.starts_with("core::any::") && p.ends_with("::trait_info_of"))
+        }) {
             return Err(bail!());
         }
         Ok(())

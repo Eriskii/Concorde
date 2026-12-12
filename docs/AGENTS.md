@@ -1,0 +1,116 @@
+# Concorde agent rules (read all of this before doing anything)
+
+You are one of several Opus agents working in parallel on Concorde: a Rust compiler with rustc 1.99.1 semantics that
+runs on the GPU (Metal, Apple M5 Pro, macOS ARM64, Mach-O output). The main checkout is
+`/Users/eris/Documents/Programming/Projects/Concorde`. Do NOT touch it or the other agents' worktrees. You work only
+in your own git worktree, `.worktrees/<name>` inside the main checkout, on its branch `work/<name>`. Commit there in
+small, review-quality commits with plain messages (no attribution or Co-Authored-By lines). Never push, merge, rebase
+onto main, or switch branches. The lead reviews your commits and merges them into main.
+
+## The goal, in the user's words
+
+- "rust in, program out, fast as fucking possible."
+- "It needs to actually compile everything and do so quickly, and just compiling less stuff is not a valid answer."
+- "and it needs to be using the GPU."
+
+Read `docs/ARCHITECTURE.md` first (especially "The metric", "Speed strategy", "GPU safety"), then the docs for your
+area (`docs/MIDDLE.md`, `docs/TYPES.md`, `docs/LOWER.md`, `docs/SPEED.md`, crate `FORMAT.md`s).
+
+- **Everything:** every run compiles all crates the program links, the way `cargo -Zbuild-std` does. For a std
+  program that is the whole std graph `concorde-load` already lists, including `core_arch` and `core_simd`. Every
+  body is parsed, expanded, resolved and type-checked. Every non-generic function is lowered and code-generated, plus
+  all generic instances that are needed. Never skip work for unreached code. Never reuse results across runs (no
+  daemon, no prebuilt std image, no on-disk caches of compiler results).
+- **Correct:** the produced program behaves exactly like rustc 1.99.1's build of it (stdout, exit code, panics,
+  drop order). Internals may differ freely.
+- **GPU first:** per-body and per-item stages run as Metal compute kernels where the GPU wins. CPU code is Rust only
+  (never MSL compiled as C++). A CPU version exists as the twin each kernel is tested against (rule 0), and for
+  serial glue.
+
+## GPU safety
+
+Runaway kernels rebooted the user's machine three times (2026-12-09 twice, 2026-12-11 once). These rules are
+non-negotiable.
+
+0. **Never run an unproven kernel.**
+   - Write the stage first in Rust on the CPU, in kernel shape: flat arrays, one "thread" per loop iteration,
+     explicitly bounded loops.
+   - It must terminate on every input, the full std graph included, with measured per-thread iteration maxima.
+   - Only then write the Metal kernel. Bound every loop with fuel derived from those maxima (`concorde_gpu::safety`
+     has the step-cost model and `FUEL_MSL`). On overflow, write a status word; never write a `while` that relies only
+     on convergence.
+   - First GPU runs use tiny inputs and `CONCORDE_GPU_MAX_MS=100`.
+   - A test checks that the GPU result equals the CPU twin's.
+1. **Check for the tripwire before and after every GPU run:** `ls "${TMPDIR}concorde-gpu.tripped"`. If it exists, or
+   any process of yours aborts from the GPU watchdog:
+   - Stop all GPU work immediately and do not retry anything that touches the GPU.
+   - Do not delete the file.
+   - Finish only CPU-side work, then report exactly what ran.
+2. **Keep each command buffer's worst case well under 100 ms of GPU time,** by construction (fuel x step cost x
+   threads / parallelism), not only on the inputs you tried. Split work across several buffers.
+3. **Never loosen the guard.** Never raise `CONCORDE_GPU_MAX_MS` or `CONCORDE_GPU_ABORT_MS`, never loosen guard code
+   to make something pass, and never set `CONCORDE_GPU_LOCK=0`. (The lead changes the wait-abort, only after every
+   kernel is time-bounded.)
+4. **Run GPU tests serially** (`cargo test ... -- --test-threads=1`), one GPU process of yours at a time. Other agents
+   and the user's own jobs share the GPU, so waiting for it is normal.
+5. **Known inputs only on the GPU** until every kernel's caps are time-bounded and merged: std builds, M1-M3, the
+   oracle check, crate tests. No tests/ui sweeps or new programs through the GPU stages before then.
+6. **Never attach debuggers or samplers** (lldb, gdb, sample, dtrace, Instruments, xctrace, spindump, leaks, vmmap).
+   They pop a dialog on the user's screen. Never open apps or windows. Debug with logging, counters and status words.
+7. **Keep Metal libraries small.** If one takes more than ~2 s to compile, stop and shrink it (use small kernels; check
+   `MTLCompilerService` RSS with `ps`).
+
+## Machine etiquette
+
+- **Resources:** 18 cores and 48 GB, shared by the agents and the user (who also runs GPU jobs of their own). Build
+  with `CARGO_BUILD_JOBS=6`. Keep every process under ~12 GB RSS (check with `/usr/bin/time -l`). Run only one
+  full-std-world process of yours at a time.
+- **cargo:** it is not on PATH, so run `export PATH="$(dirname $(rustup which cargo)):$PATH"` (this also gives the
+  toolchain's rustc). Use release builds for anything timed.
+- **The compiler binary:** `cargo build --release -p concorde-driver` builds `target/release/concorde`. Building only
+  `--examples` or another package leaves a stale `concorde`; rebuild it before every M1-M3 run.
+- **Launching programs from Python:** use `subprocess.run(..., close_fds=False)` (posix_spawn). Forked children can
+  crash at launch from a thread injector on this machine that has nothing to do with Concorde.
+- **Timing:** numbers are noisy while other agents run. Report medians of several runs, and say they were taken
+  under load.
+- **v1:** never run the v1 binary (`target/release/erisrustcompiler`), and never edit `src/` (frozen v1).
+- **Scratch files:** put them under your worktree's `target/` or `.worktrees/<name>-scratch/`, not `/tmp` (a reboot
+  wipes `/private/tmp`).
+- **The user runs no commands.** Don't ask them to.
+
+## Quality bar
+
+- **Style:** match the surrounding code (naming, comment density, idiom). Run `cargo fmt` (repo `rustfmt.toml`) and
+  keep clippy clean for the crates you touch.
+- **No regressions.** Before every commit, check (with a freshly built `concorde`):
+  - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
+    18/18, `run_m3.py` at 9/9.
+  - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,
+    and two builds are byte-identical.
+  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12): 10,664 compared,
+    99.18% exact, 428 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
+    checkout (`crates/concorde-oracle/mkstd.sh --check` rebuilds them in seconds):
+    ```
+    O=/Users/eris/Documents/Programming/Projects/Concorde/target/oracle
+    cargo run --release -p concorde-check --example check -- --max-nodes 400 --limit 100000 --threads 8 \
+      --oracle core=$O/check-core --oracle alloc=$O/check-alloc --oracle std=$O/check-std
+    ```
+  - **Front outputs**, when you touch the front: `cargo run --release -p concorde-front --example front_timing --
+    --bodies --digest` prints the same hashes before and after unless the change is meant to alter them (say so).
+  - **Tests** of the crates you touch, run serially.
+- **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
+  `ARCHITECTURE.md` only for facts in your area.
+- **Honesty:** report measured numbers, what fails, and what is unverified. Never call something done that isn't.
+
+## Reporting
+
+End with a report:
+
+- what you built
+- your commits (hash and one line each)
+- before and after numbers
+- test results
+- open problems
+- what you would do next
+
+If you hit a decision only the user can make, stop and report the question instead of guessing.

@@ -110,6 +110,8 @@ struct Asks {
     declared: Vec<u32>,
     ops: usize,
     blocks: usize,
+    /// The flat programs the shard walked in the round (`flat`), for the emitter.
+    flat: Option<crate::flat::emit::Sealed>,
 }
 
 fn form_hash(f: &[u32]) -> u64 {
@@ -159,6 +161,8 @@ struct Out {
     ms: f64,
     /// What of the shard's context is dead once it finished and big enough to free (`Grave`).
     grave: Grave,
+    /// `CONCORDE_FLAT=check`: what the comparison found.
+    flat_check: Option<crate::flat::CheckStats>,
 }
 
 /// The large owned parts of a finished shard's context, freed on a thread of their own after the merge
@@ -298,6 +302,10 @@ impl<'a> Shard<'a> {
             statics_done: cx.static_list.len(),
             phase_a: false,
             stencils: StencilCheck::new(),
+            flat: match crate::flat::Mode::from_env() {
+                crate::flat::Mode::Off => None,
+                mode => Some(Box::new(crate::flat::Shard::new(mode))),
+            },
         };
         let mut st = Stats::default();
         for &d in &j.roots {
@@ -398,18 +406,22 @@ impl<'a> Shard<'a> {
         self.ms += ms;
         let slow = std::mem::take(&mut self.dr.slow);
         self.trace.push((ms, self.st.spans.len() - n0, slow.0, slow.1));
+        let flat = self.dr.flat.as_mut().filter(|f| f.mode.emits()).and_then(|f| f.seal());
         Ok(Asks {
             asks: forms,
             declared,
             ops: self.m.n_ops - self.base.ops,
             blocks: self.m.n_blocks - self.base.blocks,
+            flat,
         })
     }
 
     /// The shard's module and what the merge and the replay need: its functions in the order it lowered them (then
     /// those it only declared), with their canonical keys.
-    fn finish(mut self) -> Out {
+    fn finish(mut self, placed: Vec<crate::flat::Placed>, bound: u64) -> R<Out> {
         let _span = trace::span_with(|| format!("lower: shard {} keys", self.index));
+        self.place_flat(placed, bound)?;
+        let flat_check = self.dr.flat.as_ref().map(|f| f.check.clone());
         let (base, mut st) = (self.base, std::mem::take(&mut self.st));
         let list: Vec<(u32, u32, u32)> = self.cx.static_list[self.base_statics..].to_vec();
         let mut statics = vec![];
@@ -446,12 +458,19 @@ impl<'a> Shard<'a> {
         let mut funcs = Vec::with_capacity(m.n_funcs - base.funcs + 1);
         for sp in &st.spans {
             let key = free_keys.remove(&sp.fid).flatten();
-            funcs.push(FnRec { fid: sp.fid, ops: sp.ops, blocks: sp.blocks, key, ext: false });
+            funcs.push(FnRec { fid: sp.fid, ops: sp.ops, blocks: sp.blocks, key, ext: false, flat: sp.flat });
         }
         let end = (m.n_ops as u32, m.n_blocks as u32);
         for (f, _) in lowered.iter().enumerate().skip(base.funcs).filter(|(_, l)| !**l) {
             let f = f as u32;
-            funcs.push(FnRec { fid: f, ops: (end.0, end.0), blocks: (end.1, end.1), key: None, ext: true });
+            funcs.push(FnRec {
+                fid: f,
+                ops: (end.0, end.0),
+                blocks: (end.1, end.1),
+                key: None,
+                ext: true,
+                flat: false,
+            });
         }
         if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
             for (r, (ms, n, sms, sname)) in self.trace.iter().enumerate() {
@@ -476,7 +495,27 @@ impl<'a> Shard<'a> {
             Grave { tcx: std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare), ceval: std::mem::take(&mut cx.ceval) };
         // The process ends soon: freeing the rest of the shard's caches would only cost time.
         std::mem::forget(cx);
-        Out { app: Appendix { m, statics, funcs }, st, names, refs, inits, ext_roots, free_ext, ms, grave }
+        let app = Appendix { m, statics, funcs };
+        Ok(Out { app, st, names, refs, inits, ext_roots, free_ext, ms, grave, flat_check })
+    }
+
+    /// Points the records of the shard's flat functions at where the emitter put them (`placed`, in the order the shard
+    /// walked them).
+    fn place_flat(&mut self, placed: Vec<crate::flat::Placed>, bound: u64) -> R<()> {
+        let mut it = placed.into_iter();
+        for sp in self.st.spans.iter_mut().filter(|sp| sp.flat) {
+            let (fid, ops, blocks) = it.next().ok_or("flat lowering: a function the shard walked was not emitted")?;
+            if fid != sp.fid {
+                return Err("flat lowering: the emitter's functions and the shard's records disagree".into());
+            }
+            (sp.ops, sp.blocks) = (ops, blocks);
+            self.m.func_first_op.as_mut_slice()[fid as usize] = ops.0;
+        }
+        if it.next().is_some() {
+            return Err("flat lowering: the emitter emitted functions the shard did not walk".into());
+        }
+        self.m.bound_words += bound;
+        Ok(())
     }
 }
 
@@ -643,7 +682,8 @@ fn deal(
 /// What a shard thread does with a shard next: a round (its deals, and whether it is the free round), or `Shard::finish`.
 enum Task {
     Round(Vec<Deal>, bool),
-    Finish,
+    /// The end, with where the shard's flat functions went and their code bound.
+    Finish(Vec<crate::flat::Placed>, u64),
 }
 
 /// The message board between the driver's thread and the shard threads: the tasks not yet taken (each for one shard,
@@ -762,6 +802,9 @@ pub(crate) fn rounds<'a>(
     let mut ext_roots: Vec<FxMap<u32, u32>> = vec![];
     let mut free_ext: Vec<FxMap<u32, u32>> = vec![];
     let mut t_rounds = 0.0;
+    let mut flat_checks = vec![];
+    // The flat output, and its batches, GPU and thread time and `gpucheck` differences.
+    let mut flat_done: Option<(crate::flat::FlatOut, usize, f64, f64, Vec<String>)> = None;
     std::thread::scope(|s| {
         // The merge writes `m`'s ops and blocks past the base after the rounds; their pages (fresh memory) are faulted in
         // meanwhile, on a thread of its own, up to what the shards hold so far (the merge keeps at most that).
@@ -815,10 +858,13 @@ pub(crate) fn rounds<'a>(
                                 board.lock().unwrap().asks[i] = Some(r);
                                 to_driver.notify_all();
                             }
-                            Task::Finish => {
+                            Task::Finish(placed, bound) => {
                                 let r = match slot.take() {
-                                    Some(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.0.finish()))
-                                        .map_err(|_| "lowering shard panicked".to_string()),
+                                    Some(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        p.0.finish(placed, bound)
+                                    }))
+                                    .map_err(|_| "lowering shard panicked".to_string())
+                                    .and_then(|r| r),
                                     None => Err("lowering shard was not started".into()),
                                 };
                                 drop(slot);
@@ -830,6 +876,29 @@ pub(crate) fn rounds<'a>(
                 })
                 .expect("lowering shard thread");
         }
+        // The flat functions each round walked are emitted on a thread of their own while the next round runs
+        // (`flat/emit.rs`); the shards finish once all are.
+        let flat_mode = crate::flat::Mode::from_env();
+        let (flat_tx, flat_rx) = std::sync::mpsc::channel::<Vec<(usize, crate::flat::emit::Sealed)>>();
+        let mut flat_tx = flat_mode.emits().then_some(flat_tx);
+        let mut flat_h = flat_mode.emits().then(|| {
+            let sc = crate::flat::emit::SendCtx(ctx);
+            s.spawn(move || {
+                let sc = sc;
+                let _span = trace::span("lower: flat emission");
+                let mut em = crate::flat::emit::Emitter::new(flat_mode, Some(sc.0), n);
+                let mut err = None;
+                for round in flat_rx {
+                    if err.is_none() {
+                        err = em.run(round).err();
+                    }
+                }
+                if err.is_none() {
+                    err = em.finish().err();
+                }
+                err.map_or(Ok(em.done()), Err)
+            })
+        });
         // The rounds, from this thread.
         let sess = cx.sess.share();
         let mut tr = Instant::now();
@@ -851,6 +920,13 @@ pub(crate) fn rounds<'a>(
                 }
                 asks
             };
+            if let Some(tx) = &flat_tx {
+                let round: Vec<_> =
+                    asks.iter_mut().enumerate().filter_map(|(i, a)| a.flat.take().map(|f| (i, f))).collect();
+                if !round.is_empty() {
+                    let _ = tx.send(round);
+                }
+            }
             fault.ops.store(asks.iter().map(|a| a.ops).sum(), Ordering::Release);
             fault.blocks.store(asks.iter().map(|a| a.blocks).sum(), Ordering::Release);
             pf.thread().unpark();
@@ -862,11 +938,31 @@ pub(crate) fn rounds<'a>(
             let now = Instant::now();
             round_stats.push((count, (now - tr).as_secs_f64() * 1e3));
             tr = now;
-            let mut g = board.lock().unwrap();
             let last = count == 0 || err.is_some();
+            let (mut placed, mut bound) = (vec![vec![]; n], vec![0; n]);
+            if last {
+                drop(flat_tx.take());
+                let tj = Instant::now();
+                let joined = flat_h.take().map(|h| h.join());
+                if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+                    eprintln!("flat: the rounds waited {:.2} ms for the emitter", tj.elapsed().as_secs_f64() * 1e3);
+                }
+                match joined {
+                    Some(Ok(Ok(d))) => {
+                        (placed, bound) = (d.placed, d.bound);
+                        flat_done = Some((d.out, d.batches, d.gpu_ms, d.ms, d.mismatches));
+                    }
+                    Some(Ok(Err(e))) => err = err.take().or(Some(e)),
+                    Some(Err(_)) => err = err.take().or(Some("flat emission panicked".into())),
+                    None => {}
+                }
+            }
+            let mut g = board.lock().unwrap();
             if last {
                 if err.is_none() {
-                    g.tasks.extend((0..n).map(|i| (i, Task::Finish)));
+                    for (i, (p, b)) in placed.into_iter().zip(bound).enumerate() {
+                        g.tasks.push_back((i, Task::Finish(p, b)));
+                    }
                 }
                 g.closed = true;
             } else {
@@ -918,11 +1014,15 @@ pub(crate) fn rounds<'a>(
             apps.push(o.app);
             graves.push(o.grave);
             rest.push((o.st, o.names, o.refs, o.inits, o.ms));
+            flat_checks.extend(o.flat_check);
         }
         drop(span);
     });
     if let Some(e) = err {
         return Err(e);
+    }
+    if !flat_checks.is_empty() {
+        crate::flat::report_check(&flat_checks);
     }
     let led = ledger.into_inner().unwrap();
     let resolve = |s: usize, f: u32| {
@@ -935,7 +1035,8 @@ pub(crate) fn rounds<'a>(
             .or_else(|| ext_roots.get(s)?.get(&f).and_then(|d| root_of.get(d)).copied())
     };
     let span = trace::span("lower: merge write");
-    let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = mg.finish(m, &apps, &resolve)?;
+    let flat_out = flat_done.as_ref().map(|d| &d.0);
+    let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = mg.finish(m, &apps, &resolve, flat_out)?;
     drop(span);
     let t_merge = t0.elapsed().as_secs_f64() * 1e3;
     // What `main` reaches.
@@ -984,6 +1085,20 @@ pub(crate) fn rounds<'a>(
     let mut names = vec![];
     let mut dropped = 0;
     st.shard_ms = rest.iter().map(|r| r.4).collect();
+    let flat_fns = rest.iter().map(|r| r.0.spans.iter().filter(|sp| sp.flat).count()).sum();
+    st.flat = (flat_fns, flat_done.as_ref().map_or(0, |d| d.0.ops.len()), crate::flat::Mode::from_env().name());
+    if let Some((_, batches, gpu_ms, ms, mism)) = &flat_done {
+        st.stages.push(("  of which: flat emission, beside the rounds", *ms));
+        if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+            eprintln!("flat emission: {batches} batches, {ms:.1} ms on its thread, GPU {gpu_ms:.2} ms");
+        }
+        if crate::flat::Mode::from_env() == crate::flat::Mode::GpuCheck {
+            eprintln!("flat gpucheck: {} functions differ between the GPU and the twin", mism.len());
+            for x in mism.iter().take(20) {
+                eprintln!("  {x}");
+            }
+        }
+    }
     for ((s, n, ..), sh) in rest.into_iter().zip(&shifts) {
         // A function left out of the merge (an earlier shard has the same instance) is counted once, there.
         let mut ok = s.ok;

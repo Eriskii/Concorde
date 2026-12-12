@@ -12,6 +12,9 @@
 //! call it (`FnRec::ext`): once every shard is laid out, their references go to the owner's copy, wherever it is. Kept
 //! functions keep their order (shard by shard, by id), so the merged module depends on the shard count only.
 //!
+//! A function the flat path lowered (`flat/`) has its ops and blocks in the build's flat output instead of its shard's
+//! module; its record says so (`FnRec::flat`), and it is laid out in record order like the others.
+//!
 //! `Merger::add` lays out one shard at a time, in shard order, without touching the merged module, so the driver plans
 //! each shard as soon as it and every earlier one have finished, while later shards still run; `Merger::finish` then
 //! writes the merged module.
@@ -98,6 +101,8 @@ pub struct FnRec {
     pub key: Option<Vec<u32>>,
     /// Declared, not lowered: a root another shard owns (no ops or blocks; its references go to the owner's copy).
     pub ext: bool,
+    /// Lowered by the flat path: `ops` and `blocks` are in the build's flat output (`flat::FlatOut`).
+    pub flat: bool,
 }
 
 /// Where a shard's appendix went in the merged module: the merged id of each function it added, and which of them
@@ -129,6 +134,8 @@ struct Seg {
     blocks: (u32, u32),
     new_op: u32,
     new_block: u32,
+    /// The run is in the shard's flat output (ops, blocks and block starts there).
+    flat: bool,
 }
 
 /// Offset `cur` rounded up so that it is congruent to `base_len` modulo 4096.
@@ -190,17 +197,15 @@ impl Plan {
     }
     /// The merged id of block `b`; `sg` is the run being copied, which holds nearly every block its ops name.
     fn block(&self, sg: &Seg, b: u32) -> u32 {
-        if (b as usize) < self.base.blocks {
+        // (Block ids of the flat output are its own, from 0.)
+        if !sg.flat && (b as usize) < self.base.blocks {
             return b;
         }
         if (sg.blocks.0..sg.blocks.1).contains(&b) {
             return sg.new_block + (b - sg.blocks.0);
         }
-        let i = self.segs.partition_point(|s| s.blocks.1 <= b);
-        match self.segs.get(i) {
-            Some(s) if s.blocks.0 <= b => s.new_block + (b - s.blocks.0),
-            _ => u32::MAX,
-        }
+        let hit = |s: &&Seg| s.flat == sg.flat && (s.blocks.0..s.blocks.1).contains(&b);
+        self.segs.iter().find(hit).map_or(u32::MAX, |s| s.new_block + (b - s.blocks.0))
     }
     fn tlv(&self, i: u32) -> u32 {
         if (i as usize) < self.base.tlvs { i } else { self.tlvs + (i - self.base.tlvs as u32) }
@@ -240,14 +245,20 @@ fn tiles(base: Base, sh: &Appendix) -> bool {
     let mut named = vec![false; m.n_funcs];
     for r in &sh.funcs {
         let f = r.fid as usize;
-        if r.ops.0 != o || r.blocks.0 != b || r.ops.1 < r.ops.0 || r.blocks.1 < r.blocks.0 {
+        if r.ops.1 < r.ops.0 || r.blocks.1 < r.blocks.0 {
             return false;
         }
-        if f >= m.n_funcs || named[f] || (f < base.funcs && r.ext) {
+        // (Flat functions are wherever the flat output has them.)
+        if !r.flat {
+            if r.ops.0 != o || r.blocks.0 != b {
+                return false;
+            }
+            (o, b) = (r.ops.1, r.blocks.1);
+        }
+        if f >= m.n_funcs || named[f] || (f < base.funcs && r.ext) || (r.flat && r.ext) {
             return false;
         }
         named[f] = true;
-        (o, b) = (r.ops.1, r.blocks.1);
     }
     (o as usize, b as usize) == (m.n_ops, m.n_blocks) && named[base.funcs..].iter().all(|&n| n)
 }
@@ -271,7 +282,7 @@ fn plan_funcs(
     *dropped = vec![false; new_funcs];
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     if !shape_ok {
-        if funcs.iter().any(|r| r.ext || (r.fid as usize) < base.funcs) {
+        if funcs.iter().any(|r| r.ext || r.flat || (r.fid as usize) < base.funcs) {
             return Err("lowering shard: its function records do not tile its module, and it calls other shards' \
                         roots"
                 .into());
@@ -291,6 +302,7 @@ fn plan_funcs(
             blocks: (base.blocks as u32, m.n_blocks as u32),
             new_op: next_o,
             new_block: next_b,
+            flat: false,
         }];
         (plan.n_funcs, plan.n_blocks, plan.n_ops) = (new_funcs, m.n_blocks - base.blocks, m.n_ops - base.ops);
         return Ok(());
@@ -303,13 +315,7 @@ fn plan_funcs(
             if let Some(k) = r.key.take() {
                 canon.entry(k).or_insert(r.fid);
             }
-            match plan.segs.last_mut() {
-                Some(sg) if sg.ops.1 == r.ops.0 && sg.blocks.1 == r.blocks.0 => {
-                    sg.ops.1 = r.ops.1;
-                    sg.blocks.1 = r.blocks.1;
-                }
-                _ => plan.segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o, new_block: b }),
-            }
+            push_seg(&mut plan.segs, r, o, b);
             o += r.ops.1 - r.ops.0;
             b += r.blocks.1 - r.blocks.0;
             continue;
@@ -330,13 +336,7 @@ fn plan_funcs(
             canon.insert(k, f);
         }
         f += 1;
-        match plan.segs.last_mut() {
-            Some(sg) if sg.ops.1 == r.ops.0 && sg.blocks.1 == r.blocks.0 => {
-                sg.ops.1 = r.ops.1;
-                sg.blocks.1 = r.blocks.1;
-            }
-            _ => plan.segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o, new_block: b }),
-        }
+        push_seg(&mut plan.segs, r, o, b);
         o += r.ops.1 - r.ops.0;
         b += r.blocks.1 - r.blocks.0;
     }
@@ -344,6 +344,17 @@ fn plan_funcs(
     plan.n_blocks = (b - next_b) as usize;
     plan.n_ops = (o - next_o) as usize;
     Ok(())
+}
+
+/// Appends the record `r`'s ops and blocks to the runs, at `o` and `b` in the merged module.
+fn push_seg(segs: &mut Vec<Seg>, r: &FnRec, o: u32, b: u32) {
+    match segs.last_mut() {
+        Some(sg) if sg.flat == r.flat && sg.ops.1 == r.ops.0 && sg.blocks.1 == r.blocks.0 => {
+            sg.ops.1 = r.ops.1;
+            sg.blocks.1 = r.blocks.1;
+        }
+        _ => segs.push(Seg { ops: r.ops, blocks: r.blocks, new_op: o, new_block: b, flat: r.flat }),
+    }
 }
 
 /// Lays out the shards' appendices after the base, one at a time and in shard order (`add`), each function a shard
@@ -481,6 +492,7 @@ impl Merger {
         out: &mut ModuleBuf,
         shards: &[Appendix],
         resolve: &dyn Fn(usize, u32) -> Option<(usize, u32)>,
+        flat: Option<&crate::flat::FlatOut>,
     ) -> Result<(Vec<Shift>, FxMap<u32, u32>), String> {
         let Merger { base, mut plans, drops, fn_canon, statics, .. } = self;
         let span = concorde_cpu::trace::span("merge: images");
@@ -527,7 +539,7 @@ impl Merger {
             .collect();
         drop(span);
         let span = concorde_cpu::trace::span("merge: ops");
-        copy_ops(out, base, shards, &plans);
+        copy_ops(out, base, shards, &plans, flat);
         drop(span);
         let _span = concorde_cpu::trace::span("merge: relocations");
         for plan in &plans {
@@ -554,7 +566,7 @@ impl Merger {
 
 /// Copies and rewrites each shard's kept ops, function and block starts into `out` (disjoint destinations, one thread
 /// per shard).
-fn copy_ops(out: &mut ModuleBuf, base: Base, shards: &[Appendix], plans: &[Plan]) {
+fn copy_ops(out: &mut ModuleBuf, base: Base, shards: &[Appendix], plans: &[Plan], flat: Option<&crate::flat::FlatOut>) {
     let op_lens: Vec<usize> = plans.iter().map(|p| p.n_ops).collect();
     let fn_lens: Vec<usize> = plans.iter().map(|p| p.n_funcs).collect();
     let bl_lens: Vec<usize> = plans.iter().map(|p| p.n_blocks).collect();
@@ -564,12 +576,17 @@ fn copy_ops(out: &mut ModuleBuf, base: Base, shards: &[Appendix], plans: &[Plan]
         split_mut(&mut out.func_first_op.as_mut_slice()[plans.first().map_or(f0, |p| p.funcs as usize)..], &fn_lens);
     let bls =
         split_mut(&mut out.block_first_op.as_mut_slice()[plans.first().map_or(b0, |p| p.blocks as usize)..], &bl_lens);
-    // The shards' source columns, as plain slices (the Metal buffers stay on this thread).
-    let srcs: Vec<(&[Op], &[u32])> = shards
+    // The shards' source columns, as plain slices (the Metal buffers stay on this thread): the module's, then the build's
+    // flat output.
+    type Cols<'s> = [(&'s [Op], &'s [u32]); 2];
+    let srcs: Vec<Cols> = shards
         .iter()
         .map(|sh| {
             let m = &sh.m;
-            (&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks])
+            [
+                (&m.ops.as_slice()[..m.n_ops], &m.block_first_op.as_slice()[..m.n_blocks]),
+                flat.map_or((&[][..], &[][..]), |f| (&f.ops[..], &f.blocks[..])),
+            ]
         })
         .collect();
     std::thread::scope(|sc| {
@@ -579,6 +596,7 @@ fn copy_ops(out: &mut ModuleBuf, base: Base, shards: &[Appendix], plans: &[Plan]
                 for sg in &plan.segs {
                     let shift = |p: u32| p.wrapping_sub(sg.ops.0).wrapping_add(sg.new_op);
                     let d = (sg.new_op - ops0) as usize;
+                    let src = src[sg.flat as usize];
                     for (k, s) in src.0[sg.ops.0 as usize..sg.ops.1 as usize].iter().enumerate() {
                         ops[d + k] = plan.op(sg, *s);
                     }

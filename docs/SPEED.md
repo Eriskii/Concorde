@@ -373,6 +373,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 - The front cannot go below about 60 ms while it is a chain of whole-graph rounds that copy everything into fresh
   memory: item 5 and a GPU-resident world are the design change.
 - Lowering cannot go below about 20 ms on the CPU (300 ms of shard work); GPU lowering (`LOWER.md`) is the design change.
+  Its first part (emission on the GPU, `LOWER.md` "Flat lowering") is built and does not win: emission is 10-15% of
+  lowering; the world queries the CPU walk still makes are the rest.
 - Exit costs 4.7 ms per GB of resident memory on a quiet machine (10 ms at load 17), more for the large-block layer's
   sparse reservations; releasing dead memory on a helper thread before the end is the only way around it without
   detaching the teardown ("Exit").

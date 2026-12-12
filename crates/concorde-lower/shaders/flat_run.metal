@@ -417,42 +417,36 @@ inline Mach mach_new(device FlOp* ops, device uint* blocks, uint4 caps, bool emi
 }
 
 // fns[f] = (first word, end word, instructions, first value-table entry); meta[f] = (bound, status, far base, steps).
-kernel void fl_count(device const uint* words [[buffer(0)]], device const uint4* fns [[buffer(1)]],
-                     device uint4* vals [[buffer(2)]], device uint* n_ops [[buffer(3)]],
-                     device uint* n_blocks [[buffer(4)]], device uint4* meta [[buffer(5)]],
-                     device atomic_uint* ctl [[buffer(6)]], constant uint& nfn [[buffer(7)]],
-                     device uint* argv [[buffer(8)]], uint gid [[thread_position_in_grid]]) {
+// One kernel for both passes (`emit` 0: count, 1: emit), so the library builds one pipeline. fns[f] = (first word,
+// end word, instructions, first value-table entry); meta[f] = (bound, status, far base, 0). The count pass writes
+// n_ops, n_blocks and meta; the emit pass reads meta, op_lo and blk_lo, writes ops and blocks, and checks the counts.
+kernel void fl_run(device const uint* words [[buffer(0)]], device const uint4* fns [[buffer(1)]],
+                   device uint4* vals [[buffer(2)]], device uint* n_ops [[buffer(3)]],
+                   device uint* n_blocks [[buffer(4)]], device uint4* meta [[buffer(5)]],
+                   device atomic_uint* ctl [[buffer(6)]], constant uint& nfn [[buffer(7)]],
+                   device uint* argv [[buffer(8)]], device FlOp* ops [[buffer(9)]],
+                   device uint* blocks [[buffer(10)]], constant uint4& caps [[buffer(11)]],
+                   device const uint* op_lo [[buffer(12)]], device const uint* blk_lo [[buffer(13)]],
+                   constant uint& emit [[buffer(14)]], uint gid [[thread_position_in_grid]]) {
     if (gid >= nfn) { return; }
     uint4 f = fns[gid];
-    Mach m = mach_new(nullptr, nullptr, uint4(0u), false, 0u, 0u, 0u, &ctl[0]);
+    uint4 mt = emit != 0u ? meta[gid] : uint4(0u);
+    if (emit != 0u && mt.y != ST_OK) { return; }
+    Mach m = emit != 0u ? mach_new(ops, blocks, caps, true, op_lo[gid], blk_lo[gid], mt.z, &ctl[0])
+                        : mach_new(nullptr, nullptr, uint4(0u), false, 0u, 0u, 0u, &ctl[0]);
     if (!fuel_alive(&ctl[0])) {
         m.status = ST_FUEL;
     } else {
         run(m, words, f.x, f.y, f.z, vals + f.w, argv + gid * (2u * FL_MAX_ARGS + 2u));
     }
-    n_ops[gid] = m.status == ST_OK ? m.n_ops : 0u;
-    n_blocks[gid] = m.status == ST_OK ? m.n_blocks : 0u;
-    meta[gid] = uint4(m.bound, m.status, m.far_base, 0u);
-}
-
-kernel void fl_emit(device const uint* words [[buffer(0)]], device const uint4* fns [[buffer(1)]],
-                    device uint4* vals [[buffer(2)]], device const uint* op_lo [[buffer(3)]],
-                    device const uint* blk_lo [[buffer(4)]], device uint4* meta [[buffer(5)]],
-                    device atomic_uint* ctl [[buffer(6)]], constant uint& nfn [[buffer(7)]],
-                    device uint* argv [[buffer(8)]], device FlOp* ops [[buffer(9)]],
-                    device uint* blocks [[buffer(10)]], constant uint4& caps [[buffer(11)]],
-                    device const uint* n_ops [[buffer(12)]], device const uint* n_blocks [[buffer(13)]],
-                    uint gid [[thread_position_in_grid]]) {
-    if (gid >= nfn) { return; }
-    uint4 mt = meta[gid];
-    if (mt.y != ST_OK) { return; }
-    uint4 f = fns[gid];
-    Mach m = mach_new(ops, blocks, caps, true, op_lo[gid], blk_lo[gid], mt.z, &ctl[0]);
-    if (!fuel_alive(&ctl[0])) {
-        m.status = ST_FUEL;
+    if (emit == 0u) {
+        n_ops[gid] = m.status == ST_OK ? m.n_ops : 0u;
+        n_blocks[gid] = m.status == ST_OK ? m.n_blocks : 0u;
+        meta[gid] = uint4(m.bound, m.status, m.far_base, 0u);
     } else {
-        run(m, words, f.x, f.y, f.z, vals + f.w, argv + gid * (2u * FL_MAX_ARGS + 2u));
+        if (m.status == ST_OK && (m.n_ops != n_ops[gid] || m.n_blocks != n_blocks[gid])) {
+            m.status = ST_COUNT_MISMATCH;
+        }
+        meta[gid] = uint4(mt.x, m.status, mt.z, 0u);
     }
-    if (m.status == ST_OK && (m.n_ops != n_ops[gid] || m.n_blocks != n_blocks[gid])) { m.status = ST_COUNT_MISMATCH; }
-    meta[gid] = uint4(mt.x, m.status, mt.z, 0u);
 }

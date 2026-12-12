@@ -175,3 +175,97 @@ impl Fb<'_, '_, '_> {
         Ok(())
     }
 }
+
+impl Fb<'_, '_, '_> {
+    /// `Fx::loop_expr` for `loop` and `while` (`for` stops the walk).
+    pub(super) fn loop_expr(&mut self, n: u32) -> B<u32> {
+        let t = self.nty(n)?;
+        let (dst, l) = self.result_dst(t)?;
+        let tb = self.tb;
+        let all: Vec<u32> = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).collect();
+        let label =
+            if self.fl(n) & k::F_LABEL != 0 { tb.body.payload[*all.first().ok_or(bail!())? as usize] } else { NONE };
+        let kids: Vec<u32> = all.into_iter().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+        let (head, done) = (self.new_block()?, self.new_block()?);
+        if self.nk(n) == k::E_LOOP {
+            self.loops.push((label, done, Some(head), dst));
+            self.enter(head)?;
+            self.expr_into(*kids.first().ok_or(bail!())?, NONE)?;
+            self.goto(head)?;
+        } else {
+            self.loops.push((label, done, Some(head), NONE));
+            self.enter(head)?;
+            let body = self.new_block()?;
+            self.cond_jump(*kids.first().ok_or(bail!())?, body, done)?;
+            self.place(body)?;
+            self.expr_into(*kids.get(1).ok_or(bail!())?, NONE)?;
+            self.goto(head)?;
+        }
+        self.loops.pop();
+        self.place(done)?;
+        self.finish_result(dst, l)
+    }
+
+    /// The loop a `break` or `continue` leaves (`Fx::find_loop`): the labeled one, else the innermost.
+    fn find_loop(&self, n: u32) -> B<usize> {
+        let labeled = self.fl(n) & k::F_LABEL != 0;
+        let label = if labeled { self.tb.body.payload[self.kid(n, 0)? as usize] } else { NONE };
+        (0..self.loops.len())
+            .rev()
+            .find(|&i| if labeled { self.loops[i].0 == label } else { self.loops[i].2.is_some() })
+            .ok_or(bail!())
+    }
+
+    pub(super) fn break_expr(&mut self, n: u32) -> B<u32> {
+        let li = self.find_loop(n)?;
+        if self.fl(n) & k::F_HAS_VALUE != 0 {
+            let tb = self.tb;
+            let v = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).last().ok_or(bail!())?;
+            self.expr_into(v, self.loops[li].3)?;
+        }
+        self.goto(self.loops[li].1)?;
+        self.ins(op::ZST, &[], 0)
+    }
+
+    pub(super) fn continue_expr(&mut self, n: u32) -> B<u32> {
+        let li = self.find_loop(n)?;
+        let cont = self.loops[li].2.ok_or(bail!())?;
+        self.goto(cont)?;
+        self.ins(op::ZST, &[], 0)
+    }
+
+    pub(super) fn return_expr(&mut self, n: u32) -> B<u32> {
+        let v = if self.fl(n) & k::F_HAS_VALUE != 0 {
+            let c = self.kid(n, 0)?;
+            Some(self.expr_t(c)?)
+        } else {
+            None
+        };
+        self.emit_return(v)?;
+        self.ins(op::ZST, &[], 0)
+    }
+
+    /// `Fx::assign` to a plain place (a destructuring assignment, or one that drops the old value, stops the walk).
+    pub(super) fn assign(&mut self, n: u32) -> B<u32> {
+        let (lhs, rhs) = (self.kid(n, 0)?, self.kid(n, 1)?);
+        if self.is_assignee_pattern(lhs) {
+            return Err(bail!());
+        }
+        let v = self.expr_t(rhs)?;
+        let l = self.tl(v.t)?;
+        let pl = self.place_adj(lhs)?;
+        if self.cx.needs_drop(pl.t) {
+            return Err(bail!());
+        }
+        self.ins(op::STORE_V, &[pl.i, v.i, l.size], 32)?;
+        self.ins(op::ZST, &[], 0)
+    }
+
+    fn is_assignee_pattern(&self, lhs: u32) -> bool {
+        match self.nk(lhs) {
+            k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL | k::E_INFER => true,
+            k::E_PAREN => self.kid(lhs, 0).is_ok_and(|c| self.is_assignee_pattern(c)),
+            _ => false,
+        }
+    }
+}

@@ -278,8 +278,56 @@ impl Fb<'_, '_, '_> {
             k::E_CAST => self.cast(n),
             k::E_REF => self.ref_expr(n),
             k::E_IF => self.if_expr(n),
+            k::E_LOOP | k::E_WHILE => self.loop_expr(n),
+            k::E_RETURN => self.return_expr(n),
+            k::E_BREAK => self.break_expr(n),
+            k::E_CONTINUE => self.continue_expr(n),
+            k::E_ASSIGN => self.assign(n),
+            k::E_ASSIGN_OP => self.assign_op(n),
+            k::E_TUPLE => self.tuple_expr(n),
+            k::E_ARRAY => self.array_expr(n),
             _ => Err(bail!()),
         }
+    }
+
+    /// `Fx::place_adj`: the place of `n` with its adjustments (a temporary for a value).
+    pub(super) fn place_adj(&mut self, n: u32) -> B<Sv> {
+        let st = self.adjusted(n)?;
+        self.make_place(st)
+    }
+
+    fn tuple_expr(&mut self, n: u32) -> B<u32> {
+        let t = self.nty(n)?;
+        let l = self.tl(t)?;
+        let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
+        let tb = self.tb;
+        for (i, c) in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).enumerate() {
+            let v = self.expr_t(c)?;
+            let off = self.field_off_static(t, 0, i as u32)?;
+            let fp = self.ins(op::FIELD, &[p, off, 0], 0)?;
+            let fl = self.tl(v.t)?;
+            self.ins(op::STORE_V, &[fp, v.i, fl.size], 32)?;
+        }
+        self.ins(op::LOAD_V, &[p, l.size, l.sc], 32)
+    }
+
+    fn array_expr(&mut self, n: u32) -> B<u32> {
+        let t = self.nty(n)?;
+        let l = self.tl(t)?;
+        let e = self.cx.ent(t);
+        let c = self.cx.list(e[2]);
+        if c.len() < 4 || c[0] != concorde_ty::consts::ck::VALUE {
+            return Err(bail!());
+        }
+        let el = self.tl(e[1])?;
+        let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
+        let tb = self.tb;
+        for (i, c) in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).enumerate() {
+            let v = self.expr_t(c)?;
+            let fp = self.ins(op::FIELD, &[p, i as u32 * el.size, 0], 0)?;
+            self.ins(op::STORE_V, &[fp, v.i, el.size], 32)?;
+        }
+        self.ins(op::LOAD_V, &[p, l.size, l.sc], 32)
     }
 
     fn lit(&mut self, n: u32) -> B<u32> {
@@ -306,6 +354,20 @@ impl Fb<'_, '_, '_> {
                 }
                 let f = f64::from_bits(val);
                 if sc == TY_F32 as u32 { (f as f32).to_bits() as u64 } else { f.to_bits() }
+            }
+            lit::STR | lit::BYTESTR | lit::CSTR => {
+                let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);
+                let mut bytes = self.tb.body.lits.get(off..off + len).ok_or(bail!())?.to_vec();
+                if class == lit::CSTR {
+                    bytes.push(0);
+                }
+                let ro = self.cx.rodata(self.m, &bytes);
+                let p = self.ins(op::GADDR, &[ro, 1], 16)?;
+                if class == lit::BYTESTR {
+                    return Ok(p);
+                }
+                let l = self.konst(TY_I64, bytes.len() as u64)?;
+                return self.ins(op::FAT, &[p, l], 72);
             }
             _ => return Err(bail!()),
         };

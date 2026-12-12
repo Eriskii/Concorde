@@ -1,6 +1,6 @@
-//! Flat emission on Metal (`shaders/flat.metal`, the twin's kernel): one thread per function counts, a scan gives each
-//! its output range, and the same thread emits. Two command buffers per batch, count and emit; the counts are read back
-//! between them (to size the output) and scanned here.
+//! Flat emission on Metal (`shaders/flat*.metal`, the twin's kernel, `fl_run`): one thread per function counts, a scan
+//! gives each its output range, and the same thread emits. Two command buffers per batch, count and emit; the counts
+//! are read back between them (to size the output) and scanned here.
 //!
 //! Fuel (`concorde_gpu::safety`): a thread takes one step per loop iteration (instructions, parameters, arguments), at
 //! most two per program word; the walk keeps a function within `MAX_FN_WORDS`, so a thread's cap is
@@ -15,7 +15,7 @@ use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, safety};
 
 const SHADER: &str = include_str!("../../shaders/flat.metal");
 const SHADER_RUN: &str = include_str!("../../shaders/flat_run.metal");
-const KERNELS: &[&str] = &["fl_count", "fl_emit"];
+const KERNELS: &[&str] = &["fl_run"];
 
 /// A thread's cap in steps, and its free steps (beyond them it prepays from the pool).
 pub const FUEL_CAP: u32 = 2 * MAX_FN_WORDS;
@@ -195,24 +195,35 @@ pub fn run_batch_pool(
     let argv: GpuBuffer<u32> = ctx.alloc_buffer(n * ARGV)?;
     let ctl = ctx.upload_slice(&[pool_steps.unwrap_or(pool(words.len())), 0, 0, 0])?;
     let nfn = n as u32;
-    let tg = 64;
-    // Count.
-    let b = ctx.begin_batch()?;
-    b.bind_pipeline(ctx.pipeline("fl_count"));
-    b.set_buffer(0, &words_b);
-    b.set_buffer(1, &fns_b);
-    b.set_buffer(2, &vals_b);
-    b.set_buffer(3, &n_ops);
-    b.set_buffer(4, &n_blocks);
-    b.set_buffer(5, &meta);
-    b.set_buffer(6, &ctl);
-    b.set_bytes(7, &nfn);
-    b.set_buffer(8, &argv);
-    b.dispatch_threads(n, tg);
-    let mut gpu_ms = b.commit_and_wait()?;
-    // The scan of the counts (on this thread: the counts are read back anyway, to size the output).
+    // The count pass's output buffers and the emit pass's inputs; the count binds placeholders for the latter.
     let mut op_lo: GpuBuffer<u32> = ctx.alloc_buffer(n)?;
     let mut blk_lo: GpuBuffer<u32> = ctx.alloc_buffer(n)?;
+    let none_ops: GpuBuffer<Op> = ctx.alloc_buffer(1)?;
+    let none_u32: GpuBuffer<u32> = ctx.alloc_buffer(1)?;
+    type Lo = GpuBuffer<u32>;
+    let pass = |ops: &GpuBuffer<Op>, blocks: &Lo, lo: (&Lo, &Lo), caps: [u32; 4], emit: u32| -> Result<f64, String> {
+        let b = ctx.begin_batch()?;
+        b.bind_pipeline(ctx.pipeline("fl_run"));
+        b.set_buffer(0, &words_b);
+        b.set_buffer(1, &fns_b);
+        b.set_buffer(2, &vals_b);
+        b.set_buffer(3, &n_ops);
+        b.set_buffer(4, &n_blocks);
+        b.set_buffer(5, &meta);
+        b.set_buffer(6, &ctl);
+        b.set_bytes(7, &nfn);
+        b.set_buffer(8, &argv);
+        b.set_buffer(9, ops);
+        b.set_buffer(10, blocks);
+        b.set_bytes(11, &caps);
+        b.set_buffer(12, lo.0);
+        b.set_buffer(13, lo.1);
+        b.set_bytes(14, &emit);
+        b.dispatch_threads(n, 64);
+        b.commit_and_wait()
+    };
+    let mut gpu_ms = pass(&none_ops, &none_u32, (&op_lo, &blk_lo), [0; 4], 0)?;
+    // The scan of the counts (on this thread: the counts are read back anyway, to size the output).
     let (mut o, mut bk) = base;
     for (i, (&c, &cb)) in n_ops.as_slice().iter().zip(n_blocks.as_slice()).enumerate() {
         op_lo.as_mut_slice()[i] = o;
@@ -221,29 +232,10 @@ pub fn run_batch_pool(
         bk += cb;
     }
     let (tot_ops, tot_blocks) = ((o - base.0) as usize, (bk - base.1) as usize);
-    // Emit.
     let ops: GpuBuffer<Op> = ctx.alloc_buffer(tot_ops.max(1))?;
     let mut blocks: GpuBuffer<u32> = ctx.alloc_buffer(tot_blocks.max(1))?;
     blocks.as_mut_slice().fill(NONE);
-    let caps = [base.0, base.1, tot_ops as u32, tot_blocks as u32];
-    let b = ctx.begin_batch()?;
-    b.bind_pipeline(ctx.pipeline("fl_emit"));
-    b.set_buffer(0, &words_b);
-    b.set_buffer(1, &fns_b);
-    b.set_buffer(2, &vals_b);
-    b.set_buffer(3, &op_lo);
-    b.set_buffer(4, &blk_lo);
-    b.set_buffer(5, &meta);
-    b.set_buffer(6, &ctl);
-    b.set_bytes(7, &nfn);
-    b.set_buffer(8, &argv);
-    b.set_buffer(9, &ops);
-    b.set_buffer(10, &blocks);
-    b.set_bytes(11, &caps);
-    b.set_buffer(12, &n_ops);
-    b.set_buffer(13, &n_blocks);
-    b.dispatch_threads(n, tg);
-    gpu_ms += b.commit_and_wait()?;
+    gpu_ms += pass(&ops, &blocks, (&op_lo, &blk_lo), [base.0, base.1, tot_ops as u32, tot_blocks as u32], 1)?;
     if ctl.as_slice()[0] == 0 {
         return Err("flat lowering on the GPU ran out of fuel".into());
     }

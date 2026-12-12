@@ -259,6 +259,41 @@ impl Fb<'_, '_, '_> {
         Ok(d)
     }
 
+    /// `Fx::assign_op` on scalars (an overloaded one stops the walk).
+    pub(super) fn assign_op(&mut self, n: u32) -> B<u32> {
+        let opr = self.fl(n) & k::F_OP_MASK;
+        let (a, b) = (self.kid(n, 0)?, self.kid(n, 1)?);
+        let lt = self.ety(a)?;
+        let rt = self.ety(b)?;
+        if !(self.is_scalar_ty(lt) && self.is_scalar_ty(rt)) {
+            return Err(bail!());
+        }
+        let rv = self.expr_t(b)?;
+        let sty = self.tl(lt)?.sc;
+        if sty == NO_SC {
+            return Err(bail!());
+        }
+        let rty = self.tl(rt)?.sc;
+        if rty == NO_SC {
+            return Err(bail!());
+        }
+        let r = self.sc(rv.i, rty)?;
+        let pl = self.place_adj(a)?;
+        let l = self.ld(pl.i, sty as u8)?;
+        let d = self.arith(opr, lt, l, rt, r)?;
+        let ty = self.result_sc(lt)?;
+        self.st(pl.i, ty, d)?;
+        self.ins(op::ZST, &[], 0)
+    }
+
+    /// The IR type of `arith`'s result for a left operand of type `lt`.
+    fn result_sc(&mut self, lt: u32) -> B<u8> {
+        if let Some(f) = self.tfloat(lt) {
+            return Ok(f);
+        }
+        Ok(self.tint(lt).ok_or(bail!())?.0)
+    }
+
     /// `a && b`, `a || b`: the right side only when it decides.
     fn short_circuit(&mut self, is_and: bool, l: u32, r: u32) -> B<u32> {
         let res = self.tmp(TY_I8)?;

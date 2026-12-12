@@ -217,7 +217,7 @@ fn library_compiles_cold_in_under_a_second() {
     let salt = format!("t{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     ctx.set_source_salt(Some(salt));
     gpu::register(&mut ctx).unwrap();
-    ctx.prewarm(&["fl_count", "fl_emit"]).unwrap();
+    ctx.prewarm(&["fl_run"]).unwrap();
     println!("{}", ctx.report());
     for lib in ctx.libraries().iter().filter(|l| l.label.starts_with("concorde-lower/")) {
         assert!(lib.total_ms() < 1000.0, "{} took {:.0} ms", lib.label, lib.total_ms());

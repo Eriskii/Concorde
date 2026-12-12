@@ -115,6 +115,8 @@ pub struct Fb<'w, 'c, 'a> {
     pub caller_loc: Option<u32>,
     /// A const or static initializer (`Fx::promote`).
     pub promote: bool,
+    /// The loops around the code being walked (`Fx::loops`): label, break block, continue block, result object.
+    pub loops: Vec<(u32, u32, Option<u32>, u32)>,
 }
 
 /// The node kinds the walk may meet: a body with any other stops it before its first query (most bodies the walk
@@ -155,6 +157,15 @@ const KINDS: [u64; 3] = {
         k::E_TUPLE_FIELD,
         k::E_IF,
         k::E_REF,
+        k::E_RETURN,
+        k::E_LOOP,
+        k::E_WHILE,
+        k::E_BREAK,
+        k::E_CONTINUE,
+        k::E_ASSIGN,
+        k::E_ASSIGN_OP,
+        k::E_TUPLE,
+        k::E_ARRAY,
     ];
     let mut i = 0;
     while i < ks.len() {
@@ -283,6 +294,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             panics: vec![],
             caller_loc: None,
             promote: false,
+            loops: vec![],
         };
         fb.callees_covered()?;
         fb.lower_item(key.def)

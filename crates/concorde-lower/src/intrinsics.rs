@@ -76,6 +76,24 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(vals.first().map(|x| x.0).unwrap_or(V::Zst))
             }
+            // `as` without its range checks: the same instructions saturate, which is one of the allowed results.
+            "float_to_int_unchecked" => {
+                let (v, t) = vals[0];
+                if self.is_f16(t) { self.cast_f16(v, t, ret) } else { self.num_cast(v, t, ret) }
+            }
+            // The algebraic float operations may be reassociated by an optimizer; unoptimized, they are the plain ones.
+            "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic" => {
+                let op = match &name[..4] {
+                    "fadd" => concorde_check::ast::k::B_ADD,
+                    "fsub" => concorde_check::ast::k::B_SUB,
+                    "fmul" => concorde_check::ast::k::B_MUL,
+                    "fdiv" => concorde_check::ast::k::B_DIV,
+                    _ => concorde_check::ast::k::B_REM,
+                };
+                let (t, f) = (vals[0].1, self.tl(vals[0].1)?.sc.ok_or("float operand")?);
+                let (a, b) = (self.sc(vals[0].0, f)?, self.sc(vals[1].0, f)?);
+                self.arith(op, t, a, t, b)
+            }
             "transmute" | "transmute_unchecked" => {
                 let (v, t) = vals[0];
                 let stl = self.tl(t)?;

@@ -231,9 +231,9 @@ impl Fx<'_, '_, '_> {
             "discriminant_value" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("discriminant_value")?;
                 let d = sc(self, 0)?;
-                let s = self.discr_value(Pl { b: Base::Ptr(d), off: 0, meta: None }, pt)?;
+                let (s, sty) = self.discr_value(Pl { b: Base::Ptr(d), off: 0, meta: None }, pt)?;
                 let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
-                Ok(V::Sc(self.int_conv(s, TY_I64, ty, false), ty))
+                Ok(V::Sc(self.int_conv(s, sty, ty, false), ty))
             }
             "ptr_metadata" => {
                 if rtl.size == 0 {

@@ -10,7 +10,29 @@ enum Wide {
     C,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(u128)]
+enum Big {
+    A = 1 << 64,
+    B = 5,
+    C = (1 << 64) + 5,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(i128)]
+enum Signed {
+    X(u8) = -1,
+    Y = 1 << 70,
+}
+
 fn main() {
+    for e in [Big::A, Big::B, Big::C] {
+        let e = bb(e);
+        println!("{:?} {} {}", e, e as u128, matches!(e, Big::C));
+    }
+    for s in [Signed::X(3), Signed::Y] {
+        println!("{:?}", bb(s));
+    }
     for v in [1u128, 1 << 64, (1 << 64) + 3, 1 << 100, u128::MAX] {
         let n = NonZero::new(bb(v));
         let m: Option<NonZero<i128>> = NonZero::new(bb(v as i128));

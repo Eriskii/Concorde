@@ -63,6 +63,23 @@ impl Fx<'_, '_, '_> {
         let raw = self.ld(pl.at(toff), ir);
         let t64 = self.zext64(raw, ir);
         match *tag_encoding {
+            TagEncoding::Direct if ir == TY_I128 => {
+                // A 128-bit tag (`repr(u128)`): compared at its width.
+                let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("tagged non-ADT".into()) };
+                let res = self.tmp(TY_I64);
+                let done = self.b.new_block();
+                for (i, &d) in adt.discrs.iter().enumerate() {
+                    let next = self.b.new_block();
+                    let cd = self.konst128(d);
+                    self.b.jmp_cmp(OP_JMP_NE, TY_I128, raw, cd, next);
+                    let ci = self.konst(TY_I64, i as u64);
+                    self.b.copy(TY_I64, res, ci);
+                    self.goto(done);
+                    self.b.place(next);
+                }
+                self.enter(done);
+                Ok(res)
+            }
             TagEncoding::Direct => {
                 let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("tagged non-ADT".into()) };
                 let sz = tsize(ir) as u64 * 8;
@@ -134,6 +151,11 @@ impl Fx<'_, '_, '_> {
         let val = match *tag_encoding {
             TagEncoding::Direct => {
                 let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("tagged non-ADT".into()) };
+                if ir == TY_I128 {
+                    let c = self.konst128(adt.discrs[vi]);
+                    self.st(pl.at(toff), ir, c);
+                    return Ok(());
+                }
                 adt.discrs[vi] as u64
             }
             TagEncoding::Niche { untagged_variant, niche_variants: (lo, _), niche_start } => {

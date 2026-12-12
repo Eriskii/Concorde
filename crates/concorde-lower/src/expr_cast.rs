@@ -164,8 +164,8 @@ impl Fx<'_, '_, '_> {
             let (ty, _) = self.tint(tt).ok_or("enum cast target")?;
             let tl = self.tl(st)?;
             let pl = self.v_place(v, &tl);
-            let d = self.discr_value(pl, st)?;
-            return Ok(V::Sc(self.int_conv(d, TY_I64, ty, false), ty));
+            let (d, dty) = self.discr_value(pl, st)?;
+            return Ok(V::Sc(self.int_conv(d, dty, ty, false), ty));
         }
         if matches!(sk, tk::FN_DEF) {
             let p = self.fn_item_ptr(st)?;
@@ -243,37 +243,41 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// The discriminant value of the enum at `pl` as an `I64` (signed values sign-extended).
-    pub fn discr_value(&mut self, pl: Pl, t: u32) -> R<Slot> {
+    /// The discriminant value of the enum at `pl` and its IR type: `I64` (signed values sign-extended), or `I128` for a
+    /// 128-bit discriminant type (`repr(u128)`).
+    pub fn discr_value(&mut self, pl: Pl, t: u32) -> R<(Slot, u8)> {
         let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("discriminant of a non-ADT".into()) };
         let vi = self.variant_index(pl, t)?;
         let tl = self.tl(t)?;
         // The table keeps each discriminant truncated to the discriminant type (`Ordering::Less` of `repr(i8)` is
-        // 0xff): a signed type's value is sign-extended to 64 bits (`discriminant_value` is -1, `Less as i32` -1).
+        // 0xff): a signed type's value is sign-extended (`discriminant_value` is -1, `Less as i32` -1).
         let dt = adt.repr.discr_type();
+        let wide = dt.integer().size() == 16;
         let sh = 128 - 8 * dt.integer().size() as u32;
-        let val = |d: u128| -> u64 { if dt.is_signed() { (((d << sh) as i128) >> sh) as u64 } else { d as u64 } };
+        let val = |d: u128| -> u128 { if dt.is_signed() && sh > 0 { (((d << sh) as i128) >> sh) as u128 } else { d } };
+        let ty = if wide { TY_I128 } else { TY_I64 };
+        let k = |s: &mut Self, v: u128| if wide { s.konst128(v) } else { s.konst(TY_I64, v as u64) };
         if let Variants::Single { index } = tl.l.variants {
             let d = adt.discrs.get(index).copied().unwrap_or(0);
-            return Ok(self.konst(TY_I64, val(d)));
+            return Ok((k(self, val(d)), ty));
         }
         // Discriminants equal to the variant indices (no explicit ones): the index is the value.
-        if adt.discrs.iter().enumerate().all(|(i, &d)| d as i128 == i as i128) {
-            return Ok(vi);
+        if !wide && adt.discrs.iter().enumerate().all(|(i, &d)| d as i128 == i as i128) {
+            return Ok((vi, ty));
         }
         // Chain over the variants' discriminants.
-        let res = self.tmp(TY_I64);
+        let res = self.tmp(ty);
         let done = self.b.new_block();
         for (i, &d) in adt.discrs.iter().enumerate() {
             let next = self.b.new_block();
             let ci = self.konst(TY_I64, i as u64);
             self.b.jmp_cmp(OP_JMP_NE, TY_I64, vi, ci, next);
-            let cd = self.konst(TY_I64, val(d));
-            self.b.copy(TY_I64, res, cd);
+            let cd = k(self, val(d));
+            self.b.copy(ty, res, cd);
             self.goto(done);
             self.b.place(next);
         }
         self.enter(done);
-        Ok(res)
+        Ok((res, ty))
     }
 }

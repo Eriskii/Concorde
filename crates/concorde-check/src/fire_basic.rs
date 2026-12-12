@@ -174,7 +174,10 @@ impl Chk<'_> {
                     return Fire::Done;
                 }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
-                if self.heads_compatible(sa, sb) && !arr_slice {
+                // A literal's class variable (`&22` as `&dyn Foo`) is never an object type: it unsizes (below), and
+                // the object's trait decides it (`unsize_hint`) or the fallback does.
+                let lit_to_dyn = self.kind(sb) == tk::DYN && self.is_lit_var(sa);
+                if self.heads_compatible(sa, sb) && !arr_slice && !lit_to_dyn {
                     if self.is_infer(sb) {
                         // The target pointee is decided here: the next sites of this round see it, as rustc checks
                         // arguments in order.
@@ -262,7 +265,7 @@ impl Chk<'_> {
                 if unsizing && self.is_unresolved_var(sa) && self.phase == 0 {
                     return Fire::Wait;
                 }
-                if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && !self.is_infer(sa) {
+                if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa)) {
                     self.unsize_hint(bi, sa, sb);
                     self.record_adj(p.node, Adj::Unsize);
                 } else if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
@@ -287,7 +290,7 @@ impl Chk<'_> {
                 if self.is_infer(sa) && unsized_target && self.phase == 0 {
                     return Fire::Wait;
                 }
-                if !self.is_infer(sa) && self.kind(sa) != tk::DYN && self.kind(sb) == tk::DYN {
+                if (!self.is_infer(sa) || self.is_lit_var(sa)) && self.kind(sa) != tk::DYN && self.kind(sb) == tk::DYN {
                     self.unsize_hint(bi, sa, sb);
                     self.record_adj(p.node, Adj::Unsize);
                     return Fire::Done;

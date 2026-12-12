@@ -327,6 +327,47 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The data pointer and vtable of the receiver of a virtual call: a reference or raw pointer to the object, or a
+    /// smart pointer to it (`self: Box<Self>`, `Rc<Self>`, `Pin<&mut Self>`: rustc's `DispatchFromDyn` receivers), whose
+    /// one non-zero-sized field leads, field by field, to the pointer. The vtable's fn takes the data pointer in its
+    /// place (`Box<T>` and the like of a sized `T` are that pointer).
+    fn dyn_receiver(&mut self, v: V, t: u32) -> R<(Slot, Slot)> {
+        if self.cx.pointee(t).is_some() {
+            let (d, m) = self.ptr_parts(v, t)?;
+            return Ok((d, m.ok_or("virtual call on a thin pointer")?));
+        }
+        let tl = self.tl(t)?;
+        let mut p = match v {
+            V::Mem(p) => p,
+            other => {
+                let p = self.obj(tl.size, tl.align);
+                self.store_v(p, other, &tl);
+                p
+            }
+        };
+        let mut ty = t;
+        for _ in 0..16 {
+            if self.cx.is_fat(ty) {
+                return Ok(self.load_fat(p));
+            }
+            if self.cx.tkind(ty) != tk::ADT {
+                break;
+            }
+            let tys = self.field_tys(ty, 0)?;
+            let mut next = None;
+            for (i, &ft) in tys.iter().enumerate() {
+                if self.tl(ft)?.size != 0 {
+                    next = Some((i, ft));
+                    break;
+                }
+            }
+            let Some((i, ft)) = next else { break };
+            p = self.field_pl(p, ty, 0, i)?;
+            ty = ft;
+        }
+        Err(format!("virtual call on a receiver of type {} without a vtable", self.cx.show(t)))
+    }
+
     /// The function pointer in slot `slot` of the vtable at `vt`.
     pub fn vtable_fn(&mut self, vt: Slot, slot: u32) -> Slot {
         let d = self.tmp(TY_PTR);
@@ -393,8 +434,7 @@ impl Fx<'_, '_, '_> {
             }
             Instance::Virtual { slot, .. } => {
                 let (recv, rt) = *vals.first().ok_or("virtual call without a receiver")?;
-                let (d, m) = self.ptr_parts(recv, rt)?;
-                let vt = m.ok_or("virtual call on a thin pointer")?;
+                let (d, vt) = self.dyn_receiver(recv, rt)?;
                 let fp = self.vtable_fn(vt, slot);
                 let mut v2 = vals.clone();
                 v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0));

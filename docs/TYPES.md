@@ -551,6 +551,16 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    candidate without nested obligations: `<T as DiscriminantKind>::Discriminant: Hash`); a projection selected that
    way takes the bound's binding or a supertrait's (`type D: DInt<H = Self>`, `Int: BitAnd<Output = Self>`), else it
    is rigid.
+45. **A literal unsizes to `dyn`** (`fire_basic.rs`, `fire_coerce`, `is_lit_var`; 2026-12-12, "sweep"): `&22` (or
+   `*const {float}`) against `&dyn Tr` is an unsizing coercion: a literal's class variable is never an object type,
+   so the reference coercion no longer unifies it with the target (`heads_compatible` lets a variable through), and
+   the object's trait goes in as the obligation (`unsize_hint`). The unification had failed silently, so no `Unsize`
+   was recorded and the thin pointer was stored as a fat one (a garbage vtable: `let a: &dyn Foo = &22` crashed).
+46. **Solver: vtable slots by trait ref** (`solve_cpu/resolve.rs`, `vtable_slot`, `super_refs`): a supertrait named
+   with other arguments is another segment (`trait A: PartialEq<Foo> + PartialEq<Bar>`, rustc's segments are trait
+   refs), and the slot of `<dyn A as PartialEq<Bar>>::eq` is in the segment whose arguments match. The lowerer builds
+   the vtable over the same refs (`dynobj.rs`, `vtable`): each impl is resolved with the segment's arguments (they
+   were left out, so a generic supertrait's slots were null).
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

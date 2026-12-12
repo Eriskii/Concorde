@@ -5,9 +5,11 @@ The type foundation of the middle (`docs/TYPES.md`, build-order step 1): the glo
 GPU-resident counts. Regions are erased everywhere. Source: `src/` (host), `shaders/` (MSL). Tests: `tests/`.
 
 ```
-lower_headers(ctx, &TyInput) -> Lowered       T1 + predicates + T2 in one command buffer (plus continuations if the
-                                              lowering rounds have not converged); retries with doubled capacities
-Interner::{encode_types, encode_lists}        one interning round over request positions (usable by later stages)
+lower_headers(ctx, &TyInput) -> Lowered       T1 + predicates + T2 in 6 command buffers of at most 50 ms each (plus 4
+                                              more per batch if the lowering rounds have not converged; "Fuel");
+                                              retries with doubled capacities
+Interner::{encode_types, encode_lists}        one interning round over request positions (usable by later stages, in
+                                              a command buffer begun with `Interner::begin_buffer`)
 Interner::view() -> TyView                    host reader of entries and lists;  print::Printer: canonical syntax
 dump::{Dump, compare, erase_regions}          host dump in the oracle's `sigs` format and the comparison with it
 harness::World                                std graph + resolve + lower (stand-in for concorde-load / concorde-expand)
@@ -68,7 +70,7 @@ other. `wk` carries the symbol ids of the attribute names (`consts::attr::NAMES`
    parameter's copy. In a copy made for a trait ref, `Self` is the ref's self type and the trait's parameter `k` its
    argument `k`. Templates with a const argument or array length are not copied (they read the owner's const
    parameters through `find_const_param`); such a use keeps `{unsupported:default-params}`.
-4. **Rounds** (12 per command buffer): every W node whose kids are done computes its result: type requests, list
+4. **Rounds** (16 per batch, 8 per command buffer): every W node whose kids are done computes its result: type requests, list
    requests (rows of `lsc`, `kids + 8` elements per node), results applied in a separate dispatch. `out[w]` is a type
    id, a tagged const, or (trait refs) a list `[Self, args..]` (0 = error). Defaults of missing generic arguments are the
    W nodes of the default types (`Rhs = Self` takes the self type); a hop through a supertrait maps the super bound's
@@ -105,17 +107,58 @@ lists the first position of each distinct key. Inherent impls are sorted by simp
 whose header is more general, for traits with `default` items (`trait_special`): header matching only (parameters bind
 consistently), predicates are not compared, equal headers are ordered by "has `default` items" (needs T3 to be exact).
 
-## Fuel (GPU safety rule 0; `fuel.rs`, `shaders/fuel.metal`, `tests/fuel.rs`)
+## Fuel (GPU safety rule 0; `fuel.rs`, `shaders/fuel.metal`, `tests/fuel.rs`, `tests/fuel_bound.rs`)
 
-Every loop of every kernel is a *site* (`fuel::SITES`, 77 of them) that counts its steps (`FUEL_STEP`) against the
-budget of its class and leaves the loop when the budget is spent; loops bounded by a compile-time constant (or by a
-thread-local count that is) are marked `// fuel: bounded` instead, and `tests/fuel.rs` checks that every loop is one or
-the other. The fuel buffer (`Interner::fuel`, bound at buffer 30 of every kernel that loops) counts the loop exits that
-ran out (word 0) and names the largest site that did (word 1); `lower_headers` then fails with that site, never
-retries, and its tables are never used. `CONCORDE_TY_FUEL_STATS=1` builds the shaders with a per-site maximum (words
-`8 + site`), which `front_timing` prints. The budgets, against the maxima measured on the std graph with every body
-in the arena (`front_timing --bodies`, 2026-12-10; the instance sites by the twin, `inst_twin.rs`: `INST_PARAMS` 7,
-`INST_SCAN` 3, `INST_COPY` 7):
+**Steps.** Every loop of every kernel is a *site* (`fuel::SITES`, 77 of them) that counts its steps (`FUEL_STEP`)
+against the budget of its class and leaves the loop when the budget is spent; loops bounded by a compile-time constant
+(or by a thread-local count that is) are marked `// fuel: bounded` instead, and `tests/fuel.rs` checks that every loop
+is one or the other.
+
+**Time.** A site budget ends one loop, but loops nest and call helpers that loop, so alone the budgets bound a thread
+only by their product (up to 2^92 steps). So every thread of the 20 kernels that loop (`fuel::KERNELS`) starts one
+`TyFuel` (`ty_fuel_begin`: concorde-gpu's `GpuFuel` with the kernel's cap `TY_CAP_<kernel>`, no free steps, chunks of
+`TY_CHUNK` = 16) and hands it to its helpers as `thread TyFuel* fu`; every `FUEL_STEP` of every loop the thread runs
+also takes a step from it (`fuel_take`), so a thread takes at most its kernel's cap in all its loops together. Every
+step is prepaid from the pool of the command buffer (`TY_POOL` = 2^26 steps), so all the threads of one command buffer
+together take at most the pool, whatever the thread counts. A thread that runs out empties the pool: every later step
+of the buffer fails, every thread that starts later returns at once (`ty_fuel_alive`, after the kernel's bounds check
+and the "no request" defaults it writes), and the command buffers after it start with an empty pool (`ty_fuel_init`).
+A command buffer's worst case is then its looping dispatches' caps in a row at `safety::STEP_NS` plus its pool at the
+GPU's throughput (`fuel::buffer_ms` = `safety::buffer_ms(caps, 0, POOL, STEP_NS)`); `Interner::end_buffer` refuses to
+commit one over `safety::TARGET_MS` (50 ms). Non-looping kernels (scans, sorts, fills) are not in the bound.
+
+| cap | steps | kernels |
+| --- | --- | --- |
+| `FLAT` | 4,096 | `ty_insert`, `ls_insert`, `ls_assign`, `ty_attrs`, `ty_gen_info`, `ty_wscatter`, `ty_leaf_info`, `ty_inst_size`, `ty_ident_req`, `ty_step_a` |
+| `NESTED` | 16,384 | `ty_kids_count`, `ty_kids_emit`, `ty_inst_copy`, `ty_pred_count`, `ty_pred_emit`, `ix_rec`, `ix_spec` |
+| `WALK` | 65,536 | `ty_pred_flag`, `ix_flag` (`node_alive` walks to the root: as deep as legal input nests, `deep_nesting.rs`); `ty_classify` has `WALK + FLAT` |
+
+The caps and the pool are PROVISIONAL (2026-12-12): set from the sites' maxima and their nesting, not yet measured
+per kernel; `CONCORDE_TY_FUEL_STATS=1` records the most steps one thread of each kernel took and the steps each command
+buffer took from its pool (`fuel::report`, printed by `front_timing`), from which they are to be tuned. A looping
+thread takes at least one chunk (16) of the pool.
+
+**Command buffers** (`pipeline.rs`, `submit.rs`), with their worst cases at these constants (`tests/fuel.rs` checks
+them without a GPU): the preparation (8 looping dispatches, 46.1 ms); the instances and the generics stage (12, 37.5
+ms); the lowering rounds, `fuel::rounds_per_buffer()` = 8 per buffer (32, 48.0 ms); the predicates (6, 43.2 ms); the
+impl index and the count of W nodes without a result (3, 40.3 ms). A batch of `ROUNDS` = 16 rounds is 4 buffers, the
+first batch 6; `CONCORDE_TY_ROUNDS` is clamped to 64. Each buffer is committed while the one before it may still run (at
+most two in flight; they share tracked buffers, so the GPU runs them in order); the host waits for all of them after
+each batch, to decide whether the rounds have converged. Retries with doubled tables (`lower`) change only thread
+counts, which the bounds do not depend on.
+
+**The fuel buffer** (`Interner::fuel`) has a region of `fuel::REGION` words per command buffer (`fuel::REGIONS` = 64,
+command buffer `k` of a run uses region `k % 64`), bound at buffer 30 of every looping kernel at the region's offset
+(`Interner::bind_fuel`, which also counts the kernel's cap toward the buffer's bound): loop exits that ran out (word
+0), the largest site + 1 that did (1), the pool (2), the pool it started with (3), whether it started empty (4), and
+with stats the per-site maxima (from 8) and per-kernel maxima (from `fuel::W_KSTATS`). Every command buffer that runs a
+looping kernel of this crate, the interning rounds of a later stage included, begins with `Interner::begin_buffer`.
+`lower_headers` fails (`fuel::check`) when any loop ran out or any started pool is empty, naming the last site and the
+first command buffer whose pool ran out; it never retries, and its tables are never used. A GPU error after running out
+(an early return can leave a table unwritten) is reported after the fuel error.
+
+**Measured** (site budgets), against the maxima measured on the std graph with every body in the arena (`front_timing
+--bodies`, 2026-12-10; the instance sites by the twin, `inst_twin.rs`: `INST_PARAMS` 7, `INST_SCAN` 3, `INST_COPY` 7):
 
 | class | budget | measured max (site) | what one step is |
 | --- | --- | --- | --- |

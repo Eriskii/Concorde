@@ -144,6 +144,9 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
+/// Bytes of the CPU parser's buffers kept for reuse during the item rounds and the bodies, at most.
+const RECYCLE_CAP: usize = 256 << 20;
+
 /// Runs the whole front half. `t0` is the process start (for the total).
 pub fn run(opts: &Options, t0: Instant) -> Result<Front, String> {
     run_with(opts, t0, |_| ()).map(|(f, ())| f)
@@ -265,6 +268,13 @@ pub fn run_with<R: Send>(
     }
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
     drop(span);
+    // From here to the end of the bodies, the CPU parser's dropped buffers are zeroed and kept for the next parse
+    // (`concorde_cpu::recycle_start`): each round of macro outputs maps its buffers fresh otherwise, and faults them in
+    // on every parser thread at once. `CONCORDE_FRONT_RECYCLE=0` turns it off.
+    let recycle = std::env::var_os("CONCORDE_FRONT_RECYCLE").is_none_or(|v| v != "0");
+    if recycle {
+        concorde_cpu::recycle_start(RECYCLE_CAP);
+    }
     let (cols, tb) = (prefault.join(), prefault_toks.join());
     let (tw, tbytes) = tb.columns();
     let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
@@ -292,6 +302,9 @@ pub fn run_with<R: Send>(
             .then_some((ld.n_tokens / 2, ld.n_nodes * 2));
         body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?);
         tm.bodies = ms(t);
+    }
+    if recycle {
+        concorde_cpu::recycle_stop();
     }
 
     // The token columns and the sources are final: copy them into Metal buffers on worker threads while this thread

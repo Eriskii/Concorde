@@ -25,6 +25,7 @@ mod pool;
 pub mod qos;
 mod queue;
 mod raw;
+mod recycle;
 pub mod small;
 pub mod trace;
 
@@ -35,3 +36,4 @@ pub use pool::{Pool, PoolConfig, shared_pool};
 pub use qos::{Qos, lower_current_thread_priority};
 pub use queue::{Row, UnitQueue};
 pub use raw::{Owned, RawSlice};
+pub use recycle::{recycle_start, recycle_stop};

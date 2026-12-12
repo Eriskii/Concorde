@@ -847,6 +847,29 @@ rule 0 applies (a CPU twin of the per-node pass in kernel shape, the branchy cos
 
 Gates green on this round's HEAD; same front digests, executable and CONCORDE_BODY_HASH hashes throughout.
 
+## The front, eleventh round (2026-12-12)
+
+**The side job's margin.** The front's side job (from the end of the splice to the end of collect) found the item nodes
+by token (3-4 ms, one thread) and then flattened every body ahead (11-13 ms on the pool), one after the other, ending
+3-7 ms before collect. The item nodes are now found on a thread of their own beside the flattening: the job ends about
+9 ms before collect (traces), so the chain can get faster by that much before it waits for the job.
+
+**The GPU splice write (not built; estimate revised).** After the tenth round the write pass is a gather, but the GPU
+needs the walk's 656k rows (23.6 MB) in a Metal buffer, the `old` column (10 MB) back on the CPU for body preparation
+(`World::merged_old`), and the header pass's bound before the chain is encoded (today counted over the written columns).
+Costs per build: the rows copied into a buffer prefaulted during the bodies (about 0.3 ms on 16 threads), `old` written
+on the CPU (about 0.5 ms), the bound from the walk (the type paths inside header runs under body leaves), and on the GPU
+a mark of row starts, a scan and a per-node gather (2.5M threads, no loops: about 8 ms in the load model at worst, 0.5-1
+ms measured-class) as the chain's first command buffer, which delays resolve by its GPU time. Against the 2.6 ms of CPU
+writes that is about -1 to -1.5 ms. Needs `cfg_attr` attributes made splice points (rows) so runs are pure copies.
+
+**The late pieces' split by unit length (not built).** The late GPU parse is bound by its longest units; the CPU
+twin's share that balances it moved from 30% to 50% when the deferred bodies left the late set, and it moves again with
+the user's GPU load (measured: 2.1 ms of GPU at 50%, 5.7 at 30%; the CPU twin 3.4 against 2.7 ms). A split by length
+needs the GPU's cost per unit length under the current load; the early batch, parsed on the GPU during item round 0, is
+the natural calibration (its GPU time is known before the late split), but no measured model maps a piece's length to its
+deep units' GPU time yet.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

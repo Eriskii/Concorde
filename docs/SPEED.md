@@ -267,6 +267,44 @@ busiest shard. Lower at or below 30 ms wall was not reached or verifiable at thi
 alone is 42-45 ms here (an estimate for a quiet machine, scaling by t9's round 0, 13.8 ms mean against 16-18 now: 31-34).
 What is left: the free round's imbalance (5-9 ms), the work itself (round 0: 12-14 ms a shard quiet), and 9 barriers.
 
+### Lowering without rounds (2026-12-12, load 8-9)
+
+The rounds (above) waited at 9 barriers for the slowest shard (std hello at main: shards 42.8 ms against a 21.6 ms mean
+shard), and the merge planned the shards one after another once all were done. Now (`shards.rs`, `shards/claim.rs`,
+`merge.rs`, `merge_data.rs`; docs/LOWER.md, "Everything, once, without rounds"):
+
+- **Claims instead of deals.** The first shard to need an instance claims it in a shared set keyed by canonical form
+  and lowers it soon after (its own claims last first, while the caller's caches are warm); every other shard only
+  declares it. No function is lowered twice (730 before); std hello claims 21.7k instances.
+- **Taking work.** A shard with nothing left takes another's last root block (roots are queued in blocks of 16), else
+  its oldest claim; idle shards sleep until work is queued. About 300 root blocks and 700 claims move per build, and
+  all 16 shards end within 0.1-0.4 ms of each other (they also absorb the P/E core difference, which fixed deals did
+  not).
+- **The merge places by key.** Since which shard lowered what depends on timing, functions are laid out by what they
+  are (base, roots in order, claims by canonical form) and data items by content, def or owning function
+  (`merge_data.rs`). The executable is the same for any shard count above one and any thread count. Against the
+  rounds, every function's ops are the same (by name, op codes, types and flags); rodata, data and relocations shrink
+  by 30-40% (the shards' copies are merged).
+- **The merge, faster** (SPEED item 10 by another road): the claims are put in order beside the work by the thread
+  that waits for it, the shards hash their data items as they finish, the data is laid out while one thread per shard
+  copies its ops, then each points its data addresses; the logs, claims and base copy are freed on the background
+  thread. Merge 4.7 -> 2.5 ms (order 0.5, places 0.3, data and ops 1.4, keys 0.2).
+
+Interleaved runs, std hello, main (b73935c) against this, medians of 15 (load 9.0-9.2):
+
+| | main | no rounds |
+|---|---|---|
+| lower | 49.8 (min 42.6) | 36.0 (min 32.9) |
+| of which shards | 42.8 | 31.8 |
+| of which merge | 4.7 | 2.5 |
+| total | 251.4 (min 230.4) | 235.6 (min 220.9) |
+
+and per stage over 21 runs at load 8.6-9.5: lower 44.7 -> 32.8, total 234.7 -> 223.3, every other stage within noise.
+What is left in lowering (one traced run, 31.6 ms): 1.3 ms before the shards start (partition 0.5, shard setup 0.5),
+25 ms of work on 16 threads (busy throughout: about 400 ms of CPU against the rounds' 350, the price of all 16 running
+at once on 6 P and 12 E cores), 0.2 ms keys, 0.5 order, 2.0 merge write, 0.4 replay, 0.7-1.4 the entry wrapper
+(`build_entry`, on the merged module; its cost was there before).
+
 ## The plan: under 51 ms
 
 ### The floor of the current design
@@ -328,9 +366,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    then compete with the check workers for cores).
 4. **Lowering in deduplicated rounds and without phase A** (done, above: every function once, phase A replaced by a
    replay of per-function reference logs that reproduces phase A's reached set and static order exactly). The wall
-   time did not drop yet: the round barriers cost the imbalance of each round (round 0 alone is 15-22 ms against a
-   12-16 ms mean), and dealt instances find cold caches. The bound sum/16 is 21-24 ms; the parts listed above are
-   what stands between.
+   time did not drop then: the round barriers cost the imbalance of each round. Done since (2026-12-12, "Lowering
+   without rounds"): no rounds, instances claimed by the first shard to need them, idle shards take work from the
+   others, and a merge that places everything by key: lower 49.8 -> 36.0 ms median at load 9.
 5. **Memory: one arena, no copies, no upper bounds.** (Partly done, see "Memory": the process allocator, adapt without
    the copy, flat interner copies: std hello 430 -> 329 ms under load 5.) 160k page faults, 1.0-1.5 s of system time,
    24 ms of teardown.
@@ -364,7 +402,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    step" below). Eighth round: its page faults (rooms, recycled parser buffers) and the late pieces' split, 45.3 ->
    38.7 ms under load ("The front, eighth round").
 10. **Small, mine:** session fill as `Arc`s made by the importer (4 ms), moving bodies into typed results (4 ms), the
-    merge writing each shard's ops as soon as it is planned (3 ms), codegen of each shard as it is merged (5 ms).
+    merge writing each shard's ops as soon as it is planned (3 ms; done another way 2026-12-12: the merge is 2.5 ms,
+    its ops copied on a thread per shard beside the data layout, "Lowering without rounds"), codegen of each shard as
+    it is merged (5 ms).
 
 ### What cannot go below what, without a design change
 

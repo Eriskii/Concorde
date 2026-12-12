@@ -445,6 +445,8 @@ impl Fb<'_, '_, '_> {
     fn promoted_place(&mut self, v: Sv) -> B<Sv> {
         let l = self.tl(v.t)?;
         let off = self.m.add_data(&vec![0u8; l.size.max(1) as usize], l.align.max(1) as usize);
+        let f = self.cx.cur_fn;
+        self.cx.log_item(off, l.size.max(1) as usize, l.align.max(1) as usize, crate::merge::ik::OWNED, f);
         let p = self.ins(op::GADDR, &[off, 0], 16)?;
         let pl = self.ins(op::DEREF, &[p, 0], 0)?;
         self.ins(op::STORE_V, &[pl, v.i, l.size], 32)?;

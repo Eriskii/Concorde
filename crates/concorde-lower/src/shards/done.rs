@@ -1,0 +1,367 @@
+//! The end of sharded lowering (`shards.rs`): each shard's module and records handed to the merge (`Shard::finish`),
+//! then the merge itself, the replay of what `main` reaches and the counts (`merged`).
+
+use super::*;
+
+/// What a shard hands back when no work is left.
+pub(super) struct Out {
+    app: Appendix,
+    st: Stats,
+    /// Names and user flags of the shard's new functions, by shard function id.
+    names: Names,
+    refs: Refs,
+    /// Each static the shard referenced, with the shard's function id of its initializer.
+    inits: Vec<(u32, u32)>,
+    base_roots: Vec<(u32, u32)>,
+    ms: f64,
+    counts: [usize; 3],
+    /// What of the shard's context is dead once it finished and big enough to free (`Grave`).
+    grave: Grave,
+    /// `CONCORDE_FLAT=check`: what the comparison found.
+    flat_check: Option<crate::flat::CheckStats>,
+}
+
+/// The large owned parts of a finished shard's context, freed on a thread of their own after the merge: its interner
+/// copy and its const evaluator's scratch (8 MiB interpreter stacks, scratch modules). The rest of the context is left
+/// to the process's end. Freeing these before the exit takes them out of the kernel's teardown (docs/SPEED.md, "Exit").
+/// Held only to be freed.
+#[allow(dead_code)]
+struct Grave {
+    tcx: Tcx,
+    ceval: crate::ceval::Scratch,
+}
+
+/// The shards' graves, modules, reference logs and counts once merged, the claims and the base's copy, sent to the
+/// thread that frees them.
+#[allow(dead_code)]
+struct Dead(Vec<Grave>, Vec<Appendix>, Vec<Refs>, Vec<Stats>, Pool, ClaimOrder, ModuleBuf);
+
+// SAFETY: plain memory and Metal buffers (whose release is thread-safe) that nothing references any more: the merge
+// copied what it needed from the modules, and the graves were taken out of contexts that are never used again.
+unsafe impl Send for Dead {}
+
+// SAFETY: as for `Job`: the module and everything else in it belong to this shard alone.
+unsafe impl Send for Out {}
+
+impl Shard<'_> {
+    /// The shard's module and what the merge and the replay need: the functions it lowered in the order of their ops,
+    /// those it only declared, each with what it is, and its data items.
+    pub(super) fn finish(mut self, placed: Vec<crate::flat::Placed>, bound: u64) -> R<Out> {
+        let _span = trace::span_with(|| format!("lower: shard {} keys", self.index));
+        self.place_flat(placed, bound)?;
+        let flat_check = self.dr.flat.as_ref().map(|f| f.check.clone());
+        let (base, mut st) = (self.base, std::mem::take(&mut self.st));
+        let (cx, m) = (&self.cx, &self.m);
+        let inits: Vec<(u32, u32)> = cx
+            .static_list
+            .iter()
+            .filter_map(|&(def, _, _)| Some((def, cx.fids.get(&Key::item(def, vec![]))?.0)))
+            .collect();
+        let mut lowered = vec![false; m.n_funcs];
+        for sp in &st.spans {
+            lowered[sp.fid as usize] = true;
+        }
+        // What each new function is: an instance the shard claimed or took (by claim), a root, or one it lowered itself
+        // for want of a canonical form.
+        let owners = cx.owners.map(|o| o.0);
+        let mut ident = vec![Ident::Local; m.n_funcs - base.funcs];
+        let (mut names, mut decl) = (vec![], vec![]);
+        for (k, f) in cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
+            let root =
+                (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(&k.def))).flatten();
+            let id = match (self.of.get(&f.0), root) {
+                (Some(&g), _) => Ident::Claim(g),
+                (None, Some(&i)) => Ident::Root(i),
+                (None, None) => Ident::Local,
+            };
+            ident[f.0 as usize - base.funcs] = id;
+            if lowered[f.0 as usize] {
+                names.push((f.0, what_of(cx, k), is_user(cx, k)));
+            } else {
+                decl.push((f.0, id));
+            }
+        }
+        let funcs: Vec<FnRec> = st
+            .spans
+            .iter()
+            .map(|sp| FnRec {
+                fid: sp.fid,
+                ops: sp.ops,
+                blocks: sp.blocks,
+                flat: sp.flat,
+                ident: if (sp.fid as usize) < base.funcs { Ident::Base } else { ident[sp.fid as usize - base.funcs] },
+            })
+            .collect();
+        if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
+            eprintln!(
+                "[shard {}] lowered {} functions ({} ops, {} stubs, {} panics, {} without a canonical form) in {:.1} ms; \
+                 claimed {}, took {} claims and {} root blocks from other shards",
+                self.index,
+                st.spans.len(),
+                m.n_ops - base.ops,
+                st.stubs.len(),
+                st.stubs.iter().filter(|s| s.reason.starts_with("lowerer panicked")).count(),
+                funcs.iter().filter(|f| f.ident == Ident::Local).count(),
+                self.ms,
+                self.counts[0],
+                self.counts[1],
+                self.counts[2],
+            );
+        }
+        let refs = self.cx.refs.take().map(|r| *r).unwrap_or_default();
+        st.stages.clear();
+        let (ms, counts, base_roots) = (self.ms, self.counts, std::mem::take(&mut self.base_roots));
+        let Shard { mut cx, m, .. } = self;
+        let items = std::mem::take(&mut cx.items);
+        let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let grave =
+            Grave { tcx: std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare), ceval: std::mem::take(&mut cx.ceval) };
+        // The process ends soon: freeing the rest of the shard's caches would only cost time.
+        std::mem::forget(cx);
+        let prep = crate::merge_data::prepare(&m, &base, &items)?;
+        let app = Appendix { m, funcs, decl, items, prep };
+        Ok(Out { app, st, names, refs, inits, base_roots, ms, counts, grave, flat_check })
+    }
+
+    /// Points the records of the shard's flat functions at where the emitter put them (`placed`, in the order the shard
+    /// walked them).
+    fn place_flat(&mut self, placed: Vec<crate::flat::Placed>, bound: u64) -> R<()> {
+        let mut it = placed.into_iter();
+        for sp in self.st.spans.iter_mut().filter(|sp| sp.flat) {
+            let (fid, ops, blocks) = it.next().ok_or("flat lowering: a function the shard walked was not emitted")?;
+            if fid != sp.fid {
+                return Err("flat lowering: the emitter's functions and the shard's records disagree".into());
+            }
+            (sp.ops, sp.blocks) = (ops, blocks);
+            self.m.func_first_op.as_mut_slice()[fid as usize] = ops.0;
+        }
+        if it.next().is_some() {
+            return Err("flat lowering: the emitter emitted functions the shard did not walk".into());
+        }
+        self.m.bound_words += bound;
+        Ok(())
+    }
+}
+
+/// Merges the finished shards' modules after the base in `m`, replays what `main` reaches and adds the shards' counts,
+/// stubs and roots to `st`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn merged(
+    cx: &mut Cx<'_>,
+    m: &mut ModuleBuf,
+    base: Base,
+    opts: &Opts,
+    st: &mut Stats,
+    mut outs: Vec<Out>,
+    pool: Pool,
+    mut claim_order: ClaimOrder,
+    bm: ModuleBuf,
+    flat_done: Option<FlatDone>,
+    start: &[u32],
+    t0: Instant,
+    t_work: f64,
+) -> R<Lowered> {
+    let flat_mode = crate::flat::Mode::from_env();
+    let flat_checks: Vec<_> = outs.iter_mut().filter_map(|o| o.flat_check.take()).collect();
+    if !flat_checks.is_empty() {
+        crate::flat::report_check(&flat_checks);
+    }
+    // The order of the functions the shards lowered: the roots in order (but the base's), the claims by canonical form.
+    let span = trace::span("lower: merge order");
+    let mut root_pos = vec![0u32; opts.roots.len()];
+    let mut root_fids = vec![u32::MAX; opts.roots.len()];
+    for o in &outs {
+        for &(i, f) in &o.base_roots {
+            root_pos[i as usize] = u32::MAX;
+            root_fids[i as usize] = f;
+        }
+    }
+    let mut n_roots = 0u32;
+    for p in root_pos.iter_mut().filter(|p| **p != u32::MAX) {
+        *p = n_roots;
+        n_roots += 1;
+    }
+    let mut apps = vec![];
+    let mut rest = vec![];
+    let mut graves = vec![];
+    for o in outs {
+        apps.push(o.app);
+        graves.push(o.grave);
+        rest.push((o.st, o.names, o.refs, o.inits, o.ms, o.counts));
+    }
+    // The claims in order on one thread, the rodata strings merged on this one.
+    claim_order.pull(&pool);
+    let claim_pos = claim_order.positions();
+    let ro = merge::rodata(m, &apps)?;
+    drop(span);
+    let span = trace::span("lower: merge write");
+    let order = Order { roots: &root_pos, n_roots: n_roots as usize, claims: &claim_pos };
+    let flat_out = flat_done.as_ref().map(|d| &d.0);
+    let (shifts, merged_statics): (Vec<Shift>, FxMap<u32, u32>) = merge::merge(m, base, &apps, &order, ro, flat_out)?;
+    drop(span);
+    let t_merge = t0.elapsed().as_secs_f64() * 1e3;
+    // What `main` reaches.
+    let span = trace::span("lower: what main reaches (replay)");
+    let mut lowered: Vec<Option<(u32, u32, u32)>> = vec![None; m.n_funcs];
+    for (s, (r, sh)) in rest.iter().zip(&shifts).enumerate() {
+        for sp in &r.0.spans {
+            lowered[sh.func(sp.fid) as usize] = Some((s as u32, sp.log.0, sp.log.1));
+        }
+    }
+    let funcs: Vec<Box<dyn Fn(u32) -> u32 + '_>> = shifts.iter().map(|sh| Box::new(move |f| sh.func(f)) as _).collect();
+    let logs: Vec<ShardLog> = rest.iter().zip(&funcs).map(|(r, f)| ShardLog { refs: &r.2, func: f.as_ref() }).collect();
+    let mut init_of: FxMap<u32, u32> = FxMap::default();
+    for (r, sh) in rest.iter().zip(&shifts) {
+        for &(def, f) in &r.3 {
+            init_of.entry(def).or_insert(sh.func(f));
+        }
+    }
+    let (reached, statics) = crate::refs::replay(m.n_funcs, start, &lowered, &logs, |d| init_of.get(&d).copied());
+    drop(logs);
+    drop(span);
+    let mut inits = vec![];
+    for &def in &statics {
+        let off = cx.statics.get(&def).or_else(|| merged_statics.get(&def)).copied();
+        let (Some(off), Some(&f)) = (off, init_of.get(&def)) else {
+            return Err(format!("lowering: static {} reached from main has no data or initializer", cx.path(def)));
+        };
+        inits.push((FuncId(f), off, def));
+    }
+    st.reach_funcs = reached.iter().filter(|&&r| r).count();
+    st.reach_statics = statics.len();
+    let mut all_statics: std::collections::HashSet<u32> = cx.static_list.iter().map(|s| s.0).collect();
+    all_statics.extend(merged_statics.keys().copied());
+    st.all_statics = all_statics.len();
+    let t_reach = t0.elapsed().as_secs_f64() * 1e3;
+    let mut names = Vec::with_capacity(rest.iter().map(|r| r.1.len()).sum());
+    st.shard_ms = rest.iter().map(|r| r.4).collect();
+    st.claims = [0; 3];
+    for r in &rest {
+        for k in 0..3 {
+            st.claims[k] += r.5[k];
+        }
+    }
+    let flat_fns = rest.iter().map(|r| r.0.spans.iter().filter(|sp| sp.flat).count()).sum();
+    st.flat = (flat_fns, flat_done.as_ref().map_or(0, |d| d.0.ops.len()), flat_mode.name());
+    if let Some((_, batches, gpu_ms, ms, mism)) = &flat_done {
+        if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+            eprintln!("flat emission: {batches} batches, {ms:.1} ms on its thread, GPU {gpu_ms:.2} ms");
+        }
+        if flat_mode == crate::flat::Mode::GpuCheck {
+            eprintln!("flat gpucheck: {} functions differ between the GPU and the twin", mism.len());
+            for x in mism.iter().take(20) {
+                eprintln!("  {x}");
+            }
+        }
+    }
+    let mut stubs = vec![];
+    let (mut logs, mut spans) = (vec![], vec![]);
+    for ((mut s, n, refs, ..), sh) in rest.into_iter().zip(&shifts) {
+        for c in 0..s.ok.len() {
+            st.ok[c] += s.ok[c];
+            st.stubbed[c] += s.stubbed[c];
+        }
+        stubs.extend(std::mem::take(&mut s.stubs).into_iter().map(|x| {
+            let fid = sh.func(x.fid);
+            Stub { fid, reachable: reached[fid as usize], ..x }
+        }));
+        names.extend(n.into_iter().map(|(f, what, user)| (sh.func(f), what, user)));
+        logs.push(refs);
+        spans.push(s);
+    }
+    stubs.sort_by_key(|x| x.fid);
+    st.stubs.extend(stubs);
+    // The roots' ids, in the roots' order.
+    for (f, &p) in root_fids.iter_mut().zip(&root_pos) {
+        if p != u32::MAX {
+            *f = base.funcs as u32 + p;
+        }
+    }
+    st.root_fids.extend(root_fids);
+    st.reachable = reached;
+    st.stages = vec![
+        ("  of which: shards (no rounds)", t_work),
+        ("  of which: merge", t_merge - t_work),
+        ("  of which: what main reaches (replayed)", t_reach - t_merge),
+    ];
+    if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
+        eprintln!(
+            "[shards] {} shards: work done {t_work:.1} ms, merged {t_merge:.1} ms, replayed {t_reach:.1} ms; {} claims, \
+             {} taken from other shards, {} root blocks taken",
+            st.shard_ms.len(),
+            st.claims[0],
+            st.claims[1],
+            st.claims[2]
+        );
+    }
+    // The shards' modules are merged and their contexts done: what is big of them is freed on a thread of its own
+    // (`CONCORDE_LOWER_FREE_DEAD=0` leaves it to the exit).
+    let dead = Dead(graves, apps, logs, spans, pool, claim_order, bm);
+    if std::env::var_os("CONCORDE_LOWER_FREE_DEAD").is_none_or(|v| v != "0") {
+        std::thread::spawn(move || {
+            // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
+            concorde_cpu::Qos::Background.set_current();
+            let _s = trace::span("lower: free the shards' graves and modules");
+            drop(dead)
+        });
+    } else {
+        std::mem::forget(dead);
+    }
+    Ok(Lowered { names, inits })
+}
+
+/// The claims in the order of their canonical forms (by kind and def first: the instances of one generic function
+/// together), kept up to date beside the work by the thread that waits for it (`pull`), so that little is left to order
+/// once the work is done.
+#[derive(Default)]
+pub(super) struct ClaimOrder {
+    forms: Vec<Vec<u32>>,
+    key: Vec<u64>,
+    sorted: Vec<u32>,
+}
+
+impl ClaimOrder {
+    /// Takes in the claims made since the last call.
+    pub(super) fn pull(&mut self, pool: &Pool) {
+        let new = pool.forms_from(self.forms.len());
+        if new.is_empty() {
+            return;
+        }
+        let k0 = self.forms.len() as u32;
+        for f in new {
+            self.key.push((f.first().copied().unwrap_or(0) as u64) << 32 | f.get(1).copied().unwrap_or(0) as u64);
+            self.forms.push(f);
+        }
+        let (forms, key) = (&self.forms, &self.key);
+        let cmp = |a: &u32, b: &u32| {
+            let (a, b) = (*a as usize, *b as usize);
+            key[a].cmp(&key[b]).then_with(|| forms[a].cmp(&forms[b]))
+        };
+        let mut add: Vec<u32> = (k0..forms.len() as u32).collect();
+        add.sort_unstable_by(cmp);
+        let old = std::mem::take(&mut self.sorted);
+        let mut out = Vec::with_capacity(old.len() + add.len());
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() && j < add.len() {
+            if cmp(&old[i], &add[j]).is_le() {
+                out.push(old[i]);
+                i += 1;
+            } else {
+                out.push(add[j]);
+                j += 1;
+            }
+        }
+        out.extend_from_slice(&old[i..]);
+        out.extend_from_slice(&add[j..]);
+        self.sorted = out;
+    }
+
+    /// The position of each claim (by index) among all claims.
+    pub(super) fn positions(&self) -> Vec<u32> {
+        let mut pos = vec![0u32; self.sorted.len()];
+        for (k, &g) in self.sorted.iter().enumerate() {
+            pos[g as usize] = k as u32;
+        }
+        pos
+    }
+}

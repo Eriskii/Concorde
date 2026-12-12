@@ -116,6 +116,7 @@ impl Shard {
         let t0 = std::time::Instant::now();
         let log0 = cx.refs.as_ref().map_or(0, |r| r.log.len());
         let images = (m.data.len(), m.relocs.len(), m.rodata.len());
+        let items0 = cx.items.len();
         self.prog.begin();
         let r = match build::Fb::item(cx, m, key, &mut self.prog, &mut self.scratch) {
             Ok(()) => {
@@ -130,6 +131,7 @@ impl Shard {
                 if undo_images(cx, m, images) {
                     self.scratch.locs.retain(|_, o| (*o as usize) < images.0);
                 }
+                cx.items.truncate(items0);
                 let e = self.check.bails.entry((b.0, b.1)).or_default();
                 e.0 += 1;
                 e.1 += t0.elapsed().as_nanos() as u64;
@@ -159,11 +161,13 @@ impl Shard {
         // The data the lowerer added for this function is taken out while the walk runs (it adds its own at the same
         // offsets: promoted constants), then put back.
         let lowered_data = m.data.split_off(data0.min(m.data.len()));
+        let items0 = cx.items.len();
         self.prog.clear();
         self.prog.begin();
         let r = build::Fb::item(cx, m, key, &mut self.prog, &mut self.scratch);
         m.data.truncate(data0);
         m.data.extend_from_slice(&lowered_data);
+        cx.items.truncate(items0);
         if let Some(rf) = cx.refs.as_mut() {
             rf.log.truncate(log0);
         }

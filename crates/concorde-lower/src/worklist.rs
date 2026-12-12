@@ -28,8 +28,8 @@ pub struct Opts {
     pub roots: Vec<u32>,
     /// Stub failures in the user crate too, instead of failing (for the scoreboard of a program that can't build yet).
     pub keep_going: bool,
-    /// Phase B runs in this many shards on as many threads (`shards`); 1 lowers everything on this thread. The
-    /// output depends on this number, not on timing.
+    /// Phase B runs in this many shards (at most `threads`), each on a thread of its own (`shards`); 1 lowers
+    /// everything on this thread. The output depends on neither this number nor timing (for more than one).
     pub shards: usize,
     /// Threads that run the shards.
     pub threads: usize,
@@ -112,13 +112,11 @@ pub struct Stats {
     pub roots_stubbed: usize,
     /// Every function lowered, in order, with the ops and blocks it occupies (for the merge of phase-B shards).
     pub spans: Vec<Span>,
-    /// Functions shards lowered that an earlier shard also lowered (left out of the merged module).
-    pub shared: usize,
     /// Whether `main` reaches each function (merged ids): phase A's functions, or the replay of the shards' logs.
     pub reachable: Vec<bool>,
-    /// Sharded lowering: the instances each round dealt and the round's wall time (round 0: the roots, count 0).
-    pub rounds: Vec<(usize, f64)>,
-    /// Sharded lowering: each shard's time in its rounds.
+    /// Sharded lowering: instances claimed, claims and root blocks a shard took from another.
+    pub claims: [usize; 3],
+    /// Sharded lowering: each shard's time lowering (not waiting for work).
     pub shard_ms: Vec<f64>,
     /// Functions and ops the flat path lowered (`flat`; kept and left-out copies both), and its mode.
     pub flat: (usize, usize, &'static str),
@@ -170,11 +168,11 @@ pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
 
 /// `Prologue; Trap` (plus the empty trailing block every function ends with). With `CONCORDE_STUB_TRACE=1` (a debugging
 /// aid, off by default) the stub first writes `concorde stub: <name>` to stderr.
-fn stub(m: &mut ModuleBuf, fid: FuncId, name: &str) {
+fn stub(cx: &mut Cx, m: &mut ModuleBuf, fid: FuncId, name: &str) {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let trace = *TRACE.get_or_init(|| std::env::var_os("CONCORDE_STUB_TRACE").is_some_and(|v| v == "1"));
     let msg = format!("concorde stub: {name}\n");
-    let off = if trace { Some(m.add_rodata(msg.as_bytes(), 1)) } else { None };
+    let off = if trace { Some(cx.rodata(m, msg.as_bytes())) } else { None };
     let imp = if trace { Some(m.import("_write")) } else { None };
     let mut b = FuncBuilder::new(m, fid, 0);
     if let (Some(off), Some(imp)) = (off, imp) {
@@ -212,6 +210,7 @@ impl Drain {
                 let key = cx.queue[self.qi].clone();
                 self.qi += 1;
                 let fid = cx.fids[&key];
+                cx.cur_fn = fid.0;
                 let saved = (m.n_ops, m.n_blocks, m.bound_words);
                 let log_at = |cx: &Cx| cx.refs.as_ref().map_or(0, |r| r.log.len() as u32);
                 let log0 = log_at(cx);
@@ -271,7 +270,8 @@ impl Drain {
                     return Err(format!("lowering {}: {e}", describe(cx, &key)));
                 }
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
-                stub(m, fid, &describe(cx, &key));
+                let name = describe(cx, &key);
+                stub(cx, m, fid, &name);
                 st.spans.push(span(m, true));
                 st.stubbed[c] += 1;
                 st.stubs.push(Stub {
@@ -349,6 +349,8 @@ pub fn lower_all<'a>(
         deferred: None,
         refs: None,
         ceval: Default::default(),
+        items: vec![],
+        cur_fn: u32::MAX,
     };
     let mut st = Stats::default();
     let t0 = Instant::now();
@@ -381,9 +383,9 @@ pub fn lower_all<'a>(
     m.entry_func = entry.0;
     drop(span);
     let (shard_names, inits) = match env.ctx {
-        // Every function lowered once, in rounds over the shards (`shards::rounds`).
+        // Every function lowered once, by the shards, without rounds (`shards::run`).
         Some(ctx) if opts.shards > 1 => {
-            let lw = crate::shards::rounds(&mut cx, &mut m, env.dump, ctx, opts, &mut st)?;
+            let lw = crate::shards::run(&mut cx, &mut m, env.dump, ctx, opts, &mut st)?;
             let mut inits = vec![];
             for (f, off, def) in lw.inits {
                 inits.push((f, off, cx.static_ty(def)?));
@@ -439,8 +441,13 @@ pub fn lower_all<'a>(
         m.entry_func = w.0;
     }
     st.bodies = cx.sess.typed.len();
-    let roots: std::collections::HashSet<u32> = st.root_fids.iter().copied().collect();
-    st.roots_stubbed = st.stubs.iter().filter(|s| roots.contains(&s.fid)).count();
+    let mut is_root = vec![false; m.n_funcs];
+    for &f in &st.root_fids {
+        if let Some(r) = is_root.get_mut(f as usize) {
+            *r = true;
+        }
+    }
+    st.roots_stubbed = st.stubs.iter().filter(|s| is_root.get(s.fid as usize) == Some(&true)).count();
     let tn = Instant::now();
     let mut what = vec![What::NONE; m.n_funcs];
     let mut user = vec![false; m.n_funcs];

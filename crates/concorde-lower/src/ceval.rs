@@ -74,6 +74,7 @@ struct ModState {
     static_list: Vec<(u32, u32, u32)>,
     locs: HashMap<(String, u32, u32), u32>,
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
+    items: Vec<crate::merge::Item>,
 }
 
 impl Cx<'_> {
@@ -86,6 +87,7 @@ impl Cx<'_> {
         std::mem::swap(&mut self.static_list, &mut st.static_list);
         std::mem::swap(&mut self.locs, &mut st.locs);
         std::mem::swap(&mut self.ext_funcs, &mut st.ext_funcs);
+        std::mem::swap(&mut self.items, &mut st.items);
     }
 
     /// The bytes of the value of const `def` with generic arguments `args` (monomorphic).

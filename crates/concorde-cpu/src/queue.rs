@@ -6,7 +6,9 @@
 //! `SPAWN`, `SPLIT*` take the next ids and are cheap, so they are pushed in batches (one atomic add per `SPLIT*`)
 //! and claimed in batches (one compare-and-swap for up to `MAX_CLAIM` units; with the GPU's 32-token chunks a queue
 //! operation per unit would serialize all workers on one cache line). There are no levels: the node position scheme
-//! (`S[token] + j`) makes the arena independent of the order units run in.
+//! (`S[token] + j`) makes the arena independent of the order units run in. Seeds can also be claimed in chunks of
+//! consecutive positions (`set_chunks`): thousands of small seeds (the pieces of a round of macro outputs) claimed one
+//! at a time serialize every worker on the head's cache line.
 
 use crate::RawSlice;
 use crate::barrier::spin_or_yield;
@@ -17,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 pub type Row = [u32; 8];
 
 /// Most units a worker claims at once.
-const MAX_CLAIM: u32 = 8;
+const MAX_CLAIM: u32 = 32;
 
 pub struct UnitQueue {
     head: AtomicU32,
@@ -31,9 +33,12 @@ pub struct UnitQueue {
     n_singles: u32,
     threads: u32,
     order: RawSlice<u32>,
+    /// For a position that starts a chunk of seeds, the end of the chunk (0: no chunks, see `take`).
+    chunk_end: RawSlice<u32>,
     ready: PageBuf<u8>,
     rows: PageBuf<Row>,
     _order_buf: PageBuf<u32>,
+    _chunk_buf: PageBuf<u32>,
 }
 
 impl UnitQueue {
@@ -41,6 +46,7 @@ impl UnitQueue {
     /// `threads` workers.
     pub fn with_seeds(cap: usize, n_seed: usize, n_singles: usize, threads: usize) -> Result<UnitQueue, String> {
         let order_buf = PageBuf::<u32>::zeroed(n_seed)?;
+        let chunk_buf = PageBuf::<u32>::zeroed(n_seed)?;
         let cap = cap.max(n_seed);
         Ok(UnitQueue {
             head: AtomicU32::new(0),
@@ -52,9 +58,11 @@ impl UnitQueue {
             n_singles: n_singles as u32,
             threads: threads as u32,
             order: order_buf.raw(),
+            chunk_end: chunk_buf.raw(),
             ready: PageBuf::zeroed(cap)?,
             rows: PageBuf::zeroed(cap)?,
             _order_buf: order_buf,
+            _chunk_buf: chunk_buf,
         })
     }
 
@@ -95,6 +103,18 @@ impl UnitQueue {
     pub unsafe fn set_order(&self, by_tokens: &[u32]) {
         for (i, &f) in by_tokens.iter().enumerate() {
             unsafe { self.order.set(i, f) };
+        }
+    }
+
+    /// Makes the seeds claimed in chunks: `starts` lists the first position of every chunk, ascending, from 0 (a
+    /// chunk ends where the next one starts, the last at `n_seed`). Instead of the one-at-a-time or batched claims.
+    ///
+    /// # Safety
+    /// One thread, before any worker takes a unit (a barrier in between).
+    pub unsafe fn set_chunks(&self, starts: &[u32]) {
+        for (i, &p) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(self.n_seed);
+            unsafe { self.chunk_end.set(p as usize, end) };
         }
     }
 
@@ -150,7 +170,15 @@ impl UnitQueue {
             let h = self.head.load(Ordering::Relaxed);
             let t = self.tail.load(Ordering::Acquire).min(self.cap);
             if h < t {
-                let k = if h < self.n_singles { 1 } else { ((t - h) / (2 * self.threads)).clamp(1, MAX_CLAIM) };
+                // SAFETY: `chunk_end` is written before the barrier that precedes the first `take`.
+                let chunk = if h < self.n_seed { unsafe { self.chunk_end.get(h as usize) } } else { 0 };
+                let k = if chunk > h {
+                    chunk - h
+                } else if h < self.n_singles {
+                    1
+                } else {
+                    ((t - h) / (2 * self.threads)).clamp(1, MAX_CLAIM)
+                };
                 if self.head.compare_exchange_weak(h, h + k, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                     return Some((h, k));
                 }

@@ -1,22 +1,21 @@
-//! The phases of one parse, each a loop over dynamically claimed tasks that every worker runs between barriers.
+//! The phases of a parse call, each a loop over dynamically claimed tasks that the workers of a job run between
+//! barriers (`run.rs`), and the seed plan made before a pass.
 
 use super::env::Env;
 use super::exec::run_unit;
 use super::look::View;
-use super::pages::PageBuf;
 use super::pages::RawSlice;
 use super::records::{BLK, Rec, Worker};
-use super::run::Run;
+use super::run::{Final, Leaf, Pass, Run};
 use super::trees::{NONE, match_file};
-use super::{CpuAst, CpuBodies, classify};
+use super::{CpuAst, classify};
 use crate::ast::{CONST_ARG, FN_BODY};
-use crate::isa::ENTRY_BODY_BASE;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// Tokens per classification task, and nodes per body-table task.
+/// Tokens per classification task, and seeds per leaf task.
 const CLASS_BLK: usize = 8192;
-const NODE_BLK: usize = 16384;
+const SEED_BLK: usize = 1024;
 /// Entries per scan task (a multiple of 32).
 const SCAN_BLK: usize = 16384;
 
@@ -32,11 +31,11 @@ fn tasks(counter: &AtomicU32, total: usize, mut f: impl FnMut(usize)) {
 }
 
 /// Classification of a block of tokens, and `file_tok` of the files that start inside it.
-pub fn classify_phase(run: &Run) {
+pub fn classify_phase(run: &Run, pass: &Pass) {
     let n = run.n;
     let t = &run.toks;
     let (class, file_tok) = (run.trees.class.raw(), run.trees.file_tok.raw());
-    tasks(&run.counters[0], n.div_ceil(CLASS_BLK), |b| {
+    tasks(&pass.counters[0], n.div_ceil(CLASS_BLK), |b| {
         let (b0, b1) = (b * CLASS_BLK, ((b + 1) * CLASS_BLK).min(n));
         // SAFETY: blocks are disjoint; each `file_tok[f]` belongs to exactly one block.
         classify::classify_range(t, b0, b1, unsafe { class.slice_mut(b0, b1) });
@@ -50,18 +49,13 @@ pub fn classify_phase(run: &Run) {
     });
 }
 
-/// Worker 0, before the parse: runs the seed units biggest first (a log2 counting sort of their token counts) and,
-/// in a body pass, writes their descriptors into the queue.
-pub fn seed_order(run: &Run) {
-    let ns = run.queue.n_seed() as usize;
-    let size = |i: usize| match run.prior {
-        None => {
-            let ft = run.trees.file_tok.as_slice();
-            ft[i + 1] - ft[i]
-        }
-        Some(_) => run.seeds[i][1].wrapping_sub(run.seeds[i][0]),
-    };
-    let bucket = |i: usize| 32 - size(i).leading_zeros() as usize;
+/// Before a pass, on the calling thread: the order the seeds run in, biggest first (a log2 counting sort of `size`,
+/// their token counts or, for the files of a header pass, their byte sizes), and the chunks they are claimed in:
+/// consecutive seeds of about an eighth of a worker's share each, a big seed alone (thousands of small seeds claimed
+/// one at a time serialize the workers on the queue's head). A body pass's descriptors are written into the queue too.
+pub fn plan_seeds(pass: &Pass, size: &[u32]) {
+    let ns = size.len();
+    let bucket = |i: usize| 32 - size[i].leading_zeros() as usize;
     let mut count = [0usize; 33];
     for i in 0..ns {
         count[bucket(i)] += 1;
@@ -79,18 +73,28 @@ pub fn seed_order(run: &Run) {
         order[offset[b]] = i as u32;
         offset[b] += 1;
     }
-    // SAFETY: no worker takes a unit before the barrier that follows.
+    let total: usize = size.iter().map(|&x| x as usize).sum();
+    let target = (total / (pass.threads * 8)).max(1);
+    let mut starts = Vec::new();
+    let mut acc = target;
+    for (p, &i) in order.iter().enumerate() {
+        if acc >= target {
+            starts.push(p as u32);
+            acc = 0;
+        }
+        acc += size[i as usize] as usize;
+    }
+    // SAFETY: no worker takes a unit before the job starts.
     unsafe {
-        run.queue.set_order(&order);
-        if run.prior.is_some() {
-            for (i, d) in run.seeds.iter().enumerate() {
-                run.queue.preload(i, *d);
-            }
+        pass.queue.set_order(&order);
+        pass.queue.set_chunks(&starts);
+        for (i, d) in pass.seeds.iter().enumerate() {
+            pass.queue.preload(i, *d);
         }
     }
 }
 
-pub fn env<'a>(run: &'a Run) -> Env<'a> {
+pub fn env<'a>(run: &'a Run, pass: &'a Pass) -> Env<'a> {
     // SAFETY: `class` is complete (barrier) and never written again; `tm` is only accessed atomically.
     let cls = unsafe { run.trees.class.raw().all() };
     Env {
@@ -99,26 +103,27 @@ pub fn env<'a>(run: &'a Run) -> Env<'a> {
         aux: run.toks.aux,
         counts: run.counts.atomic(),
         recs: &run.recs,
-        queue: &run.queue,
-        split_min: run.cuts.0,
-        split_big: run.cuts.1,
-        chunk: run.cuts.2,
-        stack_cap: run.stack_words,
+        queue: &pass.queue,
+        split_min: pass.cuts.0,
+        split_big: pass.cuts.1,
+        chunk: pass.cuts.2,
+        stack_cap: pass.stack_words,
     }
 }
 
 /// Delimiter matching and the interpreter, fused per unit: files match first, then run.
-pub fn parse_phase(run: &Run, w: &mut Worker, abort: &AtomicBool) {
-    let env = env(run);
+pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
+    let env = env(run, pass);
     // SAFETY: `class` is final after the classification barrier.
     let cls = unsafe { run.trees.class.raw().all() };
     let (ft, fe) = (run.trees.file_tok.raw(), run.trees.file_err.raw());
     let (mut busy, mut match_time) = (Duration::ZERO, Duration::ZERO);
-    while let Some((first, k)) = run.queue.take(abort) {
+    let queue = &pass.queue;
+    while let Some((first, k)) = queue.take(abort) {
         let t0 = Instant::now();
         for p in first..first + k {
-            let Some(id) = run.queue.unit_at(p) else { continue };
-            let desc = if run.prior.is_none() && id < run.queue.n_seed() {
+            let Some(id) = queue.unit_at(p) else { continue };
+            let desc = if pass.header && id < queue.n_seed() {
                 let f = id as usize;
                 // SAFETY: `file_tok` is complete; `file_err[f]` is written only by the worker running file `f`.
                 let (lo, hi) = unsafe { (ft.get(f), ft.get(f + 1)) };
@@ -127,72 +132,149 @@ pub fn parse_phase(run: &Run, w: &mut Worker, abort: &AtomicBool) {
                 let local = match_file(cls, lo as usize, hi as usize, tm, &mut w.match_stack);
                 match_time += t_match.elapsed();
                 if !local.perfect() {
-                    run.deferred.lock().unwrap().push((f, local));
-                    run.has_deferred.store(true, Ordering::Relaxed);
+                    pass.deferred.lock().unwrap().push((f, local));
+                    pass.has_deferred.store(true, Ordering::Relaxed);
                     continue;
                 }
                 unsafe { fe.set(f, local.bad) };
                 [lo, if local.bad == NONE { hi } else { lo }, NONE, run.opts.entry_of(f)]
             } else {
-                run.queue.desc(id)
+                queue.desc(id)
             };
             let r = if run.opts.profile { run_unit::<true>(&env, w, desc) } else { run_unit::<false>(&env, w, desc) };
             if r.err_pos != NONE {
-                run.unit_failed.store(true, Ordering::Relaxed);
+                pass.unit_failed.store(true, Ordering::Relaxed);
             }
-            run.queue.finish(id, desc, r.err_pos, r.err_code, r.steps, r.max_sp);
+            queue.finish(id, desc, r.err_pos, r.err_code, r.steps, r.max_sp);
         }
-        run.queue.done(k);
+        queue.done(k);
         busy += t0.elapsed();
     }
     run.recs.close_cursor(w.cur);
     run.busy.lock().unwrap().push((busy.as_secs_f64() * 1e6, match_time.as_secs_f64() * 1e6));
 }
 
+fn is_body(kind: u32) -> bool {
+    (FN_BODY as u32..=CONST_ARG as u32).contains(&kind)
+}
+
+/// The leaf record `r` is, if it is one: a body kind whose arena subtree, `s[thi] - (s[tok] + j)` nodes, is the record
+/// alone. That size is the number of nodes starting in `tok..thi` minus `j`, so it is 1 when that number is `j + 1`
+/// (the record and its ancestors at `tok`); the sum stops as soon as it is larger (at the first child).
+#[inline]
+fn leaf_at(raw: &RawSlice<Rec>, counts: &[u32], r: usize) -> Option<Leaf> {
+    // SAFETY: the pool is final after the parse barrier; `r` is a record of it.
+    let [h, _, tok, thi, _] = unsafe { raw.get(r) };
+    let kind = h & 0xFFFF;
+    if !is_body(kind) || thi < tok {
+        return None;
+    }
+    let j = same_token_ancestors(raw, r, tok);
+    let need = j + 1;
+    let mut sum = 0u32;
+    for &c in &counts[tok as usize..thi as usize] {
+        sum += c;
+        if sum > need {
+            return None;
+        }
+    }
+    (sum == need).then_some(Leaf { tok, j, rec: r as u32, thi, entry: Leaf::kind_entry(kind) })
+}
+
+/// The body leaves after a pass, into `pass.leaves`: among the pass's own records and its seeds (a seed whose unit
+/// made no node is still a leaf). No other record can be one: a record of an earlier pass that was not a leaf then
+/// has a node in its subtree or another kind, and passes only add nodes inside the leaves they parse and change the
+/// kinds of their seeds and their own records.
+pub fn leaves(run: &Run, pass: &Pass, id: usize) {
+    let raw = run.recs.raw();
+    let counts = run.counts.as_slice();
+    let mut found = Vec::new();
+    let (b0, b1) = (pass.first_block as usize, run.recs.blocks() as usize);
+    tasks(&pass.counters[1], b1 - b0, |i| {
+        let b = (b0 + i) as u32;
+        let lo = b as usize * BLK as usize;
+        found.extend((lo..lo + run.recs.used(b) as usize).filter_map(|r| leaf_at(&raw, counts, r)));
+    });
+    let seeds = &pass.seeds;
+    tasks(&pass.counters[2], seeds.len().div_ceil(SEED_BLK), |i| {
+        let chunk = &seeds[i * SEED_BLK..((i + 1) * SEED_BLK).min(seeds.len())];
+        found.extend(chunk.iter().filter_map(|d| leaf_at(&raw, counts, d[2] as usize)));
+    });
+    // Each worker's list sorted here, in parallel: the table and the next pass's seeds merge the lists.
+    found.sort_unstable_by_key(Leaf::key);
+    *pass.leaves[id].lock().unwrap() = found;
+}
+
+/// Leaves per merge task of the body table, about.
+const TABLE_BLK: usize = 512;
+
+/// The body table and the sorted leaves, from the sorted runs of the last pass: the leaves are cut into ranges of
+/// tokens, and each range is merged on its own, at the place the leaves before it end (no leaf is in two runs).
+pub fn table(run: &Run, fin: &Final) {
+    let k = fin.bodies.count;
+    if k == 0 {
+        return;
+    }
+    let ranges = k.div_ceil(TABLE_BLK);
+    let s = fin.s.as_slice();
+    let out = RawSlice::new(fin.sorted.as_ptr().cast_mut(), k);
+    let (nodes, units) = (fin.bodies.nodes.raw(), fin.bodies.units.raw());
+    let mut buf = Vec::new();
+    tasks(&fin.counters[3], ranges, |r| {
+        let bound = |r: usize| if r == ranges { u64::MAX } else { ((r * (run.n + 1) / ranges) as u64) << 32 };
+        let (lo, hi) = (bound(r), bound(r + 1));
+        let mut at = 0;
+        buf.clear();
+        for v in &fin.runs {
+            let a = v.partition_point(|l| l.key() < lo);
+            at += a;
+            buf.extend_from_slice(&v[a..a + v[a..].partition_point(|l| l.key() < hi)]);
+        }
+        buf.sort_unstable_by_key(Leaf::key);
+        for (i, l) in buf.iter().enumerate() {
+            // SAFETY: the ranges are disjoint and so are the places their leaves go (`at` counts the leaves of every
+            // run below the range); `at + i < k`.
+            unsafe {
+                out.set(at + i, *l);
+                nodes.set(at + i, s[l.tok as usize] + l.j);
+                units.set(at + i, l.unit());
+            }
+        }
+    });
+}
+
 /// Pass 1 of the position scan: the sum of the node counts of each block of tokens.
-pub fn scan_sums(run: &Run) {
+pub fn scan_sums(run: &Run, fin: &Final) {
     let len = run.n + 1;
     let counts = run.counts.as_slice();
-    let sums = run.block_sums.raw();
-    tasks(&run.counters[1], len.div_ceil(SCAN_BLK), |b| {
+    let sums = fin.block_sums.raw();
+    tasks(&fin.counters[0], len.div_ceil(SCAN_BLK), |b| {
         let s: u32 = counts[b * SCAN_BLK..((b + 1) * SCAN_BLK).min(len)].iter().sum();
         // SAFETY: one task per block.
         unsafe { sums.set(b, s) };
     });
 }
 
-/// Number of nodes: those of the pass before plus the sum of all block sums.
-pub fn total_nodes(run: &Run) -> usize {
+/// Number of nodes: the sum of all block sums.
+pub fn total_nodes(run: &Run, fin: &Final) -> usize {
     let nb = (run.n + 1).div_ceil(SCAN_BLK);
-    let added: usize = run.block_sums.as_slice()[..nb].iter().map(|&x| x as usize).sum();
-    added + run.prior.as_ref().map_or(0, |p| p.n_nodes)
+    fin.block_sums.as_slice()[..nb].iter().map(|&x| x as usize).sum()
 }
 
-/// Pass 2 of the position scan: `s[t]` = the positions of the pass before (zero in a header pass) plus the exclusive
-/// prefix sum of this pass's counts, so `s[t]` is the arena index of the first node starting at token `t`.
-pub fn scan_write(run: &Run) {
+/// Pass 2 of the position scan: `s[t]` is the exclusive prefix sum of the counts, the arena index of the first node
+/// starting at token `t`.
+pub fn scan_write(run: &Run, fin: &Final) {
     let len = run.n + 1;
-    let (counts, s_out) = (run.counts.as_slice(), run.s.raw());
-    let sums = run.block_sums.as_slice();
-    let old = run.prior.as_ref().map(|p| p.s.as_slice());
-    tasks(&run.counters[2], len.div_ceil(SCAN_BLK), |b| {
+    let (counts, s_out) = (run.counts.as_slice(), fin.s.raw());
+    let sums = fin.block_sums.as_slice();
+    tasks(&fin.counters[1], len.div_ceil(SCAN_BLK), |b| {
         let mut acc: u32 = sums[..b].iter().sum();
         let (lo, hi) = (b * SCAN_BLK, ((b + 1) * SCAN_BLK).min(len));
         // SAFETY: tasks cover disjoint ranges of `s`.
         let out = unsafe { s_out.slice_mut(lo, hi) };
-        match old {
-            None => {
-                for (o, &c) in out.iter_mut().zip(&counts[lo..hi]) {
-                    *o = acc;
-                    acc += c;
-                }
-            }
-            Some(old) => {
-                for ((o, &c), &prev) in out.iter_mut().zip(&counts[lo..hi]).zip(&old[lo..hi]) {
-                    *o = prev + acc;
-                    acc += c;
-                }
-            }
+        for (o, &c) in out.iter_mut().zip(&counts[lo..hi]) {
+            *o = acc;
+            acc += c;
         }
     });
 }
@@ -271,9 +353,9 @@ pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &A
     }
 }
 
-/// `relocate_block` over every block of the pass, claimed dynamically.
-pub fn relocate(run: &Run, ast: &CpuAst) {
-    let s = run.s.as_slice();
+/// `relocate_block` over every block of the pool, claimed dynamically.
+pub fn relocate(run: &Run, fin: &Final, ast: &CpuAst) {
+    let s = fin.s.as_slice();
     let cols = ArenaCols {
         head: ast.head.raw(),
         parent: ast.parent.raw(),
@@ -283,50 +365,7 @@ pub fn relocate(run: &Run, ast: &CpuAst) {
         payload: ast.payload.raw(),
         rec: Some(ast.rec.raw()),
     };
-    tasks(&run.counters[3], run.recs.blocks() as usize, |b| relocate_block(&run.recs, s, &cols, ast.n_nodes, b as u32));
-}
-
-fn is_body(h: u32) -> bool {
-    (FN_BODY as u32..=CONST_ARG as u32).contains(&(h & 0xFFFF))
-}
-
-/// Body table pass 1: the number of unparsed body leaves (a body kind with no children) in each block of the arena.
-pub fn body_counts(run: &Run, ast: &CpuAst, counts: &PageBuf<u32>) {
-    let n = ast.n_nodes;
-    let (h, size) = (&ast.head.as_slice()[..n], &ast.size.as_slice()[..n]);
-    let out = counts.raw();
-    tasks(&run.counters[4], n.div_ceil(NODE_BLK), |b| {
-        let (lo, hi) = (b * NODE_BLK, ((b + 1) * NODE_BLK).min(n));
-        let c = (lo..hi).filter(|&i| is_body(h[i]) && size[i] == 1).count();
-        unsafe { out.set(b, c as u32) };
-    });
-}
-
-/// Body table pass 2: `nodes` (arena indices) and `units` (descriptors for a later body parse).
-pub fn body_fill(run: &Run, ast: &CpuAst, counts: &PageBuf<u32>, bodies: &CpuBodies) {
-    let n = ast.n_nodes;
-    let (h, lo, hi) = (ast.head.as_slice(), ast.tok_lo.as_slice(), ast.tok_hi.as_slice());
-    let (size, rec) = (ast.size.as_slice(), ast.rec.as_slice());
-    let (nodes, units) = (bodies.nodes.raw(), bodies.units.raw());
-    let counts = counts.as_slice();
-    tasks(&run.counters[5], n.div_ceil(NODE_BLK), |b| {
-        let mut k: usize = counts[..b].iter().map(|&x| x as usize).sum();
-        for i in b * NODE_BLK..((b + 1) * NODE_BLK).min(n) {
-            if is_body(h[i]) && size[i] == 1 {
-                let kind = h[i] & 0xFFFF;
-                let u = [lo[i], hi[i], rec[i], ENTRY_BODY_BASE + (kind - FN_BODY as u32)];
-                unsafe {
-                    nodes.set(k, i as u32);
-                    units.set(k, u);
-                }
-                k += 1;
-            }
-        }
-    });
-}
-
-pub fn n_body_blocks(n_nodes: usize) -> usize {
-    n_nodes.div_ceil(NODE_BLK)
+    tasks(&fin.counters[2], run.recs.blocks() as usize, |b| relocate_block(&run.recs, s, &cols, ast.n_nodes, b as u32));
 }
 
 pub fn n_scan_blocks(n: usize) -> usize {

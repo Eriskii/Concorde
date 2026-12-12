@@ -288,8 +288,8 @@ pub(crate) fn frag_limits(n: usize, n_units: usize) -> ParseLimits {
     lim
 }
 
-/// The CPU twin of `Parser::parse_frags` (the same arena and errors): `parse` with `file_entry`, then (with `deep`)
-/// `parse_all_bodies`. `opts.file_entry` is replaced by `inp.entries`.
+/// The CPU twin of `Parser::parse_frags` (the same arena and errors): `parse` with `file_entry`, or with `deep`
+/// `parse_deep` (`parse`, then `parse_all_bodies`). `opts.file_entry` is replaced by `inp.entries`.
 pub fn cpu_parse_frags(
     parser: &CpuParser,
     pool: &CpuPool,
@@ -302,11 +302,10 @@ pub fn cpu_parse_frags(
     let fs = inp.file_start();
     let toks = Tokens { kind: inp.kind, flags: inp.flags, lo: &lo, aux: inp.aux, file_start: &fs };
     let opts = CpuOptions { file_entry: inp.entries.to_vec(), ..opts.clone() };
-    let out = parser.parse(pool, &toks, &opts)?;
     if !inp.deep {
-        return Ok((out, 0));
+        return Ok((parser.parse(pool, &toks, &opts)?, 0));
     }
-    parser.parse_all_bodies(pool, &toks, out, &opts)
+    parser.parse_deep(pool, &toks, &opts)
 }
 
 fn ms(t: Instant) -> f64 {

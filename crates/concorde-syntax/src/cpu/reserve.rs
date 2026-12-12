@@ -1,15 +1,18 @@
 //! How much memory a parse will touch, for [`CpuParser::prefault`](super::CpuParser::prefault).
 //!
-//! The sizes mirror the allocations of `run.rs` (`Run::new`, the arena and the body table), with the arena and body
-//! counts estimated from the token count (core+alloc+std: 0.206 nodes and 0.011 bodies per token). An estimate that
-//! is too small only means the missing part is faulted in during the parse, as without prefaulting.
+//! The sizes mirror the allocations of a header pass (`parser.rs`: the token trees, the record pool, the counts, the
+//! unit queue) and of the arena made after it (`run.rs`, `Final`: the positions, the arena, the body table), with the
+//! arena and body counts estimated from the token count. Core+alloc+std has 0.206 nodes and 0.011 bodies per token,
+//! the std graph's first round of macro output 0.313 and 0.014: `PageBuf::zeroed` takes a prefaulted region of 1 to 4
+//! times the size it needs, so the estimate is the larger. An estimate that is too small only means the missing part
+//! is faulted in during the parse, as without prefaulting.
 
 use super::records::BLK;
 
 /// `(bytes to map, bytes to touch)` for every buffer big enough to matter (at least 64 KiB).
 pub fn plan(n: usize, n_files: usize, cuts: (u32, u32, u32), threads: usize) -> Vec<(usize, usize)> {
-    let est_nodes = n * 23 / 100 + 4096;
-    let est_bodies = n * 13 / 1000 + 1024;
+    let est_nodes = n * 33 / 100 + 4096;
+    let est_bodies = n * 15 / 1000 + 1024;
     // The pool reserves room for the body passes too (see `records::Records::new`).
     let pool_records = n / 2 + 8192 + n + 2 * BLK as usize;
     let unit_cap = n_files + 2 * (n / cuts.2.max(1) as usize + n / cuts.0.max(1) as usize) + 1024;
@@ -22,6 +25,7 @@ pub fn plan(n: usize, n_files: usize, cuts: (u32, u32, u32), threads: usize) -> 
         (4 * (n + 1), 4 * (n + 1)),
         (pool_records * 20, touched_records * 20),
         (unit_cap * 32, est_units * 32),
+        (unit_cap, est_units),
         (4 * est_nodes, 4 * est_nodes),
         (4 * est_nodes, 4 * est_nodes),
         (4 * est_nodes, 4 * est_nodes),

@@ -51,7 +51,41 @@ pub mod op {
     pub const FIN_TRAP: u32 = 16;
     /// The rest of `Fx::finish`: the init block (zeroing drop flags), the far area, the frame size.
     pub const FIN_END: u32 = 17;
-    pub const N: u32 = 18;
+    // Micro-instructions: one `FuncBuilder` call each (`twin/micro.rs`).
+    /// `code, ty, flags, d, a, b, mask`: one op; operand `d`/`a`/`b` names an instruction (its slot, or a block's id)
+    /// when bit 0/1/2 of `mask` is set, else is the literal word.
+    pub const OP: u32 = 18;
+    /// `ty` -> scalar: a fresh slot (`FuncBuilder::slot`).
+    pub const TMP: u32 = 19;
+    /// `v, ty` -> scalar (`Fx::sc`).
+    pub const SC: u32 = 20;
+    /// `p, ty` -> scalar (`Fx::ld`).
+    pub const LD: u32 = 21;
+    /// `p, ty, v` (`Fx::st`).
+    pub const ST: u32 = 22;
+    /// -> a block, allocated (`new_block`).
+    pub const BLK: u32 = 23;
+    /// `b`: the block starts here (`place`).
+    pub const PLACE: u32 = 24;
+    /// -> a block, allocated and started here (`FuncBuilder::block`).
+    pub const BLOCK: u32 = 25;
+    /// `b`: `Br b`, then a fresh block (`Fx::goto`).
+    pub const GOTO: u32 = 26;
+    /// `b`: `Br b`, then `b` starts (`Fx::enter`).
+    pub const ENTER: u32 = 27;
+    /// `ty` -> scalar: an overflow pair's slot (`FuncBuilder::pair_slot`); its flag is `FLAG` of it.
+    pub const PAIR: u32 = 28;
+    /// `pair, ty` -> the pair's flag (`I8` at the slot plus the size of `ty`).
+    pub const FLAG: u32 = 29;
+    /// `v, from, to, signed` -> scalar (`Fx::int_conv` of `v`'s slot).
+    pub const INT_CONV: u32 = 30;
+    /// `off, rodata` -> scalar: a pointer to the data (or rodata) offset (`global_addr` into a fresh slot).
+    pub const GADDR: u32 = 31;
+    /// `p, off, keep_meta` -> place: `p.at(off)`, keeping the metadata when `keep_meta`.
+    pub const FIELD: u32 = 32;
+    /// `a, m` -> value: the fat pointer of address `a` and metadata `m` (`Fx::fat_v`).
+    pub const FAT: u32 = 33;
+    pub const N: u32 = 34;
 }
 
 /// A value table entry: what `V`, `St` and `Pl` hold in the lowerer, with actual slots.
@@ -62,6 +96,7 @@ pub mod op {
 pub type Desc = [u32; 4];
 
 pub mod desc {
+    /// No value, or a block (its id in `w[1]`).
     pub const EMPTY: u32 = 0;
     pub const ZST: u32 = 1;
     pub const SC: u32 = 2;
@@ -178,4 +213,18 @@ impl Prog {
         self.cur_lo = 0;
         self.cur_n = 0;
     }
+}
+
+/// A function's program, one instruction per line (`index: opcode operands`), for diagnostics.
+pub fn show(words: &[u32]) -> String {
+    let mut out = String::new();
+    let (mut pc, mut i) = (0usize, 0);
+    while pc < words.len() {
+        let len = (words[pc] >> 8).max(1) as usize;
+        let end = (pc + len).min(words.len());
+        out.push_str(&format!("\n  {i}: op{} {:?}", words[pc] & 0xFF, &words[pc + 1..end]));
+        pc = end;
+        i += 1;
+    }
+    out
 }

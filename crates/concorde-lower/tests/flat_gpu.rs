@@ -99,6 +99,53 @@ fn f_stack(p: &mut Prog) {
     tail(p);
 }
 
+/// The micro-instructions: ops with slot and literal operands, blocks and branches, an overflow pair, conversions, a
+/// global address, field places, a fat pointer.
+fn f_micro(p: &mut Prog) {
+    p.begin();
+    p.ins2(op::PARAMS, &[2, 0], &[I64, I128]);
+    let x = p.ins(op::PARAM_PL, &[0, 1]);
+    let y = p.ins(op::PARAM_PL, &[1, 2]);
+    p.ins(op::BEGIN, &[]);
+    let a = p.ins(op::LD, &[x, I32]);
+    let b = p.ins(op::SC, &[a, I32]);
+    let yv = p.ins(op::LOAD_V, &[y, 16, NO_SC]);
+    let c = p.ins(op::SC, &[yv, I64]);
+    let d = p.ins(op::TMP, &[I32]);
+    let pr = p.ins(op::PAIR, &[I32]);
+    p.ins(op::OP, &[OP_ADDOVF_S as u32, I32, 0, pr, a, b, 7]);
+    let fl = p.ins(op::FLAG, &[pr, I32]);
+    let pb = p.ins(op::BLK, &[]);
+    p.ins(op::OP, &[OP_JMPNZ as u32, I8, 0, 0, fl, pb, 6]);
+    p.ins(op::OP, &[OP_COPY as u32, I32, 0, d, pr, 0, 3]);
+    let w = p.ins(op::INT_CONV, &[d, I32, I64, 1]);
+    let nw = p.ins(op::INT_CONV, &[c, I64, TY_I16 as u32, 0]);
+    let _ = p.ins(op::INT_CONV, &[w, I64, I64, 0]);
+    let k = p.ins(op::CONST, &[I64, 9, 0]);
+    let (t, e, end) = (p.ins(op::BLK, &[]), p.ins(op::BLK, &[]), p.ins(op::BLK, &[]));
+    p.ins(op::OP, &[OP_JMP_ULT as u32, I64, 0, t, w, k, 7]);
+    p.ins(op::OP, &[OP_BR as u32, I8, 0, 0, e, 0, 2]);
+    p.ins(op::BLOCK, &[]);
+    p.ins(op::PLACE, &[t]);
+    let g = p.ins(op::GADDR, &[64, 1]);
+    p.ins(op::GOTO, &[end]);
+    p.ins(op::PLACE, &[e]);
+    let o = p.ins(op::OBJ, &[24, 8]);
+    let f = p.ins(op::FIELD, &[o, 8, 0]);
+    p.ins(op::ST, &[f, TY_I16 as u32, nw]);
+    let fv = p.ins(op::FAT, &[g, k]);
+    let pl = p.ins(op::DEREF, &[fv, 1]);
+    let f2 = p.ins(op::FIELD, &[pl, 4, 1]);
+    let _ = p.ins(op::BORROW, &[f2]);
+    p.ins(op::ENTER, &[end]);
+    p.ins(op::RET, &[w, 8, 8]);
+    p.ins(op::FIN_TRAP, &[]);
+    p.ins(op::PLACE, &[pb]);
+    let _ = p.ins(op::CALL, &[30, 0, 1, NO_SC, 1, 0]);
+    p.ins(op::FIN_END, &[]);
+    p.end();
+}
+
 fn compare(p: &Prog) {
     let (t_outs, t_ops, t_blocks) = twin::run_batch(&p.words, &p.fns, BASE);
     for o in &t_outs {
@@ -118,6 +165,7 @@ fn gpu_equals_twin_on_every_instruction() {
     f_const(&mut p);
     f_rich(&mut p);
     f_stack(&mut p);
+    f_micro(&mut p);
     compare(&p);
 }
 
@@ -125,9 +173,10 @@ fn gpu_equals_twin_on_every_instruction() {
 fn gpu_equals_twin_on_a_thousand_copies() {
     let mut q = Prog::default();
     for i in 0..3000 {
-        match i % 3 {
+        match i % 4 {
             0 => f_const(&mut q),
             1 => f_rich(&mut q),
+            2 => f_micro(&mut q),
             _ => f_stack(&mut q),
         }
     }
@@ -181,6 +230,7 @@ fn twin_runs_the_hand_made_programs() {
     f_const(&mut p);
     f_rich(&mut p);
     f_stack(&mut p);
+    f_micro(&mut p);
     let (outs, ops, blocks) = twin::run_batch(&p.words, &p.fns, BASE);
     for (i, o) in outs.iter().enumerate() {
         assert_eq!(o.status, status::OK, "function {i}");

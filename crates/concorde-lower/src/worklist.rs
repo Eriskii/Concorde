@@ -215,6 +215,7 @@ impl Drain {
                 let saved = (m.n_ops, m.n_blocks, m.bound_words);
                 let log_at = |cx: &Cx| cx.refs.as_ref().map_or(0, |r| r.log.len() as u32);
                 let log0 = log_at(cx);
+                let data0 = m.data.len();
                 if let Some(fl) = self.flat.as_mut().filter(|f| f.mode.emits())
                     && let Some(i) = fl.try_build(cx, m, &key, fid.0)
                 {
@@ -259,7 +260,7 @@ impl Drain {
                 };
                 let Some(e) = err else {
                     if let Some(fl) = self.flat.as_mut().filter(|f| f.mode == crate::flat::Mode::Check) {
-                        fl.check(cx, m, &key, saved.0, saved.1, saved.2, (fn_ms * 1e6) as u64);
+                        fl.check(cx, m, &key, saved.0, saved.1, saved.2, data0, (fn_ms * 1e6) as u64);
                     }
                     st.ok[c] += 1;
                     st.spans.push(span(m, false));

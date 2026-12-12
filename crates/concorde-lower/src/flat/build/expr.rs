@@ -1,16 +1,268 @@
-//! The walk's expressions: literals, paths, calls, blocks and statements (`expr.rs`, `call.rs`, `expr_ctl.rs`,
-//! `stmt.rs` of the lowerer).
+//! The walk's values and places: adjustments, place expressions (locals, fields, derefs), literals, paths and
+//! references (`expr.rs`, `place_expr.rs`, `adt.rs`, `aggr.rs`, `expr_cast.rs` of the lowerer).
 
 use super::{B, Fb, Sv, bail};
-use crate::flat::prog::{NO_SC, NONE, op};
-use crate::inst::Key;
+use crate::flat::prog::{NO_SC, op};
 use concorde_check::ast::{k, lit};
+use concorde_check::cx::Adj;
 use concorde_codegen::opcodes::*;
+use concorde_layout::data::{FieldsShape, Variants};
+use concorde_layout::tycx::Kind;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::tk;
-use concorde_ty::solve_cpu::Instance;
+use concorde_ty::consts::{tk, ty};
 
 impl Fb<'_, '_, '_> {
+    pub(super) fn is_place(&self, n: u32) -> bool {
+        match self.nk(n) {
+            k::E_FIELD_INIT if self.tb.body.children(n).any(|c| self.nk(c) != k::ATTR) => false,
+            k::E_PATH | k::E_FIELD_INIT => {
+                let r = self.tb.body.res[n as usize];
+                match res::class(r) {
+                    res::LOCAL => true,
+                    res::DEF => self.cx.w.kind(res::payload(r)) == dk::STATIC,
+                    _ => false,
+                }
+            }
+            k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX => true,
+            k::E_UNARY => self.fl(n) & 3 == k::U_DEREF,
+            k::E_PAREN => self.kid(n, 0).is_ok_and(|c| self.is_place(c)),
+            _ => false,
+        }
+    }
+
+    fn raw_state(&mut self, n: u32) -> B<Sv> {
+        if self.is_place(n) {
+            self.place_raw(n)
+        } else {
+            let t = self.nty(n)?;
+            let i = self.expr_raw(n)?;
+            Ok(Sv { i, t, place: false })
+        }
+    }
+
+    /// `Fx::adjusted`: calls and checks emitted for `n` itself (after its operands) have `n` as their site.
+    pub(super) fn adjusted(&mut self, n: u32) -> B<Sv> {
+        let outer = std::mem::replace(&mut self.site, n);
+        let r = self.adjusted_at(n);
+        self.site = outer;
+        r
+    }
+
+    fn adjusted_at(&mut self, n: u32) -> B<Sv> {
+        let tb = self.tb;
+        let mut st = self.raw_state(n)?;
+        self.site = n;
+        if let Some(adjs) = tb.adj.get(&n) {
+            for a in adjs {
+                st = self.apply_adj(st, *a, n)?;
+            }
+        }
+        Ok(st)
+    }
+
+    fn apply_adj(&mut self, st: Sv, a: Adj, n: u32) -> B<Sv> {
+        match a {
+            Adj::Deref { overloaded: false } => {
+                if self.cx.tkind(st.t) == tk::ARRAY {
+                    return Ok(st);
+                }
+                if self.cx.box_inner(st.t).is_some() {
+                    return Err(bail!());
+                }
+                let v = self.state_value(st, None)?;
+                let Some(pt) = self.cx.pointee(v.t) else { return Err(bail!()) };
+                self.deref_place(v, pt)
+            }
+            Adj::Borrow { mutable } => {
+                let pl = self.make_place(st)?;
+                let rt = self.cx.tcx().mk(if mutable { tk::REF_MUT } else { tk::REF }, pl.t, 0);
+                let i = self.ins(op::BORROW, &[pl.i], 72)?;
+                Ok(Sv { i, t: rt, place: false })
+            }
+            Adj::MutToConst => {
+                let v = self.state_value(st, None)?;
+                let tgt = match self.tb.coerce_to.get(&n).copied() {
+                    Some(x) => self.mono(x)?,
+                    None => v.t,
+                };
+                Ok(Sv { i: v.i, t: tgt, place: false })
+            }
+            Adj::NeverToAny => {
+                let tgt = match self.tb.coerce_to.get(&n).copied() {
+                    Some(x) => self.mono(x)?,
+                    None => ty::UNIT,
+                };
+                let l = self.tl(tgt)?;
+                let i = self.ins(op::UNDEF, &[l.size, l.align, l.sc], 64)?;
+                Ok(Sv { i, t: tgt, place: false })
+            }
+            _ => Err(bail!()),
+        }
+    }
+
+    /// The type of `n` after its adjustments (`Fx::ety`).
+    pub(super) fn ety(&mut self, n: u32) -> B<u32> {
+        let tb = self.tb;
+        let mut t = self.nty(n)?;
+        if let Some(adjs) = tb.adj.get(&n) {
+            for a in adjs {
+                t = match a {
+                    Adj::Deref { overloaded: false } => {
+                        self.cx.pointee(t).or_else(|| self.cx.box_inner(t)).ok_or(bail!())?
+                    }
+                    Adj::Deref { overloaded: true } => return Err(bail!()),
+                    Adj::Borrow { mutable } => self.cx.tcx().mk(if *mutable { tk::REF_MUT } else { tk::REF }, t, 0),
+                    _ => match tb.coerce_to.get(&n).copied() {
+                        Some(x) => self.mono(x)?,
+                        None => t,
+                    },
+                };
+            }
+        }
+        Ok(t)
+    }
+
+    /// `Fx::ptr_parts` of a pointer value of type `v.t`, as the place it points to (of type `pt`).
+    pub(super) fn deref_place(&mut self, v: Sv, pt: u32) -> B<Sv> {
+        let fat = self.cx.is_fat(v.t);
+        let i = self.ins(op::DEREF, &[v.i, fat as u32], 64)?;
+        Ok(Sv { i, t: pt, place: true })
+    }
+
+    /// `Fx::into_place`.
+    pub(super) fn make_place(&mut self, st: Sv) -> B<Sv> {
+        if st.place {
+            return Ok(st);
+        }
+        let l = self.tl(st.t)?;
+        let i = self.ins(op::V_PLACE, &[st.i, l.size, l.align], 48)?;
+        if self.cx.needs_drop(st.t) {
+            return Err(bail!());
+        }
+        Ok(Sv { i, t: st.t, place: true })
+    }
+
+    pub(super) fn state_value(&mut self, st: Sv, origin: Option<u32>) -> B<Sv> {
+        if !st.place {
+            return Ok(st);
+        }
+        let l = self.tl(st.t)?;
+        if self.cx.needs_drop(st.t) && origin.is_some() {
+            return Err(bail!());
+        }
+        let i = self.ins(op::LOAD_V, &[st.i, l.size, l.sc], 32)?;
+        Ok(Sv { i, t: st.t, place: false })
+    }
+
+    pub fn expr_t(&mut self, n: u32) -> B<Sv> {
+        let st = self.adjusted(n)?;
+        self.state_value(st, Some(n))
+    }
+
+    fn place_raw(&mut self, n: u32) -> B<Sv> {
+        match self.nk(n) {
+            k::E_PAREN => {
+                let c = self.kid(n, 0)?;
+                let st = self.adjusted(c)?;
+                self.make_place(st)
+            }
+            k::E_PATH | k::E_FIELD_INIT => {
+                let r = self.tb.body.res[n as usize];
+                if res::class(r) != res::LOCAL {
+                    return Err(bail!());
+                }
+                let var = self.binding_root(res::payload(r));
+                let &(i, t) = self.sc.locals.get(&var).ok_or(bail!())?;
+                Ok(Sv { i, t, place: true })
+            }
+            k::E_FIELD | k::E_TUPLE_FIELD => {
+                let base = self.kid(n, 0)?;
+                let st = self.adjusted(base)?;
+                let bp = self.make_place(st)?;
+                let ft = self.nty(n)?;
+                let fi = self.field_index(n, bp.t)?;
+                let off = self.field_off_static(bp.t, 0, fi)?;
+                let keep = self.cx.is_unsized(ft);
+                let i = self.ins(op::FIELD, &[bp.i, off, keep as u32], 0)?;
+                Ok(Sv { i, t: ft, place: true })
+            }
+            k::E_UNARY => {
+                let opn = self.kid(n, 0)?;
+                let st = self.adjusted(opn)?;
+                if self.cx.box_inner(st.t).is_some() {
+                    return Err(bail!());
+                }
+                let v = self.state_value(st, Some(opn))?;
+                let Some(pt) = self.cx.pointee(v.t) else { return Err(bail!()) };
+                self.deref_place(v, pt)
+            }
+            _ => Err(bail!()),
+        }
+    }
+
+    fn field_index(&mut self, n: u32, bt: u32) -> B<u32> {
+        if self.nk(n) == k::E_TUPLE_FIELD {
+            return Ok(self.tb.body.litval[n as usize] as u32);
+        }
+        let name = self.tb.body.payload[n as usize];
+        if self.cx.tkind(bt) != tk::ADT {
+            return Err(bail!());
+        }
+        let def = self.cx.ent(bt)[1];
+        let fields = self.cx.f.fields.get(&def).ok_or(bail!())?;
+        let fi = fields.iter().position(|&f| self.cx.w.defs[f as usize].name == name).ok_or(bail!())?;
+        Ok(fi as u32)
+    }
+
+    /// `Fx::field_off` of field `fi` of variant `vi` of `t`, through `Fx::field_pl`'s static case (a place of an
+    /// unsized type, whose last field has a `dyn` tail, stops the walk: its offset is computed at run time).
+    pub(super) fn field_off_static(&mut self, t: u32, vi: usize, fi: u32) -> B<u32> {
+        let tl = self.cx.tl(t).map_err(|_| bail!())?;
+        let fi = fi as usize;
+        let off = if tl.l.uninhabited && !matches!(tl.l.fields, FieldsShape::Arbitrary { .. }) {
+            0
+        } else {
+            let offs = match &tl.l.variants {
+                Variants::Multiple { variants, .. } => &variants[vi].field_offsets,
+                _ => match &tl.l.fields {
+                    FieldsShape::Arbitrary { offsets, .. } => offsets,
+                    FieldsShape::Union(_) => return Ok(0),
+                    _ => return Err(bail!()),
+                },
+            };
+            *offs.get(fi).ok_or(bail!())? as u32
+        };
+        if !tl.l.is_sized() {
+            let tys = match self.cx.kind_of(t) {
+                Kind::Adt(a) => a.variants.get(vi).cloned(),
+                Kind::Tuple(v) | Kind::Closure(v) => Some(v),
+                _ => None,
+            };
+            if let Some(tys) = tys
+                && fi + 1 == tys.len()
+                && self.dyn_tail(tys[fi])
+            {
+                return Err(bail!());
+            }
+        }
+        Ok(off)
+    }
+
+    fn dyn_tail(&mut self, t: u32) -> bool {
+        let mut t = t;
+        for _ in 0..64 {
+            match self.cx.kind_of(t) {
+                Kind::Dyn => return true,
+                Kind::Adt(a) if a.variants.len() == 1 && !a.variants[0].is_empty() => {
+                    t = *a.variants[0].last().unwrap()
+                }
+                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub(super) fn expr_raw(&mut self, n: u32) -> B<u32> {
         match self.nk(n) {
             k::E_LIT => self.lit(n),
@@ -21,11 +273,16 @@ impl Fb<'_, '_, '_> {
             }
             k::E_CALL | k::E_METHOD => self.call(n),
             k::E_BLOCK => self.block_expr(n),
+            k::E_UNARY => self.unary(n),
+            k::E_BINARY => self.binary(n),
+            k::E_CAST => self.cast(n),
+            k::E_REF => self.ref_expr(n),
+            k::E_IF => self.if_expr(n),
             _ => Err(bail!()),
         }
     }
 
-    pub(super) fn lit(&mut self, n: u32) -> B<u32> {
+    fn lit(&mut self, n: u32) -> B<u32> {
         let t = self.nty(n)?;
         let body = &self.tb.body;
         let (class, val) = (body.lit[n as usize], body.litval[n as usize]);
@@ -52,10 +309,10 @@ impl Fb<'_, '_, '_> {
             }
             _ => return Err(bail!()),
         };
-        self.ins(op::CONST, &[sc, bits as u32, (bits >> 32) as u32], 16)
+        self.konst(sc as u8, bits)
     }
 
-    pub(super) fn path_value(&mut self, n: u32) -> B<u32> {
+    fn path_value(&mut self, n: u32) -> B<u32> {
         let r = self.tb.body.res[n as usize];
         let t = self.nty(n)?;
         if let Some((d, a)) = self.tb.callee.get(&n) {
@@ -68,202 +325,113 @@ impl Fb<'_, '_, '_> {
                     return self.const_inst(*d, args, t);
                 }
                 dk::FN | dk::ASSOC_FN => return self.ins(op::ZST, &[], 0),
-                dk::VARIANT | dk::STRUCT => return Err(bail!()),
+                dk::VARIANT | dk::STRUCT => return self.unit_ctor_or_fn(*d, t),
                 _ => {}
             }
         }
-        if res::class(r) != res::DEF {
-            return Err(bail!());
-        }
-        let d = res::payload(r);
-        match self.cx.w.kind(d) {
-            dk::FN | dk::ASSOC_FN => self.ins(op::ZST, &[], 0),
-            dk::CONST | dk::ASSOC_CONST => {
-                let mut args = vec![];
-                if let Some((_, a)) = self.tb.callee.get(&n) {
-                    for &x in a {
-                        args.push(self.mono(x)?);
+        match res::class(r) {
+            res::DEF => {
+                let d = res::payload(r);
+                match self.cx.w.kind(d) {
+                    dk::FN | dk::ASSOC_FN => self.ins(op::ZST, &[], 0),
+                    dk::CONST | dk::ASSOC_CONST => {
+                        let mut args = vec![];
+                        if let Some((_, a)) = self.tb.callee.get(&n) {
+                            for &x in a {
+                                args.push(self.mono(x)?);
+                            }
+                        }
+                        self.const_inst(d, args, t)
                     }
+                    dk::STRUCT | dk::VARIANT => self.unit_ctor_or_fn(d, t),
+                    _ => Err(bail!()),
                 }
-                self.const_inst(d, args, t)
+            }
+            res::SELF_CTOR => {
+                let d = self.cx.ent(t)[1];
+                self.unit_ctor_or_fn(d, t)
             }
             _ => Err(bail!()),
         }
     }
 
-    pub(super) fn const_inst(&mut self, def: u32, args: Vec<u32>, t: u32) -> B<u32> {
-        let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
-            Instance::Item { def, args } => (def, args),
-            _ => return Err(bail!()),
-        };
-        let f = self.cx.func_id(self.m, Key::item(d, a));
-        self.emit_call(f.0, &[], t)
-    }
-
-    // Calls (`call.rs`).
-
-    pub(super) fn call(&mut self, n: u32) -> B<u32> {
-        let tb = self.tb;
-        let ret = self.nty(n)?;
-        if self.nk(n) == k::E_METHOD {
-            let (def, a) = tb.callee.get(&n).ok_or(bail!())?;
-            let mut args = Vec::with_capacity(a.len());
-            for &x in a {
-                args.push(self.mono(x)?);
+    /// `Fx::ref_expr`: the address of a place, of a temporary, or of a promoted constant in the data image.
+    fn ref_expr(&mut self, n: u32) -> B<u32> {
+        let opn = self.kid(n, 0)?;
+        let promoted = self.fl(n) & k::F_REF_MUT == 0 && self.promotable(opn)?;
+        let st = self.adjusted(opn)?;
+        let pl = match st {
+            Sv { place: false, .. } if self.promote || promoted => self.promoted_place(st)?,
+            Sv { place: true, .. } if promoted => {
+                let l = self.tl(st.t)?;
+                let v = self.ins(op::LOAD_V, &[st.i, l.size, l.sc], 32)?;
+                self.promoted_place(Sv { i: v, t: st.t, place: false })?
             }
-            let mut vals = Vec::with_capacity(4);
-            for c in tb.body.children(n) {
-                let ck = self.nk(c);
-                if ck != k::ATTR && ck != k::PATH_SEG {
-                    vals.push(self.expr_t(c)?);
-                }
-            }
-            return self.call_def(*def, args, &vals, ret);
-        }
-        let callee = self.kid(n, 0)?;
-        let ct = self.nty(callee)?;
-        if self.cx.tkind(ct) != tk::FN_DEF {
-            return Err(bail!());
-        }
-        let e = self.cx.ent(ct);
-        let args = self.cx.list(e[2]);
-        let mut vals = Vec::with_capacity(4);
-        for c in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).skip(1) {
-            vals.push(self.expr_t(c)?);
-        }
-        self.call_def(e[1], args, &vals, ret)
-    }
-
-    pub(super) fn call_def(&mut self, def: u32, args: Vec<u32>, vals: &[Sv], ret: u32) -> B<u32> {
-        let w = self.cx.w;
-        if matches!(w.kind(def), dk::STRUCT | dk::VARIANT) || self.cx.is_foreign(def) {
-            return Err(bail!());
-        }
-        if let Some(path) = self.cx.f.paths.get(def as usize)
-            && (path.starts_with("core::intrinsics::")
-                || path.starts_with("alloc::intrinsics::")
-                || path == "core::ptr::drop_glue")
-        {
-            return Err(bail!());
-        }
-        let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
-            Instance::Item { def, args } => (def, args),
-            _ => return Err(bail!()),
+            st => self.make_place(st)?,
         };
-        if self.cx.track_caller(d) {
-            return Err(bail!());
-        }
-        let f = self.cx.func_id(self.m, Key::item(d, a));
-        self.emit_call(f.0, vals, ret)
+        self.ins(op::BORROW, &[pl.i], 72)
     }
 
-    /// `Fx::emit_call` of function `fid` with arguments `vals` and a result of type `ret`.
-    pub(super) fn emit_call(&mut self, fid: u32, vals: &[Sv], ret: u32) -> B<u32> {
-        if vals.len() >= crate::flat::twin::MAX_ARGS as usize {
-            return Err(bail!());
-        }
-        let r = self.tl(ret)?;
-        let mut w: Vec<u32> = Vec::with_capacity(6 + 3 * vals.len());
-        w.extend_from_slice(&[fid, r.size, r.align, r.sc, 0, vals.len() as u32]);
-        for v in vals {
-            let l = self.tl(v.t)?;
-            w.extend_from_slice(&[v.i, l.size, l.align]);
-        }
-        w[4] = (self.cx.tkind(ret) == tk::NEVER) as u32;
-        self.ins(op::CALL, &w, 64 + 64 * vals.len() as u32)
+    /// `Fx::promoted_place`: room in the data image, the value stored there.
+    fn promoted_place(&mut self, v: Sv) -> B<Sv> {
+        let l = self.tl(v.t)?;
+        let off = self.m.add_data(&vec![0u8; l.size.max(1) as usize], l.align.max(1) as usize);
+        let p = self.ins(op::GADDR, &[off, 0], 16)?;
+        let pl = self.ins(op::DEREF, &[p, 0], 0)?;
+        self.ins(op::STORE_V, &[pl, v.i, l.size], 32)?;
+        Ok(Sv { i: pl, t: v.t, place: true })
     }
 
-    /// `Fx::emit_return` (no drops in the flat path yet).
-    pub(super) fn emit_return(&mut self, v: Option<Sv>) -> B<()> {
-        let l = self.tl(self.ret_ty)?;
-        let vi = v.map_or(NONE, |v| v.i);
-        self.ins(op::RET, &[vi, l.size, l.align], 128)?;
-        Ok(())
-    }
-
-    // Blocks and statements (`expr_ctl.rs`, `stmt.rs`).
-
-    pub(super) fn block_expr(&mut self, n: u32) -> B<u32> {
-        let fl = self.fl(n);
-        if fl & k::F_TRY != 0 {
-            return Err(bail!());
+    fn promotable(&mut self, n: u32) -> B<bool> {
+        if !self.promotable_expr(n) {
+            return Ok(false);
         }
         let t = self.nty(n)?;
-        if fl & k::F_CONST != 0 && self.tl(t)?.size == 0 {
-            return self.ins(op::ZST, &[], 0);
-        }
-        let l = self.tl(t)?;
-        let dst = if l.size == 0 { NONE } else { self.ins(op::OBJ, &[l.size, l.align], 32)? };
-        if fl & k::F_BLOCK_LABEL != 0 {
-            return Err(bail!());
-        }
-        self.ins(op::NEW_BLOCK, &[], 0)?;
-        let tb = self.tb;
-        let body = &tb.body;
-        let is_stmt = |c: &u32| !matches!(body.kind[*c as usize], k::LIFETIME | k::ATTR);
-        let last = body.children(n).filter(is_stmt).last();
-        for c in body.children(n).filter(is_stmt) {
-            if Some(c) == last && self.nk(c) == k::STMT_EXPR {
-                let e = self.kid(c, 0)?;
-                let v = self.expr_t(e)?;
-                if dst != NONE {
-                    let vl = self.tl(v.t)?;
-                    self.ins(op::STORE_V, &[dst, v.i, vl.size], 32)?;
-                }
-            } else {
-                self.stmt(c)?;
-            }
-        }
-        if dst == NONE {
-            return self.ins(op::ZST, &[], 0);
-        }
-        self.ins(op::LOAD_V, &[dst, l.size, l.sc], 32)
+        Ok(!self.cx.needs_drop(t) && self.freeze(t))
     }
 
-    pub(super) fn stmt(&mut self, c: u32) -> B<()> {
-        match self.nk(c) {
-            k::STMT_LET => self.let_stmt(c),
-            k::STMT_EXPR | k::STMT_SEMI => {
-                let e = self.kid(c, 0)?;
-                let v = self.expr_t(e)?;
-                if self.cx.needs_drop(v.t) {
-                    return Err(bail!());
-                }
-                Ok(())
+    fn promotable_expr(&self, n: u32) -> bool {
+        if self.tb.adj.get(&n).is_some_and(|a| !a.is_empty()) {
+            return false;
+        }
+        let kids: Vec<u32> = self.tb.body.children(n).filter(|&c| self.nk(c) != k::ATTR).collect();
+        match self.nk(n) {
+            k::E_LIT => true,
+            k::E_PATH => {
+                let def = match self.tb.callee.get(&n) {
+                    Some(&(d, _)) => d,
+                    None => {
+                        let r = self.tb.body.res[n as usize];
+                        if res::class(r) != res::DEF {
+                            return false;
+                        }
+                        res::payload(r)
+                    }
+                };
+                matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STRUCT | dk::VARIANT)
             }
-            _ => Err(bail!()),
+            k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0]),
+            k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0]),
+            k::E_TUPLE | k::E_ARRAY => kids.iter().all(|&c| self.promotable_expr(c)),
+            k::E_REPEAT => self.promotable_expr(kids[0]),
+            k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c)),
+            k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c)),
+            k::E_CALL => {
+                let r = self.tb.body.res[kids[0] as usize];
+                res::class(r) == res::DEF
+                    && matches!(self.cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT)
+                    && kids[1..].iter().all(|&c| self.promotable_expr(c))
+            }
+            _ => false,
         }
     }
 
-    pub(super) fn let_stmt(&mut self, c: u32) -> B<()> {
-        let fl = self.fl(c);
-        if fl & k::F_LET_ELSE != 0 {
-            return Err(bail!());
+    fn freeze(&mut self, t: u32) -> bool {
+        match self.cx.kind_of(t) {
+            Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
+            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze(f)),
+            Kind::Array(e, _) => self.freeze(e),
+            _ => true,
         }
-        let pat = self.kid(c, 0)?;
-        let init =
-            if fl & k::F_LET_INIT != 0 { Some(self.kid(c, if fl & k::F_HAS_TY != 0 { 2 } else { 1 })?) } else { None };
-        let pe = self.tb.pexp[pat as usize];
-        let t = if pe == 0 { self.nty(pat)? } else { self.mono(pe)? };
-        let simple = self.nk(pat) == k::PAT_IDENT
-            && self.tb.body.res[pat as usize] == 0
-            && self.fl(pat) & k::F_HAS_SUB == 0
-            && self.binding_mode(pat, t)? == 0;
-        if !simple {
-            return Err(bail!());
-        }
-        // `declare_local`.
-        let l = self.tl(t)?;
-        let pl = self.ins(op::OBJ, &[l.size, l.align], 32)?;
-        self.sc.locals.insert(pat, (pl, t));
-        if self.cx.needs_drop(t) {
-            return Err(bail!());
-        }
-        if let Some(e) = init {
-            let v = self.expr_t(e)?;
-            let vl = self.tl(v.t)?;
-            self.ins(op::STORE_V, &[pl, v.i, vl.size], 32)?;
-        }
-        Ok(())
     }
 }

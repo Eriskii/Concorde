@@ -151,6 +151,28 @@ inline void emit_return(thread Mach& m, bool has_v, uint4 v, uint rsize, uint ra
     block(m);
 }
 
+// `FuncBuilder::pair_slot`: `(value, flag)`, the flag within byte reach.
+inline uint pair_slot(thread Mach& m, uint ty) {
+    uint o = slot_bytes(m, tsize(ty) + 1u, tsize(ty));
+    if (o + tsize(ty) + 1u > 4096u) { m_fail(m, ST_OUT_OF_REACH); }
+    return o;
+}
+
+// `Fx::int_conv` of slot `s`.
+inline uint int_conv(thread Mach& m, uint s, uint from, uint to, bool sgn) {
+    if (from == to || (from == TY_I64 && to == TY_I64)) { return s; }
+    if (tsize(to) < tsize(from) && s + tsize(to) > reach_of(to)) {
+        return ld(m, pl_d(DESC_FR, s, 0u, FL_NONE), to);
+    }
+    uint d = slot(m, to);
+    if (tsize(to) > tsize(from)) {
+        m_op(m, sgn ? OP_SEXT : OP_ZEXT, to, from, d, s, 0u);
+    } else {
+        m_op(m, OP_TRUNC, to, 0u, d, s, 0u);
+    }
+    return d;
+}
+
 // One instruction (`twin::run::step`); `w` its operands, `i` its index.
 inline uint4 step(thread Mach& m, uint opc, device const uint* w, uint len, device const uint4* vals, uint i,
                   device uint* argv) {
@@ -256,6 +278,70 @@ inline uint4 step(thread Mach& m, uint opc, device const uint* w, uint len, devi
         m_op(m, OP_TRAP, TY_I8, 0u, 0u, 0u, 0u);
         block(m);
         return D_EMPTY;
+    // Micro-instructions (`twin/micro.rs`).
+    case I_OP: {
+        uint o0 = (w[6] & 1u) != 0u ? V(3).y : w[3];
+        uint o1 = (w[6] & 2u) != 0u ? V(4).y : w[4];
+        uint o2 = (w[6] & 4u) != 0u ? V(5).y : w[5];
+        m_op(m, w[0], w[1], w[2], o0, o1, o2);
+        return D_EMPTY;
+    }
+    case I_TMP:
+        return sc_d(slot(m, w[0]), w[0]);
+    case I_SC:
+        return sc_d(msc(m, V(0), w[1]), w[1]);
+    case I_LD:
+        return sc_d(ld(m, V(0), w[1]), w[1]);
+    case I_ST:
+        st(m, V(0), w[1], V(2).y);
+        return D_EMPTY;
+    case I_BLK:
+        return uint4(0u, new_block(m), 0u, 0u);
+    case I_PLACE:
+        place(m, V(0).y);
+        return D_EMPTY;
+    case I_BLOCK: {
+        uint b = new_block(m);
+        place(m, b);
+        return uint4(0u, b, 0u, 0u);
+    }
+    case I_GOTO:
+        br(m, V(0).y);
+        block(m);
+        return D_EMPTY;
+    case I_ENTER: {
+        uint b = V(0).y;
+        br(m, b);
+        place(m, b);
+        return D_EMPTY;
+    }
+    case I_PAIR:
+        return sc_d(pair_slot(m, w[0]), w[0]);
+    case I_FLAG:
+        return sc_d(V(0).y + tsize(w[1]), TY_I8);
+    case I_INT_CONV: {
+        uint4 x = V(0);
+        if (d_tag(x) != DESC_SC) { m_fail(m, ST_BAD_OPERAND); return D_ZST; }
+        return sc_d(int_conv(m, x.y, w[1], w[2], w[3] != 0u), w[2]);
+    }
+    case I_GADDR: {
+        uint d = slot(m, TY_PTR);
+        m_op(m, OP_GLOBALADDR, TY_PTR, w[1], d, w[0], 0u);
+        return sc_d(d, TY_PTR);
+    }
+    case I_FIELD: {
+        uint4 p = V(0);
+        uint meta = (w[2] != 0u && d_has_meta(p)) ? p.w : FL_NONE;
+        return pl_d(d_base(p), p.y, p.z + w[1], meta);
+    }
+    case I_FAT: {
+        uint4 a = V(0);
+        uint4 mm = V(1);
+        uint4 f = obj(m, 16u, 8u);
+        st(m, f, TY_PTR, a.y);
+        st(m, uint4(f.x, f.y, f.z + 8u, f.w), TY_I64, mm.y);
+        return f;
+    }
     case I_FIN_END: {
         place(m, m.init_blk);
         br(m, m.body_blk);

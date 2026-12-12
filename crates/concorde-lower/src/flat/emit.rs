@@ -90,11 +90,13 @@ impl<'g> Emitter<'g> {
             }
             _ => twin::run_batch(words, fns, base),
         };
-        for (o, &(s, fid)) in outs.iter().zip(owners) {
+        for (i, (o, &(s, fid))) in outs.iter().zip(owners).enumerate() {
             if o.status != status::OK {
+                let f = fns[i];
                 return Err(format!(
-                    "flat lowering: emission of function {fid} of shard {s} failed (status {})",
-                    o.status
+                    "flat lowering: emission of function {fid} of shard {s} failed (status {}); program: {}",
+                    o.status,
+                    super::prog::show(&words[f.lo as usize..f.hi as usize])
                 ));
             }
             self.placed[s].push((fid, (o.op_lo, o.op_lo + o.n_ops), (o.blk_lo, o.blk_lo + o.n_blocks)));

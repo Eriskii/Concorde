@@ -183,10 +183,7 @@ impl Mach<'_> {
                 }
                 [desc::EMPTY, 0, 0, 0]
             }
-            _ => {
-                self.fail(status::BAD_OPCODE);
-                ZST_D
-            }
+            _ => self.micro(opc, w, vals, i),
         }
     }
 }

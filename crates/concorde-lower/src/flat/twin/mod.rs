@@ -11,6 +11,7 @@
 //! `MAX_ARGS`), and the work per instruction is a fixed number of ops.
 
 mod call;
+mod micro;
 mod run;
 
 pub use run::{count, count_steps, emit, run_batch};

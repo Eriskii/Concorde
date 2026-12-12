@@ -1,24 +1,30 @@
 //! The resolve walk: one instance's typed body to a flat program (`prog.rs`), on the CPU, for the constructs the flat
-//! path covers. It walks the body exactly as the lowerer does (`item.rs`, `expr.rs`, `expr_ctl.rs`, `stmt.rs`,
-//! `call.rs`) and makes the same queries of the world in the same order (types, layouts, drop needs, instances,
-//! function ids), so its effects on the shard's state are the lowerer's. Where the lowerer would emit ops it appends
-//! instructions; where it would take a path the flat path does not cover, the walk stops (`Bail`) before anything the
-//! lowerer would not have done, and the lowerer lowers the instance from the start: what the walk did is then a prefix
-//! of what the lowerer does.
+//! path covers. It walks the body exactly as the lowerer does (`item.rs`, `expr*.rs`, `stmt.rs`, `call.rs`, `adt.rs`,
+//! `panic.rs`, `caller.rs`) and makes the same queries of the world in the same order (types, layouts, drop needs,
+//! instances, function ids, data and locations), so its effects on the shard's state are the lowerer's. Where the
+//! lowerer would emit ops it appends instructions; where it would take a path the flat path does not cover, the walk
+//! stops (`Bail`) before anything the lowerer would not have done, and the lowerer lowers the instance from the start:
+//! what the walk did is then a prefix of what the lowerer does.
+//!
+//! `expr.rs`: values, places, adjustments, literals, paths, references. `call.rs`: calls, constructors, caller
+//! locations, the panic blocks. `ops.rs`: operators and casts. `ctl.rs`: blocks, `if`, statements, return.
 
+mod call;
+mod ctl;
 mod expr;
+mod ops;
 
-use super::prog::{NO_SC, Prog, op};
+use super::prog::{NO_SC, NONE, Prog, op};
 use super::twin;
 use crate::cx::Cx;
 use crate::inst::{Key, kind};
 use concorde_check::ast::k;
-use concorde_check::cx::Adj;
 use concorde_check::typed::TypedBody;
-use concorde_codegen::ir::ModuleBuf;
+use concorde_codegen::cpu::StencilCheck;
+use concorde_codegen::ir::{ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
-use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{tk, ty};
+use concorde_resolve::consts::dk;
+use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 /// Why the walk stopped: the lowerer takes the instance (its own error, if any, becomes the stub's reason). The site
@@ -51,6 +57,22 @@ pub struct Tl {
     pub sc: u32,
 }
 
+/// An operand of a micro-op: an instruction's slot (or block id), or a literal word.
+#[derive(Clone, Copy)]
+pub enum O {
+    I(u32),
+    L(u32),
+}
+
+/// A check's cold block, emitted at the end (`panic.rs`): the block, the lang item under `core::panicking`, its
+/// `usize` arguments and the site.
+pub struct PanicSite {
+    blk: u32,
+    lang: &'static str,
+    args: Vec<u32>,
+    site: u32,
+}
+
 /// Bytes of narrow slots a function may allocate before some could fall out of direct reach (4 KiB, less the
 /// outgoing-argument area); the walk counts an upper bound per instruction and stops beyond it.
 const SLOT_BUDGET: u32 = 4096 - 192 - 64;
@@ -60,6 +82,18 @@ const SLOT_BUDGET: u32 = 4096 - 192 - 64;
 pub struct Scratch {
     pub locals: FxMap<u32, (u32, u32)>,
     pub tmemo: FxMap<u32, u32>,
+    pub stencils: Option<StencilCheck>,
+    /// The kind of value each instruction of the function makes (`vk`).
+    pub kinds: Vec<u8>,
+}
+
+/// Kinds of values (what emission's descriptors will be): nothing, zero-sized, a scalar, a place (with its metadata).
+mod vk {
+    pub const EMPTY: u8 = 0;
+    pub const ZST: u8 = 1;
+    pub const SC: u8 = 2;
+    pub const PL: u8 = 3;
+    pub const META: u8 = 4;
 }
 
 pub struct Fb<'w, 'c, 'a> {
@@ -72,6 +106,13 @@ pub struct Fb<'w, 'c, 'a> {
     pub ret_ty: u32,
     /// Upper bound of the narrow slot bytes allocated so far.
     pub slots: u32,
+    /// The body node whose code is being emitted (`Fx::site`).
+    pub site: u32,
+    pub panics: Vec<PanicSite>,
+    /// The incoming `&'static Location` of a `#[track_caller]` instance (the instruction holding it).
+    pub caller_loc: Option<u32>,
+    /// A const or static initializer (`Fx::promote`).
+    pub promote: bool,
 }
 
 /// The node kinds the walk may meet: a body with any other stops it before its first query (most bodies the walk
@@ -105,6 +146,13 @@ const KINDS: [u64; 3] = {
         k::E_METHOD,
         k::E_BLOCK,
         k::E_PAREN,
+        k::E_UNARY,
+        k::E_BINARY,
+        k::E_CAST,
+        k::E_FIELD,
+        k::E_TUPLE_FIELD,
+        k::E_IF,
+        k::E_REF,
     ];
     let mut i = 0;
     while i < ks.len() {
@@ -155,7 +203,76 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         if self.p.n_instr() + 1 >= twin::MAX_INSTR || self.p.cur_words() + w.len() as u32 + 1 > twin::MAX_FN_WORDS {
             return Err(bail!());
         }
+        let kind = self.value_kind(opc, w)?;
+        self.sc.kinds.push(kind);
         Ok(self.p.ins(opc, w))
+    }
+
+    /// The kind of value instruction `opc` makes (`vk`), as emission derives it from its operands' kinds; where the
+    /// lowerer fails on its operands' values (a fat pointer not in memory, a scalar wanted from a zero-sized value),
+    /// the walk stops, and the lowerer makes the function the stub it makes.
+    fn value_kind(&self, opc: u32, w: &[u32]) -> B<u8> {
+        let k = |i: usize| self.sc.kinds.get(w[i] as usize).copied().unwrap_or(vk::EMPTY);
+        Ok(match opc {
+            op::PARAM_PL | op::OBJ | op::V_PLACE | op::FAT => vk::PL,
+            op::CONST | op::TMP | op::LD | op::GADDR | op::PAIR | op::FLAG | op::INT_CONV => vk::SC,
+            op::SC => {
+                if k(0) == vk::ZST {
+                    return Err(bail!());
+                }
+                vk::SC
+            }
+            op::LOAD_V | op::UNDEF => {
+                let (size, sc) = if opc == op::LOAD_V { (w[1], w[2]) } else { (w[0], w[2]) };
+                if size == 0 {
+                    vk::ZST
+                } else if sc != NO_SC {
+                    vk::SC
+                } else if opc == op::LOAD_V {
+                    k(0)
+                } else {
+                    vk::PL
+                }
+            }
+            op::BORROW => {
+                if k(0) & vk::META != 0 {
+                    vk::PL
+                } else {
+                    vk::SC
+                }
+            }
+            op::DEREF => {
+                let x = k(0);
+                if w[1] != 0 {
+                    if x & 3 != vk::PL {
+                        return Err(bail!());
+                    }
+                    vk::PL | vk::META
+                } else {
+                    if x == vk::ZST {
+                        return Err(bail!());
+                    }
+                    vk::PL
+                }
+            }
+            op::FIELD => vk::PL | if w[2] != 0 { k(0) & vk::META } else { 0 },
+            op::CALL => {
+                let n = w[5] as usize;
+                for j in 0..n {
+                    if matches!(Self::abi(w[7 + 3 * j]), 1 | 2) && k(6 + 3 * j) == vk::ZST {
+                        return Err(bail!());
+                    }
+                }
+                match (w[4] != 0, Self::abi(w[1])) {
+                    (true, _) | (_, 0) => vk::ZST,
+                    (_, 3) => vk::PL,
+                    _ if w[3] != NO_SC => vk::SC,
+                    _ => vk::PL,
+                }
+            }
+            op::ZST => vk::ZST,
+            _ => vk::EMPTY,
+        })
     }
 
     fn mono(&mut self, t: u32) -> B<u32> {
@@ -189,6 +306,105 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         }
     }
 
+    // `FuncBuilder` and the `Fx` helpers over it, as micro-instructions.
+
+    /// `Fx::konst` (not 128-bit).
+    fn konst(&mut self, ty: u8, v: u64) -> B<u32> {
+        if ty == TY_I128 {
+            return Err(bail!());
+        }
+        self.ins(op::CONST, &[ty as u32, v as u32, (v >> 32) as u32], 16)
+    }
+
+    fn tmp(&mut self, ty: u8) -> B<u32> {
+        self.ins(op::TMP, &[ty as u32], 16)
+    }
+
+    /// `FuncBuilder::op`; an op without a stencil stops the walk (the lowerer makes that function a stub).
+    fn op(&mut self, code: u8, ty: u8, flags: u16, d: O, a: O, b: O) -> B<()> {
+        let lit = |o: O| if let O::L(x) = o { x } else { 0 };
+        let probe = Op { code, ty, flags, d: lit(d), a: lit(a), b: lit(b) };
+        if !matches!(code, OP_CONST | OP_COPYN | OP_MEMCPY)
+            && self.sc.stencils.get_or_insert_with(StencilCheck::new).first_missing(&[probe]).is_some()
+        {
+            return Err(bail!());
+        }
+        let (mut w, mut mask) = ([code as u32, ty as u32, flags as u32, 0, 0, 0, 0], 0);
+        for (j, o) in [d, a, b].into_iter().enumerate() {
+            w[3 + j] = match o {
+                O::I(i) => {
+                    mask |= 1 << j;
+                    i
+                }
+                O::L(x) => x,
+            };
+        }
+        w[6] = mask;
+        self.ins(op::OP, &w, 0)?;
+        Ok(())
+    }
+
+    /// `d = a <code> b` into a fresh slot of `ty` (`bin_new`).
+    fn bin_new(&mut self, code: u8, ty: u8, a: u32, b: u32) -> B<u32> {
+        let d = self.tmp(ty)?;
+        self.op(code, ty, 0, O::I(d), O::I(a), O::I(b))?;
+        Ok(d)
+    }
+
+    fn copy(&mut self, ty: u8, d: u32, a: u32) -> B<()> {
+        self.op(OP_COPY, ty, 0, O::I(d), O::I(a), O::L(0))
+    }
+
+    fn new_block(&mut self) -> B<u32> {
+        self.ins(op::BLK, &[], 0)
+    }
+
+    fn place(&mut self, b: u32) -> B<()> {
+        self.ins(op::PLACE, &[b], 0).map(|_| ())
+    }
+
+    fn goto(&mut self, b: u32) -> B<()> {
+        self.ins(op::GOTO, &[b], 0).map(|_| ())
+    }
+
+    fn enter(&mut self, b: u32) -> B<()> {
+        self.ins(op::ENTER, &[b], 0).map(|_| ())
+    }
+
+    fn jmp_cmp(&mut self, code: u8, ty: u8, a: u32, b: u32, target: u32) -> B<()> {
+        self.op(code, ty, 0, O::I(target), O::I(a), O::I(b))
+    }
+
+    fn jmp_nz(&mut self, c: u32, target: u32) -> B<()> {
+        self.op(OP_JMPNZ, TY_I8, 0, O::L(0), O::I(c), O::I(target))
+    }
+
+    fn jmp_z(&mut self, c: u32, target: u32) -> B<()> {
+        self.op(OP_JMPZ, TY_I8, 0, O::L(0), O::I(c), O::I(target))
+    }
+
+    /// `if c goto t else goto f`, then a fresh block (`Fx::branch`).
+    fn branch(&mut self, c: u32, t: u32, f: u32) -> B<()> {
+        self.jmp_nz(c, t)?;
+        self.op(OP_BR, TY_I8, 0, O::L(0), O::I(f), O::L(0))?;
+        self.ins(op::BLOCK, &[], 0).map(|_| ())
+    }
+
+    fn ld(&mut self, p: u32, ty: u8) -> B<u32> {
+        self.ins(op::LD, &[p, ty as u32], 32)
+    }
+
+    fn st(&mut self, p: u32, ty: u8, v: u32) -> B<()> {
+        self.ins(op::ST, &[p, ty as u32, v], 16).map(|_| ())
+    }
+
+    /// `Fx::sc`: the scalar slot of a value of IR type `ty`.
+    fn sc(&mut self, v: u32, ty: u32) -> B<u32> {
+        self.ins(op::SC, &[v, ty], 32)
+    }
+
+    // Functions.
+
     /// `Fx::lower_item` for an instance of kind `ITEM`.
     pub fn item(cx: &'c mut Cx<'a>, m: &'c mut ModuleBuf, key: &Key, p: &'c mut Prog, sc: &'c mut Scratch) -> B<()> {
         if key.kind != kind::ITEM || cx.small_reserve > 0 || call_trace() {
@@ -200,25 +416,43 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         }
         sc.locals.clear();
         sc.tmemo.clear();
-        let mut fb = Fb { cx, m, tb: &tb, args: &key.args, p, sc, ret_ty: 0, slots: 0 };
+        sc.kinds.clear();
+        let mut fb = Fb {
+            cx,
+            m,
+            tb: &tb,
+            args: &key.args,
+            p,
+            sc,
+            ret_ty: 0,
+            slots: 0,
+            site: NONE,
+            panics: vec![],
+            caller_loc: None,
+            promote: false,
+        };
         fb.lower_item(key.def)
     }
 
     fn lower_item(&mut self, def: u32) -> B<()> {
         let tb = self.tb;
-        if matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC) {
-            // `promote` only changes `&rvalue`, which the walk does not cover.
-        }
+        self.promote = matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC);
         let ret = self.mono(tb.ret)?;
         self.ret_ty = ret;
-        let mut pts = Vec::with_capacity(tb.params.len());
+        let mut pts = Vec::with_capacity(tb.params.len() + 1);
         for &pt in &tb.params {
             pts.push(self.mono(pt)?);
         }
-        if self.cx.track_caller(def) {
-            return Err(bail!());
+        // `#[track_caller]`: the caller's `&'static Location` comes last.
+        let tracks = self.cx.track_caller(def);
+        if tracks {
+            pts.push(self.cx.loc_ref_ty().map_err(|_| bail!())?);
         }
         let pls = self.incoming(&pts, ret)?;
+        if tracks {
+            let p = self.ld(*pls.last().ok_or(bail!())?, TY_PTR)?;
+            self.caller_loc = Some(p);
+        }
         self.ins(op::BEGIN, &[], 0)?;
         let body = &tb.body;
         if let Some(pn) = body.first_of(0, k::PARAMS) {
@@ -240,7 +474,13 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         let block = body.children(0).filter(|&c| body.kind[c as usize] == k::E_BLOCK).last().ok_or(bail!())?;
         let v = self.expr_t(block)?;
         self.emit_return(Some(v))?;
+        self.finish()
+    }
+
+    /// `Fx::finish`: the panic blocks of the checks, then the init block and the frame.
+    fn finish(&mut self) -> B<()> {
         self.ins(op::FIN_TRAP, &[], 0)?;
+        self.emit_panics()?;
         self.ins(op::FIN_END, &[], 0)?;
         Ok(())
     }
@@ -268,6 +508,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         }
         self.budget(16 * irtys.len() as u32)?;
         self.p.ins2(op::PARAMS, &[irtys.len() as u32, (rabi == 3) as u32], &irtys);
+        self.sc.kinds.push(vk::EMPTY);
         let mut si = (rabi == 3) as u32;
         let mut out = Vec::with_capacity(tys.len());
         for &a in &abis {
@@ -320,142 +561,5 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             }
         }
         d
-    }
-
-    // Values and places (`expr.rs`).
-
-    fn is_place(&self, n: u32) -> bool {
-        match self.nk(n) {
-            k::E_FIELD_INIT if self.tb.body.children(n).any(|c| self.nk(c) != k::ATTR) => false,
-            k::E_PATH | k::E_FIELD_INIT => {
-                let r = self.tb.body.res[n as usize];
-                match res::class(r) {
-                    res::LOCAL => true,
-                    res::DEF => self.cx.w.kind(res::payload(r)) == dk::STATIC,
-                    _ => false,
-                }
-            }
-            k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX => true,
-            k::E_UNARY => self.fl(n) & 3 == k::U_DEREF,
-            k::E_PAREN => self.kid(n, 0).is_ok_and(|c| self.is_place(c)),
-            _ => false,
-        }
-    }
-
-    fn raw_state(&mut self, n: u32) -> B<Sv> {
-        if self.is_place(n) {
-            self.place_raw(n)
-        } else {
-            let t = self.nty(n)?;
-            let i = self.expr_raw(n)?;
-            Ok(Sv { i, t, place: false })
-        }
-    }
-
-    fn adjusted(&mut self, n: u32) -> B<Sv> {
-        let tb = self.tb;
-        let mut st = self.raw_state(n)?;
-        if let Some(adjs) = tb.adj.get(&n) {
-            for a in adjs {
-                st = self.apply_adj(st, *a, n)?;
-            }
-        }
-        Ok(st)
-    }
-
-    fn apply_adj(&mut self, st: Sv, a: Adj, n: u32) -> B<Sv> {
-        match a {
-            Adj::Deref { overloaded: false } => {
-                if self.cx.tkind(st.t) == tk::ARRAY {
-                    return Ok(st);
-                }
-                if self.cx.box_inner(st.t).is_some() {
-                    return Err(bail!());
-                }
-                let v = self.state_value(st, None)?;
-                let Some(pt) = self.cx.pointee(v.t) else { return Err(bail!()) };
-                self.deref_place(v, pt)
-            }
-            Adj::Borrow { mutable } => {
-                let pl = self.make_place(st)?;
-                let rt = self.cx.tcx().mk(if mutable { tk::REF_MUT } else { tk::REF }, pl.t, 0);
-                let i = self.ins(op::BORROW, &[pl.i], 72)?;
-                Ok(Sv { i, t: rt, place: false })
-            }
-            Adj::MutToConst => {
-                let v = self.state_value(st, None)?;
-                let tgt = match self.tb.coerce_to.get(&n).copied() {
-                    Some(x) => self.mono(x)?,
-                    None => v.t,
-                };
-                Ok(Sv { i: v.i, t: tgt, place: false })
-            }
-            Adj::NeverToAny => {
-                let tgt = match self.tb.coerce_to.get(&n).copied() {
-                    Some(x) => self.mono(x)?,
-                    None => ty::UNIT,
-                };
-                let l = self.tl(tgt)?;
-                let i = self.ins(op::UNDEF, &[l.size, l.align, l.sc], 64)?;
-                Ok(Sv { i, t: tgt, place: false })
-            }
-            _ => Err(bail!()),
-        }
-    }
-
-    /// `Fx::ptr_parts` of a pointer value of type `v.t`, as the place it points to (of type `pt`).
-    fn deref_place(&mut self, v: Sv, pt: u32) -> B<Sv> {
-        let fat = self.cx.is_fat(v.t);
-        let i = self.ins(op::DEREF, &[v.i, fat as u32], 64)?;
-        Ok(Sv { i, t: pt, place: true })
-    }
-
-    fn make_place(&mut self, st: Sv) -> B<Sv> {
-        if st.place {
-            return Ok(st);
-        }
-        let l = self.tl(st.t)?;
-        let i = self.ins(op::V_PLACE, &[st.i, l.size, l.align], 48)?;
-        if self.cx.needs_drop(st.t) {
-            return Err(bail!());
-        }
-        Ok(Sv { i, t: st.t, place: true })
-    }
-
-    fn state_value(&mut self, st: Sv, origin: Option<u32>) -> B<Sv> {
-        if !st.place {
-            return Ok(st);
-        }
-        let l = self.tl(st.t)?;
-        if self.cx.needs_drop(st.t) && origin.is_some() {
-            return Err(bail!());
-        }
-        let i = self.ins(op::LOAD_V, &[st.i, l.size, l.sc], 32)?;
-        Ok(Sv { i, t: st.t, place: false })
-    }
-
-    pub fn expr_t(&mut self, n: u32) -> B<Sv> {
-        let st = self.adjusted(n)?;
-        self.state_value(st, Some(n))
-    }
-
-    fn place_raw(&mut self, n: u32) -> B<Sv> {
-        match self.nk(n) {
-            k::E_PAREN => {
-                let c = self.kid(n, 0)?;
-                let st = self.adjusted(c)?;
-                self.make_place(st)
-            }
-            k::E_PATH | k::E_FIELD_INIT => {
-                let r = self.tb.body.res[n as usize];
-                if res::class(r) != res::LOCAL {
-                    return Err(bail!());
-                }
-                let var = self.binding_root(res::payload(r));
-                let &(i, t) = self.sc.locals.get(&var).ok_or(bail!())?;
-                Ok(Sv { i, t, place: true })
-            }
-            _ => Err(bail!()),
-        }
     }
 }

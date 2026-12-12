@@ -386,26 +386,39 @@ impl Fx<'_, '_, '_> {
     /// of a method call or a call's argument inside them is an ordinary temporary (`let v = (D(1).len(), ..)` dropped
     /// `D(1)` at the end of the scope instead of the statement).
     pub fn expr_raw(&mut self, n: u32) -> R<V> {
-        let ext = matches!(
-            self.nk(n),
-            k::E_REF
-                | k::E_TUPLE
-                | k::E_ARRAY
-                | k::E_STRUCT
-                | k::E_FIELD_INIT
-                | k::E_CAST
-                | k::E_BLOCK
-                | k::E_PAREN
-                | k::E_IF
-                | k::E_MATCH
-        );
-        if ext || !self.extending {
+        if !self.extending || self.extending_expr(n)? {
             return self.expr_kind(n);
         }
         self.extending = false;
         let r = self.expr_kind(n);
         self.extending = true;
         r
+    }
+
+    /// Whether `n` is an extending expression (rustc's `record_rvalue_scope_if_borrow_expr`): `&`, tuples, arrays,
+    /// struct literals and calls of tuple-struct and variant constructors, casts, blocks (their tails), `if` and
+    /// `match` (their arms).
+    pub fn extending_expr(&mut self, n: u32) -> R<bool> {
+        Ok(match self.nk(n) {
+            k::E_REF
+            | k::E_TUPLE
+            | k::E_ARRAY
+            | k::E_STRUCT
+            | k::E_FIELD_INIT
+            | k::E_CAST
+            | k::E_BLOCK
+            | k::E_PAREN
+            | k::E_IF
+            | k::E_MATCH => true,
+            k::E_CALL => {
+                let ct = self.nty(self.kids(n)[0])?;
+                self.cx.tkind(ct) == tk::FN_DEF && {
+                    let def = self.cx.ent(ct)[1];
+                    matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT)
+                }
+            }
+            _ => false,
+        })
     }
 
     fn expr_kind(&mut self, n: u32) -> R<V> {

@@ -3,7 +3,7 @@
 use crate::R;
 use crate::abi::Abi;
 use crate::expr::V;
-use crate::fx::{Fx, LoopCx, Pl};
+use crate::fx::{Fx, Pl};
 use crate::ty::TL;
 use concorde_check::ast::{NONE, k};
 use concorde_codegen::ir::Block;
@@ -53,22 +53,28 @@ impl Fx<'_, '_, '_> {
         let end = self.b.new_block();
         if labeled {
             let label = self.tb.body.payload[kids[0] as usize];
-            self.loops.push(LoopCx { label, brk: end, cont: None, res: dst, depth: self.scopes.len(), node: n });
+            let l = self.loop_cx(label, end, None, dst, self.scopes.len(), n);
+            self.loops.push(l);
         }
         self.push_scope();
         let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
         // Edition 2024 drops the tail's temporaries before the block's locals; older editions after them (they belong
         // to the enclosing statement or terminating scope).
         let mut tail = None;
+        // A `let` initializer's extension reaches through the tail, not into the statements (but `super let`s).
+        let ext = std::mem::replace(&mut self.extending, false);
+        let saved_super = (std::mem::replace(&mut self.super_ext, ext), std::mem::take(&mut self.super_pending));
         for (i, &c) in stmts.iter().enumerate() {
             if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
                 let e = self.kids(c)[0];
                 let mark = self.temps.len();
-                let late = self.edition < 2024;
+                let late = self.node_edition(n) < 2024;
                 if late {
                     self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
                 }
+                self.extending = ext;
                 let r = self.expr_t(e);
+                self.extending = false;
                 if late {
                     self.tail_level = None;
                 }
@@ -86,7 +92,20 @@ impl Fx<'_, '_, '_> {
                 self.stmt(c)?;
             }
         }
+        self.extending = ext;
+        self.super_ext = saved_super.0;
         self.pop_scope()?;
+        // `super let` bindings outlive the block: as temporaries of the statement around it, or, when the block is
+        // extended into an outer `super let`, with that one's binding.
+        let mine = std::mem::replace(&mut self.super_pending, saved_super.1);
+        if ext && self.ext_super {
+            self.super_pending.extend(mine);
+        } else {
+            for mut e in mine {
+                e.depth = self.tail_level.unwrap_or(self.scopes.len().saturating_sub(1) as u32);
+                self.temps.push(e);
+            }
+        }
         // Before 2024 the tail's temporaries are the enclosing statement's, dropped with its other ones in creation
         // order; a terminating scope (`term_into`) drops them here.
         if let Some(mark) = tail
@@ -99,6 +118,15 @@ impl Fx<'_, '_, '_> {
             self.enter(end);
         }
         Ok(self.finish_result(dst, &tl))
+    }
+
+    /// The edition of node `n`'s span (its first token's: a macro's for the tokens it wrote), which decides
+    /// rustc's edition-dependent scopes (2024's block tails and `if let` rescoping); the body's crate's when unknown.
+    pub fn node_edition(&self, n: u32) -> u16 {
+        match self.tb.body.tok.get(n as usize).copied() {
+            Some(t) if t != NONE => self.cx.edition_of_tok(t).unwrap_or(self.edition),
+            _ => self.edition,
+        }
     }
 
     /// `expr_into` of a block that is a terminating scope (a branch, a loop body, a match arm): see `term_block`.
@@ -166,19 +194,19 @@ impl Fx<'_, '_, '_> {
             k::E_LET => {
                 let kids = self.kids(c);
                 let (pat, scr) = (kids[0], kids[1]);
-                let origin = self.scrutinee_origin(scr);
-                let mark = self.temps.len();
-                let st = self.adjusted(scr)?;
-                let (pl, ty) = self.into_place(st)?;
-                let origin = origin.or_else(|| self.temp_origin(mark));
+                let (pl, ty, origin) = self.scrutinee(scr, false)?;
                 self.test_pat(pat, pl, ty, f)?;
                 self.bind_pat(pat, pl, ty, origin)?;
                 self.goto(t);
                 Ok(())
             }
+            // A condition that binds nothing is a terminating scope (the whole condition, or an operand of `&&` / `||`):
+            // its temporaries are dropped before it branches.
             _ => {
+                let mark = self.temps.len();
                 let (v, _) = self.expr_t(c)?;
                 let s = self.sc(v, TY_I8)?;
+                self.flush_temps(mark)?;
                 self.branch(s, t, f);
                 Ok(())
             }
@@ -204,26 +232,38 @@ impl Fx<'_, '_, '_> {
             if is_let {
                 self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
             }
+            // The condition is not an extending context; the branches are.
+            let ext = std::mem::replace(&mut self.extending, false);
             let r = self.cond_jump(cond, then, next);
+            self.extending = ext;
             self.tail_level = None;
             r?;
             let ents = self.temps[mark..].to_vec();
+            // What the lets of a chain bound before a later condition failed is dropped on the way to `else`.
+            let binds = self.scopes.last().unwrap().clone();
             self.b.place(then);
             if !is_let {
                 self.temps.truncate(mark);
                 self.drop_ents(&ents)?;
             }
             self.term_into(blk, dst)?;
-            self.pop_scope()?;
-            let late = is_let && self.edition < 2024;
+            let late = is_let && self.node_edition(n) < 2024;
             if is_let && !late {
-                self.drop_ents(&ents)?;
+                // 2024: each `let` of a chain is a scope of its own: its bindings, then its scrutinee's temporaries,
+                // the last `let`'s first (creation order, newest first).
+                let s = self.scopes.last().unwrap().clone();
+                self.drop_ents(&by_seq(&s, &ents))?;
+                self.pop_scope_quiet();
+            } else {
+                self.pop_scope()?;
             }
             self.goto(end);
             self.b.place(next);
-            if !late {
+            if late {
+                self.drop_ents(&binds)?;
+            } else {
                 self.temps.truncate(mark);
-                self.drop_ents(&ents)?;
+                self.drop_ents(&by_seq(&binds, &ents))?;
             }
         }
         if has_else {
@@ -247,13 +287,15 @@ impl Fx<'_, '_, '_> {
         let mut exit_ents = vec![];
         match self.nk(n) {
             k::E_LOOP => {
-                self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: dst, depth, node: n });
+                let l = self.loop_cx(label, done, Some(head), dst, depth, n);
+                self.loops.push(l);
                 self.enter(head);
                 self.term_into(kids[0], None)?;
                 self.goto(head);
             }
             k::E_WHILE => {
-                self.loops.push(LoopCx { label, brk: done, cont: Some(head), res: None, depth, node: n });
+                let l = self.loop_cx(label, done, Some(head), None, depth, n);
+                self.loops.push(l);
                 self.enter(head);
                 let body = self.b.new_block();
                 self.push_scope();
@@ -264,20 +306,32 @@ impl Fx<'_, '_, '_> {
                 if is_let {
                     self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
                 }
-                let r = self.cond_jump(kids[0], body, done);
+                // A let chain's failure first drops what its earlier lets bound.
+                let fail = if is_let { self.b.new_block() } else { done };
+                let r = self.cond_jump(kids[0], body, fail);
                 self.tail_level = None;
                 r?;
                 let ents = self.temps[mark..].to_vec();
+                let binds = self.scopes.last().unwrap().clone();
+                if is_let {
+                    self.b.place(fail);
+                    self.drop_ents(&by_seq(&binds, &ents))?;
+                    self.goto(done);
+                }
                 self.b.place(body);
                 if !is_let {
                     self.temps.truncate(mark);
                     self.drop_ents(&ents)?;
                 }
                 self.term_into(kids[1], None)?;
-                self.pop_scope()?;
                 if is_let {
+                    // The bindings and scrutinee temporaries of each `let`, the last `let`'s first.
+                    let s = self.scopes.last().unwrap().clone();
+                    self.drop_ents(&by_seq(&s, &ents))?;
+                    self.pop_scope_quiet();
                     self.temps.truncate(mark);
-                    self.drop_ents(&ents)?;
+                } else {
+                    self.pop_scope()?;
                 }
                 self.goto(head);
                 exit_ents = ents;
@@ -314,8 +368,8 @@ impl Fx<'_, '_, '_> {
             let res = self.loops[li].res;
             self.expr_into(v, res)?;
         }
-        let (depth, brk) = (self.loops[li].depth, self.loops[li].brk);
-        self.drop_to(depth)?;
+        let (depth, brk, marks) = (self.loops[li].depth, self.loops[li].brk, self.loops[li].marks);
+        self.drop_exit(depth, marks)?;
         self.goto(brk);
         Ok(V::Zst)
     }
@@ -326,7 +380,8 @@ impl Fx<'_, '_, '_> {
         let label = if labeled { self.tb.body.payload[kids[0] as usize] } else { NONE };
         let li = self.find_loop(label, labeled)?;
         let (depth, cont) = (self.loops[li].depth, self.loops[li].cont.ok_or("continue to a block")?);
-        self.drop_to(depth)?;
+        let marks = self.loops[li].marks;
+        self.drop_exit(depth, marks)?;
         self.goto(cont);
         Ok(V::Zst)
     }
@@ -413,4 +468,11 @@ impl Fx<'_, '_, '_> {
         let otl = self.tl(out_t)?;
         Ok(self.load_v(op, &otl))
     }
+}
+
+/// The entries of `a` and `b` in creation order (`drop_ents` drops them newest first).
+fn by_seq(a: &[crate::fx::DropEnt], b: &[crate::fx::DropEnt]) -> Vec<crate::fx::DropEnt> {
+    let mut v: Vec<_> = a.iter().chain(b).copied().collect();
+    v.sort_by_key(|e| e.seq);
+    v
 }

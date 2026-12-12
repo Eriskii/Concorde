@@ -47,6 +47,9 @@ pub struct LoopCx {
     pub res: Option<Pl>,
     pub depth: usize,
     pub node: u32,
+    /// `temps.len()` and `arg_ents.len()` when the loop began: a `break` or `continue` drops the temporaries and
+    /// evaluated operands made since, with the scopes from `depth` (`drop_exit`).
+    pub marks: (usize, usize),
 }
 
 /// The environment of a closure body being lowered.
@@ -67,8 +70,29 @@ pub struct Fx<'c, 'a, 'm> {
     pub lflag: FxMap<u32, Slot>,
     /// Temporaries of the current statement that need drops.
     pub temps: Vec<DropEnt>,
-    /// Temporaries are extended to the enclosing scope (a `let` initializer's `&rvalue`).
+    /// Temporaries are extended to the enclosing scope (a `let` initializer's `&rvalue`): to scope `extend_to`.
     pub extending: bool,
+    pub extend_to: usize,
+    /// While a simple `let`'s initializer runs: (its scope, the index of its binding's entry there), where extended
+    /// temporaries go (before the binding: rustc drops them after it).
+    pub ext_at: Option<(usize, usize)>,
+    /// The flag of the last temporary `reg_temp` registered.
+    pub reg_temp_flag: Slot,
+    /// Per or-pattern node, the slot `test_pat` puts the index of the matching alternative in (`bind_pat` reads it).
+    pub or_sel: FxMap<u32, Slot>,
+    /// A match guard is being bound (`match_expr`): by-value bindings name the matched place (`guard_ptrs`, by binding
+    /// root), listed in `guard_aliased` until the arm binds them for real.
+    pub guard_bind: bool,
+    pub guard_ptrs: FxMap<u32, Slot>,
+    pub guard_aliased: Vec<u32>,
+    /// In a `FnOnce` closure body, its by-value captures of parts of variables: (variable, path, drop flag).
+    pub cap_ents: Vec<(u32, Vec<u32>, Slot)>,
+    /// The statements of a block being lowered are in a block a `let` initializer extends (`super let`).
+    pub super_ext: bool,
+    /// `super let` bindings of the block being lowered that outlive it as temporaries of the enclosing statement.
+    pub super_pending: Vec<DropEnt>,
+    /// A `super let` initializer outside an extending block: what it extends goes to `super_pending`.
+    pub ext_super: bool,
     pub scopes: Vec<Vec<DropEnt>>,
     pub loops: Vec<LoopCx>,
     pub ret_ty: u32,
@@ -159,6 +183,17 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             lflag: FxMap::default(),
             temps: vec![],
             extending: false,
+            extend_to: 0,
+            ext_at: None,
+            reg_temp_flag: 0,
+            or_sel: FxMap::default(),
+            guard_bind: false,
+            guard_ptrs: FxMap::default(),
+            guard_aliased: vec![],
+            cap_ents: vec![],
+            super_ext: false,
+            super_pending: vec![],
+            ext_super: false,
             scopes: vec![vec![]],
             loops: vec![],
             ret_ty: 0,
@@ -338,15 +373,17 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.scopes.pop().unwrap_or_default()
     }
 
-    /// Emits drops for the scopes above `depth` without popping them (a jump out of them).
-    pub fn drop_to(&mut self, depth: usize) -> R<()> {
-        for i in (depth..self.scopes.len()).rev() {
-            let ents = self.scopes[i].clone();
-            for e in ents.iter().rev() {
-                self.drop_ent(*e)?;
-            }
-        }
-        Ok(())
+    /// A loop (or labeled block) context starting now.
+    pub fn loop_cx(
+        &self,
+        label: u32,
+        brk: Block,
+        cont: Option<Block>,
+        res: Option<Pl>,
+        depth: usize,
+        node: u32,
+    ) -> LoopCx {
+        LoopCx { label, brk, cont, res, depth, node, marks: (self.temps.len(), self.arg_ents.len()) }
     }
 }
 

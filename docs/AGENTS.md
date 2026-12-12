@@ -79,6 +79,8 @@ non-negotiable.
 - **Timing:** numbers are noisy while other agents run. Report medians of several runs, and say they were taken
   under load.
 - **v1:** never run the v1 binary (`target/release/erisrustcompiler`), and never edit `src/` (frozen v1).
+- **`ls` is aliased to `eza` in this shell, and `eza` can hang without a terminal** (twice on 2026-12-12, once for 38
+  minutes). Use `/bin/ls` (or `find`) in commands.
 - **Scratch files:** put them under your worktree's `target/` or `.worktrees/<name>-scratch/`, not `/tmp` (a reboot
   wipes `/private/tmp`).
 - **The user runs no commands.** Don't ask them to.

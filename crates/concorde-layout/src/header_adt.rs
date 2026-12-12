@@ -90,6 +90,8 @@ fn parse_repr(d: &Dump, n: u32) -> Repr {
         let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
         match name.as_str() {
             "repr" => apply_repr(&toks, &mut r),
+            // SVE vectors and tuples of them (`core_arch::aarch64::sve`): see `scalable_type`.
+            "rustc_scalable_vector" => r.scalable = true,
             "cfg_attr" => {
                 // `# [ cfg_attr ( PRED , attr , .. ) ]`: find `(` after cfg_attr, evaluate PRED, then the `repr(..)` lists.
                 let Some(open) = toks.iter().position(|t| t == "cfg_attr").map(|i| i + 1) else { continue };

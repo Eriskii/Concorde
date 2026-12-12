@@ -1081,6 +1081,80 @@ on the calling thread end to end); (3) only then the interpreter (a 1.5x faster 
 the front); (4) a native parser producing the same arena (perhaps 3-5x on those 7 ms, the largest risk: exact arenas
 and diagnostics, with the bytecode interpreter kept as the GPU's twin).
 
+## The CPU parser's calls (2026-12-12, agent "parse")
+
+Goal: the front's CPU parse calls faster, same results. Measured on the calls themselves first:
+`CONCORDE_PARSE_CAPTURE=DIR concorde build hello.rs` writes the input of every `CpuParser` call of a build (36 for std
+hello: round 0's 1.4M tokens, the item rounds, the body rounds' macro outputs, the late pieces' CPU twin, the nested
+rounds; 8 run on the 18-thread pool, 28 on one thread), and `concorde-syntax/examples/cpu_calls.rs bench DIR` replays
+them with the front's memory handling (round 0 prefaulted, buffers recycled after it), no GPU.
+
+**Where the time went** (marks per call, `CONCORDE_CPU_MARKS=1`, now one line per call with every job's marks):
+
+- The parse phase did not scale: the seeds of a header pass (the files, or a round's thousands of macro-output pieces,
+  36 tokens on average) were claimed one at a time from the unit queue, a compare-and-swap on one cache line per
+  piece. Round 2's pieces (262k tokens, 7,334 pieces): 2.7 ms on one thread, 1.3-1.5 ms on 6, 12 or 18 (busy time
+  per worker); round 0: 10.5 ms on one, 3.4-3.8 ms on 12-18.
+- Every body pass relocated the whole arena and swept it twice for the next body table (one thread, all std bodies:
+  81.8 ms, of it relocation three times). In the front the body passes are small (4-410 bodies) but each paid the
+  relocation of everything (0.2-1.4 ms on 18 threads), a pool wake-up (about 70-90 us before the first barrier on
+  18 threads, `Pool::broadcast` unparks the workers one by one) and ten barriers.
+- Small calls are fixed costs: about 25 us for a call of under 100 tokens (20-odd buffer mappings, the stack).
+
+**Changed** (each step: digests of all captured calls, all of rust-src (CPU lexer, all files at once and each alone,
+with all bodies) and 3,000 soup corpora (valid, damaged, some with capacities small enough to force reruns) identical
+to main's build, `examples/cpu_calls.rs digest*`; front digest, `CONCORDE_BODY_HASH` hashes and the std hello
+executable identical; gates green; the CPU-vs-GPU tests pass):
+
+1. **One relocation per call** (3693016). A call (`parse`, the new `parse_deep` = `parse` + `parse_all_bodies`,
+   `parse_bodies`, `parse_all_bodies`) runs its passes over one record pool and one array of per-token node counts and
+   makes the arena once. A pass finds the next pass's body leaves on the pool, as `syn_deep_queue` does on the GPU:
+   among its own records and its seeds, a body record whose subtree by the relocation's formula is the record alone
+   (a range sum of the counts that stops at the first child). Body passes under 16k tokens and arenas under 16k
+   records run on the calling thread; the final body table is merged from per-worker sorted runs while the records are
+   relocated. The seeds are claimed in chunks of about an eighth of a worker's share of the tokens
+   (`UnitQueue::set_chunks`; spawned units 32 at a time instead of 8): round 2's parse phase 1.3-1.5 -> 0.4 ms,
+   round 0's 3.8 -> 1.0-1.7 ms. One thread, all std bodies: 81.8 -> 43.2 ms.
+2. **A file classified by the worker that runs it** (ae543a6): no classification phase and barrier before the parse;
+   a file's token range is found by galloping from an interpolated guess.
+3. **The header pass's job makes the arena** when the call ends there (60a6cdb): `parse` always, `parse_deep` when no
+   body leaf is left, so those calls wake the pool once.
+
+The front's `Syn` and `frags::cpu_parse_frags` call `parse_deep`. Captured calls, sum of all 36 per build (medians of
+7, interleaved, load 5-12): main 15.6-16.8 ms, this branch 9.7-12.3 ms. In builds (three traced runs, load 8): the 8
+pool calls 6.8-7.3 ms of wall in all (parse phases 3.5-3.8, relocation 0.9, the arena's wake-up 0.6), the 28
+single-thread calls 1.8-2.1 ms.
+
+Std hello, main (bc46f94) against this branch, 15 interleaved runs, load 7.7-9.0, other processes' GPU use 37-80%
+(medians, minimums in brackets; ms):
+
+| | main | branch |
+| --- | ---: | ---: |
+| external wall | 254.1 (239.8) | 248.3 (235.7) |
+| build total | 232.9 (219.1) | 226.8 (214.9) |
+| front | 115.0 (107.0) | 110.5 (104.3) |
+| item expansion | 25.5 (22.6) | 24.4 (22.3) |
+| bodies | 35.4 (33.3) | 31.9 (30.1) |
+
+The other front stages and everything after the front are unchanged within the noise.
+
+**Tried and dropped:**
+
+- One broadcast per call with the workers waiting between its jobs (`crew.rs`, worker 0 driving): it saved the
+  arena's wake-up (scan sums 60-90 -> 15-30 us) but the waiting workers spun and yielded through the inline passes,
+  and the calls were not faster (11 interleaved bench sets: median of medians -5%, median of minimums +1%).
+- Unchecked stack accesses in the interpreter's frames: no change (3.0-3.2 ns per instruction either way).
+
+**Open:**
+
+- The late pieces' CPU share (`early.rs`, `CPU_SHARE_DEFERRED`, 50%) was tuned for the slower twin. All late
+  pieces on the CPU (`CONCORDE_LATE_CPU=100`) measured bodies 29.5 -> 28.6 ms (15 interleaved runs, load 8.5, the
+  user's GPU jobs at about 75%); 50 against 75 was inconclusive at load 11. Not changed here (the front's constant, and
+  the best share moves with the GPU's load).
+- What is left of the parse calls is mostly the interpreter itself (about 3 ns, 12 cycles per instruction; 3.5-3.8 ms
+  of parse phases on the pool and about 1 ms on one thread per build), then the pool's wake-up per job (unparking 17
+  workers one by one: 66 us median until all run, 29 us for 8 workers) and the small calls' mappings.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

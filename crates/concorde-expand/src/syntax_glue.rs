@@ -108,10 +108,8 @@ impl Syn {
         let pool = if n <= SMALL_PARSE { &self.small } else { self.pool.get() };
         let mut opts = self.opts.clone();
         opts.file_entry = entries.to_vec();
-        let mut out = self.parser.parse(pool, &toks, &opts)?;
-        if deep {
-            out = self.parser.parse_all_bodies(pool, &toks, out, &opts)?.0;
-        }
+        let out =
+            if deep { self.parser.parse_deep(pool, &toks, &opts)?.0 } else { self.parser.parse(pool, &toks, &opts)? };
         let errors =
             out.errors.iter().map(|e| SynError { file: e.file, token: e.token, message: e.message.clone() }).collect();
         // The nodes stay in the parser's buffers: the caller copies them once, into the expander's arena.

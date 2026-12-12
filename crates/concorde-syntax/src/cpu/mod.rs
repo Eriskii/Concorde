@@ -12,8 +12,11 @@
 //! its includes; classification (`classify.rs`) and token trees (`trees.rs`) are ports of `shaders/tokens.metal`.
 //! Only the scheduling differs: units run from a lock-free queue on a persistent spinning thread pool, with no
 //! levels. Bodies are parsed on demand as on the GPU: [`CpuParser::parse_bodies`] runs the selected entries of the
-//! body table through the same machine, appends to the record pool of the pass before and relocates everything
-//! again, so the merged arena is the GPU's `Parser::parse_bodies` result.
+//! body table through the same machine and appends to the record pool of the pass before, so the merged arena is the
+//! GPU's `Parser::parse_bodies` result. A call relocates its records once, at its end: [`CpuParser::parse_deep`]
+//! (the header pass and every body pass, what a fragment parse of macro output needs) and `parse_all_bodies` find
+//! each pass's unparsed body leaves on the record pool and the per-token node counts (`phases::leaves`), not on a
+//! relocated arena, and a pass or an arena too small to pay for waking the pool runs on the calling thread.
 //!
 //! [`FileParser`] is the same machine for one file on the calling thread, with state it reuses from file to file
 //! (`file.rs`): `concorde-load` parses each file right after lexing it, while its tokens are in the worker's cache.
@@ -35,6 +38,7 @@
 //! invariants that make that sound (units end inside the token array, set and table ids are checked when the
 //! program is decoded) are stated at each use.
 
+mod capture;
 mod classify;
 #[cfg(target_arch = "aarch64")]
 mod classify_neon;
@@ -153,19 +157,24 @@ pub struct UnitInfo {
     pub result: UnitResult,
 }
 
-/// Wall time of each phase of one parse, in microseconds (measured by worker 0 at the barriers).
+/// Wall time of each phase of one call, summed over its passes, in microseconds (marks of worker 0 at the barriers and
+/// of the calling thread between jobs).
 #[derive(Clone, Debug, Default)]
 pub struct PhaseTimes {
-    /// Allocating the buffers (before the workers start) and assembling the result (after they finish).
+    /// Allocating a pass's or the arena's buffers and planning its seeds (before its job starts), and assembling the
+    /// result (after the last job).
     pub setup: f64,
     pub finish: f64,
+    /// Waking the pool and classifying (a header pass).
     pub classify: f64,
+    /// Not used any more (the seeds are planned in `setup`).
     pub seed: f64,
     /// Delimiter matching and the interpreter, fused per file.
     pub parse: f64,
     pub fixup: f64,
     pub scan: f64,
     pub relocate: f64,
+    /// Finding the body leaves, collecting errors and sorting leaves between passes.
     pub bodies: f64,
 }
 

@@ -29,10 +29,10 @@ impl Local {
     }
 }
 
-/// Matches the delimiters of tokens `lo..hi` among themselves. Writes `tm[i - lo]` for every token of the range
-/// (`tm` holds exactly those tokens). `stack` is scratch.
+/// Matches the delimiters of tokens `lo..hi` among themselves. `cls` and `tm` hold exactly those tokens (`cls[i - lo]`
+/// is the class of token `i`); writes `tm[i - lo]` for every token of the range. `stack` is scratch.
 pub fn match_file(cls: &[u8], lo: usize, hi: usize, tm: &[AtomicU32], stack: &mut Vec<u32>) -> Local {
-    debug_assert_eq!(tm.len(), hi - lo);
+    assert!(tm.len() == hi - lo && cls.len() == hi - lo);
     stack.clear();
     let mut local = Local { bad: NONE, ..Default::default() };
     #[cfg(target_arch = "aarch64")]
@@ -40,7 +40,7 @@ pub fn match_file(cls: &[u8], lo: usize, hi: usize, tm: &[AtomicU32], stack: &mu
     #[cfg(not(target_arch = "aarch64"))]
     let mut i = lo;
     while i < hi {
-        let cl = cls[i];
+        let cl = cls[i - lo];
         if cl.wrapping_sub(c::LPAREN) >= 6 {
             tm[i - lo].store(NONE, Ordering::Relaxed);
         } else {
@@ -63,7 +63,7 @@ fn delimiter(cls: &[u8], cl: u8, i: usize, lo: usize, tm: &[AtomicU32], stack: &
     } else if let Some(o) = stack.pop() {
         tm[o as usize - lo].store(i as u32, Ordering::Relaxed);
         tm[i - lo].store(o, Ordering::Relaxed);
-        if cls[o as usize] + 1 != cl {
+        if cls[o as usize - lo] + 1 != cl {
             local.bad = local.bad.min(o);
         }
     } else {
@@ -78,11 +78,10 @@ fn delimiter(cls: &[u8], cl: u8, i: usize, lo: usize, tm: &[AtomicU32], stack: &
 fn neon_blocks(cls: &[u8], lo: usize, hi: usize, tm: &[AtomicU32], stack: &mut Vec<u32>, local: &mut Local) -> usize {
     use std::arch::aarch64::*;
     let mut i = lo;
-    // SAFETY: loads read `cls[i..i + 16]` and stores write `tm[i - lo..i - lo + 16]`, both inside `lo..hi` by the
-    // loop condition (`hi <= cls.len()`; `tm` has `hi - lo` entries). Nothing else touches this file's `tm` entries
-    // while the file is matched, so the non-atomic stores do not race.
+    // SAFETY: loads read `cls[i - lo..i - lo + 16]` and stores write `tm[i - lo..i - lo + 16]`, both inside the
+    // `hi - lo` entries of each by the loop condition (checked by the caller). Nothing else touches this file's `tm`
+    // entries while the file is matched, so the non-atomic stores do not race.
     unsafe {
-        assert!(hi <= cls.len() && tm.len() == hi - lo);
         let none = vdupq_n_u32(NONE);
         let base = tm.as_ptr().cast::<u32>() as *mut u32;
         while i + 16 <= hi {
@@ -91,13 +90,13 @@ fn neon_blocks(cls: &[u8], lo: usize, hi: usize, tm: &[AtomicU32], stack: &mut V
             vst1q_u32(o.add(4), none);
             vst1q_u32(o.add(8), none);
             vst1q_u32(o.add(12), none);
-            let v = vld1q_u8(cls.as_ptr().add(i));
+            let v = vld1q_u8(cls.as_ptr().add(i - lo));
             let is_delim = vcltq_u8(vsubq_u8(v, vdupq_n_u8(c::LPAREN)), vdupq_n_u8(6));
             let mut bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(is_delim))));
             while bits != 0 {
                 let lane = (bits.trailing_zeros() >> 2) as usize;
                 bits &= !(0xFu64 << (lane * 4));
-                delimiter(cls, cls[i + lane], i + lane, lo, tm, stack, local);
+                delimiter(cls, cls[i + lane - lo], i + lane, lo, tm, stack, local);
             }
             i += 16;
         }

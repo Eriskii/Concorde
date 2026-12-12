@@ -1,6 +1,11 @@
-//! One parse pass: the shared state and the per-worker phase sequence of a header pass (everything from the token
-//! buffers) and of a body pass (selected body table entries on top of an earlier pass). `parser.rs` drives passes
-//! and reruns them when a capacity overflowed or a unit failed under the coarse decomposition.
+//! The state of one parse call and the jobs its passes run. A call (`CpuParser::parse`, `parse_deep`,
+//! `parse_bodies`, `parse_all_bodies`) runs one or more passes over the same record pool and per-token node counts:
+//! a header pass (everything from the token buffers) and body passes (the unparsed body leaves the pass before left).
+//! A pass only appends records; the arena is made once, at the end of the call (`arena_job`). `parser.rs` drives the
+//! passes and reruns one when a capacity overflowed.
+//!
+//! What a pass leaves for the next is its body leaves ([`Leaf`]), found on the record pool (`phases::leaves`) instead
+//! of on a relocated arena: exactly the records the arena would show as body nodes of subtree size 1.
 
 use super::classify::Tokens;
 use super::env::Env;
@@ -12,165 +17,275 @@ use super::records::{Records, Worker};
 use super::threads::Barrier;
 use super::trees::{Local, NONE, resolve_global};
 use super::{CpuAst, CpuBodies, CpuOptions, CpuTrees, phases};
+use crate::isa::ENTRY_BODY_BASE;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-/// What a body pass continues besides the record pool: the positions and node count of the pass before.
-pub(super) struct Prior<'a> {
-    pub s: &'a PageBuf<u32>,
-    pub n_nodes: usize,
+/// An unparsed body leaf: a record of a body kind whose subtree is the record alone. Its arena position is
+/// `s[tok] + j` (`j`: its ancestors that start at the same token), so leaves sort into arena order by `(tok, j)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Leaf {
+    pub tok: u32,
+    pub j: u32,
+    pub rec: u32,
+    pub thi: u32,
+    /// `ENTRY_BODY_BASE + (kind - FN_BODY)`.
+    pub entry: u32,
 }
 
-/// The shared state of one parse attempt.
+impl Leaf {
+    pub fn key(&self) -> u64 {
+        (self.tok as u64) << 32 | self.j as u64
+    }
+
+    /// The unit that parses it: `[tok_lo, tok_hi, owner record, entry]`.
+    pub fn unit(&self) -> [u32; 4] {
+        [self.tok, self.thi, self.rec, self.entry]
+    }
+
+    pub fn kind_entry(kind: u32) -> u32 {
+        ENTRY_BODY_BASE + (kind - crate::ast::FN_BODY as u32)
+    }
+}
+
+/// What one call keeps from pass to pass.
 pub(super) struct Run<'a> {
     pub opts: CpuOptions,
-    /// `(split_min, split_big, chunk)`.
-    pub cuts: (u32, u32, u32),
-    /// Words of explicit stack per unit.
-    pub stack_words: u32,
     pub prog: &'a CpuProgram,
     pub toks: Tokens<'a>,
     pub n: usize,
     pub n_files: usize,
-    /// Written by a header pass (classification and delimiter matching), read-only in a body pass.
+    /// Written by the header pass (classification and delimiter matching), read-only in body passes.
     pub trees: &'a CpuTrees,
-    /// `Some` in a body pass.
-    pub prior: Option<Prior<'a>>,
-    /// First units of a body pass (the selected body table entries).
-    pub seeds: Vec<[u32; 4]>,
-    /// Nodes starting at each token, added up by the records of this pass (`n + 1` entries).
+    /// Nodes starting at each token, over every pass so far (`n + 1` entries): one relaxed add per record.
     pub counts: PageBuf<u32>,
-    /// Arena position of the first node starting at each token, over this and the passes before (`n + 1` entries).
-    pub s: PageBuf<u32>,
-    pub block_sums: PageBuf<u32>,
     pub recs: Records,
+    pub unsupported: AtomicBool,
+    /// Worker 0's marks at the barriers of every job, for `CONCORDE_CPU_MARKS` and `PhaseTimes`.
+    pub marks: Mutex<Vec<(&'static str, Instant)>>,
+    pub pc_counts: Mutex<Vec<u64>>,
+    /// Busy time and delimiter-matching time of each worker in the last parse phase (microseconds).
+    pub busy: Mutex<Vec<(f64, f64)>>,
+}
+
+impl<'a> Run<'a> {
+    pub fn new(
+        prog: &'a CpuProgram,
+        toks: Tokens<'a>,
+        trees: &'a CpuTrees,
+        opts: CpuOptions,
+        counts: PageBuf<u32>,
+        recs: Records,
+    ) -> Run<'a> {
+        Run {
+            opts,
+            prog,
+            n: toks.n(),
+            n_files: toks.n_files(),
+            toks,
+            trees,
+            counts,
+            recs,
+            unsupported: AtomicBool::new(false),
+            marks: Mutex::new(vec![("start", Instant::now())]),
+            pc_counts: Mutex::new(Vec::new()),
+            busy: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn mark(&self, name: &'static str) {
+        self.marks.lock().unwrap().push((name, Instant::now()));
+    }
+
+    /// Takes back the records and counts of a pass that is to be rerun: every record from block `first` on.
+    pub fn rollback(&mut self, first: u32) {
+        let raw = self.recs.raw();
+        let counts = self.counts.as_mut_slice();
+        for b in first..self.recs.blocks() {
+            let lo = b as usize * super::records::BLK as usize;
+            for r in lo..lo + self.recs.used(b) as usize {
+                // SAFETY: the pass's workers are done (this runs on the calling thread after the job).
+                let tok = unsafe { raw.get(r)[2] } as usize;
+                counts[tok] -= 1;
+            }
+        }
+    }
+}
+
+/// One pass: its units and what it found.
+pub(super) struct Pass {
+    /// A header pass (the seeds are the files) or a body pass (the seeds are body leaves).
+    pub header: bool,
+    /// `(split_min, split_big, chunk)`.
+    pub cuts: (u32, u32, u32),
+    /// Words of explicit stack per unit.
+    pub stack_words: u32,
+    /// Workers taking part: the pool's, or 1 for a pass run on the calling thread.
+    pub threads: usize,
+    /// First units of a body pass.
+    pub seeds: Vec<[u32; 4]>,
     pub queue: Queue,
+    /// The pass's records are the blocks from here on.
+    pub first_block: u32,
     pub barrier: Barrier,
-    pub counters: [AtomicU32; 6],
+    pub counters: [AtomicU32; 3],
     pub deferred: Mutex<Vec<(usize, Local)>>,
     pub has_deferred: AtomicBool,
     /// Set when any unit reports an error (so error collection can skip scanning every unit when none did).
     pub unit_failed: AtomicBool,
-    pub unsupported: AtomicBool,
-    pub arena: OnceLock<CpuAst>,
-    pub body_counts: OnceLock<PageBuf<u32>>,
-    pub bodies: OnceLock<CpuBodies>,
-    pub marks: Mutex<Vec<(&'static str, Instant)>>,
-    pub pc_counts: Mutex<Vec<u64>>,
-    /// Busy time and delimiter-matching time of each worker in the parse phase (microseconds).
-    pub busy: Mutex<Vec<(f64, f64)>>,
+    /// The body leaves after the pass, one list per worker, unsorted.
+    pub leaves: Vec<Mutex<Vec<Leaf>>>,
 }
 
-/// Everything a pass needs to be set up besides the program and the tokens.
-pub(super) struct Setup<'a> {
-    pub trees: &'a CpuTrees,
-    pub prior: Option<Prior<'a>>,
-    pub seeds: Vec<[u32; 4]>,
-    pub opts: CpuOptions,
-    pub cuts: (u32, u32, u32),
-    pub stack_words: u32,
-    pub threads: usize,
-    pub recs: Records,
-    pub unit_cap: usize,
-}
-
-impl<'a> Run<'a> {
-    pub fn new(prog: &'a CpuProgram, toks: Tokens<'a>, s: Setup<'a>) -> Result<Run<'a>, String> {
-        let (n, n_files) = (toks.n(), toks.n_files());
-        let (n_seed, n_singles) = if s.prior.is_some() { (s.seeds.len(), 0) } else { (n_files, n_files) };
-        Ok(Run {
-            opts: s.opts,
-            cuts: s.cuts,
-            stack_words: s.stack_words,
-            prog,
-            toks,
-            n,
-            n_files,
-            trees: s.trees,
-            prior: s.prior,
-            seeds: s.seeds,
-            counts: PageBuf::zeroed(n + 1)?,
-            s: PageBuf::zeroed(n + 1)?,
-            block_sums: PageBuf::zeroed(phases::n_scan_blocks(n))?,
-            recs: s.recs,
-            queue: Queue::with_seeds(s.unit_cap, n_seed, n_singles, s.threads)?,
-            barrier: Barrier::new(s.threads),
+impl Pass {
+    /// A pass of `n_seed` seed units (the files of a header pass, or `seeds`) with room for `unit_cap` units in all, on
+    /// `threads` workers, whose records start at block `first_block`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        header: bool,
+        cuts: (u32, u32, u32),
+        stack_words: u32,
+        threads: usize,
+        seeds: Vec<[u32; 4]>,
+        n_seed: usize,
+        unit_cap: usize,
+        first_block: u32,
+    ) -> Result<Pass, String> {
+        Ok(Pass {
+            header,
+            cuts,
+            stack_words,
+            threads,
+            queue: Queue::with_seeds(unit_cap, n_seed, 0, threads)?,
+            seeds,
+            first_block,
+            barrier: Barrier::new(threads),
             counters: Default::default(),
             deferred: Mutex::new(Vec::new()),
             has_deferred: AtomicBool::new(false),
             unit_failed: AtomicBool::new(false),
-            unsupported: AtomicBool::new(false),
-            arena: OnceLock::new(),
-            body_counts: OnceLock::new(),
-            bodies: OnceLock::new(),
-            marks: Mutex::new(vec![("start", Instant::now())]),
-            pc_counts: Mutex::new(Vec::new()),
-            busy: Mutex::new(Vec::new()),
+            leaves: (0..threads).map(|_| Mutex::new(Vec::new())).collect(),
         })
     }
 
-    fn mark(&self, name: &'static str) {
-        self.marks.lock().unwrap().push((name, Instant::now()));
-    }
-
-    pub fn failed(&self) -> bool {
-        self.recs.overflow.load(Ordering::Relaxed) || self.queue.overflow.load(Ordering::Relaxed)
+    pub fn failed(&self, run: &Run) -> bool {
+        run.recs.overflow.load(Ordering::Relaxed) || self.queue.overflow.load(Ordering::Relaxed)
     }
 }
 
-/// The phase sequence every worker runs. All early returns depend only on state fixed before a barrier, so all
-/// workers leave at the same point.
-pub(super) fn work(run: &Run, id: usize, abort: &AtomicBool) {
-    macro_rules! sync {
-        ($name:expr) => {{
-            if !run.barrier.wait(abort) {
-                return;
-            }
-            if id == 0 {
-                run.mark($name);
-            }
-        }};
+/// The arena of a call, made once after its last pass.
+pub(super) struct Final {
+    pub barrier: Barrier,
+    pub counters: [AtomicU32; 4],
+    /// Arena position of the first node starting at each token (`n + 1` entries).
+    pub s: PageBuf<u32>,
+    pub block_sums: PageBuf<u32>,
+    pub arena: OnceLock<CpuAst>,
+    pub table: OnceLock<Table>,
+}
+
+/// The leaves after the last pass, as runs each sorted into arena order, which the workers merge range by range into
+/// `sorted` and the body table.
+pub(super) struct Table {
+    pub runs: Vec<Vec<Leaf>>,
+    pub sorted: Vec<Leaf>,
+    pub bodies: CpuBodies,
+}
+
+impl Table {
+    pub fn new(runs: Vec<Vec<Leaf>>) -> Result<Table, String> {
+        let k: usize = runs.iter().map(Vec::len).sum();
+        let bodies = CpuBodies { count: k, nodes: PageBuf::zeroed(k)?, units: PageBuf::zeroed(k)? };
+        Ok(Table { runs, sorted: Vec::with_capacity(k), bodies })
     }
-    let mut w = Worker::new(run.stack_words as usize);
-    if run.opts.profile {
-        w.pc_counts = vec![0; run.prog.ins.len()];
+
+    /// The sorted leaves and the body table, once the job is done.
+    pub fn into_parts(self) -> (Vec<Leaf>, CpuBodies) {
+        let mut v = self.sorted;
+        // SAFETY: `phases::table` wrote every one of the `count` entries (the capacity) during the job.
+        unsafe { v.set_len(self.bodies.count) };
+        (v, self.bodies)
     }
-    if run.prior.is_none() {
-        phases::classify_phase(run);
-        sync!("classify");
-        if id == 0 {
-            phases::seed_order(run);
+}
+
+impl Final {
+    pub fn new(n: usize, threads: usize) -> Result<Final, String> {
+        Ok(Final {
+            barrier: Barrier::new(threads),
+            counters: Default::default(),
+            s: PageBuf::zeroed(n + 1)?,
+            block_sums: PageBuf::zeroed(phases::n_scan_blocks(n))?,
+            arena: OnceLock::new(),
+            table: OnceLock::new(),
+        })
+    }
+}
+
+/// Waits at the pass's barrier (every worker of the job), then worker 0 marks the time. Returns false when the job
+/// was aborted.
+macro_rules! sync {
+    ($run:expr, $barrier:expr, $id:expr, $abort:expr, $name:expr) => {{
+        if !$barrier.wait($abort) {
+            return;
         }
-    } else if id == 0 {
-        phases::seed_order(run);
-    }
-    sync!("seed");
-    phases::parse_phase(run, &mut w, abort);
-    if run.opts.profile {
-        let mut all = run.pc_counts.lock().unwrap();
-        all.resize(w.pc_counts.len(), 0);
-        for (a, b) in all.iter_mut().zip(&w.pc_counts) {
-            *a += b;
+        if $id == 0 {
+            $run.mark($name);
         }
-    }
-    sync!("parse");
-    if run.failed() {
+    }};
+}
+
+/// The header pass, on every worker: classification, delimiter matching and the interpreter, file by file, then the
+/// body leaves. All early returns depend only on state fixed before a barrier, so all workers leave at the
+/// same point. A job ends without a barrier: the pool's `broadcast` returns when every worker is done.
+///
+/// With `fin`, the job goes on to make the arena (`arena_job`) when the call ends after this pass: always, or with
+/// `deep` when no worker found a body leaf.
+pub(super) fn header_job(run: &Run, pass: &Pass, fin: Option<&Final>, deep: bool, id: usize, abort: &AtomicBool) {
+    let mut w = worker(run, pass);
+    phases::parse_phase(run, pass, &mut w, abort);
+    profile_done(run, &w);
+    sync!(run, pass.barrier, id, abort, "parse");
+    if pass.failed(run) {
         return;
     }
-    if run.has_deferred.load(Ordering::Relaxed) {
+    if pass.has_deferred.load(Ordering::Relaxed) {
         if id == 0 {
-            fixup_files(run, &mut w, &phases::env(run));
+            fixup_files(run, pass, &mut w, &phases::env(run, pass));
         }
-        sync!("fixup");
+        sync!(run, pass.barrier, id, abort, "fixup");
         if run.unsupported.load(Ordering::Relaxed) {
             return;
         }
     }
-    phases::scan_sums(run);
-    sync!("scan sums");
+    phases::leaves(run, pass, id);
+    let Some(fin) = fin else { return };
+    sync!(run, pass.barrier, id, abort, "leaves");
+    if deep && pass.leaves.iter().any(|l| !l.lock().unwrap().is_empty()) {
+        return;
+    }
+    arena_job(run, fin, Some(pass), id, abort);
+}
+
+/// A body pass, on every worker: the interpreter over the seeds and what they spawn, then the body leaves.
+pub(super) fn body_job(run: &Run, pass: &Pass, id: usize, abort: &AtomicBool) {
+    let mut w = worker(run, pass);
+    phases::parse_phase(run, pass, &mut w, abort);
+    profile_done(run, &w);
+    sync!(run, pass.barrier, id, abort, "parse");
+    if pass.failed(run) {
+        return;
+    }
+    phases::leaves(run, pass, id);
+}
+
+/// The arena of the call, on every worker: the scan of the node counts, then the relocation of every record and the
+/// body table. Its leaves are in `fin.table`, or, from inside the header pass's job, still in `from`'s workers' lists.
+pub(super) fn arena_job(run: &Run, fin: &Final, from: Option<&Pass>, id: usize, abort: &AtomicBool) {
+    phases::scan_sums(run, fin);
+    sync!(run, fin.barrier, id, abort, "scan sums");
     if id == 0 {
-        let total = phases::total_nodes(run);
+        let total = phases::total_nodes(run, fin);
         let mk = || PageBuf::zeroed(total);
         let ast = (|| -> Result<CpuAst, String> {
             Ok(CpuAst {
@@ -184,38 +299,47 @@ pub(super) fn work(run: &Run, id: usize, abort: &AtomicBool) {
                 rec: mk()?,
             })
         })();
-        run.arena.set(ast.expect("arena allocation")).ok();
+        fin.arena.set(ast.expect("arena allocation")).ok();
+        if let Some(pass) = from {
+            let runs = pass.leaves.iter().map(|l| std::mem::take(&mut *l.lock().unwrap())).collect();
+            fin.table.set(Table::new(runs).expect("body table allocation")).ok();
+        }
     }
-    phases::scan_write(run);
-    sync!("scan");
-    let ast = run.arena.get().expect("arena");
-    phases::relocate(run, ast);
-    sync!("relocate");
-    if id == 0 {
-        run.body_counts.set(PageBuf::zeroed(phases::n_body_blocks(ast.n_nodes).max(1)).expect("counts")).ok();
+    phases::scan_write(run, fin);
+    sync!(run, fin.barrier, id, abort, "scan");
+    phases::table(run, fin);
+    phases::relocate(run, fin, fin.arena.get().expect("arena"));
+}
+
+/// Merges runs of leaves, each sorted into arena order (by `(tok, j)`), into one.
+pub(super) fn merge_runs(runs: Vec<Vec<Leaf>>) -> Vec<Leaf> {
+    let mut all: Vec<Leaf> = runs.into_iter().flatten().collect();
+    all.sort_unstable_by_key(Leaf::key);
+    all
+}
+
+fn worker(run: &Run, pass: &Pass) -> Worker {
+    let mut w = Worker::new(pass.stack_words as usize);
+    if run.opts.profile {
+        w.pc_counts = vec![0; run.prog.ins.len()];
     }
-    sync!("body alloc");
-    let counts = run.body_counts.get().expect("counts");
-    phases::body_counts(run, ast, counts);
-    sync!("body count");
-    if id == 0 {
-        let n_bodies: usize = counts.as_slice().iter().map(|&x| x as usize).sum();
-        let b = CpuBodies {
-            count: n_bodies,
-            nodes: PageBuf::zeroed(n_bodies).expect("bodies"),
-            units: PageBuf::zeroed(n_bodies).expect("bodies"),
-        };
-        run.bodies.set(b).ok();
+    w
+}
+
+fn profile_done(run: &Run, w: &Worker) {
+    if run.opts.profile {
+        let mut all = run.pc_counts.lock().unwrap();
+        all.resize(w.pc_counts.len(), 0);
+        for (a, b) in all.iter_mut().zip(&w.pc_counts) {
+            *a += b;
+        }
     }
-    sync!("body alloc 2");
-    phases::body_fill(run, ast, counts, run.bodies.get().expect("bodies"));
-    sync!("bodies");
 }
 
 /// Worker 0, after the parse barrier: resolves the leftover delimiters of the files that did not match inside
 /// themselves, and runs their (empty) file units so the unit table is complete.
-fn fixup_files(run: &Run, w: &mut Worker, env: &Env) {
-    let mut deferred = std::mem::take(&mut *run.deferred.lock().unwrap());
+fn fixup_files(run: &Run, pass: &Pass, w: &mut Worker, env: &Env) {
+    let mut deferred = std::mem::take(&mut *pass.deferred.lock().unwrap());
     deferred.sort_by_key(|d| d.0);
     // SAFETY: one thread, after the barrier; nothing else touches `file_err` now.
     let fe = unsafe { run.trees.file_err.raw().slice_mut(0, run.n_files) };
@@ -230,7 +354,7 @@ fn fixup_files(run: &Run, w: &mut Worker, env: &Env) {
         }
         let desc = [lo, lo, NONE, run.opts.entry_of(*f)];
         let r = run_unit::<false>(env, w, desc);
-        run.unit_failed.fetch_or(r.err_pos != NONE, Ordering::Relaxed);
-        run.queue.finish(*f as u32, desc, r.err_pos, r.err_code, r.steps, r.max_sp);
+        pass.unit_failed.fetch_or(r.err_pos != NONE, Ordering::Relaxed);
+        pass.queue.finish(*f as u32, desc, r.err_pos, r.err_code, r.steps, r.max_sp);
     }
 }

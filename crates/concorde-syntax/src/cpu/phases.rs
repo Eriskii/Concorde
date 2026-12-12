@@ -13,8 +13,7 @@ use crate::ast::{CONST_ARG, FN_BODY};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// Tokens per classification task, and seeds per leaf task.
-const CLASS_BLK: usize = 8192;
+/// Seeds per leaf task.
 const SEED_BLK: usize = 1024;
 /// Entries per scan task (a multiple of 32).
 const SCAN_BLK: usize = 16384;
@@ -30,23 +29,41 @@ fn tasks(counter: &AtomicU32, total: usize, mut f: impl FnMut(usize)) {
     }
 }
 
-/// Classification of a block of tokens, and `file_tok` of the files that start inside it.
-pub fn classify_phase(run: &Run, pass: &Pass) {
-    let n = run.n;
-    let t = &run.toks;
-    let (class, file_tok) = (run.trees.class.raw(), run.trees.file_tok.raw());
-    tasks(&pass.counters[0], n.div_ceil(CLASS_BLK), |b| {
-        let (b0, b1) = (b * CLASS_BLK, ((b + 1) * CLASS_BLK).min(n));
-        // SAFETY: blocks are disjoint; each `file_tok[f]` belongs to exactly one block.
-        classify::classify_range(t, b0, b1, unsafe { class.slice_mut(b0, b1) });
-        let fs = t.file_start;
-        let f_lo = if b0 == 0 { 0 } else { fs.partition_point(|&s| s <= t.lo[b0 - 1]) };
-        let f_hi = if b1 == n { fs.len() } else { fs.partition_point(|&s| s <= t.lo[b1 - 1]) };
-        for (f, &target) in fs.iter().enumerate().take(f_hi).skip(f_lo) {
-            let at = b0 + t.lo[b0..b1].partition_point(|&l| l < target);
-            unsafe { file_tok.set(f, at as u32) };
+/// The tokens of file `f`: those whose `lo` lies in its byte range (`file_start`). The search for the first starts
+/// where the file would start if tokens were spread evenly over the bytes (exactly there when `lo` counts tokens, as
+/// in the fragment calls), and the search for the end gallops from the start: a few loads near the file's tokens
+/// instead of two binary searches over all of them.
+pub fn file_tokens(run: &Run, f: usize) -> (usize, usize) {
+    let (lo, fs) = (run.toks.lo, run.toks.file_start);
+    let (n, nf) = (lo.len(), fs.len() - 1);
+    let span = (fs[nf] - fs[0]) as u64;
+    let guess = ((fs[f] - fs[0]) as u64 * n as u64).checked_div(span).unwrap_or(0) as usize;
+    let a = gallop(lo, fs[f], guess.min(n));
+    (a, gallop(lo, fs[f + 1], a))
+}
+
+/// The first index whose `lo` is at least `target` (`lo` is sorted), searched from `from` outwards.
+fn gallop(lo: &[u32], target: u32, from: usize) -> usize {
+    let n = lo.len();
+    if from < n && lo[from] < target {
+        // Forward: the answer is above `from`.
+        let (mut a, mut step) = (from + 1, 1);
+        while a + step <= n && lo[a + step - 1] < target {
+            a += step;
+            step *= 2;
         }
-    });
+        let b = (a + step).min(n);
+        a + lo[a..b].partition_point(|&l| l < target)
+    } else {
+        // Backward: the answer is at or below `from`.
+        let (mut b, mut step) = (from, 1);
+        while b >= step && lo[b - step] >= target {
+            b -= step;
+            step *= 2;
+        }
+        let a = b.saturating_sub(step);
+        a + lo[a..b].partition_point(|&l| l < target)
+    }
 }
 
 /// Before a pass, on the calling thread: the order the seeds run in, biggest first (a log2 counting sort of `size`,
@@ -111,11 +128,11 @@ pub fn env<'a>(run: &'a Run, pass: &'a Pass) -> Env<'a> {
     }
 }
 
-/// Delimiter matching and the interpreter, fused per unit: files match first, then run.
+/// Classification, delimiter matching and the interpreter, fused per unit: files are classified and matched first,
+/// then run.
 pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
     let env = env(run, pass);
-    // SAFETY: `class` is final after the classification barrier.
-    let cls = unsafe { run.trees.class.raw().all() };
+    let class = run.trees.class.raw();
     let (ft, fe) = (run.trees.file_tok.raw(), run.trees.file_err.raw());
     let (mut busy, mut match_time) = (Duration::ZERO, Duration::ZERO);
     let queue = &pass.queue;
@@ -124,12 +141,23 @@ pub fn parse_phase(run: &Run, pass: &Pass, w: &mut Worker, abort: &AtomicBool) {
         for p in first..first + k {
             let Some(id) = queue.unit_at(p) else { continue };
             let desc = if pass.header && id < queue.n_seed() {
+                // A file: its tokens are classified and matched here, by the worker that runs it, while they are in
+                // its cache. Its units and the ones it spawns read only its own tokens' classes (the queue orders
+                // the spawned ones after the writes).
                 let f = id as usize;
-                // SAFETY: `file_tok` is complete; `file_err[f]` is written only by the worker running file `f`.
-                let (lo, hi) = unsafe { (ft.get(f), ft.get(f + 1)) };
-                let tm = &run.trees.tree_match.atomic()[lo as usize..hi as usize];
+                let (a, b) = file_tokens(run, f);
                 let t_match = Instant::now();
-                let local = match_file(cls, lo as usize, hi as usize, tm, &mut w.match_stack);
+                // SAFETY: `file_tok[f]`, `file_err[f]` and the classes and partners of the file's tokens are
+                // written only by the worker running file `f`.
+                let cls = unsafe {
+                    ft.set(f, a as u32);
+                    let cls = class.slice_mut(a, b);
+                    classify::classify_range(&run.toks, a, b, cls);
+                    &*cls
+                };
+                let (lo, hi) = (a as u32, b as u32);
+                let tm = &run.trees.tree_match.atomic()[a..b];
+                let local = match_file(cls, a, b, tm, &mut w.match_stack);
                 match_time += t_match.elapsed();
                 if !local.perfect() {
                     pass.deferred.lock().unwrap().push((f, local));

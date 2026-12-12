@@ -220,6 +220,16 @@ impl<'p> CpuParser<'p> {
         // The order the files run in comes from their sizes in `file_start` (bytes, or tokens).
         let sizes: Vec<u32> = toks.file_start.windows(2).map(|w| w[1] - w[0]).collect();
         let threads = pool.threads();
+        // The worker that runs a file classifies its tokens and finds where it starts; the tokens outside every file
+        // (none, normally) and the end of the last file are done here.
+        let first = toks.lo.partition_point(|&l| l < toks.file_start[0]);
+        let last = toks.lo.partition_point(|&l| l < toks.file_start[n_files]).max(first);
+        // SAFETY: nothing else holds the token trees yet.
+        unsafe {
+            trees.file_tok.raw().set(n_files, last as u32);
+            super::classify::classify_range(toks, 0, first, trees.class.raw().slice_mut(0, first));
+            super::classify::classify_range(toks, last, n, trees.class.raw().slice_mut(last, n));
+        }
         loop {
             let estimate = n_files + unit_cap_scale * (n / cuts.2.max(1) as usize + n / cuts.0.max(1) as usize) + 1024;
             let unit_cap = opts.capacity.map_or(estimate, |c| c.1.saturating_mul(unit_cap_scale / 2));

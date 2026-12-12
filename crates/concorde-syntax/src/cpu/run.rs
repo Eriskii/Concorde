@@ -227,13 +227,11 @@ macro_rules! sync {
     }};
 }
 
-/// The header pass, on every worker: classification (and `file_tok`), then delimiter matching and the interpreter,
-/// then the body leaves. All early returns depend only on state fixed before a barrier, so all workers leave at the
+/// The header pass, on every worker: classification, delimiter matching and the interpreter, file by file, then the
+/// body leaves. All early returns depend only on state fixed before a barrier, so all workers leave at the
 /// same point. A job ends without a barrier: the pool's `broadcast` returns when every worker is done.
 pub(super) fn header_job(run: &Run, pass: &Pass, id: usize, abort: &AtomicBool) {
     let mut w = worker(run, pass);
-    phases::classify_phase(run, pass);
-    sync!(run, pass.barrier, id, abort, "classify");
     phases::parse_phase(run, pass, &mut w, abort);
     profile_done(run, &w);
     sync!(run, pass.barrier, id, abort, "parse");

@@ -304,6 +304,18 @@ copy, paths, merge); counted as the sum of its parts with these caps that is abo
   first run at `CONCORDE_GPU_MAX_MS=100`) prints each buffer's bound and pool use.
 - `crates/concorde-gpu/examples/branch_cost.rs`, `pool_cost.rs`, `step_cost.rs`: the cost model's measurements.
 
+## Other kernels on main (not converted here)
+
+- **concorde-lower, flat lowering** (`shaders/flat*.metal`, `fl_run`; opt-in, `CONCORDE_FLAT=gpu`): its own fuel
+  (`FUEL_MSL`: cap `2 * MAX_FN_WORDS` per thread, 256 free, pool `4 * words + 4096`), batches split so that
+  `flat::gpu::worst_ms` stays under 25 ms with 6 x `STEP_NS` per step. In the branchy class its throughput side is 4x.
+- **concorde-check, resident drain** (`check_resident.metal`, `chk_drain_lanes`; opt-in): agent gpucheck's own bound,
+  1.5 us per step and its throughput derated 8x, at most 4,096 lanes per buffer: 24.6 ms by construction.
+- **concorde-codegen** after complete's ops: the copy of `COPYN`/`MEMCPY` moves 32 bytes per iteration with
+  post-increment, so one thread runs `op.b / 32` iterations; `Backend::compile`'s bound takes the longest thread from
+  the module's largest copy. The new machine-instruction ops go through the stencil table, whose largest stencil the
+  bound reads.
+
 ## Status (2026-12-12, agent "caps")
 
 | crate, path | default? | by construction now |
@@ -315,7 +327,7 @@ copy, paths, merge); counted as the sum of its parts with these caps that is abo
 | concorde-resolve | yes | 7.7-48 ms per buffer (load), up to 135 ms (branchy) |
 | concorde-ty | yes | 37.5-48 ms per buffer (load), 113-136 ms (branchy) |
 | concorde-codegen (GPU) | no | checked per module against `TARGET_MS` before submitting |
-| concorde-lex (GPU) | no; its own tests and syntax's test support | **not bounded**: per-thread work grows with file length and identifier length (151 ms measured on one 300 KB line) |
+| concorde-lex (GPU) | no | **not bounded**: gated by `CONCORDE_GPU_UNBOUNDED=1` (`Lexer::prepare`); its own GPU tests skip, the harnesses lex on the CPU |
 | concorde-expand (GPU) | no | **not bounded**: gated by `CONCORDE_GPU_UNBOUNDED=1` |
 | concorde-check (GPU) | no | **not bounded**: gated by `CONCORDE_GPU_UNBOUNDED=1` |
 
@@ -324,5 +336,23 @@ run (it was seconds to astronomically long before), with measured margins over t
 stage within one buffer and stops the buffers after it. What is not done: in the branchy class (the honest one for
 `syn_parse` and probably for parts of the type stage and the body walk) the larger buffers are 100-250 ms, not well
 under 100 ms; the next step is to cut caps and pools to about 4x the measured maxima (the tables above have them) and
-to split the parser's deep batch at its body passes. The GPU lexer is still reachable from its own tests and
-concorde-syntax's test support without an opt-in.
+to split the parser's deep batch at its body passes.
+
+**In flight.** `flight::MAX_LIVE` = 16: a commit beyond waits for the oldest command buffer of the process to complete
+(watched), whatever committed it (`commit_notify` keeps its own cap of 2 per context). The front's chain commits 13.
+
+**The conservative (branchy) class, every default-path buffer** (the lead's criterion for raising the wait limit),
+at the caps and pools in the tree: resolve defs 112 ms, entries about 25, rounds 100, header paths 121, header pass
+(the chain's one buffer) 87, body count 50, body paths 135; collect 113-136; the parser's deep batch about 190. Not yet
+well under 100 ms. What it takes, with the measured maxima in the tables above:
+
+- resolve and ty: compute `Bound::ms` and `fuel::buffer_ms` with `safety::branchy_buffer_ms`, then cut the caps to
+  about 4x their measured maxima (most are 15-340x now) and each buffer's pool to about 4x what it took (the larger
+  pools are 4-6x but cost 4x more in this class); `res_body_paths` (31,896 steps on std, 33,673 on the 6,000-term
+  chain) and the walks to the root (the 6,000-term chain) set floors near 2^16 steps, 33 ms in this class, so those
+  buffers need a pool of about 2^24 or a split of the bodies into more parts (`bodies::PART_NODES`); ty's preparation
+  pool (12.1M) needs chunks of 2 or a split of the preparation;
+- syntax: split the deep batch at its body passes (each buffer re-arming the pool on the GPU, keeping a drained one
+  drained) with a path budget of about 2^15 and a pool of about 2^23 per buffer (std: 22,059 path steps and 3.8M in
+  the whole batch), and route batches over a token limit to the CPU twin; the 6,000-term chain (70,243 path steps,
+  21.9M of pool for its quadratic record walks) then fails with the fuel error unless it goes to the CPU as well.

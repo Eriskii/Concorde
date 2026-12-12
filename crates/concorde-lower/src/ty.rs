@@ -52,10 +52,13 @@ impl Cx<'_> {
     pub fn tcx(&mut self) -> &mut Tcx {
         &mut self.lc.tcx.solver.tcx
     }
+    /// A pattern type's synthetic id (a field of a niche type, from the layout's shapes) answers as its base type.
     pub fn tkind(&mut self, t: u32) -> u32 {
+        let t = self.lc.tcx.unpat(t);
         if t == 0 || t == u32::MAX || t & CONST_TAG != 0 { 0 } else { self.tcx().kind(t) }
     }
     pub fn ent(&mut self, t: u32) -> [u32; 4] {
+        let t = self.lc.tcx.unpat(t);
         self.tcx().ent(t)
     }
     pub fn list(&mut self, l: u32) -> Vec<u32> {
@@ -153,6 +156,22 @@ impl Cx<'_> {
             return Ok(x.clone());
         }
         self.fix_shapes(t)?;
+        // `&[]` whose element type the checker left open (`[_; 0]`): no bytes, and the strictest alignment, so the
+        // pointer suits any element the slice is used as.
+        if self.tkind(t) == tk::ARRAY {
+            let e = self.ent(t);
+            let len = self.list(e[2]);
+            if self.tkind(e[1]) == tk::INFER
+                && len.len() >= 3
+                && len[0] == concorde_ty::consts::ck::VALUE
+                && len[2] == 0
+            {
+                let z = self.tcx().mk(tk::ARRAY, ty::UINT0 + 4, e[2]);
+                let x = self.tl(z)?;
+                self.tls.insert(t, x.clone());
+                return Ok(x);
+            }
+        }
         let l = self.lc.layout_of(t).map_err(|e| format!("layout of {}: {e:?}", self.show(t)))?;
         let sc = match l.backend_repr {
             BackendRepr::Scalar(s) => Some(prim_ir(s.primitive())),

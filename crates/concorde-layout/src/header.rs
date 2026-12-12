@@ -89,6 +89,11 @@ impl<'a> HeaderCx<'a> {
         &mut self.solver.tcx
     }
 
+    /// The base type of a pattern type's synthetic id (`u32` for `pattern_type!(u32 is 1..)`); any other id itself.
+    pub fn unpat(&self, t: u32) -> u32 {
+        if t >= PAT_BASE && t & CONST_TAG == 0 { self.pats.get((t - PAT_BASE) as usize).map_or(t, |p| p.0) } else { t }
+    }
+
     fn pat_id(&mut self, base: u32, start: u128, end: Option<u128>) -> u32 {
         let k = (base, end, start);
         if let Some(i) = self.pats.iter().position(|p| *p == k) {

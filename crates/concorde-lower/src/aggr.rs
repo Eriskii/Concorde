@@ -25,6 +25,11 @@ impl Fx<'_, '_, '_> {
     pub fn array_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
         let tl = self.tl(t)?;
+        if self.kids(n).is_empty() {
+            // `[]`: nothing to store (its element type may be one the checker left open).
+            let p = self.obj(0, tl.align);
+            return Ok(self.load_v(p, &tl));
+        }
         let (et, _) = self.array_parts(t)?;
         let etl = self.tl(et)?;
         let p = self.obj(tl.size, tl.align);

@@ -419,8 +419,12 @@ type the oracle's mono items use. Add it.
   `p<n>`, structs of 2-4 vectors in consecutive registers), emits the words with `Insn` and reads the result from
   `x0`/`v0..`/`z0..`/`p0` (codegen `IR.md`, "Machine instructions"). Rustc returns a struct of vectors larger than 16
   bytes through `x8`; the generator drops those trailing stores (`strip_sret`) so every struct comes back in `v0..`.
-  The barriers keep their own lowering (`isb` no-op, `dmb`/`dsb` fences). Not in the table: `sqshlu` with a vector of
-  shift counts (core_arch passes a constant vector, `vqshlu_n_*`). Rerun the generator when the toolchain changes.
+  The barriers keep their own lowering (`isb` no-op, `dmb`/`dsb` fences). An immediate given as a constant splat
+  vector (`sqshlu`'s shift, `vqshlu_n_*`) is compiled as a `const { transmute([v; n]) }` splat for each value (a plain
+  transmute is not folded for 16-bit lanes) and read from lane 0 (`arch_imm`). Wrappers that LLVM merges into one body
+  share an address in the object; every name at it gets the code (they lost their entry before, and the table changed
+  from run to run). The table is reproducible: two fresh runs give the same file. Rerun the generator when the
+  toolchain changes.
 - **SVE values** (`concorde-layout`, `scalable_type`): `#[rustc_scalable_vector]` types have no size in rustc; here a
   vector is 256 bytes (2048 bits, the largest vector length) and a predicate 32, a tuple of vectors its parts at
   multiples of 256, so a register stored and reloaded with `ZSt`/`ZLd` round-trips on any implementation. This machine
@@ -434,6 +438,13 @@ type the oracle's mono items use. Add it.
   float roundings, `sqrt`, `fma`, `fmax`/`fmin` through the same libm calls as the scalar intrinsics (f16 lanes widened
   exactly, `half.rs`), `fabs` clears the sign bit, casts with float lanes are Rust's `as` per lane, `simd_bitmask`
   packs the lanes' top bits. Float `reduce_max`/`min` use `fmax`/`fmin` (they compared float bits as integers).
+  `maximum_number_nsz`/`minimum_number_nsz`, the libm lane functions (`fsin` .. `flog10`, `rem`), `select_bitmask`,
+  `gather`/`scatter`, `masked_load`/`masked_store` and the pointer-lane casts are lane loops too (`simd_memory`).
+- **Discriminants** (`expr_cast.rs`, `discr_value`): the ADT table keeps each discriminant truncated to its type;
+  a signed one is sign-extended (`Ordering::Less` of `repr(i8)` was 255, so derived comparisons of `Ordering` failed
+  and flt2dec's dragon ran off its buffer). A discriminant may name a const item of the enum's module
+  (`header_adt.rs`). **Pattern-typed fields** (`adt.rs`, `field_tys`) read as their base type; the niche types of
+  `core::num::niche_types` come from their own pattern-typed fields (only `NonNull`'s `!null` stays in `known.rs`).
 - **`f16`** (`half.rs`): values are their 16 bits (`prim_ir` maps `f16` to `I16`, not `F64`, which silently computed
   garbage). Arithmetic and comparisons widen to `f32` and round back (correctly rounded for `+ - * / %`), casts use
   `fcvt` through machine instructions (one rounding from `f64`), literals are rounded from the flat body's `f64`

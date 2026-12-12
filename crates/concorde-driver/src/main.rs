@@ -155,6 +155,12 @@ impl std::fmt::Write for StackText {
 }
 
 fn main() {
+    // `CONCORDE_DETACH=1` (an experiment): this process only runs the build in a child and ends when the child reports
+    // its end, leaving the child's teardown behind (docs/SPEED.md, "Exit").
+    if let Some(code) = concorde_cpu::exit::detach() {
+        // SAFETY: ends the launcher, which started nothing else.
+        unsafe { libc::_exit(code) };
+    }
     let t0 = std::time::Instant::now();
     let main_ns = concorde_cpu::trace::uptime_ns();
     // A report on stderr if the process dies of a fault (`CONCORDE_CRASH_TRACE=1` names the frames).
@@ -240,23 +246,27 @@ fn main() {
         Ok(Ok(())) => {
             exit_probe(main_ns);
             stamp(main_ns);
-            // The executable is written and closed, the scoreboard printed: the allocator's memory is given back on
-            // several threads and the process ends, instead of leaving it all to the kernel's teardown on one
-            // (docs/SPEED.md, "Exit"). `CONCORDE_EXIT_RELEASE=0` returns from `main` instead.
+            // The executable is written and closed, the scoreboard printed: a launcher waiting for this process
+            // (`CONCORDE_DETACH`) is told so, then the allocator's memory is given back on several threads and the
+            // process ends, instead of leaving it all to the kernel's teardown on one (docs/SPEED.md, "Exit").
+            // `CONCORDE_EXIT_RELEASE=0` returns from `main` instead.
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            concorde_cpu::exit::report(0);
             if concorde_cpu::exit::enabled() {
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
                 concorde_cpu::exit::release_and_exit(0);
             }
         }
         Ok(Err(e)) => {
             eprintln!("concorde: error: {e}");
             stamp(main_ns);
+            concorde_cpu::exit::report(1);
             std::process::exit(1);
         }
         Err(p) => {
             let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
             eprintln!("concorde: internal error: {}", msg.unwrap_or_default());
+            concorde_cpu::exit::report(101);
             std::process::exit(101);
         }
     }

@@ -234,3 +234,82 @@ impl std::fmt::Write for StackText {
         Ok(())
     }
 }
+
+/// `CONCORDE_DETACH=1` (an experiment, off by default; `docs/SPEED.md`, "Exit"): the process the user started only
+/// launches the build in a child (the same executable, arguments and environment) and ends as soon as the child
+/// reports that the build ended with its output complete ([`report`]); the child's own end (the unmapping and the
+/// kernel's teardown) then runs after the launcher is gone. True in the launcher, before it spawns: the boot
+/// constructor leaves the device to the child.
+pub fn launcher() -> bool {
+    // SAFETY: `getenv` with NUL-terminated names.
+    let (on, child) =
+        unsafe { (libc::getenv(c"CONCORDE_DETACH".as_ptr()), libc::getenv(c"CONCORDE_DETACH_FD".as_ptr())) };
+    !on.is_null() && unsafe { std::ffi::CStr::from_ptr(on) }.to_bytes() == b"1" && child.is_null()
+}
+
+/// In a launcher ([`launcher`]): runs the build in a child and returns the code to exit with as soon as the child
+/// reports it (or, if the child ends without a report, its exit status). `None` elsewhere, or if the child could not
+/// be started (the build then runs in this process).
+pub fn detach() -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    if !launcher() {
+        return None;
+    }
+    let mut fds = [0; 2];
+    // SAFETY: a pipe; its read end is not inherited by the child.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    unsafe { libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) };
+    let exe = std::env::current_exe().ok()?;
+    let child = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("CONCORDE_DETACH_FD", fds[1].to_string())
+        .spawn();
+    // SAFETY: our copy of the write end; the child holds its own.
+    unsafe { libc::close(fds[1]) };
+    let mut child = child.ok()?;
+    let mut b = [0u8; 1];
+    let n = loop {
+        // SAFETY: reads one byte into `b`.
+        let n = unsafe { libc::read(fds[0], b.as_mut_ptr().cast(), 1) };
+        if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break n;
+        }
+    };
+    if n == 1 {
+        // SAFETY: `getenv` with a NUL-terminated name.
+        if unsafe { !libc::getenv(c"CONCORDE_EXIT_STAMP".as_ptr()).is_null() } {
+            eprintln!("[stamp] launcher woke {}", crate::trace::uptime_ns());
+        }
+        return Some(i32::from(b[0]));
+    }
+    let st = child.wait().ok()?;
+    Some(st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)))
+}
+
+/// In a child of [`detach`]: tells the launcher that the build ended with `code` (0-255), everything it leaves behind
+/// complete. Nothing elsewhere. Call it once, right before the process ends.
+pub fn report(code: i32) {
+    // SAFETY: `getenv` with a NUL-terminated name.
+    let v = unsafe { libc::getenv(c"CONCORDE_DETACH_FD".as_ptr()) };
+    if v.is_null() {
+        return;
+    }
+    let Some(fd) = unsafe { std::ffi::CStr::from_ptr(v) }.to_str().ok().and_then(|s| s.parse::<i32>().ok()) else {
+        return;
+    };
+    let b = [code.clamp(0, 255) as u8];
+    // SAFETY: writes one byte to the pipe the launcher reads, then closes our end, and points stdout and stderr at
+    // `/dev/null`: a reader of the launcher's output (a pipe) would otherwise wait for this process to end.
+    unsafe {
+        libc::write(fd, b.as_ptr().cast(), 1);
+        libc::close(fd);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+        if null >= 0 {
+            libc::dup2(null, 1);
+            libc::dup2(null, 2);
+            libc::close(null);
+        }
+    }
+}

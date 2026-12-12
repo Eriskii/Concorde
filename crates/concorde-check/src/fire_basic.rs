@@ -471,7 +471,7 @@ impl Chk<'_> {
         let t = self.ty[p.node as usize];
         self.unify(t, args[0]);
         if e[1] == self.lang.result {
-            let ret = self.closure_ret_of(bi, n);
+            let ret = self.try_target_of(bi, n);
             let r = self.shallow(ret);
             let re = self.ent(r);
             if re[0] == tk::ADT && re[1] == self.lang.result {

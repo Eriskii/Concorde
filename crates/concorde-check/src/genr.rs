@@ -399,6 +399,7 @@ impl Chk<'_> {
             | k::ATTR
             | k::ABI
             | k::LIFETIME
+            | k::LIFETIME_BOUND
             | k::DELIM
             | k::PATH_SEG => {}
             k::E_MACRO => self.unsupported(bi, "unexpanded macro"),

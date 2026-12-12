@@ -148,12 +148,16 @@ impl<'a> Cx<'a> {
         let ast = &self.prov.refs.corpus.parsed.ast;
         let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
         let ex = self.prov.ex;
-        let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(lo)?, *ex.toks.hi.get(hi.checked_sub(1)?)?))
-            .into_owned();
+        // Token by token: a macro's transcription (`concat!("..nxv", $elt, "i1")`) has tokens from several places.
+        let mut text = String::new();
+        for t in lo..hi {
+            text.push_str(&String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(t)?, *ex.toks.hi.get(t)?)));
+            text.push(' ');
+        }
         // `link_name = concat!("llvm..nxv", 2, "i1")` (core_arch's SVE predicate conversions, made by a macro).
-        if let Some(i) = text.find("concat!") {
-            let inner = text[i + 7..].trim_start().strip_prefix('(')?;
-            let inner = &inner[..inner.rfind(')')?];
+        if let Some(i) = text.find("concat") {
+            let inner = text[i + 6..].trim_start().strip_prefix('!')?.trim_start().strip_prefix('(')?;
+            let inner = &inner[..inner.find(')')?];
             return Some(inner.split(',').map(|p| p.trim().trim_matches('"')).collect());
         }
         let q0 = text.find('"')?;

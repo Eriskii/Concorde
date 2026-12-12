@@ -3,7 +3,11 @@
 //! `chk_drain_lanes`: one thread per lane (one body's equality pairs of one chunk), bounded by the fuel model of
 //! `concorde_gpu::safety`: a lane takes at most `LANE_FUEL` loop steps, its first `LANE_FREE` its own and the rest from
 //! the command buffer's pool. A command buffer holds at most `MAX_LANES` lanes, so its worst case, every lane running
-//! out, is `safety::worst_ms(MAX_LANES, LANE_FREE, LANE_FUEL, POOL, LANE_STEP_NS)` (checked by `worst_case_ms`).
+//! out, is bounded by `worst_case_ms`: the latency of `LANE_FUEL` steps at `LANE_STEP_NS`, and the throughput side of
+//! `safety::worst_ms` slowed down `THROUGHPUT_DERATE` times. Measured (std hello, the GPU 30-40% busy with other
+//! processes): a lane alone at its cap 0.29-0.58 us per step; whole-build batches of 8,192 lanes per buffer took up to
+//! 10.4 ms with the 16,384-step cap and 3.6-4.2 ms with a 1,024-step cap, so a full buffer of this branchy,
+//! register-heavy kernel steps several times slower than the model's load kernel.
 //!
 //! `verify_drains` runs drains on a GPU thread of its own (a Metal context lives on one thread) for the check that the
 //! GPU's lanes equal their twin's (`ECHK_DRAIN_GPU`, `gpu::census`).
@@ -30,14 +34,19 @@ pub const LANE_DEFER: u32 = 512;
 /// Words per lane in `out`.
 pub const LANE_OUT: usize = 8;
 /// Lanes per command buffer at most, and the pool of each.
-pub const MAX_LANES: usize = 8192;
+pub const MAX_LANES: usize = 4096;
 pub const POOL: u32 = 1 << 20;
-/// Latency of one lane step: up to four dependent loads (the pair, a type entry, a variable, a list word).
-pub const LANE_STEP_NS: f64 = 4.0 * safety::STEP_NS;
+/// Latency of one lane step, with margin: 2.6 times the slowest measured (0.58 us).
+pub const LANE_STEP_NS: f64 = 1500.0;
+/// How much slower than `safety::STEPS_PER_US` a full buffer of this kernel completes steps (see above).
+pub const THROUGHPUT_DERATE: f64 = 8.0;
 
 /// The worst case of one command buffer of `chk_drain_lanes` (every lane out of fuel), in milliseconds.
 pub fn worst_case_ms() -> f64 {
-    safety::worst_ms(MAX_LANES as u64, LANE_FREE as u64, LANE_FUEL as u64, POOL as u64, LANE_STEP_NS)
+    let latency = LANE_FUEL as f64 * LANE_STEP_NS / 1e6;
+    let steps = (MAX_LANES as u64 * LANE_FREE as u64 + POOL as u64).min(MAX_LANES as u64 * LANE_FUEL as u64);
+    let throughput = steps as f64 * THROUGHPUT_DERATE / safety::STEPS_PER_US / 1e3;
+    latency.max(throughput)
 }
 
 /// The caps the twin must use to match a lane of `n` pairs on the GPU.

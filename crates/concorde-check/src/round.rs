@@ -140,7 +140,7 @@ impl<'w> Chk<'w> {
             for (i, b) in bi.iter().enumerate() {
                 owner.extend(std::iter::repeat_n(i as u32, b.len as usize));
             }
-            inf.census = Some(Box::new(crate::gpu::census::InferCensus { owner, cur_body: NONE }));
+            inf.census = Some(Box::new(crate::gpu::census::InferCensus { owner, cur_body: NONE, drains: 0 }));
         }
         Chk {
             f,

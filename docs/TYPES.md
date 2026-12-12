@@ -683,8 +683,11 @@ from (pairs, chain links, const links, occurs pops).
   deferred 240; fuel per lane p99.99 under 16,384, but 15 lanes need more, up to 1.16M (variable chains of up to 1,519
   links walked again by every pair).
 - *Fuel:* `LANE_FUEL` 16,384 steps, the first 1,024 free (52 lanes of the std build need more), the rest from a pool of
-  2^20 per command buffer, at most 8,192 lanes per buffer: worst case `safety::worst_ms` 15.3 ms at 0.93 us per step
-  (four dependent loads); measured 0.29-0.58 us per step on a lane that runs out (4.8-9.5 ms, GPU shared).
+  2^20 per command buffer, at most 4,096 lanes per buffer. Measured: a lane alone at its cap 0.14-0.58 us per step
+  (2.3-9.5 ms, the GPU shared); but full buffers of this branchy, register-heavy kernel step several times slower than
+  `safety`'s load kernel (8,192 lanes capped at 1,024 steps took 3.6-4.2 ms, where `safety::worst_ms` said 2.2). So
+  the bound (`resident_metal::worst_case_ms`) takes 1.5 us per step for the latency and derates the throughput side 8
+  times: 24.6 ms per buffer, every lane out of fuel.
 - *GPU = twin:* `ECHK_DRAIN_GPU=N` (first N drains per worker, 0 all) sends drains to a GPU thread in batches of 256
   and compares every lane with the twin. First runs 2 and 64 drains at `CONCORDE_GPU_MAX_MS=100`, then the selection
   (49,546 lanes) and std hello (203,001 lanes): 0 differ; on std hello 202,981 lanes finished and 20 stopped by fuel
@@ -694,6 +697,17 @@ from (pairs, chain links, const links, occurs pops).
   every drain of core's selection (22,295 lanes, 0 differ).
 - *What it is for:* nothing calls it on the build path yet. A drain on the GPU is a round trip per drain for the CPU
   checker (26 ms summed of CPU work, 2-3 drains per round); it pays only inside a resident round.
+- *What a resident round's drain costs* (`ECHK_DRAIN_GPU_ROUND=k`: the k-th drain of every chunk of the build in one
+  batch, one worker, the GPU 49-72% busy with other processes): the first drain (after generation) 54,268 lanes in
+  23.2 ms, the second 26.6 ms, the fifth 14.2 ms; the slowest buffer 4.5-10.4 ms. Against that, all 33,209 drains of
+  the CPU check take 26 ms of CPU time (under 2 ms of wall on 16 threads). The time is the long lanes (their
+  latency) and the kernel's low throughput, not the bulk: 99.6% of lanes take at most 127 steps. With about 3 drains
+  per round and up to 29 rounds per chunk, drains in this form would cost more than the whole CPU check. Before the
+  drain can sit in a resident round: one dispatch per round for all lanes, long lanes kept off the GPU (bounded by a
+  low cap and drained on the CPU beside, or shortened: the long ones walk variable chains of up to 1,519 links again
+  for every pair, which path compression in `shallow` would remove, on the CPU too, at the price of variable tables
+  that are equivalent but no longer equal to `Infer::drain`'s), and lanes sorted by size so a SIMD group's lanes take
+  similar time.
 
 **The lockstep path is not equal to the CPU path any more.** `tests/gpu_twin.rs` fails on main (e44ddbd) as on this
 branch: 90 of core's 4,963 selected bodies differ between the hybrid twin and `exec::run` (the item rules lag "Rules

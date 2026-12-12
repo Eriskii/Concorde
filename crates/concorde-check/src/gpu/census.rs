@@ -45,9 +45,18 @@ pub fn gpu_drains() -> usize {
     })
 }
 
+/// `ECHK_DRAIN_GPU_ROUND=k` (with `ECHK_DRAIN_GPU`): only the k-th drain of every chunk goes to the GPU, all of a
+/// worker's in one batch at its end, as a resident round would drain every chunk at once.
+pub fn gpu_round() -> Option<u32> {
+    static K: OnceLock<Option<u32>> = OnceLock::new();
+    *K.get_or_init(|| std::env::var("ECHK_DRAIN_GPU_ROUND").ok().and_then(|v| v.parse().ok()))
+}
+
 thread_local! {
     /// Drains waiting for the GPU, and how many this worker has sent.
     static PENDING: RefCell<(Vec<resident_metal::DrainIn>, usize)> = RefCell::default();
+    /// In round mode: the type table of the worker's last chunk (a superset of every earlier one).
+    static LAST_TYS: RefCell<(Vec<[u32; 4]>, Vec<u32>)> = RefCell::default();
 }
 
 /// Queues a drain for the GPU check (`ECHK_DRAIN_GPU`); runs the queue when it is full.
@@ -59,20 +68,20 @@ fn queue_gpu(tcx: &Tcx, d: resident_metal::DrainIn) {
         }
         p.1 += 1;
         p.0.push(d);
-        p.0.len() >= 256
+        p.0.len() >= 256 && gpu_round().is_none()
     });
     if full {
-        flush_gpu(tcx);
+        flush_gpu(&tcx.ents, &tcx.pool);
     }
 }
 
 /// Runs the queued drains on the GPU and compares every lane with the twin.
-pub(crate) fn flush_gpu(tcx: &Tcx) {
+pub(crate) fn flush_gpu(ents: &[[u32; 4]], pool: &[u32]) {
     let drains = PENDING.with(|p| std::mem::take(&mut p.borrow_mut().0));
     if drains.is_empty() {
         return;
     }
-    let (res, ms, max_ms) = match resident_metal::verify_drains(tcx.ents.clone(), tcx.pool.clone(), drains.clone()) {
+    let (res, ms, max_ms) = match resident_metal::verify_drains(ents.to_vec(), pool.to_vec(), drains.clone()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("census: GPU drains failed: {e}");
@@ -80,7 +89,7 @@ pub(crate) fn flush_gpu(tcx: &Tcx) {
             return;
         }
     };
-    let tys = super::tys::Tys { ents: &tcx.ents, pool: &tcx.pool };
+    let tys = super::tys::Tys { ents, pool };
     let (mut lanes, mut differ, mut stops, mut done) = (0u64, 0u64, 0u64, 0u64);
     for (d, r) in drains.iter().zip(&res) {
         let mut iv = d.ivar.clone();
@@ -142,6 +151,8 @@ pub struct InferCensus {
     /// Body of every variable (`NONE`: made outside any body's generation or item).
     pub owner: Vec<u32>,
     pub cur_body: u32,
+    /// Drains of the chunk so far.
+    pub drains: u32,
 }
 
 #[derive(Default, Clone)]
@@ -286,7 +297,11 @@ impl Chk<'_> {
     /// At the chunk's end (after the last phase): ownership of every binding, the chunk's counters.
     pub(crate) fn census_end(&mut self) {
         if gpu_drains() > 0 {
-            flush_gpu(&self.s.tcx);
+            if gpu_round().is_some() {
+                LAST_TYS.with(|l| *l.borrow_mut() = (self.s.tcx.ents.clone(), self.s.tcx.pool.clone()));
+            } else {
+                flush_gpu(&self.s.tcx.ents, &self.s.tcx.pool);
+            }
         }
         let Some(c) = self.census.take() else { return };
         let ic = self.inf.census.as_ref().expect("census in Infer");
@@ -388,7 +403,9 @@ impl InferCensus {
 impl Infer {
     /// `drain` with every step attributed to a body (census only): the same steps in the same order.
     pub(crate) fn drain_census(&mut self, tcx: &mut Tcx) -> bool {
-        let c = self.census.take().expect("census");
+        let mut c = self.census.take().expect("census");
+        let k = c.drains;
+        c.drains += 1;
         let mut own: Vec<u32> = self.eqs.iter().map(|&(a, b)| c.pair_owner(tcx, a, b)).collect();
         // The twin's input: the stack split into lanes by body, in order, and the variable table before the drain.
         let twin = twin_enabled().then(|| {
@@ -445,7 +462,7 @@ impl Infer {
             let n_lanes = lanes.len() as u64;
             let mut hist = [0u64; 24];
             let mut max_grow = 0u32;
-            if gpu_drains() > 0 {
+            if gpu_drains() > 0 && gpu_round().is_none_or(|r| r == k) {
                 queue_gpu(tcx, resident_metal::DrainIn { ivar: iv.clone(), lanes: lanes.values().cloned().collect() });
             }
             for (o, mut stack) in lanes {
@@ -515,6 +532,10 @@ impl Infer {
 pub fn flush() {
     if !enabled() && !twin_enabled() {
         return;
+    }
+    if gpu_round().is_some() {
+        let (e, p) = LAST_TYS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        flush_gpu(&e, &p);
     }
     let p = LOCAL.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let mut t = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -617,8 +638,8 @@ pub fn report() -> String {
         let s = if t.gpu_drains + t.gpu_errors > 0 {
             s + &format!(
                 "  GPU (chk_drain_lanes): {} drains, {} lanes ({} finished), {} differ from the twin, {} stopped by an \
-                 emptied pool; {:.2} ms in {} command buffers (the slowest {:.2} ms; at most {:.1} by construction), {} \
-                 errors\n",
+                 emptied pool; {:.2} ms in {} batches (the slowest command buffer {:.2} ms; at most {:.1} by \
+                 construction), {} errors\n",
                 t.gpu_drains,
                 t.gpu_lanes,
                 t.gpu_done,

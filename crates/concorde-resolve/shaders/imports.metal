@@ -121,14 +121,17 @@ kernel void res_import_round(
     constant Params&    P         [[buffer(24)]],
     constant uint&      round     [[buffer(25)]],
     constant uint&      n         [[buffer(BUF_N)]],
-    uint ik [[thread_position_in_grid]]
+    uint it [[thread_position_in_grid]]
 ) {
-    if (ik >= n) return;
+    // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
+    uint2 pr = part_range(n, P.part, P.parts);
+    uint ik = pr.x + it;
+    if (ik >= pr.y) return;
     if (load_u32(&istate[ik]) != 0u) return;
     if ((imp0[ik].x & IMP_INACTIVE) != 0u) { atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed); return; }
     device atomic_uint* pool = &status[P.pool];
     if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_ROUND);
+    RFuel ovf = rfuel(pool, RCAP(P, ROUND));
     Tab t = MAKE_TAB(P);
     if (process_import(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, false, ovf))
         atomic_fetch_add_explicit(&status[ST_CHANGED0 + round], 1u, memory_order_relaxed);
@@ -138,7 +141,7 @@ kernel void res_import_round(
 // Sequential lenient pass: what is still pending is blocked on itself (an invalid program); resolve it in index order,
 // at most 64 passes over the imports, until a pass changes nothing. One thread, resumable: the pass, the next import and
 // whether the pass changed something live in status words (ST_FIN_*), and the thread stops to resume in the next
-// command buffer when fewer than RES_CAP_ROUND steps of its cap are left, so one import never takes more than it may in
+// command buffer when fewer than RES_WIDE_ROUND steps of its cap are left, so one import never takes more than it may in
 // a round; ST_FIN_DONE = 1 once the pass is over.
 kernel void res_import_final(
     TAB_PARAMS,
@@ -171,7 +174,7 @@ kernel void res_import_final(
             any = false;
             continue;
         }
-        if (ovf.g.left + ovf.g.run < RES_CAP_ROUND) break;   // resume in the next command buffer
+        if (ovf.g.left + ovf.g.run < RES_WIDE_ROUND) break;   // resume in the next command buffer
         if (!rtake(ovf, false)) break;
         if (load_u32(&istate[ik]) == 0u) {
             if ((imp0[ik].x & IMP_INACTIVE) != 0u) atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);

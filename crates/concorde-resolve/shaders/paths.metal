@@ -235,13 +235,15 @@ kernel void res_paths(
     constant Params&    P         [[buffer(28)]],
     device const uint4* crates    [[buffer(29)]],
     device const uint*  cnt       [[buffer(BUF_N)]],   // cnt[0] = paths, cnt[1] = defs (adjacent count slots)
-    uint p [[thread_position_in_grid]]
+    uint tid [[thread_position_in_grid]]
 ) {
-    uint n = cnt[0];
-    if (p >= n) return;
+    // Part `P.part` of the paths (dispatched over all of them: the threads past its share return).
+    uint2 pr = part_range(cnt[0], P.part, P.parts);
+    uint p = pr.x + tid;
+    if (p >= pr.y) return;
     device atomic_uint* pool = &tstatus[P.pool];
     if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_PATHS);
+    RFuel ovf = rfuel(pool, RCAP(P, PATHS));
     Arena a = { head, parent, size, tok_lo, payload };
     Tab t = MAKE_TAB(P);
     uint n_defs = cnt[1];

@@ -1,10 +1,11 @@
 //! Fuel in time on the host (`consts::cap`, `consts::pool`, `docs/GPU-SAFETY.md`): every command buffer the resolver
 //! encodes has a worst case by construction, the latency of the longest thread of each of its looping dispatches in a
-//! row plus every step its pools allow at the GPU's throughput (`safety::buffer_ms`). It is checked against
-//! `safety::TARGET_MS` before the commit, and the pools are read back after completion: an emptied pool means a thread
-//! ran out of fuel (or the threads together did), which fails the stage. What each buffer took is kept for measurement
-//! and printed with `CONCORDE_RESOLVE_FUEL_STATS=1`. The concorde-gpu primitives encoded in the same buffers (scans,
-//! sorts) have no data-dependent loops and are not counted.
+//! row plus every step its pools allow at the GPU's throughput, in the conservative cost class (`safety::
+//! branchy_buffer_ms`: 500 ns a step of the longest threads, the throughput 4x below the load class). It is checked
+//! against `safety::TARGET_MS` before the commit, and the pools are read back after completion: an emptied pool means a
+//! thread ran out of fuel (or the threads together did), and the stage is redone (`pipeline.rs`) or fails. What each
+//! buffer took is kept for measurement and printed with `CONCORDE_RESOLVE_FUEL_STATS=1`. The concorde-gpu primitives
+//! encoded in the same buffers (scans, sorts) have no data-dependent loops and are not counted.
 
 use concorde_gpu::safety;
 
@@ -35,9 +36,14 @@ impl Bound {
         self.pool += steps;
     }
 
-    /// The worst case in milliseconds of GPU time.
+    /// The worst case in milliseconds of GPU time (the conservative class).
     pub fn ms(&self) -> f64 {
-        safety::buffer_ms(&self.caps, 0, self.pool, safety::STEP_NS)
+        safety::branchy_buffer_ms(&self.caps, 0, self.pool)
+    }
+
+    /// The worst case with one more looping dispatch of `cap` steps and `pool` more steps of pool.
+    pub fn ms_with(&self, cap: u32, pool: u64) -> f64 {
+        self.ms() + safety::branchy_buffer_ms(&[cap as u64], 0, pool)
     }
 
     /// `Err` if the worst case is over `safety::TARGET_MS` (the buffer must not be committed).
@@ -45,7 +51,7 @@ impl Bound {
         let ms = self.ms();
         if ms > safety::TARGET_MS {
             return Err(format!(
-                "resolver, command buffer `{}`: its worst case is {ms:.1} ms of GPU time ({} looping dispatches, caps {} \
+                "resolver, command buffer `{}`: its worst case is {ms:.1} ms of GPU time (conservative class) ({} looping dispatches, caps {} \
                  steps in all, pools {} steps), over safety::TARGET_MS ({} ms)",
                 self.name,
                 self.caps.len(),
@@ -63,13 +69,22 @@ pub fn pool_of(steps: u64, max: u64) -> u32 {
     steps.min(max).min(safety::POOL_MAX - 1) as u32
 }
 
+/// The words that start the errors of a stage that ran out of fuel (`is_fuel`), which a caller redoes (`pipeline.rs`,
+/// `bodies.rs`) unless `Limits::redo` is off.
+pub const FUEL_ERR: &str = "resolver fuel:";
+
+/// Whether `e` is a fuel error (`FUEL_ERR`).
+pub fn is_fuel(e: &str) -> bool {
+    e.starts_with(FUEL_ERR)
+}
+
 /// After the command buffer completed: the steps its threads took from a pool of `pool` that has `left`. An emptied
-/// pool fails the stage.
+/// pool fails the stage (a fuel error, `FUEL_ERR`).
 pub fn spent(name: &str, what: &str, pool: u32, left: u32) -> Result<u64, String> {
     if left == 0 {
         return Err(format!(
-            "resolver, command buffer `{name}`: the pool `{what}` ({pool} steps) was emptied: a kernel thread ran out of \
-             fuel (its cap, consts::cap) or the threads together did (consts::pool)"
+            "{FUEL_ERR} command buffer `{name}`: the pool `{what}` ({pool} steps) was emptied: a kernel thread ran out \
+             of fuel (its cap, consts::cap) or the threads together did (consts::pool)"
         ));
     }
     Ok(pool.saturating_sub(left) as u64)

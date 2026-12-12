@@ -27,14 +27,17 @@ kernel void res_ent_items(
     device uint4*       dyn_ext  [[buffer(21)]],
     device atomic_uint* pool     [[buffer(22)]],
     constant uint&      n        [[buffer(BUF_N)]],
-    uint k [[thread_position_in_grid]]
+    uint kt [[thread_position_in_grid]]
 ) {
-    if (k >= n) return;
+    // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
+    uint2 pr = part_range(n, P.part, P.parts);
+    uint k = pr.x + kt;
+    if (k >= pr.y) return;
     uint f = iflags[k];
     uint nent = (f >> IF_NENT_SHIFT) & 3u;
     if ((f & IF_DEF) == 0u || nent == 0u) return;
     if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_ENT_ITEMS);
+    RFuel ovf = rfuel(pool, RCAP(P, ENT_ITEMS));
     Arena a = { head, parent, size, head, payload };
     uint d = s_def[k];
     uint e = s_ent[k];
@@ -166,7 +169,7 @@ kernel void res_synth_entries(
 ) {
     if (tid != 0u) return;
     if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_SYNTH);
+    RFuel ovf = rfuel(pool, RCAP(P, SYNTH));
     uint e = counts[SLOT_ENTRIES];
     for (uint c = 0; c < P.n_crates; c++) {
         if (!rtake(ovf, false)) break;

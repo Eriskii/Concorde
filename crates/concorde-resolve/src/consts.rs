@@ -217,11 +217,16 @@ pub mod st {
     pub const FIN_NEXT: usize = 41;
     pub const FIN_ANY: usize = 42;
     pub const FIN_DONE: usize = 43;
-    /// The pools of the command buffers committed together (`cap`, `pool`), one word each: the host writes a pool
-    /// before the commit and reads what is left after it (0: a thread ran out of fuel).
-    pub const POOL0: usize = 44;
-    pub const POOLS: usize = 4;
-    pub const WORDS: usize = 48;
+    /// The pools of the command buffers of one chain (`crate::gpu::Chain`), one word each: command buffer `k` of the
+    /// chain charges word `POOL0 + k % POOLS`. Its first dispatch arms it (`res_arm`) with the value the host wrote at
+    /// `POOLV0 + k % POOLS` before committing it, if the word of the buffer before it is still alive, so a runaway
+    /// stops the rest of the chain; the host reads what is left after it completed (0: a thread ran out of fuel).
+    pub const POOL0: usize = 48;
+    pub const POOLS: usize = 32;
+    pub const POOLV0: usize = POOL0 + POOLS;
+    /// A word that is always 1: what the first command buffer of a chain arms its pool from.
+    pub const ONE: usize = 44;
+    pub const WORDS: usize = POOLV0 + POOLS;
 }
 
 /// Loop budgets of the kernels (GPU safety rule 0). Every loop that walks the arena or the tables counts its steps and
@@ -255,112 +260,170 @@ pub mod fuel {
 /// Fuel in time (`docs/GPU-SAFETY.md`, `concorde_gpu::safety`), what bounds the GPU time of every command buffer
 /// whatever the input. Each thread of a looping kernel has a cap (`RES_CAP_*`): the steps it may take in all its loops
 /// together, where every step of every loop it runs, in the kernel or a helper, binary searches included, takes one on
-/// top of that loop's own budget (`fuel`). All threads of a command buffer prepay their steps `CHUNK` at a time from
-/// the buffer's pool (`pool`), with no free steps, so together they take at most the pool. A thread that runs out
-/// empties the pool, every thread that starts after that stops at once, and the host fails the stage (never a retry).
-/// The host checks every command buffer against `safety::TARGET_MS` before committing it (`crate::bound`).
+/// top of that loop's own budget (`fuel`). All threads of a command buffer prepay their steps from the buffer's pool
+/// (runs that double up to `CHUNK`), with no free steps, so together they take at most the pool. A thread that runs out
+/// empties the pool, every thread that starts after that stops at once, and the stage is redone (`pipeline.rs`: the
+/// header resolution once more with the wide caps, the body resolver and the header pass on their CPU twin); only a run
+/// that runs out with the wide caps, or a twin that runs out of a loop's budget, fails. The host checks every command
+/// buffer against `safety::TARGET_MS` in the conservative class (`safety::branchy_buffer_ms`) before committing it
+/// (`crate::bound`).
 ///
 /// Each cap says the most steps one thread took (`twin::steps`, `concorde-front/examples/resolve_fuel.rs`: the std
 /// graph with every body, and the 6,000-term chain of `concorde-front/tests/deep_nesting.rs`, legal input whose parent
-/// chains are as long as it nests) and its margin over the larger (`FORMAT.md`, "Fuel").
+/// chains are as long as it nests) and its margin over std's. `WIDE_*` are the caps of a wide run (`Params::wide`,
+/// `Limits::wide`): as many steps as the loops' own budgets let a thread of legal input take (a walk to the root of
+/// `fuel::UP`), each such dispatch in a command buffer of its own.
 pub mod cap {
-    /// Steps a thread prepays from the pool at a time.
+    /// The largest run a thread prepays from the pool at a time (runs double from 1 up to it).
     pub const CHUNK: u32 = 16;
-    /// Provisional: the front has no dead nodes (0 steps); with them, four walks to the root.
-    pub const SEL: u32 = 1 << 13;
-    /// 23 on std, 6,006 deep (5.5x).
-    pub const CLASSIFY: u32 = 1 << 15;
-    /// 33 (31x).
-    pub const DEF_SCATTER: u32 = 1 << 10;
-    /// 49 on std, 6,023 deep (5.4x).
-    pub const DEF_PARENT: u32 = 1 << 15;
-    /// 24 (42x).
-    pub const DEF_MODULE: u32 = 1 << 10;
+    /// Four walks to the root per thread, only with dead nodes (the front has none: 0 steps); with them 56 deep on
+    /// std's harness arena.
+    pub const SEL: u32 = 1 << 10;
+    pub const WIDE_SEL: u32 = 1 << 16;
+    /// 23 on std (5.6x), 6,006 on the deep chain.
+    pub const CLASSIFY: u32 = 1 << 7;
+    pub const WIDE_CLASSIFY: u32 = (1 << 16) + (1 << 10);
+    /// 33 (7.8x).
+    pub const DEF_SCATTER: u32 = 1 << 8;
+    pub const WIDE_DEF_SCATTER: u32 = 1 << 14;
+    /// 49 on std (5.2x), 6,023 deep.
+    pub const DEF_PARENT: u32 = 1 << 8;
+    pub const WIDE_DEF_PARENT: u32 = (1 << 16) + (1 << 10);
+    /// 24 (10x): module chains of at most `fuel::CONTS`.
+    pub const DEF_MODULE: u32 = 1 << 8;
+    pub const WIDE_DEF_MODULE: u32 = 1 << 10;
     /// 17 (15x).
     pub const CROOT: u32 = 1 << 8;
-    /// 14 (73x).
+    pub const WIDE_CROOT: u32 = 1 << 10;
+    /// 14 (73x; no wide cap: the kernel has no `Params`).
     pub const DEF_VIS: u32 = 1 << 10;
-    /// 12 (341x).
-    pub const ENT_ITEMS: u32 = 1 << 12;
-    /// 18 (113x).
-    pub const IMP_COUNT: u32 = 1 << 11;
-    /// 84 (48x).
-    pub const IMP_EMIT: u32 = 1 << 12;
-    /// 127 (32x).
-    pub const SYNTH: u32 = 1 << 12;
-    /// 1,042, an import's resolution on the final tables (15.7x).
-    pub const ROUND: u32 = 1 << 14;
-    /// The lenient pass's one thread per command buffer; it stops to resume in the next one when fewer than `ROUND`
-    /// steps are left, so one import never takes more than in a round.
-    pub const FINAL: u32 = 1 << 17;
-    /// 394 on std, 6,008 deep (5.5x).
-    pub const PATHS: u32 = 1 << 15;
+    /// 12 (21x).
+    pub const ENT_ITEMS: u32 = 1 << 8;
+    pub const WIDE_ENT_ITEMS: u32 = 1 << 16;
+    /// 18 (57x; no wide cap).
+    pub const IMP_COUNT: u32 = 1 << 10;
+    /// 84 (6.1x).
+    pub const IMP_EMIT: u32 = 1 << 9;
+    pub const WIDE_IMP_EMIT: u32 = 1 << 14;
+    /// 127 (4x).
+    pub const SYNTH: u32 = 1 << 9;
+    pub const WIDE_SYNTH: u32 = 1 << 12;
+    /// 1,042, an import's resolution on the final tables (3.9x).
+    pub const ROUND: u32 = 1 << 12;
+    pub const WIDE_ROUND: u32 = 1 << 14;
+    /// The lenient pass's one thread per command buffer; it stops to resume in the next one when fewer than
+    /// `WIDE_ROUND` steps are left, so one import never takes more than in a round.
+    pub const FINAL: u32 = 1 << 16;
+    /// 394 on std (5.2x), 6,008 deep.
+    pub const PATHS: u32 = 1 << 11;
+    pub const WIDE_PATHS: u32 = (1 << 16) + (1 << 11);
     /// Provisional: `resolve_segs` as in `res_paths` without the walk up (394 there).
     pub const QUERY: u32 = 1 << 14;
-    /// 4,466 on std, 12,030 deep (5.4x).
-    pub const BODY_COUNT: u32 = 1 << 16;
-    /// 31,896 on std, 33,673 deep (3.9x): as much as `safety::TARGET_MS` allows with its pool.
-    pub const BODY_PATHS: u32 = 1 << 17;
-    /// 363 on std, 12,020 deep (5.5x).
-    pub const HEAD_COUNT: u32 = 1 << 16;
-    /// 8,823 on std, 12,253 deep (5.3x).
-    pub const HEAD_PATHS: u32 = 1 << 16;
-    /// 18 (14x).
-    pub const MERGE: u32 = 1 << 8;
-    /// `#define` names and values, for `msl_header`.
-    pub const ALL: [(&str, u32); 20] = [
-        ("SEL", SEL),
-        ("CLASSIFY", CLASSIFY),
-        ("DEF_SCATTER", DEF_SCATTER),
-        ("DEF_PARENT", DEF_PARENT),
-        ("DEF_MODULE", DEF_MODULE),
-        ("CROOT", CROOT),
-        ("DEF_VIS", DEF_VIS),
-        ("ENT_ITEMS", ENT_ITEMS),
-        ("IMP_COUNT", IMP_COUNT),
-        ("IMP_EMIT", IMP_EMIT),
-        ("SYNTH", SYNTH),
-        ("ROUND", ROUND),
-        ("FINAL", FINAL),
-        ("PATHS", PATHS),
-        ("QUERY", QUERY),
-        ("BODY_COUNT", BODY_COUNT),
-        ("BODY_PATHS", BODY_PATHS),
-        ("HEAD_COUNT", HEAD_COUNT),
-        ("HEAD_PATHS", HEAD_PATHS),
-        ("MERGE", MERGE),
+    /// 4,466 on std (3.7x), 12,030 deep.
+    pub const BODY_COUNT: u32 = 1 << 14;
+    /// 31,896 on std (2.1x), 33,673 deep: the longest body's walk; a body that needs more is resolved by the twin.
+    pub const BODY_PATHS: u32 = 1 << 16;
+    /// 363 on std (5.6x), 12,020 deep (the twin then).
+    pub const HEAD_COUNT: u32 = 1 << 11;
+    /// 8,823 on std (3.7x), 12,253 deep.
+    pub const HEAD_PATHS: u32 = 1 << 15;
+    /// 18 (7x).
+    pub const MERGE: u32 = 1 << 7;
+    /// `#define` names and values (`RES_CAP_*`, and `RES_WIDE_*` of the kernels that have a wide cap), for
+    /// `msl_header`.
+    pub const ALL: [(&str, u32, u32); 20] = [
+        ("SEL", SEL, WIDE_SEL),
+        ("CLASSIFY", CLASSIFY, WIDE_CLASSIFY),
+        ("DEF_SCATTER", DEF_SCATTER, WIDE_DEF_SCATTER),
+        ("DEF_PARENT", DEF_PARENT, WIDE_DEF_PARENT),
+        ("DEF_MODULE", DEF_MODULE, WIDE_DEF_MODULE),
+        ("CROOT", CROOT, WIDE_CROOT),
+        ("DEF_VIS", DEF_VIS, DEF_VIS),
+        ("ENT_ITEMS", ENT_ITEMS, WIDE_ENT_ITEMS),
+        ("IMP_COUNT", IMP_COUNT, IMP_COUNT),
+        ("IMP_EMIT", IMP_EMIT, WIDE_IMP_EMIT),
+        ("SYNTH", SYNTH, WIDE_SYNTH),
+        ("ROUND", ROUND, WIDE_ROUND),
+        ("FINAL", FINAL, FINAL),
+        ("PATHS", PATHS, WIDE_PATHS),
+        ("QUERY", QUERY, QUERY),
+        ("BODY_COUNT", BODY_COUNT, BODY_COUNT),
+        ("BODY_PATHS", BODY_PATHS, BODY_PATHS),
+        ("HEAD_COUNT", HEAD_COUNT, HEAD_COUNT),
+        ("HEAD_PATHS", HEAD_PATHS, HEAD_PATHS),
+        ("MERGE", MERGE, MERGE),
     ];
+
+    /// The cap of the kernel named `name` in `ALL` (`wide`: in a wide run).
+    pub fn of(name: &str, wide: bool) -> u32 {
+        let c = ALL.iter().find(|c| c.0 == name).unwrap_or_else(|| panic!("no resolver cap {name}"));
+        if wide { c.2 } else { c.1 }
+    }
 }
 
-/// The pool of each kind of command buffer: the steps all its threads may take together (`cap`), with what the threads
-/// of that buffer took on the std graph (`twin::steps`, each thread rounding up to whole chunks) and the margin.
+/// Pools: what each dispatch adds to the pool of the command buffer it lands in (`crate::gpu::Chain`), from what its
+/// threads took on the std graph with every body (`twin::steps`, each thread prepaying in doubling runs: `safety::
+/// prepaid`) times `MARGIN`, scaled by the arena's size (`share`). A dispatch whose share does not fit beside the
+/// others starts a command buffer of its own; `res_paths` and the body resolver's paths are cut into parts so that
+/// each part's share fits.
 pub mod pool {
-    /// Select, classify, defs, containers, visibility: 11.0M (6.1x).
-    pub const DEFS: u64 = 1 << 26;
-    /// Entries, import records, globs: 0.14M (58x); `res_imp_emit` has a pool of its own: 0.57M (14.7x).
-    pub const ENTRIES: u64 = 1 << 23;
-    pub const IMP_EMIT: u64 = 1 << 23;
-    /// The 8 rounds of the import fixpoint of one command buffer: at most 6.3M, every import resolved in every round
-    /// (5.3x).
-    pub const ROUNDS: u64 = 1 << 25;
-    /// The header paths (`res_paths`): 19.4M (5.2x).
-    pub const PATHS: u64 = 3 << 25;
+    /// What a pool holds over what the std graph took, and how much more a wide run's do.
+    pub const MARGIN: u64 = 4;
+    pub const WIDE: u64 = 4;
+    /// The arena of the std graph with every body, which the steps below were measured on.
+    pub const STD_NODES: u64 = 2_506_513;
+    /// Steps the threads of each kernel took on the std graph (prepaid).
+    pub const SEL: u64 = 0;
+    pub const CLASSIFY: u64 = 337_180;
+    pub const DEF_SCATTER: u64 = 841_055;
+    pub const DEF_PARENT: u64 = 5_103_304;
+    pub const DEF_MODULE: u64 = 863_633;
+    pub const CROOT: u64 = 651;
+    pub const DEF_VIS: u64 = 1_035;
+    pub const ENT_ITEMS: u64 = 4_234;
+    pub const IMP_COUNT: u64 = 72_038;
+    pub const IMP_EMIT: u64 = 572_166;
+    pub const SYNTH: u64 = 127;
+    /// One round with every import pending (a bound: std's rounds take a sixth of it).
+    pub const ROUND: u64 = 783_389;
+    pub const PATHS: u64 = 19_120_754;
+    /// The body resolver: its counting pass 2.06M and its paths 14.6M for the 1.46M body nodes of the std graph (per
+    /// body node, `BODY_NODES`), the merge 0.83M; the header pass 0.16M and 3.19M.
+    pub const BODY_NODES: u64 = 1_459_743;
+    pub const BODY_COUNT: u64 = 2_062_833;
+    pub const BODY_PATHS: u64 = 14_615_665;
+    pub const MERGE: u64 = 832_846;
+    /// The body records of the std graph (what the merge's steps are over).
+    pub const BODY_RECS: u64 = 387_594;
+    pub const HEAD_COUNT: u64 = 159_825;
+    pub const HEAD_PATHS: u64 = 3_187_937;
+    /// The smallest share of a dispatch (a tiny input's).
+    pub const MIN: u64 = 1 << 12;
+    /// The largest pool of one command buffer: with a dispatch of the widest cap (2^16 steps, 32.8 ms) it stays under
+    /// `safety::TARGET_MS` (13.1 ms).
+    pub const MAX: u64 = 3 << 22;
+
+    /// `MARGIN` times what a dispatch of std's `steps` takes on an arena of `nodes` nodes (at least `MIN`).
+    pub fn share(steps: u64, nodes: u64) -> u64 {
+        scaled(MARGIN * steps, nodes)
+    }
+
+    /// `steps` on the std graph scaled to an arena of `nodes` nodes (at least `MIN`).
+    pub fn scaled(steps: u64, nodes: u64) -> u64 {
+        steps.saturating_mul(nodes.max(1)).div_ceil(STD_NODES).max(MIN)
+    }
+
+    /// The share of one import round: `ROUND` is already a bound (every import pending in the round, where std's
+    /// rounds take a sixth of it), so half again of it.
+    pub fn round(nodes: u64) -> u64 {
+        scaled(ROUND + ROUND / 2, nodes)
+    }
+
     /// One command buffer of the lenient pass (one thread: twice its cap, so a thread that takes its whole cap does
     /// not empty it).
     pub const FINAL: u64 = 2 * super::cap::FINAL as u64;
-    /// Provisional: a command buffer of at most 2^16 queries (`query::PART`), 512 steps each.
-    pub const QUERY: u64 = 1 << 25;
-    /// The body resolver's counting pass: 2.2M (7.6x); the header pass's: 0.9M.
-    pub const BODY_COUNT: u64 = 1 << 24;
-    /// Its paths and the merge: 15.5M for the 1.46M body nodes of the std graph (4.3x); a part of the bodies has at
-    /// most `bodies::PART_NODES` nodes.
-    pub const BODY_PATHS: u64 = 1 << 26;
-    /// The header pass's counting pass (0.9M, 4.7x) and its paths and merge (4.1M, 4.1x), one command buffer in the
-    /// front's chain (`chained.rs`).
-    pub const HEAD_COUNT: u64 = 1 << 22;
-    pub const HEAD_PATHS: u64 = 1 << 24;
-    /// A merge alone: 0.9M (19x).
-    pub const MERGE: u64 = 1 << 24;
+    /// Provisional: 512 steps a query (`query::PART` of them at most in a command buffer: 2^25).
+    pub const QUERY: u64 = 512;
 }
 
 /// Bits of the `ovf` word the lookup and path helpers report through.
@@ -484,6 +547,8 @@ pub fn msl_header() -> String {
         ("FIN_NEXT", st::FIN_NEXT),
         ("FIN_ANY", st::FIN_ANY),
         ("FIN_DONE", st::FIN_DONE),
+        ("POOL0", st::POOL0),
+        ("ONE", st::ONE),
     ] {
         def(&format!("ST_{n}"), v as u64);
     }
@@ -500,8 +565,9 @@ pub fn msl_header() -> String {
         def(&format!("FUEL_{n}"), v as u64);
     }
     def("RES_CHUNK", cap::CHUNK as u64);
-    for (n, v) in cap::ALL {
+    for (n, v, w) in cap::ALL {
         def(&format!("RES_CAP_{n}"), v as u64);
+        def(&format!("RES_WIDE_{n}"), w as u64);
     }
     def("OVF_DEPTH", ovf::DEPTH as u64);
     def("OVF_FUEL", ovf::FUEL as u64);

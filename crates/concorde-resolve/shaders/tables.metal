@@ -19,7 +19,22 @@ struct Params {
     uint out_cap;       // body resolution: path records before the status records
     uint n_ctx;         // body resolution: contexts, when ctx_crate[n_ctx + c] is the def-site table (`Hygiene`)
     uint pool;          // the word of the tables' status buffer that holds the command buffer's pool (ST_POOL0..)
+    uint wide;          // 1: the kernels that have one take their wide cap (RES_WIDE_*, `RCAP`)
+    uint part;          // a dispatch cut into `parts` parts (0 or 1: one) takes part `part` of its threads
+    uint parts;
+    uint pad;
 };
+
+// The cap of kernel X under the parameters P: its wide cap in a wide run.
+#define RCAP(P, X) ((P).wide != 0u ? RES_WIDE_##X : RES_CAP_##X)
+
+// The threads of part `part` of `parts` (0 or 1: one part) of a dispatch over `n` items, in equal shares: `lo..hi`.
+inline uint2 part_range(uint n, uint part, uint parts) {
+    uint k = max(parts, 1u);
+    uint r = (n + k - 1u) / k;
+    uint lo = min(part * r, n);
+    return uint2(lo, min(lo + r, n));
+}
 
 // iflags bits of an item.
 #define IF_DEF 1u

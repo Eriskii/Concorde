@@ -81,10 +81,13 @@ kernel void res_body_count(
     device const uint*  bodies [[buffer(3)]],   // body leaf nodes, then the body each thread takes (2n words)
     device uint*        counts [[buffer(4)]],
     device atomic_uint* cstat  [[buffer(5)]],   // BST_FUEL if a walk ran out of fuel, then the command buffer's pool
-    constant uint&      n      [[buffer(BUF_N)]],
-    uint tid [[thread_position_in_grid]]
+    constant uint4&     np     [[buffer(BUF_N)]],   // the bodies, and the part (`part_range`) this dispatch takes
+    uint tid0 [[thread_position_in_grid]]
 ) {
-    if (tid >= n) return;
+    uint n = np.x;
+    uint2 pr = part_range(n, np.y, np.z);
+    uint tid = pr.x + tid0;
+    if (tid >= pr.y) return;
     if (!fuel_alive(&cstat[1])) return;
     RFuel ovf = rfuel(&cstat[1], RES_CAP_BODY_COUNT);
     uint t = bodies[n + tid];
@@ -277,9 +280,11 @@ kernel void res_body_paths(
     constant Params&    P         [[buffer(28)]],
     device uint4*       locals    [[buffer(29)]],
     device const uint*  ctx_crate [[buffer(30)]],
-    uint tid [[thread_position_in_grid]]
+    uint tid0 [[thread_position_in_grid]]
 ) {
-    if (tid >= P.n_bodies) return;
+    uint2 pr = part_range(P.n_bodies, P.part, P.parts);
+    uint tid = pr.x + tid0;
+    if (tid >= pr.y) return;
     device atomic_uint* pool = &tstatus[P.pool];
     if (!fuel_alive(pool)) return;
     RFuel ovf = rfuel(pool, RES_CAP_BODY_PATHS);

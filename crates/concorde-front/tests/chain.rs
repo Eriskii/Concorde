@@ -18,7 +18,8 @@ fn the_chain_equals_the_stages_one_by_one() {
     let s = &f.staged;
     let (arena, rin) = (s.arena(), s.resolve_input());
     let leaves = &f.merged.body_leaves;
-    let chained = f.body_paths_pending.take().expect("body paths started in the chain").finish(leaves).unwrap();
+    let pending = f.body_paths_pending.take().expect("body paths started in the chain");
+    let chained = pending.finish(&f.resolved, &arena, rin.hygiene, leaves).unwrap();
 
     let r = concorde_resolve::resolve_headers(&f.ctx, &rin).expect("resolve");
     r.resolve_body_heads(&f.ctx, &arena, rin.hygiene, &s.node_flags, leaves).expect("header pass");

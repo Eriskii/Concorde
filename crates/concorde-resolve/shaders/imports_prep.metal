@@ -93,13 +93,16 @@ kernel void res_imp_emit(
     constant Params&    P        [[buffer(28)]],
     device const uint*  counts   [[buffer(29)]],
     constant uint&      n        [[buffer(BUF_N)]],
-    uint j [[thread_position_in_grid]]
+    uint jt [[thread_position_in_grid]]
 ) {
-    if (j >= n) return;
+    // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
+    uint2 pr = part_range(n, P.part, P.parts);
+    uint j = pr.x + jt;
+    if (j >= pr.y) return;
     // Its own pool (it has no buffer slot left for the status words): explicit_pre[n_crates + 1].
     device atomic_uint* pool = &explicit_pre[P.n_crates + 1u];
     if (!fuel_alive(pool)) return;
-    RFuel ovf = rfuel(pool, RES_CAP_IMP_EMIT);
+    RFuel ovf = rfuel(pool, RCAP(P, IMP_EMIT));
     Arena a = { head, parent, size, tok_lo, payload };
     uint k = imp_item[j];
     uint leaf = inode[k];

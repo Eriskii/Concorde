@@ -8,7 +8,7 @@
 use concorde_front::adapt::{self, CrateMap};
 use concorde_front::{inputs, splice, upload};
 use concorde_gpu::MetalContext;
-use concorde_gpu::safety::{STEP_NS, STEPS_PER_US};
+use concorde_gpu::safety::{BRANCHY_DERATE, STEP_NS, STEPS_PER_US};
 use concorde_load::{LoadOptions, Loader, UserCrate};
 use concorde_resolve::consts::{cap, pool};
 use concorde_resolve::twin::{self, steps::Steps};
@@ -116,36 +116,30 @@ fn main() -> Result<(), String> {
             s.pool
         );
     }
-    // Command buffers: what their threads take of their pool (the rounds: every import in every round, a bound).
+    // What each kernel's threads take of the pools (prepaid), against the shares `consts::pool` gives them on this
+    // arena (`share`: `MARGIN` times std's, scaled by the nodes; the body passes by their nodes).
     let p = |n: &str| by[n].pool;
-    let rounds = 8 * p("res_import_round");
-    let buffers = [
-        (
-            "defs",
-            2 * p("res_sel_count/emit")
-                + p("res_classify")
-                + p("res_def_scatter")
-                + p("res_def_parent")
-                + p("res_def_module")
-                + p("res_croot")
-                + p("res_def_vis"),
-            pool::DEFS,
-        ),
-        ("entries", p("res_ent_items") + p("res_imp_count") + p("res_synth_entries"), pool::ENTRIES),
-        ("res_imp_emit", p("res_imp_emit"), pool::IMP_EMIT),
-        ("rounds (bound)", rounds, pool::ROUNDS),
-        ("paths", p("res_paths"), pool::PATHS),
-        ("body count", p("res_body_count"), pool::BODY_COUNT),
-        ("body paths + merge", p("res_body_paths") + p("res_body_merge"), pool::BODY_PATHS),
-        ("header pass count", p("res_head_count"), pool::BODY_COUNT),
-        ("header pass paths", p("res_head_paths") + p("res_body_merge"), pool::BODY_PATHS),
+    let nodes = view.head.len() as u64;
+    let body = |steps: u64| (pool::MARGIN * steps).saturating_mul(body_nodes.max(1)).div_ceil(pool::BODY_NODES);
+    let rows = [
+        ("res_classify", p("res_classify"), pool::share(pool::CLASSIFY, nodes)),
+        ("res_def_scatter", p("res_def_scatter"), pool::share(pool::DEF_SCATTER, nodes)),
+        ("res_def_parent", p("res_def_parent"), pool::share(pool::DEF_PARENT, nodes)),
+        ("res_def_module", p("res_def_module"), pool::share(pool::DEF_MODULE, nodes)),
+        ("res_imp_emit", p("res_imp_emit"), pool::share(pool::IMP_EMIT, nodes)),
+        ("res_import_round", p("res_import_round"), pool::round(nodes)),
+        ("res_paths", p("res_paths"), pool::share(pool::PATHS, nodes)),
+        ("res_body_count", p("res_body_count"), body(pool::BODY_COUNT)),
+        ("res_body_paths", p("res_body_paths"), body(pool::BODY_PATHS)),
+        ("res_head_count", p("res_head_count"), body(pool::HEAD_COUNT)),
+        ("res_head_paths", p("res_head_paths"), body(pool::HEAD_PATHS)),
     ];
-    println!("\n{:<20} {:>11} {:>11} {:>7} {:>9}", "command buffer", "takes", "pool", "pool/x", "pool ms");
-    for (name, used, pool) in buffers {
+    println!("\n{:<20} {:>11} {:>11} {:>7} {:>9}", "kernel", "takes", "share", "share/x", "share ms");
+    for (name, used, share) in rows {
         println!(
-            "{name:<20} {used:>11} {pool:>11} {:>6.1}x {:>9.1}",
-            pool as f64 / used.max(1) as f64,
-            pool as f64 / STEPS_PER_US / 1e3
+            "{name:<20} {used:>11} {share:>11} {:>6.1}x {:>9.1}",
+            share as f64 / used.max(1) as f64,
+            share as f64 * BRANCHY_DERATE / STEPS_PER_US / 1e3
         );
     }
     println!("(a cap of N steps is N x {STEP_NS} ns of latency: 2^14 = {:.1} ms)", 16384.0 * STEP_NS / 1e6);

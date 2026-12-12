@@ -216,7 +216,12 @@ impl Report {
                 e[1] += 1;
                 all_exact = false;
                 let theirs = &recs[0].ty;
-                let (cat, sem) = classify(ours, theirs);
+                // An `async` / `gen` block (an `async fn`'s body) is the coroutine here; rustc's typeck gives the
+                // block of the desugared body its value's type. Not a difference in what the program does.
+                let coro_block = b.kind[*n as usize] == crate::ast::k::E_BLOCK
+                    && crate::coroutine::is_closure_like(b, *n)
+                    && ours.starts_with("{closure");
+                let (cat, sem) = if coro_block { ("coroutine block", false) } else { classify(ours, theirs) };
                 self.cat(cat, sem, format!("{path} {c}: ours `{ours}` theirs `{theirs}`"));
             }
         }

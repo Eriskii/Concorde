@@ -111,7 +111,7 @@ Budgets: 400 rounds, 50 M unify steps per drain; an overflow sets `budget_overfl
 
 const generics beyond the above (const expressions are compared unevaluated; generic const expressions), `T: Trait<Assoc: Bound>`
 written as an assoc-type bound in a where-clause on a path (item bounds of traits are covered), byte strings,
-`async`/`try`/`gen` blocks, `builtin #`, glob imports in blocks, hygiene of locals,
+`async gen` blocks, async closures, `builtin #`, glob imports in blocks, hygiene of locals,
 captures of `use ||` closures (`ByUse`) and of `#[repr(packed)]` fields, the reborrow adjustment of block / `if` tails,
 `impl Trait` printed like rustc (`impl FnMut(A) -> B`; ours prints `impl Trait`), nested `impl Trait`, drop-related
 adjustments, dyn upcasting. Parallelism is across chunks (one wave per worker, own solver and interner copy); within a round the

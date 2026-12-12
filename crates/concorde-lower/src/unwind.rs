@@ -92,7 +92,12 @@ impl<'m> Fx<'_, '_, 'm> {
         if let Some(u) = self.unwind_override {
             return u;
         }
-        if self.temps.is_empty() && self.arg_ents.is_empty() && self.scopes.iter().all(|s| s.is_empty()) {
+        // A coroutine body's calls always get a pad: a panic poisons the coroutine (`coro.rs`).
+        if self.temps.is_empty()
+            && self.arg_ents.is_empty()
+            && self.scopes.iter().all(|s| s.is_empty())
+            && self.coro.is_none()
+        {
             return if self.nounwind { self.terminate_pad(true) } else { 0 };
         }
         let live = self.live_ents();
@@ -199,6 +204,9 @@ impl<'m> Fx<'_, '_, 'm> {
             }
             self.b.place(blk);
             self.b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+            if self.coro.is_some() {
+                self.coro_set_state(crate::coro::POISONED);
+            }
             self.b.br(next);
         }
         // Calls in cleanup code abort when they unwind.

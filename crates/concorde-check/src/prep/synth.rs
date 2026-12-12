@@ -373,6 +373,71 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     }
 }
 
+/// `async fn f(..) -> T` and `gen fn f(..) -> T` return an opaque `impl Future<Output = T>` (`impl Iterator<Item =
+/// T>`): its hidden type is the body's, an `async move` (`gen move`) block (`flatten_fn`, `coroutine.rs`). The header
+/// lowering leaves an `async fn`'s output an error (`err::ASYNC`): `T` is its return type node's lowered type.
+pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx) {
+    let size = dump.c.parsed.ast.size.as_slice();
+    let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
+    let (iter, item) =
+        (f.lookup("core::iter::traits::iterator::Iterator"), f.lookup("core::iter::traits::iterator::Iterator::Item"));
+    if [fut, output, iter, item].contains(&NONE) {
+        return;
+    }
+    let impl_sym = f.impl_sym;
+    for def in &dump.defs {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
+            continue;
+        }
+        let fl = dump.flags(def.node);
+        let (tr, assoc) = match (fl & k::F_ASYNC != 0, fl & k::F_GEN != 0) {
+            (true, false) => (fut, output),
+            (false, true) => (iter, item),
+            _ => continue,
+        };
+        let d = def.id;
+        let sig = w.ty_of[d as usize];
+        if sig == 0 || tcx.kind(sig) != tk::FN_PTR {
+            continue;
+        }
+        let mut l = tcx.list(tcx.ent(sig)[1]).to_vec();
+        let t = if tr == fut {
+            if l.last() != Some(&(ty::ERR0 + err::ASYNC)) {
+                continue;
+            }
+            // The return type node follows `PARAMS` (found by skipping subtrees).
+            let (mut c, end) = (def.node + 1, def.node + size[def.node as usize]);
+            while c < end && dump.kind(c) != k::PARAMS {
+                c += size[c as usize].max(1);
+            }
+            let rn = c + size.get(c as usize).copied().unwrap_or(1).max(1);
+            let has_ret = fl & k::F_HAS_RET != 0 && c < end && rn < end;
+            match has_ret {
+                true if (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(rn)) => match dump.out_of(rn) {
+                    Some(t) => t,
+                    None => continue,
+                },
+                true => continue,
+                false => ty::UNIT,
+            }
+        } else {
+            *l.last().unwrap()
+        };
+        let ident = identity(f, w, tcx, d, impl_sym);
+        let od = new_opaque_def(f, w, d, 0, def.node, vec![]);
+        let o = tcx.mk_list_ty(tk::ALIAS_OPAQUE, od, &ident);
+        let la = tcx.intern_list(&[o]);
+        let al = tcx.alias(assoc, &[o]);
+        w.pred_first[od as usize] = w.preds.len() as u32;
+        w.pred_count[od as usize] = 2;
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
+        w.preds.push(Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: al, b: t });
+        *l.last_mut().unwrap() = o;
+        let nl = tcx.intern_list(&l);
+        w.ty_of[d as usize] = tcx.mk(tk::FN_PTR, nl, 0);
+    }
+}
+
 /// The bounds the predicate kernel wrote rows for that hold an associated-type bound (`I: Iterator<Item:
 /// IntoIterator>`; `preds.metal` skips `A_F_ASSOC_BOUND` bindings): the outermost `TRAIT_BOUND` of each such binding,
 /// in a type parameter's bounds, a where clause, a trait's supertraits or an associated type's bounds. A scan of the

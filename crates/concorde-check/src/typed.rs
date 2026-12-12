@@ -252,7 +252,17 @@ impl Chk<'_> {
                 });
             }
             let ups = self.s.tcx.tuple(&fields);
-            map.insert(def, (ty::INT0 + info.kind as u32, ups));
+            // A coroutine keeps its marker (`coroutine.rs`), with the yield type resolved.
+            let kind_arg = match self.coro.get(&g).copied() {
+                Some(c) => {
+                    let y = self.resolve(c.yield_);
+                    let y = self.norm_now(bi, y);
+                    let y = complete_closures(&mut self.s.tcx, y, &map, &mut memo);
+                    self.s.tcx.tuple(&[ty::UINT0 + c.flavor, y])
+                }
+                None => ty::INT0 + info.kind as u32,
+            };
+            map.insert(def, (kind_arg, ups));
             cl_caps.insert(g, caps);
             cl_def.insert(g, def);
         }

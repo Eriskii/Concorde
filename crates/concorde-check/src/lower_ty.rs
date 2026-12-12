@@ -49,6 +49,8 @@ impl Chk<'_> {
                         out.push(None);
                     }
                 }
+                // A trait bound's bindings (`dyn Future<Output = T>`) are its caller's (`lower_dyn`).
+                k::ASSOC_BINDING if b.kind[b.parent[seg as usize] as usize] == k::TRAIT_BOUND => {}
                 k::ASSOC_BINDING => {
                     self.unsupported(bi, "associated binding");
                 }

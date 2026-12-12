@@ -62,7 +62,7 @@ pub struct World {
     pub assoc: FxMap<(u32, u32), u32>,
     /// Fields of structs and unions in def order.
     pub fields: FxMap<u32, Vec<u32>>,
-    pub lang_def: [u32; LANG.len()],
+    pub lang_def: LangDefs,
     /// Associated fns of each trait, in def order.
     pub trait_fns: FxMap<u32, Vec<u32>>,
     /// Associated types (without generics of their own) of each trait, in def order.
@@ -74,6 +74,29 @@ pub struct World {
     /// Enums with a `repr(int)`: def -> the integer type id of `<E as DiscriminantKind>::Discriminant` (others have
     /// `isize`).
     pub discr_ty: FxMap<u32, u32>,
+}
+
+/// The def of each lang item of `LANG` (`NONE` when absent), by index (`lk::* - 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LangDefs(pub [u32; LANG.len()]);
+
+impl Default for LangDefs {
+    fn default() -> Self {
+        LangDefs([0; LANG.len()])
+    }
+}
+
+impl std::ops::Index<usize> for LangDefs {
+    type Output = u32;
+    fn index(&self, i: usize) -> &u32 {
+        &self.0[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for LangDefs {
+    fn index_mut(&mut self, i: usize) -> &mut u32 {
+        &mut self.0[i]
+    }
 }
 
 pub const NS_TYPE: u32 = 0;

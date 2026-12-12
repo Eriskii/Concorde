@@ -32,6 +32,16 @@ impl Fx<'_, '_, '_> {
     /// A fresh frame object: a slot for at most 16 bytes, else in the far area.
     pub fn obj(&mut self, size: u32, align: u32) -> Pl {
         let align = align.max(1);
+        // In a coroutine body every object lives in the coroutine's body area (its address must survive a suspension).
+        if let Some(c) = self.coro.as_mut() {
+            if align > 16 {
+                c.too_aligned = true;
+            }
+            let a = align.min(16);
+            let o = (c.stor_size + a - 1) & !(a - 1);
+            c.stor_size = o + size;
+            return Pl { b: Base::Ptr(c.stor), off: o, meta: None };
+        }
         if size > 16 {
             let a = align.max(8);
             let o = (self.far_size + a - 1) & !(a - 1);

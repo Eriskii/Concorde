@@ -75,6 +75,9 @@ pub struct Cx<'a> {
     /// none), which owns the promoted constants made meanwhile.
     pub items: Vec<crate::merge::Item>,
     pub cur_fn: u32,
+    /// Coroutine layouts (`coro.rs`): types scanned for coroutines, coroutines being measured, the body area the last
+    /// lowered coroutine body measured.
+    pub coro: crate::coro::CoroCx,
 }
 
 /// The roots of sharded lowering by def (`(def, index in the roots)`, by def): whether a def is a root, and which.

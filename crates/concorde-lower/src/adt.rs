@@ -37,6 +37,8 @@ impl Fx<'_, '_, '_> {
                 None => Err("variant out of range".into()),
             },
             Kind::Tuple(v) | Kind::Closure(v) => Ok(v),
+            // A coroutine's captures (its state and body area are fields after them).
+            Kind::Coroutine(v, _) => Ok(v),
             _ => Err(format!("fields of {}", self.cx.show(t))),
         }
     }

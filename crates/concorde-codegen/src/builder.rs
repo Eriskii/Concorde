@@ -55,6 +55,16 @@ impl<'m> FuncBuilder<'m> {
         }
     }
 
+    /// The first frame offset no slot has taken yet (the bump pointer; the narrow-slot pool lies below it).
+    pub fn frame_top(&self) -> u32 {
+        self.frame
+    }
+
+    /// The frame size `finish` will give the prologue, if nothing more is allocated.
+    pub fn frame_size(&self) -> u32 {
+        (self.frame + 15) & !15
+    }
+
     /// Allocate a slot for a value of type `ty`.
     pub fn slot(&mut self, ty: u8) -> Slot {
         self.slot_bytes(tysize(ty), tysize(ty))

@@ -290,7 +290,8 @@ impl Chk<'_> {
         if unknown && !diverges && self.phase == 0 {
             return Fire::Wait;
         }
-        let t = self.ty[p.node as usize];
+        // A coroutine block's value is its return type (`a`), not the node's.
+        let t = if p.a != crate::ast::NONE { p.a } else { self.ty[p.node as usize] };
         self.unify(t, if diverges { concorde_ty::consts::ty::NEVER } else { concorde_ty::consts::ty::UNIT });
         Fire::Done
     }

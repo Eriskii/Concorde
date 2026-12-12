@@ -270,6 +270,10 @@ impl Fx<'_, '_, '_> {
 
     /// `Drop::drop` (if implemented) and then the fields.
     fn drop_fields(&mut self, pl: Pl, t: u32) -> R<()> {
+        // A coroutine drops what its state holds: its body in drop mode (`coro.rs`).
+        if self.cx.tcx().coro_of(t).is_some() {
+            return self.coro_drop(pl, t);
+        }
         // A box's contents first: std's `Drop for Box` only frees the allocation ("the T in the Box is dropped by the
         // compiler before the destructor is run").
         if let Some(inner) = self.cx.box_inner(t)

@@ -4,11 +4,11 @@ use crate::R;
 use crate::abi::Abi;
 use crate::cx::Cx;
 use crate::expr::V;
-use crate::fx::{Base, CloEnv, Fx, Pl};
+use crate::fx::{Base, CloEnv, DropEnt, Fx, Pl};
 use crate::inst::{Key, kind};
 use concorde_check::ast::k;
 use concorde_check::capture_place::{PK, VALUE};
-use concorde_codegen::ir::{FuncId, ModuleBuf};
+use concorde_codegen::ir::{FuncId, ModuleBuf, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_layout::tycx::Kind;
 use concorde_ty::consts::tk;
@@ -76,6 +76,12 @@ impl Fx<'_, '_, '_> {
                     None => self.st(fp, TY_PTR, a),
                 }
             }
+        }
+        // A coroutine starts unresumed (its state follows the captures, `Kind::Coroutine`).
+        if self.cx.tcx().coro_of(t).is_some() {
+            let off = self.field_off(&tl, 0, cl.caps.len())?;
+            let z = self.konst(TY_I32, 0);
+            self.st(p.at(off), TY_I32, z);
         }
         Ok(self.load_v(p, &tl))
     }
@@ -220,30 +226,11 @@ impl Fx<'_, '_, '_> {
         fx.begin_body();
         // A `FnOnce` closure owns its by-value captures.
         if cl.kind == 2 {
-            for (i, cap) in cl.caps.iter().enumerate() {
-                if cap.kind == VALUE {
-                    let pt = fx.mono(cap.place_ty)?;
-                    if fx.cx.needs_drop(pt) {
-                        let flag = fx.flag_slot();
-                        let one = fx.konst(TY_I8, 1);
-                        fx.b.copy(TY_I8, flag, one);
-                        let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
-                        let e = fx.new_ent(pl, pt, flag);
-                        fx.scopes[0].push(e);
-                        if cap.projs.is_empty() {
-                            fx.lflag.insert(cap.var, flag);
-                            fx.declare_parts(cap.var, flag);
-                        } else if let Some(p) = fx.cap_path(cap.var, &cap.projs) {
-                            // Moves out of it (`let x = s.a;` with `s.a` captured) clear its flag (`note_move_at`).
-                            let v = fx.binding_root(cap.var);
-                            fx.cap_ents.push((v, p, flag));
-                        }
-                    }
-                }
-            }
+            fx.own_captures(&cl, env_ptr, &offs, false)?;
         }
         let kids = fx.kids(node);
         let params: Vec<u32> = kids.iter().copied().filter(|&c| fx.nk(c) == k::PARAM).collect();
+        let async_cl = fx.fl(node) & k::F_ASYNC != 0;
         for (pn, &t) in params.iter().zip(&pts) {
             let tl = fx.tl(t)?;
             let pl = match Abi::of(&tl) {
@@ -253,6 +240,11 @@ impl Fx<'_, '_, '_> {
             };
             if Abi::of(&tl) != Abi::Zst {
                 si += 1;
+            }
+            // An `async` closure's parameter with a pattern is moved into the future whole.
+            if async_cl && concorde_check::coroutine::async_param_whole(&fx.tb.body, *pn) {
+                fx.bind_whole(*pn, pl, t);
+                continue;
             }
             let pat = fx.kids(*pn)[0];
             fx.bind_param(pat, pl, t)?;
@@ -264,6 +256,73 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
+    /// The by-value captures that need drop become drop entries of the body's outermost scope, their flags set (a
+    /// `FnOnce` closure's body, a coroutine's): the body drops them at its end unless it moves them out. Returns the
+    /// entries.
+    /// `rev`: the entries are made last capture first, so they are dropped in capture order (a coroutine's upvars).
+    pub fn own_captures(
+        &mut self,
+        cl: &concorde_check::typed::ClosT,
+        env_ptr: Slot,
+        offs: &[u32],
+        rev: bool,
+    ) -> R<Vec<DropEnt>> {
+        let mut ents = vec![];
+        let order: Vec<usize> = if rev { (0..cl.caps.len()).rev().collect() } else { (0..cl.caps.len()).collect() };
+        for i in order {
+            let cap = &cl.caps[i];
+            if cap.kind != VALUE {
+                continue;
+            }
+            let pt = self.mono(cap.place_ty)?;
+            // An `async fn`'s parameter moved in whole: `let <pat> = __arg;` (the hidden local is the capture).
+            if self.nk(cap.var) == k::PARAM && cap.projs.is_empty() {
+                let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
+                let n0 = self.scopes[0].len();
+                let pat = self.kids(cap.var)[0];
+                self.bind_param(pat, pl, pt)?;
+                if let Some(&e) = self.scopes[0].get(n0) {
+                    ents.push(e);
+                }
+                continue;
+            }
+            if !self.cx.needs_drop(pt) {
+                continue;
+            }
+            let flag = self.flag_slot();
+            let one = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, flag, one);
+            let pl = Pl { b: Base::Ptr(env_ptr), off: offs[i], meta: None };
+            let e = self.new_ent(pl, pt, flag);
+            self.scopes[0].push(e);
+            ents.push(e);
+            if cap.projs.is_empty() {
+                self.lflag.insert(cap.var, flag);
+                self.declare_parts(cap.var, flag);
+            } else if let Some(p) = self.cap_path(cap.var, &cap.projs) {
+                // Moves out of it (`let x = s.a;` with `s.a` captured) clear its flag (`note_move_at`).
+                let v = self.binding_root(cap.var);
+                self.cap_ents.push((v, p, flag));
+            }
+        }
+        Ok(ents)
+    }
+
+    /// Node `n` (a binding, or a parameter an `async fn` moves into its future whole) names the incoming place, owned
+    /// by the body's outermost scope.
+    pub fn bind_whole(&mut self, n: u32, pl: Pl, t: u32) {
+        self.locals.insert(n, (pl, t));
+        if self.cx.needs_drop(t) {
+            let flag = self.flag_slot();
+            let one = self.konst(TY_I8, 1);
+            self.b.copy(TY_I8, flag, one);
+            self.lflag.insert(n, flag);
+            self.declare_parts(n, flag);
+            let e = self.new_ent(pl, t, flag);
+            self.scopes[0].push(e);
+        }
+    }
+
     /// Binds a parameter pattern to the incoming place (a plain identifier takes the place over).
     pub fn bind_param(&mut self, pat: u32, pl: Pl, t: u32) -> R<()> {
         let simple = self.nk(pat) == k::SELF_PARAM
@@ -271,16 +330,7 @@ impl Fx<'_, '_, '_> {
                 && self.tb.body.res[pat as usize] == 0
                 && self.fl(pat) & k::F_HAS_SUB == 0);
         if simple && (self.nk(pat) == k::SELF_PARAM || self.binding_mode(pat, t)? == 0) {
-            self.locals.insert(pat, (pl, t));
-            if self.cx.needs_drop(t) {
-                let flag = self.flag_slot();
-                let one = self.konst(TY_I8, 1);
-                self.b.copy(TY_I8, flag, one);
-                self.lflag.insert(pat, flag);
-                self.declare_parts(pat, flag);
-                let e = self.new_ent(pl, t, flag);
-                self.scopes[0].push(e);
-            }
+            self.bind_whole(pat, pl, t);
             return Ok(());
         }
         // A pattern parameter is a hidden local holding the argument (`let pat = arg;`): its bindings move parts out

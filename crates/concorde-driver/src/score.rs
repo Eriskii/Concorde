@@ -188,6 +188,9 @@ impl Score {
         self.reach_funcs = ls.reach_funcs;
         self.reach_statics = ls.reach_statics;
         self.all_statics = ls.all_statics;
+        for z in &ls.tls_zeroed {
+            self.reach_examples.push(format!("thread-local starts zeroed: {z}"));
+        }
         if std::env::var_os("CONCORDE_FAIL_LIST").is_some() {
             let v: Vec<String> = ls.stubs.iter().map(|s| format!("lower\t{}\t{}", s.name, s.reason)).collect();
             fail_list(&v, false);

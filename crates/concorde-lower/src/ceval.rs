@@ -166,7 +166,7 @@ impl Cx<'_> {
         Ok(tb)
     }
 
-    fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<Vec<u8>>> {
+    pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<Vec<u8>>> {
         let ckey = (key.kind as u32, key.def, key.args.clone());
         if let Some(v) = self.const_vals.get(&ckey) {
             return Ok(v.clone());

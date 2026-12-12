@@ -191,8 +191,13 @@ impl Fx<'_, '_, '_> {
     pub fn static_place(&mut self, def: u32) -> R<(Pl, u32)> {
         let t = self.cx.static_ty(def)?;
         let off = self.cx.static_data(self.b.m, def, t)?;
-        let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, false, off);
+        let p = if off & crate::item::TLV != 0 {
+            self.b.tls_addr(off & !crate::item::TLV)
+        } else {
+            let p = self.tmp(TY_PTR);
+            self.b.global_addr(p, false, off);
+            p
+        };
         Ok((Pl { b: Base::Ptr(p), off: 0, meta: None }, t))
     }
 

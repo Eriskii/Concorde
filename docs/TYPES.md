@@ -552,6 +552,15 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    way takes the bound's binding or a supertrait's (`type D: DInt<H = Self>`, `Int: BitAnd<Output = Self>`), else it
    is rigid.
 
+Since complete's third round ("complete2", 2026-12-12):
+
+45. Solver: **an enum's `DiscriminantKind::Discriminant` is its `repr` integer** (`builtin.rs`, `builtin_proj`;
+   `World::discr_ty`, filled by `world_build.rs` from the `repr(..)` lists that `concorde_ty::dump::repr` reads, the
+   same walk the layout's ADT table uses): `isize` only without a `repr(int)` (rustc's `ReprOptions::discr_type`; a
+   `repr(C)` enum too). It was `isize` for every enum, so `mem::discriminant(&Ordering::Less).hash(..)` and
+   `#[derive(Hash)]` on a `repr(u8)` / `repr(i16)` enum hashed 8 bytes where rustc hashes 1 or 2: different hash values
+   and a different iteration order of hash maps keyed by such enums. M4 `f10_discriminant_hash`.
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

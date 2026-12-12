@@ -71,6 +71,9 @@ pub struct World {
     /// and def -> index into `envs`. Every `Solver::new` starts with them, so `env_of_def` only looks them up.
     pub envs: Vec<Vec<super::goal::Clause>>,
     pub env_of: FxMap<u32, u32>,
+    /// Enums with a `repr(int)`: def -> the integer type id of `<E as DiscriminantKind>::Discriminant` (others have
+    /// `isize`).
+    pub discr_ty: FxMap<u32, u32>,
 }
 
 pub const NS_TYPE: u32 = 0;

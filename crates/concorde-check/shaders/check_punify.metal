@@ -21,8 +21,8 @@
 #define PS_DEFER 2u
 #define PS_BOUND 4u
 
-struct PPair { uint a, b, tag, drain; };   // tag: body | via << 31
-struct PDrain { uint var_off, n_vars, pad0, pad1; };
+struct PPair { uint a, b, tag, drain; };   // tag: body slot (P_NO_BODY: none) | via << 31
+struct PDrain { uint var_off, n_vars, body_off, n_bodies; };
 
 struct Px {
     device const uint4* eb;
@@ -33,6 +33,14 @@ struct Px {
     GpuFuel f;
     uint steps;
     bool bad;
+    // The round's stamps of the drain's variables (bound in this round: == round), and the undo log of binds.
+    device atomic_uint* stamp;
+    uint round;
+    uint var_off;
+    uint body;
+    device uint2* undo;
+    device atomic_uint* ctl;
+    uint undo_cap;
 };
 
 inline uint4 pent(thread Px& x, uint t) {
@@ -59,14 +67,21 @@ inline uint pvar_load(thread Px& x, uint v) {
     return atomic_load_explicit(&x.iv[v], memory_order_relaxed);
 }
 
+// Binds variable `v` (compare-and-swap from UNSET); a bind is stamped with the round and logged with its body, so a
+// marked body's binds can be undone (every bind starts from UNSET).
 inline bool pcas(thread Px& x, uint v, uint t) {
     if (v >= x.n_vars) {
         x.bad = true;
         return false;
     }
     uint expected = UNSET;
-    return atomic_compare_exchange_weak_explicit(&x.iv[v], &expected, t, memory_order_relaxed,
-                                                 memory_order_relaxed);
+    if (!atomic_compare_exchange_weak_explicit(&x.iv[v], &expected, t, memory_order_relaxed, memory_order_relaxed))
+        return false;
+    atomic_store_explicit(&x.stamp[v], x.round, memory_order_relaxed);
+    uint k = atomic_fetch_add_explicit(&x.ctl[4], 1u, memory_order_relaxed);
+    if (k < x.undo_cap) x.undo[k] = uint2(x.var_off + v, x.body);
+    else atomic_fetch_or_explicit(&x.ctl[0], PS_OUT, memory_order_relaxed);
+    return true;
 }
 
 inline bool ptake(thread Px& x) {
@@ -129,18 +144,22 @@ inline uint pkid(thread Px& x, uint t, uint j) {
 // `Infer::shallow` with compression; UNSET when the fuel ran out.
 inline uint pfind(thread Px& x, uint t) {
     uint y = t, last = t, n = 0u;
+    // Whether a link walked was made in this round: then nothing is compressed (an undone bind must not be skipped
+    // over by a link that stays).
+    bool fresh = false;
     for (;;) {
         uint4 e = pent(x, y);
         if (e.x != TK_INFER) break;
         uint b = pvar_load(x, e.y);
         if (b == UNSET) break;
         if (!ptake(x)) return UNSET;
+        if (e.y < x.n_vars && atomic_load_explicit(&x.stamp[e.y], memory_order_relaxed) == x.round) fresh = true;
         last = y;
         y = b;
         n++;
     }
     uint root = pent(x, y).x == TK_INFER ? y : last;
-    if (n > 1u) {
+    if (n > 1u && !fresh) {
         uint z = t;
         for (uint i = 0u; i < n && z != root; i++) {
             uint4 e = pent(x, z);
@@ -318,7 +337,8 @@ uint pstep(thread Px& x, uint p, uint t, thread PSt* st, thread uint& n, uint vi
     return P_DONE;
 }
 
-// ctl: [0] status, [1] pairs out, [2] deferred, [3] bound; `outs` gets the pairs left for the next pass.
+// ctl: [0] status, [1] pairs out, [2] deferred, [3] bound, [4] binds logged; `outs` gets the pairs left for the next
+// pass.
 kernel void chk_punify(device const uint4* eb [[buffer(0)]],
                        device const uint* pb [[buffer(1)]],
                        device atomic_uint* ivar [[buffer(2)]],
@@ -328,14 +348,18 @@ kernel void chk_punify(device const uint4* eb [[buffer(0)]],
                        device PPair* outs [[buffer(6)]],
                        device atomic_uint* ctl [[buffer(7)]],
                        device uint4* deferred [[buffer(8)]],
-                       device uint2* bound [[buffer(9)]],
+                       device uint4* bound [[buffer(9)]],
                        device uint* marks [[buffer(10)]],
                        constant uint4& caps [[buffer(11)]],   // n_types, pool_len, out cap, defer/bound cap
+                       device atomic_uint* stamp [[buffer(14)]],
+                       constant uint4& caps2 [[buffer(15)]],  // x: round, y: undo cap
+                       device uint2* undo [[buffer(16)]],
                        device atomic_uint* pool [[buffer(30)]],
                        uint tid [[thread_position_in_grid]]) {
     if (tid >= n_in[0]) return;
     PPair q = ins[tid];
     PDrain d = drains[q.drain];
+    uint body = q.tag & 0x7FFFFFFFu;
     Px x;
     x.eb = eb;
     x.pb = pb;
@@ -346,7 +370,13 @@ kernel void chk_punify(device const uint4* eb [[buffer(0)]],
     x.f = fuel_begin(pool, P_FUEL, P_FREE);
     x.steps = 0u;
     x.bad = false;
-    uint body = q.tag & 0x7FFFFFFFu;
+    x.stamp = stamp + d.var_off;
+    x.round = caps2.x;
+    x.var_off = d.var_off;
+    x.body = body;
+    x.undo = undo;
+    x.ctl = ctl;
+    x.undo_cap = caps2.y;
     PSt st[P_STACK];
     uint n = 0u;
     st[n].p = q.a;
@@ -384,7 +414,7 @@ kernel void chk_punify(device const uint4* eb [[buffer(0)]],
         }
         if (bv != UNSET) {
             uint k = atomic_fetch_add_explicit(&ctl[3], 1u, memory_order_relaxed);
-            if (k < caps.w) bound[k] = uint2(bv, q.drain);
+            if (k < caps.w) bound[k] = uint4(bv, body, q.drain, 0u);
             else atomic_fetch_or_explicit(&ctl[0], PS_BOUND, memory_order_relaxed);
         }
     }
@@ -403,7 +433,7 @@ kernel void chk_punify(device const uint4* eb [[buffer(0)]],
             mark = true;
         }
     }
-    if (mark) marks[q.drain] = 1u;
+    if (mark && body != P_NO_BODY) marks[body] = 1u;
 }
 
 // After the passes: a variable bound to a type that reaches it again (a cycle two threads closed together) marks its
@@ -412,15 +442,15 @@ kernel void chk_punify_cycles(device const uint4* eb [[buffer(0)]],
                               device const uint* pb [[buffer(1)]],
                               device atomic_uint* ivar [[buffer(2)]],
                               device const PDrain* drains [[buffer(3)]],
-                              device const uint2* bound [[buffer(9)]],
+                              device const uint4* bound [[buffer(9)]],
                               device uint* marks [[buffer(10)]],
                               constant uint4& caps [[buffer(11)]],
                               device const uint* ctl [[buffer(7)]],
                               device atomic_uint* pool [[buffer(30)]],
                               uint tid [[thread_position_in_grid]]) {
     if (tid >= min(ctl[3], caps.w)) return;
-    uint2 b = bound[tid];
-    PDrain d = drains[b.y];
+    uint4 b = bound[tid];
+    PDrain d = drains[b.z];
     Px x;
     x.eb = eb;
     x.pb = pb;
@@ -431,9 +461,9 @@ kernel void chk_punify_cycles(device const uint4* eb [[buffer(0)]],
     x.f = fuel_begin(pool, P_FUEL, P_FREE);
     x.steps = 0u;
     x.bad = false;
+    x.undo_cap = 0u;
     uint t = pvar_load(x, b.x);
-    if (t != UNSET && pent(x, t).x != TK_INFER && poccurs(x, b.x, t)) marks[b.y] = 1u;
-    if (x.bad) marks[b.y] = 1u;
+    if (b.y != P_NO_BODY && ((t != UNSET && pent(x, t).x != TK_INFER && poccurs(x, b.x, t)) || x.bad)) marks[b.y] = 1u;
 }
 
 // Between passes (one thread): the pairs the pass left become the next pass's input, and its threadgroups.
@@ -449,4 +479,78 @@ kernel void chk_punify_args(device atomic_uint* ctl [[buffer(7)]],
     args[1] = 1u;
     args[2] = 1u;
     atomic_store_explicit(&ctl[1], 0u, memory_order_relaxed);
+}
+
+// ---- the exact redo of marked bodies ---------------------------------------------------------------------------------
+// caps3 (the lane kernels): y body slots, z lane stack capacity (pairs), w lanes at most.
+
+// A marked body's binds are undone (every bind started from UNSET): one thread per logged bind.
+kernel void chk_punify_restore(device uint* ivar [[buffer(2)]],
+                               device const uint* ctl [[buffer(7)]],
+                               device const uint* marks [[buffer(10)]],
+                               constant uint4& caps2 [[buffer(15)]],
+                               device const uint2* undo [[buffer(16)]],
+                               uint tid [[thread_position_in_grid]]) {
+    if (tid >= min(ctl[4], caps2.y)) return;
+    uint2 u = undo[tid];
+    if (u.y != P_NO_BODY && marks[u.y] != 0u) ivar[u.x] = UNSET;
+}
+
+// Mirrors `struct LaneD` in check_resident.metal.
+struct PLaneD { uint chunk, stack_off, n, cap, occ_off, def_off, pad0, pad1; };
+
+// One thread per body slot: a marked body's pairs (in their order) become a lane of chk_drain_lanes. lctl: [0] lanes,
+// [1] stack pairs used, [2] status (1: a body too long or no room; its drain goes to the CPU).
+kernel void chk_punify_lanes(device const uint2* bpairs [[buffer(17)]],
+                             device const uint4* bodies [[buffer(18)]],
+                             device const uint* marks [[buffer(10)]],
+                             device atomic_uint* lctl [[buffer(19)]],
+                             device uint* lstack [[buffer(20)]],
+                             device PLaneD* lanes [[buffer(21)]],
+                             device uint* cpu [[buffer(23)]],
+                             constant uint4& caps2 [[buffer(24)]],
+                             uint tid [[thread_position_in_grid]]) {
+    if (tid >= caps2.y || marks[tid] == 0u) return;
+    uint4 b = bodies[tid];
+    uint need = b.y + P_LANE_GROW;
+    if (b.y > P_LANE_MAX) {
+        cpu[b.z] = 1u;
+        return;
+    }
+    uint off = atomic_fetch_add_explicit(&lctl[1], need, memory_order_relaxed);
+    uint li = atomic_fetch_add_explicit(&lctl[0], 1u, memory_order_relaxed);
+    if (off + need > caps2.z || li >= caps2.w) {
+        cpu[b.z] = 1u;
+        atomic_fetch_or_explicit(&lctl[2], 1u, memory_order_relaxed);
+        return;
+    }
+    for (uint i = 0u; i < b.y; i++) {
+        uint2 q = bpairs[b.x + i];
+        lstack[2u * (off + i)] = q.x;
+        lstack[2u * (off + i) + 1u] = q.y;
+    }
+    PLaneD d;
+    d.chunk = b.z;
+    d.stack_off = off;
+    d.n = b.y;
+    d.cap = need;
+    d.occ_off = li * P_LANE_OCC;
+    d.def_off = li * P_LANE_DEFER;
+    d.pad0 = tid;
+    d.pad1 = 0u;
+    lanes[li] = d;
+}
+
+// The lanes' count and threadgroups (args[3..6]).
+kernel void chk_punify_lane_args(device atomic_uint* lctl [[buffer(19)]],
+                                 device uint* args [[buffer(13)]],
+                                 device uint* nl [[buffer(22)]],
+                                 constant uint4& caps2 [[buffer(24)]],
+                                 uint tid [[thread_position_in_grid]]) {
+    if (tid != 0u) return;
+    uint n = min(atomic_load_explicit(&lctl[0], memory_order_relaxed), caps2.w);
+    nl[0] = n;
+    args[3] = (n + 63u) / 64u;
+    args[4] = 1u;
+    args[5] = 1u;
 }

@@ -385,22 +385,41 @@ fn gpu_parallel_unification_matches_infer_drain() {
     let mut tcx = t.tcx();
     let mut g = PunifyGpu::new().expect("Metal");
     g.set_types(&tcx.ents, &tcx.pool).unwrap();
+    // Variables 0..20 are body A's, 20..40 body B's.
+    let owner: Vec<u32> = (0..40).map(|v| (v >= 20) as u32).collect();
     let ins = vec![
-        PIn { ivar: ivar.clone(), pairs: a.iter().map(|&(x, y)| (x, y, 0)).collect() },
-        PIn { ivar: ivar.clone(), pairs: b.iter().map(|&(x, y)| (x, y, 1)).collect() },
+        PIn {
+            ivar: ivar.clone(),
+            pairs: a.iter().map(|&(x, y)| (x, y, 0)).collect(),
+            owner: owner.clone(),
+            n_bodies: 2,
+        },
+        PIn {
+            ivar: ivar.clone(),
+            pairs: b.iter().map(|&(x, y)| (x, y, 1)).collect(),
+            owner: owner.clone(),
+            n_bodies: 2,
+        },
     ];
     let (res, ms, _, _) = g.run(&ins).unwrap();
-    println!("GPU {ms:.3} ms, marked {:?}", res.iter().map(|r| r.marked).collect::<Vec<_>>());
-    assert!(res[0].marked, "body A's mismatches mark its drain");
-    if !res[1].marked {
-        let (seq_b, ..) = cpu_drain(&t, &ivar, &b);
-        assert!(equivalent(&mut tcx, &res[1].ivar, &seq_b));
-    }
+    println!("GPU {ms:.3} ms, redone {:?}", res.iter().map(|r| (r.redone, r.cpu)).collect::<Vec<_>>());
+    // Both bodies meet a mismatch: drained again sequentially on the GPU, so equal to the CPU's drain.
+    assert_eq!((res[0].redone, res[0].cpu), (1, false));
+    assert_eq!((res[1].redone, res[1].cpu), (1, false));
+    let (seq_a, ..) = cpu_drain(&t, &ivar, &a);
+    let (seq_b, ..) = cpu_drain(&t, &ivar, &b);
+    assert!(equivalent(&mut tcx, &res[0].ivar, &seq_a));
+    assert!(equivalent(&mut tcx, &res[1].ivar, &seq_b));
     let mut tcx2 = t2.tcx();
     g.set_types(&tcx2.ents, &tcx2.pool).unwrap();
-    let ins = vec![PIn { ivar: ivar2.clone(), pairs: pairs.iter().map(|&(x, y)| (x, y, 0)).collect() }];
+    let ins = vec![PIn {
+        ivar: ivar2.clone(),
+        pairs: pairs.iter().map(|&(x, y)| (x, y, 0)).collect(),
+        owner: vec![0; 8],
+        n_bodies: 1,
+    }];
     let (res, ..) = g.run(&ins).unwrap();
-    assert!(!res[0].marked);
+    assert_eq!((res[0].redone, res[0].cpu), (0, false));
     assert!(equivalent(&mut tcx2, &res[0].ivar, &seq));
 }
 

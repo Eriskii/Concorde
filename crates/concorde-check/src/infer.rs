@@ -44,6 +44,11 @@ pub struct Infer {
     kids: (Vec<u32>, Vec<u32>),
     /// Drains of this chunk so far.
     pub n_drains: u32,
+    /// The body of every variable and the chunk's bodies, kept only when `track_owner` (the GPU drain's check needs
+    /// them: `gpu::punify_metal`).
+    pub owner: Vec<u32>,
+    pub n_bodies: u32,
+    pub track_owner: bool,
     /// Alias pairs whose equality waits for normalization (`(a, b)`).
     pub deferred: Vec<(u32, u32)>,
     pub st: InferStats,
@@ -66,6 +71,9 @@ impl Infer {
             own_drains: 0,
             kids: (vec![], vec![]),
             n_drains: 0,
+            owner: vec![],
+            n_bodies: 0,
+            track_owner: false,
             deferred: vec![],
             st: InferStats::default(),
             last_fail: None,
@@ -80,6 +88,9 @@ impl Infer {
         self.class.push(class);
         if let Some(c) = self.census.as_mut() {
             c.owner.push(self.cur_body);
+        }
+        if self.track_owner {
+            self.owner.push(self.cur_body);
         }
         tcx.infer(v, class as u32)
     }
@@ -315,7 +326,12 @@ impl Infer {
             .map(|(k, &(a, b))| (a, b, self.eq_body.get(k).copied().unwrap_or(self.cur_body)))
             .collect();
         let snap = self.ivar.clone();
-        crate::gpu::punify_metal::note_drain(self.n_drains - 1, &snap, &pairs);
+        if self.track_owner {
+            // A pair belongs to the body of the first variable in it (the GPU redoes marked bodies by these).
+            let owned: Vec<(u32, u32, u32)> =
+                pairs.iter().map(|&(a, b, _)| (a, b, self.pair_owner(tcx, a, b))).collect();
+            crate::gpu::punify_metal::note_drain(self.n_drains - 1, &snap, &owned, &self.owner, self.n_bodies);
+        }
         let tys = crate::gpu::tys::Tys { ents: &tcx.ents, pool: &tcx.pool };
         let o = punify::drain_par(&tys, &mut self.ivar, &pairs, punify::PCaps::DEFAULT);
         let redo = o.status != 0 || !o.marked.is_empty();
@@ -377,6 +393,25 @@ impl Infer {
         self.st.passes += 1;
         self.st.steps += o.steps;
         Some(true)
+    }
+
+    /// The body of the first variable in `a` or `b` (`UNSET`: neither holds one).
+    fn pair_owner(&self, tcx: &Tcx, a: u32, b: u32) -> u32 {
+        let (mut stack, mut kids) = (vec![a, b], vec![]);
+        let mut n = 0;
+        while let Some(x) = stack.pop() {
+            n += 1;
+            if n > 256 || x == UNSET || x == 0 || x & CONST_TAG != 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
+                continue;
+            }
+            if let Some((w, _)) = tcx.as_infer(x) {
+                return self.owner.get(w as usize).copied().unwrap_or(UNSET);
+            }
+            kids.clear();
+            tcx.kids(x, &mut kids);
+            stack.extend(kids.iter().rev());
+        }
+        UNSET
     }
 
     pub(crate) fn step(&mut self, tcx: &mut Tcx, p: u32, t: u32, kp: &mut Vec<u32>, kt: &mut Vec<u32>) -> bool {

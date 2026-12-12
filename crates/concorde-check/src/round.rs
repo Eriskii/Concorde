@@ -135,6 +135,13 @@ impl<'w> Chk<'w> {
         let nn = n as usize;
         let stats = WaveStats { bodies: bodies.len(), nodes: nn, ..Default::default() };
         let mut inf = Infer::new(nn);
+        if crate::gpu::punify_metal::capture().is_some() {
+            inf.track_owner = true;
+            inf.n_bodies = bi.len() as u32;
+            for (i, b) in bi.iter().enumerate() {
+                inf.owner.extend(std::iter::repeat_n(i as u32, b.len as usize));
+            }
+        }
         if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
             let mut owner = Vec::with_capacity(nn);
             for (i, b) in bi.iter().enumerate() {

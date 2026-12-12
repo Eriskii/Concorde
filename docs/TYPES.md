@@ -806,6 +806,30 @@ construction (1.5 us per step, throughput derated 8 times, at most 65,536 pairs 
 **Rules touched:** none. `Infer::drain` counts its drains and takes the parallel path only with `ECHK_PAR_DRAIN=1`
 (off by default); the sequential drain is unchanged (`drain_seq`).
 
+**The exact drain round on the GPU** (step 1 after b, 2026-12-12). Marks are per body now (a pair's tag is the body of
+the first variable in it; the checker keeps a variable-to-body table when `ECHK_PUNIFY_GPU` is set), and the same
+command buffer redoes the marked bodies: their binds are undone (every bind starts from `UNSET` and is logged with its
+body; chains are compressed only over links older than the round, a stamp per variable says which, so nothing stays
+that skips an undone bind), then their pairs, grouped by body in their order, run as lanes of the sequential kernel
+`chk_drain_lanes`, exactly as the CPU. A body longer than 1,024 pairs, a lane out of fuel or a full buffer would leave
+its drain to the CPU; none did. 38.1 ms per buffer at worst by construction.
+
+- *Exact:* the selection, all 9,373 drains on the GPU, 553 bodies redone there, 0 left to the CPU, every drain equal to
+  the sequential drain variable by variable; core's selection the same (4,315 drains, 333 bodies redone; the test);
+  std hello's whole-build rounds the same (12, 1,705, 205, 140, 81, 53 bodies redone in the drains measured below).
+- *Cost per round* (std hello, the k-th drain of every chunk in one batch, each batch run 9-15 times warm in one
+  process, the GPU 45-63% busy with other processes; min / median): the first drain 0.60 / 0.60 ms (10 buffers); the
+  second 0.54 / 0.98 ms (3 buffers); then 0.18 / 0.32, 0.22 / 0.25 (0.05 / 0.15 without the redo), 0.35 / 1.65, 0.47 /
+  0.54 ms (0.22 / 0.23 without). **So no, not 0.1-0.2 ms with the exact redo:** about 0.25-0.55 ms (median) for a
+  round, of which the redo is 0.17-0.3 ms. The time is the longest redone lane: a marked body's pairs, 37-187 of them,
+  take 63-340 steps of the sequential drain on one thread, at about 1 us a step for this branchy code. Most marks are
+  real mismatches (74% of the redone drains of the whole build), 1,705 bodies in the second drain alone.
+- *What that means for (c):* a chunk's check is about 3 drains a round over up to 29 rounds, so drains alone would be
+  some 20-50 ms on the critical path at 0.25-0.55 ms each, against about 35 ms for the whole CPU check (16 threads).
+  The drain only stops being the obstacle if the mismatching bodies stop needing a sequential redo: fewer mismatches in
+  the CPU rules (what do the 1,705 bodies of the second drain mismatch on?), or a redo of only the variables a mismatch
+  touches instead of the whole body's pairs.
+
 ### Param envs ahead of time (`concorde_check::gpu::env`)
 
 The profile's largest item (24%) was `Solver::env_of_def` per body: every fn re-elaborated its parents'

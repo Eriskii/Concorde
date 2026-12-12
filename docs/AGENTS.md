@@ -5,7 +5,9 @@ runs on the GPU (Metal, Apple M5 Pro, macOS ARM64, Mach-O output). The main chec
 `/Users/eris/Documents/Programming/Projects/Concorde`. Do NOT touch it or the other agents' worktrees. You work only
 in your own git worktree, `.worktrees/<name>` inside the main checkout, on its branch `work/<name>`. Commit there in
 small, review-quality commits with plain messages (no attribution or Co-Authored-By lines). Never push, merge, rebase
-onto main, or switch branches. The lead reviews your commits and merges them into main.
+onto main, or switch branches. **Never use `git stash`:** all worktrees share one stash, and on 2026-12-12 two agents'
+concurrent stash push/pop swapped their uncommitted changes. To set work aside, make a temporary commit on your branch
+or save `git diff` to a file in your scratch directory. The lead reviews your commits and merges them into main.
 
 ## The goal, in the user's words
 

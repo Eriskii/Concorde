@@ -68,7 +68,7 @@ impl Fx<'_, '_, '_> {
             if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
                 let e = self.kids(c)[0];
                 let mark = self.temps.len();
-                let late = self.edition < 2024;
+                let late = self.node_edition(n) < 2024;
                 if late {
                     self.tail_level = Some(self.scopes.len().saturating_sub(2) as u32);
                 }
@@ -112,6 +112,15 @@ impl Fx<'_, '_, '_> {
             self.enter(end);
         }
         Ok(self.finish_result(dst, &tl))
+    }
+
+    /// The edition of node `n`'s span (its first token's: a macro's for the tokens it wrote), which decides
+    /// rustc's edition-dependent scopes (2024's block tails and `if let` rescoping); the body's crate's when unknown.
+    pub fn node_edition(&self, n: u32) -> u16 {
+        match self.tb.body.tok.get(n as usize).copied() {
+            Some(t) if t != NONE => self.cx.edition_of_tok(t).unwrap_or(self.edition),
+            _ => self.edition,
+        }
     }
 
     /// `expr_into` of a block that is a terminating scope (a branch, a loop body, a match arm): see `term_block`.
@@ -231,7 +240,7 @@ impl Fx<'_, '_, '_> {
             }
             self.term_into(blk, dst)?;
             self.pop_scope()?;
-            let late = is_let && self.edition < 2024;
+            let late = is_let && self.node_edition(n) < 2024;
             if is_let && !late {
                 self.drop_ents(&ents)?;
             }

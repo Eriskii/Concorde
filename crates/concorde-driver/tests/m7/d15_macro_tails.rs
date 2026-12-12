@@ -1,5 +1,6 @@
 //@ editions: 2018 2021 2024
-// Tails and `if let`s that come from macros: user macros (the crate's edition) and std's.
+// Tails and `if let`s that come from macros: user macros (the crate's edition) and std's (2024: rustc takes the
+// edition of the span, so `format!`'s block drops its arguments' temporaries at its end in every edition).
 struct D(&'static str);
 impl Drop for D {
     fn drop(&mut self) {
@@ -34,7 +35,19 @@ macro_rules! if_let_len {
     };
 }
 
+macro_rules! blk {
+    ($e:expr) => {{ $e }};
+}
+
+fn show(s: String, d: &D) {
+    println!("show {} {}", s, d.0);
+}
+
 fn main() {
+    println!("std format in an argument");
+    show(format!("{}", D("fmt temp").len()), &D("second arg"));
+    println!("user block in an argument");
+    show(blk!(D("blk temp").len().to_string()), &D("second arg 2"));
     println!("user macro tail");
     let n = tail_len!("macro tail temp");
     println!("n {}", n);

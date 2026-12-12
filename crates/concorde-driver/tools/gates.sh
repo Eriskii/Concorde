@@ -67,6 +67,16 @@ printf 'oracle: %s | %s | semantic %s\n' "$(grep -E '^bodies:' "$OUT/check.log")
     "$(grep SEMANTIC "$OUT/check.log" | awk -F: '{s+=$NF} END {print s+0}')"
 
 tripped
+# GPU kernels: no out-of-line call writes through a thread reference (a platform fault, docs/GPU-SAFETY.md), and the
+# resolver gives the same results over 60 std runs.
+gpu_tests=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-gpu --test call_conv -- --test-threads=1 2>&1 |
+    grep -E '^test result' | tr '\n' ' ')
+det=$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --release -q -p concorde-resolve --test determinism -- --test-threads=1 2>&1 |
+    grep -E '^test result' | tr '\n' ' ')
+echo "kernels: call_conv ${gpu_tests:-FAILED TO RUN} | resolver determinism ${det:-FAILED TO RUN}"
+case "$gpu_tests$det" in *FAILED*|*" 0 passed"*|"") fail=1 ;; esac
+
+tripped
 target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1
 echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (front_timing --digest lines hashed; see $OUT/digest.log)"
 tripped

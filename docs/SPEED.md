@@ -313,7 +313,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    (collect before body paths: done, `concorde_front::Options::defer_body_paths`; the tables are built beside every
    body's paths, `prepare_world_beside`; the env table starts there too since the seventh round, `prepare_world_early`:
    it runs entirely inside the body-path window, and the check's workers take it at their first chunk; bodies prep
-   -1.4 ms, total -3.4 ms at load 5). Speculative -20 ms.
+   -1.4 ms, total -3.4 ms at load 5). Speculative -20 ms. Eighth round: resolve, the header pass and collect as one
+   chain of command buffers, every body's paths queued right behind collect ("The front, eighth round").
 3. **Check overlapped with the env table** (done in the fifth round, byte-identical; no gain measurable at load 55-60,
    where no core is idle). Bodies prep is bound by the env
    table by about 15 ms after item 1 (prep's own steps end at 213-219 ms, the table at 229-238). The design keeps the
@@ -355,7 +356,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 9. **The front's body step** (55 ms, mine): stage 11 ms (move the transcription of the 13,480 deferred template bodies
    into item expansion, where the GPU is busy and the CPU half idle), macro-output parse 8.6 ms in 13 dependent rounds,
    builtins 4 ms serial. Speculative -15 ms. Seventh round: its serial parts cut, 50.3 -> 41.7 ms ("The front's body
-   step" below).
+   step" below). Eighth round: its page faults (rooms, recycled parser buffers) and the late pieces' split, 45.3 ->
+   38.7 ms under load ("The front, eighth round").
 10. **Small, mine:** session fill as `Arc`s made by the importer (4 ms), moving bodies into typed results (4 ms), the
     merge writing each shard's ops as soon as it is planned (3 ms), codegen of each shard as it is merged (5 ms).
 
@@ -660,13 +662,95 @@ and plan writes in node order; the parse of the first committed half could run w
 late pieces' CPU parse (4 ms, two thirds system time), staging's derived bodies (4 ms) and write (2 ms, faults).
 
 Recycling the parser's buffers (written, `scratchpad/sp7/pagebuf-recycle.patch`, not verified: a GPU tripwire set by
-another agent stopped the round): a dropped `PageBuf` zeroed in place with `madvise(MADV_ZERO)` on a thread of its own
+another agent stopped the round; the patch was lost and redone in the eighth round, below): a dropped `PageBuf` zeroed in place with `madvise(MADV_ZERO)` on a thread of its own
 and put back into the prefault cache. A first version cut the body step's page faults by a third (20.5k -> 13.9k) and
 front bodies by 2-3 ms, but held up to 1 GiB resident until codegen, and with the machine short of free pages (the
 user's GPU jobs wire 21 GB) lowering's page faults got slower (+5 to +7 ms); the patch caps it at 384 MB and unmaps it
 after the front. The CPU twin's share of the late body pieces (`CONCORDE_LATE_CPU`, 30%) measured 1.7 ms better at
 40% with the GPU busy with the user's jobs (13 runs, load 4); not changed, since the best share depends on how busy
 the GPU is.
+
+## The front, eighth round (2026-12-12)
+
+Goal: a faster front on std hello, by overlapping GPU and CPU work and by removing page faults. Baseline: main at
+e44ddbd. The machine was shared all session: other agents' builds and gate runs (load 4-12) and the user's own GPU jobs
+(45-90% device utilization from other processes before most runs), so the GPU stages and every total below are
+inflated and noisy; A/B runs were interleaved and compared by medians.
+
+**What Metal runs at once** (`concorde-gpu/examples/queues.rs`). Two command buffers of one queue that share no buffer
+one of them may write run concurrently: two latency-bound dispatches of 2.9 ms each take 5.9 ms in one command buffer
+and 3.3 ms as two command buffers of one queue; a second queue changes nothing. A buffer bound non-`const` in either
+(read then write, write then read, write then write) makes the second wait for the first. So command buffers can be
+committed back to back without a CPU wait between them (their dependencies are kept), and independent work overlaps
+on its own.
+
+**Resolve -> header pass -> collect as one chain** (`concorde-front/src/chain.rs`; the APIs in
+`concorde-resolve/src/chained.rs`, `resolve_headers_begin`, `lower_headers_begin`). The three are committed back to back
+and waited for stage by stage; the header pass is one command buffer that reads the def count on the GPU, with room for
+a bound the splice counts (12,593 records, exactly the count). Every body's paths are started there too: the counting
+pass (arena only) is committed first and runs beside the resolver, the paths pass after the resolver's tables are
+final, ordered after collect by reading collect's status words. Beside collect instead, both took 19-20 ms (collect
+alone 8.5, body paths 15), which delayed the front's end by 10 ms and gave the tables 12 ms back: no gain, so collect
+goes first. Measured: see the table.
+
+**Page faults in the body step.** A trace with per-span faults (`CONCORDE_TRACE`, the `flt` samples summed over each
+span) put 20.8k of the front's 82k faults in the bodies: the staged tokens (2.7k) and the parsed bodies' nodes (2.5k)
+written by many threads into the expander's columns, whose first-touch faults serialize on one mapping, and the CPU
+parser's fresh buffers in every round of macro outputs (6.1k for rounds 1-3). The columns' next pages are faulted in on
+threads of their own while staging plans and the bodies parse (`adapt::room`), and the parser's dropped buffers are
+zeroed in place (`MADV_ZERO`) and kept for the next parse (`concorde_cpu::recycle_start`, at most 256 MiB, from item
+round 1 to the end of the bodies, unmapped after; the patch of the seventh round, lost in a reboot, redone with a cap
+and a stop): the bodies' faults 18k -> 11.5k, the front's 80k -> 73k. The stages after the front fault as often as
+before (check 13.1-14.0k, lower 9.6-10.0k either way).
+
+**The splice on the cores but two** (`upload::workers`, 16 instead of 8): 8.3 -> 6.7 ms.
+
+Before and after (std hello, `concorde build --timings`, medians of 15 interleaved runs, load 5.4-7.8, other
+processes' GPU utilization 48-86% before the runs; ms):
+
+| stage | e44ddbd | this round |
+| --- | ---: | ---: |
+| load | 19.1 | 19.4 |
+| adapt | 1.4 | 1.4 |
+| item expansion | 24.7 | 24.3 |
+| bodies | 45.3 | 38.7 |
+| splice | 9.5 | 8.1 |
+| resolve | 4.7 | 5.5 |
+| header paths | 7.3 | 3.7 |
+| collect | 13.2 | 11.2 |
+| front | 127.3 | 114.1 |
+| tables (waits for every body's paths) | 22.4 | 17.9 |
+| type check | 33.5 | 33.9 |
+| lower | 36.2 | 37.9 |
+| build total | 249.3 | 236.0 |
+
+Resolve, header paths and collect are the three waits of the chain now (the resolver's completion is often seen late,
+while the header pass already runs), so only their sum compares: 25.2 -> 20.4 ms. A second set of 15 in the other order
+at load 7-8, with another agent holding the GPU lock for 220 ms of every run: front 389.6 -> 365.4 ms (bodies 58.0 ->
+44.4), tables 23.6 -> 20.7, build total 541.5 -> 515.3. Type check and lower: +0.4 and +1.7 ms in the first set,
++0.2 and +0.7 in the second, within the noise of that load (their page faults are unchanged, above) but not shown to be
+zero.
+Steps, each measured against the one before (see the commits): the chain -7 ms of front (9 runs), every body's paths
+queued behind collect -4.5 ms of tables, the splice's workers -1.6 ms, the rooms -1 ms of bodies, the recycling -2.9 ms
+of bodies, the late pieces' split about -1 ms.
+
+What is left in the front, by size (from the traces):
+
+- The body step (about 40 ms) runs at 5-10 of 18 cores, the GPU idle but for the late pieces' parse (5 ms): staging's
+  derived bodies (4-5 ms: generation on the pool, a lex on 8 threads, then 1.6 ms of serial interning), the late
+  pieces' parse (11-12 ms: 1.4-2 ms matching, gathering and committing, the CPU twin 4 ms beside the GPU, then 3 ms
+  waiting for the GPU, 1.5 ms assembling), the macro rounds (about 18 ms, of which 5 ms of serial commits). Committing the deferred
+  bodies' parse during the item rounds (where the GPU is idle after the early batch) needs staging that does not
+  write the expander's token buffer early, or the token layout (and the digest) changes.
+- The chain (about 17 ms) is GPU-bound: resolve 2, the header pass 2.6, collect 8.5-10.5 ms of GPU, plus 0-3 ms gaps
+  between dependent command buffers that come and go with the user's GPU jobs; the resolver's first buffer waits about
+  2 ms for its fresh tables to be made resident (a reserve made resident during the bodies, like collect's, would
+  hide it).
+- After the front, the tables wait for every body's paths (15-21 ms of GPU, latency- and divergence-bound: one thread
+  per body); body preparation needs their records only in its last step (2 ms), so the wait could move there (driver
+  and check prep), and the side job (item nodes by token, then the flatten ahead, 15 ms on one thread) now ends only
+  4-7 ms before collect: a faster chain makes it the front's end.
+- Load (18 ms on 12 threads, CPU) and item round 0 (15 ms, the GPU busy with the early batch) did not change.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

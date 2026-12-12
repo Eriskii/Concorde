@@ -303,6 +303,18 @@ and CPU work.
   exactly the earlier ones it depends on through its bindings, and work with no such binding overlaps.
 - **The splice and the token copies on the cores but two** (`upload::workers`, at most 16 instead of 8): splice 8.3
   -> 6.7 ms (5 interleaved runs, load 2-4).
+- **Page faults in the body step** (20.8k of the front's 82k, a trace with per-span fault counts): the staged tokens
+  and the parsed bodies' nodes are written by many threads into the expander's columns, whose first-touch faults
+  serialize on one mapping (stage write 2.7k, assemble write 2.5k), and each round of macro outputs is parsed into
+  buffers the CPU parser maps fresh (round 1: 2.6k faults for 262k tokens). Two rooms (`adapt::room`, 0.5x the loaded
+  tokens and 2x the loaded nodes) fault the columns' next pages in on threads of their own while staging plans and the
+  bodies parse (joined before the first write; staging's serial fallback calls `Expander::plan_stage_settled`'s hook
+  first): stage write 1.9 -> 1.1 ms, assemble write 1.1 -> 0.7 ms, front bodies 42.2 -> 41.2 ms (9 interleaved runs,
+  load 7). And `concorde_cpu::recycle_start` keeps the parser's dropped buffers, zeroed in place on a thread of their
+  own (`MADV_ZERO`), for the next parse, from item round 1 to the end of the bodies (at most 256 MiB, unmapped after):
+  the bodies' faults 18k -> 11.5k (round 1's parse 2.6k -> 99), front bodies 44.0 -> 41.1 ms (11 interleaved runs,
+  load 7-9); the later stages fault as often as before. `CONCORDE_FRONT_BODY_ROOM=0`, `CONCORDE_FRONT_RECYCLE=0` turn
+  them off.
 
 Same outputs: `front_timing --bodies --digest` (b2edfc6552e09ce2) and `--bodies --defer --digest` equal main's, the
 std hello executable is byte-identical, `tests/chain.rs` checks on the std graph that the chain's resolver tables,

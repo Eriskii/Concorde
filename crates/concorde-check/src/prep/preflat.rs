@@ -11,14 +11,13 @@ use super::flatten::{flatten_const, flatten_fn};
 use super::par_map;
 use crate::ast::{Body, NONE, k};
 use concorde_expand::driver::Expander;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// The bodies flattened ahead.
 #[derive(Default)]
 pub struct PreFlat {
-    /// (owner node, leaf) -> slot.
-    index: HashMap<(u32, u32), u32>,
+    /// (owner node, leaf) -> slot (an Fx map: `prepare_flat` looks up every body, 54k on the std graph).
+    index: concorde_cpu::FxMap<(u32, u32), u32>,
     /// A slot's flattened body (`Some(None)`: flattening failed), taken once.
     slots: Vec<Mutex<Option<Option<Body>>>>,
     /// Wall ms of `build`.

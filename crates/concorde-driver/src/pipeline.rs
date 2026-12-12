@@ -6,7 +6,8 @@ use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::score::Score;
 use concorde_check::exec::{EnvLater, Shared, Verdict, run_typed_shared};
 use concorde_check::prep::{
-    BodySrc, Early, WorldRefs, dump_with_items, prepare_batch, prepare_sig_consts, prepare_world_early,
+    BodySrc, Early, WorldRefs, dump_with_items, prepare_flat, prepare_sig_consts, prepare_world_early,
+    prepare_world_tables, resolve_flat,
 };
 use concorde_check::session::{Provider, Session};
 use concorde_codegen::ir::{Caps, ModuleBuf};
@@ -159,11 +160,21 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let defs = body_defs(f, sw, &linked);
         (linked, defs)
     };
-    let (tables, bodies) =
-        prepare_world_early(&world, &dump, &strips, cfg.threads, || world.body_paths(), &early, pick);
-    if let Some(b) = bodies? {
-        world.bodies = Some(b);
-    }
+    // Every body's paths are still being made on the GPU (`World::body_paths`, queued behind collect in the front):
+    // the tables and body preparation go ahead without them, and the records are waited for where preparation puts them
+    // onto the flat bodies (`prepare_world_tables`, `prepare_flat`, then `resolve_flat`). `CONCORDE_RECORDS_LATE=0`
+    // waits for them here, beside the tables.
+    let records_late = std::env::var_os("CONCORDE_RECORDS_LATE").is_none_or(|v| v != "0");
+    let mut tables = if records_late {
+        prepare_world_tables(&world, &dump, &strips, cfg.threads, &early, pick)
+    } else {
+        let (tables, bodies) =
+            prepare_world_early(&world, &dump, &strips, cfg.threads, || world.body_paths(), &early, pick);
+        if let Some(b) = bodies? {
+            world.bodies = Some(b);
+        }
+        tables
+    };
     drop(span_w);
     let span_s = trace::span("tables: BodySrc");
     let mut src = BodySrc::with_items(&world, Some(items))?;
@@ -188,6 +199,33 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
 
     // Parse, expand, flatten, resolve: one batch.
     let t = Instant::now();
+    let span_prep = trace::span("bodies prep");
+    let flat = {
+        let refs = WorldRefs {
+            corpus: &world.corpus,
+            resolved: &world.resolved,
+            ctx: &world.ctx,
+            bodies: world.bodies.as_ref(),
+            merged_old: &world.merged_old,
+        };
+        prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
+    };
+    if records_late {
+        let span = trace::span("bodies prep: wait for every body's paths");
+        if let Some(b) = world.body_paths()? {
+            world.bodies = Some(b);
+        }
+        drop(span);
+        // The records indexed by leaf on a thread of their own while this one adds the block traits.
+        let (br, old) = (world.bodies.as_ref(), &world.merged_old);
+        std::thread::scope(|s| {
+            let ix = s.spawn(|| br.map(|b| concorde_check::prep::records::leaf_index(b, old)));
+            tables.add_body_records(&dump, sw, br);
+            if let Some(ix) = ix.join().expect("leaf index thread") {
+                src.leaf_rec = ix;
+            }
+        });
+    }
     let refs = WorldRefs {
         corpus: &world.corpus,
         resolved: &world.resolved,
@@ -204,9 +242,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     // the facts only), checked after it, evaluated by lowering.
     let mut sig = None;
     let (batch, checked, env_ms) = {
-        let span = trace::span("bodies prep");
-        let mut batch = prepare_batch(&mut world.ex, &refs, &dump, &mut src, facts, sw, defs, cfg.threads);
-        drop(span);
+        let mut batch = flat.and_then(|f| resolve_flat(f, &refs, &dump, &src, facts, sw, cfg.threads));
+        drop(span_prep);
         let mut checked = None;
         // The bodies are prepared: the CPU check starts here, unless the table must go in first.
         if let Ok(b) = batch.as_mut()

@@ -757,6 +757,64 @@ What is left in the front, by size (from the traces):
   4-7 ms before collect: a faster chain makes it the front's end.
 - Load (18 ms on 12 threads, CPU) and item round 0 (15 ms, the GPU busy with the early batch) did not change.
 
+## The front, ninth round (2026-12-12)
+
+Measured as in the eighth round (interleaved medians; load 6-14 from other agents, other processes using the GPU 37-95%,
+and in some sets another agent holding the GPU lock for about 230 ms of every run, which inflates the fronts but not the
+stages after them).
+
+**Every body's paths waited for where they are used** (`prepare_world_tables`, `prepare_flat` / `resolve_flat`,
+`Tables::add_body_records`; `CONCORDE_RECORDS_LATE=0` turns it off). The tables and body preparation need the records
+only for the traits of block `use`s and for the last step of preparation; the driver now waits for them between the
+flattening and that step. The bodies' GPU pass (15-21 ms) now ends about 10 ms before it is waited for, so it is off
+the critical path for std hello (the body resolver's kernel redesign, item 3 of this round's list, would gain nothing
+here until body preparation gets faster). Taking the bodies flattened ahead, then on the critical path, went 9.2 -> 5.2
+ms (an Fx map and one vector), and the records' leaf index is built beside the block traits (2.2-2.9 -> 1.5 ms). Tables
+19.5 -> 8.7 ms, build total 251.2 -> 244.5 (11 runs, load 7-8).
+
+**Resolver reserve** (`concorde_resolve::reserve`): its 38 limit-sized tables made for an upper bound and made
+resident right before the splice: the resolver's first command buffer waits 0.7-0.9 ms for the GPU instead of 1.9-2.0,
+for 0.35-0.65 ms of allocation before the splice; resolve + header paths + collect 21.6 -> 20.6 ms (11 runs, load 13).
+
+**Staging's derived bodies** (3.5 ms of 4-4.8): each text's symbols listed and looked up on the pool, the serial pass
+only adds texts and new symbols; the lexer on up to 16 threads.
+
+All of this round against 07e484f, 15 interleaved runs at load 6.2-6.4 with no other GPU lock holder: build total
+235.7 -> 227.1 ms, front 114.1 -> 112.1, tables 18.1 -> 8.6, bodies prep 14.0 -> 14.4 (it now holds the wait), resolve
++ header paths + collect 19.9 -> 18.3, type check 35.5 -> 38.5 (it starts earlier, beside more of the param env
+table's workers). A set of 15 with another agent holding the GPU lock: tables 18.4 -> 8.2, build total 478.4 -> 472.6.
+Same executable, CONCORDE_BODY_HASH hashes and front digests; gates green (M1 30/30, M2 18/18, M3 9/9, oracle 10682 /
+99.19% / 420, digest b2edfc6552e09ce2).
+
+**The deferred and derived bodies' parse during the item rounds** (item 4), measured, not built. The first body
+round's late pieces are 758k tokens in 23,283 pieces: 321k of deferred template bodies (13,487 pieces, 15,529 of the
+16,890 deferred bodies exist after item round 0), 320k of derived bodies (2,995) and 117k of plain copies; the early
+batch covers 29,853 pieces. Parsing the first two kinds on the GPU during item rounds 1.. (6.6 ms, GPU idle) would
+leave about 117k late tokens (the late parse 9.5 -> about 3 ms), but planning the deferred bodies and generating and
+lexing the derived ones then happens between item rounds (+5 ms on the driver thread: the expander is appended to by
+the rounds, so it cannot run beside them), and it only pays (about -5 ms) if staging takes those plans and rows over
+instead of making them again, and if the early tokens are checked against the staged ones before their nodes are taken.
+Not done this round.
+
+**`macro_rules!` on the GPU** (concorde-expand's `match.metal`, `plan.metal`, `write.metal`, `frag*.metal`,
+`tables.metal`: one thread per invocation matching (a lockstep NFA over glued tokens), transcribing to a plan, then one
+thread per plan op writing tokens; line-by-line ports of `matcher.rs`, `plan.rs`, `bindings.rs`, `frag/*.rs`, checked by
+`tests/gpu_vs_cpu.rs`). They are not on the default path: the front calls `Expander::round` / `run` without a backend,
+and since b46cd9b `GpuExpander::new` refuses to start without `CONCORDE_GPU_UNBOUNDED=1` (`exp_match` has no fuel,
+`exp_plan` budgets 2^24 steps per job), so they were not run here. What they would replace, measured on the CPU (every
+`plan_jobs` call of a std hello build, item rounds and body rounds): 13,624 invocations in 99 dependent waves, 3.9 ms of
+wall and 20.9 ms of CPU summed. The waves are short and serial: the first holds 1,031 jobs (0.66 ms wall, 10.1 ms CPU,
+the longest job 645 us for a 2,945-token argument), the next three 1,921 / 818 / 252 jobs (0.31 / 0.17 / 0.11 ms), the
+body rounds' first 3,511 / 1,572 / 1,764 jobs (0.30 / 0.20 / 0.15 ms), and 80 of the 99 waves have under 70 jobs and
+under 0.1 ms. On the GPU each wave pays a command buffer round trip (0.2 ms at least, about 1 ms with fresh buffers) and
+a one-thread-per-job interpreter runs about 100 times slower per step than a CPU core (the branchy model: 500 ns per
+step, against 3-5 ns per matcher step on the CPU), so the first wave's longest job alone would take tens of ms and the
+typical wave's 5-30 us job 0.5-3 ms: well over the CPU's 3.9 ms in all. It does not win at this granularity, and the
+rest of item expansion (parse of the outputs, derives, builtins, the serial merges) is not wide either: the CPU parser
+does round 0's 1.4M output tokens in 4.5 ms on 12 cores, where the GPU parser, bound by its longest units, took 16 ms
+for the early batch's bodies. What could fill the idle GPU in the front's CPU time is wide, wave-free work: the splice
+(a tree re-numbering, 7-9 ms on 16 threads) and the bodies' late parse, not the expander's interpreters.
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

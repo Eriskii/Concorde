@@ -10,10 +10,10 @@
 //! releases it, then runs the program and compares while the next worker builds. Reference results come from the
 //! oracle cache (computed in the worker when missing, beside the builds).
 //!
-//! What Concorde cannot attempt is skipped and counted by reason, never dropped: aux crates and proc macros,
-//! unwinding (`needs-unwind`, `catch_unwind`), C libraries other than libSystem, the libtest harness (`--test`),
-//! optimized builds (no debug assertions or overflow checks), and flags that change behavior in ways the driver has no
-//! option for. Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,
+//! What Concorde cannot attempt is skipped and counted by reason, never dropped: aux crates and proc macros, C
+//! libraries other than libSystem, the libtest harness (`--test`), optimized builds (no debug assertions or overflow
+//! checks), the abort panic strategy (`-C panic=abort`), and flags that change behavior in ways the driver has no
+//! option for. Unwinding (`needs-unwind`, `catch_unwind`) is attempted since phase 2 (`docs/LOWER.md`, "Panics"). Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,
 //! debug info, lints, the next solver, ...) are ignored.
 //!
 //! Before every build the GPU tripwire (`$TMPDIR/concorde-gpu.tripped`, docs/ARCHITECTURE.md "GPU safety") is checked;
@@ -185,16 +185,10 @@ fn mentions(src: &str, word: &str) -> bool {
 }
 
 /// Cases whose `concorde build` set off the GPU watchdog (`docs/LOWER.md`, M4): never built again by a sweep until the
-/// cause is found and fixed, since retrying stacks runaway kernels (`docs/ARCHITECTURE.md`, "GPU safety").
-const GPU_TRIPPED: &[&str] = &[
-    // 2026-12-10 23:26:37, build 5.2 s: a GPU wait over CONCORDE_GPU_ABORT_MS. The file's novelty is `box` field
-    // patterns in shorthand form (`E::StructVar { box boxed }`).
-    "tests/ui/pattern/match-struct-var-having-boxed-field.rs",
-    // 2026-12-11 06:58, build 5.2 s (a rerun of the failing cases): a GPU wait over CONCORDE_GPU_ABORT_MS. Range
-    // patterns with `...` and paths as bounds (`NUM1 ... m::NUM2`, `::NUM1 ... ::m::NUM2`, edition 2015); in the
-    // baseline its build failed after 199 ms without an error line.
-    "tests/ui/binding/pat-ranges.rs",
-];
+/// cause is found and fixed, since retrying stacks runaway kernels (`docs/ARCHITECTURE.md`, "GPU safety"). Empty
+/// since 2026-12-12: the two cases that tripped the 5 s wait-abort (`pattern/match-struct-var-having-boxed-field.rs`,
+/// `binding/pat-ranges.rs`) built alone without a trip (0.39 s and 0.09 s), once every command buffer was bounded.
+const GPU_TRIPPED: &[&str] = &[];
 
 /// C libraries every Concorde executable links anyway (libSystem holds them).
 const SYSTEM_LIBS: &[&str] = &["c", "System", "m", "dl", "pthread", "util", "resolv"];
@@ -239,8 +233,6 @@ const C_IGNORED: &[&str] = &[
     "target-cpu",
     "target-feature",
     "unsafe-allow-abi-mismatch",
-    // Concorde's panics abort (phase 1), which is what `panic=abort` asks for; `panic=unwind` is the default.
-    "panic",
 ];
 
 /// Unstable (`-Z`) options without an effect on a correct program's behavior here.
@@ -288,12 +280,6 @@ pub fn plan(case: &TestCase, o: &Options, src: &str) -> Result<Vec<String>, Stri
     if case.has_aux() {
         return Err(if case.proc_macro.is_empty() { "aux crate" } else { "proc macro" }.into());
     }
-    if case.conditions.iter().any(|c| c == "needs-unwind") {
-        return Err("needs unwinding (needs-unwind)".into());
-    }
-    if mentions(src, "catch_unwind") || mentions(src, "resume_unwind") {
-        return Err("needs unwinding (catch_unwind)".into());
-    }
     if let Some(lib) = foreign_lib(src) {
         return Err(format!("links a C library ({lib})"));
     }
@@ -340,6 +326,9 @@ pub fn plan(case: &TestCase, o: &Options, src: &str) -> Result<Vec<String>, Stri
                 "opt-level" => opt0 = val.as_deref() == Some("0"),
                 "debug-assertions" => dbg = Some(yes(val.as_deref())),
                 "overflow-checks" => ovf = Some(yes(val.as_deref())),
+                // Unwinding is the default and what Concorde does for a std program; the abort strategy has no driver
+                // option. A `no_std` program has no unwinder either way (its panic handler decides).
+                "panic" if val.as_deref() == Some("unwind") || src.contains("#![no_std]") => {}
                 n if C_IGNORED.contains(&n) => {}
                 n => return Err(format!("flag: -C {n}")),
             }
@@ -759,10 +748,9 @@ mod tests {
         assert!(plan_of(&["-Copt-level=0"], "").is_ok());
         assert_eq!(plan_of(&["--test"], "").unwrap_err(), "flag: --test (libtest harness)");
         assert_eq!(plan_of(&["-Zfmt-debug=none"], "").unwrap_err(), "flag: -Z fmt-debug");
-        assert!(plan_of(&[], "use std::panic::catch_unwind;").is_err());
-        let mut c = case(&[], &[]);
-        c.path = GPU_TRIPPED[0].into();
-        assert!(plan(&c, &Options::from_case(&c, Path::new("/r"), Path::new("/o")), "").unwrap_err().contains("GPU"));
+        assert!(plan_of(&[], "use std::panic::catch_unwind;").is_ok());
+        assert!(plan_of(&["-C", "panic=unwind"], "").is_ok());
+        assert_eq!(plan_of(&["-C", "panic=abort"], "").unwrap_err(), "flag: -C panic");
         assert!(plan_of(&[], "#[link(name = \"rust_test_helpers\", kind = \"static\")]").is_err());
         assert!(plan_of(&[], "#[link(name = \"c\")]").is_ok());
         assert!(
@@ -771,7 +759,7 @@ mod tests {
                 &Options::from_case(&case(&[], &[]), Path::new("/"), Path::new("/")),
                 ""
             )
-            .is_err()
+            .is_ok()
         );
     }
 

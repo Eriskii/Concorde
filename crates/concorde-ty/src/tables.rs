@@ -60,7 +60,11 @@ impl Limits {
 /// Timings and round counts of a lowering run.
 #[derive(Clone, Debug, Default)]
 pub struct LowerStats {
+    /// GPU time of each command buffer, in commit order.
     pub gpu_ms: Vec<f64>,
+    /// Worst case of each command buffer (`fuel::buffer_ms`), in commit order.
+    pub bound_ms: Vec<f64>,
+    /// Time since the first command buffer was committed, after each batch of rounds.
     pub wall_ms: Vec<f64>,
     pub rounds: usize,
     pub retries: usize,

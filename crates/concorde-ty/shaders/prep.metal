@@ -8,7 +8,7 @@
 // ---- classification ----------------------------------------------------------------------------------------------
 
 // The lowering op of arena node n, or 0 if it is not a W node.
-inline uint w_op(device const uint* head, device const uint* parent, device const uint* size, uint n, device atomic_uint* fu) {
+inline uint w_op(device const uint* head, device const uint* parent, device const uint* size, uint n, thread TyFuel* fu) {
     uint h = head[n];
     switch (kind_of(h)) {
         case K_TY_PATH: {
@@ -63,10 +63,12 @@ kernel void ty_classify(
     device uint* pflag        [[buffer(5)]],
     device uint* oflag        [[buffer(6)]],
     constant PrepParams& p    [[buffer(7)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes) return;
+    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_classify, TY_CAP_ty_classify);
+    thread TyFuel* fu = &tf;
     uint k = kind_of(head[i]);
     bool maybe = is_ty_kind(k) || k == K_ARRAY_LEN || k == K_CONST_ARG || k == K_PARAMS || k == K_SELF_PARAM ||
                  k == K_TYPE_PARAM || k == K_CONST_PARAM || is_owner_kind(k) || k == K_TRAIT_BOUND || k == K_PATH_SEG;
@@ -85,10 +87,12 @@ kernel void ty_wscatter(
     device uint* wpos         [[buffer(4)]],
     device uint4* wrec        [[buffer(5)]],
     constant uint& n          [[buffer(6)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n) return;
+    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_wscatter, TY_CAP_ty_wscatter);
+    thread TyFuel* fu = &tf;
     uint node = wlist[w];
     wpos[node] = w;
     wrec[w] = uint4(node, 0u, 0u, w_op(head, parent, size, node, fu));
@@ -116,10 +120,12 @@ kernel void ty_gen_info(
     device uint4* ginfo       [[buffer(3)]],
     device uint* pidx         [[buffer(4)]],
     constant PrepParams& p    [[buffer(5)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes) return;
+    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_gen_info, TY_CAP_ty_gen_info);
+    thread TyFuel* fu = &tf;
     uint k = kind_of(head[i]);
     pidx[i] = NONE;
     if (is_owner_kind(k)) {

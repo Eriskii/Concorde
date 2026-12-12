@@ -28,7 +28,7 @@ inline uint digit_value(uchar ch) {
 }
 
 // Value of an integer literal token (digits, `_`, base prefix, suffix), as 64 bits.
-inline ulong int_literal(device const uchar* src, uint lo, uint hi, device atomic_uint* fu) {
+inline ulong int_literal(device const uchar* src, uint lo, uint hi, thread TyFuel* fu) {
     uint i = lo;
     uint base = 10u;
     if (hi - lo > 2u && src[lo] == '0') {
@@ -51,7 +51,7 @@ inline ulong int_literal(device const uchar* src, uint lo, uint hi, device atomi
 
 inline uint4 const_leaf(
     device const uchar* tkind, device const uint* taux, device const uint* tlo_b, device const uint* thi_b,
-    device const uchar* src, uint lo, uint hi, device atomic_uint* fu
+    device const uchar* src, uint lo, uint hi, thread TyFuel* fu
 ) {
     // Strip one pair of braces: `{ N }`.
     if (hi - lo >= 2u && tkind[lo] == 17u && tkind[hi - 1u] == 18u) { lo++; hi--; }
@@ -78,7 +78,7 @@ inline uint4 const_leaf(
 inline uint sig_header(
     device const uint* head, device const uint* parent, device const uint* size, device const uint* payload,
     device const uint* tlo_b, device const uint* thi_b, device const uchar* src, uint holder, bool is_item,
-    device atomic_uint* fu
+    thread TyFuel* fu
 ) {
     uint fl = flags_of(head[holder]);
     uint hdr = 0u;
@@ -123,10 +123,12 @@ kernel void ty_leaf_info(
     device uint4* wleaf      [[buffer(12)]],
     constant uint& n         [[buffer(13)]],
     device const uint* abits [[buffer(14)]],
-    device atomic_uint* fu   [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint w [[thread_position_in_grid]]
 ) {
-    if (w >= n) return;
+    if (w >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_leaf_info, TY_CAP_ty_leaf_info);
+    thread TyFuel* fu = &tf;
     uint4 r = wrec[w];
     uint node = r.x;
     uint4 leaf = uint4(0u, 0u, 0u, 0u);

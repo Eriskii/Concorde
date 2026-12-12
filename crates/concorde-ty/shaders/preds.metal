@@ -291,10 +291,12 @@ kernel void ty_pred_flag(
     device const uint* dead   [[buffer(3)]],
     device uint* flag         [[buffer(4)]],
     constant PrepParams& p    [[buffer(5)]],
-    device atomic_uint* fu    [[buffer(30)]],
+    device atomic_uint* fu_buf [[buffer(30)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i >= p.n_nodes) return;
+    if (i >= p.n_nodes || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_pred_flag, TY_CAP_ty_pred_flag);
+    thread TyFuel* fu = &tf;
     uint k = kind_of(head[i]);
     bool src = false;
     if (k == K_TRAIT_BOUND) {
@@ -322,7 +324,7 @@ kernel void ty_pred_flag(
     device const uint4* ents [[buffer(16)]], device const uint* wk [[buffer(17)]], \
     device const uint* lang [[buffer(18)]], device const uint* pout [[buffer(19)]], \
     device const uint* gident [[buffer(20)]], device const uint* dof [[buffer(21)]], \
-    device const uint* slist [[buffer(22)]], device atomic_uint* fu [[buffer(30)]]
+    device const uint* slist [[buffer(22)]], device atomic_uint* fu_buf [[buffer(30)]]
 
 kernel void ty_pred_count(
     PRED_BINDINGS,
@@ -330,7 +332,9 @@ kernel void ty_pred_count(
     constant uint& n    [[buffer(24)]],
     uint q [[thread_position_in_grid]]
 ) {
-    if (q >= n) return;
+    if (q >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_pred_count, TY_CAP_ty_pred_count);
+    thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
               lang, pout, gident, dof};
     Rows r = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, false, 0u};
@@ -349,7 +353,9 @@ kernel void ty_pred_emit(
     constant uint& n        [[buffer(29)]],
     uint q [[thread_position_in_grid]]
 ) {
-    if (q >= n) return;
+    if (q >= n || !ty_fuel_alive(fu_buf)) return;
+    TyFuel tf = ty_fuel_begin(fu_buf, TY_K_ty_pred_emit, TY_CAP_ty_pred_emit);
+    thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
               lang, pout, gident, dof};
     Rows r = {r0, r1, lreq, lsc, treq, poff[q], 0u, true, sbc.y};

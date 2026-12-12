@@ -89,8 +89,8 @@ non-negotiable.
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,
     and two builds are byte-identical.
-  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12, after body-local check results): 10,684 compared,
-    99.27% exact, 401 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
+  - **Type checker against the oracle**, when you touch front, check or ty. Baseline (2026-12-12, after body-local
+    check results): 10,684 compared, 99.27% exact, 401 semantic. These must not get worse. The dumps live in `target/oracle/check-*` of the main
     checkout (`crates/concorde-oracle/mkstd.sh --check` rebuilds them in seconds):
     ```
     O=/Users/eris/Documents/Programming/Projects/Concorde/target/oracle
@@ -99,6 +99,9 @@ non-negotiable.
     ```
   - **Front outputs**, when you touch the front: `cargo run --release -p concorde-front --example front_timing --
     --bodies --digest` prints the same hashes before and after unless the change is meant to alter them (say so).
+  - **Flat lowering** (`CONCORDE_FLAT=check`, gates.sh's `flat:` line), when you touch concorde-lower: every function
+    the flat path walks must equal the lowerer's ("0 different"; after the merges of 2026-12-12, 179 differ until agent
+    gpulower fixes them).
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

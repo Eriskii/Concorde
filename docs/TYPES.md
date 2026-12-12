@@ -546,6 +546,12 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    `#[unstable(feature = ..)]` that the calling crate's `#![feature(..)]` lists do not enable is taken only when no
    stable candidate fits (core's `u32::widen` against libm's `HInt::widen`).
 
+44. **Alias-bound candidates** (`solve_cpu/assemble.rs`, `alias_bound_holds`, `alias_bound_proj`): a trait goal on a
+   projection `<X as Tr>::A` holds by the bounds `A` is declared with (elaborated), when no where-clause applies (a
+   candidate without nested obligations: `<T as DiscriminantKind>::Discriminant: Hash`); a projection selected that
+   way takes the bound's binding or a supertrait's (`type D: DInt<H = Self>`, `Int: BitAnd<Output = Self>`), else it
+   is rigid.
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

@@ -36,6 +36,21 @@ use std::time::Instant;
 /// `None` if building it failed.
 pub type EnvLater = OnceLock<Option<(Tcx, crate::gpu::env::EnvTable)>>;
 
+/// Work for the import thread on the interner the results are in, at a fixed point of the import (after the middle
+/// chunk's, so the interner's ids do not depend on timing), while it has time to spare (the driver's signature consts'
+/// check): the interner, and the env table the workers read when it is not installed in the world.
+pub type AfterImport<'w> = dyn Fn(&mut Tcx, Option<concorde_ty::solve_cpu::EnvTable<'w>>) + Sync + 'w;
+
+/// Runs `after` (if any) on `dst`; returns how many type and list words it added.
+fn after_import<'w>(after: Option<&AfterImport<'w>>, dst: &mut Tcx, later: Option<&'w EnvLater>) -> usize {
+    let Some(a) = after else { return 0 };
+    let _span = concorde_cpu::trace::span("check: work after the middle chunk's import");
+    let n0 = dst.ents.len() + dst.pool.len();
+    let table = later.and_then(|l| l.get()).and_then(|x| x.as_ref()).map(|(_, t)| t.view());
+    a(dst, table);
+    dst.ents.len() + dst.pool.len() - n0
+}
+
 /// The results as lowering's session takes them (`Session::fill_shared`): each in an `Arc`, in body order, by def, and
 /// the closures' owners.
 #[derive(Default)]
@@ -254,7 +269,7 @@ pub fn run_typed_beside<'w>(
     max_bodies: usize,
     later: Option<&'w EnvLater>,
 ) -> (TypedRun, Tcx) {
-    let (mut r, sh, dst) = run_typed_shared(f, w, tcx, bodies, threads, max_nodes, max_bodies, later);
+    let (mut r, sh, dst) = run_typed_shared(f, w, tcx, bodies, threads, max_nodes, max_bodies, later, None);
     let Shared { ordered, by_def, closures } = sh;
     drop((by_def, closures));
     r.typed = ordered.into_iter().map(|a| Arc::try_unwrap(a).unwrap_or_else(|_| unreachable!("one owner"))).collect();
@@ -263,7 +278,8 @@ pub fn run_typed_beside<'w>(
 
 /// `run_typed_beside` with the results as lowering's session takes them (`Shared`; `TypedRun::typed` is left empty):
 /// each chunk is rewritten into the destination's ids, its bodies moved in and its results put in `Arc`s as soon as it
-/// is imported (`Finish`), so little is left after the last chunk.
+/// is imported (`Finish`), so little is left after the last chunk. `after` runs on the interner after the middle
+/// chunk's import (`AfterImport`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_typed_shared<'w>(
     f: &'w Facts,
@@ -274,6 +290,7 @@ pub fn run_typed_shared<'w>(
     max_nodes: usize,
     max_bodies: usize,
     later: Option<&'w EnvLater>,
+    after: Option<&AfterImport<'w>>,
 ) -> (TypedRun, Shared, Tcx) {
     let lang = Lang::new(f);
     // Chunks are runs of consecutive bodies.
@@ -398,6 +415,7 @@ pub fn run_typed_shared<'w>(
             };
             let n_before = dst.ents.len() + dst.pool.len();
             let mut imp = Import::new(&mut dst, base, w.defs.len() as u32);
+            let mut sig_words = 0;
             // The queue is closed however this loop ends (the workers then stop waiting for jobs).
             let close = Closer(fin);
             for c in 0..n_chunks {
@@ -428,18 +446,26 @@ pub fn run_typed_shared<'w>(
                 }
                 fin.push(job);
                 import_ms += t.elapsed().as_secs_f64() * 1e3;
+                drop(_span);
+                if c == n_chunks / 2 {
+                    sig_words = after_import(after, imp.dst, later);
+                }
+            }
+            if n_chunks == 0 {
+                sig_words = after_import(after, imp.dst, later);
             }
             drop(close);
             if check_ms == 0.0 {
                 check_ms = t0.elapsed().as_secs_f64() * 1e3;
             }
-            let new_types = dst.ents.len() + dst.pool.len() - n_before;
+            let new_types = dst.ents.len() + dst.pool.len() - n_before - sig_words;
             let shared = fin.drain();
             (dst, new_types, shared)
         })
     };
-    // Every body was moved into its result or freed (only empty ones are left).
-    drop(bodies);
+    // Every body was moved into its result or freed (only empty ones are left): what is left is dropped on a thread
+    // of its own (0.3 ms for std's 54k bodies, after the check's last chunk).
+    std::thread::spawn(move || drop(bodies));
     if crate::gpu::census::enabled() || crate::gpu::census::twin_enabled() {
         eprint!("[check] {}", crate::gpu::census::report());
     }

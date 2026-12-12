@@ -4,7 +4,8 @@
 
 use crate::bodies::{body_defs, is_const, linked_crates, non_generic};
 use crate::score::Score;
-use concorde_check::exec::{EnvLater, Shared, Verdict, run_typed_shared};
+use crate::sig::{SigBeside, SigGive};
+use concorde_check::exec::{AfterImport, EnvLater, Shared, Verdict, run_typed_shared};
 use concorde_check::prep::{
     BodySrc, Early, WorldRefs, dump_with_items, prepare_flat, prepare_sig_consts, prepare_world_early,
     prepare_world_tables, resolve_flat,
@@ -271,8 +272,11 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let facts = &tables.facts;
     let mut t_check = None;
     // Anonymous consts of signatures (`[u8; size_of::<Self>()]`): prepared beside the check (they need the expander and
-    // the facts only), checked after it, evaluated by lowering.
+    // the facts only), checked into the check's interner, evaluated by lowering. With the CPU check, the check's import
+    // thread checks them after its middle chunk's import, where it has time to spare (`SigBeside`); else after the
+    // check.
     let mut sig = None;
+    let beside = SigBeside::default();
     let (batch, checked, env_ms) = {
         let mut batch = flat.and_then(|f| resolve_flat(f, &refs, &dump, &src, facts, sw, cfg.threads));
         drop(span_prep);
@@ -290,11 +294,16 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
             // The check (with its import) runs on a thread of its own: the signature consts' preparation, which uses
             // the GPU, stays on this thread with the Metal context.
             let (later, inputs, threads) = (overlap.then_some(&*later), AdtInputs(&dump, sw), cfg.threads);
+            let after = |tcx: &mut concorde_ty::solve_cpu::Tcx, envs| beside.check(facts, sw, envs, tcx);
+            let after: &AfterImport<'_> = &after;
             let (tr, adts) = std::thread::scope(|scope| {
-                let h = scope.spawn(move || check_cpu(facts, inputs, tcx, bodies, threads, later));
+                let h = scope.spawn(move || check_cpu(facts, inputs, tcx, bodies, threads, later, Some(after)));
+                // (The import thread waits for the bodies: they are handed over however the preparation ends.)
+                let give = SigGive(&beside);
                 let span = trace::span("signature consts: prepare (beside the check)");
-                sig = Some(prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw));
+                let prepared = prepare_sig_consts(&mut world.ex, &refs, &dump, &mut src, facts, sw);
                 drop(span);
+                sig = Some(prepared.map(|b| give.hand(b)));
                 h.join().expect("type check thread")
             });
             drop(span);
@@ -401,7 +410,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                 }
                 None => {
                     let ((tr, shared, new), adts) =
-                        check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None);
+                        check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None, None);
                     let old = std::mem::replace(&mut p.tcx, new);
                     std::thread::spawn(move || drop(old));
                     (tr, shared, adts)
@@ -443,6 +452,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         crate::score::fail_list(&v, true);
     }
     let Shared { ordered, by_def, closures } = shared;
+    let sig_done = beside.take();
     fingerprint("type check", &p.tcx, &p.sworld, ordered.iter().map(|tb| &**tb));
     if let Ok(pat) = std::env::var("CONCORDE_SHOW") {
         show(&p.facts, &p.tcx, ordered.iter().map(|tb| &**tb), &tr.verdicts, &pat);
@@ -461,7 +471,17 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         }
     }?;
     let span = trace::span("signature consts: check");
-    let n_sig = sig.len();
+    // Checked during the check (`SigBeside`), else here.
+    let sig = match sig_done {
+        Some(done) => {
+            sess.put_sig_consts(done);
+            vec![]
+        }
+        // (The bodies the import thread did not take, if it had them.)
+        None if sig.is_empty() => beside.left().unwrap_or_default(),
+        None => sig,
+    };
+    let n_sig = sig.len() + sess.sig_consts.len();
     sess.check_sig_consts(&mut p.tcx, sig);
     fingerprint("signature consts", &p.tcx, &p.sworld, std::iter::empty());
     sc.stage(&format!("session, signature consts' check ({n_sig}; prepared beside the check) [cpu]"), ms(t));
@@ -493,8 +513,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let mx = ls.shard_ms.iter().copied().fold(0.0, f64::max);
         let mean = ls.shard_ms.iter().sum::<f64>() / ls.shard_ms.len().max(1) as f64;
         sc.notes.push(format!(
-            "lowering: {} shards on as many threads, no rounds: {} instances claimed, {} claims and {} root blocks taken \
-             from another shard; time lowering per shard largest {mx:.1} ms, mean {mean:.1} ms",
+            "lowering: {} shards on as many threads, no rounds: {} instances claimed, {} claims taken from another shard, \
+             roots in {} runs; time lowering per shard largest {mx:.1} ms, mean {mean:.1} ms",
             ls.shard_ms.len(),
             ls.claims[0],
             ls.claims[1],
@@ -629,13 +649,14 @@ fn fingerprint<'a>(
 /// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table built
 /// meanwhile on a thread of its own (from `inputs`: it needs only the dump and the solver world). Returns the check's results (shared,
 /// as the session takes them) and interner, and the ADT table with the time it took.
-fn check_cpu(
-    f: &concorde_check::facts::Facts,
-    inputs: AdtInputs<'_>,
-    tcx: &concorde_ty::solve_cpu::Tcx,
+fn check_cpu<'w>(
+    f: &'w concorde_check::facts::Facts,
+    inputs: AdtInputs<'w>,
+    tcx: &'w concorde_ty::solve_cpu::Tcx,
     bodies: Vec<concorde_check::ast::Body>,
     threads: usize,
-    later: Option<&EnvLater>,
+    later: Option<&'w EnvLater>,
+    after: Option<&AfterImport<'w>>,
 ) -> ((concorde_check::exec::TypedRun, Shared, concorde_ty::solve_cpu::Tcx), (concorde_layout::AdtTable, f64)) {
     let w = inputs.1;
     std::thread::scope(|scope| {
@@ -645,7 +666,7 @@ fn check_cpu(
             (inputs.build(), ms(t))
         });
         let (wn, wb) = wave_sizes();
-        let r = run_typed_shared(f, w, tcx, bodies, threads, wn, wb, later);
+        let r = run_typed_shared(f, w, tcx, bodies, threads, wn, wb, later, after);
         (r, adts.join().expect("ADT table thread"))
     })
 }

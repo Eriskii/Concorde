@@ -54,10 +54,11 @@ pub struct Cx<'a> {
     pub check_ms: f64,
     /// The `#[global_allocator]` static, once looked up.
     pub global_alloc: Option<Option<u32>>,
-    /// In a phase-B shard (`shards.rs`): the shard of every root (def -> shard index) and this shard's index. Another
-    /// shard's root is declared here but not lowered (`ext_funcs`); the merge sends its references to the owner's copy.
-    pub owners: Option<(&'a FxMap<u32, u32>, u32)>,
-    /// Functions declared for roots another shard owns, in id order.
+    /// In a phase-B shard (`shards.rs`): the roots and this shard's index. A root is only declared where it is
+    /// referenced (`ext_funcs`; it is lowered from the shared queue of root blocks, by whichever shard takes it), and
+    /// the merge sends references to the copy that was lowered.
+    pub owners: Option<(&'a RootIndex, u32)>,
+    /// Functions declared for roots, in id order.
     pub ext_funcs: Vec<FuncId>,
     /// In a shard of the rounds (`shards.rs`): instances first referenced here, declared but not queued; the next round
     /// deals each to one shard.
@@ -72,23 +73,43 @@ pub struct Cx<'a> {
     pub cur_fn: u32,
 }
 
+/// The roots of sharded lowering by def (`(def, index in the roots)`, by def): whether a def is a root, and which.
+pub struct RootIndex(Vec<(u32, u32)>);
+
+impl RootIndex {
+    /// The index of `roots` by def.
+    pub fn of(roots: &[u32]) -> RootIndex {
+        let mut v: Vec<(u32, u32)> = roots.iter().enumerate().map(|(i, &d)| (d, i as u32)).collect();
+        if !v.is_sorted_by_key(|x| x.0) {
+            v.sort_unstable_by_key(|x| x.0);
+        }
+        RootIndex(v)
+    }
+
+    /// The index of the root `def`, if it is one.
+    pub fn get(&self, def: u32) -> Option<u32> {
+        self.0.binary_search_by_key(&def, |x| x.0).ok().map(|i| self.0[i].1)
+    }
+}
+
 impl<'a> Cx<'a> {
-    /// The function id of instance `key`, declaring it and queueing it for lowering the first time (unless it is a
-    /// root another shard owns: see `owners`).
+    /// The function id of instance `key`, declaring it and queueing it for lowering the first time (in a shard: unless
+    /// it is a root, see `owners`).
     pub fn func_id(&mut self, m: &mut ModuleBuf, key: Key) -> FuncId {
         if let Some(&f) = self.fids.get(&key) {
             self.log_func(f);
             return f;
         }
         let id = m.declare_func();
-        let root = key.kind == crate::inst::kind::ITEM && key.args.is_empty();
-        let owner = self.owners.and_then(|(o, me)| Some((*o.get(&key.def).filter(|_| root)?, me)));
+        let root = key.kind == crate::inst::kind::ITEM
+            && key.args.is_empty()
+            && self.owners.is_some_and(|(o, _)| o.get(key.def).is_some());
         self.fids.insert(key.clone(), id);
-        match (owner, self.deferred.as_mut()) {
-            (Some((s, me)), _) if s != me => self.ext_funcs.push(id),
-            // Not a root: in a shard of the rounds, the next round deals it (`owners` is set aside meanwhile during
-            // const evaluation, which lowers what it runs itself).
-            (None, Some(d)) if self.owners.is_some() => d.push((id, key)),
+        match self.deferred.as_mut() {
+            _ if root => self.ext_funcs.push(id),
+            // Not a root: in a shard, it is claimed (`shards/claim.rs`; `owners` is set aside meanwhile during const
+            // evaluation, which lowers what it runs itself).
+            Some(d) if self.owners.is_some() => d.push((id, key)),
             _ => self.queue.push(key),
         }
         self.log_func(id);

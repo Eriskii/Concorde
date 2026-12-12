@@ -39,16 +39,18 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    program links is a root, and the generic instances, closures, drop glue and shims they need are lowered too, each
    function exactly once. Each shard copies the starting state (`main` and the `#[panic_handler]` declared, nothing
    lowered: instance table, interner; the ADT table is shared) and the module, and runs on a thread of its own until
-   no work is left anywhere. The roots are cut into blocks of 64 consecutive roots dealt to the shards by typed-node
-   weight, queued on each shard in blocks of 16 (shard 0 also takes the starting worklist). A root is only declared
-   where it is referenced; it is lowered from its block. An instance is claimed by the first shard to need it, in a
+   no work is left anywhere (the threads are started in a tree, four from the driver's thread). The roots are one
+   queue in root order that all shards take runs of consecutive roots from: each run a 32nd of what is left (at least
+   16 roots), so the first runs are long (related roots together) and the last short (the shards end together); shard 0
+   also takes the starting worklist. A root is only declared where it is referenced; it is lowered from its run. An
+   instance is claimed by the first shard to need it, in a
    set all shards share, keyed by canonical form (`canon.rs`: interner ids of the shared prefix as they are, what a
    shard added spelled out field by field); the claiming shard queues it on its own deque and every other shard only
-   declares it. A shard takes its own claims last first (it lowered their callers last: its caches are warm), then its
-   next root block; with none left it takes another shard's last root block, else another's oldest claim, reading the
-   key back into its own interner (`canon::decanon`). Nothing waits for a round to end: an idle shard sleeps until work
+   declares it. A shard takes its own claims last first (it lowered their callers last: its caches are warm), then the
+   next run of roots; with none left it takes another shard's oldest claim, reading the key back into its own interner
+   (`canon::decanon`). Nothing waits for a round to end: an idle shard sleeps until work
    is queued, and the work ends when no shard works and nothing is queued (a count of tokens, `claim.rs`). Std hello:
-   21.7k instances claimed, about 700 claims and 300 root blocks taken from another shard, no function lowered twice
+   21.7k instances claimed, about 700 claims taken from another shard, no function lowered twice
    (the rounds before lowered 730 twice). An instance without a canonical form is lowered by each shard that needs it
    (none in std since `FnOnce` shims have forms).
 

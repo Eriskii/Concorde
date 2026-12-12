@@ -67,11 +67,10 @@ impl Shard<'_> {
         let mut ident = vec![Ident::Local; m.n_funcs - base.funcs];
         let (mut names, mut decl) = (vec![], vec![]);
         for (k, f) in cx.fids.iter().filter(|(_, f)| f.0 as usize >= base.funcs) {
-            let root =
-                (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(&k.def))).flatten();
+            let root = (k.kind == kind::ITEM && k.args.is_empty()).then(|| owners.and_then(|o| o.get(k.def))).flatten();
             let id = match (self.of.get(&f.0), root) {
                 (Some(&g), _) => Ident::Claim(g),
-                (None, Some(&i)) => Ident::Root(i),
+                (None, Some(i)) => Ident::Root(i),
                 (None, None) => Ident::Local,
             };
             ident[f.0 as usize - base.funcs] = id;
@@ -95,7 +94,7 @@ impl Shard<'_> {
         if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
             eprintln!(
                 "[shard {}] lowered {} functions ({} ops, {} stubs, {} panics, {} without a canonical form) in {:.1} ms; \
-                 claimed {}, took {} claims and {} root blocks from other shards",
+                 claimed {}, took {} claims from other shards and {} runs of roots",
                 self.index,
                 st.spans.len(),
                 m.n_ops - base.ops,
@@ -287,7 +286,7 @@ pub(super) fn merged(
     if std::env::var_os("CONCORDE_LOWER_TRACE").is_some() {
         eprintln!(
             "[shards] {} shards: work done {t_work:.1} ms, merged {t_merge:.1} ms, replayed {t_reach:.1} ms; {} claims, \
-             {} taken from other shards, {} root blocks taken",
+             {} taken from other shards, {} runs of roots",
             st.shard_ms.len(),
             st.claims[0],
             st.claims[1],
@@ -296,6 +295,12 @@ pub(super) fn merged(
     }
     // The shards' modules are merged and their contexts done: what is big of them is freed on a thread of its own
     // (`CONCORDE_LOWER_FREE_DEAD=0` leaves it to the exit).
+    // The entry wrapper is built next on this context, whose const evaluator has not run yet: it takes a shard's
+    // scratch (modules and stacks already faulted in) instead of making its own (about 0.5 ms of page faults).
+
+    if let Some(g) = graves.iter_mut().find(|g| !g.ceval.is_empty()) {
+        cx.ceval = std::mem::take(&mut g.ceval);
+    }
     let dead = Dead(graves, apps, logs, spans, pool, claim_order, bm);
     if std::env::var_os("CONCORDE_LOWER_FREE_DEAD").is_none_or(|v| v != "0") {
         std::thread::spawn(move || {

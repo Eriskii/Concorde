@@ -4,9 +4,11 @@
 //! form (`canon.rs`), each with its index (`Claims`). The claiming shard queues it on its own deque; every other shard
 //! that needs it only declares it (the merge sends its references to the copy that was lowered, by claim index). A shard
 //! takes its own claims last first (the instance it asked for last is the one whose caller it lowered last: warm), then
-//! its next root block; with none left it takes another shard's last root block, else another's oldest claim (the
-//! instance's key read back from its canonical form). Nothing waits for anything else to finish: a shard that finds no
-//! work anywhere sleeps until some is queued, and the work is done when no shard is working and nothing is queued.
+//! the next run of consecutive roots from a queue all shards share (in root order; long runs first, so related roots
+//! stay together, then shorter ones, so the shards end together); with none left it takes another
+//! shard's oldest claim (the instance's key read back from its canonical form). Nothing waits for anything else to
+//! finish: a shard that finds no work anywhere sleeps until some is queued, and the work is done when no shard is
+//! working and nothing is queued.
 //!
 //! Termination: `work` counts tokens, one per queued item and one per shard at work. A shard queues items while it
 //! holds its token, takes an item's token when it takes the item, and gives its own token back when it finds no work;
@@ -15,8 +17,8 @@
 use super::*;
 use crate::canon::{canon_key, decanon};
 
-/// Roots per block the shards' roots are queued in (`CONCORDE_LOWER_CLAIM_BLOCK` overrides): small enough to even out
-/// the end, large enough that consecutive roots (which share types) stay together.
+/// The shortest run of the shared root queue (`CONCORDE_LOWER_BLOCK` overrides): small enough to even out the end,
+/// large enough that consecutive roots (which share types) stay together.
 const ROOT_BLOCK: usize = 16;
 
 /// The instances claimed: each one's canonical form, by claim index (found by hash).
@@ -35,10 +37,12 @@ impl Claims {
 /// A shard's claims not yet taken: claim index and canonical form of each, oldest first.
 type Claimed = VecDeque<(u32, Vec<u32>)>;
 
-/// The shared work: per shard, its root blocks and its claims not yet taken; the claims; tokens of work left, items
-/// queued, and the idle shards' wait.
+/// The shared work: the roots (in blocks, the next one to take), per shard its claims not yet taken; the claims;
+/// tokens of work left, items queued, and the idle shards' wait.
 pub(super) struct Pool {
-    roots: Vec<Mutex<VecDeque<Vec<u32>>>>,
+    n_roots: usize,
+    block: usize,
+    next_root: AtomicUsize,
     insts: Vec<Mutex<Claimed>>,
     claims: Mutex<Claims>,
     work: AtomicUsize,
@@ -49,20 +53,29 @@ pub(super) struct Pool {
     cv: Condvar,
 }
 
-/// A queued item: a block of roots (indices), or a claimed instance (claim index, canonical form).
+/// A queued item: a block of roots (indices `lo..hi`), or a claimed instance (claim index, canonical form).
 enum Item {
-    Roots(Vec<u32>),
+    Roots(u32, u32),
     Inst(u32, Vec<u32>),
 }
 
 impl Pool {
-    pub(super) fn new(n: usize) -> Pool {
+    /// The work of `n` shards: `n_roots` roots (one queued item until the last run is taken).
+    pub(super) fn new(n: usize, n_roots: usize) -> Pool {
+        let block = std::env::var("CONCORDE_LOWER_BLOCK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(ROOT_BLOCK)
+            .max(1);
+        let roots = (n_roots > 0) as usize;
         Pool {
-            roots: (0..n).map(|_| Mutex::new(VecDeque::new())).collect(),
+            n_roots,
+            block,
+            next_root: AtomicUsize::new(0),
             insts: (0..n).map(|_| Mutex::new(VecDeque::new())).collect(),
             claims: Mutex::new(Claims::default()),
-            work: AtomicUsize::new(n),
-            queued: AtomicUsize::new(0),
+            work: AtomicUsize::new(n + roots),
+            queued: AtomicUsize::new(roots),
             done: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
             gate: Mutex::new(()),
@@ -101,29 +114,43 @@ impl Pool {
         self.work.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// The shard's own next item: its last claim, else its next root block.
+    /// The shard's own next item: its last claim, else the next run of roots.
     fn own(&self, me: usize) -> Option<Item> {
-        let it = self.insts[me].lock().unwrap().pop_back().map(|(g, f)| Item::Inst(g, f));
-        let it = it.or_else(|| self.roots[me].lock().unwrap().pop_front().map(Item::Roots));
-        if it.is_some() {
+        if let Some((g, f)) = self.insts[me].lock().unwrap().pop_back() {
             self.took();
+            return Some(Item::Inst(g, f));
         }
-        it
+        self.next_roots()
     }
 
-    /// Another shard's item: its last root block, else its oldest claim (the shards after `me` first).
+    /// The next run of the shared root queue: a share of what is left (a `2 n`-th, at least `block`), so the first
+    /// runs are long and the last short. The shard that takes the last run takes the queue's token.
+    fn next_roots(&self) -> Option<Item> {
+        let share = 2 * self.insts.len();
+        let mut lo = self.next_root.load(Ordering::Relaxed);
+        loop {
+            if lo >= self.n_roots {
+                return None;
+            }
+            let hi = (lo + ((self.n_roots - lo) / share).max(self.block)).min(self.n_roots);
+            match self.next_root.compare_exchange_weak(lo, hi, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    if hi == self.n_roots {
+                        self.took();
+                    }
+                    return Some(Item::Roots(lo as u32, hi as u32));
+                }
+                Err(x) => lo = x,
+            }
+        }
+    }
+
+    /// Another shard's oldest claim (the shards after `me` first).
     fn steal(&self, me: usize) -> Option<Item> {
         if self.queued.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let n = self.roots.len();
-        for k in 1..n {
-            let j = (me + k) % n;
-            if let Some(b) = self.roots[j].lock().unwrap().pop_back() {
-                self.took();
-                return Some(Item::Roots(b));
-            }
-        }
+        let n = self.insts.len();
         for k in 1..n {
             let j = (me + k) % n;
             if let Some((g, f)) = self.insts[j].lock().unwrap().pop_front() {
@@ -158,7 +185,7 @@ impl Pool {
                 self.waiting.fetch_sub(1, Ordering::AcqRel);
             }
             self.work.fetch_add(1, Ordering::AcqRel);
-            if let Some(it) = self.steal(me) {
+            if let Some(it) = self.next_roots().or_else(|| self.steal(me)) {
                 return Some(it);
             }
         }
@@ -166,19 +193,8 @@ impl Pool {
 }
 
 impl<'a> Shard<'a> {
-    /// Queues the shard's roots in blocks, then lowers what is queued, claims what it needs and takes items until no
-    /// work is left anywhere.
+    /// Lowers what is queued, claims what it needs and takes items until no work is left anywhere.
     pub(super) fn claim_work(&mut self, pool: &Pool, me: usize, opts: &Opts, fault: &Fault) -> R<()> {
-        let block = std::env::var("CONCORDE_LOWER_CLAIM_BLOCK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(ROOT_BLOCK)
-            .max(1);
-        let held = std::mem::take(&mut self.held);
-        let blocks: Vec<Vec<u32>> = held.chunks(block).map(|c| c.to_vec()).collect();
-        pool.add(blocks.len());
-        pool.roots[me].lock().unwrap().extend(blocks);
-        pool.wake();
         // The keys of this shard's own claims not yet taken, by claim index.
         let mut own: FxMap<u32, Key> = FxMap::default();
         let (mut ops, mut bls) = (self.m.n_ops, self.m.n_blocks);
@@ -189,17 +205,14 @@ impl<'a> Shard<'a> {
             fault.ops.fetch_add(self.m.n_ops - ops, Ordering::AcqRel);
             fault.blocks.fetch_add(self.m.n_blocks - bls, Ordering::AcqRel);
             (ops, bls) = (self.m.n_ops, self.m.n_blocks);
-            let (it, mine) = match pool.own(me) {
-                Some(it) => (it, true),
-                None => match pool.steal(me).or_else(|| pool.idle(me)) {
-                    Some(it) => (it, false),
-                    None => break,
-                },
+            let it = match pool.own(me).or_else(|| pool.steal(me)).or_else(|| pool.idle(me)) {
+                Some(it) => it,
+                None => break,
             };
             match it {
-                Item::Roots(idx) => {
-                    self.counts[2] += !mine as usize;
-                    self.queue_roots(&opts.roots, &idx);
+                Item::Roots(lo, hi) => {
+                    self.counts[2] += 1;
+                    self.queue_roots(&opts.roots, lo..hi);
                 }
                 Item::Inst(g, form) => match own.remove(&g) {
                     Some(key) => self.cx.queue.push(key),

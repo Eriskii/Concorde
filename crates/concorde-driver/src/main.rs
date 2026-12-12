@@ -12,6 +12,7 @@ mod codegen;
 mod pipeline;
 mod rss;
 mod score;
+mod sig;
 
 concorde_gpu::boot_at_start!(boot_specs);
 

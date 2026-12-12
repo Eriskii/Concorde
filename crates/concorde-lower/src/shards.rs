@@ -4,14 +4,15 @@
 //!
 //! Each shard has its own lowering state, copied from the starting state (`main` and the `#[panic_handler]` declared,
 //! nothing lowered: instance table, worklist, interner; the ADT table is shared) with fresh caches, and its own copy of
-//! the module, and runs on a thread of its own until no work is left anywhere (`claim.rs`). The roots are cut into
-//! blocks of consecutive roots and dealt to the shards by weight (`partition`); shard 0 also takes the starting
-//! worklist (what the entry calls). An instance (a generic instance, closure, drop glue, shim) is claimed by the first
-//! shard to need it, in a set shared by all shards and keyed by canonical form (`canon.rs`): that shard queues it and
-//! lowers it next (its caller's types, layouts and solver answers are warm there); every other shard only declares it.
-//! A shard with nothing left takes another's root blocks, then its oldest claims (reading the instance's key back from
-//! its canonical form into its own interner, `canon::decanon`). An instance without a canonical form (none in std) is
-//! lowered by each shard that needs it.
+//! the module, and runs on a thread of its own until no work is left anywhere (`claim.rs`); the threads are started in
+//! a tree (`FAN`). The roots are one queue all shards take runs of consecutive roots from, long runs first and short
+//! ones last; shard 0 also takes the starting worklist (what the entry calls). A root is only declared where it is
+//! referenced (`Cx::owners`). An instance (a generic instance, closure, drop glue, shim) is claimed by the first shard
+//! to need it, in a set shared by all shards and keyed by canonical form (`canon.rs`): that shard queues it and lowers
+//! it next (its caller's types, layouts and solver answers are warm there); every other shard only declares it. A
+//! shard with nothing left takes another's oldest claims (reading the instance's key back from its canonical form into
+//! its own interner, `canon::decanon`). An instance without a canonical form (none in std) is lowered by each shard
+//! that needs it.
 //!
 //! `merge.rs` then lays the shards' modules out after the base; every reference to a function a shard only declared
 //! goes to the copy of the shard that lowered it. What `main` reaches (the stubs among it, and the statics initialized
@@ -22,7 +23,7 @@
 
 use crate::R;
 use crate::canon::Prefix;
-use crate::cx::Cx;
+use crate::cx::{Cx, RootIndex};
 use crate::inst::{Key, kind};
 use crate::merge::{self, Appendix, Base, FnRec, Ident, Order, Shift};
 use crate::refs::{Refs, ShardLog};
@@ -70,11 +71,9 @@ struct Job<'a> {
     sess: Session<'a>,
     prov: Provider<'a>,
     phase: &'a Phase<'a>,
-    /// The index of every root (by def), and this job's index.
-    owners: &'a FxMap<u32, u32>,
+    /// The roots by def, and this job's index.
+    owners: &'a RootIndex,
     index: u32,
-    /// The roots dealt to this shard (indices into `Opts::roots`).
-    roots: Vec<u32>,
     /// The base module, which the shard copies into a module of capacity `caps` (in its thread).
     base: &'a ModuleBuf,
     ctx: &'a concorde_gpu::MetalContext,
@@ -111,39 +110,16 @@ struct Shard<'a> {
     dr: Drain,
     /// The claim index of each instance the shard asked for or took from another shard (by its function id here).
     of: FxMap<u32, u32>,
-    /// The roots dealt to the shard (indices), not yet queued, and the roots it found in the base (index, id).
-    held: Vec<u32>,
+    /// The roots it took that were in the base (index, id).
     base_roots: Vec<(u32, u32)>,
-    /// Time lowering (not waiting for work), and counts: claims made, claims and root blocks taken from others.
+    /// Time lowering (not waiting for work), and counts: claims made, claims taken from others, runs of roots taken.
     ms: f64,
     counts: [usize; 3],
 }
 
-/// Roots per block of `partition` (`CONCORDE_LOWER_BLOCK` overrides).
-const BLOCK: usize = 64;
-
-/// The roots (by index) cut into blocks of `BLOCK` consecutive roots, each block dealt to the shard with the least
-/// weight so far (the lowest index on a tie; the weights computed on `threads` threads), so every shard gets a share of
-/// every region of the crate graph.
-fn partition(roots: &[u32], weight: impl Fn(u32) -> usize + Sync, shards: usize, threads: usize) -> Vec<Vec<u32>> {
-    let chunk = roots.len().div_ceil(threads.max(1)).max(1);
-    let weights: Vec<usize> = std::thread::scope(|s| {
-        let hs: Vec<_> =
-            roots.chunks(chunk).map(|c| s.spawn(|| c.iter().map(|&d| weight(d)).collect::<Vec<usize>>())).collect();
-        hs.into_iter().flat_map(|h| h.join().expect("weights")).collect()
-    });
-    let shards = shards.max(1);
-    let block =
-        std::env::var("CONCORDE_LOWER_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(BLOCK).max(1);
-    let mut out = vec![vec![]; shards];
-    let mut load = vec![0usize; shards];
-    for (k, w) in weights.chunks(block).enumerate() {
-        let i = (0..shards).min_by_key(|&i| (load[i], i)).unwrap_or(0);
-        out[i].extend((k * block..k * block + w.len()).map(|r| r as u32));
-        load[i] += w.iter().sum::<usize>();
-    }
-    out
-}
+/// Threads the shards' threads are started from (`run`), and each shard thread's stack.
+const FAN: usize = 4;
+const SHARD_STACK: usize = 512 << 20;
 
 /// A lowering context started from the state `ph`: copies of the instance table, worklist, statics, vtables, strings and
 /// interner, the ADT table shared, with fresh caches.
@@ -154,7 +130,7 @@ fn start_cx<'a>(
     prov: Provider<'a>,
     dump: &'a Dump<'a>,
     ph: &Phase<'_>,
-    owners: Option<(&'a FxMap<u32, u32>, u32)>,
+    owners: Option<(&'a RootIndex, u32)>,
 ) -> Cx<'a> {
     let tcx = {
         let _s = trace::span("lower: shard setup: interner");
@@ -236,7 +212,6 @@ impl<'a> Shard<'a> {
             st: Stats::default(),
             dr,
             of: FxMap::default(),
-            held: j.roots,
             base_roots: vec![],
             ms: t0.elapsed().as_secs_f64() * 1e3,
             counts: [0; 3],
@@ -245,8 +220,8 @@ impl<'a> Shard<'a> {
 
     /// Queues the roots `idx` (indices into `roots`): each declared here unless it already is; a root of the base is
     /// left to the base's worklist (shard 0).
-    fn queue_roots(&mut self, roots: &[u32], idx: &[u32]) {
-        for &i in idx {
+    fn queue_roots(&mut self, roots: &[u32], idx: std::ops::Range<u32>) {
+        for i in idx {
             let key = Key::item(roots[i as usize], vec![]);
             let id = match self.cx.fids.get(&key) {
                 Some(&id) if (id.0 as usize) < self.base.funcs => {
@@ -296,15 +271,8 @@ pub(crate) fn run<'a>(
     let span = trace::span("lower: copy the base");
     let bm = merge::fork(ctx, m, Caps { ops: base.ops.max(1), funcs: base.funcs.max(1), blocks: base.blocks.max(1) })?;
     drop(span);
-    let typed = cx.sess.typed.clone();
     let n = opts.shards.min(opts.threads).max(1);
-    // A root weighs its typed nodes.
-    let weight = |i: u32| -> usize { typed.get(&opts.roots[i as usize]).map_or(1, |tb| tb.body.len().max(1)) };
-    let span = trace::span("lower: partition");
-    let all: Vec<u32> = (0..opts.roots.len() as u32).collect();
-    let parts = partition(&all, weight, n, opts.threads);
-    let owners: FxMap<u32, u32> = opts.roots.iter().enumerate().map(|(i, &d)| (d, i as u32)).collect();
-    drop(span);
+    let owners = RootIndex::of(&opts.roots);
     // Each shard's module: the base plus room for its share (the whole program is far below these).
     let caps = Caps { ops: base.ops + (1 << 23), funcs: base.funcs + (1 << 18), blocks: base.blocks + (1 << 21) };
     let start: Vec<u32> = cx.queue.iter().map(|k| cx.fids[k].0).collect();
@@ -324,13 +292,13 @@ pub(crate) fn run<'a>(
     };
     let mut jobs: Vec<Option<Job>> = vec![];
     let (base_copy, owners) = (&bm, &owners);
-    for (i, roots) in parts.into_iter().enumerate() {
+    for i in 0..n {
         let sess = cx.sess.share();
         let (f, w, prov, phase, index) = (cx.f, cx.w, cx.prov, &phase, i as u32);
-        jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, roots, base: base_copy, ctx, caps }));
+        jobs.push(Some(Job { f, w, dump, sess, prov, phase, owners, index, base: base_copy, ctx, caps }));
     }
     let jobs = Mutex::new(jobs);
-    let pool = Pool::new(n);
+    let pool = Pool::new(n, opts.roots.len());
     let mut claim_order = done::ClaimOrder::default();
     let fault = Fault::default();
     let (outs, outs_ready): (Mutex<Vec<Option<R<Out>>>>, _) =
@@ -340,6 +308,46 @@ pub(crate) fn run<'a>(
     let mut flat_done: Option<FlatDone> = None;
     let mut err: Option<String> = None;
     let mut t_work = 0.0;
+    let (flat_tx, flat_rx) = std::sync::mpsc::channel::<(usize, Option<crate::flat::emit::Sealed>)>();
+    // One shard per thread, started in a tree (each thread start is serial): this thread starts `FAN` threads, each of
+    // which starts its share of the others before its own shard.
+    let body = |i: usize| {
+        let (jobs, outs, outs_ready, pool, fault) = (&jobs, &outs, &outs_ready, &pool, &fault);
+        let (flat_placed, flat_ready) = (&flat_placed, &flat_ready);
+        let flat_tx = flat_tx.clone();
+        let mut sent = false;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<Out> {
+            let j = jobs.lock().unwrap()[i].take().ok_or("lowering shard: no job")?;
+            let mut sh = Shard::new(j)?;
+            let span = trace::span_with(|| format!("lower: shard {i} work"));
+            sh.claim_work(pool, i, opts, fault)?;
+            drop(span);
+            let (placed, bound) = if flat_mode.emits() {
+                let sealed = sh.dr.flat.as_mut().and_then(|f| f.seal());
+                sent = true;
+                let _ = flat_tx.send((i, sealed));
+                let mut g = flat_placed.lock().unwrap();
+                while g.is_none() {
+                    g = flat_ready.wait(g).unwrap();
+                }
+                let (placed, bound) = g.as_ref().unwrap_or_else(|| unreachable!()).clone()?;
+                (placed[i].clone(), bound[i])
+            } else {
+                (vec![], 0)
+            };
+            sh.finish(placed, bound)
+        }))
+        .unwrap_or_else(|_| Err("lowering shard panicked".into()));
+        if r.is_err() {
+            pool.abort();
+        }
+        if !sent && flat_mode.emits() {
+            let _ = flat_tx.send((i, None));
+        }
+        outs.lock().unwrap()[i] = Some(r);
+        outs_ready.notify_all();
+    };
+    let body = &body;
     std::thread::scope(|s| {
         // The merge writes `m`'s ops and blocks past the base; their pages (fresh memory) are faulted in meanwhile, on a
         // thread of its own, up to what the shards hold so far (the merge keeps that much).
@@ -350,7 +358,6 @@ pub(crate) fn run<'a>(
             s.spawn(move || fault.run(ops, blocks))
         };
         // The flat functions each shard walked are emitted on a thread of their own once the shard is done.
-        let (flat_tx, flat_rx) = std::sync::mpsc::channel::<(usize, Option<crate::flat::emit::Sealed>)>();
         let flat_h = flat_mode.emits().then(|| {
             let sc = crate::flat::emit::SendCtx(ctx);
             let (flat_placed, flat_ready) = (&flat_placed, &flat_ready);
@@ -375,48 +382,21 @@ pub(crate) fn run<'a>(
                 r.map(|d| (d.out, d.batches, d.gpu_ms, d.ms, d.mismatches))
             })
         });
-        for i in 0..n {
-            let (jobs, outs, outs_ready, pool, fault) = (&jobs, &outs, &outs_ready, &pool, &fault);
-            let (flat_placed, flat_ready) = (&flat_placed, &flat_ready);
-            let flat_tx = flat_tx.clone();
+        let fan = FAN.min(n);
+        for g in 0..fan {
             std::thread::Builder::new()
-                .stack_size(512 << 20)
+                .stack_size(SHARD_STACK)
                 .spawn_scoped(s, move || {
-                    let mut sent = false;
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<Out> {
-                        let j = jobs.lock().unwrap()[i].take().ok_or("lowering shard: no job")?;
-                        let mut sh = Shard::new(j)?;
-                        let span = trace::span_with(|| format!("lower: shard {i} work"));
-                        sh.claim_work(pool, i, opts, fault)?;
-                        drop(span);
-                        let (placed, bound) = if flat_mode.emits() {
-                            let sealed = sh.dr.flat.as_mut().and_then(|f| f.seal());
-                            sent = true;
-                            let _ = flat_tx.send((i, sealed));
-                            let mut g = flat_placed.lock().unwrap();
-                            while g.is_none() {
-                                g = flat_ready.wait(g).unwrap();
-                            }
-                            let (placed, bound) = g.as_ref().unwrap_or_else(|| unreachable!()).clone()?;
-                            (placed[i].clone(), bound[i])
-                        } else {
-                            (vec![], 0)
-                        };
-                        sh.finish(placed, bound)
-                    }))
-                    .unwrap_or_else(|_| Err("lowering shard panicked".into()));
-                    if r.is_err() {
-                        pool.abort();
+                    for i in (g + fan..n).step_by(fan) {
+                        std::thread::Builder::new()
+                            .stack_size(SHARD_STACK)
+                            .spawn_scoped(s, move || body(i))
+                            .expect("lowering shard thread");
                     }
-                    if !sent && flat_mode.emits() {
-                        let _ = flat_tx.send((i, None));
-                    }
-                    outs.lock().unwrap()[i] = Some(r);
-                    outs_ready.notify_all();
+                    body(g)
                 })
                 .expect("lowering shard thread");
         }
-        drop(flat_tx);
         // Meanwhile, the claims are put in order as they come (`ClaimOrder`).
         let mut g = outs.lock().unwrap();
         while g.iter().any(|o| o.is_none()) {

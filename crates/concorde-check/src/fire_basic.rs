@@ -433,11 +433,10 @@ impl Chk<'_> {
                 if self.is_unresolved_var(from) && self.phase == 0 {
                     return Fire::Wait;
                 }
-                let coerces = match (self.kind(from), self.kind(target)) {
-                    (tk::REF_MUT | tk::PTR_MUT, _) => true,
-                    (tk::REF | tk::PTR_CONST, tk::PTR_CONST) => true,
-                    _ => false,
-                };
+                let coerces = matches!(
+                    (self.kind(from), self.kind(target)),
+                    (tk::REF_MUT | tk::PTR_MUT, _) | (tk::REF | tk::PTR_CONST, tk::PTR_CONST)
+                );
                 if coerces {
                     let fp = self.ent(from)[1];
                     self.unify(tp, fp);

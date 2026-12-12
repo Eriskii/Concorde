@@ -133,7 +133,12 @@ impl Chk<'_> {
                         self.mk(tk::PARAM, idx, self.w.defs[d as usize].name)
                     }
                     dk::TY_ALIAS => {
-                        let args = self.complete_args(d, &[], false);
+                        // `HalfRep::<F>::ONE`: the alias's own arguments as written.
+                        let given = match prefix_seg {
+                            Some(ps) if b.fl(ps) & k::F_ANGLE != 0 => self.seg_args(bi, ps).unwrap_or_default(),
+                            _ => vec![],
+                        };
+                        let args = self.complete_args(d, &given, false);
                         let at = self.w.ty_of[d as usize];
                         let at = self.s.tcx.subst(at, &args);
                         // An alias of a projection (`type ValidRawFd = NotAllOnes<RawFd>`, itself
@@ -142,7 +147,12 @@ impl Chk<'_> {
                             let e = self.ent(at);
                             let pargs = self.list(e[2]);
                             match self.solve_proj(bi, e[1], &pargs) {
-                                Ok(term) => term,
+                                // A projection that does not normalize (`<<F as Float>::Int as DInt>::H`) is the
+                                // rigid type itself.
+                                Ok(term) => {
+                                    let r = self.resolve(term);
+                                    if self.is_infer(r) { at } else { term }
+                                }
                                 Err(_) => self.norm_aliases(bi, at),
                             }
                         } else {
@@ -221,10 +231,13 @@ impl Chk<'_> {
                 let st = self.solve_trait(bi, tr, &args, false);
                 self.use_eval = false;
                 if matches!(st, concorde_ty::solve_cpu::Status::Ok | concorde_ty::solve_cpu::Status::Ambig) {
-                    hits.push(item);
+                    hits.push((st == concorde_ty::solve_cpu::Status::Ok, item));
                 }
             }
         }
+        // A trait the type is proven to implement wins over one it may implement (`F::Int::ONE` with `F: Float`:
+        // `<F as Float>::Int: MinInt` holds, `<F as Float>::Int: Float` is only ambiguous).
+        let hits: Vec<u32> = hits.iter().filter(|h| h.0).chain(hits.iter().filter(|h| !h.0)).map(|h| h.1).collect();
         match hits.first() {
             Some(&item) => {
                 self.use_item(bi, g, item, Some((NONE, sr)), last);

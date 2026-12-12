@@ -61,6 +61,15 @@ impl Chk<'_> {
                         Some(&ct) => self.unify(t, ct),
                         None => self.unsupported(bi, "const parameter type"),
                     },
+                    // A trait's const named through the trait (`MinInt::ZERO`): `Self` is inferred, as for
+                    // `Trait::method`.
+                    dk::ASSOC_CONST if self.w.kind(self.w.parent(d)) == dk::TRAIT => {
+                        let last = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).last();
+                        match last {
+                            Some(last) => self.use_item(bi, g, d, None, last),
+                            None => self.unsupported(bi, "trait const path without segments"),
+                        }
+                    }
                     dk::CONST | dk::STATIC | dk::ASSOC_CONST => {
                         let ct = self.w.ty_of[d as usize];
                         let ct = self.norm_aliases(bi, ct);

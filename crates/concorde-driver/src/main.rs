@@ -239,7 +239,15 @@ fn main() {
     match r {
         Ok(Ok(())) => {
             exit_probe(main_ns);
-            stamp(main_ns)
+            stamp(main_ns);
+            // The executable is written and closed, the scoreboard printed: the allocator's memory is given back on
+            // several threads and the process ends, instead of leaving it all to the kernel's teardown on one
+            // (docs/SPEED.md, "Exit"). `CONCORDE_EXIT_RELEASE=0` returns from `main` instead.
+            if concorde_cpu::exit::enabled() {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                concorde_cpu::exit::release_and_exit(0);
+            }
         }
         Ok(Err(e)) => {
             eprintln!("concorde: error: {e}");

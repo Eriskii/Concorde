@@ -357,6 +357,22 @@ pub fn trim() -> (usize, usize) {
     (blocks, bytes)
 }
 
+/// Calls `f(addr, reserved, high-water mark)` for every large block's mapping, live or cached, reading the table
+/// without its lock: only for `crate::exit`, with every other thread suspended (an entry may then be met twice, or
+/// missed, if a thread stopped in the middle of an update).
+pub(crate) fn each_mapping(f: &mut dyn FnMut(usize, usize, usize)) {
+    if !on() {
+        return;
+    }
+    // SAFETY: see above; plain integers are read, nothing is written.
+    let st = unsafe { &*STATE.unlocked() };
+    for b in st.table.iter().chain(&st.cache[..st.n_cache.min(CACHED)]) {
+        if b.addr != 0 && b.reserved != 0 {
+            f(b.addr, b.reserved, b.hwm);
+        }
+    }
+}
+
 /// The least untouched end of a reservation that `trim` gives back.
 const TRIM_MIN: usize = 1 << 20;
 

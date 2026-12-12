@@ -47,7 +47,10 @@ mkdir -p "$OUT/a" "$OUT/b"
 a="$OUT/a/hello" b="$OUT/b/hello"
 target/release/concorde build "$hello" -o "$a" --timings >"$OUT/hello.log" 2>&1 &&
     target/release/concorde build "$hello" -o "$b" >>"$OUT/hello.log" 2>&1 || fail=1
-if [ "$fail" = 0 ] && cmp -s "$a" "$b"; then same=identical; else same=DIFFERENT; fail=1; fi
+# A third build on 4 threads (the same path: the root file's name is part of the panic locations, as in rustc).
+mkdir -p "$OUT/t4"
+CONCORDE_THREADS=4 target/release/concorde build "$hello" -o "$OUT/t4/hello" >>"$OUT/hello.log" 2>&1 || fail=1
+if [ "$fail" = 0 ] && cmp -s "$a" "$b" && cmp -s "$a" "$OUT/t4/hello"; then same="identical (also on 4 threads)"; else same=DIFFERENT; fail=1; fi
 printf 'hello: builds %s, runs: %s, %s\n' "$same" "$(python3 -c "import subprocess,sys;p=subprocess.run([sys.argv[1]],capture_output=True,close_fds=False);print(repr(p.stdout.decode()), 'exit', p.returncode)" "$a")" \
     "$(grep -E '^total|total ' "$OUT/hello.log" | head -1)"
 

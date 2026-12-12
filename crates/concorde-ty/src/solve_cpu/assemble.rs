@@ -177,14 +177,17 @@ impl Solver<'_> {
         let mut n_checks = 0u32;
         // where-clauses
         for (i, c) in super::solver::env_clauses(self.table.envs, &self.envs, env).iter().enumerate() {
-            if let Clause::Trait { trait_def, args } = *c {
+            // Clauses of other traits are skipped before their types are read (envs reach hundreds of clauses).
+            if let Clause::Trait { trait_def, args } = *c
+                && trait_def == tr
+            {
                 // A clause about a projection says nothing about a concrete type (it would have been normalized).
                 let (c0, g0) = (self.tcx.list(args)[0], self.tcx.kind(goal[0]));
                 if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
                     continue;
                 }
-                n_checks += (trait_def == tr) as u32;
-                if trait_def == tr && clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
+                n_checks += 1;
+                if clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
             }

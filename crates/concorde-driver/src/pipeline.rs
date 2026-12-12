@@ -24,6 +24,8 @@ pub struct Cfg {
     pub out: String,
     pub timings: bool,
     pub dump_ir: bool,
+    /// `-C panic=abort`: the user crate has `cfg(panic = "abort")` and a panic aborts (`panic_abort`).
+    pub panic_abort: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
     /// The user crate's edition and extra `--cfg`s.
@@ -123,9 +125,11 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         edition: cfg.edition,
         debug: true,
         features: vec![],
-        cfgs: cfg.cfgs.clone(),
+        cfgs: cfg.cfgs.iter().cloned().chain(cfg.panic_abort.then(|| "panic=abort".to_string())).collect(),
     });
     opts.user_given = Some(cfg.file.clone());
+    // A program that links libtest (`extern crate test;`, for `test::black_box`) compiles it too.
+    opts.test = std::fs::read_to_string(&abs).is_ok_and(|s| names_extern_crate(&s, "test"));
     let t = Instant::now();
     let span = trace::span("front");
     // Every body is flattened while the front's last stages run (`concorde_check::prep::preflat`).
@@ -501,6 +505,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         tcx: p.tcx,
         user_krate: user,
         user_file: cfg.file.clone(),
+        panic_abort: cfg.panic_abort,
         ctx: Some(&world.ctx),
         adts: Some(adts.0),
     };
@@ -791,4 +796,10 @@ fn show<'a>(
             eprintln!("  {n:4} {:w$}{} : {ts}", "", concorde_syntax::ast::kind_name(tb.body.kind[n]), w = depth * 2);
         }
     }
+}
+
+/// Whether `src` has `extern crate <name>` (any whitespace between the words).
+fn names_extern_crate(src: &str, name: &str) -> bool {
+    let words: Vec<&str> = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    words.windows(3).any(|w| w == ["extern", "crate", name])
 }

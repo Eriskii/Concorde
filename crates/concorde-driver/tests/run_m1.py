@@ -9,7 +9,8 @@ intrinsics and core::simd. m6 (std) holds the unwinding programs (destructors du
 panics through `join`, `resume_unwind`, aborts); for them stderr is compared too, with thread ids taken out of the
 panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace frames left out. m7 (std) holds the
 drop-order programs (stderr compared as for m6). A program names its edition with `//@ edition: N` (default 2021), or
-several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`.
+several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`;
+`//@ compile-flags: ..` are given to both compilers (`-C panic=abort`).
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end. Both compilers
 run in this directory and get the program by its relative path (`m4/x.rs`), as tests/ui is built: `file!` and panic
 locations show the path as given.
@@ -70,10 +71,13 @@ def main():
         src = os.path.join(pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
         flags = [] if pset in ("m3", "m4", "m5", "m6", "m7") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        # `//@ compile-flags: -C panic=abort`: flags both compilers get.
+        m = re.search(r"^//@ compile-flags: (.*)$", open(os.path.join(HERE, src)).read(), re.M)
+        extra = m.group(1).split() if m else []
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
-            rc, _, err = run(["rustc", "--edition", edition] + flags + [src, "-o", ref], 120,
+            rc, _, err = run(["rustc", "--edition", edition] + flags + extra + [src, "-o", ref], 120,
                              dict(os.environ, RUSTC_BOOTSTRAP="1"), cwd=HERE)
             if rc == 0 or err.strip():
                 break
@@ -85,7 +89,7 @@ def main():
             fails.append((name, "rustc's build timed out")); continue
         if os.path.exists(mine): os.remove(mine)
         t = time.time()
-        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition], 120, cwd=HERE)
+        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra, 120, cwd=HERE)
         wall = (time.time() - t) * 1e3
         cerr = cerr.decode(errors="replace")
         if crc != 0 or not os.path.exists(mine):

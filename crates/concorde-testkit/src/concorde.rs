@@ -12,8 +12,7 @@
 //!
 //! What Concorde cannot attempt is skipped and counted by reason, never dropped: aux crates and proc macros, C
 //! libraries other than libSystem, the libtest harness (`--test`), optimized builds (no debug assertions or overflow
-//! checks), the abort panic strategy (`-C panic=abort`), and flags that change behavior in ways the driver has no
-//! option for. Unwinding (`needs-unwind`, `catch_unwind`) is attempted since phase 2 (`docs/LOWER.md`, "Panics"). Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,
+//! checks), and flags that change behavior in ways the driver has no option for. Unwinding (`needs-unwind`, `catch_unwind`) is attempted since phase 2 (`docs/LOWER.md`, "Panics"). Flags without an effect on a correct program's behavior (MIR optimization levels, codegen units, LTO,
 //! debug info, lints, the next solver, ...) are ignored.
 //!
 //! Before every build the GPU tripwire (`$TMPDIR/concorde-gpu.tripped`, docs/ARCHITECTURE.md "GPU safety") is checked;
@@ -326,9 +325,12 @@ pub fn plan(case: &TestCase, o: &Options, src: &str) -> Result<Vec<String>, Stri
                 "opt-level" => opt0 = val.as_deref() == Some("0"),
                 "debug-assertions" => dbg = Some(yes(val.as_deref())),
                 "overflow-checks" => ovf = Some(yes(val.as_deref())),
-                // Unwinding is the default and what Concorde does for a std program; the abort strategy has no driver
-                // option. A `no_std` program has no unwinder either way (its panic handler decides).
-                "panic" if val.as_deref() == Some("unwind") || src.contains("#![no_std]") => {}
+                // Unwinding is the default; the driver takes `-C panic=abort` as rustc does.
+                "panic" if val.as_deref() == Some("unwind") => {}
+                "panic" if val.as_deref() == Some("abort") => {
+                    args.push("-C".to_string());
+                    args.push("panic=abort".to_string());
+                }
                 n if C_IGNORED.contains(&n) => {}
                 n => return Err(format!("flag: -C {n}")),
             }
@@ -750,7 +752,7 @@ mod tests {
         assert_eq!(plan_of(&["-Zfmt-debug=none"], "").unwrap_err(), "flag: -Z fmt-debug");
         assert!(plan_of(&[], "use std::panic::catch_unwind;").is_ok());
         assert!(plan_of(&["-C", "panic=unwind"], "").is_ok());
-        assert_eq!(plan_of(&["-C", "panic=abort"], "").unwrap_err(), "flag: -C panic");
+        assert_eq!(plan_of(&["-C", "panic=abort"], "").unwrap(), ["--edition", "2015", "-C", "panic=abort"]);
         assert!(plan_of(&[], "#[link(name = \"rust_test_helpers\", kind = \"static\")]").is_err());
         assert!(plan_of(&[], "#[link(name = \"c\")]").is_ok());
         assert!(

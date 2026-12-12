@@ -22,6 +22,8 @@ pub struct Options {
     pub user: Option<UserCrate>,
     /// The user crate's root file as named on the command line (`file!`), when it differs from `user`'s `root`.
     pub user_given: Option<String>,
+    /// Load libtest too (`LoadOptions::test`): the user crate says `extern crate test`.
+    pub test: bool,
     /// Leave `core_arch` / `core_simd` unread. Off by default: every build compiles the whole std graph; for tools and
     /// tests only.
     pub lazy: bool,
@@ -47,6 +49,7 @@ impl Options {
             library: library.into(),
             user: None,
             user_given: None,
+            test: false,
             lazy: false,
             bodies: false,
             defer_body_paths: false,
@@ -195,6 +198,7 @@ pub fn run_with<R: Send>(
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
     lo.lazy = opts.lazy;
+    lo.test = opts.test;
     let mut ld = loader.load(lo)?;
     tm.load = ms(t);
     drop(span);

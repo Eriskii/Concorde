@@ -257,7 +257,11 @@ impl<'m> Fx<'_, '_, 'm> {
         if !self.unwinds {
             return None;
         }
+        // `-C panic=abort`: `panic_abort` starts a panic by aborting (std's `__rust_abort`), so nothing unwinds.
         let path = match name {
+            "__rust_start_panic" if self.cx.panic_abort => "panic_abort::__rust_start_panic",
+            "__rust_panic_cleanup" if self.cx.panic_abort => "panic_abort::__rust_panic_cleanup",
+            "__rust_abort" => "std::rt::__rust_abort",
             "__rust_start_panic" => "panic_unwind::__rust_start_panic",
             "__rust_panic_cleanup" => "panic_unwind::__rust_panic_cleanup",
             "__rust_drop_panic" => "std::panicking::__rust_drop_panic",

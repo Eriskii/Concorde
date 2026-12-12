@@ -54,6 +54,8 @@ pub struct LoadOptions {
     pub doc_includes: bool,
     /// Also load `proc_macro` and `rustc_literal_escaper`.
     pub proc_macro: bool,
+    /// Also load libtest (`test`, `getopts`, `rustc_std_workspace_std`): the user crate says `extern crate test`.
+    pub test: bool,
     /// Place each level in the global columns on a background thread while the next level is read and lexed
     /// (default); `false` places it before going on, for measuring.
     pub overlap_placement: bool,
@@ -76,6 +78,7 @@ impl LoadOptions {
             lazy: false,
             doc_includes: false,
             proc_macro: false,
+            test: false,
             overlap_placement: true,
             stream: true,
             split_bytes: std::env::var("CONCORDE_LOAD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(512 << 10),

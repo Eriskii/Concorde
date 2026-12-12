@@ -333,28 +333,51 @@ pub fn trim() -> (usize, usize) {
         }
         blocks += n;
     }
+    // One cached block at a time, its touched part in pieces: every `munmap` is short, so that a thread that stops
+    // this one (`crate::exit`, which waits for it to leave the kernel) waits little, and finds every block but this
+    // one still in the cache.
     loop {
-        let mut cached = [EMPTY; 64];
-        let n = {
+        let c = {
             let mut st = lock();
-            let n = st.n_cache.min(cached.len());
-            for c in cached.iter_mut().take(n) {
-                st.n_cache -= 1;
-                *c = st.cache[st.n_cache];
-                st.cache_bytes -= c.hwm;
+            if st.n_cache == 0 {
+                break;
             }
-            n
+            st.n_cache -= 1;
+            let c = st.cache[st.n_cache];
+            st.cache_bytes -= c.hwm;
+            c
         };
-        if n == 0 {
-            break;
+        let touched = crate::round_up_page(c.hwm).min(c.reserved);
+        let mut off = 0;
+        while off < c.reserved {
+            let len = if off < touched { UNMAP_PIECE.min(touched - off) } else { c.reserved - off };
+            // SAFETY: the cached block's own mapping, which nothing references any more (it left the cache).
+            unsafe { libc::munmap((c.addr + off) as *mut libc::c_void, len) };
+            off += len;
         }
-        for &c in &cached[..n] {
-            unmap(c);
-            bytes += c.reserved;
-        }
-        blocks += n;
+        bytes += c.reserved;
+        blocks += 1;
     }
     (blocks, bytes)
+}
+
+/// `trim` unmaps a cached block's touched part in pieces of at most this many bytes.
+const UNMAP_PIECE: usize = 8 << 20;
+
+/// Calls `f(addr, reserved, high-water mark)` for every large block's mapping, live or cached, reading the table
+/// without its lock: only for `crate::exit`, with every other thread suspended (an entry may then be met twice, or
+/// missed, if a thread stopped in the middle of an update).
+pub(crate) fn each_mapping(f: &mut dyn FnMut(usize, usize, usize)) {
+    if !on() {
+        return;
+    }
+    // SAFETY: see above; plain integers are read, nothing is written.
+    let st = unsafe { &*STATE.unlocked() };
+    for b in st.table.iter().chain(&st.cache[..st.n_cache.min(CACHED)]) {
+        if b.addr != 0 && b.reserved != 0 {
+            f(b.addr, b.reserved, b.hwm);
+        }
+    }
 }
 
 /// The least untouched end of a reservation that `trim` gives back.

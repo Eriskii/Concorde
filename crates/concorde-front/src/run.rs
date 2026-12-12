@@ -502,10 +502,45 @@ pub fn run_with<R: Send>(
     Ok((front, side))
 }
 
-/// Everything the oracle comparisons and the solver read, with the staged buffers moved into the harness' `Corpus`.
-/// The world but its Metal context (`World::into_parts`): held only to be dropped.
-#[allow(dead_code)]
-pub struct WorldRest(Box<dyn std::any::Any>);
+/// The world but its Metal context (`World::into_parts`): held only to be freed.
+pub struct WorldRest(Box<RestParts>);
+
+type RestParts = (
+    concorde_resolve::harness::Corpus,
+    Resolved,
+    Lowered,
+    Expander,
+    Loaded,
+    Option<concorde_resolve::bodies::BodyRes>,
+    Vec<u32>,
+    Option<(Vec<u32>, crate::compat::HygieneCols)>,
+);
+
+impl WorldRest {
+    /// Frees the world, its parts at once on threads of their own (the staged corpus, the resolver's tables and the
+    /// type stage's tables are mostly Metal buffers, whose release is the kernel's work; the expander and the loader
+    /// are heap), and returns when all are freed: 4.6-6.6 ms instead of 7.6-10.5 ms one after the other (std hello,
+    /// beside code generation and the other freeing threads, load 15; docs/SPEED.md, "Exit").
+    pub fn free(self) {
+        /// A part on its way to the thread that frees it.
+        struct Part<T>(T);
+        // SAFETY: the world is held only to be freed (`World::into_parts`): each part is dropped by one thread and
+        // touched by no other, and Metal objects may be released on any thread.
+        unsafe impl<T> Send for Part<T> {}
+        let (corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred) = *self.0;
+        let parts = (Part(corpus), Part(resolved), Part(lowered), Part(ex), Part(ld));
+        let rest = (bodies, merged_old, deferred);
+        std::thread::scope(|s| {
+            let (a, b, c, d, e) = parts;
+            s.spawn(move || drop(a));
+            s.spawn(move || drop(b));
+            s.spawn(move || drop(c));
+            s.spawn(move || drop(d));
+            s.spawn(move || drop(e));
+            drop(rest);
+        });
+    }
+}
 
 pub struct World {
     pub ctx: MetalContext,

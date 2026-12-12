@@ -19,6 +19,12 @@ impl<T> RawLock<T> {
         Self { lock: UnsafeCell::new(libc::OS_UNFAIR_LOCK_INIT), value: UnsafeCell::new(value) }
     }
 
+    /// The value without the lock, for a reader that knows no other thread runs (`crate::exit`, with every other
+    /// thread suspended): a thread may have stopped in the middle of an update, so the value may be inconsistent.
+    pub fn unlocked(&self) -> *const T {
+        self.value.get()
+    }
+
     pub fn lock(&self) -> RawGuard<'_, T> {
         // SAFETY: a valid lock, never moved while shared (it lives in a static or behind a reference).
         unsafe { libc::os_unfair_lock_lock(self.lock.get()) };

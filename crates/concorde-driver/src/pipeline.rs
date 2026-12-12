@@ -66,10 +66,16 @@ struct SendWorld(concorde_front::WorldRest);
 unsafe impl Send for SendWorld {}
 
 impl SendWorld {
-    /// Frees the world but its Metal context.
+    /// Frees the world but its Metal context (its parts at once, `WorldRest::free`).
     fn free(self) {
-        drop(self.0);
+        self.0.free();
     }
+}
+
+/// Whether the front's world and the GPU scratch are freed on threads of their own before the exit
+/// (`CONCORDE_FREE_WORLD` is not `0`).
+fn free_world() -> bool {
+    std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")
 }
 
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
@@ -78,6 +84,7 @@ pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
+    crate::codegen::join_unlinks();
     sc.total_ms = ms(t0);
     TOTAL_NS.store(trace::uptime_ns(), Relaxed);
     if cfg.timings || (cfg.keep_going && r.is_err()) {
@@ -500,6 +507,18 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.stage(&format!("session, signature consts' check ({n_sig}; prepared beside the check) [cpu]"), ms(t));
     drop(span);
 
+    // The front's type stage and the body paths left about 240 MB of Metal scratch buffers in the context's pool, idle
+    // since the signature consts' preparation (the last GPU work before code generation; a later GPU stage would make
+    // its own): released on a thread of its own while lowering runs, rather than by the kernel's teardown at exit
+    // (docs/SPEED.md, "Exit"). `CONCORDE_FREE_WORLD=0` leaves them to the exit with the world.
+    if free_world() {
+        let scratch = world.ctx.take_scratch();
+        std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            let _s = trace::span("free the GPU scratch");
+            drop(scratch);
+        });
+    }
     let t = Instant::now();
     let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
     sc.stage("module alloc", ms(t));
@@ -563,7 +582,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     std::mem::forget(dump);
     // The Metal context stays here (code generation may run on the GPU); it is forgotten at the end.
     let (mut gpu, rest) = world.into_parts();
-    let world = if std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0") {
+    let world = if free_world() {
         Some(SendWorld(rest))
     } else {
         std::mem::forget(rest);

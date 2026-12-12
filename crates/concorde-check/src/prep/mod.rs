@@ -262,7 +262,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
-            facts.sig_consts = anon::anon_consts(dump, &mut sworld, &mut tcx, threads);
+            facts.sig_consts = anon::anon_consts(dump, &w.resolved, &mut sworld, &mut tcx, threads);
             drop(sp);
             match early {
                 Some((cell, pick)) => {

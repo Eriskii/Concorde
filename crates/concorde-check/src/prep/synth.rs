@@ -28,13 +28,13 @@ fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
 }
 
 /// Header path table of the resolver, sorted by node: the `Res` of path node `n`.
-struct PathRes<'a> {
-    nodes: &'a [u32],
-    res: &'a [u32],
+pub(super) struct PathRes<'a> {
+    pub(super) nodes: &'a [u32],
+    pub(super) res: &'a [u32],
 }
 
 impl PathRes<'_> {
-    fn get(&self, n: u32) -> Option<u32> {
+    pub(super) fn get(&self, n: u32) -> Option<u32> {
         let i = self.nodes.partition_point(|&x| x < n);
         (self.nodes.get(i) == Some(&n)).then(|| self.res[i])
     }

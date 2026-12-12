@@ -2,65 +2,122 @@
 //! `ERROR(const-expr)` (`[u8; size_of::<Self>()]`, `[u64; TBLSIZE * 2]`, `Simd<u8, { size_of::<T>() / 2 }>`) become
 //! `[UNEVAL, def, 0, 3 | node << 2]`, an anonymous const owned by the def whose syntax has the expression at the
 //! `ARRAY_LEN` / `CONST_ARG` header node `node`. `prepare_sig_consts` makes each a body `fn() -> usize { expr }` in the
-//! def's scope, the checker checks it (`Session::sig_consts`) and lowering evaluates it (`Cx::eval_consts`).
+//! def's scope, the checker checks it (`Session::sig_consts`) and lowering evaluates it (`Cx::eval_consts`). A const
+//! item written as a bare generic argument (`Lru<T, MAPPINGS_CACHE_SIZE>`; the parser cannot tell it from a type, so
+//! the header lowering made it an error type) becomes `[UNEVAL, item, 0, CONST_ITEM]`.
 //!
-//! The consts of a type are paired with the syntax's nodes in pre-order, per component: a fn's inputs with its
-//! `PARAM`s' types and its result with its return type, any other def's type with its type node. A component whose
-//! counts or kinds (array length against `ARRAY_LEN`, generic argument against `CONST_ARG`) differ is left alone: a type
-//! alias expanded by the header lowering brings consts the syntax does not show. Defs: fns, fields, type aliases and
-//! associated types, consts, statics.
+//! The type is rewritten in step with the syntax that wrote it (`Rw::walk`), per component: a fn's inputs with its
+//! `PARAM`s' types and its result with its return type, any other def's type with its type node. Defs: fns, fields,
+//! type aliases and associated types, consts, statics.
 
-use concorde_resolve::consts::dk;
+use super::synth::PathRes;
+use concorde_resolve::Resolved;
+use concorde_resolve::consts::{dk, res};
 use concorde_syntax::ast as k;
 use concorde_ty::consts::{CONST_TAG, ck, err, tk};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::{Tcx, World};
 
-/// A const of a type: the length of an array, else a generic argument.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    Len,
-    Arg,
-}
-
-/// The consts of `t` in pre-order (the order `Tcx::kids` gives, recursively), with their slot.
-fn consts_of(tcx: &Tcx, t: u32, out: &mut Vec<(u32, Slot)>) {
-    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
-        return;
-    }
-    let array = tcx.kind(t) == tk::ARRAY;
-    let mut kids = vec![];
-    tcx.kids(t, &mut kids);
-    for c in kids {
-        if c & CONST_TAG != 0 {
-            out.push((c, if array { Slot::Len } else { Slot::Arg }));
-        } else {
-            consts_of(tcx, c, out);
-        }
-    }
-}
+/// `concorde_lower::ceval::CONST_ITEM`: the fourth word of an `UNEVAL` const naming a const item.
+const CONST_ITEM: u32 = 1;
 
 fn is_expr(tcx: &Tcx, c: u32) -> bool {
     tcx.list(c & !CONST_TAG) == [ck::ERROR, err::CONST_EXPR, 0, 0]
 }
 
-/// The `ARRAY_LEN` and `CONST_ARG` nodes of the type node `n` in pre-order (not inside `impl Trait`, whose bounds the
-/// signature does not keep).
-fn const_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<(u32, Slot)>) {
-    match d.kind(n) {
-        k::ARRAY_LEN => out.push((n, Slot::Len)),
-        k::CONST_ARG => out.push((n, Slot::Arg)),
-        k::TY_IMPL => {}
-        _ => {
-            for c in d.children(n) {
-                const_nodes(d, c, out);
-            }
-        }
-    }
-}
-
 fn is_type(kind: u16) -> bool {
     (k::TY_PATH..=k::TY_TYPEOF).contains(&kind)
+}
+
+/// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`).
+fn has_candidate(tcx: &Tcx, t: u32) -> bool {
+    if t == 0 || t as usize >= tcx.ents.len() {
+        return false;
+    }
+    if tcx.kind(t) == tk::ERROR {
+        return true;
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    kids.into_iter().any(|c| if c & CONST_TAG != 0 { is_expr(tcx, c) } else { has_candidate(tcx, c) })
+}
+
+struct Rw<'a, 'b> {
+    d: &'a Dump<'b>,
+    paths: &'a PathRes<'a>,
+    w: &'a World,
+    def: u32,
+    sites: Vec<(u32, u32)>,
+}
+
+impl Rw<'_, '_> {
+    /// The const item a bare path node names, if any.
+    fn const_item(&self, n: u32) -> Option<u32> {
+        let rs = self.paths.get(n)?;
+        (res::class(rs) == res::DEF && self.w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs))
+    }
+
+    /// The replacement of the kid `c` (a const, or an error type in a const's place) written by node `n`.
+    fn leaf(&mut self, tcx: &mut Tcx, c: u32, n: u32) -> Option<u32> {
+        let item = |s: &Self, tcx: &mut Tcx| {
+            s.const_item(n).map(|it| CONST_TAG | tcx.intern_list(&[ck::UNEVAL, it, 0, CONST_ITEM]))
+        };
+        if c & CONST_TAG == 0 {
+            return (tcx.kind(c) == tk::ERROR && self.d.kind(n) == k::TY_PATH).then(|| item(self, tcx)).flatten();
+        }
+        if !is_expr(tcx, c) {
+            return None;
+        }
+        match self.d.kind(n) {
+            k::ARRAY_LEN | k::CONST_ARG => {
+                self.sites.push((self.def, n));
+                Some(CONST_TAG | tcx.intern_list(&[ck::UNEVAL, self.def, 0, 3 | n << 2]))
+            }
+            k::TY_PATH => item(self, tcx),
+            _ => None,
+        }
+    }
+
+    /// `t` rewritten in step with its syntax node `n`: an array's length with its `ARRAY_LEN`, an ADT's (or alias's)
+    /// generic arguments with the last path segment's arguments in order (lifetimes and associated bindings
+    /// skipped), tuples, references, pointers and slices with their parts. Where the shapes differ (a type alias the
+    /// header lowering expanded, defaults left out) nothing more is rewritten there.
+    fn walk(&mut self, tcx: &mut Tcx, t: u32, n: u32) -> u32 {
+        if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
+            return t;
+        }
+        let d = self.d;
+        let mut n = n;
+        while d.kind(n) == k::TY_PAREN {
+            let Some(c) = d.children(n).into_iter().next() else { break };
+            n = c;
+        }
+        let syn: Vec<u32> = match (tcx.kind(t), d.kind(n)) {
+            (tk::ARRAY, k::TY_ARRAY) | (tk::TUPLE, k::TY_TUPLE) | (tk::SLICE, k::TY_SLICE) => d.children(n),
+            (tk::PTR_CONST | tk::PTR_MUT, k::TY_PTR) => d.children(n),
+            (tk::REF | tk::REF_MUT, k::TY_REF) => {
+                d.children(n).into_iter().filter(|&c| d.kind(c) != k::LIFETIME).collect()
+            }
+            (tk::ADT | tk::ALIAS_FREE, k::TY_PATH) => {
+                let seg = d.children(n).into_iter().rev().find(|&c| d.kind(c) == k::PATH_SEG);
+                let args = seg.map(|s| d.children(s)).unwrap_or_default();
+                args.into_iter().filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING)).collect()
+            }
+            _ => return t,
+        };
+        let mut kids = vec![];
+        tcx.kids(t, &mut kids);
+        let mut new = kids.clone();
+        for (i, &c) in kids.iter().enumerate() {
+            let Some(&m) = syn.get(i) else { break };
+            new[i] = match self.leaf(tcx, c, m) {
+                Some(x) => x,
+                None if c & CONST_TAG == 0 => self.walk(tcx, c, m),
+                None => c,
+            };
+        }
+        if new == kids { t } else { tcx.rebuild(t, &new) }
+    }
 }
 
 /// The components of a def's type and their syntax: `(type, type node)`.
@@ -82,30 +139,10 @@ fn components(d: &Dump<'_>, tcx: &Tcx, kind: u32, node: u32, t: u32) -> Vec<(u32
     vec![(t, kids.iter().copied().find(|&c| is_type(d.kind(c))))]
 }
 
-/// `t` with its consts (pre-order index) replaced by `map`'s.
-fn replace(tcx: &mut Tcx, t: u32, map: &[(usize, u32)], next: &mut usize) -> u32 {
-    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
-        return t;
-    }
-    let mut kids = vec![];
-    tcx.kids(t, &mut kids);
-    if kids.is_empty() {
-        return t;
-    }
-    let mut new = Vec::with_capacity(kids.len());
-    for c in &kids {
-        if c & CONST_TAG != 0 {
-            new.push(map.iter().find(|m| m.0 == *next).map_or(*c, |m| m.1));
-            *next += 1;
-        } else {
-            new.push(replace(tcx, *c, map, next));
-        }
-    }
-    if new == kids { t } else { tcx.rebuild(t, &new) }
-}
-
 /// Rewrites the types of every def with such a const (module docs); returns the `(def, node)` sites.
-pub fn anon_consts(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx, threads: usize) -> Vec<(u32, u32)> {
+pub fn anon_consts(dump: &Dump<'_>, r: &Resolved, w: &mut World, tcx: &mut Tcx, threads: usize) -> Vec<(u32, u32)> {
+    let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
+    let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let kinds = [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC];
     let (wr, tr) = (&*w, &*tcx);
     let has = super::par_map(&dump.defs, threads, |def| {
@@ -116,43 +153,27 @@ pub fn anon_consts(dump: &Dump<'_>, w: &mut World, tcx: &mut Tcx, threads: usize
         if t == 0 || (matches!(def.kind, dk::FN | dk::ASSOC_FN) && tr.kind(t) != tk::FN_PTR) {
             return false;
         }
-        let mut cs = vec![];
-        consts_of(tr, t, &mut cs);
-        cs.iter().any(|&(c, _)| is_expr(tr, c))
+        has_candidate(tr, t)
     });
     let mut sites = vec![];
     for (def, _) in dump.defs.iter().zip(has).filter(|(_, h)| *h) {
         let t = w.ty_of[def.id as usize];
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
         let comps = components(dump, tcx, def.kind, def.node, t);
+        let mut rw = Rw { d: dump, paths: &paths, w, def: def.id, sites: vec![] };
         let mut new_parts = vec![];
-        let mut changed = false;
         for (ct, node) in comps {
-            let mut cs = vec![];
-            consts_of(tcx, ct, &mut cs);
-            let mut ns = vec![];
-            if let Some(n) = node {
-                const_nodes(dump, n, &mut ns);
-            }
-            let mut map = vec![];
-            if cs.len() == ns.len() && cs.iter().zip(&ns).all(|(c, n)| c.1 == n.1) {
-                for (i, (&(c, _), &(n, _))) in cs.iter().zip(&ns).enumerate() {
-                    if is_expr(tcx, c) {
-                        sites.push((def.id, n));
-                        map.push((i, CONST_TAG | tcx.intern_list(&[ck::UNEVAL, def.id, 0, 3 | n << 2])));
-                    }
-                }
-            }
-            let mut next = 0;
-            let nt = if map.is_empty() { ct } else { replace(tcx, ct, &map, &mut next) };
-            changed |= nt != ct;
-            new_parts.push(nt);
+            new_parts.push(match node {
+                Some(n) => rw.walk(tcx, ct, n),
+                None => ct,
+            });
         }
-        if !changed {
-            continue;
-        }
+        sites.append(&mut rw.sites);
         // A fn pointer type's kids are its inputs and its result (`Tcx::kids`).
-        w.ty_of[def.id as usize] = if fnlike { tcx.rebuild(t, &new_parts) } else { new_parts[0] };
+        let nt = if fnlike { tcx.rebuild(t, &new_parts) } else { new_parts[0] };
+        if nt != t {
+            w.ty_of[def.id as usize] = nt;
+        }
     }
     sites
 }

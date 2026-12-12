@@ -318,7 +318,7 @@ impl Parser {
                 b.commit_and_wait()?
             };
             eprintln!("[profile] final plan + counts + scan + relocate {rest:.2} ms");
-            Self::check_fuel(pass)?;
+            Self::check_fuel(pass, None)?;
             return Ok(init_ms + per_level.iter().sum::<f64>() + rest);
         }
         let b = ctx.begin_batch()?;
@@ -327,26 +327,31 @@ impl Parser {
         self.encode_counts(ctx, &b, pass, pool, prior, first_rec, n)?;
         self.encode_relocate(ctx, &b, pass, pool, &pass.ast, lim.nodes_cap);
         let ms = b.commit_and_wait()?;
-        Self::check_fuel(pass)?;
+        Self::check_fuel(pass, Some(ms))?;
         Ok(ms)
     }
 
     /// `Err` if a kernel loop of the pass ran out of fuel (GPU safety, docs/GPU-SAFETY.md): a record chain walk
     /// (`ctl[CTL_FUEL]`), a unit's budget (`ERR_FUEL`) or the command buffer's pool (`ctl[CTL_POOL]` emptied, also when
     /// a unit ran out of the path budget). Running out is never a syntax error. `CONCORDE_SYN_FUEL=1` prints what the
-    /// command buffer took of both.
-    pub(crate) fn check_fuel(pass: &Pass) -> Result<(), String> {
+    /// command buffer took of both, and its GPU time (`gpu_ms`): divided by the path, an upper bound on what one step
+    /// of the critical path costs on real input.
+    pub(crate) fn check_fuel(pass: &Pass, gpu_ms: Option<f64>) -> Result<(), String> {
         let ctl = pass.ctl.as_slice();
         let budget = pass.path_budget.min(crate::isa::PATH_MAX);
         let path = (ctl[7] as u64 + ctl[6] as u64).saturating_sub((crate::isa::PATH_MAX - budget) as u64);
         if std::env::var_os("CONCORDE_SYN_FUEL").is_some() {
             eprintln!(
                 "[syntax fuel] path {path} of {budget} steps (the longest unit of each level, added up), pool {} of {} \
-                 steps taken, longest record chain {} of {} links",
+                 steps taken, longest record chain {} of {} links, {}",
                 crate::isa::POOL - ctl[5].min(crate::isa::POOL),
                 crate::isa::POOL,
                 ctl[8],
-                crate::isa::REC_WALK_MAX
+                crate::isa::REC_WALK_MAX,
+                gpu_ms.map_or(String::new(), |ms| format!(
+                    "{ms:.2} ms of GPU: at most {:.0} ns per path step",
+                    ms * 1e6 / path.max(1) as f64
+                ))
             );
         }
         if ctl[4] != 0 {
@@ -381,7 +386,7 @@ impl Parser {
         retries: usize,
         lim: ParseLimits,
     ) -> Result<ParseResult, String> {
-        Self::check_fuel(&pass)?;
+        Self::check_fuel(&pass, Some(gpu_ms))?;
         let lvl = pass.lvl.as_slice();
         let units = qtail;
         let errors = self.collect_errors(&pass, trees, units, &lim);

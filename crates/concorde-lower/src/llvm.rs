@@ -113,7 +113,10 @@ pub fn entries(link: &str) -> &'static [Intr] {
 fn sig_fits(sig: &str, ours: &[String], ret: &str) -> bool {
     let Some((ps, r)) = sig.split_once('>') else { return false };
     let ps: Vec<&str> = if ps.is_empty() { vec![] } else { ps.split(',').collect() };
-    r == ret && ps.len() == ours.len() && ps.iter().zip(ours).all(|(&p, o)| p == o || (p == "i" && o == "x"))
+    // An immediate is an integer, or a constant splat vector (`sqshlu`'s shift).
+    r == ret
+        && ps.len() == ours.len()
+        && ps.iter().zip(ours).all(|(&p, o)| p == o || (p == "i" && (o == "x" || o.starts_with('v'))))
 }
 
 /// Bytes of an SVE vector and predicate register in a value (`concorde_layout::calc_union::scalable_type`).
@@ -165,6 +168,18 @@ impl Fx<'_, '_, '_> {
     /// evaluated as an anonymous const of this body.
     fn arch_imm(&mut self, node: u32, t: u32) -> R<i64> {
         let bytes = self.cx.eval_anon(self.tb.def, node, &self.args.clone(), t)?;
+        // A constant splat vector: its first lane.
+        let lane = match self.cx.kind_of(t) {
+            Kind::Adt(a) if a.repr.simd => {
+                let f = self.field_tys(t, 0)?;
+                match f.first().map(|&x| self.cx.kind_of(x)) {
+                    Some(Kind::Array(e, _)) => Some(e),
+                    _ => f.first().copied(),
+                }
+            }
+            _ => None,
+        };
+        let t = lane.unwrap_or(t);
         let tl = self.tl(t)?;
         let n = (tl.size as usize).min(8);
         let mut b = [0u8; 8];

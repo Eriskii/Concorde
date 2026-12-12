@@ -255,6 +255,18 @@ def assert_conds(body):
     return conds
 
 
+# (link name, parameter) -> (lane expression, lane type, lanes, vector type) of a constant splat vector immediate.
+VEC_IMMS = {}
+
+
+def imm_literal(link, k, v):
+    """The wrapper's argument for immediate `k` of `link` with value `v`."""
+    if (link, k) in VEC_IMMS:
+        _, el, n, vt = VEC_IMMS[(link, k)]
+        return f"const {{ core::mem::transmute::<[{el}; {n}], {vt}>([({v}) as {el}; {n}]) }}"
+    return str(v)
+
+
 def imm_info(src_root, d, files_text, consts):
     """For declaration `d`: indices of its immediate parameters and every tuple of values they take, from its callers'
     const generics and static assertions; `None` when it has none."""
@@ -276,9 +288,19 @@ def imm_info(src_root, d, files_text, consts):
             idx = []
             for k, a in enumerate(args):
                 ids = set(re.findall(r'\b[A-Za-z_]\w*\b', a))
-                if not (ids & rt) and k < len(d["params"]) and d["params"][k] in (
-                        "i32", "i64", "u32", "u64", "svpattern", "svprfop"):
+                if ids & rt or k >= len(d["params"]):
+                    continue
+                if d["params"][k] in ("i32", "i64", "u32", "u64", "svpattern", "svprfop"):
                     idx.append(k)
+                elif re.fullmatch(r'\w+x\d+_t', d["params"][k]) and a.strip().startswith("const"):
+                    # A constant splat vector (`const { int16x8_t([N as i16; 8]) }`, `sqshlu`): its lane value is
+                    # the immediate, and the wrapper builds the same vector from it.
+                    m = re.search(r'\[\s*(.*?)\s*(?:;\s*\d+\s*)?\]', a)
+                    vt = re.fullmatch(r'(u?int|float|poly)(\d+)x(\d+)_t', d["params"][k])
+                    if m and vt:
+                        el = {"int": "i", "uint": "u", "poly": "u", "float": "f"}[vt.group(1)] + vt.group(2)
+                        VEC_IMMS[(d["link"], k)] = (m.group(1), el, int(vt.group(3)), d["params"][k])
+                        idx.append(k)
             if not idx:
                 continue
             imm_idx = idx
@@ -308,7 +330,8 @@ def imm_info(src_root, d, files_text, consts):
                         except Exception:
                             pass
                 if ok:
-                    tuples.add(tuple(py_expr(args[k], env) for k in idx))
+                    tuples.add(tuple(py_expr(VEC_IMMS[(d["link"], k)][0] if (d["link"], k) in VEC_IMMS else args[k], env)
+                                     for k in idx))
     if imm_idx is None:
         return None
     return imm_idx, sorted(tuples)

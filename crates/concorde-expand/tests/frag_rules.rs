@@ -45,6 +45,10 @@ fn fragments_follow_rustc() {
 /// recognizers, GPU safety rule 0).
 #[test]
 fn fragments_gpu_equal_cpu() {
+    if let Err(e) = concorde_gpu::safety::unbounded("the GPU macro expander") {
+        eprintln!("skipping: {e}");
+        return;
+    }
     let lab = lab();
     let jobs: Vec<RuleJob> = lab
         .calls

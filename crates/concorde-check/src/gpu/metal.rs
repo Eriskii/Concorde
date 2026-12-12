@@ -136,6 +136,10 @@ fn grow<T: Copy>(ctx: &MetalContext, b: &mut GpuBuffer<T>, need: usize) -> Resul
 impl Metal {
     /// `base` is the interner every worker's solver starts from (`Prepared::tcx`).
     pub fn new(base: &Tcx, st: &Statics, verify: bool) -> Result<Metal, String> {
+        // Not bounded in GPU time yet (docs/GPU-SAFETY.md, "Unbounded paths"): runs only with CONCORDE_GPU_UNBOUNDED=1.
+        concorde_gpu::safety::unbounded(
+            "the GPU type check's Metal backend (chk_fire, chk_fire_pat, chk_fire_field, chk_drain)",
+        )?;
         let mut ctx = MetalContext::empty()?;
         let header = super::msl::header();
         ctx.add_libraries(&specs(&header))?;

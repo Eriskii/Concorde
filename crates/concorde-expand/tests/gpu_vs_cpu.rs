@@ -33,6 +33,10 @@ fn jobs_of(c: &corpus::Corpus) -> Vec<(u32, RuleJob)> {
 
 #[test]
 fn gpu_equals_cpu_on_core_round_zero() {
+    if let Err(e) = concorde_gpu::safety::unbounded("the GPU macro expander") {
+        eprintln!("skipping: {e}");
+        return;
+    }
     let mut c = corpus::load(&[&corpus::CORE]);
     c.ex.start();
     let jobs = jobs_of(&c);

@@ -27,6 +27,21 @@ pub const STEPS_PER_US: f64 = 3850.0;
 /// under, and the guard's error is at `CONCORDE_GPU_MAX_MS` (1,000 ms).
 pub const TARGET_MS: f64 = 50.0;
 
+/// The switch that lets kernels without a time bound run: `CONCORDE_GPU_UNBOUNDED=1`.
+pub const UNBOUNDED_ENV: &str = "CONCORDE_GPU_UNBOUNDED";
+
+/// `Ok` only with `CONCORDE_GPU_UNBOUNDED=1`. A GPU path whose kernels are not bounded in time yet (docs/GPU-SAFETY.md,
+/// "Unbounded paths") calls this before it builds a context, on top of its own switch, so nothing reaches those kernels
+/// without an opt-in that says what it is. `what` names the path in the error.
+pub fn unbounded(what: &str) -> Result<(), String> {
+    if std::env::var_os(UNBOUNDED_ENV).is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    Err(format!(
+        "{what}: its kernels are not bounded in GPU time (docs/GPU-SAFETY.md); set {UNBOUNDED_ENV}=1 to run them anyway"
+    ))
+}
+
 /// One dispatch's worst case in milliseconds: `threads` threads, each with `free` steps of its own and a cap of `cap`
 /// steps at `step_ns` each, sharing a pool of `pool` steps. The latency side is the longest thread; the throughput side
 /// every step the dispatch may take.

@@ -338,6 +338,60 @@ folded into the merge's copy, which reads every op: about 1.5 ms), emit 2.3, has
 7.5 ms). Writing only what `main` can reach would shrink the file about 20 times, but that is the user's call
 ("compile everything").
 
+### Dead-stripping, and code generation from the merge's measure (2026-12-12, agent "strip", load 9-15)
+
+Everything is still compiled; only the image written to disk leaves out what nothing in it refers to, as `ld
+-dead_strip` does (docs/ARCHITECTURE.md allows it; codegen `IR.md`, "Dead-stripping", has the rules):
+
+- **What is kept** (`concorde-codegen/src/strip.rs`): from the entry, the personality and the relocations outside the
+  listed data items, every function a kept one calls or takes the address of, and every data item it addresses with
+  the functions its relocations point at. The data image, the GOT and the TLV templates are written whole. Std hello:
+  10,786 of 62,391 functions (509k of 2.47M ops), 2,598 of 9,713 data items; text 23.9 -> 4.7 MB, file 24.7 -> 5.3 MB.
+  That is what `main` reaches since unwinding and backtraces landed (lowering's replay finds 10,784 functions; with
+  every data relocation a root 14,215, with none 2,957); the earlier estimate of 3k predates them.
+- **Every function is still emitted and checked**: a left-out function's words go to scratch memory at the places they
+  would have with every function kept. An op it cannot emit is reported like any other (`CpuTimes::dead_rejects`), but
+  since the image does not need it no second back-end run follows: the driver stubs the function and reports it. Std
+  hello has two such functions today (`compiler_builtins::...::sqrt_round`, not reached from `main`), which at main
+  cost a second full run of the back end (about 10 ms) on every build.
+- **From the merge's measure:** the merge's copy threads, which write every op anyway, add each op's words to its
+  function's, note landing pads and record each function's references (calls, function addresses, merged data offsets),
+  and list the data items they lay out (`ModuleBuf::measured`, `data_items`). The back end then reads no op before it
+  emits it: the walk goes over the recorded references (breadth first, fetching each function's references a few
+  functions ahead: 0.8-1.3 -> 0.55-0.65 ms), the functions' first words come from a prefix over their words, and each
+  function, kept or not, works out its ops' places as it is emitted (calls and relocations use a table of first words
+  by function id), so nothing indexed by op is filled or cleared (two zeroed 10 MB arrays alone cost 0.5-1.1 ms: the
+  allocator clears a reused block). The merge measures no op column of its own for the same reason.
+- **The import check** (driver): the 27 callers of missing libSystem symbols are found from the merge's list of
+  `CallExt` ops without sorting all 62k functions (1.0-1.3 -> 0.05-0.09 ms).
+- **The GPU path** (`CONCORDE_CG=gpu`, off by default) still writes every function: it does not beat the twin, its
+  output is what the twin writes without stripping (`tests/cpu_twin.rs` compares those), and a zero-size rule there
+  would need new kernels and their bounds for no gain.
+
+Interleaved runs of std hello, main (88a6aca) against this branch, medians of 21 (min in parentheses), load 9 (other
+agents' builds ran throughout and held the GPU, so totals vary by hundreds of ms and say nothing here):
+
+| | main | this branch |
+| --- | ---: | ---: |
+| codegen + link + sign (stage) | 21.3 (18.1) | 8.0 (6.0) |
+| back-end runs | 2 | 1 |
+| import check | 1.27 | 0.09 |
+| back end, one run: what is kept | - | 1.13 |
+| image template (beside) | 2.94 | 0.80 |
+| measure + scan (+ placing) | 2.45 | 0.34 |
+| layout + copy | 0.09 | 0.46 |
+| emit (+ relocations, unwind) | 3.52 | 3.90 |
+| page hashes | 0.81 | 0.23 |
+| write | 5.19 (1.86) | 0.75 (0.49) |
+| merge (lowering) | 3.54 | 3.92 |
+
+With `CONCORDE_STRIP=0` the same binary writes every function and needs two runs again (stage 21.4 ms). The merge's
+measure costs 0.4 ms (its copy threads, 3-4 ms more CPU in all, now end after the data layout); the shards could record
+each function's words where they already look up every op's stencil (`first_missing`), which would make it free. What
+is left of code generation is the emit of every op (2.5-3.9 ms, 80% of it for functions the image leaves out); it is the
+price of compiling everything. Overlapping it with the image's path needs the pool to run two jobs at once, or the
+whole check emitted from the start of code generation beside the walk (about -1 ms, not built).
+
 ## The plan: under 51 ms
 
 ### The floor of the current design
@@ -1184,6 +1238,14 @@ driver's bookkeeping and lowering's start (0.5), the shard setup (0.8, mostly 16
 wanted: the import done by whichever worker finishes the next chunk in order (no thread to be descheduled), and the
 shards' interner copies made from the import's last state while the driver finishes (they need it only once lowering
 starts).
+
+**The import by whichever thread finds the next chunk** (2026-12-12, agent "strip"; `typed_run.rs` `ImportCx`): a
+worker that has checked a chunk imports it and every later chunk already checked, if it is next in order, unless
+another thread is at it (that one looks again after letting go); the calling thread makes the destination interner
+and imports what was checked meanwhile, then finishes chunks with the workers. The work after the middle chunk's
+import runs on whichever thread imports it, at the same point. Results identical (the interner, envs and typed hashes
+and the signature consts' hash, at 4, 8 and 16 threads). From the last worker's end to the stage's end, medians of 21
+at load 12-14: 1.80 -> 1.19 ms and 1.94 -> 1.24 ms (two series); the stage itself within noise.
 
 ## Pending (from the fourth round): verified and committed in the fifth
 

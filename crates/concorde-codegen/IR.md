@@ -269,10 +269,12 @@ driver stubs that function and reports it like any rejected one, without another
   function's first word in a table by function id): a kept one into the image, a left-out one into scratch memory at
   the places its ops would have with every function kept, so its branches and the values its holes check are those of
   the full image.
-- **What was measured:** where the frontend measured the ops as it wrote them (`ModuleBuf::measured`: lowering's merge
-  records every op's words and every function's words, landing pads and references), the back end neither measures nor
-  reads those ops before it emits them; it measures only the others (the base's functions, the entry wrapper, a function
-  stubbed after the merge: `Measured::forget`).
+- **What was measured:** where the frontend measured the functions as it wrote them (`ModuleBuf::measured`: lowering's
+  merge records every function's words, landing pads and references), the back end reads no op before it emits it:
+  the functions' first words come from those words, what the image keeps from those references. It reads the ops of
+  the others first (the base's functions, the entry wrapper, a function stubbed after the merge: `Measured::forget`).
+  Each op is measured once more where it is emitted, and a function whose words differ from the frontend's fails the
+  build (an internal error).
 - **Blocks:** a block belongs to the function whose ops contain it. When stripping, an op that names a block of another
   function is rejected ("names a block of another function"); lowering makes none (std hello: none of 91k block
   references leaves its function).
@@ -282,7 +284,7 @@ driver stubs that function and reports it like any rejected one, without another
   is what `tests/cpu_twin.rs` compares). `tests/strip.rs` checks the rules above and runs every demo stripped and whole.
 
 Std hello (2026-12-12): 10,786 of 62,391 functions kept (509k of 2.47M ops; 2,598 of 9,713 data items reached), text
-23.9 -> 4.7 MB, executable 24.7 -> 5.3 MB. That is what `main` reaches now that it unwinds and prints backtraces
+23.9 -> 4.7 MB, executable 24.7 -> 5.3 MB, the back end 11-12 -> about 6.5 ms per run (docs/SPEED.md, "Dead-stripping"). That is what `main` reaches now that it unwinds and prints backtraces
 (lowering's replay finds 10,784 functions); with every data relocation a root, 14,215 functions would be kept, with none,
 2,957. std's backtraces print `<unknown>` frames as before (the string table is empty), the same frames before and after.
 

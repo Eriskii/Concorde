@@ -53,8 +53,12 @@ non-negotiable.
    kernel is time-bounded.)
 4. **Run GPU tests serially** (`cargo test ... -- --test-threads=1`), one GPU process of yours at a time. Other agents
    and the user's own jobs share the GPU, so waiting for it is normal.
-5. **Known inputs only on the GPU** until every kernel's caps are time-bounded and merged: std builds, M1-M3, the
-   oracle check, crate tests. No tests/ui sweeps or new programs through the GPU stages before then.
+5. **New inputs on the GPU** (2026-12-12): every default-path kernel has a finite time bound per command buffer
+   (`docs/GPU-SAFETY.md`; at most about 190 ms in the conservative model). Small new test programs (the `tests/m*`
+   sets) may go through `concorde`. The tests/ui sweep waits until the lead raises `CONCORDE_GPU_ABORT_MS` to 60 s
+   (after every buffer is well under 100 ms in the conservative model): a queue wait of over 5 s behind the user's own
+   GPU jobs still trips the wire. Kernels gated behind `CONCORDE_GPU_UNBOUNDED=1` (GPU lexer, expander, checker) stay
+   off except on known small inputs.
 6. **Never attach debuggers or samplers** (lldb, gdb, sample, dtrace, Instruments, xctrace, spindump, leaks, vmmap).
    They pop a dialog on the user's screen. Never open apps or windows. Debug with logging, counters and status words.
 7. **Keep Metal libraries small.** If one takes more than ~2 s to compile, stop and shrink it (use small kernels; check

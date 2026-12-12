@@ -47,6 +47,14 @@ impl Fx<'_, '_, '_> {
                 let nd = self.cx.needs_drop(targs[0]);
                 Ok(V::Sc(self.konst(TY_I8, nd as u64), TY_I8))
             }
+            // rustc: the variants of an ADT (a struct or union has one), 0 for any other type.
+            "variant_count" => {
+                let n = match self.cx.kind_of(targs[0]) {
+                    concorde_layout::tycx::Kind::Adt(a) => a.variants.len(),
+                    _ => 0,
+                };
+                Ok(V::Sc(self.konst(TY_I64, n as u64), TY_I64))
+            }
             "abort" | "unreachable" => {
                 self.b.trap();
                 self.b.block();
@@ -230,6 +238,13 @@ impl Fx<'_, '_, '_> {
             }
             "discriminant_value" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("discriminant_value")?;
+                // Only an enum has one: any other type's discriminant is 0 (rustc; `mem::discriminant(&1)`).
+                let is_enum = self.cx.tkind(pt) == tk::ADT
+                    && self.cx.w.kind(self.cx.ent(pt)[1]) == concorde_resolve::consts::dk::ENUM;
+                if !is_enum {
+                    let (ty, _) = self.tint(ret).ok_or("discriminant type")?;
+                    return Ok(V::Sc(self.konst(ty, 0), ty));
+                }
                 let d = sc(self, 0)?;
                 let (s, sty) = self.discr_value(Pl { b: Base::Ptr(d), off: 0, meta: None }, pt)?;
                 let (ty, _) = self.tint(ret).ok_or("discriminant type")?;

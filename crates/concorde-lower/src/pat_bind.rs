@@ -65,6 +65,12 @@ impl Fx<'_, '_, '_> {
                 Ok(())
             }
             k::PAT_SLICE => self.bind_slice(pat, pl, ty, origin),
+            // `box p`: `p` binds in the box's contents. A move out of them clears the scrutinee's flag, as any partial
+            // move by a pattern does here.
+            k::PAT_BOX => {
+                let (bp, inner) = self.box_deref(pl, ty)?;
+                self.bind_pat(self.kids(pat)[0], bp, inner, origin)
+            }
             k::PAT_OR => Ok(()),
             kd => Err(format!("unsupported pattern {}", concorde_check::ast::k::kind_name(kd))),
         }

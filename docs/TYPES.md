@@ -568,6 +568,11 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    literal's variable (`{integer}` against `usize`), which fell back to `i32` (`assert_eq!(v, [0, 1, 2])` with a
    `Vec<usize>` reached `SlicePartialEq<i32> for usize`, which no impl provides: a stub). Oracle 99.31% / 328 semantic
    -> 99.33% / 303 (10,706 compared).
+48. **Box patterns** (`gen_pat.rs`, `fire_pat.rs`; `box_patterns`): `box p` peels references like the other
+   non-reference patterns (rustc's `AdjustMode::Peel`), waits for the matched type, which must be a `Box<T>`, and
+   relates `p` to `T` in the same binding mode (was unsupported). The lowerer tests and binds `p` in the box's
+   contents (`box_deref`); a by-value binding moves out of them and clears the scrutinee's flag like any partial move
+   by a pattern.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against

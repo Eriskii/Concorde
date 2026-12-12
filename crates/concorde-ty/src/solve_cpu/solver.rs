@@ -120,6 +120,11 @@ pub struct Solver<'w> {
 }
 
 impl<'w> Solver<'w> {
+    /// The clauses of param env `id`.
+    pub fn env_list(&self, id: u32) -> &[Clause] {
+        env_clauses(self.table.envs, &self.envs, id)
+    }
+
     pub fn new(w: &'w World, tcx: Tcx) -> Solver<'w> {
         Solver::with_envs(w, tcx, EnvTable { envs: &w.envs, env_of: &w.env_of })
     }

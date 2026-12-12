@@ -62,8 +62,14 @@ impl Chk<'_> {
                         None => self.unsupported(bi, "const parameter type"),
                     },
                     // A trait's const named through the trait (`MinInt::ZERO`): `Self` is inferred, as for
-                    // `Trait::method`.
-                    dk::ASSOC_CONST if self.w.kind(self.w.parent(d)) == dk::TRAIT => {
+                    // `Trait::method`. (`Self::INDEX` inside the trait is the trait's own, with its own parameters:
+                    // the arm below.)
+                    dk::ASSOC_CONST
+                        if self.w.kind(self.w.parent(d)) == dk::TRAIT
+                            && b.children(n).find(|&c| b.kind[c as usize] == k::PATH_SEG).is_none_or(|c| {
+                                self.f.syms.get(b.payload[c as usize] as usize).is_none_or(|s| s != "Self")
+                            }) =>
+                    {
                         let last = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).last();
                         match last {
                             Some(last) => self.use_item(bi, g, d, None, last),

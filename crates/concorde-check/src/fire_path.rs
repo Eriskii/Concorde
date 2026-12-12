@@ -240,7 +240,11 @@ impl Chk<'_> {
         let hits: Vec<u32> = hits.iter().filter(|h| h.0).chain(hits.iter().filter(|h| !h.0)).map(|h| h.1).collect();
         match hits.first() {
             Some(&item) => {
-                self.use_item(bi, g, item, Some((NONE, sr)), last);
+                // On a type parameter, the trait's arguments are those of its where-clause (`Self::INDEX` in
+                // `trait Swizzle<const N: usize>` is `<Self as Swizzle<N>>::INDEX`): the solver matches const
+                // variables without binding them.
+                let given = self.env_trait_args(bi, self.w.parent(item), sr);
+                self.use_item_with(bi, g, item, Some((NONE, sr)), last, &given);
                 Fire::Done
             }
             None if self.phase == 0 && self.is_infer(sr) => Fire::Wait,
@@ -249,6 +253,54 @@ impl Chk<'_> {
                 Fire::Done
             }
         }
+    }
+
+    /// The arguments after `Self` of the one where-clause `sr: tr<..>` of the body's env, for `sr` a type parameter
+    /// (none when there is no such clause or several).
+    fn env_trait_args(&mut self, bi: usize, tr: u32, sr: u32) -> Vec<Option<u32>> {
+        if self.w.kind(tr) != dk::TRAIT || sr & concorde_ty::consts::CONST_TAG != 0 || self.kind(sr) != tk::PARAM {
+            return vec![];
+        }
+        let env = self.bi[bi].env;
+        let mut found: Option<u32> = None;
+        for c in self.s.env_list(env) {
+            if let concorde_ty::solve_cpu::goal::Clause::Trait { trait_def, args } = *c
+                && trait_def == tr
+                && self.s.tcx.list(args).first() == Some(&sr)
+            {
+                if found.is_some_and(|f| f != args) {
+                    return vec![];
+                }
+                found = Some(args);
+            }
+        }
+        let Some(l) = found else { return vec![] };
+        let xs = self.s.tcx.list(l)[1..].to_vec();
+        let mut out = Vec::with_capacity(xs.len());
+        for (i, a) in xs.into_iter().enumerate() {
+            // The env's `Self: Trait<..>` of the trait itself writes a const parameter as the type parameter of its
+            // index: the checker's form is the const parameter.
+            let a = if self.is_const_arg(tr, i + 1) && a & concorde_ty::consts::CONST_TAG == 0 {
+                if self.kind(a) != tk::PARAM {
+                    out.push(None);
+                    continue;
+                }
+                let idx = self.ent(a)[1];
+                let name = (0..self.w.defs.len() as u32)
+                    .find(|&d| {
+                        self.w.kind(d) == dk::CONST_PARAM
+                            && self.w.parent(d) == tr
+                            && self.f.param_index.get(&d) == Some(&idx)
+                    })
+                    .map_or(0, |d| self.w.defs[d as usize].name);
+                let c = self.s.tcx.intern_list(&[concorde_ty::consts::ck::PARAM, idx, name, 0]);
+                concorde_ty::consts::CONST_TAG | c
+            } else {
+                a
+            };
+            out.push(Some(a));
+        }
+        out
     }
 
     /// Types path node `g` as the item `item` (fn or const) with `Self`/impl bound to `sr`.

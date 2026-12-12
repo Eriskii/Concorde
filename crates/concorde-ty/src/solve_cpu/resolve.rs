@@ -41,48 +41,67 @@ impl Solver<'_> {
             .unwrap_or_default()
     }
 
-    fn supertraits_of(&self, t: u32) -> Vec<u32> {
-        self.w
+    /// The supertrait refs of the trait ref `(t, args)` (`args` with `Self` first), their arguments substituted:
+    /// `trait A: PartialEq<Foo> + PartialEq<Bar>` has two, `trait Sub<X>: Super<X>` passes its `X` on.
+    pub fn super_refs(&mut self, t: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
+        let preds: Vec<(u32, u32)> = self
+            .w
             .preds_of(t)
             .iter()
             .filter(|p| p.kind == crate::consts::pk::TRAIT && !p.neg && p.tags & crate::consts::pk::TAG_SUPER != 0)
-            .map(|p| p.b)
-            .filter(|&s| !matches!(self.w.lk(s), lk::SIZED | lk::META_SIZED | lk::POINTEE_SIZED))
+            .filter(|p| !matches!(self.w.lk(p.b), lk::SIZED | lk::META_SIZED | lk::POINTEE_SIZED))
+            .map(|p| (p.b, p.a))
+            .collect();
+        preds
+            .into_iter()
+            .map(|(b, a)| {
+                let l = self.tcx.list(a).to_vec();
+                (b, self.tcx.subst_all(&l, args))
+            })
             .collect()
     }
 
-    /// Vtable slot of `method` in the vtable of `dyn principal`: rustc's segment order (`prepare_vtable_segments`).
-    /// Slots 0..3 are drop glue, size and alignment. Supertraits come depth first, each trait once, each followed by
-    /// its own methods; a supertrait reached after the first leaf was emitted also gets a slot for its vptr.
-    fn vtable_slot(&mut self, dyn_ty: u32, method: u32) -> Option<u32> {
-        let principal = self.tcx.list(self.tcx.ent(dyn_ty)[1])[0];
+    /// Vtable slot of `method` of the trait ref `(parent, targs)` (`targs` with `Self` first) in the vtable of `dyn
+    /// principal`: rustc's segment order (`prepare_vtable_segments`). Slots 0..3 are drop glue, size and alignment.
+    /// Supertraits come depth first, each trait ref once (a trait with other arguments is another segment), each
+    /// followed by its own methods; a supertrait reached after the first leaf was emitted also gets a slot for its
+    /// vptr. A method whose trait ref matches no segment exactly takes the first segment of its trait.
+    fn vtable_slot(&mut self, dyn_ty: u32, method: u32, targs: &[u32]) -> Option<u32> {
+        let l = self.tcx.list(self.tcx.ent(dyn_ty)[1]).to_vec();
+        let parts = super::tcx::dyn_parts(&l);
+        let principal = parts.principal;
+        let mut pargs = vec![dyn_ty];
+        pargs.extend_from_slice(&l[parts.args]);
         struct Frame {
-            t: u32,
+            t: (u32, Vec<u32>),
             emit: bool,
-            sup: Vec<u32>,
+            sup: Vec<(u32, Vec<u32>)>,
             next: usize,
         }
-        let mut visited = vec![principal];
+        let root = (principal, pargs);
+        let mut visited = vec![root.clone()];
         let mut flag = false;
         let mut slot = 3;
-        let mut stack = vec![Frame { t: principal, emit: false, sup: self.supertraits_of(principal), next: 0 }];
+        let sup = self.super_refs(root.0, &root.1);
+        let mut stack = vec![Frame { t: root, emit: false, sup, next: 0 }];
+        let mut first = None;
         loop {
             // Dive to an unvisited trait without unvisited supertraits.
             loop {
                 let top = stack.len() - 1;
                 let mut pushed = None;
                 while stack[top].next < stack[top].sup.len() {
-                    let s = stack[top].sup[stack[top].next];
+                    let s = stack[top].sup[stack[top].next].clone();
                     stack[top].next += 1;
                     if !visited.contains(&s) {
-                        visited.push(s);
+                        visited.push(s.clone());
                         pushed = Some(s);
                         break;
                     }
                 }
                 match pushed {
                     Some(s) => {
-                        let sup = self.supertraits_of(s);
+                        let sup = self.super_refs(s.0, &s.1);
                         stack.push(Frame { t: s, emit: flag, sup, next: 0 });
                     }
                     None => break,
@@ -90,17 +109,21 @@ impl Solver<'_> {
             }
             // Emit it, and its ancestors until one has an unvisited sibling left.
             loop {
-                let fr = stack.pop()?;
-                for m in self.vtable_methods(fr.t) {
+                let Some(fr) = stack.pop() else { return first };
+                let own = fr.t.1 == targs;
+                for m in self.vtable_methods(fr.t.0) {
                     if m == method {
-                        return Some(slot);
+                        if own {
+                            return Some(slot);
+                        }
+                        first.get_or_insert(slot);
                     }
                     slot += 1;
                 }
                 if fr.emit {
                     slot += 1;
                 }
-                let parent = stack.last_mut()?;
+                let Some(parent) = stack.last_mut() else { return first };
                 while parent.next < parent.sup.len() && visited.contains(&parent.sup[parent.next]) {
                     parent.next += 1;
                 }
@@ -138,7 +161,7 @@ impl Solver<'_> {
                 }
                 None => Instance::Unresolved(Status::Err, Why::MissingItem),
             },
-            CandKind::Object => match self.vtable_slot(args[0], item) {
+            CandKind::Object => match self.vtable_slot(args[0], item, &args[..ntr.min(args.len())]) {
                 Some(slot) => Instance::Virtual { method: item, slot },
                 None => Instance::Unresolved(Status::Err, Why::Builtin),
             },

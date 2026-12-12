@@ -70,7 +70,9 @@ impl Chk<'_> {
         let sh = self.shallow(args[0]);
         let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].contains(&p.a);
         self.use_eval = fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF);
+        self.register_nested = true;
         let ans = self.solve_trait_ans(bi, p.a, &args, true);
+        self.register_nested = false;
         let st = ans.status;
         // A selected impl whose nested obligations decide an integer or float literal's type: rustc registers them
         // (`Result<i64, E>: Product<Result<{integer}, E>>` needs `i64: Product<{integer}>`, which only `i64`

@@ -339,6 +339,12 @@ impl Chk<'_> {
         self.is_infer(s) && self.ent(s)[2] == 0
     }
 
+    /// Is `t` a literal's class variable (`{integer}`, `{float}`), which can only become a number type?
+    pub fn is_lit_var(&mut self, t: u32) -> bool {
+        let s = self.shallow(t);
+        self.is_infer(s) && self.ent(s)[2] != 0
+    }
+
     fn output_item(&self, op: u32) -> u32 {
         let names = [
             "arith::Add",

@@ -34,6 +34,8 @@ pub struct Cx<'a> {
     pub small_reserve: u32,
     /// The user's root file as named on the command line (for `Location`s).
     pub user_file: String,
+    /// `-C panic=abort` (`Env::panic_abort`).
+    pub panic_abort: bool,
     /// The `#[panic_handler]` fn (what `panic_impl` calls).
     pub panic_handler: Option<u32>,
     /// `#[track_caller]` per fn def, and the trait of each trait impl (for inherited `#[track_caller]`).

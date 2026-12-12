@@ -230,7 +230,16 @@ impl CfgSet {
 
     /// The cfgs of a user crate: the target's, optionally the debug ones, and extra `--cfg` strings / features.
     pub fn for_user_crate(debug: bool, features: &[String], cfgs: &[String]) -> Self {
-        let mut s = Self::target();
+        // `panic="abort"` among the cfgs (`-C panic=abort`) replaces the target's `panic="unwind"`.
+        let mut s = if cfgs.iter().any(|c| c == "panic=abort") {
+            let mut s = CfgSet::new();
+            for c in TARGET_CFG.iter().filter(|&&c| c != "panic=unwind") {
+                s.insert_str(c);
+            }
+            s
+        } else {
+            Self::target()
+        };
         if debug {
             for c in DEBUG_CFG {
                 s.insert_str(c);

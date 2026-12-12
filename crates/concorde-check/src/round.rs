@@ -174,6 +174,7 @@ impl<'w> Chk<'w> {
             closure_path: FxMap::default(),
             probe_ambiguous: false,
             use_eval: false,
+            register_nested: false,
             closure_salt: 0,
             closure_ret: FxMap::default(),
             closures: vec![],

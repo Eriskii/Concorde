@@ -551,7 +551,6 @@ result that depends on its chunk-mates deviates from rustc, and the mismatches t
    candidate without nested obligations: `<T as DiscriminantKind>::Discriminant: Hash`); a projection selected that
    way takes the bound's binding or a supertrait's (`type D: DInt<H = Self>`, `Int: BitAnd<Output = Self>`), else it
    is rigid.
-
 Since complete's third round ("complete2", 2026-12-12):
 
 45. Solver: **an enum's `DiscriminantKind::Discriminant` is its `repr` integer** (`builtin.rs`, `builtin_proj`;
@@ -647,35 +646,60 @@ From agent drops' reports (tests/ui sweep):
    coercion site and reifies (it stayed a zero-sized fn item, and calling it crashed).
    M4 `f15_fnref_rest_tuples`.
 
+Since the tests/ui sweep's fixes ("sweep", 2026-12-12; M4 `f18`-`f20`):
+
+63. **A literal unsizes to `dyn`** (`fire_basic.rs`, `fire_coerce`, `is_lit_var`; 2026-12-12, "sweep"): `&22` (or
+   `*const {float}`) against `&dyn Tr` is an unsizing coercion: a literal's class variable is never an object type,
+   so the reference coercion no longer unifies it with the target (`heads_compatible` lets a variable through), and
+   the object's trait goes in as the obligation (`unsize_hint`). The unification had failed silently, so no `Unsize`
+   was recorded and the thin pointer was stored as a fat one (a garbage vtable: `let a: &dyn Foo = &22` crashed).
+64. **Solver: vtable slots by trait ref** (`solve_cpu/resolve.rs`, `vtable_slot`, `super_refs`): a supertrait named
+   with other arguments is another segment (`trait A: PartialEq<Foo> + PartialEq<Bar>`, rustc's segments are trait
+   refs), and the slot of `<dyn A as PartialEq<Bar>>::eq` is in the segment whose arguments match. The lowerer builds
+   the vtable over the same refs (`dynobj.rs`, `vtable`): each impl is resolved with the segment's arguments (they
+   were left out, so a generic supertrait's slots were null).
+65. **Nested obligations** (`fire.rs`, `nested_obligations`; `fire_oblig.rs` sets `register_nested`): when a registered
+   obligation selects an impl, the impl's where-clauses with the impl's arguments become obligations of the body if
+   they still hold inference variables, as rustc's fulfillment registers them. `Vec<?T>: PartialEq<&[usize]>` selects
+   `impl PartialEq<&[U]> for Vec<T, A> where T: PartialEq<U>`; `?T: PartialEq<usize>` then waits and decides a
+   literal's variable (`{integer}` against `usize`), which fell back to `i32` (`assert_eq!(v, [0, 1, 2])` with a
+   `Vec<usize>` reached `SlicePartialEq<i32> for usize`, which no impl provides: a stub). Oracle 99.31% / 328 semantic
+   -> 99.33% / 303 (10,706 compared).
+66. **Box patterns** (`gen_pat.rs`, `fire_pat.rs`; `box_patterns`): `box p` peels references like the other
+   non-reference patterns (rustc's `AdjustMode::Peel`), waits for the matched type, which must be a `Box<T>`, and
+   relates `p` to `T` in the same binding mode (was unsupported). The lowerer tests and binds `p` in the box's
+   contents (`box_deref`); a by-value binding moves out of them and clears the scrutinee's flag like any partial move
+   by a pattern.
+
 From agent "complete3" (2026-12-12):
 
-63. **An obligation whose selection leaves impl parameters unbound stays pending** (`fire_oblig.rs`; the answer through
+67. **An obligation whose selection leaves impl parameters unbound stays pending** (`fire_oblig.rs`; the answer through
    `fire.rs`, `solve_trait_ans`): `&?X: PartialEq<[{integer}; 2]>` selects `impl PartialEq<[U; N]> for &[T]`, whose
    `T` only `?X` determines (the solver answers `Err(Unbound)`); rustc keeps the obligation, and its nested `T:
    PartialEq<U>` makes the literals `u32` once `?X` (an index output still to normalize) is `[u32]`. It was dropped,
    the literals fell back to `i32`, and `assert_eq!(&log.borrow()[..], [50000001, ..])` called a stub
    `SpecArrayEq::spec_eq::<u32, i32>` (tests/ui `drop/issue-23611-enum-swap-in-drop`). It waits while an argument
    holds an inference variable, retried when one changes. `String::from_utf16le` / `be` check now.
-64. **`Trait::<A>::method` takes the trait's arguments from the path** (`gen_misc.rs`, `gen_path`): the segment before
+68. **`Trait::<A>::method` takes the trait's arguments from the path** (`gen_misc.rs`, `gen_path`): the segment before
    the method's gives the trait's parameters after `Self`, the last one the method's own (the trait segment's were
    taken for the method's and dropped). `Extend::<(K, V)>::extend_reserve(self, n)` in the `(&K, &V)` impls of
    `HashMap` / `HashSet` (std's and hashbrown's, 5 bodies) left `A` to inference.
-65. Solver: **among several where-clauses that match, rustc's preferences** (`assemble.rs`): a clause that matches only
+69. Solver: **among several where-clauses that match, rustc's preferences** (`assemble.rs`): a clause that matches only
    by taking an unnormalized projection for the goal's type (`clause_matches` assumes such pairs equal) loses to one
    that matches exactly, and a where-clause beats an associated type's item bound (the env holds both, `env.rs`;
    rustc keeps alias bounds apart and prefers the where-clause). `Iterator::try_collect`'s `<I::Item as
    Try>::Residual: Residual<?U>` matched `..: Residual<B>` (the where-clause) and `..: Residual<<I::Item as
    Try>::Output>` (`type Residual: Residual<Self::Output>`): ambiguous, so `?U` stayed open. `try_collect`,
    `try_find`, `try_reduce` check now.
-66. **An `impl Trait` parameter is `Sized`** (`prep/synth.rs`, `synth_params`): the implicit sizedness bound of a type
+70. **An `impl Trait` parameter is `Sized`** (`prep/synth.rs`, `synth_params`): the implicit sizedness bound of a type
    parameter, `MetaSized` with `?Sized`, none with an explicit one (as `sizedness_of_bounds` in `preds.metal`). It had
    none, so `Enumerate<impl Iterator>: Iterator` (`I: Sized` in the impl) failed and no adapter method over an
    `impl Trait` parameter was found (`VecDeque::write_iter`, `resize_with`).
-67. **A method probe gives a trait's const parameters const variables** (`probe.rs`, `trait_applicable`): a type
+71. **A method probe gives a trait's const parameters const variables** (`probe.rs`, `trait_applicable`): a type
    variable there matched no impl (`iter.spec_next_chunk()` in `core::array::iter_next_chunk`, `SpecNextChunk<T,
    const N: usize>`).
 
-   Oracle after 63-67: 10,721 compared, 99.38% exact, 218 semantic (from 10,717 / 99.37% / 244). Std hello: 54,486
+   Oracle after 67-71: 10,721 compared, 99.38% exact, 218 semantic (from 10,717 / 99.37% / 244). Std hello: 54,486
    bodies clean (54,472), check failures 45 -> 31, lowering failures 34 -> 30, stubs 60 -> 56. M4
    `f16_pending_obligations`.
 

@@ -95,6 +95,14 @@ impl Fx<'_, '_, '_> {
                 self.enter(end);
                 Ok(())
             }
+            // `box p`: `p` binds in the box's contents (a move out of them is a move of that part, `BOX_STEP`).
+            k::PAT_BOX => {
+                let (bp, inner) = self.box_deref(pl, ty)?;
+                path.push(crate::moves::BOX_STEP);
+                let r = self.bind_at(self.kids(pat)[0], bp, inner, origin, path);
+                path.pop();
+                r
+            }
             kd => Err(format!("unsupported pattern {}", concorde_check::ast::k::kind_name(kd))),
         }
     }

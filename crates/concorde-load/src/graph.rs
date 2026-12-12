@@ -51,9 +51,9 @@ macro_rules! krate {
     };
 }
 
-/// The graph. Order is the crate id: core, alloc, std first, then the dependencies, the two shims, and the two
-/// crates only `proc_macro` needs.
-pub static STD_GRAPH: [CrateSpec; 22] = [
+/// The graph. Order is the crate id: core, alloc, std first, then the dependencies, the two shims, the two crates
+/// only `proc_macro` needs, and the three of libtest (`extern crate test`: `LoadOptions::test`).
+pub static STD_GRAPH: [CrateSpec; 25] = [
     krate!("core", 2024, "core/src/lib.rs", features: &[], deps: &[]),
     krate!("alloc", 2024, "alloc/src/lib.rs", features: &[], deps: &[("compiler_builtins", "compiler_builtins"), ("core", "core")]),
     krate!(
@@ -206,7 +206,41 @@ pub static STD_GRAPH: [CrateSpec; 22] = [
         deps: &[SW_CORE],
         default: false
     ),
+    krate!(
+        "test",
+        2024,
+        "test/src/lib.rs",
+        features: &[],
+        cfgs: &[],
+        env: &[],
+        deps: &[("core", "core"), ("getopts", "getopts"), ("libc", "libc"), ("std", "std")],
+        default: false
+    ),
+    krate!(
+        "getopts",
+        2021,
+        "vendor/getopts-0.2.24/src/lib.rs",
+        features: &["core", "rustc-dep-of-std", "std"],
+        cfgs: &[],
+        env: &[],
+        deps: &[SW_CORE, ("std", "rustc_std_workspace_std")],
+        default: false
+    ),
+    krate!(
+        "rustc_std_workspace_std",
+        2024,
+        "rustc-std-workspace-std/lib.rs",
+        features: &[],
+        cfgs: &[],
+        env: &[],
+        deps: &[("std", "std")],
+        default: false
+    ),
 ];
+
+/// The crates loaded only when asked for (`LoadOptions::proc_macro`, `LoadOptions::test`).
+pub const PROC_MACRO_CRATES: &[&str] = &["proc_macro", "rustc_literal_escaper"];
+pub const TEST_CRATES: &[&str] = &["test", "getopts", "rustc_std_workspace_std"];
 
 /// Id of the crate called `name` in the std graph.
 pub fn crate_id(name: &str) -> Option<CrateId> {
@@ -239,6 +273,9 @@ mod tests {
             }
         }
         assert_eq!(STD_GRAPH.iter().filter(|c| c.default).count(), 20);
+        for c in STD_GRAPH.iter().filter(|c| !c.default) {
+            assert!(PROC_MACRO_CRATES.contains(&c.name) || TEST_CRATES.contains(&c.name), "{}", c.name);
+        }
         for (c, _, _) in MACRO_MODULES {
             assert_eq!(STD_GRAPH[*c as usize].name, "libc");
         }

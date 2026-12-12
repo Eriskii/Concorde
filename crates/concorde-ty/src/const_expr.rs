@@ -1,11 +1,13 @@
-//! A small integer constant evaluator for discriminant expressions (`1 << 5`, `-3`, `0x10 + 2`, `(1 << 3) | 1`),
-//! over lexer token texts. Anything else (paths, calls, casts of non-literals) is `None`: that needs const eval.
+//! A small integer constant evaluator for discriminant expressions (`1 << 5`, `-3`, `0x10 + 2`, `(1 << 3) | 1`,
+//! `!0 as u8`, `u64::MAX as i128 + 1`), over lexer token texts. A name or path (`FOO`, `Foo::X`) is the caller's
+//! (`eval_with`). Anything else (calls, blocks, other casts) is `None`: that needs const eval.
 
 pub fn eval(toks: &[String]) -> Option<i128> {
     eval_with(toks, &|_: &str| None)
 }
 
-/// `eval` with `name` giving the value of a bare identifier (a const item of the enum's module).
+/// `eval` with `name` giving the value of an identifier or path (`FOO`, `Foo::X`: a const item of the enum's module, a
+/// variant of another enum).
 pub fn eval_with(toks: &[String], name: &dyn Fn(&str) -> Option<i128>) -> Option<i128> {
     // `<<` and `>>` may arrive as two tokens.
     let mut t: Vec<String> = Vec::new();
@@ -13,6 +15,7 @@ pub fn eval_with(toks: &[String], name: &dyn Fn(&str) -> Option<i128>) -> Option
         match (t.last().map(|x| x.as_str()), s.as_str()) {
             (Some("<"), "<") => *t.last_mut().unwrap() = "<<".into(),
             (Some(">"), ">") => *t.last_mut().unwrap() = ">>".into(),
+            (Some(":"), ":") => *t.last_mut().unwrap() = "::".into(),
             _ => t.push(s.clone()),
         }
     }
@@ -45,13 +48,8 @@ impl P<'_> {
     }
 
     fn expr(&mut self, min: u8) -> Option<i128> {
-        let mut lhs = self.unary()?;
+        let mut lhs = self.cast()?;
         while let Some(op) = self.peek().map(str::to_string) {
-            if op == "as" {
-                // `x as T`: the value is kept (discriminants are checked against the type elsewhere).
-                self.i += 2;
-                continue;
-            }
             let Some(pr) = prec(&op).filter(|&p| p >= min) else { break };
             self.i += 1;
             let rhs = self.expr(pr + 1)?;
@@ -71,11 +69,27 @@ impl P<'_> {
         Some(lhs)
     }
 
+    /// A unary expression and its casts: `x as T` keeps the bits of integer type `T` (`!0 as u8` is 255, `-1 as u8`
+    /// 255); a cast to another type is `None`.
+    fn cast(&mut self) -> Option<i128> {
+        let mut v = self.unary()?;
+        while self.peek() == Some("as") {
+            let (bits, signed) = int_type(self.t.get(self.i + 1)?)?;
+            self.i += 2;
+            v = wrap(v, bits, signed);
+        }
+        Some(v)
+    }
+
     fn unary(&mut self) -> Option<i128> {
         match self.peek()? {
             "-" => {
                 self.i += 1;
                 self.unary()?.checked_neg()
+            }
+            "!" => {
+                self.i += 1;
+                Some(!self.unary()?)
             }
             "(" => {
                 self.i += 1;
@@ -87,16 +101,65 @@ impl P<'_> {
                 Some(v)
             }
             s => {
-                let v = match literal(s) {
-                    Some(v) => v,
-                    None if s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => (self.name)(s)?,
-                    None => return None,
-                };
+                if let Some(v) = literal(s) {
+                    self.i += 1;
+                    return Some(v);
+                }
+                if !s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    return None;
+                }
+                // A path: `NAME`, `Foo::X`, or an integer type's `MAX` / `MIN` / `BITS`.
+                let mut path = s.to_string();
                 self.i += 1;
-                Some(v)
+                while self.peek() == Some("::")
+                    && self
+                        .t
+                        .get(self.i + 1)
+                        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                {
+                    path.push_str("::");
+                    path.push_str(&self.t[self.i + 1]);
+                    self.i += 2;
+                }
+                if let Some((ty, item)) = path.split_once("::")
+                    && let Some((bits, signed)) = int_type(ty)
+                {
+                    return match item {
+                        "MAX" if signed => Some((1i128 << (bits - 1)) - 1),
+                        "MAX" => Some(((1u128 << bits) - 1) as i128),
+                        "MIN" if signed => Some(-(1i128 << (bits - 1))),
+                        "MIN" => Some(0),
+                        "BITS" => Some(bits as i128),
+                        _ => None,
+                    };
+                }
+                (self.name)(&path)
             }
         }
     }
+}
+
+/// Width and signedness of an integer type name (`usize` and `isize`: 64 bits).
+fn int_type(t: &str) -> Option<(u32, bool)> {
+    let signed = t.starts_with('i');
+    let bits = match t.strip_prefix(['i', 'u'])? {
+        "8" => 8,
+        "16" => 16,
+        "32" => 32,
+        "64" | "size" => 64,
+        "128" => 128,
+        _ => return None,
+    };
+    Some((bits, signed))
+}
+
+/// `v` as an integer of `bits` bits: the low bits, sign-extended if `signed`.
+fn wrap(v: i128, bits: u32, signed: bool) -> i128 {
+    if bits >= 128 {
+        return v;
+    }
+    let low = (v as u128) & ((1u128 << bits) - 1);
+    if signed && low >> (bits - 1) & 1 == 1 { (low | !((1u128 << bits) - 1)) as i128 } else { low as i128 }
 }
 
 fn literal(s: &str) -> Option<i128> {
@@ -116,4 +179,29 @@ fn literal(s: &str) -> Option<i128> {
         return None;
     }
     i128::from_str_radix(&digits, radix).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(s: &str) -> Option<i128> {
+        let toks: Vec<String> = s.split_whitespace().map(str::to_string).collect();
+        eval_with(&toks, &|n| (n == "Foo::X").then_some(42))
+    }
+
+    #[test]
+    fn casts_paths_and_limits() {
+        assert_eq!(ev("1 << 5"), Some(32));
+        assert_eq!(ev("! 0 as u8"), Some(255));
+        assert_eq!(ev("- 1 as u8"), Some(255));
+        assert_eq!(ev("- 1_i8"), Some(-1));
+        assert_eq!(ev("u64 :: MAX as i128 + 1"), Some(1 << 64));
+        assert_eq!(ev("i8 :: MIN"), Some(-128));
+        assert_eq!(ev("Foo :: X as isize - 3"), Some(39));
+        assert_eq!(ev("0x1FFF0u32 | ( Foo :: X as u32 )"), Some(0x1FFF0 | 42));
+        assert_eq!(ev("300 as u8"), Some(44));
+        assert_eq!(ev("Bar :: Y"), None);
+        assert_eq!(ev("1 as f32"), None);
+    }
 }

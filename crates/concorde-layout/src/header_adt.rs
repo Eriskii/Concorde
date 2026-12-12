@@ -146,11 +146,30 @@ impl AdtTable {
 }
 
 /// The value of the const item `name` declared in the module of the item at node `item`, evaluated from its
-/// initializer's tokens (`depth` bounds the chain of consts naming consts).
+/// initializer's tokens, or of the variant `Enum::Variant` of an enum of that module (its discriminant; `depth`
+/// bounds the chain of consts naming consts).
 fn module_const(d: &Dump, item: u32, name: &str, depth: u32) -> Option<i128> {
     let p = &d.c.parsed;
     let def = d.def_of(item)?;
     let module = d.defs.get(def as usize)?.parent;
+    if let Some((en, var)) = name.split_once("::") {
+        if depth == 0 || var.contains("::") {
+            return None;
+        }
+        let e = d.defs.iter().find(|x| x.kind == dk::ENUM && x.parent == module && d.sym(x.name) == en)?;
+        let vars: Vec<u32> = d
+            .children(e.node)
+            .into_iter()
+            .filter(|&c| d.kind(c) == ast::VARIANT && d.c.dead.as_slice()[c as usize] == 0)
+            .collect();
+        let i = vars.iter().position(|&v| d.def_of(v).is_some_and(|vd| d.sym(d.defs[vd as usize].name) == var))?;
+        // The variants up to this one only (a later one may name it: `Y = Foo::X as isize - 3`).
+        let bits = *enum_discrs_at(d, e.node, &vars[..=i], depth - 1).ok()?.get(i)?;
+        let ty = parse_repr(d, e.node).discr_type();
+        let n = ty.integer().size() * 8;
+        let v = if ty.is_signed() && n < 128 && bits >> (n - 1) & 1 == 1 { bits | !((1u128 << n) - 1) } else { bits };
+        return Some(v as i128);
+    }
     let c = d.defs.iter().find(|x| x.kind == dk::CONST && x.parent == module && d.sym(x.name) == name)?;
     let init = d.children(c.node).into_iter().find(|&k| d.kind(k) == ast::CONST_INIT)?;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[init as usize] as usize, p.ast.tok_hi.as_slice()[init as usize] as usize);
@@ -164,6 +183,11 @@ fn module_const(d: &Dump, item: u32, name: &str, depth: u32) -> Option<i128> {
 /// Discriminant bits of each variant: the written literal or the previous plus one, truncated to the discriminant
 /// type (`repr(int)`, else `isize`).
 fn enum_discrs(d: &Dump, e: u32, vars: &[u32]) -> Result<Vec<u128>, String> {
+    enum_discrs_at(d, e, vars, 4)
+}
+
+/// `enum_discrs` with `depth` bounding the chain of names the expressions follow.
+fn enum_discrs_at(d: &Dump, e: u32, vars: &[u32], depth: u32) -> Result<Vec<u128>, String> {
     let p = &d.c.parsed;
     let repr = parse_repr(d, e);
     let bytes = repr.discr_type().integer().size();
@@ -176,7 +200,7 @@ fn enum_discrs(d: &Dump, e: u32, vars: &[u32]) -> Result<Vec<u128>, String> {
             let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
             // A bare name is a const item of the enum's module whose initializer evaluates the same way (miniz's
             // `FailedCannotMakeProgress = TINFL_STATUS_FAILED_CANNOT_MAKE_PROGRESS as i8`).
-            next = crate::const_expr::eval_with(&toks, &|nm| module_const(d, e, nm, 4));
+            next = crate::const_expr::eval_with(&toks, &|nm| module_const(d, e, nm, depth));
         }
         match next {
             Some(x) => out.push(truncate(x as u128, bytes)),

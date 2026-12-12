@@ -274,6 +274,22 @@ impl Chk<'_> {
                 }
                 self.unify(t, pt);
             }
+            // `box p` (`box_patterns`): the matched type is a `Box<T>`, and `p` matches `T` in the same binding mode
+            // (a box pattern peels references like the others: rustc's `AdjustMode::Peel`).
+            k::PAT_BOX => {
+                let inner = match self.kind(pt) {
+                    tk::ADT if self.ent(pt)[1] == self.lang.boxed => self.list(self.ent(pt)[2])[0],
+                    tk::INFER => return Fire::Wait,
+                    _ => {
+                        self.stats.mismatches += 1;
+                        return Fire::Done;
+                    }
+                };
+                if let Some(&c) = kids.first() {
+                    self.set_child(bi, c, inner, mode);
+                }
+                self.unify(t, pt);
+            }
             k::PAT_SLICE => {
                 let e = match self.kind(pt) {
                     tk::SLICE | tk::ARRAY => self.ent(pt)[1],

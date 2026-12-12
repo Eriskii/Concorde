@@ -112,7 +112,59 @@ impl Chk<'_> {
         if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
             self.bind_consts(&sol, &r, env);
         }
+        if sol.ans.status == Status::Ok && apply && self.register_nested {
+            self.nested_obligations(bi, &sol);
+        }
         sol.ans
+    }
+
+    /// rustc's nested obligations: the where-clauses of the impl a selection chose, with the impl's arguments, become
+    /// obligations of the body when they still hold inference variables. `Vec<?T>: PartialEq<&[usize]>` selects `impl
+    /// PartialEq<&[U]> for Vec<T, A> where T: PartialEq<U>`, so `?T: PartialEq<usize>` waits until `?T` is known, and
+    /// a literal's variable (`{integer}: PartialEq<usize>`) is decided by it instead of falling back to `i32`.
+    fn nested_obligations(&mut self, bi: usize, sol: &concorde_ty::solve_cpu::Solution) {
+        use concorde_ty::solve_cpu::CandKind;
+        if sol.ans.cand != CandKind::Impl || sol.ans.args == 0 || sol.ans.args == UNSET {
+            return;
+        }
+        let Some(rec) = self.s.w.impls.get(sol.ans.rec as usize) else { return };
+        let def = rec.def;
+        let ia = self.s.tcx.list(sol.ans.args).to_vec();
+        if ia.contains(&UNSET) {
+            return;
+        }
+        let ia: Vec<u32> = ia.into_iter().map(|a| self.s.tcx.uncanon(a, &sol.vars)).collect();
+        let preds: Vec<(u32, u32)> = self
+            .s
+            .w
+            .preds_of(def)
+            .iter()
+            .filter(|p| p.kind == concorde_ty::consts::pk::TRAIT && !p.neg && p.b != self.lang.sized)
+            .map(|p| (p.b, p.a))
+            .collect();
+        for (tr, a) in preds {
+            let l = self.s.tcx.list(a).to_vec();
+            let args: Vec<u32> = l.iter().map(|&x| self.s.tcx.subst(x, &ia)).collect();
+            let open = args.iter().any(|&x| {
+                let r = self.resolve(x);
+                self.s.tcx.arg_flags(r) & tf::HAS_INFER != 0
+            });
+            if !open {
+                continue;
+            }
+            let li = self.s.tcx.intern_list(&args);
+            self.push(crate::cx::Pending {
+                kind: crate::cx::pk::OBLIG,
+                body: bi as u32,
+                node: NONE,
+                a: tr,
+                b: li,
+                c: 0,
+                seen: 0,
+                alive: true,
+            });
+            self.stats.created[crate::cx::pk::OBLIG as usize] += 1;
+        }
     }
 
     /// Whether `a` is or holds a const inference variable (`a` resolved: `resolve` follows the bound ones). The walk

@@ -351,7 +351,7 @@ fn attempt_typed<'w>(
 
 /// `run_typed` imports each chunk beside the workers (`typed_run.rs`); `finish_typed` below is the import after the
 /// fact, for the GPU path.
-pub use crate::typed_run::{EnvLater, Shared, run_typed, run_typed_beside, run_typed_shared};
+pub use crate::typed_run::{AfterImport, EnvLater, Shared, run_typed, run_typed_beside, run_typed_shared};
 
 /// Moves the chunks' results (in chunk order) into `tcx`: their deltas imported serially, the results rewritten in
 /// parallel on `threads` threads.

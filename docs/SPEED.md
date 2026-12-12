@@ -382,7 +382,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    (the rest would be two CPU-bound phases sharing the same 16 cores); a pipelined tail without the new interner gets
    most of it. Design and estimate in "Check and lower overlapped: design" below: -7 to -8 ms for the pipelined tail,
    -10 to -12 ms for the full overlap. The pipelined tail is done (seventh round, `6753af6`): the tail 13.8 -> 3.9 ms
-   in a trace, total -11.2 ms at load 3 (below).
+   in a trace, total -11.2 ms at load 3 (below). Measured again after lowering without rounds (2026-12-12): what is
+   left to overlap is about 4 ms; a pipelined start took the last chunk -> shards working from 4.1 to 2.2 ms, so the
+   shared interner (design B) is not worth building ("What overlaps, measured", below).
 7. **A cheaper checker per node.** The profile (`TYPES.md`) has no dominant category: solver `drive` 107 ms, typed
    results 75, `gen_all` 64, interning 1.6M calls about 50 ms, all summed. An allocation-free arena layout (node
    variables in a flat array, types built in a bump arena and interned once at chunk end, no `HashMap` per body)
@@ -977,6 +979,42 @@ included (interning is about 50 ms of the check's CPU). Owners: concorde-ty (typ
 Estimate -10 to -12 ms, of which A gives -7 to -8: B only after A, and only together with item 7 (a cheaper checker
 per node), which rewrites the same interner paths. Neither was implemented this round (A needs GPU runs to verify, and
 the GPU tripwire was set from 23:26).
+
+**What overlaps, measured (2026-12-12, after lowering without rounds; std hello, load 5-12).** From the check's start:
+its last chunk is checked at 33-36 ms, and every check worker is busy until the last 1-2 ms (16, 13, 7, 0 chunks
+running in the last three); the process gets 12-13 cores during the check under this load (16 workers and the import
+thread on 18 cores, so on a quiet machine at most one core is idle). What follows the last chunk is serial: at main,
+the import catching up (0.4-1.4 ms; 3-6 ms when the import thread is descheduled under load, which raising its QoS to
+user-interactive did not change), the last finishing and joins (0.5), the driver's bookkeeping (0.3), the signature
+consts' check (1.3-1.4), lowering's start (0.25), partition (0.5) and the shard threads' start and setup (0.8): the
+shards start lowering 4.1 ms (median of 21) after the last chunk, at 3 cores on average. That gap, plus one idle core
+during the check, is all a full overlap could win: about 4 ms quiet, a little more under load. Design B would buy that
+with every `Tcx` access going through a branch; a pipelined start gets most of it, so B is not worth building.
+
+**The pipelined start, as built** (`typed_run.rs` `AfterImport`, `session.rs` `check_sig_consts_on`, the driver's
+`SigBeside`, `shards.rs`, `shards/claim.rs`, `shards/done.rs`):
+
+- The signature consts are checked on the import thread after the middle chunk's import (a fixed point, so the
+  interner's ids do not depend on timing), where it has time to spare; they are prepared by then (4.6-7.4 ms into the
+  check, the check point at 21-24 ms). The interner's order changes (the "type check" hash now includes them);
+  std hello's executable does not.
+- The check's leftover (emptied) bodies are dropped on a thread of their own (0.3 ms after the last chunk).
+- Lowering has no partition: the roots are one queue that the shards take runs from (a 32nd of what is left, at least
+  16 roots: long runs first, short ones last), and the shard threads are started in a tree (four from the driver's
+  thread, each starting three) instead of one after another.
+- The entry wrapper (`build_entry`, after the merge) runs const evaluation on the driver's context, whose evaluator
+  had not run yet: it now takes a shard's scratch modules and stacks, already faulted in (0.7-1.4 -> 0.33 ms).
+
+Interleaved runs, main (2be1100) against this, medians of 21 at load 9-11, in ms after the last chunk is checked:
+shards start lowering 4.10 -> 2.18, lowering ends 36.83 -> 32.84; from the check's start to lowering's end 73.7 ->
+67.8. Per stage (21 runs, load 7-9): type check + session 39.2 -> 38.7, lower 36.4 -> 33.5. Behavior: gates, M4 9/9,
+the same executable for 4, 9 and 16 threads.
+
+Left between the last chunk and lowering: the import catching up (0.4-0.6 quiet), the finishing and joins (0.3), the
+driver's bookkeeping and lowering's start (0.5), the shard setup (0.8, mostly 16 interner copies at once). Next, if
+wanted: the import done by whichever worker finishes the next chunk in order (no thread to be descheduled), and the
+shards' interner copies made from the import's last state while the driver finishes (they need it only once lowering
+starts).
 
 ## Pending (from the fourth round): verified and committed in the fifth
 

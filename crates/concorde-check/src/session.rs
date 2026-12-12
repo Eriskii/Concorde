@@ -30,6 +30,36 @@ pub struct Session<'w> {
     pub closed: bool,
 }
 
+/// `Session::check_sig_consts` without a session, for a thread of the check's own (`exec::run_typed_shared`'s
+/// `after`): the consts checked as one wave into `tcx`, with the param env table `envs` when it is not installed in `w`
+/// (as the check's workers read it); `Session::put_sig_consts` takes the results. The interner ends as
+/// `check_sig_consts` leaves it.
+pub fn check_sig_consts_on(
+    f: &Facts,
+    w: &World,
+    envs: Option<concorde_ty::solve_cpu::EnvTable<'_>>,
+    tcx: &mut Tcx,
+    bodies: Vec<crate::ast::Body>,
+) -> Vec<((u32, u32), Arc<TypedBody>)> {
+    if bodies.is_empty() {
+        return vec![];
+    }
+    let keys: Vec<(u32, u32)> = bodies.iter().map(|b| (b.def, b.sig_len)).collect();
+    let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+    let t = std::mem::replace(tcx, spare);
+    let lang = Lang::new(f);
+    let refs: Vec<&crate::ast::Body> = bodies.iter().collect();
+    let solver = match envs {
+        Some(e) => Solver::with_envs(w, t, e),
+        None => Solver::new(w, t),
+    };
+    let mut chk = Chk::new(f, w, solver, &lang, refs);
+    chk.run();
+    let out = chk.typed();
+    *tcx = chk.into_solver().tcx;
+    keys.into_iter().zip(out).map(|(k, tb)| (k, Arc::new(tb))).collect()
+}
+
 impl<'w> Session<'w> {
     pub fn new(f: &'w Facts, w: &'w World) -> Session<'w> {
         let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
@@ -67,6 +97,19 @@ impl<'w> Session<'w> {
         let map = Arc::make_mut(&mut self.sig_consts);
         for (k, tb) in keys.into_iter().zip(out) {
             map.insert(k, Arc::new(tb));
+        }
+        self.waves += 1;
+    }
+
+    /// Takes the results of `check_sig_consts_on` (the signature consts checked elsewhere, into the interner this
+    /// session's caller uses).
+    pub fn put_sig_consts(&mut self, done: Vec<((u32, u32), Arc<TypedBody>)>) {
+        if done.is_empty() {
+            return;
+        }
+        let map = Arc::make_mut(&mut self.sig_consts);
+        for (k, tb) in done {
+            map.insert(k, tb);
         }
         self.waves += 1;
     }

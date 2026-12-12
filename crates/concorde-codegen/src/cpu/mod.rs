@@ -513,7 +513,8 @@ impl CpuBackend {
                             None => (0, p.pre, true, 0),
                             Some(r) => (fs.starts[r] as usize, fs.end(r, n) as usize, fs.live[r], p.base[r]),
                         };
-                        (ids.clear(), offs.clear());
+                        ids.clear();
+                        offs.clear();
                         let mut b = b0;
                         for op in &ops[s..e] {
                             let (id, w) = tab.op_id_words(op);

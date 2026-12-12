@@ -287,7 +287,10 @@ pub fn run_with<R: Send>(
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early)?);
+        let room = std::env::var_os("CONCORDE_FRONT_BODY_ROOM")
+            .is_none_or(|v| v != "0")
+            .then_some((ld.n_tokens / 2, ld.n_nodes * 2));
+        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?);
         tm.bodies = ms(t);
     }
 

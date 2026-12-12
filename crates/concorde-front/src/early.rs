@@ -68,6 +68,7 @@ impl Early {
     /// staged order: the early batch's where a piece copies the same tokens for the same leaf, a parse of the others
     /// now (on the GPU if there are enough). The nodes are what `append_parsed` of one `parse_fragments` over the staged
     /// range gives; returns their first index and the parse errors (relative to `st.lo`), for `Expander::link_bodies`.
+    /// `room` (faulting in the arena's next pages) is joined before the nodes are appended.
     pub fn parse_staged(
         self,
         ex: &mut Expander,
@@ -75,6 +76,7 @@ impl Early {
         gpu: Gpu,
         st: &StagedBodies,
         copies: &[(u32, Option<(u32, u32)>)],
+        room: Option<crate::adapt::Room>,
     ) -> Result<(usize, Vec<SynError>, EarlyStats), String> {
         let n = st.order.len();
         let end = |i: usize| if i + 1 < n { st.starts[i + 1] } else { st.hi as u32 };
@@ -148,6 +150,9 @@ impl Early {
         let lg = late_gpu.as_ref().map_or_else(|| Part::empty(&gpu_at), |r| Part::gpu(r, &gpu_at));
         let lc = late_cpu.as_ref().map_or_else(|| Part::empty(&cpu_at), |p| Part::cpu(p, &cpu_at));
         let parts = [Part::gpu(&early, &self.at), lg, lc];
+        if let Some(r) = room {
+            r.join();
+        }
         let base = assemble(ex, st, &src, &parts);
         es.assemble_ms = t.elapsed().as_secs_f64() * 1e3;
         Ok((base, errors(st, &src, &parts), es))

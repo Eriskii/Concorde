@@ -96,11 +96,26 @@ fn expand_round(
     gpu: Option<Gpu>,
     leaves: &[u32],
     early: Option<Early>,
+    room: Option<(usize, usize)>,
 ) -> Result<BodyStats, String> {
     let first_seg = ex.arena.len();
     let t = std::time::Instant::now();
     let span = concorde_cpu::trace::span("bodies: plan + stage");
-    let plan = ex.plan_stage(leaves)?;
+    // The staged tokens and the parsed nodes are written by many threads at once into the expander's columns, whose
+    // first-touch page faults serialize on one mapping (stage write and assemble: about 6k faults on the std graph):
+    // their pages are faulted in on threads of their own while staging plans and the bodies parse.
+    let (mut toks_room, nodes_room) = match room {
+        Some((t, n)) => (Some(crate::adapt::room(ex, t, 0)), Some(crate::adapt::room(ex, 0, n))),
+        None => (None, None),
+    };
+    let plan = ex.plan_stage_settled(leaves, &mut || {
+        if let Some(r) = toks_room.take() {
+            r.join();
+        }
+    })?;
+    if let Some(r) = toks_room {
+        r.join();
+    }
     if let (Some(early), Some(gpu)) = (early, gpu) {
         let copies = plan.copies();
         let st = ex.write_stage(plan);
@@ -108,7 +123,7 @@ fn expand_round(
         let mut bs = BodyStats { bodies: st.order.len(), stage_ms: ms(t), ..Default::default() };
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("bodies: parse (early batch + late pieces)");
-        let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies)?;
+        let (base, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies, nodes_room)?;
         drop(span);
         bs.parse_ms = ms(t);
         if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
@@ -145,6 +160,9 @@ fn expand_round(
             eprintln!("[front] gpu parse {:?}, {} tokens", g.stats, st.hi - st.lo);
         }
         let t = std::time::Instant::now();
+        if let Some(r) = nodes_room {
+            r.join();
+        }
         ex.attach_bodies(&st, &parsed);
         bs.attach_ms = ms(t);
     }
@@ -153,14 +171,17 @@ fn expand_round(
 }
 
 /// Parses and expands every body; returns the totals of all rounds. With `gpu`, big rounds parse on the GPU; `early`
-/// is the batch `Early::start` committed before the items expanded, used by the first round.
+/// is the batch `Early::start` committed before the items expanded, used by the first round. `room`: how many tokens
+/// and nodes the first round's staging and parse add (about 0.46x the loaded tokens and 1.7x the loaded nodes on the
+/// std graph), whose pages are faulted in ahead of them.
 pub fn expand_all(
     ex: &mut Expander,
     syn: &mut Syn,
     gpu: Option<Gpu>,
     early: Option<Early>,
+    room: Option<(usize, usize)>,
 ) -> Result<BodyStats, String> {
-    let mut early = early;
+    let (mut early, mut room) = (early, room);
     let mut total = BodyStats::default();
     let mut from = 0;
     for _ in 0..MAX_NESTING {
@@ -173,7 +194,7 @@ pub fn expand_all(
         // Leaves found later can only sit in what this round appends.
         from = ex.arena.len();
         let t = std::time::Instant::now();
-        let st = expand_round(ex, syn, gpu, &leaves, early.take())?;
+        let st = expand_round(ex, syn, gpu, &leaves, early.take(), room.take())?;
         if std::env::var_os("CONCORDE_FRONT_ROUNDS").is_some() {
             eprintln!(
                 "[front] body round: {} leaves, {} parsed, {} macro calls, {:.1} ms ({})",

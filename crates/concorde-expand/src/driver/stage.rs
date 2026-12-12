@@ -101,7 +101,15 @@ impl Expander {
     /// The first half of `stage_bodies`: every piece planned (deferred bodies transcribed to plans, derived ones
     /// generated and lexed) and laid out; nothing is written to the token buffer yet.
     pub fn plan_stage(&mut self, leaves: &[u32]) -> Result<StagePlan, String> {
+        self.plan_stage_settled(leaves, &mut || {})
+    }
+
+    /// `plan_stage`, calling `settle` before it writes the token buffer after all: when it falls back to the serial
+    /// path (`CONCORDE_STAGE_SERIAL=1`, or a deferred body listed twice), which stages everything at once. A caller
+    /// that has another thread fault in the buffer's spare capacity meanwhile (`concorde-front`'s rooms) stops it there.
+    pub fn plan_stage_settled(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePlan, String> {
         if std::env::var_os("CONCORDE_STAGE_SERIAL").is_some_and(|v| v == "1") {
+            settle();
             let st = self.stage_bodies_serial(leaves)?;
             return Ok(StagePlan { st, pieces: vec![], plans: vec![], rows: Rows::default(), at: vec![], done: true });
         }
@@ -128,6 +136,7 @@ impl Expander {
                         // The same deferred body twice (a leaf listed twice): the serial path copies the second
                         // from the first.
                         if !seen.insert(d) {
+                            settle();
                             let st = self.stage_bodies_serial(leaves)?;
                             let rows = Rows::default();
                             return Ok(StagePlan { st, pieces: vec![], plans: vec![], rows, at: vec![], done: true });

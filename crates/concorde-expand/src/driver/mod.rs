@@ -31,9 +31,9 @@ use std::collections::HashMap;
 pub use body::{BodyStats, StagedBodies};
 pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
-pub use stage::StagePlan;
 pub(crate) use outs::{LastExpand, Out};
 pub use round::{BatchOut, RoundStats, RuleBackend};
+pub use stage::StagePlan;
 
 pub struct CrateInfo {
     pub name: String,

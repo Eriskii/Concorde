@@ -413,6 +413,26 @@ impl Chk<'_> {
             }
         }
         let target = self.shallow(p.a);
+        // `&x as *const _`, `&mut data as *mut _`, `p as *const _`: a cast that is a coercion (reference to raw
+        // pointer, `*mut` to `*const`) gives the target's pointee the source's, as rustc's cast check coerces first.
+        if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
+            let tp = self.shallow(self.ent(target)[1]);
+            if self.is_unresolved_var(tp) {
+                let from = self.shallow(self.ty[(base + b.kids(n)[0]) as usize]);
+                if self.is_unresolved_var(from) && self.phase == 0 {
+                    return Fire::Wait;
+                }
+                let coerces = match (self.kind(from), self.kind(target)) {
+                    (tk::REF_MUT | tk::PTR_MUT, _) => true,
+                    (tk::REF | tk::PTR_CONST, tk::PTR_CONST) => true,
+                    _ => false,
+                };
+                if coerces {
+                    let fp = self.ent(from)[1];
+                    self.unify(tp, fp);
+                }
+            }
+        }
         if b.kind[x as usize] == k::E_LIT {
             let from = self.ty[(base + x) as usize];
             let sf = self.shallow(from);

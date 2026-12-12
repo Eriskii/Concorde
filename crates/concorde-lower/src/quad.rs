@@ -26,6 +26,14 @@ impl Fx<'_, '_, '_> {
             "__multf3" => "float::mul",
             "__divtf3" => "float::div",
             "fmodf128" => "math::libm_math::fmod",
+            "sqrtf128" => "math::libm_math::sqrt",
+            "floorf128" => "math::libm_math::floor",
+            "ceilf128" => "math::libm_math::ceil",
+            "truncf128" => "math::libm_math::trunc",
+            "roundf128" => "math::libm_math::round",
+            "roundevenf128" => "math::libm_math::roundeven",
+            "fmaf128" => "math::libm_math::fma",
+            "__powitf2" => "float::pow",
             n if n.starts_with("__fix") || n.starts_with("__float") => "float::conv",
             n if n.starts_with("__extend") => "float::extend",
             n if n.starts_with("__trunc") => "float::trunc",
@@ -38,6 +46,17 @@ impl Fx<'_, '_, '_> {
         let l = self.cx.list(hl);
         let ret = l[l.len() - 1];
         Ok((self.call_def(def, vec![], args, ret)?, ret))
+    }
+
+    /// The `f128` float intrinsics (`sqrtf128`, `floorf128`, .., `powif128`) as libm's and compiler_builtins' functions.
+    pub fn intrinsic_f128(&mut self, name: &str, vals: &[(V, u32)]) -> R<Option<V>> {
+        let f = match name {
+            "sqrtf128" | "floorf128" | "ceilf128" | "truncf128" | "roundf128" | "fmaf128" => name,
+            "round_ties_even_f128" => "roundevenf128",
+            "powif128" => "__powitf2",
+            _ => return Ok(None),
+        };
+        Ok(Some(self.soft(f, vals.to_vec())?.0))
     }
 
     pub fn arith_f128(&mut self, op: u32, l: Slot, r: Slot) -> R<V> {

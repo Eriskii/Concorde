@@ -28,6 +28,9 @@ impl Fx<'_, '_, '_> {
         if let Some(v) = self.float_libcall(name, &vals)? {
             return Ok(v);
         }
+        if let Some(v) = self.intrinsic_f128(name, &vals)? {
+            return Ok(v);
+        }
         let rtl = self.tl(ret)?;
         let sc = |s: &mut Self, i: usize| -> R<concorde_codegen::ir::Slot> {
             let (v, t) = vals[i];

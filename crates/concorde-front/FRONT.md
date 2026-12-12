@@ -315,6 +315,11 @@ and CPU work.
   the bodies' faults 18k -> 11.5k (round 1's parse 2.6k -> 99), front bodies 44.0 -> 41.1 ms (11 interleaved runs,
   load 7-9); the later stages fault as often as before. `CONCORDE_FRONT_BODY_ROOM=0`, `CONCORDE_FRONT_RECYCLE=0` turn
   them off.
+- **The late pieces split sooner** (`early.rs`): the early batch's pieces are a vector in arena order found by a cursor
+  (was a SipHash map, 0.6 ms) and the CPU twin's share is picked by sorting packed integer keys (was 1.1 ms): the late
+  GPU parse is committed 1.4-2 ms into the parse step instead of 2.7-3.
+- Altogether (`docs/SPEED.md`, "The front, eighth round"): front 127.3 -> 114.1 ms, tables 22.4 -> 17.9, build total
+  249.3 -> 236.0 (15 interleaved runs against e44ddbd, load 5-8, other processes' GPU use 48-86%).
 
 Same outputs: `front_timing --bodies --digest` (b2edfc6552e09ce2) and `--bodies --defer --digest` equal main's, the
 std hello executable is byte-identical, `tests/chain.rs` checks on the std graph that the chain's resolver tables,

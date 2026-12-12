@@ -54,6 +54,21 @@ fn wave_sizes() -> (usize, usize) {
     }
 }
 
+/// The front's world, handed to the thread that frees it.
+struct SendWorld(concorde_front::World);
+// SAFETY: only the freeing thread touches the world after the hand-over: the build thread keeps no reference to it or
+// to its Metal context (the dump that borrowed it is forgotten first, the module's buffers hold Metal's own atomic
+// reference counts, not the context's `Rc`s, and no batch of the context is in flight), and Metal objects may be
+// released on any thread.
+unsafe impl Send for SendWorld {}
+
+impl SendWorld {
+    /// Frees all of the world but its Metal context, which is forgotten (the process ends soon).
+    fn free(self) {
+        std::mem::forget(self.0.into_ctx());
+    }
+}
+
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
 pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -501,15 +516,34 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
+    // Nothing reads the front's world after lowering (codegen needs none of it; the dump borrowed it): it is freed on
+    // a thread of its own while codegen runs, all but the Metal context, so that the kernel's teardown at exit has
+    // about 1 GB less to walk (docs/SPEED.md, "Exit"). `CONCORDE_FREE_WORLD=0` leaves it to the exit.
+    std::mem::forget(dump);
+    let world = (std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")).then_some(SendWorld(world));
     // The large blocks' reservations are trimmed to what they hold on a thread of its own while codegen runs: the
     // kernel's teardown at exit walks the whole range of every mapping with touched pages (docs/SPEED.md, "Exit").
     // `CONCORDE_TRIM=0` leaves them.
-    if std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0") {
+    let trim = std::env::var_os("CONCORDE_TRIM").is_none_or(|v| v != "0");
+    if trim {
         std::thread::spawn(|| {
             // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
             concorde_cpu::Qos::Background.set_current();
             let _s = trace::span("trim the large blocks' reservations");
             concorde_cpu::big::trim()
+        });
+    }
+    if let Some(w) = world {
+        std::thread::spawn(move || {
+            concorde_cpu::Qos::Background.set_current();
+            let s = trace::span("free the front's world");
+            w.free();
+            drop(s);
+            // The large blocks the world held went to the allocator's cache: unmapped too.
+            if trim {
+                let _s = trace::span("trim the blocks the world held");
+                concorde_cpu::big::trim();
+            }
         });
     }
     let mut m = m;
@@ -542,9 +576,8 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);
     }
     sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
-    // The process ends here: freeing the world, the tables and the module would cost ~18 ms (std hello world).
-    std::mem::forget((m, p.facts, p.sworld, dump));
-    std::mem::forget(world);
+    // The process ends here: freeing the tables and the module would cost several ms (std hello world).
+    std::mem::forget((m, p.facts, p.sworld));
     Ok(())
 }
 

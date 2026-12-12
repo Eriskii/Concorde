@@ -40,6 +40,31 @@ pub struct Cols {
     pub ctx: concorde_cpu::RawSlice<u32>,
 }
 
+impl Cols {
+    /// The next `n` tokens of `t`'s spare capacity (reserved here), from index 0 at `t.len()`. Nothing may move or
+    /// grow `t`'s columns until they are written and `Toks::set_len` is called.
+    pub fn spare(t: &mut Toks, n: usize) -> Cols {
+        let base = t.len();
+        t.kind.reserve(n);
+        t.flags.reserve(n);
+        t.lo.reserve(n);
+        t.hi.reserve(n);
+        t.aux.reserve(n);
+        t.ctx.reserve(n);
+        // SAFETY: `n` elements of every column were reserved past `base`.
+        unsafe {
+            Cols {
+                kind: concorde_cpu::RawSlice::new(t.kind.as_mut_ptr().add(base), n),
+                flags: concorde_cpu::RawSlice::new(t.flags.as_mut_ptr().add(base), n),
+                lo: concorde_cpu::RawSlice::new(t.lo.as_mut_ptr().add(base), n),
+                hi: concorde_cpu::RawSlice::new(t.hi.as_mut_ptr().add(base), n),
+                aux: concorde_cpu::RawSlice::new(t.aux.as_mut_ptr().add(base), n),
+                ctx: concorde_cpu::RawSlice::new(t.ctx.as_mut_ptr().add(base), n),
+            }
+        }
+    }
+}
+
 /// Writes the tokens of `ops` into `dst` starting at token `at`, reading the invocation and the definition from
 /// `src`. Same result as `write_plan`, for destinations that are not a growing `Toks`.
 ///

@@ -14,7 +14,7 @@ fn setup(code: &str) -> (Expander, Syn) {
         toks,
         src,
         syms,
-        arena: p.arena,
+        arena: p.arena.into_arena(),
         crates: vec![CrateInfo {
             name: "t".into(),
             edition: 2024,

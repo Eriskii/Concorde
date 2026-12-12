@@ -31,7 +31,7 @@ fn int_text(text: &[u8]) -> String {
 }
 
 /// The string `concat!` and friends make of one argument (a literal or a nested builtin call).
-pub fn arg_string(ex: &mut Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
+pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
     let (lo, hi) = strip_invis(ex, lo, hi);
     if lo >= hi {
         return Err("expected a literal".into());
@@ -77,7 +77,7 @@ pub fn arg_string(ex: &mut Expander, call: &Call, lo: usize, hi: usize) -> Resul
     Err("expected a literal".into())
 }
 
-fn concat_string(ex: &mut Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
+fn concat_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
     let mut s = String::new();
     for (a, b) in split_commas(&ex.toks, lo, hi) {
         s.push_str(&arg_string(ex, call, a, b)?);
@@ -95,7 +95,7 @@ fn position(ex: &Expander, call: &Call, what: &str) -> Result<String, String> {
     })
 }
 
-fn env_value(ex: &mut Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
+fn env_value(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
     let parts = split_commas(&ex.toks, lo, hi);
     let name = arg_string(ex, call, parts[0].0, parts[0].1)?;
     let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
@@ -108,39 +108,39 @@ fn env_value(ex: &mut Expander, call: &Call, lo: usize, hi: usize) -> Result<Str
         .ok_or_else(|| format!("environment variable `{name}` not defined at compile time"))
 }
 
-pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
+pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let (lo, hi) = call.args;
     match id {
         BI_STRINGIFY => {
             let s = tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi);
-            Emit::new(ex, call, m).str_lit(&s);
+            Emit::new(ex, p, call, m).str_lit(&s);
         }
         BI_CONCAT => {
             let s = concat_string(ex, call, lo, hi)?;
-            Emit::new(ex, call, m).str_lit(&s);
+            Emit::new(ex, p, call, m).str_lit(&s);
         }
         BI_CFG => {
             let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
             let v = CfgCx { t: &ex.toks, src: &ex.src, syms: &ex.syms }
                 .eval(&ex.crates[cr].cfg, lo, hi)
                 .map_err(|e| e.0)?;
-            Emit::new(ex, call, m).ident(if v { "true" } else { "false" });
+            Emit::new(ex, p, call, m).ident(if v { "true" } else { "false" });
         }
         BI_LINE | BI_COLUMN => {
             let n: u64 = position(ex, call, if id == BI_LINE { "line" } else { "column" })?.parse().unwrap();
-            Emit::new(ex, call, m).int_lit(n);
+            Emit::new(ex, p, call, m).int_lit(n);
         }
         BI_FILE => {
             let s = position(ex, call, "file")?;
-            Emit::new(ex, call, m).str_lit(&s);
+            Emit::new(ex, p, call, m).str_lit(&s);
         }
         BI_MODULE_PATH => {
             let s = ex.module_path(call.node);
-            Emit::new(ex, call, m).str_lit(&s);
+            Emit::new(ex, p, call, m).str_lit(&s);
         }
         BI_ENV => {
             let s = env_value(ex, call, lo, hi)?;
-            Emit::new(ex, call, m).str_lit(&s);
+            Emit::new(ex, p, call, m).str_lit(&s);
         }
         BI_OPTION_ENV => {
             let parts = split_commas(&ex.toks, lo, hi);
@@ -152,7 +152,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| v.clone())
                 .or_else(|| std::env::var(&name).ok());
-            let mut e = Emit::new(ex, call, m);
+            let mut e = Emit::new(ex, p, call, m);
             e.crate_path(&["option", "Option"]);
             e.colons();
             match v {
@@ -177,7 +177,7 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
             let parts = split_commas(&ex.toks, lo, hi);
             let rel = arg_string(ex, call, parts[0].0, parts[0].1)?;
             let (_, bytes) = ex.read_relative(call.path_tok as usize, &rel)?;
-            let mut e = Emit::new(ex, call, m);
+            let mut e = Emit::new(ex, p, call, m);
             if id == BI_INCLUDE_STR {
                 let s = String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())?;
                 e.str_lit(&s);
@@ -194,8 +194,9 @@ pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), Str
                 }
                 name.push_str(&ex.sym_text(ex.toks.aux[a]));
             }
-            let sym = ex.syms.intern(&mut ex.src, name.as_bytes());
-            Emit::new(ex, call, m).user_ident(sym);
+            let mut e = Emit::new(ex, p, call, m);
+            let ctx = e.call_ctx;
+            e.ident_in(&name, ctx);
         }
         BI_COMPILE_ERROR => {
             let parts = split_commas(&ex.toks, lo, hi);

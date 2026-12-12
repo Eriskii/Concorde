@@ -83,6 +83,21 @@ impl Toks {
         self.ctx.push(ctx);
         i
     }
+    /// Sets the length of every column.
+    ///
+    /// # Safety
+    /// Every column has `n` initialized elements (as `Vec::set_len`).
+    pub unsafe fn set_len(&mut self, n: usize) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.kind.set_len(n);
+            self.flags.set_len(n);
+            self.lo.set_len(n);
+            self.hi.set_len(n);
+            self.aux.set_len(n);
+            self.ctx.set_len(n);
+        }
+    }
     pub fn copy_from(&mut self, i: usize, ctx: u32) {
         self.push(self.kind[i], self.flags[i], self.lo[i], self.hi[i], self.aux[i], ctx);
     }

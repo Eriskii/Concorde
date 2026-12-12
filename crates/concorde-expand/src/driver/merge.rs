@@ -5,7 +5,7 @@
 
 use super::defs::MacroDecl;
 use super::*;
-use crate::arena::k;
+use crate::arena::{Seg, k};
 use crate::cfg::CfgCx;
 use crate::program::Program;
 use concorde_cpu::RawSlice;
@@ -32,7 +32,7 @@ enum Ev {
 impl Expander {
     /// Appends `seg` (parsed from a token slice starting at global token `tok_base`) to the arena and returns the
     /// index of its first node. Roots get `root_parent`.
-    pub(crate) fn append_parsed(&mut self, seg: &Arena, tok_base: u32, root_parent: u32) -> usize {
+    pub(crate) fn append_parsed(&mut self, seg: Seg<'_>, tok_base: u32, root_parent: u32) -> usize {
         let base = self.arena.len();
         let n = seg.len();
         if n < 2 * CHUNK {

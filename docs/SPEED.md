@@ -374,7 +374,10 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    24 ms of teardown.
    The loader's columns, the expander's, the splice's, the corpus and the Metal buffers are copies of each other; a
    world allocated once (prefaulted on the boot threads while dyld and device creation run) and appended to by every
-   stage removes most of it. Proven cost, speculative gain: front -30 to -50 ms, exit -15 ms.
+   stage removes most of it. Proven cost, speculative gain: front -30 to -50 ms, exit -15 ms. Twelfth round: measured,
+   the front's part is not there any more (the copies left run beside other work; the upper bounds' background
+   prefaulting and wiring cost the expansion about 1.5 ms and save the splice and collect 12 ms); the exit's part is:
+   the front's world freed beside codegen, exit 27 -> 20 ms ("The front, twelfth round").
 6. **Check and lower overlapped.** Needs an interner both can append to while the other reads: a concurrent
    append-only interner with per-thread overflow ids (the design change; today every worker and shard copies the whole
    interner and the copies' ids collide). Then lowering starts on the chunks already imported. Measured since: what
@@ -400,7 +403,8 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
    into item expansion, where the GPU is busy and the CPU half idle), macro-output parse 8.6 ms in 13 dependent rounds,
    builtins 4 ms serial. Speculative -15 ms. Seventh round: its serial parts cut, 50.3 -> 41.7 ms ("The front's body
    step" below). Eighth round: its page faults (rooms, recycled parser buffers) and the late pieces' split, 45.3 ->
-   38.7 ms under load ("The front, eighth round").
+   38.7 ms under load ("The front, eighth round"). Twelfth round: the body rounds' commits planned on the pool (builtins
+   too), the parses read in place, fewer pool wakes: bodies about -2 ms, item expansion about -2 ms.
 10. **Small, mine:** session fill as `Arc`s made by the importer (4 ms), moving bodies into typed results (4 ms), the
     merge writing each shard's ops as soon as it is planned (3 ms; done another way 2026-12-12: the merge is 2.5 ms,
     its ops copied on a thread per shard beside the data layout, "Lowering without rounds"), codegen of each shard as
@@ -909,6 +913,114 @@ the user's GPU load (measured: 2.1 ms of GPU at 50%, 5.7 at 30%; the CPU twin 3.
 needs the GPU's cost per unit length under the current load; the early batch, parsed on the GPU during item round 0, is
 the natural calibration (its GPU time is known before the late split), but no measured model maps a piece's length to its
 deep units' GPU time yet.
+
+## The front, twelfth round (2026-12-12, agent "front2")
+
+Goal: the large items of the front (SPEED items 5 and 9, the load), measured first. The machine was shared all session
+(load 4-19 from other agents' builds and tests, other processes' GPU use 30-73%, and at times another process holding
+the GPU lock for about 200 ms of every run), so only interleaved medians are quoted, each with its load.
+
+**The profile** (std hello, traced, load 5; ms on the driver thread; the trace adds about 10%):
+
+| stage | wall | of it |
+| --- | ---: | --- |
+| load | 19.3 | 12 workers at 12-14 cores; the end is the four big `core_arch` files, which start at level 4 (about 11.9 ms) and take lex 2.4, delimiter trees 0.9, the walk on tokens 2.6 (serial on the owner), analyze 0.6 ms (`CONCORDE_LOAD_FILES=1`) |
+| expander start + early batch | 4.7 | cfg and scan of the roots 3.1, the early batch's gather and commit 1.6 |
+| item round 0 | 16.4 | macro_rules 6.5 (35 waves), builtins 0.9 (serial), derives 1.7, parse of the outputs 5.0 (of it 2.0 on the driver: copying the parse out, `iota`), link 0.7, cfg and scan 1.0 |
+| item rounds 1.. | 6.9 | 70 small waves, each waking the pool up to three times |
+| bodies | 41.9 | staging 8.3 (pieces 1.1 serial, derived bodies 3.6 with 1.7 serial), parse 8.8 (CPU twin 3.8, waits for the GPU 2.2, assembly 1.5), link 1.7, the macro rounds 18.1 (serial commits 5.4: builtins 3.0-3.3 and plan writes one call at a time; parses of outputs 7.2; link 1.6), nested body rounds 4.7 |
+| splice | 8.8 | |
+| chain | 21 | commits 3.6 on the driver (resolve's own and ty's buffers), then the GPU (resolve 2.6, header pass 3.9, collect 10.1); the CPU idles after the side job (it ends about 10 ms before collect) |
+
+System time is about 30% of the driver thread's CPU time in the front's CPU stages (load 6.6 of 18.2 ms, round 0
+5.7 of 15.3, bodies 13.0 of 38.2): page faults, and spinning and yielding at the barriers of short parallel jobs.
+Parsing is the largest CPU piece of the critical path, about 18 ms: the CPU parser is an interpreter of the GPU's
+grammar bytecode at 24 ns per token for item-level output (round 0: 33 ms of CPU for 1.4M tokens, well balanced) and
+about 60 ns per token, 136 per node, for bodies; the body rounds' parses are bound by one long unit each (busy
+1.47 ms on one worker against 0.85 on average; units are already claimed longest first).
+
+**"One world, no copies" (item 5), measured.** The copies it was to remove are mostly gone or hidden: adapt takes the
+loader's columns without a copy, the splice writes into prefaulted Metal buffers, and the 180 MB `TokBufs` copy runs
+on worker threads during the splice (its wait after the splice is 0.2-0.3 ms). What is left is the background memory
+work of the upper bounds during the expansion: prefaulting the splice's and the token stages' buffers and wiring the
+type stage's tables (`make_resident`). Leaving it out (temporary switches, 11 interleaved runs, load 7-10) made item
+expansion 0.5-0.9 ms and the bodies about 1 ms faster, but the splice 3.8 ms and collect 8.2 ms slower, so it stays.
+The front's part of the estimate (-30 to -50 ms) is not there to take; its exit part is (below).
+
+**Changed** (each byte-identical: front digest, `CONCORDE_BODY_HASH` hashes, executable; gates green):
+
+1. **The bodies flattened ahead, taken on threads** (`prep::prepare_flat`, a24a125). The 54k bodies were taken one by
+   one on the driver thread into a fresh vector and moved again into the batch (about 9 ms, much of it page faults):
+   now taken (or flattened) on threads in blocks, and moved once into the batch's vector, which a helper thread
+   faulted in meanwhile. flatten/take 10.2 -> 7.0 ms, bodies prep 16.0 -> 13.9 (11 runs, load 4). Bodies prep now
+   waits about 2 ms for every body's paths (the GPU pass behind collect).
+2. **The body rounds' commits** (9f959c0). Every builtin but the item-position ones records a `BuiltinPlan`
+   (`EXPAND.md`), so a body round plans its builtins on the pool with the `macro_rules!` calls; the serial commit only
+   begins expansions and applies effects in node order and places the outputs, written afterwards in parallel; the
+   macro outputs' token pages are faulted in beside the parse (they lay past the staging room, so the parallel writes
+   faulted them on one mapping). First body round 32.2 -> 30.5 ms, front bodies 36.3 -> 34.4 (11 runs, load 4-5);
+   builtins 3.3 -> 1.0 ms, rules 4.5 -> 2.6.
+3. **Parses read in place, item-round builtins planned, fewer pool wakes** (d38d6ee). `append_parsed` reads the CPU
+   parser's columns where they are (round 0's parse glue 1.95 -> 0.71 ms on the driver); the item rounds' builtins go
+   through the same plans; a body round plans rules and builtins in one pool job; `Expander::par` wakes the pool for
+   64 jobs or more instead of 24 (round 0 and the rounds after it about 0.8 ms faster, `examples/expand_timing`, 11
+   runs; 48 to 128 alike).
+4. **The front's world freed beside codegen** (d857a26). Nothing reads it after lowering; it was forgotten and torn
+   down with the process (the expander's columns, the corpus, the resolver's and the type stage's tables). Now a
+   background thread drops all of it but the Metal context while codegen runs and trims what it put into the
+   large-block cache. Resident Metal memory at the end 1,168 -> 595 MB; external wall minus the build total 27.2 ->
+   20.0 ms, external wall 244.5 -> 237.4 (15 runs, load 6-8), codegen +0.4 ms. Split exactly (uptime clock around
+   `posix_spawn` and the wait, `CONCORDE_EXIT_STAMP=1`, 13 interleaved runs, load 8): the kernel's teardown 24.4 ->
+   16.4 ms; spawn to `main` 3.3 ms and the end of the stages to `exit` 0.05 ms unchanged.
+5. **Staging's serial parts** (479e261): the staged leaves classified on the pool, the derived bodies' 320k token rows
+   filled on the pool after the serial pass that adds their texts and interns their symbols, and the body root and
+   expansion maps reserved instead of grown. Staging 9.1 -> 8.4 ms (11 runs, load 9), link roots 0.9 -> 0.55 ms.
+
+**Altogether** (std hello, the round's base 2f9ccf7 against 479e261, 21 interleaved runs, load 10-12, other processes'
+GPU use 60-70%; medians, minimums in brackets; ms):
+
+| | before | after |
+| --- | ---: | ---: |
+| external wall | 288.4 (258.5) | 276.6 (252.8) |
+| build total | 256.4 (230.7) | 252.3 (230.3) |
+| front | 122.9 (111.4) | 117.5 (104.7) |
+| item expansion | 27.5 | 25.0 |
+| bodies | 41.3 | 37.7 |
+| bodies prep (flatten/take) | 18.0 (10.5) | 15.9 (7.4) |
+| codegen | 13.0 (11.1) | 14.4 (9.8) |
+| external wall minus total (exit) | 32.0 | 24.3 |
+
+Load, adapt, splice, resolve, header paths, collect, tables, check and lower are unchanged within the noise. Codegen's
+median grew under this load (the world is freed beside it at background QoS; +0.4 ms at load 6-8).
+
+**Tried and dropped** (measured, not kept):
+
+- The load on 14 or 16 workers instead of 12: no change (`expand_timing`, 11 runs, load 9).
+- The walk on tokens of a big file split at its parse pieces' cuts (each piece walked on any worker, falling back to
+  the whole walk if a later piece found anything): used for all four big files, but the load did not end sooner
+  (`bench_load ab`, 25 runs: 20.76 against 20.98 ms): helpers take pieces only between files, and at the load's end
+  all 12 workers are busy, so the tail is throughput-bound, as `FORMAT.md` says.
+- Unmapping the parser's recycled buffers after the splice instead of right after the bodies (where it runs beside the
+  splice): splice 7.5 against 7.6 ms, no change.
+- The token copies into the type stages' buffers moved out of the splice's window: they cost the splice about 1 ms
+  (`CONCORDE_FRONT_SEQ=1`: splice 7.0 -> 6.0, but 2.2 ms of copies after it), so copying the 5.3M tokens that exist
+  after item expansion during the bodies instead would gain under 1 ms; not done.
+- Committing every body's counting pass after collect instead of first (its CPU preparation, 0.9 ms, delays the
+  resolver's command buffer): resolve + header paths + collect 20.4 against 20.6 ms, no gain (the counting pass
+  competes with the chain on the GPU either way).
+
+**What is left, by size:**
+
+- The chain (about 20 ms) is GPU-bound and other agents' (resolve, collect); the CPU idles for about 10 ms after the
+  side job, and nothing after the front can run before collect's results.
+- Parsing (about 18 ms of the critical path) is the CPU interpreter; a faster interpreter, or a native CPU parser with
+  the same arena, is the lever there (and for the load's 23 ms of parse CPU).
+- The body rounds: the derived bodies' serial pass (texts and new symbols, about 1 ms), the small macro waves' fixed
+  costs (about 0.3 ms each, 10 of them), the nested body rounds (4.5 ms), and the deferred bodies' GPU batch, which the
+  parse step waits for 1-1.5 ms when the user's jobs share the GPU.
+- The load (18-19 ms): the discovery chain to level 4 (11.6-11.9 ms) and then throughput-bound.
+- The exit: teardown 16.4 ms; small-block chunks (411 MB) and lowering's module (558 MB, read by codegen to the end)
+  are most of what is resident at the end.
 
 ## Check and lower overlapped: design (SPEED item 6)
 

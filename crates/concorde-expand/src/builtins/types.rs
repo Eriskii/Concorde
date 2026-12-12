@@ -6,13 +6,11 @@
 
 use super::*;
 
-pub fn expand(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
+pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
     let _ = (m, id);
     let (lo, hi) = call.args;
     let is = base_end(ex, lo, hi).ok_or("pattern_type!: expected `TYPE is PATTERN`")?;
-    for k in lo..is {
-        ex.toks.copy_from(k, ex.toks.ctx[k]);
-    }
+    super::emit::copy_plain(p, lo, is);
     Ok(())
 }
 

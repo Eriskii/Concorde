@@ -33,6 +33,9 @@ enum Piece {
     Lexed(usize, usize, usize),
 }
 
+/// A leaf staged as a piece with its parser entry, or `None` if it is not staged.
+type Classified = Option<(u32, Piece)>;
+
 /// The lexed derived bodies: token rows ready to be written.
 #[derive(Default)]
 struct Rows {
@@ -156,11 +159,11 @@ impl Expander {
         }
         let span = concorde_cpu::trace::span("stage: pieces");
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
-        let mut pieces: Vec<Piece> = vec![];
-        let mut seen: concorde_cpu::FxSet<usize> = Default::default();
-        for &leaf in leaves {
+        // Each leaf's entry and piece, found on the pool (lookups only); this thread keeps the order and checks that
+        // no deferred body comes twice.
+        let classify = |leaf: u32| -> Classified {
             if self.body_root.contains_key(&leaf) || self.dead[leaf as usize] != 0 {
-                continue;
+                return None;
             }
             let (kd, a, b) =
                 (self.arena.kind(leaf as usize), self.arena.tok_lo[leaf as usize], self.arena.tok_hi[leaf as usize]);
@@ -169,26 +172,47 @@ impl Expander {
                 // `CONST_INIT`, `ARRAY_LEN`, `CONST_ARG` (the anonymous consts of item types), as in
                 // `stage_bodies_serial`.
                 91 | 92 | 94 => crate::parse::ENTRY_EXPR,
-                _ => continue,
+                _ => return None,
             };
             let piece = match self.deferred_at(a).filter(|_| kd == k::FN_BODY) {
                 Some(d) => match self.materialized.get(&(d as u32)).copied() {
                     Some((x, y)) => Piece::Copy(x, y),
-                    None => {
-                        // The same deferred body twice (a leaf listed twice): the serial path copies the second
-                        // from the first.
-                        if !seen.insert(d) {
-                            settle();
-                            return Ok(serial(self.stage_bodies_serial(leaves)?));
-                        }
-                        match self.deferred[d].kind {
-                            DeferKind::Rules { .. } => Piece::Plan(d),
-                            DeferKind::Derive { .. } => Piece::Lexed(d, 0, 0),
-                        }
-                    }
+                    None => match self.deferred[d].kind {
+                        DeferKind::Rules { .. } => Piece::Plan(d),
+                        DeferKind::Derive { .. } => Piece::Lexed(d, 0, 0),
+                    },
                 },
                 None => Piece::Copy(a, b),
             };
+            Some((entry, piece))
+        };
+        const BLOCK: usize = 4096;
+        let found: Vec<Mutex<Vec<Classified>>> =
+            (0..leaves.len().div_ceil(BLOCK)).map(|_| Default::default()).collect();
+        let next = AtomicUsize::new(0);
+        let work = |_id: usize| {
+            loop {
+                let b = next.fetch_add(1, Ordering::Relaxed);
+                if b >= found.len() {
+                    break;
+                }
+                *found[b].lock().unwrap() =
+                    leaves[b * BLOCK..((b + 1) * BLOCK).min(leaves.len())].iter().map(|&l| classify(l)).collect();
+            }
+        };
+        self.par(leaves.len() / 64, &work);
+        let mut pieces: Vec<Piece> = Vec::with_capacity(leaves.len());
+        let mut seen: concorde_cpu::FxSet<usize> = Default::default();
+        for (&leaf, f) in leaves.iter().zip(found.into_iter().flat_map(|m| m.into_inner().unwrap())) {
+            let Some((entry, piece)) = f else { continue };
+            if let Piece::Plan(d) | Piece::Lexed(d, _, _) = piece
+                && !seen.insert(d)
+            {
+                // The same deferred body twice (a leaf listed twice): the serial path copies the second from the
+                // first.
+                settle();
+                return Ok(serial(self.stage_bodies_serial(leaves)?));
+            }
             st.entries.push(entry);
             st.order.push(leaf);
             pieces.push(piece);
@@ -399,10 +423,6 @@ impl Expander {
         let n = out.token_count();
         rows.kind.extend_from_slice(&out.kind()[..n]);
         rows.flags.extend_from_slice(&out.flags()[..n]);
-        rows.lo.reserve(n);
-        rows.hi.reserve(n);
-        rows.aux.reserve(n);
-        rows.ctx.reserve(n);
         // Each text's symbols in order of first occurrence in it, with the id of a symbol of that text the table has
         // already, found on the pool: the serial pass below adds each text and then interns just those the earlier
         // texts have not, as the serial path does token by token (`intern` gives an existing symbol's id and adds no
@@ -434,6 +454,8 @@ impl Expander {
             }
         };
         self.par(texts.len() / FIRSTS_BLOCK, &work);
+        // Each text's shift (where its text lands in the source) and context; the rows are filled on the pool after.
+        let mut shift_ctx: Vec<(u32, u32)> = Vec::with_capacity(texts.len());
         for (j, text) in texts.iter().enumerate() {
             // The serial path adds the text, then interns the text's symbols by rank of first occurrence in it
             // (those seen in earlier texts are already there).
@@ -451,19 +473,56 @@ impl Expander {
                     };
                 }
             }
-            let shift = base - fs[j];
-            rows.lo.extend(out.lo()[t0..t1].iter().map(|&x| x + shift));
-            rows.hi.extend(out.hi()[t0..t1].iter().map(|&x| x + shift));
             let Piece::Lexed(d, _, _) = pieces[which[j]] else { unreachable!() };
-            let ctx = self.expansions[self.deferred[d].exp as usize].ctx_base;
-            rows.ctx.extend(std::iter::repeat_n(ctx, t1 - t0));
+            shift_ctx.push((base - fs[j], self.expansions[self.deferred[d].exp as usize].ctx_base));
             pieces[which[j]] = Piece::Lexed(d, t0, t1);
         }
         let crate_sym = self.syms.find(&self.src, b"__concorde_crate");
-        rows.aux.extend(out.kind()[..n].iter().zip(&out.aux()[..n]).map(|(&kd, &a)| {
-            let a = if is_sym(kd, a) { map[a as usize] } else { a };
-            if kd == kind::IDENT && Some(a) == crate_sym { DOLLAR_CRATE } else { a }
-        }));
+        rows.lo.reserve(n);
+        rows.hi.reserve(n);
+        rows.aux.reserve(n);
+        rows.ctx.reserve(n);
+        // `n` elements of each column were reserved; the texts' token ranges tile `0..n`, each written by the one
+        // worker that claims the text.
+        let (lo, hi, aux, ctx) = (
+            RawSlice::new(rows.lo.as_mut_ptr(), n),
+            RawSlice::new(rows.hi.as_mut_ptr(), n),
+            RawSlice::new(rows.aux.as_mut_ptr(), n),
+            RawSlice::new(rows.ctx.as_mut_ptr(), n),
+        );
+        let (map, next) = (&map, AtomicUsize::new(0));
+        let work = |_id: usize| {
+            loop {
+                let j0 = next.fetch_add(FIRSTS_BLOCK, Ordering::Relaxed);
+                if j0 >= texts.len() {
+                    break;
+                }
+                for (j, &(shift, c)) in shift_ctx.iter().enumerate().take((j0 + FIRSTS_BLOCK).min(texts.len())).skip(j0)
+                {
+                    let (t0, t1) = tok_range(j);
+                    for q in t0..t1 {
+                        let (kd, a) = (out.kind()[q], out.aux()[q]);
+                        let a = if is_sym(kd, a) { map[a as usize] } else { a };
+                        let a = if kd == kind::IDENT && Some(a) == crate_sym { DOLLAR_CRATE } else { a };
+                        // SAFETY: see above.
+                        unsafe {
+                            lo.set(q, out.lo()[q] + shift);
+                            hi.set(q, out.hi()[q] + shift);
+                            aux.set(q, a);
+                            ctx.set(q, c);
+                        }
+                    }
+                }
+            }
+        };
+        self.par(texts.len() / FIRSTS_BLOCK, &work);
+        // SAFETY: every row was written above.
+        unsafe {
+            rows.lo.set_len(n);
+            rows.hi.set_len(n);
+            rows.aux.set_len(n);
+            rows.ctx.set_len(n);
+        }
         Ok(rows)
     }
 

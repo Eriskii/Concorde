@@ -51,8 +51,9 @@ pub struct BodyStats {
     pub rounds: usize,
     pub failed: usize,
     /// Wall ms of the parts: staging the bodies' tokens, parsing them, linking the parse into the arena (set by the
-    /// caller that does these), the item rounds of blocks (`run`), and the macro calls in bodies: expanding the
-    /// `macro_rules!` ones and the builtins, parsing the outputs, linking them.
+    /// caller that does these), the item rounds of blocks (`run`), and the macro calls in bodies: planning them on
+    /// the pool (`rules_ms`), committing them in order and writing their outputs (`builtin_ms`), parsing the outputs,
+    /// linking them.
     pub stage_ms: f64,
     pub parse_ms: f64,
     pub attach_ms: f64,
@@ -89,7 +90,7 @@ impl BodyStats {
     /// One line of the times, for reports.
     pub fn times(&self) -> String {
         format!(
-            "stage {:.1} | parse {:.1} | attach {:.1} | items {:.1} | rules {:.1} | builtins {:.1} | parse outputs {:.1} \
+            "stage {:.1} | parse {:.1} | attach {:.1} | items {:.1} | plan {:.1} | commit {:.1} | parse outputs {:.1} \
              | link {:.1} ({} planning passes, {} rules calls on one thread)",
             self.stage_ms,
             self.parse_ms,
@@ -167,7 +168,7 @@ impl Expander {
     /// Links the parse of staged bodies into the arena: the roots of piece `i` go under leaf `order[i]`; parse
     /// errors become diagnostics on the leaf.
     pub fn attach_bodies(&mut self, st: &StagedBodies, parsed: &crate::parse::Parsed) {
-        let base = self.append_parsed(&parsed.arena, st.lo as u32, NONE);
+        let base = self.append_parsed(parsed.arena.seg(), st.lo as u32, NONE);
         self.link_bodies(st, base, &parsed.errors);
     }
 
@@ -187,6 +188,8 @@ impl Expander {
         // after a unit with a parse error, whose sizes need not be consistent, and lose the roots of later units.)
         let span = concorde_cpu::trace::span("link: roots");
         let mut piece = Piece::default();
+        // One entry per staged leaf at most: reserved at once rather than grown (and rehashed) as the roots come.
+        self.body_root.reserve(st.order.len());
         for i in self.roots_from(base) {
             let j = piece.of(&st.starts, self.arena.tok_lo[i as usize]);
             self.arena.parent[i as usize] = st.order[j];

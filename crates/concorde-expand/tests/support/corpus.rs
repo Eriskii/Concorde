@@ -137,7 +137,7 @@ pub fn load(specs: &[&CrateSpec]) -> Corpus {
     let mut syn = Syn::new(threads()).unwrap();
     let parsed = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
     assert!(parsed.errors.is_empty(), "corpus parse errors: {:?}", &parsed.errors[..parsed.errors.len().min(5)]);
-    let arena = parsed.arena;
+    let arena = parsed.arena.into_arena();
     // Root node of each file: roots tile the arena, one per non-empty file.
     let mut file_root = HashMap::new();
     let mut root_file: HashMap<u32, usize> = HashMap::new();

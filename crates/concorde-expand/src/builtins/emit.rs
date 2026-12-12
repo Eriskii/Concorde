@@ -1,11 +1,143 @@
 //! Helpers for builtins that synthesize tokens.
 
-use super::Call;
+use super::{Call, FormatArgs};
 use crate::driver::Expander;
 use crate::tok::*;
 
+/// What one builtin call does, recorded from a shared `&Expander` so that calls can be planned on any thread and
+/// applied later in call order (`Expander::apply_builtin`): the expansion it begins (one context, at the base the
+/// plan was made for), the texts it interns or adds to the source (in the order it asked for them), its output
+/// tokens and its `format_args` record. Applying a plan made right before is what expanding the call in place did:
+/// the same contexts, symbols, source text and tokens.
+#[derive(Default)]
+pub struct BuiltinPlan {
+    /// Context base the tokens use (the expansion's context, `Emit::new`).
+    pub base: u32,
+    /// `Emit::new` began an expansion: macro, call token, call context.
+    pub begin: Option<(u32, u32, u32)>,
+    /// Texts to intern (`true`) or to add to the source (`false`), in order, as ranges of `bytes`.
+    pub texts: Vec<(bool, u32, u32)>,
+    pub bytes: Vec<u8>,
+    pub toks: Vec<PTok>,
+    /// Tokens `toks` stands for.
+    pub n_tok: u32,
+    pub format: Option<FormatArgs>,
+}
+
+/// One entry of a builtin's output.
+#[derive(Clone, Copy, Debug)]
+pub enum PTok {
+    /// A token: kind, flags, lo, hi, aux, context.
+    Tok(u8, u8, u32, u32, u32, u32),
+    /// A token whose `aux` is the symbol text `k` of `BuiltinPlan::texts` becomes.
+    Sym(u8, u8, u32, u32, u32, u32),
+    /// A literal whose `lo..hi` is where text `k` lands in the source: kind, text.
+    Src(u8, u32),
+    /// Tokens `a..b` of the buffer, with their contexts.
+    Copy(u32, u32),
+}
+
+impl BuiltinPlan {
+    pub fn new(base: u32) -> BuiltinPlan {
+        BuiltinPlan { base, ..Default::default() }
+    }
+
+    /// Text `k` (an index into `texts`) for `bytes`.
+    fn text(&mut self, intern: bool, bytes: &[u8]) -> u32 {
+        let lo = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(bytes);
+        self.texts.push((intern, lo, self.bytes.len() as u32));
+        self.texts.len() as u32 - 1
+    }
+
+    fn push(&mut self, t: PTok) {
+        self.n_tok += match t {
+            PTok::Copy(a, b) => b - a,
+            _ => 1,
+        };
+        self.toks.push(t);
+    }
+
+    /// Writes the output at token `at` of `dst`, with `res[k]` what text `k` became (`(symbol, 0)` or `(lo, hi)`),
+    /// copying from `src`.
+    ///
+    /// # Safety
+    /// `at..at + n_tok` is in bounds of `dst`, written by this caller only, and every copied range is in `src`.
+    pub(crate) unsafe fn write_raw(&self, res: &[(u32, u32)], src: &Toks, dst: &crate::plan::Cols, at: usize) {
+        let mut d = at;
+        let mut put = |kind_: u8, flags: u8, lo: u32, hi: u32, aux: u32, ctx: u32| {
+            // SAFETY: the caller's contract.
+            unsafe {
+                dst.kind.set(d, kind_);
+                dst.flags.set(d, flags);
+                dst.lo.set(d, lo);
+                dst.hi.set(d, hi);
+                dst.aux.set(d, aux);
+                dst.ctx.set(d, ctx);
+            }
+            d += 1;
+        };
+        for &t in &self.toks {
+            match t {
+                PTok::Tok(k, f, lo, hi, aux, ctx) => put(k, f, lo, hi, aux, ctx),
+                PTok::Sym(k, f, lo, hi, text, ctx) => put(k, f, lo, hi, res[text as usize].0, ctx),
+                PTok::Src(k, text) => {
+                    let (lo, hi) = res[text as usize];
+                    put(k, 0, lo, hi, NO_SYM, 0)
+                }
+                PTok::Copy(a, b) => {
+                    for i in a as usize..b as usize {
+                        put(src.kind[i], src.flags[i], src.lo[i], src.hi[i], src.aux[i], src.ctx[i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Expander {
+    /// The effects of `p`, in the order the call made them: the expansion it begins (its context lands at
+    /// `p.base` when that is the expander's next context, which the caller sees to), its texts interned or added
+    /// to the source, its format record (`last_format`). Returns what each text became: `(symbol, 0)` or `(lo, hi)`.
+    pub(crate) fn apply_effects(&mut self, p: &mut BuiltinPlan) -> Vec<(u32, u32)> {
+        if let Some((m, tok, call_ctx)) = p.begin {
+            let (_, base) = self.hyg.begin(m, crate::hygiene::TRANSP_SEMI, &[0], tok, call_ctx);
+            debug_assert_eq!(base, p.base, "a builtin plan applied at another context base");
+        }
+        let res = p
+            .texts
+            .iter()
+            .map(|&(intern, lo, hi)| {
+                let text = &p.bytes[lo as usize..hi as usize];
+                if intern { (self.syms.intern(&mut self.src, text), 0) } else { self.src.add(text) }
+            })
+            .collect();
+        if let Some(f) = p.format.take() {
+            self.last_format = Some(self.formats.len() as u32);
+            self.formats.push(f);
+        }
+        res
+    }
+
+    /// Applies `p` (made for the expander's next context base) in place: its effects, then its tokens at the end of
+    /// the buffer. The same as expanding the call there.
+    pub fn apply_builtin(&mut self, p: &mut BuiltinPlan) {
+        let res = self.apply_effects(p);
+        let (base, n) = (self.toks.len(), p.n_tok as usize);
+        let cols = crate::plan::Cols::spare(&mut self.toks, n);
+        // SAFETY: `n` tokens of spare capacity past `base` (`Cols::spare`), written by this call only; the copied
+        // ranges are tokens below `base`.
+        unsafe {
+            p.write_raw(&res, &self.toks, &cols, 0);
+            self.toks.set_len(base + n);
+        }
+    }
+}
+
+/// Emits a builtin's output into its plan.
 pub struct Emit<'a> {
-    pub ex: &'a mut Expander,
+    pub ex: &'a Expander,
+    pub plan: &'a mut BuiltinPlan,
     /// Context of the tokens the builtin introduces (its expansion's mark), and the span they borrow.
     pub ctx: u32,
     pub span: (u32, u32),
@@ -13,20 +145,31 @@ pub struct Emit<'a> {
 }
 
 impl<'a> Emit<'a> {
-    pub fn new(ex: &'a mut Expander, call: &Call, macro_id: u32) -> Emit<'a> {
+    /// Begins the call's expansion (one context, semi-transparent).
+    pub fn new(ex: &'a Expander, plan: &'a mut BuiltinPlan, call: &Call, macro_id: u32) -> Emit<'a> {
         let t = call.path_tok as usize;
         let call_ctx = ex.toks.ctx[t];
-        let (_, base) = ex.hyg.begin(macro_id, crate::hygiene::TRANSP_SEMI, &[0], call.path_tok, call_ctx);
+        plan.begin = Some((macro_id, call.path_tok, call_ctx));
         let span = (ex.toks.lo[t], ex.toks.hi[t]);
-        Emit { ex, ctx: base, span, call_ctx }
+        Emit { ex, ctx: plan.base, span, call_ctx, plan }
     }
 
     pub fn raw(&mut self, kind_: u8, flags: u8, lo: u32, hi: u32, aux: u32, ctx: u32) {
-        self.ex.toks.push(kind_, flags, lo, hi, aux, ctx);
+        self.plan.push(PTok::Tok(kind_, flags, lo, hi, aux, ctx));
+    }
+    /// An identifier `name` (interned) in context `ctx`.
+    pub fn ident_in(&mut self, name: &str, ctx: u32) {
+        let (lo, hi) = self.span;
+        match self.ex.syms.peek(&self.ex.src, name.as_bytes()) {
+            Some(s) => self.raw(kind::IDENT, 0, lo, hi, s, ctx),
+            None => {
+                let k = self.plan.text(true, name.as_bytes());
+                self.plan.push(PTok::Sym(kind::IDENT, 0, lo, hi, k, ctx));
+            }
+        }
     }
     pub fn ident(&mut self, name: &str) {
-        let s = self.ex.syms.intern(&mut self.ex.src, name.as_bytes());
-        self.raw(kind::IDENT, 0, self.span.0, self.span.1, s, self.ctx);
+        self.ident_in(name, self.ctx);
     }
     /// An identifier in the call site's context (what the user wrote).
     pub fn user_ident(&mut self, sym: u32) {
@@ -67,6 +210,11 @@ impl<'a> Emit<'a> {
             self.ident(s);
         }
     }
+    /// A literal of kind `kind_` whose text is added to the source.
+    fn lit(&mut self, kind_: u8, text: &[u8]) {
+        let k = self.plan.text(false, text);
+        self.plan.push(PTok::Src(kind_, k));
+    }
     pub fn str_lit(&mut self, value: &str) {
         let mut text = String::from("\"");
         for ch in value.chars() {
@@ -81,8 +229,7 @@ impl<'a> Emit<'a> {
             }
         }
         text.push('"');
-        let (lo, hi) = self.ex.src.add(text.as_bytes());
-        self.raw(kind::LIT_STR, 0, lo, hi, NO_SYM, 0);
+        self.lit(kind::LIT_STR, text.as_bytes());
     }
     pub fn byte_str_lit(&mut self, bytes: &[u8]) {
         let mut text = String::from("b\"");
@@ -95,18 +242,23 @@ impl<'a> Emit<'a> {
             }
         }
         text.push('"');
-        let (lo, hi) = self.ex.src.add(text.as_bytes());
-        self.raw(kind::LIT_BYTE_STR, 0, lo, hi, NO_SYM, 0);
+        self.lit(kind::LIT_BYTE_STR, text.as_bytes());
     }
     pub fn int_lit(&mut self, n: u64) {
-        let (lo, hi) = self.ex.src.add(n.to_string().as_bytes());
-        self.raw(kind::LIT_INT, 0, lo, hi, NO_SYM, 0);
+        self.lit(kind::LIT_INT, n.to_string().as_bytes());
     }
     /// Copies tokens `lo..hi` unchanged (contexts included).
     pub fn copy(&mut self, lo: usize, hi: usize) {
-        for i in lo..hi {
-            self.ex.toks.copy_from(i, self.ex.toks.ctx[i]);
+        if hi > lo {
+            self.plan.push(PTok::Copy(lo as u32, hi as u32));
         }
+    }
+}
+
+/// Copies tokens `lo..hi` into `plan` (contexts included) without beginning an expansion (`pattern_type!`).
+pub fn copy_plain(plan: &mut BuiltinPlan, lo: usize, hi: usize) {
+    if hi > lo {
+        plan.push(PTok::Copy(lo as u32, hi as u32));
     }
 }
 

@@ -63,7 +63,8 @@ inline uint4 pl_d(uint kind, uint base, uint off, uint meta) {
     return uint4(DESC_PL | (kind << 8) | m, base, off, meta);
 }
 inline uint align_up(uint x, uint a) { return (x + a - 1u) & ~(a - 1u); }
-inline uint copy_chunks(uint n) { return (n >> 3) + ((n >> 2) & 1u) + ((n >> 1) & 1u) + (n & 1u); }
+// Bytes copied by CopyN / Memcpy in 32-byte and then 8/4/2/1-byte chunks (`concorde_codegen::ir::copy_chunks`).
+inline uint copy_chunks(uint n) { return (n >> 5) + ((n >> 3) & 3u) + ((n >> 2) & 1u) + ((n >> 1) & 1u) + (n & 1u); }
 
 inline void m_fail(thread Mach& m, uint s) {
     if (m.status == ST_OK) { m.status = s; }

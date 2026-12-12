@@ -37,6 +37,18 @@ impl Chk<'_> {
         t
     }
 
+    /// Trait upcasting (`dyn Sub` to `dyn Super`): both object types, with different principal traits. An unsizing
+    /// (the pointer gets the supertrait's vtable), not a unification.
+    pub fn is_upcast(&mut self, from: u32, to: u32) -> bool {
+        let (a, b) = (self.shallow(from), self.shallow(to));
+        if self.kind(a) != tk::DYN || self.kind(b) != tk::DYN {
+            return false;
+        }
+        let (la, lb) = (self.list(self.ent(a)[1]), self.list(self.ent(b)[1]));
+        let none = |p: u32| p == 0 || p == u32::MAX;
+        !none(la[0]) && !none(lb[0]) && la[0] != lb[0]
+    }
+
     /// Is `t` dynamically sized through its tail (a slice, `str`, `dyn`)?
     pub fn unsized_tail(&mut self, t: u32) -> bool {
         let tail = self.struct_tail(t);

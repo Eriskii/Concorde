@@ -143,9 +143,9 @@ impl Fx<'_, '_, '_> {
             && matches!(tk_, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
         {
             let (fp, tp) = (self.cx.pointee(st).unwrap(), self.cx.pointee(tt).unwrap());
-            if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) {
-                let (d, _) = self.ptr_parts(v, st)?;
-                let meta = self.unsize_meta(fp, tp)?;
+            if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) || self.cx.is_upcast(fp, tp) {
+                let (d, old) = self.ptr_parts(v, st)?;
+                let meta = self.unsize_meta(fp, tp, old)?;
                 return Ok(self.fat_v(d, meta));
             }
             let (fat_s, fat_t) = (self.cx.is_fat(st), self.cx.is_fat(tt));

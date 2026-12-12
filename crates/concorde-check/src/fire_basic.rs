@@ -256,6 +256,12 @@ impl Chk<'_> {
                         return self.fire_coerce(i);
                     }
                 }
+                if self.is_upcast(sa, sb) {
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: m });
+                    self.record_adj(p.node, Adj::Unsize);
+                    return Fire::Done;
+                }
                 let arr_slice = self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE;
                 // A literal's class variable (`&22` as `&dyn Foo`) is never an object type: it unsizes (below), and
                 // the object's trait decides it (`unsize_hint`) or the fallback does.
@@ -351,6 +357,8 @@ impl Chk<'_> {
                 if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa)) {
                     self.unsize_hint(bi, sa, sb);
                     self.record_adj(p.node, Adj::Unsize);
+                } else if self.is_upcast(sa, sb) {
+                    self.record_adj(p.node, Adj::Unsize);
                 } else if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
                     let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
                     self.unify(ea, eb);
@@ -375,6 +383,10 @@ impl Chk<'_> {
                 }
                 if (!self.is_infer(sa) || self.is_lit_var(sa)) && self.kind(sa) != tk::DYN && self.kind(sb) == tk::DYN {
                     self.unsize_hint(bi, sa, sb);
+                    self.record_adj(p.node, Adj::Unsize);
+                    return Fire::Done;
+                }
+                if self.is_upcast(sa, sb) {
                     self.record_adj(p.node, Adj::Unsize);
                     return Fire::Done;
                 }
@@ -430,7 +442,10 @@ impl Chk<'_> {
                     return Fire::Wait;
                 }
                 if self.kind(sy) == tk::DYN {
-                    self.unsize_hint(bi, sx, sy);
+                    // (An upcast `Box<dyn Sub>` to `Box<dyn Super>` has nothing to decide.)
+                    if !self.is_upcast(sx, sy) {
+                        self.unsize_hint(bi, sx, sy);
+                    }
                 } else {
                     // `Box<S<A16>>` to `Box<S<dyn Tr>>`: a struct unsizing behind the pointer.
                     self.struct_unsize_unify(bi, sx, sy);
@@ -455,7 +470,9 @@ impl Chk<'_> {
         match (af.first(), at.first()) {
             (Some(&x), Some(&y)) => {
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
-                (self.kind(sy) == tk::DYN && self.kind(sx) != tk::DYN) || self.is_struct_unsize(sx, sy)
+                (self.kind(sy) == tk::DYN && self.kind(sx) != tk::DYN)
+                    || self.is_struct_unsize(sx, sy)
+                    || self.is_upcast(sx, sy)
             }
             _ => false,
         }

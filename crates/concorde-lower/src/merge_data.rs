@@ -83,6 +83,10 @@ fn untarget((k, x): Target) -> RelocTarget {
 /// A relocation in an item: offset in the item, merged target, addend.
 type Rel = (u32, Target, u32);
 
+/// A `Target` kind for a relocation to another new data item of the same shard (its index among the shard's data
+/// items), before it is placed.
+const NEW: u8 = 3;
+
 /// An immutable data item's content: alignment, bytes, relocations in merged terms.
 type Content<'a> = (u32, &'a [u8], &'a [Rel]);
 
@@ -247,18 +251,28 @@ pub fn layout(
         let mut rel: Vec<Rel> = Vec::with_capacity(sh.prep.relocs.len());
         for (it, _, (lo, hi)) in &items {
             for r in &sh.prep.relocs[*lo as usize..*hi as usize] {
+                let mut addend = r.addend;
                 let t = match r.target {
                     RelocTarget::Func(f) => (0, sf.func(f.0)),
                     RelocTarget::Rodata(o) => (1, mp.ro(base, o)),
                     RelocTarget::Data(o) if (o as usize) < base.data => (2, o),
-                    RelocTarget::Data(_) => {
-                        return Err("lowering shards: a data item points at another new one".into());
+                    // Another new item of this shard (a vtable's supertrait vptr): `(NEW, its index)`, the place in it
+                    // in the addend; placed after its target (`layout`'s later layers).
+                    RelocTarget::Data(o) => {
+                        let j = items.partition_point(|x| x.0.off <= o).wrapping_sub(1);
+                        match items.get(j) {
+                            Some(x) if o < x.0.off + x.0.len => {
+                                addend += o - x.0.off;
+                                (NEW, j as u32)
+                            }
+                            _ => (2, u32::MAX),
+                        }
                     }
                 };
                 if t.1 == u32::MAX {
                     return Err("lowering shards: a relocation's target is in no item".into());
                 }
-                rel.push((r.at - it.off, t, r.addend));
+                rel.push((r.at - it.off, t, addend));
             }
         }
         dsets.push((items, rel));
@@ -275,12 +289,22 @@ pub fn layout(
     let mut static_ids: FxMap<u32, u32> = FxMap::default();
     let mut content_ids: FxMap<Pre<Content>, u32> = FxMap::with_capacity_and_hasher(n, Default::default());
     let mut ids: Vec<Vec<u32>> = vec![];
+    // Immutable items that point at other new ones, placed after the rest (`NEW` targets).
+    let mut later: Vec<(u32, u32)> = vec![];
     for (s, (items, _)) in dsets.iter().enumerate() {
         let mut v = Vec::with_capacity(items.len());
         let mut place: FxMap<u32, u32> = FxMap::default();
         for (i, &(it, h, r)) in items.iter().enumerate() {
             let next = uniq.len() as u32;
             let at = (s as u32, i as u32);
+            if rels_of(s, r).iter().any(|x| x.1.0 == NEW) {
+                if it.kind != ik::CONTENT {
+                    return Err("lowering shards: a mutable data item points at a new one".into());
+                }
+                later.push(at);
+                v.push(u32::MAX);
+                continue;
+            }
             let id = match it.kind {
                 ik::STATIC => *static_ids.entry(it.who).or_insert_with(|| {
                     uniq.push(Uniq { kind: 0, key: (it.who as u64, 0), at });
@@ -345,6 +369,58 @@ pub fn layout(
             statics.insert(x.key.0 as u32, o);
         }
         off[u as usize] = o;
+    }
+    // The items that point at new ones, in layers: each once its targets are placed, one copy per content (targets in
+    // merged terms), in the order of their hashes and contents, after the items before.
+    while !later.is_empty() {
+        let (ready, rest): (Vec<(u32, u32)>, Vec<(u32, u32)>) = later.iter().partition(|&&(s, i)| {
+            let r = dsets[s as usize].0[i as usize].2;
+            rels_of(s as usize, r).iter().all(|x| x.1.0 != NEW || ids[s as usize][x.1.1 as usize] != u32::MAX)
+        });
+        if ready.is_empty() {
+            return Err("lowering shards: data items point at each other".into());
+        }
+        type Key<'a> = (u64, &'a [u8], u32, Vec<Rel>);
+        let mut keys: Vec<Key> = vec![];
+        let mut kid: FxMap<Key, u32> = FxMap::default();
+        let mut of = Vec::with_capacity(ready.len());
+        for &(s, i) in &ready {
+            let (it, h, r) = &dsets[s as usize].0[i as usize];
+            let rels: Vec<Rel> =
+                rels_of(s as usize, *r)
+                    .iter()
+                    .map(|&(at, t, a)| {
+                        if t.0 == NEW { (at, (2, off[ids[s as usize][t.1 as usize] as usize]), a) } else { (at, t, a) }
+                    })
+                    .collect();
+            let k = (*h, bytes_of(s as usize, it), it.align, rels);
+            let next = keys.len() as u32;
+            of.push(*kid.entry(k.clone()).or_insert_with(|| {
+                keys.push(k);
+                next
+            }));
+        }
+        let mut korder: Vec<u32> = (0..keys.len() as u32).collect();
+        korder.sort_unstable_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]));
+        let mut kat = vec![0u32; keys.len()];
+        for &k in &korder {
+            let (_, bytes, align, rels) = &keys[k as usize];
+            while !data.len().is_multiple_of((*align).max(1) as usize) {
+                data.push(0);
+            }
+            let o = data.len() as u32;
+            data.extend_from_slice(bytes);
+            items.push((o, bytes.len() as u32));
+            for &(r, t, a) in rels {
+                new_relocs.push(Reloc { at: o + r, target: untarget(t), addend: a });
+            }
+            kat[k as usize] = off.len() as u32;
+            off.push(o);
+        }
+        for (&(s, i), &k) in ready.iter().zip(&of) {
+            ids[s as usize][i as usize] = kat[k as usize];
+        }
+        later = rest;
     }
     for ((mp, (its, _)), v) in maps.iter_mut().zip(&dsets).zip(&ids) {
         mp.data = its.iter().zip(v).map(|(it, &u)| (it.0.off, it.0.len, off[u as usize])).collect();

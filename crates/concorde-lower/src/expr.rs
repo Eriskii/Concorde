@@ -295,7 +295,8 @@ impl Fx<'_, '_, '_> {
                     other => {
                         let Some(target) = target else { return Err("unsize without a target".into()) };
                         let target = self.mono(target)?;
-                        let (v, t) = self.state_value(other, None)?;
+                        // A place unsized by value moves out of it (`let f: Box<dyn Tr> = b;`).
+                        let (v, t) = self.state_value(other, Some(n))?;
                         let v = self.unsize_value(v, t, target)?;
                         Ok(St::Vl(v, target))
                     }

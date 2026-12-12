@@ -350,7 +350,7 @@ impl Fb<'_, '_, '_> {
             && matches!(tk_, tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
         {
             let (fp, tp) = (self.cx.pointee(st).ok_or(bail!())?, self.cx.pointee(tt).ok_or(bail!())?);
-            if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) {
+            if self.cx.is_unsized(tp) && !self.cx.is_unsized(fp) || self.cx.is_upcast(fp, tp) {
                 return Err(bail!());
             }
             let (fat_s, fat_t) = (self.cx.is_fat(st), self.cx.is_fat(tt));

@@ -58,6 +58,8 @@ struct Local {
     end: Cell<usize>,
     /// Whether the thread's exit hook is registered (on its first refill).
     hooked: Cell<bool>,
+    /// The current chunk's slot in `CHUNKS` (`usize::MAX`: not recorded).
+    slot: Cell<usize>,
 }
 
 thread_local! {
@@ -68,6 +70,7 @@ thread_local! {
             bump: Cell::new(0),
             end: Cell::new(0),
             hooked: Cell::new(false),
+            slot: Cell::new(usize::MAX),
         }
     };
     /// Dropped when the thread ends: hands `LOCAL`'s lists to the depot.
@@ -98,10 +101,31 @@ impl Drop for Hook {
             l.bump.set(0);
             l.end.set(0);
             if hi > lo && trim_on() {
+                // The record shrinks first: once the tail is unmapped, another mapping may take its addresses.
+                if let Some(c) = CHUNKS.get(l.slot.get()) {
+                    c.1.store(lo, Ordering::Release);
+                }
                 // SAFETY: the end of this thread's chunk, never handed out (the bump pointer had not reached it).
                 unsafe { libc::munmap(lo as *mut libc::c_void, hi - lo) };
             }
         });
+    }
+}
+
+/// Every chunk mapped, as (start, end), for `crate::exit`; the end moves down when a thread that ends gives back its
+/// chunk's untouched rest. At most `MAX_CHUNKS` are recorded (64 GiB); the rest are left to the teardown.
+const MAX_CHUNKS: usize = 8192;
+static CHUNKS: [(AtomicUsize, AtomicUsize); MAX_CHUNKS] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_CHUNKS];
+static N_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Calls `f(start, len)` for every recorded chunk: only for `crate::exit`, with every other thread suspended.
+pub(crate) fn each_chunk(f: &mut dyn FnMut(usize, usize)) {
+    for c in &CHUNKS[..N_CHUNKS.load(Ordering::Acquire).min(MAX_CHUNKS)] {
+        let (a, e) = (c.0.load(Ordering::Acquire), c.1.load(Ordering::Acquire));
+        if a != 0 && e > a {
+            f(a, e - a);
+        }
     }
 }
 
@@ -220,6 +244,12 @@ fn refill(l: &Local, c: usize) -> *mut u8 {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         b = p as usize;
         l.end.set(b + CHUNK);
+        let i = N_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        l.slot.set(i);
+        if let Some(c) = CHUNKS.get(i) {
+            c.0.store(b, Ordering::Relaxed);
+            c.1.store(b + CHUNK, Ordering::Release);
+        }
     }
     l.bump.set(b + size);
     b as *mut u8

@@ -32,6 +32,11 @@ agents, so every number says what the load was.
 - Wall from outside (`python3`, `time.perf_counter` around the process) is 26-34 ms more than the scoreboard's total
   at load 15-19: 3.6-4.3 ms before `main`, 1.6-2.1 ms of printing after the stages, and 21-26 ms of process teardown
   (2.2 GB resident). `CONCORDE_EXIT_STAMP=1` splits it exactly ("Exit" below).
+- The type check alone: `CONCORDE_ENV_TABLE=first CONCORDE_CHECK_REPEAT=N[,threads..] concorde build hello.rs`
+  checks copies of the prepared bodies N times per thread count before the real check and prints each run's wall and
+  process CPU time and a hash of all its results (every field of every typed body, the verdicts, the interner), then
+  the minimum and median. The front and its GPU lock are outside the timed runs; runs of one process vary less than
+  whole builds.
 
 ## Headline numbers
 
@@ -397,7 +402,9 @@ reservations beside codegen (at `Background`, 10-20 ms each) used to end inside 
 runs); now codegen ends first and the kernel tears down what they had not freed (with all three off, the teardown is the
 same for both, 43 ms). The driver's two of them now run at `Utility`: two rounds, wall 266.3 -> 264.4 and 257.5 ->
 251.1 (main: 266.0 and 259.3), teardown 23.3 -> 20.1 and 23.2 -> 18.6. The rest belongs to the exit's design: free
-earlier (the world's parts lowering does not read, during lowering) or less.
+earlier (the world's parts lowering does not read, during lowering) or less. (Done since: the allocator's memory is
+unmapped on 8 threads before `_exit` and the GPU scratch freed during lowering: external wall 231.4 -> 222.4 ms, the
+exit 15.9 -> 8.7 ms; "Exit", 2026-12-12.)
 
 With `CONCORDE_STRIP=0` the same binary writes every function and needs two runs again (stage 21.4 ms). The merge's
 measure costs 0.4 ms (its copy threads, 3-4 ms more CPU in all, now end after the data layout); the shards could record
@@ -492,7 +499,11 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 7. **A cheaper checker per node.** The profile (`TYPES.md`) has no dominant category: solver `drive` 107 ms, typed
    results 75, `gen_all` 64, interning 1.6M calls about 50 ms, all summed. An allocation-free arena layout (node
    variables in a flat array, types built in a bump arena and interned once at chunk end, no `HashMap` per body)
-   could halve it; speculative, large.
+   could halve it; speculative, large. Measured and trimmed without changing a rule (2026-12-12, `TYPES.md`, "The
+   CPU check's machinery"): allocation is cheap here (per-thread free lists), the time is repeated work and memory
+   reads; the typed results resolve each variable once, the export's memo is dense, the probe reuses its autoderef
+   chain: check alone on 16 threads 32.9 -> 30.3 ms (CPU summed 493 -> 454), one thread 399 -> 356 ms, the real
+   build's check stage 34.8 -> 32.3 ms (load 9-11). What is left is flat (solver about a quarter).
 8. **The GPU-resident check round** (`TYPES.md` lockstep findings): the hybrid lost because each round went back to the
    host to apply records and run the solver-bound fires. A round entirely on the GPU (unify, decide, apply, with the
    solver's root cache on the GPU for the 99% of `Deref`/trait goals that need no new type) is the only way below about
@@ -522,9 +533,9 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 - Lowering cannot go below about 20 ms on the CPU (300 ms of shard work); GPU lowering (`LOWER.md`) is the design change.
   Its first part (emission on the GPU, `LOWER.md` "Flat lowering") is built and does not win: emission is 10-15% of
   lowering; the world queries the CPU walk still makes are the rest.
-- Exit costs 4.7 ms per GB of resident memory on a quiet machine (10 ms at load 17), more for the large-block layer's
-  sparse reservations; releasing dead memory on a helper thread before the end is the only way around it without
-  detaching the teardown ("Exit").
+- Exit costs 4.7 ms per GB of resident memory on a quiet machine (10-15 ms at load 17), per touched page; unmapping it
+  on 8 threads before `_exit` costs about 40% of that (`concorde_cpu::exit`), and only a launcher that does not wait
+  for the build's own end takes it off the critical path entirely ("Exit", 2026-12-12).
 
 ## Memory (2026-12-10)
 
@@ -786,6 +797,120 @@ codegen faults pages in; either alone +0.1-0.2), within the noise of the total (
 What is left at the end (resident): Metal 931 MB (the merged module, 558 MB mapped, in use until codegen ends; the
 front's and the tables' columns, which lowering reads), small-block chunks 399 MB, untagged 300 MB (the loader's
 columns the expander adopted), large blocks 210 MB.
+
+### What is left at the end, and the allocator given back on several threads (2026-12-12, agent "exit")
+
+Std hello at main 2af0319, load 8-17 (other agents; a tests/ui sweep held the GPU lock most of the time, so most runs
+first waited for it: the stages after the front, and everything after the stages, are not affected by that wait).
+
+**What is resident at the end, by owner** (`CONCORDE_EXIT_PROBE=999 CONCORDE_EXIT_PROBE_LIST=1`: right before the
+exit, the freeing threads still running; 1,310 MB in 845 regions, 24 threads):
+
+| owner | resident | regions |
+| --- | ---: | ---: |
+| Metal buffers (tag 100) | 468 MB | 177 |
+| small-block chunks (242) | 396 MB | 351 |
+| large blocks (241) | 101 MB | 107 |
+| untagged private (the loader's columns the expander did not adopt) | 74 MB | 13 |
+| malloc's small regions (2) | 52 MB | 23 |
+| files mapped (the images, the sources) | 205 MB | 22 |
+
+With the freeing threads given 40 ms to finish, Metal is 314 MB in 151 regions, 243 MB of it the GPU scratch pool: 62
+idle buffers the front's type stage leased (`concorde_ty::pipeline::begin_run`, `encode_preds` 56 MB, `Prep::generics`
+40 MB, ...) and gave back to the context's pool, which nothing freed (`MetalContext::scratch_stats` after lowering: 62
+buffers, 242,905,088 bytes). The module (its 512 MB ops buffer, 38 MB touched) is most of the rest.
+
+**What the teardown costs:**
+
+- Per touched page, not per mapping: 396 MB touched in 351 mappings of 8 MiB, in 44 of 64 MiB or in one of 400 MB, then
+  `exit`, timed from outside (a C program, load 18, 9 runs): 5.3-6.3 ms whatever the layout (about 15 ms per GB at this
+  load); 351 untouched 8 MiB mappings 0.28 ms. The per-entry cost noted on 2026-12-10 was the sparse reservations'
+  page-table walk, which `big::trim` took away.
+- In the process, 1 GB touched in 128 mappings (load 17): the kernel's teardown 20.5 ms; `munmap` of the same before
+  `_exit` on 1, 2, 4, 8 or 16 threads 23.6, 13.2, 11.4, 8.4, 7.8 ms, after which the teardown is 0.4-0.5 ms. The
+  kernel's page freeing stops scaling at about 8 threads.
+- By kind in the build (`CONCORDE_EXIT_PROBE`: each kind unmapped right before an `_exit`, the rest timed from outside;
+  7 runs, load 17, after the probe's own region walk of 9 ms): nothing unmapped 12.3 ms of teardown; the small-block
+  chunks 4.9 (5.2 ms to unmap them inside); the large blocks 9.8 (1.5 inside); all of the heap 2.3. Metal's 468 MB and
+  the process's fixed cost are those 2.3 ms.
+- Metal objects: the 62 scratch buffers (243 MB) are released in 0.5-0.8 ms when nothing else frees memory, and in
+  6-6.5 ms beside code generation and the other freeing threads: all of them share the kernel's page freeing, and
+  running more of them at once (the front's world in parts, lowering's graves on 4 threads: tried) shortens each
+  little.
+
+**Built:**
+
+1. **`concorde_cpu::exit::release_and_exit`** (`7ad5b29`). Once the executable is written and closed and the scoreboard
+   printed, the driver starts 7 helper threads (raw pthreads that never allocate), suspends every other thread of the
+   process (`thread_suspend`, until a listing shows no new one), lists the large blocks (live and cached) and the
+   small-block chunks (a fixed table of them now, `small::each_chunk`) without their locks, unmaps them on 8 threads in
+   pieces of 8 MiB, and calls `_exit`. Nothing but `munmap` and `_exit` runs once the others are stopped, so the
+   threads that could still touch the heap (the freeing threads, parked pool workers waking on their timeout, the
+   watchdogs, Metal's) never run again; a thread inside the kernel stops when it returns from it. Std hello: 23-26
+   threads suspended in 30-250 us (once 4.4 ms: a thread inside a long `munmap`, so `big::trim` now unmaps one cached
+   block at a time in 8 MiB pieces), 575-720 pieces, 3.2-4.2 ms of unmapping. `CONCORDE_EXIT_RELEASE=0` returns from
+   `main` as before; `CONCORDE_EXIT_STAMP` adds `[stamp] released <ns> pieces .. bytes .. threads .. us <start>
+   <suspend> <list> <unmap>`. Allocator memory must never be wrapped as a Metal buffer (none is: `wrap_pages` takes
+   `PageBuf` memory), and every file the build writes is complete before (the previous output's unlinking is joined,
+   `codegen::join_unlinks`).
+2. **The freeing threads end before the process** (`0b726a7`): the GPU scratch pool is taken out of the context after
+   the check (`MetalContext::take_scratch`; its last GPU use is the signature consts' preparation) and released on a
+   thread of its own while lowering runs; the front's world is freed in its parts at once (`WorldRest::free`: corpus,
+   resolver, type stage, expander and loader each on a thread; 4.6-6.6 ms beside codegen instead of 7.6-10.5); lowering's
+   graves run at `Utility` instead of `Background` (under load they often had not started when the process ended).
+
+**Measured** (interleaved, medians, minimums in parentheses; "wall - stages" is the external wall minus the build's
+own main..end of stages, so the GPU-lock waits inside the build drop out: `exec .. main`, the printing, the release
+and the teardown):
+
+21 runs each, no run waited for the GPU lock but one of main's (two sets: load 7.4-8.4 against `0b726a7`, load
+8.3-8.9 against `10d53b0`):
+
+| | main | `0b726a7` | main | `10d53b0` |
+| --- | ---: | ---: | ---: | ---: |
+| external wall | 238.1 (229.5) | 229.8 (222.6) | 231.4 (225.6) | 222.4 (219.3) |
+| main .. end of stages | 218.3 (209.7) | 217.4 (209.9) | 211.1 (205.8) | 211.4 (206.5) |
+| release inside the process | - | 3.7 (3.4) | - | 3.65 (3.30) |
+| teardown | 17.4 (15.6) | 5.1 (3.3) | 15.9 (14.1) | 4.9 (3.4) |
+| wall - stages | 20.8 (19.1) | 12.4 (10.4) | 19.2 (17.2) | 11.9 (10.4) |
+| codegen + link + sign | 6.05 (5.21) | 6.25 (5.29) | 5.72 (5.29) | 5.72 (5.18) |
+
+15 runs, load 13-16, every run waited for the GPU lock (so only what follows lowering is compared):
+
+| | main | release only (`7ad5b29`) | release + freeing threads (`0b726a7`) |
+| --- | ---: | ---: | ---: |
+| codegen + link + sign | 6.19 (5.29) | 6.13 (5.55) | 6.40 (5.40) |
+| release inside the process | - | 3.93 (3.38) | 4.18 (3.64) |
+| teardown | 18.45 (15.50) | 8.35 (3.31) | 5.40 (3.81) |
+| codegen .. parent wakes | 24.87 (21.31) | 19.19 (15.82) | 16.25 (13.76) |
+
+**A launcher that leaves the teardown behind** (`CONCORDE_DETACH=1`, an experiment, off by default): the process the
+user starts only runs the build in a child (same executable, arguments and environment; its boot constructor leaves the
+device to the child) and ends as soon as the child reports the build's end over a pipe (`concorde_cpu::exit::detach`,
+`report`); the child then points its stdout and stderr at `/dev/null` (a reader of the launcher's output would
+otherwise wait for it) and goes on to its release and teardown with nobody waiting. 21 runs, load 9-12 (wall - stages,
+as above): main 23.8 (19.9), this branch 13.1 (11.0), detached 9.0 (7.6): `exec .. main` grows from 3.8 to 8.3 ms (two
+launches and a spawn), the release and teardown leave the critical path (8.3 ms here). What it changes besides the
+time: a process outlives `concorde build` for about 10 ms (nothing it does then can lose data: the output is closed
+before the report); `time -l` and a parent's `wait4` see the launcher's resources, not the build's; the child keeps
+the GPU lock until it ends, so a build started right after waits that long; killing the launcher does not stop the
+build. Whether it becomes the default is the user's call.
+
+**The pool's wake-up** (`concorde-cpu/examples/wake.rs`): with 18 threads the last worker starts 56-71 us after the
+broadcast whether the 17 workers are unparked one by one (the `unpark` calls take 11 us, the workers then start about
+3.5 us apart), in a tree (each woken worker unparks its two children: the last starts at 61-65 us) or all at once
+(`os_sync_wait_on_address` and `os_sync_wake_by_address_all`, a single call that itself takes 43 us: 66-72 us). The
+kernel puts woken threads on cores one after another, about 3.5 us each, whoever wakes them. In std hello (11
+interleaved runs per variant, load 15, `--timings`) the tree moved no stage beyond noise (load 27.5 -> 26.4 ms, item
+expansion 35.1 -> 35.5, bodies 32.5 -> 32.9, check 34.5 -> 34.7, lower 33.9 -> 34.0), and the single wake made the
+front's bodies step 24 ms slower (32.5 -> 56.1, not investigated further); the pool keeps unparking one by one. A build
+broadcasts 181 jobs on the shared pool, whose first-to-last worker starts spread 85-147 us per job (29-41 ms summed,
+much of it overlapped by the workers that did start): fewer, longer jobs are the way to cut it, not a faster wake.
+
+**Next:** the release unmaps about 500 MB in 3.2-4.2 ms, most of it the small-block chunks (396 MB, live to the end:
+the world, the typed results, the interners); less of it, or of the Metal the end still holds (the module's 512 MB
+ops buffer is 38 MB touched), is what is left to win in-process. The teardown left after the release (3-5 ms) is
+Metal, malloc's regions, the threads and what a freeing thread had not finished.
 
 ## The front's body step (seventh round)
 

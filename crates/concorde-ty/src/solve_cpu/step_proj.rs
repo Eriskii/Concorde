@@ -161,6 +161,8 @@ impl Solver<'_> {
             },
             Status::No => return Step::Done(Answer::of(Status::No)),
             Status::Ambig => return Step::Done(Answer::of(Status::Ambig)),
+            // An impl whose parameters only the goal's variables determine (the caller may wait for them).
+            Status::Err if sel.why == Why::Unbound => return Step::Done(Answer::err(Why::Unbound)),
             _ => return Step::Done(Answer::err(Why::Child)),
         };
         let Some(term) = term else { return Step::Done(Answer::err(Why::Unsupported)) };

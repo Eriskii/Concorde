@@ -74,6 +74,8 @@ impl Chk<'_> {
                         .first_of(p, k::LIFETIME)
                         .is_some_and(|x| b.payload[x as usize] == l && b.fl(p) & k::F_LABEL != 0),
                 },
+                // `break` and `continue` do not leave an `async` / `gen` block.
+                k::E_BLOCK if crate::coroutine::is_closure_like(b, p) => break,
                 k::E_BLOCK => label.is_some_and(|l| {
                     b.fl(p) & k::F_BLOCK_LABEL != 0
                         && b.first_of(p, k::LIFETIME).is_some_and(|x| b.payload[x as usize] == l)
@@ -142,10 +144,10 @@ impl Chk<'_> {
             }
             match b.kind[p as usize] {
                 k::E_RETURN => return true,
-                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kids(p).last() == Some(&c),
+                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];
-                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kids(blk).last() != Some(&p) {
+                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kid_list(blk).last() != Some(&p) {
                         return false;
                     }
                     if self.tail_coerce[(self.bi[bi].base + blk) as usize] {
@@ -159,8 +161,8 @@ impl Chk<'_> {
                 k::E_ARRAY if b.kids(p).first() != Some(&c) => return true,
                 k::E_ARRAY => c = p,
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
-                k::E_IF if b.kids(p).first() != Some(&c) => c = p,
-                k::ARM if b.kids(p).last() == Some(&c) => {
+                k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
+                k::ARM if b.kid_list(p).last() == Some(&c) => {
                     let m = b.parent[p as usize];
                     if m == NONE {
                         return false;
@@ -195,7 +197,7 @@ impl Chk<'_> {
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
         let kd = b.kind[n as usize];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let tk_ = |s: &Self, c: u32| s.ty[(s.bi[bi].base + c) as usize];
         if is_pat_kind(kd) {
             return self.gen_pat(bi, n);
@@ -346,7 +348,7 @@ impl Chk<'_> {
                 }
             }
             k::E_CAST => {
-                let target = b.kids(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]));
+                let target = b.kid_list(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]));
                 if let Some(tc) = target {
                     let tt = self.lower_ty(bi, tc);
                     self.unify(t, tt);
@@ -397,6 +399,8 @@ impl Chk<'_> {
                 self.unify(t, tt)
             }
             k::E_CLOSURE => self.gen_closure(bi, n),
+            k::E_YIELD => self.gen_yield(bi, n),
+            k::E_AWAIT => self.gen_await(bi, n),
             k::E_INFER => {}
             // `builtin # offset_of(Type, field)`: a `usize` (its arguments are not expressions).
             k::E_BUILTIN if self.f.syms.get(b.payload[n as usize] as usize).is_some_and(|s| s == "offset_of") => {
@@ -419,7 +423,10 @@ impl Chk<'_> {
             | k::DELIM
             | k::PATH_SEG => {}
             k::E_MACRO => self.unsupported(bi, "unexpanded macro"),
-            _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) || kd == k::TRAIT_BOUND || kd == k::CONST_ARG => {}
+            _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd)
+                || kd == k::TRAIT_BOUND
+                || kd == k::CONST_ARG
+                || kd == k::ASSOC_BINDING => {}
             _ => self.unsupported(bi, k::kind_name(kd)),
         }
     }

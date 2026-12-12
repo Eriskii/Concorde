@@ -55,6 +55,15 @@ fn list_hash(elems: &[u32]) -> u64 {
 }
 
 /// Where the parts of a `DYN` list are: `[principal, #autos, autos.., #args, args.., #binds, (item, term)..]`.
+/// A coroutine type's parts (`Tcx::coro_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coro {
+    pub flavor: u32,
+    pub resume: u32,
+    pub yield_: u32,
+    pub ret: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct DynParts {
     pub principal: u32,
@@ -323,6 +332,29 @@ impl Tcx {
 
     pub fn alias(&mut self, item: u32, args: &[u32]) -> u32 {
         self.mk_list_ty(tk::ALIAS_PROJ, item, args)
+    }
+
+    /// The coroutine behind a `CLOSURE` type (`consts::coro`): `(flavor, resume, yield, return)`, `None` for a closure
+    /// or any other type.
+    pub fn coro_of(&self, t: u32) -> Option<Coro> {
+        if t == UNSET || t == 0 || t & CONST_TAG != 0 || self.kind(t) != tk::CLOSURE {
+            return None;
+        }
+        let a = self.list(self.ent(t)[2]);
+        if a.len() < 3 {
+            return None;
+        }
+        let (kind, sig) = (a[a.len() - 3], a[a.len() - 2]);
+        if self.kind(kind) != tk::TUPLE || self.kind(sig) != tk::FN_PTR {
+            return None;
+        }
+        let m = self.list(self.ent(kind)[1]);
+        let s = self.list(self.ent(sig)[1]);
+        let flavor = m.first()?.wrapping_sub(crate::consts::ty::UINT0);
+        if m.len() != 2 || flavor > crate::consts::coro::ASYNC_GEN || s.len() != 3 {
+            return None;
+        }
+        Some(Coro { flavor, resume: s[1], yield_: m[1], ret: s[2] })
     }
 
     /// `(var, class)` of an inference variable type.

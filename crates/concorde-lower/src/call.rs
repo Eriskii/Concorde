@@ -188,8 +188,21 @@ impl Fx<'_, '_, '_> {
         };
         // An owned box callee (`Box<dyn FnOnce()>`): a `call_once` moves its contents out.
         let owned_box = self.cx.box_inner(t).is_some().then_some(pl);
+        // A reference whose own `Fn*` impl the checker named (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, the
+        // callee of `generator(i)` in `try_from_fn_erased` once `F` is `&mut Drain`): the call goes to that impl, on
+        // the reference itself (peeling it reached `Drain`, which has none: `[T; N]::map` was a stub).
+        let own_ref_impl = match self.tb.callee.get(&n).cloned() {
+            Some((_, a)) if !a.is_empty() && matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) => {
+                let s = self.mono(a[0])?;
+                s == t && self.cx.pointee(t).is_some_and(|p| self.cx.tkind(p) == tk::ADT)
+            }
+            _ => false,
+        };
         // Peel references and boxes (the checker autoderefs the callee).
         loop {
+            if own_ref_impl {
+                break;
+            }
             if matches!(self.cx.tkind(t), tk::REF | tk::REF_MUT) {
                 let pt = self.cx.pointee(t).unwrap();
                 let tl = self.tl(t)?;
@@ -261,9 +274,9 @@ impl Fx<'_, '_, '_> {
                 let fp = self.vtable_fn(meta, slot);
                 self.emit_call(Target::Indirect(fp), &vals, ret)
             }
-            // A type with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`): the impl's `extern "rust-call"`
-            // method, the arguments as one tuple.
-            tk::ADT => {
+            // A type with its own `Fn*` impls (`IsWhitespace`, by `impl_fn_for_zst!`; a reference, above): the impl's
+            // `extern "rust-call"` method, the arguments as one tuple.
+            tk::ADT | tk::REF | tk::REF_MUT if own_ref_impl || self.cx.tkind(t) == tk::ADT => {
                 let (def, args) = self.tb.callee.get(&n).cloned().ok_or("call of a struct without a callee")?;
                 let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
                 if let Some(a0) = args.first_mut() {
@@ -448,6 +461,35 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The field of a struct with one field that is not zero-sized (`Pin<P>`), repeatedly; other values as they are.
+    pub fn unwrap_newtype(&mut self, v: V, t: u32) -> R<(V, u32)> {
+        let (mut v, mut t) = (v, t);
+        for _ in 0..4 {
+            if self.cx.tkind(t) != tk::ADT || self.cx.box_inner(t).is_some() || self.cx.is_fat(t) {
+                break;
+            }
+            let concorde_layout::tycx::Kind::Adt(a) = self.cx.kind_of(t) else { break };
+            if a.kind != concorde_layout::tycx::AdtKind::Struct || a.variants.len() != 1 {
+                break;
+            }
+            let fs = self.field_tys(t, 0)?;
+            let mut nz = vec![];
+            for (i, &f) in fs.iter().enumerate() {
+                if self.tl(f)?.size != 0 {
+                    nz.push(i);
+                }
+            }
+            let [i] = nz[..] else { break };
+            let tl = self.tl(t)?;
+            let p = self.v_place(v, &tl);
+            let fp = self.field_pl(p, t, 0, i)?;
+            let ftl = self.tl(fs[i])?;
+            v = self.load_v(fp, &ftl);
+            t = fs[i];
+        }
+        Ok((v, t))
+    }
+
     fn shim_call(&mut self, method: u32, args: &[u32], builtin: &str, vals: Vec<(V, u32)>, ret: u32) -> R<V> {
         let name = self.cx.name_of(method);
         match builtin {
@@ -513,6 +555,12 @@ impl Fx<'_, '_, '_> {
                     }
                     _ => Err(format!("shim {builtin} for {}", self.cx.show(st))),
                 }
+            }
+            // `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine: its shim (`coro.rs`).
+            "coroutine" => {
+                let key = self.cx.coro_key(args[0], kind::CORO_SHIM);
+                let f = self.cx.func_id(self.b.m, key);
+                self.emit_call(Target::Direct(f), &vals, ret)
             }
             _ => Err(format!("shim {builtin} for {} ({} args)", self.cx.path(method), args.len())),
         }

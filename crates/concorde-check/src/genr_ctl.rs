@@ -57,14 +57,16 @@ impl Chk<'_> {
         if b.fl(n) & (k::F_UNSAFE | k::F_CONST) != 0 && b.fl(n) & (k::F_BLOCK_LABEL | k::F_TRY) != 0 {
             self.unsupported(bi, "block form");
         }
-        if b.fl(n) & (k::F_ASYNC | k::F_GEN) != 0 {
-            self.unsupported(bi, "async/gen block");
+        let coro = Self::coro_block_flavor(b, n);
+        if let Some(fl) = coro {
+            // The node is the coroutine; `t` is the block's own value, its return type.
+            t = self.gen_coro_block(bi, n, fl);
         }
         if b.fl(n) & k::F_TRY != 0 {
             t = self.gen_try_block(bi, n, t);
         }
         let stmts: Vec<u32> = b
-            .kids(n)
+            .kid_list(n)
             .into_iter()
             .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
             .collect();
@@ -72,10 +74,14 @@ impl Chk<'_> {
         let labeled = b.fl(n) & k::F_BLOCK_LABEL != 0;
         match tail {
             Some(s) => {
-                let e = b.kids(s)[0];
+                let e = b.kid_list(s)[0];
                 let et = self.ty[self.g(bi, e) as usize];
                 let tail_kind = b.kind[e as usize];
-                if self.tail_coerce[self.g(bi, n) as usize] && matches!(tail_kind, k::E_BLOCK | k::E_IF | k::E_MATCH) {
+                if coro.is_some() {
+                    self.coro_block_tail(bi, e, t);
+                } else if self.tail_coerce[self.g(bi, n) as usize]
+                    && matches!(tail_kind, k::E_BLOCK | k::E_IF | k::E_MATCH)
+                {
                     // The expected type reaches a nested block / `if` / `match` tail: its arms coerce to that type.
                     self.unify(t, et);
                     if tail_kind == k::E_BLOCK {
@@ -90,12 +96,36 @@ impl Chk<'_> {
             }
             None => {
                 self.item(pk::BLOCK, bi, self.g(bi, n));
+                if coro.is_some() {
+                    // The block's own `()` or `!` coerces to the return type (a `return` may have decided it), at
+                    // its last statement.
+                    let last = stmts.iter().rev().find(|&&s| b.kind[s as usize] != k::STMT_LET).map(|&s| b.kids(s)[0]);
+                    match last {
+                        Some(e) => {
+                            let bv = self.fresh();
+                            self.pend.last_mut().unwrap().a = bv;
+                            let ge = self.g(bi, e);
+                            self.push(Pending {
+                                kind: pk::COERCE,
+                                body: bi as u32,
+                                node: ge,
+                                a: bv,
+                                b: t,
+                                c: 1,
+                                seen: 0,
+                                alive: true,
+                            });
+                            self.stats.created[pk::COERCE as usize] += 1;
+                        }
+                        None => self.pend.last_mut().unwrap().a = t,
+                    }
+                }
             }
         }
         // Non-tail expression statements without `;` must be `()`.
         for &s in &stmts {
             if b.kind[s as usize] == k::STMT_EXPR && Some(s) != tail {
-                let e = b.kids(s)[0];
+                let e = b.kid_list(s)[0];
                 let et = self.ty[self.g(bi, e) as usize];
                 self.coerce_site(bi, self.g(bi, e), et, ty::UNIT);
             }
@@ -117,7 +147,7 @@ impl Chk<'_> {
 
     pub fn gen_let(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let pat = kids.iter().copied().find(|&c| is_pat_kind(b.kind[c as usize])).unwrap();
         let gp = self.g(bi, pat);
         self.bm[gp as usize] = 0;
@@ -152,7 +182,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
-        let cs = b.kids(n);
+        let cs = b.kid_list(n);
         let has_else = b.fl(n) & k::F_HAS_ELSE != 0;
         let npairs = (cs.len() - has_else as usize) / 2;
         for i in 0..npairs {
@@ -177,13 +207,13 @@ impl Chk<'_> {
     pub fn gen_match(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
         let t = self.ty[self.g(bi, n) as usize];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let st = self.ty[self.g(bi, kids[0]) as usize];
         for &a in &kids[1..] {
             if b.kind[a as usize] != k::ARM {
                 continue;
             }
-            let ak = b.kids(a);
+            let ak = b.kid_list(a);
             let pat = ak[0];
             self.unify(self.pexp[self.g(bi, pat) as usize], st);
             let gp = self.g(bi, pat);
@@ -206,7 +236,7 @@ impl Chk<'_> {
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
         self.unify(t, ty::NEVER);
-        let val = b.kids(n).into_iter().find(|&c| b.kind[c as usize] != k::LIFETIME);
+        let val = b.kid_list(n).into_iter().find(|&c| b.kind[c as usize] != k::LIFETIME);
         match b.kind[n as usize] {
             k::E_RETURN => {
                 let ret = self.closure_ret_of(bi, n);
@@ -247,7 +277,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let mut p = b.parent[n as usize];
         while p != NONE {
-            if b.kind[p as usize] == k::E_CLOSURE {
+            if crate::coroutine::is_closure_like(b, p) {
                 return self.closure_ret_var(bi, p);
             }
             if b.kind[p as usize] == k::E_BLOCK && b.fl(p) & k::F_TRY != 0 {
@@ -262,7 +292,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let mut p = b.parent[n as usize];
         while p != NONE {
-            if b.kind[p as usize] == k::E_CLOSURE {
+            if crate::coroutine::is_closure_like(b, p) {
                 return self.closure_ret_var(bi, p);
             }
             p = b.parent[p as usize];

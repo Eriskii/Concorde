@@ -434,6 +434,8 @@ impl Fx<'_, '_, '_> {
             k::E_CALL | k::E_METHOD => self.call(n),
             k::E_CAST => self.cast(n),
             k::E_REF => self.ref_expr(n),
+            // An `async` / `gen` block is a coroutine value (`coro.rs` lowers its body).
+            k::E_BLOCK if self.fl(n) & (k::F_ASYNC | k::F_GEN) != 0 => self.closure_expr(n),
             k::E_BLOCK => self.block_expr(n),
             k::E_IF => self.if_expr(n),
             k::E_MATCH => self.match_expr(n),
@@ -447,8 +449,15 @@ impl Fx<'_, '_, '_> {
             k::E_STRUCT => self.struct_expr(n),
             k::E_RANGE => self.range_expr(n),
             k::E_CLOSURE => self.closure_expr(n),
+            k::E_YIELD => self.coro_yield(n),
+            k::E_AWAIT => self.coro_await(n),
             k::E_TRY => self.try_expr(n),
             k::E_FORMAT_ARGS => self.format_args(n),
+            k::E_BUILTIN
+                if self.cx.f.syms.get(self.tb.body.payload[n as usize] as usize).is_some_and(|s| s == "offset_of") =>
+            {
+                self.offset_of_expr(n)
+            }
             k::E_LET => Err("`let` outside a condition".into()),
             kd => Err(format!("unsupported expression {}", concorde_check::ast::k::kind_name(kd))),
         }

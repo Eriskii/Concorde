@@ -149,12 +149,21 @@ impl Fx<'_, '_, '_> {
         let body = &tb.body;
         let params_node = body.first_of(0, k::PARAMS);
         let mut idx = 0;
+        // An `async fn`'s parameter with a pattern is moved into the future whole (`coroutine::async_param_whole`).
+        let coro_body = body
+            .kids(0)
+            .into_iter()
+            .rev()
+            .find(|&c| fx.nk(c) == k::E_BLOCK)
+            .is_some_and(|b| fx.fl(b) & (k::F_ASYNC | k::F_GEN) != 0);
         if let Some(pn) = params_node {
             for c in body.kids(pn) {
                 let (pl, t) = (pls[idx], pts[idx]);
                 idx += 1;
                 if fx.nk(c) == k::SELF_PARAM {
                     fx.bind_param(c, pl, t)?;
+                } else if coro_body && concorde_check::coroutine::async_param_whole(body, c) {
+                    fx.bind_whole(c, pl, t);
                 } else {
                     let pat = fx.kids(c)[0];
                     fx.bind_param(pat, pl, t)?;

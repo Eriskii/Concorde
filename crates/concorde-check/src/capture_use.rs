@@ -94,7 +94,7 @@ impl<'a, 'w> Vis<'a, 'w> {
     /// The place an expression denotes before its adjustments.
     pub fn cat_un(&mut self, n: u32) -> Option<Place> {
         let b = self.b;
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         match b.kind[n as usize] {
             k::E_PAREN => self.cat(*kids.first()?),
             k::E_PATH => self.local_place(n),
@@ -169,6 +169,23 @@ impl<'a, 'w> Vis<'a, 'w> {
         }
     }
 
+    /// A closure (or `async` / `gen` block) inside the one analyzed: its captures are uses of the enclosing one's.
+    fn nested_closure(&mut self, n: u32) {
+        let g = self.g(n);
+        if let Some(info) = self.c.cl_info.get(&g).cloned() {
+            for cap in info.caps {
+                if !self.upvar(cap.place.var) {
+                    continue;
+                }
+                if cap.kind == VALUE {
+                    self.evs.push((cap.place, VALUE));
+                } else {
+                    self.borrow(&cap.place, cap.kind);
+                }
+            }
+        }
+    }
+
     pub fn consume(&mut self, n: u32) {
         if let Some(p) = self.cat(n) {
             self.consume_place(&p);
@@ -188,12 +205,12 @@ impl<'a, 'w> Vis<'a, 'w> {
         match b.kind[n as usize] {
             // Destructuring assignment.
             k::E_TUPLE | k::E_ARRAY => {
-                for c in b.kids(n) {
+                for c in b.kid_list(n) {
                     self.mutate_expr(c);
                 }
             }
             k::E_INFER => {}
-            k::E_PAREN => self.mutate_expr(b.kids(n)[0]),
+            k::E_PAREN => self.mutate_expr(b.kid_list(n)[0]),
             _ => self.borrow_expr(n, MUT),
         }
     }
@@ -201,7 +218,7 @@ impl<'a, 'w> Vis<'a, 'w> {
     pub fn walk(&mut self, n: u32, mc: bool) {
         self.walk_adjust(n, mc);
         let b = self.b;
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         match b.kind[n as usize] {
             k::E_PAREN => self.walk(kids[0], mc),
             k::E_UNARY => {
@@ -265,6 +282,8 @@ impl<'a, 'w> Vis<'a, 'w> {
                     self.borrow_expr(c, IMM);
                 }
             }
+            // An `async` / `gen` block captures like a closure.
+            k::E_BLOCK if crate::coroutine::is_closure_like(b, n) => self.nested_closure(n),
             k::E_BLOCK => self.block(n),
             k::E_LOOP => self.consume(*kids.last().unwrap()),
             k::E_WHILE | k::E_IF => {
@@ -291,21 +310,7 @@ impl<'a, 'w> Vis<'a, 'w> {
                 self.walk_pat(pl, pat);
             }
             k::E_MATCH => self.match_(&kids),
-            k::E_CLOSURE => {
-                let g = self.g(n);
-                if let Some(info) = self.c.cl_info.get(&g).cloned() {
-                    for cap in info.caps {
-                        if !self.upvar(cap.place.var) {
-                            continue;
-                        }
-                        if cap.kind == VALUE {
-                            self.evs.push((cap.place, VALUE));
-                        } else {
-                            self.borrow(&cap.place, cap.kind);
-                        }
-                    }
-                }
-            }
+            k::E_CLOSURE => self.nested_closure(n),
             k::E_RETURN | k::E_BREAK | k::E_YIELD | k::E_BECOME | k::E_YEET => {
                 for c in kids {
                     if b.kind[c as usize] != k::LIFETIME {

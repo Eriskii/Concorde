@@ -90,18 +90,31 @@ impl Chk<'_> {
         let mut args = vec![];
         for i in 0..ng {
             let t = pbind.get(i).copied().unwrap_or(UNSET);
-            args.push(if t == UNSET { self.fresh() } else { t });
+            // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable: a type
+            // variable there matched no impl.
+            args.push(match t {
+                UNSET if self.is_const_arg(tr, i) => {
+                    self.const_seen = true;
+                    self.fresh_const()
+                }
+                UNSET => self.fresh(),
+                _ => t,
+            });
         }
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
         self.use_eval = true;
         let st = self.solve_trait(bi, tr, &args, false);
         self.use_eval = false;
+        if crate::dbg::on(crate::dbg::DEBUG) {
+            eprintln!("  applicable {} -> {st:?}", self.f.paths[tr as usize]);
+        }
         matches!(st, Status::Ok | Status::Ambig)
     }
 
-    pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32) -> Option<Pick> {
+    /// `steps`: the autoderef chain of `recv`, if the caller made it already.
+    pub fn probe(&mut self, bi: usize, g: u32, recv: u32, name: u32, steps: Option<Vec<(u32, bool)>>) -> Option<Pick> {
         let _p = prof::span(sp::PROBE);
-        let (steps, _stuck) = self.autoderef(bi, recv);
+        let steps = steps.unwrap_or_else(|| self.autoderef(bi, recv).0);
         let mut traits = self.traits_for(bi, g);
         // Methods of the principal trait of a `dyn` receiver (and its supertraits) are candidates whether or not
         // the trait is in scope (rustc's object candidates).

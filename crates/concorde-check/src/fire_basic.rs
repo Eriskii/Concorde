@@ -14,7 +14,7 @@ impl Chk<'_> {
         let bi = self.body_of(g);
         let b = self.bodies[bi];
         let n = g - self.bi[bi].base;
-        b.kids(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+        b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
     }
 
     pub fn record_adj(&mut self, node: u32, a: Adj) {
@@ -408,6 +408,17 @@ impl Chk<'_> {
                 self.closure_to_fn_ptr(i, from, to);
                 Fire::Done
             }
+            // `Pin<Box<?T>>` to `Pin<Box<dyn Future>>` (`Pin`'s `CoerceUnsized`): `Box::pin(fut)` into a pinned
+            // object; decided once `?T` is known.
+            (tk::ADT, tk::ADT) if self.pin_unsize(from, to).is_some() => {
+                let (sx, sy) = self.pin_unsize(from, to).unwrap();
+                if self.is_infer(sx) {
+                    return if self.phase == 0 { Fire::Wait } else { self.unify_coerce(from, to) };
+                }
+                self.unsize_hint(bi, sx, sy);
+                self.record_adj(p.node, Adj::Unsize);
+                Fire::Done
+            }
             // `Box<?T>` to `Box<[U]>`: decided once `?T` is known (`Box::new([a, b])` is `Box<[U; 2]>`, then unsized).
             (tk::ADT, tk::ADT) if self.phase == 0 && self.waits_for_unsize_source(from, to) => Fire::Wait,
             (tk::ADT, tk::ADT) if self.is_array_unsize_adt(from, to) => {
@@ -443,6 +454,29 @@ impl Chk<'_> {
                 Fire::Done
             }
         }
+    }
+
+    /// `Pin<P<X>>` to `Pin<P<dyn ..>>` with the same pointer ADT `P` (a box): the pointees `(X, dyn ..)`.
+    fn pin_unsize(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
+        let (ef, et) = (self.ent(from), self.ent(to));
+        let pin = self.f.lookup("core::pin::Pin");
+        if ef[1] != et[1] || ef[1] != pin || pin == crate::ast::NONE {
+            return None;
+        }
+        let (x, y) = (*self.list(ef[2]).first()?, *self.list(et[2]).first()?);
+        let (x, y) = (self.shallow(x), self.shallow(y));
+        let (ex, ey) = (self.ent(x), self.ent(y));
+        if ex[0] != tk::ADT || ey[0] != tk::ADT || ex[1] != ey[1] {
+            return None;
+        }
+        let (px, py) = (*self.list(ex[2]).first()?, *self.list(ey[2]).first()?);
+        let (px, py) = (self.shallow(px), self.shallow(py));
+        (self.kind(py) == tk::DYN && self.kind(px) != tk::DYN).then_some((px, py))
+    }
+
+    fn unify_coerce(&mut self, from: u32, to: u32) -> Fire {
+        self.unify(from, to);
+        Fire::Done
     }
 
     /// `Box<T>` to `Box<dyn Trait>` and friends: same ADT, last argument a `dyn`: record an unsize, no unification.
@@ -516,11 +550,19 @@ impl Chk<'_> {
         if self.head(args[0]).is_none() {
             return Fire::Wait;
         }
-        let fp = self.fingerprint(&args);
+        let ra = self.resolved(&args);
+        let fp = Self::hash_resolved(&ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
-        match self.solve_proj(bi, e[1], &args) {
+        let res = self.solve_proj_resolved(bi, e[1], &ra);
+        if crate::dbg::on(crate::dbg::OBL) {
+            let pr = concorde_ty::print::Printer::new(self.s.tcx.view(), self.f);
+            let t: Vec<String> = ra.iter().map(|&a| pr.ty(a)).collect();
+            let got = res.map(|t| pr.ty(t));
+            eprintln!("proj {} {:?} phase {} -> {got:?}", self.f.paths[e[1] as usize], t, self.phase);
+        }
+        match res {
             Ok(term) => {
                 // Projections inside the term are normalized in turn (`Zip<A, B>::Item` is `(A::Item, B::Item)`); a
                 // rigid one (the alias itself) is the answer.
@@ -546,11 +588,11 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let mut x = b.kids(n)[0];
+        let mut x = b.kid_list(n)[0];
         loop {
             match b.kind[x as usize] {
-                k::E_PAREN => x = b.kids(x)[0],
-                k::E_UNARY if b.fl(x) & 3 == k::U_NEG => x = b.kids(x)[0],
+                k::E_PAREN => x = b.kid_list(x)[0],
+                k::E_UNARY if b.fl(x) & 3 == k::U_NEG => x = b.kid_list(x)[0],
                 _ => break,
             }
         }
@@ -560,7 +602,7 @@ impl Chk<'_> {
         if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
             let tp = self.shallow(self.ent(target)[1]);
             if self.is_unresolved_var(tp) {
-                let from = self.shallow(self.ty[(base + b.kids(n)[0]) as usize]);
+                let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
                 if self.is_unresolved_var(from) && self.phase == 0 {
                     return Fire::Wait;
                 }
@@ -595,7 +637,7 @@ impl Chk<'_> {
         let bi = p.body as usize;
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let op = self.bodies[bi].kids(n)[0];
+        let op = self.bodies[bi].kid_list(n)[0];
         let ot = self.ty[(base + op) as usize];
         let Some(h) = self.head(ot) else { return Fire::Wait };
         let e = self.ent(h);

@@ -154,6 +154,7 @@ fn start_cx<'a>(
         static_list: ph.static_list.to_vec(),
         user_krate: ph.user_krate,
         small_reserve: 0,
+        coro: Default::default(),
         user_file: ph.user_file.to_string(),
         panic_abort: ph.panic_abort,
         panic_handler: ph.panic_handler,

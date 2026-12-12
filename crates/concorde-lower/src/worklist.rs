@@ -88,7 +88,7 @@ impl What {
         match self.kind {
             u8::MAX => String::new(),
             kind::DROP => format!("drop glue #{}", self.def),
-            kind::CLOSURE | kind::REIFY if self.owner != u32::MAX => {
+            kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM if self.owner != u32::MAX => {
                 format!("closure #{} in {}", self.def, path(self.owner))
             }
             kind::CLOSURE | kind::REIFY => format!("closure #{}", self.def),
@@ -177,7 +177,7 @@ pub(crate) fn class_of(cx: &Cx, key: &Key) -> usize {
 pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     let def = match key.kind {
         kind::ITEM | kind::CTOR => key.def,
-        kind::CLOSURE => match cx.sess.closures.get(&key.def) {
+        kind::CLOSURE | kind::CORO => match cx.sess.closures.get(&key.def) {
             Some(&(owner, _)) => owner,
             None => return false,
         },
@@ -351,6 +351,7 @@ pub fn lower_all<'a>(
         static_list: vec![],
         user_krate: env.user_krate,
         small_reserve: 0,
+        coro: Default::default(),
         user_file: env.user_file,
         panic_abort: env.panic_abort,
         panic_handler: None,
@@ -375,6 +376,7 @@ pub fn lower_all<'a>(
         items: vec![],
         cur_fn: u32::MAX,
     };
+    cx.reveal_field_opaques()?;
     let mut st = Stats::default();
     let t0 = Instant::now();
     let main = user_fn(&cx, "main").ok_or("no `main` function in the user crate")?;
@@ -573,7 +575,9 @@ impl Stats {
 /// What the instance `key` is (`What`).
 pub(crate) fn what_of(cx: &Cx, key: &Key) -> What {
     let owner = match key.kind {
-        kind::CLOSURE | kind::REIFY => cx.sess.closures.get(&key.def).map_or(u32::MAX, |&(owner, _)| owner),
+        kind::CLOSURE | kind::REIFY | kind::CORO | kind::CORO_SHIM => {
+            cx.sess.closures.get(&key.def).map_or(u32::MAX, |&(owner, _)| owner)
+        }
         _ => u32::MAX,
     };
     What { kind: key.kind, def: key.def, owner }

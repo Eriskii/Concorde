@@ -121,6 +121,15 @@ impl<C: TyCx> LayoutCx<C> {
                 let f = self.layouts(&tys)?;
                 univariant(&f, &Repr::default(), StructKind::AlwaysSized)?
             }
+            Kind::Coroutine(tys, body) => {
+                // Fields in this order: the captures, the state, the body area (a `[u128; n]`: 16-aligned).
+                let mut f = self.layouts(&tys)?;
+                f.push(Rc::new(Layout::scalar(Scalar::unit(Primitive::Int(Integer::I32, false)))));
+                let el = Layout::scalar(Scalar::unit(Primitive::Int(Integer::I128, false)));
+                f.push(Rc::new(Layout::array_like(&el, Some(body.div_ceil(16))).ok_or(LayoutError::SizeOverflow)?));
+                let repr = Repr { linear: true, ..Repr::default() };
+                univariant(&f, &repr, StructKind::AlwaysSized)?
+            }
             Kind::Tuple(tys) => {
                 let f = self.layouts(&tys)?;
                 let kind = if tys.is_empty() { StructKind::AlwaysSized } else { StructKind::MaybeUnsized };

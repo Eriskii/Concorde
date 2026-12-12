@@ -49,6 +49,8 @@ impl Chk<'_> {
                         out.push(None);
                     }
                 }
+                // A trait bound's bindings (`dyn Future<Output = T>`) are its caller's (`lower_dyn`).
+                k::ASSOC_BINDING if b.kind[b.parent[seg as usize] as usize] == k::TRAIT_BOUND => {}
                 k::ASSOC_BINDING => {
                     self.unsupported(bi, "associated binding");
                 }
@@ -142,7 +144,7 @@ impl Chk<'_> {
             k::TY_DYN => self.lower_dyn(bi, n),
             k::TY_FN => {
                 let kids: Vec<u32> = b
-                    .kids(n)
+                    .kid_list(n)
                     .into_iter()
                     .filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]))
                     .collect();

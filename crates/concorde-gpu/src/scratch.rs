@@ -146,6 +146,30 @@ impl MetalContext {
     pub fn trim_scratch(&self) {
         self.pool.borrow_mut().trim();
     }
+
+    /// Takes every idle pooled buffer out of the pool, as `trim_scratch` does, but for the caller to free (drop) on
+    /// a thread of its own: releasing them gives their memory back, which costs about what the kernel's teardown at
+    /// exit would (std hello ends with about 240 MB of scratch, used by the front's type stage).
+    pub fn take_scratch(&self) -> IdleScratch {
+        let mut pool = self.pool.borrow_mut();
+        let free = std::mem::take(&mut pool.free);
+        pool.stats = ScratchStats::default();
+        IdleScratch(free)
+    }
+}
+
+/// Scratch buffers taken out of a context's pool (`MetalContext::take_scratch`): dropping it releases them.
+pub struct IdleScratch(Vec<RawBuffer>);
+
+// SAFETY: the buffers left the pool and no batch holds them (only idle ones are taken), so nothing else references
+// them; Metal objects may be released on any thread.
+unsafe impl Send for IdleScratch {}
+
+impl IdleScratch {
+    /// The buffers' bytes.
+    pub fn bytes(&self) -> usize {
+        self.0.iter().map(|b| b.length()).sum()
+    }
 }
 
 pub(crate) type SharedPool = Rc<RefCell<ScratchPool>>;

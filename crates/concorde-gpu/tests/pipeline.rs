@@ -107,6 +107,25 @@ fn scratch_is_reused_inside_a_batch_and_across_batches() {
     assert_eq!(ctx.scratch_stats().pooled_buffers, 0);
 }
 
+/// `take_scratch` empties the pool as `trim_scratch` does, handing the idle buffers over to be freed on another thread;
+/// a later lease makes a fresh buffer.
+#[test]
+fn idle_scratch_is_taken_out_and_freed_elsewhere() {
+    let ctx = ctx();
+    let batch = ctx.begin_batch().unwrap();
+    drop(ctx.scratch::<u32>(&batch, 50_000).unwrap());
+    batch.commit_and_wait().unwrap();
+    assert_eq!(ctx.scratch_stats().pooled_buffers, 1);
+    let idle = ctx.take_scratch();
+    assert!(idle.bytes() >= 200_000);
+    assert_eq!(ctx.scratch_stats().pooled_buffers, 0);
+    std::thread::spawn(move || drop(idle)).join().unwrap();
+    let batch = ctx.begin_batch().unwrap();
+    drop(ctx.scratch::<u32>(&batch, 50_000).unwrap());
+    batch.commit_and_wait().unwrap();
+    assert_eq!(ctx.scratch_stats().allocated_buffers, 1, "a fresh buffer");
+}
+
 #[test]
 fn an_abandoned_batch_does_not_abort() {
     let ctx = ctx();

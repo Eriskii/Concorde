@@ -66,10 +66,16 @@ struct SendWorld(concorde_front::WorldRest);
 unsafe impl Send for SendWorld {}
 
 impl SendWorld {
-    /// Frees the world but its Metal context.
+    /// Frees the world but its Metal context (its parts at once, `WorldRest::free`).
     fn free(self) {
-        drop(self.0);
+        self.0.free();
     }
+}
+
+/// Whether the front's world and the GPU scratch are freed on threads of their own before the exit
+/// (`CONCORDE_FREE_WORLD` is not `0`).
+fn free_world() -> bool {
+    std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0")
 }
 
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
@@ -78,6 +84,7 @@ pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<(), String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
     let r = stages(cfg, t0, &mut sc);
+    crate::codegen::join_unlinks();
     sc.total_ms = ms(t0);
     TOTAL_NS.store(trace::uptime_ns(), Relaxed);
     if cfg.timings || (cfg.keep_going && r.is_err()) {
@@ -422,6 +429,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                     (tr, shared, (AdtInputs(&dump, &p.sworld).build(), ms(t_adt)))
                 }
                 None => {
+                    check_repeat(&p.facts, &p.sworld, &p.tcx, &bodies, cfg.threads);
                     let ((tr, shared, new), adts) =
                         check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None, None);
                     let old = std::mem::replace(&mut p.tcx, new);
@@ -500,6 +508,18 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     sc.stage(&format!("session, signature consts' check ({n_sig}; prepared beside the check) [cpu]"), ms(t));
     drop(span);
 
+    // The front's type stage and the body paths left about 240 MB of Metal scratch buffers in the context's pool, idle
+    // since the signature consts' preparation (the last GPU work before code generation; a later GPU stage would make
+    // its own): released on a thread of its own while lowering runs, rather than by the kernel's teardown at exit
+    // (docs/SPEED.md, "Exit"). `CONCORDE_FREE_WORLD=0` leaves them to the exit with the world.
+    if free_world() {
+        let scratch = world.ctx.take_scratch();
+        std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            let _s = trace::span("free the GPU scratch");
+            drop(scratch);
+        });
+    }
     let t = Instant::now();
     let m = ModuleBuf::new(&world.ctx, Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 })?;
     sc.stage("module alloc", ms(t));
@@ -563,7 +583,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     std::mem::forget(dump);
     // The Metal context stays here (code generation may run on the GPU); it is forgotten at the end.
     let (mut gpu, rest) = world.into_parts();
-    let world = if std::env::var_os("CONCORDE_FREE_WORLD").is_none_or(|v| v != "0") {
+    let world = if free_world() {
         Some(SendWorld(rest))
     } else {
         std::mem::forget(rest);
@@ -682,6 +702,102 @@ fn fingerprint<'a>(
         w.envs.len(),
         n
     );
+}
+
+/// Development aid (`CONCORDE_CHECK_REPEAT=N[,threads..]` with `CONCORDE_ENV_TABLE=first`, so the check starts on the
+/// final world): before the real check, checks copies of `bodies` N times per thread count (default the build's) and
+/// prints each run's wall time and a hash of everything the results hold (every field of every typed body, the
+/// interner they are in), so a change to the checker's machinery can be timed alone and shown to give the same results.
+fn check_repeat(
+    f: &concorde_check::facts::Facts,
+    w: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    bodies: &[concorde_check::ast::Body],
+    threads: usize,
+) {
+    use std::hash::{Hash, Hasher};
+    let Ok(v) = std::env::var("CONCORDE_CHECK_REPEAT") else { return };
+    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
+    let n = it.next().unwrap_or(0);
+    let mut ts: Vec<usize> = it.filter(|&t| t > 0).collect();
+    if ts.is_empty() {
+        ts.push(threads);
+    }
+    let (wn, wb) = wave_sizes();
+    for &t in &ts {
+        let (mut walls, mut cpus) = (vec![], vec![]);
+        for i in 0..n {
+            let copy = bodies.to_vec();
+            let c0 = cpu_ms();
+            let t0 = Instant::now();
+            let (tr, sh, dst) = run_typed_shared(f, w, tcx, copy, t, wn, wb, None, None);
+            let wall = ms(t0);
+            let cpu = cpu_ms() - c0;
+            walls.push(wall);
+            cpus.push(cpu);
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            (&dst.ents, &dst.pool).hash(&mut s);
+            for tb in &sh.ordered {
+                (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(&mut s);
+                let mut c: Vec<_> = tb.callee.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                let mut c: Vec<_> = tb.coerce_to.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                let mut c: Vec<_> = tb.padj.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                let mut c: Vec<(u32, String)> = tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))).collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                for cl in &tb.closures {
+                    (cl.def, cl.node, cl.kind, cl.ty, &cl.params, cl.ret).hash(&mut s);
+                    for cap in &cl.caps {
+                        (cap.var, format!("{:?}", cap.projs), cap.kind, cap.place_ty, cap.field_ty).hash(&mut s);
+                    }
+                }
+                tb.body.len().hash(&mut s);
+            }
+            for v in &tr.verdicts {
+                format!("{v:?}").hash(&mut s);
+            }
+            eprintln!(
+                "[repeat] threads {t} run {i}: {wall:.2} ms (check {:.2}, cpu {cpu:.1}), {} results, types {} pool {}, \
+                 hash {:016x}",
+                tr.check_ms,
+                sh.ordered.len(),
+                dst.ents.len(),
+                dst.pool.len(),
+                s.finish()
+            );
+            drop((tr, sh, dst));
+            // The check's own leftovers (the interner it replaced, the emptied bodies) are freed on threads of their own.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        cpus.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if !walls.is_empty() {
+            eprintln!(
+                "[repeat] threads {t}: wall min {:.2} median {:.2} max {:.2} ms, cpu min {:.1} median {:.1} ms, {} runs",
+                walls[0],
+                walls[walls.len() / 2],
+                walls[walls.len() - 1],
+                cpus[0],
+                cpus[cpus.len() / 2],
+                walls.len()
+            );
+        }
+    }
+}
+
+/// User and system time of the process so far (ms).
+fn cpu_ms() -> f64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `getrusage` fills the struct it is given.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let tv = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+    tv(ru.ru_utime) + tv(ru.ru_stime)
 }
 
 /// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table built

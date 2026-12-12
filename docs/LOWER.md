@@ -290,6 +290,55 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   m7's `d04` and `d18` run only the editions that match. Drop-flag decisions that rustc makes statically (open drops)
   are made at run time from flags. A guard on an or-pattern runs once.
 
+### Coroutines and async (2026-12-12, agent "async")
+
+`coro.rs`; the checker's side is `TYPES.md` rules 63-70. rustc lowers a coroutine through MIR (saved locals by liveness,
+a state enum overlapping them per suspend point); there is no MIR here, so the design keeps what is observable (values,
+drop order, panics, self-borrows across suspensions) and gives up rustc's sizes.
+
+- **The value**: the captures, a `u32` state, a body area (`Kind::Coroutine`, `concorde-layout` FORMAT.md). States as
+  rustc numbers them: 0 unresumed, 1 returned, 2 poisoned, `3 + k` suspended at suspend point k (`discriminant_value`
+  reads it). Creating one is `closure_expr` (captures, state 0).
+- **The body** is one function (`kind::CORO`), `(self, resume argument, mode)` (and an sret pointer before them).
+  Every object of the body (`Fx::obj`: locals, temporaries, awaited futures, result buffers) lives in the body area,
+  addressed from a slot set at every entry, so a borrow of a local survives a suspension and the object may move
+  between resumptions unless it is borrowed (rustc's rules: only `static` coroutines and futures hold such borrows,
+  and they are pinned). The frame's slots (values in flight, drop flags) are copied into the body area after the
+  objects when the body suspends and back when it resumes (`coro_snapshot`; the slots above the parameters, and the
+  narrow-slot pool below them on a retry). Captures are reached through `self`; by-value ones are owned by the body
+  (drop entries of its outermost scope: dropped after its locals, in capture order; an `async fn`'s parameters, which
+  are its body's locals in rustc, last first).
+- **Entry** (`coro_dispatch`, emitted last): mode 0 by state: 0 starts the body (the first resume argument binds the
+  closure's parameter), `3 + k` restores the frame and jumps behind suspend point k, 1 and 2 panic with rustc's
+  `panic_const_*_resumed[_panic]` (a `gen` block returns `None` when resumed after completion). Mode 1 (drop) by
+  state: 0 drops the by-value captures in order, `3 + k` restores the frame and drops the entries that were live at
+  suspend point k (`live_ents` at the suspension, as a panic there would), 1 and 2 nothing.
+- **Suspend points**: `yield v` stores `Yielded(v)` (`Some(v)`) as the result, state `3 + k`, saves the frame and
+  returns without drops; its value after resumption is the new resume argument. `e.await` is rustc's desugaring:
+  `IntoFuture::into_future(e)` into a local of the `await`, then a loop of `Future::poll(Pin<&mut F>, cx)` (`cx` the
+  current resume argument, a `ResumeTy`) that suspends with `Poll::Pending` until `Ready(v)`. The body's value or a
+  `return` drops the live entries, stores state 1 and returns `Complete(r)` (`Ready(r)`, `None`).
+- **Panics**: every call in a coroutine body gets a landing pad (also without live entries) that stores state 2
+  (poisoned) before the usual cleanup.
+- **Shims**: `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine call `kind::CORO_SHIM`, which calls
+  the body in mode 0; vtables (`Box<dyn Future>`) use the shim too. Drop glue of a coroutine calls the body in mode 1.
+  A virtual call through a `Pin<&mut dyn ..>` receiver unwraps the `Pin` first (`call.rs`, `unwrap_newtype`).
+- **Layout by measurement**: the body area's size is what the lowering of the body allocates, so the first time a
+  shard lays out a type that contains a coroutine (`Cx::tl`, `measure_coros`), it lowers that coroutine's body into a
+  scratch module (`Cx::scratch_lower`: const evaluation's isolation, with the program's personality so landing pads
+  take their slots) and records the size; the real lowering of the body must arrive at the same size (an error
+  otherwise). A coroutine that holds itself by value (a recursive `async fn` without a box around the call's value)
+  is an error.
+- **Also**: `&RawWakerVTable::new(clone::<W>, ..)` is promoted (a `#[rustc_promotable]` const fn of constant
+  arguments; fn items reified to pointers are constants): `Waker::from(Arc<impl Wake>)` handed out a dangling vtable.
+  The flat walk mirrors the rule and stops at `async` / `gen` blocks.
+- **Parameters**: an `async fn` (or `async` closure) binds a parameter with a pattern inside the future: the outer fn
+  keeps the whole argument as a local of its `PARAM` node (`bind_whole`), the future captures it, and its body binds
+  the pattern from the capture (`own_captures`) before anything else.
+- **Not done**: `async gen` blocks, `AsyncFn*` bounds and calls through them, async closures with a body that is not a
+  block, async drop (`async_drop_in_place`), sizes as rustc's (`size_of` of a future).
+- **Tests**: `tests/m8` (`run_m1.py --set m8`; stderr compared as for m6).
+
 ### What is implemented (2026-12-10)
 
 - **Checks call the real `core::panicking` lang items** (`panic_const::panic_const_add_overflow` and the rest of
@@ -673,6 +722,24 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   packs the lanes' top bits. Float `reduce_max`/`min` use `fmax`/`fmin` (they compared float bits as integers).
   `maximum_number_nsz`/`minimum_number_nsz`, the libm lane functions (`fsin` .. `flog10`, `rem`), `select_bitmask`,
   `gather`/`scatter`, `masked_load`/`masked_store` and the pointer-lane casts are lane loops too (`simd_memory`).
+- **`offset_of!`** (`offset_of.rs`; "complete3"): `builtin # offset_of(Type, f.g)` keeps its arguments as an unparsed
+  delimiter group (the checker types the node `usize`), so the lowering reads the tokens (`::` comes as two `:`
+  tokens, a macro fragment's invisible delimiters as empty ones): the container is a non-generic struct or union
+  found by its name (with a first segment that starts its def path, `libc::sockaddr_un`; else the body's crate, then
+  module, decides among several), the fields named or tuple indices, nested; the offsets are the layout's. A generic
+  container is still an error. std's `SUN_PATH_OFFSET` (every Unix socket address) was a stub. M4 `f25_offset_of`.
+- **Calls through a reference with its own `Fn*` impl** (`call.rs`, `call_callable`; "complete3"): when the checker
+  names the call on the reference itself (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, `generator(i)` in
+  `try_from_fn_erased`), the callee is not peeled to its pointee (which has no impl: `[T; N]::map` failed to
+  resolve `<Drain<..> as FnMut>::call_mut`); it goes the way of an ADT with its own impls.
+- **Opaque types in field types** (`ty.rs`, `reveal_field_opaques`, called once in `lower_all`; "complete3"): a type
+  alias `impl Trait` (TYPES.md rule 75) can put an opaque type into a field (`LazyLock<Capture, LazyResolve>` in
+  `Backtrace`); the layout reads field types from the ADT table without the typed bodies, so before the shards share
+  the table, every field type with an opaque gets its hidden type (`reveal`, the defining fn's return type).
+- **Patterns naming an absent variant** (`pat.rs`, `test_variant`; "complete3"): an enum laid out with one variant
+  (the others uninhabited: `Result<(), Infallible>`, `ControlFlow<NeverShortCircuitResidual, ()>`) matches a pattern
+  of another variant never. It used to match always, so `match r { Err(e) => match e {}, Ok(()) => .. }` took the first
+  arm and trapped: every `std::array::from_fn` (through `try_from_fn`'s `ControlFlow`) trapped.
 - **Discriminants** (`expr_cast.rs`, `discr_value`): the ADT table keeps each discriminant truncated to its type;
   a signed one is sign-extended (`Ordering::Less` of `repr(i8)` was 255, so derived comparisons of `Ordering` failed
   and flt2dec's dragon ran off its buffer). A discriminant may name a const item of the enum's module

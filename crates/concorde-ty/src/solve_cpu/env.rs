@@ -103,7 +103,7 @@ impl Solver<'_> {
     }
 
     /// Whether `t` is a type parameter or a projection whose self type is (transitively) one.
-    fn rooted_at_param(&self, t: u32) -> bool {
+    pub(crate) fn rooted_at_param(&self, t: u32) -> bool {
         let mut s = t;
         for _ in 0..16 {
             if s == 0 || s & crate::consts::CONST_TAG != 0 {

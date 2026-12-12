@@ -13,10 +13,12 @@
 //!   system allocator; with memory accounting for the trace (`CONCORDE_MEM=1`).
 //! - [`trace`]: the whole-process timeline (`CONCORDE_TRACE=<file>`).
 //! - [`crash`]: a crash report on stderr for fatal signals (fault address, thread, frames).
+//! - [`exit`]: the end of the process, with the allocator's memory given back on several threads first.
 
 mod barrier;
 pub mod big;
 pub mod crash;
+pub mod exit;
 mod fx;
 mod lock;
 pub mod mem;

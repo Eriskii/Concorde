@@ -31,7 +31,8 @@ This is the main bet in the design. The fallback, if fidelity can't be reached, 
 - **Kinds:** bool, char, int/uint (8-128, size), float (16-128), str, never, tuple, array (ty, const), slice, raw
   pointer, reference, fn def (def, args), fn pointer (sig), closure (def, args incl. signature and captures as
   types), ADT (def, args), foreign, dyn (predicates), param (index), alias (projection / opaque / inherent /
-  free, def, args), infer (body-local var), error. Coroutines come later.
+  free, def, args), infer (body-local var), error. A coroutine is a closure whose kind argument is the marker
+  `(UINT0 + flavor, yield)` and whose signature is `fn(resume) -> return` (`consts::coro`, rules 63-70).
 - **Regions are erased on the critical path.** Selection never depends on them in valid code, and codegen ignores
   them. Borrowck, which runs off the critical path and only on the user crate, reconstructs them.
 - **Consts:** `ConstId` interned. A const is a value tree (integers, bool, char, aggregates), a param, or an
@@ -199,6 +200,55 @@ The selection profile of 2026-12-09 (10,724 bodies, one thread, before any of th
 calls over 501 distinct (entry point, def) pairs, `project Deref::Target` 39.2%, then `eval ExactSizeIterator` 3.7%,
 `select Allocator` 3.6%, `eval Iterator` 3.5%; per root goal that missed the root cache, steps p99 27 (max 229),
 queue depth p99 10 (max 112), goals created p99 17 (max 149).
+
+### The CPU check's machinery, measured and trimmed (2026-12-12, agent "checkfast")
+
+Std hello's 54,149 bodies (1.56M nodes, 878 chunks), timed alone with `CONCORDE_CHECK_REPEAT` (the driver checks copies
+of the prepared bodies N times before the real check and prints wall, process CPU time and a hash of every typed
+result, verdict and the interner: `docs/SPEED.md`, "How to measure"). Rule-free changes only: the hash
+(`bc85cd41eb2f0d41`), the `CONCORDE_BODY_HASH` hashes of the real build and the std hello executable are those of main.
+
+**Where one thread's time goes** (before; chunk-level timers, no per-item spans, load 9-14): setup (`Chk::new`) 16 ms,
+generation 42-55, phase-0 rounds 193-206, phases 1-2 5, captures 4, typed results 57, verdicts 4, export 20 (of
+about 360); beside them the import 8.6 and the finishing 12. Inside phase 0: 677k item attempts that finish (about
+110 ms, the solver about 80 of it), 576k that wait (about 10 ms: re-attempting stuck items is cheap, rounds driven by
+variable bindings would not pay), drains 24 ms. The solver on one thread: 251k root calls, 60.3k driven (the rest hit
+the root cache), 146k goal nodes, 217k steps in 46-52 ms; the first step of a trait goal (64.6k, candidate assembly:
+env clauses about 6 ms, 170k impl candidates about 8 ms) is the largest part.
+
+- The profile's per-item spans (`CONCORDE_CHECK_PROF=1`) cost about 40 ns each: the "round loop" own time (31 ms) and
+  much of the fires' own times are the profiler. Per-chunk spans (`gen_all`, typed results, export) are reliable.
+- Allocation is cheap (the process allocator's per-thread free lists): no allocation per node's children saved 3.5
+  ms of generation; root-cache answers kept by value with inline variables (no node read, no vector per hit) saved
+  nothing measurable and were dropped.
+- The wall is the work over the threads: the 16 workers end within 0.8 ms of each other; chunks of 4,000 nodes / 64
+  bodies are still best (2,000/32, 8,000/128, 16,000/256 slower); the workers' QoS class (default, user-initiated,
+  user-interactive) changes nothing. Summed CPU grows with the thread count (about 360 ms on 1 thread, 419 on 4, 455
+  on 8, 485 on 12, 492 on 16 at load 6; core speeds and shared caches), and only 8k more roots are driven and 182k
+  more types interned on 16 workers than on one.
+
+**What changed** (each a commit; one-thread figures):
+
+| change | where | effect |
+| --- | --- | --- |
+| a node's children without a `Vec` (`Body::kid_list`) | generation, every fire | `gen_all` 40.1 -> 36.5 ms |
+| the export's memo in dense per-thread tables, lists in one word vector (`merge`) | export | 19.6 -> 13.0 ms |
+| typed results: each variable resolved once (`VarRes`), closure completion only for types holding the chunk's closures (`Completer`), verdicts decided as node types are made, maps moved | `typed.rs` | typed + verdicts 55.7 -> 40.5 ms |
+| the method probe takes `fire_method`'s autoderef chain | `probe.rs` | root goals 225.7k -> 198.3k |
+| obligations and projections resolve their inputs once | `fire.rs` | about 0.7 ms |
+| env clauses of other traits skipped before their types are read | `solve_cpu/assemble.rs` | trait first steps 23.2 -> 20.3 ms |
+
+Interleaved medians (main against the branch, load 9-11): the check alone on 16 threads 32.86 -> 30.29 ms wall (40
+runs each; CPU summed 493 -> 454 ms), on one thread 398.6 -> 356.2 ms (18 runs each); the real build's check stage
+34.80 -> 32.26 ms (15 builds each; all but one waited for another process's GPU lock in the front). The typed results'
+memo was the largest step: `resolve` per node walked each node's variable chain and folded the same bound type again
+for every node bound to it.
+
+**What is left** is still flat: the solver (about 80 ms of one thread's 330), drains 24, generation 37-45, typed results
+40, export 13, setup 16, import and finishing 20. Next candidates, none built: an index of each env's clauses by trait
+(the env loop, about 6 ms); the export fused into the typed results (one pass over the ids instead of two, but the
+delta's order and so the interner's ids change); the base interner's maps shared read-only by the workers instead of
+copied (each worker's tables are 6 MB and more, which may be part of the 35% more CPU on 16 threads; not measured).
 
 ### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
 
@@ -613,7 +663,9 @@ Since complete's third round ("complete2", 2026-12-12):
    Oracle after 47-53: 10,712 compared, 99.36% exact, 252 semantic (from 10,705 / 99.32% / 310). Std hello: 54,098
    bodies clean (54,074), stubs 104 -> 84 (rules 45-53, with the lowering's `try` blocks and `FnPtr::addr`, LOWER.md).
    M4 `f11_assoc_bounds`, `f12_lub_try_fnptr`. Kernels: the lockstep path (`CONCORDE_CHECK_GPU=1`, off by default)
-   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites).
+   does not know the `c = 4` arm coercions (its `rules::fire_coerce` treats them as plain sites), but coercion records
+   are on `driver::STALE` (since 9853d80, before rule 49): `Stepper::end` has the CPU rule decide every coercion, so
+   the kernel's verdict is never used ("complete3", from the code; the lockstep path was not run).
 
 54. **A struct literal through a type alias** (`gen_misc.rs`, `gen_struct`): `os_unfair_lock { .. }` with `type
    os_unfair_lock = os_unfair_lock_s` is the aliased struct with the alias's arguments (was "struct literal path").
@@ -670,6 +722,68 @@ Since the tests/ui sweep's fixes ("sweep", 2026-12-12; M4 `f18`-`f20`):
    relates `p` to `T` in the same binding mode (was unsupported). The lowerer tests and binds `p` in the box's
    contents (`box_deref`); a by-value binding moves out of them and clears the scrutinee's flag like any partial move
    by a pattern.
+
+From agent "complete3" (2026-12-12):
+
+67. **An obligation whose selection leaves impl parameters unbound stays pending** (`fire_oblig.rs`; the answer through
+   `fire.rs`, `solve_trait_ans`): `&?X: PartialEq<[{integer}; 2]>` selects `impl PartialEq<[U; N]> for &[T]`, whose
+   `T` only `?X` determines (the solver answers `Err(Unbound)`); rustc keeps the obligation, and its nested `T:
+   PartialEq<U>` makes the literals `u32` once `?X` (an index output still to normalize) is `[u32]`. It was dropped,
+   the literals fell back to `i32`, and `assert_eq!(&log.borrow()[..], [50000001, ..])` called a stub
+   `SpecArrayEq::spec_eq::<u32, i32>` (tests/ui `drop/issue-23611-enum-swap-in-drop`). It waits while an argument
+   holds an inference variable, retried when one changes. `String::from_utf16le` / `be` check now.
+68. **`Trait::<A>::method` takes the trait's arguments from the path** (`gen_misc.rs`, `gen_path`): the segment before
+   the method's gives the trait's parameters after `Self`, the last one the method's own (the trait segment's were
+   taken for the method's and dropped). `Extend::<(K, V)>::extend_reserve(self, n)` in the `(&K, &V)` impls of
+   `HashMap` / `HashSet` (std's and hashbrown's, 5 bodies) left `A` to inference.
+69. Solver: **among several where-clauses that match, rustc's preferences** (`assemble.rs`): a clause that matches only
+   by taking an unnormalized projection for the goal's type (`clause_matches` assumes such pairs equal) loses to one
+   that matches exactly, and a where-clause beats an associated type's item bound (the env holds both, `env.rs`;
+   rustc keeps alias bounds apart and prefers the where-clause). `Iterator::try_collect`'s `<I::Item as
+   Try>::Residual: Residual<?U>` matched `..: Residual<B>` (the where-clause) and `..: Residual<<I::Item as
+   Try>::Output>` (`type Residual: Residual<Self::Output>`): ambiguous, so `?U` stayed open. `try_collect`,
+   `try_find`, `try_reduce` check now.
+70. **An `impl Trait` parameter is `Sized`** (`prep/synth.rs`, `synth_params`): the implicit sizedness bound of a type
+   parameter, `MetaSized` with `?Sized`, none with an explicit one (as `sizedness_of_bounds` in `preds.metal`). It had
+   none, so `Enumerate<impl Iterator>: Iterator` (`I: Sized` in the impl) failed and no adapter method over an
+   `impl Trait` parameter was found (`VecDeque::write_iter`, `resize_with`).
+71. **A method probe gives a trait's const parameters const variables** (`probe.rs`, `trait_applicable`): a type
+   variable there matched no impl (`iter.spec_next_chunk()` in `core::array::iter_next_chunk`, `SpecNextChunk<T,
+   const N: usize>`).
+
+   Oracle after 67-71: 10,721 compared, 99.38% exact, 218 semantic (from 10,717 / 99.37% / 244). Std hello: 54,486
+   bodies clean (54,472), check failures 45 -> 31, lowering failures 34 -> 30, stubs 60 -> 56. M4
+   `f16_pending_obligations`.
+72. **A projection whose selected impl leaves parameters unbound is undecided, not a mismatch** (`fire.rs`,
+   `solve_proj`; the solver's `step_proj` passes the selection's `Unbound` on): `<&mut Drain<?T, ?F> as
+   FnOnce<(usize,)>>::Output` (`impl FnOnce<(usize,)> for &mut Drain<T, F> where F: FnMut(T) -> U`) waits while its
+   arguments hold variables, as rule 67's obligations. It was dropped as a mismatch, so `try_from_fn`'s `R` in
+   `[T; N]::try_map` stayed open (and with it every `[T; N]::map`, a stub).
+73. Solver: **a rigid projection does not equal a type of another head** (`step_cand.rs`, `Obl::Eq`,
+   `rigid_against_other`): of the alias pairs an impl header's match leaves, one whose projection the normalization
+   kept (rooted at a type parameter, no variable in it) against an ADT, a reference, a parameter.. fails the
+   candidate, as rustc's rigid aliases do. `VecDeque<T>: SpecFromIter<?U, <I as IntoIterator>::IntoIter>` matched the
+   specializing impls for `vec::IntoIter<T>` and `vec_deque::IntoIter<T>`, which left the generic one ambiguous
+   (`VecDeque`'s `from_iter`).
+74. Solver: **a projection on a concrete type may match a type parameter in a where-clause** (`unify.rs`,
+   `clause_matches`; narrows rule 18 to projections rooted at type parameters): env clauses are not normalized, and
+   `F: FnMut(B, Self::Item) -> R` in `impl Iterator for vec_deque::IntoIter<T, A>` is `<F as FnOnce<(B,
+   <IntoIter<T, A> as Iterator>::Item)>>::Output == R`, which answers the goal `<F as FnOnce<(B, T)>>::Output`
+   (`try_fold`, `try_rfold`). Rule 69's exact matches still win over it.
+75. **Type alias `impl Trait`** (`prep/tait.rs`, before the constructor signatures): an alias whose type has `impl Trait`
+   leaves, defined by a fn of its module with `#[define_opaque(Alias)]` (read from the tokens around the fn, as the
+   stability attributes are), gets one opaque def per leaf, parented to that fn like its own return-position `impl
+   Trait` (`opaque_body` opens it in that body, the solver knows it through its bounds elsewhere); the leaves are
+   replaced in the alias's type and in the types of the defs that name it in their header (fields, fn signatures,
+   found through the resolver's header paths; a fn's own `impl Trait` leaves are kept for `synth`). The header
+   lowering is untouched: its `ERROR(impl-trait)` leaves are replaced in pre-order. Scope: the alias and the fn
+   without type or const parameters (std's two: `backtrace::helper::LazyResolve`, `sys::paths::unix::SplitPaths`);
+   others keep the error. An opaque's path is the alias's (`LazyResolve::{opaque#0}`, as rustc names it; its parent
+   def is the fn). Lowering reveals the opaques in ADT field types before the shards start (LOWER.md).
+   `std::env::split_paths`, `Backtrace::capture` and the like were stubs (15 lowering and 9 check failures).
+
+   Oracle after 72-75: 10,724 compared, 99.41% exact, 190 semantic (from 10,722 / 99.39% / 193 after merging main).
+   Std hello: check failures 31 -> 13, lowering failures 30 -> 11. M4 `f24_tait_array_map`.
 
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
@@ -1042,6 +1156,47 @@ the envs they need until it is ready, then switch to it; `CONCORDE_ENV_TABLE=fir
 the interner are those of building the table first (`concorde-check` `typed_run.rs`). (Before
 the const-parameter fix, 3 M1 binaries changed with the table: the shifted ids changed which list a dangling const id
 read, not any id order in lowering.)
+
+### Coroutines and async (agent "async", 2026-12-12)
+
+76. **Coroutine types** (`concorde_ty::consts::coro`, `Tcx::coro_of`): `CLOSURE(def, [parent args.., (UINT0 + flavor,
+   yield), fn(resume) -> return, upvars])`; flavor 0 a `#[coroutine]` closure (`Coroutine<R>`), 1 `async` (`Future`,
+   resume `ResumeTy`, yield `()`), 2 `gen` (`Iterator`, resume `()`, return `()`), 3 `async gen` (not supported yet).
+   Everything that handles closures (renumbering, merge, captures, canonical forms) handles them as closures; where
+   they differ, `coro_of` says so. Completion (`typed.rs`) keeps the marker in the kind slot, its yield type resolved.
+77. Solver (`builtin.rs`): **the builtin impl of the flavor's trait** (`Coroutine<R>` with `R == resume` as its nested
+   equality, `Future`, `Iterator`, `AsyncIterator`), `Sized` and the marker traits; **no `Fn*`, `Copy` or `Clone`**
+   (`fn_sig` is `None`); projections `Yield`, `Return`, `Output`, `Item`, and `DiscriminantKind::Discriminant` `u32`.
+   `resume` / `poll` / `next` resolve to `Instance::Shim { builtin: "coroutine" }`. Lang items `coroutine`,
+   `coroutine_yield`, `coroutine_return`, `future_output`, `async_iterator` (`World::lang_def` is a `LangDefs` now:
+   more than 32 entries).
+78. **A closure with a `yield` of its own is a coroutine** (`closure.rs`, `coroutine.rs`, `has_own_yield`): its one
+   parameter is the resume type (none: `()`). `yield v` coerces `v` to the yield type and has the resume type
+   (`gen_yield`); `return` and the body's value go to the return type (`closure_ret_of` stops at closures and
+   `async` / `gen` blocks; so do `break` and `continue` targets).
+79. **`async` and `gen` blocks are closure-like** (`gen_coro_block`): the node has the coroutine type, the block's
+   value coerces to the return type (a tail with `c = 1` like a closure body; without a tail, the `BLOCK` item decides
+   `()` / `!` into a variable that coerces at the last statement: `return` may have decided the type). Captures are
+   analyzed as for closures (`capture.rs`, `capture_use.rs`: an inner block's captures are uses of the outer one's).
+   The lockstep kernels send such `BLOCK` items (`a` set) to the CPU.
+80. **`e.await`** (`gen_await`): `<<E as IntoFuture>::IntoFuture as Future>::Output`, two queued projections; only
+   inside an `async` block.
+81. **`async fn` / `gen fn`** (`prep/synth.rs`, `synth_async`; `prep/flatten.rs`): the signature's output (an error
+   for `async fn` from the header kernel, whose return type node's type is read back with `Dump::out_of`) becomes an
+   opaque `impl Future<Output = T>` (`impl Iterator<Item = T>`); the body's root block is an `async move` (`gen move`)
+   block whose captures are every parameter by value, first and in order, used or not (`capture.rs`, `param_moves`):
+   a plain binding as itself (rustc's `let p = p;`), any other pattern (`_`, `ref x`, tuples) as the whole parameter
+   (the `PARAM` node; `coroutine::async_param_whole`), whose bindings are then the future's own (rustc's `let __arg =
+   __arg; let <pat> = __arg;`). **`async` closures** (`prep::flatten::mark_async_closures`): a closure whose body is a
+   block returns it as an `async` block that is not `move` (the future borrows the closure's captures, as an
+   `AsyncFn` call does) and moves the closure's parameters in the same way. `AsyncFn*` bounds are not supported yet.
+82. **A `Coroutine<R>` obligation on a coroutine is evaluated** (`fire_oblig.rs`, like the `Fn*` ones on closures): its
+   nested equality binds the resume type (`|a| { .. }` resumed with `resume(5u8)`).
+83. **Bodies**: a trait bound's associated bindings in a body type (`Box<dyn Future<Output = u32>>`) are `lower_dyn`'s,
+   not unsupported (`lower_ty.rs`, `genr.rs`); `Pin<Box<?T>>` to `Pin<Box<dyn ..>>` is an unsizing that waits for `?T`
+   in phase 0 (`fire_basic.rs`, `pin_unsize`; `Box::pin(fut)` into a pinned object). The oracle comparison counts an
+   `async` / `gen` block's type as non-semantic ("coroutine block": rustc types the desugared body's block by its
+   value).
 
 ## T5: const eval
 

@@ -258,6 +258,8 @@ pub struct Chk<'w> {
     pub cap_copy: FxMap<(u32, u32), bool>,
     /// Closure node -> kind its `Fn*` obligations demand (rustc deduces the kind from the expected type).
     pub cl_expected: FxMap<u32, u8>,
+    /// Coroutine node (global) -> its flavor, resume and yield types (`coroutine.rs`).
+    pub coro: FxMap<u32, crate::coroutine::CoroCk>,
     /// Block nodes of type `!` coerced to a known type: rustc records that type for the block (the tail is what diverges).
     pub never_to: FxMap<u32, u32>,
     /// Targets of never-to-any coercions that were unknown then (rustc's diverging type variables): those still
@@ -267,6 +269,8 @@ pub struct Chk<'w> {
     pub coerce_to: FxMap<u32, u32>,
     /// The round census of this chunk (`gpu::census`, `ECHK_CENSUS=1`).
     pub census: Option<Box<crate::gpu::census::ChunkCensus>>,
+    /// The interner's length when the chunk started: the types the chunk made have ids from here on.
+    pub ents0: u32,
 }
 
 impl<'w> Chk<'w> {

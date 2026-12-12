@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# gates.sh: the checks every change must pass before it merges (docs/AGENTS.md, "Quality bar"), on known inputs only.
+#
+#   crates/concorde-driver/tools/gates.sh [OUT]    OUT: scratch directory (default target/gates)
+#
+# Builds the driver, check and front examples, then runs M1, M2, M3, the std hello (two builds byte-identical, the
+# program's output), the oracle check and the front digest. Stops before anything touches the GPU if the tripwire is
+# set, and after any step that sets it. Prints one summary line per gate; the full logs stay in OUT.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+OUT="${1:-$ROOT/target/gates}"
+TRIP="${TMPDIR:-/tmp/}concorde-gpu.tripped"
+ORACLE="${CONCORDE_GATES_ORACLE:-/Users/eris/Documents/Programming/Projects/Concorde/target/oracle}"
+mkdir -p "$OUT"
+cd "$ROOT"
+if ! command -v cargo >/dev/null 2>&1; then
+    PATH="$(dirname "$(rustup which cargo)"):$PATH"
+    export PATH
+fi
+
+tripped() {
+    if [ -e "$TRIP" ]; then
+        echo "gates: GPU tripwire set ($TRIP): stopping, no GPU work" >&2
+        exit 3
+    fi
+}
+
+echo "gates: building" >&2
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-driver --bins &&
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-check --example check &&
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo build --release -q -p concorde-front --example front_timing ||
+    { echo "gates: build failed" >&2; exit 1; }
+
+fail=0
+for set in m1 m2 m3; do
+    tripped
+    python3 crates/concorde-driver/tests/run_m1.py --set "$set" --out "$OUT/$set" >"$OUT/$set.log" 2>&1
+    line=$(grep -E '^[0-9]+/[0-9]+ ' "$OUT/$set.log" | tail -1)
+    [ -n "$line" ] || line=$(grep -iE 'pass|ok' "$OUT/$set.log" | tail -1)
+    echo "$set: $line"
+done
+
+tripped
+hello="$ROOT/examples/hello_m3.rs"
+# Same file name in two directories: the name is part of the signature.
+mkdir -p "$OUT/a" "$OUT/b"
+a="$OUT/a/hello" b="$OUT/b/hello"
+target/release/concorde build "$hello" -o "$a" --timings >"$OUT/hello.log" 2>&1 &&
+    target/release/concorde build "$hello" -o "$b" >>"$OUT/hello.log" 2>&1 || fail=1
+if [ "$fail" = 0 ] && cmp -s "$a" "$b"; then same=identical; else same=DIFFERENT; fail=1; fi
+printf 'hello: builds %s, runs: %s, %s\n' "$same" "$(python3 -c "import subprocess,sys;p=subprocess.run([sys.argv[1]],capture_output=True,close_fds=False);print(repr(p.stdout.decode()), 'exit', p.returncode)" "$a")" \
+    "$(grep -E '^total|total ' "$OUT/hello.log" | head -1)"
+
+tripped
+target/release/examples/check --max-nodes 400 --limit 100000 --threads 8 --oracle "core=$ORACLE/check-core" \
+    --oracle "alloc=$ORACLE/check-alloc" --oracle "std=$ORACLE/check-std" >"$OUT/check.log" 2>&1
+printf 'oracle: %s | %s | semantic %s\n' "$(grep -E '^bodies:' "$OUT/check.log")" \
+    "$(grep -E '^  TOTAL' "$OUT/check.log" | awk '{print $(NF-3), $(NF-2)}')" \
+    "$(grep SEMANTIC "$OUT/check.log" | awk -F: '{s+=$NF} END {print s+0}')"
+
+tripped
+target/release/examples/front_timing --bodies --digest >"$OUT/digest.log" 2>&1
+echo "digest: $(grep -E '^digest' "$OUT/digest.log" | shasum | cut -c1-16) (front_timing --digest lines hashed; see $OUT/digest.log)"
+tripped
+exit "$fail"

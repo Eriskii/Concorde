@@ -20,6 +20,8 @@ use concorde_ty::solve_cpu::tcx::FxMap;
 
 /// The path step into a box's contents.
 pub const BOX_STEP: u32 = u32::MAX;
+/// The path step into variant `vi` of an enum (`VAR_STEP | vi`), before the field's.
+pub const VAR_STEP: u32 = 0x8000_0000;
 
 impl Fx<'_, '_, '_> {
     /// The local (its binding root) and the path of place expression `n`, when `n` names a part of a local through
@@ -143,7 +145,224 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
+        // Struct update syntax: the fields a literal takes from a base that is a place of a local (`S { a, ..s }`).
+        for n in 0..n_nodes {
+            if self.nk(n) != k::E_STRUCT || self.fl(n) & k::F_HAS_BASE == 0 {
+                continue;
+            }
+            let kids = self.kids(n);
+            let b = *kids.last().unwrap();
+            let Some((v, prefix)) = self.move_path(b) else { continue };
+            let Ok(t) = self.nty(n) else { continue };
+            let Kind::Adt(a) = self.cx.kind_of(t) else { continue };
+            if a.variants.len() != 1 {
+                continue;
+            }
+            let def = self.cx.ent(t)[1];
+            let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+            let given: Vec<u32> = kids[1..]
+                .iter()
+                .filter(|&&c| c != b && self.nk(c) == k::E_FIELD_INIT)
+                .map(|&c| self.tb.body.payload[c as usize])
+                .collect();
+            for (fi, &fd) in fields.iter().enumerate() {
+                let ft = a.variants[0].get(fi).copied().unwrap_or(0);
+                if given.contains(&self.cx.w.defs[fd as usize].name) || ft == 0 || !self.cx.needs_drop(ft) {
+                    continue;
+                }
+                let mut p = prefix.clone();
+                p.push(fi as u32);
+                let e = out.entry(v).or_default();
+                if !e.contains(&p) {
+                    e.push(p);
+                }
+            }
+        }
+        // Captures by value of parts of a local (2021's disjoint captures: `move || s.a`).
+        let tb = self.tb.clone();
+        for cl in &tb.closures {
+            for cap in cl.caps.iter().filter(|c| c.kind == concorde_check::capture_place::VALUE && !c.projs.is_empty())
+            {
+                let Ok(pt) = self.mono(cap.place_ty) else { continue };
+                if !self.cx.needs_drop(pt) {
+                    continue;
+                }
+                if let Some(p) = self.cap_path(cap.var, &cap.projs) {
+                    let e = out.entry(self.binding_root(cap.var)).or_default();
+                    if !p.is_empty() && !e.contains(&p) {
+                        e.push(p);
+                    }
+                }
+            }
+        }
+        // Pattern bindings by value out of a place of a local (`let (a, _) = t;`, `match x.f { Some(v) => .. }`).
+        for n in 0..n_nodes {
+            let kids = self.kids(n);
+            let (pats, scr): (Vec<u32>, u32) = match self.nk(n) {
+                k::STMT_LET if self.fl(n) & k::F_LET_INIT != 0 => {
+                    (vec![kids[0]], kids[if self.fl(n) & k::F_HAS_TY != 0 { 2 } else { 1 }])
+                }
+                k::E_LET => (vec![kids[0]], kids[1]),
+                k::E_MATCH => {
+                    (kids[1..].iter().filter(|&&a| self.nk(a) == k::ARM).map(|&a| self.kids(a)[0]).collect(), kids[0])
+                }
+                _ => continue,
+            };
+            let Some((v, prefix)) = self.move_path(scr) else { continue };
+            let Ok(t) = self.ety(scr) else { continue };
+            let Ok(vt) = self.nty(v) else { continue };
+            for p in pats {
+                let mut path = prefix.clone();
+                let mut found = vec![];
+                self.scan_pat(p, t, &mut path, &mut found);
+                for mut f in found {
+                    f.truncate(self.whole_len(vt, &f));
+                    let e = out.entry(v).or_default();
+                    if !f.is_empty() && !e.contains(&f) {
+                        e.push(f);
+                    }
+                }
+            }
+        }
         out
+    }
+
+    /// The length of `path` (from a value of type `t`) without its trailing steps into enum variants whose field holds
+    /// all of the enum's droppable contents: moving `Some(x)`'s `x` out of an `Option` moves all of it, so its whole
+    /// flag can be cleared (no part flag, no variant test at its drop). A variant's field is never reinitialized alone.
+    pub fn whole_len(&mut self, t: u32, path: &[u32]) -> usize {
+        let mut tys = vec![t];
+        let mut cur = t;
+        let mut i = 0;
+        while i < path.len() {
+            let s = path[i];
+            let next = if s == BOX_STEP {
+                self.cx.box_inner(cur)
+            } else if s & VAR_STEP != 0 {
+                let Some(&fi) = path.get(i + 1) else { return path.len() };
+                tys.push(cur);
+                i += 1;
+                self.field_tys(cur, (s & !VAR_STEP) as usize).ok().and_then(|v| v.get(fi as usize).copied())
+            } else {
+                match self.cx.kind_of(cur) {
+                    Kind::Array(e, _) => Some(e),
+                    _ => self.field_tys(cur, 0).ok().and_then(|v| v.get(s as usize).copied()),
+                }
+            };
+            let Some(n) = next else { return path.len() };
+            cur = n;
+            tys.push(cur);
+            i += 1;
+        }
+        let mut len = path.len();
+        while len >= 2 && path[len - 2] != BOX_STEP && path[len - 2] & VAR_STEP != 0 {
+            let (vi, fi) = ((path[len - 2] & !VAR_STEP) as usize, path[len - 1] as usize);
+            let Kind::Adt(a) = self.cx.kind_of(tys[len - 2]) else { break };
+            let only =
+                a.variants.iter().enumerate().all(|(v, fs)| {
+                    fs.iter().enumerate().all(|(f, &ft)| (v == vi && f == fi) || !self.cx.needs_drop(ft))
+                });
+            if !only {
+                break;
+            }
+            len -= 2;
+        }
+        len
+    }
+
+    /// The paths (from `path`) of the by-value bindings of a type that needs drop in pattern `pat` matched against a
+    /// place of type `ty`: `bind_pat`'s walk, without code.
+    fn scan_pat(&mut self, pat: u32, ty: u32, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+        if self.tb.padj.get(&pat).is_some_and(|&n| n > 0) {
+            return;
+        }
+        match self.nk(pat) {
+            k::PAT_PAREN => self.scan_pat(self.kids(pat)[0], ty, path, out),
+            k::PAT_OR => {
+                for a in self.kids(pat) {
+                    self.scan_pat(a, ty, path, out);
+                }
+            }
+            k::PAT_IDENT if self.tb.body.res[pat as usize] == 0 => {
+                if self.binding_mode(pat, ty).is_ok_and(|m| m == 0) && self.cx.needs_drop(ty) {
+                    out.push(path.clone());
+                }
+                if self.fl(pat) & k::F_HAS_SUB != 0
+                    && let Some(&sub) = self.kids(pat).first()
+                {
+                    self.scan_pat(sub, ty, path, out);
+                }
+            }
+            k::PAT_TUPLE => {
+                let Ok(tys) = self.field_tys(ty, 0) else { return };
+                let pats = self.kids(pat);
+                for (p, fi) in self.positional(&pats, tys.len()) {
+                    path.push(fi as u32);
+                    self.scan_pat(p, tys[fi], path, out);
+                    path.pop();
+                }
+            }
+            k::PAT_TUPLE_STRUCT | k::PAT_STRUCT => {
+                let def = match self.pat_def(pat) {
+                    Some(d) => d,
+                    None if self.nk(pat) == k::PAT_STRUCT => self.cx.ent(ty)[1],
+                    None => return,
+                };
+                let vi = self.variant_of_def(def);
+                let Ok(tys) = self.field_tys(ty, vi) else { return };
+                let fields: Vec<(u32, usize, bool)> = if self.nk(pat) == k::PAT_STRUCT {
+                    self.struct_fields(pat, def)
+                        .into_iter()
+                        .map(|(c, fi)| {
+                            if self.fl(c) & k::F_SHORTHAND != 0 { (c, fi, true) } else { (self.kids(c)[0], fi, false) }
+                        })
+                        .collect()
+                } else {
+                    let pats = self.sub_pats(pat);
+                    self.positional(&pats, tys.len()).into_iter().map(|(p, fi)| (p, fi, false)).collect()
+                };
+                let enum_ = self.is_enum(ty);
+                if enum_ {
+                    path.push(VAR_STEP | vi as u32);
+                }
+                for (p, fi, short) in fields {
+                    path.push(fi as u32);
+                    if short {
+                        if self.binding_mode(p, tys[fi]).is_ok_and(|m| m == 0) && self.cx.needs_drop(tys[fi]) {
+                            out.push(path.clone());
+                        }
+                    } else {
+                        self.scan_pat(p, tys[fi], path, out);
+                    }
+                    path.pop();
+                }
+                if enum_ {
+                    path.pop();
+                }
+            }
+            k::PAT_SLICE if self.cx.tkind(ty) == concorde_ty::consts::tk::ARRAY => {
+                let Ok((et, n)) = self.array_parts(ty) else { return };
+                let pats = self.kids(pat);
+                let rest = pats.iter().position(|&p| {
+                    self.nk(p) == k::PAT_REST
+                        || (self.nk(p) == k::PAT_IDENT
+                            && self.kids(p).first().is_some_and(|&c| self.nk(c) == k::PAT_REST))
+                });
+                for (i, &p) in pats.iter().enumerate() {
+                    if Some(i) == rest {
+                        continue;
+                    }
+                    let ei = match rest {
+                        Some(r) if i > r => n.wrapping_sub((pats.len() - i) as u64),
+                        _ => i as u64,
+                    };
+                    path.push(ei as u32);
+                    self.scan_pat(p, et, path, out);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Flags for the paths of local `node` that the body may move out of, under the local's drop flag `whole`.
@@ -160,8 +379,20 @@ impl Fx<'_, '_, '_> {
         self.part_flags.insert(whole, v);
     }
 
+    /// The flag of part `path` of the temporary with drop flag `whole` (made on first use: a temporary is matched
+    /// once, so every drop of it is emitted after the flags its patterns use exist, except on paths where they are
+    /// clear).
+    pub fn temp_part_flag(&mut self, whole: Slot, path: &[u32]) -> Slot {
+        if let Some(&(_, f)) = self.part_flags.get(&whole).and_then(|v| v.iter().find(|(p, _)| p == path)) {
+            return f;
+        }
+        let f = self.flag_slot();
+        self.part_flags.entry(whole).or_default().push((path.to_vec(), f));
+        f
+    }
+
     /// The flag of part `path` of local `v`, if the scan gave it one.
-    fn part_flag(&self, v: u32, path: &[u32]) -> Option<Slot> {
+    pub fn part_flag(&self, v: u32, path: &[u32]) -> Option<Slot> {
         let whole = *self.lflag.get(&v)?;
         self.part_flags.get(&whole)?.iter().find(|(p, _)| p == path).map(|&(_, f)| f)
     }
@@ -239,23 +470,104 @@ impl Fx<'_, '_, '_> {
             prefix.pop();
             r?;
             let _ = inner;
+            // `Drop for Box` frees it; its fields (a custom allocator) are dropped after, as the box's glue does.
             self.drop_impl(pl, t)?;
+            self.drop_field_values(pl, t)?;
         } else {
-            let fs = match self.cx.kind_of(t) {
-                Kind::Adt(a) if a.variants.len() == 1 => a.variants[0].clone(),
-                Kind::Tuple(v) => v,
-                _ => vec![],
-            };
-            let tl = self.tl(t)?;
-            for (fi, ft) in fs.into_iter().enumerate() {
-                let off = self.field_off(&tl, 0, fi)?;
-                prefix.push(fi as u32);
-                let r = self.drop_parts(pl.at(off), ft, prefix, parts);
-                prefix.pop();
-                r?;
+            match self.cx.kind_of(t) {
+                Kind::Adt(a) if a.variants.len() > 1 => {
+                    // The active variant's fields, under its `VAR_STEP`.
+                    let idx = self.variant_index(pl, t)?;
+                    let end = self.b.new_block();
+                    for (vi, fs) in a.variants.iter().enumerate() {
+                        if !fs.iter().any(|&f| self.cx.needs_drop(f)) {
+                            continue;
+                        }
+                        let next = self.b.new_block();
+                        let c = self.konst(TY_I64, vi as u64);
+                        self.b.jmp_cmp(OP_JMP_NE, TY_I64, idx, c, next);
+                        prefix.push(VAR_STEP | vi as u32);
+                        let r = self.drop_part_fields(pl, t, vi, fs, prefix, parts);
+                        prefix.pop();
+                        r?;
+                        self.goto(end);
+                        self.b.place(next);
+                    }
+                    self.enter(end);
+                }
+                Kind::Adt(a) if a.variants.len() == 1 => {
+                    self.drop_part_fields(pl, t, 0, &a.variants[0], prefix, parts)?
+                }
+                Kind::Tuple(v) => self.drop_part_fields(pl, t, 0, &v, prefix, parts)?,
+                Kind::Array(e, Some(n)) => {
+                    // rustc's `open_drop_for_array` when some element may be moved out: the runs of elements nothing
+                    // moves out of and the elements with paths, in index order, are dropped last first (a run's
+                    // elements in order). When none is (rustc decides that statically, here it is the flags), the
+                    // array's own glue drops them in order.
+                    let size = self.tl(e)?.size;
+                    let d = prefix.len();
+                    let open = self.b.new_block();
+                    let end = self.b.new_block();
+                    for (_, f) in parts.iter().filter(|(p, _)| p.len() > d && p.starts_with(prefix)) {
+                        self.b.jmp_nz(*f, open);
+                    }
+                    self.drop_value(pl, t)?;
+                    self.goto(end);
+                    self.b.place(open);
+                    let has = |i: u32| parts.iter().any(|(p, _)| p.len() > d && p.starts_with(prefix) && p[d] == i);
+                    let mut items: Vec<(u32, u32, bool)> = vec![];
+                    let mut start = 0;
+                    for i in 0..n as u32 {
+                        if has(i) {
+                            items.push((start, i, false));
+                            items.push((i, i + 1, true));
+                            start = i + 1;
+                        }
+                    }
+                    items.push((start, n as u32, false));
+                    for (lo, hi, keep) in items.into_iter().rev() {
+                        for i in lo..hi {
+                            if keep {
+                                prefix.push(i);
+                                let r = self.drop_parts(pl.at(i * size), e, prefix, parts);
+                                prefix.pop();
+                                r?;
+                            } else {
+                                self.drop_value(pl.at(i * size), e)?;
+                            }
+                        }
+                    }
+                    self.enter(end);
+                }
+                _ => {}
             }
         }
         self.enter(skip);
+        Ok(())
+    }
+
+    /// `drop_parts` of each field of variant `vi` (types `fs`) of the value at `pl`.
+    fn drop_part_fields(
+        &mut self,
+        pl: Pl,
+        t: u32,
+        vi: usize,
+        fs: &[u32],
+        prefix: &mut Vec<u32>,
+        parts: &[(Vec<u32>, Slot)],
+    ) -> R<()> {
+        let pack = match self.cx.kind_of(t) {
+            Kind::Adt(a) => a.repr.pack,
+            _ => None,
+        };
+        for (fi, &ft) in fs.iter().enumerate() {
+            let fp = self.field_pl(pl, t, vi, fi)?;
+            let fp = if self.cx.needs_drop(ft) { self.aligned_field(fp, ft, pack)? } else { fp };
+            prefix.push(fi as u32);
+            let r = self.drop_parts(fp, ft, prefix, parts);
+            prefix.pop();
+            r?;
+        }
         Ok(())
     }
 }

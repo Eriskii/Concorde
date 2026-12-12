@@ -340,11 +340,14 @@ impl Fx<'_, '_, '_> {
         self.arith(op, lt, l, rt, r)
     }
 
+    /// `l && r`, `l || r`. Each operand is a terminating scope (rustc): its temporaries are dropped right after it.
     fn short_circuit(&mut self, _n: u32, is_and: bool, l: u32, r: u32) -> R<V> {
         let res = self.tmp(TY_I8);
+        let mark = self.temps.len();
         let (lv, _) = self.expr_t(l)?;
         let ls = self.sc(lv, TY_I8)?;
         self.b.copy(TY_I8, res, ls);
+        self.flush_temps(mark)?;
         let (rhs, done) = (self.b.new_block(), self.b.new_block());
         if is_and {
             self.b.jmp_nz(ls, rhs);
@@ -357,6 +360,7 @@ impl Fx<'_, '_, '_> {
         let (rv, _) = self.expr_t(r)?;
         let rs = self.sc(rv, TY_I8)?;
         self.b.copy(TY_I8, res, rs);
+        self.flush_temps(mark)?;
         self.enter(done);
         Ok(V::Sc(res, TY_I8))
     }

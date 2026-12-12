@@ -158,6 +158,21 @@ impl<'a> Cx<'a> {
         self.prov.refs.corpus.specs.get(k as usize).map_or(2024, |s| s.edition as u16)
     }
 
+    /// The edition of expander token `tok`'s span (rustc's `Span::edition`): the edition of the crate defining the
+    /// macro whose expansion wrote it (its syntax context's latest mark), `None` for a token of the source (the root
+    /// context: the body's crate) or one a macro copied from its arguments.
+    pub fn edition_of_tok(&self, tok: u32) -> Option<u16> {
+        let ex = self.prov.ex;
+        let c = *ex.toks.ctx.get(tok as usize)?;
+        if c == 0 {
+            return None;
+        }
+        let e = ex.hyg.ctx.get(c as usize)?.expn;
+        let m = ex.hyg.expn.get(e as usize)?.macro_id;
+        let k = ex.macros.get(m as usize)?.crate_id;
+        ex.crates.get(k as usize).map(|ci| ci.edition)
+    }
+
     /// The ABI of fn `def`'s signature (`"Rust"`, `"C"`, ..).
     pub fn abi_name(&mut self, def: u32) -> Option<&'static str> {
         let sig = self.w.ty_of[def as usize];

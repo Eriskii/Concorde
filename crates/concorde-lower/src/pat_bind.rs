@@ -2,24 +2,38 @@
 
 use crate::R;
 use crate::fx::{Base, Fx, Pl};
+use crate::moves::VAR_STEP;
 use crate::pat::Origin;
 use concorde_check::ast::k;
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::tk;
 
 impl Fx<'_, '_, '_> {
+    /// Binds the variables of `pat`, matched (`test_pat`) against the place `pl` of type `ty`. A binding that moves a
+    /// value out of `origin` moves that part only (`note_pat_move`): the rest is dropped with its owner.
     pub fn bind_pat(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
+        let mut path = match &origin {
+            Some(Origin::Local(_, Some(p)) | Origin::Temp(_, _, Some(p))) => p.clone(),
+            _ => vec![],
+        };
+        self.bind_at(pat, pl, ty, origin.as_ref(), &mut path)
+    }
+
+    /// `bind_pat` at path `path` of the origin (the steps from it to `pl`: fields, `VAR_STEP` variants, elements).
+    fn bind_at(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
+        // Behind a reference (default binding modes) nothing is moved out.
+        let origin = if self.tb.padj.get(&pat).is_some_and(|&n| n > 0) { None } else { origin };
         let (pl, ty) = self.peel(pat, pl, ty)?;
         match self.nk(pat) {
             k::PAT_WILD | k::PAT_REST | k::PAT_LIT | k::PAT_RANGE | k::PAT_PATH => Ok(()),
-            k::PAT_PAREN => self.bind_pat(self.kids(pat)[0], pl, ty, origin),
+            k::PAT_PAREN => self.bind_at(self.kids(pat)[0], pl, ty, origin, path),
             k::PAT_IDENT => {
                 if self.tb.body.res[pat as usize] != 0 {
                     return Ok(());
                 }
-                self.bind_var(pat, pl, ty, origin)?;
+                self.bind_var_at(pat, pl, ty, origin, path)?;
                 match self.kids(pat).first() {
-                    Some(&sub) if self.fl(pat) & k::F_HAS_SUB != 0 => self.bind_pat(sub, pl, ty, origin),
+                    Some(&sub) if self.fl(pat) & k::F_HAS_SUB != 0 => self.bind_at(sub, pl, ty, origin, path),
                     _ => Ok(()),
                 }
             }
@@ -28,14 +42,17 @@ impl Fx<'_, '_, '_> {
                 let tl = self.tl(ty)?;
                 let v = self.load_v(pl, &tl);
                 let (d, m) = self.ptr_parts(v, ty)?;
-                self.bind_pat(self.kids(pat)[0], Pl { b: Base::Ptr(d), off: 0, meta: m }, pt, None)
+                self.bind_at(self.kids(pat)[0], Pl { b: Base::Ptr(d), off: 0, meta: m }, pt, None, path)
             }
             k::PAT_TUPLE => {
                 let tys = self.field_tys(ty, 0)?;
                 let pats = self.kids(pat);
                 for (p, fi) in self.positional(&pats, tys.len()) {
                     let fp = self.field_pl(pl, ty, 0, fi)?;
-                    self.bind_pat(p, fp, tys[fi], origin)?;
+                    path.push(fi as u32);
+                    let r = self.bind_at(p, fp, tys[fi], origin, path);
+                    path.pop();
+                    r?;
                 }
                 Ok(())
             }
@@ -44,33 +61,87 @@ impl Fx<'_, '_, '_> {
                 let vi = self.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
                 let pats = self.sub_pats(pat);
-                for (p, fi) in self.positional(&pats, tys.len()) {
-                    let fp = self.field_pl(pl, ty, vi, fi)?;
-                    self.bind_pat(p, fp, tys[fi], origin)?;
-                }
-                Ok(())
+                let fields: Vec<(u32, usize)> = self.positional(&pats, tys.len());
+                self.bind_fields(pl, ty, vi, &tys, fields.into_iter().map(|(p, fi)| (p, fi, false)), origin, path)
             }
             k::PAT_STRUCT => {
                 let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
                 let vi = self.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
-                for (c, fi) in self.struct_fields(pat, def) {
-                    let fp = self.field_pl(pl, ty, vi, fi)?;
-                    if self.fl(c) & k::F_SHORTHAND != 0 {
-                        self.bind_var(c, fp, tys[fi], origin)?;
-                    } else {
-                        self.bind_pat(self.kids(c)[0], fp, tys[fi], origin)?;
-                    }
+                let fields: Vec<(u32, usize, bool)> =
+                    self.struct_fields(pat, def)
+                        .into_iter()
+                        .map(|(c, fi)| {
+                            if self.fl(c) & k::F_SHORTHAND != 0 { (c, fi, true) } else { (self.kids(c)[0], fi, false) }
+                        })
+                        .collect();
+                self.bind_fields(pl, ty, vi, &tys, fields.into_iter(), origin, path)
+            }
+            k::PAT_SLICE => self.bind_slice(pat, pl, ty, origin, path),
+            k::PAT_OR => {
+                // The alternative that matched (`test_pat` recorded it) binds; none binds when no alternative has
+                // bindings.
+                let Some(&sel) = self.or_sel.get(&pat) else { return Ok(()) };
+                let alts = self.kids(pat);
+                let end = self.b.new_block();
+                for (i, &a) in alts.iter().enumerate() {
+                    let next = self.b.new_block();
+                    let c = self.konst(TY_I64, i as u64);
+                    self.b.jmp_cmp(OP_JMP_NE, TY_I64, sel, c, next);
+                    self.bind_at(a, pl, ty, origin, path)?;
+                    self.goto(end);
+                    self.b.place(next);
                 }
+                self.enter(end);
                 Ok(())
             }
-            k::PAT_SLICE => self.bind_slice(pat, pl, ty, origin),
-            k::PAT_OR => Ok(()),
             kd => Err(format!("unsupported pattern {}", concorde_check::ast::k::kind_name(kd))),
         }
     }
 
-    fn bind_slice(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
+    /// Binds the field patterns `(pattern, field index, shorthand)` of variant `vi` of the value at `pl`.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_fields(
+        &mut self,
+        pl: Pl,
+        ty: u32,
+        vi: usize,
+        tys: &[u32],
+        fields: impl Iterator<Item = (u32, usize, bool)>,
+        origin: Option<&Origin>,
+        path: &mut Vec<u32>,
+    ) -> R<()> {
+        // (The path only matters when something can be moved out.)
+        let enum_ = origin.is_some() && self.is_enum(ty);
+        if enum_ {
+            path.push(VAR_STEP | vi as u32);
+        }
+        let mut r = Ok(());
+        for (p, fi, short) in fields {
+            let fp = self.field_pl(pl, ty, vi, fi)?;
+            path.push(fi as u32);
+            r = if short {
+                self.bind_var_at(p, fp, tys[fi], origin, path)
+            } else {
+                self.bind_at(p, fp, tys[fi], origin, path)
+            };
+            path.pop();
+            if r.is_err() {
+                break;
+            }
+        }
+        if enum_ {
+            path.pop();
+        }
+        r
+    }
+
+    /// Whether `t` is an ADT with several variants (a path into it goes through a `VAR_STEP`).
+    pub fn is_enum(&mut self, t: u32) -> bool {
+        matches!(self.cx.kind_of(t), concorde_layout::tycx::Kind::Adt(a) if a.variants.len() > 1)
+    }
+
+    fn bind_slice(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &mut Vec<u32>) -> R<()> {
         let (et, n, len) = self.slice_parts(pl, ty)?;
         let pats = self.kids(pat);
         let etl = self.tl(et)?;
@@ -97,12 +168,21 @@ impl Fx<'_, '_, '_> {
                         _ => None,
                     };
                     let start = Pl { b: Base::Ptr(base), off: i as u32 * etl.size, meta };
-                    self.bind_var(p, start, sub, origin)?;
+                    // A by-value `rest @ ..` of an array moves the elements it names: the array counts as moved.
+                    self.bind_var_at(p, start, sub, origin, path)?;
                 }
                 continue;
             }
             let ep = self.slice_elem(base, len, n, rest, i, pats.len(), etl.size);
-            self.bind_pat(p, ep, et, origin)?;
+            // An element of an array by its index (from the end after the `..`); a slice's cannot be moved out.
+            let ei = match rest {
+                Some(r) if i > r => n.wrapping_sub((pats.len() - i) as u64),
+                _ => i as u64,
+            };
+            path.push(ei as u32);
+            let r = self.bind_at(p, ep, et, origin, path);
+            path.pop();
+            r?;
         }
         Ok(())
     }
@@ -148,9 +228,27 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// Declares the local of binding node `node` for the matched place `pl` of type `ty`.
-    pub fn bind_var(&mut self, node: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
+    /// Declares the local of binding node `node` for the matched place `pl` (path `path` of `origin`) of type `ty`.
+    fn bind_var_at(&mut self, node: u32, pl: Pl, ty: u32, origin: Option<&Origin>, path: &[u32]) -> R<()> {
         let bm = self.binding_mode(node, ty)?;
+        if self.guard_bind && bm == 0 {
+            // In a match guard a by-value binding names the matched place (rustc binds it by reference until the guard
+            // succeeds): nothing moves yet, and a failed guard leaves the value where it is.
+            let root = self.binding_root(node);
+            let slot = match self.guard_ptrs.get(&root) {
+                Some(&s) => s,
+                None => {
+                    let s = self.b.slot(TY_PTR);
+                    self.guard_ptrs.insert(root, s);
+                    s
+                }
+            };
+            let a = self.addr(pl);
+            self.b.copy(TY_PTR, slot, a);
+            self.locals.insert(root, (Pl { b: Base::Ptr(slot), off: 0, meta: None }, ty));
+            self.guard_aliased.push(root);
+            return Ok(());
+        }
         if bm == 1 || bm == 2 {
             let rt = self.cx.tcx().mk(if bm == 2 { tk::REF_MUT } else { tk::REF }, ty, 0);
             let a = self.addr(pl);
@@ -167,7 +265,7 @@ impl Fx<'_, '_, '_> {
         let lp = self.binding_local(node, ty)?;
         self.copy(lp, pl, tl.size);
         if self.cx.needs_drop(ty) {
-            self.clear_origin(origin);
+            self.note_pat_move(origin, path);
             self.set_local_flag(self.binding_root(node));
         }
         Ok(())

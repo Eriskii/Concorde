@@ -120,8 +120,13 @@ kernel void cg_emit(
             out[1] = 0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u;  // ldr x10, [sp, #a]
         }
         uint k = 2u, o = 0u;
+        // 32 bytes at a time: ldp q0, q1, [x10], #32; stp q0, q1, [x9], #32 (at most 1024 for 32 KiB).
+        for (uint i = 0; i < (n >> 5); i++) {
+            out[k++] = 0xACC10540u;
+            out[k++] = 0xAC810520u;
+        }
         for (uint s = 3; s != 0xFFFFFFFFu; s--) {
-            uint cnt = (s == 3u) ? (n >> 3) : ((n >> s) & 1u);
+            uint cnt = (s == 3u) ? ((n >> 3) & 3u) : ((n >> s) & 1u);
             for (uint i = 0; i < cnt; i++) {
                 uint imm = (o >> s) & 0xFFFu;
                 if ((o >> s) >= 4096u) bad = true;

@@ -117,7 +117,7 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `Prologue` | - | - | frame bytes | - | function entry |
 | `Const` | I8..I64, F32, F64, PTR | s | imm lo | imm hi | `d = imm64` (float bit pattern); 1-4 move-wide words, `movn` when shorter |
 | `Copy` | any | s | s | - | `d = a` |
-| `CopyN` | - | s | s | n | frame-to-frame copy of `n` bytes (offsets < 4096, n <= 32 KiB), inline |
+| `CopyN` | - | s | s | n | frame-to-frame copy of `n` bytes (offsets < 4096, n <= 32 KiB), inline: 32 bytes per `ldp`/`stp` of `q0, q1` (post-indexed), then 8/4/2/1 |
 | `Memcpy` | - | s(ptr) | s(ptr) | n | `*d = *a` for `n` bytes through pointers held in slots, inline; larger: call `memcpy` |
 | `FrameAddr` | PTR | s | frame off | - | `d = sp + a` |
 | `GlobalAddr` | PTR | s | data off | - | `flags` 0: address in `__DATA`, 1: in `__TEXT,__const` (rodata); adrp+add |

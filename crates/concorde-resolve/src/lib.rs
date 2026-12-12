@@ -43,7 +43,7 @@ pub const LIBS: &[Lib] = &[
             ("control.metal", include_str!("../shaders/control.metal")),
             ("select.metal", include_str!("../shaders/select.metal")),
         ],
-        kernels: &["res_plan", "res_collect", "res_init", "res_sel_count", "res_sel_emit"],
+        kernels: &["res_plan", "res_collect", "res_init", "res_arm", "res_sel_count", "res_sel_emit"],
     },
     Lib {
         label: "concorde-resolve/defs",

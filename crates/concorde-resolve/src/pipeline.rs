@@ -122,6 +122,13 @@ fn put_pool(r: &mut Resolved, w: usize, steps: u64) -> (At, u32) {
     (At::Status(w), p)
 }
 
+/// The pool of status word `w` for a command buffer committed right after another, which arms it (`Gpu::arm`): empty
+/// until then.
+fn armed_pool(r: &mut Resolved, w: usize, steps: u64) -> (At, u32) {
+    r.status.as_mut_slice()[w] = 0;
+    (At::Status(w), pool_of(steps, r.limits.pool_max))
+}
+
 fn total_buf(ctx: &MetalContext) -> Result<GpuBuffer<u32>, String> {
     ctx.alloc_zeroed(1)
 }
@@ -142,13 +149,14 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     if let Len::Host(n) = a.n_nodes {
         r.counts.as_mut_slice()[slot::NODES] = n as u32;
     }
-    // The pools of the first four command buffers, one status word each, and `res_imp_emit`'s.
+    // The pools of the first four command buffers, one status word each, and `res_imp_emit`'s; each buffer arms the
+    // next one's.
     let p_defs = put_pool(&mut r, st::POOL0, pool::DEFS);
-    let p_ent = put_pool(&mut r, st::POOL0 + 1, pool::ENTRIES);
-    let p_rounds = put_pool(&mut r, st::POOL0 + 2, pool::ROUNDS);
-    let p_paths = put_pool(&mut r, st::POOL0 + 3, pool::PATHS);
+    let p_ent = armed_pool(&mut r, st::POOL0 + 1, pool::ENTRIES);
+    let p_rounds = armed_pool(&mut r, st::POOL0 + 2, pool::ROUNDS);
+    let p_paths = armed_pool(&mut r, st::POOL0 + 3, pool::PATHS);
     let p_imp = (At::ImpEmit, pool_of(pool::IMP_EMIT, lim.pool_max));
-    r.explicit_pre.as_mut_slice()[nc + 1] = p_imp.1;
+    r.explicit_pre.as_mut_slice()[nc + 1] = 0;
     let t0 = Instant::now();
     let mut sent = Vec::new();
     let g = Gpu::begin(ctx, &r.counts, &r.args, "defs")?;
@@ -325,6 +333,8 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         send(&mut sent, g, &[p_defs])?;
         return stop_here(r, sent, t0);
     }
+    g.arm((&r.status, st::POOL0), (&r.status, st::POOL0 + 1), p_ent.1);
+    g.arm((&r.status, st::POOL0), (&r.explicit_pre, nc + 1), p_imp.1);
     send(&mut sent, g, &[p_defs])?;
     let g = Gpu::begin(ctx, &r.counts, &r.args, "entries")?;
     // ---- 4. entries of items -------------------------------------------------------------------------------------
@@ -494,6 +504,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         send(&mut sent, g, &[p_ent, p_imp])?;
         return stop_here(r, sent, t0);
     }
+    g.arm((&r.status, st::POOL0 + 1), (&r.status, st::POOL0 + 2), p_rounds.1);
     send(&mut sent, g, &[p_ent, p_imp])?;
     // ---- 7. the import fixpoint --------------------------------------------------------------------------------------
     let g = Gpu::begin(ctx, &r.counts, &r.args, "rounds")?;
@@ -502,6 +513,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         send(&mut sent, g, &[p_rounds])?;
         return stop_here(r, sent, t0);
     }
+    g.arm((&r.status, st::POOL0 + 2), (&r.status, st::POOL0 + 3), p_paths.1);
     send(&mut sent, g, &[p_rounds])?;
     let g = Gpu::begin(ctx, &r.counts, &r.args, "paths")?;
     encode_paths(&g, &r, input, st::POOL0 + 3);
@@ -523,10 +535,12 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         let mut sent = Vec::new();
         if changed != 0 && done_rounds + ROUNDS <= st::ROUNDS_MAX {
             let p = put_pool(&mut r, st::POOL0 + 2, pool::ROUNDS);
+            let pp = armed_pool(&mut r, st::POOL0 + 3, pool::PATHS);
             let g = Gpu::begin(ctx, &r.counts, &r.args, "rounds")?;
             let n = encode_rounds(&g, &r, done_rounds, st::POOL0 + 2);
+            g.arm((&r.status, st::POOL0 + 2), (&r.status, st::POOL0 + 3), pp.1);
             send(&mut sent, g, &[p])?;
-            let p = put_pool(&mut r, st::POOL0 + 3, pool::PATHS);
+            let p = pp;
             let g = Gpu::begin(ctx, &r.counts, &r.args, "paths")?;
             encode_paths(&g, &r, input, st::POOL0 + 3);
             send(&mut sent, g, &[p])?;

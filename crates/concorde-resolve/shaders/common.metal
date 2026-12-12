@@ -55,10 +55,21 @@ inline RFuel rfuel(device atomic_uint* pool, uint cap) {
     return f;
 }
 
-// One more loop step: false, with OVF_FUEL, when the loop's own budget is spent (`spent`) or the thread's fuel is.
-inline bool rtake(thread RFuel& o, bool spent) {
-    if (spent || !fuel_take(o.g)) { o.bits |= OVF_FUEL; return false; }
+// The rest of `rtake`, out of line (the refill from the pool, running out): every loop of the resolver inlines only
+// the common step, which keeps the libraries small.
+__attribute__((noinline)) bool rtake_slow(thread RFuel& o, bool spent) {
+    if (spent || !fuel_refill(o.g)) { o.bits |= OVF_FUEL; return false; }
     return true;
+}
+
+// One more loop step: false, with OVF_FUEL, when the loop's own budget is spent (`spent`) or the thread's fuel is.
+// `fuel_take`, with its common step inline.
+inline bool rtake(thread RFuel& o, bool spent) {
+    if (!spent && o.g.run != 0u) {
+        o.g.run--;
+        return true;
+    }
+    return rtake_slow(o, spent);
 }
 
 // True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped).

@@ -71,6 +71,17 @@ impl<'a> Gpu<'a> {
         self.batch.dispatch_threads(threads, TG);
     }
 
+    /// Arms the pool at word `to.1` of `to.0` with `value` if the pool at word `from.1` of `from.0` is still alive
+    /// (`res_arm`): the next command buffer stops at once if this one ran out of fuel.
+    pub fn arm(&self, from: (&GpuBuffer<u32>, usize), to: (&GpuBuffer<u32>, usize), value: u32) {
+        let b = &self.batch;
+        b.bind_pipeline(self.ctx.pipeline("res_arm"));
+        b.set_buffer_offset(0, from.0, from.1 * 4);
+        b.set_buffer_offset(1, to.0, to.1 * 4);
+        b.set_bytes(2, &value);
+        b.dispatch_threads(1, 1);
+    }
+
     /// Copies up to four 1-element totals (scan totals) into count slots, adding a constant to each.
     pub fn collect(&self, items: &[(usize, &GpuBuffer<u32>, u32)]) {
         assert!(items.len() <= 4);

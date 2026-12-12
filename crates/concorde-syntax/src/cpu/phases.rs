@@ -125,6 +125,7 @@ pub fn env<'a>(run: &'a Run, pass: &'a Pass) -> Env<'a> {
         split_big: pass.cuts.1,
         chunk: pass.cuts.2,
         stack_cap: pass.stack_words,
+        uncapped_fuel: false,
     }
 }
 

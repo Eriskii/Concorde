@@ -367,6 +367,13 @@ pub fn process(sh: &Shared, lw: &mut LoadWorker, job: Job) -> Result<(), ()> {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
+    // An internal error (the unit ran out of fuel) is no syntax error, and its arena is partial: stop here rather
+    // than analyze a file without a root.
+    if let Some((_, msg)) = &parsed.error
+        && msg.starts_with(concorde_syntax::cpu::NO_PROGRESS)
+    {
+        return fail(format!("{}: {msg}", job.path.display()));
+    }
     let m = parsed.n_nodes;
     w.buf.m = m;
     let nw = sh.nchain.publish(job.idx as usize, m as u32);

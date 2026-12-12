@@ -336,6 +336,13 @@ pub const fn unit_fuel(range: u32) -> u32 {
     UNIT_FUEL_BASE + UNIT_FUEL_PER_TOKEN * r
 }
 
+/// `unit_fuel` without the cap, for a unit that is a whole file on a CPU thread (`cpu::FileParser`): the cap bounds a
+/// GPU command buffer, and a whole-file unit of the header grammar takes about 1.5 instructions per token, so a capped
+/// one ran out at about 89k tokens (core_arch's SVE `generated.rs` has 373k). Saturates at `u32::MAX`.
+pub const fn unit_fuel_uncapped(range: u32) -> u32 {
+    UNIT_FUEL_BASE.saturating_add(UNIT_FUEL_PER_TOKEN.saturating_mul(range))
+}
+
 pub const ERR_USER: u32 = 0xFFFF_0000;
 
 /// Records per pool chunk.

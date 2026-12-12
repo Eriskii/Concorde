@@ -52,8 +52,15 @@ impl Fx<'_, '_, '_> {
         let (et, len) = self.array_parts(t)?;
         let etl = self.tl(et)?;
         let p = self.obj(tl.size, tl.align);
-        let (v, _) = self.expr_t(self.kids(n)[0])?;
+        let op = self.kids(n)[0];
+        let (v, _) = self.expr_t(op)?;
         if len == 0 {
+            // `[x; 0]` takes `x` and holds none of it: it is dropped here (a constant is not: rustc's operand is the
+            // constant itself, never materialized).
+            if self.cx.needs_drop(et) && !self.is_const_path(op) {
+                let vp = self.v_place(v, &etl);
+                self.drop_value(vp, et)?;
+            }
             return Ok(self.load_v(p, &tl));
         }
         self.store_v(p, v, &etl);
@@ -83,6 +90,27 @@ impl Fx<'_, '_, '_> {
             self.b.place(done);
         }
         Ok(self.load_v(p, &tl))
+    }
+
+    /// Whether `n` names a const item (possibly in parentheses).
+    fn is_const_path(&self, n: u32) -> bool {
+        match self.nk(n) {
+            k::E_PAREN => self.is_const_path(self.kids(n)[0]),
+            k::E_PATH => {
+                let def = match self.tb.callee.get(&n) {
+                    Some(&(d, _)) => d,
+                    None => {
+                        let r = self.tb.body.res[n as usize];
+                        if res::class(r) != res::DEF {
+                            return false;
+                        }
+                        res::payload(r)
+                    }
+                };
+                matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST)
+            }
+            _ => false,
+        }
     }
 
     pub fn struct_expr(&mut self, n: u32) -> R<V> {
@@ -123,18 +151,41 @@ impl Fx<'_, '_, '_> {
         }
         self.arg_ents.truncate(mark);
         if let Some(b) = base {
-            let (bp, _) = self.place_adj(b)?;
-            let mut moved = false;
+            // The base is not an extending context: a temporary base is the statement's.
+            let ext = std::mem::replace(&mut self.extending, false);
+            let r = self.place_adj(b);
+            self.extending = ext;
+            let (bp, _) = r?;
+            let local = self.move_path(b);
+            let mut whole = false;
             for fi in 0..fields.len() {
                 if !given[fi] {
                     let ftl = self.tl(ftys[fi])?;
                     let off = self.field_off(&tl, vi, fi)?;
                     self.copy(p.at(off), bp.at(off), ftl.size);
-                    moved |= self.cx.needs_drop(ftys[fi]);
+                    if !self.cx.needs_drop(ftys[fi]) {
+                        continue;
+                    }
+                    // The fields taken move out of the base, which keeps the others: a part of a local (its part
+                    // flag), of a temporary (its drop leaves the field out), else the whole base is moved.
+                    match &local {
+                        Some((v, pre)) => {
+                            let mut path = pre.clone();
+                            path.push(fi as u32);
+                            match self.part_flag(*v, &path) {
+                                Some(f) => {
+                                    let one = self.konst(TY_I8, 1);
+                                    self.b.copy(TY_I8, f, one);
+                                }
+                                None => whole = true,
+                            }
+                        }
+                        None if self.root_local(b).is_none() => self.note_temp_move(bp.at(off), ftl.size),
+                        None => whole = true,
+                    }
                 }
             }
-            // The fields taken move out of the base (like any partial move, the base is then not dropped).
-            if moved {
+            if whole {
                 self.note_move(b);
             }
         }

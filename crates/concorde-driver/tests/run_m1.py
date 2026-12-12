@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
-usage: run_m1.py [--set m1|m2|m3|m4|m5|m6] [--out DIR] [name-substring ...]
+usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7] [--out DIR] [name-substring ...]
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
 whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
 intrinsics and core::simd. m6 (std) holds the unwinding programs (destructors during a panic, `catch_unwind`, thread
 panics through `join`, `resume_unwind`, aborts); for them stderr is compared too, with thread ids taken out of the
-panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace frames left out.
+panic lines (`thread 'main' (1234) panicked` names the OS thread) and backtrace frames left out. m7 (std) holds the
+drop-order programs (stderr compared as for m6). A program names its edition with `//@ edition: N` (default 2021), or
+several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`.
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end. Both compilers
 run in this directory and get the program by its relative path (`m4/x.rs`), as tests/ui is built: `file!` and panic
 locations show the path as given.
@@ -51,15 +53,23 @@ def main():
     progs = sorted(f for f in os.listdir(os.path.join(HERE, pset)) if f.endswith(".rs"))
     if args:
         progs = [p for p in progs if any(a in p for a in args)]
-    passed, rows, fails = 0, [], []
+    # (program, edition): a program may name its edition (`//@ edition: 2024`, as tests/ui does) or several
+    # (`//@ editions: 2015 2021`, each run counted on its own); both compilers get it.
+    runs = []
     for p in progs:
-        name = p[:-3]
+        text = open(os.path.join(HERE, pset, p)).read()
+        m = re.search(r"^//@ editions: ([\d ]+)$", text, re.M)
+        if m:
+            runs += [(p, e, True) for e in m.group(1).split()]
+        else:
+            m = re.search(r"^//@ edition: (\d+)", text, re.M)
+            runs.append((p, m.group(1) if m else "2021", False))
+    passed, rows, fails = 0, [], []
+    for p, edition, several in runs:
+        name = p[:-3] + ("@" + edition if several else "")
         src = os.path.join(pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
-        flags = [] if pset in ("m3", "m4", "m5", "m6") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
-        # A program may name its edition (`//@ edition: 2024`, as tests/ui does); both compilers get it.
-        m = re.search(r"^//@ edition: (\d+)", open(os.path.join(HERE, src)).read(), re.M)
-        edition = m.group(1) if m else "2021"
+        flags = [] if pset in ("m3", "m4", "m5", "m6", "m7") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
@@ -87,7 +97,7 @@ def main():
             m = re.match(r"\s{2}(\S.+?)\s+([\d.]+) ms$", l)  # top-level stages only (sub-stages are indented more)
             if m: stages[m.group(1).strip()] = float(m.group(2))
         tot = re.search(r"total ([\d.]+) ms", cerr)
-        same_err = pset != "m6" or norm_err(merr) == norm_err(rerr)
+        same_err = pset not in ("m6", "m7") or norm_err(merr) == norm_err(rerr)
         ok = (mrc == rrc and mout == rout and same_err)
         if ok:
             passed += 1; rows.append((name, wall, stages, float(tot.group(1)) if tot else 0))
@@ -106,7 +116,7 @@ def main():
                     if x != y:
                         why += " | line %d: got %r want %r" % (i + 1, x, y); break
             fails.append((name, "RUN: " + why))
-    print("passed %d / %d" % (passed, len(progs)))
+    print("passed %d / %d" % (passed, len(runs)))
     for n, why in fails: print("  FAIL %-22s %s" % (n, why))
     if rows:
         print("\nper-program wall time of a fresh `concorde build` (ms) and stage breakdown:")

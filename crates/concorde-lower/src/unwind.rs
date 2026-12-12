@@ -27,14 +27,34 @@ impl<'m> Fx<'_, '_, 'm> {
     }
 
     /// Every live drop entry in the order an exit from all scopes drops them: deepest first (a scope's locals by its
-    /// index, a temporary by the depth its statement drops it at), newest first within a depth.
+    /// index, a temporary by the depth its statement drops it at), newest first within a depth. An evaluated operand
+    /// of a call or aggregate (`arg_ents`) is in the scope of that expression, inside its statement's: it goes before
+    /// the temporaries of its depth (`f(D(1), g()?)` drops `D(1)`, then the statement's temporaries).
     pub fn live_ents(&self) -> Vec<DropEnt> {
-        let mut live: Vec<(u32, DropEnt)> = self.temps.iter().chain(&self.arg_ents).map(|e| (e.depth, *e)).collect();
-        for (i, s) in self.scopes.iter().enumerate() {
-            live.extend(s.iter().map(|e| (i as u32, *e)));
+        self.ents_from(0, (0, 0))
+    }
+
+    /// The live entries an exit to scope depth `depth` leaves (`live_ents` order): the scopes from `depth`, and the
+    /// temporaries and operands past `marks` (`temps` and `arg_ents` lengths when the exited construct began).
+    pub fn ents_from(&self, depth: usize, marks: (usize, usize)) -> Vec<DropEnt> {
+        let mut live: Vec<(u32, DropEnt)> = self.temps[marks.0.min(self.temps.len())..]
+            .iter()
+            .map(|e| (e.depth * 2, *e))
+            .chain(self.arg_ents[marks.1.min(self.arg_ents.len())..].iter().map(|e| (e.depth * 2 + 1, *e)))
+            .collect();
+        for (i, s) in self.scopes.iter().enumerate().skip(depth) {
+            live.extend(s.iter().map(|e| (i as u32 * 2, *e)));
         }
         live.sort_unstable_by_key(|(d, e)| std::cmp::Reverse((*d, e.seq)));
         live.into_iter().map(|x| x.1).collect()
+    }
+
+    /// Drops what a jump out of a loop or labeled block leaves (`ents_from`), without removing anything.
+    pub fn drop_exit(&mut self, depth: usize, marks: (usize, usize)) -> R<()> {
+        for e in self.ents_from(depth, marks) {
+            self.drop_ent(e)?;
+        }
+        Ok(())
     }
 
     /// Drops `ents` (newest first) on the current path, without removing them from anywhere.
@@ -100,7 +120,7 @@ impl<'m> Fx<'_, '_, 'm> {
                 let pl = match v {
                     V::Mem(p) => Some(p),
                     V::Sc(s, _) => Some(Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None }),
-                    V::Zst => None,
+                    V::Zst => Some(self.obj(0, 1)),
                 };
                 if let Some(pl) = pl {
                     // Always initialized: a constant 1 is its flag.

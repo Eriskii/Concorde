@@ -37,7 +37,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn root_local(&self, n: u32) -> Option<u32> {
+    pub fn root_local(&self, n: u32) -> Option<u32> {
         let mut c = n;
         loop {
             match self.nk(c) {
@@ -66,6 +66,12 @@ impl Fx<'_, '_, '_> {
     /// A value was moved out of the place `p` that expression `n` names: out of a local (`note_move`), or out of a
     /// temporary, whose drop then leaves that part out (`self.remove(bucket).0`).
     pub fn note_move_at(&mut self, n: u32, p: Pl, size: u32) {
+        if !self.cap_ents.is_empty()
+            && let Some((v, projs)) = self.chain_of_named(n)
+            && self.note_cap_ent_move(self.binding_root(v), &projs)
+        {
+            return;
+        }
         if self.note_part_move(n) {
             return;
         }
@@ -76,7 +82,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn note_temp_move(&mut self, p: Pl, size: u32) {
+    pub fn note_temp_move(&mut self, p: Pl, size: u32) {
         let cands: Vec<DropEnt> = self
             .temps
             .iter()
@@ -164,13 +170,26 @@ impl Fx<'_, '_, '_> {
         self.drop_value(pl, ty)
     }
 
+    /// Registers a temporary at `pl` that needs drop: dropped by its statement (`temps`), or, while a `let`
+    /// initializer extends it (`extending`), at the end of the `let`'s scope (`extend_to`), after its bindings (`ext_at`
+    /// keeps the extended temporaries before the bindings' entries). Its flag is left in `reg_temp_flag`.
     pub fn reg_temp(&mut self, pl: Pl, ty: u32) {
         let flag = self.flag_slot();
         let one = self.konst(TY_I8, 1);
         self.b.copy(TY_I8, flag, one);
         let e = self.new_ent(pl, ty, flag);
-        if self.extending {
-            self.scopes.last_mut().unwrap().push(e);
+        self.reg_temp_flag = flag;
+        if self.extending && self.ext_super {
+            self.super_pending.push(e);
+        } else if self.extending {
+            let si = self.extend_to.min(self.scopes.len() - 1);
+            match self.ext_at {
+                Some((s, ref mut at)) if s == si => {
+                    self.scopes[si].insert(*at, e);
+                    *at += 1;
+                }
+                _ => self.scopes[si].push(e),
+            }
         } else {
             self.temps.push(e);
         }
@@ -287,14 +306,14 @@ impl Fx<'_, '_, '_> {
 
     /// The fields of a struct (one variant), tuple or closure value at `pl` that need drop, in declaration order.
     fn fields_to_drop(&mut self, pl: Pl, t: u32) -> R<Option<Vec<(Pl, u32)>>> {
-        let fs = match self.cx.kind_of(t) {
+        let (fs, pack) = match self.cx.kind_of(t) {
             Kind::Adt(a) if a.variants.len() == 1 => {
                 if matches!(self.tl(t)?.l.variants, Variants::Multiple { .. }) {
                     return Ok(None);
                 }
-                a.variants[0].clone()
+                (a.variants[0].clone(), a.repr.pack)
             }
-            Kind::Tuple(v) | Kind::Closure(v) => v,
+            Kind::Tuple(v) | Kind::Closure(v) => (v, None),
             _ => return Ok(None),
         };
         let mut out = vec![];
@@ -302,10 +321,24 @@ impl Fx<'_, '_, '_> {
             if self.cx.needs_drop(ft) {
                 let fp = self.field_pl(pl, t, 0, fi)?;
                 let fp = if self.cx.is_unsized(ft) { Pl { meta: pl.meta, ..fp } } else { fp };
+                let fp = self.aligned_field(fp, ft, pack)?;
                 out.push((fp, ft));
             }
         }
         Ok(Some(out))
+    }
+
+    /// A field of a packed type may be misaligned: it is dropped from an aligned copy (rustc's glue moves it out
+    /// first).
+    pub fn aligned_field(&mut self, fp: Pl, ft: u32, pack: Option<u64>) -> R<Pl> {
+        let Some(p) = pack else { return Ok(fp) };
+        let ftl = self.tl(ft)?;
+        if ftl.align as u64 <= p || self.cx.is_unsized(ft) {
+            return Ok(fp);
+        }
+        let tmp = self.obj(ftl.size, ftl.align);
+        self.copy(tmp, fp, ftl.size);
+        Ok(tmp)
     }
 
     /// Calls `<t as Drop>::drop` on the value at `pl`, if `t` implements `Drop`.
@@ -326,7 +359,7 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
-    fn drop_field_values(&mut self, pl: Pl, t: u32) -> R<()> {
+    pub fn drop_field_values(&mut self, pl: Pl, t: u32) -> R<()> {
         match self.cx.kind_of(t) {
             Kind::Adt(a) => {
                 let tl = self.tl(t)?;
@@ -346,6 +379,7 @@ impl Fx<'_, '_, '_> {
                         if self.cx.needs_drop(ft) {
                             let fp = self.field_pl(pl, t, vi, fi)?;
                             let fp = if self.cx.is_unsized(ft) { Pl { meta: pl.meta, ..fp } } else { fp };
+                            let fp = self.aligned_field(fp, ft, a.repr.pack)?;
                             self.drop_value(fp, ft)?;
                         }
                     }

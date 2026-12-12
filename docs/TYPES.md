@@ -561,6 +561,14 @@ Since complete's third round ("complete2", 2026-12-12):
    `#[derive(Hash)]` on a `repr(u8)` / `repr(i16)` enum hashed 8 bytes where rustc hashes 1 or 2: different hash values
    and a different iteration order of hash maps keyed by such enums. M4 `f10_discriminant_hash`.
 
+46. **An operator whose left operand is a general variable waits for the last phase** (`fire_ops.rs`, `fire_binop`):
+   in phase 1 it unified the operand with the right one, which is right for an integer variable (`i32 + &i32`) but not
+   for another operator's output whose projection is still pending: in `(F::EXP_MASK ^ (F::SIGN_MASK >> 1)) >> 1` on
+   `F::Int` (with `Shr<i32>` and `Shr<u32>` both bounds, the inner shift's output waits for the literal's fallback)
+   the outer `>>` made the `^` an `{integer}`, so `i32` (compiler_builtins' `sqrt_round`: two back-end rejects; also
+   `String::from_utf16le_lossy`'s `&str + &str` and two `collect` instances). Oracle: semantic 328 -> 310, exact
+   99.31% -> 99.32%. M5 `q02_op_outputs`.
+
 Oracle (exact / semantic): 99.19% / 420 before, 99.27% / 401 after (10,684 compared, 10,172 fully exact, against
 10,682 and 10,088; nodes 158,317 exact and 1,158 not, against 158,111 and 1,294; callees exact 27,713 against
 27,692; no semantic category worse). Std hello: 53,933 bodies clean (53,921 before), 210 check failures (222), 36,462

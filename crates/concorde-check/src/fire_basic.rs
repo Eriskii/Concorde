@@ -250,10 +250,31 @@ impl Chk<'_> {
                 self.record_adj(p.node, Adj::MutToConst);
                 Fire::Done
             }
-            (tk::PTR_MUT, tk::PTR_CONST) => {
+            // Raw pointers: `*mut T` to `*mut dyn Tr` and `*const [T; N]` to `*const [T]` unsize (the source decides
+            // first: `Box::into_raw(Box::new(s))` returned as `*mut dyn Any` is `*mut String`, then unsized), `*mut`
+            // to `*const` drops the mutability.
+            (tk::PTR_MUT | tk::PTR_CONST, tk::PTR_MUT | tk::PTR_CONST)
+                if !(fk == tk::PTR_CONST && tk_ == tk::PTR_MUT) =>
+            {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
-                self.unify(a, b);
-                self.record_adj(p.node, Adj::MutToConst);
+                let (sa, sb) = (self.shallow(a), self.shallow(b));
+                let unsizing = matches!(self.kind(sb), tk::DYN | tk::SLICE);
+                if unsizing && self.is_unresolved_var(sa) && self.phase == 0 {
+                    return Fire::Wait;
+                }
+                if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && !self.is_infer(sa) {
+                    self.unsize_hint(bi, sa, sb);
+                    self.record_adj(p.node, Adj::Unsize);
+                } else if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
+                    let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
+                    self.unify(ea, eb);
+                    self.record_adj(p.node, Adj::Unsize);
+                } else {
+                    self.unify(a, b);
+                }
+                if fk != tk_ {
+                    self.record_adj(p.node, Adj::MutToConst);
+                }
                 Fire::Done
             }
             (tk::FN_DEF, tk::FN_PTR) => {

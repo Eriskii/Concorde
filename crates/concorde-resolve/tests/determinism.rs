@@ -1,8 +1,9 @@
 //! Two runs of the resolver on the same input give the same tables. The std graph is resolved 60 times in one process
 //! and every run's tables (but the per-round change counts and the order of the `extern crate` rows, which depend on
 //! the order the threads ran in) must be the first's: a fault that depends on timing (a race, or a value the kernels
-//! read before anything wrote it) shows in some runs and not in others. One such, in the header path kernel, flagged
-//! a path PRIVATE in about 1 run of 25 (`consts::cap::CHUNK`).
+//! read before anything wrote it) shows in some runs and not in others. One such flagged a header path PRIVATE in
+//! about 1 run of 25: out-of-line helpers wrote the thread's fuel through `thread` references (`shaders/common.metal`,
+//! docs/GPU-SAFETY.md "Out-of-line calls"; `concorde-gpu/tests/call_conv.rs` checks the sources for that pattern).
 
 mod common;
 use common::World;
@@ -46,8 +47,33 @@ fn std_graph_runs_agree() {
             };
         }
         same!(
-            counts, d0, d1, dvis, cinfo, croot, croot_def, ekey, eperm, pre_val, pre_vis, eval, evis, epos, gkey, gval,
-            glob0, gtarget, gseg, gp_of_imp, imp0, imp1, imp2, istate, explicit_pre, inject, cprelude
+            counts,
+            d0,
+            d1,
+            dvis,
+            cinfo,
+            croot,
+            croot_def,
+            ekey,
+            eperm,
+            pre_val,
+            pre_vis,
+            eval,
+            evis,
+            epos,
+            gkey,
+            gval,
+            glob0,
+            gtarget,
+            gseg,
+            gp_of_imp,
+            imp0,
+            imp1,
+            imp2,
+            istate,
+            explicit_pre,
+            inject,
+            cprelude
         );
         let paths = r.paths();
         assert_eq!(paths.len(), first.len(), "run {run}: path count");

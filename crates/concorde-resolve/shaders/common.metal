@@ -37,7 +37,7 @@ inline bool is_path_node(uint head) {
 
 // Fuel in time (docs/GPU-SAFETY.md, `GpuFuel` of FUEL_MSL, `consts::cap`): every looping kernel gives each thread one
 // `GpuFuel` with its cap (`RCAP`, the steps it may take in all its loops together) and the command buffer's pool, from
-// which it prepays RES_CHUNK steps at a time (no free steps: all threads of the buffer take at most the pool).
+// which it prepays in runs doubling up to RES_CHUNK (no free steps: all threads of the buffer take at most the pool).
 // Every step of every loop the thread runs, in the kernel or a helper, binary searches included, takes one on top of
 // the loop's own budget (`rtake`); loops with a small constant bound (a path's 16 segment words, the lookup's glob
 // stack of 8, the 19 primitive names, ...) are part of the step that runs them. `RFuel` carries it with the OVF_*
@@ -57,11 +57,28 @@ inline RFuel rfuel(device atomic_uint* pool, uint cap) {
     return f;
 }
 
+// Out-of-line functions (`__attribute__((noinline))`, which keep the libraries small) never write through a `thread`
+// pointer or reference into their caller's memory: on this GPU such a call makes values come back wrong now and then
+// (a word loaded from device memory reads 0, or one of its 16-bit halves does), depending on timing
+// (docs/GPU-SAFETY.md, "Out-of-line calls"; `concorde-gpu/tests/call_conv.rs`, which also checks every shader source
+// for it). Their inputs come by value or by `thread const` reference, their outputs (the thread's fuel included) go
+// back in the small struct they return; each has an inline wrapper with the old signature that copies the fuel in and
+// out. What writes the caller's own state (the lookup cache of `resolve_words`, the segment words of `node_words`)
+// stays inline.
+
 // The rest of `rtake`, out of line (the refill from the pool, running out): every loop of the resolver inlines only
 // the common step, which keeps the libraries small.
-__attribute__((noinline)) bool rtake_slow(thread RFuel& o, bool spent) {
-    if (spent || !fuel_refill(o.g)) { o.bits |= OVF_FUEL; return false; }
-    return true;
+struct RTake {
+    RFuel o;
+    bool ok;
+};
+
+__attribute__((noinline)) RTake rtake_slow(RFuel o, bool spent) {
+    RTake r;
+    r.o = o;
+    r.ok = true;
+    if (spent || !fuel_refill(r.o.g)) { r.o.bits |= OVF_FUEL; r.ok = false; }
+    return r;
 }
 
 // One more loop step: false, with OVF_FUEL, when the loop's own budget is spent (`spent`) or the thread's fuel is.
@@ -71,7 +88,9 @@ inline bool rtake(thread RFuel& o, bool spent) {
         o.g.run--;
         return true;
     }
-    return rtake_slow(o, spent);
+    RTake r = rtake_slow(o, spent);
+    o = r.o;
+    return r.ok;
 }
 
 // True unless the node or one of its ancestors is stripped (`dead` is per node, nonzero = stripped).

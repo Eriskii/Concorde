@@ -11,6 +11,20 @@
 
 struct PathOut { uint res; uint rest; uint flags; };
 
+// A path's resolution and the thread's fuel after it: what the out-of-line path functions return (`common.metal`).
+struct PathOutF { PathOut o; RFuel f; };
+
+inline PathOutF pathf(PathOut o, RFuel f) {
+    PathOutF r; r.o = o; r.f = f; return r;
+}
+
+// A first segment's resolution, the path flags it adds and the thread's fuel after it (`first_named_ool`).
+struct FirstF { uint res; uint flags; RFuel f; };
+
+inline FirstF firstf(uint res, uint flags, RFuel f) {
+    FirstF r; r.res = res; r.flags = flags; r.f = f; return r;
+}
+
 // Generic parameter `name` of def `def` in namespace `ns`, as a Res, or 0.
 inline uint generics_lookup(
     thread const Arena& a, device const uint4* d0, uint n_defs, uint def, uint ns, uint name, thread RFuel& ovf
@@ -58,10 +72,11 @@ inline uint self_res(device const uint4* d0, uint d, thread RFuel& ovf) {
 // The first segment `w` of a path written in def `d` (module m, crate cr): generic parameters of the enclosing items,
 // then the module scope. 0 if nothing is found. A single-segment type path also tries the value namespace (a const
 // parameter or const item as a generic argument).
-__attribute__((noinline)) uint first_named(
+__attribute__((noinline)) FirstF first_named_ool(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr, uint w,
-    uint ns0, uint ns_last, uint n, thread uint& flags, thread RFuel& ovf
+    uint ns0, uint ns_last, uint n, RFuel ovf
 ) {
+    uint flags = 0u;
     uint3 none3 = uint3(NONE, NONE, NONE);
     uint res = 0u;
     uint x = d;
@@ -84,15 +99,26 @@ __attribute__((noinline)) uint first_named(
             if (r.status == LK_FOUND) res = r.res;
         }
     }
-    return res;
+    return firstf(res, flags, ovf);
+}
+
+// `first_named_ool` with the thread's fuel in and out; the flags it finds are added to `flags`.
+inline uint first_named(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr, uint w,
+    uint ns0, uint ns_last, uint n, thread uint& flags, thread RFuel& ovf
+) {
+    FirstF r = first_named_ool(t, a, d0, n_defs, d, m, cr, w, ns0, ns_last, n, ovf);
+    ovf = r.f;
+    flags |= r.flags;
+    return r.res;
 }
 
 // Continues a path whose first `i` segments gave `res` (and the container `cur`, or NONE to take it from `res`):
 // module / enum / trait lookups for the rest (at most PATH_MAX_SEGS), type-relative remainders, the primitive-type
 // rule.
-__attribute__((noinline)) PathOut resolve_tail(
+__attribute__((noinline)) PathOutF resolve_tail_ool(
     thread const Tab& t, device const uint4* d0, thread const uint* sw, uint n, uint i, uint res, uint cur, uint m,
-    uint ns_last, uint flags, thread RFuel& ovf
+    uint ns_last, uint flags, RFuel ovf
 ) {
     PathOut o; o.res = 0u; o.rest = 0u; o.flags = flags;
     uint3 none3 = uint3(NONE, NONE, NONE);
@@ -126,16 +152,26 @@ __attribute__((noinline)) PathOut resolve_tail(
         if (pr != 0u) { res = pr; o.rest = n - 1u; o.flags &= ~PF_UNRESOLVED; }
     }
     o.res = res;
-    return o;
+    return pathf(o, ovf);
+}
+
+// `resolve_tail_ool` with the thread's fuel in and out.
+inline PathOut resolve_tail(
+    thread const Tab& t, device const uint4* d0, thread const uint* sw, uint n, uint i, uint res, uint cur, uint m,
+    uint ns_last, uint flags, thread RFuel& ovf
+) {
+    PathOutF r = resolve_tail_ool(t, d0, sw, n, i, res, cur, m, ns_last, flags, ovf);
+    ovf = r.f;
+    return r.o;
 }
 
 // Resolves segments sw[0..n) of a path written in def `d` (scope module m, crate cr); the last segment in `ns_last`.
-__attribute__((noinline)) PathOut resolve_segs(
+__attribute__((noinline)) PathOutF resolve_segs_ool(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
-    thread const uint* sw, uint n, uint ns_last, uint ed_idx, thread RFuel& ovf
+    thread const uint* sw, uint n, uint ns_last, uint ed_idx, RFuel ovf
 ) {
     PathOut o; o.res = 0u; o.rest = 0u; o.flags = 0u;
-    if (n == 0u) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; return o; }
+    if (n == 0u) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; return pathf(o, ovf); }
     uint3 none3 = uint3(NONE, NONE, NONE);
     uint i = 0, res = 0, cur = NONE;
     uint w = sw[0];
@@ -145,10 +181,13 @@ __attribute__((noinline)) PathOut resolve_segs(
         if (n == 1u && ns_last == NS_VALUE && res_class(res) == RC_SELF_TY_ALIAS) res = res_make(RC_SELF_CTOR, res_payload(res));
         i = 1;
     } else if (w == SEG_ROOT) {
-        if (n < 2u) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n; return o; }
+        if (n < 2u) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n; return pathf(o, ovf); }
         uint c2;
         if (ed_idx == 0u) c2 = cr; else c2 = ext_find(t, cr, sw[1], ovf);
-        if (c2 == NONE || sw[1] >= SEG_SPECIAL) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n - 1u; return o; }
+        if (c2 == NONE || sw[1] >= SEG_SPECIAL) {
+            o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n - 1u;
+            return pathf(o, ovf);
+        }
         if (ed_idx == 0u) {
             i = 1;
             res = res_make(RC_DEF, t.croot_def[c2]);
@@ -169,7 +208,10 @@ __attribute__((noinline)) PathOut resolve_segs(
         while (k < n && (sw[k] == SEG_SELF_MOD || sw[k] == SEG_SUPER)) {
             if (sw[k] == SEG_SUPER) {
                 uint p = t.cinfo[cur].y;
-                if (p == NONE) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n - k; return o; }
+                if (p == NONE) {
+                    o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n - k;
+                    return pathf(o, ovf);
+                }
                 cur = p;
             }
             k++;
@@ -177,14 +219,28 @@ __attribute__((noinline)) PathOut resolve_segs(
         i = k;
         res = res_make(RC_DEF, t.cinfo[cur].x);
     } else {
-        if (w >= SEG_SPECIAL) { o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n; return o; }
+        if (w >= SEG_SPECIAL) {
+            o.res = res_make(RC_ERR, 0u); o.flags = PF_UNRESOLVED; o.rest = n;
+            return pathf(o, ovf);
+        }
         uint ns0 = (n == 1u) ? ns_last : NS_TYPE;
         res = first_named(t, a, d0, n_defs, d, m, cr, w, ns0, ns_last, n, o.flags, ovf);
-        if (res == 0u) { o.res = res_make(RC_ERR, 0u); o.flags |= PF_UNRESOLVED; o.rest = n; return o; }
+        if (res == 0u) { o.res = res_make(RC_ERR, 0u); o.flags |= PF_UNRESOLVED; o.rest = n; return pathf(o, ovf); }
         i = 1;
     }
-    if (res == 0u) { o.res = res_make(RC_ERR, 0u); o.flags |= PF_UNRESOLVED; o.rest = n - i; return o; }
-    return resolve_tail(t, d0, sw, n, i, res, cur, m, ns_last, o.flags, ovf);
+    if (res == 0u) { o.res = res_make(RC_ERR, 0u); o.flags |= PF_UNRESOLVED; o.rest = n - i; return pathf(o, ovf); }
+    PathOut tl = resolve_tail(t, d0, sw, n, i, res, cur, m, ns_last, o.flags, ovf);
+    return pathf(tl, ovf);
+}
+
+// `resolve_segs_ool` with the thread's fuel in and out.
+inline PathOut resolve_segs(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
+    thread const uint* sw, uint n, uint ns_last, uint ed_idx, thread RFuel& ovf
+) {
+    PathOutF r = resolve_segs_ool(t, a, d0, n_defs, d, m, cr, sw, n, ns_last, ed_idx, ovf);
+    ovf = r.f;
+    return r.o;
 }
 
 // `<T as Trait>::Name` from the resolution `o` of its trait path (the first `nt` of `n` segments): the trait's item
@@ -206,17 +262,28 @@ inline PathOut qself_finish(
 
 // `<T as Trait>::Name`: the trait path is the first `nt` segments; Name is looked up in the trait when it is an item of
 // the trait itself (rustc then gives the assoc item), else the trait is returned with the segments left over.
-__attribute__((noinline)) PathOut resolve_qself(
+__attribute__((noinline)) PathOutF resolve_qself_ool(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
-    thread const uint* sw, uint n, uint nt, uint ns_last, uint ed_idx, thread RFuel& ovf
+    thread const uint* sw, uint n, uint nt, uint ns_last, uint ed_idx, RFuel ovf
 ) {
     PathOut o; o.res = 0u; o.rest = n; o.flags = 0u;
     if (nt != 0u && nt <= n) {
         PathOut tp = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, nt, NS_TYPE, ed_idx, ovf);
-        return qself_finish(t, tp, sw, n, nt, ns_last, m, ovf);
+        PathOut q = qself_finish(t, tp, sw, n, nt, ns_last, m, ovf);
+        return pathf(q, ovf);
     }
     o.flags |= PF_QSELF;
-    return o;
+    return pathf(o, ovf);
+}
+
+// `resolve_qself_ool` with the thread's fuel in and out.
+inline PathOut resolve_qself(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
+    thread const uint* sw, uint n, uint nt, uint ns_last, uint ed_idx, thread RFuel& ovf
+) {
+    PathOutF r = resolve_qself_ool(t, a, d0, n_defs, d, m, cr, sw, n, nt, ns_last, ed_idx, ovf);
+    ovf = r.f;
+    return r.o;
 }
 
 kernel void res_paths(

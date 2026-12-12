@@ -262,6 +262,8 @@ pub struct Chk<'w> {
     pub diverging: Vec<u32>,
     /// Node -> the type a coercion site converts it to (lowering needs the target of an unsize or a never-to-any).
     pub coerce_to: FxMap<u32, u32>,
+    /// The round census of this chunk (`gpu::census`, `ECHK_CENSUS=1`).
+    pub census: Option<Box<crate::gpu::census::ChunkCensus>>,
 }
 
 impl<'w> Chk<'w> {

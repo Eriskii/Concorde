@@ -222,9 +222,10 @@ pub struct Stepper {
 }
 
 /// Item kinds whose CPU rule changed in a way the kernels do not decide yet: their records are ignored and the CPU rule
-/// fires. Empty since the M2 rules were ported (`docs/TYPES.md`, "Equality after M2"); kept as the switch for the next
-/// time the CPU rules move ahead of the kernels.
-pub const STALE: [u8; 0] = [];
+/// fires. Empty after the M2 rules were ported (`docs/TYPES.md`, "Equality after M2"); since the M4 rules (struct
+/// unsizing, tuple elements as coercion sites, `.0` only on tuple structs: "Rules changed since the lockstep kernels",
+/// 22-30) coercions and tuple fields again (on core's selection, 90 bodies differed from `exec::run` without them).
+pub const STALE: [u8; 2] = [pk::COERCE, pk::TUPLE_FIELD];
 
 impl Stepper {
     /// After `gen_all`: phase 0, no round begun.

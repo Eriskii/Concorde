@@ -13,6 +13,7 @@ impl Chk<'_> {
                 continue;
             }
             let own = self.bi[bi].def;
+            self.inf.census_body(bi as u32);
             let r = self.open_opaques(bi, ret, own);
             self.bi[bi].ret = r;
         }

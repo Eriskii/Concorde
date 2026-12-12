@@ -351,7 +351,12 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 8. **The GPU-resident check round** (`TYPES.md` lockstep findings): the hybrid lost because each round went back to the
    host to apply records and run the solver-bound fires. A round entirely on the GPU (unify, decide, apply, with the
    solver's root cache on the GPU for the 99% of `Deref`/trait goals that need no new type) is the only way below about
-   12 ms for the check. Speculative, very large.
+   12 ms for the check. Speculative, very large. Measured and designed 2026-12-12 (`TYPES.md`, "The GPU-resident
+   check"): the CPU check is 31.4 ms of 228.5 (the lockstep 83.6), 498 ms of work with no dominant category; rounds per
+   chunk at most 29; variables never cross bodies, but results depend on a chunk's composition (`unify_now`), so the
+   unit stays the chunk; the first piece, the drain one lane per body, is built and verified (twin and GPU against
+   `Infer::drain` on every drain of std hello). Nothing pays before calls, the method probe and the solver are resident
+   too.
 9. **The front's body step** (55 ms, mine): stage 11 ms (move the transcription of the 13,480 deferred template bodies
    into item expansion, where the GPU is busy and the CPU half idle), macro-output parse 8.6 ms in 13 dependent rounds,
    builtins 4 ms serial. Speculative -15 ms. Seventh round: its serial parts cut, 50.3 -> 41.7 ms ("The front's body

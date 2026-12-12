@@ -13,11 +13,24 @@ pub const STUCK: usize = 4;
 pub const RESOLVE: usize = 5;
 /// The CPU path (`exec::run_typed`) takes its node types from the resolve twin where it decides.
 pub const RESOLVE_TWIN: usize = 6;
-const NAMES: [&str; 7] =
-    ["ECHK_DEBUG", "ECHK_OBL", "ECHK_COERCE", "ECHK_CAP", "ECHK_STUCK", "ECHK_RESOLVE", "ECHK_RESOLVE_TWIN"];
+/// The round census (`gpu::census`).
+pub const CENSUS: usize = 7;
+/// Every drain is also run per body by the resident drain's twin (`gpu::resident::drain_lane`) and compared.
+pub const DRAIN_TWIN: usize = 8;
+const NAMES: [&str; 9] = [
+    "ECHK_DEBUG",
+    "ECHK_OBL",
+    "ECHK_COERCE",
+    "ECHK_CAP",
+    "ECHK_STUCK",
+    "ECHK_RESOLVE",
+    "ECHK_RESOLVE_TWIN",
+    "ECHK_CENSUS",
+    "ECHK_DRAIN_TWIN",
+];
 
 /// 0 not read yet, 1 off, 2 on.
-static STATE: [AtomicU8; 7] = [const { AtomicU8::new(0) }; 7];
+static STATE: [AtomicU8; 9] = [const { AtomicU8::new(0) }; 9];
 
 /// Whether switch `i` is set.
 #[inline]

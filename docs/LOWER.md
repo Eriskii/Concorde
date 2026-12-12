@@ -397,6 +397,26 @@ type the oracle's mono items use. Add it.
   `black_box`, and
   `const_eval_select` picking the runtime arm). The rest map to libSystem libcalls (`__udivti3`, float math
   `sqrt`/`powi`/...).
+- **core_arch's LLVM intrinsics** (`llvm.rs`, `arch_table.rs`; 2026-12-12): every fn of an `extern "unadjusted"`
+  block (NEON, SVE and SVE2, CRC32, AES/SHA/SM, `rndr`, MTE, `llvm.prefetch`, `llvm.vector.insert`) is the machine code
+  rustc 1.99.1 emits for it. `tools/archgen.py` parses core_arch's declarations (link name, types; `archgen_parse.py`),
+  wraps each in an `extern "C"` fn (`target_feature` for SVE), compiles the wrappers with rustc -O and keeps their
+  instructions without the `ret`: the oracle is rustc itself, and the table is one entry per (link name, signature),
+  2,687 of them, 169 KB of source. An LLVM `immarg` (a const generic in core_arch: shift counts, lanes, patterns) is
+  compiled for every value core_arch's static assertions allow; the generator fits those variants to bit fields of
+  the code (`(a * imm + c) mod 2^n` scattered to given bits) and lists the 28 that fit no field. Lowering (`arch_call`,
+  from `call` before the arguments are evaluated) computes each parameter's class from its type, checks it against
+  the entry's signature, evaluates the immediates as anonymous consts of the caller, places the arguments as the C
+  convention does (integers in `x<n>`, floats and NEON vectors in `v<n>`, SVE vectors in `z<n>`, predicates in
+  `p<n>`, structs of 2-4 vectors in consecutive registers), emits the words with `Insn` and reads the result from
+  `x0`/`v0..`/`z0..`/`p0` (codegen `IR.md`, "Machine instructions"). Rustc returns a struct of vectors larger than 16
+  bytes through `x8`; the generator drops those trailing stores (`strip_sret`) so every struct comes back in `v0..`.
+  The barriers keep their own lowering (`isb` no-op, `dmb`/`dsb` fences). Not in the table: `sqshlu` with a vector of
+  shift counts (core_arch passes a constant vector, `vqshlu_n_*`). Rerun the generator when the toolchain changes.
+- **SVE values** (`concorde-layout`, `scalable_type`): `#[rustc_scalable_vector]` types have no size in rustc; here a
+  vector is 256 bytes (2048 bits, the largest vector length) and a predicate 32, a tuple of vectors its parts at
+  multiples of 256, so a register stored and reloaded with `ZSt`/`ZLd` round-trips on any implementation. This machine
+  (M5 Pro) has SVE only in streaming mode, so an SVE intrinsic traps with SIGILL there, as rustc's build does.
 - **Atomics:** done in concorde-codegen (2026-12-09). LSE load/store/xchg/cas/fetch-ops for I8..I64, PTR and I128
   via `casp`, plus fences, with the memory ordering in `sub`. See `IR.md`.
 - **Thread-locals** (`thread_local!`, used by std for output capture, thread info and panic counts) need Mach-O

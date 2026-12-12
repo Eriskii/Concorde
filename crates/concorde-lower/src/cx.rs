@@ -120,6 +120,17 @@ impl<'a> Cx<'a> {
         self.w.kind(self.w.parent(def)) == dk::FOREIGN_MOD
     }
 
+    /// Is `def` a fn of an `extern "unadjusted"` block (an LLVM intrinsic core_arch declares)?
+    pub fn is_unadjusted(&mut self, def: u32) -> bool {
+        let sig = self.w.ty_of[def as usize];
+        if sig == 0 || self.tkind(sig) != concorde_ty::consts::tk::FN_PTR {
+            return false;
+        }
+        let hl = self.ent(sig)[1];
+        let hdr = self.list(hl)[0];
+        concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize) == Some(&"unadjusted")
+    }
+
     /// Does the fn `def` carry the attribute `name` (looked up in the expander's arena)?
     pub fn has_attr(&self, def: u32, name: &str) -> bool {
         let node = self.w.defs[def as usize].node;
@@ -139,6 +150,12 @@ impl<'a> Cx<'a> {
         let ex = self.prov.ex;
         let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(lo)?, *ex.toks.hi.get(hi.checked_sub(1)?)?))
             .into_owned();
+        // `link_name = concat!("llvm..nxv", 2, "i1")` (core_arch's SVE predicate conversions, made by a macro).
+        if let Some(i) = text.find("concat!") {
+            let inner = text[i + 7..].trim_start().strip_prefix('(')?;
+            let inner = &inner[..inner.rfind(')')?];
+            return Some(inner.split(',').map(|p| p.trim().trim_matches('"')).collect());
+        }
         let q0 = text.find('"')?;
         let q1 = q0 + 1 + text[q0 + 1..].find('"')?;
         Some(text[q0 + 1..q1].to_string())

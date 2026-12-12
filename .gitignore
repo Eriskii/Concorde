@@ -3,3 +3,4 @@
 *.air
 *.metallib
 /corpus
+__pycache__/

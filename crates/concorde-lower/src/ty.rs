@@ -37,13 +37,13 @@ pub fn prim_ir(p: Primitive) -> u8 {
             Integer::I64 => TY_I64,
             Integer::I128 => TY_I128,
         },
-        Primitive::Float(f) => {
-            if f.size() == 4 {
-                TY_F32
-            } else {
-                TY_F64
-            }
-        }
+        // `f16` and `f128` move as their bits (the IR has no arithmetic for them; the ops that would need it fail).
+        Primitive::Float(f) => match f.size() {
+            2 => TY_I16,
+            4 => TY_F32,
+            8 => TY_F64,
+            _ => TY_I128,
+        },
         Primitive::Pointer => TY_PTR,
     }
 }

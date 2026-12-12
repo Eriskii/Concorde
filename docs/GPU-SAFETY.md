@@ -23,8 +23,22 @@ the state of the work. `docs/ARCHITECTURE.md` "GPU safety" has the rules; `docs/
   every step it may take at the throughput (`safety::buffer_ms`). This additive form is conservative: a dispatch's
   latency and its throughput overlap.
 
-Measured per-step costs are below the model: the parser's interpreter loop runs at about 160-200 ns per instruction
-on one thread, its token scans at about 130 ns per token (`crates/concorde-syntax/tests/fuel_bound.rs`).
+**Two cost classes.** The load class above came from one load chain that every thread runs the same way. Branchy
+loops (an interpreter or a rule dispatcher whose threads take different paths through a large switch: `syn_parse`,
+the checker's rule and drain kernels, `exp_match`; `ty_step_a` and the kids and predicate kernels switch on node kinds
+too) cost more, measured 2026-12-12:
+
+| what | latency per step | throughput |
+| --- | --- | --- |
+| load class (`examples/step_cost.rs`) | 233 ns | 3,850 steps/us |
+| `syn_parse` spinning on one instruction (`tests/fuel_bound.rs`) | 84-99 ns | - |
+| `syn_parse` on real input, the critical path (the header parse of all of rust-src in one buffer: 105,294 path steps, 40-49 ms) | at most 461 ns | - |
+| `syn_parse`, the body passes over all of rust-src with no free steps (every step counted by the pool) | - | 1.2k-1.5k steps/us (2.6-3.2x below) |
+| a switch over a dependent load (`examples/branch_cost.rs`) | 360 ns | not conclusive (the case arithmetic changes the walk's cache behaviour) |
+| the checker's drain lanes (agent gpucheck) | 1.5 us per (heavier) step | 1.9x below |
+
+So `safety::BRANCHY_STEP_NS` = 500 ns and `BRANCHY_DERATE` = 4 (`branchy_buffer_ms`) are the class for branchy loops.
+The tables below give both where they differ; the branchy column is the one to hold a branchy kernel to.
 
 ## Fuel in time (`FUEL_MSL`, `crates/concorde-gpu/shaders/fuel.metal`)
 
@@ -66,6 +80,20 @@ when), how long it has been queued or running and its kernels, plus the last eig
 and GPU times. The short note is written first and the report added only if it is ready within a second, so nothing it
 waits on can delay the abort. With `CONCORDE_TRACE` each command buffer is a `cb` event (kernels, commit, scheduled,
 GPU start, GPU end) and the lock wait a span. The start event costs nothing measurable (`bench_fixed_costs`).
+
+## Buffers in a row, buffers at once, and the wait limit
+
+Several stages now commit command buffers back to back without waiting in between (the type stage's run, at most two
+in flight, `concorde-ty/src/submit.rs`; resolve, the header pass and collect as a chain, `concorde-front/src/chain.rs`),
+and two buffers on one queue may execute at the same time unless one writes a buffer the other binds. The bound holds
+per command buffer (a buffer's own GPU time); buffers that overlap share the GPU, so together they take at most the
+sum of their bounds. A wait on one buffer is watched for `CONCORDE_GPU_ABORT_MS` from its start, and inside that window
+the process's own execution is at most the bounds of the buffers queued ahead of it: a handful, each at most a few
+hundred milliseconds even in the branchy class, so about a second or two. A wait of tens of seconds is therefore other
+work on the GPU (other processes, the user's jobs) or a buffer beyond its bound, and the watchdog's report now says
+which. The guard caps buffers committed with `commit_notify` at `MAX_IN_FLIGHT` (2) per context, but not plain
+`commit`s: the flight registry knows them all, and capping the process's buffers in flight there is the next guard
+step that keeps "a handful" true by construction.
 
 ## Unbounded paths (`CONCORDE_GPU_UNBOUNDED=1`)
 
@@ -125,8 +153,8 @@ comparisons and the chain walk to a `GpuFuel`.
 
 | command buffer | kernels | bound |
 | --- | --- | --- |
-| deep batch (`Parser::deep_attempt`; the early body batch and every body round of 64k tokens or more) | token trees (`syn_classify`, `syn_tree_*`, `syn_files_*`, 5 scans), `syn_frag_seeds`, 12 + 3 x 16 levels of `syn_parse_plan` + `syn_parse`, 4 x (counts, `syn_deep_queue`), `syn_rec_pos`, `syn_relocate` | latency: the levels at most `DEEP_PATH` = 2^17 steps in a row (30.5 ms), `syn_rec_pos` 2^13 links (1.9 ms), `syn_deep_queue` 4 x 4,096 (3.8 ms): 36 ms. Throughput at 942k tokens (std's early batch; limits: 68.8k units, 2.33M records): pool 2^26 (17.4 ms), free steps (256 per unit, 2 per walk x 5 walks: 10.7 ms), per-element kernels (about 26 ms: classify, trees, counts, relocation). **About 90 ms by the additive model**; measured 15-17 ms |
-| a pass (`Parser::run_pass`: header parse, `parse_all_bodies_from`; test harnesses and bodies left after the deep batch's passes) | `syn_parse_plan` + `syn_parse` per level (12 or 16), counts, `syn_rec_pos`, `syn_relocate` | latency `PATH_MAX` = 2^18 (61 ms) + 1.9 ms; throughput pool 17.4 ms plus per-element terms: about 90 ms at std size |
+| deep batch (`Parser::deep_attempt`; the early body batch and every body round of 64k tokens or more) | token trees (`syn_classify`, `syn_tree_*`, `syn_files_*`, 5 scans), `syn_frag_seeds`, 12 + 3 x 16 levels of `syn_parse_plan` + `syn_parse`, 4 x (counts, `syn_deep_queue`), `syn_rec_pos`, `syn_relocate` | latency: the levels at most `DEEP_PATH` = 2^17 steps in a row (30.5 ms), `syn_rec_pos` 2^13 links (1.9 ms), `syn_deep_queue` 4 x 4,096 (3.8 ms): 36 ms. Throughput at 942k tokens (std's early batch; limits: 68.8k units, 2.33M records): pool 2^26 (17.4 ms), free steps (256 per unit, 2 per walk x 5 walks: 10.7 ms), per-element kernels (about 26 ms: classify, trees, counts, relocation). **About 90 ms in the load class, about 190 ms in the branchy class** (`syn_parse`'s steps: 65.5 ms of latency, 88 ms of throughput); measured on std 15-17 ms |
+| a pass (`Parser::run_pass`: header parse, `parse_all_bodies_from`; test harnesses and bodies left after the deep batch's passes) | `syn_parse_plan` + `syn_parse` per level (12 or 16), counts, `syn_rec_pos`, `syn_relocate` | latency `PATH_MAX` = 2^18 (61 ms) + 1.9 ms; throughput pool 17.4 ms plus per-element terms: about 90 ms at std size in the load class, about 250 ms in the branchy class; measured 40-49 ms for all of rust-src's headers or bodies in one buffer (tests) |
 | relocation alone, body table | `syn_rec_pos`, `syn_relocate`; `syn_body_flags`, scan, compaction, `syn_body_units` | under 10 ms at std size |
 
 What bounds them now (3658d25, then this work):
@@ -147,8 +175,8 @@ Measured with `CONCORDE_SYN_FUEL=1` (2026-12-12): the std graph's body batches t
 105,294 (headers) and 132,051 (bodies), 19.8M; the 6,000-term expression of `concorde-front/tests/deep_nesting.rs`
 70,243, 21.9M, a chain of 6,000.
 
-Left: at std size the deep batch is about 90 ms by the additive model (latency 36, throughput 54), under the line but
-not well under it, and its per-element kernels and free steps grow with the batch (they are sized by its token count:
+Left: at std size the deep batch is about 90 ms in the load class (latency 36, throughput 54) and about 190 ms in the
+branchy class that `syn_parse` belongs to, and its per-element kernels and free steps grow with the batch (they are sized by its token count:
 a user crate of several million tokens in one body round would pass 100 ms). Splitting the deep batch at its body
 passes (each buffer re-arms the pool on the GPU, keeping a drained one drained) and routing batches above a token
 limit to the CPU twin (same result) would bring every buffer to about 50 ms whatever the input. A program whose
@@ -192,9 +220,71 @@ pool 2^25), charged in the shallow chain, the child walks, the up walks, the pee
 running-out item sent to the CPU rule (as `V_CPU` items are); cap the parked chunks per buffer; drop `chk_drain` (the
 lockstep path drains on the CPU already).
 
-### concorde-resolve, concorde-ty
+### concorde-ty (collect: default)
 
-See "Status" below.
+Every one of the 20 looping kernels (75 loop sites) starts one `TyFuel` per thread (a `GpuFuel` with the kernel's cap,
+no free steps, chunks of 4) that it passes to its helpers (`thread TyFuel* fu`), and `FUEL_STEP` leaves its loop when
+the site's budget is spent or the thread's fuel is gone. Before, `FUEL_STEP` left only the innermost loop and its count
+restarted at every loop entry, so the budgets multiplied through nesting and helpers: up to 2^92 steps per thread in
+`ty_kids_count`, 2^75 in `ty_pred_count`, 4.3e9 in `ty_inst_copy`, `ix_rec`, `ix_spec`, 2.7e8 in `ls_insert`, with
+0.1-2.5M threads per dispatch and 93 looping dispatches in the one command buffer of the run. Each command buffer's pool
+is filled on the GPU (`ty_fuel_init`), which starts it empty if the buffer before it ran out. The run is now cut into
+command buffers that fit `TARGET_MS` by `safety::buffer_ms` (load class), committed back to back (at most two in flight):
+
+| command buffer | looping dispatches | worst case (load / branchy) | std graph: GPU ms, pool taken |
+| --- | --- | --- | --- |
+| preparation (`ty_attrs`, `ty_gen_info`, `ty_classify`, `ty_wscatter`, `ty_kids_count`/`emit`, `ty_leaf_info`) | 8 | 46.1 / 131 ms | 3.3 ms, 12.1M |
+| instances x 3 and generics | 12 | 37.5 / 113 ms | 0.7 ms, 2.1M |
+| 8 lowering rounds (`ty_step_a`, `ls_insert`, `ls_assign`, `ty_insert`) | 32 | 48.0 / 136 ms | 2.6 ms, 4.1M; then 1.3 ms, 2.2k |
+| predicates | 6 | 43.2 / 126 ms | 1.0 ms, 0.7M |
+| impl index and unset count | 3 | 40.3 / 119 ms | 1.3 ms, 0.5M |
+
+Caps (`fuel::KERNELS`): 4,096 for single loops, 16,384 for nested searches, 65,536 for the walks to the root
+(`node_alive`: as deep as legal input nests); pool 2^26 per buffer. The most steps one thread took on the std graph
+(`CONCORDE_TY_FUEL_STATS=1`): 943 (`ty_pred_count`/`emit`), 723 (`ix_spec`), 406 (kids), 178 (`ix_rec`), 136
+(`ty_gen_info`, `ty_inst_size`, `ty_ident_req`), at most 69 elsewhere; the largest pool use 12.1M (preparation). So the
+caps have margins of 17x and more, the pools 5.5x. Results are unchanged (gates: front digest identical). Running out
+fails `lower_headers` naming the buffer and the site; `tests/fuel_bound.rs` runs out with a pool of 64 steps and with
+caps of one step, on a tiny crate and on the std graph: every buffer takes at most 0.6 ms of GPU.
+
+Left: under the branchy class every buffer is 113-136 ms. Cutting the caps to about 4x the measured maxima (FLAT 1,024,
+NESTED 4,096), the pool to 2^25 and the walk caps out of `ty_pred_flag` and `ix_flag` (they could reuse
+`ty_classify`'s result) would bring them to about 50 ms.
+
+### concorde-resolve (resolve, header pass, body paths, queries: default)
+
+Every looping kernel gives each thread one `GpuFuel` (its cap `RES_CAP_*`, no free steps, chunks of 16, the command
+buffer's pool) that travels with the `ovf` word the helpers already took (`RFuel`); every step of every loop, binary
+searches included, takes one on top of the loop's own `FUEL_*` budget, and running out sets the FUEL bit as the
+budgets do and fails the stage (never a retry). Before, the budgets multiplied: 1.3e10 steps per thread in
+`res_ent_items`, 1.8e8 in `res_paths`, about 5e25 in the body and header-pass walks; `walk_prefix`'s segments, the
+body walk's locals scans and `res_import_final` (one thread over every pending import) had no fuel at all. Now
+`walk_prefix` has `SEGS`, the locals scans `LOCALS` (and the body walk pops the locals whose scope ended before it
+scans: the same records, and std's longest body walk goes from 72,780 to 31,896 counted steps), and the lenient pass
+is resumable across command buffers (a cursor in status words). Every buffer's worst case is checked against
+`TARGET_MS` before its commit (`src/bound.rs`); the header resolution is four buffers committed back to back.
+
+| command buffer | worst case (load class) | std graph: pool taken of pool |
+| --- | --- | --- |
+| defs (select, classify, defs, containers, visibility) | 37.3 ms | 10.4M of 67.1M |
+| entries (entries, import records, globs) | 7.7 ms | 0.7M of 16.8M |
+| 8 import rounds | 39.3 ms | 1.0M of 33.6M |
+| header paths (`res_paths`) | 33.8 ms | 19.4M of 100.7M |
+| lenient pass (one thread, resumable) | about 61 ms latency in the branchy class, 31 ms in the load class | - |
+| header pass count / paths | 19.6 / 32.8 ms | 0.9M |
+| body count / body paths and merge | 19.6 / 48.0 ms | 2.2M / 15.5M of 67.1M |
+| queries (2^16 per buffer) | provisional | - |
+
+The caps are 3.9x to 341x the most steps one thread took on the std graph with every body or on the 6,000-term chain
+of `concorde-front/tests/deep_nesting.rs` (`twin::steps`, `concorde-front/examples/resolve_fuel.rs`, CPU only),
+the pools 4.3x to 58x what each buffer took (FORMAT.md, "Fuel"). Results unchanged: the twin-equality tests
+(`body_twin`, `head_pass`, `heads`, `bodies`, `cpu_vs_gpu`) pass, the front digest is identical. In the branchy class
+the larger buffers come to 100-135 ms (body paths: 2^17 steps at 500 ns and a 2^26 pool derated 4x).
+
+Note for the merge with main (agent "front", 07e484f): main runs the header pass as one command buffer (count, scan,
+copy, paths, merge); counted as the sum of its parts with these caps that is about 53 ms in the load class, over
+`TARGET_MS`, so either the header pass keeps two buffers or `HEAD_COUNT` comes down (363 steps on std, 12,020 on the
+6,000-term chain).
 
 ## Tests
 
@@ -204,5 +294,32 @@ See "Status" below.
 - `crates/concorde-gpu/src/flight.rs` (unit test): a command buffer queued behind one that waits for the CPU is
   reported as queued with its kernel's name, then as completed with its queue and GPU times.
 - `crates/concorde-codegen`: `e2e`, `cpu_twin` unchanged under the bound check.
+- `crates/concorde-ty/tests/fuel_bound.rs`: a tiny crate with a pool of 64 steps and with caps of one step, and the std
+  graph with caps of one step (`--ignored`): the stage fails with the fuel error, the buffers after the first stop at
+  their start, every buffer takes at most 0.6 ms of GPU. `tests/fuel.rs` checks without a GPU that every loop is
+  fueled, every looping kernel has its cap and alive check, and every planned buffer fits `TARGET_MS`.
+- `crates/concorde-resolve`: every buffer is checked against `TARGET_MS` before its commit; `tests/heads.rs` (tiny,
+  first run at `CONCORDE_GPU_MAX_MS=100`) prints each buffer's bound and pool use.
+- `crates/concorde-gpu/examples/branch_cost.rs`, `pool_cost.rs`, `step_cost.rs`: the cost model's measurements.
 
-## Status
+## Status (2026-12-12, agent "caps")
+
+| crate, path | default? | by construction now |
+| --- | --- | --- |
+| concorde-gpu primitives | in their callers' buffers | linear in `n`, device counts clamped to capacity |
+| boot pump, wake | yes | 0.1 ms per buffer; the pump now takes the GPU lock |
+| concorde-syntax deep batch | yes | 90 ms (load class), 190 ms (branchy); measured 15-17 ms |
+| concorde-syntax passes (header parse, leftover bodies) | harness, leftovers | 90 ms (load), 250 ms (branchy) at std size |
+| concorde-resolve | yes | 7.7-48 ms per buffer (load), up to 135 ms (branchy) |
+| concorde-ty | yes | 37.5-48 ms per buffer (load), 113-136 ms (branchy) |
+| concorde-codegen (GPU) | no | checked per module against `TARGET_MS` before submitting |
+| concorde-lex (GPU) | no (test harnesses) | **not bounded**: per-thread work grows with file length and identifier length |
+| concorde-expand (GPU) | no | **not bounded**: gated by `CONCORDE_GPU_UNBOUNDED=1` |
+| concorde-check (GPU) | no | **not bounded**: gated by `CONCORDE_GPU_UNBOUNDED=1` |
+
+Every default-path command buffer now has a finite worst case that does not depend on how long a thread's loops could
+run (it was seconds to astronomically long before), with measured margins over the std graph; every runaway fails its
+stage within one buffer and stops the buffers after it. What is not done: in the branchy class (the honest one for
+`syn_parse` and probably for parts of the type stage and the body walk) the larger buffers are 100-250 ms, not well
+under 100 ms; the next step is to cut caps and pools to about 4x the measured maxima (the tables above have them) and
+to split the parser's deep batch at its body passes. The GPU lexer is reachable from test harnesses without an opt-in.

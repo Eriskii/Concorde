@@ -54,6 +54,8 @@ pub struct Cx<'a> {
     pub check_ms: f64,
     /// The `#[global_allocator]` static, once looked up.
     pub global_alloc: Option<Option<u32>>,
+    /// Per fn def, whether it cannot unwind (`cannot_unwind`).
+    pub nounwind: FxMap<u32, bool>,
     /// In a phase-B shard (`shards.rs`): the roots and this shard's index. A root is only declared where it is
     /// referenced (`ext_funcs`; it is lowered from the shared queue of root blocks, by whichever shard takes it), and
     /// the merge sends references to the copy that was lowered.
@@ -150,6 +152,12 @@ impl<'a> Cx<'a> {
         self.abi_name(def) == Some("unadjusted")
     }
 
+    /// The edition of the crate that defines `def` (2024 when unknown).
+    pub fn edition_of(&self, def: u32) -> u16 {
+        let k = self.f.krate.get(def as usize).copied().unwrap_or(u32::MAX);
+        self.prov.refs.corpus.specs.get(k as usize).map_or(2024, |s| s.edition as u16)
+    }
+
     /// The ABI of fn `def`'s signature (`"Rust"`, `"C"`, ..).
     pub fn abi_name(&mut self, def: u32) -> Option<&'static str> {
         let sig = self.w.ty_of[def as usize];
@@ -159,6 +167,17 @@ impl<'a> Cx<'a> {
         let hl = self.ent(sig)[1];
         let hdr = self.list(hl)[0];
         concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied()
+    }
+
+    /// A fn that cannot unwind, as rustc's `fn_can_unwind` decides: an ABI without unwinding (`nounwind_abi`) or
+    /// `#[rustc_nounwind]`. Cached.
+    pub fn cannot_unwind(&mut self, def: u32) -> bool {
+        if let Some(&x) = self.nounwind.get(&def) {
+            return x;
+        }
+        let x = self.nounwind_abi(def) || self.item_attr(def, "rustc_nounwind");
+        self.nounwind.insert(def, x);
+        x
     }
 
     /// A fn whose ABI cannot unwind (`extern "C"` and the other foreign ABIs without `-unwind`): a panic that reaches

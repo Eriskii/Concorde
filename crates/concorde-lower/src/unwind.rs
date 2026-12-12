@@ -22,7 +22,27 @@ impl<'m> Fx<'_, '_, 'm> {
     /// A drop entry for the value at `pl` of type `ty` behind `flag`, newer than every entry made before.
     pub fn new_ent(&mut self, pl: Pl, ty: u32, flag: Slot) -> DropEnt {
         self.ent_seq += 1;
-        DropEnt { pl, ty, flag, seq: self.ent_seq }
+        let depth = self.tail_level.unwrap_or(self.scopes.len().saturating_sub(1) as u32);
+        DropEnt { pl, ty, flag, seq: self.ent_seq, depth }
+    }
+
+    /// Every live drop entry in the order an exit from all scopes drops them: deepest first (a scope's locals by its
+    /// index, a temporary by the depth its statement drops it at), newest first within a depth.
+    pub fn live_ents(&self) -> Vec<DropEnt> {
+        let mut live: Vec<(u32, DropEnt)> = self.temps.iter().chain(&self.arg_ents).map(|e| (e.depth, *e)).collect();
+        for (i, s) in self.scopes.iter().enumerate() {
+            live.extend(s.iter().map(|e| (i as u32, *e)));
+        }
+        live.sort_unstable_by_key(|(d, e)| std::cmp::Reverse((*d, e.seq)));
+        live.into_iter().map(|x| x.1).collect()
+    }
+
+    /// Drops every live entry (`live_ents` order) without removing any: a `return`.
+    pub fn drop_live(&mut self) -> R<()> {
+        for e in self.live_ents() {
+            self.drop_ent(e)?;
+        }
+        Ok(())
     }
 
     /// The landing pad of a call emitted now, in the form of `Op::b` (0: none).
@@ -36,9 +56,7 @@ impl<'m> Fx<'_, '_, 'm> {
         if self.temps.is_empty() && self.arg_ents.is_empty() && self.scopes.iter().all(|s| s.is_empty()) {
             return if self.nounwind { self.terminate_pad(true) } else { 0 };
         }
-        let mut live: Vec<DropEnt> =
-            self.temps.iter().chain(&self.arg_ents).chain(self.scopes.iter().flatten()).copied().collect();
-        live.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
+        let live = self.live_ents();
         let key: Vec<u32> = live.iter().map(|e| e.seq).collect();
         if let Some(&blk) = self.pads.get(&key) {
             return blk.0 + 1;
@@ -78,9 +96,22 @@ impl<'m> Fx<'_, '_, 'm> {
         Ok(vals)
     }
 
+    /// A part of an aggregate being built (a field of a struct literal or tuple, an array element), stored at `pl`:
+    /// when the program unwinds and it needs drop, it is a drop entry while the later parts are evaluated (rustc drops
+    /// the parts built when a later one panics). The caller truncates `arg_ents` when the aggregate is done.
+    pub fn hold_part(&mut self, pl: Pl, t: u32, last: bool) {
+        if self.unwinds && !last && self.cx.needs_drop(t) {
+            let one = self.konst(TY_I8, 1);
+            let e = self.new_ent(pl, t, one);
+            self.arg_ents.push(e);
+        }
+    }
+
     /// Runs `f` (which emits one call) with the landing pad of a call emitted now.
     pub fn with_pad<T>(&mut self, f: impl FnOnce(&mut FuncBuilder<'m>) -> T) -> T {
-        self.b.unwind = self.unwind_pad();
+        // A callee that cannot unwind needs no pad (rustc's `UnwindAction::Unreachable`).
+        let nu = std::mem::take(&mut self.callee_nounwind);
+        self.b.unwind = if nu { 0 } else { self.unwind_pad() };
         let r = f(&mut self.b);
         self.b.unwind = 0;
         r

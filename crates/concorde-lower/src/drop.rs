@@ -149,7 +149,7 @@ impl Fx<'_, '_, '_> {
             && let Some(v) = self.root_local(lhs)
             && let Some(&flag) = self.lflag.get(&v)
         {
-            return self.drop_ent(DropEnt { pl, ty, flag, seq: 0 });
+            return self.drop_ent(DropEnt { pl, ty, flag, seq: 0, depth: 0 });
         }
         if let Some((v, mut path)) = self.move_path(lhs)
             && !path.is_empty()
@@ -278,7 +278,7 @@ impl Fx<'_, '_, '_> {
             for e in ents.iter().rev() {
                 self.drop_ent(*e)?;
             }
-            self.scopes.pop();
+            self.pop_scope_quiet();
             return Ok(());
         }
         self.drop_impl(pl, t)?;
@@ -426,7 +426,7 @@ impl Fx<'_, '_, '_> {
         self.goto(head);
         self.b.place(done);
         if rest.is_some() {
-            self.scopes.pop();
+            self.pop_scope_quiet();
         }
         Ok(())
     }

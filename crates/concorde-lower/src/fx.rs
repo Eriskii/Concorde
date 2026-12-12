@@ -33,8 +33,11 @@ pub struct DropEnt {
     pub pl: Pl,
     pub ty: u32,
     pub flag: Slot,
-    /// Creation order (`Fx::new_ent`): unwinding drops the live entries newest first.
+    /// Creation order (`Fx::new_ent`).
     pub seq: u32,
+    /// For a temporary, the scope depth it is dropped at (its statement's scope; a block tail's under edition 2021 and
+    /// older: the enclosing one). Live entries are dropped deepest first, newest first within a depth (`live_ents`).
+    pub depth: u32,
 }
 
 pub struct LoopCx {
@@ -110,6 +113,15 @@ pub struct Fx<'c, 'a, 'm> {
     pub unwind_override: Option<u32>,
     /// Call arguments evaluated while the later ones are (`eval_args`): drop entries for the landing pads only.
     pub arg_ents: Vec<DropEnt>,
+    /// The edition of the crate whose body is lowered: a block's tail temporaries are dropped before its locals in
+    /// 2024, after them before (`block_expr`).
+    pub edition: u16,
+    /// While a block's tail is evaluated under edition 2021 and older, the depth its temporaries get (the enclosing
+    /// scope's); `push_scope` saves and clears it, `pop_scope` restores it.
+    pub tail_level: Option<u32>,
+    pub level_stack: Vec<Option<u32>>,
+    /// The next call's callee cannot unwind (`Cx::cannot_unwind`): it gets no landing pad (`with_pad` clears it).
+    pub callee_nounwind: bool,
     /// The fn's ABI cannot unwind (`Cx::nounwind_abi`): its landing pads end in `panic_cannot_unwind` instead of
     /// `_Unwind_Resume`, and a call without one gets that abort as its pad.
     pub nounwind: bool,
@@ -171,6 +183,10 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             pending_pads: vec![],
             unwind_override: None,
             arg_ents: vec![],
+            callee_nounwind: false,
+            edition: 2024,
+            tail_level: None,
+            level_stack: vec![],
             nounwind: false,
             terminate: [None; 2],
         }
@@ -297,16 +313,25 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     pub fn push_scope(&mut self) {
+        self.level_stack.push(self.tail_level.take());
         self.scopes.push(vec![]);
     }
 
-    /// Pops the innermost scope, dropping its locals (reverse order) on the fallthrough path.
+    /// Pops the innermost scope, dropping its locals (reverse order) on the fallthrough path. They stay entries while
+    /// they are dropped, so a panic in one drop still drops the others (each drop clears its flag first).
     pub fn pop_scope(&mut self) -> R<()> {
-        let ents = self.scopes.pop().unwrap_or_default();
+        let ents = self.scopes.last().cloned().unwrap_or_default();
         for e in ents.iter().rev() {
             self.drop_ent(*e)?;
         }
+        self.pop_scope_quiet();
         Ok(())
+    }
+
+    /// Pops the innermost scope without dropping anything.
+    pub fn pop_scope_quiet(&mut self) -> Vec<DropEnt> {
+        self.tail_level = self.level_stack.pop().flatten();
+        self.scopes.pop().unwrap_or_default()
     }
 
     /// Emits drops for the scopes above `depth` without popping them (a jump out of them).

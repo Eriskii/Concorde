@@ -131,6 +131,7 @@ impl Fx<'_, '_, '_> {
         let tb = cx.body_of(owner)?;
         let cl = tb.closures.iter().find(|c| c.node == node).cloned().ok_or("closure info")?;
         let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        fx.edition = fx.cx.edition_of(owner);
         let ret = fx.mono(cl.ret)?;
         fx.ret_ty = ret;
         let cty = fx.mono(cl.ty)?;

@@ -54,10 +54,13 @@ def main():
         src = os.path.join(HERE, pset, p)
         ref, mine = os.path.join(out, name + ".rustc"), os.path.join(out, name + ".concorde")
         flags = [] if pset in ("m3", "m4", "m5", "m6") else ["-C", "panic=abort", "-C", "link-arg=-lSystem"]
+        # A program may name its edition (`//@ edition: 2024`, as tests/ui does); both compilers get it.
+        m = re.search(r"^//@ edition: (\d+)", open(src).read(), re.M)
+        edition = m.group(1) if m else "2021"
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
-            rc, _, err = run(["rustc", "--edition", "2021"] + flags + [src, "-o", ref], 120,
+            rc, _, err = run(["rustc", "--edition", edition] + flags + [src, "-o", ref], 120,
                              dict(os.environ, RUSTC_BOOTSTRAP="1"))
             if rc == 0 or err.strip():
                 break
@@ -69,7 +72,7 @@ def main():
             fails.append((name, "rustc's build timed out")); continue
         if os.path.exists(mine): os.remove(mine)
         t = time.time()
-        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings"], 120)
+        crc, _, cerr = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition], 120)
         wall = (time.time() - t) * 1e3
         cerr = cerr.decode(errors="replace")
         if crc != 0 or not os.path.exists(mine):

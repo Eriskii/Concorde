@@ -388,6 +388,7 @@ impl Fx<'_, '_, '_> {
                     vals.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
                 }
                 let f = self.cx.func_id(self.b.m, Key::item(d, a));
+                self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(d);
                 self.emit_call(Target::Direct(f), &vals, ret)
             }
             Instance::Virtual { slot, .. } => {
@@ -678,7 +679,12 @@ impl Fx<'_, '_, '_> {
             }
             let _ = &mut args;
         }
-        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, 0);
+        // A `C-unwind` callee may unwind into this frame (a foreign exception, `_Unwind_RaiseException`): it gets a pad.
+        let pad = match self.cx.abi_name(def) {
+            Some("C-unwind" | "system-unwind") => self.unwind_pad(),
+            _ => 0,
+        };
+        self.b.op(OP_CALLEXT, TY_I64, 0, 0, imp.0, pad);
         let rtl = self.tl(ret)?;
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();

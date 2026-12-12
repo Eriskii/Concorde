@@ -296,13 +296,24 @@ impl Fb<'_, '_, '_> {
         self.make_place(st)
     }
 
+    /// `Fx::hold_part` makes a part but the last a drop entry when it needs drop and the program unwinds: the walk
+    /// stops there.
+    fn part_covered(&mut self, t: u32, last: bool) -> B<()> {
+        if self.m.personality.is_some() && !last && self.cx.needs_drop(t) {
+            return Err(bail!());
+        }
+        Ok(())
+    }
+
     fn tuple_expr(&mut self, n: u32) -> B<u32> {
         let t = self.nty(n)?;
         let l = self.tl(t)?;
         let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
         let tb = self.tb;
+        let count = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).count();
         for (i, c) in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).enumerate() {
             let v = self.expr_t(c)?;
+            self.part_covered(v.t, i + 1 == count)?;
             let off = self.field_off_static(t, 0, i as u32)?;
             let fp = self.ins(op::FIELD, &[p, off, 0], 0)?;
             let fl = self.tl(v.t)?;
@@ -328,8 +339,10 @@ impl Fb<'_, '_, '_> {
         let el = self.tl(e[1])?;
         let p = self.ins(op::OBJ, &[l.size, l.align], 32)?;
         let tb = self.tb;
+        let count = tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).count();
         for (i, c) in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).enumerate() {
             let v = self.expr_t(c)?;
+            self.part_covered(e[1], i + 1 == count)?;
             let fp = self.ins(op::FIELD, &[p, i as u32 * el.size, 0], 0)?;
             self.ins(op::STORE_V, &[fp, v.i, el.size], 32)?;
         }

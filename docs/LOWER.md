@@ -167,8 +167,10 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
 - **Aborts**: a call inside cleanup code gets the terminate pad, `core::panicking::panic_in_cleanup` ("panic in a
   destructor during cleanup", then std aborts). In a fn whose ABI cannot unwind (`extern "C"` and the other foreign
   ABIs without `-unwind`, `Cx::nounwind_abi`), the pads end in `panic_cannot_unwind` instead of resuming (rustc 1.99 runs
-  the frame's drops first), and a call without live entries gets that abort as its pad. `#[rustc_nounwind]` fns are not
-  treated so (std aborts before unwinding out of its own).
+  the frame's drops first), and a call without live entries gets that abort as its pad. `#[rustc_nounwind]` fns are
+  treated the same (`Cx::cannot_unwind`, rustc's `fn_can_unwind`), and a direct call of a fn that cannot unwind gets no
+  pad (rustc's `UnwindAction::Unreachable`). A call of a `C-unwind` import gets a pad (a foreign exception unwinds
+  through it).
 - **`catch_unwind`** (the intrinsic): `try_fn(data)` with a catching pad (`LPAD_CATCH`) that calls
   `catch_fn(data, exception)`; the result is 1 there, else 0. `std::panic::catch_unwind`, `lang_start`'s catch of `main`
   (exit status 101) and spawned threads (`join` returns `Err`) go through it.
@@ -177,7 +179,15 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
 - **Evaluated arguments** (`eval_args`): while a call's later arguments are evaluated, each earlier one that is a
   value with drop glue is a drop entry (always initialized: a constant 1 is its flag), so `take(D(1), fail())` drops
   `D(1)` and `x.with(fail())` the moved `x`, as rustc drops evaluated operands; the call takes them. Fn, method, closure,
-  fn-pointer and virtual calls; not yet the fields of a struct literal, tuple or array being built.
+  fn-pointer and virtual calls. The parts of a struct literal, tuple or array being built are held the same way
+  (`hold_part`).
+- **Drop order** (`live_ents`, 2026-12-12 round 2): entries carry the depth they are dropped at, and pads and returns
+  drop the live ones deepest first, newest first within a depth, the normal path's order. A block's tail temporaries
+  follow the defining crate's edition (`Cx::edition_of`, `block_expr`): 2024 drops them before the block's locals, 2021
+  and older after them (their depth is the enclosing scope's); the lowerer used the 2024 order for every edition, which
+  showed in programs that never panic (most code is 2021 or older; std's crates are 2024, gimli, object and others
+  older). A `return` drops the live temporaries too (`let n = f(&D(1))?` leaked `D(1)` on the error path), and a
+  scope's locals stay entries while they are dropped (a panic in one drop still drops the others).
 - **Drop glue** of a struct, tuple or closure: while its fields are dropped in order after `Drop::drop`, each is a drop
   entry behind a flag, so a panic in `Drop::drop` or in a field's drop still drops the fields after it; an array or
   slice's element loop keeps the rest (a slice behind a flag) as an entry, so a panic in an element's drop drops the
@@ -190,21 +200,24 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   so `set_hook` after a caught panic deadlocked); `[x; _]` takes its length from the type it coerces to (panic_unwind's
   `private: [ptr::null(); _]`); three checker rules (`TYPES.md` 36-38: raw pointer unsizing, lifetime bounds in body
   types, aliases of projections).
-- **The flat walk** stops at fns whose ABI cannot unwind (their calls all get pads) and at calls with an argument but
-  the last that needs drop (`eval_args`); the functions it covers have no drop entries, so no pads (`flat check` stays
+- **The flat walk** stops at fns that cannot unwind (their calls all get pads), at calls with an argument but the last
+  that needs drop (`eval_args`) and at aggregates with such a part (`hold_part`); the functions it covers have no drop entries, so no pads (`flat check` stays
   at 0 different).
-- **Tests**: `tests/m6` (`run_m6.py`: stdout, stderr without thread ids and backtrace frames, exit status), 10 of 12.
-  The two others (a panic in a destructor during unwinding, a panic out of an `extern "C"` fn) print the right lines up
-  to `stack backtrace:` and then trap: a second panic makes std print a full backtrace, and its symbolization (std's
+- **Tests**: `tests/m6` (`run_m6.py`: stdout, stderr without thread ids and backtrace frames, exit status; a program
+  can name its edition with `//@ edition: N`), 14 of 17: e01/e02 (tail temporaries under 2021 and 2024), u12 and u13
+  (arguments and aggregate parts), u15 (a foreign exception) included. The three others (a panic in a destructor during
+  unwinding, a panic out of an `extern "C"` or a `#[rustc_nounwind]` fn) print the right lines up to `stack backtrace:`
+  and then trap: a second panic makes std print a full backtrace, and its symbolization (std's
   `backtrace` with gimli, object and addr2line) still has checker and lowering failures (`object`'s `object_map`: a
   closure's return type with `?`; gimli's `read_u8_array`: `Default` for arrays; an addr2line closure capture).
 - **Cost** (std hello, interleaved medians of 9, load 9-11): lower 43.5 -> 43.7 ms, codegen 12.5 -> 14.3 ms, total
   243.7 -> 246.0 ms (load 13, with the argument entries: lower 62.3 -> 63.8, codegen 14.8 -> 16.7, total 308.3 ->
   307.7); 2,325,002 -> 2,392,315 ops (+2.9%), executable 23,567,288 -> 24,194,808 bytes (`__unwind_info` 59 KB, LSDAs
   82 KB).
-- **Not done**: `#[rustc_nounwind]` and nounwind callees (rustc drops their pads); fields of an aggregate being built
-  when a later field panics are not dropped (they are not entries); temporaries of a block's tail follow the lowerer's
-  edition-2024 order (dropped before the block's locals), unwinding or not; foreign exceptions are untested.
+- **Not done**: `if let` scrutinee temporaries follow the 2024 rescoping for every edition (2021 keeps them to the end
+  of the `if`/`else`); a tail's temporaries are dropped right after the block, before temporaries of the enclosing
+  statement made earlier than the block (rustc drops them with the statement's, in creation order); the edition is the
+  defining crate's, not the edition of the macro a tail came from.
 
 ### What is implemented (2026-12-10)
 

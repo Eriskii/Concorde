@@ -35,9 +35,9 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Phase B of lowering runs in this many shards, taken by the worker threads as they go (`CONCORDE_LOWER_SHARDS`
-/// overrides; 1 = serial). The output depends on it, so it is fixed rather than taken from the machine. 16 on 16
-/// threads: lower 47-48 ms against 58-63 for 8 shards on 8 threads (std hello, docs/SPEED.md).
+/// Phase B of lowering runs in at most this many shards, one per thread (`CONCORDE_LOWER_SHARDS` overrides; 1 =
+/// serial, a different path). The output does not depend on it (nor on the thread count): the merge places everything
+/// by key (docs/LOWER.md).
 const LOWER_SHARDS: usize = 16;
 
 /// Chunk sizes of the type checker's waves (nodes, bodies). A body's results do not depend on the other bodies of its
@@ -472,12 +472,12 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
         let mx = ls.shard_ms.iter().copied().fold(0.0, f64::max);
         let mean = ls.shard_ms.iter().sum::<f64>() / ls.shard_ms.len().max(1) as f64;
         sc.notes.push(format!(
-            "lowering: {shards} shards on {} threads, {} rounds (instances dealt: {}); shard time largest {mx:.1} ms, \
-             mean {mean:.1} ms; {} functions lowered by more than one shard (kept once)",
-            cfg.threads.min(shards),
-            ls.rounds.len(),
-            ls.rounds.iter().map(|r| r.0.to_string()).collect::<Vec<_>>().join(" "),
-            ls.shared
+            "lowering: {} shards on as many threads, no rounds: {} instances claimed, {} claims and {} root blocks taken \
+             from another shard; time lowering per shard largest {mx:.1} ms, mean {mean:.1} ms",
+            ls.shard_ms.len(),
+            ls.claims[0],
+            ls.claims[1],
+            ls.claims[2]
         ));
     }
     for (k, v) in &ls.stages {

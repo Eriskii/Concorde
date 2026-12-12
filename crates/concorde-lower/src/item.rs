@@ -26,6 +26,7 @@ impl Cx<'_> {
         }
         let tl = self.tl(t)?;
         let o = m.add_data(&vec![0u8; tl.size.max(1) as usize], tl.align.max(8) as usize);
+        self.log_item(o, tl.size.max(1) as usize, tl.align.max(8) as usize, crate::merge::ik::STATIC, def);
         self.statics.insert(def, o);
         self.static_list.push((def, o, t));
         self.log_static(def);

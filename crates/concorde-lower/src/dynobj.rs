@@ -95,6 +95,7 @@ impl Cx<'_> {
         bytes[8..16].copy_from_slice(&(tl.size as u64).to_le_bytes());
         bytes[16..24].copy_from_slice(&(tl.align as u64).to_le_bytes());
         let off = m.add_data(&bytes, 8);
+        self.log_item(off, bytes.len(), 8, crate::merge::ik::CONTENT, 0);
         self.vtable_making();
         if self.needs_drop(t) {
             let f = self.func_id(m, Key { kind: kind::DROP, def: t, args: vec![] });

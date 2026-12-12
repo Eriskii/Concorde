@@ -34,29 +34,37 @@ before lowering starts (`concorde-check`'s `exec::run_typed`); lowering reads th
    `main` reaches) are initialized before `main`, in the order they were first referenced. Serially
    (`CONCORDE_LOWER_SHARDS=1`) this is phase A, a worklist walk from the entry, before phase B lowers every other root
    and the instances they need.
-2. **Everything, once, in rounds** (`concorde-lower/src/shards.rs`, `Opts::shards` = 16 in the driver): every
-   non-generic fn, assoc fn, const and static initializer of every crate the program links is a root, and the
-   generic instances, closures, drop glue and shims they need are lowered too, each function exactly once. Each shard
-   copies the starting state (`main` and the `#[panic_handler]` declared, nothing lowered: instance table, interner;
-   the ADT table is shared) and the module. A round is one task per shard, taken by whichever thread is free (the
-   largest expected first); a shard's state moves with its task, so the thread count changes nothing but timing.
-   Round 0: the roots, cut into blocks of 64 consecutive roots dealt to the shards by typed-node weight, and the
-   starting worklist (shard 0). A root another shard owns is only declared;
-   so is every instance a shard is the first in its shard to need: it asks for it (`Cx::deferred`). Between rounds the
-   driver's thread collects every shard's asks by canonical key (`canon.rs`: interner ids of the shared prefix as they
-   are, what a shard added spelled out field by field, hashed in the shard), keeps the instances no earlier round
-   dealt, and deals them largest first, each to the least loaded shard that asked for it unless that one is 25% of
-   the round's mean load above the least loaded shard (`SLACK`; a shard that asked lowered the caller, so its caches
-   are warm). A shard dealt an instance another shard asked for reads the key back into its own interner
-   (`canon::decanon`). Once a round has fewer than 1,000 new asks (`FREE_BELOW`), it is the last, free one: each shard
-   lowers its new asks and everything they need itself, except what the ledger says an earlier round dealt, and the
-   merge keeps one copy of an instance two shards lowered there (by canonical key; 585 for std hello). An instance
-   without a canonical form (rare kinds) is lowered by the shard that asked, at once. Std hello: round 0 (39.7k roots),
-   then 5,140, 3,497, 2,547, 1,867, 1,508, 1,181, 990 instances, then the free round (959 asks). `merge.rs` lays the shards' modules out after
-   the base in shard order, each function in the order its ops are (a function of the base a shard lowered keeps its
-   id), and sends every reference to a function a shard only declared to the copy of the shard that lowered it (the
-   driver's ledger of dealt instances, and the roots' owners). The output depends on the shard count only, never on
-   timing or the thread count.
+2. **Everything, once, without rounds** (`concorde-lower/src/shards.rs`, `shards/claim.rs`, `Opts::shards` = 16 in
+   the driver, at most one per thread): every non-generic fn, assoc fn, const and static initializer of every crate the
+   program links is a root, and the generic instances, closures, drop glue and shims they need are lowered too, each
+   function exactly once. Each shard copies the starting state (`main` and the `#[panic_handler]` declared, nothing
+   lowered: instance table, interner; the ADT table is shared) and the module, and runs on a thread of its own until
+   no work is left anywhere. The roots are cut into blocks of 64 consecutive roots dealt to the shards by typed-node
+   weight, queued on each shard in blocks of 16 (shard 0 also takes the starting worklist). A root is only declared
+   where it is referenced; it is lowered from its block. An instance is claimed by the first shard to need it, in a
+   set all shards share, keyed by canonical form (`canon.rs`: interner ids of the shared prefix as they are, what a
+   shard added spelled out field by field); the claiming shard queues it on its own deque and every other shard only
+   declares it. A shard takes its own claims last first (it lowered their callers last: its caches are warm), then its
+   next root block; with none left it takes another shard's last root block, else another's oldest claim, reading the
+   key back into its own interner (`canon::decanon`). Nothing waits for a round to end: an idle shard sleeps until work
+   is queued, and the work ends when no shard works and nothing is queued (a count of tokens, `claim.rs`). Std hello:
+   21.7k instances claimed, about 700 claims and 300 root blocks taken from another shard, no function lowered twice
+   (the rounds before lowered 730 twice). An instance without a canonical form is lowered by each shard that needs it
+   (none in std since `FnOnce` shims have forms).
+
+   Which shard lowered what depends on timing, so `merge.rs` places everything by what it is: the base's functions
+   keep their ids, then the roots the shards lowered in the roots' order, then the claimed instances in the order of
+   their canonical forms (kind and def first; ordered beside the work by the thread that waits for it,
+   `ClaimOrder`), each function's ops and blocks in that order, copied and rewritten on one thread per shard. Every
+   shard logs the data items it makes (`Cx::items`, `merge_data.rs`): rodata strings and immutable data items
+   (`Location`s, vtables) are kept once per content (relocation targets in merged terms) and laid out by a hash of
+   their content, statics once per def in def order, promoted constants by the function that made them and their
+   place in it; imports by name. The data is laid out while the ops are copied; then each copy thread points its
+   functions' data addresses at it. The output is the same for any shard count above one and any thread count, on
+   every run (std hello's executable is identical for 2, 3, 5, 7, 16 and 32 shards and 4, 9 and 16 threads); against
+   the rounds it replaces, every function's ops are the same (61,538 functions, op codes, types and flags compared by
+   name), in a different order, and the images are smaller (rodata 285 -> 168 KB, data 349 -> 247 KB, 11,803 -> 8,721
+   relocations: the shards' copies are merged).
 
    What `main` reaches then comes from replaying the shards' logs (`refs.rs`): each shard records, per function it
    lowers, every `func_id` call (hit or miss), every static it addresses and every vtable it uses (a vtable's functions
@@ -591,11 +599,12 @@ Steps 1 and 2 of the order of work, in this form (`concorde-lower/src/flat/`):
   largest: 209; 206 instructions, 810 words), and a batch is cut so its worst case (`safety::worst_ms`, 1.4 us a step)
   stays under 25 ms. Measured: 1,024 threads of 8,192 instructions in 14.5-20 ms wall, an empty pool stops them in
   8.5-12.6 ms. One kernel (`fl_run`) does both passes; the library compiles cold in 0.40 s.
-- **The rounds** (`emit.rs`): each shard seals what it walked at the end of a round; a thread of its own emits it while
-  the next round runs, into one output for the build whose op indices and block ids continue from batch to batch; the
-  merge copies a flat function from there (`FnRec::flat`) where the lowerer would have put it. For the GPU, rounds are
-  gathered into batches of at least 4,096 functions (a command buffer's round trips cost 1-3 ms under contention) and
-  what is left at the end goes through the twin.
+- **Emission** (`emit.rs`): each shard seals what it walked once its work is done (until 2026-12-12: at the end of
+  each round, emitted while the next ran); a thread of its own emits it into one output for the build whose op indices
+  and block ids continue from batch to batch; the merge copies a flat function from there (`FnRec::flat`) to the place
+  the lowerer's copy would have. For the GPU, shards are gathered into batches of at least 4,096 functions (a command
+  buffer's round trips cost 1-3 ms under contention) and what is left at the end goes through the twin. `twin` gives
+  the same executable as the lowerer alone.
 - **Modes**: `check` lowers everything with the lowerer and compares the twin's ops for each function the walk covers
   (`CONCORDE_FLAT_CHECK_LOG`); `twin`; `gpu`; `gpucheck` (both, compared batch by batch). `CONCORDE_FLAT_TIME=1` prints
   the walk's and the lowerer's time, the maxima, the batches and where walks stopped.

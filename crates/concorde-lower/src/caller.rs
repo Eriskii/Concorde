@@ -158,6 +158,7 @@ impl Cx<'_> {
         text.push(0);
         let s = self.rodata(m, &text);
         let off = m.add_data(&bytes, 8);
+        self.log_item(off, bytes.len(), 8, crate::merge::ik::CONTENT, 0);
         m.add_reloc(off + fo as u32, RelocTarget::Rodata(s), 0);
         self.locs.insert(key, off);
         Ok(off)

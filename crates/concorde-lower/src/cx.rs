@@ -66,6 +66,10 @@ pub struct Cx<'a> {
     pub refs: Option<Box<crate::refs::Refs>>,
     /// Scratch modules and stacks for const evaluation, and which anonymous consts are generic (`ceval.rs`).
     pub ceval: crate::ceval::Scratch,
+    /// The data items made in the module, in order (`merge_data.rs`), and the function being lowered (`u32::MAX`:
+    /// none), which owns the promoted constants made meanwhile.
+    pub items: Vec<crate::merge::Item>,
+    pub cur_fn: u32,
 }
 
 impl<'a> Cx<'a> {
@@ -220,13 +224,20 @@ impl<'a> Cx<'a> {
         g
     }
 
-    /// Interns a byte string in rodata (not NUL-terminated), returning its offset.
+    /// Interns a byte string in rodata (not NUL-terminated), returning its offset. (An empty one takes a byte: every
+    /// item has a place of its own, `merge_data.rs`.)
     pub fn rodata(&mut self, m: &mut ModuleBuf, bytes: &[u8]) -> u32 {
         if let Some(&o) = self.strs.get(bytes) {
             return o;
         }
-        let o = m.add_rodata(bytes, 1);
+        let o = m.add_rodata(if bytes.is_empty() { &[0] } else { bytes }, 1);
+        self.log_item(o, bytes.len().max(1), 1, crate::merge::ik::RO, 0);
         self.strs.insert(bytes.to_vec(), o);
         o
+    }
+
+    /// Logs a data item just made (`items`).
+    pub fn log_item(&mut self, off: u32, len: usize, align: usize, kind: u8, who: u32) {
+        self.items.push(crate::merge::Item { off, len: len as u32, align: align as u32, kind, who });
     }
 }

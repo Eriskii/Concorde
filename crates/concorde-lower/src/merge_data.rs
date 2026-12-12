@@ -1,0 +1,387 @@
+//! The merged module's data, laid out by what each item is rather than by which shard made it (`merge.rs`).
+//!
+//! Every byte a shard adds to its rodata or data image belongs to an item it logged when it made it (`Cx::items`):
+//! a byte string in rodata (`Cx::rodata`), an immutable data item (a `Location`, a vtable), a static's room, or a
+//! promoted constant's room (written by the function that made it). Shards make their own copies of what they share,
+//! so the merge keeps one of each: rodata strings and immutable items by content (their relocations' targets in merged
+//! terms), statics by def, promoted constants by the function that made them and their place in it. Each kind is laid
+//! out after the base in a fixed order (strings by a hash of their bytes, then their bytes; statics by def; immutable
+//! items by a hash of their content, then their content; promoted constants by function, then place), so the images do
+//! not depend on which shard made what. Imports are merged by name, new ones in name order. Relocations follow their
+//! items, in offset order.
+
+use crate::merge::{Appendix, Base, Shift};
+use concorde_codegen::ir::{FuncId, ModuleBuf, Reloc, RelocTarget};
+use concorde_ty::solve_cpu::tcx::FxMap;
+use std::cmp::Ordering;
+
+/// An item a shard added to its rodata (`ik::RO`) or data image: where, how long, its alignment and what it is
+/// (`who`: the def of a static, the shard's id of the function that made a promoted constant).
+#[derive(Clone, Copy, Debug)]
+pub struct Item {
+    pub off: u32,
+    pub len: u32,
+    pub align: u32,
+    pub kind: u8,
+    pub who: u32,
+}
+
+/// Item kinds.
+pub mod ik {
+    /// A byte string in rodata.
+    pub const RO: u8 = 0;
+    /// An immutable data item (a `Location`, a vtable): kept once per content.
+    pub const CONTENT: u8 = 1;
+    /// A static's room (`who` = its def).
+    pub const STATIC: u8 = 2;
+    /// A promoted constant's room (`who` = the function that made it).
+    pub const OWNED: u8 = 3;
+}
+
+/// One shard's items of one image: shard offset, length and merged offset of each (by shard offset).
+pub type Spots = Vec<(u32, u32, u32)>;
+
+/// Where one shard's items went, per image.
+#[derive(Default)]
+pub struct Maps {
+    ro: Spots,
+    data: Spots,
+}
+
+/// The merged offset of shard offset `o` in an image whose base part is `base` bytes (`u32::MAX`: in no item).
+fn find(items: &[(u32, u32, u32)], base: usize, o: u32) -> u32 {
+    if (o as usize) < base {
+        return o;
+    }
+    let i = items.partition_point(|it| it.0 <= o);
+    match i.checked_sub(1).map(|i| items[i]) {
+        Some((off, len, to)) if o < off + len => to + (o - off),
+        _ => u32::MAX,
+    }
+}
+
+impl Maps {
+    pub fn ro(&self, base: &Base, o: u32) -> u32 {
+        find(&self.ro, base.rodata, o)
+    }
+    pub fn data(&self, base: &Base, o: u32) -> u32 {
+        find(&self.data, base.data, o)
+    }
+}
+
+/// A relocation target in merged terms: kind (0 function, 1 rodata, 2 data), id or offset.
+type Target = (u8, u32);
+
+fn untarget((k, x): Target) -> RelocTarget {
+    match k {
+        0 => RelocTarget::Func(FuncId(x)),
+        1 => RelocTarget::Rodata(x),
+        _ => RelocTarget::Data(x),
+    }
+}
+
+/// A relocation in an item: offset in the item, merged target, addend.
+type Rel = (u32, Target, u32);
+
+/// An immutable data item's content: alignment, bytes, relocations in merged terms.
+type Content<'a> = (u32, &'a [u8], &'a [Rel]);
+
+/// A key hashed once, ahead: its hash, then what it is compared by.
+#[derive(Clone, Copy)]
+struct Pre<K>(u64, K);
+
+impl<K: PartialEq> PartialEq for Pre<K> {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0 && self.1 == o.1
+    }
+}
+
+impl<K: Eq> Eq for Pre<K> {}
+
+impl<K> std::hash::Hash for Pre<K> {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.0)
+    }
+}
+
+/// What the merge needs of a shard's items, worked out on the shard's thread (`prepare`): per item, a hash of what it
+/// is that is the same on every run and in every shard (a string's bytes; a data item's bytes and the places, kinds and
+/// addends of its relocations) and its relocations (a range of `relocs`, the shard's relocations past the base by
+/// place).
+#[derive(Default)]
+pub struct Prep {
+    hash: Vec<u64>,
+    rels: Vec<(u32, u32)>,
+    relocs: Vec<Reloc>,
+}
+
+/// `Prep` for the items `items` of the shard module `m`.
+pub fn prepare(m: &ModuleBuf, base: &Base, items: &[Item]) -> Result<Prep, String> {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut relocs = m.relocs[base.relocs..].to_vec();
+    if !relocs.is_sorted_by_key(|r| r.at) {
+        relocs.sort_by_key(|r| r.at);
+    }
+    let (mut hash, mut rels) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
+    let (mut k, mut last) = (0, 0);
+    for it in items {
+        let mut h = std::hash::BuildHasherDefault::<concorde_ty::solve_cpu::tcx::Fx>::default().build_hasher();
+        it.kind.hash(&mut h);
+        it.align.hash(&mut h);
+        let img = if it.kind == ik::RO { &m.rodata } else { &m.data };
+        let bytes =
+            img.get(it.off as usize..(it.off + it.len) as usize).ok_or("lowering shards: an item out of its image")?;
+        bytes.hash(&mut h);
+        let lo = k;
+        if it.kind != ik::RO {
+            if it.off < last {
+                return Err("lowering shards: a shard's data items are out of order".into());
+            }
+            last = it.off + it.len;
+            if relocs.get(k).is_some_and(|r| r.at < it.off) {
+                return Err("lowering shards: a relocation outside every data item".into());
+            }
+            while relocs.get(k).is_some_and(|r| r.at < it.off + it.len) {
+                let r = &relocs[k];
+                let kind = match r.target {
+                    RelocTarget::Func(_) => 0u8,
+                    RelocTarget::Rodata(_) => 1,
+                    RelocTarget::Data(_) => 2,
+                };
+                (r.at - it.off, kind, r.addend).hash(&mut h);
+                k += 1;
+            }
+        }
+        hash.push(h.finish());
+        rels.push((lo as u32, k as u32));
+    }
+    if k != relocs.len() {
+        return Err("lowering shards: a relocation outside every data item".into());
+    }
+    Ok(Prep { hash, rels, relocs })
+}
+
+/// The shards' rodata strings laid out after the base in `out` (which holds the base), one copy of each; returns, per
+/// shard, its strings' offsets, lengths and merged offsets. Needs nothing of the functions' layout.
+pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, String> {
+    let n: usize = shards.iter().map(|sh| sh.items.len()).sum();
+    let mut ids: FxMap<Pre<(u32, &[u8])>, u32> = FxMap::with_capacity_and_hasher(n, Default::default());
+    let mut uniq: Vec<(u64, u32, &[u8])> = vec![];
+    let mut of: Vec<Vec<u32>> = vec![];
+    for sh in shards {
+        let mut v = vec![];
+        for (it, &h) in sh.items.iter().zip(&sh.prep.hash).filter(|(it, _)| it.kind == ik::RO) {
+            let bytes = &sh.m.rodata[it.off as usize..(it.off + it.len) as usize];
+            let next = uniq.len() as u32;
+            let id = *ids.entry(Pre(h, (it.align, bytes))).or_insert_with(|| {
+                uniq.push((h, it.align, bytes));
+                next
+            });
+            v.push(id);
+        }
+        of.push(v);
+    }
+    let mut order: Vec<u32> = (0..uniq.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| uniq[a as usize].cmp(&uniq[b as usize]));
+    let mut at = vec![0u32; uniq.len()];
+    for &u in &order {
+        let (_, align, bytes) = uniq[u as usize];
+        while !out.rodata.len().is_multiple_of(align.max(1) as usize) {
+            out.rodata.push(0);
+        }
+        at[u as usize] = out.rodata.len() as u32;
+        out.rodata.extend_from_slice(bytes);
+    }
+    Ok(shards
+        .iter()
+        .zip(&of)
+        .map(|(sh, ids)| {
+            let mut v: Spots = sh
+                .items
+                .iter()
+                .filter(|it| it.kind == ik::RO)
+                .zip(ids)
+                .map(|(it, &u)| (it.off, it.len, at[u as usize]))
+                .collect();
+            if !v.is_sorted_by_key(|x| x.0) {
+                v.sort_unstable_by_key(|x| x.0);
+            }
+            v
+        })
+        .collect())
+}
+
+/// One of the distinct data items: its kind (0 static, 1 immutable, 2 promoted constant), the key it is ordered by
+/// (def; content hash; merged function and place), and the shard and index of the copy placed.
+struct Uniq {
+    kind: u8,
+    key: (u64, u32),
+    at: (u32, u32),
+}
+
+/// Lays out the shards' data and relocations after the base in `data` and `relocs` (which hold the base's); `ro` is
+/// where each shard's rodata strings went (`rodata`). Returns where each shard's items went and the merged offset of
+/// each static the shards gave room to.
+pub fn layout(
+    data: &mut Vec<u8>,
+    relocs: &mut Vec<Reloc>,
+    base: &Base,
+    shards: &[Appendix],
+    shifts: &[Shift],
+    ro: Vec<Spots>,
+) -> Result<(Vec<Maps>, FxMap<u32, u32>), String> {
+    let mut maps: Vec<Maps> = ro.into_iter().map(|ro| Maps { ro, ..Default::default() }).collect();
+    // Each shard's data items (with their hash and relocations) and the relocations in merged terms.
+    type Ditem = (Item, u64, (u32, u32));
+    let mut dsets: Vec<(Vec<Ditem>, Vec<Rel>)> = vec![];
+    for ((sh, sf), mp) in shards.iter().zip(shifts).zip(&maps) {
+        let items: Vec<Ditem> = sh
+            .items
+            .iter()
+            .zip(&sh.prep.hash)
+            .zip(&sh.prep.rels)
+            .filter(|((it, _), _)| it.kind != ik::RO)
+            .map(|((it, &h), &r)| (*it, h, r))
+            .collect();
+        let mut rel: Vec<Rel> = Vec::with_capacity(sh.prep.relocs.len());
+        for (it, _, (lo, hi)) in &items {
+            for r in &sh.prep.relocs[*lo as usize..*hi as usize] {
+                let t = match r.target {
+                    RelocTarget::Func(f) => (0, sf.func(f.0)),
+                    RelocTarget::Rodata(o) => (1, mp.ro(base, o)),
+                    RelocTarget::Data(o) if (o as usize) < base.data => (2, o),
+                    RelocTarget::Data(_) => {
+                        return Err("lowering shards: a data item points at another new one".into());
+                    }
+                };
+                if t.1 == u32::MAX {
+                    return Err("lowering shards: a relocation's target is in no item".into());
+                }
+                rel.push((r.at - it.off, t, r.addend));
+            }
+        }
+        dsets.push((items, rel));
+    }
+    let bytes_of = |s: usize, it: &Item| &shards[s].m.data[it.off as usize..(it.off + it.len) as usize];
+    // (The data items' relocations are consecutive and in item order: `rel` starts at the first one's.)
+    let rels_of = |s: usize, r: (u32, u32)| {
+        let lo = dsets[s].0.first().map_or(0, |x| x.2.0);
+        &dsets[s].1[(r.0 - lo) as usize..(r.1 - lo) as usize]
+    };
+    // One of each: statics by def, immutable items by content, promoted constants (each its own).
+    let n: usize = dsets.iter().map(|d| d.0.len()).sum();
+    let mut uniq: Vec<Uniq> = vec![];
+    let mut static_ids: FxMap<u32, u32> = FxMap::default();
+    let mut content_ids: FxMap<Pre<Content>, u32> = FxMap::with_capacity_and_hasher(n, Default::default());
+    let mut ids: Vec<Vec<u32>> = vec![];
+    for (s, (items, _)) in dsets.iter().enumerate() {
+        let mut v = Vec::with_capacity(items.len());
+        let mut place: FxMap<u32, u32> = FxMap::default();
+        for (i, &(it, h, r)) in items.iter().enumerate() {
+            let next = uniq.len() as u32;
+            let at = (s as u32, i as u32);
+            let id = match it.kind {
+                ik::STATIC => *static_ids.entry(it.who).or_insert_with(|| {
+                    uniq.push(Uniq { kind: 0, key: (it.who as u64, 0), at });
+                    next
+                }),
+                ik::CONTENT => {
+                    let k = Pre(h, (it.align, bytes_of(s, &it), rels_of(s, r)));
+                    *content_ids.entry(k).or_insert_with(|| {
+                        uniq.push(Uniq { kind: 1, key: (h, 0), at });
+                        next
+                    })
+                }
+                ik::OWNED => {
+                    let p = place.entry(it.who).or_default();
+                    uniq.push(Uniq { kind: 2, key: (shifts[s].func(it.who) as u64, *p), at });
+                    *p += 1;
+                    next
+                }
+                _ => return Err("lowering shards: an unknown data item".into()),
+            };
+            v.push(id);
+        }
+        ids.push(v);
+    }
+    let content = |u: &Uniq| {
+        let (s, i) = (u.at.0 as usize, u.at.1 as usize);
+        let (it, _, r) = &dsets[s].0[i];
+        (bytes_of(s, it), it.align, rels_of(s, *r))
+    };
+    let mut order: Vec<u32> = (0..uniq.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (x, y) = (&uniq[a as usize], &uniq[b as usize]);
+        x.kind
+            .cmp(&y.kind)
+            .then(x.key.cmp(&y.key))
+            .then_with(|| if x.kind == 1 { content(x).cmp(&content(y)) } else { Ordering::Equal })
+    });
+    if order.windows(2).any(|w| {
+        let (x, y) = (&uniq[w[0] as usize], &uniq[w[1] as usize]);
+        x.kind == 2 && y.kind == 2 && x.key == y.key
+    }) {
+        return Err("lowering shards: two shards made the same promoted constant".into());
+    }
+    // Placed in that order, each with its relocations.
+    let mut off = vec![0u32; uniq.len()];
+    let mut new_relocs: Vec<Reloc> = vec![];
+    let mut statics: FxMap<u32, u32> = FxMap::default();
+    for &u in &order {
+        let x = &uniq[u as usize];
+        let (s, i) = (x.at.0 as usize, x.at.1 as usize);
+        let (it, _, r) = &dsets[s].0[i];
+        while !data.len().is_multiple_of(it.align.max(1) as usize) {
+            data.push(0);
+        }
+        let o = data.len() as u32;
+        data.extend_from_slice(bytes_of(s, it));
+        for &(r, t, a) in rels_of(s, *r) {
+            new_relocs.push(Reloc { at: o + r, target: untarget(t), addend: a });
+        }
+        if x.kind == 0 {
+            statics.insert(x.key.0 as u32, o);
+        }
+        off[u as usize] = o;
+    }
+    for ((mp, (items, _)), v) in maps.iter_mut().zip(&dsets).zip(&ids) {
+        mp.data = items.iter().zip(v).map(|(it, &u)| (it.0.off, it.0.len, off[u as usize])).collect();
+    }
+    new_relocs.sort_unstable_by_key(|r| r.at);
+    relocs.extend(new_relocs);
+    Ok((maps, statics))
+}
+
+/// The shards' imports merged by name into `imports` (the base's), new ones in name order; returns the merged id of
+/// each shard's imports.
+pub fn imports(imports: &mut Vec<String>, base: &Base, shards: &[Appendix]) -> Vec<Vec<u32>> {
+    let mut names: Vec<&str> =
+        shards.iter().flat_map(|sh| sh.m.imports[base.imports..].iter().map(|s| s.as_str())).collect();
+    names.sort_unstable();
+    names.dedup();
+    let known: FxMap<&str, u32> = imports.iter().enumerate().map(|(i, n)| (n.as_str(), i as u32)).collect();
+    let mut ids: FxMap<&str, u32> = FxMap::default();
+    let mut added = vec![];
+    for n in names {
+        let id = match known.get(n) {
+            Some(&i) => i,
+            None => {
+                added.push(n.to_string());
+                (imports.len() + added.len() - 1) as u32
+            }
+        };
+        ids.insert(n, id);
+    }
+    let maps = shards
+        .iter()
+        .map(|sh| {
+            sh.m.imports
+                .iter()
+                .enumerate()
+                .map(|(i, n)| if i < base.imports { i as u32 } else { ids[n.as_str()] })
+                .collect()
+        })
+        .collect();
+    imports.extend(added);
+    maps
+}

@@ -206,7 +206,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     pub fn begin_body(&mut self) {
         if let Some(name) = TRACE_NAME.take() {
             let msg = format!("> {name}\n");
-            let off = self.b.m.add_rodata(msg.as_bytes(), 1);
+            let off = self.cx.rodata(self.b.m, msg.as_bytes());
             let imp = self.b.m.import("_write");
             let fd = self.b.konst_new(TY_I64, 2);
             let p = self.b.slot(TY_PTR);

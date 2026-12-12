@@ -142,6 +142,11 @@ impl Backend {
         let t = Instant::now();
         let img = build_image(m, &ident);
         tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
+        if !img.unwind_recs.is_empty() {
+            return Err(
+                "codegen: unwind tables (a module with a personality) are built by the CPU back end only".into()
+            );
+        }
 
         // Worst-case file size: text bound + every segment/alignment slack + a signature for that many pages.
         let pre = img.text_off as u64

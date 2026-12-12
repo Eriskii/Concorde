@@ -13,6 +13,8 @@ pub struct FuncBuilder<'m> {
     out_args: u32,
     /// A pool low in the frame for narrow slots and overflow pairs (`reserve_small`): `(next, end)`.
     small: (u32, u32),
+    /// The landing pad `call` and `call_ind` give their op (`Op::b`: block + 1, `LPAD_CATCH`; 0 for none).
+    pub unwind: u32,
 }
 
 fn tysize(ty: u8) -> u32 {
@@ -25,7 +27,15 @@ impl<'m> FuncBuilder<'m> {
         let prologue = m.n_ops;
         m.func_first_op.as_mut_slice()[id.0 as usize] = prologue as u32;
         m.push(Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 });
-        FuncBuilder { m, id, frame: (out_args + 15) & !15, prologue, out_args: (out_args + 15) & !15, small: (0, 0) }
+        FuncBuilder {
+            m,
+            id,
+            frame: (out_args + 15) & !15,
+            prologue,
+            out_args: (out_args + 15) & !15,
+            small: (0, 0),
+            unwind: 0,
+        }
     }
 
     /// Reserves `n` bytes now (low in the frame) from which later 1-, 2- and 4-byte slots and overflow pairs are
@@ -267,7 +277,7 @@ impl<'m> FuncBuilder<'m> {
     /// Internal-convention call: args in x0.., result (if any) from x0 into a new slot.
     pub fn call(&mut self, f: FuncId, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
         self.args(args);
-        self.op(OP_CALL, TY_I64, 0, 0, f.0, 0);
+        self.op(OP_CALL, TY_I64, 0, 0, f.0, self.unwind);
         ret.map(|ty| {
             let d = self.slot(ty);
             self.op(OP_RETVAL, ty, 0, d, 0, 0);
@@ -288,7 +298,7 @@ impl<'m> FuncBuilder<'m> {
 
     pub fn call_ind(&mut self, fptr: Slot, args: &[(u8, Slot)], ret: Option<u8>) -> Option<Slot> {
         self.args(args);
-        self.op(OP_CALLIND, TY_I64, 0, 0, fptr, 0);
+        self.op(OP_CALLIND, TY_I64, 0, 0, fptr, self.unwind);
         ret.map(|ty| {
             let d = self.slot(ty);
             self.op(OP_RETVAL, ty, 0, d, 0, 0);

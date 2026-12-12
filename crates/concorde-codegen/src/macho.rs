@@ -26,6 +26,16 @@ pub struct Image {
     /// input written to `L[LF_TVARS_REL]` before the emit stage).
     pub relocs: Vec<[u32; 4]>,
     pub tvars_rel: u32,
+    /// Code-offset records of the unwind tables for `cg_unwind` (`unwind::Plan::recs`); empty without a personality.
+    pub unwind_recs: Vec<[u32; 4]>,
+}
+
+/// Where the unwind tables went: after the rodata (16-aligned), `__unwind_info` then `__gcc_except_tab`.
+#[derive(Clone, Copy, Default)]
+struct UnwindSects {
+    base: u32,
+    info_len: u32,
+    lsda_len: u32,
 }
 
 struct W {
@@ -142,15 +152,17 @@ fn got_pages(m: &ModuleBuf) -> u32 {
 /// GOT entries per page: chains of binds end at page boundaries.
 const GOT_PER_PAGE: u64 = PAGE as u64 / 8;
 
-fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan) {
+fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan, u: Option<UnwindSects>) {
     let ro = !m.rodata.is_empty();
+    // `__unwind_info`, and `__gcc_except_tab` when some function has an LSDA.
+    let n_usect = u.map_or(0, |u| 1 + (u.lsda_len > 0) as u32);
     let n_dsect =
         (!m.data.is_empty()) as u32 + (d.tvars_size > 0) as u32 + (d.tdata_size > 0) as u32 + (d.tbss_size > 0) as u32;
     let got = (8 * m.imports.len()) as u64;
     let ncmds = 14u32;
     let dylib_len = 56u32;
-    let size_cmds =
-        72 * 5 + 80 * (1 + ro as u32 + (got > 0) as u32 + n_dsect) + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + 16;
+    let nsect = 1 + ro as u32 + n_usect + (got > 0) as u32 + n_dsect;
+    let size_cmds = 72 * 5 + 80 * nsect + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + 16;
     w.u32(0xFEED_FACF);
     w.u32(0x0100_000C);
     w.u32(0);
@@ -161,10 +173,19 @@ fn header(m: &ModuleBuf, w: &mut W, fixups_len: u32, d: &DataPlan) {
     w.u32(0);
     let lc_start = w.buf.len();
     segment(w, "__PAGEZERO", 0, 0, 0, [V::Fixed(0), V::Fixed(VM_BASE), V::Fixed(0), V::Fixed(0)]);
-    segment(w, "__TEXT", 1 + ro as u32, 0, 5, [V::Fixed(VM_BASE), V::Field(LF_TS), V::Fixed(0), V::Field(LF_TS)]);
+    let ntext = 1 + ro as u32 + n_usect;
+    segment(w, "__TEXT", ntext, 0, 5, [V::Fixed(VM_BASE), V::Field(LF_TS), V::Fixed(0), V::Field(LF_TS)]);
     section(w, "__text", "__TEXT", (LF_TEXT_VM, 0), Err(LF_TEXT_SECT_SIZE), Some((LF_TEXT_OFF, 0)), 2, 0x8000_0400);
     if ro {
         section(w, "__const", "__TEXT", (LF_RODATA_VM, 0), Ok(m.rodata.len() as u64), Some((LF_RO_OFF, 0)), 4, 0);
+    }
+    if let Some(u) = u {
+        let (b, n) = (u.base, u.info_len);
+        section(w, "__unwind_info", "__TEXT", (LF_RODATA_VM, b), Ok(n as u64), Some((LF_RO_OFF, b)), 2, 0);
+        if u.lsda_len > 0 {
+            let (lb, ln) = (b + n, u.lsda_len as u64);
+            section(w, "__gcc_except_tab", "__TEXT", (LF_RODATA_VM, lb), Ok(ln), Some((LF_RO_OFF, lb)), 2, 0);
+        }
     }
     segment(
         w,
@@ -372,8 +393,16 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
     wf.buf.resize(wf.buf.len() + 16, 0); // empty string table
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
 
+    // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
+    let ubase = (m.rodata.len() as u32 + 15) & !15;
+    let uplan = m.personality.map(|(_, at)| crate::unwind::plan(m, ubase, at));
+    let usects = uplan.as_ref().map(|p| UnwindSects {
+        base: ubase,
+        info_len: p.info_len,
+        lsda_len: p.bytes.len() as u32 - p.info_len,
+    });
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, &plan);
+    header(m, &mut wh, fixups_len, &plan, usects);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     wh.pad_to(4);
     patches.append(&mut wh.patches);
@@ -401,8 +430,19 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
         }
         add(&mut blob, &mut regions, &got, LF_GOT_OFF, 0);
     }
-    let ro_pad = (m.rodata.len() as u32 + 15) & !15;
-    if ro_pad > 0 {
+    let mut ro_pad = ubase;
+    let mut unwind_recs = vec![];
+    if let Some(u) = uplan {
+        ro_pad = (ubase + u.bytes.len() as u32 + 15) & !15;
+        let at = (blob.len() + ubase as usize) as u32;
+        patches.extend(u.patches.iter().map(|p| [p[0] + at, p[1], p[2], p[3]]));
+        unwind_recs = u.recs;
+        let mut b = m.rodata.clone();
+        b.resize(ubase as usize, 0);
+        b.extend_from_slice(&u.bytes);
+        b.resize(ro_pad as usize, 0);
+        add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
+    } else if ro_pad > 0 {
         let mut b = m.rodata.clone();
         b.resize(ro_pad as usize, 0);
         add(&mut blob, &mut regions, &b, LF_RO_OFF, 0);
@@ -425,5 +465,6 @@ pub fn build_image(m: &ModuleBuf, ident: &str) -> Image {
         got_size,
         relocs: plan.relocs,
         tvars_rel,
+        unwind_recs,
     }
 }

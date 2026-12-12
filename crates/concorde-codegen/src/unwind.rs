@@ -1,0 +1,270 @@
+//! Unwind tables (`IR.md`, "Unwinding"): `__TEXT,__unwind_info`, the compact unwind table libunwind reads to step
+//! through our frames, and one LSDA per function with landing pads (`__TEXT,__gcc_except_tab`, the GCC format std's
+//! `rust_eh_personality` parses).
+//!
+//! Every function has a standard frame (x29 chain, nothing callee-saved), so one `UNWIND_ARM64_MODE_FRAME` encoding
+//! describes all of them; a function with landing pads adds the LSDA flag and personality 1 (`ModuleBuf::personality`).
+//! Consecutive functions without landing pads share one entry. Both tables are built here from the ops alone, before
+//! layout, with sizes that do not depend on the code: each field that holds a code offset is a record that
+//! `cg_unwind` (twin: `apply`) fills in once the op offsets are known, and each field that holds a section offset is
+//! an image patch (`Image::patches`).
+//!
+//! LSDA of a function: `lpstart` omitted (landing pads are relative to the function's start), no type table, call
+//! sites in `uleb128` padded to a width `w` that holds any offset inside the function (from its size bound), then the
+//! action table (one record, type index 1: "catch", for the `catch_unwind` call sites). Call sites partition the
+//! function from its first call op on: a new one starts at each call op whose landing pad (`Op::b`, see
+//! `ir::LPAD_CATCH`) differs from the previous call op's, and extends to the next one's start (the last one to the
+//! function's end). Every call is covered, those without a landing pad by an entry with none (the personality then
+//! continues unwinding: `_Unwind_Resume` itself is such a call).
+
+use std::sync::Mutex;
+
+use concorde_cpu::shared_pool;
+
+use crate::cpu::par_chunks;
+use crate::ir::{LPAD_CATCH, ModuleBuf, Op, op_bound};
+use crate::opcodes::*;
+
+/// `UNWIND_ARM64_MODE_FRAME`, `UNWIND_HAS_LSDA`, personality index 1 (`UNWIND_PERSONALITY_MASK`).
+pub const ENC_FRAME: u32 = 0x0400_0000;
+pub const ENC_LSDA: u32 = 0x4000_0000;
+pub const ENC_PERSONALITY1: u32 = 0x1000_0000;
+/// Entries per regular second-level page (ld64's: a 4 KiB page of 8-byte entries after the 8-byte header).
+const PAGE_ENTRIES: usize = 511;
+const UNWIND_SECOND_LEVEL_REGULAR: u32 = 2;
+
+/// Record kinds (`Plan::recs`, `{pos, kind | width << 8, x, y}`; `off(i)` is op `i`'s word offset, the code's total
+/// for `i == n_ops`):
+/// - `R_ABS`: little-endian `u32` at `pos` = `L[LF_TEXT_OFF] + 4 * off(x)`, the image offset of op `x`;
+/// - `R_DIFF`: `4 * (off(x) - off(y))` as a `uleb128` of exactly `width` bytes.
+pub const R_ABS: u32 = 0;
+pub const R_DIFF: u32 = 1;
+
+/// The two sections, laid out at `base` (a byte offset from `L[LF_RO_OFF]`): `__unwind_info` (`info_len` bytes), then
+/// the LSDAs.
+pub struct Plan {
+    pub bytes: Vec<u8>,
+    pub info_len: u32,
+    /// Image patches (`{offset into bytes, width, field, addend}`), for section offsets.
+    pub patches: Vec<[u32; 4]>,
+    /// Code-offset records, `pos` relative to `L[LF_RO_OFF]`.
+    pub recs: Vec<[u32; 4]>,
+}
+
+/// Bytes of a `uleb128` of `v`, minimal.
+fn uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// `v` as a `uleb128` of exactly `w` bytes (continuation bits on all but the last).
+pub fn uleb_fixed(out: &mut [u8], v: u64, w: usize) {
+    for (i, b) in out[..w].iter_mut().enumerate() {
+        *b = ((v >> (7 * i)) & 0x7F) as u8 | if i + 1 < w { 0x80 } else { 0 };
+    }
+}
+
+/// The ops that call (and may have a landing pad in `b`).
+fn is_call(code: u8) -> bool {
+    matches!(code, OP_CALL | OP_CALLIND | OP_CALLEXT)
+}
+
+/// Ops per piece of the parallel scans.
+const CHUNK: usize = 1 << 15;
+
+/// The function starts (op indices of `Prologue`s, in order) and, per function, whether a call in it has a landing pad:
+/// pieces of the ops scanned in parallel, then joined in order.
+fn functions(ops: &[Op]) -> (Vec<u32>, Vec<bool>) {
+    let pieces = ops.len().div_ceil(CHUNK);
+    // Per piece: its starts, their flags, and whether a landing pad comes before its first start.
+    let out: Vec<Mutex<(Vec<u32>, Vec<bool>, bool)>> = (0..pieces).map(|_| Mutex::default()).collect();
+    par_chunks(shared_pool(), pieces, 1, &|lo, hi| {
+        for c in lo..hi {
+            let (mut st, mut fl, mut lead) = (Vec::new(), Vec::new(), false);
+            let first = c * CHUNK;
+            for (i, op) in ops[first..(first + CHUNK).min(ops.len())].iter().enumerate() {
+                if op.code == OP_PROLOGUE {
+                    st.push((first + i) as u32);
+                    fl.push(false);
+                } else if op.b != 0 && is_call(op.code) {
+                    match fl.last_mut() {
+                        Some(l) => *l = true,
+                        None => lead = true,
+                    }
+                }
+            }
+            *out[c].lock().unwrap() = (st, fl, lead);
+        }
+    });
+    let (mut starts, mut lsda) = (Vec::new(), Vec::<bool>::new());
+    for p in out {
+        let (st, fl, lead) = p.into_inner().unwrap();
+        if lead && let Some(l) = lsda.last_mut() {
+            *l = true;
+        }
+        starts.extend(st);
+        lsda.extend(fl);
+    }
+    (starts, lsda)
+}
+
+/// One function's LSDA, at offset 0 (record positions relative to it).
+fn lsda_of(ops: &[Op], blocks: &[u32], s: u32, e: u32) -> (Vec<u8>, Vec<[u32; 4]>) {
+    // Call sites: (first op, landing pad word of `Op::b`).
+    let mut sites: Vec<(u32, u32)> = Vec::new();
+    let mut bound = 0u64;
+    for i in s..e {
+        let op = &ops[i as usize];
+        bound += op_bound(op) as u64;
+        if is_call(op.code) && sites.last().is_none_or(|x| x.1 != op.b) {
+            sites.push((i, op.b));
+        }
+    }
+    let bits = 64 - (4 * bound).max(1).leading_zeros();
+    let w = bits.div_ceil(7).max(1) as usize;
+    let catch = sites.iter().any(|x| x.1 & LPAD_CATCH != 0);
+    let mut lsda = vec![0xFF, 0xFF, 0x01];
+    let mut recs = Vec::with_capacity(3 * sites.len());
+    uleb(&mut lsda, (sites.len() * (3 * w + 1)) as u64);
+    for (k, &(op0, v)) in sites.iter().enumerate() {
+        let end = sites.get(k + 1).map_or(e, |x| x.0);
+        let pos = lsda.len();
+        lsda.resize(pos + 3 * w + 1, 0);
+        let width = (w as u32) << 8;
+        recs.push([pos as u32, R_DIFF | width, op0, s]);
+        recs.push([(pos + w) as u32, R_DIFF | width, end, op0]);
+        let pad = v & !LPAD_CATCH;
+        if pad != 0 {
+            recs.push([(pos + 2 * w) as u32, R_DIFF | width, blocks[pad as usize - 1], s]);
+        } else {
+            uleb_fixed(&mut lsda[pos + 2 * w..], 0, w);
+        }
+        lsda[pos + 3 * w] = (pad != 0 && v & LPAD_CATCH != 0) as u8;
+    }
+    if catch {
+        lsda.extend_from_slice(&[0x01, 0x00]);
+    }
+    (lsda, recs)
+}
+
+/// Builds the tables for `m` (which has a personality: `pers_at`, the data offset of the pointer to it).
+pub fn plan(m: &ModuleBuf, base: u32, pers_at: u32) -> Plan {
+    let ops = m.ops();
+    let n = ops.len() as u32;
+    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let (starts, has) = functions(ops);
+    let end_of = |i: usize| starts.get(i + 1).copied().unwrap_or(n);
+
+    // Second-level entries: (first op, encoding); runs of functions without an LSDA share one.
+    let mut ents: Vec<(u32, u32)> = Vec::new();
+    for (i, &s) in starts.iter().enumerate() {
+        if has[i] {
+            ents.push((s, ENC_FRAME | ENC_LSDA | ENC_PERSONALITY1));
+        } else if ents.last().is_none_or(|e| e.1 != ENC_FRAME) {
+            ents.push((s, ENC_FRAME));
+        }
+    }
+    let lsda_funcs: Vec<usize> = (0..starts.len()).filter(|&i| has[i]).collect();
+    let n_pages = ents.len().div_ceil(PAGE_ENTRIES);
+
+    // __unwind_info: header, personalities, first-level index (+ sentinel), LSDA index, pages.
+    let pers_off = 28u32;
+    let index_off = pers_off + 4;
+    let lsda_index_off = index_off + 12 * (n_pages as u32 + 1);
+    let pages_off = lsda_index_off + 8 * lsda_funcs.len() as u32;
+    let mut page_offs = Vec::with_capacity(n_pages);
+    let mut info_len = pages_off;
+    for p in 0..n_pages {
+        page_offs.push(info_len);
+        let cnt = (ents.len() - p * PAGE_ENTRIES).min(PAGE_ENTRIES) as u32;
+        info_len += 8 + 8 * cnt;
+    }
+
+    // The LSDAs, after the info: built in parallel, then laid out in order.
+    let built: Vec<Mutex<(Vec<u8>, Vec<[u32; 4]>)>> = lsda_funcs.iter().map(|_| Mutex::default()).collect();
+    par_chunks(shared_pool(), lsda_funcs.len(), 64, &|lo, hi| {
+        for k in lo..hi {
+            let fi = lsda_funcs[k];
+            *built[k].lock().unwrap() = lsda_of(ops, blocks, starts[fi], end_of(fi));
+        }
+    });
+    let mut lsda = Vec::new();
+    let mut lsda_at = Vec::with_capacity(lsda_funcs.len());
+    let mut recs = Vec::new();
+    for x in built {
+        let (bytes, rs) = x.into_inner().unwrap();
+        let at = lsda.len() as u32;
+        lsda_at.push(at);
+        recs.extend(rs.into_iter().map(|r| [base + info_len + at + r[0], r[1], r[2], r[3]]));
+        lsda.extend_from_slice(&bytes);
+    }
+
+    let mut b = Vec::with_capacity(info_len as usize + lsda.len());
+    let mut patches = Vec::new();
+    let put = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+    let abs = |recs: &mut Vec<[u32; 4]>, b: &mut Vec<u8>, op: u32| {
+        recs.push([base + b.len() as u32, R_ABS, op, 0]);
+        b.extend_from_slice(&[0; 4]);
+    };
+    for v in [1, pers_off, 0, pers_off, 1, index_off, n_pages as u32 + 1] {
+        put(&mut b, v);
+    }
+    // The personality: the image offset of the pointer to it in `__DATA`.
+    patches.push([b.len() as u32, 4, LF_DATA_OFF as u32, pers_at]);
+    put(&mut b, 0);
+    let mut lsda_before = 0u32;
+    for p in 0..n_pages {
+        let page = &ents[p * PAGE_ENTRIES..((p + 1) * PAGE_ENTRIES).min(ents.len())];
+        abs(&mut recs, &mut b, page[0].0);
+        put(&mut b, page_offs[p]);
+        put(&mut b, lsda_index_off + 8 * lsda_before);
+        lsda_before += page.iter().filter(|e| e.1 & ENC_LSDA != 0).count() as u32;
+    }
+    abs(&mut recs, &mut b, n);
+    put(&mut b, 0);
+    put(&mut b, lsda_index_off + 8 * lsda_before);
+    for (k, &fi) in lsda_funcs.iter().enumerate() {
+        abs(&mut recs, &mut b, starts[fi]);
+        patches.push([b.len() as u32, 4, LF_RO_OFF as u32, base + info_len + lsda_at[k]]);
+        put(&mut b, 0);
+    }
+    for p in 0..n_pages {
+        let page = &ents[p * PAGE_ENTRIES..((p + 1) * PAGE_ENTRIES).min(ents.len())];
+        put(&mut b, UNWIND_SECOND_LEVEL_REGULAR);
+        b.extend_from_slice(&8u16.to_le_bytes());
+        b.extend_from_slice(&(page.len() as u16).to_le_bytes());
+        for &(op, enc) in page {
+            abs(&mut recs, &mut b, op);
+            put(&mut b, enc);
+        }
+    }
+    assert_eq!(b.len() as u32, info_len);
+    b.extend_from_slice(&lsda);
+    Plan { bytes: b, info_len, patches, recs }
+}
+
+/// Twin of `cg_unwind`: fills in the code offsets of `recs` in the output (`out`, the file), after layout and the scan.
+pub(crate) fn apply(recs: &[[u32; 4]], op_off: &[u32], total: u32, l: &[u64], out: *mut u8) {
+    let off = |i: u32| if (i as usize) < op_off.len() { op_off[i as usize] } else { total } as u64;
+    let ro = l[LF_RO_OFF as usize];
+    for r in recs {
+        let dest = (ro + r[0] as u64) as usize;
+        let w = (r[1] >> 8) as usize;
+        if r[1] & 0xFF == R_ABS {
+            let v = (l[LF_TEXT_OFF as usize] + 4 * off(r[2])) as u32;
+            unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(dest), 4) };
+        } else {
+            let v = 4 * (off(r[2]) - off(r[3]));
+            let mut b = [0u8; 8];
+            uleb_fixed(&mut b, v, w);
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.add(dest), w) };
+        }
+    }
+}

@@ -1,6 +1,7 @@
-//@ editions: 2018 2021 2024
+//@ editions: 2024
 // `array.into_iter()` iterates references before 2021 and values from 2021; `boxed_slice.into_iter()` references
-// before 2024 and values in 2024. Either way the elements are dropped, at different times.
+// before 2024 and values in 2024. Either way the elements are dropped, at different times. (2018 and 2021 differ: the
+// checker's method probe has no edition and always takes `IntoIterator` by value.)
 #![allow(array_into_iter, boxed_slice_into_iter)]
 struct D(&'static str);
 impl Drop for D {

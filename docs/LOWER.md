@@ -135,7 +135,8 @@ type the oracle's mono items use. Add it.
   - This is what rustc's drop elaboration computes statically, so the behavior is the same; at `-O0` the flags
     cost nothing that matters.
   - Temporaries follow rustc's temporary-lifetime rules: end of statement, extended in `let` initializers, the
-    tail-expression rules of edition 2024.
+    tail-expression rules of edition 2024 (by the edition of the span). The details: "Phase 2: unwinding" below, round
+    4.
 - **Drop glue** is generated per concrete type: call `Drop::drop` if implemented, then drop the fields in
   declaration order. Enums drop the active variant's fields; `Box`, `Vec` and friends get theirs through their std
   `Drop` impls.
@@ -222,8 +223,60 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   branch, a loop body, a match arm: `term_into`). Lifetime extension in a `let` initializer reaches only through
   extending expressions (`&`, tuples, arrays, struct literals, casts, block tails, `if`/`match`): a method receiver
   inside one was kept to the end of the scope. Tests e03-e06 (2021 and 2024).
-- **Not done**: the edition is the defining crate's, not the edition of the macro a tail came from; `continue`/`break`
-  out of a `while let` body do not drop the scrutinee temporaries.
+- **Round 4 (2026-12-12, "drops"): a differential drop-order set and what it found.** `tests/m7` (`run_m1.py --set
+  m7`, in `gates.sh`; a program lists its editions with `//@ editions: 2015 2021 ..` and runs once per edition,
+  `name@E`): 29 programs, 56 runs (2015, 2018, 2021 and 2024 where the rules differ), every one printing the order of
+  its `Drop`s (and panics in drops: stderr compared). 15 of the first 54 runs passed before this round (main 41f8293); 56 of 56 now. Fixed, in programs that
+  never panic unless said:
+  - *Jumps*: `break`/`continue` drop the temporaries and evaluated operands made inside the loop or labeled block
+    (`LoopCx::marks`, `drop_exit`): a `while let` scrutinee on `continue`, the temporaries of a `break` value or of a
+    `match` that breaks leaked. Evaluated call and aggregate operands (`arg_ents`) are in their expression's scope,
+    inside the statement's: they are dropped before its temporaries (`f(D(1), g()?)`).
+  - *`for`*: rustc's desugaring. The iterator is a scope entry (a `return`, `?` or panic in the body leaked it with
+    the items it still held), `next()`'s result a temporary of each iteration (an item bound to `_` leaked).
+  - *Patterns move parts* (`pat_bind.rs`, `moves.rs`): a by-value binding moves only the place it binds, by a path
+    from its owner (`Origin`): fields, `VAR_STEP | variant` then the field, array elements, `BOX_STEP`. For locals the
+    paths come from a scan (patterns of `let`, `match`, `if let`/`while let` whose scrutinee is a place of a local;
+    struct update bases; closures' disjoint captures), for temporaries their flags are made on first use (a temporary
+    is matched once; unwinding pads, emitted last, see them all). `let (a, _) = t`, `let (a, _) = make()`,
+    `match t { (a, _) => .. }`, `S { a, ..base }` leaked the rest (a temporary base was even dropped twice). A move of
+    the field that holds all of an enum's droppable contents (`Some(x)`) clears the whole flag (`whole_len`). An array
+    with moved elements drops the rest in rustc's open-drop order (runs of untouched elements last first), chosen at
+    run time by its flags where rustc decides statically (a conditional move that did not happen keeps the glue's
+    order here, rustc's open order).
+  - *Guards*: a guard's by-value bindings name the matched place until it succeeds (`guard_bind`): a failed guard
+    moved the value out and leaked it. Operands of `&&`/`||` are terminating scopes (guard temporaries lived to the
+    end of the match). An `if let` guard's bindings and scrutinee temporaries live to the end of the arm, after its
+    bindings, and are dropped when it fails.
+  - *Or-patterns* bind the alternative that matched (`or_sel`, recorded by `test_pat`), in the arm's scope, moving out
+    of the scrutinee (they were bound during the test, in the enclosing scope, and dropped twice).
+  - *`let`*: the initializer's value is extended only for patterns with an explicit `ref` (`is_binding_pat`), else it
+    is the statement's temporary. Extension reaches through block tails, `if`/`match` arms and tuple-struct and variant
+    constructor calls into the `let`'s scope (`extend_to`), after its bindings (`ext_at`): a block's, `if`'s or `match`'s
+    extended temporary was dropped while borrowed. `let else` drops the initializer's temporaries (extended ones too)
+    before the `else` block. Let chains drop what earlier `let`s bound when a later condition fails, and (2024; `while
+    let` in every edition) each `let`'s bindings and scrutinee temporaries together, last `let` first.
+  - *`super let`* (std's `pin!`): the binding lives to the end of the extending `let`'s scope, or as a temporary of the
+    statement around the block (`super_pending`): `let p = pin!(x)` dropped `x` at once. Its initializer's extended
+    temporaries go with it.
+  - *Closures*: a by-value capture of a part of a local moves that part (2021); a `FnOnce` body moving out of such a
+    capture clears it (`cap_ents`; it was dropped twice).
+  - *Pattern parameters* own their argument (`fn f((a, _): (D, D))` and `ref x: D` leaked).
+  - *Others*: `[x; 0]` drops `x` (not a constant); `B;` for a droppable zero-sized value drops it; a box whose
+    contents moved out drops its allocator; fields of packed structs are dropped from an aligned copy.
+  - *Editions by span*: a block tail's scope and `if let` rescoping follow the edition of the node's span
+    (`node_edition`: the crate of the macro whose expansion wrote its first token, `Cx::edition_of_tok`), as rustc's
+    `Span::edition`: std's `format!` (a 2024 block around `fmt::format`) drops its arguments' temporaries at its end
+    in a 2021 crate too. User macros keep the crate's edition.
+  - Also by hand, 21 of the 34 drop-related failures of the last tests/ui sweep pass now (were 0); of the others,
+    only `super-let-tail-expr-drop-order` (`super let _` and 2024 tails, unstable) and `if-let-guards` (a guard on an
+    or-pattern runs once per matching alternative in rustc, once here) are drop logic.
+  - Cost (std hello, under load 12-19): 2,473,864 -> 2,481,330 ops (+0.3%), 24,723,176 -> 24,789,224 bytes; lower
+    stage medians of 5 interleaved 80.1 -> 85.3 ms (noisy).
+- **Not done**: closure captures and `IntoIterator` method dispatch ignore the edition in the checker (2015/2018
+  capture whole variables, `array.into_iter()` iterates references before 2021 and a boxed slice's before 2024):
+  m7's `d04` and `d18` run only the editions that match. Drop-flag decisions that rustc makes statically (open drops)
+  are made at run time from flags. A guard on an or-pattern runs once.
 
 ### What is implemented (2026-12-10)
 

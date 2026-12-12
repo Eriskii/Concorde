@@ -24,8 +24,18 @@ pub fn repo_root() -> PathBuf {
     }
 }
 
+/// `CONCORDE_CORPUS` overrides. The corpus is untracked, so an agent's worktree (`<main>/.worktrees/<name>`) has none
+/// of its own and uses the main checkout's.
 pub fn corpus_dir() -> PathBuf {
-    repo_root().join("corpus")
+    if let Some(p) = std::env::var_os("CONCORDE_CORPUS") {
+        return PathBuf::from(p);
+    }
+    let root = repo_root();
+    let own = root.join("corpus");
+    if !own.exists() && root.parent().and_then(|p| p.file_name()).is_some_and(|n| n == ".worktrees") {
+        return root.join("../../corpus");
+    }
+    own
 }
 
 /// Sparse checkout of rust-lang/rust (`tests/ui`, `tests/auxiliary`).

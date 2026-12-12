@@ -76,18 +76,45 @@ fn assoc_item(w: &World, tcx: &mut Tcx, tr: u32, targs: &[u32], name: u32) -> Op
     None
 }
 
-/// Predicate rows of the bounds of the `impl Trait` node `im` for the type `self_ty`.
+/// How deep associated-type bounds nest (`I: Iterator<Item: IntoIterator<IntoIter: Clone>>` is 2).
+const MAX_ASSOC_BOUND_DEPTH: u32 = 4;
+
+/// The trait-ref list of the bound `b` (`[Self, args..]`) with `self_ty` for `Self`, and for the defaults that are
+/// `Self` (`Rhs = Self`): the header lowering gives a bound without a self type of its own (in `impl Trait`, in an
+/// associated-type bound) the error type there.
+fn bound_args(dump: &Dump<'_>, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Vec<u32> {
+    let mut args = tcx.list(tref).to_vec();
+    args[0] = self_ty;
+    let explicit = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG).map_or(0, |seg| {
+        dump.children(seg)
+            .into_iter()
+            .filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(c)) || dump.kind(c) == k::CONST_ARG)
+            .count()
+    });
+    for a in args.iter_mut().skip(1 + explicit) {
+        if *a == ty::ERROR {
+            *a = self_ty;
+        }
+    }
+    args
+}
+
+/// Predicate rows of the bounds that are children of `holder` (an `impl Trait` node, or an associated-type bound
+/// `Name: Bounds`) for the type `self_ty`, with `tags`; the associated-type bounds inside them recursively.
+#[allow(clippy::too_many_arguments)]
 fn bound_rows(
     dump: &Dump<'_>,
     paths: &PathRes<'_>,
     w: &World,
     tcx: &mut Tcx,
-    im: u32,
+    holder: u32,
     self_ty: u32,
     fn_once_output: u32,
+    tags: u32,
+    depth: u32,
 ) -> Vec<Pred> {
     let mut rows: Vec<Pred> = vec![];
-    for b in dump.children(im) {
+    for b in dump.children(holder) {
         if dump.kind(b) != k::TRAIT_BOUND || dump.flags(b) & k::F_MAYBE != 0 {
             continue;
         }
@@ -96,10 +123,9 @@ fn bound_rows(
             continue;
         }
         let tr = res::payload(rs);
-        let mut args = tcx.list(tref).to_vec();
-        args[0] = self_ty;
+        let args = bound_args(dump, tcx, b, tref, self_ty);
         let la = tcx.intern_list(&args);
-        rows.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
+        rows.push(Pred { kind: ppk::TRAIT, tags, neg: false, a: la, b: tr });
         let Some(seg) = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG) else { continue };
         if dump.flags(seg) & k::F_PAREN_ARGS != 0 && fn_once_output != u32::MAX {
             let ret = (dump.flags(seg) & k::F_HAS_RET != 0)
@@ -107,7 +133,7 @@ fn bound_rows(
                 .flatten()
                 .unwrap_or(ty::UNIT);
             let al = tcx.alias(fn_once_output, &args);
-            rows.push(Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: al, b: ret });
+            rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: al, b: ret });
         } else if dump.flags(seg) & k::F_ANGLE != 0 {
             for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
                 if dump.flags(ab) & (k::F_ASSOC_BOUND | k::F_HAS_ARGS) != 0 {
@@ -116,12 +142,50 @@ fn bound_rows(
                 let Some(term) = dump.children(ab).into_iter().last().and_then(|c| dump.out_of(c)) else { continue };
                 if let Some((item, iargs)) = assoc_item(w, tcx, tr, &args, dump.payload(ab)) {
                     let al = tcx.alias(item, &iargs);
-                    rows.push(Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: al, b: term });
+                    rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: al, b: term });
                 }
             }
+            assoc_bound_rows(dump, paths, w, tcx, seg, tr, &args, fn_once_output, tags, depth, &mut rows);
         }
     }
     rows
+}
+
+/// Rows of the associated-type bounds among the arguments of the path segment `seg` of a bound on trait `tr` with the
+/// trait-ref list `args`: `Searcher<'a>: Clone` in `P: Pattern<Searcher<'a>: Clone>` is `<P as Pattern>::Searcher:
+/// Clone` (lifetimes are erased, so a GAT with lifetime arguments only is the plain projection; one with type arguments
+/// is skipped).
+#[allow(clippy::too_many_arguments)]
+fn assoc_bound_rows(
+    dump: &Dump<'_>,
+    paths: &PathRes<'_>,
+    w: &World,
+    tcx: &mut Tcx,
+    seg: u32,
+    tr: u32,
+    args: &[u32],
+    fn_once_output: u32,
+    tags: u32,
+    depth: u32,
+    rows: &mut Vec<Pred>,
+) {
+    if depth >= MAX_ASSOC_BOUND_DEPTH {
+        return;
+    }
+    for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
+        if dump.flags(ab) & k::F_ASSOC_BOUND == 0 {
+            continue;
+        }
+        if dump.flags(ab) & k::F_HAS_ARGS != 0 {
+            let ga = dump.children(ab).into_iter().find(|&c| dump.kind(c) == k::GENERIC_ARGS);
+            if ga.is_some_and(|g| dump.children(g).into_iter().any(|c| dump.kind(c) != k::LIFETIME)) {
+                continue;
+            }
+        }
+        let Some((item, iargs)) = assoc_item(w, tcx, tr, args, dump.payload(ab)) else { continue };
+        let alias = tcx.alias(item, &iargs);
+        rows.extend(bound_rows(dump, paths, w, tcx, ab, alias, fn_once_output, tags, depth + 1));
+    }
 }
 
 /// A stand-in def for an opaque type (like the checker's closure defs: kind 0, no node), appended to every per-def table.
@@ -241,7 +305,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
             (0..impls.len() as u32).map(|j| tcx.mk(tk::PARAM, own_off + explicit + j, impl_sym)).collect();
         let mut rows: Vec<Pred> = vec![];
         for (j, &im) in impls.iter().enumerate() {
-            rows.extend(bound_rows(dump, &paths, w, tcx, im, repl[j], fn_once_output));
+            rows.extend(bound_rows(dump, &paths, w, tcx, im, repl[j], fn_once_output, ppk::TAG_PRED, 0));
         }
         // The def's own rows first (relocated to the end of the table, new ones appended), then the opaque defs.
         let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
@@ -256,7 +320,7 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
                 // The opaque type's id is needed inside its own bounds: the def is created first, rows filled after.
                 let od = new_opaque_def(f, w, d, k_, im, vec![]);
                 let o = tcx.mk_list_ty(tk::ALIAS_OPAQUE, od, &ident);
-                let rows = bound_rows(dump, &paths, w, tcx, im, o, fn_once_output);
+                let rows = bound_rows(dump, &paths, w, tcx, im, o, fn_once_output, ppk::TAG_PRED, 0);
                 w.pred_first[od as usize] = w.preds.len() as u32;
                 w.pred_count[od as usize] = rows.len() as u32;
                 w.preds.extend(rows);
@@ -265,5 +329,92 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         }
         let mut next = 0;
         w.ty_of[d as usize] = replace_in_order(tcx, sig, leaf, &repl, &mut next);
+    }
+}
+
+/// The bounds the predicate kernel wrote rows for that hold an associated-type bound (`I: Iterator<Item:
+/// IntoIterator>`; `preds.metal` skips `A_F_ASSOC_BOUND` bindings): the outermost `TRAIT_BOUND` of each such binding,
+/// in a type parameter's bounds, a where clause, a trait's supertraits or an associated type's bounds. A scan of the
+/// arena only, so it can run before the tables exist.
+pub fn assoc_bound_sites(dump: &Dump<'_>) -> Vec<u32> {
+    let a = &dump.c.parsed.ast;
+    let (head, parent) = (&a.head.as_slice()[..a.n_nodes], a.parent.as_slice());
+    let kind = |n: u32| k::kind_of(head[n as usize]);
+    let mut out = vec![];
+    for (n, &h) in head.iter().enumerate() {
+        if k::kind_of(h) != k::ASSOC_BINDING || k::flags_of(h) & k::F_ASSOC_BOUND == 0 {
+            continue;
+        }
+        // binding -> segment -> bound, and out through bindings of enclosing bounds.
+        let mut b = parent[parent[n] as usize];
+        for _ in 0..MAX_ASSOC_BOUND_DEPTH {
+            let p = parent[b as usize];
+            if p == NONE || kind(p) != k::ASSOC_BINDING {
+                break;
+            }
+            b = parent[parent[p as usize] as usize];
+        }
+        if b == NONE || kind(b) != k::TRAIT_BOUND {
+            continue;
+        }
+        let p = parent[b as usize];
+        if p != NONE && matches!(kind(p), k::TYPE_PARAM | k::WHERE_TYPE | k::TRAIT | k::TYPE_ALIAS) {
+            out.push(b);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Rows for the associated-type bounds of the bounds `sites` (`assoc_bound_sites`), appended to their owners' rows with
+/// the tags the kernel gave the bound: `P: Pattern<Searcher<'a>: Clone>` adds `<P as Pattern>::Searcher: Clone`,
+/// `I: Iterator<Item: IntoIterator<IntoIter = U>>` adds `<I as Iterator>::Item: IntoIterator` and
+/// `<<I as Iterator>::Item as IntoIterator>::IntoIter == U`.
+pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
+    let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
+    let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
+    let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
+    let parent = dump.c.parsed.ast.parent.as_slice();
+    let mut add: Vec<(u32, Vec<Pred>)> = vec![];
+    for &b in sites {
+        let p = parent[b as usize];
+        let (owner, mut tags) = match dump.kind(p) {
+            k::TYPE_PARAM | k::WHERE_TYPE => (parent[parent[p as usize] as usize], ppk::TAG_PRED),
+            k::TRAIT => (p, ppk::TAG_PRED | ppk::TAG_SUPER),
+            _ => (p, ppk::TAG_BOUND),
+        };
+        let (Some(def), Some(tref), Some(rs)) = (dump.def_of(owner), dump.out_of(b), paths.get(b)) else { continue };
+        if tref == 0 || res::class(rs) != res::DEF || w.kind(res::payload(rs)) != dk::TRAIT {
+            continue;
+        }
+        let args = tcx.list(tref).to_vec();
+        // `where Self: Bound<..>` on a trait is a supertrait clause too (as the kernel tags it).
+        if dump.kind(p) == k::WHERE_TYPE && w.kind(def) == dk::TRAIT && args[0] == ty::SELF_PARAM {
+            tags |= ppk::TAG_SUPER;
+        }
+        let Some(seg) = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG) else { continue };
+        let mut rows = vec![];
+        let tr = res::payload(rs);
+        assoc_bound_rows(dump, &paths, w, tcx, seg, tr, &args, fn_once_output, tags, 0, &mut rows);
+        if !rows.is_empty() {
+            add.push((def, rows));
+        }
+    }
+    // Each owner's rows relocated to the end of the table once, the new ones after them.
+    add.sort_by_key(|x| x.0);
+    let mut i = 0;
+    while i < add.len() {
+        let d = add[i].0;
+        let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
+        let old: Vec<Pred> = w.preds[first..first + n].to_vec();
+        w.pred_first[d as usize] = w.preds.len() as u32;
+        w.preds.extend(old);
+        while i < add.len() && add[i].0 == d {
+            let rows = std::mem::take(&mut add[i].1);
+            w.preds.extend(rows);
+            i += 1;
+        }
+        w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
     }
 }

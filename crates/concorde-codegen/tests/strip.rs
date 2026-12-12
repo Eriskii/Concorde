@@ -224,3 +224,72 @@ fn unwind_tables_skip_functions_left_out() {
     CpuBackend::new().dead_strip(true).compile(&m, &b).unwrap();
     assert_eq!(run(&a), run(&b));
 }
+
+/// What lowering's merge records (`ModuleBuf::measured`), worked out from the ops of a module whose functions all start
+/// at a `Prologue` (`lo` ops before the first measured function are left to the back end).
+fn measure(m: &ModuleBuf, lo: usize) -> concorde_codegen::ir::Measured {
+    use concorde_codegen::ir::{LPAD_CATCH, MeasuredFn, REF_DATA};
+    let sc = concorde_codegen::cpu::StencilCheck::new();
+    let ops = m.ops();
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let mut starts: Vec<(u32, u32)> = ffo.iter().enumerate().map(|(f, &o)| (o, f as u32)).collect();
+    starts.sort_unstable();
+    starts.retain(|&(o, _)| o as usize >= lo);
+    let (mut funcs, mut refs) = (vec![], vec![]);
+    for (k, &(first, id)) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map_or(ops.len(), |x| x.0 as usize);
+        let r0 = refs.len() as u32;
+        let mut pads = false;
+        for op in &ops[first as usize..end] {
+            match op.code {
+                OP_CALL | OP_FUNCADDR => refs.push(op.a),
+                OP_GLOBALADDR if op.flags & 1 == 0 => refs.push(REF_DATA | op.a),
+                _ => {}
+            }
+            pads |= matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0;
+        }
+        let words = ops[first as usize..end].iter().map(|op| sc.op_words(op)).sum();
+        funcs.push(MeasuredFn { first, id, words, pads, refs: (0, r0, refs.len() as u32) });
+    }
+    let words = ops[lo..].iter().map(|op| sc.op_words(op)).collect();
+    concorde_codegen::ir::Measured { lo: lo as u32, hi: ops.len() as u32, words, funcs, refs: vec![refs] }
+}
+
+/// The back end with what the frontend measured gives the bytes it gives measuring everything itself, also after a
+/// function changed and was forgotten, and with ops left to it before the measured ones.
+#[test]
+fn measured_by_the_frontend_gives_the_same_bytes() {
+    let ctx = MetalContext::empty().unwrap();
+    let strip = CpuBackend::new().dead_strip(true);
+    type Mk = Box<dyn Fn(&MetalContext) -> Result<ModuleBuf, String>>;
+    let progs: Vec<(&str, Mk)> = vec![
+        ("statics", Box::new(demos_dyn::statics)),
+        ("landing_pads", Box::new(demos::landing_pads)),
+        ("tree300", Box::new(|g| demos::tree(g, 300))),
+        ("refs", Box::new(|g| Ok(module(g, false).0))),
+    ];
+    for (name, mk) in progs {
+        let mut m = mk(&ctx).unwrap();
+        let own = strip.compile_collect(&m, &format!("{}/own-{name}", dir())).unwrap();
+        let own_bytes = strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec());
+        for lo in [0, m.func_first_op.as_slice()[..m.n_funcs].iter().copied().min().unwrap() as usize + 1] {
+            // (`lo` inside the first function: its ops are not all measured, so the back end measures it.)
+            let lo =
+                if lo == 0 { 0 } else { m.ops().iter().skip(lo).position(|op| op.code == OP_PROLOGUE).unwrap() + lo };
+            m.measured = Some(Box::new(measure(&m, lo)));
+            let by = strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec());
+            assert_eq!(own_bytes, by, "{name}: measured from op {lo}");
+        }
+        // A function changed (its ops become traps but the prologue) and forgotten.
+        let fs = concorde_codegen::strip::Funcs::reachable(&m);
+        let i = fs.live.iter().rposition(|&l| l).unwrap();
+        let (s, e) = (fs.starts[i] as usize, fs.end(i, m.n_ops) as usize);
+        let trap = concorde_codegen::ir::Op { code: OP_TRAP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
+        m.ops.as_mut_slice()[s + 1..e].fill(trap);
+        m.measured.as_mut().unwrap().forget(s as u32);
+        let by = strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec());
+        m.measured = None;
+        assert_eq!(strip.compile_bytes(&m, "m").map(|x| x.0.bytes().to_vec()), by, "{name}: forgotten");
+        eprintln!("{name}: {} of {} functions kept", own.kept_funcs, own.funcs);
+    }
+}

@@ -5,7 +5,7 @@
 
 use concorde_codegen::cpu::{CompileError, CpuBackend};
 use concorde_codegen::ir::{ModuleBuf, Op};
-use concorde_codegen::opcodes::{OP_CALLEXT, OP_TRAP, TY_I8};
+use concorde_codegen::opcodes::{OP_CALLEXT, OP_PROLOGUE, OP_TRAP, TY_I8};
 use concorde_lower::Stats;
 use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
@@ -32,30 +32,19 @@ pub struct Rejected {
     pub reason: String,
 }
 
-/// Functions by first op, to find the function of an op (`func_of`).
-struct ByFirstOp {
-    /// `(first op, function)`, sorted.
-    starts: Vec<(u32, usize)>,
-    n_ops: usize,
-}
-
-impl ByFirstOp {
-    fn new(m: &ModuleBuf) -> ByFirstOp {
-        let fo = &m.func_first_op.as_slice()[..m.n_funcs];
-        let mut starts: Vec<(u32, usize)> = fo.iter().enumerate().map(|(f, &o)| (o, f)).collect();
-        starts.sort_unstable();
-        ByFirstOp { starts, n_ops: m.n_ops }
-    }
-
-    /// The function that contains op `n` (of those starting at or before it, the last to start, the highest id among
-    /// equal starts), and the end of its op run (the next larger start).
-    fn func_of(&self, n: u32) -> (usize, usize) {
-        let s = &self.starts;
-        let i = s.partition_point(|&(o, _)| o <= n);
-        let Some(&(first, f)) = i.checked_sub(1).map(|i| &s[i]) else { return (0, self.n_ops) };
-        let j = s.partition_point(|&(o, _)| o <= first);
-        (f, s.get(j).map_or(self.n_ops, |&(o, _)| o as usize))
-    }
+/// The function that contains op `n` (its ops run from a `Prologue`, the nearest at or before `n`, to the next one), and
+/// the end of that run. Among functions that start at the same op, the highest id.
+fn func_of(m: &ModuleBuf, n: u32) -> (usize, usize) {
+    let ops = m.ops();
+    let n = (n as usize).min(ops.len().saturating_sub(1));
+    let first = (0..=n).rev().find(|&i| ops[i].code == OP_PROLOGUE).unwrap_or(0);
+    let end = (n + 1..ops.len()).find(|&i| ops[i].code == OP_PROLOGUE).unwrap_or(ops.len());
+    let fo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let f = m.measured.as_deref().and_then(|ms| ms.id_at(first as u32)).map(|f| f as usize).or_else(|| {
+        // Not listed by the merge: the base's functions and those made after it (a scan of the starts).
+        fo.iter().enumerate().filter(|&(_, &o)| o as usize == first).map(|(f, _)| f).max()
+    });
+    (f.unwrap_or(0), end)
 }
 
 fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize) {
@@ -64,6 +53,10 @@ fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize) {
     let trap = Op { code: OP_TRAP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
     for op in &mut m.ops.as_mut_slice()[first + 1..end] {
         *op = trap;
+    }
+    // What lowering's merge measured of it no longer holds.
+    if let Some(ms) = m.measured.as_deref_mut() {
+        ms.forget(first as u32);
     }
 }
 
@@ -118,10 +111,9 @@ pub fn check_imports(
     };
     let mut out = vec![];
     if !hits.is_empty() {
-        let funcs = ByFirstOp::new(m);
         let mut done = std::collections::HashSet::new();
         for &n in &hits {
-            let (f, end) = funcs.func_of(n);
+            let (f, end) = func_of(m, n);
             if !done.insert(f) {
                 continue;
             }
@@ -230,12 +222,11 @@ pub fn compile(
             Err(CompileError::Ops(v)) => (v, false),
         };
         let mut done = std::collections::HashSet::new();
-        let funcs = ByFirstOp::new(m);
         for &(n, why) in &bad {
             if n as usize >= m.n_ops {
                 return Err(format!("codegen error at op {n}: {why}"));
             }
-            let (f, end) = funcs.func_of(n);
+            let (f, end) = func_of(m, n);
             if !done.insert(f) {
                 continue;
             }

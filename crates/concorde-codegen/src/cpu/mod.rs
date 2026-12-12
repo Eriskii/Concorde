@@ -43,6 +43,12 @@ impl StencilCheck {
         StencilCheck { t: Tables::new() }
     }
 
+    /// Instruction words the back end emits for `op` (0 for an op without a stencil).
+    #[inline]
+    pub fn op_words(&self, op: &crate::ir::Op) -> u32 {
+        self.t.op_words(op)
+    }
+
     /// Index of the first op in `ops` with no stencil (`Const`, `CopyN` and `Memcpy` are emitted without one).
     pub fn first_missing(&self, ops: &[crate::ir::Op]) -> Option<usize> {
         ops.iter().position(|op| {
@@ -236,6 +242,108 @@ impl Kept<'_> {
 }
 
 impl CpuBackend {
+    /// Words and offset of every op, and the image's code words: every op measured here, in pieces of the ops.
+    fn place(&self, m: &ModuleBuf, kept: Kept<'_>) -> (Vec<u32>, Vec<u32>, u32) {
+        let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
+        let n = ops.len();
+        let mut sizes = vec![0u32; n];
+        const CH: usize = 8192;
+        let nch = n.div_ceil(CH).max(1);
+        // Per piece: words of all its ops, of its kept ops.
+        let sums: Vec<(AtomicU32, AtomicU32)> = (0..nch).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect();
+        {
+            let sp = Shared(sizes.as_mut_ptr());
+            par_chunks(pool, n, CH, &|lo, hi| {
+                let (mut all, mut sum) = (0u32, 0u32);
+                kept.each(lo, hi, |i, live| {
+                    let w = tab.op_words(&ops[i]);
+                    unsafe { *sp.p().add(i) = w };
+                    all += w;
+                    sum += if live { w } else { 0 };
+                });
+                sums[lo / CH].0.store(all, Ordering::Relaxed);
+                sums[lo / CH].1.store(sum, Ordering::Relaxed);
+            });
+        }
+        let mut base = Vec::with_capacity(nch);
+        let (mut acc_all, mut acc) = (0u32, 0u32);
+        for (all, sum) in &sums {
+            base.push((acc_all, acc));
+            acc_all = acc_all.wrapping_add(all.load(Ordering::Relaxed));
+            acc = acc.wrapping_add(sum.load(Ordering::Relaxed));
+        }
+        let mut op_off = vec![0u32; n];
+        {
+            let sp = Shared(op_off.as_mut_ptr());
+            let sizes = &sizes;
+            par_chunks(pool, n, CH, &|lo, hi| {
+                let (mut all, mut a) = base[lo / CH];
+                kept.each(lo, hi, |i, live| {
+                    unsafe { *sp.p().add(i) = if live { a } else { all } };
+                    all = all.wrapping_add(sizes[i]);
+                    a = a.wrapping_add(if live { sizes[i] } else { 0 });
+                });
+            });
+        }
+        (sizes, op_off, acc)
+    }
+
+    /// `place`, by function, with the words the frontend measured (`Funcs::words`, `ModuleBuf::measured`): only the
+    /// other functions' ops are measured here.
+    fn place_by_function(&self, m: &ModuleBuf, fs: &Funcs) -> (Vec<u32>, Vec<u32>, u32) {
+        let (ops, tab, pool) = (m.ops(), &self.tables, self.pool);
+        let n = ops.len();
+        let ms = m.measured.as_deref();
+        let measured = |i: usize| ms.map_or(&[][..], |ms| &ms.words[..])[i - ms.map_or(0, |ms| ms.lo as usize)];
+        // Ops before the first function, then each function.
+        let nf = fs.starts.len();
+        let pre = fs.starts.first().map_or(n, |&s| s as usize);
+        let range = |r: usize| (fs.starts[r] as usize, fs.end(r, n) as usize);
+        let mut words: Vec<u32> = fs.words.clone();
+        let todo: Vec<u32> = (0..nf as u32).filter(|&r| words[r as usize] == u32::MAX).collect();
+        {
+            let wp = Shared(words.as_mut_ptr());
+            par_chunks(pool, todo.len(), 16, &|lo, hi| {
+                for &r in &todo[lo..hi] {
+                    let (s, e) = range(r as usize);
+                    let w = ops[s..e].iter().map(|op| tab.op_words(op)).sum();
+                    unsafe { *wp.p().add(r as usize) = w };
+                }
+            });
+        }
+        // Each function's first word: kept ones one after the other, left-out ones where they would be with all kept.
+        let pre_words: u32 = ops[..pre].iter().map(|op| tab.op_words(op)).sum();
+        let mut base = Vec::with_capacity(nf);
+        let (mut all, mut acc) = (pre_words, pre_words);
+        for r in 0..nf {
+            base.push(if fs.live[r] { acc } else { all });
+            all = all.wrapping_add(words[r]);
+            acc = acc.wrapping_add(if fs.live[r] { words[r] } else { 0 });
+        }
+        let mut sizes = vec![0u32; n];
+        let mut op_off = vec![0u32; n];
+        let (sp, op) = (Shared(sizes.as_mut_ptr()), Shared(op_off.as_mut_ptr()));
+        let fill = |r: Option<usize>, s: usize, e: usize, mut b: u32| {
+            let by_frontend = r.is_some_and(|r| fs.words[r] != u32::MAX);
+            for i in s..e {
+                let w = if by_frontend { measured(i) } else { tab.op_words(&ops[i]) };
+                unsafe {
+                    *sp.p().add(i) = w;
+                    *op.p().add(i) = b;
+                }
+                b = b.wrapping_add(w);
+            }
+        };
+        fill(None, 0, pre, 0);
+        par_chunks(pool, nf, 64, &|lo, hi| {
+            for r in lo..hi {
+                let (s, e) = range(r);
+                fill(Some(r), s, e, base[r]);
+            }
+        });
+        (sizes, op_off, acc)
+    }
+
     pub fn new() -> Self {
         Self::with_pool(shared_pool())
     }
@@ -341,46 +449,10 @@ impl CpuBackend {
         let ops = m.ops();
         let n = ops.len();
         let tab = &self.tables;
-        let mut sizes = vec![0u32; n];
-        const CH: usize = 8192;
-        let nch = n.div_ceil(CH).max(1);
-        // Per chunk: words of all its ops, of its kept ops.
-        let sums: Vec<(AtomicU32, AtomicU32)> = (0..nch).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect();
-        {
-            let sp = Shared(sizes.as_mut_ptr());
-            par_chunks(pool, n, CH, &|lo, hi| {
-                let (mut all, mut sum) = (0u32, 0u32);
-                kept.each(lo, hi, |i, live| {
-                    let w = tab.op_words(&ops[i]);
-                    unsafe { *sp.p().add(i) = w };
-                    all += w;
-                    sum += if live { w } else { 0 };
-                });
-                sums[lo / CH].0.store(all, Ordering::Relaxed);
-                sums[lo / CH].1.store(sum, Ordering::Relaxed);
-            });
-        }
-        let mut base = Vec::with_capacity(nch);
-        let (mut acc_all, mut acc) = (0u32, 0u32);
-        for (all, sum) in &sums {
-            base.push((acc_all, acc));
-            acc_all = acc_all.wrapping_add(all.load(Ordering::Relaxed));
-            acc = acc.wrapping_add(sum.load(Ordering::Relaxed));
-        }
-        let total = acc;
-        let mut op_off = vec![0u32; n];
-        {
-            let sp = Shared(op_off.as_mut_ptr());
-            let sizes = &sizes;
-            par_chunks(pool, n, CH, &|lo, hi| {
-                let (mut all, mut a) = base[lo / CH];
-                kept.each(lo, hi, |i, live| {
-                    unsafe { *sp.p().add(i) = if live { a } else { all } };
-                    all = all.wrapping_add(sizes[i]);
-                    a = a.wrapping_add(if live { sizes[i] } else { 0 });
-                });
-            });
-        }
+        let (sizes, op_off, total) = match funcs {
+            Some(fs) if fs.words.iter().any(|&w| w != u32::MAX) => self.place_by_function(m, fs),
+            _ => self.place(m, kept),
+        };
         tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
         let (mut img, image_ms) = image.join().map_err(|_| CompileError::Other("image template panicked".into()))?;
         tm.image_ms = image_ms;

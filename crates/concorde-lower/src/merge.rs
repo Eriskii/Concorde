@@ -14,7 +14,8 @@
 //! module; its record says so (`FnRec::flat`).
 
 use crate::merge_data::Maps;
-use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op};
+use concorde_codegen::cpu::StencilCheck;
+use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, ModuleBuf, Op, REF_DATA};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::sync::OnceLock;
@@ -183,9 +184,14 @@ pub fn merge(
     base_lowered.sort_unstable();
     let mut place: Vec<Vec<Place>> = shards.iter().map(|sh| vec![(u32::MAX, 0, 0); sh.funcs.len()]).collect();
     let (mut o, mut b) = (out.n_ops as u32, out.n_blocks as u32);
+    // Each shard function's position among the placed functions (in op order).
+    let mut seq: Vec<Vec<u32>> = shards.iter().map(|sh| vec![0; sh.funcs.len()]).collect();
+    let mut n_placed = 0u32;
     let mut put = |s: u32, r: u32, mf: u32| {
         let rec = &shards[s as usize].funcs[r as usize];
         place[s as usize][r as usize] = (mf, o, b);
+        seq[s as usize][r as usize] = n_placed;
+        n_placed += 1;
         o += rec.ops.1 - rec.ops.0;
         b += rec.blocks.1 - rec.blocks.0;
     };
@@ -241,10 +247,23 @@ pub fn merge(
     // The ops are copied on one thread per shard while this one lays out the data; then each copy thread points its
     // functions' data addresses at the merged data.
     let span = concorde_cpu::trace::span("merge: data and ops");
+    // What the copy threads measure for the back end (`Measured`): every op they write and every function they place.
+    let lo = out.n_ops as u32;
+    let mut measured = Measured {
+        lo,
+        hi: o,
+        words: vec![0; (o - lo) as usize],
+        funcs: vec![MeasuredFn::default(); n_placed as usize],
+        refs: vec![],
+    };
+    let stencils = StencilCheck::new();
     let cols = Cols {
         ops: out.ops.as_mut_slice().as_mut_ptr(),
         funcs: out.func_first_op.as_mut_slice().as_mut_ptr(),
         blocks: out.block_first_op.as_mut_slice().as_mut_ptr(),
+        words: measured.words.as_mut_ptr(),
+        words_lo: lo,
+        measured: measured.funcs.as_mut_ptr(),
     };
     let srcs: Vec<(Src, &[u32])> = shards
         .iter()
@@ -262,18 +281,27 @@ pub fn merge(
             .map(|s| {
                 let (funcs, pl, sf, im) = (&shards[s].funcs[..], &place[s], &shifts[s], &imports[s]);
                 let (src, ffo, maps, base) = (&srcs[s].0, srcs[s].1, &maps, &base);
+                let (stencils, seq) = (&stencils, &seq[s][..]);
                 sc.spawn(move || {
-                    let (addrs, exts) = copy_ops(cols, base, funcs, pl, sf, im, src, ffo);
-                    let misses = match maps.wait() {
-                        Some(maps) => point_data(cols, base, &maps[s], &addrs),
+                    let span = concorde_cpu::trace::span("merge: copy ops");
+                    let ctx = CopyCx { base, funcs, pl, sf, imports: im, src, ffo, stencils, seq, shard: s as u32 };
+                    let mut c = copy_ops(cols, &ctx);
+                    drop(span);
+                    let span = concorde_cpu::trace::span("merge: wait for the data layout");
+                    let laid = maps.wait();
+                    drop(span);
+                    let _span = concorde_cpu::trace::span("merge: point data");
+                    let misses = match laid {
+                        Some(maps) => point_data(cols, base, &maps[s], &c.addrs, &c.addr_refs, &mut c.refs),
                         None => 0,
                     };
-                    (misses, exts)
+                    (misses, c.exts, c.refs)
                 })
             })
             .collect();
         // (A panic here must still release the copy threads, which wait for the maps.)
         let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _span = concorde_cpu::trace::span("merge: data layout");
             crate::merge_data::layout(data, relocs, items, &base, shards, &shifts, ro)
         }))
         .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
@@ -285,9 +313,10 @@ pub fn merge(
         let (mut misses, mut exts) = (0, vec![]);
         for h in hs {
             match h.join() {
-                Ok((n, e)) => {
+                Ok((n, e, r)) => {
                     misses += n;
                     exts.extend(e);
+                    measured.refs.push(r);
                 }
                 Err(_) => misses += 1,
             }
@@ -303,6 +332,7 @@ pub fn merge(
     out.n_ops = o as usize;
     out.n_funcs = n_funcs;
     out.n_blocks = b as usize;
+    out.measured = Some(Box::new(measured));
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
     Ok(Merged { shifts, statics, missing, ext_calls })
 }
@@ -316,16 +346,21 @@ pub struct Merged {
     pub ext_calls: Vec<u32>,
 }
 
-/// The merged module's columns, written by several threads at once at disjoint places.
+/// The merged module's columns, written by several threads at once at disjoint places: and what they measure
+/// (`Measured`: words by op index, functions by their position in op order).
 #[derive(Clone, Copy)]
 struct Cols {
     ops: *mut Op,
     funcs: *mut u32,
     blocks: *mut u32,
+    words: *mut u32,
+    /// The op index of `words[0]`.
+    words_lo: u32,
+    measured: *mut MeasuredFn,
 }
 
-// SAFETY: each thread writes only the ops, function starts and block starts of the functions its shard lowered, whose
-// places (`merge`) do not overlap; nothing reads them until every thread is done.
+// SAFETY: each thread writes only the ops, function starts, block starts, words and measured functions of the
+// functions its shard lowered, whose places (`merge`) do not overlap; nothing reads them until every thread is done.
 unsafe impl Send for Cols {}
 unsafe impl Sync for Cols {}
 
@@ -333,20 +368,36 @@ unsafe impl Sync for Cols {}
 /// starts, then the build's flat output's.
 type Src<'s> = [(&'s [Op], &'s [u32]); 2];
 
-/// Copies and rewrites one shard's lowered functions' ops, function and block starts to their places (`pl`), but for
-/// the data addresses; returns where its `GlobalAddr` ops went, for `point_data`, and where its `CallExt` ops went.
-#[allow(clippy::too_many_arguments)]
-fn copy_ops(
-    cols: Cols,
-    base: &Base,
-    funcs: &[FnRec],
-    pl: &[Place],
-    sf: &Shift,
-    imports: &[u32],
-    src: &Src<'_>,
-    ffo: &[u32],
-) -> (Vec<u32>, Vec<u32>) {
-    let (mut addrs, mut exts) = (vec![], vec![]);
+/// What `copy_ops` works on: one shard's functions (`funcs`) and their places (`pl`, and `seq`: their positions in op
+/// order), the shard's function map and imports, its source columns, and the stencil table that measures the ops.
+struct CopyCx<'a> {
+    base: &'a Base,
+    funcs: &'a [FnRec],
+    pl: &'a [Place],
+    sf: &'a Shift,
+    imports: &'a [u32],
+    src: &'a Src<'a>,
+    ffo: &'a [u32],
+    stencils: &'a StencilCheck,
+    seq: &'a [u32],
+    shard: u32,
+}
+
+/// What `copy_ops` gives back: where the shard's `GlobalAddr` ops went (for `point_data`) with, for each one of the data
+/// image, the place of its reference in `refs` (`u32::MAX` for rodata); where its `CallExt` ops went; and the references
+/// of its functions (`Measured::refs`).
+struct Copied {
+    addrs: Vec<u32>,
+    addr_refs: Vec<u32>,
+    exts: Vec<u32>,
+    refs: Vec<u32>,
+}
+
+/// Copies and rewrites one shard's lowered functions' ops, function and block starts to their places, but for the data
+/// addresses, measuring each op and each function on the way (`Measured`).
+fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
+    let CopyCx { base, funcs, pl, sf, imports, src, ffo, stencils, seq, shard } = *cx;
+    let (mut addrs, mut addr_refs, mut exts, mut refs) = (vec![], vec![], vec![], vec![]);
     // Each lowered function by its blocks, for references to a block outside the function being copied.
     let mut by_block: Vec<(bool, u32, u32)> =
         funcs.iter().enumerate().map(|(r, f)| (f.flat, f.blocks.0, r as u32)).collect();
@@ -358,7 +409,7 @@ fn copy_ops(
             .filter(|x| x.0 == flat && b < funcs[x.2 as usize].blocks.1)
             .map_or(u32::MAX, |x| pl[x.2 as usize].2 + (b - funcs[x.2 as usize].blocks.0))
     };
-    for (rec, &(mf, new_op, new_block)) in funcs.iter().zip(pl) {
+    for (r, (rec, &(mf, new_op, new_block))) in funcs.iter().zip(pl).enumerate() {
         let (ops, bls) = src[rec.flat as usize];
         let block = |b: u32| -> u32 {
             if !rec.flat && (b as usize) < base.blocks {
@@ -370,27 +421,50 @@ fn copy_ops(
             }
         };
         let shift = |p: u32| p.wrapping_sub(rec.ops.0).wrapping_add(new_op);
+        let (refs0, mut words, mut pads) = (refs.len() as u32, 0u32, false);
         for (k, s) in ops[rec.ops.0 as usize..rec.ops.1 as usize].iter().enumerate() {
             let mut op = *s;
             // A call's landing pad (block + 1, `LPAD_CATCH`).
             if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
                 op.b = (block((op.b & !LPAD_CATCH) - 1) + 1) | (op.b & LPAD_CATCH);
+                pads = true;
             }
             match op.code {
-                OP_CALL | OP_FUNCADDR => op.a = sf.func(op.a),
+                OP_CALL | OP_FUNCADDR => {
+                    op.a = sf.func(op.a);
+                    refs.push(op.a);
+                }
                 OP_BR => op.a = block(op.a),
                 OP_JMPNZ | OP_JMPZ => op.b = block(op.b),
                 OP_JMP_EQ..=OP_JMP_SLE => op.d = block(op.d),
-                OP_GLOBALADDR => addrs.push(new_op + k as u32),
+                OP_GLOBALADDR => {
+                    addrs.push(new_op + k as u32);
+                    // A data address is a reference; its merged offset comes in `point_data`.
+                    if op.flags & 1 == 0 {
+                        addr_refs.push(refs.len() as u32);
+                        refs.push(REF_DATA);
+                    } else {
+                        addr_refs.push(u32::MAX);
+                    }
+                }
                 OP_CALLEXT => {
                     op.a = imports[op.a as usize];
                     exts.push(new_op + k as u32);
                 }
                 _ => {}
             }
+            // (Only `GlobalAddr`'s `a` changes after this, which no op's words depend on.)
+            let w = stencils.op_words(&op);
+            words += w;
             // SAFETY: see `Cols`.
-            unsafe { *cols.ops.add(new_op as usize + k) = op };
+            unsafe {
+                *cols.ops.add(new_op as usize + k) = op;
+                *cols.words.add((new_op - cols.words_lo) as usize + k) = w;
+            }
         }
+        let mf_rec = MeasuredFn { first: new_op, id: mf, words, pads, refs: (shard, refs0, refs.len() as u32) };
+        // SAFETY: see `Cols`.
+        unsafe { *cols.measured.add(seq[r] as usize) = mf_rec };
         for blk in rec.blocks.0..rec.blocks.1 {
             // SAFETY: see `Cols`.
             unsafe { *cols.blocks.add((new_block + (blk - rec.blocks.0)) as usize) = shift(bls[blk as usize]) };
@@ -398,18 +472,21 @@ fn copy_ops(
         // SAFETY: see `Cols`.
         unsafe { *cols.funcs.add(mf as usize) = shift(ffo[rec.fid as usize]) };
     }
-    (addrs, exts)
+    Copied { addrs, addr_refs, exts, refs }
 }
 
-/// Points the shard's `GlobalAddr` ops (at `addrs` in the merged ops) at the merged rodata or data; returns how many
-/// name no item.
-fn point_data(cols: Cols, base: &Base, mp: &Maps, addrs: &[u32]) -> usize {
+/// Points the shard's `GlobalAddr` ops (at `addrs` in the merged ops) at the merged rodata or data, and their references
+/// (`addr_refs` into `refs`) at the merged data; returns how many name no item.
+fn point_data(cols: Cols, base: &Base, mp: &Maps, addrs: &[u32], addr_refs: &[u32], refs: &mut [u32]) -> usize {
     let mut misses = 0;
-    for &at in addrs {
+    for (&at, &r) in addrs.iter().zip(addr_refs) {
         // SAFETY: see `Cols`: these are this shard's ops, written by this thread.
         let op = unsafe { &mut *cols.ops.add(at as usize) };
         op.a = if op.flags & 1 != 0 { mp.ro(base, op.a) } else { mp.data(base, op.a) };
         misses += (op.a == u32::MAX) as usize;
+        if let Some(x) = refs.get_mut(r as usize) {
+            *x = REF_DATA | op.a;
+        }
     }
     misses
 }

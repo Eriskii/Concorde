@@ -14,7 +14,7 @@ impl Chk<'_> {
         let bi = self.body_of(g);
         let b = self.bodies[bi];
         let n = g - self.bi[bi].base;
-        b.kids(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
+        b.kid_list(n).last().is_some_and(|&c| b.kind[c as usize] == k::STMT_EXPR)
     }
 
     pub fn record_adj(&mut self, node: u32, a: Adj) {
@@ -460,11 +460,11 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let mut x = b.kids(n)[0];
+        let mut x = b.kid_list(n)[0];
         loop {
             match b.kind[x as usize] {
-                k::E_PAREN => x = b.kids(x)[0],
-                k::E_UNARY if b.fl(x) & 3 == k::U_NEG => x = b.kids(x)[0],
+                k::E_PAREN => x = b.kid_list(x)[0],
+                k::E_UNARY if b.fl(x) & 3 == k::U_NEG => x = b.kid_list(x)[0],
                 _ => break,
             }
         }
@@ -474,7 +474,7 @@ impl Chk<'_> {
         if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
             let tp = self.shallow(self.ent(target)[1]);
             if self.is_unresolved_var(tp) {
-                let from = self.shallow(self.ty[(base + b.kids(n)[0]) as usize]);
+                let from = self.shallow(self.ty[(base + b.kid_list(n)[0]) as usize]);
                 if self.is_unresolved_var(from) && self.phase == 0 {
                     return Fire::Wait;
                 }
@@ -509,7 +509,7 @@ impl Chk<'_> {
         let bi = p.body as usize;
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let op = self.bodies[bi].kids(n)[0];
+        let op = self.bodies[bi].kid_list(n)[0];
         let ot = self.ty[(base + op) as usize];
         let Some(h) = self.head(ot) else { return Fire::Wait };
         let e = self.ent(h);

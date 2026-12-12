@@ -25,14 +25,14 @@ impl Chk<'_> {
         if b.fl(n) & (k::F_ASYNC | k::F_CL_STATIC) != 0 {
             return self.unsupported(bi, "async/static closure");
         }
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let body = *kids.last().unwrap();
         let mut ins = vec![];
         for &c in &kids {
             if b.kind[c as usize] != k::PARAM {
                 continue;
             }
-            let ck_ = b.kids(c);
+            let ck_ = b.kid_list(c);
             let pat = ck_[0];
             let pt = match (b.fl(c) & k::F_HAS_TY != 0, ck_.get(1)) {
                 (true, Some(&tn)) => self.lower_ty(bi, tn),

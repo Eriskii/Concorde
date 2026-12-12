@@ -102,10 +102,107 @@ impl Body {
     pub fn kids(&self, n: u32) -> Vec<u32> {
         self.children(n).filter(|&c| self.kind[c as usize] != k::ATTR).collect()
     }
+    /// `kids` without allocating for up to `Kids::INLINE` children (the checker asks for them once per node and per
+    /// item attempt).
+    pub fn kid_list(&self, n: u32) -> Kids {
+        let mut out = Kids::default();
+        for c in self.children(n) {
+            if self.kind[c as usize] != k::ATTR {
+                out.push(c);
+            }
+        }
+        out
+    }
     pub fn fl(&self, n: u32) -> u32 {
         self.flags[n as usize]
     }
 }
+
+/// The children of a node (`Body::kid_list`): a slice, inline up to `INLINE` elements.
+#[derive(Clone, Default)]
+pub struct Kids {
+    n: u32,
+    inline: [u32; Kids::INLINE],
+    more: Vec<u32>,
+}
+
+impl Kids {
+    pub const INLINE: usize = 8;
+
+    fn push(&mut self, c: u32) {
+        let n = self.n as usize;
+        if n < Kids::INLINE {
+            self.inline[n] = c;
+        } else {
+            if n == Kids::INLINE {
+                self.more.reserve(2 * Kids::INLINE);
+                self.more.extend_from_slice(&self.inline);
+            }
+            self.more.push(c);
+        }
+        self.n += 1;
+    }
+}
+
+impl std::ops::Deref for Kids {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        let n = self.n as usize;
+        if n <= Kids::INLINE { &self.inline[..n] } else { &self.more }
+    }
+}
+
+impl<'a> IntoIterator for &'a Kids {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for Kids {
+    type Item = u32;
+    type IntoIter = KidsIter;
+    fn into_iter(self) -> KidsIter {
+        let end = self.n as usize;
+        KidsIter { k: self, i: 0, end }
+    }
+}
+
+/// `Kids` by value.
+pub struct KidsIter {
+    k: Kids,
+    i: usize,
+    end: usize,
+}
+
+impl Iterator for KidsIter {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.i >= self.end {
+            return None;
+        }
+        self.i += 1;
+        Some(self.k[self.i - 1])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.end - self.i, Some(self.end - self.i))
+    }
+}
+
+impl DoubleEndedIterator for KidsIter {
+    fn next_back(&mut self) -> Option<u32> {
+        if self.i >= self.end {
+            return None;
+        }
+        self.end -= 1;
+        Some(self.k[self.end])
+    }
+}
+
+impl ExactSizeIterator for KidsIter {}
 
 pub struct Children<'a> {
     b: &'a Body,

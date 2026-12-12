@@ -142,10 +142,10 @@ impl Chk<'_> {
             }
             match b.kind[p as usize] {
                 k::E_RETURN => return true,
-                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kids(p).last() == Some(&c),
+                k::STMT_LET => return b.fl(p) & k::F_HAS_TY != 0 && b.kid_list(p).last() == Some(&c),
                 k::STMT_EXPR => {
                     let blk = b.parent[p as usize];
-                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kids(blk).last() != Some(&p) {
+                    if blk == NONE || b.kind[blk as usize] != k::E_BLOCK || b.kid_list(blk).last() != Some(&p) {
                         return false;
                     }
                     if self.tail_coerce[(self.bi[bi].base + blk) as usize] {
@@ -154,8 +154,8 @@ impl Chk<'_> {
                     c = blk;
                 }
                 // An arm of an `if` (not its condition) or the body of a `match` arm.
-                k::E_IF if b.kids(p).first() != Some(&c) => c = p,
-                k::ARM if b.kids(p).last() == Some(&c) => {
+                k::E_IF if b.kid_list(p).first() != Some(&c) => c = p,
+                k::ARM if b.kid_list(p).last() == Some(&c) => {
                     let m = b.parent[p as usize];
                     if m == NONE {
                         return false;
@@ -183,7 +183,7 @@ impl Chk<'_> {
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
         let kd = b.kind[n as usize];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let tk_ = |s: &Self, c: u32| s.ty[(s.bi[bi].base + c) as usize];
         if is_pat_kind(kd) {
             return self.gen_pat(bi, n);
@@ -334,7 +334,7 @@ impl Chk<'_> {
                 }
             }
             k::E_CAST => {
-                let target = b.kids(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]));
+                let target = b.kid_list(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]));
                 if let Some(tc) = target {
                     let tt = self.lower_ty(bi, tc);
                     self.unify(t, tt);

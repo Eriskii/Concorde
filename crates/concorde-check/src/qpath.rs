@@ -11,7 +11,7 @@ impl Chk<'_> {
     /// `(self type node, segments, trait segment count)` of a qualified path node.
     fn qparts(&self, bi: usize, n: u32) -> Option<(u32, Vec<u32>, usize)> {
         let b = self.bodies[bi];
-        let ty_node = b.kids(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]))?;
+        let ty_node = b.kid_list(n).into_iter().find(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]))?;
         let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
         Some((ty_node, segs, b.payload[n as usize] as usize))
     }

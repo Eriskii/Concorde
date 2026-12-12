@@ -13,7 +13,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let g = p.node;
-        let kids = b.kids(g - base);
+        let kids = b.kid_list(g - base);
         let (recv, seg, args) = (kids[0], kids[1], &kids[2..]);
         let rt = self.ty[(base + recv) as usize];
         let rs = self.shallow(rt);

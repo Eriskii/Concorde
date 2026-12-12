@@ -94,7 +94,7 @@ impl<'a, 'w> Vis<'a, 'w> {
     /// The place an expression denotes before its adjustments.
     pub fn cat_un(&mut self, n: u32) -> Option<Place> {
         let b = self.b;
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         match b.kind[n as usize] {
             k::E_PAREN => self.cat(*kids.first()?),
             k::E_PATH => self.local_place(n),
@@ -188,12 +188,12 @@ impl<'a, 'w> Vis<'a, 'w> {
         match b.kind[n as usize] {
             // Destructuring assignment.
             k::E_TUPLE | k::E_ARRAY => {
-                for c in b.kids(n) {
+                for c in b.kid_list(n) {
                     self.mutate_expr(c);
                 }
             }
             k::E_INFER => {}
-            k::E_PAREN => self.mutate_expr(b.kids(n)[0]),
+            k::E_PAREN => self.mutate_expr(b.kid_list(n)[0]),
             _ => self.borrow_expr(n, MUT),
         }
     }
@@ -201,7 +201,7 @@ impl<'a, 'w> Vis<'a, 'w> {
     pub fn walk(&mut self, n: u32, mc: bool) {
         self.walk_adjust(n, mc);
         let b = self.b;
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         match b.kind[n as usize] {
             k::E_PAREN => self.walk(kids[0], mc),
             k::E_UNARY => {

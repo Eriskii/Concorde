@@ -184,9 +184,9 @@ impl Chk<'_> {
         let n = p.node - base;
         let mut unknown = false;
         let mut diverges = false;
-        for s in b.kids(n) {
+        for s in b.kid_list(n) {
             if matches!(b.kind[s as usize], crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR) {
-                let e = b.kids(s)[0];
+                let e = b.kid_list(s)[0];
                 let et = self.ty[(base + e) as usize];
                 let sh = self.shallow(et);
                 if self.kind(sh) == tk::NEVER {

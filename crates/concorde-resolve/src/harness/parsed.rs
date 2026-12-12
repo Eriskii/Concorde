@@ -1,5 +1,7 @@
-//! Lex and parse a list of files with the GPU lexer and header parser (the stand-in for `concorde-load`'s boot-window
-//! CPU path). The result keeps host-readable views of the tokens for cfg evaluation and symbol text.
+//! Lex and parse a list of files with the CPU lexer and the GPU header parser (the stand-in for `concorde-load`'s
+//! boot-window CPU path). The result keeps host-readable views of the tokens for cfg evaluation and symbol text. The GPU
+//! lexer is not bounded in time (docs/GPU-SAFETY.md: a 300 KB line of 4,096 structs took it 151 ms in one command
+//! buffer), so it lexes only with `CONCORDE_GPU_UNBOUNDED=1`; the CPU lexer is its twin (same tokens and symbol ids).
 
 use super::cfg::Toks;
 use concorde_gpu::{GpuBuffer, MetalContext};
@@ -34,7 +36,7 @@ impl Stack {
     pub fn parse_files_opts(&self, paths: &[PathBuf], bodies: bool) -> Result<Parsed, String> {
         let ctx = &self.ctx;
         let loaded = ctx.load_files(paths, 4)?;
-        let (lex, _) = self.lexer.lex_blocking(ctx, &loaded.bytes, &loaded.file_start)?;
+        let lex = self.lex(&loaded.bytes, &loaded.file_start)?;
         let n = lex.token_count();
         let file_start = ctx.upload_slice(&loaded.file_start)?;
         let input = TokenInput {
@@ -72,6 +74,28 @@ impl Stack {
             ast: res.ast,
             file_tok,
         })
+    }
+}
+
+impl Stack {
+    /// Lexes on the CPU (`concorde_lex::cpu::CpuLexer`), or on the GPU with `CONCORDE_GPU_UNBOUNDED=1`.
+    fn lex(&self, bytes: &GpuBuffer<u8>, file_start: &[u32]) -> Result<LexOutput, String> {
+        let ctx = &self.ctx;
+        if concorde_gpu::safety::unbounded("the GPU lexer").is_ok() {
+            return Ok(self.lexer.lex_blocking(ctx, bytes, file_start)?.0);
+        }
+        let out = concorde_lex::cpu::CpuLexer::new(8).lex_blocking(bytes.as_slice(), file_start)?;
+        Ok(LexOutput::from_columns(
+            ctx.upload_slice(out.kind())?,
+            ctx.upload_slice(out.flags())?,
+            ctx.upload_slice(out.lo())?,
+            ctx.upload_slice(out.hi())?,
+            ctx.upload_slice(out.aux())?,
+            ctx.upload_slice(&[out.token_count() as u32])?,
+            ctx.upload_slice(out.sym_lo())?,
+            ctx.upload_slice(out.sym_hi())?,
+            ctx.upload_slice(&out.status())?,
+        ))
     }
 }
 

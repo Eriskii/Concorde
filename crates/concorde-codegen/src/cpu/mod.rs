@@ -224,29 +224,6 @@ fn named_block(op: &crate::ir::Op) -> Option<u32> {
     }
 }
 
-/// The ops of a module and what its frontend measured of them (`ModuleBuf::measured`), for the pool's threads.
-#[derive(Clone, Copy)]
-struct OpsRef<'a> {
-    ops: &'a [crate::ir::Op],
-    measured: Option<&'a crate::ir::Measured>,
-}
-
-impl OpsRef<'_> {
-    fn of(m: &ModuleBuf) -> OpsRef<'_> {
-        OpsRef { ops: m.ops(), measured: m.measured.as_deref() }
-    }
-
-    /// Words of op `i` of function `r` (`None`: before the first function): as the frontend measured it, or measured
-    /// now.
-    #[inline]
-    fn words(&self, fs: &Funcs, tab: &Tables, r: Option<usize>, i: usize) -> u32 {
-        match (r, self.measured) {
-            (Some(r), Some(ms)) if fs.words[r] != u32::MAX => ms.words[i - ms.lo as usize],
-            _ => tab.op_words(&self.ops[i]),
-        }
-    }
-}
-
 /// Where `place_by_function` put the functions of a stripped image: each function's first word (kept ones one after
 /// the other in the image, the others where they would be with every function kept), the first word of each function
 /// id (`EmitCtx::func_off`), and the ops before the first function.
@@ -329,15 +306,13 @@ impl CpuBackend {
             acc = acc.wrapping_add(if live { w } else { 0 });
         }
         // Each function id's first word: its function's (or, for an id that starts inside one, that op's).
-        let or = OpsRef::of(m);
         let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
         let func_off: Vec<u32> = ffo
             .iter()
             .zip(&fs.of_id)
             .map(|(&o, &r)| match r as usize {
                 r if r == u32::MAX as usize => (0..(o as usize).min(pre)).map(|i| tab.op_words(&ops[i])).sum(),
-                r => (fs.starts[r] as usize..o as usize)
-                    .fold(base[r], |b, i| b.wrapping_add(or.words(fs, tab, Some(r), i))),
+                r => (fs.starts[r] as usize..o as usize).fold(base[r], |b, i| b.wrapping_add(tab.op_words(&ops[i]))),
             })
             .collect();
         (acc, Placed { base, func_off, pre })
@@ -526,23 +501,35 @@ impl CpuBackend {
                 // Each function on its own, its ops' places worked out here (`EmitCtx::local`): a kept one into the image
                 // (and its places into `kept_off`), the others into scratch, each at the place it would have with every
                 // function kept. An op may name only blocks of its own function.
-                let or = OpsRef::of(m);
                 let ko = KeptOff(kept_off.as_mut_ptr());
+                let measured_wrong = std::sync::atomic::AtomicBool::new(false);
                 par_chunks(pool, fs.starts.len() + 1, 32, &|lo, hi| {
-                    let (mut bad, mut scratch, mut offs) = (vec![], Vec::<u32>::new(), Vec::<u32>::new());
+                    let (mut bad, mut scratch) = (vec![], Vec::<u32>::new());
+                    // Per op of the function: its stencil id, and its offset (one more: the end).
+                    let (mut ids, mut offs) = (Vec::<u32>::new(), Vec::<u32>::new());
                     for u in lo..hi {
                         // Unit 0: the ops before the first function.
-                        let (s, e, r, live, b0) = match u.checked_sub(1) {
-                            None => (0, p.pre, None, true, 0),
-                            Some(r) => (fs.starts[r] as usize, fs.end(r, n) as usize, Some(r), fs.live[r], p.base[r]),
+                        let (s, e, live, b0) = match u.checked_sub(1) {
+                            None => (0, p.pre, true, 0),
+                            Some(r) => (fs.starts[r] as usize, fs.end(r, n) as usize, fs.live[r], p.base[r]),
                         };
-                        offs.clear();
+                        (ids.clear(), offs.clear());
                         let mut b = b0;
-                        for i in s..e {
+                        for op in &ops[s..e] {
+                            let (id, w) = tab.op_id_words(op);
+                            ids.push(id);
                             offs.push(b);
-                            b = b.wrapping_add(or.words(fs, tab, r, i));
+                            b = b.wrapping_add(w);
                         }
                         offs.push(b);
+                        // (The frontend's measure of the function, which placed the functions after it, must agree.)
+                        if let Some(r) = u.checked_sub(1)
+                            && fs.words[r] != u32::MAX
+                            && b.wrapping_sub(b0) != fs.words[r]
+                        {
+                            measured_wrong.store(true, Ordering::Relaxed);
+                            continue;
+                        }
                         let lctx = emit::EmitCtx { local: Some((s, &offs[..e - s])), ..ctx };
                         for i in s..e {
                             let (w0, nw) = (offs[i - s], (offs[i - s + 1] - offs[i - s]) as usize);
@@ -563,7 +550,7 @@ impl CpuBackend {
                                 scratch.resize(nw.max(scratch.len()), 0);
                                 &mut scratch[..nw]
                             };
-                            let st = emit::emit_op(&lctx, &ops[i], words, text_vm + 4 * w0 as u64);
+                            let st = emit::emit_op_id(&lctx, &ops[i], ids[i - s], words, text_vm + 4 * w0 as u64);
                             if st.no_stencil || st.bad {
                                 bad.push((i as u32, if st.no_stencil { NO_STENCIL_MSG } else { NO_FIT_MSG }, live));
                             }
@@ -573,6 +560,11 @@ impl CpuBackend {
                         bad_ops.lock().unwrap().extend(bad);
                     }
                 });
+                if measured_wrong.into_inner() {
+                    return Err(CompileError::Other(
+                        "code generation: a function's words differ from what its frontend measured".into(),
+                    ));
+                }
             }
             _ => par_chunks(pool, n, 4096, &|lo, hi| {
                 let mut bad = vec![];

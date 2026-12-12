@@ -238,7 +238,7 @@ fn unwind_tables_skip_functions_left_out() {
 }
 
 /// What lowering's merge records (`ModuleBuf::measured`), worked out from the ops of a module whose functions all start
-/// at a `Prologue` (`lo` ops before the first measured function are left to the back end).
+/// at a `Prologue` (the ops before `lo` are left to the back end).
 fn measure(m: &ModuleBuf, lo: usize) -> concorde_codegen::ir::Measured {
     use concorde_codegen::ir::{LPAD_CATCH, MeasuredFn, REF_DATA};
     let sc = concorde_codegen::cpu::StencilCheck::new();
@@ -263,8 +263,7 @@ fn measure(m: &ModuleBuf, lo: usize) -> concorde_codegen::ir::Measured {
         let words = ops[first as usize..end].iter().map(|op| sc.op_words(op)).sum();
         funcs.push(MeasuredFn { first, id, words, pads, refs: (0, r0, refs.len() as u32) });
     }
-    let words = ops[lo..].iter().map(|op| sc.op_words(op)).collect();
-    concorde_codegen::ir::Measured { lo: lo as u32, hi: ops.len() as u32, words, funcs, refs: vec![refs] }
+    concorde_codegen::ir::Measured { lo: lo as u32, hi: ops.len() as u32, funcs, refs: vec![refs] }
 }
 
 /// The back end with what the frontend measured gives the bytes it gives measuring everything itself, also after a

@@ -128,6 +128,12 @@ fn movw(base_x: u32, base_w: u32, wide: bool, imm: u32, hw: u32) -> u32 {
 
 /// Emit op number `_gid` into `out` (its words, starting at op offset `w0`), `pc0` its virtual address.
 pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
+    let id = if matches!(op.code, OP_CONST | OP_COPYN | OP_MEMCPY) { NO_STENCIL } else { x.t.stencil_id(op) };
+    emit_op_id(x, op, id, out, pc0)
+}
+
+/// `emit_op` with the op's stencil id (`Tables::stencil_id`) already looked up (`NO_STENCIL` for the ops without one).
+pub fn emit_op_id(x: &EmitCtx, op: &Op, id: u32, out: &mut [u32], pc0: u64) -> OpStatus {
     let mut bad = false;
     if op.code == OP_CONST {
         let (_, neg, wide) = const_plan(op);
@@ -207,7 +213,6 @@ pub fn emit_op(x: &EmitCtx, op: &Op, out: &mut [u32], pc0: u64) -> OpStatus {
             }
         }
     } else {
-        let id = x.t.stencil_id(op);
         if id == NO_STENCIL {
             return OpStatus { no_stencil: true, bad: false };
         }

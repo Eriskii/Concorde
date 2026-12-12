@@ -249,20 +249,14 @@ pub fn merge(
     let span = concorde_cpu::trace::span("merge: data and ops");
     // What the copy threads measure for the back end (`Measured`): every op they write and every function they place.
     let lo = out.n_ops as u32;
-    let mut measured = Measured {
-        lo,
-        hi: o,
-        words: vec![0; (o - lo) as usize],
-        funcs: vec![MeasuredFn::default(); n_placed as usize],
-        refs: vec![],
-    };
+    // Every placed function is written by exactly one copy thread: the list is reserved here and gets its length once
+    // every thread is done.
+    let mut measured = Measured { lo, hi: o, funcs: Vec::with_capacity(n_placed as usize), refs: vec![] };
     let stencils = StencilCheck::new();
     let cols = Cols {
         ops: out.ops.as_mut_slice().as_mut_ptr(),
         funcs: out.func_first_op.as_mut_slice().as_mut_ptr(),
         blocks: out.block_first_op.as_mut_slice().as_mut_ptr(),
-        words: measured.words.as_mut_ptr(),
-        words_lo: lo,
         measured: measured.funcs.as_mut_ptr(),
     };
     let srcs: Vec<(Src, &[u32])> = shards
@@ -332,6 +326,9 @@ pub fn merge(
     out.n_ops = o as usize;
     out.n_funcs = n_funcs;
     out.n_blocks = b as usize;
+    // SAFETY: every copy thread finished without a panic (`misses` counts one), and together they wrote every placed
+    // function (see `measured` above).
+    unsafe { measured.funcs.set_len(n_placed as usize) };
     out.measured = Some(Box::new(measured));
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
     Ok(Merged { shifts, statics, missing, ext_calls })
@@ -346,21 +343,18 @@ pub struct Merged {
     pub ext_calls: Vec<u32>,
 }
 
-/// The merged module's columns, written by several threads at once at disjoint places: and what they measure
-/// (`Measured`: words by op index, functions by their position in op order).
+/// The merged module's columns, written by several threads at once at disjoint places, and what they measure
+/// (`Measured`: functions by their position in op order).
 #[derive(Clone, Copy)]
 struct Cols {
     ops: *mut Op,
     funcs: *mut u32,
     blocks: *mut u32,
-    words: *mut u32,
-    /// The op index of `words[0]`.
-    words_lo: u32,
     measured: *mut MeasuredFn,
 }
 
-// SAFETY: each thread writes only the ops, function starts, block starts, words and measured functions of the
-// functions its shard lowered, whose places (`merge`) do not overlap; nothing reads them until every thread is done.
+// SAFETY: each thread writes only the ops, function starts, block starts and measured functions of the functions its
+// shard lowered, whose places (`merge`) do not overlap; nothing reads them until every thread is done.
 unsafe impl Send for Cols {}
 unsafe impl Sync for Cols {}
 
@@ -454,13 +448,9 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
                 _ => {}
             }
             // (Only `GlobalAddr`'s `a` changes after this, which no op's words depend on.)
-            let w = stencils.op_words(&op);
-            words += w;
+            words += stencils.op_words(&op);
             // SAFETY: see `Cols`.
-            unsafe {
-                *cols.ops.add(new_op as usize + k) = op;
-                *cols.words.add((new_op - cols.words_lo) as usize + k) = w;
-            }
+            unsafe { *cols.ops.add(new_op as usize + k) = op };
         }
         let mf_rec = MeasuredFn { first: new_op, id: mf, words, pads, refs: (shard, refs0, refs.len() as u32) };
         // SAFETY: see `Cols`.

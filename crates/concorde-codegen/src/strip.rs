@@ -136,7 +136,6 @@ fn usable(ms: &Measured, n: usize) -> bool {
     ms.lo <= ms.hi
         && ms.hi as usize <= n
         && (!ms.funcs.is_empty() || ms.lo == ms.hi)
-        && ms.words.len() == (ms.hi - ms.lo) as usize
         && ms.funcs.first().is_none_or(|f| f.first == ms.lo)
         && ms.funcs.windows(2).all(|w| w[0].first < w[1].first)
         && ms.funcs.last().is_none_or(|f| f.first < ms.hi)

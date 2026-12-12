@@ -94,14 +94,13 @@ pub struct ModuleBuf {
 }
 
 /// The functions whose ops fill `ops[lo..hi]` (one after the other, each from its `Prologue`), measured by the frontend
-/// that wrote them: per op its instruction words (`StencilCheck::op_words`), per function its words, whether a call in it
-/// has a landing pad, and what it refers to. A change to a function's ops after that is announced with `forget`.
+/// that wrote them: per function its instruction words (the sum of `StencilCheck::op_words` over its ops), whether a
+/// call in it has a landing pad, and what it refers to. A change to a function's ops after that is announced with
+/// `forget`.
 #[derive(Default)]
 pub struct Measured {
     pub lo: u32,
     pub hi: u32,
-    /// Words of op `lo + i`.
-    pub words: Vec<u32>,
     /// The functions, in op order.
     pub funcs: Vec<MeasuredFn>,
     /// Their references, in pieces (`MeasuredFn::refs`): a function id (`Call`, `FuncAddr`), or a data offset with

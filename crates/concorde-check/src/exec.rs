@@ -256,6 +256,7 @@ pub(crate) fn part_of(chk: &mut Chk, idx: &[usize], base: Base, pre: Option<&cra
     };
     let _p = prof::span(sp::EXPORT);
     let mut ex = Export::new(&chk.s.tcx, base);
+    ex.closure_min = chk.w.defs.len() as u32;
     for tb in typed.iter_mut() {
         ex.body(tb);
     }

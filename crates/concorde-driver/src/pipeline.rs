@@ -39,9 +39,19 @@ fn ms(t: Instant) -> f64 {
 /// threads: lower 47-48 ms against 58-63 for 8 shards on 8 threads (std hello, docs/SPEED.md).
 const LOWER_SHARDS: usize = 16;
 
-/// Chunk sizes of the type checker's waves (nodes, bodies).
+/// Chunk sizes of the type checker's waves (nodes, bodies). A body's results do not depend on the other bodies of its
+/// chunk, so these only trade per-chunk overhead against balance; `CONCORDE_CHECK_CHUNK=nodes,bodies` overrides them.
 const WAVE_NODES: usize = 4000;
 const WAVE_BODIES: usize = 64;
+
+fn wave_sizes() -> (usize, usize) {
+    let v = std::env::var("CONCORDE_CHECK_CHUNK").unwrap_or_default();
+    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().ok());
+    match (it.next().flatten(), it.next().flatten()) {
+        (Some(n), Some(b)) if n > 0 && b > 0 => (n, b),
+        _ => (WAVE_NODES, WAVE_BODIES),
+    }
+}
 
 /// The uptime clock at the end of the stages (`CONCORDE_EXIT_STAMP`, `main.rs`).
 pub static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -546,7 +556,8 @@ fn check_cpu(
             let _s = trace::span("ADT table");
             (inputs.build(), ms(t))
         });
-        let r = run_typed_shared(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, later);
+        let (wn, wb) = wave_sizes();
+        let r = run_typed_shared(f, w, tcx, bodies, threads, wn, wb, later);
         (r, adts.join().expect("ADT table thread"))
     })
 }
@@ -562,7 +573,8 @@ fn check_gpu(
     sc: &mut Score,
 ) -> (Option<concorde_check::exec::TypedRun>, Vec<concorde_check::ast::Body>) {
     let opts = concorde_check::gpu::lockstep::Opts::from_env();
-    match concorde_check::gpu::lockstep::run_typed_gpu(f, w, tcx, bodies, threads, WAVE_NODES, WAVE_BODIES, opts) {
+    let (wn, wb) = wave_sizes();
+    match concorde_check::gpu::lockstep::run_typed_gpu(f, w, tcx, bodies, threads, wn, wb, opts) {
         Ok((r, rec, gs)) => {
             sc.notes.push(format!(
                 "check on the GPU: {:.1} ms GPU in {} command buffers ({} submissions, {} items, {} chunk rounds), \

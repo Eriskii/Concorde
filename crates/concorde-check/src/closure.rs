@@ -22,17 +22,21 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
-        if b.fl(n) & (k::F_ASYNC | k::F_CL_STATIC) != 0 {
+        // A closure with a `yield` of its own is a coroutine (`#[coroutine]`; static ones may borrow across yields).
+        let coro = crate::coroutine::has_own_yield(b, n);
+        // An `async` closure returns its body, an `async` block (`prep::flatten::mark_async_closures`).
+        let async_body = b.kids(n).last().is_some_and(|&c| crate::coroutine::is_closure_like(b, c));
+        if (b.fl(n) & k::F_ASYNC != 0 && !async_body) || (b.fl(n) & k::F_CL_STATIC != 0 && !coro) {
             return self.unsupported(bi, "async/static closure");
         }
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let body = *kids.last().unwrap();
         let mut ins = vec![];
         for &c in &kids {
             if b.kind[c as usize] != k::PARAM {
                 continue;
             }
-            let ck_ = b.kids(c);
+            let ck_ = b.kid_list(c);
             let pat = ck_[0];
             let pt = match (b.fl(c) & k::F_HAS_TY != 0, ck_.get(1)) {
                 (true, Some(&tn)) => self.lower_ty(bi, tn),
@@ -61,6 +65,20 @@ impl Chk<'_> {
             self.fresh()
         };
         self.closure_ret.insert(g, ret);
+        let marker = if coro {
+            let resume = match ins.len() {
+                0 => ty::UNIT,
+                1 => ins[0],
+                _ => {
+                    self.unsupported(bi, "coroutine with several parameters");
+                    ty::ERROR
+                }
+            };
+            ins = vec![resume];
+            Some(self.coro_marker(g, concorde_ty::consts::coro::PLAIN, resume))
+        } else {
+            None
+        };
         let bt = self.ty[self.g(bi, body) as usize];
         if annotated {
             self.coerce_site(bi, self.g(bi, body), bt, ret);
@@ -81,13 +99,21 @@ impl Chk<'_> {
             });
             self.stats.created[pk::COERCE as usize] += 1;
         }
-        // The closure type.
+        let ct = self.closure_ty(bi, n, ins, ret, marker);
+        self.unify(t, ct);
+    }
+
+    /// A new closure (or coroutine, with its `marker` kind) type for closure-like node `n`: its stand-in def, numbered
+    /// and named per enclosing closure like rustc's def paths, over the generics of the owner.
+    pub fn closure_ty(&mut self, bi: usize, n: u32, ins: Vec<u32>, ret: u32, marker: Option<u32>) -> u32 {
+        let b = self.bodies[bi];
+        let g = self.g(bi, n);
         let owner = self.bi[bi].def;
         // Numbering is per enclosing closure (or the fn itself), like rustc's def paths.
         let mut enclosing = NONE;
         let mut anc = b.parent[n as usize];
         while anc != NONE {
-            if b.kind[anc as usize] == k::E_CLOSURE {
+            if crate::coroutine::is_closure_like(b, anc) {
                 enclosing = self.g(bi, anc);
                 break;
             }
@@ -114,10 +140,9 @@ impl Chk<'_> {
         let lid = self.s.tcx.intern_list(&l);
         let sig = self.mk(tk::FN_PTR, lid, 0);
         let unit = ty::UNIT;
-        args.extend([ty::INT0, sig, unit]);
+        args.extend([marker.unwrap_or(ty::INT0), sig, unit]);
         let al = self.s.tcx.intern_list(&args);
-        let ct = self.mk(tk::CLOSURE, def, al);
-        self.unify(t, ct);
+        self.mk(tk::CLOSURE, def, al)
     }
 
     pub fn closure_ret_var(&mut self, bi: usize, p: u32) -> u32 {

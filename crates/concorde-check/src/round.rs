@@ -149,6 +149,7 @@ impl<'w> Chk<'w> {
             }
             inf.census = Some(Box::new(crate::gpu::census::InferCensus { owner, drains: 0 }));
         }
+        let ents0 = s.tcx.ents.len() as u32;
         Chk {
             f,
             w,
@@ -183,10 +184,12 @@ impl<'w> Chk<'w> {
             cl_info: FxMap::default(),
             cap_copy: FxMap::default(),
             cl_expected: FxMap::default(),
+            coro: FxMap::default(),
             never_to: FxMap::default(),
             diverging: vec![],
             coerce_to: FxMap::default(),
             census: None,
+            ents0,
         }
     }
 

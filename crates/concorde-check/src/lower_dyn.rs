@@ -12,7 +12,7 @@ impl Chk<'_> {
     pub fn lower_dyn(&mut self, bi: usize, n: u32) -> u32 {
         let b = self.bodies[bi];
         let (mut principal, mut autos, mut args, mut binds) = (u32::MAX, vec![], vec![], vec![]);
-        for bound in b.kids(n) {
+        for bound in b.kid_list(n) {
             if b.kind[bound as usize] != k::TRAIT_BOUND || b.fl(bound) & k::F_MAYBE != 0 {
                 continue;
             }

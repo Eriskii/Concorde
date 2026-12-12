@@ -40,7 +40,11 @@ impl Fx<'_, '_, '_> {
         if self.fl(n) & k::F_TRY != 0 {
             return self.try_block_expr(n);
         }
-        let t = self.nty(n)?;
+        // The block of an `async` / `gen` body being lowered has the coroutine's value type (its node is the coroutine).
+        let t = match &self.coro {
+            Some(c) if c.node == n => c.value_ty,
+            _ => self.nty(n)?,
+        };
         // `const { .. }` runs at compile time; one of a zero-sized type (`const { assert!(..) }`) leaves nothing to
         // do at run time. Others are evaluated where they stand (the same value).
         if self.fl(n) & k::F_CONST != 0 && self.tl(t)?.size == 0 {
@@ -427,11 +431,15 @@ impl Fx<'_, '_, '_> {
 
     /// Stages the result, runs the drops of every open scope, and returns.
     pub fn emit_return(&mut self, v: Option<(V, u32)>) -> R<()> {
-        self.stage_return(v, true)
+        // A coroutine's value completes it (`coro.rs`).
+        if self.coro.is_some() {
+            return self.coro_complete(v);
+        }
+        self.emit_ret_value(v, true)
     }
 
-    /// Stages the result, runs the drops of every open scope if `drops`, and returns.
-    pub fn stage_return(&mut self, v: Option<(V, u32)>, drops: bool) -> R<()> {
+    /// Returns `v` (of the fn's return type), dropping every live entry first when `drop`.
+    pub fn emit_ret_value(&mut self, v: Option<(V, u32)>, drop: bool) -> R<()> {
         let rt = self.ret_ty;
         let rtl = self.tl(rt)?;
         let abi = Abi::of(&rtl);
@@ -458,7 +466,7 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
-        if drops {
+        if drop {
             self.drop_live()?;
         }
         match staged {

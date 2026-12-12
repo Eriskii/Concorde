@@ -14,7 +14,7 @@ use concorde_ty::solve_cpu::world::Pred;
 use concorde_ty::solve_cpu::{Tcx, World};
 
 /// The outermost `TY_IMPL` nodes strictly inside `n`, in pre-order (one pass over the subtree's node range).
-fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
+pub(super) fn impl_nodes(d: &Dump<'_>, n: u32, out: &mut Vec<u32>) {
     let (head, size) = (d.c.parsed.ast.head.as_slice(), d.c.parsed.ast.size.as_slice());
     let (mut i, end) = (n + 1, n + size[n as usize]);
     while i < end {
@@ -41,7 +41,7 @@ impl PathRes<'_> {
 }
 
 /// Replaces the `ERROR(impl-trait)` leaves of `t` in occurrence order by `repl` (no memoization: equal leaves differ).
-fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut usize) -> u32 {
+pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, leaf: u32, repl: &[u32], next: &mut usize) -> u32 {
     let _ = leaf;
     if tcx.kind(t) == tk::ERROR && tcx.ent(t)[1] == err::IMPL_TRAIT {
         let r = repl.get(*next).copied().unwrap_or(t);
@@ -102,7 +102,7 @@ fn bound_args(dump: &Dump<'_>, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Ve
 /// Predicate rows of the bounds that are children of `holder` (an `impl Trait` node, or an associated-type bound
 /// `Name: Bounds`) for the type `self_ty`, with `tags`; the associated-type bounds inside them recursively.
 #[allow(clippy::too_many_arguments)]
-fn bound_rows(
+pub(super) fn bound_rows(
     dump: &Dump<'_>,
     paths: &PathRes<'_>,
     w: &World,
@@ -189,7 +189,21 @@ fn assoc_bound_rows(
 }
 
 /// A stand-in def for an opaque type (like the checker's closure defs: kind 0, no node), appended to every per-def table.
-fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32, rows: Vec<Pred>) -> u32 {
+pub(super) fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32, rows: Vec<Pred>) -> u32 {
+    new_opaque_def_named(f, w, parent, parent, k, node, rows)
+}
+
+/// `new_opaque_def` with its path under `path_parent` (a type alias `impl Trait`'s is the alias's, as rustc names it,
+/// while its parent def is the defining fn).
+pub(super) fn new_opaque_def_named(
+    f: &mut Facts,
+    w: &mut World,
+    parent: u32,
+    path_parent: u32,
+    k: usize,
+    node: u32,
+    rows: Vec<Pred>,
+) -> u32 {
     use concorde_ty::solve_cpu::world::DefInfo;
     let id = w.defs.len() as u32;
     w.defs.push(DefInfo { kind: 0, parent, name: NONE, node });
@@ -201,7 +215,7 @@ fn new_opaque_def(f: &mut Facts, w: &mut World, parent: u32, k: usize, node: u32
     w.pred_first.push(w.preds.len() as u32);
     w.pred_count.push(rows.len() as u32);
     w.preds.extend(rows);
-    f.paths.push_child(parent, &format!("{{opaque#{k}}}"));
+    f.paths.push_child(path_parent, &format!("{{opaque#{k}}}"));
     f.gen_total.push(w.gen_total[parent as usize]);
     f.parents.push(parent);
     f.names.push(NONE);
@@ -288,6 +302,8 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     f.syms.push("impl Trait".to_string());
     f.impl_sym = impl_sym;
     let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
+    let sizedness =
+        ["core::marker::Sized", "core::marker::MetaSized", "core::marker::PointeeSized"].map(|p| f.lookup(p));
     for (d, impls, ret_impls) in sites {
         let d = *d;
         let sig = w.ty_of[d as usize];
@@ -306,6 +322,31 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         let mut rows: Vec<Pred> = vec![];
         for (j, &im) in impls.iter().enumerate() {
             rows.extend(bound_rows(dump, &paths, w, tcx, im, repl[j], fn_once_output, ppk::TAG_PRED, 0));
+            // The implicit sizedness bound of a type parameter (`impl Trait` is one): `Sized`, or `MetaSized` with
+            // `?Sized`, none with an explicit sizedness bound (the predicate kernel's `sizedness_of_bounds`). Without
+            // it, `Enumerate<impl Iterator>: Iterator` (whose impl needs `I: Sized`) did not hold, and no method of
+            // the adapter was found.
+            let (mut relaxed, mut explicit) = (false, false);
+            for b in dump.children(im) {
+                if dump.kind(b) != k::TRAIT_BOUND {
+                    continue;
+                }
+                let Some(rs) = paths.get(b) else { continue };
+                if res::class(rs) == res::DEF && sizedness.contains(&res::payload(rs)) {
+                    if dump.flags(b) & k::F_MAYBE != 0 {
+                        relaxed = true;
+                    } else {
+                        explicit = true;
+                    }
+                }
+            }
+            if !explicit {
+                let tr = sizedness[relaxed as usize];
+                if tr != u32::MAX {
+                    let la = tcx.intern_list(&[repl[j]]);
+                    rows.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
+                }
+            }
         }
         // The def's own rows first (relocated to the end of the table, new ones appended), then the opaque defs.
         let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
@@ -329,6 +370,71 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
         }
         let mut next = 0;
         w.ty_of[d as usize] = replace_in_order(tcx, sig, leaf, &repl, &mut next);
+    }
+}
+
+/// `async fn f(..) -> T` and `gen fn f(..) -> T` return an opaque `impl Future<Output = T>` (`impl Iterator<Item =
+/// T>`): its hidden type is the body's, an `async move` (`gen move`) block (`flatten_fn`, `coroutine.rs`). The header
+/// lowering leaves an `async fn`'s output an error (`err::ASYNC`): `T` is its return type node's lowered type.
+pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx) {
+    let size = dump.c.parsed.ast.size.as_slice();
+    let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
+    let (iter, item) =
+        (f.lookup("core::iter::traits::iterator::Iterator"), f.lookup("core::iter::traits::iterator::Iterator::Item"));
+    if [fut, output, iter, item].contains(&NONE) {
+        return;
+    }
+    let impl_sym = f.impl_sym;
+    for def in &dump.defs {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
+            continue;
+        }
+        let fl = dump.flags(def.node);
+        let (tr, assoc) = match (fl & k::F_ASYNC != 0, fl & k::F_GEN != 0) {
+            (true, false) => (fut, output),
+            (false, true) => (iter, item),
+            _ => continue,
+        };
+        let d = def.id;
+        let sig = w.ty_of[d as usize];
+        if sig == 0 || tcx.kind(sig) != tk::FN_PTR {
+            continue;
+        }
+        let mut l = tcx.list(tcx.ent(sig)[1]).to_vec();
+        let t = if tr == fut {
+            if l.last() != Some(&(ty::ERR0 + err::ASYNC)) {
+                continue;
+            }
+            // The return type node follows `PARAMS` (found by skipping subtrees).
+            let (mut c, end) = (def.node + 1, def.node + size[def.node as usize]);
+            while c < end && dump.kind(c) != k::PARAMS {
+                c += size[c as usize].max(1);
+            }
+            let rn = c + size.get(c as usize).copied().unwrap_or(1).max(1);
+            let has_ret = fl & k::F_HAS_RET != 0 && c < end && rn < end;
+            match has_ret {
+                true if (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(rn)) => match dump.out_of(rn) {
+                    Some(t) => t,
+                    None => continue,
+                },
+                true => continue,
+                false => ty::UNIT,
+            }
+        } else {
+            *l.last().unwrap()
+        };
+        let ident = identity(f, w, tcx, d, impl_sym);
+        let od = new_opaque_def(f, w, d, 0, def.node, vec![]);
+        let o = tcx.mk_list_ty(tk::ALIAS_OPAQUE, od, &ident);
+        let la = tcx.intern_list(&[o]);
+        let al = tcx.alias(assoc, &[o]);
+        w.pred_first[od as usize] = w.preds.len() as u32;
+        w.pred_count[od as usize] = 2;
+        w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: la, b: tr });
+        w.preds.push(Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: al, b: t });
+        *l.last_mut().unwrap() = o;
+        let nl = tcx.intern_list(&l);
+        w.ty_of[d as usize] = tcx.mk(tk::FN_PTR, nl, 0);
     }
 }
 

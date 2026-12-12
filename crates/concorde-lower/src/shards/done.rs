@@ -306,8 +306,10 @@ pub(super) fn merged(
     let dead = Dead(graves, apps, logs, spans, pool, claim_order, bm);
     if std::env::var_os("CONCORDE_LOWER_FREE_DEAD").is_none_or(|v| v != "0") {
         std::thread::spawn(move || {
-            // Below the pool's workers (`Utility`), so that it takes only cores codegen leaves idle.
-            concorde_cpu::Qos::Background.set_current();
+            // At the pool workers' class (`Utility`): at `Background` it often had not run when the process ended
+            // (code generation takes about 6 ms), and what it had not freed went to the kernel's teardown at exit
+            // (docs/SPEED.md, "Exit").
+            concorde_cpu::Qos::Utility.set_current();
             let _s = trace::span("lower: free the shards' graves and modules");
             drop(dead)
         });

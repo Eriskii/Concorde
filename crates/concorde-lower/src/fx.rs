@@ -63,6 +63,51 @@ pub struct CloEnv {
     pub offs: Vec<u32>,
 }
 
+/// The body of a coroutine being lowered (`coro.rs`): its objects live in the coroutine's body area, its frame is saved
+/// there while it is suspended.
+pub struct CoroFx {
+    pub flavor: u32,
+    /// The coroutine (the first parameter), and a pointer to its body area (set again at every entry).
+    pub env: Slot,
+    pub stor: Slot,
+    pub state_off: u32,
+    pub stor_off: u32,
+    /// Bytes of the body area the body's objects take so far (`obj`), and whether one wanted more than 16-byte
+    /// alignment (an error at the end).
+    pub stor_size: u32,
+    pub too_aligned: bool,
+    /// The resume argument (over its parameter) and its type.
+    pub arg: Pl,
+    pub arg_ty: u32,
+    /// 0 resume, 1 drop.
+    pub mode: Slot,
+    /// Per suspend point k (state `3 + k`): the block that goes on after it, and the entries live there (its drop
+    /// path).
+    pub resumes: Vec<Block>,
+    pub suspend_live: Vec<Vec<DropEnt>>,
+    /// The frame ranges saved while suspended: `[lo0, hi0)` below the parameters (the narrow-slot pool of a retry),
+    /// `[lo1, end)` above them.
+    pub snap: (u32, u32, u32),
+    /// Ops patched by `finish`: (op index, `coro::PATCH_*`).
+    pub patches: Vec<(usize, u8)>,
+    /// Slots every suspension and resumption reuses: the saved frame's address and the frame's, twice, and a state
+    /// constant (a coroutine with many suspend points would otherwise push narrow slots out of reach).
+    pub scratch: [Slot; 5],
+    /// The resume fn's result (`CoroutineState<Y, R>`, `Poll<R>`, `Option<Y>`), the yield and the return types.
+    pub state_ty: u32,
+    pub yield_ty: u32,
+    pub value_ty: u32,
+    /// The entry's dispatch (emitted by `finish`), where the body starts (state 0), and the entries of the by-value
+    /// captures (the drop path of state 0).
+    pub dispatch: Block,
+    pub start: Block,
+    pub start_ents: Vec<DropEnt>,
+    /// The coroutine node (the location of its resumed-after panics).
+    pub node: u32,
+    /// The type being lowered (`body area` measured or checked against the layout).
+    pub cty: u32,
+}
+
 pub struct Fx<'c, 'a, 'm> {
     pub cx: &'c mut Cx<'a>,
     pub b: FuncBuilder<'m>,
@@ -162,6 +207,8 @@ pub struct Fx<'c, 'a, 'm> {
     /// The blocks that abort a panic out of cleanup code (`panic_in_cleanup`) and out of a fn whose ABI cannot unwind
     /// (`panic_cannot_unwind`), once needed.
     pub terminate: [Option<Block>; 2],
+    /// A coroutine body (`coro.rs`).
+    pub coro: Option<Box<CoroFx>>,
 }
 
 pub const OUT_ARGS: u32 = 192;
@@ -237,6 +284,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             level_stack: vec![],
             nounwind: false,
             terminate: [None; 2],
+            coro: None,
         }
     }
 
@@ -290,6 +338,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::ONCE => Fx::lower_once_shim(cx, m, key, fid),
             kind::ANON_CONST => Fx::lower_anon_const(cx, m, key, fid),
             kind::REIFY => Fx::lower_reify_shim(cx, m, key, fid),
+            kind::CORO => Fx::lower_coro(cx, m, key, fid),
+            kind::CORO_SHIM => Fx::lower_coro_shim(cx, m, key, fid),
             k => Err(format!("unknown instance kind {k}")),
         }
     }
@@ -316,6 +366,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     pub fn finish(mut self) -> R<()> {
         self.b.trap();
         self.b.block();
+        if self.coro.is_some() {
+            self.coro_dispatch()?;
+        }
         self.emit_panics()?;
         self.emit_pads()?;
         self.b.place(self.init_blk);
@@ -330,6 +383,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             for &i in &self.far_ops {
                 self.b.m.ops.as_mut_slice()[i].a += base;
             }
+        }
+        if self.coro.is_some() {
+            self.coro_patch()?;
         }
         self.b.finish();
         Ok(())

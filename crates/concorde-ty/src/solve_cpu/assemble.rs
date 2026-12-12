@@ -125,6 +125,30 @@ impl Solver<'_> {
         false
     }
 
+    /// Whether the clause `args[0]: tr<args[1..]>` (`args` a list id) is one of the declared bounds of the associated
+    /// type `args[0]` projects, elaborated, exactly as `env.rs` adds them (not a where-clause). At most 64 bounds read.
+    fn is_alias_bound(&mut self, tr: u32, args: u32) -> bool {
+        let g0 = self.tcx.list(args).first().copied().unwrap_or(0);
+        if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
+            return false;
+        }
+        let e = self.tcx.ent(g0);
+        let (item, pargs) = (e[1], self.tcx.list(e[2]).to_vec());
+        for pr in self.w.preds_of(item).iter().take(64).copied().collect::<Vec<_>>() {
+            if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 || pr.kind != pk::TRAIT {
+                continue;
+            }
+            let elems = self.tcx.list(pr.a).to_vec();
+            let sub = self.tcx.subst_all(&elems, &pargs);
+            for (t, a2) in self.elaborate(pr.b, &sub) {
+                if t == tr && self.tcx.list(args) == a2.as_slice() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The term of `<args[0] as Tr>::item` from the bounds of the associated type `args[0]` projects: a binding in
     /// one (`type D: DInt<H = Self>`), or a supertrait's (`Int: BitAnd<Output = Self>`). `None`: rigid.
     pub(crate) fn alias_bound_proj(&mut self, item: u32, args: &[u32]) -> Option<u32> {
@@ -177,16 +201,61 @@ impl Solver<'_> {
         let mut n_checks = 0u32;
         // where-clauses
         for (i, c) in super::solver::env_clauses(self.table.envs, &self.envs, env).iter().enumerate() {
-            if let Clause::Trait { trait_def, args } = *c {
+            // Clauses of other traits are skipped before their types are read (envs reach hundreds of clauses).
+            if let Clause::Trait { trait_def, args } = *c
+                && trait_def == tr
+            {
                 // A clause about a projection says nothing about a concrete type (it would have been normalized).
                 let (c0, g0) = (self.tcx.list(args)[0], self.tcx.kind(goal[0]));
                 if self.tcx.kind(c0) == tk::ALIAS_PROJ && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR) {
                     continue;
                 }
-                n_checks += (trait_def == tr) as u32;
-                if trait_def == tr && clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
+                n_checks += 1;
+                if clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
+            }
+        }
+        // Several where-clauses match: rustc's choice between them, approximated.
+        // - A clause that matches only by taking an unnormalized projection for the goal's type (`clause_matches`
+        //   assumes such pairs equal) loses to one that matches exactly: `<<R as Try>::Residual as Residual<Option<I>>>
+        //   ::TryType: Try` is the item bound of that very alias, not of `<.. as Residual<<R as Try>::Output>>::TryType`.
+        // - The env holds the item bounds of the projections it mentions next to the where-clauses (`env.rs`); rustc
+        //   keeps them apart (alias-bound candidates) and takes a where-clause over them. In `try_collect`, the goal
+        //   `<I::Item as Try>::Residual: Residual<?U>` matches the where-clause `..: Residual<B>` and the item bound
+        //   `..: Residual<<I::Item as Try>::Output>` (`type Residual: Residual<Self::Output>`): rustc picks the first.
+        if a.cands.len() >= 2 {
+            let args: Vec<u32> = {
+                let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
+                a.cands
+                    .iter()
+                    .map(|c| match cl[c.id as usize] {
+                        Clause::Trait { args, .. } => args,
+                        _ => 0,
+                    })
+                    .collect()
+            };
+            let exact: Vec<bool> = args
+                .iter()
+                .map(|&l| {
+                    let mut st = UState::new(0);
+                    l != 0 && clause_matches(&self.tcx, self.tcx.list(l), goal, &mut st) && st.deferred.is_empty()
+                })
+                .collect();
+            let keep_exact = exact.contains(&true) && exact.contains(&false);
+            let from_bound: Vec<bool> = args
+                .iter()
+                .zip(&exact)
+                .map(|(&l, &e)| l != 0 && (e || !keep_exact) && self.is_alias_bound(tr, l))
+                .collect();
+            let keep_where = (0..args.len()).any(|k| (exact[k] || !keep_exact) && from_bound[k])
+                && (0..args.len()).any(|k| (exact[k] || !keep_exact) && !from_bound[k]);
+            if keep_exact || keep_where {
+                let mut k = 0;
+                a.cands.retain(|_| {
+                    k += 1;
+                    (exact[k - 1] || !keep_exact) && !(keep_where && from_bound[k - 1])
+                });
             }
         }
         // Alias bounds: a goal on a projection `<X as Tr>::A` holds by the bounds `A` is declared with (`type

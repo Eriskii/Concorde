@@ -4,7 +4,7 @@ use crate::cx::Chk;
 use crate::fire::Fire;
 use concorde_ty::consts::{tk, ty};
 use concorde_ty::print::Printer;
-use concorde_ty::solve_cpu::Status;
+use concorde_ty::solve_cpu::{Status, Why};
 
 impl Chk<'_> {
     /// Whether `t` (resolved) holds an integer or float variable still undecided.
@@ -17,6 +17,14 @@ impl Chk<'_> {
                 .any_node(r, concorde_ty::consts::tf::HAS_INFER, &|tcx, y| matches!(tcx.as_infer(y), Some((_, 1 | 2))))
     }
 
+    /// Whether one of `args` (resolved) still holds an inference variable.
+    fn has_open_var(&mut self, args: &[u32]) -> bool {
+        args.iter().any(|&a| {
+            let r = self.resolve(a);
+            r & concorde_ty::consts::CONST_TAG == 0 && self.s.tcx.flags(r) & concorde_ty::consts::tf::HAS_INFER != 0
+        })
+    }
+
     pub fn fire_oblig(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
         let bi = p.body as usize;
@@ -25,7 +33,9 @@ impl Chk<'_> {
         if self.is_unresolved_var(args[0]) {
             return Fire::Wait;
         }
-        let fp = self.fingerprint(&args);
+        // The resolved arguments are those the solver gets below (nothing in between binds a variable).
+        let ra = self.resolved(&args);
+        let fp = Self::hash_resolved(&ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }
@@ -60,11 +70,14 @@ impl Chk<'_> {
         }
         // A closure meeting an `Fn*` bound: the nested equality of the argument tuple binds the parameter variables.
         let sh = self.shallow(args[0]);
-        let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once].contains(&p.a);
+        // So does a coroutine meeting `Coroutine<R>`: its resume type is `R`.
+        let coro_tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COROUTINE as usize - 1];
+        let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a);
         self.use_eval = fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF);
         self.register_nested = true;
-        let st = self.solve_trait(bi, p.a, &args, true);
+        let ans = self.solve_trait_ans(bi, p.a, &args, true);
         self.register_nested = false;
+        let st = ans.status;
         // A selected impl whose nested obligations decide an integer or float literal's type: rustc registers them
         // (`Result<i64, E>: Product<Result<{integer}, E>>` needs `i64: Product<{integer}>`, which only `i64`
         // satisfies); the evaluation reports what they bound.
@@ -74,10 +87,18 @@ impl Chk<'_> {
         }
         self.use_eval = false;
         if crate::dbg::on(crate::dbg::OBL) {
-            eprintln!("  -> {st:?}");
+            eprintln!("  -> {st:?} ({:?})", ans.why);
         }
         match st {
             Status::Ambig => {
+                self.pend[i].seen = fp;
+                Fire::Wait
+            }
+            // One impl whose parameters only the goal's variables can determine (`&?X: PartialEq<[{integer}; 2]>`
+            // selecting `impl PartialEq<[U; N]> for &[T]` while `?X` is an index output still to normalize): rustc
+            // keeps the obligation pending, and its nested `T: PartialEq<U>` decides the literal once `?X` is known.
+            // It used to be dropped, and the literal fell back to `i32`.
+            Status::Err if ans.why == Why::Unbound && self.has_open_var(&args) => {
                 self.pend[i].seen = fp;
                 Fire::Wait
             }

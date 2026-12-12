@@ -85,7 +85,8 @@ impl Fx<'_, '_, '_> {
     }
 
     fn promotable_expr(&self, n: u32) -> bool {
-        if self.tb.adj.get(&n).is_some_and(|a| !a.is_empty()) {
+        // A fn item reified to a fn pointer is a constant too.
+        if self.tb.adj.get(&n).is_some_and(|a| a.iter().any(|x| !matches!(x, concorde_check::cx::Adj::Reify))) {
             return false;
         }
         let kids = self.kids(n);
@@ -102,7 +103,10 @@ impl Fx<'_, '_, '_> {
                         res::payload(r)
                     }
                 };
-                matches!(self.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STRUCT | dk::VARIANT)
+                matches!(
+                    self.cx.w.kind(def),
+                    dk::CONST | dk::ASSOC_CONST | dk::STRUCT | dk::VARIANT | dk::FN | dk::ASSOC_FN
+                )
             }
             k::E_PAREN | k::E_FIELD | k::E_TUPLE_FIELD | k::E_CAST => self.promotable_expr(kids[0]),
             k::E_UNARY => self.fl(n) & 3 != k::U_DEREF && self.promotable_expr(kids[0]),
@@ -110,11 +114,19 @@ impl Fx<'_, '_, '_> {
             k::E_REPEAT => self.promotable_expr(kids[0]),
             k::E_FIELD_INIT => kids.first().is_some_and(|&c| self.promotable_expr(c)),
             k::E_STRUCT => self.fl(n) & k::F_HAS_BASE == 0 && kids[1..].iter().all(|&c| self.promotable_expr(c)),
+            // Constructors, and `#[rustc_promotable]` const fns (`&RawWakerVTable::new(clone::<W>, ..)` in
+            // `Waker::from`), of constant arguments.
             k::E_CALL => {
                 let r = self.tb.body.res[kids[0] as usize];
-                res::class(r) == res::DEF
-                    && matches!(self.cx.w.kind(res::payload(r)), dk::STRUCT | dk::VARIANT)
-                    && kids[1..].iter().all(|&c| self.promotable_expr(c))
+                let def = match self.tb.callee.get(&kids[0]) {
+                    Some(&(d, _)) => Some(d),
+                    None => (res::class(r) == res::DEF).then(|| res::payload(r)),
+                };
+                def.is_some_and(|d| {
+                    matches!(self.cx.w.kind(d), dk::STRUCT | dk::VARIANT)
+                        || (matches!(self.cx.w.kind(d), dk::FN | dk::ASSOC_FN)
+                            && self.cx.has_attr(d, "rustc_promotable"))
+                }) && kids[1..].iter().all(|&c| self.promotable_expr(c))
             }
             _ => false,
         }
@@ -246,6 +258,15 @@ impl Fx<'_, '_, '_> {
     /// The discriminant value of the enum at `pl` and its IR type: `I64` (signed values sign-extended), or `I128` for a
     /// 128-bit discriminant type (`repr(u128)`).
     pub fn discr_value(&mut self, pl: Pl, t: u32) -> R<(Slot, u8)> {
+        // A coroutine's discriminant is its state (`coro.rs`: rustc's numbering, a `u32`).
+        if let Kind::Coroutine(caps, _) = self.cx.kind_of(t) {
+            let tl = self.tl(t)?;
+            let off = self.field_off(&tl, 0, caps.len())?;
+            let s = self.ld(pl.at(off), TY_I32);
+            let w = self.tmp(TY_I64);
+            self.b.op(OP_ZEXT, TY_I64, TY_I32 as u16, w, s, 0);
+            return Ok((w, TY_I64));
+        }
         let Kind::Adt(adt) = self.cx.kind_of(t) else { return Err("discriminant of a non-ADT".into()) };
         let vi = self.variant_index(pl, t)?;
         let tl = self.tl(t)?;

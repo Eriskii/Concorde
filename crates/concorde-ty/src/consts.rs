@@ -155,6 +155,17 @@ pub mod ty {
     pub const N_PRESEEDED: u32 = 35;
 }
 
+/// Coroutines are `CLOSURE(def, [parent args.., kind, sig, upvars])` types whose kind argument is the marker tuple
+/// `(UINT0 + flavor, yield)` instead of a closure kind (`INT0 + 0..3`), and whose signature is `fn(resume) -> return`.
+/// They implement `Coroutine<resume>` (`PLAIN`), `Future` (`ASYNC`), `Iterator` (`GEN`) or `AsyncIterator`
+/// (`ASYNC_GEN`), never the `Fn*` traits, `Copy` or `Clone` (`Tcx::coro_of`).
+pub mod coro {
+    pub const PLAIN: u32 = 0;
+    pub const ASYNC: u32 = 1;
+    pub const GEN: u32 = 2;
+    pub const ASYNC_GEN: u32 = 3;
+}
+
 /// Header word of a `FN_PTR` list: bit 0 `unsafe`, bit 1 C-variadic, bits 8.. ABI code (`abi::*`).
 pub mod fnh {
     pub const UNSAFE: u32 = 1;

@@ -117,7 +117,8 @@ pub fn start() {
 #[doc(hidden)]
 pub fn __ctor(specs: Option<SpecsFn>) {
     concorde_cpu::crash::install_early();
-    if !env_is_zero() {
+    // A launcher (`CONCORDE_DETACH=1`) only starts the build in a child, which boots its own device.
+    if !env_is_zero() && !concorde_cpu::exit::launcher() {
         start_with(specs);
     }
 }

@@ -35,7 +35,8 @@ impl Fb<'_, '_, '_> {
 
     pub(super) fn block_expr(&mut self, n: u32) -> B<u32> {
         let fl = self.fl(n);
-        if fl & k::F_TRY != 0 {
+        // `try` blocks; `async` and `gen` blocks are coroutine values (the lowerer measures their layout first).
+        if fl & (k::F_TRY | k::F_ASYNC | k::F_GEN) != 0 {
             return Err(bail!());
         }
         let t = self.nty(n)?;

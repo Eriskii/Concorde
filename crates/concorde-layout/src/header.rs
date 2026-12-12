@@ -26,6 +26,8 @@ pub struct HeaderCx<'a> {
     pub shapes: FxMap<u32, Rc<Adt<u32>>>,
     pats: Vec<(u32, Option<u128>, u128)>,
     pub stats: Stats,
+    /// Coroutine types whose body area lowering has measured: type -> bytes (`Kind::Coroutine`).
+    pub coro_body: FxMap<u32, u64>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -58,6 +60,7 @@ impl<'a> HeaderCx<'a> {
             shapes: FxMap::default(),
             pats: vec![],
             stats: Stats::default(),
+            coro_body: FxMap::default(),
         }
     }
 
@@ -71,12 +74,18 @@ impl<'a> HeaderCx<'a> {
             shapes: FxMap::default(),
             pats: vec![],
             stats: Stats::default(),
+            coro_body: FxMap::default(),
         }
     }
 
     /// The ADT table (built from the headers, with the well-known layouts applied).
     pub fn table(&self) -> &Arc<AdtTable> {
         &self.table
+    }
+
+    /// The ADT table to change, while no other context shares it (before the lowering shards start).
+    pub fn table_mut(&mut self) -> Option<&mut AdtTable> {
+        Arc::get_mut(&mut self.table)
     }
 
     /// Forgets the ADT instances and the solver's goals (a cold start; the interner keeps its types).
@@ -258,6 +267,17 @@ impl TyCx for HeaderCx<'_> {
             tk::REF | tk::REF_MUT => Kind::Ref(e[1]),
             tk::FN_DEF => Kind::FnDef,
             tk::FN_PTR => Kind::FnPtr,
+            tk::CLOSURE if self.solver.tcx.coro_of(t).is_some() => {
+                let ups = self.solver.tcx.list(e[2]).last().map(|&u| self.solver.tcx.ent(u));
+                let ups = match ups {
+                    Some(u) if u[0] == tk::TUPLE => self.solver.tcx.list(u[1]).to_vec(),
+                    _ => vec![],
+                };
+                match self.coro_body.get(&t) {
+                    Some(&n) => Kind::Coroutine(ups, n),
+                    None => Kind::Bad("coroutine whose body has not been measured".into()),
+                }
+            }
             tk::CLOSURE => {
                 let l = self.solver.tcx.list(e[2]);
                 match l.last().map(|&u| self.solver.tcx.ent(u)) {

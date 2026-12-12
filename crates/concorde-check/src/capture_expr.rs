@@ -8,8 +8,8 @@ use concorde_ty::consts::tk;
 impl Vis<'_, '_> {
     pub fn block(&mut self, n: u32) {
         let b = self.b;
-        for s in b.kids(n) {
-            let sk = b.kids(s);
+        for s in b.kid_list(n) {
+            let sk = b.kid_list(s);
             match b.kind[s as usize] {
                 k::STMT_EXPR | k::STMT_SEMI => {
                     if let Some(&e) = sk.first() {
@@ -45,11 +45,11 @@ impl Vis<'_, '_> {
     pub(crate) fn match_(&mut self, kids: &[u32]) {
         let b = self.b;
         let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| b.kind[a as usize] == k::ARM).collect();
-        let pats: Vec<u32> = arms.iter().map(|&a| b.kids(a)[0]).collect();
+        let pats: Vec<u32> = arms.iter().map(|&a| b.kid_list(a)[0]).collect();
         let pl = self.cat(kids[0]);
         let pl = self.scrutinee(pl, kids[0], &pats);
         for a in arms {
-            let ak = b.kids(a);
+            let ak = b.kid_list(a);
             self.walk_pat(pl.clone(), ak[0]);
             if b.fl(a) & k::F_HAS_GUARD != 0 {
                 self.consume(ak[1]);
@@ -97,7 +97,7 @@ impl Vis<'_, '_> {
             named.push(b.payload[c as usize]);
             if b.fl(c) & k::F_FI_SHORTHAND != 0 {
                 self.consume(c);
-            } else if let Some(&v) = b.kids(c).first() {
+            } else if let Some(&v) = b.kid_list(c).first() {
                 self.consume(v);
             }
         }

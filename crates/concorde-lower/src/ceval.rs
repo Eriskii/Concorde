@@ -211,6 +211,41 @@ impl Cx<'_> {
         Ok(tb)
     }
 
+    /// Lowers instance `key` alone into a scratch module and discards it (whatever it declares, queues or logs stays
+    /// there): measuring a function's lowering (`coro.rs`, a coroutine's body area).
+    pub(crate) fn scratch_lower(&mut self, key: Key) -> R<()> {
+        let mut m = match self.ceval.modules.pop() {
+            Some(m) => m,
+            None => ModuleBuf::new(self.prov.refs.ctx, Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 })?,
+        };
+        // It unwinds as the program does (`worklist.rs` gives a program that links std a personality): landing pads
+        // take frame slots.
+        if self.f.def("std::sys::personality::gcc::rust_eh_personality").is_some() {
+            m.personality = Some((concorde_codegen::ir::FuncId(0), 0));
+        }
+        let mut st = ModState::default();
+        self.swap_state(&mut st);
+        let owners = self.owners.take();
+        let refs = self.refs.take();
+        let deferred = self.deferred.take();
+        let cur_fn = self.cur_fn;
+        // A function being lowered again with a narrow-slot pool (`Fx::lower_key`) must not give the measured one a pool.
+        let reserve = std::mem::take(&mut self.small_reserve);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let f = self.func_id(&mut m, key.clone());
+            Fx::lower_key(self, &mut m, key, f)
+        }));
+        self.small_reserve = reserve;
+        self.cur_fn = cur_fn;
+        self.deferred = deferred;
+        self.owners = owners;
+        self.refs = refs;
+        self.swap_state(&mut st);
+        m.personality = None;
+        self.ceval.modules.push(recycle(m));
+        r.unwrap_or_else(|p| std::panic::resume_unwind(p))
+    }
+
     pub(crate) fn eval_key(&mut self, key: Key, t: u32) -> R<Rc<Vec<u8>>> {
         let ckey = (key.kind as u32, key.def, key.args.clone());
         if let Some(v) = self.const_vals.get(&ckey) {

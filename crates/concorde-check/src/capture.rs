@@ -4,11 +4,11 @@
 //! read off them (by value: `FnOnce`, mutable: `FnMut`), `move` / by-value / `Drop` adjustments are applied, and the
 //! places are reduced to the minimal set (ancestors absorb descendants, kinds merge by maximum).
 
-use crate::ast::k;
+use crate::ast::{NONE, k};
 use crate::capture_place::*;
 use crate::capture_use::Vis;
 use crate::cx::Chk;
-use concorde_ty::consts::tk;
+use concorde_ty::consts::{UNSET, tk, ty};
 use concorde_ty::solve_cpu::Status;
 
 #[derive(Clone, Debug)]
@@ -59,7 +59,7 @@ impl<'w> Chk<'w> {
                 continue;
             }
             let b = self.bodies[bi];
-            let mut cls: Vec<u32> = (0..b.len() as u32).filter(|&n| b.kind[n as usize] == k::E_CLOSURE).collect();
+            let mut cls: Vec<u32> = (0..b.len() as u32).filter(|&n| crate::coroutine::is_closure_like(b, n)).collect();
             cls.sort_by_key(|&n| (n + b.size[n as usize], std::cmp::Reverse(n)));
             for n in cls {
                 self.analyze_closure(bi, n);
@@ -69,20 +69,69 @@ impl<'w> Chk<'w> {
 
     fn analyze_closure(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let kids = b.kids(n);
-        let Some(&body) = kids.last() else { return };
+        let kids = b.kid_list(n);
+        let body = match kids.last() {
+            Some(&x) => x,
+            None if b.kind[n as usize] == k::E_BLOCK => n,
+            None => return,
+        };
         let (lo, hi) = (n, n + b.size[n as usize]);
         let evs = {
             let mut v = Vis { c: self, bi, b, lo, hi, evs: vec![] };
-            v.consume(body);
+            if b.kind[n as usize] == k::E_BLOCK {
+                // An `async` / `gen` block: its statements and tail are the body.
+                v.block(n);
+            } else {
+                v.consume(body);
+            }
             v.evs
         };
+        let mut evs = evs;
+        // The body of an `async fn` / `gen fn` moves every parameter in, used or not (rustc's `let p = p;`).
+        if let Some(owner) = crate::coroutine::params_owner(b, n) {
+            // First: the captures are the parameters, in order.
+            let (moves, inner) = self.param_moves(bi, owner);
+            evs.retain(|(p, _)| !inner.contains(&p.var));
+            evs.splice(0..0, moves);
+        }
         let mut info = self.finish_closure(bi, b.fl(n) & k::F_MOVE != 0, evs);
         let g = self.bi[bi].base + n;
         if let Some(&e) = self.cl_expected.get(&g) {
             info.kind = e;
         }
         self.cl_info.insert(g, info);
+    }
+
+    /// A by-value use of every parameter of the fn (`coroutine::async_param_whole`: the parameter itself, else its
+    /// binding), and the bindings of the parameters moved in whole (bound inside the future: not captures).
+    fn param_moves(&mut self, bi: usize, owner: u32) -> (Vec<(Place, u8)>, Vec<u32>) {
+        let b = self.bodies[bi];
+        let params: Vec<u32> = if owner == 0 {
+            b.first_of(0, k::PARAMS).map(|ps| b.kids(ps)).unwrap_or_default()
+        } else {
+            b.kids(owner).into_iter().filter(|&c| b.kind[c as usize] == k::PARAM).collect()
+        };
+        let (mut out, mut inner) = (vec![], vec![]);
+        for c in params {
+            let ty_of = |s: &mut Self, n: u32| {
+                let t = s.ty[(s.bi[bi].base + n) as usize];
+                if t == UNSET { ty::ERROR } else { s.resolve(t) }
+            };
+            let (var, name) = if b.kind[c as usize] == k::SELF_PARAM {
+                (c, concorde_lex::sym::KW_SELF_LOWER)
+            } else if crate::coroutine::async_param_whole(b, c) {
+                inner.extend((c + 1..b.end(c)).filter(|&x| b.kind[x as usize] == k::PAT_IDENT));
+                (c, NONE)
+            } else {
+                match b.children(c).find(|&x| b.kind[x as usize] == k::PAT_IDENT) {
+                    Some(p) => (p, b.payload[p as usize]),
+                    None => continue,
+                }
+            };
+            let t = ty_of(self, var);
+            out.push((Place { var, name, base_ty: t, projs: vec![] }, VALUE));
+        }
+        (out, inner)
     }
 
     fn truncate_place(&self, p: &mut Place, kd: &mut u8, len: usize) {

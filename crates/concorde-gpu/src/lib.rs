@@ -34,7 +34,7 @@ pub use build::LibrarySpec;
 pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, StartupReport};
 pub use len::Len;
 pub use registry::{LibraryReport, PipelineReport, format_report};
-pub use scratch::{Scratch, ScratchStats};
+pub use scratch::{IdleScratch, Scratch, ScratchStats};
 
 /// Specs of every concorde-gpu library (ops, scan, reduce, segscan, radix u32 and u64).
 pub fn all_specs() -> Vec<LibrarySpec<'static>> {

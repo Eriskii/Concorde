@@ -10,6 +10,7 @@ pub mod locals;
 pub mod preflat;
 pub mod records;
 pub mod synth;
+mod tait;
 
 pub use bodies::{
     BodyBatch, BodySrc, Flat, QUERY_CHUNK, items_by_tok, par_map, par_map_mut, prepare, prepare_batch, prepare_defs,
@@ -259,7 +260,7 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
         });
         let sites = sc.spawn(move || {
             let dump = dr;
-            (synth::impl_trait_sites(dump.0), synth::assoc_bound_sites(dump.0))
+            (synth::impl_trait_sites(dump.0), synth::assoc_bound_sites(dump.0), tait::tait_sites(dump.0))
         });
         let facts = sc.spawn(move || {
             let dump = dr;
@@ -285,14 +286,19 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             facts.syms = syms.join().unwrap();
             let mut tcx = tcx.join().unwrap();
             drop(sp);
-            let sp = span("prepare_world tail: ctor_sigs");
-            ctor_sigs(&facts, &mut sworld, &mut tcx);
-            drop(sp);
             let sp = span("prepare_world tail: join sites");
             let sites = sites.join().unwrap();
             drop(sp);
+            // Before the constructor signatures, which read the field types.
+            let sp = span("prepare_world tail: type alias impl Trait");
+            tait::define_taits(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.2);
+            drop(sp);
+            let sp = span("prepare_world tail: ctor_sigs");
+            ctor_sigs(&facts, &mut sworld, &mut tcx);
+            drop(sp);
             let sp = span("prepare_world tail: synth_params");
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites.0);
+            synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
             synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &sites.1);

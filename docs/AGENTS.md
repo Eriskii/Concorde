@@ -79,6 +79,8 @@ non-negotiable.
 - **Timing:** numbers are noisy while other agents run. Report medians of several runs, and say they were taken
   under load.
 - **v1:** never run the v1 binary (`target/release/erisrustcompiler`), and never edit `src/` (frozen v1).
+- **`ls` is aliased to `eza` in this shell, and `eza` can hang without a terminal** (twice on 2026-12-12, once for 38
+  minutes). Use `/bin/ls` (or `find`) in commands.
 - **Scratch files:** put them under your worktree's `target/` or `.worktrees/<name>-scratch/`, not `/tmp` (a reboot
   wipes `/private/tmp`).
 - **The user runs no commands.** Don't ask them to.
@@ -93,8 +95,8 @@ non-negotiable.
   needs it (say what changed and how you checked the behavior). One exception: two builds of the same input by the
   same compiler must match, because a difference there means a race.
 - **No regressions.** Before every commit, check (with a freshly built `concorde`). `crates/concorde-driver/tools/gates.sh
-  [OUT]` builds and runs all of these and prints one line each (2026-12-12, after complete2: M1 30/30, M2 18/18, M3 9/9, M4 22/22, M5 13/13 (SIMD, f16, f128, i128), M6 21/21 (unwinding), M7 62/62 (drop order), hello identical,
-  flat 0 different, oracle 10718 / 99.38% / semantic 219, digest 6307ba7b8dff0229):
+  [OUT]` builds and runs all of these and prints one line each (2026-12-12, after complete2: M1 30/30, M2 18/18, M3 9/9, M4 25/25, M5 13/13 (SIMD, f16, f128, i128), M6 21/21 (unwinding), M7 62/62 (drop order), hello identical,
+  flat 0 different, oracle 10724 / 99.41% / semantic 190, digest 6307ba7b8dff0229):
   - **M1-M3:** `python3 crates/concorde-driver/tests/run_m1.py --out <scratch dir>` stays at 30/30, `run_m2.py` at
     18/18, `run_m3.py` at 9/9.
   - **Std hello:** `target/release/concorde build hello.rs -o <out> --timings` builds, the program prints its line,

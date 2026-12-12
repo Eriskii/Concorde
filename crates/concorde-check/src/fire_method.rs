@@ -13,7 +13,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let g = p.node;
-        let kids = b.kids(g - base);
+        let kids = b.kid_list(g - base);
         let (recv, seg, args) = (kids[0], kids[1], &kids[2..]);
         let rt = self.ty[(base + recv) as usize];
         let rs = self.shallow(rt);
@@ -21,16 +21,22 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         let rr = self.resolve(rt);
-        // `&_`: the autoderef chain ends in an unknown type (a projection still to normalize): decide later.
-        if self.phase == 0 && self.autoderef(bi, rr).1 {
-            return Fire::Wait;
+        // `&_`: the autoderef chain ends in an unknown type (a projection still to normalize): decide later. The
+        // probe takes the chain from here (it would make the same one again).
+        let mut steps = None;
+        if self.phase == 0 {
+            let (s, stuck) = self.autoderef(bi, rr);
+            if stuck {
+                return Fire::Wait;
+            }
+            steps = Some(s);
         }
         let fp = self.fingerprint(&[rr]);
         if self.pend[i].seen == fp && self.phase == 0 {
             return Fire::Wait;
         }
         let name = b.payload[seg as usize];
-        let Some(pick) = self.probe(bi, g, rr, name) else {
+        let Some(pick) = self.probe(bi, g, rr, name, steps) else {
             self.pend[i].seen = fp;
             if self.phase >= 2 {
                 let rs = self.resolve(rt);

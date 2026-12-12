@@ -32,6 +32,10 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
         ) {
             v.push(concorde_lower::flat::gpu::spec());
         }
+        // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
+        if crate::codegen::on_gpu() {
+            v.extend(concorde_codegen::compile::specs());
+        }
     }
     v
 }

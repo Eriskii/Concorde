@@ -10,6 +10,11 @@ use concorde_lower::Stats;
 use concorde_ty::dump::DefPaths;
 use std::ffi::CString;
 
+/// Whether code generation runs on the GPU (`CONCORDE_CG=gpu`; the CPU twin otherwise).
+pub fn on_gpu() -> bool {
+    std::env::var("CONCORDE_CG").is_ok_and(|v| v == "gpu")
+}
+
 /// Threads that look the imports up in libSystem.
 const IMPORT_THREADS: usize = 8;
 
@@ -56,8 +61,9 @@ fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize) {
     }
 }
 
-/// Imports libSystem (with what it re-exports) does not define.
-fn missing_imports(m: &ModuleBuf) -> Vec<bool> {
+/// Imports libSystem (with what it re-exports) does not define, of `names` (lowering asks this beside its merge:
+/// `Opts::import_check`).
+pub fn missing_of(names: &[String]) -> Vec<bool> {
     let lib = CString::new("/usr/lib/libSystem.B.dylib").unwrap();
     // SAFETY: libSystem is loaded in every process; RTLD_NOLOAD only returns a handle to it.
     let h = unsafe { libc::dlopen(lib.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LAZY) } as usize;
@@ -67,10 +73,10 @@ fn missing_imports(m: &ModuleBuf) -> Vec<bool> {
         h != 0 && unsafe { libc::dlsym(h as *mut libc::c_void, c.as_ptr()) }.is_null()
     };
     // A lookup that misses searches every library libSystem re-exports (~8 us); thousands of them run on threads.
-    let chunk = m.imports.len().div_ceil(IMPORT_THREADS).max(64);
+    let chunk = names.len().div_ceil(IMPORT_THREADS).max(64);
     std::thread::scope(|s| {
         let hs: Vec<_> =
-            m.imports.chunks(chunk).map(|c| s.spawn(move || c.iter().map(missing).collect::<Vec<bool>>())).collect();
+            names.chunks(chunk).map(|c| s.spawn(move || c.iter().map(missing).collect::<Vec<bool>>())).collect();
         hs.into_iter().flat_map(|h| h.join().expect("import lookups")).collect()
     })
 }
@@ -81,22 +87,39 @@ pub fn check_imports(
     ls: &Stats,
     paths: &DefPaths,
     keep_going: bool,
+    asked: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
 ) -> Result<Vec<Rejected>, String> {
     let _span = concorde_cpu::trace::span("codegen: imports libSystem lacks");
-    let miss = missing_imports(m);
+    // The answer lowering asked for beside its merge (with where the module's `CallExt` ops are), if the imports have
+    // not changed since; else everything is looked up and scanned here.
+    let (miss, calls) = match asked.and_then(|(h, calls, upto)| Some((h.join().ok()?, calls, upto))) {
+        Some((v, calls, upto)) if v.len() == m.imports.len() && upto <= m.n_ops => (v, Some((calls, upto))),
+        _ => (missing_of(&m.imports), None),
+    };
     if !miss.iter().any(|&x| x) {
         return Ok(vec![]);
     }
-    let fo: Vec<u32> = m.func_first_op.as_slice()[..m.n_funcs].to_vec();
-    let mut order: Vec<usize> = (0..m.n_funcs).collect();
-    order.sort_by_key(|&f| fo[f]);
+    let ops = m.ops();
+    let bad = |op: &Op| op.code == OP_CALLEXT && miss.get(op.a as usize) == Some(&true);
+    let hits: Vec<u32> = match calls {
+        // The merge's calls, then the ops added after it (the entry wrapper).
+        Some((calls, upto)) => calls
+            .into_iter()
+            .filter(|&n| bad(&ops[n as usize]))
+            .chain((upto..ops.len()).filter(|&n| bad(&ops[n])).map(|n| n as u32))
+            .collect(),
+        None => ops.iter().enumerate().filter(|(_, op)| bad(op)).map(|(n, _)| n as u32).collect(),
+    };
     let mut out = vec![];
-    for (i, &f) in order.iter().enumerate() {
-        let end = order.get(i + 1).map_or(m.n_ops, |&g| fo[g] as usize);
-        let first = fo[f] as usize;
-        let bad = m.ops()[first..end].iter().find(|op| op.code == OP_CALLEXT && miss.get(op.a as usize) == Some(&true));
-        if let Some(op) = bad {
-            let name = m.imports[op.a as usize].clone();
+    if !hits.is_empty() {
+        let funcs = ByFirstOp::new(m);
+        let mut done = std::collections::HashSet::new();
+        for &n in &hits {
+            let (f, end) = funcs.func_of(n);
+            if !done.insert(f) {
+                continue;
+            }
+            let name = m.imports[m.ops()[n as usize].a as usize].clone();
             if ls.user.get(f) == Some(&true) && !keep_going {
                 return Err(format!("{} calls `{name}`, which libSystem does not define", ls.name(f, paths)));
             }
@@ -121,7 +144,46 @@ pub fn compile(
     paths: &DefPaths,
     keep_going: bool,
     runs: &mut Vec<f64>,
+    gpu: &mut concorde_gpu::MetalContext,
 ) -> Result<Vec<Rejected>, String> {
+    // A new file every time (the kernel caches code-signature state per vnode): an old one is renamed out of the way
+    // and unlinked on a thread of its own (removing std hello's 24 MB took about 2 ms).
+    let old = format!("{out}.old-{}", std::process::id());
+    if std::fs::rename(out, &old).is_ok() {
+        std::thread::spawn(move || std::fs::remove_file(old));
+    }
+    // On the GPU first (`on_gpu`): one command buffer, its worst case checked against the limit before it is
+    // submitted. Anything it cannot do (a module over the limit, an op it rejects) goes to the CPU twin below, which
+    // also finds every rejected op at once.
+    if on_gpu() {
+        let t = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("codegen: back end run (GPU)");
+        let r = concorde_codegen::compile::Backend::new(gpu, None).and_then(|(be, _)| be.compile(gpu, m, out, true));
+        drop(span);
+        runs.push(t.elapsed().as_secs_f64() * 1e3);
+        match r {
+            Ok(tm) => {
+                if std::env::var_os("CONCORDE_CG_TIME").is_some() {
+                    eprintln!(
+                        "[cg gpu] worst {:.1} image {:.2} file {:.2} buffers {:.2} encode {:.2} gpu wall {:.2} busy {:.2} touch {:.2} finish {:.2} total {:.2} ms",
+                        tm.worst_ms,
+                        tm.image_ms,
+                        tm.file_ms,
+                        tm.buffers_ms,
+                        tm.encode_ms,
+                        tm.gpu_wall_ms,
+                        tm.gpu_busy_ms,
+                        tm.touch_ms,
+                        tm.finish_ms,
+                        tm.total_ms
+                    );
+                }
+                return Ok(vec![]);
+            }
+            Err(e) if std::env::var_os("CONCORDE_CG_TIME").is_some() => eprintln!("[cg gpu] {e}; the CPU twin instead"),
+            Err(_) => {}
+        }
+    }
     let mut rejected = vec![];
     let be = CpuBackend::new();
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
@@ -132,6 +194,23 @@ pub fn compile(
         let span = concorde_cpu::trace::span("codegen: back end run");
         let r = be.compile_collect(m, out);
         drop(span);
+        if std::env::var_os("CONCORDE_CG_TIME").is_some()
+            && let Ok(tm) = &r
+        {
+            eprintln!(
+                "[cg] image {:.2} measure+scan {:.2} layout+copy {:.2} emit(+reloc+unwind) {:.2} sha {:.2} write {:.2} total {:.2} ms; file {} B text {} B, {} ops",
+                tm.image_ms,
+                tm.measure_scan_ms,
+                tm.layout_image_ms,
+                tm.emit_ms,
+                tm.sha_ms,
+                tm.write_ms,
+                tm.total_ms,
+                tm.file_bytes,
+                tm.text_bytes,
+                m.n_ops
+            );
+        }
         runs.push(t.elapsed().as_secs_f64() * 1e3);
         let bad = match r {
             Ok(_) => return Ok(rejected),

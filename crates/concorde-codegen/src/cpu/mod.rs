@@ -75,6 +75,44 @@ impl CpuImage {
     }
 }
 
+/// Where the executable goes: memory (`CpuImage`), or the output file (written from memory on the pool's threads).
+enum Sink<'p> {
+    Memory,
+    File(&'p Path),
+}
+
+/// Writes `bytes` to a new file at `path` (mode 0755) in pieces, on the pool's threads.
+fn write_file(pool: &Pool, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    // A new file every time: the kernel caches code-signature state per vnode.
+    let _ = std::fs::remove_file(path);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    f.set_len(bytes.len() as u64).map_err(|e| format!("resize {}: {e}", path.display()))?;
+    const PIECE: usize = 1 << 20;
+    let err = std::sync::Mutex::new(None);
+    par_chunks(pool, bytes.len().div_ceil(PIECE), 1, &|lo, hi| {
+        for k in lo..hi {
+            let at = k * PIECE;
+            if let Err(e) = f.write_all_at(&bytes[at..(at + PIECE).min(bytes.len())], at as u64) {
+                *err.lock().unwrap() = Some(format!("write {}: {e}", path.display()));
+            }
+        }
+    });
+    err.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+/// `&ModuleBuf` for a thread that only reads its CPU-side memory (the Metal buffers are not touched by the GPU here).
+#[derive(Clone, Copy)]
+struct ModRef<'a>(&'a ModuleBuf);
+// SAFETY: see `ModRef`.
+unsafe impl Send for ModRef<'_> {}
+unsafe impl Sync for ModRef<'_> {}
+
 const NO_STENCIL_MSG: &str = "no stencil for (opcode, type, variant)";
 const NO_FIT_MSG: &str = "value does not fit its field";
 
@@ -160,37 +198,55 @@ impl CpuBackend {
 
     /// `compile`, but a module with ops the back end cannot emit fails with every one of them (`CompileError::Ops`),
     /// so a caller can deal with all of them before the next run.
+    /// The stages write straight into the output file, mapped; it is removed if they fail.
     pub fn compile_collect(&self, m: &ModuleBuf, path: &str) -> Result<CpuTimes, CompileError> {
         let ident = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
         let ident: String = ident.chars().take(40).collect();
-        let (bytes, mut tm) = self.compile_bytes_collect(m, &ident)?;
-        let t = Instant::now();
-        let _ = std::fs::remove_file(path);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(path)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
-        std::io::Write::write_all(&mut f, bytes.bytes()).map_err(|e| CompileError::Other(e.to_string()))?;
-        drop(f);
-        tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
-        tm.total_ms += tm.write_ms;
-        Ok(tm)
+        let r = self.compile_to(m, &ident, Sink::File(Path::new(path)));
+        if r.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        r.map(|x| x.1)
     }
 
     /// The executable's bytes for signature identifier `ident`.
     pub fn compile_bytes(&self, m: &ModuleBuf, ident: &str) -> Result<(CpuImage, CpuTimes), String> {
-        self.compile_bytes_collect(m, ident).map_err(|e| e.message(m))
+        match self.compile_to(m, ident, Sink::Memory) {
+            Ok((img, tm)) => Ok((img.ok_or("no image")?, tm)),
+            Err(e) => Err(e.message(m)),
+        }
     }
 
-    fn compile_bytes_collect(&self, m: &ModuleBuf, ident: &str) -> Result<(CpuImage, CpuTimes), CompileError> {
+    /// The stages, writing the executable to `sink` (the image comes back for `Sink::Memory`).
+    fn compile_to(
+        &self,
+        m: &ModuleBuf,
+        ident: &str,
+        sink: Sink<'_>,
+    ) -> Result<(Option<CpuImage>, CpuTimes), CompileError> {
+        let mr = ModRef(m);
+        std::thread::scope(|s| {
+            // The image template (host work, no pool) is built beside the measure pass.
+            let h = s.spawn(move || {
+                let mr = mr;
+                let t = Instant::now();
+                let _span = concorde_cpu::trace::span("codegen: image template");
+                let img = build_image(mr.0, ident);
+                (img, t.elapsed().as_secs_f64() * 1e3)
+            });
+            self.compile_rest(m, sink, h)
+        })
+    }
+
+    fn compile_rest(
+        &self,
+        m: &ModuleBuf,
+        sink: Sink<'_>,
+        image: std::thread::ScopedJoinHandle<'_, (crate::macho::Image, f64)>,
+    ) -> Result<(Option<CpuImage>, CpuTimes), CompileError> {
         let t_all = Instant::now();
         let mut tm = CpuTimes::default();
         let pool = self.pool;
-        let t = Instant::now();
-        let mut img = build_image(m, ident);
-        tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
 
         // measure + exclusive scan
         let t = Instant::now();
@@ -241,6 +297,8 @@ impl CpuBackend {
             });
         }
         tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
+        let (mut img, image_ms) = image.join().map_err(|_| CompileError::Other("image template panicked".into()))?;
+        tm.image_ms = image_ms;
 
         // layout, static image
         let t = Instant::now();
@@ -336,7 +394,17 @@ impl CpuBackend {
 
         tm.file_bytes = file_size;
         tm.text_bytes = text_words * 4;
+        let img = CpuImage { words: out, len: file_size };
+        let t = Instant::now();
+        let img = match sink {
+            Sink::Memory => Some(img),
+            Sink::File(path) => {
+                write_file(pool, path, img.bytes()).map_err(CompileError::Other)?;
+                None
+            }
+        };
+        tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
         tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-        Ok((CpuImage { words: out, len: file_size }, tm))
+        Ok((img, tm))
     }
 }

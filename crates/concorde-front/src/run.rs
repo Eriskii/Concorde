@@ -495,6 +495,10 @@ pub fn run_with<R: Send>(
 }
 
 /// Everything the oracle comparisons and the solver read, with the staged buffers moved into the harness' `Corpus`.
+/// The world but its Metal context (`World::into_parts`): held only to be dropped.
+#[allow(dead_code)]
+pub struct WorldRest(Box<dyn std::any::Any>);
+
 pub struct World {
     pub ctx: MetalContext,
     pub corpus: concorde_resolve::harness::Corpus,
@@ -545,6 +549,13 @@ impl World {
     pub fn into_ctx(self) -> MetalContext {
         let World { ctx, .. } = self;
         ctx
+    }
+
+    /// The Metal context, and the rest of the world to free (`into_ctx`'s split, for a caller that still uses the
+    /// context while another thread frees the rest).
+    pub fn into_parts(self) -> (MetalContext, WorldRest) {
+        let World { ctx, corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred, .. } = self;
+        (ctx, WorldRest(Box::new((corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred))))
     }
 
     /// With `Options::defer_body_paths`: every body's paths (`Resolved::resolve_bodies`, about 20 ms of GPU time), for

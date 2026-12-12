@@ -141,7 +141,7 @@ impl Mach<'_> {
                 let p = self.obj(w[0], w[1]);
                 self.load_v(&p, w[0], w[2])
             }
-            op::CALL => {
+            op::CALL | op::CALL_IND => {
                 if w.len() < 6 || w.len() < 6 + 3 * w[5] as usize {
                     self.fail(status::BAD_OPERAND);
                     return ZST_D;
@@ -152,7 +152,17 @@ impl Mach<'_> {
                         return ZST_D;
                     }
                 }
-                self.emit_call(w, vals)
+                // An indirect call's target: the slot of an earlier instruction's pointer.
+                let target = if opc == op::CALL_IND {
+                    if w[0] as usize >= i {
+                        self.fail(status::BAD_OPERAND);
+                        return ZST_D;
+                    }
+                    Some(vals[w[0] as usize][1])
+                } else {
+                    None
+                };
+                self.emit_call(w, vals, target)
             }
             op::RET => {
                 let x = if w[0] == NONE { None } else { Some(v(0)) };

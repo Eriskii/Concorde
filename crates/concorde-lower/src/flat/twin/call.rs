@@ -46,8 +46,9 @@ impl Mach<'_> {
         w
     }
 
-    /// `FuncBuilder::args` and `call`: the arguments by `arg_places`, the call, the result register's slot.
-    pub(super) fn call_op(&mut self, fid: u32, tys: &[u32], slots: &[u32], rty: u32) -> u32 {
+    /// `FuncBuilder::args` and `call` (or `call_ind` with the pointer in slot `ind`): the arguments by `arg_places`,
+    /// the call, the result register's slot.
+    pub(super) fn call_op(&mut self, fid: u32, ind: Option<u32>, tys: &[u32], slots: &[u32], rty: u32) -> u32 {
         let (mut k, mut off) = (0u32, 0u32);
         for i in 0..tys.len() {
             self.steps += 1;
@@ -64,7 +65,10 @@ impl Mach<'_> {
         if off > OUT_ARGS {
             self.fail(status::OUT_ARGS);
         }
-        self.op(OP_CALL, TY_I64 as u32, 0, 0, fid, 0);
+        match ind {
+            Some(p) => self.op(OP_CALLIND, TY_I64 as u32, 0, 0, p, 0),
+            None => self.op(OP_CALL, TY_I64 as u32, 0, 0, fid, 0),
+        }
         if rty == NONE {
             return NONE;
         }
@@ -74,7 +78,7 @@ impl Mach<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit_call(&mut self, w: &[u32], vals: &[Desc]) -> Desc {
+    pub(super) fn emit_call(&mut self, w: &[u32], vals: &[Desc], ind: Option<u32>) -> Desc {
         let (fid, rsize, ralign, rsc, never, nargs) = (w[0], w[1], w[2], w[3], w[4], w[5]);
         let nargs = nargs.min(MAX_ARGS);
         let rabi = abi_of(rsize);
@@ -124,7 +128,7 @@ impl Mach<'_> {
             2 => TY_I128 as u32,
             _ => NONE,
         };
-        let r = self.call_op(fid, &tys[..n], &slots[..n], rty);
+        let r = self.call_op(fid, ind, &tys[..n], &slots[..n], rty);
         if never != 0 {
             self.op(OP_TRAP, TY_I8 as u32, 0, 0, 0, 0);
             self.block();

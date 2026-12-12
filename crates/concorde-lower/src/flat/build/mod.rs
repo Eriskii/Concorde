@@ -12,6 +12,7 @@
 mod call;
 mod ctl;
 mod expr;
+mod intr;
 mod ops;
 
 use super::prog::{NO_SC, NONE, Prog, op};
@@ -85,6 +86,11 @@ pub struct Scratch {
     pub stencils: Option<StencilCheck>,
     /// The kind of value each instruction of the function makes (`vk`).
     pub kinds: Vec<u8>,
+    /// `Cx::mono(t, [])` by `t`, across the shard's functions: for an instance without generic arguments it depends on
+    /// `t` alone (the lowerer memoizes it per function).
+    pub mono0: FxMap<u32, u32>,
+    /// The data offset of the `Location` of each source byte asked for (`Cx::location_data` of its line and column).
+    pub locs: FxMap<u32, u32>,
 }
 
 /// Kinds of values (what emission's descriptors will be): nothing, zero-sized, a scalar, a place (with its metadata).
@@ -256,7 +262,8 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
                 }
             }
             op::FIELD => vk::PL | if w[2] != 0 { k(0) & vk::META } else { 0 },
-            op::CALL => {
+            op::META => vk::SC,
+            op::CALL | op::CALL_IND => {
                 let n = w[5] as usize;
                 for j in 0..n {
                     if matches!(Self::abi(w[7 + 3 * j]), 1 | 2) && k(6 + 3 * j) == vk::ZST {
@@ -276,11 +283,13 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
     }
 
     fn mono(&mut self, t: u32) -> B<u32> {
-        if let Some(&r) = self.sc.tmemo.get(&t) {
+        let memo = if self.args.is_empty() { &mut self.sc.mono0 } else { &mut self.sc.tmemo };
+        if let Some(&r) = memo.get(&t) {
             return Ok(r);
         }
         let r = self.cx.mono(t, self.args).map_err(|_| bail!())?;
-        self.sc.tmemo.insert(t, r);
+        let memo = if self.args.is_empty() { &mut self.sc.mono0 } else { &mut self.sc.tmemo };
+        memo.insert(t, r);
         Ok(r)
     }
 

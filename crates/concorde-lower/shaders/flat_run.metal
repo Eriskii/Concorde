@@ -40,7 +40,8 @@ inline uint dword(thread Mach& m, uint4 v, uint size) {
 
 // `emit_call`: `w` points at the instruction's operands (fid, rsize, ralign, rsc, never, nargs, (v, size, align)*).
 // The marshalled arguments go to `argv` (two words each: IR type, slot), device scratch of the thread.
-inline uint4 emit_call(thread Mach& m, device const uint* w, device const uint4* vals, device uint* argv) {
+inline uint4 emit_call(thread Mach& m, device const uint* w, device const uint4* vals, device uint* argv, bool ind,
+                       uint target) {
     uint fid = w[0];
     uint rsize = w[1];
     uint ralign = w[2];
@@ -102,7 +103,11 @@ inline uint4 emit_call(thread Mach& m, device const uint* w, device const uint4*
         }
     }
     if (off > FL_OUT_ARGS) { m_fail(m, ST_OUT_ARGS); }
-    m_op(m, OP_CALL, TY_I64, 0u, 0u, fid, 0u);
+    if (ind) {
+        m_op(m, OP_CALLIND, TY_I64, 0u, 0u, target, 0u);
+    } else {
+        m_op(m, OP_CALL, TY_I64, 0u, 0u, fid, 0u);
+    }
     uint r = FL_NONE;
     if (rty != FL_NONE) {
         r = slot(m, rty);
@@ -258,13 +263,16 @@ inline uint4 step(thread Mach& m, uint opc, device const uint* w, uint len, devi
         uint4 p = obj(m, w[0], w[1]);
         return load_v(m, p, w[0], w[2]);
     }
-    case I_CALL: {
+    case I_CALL:
+    case I_CALL_IND: {
         if (len < 6u || len < 6u + 3u * w[5]) { m_fail(m, ST_BAD_OPERAND); return D_ZST; }
         uint na = min(w[5], FL_MAX_ARGS);
         for (uint k = 0u; k < na; k++) {
             if (w[6u + 3u * k] >= i) { m_fail(m, ST_BAD_OPERAND); return D_ZST; }
         }
-        return emit_call(m, w, vals, argv);
+        bool ind = opc == I_CALL_IND;
+        if (ind && w[0] >= i) { m_fail(m, ST_BAD_OPERAND); return D_ZST; }
+        return emit_call(m, w, vals, argv, ind, ind ? vals[w[0]].y : 0u);
     }
     case I_RET:
         emit_return(m, w[0] != FL_NONE, w[0] != FL_NONE ? V(0) : D_EMPTY, w[1], w[2]);
@@ -342,6 +350,8 @@ inline uint4 step(thread Mach& m, uint opc, device const uint* w, uint len, devi
         st(m, uint4(f.x, f.y, f.z + 8u, f.w), TY_I64, mm.y);
         return f;
     }
+    case I_META:
+        return sc_d(V(0).w, TY_I64);
     case I_FIN_END: {
         place(m, m.init_blk);
         br(m, m.body_blk);

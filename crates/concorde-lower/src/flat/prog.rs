@@ -85,7 +85,11 @@ pub mod op {
     pub const FIELD: u32 = 32;
     /// `a, m` -> value: the fat pointer of address `a` and metadata `m` (`Fx::fat_v`).
     pub const FAT: u32 = 33;
-    pub const N: u32 = 34;
+    /// `p` -> scalar: the metadata slot of place `p` (a length or a vtable).
+    pub const META: u32 = 34;
+    /// `CALL`'s operands, the first naming the instruction that holds the function pointer (`Target::Indirect`).
+    pub const CALL_IND: u32 = 35;
+    pub const N: u32 = 36;
 }
 
 /// A value table entry: what `V`, `St` and `Pl` hold in the lowerer, with actual slots.

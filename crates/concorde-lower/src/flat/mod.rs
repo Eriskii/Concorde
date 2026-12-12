@@ -127,7 +127,9 @@ impl Shard {
                 if let Some(r) = cx.refs.as_mut() {
                     r.log.truncate(log0);
                 }
-                undo_images(cx, m, images);
+                if undo_images(cx, m, images) {
+                    self.scratch.locs.retain(|_, o| (*o as usize) < images.0);
+                }
                 let e = self.check.bails.entry((b.0, b.1)).or_default();
                 e.0 += 1;
                 e.1 += t0.elapsed().as_nanos() as u64;
@@ -266,8 +268,10 @@ impl Shard {
 /// Undoes what a walk that stopped added to the data and rodata images (promoted constants, `Location`s and their file
 /// names) and the maps that point into them: the lowerer adds them again, at the same offsets. (Every other effect
 /// of the walk is one the lowerer repeats as a cache hit.)
-fn undo_images(cx: &mut Cx<'_>, m: &mut ModuleBuf, (data, relocs, rodata): (usize, usize, usize)) {
-    if m.data.len() != data || m.relocs.len() != relocs {
+/// Returns whether data was taken out (the walk's own map of locations then forgets those too).
+fn undo_images(cx: &mut Cx<'_>, m: &mut ModuleBuf, (data, relocs, rodata): (usize, usize, usize)) -> bool {
+    let undo_data = m.data.len() != data || m.relocs.len() != relocs;
+    if undo_data {
         m.data.truncate(data);
         m.relocs.truncate(relocs);
         cx.locs.retain(|_, o| (*o as usize) < data);
@@ -276,6 +280,7 @@ fn undo_images(cx: &mut Cx<'_>, m: &mut ModuleBuf, (data, relocs, rodata): (usiz
         m.rodata.truncate(rodata);
         cx.strs.retain(|_, o| (*o as usize) < rodata);
     }
+    undo_data
 }
 
 /// Writes the check notes and counts of all shards (`CONCORDE_FLAT=check`).

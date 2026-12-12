@@ -24,6 +24,7 @@ impl Fb<'_, '_, '_> {
             for &x in a {
                 args.push(self.mono(x)?);
             }
+            self.callee_covered(*def)?;
             let mut vals = Vec::with_capacity(4);
             for c in tb.body.children(n) {
                 let ck = self.nk(c);
@@ -44,6 +45,7 @@ impl Fb<'_, '_, '_> {
         }
         let e = self.cx.ent(ct);
         let args = self.cx.list(e[2]);
+        self.callee_covered(e[1])?;
         let mut vals = Vec::with_capacity(4);
         for c in tb.body.children(n).filter(|&c| tb.body.kind[c as usize] != k::ATTR).skip(1) {
             vals.push(self.expr_t(c)?);
@@ -51,23 +53,38 @@ impl Fb<'_, '_, '_> {
         self.call_def(e[1], args, vals, ret)
     }
 
-    pub(super) fn call_def(&mut self, def: u32, args: Vec<u32>, mut vals: Vec<Sv>, ret: u32) -> B<u32> {
-        let w = self.cx.w;
-        if matches!(w.kind(def), dk::STRUCT | dk::VARIANT) {
-            return self.build_ctor(def, ret, &vals);
+    /// Whether `call_def` of `def` takes a path the walk covers, as far as `def` alone tells (foreign fns, intrinsics
+    /// other than `intr.rs`'s and drop glue do not): checked before the arguments, it stops the walk early.
+    fn callee_covered(&self, def: u32) -> B<()> {
+        if matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT) {
+            return Ok(());
         }
         if self.cx.is_foreign(def) {
             return Err(bail!());
         }
-        if let Some(path) = self.cx.f.paths.get(def as usize)
-            && (path.starts_with("core::intrinsics::")
-                || path.starts_with("alloc::intrinsics::")
-                || path == "core::ptr::drop_glue")
-        {
+        match self.intrinsic_name(def) {
+            Some("") => return Err(bail!()),
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        if self.cx.f.paths.get(def as usize).is_some_and(|p| p == "core::ptr::drop_glue") {
             return Err(bail!());
+        }
+        Ok(())
+    }
+
+    pub(super) fn call_def(&mut self, def: u32, args: Vec<u32>, mut vals: Vec<Sv>, ret: u32) -> B<u32> {
+        if matches!(self.cx.w.kind(def), dk::STRUCT | dk::VARIANT) {
+            return self.build_ctor(def, ret, &vals);
+        }
+        self.callee_covered(def)?;
+        if let Some(name) = self.intrinsic_name(def) {
+            return self.intrinsic(name, &args, &vals, ret);
         }
         let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
             Instance::Item { def, args } => (def, args),
+            Instance::Virtual { slot, .. } => return self.virtual_call(slot, vals, ret),
+            Instance::Shim { builtin, method, .. } => return self.shim_call(method, builtin, &vals, ret),
             _ => return Err(bail!()),
         };
         if self.cx.track_caller(d) {
@@ -79,8 +96,46 @@ impl Fb<'_, '_, '_> {
         self.emit_call(f.0, &vals, ret)
     }
 
+    /// A call through the receiver's vtable (slot `slot`), the receiver's data pointer as `*mut ()`.
+    fn virtual_call(&mut self, slot: u32, mut vals: Vec<Sv>, ret: u32) -> B<u32> {
+        let recv = *vals.first().ok_or(bail!())?;
+        if !self.cx.is_fat(recv.t) {
+            return Err(bail!());
+        }
+        let pt = self.cx.pointee(recv.t).ok_or(bail!())?;
+        let pl = self.deref_place(recv, pt)?;
+        let thin = self.ins(op::FIELD, &[pl.i, 0, 0], 0)?;
+        let data = self.ins(op::BORROW, &[thin], 0)?;
+        let vt = self.ins(op::META, &[pl.i], 0)?;
+        let fp = self.tmp(TY_PTR)?;
+        self.op(OP_LOAD, TY_PTR, 0, super::O::I(fp), super::O::I(vt), super::O::L(slot * 8))?;
+        let unit_ptr = self.cx.tcx().mk(tk::PTR_MUT, ty::UNIT, 0);
+        vals[0] = Sv { i: data, t: unit_ptr, place: false };
+        self.emit_call_to(op::CALL_IND, fp, &vals, ret)
+    }
+
+    /// The builtin shims the walk covers: `Clone::clone` of a `Copy` type is a copy of the bytes.
+    fn shim_call(&mut self, method: u32, builtin: &str, vals: &[Sv], ret: u32) -> B<u32> {
+        if builtin != "clone" || self.cx.name_of(method) != "clone" {
+            return Err(bail!());
+        }
+        let v = *vals.first().ok_or(bail!())?;
+        let pt = self.cx.pointee(v.t).ok_or(bail!())?;
+        let pl = self.deref_place(v, pt)?;
+        let src = self.ins(op::FIELD, &[pl.i, 0, 0], 0)?;
+        let l = self.tl(ret)?;
+        let dst = self.ins(op::OBJ, &[l.size, l.align], 32)?;
+        self.ins(op::STORE_V, &[dst, src, l.size], 32)?;
+        self.ins(op::LOAD_V, &[dst, l.size, l.sc], 32)
+    }
+
     /// `Fx::emit_call` of function `fid` with arguments `vals` and a result of type `ret`.
     pub(super) fn emit_call(&mut self, fid: u32, vals: &[Sv], ret: u32) -> B<u32> {
+        self.emit_call_to(op::CALL, fid, vals, ret)
+    }
+
+    /// `emit_call` of a direct (`op::CALL`, a function id) or indirect target (`op::CALL_IND`, an instruction).
+    fn emit_call_to(&mut self, opc: u32, fid: u32, vals: &[Sv], ret: u32) -> B<u32> {
         if vals.len() >= crate::flat::twin::MAX_ARGS as usize {
             return Err(bail!());
         }
@@ -92,7 +147,7 @@ impl Fb<'_, '_, '_> {
             w.extend_from_slice(&[v.i, l.size, l.align]);
         }
         w[4] = (self.cx.tkind(ret) == tk::NEVER) as u32;
-        self.ins(op::CALL, &w, 64 + 64 * vals.len() as u32)
+        self.ins(opc, &w, 64 + 64 * vals.len() as u32)
     }
 
     pub(super) fn const_inst(&mut self, def: u32, args: Vec<u32>, t: u32) -> B<u32> {
@@ -189,8 +244,15 @@ impl Fb<'_, '_, '_> {
         } else {
             NONE
         };
-        let (file, line, col) = self.cx.line_col(byte).unwrap_or_else(|| ("<unknown>".to_string(), 0, 0));
-        let off = self.cx.location_data(self.m, &file, line, col).map_err(|_| bail!())?;
+        let off = match self.sc.locs.get(&byte) {
+            Some(&o) => o,
+            None => {
+                let (file, line, col) = self.cx.line_col(byte).unwrap_or_else(|| ("<unknown>".to_string(), 0, 0));
+                let o = self.cx.location_data(self.m, &file, line, col).map_err(|_| bail!())?;
+                self.sc.locs.insert(byte, o);
+                o
+            }
+        };
         self.ins(op::GADDR, &[off, 0], 16)
     }
 

@@ -118,6 +118,7 @@ impl Mach<'_> {
                 self.st(&f8, TY_I64 as u32, m[1]);
                 f
             }
+            op::META => sc_d(v(0)[3], TY_I64 as u32),
             _ => {
                 self.fail(status::BAD_OPCODE);
                 ZST_D

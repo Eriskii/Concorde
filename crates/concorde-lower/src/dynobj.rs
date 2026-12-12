@@ -63,11 +63,10 @@ impl Cx<'_> {
                     continue;
                 };
                 let key = match self.lc.tcx.solver.resolve_instance(meth, &cargs, 0) {
-                    Instance::Item { def, .. } if self.track_caller(def) => {
-                        return Err(format!(
-                            "vtable slot for the #[track_caller] fn {} (needs a shim)",
-                            self.path(def)
-                        ));
+                    // A method that tracks where its trait declaration does not: the call through the vtable passes
+                    // no location, so the slot is the shim that passes the definition's.
+                    Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {
+                        Some(Key { kind: kind::TRACK, def, args })
                     }
                     Instance::Item { def, args } => Some(self.item_key(def, args)),
                     // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.

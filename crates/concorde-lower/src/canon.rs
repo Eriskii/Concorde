@@ -245,9 +245,14 @@ pub fn canon_key(tcx: &Tcx, p: Prefix, key: &Key) -> Option<Vec<u32>> {
     let mut w = W { tcx, p, out: Vec::with_capacity(4 + key.args.len() * 2), hashes: None, top: false };
     w.push(key.kind as u32)?;
     match key.kind {
-        kind::ITEM | kind::CLOSURE | kind::CTOR | kind::REIFY | kind::ONCE | kind::CORO | kind::CORO_SHIM => {
-            w.push(key.def)?
-        }
+        kind::ITEM
+        | kind::CLOSURE
+        | kind::CTOR
+        | kind::REIFY
+        | kind::ONCE
+        | kind::CORO
+        | kind::CORO_SHIM
+        | kind::TRACK => w.push(key.def)?,
         kind::DROP => w.ty(key.def, 0)?,
         _ => return None,
     }
@@ -467,9 +472,14 @@ pub fn decanon(tcx: &mut Tcx, form: &[u32]) -> Option<Key> {
     let mut r = Rd { tcx, f: form, i: 0 };
     let kind = u8::try_from(r.word()?).ok()?;
     let def = match kind {
-        kind::ITEM | kind::CLOSURE | kind::CTOR | kind::REIFY | kind::ONCE | kind::CORO | kind::CORO_SHIM => {
-            r.word()?
-        }
+        kind::ITEM
+        | kind::CLOSURE
+        | kind::CTOR
+        | kind::REIFY
+        | kind::ONCE
+        | kind::CORO
+        | kind::CORO_SHIM
+        | kind::TRACK => r.word()?,
         kind::DROP => r.ty(0)?,
         _ => return None,
     };

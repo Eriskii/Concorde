@@ -516,6 +516,11 @@ impl Fx<'_, '_, '_> {
                 let fp = self.vtable_fn(vt, slot);
                 let mut v2 = vals.clone();
                 v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ty_unit(), 0));
+                // A method whose trait declaration tracks takes the caller's location through the vtable too.
+                if self.cx.track_caller(def) {
+                    let loc = self.caller_arg()?;
+                    v2.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
+                }
                 self.emit_call(Target::Indirect(fp), &v2, ret)
             }
             Instance::Shim { args: a, builtin, method } => self.shim_call(method, &a, builtin, vals, ret),
@@ -871,12 +876,7 @@ impl Fx<'_, '_, '_> {
             Key { kind: kind::CTOR, def, args }
         } else {
             match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
-                Instance::Item { def, .. } if self.cx.track_caller(def) => {
-                    return Err(format!(
-                        "fn pointer to the #[track_caller] fn {} (needs a reify shim)",
-                        self.cx.path(def)
-                    ));
-                }
+                Instance::Item { def, args } if self.cx.track_caller(def) => Key { kind: kind::TRACK, def, args },
                 Instance::Item { def, args } => Key::item(def, args),
                 other => return Err(format!("fn pointer to {other:?}")),
             }

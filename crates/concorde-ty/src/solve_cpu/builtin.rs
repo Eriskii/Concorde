@@ -36,6 +36,10 @@ impl Solver<'_> {
                 (self.tcx.subst(sig, &args), None)
             }
             tk::CLOSURE => {
+                // A coroutine is not callable.
+                if self.tcx.coro_of(t).is_some() {
+                    return None;
+                }
                 let a = self.tcx.list(e[2]);
                 if a.len() < 3 {
                     return None;
@@ -76,6 +80,9 @@ impl Solver<'_> {
         let kind = e[0];
         let trait_of = |s: &Self, l: u32| s.w.lang_def[l as usize - 1];
         let yes = Some(Vec::new());
+        if let Some(c) = self.tcx.coro_of(me) {
+            return self.coro_cand(lkind, goal, c);
+        }
         match lkind {
             lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT => yes,
             // `FnPtr` (its `addr` is a compiler-made body): fn pointers only, not fn items.
@@ -191,10 +198,40 @@ impl Solver<'_> {
         }
     }
 
+    /// The builtin impls of a coroutine (`consts::coro`): its flavor's trait, `Sized`, the marker traits. Not `Fn*`,
+    /// `Copy` or `Clone` (rustc's `coroutine_clone` is not modelled).
+    fn coro_cand(&mut self, lkind: u32, goal: &[u32], c: crate::solve_cpu::tcx::Coro) -> Option<Vec<Obl>> {
+        use crate::consts::coro;
+        let yes = Some(Vec::new());
+        match lkind {
+            lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT | lk::META_SIZED | lk::SIZED => yes,
+            lk::COROUTINE if c.flavor == coro::PLAIN => {
+                let r = *goal.get(1)?;
+                Some(vec![Obl::Eq(r, c.resume)])
+            }
+            lk::FUTURE if c.flavor == coro::ASYNC => yes,
+            lk::ITERATOR if c.flavor == coro::GEN => yes,
+            lk::ASYNC_ITERATOR if c.flavor == coro::ASYNC_GEN => yes,
+            _ => None,
+        }
+    }
+
     /// Normalization of an assoc type of a builtin trait.
     pub(crate) fn builtin_proj(&mut self, item: u32, args: &[u32]) -> BiProj {
         let me = args[0];
         let e = self.tcx.ent(me);
+        if let Some(c) = self.tcx.coro_of(me) {
+            // `Coroutine::{Yield, Return}`, `Future::Output`, `Iterator::Item`, `AsyncIterator::Item`; the
+            // discriminant is the state, a `u32`.
+            let parent = self.w.lk(self.w.parent(item));
+            match self.w.lk(item) {
+                lk::COROUTINE_YIELD => return BiProj::Term(c.yield_),
+                lk::COROUTINE_RETURN | lk::FUTURE_OUTPUT => return BiProj::Term(c.ret),
+                lk::DISCRIMINANT_TYPE => return BiProj::Term(ty::UINT0 + 2),
+                _ if matches!(parent, lk::ITERATOR | lk::ASYNC_ITERATOR) => return BiProj::Term(c.yield_),
+                _ => {}
+            }
+        }
         match self.w.lk(item) {
             lk::FN_ONCE_OUTPUT => match self.fn_sig(me) {
                 Some(s) => BiProj::Term(s.output),

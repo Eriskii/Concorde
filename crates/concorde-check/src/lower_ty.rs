@@ -24,12 +24,6 @@ impl Chk<'_> {
     /// The generic arguments written in a path segment (`None` for `_`), skipping lifetimes. A const argument (a
     /// literal, a const item or a const parameter, also written like a type path) is a tagged const.
     pub fn seg_args(&mut self, bi: usize, seg: u32) -> Option<Vec<Option<u32>>> {
-        self.seg_args_with(bi, seg, false)
-    }
-
-    /// `seg_args`; with `bindings`, associated bindings (`Item = T`) are skipped instead of unsupported (the caller
-    /// reads them: a `dyn` trait's segment).
-    pub fn seg_args_with(&mut self, bi: usize, seg: u32, bindings: bool) -> Option<Vec<Option<u32>>> {
         let b = self.bodies[bi];
         let mut out = vec![];
         for c in b.children(seg) {
@@ -55,7 +49,9 @@ impl Chk<'_> {
                         out.push(None);
                     }
                 }
-                k::ASSOC_BINDING if !bindings => {
+                // A trait bound's bindings (`dyn Future<Output = T>`) are its caller's (`lower_dyn`).
+                k::ASSOC_BINDING if b.kind[b.parent[seg as usize] as usize] == k::TRAIT_BOUND => {}
+                k::ASSOC_BINDING => {
                     self.unsupported(bi, "associated binding");
                 }
                 _ => {}

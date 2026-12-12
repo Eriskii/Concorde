@@ -461,6 +461,35 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The field of a struct with one field that is not zero-sized (`Pin<P>`), repeatedly; other values as they are.
+    pub fn unwrap_newtype(&mut self, v: V, t: u32) -> R<(V, u32)> {
+        let (mut v, mut t) = (v, t);
+        for _ in 0..4 {
+            if self.cx.tkind(t) != tk::ADT || self.cx.box_inner(t).is_some() || self.cx.is_fat(t) {
+                break;
+            }
+            let concorde_layout::tycx::Kind::Adt(a) = self.cx.kind_of(t) else { break };
+            if a.kind != concorde_layout::tycx::AdtKind::Struct || a.variants.len() != 1 {
+                break;
+            }
+            let fs = self.field_tys(t, 0)?;
+            let mut nz = vec![];
+            for (i, &f) in fs.iter().enumerate() {
+                if self.tl(f)?.size != 0 {
+                    nz.push(i);
+                }
+            }
+            let [i] = nz[..] else { break };
+            let tl = self.tl(t)?;
+            let p = self.v_place(v, &tl);
+            let fp = self.field_pl(p, t, 0, i)?;
+            let ftl = self.tl(fs[i])?;
+            v = self.load_v(fp, &ftl);
+            t = fs[i];
+        }
+        Ok((v, t))
+    }
+
     fn shim_call(&mut self, method: u32, args: &[u32], builtin: &str, vals: Vec<(V, u32)>, ret: u32) -> R<V> {
         let name = self.cx.name_of(method);
         match builtin {
@@ -526,6 +555,12 @@ impl Fx<'_, '_, '_> {
                     }
                     _ => Err(format!("shim {builtin} for {}", self.cx.show(st))),
                 }
+            }
+            // `Coroutine::resume`, `Future::poll`, `Iterator::next` of a coroutine: its shim (`coro.rs`).
+            "coroutine" => {
+                let key = self.cx.coro_key(args[0], kind::CORO_SHIM);
+                let f = self.cx.func_id(self.b.m, key);
+                self.emit_call(Target::Direct(f), &vals, ret)
             }
             _ => Err(format!("shim {builtin} for {} ({} args)", self.cx.path(method), args.len())),
         }

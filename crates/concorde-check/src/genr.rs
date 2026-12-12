@@ -74,6 +74,8 @@ impl Chk<'_> {
                         .first_of(p, k::LIFETIME)
                         .is_some_and(|x| b.payload[x as usize] == l && b.fl(p) & k::F_LABEL != 0),
                 },
+                // `break` and `continue` do not leave an `async` / `gen` block.
+                k::E_BLOCK if crate::coroutine::is_closure_like(b, p) => break,
                 k::E_BLOCK => label.is_some_and(|l| {
                     b.fl(p) & k::F_BLOCK_LABEL != 0
                         && b.first_of(p, k::LIFETIME).is_some_and(|x| b.payload[x as usize] == l)
@@ -397,6 +399,8 @@ impl Chk<'_> {
                 self.unify(t, tt)
             }
             k::E_CLOSURE => self.gen_closure(bi, n),
+            k::E_YIELD => self.gen_yield(bi, n),
+            k::E_AWAIT => self.gen_await(bi, n),
             k::E_INFER => {}
             // `builtin # offset_of(Type, field)`: a `usize` (its arguments are not expressions).
             k::E_BUILTIN if self.f.syms.get(b.payload[n as usize] as usize).is_some_and(|s| s == "offset_of") => {
@@ -420,12 +424,13 @@ impl Chk<'_> {
             // are erased, so the binder and its lifetime parameters say nothing about types.
             | k::BINDER
             | k::LIFETIME_PARAM
-            // `Item = T` of `dyn Iterator<Item = T>`: read by the type lowering (`lower_dyn`; elsewhere unsupported there).
-            | k::ASSOC_BINDING
             | k::DELIM
             | k::PATH_SEG => {}
             k::E_MACRO => self.unsupported(bi, "unexpanded macro"),
-            _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) || kd == k::TRAIT_BOUND || kd == k::CONST_ARG => {}
+            _ if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd)
+                || kd == k::TRAIT_BOUND
+                || kd == k::CONST_ARG
+                || kd == k::ASSOC_BINDING => {}
             _ => self.unsupported(bi, k::kind_name(kd)),
         }
     }

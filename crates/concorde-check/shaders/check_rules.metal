@@ -121,6 +121,11 @@ void fire_coerce(thread Rx& r, Item p, device uint* o) {
 }
 
 void fire_block(thread Rx& r, Item p, device uint* o) {
+    // A coroutine block's value (`a`) is not the node's type: the CPU rule.
+    if (p.a != NONE) {
+        o_cpu(o);
+        return;
+    }
     bool unknown = false, diverges = false;
     Kids k = kids_of(r, p.node);
     for (uint s = kids_next(r, k); s != NONE; s = kids_next(r, k)) {

@@ -215,14 +215,14 @@ fn impl_tables(i: &In) -> ImplPart {
     (impls, tent, tseg, i.spec_parent.to_vec())
 }
 
-type LangPart = (Vec<u8>, [u32; LANG.len()], Vec<u32>, Vec<u32>, Vec<Pred>);
+type LangPart = (Vec<u8>, super::world::LangDefs, Vec<u32>, Vec<u32>, Vec<Pred>);
 
 /// Lang items and the predicate rows grouped by owner def.
 fn lang_and_preds(i: &In) -> LangPart {
     let n_defs = i.defs.len();
     let dof = i.dof;
     let mut lang = vec![0u8; n_defs];
-    let mut lang_def = [NONE; LANG.len()];
+    let mut lang_def = super::world::LangDefs([NONE; LANG.len()]);
     for (node, &t) in i.lang_tok.iter().enumerate().take(i.n_nodes) {
         if t == NONE || dof[node] == NONE {
             continue;

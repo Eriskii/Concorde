@@ -53,4 +53,12 @@ print::layout_fields(&Layout)                  the oracle's text, field by field
   integer arithmetic on literals.
 * Projections the CPU solver cannot normalize yet (macro-made impls, `Atomic<T>`'s storage type, iterator adapters over
   closures whose `FnOnce::Output` bound is not lowered).
-* `#[rustc_scalable_vector]` (SVE) types, coroutines and `async`, `impl Trait` field types.
+* `#[rustc_scalable_vector]` (SVE) types, `impl Trait` field types.
+
+## Coroutines
+
+`Kind::Coroutine(captures, body)`: the captures in order, a `u32` state, then a 16-aligned body area of `body` bytes,
+laid out linearly (no field reordering). The body area holds the coroutine body's objects and its saved frame
+(`concorde-lower` `coro.rs`), so its size comes from lowering: `HeaderCx::coro_body` maps a coroutine type to it, and a
+coroutine type not in the map has no layout (`Kind::Bad`). Sizes therefore differ from rustc's (which saves only the
+locals live across a suspension, overlapped per suspend point).

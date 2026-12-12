@@ -31,7 +31,8 @@ This is the main bet in the design. The fallback, if fidelity can't be reached, 
 - **Kinds:** bool, char, int/uint (8-128, size), float (16-128), str, never, tuple, array (ty, const), slice, raw
   pointer, reference, fn def (def, args), fn pointer (sig), closure (def, args incl. signature and captures as
   types), ADT (def, args), foreign, dyn (predicates), param (index), alias (projection / opaque / inherent /
-  free, def, args), infer (body-local var), error. Coroutines come later.
+  free, def, args), infer (body-local var), error. A coroutine is a closure whose kind argument is the marker
+  `(UINT0 + flavor, yield)` and whose signature is `fn(resume) -> return` (`consts::coro`, rules 63-70).
 - **Regions are erased on the critical path.** Selection never depends on them in valid code, and codegen ignores
   them. Borrowck, which runs off the critical path and only on the user crate, reconstructs them.
 - **Consts:** `ConstId` interned. A const is a value tree (integers, bool, char, aggregates), a param, or an
@@ -793,10 +794,10 @@ From agent "complete4" (2026-12-12; rules 84-99 are this agent's range):
    Clone` did not hold (`.clone on as`: tests/ui `traits/with-bounds-default`; four of gimli's eight check failures,
    `.skip on &as`). A const parameter is a const there now, as `synth::identity` makes it. Oracle 99.41% / 190
    semantic -> 99.44% / 139.
-85. **`dyn Trait<Assoc = T>` and `for<'a>` in a body's types** (`genr.rs`, `lower_ty.rs` `seg_args_with`,
-   `unsize.rs` `unsize_hint`): a `dyn` trait segment's bindings are read by `lower_dyn` (the segment's arguments
-   reported "associated binding", 15 tests/ui cases), and `BINDER` / `LIFETIME_PARAM` / `ASSOC_BINDING` nodes say
-   nothing to the generator (regions are erased; 14 cases reported `BINDER`). A binding that still holds a variable
+85. **`dyn Trait<Assoc = T>` and `for<'a>` in a body's types** (`genr.rs`, `unsize.rs` `unsize_hint`): a `dyn`
+   trait segment's bindings are read by `lower_dyn` (15 tests/ui cases reported "associated binding"; the async
+   merge made `seg_args` skip them under a `TRAIT_BOUND` too), and `BINDER` / `LIFETIME_PARAM` nodes say nothing to
+   the generator (regions are erased; 14 cases reported `BINDER`). A binding that still holds a variable
    (`Box<dyn Iterator<Item = _>>`) is decided by the source's projection when the source unsizes to the object
    (`<IntoIter<char> as Iterator>::Item == _`, as rustc's `Unsize` selection registers it), also for an item of a
    supertrait without parameters (`dyn DoubleEndedIterator<Item = _>`). Higher-ranked types stay erased:
@@ -1174,6 +1175,47 @@ the envs they need until it is ready, then switch to it; `CONCORDE_ENV_TABLE=fir
 the interner are those of building the table first (`concorde-check` `typed_run.rs`). (Before
 the const-parameter fix, 3 M1 binaries changed with the table: the shifted ids changed which list a dangling const id
 read, not any id order in lowering.)
+
+### Coroutines and async (agent "async", 2026-12-12)
+
+76. **Coroutine types** (`concorde_ty::consts::coro`, `Tcx::coro_of`): `CLOSURE(def, [parent args.., (UINT0 + flavor,
+   yield), fn(resume) -> return, upvars])`; flavor 0 a `#[coroutine]` closure (`Coroutine<R>`), 1 `async` (`Future`,
+   resume `ResumeTy`, yield `()`), 2 `gen` (`Iterator`, resume `()`, return `()`), 3 `async gen` (not supported yet).
+   Everything that handles closures (renumbering, merge, captures, canonical forms) handles them as closures; where
+   they differ, `coro_of` says so. Completion (`typed.rs`) keeps the marker in the kind slot, its yield type resolved.
+77. Solver (`builtin.rs`): **the builtin impl of the flavor's trait** (`Coroutine<R>` with `R == resume` as its nested
+   equality, `Future`, `Iterator`, `AsyncIterator`), `Sized` and the marker traits; **no `Fn*`, `Copy` or `Clone`**
+   (`fn_sig` is `None`); projections `Yield`, `Return`, `Output`, `Item`, and `DiscriminantKind::Discriminant` `u32`.
+   `resume` / `poll` / `next` resolve to `Instance::Shim { builtin: "coroutine" }`. Lang items `coroutine`,
+   `coroutine_yield`, `coroutine_return`, `future_output`, `async_iterator` (`World::lang_def` is a `LangDefs` now:
+   more than 32 entries).
+78. **A closure with a `yield` of its own is a coroutine** (`closure.rs`, `coroutine.rs`, `has_own_yield`): its one
+   parameter is the resume type (none: `()`). `yield v` coerces `v` to the yield type and has the resume type
+   (`gen_yield`); `return` and the body's value go to the return type (`closure_ret_of` stops at closures and
+   `async` / `gen` blocks; so do `break` and `continue` targets).
+79. **`async` and `gen` blocks are closure-like** (`gen_coro_block`): the node has the coroutine type, the block's
+   value coerces to the return type (a tail with `c = 1` like a closure body; without a tail, the `BLOCK` item decides
+   `()` / `!` into a variable that coerces at the last statement: `return` may have decided the type). Captures are
+   analyzed as for closures (`capture.rs`, `capture_use.rs`: an inner block's captures are uses of the outer one's).
+   The lockstep kernels send such `BLOCK` items (`a` set) to the CPU.
+80. **`e.await`** (`gen_await`): `<<E as IntoFuture>::IntoFuture as Future>::Output`, two queued projections; only
+   inside an `async` block.
+81. **`async fn` / `gen fn`** (`prep/synth.rs`, `synth_async`; `prep/flatten.rs`): the signature's output (an error
+   for `async fn` from the header kernel, whose return type node's type is read back with `Dump::out_of`) becomes an
+   opaque `impl Future<Output = T>` (`impl Iterator<Item = T>`); the body's root block is an `async move` (`gen move`)
+   block whose captures are every parameter by value, first and in order, used or not (`capture.rs`, `param_moves`):
+   a plain binding as itself (rustc's `let p = p;`), any other pattern (`_`, `ref x`, tuples) as the whole parameter
+   (the `PARAM` node; `coroutine::async_param_whole`), whose bindings are then the future's own (rustc's `let __arg =
+   __arg; let <pat> = __arg;`). **`async` closures** (`prep::flatten::mark_async_closures`): a closure whose body is a
+   block returns it as an `async` block that is not `move` (the future borrows the closure's captures, as an
+   `AsyncFn` call does) and moves the closure's parameters in the same way. `AsyncFn*` bounds are not supported yet.
+82. **A `Coroutine<R>` obligation on a coroutine is evaluated** (`fire_oblig.rs`, like the `Fn*` ones on closures): its
+   nested equality binds the resume type (`|a| { .. }` resumed with `resume(5u8)`).
+83. **Bodies**: a trait bound's associated bindings in a body type (`Box<dyn Future<Output = u32>>`) are `lower_dyn`'s,
+   not unsupported (`lower_ty.rs`, `genr.rs`); `Pin<Box<?T>>` to `Pin<Box<dyn ..>>` is an unsizing that waits for `?T`
+   in phase 0 (`fire_basic.rs`, `pin_unsize`; `Box::pin(fut)` into a pinned object). The oracle comparison counts an
+   `async` / `gen` block's type as non-semantic ("coroutine block": rustc types the desugared body's block by its
+   value).
 
 ## T5: const eval
 

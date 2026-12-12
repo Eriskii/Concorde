@@ -298,6 +298,9 @@ impl Chk<'_> {
                     k::E_ASSIGN => {
                         let (l, r) = (tk_(self, kids[0]), tk_(self, kids[1]));
                         self.coerce_site(bi, self.g(bi, kids[1]), r, l);
+                        // rustc checks the place first: a value that may coerce waits for the place's type
+                        // (`s.c = &[5, 6]` into a `*const [u32]` field).
+                        self.pend.last_mut().unwrap().c = 1;
                     }
                     _ => self.item(pk::ASSIGN_OP, bi, g),
                 }

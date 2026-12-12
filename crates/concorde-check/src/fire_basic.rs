@@ -235,7 +235,18 @@ impl Chk<'_> {
             }
             (tk::REF | tk::REF_MUT, tk::PTR_CONST | tk::PTR_MUT) => {
                 let (a, b) = (self.ent(from)[1], self.ent(to)[1]);
-                self.unify(a, b);
+                let (sa, sb) = (self.shallow(a), self.shallow(b));
+                // `&mut []` to `*mut [T]`: the reborrow unsized from array to slice (as `&[T; N]` to `&[T]`), then the
+                // reference to raw pointer.
+                if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
+                    let (ea, eb) = (self.ent(sa)[1], self.ent(sb)[1]);
+                    self.unify(ea, eb);
+                    self.record_adj(p.node, Adj::Deref { overloaded: false });
+                    self.record_adj(p.node, Adj::Borrow { mutable: fk == tk::REF_MUT });
+                    self.record_adj(p.node, Adj::Unsize);
+                } else {
+                    self.unify(a, b);
+                }
                 self.record_adj(p.node, Adj::MutToConst);
                 Fire::Done
             }

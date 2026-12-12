@@ -437,8 +437,18 @@ type the oracle's mono items use. Add it.
 - **`f16`** (`half.rs`): values are their 16 bits (`prim_ir` maps `f16` to `I16`, not `F64`, which silently computed
   garbage). Arithmetic and comparisons widen to `f32` and round back (correctly rounded for `+ - * / %`), casts use
   `fcvt` through machine instructions (one rounding from `f64`), literals are rounded from the flat body's `f64`
-  (a decimal that needs more than `f64` to round to `f16` correctly would be double-rounded). `f128` has no float type
-  in lowering (it computed garbage as `F64`); its arithmetic is unsupported and named so.
+  converted exactly from their decimal text (`quad.rs`, `float_bits`).
+- **`f128`** (`quad.rs`): values are their 128 bits (`I128`, they were `F64` and computed garbage). Arithmetic,
+  comparisons (`__lttf2 < 0` and so on, false for NaN) and conversions are calls of compiler_builtins' soft-float
+  functions, which the program compiles anyway (rustc's LLVM calls the same names); `%` is libm's `fmodf128` (rustc
+  1.99.1 calls `fmodl` there, the `f64` function on this target, and gets garbage: we do not reproduce that);
+  negation flips bit 127; literals are converted exactly from their decimal text (a small bignum, round to nearest
+  even, subnormals and overflow included). The libm functions std's `f128` methods call through `cmath`
+  (`tanf128`, ...) are not in libSystem: those 29 functions are stubbed by the driver, and a rustc build that used
+  them would not link either.
+- **`#[rustc_legacy_const_generics(i)]`** (`call.rs`, `llvm.rs` `legacy_const_args`): a call in the legacy form
+  (`vshrn_n_u16(x, 4)`, memchr's NEON code) has its argument `i` evaluated as a const and put in the callee's const
+  generic argument the checker left without a value; the call passes the other arguments.
 - **`i128`/`u128` intrinsics** (`wide_ops.rs`): with-overflow pairs and saturation from the wrapped result and an
   overflow flag (as `wide.rs` checks them), shifts and rotations on halves, divisions through `__udivti3` & co, bit
   counts and byte swaps from the halves; `i128 as f64` and back through compiler-rt's `__floattidf`/`__fixdfti` with

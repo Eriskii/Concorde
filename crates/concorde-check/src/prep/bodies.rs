@@ -68,12 +68,12 @@ impl BodySrc {
     }
 }
 
-/// The fn, const, static, struct, union and enum nodes of the expander's arena by their first token (the last such node
+/// The fn, const, static, struct, union, enum and type alias nodes of the expander's arena by their first token (the last such node
 /// for a token): how a def's header node finds its arena node. 4 ms over the std graph's 5M nodes.
 pub fn items_by_tok(ex: &Expander) -> HashMap<u32, u32> {
     let mut fn_by_tok: HashMap<u32, u32> = HashMap::new();
     for i in 0..ex.arena.len() {
-        if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM) {
+        if matches!(ex.arena.kind(i), k::FN | k::CONST | k::STATIC | k::STRUCT | k::UNION | k::ENUM | k::TYPE_ALIAS) {
             fn_by_tok.insert(ex.arena.tok_lo[i], i as u32);
         }
     }
@@ -387,8 +387,8 @@ fn fingerprint(ex: &Expander, at: &str) {
     );
 }
 
-/// The anonymous consts of fn signatures (`Facts::sig_consts`), each parsed, expanded, flattened and resolved as
-/// `fn() -> usize { expr }` with its fn's scope and generics (`Body::sig_len` names the header node).
+/// The anonymous consts of item types (`Facts::sig_consts`, `anon.rs`), each parsed, expanded, flattened and resolved
+/// as `fn() -> usize { expr }` with its item's scope and generics (`Body::sig_len` names the header node).
 pub fn prepare_sig_consts(
     ex: &mut Expander,
     w: &WorldRefs<'_>,
@@ -411,8 +411,8 @@ pub fn prepare_sig_consts(
         let (ftl, ltl) = (ast.tok_lo.as_slice()[node as usize], ast.tok_lo.as_slice()[len as usize]);
         let Some(&fnode) = src.fn_by_tok.get(&ftl) else { continue };
         let a = &ex.arena;
-        let Some(leaf) =
-            (fnode as usize..a.end(fnode as usize)).find(|&i| a.kind(i) == k::ARRAY_LEN && a.tok_lo[i] == ltl)
+        let Some(leaf) = (fnode as usize..a.end(fnode as usize))
+            .find(|&i| matches!(a.kind(i), k::ARRAY_LEN | k::CONST_ARG) && a.tok_lo[i] == ltl)
         else {
             continue;
         };
@@ -428,6 +428,12 @@ pub fn prepare_sig_consts(
             bodies.push(b);
         }
     }
+    progress(&format!(
+        "sig consts: {} sites, {} found in the arena, {} flattened",
+        facts.sig_consts.len(),
+        picked.len(),
+        bodies.len()
+    ));
     let mut tm = vec![];
     resolve_bodies(w, dump, facts, sworld, &mut bodies, 1, &mut tm)?;
     Ok(bodies)

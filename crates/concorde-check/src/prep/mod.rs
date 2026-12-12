@@ -2,6 +2,7 @@
 //! bodies parsed, macro-expanded, flattened and name-resolved (`bodies`, batched). After preparation the Metal context
 //! is not needed.
 
+mod anon;
 mod bodies;
 mod facts_build;
 pub mod flatten;
@@ -260,8 +261,8 @@ fn tables<E, F: FnOnce() -> Result<Option<BodyRes>, E>, T: Send + Sync, P: FnOnc
             let sp = span("prepare_world tail: synth_params");
             synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &sites);
             drop(sp);
-            let sp = span("prepare_world tail: anon_array_lens");
-            facts.sig_consts = synth::anon_array_lens(dump, &mut sworld, &mut tcx, threads);
+            let sp = span("prepare_world tail: anon_consts");
+            facts.sig_consts = anon::anon_consts(dump, &mut sworld, &mut tcx, threads);
             drop(sp);
             match early {
                 Some((cell, pick)) => {

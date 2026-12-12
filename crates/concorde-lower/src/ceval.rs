@@ -308,9 +308,9 @@ impl Cx<'_> {
         Ok(r)
     }
 
-    /// Array lengths in ADT field types that the header lowering left as `ERROR(const-expr)`
+    /// Array lengths and generic arguments in ADT field types that the header lowering left as `ERROR(const-expr)`
     /// (`TypeId { data: [*const (); 16 / size_of::<*const ()>()] }`): before a layout, each ADT reachable from `t`
-    /// gets its field types with those lengths evaluated (signature consts owned by the field), and the layout
+    /// gets its field types with those consts evaluated (signature consts owned by the field), and the layout
     /// engine's shape of it is replaced.
     pub fn fix_shapes(&mut self, t: u32) -> R<()> {
         let mut stack = vec![t];
@@ -330,15 +330,7 @@ impl Cx<'_> {
             }
             let kk = concorde_layout::TyCx::kind(&mut self.lc.tcx, t);
             let concorde_layout::tycx::Kind::Adt(a) = kk else { continue };
-            let bad = |cx: &mut Self, ft: u32| {
-                let mut arrays = vec![];
-                array_types(cx.tcx(), ft, &mut arrays);
-                arrays.iter().any(|&x| {
-                    let li = cx.ent(x)[2];
-                    let l = cx.list(li);
-                    l.len() < 4 || l[0] != ck::VALUE
-                })
-            };
+            let bad = |cx: &mut Self, ft: u32| unevaluated(cx.tcx(), ft);
             let mut fixed: Option<Vec<Vec<u32>>> = None;
             let e = self.ent(t);
             let (def, args) = (e[1], self.list(e[2]));
@@ -373,6 +365,12 @@ impl Cx<'_> {
     /// `ARRAY_LEN` nodes of its declared type).
     fn field_ty_evaluated(&mut self, fd: u32, args: &[u32]) -> R<u32> {
         let decl = self.w.ty_of[fd as usize];
+        // The prep made the field's anonymous consts (array lengths, generic arguments) `UNEVAL` sites, which `mono`
+        // evaluates; the pairing below is for those it left alone.
+        let t = self.mono(decl, args)?;
+        if !unevaluated(self.tcx(), t) {
+            return Ok(t);
+        }
         let mut arrays = vec![];
         array_types(self.tcx(), decl, &mut arrays);
         let mut lens = vec![];
@@ -411,6 +409,18 @@ impl Cx<'_> {
         let t = replace_arrays(self.tcx(), decl, &map, &mut next);
         self.mono(t, args)
     }
+}
+
+/// Whether `t` has a const (array length or generic argument) that is not a value yet.
+fn unevaluated(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
+    if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.ents.len() {
+        return false;
+    }
+    let mut kids = vec![];
+    tcx.kids(t, &mut kids);
+    kids.into_iter().any(|c| {
+        if c & CONST_TAG != 0 { tcx.list(c & !CONST_TAG).first() != Some(&ck::VALUE) } else { unevaluated(tcx, c) }
+    })
 }
 
 /// Whether `t` mentions a generic parameter or an anonymous const (whose value `eval_consts` takes with the instance's

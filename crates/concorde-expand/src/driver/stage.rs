@@ -117,8 +117,9 @@ impl Expander {
                 (self.arena.kind(leaf as usize), self.arena.tok_lo[leaf as usize], self.arena.tok_hi[leaf as usize]);
             let entry = match kd {
                 k::FN_BODY => crate::parse::ENTRY_BLOCK,
-                // `CONST_INIT`, `ARRAY_LEN` (the anonymous consts of signatures), as in `stage_bodies_serial`.
-                91 | 92 => crate::parse::ENTRY_EXPR,
+                // `CONST_INIT`, `ARRAY_LEN`, `CONST_ARG` (the anonymous consts of item types), as in
+                // `stage_bodies_serial`.
+                91 | 92 | 94 => crate::parse::ENTRY_EXPR,
                 _ => continue,
             };
             let piece = match self.deferred_at(a).filter(|_| kd == k::FN_BODY) {

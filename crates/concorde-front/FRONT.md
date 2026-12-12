@@ -249,8 +249,8 @@ tripwire at 23:26 (`wt/prog`), so everything after that was CPU only; what needs
   tokens and arena: the same with the loader split, the prefaults or the derive lexer's threads on or off. Round 0's breakdown before: macro_rules in 35 waves (the first
   three hold 3,770 of 4,640 calls, the rest are chained calls of recursive macros at 0.1-0.3 ms each), builtins 0.9
   ms (serial), derives 2-4, parse, then append, link and scan 2.1.
-- **Resolve -> header pass -> collect as one GPU chain** (written, not run: `scratchpad/fx2/pipeline-chain.patch`,
-  which applies to this branch): `resolve_headers_begin` commits the resolver's first command buffer without
+- **Resolve -> header pass -> collect as one GPU chain** (written, not run, and the patch lost in a reboot; redone
+  and measured in the eighth session, below): `resolve_headers_begin` commits the resolver's first command buffer without
   waiting, the header pass becomes one command buffer (count, scan, paths, merge; room for records from the splice's
   count of `TY_PATH`/`TRAIT_BOUND` nodes outside `NOT_HEADER`, `Merged::head_cap`, a strict bound; the number of
   defs copied on the GPU into the parameter block with `ops_copy_u32`; the merge reads the record count from the
@@ -275,6 +275,57 @@ tripwire at 23:26 (`wt/prog`), so everything after that was CPU only; what needs
   error after many items (300 items, then `pub fn bad() -> { 1 }`); clamping the index there makes it spin instead.
   The error path of `FileParser` leaves an arena whose root does not cover it. A user crate with such an error would
   crash the compiler instead of getting a diagnostic (the small case in `tests/stream.rs` passes).
+
+**Status (2026-12-12, agent "front", eighth session).** Goal: a faster front on std hello, mainly by overlapping GPU
+and CPU work.
+
+- **Resolve -> header pass -> collect as one chain of command buffers** (`chain.rs`, with `Options::defer_body_paths`;
+  `CONCORDE_FRONT_CHAIN=0` turns it off). `concorde_resolve::resolve_headers_begin` commits the resolver's first
+  command buffer; `Resolved::body_heads_begin` commits the whole header pass as one command buffer right behind it
+  (count, scan, paths with the def count copied into its parameters on the GPU, the merge sized by the scanned count;
+  room for `Merged::head_cap` records, which the splice counts: the `TY_PATH` and `TRAIT_BOUND` rows under body leaves
+  outside `NOT_HEADER` subtrees, 12,593 on the std graph, exactly the records); `concorde_ty::lower_headers_begin`
+  commits collect's first command buffer behind that; then the driver thread waits stage by stage. Metal orders
+  the three by their bindings (below), and if the resolver needs more than its first command buffer, the header pass
+  and collect run again on its final tables. The GPU runs the three with no CPU round trip between them: from 23 to 17
+  ms (resolve + header paths + collect, medians of 9 interleaved runs, load 4-5, the user's GPU jobs at 45-78%).
+- **Every body's paths queued behind collect.** Their counting pass reads the arena only and is committed first,
+  where it runs beside the resolver; their paths pass is committed once the resolver's tables are final and reads
+  collect's status words first, so it starts the moment collect ends (`Resolved::body_paths_begin`), while the driver
+  builds the tables; `World::body_paths` waits for it. Before, the driver committed both passes after the front, with
+  a gap and a round trip between them. Run beside collect instead (`CONCORDE_FRONT_EARLY_BODY_PATHS=beside`), the two
+  took 19-20 ms together, collect as long as the body paths (8.5 and 15 ms after each other): the front waits for
+  collect, so it is ordered first.
+- **What Metal runs at once** (`concorde-gpu/examples/queues.rs`): two command buffers of one queue that share no
+  buffer one of them may write run concurrently (two latency-bound dispatches of 2.9 ms each: 3.3 ms as two command
+  buffers, 5.9 ms as one; a second queue changes nothing). One that binds a buffer non-`const` that the other binds
+  (read then write, write then read, write then write) runs after it. So a later command buffer of the chain waits for
+  exactly the earlier ones it depends on through its bindings, and work with no such binding overlaps.
+- **The splice and the token copies on the cores but two** (`upload::workers`, at most 16 instead of 8): splice 8.3
+  -> 6.7 ms (5 interleaved runs, load 2-4).
+- **Page faults in the body step** (20.8k of the front's 82k, a trace with per-span fault counts): the staged tokens
+  and the parsed bodies' nodes are written by many threads into the expander's columns, whose first-touch faults
+  serialize on one mapping (stage write 2.7k, assemble write 2.5k), and each round of macro outputs is parsed into
+  buffers the CPU parser maps fresh (round 1: 2.6k faults for 262k tokens). Two rooms (`adapt::room`, 0.5x the loaded
+  tokens and 2x the loaded nodes) fault the columns' next pages in on threads of their own while staging plans and the
+  bodies parse (joined before the first write; staging's serial fallback calls `Expander::plan_stage_settled`'s hook
+  first): stage write 1.9 -> 1.1 ms, assemble write 1.1 -> 0.7 ms, front bodies 42.2 -> 41.2 ms (9 interleaved runs,
+  load 7). And `concorde_cpu::recycle_start` keeps the parser's dropped buffers, zeroed in place on a thread of their
+  own (`MADV_ZERO`), for the next parse, from item round 1 to the end of the bodies (at most 256 MiB, unmapped after):
+  the bodies' faults 18k -> 11.5k (round 1's parse 2.6k -> 99), front bodies 44.0 -> 41.1 ms (11 interleaved runs,
+  load 7-9); the later stages fault as often as before. `CONCORDE_FRONT_BODY_ROOM=0`, `CONCORDE_FRONT_RECYCLE=0` turn
+  them off.
+- **The late pieces split sooner** (`early.rs`): the early batch's pieces are a vector in arena order found by a cursor
+  (was a SipHash map, 0.6 ms) and the CPU twin's share is picked by sorting packed integer keys (was 1.1 ms): the late
+  GPU parse is committed 1.4-2 ms into the parse step instead of 2.7-3.
+- Altogether (`docs/SPEED.md`, "The front, eighth round"): front 127.3 -> 114.1 ms, tables 22.4 -> 17.9, build total
+  249.3 -> 236.0 (15 interleaved runs against e44ddbd, load 5-8, other processes' GPU use 48-86%).
+
+Same outputs: `front_timing --bodies --digest` (b2edfc6552e09ce2) and `--bodies --defer --digest` equal main's, the
+std hello executable is byte-identical, `tests/chain.rs` checks on the std graph that the chain's resolver tables,
+merged header paths, collect's types and node tables and every body's records equal those of the stages run one by
+one, and `concorde-resolve/tests/heads.rs` checks the one-buffer header pass against the two-buffer one on a small
+crate (first run at `CONCORDE_GPU_MAX_MS=100`). No kernel changed.
 
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.

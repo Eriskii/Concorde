@@ -11,6 +11,10 @@ Resolved::query(ctx, arena, &[Query])                            paths given as 
 Resolved::resolve_bodies(ctx, arena, hygiene, &[leaves]) -> BodyRes  every path inside parsed bodies (one thread per body)
 Resolved::merge_body_paths(ctx, arena, &BodyRes)                 their type paths into the header path table
 Resolved::resolve_body_heads(ctx, arena, hygiene, flags, &[leaves])  the header pass: what collect reads, merged
+resolve_headers_begin(ctx, &ResolveInput) -> (Resolved, ResolveBegun)  the first command buffer committed, not waited
+  for; ResolveBegun::finish(ctx, input, r) -> (Resolved, chain valid)    the rest of resolve_headers
+Resolved::body_heads_begin(.., cap) -> HeadsBegun                the header pass in one command buffer, behind it
+Resolved::body_count_begin / body_paths_begin -> BodiesBegun     resolve_bodies (no merge) in two committed passes
 concorde_resolve::cpu::resolve_cpu(&ResolveInput)                single-threaded Rust version of the header stages
 concorde_resolve::twin::resolve_bodies(&Resolved, ..)            the body resolver's CPU twin, in kernel shape (rule 0)
 concorde_resolve::twin::resolve_heads(&Resolved, ..)             the header pass's twin
@@ -102,6 +106,21 @@ or variant is its constructor), `PRIM` (index into `PRIM_NAMES`), `SELF_TY_PARAM
   of GPU time warm (5-6.5 ms wall in the front). The front runs it before collect when the caller makes every body's
   paths after the front (`concorde_front::Options::defer_body_paths`, without a merge: the type paths of item-free
   subtrees, which collect skips, keep their `IN_BODY` placeholders).
+* **Committed without waiting** (`src/chained.rs`, for the front's chain of command buffers, `concorde-front/src/chain.rs`).
+  `resolve_headers_begin` commits the first command buffer of `resolve_headers` and returns the tables it fills;
+  `ResolveBegun::finish` waits, runs whatever else `resolve_headers` would (more import rounds, the lenient pass, a
+  retry with doubled work lists) and says whether the first buffer's tables are final (only then is work committed
+  behind it valid; the std graph needs 4 of its 8 rounds). `body_heads_begin` is the header pass in one command buffer
+  that needs nothing from the host: count, scan, `res_head_paths` with `Params` in a buffer whose `n_defs` is copied from
+  `counts[slot::DEFS]` on the GPU (`ops_copy_u32`), and `res_body_merge` over `cap` threads with the record count read
+  from the scanned counts (`counts[n]`). `cap` must bound the records (the front's splice counts the `TY_PATH` and
+  `TRAIT_BOUND` nodes under the leaves outside `NOT_HEADER` subtrees: 12,593 on the std graph, exactly the records);
+  `finish` fails if the count exceeds it. `body_count_begin` commits `res_body_count` and its scan, which read the
+  arena only (Metal runs it beside the resolver: it orders command buffers of a queue only when one may write a buffer
+  the other binds, `concorde-gpu/examples/queues.rs`); `body_paths_begin` waits for it and commits `res_body_paths`
+  into buffers of the counted sizes, after a read of the `after` buffer (collect's status words in the front), which
+  makes Metal start it after the command buffer that writes them. Records, offsets, status words and merges equal the
+  synchronous functions' (`tests/heads.rs` on a small crate, `concorde-front/tests/chain.rs` on the std graph).
 
 ## Rules implemented (all checked against rustc, see Tests)
 

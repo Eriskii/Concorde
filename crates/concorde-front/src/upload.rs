@@ -17,12 +17,14 @@ pub type Task<'a> = Box<dyn FnOnce() + Send + 'a>;
 /// Elements per chunk.
 const CHUNK: usize = 1 << 19;
 
-/// Worker threads for copies (page faults of the destination parallelize well).
+/// Worker threads for copies and the splice's passes (page faults of the destination parallelize well): the cores
+/// but two, at most 16 (the driver's thread count). The splice on the std graph: 8.3 ms with 8, 7.2 with 12, 6.7 with
+/// 16 (medians of 5 interleaved runs, load 2-4). `CONCORDE_FRONT_WORKERS` sets it.
 pub fn workers() -> usize {
     if let Some(n) = std::env::var("CONCORDE_FRONT_WORKERS").ok().and_then(|v| v.parse().ok()) {
         return n;
     }
-    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8)
+    std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 16)
 }
 
 fn drain(q: &Mutex<VecDeque<Task<'_>>>) {

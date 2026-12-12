@@ -126,6 +126,8 @@ pub struct Front {
     pub body_paths: Option<concorde_resolve::bodies::BodyRes>,
     /// `Options::defer_body_paths` left every body's paths to the caller.
     pub body_paths_deferred: bool,
+    /// With the deferral, every body's paths queued behind collect (`chain.rs`): `World::body_paths` waits for them.
+    pub body_paths_pending: Option<concorde_resolve::chained::BodiesBegun>,
     /// Calls the expander could not resolve (nothing found for their macro name).
     pub unresolved_calls: usize,
     pub diags: Vec<Diag>,
@@ -140,6 +142,25 @@ struct Growth {
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
+}
+
+/// Bytes of the CPU parser's buffers kept for reuse during the item rounds and the bodies, at most.
+const RECYCLE_CAP: usize = 256 << 20;
+
+/// `PageBuf` recycling while it lives (also when a stage fails in between).
+struct Recycling;
+
+impl Recycling {
+    fn start() -> Recycling {
+        concorde_cpu::recycle_start(RECYCLE_CAP);
+        Recycling
+    }
+}
+
+impl Drop for Recycling {
+    fn drop(&mut self) {
+        concorde_cpu::recycle_stop();
+    }
 }
 
 /// Runs the whole front half. `t0` is the process start (for the total).
@@ -218,6 +239,7 @@ pub fn run_with<R: Send>(
     // work, otherwise paid by the type stage's command buffer) while the CPU expands.
     let reserve = concorde_ty::Reserve::new(&ctx, ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16))?;
     let warm_tables = upload::make_resident(&ctx, &[], &[], reserve.buffers())?;
+    let mut reserve = Some(reserve);
     if pump {
         concorde_gpu::boot::pump_start();
     }
@@ -262,6 +284,10 @@ pub fn run_with<R: Send>(
     }
     let first = opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
     drop(span);
+    // From here to the end of the bodies, the CPU parser's dropped buffers are zeroed and kept for the next parse
+    // (`concorde_cpu::recycle_start`): each round of macro outputs maps its buffers fresh otherwise, and faults them in
+    // on every parser thread at once. `CONCORDE_FRONT_RECYCLE=0` turns it off.
+    let recycling = std::env::var_os("CONCORDE_FRONT_RECYCLE").is_none_or(|v| v != "0").then(Recycling::start);
     let (cols, tb) = (prefault.join(), prefault_toks.join());
     let (tw, tbytes) = tb.columns();
     let words: Vec<&GpuBuffer<u32>> = cols.columns().into_iter().chain(tw).collect();
@@ -284,9 +310,13 @@ pub fn run_with<R: Send>(
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early)?);
+        let room = std::env::var_os("CONCORDE_FRONT_BODY_ROOM")
+            .is_none_or(|v| v != "0")
+            .then_some((ld.n_tokens / 2, ld.n_nodes * 2));
+        body_stats = Some(crate::bodies::expand_all(&mut ex, &mut syn, gpu, early, room)?);
         tm.bodies = ms(t);
     }
+    drop(recycling);
 
     // The token columns and the sources are final: copy them into Metal buffers on worker threads while this thread
     // splices.
@@ -332,11 +362,30 @@ pub fn run_with<R: Send>(
         let c = concorde_resolve::cpu::resolve_cpu(&staged.resolve_input(), true);
         eprintln!("[front] CPU twin of resolve: {:.1} ms wall, {:?}", ms(t), c.times);
     }
-    let t = Instant::now();
-    let span = trace::span("front: resolve");
-    let resolved = concorde_resolve::resolve_headers(&ctx, &staged.resolve_input())?;
-    drop(span);
-    tm.resolve = ms(t);
+    // Every body's paths, and the records of type paths merged into the header path table, so the headers of items
+    // declared inside bodies resolve in collect. With `Options::defer_body_paths` the caller makes them after collect
+    // (`World::body_paths`), and the front runs only the header pass here: the records of the type paths and trait
+    // bounds outside item-free body subtrees (all collect reads of the bodies), merged; resolve, the header pass and
+    // collect then run as one chain of command buffers (`chain.rs`). Without the deferral the header pass would only
+    // add its own time, so the full pass runs here, before collect. `CONCORDE_FRONT_BODY_PATHS=0` leaves both out (the
+    // first runs of a changed body kernel on small inputs).
+    let body_on = opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0");
+    let body_paths_deferred = body_on && opts.defer_body_paths;
+    let twice = std::env::var_os("CONCORDE_FRONT_TWICE").is_some();
+    let (mut chained, mut body_paths_pending) = (None, None);
+    let resolved = if body_paths_deferred && !twice && crate::chain::enabled() {
+        let c = crate::chain::resolve_and_collect(&ctx, &staged, &merged, reserve.take().unwrap(), &mut tm)?;
+        chained = Some(c.lowered);
+        body_paths_pending = c.bodies;
+        c.resolved
+    } else {
+        let t = Instant::now();
+        let span = trace::span("front: resolve");
+        let r = concorde_resolve::resolve_headers(&ctx, &staged.resolve_input())?;
+        drop(span);
+        tm.resolve = ms(t);
+        r
+    };
     if std::env::var_os("CONCORDE_FRONT_TRACE").is_some() {
         use concorde_resolve::consts::{slot, st};
         let (r, sa) = (&resolved, resolved.status.as_slice());
@@ -354,16 +403,10 @@ pub fn run_with<R: Send>(
         );
     }
 
-    // Every body's paths, and the records of type paths merged into the header path table, so the headers of items
-    // declared inside bodies resolve in collect. With `Options::defer_body_paths` the caller makes them after collect
-    // (`World::body_paths`), and the front runs only the header pass here: the records of the type paths and trait
-    // bounds outside item-free body subtrees (all collect reads of the bodies), merged. Without the deferral the
-    // header pass would only add its own time, so the full pass runs here, before collect. `CONCORDE_FRONT_BODY_PATHS=0`
-    // leaves both out (the first runs of a changed body kernel on small inputs).
-    let body_on = opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0");
-    let body_paths_deferred = body_on && opts.defer_body_paths;
     let mut body_paths = None;
-    if body_paths_deferred {
+    if chained.is_some() {
+        // Done in the chain.
+    } else if body_paths_deferred {
         let t = Instant::now();
         let _span = trace::span("front: header paths");
         let arena = staged.arena();
@@ -379,20 +422,33 @@ pub fn run_with<R: Send>(
         body_paths = Some(br);
     }
 
-    if std::env::var_os("CONCORDE_FRONT_TWICE").is_some() {
-        let t = Instant::now();
-        let l = concorde_ty::lower_headers(&ctx, &staged.ty_input(&resolved))?;
-        eprintln!("[front] first collect {:.1} ms: {:?}", ms(t), l.stats);
-    }
-    let t = Instant::now();
-    let span = trace::span("front: collect");
-    let lowered = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve)?;
-    tm.collect = ms(t);
-    drop(span);
+    let lowered = match chained {
+        Some(l) => l,
+        None => {
+            if twice {
+                let t = Instant::now();
+                let l = concorde_ty::lower_headers(&ctx, &staged.ty_input(&resolved))?;
+                eprintln!("[front] first collect {:.1} ms: {:?}", ms(t), l.stats);
+            }
+            let t = Instant::now();
+            let _span = trace::span("front: collect");
+            let l = concorde_ty::lower_headers_reserved(&ctx, &staged.ty_input(&resolved), reserve.take().unwrap())?;
+            tm.collect = ms(t);
+            l
+        }
+    };
     let w = Instant::now();
     let side = {
         let _span = trace::span("front: wait for the side job");
-        side.join()?
+        match side.join() {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(b) = body_paths_pending {
+                    b.abandon();
+                }
+                return Err(e);
+            }
+        }
     };
     tm.side_wait = ms(w);
     tm.total = ms(t0);
@@ -412,6 +468,7 @@ pub fn run_with<R: Send>(
         header_types,
         body_paths,
         body_paths_deferred,
+        body_paths_pending,
         unresolved_calls,
         diags,
         timings: tm,
@@ -436,6 +493,8 @@ pub struct World {
     pub merged_old: Vec<u32>,
     /// What `body_paths` reads with `Options::defer_body_paths`: the body leaves and the hygiene columns.
     deferred: Option<(Vec<u32>, crate::compat::HygieneCols)>,
+    /// Every body's paths started in the front (`Front::body_paths_pending`), taken by `body_paths`.
+    pending: std::cell::RefCell<Option<concorde_resolve::chained::BodiesBegun>>,
 }
 
 impl Front {
@@ -455,6 +514,7 @@ impl Front {
             bodies: self.body_paths,
             merged_old: self.merged.old,
             deferred,
+            pending: std::cell::RefCell::new(self.body_paths_pending),
         })
     }
 }
@@ -468,6 +528,9 @@ impl World {
     pub fn body_paths(&self) -> Result<Option<concorde_resolve::bodies::BodyRes>, String> {
         let Some((leaves, h)) = &self.deferred else { return Ok(None) };
         let _span = trace::span("front: body paths (deferred)");
+        if let Some(b) = self.pending.borrow_mut().take() {
+            return b.finish(leaves).map(Some);
+        }
         let hyg = concorde_resolve::Hygiene { tok_ctx: &h.tok_ctx, ctx_crate: &h.ctx_crate, n_ctx: h.n_ctx };
         let arena = self.corpus.input().arena;
         self.resolved.resolve_bodies(&self.ctx, &arena, Some(hyg), leaves, false).map(Some)

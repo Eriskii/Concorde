@@ -9,7 +9,7 @@ use crate::gpu::Gpu;
 use crate::input::ResolveInput;
 use crate::rounds::{ROUNDS, bind_tab, encode_paths, encode_rounds};
 use crate::tables::{Limits, Resolved, bits};
-use concorde_gpu::{GpuBuffer, Len, MetalContext, ops, radix, scan};
+use concorde_gpu::{GpuBuffer, Len, MetalContext, PendingBatch, ops, radix, scan};
 use std::time::Instant;
 
 #[repr(C)]
@@ -24,23 +24,71 @@ struct SelParams {
 /// Resolves the headers of everything in `input`: defs, containers, name tables, imports. Repeats with larger
 /// work-list capacities if one overflowed.
 pub fn resolve_headers(ctx: &MetalContext, input: &ResolveInput) -> Result<Resolved, String> {
-    let mut lim = Limits::for_nodes(input.arena.head.len());
-    for retry in 0..4 {
+    resolve_from(ctx, input, Limits::for_nodes(input.arena.head.len()), 0)
+}
+
+/// The retries of `resolve_headers` from `retry` on, with capacities `lim`.
+fn resolve_from(ctx: &MetalContext, input: &ResolveInput, mut lim: Limits, first: usize) -> Result<Resolved, String> {
+    for retry in first..4 {
         let mut r = run(ctx, input, lim)?;
         r.stats.retries = retry;
-        // Bit 256 of the import overflow word is `res_imp_emit` running out of fuel.
-        let xp = r.explicit_pre.as_slice()[r.n_crates];
-        let fuel = r.status.as_slice()[st::FUEL] + (xp & 256 != 0) as u32;
-        if fuel != 0 {
-            return Err(format!("resolver: {fuel} kernel threads ran out of loop fuel (consts::fuel)"));
-        }
-        let ovf = r.status.as_slice()[st::OVERFLOW] | (xp != 0) as u32;
-        if ovf == 0 {
+        if verdict(&r)? {
             return Ok(r);
         }
         lim = lim.doubled();
     }
     Err("resolver work lists still overflow after 4 retries".into())
+}
+
+/// Whether a finished run fits its work lists (`false`: run again with larger ones); an error if a loop ran out of
+/// fuel.
+fn verdict(r: &Resolved) -> Result<bool, String> {
+    // Bit 256 of the import overflow word is `res_imp_emit` running out of fuel.
+    let xp = r.explicit_pre.as_slice()[r.n_crates];
+    let fuel = r.status.as_slice()[st::FUEL] + (xp & 256 != 0) as u32;
+    if fuel != 0 {
+        return Err(format!("resolver: {fuel} kernel threads ran out of loop fuel (consts::fuel)"));
+    }
+    Ok(r.status.as_slice()[st::OVERFLOW] | (xp != 0) as u32 == 0)
+}
+
+/// `resolve_headers` with its first command buffer committed and not waited for (`resolve_headers_begin`), so the
+/// caller can commit work that reads the resolver's tables right behind it on the queue (the header pass and
+/// collect, `concorde-front`), with no CPU gap between them.
+#[must_use = "a begun resolution must be finished before its tables are read"]
+pub struct ResolveBegun {
+    pending: Option<PendingBatch>,
+    lim: Limits,
+    t0: Instant,
+}
+
+/// Allocates the tables of a resolution, encodes its first command buffer (selection to header paths, with the first
+/// rounds of the import fixpoint) and commits it. The tables are valid after `ResolveBegun::finish`.
+pub fn resolve_headers_begin(ctx: &MetalContext, input: &ResolveInput) -> Result<(Resolved, ResolveBegun), String> {
+    let lim = Limits::for_nodes(input.arena.head.len());
+    let (r, pending, t0) = begin(ctx, input, lim)?;
+    Ok((r, ResolveBegun { pending, lim, t0 }))
+}
+
+impl ResolveBegun {
+    /// Waits for the first command buffer and does the rest of `resolve_headers` (more import rounds, the lenient
+    /// pass, a retry with larger work lists). Returns the final tables and whether they are the first command
+    /// buffer's: only then is work committed behind it valid (otherwise later buffers rewrote the header path table,
+    /// or a retry made new tables, and that work must be done again).
+    pub fn finish(self, ctx: &MetalContext, input: &ResolveInput, r: Resolved) -> Result<(Resolved, bool), String> {
+        let (r, more) = finish(ctx, input, r, self.pending, self.t0)?;
+        if verdict(&r)? {
+            return Ok((r, !more));
+        }
+        Ok((resolve_from(ctx, input, self.lim.doubled(), 1)?, false))
+    }
+
+    /// Waits for what was committed, for a caller that fails before `finish`.
+    pub fn abandon(self) {
+        if let Some(p) = self.pending {
+            let _ = p.wait();
+        }
+    }
 }
 
 fn total_buf(ctx: &MetalContext) -> Result<GpuBuffer<u32>, String> {
@@ -53,6 +101,17 @@ fn stop_stage() -> usize {
 }
 
 fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved, String> {
+    let (r, pending, t0) = begin(ctx, input, lim)?;
+    finish(ctx, input, r, pending, t0).map(|(r, _)| r)
+}
+
+/// Allocates and encodes the first command buffer and commits it; `None` if `CONCORDE_RESOLVE_STOP` ended the run
+/// (already waited for).
+fn begin(
+    ctx: &MetalContext,
+    input: &ResolveInput,
+    lim: Limits,
+) -> Result<(Resolved, Option<PendingBatch>, Instant), String> {
     let t_alloc = Instant::now();
     let mut r = Resolved::alloc(ctx, input, lim)?;
     r.stats.alloc_ms = t_alloc.elapsed().as_secs_f64() * 1e3;
@@ -123,7 +182,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     if stop == 1 {
         r.stats.gpu_ms.push(batch.commit_and_wait()?);
         r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok(r);
+        return Ok((r, None, t0));
     }
     // ---- 2. classify and number ---------------------------------------------------------------------------------
     g.dispatch("res_classify", slot::ITEMS, |b| {
@@ -158,7 +217,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     if stop == 2 {
         r.stats.gpu_ms.push(batch.commit_and_wait()?);
         r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok(r);
+        return Ok((r, None, t0));
     }
     // ---- 3. defs, containers, visibility ---------------------------------------------------------------------
     g.dispatch("res_def_scatter", slot::ITEMS, |b| {
@@ -232,7 +291,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     if stop == 3 {
         r.stats.gpu_ms.push(batch.commit_and_wait()?);
         r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok(r);
+        return Ok((r, None, t0));
     }
     // ---- 4. entries of items -------------------------------------------------------------------------------------
     g.dispatch("res_ent_items", slot::ITEMS, |b| {
@@ -263,7 +322,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     if stop == 4 {
         r.stats.gpu_ms.push(batch.commit_and_wait()?);
         r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok(r);
+        return Ok((r, None, t0));
     }
     // ---- 5. imports ------------------------------------------------------------------------------------------------
     g.dispatch("res_imp_scatter", slot::ITEMS, |b| {
@@ -331,7 +390,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     if stop == 5 {
         r.stats.gpu_ms.push(batch.commit_and_wait()?);
         r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok(r);
+        return Ok((r, None, t0));
     }
     g.single("res_synth_entries", |b| {
         b.set_buffer(0, &r.croot);
@@ -399,23 +458,37 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     if stop == 6 {
         r.stats.gpu_ms.push(batch.commit_and_wait()?);
         r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok(r);
+        return Ok((r, None, t0));
     }
     // ---- 7. the import fixpoint --------------------------------------------------------------------------------------
     encode_rounds(&g, &r, 0);
     if stop == 7 {
         r.stats.gpu_ms.push(batch.commit_and_wait()?);
         r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        return Ok(r);
+        return Ok((r, None, t0));
     }
     encode_paths(&g, &r, input);
     r.stats.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let gpu_ms = batch.commit_and_wait()?;
+    Ok((r, Some(batch.commit()), t0))
+}
+
+/// Waits for the first command buffer, then continues the import fixpoint until a round changes nothing and resolves
+/// what is blocked leniently. Returns the tables and whether any command buffer followed the first.
+fn finish(
+    ctx: &MetalContext,
+    input: &ResolveInput,
+    mut r: Resolved,
+    pending: Option<PendingBatch>,
+    t0: Instant,
+) -> Result<(Resolved, bool), String> {
+    let Some(pending) = pending else { return Ok((r, false)) };
+    let gpu_ms = pending.wait()?;
     r.stats.gpu_ms.push(gpu_ms);
     r.stats.wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    let params = r.params;
 
-    // Continue until a round changes nothing; then resolve what is blocked leniently.
     let mut done_rounds = ROUNDS;
+    let mut more = false;
     loop {
         let (changed, pending) = {
             let s = r.status.as_slice();
@@ -425,6 +498,7 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
         if pending == 0 || std::env::var_os("CONCORDE_RESOLVE_NO_LENIENT").is_some() {
             break;
         }
+        more = true;
         let t1 = Instant::now();
         let batch = ctx.begin_batch()?;
         let g = Gpu { ctx, batch: &batch, counts: &r.counts, args: &r.args };
@@ -458,5 +532,5 @@ fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved
     }
     let s = r.status.as_slice();
     r.stats.rounds = (0..done_rounds).filter(|&i| s[st::CHANGED0 + i] != 0).count();
-    Ok(r)
+    Ok((r, more))
 }

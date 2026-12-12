@@ -417,7 +417,7 @@ impl<'a> Shard<'a> {
     fn finish(mut self) -> R<Out> {
         let _span = trace::span_with(|| format!("lower: shard {} keys", self.index));
         let flat_out = self.finish_flat()?;
-        let flat_check = self.dr.flat.as_ref().filter(|f| f.mode == crate::flat::Mode::Check).map(|f| f.check.clone());
+        let flat_check = self.dr.flat.as_ref().map(|f| f.check.clone());
         let (base, mut st) = (self.base, std::mem::take(&mut self.st));
         let list: Vec<(u32, u32, u32)> = self.cx.static_list[self.base_statics..].to_vec();
         let mut statics = vec![];

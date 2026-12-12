@@ -20,9 +20,17 @@ use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::{tk, ty};
 use concorde_ty::solve_cpu::tcx::FxMap;
 
-/// Why the walk stopped: the lowerer takes the instance (its own error, if any, becomes the stub's reason).
-#[derive(Debug)]
-pub struct Bail;
+/// Why the walk stopped: the lowerer takes the instance (its own error, if any, becomes the stub's reason). The site
+/// (file and line of the walk) is kept for the counts of `CONCORDE_FLAT_TIME`.
+#[derive(Debug, Clone, Copy)]
+pub struct Bail(pub &'static str, pub u32);
+
+macro_rules! bail {
+    () => {
+        $crate::flat::build::Bail(file!(), line!())
+    };
+}
+pub(crate) use bail;
 
 pub type B<T> = Result<T, Bail>;
 
@@ -65,6 +73,56 @@ pub struct Fb<'w, 'c, 'a> {
     pub slots: u32,
 }
 
+/// The node kinds the walk may meet: a body with any other stops it before its first query (most bodies the walk
+/// does not cover are told apart here, at the cost of one pass over their kinds).
+const KINDS: [u64; 3] = {
+    let mut m = [0u64; 3];
+    let ks = [
+        k::FN,
+        k::PARAMS,
+        k::PARAM,
+        k::SELF_PARAM,
+        k::PAT_IDENT,
+        k::ATTR,
+        k::NAME,
+        k::PATH_SEG,
+        k::GENERIC_ARGS,
+        k::ASSOC_BINDING,
+        k::LIFETIME,
+        k::LIFETIME_BOUND,
+        k::TRAIT_BOUND,
+        k::USE_BOUND,
+        k::BINDER,
+        k::CONST_ARG,
+        k::ARRAY_LEN,
+        k::STMT_LET,
+        k::STMT_EXPR,
+        k::STMT_SEMI,
+        k::E_LIT,
+        k::E_PATH,
+        k::E_CALL,
+        k::E_METHOD,
+        k::E_BLOCK,
+        k::E_PAREN,
+    ];
+    let mut i = 0;
+    while i < ks.len() {
+        m[ks[i] as usize / 64] |= 1 << (ks[i] % 64);
+        i += 1;
+    }
+    // Types (casts, `let` annotations, turbofish arguments): the walk reads node types, never these nodes.
+    let mut t = k::TY_PATH;
+    while t <= k::TY_TYPEOF {
+        m[t as usize / 64] |= 1 << (t % 64);
+        t += 1;
+    }
+    m
+};
+
+fn covers_kinds(kinds: &[u16]) -> bool {
+    kinds.iter().all(|&x| (x as usize) < 192 && KINDS[x as usize / 64] & (1 << (x % 64)) != 0)
+}
+
 /// Whether `CONCORDE_CALL_TRACE` is on (the lowerer then writes a trace call into every function).
 fn call_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -83,12 +141,12 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
     /// The `i`-th child of `n` that is not an attribute.
     fn kid(&self, n: u32, i: usize) -> B<u32> {
         let b = &self.tb.body;
-        b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR).nth(i).ok_or(Bail)
+        b.children(n).filter(|&c| b.kind[c as usize] != k::ATTR).nth(i).ok_or(bail!())
     }
 
     fn budget(&mut self, bytes: u32) -> B<()> {
         self.slots += bytes;
-        if self.slots > SLOT_BUDGET { Err(Bail) } else { Ok(()) }
+        if self.slots > SLOT_BUDGET { Err(bail!()) } else { Ok(()) }
     }
 
     fn ins(&mut self, opc: u32, w: &[u32], bytes: u32) -> B<u32> {
@@ -100,7 +158,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         if let Some(&r) = self.sc.tmemo.get(&t) {
             return Ok(r);
         }
-        let r = self.cx.mono(t, self.args).map_err(|_| Bail)?;
+        let r = self.cx.mono(t, self.args).map_err(|_| bail!())?;
         self.sc.tmemo.insert(t, r);
         Ok(r)
     }
@@ -108,13 +166,13 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
     fn nty(&mut self, n: u32) -> B<u32> {
         let t = self.tb.ty[n as usize];
         if t == 0 {
-            return Err(Bail);
+            return Err(bail!());
         }
         self.mono(t)
     }
 
     fn tl(&mut self, t: u32) -> B<Tl> {
-        let l = self.cx.tl(t).map_err(|_| Bail)?;
+        let l = self.cx.tl(t).map_err(|_| bail!())?;
         Ok(Tl { size: l.size, align: l.align, sc: l.sc.map_or(NO_SC, |s| s as u32) })
     }
 
@@ -130,9 +188,12 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
     /// `Fx::lower_item` for an instance of kind `ITEM`.
     pub fn item(cx: &'c mut Cx<'a>, m: &'c mut ModuleBuf, key: &Key, p: &'c mut Prog, sc: &'c mut Scratch) -> B<()> {
         if key.kind != kind::ITEM || cx.small_reserve > 0 || call_trace() {
-            return Err(Bail);
+            return Err(bail!());
         }
-        let tb = cx.body_of(key.def).map_err(|_| Bail)?;
+        let tb = cx.body_of(key.def).map_err(|_| bail!())?;
+        if !covers_kinds(&tb.body.kind) {
+            return Err(bail!());
+        }
         sc.locals.clear();
         sc.tmemo.clear();
         let mut fb = Fb { cx, m, tb: &tb, args: &key.args, p, sc, ret_ty: 0, slots: 0 };
@@ -151,7 +212,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             pts.push(self.mono(pt)?);
         }
         if self.cx.track_caller(def) {
-            return Err(Bail);
+            return Err(bail!());
         }
         let pls = self.incoming(&pts, ret)?;
         self.ins(op::BEGIN, &[], 0)?;
@@ -162,7 +223,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
                 if body.kind[c as usize] == k::ATTR {
                     continue;
                 }
-                let (pl, t) = (*pls.get(idx).ok_or(Bail)?, *pts.get(idx).ok_or(Bail)?);
+                let (pl, t) = (*pls.get(idx).ok_or(bail!())?, *pts.get(idx).ok_or(bail!())?);
                 idx += 1;
                 if self.nk(c) == k::SELF_PARAM {
                     self.bind_param(c, pl, t)?;
@@ -172,7 +233,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
                 }
             }
         }
-        let block = body.children(0).filter(|&c| body.kind[c as usize] == k::E_BLOCK).last().ok_or(Bail)?;
+        let block = body.children(0).filter(|&c| body.kind[c as usize] == k::E_BLOCK).last().ok_or(bail!())?;
         let v = self.expr_t(block)?;
         self.emit_return(Some(v))?;
         self.ins(op::FIN_TRAP, &[], 0)?;
@@ -199,7 +260,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             }
         }
         if irtys.len() > super::twin::MAX_PARAMS {
-            return Err(Bail);
+            return Err(bail!());
         }
         self.budget(16 * irtys.len() as u32)?;
         self.p.ins2(op::PARAMS, &[irtys.len() as u32, (rabi == 3) as u32], &irtys);
@@ -222,11 +283,11 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         if simple && (nk == k::SELF_PARAM || self.binding_mode(pat, t)? == 0) {
             self.sc.locals.insert(pat, (pl, t));
             if self.cx.needs_drop(t) {
-                return Err(Bail);
+                return Err(bail!());
             }
             return Ok(());
         }
-        Err(Bail)
+        Err(bail!())
     }
 
     fn binding_mode(&mut self, node: u32, t: u32) -> B<u8> {
@@ -305,10 +366,10 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
                     return Ok(st);
                 }
                 if self.cx.box_inner(st.t).is_some() {
-                    return Err(Bail);
+                    return Err(bail!());
                 }
                 let v = self.state_value(st, None)?;
-                let Some(pt) = self.cx.pointee(v.t) else { return Err(Bail) };
+                let Some(pt) = self.cx.pointee(v.t) else { return Err(bail!()) };
                 self.deref_place(v, pt)
             }
             Adj::Borrow { mutable } => {
@@ -334,7 +395,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
                 let i = self.ins(op::UNDEF, &[l.size, l.align, l.sc], 64)?;
                 Ok(Sv { i, t: tgt, place: false })
             }
-            _ => Err(Bail),
+            _ => Err(bail!()),
         }
     }
 
@@ -352,7 +413,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         let l = self.tl(st.t)?;
         let i = self.ins(op::V_PLACE, &[st.i, l.size, l.align], 48)?;
         if self.cx.needs_drop(st.t) {
-            return Err(Bail);
+            return Err(bail!());
         }
         Ok(Sv { i, t: st.t, place: true })
     }
@@ -363,7 +424,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
         }
         let l = self.tl(st.t)?;
         if self.cx.needs_drop(st.t) && origin.is_some() {
-            return Err(Bail);
+            return Err(bail!());
         }
         let i = self.ins(op::LOAD_V, &[st.i, l.size, l.sc], 32)?;
         Ok(Sv { i, t: st.t, place: false })
@@ -384,13 +445,13 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
             k::E_PATH | k::E_FIELD_INIT => {
                 let r = self.tb.body.res[n as usize];
                 if res::class(r) != res::LOCAL {
-                    return Err(Bail);
+                    return Err(bail!());
                 }
                 let var = self.binding_root(res::payload(r));
-                let &(i, t) = self.sc.locals.get(&var).ok_or(Bail)?;
+                let &(i, t) = self.sc.locals.get(&var).ok_or(bail!())?;
                 Ok(Sv { i, t, place: true })
             }
-            _ => Err(Bail),
+            _ => Err(bail!()),
         }
     }
 }

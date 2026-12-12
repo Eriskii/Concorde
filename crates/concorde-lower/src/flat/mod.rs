@@ -72,7 +72,7 @@ pub struct FlatOut {
 /// A function of a batch once emitted: its id, and its ops and blocks (`lo..hi`) in the output.
 pub type Placed = (u32, (u32, u32), (u32, u32));
 
-/// What `check` mode found.
+/// What `check` mode found, and where the flat path's time went (`CONCORDE_FLAT_TIME=1` prints it).
 #[derive(Default, Clone, Debug)]
 pub struct CheckStats {
     pub compared: usize,
@@ -80,6 +80,11 @@ pub struct CheckStats {
     pub mismatched: usize,
     pub failed: usize,
     pub notes: Vec<String>,
+    /// Nanoseconds: walks that covered their instance, walks that stopped, emission, and (check mode) the lowerer's
+    /// time for the instances the walk covers.
+    pub ns: [u64; 4],
+    /// Why walks stopped: (site, count, nanoseconds).
+    pub bails: std::collections::HashMap<(&'static str, u32), (u64, u64)>,
 }
 
 /// One shard's flat state.
@@ -101,26 +106,42 @@ impl Shard {
     /// does not, what it did is a prefix of what the lowerer does next, except the reference log, which is rolled
     /// back.
     pub fn try_build(&mut self, cx: &mut Cx<'_>, m: &mut ModuleBuf, key: &Key, fid: u32) -> Option<u32> {
+        let t0 = std::time::Instant::now();
         let log0 = cx.refs.as_ref().map_or(0, |r| r.log.len());
         self.prog.begin();
-        match build::Fb::item(cx, m, key, &mut self.prog, &mut self.scratch) {
+        let r = match build::Fb::item(cx, m, key, &mut self.prog, &mut self.scratch) {
             Ok(()) => {
                 self.fids.push(fid);
                 Some(self.prog.end())
             }
-            Err(_) => {
+            Err(b) => {
                 self.prog.abandon();
                 if let Some(r) = cx.refs.as_mut() {
                     r.log.truncate(log0);
                 }
+                let e = self.check.bails.entry((b.0, b.1)).or_default();
+                e.0 += 1;
+                e.1 += t0.elapsed().as_nanos() as u64;
                 None
             }
-        }
+        };
+        self.check.ns[r.is_none() as usize] += t0.elapsed().as_nanos() as u64;
+        r
     }
 
     /// Check mode, after the lowerer lowered `key` into ops `ops.0..` and blocks `blocks.0..` of `m`: walks it again
     /// (every query is a cache hit now; the reference log is rolled back), runs the twin and compares.
-    pub fn check(&mut self, cx: &mut Cx<'_>, m: &mut ModuleBuf, key: &Key, ops0: usize, blocks0: usize, bound0: u64) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn check(
+        &mut self,
+        cx: &mut Cx<'_>,
+        m: &mut ModuleBuf,
+        key: &Key,
+        ops0: usize,
+        blocks0: usize,
+        bound0: u64,
+        lower_ns: u64,
+    ) {
         let log0 = cx.refs.as_ref().map_or(0, |r| r.log.len());
         let (nf, nq) = (m.n_funcs, cx.queue.len());
         self.prog.clear();
@@ -140,6 +161,7 @@ impl Shard {
         let (outs, ops, blocks) = twin::run_batch(&self.prog.words, &self.prog.fns);
         self.prog.clear();
         self.check.compared += 1;
+        self.check.ns[3] += lower_ns;
         let o = outs[0];
         if o.status != prog::status::OK {
             self.check.failed += 1;
@@ -206,7 +228,9 @@ impl Shard {
     /// Flat mode, when the shard's rounds are over: emits the batch (through the twin for now) and returns, per
     /// function of the batch, its id and ranges in the output (`Placed`), with the output and its code bound.
     pub fn finish(&mut self) -> Result<(Vec<Placed>, FlatOut, u64), String> {
+        let t0 = std::time::Instant::now();
         let (outs, ops, blocks) = twin::run_batch(&self.prog.words, &self.prog.fns);
+        self.check.ns[2] += t0.elapsed().as_nanos() as u64;
         let mut recs = Vec::with_capacity(outs.len());
         let mut bound = 0u64;
         for (o, &fid) in outs.iter().zip(&self.fids) {
@@ -231,11 +255,37 @@ pub fn report_check(all: &[CheckStats]) {
         t.mismatched += c.mismatched;
         t.failed += c.failed;
         t.notes.extend(c.notes.iter().cloned());
+        for i in 0..4 {
+            t.ns[i] += c.ns[i];
+        }
+        for (k, v) in &c.bails {
+            let e = t.bails.entry(*k).or_default();
+            e.0 += v.0;
+            e.1 += v.1;
+        }
     }
-    eprintln!(
-        "flat check: {} functions walked, {} equal, {} different, {} failed",
-        t.compared, t.equal, t.mismatched, t.failed
-    );
+    if Mode::from_env() == Mode::Check {
+        eprintln!(
+            "flat check: {} functions walked, {} equal, {} different, {} failed",
+            t.compared, t.equal, t.mismatched, t.failed
+        );
+    }
+    if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+        let ms = |i: usize| t.ns[i] as f64 / 1e6;
+        eprintln!(
+            "flat time (summed over shards): walks covering {:.1} ms, walks stopped {:.1} ms, emission {:.1} ms, \
+             the lowerer on what the walk covers (check mode) {:.1} ms",
+            ms(0),
+            ms(1),
+            ms(2),
+            ms(3)
+        );
+        let mut b: Vec<_> = t.bails.iter().collect();
+        b.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+        for ((f, l), (n, ns)) in b.into_iter().take(25) {
+            eprintln!("  stopped at {f}:{l}: {n} walks, {:.1} ms", *ns as f64 / 1e6);
+        }
+    }
     if let Ok(p) = std::env::var("CONCORDE_FLAT_CHECK_LOG") {
         let _ = std::fs::write(p, t.notes.join("\n"));
     }

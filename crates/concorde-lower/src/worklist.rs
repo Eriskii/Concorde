@@ -259,7 +259,7 @@ impl Drain {
                 };
                 let Some(e) = err else {
                     if let Some(fl) = self.flat.as_mut().filter(|f| f.mode == crate::flat::Mode::Check) {
-                        fl.check(cx, m, &key, saved.0, saved.1, saved.2);
+                        fl.check(cx, m, &key, saved.0, saved.1, saved.2, (fn_ms * 1e6) as u64);
                     }
                     st.ok[c] += 1;
                     st.spans.push(span(m, false));

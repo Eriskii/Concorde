@@ -357,18 +357,22 @@ pub(crate) fn run<'a>(
             s.spawn(move || -> Result<FlatDone, String> {
                 let sc = sc;
                 let _span = trace::span("lower: flat emission");
-                let mut em = crate::flat::emit::Emitter::new(flat_mode, Some(sc.0), n);
-                let mut r = Ok(());
-                for (i, sealed) in flat_rx.iter().take(n) {
-                    if let (Ok(()), Some(x)) = (&r, sealed) {
-                        r = em.run(vec![(i, x)]);
+                // (The shards wait for the placements: they are published whatever happens here.)
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut em = crate::flat::emit::Emitter::new(flat_mode, Some(sc.0), n);
+                    let mut r = Ok(());
+                    for (i, sealed) in flat_rx.iter().take(n) {
+                        if let (Ok(()), Some(x)) = (&r, sealed) {
+                            r = em.run(vec![(i, x)]);
+                        }
                     }
-                }
-                let r = r.and_then(|()| em.finish());
-                let d = em.done();
-                *flat_placed.lock().unwrap() = Some(r.clone().map(|()| (d.placed.clone(), d.bound.clone())));
+                    r.and_then(|()| em.finish()).map(|()| em.done())
+                }))
+                .unwrap_or_else(|_| Err("flat emission panicked".into()));
+                *flat_placed.lock().unwrap() =
+                    Some(r.as_ref().map(|d| (d.placed.clone(), d.bound.clone())).map_err(|e| e.clone()));
                 flat_ready.notify_all();
-                r.map(|()| (d.out, d.batches, d.gpu_ms, d.ms, d.mismatches))
+                r.map(|d| (d.out, d.batches, d.gpu_ms, d.ms, d.mismatches))
             })
         });
         for i in 0..n {

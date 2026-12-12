@@ -58,23 +58,38 @@ impl Chk<'_> {
 
     /// Hash of the resolved types: an attempt whose inputs did not change since the last failure is skipped.
     pub fn fingerprint(&mut self, tys: &[u32]) -> u64 {
+        let r = self.resolved(tys);
+        Self::hash_resolved(&r)
+    }
+
+    /// The types resolved (`resolve` of each).
+    pub fn resolved(&mut self, tys: &[u32]) -> Vec<u32> {
+        tys.iter().map(|&t| if t == UNSET || t == NONE { t } else { self.resolve(t) }).collect()
+    }
+
+    /// `fingerprint` of types already resolved.
+    pub fn hash_resolved(r: &[u32]) -> u64 {
         let mut h = 0xcbf29ce484222325u64;
-        for &t in tys {
-            let r = if t == UNSET || t == NONE { t } else { self.resolve(t) };
-            h = (h ^ r as u64).wrapping_mul(0x100000001b3);
+        for &t in r {
+            h = (h ^ t as u64).wrapping_mul(0x100000001b3);
         }
         h
     }
 
     /// Normalizes `<args[0] as Trait<..>>::item` with resolved args: the term (in the caller's variables) or `None`.
     pub fn solve_proj(&mut self, bi: usize, item: u32, args: &[u32]) -> Result<u32, Status> {
-        let r: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
+        let r = self.resolved(args);
+        self.solve_proj_resolved(bi, item, &r)
+    }
+
+    /// `solve_proj` with `r` resolved already (`resolved`).
+    pub fn solve_proj_resolved(&mut self, bi: usize, item: u32, r: &[u32]) -> Result<u32, Status> {
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
         let sol = {
             let _p = prof::span(sp::SOLVE_PROJ);
             prof::goal(sp::SOLVE_PROJ, item);
-            self.s.project(item, &r, env)
+            self.s.project(item, r, env)
         };
         match sol.ans.status {
             Status::Ok | Status::Rigid => {
@@ -87,13 +102,18 @@ impl Chk<'_> {
 
     /// `args[0]: trait_def<args[1..]>`: the status and the variables the selection binds (already applied as equalities).
     pub fn solve_trait(&mut self, bi: usize, trait_def: u32, args: &[u32], apply: bool) -> Status {
-        let r: Vec<u32> = args.iter().map(|&a| self.resolve(a)).collect();
+        let r = self.resolved(args);
+        self.solve_trait_resolved(bi, trait_def, &r, apply)
+    }
+
+    /// `solve_trait` with `r` resolved already (`resolved`).
+    pub fn solve_trait_resolved(&mut self, bi: usize, trait_def: u32, r: &[u32], apply: bool) -> Status {
         let env = self.bi[bi].env;
         self.stats.solver_calls += 1;
         let sol = {
             let _p = prof::span(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT });
             prof::goal(if self.use_eval { sp::SOLVE_EVAL } else { sp::SOLVE_SELECT }, trait_def);
-            if self.use_eval { self.s.eval(trait_def, &r, env) } else { self.s.select(trait_def, &r, env) }
+            if self.use_eval { self.s.eval(trait_def, r, env) } else { self.s.select(trait_def, r, env) }
         };
         // An ambiguous evaluation still reports what its one selected candidate determined (the header, and nested
         // obligations that held): rustc's fulfillment makes that progress too.
@@ -105,7 +125,7 @@ impl Chk<'_> {
             }
         }
         if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
-            self.bind_consts(&sol, &r, env);
+            self.bind_consts(&sol, r, env);
         }
         if sol.ans.status == Status::Ok && apply && self.register_nested {
             self.nested_obligations(bi, &sol);
@@ -236,9 +256,9 @@ impl Chk<'_> {
         let n = p.node - base;
         let mut unknown = false;
         let mut diverges = false;
-        for s in b.kids(n) {
+        for s in b.kid_list(n) {
             if matches!(b.kind[s as usize], crate::ast::k::STMT_SEMI | crate::ast::k::STMT_EXPR) {
-                let e = b.kids(s)[0];
+                let e = b.kid_list(s)[0];
                 let et = self.ty[(base + e) as usize];
                 let sh = self.shallow(et);
                 if self.kind(sh) == tk::NEVER {

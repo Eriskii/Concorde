@@ -200,6 +200,55 @@ calls over 501 distinct (entry point, def) pairs, `project Deref::Target` 39.2%,
 `select Allocator` 3.6%, `eval Iterator` 3.5%; per root goal that missed the root cache, steps p99 27 (max 229),
 queue depth p99 10 (max 112), goals created p99 17 (max 149).
 
+### The CPU check's machinery, measured and trimmed (2026-12-12, agent "checkfast")
+
+Std hello's 54,149 bodies (1.56M nodes, 878 chunks), timed alone with `CONCORDE_CHECK_REPEAT` (the driver checks copies
+of the prepared bodies N times before the real check and prints wall, process CPU time and a hash of every typed
+result, verdict and the interner: `docs/SPEED.md`, "How to measure"). Rule-free changes only: the hash
+(`bc85cd41eb2f0d41`), the `CONCORDE_BODY_HASH` hashes of the real build and the std hello executable are those of main.
+
+**Where one thread's time goes** (before; chunk-level timers, no per-item spans, load 9-14): setup (`Chk::new`) 16 ms,
+generation 42-55, phase-0 rounds 193-206, phases 1-2 5, captures 4, typed results 57, verdicts 4, export 20 (of
+about 360); beside them the import 8.6 and the finishing 12. Inside phase 0: 677k item attempts that finish (about
+110 ms, the solver about 80 of it), 576k that wait (about 10 ms: re-attempting stuck items is cheap, rounds driven by
+variable bindings would not pay), drains 24 ms. The solver on one thread: 251k root calls, 60.3k driven (the rest hit
+the root cache), 146k goal nodes, 217k steps in 46-52 ms; the first step of a trait goal (64.6k, candidate assembly:
+env clauses about 6 ms, 170k impl candidates about 8 ms) is the largest part.
+
+- The profile's per-item spans (`CONCORDE_CHECK_PROF=1`) cost about 40 ns each: the "round loop" own time (31 ms) and
+  much of the fires' own times are the profiler. Per-chunk spans (`gen_all`, typed results, export) are reliable.
+- Allocation is cheap (the process allocator's per-thread free lists): no allocation per node's children saved 3.5
+  ms of generation; root-cache answers kept by value with inline variables (no node read, no vector per hit) saved
+  nothing measurable and were dropped.
+- The wall is the work over the threads: the 16 workers end within 0.8 ms of each other; chunks of 4,000 nodes / 64
+  bodies are still best (2,000/32, 8,000/128, 16,000/256 slower); the workers' QoS class (default, user-initiated,
+  user-interactive) changes nothing. Summed CPU grows with the thread count (about 360 ms on 1 thread, 419 on 4, 455
+  on 8, 485 on 12, 492 on 16 at load 6; core speeds and shared caches), and only 8k more roots are driven and 182k
+  more types interned on 16 workers than on one.
+
+**What changed** (each a commit; one-thread figures):
+
+| change | where | effect |
+| --- | --- | --- |
+| a node's children without a `Vec` (`Body::kid_list`) | generation, every fire | `gen_all` 40.1 -> 36.5 ms |
+| the export's memo in dense per-thread tables, lists in one word vector (`merge`) | export | 19.6 -> 13.0 ms |
+| typed results: each variable resolved once (`VarRes`), closure completion only for types holding the chunk's closures (`Completer`), verdicts decided as node types are made, maps moved | `typed.rs` | typed + verdicts 55.7 -> 40.5 ms |
+| the method probe takes `fire_method`'s autoderef chain | `probe.rs` | root goals 225.7k -> 198.3k |
+| obligations and projections resolve their inputs once | `fire.rs` | about 0.7 ms |
+| env clauses of other traits skipped before their types are read | `solve_cpu/assemble.rs` | trait first steps 23.2 -> 20.3 ms |
+
+Interleaved medians (main against the branch, load 9-11): the check alone on 16 threads 32.86 -> 30.29 ms wall (40
+runs each; CPU summed 493 -> 454 ms), on one thread 398.6 -> 356.2 ms (18 runs each); the real build's check stage
+34.80 -> 32.26 ms (15 builds each; all but one waited for another process's GPU lock in the front). The typed results'
+memo was the largest step: `resolve` per node walked each node's variable chain and folded the same bound type again
+for every node bound to it.
+
+**What is left** is still flat: the solver (about 80 ms of one thread's 330), drains 24, generation 37-45, typed results
+40, export 13, setup 16, import and finishing 20. Next candidates, none built: an index of each env's clauses by trait
+(the env loop, about 6 ms); the export fused into the typed results (one pass over the ids instead of two, but the
+delta's order and so the interner's ids change); the base interner's maps shared read-only by the workers instead of
+copied (each worker's tables are 6 MB and more, which may be part of the 35% more CPU on 16 threads; not measured).
+
 ### T4 on the GPU: the hybrid round loop (`concorde_check::gpu`)
 
 The CPU checker stays the authority; the GPU takes the parts of each round that are pure table work, and the result

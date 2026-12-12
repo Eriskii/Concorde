@@ -10,7 +10,7 @@ use concorde_ty::consts::tk;
 
 impl Vis<'_, '_> {
     fn pat_kids(&self, pat: u32) -> Vec<u32> {
-        self.b.kids(pat).into_iter().filter(|&c| is_pat_kind(self.b.kind[c as usize])).collect()
+        self.b.kid_list(pat).into_iter().filter(|&c| is_pat_kind(self.b.kind[c as usize])).collect()
     }
 
     fn multivariant(&mut self, t: u32) -> bool {

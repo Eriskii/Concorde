@@ -38,7 +38,7 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         let t = self.ty[g as usize];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         // Identifier patterns: a binding, or a constant / unit item.
         let mut path_def = None;
         if kd == k::PAT_IDENT {
@@ -255,7 +255,7 @@ impl Chk<'_> {
                                 mode
                             };
                             self.bind_node(gc, ftys[fi], fm);
-                        } else if let Some(&sub) = b.kids(c).first() {
+                        } else if let Some(&sub) = b.kid_list(c).first() {
                             self.set_child(bi, sub, ftys[fi], mode);
                             let ct = self.ty[gc as usize];
                             self.unify(ct, ftys[fi]);
@@ -307,7 +307,7 @@ impl Chk<'_> {
                 }
                 for &c in &kids {
                     if b.kind[c as usize] == k::PAT_IDENT
-                        && b.kids(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
+                        && b.kid_list(c).first().is_some_and(|&s| b.kind[s as usize] == k::PAT_REST)
                     {
                         // `rest @ ..` binds a sub-slice; of an array, an array of the remaining length (by value it
                         // owns those elements: `let [first, rest @ ..] = a` moves `[D; 3]`).

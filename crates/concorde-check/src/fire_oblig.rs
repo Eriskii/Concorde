@@ -25,7 +25,9 @@ impl Chk<'_> {
         if self.is_unresolved_var(args[0]) {
             return Fire::Wait;
         }
-        let fp = self.fingerprint(&args);
+        // The resolved arguments are those the solver gets below (nothing in between binds a variable).
+        let ra = self.resolved(&args);
+        let fp = Self::hash_resolved(&ra);
         if self.pend[i].seen == fp {
             return Fire::Wait;
         }

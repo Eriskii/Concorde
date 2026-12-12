@@ -69,7 +69,7 @@ impl<'w> Chk<'w> {
 
     fn analyze_closure(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let Some(&body) = kids.last() else { return };
         let (lo, hi) = (n, n + b.size[n as usize]);
         let evs = {

@@ -429,6 +429,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
                     (tr, shared, (AdtInputs(&dump, &p.sworld).build(), ms(t_adt)))
                 }
                 None => {
+                    check_repeat(&p.facts, &p.sworld, &p.tcx, &bodies, cfg.threads);
                     let ((tr, shared, new), adts) =
                         check_cpu(&p.facts, AdtInputs(&dump, &p.sworld), &p.tcx, bodies, cfg.threads, None, None);
                     let old = std::mem::replace(&mut p.tcx, new);
@@ -701,6 +702,102 @@ fn fingerprint<'a>(
         w.envs.len(),
         n
     );
+}
+
+/// Development aid (`CONCORDE_CHECK_REPEAT=N[,threads..]` with `CONCORDE_ENV_TABLE=first`, so the check starts on the
+/// final world): before the real check, checks copies of `bodies` N times per thread count (default the build's) and
+/// prints each run's wall time and a hash of everything the results hold (every field of every typed body, the
+/// interner they are in), so a change to the checker's machinery can be timed alone and shown to give the same results.
+fn check_repeat(
+    f: &concorde_check::facts::Facts,
+    w: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    bodies: &[concorde_check::ast::Body],
+    threads: usize,
+) {
+    use std::hash::{Hash, Hasher};
+    let Ok(v) = std::env::var("CONCORDE_CHECK_REPEAT") else { return };
+    let mut it = v.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
+    let n = it.next().unwrap_or(0);
+    let mut ts: Vec<usize> = it.filter(|&t| t > 0).collect();
+    if ts.is_empty() {
+        ts.push(threads);
+    }
+    let (wn, wb) = wave_sizes();
+    for &t in &ts {
+        let (mut walls, mut cpus) = (vec![], vec![]);
+        for i in 0..n {
+            let copy = bodies.to_vec();
+            let c0 = cpu_ms();
+            let t0 = Instant::now();
+            let (tr, sh, dst) = run_typed_shared(f, w, tcx, copy, t, wn, wb, None, None);
+            let wall = ms(t0);
+            let cpu = cpu_ms() - c0;
+            walls.push(wall);
+            cpus.push(cpu);
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            (&dst.ents, &dst.pool).hash(&mut s);
+            for tb in &sh.ordered {
+                (tb.def, &tb.ty, &tb.pexp, &tb.bm, &tb.params, tb.ret, tb.unsupported.is_some()).hash(&mut s);
+                let mut c: Vec<_> = tb.callee.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                let mut c: Vec<_> = tb.coerce_to.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                let mut c: Vec<_> = tb.padj.iter().collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                let mut c: Vec<(u32, String)> = tb.adj.iter().map(|(k, a)| (*k, format!("{a:?}"))).collect();
+                c.sort_unstable();
+                c.hash(&mut s);
+                for cl in &tb.closures {
+                    (cl.def, cl.node, cl.kind, cl.ty, &cl.params, cl.ret).hash(&mut s);
+                    for cap in &cl.caps {
+                        (cap.var, format!("{:?}", cap.projs), cap.kind, cap.place_ty, cap.field_ty).hash(&mut s);
+                    }
+                }
+                tb.body.len().hash(&mut s);
+            }
+            for v in &tr.verdicts {
+                format!("{v:?}").hash(&mut s);
+            }
+            eprintln!(
+                "[repeat] threads {t} run {i}: {wall:.2} ms (check {:.2}, cpu {cpu:.1}), {} results, types {} pool {}, \
+                 hash {:016x}",
+                tr.check_ms,
+                sh.ordered.len(),
+                dst.ents.len(),
+                dst.pool.len(),
+                s.finish()
+            );
+            drop((tr, sh, dst));
+            // The check's own leftovers (the interner it replaced, the emptied bodies) are freed on threads of their own.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        cpus.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if !walls.is_empty() {
+            eprintln!(
+                "[repeat] threads {t}: wall min {:.2} median {:.2} max {:.2} ms, cpu min {:.1} median {:.1} ms, {} runs",
+                walls[0],
+                walls[walls.len() / 2],
+                walls[walls.len() - 1],
+                cpus[0],
+                cpus[cpus.len() / 2],
+                walls.len()
+            );
+        }
+    }
+}
+
+/// User and system time of the process so far (ms).
+fn cpu_ms() -> f64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `getrusage` fills the struct it is given.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let tv = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+    tv(ru.ru_utime) + tv(ru.ru_stime)
 }
 
 /// The CPU type check (`run_typed_shared`, the env table taken from `later` when given), with lowering's ADT table built

@@ -64,7 +64,7 @@ impl Chk<'_> {
             t = self.gen_try_block(bi, n, t);
         }
         let stmts: Vec<u32> = b
-            .kids(n)
+            .kid_list(n)
             .into_iter()
             .filter(|&c| matches!(b.kind[c as usize], k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI))
             .collect();
@@ -72,7 +72,7 @@ impl Chk<'_> {
         let labeled = b.fl(n) & k::F_BLOCK_LABEL != 0;
         match tail {
             Some(s) => {
-                let e = b.kids(s)[0];
+                let e = b.kid_list(s)[0];
                 let et = self.ty[self.g(bi, e) as usize];
                 let tail_kind = b.kind[e as usize];
                 if self.tail_coerce[self.g(bi, n) as usize] && matches!(tail_kind, k::E_BLOCK | k::E_IF | k::E_MATCH) {
@@ -95,7 +95,7 @@ impl Chk<'_> {
         // Non-tail expression statements without `;` must be `()`.
         for &s in &stmts {
             if b.kind[s as usize] == k::STMT_EXPR && Some(s) != tail {
-                let e = b.kids(s)[0];
+                let e = b.kid_list(s)[0];
                 let et = self.ty[self.g(bi, e) as usize];
                 self.coerce_site(bi, self.g(bi, e), et, ty::UNIT);
             }
@@ -117,7 +117,7 @@ impl Chk<'_> {
 
     pub fn gen_let(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let pat = kids.iter().copied().find(|&c| is_pat_kind(b.kind[c as usize])).unwrap();
         let gp = self.g(bi, pat);
         self.bm[gp as usize] = 0;
@@ -152,7 +152,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
-        let cs = b.kids(n);
+        let cs = b.kid_list(n);
         let has_else = b.fl(n) & k::F_HAS_ELSE != 0;
         let npairs = (cs.len() - has_else as usize) / 2;
         for i in 0..npairs {
@@ -177,13 +177,13 @@ impl Chk<'_> {
     pub fn gen_match(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
         let t = self.ty[self.g(bi, n) as usize];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let st = self.ty[self.g(bi, kids[0]) as usize];
         for &a in &kids[1..] {
             if b.kind[a as usize] != k::ARM {
                 continue;
             }
-            let ak = b.kids(a);
+            let ak = b.kid_list(a);
             let pat = ak[0];
             self.unify(self.pexp[self.g(bi, pat) as usize], st);
             let gp = self.g(bi, pat);
@@ -206,7 +206,7 @@ impl Chk<'_> {
         let g = self.g(bi, n);
         let t = self.ty[g as usize];
         self.unify(t, ty::NEVER);
-        let val = b.kids(n).into_iter().find(|&c| b.kind[c as usize] != k::LIFETIME);
+        let val = b.kid_list(n).into_iter().find(|&c| b.kind[c as usize] != k::LIFETIME);
         match b.kind[n as usize] {
             k::E_RETURN => {
                 let ret = self.closure_ret_of(bi, n);

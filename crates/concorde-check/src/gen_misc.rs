@@ -197,7 +197,7 @@ impl Chk<'_> {
         let args = self.list(self.ent(at)[2]);
         let fields = self.f.fields.get(&def).cloned().unwrap_or_default();
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
-        let base = if b.fl(n) & k::F_HAS_BASE != 0 { b.kids(n).last().copied() } else { None };
+        let base = if b.fl(n) & k::F_HAS_BASE != 0 { b.kid_list(n).last().copied() } else { None };
         for c in b.children(n).collect::<Vec<_>>() {
             if Some(c) == base {
                 let bt = self.ty[self.g(bi, c) as usize];
@@ -234,10 +234,10 @@ impl Chk<'_> {
                         self.ty[self.g(bi, res::payload(r)) as usize]
                     } else {
                         self.unify(self.ty[gc as usize], ft);
-                        let v = b.kids(c)[0];
+                        let v = b.kid_list(c)[0];
                         self.ty[self.g(bi, v) as usize]
                     };
-                    let site = if b.fl(c) & k::F_FI_SHORTHAND != 0 { gc } else { self.g(bi, b.kids(c)[0]) };
+                    let site = if b.fl(c) & k::F_FI_SHORTHAND != 0 { gc } else { self.g(bi, b.kid_list(c)[0]) };
                     self.coerce_site(bi, site, vt, ft);
                 }
                 k::E_PATH => {}
@@ -252,8 +252,8 @@ impl Chk<'_> {
 
     pub fn gen_for(&mut self, bi: usize, n: u32) {
         let b = self.bodies[bi];
-        let kids = b.kids(n);
-        let rest: Vec<u32> = if b.fl(n) & k::F_LABEL != 0 { kids[1..].to_vec() } else { kids };
+        let kids = b.kid_list(n);
+        let rest: &[u32] = if b.fl(n) & k::F_LABEL != 0 { &kids[1..] } else { &kids };
         if rest.len() != 3 {
             return self.unsupported(bi, "for loop shape");
         }

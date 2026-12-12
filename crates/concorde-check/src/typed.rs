@@ -5,7 +5,8 @@
 use crate::ast::Body;
 use crate::capture_place::{MUT, PK, Place, UNIQUE, VALUE};
 use crate::cx::{Adj, Chk};
-use concorde_ty::consts::{CONST_TAG, UNSET, tk, ty};
+use crate::exec::Verdict;
+use concorde_ty::consts::{CONST_TAG, UNSET, tf, tk, ty};
 use concorde_ty::solve_cpu::Tcx;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
@@ -86,14 +87,132 @@ pub fn complete_closures(tcx: &mut Tcx, t: u32, map: &FxMap<u32, (u32, u32)>, me
     r
 }
 
+/// `complete_closures` for one chunk, skipping the types that hold none of its closures (most of them): the closures'
+/// defs are the chunk's own, so their types were interned during the chunk, at ids from `lo` (the interner's length
+/// when the chunk started) on, and a type holds one only if it is one or a kid of it does. Kids are interned before
+/// the types made of them, so one forward pass over the chunk's types (`has`, extended as the interner grows) says
+/// which types hold one.
+struct Completer {
+    map: FxMap<u32, (u32, u32)>,
+    memo: FxMap<u32, u32>,
+    lo: u32,
+    /// Per type from `lo` on: it is or holds a closure type of a def in `map`.
+    has: Vec<bool>,
+    kids: Vec<u32>,
+}
+
+impl Completer {
+    fn new(lo: u32) -> Completer {
+        Completer { map: FxMap::default(), memo: FxMap::default(), lo, has: vec![], kids: vec![] }
+    }
+
+    /// Whether `t` (a type) is or holds a closure type of a def in `map`. Valid while `map` does not change.
+    fn holds(&mut self, tcx: &Tcx, t: u32) -> bool {
+        if t < self.lo {
+            return false;
+        }
+        let i = (t - self.lo) as usize;
+        if i >= self.has.len() {
+            for id in self.lo + self.has.len() as u32..tcx.ents.len() as u32 {
+                let e = tcx.ent(id);
+                let mut h = e[0] == tk::CLOSURE && self.map.contains_key(&e[1]);
+                if !h {
+                    self.kids.clear();
+                    tcx.kids(id, &mut self.kids);
+                    let (lo, has) = (self.lo, &self.has);
+                    h = self.kids.iter().any(|&k| {
+                        k & CONST_TAG == 0 && k != UNSET && k >= lo && has.get((k - lo) as usize) == Some(&true)
+                    });
+                }
+                self.has.push(h);
+            }
+        }
+        self.has[i]
+    }
+
+    fn complete(&mut self, tcx: &mut Tcx, t: u32) -> u32 {
+        if t == 0 || t == UNSET || self.map.is_empty() || (t & CONST_TAG == 0 && !self.holds(tcx, t)) {
+            return t;
+        }
+        complete_closures(tcx, t, &self.map, &mut self.memo)
+    }
+}
+
+/// Resolved types of a chunk's variables, each computed once: `resolve` per node walked every node's chain again and
+/// folded a bound type again for every node bound to it. The variable table does not change while the results are
+/// built, so a variable's resolved type is that of its chain's end, the same for every node and variable on the chain.
+struct VarRes {
+    memo: Vec<u32>,
+    path: Vec<u32>,
+}
+
+impl VarRes {
+    /// Longer chains are resolved without the memo (`Tcx::resolve_all` follows at most 4,096 links per node; the
+    /// memo would follow them all).
+    const MAX_CHAIN: usize = 1024;
+
+    fn new(n_vars: usize) -> VarRes {
+        VarRes { memo: vec![UNSET; n_vars], path: vec![] }
+    }
+
+    /// `tcx.resolve_all(t, ivar)`.
+    fn resolve(&mut self, tcx: &mut Tcx, ivar: &[u32], t: u32) -> u32 {
+        if t == UNSET || t == 0 || t & CONST_TAG != 0 {
+            return tcx.resolve_all(t, ivar);
+        }
+        self.path.clear();
+        let mut x = t;
+        let r = loop {
+            let Some((v, _)) = tcx.as_infer(x) else {
+                break if tcx.flags(x) & tf::HAS_INFER == 0 { x } else { tcx.resolve_all(x, ivar) };
+            };
+            let v = v as usize;
+            if v >= ivar.len() || v >= self.memo.len() {
+                // Not a variable of the table: unbound, as for `resolve_all`.
+                break x;
+            }
+            if self.memo[v] != UNSET {
+                break self.memo[v];
+            }
+            self.path.push(v as u32);
+            if self.path.len() > VarRes::MAX_CHAIN {
+                return tcx.resolve_all(t, ivar);
+            }
+            match ivar[v] {
+                UNSET => {
+                    // An unbound variable resolves to the type that names it, which other references may name with
+                    // another class: only the variables bound along the chain are memoized.
+                    self.path.pop();
+                    break x;
+                }
+                b => x = b,
+            }
+        };
+        for &v in &self.path {
+            self.memo[v as usize] = r;
+        }
+        r
+    }
+}
+
 impl Chk<'_> {
     pub fn typed(&mut self) -> Vec<TypedBody> {
         self.typed_with(true, None)
     }
 
     /// `typed`; without `clone_bodies` each result's `body` is left empty for the caller to move the body in. `pre`:
-    /// node types the GPU resolved already (`gpu::resolve`; `UNSET` where the CPU path has to run).
+    /// node types the GPU resolved already (`gpu::resolve`; `UNSET` where the CPU path has to run). The checker's
+    /// callee, adjustment and coercion maps are moved into the results: it is dropped after this.
     pub fn typed_with(&mut self, clone_bodies: bool, pre: Option<&crate::gpu::resolve::Pre>) -> Vec<TypedBody> {
+        self.typed_with_verdicts(clone_bodies, pre).0
+    }
+
+    /// `typed_with`, and each result's verdict (`exec::verdict`), decided while the node types are made.
+    pub fn typed_with_verdicts(
+        &mut self,
+        clone_bodies: bool,
+        pre: Option<&crate::gpu::resolve::Pre>,
+    ) -> (Vec<TypedBody>, Vec<Verdict>) {
         // Closure upvar tuples, inner closures first.
         let mut gs: Vec<u32> = self.cl_info.keys().copied().collect();
         gs.sort_by_key(|&g| {
@@ -137,7 +256,11 @@ impl Chk<'_> {
             cl_caps.insert(g, caps);
             cl_def.insert(g, def);
         }
+        // From here on the map is complete: types that hold none of its closures are skipped.
+        let mut cc = Completer { map, memo, ..Completer::new(self.ents0) };
+        let mut vr = VarRes::new(self.inf.ivar.len());
         let mut out = vec![];
+        let mut verdicts = Vec::with_capacity(self.bodies.len());
         for bi in 0..self.bodies.len() {
             let base = self.bi[bi].base as usize;
             let len = self.bi[bi].len as usize;
@@ -151,13 +274,15 @@ impl Chk<'_> {
             tb.ty = vec![0; len];
             tb.pexp = vec![0; len];
             tb.bm = vec![255; len];
+            // The kinds of the first expression or pattern with an error type and with a variable left.
+            let (mut err, mut left) = (None, None);
             for l in 0..len {
                 let g = base + l;
                 if self.ty[g] != UNSET {
                     let t = match pre.map(|p| p.ty[g]) {
                         Some(x) if x != UNSET && !crate::dbg::on(crate::dbg::RESOLVE) => x,
                         p => {
-                            let mut t = self.resolve(self.ty[g]);
+                            let mut t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.ty[g]);
                             if self.kind(t) == tk::NEVER
                                 && let Some(&to) = self.never_to.get(&(g as u32))
                             {
@@ -168,59 +293,76 @@ impl Chk<'_> {
                             t
                         }
                     };
-                    tb.ty[l] = complete_closures(&mut self.s.tcx, t, &map, &mut memo);
+                    let t = cc.complete(&mut self.s.tcx, t);
+                    tb.ty[l] = t;
+                    let fl = self.s.tcx.flags(t);
+                    if fl & (tf::HAS_ERROR | tf::HAS_INFER) != 0
+                        && err.is_none()
+                        && crate::exec::typed_node(self.bodies[bi], l as u32)
+                    {
+                        let kd = self.bodies[bi].kind[l];
+                        if fl & tf::HAS_ERROR != 0 {
+                            err = Some(kd);
+                        } else if left.is_none() {
+                            left = Some(kd);
+                        }
+                    }
                 }
                 if self.pexp[g] != UNSET {
                     let t = match pre.map(|p| p.pexp[g]) {
                         Some(x) if x != UNSET && !crate::dbg::on(crate::dbg::RESOLVE) => x,
                         p => {
-                            let t = self.resolve(self.pexp[g]);
+                            let t = vr.resolve(&mut self.s.tcx, &self.inf.ivar, self.pexp[g]);
                             let t = self.norm_now(bi, t);
                             crate::gpu::resolve::check(p, t);
                             t
                         }
                     };
-                    tb.pexp[l] = complete_closures(&mut self.s.tcx, t, &map, &mut memo);
+                    tb.pexp[l] = cc.complete(&mut self.s.tcx, t);
                 }
                 tb.bm[l] = self.bm[g];
             }
             let ps = self.bi[bi].params.clone();
-            tb.params = ps.iter().map(|&t| complete_closures(&mut self.s.tcx, t, &map, &mut memo)).collect();
+            tb.params = ps.iter().map(|&t| cc.complete(&mut self.s.tcx, t)).collect();
             let rr = self.resolve(self.bi[bi].ret);
             let rr = self.norm_now(bi, rr);
-            tb.ret = complete_closures(&mut self.s.tcx, rr, &map, &mut memo);
+            tb.ret = cc.complete(&mut self.s.tcx, rr);
+            verdicts.push(match (&tb.unsupported, err, left) {
+                (Some(u), _, _) => Verdict::Unsupported(u.clone()),
+                (None, Some(kd), _) => Verdict::ErrorType(concorde_syntax::ast::kind_name(kd)),
+                (None, None, Some(kd)) => Verdict::InferLeft(concorde_syntax::ast::kind_name(kd)),
+                (None, None, None) => Verdict::Clean,
+            });
             out.push(tb);
         }
-        let callees: Vec<(u32, u32, Vec<u32>)> = self.callee.iter().map(|(&g, c)| (g, c.def, c.args.clone())).collect();
-        for (g, d, args) in callees {
+        // The maps are moved into the results (the checker is dropped after this), in the order they iterate in.
+        for (g, c) in std::mem::take(&mut self.callee) {
             let bi = self.body_of(g);
-            let args: Vec<u32> = args
-                .into_iter()
-                .map(|a| {
-                    let r = self.resolve(a);
-                    let r = self.norm_now(bi, r);
-                    complete_closures(&mut self.s.tcx, r, &map, &mut memo)
-                })
-                .collect();
+            let mut args = c.args;
+            for a in args.iter_mut() {
+                let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, *a);
+                let r = self.norm_now(bi, r);
+                *a = cc.complete(&mut self.s.tcx, r);
+            }
             let l = g - self.bi[bi].base;
-            out[bi].callee.insert(l, (d, args));
+            out[bi].callee.insert(l, (c.def, args));
         }
-        for (&g, a) in self.adj.iter() {
+        for (g, a) in std::mem::take(&mut self.adj) {
             let bi = self.body_of(g);
-            out[bi].adj.insert(g - self.bi[bi].base, a.clone());
+            out[bi].adj.insert(g - self.bi[bi].base, a);
         }
-        let cts: Vec<(u32, u32)> = self.coerce_to.iter().map(|(&a, &b)| (a, b)).collect();
-        for (g, t) in cts {
-            if !self.adj.contains_key(&g) {
+        for (g, t) in std::mem::take(&mut self.coerce_to) {
+            let bi = self.body_of(g);
+            let l = g - self.bi[bi].base;
+            if !out[bi].adj.contains_key(&l) {
                 continue;
             }
-            let bi = self.body_of(g);
-            let r = self.resolve(t);
+            let r = vr.resolve(&mut self.s.tcx, &self.inf.ivar, t);
             let r = self.norm_now(bi, r);
-            let r = complete_closures(&mut self.s.tcx, r, &map, &mut memo);
-            out[bi].coerce_to.insert(g - self.bi[bi].base, r);
+            let r = cc.complete(&mut self.s.tcx, r);
+            out[bi].coerce_to.insert(l, r);
         }
-        for (&g, &c) in self.padj.iter() {
+        for (g, c) in std::mem::take(&mut self.padj) {
             let bi = self.body_of(g);
             out[bi].padj.insert(g - self.bi[bi].base, c);
         }
@@ -247,7 +389,7 @@ impl Chk<'_> {
                 ret,
             });
         }
-        out
+        (out, verdicts)
     }
 }
 

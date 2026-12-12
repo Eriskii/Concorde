@@ -32,6 +32,11 @@ agents, so every number says what the load was.
 - Wall from outside (`python3`, `time.perf_counter` around the process) is 26-34 ms more than the scoreboard's total
   at load 15-19: 3.6-4.3 ms before `main`, 1.6-2.1 ms of printing after the stages, and 21-26 ms of process teardown
   (2.2 GB resident). `CONCORDE_EXIT_STAMP=1` splits it exactly ("Exit" below).
+- The type check alone: `CONCORDE_ENV_TABLE=first CONCORDE_CHECK_REPEAT=N[,threads..] concorde build hello.rs`
+  checks copies of the prepared bodies N times per thread count before the real check and prints each run's wall and
+  process CPU time and a hash of all its results (every field of every typed body, the verdicts, the interner), then
+  the minimum and median. The front and its GPU lock are outside the timed runs; runs of one process vary less than
+  whole builds.
 
 ## Headline numbers
 
@@ -494,7 +499,11 @@ with lowering. That is the honest floor of a CPU checker: below about 12 ms the 
 7. **A cheaper checker per node.** The profile (`TYPES.md`) has no dominant category: solver `drive` 107 ms, typed
    results 75, `gen_all` 64, interning 1.6M calls about 50 ms, all summed. An allocation-free arena layout (node
    variables in a flat array, types built in a bump arena and interned once at chunk end, no `HashMap` per body)
-   could halve it; speculative, large.
+   could halve it; speculative, large. Measured and trimmed without changing a rule (2026-12-12, `TYPES.md`, "The
+   CPU check's machinery"): allocation is cheap here (per-thread free lists), the time is repeated work and memory
+   reads; the typed results resolve each variable once, the export's memo is dense, the probe reuses its autoderef
+   chain: check alone on 16 threads 32.9 -> 30.3 ms (CPU summed 493 -> 454), one thread 399 -> 356 ms, the real
+   build's check stage 34.8 -> 32.3 ms (load 9-11). What is left is flat (solver about a quarter).
 8. **The GPU-resident check round** (`TYPES.md` lockstep findings): the hybrid lost because each round went back to the
    host to apply records and run the solver-bound fires. A round entirely on the GPU (unify, decide, apply, with the
    solver's root cache on the GPU for the 99% of `Deref`/trait goals that need no new type) is the only way below about

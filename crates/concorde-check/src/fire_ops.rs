@@ -32,7 +32,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let bse = b.kids(n)[0];
+        let bse = b.kid_list(n)[0];
         let bt = self.ty[(base + bse) as usize];
         let h = self.shallow(bt);
         if self.is_infer(h) {
@@ -108,7 +108,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let (bt, it) = (self.ty[(base + kids[0]) as usize], self.ty[(base + kids[1]) as usize]);
         let h = self.shallow(bt);
         if self.is_infer(h) && self.phase < 2 {
@@ -173,7 +173,7 @@ impl Chk<'_> {
         let p = self.pend[i];
         let bi = p.body as usize;
         let base = self.bi[bi].base;
-        let op = self.bodies[bi].kids(p.node - base)[0];
+        let op = self.bodies[bi].kid_list(p.node - base)[0];
         let ot = self.ty[(base + op) as usize];
         let Some(h) = self.head(ot) else { return Fire::Wait };
         let t = self.ty[p.node as usize];
@@ -202,7 +202,7 @@ impl Chk<'_> {
         let bi = p.body as usize;
         let base = self.bi[bi].base;
         let n = p.node - base;
-        let op = self.bodies[bi].kids(n)[0];
+        let op = self.bodies[bi].kid_list(n)[0];
         let ot = self.ty[(base + op) as usize];
         let t = self.ty[p.node as usize];
         let sk = self.scalar_kind(ot);
@@ -231,7 +231,7 @@ impl Chk<'_> {
         let base = self.bi[bi].base;
         let n = p.node - base;
         let b = self.bodies[bi];
-        let kids = b.kids(n);
+        let kids = b.kid_list(n);
         let (l, r) = (self.ty[(base + kids[0]) as usize], self.ty[(base + kids[1]) as usize]);
         let t = self.ty[p.node as usize];
         let op = b.fl(n) & k::F_OP_MASK;

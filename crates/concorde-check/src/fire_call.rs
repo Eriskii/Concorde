@@ -9,7 +9,7 @@ use concorde_ty::solve_cpu::Status;
 
 /// Whether closure `n` has a parameter without a type annotation (whose type the expected signature gives).
 fn untyped_params(b: &crate::ast::Body, n: u32) -> bool {
-    b.kids(n).into_iter().any(|c| b.kind[c as usize] == k::PARAM && b.fl(c) & k::F_HAS_TY == 0)
+    b.kid_list(n).into_iter().any(|c| b.kind[c as usize] == k::PARAM && b.fl(c) & k::F_HAS_TY == 0)
 }
 
 impl Chk<'_> {
@@ -87,7 +87,7 @@ impl Chk<'_> {
         let b = self.bodies[bi];
         let base = self.bi[bi].base;
         let g = p.node;
-        let kids = b.kids(g - base);
+        let kids = b.kid_list(g - base);
         let (callee, args) = (kids[0], &kids[1..]);
         let ct = self.ty[(base + callee) as usize];
         let Some(h) = self.head(ct) else { return Fire::Wait };

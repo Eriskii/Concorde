@@ -142,7 +142,7 @@ impl Chk<'_> {
             k::TY_DYN => self.lower_dyn(bi, n),
             k::TY_FN => {
                 let kids: Vec<u32> = b
-                    .kids(n)
+                    .kid_list(n)
                     .into_iter()
                     .filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&b.kind[c as usize]))
                     .collect();

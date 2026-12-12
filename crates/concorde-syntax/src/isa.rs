@@ -286,6 +286,9 @@ pub const UNIT_FUEL_MAX: u32 = 1 << 17;
 /// so the pool alone bounds the buffer's throughput, however many units it runs (256 free steps a unit were 17.6M steps
 /// for the 68.8k units of std's early batch, 18 ms in the load class, 73 in the conservative one).
 pub const UNIT_FUEL_FREE: u32 = 0;
+/// The largest run of steps a unit prepays at a time (runs double from 1 up to it): std's units pass took 9.0M of its
+/// pool with runs up to `safety::CHUNK` (256), 7.5M up to 64.
+pub const UNIT_FUEL_CHUNK: u32 = 64;
 /// The pool of one command buffer, whatever its size (it grew with the input: 2^26 plus 32 per token, up to 2^31, 558 ms
 /// at that limit). Measured (`CONCORDE_SYN_FUEL=1`, 2026-12-12): the std graph's two body batches take 3.8M and 1.7M,
 /// the body passes over all of rust-src in one buffer (`tests/body_split.rs`) at most 19.8M, the 6,000-term expression
@@ -375,6 +378,7 @@ pub fn msl_defs() -> String {
     s.push_str(&format!(
         "#define UNIT_FUEL_BASE {UNIT_FUEL_BASE}u\n#define UNIT_FUEL_PER_TOKEN {UNIT_FUEL_PER_TOKEN}u\n\
          #define UNIT_FUEL_MAX {UNIT_FUEL_MAX}u\n#define UNIT_FUEL_FREE {UNIT_FUEL_FREE}u\n#define WALK_FREE {WALK_FREE}u\n\
+         #define UNIT_FUEL_CHUNK {UNIT_FUEL_CHUNK}u\n\
          #define WALK_CHUNK {WALK_CHUNK}u\n#define REC_WALK_MAX {REC_WALK_MAX}u\n#define PATH_MAX {PATH_MAX}u\n"
     ));
     s.push_str(&format!("#define JT_RET {JT_RET}u\n"));

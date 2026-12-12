@@ -1022,6 +1022,30 @@ median grew under this load (the world is freed beside it at background QoS; +0.
 - The exit: teardown 16.4 ms; small-block chunks (411 MB) and lowering's module (558 MB, read by codegen to the end)
   are most of what is resident at the end.
 
+## The CPU parser's headroom (2026-12-12, agent "front2", measured only)
+
+`concorde-front/examples/parse_cache.rs` writes the std graph's tokens, as the CPU loader lexes them, in
+`cpu_bench`'s cache format (its own `make-cache` needs the gated GPU lexer); `cpu_bench profile FILE [--bodies]` then
+measures the CPU parser on one thread with no Metal device. Std graph, 3.73M tokens, 1,038 files, load 5-6:
+
+| | one thread |
+| --- | --- |
+| header parse, all phases | 30.4-33.6 ms: 8.2-9.0 ns per token (classify 3.7-3.9, parse 20.5-22.4, scans 1.8-2.0, relocate 3.2-3.9) |
+| of it the interpreter (units) | 16.6-18.3 ms for 5.84M instructions: 2.84-3.13 ns per instruction, 1.57 instructions per token, 8.1 per node |
+| every body (3 passes, 907k nodes) | 72.6-79 ms: pass 1 parse 26.1 ms (about 3.2 ns per instruction, 8.4M instructions in all, 9 per node), but relocation 12.6 + 12.8 + 11.6 ms and scans 7.5 ms: each body pass relocates the whole arena again, also when it adds 21 units |
+| built with `-C target-cpu=native` | no change (3.10 against 3.12 ns per instruction) |
+
+At about 12 cycles per instruction the interpreter's dispatch is not the outlier; the opcodes are high-level (IfN,
+Switch, Call/Ret, If take 57% of header instructions). In the front, the parse phase proper is about 7 ms of the
+about 18 ms the parse calls take on the critical path (round 0 2.1, the body rounds' outputs about 3.0, the late CPU
+twin 0.8, the nested rounds 0.6, rounds 1.. 0.4, from `CONCORDE_CPU_MARKS=1`); the rest is per call and per pass:
+classification of every token, the scans, relocation of everything after every pass, the body table, about ten
+barriers per pass, allocation, and the glue. So, in order of payoff per risk: (1) relocate once per call instead of
+after every pass (the body passes would then only append records); (2) fewer barriers for small calls (run small passes
+on the calling thread end to end); (3) only then the interpreter (a 1.5x faster dispatch would take about 2.3 ms off
+the front); (4) a native parser producing the same arena (perhaps 3-5x on those 7 ms, the largest risk: exact arenas
+and diagnostics, with the bytecode interpreter kept as the GPU's twin).
+
 ## Check and lower overlapped: design (SPEED item 6)
 
 **What there is to gain.** A traced build (old main, load 15, `CONCORDE_MEM` on) has the 16 check workers ending

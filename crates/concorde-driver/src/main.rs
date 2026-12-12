@@ -210,6 +210,9 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         if std::env::var_os("CONCORDE_PANICS").is_some() {
             eprintln!("{info}");
+            if std::env::var_os("CONCORDE_PANICS").is_some_and(|v| v == "bt") {
+                eprintln!("{}", std::backtrace::Backtrace::force_capture());
+            }
         }
     }));
     rss::watchdog();

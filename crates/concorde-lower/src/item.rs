@@ -251,9 +251,15 @@ impl Fx<'_, '_, '_> {
     /// A use of a const: the value of a call of its (argument-less) initializer instance.
     pub fn const_inst(&mut self, def: u32, args: Vec<u32>, t: u32) -> R<V> {
         use concorde_ty::solve_cpu::Instance;
+        if args.is_empty() && self.cx.w.kind(self.cx.w.parent(def)) == concorde_resolve::consts::dk::TRAIT {
+            return Err(format!("trait const {} without its Self type", self.cx.path(def)));
+        }
         let (d, a) = match self.cx.lc.tcx.solver.resolve_instance(def, &args, 0) {
             Instance::Item { def, args } => (def, args),
-            other => return Err(format!("const {} resolves to {other:?}", self.cx.path(def))),
+            other => {
+                let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
+                return Err(format!("const {} <{}> resolves to {other:?}", self.cx.path(def), a.join(", ")));
+            }
         };
         let f = self.cx.func_id(self.b.m, Key::item(d, a));
         self.emit_call(crate::call::Target::Direct(f), &[], t)

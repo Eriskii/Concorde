@@ -226,8 +226,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
 - **Round 4 (2026-12-12, "drops"): a differential drop-order set and what it found.** `tests/m7` (`run_m1.py --set
   m7`, in `gates.sh`; a program lists its editions with `//@ editions: 2015 2021 ..` and runs once per edition,
   `name@E`): 29 programs, 56 runs (2015, 2018, 2021 and 2024 where the rules differ), every one printing the order of
-  its `Drop`s (and panics in drops: stderr compared). 15 of the first 54 runs passed before this round (main 41f8293); 56 of 56 now. Fixed, in programs that
-  never panic unless said:
+  its `Drop`s (and panics in drops: stderr compared). 15 of the first 54 runs passed before this round (main 41f8293);
+  56 of 56 now. Fixed, in programs that never panic unless said:
   - *Jumps*: `break`/`continue` drop the temporaries and evaluated operands made inside the loop or labeled block
     (`LoopCx::marks`, `drop_exit`): a `while let` scrutinee on `continue`, the temporaries of a `break` value or of a
     `match` that breaks leaked. Evaluated call and aggregate operands (`arg_ents`) are in their expression's scope,
@@ -252,8 +252,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
     of the scrutinee (they were bound during the test, in the enclosing scope, and dropped twice).
   - *`let`*: the initializer's value is extended only for patterns with an explicit `ref` (`is_binding_pat`), else it
     is the statement's temporary. Extension reaches through block tails, `if`/`match` arms and tuple-struct and variant
-    constructor calls into the `let`'s scope (`extend_to`), after its bindings (`ext_at`): a block's, `if`'s or `match`'s
-    extended temporary was dropped while borrowed. `let else` drops the initializer's temporaries (extended ones too)
+    constructor calls into the `let`'s scope (`extend_to`), after its bindings (`ext_at`): a block's, `if`'s or
+    `match`'s extended temporary was dropped while borrowed. `let else` drops the initializer's temporaries (extended ones too)
     before the `else` block. Let chains drop what earlier `let`s bound when a later condition fails, and (2024; `while
     let` in every edition) each `let`'s bindings and scrutinee temporaries together, last `let` first.
   - *`super let`* (std's `pin!`): the binding lives to the end of the extending `let`'s scope, or as a temporary of the

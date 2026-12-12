@@ -144,7 +144,18 @@ fn define_item(a: &mut Asm, g: &G) {
         (
             q_unsafe,
             c::KW_UNSAFE,
-            vec![c::KW_FN, c::KW_EXTERN, c::KW_IMPL, c::KW_TRAIT, c::AUTO, c::KW_ASYNC, c::KW_CONST, c::KW_GEN],
+            // `unsafe static` in an `unsafe extern` block.
+            vec![
+                c::KW_FN,
+                c::KW_EXTERN,
+                c::KW_IMPL,
+                c::KW_TRAIT,
+                c::AUTO,
+                c::KW_ASYNC,
+                c::KW_CONST,
+                c::KW_GEN,
+                c::KW_STATIC,
+            ],
             k::F_UNSAFE,
         ),
         (q_safe, c::SAFE, vec![c::KW_FN, c::KW_STATIC, c::KW_UNSAFE, c::KW_EXTERN], k::F_SAFE),

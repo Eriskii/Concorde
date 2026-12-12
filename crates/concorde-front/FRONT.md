@@ -387,6 +387,23 @@ closures (ergonomic_clones, 2), `&pin mut self` (pin_ergonomics), `reuse` in a b
 identifier in edition 2015 (the parser has no editions). The seventh, `threads-sendsync/comm.rs`, prints from two
 threads in an order the OS picks.
 
+**Grammar check (2026-12-12, agent "front3", second round).** `concorde-syntax`'s `examples/grammar_check.rs` parses
+files with the CPU parser (header pass and every body, CPU only) and lists each parse error with its line and tokens.
+Over the 3,280 tests/ui run-pass files rustc accepts: 39 with errors, then 37 after `x.yield` (postfix yield, the
+`E_YIELD` of `yield x`) and `unsafe static` in an `unsafe extern` block (GPU equal to the twin, `cpu_bodies.rs`;
+`fragments.rs`; `coroutine/postfix-yield.rs` passes). The gaps left, by construct (macro bodies are token trees here,
+so what macros make is not checked):
+- fn delegation, `reuse PATH [as NAME] [{ target }|;]`, `reuse Trait::{a, b}`, `reuse <F as Trait>::*`, `reuse impl
+  Trait for S { .. }`, as items and as statements: 25 files;
+- `try` as an identifier in edition 2015 (`let try`, `fn try()`, the `try!` macro): 3 files; the parser has no
+  editions (`async`, `await`, `dyn`, `try`, `gen` differ by edition);
+- ergonomic clones, `use || ..` closures and `x.use`: 3 files;
+- pin ergonomics, `&pin mut T` / `&pin const T` types and `&pin mut x`: 2 files;
+- `for await` loops: 2 files;
+- return-type notation `foo(..): Bound` in generic arguments: 1 file;
+- a brace macro call ending a match arm's body is not a statement boundary there (`X if c => unit! {} | X,` is a
+  `|` of the arm's value, `parser/macro/statement-boundaries.rs`): 1 file.
+
 Not done: `include!` of a loaded file is read again by the expander, a second `cfg_attr` attribute of one
 `#[cfg_attr(..)]` has no node (counted), macro 2.0 item hygiene.
 

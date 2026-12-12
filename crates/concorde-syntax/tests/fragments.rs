@@ -136,3 +136,15 @@ fn postfix_match() {
     assert_eq!(roots[1], vec![E_MATCH]);
     assert_eq!(roots[2], vec![E_BINARY]);
 }
+
+/// `x.yield` (postfix yield) is the `E_YIELD` of `yield x`; `unsafe static` in an `unsafe extern` block is a `STATIC`.
+#[test]
+fn postfix_yield_and_unsafe_extern_static() {
+    let (roots, errors) = parse(&[
+        ("x.yield", ENTRY_EXPR),
+        ("unsafe extern \"C\" { unsafe static A: u8; safe static B: u8; }", ENTRY_FILE),
+    ]);
+    assert_eq!(errors, 0);
+    assert_eq!(roots[0], vec![E_YIELD]);
+    assert_eq!(roots[1], vec![FILE]);
+}

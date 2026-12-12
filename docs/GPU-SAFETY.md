@@ -55,8 +55,9 @@ a dispatch of a million threads. The model every crate converts to:
   side). With no free steps (`fuel_begin_chunk(pool, cap, 0, chunk)`) all threads of a buffer together take at most
   the pool, whatever their number. The runs double from 1 up to the chunk (`fuel_refill`, `safety::prepaid`): a thread
   that takes s steps prepays fewer than 2s, and exactly s for one or two (the type stage's preparation took 12.1M of its
-  pool with chunks of 4, 9.6M with doubling runs). Same-address atomics are cheap on this GPU: one charge per thread
-  costs within 1% of none (`examples/pool_cost.rs`);
+  pool with chunks of 4, 9.6M with doubling runs). The resolver prepays whole chunks of 16 instead (`FUEL_FIXED_RUNS`):
+  with the doubling its kernels were not deterministic (see its section). Same-address
+  atomics are cheap on this GPU: one charge per thread costs within 1% of none (`examples/pool_cost.rs`);
 - a thread that runs out **empties the pool**: every later charge fails at once. The threads after it **still run, with
   no fuel**: every loop ends at its first step, as a spent per-loop budget ends it, and every thread writes its outputs
   (2026-12-12, caps2; the resolver's and the type stage's kernels used to return at once, which left table entries
@@ -277,9 +278,19 @@ the std graph (`--ignored`): the stage fails fast.
 
 ### concorde-resolve (resolve, header pass, body paths, queries: default)
 
-Every looping kernel gives each thread one `GpuFuel` (its cap `RCAP`, no free steps, runs doubling up to 16, the
-command buffer's pool) that travels with the `ovf` word the helpers already took (`RFuel`); every step of every loop,
-binary searches included, takes one on top of the loop's own `FUEL_*` budget (2026-12-12, caps2):
+Every looping kernel gives each thread one `GpuFuel` (its cap `RCAP`, no free steps, whole runs of 16, the command
+buffer's pool) that travels with the `ovf` word the helpers already took (`RFuel`); every step of every loop, binary
+searches included, takes one on top of the loop's own `FUEL_*` budget (2026-12-12, caps2).
+
+Whole runs, not the doubling runs of the other stages (`FUEL_FIXED_RUNS`, `consts::cap::CHUNK`): with the doubling,
+`res_paths` flagged one `read::private::Sealed` path of the std graph (object's sealed traits) PRIVATE in about 1 run
+of 25, a different path each time, on tables and fuel equal to the other runs'. It is not the doubling itself: the
+one statement that doubles the run in `fuel_refill`, with runs that start whole (nothing computed differs), made it
+399 runs of 400; with `rtake_slow` inline instead of out of line, none of 200; main's code, none of 400. So a fault in
+the resolver's out-of-line helpers (they take `thread` references; their calls use a stack) that shows or hides with
+the code the compiler makes, and that reads something timing-dependent. Not found; `tests/determinism.rs` (60 runs of
+the std graph in one process, 1 s) catches it.
+
 
 - **Caps** (`consts::cap`): about 4x the most steps one thread took on the std graph (`twin::steps`,
   `concorde-front/examples/resolve_fuel.rs`, CPU only): classify 128 (23), def scatter 256 (33), def parents 256 (49),
@@ -293,19 +304,20 @@ binary searches included, takes one on top of the loop's own `FUEL_*` budget (20
   bound of every import pending in every round.
 - **The chain** (`gpu::Gpu`): dispatches go into the current command buffer while `branchy_buffer_ms` of its caps and
   shares stays within the target; a dispatch whose share does not fit beside its own cap is cut into parts
-  (`Params::part`, `part_range`: the header paths in two parts on std, the body paths in four). Command buffer k charges
+  (`Params::part`, `part_range`: the header paths in two parts on std, the body paths in two). Command buffer k charges
   status word `POOL0 + k % 32`, armed by its first dispatch (`res_arm`) from the buffer before it with the value the
-  host wrote before the commit (`POOLV0`); a drained pool stays drained down the chain.
+  host wrote before the commit (in a buffer the GPU only reads: the host never writes the status words while the chain
+  runs); a drained pool stays drained down the chain.
 
 | command buffer (std graph, 2.5M nodes) | worst case | pool taken |
 | --- | --- | --- |
-| select, classify, defs, containers, visibility, entries, imports, globs, the first import rounds | 47.7 ms | 8.8M of 35.9M (4.1x) |
-| the other import rounds | 13.1 ms | 0 of 4.7M |
-| header paths, part 1 and 2 | 40.8 ms each | 8.3M and 10.8M of 38.2M (4.6x, 3.5x) |
-| header pass (count, paths, merge; the paths armed from the count's pool) | 31.5 ms | 3.7M of 13.5M (3.6x) |
-| body count | 16.8 ms | 2.1M of 8.3M (4.0x) |
-| body paths, 4 parts of the dispatch order | 48.0 ms each | 3.3M to 4.3M of 14.6M (3.4x to 4.4x) |
-| queries (942 on std hello; 2,048 steps a query, at most what fits beside the cap) | 8.7 ms (43 ms for 2^16) | 0.22M |
+| select, classify, defs, containers, visibility, entries | 48.2 ms | 11.2M of 44.7M (4.0x) |
+| import records, globs, the import rounds | 29.1 ms | 1.6M of 11.7M (7.4x) |
+| header paths, part 1 and 2 | 41.3 ms each | 8.4M and 11.0M of 38.8M (4.6x, 3.5x) |
+| header pass (count, paths, merge; the paths armed from the count's pool) | 34.9 ms | 4.6M of 16.7M (3.7x) |
+| body count | 17.4 ms | 2.2M of 8.8M (4.0x) |
+| body paths, 2 parts of the dispatch order | 48.0 ms each | 7.8M and 6.8M of 14.6M (1.9x, 2.2x) |
+| queries (942 on std hello; 2,048 steps a query, at most what fits beside the cap) | 10.2 ms (43 ms for 2^16) | 0.22M of 1.9M |
 | lenient pass (one thread, resumable) | 32.8 ms (cap 2^16) | - |
 
 On the 6,000-term chain the tight run runs out in classify; the wide run takes 31 command buffers (each within 50 ms),
@@ -358,21 +370,21 @@ measured** (std hello, `CONCORDE_SYN_FUEL=1 CONCORDE_RESOLVE_FUEL_STATS=1 CONCOR
 | --- | --- | --- | --- |
 | boot | clock pump (`boot_pump_fma`), wake blit | 0.1 ms | - |
 | parser, per deep batch | token trees | 36.7 ms (load class, 942,686 tokens) | 20.8 ms of GPU for the early batch's three buffers |
-| | units pass | 49.1 ms | path 15,086 of 32,768 (2.2x), pool 9.0M of 31.5M (3.5x) |
-| | body passes, final count, relocation | 43.3 ms | path 6,973 (4.7x), pool 0.82M of 8.4M (10x) |
-| resolver | defs, entries, first rounds | 47.7 ms | 8.8M of 35.9M (4.1x); per-thread maxima 4-15x under the caps |
-| | other rounds | 13.1 ms | 0 of 4.7M |
-| | header paths x 2 | 40.8 ms each | 8.3M, 10.8M of 38.2M (4.6x, 3.5x); 394 of 2,048 per thread (5.2x) |
-| | header pass | 31.5 ms | 3.7M of 13.5M (3.6x); 8,823 of 32,768 (3.7x) |
-| | body count | 16.8 ms | 2.1M of 8.3M (4.0x); 4,466 of 16,384 (3.7x) |
-| | body paths x 4 | 48.0 ms each | 3.3-4.3M of 14.6M (3.4-4.4x); 31,896 of 65,536 (2.1x) |
-| | queries | 8.7 ms (43.1 ms at most) | 0.22M |
+| | units pass | 49.1 ms | path 15,086 of 32,768 (2.2x), pool 7.5M of 31.5M (4.2x; runs up to 64) |
+| | body passes, final count, relocation | 43.3 ms | path 6,973 (4.7x), pool 0.80M of 8.4M (10x) |
+| resolver | select, defs, containers, visibility, entries | 48.2 ms | 11.2M of 44.7M (4.0x); per-thread maxima 4-15x under the caps |
+| | import records, globs, import rounds | 29.1 ms | 1.6M of 11.7M (7.4x) |
+| | header paths x 2 | 41.3 ms each | 8.4M, 11.0M of 38.8M (4.6x, 3.5x); 394 of 2,048 per thread (5.2x) |
+| | header pass | 34.9 ms | 4.6M of 16.7M (3.7x); 8,823 of 32,768 (3.7x) |
+| | body count | 17.4 ms | 2.2M of 8.8M (4.0x); 4,466 of 16,384 (3.7x) |
+| | body paths x 2 | 48.0 ms each | 7.8M, 6.8M of 14.6M (1.9x, 2.2x); 31,896 of 65,536 (2.1x) |
+| | queries | 10.2 ms (43.1 ms at most) | 0.22M of 1.9M |
 | type stage | preparation, W nodes, instances | 49.5 ms | 10.7M of 43.6M (4.1x); per-thread maxima 4-21x under |
 | | generics, lowering rounds, predicates, impl index | 43.3 ms | 4.1M of 22.6M (5.5x) |
 | after a fuel redo | every wide-run buffer of the resolver and the type stage | within 50 ms (checked before each commit) | 6,000-term chain: 31 + 12 buffers |
 
 **Every default-path command buffer is now within 50 ms of GPU time by construction in the conservative model** (the
-largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's body paths 48.0 ms),
+largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's first buffer 48.2 ms),
 on any input: a larger or denser input gets more command buffers, the CPU twin, or (beyond the wide caps, or a
 type-stage group of more than about 7x the std graph's share) the fuel error, never a longer buffer. Off the default
 path: the parser's `run_pass` (test harnesses, 200+ ms), the flat lowering (123 ms at its batch limit), codegen (load

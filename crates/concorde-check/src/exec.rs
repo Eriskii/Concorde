@@ -137,8 +137,12 @@ pub fn run(
             crate::gpu::t3probe::collect(s);
         }
         prof::flush();
+        crate::gpu::census::flush();
     });
     let wall = t0.elapsed().as_secs_f64() * 1e3;
+    if crate::gpu::census::enabled() {
+        eprint!("[check] {threads} threads {}", crate::gpu::census::report());
+    }
     let mut all = out.into_inner().unwrap();
     all.sort_by_key(|x| x.0);
     let mut results: Vec<BodyResult> = (0..bodies.len()).map(|_| BodyResult::default()).collect();

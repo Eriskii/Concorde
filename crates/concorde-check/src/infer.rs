@@ -34,6 +34,8 @@ pub struct Infer {
     /// Set when a unification failed during the current drain (the pair is in `last_fail`).
     pub last_fail: Option<(u32, u32)>,
     pub step_budget: u64,
+    /// Variable ownership for the round census (`gpu::census`, `ECHK_CENSUS=1`); `None` otherwise.
+    pub census: Option<Box<crate::gpu::census::InferCensus>>,
 }
 
 impl Infer {
@@ -46,6 +48,7 @@ impl Infer {
             st: InferStats::default(),
             last_fail: None,
             step_budget: 50_000_000,
+            census: None,
         }
     }
 
@@ -53,6 +56,9 @@ impl Infer {
         let v = self.ivar.len() as u32;
         self.ivar.push(UNSET);
         self.class.push(class);
+        if let Some(c) = self.census.as_mut() {
+            c.owner.push(c.cur_body);
+        }
         tcx.infer(v, class as u32)
     }
 
@@ -93,6 +99,13 @@ impl Infer {
 
     pub fn resolve(&self, tcx: &mut Tcx, t: u32) -> u32 {
         tcx.resolve_all(t, &self.ivar)
+    }
+
+    /// The body the census attributes new variables to (`gpu::census`).
+    pub fn census_body(&mut self, b: u32) {
+        if let Some(c) = self.census.as_mut() {
+            c.cur_body = b;
+        }
     }
 
     pub fn is_unbound(&mut self, tcx: &Tcx, t: u32) -> bool {
@@ -148,6 +161,9 @@ impl Infer {
 
     /// Processes `eqs` until empty (one "pass" per drain). Failures are counted and recorded, processing continues.
     pub fn drain(&mut self, tcx: &mut Tcx) -> bool {
+        if self.census.is_some() {
+            return self.drain_census(tcx);
+        }
         self.st.passes += 1;
         let mut ok = true;
         let mut kp = vec![];
@@ -171,7 +187,7 @@ impl Infer {
         ok
     }
 
-    fn step(&mut self, tcx: &mut Tcx, p: u32, t: u32, kp: &mut Vec<u32>, kt: &mut Vec<u32>) -> bool {
+    pub(crate) fn step(&mut self, tcx: &mut Tcx, p: u32, t: u32, kp: &mut Vec<u32>, kt: &mut Vec<u32>) -> bool {
         if p == t {
             return true;
         }

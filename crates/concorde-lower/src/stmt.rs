@@ -195,7 +195,11 @@ impl Fx<'_, '_, '_> {
                 let arm: Vec<_> = s.drain(c0..).collect();
                 s.splice(g0..g0, arm);
             }
+            // An arm is a terminating scope: the temporaries of an arm that is an expression (not a block) are
+            // dropped at its end, before its bindings.
+            let mark = self.temps.len();
             self.term_into(body, dst)?;
+            self.flush_temps(mark)?;
             self.pop_scope()?;
             self.goto(end);
             self.b.place(next);

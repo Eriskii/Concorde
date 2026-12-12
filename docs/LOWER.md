@@ -225,9 +225,9 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
   inside one was kept to the end of the scope. Tests e03-e06 (2021 and 2024).
 - **Round 4 (2026-12-12, "drops"): a differential drop-order set and what it found.** `tests/m7` (`run_m1.py --set
   m7`, in `gates.sh`; a program lists its editions with `//@ editions: 2015 2021 ..` and runs once per edition,
-  `name@E`): 29 programs, 56 runs (2015, 2018, 2021 and 2024 where the rules differ), every one printing the order of
+  `name@E`): 30 programs, 58 runs (2015, 2018, 2021 and 2024 where the rules differ), every one printing the order of
   its `Drop`s (and panics in drops: stderr compared). 15 of the first 54 runs passed before this round (main 41f8293);
-  56 of 56 now. Fixed, in programs that never panic unless said:
+  58 of 58 now. Fixed, in programs that never panic unless said:
   - *Jumps*: `break`/`continue` drop the temporaries and evaluated operands made inside the loop or labeled block
     (`LoopCx::marks`, `drop_exit`): a `while let` scrutinee on `continue`, the temporaries of a `break` value or of a
     `match` that breaks leaked. Evaluated call and aggregate operands (`arg_ents`) are in their expression's scope,
@@ -244,6 +244,8 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
     with moved elements drops the rest in rustc's open-drop order (runs of untouched elements last first), chosen at
     run time by its flags where rustc decides statically (a conditional move that did not happen keeps the glue's
     order here, rustc's open order).
+  - *Arms*: an arm whose body is an expression is a terminating scope (its temporaries lived to the end of the
+    statement around the `match`).
   - *Guards*: a guard's by-value bindings name the matched place until it succeeds (`guard_bind`): a failed guard
     moved the value out and leaked it. Operands of `&&`/`||` are terminating scopes (guard temporaries lived to the
     end of the match). An `if let` guard's bindings and scrutinee temporaries live to the end of the arm, after its
@@ -270,7 +272,10 @@ programs, M1/M2) nothing below emits anything and the output is unchanged. Codeg
     in a 2021 crate too. User macros keep the crate's edition.
   - Also by hand, 21 of the 34 drop-related failures of the last tests/ui sweep pass now (were 0); of the others,
     only `super-let-tail-expr-drop-order` (`super let _` and 2024 tails, unstable) and `if-let-guards` (a guard on an
-    or-pattern runs once per matching alternative in rustc, once here) are drop logic.
+    or-pattern runs once per matching alternative in rustc, once here) are drop logic. Of the 74 cases of `drop/`,
+    `let-else/` and the 2229 closure tests that passed in that sweep, 73 still do: `issue-90752-raw-ptr-shenanigans`
+    writes `Some(..)` through a raw pointer after a `match` saw `None`; rustc's static drop elaboration takes the
+    `Some` fields as uninitialized and never drops the part a later pattern leaves, the flags here drop it.
   - Cost (std hello, under load 12-19): 2,473,864 -> 2,481,330 ops (+0.3%), 24,723,176 -> 24,789,224 bytes; lower
     stage medians of 5 interleaved 80.1 -> 85.3 ms (noisy).
 - **Not done**: closure captures and `IntoIterator` method dispatch ignore the edition in the checker (2015/2018

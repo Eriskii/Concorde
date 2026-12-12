@@ -111,7 +111,23 @@ impl Chk<'_> {
                 let kids: Vec<u32> = b.children(n).collect();
                 let t = self.lower_ty(bi, kids[0]);
                 let c = match kids.get(1) {
-                    Some(&l) => self.len_const(bi, l),
+                    Some(&l) => {
+                        let c = self.len_const(bi, l);
+                        let expr = (b.kind[l as usize] == k::ARRAY_LEN).then(|| b.children(l).next()).flatten();
+                        match expr {
+                            // `[i16; { 4 * 3 }]` in a body: an anonymous const of this body, evaluated by lowering
+                            // (as an `E_REPEAT` count is); the expression is a `usize`.
+                            Some(e) if self.s.tcx.list(c).first().is_none_or(|&x| x == ck::ERROR) => {
+                                let g = (self.bi[bi].base + e) as usize;
+                                if let Some(&et) = self.ty.get(g) {
+                                    self.unify(et, Self::usize_ty());
+                                }
+                                let owner = self.bi[bi].def;
+                                self.s.tcx.intern_list(&[ck::UNEVAL, owner, 0, 2 | e << 2])
+                            }
+                            _ => c,
+                        }
+                    }
                     None => self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0]),
                 };
                 self.mk(tk::ARRAY, t, c)

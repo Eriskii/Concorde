@@ -121,9 +121,19 @@ pub fn clause_matches(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState) 
             let (ea, eb) = (tcx.ent(a), tcx.ent(b));
             match (ea[0], eb[0]) {
                 (tk::PARAM, tk::ALIAS_PROJ) | (tk::ALIAS_PROJ, tk::PARAM) => false,
-                // Two projections of different items on type parameters are different rigid types.
+                // Two projections of different items rooted at type parameters (`<F as Float>::Int`,
+                // `<<F as HFloat>::D as DFloat>::H`) are different rigid types.
                 (tk::ALIAS_PROJ, tk::ALIAS_PROJ) => {
-                    let on_param = |e: [u32; 4]| tcx.list(e[2]).first().is_some_and(|&s| tcx.kind(s) == tk::PARAM);
+                    let on_param = |e: [u32; 4]| {
+                        let mut s = tcx.list(e[2]).first().copied().unwrap_or(0);
+                        for _ in 0..16 {
+                            if s == 0 || s & crate::consts::CONST_TAG != 0 || tcx.kind(s) != tk::ALIAS_PROJ {
+                                break;
+                            }
+                            s = tcx.list(tcx.ent(s)[2]).first().copied().unwrap_or(0);
+                        }
+                        s != 0 && s & crate::consts::CONST_TAG == 0 && tcx.kind(s) == tk::PARAM
+                    };
                     ea[1] == eb[1] || !(on_param(ea) && on_param(eb))
                 }
                 _ => true,

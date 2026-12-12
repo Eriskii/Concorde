@@ -54,6 +54,9 @@ impl Solver<'_> {
                 for (t, a) in self.elaborate(d, &ident) {
                     let l = self.tcx.intern_list(&a);
                     push(Clause::Trait { trait_def: t, args: l }, &mut clauses, &mut seen);
+                    for c in self.super_projs(t, &a) {
+                        push(c, &mut clauses, &mut seen);
+                    }
                 }
             }
             for pr in self.w.preds_of(d).to_vec() {
@@ -66,6 +69,9 @@ impl Solver<'_> {
                         for (t, a2) in self.elaborate(pr.b, &a) {
                             let l = self.tcx.intern_list(&a2);
                             push(Clause::Trait { trait_def: t, args: l }, &mut clauses, &mut seen);
+                            for c in self.super_projs(t, &a2) {
+                                push(c, &mut clauses, &mut seen);
+                            }
                         }
                     }
                     pk::PROJ => {
@@ -80,6 +86,43 @@ impl Solver<'_> {
         }
         self.add_item_bounds_seen(&mut clauses, &mut seen);
         clauses
+    }
+
+    /// Whether `t` is a type parameter or a projection whose self type is (transitively) one.
+    fn rooted_at_param(&self, t: u32) -> bool {
+        let mut s = t;
+        for _ in 0..16 {
+            if s == 0 || s & crate::consts::CONST_TAG != 0 {
+                return false;
+            }
+            match self.tcx.kind(s) {
+                crate::consts::tk::PARAM => return true,
+                crate::consts::tk::ALIAS_PROJ => s = self.tcx.list(self.tcx.ent(s)[2]).first().copied().unwrap_or(0),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The associated-type bindings of the supertrait bounds of `t` (`trait Int: BitAnd<Output = Self>`) for the trait
+    /// ref `args`: `<args[0] as BitAnd<..>>::Output == args[0]`. rustc elaborates them with the supertraits.
+    pub(crate) fn super_projs(&mut self, t: u32, args: &[u32]) -> Vec<Clause> {
+        let mut v = vec![];
+        for pr in self.w.preds_of(t).to_vec() {
+            if pr.kind != pk::PROJ || pr.neg || pr.tags & pk::TAG_SUPER == 0 || pr.a == 0 {
+                continue;
+            }
+            let e = self.tcx.ent(pr.a);
+            if e[0] != crate::consts::tk::ALIAS_PROJ {
+                continue;
+            }
+            let al = self.tcx.list(e[2]).to_vec();
+            let sub = self.tcx.subst_all(&al, args);
+            let l = self.tcx.intern_list(&sub);
+            let term = self.tcx.subst(pr.b, args);
+            v.push(Clause::Proj { item: e[1], args: l, term });
+        }
+        v
     }
 
     /// Item bounds of the associated types of every trait clause (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`):
@@ -113,6 +156,15 @@ impl Solver<'_> {
                                 let c = Clause::Trait { trait_def: t, args: l };
                                 if seen.insert(c, ()).is_none() {
                                     clauses.push(c);
+                                }
+                                // Only for a projection rooted at a type parameter (`<F as Float>::Int`): a
+                                // concrete one normalizes instead.
+                                if self.rooted_at_param(a2[0]) {
+                                    for c in self.super_projs(t, &a2) {
+                                        if seen.insert(c, ()).is_none() {
+                                            clauses.push(c);
+                                        }
+                                    }
                                 }
                             }
                         }

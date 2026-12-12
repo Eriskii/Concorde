@@ -45,9 +45,12 @@ pub mod place_expr;
 pub mod refs;
 pub mod shards;
 pub mod simd;
+pub mod simd_lanes;
 pub mod stmt;
+pub mod sve;
 pub mod ty;
 pub mod wide;
+pub mod wide_ops;
 pub mod worklist;
 
 pub use inst::Env;

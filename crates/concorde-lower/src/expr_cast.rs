@@ -187,6 +187,8 @@ impl Fx<'_, '_, '_> {
         let s = self.sc(v, src)?;
         match (sint, sfl, tint, tfl) {
             (Some((a, sg)), _, Some((b, _)), _) => Ok(V::Sc(self.int_conv(s, a, b, sg), b)),
+            (Some((TY_I128, sg)), _, _, Some(f)) => Ok(V::Sc(self.wide_to_float(s, sg, f), f)),
+            (_, Some(f), Some((TY_I128, sg)), _) => Ok(V::Sc(self.float_to_wide(s, f, sg), TY_I128)),
             (Some((a, sg)), _, _, Some(f)) => {
                 let d = self.tmp(f);
                 let s2 = if a == TY_I8 || a == TY_I16 || a == TY_I32 { self.int_conv(s, a, TY_I64, sg) } else { s };

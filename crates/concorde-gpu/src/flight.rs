@@ -19,7 +19,7 @@ use std::fmt::Write;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -137,6 +137,25 @@ struct Registry {
 }
 
 static FLIGHTS: Mutex<Registry> = Mutex::new(Registry { live: Vec::new(), recent: VecDeque::new() });
+/// Signaled whenever a command buffer completes (`retire`).
+static RETIRED: Condvar = Condvar::new();
+
+/// The most command buffers of the process in flight at once (committed and not completed), whatever committed them:
+/// a commit beyond waits for the oldest to complete (watched like any wait). Every buffer is bounded in time
+/// (docs/GPU-SAFETY.md), so a wait on one of them holds at most this many bounds of the process's own work: anything
+/// longer is other work on the GPU. The front's chain commits 13 (the body count, 4 of the resolver, the header pass, 6
+/// of collect, the body paths).
+pub const MAX_LIVE: usize = 16;
+
+/// Blocks while `MAX_LIVE` command buffers are in flight, watching the wait on the oldest of them.
+fn wait_for_room() {
+    let mut r = lock(&FLIGHTS);
+    while r.live.len() >= MAX_LIVE {
+        let oldest = r.live[0].id;
+        let _watch = crate::guard::WaitWatch::start(oldest);
+        r = RETIRED.wait(r).unwrap_or_else(|e| e.into_inner());
+    }
+}
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Registers `cmd` (about to be committed): its scheduled and completed handlers fill in its record. Returns its id
@@ -148,6 +167,7 @@ pub(crate) fn register(
     label: &'static str,
     start: Option<&StartMark>,
 ) -> u64 {
+    wait_for_room();
     let id = NEXT_ID.fetch_add(1, Relaxed);
     let trace =
         trace::enabled().then(|| (if label.is_empty() { trace::current() } else { label.to_string() }, trace::now()));
@@ -213,6 +233,8 @@ fn retire(id: u64) {
         }
         r.recent.push_back(f);
     }
+    drop(r);
+    RETIRED.notify_all();
 }
 
 /// Notes when each command buffer in flight is first seen executing. A thread of its own, so that a Metal call that
@@ -324,6 +346,25 @@ mod tests {
         r.lines()
             .find(|l| l.trim_start().starts_with(&format!("#{id}:")) || l.contains(&format!("#{id} OVERDUE")))
             .unwrap_or_else(|| panic!("no line for #{id} in\n{r}"))
+    }
+
+    /// Committing more than `MAX_LIVE` command buffers without waiting blocks until older ones complete: the process
+    /// never has more in flight.
+    #[test]
+    fn at_most_max_live_command_buffers_are_in_flight() {
+        let mut ctx = MetalContext::empty().unwrap();
+        ops::register(&mut ctx).unwrap();
+        let buf = ctx.alloc_buffer::<u32>(1024).unwrap();
+        let mut pending = Vec::new();
+        for k in 0..MAX_LIVE + 8 {
+            let b = ctx.begin_batch().unwrap();
+            ops::encode_fill_u32(&ctx, &b, &buf, 1024, k as u32).unwrap();
+            pending.push(b.commit());
+            assert!(lock(&FLIGHTS).live.len() <= MAX_LIVE);
+        }
+        for p in pending {
+            p.wait().unwrap();
+        }
     }
 
     /// A command buffer queued behind one that waits for the CPU (an event wait, no kernel) is reported as queued, not

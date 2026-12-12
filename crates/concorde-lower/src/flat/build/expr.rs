@@ -159,7 +159,7 @@ impl Fb<'_, '_, '_> {
 
     /// `Fx::emit_call` of function `fid` with arguments `vals` and a result of type `ret`.
     pub(super) fn emit_call(&mut self, fid: u32, vals: &[Sv], ret: u32) -> B<u32> {
-        if vals.len() > crate::flat::twin::MAX_ARGS as usize - 1 {
+        if vals.len() >= crate::flat::twin::MAX_ARGS as usize {
             return Err(bail!());
         }
         let r = self.tl(ret)?;

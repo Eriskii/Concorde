@@ -39,9 +39,9 @@ pub mod op {
     pub const DEREF: u32 = 10;
     /// `size, align, sc` -> value (`Fx::undef`).
     pub const UNDEF: u32 = 11;
-    /// `fid, rsize, ralign, rsc, never, nargs, (v, size)[nargs]` -> value (`Fx::emit_call`, direct).
+    /// `fid, rsize, ralign, rsc, never, nargs, (v, size, align)[nargs]` -> value (`Fx::emit_call`, direct).
     pub const CALL: u32 = 12;
-    /// `v (or NONE), rsize, rsc` (`Fx::emit_return` without drops).
+    /// `v (or NONE), rsize, ralign` (`Fx::emit_return` without drops).
     pub const RET: u32 = 13;
     /// -> the zero-sized value.
     pub const ZST: u32 = 14;
@@ -80,6 +80,8 @@ pub struct FnIn {
     pub hi: u32,
     /// Instructions (the value table's length).
     pub n_instr: u32,
+    /// The function's first value table entry in the batch's (the instructions of the functions before it).
+    pub vals_lo: u32,
 }
 
 /// What emission makes of one function: its ops and blocks in the batch's output (`lo..lo + n` each), the code-size
@@ -105,6 +107,7 @@ pub mod status {
     pub const NO_SRET: u32 = 6;
     pub const COUNT_MISMATCH: u32 = 7;
     pub const FUEL: u32 = 8;
+    pub const N: u32 = 9;
 }
 
 /// A batch of flat programs (one shard's, so far), as the walk appends them.
@@ -131,8 +134,19 @@ impl Prog {
 
     /// Ends the function being built; returns its index in the batch.
     pub fn end(&mut self) -> u32 {
-        self.fns.push(FnIn { lo: self.cur_lo, hi: self.words.len() as u32, n_instr: self.cur_n });
+        let vals_lo = self.fns.last().map_or(0, |f| f.vals_lo + f.n_instr);
+        self.fns.push(FnIn { lo: self.cur_lo, hi: self.words.len() as u32, n_instr: self.cur_n, vals_lo });
         self.fns.len() as u32 - 1
+    }
+
+    /// Words of the function being built so far.
+    pub fn cur_words(&self) -> u32 {
+        self.words.len() as u32 - self.cur_lo
+    }
+
+    /// Value table entries of the batch (every function's instructions).
+    pub fn n_vals(&self) -> u32 {
+        self.fns.last().map_or(0, |f| f.vals_lo + f.n_instr)
     }
 
     /// Appends an instruction; returns its index (its value table entry).

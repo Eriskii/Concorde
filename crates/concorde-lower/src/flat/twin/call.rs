@@ -50,6 +50,7 @@ impl Mach<'_> {
     pub(super) fn call_op(&mut self, fid: u32, tys: &[u32], slots: &[u32], rty: u32) -> u32 {
         let (mut k, mut off) = (0u32, 0u32);
         for i in 0..tys.len() {
+            self.steps += 1;
             let w = if tys[i] == TY_I128 as u32 { 2 } else { 1 };
             if k + w <= 8 {
                 self.op(OP_ARG, tys[i], k, 0, slots[i], 0);
@@ -89,6 +90,7 @@ impl Mach<'_> {
             n += 1;
         }
         for i in 0..nargs as usize {
+            self.steps += 1;
             let (vi, size, align) = (w[6 + 3 * i], w[7 + 3 * i], w[8 + 3 * i]);
             let v = vals[vi as usize];
             match abi_of(size) {

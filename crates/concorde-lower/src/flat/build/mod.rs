@@ -9,6 +9,7 @@
 mod expr;
 
 use super::prog::{NO_SC, Prog, op};
+use super::twin;
 use crate::cx::Cx;
 use crate::inst::{Key, kind};
 use concorde_check::ast::k;
@@ -151,6 +152,9 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
 
     fn ins(&mut self, opc: u32, w: &[u32], bytes: u32) -> B<u32> {
         self.budget(bytes)?;
+        if self.p.n_instr() + 1 >= twin::MAX_INSTR || self.p.cur_words() + w.len() as u32 + 1 > twin::MAX_FN_WORDS {
+            return Err(bail!());
+        }
         Ok(self.p.ins(opc, w))
     }
 
@@ -259,7 +263,7 @@ impl<'w, 'c, 'a> Fb<'w, 'c, 'a> {
                 _ => irtys.push(TY_PTR as u32),
             }
         }
-        if irtys.len() > super::twin::MAX_PARAMS {
+        if irtys.len() > twin::MAX_PARAMS {
             return Err(bail!());
         }
         self.budget(16 * irtys.len() as u32)?;

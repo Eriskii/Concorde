@@ -117,6 +117,7 @@ fn stages(cfg: &Cfg, t0: Instant, sc: &mut Score) -> Result<(), String> {
     let span = trace::span("world");
     let mut world = front.into_world()?;
     concorde_syntax::register(&mut world.ctx)?;
+    concorde_lower::flat::gpu::register(&mut world.ctx)?;
     sc.stage("world", ms(t));
     drop(span);
 

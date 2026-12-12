@@ -13,16 +13,18 @@
 mod call;
 mod run;
 
-pub use run::{count, emit, run_batch};
+pub use run::{count, count_steps, emit, run_batch};
 
 use super::prog::{Desc, NO_SC, NONE, desc, status};
 use concorde_codegen::ir::{MAX_WORDS, Op, copy_chunks};
 use concorde_codegen::opcodes::*;
 
-/// Most instructions one function may have, call arguments and IR parameters (the walk falls back beyond them).
-pub const MAX_INSTR: u32 = 1 << 16;
-pub const MAX_ARGS: u32 = 64;
-pub const MAX_PARAMS: usize = 32;
+/// Most instructions and program words one function may have, call arguments and IR parameters (the walk falls back
+/// beyond them). A function takes at most two loop steps per word (`gpu.rs` sizes its fuel by that).
+pub const MAX_INSTR: u32 = 1 << 13;
+pub const MAX_FN_WORDS: u32 = 1 << 13;
+pub const MAX_ARGS: u32 = 16;
+pub const MAX_PARAMS: usize = 16;
 /// The outgoing stack-argument area every function reserves (`fx::OUT_ARGS`).
 pub const OUT_ARGS: u32 = 192;
 
@@ -106,6 +108,8 @@ pub struct Mach<'a> {
     sret: u32,
     pslots: [u32; MAX_PARAMS],
     pub status: u32,
+    /// Loop steps taken, counted where the kernel takes fuel (`gpu.rs`).
+    pub steps: u32,
 }
 
 impl<'a> Mach<'a> {
@@ -128,6 +132,7 @@ impl<'a> Mach<'a> {
             sret: NONE,
             pslots: [0; MAX_PARAMS],
             status: status::OK,
+            steps: 0,
         }
     }
 

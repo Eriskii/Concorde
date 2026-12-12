@@ -27,6 +27,7 @@ impl Mach<'_> {
             }
             let w = &words[pc + 1..pc + len];
             pc += len;
+            self.steps += 1;
             vals[i] = [desc::EMPTY, 0, 0, 0];
             let r = self.step(h & 0xFF, w, vals, i);
             vals[i] = r;
@@ -44,6 +45,7 @@ impl Mach<'_> {
                 let (n, sret) = (w[0] as usize, w[1]);
                 let n = n.min(MAX_PARAMS);
                 for k in 0..n {
+                    self.steps += 1;
                     self.pslots[k] = self.slot(w[2 + k]);
                 }
                 let mut k8 = 0u32;
@@ -191,11 +193,16 @@ impl Mach<'_> {
 
 /// The count pass of one function: its ops, blocks, code-size bound and far base (`FnOut::op_lo`/`blk_lo` unset).
 pub fn count(words: &[u32], f: &FnIn, vals: &mut [Desc]) -> (FnOut, u32) {
+    count_steps(words, f, vals).0
+}
+
+/// `count`, with the loop steps the function took.
+pub fn count_steps(words: &[u32], f: &FnIn, vals: &mut [Desc]) -> ((FnOut, u32), u32) {
     let (mut o, mut b) = ([], []);
     let mut m = Mach::new(&mut o, &mut b, false, 0, 0, 0);
     m.run(&words[f.lo as usize..f.hi as usize], f.n_instr, vals);
     let out = FnOut { op_lo: 0, n_ops: m.n_ops, blk_lo: 0, n_blocks: m.n_blocks, bound: m.bound, status: m.status };
-    (out, m.far_base)
+    ((out, m.far_base), m.steps)
 }
 
 /// The emit pass of one function into its ranges `ops`, `blocks` (of the lengths the count pass gave), whose first op
@@ -220,14 +227,15 @@ pub fn emit(
     m.status
 }
 
-/// A batch through the twin: count every function, scan, emit. Returns the outputs, the ops and the block starts
-/// (block ids of the batch are their indices in `blocks`).
-pub fn run_batch(words: &[u32], fns: &[FnIn]) -> (Vec<FnOut>, Vec<Op>, Vec<u32>) {
+/// A batch through the twin: count every function, scan, emit. Returns the outputs, the ops and the block starts.
+/// The batch's first op has index `base.0` and its first block id `base.1` (ids and op indices in the output are
+/// those plus the position).
+pub fn run_batch(words: &[u32], fns: &[FnIn], base: (u32, u32)) -> (Vec<FnOut>, Vec<Op>, Vec<u32>) {
     let max_instr = fns.iter().map(|f| f.n_instr).max().unwrap_or(0) as usize;
     let mut vals = vec![[0u32; 4]; max_instr];
     let mut outs = Vec::with_capacity(fns.len());
     let mut fars = Vec::with_capacity(fns.len());
-    let (mut no, mut nb) = (0u32, 0u32);
+    let (mut no, mut nb) = base;
     for f in fns {
         let (mut o, far) = count(words, f, &mut vals);
         (o.op_lo, o.blk_lo) = (no, nb);
@@ -236,13 +244,13 @@ pub fn run_batch(words: &[u32], fns: &[FnIn]) -> (Vec<FnOut>, Vec<Op>, Vec<u32>)
         outs.push(o);
         fars.push(far);
     }
-    let mut ops = vec![Op::default(); no as usize];
-    let mut blocks = vec![NONE; nb as usize];
+    let mut ops = vec![Op::default(); (no - base.0) as usize];
+    let mut blocks = vec![NONE; (nb - base.1) as usize];
     for ((f, o), &far) in fns.iter().zip(outs.iter_mut()).zip(&fars) {
         if o.status != status::OK {
             continue;
         }
-        let (ol, bl) = (o.op_lo as usize, o.blk_lo as usize);
+        let (ol, bl) = ((o.op_lo - base.0) as usize, (o.blk_lo - base.1) as usize);
         let s = emit(
             words,
             f,

@@ -15,9 +15,11 @@
 //!
 //! `CONCORDE_FLAT`: `0` (or unset) off; `check` lowers everything with the lowerer and compares the flat path's ops
 //! with it function by function (`CONCORDE_FLAT_CHECK_LOG=<file>` lists the differences); `twin` lowers what the walk
-//! covers through the CPU twin; `gpu` through the Metal kernels.
+//! covers through the CPU twin; `gpu` through the Metal kernels; `gpucheck` through both, compared batch by batch.
 
 pub mod build;
+pub mod emit;
+pub mod gpu;
 pub mod prog;
 pub mod twin;
 
@@ -33,6 +35,8 @@ pub enum Mode {
     Check,
     Twin,
     Gpu,
+    /// `Gpu`, and every batch through the twin too, compared (the twin's ops are kept).
+    GpuCheck,
 }
 
 impl Mode {
@@ -42,6 +46,7 @@ impl Mode {
             Ok("check") => Mode::Check,
             Ok("twin") => Mode::Twin,
             Ok("gpu") => Mode::Gpu,
+            Ok("gpucheck") => Mode::GpuCheck,
             _ => Mode::Off,
         })
     }
@@ -52,17 +57,17 @@ impl Mode {
             Mode::Check => "check",
             Mode::Twin => "twin",
             Mode::Gpu => "gpu",
+            Mode::GpuCheck => "gpucheck",
         }
     }
 
     /// Whether flat functions replace the lowerer's.
     pub fn emits(self) -> bool {
-        matches!(self, Mode::Twin | Mode::Gpu)
+        matches!(self, Mode::Twin | Mode::Gpu | Mode::GpuCheck)
     }
 }
 
-/// The flat functions of one shard, emitted: their ops and block starts (block ids are indices into `blocks`, op
-/// indices into `ops`).
+/// The emitted flat functions of a build: their ops and block starts (op indices and block ids are positions here).
 #[derive(Default)]
 pub struct FlatOut {
     pub ops: Vec<Op>,
@@ -85,6 +90,8 @@ pub struct CheckStats {
     pub ns: [u64; 4],
     /// Why walks stopped: (site, count, nanoseconds).
     pub bails: std::collections::HashMap<(&'static str, u32), (u64, u64)>,
+    /// Per-function maxima of the batches emitted: instructions, program words, loop steps (`gpu.rs` fuel).
+    pub max: [u32; 3],
 }
 
 /// One shard's flat state.
@@ -158,7 +165,7 @@ impl Shard {
             return;
         }
         self.prog.end();
-        let (outs, ops, blocks) = twin::run_batch(&self.prog.words, &self.prog.fns);
+        let (outs, ops, blocks) = twin::run_batch(&self.prog.words, &self.prog.fns, (0, 0));
         self.prog.clear();
         self.check.compared += 1;
         self.check.ns[3] += lower_ns;
@@ -219,30 +226,32 @@ impl Shard {
         }
     }
 
+    /// The batch's per-function maxima (instructions, words, loop steps), from a count pass of the twin.
+    fn measure_maxima(&mut self) {
+        let p = &self.prog;
+        let mut vals = vec![[0u32; 4]; p.fns.iter().map(|f| f.n_instr).max().unwrap_or(0) as usize];
+        for f in &p.fns {
+            let (_, steps) = twin::count_steps(&p.words, f, &mut vals);
+            let m = &mut self.check.max;
+            (m[0], m[1], m[2]) = (m[0].max(f.n_instr), m[1].max(f.hi - f.lo), m[2].max(steps));
+        }
+    }
+
     fn note(&mut self, cx: &Cx<'_>, key: &Key, what: String) {
         if self.check.notes.len() < 200 {
             self.check.notes.push(format!("{}: {what}", crate::worklist::describe(cx, key)));
         }
     }
 
-    /// Flat mode, when the shard's rounds are over: emits the batch (through the twin for now) and returns, per
-    /// function of the batch, its id and ranges in the output (`Placed`), with the output and its code bound.
-    pub fn finish(&mut self) -> Result<(Vec<Placed>, FlatOut, u64), String> {
-        let t0 = std::time::Instant::now();
-        let (outs, ops, blocks) = twin::run_batch(&self.prog.words, &self.prog.fns);
-        self.check.ns[2] += t0.elapsed().as_nanos() as u64;
-        let mut recs = Vec::with_capacity(outs.len());
-        let mut bound = 0u64;
-        for (o, &fid) in outs.iter().zip(&self.fids) {
-            if o.status != prog::status::OK {
-                return Err(format!("flat lowering: emission of function {fid} failed with status {}", o.status));
-            }
-            recs.push((fid, (o.op_lo, o.op_lo + o.n_ops), (o.blk_lo, o.blk_lo + o.n_blocks)));
-            bound += o.bound as u64;
+    /// Flat mode, at the end of a round: the programs walked in it, for the emitter (`emit.rs`).
+    pub fn seal(&mut self) -> Option<emit::Sealed> {
+        if self.fids.is_empty() {
+            return None;
         }
-        self.prog.clear();
-        self.fids.clear();
-        Ok((recs, FlatOut { ops, blocks }, bound))
+        if std::env::var_os("CONCORDE_FLAT_TIME").is_some() {
+            self.measure_maxima();
+        }
+        Some(emit::Sealed { prog: std::mem::take(&mut self.prog), fids: std::mem::take(&mut self.fids) })
     }
 }
 
@@ -257,6 +266,9 @@ pub fn report_check(all: &[CheckStats]) {
         t.notes.extend(c.notes.iter().cloned());
         for i in 0..4 {
             t.ns[i] += c.ns[i];
+        }
+        for i in 0..3 {
+            t.max[i] = t.max[i].max(c.max[i]);
         }
         for (k, v) in &c.bails {
             let e = t.bails.entry(*k).or_default();
@@ -279,6 +291,13 @@ pub fn report_check(all: &[CheckStats]) {
             ms(1),
             ms(2),
             ms(3)
+        );
+        eprintln!(
+            "flat maxima per function: {} instructions, {} words, {} loop steps (fuel cap {})",
+            t.max[0],
+            t.max[1],
+            t.max[2],
+            gpu::FUEL_CAP
         );
         let mut b: Vec<_> = t.bails.iter().collect();
         b.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));

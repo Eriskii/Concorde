@@ -14,14 +14,20 @@ pub enum Origin {
     /// A local (its binding root) and the path of the matched place in it (`moves.rs`); `None`: a place the part
     /// paths do not reach, whose moves clear the whole local's flag.
     Local(u32, Option<Vec<u32>>),
-    /// A temporary by its drop flag, and the path of the matched place in it, which holds all of its droppable
-    /// contents (`Some(Option)`'s payload in a `for` loop); `None`: a place the paths do not reach. A move of the matched
-    /// place clears the temporary's flag, a move of a part of it sets a flag of that part.
-    Temp(Slot, Option<Vec<u32>>),
+    /// A temporary by its drop flag and type, and the path of the matched place in it, which holds all of its
+    /// droppable contents (`Some(Option)`'s payload in a `for` loop); `None`: a place the paths do not reach. A move of
+    /// the matched place clears the temporary's flag, a move of a part of it sets a flag of that part.
+    Temp(Slot, u32, Option<Vec<u32>>),
 }
 
 impl Fx<'_, '_, '_> {
     pub fn scrutinee_origin(&mut self, n: u32) -> Option<Origin> {
+        // A place of a local through fields and box contents (`match *boxed { .. }`): moves are of parts of it.
+        if let Some((v, path)) = self.move_path(n)
+            && self.lflag.contains_key(&v)
+        {
+            return Some(Origin::Local(v, Some(path)));
+        }
         let mut c = n;
         loop {
             match self.nk(c) {
@@ -60,7 +66,7 @@ impl Fx<'_, '_, '_> {
                     }
                     self.reg_temp(p, t);
                     (self.extending, self.extend_to) = (saved, ext_to);
-                    own = Some(Origin::Temp(self.reg_temp_flag, Some(vec![])));
+                    own = Some(Origin::Temp(self.reg_temp_flag, t, Some(vec![])));
                 }
                 Ok((p, t, origin.or(own)))
             }
@@ -70,7 +76,7 @@ impl Fx<'_, '_, '_> {
                         .iter()
                         .rev()
                         .find(|e| e.pl.b == p.b && e.pl.off <= p.off)
-                        .map(|e| Origin::Temp(e.flag, (e.pl.off == p.off && e.ty == t).then(Vec::new)))
+                        .map(|e| Origin::Temp(e.flag, e.ty, (e.pl.off == p.off && e.ty == t).then(Vec::new)))
                 });
                 Ok((p, t, origin))
             }
@@ -84,14 +90,21 @@ impl Fx<'_, '_, '_> {
             None => return,
             Some(Origin::Local(v, p)) => {
                 let Some(&whole) = self.lflag.get(v) else { return };
-                match (p, self.part_flag(*v, path)) {
-                    (Some(_), Some(f)) if !path.is_empty() => (f, 1),
+                let l = match self.locals.get(v) {
+                    Some(&(_, t)) => self.whole_len(t, path),
+                    None => path.len(),
+                };
+                match (p, self.part_flag(*v, &path[..l])) {
+                    (Some(_), Some(f)) if l > 0 => (f, 1),
                     _ => (whole, 0),
                 }
             }
-            Some(Origin::Temp(whole, pre)) => match pre {
-                Some(pre) if path.len() > pre.len() => (self.temp_part_flag(*whole, path), 1),
-                _ => (*whole, 0),
+            Some(Origin::Temp(whole, t, pre)) => match pre {
+                Some(pre) => {
+                    let l = self.whole_len(*t, path);
+                    if l > pre.len() { (self.temp_part_flag(*whole, &path[..l]), 1) } else { (*whole, 0) }
+                }
+                None => (*whole, 0),
             },
         };
         let c = self.konst(TY_I8, set);

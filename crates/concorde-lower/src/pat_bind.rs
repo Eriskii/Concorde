@@ -13,7 +13,7 @@ impl Fx<'_, '_, '_> {
     /// value out of `origin` moves that part only (`note_pat_move`): the rest is dropped with its owner.
     pub fn bind_pat(&mut self, pat: u32, pl: Pl, ty: u32, origin: Option<Origin>) -> R<()> {
         let mut path = match &origin {
-            Some(Origin::Local(_, Some(p)) | Origin::Temp(_, Some(p))) => p.clone(),
+            Some(Origin::Local(_, Some(p)) | Origin::Temp(_, _, Some(p))) => p.clone(),
             _ => vec![],
         };
         self.bind_at(pat, pl, ty, origin.as_ref(), &mut path)
@@ -111,7 +111,8 @@ impl Fx<'_, '_, '_> {
         origin: Option<&Origin>,
         path: &mut Vec<u32>,
     ) -> R<()> {
-        let enum_ = self.is_enum(ty);
+        // (The path only matters when something can be moved out.)
+        let enum_ = origin.is_some() && self.is_enum(ty);
         if enum_ {
             path.push(VAR_STEP | vi as u32);
         }

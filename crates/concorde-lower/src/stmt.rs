@@ -320,7 +320,7 @@ impl Fx<'_, '_, '_> {
         let op = self.v_place(ov, &otl);
         let origin = if self.cx.needs_drop(opt_ty) {
             self.reg_temp(op, opt_ty);
-            Some(crate::pat::Origin::Temp(self.reg_temp_flag, Some(vec![crate::moves::VAR_STEP | 1, 0])))
+            Some(crate::pat::Origin::Temp(self.reg_temp_flag, opt_ty, Some(vec![crate::moves::VAR_STEP | 1, 0])))
         } else {
             None
         };

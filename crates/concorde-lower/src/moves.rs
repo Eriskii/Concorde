@@ -210,12 +210,14 @@ impl Fx<'_, '_, '_> {
             };
             let Some((v, prefix)) = self.move_path(scr) else { continue };
             let Ok(t) = self.ety(scr) else { continue };
+            let Ok(vt) = self.nty(v) else { continue };
             for p in pats {
                 let mut path = prefix.clone();
                 let mut found = vec![];
                 self.scan_pat(p, t, &mut path, &mut found);
-                let e = out.entry(v).or_default();
-                for f in found {
+                for mut f in found {
+                    f.truncate(self.whole_len(vt, &f));
+                    let e = out.entry(v).or_default();
                     if !f.is_empty() && !e.contains(&f) {
                         e.push(f);
                     }
@@ -223,6 +225,49 @@ impl Fx<'_, '_, '_> {
             }
         }
         out
+    }
+
+    /// The length of `path` (from a value of type `t`) without its trailing steps into enum variants whose field holds
+    /// all of the enum's droppable contents: moving `Some(x)`'s `x` out of an `Option` moves all of it, so its whole
+    /// flag can be cleared (no part flag, no variant test at its drop). A variant's field is never reinitialized alone.
+    pub fn whole_len(&mut self, t: u32, path: &[u32]) -> usize {
+        let mut tys = vec![t];
+        let mut cur = t;
+        let mut i = 0;
+        while i < path.len() {
+            let s = path[i];
+            let next = if s == BOX_STEP {
+                self.cx.box_inner(cur)
+            } else if s & VAR_STEP != 0 {
+                let Some(&fi) = path.get(i + 1) else { return path.len() };
+                tys.push(cur);
+                i += 1;
+                self.field_tys(cur, (s & !VAR_STEP) as usize).ok().and_then(|v| v.get(fi as usize).copied())
+            } else {
+                match self.cx.kind_of(cur) {
+                    Kind::Array(e, _) => Some(e),
+                    _ => self.field_tys(cur, 0).ok().and_then(|v| v.get(s as usize).copied()),
+                }
+            };
+            let Some(n) = next else { return path.len() };
+            cur = n;
+            tys.push(cur);
+            i += 1;
+        }
+        let mut len = path.len();
+        while len >= 2 && path[len - 2] != BOX_STEP && path[len - 2] & VAR_STEP != 0 {
+            let (vi, fi) = ((path[len - 2] & !VAR_STEP) as usize, path[len - 1] as usize);
+            let Kind::Adt(a) = self.cx.kind_of(tys[len - 2]) else { break };
+            let only =
+                a.variants.iter().enumerate().all(|(v, fs)| {
+                    fs.iter().enumerate().all(|(f, &ft)| (v == vi && f == fi) || !self.cx.needs_drop(ft))
+                });
+            if !only {
+                break;
+            }
+            len -= 2;
+        }
+        len
     }
 
     /// The paths (from `path`) of the by-value bindings of a type that needs drop in pattern `pat` matched against a

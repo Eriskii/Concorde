@@ -291,7 +291,7 @@ impl Fx<'_, '_, '_> {
             self.b.copy(TY_I8, flag, one);
             let e = self.new_ent(pl, t, flag);
             self.scopes[0].push(e);
-            Some(crate::pat::Origin::Temp(flag, Some(vec![])))
+            Some(crate::pat::Origin::Temp(flag, t, Some(vec![])))
         } else {
             None
         };

@@ -87,7 +87,7 @@ pub(crate) fn chunk() -> usize {
     std::env::var("CONCORDE_BODY_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).max(1)
 }
 
-pub(crate) fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
+fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
     // Sizes read once (the comparisons of a sort by a key read the arena column 2 million times: 2 to 3 ms), ties
     // in list order as in a stable sort.
     let mut keyed: Vec<(std::cmp::Reverse<u32>, u32)> =
@@ -204,32 +204,9 @@ impl Resolved {
         bodies: &[u32],
         heads: Option<&GpuBuffer<u32>>,
     ) -> Result<BodyCount, String> {
-        let nb = bodies.len();
-        // The leaves, then the body each thread takes.
-        let mut list = Vec::with_capacity(2 * nb);
-        list.extend_from_slice(bodies);
-        list.extend(dispatch_order(bodies, arena.size.as_slice()));
-        let leaves = ctx.upload_slice(&list)?;
-        // Records at [0, n], locals bounds at [n + 1, 2n + 1]; the last word of each half stays 0.
-        let counts = ctx.alloc_zeroed::<u32>(2 * nb + 2)?;
-        let total = ctx.alloc_zeroed::<u32>(1)?;
-        let cstat = ctx.alloc_zeroed::<u32>(1)?;
-        let n = nb as u32;
         let batch = ctx.begin_batch()?;
-        batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_count" } else { "res_body_count" }));
-        batch.set_buffer(0, arena.head);
-        batch.set_buffer(1, arena.parent);
-        batch.set_buffer(2, arena.size);
-        batch.set_buffer(3, &leaves);
-        batch.set_buffer(4, &counts);
-        batch.set_buffer(5, &cstat);
-        if let Some(fl) = heads {
-            batch.set_buffer(6, fl);
-        }
-        batch.set_bytes(30, &n);
-        batch.dispatch_threads(nb, 64);
-        scan::encode_scan_u32_total(ctx, &batch, &counts, &counts, &total, 2 * nb + 2)?;
-        Ok(BodyCount { nb, leaves, counts, cstat, pending: batch.commit() })
+        let CountBufs { leaves, counts, cstat } = encode_count(ctx, &batch, arena, bodies, heads)?;
+        Ok(BodyCount { nb: bodies.len(), leaves, counts, cstat, pending: batch.commit() })
     }
 
     /// Waits for the counting pass and commits the paths pass (and the merge) into buffers of the counted sizes. With
@@ -343,6 +320,52 @@ impl Resolved {
         self.encode_merge(ctx, &batch, arena, &bout, &(n as u32), n);
         batch.commit_and_wait()
     }
+}
+
+/// The buffers of a counting pass (`encode_count`).
+pub(crate) struct CountBufs {
+    /// The leaves, then the body each thread takes.
+    pub(crate) leaves: GpuBuffer<u32>,
+    /// Records per body at `[0, n]`, locals bounds at `[n + 1, 2n + 1]`, scanned in place (the last word of each half
+    /// stays 0, so `counts[n]` is the record total).
+    pub(crate) counts: GpuBuffer<u32>,
+    /// `BST_FUEL` if a walk ran out of fuel.
+    pub(crate) cstat: GpuBuffer<u32>,
+}
+
+/// Encodes the counting pass of `bodies` (`res_body_count`, or `res_head_count` with the node flags `heads`) and the
+/// scan of its counts into `batch`.
+pub(crate) fn encode_count(
+    ctx: &MetalContext,
+    batch: &concorde_gpu::CommandBatch,
+    arena: &ArenaView,
+    bodies: &[u32],
+    heads: Option<&GpuBuffer<u32>>,
+) -> Result<CountBufs, String> {
+    let nb = bodies.len();
+    let mut list = Vec::with_capacity(2 * nb);
+    list.extend_from_slice(bodies);
+    list.extend(dispatch_order(bodies, arena.size.as_slice()));
+    let b = CountBufs {
+        leaves: ctx.upload_slice(&list)?,
+        counts: ctx.alloc_zeroed::<u32>(2 * nb + 2)?,
+        cstat: ctx.alloc_zeroed::<u32>(1)?,
+    };
+    let total = ctx.alloc_zeroed::<u32>(1)?;
+    batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_count" } else { "res_body_count" }));
+    batch.set_buffer(0, arena.head);
+    batch.set_buffer(1, arena.parent);
+    batch.set_buffer(2, arena.size);
+    batch.set_buffer(3, &b.leaves);
+    batch.set_buffer(4, &b.counts);
+    batch.set_buffer(5, &b.cstat);
+    if let Some(fl) = heads {
+        batch.set_buffer(6, fl);
+    }
+    batch.set_bytes(30, &(nb as u32));
+    batch.dispatch_threads(nb, 64);
+    scan::encode_scan_u32_total(ctx, batch, &b.counts, &b.counts, &total, 2 * nb + 2)?;
+    Ok(b)
 }
 
 /// A counting pass committed by `Resolved::body_count_begin`.

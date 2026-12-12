@@ -4,12 +4,12 @@
 //! split `resolve_bodies` into its counting pass, which reads the arena only and can run beside the resolver, and its
 //! paths pass. Each returns a handle to `finish` (wait and check, as the synchronous versions do) or `abandon`.
 
-use crate::bodies::{BodyCount, BodyRes, PathsBegun, chunk, dispatch_order};
+use crate::bodies::{BodyCount, BodyRes, CountBufs, PathsBegun, chunk, encode_count};
 use crate::consts::{bst, slot};
 use crate::input::{ArenaView, Hygiene};
 use crate::rounds::bind_tab;
 use crate::tables::Resolved;
-use concorde_gpu::{GpuBuffer, MetalContext, scan};
+use concorde_gpu::{GpuBuffer, MetalContext};
 use std::time::Instant;
 
 impl Resolved {
@@ -30,23 +30,11 @@ impl Resolved {
     ) -> Result<HeadsBegun, String> {
         let t0 = Instant::now();
         let nb = bodies.len();
-        let mut list = Vec::with_capacity(2 * nb);
-        list.extend_from_slice(bodies);
-        list.extend(dispatch_order(bodies, arena.size.as_slice()));
-        let mut hb = HeadsBegun {
-            pending: None,
-            bodies: bodies.to_vec(),
-            counts: ctx.alloc_zeroed::<u32>(2 * nb + 2)?,
-            bout: ctx.alloc_buffer::<[u32; 4]>((cap + nb).max(1))?,
-            cstat: ctx.alloc_zeroed::<u32>(1)?,
-            cap,
-            t0,
-        };
+        let bout = ctx.alloc_buffer::<[u32; 4]>((cap + nb).max(1))?;
         if nb == 0 {
-            return Ok(hb);
+            let (counts, cstat) = (ctx.alloc_zeroed::<u32>(2)?, ctx.alloc_zeroed::<u32>(1)?);
+            return Ok(HeadsBegun { pending: None, bodies: vec![], counts, bout, cstat, cap, t0 });
         }
-        let leaves = ctx.upload_slice(&list)?;
-        let total = ctx.alloc_zeroed::<u32>(1)?;
         let (tok_ctx, ctx_crate) = match hyg {
             Some(h) => (h.tok_ctx, h.ctx_crate),
             None => (&self.dummy, &self.dummy2),
@@ -57,19 +45,8 @@ impl Resolved {
         params.has_hyg = hyg.is_some() as u32;
         params.n_ctx = hyg.map_or(0, |h| h.n_ctx);
         let pbuf = ctx.upload_slice(std::slice::from_ref(&params))?;
-        let n = nb as u32;
         let batch = ctx.begin_batch()?;
-        batch.bind_pipeline(ctx.pipeline("res_head_count"));
-        batch.set_buffer(0, arena.head);
-        batch.set_buffer(1, arena.parent);
-        batch.set_buffer(2, arena.size);
-        batch.set_buffer(3, &leaves);
-        batch.set_buffer(4, &hb.counts);
-        batch.set_buffer(5, &hb.cstat);
-        batch.set_buffer(6, flags);
-        batch.set_bytes(30, &n);
-        batch.dispatch_threads(nb, 64);
-        scan::encode_scan_u32_total(ctx, &batch, &hb.counts, &hb.counts, &total, 2 * nb + 2)?;
+        let CountBufs { leaves, counts, cstat } = encode_count(ctx, &batch, arena, bodies, Some(flags))?;
         // `Params::n_defs`: the resolver's def count, known on the GPU only.
         batch.bind_pipeline(ctx.pipeline("ops_copy_u32"));
         batch.set_buffer_offset(0, &self.counts, slot::DEFS * 4);
@@ -86,19 +63,19 @@ impl Resolved {
         batch.set_buffer(22, &self.d0);
         batch.set_buffer(23, &self.crates);
         batch.set_buffer(24, &leaves);
-        batch.set_buffer(25, &hb.counts);
-        batch.set_buffer(26, &hb.bout);
+        batch.set_buffer(25, &counts);
+        batch.set_buffer(26, &bout);
         batch.set_buffer(27, tok_ctx);
         batch.set_buffer(28, &pbuf);
         batch.set_buffer(29, flags);
         batch.set_buffer(30, ctx_crate);
         batch.dispatch_threads(nb, 32);
         // The record count is the scanned total at `counts[nb]`.
-        self.bind_merge(ctx, &batch, arena, &hb.bout);
-        batch.set_buffer_offset(6, &hb.counts, nb * 4);
+        self.bind_merge(ctx, &batch, arena, &bout);
+        batch.set_buffer_offset(6, &counts, nb * 4);
         batch.dispatch_threads(cap, 64);
-        hb.pending = Some(batch.commit());
-        Ok(hb)
+        let pending = Some(batch.commit());
+        Ok(HeadsBegun { pending, bodies: bodies.to_vec(), counts, bout, cstat, cap, t0 })
     }
 
     /// Every body's paths (`resolve_bodies` without the merge), for a caller that waits later (`BodiesBegun::finish`):

@@ -99,7 +99,7 @@ impl Fx<'_, '_, '_> {
         for i in 0..n {
             let lanes: Vec<(V, u32)> = ins.iter().map(|&p| self.lane_v(p, i, et)).collect::<R<_>>()?;
             let r = match op {
-                "cast" | "as" => self.num_cast(lanes[0].0, et, rt)?,
+                "cast" | "as" => self.scalar_cast(lanes[0].0, et, rt)?,
                 "fabs" => {
                     let fty = self.tl(et)?.sc.ok_or("fabs lane")?;
                     let ity = match fty {

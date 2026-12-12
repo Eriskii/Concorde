@@ -169,6 +169,14 @@ impl Fx<'_, '_, '_> {
             let p = self.fn_item_ptr(st)?;
             return Ok(V::Sc(p, TY_PTR));
         }
+        self.scalar_cast(v, st, tt)
+    }
+
+    /// `v as tt` between integers and floats of any width.
+    pub fn scalar_cast(&mut self, v: V, st: u32, tt: u32) -> R<V> {
+        if self.is_f128(st) || self.is_f128(tt) {
+            return self.cast_f128(v, st, tt);
+        }
         if self.is_f16(st) || self.is_f16(tt) {
             return self.cast_f16(v, st, tt);
         }

@@ -91,6 +91,9 @@ impl Fx<'_, '_, '_> {
             if self.is_f16(t) {
                 return self.neg_f16(v);
             }
+            if self.is_f128(t) {
+                return self.neg_f128(v);
+            }
             if let Some(fty) = self.tfloat(t) {
                 let a = self.sc(v, fty)?;
                 let d = self.tmp(fty);
@@ -145,6 +148,9 @@ impl Fx<'_, '_, '_> {
     pub fn arith(&mut self, op: u32, lt: u32, l: Slot, rt: u32, r: Slot) -> R<V> {
         if self.is_f16(lt) {
             return self.arith_f16(op, l, r);
+        }
+        if self.is_f128(lt) {
+            return self.arith_f128(op, l, r);
         }
         if let Some(fty) = self.tfloat(lt) {
             let code = match op {
@@ -265,6 +271,9 @@ impl Fx<'_, '_, '_> {
         if self.is_f16(t) {
             let (a, b) = (self.half_to(l, TY_F32), self.half_to(r, TY_F32));
             return self.compare(op, concorde_ty::consts::ty::FLOAT0 + 1, a, b);
+        }
+        if self.is_f128(t) {
+            return self.compare_f128(op, l, r);
         }
         let d = self.tmp(TY_I8);
         if let Some(fty) = self.tfloat(t) {

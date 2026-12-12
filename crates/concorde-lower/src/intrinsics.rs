@@ -79,7 +79,7 @@ impl Fx<'_, '_, '_> {
             // `as` without its range checks: the same instructions saturate, which is one of the allowed results.
             "float_to_int_unchecked" => {
                 let (v, t) = vals[0];
-                if self.is_f16(t) { self.cast_f16(v, t, ret) } else { self.num_cast(v, t, ret) }
+                self.scalar_cast(v, t, ret)
             }
             // The algebraic float operations may be reassociated by an optimizer; unoptimized, they are the plain ones.
             "fadd_algebraic" | "fsub_algebraic" | "fmul_algebraic" | "fdiv_algebraic" | "frem_algebraic" => {

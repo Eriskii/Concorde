@@ -168,6 +168,13 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The value of the integer literal at node `n`, from its token text (`0x_FFFF_u128`).
+    /// The source text of the literal token of node `n`.
+    pub fn lit_text(&self, n: u32) -> Option<String> {
+        let ex = self.cx.prov.ex;
+        let tok = *self.tb.body.tok.get(n as usize)? as usize;
+        Some(String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).into_owned())
+    }
+
     pub fn lit128(&self, n: u32) -> Option<u128> {
         let ex = self.cx.prov.ex;
         let tok = *self.tb.body.tok.get(n as usize)? as usize;
@@ -207,8 +214,17 @@ impl Fx<'_, '_, '_> {
             lit::FLOAT => {
                 let ty = tl.sc.ok_or("float literal type")?;
                 let f = f64::from_bits(val);
+                // `f16` and `f128` from the literal's text (the flat body keeps an `f64`, which would round twice or
+                // lose digits).
                 if self.is_f16(t) {
-                    return Ok(V::Sc(self.konst(TY_I16, crate::half::f16_bits(f) as u64), TY_I16));
+                    let b = self.lit_text(n).and_then(|s| crate::quad::float_bits(&s, 10, 5));
+                    let b = b.map_or(crate::half::f16_bits(f), |b| b as u16);
+                    return Ok(V::Sc(self.konst(TY_I16, b as u64), TY_I16));
+                }
+                if self.is_f128(t) {
+                    let b = self.lit_text(n).and_then(|s| crate::quad::float_bits(&s, 112, 15));
+                    let b = b.ok_or("f128 literal")?;
+                    return Ok(V::Sc(self.konst128(b), TY_I128));
                 }
                 Ok(V::Sc(self.konst(ty, if ty == TY_F32 { (f as f32).to_bits() as u64 } else { f.to_bits() }), ty))
             }

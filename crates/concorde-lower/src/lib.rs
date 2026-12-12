@@ -42,6 +42,7 @@ pub mod pat;
 pub mod pat_bind;
 pub mod place;
 pub mod place_expr;
+pub mod quad;
 pub mod refs;
 pub mod shards;
 pub mod simd;
